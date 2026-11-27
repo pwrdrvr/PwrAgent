@@ -4,7 +4,7 @@ import { chmod, mkdtemp, realpath, rmdir } from "node:fs/promises";
 import { createServer, type Socket } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { nativeRelayPath } from "../native-relay-path";
+import { nativeStdioRelayPath } from "../native-relay-path";
 
 // Keep Codex's recursive config merge away from user-defined servers.
 // The name stays stable across replacement App Servers of this owner.
@@ -65,7 +65,7 @@ export class CodexAgentToolIpc {
 
   constructor(
     private readonly onConnection: (socket: Socket, token: string, isAuthorized: () => boolean) => Promise<void>,
-    private readonly executable: () => string = nativeRelayPath,
+    private readonly executable: () => string = nativeStdioRelayPath,
   ) {}
 
   async configuration(token: string): Promise<CodexAgentToolStdioConfig> {
