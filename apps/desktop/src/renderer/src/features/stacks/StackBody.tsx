@@ -4,7 +4,7 @@ import type { StackLayer, StackSummary } from "@pwragent/shared/stacks/stack-sta
 import { ThreadIcon } from "../../icons";
 import { prStackTimeLabel } from "../pr-status/pr-rollup";
 import { isPrStatusUnknown, prStatusLabel, resolveLifecycleState, resolvePrChipPresentation } from "../pr-status/pr-chip-state";
-import { knownPrStatus, stackHealthLabel, stackLayerReadiness, stackRepository, stackThreadKey, staleStackSpine } from "./stack-pr-data";
+import { describeStackLayerHealth, knownPrStatus, reconcileStackMerge, stackLayerReadiness, stackRepository, stackThreadKey } from "./stack-pr-data";
 
 export const StackNavigationContext = createContext<{
   findThread: (owner: NavigationThreadSummary, key: string) => NavigationThreadSummary | undefined;
@@ -74,7 +74,7 @@ function readLayerPr(stack: StackSummary, layer: StackLayer, candidates: readonl
   const snapshot = layer.pullRequest;
   if (!snapshot) return undefined;
   const live = candidates.find((pr) => pr.number === snapshot.number && stackRepository(pr) === stack.repository);
-  if (live && (!isPrStatusUnknown(live) || !snapshot.lifecycleState)) return live;
+  if (live && (!isPrStatusUnknown(live) || !snapshot.lifecycleState)) return reconcileStackMerge(live, snapshot);
   const [provider, repository] = stack.repository.split(":");
   const [org, repo] = repository?.split("/") ?? [];
   if (!provider || !org || !repo) return undefined;
@@ -116,11 +116,11 @@ export function StackBody({ stack, thread, currentPr, onOpen, onThreadOpen }: {
           const pr = readLayerPr(stack, layer, [...(owner?.prs ?? []), ...(thread.prs ?? [])]);
           const title = pr?.title?.trim() || layer.pullRequest?.title?.trim() || layer.branch;
           const prefix = layer.pullRequest ? `#${layer.pullRequest.number}` : "no PR yet";
-          const health = stackHealthLabel(layer);
+          const { label: health, stale } = describeStackLayerHealth(layer, pr);
           const url = pr?.url;
           return (
             <li key={layerPosition} className="stack-display__layer" data-position={layerPosition}
-              data-stale={staleStackSpine(layer.health) || undefined} data-current={current || undefined}>
+              data-stale={stale || undefined} data-current={current || undefined}>
               <StackNode pr={pr} kind={layer.pullRequest ? undefined : "branch"} />
               <div className="stack-display__text">
                 {url ? (
