@@ -63,6 +63,7 @@ import {
   type HandoffTaskMessagingAttachment,
   type ThreadHandoffOriginWorkspace,
 } from "@pwragent/shared/contracts/thread-orchestration-tools";
+import type { LocalThreadOrchestrationRequest } from "../agent-tools/pwragent-thread-orchestration-agent-tools";
 import {
   isThreadDependencyLocalThreadCondition,
   parseInitialThreadContinueAfter,
@@ -188,7 +189,7 @@ export interface ThreadWorkspaceServiceDependencies {
  */
 export interface ThreadWorkspaceServiceHost extends Pick<RegistryHostPorts,
   "assertThreadNotLocked" | "findThreadForWorkspaceHandoff" | "getCachedThreadSummary"
-  | "getClient" | "invalidateThreadListCache" | "isLiveDynamicToolCall"
+  | "getClient" | "getPendingRequestForThread" | "invalidateThreadListCache" | "isLiveDynamicToolCall"
   | "publishLocalEvent" | "readCausalMessagingContext" | "readDelegatedTurnAncestry"
   | "renameThread" | "resolveAgentCallerExecutionMode" | "resolveCodexThreadExecutionModeForActiveTurn"
   | "resolveModelSettings" | "resolveThreadEnvironmentCwd" | "threadHasActiveTurn"
@@ -1069,7 +1070,9 @@ export class ThreadWorkspaceService {
     itemId?: string;
     cancelLabel?: string;
     cancelDescription?: string;
+    signal?: AbortSignal;
   }): Promise<boolean> {
+    if (params.signal?.aborted) return false;
     const normalizedCwd = toDirectoryId(path.resolve(params.cwd));
     const modeLabel = executionModeSettings(params.executionMode).label;
     const requestId = `${params.handoffId}:cwd-trust`;
@@ -1110,6 +1113,7 @@ export class ThreadWorkspaceService {
       },
     };
 
+    let cancel: (() => void) | undefined;
     const response = await new Promise<SubmitServerRequestRequest["response"]>(
       (resolve, reject) => {
         this.host().pendingServerRequests.set(key, {
@@ -1118,6 +1122,24 @@ export class ThreadWorkspaceService {
           resolve,
           reject,
         });
+        if (params.signal) {
+          cancel = () => {
+            if (this.host().pendingServerRequests.get(key)?.resolve !== resolve) return;
+            const latest = this.host().getPendingRequestForThread(params) === notification;
+            this.host().pendingServerRequests.delete(key);
+            const remaining = latest ? this.host().getPendingRequestForThread(params) : undefined;
+            resolve({ answers: {} });
+            void this.context.emit({ backend: params.backend, notification: {
+              method: "serverRequest/resolved",
+              params: { threadId: params.threadId, turnId: params.turnId, requestId },
+            } }).then(async () => {
+              if (remaining && this.host().getPendingRequestForThread(params) === remaining) {
+                await this.context.emit({ backend: params.backend, notification: remaining });
+              }
+            }).catch((error) => backendRegistryLog.warn("Could not dismiss cancelled handoff approval", { requestId, error }));
+          };
+          params.signal.addEventListener("abort", cancel, { once: true });
+        }
 
         void this.context.emit({
           backend: params.backend,
@@ -1136,14 +1158,14 @@ export class ThreadWorkspaceService {
           );
         });
       },
-    );
+    ).finally(() => {
+      if (cancel) params.signal?.removeEventListener("abort", cancel);
+    });
 
     const answers = (response as AppServerToolRequestUserInputResponse)?.answers?.[
       HANDOFF_CWD_TRUST_QUESTION_ID
     ]?.answers;
-    return Array.isArray(answers)
-      ? answers.includes(HANDOFF_CWD_TRUST_APPROVE_LABEL)
-      : false;
+    return !params.signal?.aborted && Array.isArray(answers) && answers.includes(HANDOFF_CWD_TRUST_APPROVE_LABEL);
   }
 
   private async directoryLaunchpadCoversCwd(cwd: string): Promise<boolean> {
@@ -2174,7 +2196,7 @@ export class ThreadWorkspaceService {
   }
 
   async handoffTaskToThread(
-    request: PwrAgentThreadOrchestrationRequest<"handoff_task">,
+    request: LocalThreadOrchestrationRequest<"handoff_task">,
     onCreated?: (worker: { backend: AppServerBackendKind; threadId: string }) => void,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     const callId = request.context.callId?.trim();
@@ -2232,7 +2254,7 @@ export class ThreadWorkspaceService {
   }
 
   private async performHandoffTaskToThread(
-    request: PwrAgentThreadOrchestrationRequest<"handoff_task">,
+    request: LocalThreadOrchestrationRequest<"handoff_task">,
     onCreated?: (worker: { backend: AppServerBackendKind; threadId: string }) => void,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     const sourceBackend = request.context.backend;
@@ -2477,9 +2499,12 @@ export class ThreadWorkspaceService {
         threadId: sourceThreadId,
         turnId: sourceTurnId,
         itemId: request.context.callId,
+        signal: request.signal,
       });
-      if (!confirmed) {
-        const message = `The operator did not approve adding ${normalizedCwd} to the ${modeSettings.label} write scope.`;
+      if (!confirmed || request.signal?.aborted) {
+        const message = request.signal?.aborted
+          ? "The handoff was cancelled while waiting for directory approval."
+          : `The operator did not approve adding ${normalizedCwd} to the ${modeSettings.label} write scope.`;
         this.failPendingThreadHandoff(handoffId, new Error(message));
         return threadOrchestrationFailure("forbidden", message, {
           cwd: normalizedCwd,
@@ -2698,6 +2723,7 @@ export class ThreadWorkspaceService {
       | undefined;
     let autoPinFailure: HandoffTaskResult["autoPinFailure"];
     try {
+      request.signal?.throwIfAborted();
       this.updatePendingThreadHandoff(handoffId, {
         phase: "preparing_workspace",
         message:

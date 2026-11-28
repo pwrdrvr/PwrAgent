@@ -51,6 +51,41 @@ function harness(candidates = [candidate()]) {
 }
 
 describe("ThreadArchiveSweeper", () => {
+  it("runs one explicit development sweep after overlapping an automatic sweep", async () => {
+    const { deps, hibernate } = harness();
+    const automaticCleanup = Promise.withResolvers<void>();
+    const manualCleanup = Promise.withResolvers<void>();
+    const cleanupModes: boolean[] = [];
+    const sweeper = new ThreadArchiveSweeper({
+      ...deps,
+      cleanupWorktrees: async ({ manual }) => {
+        cleanupModes.push(manual);
+        await (manual ? manualCleanup.promise : automaticCleanup.promise);
+      },
+      hibernation: { ...deps.hibernation, disableAutomatic: true },
+    });
+    try {
+      const automatic = sweeper.sweep();
+      const explicit = sweeper.sweep({ manual: true });
+      const duplicate = sweeper.sweep({ manual: true });
+      automaticCleanup.resolve();
+      await automatic;
+      expect(hibernate).not.toHaveBeenCalled();
+      expect(cleanupModes).toEqual([false, true]);
+      expect(sweeper.getStatus().running).toBe(true);
+      expect(duplicate).toBe(explicit);
+
+      manualCleanup.resolve();
+      await Promise.all([explicit, duplicate]);
+      expect(hibernate).toHaveBeenCalledOnce();
+      expect(sweeper.getStatus().hibernation).toMatchObject({ checked: 1, hibernated: 1 });
+    } finally {
+      automaticCleanup.resolve();
+      manualCleanup.resolve();
+      await sweeper.stop();
+    }
+  });
+
   it("reports worktree cleanup independently of the other phases and joins concurrent sweeps", async () => {
     const { deps } = harness([]);
     let release!: () => void;

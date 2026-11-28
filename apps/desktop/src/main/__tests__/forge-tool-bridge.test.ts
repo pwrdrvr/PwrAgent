@@ -21,7 +21,7 @@ import {
   type ForgeToolBridgeHost,
 } from "../app-server/forge-tool-bridge";
 import { registryContextStandIn } from "./helpers/registry-context-stand-in";
-import type { ForgeRepository } from "../pr-status/forge-tool-contract";
+import { ForgeReadError, type ForgeRepository } from "../pr-status/forge-tool-contract";
 
 const repository: ForgeRepository = { provider: "github", host: "github.com", owner: "fixture", repo: "project" };
 const callContext = { backend: "codex", threadId: "thread-1", turnId: "turn-1", transport: "mcp" } as const;
@@ -29,6 +29,7 @@ const callContext = { backend: "codex", threadId: "thread-1", turnId: "turn-1", 
 function createBridge(options: {
   handlers?: ForgeToolBridgeHandlers;
   host?: Partial<ForgeToolBridgeHost>;
+  emit?: (event: AgentEvent) => Promise<void>;
 } = {}) {
   const events: AgentEvent[] = [];
   const published: AgentEvent[] = [];
@@ -47,7 +48,7 @@ function createBridge(options: {
       acp: { getSession: () => undefined, getInstalledAgent: () => undefined },
     },
     lifecycle: { closed: false },
-    emit: async (event: AgentEvent) => { events.push(event); },
+    emit: options.emit ?? (async (event: AgentEvent) => { events.push(event); }),
   });
   const host: ForgeToolBridgeHost = {
     pendingServerRequests,
@@ -100,6 +101,26 @@ describe("ForgeToolBridge", () => {
   });
 
   describe("policy gate", () => {
+    it("uses the live pull request settings and applicable project rule after operator confirmation", async () => {
+      const policy = structuredClone(DEFAULT_FORGE_AGENT_TOOL_POLICY);
+      const { bridge, pendingServerRequests } = createBridge({ handlers: { forgeToolPolicyResolver: () => policy } });
+      const check = await bridge.prepareOperatorPullRequestPolicy(callContext.threadId, repository);
+      for (const level of ["ask", "auto", "allow"] as const) {
+        policy.access.pull_requests = level;
+        expect(check).not.toThrow();
+      }
+      policy.rules = [{ repository: "github.com/fixture/project", agent: { backend: "codex" }, access: { pull_requests: "off" } }];
+      expect(check).toThrow("does not permit opening");
+      policy.rules = [{ repository: "github.com/fixture/project", agent: { backend: "claude" }, access: { pull_requests: "off" } }];
+      expect(check).not.toThrow();
+      policy.access.pull_requests = "off";
+      expect(check).toThrow("does not permit opening");
+      policy.access.pull_requests = "allow";
+      policy.enabled = false;
+      expect(check).toThrow("does not permit opening");
+      expect(pendingServerRequests.size).toBe(0);
+    });
+
     it("forwards a read exactly when the family is on and Read is not Off", async () => {
       await fc.assert(fc.asyncProperty(
         fc.boolean(),
@@ -200,6 +221,77 @@ describe("ForgeToolBridge", () => {
       pending!.resolve({ action: "decline", content: null, _meta: null } as never);
       await expect(call).rejects.toMatchObject({ code: "declined" });
       expect(github).not.toHaveBeenCalled();
+    });
+
+    it("reports a background stack approval before it receives an answer", async () => {
+      const { bridge, pendingServerRequests, github } = commentsBridge();
+      const controller = new AbortController();
+      const onApprovalDelivered = vi.fn();
+      const call = bridge.gatedForgePrToolHandler("publish_stack_layer", { number: 9 }, {
+        ...callContext, turnId: undefined, signal: controller.signal,
+      }, onApprovalDelivered);
+      const outcome = call.catch((error: unknown) => error);
+
+      await vi.waitFor(() => expect(onApprovalDelivered).toHaveBeenCalledTimes(1));
+      expect(pendingServerRequests.size).toBe(1);
+      const timeout = new DOMException("Approval timed out", "TimeoutError");
+      controller.abort(timeout);
+      await expect(outcome).resolves.toBe(timeout);
+      expect(github).not.toHaveBeenCalled();
+      expect(pendingServerRequests.size).toBe(0);
+    });
+
+    it("keeps an undelivered background approval eligible for retry", async () => {
+      const failure = new Error("Approval delivery failed");
+      const emit = vi.fn().mockRejectedValueOnce(failure).mockResolvedValue(undefined);
+      const publish = vi.fn<ForgePrToolHandler>(async () => ({ ok: true }));
+      const { bridge, pendingServerRequests } = createBridge({ emit, handlers: { forgePrToolHandler: publish } });
+      const onApprovalDelivered = vi.fn();
+      const args = { number: 9, repository };
+      const context = { ...callContext, turnId: undefined };
+
+      await expect(bridge.gatedForgePrToolHandler("publish_stack_layer", args, context, onApprovalDelivered)).rejects.toBe(failure);
+      expect(onApprovalDelivered).not.toHaveBeenCalled();
+      expect(pendingServerRequests.size).toBe(0);
+      expect(publish).not.toHaveBeenCalled();
+
+      const retry = bridge.gatedForgePrToolHandler("publish_stack_layer", args, context, onApprovalDelivered);
+      await vi.waitFor(() => expect(onApprovalDelivered).toHaveBeenCalledTimes(1));
+      answerOnlyCard(pendingServerRequests);
+      await expect(retry).resolves.toEqual({ ok: true });
+      expect(onApprovalDelivered).toHaveBeenCalledTimes(1);
+    });
+
+    it("counts an operator response while approval dispatch is still in flight", async () => {
+      const dispatch = Promise.withResolvers<void>();
+      const emit = vi.fn(() => dispatch.promise);
+      const publish = vi.fn<ForgePrToolHandler>(async () => ({ ok: true }));
+      const { bridge, pendingServerRequests } = createBridge({ emit, handlers: { forgePrToolHandler: publish } });
+      const onApprovalDelivered = vi.fn();
+      const call = bridge.gatedForgePrToolHandler("publish_stack_layer", { number: 9, repository }, {
+        ...callContext, turnId: undefined,
+      }, onApprovalDelivered);
+
+      await vi.waitFor(() => expect(emit).toHaveBeenCalledOnce());
+      expect(onApprovalDelivered).not.toHaveBeenCalled();
+      answerOnlyCard(pendingServerRequests);
+      await expect(call).resolves.toEqual({ ok: true });
+      expect(onApprovalDelivered).toHaveBeenCalledOnce();
+
+      dispatch.resolve();
+      await dispatch.promise;
+      expect(onApprovalDelivered).toHaveBeenCalledOnce();
+    });
+
+    it("refuses plan-mode stack publishing before an ancestry preflight can fail", async () => {
+      const preflight = vi.fn(async () => { throw new ForgeReadError("stale_plan", "Remote head contains work outside the local replay"); });
+      const { bridge, context, events } = createBridge({ handlers: { forgePrToolPreflight: preflight } });
+      context.turnState.setCollaboration("codex:thread-1:turn-1", "plan");
+
+      await expect(bridge.gatedForgePrToolHandler("publish_stack_layer", { number: 9, expectedHeadSha: "a".repeat(40) }, callContext))
+        .rejects.toMatchObject({ code: "plan_mode" });
+      expect(preflight).not.toHaveBeenCalled();
+      expect(events).toHaveLength(0);
     });
 
     it("refuses every write in a Codex plan turn before asking", async () => {

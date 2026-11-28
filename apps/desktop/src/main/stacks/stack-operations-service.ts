@@ -22,7 +22,7 @@ import { pushStackLayers } from "@pwragent/owner-core/stacks/engine/publish";
 import type { StackLayer } from "@pwragent/shared/stacks/stack-status";
 import { describeStackAutomationBlock } from "@pwragent/shared/stacks/stack-automation";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
-import type { ForgeRepository } from "../pr-status/forge-tool-contract";
+import { ForgeReadError, type ForgeRepository } from "../pr-status/forge-tool-contract";
 import { completeStackPublication, readStackTrunk, readStackPublishTarget, stackPublishRemote } from "./github-stack-publish";
 
 type StackPublishRequest = {
@@ -36,6 +36,8 @@ type StackPublishRequest = {
   readGate: () => Promise<{ layer: StackLayer; stack: StackSummary }>;
   github: ForgeCiClient["requestGithub"];
 };
+
+type StackPublishCheckout = Pick<StackPublishRequest, "directories" | "repository" | "automated" | "signal">;
 
 export type StackToolArgs = StackApplyOptions & {
   operation?: StackOperation["kind"];
@@ -90,6 +92,28 @@ async function readPublishProof(git: StackGit, ref: string, branch: string, tip:
     ? [move?.old, Object.hasOwn(receipt.publishBoundaries ?? {}, branch) ? receipt.publishBoundaries?.[branch] : undefined]
       .filter((value): value is string => typeof value === "string" && isOid(value)) : [];
   return { oid, boundaries };
+}
+
+async function stackPublishClone({ directories, repository, automated, signal }: StackPublishCheckout, branch: string) {
+  const repoKey = `${repository.host}:${repository.owner}/${repository.repo}`.toLowerCase();
+  const candidates = (await readStackClones(directories, {
+    signal,
+    priority: () => automated ? PR_METADATA_PRIORITY.background : PR_METADATA_PRIORITY.selected,
+  })).filter(({ catalog }) => catalog.status === "ok"
+    && catalog.catalog.repository.toLowerCase() === repoKey
+    && catalog.catalog.stacks.some(({ branches }) => branches.some((layer) => layer.branch === branch)));
+  if (candidates.length !== 1) throw new Error("Publishing requires one tracked checkout for this layer");
+  return { ...candidates[0]!, repoKey };
+}
+
+async function stackPublishBoundary(git: StackGit, repoKey: string, branch: string, tip: string, remoteHead: string): Promise<string> {
+  // A durable receipt proves that an earlier local replay included the remote
+  // head even when the current local tip no longer descends from it.
+  const proof = await readPublishProof(git, stackPublishProofRef(repoKey, branch), branch, tip);
+  for (const boundary of [tip, ...(proof?.boundaries ?? [])]) {
+    if (await git.ancestor(remoteHead, boundary)) return boundary;
+  }
+  throw new ForgeReadError("stale_plan", "Remote head contains work outside the local replay");
 }
 
 export async function prepareStackPublishReceipt(git: StackGit, receipt: StackReceipt, carried?: { branch: string; tip: string }) {
@@ -214,22 +238,23 @@ export class StackOperationsService {
     return tool === "apply_stack_operation" ? session.apply(actor, forecast.planId) : forecast;
   }
 
+  async verifyPublishHead(request: StackPublishCheckout, branch: string, expectedHead: string): Promise<void> {
+    const { cwd, repoKey } = await stackPublishClone(request, branch);
+    request.signal?.throwIfAborted();
+    const git = new StackGit(stackGitRunner, cwd);
+    const tip = await git.tip(branch);
+    if (!tip) throw new Error("The layer's local branch is missing");
+    await stackPublishBoundary(git, repoKey, branch, tip, expectedHead);
+  }
+
   async publish(request: StackPublishRequest, registry: DesktopBackendRegistry): Promise<{ head: string; pushed: boolean }> {
-    const { actor, automated, directories, github, number, repository, signal } = request;
-    const repoKey = `${repository.host}:${repository.owner}/${repository.repo}`.toLowerCase();
+    const { actor, automated, github, number, repository, signal } = request;
     const initial = await request.readGate();
-    const candidates = (await readStackClones(directories, {
-      signal,
-      priority: () => automated ? PR_METADATA_PRIORITY.background : PR_METADATA_PRIORITY.selected,
-    })).filter(({ catalog }) => catalog.status === "ok"
-      && catalog.catalog.repository.toLowerCase() === repoKey
-      && catalog.catalog.stacks.some(({ branches }) => branches.some((layer) => layer.branch === initial.layer.branch)));
-    if (candidates.length !== 1) throw new Error("Publishing requires one tracked checkout for this layer");
-    const clone = candidates[0]!;
-    const { commonDir } = clone;
+    const clone = await stackPublishClone(request, initial.layer.branch);
+    const { cwd, commonDir, repoKey } = clone;
     const store = new GhStackCatalogStore();
-    const git = new StackGit(stackGitRunner, clone.cwd);
-    const engine = new StackEngine(stackGitRunner, store, clone.cwd, commonDir);
+    const git = new StackGit(stackGitRunner, cwd);
+    const engine = new StackEngine(stackGitRunner, store, cwd, commonDir);
     const opId = randomUUID();
 
     return await registry.withStackWorktreeMutation(commonDir, async () => {
@@ -263,17 +288,7 @@ export class StackOperationsService {
           throw new Error("The parent PR no longer matches its local branch");
         }
 
-        // A retry after local commit uses the exact journalled rewrite. A
-        // remote update that was never contained in the pre-replay tip fails
-        // here even if the live PR currently names it.
-        const proofRef = stackPublishProofRef(repoKey, branch.branch);
-        const proof = await readPublishProof(git, proofRef, branch.branch, tip);
-        let verifiedBoundary: string | undefined;
-        for (const boundary of [tip, ...(proof?.boundaries ?? [])]) {
-          if (await git.ancestor(remoteHead, boundary)) { verifiedBoundary = boundary; break; }
-        }
-        if (!verifiedBoundary) throw new Error("Remote head contains work outside the local replay");
-        const previous = verifiedBoundary;
+        const previous = await stackPublishBoundary(git, repoKey, branch.branch, tip, remoteHead);
 
         let operation: StackOperation | undefined;
         const root = stackRoot(stack)!;

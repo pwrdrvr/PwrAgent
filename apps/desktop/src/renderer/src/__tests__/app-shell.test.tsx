@@ -643,6 +643,74 @@ describe("App", () => {
     ).toBeInTheDocument();
   });
 
+  it("keeps terminal attachments across thread search", async () => {
+    vi.stubGlobal("ResizeObserver", class {
+      observe() {}
+      disconnect() {}
+    });
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    const sessions = Array.from({ length: 5 }, (_, index) => ({
+      sessionId: `terminal-${index}`,
+      threadKey: "codex:terminal-thread",
+      cwd: "/repo/history",
+      shell: "/bin/zsh",
+      panelHidden: true,
+      createdAt: index,
+      status: "running" as const,
+    }));
+    const snapshot = {
+      data: `${"x".repeat(62)}\r\n`.repeat(100) + "\x1b[?25h",
+      seq: 10,
+      timestamp: 1,
+      cols: 80,
+      rows: 24,
+      truncated: false,
+    };
+    let snapshotCharacters = 0;
+    const attach = vi.fn<NonNullable<DesktopApi["createIntegratedTerminal"]>>(async (request) => {
+      expect(request.attachOnly).toBe(true);
+      const session = sessions.find(({ sessionId }) => sessionId === request.sessionId)!;
+      snapshotCharacters += snapshot.data.length;
+      return { ...session, snapshot };
+    });
+    Object.defineProperty(window, "pwragent", {
+      configurable: true,
+      value: ownerApi({
+        platform: "darwin",
+        listBackends: async () => ({ fetchedAt: 1, backends: [] }),
+        getNavigationSnapshot: async (): Promise<NavigationSnapshot> => ({
+          backend: "all", fetchedAt: 1, unchanged: false,
+          directories: [], inboxThreadKeys: ["codex:terminal-thread"],
+          launchpadDefaults: { backend: "codex", executionMode: "default" },
+          threads: [{
+            id: "terminal-thread", title: "Terminal thread", source: "codex", titleSource: "explicit",
+            linkedDirectories: [], inbox: { inInbox: true }, updatedAt: 1,
+          }],
+        }),
+        listIntegratedTerminals: async () => sessions,
+        createIntegratedTerminal: attach,
+      }),
+    });
+
+    await renderThreadApp();
+    const main = within(screen.getByRole("main"));
+    await main.findByRole("heading", { level: 2, name: "Terminal thread" });
+    await waitFor(() => expect(main.getAllByText("/repo/history", { selector: "[role=status]" })).toHaveLength(sessions.length));
+    expect(attach).toHaveBeenCalledTimes(sessions.length);
+    attach.mockClear();
+    snapshotCharacters = 0;
+
+    fireEvent.keyDown(window, { metaKey: true, shiftKey: true, code: "KeyF", key: "F" });
+    await main.findByRole("heading", { level: 2, name: "Search" });
+    expect(main.queryByRole("heading", { level: 2, name: "Terminal thread" })).toBeNull();
+    await clickButton("Back", () => main.getByRole("group", { name: "History navigation" }));
+    await main.findByRole("heading", { level: 2, name: "Terminal thread" });
+    await waitFor(() => expect(main.getAllByText("/repo/history", { selector: "[role=status]" })).toHaveLength(sessions.length));
+
+    // Window navigation must reuse every unchanged shell's attachment and history.
+    expect({ attaches: attach.mock.calls.length, snapshotCharacters }).toEqual({ attaches: 0, snapshotCharacters: 0 });
+  });
+
   it("puts the caret in the new-thread composer after jumping to a project", async () => {
     const project = (label: string) => ({
       key: `directory:/Users/me/repos/${label}`,

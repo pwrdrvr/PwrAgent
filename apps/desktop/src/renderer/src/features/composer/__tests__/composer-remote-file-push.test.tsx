@@ -161,9 +161,11 @@ describe("Composer file attachments on a remote thread", () => {
     const remove = await screen.findByRole("button", { name: "Remove report.pdf" });
     expect(screen.queryByText(/Copying 1 file/)).not.toBeInTheDocument();
     fireEvent.focus(remove.parentElement!);
-    expect(
-      await screen.findByText(`On ${OWNER_LABEL}: /Users/owner/Downloads/report.pdf`),
-    ).toBeInTheDocument();
+    // The path renders in directory segments (PathWrappingText), so match the
+    // tooltip's whole text rather than one text node.
+    expect(await screen.findByRole("tooltip")).toHaveTextContent(
+      `On ${OWNER_LABEL}: /Users/owner/Downloads/report.pdf`,
+    );
     fireEvent.blur(remove.parentElement!);
     // The same local file is already on the owner; dropping it again reuses it.
     dropFile("report.pdf");

@@ -162,6 +162,7 @@ import {
   type DesktopConfigBootstrapState,
 } from "./features/settings/useDesktopConfigBootstrap";
 import type { ThreadViewProps } from "./features/thread-detail/ThreadView";
+import { ThreadTerminalPanels, useThreadTerminalHost } from "./features/thread-detail/ThreadTerminalPanels";
 import { useOpenThreadContextReader } from "./features/thread-detail/useOpenThreadContextReader";
 import {
   DEFAULT_CONTEXT_TAB,
@@ -354,6 +355,7 @@ import {
 import { buildLocalThreadDiagnosticsInfo } from "../../shared/local-diagnostics-info";
 import { PROFILES_SETTINGS_CREATE_SUBSECTION } from "../../shared/settings-routes";
 import { AppUpdateBanner } from "./features/update/AppUpdateBanner";
+import { CodexUpdatePill } from "./features/update/CodexUpdatePill";
 import { isNativeVoiceApi, useNativeVoiceNotices } from "./features/native-voice/NativeVoice";
 import {
   DirectorVoiceButton,
@@ -442,6 +444,14 @@ export function resolveNormalAppEnabled(params: {
     return params.bootstrapLoaded && params.bootstrapCompleted !== false;
   }
   return false;
+}
+
+/** Changes when the launched Codex does, so the update pill reads its offer again. */
+function codexUpdateIdentity(snapshot: DesktopSettingsSnapshot | undefined): string | undefined {
+  const discovery = snapshot?.models?.codex?.discovery;
+  if (!discovery?.selectedCommand) return undefined;
+  const version = discovery.candidates.find((candidate) => candidate.selected)?.version ?? "";
+  return `${discovery.selectedCommand}\0${version}`;
 }
 
 export function App() {
@@ -3171,11 +3181,10 @@ function DesktopAppShell(props: {
   const openCodexSkillProfiles = useCallback(() => {
     openSettingsSection("models", "codex-skill-profiles");
   }, [openSettingsSection]);
-  // Lives here, not in ThreadView: ThreadView unmounts on the search view and
-  // on any refresh that flips `threadDetailPending`, and terminal state kept
-  // inside it left the main process's PTYs running with nothing in the UI
-  // pointing at them.
+  // Search and pending thread detail replace the slot. Keep the terminal
+  // panels and their output subscriptions alive in the window.
   const terminals = useIntegratedTerminals(desktopApi);
+  const terminalHost = useThreadTerminalHost();
   // Sidebar rows wear a terminal chip when a shell is alive for that thread —
   // without it, a collapsed terminal is unfindable from the thread list.
   const terminalThreadKeys = useMemo(
@@ -4248,6 +4257,7 @@ function DesktopAppShell(props: {
         activeTurnId: session.activeTurnId,
         activeTurnStartedAt: session.activeTurnStartedAt,
         terminals,
+        terminalSlotRef: terminalHost.attach,
         addOptimisticReviewEntry: session.addOptimisticReviewEntry,
         bindOptimisticReviewEntryToTurn: session.bindOptimisticReviewEntryToTurn,
         beginReviewSubmission: session.beginReviewSubmission,
@@ -4686,6 +4696,12 @@ function DesktopAppShell(props: {
           <Sidebar
             mastheadVoiceControl={directorVoiceControl}
             mastheadNotificationsControl={agentNotices.control}
+            footerStatus={(
+              <CodexUpdatePill
+                desktopApi={desktopApi}
+                codexIdentity={codexUpdateIdentity(settings.snapshot)}
+              />
+            )}
             inert={layerView !== undefined}
             directoryDisclosure={navigation.directoryDisclosure}
             pendingLaunchpadCreations={navigation.pendingLaunchpadCreations}
@@ -5134,25 +5150,36 @@ function DesktopAppShell(props: {
                       settings.snapshot?.general.htmlPreviewRunScripts?.value ?? false
                     }
                   >
-                    <TerminalPreferencesProvider
-                      minimumContrast={
-                        settings.snapshot?.general.appearance.terminalMinimumContrast
-                          ?.value ?? false
+                    <ContextMoonPreferencesProvider
+                      style={
+                        settings.snapshot?.general.appearance.contextMoon?.value
+                          ?? DESKTOP_CONTEXT_MOON_STYLE_DEFAULT
                       }
+                      autoCompactionRules={settings.snapshot?.models?.autoCompaction}
                     >
-                      <ContextMoonPreferencesProvider
-                        style={
-                          settings.snapshot?.general.appearance.contextMoon?.value
-                            ?? DESKTOP_CONTEXT_MOON_STYLE_DEFAULT
-                        }
-                        autoCompactionRules={settings.snapshot?.models?.autoCompaction}
-                      >
-                        <ThreadViewComponent {...threadViewProps} />
-                      </ContextMoonPreferencesProvider>
-                    </TerminalPreferencesProvider>
+                      <ThreadViewComponent {...threadViewProps} />
+                    </ContextMoonPreferencesProvider>
                   </HtmlPreviewPreferencesProvider>
                 </InteractiveSvgPreferencesProvider>
               </MarkdownRenderingOptionsProvider>
+            ) : null}
+            {terminals.panes.length > 0 ? (
+              <TerminalPreferencesProvider
+                minimumContrast={
+                  settings.snapshot?.general.appearance.terminalMinimumContrast?.value ?? false
+                }
+              >
+                <ThreadTerminalPanels
+                  desktopApi={desktopApi}
+                  terminals={terminals}
+                  host={terminalHost.host}
+                  activeThread={
+                    terminalHost.attached && mainView !== "search" && !threadDetailPending
+                      ? threadViewProps.selectedThread : undefined
+                  }
+                  peers={liveFederationHealth?.peers}
+                />
+              </TerminalPreferencesProvider>
             ) : null}
           </main>
 

@@ -1,11 +1,11 @@
 export type StackLayerHealth =
   | "in_sync" | "needs_restack" | "parent_merged" | "needs_push"
-  | "drift" | "remote_ahead" | "held" | "ambiguous" | "unknown";
+  | "drift" | "remote_ahead" | "held" | "ambiguous" | "base_unverified" | "unknown";
 
 export const STACK_UNSETTLED_REASONS = [
   "stack operation in flight", "merging", "repair in progress", "merge conflict",
   "needs sync", "needs restack", "needs push", "remote head changed",
-  "CI failing", "CI running", "settlement unknown",
+  "CI failing", "CI running", "stack base unverified", "settlement unknown",
 ] as const;
 export type StackUnsettledReason = (typeof STACK_UNSETTLED_REASONS)[number];
 
@@ -37,6 +37,7 @@ export function stackUnsettledReason(layer: StackSettlement): StackUnsettledReas
   if (layer.health === "needs_restack") return "needs restack";
   if (layer.health === "remote_ahead" || layer.health === "drift") return "remote head changed";
   if (layer.health === "needs_push") return "needs push";
+  if (layer.health === "base_unverified") return "stack base unverified";
   if (layer.repair) return "repair in progress";
   if (layer.conflict) return "merge conflict";
   // Wait for the whole run. A passing subset can still turn red, and an
@@ -78,7 +79,7 @@ export function stackDispatchBlock(layer: {
   if (layer.heldBy) return layer.heldBy;
   const reason = layer.unsettled;
   if (reason === "needs restack" || reason === "needs sync" || reason === "needs push"
-    || reason === "stack operation in flight" || reason === "remote head changed") {
+    || reason === "stack operation in flight" || reason === "remote head changed" || reason === "stack base unverified") {
     return { branch: layer.branch, number: layer.pullRequest?.number, reason };
   }
 }

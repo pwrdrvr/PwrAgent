@@ -53,8 +53,12 @@ import { normalizePullRequestUrl, PULL_REQUEST_SET_MAX, PULL_REQUEST_SET_MIN, pu
 export const PWRAGENT_THREAD_ORCHESTRATION_UNAVAILABLE_MESSAGE =
   "PwrAgent thread handoff tools are not available.";
 
+export type LocalThreadOrchestrationRequest<
+  Operation extends PwrAgentThreadOrchestrationOperationName = PwrAgentThreadOrchestrationOperationName,
+> = PwrAgentThreadOrchestrationRequest<Operation> & { signal?: AbortSignal };
+
 export type PwrAgentThreadOrchestrationHandler = (
-  request: PwrAgentThreadOrchestrationRequest,
+  request: LocalThreadOrchestrationRequest,
 ) =>
   | PwrAgentThreadOrchestrationResponse
   | Promise<PwrAgentThreadOrchestrationResponse>;
@@ -194,8 +198,9 @@ export function buildPwrAgentThreadOrchestrationToolDefinitions(
           callId: context.callId,
           turnId: context.turnId,
         },
+        ...(operation === "handoff_task" && context.signal ? { signal: context.signal } : {}),
         args: normalizedArgs,
-      } as PwrAgentThreadOrchestrationRequest);
+      } as LocalThreadOrchestrationRequest);
       return threadOrchestrationResponseToAgentToolResult(response);
     },
   }));

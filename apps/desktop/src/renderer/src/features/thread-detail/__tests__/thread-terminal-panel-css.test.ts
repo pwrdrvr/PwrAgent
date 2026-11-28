@@ -38,6 +38,11 @@ function declarations(selector: string): Map<string, string> {
 }
 
 describe("thread terminal panel layout", () => {
+  it("dims the painted panel when the thread is locked", () => {
+    expect(declarations(".thread-view__primary--locked > .thread-terminal-slot .thread-terminal-panel").get("opacity"))
+      .toBe("0.45");
+  });
+
   it("lays the resize grip over the border instead of above the shell", () => {
     const grip = declarations(
       ".thread-terminal-panel > .integrated-terminal__resize-handle",

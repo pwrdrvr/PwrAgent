@@ -746,9 +746,31 @@ describe("DesktopBackendRegistry", () => {
     });
 
     expect(codexClient.lastStartTurnParams?.dynamicTools).toBeUndefined();
+    expect(codexClient.lastStartTurnParams?.additionalContext?.pwragent_capabilities).toBeUndefined();
     expect(codexClient.readServerCapabilitiesCallCount).toBe(1);
 
     await registry.close();
+  });
+  it("orients legacy Codex to the catalog installed at thread creation", async () => {
+    const overlayStore = createOverlayStoreMock();
+    const codexClient = new MockBackendClient({ threads: [] });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore, threadTitleGenerationService: null });
+    try {
+      const { threadId } = await registry.startThread({ backend: "codex", cwd: nonRepositoryCwd });
+      const identity = { backend: "codex" as const, threadId };
+      const installed = pwragentDynamicTools(codexClient.lastStartThreadParams?.dynamicTools).map(({ name }) => name);
+      expect(installed).toContain("handoff_task");
+      expect((await overlayStore.getThreadOverlayState(identity))?.codexCapabilityToolNames).toEqual(
+        expect.arrayContaining(["handoff_task"]),
+      );
+      await registry.startTurn({ ...identity, input: [{ type: "text", text: "delegate this" }] });
+      expect(codexClient.lastStartTurnParams?.dynamicTools).toBeUndefined();
+      expect(codexClient.lastStartTurnParams?.additionalContext?.pwragent_capabilities).toMatchObject({
+        kind: "application", value: expect.stringContaining("handoff_task"),
+      });
+    } finally {
+      await registry.close();
+    }
   });
   it("passes Agent dynamic tools when materializing Agent Codex launchpads", async () => {
     const codexClient = new MockBackendClient({

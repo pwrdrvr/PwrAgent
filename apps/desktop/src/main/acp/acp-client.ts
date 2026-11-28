@@ -11,7 +11,7 @@ import { stripAgentMemoryChunk } from "@pwragent/shared/contracts/agent-memory";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import { ACP_AGENT_ELICITATION_META_KEY } from "@pwragent/shared/mcp-elicitation-purpose";
 import { buildAcpAgentInstructionBlock } from "../../shared/agent-instruction-delivery.js";
-import { isAcpCompactPromptBlocks } from "./acp-compact";
+import { isAcpCompactPromptBlocks, isAcpSlashCommandPrompt } from "./acp-compact";
 import { extractAcpContentImageParts } from "./acp-tool-images.js";
 import type {
   AcpBackendId,
@@ -206,6 +206,7 @@ export type AcpMcpServerRegistration = {
   bindThread?: (threadId: string) => Promise<void> | void;
   release?: () => void;
   readListedJobMonitorCreation?: () => boolean | undefined;
+  readCapabilityOrientation?: () => Promise<string | undefined>;
   /**
    * Whether the agent's permission prompt for `toolName` on the named server
    * can be answered without the operator: PwrAgent approves that call itself
@@ -236,6 +237,7 @@ export function mergeMcpServerRegistrations(
       ? { managedReviewLedgerAvailable: true }
       : {}),
     readListedJobMonitorCreation: present.find((entry) => entry.readListedJobMonitorCreation)?.readListedJobMonitorCreation,
+    readCapabilityOrientation: present.find((entry) => entry.readCapabilityOrientation)?.readCapabilityOrientation,
     ...(releases.length ? { release: () => { for (const release of releases) release(); } } : {}),
     ...(approvers.length ? {
       hostApprovesToolCall: async (serverName: string, toolName: string, args?: unknown) => {
@@ -299,6 +301,8 @@ export { resolveAntigravityMcpToolTarget };
  * tool in that thread with the agent's `allow_once`.
  */
 export const ACP_THREAD_TOOL_GRANT_OPTION_ID = "pwragent_allow_tool_for_thread";
+// The session retains provider system append text across load and compaction.
+const ACP_SYSTEM_CAPABILITY_RECEIPT = "//system";
 
 type AcpSessionMcpServers = {
   /** Names as the agent received them in `session/new` or `session/load`. */
@@ -308,6 +312,7 @@ type AcpSessionMcpServers = {
   hostApprovesToolCall?: AcpMcpServerRegistration["hostApprovesToolCall"];
   release?: AcpMcpServerRegistration["release"];
   managedConnectionsViaGateway?: true;
+  readCapabilityOrientation?: AcpMcpServerRegistration["readCapabilityOrientation"];
 };
 
 export type AcpPromptContentBlock =
@@ -348,6 +353,7 @@ type AcpActiveTurn = {
   hasAssistantImage?: boolean;
   /** The agent compacted its history while this prompt ran. */
   compacted?: boolean;
+  pendingAgentInstructionsReceipt?: string | null;
   /** The prompt itself is a leading `/compact` slash command. */
   isCompactCommand?: boolean;
   compactUsage?: AcpCompactPromptUsage;
@@ -452,6 +458,7 @@ export type AcpAgentClientOptions = {
     runtimeCapabilities?: BackendAcpRuntimeCapabilities;
     sessionId?: string;
     managedReview?: boolean;
+    taskMonitor?: true;
   }) =>
     | AcpMcpServerConfig[]
     | AcpMcpServerRegistration
@@ -552,6 +559,7 @@ export class AcpAgentClient {
   private archiveRestoreSupported = false;
   private antigravitySessionListSupported = false;
   private jobMonitorCatalogRefreshSupported = false;
+  private supportsAntigravitySystemPromptAppend = false;
   private readonly normalizerOptions: AcpSessionReplayNormalizerOptions;
   private replayKit?: AcpReplayKit;
   private activeOperations = 0;
@@ -638,6 +646,9 @@ export class AcpAgentClient {
       value: result, now: this.now(), source: "initialize",
     })?.agentCapabilities;
     const rawCapabilities = asRecord(advertised?.raw);
+    const antigravity = asRecord(asRecord(rawCapabilities?._meta)?.antigravity);
+    this.supportsAntigravitySystemPromptAppend = this.options.backendId === "acp:antigravity"
+      && asRecord(antigravity?.systemPrompt)?.append === true;
     const sessionCapabilities = asRecord(rawCapabilities?.sessionCapabilities ?? rawCapabilities?.session_capabilities);
     this.antigravitySessionListSupported = Boolean(asRecord(sessionCapabilities?.list));
     this.archiveRestoreSupported = advertised?.loadSession === true;
@@ -1437,6 +1448,7 @@ export class AcpAgentClient {
     acpRuntime?: BackendAcpSessionRuntimeState;
     hidden?: boolean;
     managedReview?: boolean;
+    taskMonitor?: true;
     /** An agent-requested review cannot prompt until the caller's mode is confirmed. */
     requiredAntigravityMode?: string;
     mcpServers?: "default" | "none";
@@ -1478,6 +1490,7 @@ export class AcpAgentClient {
             cwd,
             sessionId: params.sessionId,
             ...(params.managedReview ? { managedReview: true } : {}),
+            ...(params.taskMonitor ? { taskMonitor: true } : {}),
           });
     const additional = params.additionalMcpRegistration;
     const mcpRegistration = defaultMcpRegistration.managedConnectionsViaGateway
@@ -1487,10 +1500,14 @@ export class AcpAgentClient {
           typeof additional === "function" ? await additional() : additional,
         );
     const mcpServerWireConfigs = toAcpMcpServerWireConfigs(mcpRegistration.servers);
+    const orientation = this.supportsAntigravitySystemPromptAppend
+      ? await mcpRegistration.readCapabilityOrientation?.()
+      : undefined;
+    const sessionMeta = orientation ? withAntigravitySystemPrompt(params.sessionMeta, orientation) : params.sessionMeta;
     let result = await this.options.transport.request("session/new", {
       cwd,
       mcpServers: mcpServerWireConfigs,
-      ...(params.sessionMeta ? { _meta: params.sessionMeta } : {}),
+      ...(sessionMeta ? { _meta: sessionMeta } : {}),
     }).catch(async (error: unknown) => {
       mcpRegistration.release?.();
       // A failed publication must never replace the provider's error.
@@ -1567,6 +1584,7 @@ export class AcpAgentClient {
       ...(params.approvalPolicy ? { approvalPolicy: params.approvalPolicy } : {}),
       acpRuntime: combinedRuntimeState,
       ...(params.hidden ? { hidden: true } : {}),
+      ...(orientation ? { agentInstructionsDigest: ACP_SYSTEM_CAPABILITY_RECEIPT } : {}),
       ...(this.options.backendId === "acp:antigravity" ? { antigravityPrimaryCwd: cwd } : {}),
       ...(handoff ? { antigravityWorkspaceRebound: true } : {}),
       status: "idle",
@@ -1649,7 +1667,8 @@ export class AcpAgentClient {
       throw error;
     }
     const finishedAt = this.now();
-    this.finishTrackedTurn(params.sessionId, finishedAt);
+    const cancelled = promptWasCancelled(result);
+    this.finishTrackedTurn(params.sessionId, finishedAt, { acceptAgentInstructions: !cancelled });
     this.appendHistoryUpdate(params.sessionId, finishedAt, {
       kind: "turn_finished",
       turnId,
@@ -1940,6 +1959,7 @@ export class AcpAgentClient {
       || isAcpCompactPromptBlocks(prompt, session?.availableCommands);
     const needsWorkspaceContext = Boolean(
       !isCompactCommand
+      && !isAcpSlashCommandPrompt(prompt, session?.availableCommands)
       && session?.antigravityWorkspaceRebound
       && !session.antigravityWorkspaceContextDelivered,
     );
@@ -2084,9 +2104,12 @@ export class AcpAgentClient {
         const finished = this.finishTrackedTurn(
           sessionId,
           receivedAt,
-          cancelled ? "interrupted" : "completed",
-          !cancelled && activeTurn.sentWorkspaceContext,
-          clearAgentInstructionsDigest,
+          {
+            status: cancelled ? "interrupted" : "completed",
+            workspaceContextDelivered: !cancelled && activeTurn.sentWorkspaceContext,
+            clearAgentInstructionsDigest,
+            acceptAgentInstructions: !cancelled,
+          },
         );
         this.appendHistoryUpdate(sessionId, receivedAt, {
           kind: "turn_finished",
@@ -2742,7 +2765,7 @@ export class AcpAgentClient {
       )
     ) {
       if (activeTurn) activeTurn.compacted = true;
-      this.recordDeliveredAgentInstructions(sessionId, undefined);
+      this.clearDeliveredPromptInstructions(sessionId);
     }
     if (isProviderTranscriptReplayUpdate(update)) {
       if (loadState) {
@@ -3451,8 +3474,8 @@ export class AcpAgentClient {
       suppressTranscriptReplay: options.suppressTranscriptReplay === true,
       restoringAntigravityMode: Boolean(mode),
     };
-    this.loadingSessions.set(protocolSessionId, loadState);
     const mcpServerWireConfigs = toAcpMcpServerWireConfigs(mcpRegistration.servers);
+    this.loadingSessions.set(protocolSessionId, loadState);
     let result: unknown;
     try {
       result = await this.options.transport.request("session/load", {
@@ -3616,6 +3639,7 @@ export class AcpAgentClient {
     this.sessionMcpServers.set(sessionId, {
       agentNames,
       ...(registration.managedConnectionsViaGateway ? { managedConnectionsViaGateway: true } : {}),
+      readCapabilityOrientation: registration.readCapabilityOrientation,
       registeredNames: new Set(registration.servers
         .map((server) => server.name)
         .filter((name) => sent.has(name))),
@@ -3759,6 +3783,7 @@ export class AcpAgentClient {
     cwd: string;
     sessionId?: string;
     managedReview?: boolean;
+    taskMonitor?: true;
   }): Promise<AcpMcpServerRegistration> {
     const registration = await this.options.mcpServers?.({
       backendId: this.options.backendId,
@@ -3766,6 +3791,7 @@ export class AcpAgentClient {
       runtimeCapabilities: this.runtimeCapabilities,
       sessionId: params.sessionId,
       ...(params.managedReview ? { managedReview: true } : {}),
+      ...(params.taskMonitor ? { taskMonitor: true } : {}),
     });
     return Array.isArray(registration)
       ? { servers: registration }
@@ -3830,23 +3856,19 @@ export class AcpAgentClient {
       // The agent keeps the block in the session's history, so a session
       // loaded again (after an idle close or an app restart) is not sent it
       // a second time. The stored record says what this agent session holds.
-      // Never prepend instructions or append memory to a `/compact` command:
-      // ACP agents such as Antigravity require `/compact` as leading text,
-      // and appending memory would turn bare `/compact` into compact-and-continue.
+      // Provider commands must keep their leading slash command and arguments.
       const storedSession = this.options.store.getSession(
         this.options.backendId,
         params.sessionId,
       );
-      const isCompactCommand =
+      const isProviderCommand =
         params.isCompactCommand === true
-        || isAcpCompactPromptBlocks(params.prompt, storedSession?.availableCommands);
-      const instructions = isCompactCommand ? undefined : params.agentInstructions;
-      const digest = instructions === undefined
-        ? undefined
-        : agentInstructionsDigest(params.protocolSessionId, instructions);
-      const sendInstructions = instructions !== undefined
-        && digest !== storedSession?.agentInstructionsDigest;
-      const memory = !isCompactCommand && params.readAgentMemory
+        || isAcpCompactPromptBlocks(params.prompt, storedSession?.availableCommands)
+        || isAcpSlashCommandPrompt(params.prompt, storedSession?.availableCommands);
+      const storedReceipt = storedSession?.agentInstructionsDigest;
+      const systemCapability = retainedSystemCapabilityReceipt(storedReceipt);
+      const instructions = isProviderCommand ? undefined : params.agentInstructions;
+      const memory = !isProviderCommand && params.readAgentMemory
         ? await params.readAgentMemory()
         : undefined;
       if (cancelledBeforePrompt) return cancelled;
@@ -3855,10 +3877,25 @@ export class AcpAgentClient {
       } else if (this.agentToolCatalogIsStale(params.sessionId)) {
         await this.refreshAgentToolCatalog(params.sessionId);
       }
+      const readOrientation = isProviderCommand || systemCapability
+        ? undefined
+        : this.sessionMcpServers.get(params.sessionId)?.readCapabilityOrientation;
+      // A session without an orientation reader can dispatch in this tick.
+      const orientation = readOrientation ? await readOrientation() : undefined;
       if (cancelledBeforePrompt) return cancelled;
       this.assertPromptAccess(params.sessionId);
       params.onDispatch?.();
+      // A live compaction during preflight invalidates the receipt we read
+      // earlier. The new prompt can establish a fresh receipt.
+      const priorReceipt = activeTurn?.compacted ? systemCapability : storedReceipt;
+      const [lastPersona, lastOrientation] = (priorReceipt ?? "").split("/");
+      const personaDigest = instructions === undefined ? lastPersona
+        : agentInstructionsDigest(params.protocolSessionId, instructions) ?? "";
+      const sendInstructions = instructions !== undefined && personaDigest !== lastPersona;
+      const orientationDigest = orientation ? agentInstructionsDigest(params.protocolSessionId, orientation) : lastOrientation;
+      const sendOrientation = Boolean(orientation && orientationDigest !== lastOrientation);
       if (activeTurn) {
+        activeTurn.compacted = false;
         activeTurn.cancelBeforePrompt = undefined;
         activeTurn.sentAgentMemory = Boolean(memory);
       }
@@ -3867,17 +3904,25 @@ export class AcpAgentClient {
         {
           sessionId: params.protocolSessionId,
           prompt: [
-            ...(sendInstructions ? textPrompt(buildAcpAgentInstructionBlock(instructions)) : []),
+            ...(sendInstructions || sendOrientation
+              ? textPrompt(buildAcpAgentInstructionBlock(
+                  sendInstructions ? instructions : undefined,
+                  sendOrientation ? orientation : undefined,
+                ))
+              : []),
             ...params.prompt,
             ...(memory ? textPrompt(memory) : []),
           ],
         },
         ACP_TURN_PROMPT_REQUEST_TIMEOUT_MS,
       );
-      // Recorded once the agent has answered the prompt. A prompt that fails,
-      // or that compacted the block away, leaves the session due it again.
-      if (sendInstructions && !activeTurn?.compacted) {
-        this.recordDeliveredAgentInstructions(params.sessionId, digest);
+      // Terminal validation decides whether to save this candidate receipt.
+      if ((sendInstructions || sendOrientation) && activeTurn && !activeTurn.compacted) {
+        // A legacy row has just the persona digest. Store both in the same
+        // receipt so an orientation change does not resend a persona.
+        const digest = systemCapability ? `${personaDigest}${systemCapability}`
+          : orientationDigest ? `${personaDigest}/${orientationDigest}` : personaDigest || undefined;
+        activeTurn.pendingAgentInstructionsReceipt = digest ?? null;
       }
       return result;
     };
@@ -3891,9 +3936,12 @@ export class AcpAgentClient {
   private finishTrackedTurn(
     sessionId: string,
     completedAt: number,
-    status: "completed" | "interrupted" = "completed",
-    workspaceContextDelivered?: boolean,
-    clearAgentInstructionsDigest?: boolean,
+    options: {
+      status?: "completed" | "interrupted";
+      workspaceContextDelivered?: boolean;
+      clearAgentInstructionsDigest?: boolean;
+      acceptAgentInstructions?: boolean;
+    } = {},
   ): {
     assistantText: string;
     completedAssistantMessage?: AppServerThreadMessageEntry;
@@ -3911,7 +3959,7 @@ export class AcpAgentClient {
     const replay = normalizer.recordTurnFinished(
       activeTurn?.turnId,
       completedAt,
-      status,
+      options.status ?? "completed",
     );
     const completedAssistantMessage = previousActiveAssistantId
       ? normalizer.readMessageEntry(previousActiveAssistantId)
@@ -3920,8 +3968,10 @@ export class AcpAgentClient {
     // or clearing delivered instructions after `/compact` does not introduce
     // another per-turn commit.
     this.updateSessionStatus(sessionId, "idle", this.now(), {
-      workspaceContextDelivered,
-      clearAgentInstructionsDigest,
+      workspaceContextDelivered: options.workspaceContextDelivered,
+      clearAgentInstructionsDigest: options.clearAgentInstructionsDigest,
+      deliveredAgentInstructions: options.acceptAgentInstructions && !activeTurn?.compacted
+        ? activeTurn?.pendingAgentInstructionsReceipt : undefined,
     });
     return {
       assistantText: activeTurn?.assistantText ?? "",
@@ -3983,14 +4033,12 @@ export class AcpAgentClient {
   }
 
   /**
-   * One write per delivered block (the first delivery and each edit) and per
-   * compaction that clears the record. An unchanged record is not written.
+   * Live compaction can invalidate prompt delivery before the turn ends.
+   * Keep the provider's system append receipt and skip duplicate reports.
    */
-  private recordDeliveredAgentInstructions(
-    sessionId: string,
-    digest: string | undefined,
-  ): void {
+  private clearDeliveredPromptInstructions(sessionId: string): void {
     const metadata = this.options.store.getSession(this.options.backendId, sessionId);
+    const digest = retainedSystemCapabilityReceipt(metadata?.agentInstructionsDigest);
     if (!metadata || metadata.agentInstructionsDigest === digest) {
       return;
     }
@@ -4119,6 +4167,7 @@ export class AcpAgentClient {
     options: AcpSessionMetadataUpdateOptions & {
       workspaceContextDelivered?: boolean;
       clearAgentInstructionsDigest?: boolean;
+      deliveredAgentInstructions?: string | null;
     } = {},
   ): void {
     const metadata = this.options.store.getSession(this.options.backendId, sessionId);
@@ -4126,10 +4175,14 @@ export class AcpAgentClient {
       return;
     }
     const { agentInstructionsDigest, ...rest } = metadata;
+    const digest = options.clearAgentInstructionsDigest
+      ? retainedSystemCapabilityReceipt(agentInstructionsDigest)
+      : options.deliveredAgentInstructions === undefined
+        ? agentInstructionsDigest : options.deliveredAgentInstructions;
     this.options.store.upsertSession({
       ...rest,
-      ...(!options.clearAgentInstructionsDigest && agentInstructionsDigest !== undefined
-        ? { agentInstructionsDigest }
+      ...(digest
+        ? { agentInstructionsDigest: digest }
         : {}),
       status,
       ...(options.workspaceContextDelivered ? { antigravityWorkspaceContextDelivered: true } : {}),
@@ -4746,4 +4799,24 @@ function agentInstructionsDigest(
   return instructions
     ? createHash("sha256").update(`${protocolSessionId}\0${instructions}`).digest("hex")
     : undefined;
+}
+
+function retainedSystemCapabilityReceipt(receipt: string | undefined): string | undefined {
+  return receipt?.endsWith(ACP_SYSTEM_CAPABILITY_RECEIPT) ? ACP_SYSTEM_CAPABILITY_RECEIPT : undefined;
+}
+
+function withAntigravitySystemPrompt(
+  meta: Record<string, unknown> | undefined,
+  orientation: string,
+): Record<string, unknown> {
+  const antigravity = asRecord(meta?.antigravity);
+  const systemPrompt = asRecord(antigravity?.systemPrompt);
+  const existing = typeof systemPrompt?.append === "string" ? systemPrompt.append : undefined;
+  return {
+    ...meta,
+    antigravity: {
+      ...antigravity,
+      systemPrompt: { ...systemPrompt, append: existing ? `${orientation}\n\n${existing}` : orientation },
+    },
+  };
 }

@@ -1,6 +1,12 @@
 import "@xterm/xterm/css/xterm.css";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { DesktopApi } from "../../lib/desktop-api";
+import type {
+  IntegratedTerminalCreateResponse,
+  IntegratedTerminalExitEvent,
+  IntegratedTerminalOutputEvent,
+  TerminalSnapshot,
+} from "../../../../shared/integrated-terminal";
 import { copyText } from "../../lib/copy-text";
 import { routeIntegratedTerminalOutput } from "../../lib/integrated-terminal-output-router";
 import {
@@ -40,6 +46,7 @@ type IntegratedTerminalProps = {
   remote?: IntegratedTerminalPaneRemote;
   height: number;
   visible?: boolean;
+  disconnected?: boolean;
   /**
    * Who owns this pane's window chrome. "standalone" (the thread view) means
    * the pane draws its own close button, resize handle, and remote chip.
@@ -71,6 +78,7 @@ export function IntegratedTerminal({
   remote,
   height,
   visible = true,
+  disconnected = false,
   chrome = "standalone",
   onHeightChange,
   onClose,
@@ -86,11 +94,15 @@ export function IntegratedTerminal({
   const pendingInputRef = useRef<string[]>([]);
   const replayingBufferedOutputRef = useRef(false);
   const writableRef = useRef(true);
+  const disconnectedRef = useRef(disconnected);
+  const updateConnectionRef = useRef<((disconnected: boolean) => void) | undefined>(undefined);
   const fitAndResizeRef = useRef<() => void>(() => undefined);
   const openTerminalRef = useRef<() => void>(() => undefined);
   const visibleRef = useRef(visible);
   const onHiddenOutputRef = useRef(onHiddenOutput);
   onHiddenOutputRef.current = onHiddenOutput;
+  const onExitRef = useRef(onExit);
+  onExitRef.current = onExit;
   // `cwd` is a create-time hint only — main resolves it (falling back to the
   // home directory) and the running PTY's directory can't be changed after the
   // fact. Keeping it OUT of the mount effect's deps matters: the pane's `cwd`
@@ -115,9 +127,14 @@ export function IntegratedTerminal({
   const [status, setStatus] = useState<string>("Starting shell...");
   const [error, setError] = useState<string>();
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     visibleRef.current = visible;
   }, [visible]);
+
+  useLayoutEffect(() => {
+    disconnectedRef.current = disconnected;
+    updateConnectionRef.current?.(disconnected);
+  }, [disconnected]);
 
   useEffect(() => {
     const terminal = terminalRef.current;
@@ -209,7 +226,7 @@ export function IntegratedTerminal({
           if (disposed || !desktopApi.resizeIntegratedTerminal) return;
           fitAddon.fit();
           const sessionId = sessionIdRef.current;
-          if (!sessionId) return;
+          if (!sessionId || disconnectedRef.current) return;
           // Swallowed, not voided: main rethrows whatever node-pty's resize
           // threw — a ConPTY error, or a PTY that exited between this fit
           // and the handler — and a bare `void` on the invoke makes that an
@@ -235,14 +252,15 @@ export function IntegratedTerminal({
         };
         fitAndResizeRef.current = scheduleFitAndResize;
 
+        let suppressReplayReplies = false;
         const dataDisposable = terminal.onData((data) => {
-          if (!writableRef.current) return;
+          if (disconnectedRef.current || !writableRef.current) return;
           if (replayingBufferedOutputRef.current) {
-            if (isReplayGeneratedTerminalReply(data)) {
+            if (!isReplayGeneratedTerminalReply(data)) {
+              pendingInputRef.current.push(data);
               return;
             }
-            pendingInputRef.current.push(data);
-            return;
+            if (suppressReplayReplies) return;
           }
           const sessionId = sessionIdRef.current;
           if (!sessionId) {
@@ -293,107 +311,236 @@ export function IntegratedTerminal({
         }
 
         let attached = false;
+        let attachStarted = false;
+        let attachVersion = 0;
         let lastSeq = 0;
+        let replayVersion = 0;
+        let focusAfterReplay = false;
         let queuedChars = 0;
         let overflow = false;
-        const queued: { sessionId: string; data: string; seq?: number }[] = [];
+        let nextOutput = 0;
+        let queued: ({ event: IntegratedTerminalOutputEvent; chars: number } | undefined)[] = [];
+        let exited = false;
+        const earlyExits = new Map<string, IntegratedTerminalExitEvent>();
+        const dimensions = fitAddon.proposeDimensions();
         // Subscribe before attach. Main may emit while its snapshot parses or
         // while the IPC response is in flight; the watermark removes duplicates.
-        const outputRoute = routeIntegratedTerminalOutput(desktopApi, requestedSessionId, (event) => {
-          const expectedId = sessionIdRef.current ?? requestedSessionId;
+        const outputRoute = routeIntegratedTerminalOutput(desktopApi, requestedSessionId, receiveOutput);
+        const unsubscribeExit = desktopApi.onIntegratedTerminalExit?.((event) => {
+          const sessionId = sessionIdRef.current;
+          const expectedId = sessionId ?? requestedSessionId;
           if (expectedId && event.sessionId !== expectedId) return;
-          if (!attached) {
-            queuedChars += event.data.length;
-            if (queuedChars > 1024 * 1024) { overflow = true; queued.length = 0; }
-            if (!overflow) queued.push(event);
+          if (sessionId) applyExit(event);
+          else earlyExits.set(event.sessionId, event);
+        });
+
+        function applyExit(event: IntegratedTerminalExitEvent) {
+          if (exited) return;
+          exited = true;
+          writableRef.current = false;
+          terminal.options.disableStdin = true;
+          const suffix = event.exitCode === null ? "" : ` with exit code ${event.exitCode}`;
+          setStatus(`Shell exited${suffix}`);
+          onExitRef.current();
+        }
+
+        function markHiddenOutput() {
+          if (!visibleRef.current) onHiddenOutputRef.current?.();
+        }
+
+        function matchesSession(event: IntegratedTerminalOutputEvent) {
+          const expectedId = sessionIdRef.current ?? requestedSessionId;
+          return !expectedId || event.sessionId === expectedId;
+        }
+
+        function hasGap(event: IntegratedTerminalOutputEvent) {
+          return !event.snapshot && event.seq !== undefined && event.seq > lastSeq + 1;
+        }
+
+        function enqueueOutput(event: IntegratedTerminalOutputEvent) {
+          if (overflow) return;
+          const chars = event.snapshot
+            ? event.snapshot.data.length + (event.snapshot.pendingEscape?.length ?? 0)
+            : event.data.length;
+          queuedChars += chars;
+          if (queuedChars > 1024 * 1024) {
+            overflow = true;
+            queued.length = 0;
+            nextOutput = 0;
             return;
           }
+          // A replay can pause the drain at a replacement snapshot. Retire
+          // completed entries without copying the remainder on each pause.
+          if (nextOutput >= 32 && nextOutput * 2 >= queued.length) {
+            queued = queued.slice(nextOutput);
+            nextOutput = 0;
+          }
+          queued.push({ event, chars });
+        }
+
+        function receiveOutput(event: IntegratedTerminalOutputEvent) {
+          if (!matchesSession(event)) return;
+          if (!attached || hasGap(event)) {
+            enqueueOutput(event);
+            if (attached) recover();
+          } else {
+            applyOutput(event);
+          }
+        }
+
+        function applyOutput(event: IntegratedTerminalOutputEvent) {
           if (event.snapshot) {
             if (event.snapshot.seq < lastSeq) return;
-            replayingBufferedOutputRef.current = true;
-            terminal.reset();
-            terminal.resize(event.snapshot.cols, event.snapshot.rows);
+            if (event.snapshot.seq > lastSeq) markHiddenOutput();
             lastSeq = event.snapshot.seq;
-            terminal.write(event.snapshot.data + (event.snapshot.pendingEscape ?? ""), () => {
-              replayingBufferedOutputRef.current = false;
-              scheduleFitAndResize();
-            });
+            replayScreen(event.snapshot, "", true);
             return;
           }
           if (event.seq !== undefined && event.seq <= lastSeq) return;
-          if (event.seq !== undefined && event.seq !== lastSeq + 1) {
-            attached = false;
-            queued.push(event);
-            void attach().then(applyResponse).catch(reportError);
-            return;
-          }
           lastSeq = event.seq ?? lastSeq;
           terminal.write(event.data);
-          if (!visibleRef.current) onHiddenOutputRef.current?.();
-        });
-        const dimensions = fitAddon.proposeDimensions();
-        const attach = () => createIntegratedTerminal({
-          sessionId: requestedSessionId,
-          attachOnly: attachOnlyRef.current,
-          newSession: newSessionRef.current,
-          ...(resumeRef.current ? { resume: true } : {}),
-          threadKey,
-          cwd: cwdRef.current,
-          cols: dimensions?.cols ?? terminal.cols,
-          rows: dimensions?.rows ?? terminal.rows,
-          federationTarget: remoteTargetRef.current,
-        });
-        const applyResponse = (response: Awaited<ReturnType<typeof createIntegratedTerminal>>) => {
-          if (disposed) return;
-          sessionIdRef.current = response.sessionId;
-          outputRoute?.setSessionId(response.sessionId);
-          writableRef.current = !response.status || response.status === "running";
-          setStatus(response.status === "restored"
-            ? "Saved output · process ended when the app closed"
-            : response.status === "exited" ? "Shell exited · saved output" : response.cwd);
-          terminal.options.disableStdin = !writableRef.current;
-          const snapshot = response.snapshot;
-          lastSeq = snapshot?.seq ?? response.bufferSeq ?? 0;
-          if (snapshot) terminal.resize(snapshot.cols, snapshot.rows);
+          markHiddenOutput();
+        }
+
+        function replayScreen(snapshot: TerminalSnapshot | undefined, buffer: string, waitForWrites: boolean) {
+          attached = false;
           replayingBufferedOutputRef.current = true;
-          terminal.reset();
-          terminal.write(snapshot ? snapshot.data + (snapshot.pendingEscape ?? "") : response.buffer ?? "", () => {
-            if (disposed) return;
-            if (overflow) {
-              overflow = false;
-              queuedChars = 0;
-              queued.length = 0;
-              void attach().then(applyResponse).catch(reportError);
+          const version = ++replayVersion;
+          const replace = () => {
+            if (disposed || version !== replayVersion) return;
+            terminal.reset();
+            if (snapshot) terminal.resize(snapshot.cols, snapshot.rows);
+            const data = snapshot ? snapshot.data + (snapshot.pendingEscape ?? "") : buffer;
+            suppressReplayReplies = true;
+            terminal.write(data, () => drainOutput(version));
+          };
+          // Parse earlier writes before replacing the screen. CAN also clears
+          // an unfinished escape, which xterm's reset() leaves in its parser.
+          if (waitForWrites) terminal.write("\x18", replace);
+          else replace();
+        }
+
+        function drainOutput(version: number) {
+          if (disposed || version !== replayVersion) return;
+          // A query completed by a live frame belongs to the running shell,
+          // including one whose prefix was restored in pendingEscape.
+          suppressReplayReplies = false;
+          if (overflow) {
+            overflow = false;
+            queuedChars = 0;
+            recover();
+            return;
+          }
+          attached = true;
+          while (attached && nextOutput < queued.length) {
+            const { event, chars } = queued[nextOutput]!;
+            const matches = matchesSession(event);
+            if (matches && hasGap(event)) {
+              recover();
               return;
             }
-            for (const event of queued) {
-              if (event.sessionId !== response.sessionId) continue;
-              if (event.seq !== undefined && event.seq <= lastSeq) continue;
-              lastSeq = event.seq ?? lastSeq;
-              terminal.write(event.data);
-            }
+            queued[nextOutput++] = undefined;
+            queuedChars -= chars;
+            if (matches) applyOutput(event);
+          }
+          if (nextOutput === queued.length) {
             queued.length = 0;
-            attached = true;
-            // Keep replies suppressed until every queued write was parsed.
-            terminal.write("", () => {
-              replayingBufferedOutputRef.current = false;
-              const pendingInput = pendingInputRef.current.join("");
-              pendingInputRef.current = [];
-              if (pendingInput && writableRef.current) {
-                void desktopApi.writeIntegratedTerminal?.({ sessionId: response.sessionId, data: pendingInput });
-              }
-              scheduleFitAndResize();
-              if (visibleRef.current) terminal.focus();
-            });
+            nextOutput = 0;
+          }
+          if (version !== replayVersion) return;
+          // Flush typed input after all queued output has been parsed.
+          terminal.write("", () => {
+            if (disposed || version !== replayVersion) return;
+            replayingBufferedOutputRef.current = false;
+            const pendingInput = pendingInputRef.current.join("");
+            pendingInputRef.current = [];
+            const sessionId = sessionIdRef.current;
+            if (sessionId && pendingInput && writableRef.current && !disconnectedRef.current) {
+              void desktopApi?.writeIntegratedTerminal?.({ sessionId, data: pendingInput });
+            }
+            scheduleFitAndResize();
+            if (focusAfterReplay && visibleRef.current) terminal.focus();
+            focusAfterReplay = false;
           });
+        }
+
+        function attach(reattach = false) {
+          if (disconnectedRef.current) return;
+          attachStarted = true;
+          const version = ++attachVersion;
+          const resumeRequested = !reattach && resumeRef.current;
+          resumeRef.current = false;
+          void createIntegratedTerminal({
+            ...(reattach ? { sessionId: sessionIdRef.current ?? requestedSessionId, attachOnly: true } : {
+              sessionId: requestedSessionId,
+              attachOnly: attachOnlyRef.current,
+              newSession: newSessionRef.current,
+              ...(resumeRequested ? { resume: true } : {}),
+            }),
+            threadKey,
+            cwd: cwdRef.current,
+            cols: dimensions?.cols ?? terminal.cols,
+            rows: dimensions?.rows ?? terminal.rows,
+            federationTarget: remoteTargetRef.current,
+          }).then((response) => {
+            if (!disposed && version === attachVersion) {
+              setError(undefined);
+              applyResponse(response);
+            }
+          }).catch((error: unknown) => {
+            if (!disposed && version === attachVersion) {
+              setError(error instanceof Error ? error.message : String(error));
+            }
+          });
+        }
+
+        function recover() {
+          attached = false;
+          replayVersion += 1;
+          replayingBufferedOutputRef.current = true;
+          attach(true);
+        }
+
+        function applyResponse(response: IntegratedTerminalCreateResponse) {
+          const alreadyHadScreen = sessionIdRef.current !== undefined;
+          sessionIdRef.current = response.sessionId;
+          outputRoute?.setSessionId(response.sessionId);
+          // The exit event can overtake a reply that captured a running shell.
+          const earlyExit = earlyExits.get(response.sessionId);
+          earlyExits.clear();
+          if (earlyExit) applyExit(earlyExit);
+          if (!exited) {
+            writableRef.current = !response.status || response.status === "running";
+            setStatus(response.status === "restored"
+              ? "Saved output · process ended when the app closed"
+              : response.status === "exited" ? "Shell exited · saved output" : response.cwd);
+          }
+          terminal.options.disableStdin = !writableRef.current;
+          const nextSeq = response.snapshot?.seq ?? response.bufferSeq ?? 0;
+          if (alreadyHadScreen && nextSeq > lastSeq) markHiddenOutput();
+          lastSeq = nextSeq;
+          focusAfterReplay = true;
+          replayScreen(response.snapshot, response.buffer ?? "", alreadyHadScreen);
+        }
+
+        updateConnectionRef.current = (offline) => {
+          if (offline) {
+            attachVersion++;
+            pendingInputRef.current = [];
+            terminal.options.disableStdin = true;
+          } else if (attachStarted) {
+            // Keep the existing xterm and recover the same shell's stream.
+            recover();
+          } else {
+            attach();
+          }
         };
-        const reportError = (error: unknown) => {
-          if (!disposed) setError(error instanceof Error ? error.message : String(error));
-        };
-        void attach().then(applyResponse).catch(reportError);
+        terminal.options.disableStdin = disconnectedRef.current;
+        attach();
 
         cleanupTerminal = () => {
           outputRoute?.unsubscribe();
+          unsubscribeExit?.();
           resizeObserver.disconnect();
           themeObserver.disconnect();
           if (resizeFrame !== undefined) window.cancelAnimationFrame(resizeFrame);
@@ -414,6 +561,7 @@ export function IntegratedTerminal({
       replayingBufferedOutputRef.current = false;
       fitAndResizeRef.current = () => undefined;
       openTerminalRef.current = () => undefined;
+      updateConnectionRef.current = undefined;
       cleanupTerminal?.();
     };
     // `cwd` is intentionally not a dependency — see `cwdRef` above.
@@ -477,19 +625,6 @@ export function IntegratedTerminal({
   };
 
   useEffect(() => {
-    if (!desktopApi?.onIntegratedTerminalExit) return;
-    return desktopApi.onIntegratedTerminalExit((event) => {
-      if (event.sessionId !== sessionIdRef.current) return;
-      const suffix =
-        event.exitCode === null ? "" : ` with exit code ${event.exitCode}`;
-      setStatus(`Shell exited${suffix}`);
-      writableRef.current = false;
-      if (terminalRef.current) terminalRef.current.options.disableStdin = true;
-      onExit();
-    });
-  }, [desktopApi, onExit]);
-
-  useEffect(() => {
     if (!desktopApi?.onIntegratedTerminalError) return;
     return desktopApi.onIntegratedTerminalError((event) => {
       if (event.sessionId && event.sessionId !== sessionIdRef.current) return;
@@ -551,7 +686,7 @@ export function IntegratedTerminal({
         </button>
       )}
       <span className="integrated-terminal__status" role="status">
-        {status}
+        {disconnected ? "Remote terminal disconnected" : status}
       </span>
       <div className="integrated-terminal__body">
         <div

@@ -3840,6 +3840,8 @@ export type ThreadOverlayState = {
   codexSkillProfile?: CodexThreadSkillProfile;
   /** Tool transport selected when this Codex thread was created. */
   codexAgentToolsMcp?: true;
+  /** Capability guidance names installed with the initial Codex dynamic catalog. */
+  codexCapabilityToolNames?: string[];
   /** Absent follows the profile default. */
   monitorJobSuggestionsEnabled?: boolean;
   jobMonitorCreationEnabled?: boolean;

@@ -33,6 +33,8 @@ export type StackLayerPullRequest = Pick<PrSummary, "number" | "lifecycleState" 
 export type StackLayer = {
   branch: string;
   parent: string;
+  /** The observed local branch tip, when this clone has the branch. */
+  localHead?: string;
   /** When a merged historical parent has been replaced by the stack trunk. */
   activeBase?: string;
   health: StackLayerHealth;

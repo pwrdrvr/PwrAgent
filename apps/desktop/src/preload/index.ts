@@ -120,7 +120,7 @@ import {
 } from "../shared/native-voice";
 import { USAGE_ACTIVITY_ANALYZE_CHANNEL } from "../shared/ipc";
 import {
-  FACTORY_ADMISSION_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL,
+  FACTORY_ADMISSION_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL,
   FACTORY_PROJECTS_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
 } from "../shared/ipc";
 import type { FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
@@ -880,6 +880,7 @@ import type {
 import type { HotCpuFinalCaptureFailedEvent, HotCpuPostCapEvent, HotCpuProfileCapturedEvent, HotCpuRearmableCapture, RearmHotCpuProfileRequest } from "../shared/hot-cpu-profile";
 import type { ManagedGrokSignatureRejectedEvent } from "../shared/managed-grok-signature";
 import type { ManagedRuntimeProgress } from "../shared/managed-runtime-progress";
+import type { CodexUserUpdateState } from "../shared/codex-user-update";
 import type {
   PwrSuiteAppId,
   PwrSuiteInstallerActionResult,
@@ -1095,6 +1096,9 @@ import {
   MANAGED_GROK_SIGNATURE_REJECTED_EVENT_CHANNEL,
   MANAGED_RUNTIME_PROGRESS_EVENT_CHANNEL,
   MANAGED_RUNTIME_PROGRESS_READ_CHANNEL,
+  CODEX_USER_UPDATE_EVENT_CHANNEL,
+  CODEX_USER_UPDATE_READ_CHANNEL,
+  CODEX_USER_UPDATE_START_CHANNEL,
   APP_SERVER_LIST_THREADS_CHANNEL,
   THREAD_SEARCH_CHANNEL,
   THREAD_SEARCH_PROGRESS_CHANNEL,
@@ -2798,6 +2802,8 @@ const desktopApi = Object.freeze({
     ),
   readUsageActivity: async (request: ReadUsageActivityRequest): Promise<ReadUsageActivityResponse> =>
     await ipcRenderer.invoke(USAGE_ACTIVITY_READ_CHANNEL, request),
+  factoryLanding: async (request: unknown): Promise<unknown> =>
+    await ipcRenderer.invoke(FACTORY_LANDING_CHANNEL, request),
   factoryAdmission: async (request: unknown): Promise<unknown> =>
     await ipcRenderer.invoke(FACTORY_ADMISSION_CHANNEL, request),
   readFactoryProject: async (request: FactoryProjectReadRequest): Promise<FactoryProjectProjection> =>
@@ -4045,6 +4051,22 @@ const desktopApi = Object.freeze({
   },
   readManagedRuntimeProgress: async (): Promise<ManagedRuntimeProgress[]> =>
     await ipcRenderer.invoke(MANAGED_RUNTIME_PROGRESS_READ_CHANNEL),
+  readCodexUserUpdate: async (): Promise<CodexUserUpdateState> =>
+    await ipcRenderer.invoke(CODEX_USER_UPDATE_READ_CHANNEL),
+  startCodexUserUpdate: async (): Promise<CodexUserUpdateState> =>
+    await ipcRenderer.invoke(CODEX_USER_UPDATE_START_CHANNEL),
+  onCodexUserUpdate: (
+    callback: (state: CodexUserUpdateState) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: CodexUserUpdateState,
+    ) => callback(payload);
+    ipcRenderer.on(CODEX_USER_UPDATE_EVENT_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(CODEX_USER_UPDATE_EVENT_CHANNEL, listener);
+    };
+  },
   onGithubPrAuthenticationFailure: (
     callback: (event: GithubPrAuthenticationFailureEvent) => void,
   ): (() => void) => {

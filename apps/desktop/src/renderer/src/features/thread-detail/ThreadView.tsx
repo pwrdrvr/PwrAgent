@@ -27,11 +27,9 @@ import {
   Fragment,
   useCallback,
   useEffect,
-  lazy,
   useMemo,
   useRef,
   useState,
-  Suspense,
   type ComponentProps,
   type Dispatch,
   type SetStateAction,
@@ -247,11 +245,6 @@ import {
   collectThreadImageGallery,
   threadGalleryImageMatches,
 } from "./thread-image-gallery";
-
-const LazyThreadTerminalPanel = lazy(async () => {
-  const module = await import("./ThreadTerminalPanel");
-  return { default: module.ThreadTerminalPanel };
-});
 
 const noop = (): void => {};
 
@@ -750,6 +743,7 @@ export type ThreadViewProps = {
    * component's unmounts. See `useIntegratedTerminals`.
    */
   terminals: IntegratedTerminalsController;
+  terminalSlotRef?: (slot: HTMLDivElement | null) => void;
   addOptimisticReviewEntry?: (displayText: string) => string;
   bindOptimisticReviewEntryToTurn?: (id: string, turnId: string) => void;
   beginReviewSubmission?: () => (() => void) | undefined;
@@ -1342,10 +1336,6 @@ export function ThreadView(props: ThreadViewProps) {
       parts,
     };
   }, [launchpadSubmittedInput, submittedCreation?.input, submittedCreation?.submittedAt]);
-  // Terminal state is owned by `useIntegratedTerminals` up in App, mirroring
-  // the main process's registry. It cannot live here: ThreadView unmounts on
-  // search and on any refresh that flips `threadDetailPending`, which used to
-  // orphan every running PTY.
   const terminals = props.terminals;
   const [launchpadMaterializeError, setLaunchpadMaterializeError] =
     useState<string>();
@@ -3890,16 +3880,9 @@ export function ThreadView(props: ThreadViewProps) {
                   }}
                 />
               ) : null}
-              {threadView ? [...new Set(terminals.panes.map((pane) => JSON.stringify([pane.threadKey, pane.remote?.instanceId ?? "local"])))].map((panelKey) => {
-                const panes = terminals.panes.filter((pane) => JSON.stringify([pane.threadKey, pane.remote?.instanceId ?? "local"]) === panelKey);
-                const first = panes[0]!;
-                return <Suspense key={panelKey} fallback={null}>
-                  <LazyThreadTerminalPanel desktopApi={props.desktopApi} terminals={terminals} threadKey={first.threadKey}
-                    panes={panes} visible={first.threadKey === selectedThreadKey
-                      && first.remote?.instanceId === selectedThreadTerminalRemote?.instanceId
-                      && terminals.isPanelOpen(first.threadKey)} />
-                </Suspense>;
-              }) : null}
+              {threadView && props.terminalSlotRef ? (
+                <div className="thread-terminal-slot" ref={props.terminalSlotRef} />
+              ) : null}
             </div>
             <ThreadContextPanel
               activeTab={activeContextTab}

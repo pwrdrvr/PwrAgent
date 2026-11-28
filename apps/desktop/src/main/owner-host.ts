@@ -75,6 +75,8 @@ export interface FilePickerOptions {
 
 export interface OwnerHostServices {
   runtimePolicy?: OwnerRuntimePolicy;
+  /** Development desktop hosts can share an operator's provider inventory. */
+  disableAutomaticCheckoutHibernation?: boolean;
   /** Native desktop integration; headless and replay hosts omit this service. */
   createComputerUseRuntime?: (env: () => NodeJS.ProcessEnv) => {
     prepare: NonNullable<CodexClientHost["prepareThreadRequest"]>;

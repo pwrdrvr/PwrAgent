@@ -1,5 +1,6 @@
 import type { PrSummary } from "@pwragent/shared/contracts/navigation";
 import type { GhStack } from "@pwragent/shared/stacks/catalog";
+import type { StackLayerHealth } from "@pwragent/shared/stacks/stack-status";
 import type { ForgeRepository } from "../pr-status/forge-tool-contract";
 import { getMainLogger } from "../log";
 
@@ -118,8 +119,8 @@ export function forgetGithubForgeStacks(): void {
 
 /**
  * The stack as a `gh stack` catalog entry, which the stack reader already
- * projects, merged and retargeted layers included. No fork point is known
- * for a layer, so the reader claims no local sync state for it.
+ * projects, merged and retargeted layers included. GitHub's member list
+ * supplies no local replay boundary.
  */
 export function githubForgeStackCatalog(stack: GithubForgeStack): GhStack {
   return {
@@ -132,6 +133,20 @@ export function githubForgeStackCatalog(stack: GithubForgeStack): GhStack {
       pullRequest: { number: layer.number, merged: layer.merged },
     })),
   };
+}
+
+/** Interpret ancestry of a forge-reported base against the matching local PR head. */
+export function githubForgeStackLayerHealth(
+  health: StackLayerHealth, baseIsAncestor: boolean | undefined, basedOnTrunk: boolean, retargeted = false,
+): StackLayerHealth {
+  // GitHub owns retargeting after a merge, and the clone has no replay boundary.
+  if (health !== "unknown" && health !== "parent_merged") return health;
+  if (health === "parent_merged") return "base_unverified";
+  if (baseIsAncestor === true) return "in_sync";
+  // Missing a current parent layer proves the stack diverged. A PR into
+  // trunk can be mergeable even when its base has advanced.
+  if (!basedOnTrunk && baseIsAncestor === false) return "needs_restack";
+  return !basedOnTrunk || retargeted ? "base_unverified" : "unknown";
 }
 
 /** Why a poll's view of `pr` says its stack's member list may have changed, or undefined. */

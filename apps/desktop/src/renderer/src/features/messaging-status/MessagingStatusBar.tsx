@@ -14,6 +14,7 @@ import {
   formatMessagingPlatformName,
   MESSAGING_PLATFORM_ICONS,
 } from "../../lib/messaging-platform-branding";
+import { PathWrappingText } from "../../lib/path-wrapping-text";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { useHoverTransitionGrace } from "../../lib/useHoverTransitionGrace";
 import { readRendererFederationTarget } from "../../lib/federation-window";
@@ -600,11 +601,13 @@ function PlatformStatusRow(props: {
         <div className="messaging-status-popover__row-title">
           {formatMessagingPlatformName(status.platform)}
         </div>
-        <div className="messaging-status-popover__row-sub">{subline}</div>
+        <div className="messaging-status-popover__row-sub">
+          <PathWrappingText text={subline} />
+        </div>
         {labelLines.length > 1 ? (
           <div className="messaging-status-popover__details">
             {labelLines.slice(1).map((line) => (
-              <span key={line}>{line}</span>
+              <span key={line}><PathWrappingText text={line} /></span>
             ))}
           </div>
         ) : null}

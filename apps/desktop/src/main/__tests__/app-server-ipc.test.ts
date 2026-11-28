@@ -12778,6 +12778,20 @@ describe("app server ipc", () => {
           ["conflicting", "passing"], ["mergeable", "passing"], ["mergeable", "failing"],
         ]);
         expect(stackReads).toHaveBeenCalledTimes(4);
+
+        // The new head has no CI result yet. Its unknown check state is
+        // valid evidence for this head and is published with the same PR key.
+        const newHead: PrSummary = { ...unknown, headSha: "c".repeat(40), state: "unknown", checkState: "unknown" };
+        const headObservedAt = service.nextPrObservationTimestamp();
+        await expect(service.applyPolledPrStatuses([newHead], headObservedAt)).resolves.toEqual([key]);
+        expect(statuses().at(-1)).toMatchObject({ url: pr.url, number: pr.number,
+          headSha: newHead.headSha, lifecycleState: "open", checkState: "unknown", mergeState: "unknown" });
+        // A slower response for the old head cannot restore its passing dot.
+        await expect(service.applyPolledPrStatuses([pr], headObservedAt - 1)).resolves.toEqual([]);
+        expect(service.prStatusRegistry.get(key)?.pr).toMatchObject({ headSha: newHead.headSha, checkState: "unknown" });
+        await expect(poll({ ...newHead, state: "pending", checkState: "pending" })).resolves.toEqual([key]);
+        expect(statuses().slice(-2).map((status) => [buildPullRequestStatusKey(status), status.checkState]))
+          .toEqual([[key, "unknown"], [key, "pending"]]);
       } finally {
         emitRegistryEvent({ notification: { method: "thread/name/updated" } });
         readNavigationPullRequests.mockImplementation((refs) => refs.map(() => []));
@@ -12921,6 +12935,45 @@ describe("app server ipc", () => {
         for (const key of keys) service["prStatusRegistry"].delete(key);
         service["prStatusRegistryLoaded"] = wasLoaded;
         automation.mockRestore();
+      }
+    });
+  });
+
+  it("publishes a base-only update for an open native stack PR once", async () => {
+    const { appServerService: service } = await import("../shell/ipc/app-server");
+    const { measureSqliteWrites } = await import("../state/sqlite-write-metrics");
+    await withRenamedRepositoryStore("native-stack-base-tip-", async ({ store }) => {
+      const pr = githubPr({
+        org: "fixture", repo: "native-stack-base-tip", number: 1, state: "passing", mergeState: "mergeable",
+        url: "https://github.com/fixture/native-stack-base-tip/pull/1",
+        headRefName: "topic", headSha: "a".repeat(40), baseRefName: "main", baseSha: "b".repeat(40),
+        githubStack: { number: 1, position: 1, size: 2 },
+      });
+      const key = buildPullRequestStatusKey(pr);
+      const initial = service["nextPrObservationTimestamp"]();
+      const automation = vi.spyOn(service as unknown as { handlePrAutoDispatchSnapshots: () => Promise<void> },
+        "handlePrAutoDispatchSnapshots").mockResolvedValue(undefined);
+      const discovery = vi.spyOn(service["githubForgeStackDiscovery"], "observe").mockReturnValue(undefined);
+      const poll = (observed: PrSummary) => service["applyPolledPrStatuses"]([observed], service["nextPrObservationTimestamp"]());
+      try {
+        await store.writePrStatusCacheEntries([{ provider: pr.provider, prKey: key, fetchedAt: initial, pr }]);
+        service["rememberPrStatuses"]([pr], initial, "seed");
+        publishLocalEvent.mockClear();
+        const advanced = { ...pr, baseSha: "c".repeat(40) };
+        const first = await measureSqliteWrites(() => poll(advanced));
+        const duplicate = await measureSqliteWrites(() => poll(advanced));
+        expect(first.writes.commits).toBe(1);
+        expect(duplicate.writes.commits).toBe(0);
+        const published = publishLocalEvent.mock.calls.flatMap(([event]) => {
+          const notification = (event as AgentEvent).notification;
+          return notification.method === "pullRequest/status/updated" && notification.params.prKey === key
+            ? [(notification.params.pr as PrSummary).baseSha] : [];
+        });
+        expect(published).toEqual([advanced.baseSha]);
+      } finally {
+        service["prStatusRegistry"].delete(key);
+        automation.mockRestore();
+        discovery.mockRestore();
       }
     });
   });

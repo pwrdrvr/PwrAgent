@@ -55,6 +55,12 @@ const SECOND = "SECOND-INSTRUCTIONS answer only in limericks";
 const agent = (instructions: string) => ({ name: "Fixture Agent", instructions });
 const text = (value: string) => [{ type: "text" as const, text: value }];
 
+function emitFixtureReply(transport: FakeAcpAgentTransport, sessionId: string) {
+  transport.emitSessionUpdate(sessionId, {
+    sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Fixture reply." },
+  });
+}
+
 const registries: DesktopBackendRegistry[] = [];
 const databases: StateDb[] = [];
 const roots: string[] = [];
@@ -71,14 +77,17 @@ class HeldPromptTransport extends FakeAcpAgentTransport {
   hold = false;
   private readonly finishers: Array<() => void> = [];
 
-  constructor() {
-    super({ initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  constructor(supportsClose = false) {
+    super({ initialize: { protocolVersion: 1, agentCapabilities: {
+      loadSession: true, ...(supportsClose ? { sessionCapabilities: { close: {} } } : {}),
+    } } });
   }
 
   override async request(method: string, params?: Record<string, unknown>, timeoutMs?: number): Promise<unknown> {
     if (method !== "session/prompt") return await super.request(method, params, timeoutMs);
     this.requests.push({ method, params });
     if (this.hold) await new Promise<void>((resolve) => { this.finishers.push(resolve); });
+    emitFixtureReply(this, String(params?.sessionId));
     return { stopReason: "end_turn" };
   }
 
@@ -236,7 +245,7 @@ describe("a turn on a designated Agent carries its instructions to the provider"
       .not.toContain("FIRST-INSTRUCTIONS");
     const prompt = acpTransport.requests.find((request) => request.method === "session/prompt")!.params!.prompt as Array<{ type: string; text: string }>;
     expect(prompt).toEqual([
-      { type: "text", text: buildAcpAgentInstructionBlock(FIRST) },
+      { type: "text", text: expect.stringMatching(/^\[PwrAgent Agent instructions.*\n\nPwrAgent capabilities\. .+call_pwragent_tool/su) },
       { type: "text", text: "hello" },
       { type: "text", text: buildAgentMemoryContext("") },
     ]);
@@ -249,6 +258,7 @@ describe("a turn on a designated Agent carries its instructions to the provider"
     await vi.waitFor(() => expect(acpTransport.prompts()).toHaveLength(2));
     // The session already holds them: a second copy would only spend context.
     expect(acpTransport.prompts()[1]).not.toContain("FIRST-INSTRUCTIONS");
+    expect(acpTransport.prompts()[1]).not.toContain("PwrAgent capabilities.");
   });
 
   it("Claude: appended to the system prompt", async () => {
@@ -258,7 +268,10 @@ describe("a turn on a designated Agent carries its instructions to the provider"
     await registry.startTurn({ backend: "claude", threadId: started.threadId, input: text("hello") });
     await vi.waitFor(() => expect(completedClaudeTurns.count).toBe(1));
     expect(claudeLaunches).toHaveLength(1);
-    expect(claudeLaunches[0]!.systemPrompt).toEqual({ type: "preset", preset: "claude_code", append: FIRST });
+    expect(claudeLaunches[0]!.systemPrompt).toEqual({
+      type: "preset", preset: "claude_code",
+      append: expect.stringMatching(/^PwrAgent capabilities\. .*ToolSearch.*\n\nFIRST-INSTRUCTIONS answer only in haiku$/u),
+    });
   });
 });
 
@@ -371,13 +384,15 @@ describe("an instruction edit reaches the next turn and not the running one", ()
     await registry.setThreadAgent({ ...identity, agent: agent(SECOND) });
     // The system prompt is fixed for a running process, so nothing changes yet.
     expect(claudeLaunches.map((launch) => launch.systemPrompt)).toEqual([
-      { type: "preset", preset: "claude_code", append: FIRST },
+      { type: "preset", preset: "claude_code", append: expect.stringContaining(`\n\n${FIRST}`) },
     ]);
     await vi.waitFor(async () => {
       await registry.startTurn({ ...identity, input: text("next") });
     });
     await vi.waitFor(() => expect(completedClaudeTurns.count).toBe(2));
-    expect(claudeLaunches.at(-1)!.systemPrompt).toEqual({ type: "preset", preset: "claude_code", append: SECOND });
+    expect(claudeLaunches.at(-1)!.systemPrompt).toEqual({
+      type: "preset", preset: "claude_code", append: expect.stringContaining(`\n\n${SECOND}`),
+    });
     expect(claudeLaunches.at(-1)!.prompts).toBe(1);
   });
 });
@@ -463,16 +478,20 @@ describe("the ACP instruction block", () => {
   // dip is not a compaction. A client that has not seen a live fill since it
   // started cannot see a fall. Anything `session/load` replays is old and
   // changes nothing.
-  type Compaction = "none" | "reported" | "halved" | "dipped";
+  type Compaction = "none" | "reported" | "halved" | "dipped" | "preflight";
   type Step =
-    | { kind: "turn"; fails: boolean; compaction: Compaction }
+    | { kind: "turn"; fails: boolean; compaction: Compaction; response?: "cancelled" | "empty"; command?: string }
     | { kind: "edit"; instructions: string }
     | { kind: "reload"; replaysCompaction: boolean }
     | { kind: "restart"; replaysCompaction: boolean };
-  const compaction = fc.constantFrom<Compaction>("none", "none", "reported", "halved", "dipped");
+  const compaction = fc.constantFrom<Compaction>("none", "none", "reported", "halved", "dipped", "preflight");
   const step: fc.Arbitrary<Step> = fc.oneof(
     { weight: 4, arbitrary: fc.record({ kind: fc.constant("turn" as const), fails: fc.constant(false), compaction }) },
     { weight: 2, arbitrary: fc.record({ kind: fc.constant("turn" as const), fails: fc.constant(true), compaction }) },
+    fc.record({ kind: fc.constant("turn" as const), fails: fc.constant(false), compaction: fc.constant("none" as const),
+      response: fc.constantFrom("cancelled" as const, "empty" as const) }),
+    fc.record({ kind: fc.constant("turn" as const), fails: fc.constant(false), compaction: fc.constant("none" as const),
+      command: fc.constantFrom("/status", "/context", "/doctor") }),
     { weight: 3, arbitrary: fc.constantFrom("", "alpha", "beta\nsecond line").map((instructions) => ({ kind: "edit" as const, instructions })) },
     { weight: 2, arbitrary: fc.record({ kind: fc.constant("reload" as const), replaysCompaction: fc.boolean() }) },
     { weight: 2, arbitrary: fc.record({ kind: fc.constant("restart" as const), replaysCompaction: fc.boolean() }) },
@@ -484,111 +503,191 @@ describe("the ACP instruction block", () => {
   });
   const fillUpdate = (used: number) => ({ sessionUpdate: "usage_update", used, size: 1_000_000 });
 
-  it("is sent exactly when the loaded agent session does not hold the current instructions", async () => {
-    await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 16 }), async (steps) => {
-      const db = openInMemoryStateDb();
-      const settlement = createAcpPromptSettlement();
-      const store = new AcpSessionStore(db);
-      let failNext = false;
-      let compactNext: Compaction = "none";
-      let replayCompaction = false;
-      let fill = 40_000;
-      const connect = async () => {
-        const transport = new FakeAcpAgentTransport({
-          initialize: { protocolVersion: 1, agentCapabilities: {
-            loadSession: true, sessionCapabilities: { close: {} },
-          } },
-        });
-        const request = transport.request.bind(transport);
-        vi.spyOn(transport, "request").mockImplementation(async (method, params, timeoutMs) => {
-          const protocolSessionId = String(params?.sessionId);
-          if (method === "session/prompt") {
-            transport.requests.push({ method, params });
-            if (compactNext === "reported") transport.emitVendorNotification(compactionNotice(protocolSessionId));
-            fill = compactNext === "halved" ? Math.floor(fill / 4)
-              : compactNext === "dipped" ? Math.floor(fill * 0.8)
-              : fill + 5_000;
-            transport.emitSessionUpdate(protocolSessionId, fillUpdate(fill));
-            if (failNext) throw new Error("JSON-RPC -32000 fixture prompt failure");
-            return { stopReason: "end_turn" };
+  async function replayInstructionDelivery(steps: Step[]) {
+    const db = openInMemoryStateDb();
+    const settlement = createAcpPromptSettlement();
+    const store = new AcpSessionStore(db);
+    let failNext = false;
+    let nextResponse: "cancelled" | "empty" | undefined;
+    let compactNext: Compaction = "none";
+    let replayCompaction = false;
+    let fill = 40_000;
+    let preflightSessionId: string | undefined;
+    const orientation = "PwrAgent capabilities. Search for the live catalog.";
+    const connect = async () => {
+      const transport = new FakeAcpAgentTransport({
+        initialize: { protocolVersion: 1, agentCapabilities: {
+          loadSession: true, sessionCapabilities: { close: {} },
+        } },
+      });
+      const request = transport.request.bind(transport);
+      vi.spyOn(transport, "request").mockImplementation(async (method, params, timeoutMs) => {
+        const protocolSessionId = String(params?.sessionId);
+        if (method === "session/prompt") {
+          transport.requests.push({ method, params });
+          if (compactNext === "reported") transport.emitVendorNotification(compactionNotice(protocolSessionId));
+          fill = compactNext === "halved" ? Math.floor(fill / 4)
+            : compactNext === "dipped" ? Math.floor(fill * 0.8)
+            : fill + 5_000;
+          transport.emitSessionUpdate(protocolSessionId, fillUpdate(fill));
+          if (failNext) throw new Error("JSON-RPC -32000 fixture prompt failure");
+          if (nextResponse === "cancelled") return { stopReason: "cancelled" };
+          if (!nextResponse) emitFixtureReply(transport, protocolSessionId);
+          return { stopReason: "end_turn" };
+        }
+        if (method === "session/load" && replayCompaction) {
+          transport.emitVendorNotification(compactionNotice(protocolSessionId));
+          transport.emitSessionUpdate(protocolSessionId, fillUpdate(1));
+        }
+        return await request(method, params, timeoutMs);
+      });
+      const client = new AcpAgentClient({
+        backendId: ACP, store, transport, ...settlement.callbacks,
+        mcpServers: () => ({
+          servers: [],
+          readCapabilityOrientation: async () => {
+            if (preflightSessionId !== undefined) {
+              transport.emitVendorNotification(compactionNotice(preflightSessionId));
+              preflightSessionId = undefined;
+            }
+            return orientation;
+          },
+        }),
+      });
+      await client.initialize();
+      return { client, transport };
+    };
+    let { client, transport } = await connect();
+    try {
+      const { sessionId } = await client.startSession({ cwd: "/repo", executionMode: "default" });
+      let current = "";
+      let held = "";
+      let heldOrientation = false;
+      let fillSeen = false;
+      for (const next of steps) {
+        if (next.kind === "edit") {
+          current = next.instructions;
+        } else if (next.kind === "reload") {
+          replayCompaction = next.replaysCompaction;
+          // An idle close releases the session; the next prompt loads it again.
+          // A session that is already released stays released.
+          await client.closeIdleSessions({ idleMs: 0 });
+        } else if (next.kind === "restart") {
+          // A new app process: a new client over the same stored sessions.
+          replayCompaction = next.replaysCompaction;
+          await client.dispose();
+          ({ client, transport } = await connect());
+          fillSeen = false;
+          await client.ensureSession(store.getSession(ACP, sessionId)!);
+        } else {
+          failNext = next.fails;
+          nextResponse = next.response;
+          if (next.command && next.command !== "/status") {
+            transport.emitSessionUpdate(sessionId, {
+              sessionUpdate: "available_commands_update",
+              availableCommands: [{ name: "status" }, { name: "context" }, { name: "doctor" }],
+            });
           }
-          if (method === "session/load" && replayCompaction) {
-            transport.emitVendorNotification(compactionNotice(protocolSessionId));
-            transport.emitSessionUpdate(protocolSessionId, fillUpdate(1));
+          compactNext = next.compaction;
+          if (next.compaction === "preflight") {
+            // A live report can arrive after preflight starts and before the
+            // provider receives the next prompt.
+            preflightSessionId = sessionId;
+            held = "";
+            heldOrientation = false;
           }
-          return await request(method, params, timeoutMs);
-        });
-        const client = new AcpAgentClient({ backendId: ACP, store, transport, ...settlement.callbacks });
-        await client.initialize();
-        return { client, transport };
-      };
-      let { client, transport } = await connect();
-      try {
-        const { sessionId } = await client.startSession({ cwd: "/repo", executionMode: "default" });
-        let current = "";
-        let held = "";
-        let fillSeen = false;
-        for (const next of steps) {
-          if (next.kind === "edit") {
-            current = next.instructions;
-          } else if (next.kind === "reload") {
-            replayCompaction = next.replaysCompaction;
-            // An idle close releases the session; the next prompt loads it again.
-            // A session that is already released stays released.
-            await client.closeIdleSessions({ idleMs: 0 });
-          } else if (next.kind === "restart") {
-            // A new app process: a new client over the same stored sessions.
-            replayCompaction = next.replaysCompaction;
-            await client.dispose();
-            ({ client, transport } = await connect());
-            fillSeen = false;
-            await client.ensureSession(store.getSession(ACP, sessionId)!);
-          } else {
-            failNext = next.fails;
-            compactNext = next.compaction;
-            const sent = transport.requests.length;
-            await settlement.finish(client, { sessionId, prompt: "operator text", agentInstructions: current });
-            expect(client.hasActiveTurns()).toBe(false);
-            expect(transport.requests.length).toBeGreaterThan(sent);
-            const prompt = transport.requests.at(-1)!.params!.prompt as Array<{ type: string; text: string }>;
-            expect(prompt.at(-1)).toEqual({ type: "text", text: "operator text" });
-            expect(prompt.slice(0, -1)).toEqual(current === held
-              ? []
-              : [{ type: "text", text: buildAcpAgentInstructionBlock(current) }]);
-            const compacted = next.compaction === "reported" || (next.compaction === "halved" && fillSeen);
-            fillSeen = true;
-            if (compacted) held = "";
-            else if (!next.fails) held = current;
+          const sent = transport.requests.length;
+          const operatorText = next.command ?? "operator text";
+          await settlement.finish(client, { sessionId, prompt: operatorText, agentInstructions: current });
+          expect(client.hasActiveTurns()).toBe(false);
+          expect(transport.requests.length).toBeGreaterThan(sent);
+          const prompt = transport.requests.at(-1)!.params!.prompt as Array<{ type: string; text: string }>;
+          expect(prompt.at(-1)).toEqual({ type: "text", text: operatorText });
+          expect(prompt.slice(0, -1)).toEqual(next.command || (current === held && heldOrientation)
+            ? []
+            : [{ type: "text", text: buildAcpAgentInstructionBlock(
+                current === held ? undefined : current,
+                heldOrientation ? undefined : orientation,
+              ) }]);
+          const compacted = next.compaction === "reported" || (next.compaction === "halved" && fillSeen);
+          fillSeen = true;
+          if (compacted) {
+            held = "";
+            heldOrientation = false;
+          } else if (!next.fails && !next.response && !next.command) {
+            held = current;
+            heldOrientation = true;
           }
         }
-      } finally {
-        await client.dispose();
-        db.close();
       }
-    }), { numRuns: 8, examples: [[[
-      { kind: "edit", instructions: "alpha" }, { kind: "turn", fails: true, compaction: "none" },
-      { kind: "turn", fails: false, compaction: "none" }, { kind: "turn", fails: false, compaction: "none" },
-      { kind: "reload", replaysCompaction: false }, { kind: "turn", fails: false, compaction: "none" },
-      { kind: "restart", replaysCompaction: false }, { kind: "turn", fails: false, compaction: "none" },
-      { kind: "edit", instructions: "" }, { kind: "restart", replaysCompaction: false },
+    } finally {
+      await client.dispose();
+      db.close();
+    }
+  }
+
+  it.each(["/status", "/context", "/doctor"])("keeps %s first and delivers pending instructions on the next chat", async (command) => {
+    await replayInstructionDelivery([
+      { kind: "edit", instructions: "alpha" },
+      { kind: "turn", fails: false, compaction: "none", command },
       { kind: "turn", fails: false, compaction: "none" },
-    ]], [[
-      // The block arrives in the prompt that compacts, so the next one
-      // carries it again; a compaction replayed on load does not.
-      { kind: "edit", instructions: "alpha" }, { kind: "turn", fails: false, compaction: "reported" },
-      { kind: "turn", fails: false, compaction: "none" }, { kind: "turn", fails: false, compaction: "reported" },
-      { kind: "reload", replaysCompaction: true }, { kind: "turn", fails: false, compaction: "none" },
       { kind: "turn", fails: false, compaction: "none" },
-      { kind: "restart", replaysCompaction: true }, { kind: "turn", fails: false, compaction: "none" },
-    ]], [[
-      // An agent that only reports its context fill: a halving is a
-      // compaction, a dip is not, and a replayed low fill is not.
-      { kind: "edit", instructions: "alpha" }, { kind: "turn", fails: false, compaction: "none" },
-      { kind: "turn", fails: false, compaction: "halved" }, { kind: "turn", fails: false, compaction: "none" },
-      { kind: "turn", fails: false, compaction: "dipped" }, { kind: "turn", fails: false, compaction: "none" },
-      { kind: "reload", replaysCompaction: true }, { kind: "turn", fails: false, compaction: "none" },
-      { kind: "turn", fails: false, compaction: "halved" }, { kind: "turn", fails: false, compaction: "none" },
-    ]]] });
+    ]);
+  });
+
+  it.each(["cancelled", "empty"] as const)("redelivers instructions when the reply is %s", async (response) => {
+    await replayInstructionDelivery([
+      { kind: "edit", instructions: "alpha" },
+      { kind: "turn", fails: false, compaction: "none", response },
+      { kind: "turn", fails: false, compaction: "none" },
+      { kind: "turn", fails: false, compaction: "none" },
+    ]);
+  });
+
+  it("restores persona and capability guidance after compaction during prompt preflight", async () => {
+    await replayInstructionDelivery([
+      { kind: "edit", instructions: "alpha" },
+      { kind: "turn", fails: false, compaction: "none" },
+      { kind: "turn", fails: false, compaction: "preflight" },
+      { kind: "turn", fails: false, compaction: "none" },
+    ]);
+  });
+
+  it("remembers capability guidance accepted on the first prompt after preflight compaction", async () => {
+    await replayInstructionDelivery([
+      { kind: "turn", fails: false, compaction: "preflight" },
+      { kind: "turn", fails: false, compaction: "none" },
+    ]);
+  });
+
+  it("is sent exactly when the loaded agent session does not hold the current instructions", async () => {
+    await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 16 }), replayInstructionDelivery), {
+      numRuns: 8,
+      examples: [[[
+        { kind: "edit", instructions: "alpha" }, { kind: "turn", fails: true, compaction: "none" },
+        { kind: "turn", fails: false, compaction: "none" }, { kind: "turn", fails: false, compaction: "none" },
+        { kind: "reload", replaysCompaction: false }, { kind: "turn", fails: false, compaction: "none" },
+        { kind: "restart", replaysCompaction: false }, { kind: "turn", fails: false, compaction: "none" },
+        { kind: "edit", instructions: "" }, { kind: "restart", replaysCompaction: false },
+        { kind: "turn", fails: false, compaction: "none" },
+      ]], [[
+        // The block arrives in the prompt that compacts, so the next one
+        // carries it again; a compaction replayed on load does not.
+        { kind: "edit", instructions: "alpha" }, { kind: "turn", fails: false, compaction: "reported" },
+        { kind: "turn", fails: false, compaction: "none" }, { kind: "turn", fails: false, compaction: "reported" },
+        { kind: "reload", replaysCompaction: true }, { kind: "turn", fails: false, compaction: "none" },
+        { kind: "turn", fails: false, compaction: "none" },
+        { kind: "restart", replaysCompaction: true }, { kind: "turn", fails: false, compaction: "none" },
+      ]], [[
+        // An agent that only reports its context fill: a halving is a
+        // compaction, a dip is not, and a replayed low fill is not.
+        { kind: "edit", instructions: "alpha" }, { kind: "turn", fails: false, compaction: "none" },
+        { kind: "turn", fails: false, compaction: "halved" }, { kind: "turn", fails: false, compaction: "none" },
+        { kind: "turn", fails: false, compaction: "dipped" }, { kind: "turn", fails: false, compaction: "none" },
+        { kind: "reload", replaysCompaction: true }, { kind: "turn", fails: false, compaction: "none" },
+        { kind: "turn", fails: false, compaction: "halved" }, { kind: "turn", fails: false, compaction: "none" },
+      ]]],
+    });
   }, 60_000);
 
   it("is not sent twice when a thread moves to a new agent session with a smaller context", async () => {
@@ -609,6 +708,7 @@ describe("the ACP instruction block", () => {
       if (method === "session/prompt") {
         transport.requests.push({ method, params });
         transport.emitSessionUpdate(String(params!.sessionId), { sessionUpdate: "usage_update", used: fills.shift(), size: 1_000_000 });
+        emitFixtureReply(transport, String(params!.sessionId));
         return { stopReason: "end_turn" };
       }
       return await request(method, params, timeoutMs);
@@ -636,24 +736,24 @@ describe("the ACP instruction block", () => {
     }
   });
 
-  it("costs one write per reported compaction, and none for a repeated report", async () => {
+  it("costs one write when reported compaction invalidates an orientation-only receipt", async () => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const { dbPath, tempDir } = createTempStateDb("pwragent-agent-instructions-budget-");
     roots.push(tempDir);
     const db = StateDb.open(dbPath);
     const store = new AcpSessionStore(db);
-    const transport = new FakeAcpAgentTransport({
-      initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
-      "session/prompt": { stopReason: "end_turn" },
-    });
+    const transport = new HeldPromptTransport();
     const settlement = createAcpPromptSettlement();
-    const client = new AcpAgentClient({ backendId: ACP, store, transport, ...settlement.callbacks });
+    const client = new AcpAgentClient({
+      backendId: ACP, store, transport, ...settlement.callbacks,
+      mcpServers: () => ({ servers: [], readCapabilityOrientation: async () => "PwrAgent capabilities. Search for the live catalog." }),
+    });
     try {
       await client.initialize();
       const { sessionId } = await client.startSession({ cwd: "/repo", executionMode: "default" });
       const protocolSessionId = store.getSession(ACP, sessionId)!.agentSessionId ?? sessionId;
       const turn = async () => {
-        await settlement.finish(client, { sessionId, prompt: "operator text", agentInstructions: "alpha" });
+        await settlement.finish(client, { sessionId, prompt: "operator text" });
         expect(client.hasActiveTurns()).toBe(false);
       };
       await turn();
@@ -666,14 +766,13 @@ describe("the ACP instruction block", () => {
           });
         }
       });
-      // The prompt after it carries the block and records it with the write
-      // every delivery already makes.
+      // The next prompt restores the orientation and records it in the idle write.
       await turn();
       expect(transport.requests.filter((request) => request.method === "session/prompt")
         .map((request) => JSON.stringify(request.params)).at(-1)).toContain(ACP_AGENT_INSTRUCTIONS_OPEN_MARKER);
       expectSqliteWriteBudget({
         budgetFile: "acp-agent-instruction-write-budgets.json",
-        note: "Two reports of one Grok compaction: the first clears the session's delivery record, the second finds nothing to clear; one commit (~12 KB WAL) per compaction, ~0.12 MB/day at 10 compactions a day",
+        note: "Two reports of one Grok compaction clear one orientation-only receipt. One commit (~12 KB WAL) per compaction, ~0.12 MB/day at 10 compactions a day.",
         scenario: "acp-compaction-instruction-redelivery",
         writes,
       });
@@ -741,11 +840,7 @@ describe("the ACP instruction block", () => {
   it("is not sent again when a caller reloads the session with metadata captured before it was sent", async () => {
     const db = openInMemoryStateDb();
     const store = new AcpSessionStore(db);
-    const transport = new FakeAcpAgentTransport({
-      initialize: { protocolVersion: 1, agentCapabilities: {
-        loadSession: true, sessionCapabilities: { close: {} },
-      } },
-    });
+    const transport = new HeldPromptTransport(true);
     const settlement = createAcpPromptSettlement();
     const client = new AcpAgentClient({ backendId: ACP, store, transport, ...settlement.callbacks });
     const prompts = () => transport.requests.filter((request) => request.method === "session/prompt");

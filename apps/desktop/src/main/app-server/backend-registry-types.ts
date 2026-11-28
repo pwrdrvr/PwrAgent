@@ -382,6 +382,7 @@ export type BackendClient = {
     threadId: string;
     onFactoryBuilderConfigReplaced?: () => void;
     agentMemoryContext?: string;
+    additionalContext?: Parameters<CodexAppServerClient["startTurn"]>[0]["additionalContext"];
     parentTurnId?: string;
     rootTurnId?: string;
     input: AppServerTurnInputItem[];
