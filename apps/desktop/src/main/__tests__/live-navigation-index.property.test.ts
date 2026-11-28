@@ -168,7 +168,7 @@ async function compareSequence(ops: readonly { kind: string; id: string; on: boo
 
 it("agrees with full projection after status, pin, archive, parent, seen and reconnect events", async () => {
   await fc.assert(fc.asyncProperty(fc.array(operation, { minLength: 5, maxLength: 18 }), (ops) => compareSequence(ops)),
-    { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+    { numRuns: 5 });
 });
 
 it("serves the last directory until archiving its final member is settled", async () => {
@@ -724,7 +724,7 @@ it("matches the full owner when lifecycle notices overtake a suspended row proje
         .toEqual({ directories: full.directories, activity: activity(full.threads) });
       expect(before.threads[0]!.updatedAt).toBe(2);
     } finally { release.resolve(); f.close(); }
-  }), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+  }), { numRuns: 5 });
 });
 
 it("matches full directories through repeated starts and archives with secondary links and changing activity", async () => {
@@ -766,7 +766,7 @@ it("matches full directories through repeated starts and archives with secondary
       }
       expect(f.directoryPass).not.toHaveBeenCalled();
     } finally { f.close(); }
-  }), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+  }), { numRuns: 5 });
 });
 
 it("publishes once after missing checkout evidence and interleaved archive settle", async () => {
