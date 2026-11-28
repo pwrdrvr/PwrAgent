@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 
 import {
   BASELINE_REL_PATH,
@@ -42,6 +43,14 @@ function run() {
   );
   const fullScan = changed.has(BASELINE_REL_PATH) || changed.has(CHECKER_PATH);
   if (!fullScan && ![...changed].some(isPropertyBudgetTestPath)) return;
+
+  const indexedChecker = git(["cat-file", "blob", `:${CHECKER_PATH}`]);
+  const workingChecker = readFileSync(new URL("./lint-property-budget.mjs", import.meta.url));
+  if (!indexedChecker.equals(workingChecker)) {
+    console.error(`${CHECKER_PATH} does not match Git's index. Make the working copy and index agree, then retry.`);
+    process.exitCode = 1;
+    return;
+  }
 
   const baseline = JSON.parse(git(["show", `:${BASELINE_REL_PATH}`]).toString("utf8"));
   const files = [];

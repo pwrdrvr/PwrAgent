@@ -158,10 +158,13 @@ Run `pnpm lint:property-budget` for the same full scan used by CI. The
 optional pre-commit check uses the same rules and reads the tests and
 baseline from Git's index, so it checks what the commit will contain even
 with partially staged files. It skips unrelated changes and scans all
-staged-tree tests when the checker or baseline changes.
+staged-tree tests when the checker or baseline changes. For a scan to
+run, the working copy of `scripts/lint-property-budget.mjs` must match
+the index.
 
-With Git 2.54 or later, run these commands from the repository root in a
-shell such as Bash or Git Bash to register a configured hook:
+With Git 2.54 or later and no hooks that restage files, run these commands
+from the repository root in a shell such as Bash or Git Bash to register
+a configured hook:
 
 ```sh
 git config --local hook.pwragent-property-budget.command 'if test -f scripts/lint-staged-property-budget.mjs; then node scripts/lint-staged-property-budget.mjs; fi'
@@ -175,10 +178,14 @@ the committing worktree. Branches without the script skip it. Make sure
 `node` is on the committing client's `PATH`, and run a separate
 `pnpm install` in each worktree before committing property tests.
 
-With older Git, add the following to your existing repository-local
-`pre-commit` hook before it exits. With the default hook directory and no
-existing hook, create an executable shell script with a `#!/bin/sh` header
-at the path printed by `git rev-parse --git-path hooks/pre-commit`.
+Git runs configured hooks before the traditional `pre-commit` hook. If
+a hook stages edits, add the budget check at the end of your traditional
+`pre-commit` hook, after staging has finished. Remove any configured
+budget hook using the command below.
+
+Use the traditional hook setup with older Git too. To create a hook,
+add a `#!/bin/sh` header and make the script executable at the path
+printed by `git rev-parse --git-path hooks/pre-commit`.
 
 ```sh
 if test -f scripts/lint-staged-property-budget.mjs; then
