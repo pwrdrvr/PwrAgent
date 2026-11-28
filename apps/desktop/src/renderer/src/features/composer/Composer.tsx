@@ -15582,11 +15582,6 @@ function useComposerController(props: ComposerProps) {
   }
 
   /**
-   * The model pill's props: provider, model, effort and speed in one control.
-   * The provider rail is offered only while starting a thread; a thread's
-   * provider is fixed, so the panel names it instead.
-   */
-  /**
    * The review composer's reviewer: the same model pill as the composer, with
    * a provider rail of the backends that can run a review and the recent
    * reviewers behind its Recent tab. Its picks only patch the review config;
@@ -15712,6 +15707,11 @@ function useComposerController(props: ComposerProps) {
     };
   }
 
+  /**
+   * The model pill's props: provider, model, effort and speed in one control.
+   * The provider rail is offered only while starting a thread; a thread's
+   * provider is fixed, so the panel names it instead.
+   */
   function buildComposerModelSettingsPicker(): Omit<ModelSettingsPickerProps, "id" | "disabled" | "size" | "testId"> | undefined {
     if (!props.launchpad && !props.thread) return undefined;
     const hasModels = Boolean(backend?.launchpadOptions?.models?.length);

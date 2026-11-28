@@ -11217,9 +11217,10 @@ describe("Composer", () => {
     const reviewer = within(reviewTarget);
     expect(modelSettingsPill("Reviewer model", reviewer))
       .toHaveAttribute("data-provider", "codex");
+    const inheritedPanel = within(openModelSettings("Reviewer model", reviewer));
+    expect(inheritedPanel.getByText("Using this thread's settings")).toBeInTheDocument();
     expect(
-      within(openModelSettings("Reviewer model", reviewer))
-        .queryByRole("button", { name: /Use this thread's settings/ })
+      inheritedPanel.queryByRole("button", { name: /Use this thread's settings/ })
     ).not.toBeInTheDocument();
 
     chooseModelSettingsOption("Provider", "Grok", "Reviewer model", reviewer);
@@ -11331,9 +11332,10 @@ describe("Composer", () => {
       within(reviewTarget).getByRole("button", { name: /^Review run mode(?::|$)/ })
     ).toHaveTextContent("PwrAgent Sub Agent");
     // Nothing was picked, so there is nothing to reset.
+    const defaultPanel = within(openModelSettings("Reviewer model", within(reviewTarget)));
+    expect(defaultPanel.getByText("Using the default reviewer")).toBeInTheDocument();
     expect(
-      within(openModelSettings("Reviewer model", within(reviewTarget)))
-        .queryByRole("button", { name: /Use the default reviewer/ })
+      defaultPanel.queryByRole("button", { name: /Use the default reviewer/ })
     ).not.toBeInTheDocument();
 
     await act(async () => {
