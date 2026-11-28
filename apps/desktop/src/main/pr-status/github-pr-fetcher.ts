@@ -7,6 +7,7 @@ import {
   assertStackMergeBaseUnchanged,
   checkGithubStackMerge,
   githubStackLayersAboveNote,
+  recheckDetachedMergeBase,
   type GithubNativeStack,
   type GithubStackMergeCheck,
 } from "../stacks/stack-merge-guard";
@@ -415,6 +416,7 @@ export class GithubPrFetcher {
       const queued = await this.mergeThroughQueue(reference, label, run, checkedBase, checkedHead);
       if (queued) return queued;
     }
+    await recheckDetachedMergeBase(checked, reference.number, this.githubGet(reference, run, signal));
     let output: { stdout: string; stderr?: string };
     try {
       output = await run(["pr", "merge", mergeTarget, `--${params.method}`,

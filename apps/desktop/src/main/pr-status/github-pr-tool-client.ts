@@ -6,7 +6,7 @@ import { promisify } from "node:util";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { discoverGhCommands } from "../settings/gh-discovery";
 import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
-import { assertStackMergeBaseUnchanged, checkGithubStackMerge, githubStackLayersAboveNote, type GithubNativeStack } from "../stacks/stack-merge-guard";
+import { assertStackMergeBaseUnchanged, checkGithubStackMerge, githubStackLayersAboveNote, recheckDetachedMergeBase, type GithubNativeStack } from "../stacks/stack-merge-guard";
 import { GITHUB_ASYNC_MERGE_REQUIRED, runGithubAsyncMerge } from "./github-async-merge";
 import { redactForgeLog, type ForgeCiClient } from "./forge-ci-client";
 import { describeMergeQueueRemoval, describeMergeQueueState } from "@pwragent/shared/pr-merge-queue";
@@ -573,6 +573,7 @@ export class GithubPrToolClient {
           const gate = await readGate();
           if (gate?.required) return await enqueue(gate);
         }
+        await recheckDetachedMergeBase(checked, args.number!, (route) => call("GET", route));
         let result: Payload;
         try {
           result = object(await call("PUT", `/pulls/${args.number}/merge`, { merge_method: method, sha: expectedHead, ...(args.commitTitle ? { commit_title: args.commitTitle } : {}), ...(args.commitMessage !== undefined ? { commit_message: args.commitMessage } : {}) }));
@@ -587,6 +588,7 @@ export class GithubPrToolClient {
             if (expectedHead && recheck.headSha !== expectedHead) {
               throw new ForgeReadError("head_changed", `The pull request's head is no longer ${expectedHead}. Read it again before merging.`);
             }
+            await recheckDetachedMergeBase(recheck, args.number!, (route) => call("GET", route));
             return await mergeAsynchronously(recheck.nativeStack);
           }
           if (error instanceof ForgeReadError && error.code === "conflict") throw new ForgeReadError("head_changed", `The pull request's head is no longer ${expectedHead}. Read it again before merging.`);

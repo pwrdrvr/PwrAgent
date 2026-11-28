@@ -27,6 +27,10 @@ const HISTORY_LIMIT = 16;
 const BASE_LIMIT = 4;
 const BRANCH_PR_LIMIT = 20;
 const COMMIT_PAGE_LIMIT = 64;
+const HEAD_REWRITES = `headRewrites:timelineItems(last:${HISTORY_LIMIT},itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]){
+  pageInfo{hasPreviousPage}
+  nodes{... on HeadRefForcePushedEvent{createdAt beforeCommit{oid}}}
+}`;
 const HISTORY_QUERY = `query PwrAgentStackHistory($owner:String!,$repo:String!,$number:Int!){
   repository(owner:$owner,name:$repo){pullRequest(number:$number){
     baseRefName headRefOid timelineItems(last:${HISTORY_LIMIT},itemTypes:[BASE_REF_CHANGED_EVENT,AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT]){
@@ -34,10 +38,12 @@ const HISTORY_QUERY = `query PwrAgentStackHistory($owner:String!,$repo:String!,$
       nodes{... on BaseRefChangedEvent{createdAt previousRefName currentRefName}
         ... on AutomaticBaseChangeSucceededEvent{createdAt previousRefName:oldBase currentRefName:newBase}}
     }
-    headRewrites:timelineItems(last:${HISTORY_LIMIT},itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]){
-      pageInfo{hasPreviousPage}
-      nodes{... on HeadRefForcePushedEvent{createdAt beforeCommit{oid}}}
-    }
+    ${HEAD_REWRITES}
+  }}
+}`;
+const PARENT_HISTORY_QUERY = `query PwrAgentStackParentHistory($owner:String!,$repo:String!,$number:Int!){
+  repository(owner:$owner,name:$repo){pullRequest(number:$number){
+    headRefName headRefOid state ${HEAD_REWRITES}
   }}
 }`;
 
@@ -115,23 +121,16 @@ async function formerBases(repository: ForgeRepository, child: GithubStackPull, 
   return { windows, rewrites: windows.length ? readHeadRewrites(current?.headRewrites, created) : undefined };
 }
 
-function formerHeads(branch: string, history: BaseHistory): Set<string> | undefined {
-  if (!history.rewrites?.length) return undefined;
-  const heads = new Set<string>();
-  for (const window of history.windows) {
-    if (window.branch !== branch) continue;
-    let witnessed = false;
-    for (const rewrite of history.rewrites) {
-      if (rewrite.at < window.since) continue;
-      // Fast-forwards retain earlier commits. Check the heads before each
-      // rewrite during the base window and the first rewrite after it.
-      heads.add(rewrite.before);
-      witnessed = true;
-      if (rewrite.at > window.until) break;
-    }
-    if (!witnessed) return undefined;
-  }
-  return heads;
+async function readFormerParentRewrites(
+  repository: ForgeRepository, parent: GithubStackPull, graphql: GithubStackGraphql,
+): Promise<HeadRewrite[] | undefined> {
+  const response = await graphql(PARENT_HISTORY_QUERY, { owner: repository.owner, repo: repository.repo, number: parent.number! });
+  const current = (response as { repository?: { pullRequest?: {
+    headRefName?: string; headRefOid?: string; state?: string; headRewrites?: RewriteTimeline;
+  } } })?.repository?.pullRequest;
+  if (!current || current.headRefName !== parent.head?.ref || current.headRefOid !== parent.head?.sha
+    || current.state !== parent.state?.toUpperCase()) return undefined;
+  return readHeadRewrites(current.headRewrites, time(parent.created_at));
 }
 
 /** GitHub supplies historical ref names, not parent identities. Bind a ref to
@@ -140,7 +139,7 @@ function formerHeads(branch: string, history: BaseHistory): Set<string> | undefi
  * merge without attaching that parent's identity to the child. */
 export async function readGithubStackParents(input: {
   repository: ForgeRepository; number: number; child: GithubStackPull; get: Get; graphql: GithubStackGraphql;
-}): Promise<{ parents: StackParent[]; incomplete: boolean }> {
+}): Promise<{ parents: StackParent[]; incomplete: boolean; clearedFormerBase: boolean }> {
   const { repository, number, child, get, graphql } = input;
   const base = child.base?.ref;
   const trunk = child.base?.repo?.default_branch;
@@ -154,6 +153,7 @@ export async function readGithubStackParents(input: {
   if (sources.size > BASE_LIMIT) throw incomplete(number);
   const parents = new Map<number, StackParent>();
   let unresolved = false;
+  let clearedFormerBase = false;
   const repo = `${repository.owner}/${repository.repo}`.toLowerCase();
   const byBranch = new Map<string, GithubStackPull[]>();
   const candidatesFor = async (branch: string, ranges: readonly BaseWindow[]) => {
@@ -211,23 +211,33 @@ export async function readGithubStackParents(input: {
     }
     return comparedRanges.get(tip);
   };
-  const formerBaseRelationship = async (branch: string, parentHead: string): Promise<FormerBaseRelationship> => {
+  const formerBaseRelationship = async (branch: string, parent: GithubStackPull, parentHead: string): Promise<FormerBaseRelationship> => {
     if (base !== trunk || child.stack || !isSha(trunkHead) || !isSha(head)) return undefined;
-    const oldHeads = formerHeads(branch, history);
-    if (!oldHeads?.size) return undefined;
+    const lastRewrite = history.rewrites?.at(-1);
+    const parentOpened = time(parent.created_at);
+    // The PR must have tracked the parent ref throughout every relevant
+    // base window, and the child must have been rewritten since using it.
+    if (!lastRewrite || history.windows.some((window) => window.branch === branch
+      && (parentOpened > window.since || lastRewrite.at < window.since))) return undefined;
     const changed = await commitsOutsideTrunk(trunkHead, head);
     if (!changed?.size) return undefined;
     // A current parent tip in the child's off-trunk range already establishes
     // the dependency. Historical comparisons could exhaust its budget first.
     if (changed.has(parentHead)) return "depends_on_parent";
-    oldHeads.add(parentHead);
-    // Compare lists commits reachable from each head and missing from trunk.
-    // The current and old ranges must be disjoint even when the histories
-    // have several merge bases.
-    for (const oldHead of oldHeads) {
-      if (oldHead === trunkHead) continue;
-      const oldRange = await commitsOutsideTrunk(trunkHead, oldHead);
-      if (!oldRange || [...oldRange].some((commit) => changed.has(commit))) return undefined;
+    const rewrites = await readFormerParentRewrites(repository, parent, graphql);
+    if (!rewrites) return undefined;
+    // Each fast-forward keeps earlier commits reachable from the next tip.
+    // A force push can drop them, so include every pre-push parent tip,
+    // including pushes after retargeting. Child-only commits are immaterial.
+    const parentTips = new Set([parentHead, ...rewrites.map(({ before }) => before)]);
+    for (const tip of parentTips) {
+      if (changed.has(tip)) return "depends_on_parent";
+    }
+    for (const tip of parentTips) {
+      if (tip === trunkHead) continue;
+      const parentRange = await commitsOutsideTrunk(trunkHead, tip);
+      if (!parentRange) return undefined;
+      if ([...parentRange].some((commit) => changed.has(commit))) return "depends_on_parent";
     }
     return "cleared";
   };
@@ -277,15 +287,18 @@ export async function readGithubStackParents(input: {
       unresolved = true;
       continue;
     }
-    const historical = branch === base ? undefined : await formerBaseRelationship(branch, ancestor);
-    if (historical === "cleared") continue;
+    const historical = branch === base ? undefined : await formerBaseRelationship(branch, parent, ancestor);
+    if (historical === "cleared") {
+      clearedFormerBase = true;
+      continue;
+    }
     if (historical !== "depends_on_parent" && !(await includesCommit(ancestor, descendant))) {
       unresolved = true;
       continue;
     }
     parents.set(parent.number!, { number: parent.number!, branch, merged });
   }
-  return { parents: [...parents.values()], incomplete: unresolved };
+  return { parents: [...parents.values()], incomplete: unresolved, clearedFormerBase };
 }
 
 export function githubStackBlock(
