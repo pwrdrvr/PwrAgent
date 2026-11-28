@@ -6,6 +6,7 @@ import {
   modelSettingsOptionNames,
   modelSettingsPill,
   openModelSettings,
+  queryModelSettingsPill,
   speedChoices,
 } from "../../../test/model-settings";
 import {
@@ -11213,25 +11214,20 @@ describe("Composer", () => {
 
     const reviewTarget = screen.getByRole("group", { name: "Review target" });
     // Defaults to the thread's own provider — the row reads as inherited.
+    const reviewer = within(reviewTarget);
+    expect(modelSettingsPill("Reviewer model", reviewer))
+      .toHaveAttribute("data-provider", "codex");
     expect(
-      within(reviewTarget).getByRole("button", { name: /^Review provider(?::|$)/ })
-    ).toHaveAttribute("data-value", "codex");
-    expect(
-      within(reviewTarget).queryByRole("button", {
-        name: "Reset reviewer to thread settings",
-      })
+      within(openModelSettings("Reviewer model", reviewer))
+        .queryByRole("button", { name: /Use this thread's settings/ })
     ).not.toBeInTheDocument();
 
-    fireEvent.click(
-      within(reviewTarget).getByRole("button", { name: /^Review provider(?::|$)/ })
-    );
-    fireEvent.click(screen.getByRole("option", { name: "Grok" }));
+    chooseModelSettingsOption("Provider", "Grok", "Reviewer model", reviewer);
 
-    // Diverging surfaces the reset control rather than restyling the chip.
+    // Diverging offers the way back.
     expect(
-      within(reviewTarget).getByRole("button", {
-        name: "Reset reviewer to thread settings",
-      })
+      within(openModelSettings("Reviewer model", reviewer))
+        .getByRole("button", { name: /Use this thread's settings/ })
     ).toBeInTheDocument();
 
     await act(async () => {
@@ -11327,22 +11323,17 @@ describe("Composer", () => {
     const reviewTarget = screen.getByRole("group", { name: "Review target" });
     // The chip must name the provider that will run. It used to read
     // "OpenAI" while the panel held Claude, which is not a reviewer option.
-    const provider = within(reviewTarget).getByRole("button", {
-      name: /^Review provider(?::|$)/,
-    });
-    expect(provider).toHaveAttribute("data-value", "codex");
-    expect(provider).toHaveTextContent("OpenAI");
-    expect(
-      within(reviewTarget).getByRole("button", { name: /^Review model(?::|$)/ })
-    ).toHaveAttribute("data-value", "gpt-5.6-sol");
+    const pill = modelSettingsPill("Reviewer model", within(reviewTarget));
+    expect(pill).toHaveAttribute("data-provider", "codex");
+    expect(pill).toHaveTextContent("OpenAI");
+    expect(pill).toHaveAttribute("data-model", "gpt-5.6-sol");
     expect(
       within(reviewTarget).getByRole("button", { name: /^Review run mode(?::|$)/ })
     ).toHaveTextContent("PwrAgent Sub Agent");
     // Nothing was picked, so there is nothing to reset.
     expect(
-      within(reviewTarget).queryByRole("button", {
-        name: "Reset reviewer to thread settings",
-      })
+      within(openModelSettings("Reviewer model", within(reviewTarget)))
+        .queryByRole("button", { name: /Use the default reviewer/ })
     ).not.toBeInTheDocument();
 
     await act(async () => {
@@ -11364,7 +11355,7 @@ describe("Composer", () => {
     expect(recordModelSettingsRecent).not.toHaveBeenCalled();
   });
 
-  it("lists reviewer models the way the model chip does: current first, superseded under Other", async () => {
+  it("lists reviewer models the way the model pill does: current first, superseded under Other", async () => {
     const startReview = vi.fn(async () => ({
       backend: "codex" as const,
       threadId: "codex-thread",
@@ -11410,25 +11401,22 @@ describe("Composer", () => {
     fireEvent.keyDown(screen.getByLabelText("Reply"), { key: "Enter" });
 
     const reviewTarget = screen.getByRole("group", { name: "Review target" });
-    fireEvent.click(
-      within(reviewTarget).getByRole("button", { name: /^Review model(?::|$)/ })
-    );
-    const list = screen.getByRole("listbox", { name: /^Review model/ });
+    const reviewer = within(reviewTarget);
+    const panel = openModelSettings("Reviewer model", reviewer);
+    const list = within(panel).getByRole("listbox", { name: "Model" });
     expect(composerDropdownOptionLabels(list)).toEqual([
-      "Other",
       ...CURRENT_CODEX_MODEL_LABELS,
       "Ternary-Bonsai-27B",
     ]);
     expect(within(list).getByRole("group", { name: "PrismML Bonsai (local)" }))
       .toBeInTheDocument();
 
-    fireEvent.click(within(list).getByRole("option", { name: "Other" }));
-    const other = screen.getByRole("listbox", { name: "Review model: Other" });
+    fireEvent.click(within(panel).getByRole("button", { name: "Other" }));
+    const other = within(panel).getByRole("listbox", { name: "Model: Other" });
     expect(composerDropdownOptionLabels(other)).toEqual(SUPERSEDED_CODEX_MODEL_LABELS);
-    fireEvent.click(within(other).getByRole("option", { name: "GPT-5.6-Terra" }));
-    expect(
-      within(reviewTarget).getByRole("button", { name: /^Review model(?::|$)/ })
-    ).toHaveAttribute("data-value", "gpt-5.6-terra");
+    chooseModelSettingsOption("Model", "GPT-5.6-Terra", "Reviewer model", reviewer);
+    expect(modelSettingsPill("Reviewer model", reviewer))
+      .toHaveAttribute("data-model", "gpt-5.6-terra");
 
     await act(async () => {
       fireEvent.click(
@@ -11507,7 +11495,7 @@ describe("Composer", () => {
       pending.shift()?.({ recents: [{ backend: "acp:grok", model: "grok-4" }] });
     });
     expect(
-      screen.getByRole("button", { name: /^Recent reviewer settings(?::|$)/ })
+      within(openModelSettings("Reviewer model")).getByRole("button", { name: "Recent" })
     ).toBeInTheDocument();
 
     // Same component, different owning instance. The remembered combination
@@ -11530,7 +11518,7 @@ describe("Composer", () => {
     openReviewPanel("Reply");
 
     expect(
-      screen.queryByRole("button", { name: /^Recent reviewer settings(?::|$)/ })
+      within(openModelSettings("Reviewer model")).queryByRole("button", { name: "Recent" })
     ).not.toBeInTheDocument();
   });
 
@@ -11587,7 +11575,7 @@ describe("Composer", () => {
     // the row here would accept a reviewer and then drop it.
     const reviewTarget = screen.getByRole("group", { name: "Review target" });
     expect(
-      within(reviewTarget).queryByRole("button", { name: /^Review provider(?::|$)/ })
+      queryModelSettingsPill("Reviewer model", within(reviewTarget))
     ).not.toBeInTheDocument();
   });
 
@@ -11621,7 +11609,7 @@ describe("Composer", () => {
 
     const reviewTarget = screen.getByRole("group", { name: "Review target" });
     expect(
-      within(reviewTarget).queryByRole("button", { name: /^Review provider(?::|$)/ })
+      queryModelSettingsPill("Reviewer model", within(reviewTarget))
     ).not.toBeInTheDocument();
   });
 

@@ -7,7 +7,6 @@ import type { DesktopApi } from "../../../lib/desktop-api";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import {
   codexCatalogWithChoiceArbitrary,
-  expectModelDropdownToList,
   expectModelSettingsToList,
   expectedModelDropdown,
 } from "../../../test/model-catalog";
@@ -107,10 +106,11 @@ describe("composer model picker properties", () => {
         fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "/review" } });
         fireEvent.keyDown(screen.getByLabelText("Reply"), { key: "Enter" });
         const reviewCard = screen.getByRole("group", { name: "Review target" });
-        fireEvent.click(within(reviewCard).getByRole("button", { name: /^Review model(?::|$)/ }));
-        const list = screen.getByRole("listbox", { name: /^Review model/ });
         // A review starts its own thread, so it offers every provider.
-        expectModelDropdownToList(list, "Review model", expectedModelDropdown({ kind: "codex", models }));
+        expectModelSettingsToList(
+          openModelSettings("Reviewer model", within(reviewCard)),
+          expectedModelDropdown({ kind: "codex", models, otherInline: true }),
+        );
       } finally {
         cleanup();
       }

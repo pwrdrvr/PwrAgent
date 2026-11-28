@@ -22,7 +22,6 @@ import {
 import { type BackendModelOption } from "@pwragent/shared/contracts/backend";
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
 import { useReviewCardStart, type ComposerReviewSetup } from "./useReviewCardStart";
-import { ModelDropdown } from "./ModelDropdown";
 import { ModelSettingsPicker, ModelSettingsQuickList, type ModelSettingsPickerProps } from "./ModelSettingsPicker";
 import { AccessPicker } from "./AccessPicker";
 import { useNewThreadRecents } from "./useNewThreadRecents";
@@ -1425,20 +1424,6 @@ function resolveReviewerSelection(params: {
     reasoningEffort: getReasoningEffortValue(summary, model, requestedReasoning),
     summary,
   };
-}
-
-/** Compact "Codex · gpt-5.6-sol · high" label for a remembered combination. */
-function formatReviewerRecentLabel(
-  recent: ModelSettingsRecent,
-  backends?: BackendSummary[],
-): string {
-  return [
-    formatBackendLabel(recent.backend, backends),
-    recent.model,
-    recent.reasoningEffort,
-  ]
-    .filter((part): part is string => Boolean(part))
-    .join(" · ");
 }
 
 function buildReviewBranchPickerOptions(params: {
@@ -15061,110 +15046,7 @@ function useComposerController(props: ComposerProps) {
             <span>Reviewer</span>
             <div className="composer__review-reviewer-chips">
               {reviewerOverridesSupported && !claudeCodeReviewMode ? (
-                <>
-                  <ComposerDropdown
-                    ariaLabel="Review provider"
-                    id="composer-review-provider"
-                    options={reviewerBackendOptions.map((candidate) => ({
-                      label: formatBackendLabel(candidate.kind, props.backends),
-                      value: candidate.kind,
-                    }))}
-                    value={reviewerSelection.backend ?? ""}
-                    onChange={(value) => {
-                      patchReviewer(() => ({
-                        backend: value as AppServerBackendKind,
-                      }));
-                    }}
-                  />
-                  {reviewerModelOptions.length > 0 ? (
-                    <ModelDropdown
-                      ariaLabel="Review model"
-                      id="composer-review-model"
-                      kind={reviewerSelection.backend}
-                      models={reviewerModelOptions}
-                      value={reviewerSelection.model?.id ?? ""}
-                      onChange={(value) => {
-                        patchReviewer((current) => {
-                          const backend =
-                            current?.backend ?? reviewerSelection.backend;
-                          return backend ? { backend, model: value } : current;
-                        });
-                      }}
-                    />
-                  ) : null}
-                  {reviewerReasoningOptions.length > 0 ? (
-                    <ComposerDropdown
-                      ariaLabel="Review reasoning"
-                      id="composer-review-reasoning"
-                      options={reviewerReasoningOptions.map((effort) => ({
-                        label: effort,
-                        value: effort,
-                      }))}
-                      value={reviewerSelection.reasoningEffort ?? ""}
-                      onChange={(value) => {
-                        patchReviewer((current) => {
-                          const backend =
-                            current?.backend ?? reviewerSelection.backend;
-                          if (!backend) {
-                            return current;
-                          }
-                          return {
-                            backend,
-                            ...(reviewerSelection.model?.id
-                              ? { model: reviewerSelection.model.id }
-                              : {}),
-                            reasoningEffort: value,
-                          };
-                        });
-                      }}
-                    />
-                  ) : null}
-                  {resolvableReviewerRecents.length > 0 ? (
-                    <ComposerDropdown
-                      ariaLabel="Recent reviewer settings"
-                      id="composer-review-recents"
-                      options={[
-                        // Sentinel so the trigger reads "Recent" until a
-                        // remembered combination is actually applied; the
-                        // dropdown falls back to the first option whenever the
-                        // value matches nothing.
-                        { label: "Recent", value: "" },
-                        ...resolvableReviewerRecents.map((recent, index) => ({
-                          label: formatReviewerRecentLabel(
-                            recent,
-                            props.backends,
-                          ),
-                          value: String(index),
-                        })),
-                      ]}
-                      tooltip="Reuse a recent reviewer"
-                      value={
-                        activeReviewerRecentIndex >= 0
-                          ? String(activeReviewerRecentIndex)
-                          : ""
-                      }
-                      onChange={(value) => {
-                        const picked = resolvableReviewerRecents[Number(value)];
-                        if (picked) {
-                          patchReviewer(() => picked);
-                        }
-                      }}
-                    />
-                  ) : null}
-                  {reviewerOverridden ? (
-                    <button
-                      type="button"
-                      aria-label="Reset reviewer to thread settings"
-                      className="composer__toggle tooltip-target"
-                      data-tooltip="Reset the reviewer to this thread's provider, model, and reasoning"
-                      onClick={() => {
-                        patchReviewer(() => undefined);
-                      }}
-                    >
-                      ↺
-                    </button>
-                  ) : null}
-                </>
+                <ModelSettingsPicker {...buildReviewerModelSettingsPicker()} />
               ) : null}
               {claudeCodeReviewMode ? (
                 <ClaudeCodeReviewEffort
@@ -15704,6 +15586,132 @@ function useComposerController(props: ComposerProps) {
    * The provider rail is offered only while starting a thread; a thread's
    * provider is fixed, so the panel names it instead.
    */
+  /**
+   * The review composer's reviewer: the same model pill as the composer, with
+   * a provider rail of the backends that can run a review and the recent
+   * reviewers behind its Recent tab. Its picks only patch the review config;
+   * the thread's own settings stay as they are.
+   */
+  function buildReviewerModelSettingsPicker(): ModelSettingsPickerProps {
+    const reviewerBackend = reviewerSelection.backend;
+    const modelOf = (
+      summary: BackendSummary | undefined,
+      id: string | undefined,
+    ): ModelOption | undefined =>
+      summary?.launchpadOptions?.models?.find((candidate) => candidate.id === id);
+    const { stops, hasModelDefault } = splitEffortChoices(reviewerReasoningOptions);
+    const threadSummary = props.backends?.find(
+      (candidate) => candidate.kind === props.thread?.source,
+    );
+    // A thread whose provider cannot review falls back to another provider's
+    // defaults, so "this thread's settings" would name the wrong thing.
+    const threadReviews = !threadSummary || threadSummary.capabilities.startReview === true;
+    return {
+      id: "composer-review-model-settings",
+      ariaLabel: "Reviewer model",
+      testId: "composer-review-model-settings",
+      // The rim says the reviewer differs from what Reset puts back.
+      changed: reviewerOverridden,
+      provider: {
+        label: reviewerBackend
+          ? formatOwnerProviderLabel(reviewerBackend, reviewerSelection.model?.id, props.backends)
+          : "Reviewer",
+        showInPill: true,
+        choices: {
+          options: reviewerBackendOptions.map((candidate) => ({
+            value: candidate.kind,
+            label: formatBackendLabel(candidate.kind, props.backends),
+          })),
+          value: reviewerBackend ?? "",
+          onChange: (value) => {
+            patchReviewer(() => ({ backend: value as AppServerBackendKind }));
+          },
+        },
+      },
+      model: {
+        value: reviewerSelection.model?.id ?? "",
+        label: reviewerSelection.model?.label ?? reviewerSelection.model?.id ?? "Default model",
+        kind: reviewerBackend,
+        models: reviewerModelOptions,
+        emptyOptions: [{ value: "", label: "Default model" }],
+        disabled: reviewerModelOptions.length === 0,
+        onChange: (value) => {
+          patchReviewer((current) => {
+            const backend = current?.backend ?? reviewerBackend;
+            return backend ? { backend, model: value } : current;
+          });
+        },
+      },
+      ...(stops.length > 0 || hasModelDefault ? {
+        effort: {
+          stops,
+          value: reviewerSelection.reasoningEffort,
+          ...(hasModelDefault ? { defaultOption: { value: MODEL_DEFAULT_EFFORT, label: "Default" } } : {}),
+          onChange: (reasoningEffort: string) => {
+            patchReviewer((current) => {
+              const backend = current?.backend ?? reviewerBackend;
+              if (!backend) {
+                return current;
+              }
+              return {
+                backend,
+                ...(reviewerSelection.model?.id
+                  ? { model: reviewerSelection.model.id }
+                  : {}),
+                reasoningEffort,
+              };
+            });
+          },
+        },
+      } : {}),
+      // The row stays while the reviewer already matches, so the panel keeps
+      // its height as the operator moves between providers.
+      reset: {
+        label: threadReviews ? "Use this thread's settings" : "Use the default reviewer",
+        currentLabel: threadReviews ? "Using this thread's settings" : "Using the default reviewer",
+        current: !reviewerOverridden,
+        onSelect: () => {
+          patchReviewer(() => undefined);
+        },
+      },
+      ...(resolvableReviewerRecents.length > 0 ? {
+        recents: {
+          content: (close: () => void) => (
+            <ModelSettingsQuickList
+              label="Recent reviewers"
+              sections={[{
+                heading: { title: "Recent", detail: "reviews" },
+                rows: resolvableReviewerRecents.map((recent, index) => {
+                  const summary = reviewerBackendOptions.find(
+                    (candidate) => candidate.kind === recent.backend,
+                  );
+                  const model = modelOf(summary, recent.model) ?? getDefaultModelOption(summary);
+                  const efforts = getReasoningEffortsForModel(summary, model);
+                  return {
+                    // Identity is the list position, not the label: the store
+                    // dedupes on a wider tuple than the row shows.
+                    key: `reviewer-recent-${index}`,
+                    provider: formatOwnerProviderLabel(recent.backend, recent.model, props.backends),
+                    model: model?.label ?? recent.model ?? "Default model",
+                    ...(recent.reasoningEffort ? {
+                      effort: recent.reasoningEffort,
+                      effortStops: splitEffortChoices(efforts).stops,
+                    } : {}),
+                    selected: index === activeReviewerRecentIndex,
+                    onPick: () => {
+                      patchReviewer(() => recent);
+                      close();
+                    },
+                  };
+                }),
+              }]}
+            />
+          ),
+        },
+      } : {}),
+    };
+  }
+
   function buildComposerModelSettingsPicker(): Omit<ModelSettingsPickerProps, "id" | "disabled" | "size" | "testId"> | undefined {
     if (!props.launchpad && !props.thread) return undefined;
     const hasModels = Boolean(backend?.launchpadOptions?.models?.length);

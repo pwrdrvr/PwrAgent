@@ -130,17 +130,16 @@ test("captures the model pickers this change touched", async () => {
       const reviewCard = page.getByRole("group", { name: "Review target" });
       await expect(reviewCard).toBeVisible();
       await dismissNotices();
-      await reviewCard.getByRole("button", { name: /^Review model(?::|$)/ }).click();
-      const list = page.getByRole("listbox", { name: /^Review model/ }).first();
-      await expect(list).toBeVisible();
-      await captureRegion(page, "review-card.png", [reviewCard, list]);
+      await reviewCard.getByRole("button", { name: /^Reviewer model(?::|$)/ }).click();
+      const panel = page.locator(".model-settings__panel").first();
+      await expect(panel).toBeVisible();
+      await captureRegion(page, "review-card.png", [reviewCard, panel]);
 
-      const other = list.getByRole("option", { name: /^Other/ });
+      const other = panel.getByRole("button", { name: "Other", exact: true });
       if (await other.count()) {
         await other.click();
-        const otherList = page.getByRole("listbox", { name: /: Other/ });
-        await expect(otherList).toBeVisible();
-        await captureRegion(page, "review-card-other.png", [reviewCard, list, otherList]);
+        await expect(panel.getByRole("listbox", { name: "Model: Other" })).toBeVisible();
+        await captureRegion(page, "review-card-other.png", [reviewCard, panel]);
       }
       await page.keyboard.press("Escape");
       await page.keyboard.press("Escape");
