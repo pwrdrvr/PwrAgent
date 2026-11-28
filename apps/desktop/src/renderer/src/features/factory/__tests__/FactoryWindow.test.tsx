@@ -430,6 +430,34 @@ it.each([false, true])("reconciles linked A when reading B from a page with trun
   expect(read.mock.calls.map(([args]) => args.selection?.number)).toEqual([undefined, undefined, 1, 1, 2]);
 });
 
+it.each([
+  { linked: false, revision: { headOid, baseOid: nextBase } },
+  { linked: true, revision: { headOid, baseOid: nextBase }, notice: "The local and published target bases differ" },
+  { linked: true, revision: { headOid: "d".repeat(40), baseOid }, notice: "The local and published heads differ" },
+  { linked: true, revision: null, notice: "Local branch and target observed" },
+])("invalidates cached PR evidence on a different row's read ($linked, $notice)", async ({ linked, revision, notice }) => {
+  const { read } = depot(2);
+  await load();
+  if (linked) await confirmPublication(read);
+  else await click(prRow(1));
+  const oldStatus = linked ? "Checks failed" : "Checks in progress";
+  expect(prRow(1)).toHaveTextContent(oldStatus);
+
+  const page = list(2);
+  page.pullRequests[0] = { ...page.pullRequests[0]!, revision };
+  const late = Promise.withResolvers<FactoryProjectProjection>();
+  read.mockReturnValueOnce(late.promise);
+  await click(prRow(2));
+  await act(async () => { late.resolve({ ...selectionResponse(2), pullRequests: page.pullRequests }); });
+
+  expect(prRow(1)).not.toHaveTextContent(oldStatus);
+  if (linked) {
+    expect(screen.getByRole("button", { name: /^fix\/focus/ })).toHaveTextContent(notice!);
+  }
+  await click(prRow(1));
+  expect(read.mock.lastCall?.[0].selection).toMatchObject({ number: 1, expected: { headOid, baseOid } });
+});
+
 it("displays inventory, PR evidence and local branch times from their own observations", async () => {
   const { read } = depot(2);
   await load();

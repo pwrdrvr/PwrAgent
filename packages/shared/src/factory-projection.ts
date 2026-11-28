@@ -48,6 +48,8 @@ export interface FactoryProjectPullRequest {
   lifecycle: "open" | "closed" | "merged";
   draft: boolean;
   firstParty: boolean;
+  /** First-party head and target, or null when GitHub could not confirm the pair. */
+  revision?: { headOid: string; baseOid: string } | null;
 }
 
 export type FactoryReceiptStatus =
