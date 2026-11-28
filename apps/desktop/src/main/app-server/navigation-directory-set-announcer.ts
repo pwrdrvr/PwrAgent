@@ -1,5 +1,5 @@
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
-import type { NavigationDirectorySummary } from "@pwragent/shared/contracts/navigation";
+import type { NavigationDirectorySummary, NavigationIdentity } from "@pwragent/shared/contracts/navigation";
 import {
   NAVIGATION_DIRECTORY_SET_CHANGED_METHOD,
   NAVIGATION_LIVE_INDEX_RECONCILED_METHOD,
@@ -18,6 +18,7 @@ export const DIRECTORY_SET_RECHECK_INTERVAL_MS = 5 * 60_000;
 const DIRECTORY_SET_SETTLE_MS = 250;
 
 export type DirectorySetChangeReason = "changed" | "subscribed";
+type DirectorySetRebuild = { refreshProviders: boolean; reuseLive?: true };
 
 /**
  * The fields a viewer matches a project on, and nothing that changes with
@@ -62,6 +63,17 @@ export function directorySetMayHaveChanged(event: AgentEvent): boolean {
     );
 }
 
+/** These notices also reach the live owner. An invalidation without the
+ * original lifecycle event needs the ordinary directory-set discovery. */
+export function canReuseLiveDirectorySet(event: AgentEvent, containsThread: (ref: NavigationIdentity) => boolean): boolean {
+  if (event.federationTarget?.scope === "remote") return false;
+  const { method, params } = event.notification;
+  return method === "thread/started" || method === "thread/archived" || method === "thread/deleted" || method === "thread/unarchived"
+    || (method === "thread/pin/added" && typeof params.threadId === "string"
+      && containsThread({ backend: event.backend, threadId: params.threadId }))
+    || (method === "navigation/threadDirectories/updated" && params.reason === "thread-created");
+}
+
 /**
  * Tells `directory_set` subscribers when this owner's directory set changes,
  * so a viewer can trust an index it read for as long as no announcement
@@ -84,12 +96,12 @@ export class NavigationDirectorySetAnnouncer {
   private settleTimer: ReturnType<typeof setTimeout> | undefined;
   private recheckTimer: ReturnType<typeof setInterval> | undefined;
   private rebuilding = false;
-  private pending: { refreshProviders: boolean } | undefined;
+  private pending: DirectorySetRebuild | undefined;
 
   constructor(private readonly options: {
     publish: (reason: DirectorySetChangeReason) => void;
-    rebuild: (options: { refreshProviders: boolean }) => Promise<unknown>;
-    subscribeInputs: (changed: () => void) => () => void;
+    rebuild: (options: DirectorySetRebuild) => Promise<unknown>;
+    subscribeInputs: (changed: (reuseLive?: boolean) => void) => () => void;
     onRebuildError?: (error: unknown) => void;
     recheckIntervalMs?: number;
     settleMs?: number;
@@ -111,9 +123,11 @@ export class NavigationDirectorySetAnnouncer {
     }
     this.watched = watched;
     if (watched) {
-      this.unsubscribeInputs = this.options.subscribeInputs(() => this.schedule(false));
+      this.unsubscribeInputs = this.options.subscribeInputs((reuseLive) => this.schedule({
+        refreshProviders: false, ...(reuseLive && { reuseLive: true }),
+      }));
       this.recheckTimer = setInterval(
-        () => this.schedule(true),
+        () => this.schedule({ refreshProviders: true }),
         this.options.recheckIntervalMs ?? DIRECTORY_SET_RECHECK_INTERVAL_MS,
       );
       this.recheckTimer.unref?.();
@@ -132,11 +146,14 @@ export class NavigationDirectorySetAnnouncer {
     this.setWatched(false);
   }
 
-  private schedule(refreshProviders: boolean): void {
+  private schedule(request: DirectorySetRebuild): void {
     if (!this.watched) {
       return;
     }
-    this.pending = { refreshProviders: refreshProviders || Boolean(this.pending?.refreshProviders) };
+    const prior = this.pending;
+    const refreshProviders = request.refreshProviders || Boolean(prior?.refreshProviders);
+    const reuseLive = !refreshProviders && request.reuseLive && (!prior || prior.reuseLive);
+    this.pending = { refreshProviders, ...(reuseLive && { reuseLive: true }) };
     if (this.settleTimer || this.rebuilding) {
       return;
     }
@@ -163,11 +180,11 @@ export class NavigationDirectorySetAnnouncer {
     // An input that changed during the build may not be in it.
     const next = this.takePending();
     if (next) {
-      this.schedule(next.refreshProviders);
+      this.schedule(next);
     }
   }
 
-  private takePending(): { refreshProviders: boolean } | undefined {
+  private takePending(): DirectorySetRebuild | undefined {
     const pending = this.pending;
     this.pending = undefined;
     return pending;
