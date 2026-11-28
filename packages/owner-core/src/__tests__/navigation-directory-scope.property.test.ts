@@ -69,6 +69,101 @@ it("withdraws authority at membership ingress and never revives it from an overt
   }));
 });
 
+it("matches a complete scan when archiving one of two members sharing a checkout path", () => {
+  const index = population([1]);
+  const first = index.threads[0]!;
+  const second = { ...first, id: "second" };
+  const scopes = new NavigationDirectoryScope();
+  const key = index.directories[0]!.key;
+  const started = { backend: second.source, notification: { method: "thread/started", params: { thread: second } } } as AgentEvent;
+  const git = change(first, "navigation/threadGitWorkingState/updated");
+  scopes.remember(index, scopes.checkpoint());
+  scopes.invalidate(started);
+  expect(scopes.forEvent(git)).toBeUndefined();
+  expect(scopes.rememberLifecycle(scopes.checkpoint(), second, key, true)).toBe(true);
+  expect(scopes.forEvent(change(second))?.directoryKeys).toEqual([key]);
+  scopes.invalidate(change(first, "thread/archived"));
+  expect(scopes.rememberLifecycle(scopes.checkpoint(), first, key, false)).toBe(true);
+  expect(scopes.forEvent(change(first))).toBeUndefined();
+  expect(scopes.forEvent(git)?.directoryKeys).toEqual([key]);
+  scopes.invalidate(change(second, "thread/archived"));
+  const overtaken = scopes.checkpoint();
+  scopes.invalidate(change(first, "thread/parent/set"));
+  expect(scopes.rememberLifecycle(overtaken, second, key, false)).toBe(false);
+  expect(scopes.rememberLifecycle(scopes.checkpoint(), second, key, false)).toBe(false);
+  expect(scopes.forEvent(git)).toBeUndefined();
+});
+
+it("removes the archived row's recorded working path after a different owner observation", () => {
+  const index = population([1, 1]);
+  const [archived, survivor] = index.threads as [NavigationThreadSummary, NavigationThreadSummary];
+  const scopes = new NavigationDirectoryScope();
+  const key = index.directories[0]!.key;
+  scopes.remember(index, scopes.checkpoint());
+  scopes.invalidate(change(archived, "thread/archived"));
+  // A live checkout read can disagree with the last full visibility scan.
+  // Removing this identity must never subtract the survivor's path.
+  const live = { ...archived, projectKey: survivor.projectKey };
+  expect(scopes.rememberLifecycle(scopes.checkpoint(), live, key, false)).toBe(true);
+  const full = new NavigationDirectoryScope();
+  const archivedKey = buildThreadIdentityKey(archived.source, archived.id);
+  full.remember({ ...index, threads: [survivor], directories: index.directories.map((directory) => ({
+    ...directory, threadKeys: directory.threadKeys.filter((id) => id !== archivedKey),
+  })) }, full.checkpoint());
+  for (const row of [archived, survivor]) {
+    const git = change(row, "navigation/threadGitWorkingState/updated");
+    expect(scopes.forEvent(git)).toEqual(full.forEvent(git));
+  }
+});
+
+it("matches full scope across lifecycle redelivery and shared working paths", () => {
+  const operation = fc.record({
+    slot: fc.integer({ min: 0, max: 3 }), added: fc.boolean(), redeliver: fc.boolean(),
+    path: fc.integer({ min: 0, max: 2 }), livePath: fc.integer({ min: 0, max: 2 }),
+    folder: fc.option(fc.integer({ min: 0, max: 1 }), { nil: undefined }),
+  });
+  fc.assert(fc.property(fc.array(operation, { minLength: 5, maxLength: 20 }), (operations) => {
+    const index = population([0, 0, 0, 0]);
+    const active = new Map<number, { row: NavigationThreadSummary; directory?: number }>();
+    const scope = new NavigationDirectoryScope();
+    const fullIndex = (): NavigationQueryIndex => ({
+      ...index,
+      threads: [...active.values()].map(({ row }) => row),
+      directories: index.directories.map((directory, i) => ({
+        ...directory, threadKeys: [...active.values()].flatMap(({ row, directory }) => directory === i
+          ? [buildThreadIdentityKey(row.source, row.id)] : []),
+      })),
+    });
+    scope.remember(fullIndex(), scope.checkpoint());
+    for (const { slot, added, redeliver, path, livePath, folder } of operations) {
+      const before = active.get(slot);
+      const row = before?.row ?? { ...index.threads[slot]!, projectKey: `/worktree-${path}` };
+      const directory = before ? before.directory : folder;
+      const event = added
+        ? { backend: row.source, notification: { method: "thread/started", params: { threadId: row.id } } } as AgentEvent
+        : change(row, "thread/archived");
+      scope.invalidate(event);
+      if (redeliver) scope.invalidate(event);
+      expect(scope.forEvent(change(row))).toBeUndefined();
+      const changed = added !== Boolean(before);
+      const observed = added ? row : { ...row, projectKey: `/worktree-${livePath}` };
+      const accepted = scope.rememberLifecycle(scope.checkpoint(), observed,
+        directory === undefined ? undefined : index.directories[directory]!.key, added);
+      expect(accepted).toBe(changed);
+      if (changed && added) active.set(slot, { row, directory });
+      else if (changed) active.delete(slot);
+      else scope.remember(fullIndex(), scope.checkpoint());
+
+      const full = new NavigationDirectoryScope();
+      full.remember(fullIndex(), full.checkpoint());
+      for (const query of [...index.threads.map((row) => change(row)), ...[0, 1, 2].map((path) =>
+        change({ ...row, projectKey: `/worktree-${path}` }, "navigation/threadGitWorkingState/updated"))]) {
+        expect(scope.forEvent(query)?.directoryKeys.toSorted()).toEqual(full.forEvent(query)?.directoryKeys.toSorted());
+      }
+    }
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});
+
 it("omits unknown identities, membership changes, foreign owners and scopes over the exact UTF-8 wire budget", () => {
   const index = population([1]);
   const scopes = new NavigationDirectoryScope();
