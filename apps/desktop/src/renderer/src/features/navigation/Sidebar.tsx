@@ -197,6 +197,7 @@ import { ProjectIndex, type ProjectIndexEntry } from "./ProjectIndex";
 import { projectTurnMarks } from "./project-index";
 import { ForgeAutomationDialog } from "../forge-automation/ForgeAutomationDialog";
 import { SettleUnpinnedDialog } from "./SettleUnpinnedDialog";
+import { bulkSettleTargets } from "./bulk-settle";
 import {
   threadSettleOffered,
   threadSettleRefusal,
@@ -3821,7 +3822,6 @@ function SidebarContent(props: SidebarProps) {
   const bulkHasManagementActions = Boolean(
     (bulkUnlinkableThreads.length > 0
       && (props.onUnlinkThreads || props.onSetThreadParent)) ||
-      bulkArchivableThreads.length > 0 ||
       bulkCanMarkRead,
   );
   const bulkThreadLinks = uniqueContextMenuValues(
@@ -4625,6 +4625,16 @@ function SidebarContent(props: SidebarProps) {
         {federationLabel ? null : props.footerStatus}
 
         {(function renderThreadContextMenu() {
+          // A selection settles as the single menu does, tray by tray.
+          const bulkSettle = contextMenuIsBulk && props.onSetThreadSettled
+            ? bulkSettleTargets(contextMenuThreads, navigationThreadByKey, threadCanSettle)
+            : undefined;
+          const settleThreads = (threads: NavigationThreadSummary[], settled: boolean): void => {
+            setContextMenu(undefined);
+            void revealHoverStableSnapshot(async () => {
+              for (const thread of threads) await props.onSetThreadSettled?.(thread, settled);
+            });
+          };
           return (
             contextMenu ? (
               <div
@@ -4646,10 +4656,9 @@ function SidebarContent(props: SidebarProps) {
                 onClick={(event) => event.stopPropagation()}
               >
                 {contextMenuIsBulk ? (
-                  <>
-                    {bulkRemovableRemotePins.length > 0 ? (
-                      <>
-                        <div className="thread-context-menu__section">
+                  joinMenuSections([
+                    bulkRemovableRemotePins.length > 0 ? (
+                        <div key="remote-pins" className="thread-context-menu__section">
                           <button
                             aria-label={`Remove ${formatThreadCount(bulkRemovableRemotePins.length)} from My List. Threads on their owning instances are untouched.`}
                             className="thread-context-menu__button--stacked"
@@ -4663,11 +4672,9 @@ function SidebarContent(props: SidebarProps) {
                             </span>
                           </button>
                         </div>
-                        <div className="thread-context-menu__separator" role="separator" />
-                      </>
-                    ) : null}
-                    {bulkHasPinActions ? (
-                      <div className="thread-context-menu__section">
+                    ) : null,
+                    bulkHasPinActions ? (
+                      <div key="pin" className="thread-context-menu__section">
                         {bulkPinnedThreads.length > 0 ? (
                           <button
                             role="menuitem"
@@ -4687,12 +4694,67 @@ function SidebarContent(props: SidebarProps) {
                           </button>
                         ) : null}
                       </div>
-                    ) : null}
-                    {bulkHasPinActions && bulkHasManagementActions ? (
-                      <div className="thread-context-menu__separator" role="separator" />
-                    ) : null}
-                    {bulkHasManagementActions ? (
-                      <div className="thread-context-menu__section">
+                    ) : null,
+                    // Settle, Unsettle and Archive put threads away, as in
+                    // the single thread's menu.
+                    bulkSettle?.settle.length || bulkSettle?.unsettle.length || bulkSettle?.working
+                      || bulkArchivableThreads.length > 0 ? (
+                      <div key="put-away" className="thread-context-menu__section">
+                        {bulkSettle?.settle.length ? (
+                          <button
+                            aria-label={bulkSettle.working
+                              ? `Settle ${formatThreadCount(bulkSettle.settle.length)}. Skips ${formatThreadCount(bulkSettle.working).toLowerCase()} working`
+                              : undefined}
+                            className={bulkSettle.working ? "thread-context-menu__button--stacked" : undefined}
+                            role="menuitem"
+                            type="button"
+                            onClick={() => settleThreads(bulkSettle.settle, true)}
+                          >
+                            <span>Settle {formatThreadCount(bulkSettle.settle.length)}</span>
+                            {bulkSettle.working ? (
+                              <span className="thread-context-menu__item-detail">
+                                Skips {formatThreadCount(bulkSettle.working).toLowerCase()} working
+                              </span>
+                            ) : null}
+                          </button>
+                        ) : bulkSettle?.working ? (
+                          <button
+                            aria-disabled="true"
+                            className="thread-context-menu__button--stacked"
+                            role="menuitem"
+                            type="button"
+                            onClick={(event) => event.preventDefault()}
+                          >
+                            <span>Settle</span>
+                            <span className="thread-context-menu__item-detail">
+                              {formatThreadCount(bulkSettle.working)} working; settle them once idle
+                            </span>
+                          </button>
+                        ) : null}
+                        {bulkSettle?.unsettle.length ? (
+                          <button
+                            role="menuitem"
+                            type="button"
+                            onClick={() => settleThreads(bulkSettle.unsettle, false)}
+                          >
+                            Unsettle {formatThreadCount(bulkSettle.unsettle.length)}
+                          </button>
+                        ) : null}
+                        {bulkArchivableThreads.length > 0 ? (
+                          <button
+                            role="menuitem"
+                            type="button"
+                            onClick={() =>
+                              archiveThreadsFromContextMenu(bulkArchivableThreads)
+                            }
+                          >
+                            Archive {formatThreadCount(bulkArchivableThreads.length)}
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null,
+                    bulkHasManagementActions ? (
+                      <div key="manage" className="thread-context-menu__section">
                         {bulkCanMarkRead ? (
                           <button
                             role="menuitem"
@@ -4715,23 +4777,9 @@ function SidebarContent(props: SidebarProps) {
                             Parent
                           </button>
                         ) : null}
-                        {bulkArchivableThreads.length > 0 ? (
-                          <button
-                            role="menuitem"
-                            type="button"
-                            onClick={() =>
-                              archiveThreadsFromContextMenu(bulkArchivableThreads)
-                            }
-                          >
-                            Archive {formatThreadCount(bulkArchivableThreads.length)}
-                          </button>
-                        ) : null}
                       </div>
-                    ) : null}
-                    {bulkHasPinActions || bulkHasManagementActions ? (
-                      <div className="thread-context-menu__separator" role="separator" />
-                    ) : null}
-                    <div className="thread-context-menu__section">
+                    ) : null,
+                    <div key="copy" className="thread-context-menu__section">
                       <button
                         role="menuitem"
                         type="button"
@@ -4764,8 +4812,8 @@ function SidebarContent(props: SidebarProps) {
                           Copy Branch Names
                         </button>
                       ) : null}
-                    </div>
-                  </>
+                    </div>,
+                  ])
                 ) : (
                   joinMenuSections([
                     contextMenu.openIn?.targets.length ? (

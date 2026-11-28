@@ -214,6 +214,10 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     Unpinned divider) lists the idle Unpinned roots by title as the owner
     counts them, says how many busy ones stay, and settles exactly the
     confirmed list in one commit. The owner skips any that changed since.
+  - A menu for several selected threads offers Settle and Unsettle beside
+    Archive. A selected sub-thread whose selected parent is also settled goes
+    with that parent's tray instead of being settled on its own, and a thread
+    whose tray works is left alone; the item says how many.
   - Federation: `thread_settle_snooze` plus a `thread_navigation` grant.
     Without both, a peer's rows offer no Settle and its projects draw no
     Settled section. Requests are new `backend.setThreadSettledV1` and

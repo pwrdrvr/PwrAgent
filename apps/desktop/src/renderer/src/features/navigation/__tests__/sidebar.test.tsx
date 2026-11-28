@@ -5914,6 +5914,36 @@ describe("Sidebar", () => {
     expect(onArchiveThread.mock.calls).toEqual([[target], [added]]);
   });
 
+  it("settles a selection beside its Archive, a tray once, and skips a working thread", async () => {
+    // A selection offered Archive and Unlink but no Settle.
+    const [parent, child, root, busy] = ["Parent", "Child", "Root", "Busy"].map((title, index) => ({
+      ...sharedThread, id: `thread-${index}`, title, updatedAt: sharedThread.updatedAt - index,
+      inbox: { inInbox: false },
+    })) as [NavigationThreadSummary, NavigationThreadSummary, NavigationThreadSummary, NavigationThreadSummary];
+    const threads = [parent, { ...child, parentThreadId: parent.id }, root, { ...busy, threadStatus: "active" as const }];
+    const onSetThreadSettled = vi.fn(async () => undefined);
+    render(<Sidebar backends={backends} browseMode="recents" directories={directories}
+      inboxThreads={threads} threads={threads} loading={false}
+      onArchiveThread={async () => undefined} onSetThreadSettled={onSetThreadSettled}
+      onSetThreadParent={async () => undefined}
+      onSelectThread={() => undefined} onBrowseModeChange={() => undefined}
+      onCreateThread={async () => undefined} onOpenLaunchpad={async () => undefined} />);
+
+    const row = (title: string) => screen.getByRole("button", { name: title });
+    for (const title of ["Parent", "Child", "Root", "Busy"]) fireEvent.click(row(title), { metaKey: true });
+    fireEvent.contextMenu(row("Root"));
+    const menu = screen.getByRole("menu", { name: "Actions for 4 threads selected" });
+    const shape = [...menu.children].map((node) => node.getAttribute("role") === "separator"
+      ? "|" : [...node.querySelectorAll("[role^='menuitem']")].map((item) => item.querySelector("span")?.textContent ?? item.textContent));
+    // The child goes with its parent's tray; the working thread stays.
+    expect(shape).toContainEqual(["Settle 2 Threads", "Archive 4 Threads"]);
+    expect(shape.filter((part) => part === "|")).toHaveLength(shape.length >> 1);
+    expect(within(menu).getByRole("menuitem", { name: "Settle 2 Threads. Skips 1 thread working" })).toBeInTheDocument();
+    await act(async () => { fireEvent.click(within(menu).getByRole("menuitem", { name: /^Settle 2 Threads/ })); });
+    expect(onSetThreadSettled.mock.calls.map(([thread, settled]) => [(thread as NavigationThreadSummary).id, settled]))
+      .toEqual([[parent.id, true], [root.id, true]]);
+  });
+
   it("limits each batch action to its compatible thread subset", async () => {
     const onSetThreadParent = vi.fn(async () => undefined);
     const onSetThreadPin = vi.fn(async () => undefined);
