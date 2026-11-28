@@ -43,6 +43,7 @@ import { isThreadActive, isThreadAwaitingReview, isThreadRemoteWork } from "./Th
 import { isFederationViewerWindow } from "../../lib/federation-window";
 import { useThreadPinOrdering, type ThreadPinScope } from "./useThreadPinOrdering";
 import {
+  indexStartingSubthreads,
   interleaveStartingSubthreads,
   isSubthreadLaunchpadDraft,
   selectUnlandedStartingThreads,
@@ -315,7 +316,8 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
   const visitingLabelId = useId();
   const startingSubthreads = startingThreads.filter((creation) =>
     creation.parentThreadKey && renderedThreadKeys.has(creation.parentThreadKey));
-  const startingRootThreads = startingThreads.filter((creation) => !startingSubthreads.includes(creation));
+  const startsInTray = indexStartingSubthreads(startingSubthreads);
+  const startingRootThreads = startingThreads.filter((creation) => !creation.parentThreadKey || !renderedThreadKeys.has(creation.parentThreadKey));
   // The list's section exists only under a drawn Pinned group: with no pin
   // the list is all there is, and folding it would leave the lens blank.
   const listSection = props.listSection;
@@ -376,7 +378,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
       trayKey: parentKey,
       subtree: children,
       depthOf: trays.depth,
-      creations: startingSubthreads,
+      creations: startingSubthreads.length ? startsInTray(parentKey, children.map(threadSummaryIdentityKey)) : [],
     });
     // A starting child opens its tray: the created thread does the same when
     // it lands, so the row is already where it will be.

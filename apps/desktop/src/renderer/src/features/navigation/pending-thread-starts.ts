@@ -1,5 +1,5 @@
 import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
-import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey, type NavigationQueryPage } from "@pwragent/shared/contracts/navigation";
 import type {
   AppServerBackendKind,
   AppServerPendingThreadStartReport,
@@ -82,6 +82,10 @@ export function retirePendingThreadStart(
     : starts;
 }
 
+// The entry array is immutable. Page admission is evaluated separately on
+// each read, because the same entries can become stale or leave the window.
+const threadKeysByPageEntries = new WeakMap<NavigationQueryPage["entries"], ReadonlySet<string>>();
+
 /** A reply, exact lookup or empty refresh cannot replace a starting row.
  * Only an admitted collection page carrying the row (or an archive) can. */
 export function settledStartingThreadKeys(keys: ReadonlySet<string>, params: {
@@ -90,19 +94,32 @@ export function settledStartingThreadKeys(keys: ReadonlySet<string>, params: {
   loadedRows: { has: (key: string) => boolean } | undefined;
   archivedThreadKeys: ReadonlySet<string>;
 }): Set<string> {
-  const settled = new Set([...keys].filter((key) => params.archivedThreadKeys.has(key)));
-  if (!params.loadedRows || settled.size === keys.size) return settled;
+  const settled = new Set<string>();
+  const candidates = new Set<string>();
+  for (const key of keys) {
+    if (params.archivedThreadKeys.has(key)) settled.add(key);
+    else if (params.loadedRows?.has(key)) candidates.add(key);
+  }
+  if (!candidates.size) return settled;
   for (const [id, { state, restoredFromCache }] of params.resources) {
     const kind = state.request.query.kind;
     if (kind !== "lens" && kind !== "directory" && kind !== "children") continue;
     const page = state.page;
     if (!page || restoredFromCache || state.stale || state.error || state.rebaselineRequired
       || params.acceptedPages.get(id) !== page) continue;
-    for (const { row } of page.entries) {
-      const key = navigationThreadSelectionKey(row.ref);
-      if (keys.has(key) && params.loadedRows.has(key)) settled.add(key);
+    let pageKeys = threadKeysByPageEntries.get(page.entries);
+    if (!pageKeys) {
+      pageKeys = new Set(page.entries.map(({ row }) => navigationThreadSelectionKey(row.ref)));
+      threadKeysByPageEntries.set(page.entries, pageKeys);
     }
-    if (settled.size === keys.size) break;
+    const [smaller, larger] = pageKeys.size < candidates.size ? [pageKeys, candidates] : [candidates, pageKeys];
+    for (const key of smaller) {
+      if (larger.has(key)) {
+        settled.add(key);
+        candidates.delete(key);
+      }
+    }
+    if (!candidates.size) break;
   }
   return settled;
 }

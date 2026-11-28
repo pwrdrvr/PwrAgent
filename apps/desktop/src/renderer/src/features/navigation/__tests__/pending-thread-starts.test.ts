@@ -14,7 +14,7 @@ import {
   type PendingThreadStartReport,
 } from "../pending-thread-starts";
 import { selectUnlandedStartingThreads } from "../StartingThreadRow";
-import { startingThreadHomeDirectoryKey } from "../starting-thread-home";
+import { indexStartingThreadHomes } from "../starting-thread-home";
 
 /**
  * The rule the starting row keeps in the list: a start is drawn exactly once
@@ -164,6 +164,21 @@ describe("pending thread starts in the list", () => {
     expect(settledStartingThreadKeys(keys, readThread(0, "admitted"))).toEqual(keys);
   });
 
+  it("does not read unrelated collection identities on repeated checks for an exact-only start", () => {
+    const read = readThread(0, "admitted");
+    const page = read.resources.get("read")!.state.page;
+    let reads = 0;
+    const entry = page.entries[0]!;
+    page.entries = Array.from({ length: 32 }, (_, index) => ({
+      ...entry, row: { ...entry.row, get ref() { reads++; return { backend: "codex" as const, threadId: `other-${index}` }; } },
+    }));
+    const keys = new Set(["codex:thread-0"]);
+    for (let check = 0; check < 8; check++) {
+      expect(settledStartingThreadKeys(keys, read).size).toBe(0);
+    }
+    expect(reads).toBeLessThanOrEqual(32);
+  });
+
   function expectLatestProgress(outputs: [string, string], snapshotFirst: boolean) {
     const report = (sequence: number, output: string): PendingThreadStartReport => ({
       start: { ...start(0), prompt: "Review the fixture." }, phase: "setup",
@@ -222,10 +237,10 @@ describe("pending thread starts in the list", () => {
         const exact = { ...checkout, key: `directory:${cwd}` };
         const caseVariant = { ...checkout, key: `directory:${checkoutPath.toUpperCase()}` };
 
-        expect(startingThreadHomeDirectoryKey(row!, [unrelated, checkout])).toBe(checkout.key);
-        expect(startingThreadHomeDirectoryKey(row!, [unrelated, project])).toBe(project.key);
-        expect(startingThreadHomeDirectoryKey(row!, [project, exact])).toBe(exact.key);
-        expect(startingThreadHomeDirectoryKey(row!, [caseVariant, checkout])).toBe(checkout.key);
+        expect(indexStartingThreadHomes([unrelated, checkout])(row!)).toBe(checkout.key);
+        expect(indexStartingThreadHomes([unrelated, project])(row!)).toBe(project.key);
+        expect(indexStartingThreadHomes([project, exact])(row!)).toBe(exact.key);
+        expect(indexStartingThreadHomes([caseVariant, checkout])(row!)).toBe(checkout.key);
       },
     ));
   });
@@ -233,9 +248,9 @@ describe("pending thread starts in the list", () => {
   it("leaves a Windows start without a project when case is the only evidence of a match", () => {
     const report = { ...start(0), cwd: "C:/Projects/repo", parentThreadId: undefined };
     const [row] = pendingThreadStartRows([{ start: report }], undefined);
-    expect(startingThreadHomeDirectoryKey(row!, [
+    expect(indexStartingThreadHomes([
       { key: "directory:C:/Projects/Repo", kind: "directory", label: "Repo" },
-    ])).toBeUndefined();
+    ])(row!)).toBeUndefined();
   });
 
   it("keys a peer parent by its machine, and a parent on this machine locally", () => {

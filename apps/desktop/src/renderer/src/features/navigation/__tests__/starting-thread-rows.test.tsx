@@ -21,7 +21,7 @@ import {
 import { buildSubthreadLaunchpadKey } from "../../../lib/subthread-launchpads";
 import type { AppServerPendingThreadStart } from "@pwragent/shared/contracts/normalized-app-server";
 import { applyPendingThreadStartReport, pendingThreadStartRows } from "../pending-thread-starts";
-import { startingThreadHomeDirectoryKey } from "../starting-thread-home";
+import { indexStartingThreadHomes, withStartingPlaceholderDirectories } from "../starting-thread-home";
 
 afterEach(() => {
   cleanup();
@@ -293,6 +293,22 @@ describe("a thread that is still starting", () => {
     rerender(view(threads));
     expect(screen.getByRole("button", { name: "created" })).toBeVisible();
     expect(screen.queryByRole("button", { name: /starting in PwrSnap/ })).toBeNull();
+  });
+
+  it("does not inspect unrelated starting rows for every project", () => {
+    let reads = 0;
+    const creations = Array.from({ length: 12 }, (_, index) => ({
+      ...creation({ selectionKey: `waiting-${index}`, directoryKey: `directory:/waiting/${index}` }),
+      get threadKey() { reads++; return `codex:starting-${index}`; },
+    }));
+    renderSidebar({ browseMode: "directories", threads: [], creations,
+      directories: Array.from({ length: 32 }, (_, index) => ({
+        key: `directory:/project-${index}`, label: `Project ${index}`, kind: "directory", path: `/project-${index}`,
+        threadKeys: [], needsAttentionCount: 0,
+      })),
+    });
+    expect(screen.getAllByRole("button", { name: /Add a crop tool, starting/ })).toHaveLength(creations.length);
+    expect(reads).toBeLessThanOrEqual(creations.length * 8);
   });
 
   it("starts a peer's thread in the local project its row lands in", () => {
@@ -590,12 +606,12 @@ describe("a to-do card's thread while its worktree and setup run", () => {
   it("starts in the project that groups the raising thread's worktree", () => {
     const worktree = "/Users/fixture-user/.pwragent/worktrees/abc123/PwrSnap";
     const [row] = rowsFor(report({ cwd: worktree, directoryKey: undefined, directoryLabel: undefined }));
-    expect(startingThreadHomeDirectoryKey(row!, [
+    expect(indexStartingThreadHomes([
       { key: "directory:/Users/fixture-user/pwrdrvr/Other", kind: "directory", label: "Other" },
       { ...directories[0]!, checkoutPaths: [PROJECT_PATH, worktree] },
-    ])).toBe(PROJECT_KEY);
+    ])(row!)).toBe(PROJECT_KEY);
     // A checkout no project groups has no row to start in.
-    expect(startingThreadHomeDirectoryKey(row!, directories)).toBeUndefined();
+    expect(indexStartingThreadHomes(directories)(row!)).toBeUndefined();
   });
 
   it("renders a Windows start inside the project identified by its owner", () => {
@@ -819,4 +835,45 @@ describe("interleaveStartingSubthreads", () => {
   it("leaves a tray alone when the parent is elsewhere", () => {
     expect(place({ parentThreadKey: "codex:Q", sourceThreadKey: "codex:Q" })).toEqual(["A", "A1", "B"]);
   });
+
+  it("keeps nested starts inside a source subtree when several starts share its end", () => {
+    const result = interleaveStartingSubthreads({ trayKey: "codex:P", subtree,
+      depthOf: (key) => depths[key] ?? 1,
+      creations: [
+        creation({ selectionKey: "sibling", parentThreadKey: "codex:P", sourceThreadKey: "codex:A" }),
+        creation({ selectionKey: "nested", parentThreadKey: "codex:A", sourceThreadKey: "codex:A1" }),
+        creation({ selectionKey: "new sibling", parentThreadKey: "codex:P", sourceThreadKey: "codex:A" }),
+      ],
+    });
+    expect(result.map((entry) => entry.kind === "thread" ? entry.thread.id : entry.creation.selectionKey))
+      .toEqual(["A", "A1", "nested", "new sibling", "sibling", "B"]);
+  });
+
+  it("reads the original tray identities once for overlapping starts", () => {
+    let reads = 0;
+    const subtree = Array.from({ length: 32 }, (_, index) => ({
+      ...thread(`row-${index}`), get id() { reads++; return `row-${index}`; },
+    }));
+    const starts = Array.from({ length: 8 }, (_, index) => creation({ selectionKey: `${index}`,
+      parentThreadKey: "codex:P", sourceThreadKey: `codex:row-${subtree.length - 1}` }));
+    const result = interleaveStartingSubthreads({ trayKey: "codex:P", subtree, depthOf: () => 1, creations: starts });
+    expect(result.slice(subtree.length).map((entry) => entry.kind === "starting" ? entry.creation : undefined)).toEqual(starts.toReversed());
+    expect(reads).toBeLessThanOrEqual(subtree.length);
+  });
+});
+
+it("indexes directory names once as peer starts add placeholder projects", () => {
+  let labels = 0;
+  const directories: NavigationDirectorySummary[] = Array.from({ length: 32 }, (_, index) => ({
+    key: `directory:/host/project-${index}`, kind: "directory", path: `/host/project-${index}`,
+    threadKeys: [], needsAttentionCount: 0,
+    get label() { labels++; return `Project ${index}`; },
+  }));
+  const creations = Array.from({ length: 12 }, (_, index) => creation({ target: PEER_TARGET,
+    directoryKey: `directory:/peer/missing-${index}`, directoryLabel: `Missing ${index}`,
+    launchpad: { ...creation().launchpad, directoryPath: `/peer/missing-${index}` },
+  }));
+  const result = withStartingPlaceholderDirectories(directories, creations, undefined, (placeholder) => placeholder);
+  expect(result).toHaveLength(directories.length + creations.length);
+  expect(labels).toBeLessThanOrEqual(directories.length * 3);
 });
