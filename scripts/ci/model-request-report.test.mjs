@@ -5,7 +5,7 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, it, vi } from "vitest";
 import report from "./model-request-report.cjs";
-import { currentSha, legacyMcpResult, mainSha, mcpResult, result, runUrl } from "./fixtures/model-request-report.fixture.mjs";
+import { currentSha, legacyMcpResult, mainSha, mcpResult, result, runUrl, source, splitMcpResult, splitResult } from "./fixtures/model-request-report.fixture.mjs";
 
 function fixtureApi({ associated = true, eventBase = mainSha, exactBase = mainSha } = {}) {
   const pull = {
@@ -245,6 +245,48 @@ it("reports Antigravity catalog deltas across routes and compares scripted calls
 
   gateway.results[2].fullSchemasAdvertised[0] = true;
   expect(render(gateway, native)).toContain("❌ Antigravity advertised full fixture schemas on the first turn.");
+});
+
+it.skipIf(process.platform === "win32")("publishes primary and continuation deltas when the exact baseline predates the title split", async () => {
+  const api = fixtureApi();
+  const current = { ...splitResult(100, 200), baseSha: mainSha };
+  const baseline = result(120, 200);
+  baseline.results[0].ceilings.firstCalls = 2;
+  const currentMcp = { ...splitMcpResult(100, 200), baseSha: mainSha };
+  const baselineMcp = { ...mcpResult(120, 200), version: 4, baseSha: null, antigravityNative: false };
+  currentMcp.toolUse[0].observed.continuationBytes = 330;
+  currentMcp.toolUse[0].title = { bytes: 110, calls: 1 };
+  const member = "model-request-mcp-result.json";
+  api.upload(api.run, archiveFixture(JSON.stringify(current)));
+  api.upload(api.run, archiveFixture(JSON.stringify(currentMcp), member), "mcp");
+  api.upload(api.exact, archiveFixture(JSON.stringify(baseline)));
+  api.upload(api.exact, archiveFixture(JSON.stringify(baselineMcp), member), "mcp");
+  await report.publish(api);
+  const body = api.comments[0].body;
+  expect(body).toContain("Historical totals combine both.");
+  expect(body).toContain("| Codex | First turn conversation bytes | — | 100 B | — | 300 B | ✅ |");
+  expect(body).toContain("| Codex | First turn conversation calls | — | 1 | — | 1 | ✅ |");
+  expect(body).toContain("| Codex | First turn primary body | 120 B | 100 B | −20 B");
+  expect(body).not.toContain("**Ceiling changes**");
+  expect(body.split("### 240 configured MCP tools")[1]).toContain("| Codex | First turn conversation bytes | — | 100 B | — | 300 B | ✅ |");
+  expect(body).toContain("| Codex | First turn tool definitions | 40 B | 40 B | 0 |");
+  expect(body).toContain("| Codex | Total conversation bytes | — | 529 B | — | 600 B | ✅ |");
+  expect(body).toContain("| Codex | Continuation body bytes | 325 B | 330 B | **+5 B (+1.5%)** |");
+  expect(body).toContain("| Antigravity | Peak tool definitions | 40 B | 40 B | 0 |");
+  expect(body).toContain("| Scripted MCP tool use | Codex | — | 110 B | — | 1 |");
+  expect(body).toContain(runUrl(api.exact.id));
+});
+
+it("shows separate title measurements for compatible MCP baselines", () => {
+  const currentMcp = splitMcpResult(100, 200);
+  const baselineMcp = splitMcpResult(110, 200);
+  currentMcp.results[0].first.title = { bytes: 200, calls: 2 };
+  baselineMcp.results[0].first.title = { bytes: 150, calls: 1 };
+  currentMcp.toolUse[0].observed.bytes = 605;
+  const body = report.renderComment({ currentMcp, baselineMcp, source, runUrl });
+  expect(body).toContain("| Codex | First turn conversation bytes | 110 B | 100 B | −10 B");
+  expect(body).toContain("| Codex | Total conversation bytes | 529 B | 605 B | **+76 B (+14.4%)** | 600 B | ❌ |");
+  expect(body).toContain("| 240 tools first turn | Codex | 150 B | 200 B | 1 | 2 |");
 });
 
 it.skipIf(process.platform === "win32").each(["missing", "invalid"])(
