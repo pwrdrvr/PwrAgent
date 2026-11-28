@@ -413,8 +413,8 @@ export type CodexUserUpdateServiceOptions = {
   resolvePath: (command: string) => Promise<string | undefined>;
   resolveEnv: () => Promise<NodeJS.ProcessEnv>;
   fetchLatestVersion: () => Promise<string | undefined>;
-  /** Re-read the selected Codex's version after an update. */
-  rediscover: () => Promise<void>;
+  /** Re-probe the updated command. A changed selection returns undefined. Probe failures reject. */
+  refreshTargetVersion: (command: string) => Promise<string | undefined>;
   /** Start a new Codex app server; running turns finish on the old one. */
   restartCodex: () => Promise<void>;
   isExecutable: ToolLookup["isExecutable"];
@@ -439,6 +439,11 @@ export class CodexUserUpdateService {
   private lastLatestAttemptAt?: number;
   private latestCheck?: Promise<void>;
   private offer?: CodexUserUpdateOffer;
+  /** The Codex the offer describes. */
+  private offerTarget?: CodexUpdateTarget;
+  /** Recomputes started, and the newest whose answer is the offer. */
+  private offerAsks = 0;
+  private offerAnswered = 0;
   private run?: CodexUserUpdateRun;
   private runCount = 0;
   private starting?: Promise<CodexUserUpdateState>;
@@ -584,7 +589,11 @@ export class CodexUserUpdateService {
 
   /** Returns whether the offer changed. */
   private async recomputeOffer(): Promise<boolean> {
-    const previous = JSON.stringify(this.offer ?? null);
+    // Recomputes overlap (window reads, the background check, Update). One
+    // that asked about Codex before another must not land after it and
+    // restore the offer for a Codex that has since changed.
+    this.offerAsks += 1;
+    const ask = this.offerAsks;
     const target = await this.options.readTarget().catch(() => undefined);
     let next: CodexUserUpdateOffer | undefined;
     if (target && this.latestVersion) {
@@ -607,8 +616,17 @@ export class CodexUserUpdateService {
         })
         : quick;
     }
-    this.offer = next;
-    return JSON.stringify(next ?? null) !== previous;
+    if (ask < this.offerAnswered) return false;
+    this.offerAnswered = ask;
+    this.offerTarget = target;
+    // Compare with the offer as it is now, not as it was before the awaits:
+    // another window's read may have changed it meanwhile, and only a change
+    // reported here reaches the windows that did not ask.
+    const changed = JSON.stringify(next ?? null) !== JSON.stringify(this.offer ?? null);
+    // An unchanged offer keeps its object, so Update can tell whether a
+    // recompute changed it while Update was starting.
+    if (changed) this.offer = next;
+    return changed;
   }
 
   private setRun(phase: CodexUserUpdatePhase, patch: Partial<CodexUserUpdateRun> = {}): void {
@@ -642,9 +660,13 @@ export class CodexUserUpdateService {
   }
 
   private async beginUpdate(): Promise<CodexUserUpdateState> {
-    await this.recomputeOffer();
+    // Codex may have changed since the last read, say updated outside
+    // PwrAgent. Every window learns the new offer, even when that refuses
+    // this run; otherwise they keep offering an update that is gone.
+    if (await this.recomputeOffer()) this.publish();
     const offer = this.offer;
-    const target = await this.options.readTarget();
+    // Run the Codex this offer describes, not whatever a second read returns.
+    const target = this.offerTarget;
     if (!offer?.canRunUpdate || !target) {
       throw new Error("PwrAgent cannot run an update for this Codex. Update it the way it was installed.");
     }
@@ -652,6 +674,12 @@ export class CodexUserUpdateService {
     const invocation = await this.resolveInvocation(target, classification);
     if (!invocation) {
       throw new Error("PwrAgent could not find the tool that installed this Codex.");
+    }
+    // Another read may have landed while the tool resolved and withdrawn or
+    // changed the offer. The windows already show that one; don't run on
+    // this one.
+    if (this.offer !== offer || this.offerTarget?.command !== target.command) {
+      throw new Error("Codex changed while the update was starting. Check the offer and try again.");
     }
     const startedAt = this.now();
     this.runCount += 1;
@@ -701,12 +729,22 @@ export class CodexUserUpdateService {
       return;
     }
     this.setRun("verifying");
-    await this.options.rediscover();
+    let version: string | undefined;
+    try {
+      version = await this.options.refreshTargetVersion(command);
+    } catch (error) {
+      this.setRun("failed", {
+        error: error instanceof Error ? error.message : String(error),
+        outputTail: result.outputTail,
+      });
+      if (await this.recomputeOffer()) this.publish();
+      return;
+    }
     const after = await this.options.readTarget();
-    // Rediscovery can select another Codex. Only the one that was updated
-    // moving forward counts; anything else is not this update's doing.
+    // Settings may have explicitly selected another Codex during the update.
+    // Only the updated command moving forward counts.
     const sameCodex = after?.command === command;
-    const toVersion = sameCodex ? parseCodexVersionCore(after?.version)?.join(".") : undefined;
+    const toVersion = sameCodex ? parseCodexVersionCore(version)?.join(".") : undefined;
     const moved = toVersion !== undefined
       && toVersion !== offer.installedVersion
       && deriveCodexUserUpdateOffer({

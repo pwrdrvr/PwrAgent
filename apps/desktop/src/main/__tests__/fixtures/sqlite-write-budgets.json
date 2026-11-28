@@ -1,4 +1,5 @@
 {
+  "factory-merge-hold-index-retirement": {"commits": 2, "note": "One existing commit per cancelled hold. The partial index retires each entry in that commit.", "observedWalBytes": 24720, "rowsChanged": 2, "statements": 2},
   "factory-standing-openai-usage-flush": {"commits": 1, "note": "One measured Decisions usage batch flush after a billed OpenAI standing assessment.", "observedWalBytes": 78280, "rowsChanged": 3, "statements": 3},
   "factory-standing-rejected-assessment": {"commits": 2, "note": "One durable model reservation and rejection, with zero writes or provider reads on replay.", "observedWalBytes": 20600, "rowsChanged": 2, "statements": 2},
   "factory-standing-create-and-queue": {"commits": 12, "note": "One grant, model claim and receipt, publication claim and binding, poll attachment claim, write and confirmation, resume claim and result, and queue intent and acknowledgement. Background events and completed replays write nothing.", "observedWalBytes": 107120, "rowsChanged": 12, "statements": 12},
@@ -1272,6 +1273,7 @@
     "rowsChanged": 2,
     "statements": 2
   },
+  "stock-codex-verified-version": {"commits": 1, "note": "one successful in-place stock Codex verification after installer exit", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 1},
   "shared-worktree-working-state-round": {
     "commits": 2,
     "note": "One automatic working-state round over 24 threads in one checkout plus 1 in another: one cache-row commit per probed worktree (2), never per thread (25). ~12.4 KB/commit; every probe commits even when unchanged, so the selected checkout's 60 s refresh is ~17.8 MB/day and the 30 s automatic floor caps a continuously browsed checkout at ~35.6 MB/day, the same for 1 or 24 threads sharing it",

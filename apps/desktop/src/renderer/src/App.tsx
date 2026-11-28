@@ -784,6 +784,7 @@ function DesktopAppShell(props: {
     syncCodexLaunchNotice,
     changeCodexManagedBuilds,
     checkCodexManagedBuildUpdates,
+    refreshAfterOpenAiCodexInstall,
   } = useAppOwnerNotifications(claudeSignIn.controls.onSignIn);
 
   function useAppOwnerNotifications(onClaudeLogin: (() => void) | undefined) {
@@ -1080,6 +1081,13 @@ function DesktopAppShell(props: {
     const checkCodexManagedBuildUpdates = useCallback(async () => {
       await checkForManagedCodexUpdates(desktopApi);
       await refreshSettings();
+    }, [desktopApi, refreshSettings]);
+    // Discovery has already selected the new Codex; read it and its models.
+    // Codex is installed by now, so a model-list failure is not an install
+    // failure: the picker keeps its last list and Settings → Codex can retry.
+    const refreshAfterOpenAiCodexInstall = useCallback(async () => {
+      await refreshSettings();
+      await refreshManagedCodexModelCatalog(desktopApi).catch(() => undefined);
     }, [desktopApi, refreshSettings]);
 
     useEffect(() => {
@@ -1728,6 +1736,7 @@ function DesktopAppShell(props: {
       syncCodexLaunchNotice,
       changeCodexManagedBuilds,
       checkCodexManagedBuildUpdates,
+      refreshAfterOpenAiCodexInstall,
     };
   }
 
@@ -5300,6 +5309,7 @@ function DesktopAppShell(props: {
             onOpenCodexSettings={openCodexSettings}
             onManagedBuildsChange={changeCodexManagedBuilds}
             onCheckManagedBuildUpdates={checkCodexManagedBuildUpdates}
+            onOpenAiCodexInstalled={refreshAfterOpenAiCodexInstall}
           />
           <CodexLaunchNotice
             discovery={settings.snapshot?.models?.codex?.discovery}

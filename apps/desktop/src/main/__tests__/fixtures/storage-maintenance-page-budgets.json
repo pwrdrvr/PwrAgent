@@ -5,5 +5,5 @@
     "commits": 1,
     "bytes": 119512
   },
-  "vacuum": {"frames": 445, "uniquePages": 444, "commits": 2, "bytes": 1833432}
+  "vacuum": {"frames": 446, "uniquePages": 445, "commits": 2, "bytes": 1837552}
 }
