@@ -1628,6 +1628,66 @@ it("serves stored PRs that need no checkout validation without scheduling enrich
   expect(publish).not.toHaveBeenCalled();
 });
 
+it("refreshes one canonical status across mounted sidebar lists", async () => {
+  const source = createSource();
+  const count = 32;
+  const batches = Array.from({ length: count }, (_, index): PrSummary[] => [{
+    provider: "github.com", org: "fixture", repo: "project", number: index + 1, state: "pending",
+    url: `https://github.com/fixture/project/pull/${index + 1}`,
+    ...(index % 2 ? {} : { explicitlyAttached: true, linkedDirectoryPaths: ["/fixture/project"] }),
+  }]);
+  const changed: PrSummary = { ...batches[0]![0]!, state: "passing" };
+  let current = batches;
+  const verify = vi.fn<DesktopBackendRegistry["canonicalizeNavigationPullRequests"]>(async ([pr]) => current[pr!.number - 1]!);
+  source.registry.canonicalizeNavigationPullRequests = verify;
+  const projection = navigationPullRequestProjection({ kind: "directory", registry: source.registry, backgroundValidation: true });
+  expect(await projection.verify(batches)).toEqual(batches);
+  verify.mockClear();
+  current = [[changed], ...batches.slice(1)];
+  for (const listener of source.listeners) listener({ backend: "codex", notification: {
+    method: "pullRequest/status/updated", params: { pr: changed, prKey: buildPullRequestStatusKey(changed) },
+  } });
+  for (let read = 0; read < count; read += 1) {
+    expect(await projection.verify(batches)).toEqual(current);
+  }
+  expect(verify.mock.calls).toHaveLength(1);
+  expect(verify.mock.calls.map(([prs, , checkout]) => [prs[0]?.number, checkout])).toEqual([[1, false]]);
+});
+
+it("keeps a newer status cached when an earlier alias projection finishes later", async () => {
+  const source = createSource();
+  const stored: PrSummary = { provider: "github.com", org: "fixture", repo: "old-project", number: 1,
+    url: "https://github.com/fixture/old-project/pull/1", state: "pending" };
+  const canonical: PrSummary = { ...stored, repo: "new-project", url: "https://github.com/fixture/new-project/pull/1" };
+  const current: PrSummary = { ...canonical, state: "passing" };
+  const gate = Promise.withResolvers<PrSummary[]>();
+  const verify = vi.fn<DesktopBackendRegistry["canonicalizeNavigationPullRequests"]>(async () => [current]);
+  verify.mockImplementationOnce(() => gate.promise);
+  source.registry.canonicalizeNavigationPullRequests = verify;
+  const projection = navigationPullRequestProjection({ kind: "directory", registry: source.registry, backgroundValidation: true });
+  const read = () => projection.verify([[stored]]);
+  const pending = read();
+  try {
+    expect(verify).toHaveBeenCalledTimes(1);
+    for (const listener of source.listeners) listener({ backend: "codex",
+      navigationPullRequestKeyAliases: [buildPullRequestStatusKey(stored)],
+      notification: { method: "pullRequest/status/updated", params: { prKey: buildPullRequestStatusKey(current), pr: current } },
+    });
+    expect(await read()).toEqual([[current]]);
+  } finally {
+    gate.resolve([canonical]);
+  }
+  await pending;
+  expect(await read()).toEqual([[current]]);
+  // Future updates can also match the key learned from the canonical result.
+  for (const listener of source.listeners) listener({ backend: "codex", notification: {
+    method: "pullRequest/status/updated", params: { prKey: buildPullRequestStatusKey(current), pr: canonical },
+  } });
+  verify.mockResolvedValue([canonical]);
+  expect(await read()).toEqual([[canonical]]);
+  expect(verify.mock.calls.map(([, , checkout]) => checkout)).toEqual([false, false, false]);
+});
+
 it.each([8, 16, 32])("reuses checkout verdicts when one PR changes across %i mounted lists", async (count) => {
   const source = createSource();
   const verify = vi.fn<DesktopBackendRegistry["canonicalizeNavigationPullRequests"]>(async (prs) => prs);
@@ -1793,7 +1853,7 @@ it.each([false, true])("leaves a warm validation evicted during canonicalization
   const gate = Promise.withResolvers<void>();
   const batches = Array.from({ length: 257 }, (_, index): PrSummary[] => [{
     number: index + 1, provider: "github.com", org: "fixture", repo: "project", state: "passing",
-    url: `https://github.com/fixture/project/pull/${index + 1}`, headRefName: "topic",
+    url: `https://github.com/fixture/project/pull/${index + 1}`, headRefName: "topic", linkedDirectoryPaths: ["/fixture/project"],
   }]);
   const first = batches[0]![0]!;
   const changed: PrSummary = { ...first, state: "pending" };
@@ -1809,13 +1869,24 @@ it.each([false, true])("leaves a warm validation evicted during canonicalization
   const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
   await projection.verify(batches.slice(0, 256));
   await settle();
+  expect(source.listeners.size).toBe(1);
+  expect(verify.mock.calls.filter(([, , checkouts]) => checkouts !== false)).toHaveLength(256);
+  const explicit: PrSummary = { ...batches[256]![0]!, explicitlyAttached: true };
+  expect(await projection.verify([[explicit]])).toEqual([[explicit]]);
+  expect(await projection.verify([[first]])).toEqual([[first]]);
   verify.mockClear();
 
   // The second read evicts the first while it is suspended in canonicalization.
-  const reading = projection.verify([[changed], batches[256]!]);
-  gate.resolve();
-  await reading;
+  const reading = projection.verify([[changed]]);
+  try {
+    expect(verify.mock.calls.map(([prs, , checkouts]) => [prs, checkouts])).toEqual([[[changed], false]]);
+    expect(await projection.verify([batches[256]!])).toEqual([[]]);
+  } finally {
+    gate.resolve();
+  }
+  expect(await reading).toEqual(bindingChanged ? [[]] : [[changed]]);
   await settle();
+  expect(verify.mock.calls.filter(([prs, , checkouts]) => prs[0]?.number === 257 && checkouts !== false)).toHaveLength(1);
   const event: AgentEvent = { backend: "codex", notification: {
     method: "pullRequest/status/updated", params: { pr: changed, prKey: buildPullRequestStatusKey(changed) },
   } };
