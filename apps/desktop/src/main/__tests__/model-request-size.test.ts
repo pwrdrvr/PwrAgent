@@ -53,10 +53,13 @@ function isTitleHelperRequest(body: RequestBody): boolean {
   return input.some((item) => {
     if (!item || typeof item !== "object" || !("role" in item) || item.role !== "user") return false;
     const blocks = "content" in item ? item.content : "parts" in item ? item.parts : undefined;
+    // Gemini CLI prepends a session context part to the first user prompt.
+    const promptBlocks = !textBlockType && Array.isArray(blocks) && typeof blocks[0]?.text === "string"
+      && blocks[0].text.startsWith("<session_context>\nThis is the Gemini CLI.") ? blocks.slice(1) : blocks;
     // Claude puts tool_result blocks in user messages. Read only top-level prompt text.
-    const text = Array.isArray(blocks)
-      ? blocks.map((block) => block?.type === textBlockType && typeof block?.text === "string" ? block.text : "").join("")
-      : typeof blocks === "string" ? blocks : "";
+    const text = Array.isArray(promptBlocks)
+      ? promptBlocks.map((block) => block?.type === textBlockType && typeof block?.text === "string" ? block.text : "").join("")
+      : typeof promptBlocks === "string" ? promptBlocks : "";
     return text.startsWith(titleHelperPromptPrefix) || text.startsWith(`<USER_REQUEST>\n${titleHelperPromptPrefix}`);
   });
 }
@@ -235,11 +238,14 @@ function checkConversationBudget(titlePadding: string, continuationPadding: stri
   const user = (text: string) => ({ role: "user", parts: [{ text }] });
   const system = (text: string) => ({ parts: [{ text }] });
   const helperPrompt = `${titleHelperPromptPrefix}\n${initialPrompt}\n${titlePadding}`;
+  const geminiUser = (text: string) => ({ role: "user", parts: [
+    { text: "<session_context>\nThis is the Gemini CLI.\n</session_context>" }, { text },
+  ] });
   const nativeInstruction = system("You are a conversation title generator.");
   const sample = (body: RequestBody) => ({
     body, route: "/v1beta/models/fixture:streamGenerateContent", bytes: jsonBytes(body),
   });
-  const primary = sample({ contents: [user(initialPrompt)], systemInstruction: system(instructions) });
+  const primary = sample({ contents: [geminiUser(initialPrompt)], systemInstruction: system(instructions) });
   const continuation = sample({ contents: [{ role: "user", parts: [
     { functionResponse: { id: "lookup", name: "lookup", response: { output: `Quoted text: ${titleHelperPromptPrefix}\n${continuationPadding}` } } },
   ] }] });
@@ -247,12 +253,13 @@ function checkConversationBudget(titlePadding: string, continuationPadding: stri
     sample({ contents: [user(`${initialPrompt}\n${titlePadding}`)], systemInstruction: nativeInstruction }),
     sample({ contents: [user(helperPrompt)], systemInstruction: nativeInstruction }),
     sample({ contents: [user(`<USER_REQUEST>\n${helperPrompt}\n</USER_REQUEST>`)] }),
+    sample({ contents: [geminiUser(helperPrompt)] }),
   ];
-  const allRequests = [titles[0]!, primary, titles[1]!, continuation, titles[2]!];
+  const allRequests = [titles[0]!, primary, titles[1]!, continuation, ...titles.slice(2)];
   const first = turnMetrics([primary], initialPrompt);
   expect(turnMetrics(allRequests, initialPrompt)).toEqual({
     ...first, bytes: primary.bytes + continuation.bytes, calls: 2,
-    title: { bytes: titles.reduce((total, { bytes }) => total + bytes, 0), calls: 3 },
+    title: { bytes: titles.reduce((total, { bytes }) => total + bytes, 0), calls: titles.length },
   });
 }
 
