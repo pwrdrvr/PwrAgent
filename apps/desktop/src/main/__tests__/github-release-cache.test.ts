@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -120,25 +121,49 @@ describe("persistent GitHub release budget", () => {
     expect(network).toHaveBeenCalledTimes(4);
   });
 
-  it("honors a legacy GitHub reset alongside a separate npm reset", async () => {
-    const githubResetAt = Date.now() + 15 * 60_000;
-    const npmResetAt = Date.now() + 20 * 60_000;
+  it("honors an untagged reset after upgrading during an npm rate limit", async () => {
+    const requestedAt = Date.now();
+    const resetAt = requestedAt + 20 * 60_000;
+    // State written by the old cache after the stock Codex request returned 429.
     writeFileSync(path.join(directory, "state.json"), JSON.stringify({
       version: 1,
-      createdAt: Date.now() - RELEASE_FIRST_CHECK_DELAY_MS,
+      createdAt: requestedAt,
       automaticAttempts: [],
-      rateLimitUntil: githubResetAt,
-      entries: {},
+      entries: {
+        [createHash("sha256").update(NPM).digest("hex")]: {
+          lastAttempt: requestedAt, nextAttempt: requestedAt + 5 * 60_000, failures: 1,
+        },
+      },
+      rateLimitUntil: resetAt,
     }));
-    network.mockResolvedValueOnce(new Response(null, { status: 429, headers: { "retry-after": "1200" } }));
-    expect((await read(NPM)).status).toBe(429);
-    await expect(read(APP, { manual: true })).rejects.toMatchObject({ reason: "rate-limit", retryAt: githubResetAt });
+    vi.setSystemTime(resetAt - 1);
+    await expect(read(NPM)).rejects.toMatchObject({ reason: "rate-limit", retryAt: resetAt });
+    await expect(read(APP, { manual: true })).rejects.toMatchObject({ reason: "rate-limit", retryAt: resetAt });
     expect(() => reserveAppReleaseCheck(true, options())).toThrow(ReleaseCheckDeferredError);
+    expect(network).not.toHaveBeenCalled();
 
-    vi.setSystemTime(githubResetAt);
+    vi.setSystemTime(resetAt);
     reserveAppReleaseCheck(true, options());
-    expect((await read(APP)).ok).toBe(true);
-    await expect(read(NPM, { manual: true })).rejects.toMatchObject({ reason: "rate-limit", retryAt: npmResetAt });
+    expect((await read(NPM)).ok).toBe(true);
+  });
+
+  it("keeps an older writer's untagged reset when a GitHub response advances the scalar", async () => {
+    const legacyResetAt = Date.now() + 20 * 60_000;
+    const githubResetAt = Date.now() + 40 * 60_000;
+    network.mockImplementationOnce(async () => {
+      // An older process received a 429 while this GitHub request was in flight.
+      const file = path.join(directory, "state.json");
+      const state = JSON.parse(readFileSync(file, "utf8"));
+      writeFileSync(file, JSON.stringify({ ...state, rateLimitUntil: legacyResetAt }));
+      return new Response(null, { status: 403, headers: { "x-ratelimit-reset": String(githubResetAt / 1_000) } });
+    });
+    expect((await read(APP, { manual: true })).status).toBe(403);
+
+    vi.setSystemTime(legacyResetAt - 1);
+    await expect(read(NPM)).rejects.toMatchObject({ reason: "rate-limit", retryAt: legacyResetAt });
+    vi.setSystemTime(legacyResetAt);
+    expect((await read(NPM)).ok).toBe(true);
+    await expect(read(APP, { manual: true })).rejects.toMatchObject({ reason: "rate-limit", retryAt: githubResetAt });
   });
 
   it.each([

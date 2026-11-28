@@ -28,6 +28,7 @@ type State = {
   appCheckAt?: number;
   rateLimitUntil?: number;
   rateLimitUntilByHost?: Record<string, number>;
+  unscopedRateLimitUntil?: number;
   entries: Record<string, Entry>;
 };
 
@@ -105,11 +106,21 @@ function freshRootDelay(state: State, now: number): number {
   return Math.max(state.createdAt + RELEASE_FIRST_CHECK_DELAY_MS, now < state.createdAt ? now + RELEASE_FIRST_CHECK_DELAY_MS : 0);
 }
 
-function rateLimitUntilForHost(state: State, host: string): number {
+function storedHostDeadline(state: State, host: string): number {
   const deadline = state.rateLimitUntilByHost?.[host];
-  // Older versions stored GitHub's deadline in a single field.
-  const legacyDeadline = host === GITHUB_API_HOST ? state.rateLimitUntil ?? 0 : 0;
-  return Math.max(typeof deadline === "number" ? deadline : 0, legacyDeadline);
+  return typeof deadline === "number" ? deadline : 0;
+}
+
+function unscopedDeadline(state: State): number {
+  const legacy = state.rateLimitUntil ?? 0;
+  // The legacy scalar mirrors GitHub for older readers. An unmatched value
+  // may have come from any host through an older writer.
+  return Math.max(state.unscopedRateLimitUntil ?? 0,
+    legacy === storedHostDeadline(state, GITHUB_API_HOST) ? 0 : legacy);
+}
+
+function rateLimitUntilForHost(state: State, host: string): number {
+  return Math.max(storedHostDeadline(state, host), unscopedDeadline(state));
 }
 
 /** Reserve the whole updater check, including the generic manifest request. */
@@ -221,12 +232,16 @@ export async function fetchGitHubReleaseMetadata(
           const reset = Number(response.headers.get("x-ratelimit-reset")) * 1_000;
           const retry = response.headers.get("retry-after");
           const retryAt = retry && /^\d+$/.test(retry) ? now + Number(retry) * 1_000 : Date.parse(retry ?? "");
-          state.rateLimitUntilByHost = {
-            ...state.rateLimitUntilByHost,
-            [host]: Math.max(rateLimitUntilForHost(state, host),
-              Number.isFinite(reset) && reset > now ? reset : now + RELEASE_FIRST_CHECK_DELAY_MS,
-              Number.isFinite(retryAt) ? retryAt : 0),
-          };
+          const deadline = Math.max(storedHostDeadline(state, host),
+            Number.isFinite(reset) && reset > now ? reset : now + RELEASE_FIRST_CHECK_DELAY_MS,
+            Number.isFinite(retryAt) ? retryAt : 0);
+          if (host === GITHUB_API_HOST) {
+            // Preserve an older writer's deadline before replacing its scalar.
+            const legacy = unscopedDeadline(state);
+            state.unscopedRateLimitUntil = legacy || undefined;
+            state.rateLimitUntil = Math.max(deadline, legacy);
+          }
+          state.rateLimitUntilByHost = { ...state.rateLimitUntilByHost, [host]: deadline };
         }
       }
       return { value: success ? now : undefined, changed: true };

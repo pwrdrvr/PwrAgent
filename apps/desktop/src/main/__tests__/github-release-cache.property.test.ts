@@ -218,6 +218,9 @@ async function checkHostRateLimit(limited: "npm" | "github", retrySeconds: numbe
     wall += RELEASE_FIRST_CHECK_DELAY_MS;
     const resetAt = wall + retrySeconds * 1_000;
     expect((await fetchGitHubReleaseMetadata(limitedUrl, {}, options)).status).toBe(429);
+    const state = JSON.parse(readFileSync(path.join(directory, "state.json"), "utf8"));
+    expect(state.rateLimitUntil, "the scalar read by older builds mirrors GitHub's deadline only")
+      .toBe(limited === "github" ? resetAt : undefined);
 
     wall = resetAt - 1;
     nextResponse = new Response("{}");
@@ -242,12 +245,16 @@ async function checkHostRateLimit(limited: "npm" | "github", retrySeconds: numbe
 describe("GitHub release cache request budget", () => {
   it("allows GitHub checks when the npm registry returns 429", () => checkHostRateLimit("npm", MIN_RETRY_SECONDS, false));
 
+  it("persists GitHub's reset in the scalar older builds read", () => checkHostRateLimit("github", MIN_RETRY_SECONDS, false));
+
   it("honors 429 deadlines only for the host that returned them", async () => {
     await fc.assert(fc.asyncProperty(
-      fc.constantFrom("npm" as const, "github" as const),
       fc.integer({ min: MIN_RETRY_SECONDS, max: 3_600 }),
       fc.boolean(),
-      checkHostRateLimit,
+      async (retrySeconds, manual) => {
+        await checkHostRateLimit("npm", retrySeconds, manual);
+        await checkHostRateLimit("github", retrySeconds, manual);
+      },
     ), { numRuns: 5 });
   });
 
