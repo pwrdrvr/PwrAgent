@@ -3854,10 +3854,12 @@ export class ThreadArchiveCoordinator {
                 params.onStage?.(stage);
               } : params.onStage,
               maxSnapshotBytes: params.snapshotLimitBytes ?? this.reviewedSnapshotLimitFor(params.backend, params.thread.id),
-              deferIgnoredDependencies: usesRemovalAdmission,
               ...(params.approvedLockReason !== undefined ? { approvedLockReason: params.approvedLockReason } : {}),
               beforeRemove: usesRemovalAdmission ? () => admitRemoval(admission) : undefined,
-              ...(usesRemovalAdmission ? { onCheckoutVerified: (checkout: CheckoutIdentity) => { expectedCheckout ??= checkout; } } : {}),
+              ...(usesRemovalAdmission ? {
+                deferIgnoredDependencies: true,
+                onCheckoutVerified: (checkout: CheckoutIdentity) => { expectedCheckout ??= checkout; },
+              } : {}),
               ...(expectedCheckout ? { expectedCheckout } : {}),
             });
             break;
