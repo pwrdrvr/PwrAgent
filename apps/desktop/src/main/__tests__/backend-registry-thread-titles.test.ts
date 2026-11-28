@@ -43,35 +43,35 @@ import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-per
 import type { AcpSessionMetadata } from "@pwragent/owner-core/acp-storage";
 
 describe("DesktopBackendRegistry", () => {
-  it("leaves ACP Claude naming to the provider without launching a redundant title helper", async () => {
-    const backend = "acp:claude" as const;
+  it.each(["acp:claude", "acp:antigravity"] as const)("leaves %s naming to the provider without launching a redundant title helper", async (backend) => {
+    const threadId = "native-title-session";
+    const prompt = "Investigate checkoutSession refresh for PROJ-123";
+    const providerTitle = "PROJ-123 checkoutSession refresh";
     const titleService = { generateTitle: vi.fn(async () => ({ status: "generated" as const, title: "Redundant helper title" })) };
-    const sessions: AcpSessionMetadata[] = [{ backendId: backend, sessionId: "claude-title-session", title: "Untitled thread", titleSource: "fallback",
-      cwd: "/tmp/claude-title-workspace", createdAt: 1000, updatedAt: 1000, executionMode: "default", status: "idle" }];
+    const sessions: AcpSessionMetadata[] = [{ backendId: backend, sessionId: threadId, title: "Untitled thread", titleSource: "fallback",
+      cwd: "/tmp/native-title-workspace", createdAt: 1000, updatedAt: 1000, executionMode: "default", status: "idle" }];
     const { registry, acpClient } = createKimiAcpRegistry({
       acpBackendId: backend,
-      sessionId: "claude-title-session",
+      sessionId: threadId,
       sessions,
       threadTitleGenerationService: titleService,
     });
     try {
-      await registry.startTurn({ backend, threadId: "claude-title-session", input: [{ type: "text", text: "Investigate Claude titles" }] });
+      await registry.startTurn({ backend, threadId, input: [{ type: "text", text: prompt }] });
       await registry.whenThreadTitleGenerationSettledForTests();
+      // Drain the fixture's terminal before assertions, including on regression.
+      await emitCompletedTurn(registry, backend, threadId);
       expect(titleService.generateTitle).not.toHaveBeenCalled();
-      expect(sessions[0]).toMatchObject({ title: "Investigate Claude titles", titleSource: "derived", promptPlaceholderTitle: true });
+      expect(sessions[0]).toMatchObject({ title: prompt, titleSource: "derived", promptPlaceholderTitle: true });
       // The real ACP client stores accepted session_info_update titles before
       // publishing the corresponding notification.
-      Object.assign(sessions[0], { title: "Provider generated Claude title", titleSource: "derived" });
+      Object.assign(sessions[0], { title: providerTitle, titleSource: "derived" });
       await registry.publishLocalEvent({ backend, notification: { method: "thread/name/updated", params: {
-        threadId: "claude-title-session", threadName: "Provider generated Claude title", titleSource: "derived",
+        threadId, threadName: providerTitle, titleSource: "derived",
       } } });
       expect(await registry.listThreads({ backend, forceRefresh: true })).toEqual(expect.arrayContaining([
-        expect.objectContaining({ id: "claude-title-session", title: "Provider generated Claude title", titleSource: "derived" }),
+        expect.objectContaining({ id: threadId, title: providerTitle, titleSource: "derived" }),
       ]));
-      // This fixture owns the prompt's terminal too. Drain its normal
-      // lifecycle (including branch adoption) before close starts a deadline.
-      await emitCompletedTurn(registry, backend, "claude-title-session");
-      expect(titleService.generateTitle).not.toHaveBeenCalled();
     } finally { await registry.close(); }
     expect(acpClient.cancelSession).not.toHaveBeenCalled();
   });
@@ -2471,8 +2471,8 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
-  it("sets the prompt-derived placeholder title immediately on Antigravity turns before the naming helper finishes", async () => {
-    const acpBackendId = "acp:antigravity" as AcpBackendId;
+  it("sets the prompt-derived placeholder title immediately on Kimi turns before the naming helper finishes", async () => {
+    const acpBackendId = "acp:kimi" as AcpBackendId;
     const prompt = "Please investigate why the authentication retry queue stalls after token expiry in production";
     const expectedPlaceholder = "Investigate why the authentication retry queue stalls after token expiry...";
     const helperStarted = createDeferred<void>();
@@ -2486,7 +2486,7 @@ describe("DesktopBackendRegistry", () => {
     const sessions: AcpSessionMetadata[] = [
       {
         backendId: acpBackendId,
-        sessionId: "ag-session-1",
+        sessionId: "kimi-session-1",
         title: "Untitled thread",
         titleSource: "fallback",
         cwd: "/repo/project",
@@ -2499,7 +2499,7 @@ describe("DesktopBackendRegistry", () => {
     const events: AgentEvent[] = [];
     const { registry } = createKimiAcpRegistry({
       acpBackendId,
-      sessionId: "ag-session-1",
+      sessionId: "kimi-session-1",
       sessions,
       threadTitleGenerationService: titleService,
     });
@@ -2513,7 +2513,7 @@ describe("DesktopBackendRegistry", () => {
 
     await registry.startTurn({
       backend: acpBackendId,
-      threadId: "ag-session-1",
+      threadId: "kimi-session-1",
       input: [{ type: "text", text: prompt }],
     });
     await helperStarted.promise;
@@ -2527,7 +2527,7 @@ describe("DesktopBackendRegistry", () => {
     });
     await expect(registry.listThreads({ backend: acpBackendId, forceRefresh: true })).resolves.toEqual([
       expect.objectContaining({
-        id: "ag-session-1",
+        id: "kimi-session-1",
         title: expectedPlaceholder,
         titleSource: "derived",
       }),
@@ -2535,7 +2535,7 @@ describe("DesktopBackendRegistry", () => {
 
     helperResult.resolve({ status: "generated", title: "Fix Auth Retry Queue" });
     await registry.whenThreadTitleGenerationSettledForTests();
-    await emitCompletedTurn(registry, acpBackendId, "ag-session-1");
+    await emitCompletedTurn(registry, acpBackendId, "kimi-session-1");
 
     expect(sessions[0]).toMatchObject({
       title: "Fix Auth Retry Queue",
@@ -2546,13 +2546,13 @@ describe("DesktopBackendRegistry", () => {
       .filter((event) => event.notification.method === "thread/name/updated")
       .map((event) => event.notification.params);
     expect(nameEvents).toEqual([
-      { threadId: "ag-session-1", threadName: expectedPlaceholder, titleSource: "derived" },
-      { threadId: "ag-session-1", threadName: "Fix Auth Retry Queue", titleSource: "derived" },
+      { threadId: "kimi-session-1", threadName: expectedPlaceholder, titleSource: "derived" },
+      { threadId: "kimi-session-1", threadName: "Fix Auth Retry Queue", titleSource: "derived" },
     ]);
   });
 
-  it("keeps the prompt-derived placeholder when the Antigravity naming helper throws", async () => {
-    const acpBackendId = "acp:antigravity" as AcpBackendId;
+  it("keeps the prompt-derived placeholder when the Kimi naming helper throws", async () => {
+    const acpBackendId = "acp:kimi" as AcpBackendId;
     const prompt = "Refactor the ACP startup sequence";
     const titleService = {
       generateTitle: vi.fn(async () => {
@@ -2562,7 +2562,7 @@ describe("DesktopBackendRegistry", () => {
     const sessions: AcpSessionMetadata[] = [
       {
         backendId: acpBackendId,
-        sessionId: "ag-session-throw",
+        sessionId: "kimi-session-throw",
         title: "Untitled thread",
         titleSource: "fallback",
         cwd: "/repo/project",
@@ -2574,7 +2574,7 @@ describe("DesktopBackendRegistry", () => {
     ];
     const { registry } = createKimiAcpRegistry({
       acpBackendId,
-      sessionId: "ag-session-throw",
+      sessionId: "kimi-session-throw",
       sessions,
       threadTitleGenerationService: titleService,
     });
@@ -2584,11 +2584,11 @@ describe("DesktopBackendRegistry", () => {
 
     await registry.startTurn({
       backend: acpBackendId,
-      threadId: "ag-session-throw",
+      threadId: "kimi-session-throw",
       input: [{ type: "text", text: prompt }],
     });
     await registry.whenThreadTitleGenerationSettledForTests();
-    await emitCompletedTurn(registry, acpBackendId, "ag-session-throw");
+    await emitCompletedTurn(registry, acpBackendId, "kimi-session-throw");
 
     expect(sessions[0]).toMatchObject({
       title: "Refactor the ACP startup sequence",
@@ -2653,9 +2653,10 @@ describe("DesktopBackendRegistry", () => {
     await emitCompletedTurn(registry, acpBackendId, "ag-launchpad-1");
 
     expect(sessions[0]).toMatchObject({
-      title: "Short Launchpad Title",
+      title: "Explain how the scheduler orders queued turns",
       titleSource: "derived",
+      promptPlaceholderTitle: true,
     });
-    expect(sessions[0]?.promptPlaceholderTitle).toBeUndefined();
+    expect(titleService.generateTitle).not.toHaveBeenCalled();
   });
 });

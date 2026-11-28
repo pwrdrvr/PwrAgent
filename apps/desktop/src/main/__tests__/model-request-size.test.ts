@@ -103,6 +103,7 @@ function claudeResponse(index: number, model: string | undefined, call?: ClaudeT
 }
 
 const antigravity = "acp:antigravity";
+const antigravityFirstTitleByteCeiling = 2_000;
 // Keep the expected route explicit so a fallback to eager schemas cannot pass a gateway budget.
 const antigravityUsesGateway = true;
 const providers = ["codex", "claude", antigravity] as const;
@@ -1090,7 +1091,16 @@ async function captureModelRequests(
           expect(JSON.stringify(body.input)).not.toContain('"type":"additional_tools"');
         }
       }
-      return { metrics: turnMetrics(requests, text, comparison ? undefined : instructions), requests };
+      const metrics = turnMetrics(requests, text, comparison ? undefined : instructions);
+      if (provider === antigravity) {
+        const expectedTitleCalls = index === 0 ? 1 : 0;
+        const nativeTitleCalls = requests.filter(({ body }) => isNativeTitleRequest(body)).length;
+        expect.soft(nativeTitleCalls, "Antigravity native title calls").toBe(expectedTitleCalls);
+        expect.soft(metrics.title.calls, "Antigravity total title calls").toBe(expectedTitleCalls);
+        expect.soft(metrics.title.bytes, "Antigravity title body bytes")
+          .toBeLessThanOrEqual(index === 0 ? antigravityFirstTitleByteCeiling : 0);
+      }
+      return { metrics, requests };
     }
     if (mcp && scenario === antigravity) {
       const report = await registry.describeThreadMcpConnections({ backend: provider, threadId });
@@ -1204,7 +1214,7 @@ const toolUseCeilings: Record<BenchmarkCase, ToolUseMetrics> = {
   codex: { bytes: 168_000, primaryBytes: 57_000, toolBytes: 18_500, continuationBytes: 115_000, calls: 3, roundTripCalls: 2 },
   claude: { bytes: 270_000, primaryBytes: 91_000, toolBytes: 40_000, continuationBytes: 181_000, calls: 3, roundTripCalls: 2 },
   [antigravity]: antigravityUsesGateway
-    ? { bytes: 299_000, primaryBytes: 62_000, toolBytes: 36_500, continuationBytes: 239_000, calls: 5, roundTripCalls: 4 }
+    ? { bytes: 300_000 - antigravityFirstTitleByteCeiling, primaryBytes: 62_000, toolBytes: 36_500, continuationBytes: 239_000, calls: 5, roundTripCalls: 4 }
     : { bytes: 240_000, primaryBytes: 120_000, toolBytes: 100_000, continuationBytes: 120_000, calls: 2, roundTripCalls: 1 },
   [kimi]: { bytes: 120_000, primaryBytes: 42_000, toolBytes: 25_500, continuationBytes: 81_000, calls: 3, roundTripCalls: 2 },
 };
@@ -1356,13 +1366,9 @@ it.runIf(Boolean(comparisonPath))("compares Desktop first turns and follow-ups w
       const model = modelFor(desktop!);
       expect(modelFor(desktopFollowUp!)).toBe(model);
       expect(modelFor(cli!)).toBe(model);
-      const expectedTitleCalls = provider === antigravity ? 3 : provider === "codex" ? 1 : 0;
+      const expectedTitleCalls = provider === "claude" ? 0 : 1;
       expect(desktop!.metrics.title.calls, `${provider} first-turn title traffic`).toBe(expectedTitleCalls);
       expect(desktopFollowUp!.metrics.title.calls, `${provider} follow-up title traffic`).toBe(0);
-      if (provider === antigravity) {
-        expect(desktop!.requests.filter(({ body }) => isNativeTitleRequest(body))).toHaveLength(2);
-        expect(desktop!.requests.filter(({ body }) => isTitleHelperRequest(body))).toHaveLength(2);
-      }
       results.push({ provider, model, desktop, desktopFollowUp, cli });
     }
     // This local opt-in contains synthetic request bodies. CI uploads only sizes.
