@@ -171,7 +171,7 @@ export async function withVitestImpact(root, callback, config = "vitest.linux-ci
       return graph = { edges, text, importers: reverse(edges) };
     };
 
-    const select = async (changes) => {
+    const select = async (changes, { allowUnowned = new Set() } = {}) => {
       // A file that two projects collect would need a selection per project.
       if (!specs.length || new Set(specs.map(fileOf)).size !== specs.length) {
         return { mode: "full", reason: "missing or ambiguous Vitest test inventory" };
@@ -246,6 +246,7 @@ export async function withVitestImpact(root, callback, config = "vitest.linux-ci
         const owners = literalOwners(file);
         if (owners.length) reference(owners);
         else if (file.startsWith(e2eDirectory)) ignored.push({ file, reason: "Playwright-only input" });
+        else if (allowUnowned.has(file)) ignored.push({ file, reason: "verified opt-in scaling audit input" });
         else return { mode: "full", reason: "no unit owner for changed input", file };
       }
       // Vitest also selects through setup files, snapshots and environments.

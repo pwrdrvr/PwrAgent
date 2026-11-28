@@ -1888,8 +1888,29 @@ jobs:
         with:
           node-version: "^24.22.1"
 
+      - name: Download the pinned Turborepo binary for the draft pilot
+        id: turbo-experiment
+        if: >-
+          github.event_name == 'pull_request' && github.event.pull_request.draft
+          && github.event.pull_request.head.repo.full_name == github.repository
+          && github.base_ref == 'experiment/ci-turbo-affected-candidate-base'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          directory="$(mktemp -d "$RUNNER_TEMP/pwragent-turbo.XXXXXX")"
+          archive="$directory/turbo.tgz"
+          curl --proto '=https' -fsS --retry 2 -o "$archive" 'https://registry.npmjs.org/@turbo/linux-64/-/linux-64-2.11.13.tgz'
+          expected='R5RIQflV4ffBDNuUwjmtmzIr6Y2UeyeeHTtultYF7cnFn3tG1RZ4GRBlpjUhHB6JxuR7l1B450hlbzdtlD3ghg=='
+          actual="$(openssl dgst -sha512 -binary "$archive" | openssl base64 -A)"
+          test "$actual" = "$expected"
+          tar -xOf "$archive" turbo-linux-x64/bin/turbo > "$directory/turbo"
+          chmod +x "$directory/turbo"
+          test "$("$directory/turbo" --version)" = '2.11.13'
+          printf 'binary=%s\n' "$directory/turbo" >> "$GITHUB_OUTPUT"
+
       - name: Plan the affected tests
         env:
+          CI_TURBO_BINARY: ${{ steps.turbo-experiment.outputs.binary }}
           FULL_PLATFORMS: ${{ needs.changes.outputs.full_platforms }}
           A11Y_REQUESTED: ${{ needs.changes.outputs.a11y == 'true' && needs.changes.outputs.full_platforms != 'true' }}
           E2E_ONLY: ${{ needs.changes.outputs.e2e_only }}

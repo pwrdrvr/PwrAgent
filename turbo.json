@@ -1,0 +1,55 @@
+{
+  "$schema": "https://turborepo.dev/schema.json",
+  "futureFlags": { "affectedUsingTaskInputs": true },
+  "globalDependencies": [
+    ".github/**",
+    "**/package.json",
+    "pnpm-workspace.yaml",
+    "patches/**",
+    "scripts/ci/**",
+    "**/tsconfig*.json",
+    "**/*vitest*.mts",
+    "apps/desktop/*config.ts",
+    "apps/desktop/src/test-setup/**",
+    "apps/desktop/scripts/**",
+    "apps/desktop/native/**",
+    "apps/desktop/build/**"
+  ],
+  "tasks": {
+    "//#ci:turbo:windows-main": {
+      "cache": false,
+      "inputs": ["apps/desktop/src/main/**", "apps/desktop/src/preload/**", "packages/**"]
+    },
+    "//#ci:turbo:windows-renderer": {
+      "cache": false,
+      "inputs": ["apps/desktop/src/renderer/**", "apps/desktop/src/preload/**", "packages/**"]
+    },
+    "//#ci:turbo:linux-e2e-composer": {
+      "cache": false,
+      "inputs": [
+        "apps/desktop/src/main/**", "apps/desktop/src/preload/**", "packages/**",
+        "apps/desktop/src/renderer/src/features/composer/**",
+        "apps/desktop/e2e/composer-*.spec.ts", "apps/desktop/e2e/fixtures/**",
+        "apps/desktop/e2e/canary-report.ts", "apps/desktop/e2e/global-*.ts"
+      ]
+    },
+    "//#ci:turbo:linux-e2e-rest": {
+      "cache": false,
+      "inputs": [
+        "apps/desktop/src/main/**", "apps/desktop/src/preload/**", "packages/**",
+        "apps/desktop/src/renderer/**", "!apps/desktop/src/renderer/src/features/composer/**",
+        "apps/desktop/e2e/**", "!apps/desktop/e2e/composer-*.spec.ts"
+      ]
+    },
+    "//#ci:turbo:scaling-audit": {
+      "cache": false,
+      "inputs": [
+        "scripts/scaling-audit/navigation-fixture.ts",
+        "scripts/scaling-audit/probes/directory-lifecycle.ts",
+        "scripts/scaling-audit/report.py",
+        "scripts/scaling-audit/run.py",
+        "scripts/scaling-audit/workspace.mts"
+      ]
+    }
+  }
+}
