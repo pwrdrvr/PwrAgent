@@ -3846,11 +3846,9 @@ export class AcpAgentClient {
       const isCompactCommand =
         params.isCompactCommand === true
         || isAcpCompactPromptBlocks(params.prompt, storedSession?.availableCommands);
-      const [lastPersona, lastOrientation, systemCapability] = (storedSession?.agentInstructionsDigest ?? "").split("/");
+      const storedReceipt = storedSession?.agentInstructionsDigest;
+      const systemCapability = retainedSystemCapabilityReceipt(storedReceipt);
       const instructions = isCompactCommand ? undefined : params.agentInstructions;
-      const personaDigest = instructions === undefined ? lastPersona
-        : agentInstructionsDigest(params.protocolSessionId, instructions) ?? "";
-      const sendInstructions = instructions !== undefined && personaDigest !== lastPersona;
       const memory = !isCompactCommand && params.readAgentMemory
         ? await params.readAgentMemory()
         : undefined;
@@ -3860,17 +3858,25 @@ export class AcpAgentClient {
       } else if (this.agentToolCatalogIsStale(params.sessionId)) {
         await this.refreshAgentToolCatalog(params.sessionId);
       }
-      const readOrientation = isCompactCommand || systemCapability === "system"
+      const readOrientation = isCompactCommand || systemCapability
         ? undefined
         : this.sessionMcpServers.get(params.sessionId)?.readCapabilityOrientation;
       // A session without an orientation reader can dispatch in this tick.
       const orientation = readOrientation ? await readOrientation() : undefined;
-      const orientationDigest = orientation ? agentInstructionsDigest(params.protocolSessionId, orientation) : lastOrientation;
-      const sendOrientation = Boolean(orientation && orientationDigest !== lastOrientation);
       if (cancelledBeforePrompt) return cancelled;
       this.assertPromptAccess(params.sessionId);
       params.onDispatch?.();
+      // A live compaction during preflight invalidates the receipt we read
+      // earlier. The new prompt can establish a fresh receipt.
+      const priorReceipt = activeTurn?.compacted ? systemCapability : storedReceipt;
+      const [lastPersona, lastOrientation] = (priorReceipt ?? "").split("/");
+      const personaDigest = instructions === undefined ? lastPersona
+        : agentInstructionsDigest(params.protocolSessionId, instructions) ?? "";
+      const sendInstructions = instructions !== undefined && personaDigest !== lastPersona;
+      const orientationDigest = orientation ? agentInstructionsDigest(params.protocolSessionId, orientation) : lastOrientation;
+      const sendOrientation = Boolean(orientation && orientationDigest !== lastOrientation);
       if (activeTurn) {
+        activeTurn.compacted = false;
         activeTurn.cancelBeforePrompt = undefined;
         activeTurn.sentAgentMemory = Boolean(memory);
       }
@@ -3896,7 +3902,7 @@ export class AcpAgentClient {
       if ((sendInstructions || sendOrientation) && activeTurn && !activeTurn.compacted) {
         // A legacy row has just the persona digest. Store both in the same
         // receipt so an orientation change does not resend a persona.
-        const digest = systemCapability === "system" ? `${personaDigest}${ACP_SYSTEM_CAPABILITY_RECEIPT}`
+        const digest = systemCapability ? `${personaDigest}${systemCapability}`
           : orientationDigest ? `${personaDigest}/${orientationDigest}` : personaDigest || undefined;
         activeTurn.deliveredAgentInstructions = digest ?? null;
       }
