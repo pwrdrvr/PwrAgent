@@ -134,6 +134,6 @@ describe("path wrapping text", () => {
     expect(segment).toMatch(/overflow-wrap:\s*anywhere;/);
     // A word with no break opportunity at all (a hash, one long name) still
     // has to stay inside the tooltip's border.
-    expect(cssRuleBody(".viewport-tooltip")).toMatch(/overflow-wrap:\s*anywhere;/);
+    expect(cssRuleBody(".viewport-tooltip")).toMatch(/overflow-wrap:\s*break-word;/);
   });
 });

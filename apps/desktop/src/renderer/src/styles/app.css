@@ -42001,7 +42001,9 @@ div.composer-error-row__toggle {
    DataTooltipLayer for every `tooltip-target[data-tooltip]`. It lives on
    document.body, so no pane's overflow clips it. `overflow-wrap` breaks a
    word too long for the box (a hash, a token) instead of letting it run out
-   of the border; paths break at their slashes first (`.path-wrapping-text`). */
+   of the border; paths break at their slashes first (`.path-wrapping-text`).
+   `break-word`, not `anywhere`: it leaves min-content alone, so flex and grid
+   rows inside a card tooltip do not squeeze a label to one letter a line. */
 .viewport-tooltip {
   position: fixed;
   z-index: 90;
@@ -42019,7 +42021,7 @@ div.composer-error-row__toggle {
   pointer-events: none;
   text-align: left;
   white-space: pre-wrap;
-  overflow-wrap: anywhere;
+  overflow-wrap: break-word;
 }
 
 /* The DataTooltipLayer portal. One instance serves every declarative
