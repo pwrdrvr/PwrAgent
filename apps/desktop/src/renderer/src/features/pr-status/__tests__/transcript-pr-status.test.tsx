@@ -10,6 +10,7 @@ import {
 } from "@pwragent/shared/contracts/navigation";
 import { TranscriptPrStatusStore } from "../../../lib/transcript-pr-status";
 import type { DesktopApi } from "../../../lib/desktop-api";
+import { applyNavigationThreadEvent } from "../../../lib/navigation-thread-event";
 import { PullRequestLinkChip } from "../PullRequestLinkChip";
 import { PullRequestLinkProvider } from "../../../lib/pull-request-links";
 import { TranscriptPrContextProvider } from "../transcript-pr-context";
@@ -297,6 +298,59 @@ describe("PR ownership across local and pinned remote threads", () => {
     vi.spyOn(document, "hidden", "get").mockReturnValue(false);
     return h;
   }
+
+  it("uses a selected remote pin's sidebar status when its local polling thread is off-page", () => {
+    const pending = { ...pr, state: "pending" as const };
+    const detail = thread("peer", [pending], undefined, true);
+    const view = render(<PullRequestLinkProvider activeThread={detail} threads={[detail]}>
+      <ThreadMarkdown text={`Check #42 or ${url}.`} />
+    </PullRequestLinkProvider>);
+    const chips = screen.getAllByRole("button", { name: /checks pending/ });
+    const sidebar = { ...detail, prs: [{ ...pending, state: "passing" as const }] };
+    view.rerender(<PullRequestLinkProvider activeThread={detail} threads={[sidebar]}>
+      <ThreadMarkdown text={`Check #42 or ${url}.`} />
+    </PullRequestLinkProvider>);
+    expect(screen.getAllByRole("button", { name: /checks passing/ })).toEqual(chips);
+  });
+
+  it("keeps selected local fork attachment intent when a status event arrives off-page", () => {
+    const status: PrSummary = { ...pr, state: "passing", sourceRepository: {
+      provider: "github.com", org: "contributor", repo: "project",
+    } };
+    const local = thread("local", [{ ...status, explicitlyAttached: true, autoFixOff: true }], "github.com/example/project");
+    const peer = thread("peer", [{ ...status, state: "pending" }], undefined, true);
+    const failing: PrSummary = { ...status, state: "failing" };
+    const updated = applyNavigationThreadEvent(local, { backend: "codex", notification: {
+      method: "pullRequest/status/updated", params: { prKey: key, pr: failing },
+    } });
+    render(<PullRequestLinkProvider activeThread={updated} threads={[peer]}>
+      <PullRequestLinkChip pr={pr} />
+    </PullRequestLinkProvider>);
+    expect(screen.getByRole("button", { name: /checks failing/ })).toBeInTheDocument();
+    expect(updated.prs?.[0]).toMatchObject({ explicitlyAttached: true, autoFixOff: true });
+  });
+
+  it("starts local polling for the same shorthand chip when its peer row is unpinned", async () => {
+    const h = harness();
+    const local = thread("local", [], "github.com/example/project");
+    const peer = thread("peer", [{ ...pr, state: "passing" }], undefined, true);
+    const markdown = (threads: NavigationThreadSummary[]) => (
+      <PullRequestLinkProvider activeThread={local} threads={threads}>
+        <ThreadMarkdown text="Check #42." />
+      </PullRequestLinkProvider>
+    );
+    const view = render(markdown([local, peer]));
+    const chip = screen.getByRole("button", { name: /checks passing/ });
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+    expect(h.set).not.toHaveBeenCalled();
+
+    view.rerender(markdown([local]));
+    expect(screen.getByRole("button", { name: /checks passing/ })).toBe(chip);
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+    expect(h.set).toHaveBeenCalledExactlyOnceWith({ updates: [{ url, visible: true }], removedUrls: [] });
+    act(() => h.publish({ statuses: [{ pr: { ...pr, state: "failing" }, fetchedAt: 100 }] }));
+    expect(screen.getByRole("button", { name: /checks failing/ })).toBe(chip);
+  });
 
   it("updates the same Markdown chip and leaves polling alone when navigation repeats the status", async () => {
     const h = harness();

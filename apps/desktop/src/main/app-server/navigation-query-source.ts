@@ -347,18 +347,24 @@ async function readSidebarPullRequests(registry: DesktopBackendRegistry, prs: Pr
   // changed canonical binding still needs its own checkout verdict.
   const canonical = entry.input ? await registry.canonicalizeNavigationPullRequests(prs, demand, false) : undefined;
   demand.signal?.throwIfAborted();
+  // Other reads can evict this entry during canonicalization. Its proof may
+  // still answer this caller, but only a live cache entry can own index keys.
+  const stillCached = cache.validations.get(key) === entry;
   const bindings = canonical?.map(checkoutBinding);
   const reusable = bindings && sidebarCheckoutProof(cache, JSON.stringify(bindings));
   if (canonical && reusable && entry.epoch === epoch) {
-    entry.input = prs;
-    entry.rows = canonical.filter((pr) => reusable.admitted.has(checkoutBinding(pr)));
-    entry.verifiedEpoch = epoch;
-    entry.expiresAt = reusable.expiresAt;
-    indexValidation(cache, entry, new Set([...prs, ...canonical].map(buildPullRequestStatusKey)));
-    return entry.rows;
+    const rows = canonical.filter((pr) => reusable.admitted.has(checkoutBinding(pr)));
+    if (stillCached) {
+      entry.input = prs;
+      entry.rows = rows;
+      entry.verifiedEpoch = epoch;
+      entry.expiresAt = reusable.expiresAt;
+      indexValidation(cache, entry, new Set([...prs, ...canonical].map(buildPullRequestStatusKey)));
+    }
+    return rows;
   }
 
-  if (!entry.pending && entry.epoch === epoch) {
+  if (stillCached && !entry.pending && entry.epoch === epoch) {
     entry.pending = true;
     setImmediate(() => {
       const demand = { priority: () => PR_METADATA_PRIORITY.background, signal: AbortSignal.timeout(30_000) };

@@ -19,6 +19,9 @@ import {
   type ReactNode,
 } from "react";
 import { federationTargetsEqual, threadSummaryIdentityKey } from "./federated-thread-events";
+import type { NavigationPresentedThread } from "./navigation-loaded-rows";
+
+type ShorthandPullRequest = { pr: PrSummary; threadKeys: Set<string> };
 
 export type PullRequestLinkContextValue = {
   hasPeerStatusAuthority: (pr: PrSummary) => boolean;
@@ -89,7 +92,7 @@ class PullRequestLinkMetadataStore {
   private numberListeners = new Map<number, Set<() => void>>();
   private prs = new Map<string, PrSummary>();
   private peerOwnedKeys = new Set<string>();
-  private shorthandPrs = new Map<number, PrSummary>();
+  private shorthandPrs = new Map<number, ShorthandPullRequest>();
   private activeThreadKey: string | undefined;
   private threads: NavigationThreadSummary[];
   private threadNumberListeners = new Set<() => void>();
@@ -157,7 +160,7 @@ class PullRequestLinkMetadataStore {
   }
 
   getNumberSnapshot(number: number): PrSummary | undefined {
-    return this.shorthandPrs.get(number);
+    return this.shorthandPrs.get(number)?.pr;
   }
 
   subscribeNumber(number: number, listener: () => void): () => void {
@@ -266,26 +269,23 @@ class PullRequestLinkMetadataStore {
       }
     }
 
-    const { resolved: nextShorthandPrs, ambiguous, repositoryKeys } = pullRequestsByNumberForActiveProject({
+    const { resolved: nextShorthandPrs, ambiguous, repositoryKeys, completeThreadKeys } = pullRequestsByNumberForActiveProject({
       ...scope,
       prsByKey: nextPrs,
     });
     if (scope.activeThreadKey && scope.activeThreadKey === this.activeThreadKey) {
       // A mounted shorthand reference already resolved in this repository can
       // outlive its source row's compact preview or page. Retain its identity
-      // and last status while its row is absent. Check the current scope and
-      // drop the binding if the number becomes ambiguous.
+      // and last display status while a source list is incomplete. A complete
+      // list supersedes that source, and only live rows confer status authority.
       for (const number of this.numberListeners.keys()) {
         if (nextShorthandPrs.has(number) || ambiguous.has(number)) continue;
         const previous = this.shorthandPrs.get(number);
-        if (!previous || !repositoryKeys.some((key) => pullRequestMatchesRepositoryKey(previous, key))) continue;
-        const key = buildPullRequestStatusKey(previous);
-        const current = nextPrs.get(key);
-        nextShorthandPrs.set(number, current ?? previous);
-        if (!current) {
-          nextPrs.set(key, previous);
-          if (this.peerOwnedKeys.has(key)) nextPeerOwnedKeys.add(key);
-        }
+        if (!previous || !repositoryKeys.some((key) => pullRequestMatchesRepositoryKey(previous.pr, key))) continue;
+        const threadKeys = new Set([...previous.threadKeys].filter((key) => !completeThreadKeys.has(key)));
+        if (!threadKeys.size) continue;
+        const pr = nextPrs.get(buildPullRequestStatusKey(previous.pr)) ?? previous.pr;
+        nextShorthandPrs.set(number, { pr, threadKeys });
       }
     }
 
@@ -293,8 +293,8 @@ class PullRequestLinkMetadataStore {
       if (!nextPrs.has(key)) changedKeys.add(key);
     }
     const changedNumbers = new Set<number>();
-    for (const [number, candidate] of nextShorthandPrs) {
-      if (!samePullRequestChip(this.shorthandPrs.get(number), candidate)) {
+    for (const [number, { pr }] of nextShorthandPrs) {
+      if (!samePullRequestChip(this.shorthandPrs.get(number)?.pr, pr)) {
         changedNumbers.add(number);
       }
     }
@@ -336,19 +336,27 @@ class PullRequestLinkMetadataStore {
 type PullRequestCandidate = { pr: PrSummary; peerOwned: boolean; priority: number };
 
 function pullRequestLinkScope(
-  threads: NavigationThreadSummary[],
-  selected: NavigationThreadSummary | undefined,
-): { activeThread: NavigationThreadSummary | undefined; activeThreadKey?: string; threads: NavigationThreadSummary[] } {
+  threads: NavigationPresentedThread[],
+  selected: NavigationPresentedThread | undefined,
+): { activeThread: NavigationPresentedThread | undefined; activeThreadKey?: string; threads: NavigationPresentedThread[] } {
   if (!selected) return { activeThread: undefined, threads };
   const activeThreadKey = threadSummaryIdentityKey(selected);
   const index = threads.findIndex((row) => threadSummaryIdentityKey(row) === activeThreadKey);
   const selectedRow = threads[index];
   if (selectedRow === selected) return { activeThread: selected, activeThreadKey, threads };
-  // A status change can re-rank a PR out of the sidebar's compact preview.
-  // Use the selected detail's attachments once its collection is available.
-  const activeThread = selected.prs === undefined && selectedRow?.prs
-    ? { ...selected, prs: selectedRow.prs }
-    : selected;
+  let activeThread = selected;
+  if (selectedRow) {
+    const sidebarPrs = new Map(selectedRow.prs?.map((pr) => [buildPullRequestStatusKey(pr), pr]));
+    // Selected detail supplies membership beyond the compact preview. The
+    // sidebar row carries attachment intent and locally authoritative status,
+    // including local observations patched into a mounted peer's row.
+    activeThread = {
+      ...selected,
+      primaryGitRepository: selected.primaryGitRepository ?? selectedRow.primaryGitRepository,
+      prs: selected.prs?.map((pr) => sidebarPrs.get(buildPullRequestStatusKey(pr)) ?? pr) ?? selectedRow.prs,
+      prsTruncated: selected.prs === undefined ? selectedRow.prsTruncated : selected.prsTruncated,
+    };
+  }
   const linkThreads = [...threads];
   linkThreads[index < 0 ? linkThreads.length : index] = activeThread;
   return { activeThread, activeThreadKey, threads: linkThreads };
@@ -377,21 +385,27 @@ function pullRequestsByKey(
 }
 
 function pullRequestsByNumberForActiveProject(params: {
-  activeThread: NavigationThreadSummary | undefined;
+  activeThread: NavigationPresentedThread | undefined;
   prsByKey: Map<string, PrSummary>;
-  threads: NavigationThreadSummary[];
-}): { resolved: Map<number, PrSummary>; ambiguous: Set<number>; repositoryKeys: string[] } {
-  const resolved = new Map<number, PrSummary>();
+  threads: NavigationPresentedThread[];
+}): { resolved: Map<number, ShorthandPullRequest>; ambiguous: Set<number>; repositoryKeys: string[]; completeThreadKeys: Set<string> } {
+  const resolved = new Map<number, ShorthandPullRequest>();
   const ambiguous = new Set<number>();
+  const completeThreadKeys = new Set<string>();
   if (!params.activeThread) {
-    return { resolved, ambiguous, repositoryKeys: [] };
+    return { resolved, ambiguous, repositoryKeys: [], completeThreadKeys };
   }
 
   const { activeThread } = params;
   const repositoryKeys = [...threadRepositoryKeys(activeThread)];
-  const candidatesByNumber = new Map<number, Map<string, PrSummary>>();
+  const candidatesByNumber = new Map<number, Map<string, ShorthandPullRequest>>();
 
   for (const thread of params.threads) {
+    const threadKey = threadSummaryIdentityKey(thread);
+    // Omitted PR metadata can mean checkout verification is still pending.
+    if (!thread.prsTruncated && thread.prs !== undefined) {
+      completeThreadKeys.add(threadKey);
+    }
     for (const pr of thread.prs ?? []) {
       // An attachment can outlive the directory it came from. Only the active
       // thread's own attachments establish scope without a repository match.
@@ -399,23 +413,25 @@ function pullRequestsByNumberForActiveProject(params: {
         continue;
       }
       const key = buildPullRequestStatusKey(pr);
-      const byKey = candidatesByNumber.get(pr.number) ?? new Map();
-      byKey.set(key, params.prsByKey.get(key) ?? pr);
+      const byKey = candidatesByNumber.get(pr.number) ?? new Map<string, ShorthandPullRequest>();
+      const binding = byKey.get(key) ?? { pr: params.prsByKey.get(key) ?? pr, threadKeys: new Set<string>() };
+      binding.threadKeys.add(threadKey);
+      byKey.set(key, binding);
       candidatesByNumber.set(pr.number, byKey);
     }
   }
 
   for (const [number, candidates] of candidatesByNumber) {
     if (candidates.size === 1) {
-      const [pr] = candidates.values();
-      if (pr) {
-        resolved.set(number, pr);
+      const [binding] = candidates.values();
+      if (binding) {
+        resolved.set(number, binding);
       }
     } else {
       ambiguous.add(number);
     }
   }
-  return { resolved, ambiguous, repositoryKeys };
+  return { resolved, ambiguous, repositoryKeys, completeThreadKeys };
 }
 
 function threadRepositoryKeys(thread: NavigationThreadSummary, projectPath?: string): Set<string> {

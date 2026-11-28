@@ -56,7 +56,9 @@ export function applyNavigationThreadEvent(thread: NavigationThreadSummary, even
   if (notification.method === "pullRequest/status/updated") {
     const { prKey, pr } = notification.params;
     if (!thread.prs?.some((item) => buildPullRequestStatusKey(item) === prKey)) return thread;
-    return { ...thread, prs: thread.prs.map((item) => buildPullRequestStatusKey(item) === prKey ? pr : item) };
+    return { ...thread, prs: thread.prs.map((item) => buildPullRequestStatusKey(item) === prKey
+      ? { ...pr, linkedDirectoryPaths: item.linkedDirectoryPaths, explicitlyAttached: item.explicitlyAttached, autoFixOff: item.autoFixOff }
+      : item) };
   }
   if (notification.method === "thread/subthreadOrder/updated" || notification.method === "thread/subthreadsCollapsed/updated") {
     if (!agentEventMatchesThread(event, thread, notification.params.parentThreadId)) return thread;

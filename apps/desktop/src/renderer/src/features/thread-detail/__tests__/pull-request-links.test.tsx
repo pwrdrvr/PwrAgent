@@ -568,6 +568,27 @@ describe("pull request links in transcript markdown", () => {
     expect(screen.getByText(/The fix is in #13290\./)).toBeInTheDocument();
   });
 
+  it("drops shorthand after a complete attachment list confirms a detach", () => {
+    const active = projectThread({ id: "active", path: "/repos/catalog-service" });
+    const sibling = projectThread({ id: "sibling", path: "/repos/catalog-service", prs: [prSummary()] });
+    const transcript = (row: NavigationThreadSummary) => (
+      <PullRequestLinkProvider activeThread={active} threads={[active, row]}>
+        <ThreadMarkdown text={`Check #13290 or ${PR_URL}/files.`} />
+      </PullRequestLinkProvider>
+    );
+    const view = render(transcript(sibling));
+    const [shorthand, authoredUrl] = screen.getAllByRole("button", { name: /#13290.*checks pending/ });
+    view.rerender(transcript({ ...sibling, prs: undefined }));
+    expect(shorthand).toBeInTheDocument();
+    const compacted = { ...sibling, prs: [], prsTruncated: true };
+    view.rerender(transcript(compacted));
+    expect(shorthand).toBeInTheDocument();
+
+    view.rerender(transcript({ ...sibling, prs: [] }));
+    expect(shorthand).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /#13290.*status unknown/ })).toBe(authoredUrl);
+  });
+
   it.each([
     {
       field: "additions",

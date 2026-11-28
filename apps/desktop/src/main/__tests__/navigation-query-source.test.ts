@@ -1611,6 +1611,47 @@ it("keeps rejected automatic PRs hidden across sidebar cache pressure", async ()
   } finally { clock.mockRestore(); }
 });
 
+it.each([false, true])("leaves a warm validation evicted during canonicalization unindexed (binding changed: %s)", async (bindingChanged) => {
+  const source = createSource();
+  const gate = Promise.withResolvers<void>();
+  const batches = Array.from({ length: 257 }, (_, index): PrSummary[] => [{
+    number: index + 1, provider: "github.com", org: "fixture", repo: "project", state: "passing",
+    url: `https://github.com/fixture/project/pull/${index + 1}`, headRefName: "topic",
+  }]);
+  const first = batches[0]![0]!;
+  const changed: PrSummary = { ...first, state: "pending" };
+  const verify = vi.fn<DesktopBackendRegistry["canonicalizeNavigationPullRequests"]>(async (prs, _demand, checkouts) => {
+    if (prs[0] === changed && checkouts === false) {
+      await gate.promise;
+      return [bindingChanged ? { ...changed, headRefName: "other-topic" } : changed];
+    }
+    return prs;
+  });
+  source.registry.canonicalizeNavigationPullRequests = verify;
+  const projection = navigationPullRequestProjection({ kind: "directory", registry: source.registry, backgroundValidation: true });
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  await projection.verify(batches.slice(0, 256));
+  await settle();
+  verify.mockClear();
+
+  // The second read evicts the first while it is suspended in canonicalization.
+  const reading = projection.verify([[changed], batches[256]!]);
+  gate.resolve();
+  await reading;
+  await settle();
+  const event: AgentEvent = { backend: "codex", notification: {
+    method: "pullRequest/status/updated", params: { pr: changed, prKey: buildPullRequestStatusKey(changed) },
+  } };
+  // Count entries a status event finds through the reverse index.
+  const add = vi.spyOn(Set.prototype, "add");
+  try {
+    for (const listener of source.listeners) listener(event);
+    const invalidated = add.mock.calls.length;
+    expect(invalidated).toBe(0);
+  } finally { add.mockRestore(); }
+  expect(verify.mock.calls.filter(([prs, , checkouts]) => prs[0]?.number === first.number && checkouts !== false)).toHaveLength(0);
+});
+
 it("reuses membership across a PR status burst while pages observe the current registry", async () => {
   const source = createSource();
   const project = mocks.store.readNavigationQueryIndex;

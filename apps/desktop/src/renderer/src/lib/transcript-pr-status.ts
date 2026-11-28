@@ -100,7 +100,11 @@ export function useTranscriptPullRequest(
 ): PrSummary {
   const fallback = useLivePullRequest(pr);
   const links = usePullRequestLinks();
-  const preferNavigationSnapshot = Boolean(links?.hasPeerStatusAuthority(pr));
+  const subscribeToNavigation = useCallback((listener: () => void) => links?.subscribe(pr, listener) ?? (() => {}), [links, pr]);
+  const readPeerAuthority = useCallback(() => links?.hasPeerStatusAuthority(pr) ?? false, [links, pr]);
+  // A retained shorthand can display the same snapshot after peer authority
+  // disappears. Track authority independently so local polling still resumes.
+  const preferNavigationSnapshot = useSyncExternalStore(subscribeToNavigation, readPeerAuthority, () => false);
   const api = useDesktopApi();
   const store = useMemo(() => {
     if (!api?.setTranscriptPullRequests || !api.onTranscriptPullRequestStatuses) return undefined;
