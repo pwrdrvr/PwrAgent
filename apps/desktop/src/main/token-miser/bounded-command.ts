@@ -49,9 +49,9 @@ const isCommand = (value: string) =>
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 const scope = ({ backend, threadId, turnId }: BoundedCommandCaller) => JSON.stringify([backend, threadId, turnId]);
 
-// Claude Bash has no cwd argument. Strip only a literal shell word followed by &&.
-// Escaped characters and concatenated quotes cover paths with spaces and apostrophes.
-const CLAUDE_CD_PREFIX = /^cd[ \t]+(?:[A-Za-z0-9_./-]|'[^'\r\n]*'|"[^"\\$\x60\r\n]*"|\\[^\r\n])+[ \t]+&&[ \t]+/u;
+// Claude and Antigravity lack a shell cwd argument. Accept a single literal
+// directory followed by && or Antigravity's fail-fast cd on its own line.
+const CAPTURE_CD_PREFIX = /^cd[ \t]+(?:[A-Za-z0-9_./-]|'[^'\r\n]*'|"[^"\\$\x60\r\n]*"|\\[^\r\n])+[ \t]+(?:&&[ \t]+|\|\|[ \t]+exit[ \t]+1[ \t]*\r?\n)/u;
 const CODEX_APPROVAL_WAIT_MS = 30_000;
 
 function assertRetained(ticket: Ticket): void {
@@ -281,7 +281,9 @@ export class BoundedCommandCapture {
     if (!this.tickets.size) return;
     const callerScope = scope(caller);
     const command = item.command;
-    const directShell = caller.backend === "claude" ? command?.replace(CLAUDE_CD_PREFIX, "") : command;
+    const directShell = caller.backend === "claude" || caller.backend === "acp:antigravity"
+      ? command?.replace(CAPTURE_CD_PREFIX, "")
+      : command;
     let loginShell: string | undefined;
     for (const [id, ticket] of this.tickets) {
       if (callerScope !== scope(ticket.caller) || ticket.status !== undefined) continue;

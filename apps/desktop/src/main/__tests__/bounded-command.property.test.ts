@@ -15,20 +15,24 @@ import { TestTokenMiserStore } from "./token-miser-test-store";
 const caller = { backend: "acp:antigravity", threadId: "thread", turnId: "turn" } as const;
 const shell = "/bin/sh";
 
-it.skipIf(process.platform === "win32")("links a Claude Bash receipt after a literal directory change", async () => {
-  const dir = await mkdtemp(path.join(tmpdir(), "Claude's Bash $dir-"));
-  const owner = { ...caller, backend: "claude" as const };
+it.skipIf(process.platform === "win32").each([
+  ["claude", " && "],
+  ["acp:antigravity", " || exit 1\n"],
+] as const)("links a %s receipt after a literal directory change", async (backend, separator) => {
+  const dir = await mkdtemp(path.join(tmpdir(), "literal shell $dir's-"));
+  const owner = { ...caller, backend };
   const capture = new BoundedCommandCapture(() => "o1", async () => true, async () => true);
   try {
     await writeFile(path.join(dir, "fixture.test.cjs"), 'console.log("fixture in " + process.cwd());');
     const issued = await capture.prepare(owner, "node --test fixture.test.cjs");
-    const prefix = `cd '${dir.replaceAll("'", "'\\''")}' && `;
+    const prefix = `cd '${dir.replaceAll("'", "'\\''")}'${separator}`;
     const command = prefix + issued.command;
     const native = spawnSync(shell, ["-c", command], { encoding: "utf8" });
     expect(native.status).toBe(0);
     for (const unexpected of [
       `cd "$(pwd)" && ${issued.command}`, `cd one two && ${issued.command}`,
       `cd dir; true && ${issued.command}`, `cd dir || ${issued.command}`, command + " ; true",
+      `cd dir || exit 0\n${issued.command}`, `cd dir || exit 1\ntrue\n${issued.command}`,
     ]) {
       capture.observe(owner, { id: "unexpected", command: unexpected, completed: true, output: native.stdout });
       await expect(capture.inspect(owner, issued.objectId)).rejects.toThrow("completion receipt");
