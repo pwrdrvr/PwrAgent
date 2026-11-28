@@ -5,7 +5,8 @@ import { buildThreadIdentityKey, parseThreadIdentityKey, type NavigationThreadSu
 import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { compactNavigationProviderRow } from "@pwragent/shared/navigation-state";
-import { createNavigationQuerySnapshot, replaceNavigationQueryRows, navigationQuerySnapshotAuxiliaryBytes, type NavigationDirectoryActivity, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
+import { createNavigationQuerySnapshot, replaceNavigationQueryRows, navigationQuerySnapshotAuxiliaryBytes, setNavigationQuerySnapshotTrayBudget,
+  type NavigationDirectoryActivity, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { retainedIndexBytes } from "./navigation-index-read-pool";
 import { nextNavigationObservation } from "./navigation-observation-clock";
 import { isDeepStrictEqual } from "node:util";
@@ -158,12 +159,21 @@ export class LiveNavigationIndex {
     this.source.retentionChanged?.(2 * (this.providerBytes + this.ownerBytes + this.viewerBytes));
   }
 
+  setTrayBudget(bytes: number): void {
+    const indexes = new Set<NavigationQueryIndex>();
+    if (this.snapshot) indexes.add(this.snapshot);
+    for (const { page } of this.viewers.values()) if (page) indexes.add(page.index);
+    const share = Math.floor(bytes / Math.max(1, indexes.size));
+    for (const index of indexes) setNavigationQuerySnapshotTrayBudget(index, share);
+  }
+
   constructor(private readonly source: Source) {
     this.version = source.version();
   }
 
   close(): void {
     this.disposed = true;
+    this.setTrayBudget(0);
     this.seedVerification = undefined;
     this.source.releaseSeedJoin?.();
     if (this.scheduled) clearImmediate(this.scheduled);
@@ -316,7 +326,9 @@ export class LiveNavigationIndex {
       const observation = state;
       observation.prepare = viewer.prepare().then((apply) => {
         observation.apply = apply;
+        const former = observation.page;
         observation.page = undefined;
+        if (former && former.index !== this.snapshot) setNavigationQuerySnapshotTrayBudget(former.index, 0);
         if (serveStale && this.source.retentionChanged && this.viewers.get(viewer.source) === observation) {
           const index = createNavigationQuerySnapshot(apply(owner), undefined, owner);
           observation.page = { owner, index };
@@ -349,12 +361,13 @@ export class LiveNavigationIndex {
       }));
       index = replaceNavigationQueryRows(page.index, rows, owner.inputRequestThreadKeys ?? new Set(), owner.observedAt!, counts);
     } else index = createNavigationQuerySnapshot(state.apply!(owner), undefined, owner);
+    state.page = { owner, index };
+    if (page && page.index !== index && page.index !== this.snapshot) setNavigationQuerySnapshotTrayBudget(page.index, 0);
     if (this.source.retentionChanged && this.viewers.get(viewer.source) === state) {
       const changed = viewer.appendsPins && page && patch?.to === owner && patch.from.deref() === page.owner ? patch : undefined;
       this.viewerBytes = index === owner ? 0 : this.charge(index, page?.index, changed);
       this.reportRetention();
     }
-    state.page = { owner, index };
     return index;
   }
 
@@ -492,6 +505,8 @@ export class LiveNavigationIndex {
     if (this.disposed) throw new Error("Navigation source was replaced.");
     if (index) index = this.publishRowPatch(index, patch);
     if (this.lastPatch?.to !== index) this.lastPatch = undefined;
+    this.snapshot = index;
+    if (prior && prior !== index) setNavigationQuerySnapshotTrayBudget(prior, 0);
     if (index && this.source.retentionChanged) {
       const patch = this.lastPatch?.from.deref() === prior ? this.lastPatch : undefined;
       this.ownerBytes = this.charge(index, prior, patch);
@@ -500,7 +515,6 @@ export class LiveNavigationIndex {
       }
       this.reportRetention();
     }
-    this.snapshot = index;
     this.publishedPositions = this.positions;
     if (index && !this.gaps.size && !this.visibilityChanged) visibility?.(index);
     if (prior && this.reconciling) this.source.notify();
@@ -561,7 +575,10 @@ export class LiveNavigationIndex {
         this.gaps.add(change.backend);
         continue;
       }
-      const base = change.listing ?? (cached && (!previous || change.discovered) ? compact(cached) : previous!);
+      // A provider can replay thread/started when resuming a known thread.
+      // A point summary can refresh its activity, but discovery owns its
+      // creation time and checkout placement until a directory change arrives.
+      const base = change.listing ?? previous ?? compact(cached!);
       const provider = { ...base, ...change.provider };
       if (fresh && change.activity && !change.provider?.title) {
         provider.title = fresh.title;

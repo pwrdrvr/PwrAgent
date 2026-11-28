@@ -1,6 +1,7 @@
 import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
-import { navigationQuerySnapshotAuxiliaryBytes, navigationQuerySnapshotSharedThreads, navigationQuerySnapshotToken, releaseNavigationQuerySnapshotProjection } from "@pwragent/owner-core/navigation-query-projection";
+import { navigationQuerySnapshotAuxiliaryBytes, navigationQuerySnapshotSharedThreads, navigationQuerySnapshotToken,
+  navigationQuerySnapshotTrayBytes, releaseNavigationQuerySnapshotProjection, setNavigationQuerySnapshotTrayBudget } from "@pwragent/owner-core/navigation-query-projection";
 
 export const NAVIGATION_RETAINED_BYTE_BUDGET = 8 * 1024 * 1024;
 
@@ -97,10 +98,14 @@ export class NavigationIndexReadPool {
     const entry = this.retained.get(key);
     if (!entry) return;
     this.retained.delete(key);
-    if (--entry.backing.leases === 0) this.retainedBytes -= entry.backing.bytes;
+    if (--entry.backing.leases === 0) {
+      this.retainedBytes -= entry.backing.bytes;
+      setNavigationQuerySnapshotTrayBudget(entry.index, 0);
+    }
     if (entry.threads && --entry.threads.leases === 0) this.retainedBytes -= entry.threads.bytes;
     clearTimeout(entry.timer);
     entry.owner.controller.abort();
+    this.distributeTrayBudget();
   }
 
   private stopServing(key: string): void {
@@ -163,9 +168,24 @@ export class NavigationIndexReadPool {
     timer.unref?.();
     this.retained.set(key, { index, backing, threads, completedAt: now, expires,
       discardAt: now + this.revalidationMs + owner.retentionMs - this.retentionMs, timer, owner });
+    this.distributeTrayBudget();
   }
 
-  retainedUsage(): { entries: number; bytes: number } { return { entries: this.retained.size, bytes: this.retainedBytes }; }
+  private distributeTrayBudget(): void {
+    if (!this.retained.size) return;
+    const indexes = new Set([...this.retained.values()].map(({ index }) => index));
+    // Base entries get first claim on the pool. Any shrink reclaims optional
+    // trays before it can affect base admission or eviction.
+    const share = Math.max(0, Math.floor((NAVIGATION_RETAINED_BYTE_BUDGET - this.retainedBytes) / indexes.size));
+    for (const index of indexes) setNavigationQuerySnapshotTrayBudget(index, share);
+  }
+
+  retainedUsage(): { entries: number; bytes: number } {
+    const indexes = new Set([...this.retained.values()].map(({ index }) => index));
+    let bytes = this.retainedBytes;
+    for (const index of indexes) bytes += navigationQuerySnapshotTrayBytes(index);
+    return { entries: this.retained.size, bytes };
+  }
 
   /** A change landed: the running scan stops admitting readers. */
   invalidate(key: string): void {

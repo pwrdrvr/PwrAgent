@@ -61,7 +61,8 @@ import { rankDirectoryMentionMatches } from "@pwragent/shared/directory-mention-
 import { rankThreadJumpMatches } from "@pwragent/shared/thread-jump-match";
 import { textMatchesJumpQuery } from "@pwragent/shared/jump-search-text";
 import { navigationWorkingStatePath } from "@pwragent/shared/navigation-query-events";
-import { DIRECTORY_GIT_PROOF_MAX_KEYS, DIRECTORY_GIT_PROOF_MAX_KEY_LENGTH, readNavigationMetadataDependencies } from "@pwragent/shared/navigation-metadata-dependencies";
+import { DIRECTORY_GIT_PROOF_MAX_KEYS, DIRECTORY_GIT_PROOF_MAX_KEY_LENGTH,
+  NAVIGATION_METADATA_DEPENDENCY_MAX_KEYS, readNavigationMetadataDependencies } from "@pwragent/shared/navigation-metadata-dependencies";
 import {
   navigationAttentionIdentity,
   type NavigationAttentionOrder,
@@ -118,7 +119,21 @@ type ProjectionIndex = {
   viewerChildCountByParent: Map<string, number>;
 };
 
-export type NavigationProjectionWork = (stage: "index" | "children", threads: number) => void;
+type ChildCounts = Pick<ProjectionIndex, "childCountByParent" | "viewerChildCountByParent">;
+type ScopedTrayProjection = {
+  members: ReadonlySet<NavigationThreadSummary>;
+  counts: ChildCounts;
+  descriptor: NavigationDirectoryRow;
+  dependencyKeys?: string[];
+};
+type TrayProjection = {
+  childrenByParent: ReadonlyMap<string, NavigationThreadSummary[]>;
+  directories: WeakMap<NavigationDirectorySummary, ScopedTrayProjection>;
+  bytes: number;
+};
+const MAX_TRAY_PROJECTION_BYTES = 1024 * 1024;
+
+export type NavigationProjectionWork = (stage: "index" | "children" | "tray-index" | "tray-candidates", threads: number) => void;
 export type NavigationDirectoryActivity = Pick<NavigationDirectorySummary, "latestUpdatedAt" | "needsAttentionCount">;
 
 type SnapshotShell = Omit<NavigationQueryIndex, "threads" | "directories" | "stacks" | "inputRequestThreadKeys" | "observedAt">;
@@ -129,6 +144,8 @@ type CertifiedSnapshot = {
   sharedThreads: readonly NavigationThreadSummary[];
   rowOwners?: readonly string[];
   acceleration: { projection?: ProjectionIndex };
+  trays?: TrayProjection;
+  trayBudget?: number;
   bytes: number;
   counts?: NavigationCounts;
   attentionDelta?: NavigationAttentionDelta;
@@ -332,6 +349,7 @@ export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacem
   // its optional acceleration before updating the maps synchronously. A reader
   // still holding an older observation can always derive its own maps from it.
   previous.acceleration.projection = undefined;
+  previous.trays = undefined;
   const projection = prepared;
   let ownersChanged = false;
   let sameLensOrder = true;
@@ -383,7 +401,7 @@ export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacem
   const next = Object.freeze({ ...index, threads: detached, directories: detachedDirectories, observedAt,
     inputRequestThreadKeys: sameKeys ? index.inputRequestThreadKeys : detachSnapshotKeys(inputRequestThreadKeys) });
   const token = Symbol("navigation-index");
-  snapshots.set(next, { ...previous, token, lensOrder: sameLensOrder ? previous.lensOrder : token, sharedThreads: detached,
+  snapshots.set(next, { ...previous, token, lensOrder: sameLensOrder ? previous.lensOrder : token, sharedThreads: detached, trays: undefined,
     acceleration: { projection }, counts: compactThreadCounts(counts), rowOwners: ownersChanged ? snapshotRowOwners(next) : previous.rowOwners,
     attentionDelta: attentionRows && { from: previous.token, rows: attentionRows } });
   return next;
@@ -419,11 +437,24 @@ export function navigationQuerySnapshotAuxiliaryBytes(index: NavigationQueryInde
   return snapshots.get(index)?.bytes ?? 0;
 }
 
+export function navigationQuerySnapshotTrayBytes(index: NavigationQueryIndex): number {
+  return snapshots.get(index)?.trays?.bytes ?? 0;
+}
+
+/** A retention owner gives lazy tray caches spare capacity after admitting the base index. */
+export function setNavigationQuerySnapshotTrayBudget(index: NavigationQueryIndex, bytes: number): void {
+  const snapshot = snapshots.get(index);
+  if (!snapshot) return;
+  snapshot.trayBudget = Math.min(bytes, MAX_TRAY_PROJECTION_BYTES);
+  if (snapshot.trays && snapshot.trays.bytes > snapshot.trayBudget) snapshot.trays = undefined;
+}
+
 /** The pool may keep a large inventory without its optional acceleration. */
 export function releaseNavigationQuerySnapshotProjection(index: NavigationQueryIndex): void {
   const snapshot = snapshots.get(index);
   if (!snapshot) return;
   snapshot.acceleration.projection = undefined;
+  snapshot.trays = undefined;
   snapshot.bytes = 0;
 }
 
@@ -453,6 +484,11 @@ function identityKey(identity: NavigationIdentity): string {
 
 function threadKey(thread: NavigationThreadSummary): string {
   return identityKey(navigationIdentity(thread));
+}
+
+function metadataThreadKey(thread: NavigationThreadSummary): string {
+  const { ownerInstanceId, backend, threadId } = navigationIdentity(thread);
+  return JSON.stringify([ownerInstanceId ?? null, backend, threadId]);
 }
 
 function parentIdentity(
@@ -1343,10 +1379,26 @@ function selectQueryThreads(params: {
   parentCandidates: ReadonlyMap<string, readonly NavigationThreadSummary[]>;
   checkoutProjects: ProjectionIndex["checkoutProjects"];
   workspaceProjects: ProjectionIndex["workspaceProjects"];
+  trayMembers?: ReadonlySet<NavigationThreadSummary>;
+  childrenByParent?: TrayProjection["childrenByParent"];
+  onWork?: NavigationProjectionWork;
   /** A split lens's root resolver, shared with the page's collection size. */
   lensRootOf?: (thread: NavigationThreadSummary) => NavigationThreadSummary;
 }): NavigationThreadSummary[] {
   const query = params.query;
+  if (query.kind === "children") {
+    const key = identityKey(query.parent);
+    const parent = params.threadsByIdentity.get(key);
+    const members = params.trayMembers;
+    if (query.directoryKey !== undefined && (!parent || !members?.has(parent))) return [];
+    const candidates = params.childrenByParent
+      ? params.childrenByParent.get(key) ?? [] : params.index.threads;
+    params.onWork?.("tray-candidates", candidates.length);
+    const children = candidates.filter((thread) => (!members || members.has(thread))
+      && (params.childrenByParent !== undefined || (isOrdinaryThread(thread)
+        && childParentKey(thread, params.parentCandidates) === key)));
+    return sortSubthreadSummaries(parent ?? {}, children);
+  }
   // Exact selection uses the prepared identity map.
   const ordinaryThreads = query.kind === "exact" ? [] : params.index.threads.filter(isOrdinaryThread);
   if (query.kind === "messaging-threads" || query.kind === "messaging-projects") {
@@ -1455,20 +1507,6 @@ function selectQueryThreads(params: {
     for (const root of query.roots) visit(root, 0);
     return result;
   }
-  if (query.kind === "children") {
-    const parentThread = params.threadsByIdentity.get(identityKey(query.parent));
-    const members = query.directoryKey === undefined ? undefined : new Set(directoryMemberThreads(
-      findDirectory(params.index, query.directoryKey), params.threadsByLegacyKey,
-    ));
-    if (members && (!parentThread || !members.has(parentThread))) return [];
-    const children = ordinaryThreads.filter((thread) => {
-      if (members && !members.has(thread)) return false;
-      const parent = parentIdentity(thread, params.parentCandidates);
-      return parent && identityKey(parent) === identityKey(query.parent);
-    });
-    return sortSubthreadSummaries(parentThread ?? {}, children);
-  }
-
   if (query.kind === "search") {
     const text = query.text.trim().toLowerCase();
     if (!text) return [];
@@ -1574,7 +1612,7 @@ function buildChildCounts(
   threads: readonly NavigationThreadSummary[] | ReadonlySet<NavigationThreadSummary>,
   prepared: Pick<ProjectionIndex, "threadsByIdentity" | "parentCandidates">,
   onWork?: NavigationProjectionWork,
-): Pick<ProjectionIndex, "childCountByParent" | "viewerChildCountByParent"> {
+): ChildCounts {
   const childCountByParent = new Map<string, number>();
   const viewerChildCountByParent = new Map<string, number>();
   const scoped = threads instanceof Set ? threads : undefined;
@@ -1593,6 +1631,58 @@ function buildChildCounts(
     }
   }
   return { childCountByParent, viewerChildCountByParent };
+}
+
+function childParentKey(thread: NavigationThreadSummary, candidates: ReadonlyMap<string, readonly NavigationThreadSummary[]>): string | undefined {
+  const parent = parentIdentity(thread, candidates);
+  return parent && identityKey(parent);
+}
+
+function readTrayProjection(index: NavigationQueryIndex, snapshot: CertifiedSnapshot,
+  prepared: ProjectionIndex, onWork?: NavigationProjectionWork): TrayProjection | undefined {
+  if (snapshot.trays) return snapshot.trays;
+  const bytes = 128 * index.threads.length + 256;
+  if (bytes > (snapshot.trayBudget ?? MAX_TRAY_PROJECTION_BYTES)) return undefined;
+  onWork?.("tray-index", index.threads.length);
+  const childrenByParent = new Map<string, NavigationThreadSummary[]>();
+  // Preserve the inventory's order for siblings with the same creation time.
+  for (const thread of index.threads) {
+    if (!isOrdinaryThread(thread)) continue;
+    const key = childParentKey(thread, prepared.parentCandidates);
+    if (!key) continue;
+    const children = childrenByParent.get(key);
+    if (children) children.push(thread);
+    else childrenByParent.set(key, [thread]);
+  }
+  return snapshot.trays = { childrenByParent, directories: new WeakMap(), bytes };
+}
+
+function scopedTrayProjection(trays: TrayProjection, directory: NavigationDirectorySummary,
+  index: NavigationQueryIndex, prepared: ProjectionIndex, budget: number, onWork?: NavigationProjectionWork): ScopedTrayProjection {
+  const existing = trays.directories.get(directory);
+  if (existing) return existing;
+  const { threadsByLegacyKey, parentCandidates } = prepared;
+  const members = new Set(directoryMemberThreads(directory, threadsByLegacyKey));
+  const counts = buildChildCounts(members, prepared, onWork);
+  const [descriptor] = buildDirectoryRows({ snapshot: { ...index, directories: [directory] }, threadsByLegacyKey, parentCandidates });
+  const keys = new Set<string>();
+  for (const thread of members) {
+    keys.add(metadataThreadKey(thread));
+    if (keys.size > NAVIGATION_METADATA_DEPENDENCY_MAX_KEYS) break;
+  }
+  const dependencyKeys = keys.size <= NAVIGATION_METADATA_DEPENDENCY_MAX_KEYS ? [...keys].sort() : undefined;
+  if (dependencyKeys) Object.freeze(dependencyKeys);
+  freezeSnapshot(descriptor);
+  const result = { members, counts, descriptor: descriptor!, dependencyKeys };
+  // A thread can be a member of several projects. Charge each cached
+  // membership and its dependency key to the scope that retains it.
+  let bytes = 512 + 128 * directory.threadKeys.length;
+  if (trays.bytes + bytes <= budget) for (const key of directory.threadKeys) bytes += 2 * key.length;
+  if (trays.bytes + bytes <= budget) {
+    trays.directories.set(directory, result);
+    trays.bytes += bytes;
+  }
+  return result;
 }
 
 function buildProjectionIndex(index: NavigationQueryIndex, onWork?: NavigationProjectionWork, includeChildCounts = true): ProjectionIndex {
@@ -1697,6 +1787,7 @@ function projectionMetadataDependencies(params: {
   countsThreads: readonly NavigationThreadSummary[];
   descriptor: NavigationDirectorySummary | undefined;
   threadsByLegacyKey: ReadonlyMap<string, NavigationThreadSummary>;
+  scopedTray?: ScopedTrayProjection;
 }): NavigationMetadataDependencies | undefined {
   const { index, request, selectedThreads, countsThreads, descriptor, threadsByLegacyKey } = params;
   const { kind } = request.query;
@@ -1709,16 +1800,18 @@ function projectionMetadataDependencies(params: {
 
   // Count dependencies include off-page members and selection descriptors.
   // Working-state chips only depend on rows this query can actually return.
-  const descriptorDirectories = kind === "directory-index" ? index.directories : descriptor ? [descriptor] : [];
-  const dependencies = new Set([...selectedThreads, ...countsThreads,
-    ...descriptorDirectories.flatMap((directory) => directoryMemberThreads(directory, threadsByLegacyKey))]);
-  const threadKeys = new Set<string>();
+  let threadKeys = params.scopedTray?.dependencyKeys;
+  if (!threadKeys) {
+    // Every row in a scoped tray belongs to its descriptor. A cached scope
+    // without a complete set already exceeded the proof's admission limit.
+    if (params.scopedTray) return undefined;
+    const descriptorDirectories = kind === "directory-index" ? index.directories : descriptor ? [descriptor] : [];
+    const dependencies = new Set([...selectedThreads, ...countsThreads,
+      ...descriptorDirectories.flatMap((directory) => directoryMemberThreads(directory, threadsByLegacyKey))]);
+    threadKeys = [...new Set([...dependencies].map(metadataThreadKey))].sort();
+  }
   const prKeys = new Set<string>();
   const workingStatePaths = new Set<string>();
-  for (const thread of dependencies) {
-    const ref = navigationIdentity(thread);
-    threadKeys.add(JSON.stringify([ref.ownerInstanceId ?? null, ref.backend, ref.threadId]));
-  }
   // Count descriptors do not display PRs, and peer previews cannot prove
   // raw attachment absence. Only local viewer proofs can name raw keys.
   const prKeysComplete = selectedThreads.every((thread) => !thread.federation && (viewer || !thread.prs?.length));
@@ -1729,7 +1822,7 @@ function projectionMetadataDependencies(params: {
     const path = navigationWorkingStatePath(thread);
     if (path) workingStatePaths.add(path);
   }
-  return readNavigationMetadataDependencies({ version: 1, threadKeys: [...threadKeys].sort(), prKeys: [...prKeys].sort(),
+  return readNavigationMetadataDependencies({ version: 1, threadKeys, prKeys: [...prKeys].sort(),
     ...(prKeysComplete ? { prKeysComplete: true } : {}),
     ...(ownerSidebar ? { workingStatePaths: [...workingStatePaths].sort() } : {}) });
 }
@@ -1921,10 +2014,14 @@ export function projectNavigationQuery(params: {
   const prepared = snapshot?.acceleration.projection ?? buildProjectionIndex(params.index, onWork, false);
   const { threadsByIdentity, threadsByLegacyKey, parentCandidates, repositories, checkoutProjects, workspaceProjects } = prepared;
   const scopedDirectory = queryDirectory({ query, index: params.index, threadsByLegacyKey });
-  const scopedMembers = scopedDirectory ? new Set(directoryMemberThreads(scopedDirectory, threadsByLegacyKey)) : undefined;
-  const { childCountByParent, viewerChildCountByParent } = scopedMembers
+  const trays = query.kind === "children" && snapshot?.acceleration.projection
+    ? readTrayProjection(params.index, snapshot, prepared, onWork) : undefined;
+  const scopedTray = trays && scopedDirectory
+    ? scopedTrayProjection(trays, scopedDirectory, params.index, prepared, snapshot?.trayBudget ?? MAX_TRAY_PROJECTION_BYTES, onWork) : undefined;
+  const scopedMembers = scopedTray?.members ?? (scopedDirectory ? new Set(directoryMemberThreads(scopedDirectory, threadsByLegacyKey)) : undefined);
+  const { childCountByParent, viewerChildCountByParent } = scopedTray?.counts ?? (scopedMembers
     ? buildChildCounts(scopedMembers, prepared, onWork)
-    : snapshot?.acceleration.projection ?? buildChildCounts(params.index.threads, prepared, onWork);
+    : snapshot?.acceleration.projection ?? buildChildCounts(params.index.threads, prepared, onWork));
   const lensRootOf = query.kind === "lens" && query.roots
     ? lensRootResolver({ threadsByIdentity, parentCandidates }) : undefined;
   // Stable row patches transfer the projection maps only while directory geometry
@@ -1944,6 +2041,9 @@ export function projectNavigationQuery(params: {
     checkoutProjects,
     workspaceProjects,
     lensRootOf,
+    trayMembers: scopedMembers,
+    childrenByParent: trays?.childrenByParent,
+    onWork,
   });
   if (((query.kind === "lens" && query.lens === "attention")
     || (query.kind === "star-map" && query.filters.attention === "include")) && params.attentionOrder) {
@@ -2097,7 +2197,7 @@ export function projectNavigationQuery(params: {
         descriptors: indexedDirectories ?? (descriptor ? [descriptor] : []), index: params.index, projection: prepared })
     : undefined;
   const metadataDependencies = threadLink ? undefined : projectionMetadataDependencies({ index: params.index, request: params.request,
-    selectedThreads, countsThreads, descriptor, threadsByLegacyKey });
+    selectedThreads, countsThreads, descriptor, threadsByLegacyKey, scopedTray });
   return {
     coverage: params.index.coverage ?? { state: "complete" },
     ...(metadataDependencies ? { metadataDependencies } : {}),
@@ -2109,7 +2209,7 @@ export function projectNavigationQuery(params: {
       backends: query.kind === "directory-index"
         || (query.kind === "star-map" && query.projectKey === undefined),
     }),
-    ...(descriptor ? { selectionDirectory: buildDirectoryRows({ snapshot: { ...params.index, directories: [descriptor] },
+    ...(descriptor ? { selectionDirectory: scopedTray?.descriptor ?? buildDirectoryRows({ snapshot: { ...params.index, directories: [descriptor] },
       threadsByLegacyKey, parentCandidates,
       includeMembershipRevision: query.kind === "exact" && params.request.consumer === "main-sidebar",
     })[0] } : {}),

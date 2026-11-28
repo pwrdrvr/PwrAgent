@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import fc from "fast-check";
 import type { NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
-import { projectNavigationQuery, type NavigationQueryIndex } from "../navigation-query-projection";
+import { createNavigationQuerySnapshot, projectNavigationQuery, replaceNavigationQueryRows, type NavigationQueryIndex } from "../navigation-query-projection";
 import { NavigationQueryStore } from "../navigation-query-store";
 
 function inventory(projects: number[], parents: number[]): NavigationQueryIndex {
@@ -29,7 +29,8 @@ it("directory roots and child pages partition each project's membership", () => 
     parent: fc.nat(30) }), { minLength: 2, maxLength: 16 }), (nodes) => {
     const projects = nodes.map((node) => node.project);
     const parents = nodes.map((node, index) => index === 0 ? -1 : node.parent % (index + 1) - 1);
-    const index = inventory(projects, parents);
+    const index = { ...inventory(projects, parents), coverage: { state: "complete" as const }, observedAt: 1 };
+    const certified = createNavigationQuerySnapshot(index);
     for (const directory of index.directories) {
       const memberIds = new Set(directory.threadKeys.map((key) => key.slice("codex:".length)));
       const roots = project(index, { kind: "directory", directoryKey: directory.key });
@@ -38,6 +39,7 @@ it("directory roots and child pages partition each project's membership", () => 
         const query = { kind: "children" as const, parent: { backend: parent.source, threadId: parent.id },
           directoryKey: directory.key };
         const children = project(index, query);
+        expect(project(certified, query)).toEqual(children);
         const expected = memberIds.has(parent.id)
           ? index.threads.filter((thread) => memberIds.has(thread.id) && thread.parentThreadId === parent.id) : [];
         expect(children.entries.map(({ row }) => row.id).sort()).toEqual(expected.map((thread) => thread.id).sort());
@@ -61,7 +63,48 @@ it("directory roots and child pages partition each project's membership", () => 
         .map(({ row }) => row.id).sort()).toEqual(index.threads.filter((thread) => thread.parentThreadId === parent.id)
         .map((thread) => thread.id).sort());
     }
+    // Change both relationship and activity after creating the tray cache.
+    // Revisit the old and new observations through the same owner projector.
+    const last = index.threads.length - 1;
+    const changed = { ...index.threads[last]!, parentThreadId: "thread-0", threadStatus: "active" as const };
+    const successor = replaceNavigationQueryRows(certified, new Map([[last, changed]]), new Set(), 2, new Map());
+    const rawSuccessor = { ...index, threads: [...index.threads.slice(0, last), changed], observedAt: 2 };
+    const query = { kind: "children" as const, parent: { backend: "codex" as const, threadId: "thread-0" },
+      directoryKey: `directory:/project-${projects[0]}` };
+    expect(project(successor, query)).toEqual(project(rawSuccessor, query));
+    expect(project(certified, query)).toEqual(project(index, query));
   }));
+});
+
+it("shares a project scan across two trays and refreshes their counts once on the next observation", async () => {
+  const raw = { ...inventory([0, 0, 0, 0], [-1, 0, -1, 2]), observedAt: 1 };
+  let scopedVisits = 0;
+  let candidateVisits = 0;
+  let index = createNavigationQuerySnapshot(raw, (stage, rows) => {
+    if (stage === "children") scopedVisits += rows;
+    if (stage === "tray-candidates") candidateVisits += rows;
+  });
+  const store = new NavigationQueryStore();
+  const read = (parent: string) => store.readPage({ incremental: true, scopeKey: "viewer", loadIndex: async () => index,
+    request: { protocol: 2, consumer: "main-sidebar", inventory: "viewer",
+      query: { kind: "children", parent: { backend: "codex", threadId: parent }, directoryKey: "directory:/project-0" } } });
+  const readTrays = () => Promise.all([read("thread-0"), read("thread-2")]);
+  scopedVisits = 0; // The initial global counts are separate from this project's scope.
+  const before = await readTrays();
+  expect(before.map((page) => page.entries.map(({ row }) => row.id))).toEqual([["thread-1"], ["thread-3"]]);
+  expect(scopedVisits).toBe(4);
+  expect(candidateVisits).toBe(2);
+  await readTrays();
+  expect(scopedVisits).toBe(4);
+  expect(candidateVisits).toBe(4);
+
+  const started = { ...raw.threads[1]!, threadStatus: "active" as const };
+  index = replaceNavigationQueryRows(index, new Map([[1, started]]), new Set(), 2, new Map());
+  const after = await readTrays();
+  expect(after.map((page) => page.selectionDirectory?.counts.active)).toEqual([1, 1]);
+  expect(after.map((page) => page.counts.active)).toEqual([1, 0]);
+  expect(scopedVisits).toBe(8);
+  expect(candidateVisits).toBe(6);
 });
 
 it("pages scoped children independently from the global group", async () => {
