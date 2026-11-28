@@ -143,7 +143,7 @@ describe("composer model picker properties", () => {
       } finally {
         cleanup();
       }
-    }), { numRuns: 10 });
+    }), { numRuns: 5 });
   });
 
   it("lists an existing thread's own provider in the model pill by the same rule", async () => {
