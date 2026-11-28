@@ -413,8 +413,8 @@ export type CodexUserUpdateServiceOptions = {
   resolvePath: (command: string) => Promise<string | undefined>;
   resolveEnv: () => Promise<NodeJS.ProcessEnv>;
   fetchLatestVersion: () => Promise<string | undefined>;
-  /** Re-read the selected Codex's version after an update. */
-  rediscover: () => Promise<void>;
+  /** Re-read the updated command's version if it is still selected. */
+  refreshTargetVersion: (command: string) => Promise<void>;
   /** Start a new Codex app server; running turns finish on the old one. */
   restartCodex: () => Promise<void>;
   isExecutable: ToolLookup["isExecutable"];
@@ -701,10 +701,10 @@ export class CodexUserUpdateService {
       return;
     }
     this.setRun("verifying");
-    await this.options.rediscover();
+    await this.options.refreshTargetVersion(command);
     const after = await this.options.readTarget();
-    // Rediscovery can select another Codex. Only the one that was updated
-    // moving forward counts; anything else is not this update's doing.
+    // Settings may have explicitly selected another Codex during the update.
+    // Only the updated command moving forward counts.
     const sameCodex = after?.command === command;
     const toVersion = sameCodex ? parseCodexVersionCore(after?.version)?.join(".") : undefined;
     const moved = toVersion !== undefined

@@ -32,12 +32,12 @@ function broadcast(state: CodexUserUpdateState): void {
  * machine's Codex, so a Federation viewer window reads nothing and cannot
  * start a run.
  *
- * `rediscoverCodex` runs only after the operator presses Update and the
+ * `refreshTargetVersion` runs only after the operator presses Update and the
  * installer succeeds. The caller supplies it because discovery permits are
  * issued only in the files `config-store-boundary.test.ts` lists.
  */
 export function registerCodexUserUpdateIpc(params: {
-  rediscoverCodex: () => Promise<void>;
+  refreshTargetVersion: (command: string) => Promise<void>;
 }): void {
   disposeCodexUserUpdateIpc();
   const service = new CodexUserUpdateService({
@@ -45,7 +45,7 @@ export function registerCodexUserUpdateIpc(params: {
     resolvePath: async (command) => await realpath(command).catch(() => undefined),
     resolveEnv: async () => await getDesktopSettingsService().resolveCodexSpawnEnvAsync(),
     fetchLatestVersion: async () => await fetchLatestCodexVersion(),
-    rediscover: params.rediscoverCodex,
+    refreshTargetVersion: params.refreshTargetVersion,
     restartCodex: async () => {
       await getDesktopBackendRegistry().invalidateProviderRuntimeSelections({
         acp: false,

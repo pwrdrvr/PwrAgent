@@ -1,10 +1,11 @@
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import type { ChildProcess } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as codexDiscovery from "@pwrdrvr/codex-discovery";
 import type { CodexUpdateTarget, CodexUserUpdateState } from "../../shared/codex-user-update";
 import {
   appendOutputTail,
@@ -19,7 +20,11 @@ import {
   type SpawnCodexUpdate,
 } from "../codex-user-update";
 import { RELEASE_FIRST_CHECK_DELAY_MS } from "../github-release-cache";
+import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
 import { classifyCodexInstaller } from "../settings/codex-version-advisory";
+import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
+import { DesktopSettingsService } from "../settings/desktop-settings-service";
+import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
 
 const ALL_EXECUTABLE = async (): Promise<boolean> => true;
 const NOT_ON_PATH = async (): Promise<string | undefined> => undefined;
@@ -231,7 +236,7 @@ type Harness = {
   service: CodexUserUpdateService;
   states: CodexUserUpdateState[];
   target: { current: CodexUpdateTarget | undefined };
-  rediscover: ReturnType<typeof vi.fn>;
+  refreshTargetVersion: ReturnType<typeof vi.fn>;
   restartCodex: ReturnType<typeof vi.fn>;
   calls: ReturnType<typeof fakeSpawn>["calls"];
   settled: () => Promise<CodexUserUpdateState>;
@@ -254,7 +259,7 @@ function harness(params: {
     } as CodexUpdateTarget | undefined,
   };
   const { spawn, calls } = fakeSpawn({ code: params.exitCode ?? 0, output: "done\n" });
-  const rediscover = vi.fn(async () => {
+  const refreshTargetVersion = vi.fn(async () => {
     if (target.current && params.versionAfter) {
       target.current = { ...target.current, version: params.versionAfter };
     }
@@ -266,7 +271,7 @@ function harness(params: {
     resolvePath: async () => params.resolvedPath ?? "/opt/homebrew/Caskroom/codex/0.172.0/bin/codex",
     resolveEnv: async () => ({ PATH: "/usr/bin" }),
     fetchLatestVersion: async () => params.latest ?? "0.173.0",
-    rediscover,
+    refreshTargetVersion,
     restartCodex,
     isExecutable: ALL_EXECUTABLE,
     resolveOnPath: NOT_ON_PATH,
@@ -283,7 +288,7 @@ function harness(params: {
     });
     return service.snapshot();
   };
-  return { service, states, target, rediscover, restartCodex, calls, settled };
+  return { service, states, target, refreshTargetVersion, restartCodex, calls, settled };
 }
 
 async function readUntilOffered(service: CodexUserUpdateService): Promise<CodexUserUpdateState> {
@@ -311,11 +316,76 @@ describe("CodexUserUpdateService", () => {
       file: "/opt/homebrew/bin/brew",
       args: ["upgrade", "--cask", "codex"],
     })]);
-    expect(h.rediscover).toHaveBeenCalledTimes(1);
+    expect(h.refreshTargetVersion).toHaveBeenCalledExactlyOnceWith("/opt/homebrew/bin/codex");
     expect(h.restartCodex).toHaveBeenCalledTimes(1);
     expect(h.states.map((state) => state.run?.phase).filter(Boolean)).toEqual(
       expect.arrayContaining(["updating", "verifying", "restarting", "succeeded"]),
     );
+  });
+
+  it("updates and restarts the retained Codex when startup discovery prefers another command", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "pwragent-codex-update-"));
+    const configPath = path.join(root, "config.toml");
+    const command = path.join(root, "retained-codex");
+    writeFileSync(command, "fixture", { mode: 0o755 });
+    const preferred = { command: path.join(root, "preferred-codex"), version: "0.174.0", source: "path" as const };
+    const retained = { command, version: "0.172.0", source: "application" as const };
+    const configStore = new DesktopConfigStore({ configPath });
+    configStore.recordProviderDiscovery("codex", {
+      candidates: [retained], selectedCommand: command, selectedVersion: retained.version,
+    });
+    const discover = vi.fn(async () => ({
+      candidates: [
+        { ...preferred, executable: true, selected: true },
+        { ...retained, executable: true, selected: false },
+      ],
+      selectedCommand: preferred.command,
+      selectedSource: preferred.source,
+    }));
+    const settings = new DesktopSettingsService({
+      configPath, configStore, env: {}, secretStore: new MemoryDesktopSecretStore(),
+      resolveCodexShellEnv: () => ({}),
+      codexDiscoveryCoordinator: { discover, invalidate: vi.fn(), resolve: vi.fn() },
+    });
+    const probe = vi.spyOn(codexDiscovery, "readCommandVersion").mockImplementation(async ({ parseVersion }) => ({
+      outcome: "ok", ran: true, version: parseVersion("codex-cli 0.173.0"), timeoutMs: 1000,
+    }));
+    const restartedWith = vi.fn(async () => await settings.resolveCodexCommand());
+    const h = harness({ command, overrides: {
+      readTarget: async () => await settings.readCodexUpdateTarget(),
+      refreshTargetVersion: async (updatedCommand) => await settings.refreshCodexUpdateVersion(
+        updatedCommand, issueProviderDiscoveryPermit("settings-user-action"),
+      ),
+      restartCodex: async () => { await restartedWith(); },
+    } });
+    try {
+      await settings.refreshStartupDiscovery(issueProviderDiscoveryPermit("startup"));
+      expect(configStore.read("providers").codex.lastKnownGood?.selectedCommand).toBe(preferred.command);
+      await expect(settings.resolveCodexCommand()).resolves.toEqual(retained);
+      await readUntilOffered(h.service);
+      await h.service.startUpdate();
+
+      // An in-place upgrade advances the retained command and the generation
+      // it restarts, even when the next launch has a different preference.
+      const updated = { ...retained, version: "0.173.0" };
+      expect({
+        run: (await h.settled()).run,
+        selected: await settings.resolveCodexCommand(),
+        restarted: await Promise.all(restartedWith.mock.results.map((result) => result.value)),
+      }).toEqual({
+        run: expect.objectContaining({ phase: "succeeded", fromVersion: retained.version, toVersion: updated.version }),
+        selected: updated,
+        restarted: [updated],
+      });
+      expect(probe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ command }));
+      expect(discover).toHaveBeenCalledTimes(1);
+    } finally {
+      h.service.dispose();
+      await settings.closeCommandDiscovery();
+      probe.mockRestore();
+      configStore.dispose();
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("says the restart failed when Codex updated but would not restart", async () => {
@@ -352,7 +422,7 @@ describe("CodexUserUpdateService", () => {
       error: "The update exited with code 1.",
       outputTail: "done\n",
     });
-    expect(h.rediscover).not.toHaveBeenCalled();
+    expect(h.refreshTargetVersion).not.toHaveBeenCalled();
     expect(h.restartCodex).not.toHaveBeenCalled();
   });
 
@@ -511,10 +581,10 @@ describe("review regressions", () => {
     }
   });
 
-  it("does not credit the update when rediscovery selects a different Codex", async () => {
+  it("does not credit the update when Settings selects a different Codex during verification", async () => {
     const h = harness({});
     await readUntilOffered(h.service);
-    h.rediscover.mockImplementation(async () => {
+    h.refreshTargetVersion.mockImplementation(async () => {
       h.target.current = { command: "/usr/local/bin/codex", version: "0.173.0", managedByPwrAgent: false };
     });
     await h.service.startUpdate();

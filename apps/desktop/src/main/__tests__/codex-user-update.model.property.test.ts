@@ -14,12 +14,13 @@ import { CodexUserUpdateService, type SpawnCodexUpdate } from "../codex-user-upd
  * A model of the stock Codex update service driven through its real entry
  * points: window reads, Update presses (several windows can press at once),
  * npm answers that can be deferred or fail, installers that exit, fail, change
- * nothing, or hang, rediscovery that can select another Codex, the operator
- * updating Codex outside PwrAgent, and time passing.
+ * nothing, or hang, explicit selection changes, the operator updating Codex
+ * outside PwrAgent, and time passing.
  *
  * Promises checked after every step, from the PR and the service's comments:
  * - one installer at a time;
  * - an installer runs only for a recognized install behind the latest release;
+ * - version verification is requested for the command the installer updated;
  * - "succeeded" and a Codex restart only when the same command moved forward;
  * - a run leaves "updating" once its installer exits, or times out;
  * - every subscribed window sees the offer a fresh read returns;
@@ -104,18 +105,18 @@ async function replay({ install, initial, ignoresTerm, brewFound, commands }: Sc
     managedByPwrAgent: false,
     ...(install === "pwragent-openai" ? { openAiInstalledByPwrAgent: true } : {}),
   };
-  // What the installer leaves on disk, which rediscovery reads.
-  let disk: { command: string; version: Version | string } = { command: target.command, version: initial };
-  let pendingSwitch = false;
+  // What the installer leaves on disk for the original command.
+  let diskVersion = initial;
   let lastAnswer: Version | undefined;
   const fetches: Array<(value: string | undefined) => void> = [];
   const fetchFailures: Array<(error: Error) => void> = [];
   const children: FakeChild[] = [];
   let maxConcurrent = 0;
   let restarts = 0;
+  const verifiedCommands: Array<{ requested: string; updated: string | undefined }> = [];
   const published: CodexUserUpdateState[] = [];
 
-  const spawnedFor: Array<{ install: InstallKind; brewFound: boolean; behind: boolean }> = [];
+  const spawnedFor: Array<{ command: string; install: InstallKind; brewFound: boolean; behind: boolean }> = [];
   const spawn: SpawnCodexUpdate = () => {
     const child = new EventEmitter() as FakeChild;
     const stream = (): EventEmitter & { destroy: () => void } =>
@@ -135,6 +136,7 @@ async function replay({ install, initial, ignoresTerm, brewFound, commands }: Sc
     // Recorded, not asserted here: the runner turns a throwing spawn into a
     // failed run, which would swallow the assertion.
     spawnedFor.push({
+      command: target.command,
       install,
       brewFound,
       behind: lastAnswer !== undefined && below(target.version, lastAnswer),
@@ -152,11 +154,9 @@ async function replay({ install, initial, ignoresTerm, brewFound, commands }: Sc
       fetches.push(resolve);
       fetchFailures.push(reject);
     }),
-    rediscover: async () => {
-      target = { ...target, command: disk.command, version: disk.version };
-      if (pendingSwitch) {
-        target = { command: OTHER, version: "0.174.0", managedByPwrAgent: false };
-      }
+    refreshTargetVersion: async (command) => {
+      verifiedCommands.push({ requested: command, updated: spawnedFor.at(-1)?.command });
+      if (command === target.command) target = { ...target, version: diskVersion };
     },
     restartCodex: async () => {
       restarts += 1;
@@ -179,8 +179,11 @@ async function replay({ install, initial, ignoresTerm, brewFound, commands }: Sc
     const state = service.snapshot();
     const run = state.run;
     // An installer starts only for a recognized install that is behind.
-    for (const spawned of spawnedFor) {
-      expect({ label, ...spawned }).toEqual({ label, install: "homebrew", brewFound: true, behind: true });
+    for (const { install, brewFound, behind } of spawnedFor) {
+      expect({ label, install, brewFound, behind }).toEqual({ label, install: "homebrew", brewFound: true, behind: true });
+    }
+    for (const { requested, updated } of verifiedCommands) {
+      expect({ label, command: requested }).toEqual({ label, command: updated });
     }
     // One installer at a time, including one a timed-out run left behind.
     expect({ label, concurrentInstallers: maxConcurrent > 1 }).toEqual({ label, concurrentInstallers: false });
@@ -251,15 +254,17 @@ async function replay({ install, initial, ignoresTerm, brewFound, commands }: Sc
           const child = children.find((entry) => !entry.finished);
           if (!child) continue;
           child.finished = true;
-          if (cmd.code === 0 && cmd.installs !== "same") disk = { ...disk, version: cmd.installs };
-          pendingSwitch = cmd.code === 0 && cmd.switchesCommand;
+          if (cmd.code === 0 && cmd.installs !== "same") diskVersion = cmd.installs;
+          if (cmd.switchesCommand) {
+            target = { command: OTHER, version: "0.174.0", managedByPwrAgent: false };
+          }
           exitedAt = Date.now();
           child.emit("exit", cmd.code, null);
           child.emit("close", cmd.code, null);
           break;
         }
         case "externalUpdate":
-          disk = { ...disk, version: cmd.version };
+          if (target.command === initialCommand) diskVersion = cmd.version;
           target = { ...target, version: cmd.version };
           break;
         case "advance":

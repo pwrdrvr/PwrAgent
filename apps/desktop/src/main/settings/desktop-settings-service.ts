@@ -285,6 +285,7 @@ import {
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
 import {
   discoverCodexAuthProfiles,
+  readCommandVersion,
   resolveCodexHomeForProfile,
   type ResolvedCodexCommandCandidate,
 } from "@pwrdrvr/codex-discovery";
@@ -3496,6 +3497,34 @@ export class DesktopSettingsService {
     return await this.readSettingsProjection();
   }
 
+  /** Re-probe the updated command without changing the session's selection. */
+  async refreshCodexUpdateVersion(
+    command: string,
+    permit: ProviderDiscoveryPermit,
+  ): Promise<void> {
+    assertProviderDiscoveryPermit(permit, ["settings-user-action"]);
+    await this.sessionCodexRetention;
+    await this.codexDiscoveryPromise?.catch(() => undefined);
+    const selected = this.readSelectedCodexCommand();
+    if (selected?.command !== command) return;
+    this.sessionCodexCommand ??= selected;
+
+    const generation = this.sessionCodexSelectionGeneration;
+    const signal = this.commandDiscoveryLifetime.signal;
+    await this.commandDiscoveryLifetime.run(async () => {
+      const env = await this.resolveCodexSpawnEnvAsync();
+      if (signal.aborted || generation !== this.sessionCodexSelectionGeneration) return;
+      const { version } = await readCommandVersion({
+        command,
+        env,
+        parseVersion: (output) => output.match(/\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/u)?.[1],
+      });
+      if (version && !signal.aborted && generation === this.sessionCodexSelectionGeneration) {
+        this.noteRunningCodexVersion(command, version);
+      }
+    }, undefined);
+  }
+
   async refreshCodexDiscovery(
     permit: ProviderDiscoveryPermit,
     options: { installOpenAiCodex?: boolean } = {},
@@ -3786,15 +3815,14 @@ export class DesktopSettingsService {
 
   /**
    * The Codex this process runs was replaced in place (a package manager
-   * repointed or rewrote the same command) and a new app server generation
-   * reported `version`. The retained selection keeps its command and source;
-   * only the version it describes moves, so Settings stops naming the build
-   * that was removed. Never probes the machine.
+   * repointed or rewrote the same command). Update the retained selection with
+   * the version reported by the CLI probe or a new app server generation.
+   * Never probes the machine.
    */
   noteRunningCodexVersion(command: string, version: string): void {
     const session = this.sessionCodexCommand;
     if (!session || session.command !== command || session.version === version) return;
-    settingsLog.info("retained Codex selection now runs a new version", {
+    settingsLog.info("retained Codex version changed", {
       source: session.source,
       ...(session.version ? { previousVersion: session.version } : {}),
       version,
