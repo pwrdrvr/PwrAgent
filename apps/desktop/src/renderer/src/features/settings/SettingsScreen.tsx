@@ -1326,11 +1326,6 @@ function SettingsSectionBody(props: {
             experimental: { codexDefaultModeRequestUserInput: enabled },
           });
         }}
-        onCodexToolDiscoveryChange={async (enabled: boolean) => {
-          await props.settings.writeConfig({
-            experimental: { codexToolDiscovery: enabled },
-          });
-        }}
         onCodexAgentToolsMcpChange={async (enabled: boolean) => {
           await props.settings.writeConfig({
             experimental: { codexAgentToolsMcp: enabled },

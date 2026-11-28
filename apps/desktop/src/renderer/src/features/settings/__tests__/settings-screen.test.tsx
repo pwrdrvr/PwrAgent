@@ -3478,20 +3478,16 @@ describe("SettingsScreen", () => {
     await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ experimental: { resourceCheckoutsEnabled: true } }));
   });
 
-  it("lets research be turned on without Codex Tool Discovery, which only Codex threads need", async () => {
-    for (const discovery of [true, false]) {
-      const snapshot = createSnapshot();
-      const settings = createSettingsState({ ...snapshot, experimental: { ...snapshot.experimental, codexToolDiscovery: { value: discovery, source: "config" } } });
-      const { unmount } = render(<SettingsScreen initialSection="experimental" settings={settings} />);
-      const toggle = screen.getByRole("switch", { name: "Enable research runs" });
-      expect(toggle).toBeEnabled();
-      expect(screen.getByText(discovery ? "Works in Codex, Claude and ACP threads." : "Works in Claude and ACP threads. Codex threads also need Codex Tool Discovery.")).toBeInTheDocument();
-      fireEvent.click(toggle);
-      await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ experimental: { researchEnabled: true } }));
-      unmount();
-    }
+  it("offers Research for all local backends without a discovery toggle", async () => {
+    const settings = createSettingsState();
+    render(<SettingsScreen initialSection="experimental" settings={settings} />);
+    expect(screen.queryByRole("switch", { name: "Load PwrAgent tools on demand" })).not.toBeInTheDocument();
+    expect(screen.getByText("Works in Codex, Claude and ACP threads.")).toBeInTheDocument();
+    const toggle = screen.getByRole("switch", { name: "Enable research runs" });
+    expect(toggle).toBeEnabled();
+    fireEvent.click(toggle);
+    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ experimental: { researchEnabled: true } }));
   });
-
 
   it("refreshes Archived Threads after leaving and reopening the tab", async () => {
     const listThreads = vi.fn(async () => ({ backend: "all" as const, fetchedAt: Date.now(), threads: [] as AppServerThreadSummary[] }));
@@ -5015,23 +5011,6 @@ describe("SettingsScreen", () => {
     />);
     expect(screen.getByText("Saved 20 tokens")).toBeInTheDocument();
     expect(readTokenMiserUsage).toHaveBeenCalledTimes(1);
-  });
-
-  it("offers tool discovery as an on-by-default experimental toggle with an opt-out", async () => {
-    const snapshot = createSnapshot();
-    const settings = createSettingsState(snapshot);
-    render(
-      <SettingsScreen
-        desktopApi={{} as unknown as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
-        initialSection="experimental"
-        settings={settings}
-        onClose={() => undefined}
-      />,
-    );
-    const toggle = screen.getByRole("switch", { name: "Load PwrAgent tools on demand" });
-    expect(toggle).toHaveAttribute("aria-checked", "true");
-    fireEvent.click(toggle);
-    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ experimental: { codexToolDiscovery: false } }));
   });
 
   it("offers the default-off Codex MCP tool transport and writes its own setting", async () => {

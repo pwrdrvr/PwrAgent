@@ -25,7 +25,6 @@ import type {
   ResearchHarnessRequest,
   ResearchHarnessStatus,
 } from "@pwragent/shared/research-harness";
-import { researchToolsOffered, researchToolSurface } from "../agent-tools/pwragent-research-agent-tools";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { getMainLogger } from "../log";
 import {
@@ -137,14 +136,6 @@ export const localResearchOperations = {
 
   prepare(request: PrepareResearchRequest): { intentId: string } {
     validateResearchThread(request);
-    // The coordinator must be offered research_start, or the request would only expire.
-    const settings = getDesktopSettingsService();
-    if (!researchToolsOffered(researchToolSurface(request.backend), {
-      enabled: true,
-      codexToolDiscovery: () => settings.resolveCodexToolDiscovery?.() !== false,
-    })) {
-      throw new Error("Codex threads need Codex Tool Discovery to start research. Turn it on in Settings → Experimental.");
-    }
     return getResearchService().prepare(request);
   },
 

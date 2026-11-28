@@ -93,12 +93,10 @@ describe("resource checkout experimental gate", () => {
 
   it("gates Codex discovery and dynamic tool dispatch across arbitrary toggle sequences", async () => {
     let enabled = false;
-    let discovery = true;
     const codexClient = new MockBackendClient({ threads: [] });
     const registry = createDesktopBackendRegistry({
       codexClient,
       overlayStore: createOverlayStoreMock(),
-      resolveCodexToolDiscovery: () => discovery,
     });
     onTestFinished(() => registry.close());
 
@@ -118,7 +116,6 @@ describe("resource checkout experimental gate", () => {
 
     const stepArb = fc.record({
       nextEnabled: fc.boolean(),
-      nextDiscovery: fc.boolean(),
       tool: fc.constantFrom<CheckoutTool>(...RESOURCE_CHECKOUT_TOOLS),
     });
 
@@ -129,13 +126,12 @@ describe("resource checkout experimental gate", () => {
         async (steps) => {
           for (const step of steps) {
             enabled = step.nextEnabled;
-            discovery = step.nextDiscovery;
             handler.mockClear();
 
             const advertised = flattenTools(await catalog.buildCodexParentDynamicTools(false))
               .filter((tool) => tool.name.startsWith("resource_checkout_"));
             expect(advertised).toHaveLength(enabled ? RESOURCE_CHECKOUT_TOOLS.length : 0);
-            expect(advertised.every((tool) => tool.deferLoading === discovery)).toBe(true);
+            expect(advertised.every((tool) => tool.deferLoading === true)).toBe(true);
 
             const id = `codex-call-${++callSeq}`;
             const toolToCall = enabled ? "resource_checkout_discover" : step.tool;
@@ -166,7 +162,7 @@ describe("resource checkout experimental gate", () => {
       ),
       {
         numRuns: 25,
-        examples: [[[{ nextEnabled: true, nextDiscovery: false, tool: "resource_checkout_discover" }]]],
+        examples: [[[{ nextEnabled: true, tool: "resource_checkout_discover" }]]],
       },
     );
   });
@@ -243,7 +239,6 @@ describe("resource checkout experimental gate", () => {
     const registry = createDesktopBackendRegistry({
       codexClient,
       overlayStore: createOverlayStoreMock(),
-      resolveCodexToolDiscovery: () => false,
     });
     onTestFinished(() => registry.close());
     registry.setResourceCheckoutHandler(
@@ -256,7 +251,7 @@ describe("resource checkout experimental gate", () => {
       .filter((tool) => tool.name.startsWith("resource_checkout_"));
     const initialTools = checkoutTools(codexClient.lastStartThreadParams?.dynamicTools);
     expect(initialTools.map(({ name }) => name)).toEqual(RESOURCE_CHECKOUT_TOOLS);
-    expect(initialTools.every(({ deferLoading }) => deferLoading === false)).toBe(true);
+    expect(initialTools.every(({ deferLoading }) => deferLoading === true)).toBe(true);
 
     const resourceId = "machine:fixture:cpu";
     const checkout = await service.perform({

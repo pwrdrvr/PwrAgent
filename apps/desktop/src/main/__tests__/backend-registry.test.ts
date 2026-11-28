@@ -1163,7 +1163,7 @@ describe("DesktopBackendRegistry", () => {
     });
     const client = Object.assign(codexClient, { prepareFreshNativeVoiceThread: prepare });
     const overlayStore = { ...createOverlayStoreMock(), getVoiceManagerThread: () => ({ backend: "codex", threadId: "thread-1" }) };
-    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore, resolveCodexToolDiscovery: () => true, threadTitleGenerationService: null });
+    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore, threadTitleGenerationService: null });
     try {
       const started = await registry.startThread({ backend: "codex", cwd: "/sample/voice-manager", tokenMiserEnabled: false });
       const voice = await registry.acquireNativeVoiceBackend(started.threadId);
@@ -1193,7 +1193,6 @@ describe("DesktopBackendRegistry", () => {
           backend, threadId, executionMode: "default", extraLinkedDirectories: [], jobMonitorCreationEnabled: false,
         }),
       },
-      resolveCodexToolDiscovery: () => false,
       threadTitleGenerationService: null,
     });
     try {
@@ -1231,7 +1230,7 @@ describe("DesktopBackendRegistry", () => {
     const overlayStore = { ...createOverlayStoreMock({ overlays: {
       [`codex:${threadId}`]: { backend: "codex", threadId, model: "gpt-5.4", reasoningEffort: "high", serviceTier: "priority", executionMode: "full-access", extraLinkedDirectories: [] },
     } }), getVoiceManagerThread: () => ({ backend: "codex", threadId }) };
-    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore, resolveCodexToolDiscovery: () => true });
+    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore });
     try {
       const voice = await registry.acquireNativeVoiceBackend(threadId);
       expect(resume).toHaveBeenCalledWith(expect.objectContaining({

@@ -345,16 +345,6 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         return false;
       }
     });
-  const resolveCodexToolDiscoveryFn = options?.resolveCodexToolDiscovery ?? (() => {
-    try {
-      return settingsService?.resolveCodexToolDiscovery() ?? true;
-    } catch (error) {
-      backendRegistryLog.warn("failed to resolve Codex tool discovery setting", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return true;
-    }
-  });
   const resolveCodexAgentToolsMcpFn = options?.resolveCodexAgentToolsMcp ?? (() => {
     try {
       return settingsService?.resolveCodexAgentToolsMcp() ?? false;
@@ -1768,7 +1758,6 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     correspondenceStore,
     pendingEnvironmentLaunchStore,
     resolveCodexDefaultModeRequestUserInputFn,
-    resolveCodexToolDiscoveryFn,
     resolveCodexAgentToolsMcpFn,
     resolveDefaultPrAutoDispatchEnabledFn,
     resolveProviderModelDefaultsFn,

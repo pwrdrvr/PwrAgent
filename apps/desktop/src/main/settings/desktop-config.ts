@@ -246,7 +246,6 @@ export type DesktopSettingsConfig = {
     tokenMiserBoundedHelper?: BoundedCommandHelperMode;
     tokenMiserGate?: TokenMiserGateProvider;
     tokenMiserSummarizer?: TokenMiserSummarizerMode;
-    codexToolDiscovery?: boolean;
     codexAgentToolsMcp?: boolean;
     researchEnabled?: boolean;
     resourceCheckoutsEnabled?: boolean;
@@ -745,12 +744,15 @@ export type LegacySettingRetirement = Readonly<{
   migrate?: (tables: TomlTables) => TomlEdit[];
 }>;
 
+const LEGACY_CODEX_TOOL_DISCOVERY = ["experimental", "codex_tool_discovery"] as const;
+const LEGACY_CODEX_TOOL_DISCOVERY_LAST_VERSION = "1.5.2";
 const LEGACY_CAPTURE_HELPER = ["experimental", "token_miser_bounded_helper"] as const;
 const LEGACY_CAPTURE_HELPER_LAST_VERSION = "1.5.2";
 const LEGACY_CAPTURE_HELPER_SHAPE = "excerpt-selector";
 export const LEGACY_SETTINGS_RETIREMENTS: readonly LegacySettingRetirement[] = [
   // The retired selector never authorized either broader inference policy. Both default off.
   { legacy: LEGACY_CAPTURE_HELPER, keptThroughSeries: "1.6" },
+  { legacy: LEGACY_CODEX_TOOL_DISCOVERY, keptThroughSeries: "1.6" },
   { ...LEGACY_EXPERIMENTAL_MARKDOWN_KEYS.incrementalRendering, keptThroughSeries: "1.5" },
   { ...LEGACY_EXPERIMENTAL_MARKDOWN_KEYS.mathRendering, keptThroughSeries: "1.5" },
   {
@@ -892,6 +894,14 @@ export function desktopSettingsPatchToEdits(
       path: ["experimental", "chat_reply_composer"],
       marker: LEGACY_SETTINGS_MARKER,
       comment: legacyChatReplyComposerComment(),
+    });
+  }
+  if (typeof currentTables.experimental?.[LEGACY_CODEX_TOOL_DISCOVERY[1]] === "boolean") {
+    edits.push({
+      op: "ensureCommentBefore",
+      path: LEGACY_CODEX_TOOL_DISCOVERY,
+      marker: LEGACY_SETTINGS_MARKER,
+      comment: `# ${LEGACY_SETTINGS_MARKER} key=${LEGACY_CODEX_TOOL_DISCOVERY[1]} shape=boolean used_through=${LEGACY_CODEX_TOOL_DISCOVERY_LAST_VERSION} kept_for_older_clients`,
     });
   }
   const setAuthorizedContacts = (
@@ -1237,12 +1247,6 @@ export function desktopSettingsPatchToEdits(
     set(
       ["experimental", "token_miser_default_enabled"],
       patch.experimental.tokenMiserDefaultEnabled,
-    );
-  }
-  if (patch.experimental?.codexToolDiscovery !== undefined) {
-    set(
-      ["experimental", "codex_tool_discovery"],
-      patch.experimental.codexToolDiscovery,
     );
   }
   if (patch.experimental?.codexAgentToolsMcp !== undefined) {
@@ -2802,7 +2806,6 @@ function normalizeDesktopConfig(
       tokenMiserBoundedCommands: readBoolean(experimental?.token_miser_bounded_commands),
       tokenMiserDefaultEnabled:
         readBoolean(experimental?.token_miser_default_enabled),
-      codexToolDiscovery: readBoolean(experimental?.codex_tool_discovery),
       codexAgentToolsMcp: readBoolean(experimental?.codex_agent_tools_mcp),
       researchEnabled: readBoolean(experimental?.research_enabled),
       resourceCheckoutsEnabled: readBoolean(

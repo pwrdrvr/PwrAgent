@@ -174,17 +174,12 @@ an opt-in, default-off experiment stored as `experimental.research_enabled`.
 Its context-rail tab, MCP catalog, IPC and dispatch require only this flag, for
 every local thread. Codex threads are offered the five ordinary functions
 `research_start`, `research_read`, `research_update`, `research_search` and
-`research_assign` only while Codex Tool Discovery is on, so they stay deferred
-and are discovered on demand there; they have no eager exemption. Claude and
-ACP threads receive them from the PwrAgent MCP server like every other
-PwrAgent tool. Providers without native tool search can use the existing
-portable discovery transport. `researchToolsOffered` holds both rules, and a
-call is accepted only from a live turn on a surface that offers the tools; a
-Codex thread cannot prepare a run without them. Turning Codex Tool Discovery
-off removes the tools from Codex threads, refuses their stale calls and stops
-the owned native runs a Codex thread coordinates; runs coordinated from Claude
-or ACP continue. Disabling the feature fences admissions immediately and stops
-owned active runs through the existing cancellation lifecycle.
+`research_assign` through the on-demand catalog, with no eager exemption.
+Claude and ACP threads receive the tools from the PwrAgent MCP server.
+Codex models without native tool search can use portable Code Mode. Calls
+require a live turn on the owning instance. Disabling Research fences
+admissions immediately and stops owned active runs through the existing
+cancellation lifecycle.
 Retained evidence is preserved for re-enabling. Missing or malformed flags
 remain off, and stale loaded schemas cannot bypass the live gate.
 Disabling a three-worker run uses the existing five-commit stop budget,

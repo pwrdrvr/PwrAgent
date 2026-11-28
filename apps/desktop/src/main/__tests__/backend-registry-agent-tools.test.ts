@@ -102,10 +102,10 @@ describe("DesktopBackendRegistry", () => {
     const capabilities = { codeModeOutputReducer: { protocolVersion: 1 as const, dynamicToolsResumeField: "dynamicTools" as const } };
     const identity = { backend: "codex" as const, threadId: "existing-agent" };
 
-    it.each([false, true])("refreshes, persists and authorizes promotion independently of discovery (%s)", async (discovery) => {
+    it("refreshes, persists and authorizes promotion with the discovery catalog", async () => {
       const overlayStore = createOverlayStoreMock();
       const codexClient = new MockBackendClient({ threads: [], serverCapabilities: capabilities });
-      const registry = createDesktopBackendRegistry({ codexClient, overlayStore, resolveCodexToolDiscovery: () => discovery });
+      const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
       const dispatch = vi.fn(async () => ({ ok: true, data: {} }) as PwrAgentMessagingResponse);
       registry.setMessagingAgentToolService({ handlePwrAgentMessagingRequest: dispatch, checkDynamicToolPermission: () => ({ allowed: true }) });
       const call = {
@@ -125,7 +125,7 @@ describe("DesktopBackendRegistry", () => {
         await vi.waitFor(async () => expect(await registry.getThreadAgentMetadata(identity)).toEqual(agent));
         const tools = pwragentDynamicTools(codexClient.refreshThreadTools.mock.calls[0][0].dynamicTools);
         expect(tools.some((tool) => tool.name === "attach_thread_here")).toBe(true);
-        expect(tools.some((tool) => tool.name === "tool_search")).toBe(discovery);
+        expect(tools.some((tool) => tool.name === "tool_search")).toBe(true);
         await registry.startThread({ backend: "codex", cwd: nonRepositoryCwd, agent });
         expect(codexClient.refreshThreadTools.mock.calls[0][0].dynamicTools).toEqual(codexClient.lastStartThreadParams?.dynamicTools);
         await start();
@@ -353,31 +353,28 @@ describe("DesktopBackendRegistry", () => {
     } finally { await registry.close(); }
   });
 
-  it("refreshes tool discovery in both directions and authorizes only live searches", async () => {
-    let enabled = false;
+  it.each([false, true])("starts with discovery and refreshes only after negotiation (%s)", async (canRefresh) => {
     const codexClient = new MockBackendClient({
       threads: [],
-      serverCapabilities: { codeModeOutputReducer: { protocolVersion: 1, dynamicToolsResumeField: "dynamicTools" } },
+      serverCapabilities: canRefresh
+        ? { codeModeOutputReducer: { protocolVersion: 1, dynamicToolsResumeField: "dynamicTools" } }
+        : {},
     });
-    const registry = createDesktopBackendRegistry({
-      codexClient, overlayStore: createOverlayStoreMock(),
-      resolveCodexToolDiscovery: () => enabled,
-    });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock() });
     try {
       await registry.startThread({ backend: "codex", cwd: nonRepositoryCwd });
-      const initial = pwragentDynamicTools(codexClient.lastStartThreadParams?.dynamicTools);
-      expect(initial.some((tool) => tool.name === "tool_search")).toBe(false);
-      enabled = true;
-      await registry.startThread({ backend: "codex", cwd: nonRepositoryCwd });
-      const deferred = pwragentDynamicTools(codexClient.lastStartThreadParams?.dynamicTools);
-      expect(deferred.filter((tool) => !(tool as { deferLoading?: boolean }).deferLoading).map((tool) => tool.name).sort())
+      const catalog = pwragentDynamicTools(codexClient.lastStartThreadParams?.dynamicTools);
+      expect(catalog.filter((tool) => !tool.deferLoading).map((tool) => tool.name).sort())
         .toEqual(["get_current_turn_input_source", "tool_search"]);
+      expect(catalog).toEqual(expect.arrayContaining([
+        expect.objectContaining({ name: "handoff_task", deferLoading: true }),
+        expect.objectContaining({ name: "create_monitor_delegation", deferLoading: true }),
+      ]));
       await registry.startTurn({ backend: "codex", threadId: "thread-1", input: [{ type: "text", text: "Continue." }] });
-      expect(pwragentDynamicTools(codexClient.lastStartTurnParams?.dynamicTools).map((tool) => tool.name)).toEqual(deferred.map((tool) => tool.name));
+      const refreshed = codexClient.lastStartTurnParams?.dynamicTools;
+      if (canRefresh) expect(pwragentDynamicTools(refreshed)).toEqual(catalog);
+      else expect(refreshed).toBeUndefined();
       await emitCompletedTurn(registry, "codex", "thread-1");
-      enabled = false;
-      await registry.startTurn({ backend: "codex", threadId: "thread-1", input: [{ type: "text", text: "Continue." }] });
-      expect(pwragentDynamicTools(codexClient.lastStartTurnParams?.dynamicTools)).toEqual(initial);
 
       const call = {
         method: "item/tool/call",
@@ -385,7 +382,6 @@ describe("DesktopBackendRegistry", () => {
       } as AppServerPendingRequestNotification;
       expect(await codexClient.emitRequest(call)).toMatchObject({ success: false });
       await registry.publishLocalEvent({ backend: "codex", notification: { method: "turn/started", params: { threadId: "thread-1", turnId: "turn-discovery", turn: { id: "turn-discovery" } } } });
-      // A persisted bootstrap remains usable after switching the experiment off.
       const result = await codexClient.emitRequest({
         ...call,
         params: { ...call.params, callId: "search-2", requestId: "search-2" },
@@ -398,7 +394,6 @@ describe("DesktopBackendRegistry", () => {
   });
 
   it("loads a known working set eagerly for the Voice manager and messaging-bound threads", async () => {
-    let discovery = true;
     const overlayStore = Object.assign(createOverlayStoreMock(), {
       getVoiceManagerThread: () => ({ backend: "codex", threadId: "voice-manager" }),
     });
@@ -411,7 +406,6 @@ describe("DesktopBackendRegistry", () => {
       messagingStore: createMessagingArchiveCleanupStoreMock({
         bindings: [{ id: "binding-bound", backend: "codex", threadId: "bound-thread" }],
       }),
-      resolveCodexToolDiscovery: () => discovery,
     });
     const eagerNames = async (threadId: string) => {
       await registry.startTurn({ backend: "codex", threadId, input: [{ type: "text", text: "Continue." }] });
@@ -428,11 +422,6 @@ describe("DesktopBackendRegistry", () => {
       expect(await eagerNames("voice-manager")).toEqual([...baseline, ...VOICE_MANAGER_EAGER_TOOLS].sort());
       expect(await eagerNames("bound-thread")).toEqual([...baseline, ...MESSAGING_EAGER_TOOLS].sort());
       expect(await eagerNames("thread-1")).toEqual(baseline);
-      // Without discovery nothing is deferred, so the sets change nothing.
-      discovery = false;
-      expect(pwragentDynamicTools(codexClient.lastStartTurnParams?.dynamicTools).length).toBeGreaterThan(0);
-      await registry.startTurn({ backend: "codex", threadId: "voice-manager", input: [{ type: "text", text: "Continue." }] });
-      expect(pwragentDynamicTools(codexClient.lastStartTurnParams?.dynamicTools).some((tool) => tool.name === "tool_search")).toBe(false);
     } finally {
       await registry.close();
     }

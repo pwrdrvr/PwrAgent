@@ -105,7 +105,6 @@ vi.mock("electron", () => ({
 vi.mock("../settings/desktop-settings-singleton", () => ({
   getDesktopSettingsService: () => ({
     resolveResearchEnabled: () => true,
-    resolveCodexToolDiscovery: () => true,
   }),
 }));
 vi.mock("../research/research-runtime", () => ({
