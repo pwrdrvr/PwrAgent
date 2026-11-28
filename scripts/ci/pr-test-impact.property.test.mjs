@@ -22,6 +22,19 @@ function temporaryTree(callback) {
     .finally(() => rmSync(root, { recursive: true, force: true }));
 }
 
+function initGitTree(root) {
+  const git = (...args) => execFileSync("git", [
+    "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", ...args,
+  ], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const commit = (name) => {
+    git("add", "-A");
+    git("commit", "-m", name);
+    return git("rev-parse", "HEAD");
+  };
+  git("init", "-b", "main");
+  return { git, commit };
+}
+
 it("keeps the Vitest selection for mixed product and reviewed opt-in audit changes", async () => {
   await temporaryTree(async (root, write) => {
     const manifest = "scripts/ci/opt-in-scaling-audit-inputs.json";
@@ -30,15 +43,7 @@ it("keeps the Vitest selection for mixed product and reviewed opt-in audit chang
     const product = `${source}feature.mjs`;
     const test = `${source}feature.test.mjs`;
     const consumer = "tools/runner.txt";
-    const git = (...args) => execFileSync("git", [
-      "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", ...args,
-    ], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-    const commit = (name) => {
-      git("add", "-A");
-      git("commit", "-m", name);
-      return git("rev-parse", "HEAD");
-    };
-    git("init", "-b", "main");
+    const { git, commit } = initGitTree(root);
     write(".gitignore", "node_modules/\n");
     write(manifest, auditInputs);
     write("vitest.config.mts", 'export default { test: { include: ["**/*.test.mjs"], name: "shared" } };');
@@ -81,6 +86,35 @@ it("keeps the Vitest selection for mixed product and reviewed opt-in audit chang
       write(path.join(path.dirname(audit), "unreviewed-probe.txt"), "measurement input");
       const unknown = commit("add an unreviewed audit input");
       expect((await plan(diff(base, unknown))).unit).toMatchObject({ mode: "full", file: audit });
+    }, "vitest.config.mts");
+  });
+});
+
+it("keeps the full suite when a test imports an audit module from its working directory", async () => {
+  await temporaryTree(async (root, write) => {
+    const { commit } = initGitTree(root);
+    const manifest = "scripts/ci/opt-in-scaling-audit-inputs.json";
+    const auditInputs = readFileSync(manifest, "utf8");
+    const audit = JSON.parse(auditInputs).find((file) => file.endsWith(".py"));
+    const module = path.posix.basename(audit, ".py");
+    const product = `${source}feature.mjs`;
+    write(manifest, auditInputs);
+    write("vitest.config.mts", 'export default { test: { include: ["**/*.test.mjs"], name: "shared" } };');
+    write(`${source}feature.test.mjs`, 'import { value } from "./feature.mjs"; if (!value) throw new Error("missing value");');
+    // Python resolves the module through cwd, so the test never names the file.
+    write(`${source}audit-result.test.mjs`, `import { execFileSync } from "node:child_process";
+execFileSync("python3", ["-c", "import ${module}; assert ${module}.measurement == 1"], {
+  cwd: ${JSON.stringify(path.posix.dirname(audit))},
+});`);
+    write(product, "export const value = 1;");
+    write(audit, "measurement = 1\n");
+    const before = commit("working audit module");
+    write(product, "export const value = 2;");
+    write(audit, "measurement = 0\n");
+    const after = commit("break the audit module alongside a product change");
+    const diff = getPushDiff(root, { before, after, forced: false });
+    await withVitestImpact(root, async (unit) => {
+      expect(await unit(diff.mergeFiles, diff)).toEqual({ mode: "full", reason: "no unit owner for changed input", file: audit });
     }, "vitest.config.mts");
   });
 });

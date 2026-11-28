@@ -147,8 +147,10 @@ export function unownedScalingAuditInputs(root, diff) {
       ".agents/skills/pwragent-profile-scaling/SKILL.md", "AGENTS.md", "packages/pwragent/README.md",
     ].map((file) => `:(exclude)${file}`);
     const isolated = [base, head].every((revision) => spawnSync("git", [
-      "grep", "--quiet", "-I", "-i", "-F",
-      "-e", "scaling-audit/", "-e", "scaling-audit\\", "-e", '"scaling-audit"', "-e", "'scaling-audit'",
+      // Match directory components, including at the end of a path. A
+      // workflow filename or a ci:scaling-audit label is a different token.
+      "grep", "--quiet", "-I", "-i", "--extended-regexp",
+      "-e", "(^|[^[:alnum:]_.:-])scaling-audit([^[:alnum:]_.-]|$)",
       revision, "--", ".", ...excluded,
     ], { cwd: root, timeout: 15_000, stdio: "ignore" }).status === 1);
     return isolated ? paths : [];
