@@ -733,11 +733,11 @@ export class CodexUserUpdateService {
     try {
       version = await this.options.refreshTargetVersion(command);
     } catch (error) {
-      await this.recomputeOffer();
       this.setRun("failed", {
         error: error instanceof Error ? error.message : String(error),
         outputTail: result.outputTail,
       });
+      if (await this.recomputeOffer()) this.publish();
       return;
     }
     const after = await this.options.readTarget();

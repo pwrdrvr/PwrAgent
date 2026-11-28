@@ -406,6 +406,25 @@ afterEach(() => {
 });
 
 describe("Codex update service model", () => {
+  // Waiting for the next offer left the run in verification after the probe failed.
+  it("reports a failed version probe while the offer refresh is still waiting", async () => {
+    await replay({
+      install: "homebrew",
+      initial: "0.171.0",
+      ignoresTerm: false,
+      brewFound: true,
+      targetReadsLag: true,
+      commands: [
+        { kind: "read", wait: true },
+        { kind: "answer", latest: "0.174.0" },
+        { kind: "targetAnswers", newestFirst: false },
+        { kind: "press", presses: 1 },
+        { kind: "targetAnswers", newestFirst: false },
+        { kind: "exit", code: 0, installs: "0.173.0", switchesCommand: false, probeFails: true },
+      ],
+    });
+  });
+
   it("reports a failed verification when the binary moved forward on disk", async () => {
     await replay({
       install: "homebrew",
