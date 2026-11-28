@@ -32,9 +32,10 @@ import {
 import { MAX_COMPACT_STACK_MEMBERSHIPS, type CompactStackMembership } from "@pwragent/shared/stacks/stack-status";
 import { sidebarPrCardBridge } from "../../lib/hover-card-bridge";
 import { getDesktopApi } from "../../lib/desktop-api";
+import { readCachedStack, stackOwnerInstanceId } from "../stacks/stack-detail-cache";
 import { useSelectedStackDetails } from "../stacks/useSelectedStackDetails";
 import { StackHeading, StackLayerMeta, StackNode, StackTrunk } from "../stacks/StackBody";
-import { groupStackRollup, knownPrStatus, stackHealthLabel, stackLayerReadiness, stackMembershipForPr, staleStackSpine } from "../stacks/stack-pr-data";
+import { describeStackLayerHealth, groupStackRollup, knownPrStatus, stackLayerReadiness, stackMembershipForPr } from "../stacks/stack-pr-data";
 import { PrChip } from "./PrChip";
 import { PrCardActions } from "./PrCardActions";
 import { PrStatusCard } from "./PrStatusCard";
@@ -170,7 +171,12 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     desktopApi: needStackDetails ? getDesktopApi() : undefined,
     allowLegacyLookup: false,
   });
-  const entries = open ? groupStackRollup(listRollup?.ordered ?? [], props.stackThread, stackDetails.stacks) : [];
+  const stackOwner = open ? stackOwnerInstanceId(props.stackThread) : undefined;
+  const availableStacks = stackDetails.stacks ?? (open
+    ? props.stackThread?.stacks?.map(({ stack }) => stack)
+      ?? [...new Set(stackPreview?.flatMap((member) => readCachedStack(stackOwner, member)?.value ?? []))]
+    : undefined);
+  const entries = open ? groupStackRollup(listRollup?.ordered ?? [], props.stackThread, availableStacks) : [];
   const ordered = entries.flatMap((entry) => "stack" in entry ? entry.rows.map(({ pr }) => pr) : [entry]);
   const orderIndices = new Map(ordered.map((pr, index) => [pr.url, index]));
   const groupCount = entries.length;
@@ -600,10 +606,11 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
   const renderRow = (pr: PrSummary, index: number, member?: CompactStackMembership) => {
     const label = prNumberLabel(pr, repoPrefixed.has(pr.url)
       || props.needsRepoPrefix?.(pr, listPrs) === true);
-    const behind = props.branchDrift?.prKey === buildPullRequestStatusKey(pr)
+    const lifecycle = resolveLifecycleState(pr);
+    const behind = lifecycle !== "merged" && props.branchDrift?.prKey === buildPullRequestStatusKey(pr)
       ? prBranchBehindLabel(props.branchDrift)
       : undefined;
-    const isHeld = held && held.has(pr.url);
+    const isHeld = lifecycle !== "merged" && held && held.has(pr.url);
     const status = isHeld && !member?.heldBy ? "Held by a lower stack layer" : behind
       ? `${prStatusLabel(pr)} · ${behind}`
       : prStatusLabel(pr);
@@ -613,19 +620,18 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
     // which the time already says; a merge queue's account of
     // the merge stays.
     const stackTime = prStackTimeLabel(pr);
-    const lifecycle = resolveLifecycleState(pr);
     const statusLine = !stackTime
       ? status
       : lifecycle === "closed"
         || (lifecycle === "merged" && pr.mergeQueue?.state !== "merged_by_queue")
         ? stackTime
         : `${stackTime} · ${status}`;
-    const health = member && stackHealthLabel(member);
+    const { label: health, stale } = describeStackLayerHealth(member, pr);
     const accessibleStatus = member
       ? [stackLayerReadiness(pr, knownPrStatus(status), health), health].filter(Boolean).join(" · ")
       : status;
     const rowPresentation = isHeld ? undefined : resolvePrChipPresentation(pr);
-    const rowWaitingForCi = !isHeld && Boolean(watchFor(pr)?.ci);
+    const rowWaitingForCi = lifecycle !== "merged" && !isHeld && Boolean(watchFor(pr)?.ci);
     const openRow = (): void => {
       dismissImmediately();
       props.onOpen(pr.url);
@@ -636,7 +642,7 @@ function MultiPrRollupChip(props: PrRollupChipProps) {
         key={pr.url}
         className={["pr-rollup-popover__item", member ? "stack-display__layer" : "", menuTargetUrl === pr.url ? "is-menu-target" : ""].filter(Boolean).join(" ")}
         data-position={member?.position}
-        data-stale={member && staleStackSpine(member.health) || undefined}
+        data-stale={stale || undefined}
         onMouseEnter={(event) => {
           if (!menuTargetUrl) {
             enterRow(pr, event.currentTarget, { x: event.clientX, y: event.clientY });

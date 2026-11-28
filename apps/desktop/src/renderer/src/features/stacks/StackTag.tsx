@@ -8,7 +8,7 @@ import { TOOLTIP_HOVER_DELAY_MS, useViewportTooltip } from "../../lib/useViewpor
 import { StackBody, StackGlyph, StackHeading, StackNode, StackTrunk } from "./StackBody";
 import { prefetchSelectedStacks, readCachedStack, stackOwnerInstanceId } from "./stack-detail-cache";
 import { StackRailContext } from "./stack-presentation";
-import { staleStackSpine } from "./stack-pr-data";
+import { describeStackLayerHealth } from "./stack-pr-data";
 import { useSelectedStackDetails } from "./useSelectedStackDetails";
 
 type StackTagProps = {
@@ -160,7 +160,7 @@ export function StackTag({ thread, pr, member, onOpen }: StackTagProps) {
   }, [visible]);
   useDismissableLayer({ open: visible, onDismiss: hide, triggerRef: trigger, surfaceRef: surface });
 
-  const warn = Boolean(member.heldBy) || staleStackSpine(member.health) || member.health === "needs_push";
+  const { warnOnTag } = describeStackLayerHealth(member, pr);
 
   function activate(target: HTMLSpanElement) {
     if (visible && pinned.current) {
@@ -176,7 +176,7 @@ export function StackTag({ thread, pr, member, onOpen }: StackTagProps) {
 
   return (
     <>
-      <span ref={trigger} className="pr-chip__stack" data-warning={warn || undefined} data-hover-card-trigger=""
+      <span ref={trigger} className="pr-chip__stack" data-warning={warnOnTag || undefined} data-hover-card-trigger=""
         role="button" tabIndex={0} aria-label={`Stack position ${member.position} of ${member.count} for #${pr.number}`}
         aria-haspopup="dialog" aria-expanded={visible} aria-controls={visible ? tooltip.tooltipId : undefined}
         onClick={(event) => {
