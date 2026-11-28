@@ -848,7 +848,7 @@ describe("native research run lifecycle model", () => {
     await fc.assert(fc.asyncProperty(fc.boolean(), fc.array(observation, { minLength: 1, maxLength: 6 }), fc.boolean(), checkQueuedResumeCancellation), { numRuns: 8 });
   });
 
-  type WithdrawalEvidence = "late_cancel" | "early_cancel" | "admitted_reply" | "queue_start_then_end" | "queue_end" | "terminal_during_stop";
+  type WithdrawalEvidence = "late_cancel" | "early_cancel" | "admitted_reply" | "admitted_retry" | "queue_start_then_end" | "queue_end" | "queue_failed" | "terminal_during_stop";
 
   function deferred<T>() {
     let resolve!: (value: T) => void;
@@ -857,7 +857,7 @@ describe("native research run lifecycle model", () => {
     return { promise, resolve, reject };
   }
 
-  async function replayResumeWithdrawal(evidence: WithdrawalEvidence, overlapRunStop: boolean, staleObservations: boolean) {
+  async function replayResumeWithdrawal(evidence: WithdrawalEvidence, overlapRunStop: boolean, staleObservations: boolean, stopFailures = 1) {
     const storage = new MemoryResearchStorage();
     const worker: ResearchThread = { backend: "codex", threadId: "w-1" };
     const entryId = "q-resume-1";
@@ -887,6 +887,7 @@ describe("native research run lifecycle model", () => {
       stop: async ({ backend, threadId, turnId }) => {
         stopped.push({ backend, threadId, turnId });
         if (evidence === "queue_start_then_end") throw new Error("Lost stop response");
+        if (evidence === "admitted_retry" && stopped.length <= stopFailures) throw new Error("Transient stop failure");
         if (evidence === "terminal_during_stop") {
           enteredStop.resolve();
           await stopReply.promise;
@@ -941,12 +942,17 @@ describe("native research run lifecycle model", () => {
         await acknowledging;
         expect(read().revision).toBe(revision);
       }
-      if (evidence === "admitted_reply") cancelReply.resolve({ turnId: admittedTurn });
+      if (evidence === "admitted_reply" || evidence === "admitted_retry") cancelReply.resolve({ turnId: admittedTurn });
       else cancelReply.reject(new Error("Lost queue cancellation response"));
       await work;
       await stopping;
 
-      if (evidence === "late_cancel" || evidence === "queue_start_then_end" || evidence === "queue_end") {
+      if (evidence === "admitted_retry" && (!overlapRunStop || stopFailures > 1)) {
+        expect(read()).toMatchObject({ activeWorkers: 1, approaches: [{ state: "unknown", worker: { turnId: admittedTurn } }] });
+        await second.stop(id, OP, "stopped", "Retry stop");
+      }
+
+      if (["late_cancel", "queue_start_then_end", "queue_end", "queue_failed"].includes(evidence)) {
         // The failed response leaves the slot and cancellation pending until the exact queue supplies evidence.
         expect(read()).toMatchObject({ activeWorkers: 1, approaches: [{ state: "unknown" }] });
         expect(workState()).toBe("cancel_requested");
@@ -964,12 +970,20 @@ describe("native research run lifecycle model", () => {
       if (evidence === "queue_start_then_end" || evidence === "queue_end") {
         await second.observeQueue(worker, entryId, "terminal", admittedTurn);
       }
+      if (evidence === "queue_failed") {
+        await second.observeQueue(worker, entryId, "terminal", admittedTurn, { failed: true });
+        second.observeEnd(worker, admittedTurn, { failed: true });
+        expect(read().approaches[0]).toMatchObject({ state: "failed", note: "The worker turn failed." });
+      }
 
       expect(read().activeWorkers).toBe(0);
       expect(workState()).toBe("cancelled");
-      if (overlapRunStop) expect(read().status).toBe("stopped");
+      if (overlapRunStop || evidence === "admitted_retry") expect(read().status).toBe("stopped");
+      if (evidence === "admitted_retry") expect(read().approaches[0]).toMatchObject({ state: "stopped", note: "The resumed worker was stopped." });
       expect(withdrawn).toEqual([entryId]);
-      expect(stopped).toEqual(["admitted_reply", "queue_start_then_end", "terminal_during_stop"].includes(evidence) ? [{ ...worker, turnId: admittedTurn }] : []);
+      const expectedStops = evidence === "admitted_retry" ? stopFailures + 1
+        : ["admitted_reply", "queue_start_then_end", "terminal_during_stop"].includes(evidence) ? 1 : 0;
+      expect(stopped).toEqual(Array.from({ length: expectedStops }, () => ({ ...worker, turnId: admittedTurn })));
       const { revision } = read();
       await second.observeQueue(worker, entryId, "cancelled");
       await second.observeQueue(worker, entryId, "terminal", admittedTurn);
@@ -985,15 +999,25 @@ describe("native research run lifecycle model", () => {
   it("shares an in-flight resume withdrawal between work cancellation and run stop", () =>
     replayResumeWithdrawal("admitted_reply", true, true));
 
+  it("retries an admitted resume after the first interrupt fails during run stop", () =>
+    replayResumeWithdrawal("admitted_retry", true, true));
+
+  it("retries the same admitted turn on a later stop request", () =>
+    replayResumeWithdrawal("admitted_retry", true, true, 2));
+
   it("reconciles an admitted resume whose stop response was also lost", () =>
     replayResumeWithdrawal("queue_start_then_end", false, true));
 
   it("settles an admitted resume when terminal evidence arrives before the stop response", () =>
     replayResumeWithdrawal("terminal_during_stop", true, true));
 
+  it("records a provider failure when its exact queue terminal receipt arrives first", () =>
+    replayResumeWithdrawal("queue_failed", true, true));
+
   it("agrees with the queue outcome across resume withdrawal and admission orderings", async () => {
-    const evidence = fc.constantFrom<WithdrawalEvidence>("late_cancel", "early_cancel", "admitted_reply", "queue_start_then_end", "queue_end", "terminal_during_stop");
-    await fc.assert(fc.asyncProperty(evidence, fc.boolean(), fc.boolean(), replayResumeWithdrawal), { numRuns: 8 });
+    const evidence = fc.constantFrom<WithdrawalEvidence>("late_cancel", "early_cancel", "admitted_reply", "admitted_retry", "queue_start_then_end", "queue_end", "queue_failed", "terminal_during_stop");
+    await fc.assert(fc.asyncProperty(evidence, fc.boolean(), fc.boolean(), (result, overlap, stale) =>
+      replayResumeWithdrawal(result, overlap, stale)), { numRuns: 8 });
   });
 
   // Cancelling an approach while resume() is awaiting ports.notify() must wait for

@@ -116,7 +116,7 @@ export class ReplayResearchService {
   private readonly stops = new Map<string, Promise<ResearchRun>>();
   private readonly queuedResumes = new Map<string, { entryId: string; withdrawal?: { note?: string }; turnId?: string }>();
   private readonly queuedReviewNotices = new Map<string, Map<string, string>>();
-  private readonly workerStops = new Map<string, Promise<void>>();
+  private readonly workerStops = new Map<string, { promise: Promise<void>; note?: string }>();
   private readonly intents = new Map<string, { id: string; request: PrepareResearchRequest; preparedAt: number; expiresAt: number }>();
   private closed = false;
   private readonly now: () => number;
@@ -673,8 +673,11 @@ export class ReplayResearchService {
     for (const key of [...this.queuedResumes.keys()]) if (key.startsWith(`${id}:`)) await this.withdrawResume(id, key.slice(id.length + 1), actor);
     await this.cancelCoordinatorReviewNotices(id);
     for (const approach of this.requireRun(id).approaches) {
-      if (this.pendingStarts.has(`${id}:${approach.id}`) || this.queuedResumes.has(`${id}:${approach.id}`)) continue;
-      if (approach.worker && !["ended", "stopped", "failed"].includes(approach.state)) await this.stopWorker(id, approach.id, actor);
+      const key = `${id}:${approach.id}`;
+      const resume = this.queuedResumes.get(key);
+      if (resume && (!resume.turnId || approach.worker?.turnId !== resume.turnId)) continue;
+      if (!resume && this.pendingStarts.has(key)) continue;
+      if (approach.worker && !["ended", "stopped", "failed"].includes(approach.state)) await this.stopWorker(id, approach.id, actor, resume?.withdrawal?.note);
       else if (approach.state === "pending") this.append(this.requireRun(id), `unstarted:${approach.id}`, actor, { type: "worker", approachId: approach.id, state: "stopped" });
     }
     this.finishStopping(this.requireRun(id));
@@ -717,10 +720,10 @@ export class ReplayResearchService {
     const key = JSON.stringify([id, approachId, worker.turnId]);
     let pending = this.workerStops.get(key);
     if (!pending) {
-      pending = Promise.resolve().then(() => this.performWorkerStop(id, approachId, actor, worker, note));
+      pending = { note, promise: Promise.resolve().then(() => this.performWorkerStop(id, approachId, actor, worker, note)) };
       this.workerStops.set(key, pending);
     }
-    try { await pending; }
+    try { await pending.promise; }
     finally { if (this.workerStops.get(key) === pending) this.workerStops.delete(key); }
   }
 
@@ -732,7 +735,11 @@ export class ReplayResearchService {
       const current = this.requireRun(id);
       const latest = this.requireApproach(current, approachId);
       if (latest.worker?.turnId !== worker.turnId || ["ended", "stopped", "failed"].includes(latest.state)) return;
-      this.append(current, `stopped:${approachId}:${worker.turnId}`, actor, { type: "worker", approachId, state: "stopped", ...(note ? { note } : {}) });
+      const key = `${id}:${approachId}`;
+      const admittedResume = this.queuedResumes.get(key)?.turnId === worker.turnId;
+      const stoppedNote = note ?? (admittedResume && latest.state === "unknown" ? "The resumed worker was stopped." : undefined);
+      this.append(current, `stopped:${approachId}:${worker.turnId}`, actor, { type: "worker", approachId, state: "stopped", ...(stoppedNote ? { note: stoppedNote } : {}) });
+      if (admittedResume) this.queuedResumes.delete(key);
       this.settleItemCancellation(id, approachId);
     } catch (error) {
       const current = this.requireRun(id);
@@ -743,7 +750,7 @@ export class ReplayResearchService {
   }
 
   /** Only the exact recorded worker turn can retire an assignment. No token events write. */
-  async observeQueue(thread: ResearchThread, queueEntryId: string, status: string, turnId?: string): Promise<void> {
+  async observeQueue(thread: ResearchThread, queueEntryId: string, status: string, turnId?: string, outcome: { failed?: boolean; cancelled?: boolean; note?: string } = {}): Promise<void> {
     if (this.closed || (turnId !== undefined && researchTurnIsPlaceholder(thread, turnId)) || !["started", "terminal", "cancelled", "failed", "blocked"].includes(status)) return;
     for (const run of this.storage.list(thread)) {
       if (run.ownerId !== this.ports.ownerId || !["running", "stopping"].includes(run.status)) continue;
@@ -755,7 +762,7 @@ export class ReplayResearchService {
         const approach = this.requireApproach(run, resumed);
         if (!approach.worker || !sameResearchThread(approach.worker, thread)) continue;
         if (resume.withdrawal) {
-          await this.applyWithdrawalEvidence(run.id, resumed, this.operator(run), status, turnId);
+          await this.applyWithdrawalEvidence(run.id, resumed, this.operator(run), status, turnId, outcome);
         } else if (status === "cancelled" || status === "failed") {
           this.queuedResumes.delete(key);
           if (approach.state === "starting") this.append(run, `resume-withdrawn:${resumed}:${queueEntryId}`, this.operator(run),
@@ -822,7 +829,7 @@ export class ReplayResearchService {
     return Promise.all(cancellations).then(() => undefined);
   }
 
-  observeEnd(thread: ResearchThread, turnId: string, outcome: { failed?: boolean; note?: string } = {}): void {
+  observeEnd(thread: ResearchThread, turnId: string, outcome: { failed?: boolean; cancelled?: boolean; note?: string } = {}): void {
     if (this.closed || researchTurnIsPlaceholder(thread, turnId)) return;
     for (const run of this.storage.list(thread)) {
       if (run.ownerId !== this.ports.ownerId || !["running", "stopping"].includes(run.status)) continue;
@@ -841,9 +848,12 @@ export class ReplayResearchService {
         if (current.status === "stopping") this.finishStopping(current);
         continue;
       }
+      const stopNote = outcome.cancelled && !outcome.failed
+        ? this.workerStops.get(JSON.stringify([run.id, approach.id, turnId]))?.note ?? queued?.withdrawal?.note : undefined;
+      const note = stopNote ?? outcome.note;
       if (queued) this.queuedResumes.delete(key);
-      this.append(current, `ended:${approach.id}:${turnId}`, this.operator(run), { type: "worker", approachId: approach.id,
-        state: outcome.failed ? "failed" : "ended", ...(outcome.note ? { note: outcome.note.slice(0, 2000) } : {}) });
+      this.append(current, `${stopNote ? "stopped" : "ended"}:${approach.id}:${turnId}`, this.operator(run), { type: "worker", approachId: approach.id,
+        state: outcome.failed ? "failed" : stopNote ? "stopped" : "ended", ...(note ? { note: note.slice(0, 2000) } : {}) });
       this.settleItemCancellation(run.id, approach.id);
       if (run.status === "stopping") this.finishStopping(this.requireRun(run.id));
       else this.finishExploration(this.requireRun(run.id));
@@ -930,7 +940,7 @@ export class ReplayResearchService {
     if (this.queuedResumes.get(key) === resume) await this.applyWithdrawalEvidence(id, approachId, actor, receipt.turnId ? "started" : "cancelled", receipt.turnId);
   }
 
-  private async applyWithdrawalEvidence(id: string, approachId: string, actor: ResearchActor, status: string, turnId?: string): Promise<void> {
+  private async applyWithdrawalEvidence(id: string, approachId: string, actor: ResearchActor, status: string, turnId?: string, outcome: { failed?: boolean; cancelled?: boolean; note?: string } = {}): Promise<void> {
     const key = `${id}:${approachId}`;
     const resume = this.queuedResumes.get(key)!;
     const run = this.requireRun(id);
@@ -943,12 +953,15 @@ export class ReplayResearchService {
       if (!turnId || researchTurnIsPlaceholder(worker, turnId)) return;
       const admittedWorker = { backend: worker.backend, threadId: worker.threadId, turnId };
       if (status === "terminal" && (resume.turnId ? resume.turnId === turnId : worker.turnId !== turnId)) {
-        this.append(run, `ended:${approachId}:${turnId}`, actor, { type: "worker", approachId, state: "ended", worker: admittedWorker });
+        const stopNote = outcome.cancelled && !outcome.failed ? this.workerStops.get(JSON.stringify([id, approachId, turnId]))?.note ?? note : undefined;
+        const terminalNote = stopNote ?? outcome.note ?? (outcome.failed ? "The worker turn failed." : undefined);
+        this.append(run, `${stopNote ? "stopped" : "ended"}:${approachId}:${turnId}`, actor, { type: "worker", approachId,
+          state: outcome.failed ? "failed" : stopNote ? "stopped" : "ended", worker: admittedWorker, ...(terminalNote ? { note: terminalNote.slice(0, 2000) } : {}) });
       } else if (status === "started" && !resume.turnId && worker.turnId !== turnId) {
         resume.turnId = turnId;
         this.append(run, `resume-started:${approachId}:${turnId}`, actor, { type: "worker", approachId, state: "running", worker: admittedWorker });
         await this.stopWorker(id, approachId, actor, note);
-        if (this.queuedResumes.get(key) !== resume || this.requireApproach(this.requireRun(id), approachId).state !== "stopped") return;
+        if (this.requireApproach(this.requireRun(id), approachId).state !== "stopped") return;
       } else return;
     }
     this.queuedResumes.delete(key);

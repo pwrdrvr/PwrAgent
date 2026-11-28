@@ -83,6 +83,8 @@ type QueuedResearchResume = {
   withdrawal?: { note?: string; promise: Promise<void> };
 };
 
+export type ResearchTurnOutcome = { failed?: boolean; cancelled?: boolean; note?: string };
+
 /**
  * Owns only structured research, never provider transcripts. Commands and
  * observers validate against the stored projections, the run header and the
@@ -112,7 +114,7 @@ export class ResearchService {
   private readonly queuedResumes = new Map<string, Map<string, QueuedResearchResume>>();
   /** Run ID to queued coordinator submission review notices waiting in the coordinator's queue, by submission ID. */
   private readonly queuedReviewNotices = new Map<string, Map<string, string>>();
-  private readonly workerStops = new Map<string, Promise<void>>();
+  private readonly workerStops = new Map<string, { promise: Promise<void>; note?: string }>();
   private readonly intents = new Map<string, { id: string; request: PrepareResearchRequest; preparedAt: number; expiresAt: number }>();
   private closed = false;
   private readonly now: () => number;
@@ -889,8 +891,9 @@ export class ResearchService {
     // An approach that holds no slot has ended, stopped or failed with no revision pending. A start or
     // resume still in flight checks the run itself once it settles; its worker's recorded turn may be stale.
     for (const approach of this.storage.approaches(id, { occupying: true })) {
-      if (this.pendingStarts.get(id)?.has(approach.id) || this.queuedResumes.get(id)?.has(approach.id)) continue;
-      if (approach.worker && !["ended", "stopped", "failed"].includes(approach.state)) await this.stopWorker(id, approach.id, actor);
+      const resume = this.queuedResumes.get(id)?.get(approach.id);
+      if (resume ? !resume.turnId || resume.turnId !== approach.worker?.turnId : this.pendingStarts.get(id)?.has(approach.id)) continue;
+      if (approach.worker && !["ended", "stopped", "failed"].includes(approach.state)) await this.stopWorker(id, approach.id, actor, resume?.withdrawal?.note);
       else if (approach.state === "pending") this.append(this.requireHeader(id), `unstarted:${approach.id}`, actor, { type: "worker", approachId: approach.id, state: "stopped" });
     }
     this.finishStopping(this.requireHeader(id));
@@ -932,16 +935,15 @@ export class ResearchService {
   }
 
   private async stopWorker(id: string, approachId: string, actor: ResearchActor, note?: string): Promise<void> {
-    const approach = this.requireApproach(id, approachId);
-    if (!approach.worker?.turnId) return;
-    const worker = approach.worker;
-    const key = JSON.stringify([id, approachId, worker.turnId]);
+    const worker = this.requireApproach(id, approachId).worker;
+    if (!worker?.turnId) return;
+    const key = workerStopKey(id, approachId, worker.turnId);
     let pending = this.workerStops.get(key);
     if (!pending) {
-      pending = Promise.resolve().then(() => this.performWorkerStop(id, approachId, actor, worker, note));
+      pending = { note, promise: Promise.resolve().then(() => this.performWorkerStop(id, approachId, actor, worker, note)) };
       this.workerStops.set(key, pending);
     }
-    try { await pending; }
+    try { await pending.promise; }
     finally { if (this.workerStops.get(key) === pending) this.workerStops.delete(key); }
   }
 
@@ -959,7 +961,10 @@ export class ResearchService {
       const current = this.requireHeader(id);
       const latest = this.requireApproach(id, approachId);
       if (latest.worker?.turnId !== worker.turnId || ["ended", "stopped", "failed"].includes(latest.state)) return;
-      this.append(current, `stopped:${approachId}:${worker.turnId}`, actor, { type: "worker", approachId, state: "stopped", ...(note ? { note } : {}) });
+      const resume = this.queuedResumes.get(id)?.get(approachId);
+      const stoppedNote = note ?? (resume?.turnId === worker.turnId && latest.state === "unknown" ? "The resumed worker was stopped." : undefined);
+      this.append(current, `stopped:${approachId}:${worker.turnId}`, actor, { type: "worker", approachId, state: "stopped", ...(stoppedNote ? { note: stoppedNote } : {}) });
+      if (resume?.turnId === worker.turnId) this.forgetQueuedResume(id, approachId);
       this.settleItemCancellation(id, approachId);
     } catch (error) {
       const current = this.requireHeader(id);
@@ -970,7 +975,7 @@ export class ResearchService {
   }
 
   /** Only the exact recorded worker turn can retire an assignment. No token events write. */
-  async observeQueue(thread: ResearchThread, queueEntryId: string, status: string, turnId?: string): Promise<void> {
+  async observeQueue(thread: ResearchThread, queueEntryId: string, status: string, turnId?: string, outcome: ResearchTurnOutcome = {}): Promise<void> {
     if (this.closed || (turnId !== undefined && researchTurnIsPlaceholder(thread, turnId)) || !["started", "terminal", "cancelled", "failed", "blocked"].includes(status)) return;
     for (const run of this.storage.activeRuns(thread)) {
       if (run.ownerId !== this.ports.ownerId) continue;
@@ -981,7 +986,7 @@ export class ResearchService {
         const approach = this.requireApproach(run.id, resumed);
         if (!approach.worker || !sameResearchThread(approach.worker, thread)) continue;
         if (resume.withdrawal) {
-          await this.reconcileResumeWithdrawal(run.id, approach, resume, this.operator(run), status, turnId);
+          await this.reconcileResumeWithdrawal(run.id, approach, resume, this.operator(run), status, turnId, outcome);
           continue;
         }
         // A blocked entry stays in the FIFO. Only an entry that will never start leaves the worker cut off again.
@@ -1052,7 +1057,7 @@ export class ResearchService {
     return Promise.all(cancellations).then(() => undefined);
   }
 
-  observeEnd(thread: ResearchThread, turnId: string, outcome: { failed?: boolean; note?: string } = {}): void {
+  observeEnd(thread: ResearchThread, turnId: string, outcome: ResearchTurnOutcome = {}): void {
     if (this.closed || researchTurnIsPlaceholder(thread, turnId)) return;
     for (const run of this.storage.activeRuns(thread)) {
       if (run.ownerId !== this.ports.ownerId) continue;
@@ -1075,9 +1080,9 @@ export class ResearchService {
         if (current.status === "stopping") this.finishStopping(current);
         continue;
       }
+      const terminal = this.workerTerminal(run.id, approach.id, turnId, outcome);
       if (queued) this.forgetQueuedResume(run.id, approach.id);
-      this.append(current, `ended:${approach.id}:${turnId}`, this.operator(run), { type: "worker", approachId: approach.id,
-        state: outcome.failed ? "failed" : "ended", ...(outcome.note ? { note: outcome.note.slice(0, 2000) } : {}) });
+      this.append(current, terminal.commandId, this.operator(run), { type: "worker", approachId: approach.id, ...terminal.data });
       this.settleItemCancellation(run.id, approach.id);
       if (run.status === "stopping") this.finishStopping(this.requireHeader(run.id));
       else this.finishExploration(this.requireHeader(run.id));
@@ -1208,7 +1213,7 @@ export class ResearchService {
     await this.reconcileResumeWithdrawal(id, this.requireApproach(id, approachId), resume, actor, receipt.turnId ? "started" : "cancelled", receipt.turnId);
   }
 
-  private async reconcileResumeWithdrawal(id: string, approach: ResearchApproach, resume: QueuedResearchResume, actor: ResearchActor, status: string, turnId?: string): Promise<void> {
+  private async reconcileResumeWithdrawal(id: string, approach: ResearchApproach, resume: QueuedResearchResume, actor: ResearchActor, status: string, turnId?: string, outcome: ResearchTurnOutcome = {}): Promise<void> {
     const { id: approachId, worker } = approach;
     const note = resume.withdrawal?.note;
     if (status === "cancelled" || status === "failed") {
@@ -1226,18 +1231,32 @@ export class ResearchService {
         this.append(this.requireHeader(id), `resume-started:${approachId}:${turnId}`, actor,
           { type: "worker", approachId, state: "running", worker: admitted });
         await this.stopWorker(id, approachId, actor, note);
-        if (this.queuedResumes.get(id)?.get(approachId) !== resume || this.requireApproach(id, approachId).state !== "stopped") return;
-        this.forgetQueuedResume(id, approachId);
+        if (this.requireApproach(id, approachId).state !== "stopped") return;
       } else {
+        const terminal = this.workerTerminal(id, approachId, turnId, {
+          ...outcome, note: outcome.note ?? (outcome.failed ? "The worker turn failed." : undefined),
+        });
         this.forgetQueuedResume(id, approachId);
-        this.append(this.requireHeader(id), `ended:${approachId}:${turnId}`, actor,
-          { type: "worker", approachId, state: "ended", worker: admitted });
+        this.append(this.requireHeader(id), terminal.commandId, actor, { type: "worker", approachId, worker: admitted, ...terminal.data });
       }
     } else return;
     this.settleItemCancellation(id, approachId);
     const current = this.requireHeader(id);
     if (current.status === "stopping") this.finishStopping(current);
     else if (note) this.finishExploration(current);
+  }
+
+  private workerTerminal(id: string, approachId: string, turnId: string, outcome: ResearchTurnOutcome) {
+    // A confirmed cancellation can carry the stop reason before the interrupt response comes back.
+    const stopNote = outcome.cancelled && !outcome.failed
+      ? this.workerStops.get(workerStopKey(id, approachId, turnId))?.note ?? this.queuedResumes.get(id)?.get(approachId)?.withdrawal?.note
+      : undefined;
+    const state = outcome.failed ? "failed" : stopNote ? "stopped" : "ended";
+    const note = stopNote ?? outcome.note;
+    return {
+      commandId: `${stopNote ? "stopped" : "ended"}:${approachId}:${turnId}`,
+      data: { state, ...(note ? { note: note.slice(0, 2000) } : {}) } satisfies Pick<ResearchApproach, "state" | "note">,
+    };
   }
 
   private forgetQueuedResume(id: string, approachId: string): void {
@@ -1523,6 +1542,7 @@ function boundedText(value: string, label: string, max: number): void {
 function validatePaths(paths: string[]): void {
   if (!Array.isArray(paths) || paths.length > 4 || paths.some((p) => typeof p !== "string" || p.length > 300 || !p || p.startsWith("/") || /^[a-z]:/i.test(p) || p.includes("\\") || p.split("/").some((s) => !s || s === "." || s === "..") || /[\u0000-\u001f]/.test(p))) throw new Error("Evidence paths must be up to four safe workspace-relative paths");
 }
+function workerStopKey(id: string, approachId: string, turnId: string): string { return JSON.stringify([id, approachId, turnId]); }
 function message(error: unknown): string { return (error instanceof Error ? error.message : String(error)).slice(0, 2000); }
 /** Whole minutes, rounded down, for a refusal that says how much time has gone. */
 function minutesText(ms: number): string { const minutes = Math.floor(ms / MINUTE); return minutes === 1 ? "1 minute" : `${minutes} minutes`; }
