@@ -1097,7 +1097,7 @@ const ceilings: Record<Provider, Metrics> = {
     nextPrimaryBytes: 75_000, nextInputBytes: 1_600, nextInstructionBytes: 29_000, nextToolBytes: 44_000,
   },
   [antigravity]: {
-    firstBytes: 106_000, firstCalls: 4, nextBytes: 57_000, nextCalls: 1,
+    firstBytes: 60_000, firstCalls: 2, nextBytes: 57_000, nextCalls: 1,
     firstPrimaryBytes: 55_000, firstInputBytes: 1_650, firstInstructionBytes: 21_000, firstToolBytes: 32_000,
     nextPrimaryBytes: 56_000, nextInputBytes: 2_500, nextInstructionBytes: 21_000, nextToolBytes: 32_000,
   },
@@ -1108,7 +1108,7 @@ const mcpCeilings: Record<BenchmarkCase, CatalogMetrics> = {
   codex: { firstBytes: 81_000, nextBytes: 55_000, firstToolBytes: 16_000, nextToolBytes: 16_000, firstCalls: 2, nextCalls: 1 },
   claude: { firstBytes: 88_000, nextBytes: 90_000, firstToolBytes: 40_000, nextToolBytes: 40_000, firstCalls: 1, nextCalls: 1 },
   [antigravity]: antigravityUsesGateway
-    ? { firstBytes: 106_000, nextBytes: 56_000, firstToolBytes: 34_000, nextToolBytes: 34_000, firstCalls: 4, nextCalls: 1 }
+    ? { firstBytes: 60_000, nextBytes: 56_000, firstToolBytes: 34_000, nextToolBytes: 34_000, firstCalls: 2, nextCalls: 1 }
     : { firstBytes: 173_000, nextBytes: 124_000, firstToolBytes: 100_000, nextToolBytes: 100_000, firstCalls: 4, nextCalls: 1 },
   [kimi]: { firstBytes: 55_000, nextBytes: 39_000, firstToolBytes: 23_000, nextToolBytes: 23_000, firstCalls: 2, nextCalls: 1 },
 };
@@ -1118,7 +1118,7 @@ const toolUseCeilings: Record<BenchmarkCase, ToolUseMetrics> = {
   codex: { bytes: 193_000, primaryBytes: 57_000, toolBytes: 18_500, continuationBytes: 115_000, calls: 4, roundTripCalls: 2 },
   claude: { bytes: 270_000, primaryBytes: 91_000, toolBytes: 40_000, continuationBytes: 181_000, calls: 3, roundTripCalls: 2 },
   [antigravity]: antigravityUsesGateway
-    ? { bytes: 347_000, primaryBytes: 62_000, toolBytes: 36_500, continuationBytes: 239_000, calls: 8, roundTripCalls: 4 }
+    ? { bytes: 300_000, primaryBytes: 62_000, toolBytes: 36_500, continuationBytes: 239_000, calls: 6, roundTripCalls: 4 }
     : { bytes: 289_000, primaryBytes: 120_000, toolBytes: 100_000, continuationBytes: 120_000, calls: 5, roundTripCalls: 1 },
   [kimi]: { bytes: 136_000, primaryBytes: 42_000, toolBytes: 25_500, continuationBytes: 81_000, calls: 4, roundTripCalls: 2 },
 };
