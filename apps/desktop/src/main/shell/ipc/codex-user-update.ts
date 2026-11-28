@@ -8,7 +8,7 @@ import {
 import type { CodexUserUpdateState } from "../../../shared/codex-user-update";
 import { grokUpdateChecksDisabled } from "../../acp/grok-cli-update";
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
-import { CodexUserUpdateService, fetchLatestCodexVersion } from "../../codex-user-update";
+import { CodexUserUpdateService, fetchLatestCodexVersion, type CodexUserUpdateServiceOptions } from "../../codex-user-update";
 import { getMainLogger } from "../../log.js";
 import { pathIsExecutable, resolveCommandOnPath } from "../../settings/command-discovery";
 import { getDesktopSettingsService } from "../../settings/desktop-settings-singleton";
@@ -32,12 +32,12 @@ function broadcast(state: CodexUserUpdateState): void {
  * machine's Codex, so a Federation viewer window reads nothing and cannot
  * start a run.
  *
- * `rediscoverCodex` runs only after the operator presses Update and the
+ * `refreshTargetVersion` runs only after the operator presses Update and the
  * installer succeeds. The caller supplies it because discovery permits are
  * issued only in the files `config-store-boundary.test.ts` lists.
  */
 export function registerCodexUserUpdateIpc(params: {
-  rediscoverCodex: () => Promise<void>;
+  refreshTargetVersion: CodexUserUpdateServiceOptions["refreshTargetVersion"];
 }): void {
   disposeCodexUserUpdateIpc();
   const service = new CodexUserUpdateService({
@@ -45,7 +45,7 @@ export function registerCodexUserUpdateIpc(params: {
     resolvePath: async (command) => await realpath(command).catch(() => undefined),
     resolveEnv: async () => await getDesktopSettingsService().resolveCodexSpawnEnvAsync(),
     fetchLatestVersion: async () => await fetchLatestCodexVersion(),
-    rediscover: params.rediscoverCodex,
+    refreshTargetVersion: params.refreshTargetVersion,
     restartCodex: async () => {
       await getDesktopBackendRegistry().invalidateProviderRuntimeSelections({
         acp: false,

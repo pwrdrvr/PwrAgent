@@ -1484,14 +1484,11 @@ export function bootstrapApp(): void {
     registerRestartGateIpcHandlers();
     registerAppIconDragIpcHandlers();
     registerCodexUserUpdateIpc({
-      // Called only after the operator presses Update and the installer
-      // succeeds: the same consent as Settings' own rediscovery, and the only
-      // way to learn the new version.
-      rediscoverCodex: async () => {
-        await getDesktopSettingsService().refreshCodexDiscovery(
+      refreshTargetVersion: async (command) =>
+        await getDesktopSettingsService().refreshCodexUpdateVersion(
+          command,
           issueProviderDiscoveryPermit("settings-user-action"),
-        );
-      },
+        ),
     });
     registerSettingsIpcHandlers(undefined, {
       onConfigPatchWritten: async (patch, previousProviderDefaults) => {
