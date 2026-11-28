@@ -15,6 +15,7 @@ type MetadataRow = NonNullable<ReturnType<MetadataChanges["get"]>>;
 type AccountingRow = MetadataRow & {
   terms: TokenMiserGateAccountingTotals;
   decision?: PricingDecision;
+  unpricedCapture?: boolean;
   digest: Buffer;
 };
 
@@ -44,6 +45,7 @@ export class TokenMiserPricingPage {
   private avoided = 0;
   private legacyCount = 0;
   private captureCount = 0;
+  private unpricedCaptures = 0;
   private legacyTurns = new Map<string, string>();
 
   static open(store: TokenMiserStore, threadId: string, backend: AppServerBackendKind) {
@@ -62,7 +64,7 @@ export class TokenMiserPricingPage {
 
   changed(line: ThreadUsageLineRecord): void {
     if (line.sourceItemId?.startsWith("system:token-miser:")) this.dirty.add(line.sourceItemId.slice("system:token-miser:".length));
-    if (line.scope !== "monitor" && line.model) {
+    if (line.scope !== "monitor") {
       for (const turn of [line.turnId, line.usageTurnId]) {
         if (!turn) continue;
         const group = this.turns.get(turn);
@@ -97,6 +99,7 @@ export class TokenMiserPricingPage {
     if (group.gates.size || group.captureIds?.size) this.turns.set(entry.turnId, group);
     else this.turns.delete(entry.turnId);
     if (entry.captureBackend) this.captureCount += sign;
+    if (row.unpricedCapture) this.unpricedCaptures += sign;
     if (decision?.decisionSource === "policy") group.counts.policyDecisionCount += sign;
     else if (decision) group.counts.helperDecisionCount += sign;
     if (decision?.disposition === "passed_through") {
@@ -159,7 +162,7 @@ export class TokenMiserPricingPage {
           terms.terms.savingsMicros = cost.baseline - cost.delivered;
         }
         const digest = createHash("sha256").update(JSON.stringify([id, row.createdAt, cost])).digest();
-        this.update({ ...row, terms, digest }, true);
+        this.update({ ...row, terms, digest, unpricedCapture: !cost }, true);
         continue;
       }
       const { tokenMiserAccounting } = resolveTokenMiserGateAccounting({
@@ -183,7 +186,7 @@ export class TokenMiserPricingPage {
     };
     const helperCost = reader.auxiliaryHelperCost();
     const terms = this.totals.terms;
-    const savings = this.totals.pricedCount && helperCost !== undefined ? {
+    const savings = this.totals.pricedCount && this.unpricedCaptures === 0 && helperCost !== undefined ? {
       ...terms, gateCostMicros: terms.gateCostMicros + helperCost, savingsMicros: terms.savingsMicros - helperCost,
       pricedGateCount: this.totals.pricedCount,
     } : undefined;

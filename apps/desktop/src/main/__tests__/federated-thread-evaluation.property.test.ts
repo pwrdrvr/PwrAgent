@@ -80,7 +80,7 @@ async function agreeWithOwner(backend: CaptureProvider, peerCount: number, histo
     const ordinary = await inspect(false, true);
     const evaluation = {
       pricing: { usageLineCount: 0, compactionCount: historySize },
-      tokenMiser: { ...observed, interceptionDetailCount: 0 },
+      tokenMiser: { ...observed, interceptionCount: 0, interceptionDetailCount: 0 },
     };
     // The provider-independent owner totals must survive the bounded projection
     // and the request and response hops.

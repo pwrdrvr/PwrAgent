@@ -6,10 +6,10 @@ import { agentToolFailure, agentToolSuccess, type AgentToolCallContext, type Age
 
 export function boundedCommandTools(capture?: BoundedCommandCapture, store?: TokenMiserStore): AgentToolDefinition[] {
   if (!capture || process.platform === "win32") return [];
-  const delivered = async (context: AgentToolCallContext, result: unknown, receipt?: BoundedCommandReceipt) => {
+  const delivered = async (context: AgentToolCallContext, result: unknown, receipt?: BoundedCommandReceipt, trackCodex = true) => {
     const text = serializeToolResponse(result);
     const codex = context.backend === "codex";
-    const delivery = store && codex && context.turnId
+    const delivery = store && codex && context.turnId && trackCodex
       ? await store.prepareOwnerTextDelivery({
         threadId: context.threadId, turnId: context.turnId, visibleText: text, allowJsonString: true, capture: receipt,
       })
@@ -19,7 +19,7 @@ export function boundedCommandTools(capture?: BoundedCommandCapture, store?: Tok
       if (context.responseFlushed) void context.responseFlushed.then(confirm).catch(() => {});
       else confirm();
     }
-    // Stock Codex has no outer-result receipt. Leave its response shape intact.
+    // Keep JSON responses intact unless the caller opted into receipt text.
     if (!delivery && typeof result !== "string") return agentToolSuccess(result);
     const visibleText = delivery?.text ?? text;
     return agentToolSuccess(result, { contentItems: [{ type: "inputText", text: visibleText }],
@@ -28,12 +28,13 @@ export function boundedCommandTools(capture?: BoundedCommandCapture, store?: Tok
   return [{
     namespace: PWRAGENT_TOOL_NAMESPACE,
     name: "capture_token_miser_command",
-    description: "Opt in to bounded output for one foreground git diff, git diff --cached, node --test FILE.test.cjs/js/mjs, or pnpm exec vitest run FILE.test.ts/tsx. Pass command, then run the returned command verbatim through your native POSIX shell in the intended directory with ordinary permissions. After it exits, call this tool with just objectId for the failure block or diff summary. In native Code Mode, keep the prepared command inside the cell, await execution and inspection in order, and emit the returned summary string directly with its objectId. If the sandbox refuses the capture, use ordinary bounded commands within its permissions. To retrieve, pass only objectId and optional inclusive startLine/endLine or literal query. Pass byteOffset for a lossless 1024-byte base64 page. Objects last up to five minutes within this turn.",
+    description: "Opt in to bounded output for one foreground git diff, git diff --cached, node --test FILE.test.cjs/js/mjs, or pnpm exec vitest run FILE.test.ts/tsx. Pass command, then run the returned command verbatim through your native POSIX shell in the intended directory with ordinary permissions. After it exits, call this tool with just objectId for the failure block or diff summary. In native Code Mode, keep the prepared command inside the cell, await execution and inspection in order, and emit the returned summary string directly with its objectId. If the sandbox refuses the capture, use ordinary bounded commands within its permissions. To retrieve, pass only objectId and optional inclusive startLine/endLine or literal query. Pass byteOffset for a lossless 1024-byte base64 page as JSON. In native Code Mode, add trackDelivery: true to a byteOffset read when emitting the returned receipt text verbatim for savings accounting. Objects last up to five minutes within this turn.",
     inputSchema: {
       type: "object", additionalProperties: false,
       properties: {
         command: { type: "string" }, objectId: { type: "string" }, query: { type: "string" },
         byteOffset: { type: "integer", minimum: 0 },
+        trackDelivery: { type: "boolean" },
         startLine: { type: "integer", minimum: 1 }, endLine: { type: "integer", minimum: 1 },
       },
     },
@@ -46,9 +47,11 @@ export function boundedCommandTools(capture?: BoundedCommandCapture, store?: Tok
           const keys = Object.keys(args);
           let receipt: BoundedCommandReceipt | undefined;
           const receive = (value: BoundedCommandReceipt) => { receipt = value; };
-          if (keys.length === 2 && typeof args.byteOffset === "number") {
+          if (typeof args.byteOffset === "number"
+            && keys.every((key) => key === "objectId" || key === "byteOffset" || key === "trackDelivery")
+            && (args.trackDelivery === undefined || typeof args.trackDelivery === "boolean")) {
             const page = await capture.readBytes(context, args.objectId, args.byteOffset, receive);
-            return await delivered(context, page, receipt);
+            return await delivered(context, page, receipt, args.trackDelivery === true);
           }
           if (keys.every((key) => ["objectId", "query", "startLine", "endLine"].includes(key))
             && (args.query === undefined || typeof args.query === "string")

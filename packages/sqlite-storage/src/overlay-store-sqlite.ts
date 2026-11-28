@@ -113,6 +113,7 @@ import type {
   AppServerThreadActivityEntry,
   AppServerThreadMessageOrigin,
   AppServerThreadSummary,
+  AppServerThreadTurnMetadata,
   LinkedDirectorySummary,
   ThreadExecutionMode,
   ThreadGitWorkingState,
@@ -4025,6 +4026,29 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       return read();
     }
     return lines;
+  }
+
+  /** Transcript anchors need only the parent turns' persisted timestamps. */
+  async readThreadTurnTimings(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    turnIds: readonly string[];
+  }): Promise<AppServerThreadTurnMetadata[]> {
+    if (!params.turnIds.length) return [];
+    const rows = prepareSqliteRead(this.stateDb.raw,
+      `SELECT line.turn_id AS id, turn.started_at AS startedAt, turn.completed_at AS completedAt
+        FROM thread_usage_lines AS line INDEXED BY idx_thread_usage_lines_turn
+        JOIN thread_usage_turns AS turn ON turn.usage_turn_id = line.usage_turn_id
+        WHERE line.backend = @backend AND line.thread_id = @threadId
+          AND line.scope = 'turn' AND line.status != 'superseded'
+          AND line.turn_id IN (SELECT value FROM json_each(@turnIds))
+          AND turn.backend = line.backend AND turn.thread_id = line.thread_id
+        ORDER BY line.created_at DESC, line.usage_line_id DESC`,
+    ).all({ ...params, turnIds: JSON.stringify(params.turnIds) }) as Array<{
+      id: string; startedAt: number | null; completedAt: number | null;
+    }>;
+    return rows.map(({ id, startedAt, completedAt }) =>
+      ({ id, startedAt: startedAt ?? undefined, completedAt: completedAt ?? undefined }));
   }
 
   private materializeThreadPricing(params: ThreadPricingReadParams): ThreadPricingLedgerRead {

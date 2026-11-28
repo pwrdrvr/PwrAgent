@@ -1237,6 +1237,7 @@ export class ThreadUsageLedger {
       const tokenMiser = await host.tokenMiserStore.summarizeThreadUsage(
         params.threadId,
         metadata,
+        params.backend === "codex",
       );
       // One replay index serves the interception rows and the savings total.
       const replays = indexTokenMiserCachedReplays(
@@ -3752,11 +3753,10 @@ export class ThreadUsageLedger {
     for (const entry of entries) {
       if (entry.captureBackend) {
         const cost = priceBoundedCommandDelivery(entry, indexes.pricing.parentUsageLine(entry.threadId, entry.turnId));
-        if (cost) {
-          withoutGateCostMicros += cost.baseline;
-          revealedCostMicros += cost.delivered;
-          savingsMicros += cost.baseline - cost.delivered;
-        }
+        if (!cost) return null;
+        withoutGateCostMicros += cost.baseline;
+        revealedCostMicros += cost.delivered;
+        savingsMicros += cost.baseline - cost.delivered;
         continue;
       }
       gateCount += 1;

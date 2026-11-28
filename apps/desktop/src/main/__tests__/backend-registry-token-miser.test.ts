@@ -12,6 +12,8 @@ import { codexModelProviderAccountKey, usageAccountKey } from "../usage-account-
 import { ClaudeBackend } from "../claude/claude-backend";
 import { AcpBackendAdapter } from "../app-server/acp-backend-adapter";
 import { readThreadForPeer } from "../federation/federation-owner-thread-reads";
+import { ThreadCorrespondenceStore } from "../app-server/thread-correspondence-store";
+import { toThreadReadEvaluation } from "../app-server/thread-usage-math";
 import type { BoundedCommandHelper } from "../token-miser/bounded-command-helper";
 import type { BoundedCommandCaller, BoundedCommandCapture } from "../token-miser/bounded-command";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
@@ -27,6 +29,7 @@ import path from "node:path";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { NavigationSnapshot, ThreadSubAgentSummary } from "@pwragent/shared/contracts/navigation";
 import type {
+  AppServerThreadMessageEntry,
   ThreadToolAccounting,
   ThreadToolInvocationRecord,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -289,13 +292,18 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
     const readPage = async (backend: "codex" | "claude") => (await store.readThreadPricingPage({
       backend, threadId, offset: 0, limit: 10, overlay: ledger.pricingPageOverlay(threadId, backend),
     }))?.savings?.summary;
+    const gate = { ...metadata("gate-1", "gate-helper"), parentModel: model };
+    const metadataStorage = new SqliteTokenMiserStorage(outputs.stateDb);
+    metadataStorage.writeMetadata(gate);
+    const before = (await read("codex"))!.savings!;
+    expect((await readPage("codex"))?.terms).toBeDefined();
     for (const backend of ["codex", "claude"] as const) {
       const owner = { backend, threadId, turnId };
       const issued = await capture.prepare(owner, "node --test fixture.test.cjs");
       const receipt = execFileSync("/bin/sh", ["-c", issued.command], { cwd: directory, encoding: "utf8" });
       capture.observe(owner, { id: "native", command: issued.command, completed: true, output: receipt });
       const { totalBytes } = await capture.readBytes(owner, issued.objectId, 0);
-      expect((await read(backend))?.interceptions ?? []).toEqual([]);
+      expect((await read(backend))?.interceptions?.filter((row) => row.boundedCapture) ?? []).toEqual([]);
       const [tool] = boundedCommandTools(capture, backend === "codex" ? outputs : undefined);
       const { result: digest, writes } = await measureSqliteWrites(async () => {
         const result = await tool!.dispatch({ objectId: issued.objectId }, {
@@ -315,28 +323,30 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
       const repeat = await measureSqliteWrites(() => capture.inspect(owner, issued.objectId));
       expect(repeat.result).toBe(digest);
       expect(repeat.writes.commits).toBe(0);
-      expect(await read(backend)).toMatchObject({
-        originalCharacters: totalBytes,
-        estimatedParentTokensSaved: Math.ceil(totalBytes / 4) - Math.ceil(Buffer.byteLength(String(digest)) / 4),
-        interceptions: [expect.objectContaining({ objectId: issued.objectId, originalCharacters: totalBytes,
-          replacementCharacters: Buffer.byteLength(String(digest)) })],
-      });
+      expect((await read(backend))?.interceptions?.filter((row) => row.boundedCapture))
+        .toEqual([expect.objectContaining({ objectId: issued.objectId, originalCharacters: totalBytes,
+          replacementCharacters: Buffer.byteLength(String(digest)),
+          estimatedParentTokensSaved: Math.ceil(totalBytes / 4) - Math.ceil(Buffer.byteLength(String(digest)) / 4) })]);
+      if (backend === "codex") expect(await read(backend)).toMatchObject({ suppressSavings: true });
       expect((await read(backend))?.savings).toBeUndefined();
       const page = await readPage(backend);
       expect(page?.avoidedParentTokens).toBe((await read(backend))?.estimatedParentTokensSaved);
       expect(page?.terms).toBeUndefined();
     }
 
-    const gate = { ...metadata("gate-1", "gate-helper"), parentModel: model };
-    const metadataStorage = new SqliteTokenMiserStorage(outputs.stateDb);
-    metadataStorage.writeMetadata(gate);
-    const before = (await read("codex"))!.savings!;
-    await store.upsertThreadUsageLine({ line: {
+    const parentLine = {
       backend: "codex", threadId, turnId, model, source: "live", scope: "turn", status: "finalized",
       usageLineId: "parent-turn", createdAt: Date.now(), provider: "openai", priceStatus: "unpriced", currency: "USD",
       inputTokens: 10_000, uncachedInputTokens: 10_000, cachedInputTokens: 0, outputTokens: 100, reasoningOutputTokens: 0,
       totalTokens: 10_100, uncachedInputCostMicros: 0, cachedInputCostMicros: 0, outputCostMicros: 0, totalCostMicros: 0,
+    } as const;
+    await store.upsertThreadUsageLine({ line: {
+      ...parentLine, model: "unpublished-model-fixture",
+      createdAt: parentLine.createdAt - 1, usageLineId: "early-parent-turn",
     } });
+    expect(await read("codex")).toMatchObject({ suppressSavings: true });
+    expect((await readPage("codex"))?.terms).toBeUndefined();
+    await store.upsertThreadUsageLine({ line: parentLine });
     await ledger.recordTokenMiserHelperInference({ threadId, turnId, inferenceId: "capture-helper", usage: {
       status: "ok", object: {}, model: "gpt-6-luna", tokenUsage: { inputTokens: 4600, outputTokens: 100, totalTokens: 4700 },
     } }, "codex");
@@ -363,6 +373,11 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
       savingsMicros: before.savingsMicros + baseline - delivery - charge };
     expect(after.savings).toMatchObject({ gateCount: 1, pricedGateCount: 1, ...terms });
     expect(await readPage("codex")).toMatchObject({ decisionCount: 1, boundedCaptureCount: 1, terms });
+    const evaluation = toThreadReadEvaluation({ backend: "codex", threadId, fetchedAt: 1,
+      replay: { messages: [], entries: [], pagination: { supportsPagination: true, hasPreviousPage: false } },
+      toolAccounting: { alerts: [], invocations: [], summaries: [], tokenMiser: after },
+    });
+    expect(evaluation.tokenMiser).toMatchObject({ interceptionCount: 1, interceptionDetailCount: 1, boundedCaptureCount: 1 });
     outputs.recordBoundedCommandDelivery({ caller: { backend: "codex", threadId, turnId }, objectId: captureRow.objectId,
       itemId: captureRow.toolUseId, originalBytes: captureRow.originalCharacters, deliveredBytes: 800, kind: "excerpt" });
     const retrievedCost = price(captureRow.replacementTokens + 200) - delivery;
@@ -432,6 +447,12 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
       resolveTokenMiserDefaultEnabledFn: () => true,
     });
     const target = { backend, threadId: "capture-parent" };
+    await outputs.recordCodeModeObservation({
+      threadId: target.threadId, turnId: "turn", callId: "codex-cell", cellId: "cell",
+      outputCharacters: 500, maxOutputTokens: 200, scriptStatus: "completed", retrieval: false,
+      capturedNestedInvocationCount: 1,
+    });
+    const observations = vi.spyOn(outputs, "listCodeModeObservations");
     const replay = { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } };
     if (backend === "claude") {
       const { claudeBackend } = registry as unknown as { claudeBackend: ClaudeBackend };
@@ -459,6 +480,8 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
     }, backend);
     const explorer = await registry.readThread({ ...target, includeAllToolInvocations: true, viewOnly: true });
     expect(explorer.toolAccounting?.tokenMiser).toMatchObject({ boundedCaptureCount: 1, estimatedParentTokensSaved: 375 });
+    expect(explorer.toolAccounting?.tokenMiser?.codeMode?.observations ?? []).toEqual([]);
+    expect(observations).not.toHaveBeenCalled();
     expect(explorer.toolAccounting?.tokenMiser?.savings).toBeUndefined();
     expect(explorer.pricing?.lines).toEqual([expect.objectContaining({
       sourceItemId: "system:token-miser-capture:capture-summary", parentThreadId: target.threadId,
@@ -473,6 +496,67 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
       toolAccounting: { tokenMiser: explorer.toolAccounting?.tokenMiser },
     };
     expect({ local, peer }).toMatchObject({ local: expected, peer: expected });
+  });
+
+  it("keeps cold ACP pagination independent of whether evaluation is requested", async () => {
+    const backend = "acp:antigravity";
+    const threadId = "sender";
+    const target = { backend, threadId } as const;
+    const cold = () => {
+      const correspondence = new ThreadCorrespondenceStore();
+      correspondence.record({
+        id: "between-turns", source: target, destination: { backend: "codex", threadId: "recipient" },
+        createdAt: 30, state: "sending", input: [{ type: "text", text: "Send" }],
+      });
+      Object.assign(registry, { correspondenceStore: correspondence });
+    };
+    const { acpBackend } = registry as unknown as { acpBackend: AcpBackendAdapter };
+    vi.spyOn(acpBackend, "getSession").mockReturnValue({
+      backendId: backend, sessionId: threadId, cwd: directory, title: "Test",
+      createdAt: 10, updatedAt: 50, status: "active", executionMode: "default",
+    });
+    const entries: AppServerThreadMessageEntry[] = [
+      { type: "message", id: "older", role: "assistant", text: "Older", turn: { id: "first", startedAt: 10 } },
+      { type: "message", id: "newer", role: "assistant", text: "Newer", turn: { id: "second" } },
+    ];
+    const providerReplay = vi.spyOn(acpBackend, "readReplay").mockResolvedValue({
+      entries, messages: entries, pagination: { supportsPagination: false, hasPreviousPage: false },
+    });
+    for (const [turnId, startedAt, completedAt] of [["first", 10, 20], ["second", 40, 50]] as const) {
+      await store.upsertThreadUsageLine({ line: {
+        ...target, turnId, startedAt, completedAt, usageLineId: turnId, createdAt: completedAt,
+        provider: "google", source: "live", scope: "turn", status: "finalized", priceStatus: "unpriced",
+        currency: "USD", inputTokens: 1, uncachedInputTokens: 1, cachedInputTokens: 0, outputTokens: 1,
+        reasoningOutputTokens: 0, totalTokens: 2, uncachedInputCostMicros: 0, cachedInputCostMicros: 0,
+        outputCostMicros: 0, totalCostMicros: 0,
+      } });
+    }
+    const pricing = vi.spyOn(store, "readThreadPricing");
+    const timings = vi.spyOn(store, "readThreadTurnTimings");
+    for (const count of [64, 128, 256]) {
+      const boundary: AppServerThreadMessageEntry[] = count === 64 ? [] : [
+        { type: "message", id: "turnless-cursor", role: "assistant", text: "Between turns" },
+      ];
+      const history = [entries[0]!, ...boundary, entries[1]!, ...Array.from({ length: count }, (_, index): AppServerThreadMessageEntry => ({
+        type: "message", id: `unrelated-${index}`, role: "assistant", text: "Later",
+        turn: { id: `unrelated-turn-${index}` },
+      }))];
+      providerReplay.mockResolvedValue({
+        entries: history, messages: history, pagination: { supportsPagination: false, hasPreviousPage: false },
+      });
+      cold();
+      pricing.mockClear();
+      timings.mockClear();
+      const request = { ...target, before: boundary[0]?.id ?? "newer", limit: 1, viewOnly: true };
+      const plain = await readThreadForPeer(registry, { ...request, includeAccounting: false });
+      expect(pricing).not.toHaveBeenCalled();
+      expect(timings.mock.calls).toEqual([[{ ...target, turnIds: ["first", "second"] }]]);
+      expect(plain.pricing).toBeUndefined();
+      cold();
+      const evaluated = await readThreadForPeer(registry, { ...request, includeEvaluation: true });
+      expect(evaluated.replay.entries.map(({ id }) => id)).toEqual(["older", "between-turns"]);
+      expect(plain.replay).toEqual(evaluated.replay);
+    }
   });
 
   it("preserves raw capture size and caps the counterfactual Codex result", async () => {

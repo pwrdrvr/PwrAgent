@@ -8,6 +8,7 @@ import { BoundedCommandCapture } from "../token-miser/bounded-command";
 import { TokenMiserService } from "../token-miser/token-miser-service";
 import { prepareCapture } from "./fixtures/bounded-command-capture-fixture";
 import { TestTokenMiserStore } from "./token-miser-test-store";
+import { toDynamicToolResponse } from "../agent-tools/agent-tool-router";
 
 let captureDirectory: string;
 beforeAll(async () => {
@@ -18,6 +19,40 @@ beforeAll(async () => {
 afterAll(async () => {
   vi.unstubAllEnvs();
   if (captureDirectory) await rm(captureDirectory, { recursive: true, force: true });
+});
+
+it.skipIf(process.platform === "win32")("preserves JSON byte pages with receipt-capable Codex", async () => {
+  const caller = { backend: "codex", transport: "codex_dynamic_tool", turnId: "turn", threadId: "byte-page" } as const;
+  const store = new TestTokenMiserStore(captureDirectory);
+  const capture = new BoundedCommandCapture(() => store.issueOutputHandle(), async () => true, async () => true);
+  try {
+    const { command, objectId, receipt } = await prepareCapture(capture, caller);
+    capture.observe(caller, { id: "native", command, completed: true, output: receipt });
+    const tool = boundedCommandTools(capture, store)[0]!;
+    const reply = await tool.dispatch({ objectId, byteOffset: 0 }, caller);
+    const text = toDynamicToolResponse(reply).contentItems[0];
+    if (!reply.ok || text?.type !== "inputText") throw new Error("Expected a byte page");
+    expect(JSON.parse(text.text)).toEqual(await capture.readBytes(caller, objectId, 0));
+  } finally {
+    await capture.close();
+  }
+});
+
+it("shares one Code Mode baseline budget across every newly delivered capture", async () => {
+  const caller = { backend: "codex", threadId: "one-cell", turnId: "turn" } as const;
+  const store = new TestTokenMiserStore(captureDirectory);
+  for (const [index, lengths] of [[8_000, 8_000], [5, 3_995]].entries()) {
+    const maxVisibleBytes = 4_000;
+    const scope = { ...caller, threadId: `one-cell-${index}` };
+    const deliveries = await Promise.all(lengths.map((originalBytes, i) => store.prepareOwnerTextDelivery({
+      ...scope, visibleText: `digest ${i}`, capture: { caller: scope, originalBytes, itemId: `item-${i}`, objectId: store.issueOutputHandle() },
+    })));
+    const output = deliveries.map((delivery) => delivery?.text).join("\n");
+    await store.confirmModelVisibleRetrievals({ threadId: scope.threadId, output, maxVisibleBytes });
+    const rows = await store.listMetadata(scope.threadId);
+    expect(rows).toHaveLength(lengths.length);
+    expect(rows.reduce((sum, row) => sum + row.baselineParentTokens, 0)).toBe(Math.ceil(maxVisibleBytes / 4));
+  }
 });
 
 it.skipIf(process.platform === "win32")("records only visible Code Mode digests and exact reads", async () => {
@@ -57,7 +92,7 @@ it.skipIf(process.platform === "win32")("records only visible Code Mode digests 
       expect(rows[0]?.replacementCharacters).toBe(digestBytes);
 
       let retrieved = 0;
-      for (const args of [{ startLine: 1, endLine: 1 }, { query: "second" }, { byteOffset: 0 }]) {
+      for (const args of [{ startLine: 1, endLine: 1 }, { query: "second" }, { byteOffset: 0, trackDelivery: true }]) {
         const read = await send(args);
         if (typeof read.data === "string") retrieved += Buffer.byteLength(read.data);
         else retrieved += Buffer.byteLength(JSON.stringify(read.data, null, 2));

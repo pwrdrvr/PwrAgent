@@ -233,6 +233,7 @@ import {
 } from "../../shared/agent-instruction-delivery";
 import { usageActivityScope } from "./overlay-transcript-entries";
 import { pageNormalizedReplay } from "./thread-replay-pagination";
+import { nextThreadReplayTurn } from "@pwragent/shared/thread-replay-paging";
 import {
   type AcpBackendId,
   type AppServerBackgroundTask,
@@ -6737,10 +6738,8 @@ export class DesktopBackendRegistry {
       throw new Error(`ACP session not found: ${request.threadId}`);
     }
 
-    const replay = pageNormalizedReplay(
-      await this.acpBackend.readReplay(backend, request.threadId),
-      { ...request, backend },
-    );
+    const providerReplay = await this.acpBackend.readReplay(backend, request.threadId);
+    const replay = pageNormalizedReplay(providerReplay, { ...request, backend });
     const overlay = await this.overlayStore.getThreadOverlayState({
       backend,
       threadId: request.threadId,
@@ -6853,6 +6852,21 @@ export class DesktopBackendRegistry {
     const captureState = backend === "acp:antigravity" && request.includeAccounting === true
       ? await this.readCaptureTokenMiserState(backend, request.threadId)
       : undefined;
+    const source = { backend, threadId: request.threadId };
+    let transcript = replayWithReviewMetadata;
+    if (appendTranscriptOverlays && this.correspondenceStore.hasRecords(source)) {
+      // A cold older page needs the next turn to bound inter-turn sends, even
+      // when the caller requests only transcript content.
+      const following = request.before !== undefined && transcript.entries.length
+        ? nextThreadReplayTurn(providerReplay, request.before)
+        : undefined;
+      const turnIds = new Set(transcript.entries.flatMap((entry) => entry.turn ? [entry.turn.id] : []));
+      if (following) turnIds.add(following.id);
+      const timings = await this.overlayStore.readThreadTurnTimings?.({ ...source, turnIds: [...turnIds] }) ?? [];
+      transcript = this.correspondenceStore.appendToReplay(
+        source, transcript, undefined, following ? [following, ...timings] : timings, request,
+      );
+    }
     return {
       backend,
       fetchedAt: Date.now(),
@@ -6869,7 +6883,7 @@ export class DesktopBackendRegistry {
       ...(replayWithReviewMetadata.threadStatus
         ? { threadStatus: replayWithReviewMetadata.threadStatus }
         : {}),
-      replay: replayWithReviewMetadata,
+      replay: transcript,
     };
   }
 
@@ -8504,16 +8518,7 @@ export class DesktopBackendRegistry {
         response.replay.entries.filter((entry): entry is AppServerThreadReviewEntry => entry.type === "review"));
       return {
         ...response,
-        replay: request.includeTurns === false
-          ? response.replay
-          : anchorReplayTurnUsage(this.correspondenceStore.appendToReplay(
-              { backend, threadId: request.threadId },
-              response.replay,
-              undefined,
-              response.pricing?.lines.flatMap((line) => line.scope === "turn" && line.turnId
-                ? [{ id: line.turnId, startedAt: line.startedAt, completedAt: line.completedAt }] : []),
-              { before: request.before, limit: request.limit },
-            )),
+        replay: request.includeTurns === false ? response.replay : anchorReplayTurnUsage(response.replay),
         readDurationMs: Math.max(0, Math.round(performance.now() - readStartedAt)),
       };
     }

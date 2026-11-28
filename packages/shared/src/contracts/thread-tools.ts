@@ -1021,6 +1021,7 @@ export type ThreadReadEvaluationTokenMiserCodeMode = {
 export type ThreadReadEvaluationTokenMiser = {
   boundedCaptureCount?: number;
   savings?: ThreadTokenMiserSavings;
+  /** Reducer interceptions. Explicit command captures have a separate count. */
   interceptionCount: number;
   passThroughCount?: number;
   policyPassThroughCount?: number;

@@ -10,6 +10,7 @@ import { mapTokenMiserFiles, withTokenMiserFileOperation } from "./token-miser-f
 import { TokenMiserOutputCache } from "./token-miser-output-cache";
 import type { OrderedTokenMiserMetadata, TokenMiserObjectRecord, TokenMiserStorage } from "@pwragent/owner-core/token-miser-storage";
 import {
+  TOKEN_MISER_ESTIMATED_BYTES_PER_TOKEN,
   TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES,
   estimateTokenCount,
   utf8ByteLength,
@@ -857,11 +858,17 @@ export class TokenMiserStore {
       }
     }
     let confirmedCharacters = 0;
+    let captureBaselineBytes = normalizePositiveInteger(params.maxVisibleBytes, TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES);
     for (const [deliveryId, { pending, bytes }] of charges) {
       if (!this.pendingRetrievalDeliveries.has(deliveryId)) continue;
       this.abandonRetrievalDelivery(deliveryId);
       if (pending.capture) {
-        this.recordBoundedCommandDelivery({ ...pending.capture, deliveredBytes: bytes, maxVisibleBytes: params.maxVisibleBytes });
+        const allocated = this.recordBoundedCommandDelivery({
+          ...pending.capture, deliveredBytes: bytes, maxVisibleBytes: captureBaselineBytes,
+        });
+        // The first visible digest for each capture consumes the cell's shared
+        // baseline. Round the debit to tokens so small slices cannot overcount.
+        captureBaselineBytes = Math.max(0, captureBaselineBytes - (allocated ?? 0) * TOKEN_MISER_ESTIMATED_BYTES_PER_TOKEN);
         confirmedCharacters += bytes;
         continue;
       }
@@ -918,7 +925,7 @@ export class TokenMiserStore {
     return { ...entry, baselineParentTokens, retrievedCharacters: entry.retrievedCharacters + (pending?.bytes ?? 0) };
   }
 
-  recordBoundedCommandDelivery({ caller, objectId, itemId, originalBytes, deliveredBytes, kind, maxVisibleBytes }: BoundedCommandDelivery): void {
+  recordBoundedCommandDelivery({ caller, objectId, itemId, originalBytes, deliveredBytes, kind, maxVisibleBytes }: BoundedCommandDelivery): number | undefined {
     if (!caller.turnId || deliveredBytes <= 0) return;
     const reads = this.captureReads.get(caller.threadId) ?? new Map<string, PendingCaptureReads>();
     const pending = reads.get(objectId) ?? {
@@ -936,17 +943,19 @@ export class TokenMiserStore {
     const baselineBytes = caller.backend === "codex"
       ? Math.min(originalBytes, TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES, maxVisibleBytes ?? Infinity)
       : originalBytes;
+    const baselineParentTokens = estimateTokenCount(baselineBytes);
     // The file and the summary stay with the live capture. Only byte counts persist.
     this.storage.writeMetadata({
       version: 1, objectId, threadId: caller.threadId, turnId: caller.turnId, toolUseId: itemId,
       toolName: "capture_token_miser_command", captureBackend: caller.backend, createdAt: Date.now(),
-      originalCharacters: originalBytes, baselineParentTokens: estimateTokenCount(baselineBytes),
+      originalCharacters: originalBytes, baselineParentTokens,
       replacementCharacters: deliveredBytes, retrievedCharacters: pending.bytes,
       summary: { summary: "Bounded command output delivered.", usefulDetails: [] },
     });
     reads.set(objectId, { ...pending, hasDigest: true, bytes: 0 });
     this.captureReads.set(caller.threadId, reads);
     this.options.onBoundedCommandAccountingUpdated?.(caller);
+    return baselineParentTokens;
   }
 
   flushBoundedCommandReads(threadId: string, ended?: BoundedCommandCaller): void {
@@ -1047,6 +1056,7 @@ export class TokenMiserStore {
   async summarizeThreadUsage(
     threadId: string,
     metadataSnapshot?: TokenMiserObjectMetadata[],
+    includeCodeMode = true,
   ): Promise<TokenMiserThreadUsageSummary> {
     // Accounting and savings can share the same current metadata snapshot.
     const metadata = (metadataSnapshot ?? await this.listMetadata(threadId))
@@ -1055,7 +1065,7 @@ export class TokenMiserStore {
       ? await this.readRetentionGeneration(threadId)
       : undefined;
     const archived = await this.isArchived(threadId);
-    const observations = await this.listCodeModeObservations(threadId);
+    const observations = includeCodeMode ? await this.listCodeModeObservations(threadId) : [];
     const metadataByToolUseId = new Map(
       metadata.filter((entry) => !entry.captureBackend).map((entry) => [entry.toolUseId, entry]),
     );

@@ -1433,7 +1433,7 @@ function toThreadReadEvaluationTokenMiser(
           },
         }
       : {}),
-    interceptionCount: accounting.interceptionCount,
+    interceptionCount: Math.max(0, accounting.interceptionCount - (accounting.boundedCaptureCount ?? 0)),
     ...(accounting.boundedCaptureCount ? { boundedCaptureCount: accounting.boundedCaptureCount } : {}),
     ...(accounting.passThroughCount !== undefined
       ? { passThroughCount: accounting.passThroughCount }
@@ -1467,7 +1467,7 @@ function toThreadReadEvaluationTokenMiser(
             accounting.estimatedCachedReplayTokensSaved,
         }
       : {}),
-    interceptionDetailCount: accounting.interceptions?.length ?? 0,
+    interceptionDetailCount: accounting.interceptions?.filter((entry) => !entry.boundedCapture).length ?? 0,
     ...(accounting.codeMode
       ? {
           codeMode: {
