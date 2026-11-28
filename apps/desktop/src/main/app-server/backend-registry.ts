@@ -3166,7 +3166,23 @@ export class DesktopBackendRegistry {
   setPwrAgentThreadTodoHandler(
     handler: PwrAgentThreadTodoHandler | null | undefined,
   ): void {
-    this.threadTodoHandler = handler ?? undefined;
+    const reviews = handler?.reviews;
+    this.threadTodoHandler = handler && reviews ? {
+      ...handler,
+      reviews: {
+        ...reviews,
+        update: (identity, request, turnId) => {
+          const review = reviews.update(identity, request);
+          if (turnId && request.itemId && review.items.some((item) => item.id === request.itemId && item.status === "addressed")) {
+            const turn = { ...identity, turnId };
+            if (this.isLiveDynamicToolCall(turn.backend, turn) && this.context.turnState.markTurnReviewFix(turn)) {
+              this.managedReviewService.cancelAgentReviewAfterFix(turn);
+            }
+          }
+          return review;
+        },
+      },
+    } : handler ?? undefined;
   }
 
   // Installed by the owner once the profile state database is open.

@@ -14,7 +14,7 @@ import { ThreadReviewError } from "../thread-reviews/thread-review-service";
 export type PwrAgentThreadReviewHandler = {
   record: (identity: ThreadReviewIdentity, input: RecordThreadReviewInput) => ThreadReview | Promise<ThreadReview>;
   list: (identity: ThreadReviewIdentity, status: ListThreadReviewsRequest["status"]) => ThreadReview[];
-  update: (identity: ThreadReviewIdentity, request: UpdateThreadReviewRequest) => ThreadReview;
+  update: (identity: ThreadReviewIdentity, request: UpdateThreadReviewRequest, turnId?: string) => ThreadReview;
 };
 
 const stringField = { type: "string", minLength: 1, maxLength: 10_000 };
@@ -124,7 +124,7 @@ export function buildPwrAgentThreadReviewToolDefinitions(
           status: requiredString(args.status) as UpdateThreadReviewRequest["status"],
           note: optionalString(args.note), url: optionalString(args.url),
           ...(itemId && args.todoId !== undefined ? { todoId: requiredString(args.todoId) } : {}),
-        }) });
+        }, context.turnId) });
       } catch (error) {
         return agentToolFailure({
           code: error instanceof ThreadReviewError ? error.code : "internal_error",

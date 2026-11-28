@@ -8,7 +8,7 @@ import {
   vi,
 } from "vitest";
 import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
-import { type AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerThreadMessageOrigin, AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   type PullRequestTerminalDetails,
   type ThreadPullRequestWatchEvent,
@@ -116,6 +116,7 @@ async function registerWatch(
 
 type SubmitTurnIfIdle = (_request: {
   input: AppServerTurnInputItem[];
+  messageOrigin?: AppServerThreadMessageOrigin;
 }) => Promise<
   | { status: "started"; turnId: string }
   | { status: "busy" }
@@ -449,16 +450,26 @@ describe("PrStatusWatchCoordinator", () => {
     })).toEqual([]);
   });
 
-  it("dispatches failure notification when Auto-fix does not accept the event", async () => {
+  it.each([
+    { scenario: "CI failure", lifecycleState: "open", mergeState: "mergeable" },
+    { scenario: "merge conflict", lifecycleState: "open", mergeState: "conflicting" },
+    { scenario: "closed PR with stale conflict status", lifecycleState: "closed", mergeState: "conflicting" },
+  ] as const)("dispatches a failure watch for $scenario", async ({ lifecycleState, mergeState }) => {
     await registerWatch();
     const harness = createHarness();
 
     await harness.coordinator.handleStatusSnapshot(pr({
       state: "failing",
       checkState: "failing",
+      lifecycleState,
+      mergeState,
     }), now);
 
     expect(harness.submitTurnIfIdle).toHaveBeenCalledTimes(1);
+    const [request] = harness.submitTurnIfIdle.mock.calls[0]!;
+    expect(request.messageOrigin?.prAutomation?.eventKinds).toEqual(
+      lifecycleState === "open" && mergeState === "conflicting" ? ["merge-conflict"] : undefined,
+    );
   });
 
   it("does not spend an attempt while the watched thread is busy", async () => {

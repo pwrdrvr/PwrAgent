@@ -479,6 +479,9 @@ export class PrStatusWatchCoordinator {
               : {}),
             headSha: claim.watch.headSha,
             outcome,
+            ...(outcome === "failure" && pr.lifecycleState !== "closed" && pr.mergeState === "conflicting"
+              ? { eventKinds: ["merge-conflict"] }
+              : {}),
           },
           ...watchCausalContext(claim.watch),
         },
