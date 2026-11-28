@@ -8,6 +8,7 @@ import type {
 import { registerResearchIpcHandlers, disposeResearchIpcHandlers } from "./research-ipc";
 import type { ThreadGoalRequest, ThreadGoalState } from "@pwragent/shared/contracts/thread-goal";
 import type { ClaudeGatewayRequest, ClaudeGatewayResponse } from "@pwragent/shared/contracts/claude-gateway";
+import { expectedNavigationReadFailure, type NavigationReadFailure } from "../../../shared/navigation-ipc-result";
 import { registerDecisionsRailIpcHandlers, disposeDecisionsRailIpcHandlers } from "./decisions-rail-ipc";
 import {
   AGENT_LIST_BACKGROUND_TERMINALS_CHANNEL,
@@ -491,7 +492,7 @@ export function registerAgentIpcHandlers(): void {
     async (
       event,
       request?: ListBackendsRequest
-    ): Promise<ListBackendsResponse> => {
+    ): Promise<ListBackendsResponse | NavigationReadFailure> => {
       if (request?.refreshAntigravityQuota === true) {
         const window = BrowserWindow.fromWebContents(event.sender);
         if (!window?.isFocused() || !window.isVisible()) {
@@ -503,14 +504,20 @@ export function registerAgentIpcHandlers(): void {
         detail: {
           hasRequest: request !== undefined,
         },
-        operation: async () => {
+        operation: async (): Promise<ListBackendsResponse | NavigationReadFailure> => {
           if (
             request?.federationTarget
             && isRemoteFederationTarget(request.federationTarget)
           ) {
-            return await getDesktopFederationRuntime()
-              .remoteBackend(request.federationTarget)
-              .listBackends(stripFederationTarget(request));
+            try {
+              return await getDesktopFederationRuntime()
+                .remoteBackend(request.federationTarget)
+                .listBackends(stripFederationTarget(request));
+            } catch (error) {
+              const expected = expectedNavigationReadFailure(error);
+              if (expected) return expected;
+              throw error;
+            }
           }
           if (request?.refreshModels !== undefined) {
             if (!request.discoveryIntent) {

@@ -155,6 +155,62 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
+  it("ends a quiet restart wait when its Codex turn reports completion", async () => {
+    const client = new MockBackendClient({});
+    const registry = createDesktopBackendRegistry({
+      codexClient: client, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+    });
+    try {
+      const threadId = "quiet-restart-thread";
+      const turn = await registry.startTurn({
+        backend: "codex", threadId, input: [{ type: "text", text: "Finish the task" }], executionMode: "auto",
+      });
+      await client.emit({
+        method: "turn/started", params: { threadId, turn: { id: turn.turnId, status: "inProgress", items: [] } },
+      });
+      const targets = registry.beginQuietRestart();
+      expect(targets).toEqual([turn]);
+      const quiet = registry.waitForQuietRestartTurns(targets, 1_000);
+      await client.emit({
+        method: "turn/completed", params: {
+          threadId, turnId: turn.turnId, turn: { id: turn.turnId, status: "completed", output: [] },
+        },
+      });
+      await expect(quiet).resolves.toBe("ended");
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each([false, true])("keeps local MCP endpoints open through Codex client close (failure=%s)", async (failure) => {
+    const client = new MockBackendClient({ threads: [] });
+    const agentMcp = createPdfMcpServerMock();
+    const pdfMcp = createPdfMcpServerMock();
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const duringClose = vi.fn();
+    vi.spyOn(client, "close").mockImplementation(async () => {
+      entered.resolve();
+      await finish.promise;
+      duringClose(agentMcp.close.mock.calls.length, pdfMcp.close.mock.calls.length);
+      if (failure) throw new Error("fixture Codex close failure");
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: client, overlayStore: createOverlayStoreMock(),
+      agentToolMcpServer: agentMcp.server, pdfToolMcpServer: pdfMcp.server,
+    });
+    const closing = registry.close();
+    await entered.promise;
+    // A graceful client closes its HTTP sessions as part of closing.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    finish.resolve();
+    if (failure) await expect(closing).rejects.toThrow("Desktop backend registry close failed: codex");
+    else await closing;
+    expect(duringClose).toHaveBeenCalledWith(0, 0);
+    expect(agentMcp.close).toHaveBeenCalledOnce();
+    expect(pdfMcp.close).toHaveBeenCalledOnce();
+  });
+
   it("refuses generated thread/turn admissions before host preparation when another profile owner holds the lease", async () => {
     const cases = (["codex", "claude", "acp:kimi"] as const).flatMap(backend =>
       [false, true].map(turn => ({ backend, turn })));

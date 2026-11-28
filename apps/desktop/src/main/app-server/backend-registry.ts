@@ -11434,8 +11434,10 @@ export class DesktopBackendRegistry {
     targets: readonly QuietRestartTarget[],
     timeoutMs: number,
   ): Promise<"ended" | "deadline"> {
-    const running = () => targets.some((target) =>
-      this.getActiveTurnForThread(target)?.turnId === target.turnId);
+    // The target list and unregister notification both use turn registrations.
+    // Codex retains execution metadata past unregister to finish delivering
+    // the terminal event, and clearing that metadata emits no notification.
+    const running = () => targets.some((target) => this.context.turnState.hasRegisteredTurn(target));
     if (!running()) return "ended";
     let timer: ReturnType<typeof setTimeout> | undefined;
     let unsubscribe: (() => void) | undefined;
@@ -17848,18 +17850,9 @@ export class DesktopBackendRegistry {
 
     this.codexRuntimeSupervisor.rejectPendingInvalidIdRecoveriesForShutdown();
     const recoveryDrain = this.codexRuntimeSupervisor.invalidIdRecoveryDrain;
-    const resources = [
+    const providers = [
       { name: "acp", close: () => this.acpBackend.close() },
       { name: "claude", close: () => this.claudeBackend.close() },
-      {
-        name: "codex-protocol-capture",
-        close: () => this.codexProtocolCaptureSession?.close(),
-      },
-      { name: "pdf-mcp", close: () => this.pdfToolMcpServer?.close() },
-      {
-        name: "token-miser-hook-bridge",
-        close: () => this.tokenMiserHookBridge?.close(),
-      },
       {
         name: "codex",
         close: async () => {
@@ -17873,18 +17866,48 @@ export class DesktopBackendRegistry {
           }
         },
       },
+    ];
+    const providersClosed = Promise.allSettled(
+      providers.map((provider) => Promise.resolve().then(provider.close)),
+    );
+    const resources = [
+      {
+        name: "codex-protocol-capture",
+        close: () => this.codexProtocolCaptureSession?.close(),
+      },
+      {
+        name: "token-miser-hook-bridge",
+        close: () => this.tokenMiserHookBridge?.close(),
+      },
+      // Providers may send their final MCP session DELETE while closing.
+      {
+        name: "pdf-mcp",
+        close: async () => {
+          await providersClosed;
+          await this.pdfToolMcpServer?.close();
+        },
+      },
+      {
+        name: "agent-tool-mcp",
+        close: async () => {
+          await providersClosed;
+          await this.agentToolMcpServer?.close();
+        },
+      },
       { name: "bounded-command-capture", close: () => this.boundedCommandCapture.close() },
       ...this.captureStores.splice(0).map((store, index) => ({
         name: `capture-${index}`,
         close: () => store.close(),
       })),
     ];
-    const results = await Promise.allSettled(
+    const resourcesClosed = Promise.allSettled(
       resources.map((resource) => Promise.resolve().then(resource.close)),
     );
+    const results = [...await providersClosed, ...await resourcesClosed];
+    const names = [...providers, ...resources].map((resource) => resource.name);
     const failures = results.flatMap((result, index) =>
       result.status === "rejected"
-        ? [{ name: resources[index].name, reason: result.reason }]
+        ? [{ name: names[index], reason: result.reason }]
         : [],
     );
     // Producers are now closed and previously admitted observations drained.

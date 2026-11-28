@@ -6004,7 +6004,9 @@ export class DesktopFederationRuntime {
       || this.shutdown.peerDraining(targetInstanceId)
       || (!this.router?.getConnection(targetInstanceId) && this.gatewayInstanceId
         && this.shutdown.peerDraining(this.gatewayInstanceId)))) {
-      throw new Error("Federation is preparing to shut down. Try again after it reconnects.");
+      throw new FederationPeerUnavailableError(
+        targetInstanceId, "Federation is preparing to shut down. Try again after it reconnects.",
+      );
     }
     if (this.router?.sendToPeer(targetInstanceId, envelope)) {
       return;

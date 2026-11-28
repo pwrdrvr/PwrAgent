@@ -240,6 +240,7 @@ type MountEntry = {
  * after a reconnect, and on each of its owner's change markers for it.
  */
 export class ThreadTodoViewHub {
+  private closed = false;
   private localView: TodoView | undefined;
   private readonly localFollower: ThreadTodoFeedFollower;
   private readonly remoteViews = new Map<string, RemoteView>();
@@ -262,6 +263,17 @@ export class ThreadTodoViewHub {
       },
       onError: (error) => this.local().setStatus("local", [errorMessage(error)]),
     });
+  }
+
+  close(): void {
+    this.closed = true;
+    this.localFollower.close();
+    for (const entry of this.mounts.values()) entry.busyRetry.cancel();
+    this.mounts.clear();
+    if (this.remoteViews.size === 0) return;
+    for (const remote of this.remoteViews.values()) this.closeRemote(remote);
+    this.remoteViews.clear();
+    this.watchFeeds();
   }
 
   /** The window's view at its current revision. */
@@ -384,6 +396,7 @@ export class ThreadTodoViewHub {
         },
       }),
       listing: new Coalesced(async () => {
+        if (remote.mode !== "list") return;
         try {
           const response = await this.options.remote.list(target, { status: "open" });
           // The view switched to the feed while this read was out; the
@@ -429,9 +442,14 @@ export class ThreadTodoViewHub {
     }
   }
 
-  private dropRemote(remote: RemoteView): void {
+  private closeRemote(remote: RemoteView): void {
+    remote.mode = undefined;
     remote.busyRetry.cancel();
     remote.follower.close();
+  }
+
+  private dropRemote(remote: RemoteView): void {
+    this.closeRemote(remote);
     this.remoteViews.delete(remote.target.instanceId);
     this.watchFeeds();
   }
@@ -441,8 +459,10 @@ export class ThreadTodoViewHub {
   }
 
   private async syncMounts(): Promise<void> {
+    const mounts = await this.options.mountedThreads();
+    if (this.closed) return;
     const next = new Map<string, Mount>();
-    for (const mount of await this.options.mountedThreads()) {
+    for (const mount of mounts) {
       next.set(JSON.stringify([mount.target.instanceId, mount.backend, mount.threadId]), mount);
     }
     const view = this.local();
@@ -474,16 +494,19 @@ export class ThreadTodoViewHub {
   }
 
   private async refreshMount(entry: MountEntry): Promise<void> {
+    if (this.closed) return;
     const { mount, source } = entry;
     const view = this.local();
     try {
       const response = await this.options.remote.list(mount.target,
         { status: "open", backend: mount.backend, threadId: mount.threadId });
+      if (this.closed) return;
       entry.busyRetry.cancel();
       view.replaceSource(source, response.todos.map((todo) =>
         projectRemoteThreadTodo(todo, mount.target, response.mergeMethods)));
       view.setStatus(source, response.errors, response.unavailableInstances);
     } catch (error) {
+      if (this.closed) return;
       // A busy owner is transient: the thread keeps its last cards with no
       // error and is listed once more. Any other failure shows.
       if (expectedNavigationReadFailure(error)?.code === "navigation_busy") {
