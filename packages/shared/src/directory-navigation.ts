@@ -280,7 +280,7 @@ export function classifyDirectory(
   };
 }
 
-function classifyDirectoryInProfile(
+export function classifyDirectoryInProfile(
   directory: LinkedDirectorySummary,
   workspaceRoots: readonly string[] | undefined,
 ): DirectoryDescriptor {
