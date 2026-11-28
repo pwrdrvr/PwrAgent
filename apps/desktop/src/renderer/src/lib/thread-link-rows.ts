@@ -10,7 +10,7 @@ import type { DesktopApi } from "./desktop-api";
 type Target = { backend: AppServerBackendKind; threadId: string; instanceId?: string };
 type Api = Pick<DesktopApi, "getNavigationQueryPage" | "getNavigationSelectedDetail">;
 export type ThreadLinkRow = (NavigationRow | NavigationThreadSummary) & { archiveIdentity?: "present" | "archived" };
-type Entry = { expiresAt: number; promise: Promise<ThreadLinkRow | undefined> };
+type Entry = { expiresAt: number; passive?: boolean; promise: Promise<ThreadLinkRow | undefined> };
 const caches = new WeakMap<Api, Map<string, Entry>>();
 const detailCaches = new WeakMap<Api, Map<string, Entry>>();
 const MAX_ROWS = 256;
@@ -71,6 +71,7 @@ function cacheRow(
   api: Api,
   key: string,
   load: () => Promise<ThreadLinkRow | undefined>,
+  mode?: "passive" | "demand",
 ): Promise<ThreadLinkRow | undefined> {
   let cache = cacheByApi.get(api);
   if (!cache) {
@@ -78,12 +79,15 @@ function cacheRow(
     cacheByApi.set(api, cache);
   }
   const cached = cache.get(key);
-  if (cached && cached.expiresAt > Date.now()) {
+  const pendingPassive = cached?.passive && cached.expiresAt === Infinity;
+  if (cached && cached.expiresAt > Date.now() && !(pendingPassive && mode === "demand")) {
     cache.delete(key);
     cache.set(key, cached);
     return cached.promise;
   }
-  const entry: Entry = { expiresAt: Infinity, promise: Promise.resolve(undefined) };
+  // An opened card reuses settled facts and other demand reads. A pending
+  // passive read can still be waiting for admission behind unrelated links.
+  const entry: Entry = { expiresAt: Infinity, passive: mode === "passive", promise: Promise.resolve(undefined) };
   const retained = cache;
   entry.promise = load().then((row) => {
     const observed = retained.get(key);
@@ -101,21 +105,23 @@ function cacheRow(
   return entry.promise;
 }
 
-/** Passive chip hydration reads the active index. Viewer rows can supply
+/** Chip hydration and opened cards read the active index. Viewer rows can supply
  * last-known facts when a named owner is unavailable. */
 export function readThreadLinkRow(
   api: Api,
   target: Target,
   windowTarget: FederationRemoteTarget | undefined,
+  readReason?: "demand",
 ): Promise<ThreadLinkRow | undefined> {
   const read = api.getNavigationQueryPage;
   if (!read) return Promise.resolve(undefined);
   const owner = target.instanceId ? { scope: "remote" as const, instanceId: target.instanceId } : windowTarget;
+  const lookup = { protocol: NAVIGATION_QUERY_PROTOCOL_VERSION, consumer: "exact-link" as const, pageSize: 1,
+    ...(readReason ? { readReason } : {}) };
   return cacheRow(caches, api, rowKey(target, owner), async () => {
     try {
       const page = await read({
-        protocol: NAVIGATION_QUERY_PROTOCOL_VERSION, inventory: "owner", consumer: "exact-link",
-        ...(owner ? { federationTarget: owner } : {}), pageSize: 1,
+        ...lookup, inventory: "owner", ...(owner ? { federationTarget: owner } : {}),
         query: { kind: "exact", identities: [{ backend: target.backend, threadId: target.threadId }] },
       });
       const row = page.entries.find(({ row }) => row.id === target.threadId && row.source === target.backend
@@ -128,7 +134,7 @@ export function readThreadLinkRow(
       if (owner) {
         try {
           const page = await read({
-            protocol: NAVIGATION_QUERY_PROTOCOL_VERSION, inventory: "viewer", consumer: "exact-link", pageSize: 1,
+            ...lookup, inventory: "viewer",
             query: { kind: "exact", resolveFromOwners: true,
               identities: [{ backend: target.backend, threadId: target.threadId, ownerInstanceId: owner.instanceId }] },
           });
@@ -141,7 +147,7 @@ export function readThreadLinkRow(
       }
       throw error;
     }
-  });
+  }, readReason ?? "passive");
 }
 
 /** Opening a card can resolve an archived identity omitted by the active page. */
@@ -150,7 +156,7 @@ export async function readThreadInfoRow(
   target: Target,
   windowTarget: FederationRemoteTarget | undefined,
 ): Promise<ThreadLinkRow | undefined> {
-  const row = await readThreadLinkRow(api, target, windowTarget);
+  const row = await readThreadLinkRow(api, target, windowTarget, "demand");
   if (row) return row;
   const owner = target.instanceId ? { scope: "remote" as const, instanceId: target.instanceId } : windowTarget;
   return await cacheRow(detailCaches, api, rowKey(target, owner), () => readOwnerDetail(api, target, owner));

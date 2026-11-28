@@ -588,9 +588,15 @@ export class ThreadTodoService {
   list(request: ListThreadTodosRequest = {}): ThreadTodo[] {
     const todos = this.store.list(request);
     const readCiApprovals = this.readCiApprovals;
-    if (!readCiApprovals) return todos;
     return todos.map((todo) => {
-      if (todo.status !== "open" || !todo.dependencyId) return todo;
+      // Older review offers stored a CI claim about the head that raised
+      // them. Offers survive new heads and check runs, so hide that legacy
+      // copy at read time without rewriting the card or its identity.
+      if (todo.action?.type === "start_review" && todo.dependencyId?.startsWith("pr-offer:review:")
+        && /^CI is green at [a-f\d]{7}, and no review covers this change yet\.$/.test(todo.detail ?? "")) {
+        return { ...todo, detail: undefined };
+      }
+      if (!readCiApprovals || todo.status !== "open" || !todo.dependencyId) return todo;
       const ciApprovals = readCiApprovals(todo, todo.dependencyId);
       return ciApprovals.length > 0 ? { ...todo, ciApprovals } : todo;
     });

@@ -40,6 +40,7 @@ import {
 import {
   buildThreadIdentityKey,
   isNavigationThreadRunning,
+  isThreadLinkNavigationQuery,
   NAVIGATION_QUERY_MAX_PAGE_ROWS,
   buildPullRequestStatusKey,
   navigationThreadInAttentionScope,
@@ -1232,6 +1233,7 @@ export function navigationQueryKey(request: NavigationQueryRequest): string {
     inventory: request.inventory ?? "owner",
     backend: request.backend ?? "all",
     attentionView: request.attentionView,
+    ...(isThreadLinkNavigationQuery(request) ? { threadLink: true } : {}),
     query: normalizeQuery(request.query),
   });
 }
@@ -1344,8 +1346,9 @@ function selectQueryThreads(params: {
   /** A split lens's root resolver, shared with the page's collection size. */
   lensRootOf?: (thread: NavigationThreadSummary) => NavigationThreadSummary;
 }): NavigationThreadSummary[] {
-  const ordinaryThreads = params.index.threads.filter(isOrdinaryThread);
   const query = params.query;
+  // Exact selection uses the prepared identity map.
+  const ordinaryThreads = query.kind === "exact" ? [] : params.index.threads.filter(isOrdinaryThread);
   if (query.kind === "messaging-threads" || query.kind === "messaging-projects") {
     const directory = query.directoryKey ? findDirectory(params.index, query.directoryKey, true) : undefined;
     const members = directory ? new Set(directory.threadKeys.flatMap((key) => {
@@ -1906,6 +1909,7 @@ export function projectNavigationQuery(params: {
   previousSources?: NavigationEntrySources;
 }): NavigationQueryMaterialization & { directoryGitProof?: NavigationDirectoryGitProof } {
   const query = params.request.query;
+  const threadLink = isThreadLinkNavigationQuery(params.request);
   const inventory = params.request.inventory ?? "owner";
   if (query.kind === "model-inventory") {
     const owned = params.index.threads.filter((thread) => isStarMapOwnerThread(thread)
@@ -1993,7 +1997,7 @@ export function projectNavigationQuery(params: {
   // native parent's complete order as a scalar, without exporting its full
   // subthreadOrder collection or depending on viewer pin summaries.
   const siblingOrders = new Map<string, number>();
-  if (inventory === "owner" && query.kind === "exact") {
+  if (inventory === "owner" && query.kind === "exact" && !threadLink) {
     const parents = new Map<string, NavigationThreadSummary>();
     for (const thread of selectedThreads) {
       const parent = parentIdentity(thread, parentCandidates);
@@ -2016,11 +2020,11 @@ export function projectNavigationQuery(params: {
     }
   }
   const pullRequestPositions: number[] = [];
-  const membershipOnly = (query.kind === "group-members" && query.membershipOnly)
+  const omitPullRequests = threadLink || (query.kind === "group-members" && query.membershipOnly)
     || query.kind === "directory-index" || query.kind === "star-map-geometry";
   const entries = selectedThreads.map((thread, index): NavigationQueryEntry => {
-    const defer = params.deferPullRequests && !thread.federation && Boolean(thread.prs?.length);
-    if (defer && !membershipOnly) pullRequestPositions.push(index);
+    const defer = params.deferPullRequests && !omitPullRequests && !thread.federation && Boolean(thread.prs?.length);
+    if (defer) pullRequestPositions.push(index);
     const parent = parentIdentity(thread, parentCandidates);
     const placementParent = attentionMemberKeys && parent && !attentionMemberKeys.has(identityKey(parent))
       ? undefined
@@ -2041,7 +2045,7 @@ export function projectNavigationQuery(params: {
         childCount, viewerChildCount, needsInput, repositories, homeProject,
         thread: parentOwner && !thread.parentThreadInstanceId ? { ...thread, parentThreadInstanceId: parentOwner } : thread,
         checkoutProject: query.kind === "star-map" ? starMapProjectForThread(thread, prepared) : checkoutProjectForThread(thread, checkoutProjects),
-        omitPullRequests: membershipOnly || defer,
+        omitPullRequests: omitPullRequests || defer,
       });
     const orderKey = rowOrderKey(index);
     const siblingOrder = siblingOrders.get(identity);
@@ -2077,7 +2081,7 @@ export function projectNavigationQuery(params: {
       || (query.kind === "lens" && query.roots !== undefined)
       ? selectedThreads
       : params.index.threads;
-  const exactDescriptor = query.kind === "exact" && selectedThreads.length
+  const exactDescriptor = query.kind === "exact" && selectedThreads.length && !threadLink
     ? params.index.directories.find((directory) => directory.threadKeys.some((key) => selectedThreads[0] === threadsByLegacyKey.get(key))) : undefined;
   const descriptor = query.kind === "exact" ? exactDescriptor : scopedDirectory;
   const indexedDirectories = query.kind === "directory-index" ? selectIndexedDirectories(params.index, query) : undefined;
@@ -2092,7 +2096,7 @@ export function projectNavigationQuery(params: {
     ? collectionDirectoryGitProof({ selected: indexedDirectories ? [] : selectedThreads,
         descriptors: indexedDirectories ?? (descriptor ? [descriptor] : []), index: params.index, projection: prepared })
     : undefined;
-  const metadataDependencies = projectionMetadataDependencies({ index: params.index, request: params.request,
+  const metadataDependencies = threadLink ? undefined : projectionMetadataDependencies({ index: params.index, request: params.request,
     selectedThreads, countsThreads, descriptor, threadsByLegacyKey });
   return {
     coverage: params.index.coverage ?? { state: "complete" },

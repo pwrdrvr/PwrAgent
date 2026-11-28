@@ -4411,7 +4411,7 @@ export class DesktopFederationRuntime {
       if (owner !== localInstanceId) {
         const target = { scope: "remote" as const, instanceId: owner };
         const page = await this.remoteNavigationQueryPage(target, {
-          protocol: 2, consumer: "exact-link", inventory: "owner", backend, pageSize: 1,
+          protocol: 2, consumer: "remote-window", inventory: "owner", backend, pageSize: 1,
           query: { kind: "exact", includeAncestry: false, identities: [{ backend, threadId, ownerInstanceId: owner }] },
           deadlineAt: ancestryDeadlineAt,
         }, { deadlineAt: ancestryDeadlineAt });
@@ -7983,7 +7983,7 @@ async function mountRemoteParentForLocalChild(
       pool.release(consumerId);
     }
   };
-  const parentPage = await readPage({ protocol: 2, consumer: "exact-link", inventory: "owner",
+  const parentPage = await readPage({ protocol: 2, consumer: "remote-window", inventory: "owner",
     federationTarget: target, pageSize: 1,
     query: { kind: "exact", identities: [{ backend: parentBackend, threadId: parentThreadId, ownerInstanceId: parentInstanceId }],
       includeAncestry: false },
@@ -8034,7 +8034,7 @@ async function mountRemoteParentForLocalChild(
   // Query the owner with its supplied path. Resolving a POSIX-shaped path on
   // Windows adds a drive prefix and changes this exact directory-index filter.
   const directoryPage = launchpadDirectoryKey || normalizedLaunchpadDirectoryPath
-    ? await readPage({ protocol: 2, consumer: "exact-link", inventory: "owner", pageSize: 2,
+    ? await readPage({ protocol: 2, consumer: "remote-window", inventory: "owner", pageSize: 2,
         query: { kind: "directory-index", keys: launchpadDirectoryKey ? [launchpadDirectoryKey] : [],
           paths: launchpadDirectoryPath ? [launchpadDirectoryPath] : [] } })
     : undefined;
@@ -8163,6 +8163,7 @@ function localBackendOperations(
     async getNavigationSelectedDetail(request, rpcOptions) {
       return withFederationNavigationConsumer(rpcOptions, (consumerId, scopeKey) =>
         getDesktopNavigationQueryPool().readExact({ kind: "detail", consumerId, scopeKey, ref: request.ref,
+          detailResource: request.collection?.name === "stackLayers" ? "stackLayers" : undefined,
           identity: JSON.stringify([request.ref.backend, request.ref.threadId]),
           operation: JSON.stringify([request.knownRevision ?? null, request.probeWorkingStates === true,
             request.includeWorkspaceConfiguration === true, request.collection ?? null, request.lookup ?? null]), deadlineAt: rpcOptions?.deadlineAt,

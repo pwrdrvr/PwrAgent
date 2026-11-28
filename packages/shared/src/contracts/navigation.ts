@@ -2730,7 +2730,7 @@ export type NavigationQueryRequest = {
   /** Viewer inventory includes this machine's mounts; it is never served over Federation. Defaults to owner. */
   inventory?: "owner" | "viewer";
   consumer: NavigationQueryConsumerClass;
-  /** Bounded diagnostic attribution. Pin refreshes also skip the archive planning wait. */
+  /** Bounded attribution. Exact-link demand gets interactive admission and pins skip the archive planning wait. */
   readReason?: "demand" | "refresh" | "continuation" | "rebaseline" | "pins";
   /** Opaque counters and fixed vocabulary only; ignored by semantic query identity. */
   diagnostic?: {
@@ -2768,6 +2768,14 @@ export type NavigationQueryRequest = {
   /** Conditional acknowledgment of exactly the retained range, never a complete baseline. */
   retainedRange?: { revision: string; ownerEpoch: string; start: number; count: number };
 };
+
+/** Transcript chips and their hover cards need thread facts, without sidebar enrichment. */
+export function isThreadLinkNavigationQuery(request: {
+  query: NavigationQuery;
+  consumer?: NavigationQueryConsumerClass;
+}): boolean {
+  return request.consumer === "exact-link" && request.query.kind === "exact";
+}
 
 export type NavigationQueryPlacement =
   | { kind: "root" }

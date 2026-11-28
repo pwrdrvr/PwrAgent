@@ -2239,6 +2239,7 @@ class DesktopAppServerService {
     const token = consumerId ?? `service-exact:${++nextTransientNavigationConsumer}`;
     try {
       return await navigationQueryPool.readExact({ kind: "detail", consumerId: token,
+        detailResource: request.collection?.name === "stackLayers" ? "stackLayers" : undefined,
         owner: request.federationTarget, ref: request.ref,
         identity: JSON.stringify([request.ref.backend, request.ref.threadId]),
         operation: JSON.stringify([request.knownRevision ?? null, request.probeWorkingStates === true,
@@ -8393,7 +8394,7 @@ class DesktopAppServerService {
       try {
         page = await this.getNavigationQueryPage({
           protocol: 2,
-          consumer: "exact-link",
+          consumer: "remote-window",
           inventory: "owner",
           federationTarget: { scope: "remote", instanceId: parentInstanceId },
           query: {
