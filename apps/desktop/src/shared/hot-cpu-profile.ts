@@ -61,9 +61,13 @@ export type HotCpuFinalCaptureFailedEvent = RearmHotCpuProfileRequest & {
   target: "main" | "renderer";
 };
 
-export type HotCpuRearmableCapture =
+export type HotCpuRearmableCapture = (
   | (HotCpuProfileCapturedEvent & { captureLimit: number })
-  | HotCpuFinalCaptureFailedEvent;
+  | HotCpuFinalCaptureFailedEvent
+) & {
+  /** The one-time warning can also carry this offer after a renderer reload. */
+  postCapWarning?: HotCpuPostCapEvent;
+};
 
 function formatPercent(value: number): string {
   return Number.isInteger(value) ? String(value) : value.toFixed(1);

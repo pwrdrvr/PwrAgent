@@ -33,6 +33,20 @@ const savedCapture = {
   triggerThresholdPercent: 50,
 } as const;
 
+async function mountNotices(api: Parameters<typeof useHotCpuProfileNotices>[0]) {
+  function Harness() {
+    const [state, dispatch] = useReducer(appNoticeReducer, INITIAL_APP_NOTICE_STATE);
+    useHotCpuProfileNotices(api, dispatch);
+    return <AppNoticeStack
+      durableNotices={state.durable}
+      onDismissDurable={(id) => dispatch({ type: "dismiss", id })}
+    />;
+  }
+  const view = render(<Harness />);
+  await act(async () => {});
+  return view;
+}
+
 it.each([
   { button: "Dismiss notice", captures: [savedCapture], tryRearm: true },
   {
@@ -44,19 +58,9 @@ it.each([
   const listRearmableHotCpuProfiles = vi.fn<() => Promise<HotCpuRearmableCapture[]>>();
   const rearmHotCpuProfile = vi.fn(async () => { throw new Error("Temporary IPC failure"); });
   const api = { listRearmableHotCpuProfiles, rearmHotCpuProfile };
-  function Harness() {
-    const [state, dispatch] = useReducer(appNoticeReducer, INITIAL_APP_NOTICE_STATE);
-    useHotCpuProfileNotices(api, dispatch);
-    return <AppNoticeStack
-      durableNotices={state.durable}
-      onDismissDurable={(id) => dispatch({ type: "dismiss", id })}
-    />;
-  }
   async function mount(offers: HotCpuRearmableCapture[]) {
     listRearmableHotCpuProfiles.mockResolvedValueOnce(offers);
-    const view = render(<Harness />);
-    await act(async () => {});
-    return view;
+    return mountNotices(api);
   }
 
   const firstWindow = await mount(captures);
@@ -89,6 +93,45 @@ it.each([
   await mount([nextBatch]);
   expect(screen.getByRole("button", { name: "Rearm" })).toBeTruthy();
   expect(screen.getByText(/Saved main-hot-0010\.cpuprofile/)).toBeTruthy();
+});
+
+it("restores an undismissed post-cap warning after the capture toast was dismissed", async () => {
+  const warning: HotCpuPostCapEvent = {
+    captureCount: 5,
+    capturedAt: "2026-11-25T18:01:00.000Z",
+    sessionId: "example",
+    target: "main",
+    rearm: {
+      captureLimit: finalAttempt.captureLimit,
+      profileFilename: finalAttempt.profileFilename,
+      sessionDirectoryName: finalAttempt.sessionDirectoryName,
+    },
+  };
+  let onPostCap: ((event: HotCpuPostCapEvent) => void) | undefined;
+  let offer: HotCpuRearmableCapture = savedCapture;
+  const api = {
+    listRearmableHotCpuProfiles: async () => [offer],
+    onHotCpuPostCap: (callback: typeof onPostCap) => { onPostCap = callback; return () => {}; },
+    rearmHotCpuProfile: vi.fn(async () => true),
+  };
+  const first = await mountNotices(api);
+  expect(screen.getByText("Main CPU profile captured")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
+  offer = { ...savedCapture, postCapWarning: warning };
+  act(() => onPostCap?.(warning));
+  const warningTitle = "Main process high CPU detected after capture limit";
+  expect(screen.getByText(warningTitle)).toBeTruthy();
+  first.unmount();
+
+  const reloaded = await mountNotices(api);
+  expect(screen.getByText(warningTitle)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Rearm" })).toBeTruthy();
+  expect(screen.getByText("1 of 1")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
+  reloaded.unmount();
+
+  await mountNotices(api);
+  expect(screen.queryByRole("button", { name: "Dismiss notice" })).toBeNull();
 });
 
 it.each([

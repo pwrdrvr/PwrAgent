@@ -147,6 +147,37 @@ describe("AppNoticeStack", () => {
       .toBeDisabled();
   });
 
+  it("continues at the active position when a custom dismissal follows a background removal", () => {
+    const earlier = { id: "earlier", title: "Earlier notice", message: "One" };
+    const next = { id: "next", title: "Next notice", message: "Three" };
+    const last = { id: "last", title: "Last notice", message: "Four" };
+    const onDismissDurable = vi.fn();
+    function Harness({ showEarlier }: { showEarlier: boolean }) {
+      const [showCapture, setShowCapture] = useState(true);
+      const capture = {
+        id: "capture",
+        title: "CPU profile captured",
+        message: "Two",
+        autoDismiss: false,
+        revealOnArrival: true,
+        onDismiss: () => setShowCapture(false),
+      };
+      return <AppNoticeStack
+        durableNotices={[...(showEarlier ? [earlier] : []), ...(showCapture ? [capture] : []), next, last]}
+        onDismissDurable={onDismissDurable}
+      />;
+    }
+    const { rerender } = render(<Harness showEarlier />);
+    expect(screen.getByText("2 of 4")).toBeInTheDocument();
+    rerender(<Harness showEarlier={false} />);
+    expect(screen.getByText("CPU profile captured")).toBeInTheDocument();
+    expect(screen.getByText("1 of 3")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
+    expect(screen.getByText("Next notice")).toBeInTheDocument();
+    expect(onDismissDurable).not.toHaveBeenCalled();
+  });
+
   it("dismisses every notice in the active notice group", async () => {
     const costGroup = {
       key: "thread-cost",
