@@ -25,13 +25,18 @@ type FixtureProps = {
   attentionScope?: ComponentProps<typeof Sidebar>["attentionScope"];
   pinnedThreadsOnTop?: boolean;
   draftThreadKeys?: Record<string, boolean>;
+  /**
+   * The owner's threads as of its last pages, when they lag the live rows in
+   * `threads`: an action has changed a row and the next read is still due.
+   */
+  ownerThreads?: NavigationThreadSummary[];
 };
 
 /** Whole test populations play the owner; the components receive distinct pages and descriptors. */
 function usePresentationOwner(props: FixtureProps) {
   const [limits, setLimits] = useState<Record<string, number>>({});
   const order = useRef(createAttentionOrderState());
-  const ownerThreads = props.threads.map((thread) => props.thinkingThreadKeys?.[threadSummaryIdentityKey(thread)]
+  const ownerThreads = (props.ownerThreads ?? props.threads).map((thread) => props.thinkingThreadKeys?.[threadSummaryIdentityKey(thread)]
     ? { ...thread, threadStatus: "active" as const } : thread);
   const attention = reconcileAttentionOrder({ previous: order.current,
     threads: ownerThreads.filter((thread) => thread.threadStatus === "active" || thread.inbox.inInbox),
@@ -51,6 +56,8 @@ function usePresentationOwner(props: FixtureProps) {
     if (query.kind === "directory" && selectedThread && !selectedThread.parentThreadId
       && selectedThreadDirectoryKeys.includes(query.directoryKey)
       && (query.roots === "pinned" ? Boolean(selectedThread.pinnedRank) : !selectedThread.pinnedRank)
+      // Settled pages only settled roots, and Unpinned leaves them out.
+      && (query.settled === undefined || (query.settled === "only") === (selectedThread.settledAt !== undefined))
       && !page.entries.some((entry) => entry.row.id === selectedThread.id && entry.row.source === selectedThread.source
         && entry.row.ref.ownerInstanceId === (selectedThread.federation?.ref.target.scope === "remote" ? selectedThread.federation.ref.target.instanceId : undefined))) {
       request.anchor = { kind: "thread", ref: { backend: selectedThread.source, threadId: selectedThread.id,
@@ -127,8 +134,9 @@ export function FixtureSidebar(props: ComponentProps<typeof Sidebar>) {
   return <Sidebar {...props} directories={owner.directories} pagedNavigation={props.pagedNavigation ?? owner.navigation}
     selectedThreadDirectoryKeys={owner.selectedThreadDirectoryKeys} onMarkDirectoriesSeen={markDirectoriesSeen} />;
 }
-export function FixtureDirectoriesList(props: ComponentProps<typeof DirectoriesList>) {
-  const owner = usePresentationOwner(props);
+export function FixtureDirectoriesList({ ownerThreads, ...props }: ComponentProps<typeof DirectoriesList>
+  & Pick<FixtureProps, "ownerThreads">) {
+  const owner = usePresentationOwner({ ...props, ownerThreads });
   return <DirectoriesList {...props} directories={owner.directories} pagedNavigation={props.pagedNavigation ?? owner.navigation}
     selectedThreadDirectoryKeys={owner.selectedThreadDirectoryKeys} />;
 }

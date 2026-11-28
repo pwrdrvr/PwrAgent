@@ -12323,11 +12323,12 @@ export class DesktopBackendRegistry {
   /**
    * Any turn start returns a settled thread to its project's sidebar, whoever
    * starts it. A sub-thread's turn also returns each settled ancestor, so the
-   * working thread is never filed away in a settled tray. The walk follows
+   * working thread is never filed away in a settled tray; a working thread
+   * moved under a settled one does the same. The walk follows
    * this owner's parent links, stops at a peer's parent, a cycle or the
    * 32-level group budget, and clears every flag in one commit.
    */
-  private async unsettleThreadOnTurnStart(backend: AppServerBackendKind, threadId: string): Promise<void> {
+  async unsettleThreadAndAncestors(backend: AppServerBackendKind, threadId: string): Promise<void> {
     try {
       const settled: Array<{ backend: AppServerBackendKind; threadId: string }> = [];
       const seen = new Set<string>();
@@ -12342,13 +12343,16 @@ export class DesktopBackendRegistry {
       }
       if (!settled.length) return;
       const changed = this.overlayStore.setThreadsSettled({ threads: settled, settled: false, at: Date.now() });
-      for (const thread of changed) {
-        await this.publishLocalEvent({ backend: thread.backend, notification: {
-          method: "thread/settled/updated", params: { threadId: thread.threadId },
+      // One commit, one announcement per provider for the whole tray.
+      for (const changedBackend of new Set(changed.map((thread) => thread.backend))) {
+        const threadIds = changed.filter((thread) => thread.backend === changedBackend).map((thread) => thread.threadId);
+        await this.publishLocalEvent({ backend: changedBackend, notification: {
+          method: "thread/settled/updated",
+          params: { threadId: threadIds[0]!, ...(threadIds.length > 1 ? { threadIds } : {}) },
         } });
       }
     } catch (error) {
-      backendRegistryLog.warn("unsettling a thread at turn start failed", {
+      backendRegistryLog.warn("unsettling a working thread's tray failed", {
         backend, threadId, error: error instanceof Error ? error.message : String(error),
       });
     }
@@ -24274,7 +24278,7 @@ export class DesktopBackendRegistry {
         { backend: event.backend, threadId: notification.params.threadId, turnId: turnId },
         codexStartDelivery,
       );
-      if (commitCodexStart) void this.unsettleThreadOnTurnStart(event.backend, notification.params.threadId);
+      if (commitCodexStart) void this.unsettleThreadAndAncestors(event.backend, notification.params.threadId);
       if (isAcpBackendId(event.backend)) {
         backendRegistryLog.info("ACP active turn registered", {
           backend: event.backend,

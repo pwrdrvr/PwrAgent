@@ -97,14 +97,17 @@ it("un-settles every settled ancestor when a sub-thread's turn starts, in one co
     threadId: leaf, turn: { id: "turn-leaf", status: "inProgress", items: [], error: null },
   });
   const settledEvents = () => events.filter((event) => event.notification.method === "thread/settled/updated");
-  await until(() => settledEvents().length >= 2);
+  await until(async () => (await overlayStore.getThreadOverlayState({ backend: "codex", threadId: root }))?.settledAt === undefined
+    && (await overlayStore.getThreadOverlayState({ backend: "codex", threadId: grandchild }))?.settledAt === undefined);
   const state = async (threadId: string) => (await overlayStore.getThreadOverlayState({ backend: "codex", threadId }))?.settledAt;
   expect(await state(root)).toBeUndefined();
   expect(await state(grandchild)).toBeUndefined();
   // A thread outside the leaf's line stays settled.
   expect(await state(bystander)).toBe(5);
   await delay(50);
-  expect(settledEvents().map((event) => (event.notification.params as { threadId: string }).threadId).sort())
+  // One commit, announced once with every thread it changed.
+  expect(settledEvents()).toHaveLength(1);
+  expect(settledEvents().flatMap((event) => (event.notification.params as { threadIds?: string[] }).threadIds ?? []).sort())
     .toEqual([root, grandchild].sort());
   expect(writes).toHaveBeenCalledTimes(1);
 });
@@ -162,4 +165,34 @@ it("refuses a Settle whose thread starts a turn while the owner reads the tray",
   expect(await pending).toEqual({ backend: "codex", threadId, refusal: "running" });
   await delay(50);
   expect((await overlayStore.getThreadOverlayState({ backend: "codex", threadId }))?.settledAt).toBeUndefined();
+});
+
+it("announces Settle Unpinned… once however many threads it settles", async () => {
+  // Per-thread events reached every window and peer twice per thread: a
+  // thousand-thread project sent two thousand invalidations for one commit.
+  ScriptedCodexTransport.reset();
+  const fixture = await startDesktopOwnerFixture({ tempPrefix: "pwragent-settle-bulk", runtimeInstanceId: "settle-bulk-desktop" });
+  close = fixture.close;
+  owner.registry = fixture.registry;
+  const { registry, workspace } = fixture;
+  const { settleLocalDirectoryUnpinned } = await import("../app-server/thread-settle-service");
+  const { loadLocalNavigationQueryIndex } = await import("../app-server/navigation-query-source");
+  const counts: number[] = [];
+  for (const size of [2, 4, 8]) {
+    for (let count = 0; count < size; count += 1) await registry.startThread({ backend: "codex", cwd: workspace });
+    const index = await loadLocalNavigationQueryIndex({ callerReason: "test", registry });
+    const directoryKey = index.directories.find((directory) => directory.path === workspace)?.key;
+    expect(directoryKey).toBeDefined();
+    const preview = await settleLocalDirectoryUnpinned({ directoryKey: directoryKey! });
+    expect(preview.candidates).toHaveLength(size);
+    const events: string[] = [];
+    const stop = registry.onEvent((event) => { events.push(event.notification.method); });
+    const settled = await settleLocalDirectoryUnpinned({ directoryKey: directoryKey!, threads: preview.candidates });
+    stop();
+    expect(settled.settled).toBe(size);
+    counts.push(events.filter((method) => method === "thread/settled/updated" || method === "navigation/thread/seen"
+      || method === "navigation/directory/seen").length);
+  }
+  // Constant in the number of threads settled.
+  expect(counts).toEqual([2, 2, 2]);
 });

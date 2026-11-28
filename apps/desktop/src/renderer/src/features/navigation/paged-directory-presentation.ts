@@ -2,14 +2,30 @@ import { readNavigationPresentationOrder, readOwnerChildOrder, type NavigationPr
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import type { NavigationQueryPage, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { comparePinnedThreads, isPinnedThread } from "@pwragent/shared/thread-pins";
+import { resolveThreadParentKey } from "@pwragent/shared/subthreads";
+import type { NavigationDirectoryView } from "../../lib/navigation-loaded-rows";
+import type { NavigationWindowQueriesState } from "../../lib/navigation-window-queries";
+import { navigationThreadSelectionKey } from "../../lib/navigation-query-state";
 
 /** A thread with its own settle; a pin wins if both are ever stored. */
 export function isSettledThread(thread: Pick<NavigationThreadSummary, "pinnedRank" | "settledAt">): boolean {
   return thread.settledAt !== undefined && !thread.pinnedRank;
 }
-import type { NavigationDirectoryView } from "../../lib/navigation-loaded-rows";
-import type { NavigationWindowQueriesState } from "../../lib/navigation-window-queries";
-import { navigationThreadSelectionKey } from "../../lib/navigation-query-state";
+
+/**
+ * Whether live summaries file a thread in Settled: its own settle, or a
+ * loaded ancestor's. Pages can lag a Settle or Unsettle; this does not.
+ */
+function inSettledLive(thread: NavigationThreadSummary, threadsByKey: ReadonlyMap<string, NavigationThreadSummary>): boolean {
+  const seen = new Set<NavigationThreadSummary>();
+  for (let current: NavigationThreadSummary | undefined = thread; current && seen.size < 32 && !seen.has(current);) {
+    if (isSettledThread(current)) return true;
+    seen.add(current);
+    const parentKey: string | undefined = resolveThreadParentKey(current, threadsByKey);
+    current = parentKey ? threadsByKey.get(parentKey) : undefined;
+  }
+  return false;
+}
 
 /** A row's children still in its tray: the owner counts those settled apart from it separately. */
 function trayChildCount(row: Pick<NavigationQueryPage["entries"][number]["row"], "ordinaryChildCount" | "settledChildCount">): number {
@@ -166,10 +182,13 @@ export function buildPagedDirectoryPresentation(params: {
   const selectedHere = selected?.selectionDirectory?.key === params.directory.key
     && selectedThread && !isPinnedThread(selectedThread) ? selectedThread : undefined;
   // Keep the open transcript (or its root ancestor) above the collapsed
-  // disclosure without claiming that it has a saved pin.
-  const selectedUnpinnedThreads = directoryThreadsCollapsed && selectedHere && !isSettledThread(selectedHere)
+  // disclosure without claiming that it has a saved pin. Its section follows
+  // live summaries: the selection's read can predate a Settle or Unsettle of
+  // the thread or a thread above it.
+  const selectedInSettled = selectedHere !== undefined && inSettledLive(selectedHere, params.threadsByKey);
+  const selectedUnpinnedThreads = directoryThreadsCollapsed && selectedHere && !selectedInSettled
     ? [selectedHere] : [];
-  const selectedSettledThreads = settledCollapsed && selectedHere && isSettledThread(selectedHere)
+  const selectedSettledThreads = settledCollapsed && selectedHere && selectedInSettled
     ? [selectedHere] : [];
   // Exact ancestry also admits the selected child while its independently
   // paged siblings are loading (or the child lies beyond their loaded range).

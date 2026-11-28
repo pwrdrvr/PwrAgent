@@ -238,3 +238,126 @@ describe("Settled sections in a project", () => {
     ]);
   });
 });
+
+/**
+ * Two projects, with threads whose parent belongs to the other project, and
+ * provider-native sub-agents in trays. A parent in another project leaves a
+ * thread its own root here, so Settle splits each project by that project's
+ * trays alone; a native sub-agent is never drawn or counted.
+ */
+type SpreadNode = NodeSpec & { dir: 0 | 1; native: boolean };
+
+const spreadForests = fc.array(fc.record({
+  parent: fc.nat(), root: fc.boolean(), pinned: fc.boolean(), settled: fc.boolean(),
+  dir: fc.constantFrom(0 as const, 1 as const), native: fc.boolean(),
+}), { minLength: 1, maxLength: 30, size: "max" }).map((nodes) => {
+  const result: SpreadNode[] = [];
+  nodes.forEach((node, index) => {
+    const picked = index === 0 || node.root ? -1 : node.parent % index;
+    // Native sub-agents are leaves: a thread never sits in one's tray.
+    const parent = picked >= 0 && result[picked]!.native ? result[picked]!.parent : picked;
+    // A native sub-agent sits in its parent's project and is never settled itself.
+    const native = parent >= 0 && node.native;
+    result.push({ ...node, root: parent < 0, parent, native,
+      dir: native ? result[parent]!.dir : node.dir, settled: native ? false : node.settled });
+  });
+  return result;
+});
+
+const DIRS = ["/repo", "/other"] as const;
+const dirKey = (dir: 0 | 1) => `directory:${DIRS[dir]}`;
+
+function spreadIndex(nodes: readonly SpreadNode[]): NavigationSnapshot {
+  const threads = nodes.map((node, index): NavigationThreadSummary => ({
+    id: id(index), source: "codex", title: `Thread ${index}`, titleSource: "derived",
+    createdAt: index + 1, updatedAt: index + 1,
+    linkedDirectories: [{ id: DIRS[node.dir], kind: "local", label: DIRS[node.dir], path: DIRS[node.dir] }],
+    inbox: { inInbox: false },
+    ...(node.parent >= 0 ? { parentThreadId: id(node.parent) } : {}),
+    ...(node.root && node.pinned ? { pinnedRank: String(1_000 + index) } : {}),
+    ...(node.settled ? { settledAt: 50 + index } : {}),
+    ...(node.native ? { codexNativeSubAgent: { depth: 1 } as never } : {}),
+  }));
+  return {
+    backend: "all", fetchedAt: 1, unchanged: false, threads, inboxThreadKeys: [],
+    directories: ([0, 1] as const).map((dir) => ({
+      key: dirKey(dir), kind: "directory" as const, label: DIRS[dir], path: DIRS[dir],
+      threadKeys: threads.filter((_, index) => nodes[index]!.dir === dir).map((thread) => `${thread.source}:${thread.id}`),
+      needsAttentionCount: 0,
+    })),
+    launchpadDefaults: { backend: "codex", executionMode: "default" },
+  };
+}
+
+function spreadModel(nodes: readonly SpreadNode[], dir: 0 | 1) {
+  const parentIn = (index: number) => nodes[index]!.parent >= 0 && nodes[nodes[index]!.parent]!.dir === dir ? nodes[index]!.parent : -1;
+  const ownSettled = (index: number) => nodes[index]!.settled && !(nodes[index]!.root && nodes[index]!.pinned);
+  const inSettled = (index: number): boolean => ownSettled(index) || (parentIn(index) >= 0 && inSettled(parentIn(index)));
+  const rootIn = (index: number): number => parentIn(index) >= 0 ? rootIn(parentIn(index)) : index;
+  const pinnedRoot = (index: number) => nodes[index]!.root && nodes[index]!.pinned;
+  const detached = (index: number) => ownSettled(index) && parentIn(index) >= 0 && !inSettled(parentIn(index));
+  const members = nodes.flatMap((node, index) => node.dir === dir ? [index] : []);
+  const ordinary = members.filter((index) => !nodes[index]!.native);
+  return {
+    parentIn, inSettled, rootIn, pinnedRoot, members, ordinary,
+    section: (index: number) => inSettled(index) ? "settled" : pinnedRoot(rootIn(index)) ? "pinned" : "unpinned",
+    displayParent: (index: number) => detached(index) || parentIn(index) < 0 ? undefined : id(parentIn(index)),
+  };
+}
+
+function drawSpread(snapshot: NavigationSnapshot, dir: 0 | 1) {
+  const key = dirKey(dir);
+  const sections = {
+    pinned: { kind: "directory", directoryKey: key, roots: "pinned", settled: "exclude" },
+    unpinned: { kind: "directory", directoryKey: key, roots: "unpinned", settled: "exclude" },
+    settled: { kind: "directory", directoryKey: key, roots: "unpinned", settled: "only" },
+  } as const;
+  const drawn: Array<{ thread: string; section: keyof typeof sections; parent?: string }> = [];
+  const trays = new Map<string, number>();
+  const visit = (section: keyof typeof sections, entry: NavigationQueryEntry, parent?: string) => {
+    drawn.push({ thread: entry.row.id, section, ...(parent ? { parent } : {}) });
+    trays.set(entry.row.id, entry.row.ordinaryChildCount - (entry.row.settledChildCount ?? 0));
+    for (const child of entries(snapshot, { kind: "children", parent: { backend: "codex", threadId: entry.row.id },
+      directoryKey: key, settled: "exclude" })) visit(section, child, entry.row.id);
+  };
+  for (const section of Object.keys(sections) as Array<keyof typeof sections>) {
+    for (const entry of entries(snapshot, sections[section])) if (entry.placement.kind === "root") visit(section, entry);
+  }
+  return { drawn, trays };
+}
+
+describe("Settled sections across projects", () => {
+  it("files each project's threads by that project's trays, and never draws a native sub-agent", () => {
+    fc.assert(fc.property(spreadForests, (nodes) => {
+      const snapshot = spreadIndex(nodes);
+      const rows = projectNavigationQuery({ index: snapshot, request: request({ kind: "directory-index" }) }).directories!;
+      for (const dir of [0, 1] as const) {
+        const m = spreadModel(nodes, dir);
+        const { drawn, trays } = drawSpread(snapshot, dir);
+        expect([...drawn].sort((left, right) => at(left.thread) - at(right.thread))).toEqual(m.ordinary.map((index) => ({
+          thread: id(index), section: m.section(index),
+          ...(m.displayParent(index) ? { parent: m.displayParent(index) } : {}),
+        })));
+        for (const row of drawn) expect({ row: row.thread, tray: trays.get(row.thread) })
+          .toEqual({ row: row.thread, tray: drawn.filter((child) => child.parent === row.thread).length });
+        const directoryRow = rows.find((candidate) => candidate.key === dirKey(dir));
+        if (!m.members.length) continue;
+        const settledRoots = m.ordinary.filter((index) => m.inSettled(index) && !m.displayParent(index));
+        const roots = m.members.filter((index) => m.parentIn(index) < 0);
+        expect({ dir, unpinnedRootCount: directoryRow?.unpinnedRootCount, unpinnedThreadCount: directoryRow?.unpinnedThreadCount,
+          settledRootCount: directoryRow?.settledRootCount, settledThreadCount: directoryRow?.settledThreadCount,
+          settledUnpinnedRootCount: directoryRow?.settledUnpinnedRootCount, settledUnpinnedThreadCount: directoryRow?.settledUnpinnedThreadCount,
+        }).toEqual({ dir,
+          unpinnedRootCount: roots.filter((index) => !m.pinnedRoot(index)).length,
+          unpinnedThreadCount: m.ordinary.filter((index) => !m.pinnedRoot(m.rootIn(index))).length,
+          ...(settledRoots.length ? {
+            settledRootCount: settledRoots.length,
+            settledThreadCount: m.ordinary.filter(m.inSettled).length,
+            settledUnpinnedRootCount: roots.filter((index) => !m.pinnedRoot(index) && nodes[index]!.settled).length,
+            settledUnpinnedThreadCount: m.ordinary.filter((index) => m.inSettled(index) && !m.pinnedRoot(m.rootIn(index))).length,
+          } : { settledRootCount: undefined, settledThreadCount: undefined, settledUnpinnedRootCount: undefined, settledUnpinnedThreadCount: undefined }),
+        });
+      }
+    }), { numRuns: Number(process.env.MBT_RUNS ?? 100) });
+  });
+});

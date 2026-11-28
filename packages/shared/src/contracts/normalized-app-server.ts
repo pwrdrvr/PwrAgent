@@ -3419,6 +3419,12 @@ export type AppServerNotification =
         threadId: string;
         /** Absent once the thread is unsettled. */
         settledAt?: number;
+        /**
+         * One commit that changed several threads the same way, such as
+         * Settle Unpinned… or a turn start un-settling a tray, is announced
+         * once: every changed thread, `threadId` first.
+         */
+        threadIds?: string[];
       };
     }
   | {

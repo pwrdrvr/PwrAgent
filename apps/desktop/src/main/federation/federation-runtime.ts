@@ -429,7 +429,12 @@ import {
 } from "@pwragent/shared/contracts/federation-short-names";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { markLocalThreadSeen } from "../app-server/mark-local-thread-seen";
-import { setLocalThreadSettled, settleLocalDirectoryUnpinned } from "../app-server/thread-settle-service";
+import { SETTLE_DIRECTORY_UNPINNED_MAX_THREADS } from "@pwragent/shared/contracts/thread-settle";
+import {
+  afterLocalThreadParentChanged,
+  setLocalThreadSettled,
+  settleLocalDirectoryUnpinned,
+} from "../app-server/thread-settle-service";
 import { setLocalDirectoryPin, reorderLocalDirectoryPins } from "../app-server/local-directory-pins";
 import { linkedDirectoryForRegistration, registerDirectoryFromDisk } from "../app-server/directory-registration-service";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
@@ -1062,6 +1067,9 @@ export function navigationInvalidationForLocalEvent(event: AgentEvent): AgentEve
         ...(event.notification.method === "navigation/threadGitWorkingState/updated"
           ? { worktreePath: identity(params.worktreePath) } : {}),
         threadId: identity(params.threadId ?? thread?.id ?? action?.threadId),
+        // One Settle commit can change many threads; each moves a page anchor.
+        ...(event.notification.method === "thread/settled/updated" && Array.isArray(params.threadIds)
+          ? { threadIds: params.threadIds.slice(0, SETTLE_DIRECTORY_UNPINNED_MAX_THREADS).map(identity).filter(Boolean) } : {}),
         ...(event.notification.method === "navigation/directoryGitStatus/updated"
           || event.notification.method === "directory/forgeAutomation/updated"
           ? { directoryKey: identity(params.directoryKey) } : {}),
@@ -8590,6 +8598,8 @@ function localBackendOperations(
         parentThreadInstanceId: request.parentThreadInstanceId,
         expectedParent: request.expectedParent,
       });
+      // A working thread moved into a settled tray brings that tray back.
+      await afterLocalThreadParentChanged({ backend, threadId: request.threadId });
       if (overlay.parentThreadId && overlay.parentThreadInstanceId) {
         // A viewer moved this thread under one of its own threads. Without
         // that parent mounted here, this instance cannot place the thread.

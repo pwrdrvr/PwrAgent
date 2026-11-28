@@ -1,7 +1,6 @@
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   SETTLE_DIRECTORY_UNPINNED_MAX_THREADS,
-  threadSettleRefusal,
   type SetThreadSettledRequest,
   type SetThreadSettledResponse,
   type SettleDirectoryUnpinnedRequest,
@@ -40,6 +39,9 @@ export async function setLocalThreadSettled(
     const busy = registry.threadSettleBusy(ref);
     if (busy) return { ...ref, refusal: busy };
     const index = await loadLocalNavigationQueryIndex({ callerReason: "settle-thread", registry });
+    // A running sub-agent or background task is the thread's own work too.
+    const self = index.threads.find((thread) => !thread.federation && thread.source === backend && thread.id === ref.threadId);
+    if (self && trayBusy([self])) return { ...ref, refusal: "running" };
     tray = navigationThreadDescendantsResolver(index)(ref);
     if (trayBusy(tray)) return { ...ref, refusal: "subthread-working" };
   }
@@ -108,17 +110,22 @@ export async function settleLocalDirectoryUnpinned(
     settled: true,
     at: Date.now(),
   });
-  await announceSettleChanges(changed);
+  await announceDirectorySettle(request.directoryKey, changed);
   for (const thread of changed) {
     void registry.releaseSettledThreadSession(thread).catch(() => {});
   }
   return { directoryKey: request.directoryKey, candidates, skippedBusy, settled: changed.length };
 }
 
-/** Any of these threads is working or has a queued send, by its summary or this owner's live records. */
+/**
+ * Any of these threads is working or has a queued send. Turns and queued
+ * sends come from this owner's live records, which a turn's end updates at
+ * once; the summary's status follows the provider's listing and can lag it.
+ * Sub-agents and background tasks come from the summary.
+ */
 function trayBusy(threads: readonly NavigationThreadSummary[]): boolean {
   const registry = getDesktopBackendRegistry();
-  return threads.some((thread) => threadSettleRefusal(thread) !== undefined
+  return threads.some((thread) => thread.hasActiveSubAgent === true || thread.hasBackgroundTasks === true
     || registry.threadSettleBusy({ backend: thread.source, threadId: thread.id }) !== undefined);
 }
 
@@ -141,5 +148,57 @@ async function announceSettleChanges(
       method: "thread/settled/updated",
       params: { threadId, ...(thread.settledAt !== undefined ? { settledAt: thread.settledAt } : {}) },
     } });
+  }
+}
+
+/**
+ * Settle Unpinned… changes up to a thousand threads in one commit, so it is
+ * announced as one: the project's read state, as Mark Read on the project
+ * announces it, and one Settle listing every thread. Per-thread events would
+ * reach every window and peer once per thread.
+ */
+async function announceDirectorySettle(
+  directoryKey: string,
+  changed: ReadonlyArray<ThreadRef & { settledAt?: number; unpinned: boolean }>,
+): Promise<void> {
+  if (!changed.length) return;
+  const registry = getDesktopBackendRegistry();
+  // Settle Unpinned… lists unpinned roots; a pin cleared since is still announced.
+  for (const thread of changed.filter((candidate) => candidate.unpinned)) {
+    await registry.publishLocalEvent({ backend: thread.backend, notification: {
+      method: "thread/pin/removed", params: { threadId: thread.threadId },
+    } });
+  }
+  await registry.publishLocalEvent({ backend: "codex", notification: {
+    method: "navigation/directory/seen", params: { directoryKey, changedCount: changed.length },
+  } });
+  for (const backend of new Set(changed.map((thread) => thread.backend))) {
+    const threads = changed.filter((thread) => thread.backend === backend);
+    await registry.publishLocalEvent({ backend, notification: {
+      method: "thread/settled/updated",
+      params: {
+        threadId: threads[0]!.threadId,
+        ...(threads[0]!.settledAt !== undefined ? { settledAt: threads[0]!.settledAt } : {}),
+        ...(threads.length > 1 ? { threadIds: threads.map((thread) => thread.threadId) } : {}),
+      },
+    } });
+  }
+}
+
+/**
+ * A thread moved between trays. When it or a thread in its tray is working,
+ * each settled thread now above it is un-settled, as a turn start would: a
+ * working thread is never filed away. An idle move leaves Settle as it is.
+ */
+export async function afterLocalThreadParentChanged(ref: ThreadRef): Promise<void> {
+  try {
+    const registry = getDesktopBackendRegistry();
+    if (registry.threadSettleBusy(ref) === undefined) {
+      const index = await loadLocalNavigationQueryIndex({ callerReason: "settle-thread-moved", registry });
+      if (!trayBusy(navigationThreadDescendantsResolver(index)(ref))) return;
+    }
+    await registry.unsettleThreadAndAncestors(ref.backend, ref.threadId);
+  } catch {
+    // The move already landed; Settle catches up at the next turn start.
   }
 }

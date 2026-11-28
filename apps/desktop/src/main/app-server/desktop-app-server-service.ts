@@ -439,7 +439,7 @@ import {
   type SettleDirectoryUnpinnedRequest,
   type SettleDirectoryUnpinnedResponse,
 } from "@pwragent/shared/contracts/thread-settle";
-import { setLocalThreadSettled, settleLocalDirectoryUnpinned } from "./thread-settle-service";
+import { afterLocalThreadParentChanged, setLocalThreadSettled, settleLocalDirectoryUnpinned } from "./thread-settle-service";
 import { markLocalThreadSeen } from "../app-server/mark-local-thread-seen";
 import { createThreadReviewStorage, getAppScheduledThreadActionStore, getAppStateMode } from "../storage/desktop-runtime-storage";
 import {
@@ -8729,6 +8729,9 @@ class DesktopAppServerService {
       parentThreadInstanceId: request.parentThreadInstanceId,
       expectedParent: request.expectedParent,
     });
+
+    // A working thread moved into a settled tray brings that tray back.
+    await afterLocalThreadParentChanged({ backend, threadId: request.threadId });
 
     logDebug("setThreadParent", {
       backend,

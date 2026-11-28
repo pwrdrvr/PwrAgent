@@ -180,7 +180,9 @@ Read this before changing thread lenses, Attention membership/order, unread stat
   - Any turn start un-settles, wherever the turn came from, and also
     un-settles each settled ancestor, so a working thread is never filed away
     in a settled tray. The owner's registry does it as the harness reports
-    the turn, in one commit. Nothing settles a thread on its own.
+    the turn, in one commit. Moving a working thread, or one whose tray
+    works, under a settled thread un-settles the threads above it the same
+    way. Nothing settles a thread on its own.
   - Settle is refused, never forced, while the thread or any thread in its
     tray works (a live turn, which is also where an approval waits, a
     running sub-agent or a background task) or has a queued send. The menu
