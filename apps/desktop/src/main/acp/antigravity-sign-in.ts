@@ -263,6 +263,7 @@ export class AntigravitySignIn {
     const failPipe = () => pipeFailure.reject(new Error("Antigravity session probe pipe failed."));
     const transport = new AcpStdioJsonRpcTransport({
       launchDescriptor: { ...launch, args: [...launch.args, "--log-file", devNull] },
+      isolatedLaunchDirectory: launch.cwd,
       spawn: (command, args, options) => {
         const child = (this.options.spawn ?? spawn)(command, args, {
           ...options,

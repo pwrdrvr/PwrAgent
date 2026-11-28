@@ -54,6 +54,8 @@ export type AcpStdioJsonRpcTransportOptions = {
   launchDescriptor: AcpLaunchDescriptor;
   /** Replace the inherited environment for isolated runtime verification. */
   baseEnv?: NodeJS.ProcessEnv;
+  /** Private directory already created and cleaned up by the sign-in flow. */
+  isolatedLaunchDirectory?: string;
   requestTimeoutMs?: number;
   observer?: JsonRpcObserver;
   spawn?: AcpStdioSpawn;
@@ -327,8 +329,11 @@ class AcpLineStdioTransport implements JsonRpcTransport {
     // Antigravity reads project rules and skills from both the process cwd
     // and the session workspace. A pooled process must start outside every
     // checkout so session/new and session/load determine the project context.
-    this.launchDirectory = mkdtemp(path.join(tmpdir(), "pwragent-agy-acp-"));
-    const cwd = await this.launchDirectory;
+    let cwd = this.options.isolatedLaunchDirectory;
+    if (!cwd) {
+      this.launchDirectory = mkdtemp(path.join(tmpdir(), "pwragent-agy-acp-"));
+      cwd = await this.launchDirectory;
+    }
     this.assertOpen();
     if (process.platform !== "win32") {
       await spawnWithAntigravityRuntimeHold(

@@ -111,7 +111,7 @@ it("keeps the ordinary limits for other backends", async () => {
   const claude: AgentToolCallContext = { ...antigravity, backend: "claude" };
   const lookup = { query: entry.toolName, connectionId: entry.connectionId };
   expect((await service.search(lookup, claude)).tools).toEqual([]);
-  await expect(service.search({ ...lookup, includeLargeSchema: true }, claude)).rejects.toThrow("requires Antigravity");
+  await expect(service.search({ ...lookup, includeLargeSchema: true }, claude)).rejects.toThrow("requires an ACP managed MCP gateway");
   await expect(service.call({
     connectionId: entry.connectionId, toolName: entry.toolName, schemaRevision: entry.schemaRevision,
     arguments: { content: "x".repeat(20_000) },

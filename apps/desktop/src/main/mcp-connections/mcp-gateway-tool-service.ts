@@ -1,3 +1,4 @@
+import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import type { CallToolResult, ElicitRequestParams, Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
 import type { McpConnectionGatewayService } from "./mcp-connection-gateway-service";
@@ -72,7 +73,7 @@ const MAX_SEARCH_RESULT_BYTES = 24_000;
 export const MCP_GATEWAY_SEARCH_QUERY_MAX_LENGTH = 500;
 const MAX_INVOCATION_BYTES = 16_000;
 // Leave ample room for the MCP HTTP and broker RPC envelopes (1 MiB each).
-const MAX_ANTIGRAVITY_PAYLOAD_BYTES = 64_000;
+const MAX_ACP_GATEWAY_PAYLOAD_BYTES = 64_000;
 
 /**
  * The connections that fail during a search take at most this much of the
@@ -96,9 +97,9 @@ const MAX_SEARCH_LIMIT = 5;
 type McpGatewayUnavailable = McpGatewaySearchResult["unavailable"][number];
 
 /** What a search says about a tool whose exact schema the result has no room for. */
-function schemaBudgetNotice(tool: McpGatewaySource, antigravity: boolean, includeLargeSchema: boolean): McpGatewayUnavailable {
+function schemaBudgetNotice(tool: McpGatewaySource, gatewayOnly: boolean, includeLargeSchema: boolean): McpGatewayUnavailable {
   const { connectionId, toolName } = tool;
-  if (antigravity && !includeLargeSchema && toolName.length > 0
+  if (gatewayOnly && !includeLargeSchema && toolName.length > 0
     && toolName.length <= MCP_GATEWAY_SEARCH_QUERY_MAX_LENGTH && toolName === toolName.trim()) {
     return {
       connectionId, toolName,
@@ -109,7 +110,7 @@ function schemaBudgetNotice(tool: McpGatewaySource, antigravity: boolean, includ
   const characters = Array.from(toolName);
   const longName = characters.length > MAX_NOTICE_PREVIEW_CHARS;
   const name = longName ? `${characters.slice(0, MAX_NOTICE_PREVIEW_CHARS - 1).join("")}…` : toolName;
-  if (antigravity) {
+  if (gatewayOnly) {
     const guidance = includeLargeSchema
       ? "The exact schema cannot be delivered through this gateway."
       : "This tool name cannot be used as an exact search query.";
@@ -191,12 +192,12 @@ export class McpGatewayToolService {
   }
 
   async search(args: McpGatewaySearch, context: AgentToolCallContext): Promise<McpGatewaySearchResult> {
-    const antigravity = context.backend === "acp:antigravity";
+    const gatewayOnly = usesManagedAcpConnectionGateway(context.backend);
     const includeLargeSchema = args.includeLargeSchema === true;
-    if (includeLargeSchema && (!antigravity || !args.connectionId)) {
-      throw new Error("includeLargeSchema requires Antigravity and a connectionId. Set query to the exact tool name.");
+    if (includeLargeSchema && (!gatewayOnly || !args.connectionId)) {
+      throw new Error("includeLargeSchema requires an ACP managed MCP gateway and a connectionId. Set query to the exact tool name.");
     }
-    const resultBudget = includeLargeSchema ? MAX_ANTIGRAVITY_PAYLOAD_BYTES : MAX_SEARCH_RESULT_BYTES;
+    const resultBudget = includeLargeSchema ? MAX_ACP_GATEWAY_PAYLOAD_BYTES : MAX_SEARCH_RESULT_BYTES;
     return await this.run(context, MCP_GATEWAY_TOOL_SEARCH_TIMEOUT_MS, async (signal, deadlineAt) => {
       const selected = await this.options.selectedConnections(context);
       if (args.connectionId && !selected.includes(args.connectionId)) throw new Error("This connection is not selected for the calling thread.");
@@ -282,7 +283,7 @@ export class McpGatewayToolService {
       // They are fitted in selection order, not the order the fan-out
       // finished in, so the same failures keep the same errors each search.
       const picked = ranked.slice(0, includeLargeSchema ? 1 : Math.min(args.limit ?? 3, MAX_SEARCH_LIMIT));
-      const notices = picked.map(({ tool }) => schemaBudgetNotice(tool, antigravity, includeLargeSchema));
+      const notices = picked.map(({ tool }) => schemaBudgetNotice(tool, gatewayOnly, includeLargeSchema));
       const selectionOrder = new Map(ids.map((id, index) => [id, index]));
       unavailable.sort((left, right) => selectionOrder.get(left.connectionId)! - selectionOrder.get(right.connectionId)!);
       const errorBudget = Math.min(MAX_CONNECTION_ERROR_BYTES,
@@ -401,14 +402,14 @@ export class McpGatewayToolService {
   }
 
   private canReadContext(context: AgentToolCallContext): boolean {
-    return context.backend === "acp:antigravity" && this.options.contextAllowed?.(context) === true;
+    return usesManagedAcpConnectionGateway(context.backend) && this.options.contextAllowed?.(context) === true;
   }
 
   async call(args: McpGatewayCallArgs, context: AgentToolCallContext): Promise<{ source: McpGatewaySource; result: CallToolResult }> {
-    const antigravity = context.backend === "acp:antigravity";
-    const limit = antigravity ? MAX_ANTIGRAVITY_PAYLOAD_BYTES : MAX_INVOCATION_BYTES;
+    const gatewayOnly = usesManagedAcpConnectionGateway(context.backend);
+    const limit = gatewayOnly ? MAX_ACP_GATEWAY_PAYLOAD_BYTES : MAX_INVOCATION_BYTES;
     if (Buffer.byteLength(JSON.stringify(args)) > limit) {
-      throw new Error(antigravity
+      throw new Error(gatewayOnly
         ? `The MCP invocation exceeds the ${limit}-byte gateway size limit. No tool was invoked.`
         : "The MCP invocation exceeds the approval size limit. Use native MCP invocation for larger arguments.");
     }

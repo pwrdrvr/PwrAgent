@@ -16,7 +16,7 @@ export function readPwrAgentCallTarget(input: unknown): { name: string; args: Re
 
 // Antigravity can cache a large catalog but omit its tools from model turns.
 // Keep Agent memory and the managed MCP gateway directly visible.
-export const ANTIGRAVITY_DIRECT_MCP_TOOLS: ReadonlySet<string> = new Set([
+export const ACP_GATEWAY_DIRECT_MCP_TOOLS: ReadonlySet<string> = new Set([
   "agent_memory",
   "call_mcp_tool",
   GET_CURRENT_TURN_INPUT_SOURCE,
@@ -25,7 +25,7 @@ export const ANTIGRAVITY_DIRECT_MCP_TOOLS: ReadonlySet<string> = new Set([
 
 export const ACP_MCP_TOOL_DISCOVERY_INSTRUCTIONS =
   "For other PwrAgent actions, use tool_search for the exact schema and invoke it with call_pwragent_tool.";
-export const ANTIGRAVITY_MCP_CONNECTION_INSTRUCTIONS =
+export const ACP_MCP_CONNECTION_INSTRUCTIONS =
   "For selected managed MCP connections, use search_mcp_tools to discover tools and routes to resources, skills, and prompts. Invoke upstream tools with call_mcp_tool.";
 
 export const ACP_MCP_TOOL_DISCOVERY: readonly AgentMcpTool[] = [

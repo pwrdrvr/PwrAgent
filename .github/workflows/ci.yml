@@ -364,7 +364,9 @@ jobs:
         run: |
           # The desktop spawn guard uses Node's OS temp root, which can differ from RUNNER_TEMP.
           runtime="$(mktemp -d "$(node -p 'require("node:os").tmpdir()')/pwragent-model-bench.XXXXXX")"
-          npm install --prefix "$runtime" --no-audit --no-fund @openai/codex@0.169.0 @qwen-code/qwen-code@0.26.1
+          npm install --prefix "$runtime" --no-audit --no-fund \
+            @openai/codex@0.169.0 @qwen-code/qwen-code@0.26.1 @google/gemini-cli@0.70.0 \
+            @moonshot-ai/kimi-code@2.1.0 @xai-official/grok@1.0.92
           curl --fail --silent --show-error --retry 2 \
             --output "$runtime/antigravity.tar.gz" \
             "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.16-5250855658717184/linux-x64/cli_linux_x64.tar.gz"
@@ -380,6 +382,8 @@ jobs:
         env:
           PWRAGENT_MODEL_BENCH_CODEX: ${{ steps.model-runtimes.outputs.directory }}/node_modules/.bin/codex
           PWRAGENT_MODEL_BENCH_AGY: ${{ steps.model-runtimes.outputs.directory }}/agy
+          PWRAGENT_MODEL_BENCH_GEMINI: ${{ steps.model-runtimes.outputs.directory }}/node_modules/.bin/gemini
+          PWRAGENT_MODEL_BENCH_KIMI: ${{ steps.model-runtimes.outputs.directory }}/node_modules/.bin/kimi
           PWRAGENT_MODEL_BENCH_RESULT: ${{ runner.temp }}/model-request-result.json
           PWRAGENT_MODEL_BENCH_MCP_RESULT: ${{ runner.temp }}/model-request-mcp-result.json
         shell: bash
@@ -393,8 +397,9 @@ jobs:
             apps/desktop/src/main/__tests__/agent-instruction-delivery.property.test.ts \
             apps/desktop/src/main/__tests__/antigravity-mcp-catalog.property.test.ts \
             scripts/ci/model-request-report.property.test.mjs scripts/ci/model-request-report.test.mjs --maxWorkers=2
-          node scripts/ci/qwen-model-request-benchmark.mjs "${{ steps.model-runtimes.outputs.directory }}/node_modules/.bin/qwen"
-          printf '\n### ACP protocol contracts\n\nGemini CLI, Grok, and Kimi Code use the ACP fixtures in this job. Qwen Code has both a desktop ACP contract and a direct ACP model capture.\n' >> "$GITHUB_STEP_SUMMARY"
+          node scripts/ci/native-acp-model-request-benchmark.mjs "${{ steps.model-runtimes.outputs.directory }}/node_modules/.bin/qwen"
+          node scripts/ci/native-acp-model-request-benchmark.mjs "${{ steps.model-runtimes.outputs.directory }}/node_modules/.bin/grok" grok
+          printf '\n### ACP protocol contracts\n\nThe owner tests cover all supported ACP routes. Qwen Code and Grok use direct ACP for their model captures.\n' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload model request measurements
         if: ${{ !cancelled() && (steps.model-request.outcome == 'success' || steps.model-request.outcome == 'failure') }}
