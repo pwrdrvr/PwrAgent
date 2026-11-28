@@ -10,6 +10,7 @@ import type {
   MessagingPlatformStatusEvent,
 } from "@pwragent/shared/contracts/messaging";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { splitPathSegments } from "../../lib/path-wrapping-segments";
 import { HOVER_TRANSITION_GRACE_MS } from "../../lib/useHoverTransitionGrace";
 import discordBlurpleUrl from "../../assets/discord/symbol-blurple.svg";
 import { MessagingStatusBar } from "./MessagingStatusBar";
@@ -97,6 +98,38 @@ describe("MessagingStatusBar", () => {
     expect(popover).toHaveTextContent("open.larksuite.com");
     expect(popover).toHaveTextContent("Bot: PwrAgent");
     expect(popover).not.toHaveTextContent("Account detail: open.larksuite.com");
+  });
+
+  it("wraps account URLs in the popover at their slashes, not inside a name", async () => {
+    // A browser ends a line after a hyphen and never after a slash, so a
+    // tenant URL used to break inside `acme-ops-` / `tenant`, and the subline
+    // had no overflow-wrap at all. Both lines now render through
+    // PathWrappingText: one inline block per directory.
+    const subline = "https://acme-ops-tenant.feishu.cn/open-apis/bot-v3/hook-relay";
+    const detail = "https://relay-east.example-messaging.net/bot-api/group-hooks";
+    const statuses = [
+      { changedAt: 1000, health: "enabled", platform: "feishu", detail: subline },
+      { changedAt: 1000, health: "errored", platform: "telegram", reason: "Connection refused", detail },
+    ] satisfies MessagingPlatformStatus[];
+    const desktopApi: DesktopApi = {
+      getMessagingPlatformStatuses: vi.fn(async () => statuses),
+      onMessagingPlatformStatusEvent: vi.fn(() => () => {}),
+    };
+
+    render(<MessagingStatusBar desktopApi={desktopApi} />);
+    fireEvent.click(await screen.findByRole("button", { name: /Feishu \/ Lark/ }));
+    const popover = await screen.findByRole("dialog", { name: "Messaging platforms" });
+    await waitFor(() => expect(popover).toHaveTextContent(`Account detail: ${detail}`));
+
+    const segments = (element: Element | null | undefined): string[] =>
+      [...(element?.querySelectorAll(".path-wrapping-text__segment") ?? [])]
+        .map((segment) => segment.textContent ?? "");
+    const sub = [...popover.querySelectorAll(".messaging-status-popover__row-sub")]
+      .find((element) => element.textContent === subline);
+    expect(segments(sub)).toEqual(splitPathSegments(subline));
+    const detailLine = [...popover.querySelectorAll(".messaging-status-popover__details span")]
+      .find((element) => element.textContent === `Account detail: ${detail}`);
+    expect(segments(detailLine)).toEqual(splitPathSegments(detail));
   });
 
   it("renders Discord with the visible Blurple brand icon", async () => {
