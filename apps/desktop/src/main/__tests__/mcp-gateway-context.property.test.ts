@@ -11,6 +11,7 @@ import { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-servi
 import { sandboxerStub } from "./helpers/sandboxer-stub";
 
 const uri = "skill://orchard/triage/SKILL.md";
+const gatewayBackends = ["acp:antigravity", "acp:gemini", "acp:kimi"] as const;
 const exchanges = [
   { method: "resources/list", params: {}, result: { resources: [], nextCursor: "" } },
   { method: "resources/list", params: { cursor: "" }, result: { resources: [], nextCursor: "opaque-page-2" } },
@@ -25,7 +26,10 @@ const exchanges = [
     result: { messages: [{ role: "user", content: { type: "text", text: "Hello, pomelo" } }] } },
 ] as const;
 
-async function fixture(respond: (message: JSONRPCRequest) => Promise<{ result: Record<string, unknown> } | { error: { code: number; message: string } }>) {
+async function fixture(
+  respond: (message: JSONRPCRequest) => Promise<{ result: Record<string, unknown> } | { error: { code: number; message: string } }>,
+  backend: typeof gatewayBackends[number] = "acp:antigravity",
+) {
   const directory = await mkdtemp(join(tmpdir(), "pwa-context-"));
   const registry = new McpConnectionRegistry({ configPath: join(directory, "config.toml") });
   const connection = registry.create({
@@ -58,7 +62,7 @@ async function fixture(respond: (message: JSONRPCRequest) => Promise<{ result: R
     await client.connect(transport);
     return { client, transport };
   } });
-  const scopeKey = JSON.stringify(["gateway", "acp:antigravity", "fixture-thread"]);
+  const scopeKey = JSON.stringify(["gateway", backend, "fixture-thread"]);
   const readContext = (contextRequest: { method: string; params: Record<string, unknown> }, scope = scopeKey) =>
     broker.requestGatewayToolOperation({
       connectionId: connection.id, scopeKey: scope, operation: "gateway/context/read",
@@ -79,7 +83,7 @@ async function fixture(respond: (message: JSONRPCRequest) => Promise<{ result: R
 // MCP method with its exact arguments and returns the server's result as data.
 // Neither a native bridge token, an unselected connection nor a delegated
 // monitor scope can issue this operation, even with a supported method.
-it("relays managed context over the owner broker with selection and scope checks", async () => {
+it.each(gatewayBackends)("relays %s managed context over the owner broker with selection and scope checks", async (backend) => {
   const started = Promise.withResolvers<void>();
   const respond = Promise.withResolvers<void>();
   const upstream: unknown[] = [];
@@ -95,7 +99,7 @@ it("relays managed context over the owner broker with selection and scope checks
     const exchange = exchanges.find((entry) =>
       entry.method === method && (!("cursor" in entry.params) ? params?.cursor === undefined : entry.params.cursor === params?.cursor));
     return { result: exchange?.result ?? {} };
-  });
+  }, backend);
   try {
     for (const { result, ...exchange } of exchanges) {
       expect(await request(exchange)).toEqual(result);
@@ -104,8 +108,8 @@ it("relays managed context over the owner broker with selection and scope checks
     const read = { method: "resources/read", params: { uri } };
     await expect(request(read, "native-thread-id")).rejects.toThrow("not bound to a gateway thread");
     await expect(request(read, JSON.stringify(["gateway", "codex", "fixture-thread"]))).rejects.toThrow("cannot read managed MCP context");
-    await expect(request(read, JSON.stringify(["gateway", "acp:antigravity", "monitor", {
-      selectionOwner: { backend: "acp:antigravity", threadId: "fixture-thread" }, connectionIds: [connection.id], readOnly: true,
+    await expect(request(read, JSON.stringify(["gateway", backend, "monitor", {
+      selectionOwner: { backend, threadId: "fixture-thread" }, connectionIds: [connection.id], readOnly: true,
     }]))).rejects.toThrow("cannot read managed MCP context");
     await expect(request({ method: "tools/call", params: { name: "write" } })).rejects.toThrow("supported MCP context method");
     await expect(request({ method: "resources/read", params: { uri, endpoint: "https://invalid.example" } })).rejects.toThrow("Invalid params");
@@ -130,18 +134,19 @@ it("relays managed context over the owner broker with selection and scope checks
   }
 });
 
-it.each(["error", "over budget"] as const)("keeps negotiated context when tools/list is %s", async (failure) => {
+const fallbackCases = gatewayBackends.flatMap((backend) => ["error", "over budget"].map((failure) => ({ backend, failure })));
+it.each(fallbackCases)("keeps $backend negotiated context when tools/list is $failure", async ({ backend, failure }) => {
   // A failed tool inventory does not revoke capabilities negotiated during initialization.
   const { broker, connection, readContext, close } = await fixture(async ({ method }) => {
     if (method === "tools/list") return failure === "error"
       ? { error: { code: -32603, message: "Fixture tool list failed" } }
       : { result: { tools: [{ name: "huge", description: "x".repeat(2 * 1024 * 1024), inputSchema: { type: "object" } }] } };
     return { result: { prompts: [{ name: "greeting" }] } };
-  });
+  }, backend);
   try {
     const result = await new McpGatewayToolService({
       connections: broker, selectedConnections: async () => [connection.id], contextAllowed: () => true, approve: async () => false,
-    }).search({ query: connection.displayName }, { backend: "acp:antigravity", threadId: "fixture-thread", turnId: "turn", transport: "mcp" });
+    }).search({ query: connection.displayName }, { backend, threadId: "fixture-thread", turnId: "turn", transport: "mcp" });
     expect(result.tools).toEqual([]);
     expect(result.unavailable).toEqual([{ connectionId: connection.id, message: expect.stringMatching(failure === "error" ? /tools\/list/u : /size limit/u) }]);
     expect(result.servers).toMatchObject([{ connectionId: connection.id, contextDiscovery: {
