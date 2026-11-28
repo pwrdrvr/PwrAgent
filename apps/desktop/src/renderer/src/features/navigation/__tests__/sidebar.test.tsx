@@ -5921,7 +5921,7 @@ describe("Sidebar", () => {
       inbox: { inInbox: false },
     })) as [NavigationThreadSummary, NavigationThreadSummary, NavigationThreadSummary, NavigationThreadSummary];
     const threads = [parent, { ...child, parentThreadId: parent.id }, root, { ...busy, threadStatus: "active" as const }];
-    const onSetThreadSettled = vi.fn(async () => undefined);
+    const onSetThreadSettled = vi.fn(async (_thread: NavigationThreadSummary, _settled: boolean) => undefined);
     render(<Sidebar backends={backends} browseMode="recents" directories={directories}
       inboxThreads={threads} threads={threads} loading={false}
       onArchiveThread={async () => undefined} onSetThreadSettled={onSetThreadSettled}
@@ -5940,7 +5940,7 @@ describe("Sidebar", () => {
     expect(shape.filter((part) => part === "|")).toHaveLength(shape.length >> 1);
     expect(within(menu).getByRole("menuitem", { name: "Settle 2 Threads. Skips 1 thread working" })).toBeInTheDocument();
     await act(async () => { fireEvent.click(within(menu).getByRole("menuitem", { name: /^Settle 2 Threads/ })); });
-    expect(onSetThreadSettled.mock.calls.map(([thread, settled]) => [(thread as NavigationThreadSummary).id, settled]))
+    expect(onSetThreadSettled.mock.calls.map(([thread, settled]) => [thread.id, settled]))
       .toEqual([[parent.id, true], [root.id, true]]);
   });
 
