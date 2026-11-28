@@ -3869,7 +3869,7 @@ class DesktopAppServerService {
     return this.prStatusRegistry.get(this.prRepositoryAliases.canonicalizeKey(prKey));
   }
 
-  private async readFactoryCachedPrStatus(prKey: string) {
+  async readFactoryCachedPrStatus(prKey: string) {
     if (this.prStatusRegistryLoaded) return this.getCachedPrStatus(prKey);
     // Read one durable row without hydrating the registry or publishing status.
     const key = this.prRepositoryAliases.canonicalizeKey(prKey);

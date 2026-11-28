@@ -10,31 +10,38 @@ import { factoryAdmissionSubject, type FactoryAdmissionRow } from "@pwragent/own
 import type { FactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import { SqliteFactoryAdmissionStore } from "@pwragent/sqlite-storage/factory-admission-store";
 import { SqliteFactoryBranchReviewStore } from "@pwragent/sqlite-storage/factory-branch-review-store";
+import { SqliteFactoryStandingStore } from "@pwragent/sqlite-storage/factory-standing-store";
+import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
 import { SqliteFactoryLandingStore } from "@pwragent/sqlite-storage/factory-landing-store";
 import { ThreadDependencyStore } from "@pwragent/sqlite-storage/thread-dependency-store";
 import { DEFAULT_PROJECT_FORGE_AUTOMATION } from "@pwragent/shared/project-forge-automation";
 import { SqliteFactoryPublicationStore } from "@pwragent/sqlite-storage/factory-publication-store";
 import { getProjectForgeAutomationIndex } from "../app-server/project-forge-automation-index";
-import { createOwnerFactoryLanding } from "../factory/factory-landing";
+import { createFactoryOperatorCommands } from "../factory/factory-operator-commands";
+import type { createOwnerFactoryStanding } from "../factory/factory-standing";
+import { computePrStatusTransition } from "../pr-status/pr-transitions";
 import { GithubPrFetcher } from "../pr-status/github-pr-fetcher";
 import { createThreadDependencyStorage } from "../storage/desktop-runtime-storage";
 import { runGitCommand } from "../app-server/git-executable";
 import { factoryBranchReviewId } from "../factory/factory-branch-review";
-import { createOwnerFactoryPublication } from "../factory/factory-publication";
+import type { createOwnerFactoryPublication } from "../factory/factory-publication";
 import { createOwnerFactoryScaling } from "../factory/factory-scaling-runtime";
 import { handleOutpostCommand } from "../headless/outpost";
+import type { FactoryDecisionAuthority } from "../openai-decisions/factory-pr-assessment";
+import { createOpenAIDecisionsAgentToolsHandler } from "../openai-decisions/openai-decisions-runtime";
+import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import { ForgeCiClient } from "../pr-status/forge-ci-client";
 import { StateDb } from "../state/state-db";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import {
-  createFactoryAdmissionStorage, createFactoryBranchReviewStorage, createFactoryPublicationStorage, createFactoryLandingStorage,
+  createFactoryAdmissionStorage, createFactoryBranchReviewStorage, createFactoryPublicationStorage, createFactoryLandingStorage, createFactoryStandingStorage,
 } from "../storage/factory-admission-storage";
 import { resetDesktopOverlayStoreForTests, setDesktopOverlayStoreForTests } from "../storage/desktop-overlay-store";
 import { SqliteOverlayStore } from "../storage/overlay-store-sqlite";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 
 vi.mock(import("../storage/factory-admission-storage"), () => ({
-  createFactoryAdmissionStorage: vi.fn(), createFactoryBranchReviewStorage: vi.fn(), createFactoryPublicationStorage: vi.fn(), createFactoryLandingStorage: vi.fn(),
+  createFactoryAdmissionStorage: vi.fn(), createFactoryBranchReviewStorage: vi.fn(), createFactoryPublicationStorage: vi.fn(), createFactoryLandingStorage: vi.fn(), createFactoryStandingStorage: vi.fn(),
 }));
 
 vi.mock(import("../storage/desktop-runtime-storage"), async (original) => ({
@@ -45,6 +52,7 @@ afterEach(() => {
   getProjectForgeAutomationIndex().hydrate({});
   resetDesktopOverlayStoreForTests();
   vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
 });
 
 type Services = Parameters<typeof handleOutpostCommand>[0];
@@ -63,7 +71,7 @@ const policy = {
   acceptOperatorAttestedScaling: true,
 };
 
-async function fixture(workItem?: FactoryWorkItem, selectedBaseRef = baseRef) {
+async function fixture(workItem?: FactoryWorkItem, standing = false, selectedBaseRef = baseRef) {
   const baseRef = selectedBaseRef;
   const root = await mkdtemp(path.join(process.platform === "win32" ? tmpdir() : "/tmp", "fp-"));
   let db: StateDb | undefined;
@@ -86,11 +94,17 @@ async function fixture(workItem?: FactoryWorkItem, selectedBaseRef = baseRef) {
     "commit", "--allow-empty", "-m", title,
   ]);
   await localGit(project, ["init", "--template=", "-b", "main"]);
+  if (standing) {
+    await mkdir(path.join(project, "docs"));
+    await writeFile(path.join(project, "docs/guide.md"), "A small readme.\n");
+    await localGit(project, ["add", "docs/guide.md"]);
+  }
   await commit(project, "base");
   const baseOid = await localGit(project, ["rev-parse", "HEAD"]);
   await localGit(project, ["worktree", "add", "-b", branch, worktree]);
-  await writeFile(path.join(worktree, "candidate"), "fixture\n");
-  await localGit(worktree, ["add", "candidate"]);
+  const modifiedPath = standing ? "docs/guide.md" : "candidate";
+  await writeFile(path.join(worktree, modifiedPath), "fixture\n");
+  await localGit(worktree, ["add", modifiedPath]);
   await commit(worktree, "candidate");
   const headOid = await localGit(worktree, ["rev-parse", "HEAD"]);
   await localGit(project, ["remote", "add", "origin", `https://github.com/${repository}.git`]);
@@ -101,22 +115,23 @@ async function fixture(workItem?: FactoryWorkItem, selectedBaseRef = baseRef) {
   const subject = { approvalId, projectKey, repository, ...(workItem ? { workItem } : { issueId }) };
   const params = { ...subject, ...selection, policy, notReadyLabel: "hold-for-operator" };
   const pr = {
-    id: "PR_fixture", number: 42, state: "OPEN", isDraft: true, headRefName: branch, headRefOid: headOid,
+    id: "PR_fixture", number: 42, state: "OPEN", isDraft: !standing, headRefName: branch, headRefOid: headOid,
+    authorAssociation: "OWNER",
     baseRefName: "main", headRepository: { id: repositoryId }, baseRepository: { id: repositoryId },
-    baseRef: { target: { oid: baseOid } }, labels: { nodes: [{ name: "hold-for-operator" }], pageInfo: { hasNextPage: false } },
+    baseRef: { target: { oid: baseOid } }, labels: { nodes: standing ? [] : [{ name: "hold-for-operator" }], pageInfo: { hasNextPage: false } },
   };
   const remote = {
     head: { target: { oid: headOid } } as { target: { oid: string } } | null,
     base: { target: { oid: baseOid } } as { target: { oid: string } } | null,
     pullRequests: [] as (typeof pr)[],
-    unreadable: false,
+    unreadable: false, isFork: false, mergeQueue: { id: "MQ_scope" } as { id: string } | null,
   };
   const created = (entry: typeof pr) => ({
     node_id: entry.id, number: entry.number, state: "open", draft: entry.isDraft,
     head: { ref: entry.headRefName, sha: entry.headRefOid, repo: { node_id: entry.headRepository.id } },
     base: { ref: entry.baseRefName, sha: entry.baseRef.target.oid, repo: { node_id: entry.baseRepository.id } },
   });
-  let beforeToken = () => {};
+  let beforeToken: () => void | Promise<void> = () => {};
   let policyEnabled = true;
   let onCreate = async (): Promise<Response> => {
     remote.pullRequests = [pr];
@@ -125,14 +140,15 @@ async function fixture(workItem?: FactoryWorkItem, selectedBaseRef = baseRef) {
   const post = vi.fn<typeof fetch>(async (url, options) => {
     expect(url).toBe(`https://api.github.com/repos/${repository}/pulls`);
     expect(options).toMatchObject({ method: "POST", redirect: "manual", body: JSON.stringify({
-      title: creation.title, head: branch, base: "main", body: creation.body, draft: creation.draft,
+      title: standing ? "Update project documentation" : creation.title, head: branch, base: "main",
+      body: standing ? "" : creation.body, draft: !standing,
     }) });
     return onCreate();
   });
   const client = new ForgeCiClient({
     gitlab: { readApi: async () => { throw new Error("Unexpected GitLab request"); } },
     enabled: () => true, takeToken: () => true, fetch: post,
-    githubToken: async () => { beforeToken(); return "synthetic-token"; },
+    githubToken: async () => { await beforeToken(); return "synthetic-token"; },
   });
   const requestGithub = vi.fn<ForgeCiClient["requestGithub"]>(async (repo, request) => {
     expect(repo).toEqual({ host: "github.com", provider: "github", owner: "pwrdrvr", repo: "synthetic" });
@@ -147,7 +163,8 @@ async function fixture(workItem?: FactoryWorkItem, selectedBaseRef = baseRef) {
     const number = body.variables.number;
     const selected = number ? { selected: remote.pullRequests.find((entry) => entry.number === number) ?? null }
       : { matches: { nodes: remote.pullRequests.slice(0, 2), pageInfo: { hasNextPage: remote.pullRequests.length > 2 } } };
-    return { data: { repository: { id: repositoryId, nameWithOwner: repository, head: remote.head, base: remote.base, ...selected } } };
+    return { data: { repository: { id: repositoryId, nameWithOwner: repository, head: remote.head, base: remote.base,
+      isFork: remote.isFork, viewerPermission: "WRITE", mergeQueue: remote.mergeQueue, ...selected } } };
   });
   const requiredChecks = ["integration / test"];
   const integration = {
@@ -169,15 +186,17 @@ async function fixture(workItem?: FactoryWorkItem, selectedBaseRef = baseRef) {
   const forge = {
     permission: "WRITE", repoId: repositoryId, unreadable: false, loseEnqueueReply: false, enabled: true,
     beforeStack: undefined as undefined | (() => Promise<void>),
+    beforeLanding: undefined as undefined | (() => Promise<void>),
     extraHistory: [] as unknown[],
   };
   const requestLanding = vi.fn<ForgeCiClient["requestGithub"]>(async (repo, request) => {
     expect(repo).toEqual({ host: "github.com", provider: "github", owner: "pwrdrvr", repo: "synthetic" });
     expect(request.body).toMatchObject({ query: expect.stringMatching(/^query FactoryLanding/),
       variables: { owner: "pwrdrvr", name: "synthetic", number: 42, id: pr.id } });
+    await forge.beforeLanding?.();
     if (forge.unreadable) throw new Error("Lost provider read");
     return { data: { viewer: { id: "U_operator", login: "operator" }, repository: {
-      id: forge.repoId, nameWithOwner: repository, viewerPermission: forge.permission,
+      id: forge.repoId, nameWithOwner: repository, viewerPermission: forge.permission, isFork: remote.isFork,
       pullRequest: { ...live, isInMergeQueue: Boolean(live.mergeQueueEntry) },
     } } };
   });
@@ -221,7 +240,26 @@ async function fixture(workItem?: FactoryWorkItem, selectedBaseRef = baseRef) {
       return () => { if (!policyEnabled) throw new Error("Pull requests are off for this project"); };
     },
   };
+  let modeled = {
+    name: "factory_pr_review_v1", version: 1, provider: "jev", model: "fixture",
+    answers: [
+      { name: "impact", type: "choice", choice: "limited", confidence: 0.99 },
+      { name: "regression_risk", type: "choice", choice: "low", confidence: 0.98 },
+      { name: "evidence_coverage", type: "score", score: 2.9, confidence: 0.99 },
+    ],
+  };
+  let assessViaHandler: Parameters<typeof createOwnerFactoryStanding>[0]["assess"] | undefined;
+  const assess = vi.fn(async (threadId: string, authority: FactoryDecisionAuthority, input: unknown) => {
+    if (assessViaHandler) return await assessViaHandler(threadId, authority, input);
+    (await authority.prepareDispatch())();
+    return modeled;
+  });
+  let queueLevel: "allow" | "ask" = "allow";
+  let now = Date.now();
+  let attached: ReturnType<typeof vi.fn> | undefined;
   let services: Services;
+  let observeStandingPr: ReturnType<typeof createFactoryOperatorCommands>["observeStandingPr"];
+  let cachePr: (pr: PrSummary) => Promise<void>;
   let publication: SqliteFactoryPublicationStore;
   let review: SqliteFactoryBranchReviewStore;
   function open() {
@@ -232,18 +270,37 @@ async function fixture(workItem?: FactoryWorkItem, selectedBaseRef = baseRef) {
     review = new SqliteFactoryBranchReviewStore(db);
     const overlay = new SqliteOverlayStore(db);
     vi.mocked(createFactoryLandingStorage).mockReturnValue(new SqliteFactoryLandingStore(db));
+    vi.mocked(createFactoryStandingStorage).mockReturnValue(new SqliteFactoryStandingStore(db));
     const dependencies = new ThreadDependencyStore(db.raw);
     vi.mocked(createThreadDependencyStorage).mockReturnValue(dependencies);
     vi.mocked(createFactoryAdmissionStorage).mockReturnValue(admission);
     vi.mocked(createFactoryBranchReviewStorage).mockReturnValue(review);
     vi.mocked(createFactoryPublicationStorage).mockReturnValue(publication);
     setDesktopOverlayStoreForTests(overlay);
-    services = { factoryScaling: createOwnerFactoryScaling(options),
-      factoryPublication: createOwnerFactoryPublication(options),
-      factoryLanding: createOwnerFactoryLanding({
-        ...options, github: requestLanding, githubEnabled: () => forge.enabled, fetcher,
-      }),
-    } as Services;
+    const track = vi.fn<Parameters<typeof createOwnerFactoryStanding>[0]["track"]>(async (threadId, url, fence) => {
+      await fence.prepareDispatch();
+      fence.assertCurrent();
+      await overlay.addThreadPullRequestReference({
+        backend: "codex", threadId,
+        pr: { provider: "github", org: "pwrdrvr", repo: "synthetic", number: pr.number, url,
+          state: "pending", reviewState: "ready_for_review" },
+      });
+      return true;
+    });
+    attached = track;
+    const commands = createFactoryOperatorCommands({
+      publication: options,
+      landing: { ...options, github: requestLanding, githubEnabled: () => forge.enabled, fetcher },
+      standing: { ...options, now: () => now, track, assess,
+        prepareQueuePolicy: async () => () => { if (queueLevel !== "allow") throw new Error("Ask requires an operator."); },
+      },
+      readPrStatus: async (key) => (await overlay.readPrStatusCache(key))[key]?.pr,
+    });
+    observeStandingPr = commands.observeStandingPr;
+    cachePr = (pr) => overlay.writePrStatusCacheEntries([{
+      provider: "github.com", prKey: buildPullRequestStatusKey(pr), fetchedAt: now, pr,
+    }]);
+    services = { factoryScaling: createOwnerFactoryScaling(options), ...commands } as unknown as Services;
     return { admission, overlay, dependencies };
   }
   const { admission, overlay, dependencies } = open();
@@ -300,7 +357,7 @@ async function fixture(workItem?: FactoryWorkItem, selectedBaseRef = baseRef) {
     return JSON.parse(stdout) as T;
   }
   return {
-    approvalId, params, pr, remote, requestGithub, project, projectKey, worktree, localGit, post, commit, created,
+    approvalId, params, pr, remote, requestGithub, project, projectKey, worktree, localGit, post, commit, created, dbPath,
     setBeforeToken(value: typeof beforeToken) { beforeToken = value; },
     setPolicy(value: boolean) { policyEnabled = value; },
     setCreate(value: typeof onCreate) { onCreate = value; },
@@ -308,7 +365,20 @@ async function fixture(workItem?: FactoryWorkItem, selectedBaseRef = baseRef) {
     landing: <T = { status: string; planId: string; resetId: string }>(action: string, extra = {}) =>
       command<T>("factory-landing", { action, approvalId, ...extra }),
     directLanding: (action: string, extra = {}) => handleOutpostCommand(services, "factory-landing", { action, approvalId, ...extra }),
-    requiredChecks,
+    requiredChecks, assess, attached: () => attached,
+    setDecisionHandler(value: typeof assessViaHandler) { assessViaHandler = value; },
+    setModel(value: typeof modeled) { modeled = value; },
+    setQueueLevel(value: typeof queueLevel) { queueLevel = value; },
+    setNow(value: number) { now = value; },
+    ownerNow: () => now,
+    command,
+    event: async (state: "pending" | "passing", head = headOid) => {
+      const summary: PrSummary = { provider: "github", org: "pwrdrvr", repo: "synthetic", number: pr.number,
+        url: `https://github.com/${repository}/pull/${pr.number}`, state, headSha: head };
+      const event = computePrStatusTransition({ ...summary, state: state === "passing" ? "pending" : "unknown" }, summary);
+      observeStandingPr(event!);
+    },
+    cachePr: (pr: PrSummary) => cachePr(pr),
     setLease(value: boolean) { held = value; },
     restart: open,
     row: () => publication.read(approvalId),
@@ -777,7 +847,7 @@ it("keeps an operator pause across republication and accepts replacement after e
 
 it("opens the reviewed upstream target of a custom fetch mapping and fences same-OID remapping", async () => {
   const target = "refs/remotes/origin/review-target";
-  const h = await fixture(undefined, target);
+  const h = await fixture(undefined, false, target);
   await h.localGit(h.project, ["config", "--replace-all", "remote.origin.fetch", "+refs/heads/main:" + target]);
   await h.clearReview();
   await h.scaling(0);
@@ -804,4 +874,357 @@ it("rechecks the clean worktree when GitHub's arm observation returns", async ()
   });
   expect(await h.arm(prepared.planId, false, { creation })).toMatchObject({ status: "stale" });
   expect(h.post).not.toHaveBeenCalled();
+});
+
+async function standingFixture() {
+  const h = await fixture({ provider: "github", kind: "issue", repositoryId, number: 42 }, true);
+  const scope = {
+    projectKey: h.projectKey, repository, repositoryId, target: "main", changeClass: "documentation",
+    paths: ["docs/guide.md"],
+    effects: { publication: "open_or_reuse", enqueueProtected: true, trackPullRequest: true },
+    evidencePolicy: "independent_review_and_operator_attested_scaling_v2",
+    assessment: { provider: "jev", model: "fixture", preset: "factory_pr_review_v1" },
+    requiredChecks: h.requiredChecks, jobCap: 1, expiresAt: h.ownerNow() + 60_000,
+  };
+  const { approvalId, headOid, baseOid } = h.params;
+  const candidate = { approvalId, projectKey: h.projectKey, repository, branch, baseRef, headOid, baseOid };
+  const run = (action: string, params: Record<string, unknown>, cliCall = false) =>
+    h.command<{ status: string; confirm: string }>("factory-standing", { action, ...params }, false, cliCall);
+  await h.clearReview();
+  expect(await h.scaling(0)).toMatchObject({ status: "current" });
+  return { ...h, scope, candidate, run, armStanding: async (chosenScope = scope) => {
+    const preview = await run("preview", { scope: chosenScope }, true);
+    expect(preview).toMatchObject({ status: "preview", scope: chosenScope });
+    expect(await run("arm", { scope: { ...chosenScope, target: "other" }, confirm: preview.confirm })).toMatchObject({ status: "needs_you" });
+    expect(await run("arm", { scope: chosenScope, confirm: preview.confirm })).toMatchObject({ status: "armed" });
+  } };
+}
+
+it("uses one standing job and the existing publication and queue CAS across pending CI, event delivery and restart", async () => {
+  const h = await standingFixture();
+  const { approvalId, projectKey, headOid } = h.candidate;
+  const { writes } = await measureSqliteWrites(async () => {
+    expect(await h.run("shadow", { candidate: h.candidate })).toMatchObject({ status: "shadow", decision: "needs_you" });
+    await h.armStanding();
+    expect(await h.run("shadow", { candidate: h.candidate })).toMatchObject({ status: "shadow", decision: "assessment_required" });
+    expect(h.assess).not.toHaveBeenCalled();
+    expect(h.post).not.toHaveBeenCalled();
+
+    h.remote.mergeQueue = null;
+    expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "needs_you", reason: expect.stringContaining("protected queue") });
+    h.remote.mergeQueue = { id: "MQ_scope" };
+    h.setQueueLevel("ask");
+    expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "needs_you", reason: expect.stringContaining("Ask") });
+    h.setQueueLevel("allow");
+    expect(await h.run("status", { projectKey })).toMatchObject({ used: 0 });
+    expect(h.assess).not.toHaveBeenCalled();
+    expect(await h.run("advance", { candidate: h.candidate }, true)).toMatchObject({
+      status: "waiting_for_integration", pullRequest: { id: h.pr.id },
+    });
+    expect(h.assess).toHaveBeenCalledExactlyOnceWith("implementation", expect.objectContaining({ provider: "jev", model: "fixture" }), expect.objectContaining({
+      headSha: headOid, baseSha: h.candidate.baseOid, change: expect.stringContaining("docs/guide.md"),
+      evidence: expect.arrayContaining([expect.objectContaining({ kind: "review" }), expect.objectContaining({ kind: "scaling" })]),
+    }));
+    expect(h.post).toHaveBeenCalledTimes(1);
+    expect(h.attached()).toHaveBeenCalledTimes(1);
+
+    const check = h.integration.statusCheckRollup.contexts.nodes[0]!;
+    check.status = "IN_PROGRESS";
+    await expect(h.event("pending")).resolves.toBeUndefined();
+    await expect(h.event("passing", "d".repeat(40))).resolves.toBeUndefined();
+    expect(h.providerWrites).not.toHaveBeenCalled();
+    expect(h.requestLanding).not.toHaveBeenCalled();
+
+    check.status = "COMPLETED";
+    h.restart();
+    const wake = await measureSqliteWrites(async () => {
+      await h.event("passing");
+      expect(await h.run("job", { approvalId }, true)).toMatchObject({ status: "waiting_for_integration", wake: "head_passing" });
+      for (const count of [16, 32, 64]) {
+        await Promise.all(Array.from({ length: count }, () => h.event("passing")));
+      }
+    });
+    expect(wake.writes.commits).toBe(0);
+    expect(h.requestLanding).not.toHaveBeenCalled();
+    expect(h.providerWrites).not.toHaveBeenCalled();
+    expect(await h.run("resume", { approvalId }, true)).toMatchObject({ status: "queued" });
+    expect(h.providerWrites).toHaveBeenCalledExactlyOnceWith(headOid);
+    expect(h.requestLanding).toHaveBeenCalledTimes(2);
+    expect(h.runGhCommand).toHaveBeenCalledTimes(3);
+    for (const count of [16, 32, 64]) {
+      await Promise.all(Array.from({ length: count }, () => h.event("passing")));
+      expect(h.requestLanding).toHaveBeenCalledTimes(2);
+      expect(h.runGhCommand).toHaveBeenCalledTimes(3);
+    }
+    h.restart();
+    await expect(h.event("passing")).resolves.toBeUndefined();
+    expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "queued" });
+    expect(await h.run("resume", { approvalId })).toMatchObject({ status: "queued" });
+    expect(await h.run("status", { projectKey })).toMatchObject({ used: 1, jobCap: 1 });
+    expect(await h.run("job", { approvalId })).toMatchObject({
+      status: "queued", job: { prKey: buildPullRequestStatusKey({ provider: "github.com", org: "pwrdrvr", repo: "synthetic", number: 42 }) },
+    });
+    expect(h.post).toHaveBeenCalledTimes(1);
+    expect(h.assess).toHaveBeenCalledTimes(1);
+    expect(h.providerWrites).toHaveBeenCalledTimes(1);
+  });
+  expectSqliteWriteBudget({ scenario: "factory-standing-create-and-queue",
+    note: "One grant, model claim and receipt, publication claim and binding, poll attachment and key, explicit resume claim and result, and queue intent and acknowledgement. Background events, shadow, refusals and replays write nothing.", writes });
+});
+
+it("recovers the standing wake from the existing PR cache without a replayed transition", async () => {
+  const h = await standingFixture();
+  await h.armStanding();
+  expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "waiting_for_integration" });
+  await h.cachePr({
+    provider: "github.com", org: "pwrdrvr", repo: "synthetic", number: 42,
+    url: `https://github.com/${repository}/pull/42`, state: "passing", headSha: h.candidate.headOid,
+  });
+  h.restart();
+  const wake = await measureSqliteWrites(() => h.run("job", { approvalId: h.approvalId }));
+  expect(wake.result).toMatchObject({ status: "waiting_for_integration", wake: "head_passing" });
+  expect(wake.writes.commits).toBe(0);
+  expect(h.requestLanding).not.toHaveBeenCalled();
+  expect(h.providerWrites).not.toHaveBeenCalled();
+});
+
+it("uses a bounded resume after a head-only wake and fences a revocation during the existing stack preflight", async () => {
+  const h = await standingFixture();
+  const { approvalId, projectKey } = h.candidate;
+  await h.armStanding();
+  h.remote.pullRequests = [h.pr];
+  const { writes } = await measureSqliteWrites(async () => {
+    expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "waiting_for_integration" });
+    expect(h.post).not.toHaveBeenCalled();
+    h.live.potentialMergeCommit = null;
+    await h.event("passing");
+    expect(await h.run("resume", { approvalId })).toMatchObject({ status: "waiting_for_integration" });
+    expect(h.providerWrites).not.toHaveBeenCalled();
+    h.live.potentialMergeCommit = h.integration;
+    h.forge.beforeStack = async () => { await h.run("revoke", { projectKey }); };
+    expect(await h.run("resume", { approvalId })).toMatchObject({ status: "needs_you", reason: expect.stringContaining("revoked") });
+    h.restart();
+    expect(await h.run("resume", { approvalId })).toMatchObject({ status: "needs_you" });
+    expect(h.providerWrites).not.toHaveBeenCalled();
+    expect(h.assess).toHaveBeenCalledTimes(1);
+  });
+  expectSqliteWriteBudget({ scenario: "factory-standing-reuse-and-revoke",
+    note: "One model claim and receipt, PR reuse and tracking, two bounded wake decisions, and one revocation. The queue intent is fenced.", writes });
+});
+
+it("charges one rejected model assessment, retains its reason, and fences expired grants", async () => {
+  const h = await standingFixture();
+  const { projectKey, approvalId } = h.candidate;
+  await h.armStanding();
+  h.setModel({ name: "factory_pr_review_v1", version: 1, provider: "jev", model: "unexpected-model", answers: [] });
+  const { writes } = await measureSqliteWrites(async () => {
+    await expect(h.run("advance", { candidate: { ...h.candidate, risk: "routine" } })).rejects.toThrow();
+    expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({
+      status: "needs_you", reason: expect.stringContaining("complete, confident assessment"),
+    });
+    expect(h.post).not.toHaveBeenCalled();
+    h.restart();
+    h.requestGithub.mockClear();
+    expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "needs_you" });
+    expect(h.requestGithub).not.toHaveBeenCalled();
+    expect(h.assess).toHaveBeenCalledTimes(1);
+    expect(await h.run("job", { approvalId })).toMatchObject({
+      status: "needs_you", reason: expect.stringContaining("complete, confident assessment"),
+    });
+    h.setNow(h.scope.expiresAt);
+    expect(await h.run("status", { projectKey })).toMatchObject({ status: "expired", used: 1 });
+    expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({
+      status: "needs_you", reason: expect.stringContaining("expired"),
+    });
+  });
+  expectSqliteWriteBudget({ scenario: "factory-standing-rejected-assessment",
+    note: "One durable model reservation and rejection, with zero writes or provider reads on replay.", writes });
+});
+
+const aliasedTarget = "+refs/heads/release:refs/remotes/origin/main";
+
+it("does not preview a grant for origin/main when real Git maps it from release at the same commit", async () => {
+  const h = await standingFixture();
+  await h.localGit(h.project, ["config", "--local", "--replace-all", "remote.origin.fetch", aliasedTarget]);
+  expect(await h.localGit(h.project, ["rev-parse", baseRef])).toBe(h.candidate.baseOid);
+  expect(await h.run("preview", { scope: h.scope })).toMatchObject({ status: "needs_you", reason: expect.stringContaining("target") });
+  expect(h.requestGithub).not.toHaveBeenCalled();
+});
+
+function realAssessment(fetched: typeof fetch, jevModel: () => string, readKey?: () => Promise<string>) {
+  vi.stubGlobal("fetch", fetched);
+  return createOpenAIDecisionsAgentToolsHandler({
+    settings: {
+      resolveOpenAIDecisionsApiKey: readKey ?? (async () => "fake-openai"),
+      resolveDecisionApiKey: readKey ?? (async () => "fake-jev"),
+      resolveOpenAIDecisionsSettings: () => ({ enabled: true }),
+      resolveDecisionModelSettings: () => ({ jev: { model: jevModel() } }),
+      hasOpenAIDecisionsApiKey: async () => true,
+      hasDecisionApiKey: async () => true,
+    },
+    recordUsageLines: async () => {},
+  });
+}
+
+function bindRealAssessment(h: Awaited<ReturnType<typeof standingFixture>>, fetcher: typeof fetch,
+  jevModel: () => string = () => "jev-1.14", readKey?: () => Promise<string>) {
+  const handler = realAssessment(fetcher, jevModel, readKey);
+  h.setDecisionHandler((threadId, authority, input) =>
+    handler.invokeFactoryAssessment({ backend: "codex", threadId }, authority, input));
+}
+
+it.each(["openai", "jev"] as const)("does not send project data to the %s wire model when it differs from the enrolled model", async (provider) => {
+  const h = await standingFixture();
+  const scope = { ...h.scope, assessment: { ...h.scope.assessment, provider, model: "enrolled-other-model" } };
+  const fetched = vi.fn<typeof fetch>(async () => Response.json({ model: OPENAI_DECISIONS_MODEL, answers: [] }));
+  bindRealAssessment(h, fetched);
+  await h.armStanding(scope);
+  expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({
+    status: "needs_you", reason: expect.stringContaining("wire provider or model"),
+  });
+  expect(fetched).not.toHaveBeenCalled();
+  expect(h.post).not.toHaveBeenCalled();
+  expect(await h.run("status", { projectKey: h.projectKey })).toMatchObject({ used: 0 });
+});
+
+function remapStandingTarget(h: Awaited<ReturnType<typeof standingFixture>>) {
+  return h.localGit(h.project, ["config", "--local", "--replace-all", "remote.origin.fetch", aliasedTarget]);
+}
+
+it("rejects the same-OID target remap in armed candidate shadow and advance", async () => {
+  const h = await standingFixture();
+  await h.armStanding();
+  await remapStandingTarget(h);
+  expect(await h.run("shadow", { candidate: h.candidate })).toMatchObject({ status: "shadow", decision: "needs_you" });
+  expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "needs_you", reason: expect.stringContaining("target") });
+  expect(h.assess).not.toHaveBeenCalled();
+  expect(h.requestGithub).not.toHaveBeenCalled();
+});
+
+it("rechecks the target after GitHub credential resolution, before claiming creation", async () => {
+  const h = await standingFixture();
+  await h.armStanding();
+  h.setBeforeToken(async () => { await remapStandingTarget(h); });
+  expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({
+    status: "needs_you", reason: expect.stringContaining("verified target"),
+  });
+  expect(h.post).not.toHaveBeenCalled();
+  expect(h.row()).toBeUndefined();
+});
+
+it("fences resume before claiming a wake and rechecks the target after the final forge observation", async () => {
+  const h = await standingFixture();
+  await h.armStanding();
+  expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "waiting_for_integration" });
+  await remapStandingTarget(h);
+  expect(await h.run("resume", { approvalId: h.approvalId })).toMatchObject({ status: "needs_you", reason: expect.stringContaining("target") });
+  expect(h.requestLanding).not.toHaveBeenCalled();
+  await h.localGit(h.project, ["config", "--local", "--replace-all", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]);
+  h.forge.beforeLanding = async () => {
+    if (h.requestLanding.mock.calls.length === 2) await remapStandingTarget(h);
+  };
+  expect(await h.run("resume", { approvalId: h.approvalId })).toMatchObject({ status: "needs_you", reason: expect.stringContaining("verified target") });
+  expect(h.providerWrites).not.toHaveBeenCalled();
+  expect(await h.landing("reconcile")).toMatchObject({ status: "not_attempted" });
+});
+
+it.each(["revoked", "remapped", "model changed"] as const)("stops a Jev request before the wire when authority is %s during key resolution", async (change) => {
+  const h = await standingFixture();
+  const scope = { ...h.scope, assessment: { ...h.scope.assessment, model: "jev-1.14" } };
+  await h.armStanding(scope);
+  let model = scope.assessment.model;
+  const fetched = vi.fn<typeof fetch>(async () => Response.json({}));
+  bindRealAssessment(h, fetched, () => model, async () => {
+    if (change === "revoked") await h.run("revoke", { projectKey: h.projectKey });
+    else if (change === "remapped") await remapStandingTarget(h);
+    else model = "jev-1.13";
+    return "fake-key";
+  });
+  expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({
+    status: "needs_you", reason: expect.stringContaining(change === "remapped" ? "verified target" : change),
+  });
+  expect(fetched).not.toHaveBeenCalled();
+  expect(h.post).not.toHaveBeenCalled();
+  expect(await h.run("status", { projectKey: h.projectKey })).toMatchObject({ used: 0 });
+});
+
+const acceptedDecisionAnswers = [
+  { type: "choice", name: "impact", choice: "limited", confidence: 1 },
+  { type: "score", name: "evidence_coverage", score: 3, confidence: 1 },
+  { type: "choice", name: "regression_risk", choice: "low", confidence: 1 },
+];
+
+it.each(["openai", "jev"] as const)("uses the real %s decision handler and reconciles unknown forge replies without another wire call", async (provider) => {
+  const h = await standingFixture();
+  const model = provider === "jev" ? "jev-1.14" : OPENAI_DECISIONS_MODEL;
+  const scope = { ...h.scope, assessment: { ...h.scope.assessment, provider, model } };
+  const fetched = vi.fn<typeof fetch>(async (url, init) => {
+    expect(String(url)).toBe(provider === "jev" ? "https://api.typesafe.ai/v1/systemone" : "https://api.openai.com/v1/decisions");
+    expect(JSON.parse(String(init?.body))).toMatchObject({ model });
+    expect(String(init?.body)).toContain(h.candidate.baseOid);
+    return Response.json({ model, answers: provider === "openai" ? acceptedDecisionAnswers : {
+      impact: { choice: "limited", probabilities: { limited: 1 } },
+      evidence_coverage: { probabilities: { comprehensive: 1 } },
+      regression_risk: { choice: "low", probabilities: { low: 1 } },
+    } });
+  });
+  bindRealAssessment(h, fetched);
+  await h.armStanding(scope);
+  h.setCreate(async () => {
+    h.remote.pullRequests = [h.pr];
+    throw new Error("Lost fake creation reply");
+  });
+  expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "needs_you", reason: expect.stringContaining("may have opened") });
+  h.restart();
+  expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "waiting_for_integration" });
+  h.forge.loseEnqueueReply = true;
+  expect(await h.run("resume", { approvalId: h.approvalId })).toMatchObject({ status: "needs_you", reason: expect.stringContaining("may have reached") });
+  h.restart();
+  expect(await h.event("passing")).toBeUndefined();
+  expect(await h.landing("reconcile")).toMatchObject({ status: "queued" });
+  expect(await h.run("resume", { approvalId: h.approvalId })).toMatchObject({ status: "needs_you" });
+  expect(fetched).toHaveBeenCalledTimes(1);
+  expect(h.post).toHaveBeenCalledTimes(1);
+  expect(h.providerWrites).toHaveBeenCalledTimes(1);
+});
+
+it("holds a tracked PR on restart when the persisted assessment predates model dispatch verification", async () => {
+  const h = await standingFixture();
+  await h.armStanding();
+  expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "waiting_for_integration" });
+  const prior = StateDb.open(h.dbPath);
+  try {
+    expect(prior.raw.prepare(`
+      UPDATE factory_standing_jobs SET assessment_json = json_remove(assessment_json, '$.wireAuthority')
+      WHERE approval_id = ?
+    `).run(h.approvalId).changes).toBe(1);
+  } finally {
+    prior.close();
+  }
+  h.restart();
+  const manual = { status: "needs_you", reason: expect.stringContaining("predates wire model verification") };
+  await h.event("passing");
+  expect(await h.run("job", { approvalId: h.approvalId })).toMatchObject(manual);
+  expect(await h.run("resume", { approvalId: h.approvalId })).toMatchObject(manual);
+  expect(h.assess).toHaveBeenCalledTimes(1);
+  expect(h.post).toHaveBeenCalledTimes(1);
+  expect(h.providerWrites).not.toHaveBeenCalled();
+});
+
+it.each(["unknown reply", "overloaded"] as const)("never repeats an OpenAI wire request after %s", async (result) => {
+  const h = await standingFixture();
+  const scope = { ...h.scope, assessment: { ...h.scope.assessment, provider: "openai", model: OPENAI_DECISIONS_MODEL } };
+  await h.armStanding(scope);
+  const fetched = vi.fn<typeof fetch>(async () => {
+    if (result === "unknown reply") throw new Error("Lost fake decision reply");
+    return Response.json({ error: { code: "server_is_overloaded" } }, { status: 503, headers: { "retry-after": "0" } });
+  });
+  bindRealAssessment(h, fetched);
+  const advance = () => h.run("advance", { candidate: h.candidate });
+  await Promise.all([advance(), advance()]);
+  h.restart();
+  expect(await advance()).toMatchObject({ status: "needs_you" });
+  expect(fetched).toHaveBeenCalledTimes(1);
+  expect(h.post).not.toHaveBeenCalled();
+  expect(await h.run("status", { projectKey: h.projectKey })).toMatchObject({ used: 1 });
 });

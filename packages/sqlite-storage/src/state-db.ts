@@ -3196,6 +3196,27 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
         pr_id TEXT UNIQUE,
         CHECK ((pr_number IS NULL) = (pr_id IS NULL))
       );
+      CREATE TABLE IF NOT EXISTS factory_standing_grants (
+        id TEXT PRIMARY KEY,
+        project_key TEXT NOT NULL UNIQUE,
+        scope_json TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        job_cap INTEGER NOT NULL CHECK (job_cap BETWEEN 1 AND 3),
+        state TEXT NOT NULL CHECK (state IN ('active', 'paused', 'revoked'))
+      );
+      CREATE TABLE IF NOT EXISTS factory_standing_jobs (
+        approval_id TEXT PRIMARY KEY,
+        grant_id TEXT NOT NULL REFERENCES factory_standing_grants(id),
+        plan_id TEXT NOT NULL,
+        evidence_id TEXT NOT NULL,
+        input_digest TEXT NOT NULL,
+        head_oid TEXT NOT NULL,
+        assessment_json TEXT,
+        pr_key TEXT UNIQUE,
+        wake_used INTEGER NOT NULL DEFAULT 0,
+        wake_result TEXT
+      );
+      CREATE INDEX IF NOT EXISTS factory_standing_jobs_grant ON factory_standing_jobs(grant_id);
       CREATE TABLE IF NOT EXISTS factory_landings (
         approval_id TEXT PRIMARY KEY NOT NULL,
         revision INTEGER NOT NULL,

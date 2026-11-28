@@ -64,7 +64,7 @@ type GithubMergeOptions = {
   deadlineAt?: number;
   /** An explicit operator confirmation backed by a revision-bound Factory plan. */
   confirmedQueue?: {
-    refresh: (signal?: AbortSignal) => Promise<{ gate: GithubMergeQueueGate; beforeEnqueue: () => void }>;
+    refresh: (signal?: AbortSignal) => Promise<{ gate: GithubMergeQueueGate; prepareEnqueue?: () => Promise<void>; beforeEnqueue: () => void }>;
   };
   /**
    * The open lower layers of the PR's GitHub stack that the operator saw and
@@ -414,13 +414,14 @@ export class GithubPrFetcher {
       if (checked?.nativeStack) {
         throw new ForgeReadError("rejected", "Use the approved GitHub stack action after checking all affected layers.");
       }
-      const { gate, beforeEnqueue } = await params.confirmedQueue.refresh(signal);
+      const { gate, prepareEnqueue, beforeEnqueue } = await params.confirmedQueue.refresh(signal);
       if (!checked || checked.headSha !== gate.headSha) {
         throw new ForgeReadError("rejected", "The pull request head changed during the stack preflight.");
       }
       assertStackMergeBaseUnchanged(checked.base, gate.baseRef);
       const graphql = this.queueGraphql(reference, run, true);
       await runGithubQueueMerge(gate, async (query, variables) => {
+        if (prepareEnqueue) await prepareEnqueue();
         params.assertCanMerge?.(reference.url);
         beforeEnqueue();
         return graphql(query, ["-f", `id=${variables.id}`, "-f", `head=${variables.head}`]);

@@ -1,4 +1,7 @@
 {
+  "factory-standing-rejected-assessment": {"commits": 2, "note": "One durable model reservation and rejection, with zero writes or provider reads on replay.", "observedWalBytes": 20600, "rowsChanged": 2, "statements": 2},
+  "factory-standing-create-and-queue": {"commits": 11, "note": "One grant, model claim and receipt, publication claim and binding, poll attachment and key, explicit resume claim and result, and queue intent and acknowledgement. Background events, shadow, refusals and replays write nothing.", "observedWalBytes": 107120, "rowsChanged": 11, "statements": 11},
+  "factory-standing-reuse-and-revoke": {"commits": 10, "note": "One model claim and receipt, PR reuse and tracking, two bounded wake decisions, and one revocation. The queue intent is fenced.", "observedWalBytes": 78280, "rowsChanged": 10, "statements": 10},
   "factory-publication-create-refusal": {"commits": 2, "note": "One claim and one definitive refusal with a zero-write replay after restart.", "observedWalBytes": 28840, "rowsChanged": 2, "statements": 2},
   "factory-publication-create-recovery": {"commits": 2, "note": "A lost reply uses one claim and one eventual PR binding across concurrency, retry, and restart.", "observedWalBytes": 16480, "rowsChanged": 2, "statements": 2},
   "factory-publication-create": {"commits": 2, "note": "One durable claim and one immutable PR binding, with a zero-write replay after restart.", "observedWalBytes": 28840, "rowsChanged": 2, "statements": 2},

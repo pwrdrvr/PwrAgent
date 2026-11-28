@@ -411,6 +411,16 @@ export class ForgeToolBridge {
     };
   }
 
+  async prepareFactoryStandingForgePolicy(threadId: string, repository: ForgeRepository, group: "pull_requests" | "approve_merge"): Promise<() => void> {
+    const identity = await this.resolveForgeAgentIdentity({ backend: "codex", threadId });
+    return () => {
+      const { level } = resolveForgeAgentToolAccess(this.resolveForgeToolPolicy(), group, repository, identity);
+      if (level !== "allow") {
+        throw new ForgeReadError("approval_required", `Settings → Git → Agent forge tools requires an operator for ${FORGE_AGENT_TOOL_GROUP_LABELS[group]} (${level}).`);
+      }
+    };
+  }
+
   /** `ruleRepositoryProjectLabel` for a forge call's repository. */
   private async forgeProjectLabel(repository: ForgeRepository | undefined): Promise<string | undefined> {
     if (!repository) return undefined;
@@ -1041,7 +1051,7 @@ export class ForgeToolBridge {
 
   async handleAttachThreadPullRequestInspectionRequest(
     args: AttachThreadPullRequestToolArgs,
-    options: { forgeUrl?: boolean } = {},
+    options: { forgeUrl?: boolean; prepareDispatch?: () => Promise<void>; assertCurrent?: () => void } = {},
   ): Promise<PwrAgentThreadInspectionResponse> {
     if (!args.backend || !isAppServerBackendKind(args.backend)) {
       return {
@@ -1104,6 +1114,8 @@ export class ForgeToolBridge {
       url: ref.url,
     };
 
+    if (options.prepareDispatch) await options.prepareDispatch();
+    options.assertCurrent?.();
     const overlay = await this.context.stores.pullRequests.addThreadPullRequestReference({
       backend: args.backend,
       threadId,

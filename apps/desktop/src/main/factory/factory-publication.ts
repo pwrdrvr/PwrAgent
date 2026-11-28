@@ -34,7 +34,7 @@ const createEffect = {
   window: "The pushed head or base can move between the final GitHub observation and creation. GitHub may open the PR against different commits.",
   consequence: "Opening the PR can start CI, even for a draft. The confirmation grants opening one PR only. Merge authority stays with the operator.",
 } as const;
-const subject = z.strictObject({
+export const factoryPublicationSubject = z.strictObject({
   approvalId,
   projectKey: z.string().max(4096).startsWith("directory:"),
   repository: z.string().regex(/^[a-z0-9-]{1,39}\/[a-z0-9_.-]{1,100}$/i).toLowerCase(),
@@ -54,12 +54,12 @@ const subject = z.strictObject({
   }),
 });
 const command = z.discriminatedUnion("action", [
-  subject.extend({ action: z.literal("prepare") }),
-  subject.extend({ action: z.literal("arm"), confirm: factoryScalingReceiptId }),
+  factoryPublicationSubject.extend({ action: z.literal("prepare") }),
+  factoryPublicationSubject.extend({ action: z.literal("arm"), confirm: factoryScalingReceiptId }),
   z.strictObject({ action: z.literal("reconcile"), approvalId }),
 ]);
 
-function normalize(input: z.infer<typeof subject> & { action: string; confirm?: string }) {
+export function normalizeFactoryPublication(input: z.infer<typeof factoryPublicationSubject> & { action: string; confirm?: string }) {
   const { action: _action, confirm: _confirm, issueId, workItem: item, ...rest } = input;
   const workItem = parseFactoryWorkItem({ issueId, workItem: item });
   const tracked = workItem.provider === "github" && workItem.kind === "pull_request" ? workItem : undefined;
@@ -72,7 +72,7 @@ function normalize(input: z.infer<typeof subject> & { action: string; confirm?: 
   return { ...rest, workItem, pullRequestNumber: tracked ? number.parse(tracked.number) : input.pullRequestNumber };
 }
 
-type Selection = ReturnType<typeof normalize>;
+type Selection = ReturnType<typeof normalizeFactoryPublication>;
 export type FactoryPublicationPlan = {
   selection: Selection & { base: string };
   repositoryId: string;
@@ -127,6 +127,14 @@ export function createFactoryPublicationEvidence(options: OwnerOptions) {
     return { ...row, turnId: row.turnId };
   }
 
+  async function assertTarget(selection: Pick<Selection, "projectKey" | "repository" | "baseRef" | "baseOid">, base: string) {
+    const project = await registeredFactoryProject(selection.projectKey);
+    const target = project && await readFactoryIntegrationTarget(project, selection.baseRef, `github.com/${selection.repository}`);
+    if (!target || target.branch !== base || target.oid !== selection.baseOid) {
+      throw new Error("The integration ref no longer identifies the verified target branch and commit.");
+    }
+  }
+
   async function verify(selection: Selection, plan?: FactoryPublicationPlan) {
     const { policy, branch, baseRef, headOid, baseOid } = selection;
     const row = resolveApproval(selection);
@@ -172,15 +180,27 @@ export function createFactoryPublicationEvidence(options: OwnerOptions) {
       }
     };
     return { status: "current" as const, worktree, assertCurrent, base: candidate.baseBranch,
-      approvalRevision: row.revision, implementationTurnId: row.turnId, reviewId, scalingReceiptId: scaling.receiptId };
+      assertTargetCurrent: () => assertTarget(selection, candidate.baseBranch),
+      approvalRevision: row.revision, implementationTurnId: row.turnId, reviewId, scalingReceiptId: scaling.receiptId,
+      reviewMergeBaseOid: review.mergeBaseOid, reviewTurnId: review.turnId, reviewerThreadId: review.reviewerThreadId, scaling };
   }
 
-  return { resolveApproval, verify };
+  return { resolveApproval, verify, assertTarget };
 }
+
+export type FactoryVerifiedEvidence = Extract<Awaited<ReturnType<ReturnType<typeof createFactoryPublicationEvidence>["verify"]>>, { status: "current" }>;
+
+type StandingPublication = {
+  repositoryId: string;
+  target: string;
+  allowOpen: boolean;
+  assertPolicy(labels: string[], url?: string): void;
+  assertAuthority(plan: FactoryPublicationPlan, local: FactoryVerifiedEvidence): void;
+};
 
 export function createOwnerFactoryPublication(options: {
   federation: DesktopFederationRuntime; leaseHeld(): boolean; github: ForgeCiClient["requestGithub"];
-  prepareCreatePolicy(threadId: string, repository: ForgeRepository): Promise<() => void>;
+  prepareCreatePolicy(threadId: string, repository: ForgeRepository, standing?: boolean): Promise<() => void>;
 }) {
   const { resolveApproval, verify } = createFactoryPublicationEvidence(options);
   const store = createFactoryPublicationStorage();
@@ -232,7 +252,7 @@ export function createOwnerFactoryPublication(options: {
   }
 
   async function create(plan: FactoryPublicationPlan, record: FactoryPublicationRow, previous: FactoryPublicationRow | undefined,
-    row: ReturnType<typeof resolveApproval>, observedAt: number, checkPolicy: () => void, assertEvidence: () => void) {
+    row: ReturnType<typeof resolveApproval>, observedAt: number, checkPolicy: () => void, local: FactoryVerifiedEvidence, fence?: () => void) {
     const { selection } = plan;
     const creation = selection.creation!;
     let claimed = false;
@@ -241,17 +261,26 @@ export function createOwnerFactoryPublication(options: {
     try {
       payload = await createGithubPullRequest(options.github, factoryGithubRepository(selection.repository),
         { ...creation, head: selection.branch, base: selection.base }, {
+          prepareDispatch: fence && (async () => {
+            try { await local.assertTargetCurrent(); }
+            catch (error) {
+              denial = stopped("stale", error instanceof Error ? error.message : "The standing target changed.");
+              throw error;
+            }
+          }),
           beforeDispatch: () => {
             try {
               checkPolicy();
-              assertEvidence();
+              local.assertCurrent();
               if (resolveApproval(selection).revision !== row.revision || performance.now() - observedAt > MAX_CREATE_OBSERVATION_AGE_MS) {
                 denial = stopped("stale", "The publication observation or local approval evidence expired before GitHub could open the PR.");
+              }
+              if (!denial && !store.arm(record, previous, fence)) {
+                denial = stopped("conflict", "Another publication claim owns this approval or branch.");
               }
             } catch (error) {
               denial = stopped("blocked", error instanceof Error ? error.message : "The publication policy or owner changed.");
             }
-            if (!denial && !store.arm(record, previous)) denial = stopped("conflict", "Another publication claim owns this approval or branch.");
             if (denial) throw new ForgeReadError("cancelled", denial.reason);
             creating.add(record.approvalId);
             claimed = true;
@@ -276,7 +305,7 @@ export function createOwnerFactoryPublication(options: {
     return reconcile(store.read(record.approvalId)!);
   }
 
-  return async (params: unknown) => {
+  return async (params: unknown, standing?: StandingPublication) => {
     const request = command.parse(params);
     const saved = store.read(request.approvalId);
     if (request.action === "reconcile") {
@@ -284,7 +313,7 @@ export function createOwnerFactoryPublication(options: {
     }
     const { action } = request;
     const confirm = request.action === "arm" ? request.confirm : undefined;
-    const selection = normalize(request);
+    const selection = normalizeFactoryPublication(request);
     const row = resolveApproval(selection);
     let previous: FactoryPublicationPlan | undefined;
     if (saved) {
@@ -305,12 +334,18 @@ export function createOwnerFactoryPublication(options: {
     if (!target || target.oid !== selection.baseOid || target.branch === selection.branch) {
       return stopped("stale", "The approved target ref or its revision changed.");
     }
+    if (standing && target.branch !== standing.target) {
+      return stopped("stale", "The resolved target branch is outside the standing scope.");
+    }
     if (previous && previous.selection.base !== target.branch) {
       return stopped("conflict", "A replacement must keep the armed target branch.");
     }
     const resolved = { ...selection, base: target.branch };
     const observedAt = performance.now();
-    const remote = await readRemote(resolved, previous?.repositoryId, saved);
+    const remote = standing ? await observeFactoryGithubPublication(options.github, {
+      ...resolved, repositoryId: standing.repositoryId, prNumber: saved?.prNumber ?? selection.pullRequestNumber,
+      prId: saved?.prId ?? undefined, standing: true,
+    }) : await readRemote(resolved, previous?.repositoryId, saved);
     const local = await verify(selection);
     if (local.status !== "current") return local;
     if (target.branch !== local.base) return stopped("stale", "The target ref changed during publication preflight.");
@@ -324,10 +359,15 @@ export function createOwnerFactoryPublication(options: {
     const planJson = JSON.stringify(plan);
     const planId = factoryPlanDigest(planJson);
     const opensPr = mode(plan) === "open_pr";
+    if (standing) {
+      if (opensPr && !standing.allowOpen) return stopped("blocked", "This scope does not allow opening a pull request.");
+      if (pr && pr.readiness !== "ready") return stopped("blocked", "The matching pull request is held or in draft.");
+      standing.assertPolicy(pr?.standingLabels ?? [], pr?.url);
+    }
     let checkPolicy: (() => void) | undefined;
     if (opensPr) {
       try {
-        checkPolicy = await options.prepareCreatePolicy(row.target.threadId, factoryGithubRepository(selection.repository));
+        checkPolicy = await options.prepareCreatePolicy(row.target.threadId, factoryGithubRepository(selection.repository), standing !== undefined);
         checkPolicy();
       } catch (error) {
         return stopped("blocked", error instanceof Error ? error.message : "The forge policy could not be read.");
@@ -342,8 +382,14 @@ export function createOwnerFactoryPublication(options: {
       approvalId: selection.approvalId, planId, planJson, prId: pr?.id ?? null, prNumber: pr?.number ?? null,
       creationState: opensPr ? "pending" : pr && (saved?.creationState === "returned" || saved?.creationState === "fenced") ? "returned" : "none",
     };
-    if (checkPolicy) return create(plan, record, saved, row, observedAt, checkPolicy, local.assertCurrent);
-    if (!store.arm(record, saved)) {
+    const fence = standing && (() => {
+      local.assertCurrent();
+      standing.assertPolicy(pr?.standingLabels ?? [], pr?.url);
+      standing.assertAuthority(plan, local);
+    });
+    if (checkPolicy) return create(plan, record, saved, row, observedAt, checkPolicy, local, fence);
+    if (standing) await local.assertTargetCurrent();
+    if (!store.arm(record, saved, fence)) {
       const concurrent = store.read(selection.approvalId);
       if (concurrent?.planId !== planId) return stopped("conflict", "A different plan or approval already owns this publication.");
       return reconcile(concurrent);

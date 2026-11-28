@@ -31,6 +31,7 @@ export type GithubRequest = {
   /** Apply a profile’s enterprise account selection for Continue After. */
   enterpriseCi?: boolean;
   /** Last synchronous check after admission and authentication, before sending a write. */
+  prepareDispatch?: () => Promise<void>;
   beforeDispatch?: () => void;
 };
 const FAILED = new Set(["failure", "failed", "timed_out", "action_required", "startup_failure"]);
@@ -353,6 +354,7 @@ export class ForgeCiClient {
     if (checkHost) this.assertEnterpriseCiHost(r.host);
     const token = await readToken();
     if (!token) throw new ForgeReadError("unauthenticated", `Sign in with GitHub CLI for ${r.host} in Settings → Git.`);
+    if (request.prepareDispatch) await request.prepareDispatch();
     signal?.throwIfAborted();
     if (!this.options.enabled("github")) throw new ForgeReadError("provider_disabled", "GitHub was disabled before the request started.");
     if (checkHost) this.assertEnterpriseCiHost(r.host);

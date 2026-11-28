@@ -10,13 +10,14 @@ export class SqliteFactoryLandingStore {
     `).get(approvalId) as { revision: number; stateJson: string } | undefined;
   }
 
-  compareAndSet(publication: FactoryPublicationRow, revision: number, stateJson: string): boolean {
+  compareAndSet(publication: FactoryPublicationRow, revision: number, stateJson: string, fence?: () => void): boolean {
     return durableFactoryWrite(this.state, () => {
       const { approvalId, planId, prId, prNumber } = publication;
       if (!this.state.raw.prepare(`
         SELECT 1 FROM factory_publications WHERE approval_id = ? AND plan_id = ? AND pr_id = ? AND pr_number = ?
           AND creation_state IN ('none', 'returned')
       `).get(approvalId, planId, prId, prNumber)) return false;
+      fence?.();
       if (revision === 0) {
         return this.state.raw.prepare(`
           INSERT INTO factory_landings (approval_id, revision, state_json) VALUES (?, 1, ?)

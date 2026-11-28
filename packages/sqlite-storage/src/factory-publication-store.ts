@@ -20,12 +20,13 @@ export class SqliteFactoryPublicationStore {
     `).get(approvalId) as FactoryPublicationRow | undefined;
   }
 
-  arm(row: FactoryPublicationRow, previous?: FactoryPublicationRow): boolean {
+  arm(row: FactoryPublicationRow, previous?: FactoryPublicationRow, fence?: () => void): boolean {
     if (previous?.creationState === "pending") return false;
     return durableFactoryWrite(this.state, () => {
       const current = this.read(row.approvalId);
       if (current?.planId !== previous?.planId || current?.creationState !== previous?.creationState || current?.prId !== previous?.prId) return false;
       if ((row.creationState === "pending" || row.prId !== null) && this.otherCreationOwnsBranch(row)) return false;
+      fence?.();
       if (previous) return this.state.raw.prepare(`
         UPDATE OR IGNORE factory_publications
         SET plan_id = ?, plan_json = ?, pr_number = ?, pr_id = ?, creation_state = ?

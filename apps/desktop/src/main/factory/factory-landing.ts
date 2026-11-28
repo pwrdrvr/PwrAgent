@@ -11,16 +11,16 @@ import { createFactoryLandingStorage, createFactoryPublicationStorage } from "..
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { createThreadDependencyStorage } from "../storage/desktop-runtime-storage";
 import { factoryIntegrationChecks, observeFactoryGithubLanding, type FactoryLandingIdentity } from "./factory-landing-github";
-import { createFactoryPublicationEvidence, factoryPlanDigest, readFactoryPublicationPlan } from "./factory-publication";
+import { createFactoryPublicationEvidence, factoryPlanDigest, readFactoryPublicationPlan, type FactoryVerifiedEvidence } from "./factory-publication";
 import { factoryScalingReceiptId } from "./factory-scaling-receipt";
 
 const subject = { approvalId: z.uuid() };
-const requiredChecks = z.array(z.string().trim().min(1).max(256).regex(/^[^\u0000-\u001f\u007f]+$/)).min(1).max(32)
+export const factoryRequiredChecks = z.array(z.string().trim().min(1).max(256).regex(/^[^\u0000-\u001f\u007f]+$/)).min(1).max(32)
   .refine((checks) => new Set(checks).size === checks.length, "Select distinct required integration check names.")
   .transform((checks) => checks.sort());
 const command = z.discriminatedUnion("action", [
-  z.strictObject({ ...subject, action: z.literal("prepare"), requiredChecks }),
-  z.strictObject({ ...subject, action: z.literal("enqueue"), requiredChecks, confirm: factoryScalingReceiptId }),
+  z.strictObject({ ...subject, action: z.literal("prepare"), requiredChecks: factoryRequiredChecks }),
+  z.strictObject({ ...subject, action: z.literal("enqueue"), requiredChecks: factoryRequiredChecks, confirm: factoryScalingReceiptId }),
   z.strictObject({ ...subject, action: z.enum(["reconcile", "pause", "resume", "cancel"]) }),
   z.strictObject({ ...subject, action: z.literal("reset"), confirm: factoryScalingReceiptId }),
 ]);
@@ -37,7 +37,7 @@ function stop<const Status extends string>(status: Status, reason: string) {
 
 function assertProjectAllowsQueue(
   { label, automation }: { label: string; automation?: ProjectForgeAutomation },
-  identity: FactoryLandingIdentity, labels: string[],
+  identity: Pick<FactoryLandingIdentity, "base" | "repository">, labels: string[],
 ) {
   if (!projectAllowsForgePolling(automation)) throw new Error("Resume the project's Forge Automation before preparing a queue action.");
   if (!projectMergesPullRequest(automation, identity.base)) {
@@ -48,6 +48,24 @@ function assertProjectAllowsQueue(
   if (handsOff) throw new Error(handsOff.label ? `Project Forge Automation leaves PRs labeled "${handsOff.label}" to their maintainers.`
     : "Project Forge Automation leaves this repository's PRs to their maintainers.");
 }
+
+export function assertFactoryProjectAllowsQueue(projectKey: string, threadId: string,
+  identity: Pick<FactoryLandingIdentity, "base" | "repository">, labels: string[], pullRequest?: string) {
+  const thread = { backend: "codex" as const, threadId };
+  const projects = getProjectForgeAutomationIndex();
+  const threadProject = projects.resolveThread(thread);
+  assertProjectAllowsQueue({ label: projectKey, automation: projects.get(projectKey) }, identity, labels);
+  if (threadProject && threadProject.directoryKey !== projectKey) assertProjectAllowsQueue(threadProject, identity, labels);
+  const dependencies = createThreadDependencyStorage();
+  assertMergeNotHeld(dependencies.active(), { ...thread, pullRequest },
+    (owner) => getDesktopOverlayStore().readThreadPullRequestUrls(owner));
+}
+
+type StandingLanding = {
+  planId: string;
+  checkForgePolicy(): void;
+  assertAuthority(local: FactoryVerifiedEvidence): void;
+};
 
 function liveRevisionMatches({ pull }: Observed, identity: FactoryLandingIdentity) {
   return pull.headRef?.target.oid === identity.headOid && pull.baseRef?.target.oid === identity.baseOid;
@@ -73,6 +91,7 @@ function providerOutcome(remote: Observed, identity: FactoryLandingIdentity, att
 
 export function createOwnerFactoryLanding(options: Parameters<typeof createFactoryPublicationEvidence>[0] & {
   github: ForgeCiClient["requestGithub"];
+  githubStanding?: ForgeCiClient["requestGithub"];
   githubEnabled(): boolean;
   fetcher?: Pick<GithubPrFetcher, "mergePullRequest">;
   now?: () => number;
@@ -84,13 +103,16 @@ export function createOwnerFactoryLanding(options: Parameters<typeof createFacto
   const now = options.now ?? Date.now;
   const inFlight = new Set<string>();
 
-  return async (params: unknown) => {
+  return async (params: unknown, standing?: StandingLanding) => {
     const request = command.parse(params);
     const { approvalId, action } = request;
     const saved = publication.read(approvalId);
     if (!saved?.prId || !saved.prNumber) return stop("not_published", "Record the exact published PR with factory-publication reconcile first.");
     if (saved.creationState !== "returned" && saved.creationState !== "none") {
       return stop("blocked", "The publication has no confirmed revision. Reconcile or explicitly re-arm publication before landing.");
+    }
+    if (standing && (action !== "prepare" || saved.planId !== standing.planId)) {
+      return stop("stale", "The publication differs from the standing-authority decision.");
     }
     const plan = readFactoryPublicationPlan(saved);
     const { selection } = plan;
@@ -115,25 +137,20 @@ export function createOwnerFactoryLanding(options: Parameters<typeof createFacto
     const state: State = stored?.state ?? { phase: "ready" };
     const attempt = state.phase === "attempted" ? state.attempt : undefined;
     const currentRevision = () => store.read(approvalId)?.revision ?? 0;
-    const save = (next: State, atRevision = revision) => {
+    const save = (next: State, atRevision = revision, fence?: () => void) => {
       if (currentRevision() !== atRevision) return false;
-      return store.compareAndSet(saved, atRevision, JSON.stringify({ binding, state: next } satisfies StoredState));
+      return store.compareAndSet(saved, atRevision, JSON.stringify({ binding, state: next } satisfies StoredState), fence);
     };
     const raced = () => stop("stale", "The local landing state changed. Read the current state and prepare again.");
     const observe = (signal?: AbortSignal) => {
       if (!options.githubEnabled()) return Promise.resolve(stop("blocked", "GitHub is disabled in this profile."));
-      return observeFactoryGithubLanding(options.github, identity, signal);
+      return observeFactoryGithubLanding(standing ? options.githubStanding ?? options.github : options.github, identity, signal);
     };
     const thread = { backend: "codex" as const, threadId: approval.target.threadId };
     const assertPolicy = (labels: string[]) => {
       if (!options.githubEnabled()) throw new Error("GitHub is disabled in this profile.");
-      const projects = getProjectForgeAutomationIndex();
-      const threadProject = projects.resolveThread(thread);
-      const selected = { label: selection.projectKey, automation: projects.get(selection.projectKey) };
-      assertProjectAllowsQueue(selected, identity, labels);
-      if (threadProject && threadProject.directoryKey !== selection.projectKey) assertProjectAllowsQueue(threadProject, identity, labels);
-      assertMergeNotHeld(createThreadDependencyStorage().active(), { ...thread, pullRequest: url },
-        (owner) => getDesktopOverlayStore().readThreadPullRequestUrls(owner));
+      standing?.checkForgePolicy();
+      assertFactoryProjectAllowsQueue(selection.projectKey, thread.threadId, identity, labels, url);
     };
 
     if (action === "pause" || action === "resume" || action === "cancel") {
@@ -169,6 +186,9 @@ export function createOwnerFactoryLanding(options: Parameters<typeof createFacto
       const outcome = providerOutcome(remote, identity, attempt);
       if (outcome) return { result: outcome };
       const pull = remote.pull;
+      if (standing && (remote.isFork !== false || !["OWNER", "MEMBER"].includes(pull.authorAssociation ?? ""))) {
+        return { result: stop("blocked", "GitHub no longer confirms first-party PR authorship and repository ownership.") };
+      }
       if (!liveRevisionMatches(remote, identity)) {
         return { result: stop("stale", "The live source or target tip differs from the publication plan.") };
       }
@@ -184,8 +204,11 @@ export function createOwnerFactoryLanding(options: Parameters<typeof createFacto
       if (!remote.permission || !["WRITE", "MAINTAIN", "ADMIN"].includes(remote.permission)) {
         return { result: stop("denied", "The selected GitHub account needs write access to this repository.") };
       }
+      standing?.assertAuthority(local);
       const ci = factoryIntegrationChecks(pull, identity, checks);
-      if (ci.reason) return { result: { ...stop("blocked", ci.reason), ci } };
+      if (ci.reason && (!standing || pull.isMergeQueueEnabled)) {
+        return { result: { ...stop(standing ? "waiting_for_integration" : "blocked", ci.reason), ci } };
+      }
       if (!pull.isMergeQueueEnabled) {
         return { result: { ...stop("manual_required",
           "This target has no protected GitHub merge queue. Open the PR above, verify the exact head and base, and use its protected merge action."),
@@ -220,11 +243,12 @@ export function createOwnerFactoryLanding(options: Parameters<typeof createFacto
     try {
       const current = await evaluate(request.requiredChecks);
       if (current.result) return { ...context, ...current.result };
-      if (action === "prepare") {
+      if (action === "prepare" && !standing) {
         return { ...context, status: "prepared", planId: current.planId, preview: current.preview,
           nextStep: "Confirm this plan to request queue admission. GitHub tests the merge group against its live target before landing. The stack policy is rechecked at enqueue." };
       }
-      if (request.confirm !== current.planId || currentRevision() !== revision) return { ...context, ...raced() };
+      const confirmed = standing ? current.planId : request.action === "enqueue" ? request.confirm : undefined;
+      if (confirmed !== current.planId || currentRevision() !== revision) return { ...context, ...raced() };
       if (inFlight.has(approvalId)) return { ...context, status: "in_flight" };
       inFlight.add(approvalId);
       let dispatched: Attempt | undefined;
@@ -237,15 +261,16 @@ export function createOwnerFactoryLanding(options: Parameters<typeof createFacto
             refresh: async (signal) => {
               const fresh = await evaluate(request.requiredChecks, signal);
               if (fresh.result) throw new LandingRefusal(fresh.result);
-              if (fresh.planId !== request.confirm) throw new LandingRefusal(raced());
+              if (fresh.planId !== confirmed) throw new LandingRefusal(raced());
               return {
                 gate: { required: true, open: true, checks: "SUCCESS", headSha: identity.headOid,
                   baseRef: identity.base, pullRequestId: identity.id },
+                prepareEnqueue: standing && (() => fresh.local.assertTargetCurrent()),
                 beforeEnqueue: () => {
                   fresh.local.assertCurrent();
                   assertPolicy(fresh.labels);
                   const intent = { planId: fresh.planId, previousEventId: fresh.preview.previousEventId, startedAt: now() };
-                  if (!save({ phase: "attempted", attempt: intent })) throw new LandingRefusal(raced());
+                  if (!save({ phase: "attempted", attempt: intent }, revision, standing && (() => standing.assertAuthority(fresh.local)))) throw new LandingRefusal(raced());
                   dispatched = intent;
                 },
               };
