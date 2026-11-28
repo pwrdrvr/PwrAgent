@@ -233,6 +233,7 @@ import {
 } from "../../shared/agent-instruction-delivery";
 import { usageActivityScope } from "./overlay-transcript-entries";
 import { pageNormalizedReplay } from "./thread-replay-pagination";
+import { nextThreadReplayTurn } from "@pwragent/shared/thread-replay-paging";
 import {
   type AcpBackendId,
   type AppServerBackgroundTask,
@@ -2009,12 +2010,13 @@ export class DesktopBackendRegistry {
       await this.resolveTokenMiserThreadOverride(caller.backend, caller.threadId),
     );
     return enabled && !this.closed && this.isLiveDynamicToolCall(caller.backend, caller);
-  }, async (caller, command, helper) => {
+  }, async (caller, command, helper, signal) => {
     if (caller.backend === "codex") {
       const supported = await this.withCodexThreadClient(caller.threadId, async (client) =>
         !!client.terminateBackgroundTerminal && (await client.listBackgroundTerminals?.(caller.threadId))?.supported === true);
       if (!supported) throw new Error("This Codex runtime cannot stop an individual captured terminal.");
     }
+    if (signal.aborted || !this.isLiveDynamicToolCall(caller.backend, caller)) return false;
     const response = await this.handleServerRequest(caller.backend, {
       method: "mcpServer/elicitation/request",
       params: {
@@ -2024,9 +2026,15 @@ export class DesktopBackendRegistry {
         message: `Allow Token Miser to retain output from one native shell invocation of ${command}? The command uses the shell's working directory and permissions. Its full output will be available to this turn for up to five minutes.${helper ? ` The command, bounded output, and recent assistant message may be sent to ${helper}.` : ""}`,
         _meta: null,
       },
-    });
+    }, signal);
     return readRecord(response)?.action === "accept";
-  }, (caller) => this.resolveBoundedCommandHelper(caller));
+  }, (caller) => this.resolveBoundedCommandHelper(caller), (delivery) => {
+    try {
+      this.tokenMiserStore?.recordBoundedCommandDelivery(delivery);
+    } catch (error) {
+      backendRegistryLog.warn("Could not record bounded command delivery", { error: String(error) });
+    }
+  });
   private readonly tokenMiserStore?: TokenMiserStore;
   private readonly tokenMiserDiagnostics?: TokenMiserDiagnostics;
   private readonly tokenMiserService?: TokenMiserService;
@@ -6729,10 +6737,8 @@ export class DesktopBackendRegistry {
       throw new Error(`ACP session not found: ${request.threadId}`);
     }
 
-    const replay = pageNormalizedReplay(
-      await this.acpBackend.readReplay(backend, request.threadId),
-      { ...request, backend },
-    );
+    const providerReplay = await this.acpBackend.readReplay(backend, request.threadId);
+    const replay = pageNormalizedReplay(providerReplay, { ...request, backend });
     const overlay = await this.overlayStore.getThreadOverlayState({
       backend,
       threadId: request.threadId,
@@ -6842,14 +6848,32 @@ export class DesktopBackendRegistry {
       backend,
       threadId: request.threadId,
     });
+    const captureState = backend === "acp:antigravity" && request.includeAccounting === true
+      ? await this.readCaptureTokenMiserState(backend, request.threadId)
+      : undefined;
+    const source = { backend, threadId: request.threadId };
+    let transcript = replayWithReviewMetadata;
+    if (appendTranscriptOverlays && this.correspondenceStore.hasRecords(source)) {
+      // A cold older page needs the next turn to bound inter-turn sends, even
+      // when the caller requests only transcript content.
+      const following = request.before !== undefined && transcript.entries.length
+        ? nextThreadReplayTurn(providerReplay, request.before)
+        : undefined;
+      const turnIds = new Set(transcript.entries.flatMap((entry) => entry.turn ? [entry.turn.id] : []));
+      if (following) turnIds.add(following.id);
+      const timings = await this.overlayStore.readThreadTurnTimings?.({ ...source, turnIds: [...turnIds] }) ?? [];
+      transcript = this.correspondenceStore.appendToReplay(
+        source, transcript, undefined, following ? [following, ...timings] : timings, request,
+      );
+    }
     return {
       backend,
       fetchedAt: Date.now(),
       ...(pricing ? { pricing } : {}),
       threadId: request.threadId,
-      ...(overlay?.tokenMiserEnabled !== undefined
+      ...(captureState ?? (overlay?.tokenMiserEnabled !== undefined
         ? { tokenMiserEnabled: overlay.tokenMiserEnabled }
-        : {}),
+        : {})),
       ...(overlay?.monitorJobSuggestionsEnabled !== undefined
         ? { monitorJobSuggestionsEnabled: overlay.monitorJobSuggestionsEnabled }
         : {}),
@@ -6858,7 +6882,7 @@ export class DesktopBackendRegistry {
       ...(replayWithReviewMetadata.threadStatus
         ? { threadStatus: replayWithReviewMetadata.threadStatus }
         : {}),
-      replay: replayWithReviewMetadata,
+      replay: transcript,
     };
   }
 
@@ -8300,7 +8324,7 @@ export class DesktopBackendRegistry {
     )) {
       await this.threadUsageLedger.repairTokenMiserHistory(request.threadId);
     }
-    const pricingOverlay = resource === "pricing" && backend === "codex" ? this.threadUsageLedger.pricingPageOverlay(request.threadId) : undefined;
+    const pricingOverlay = resource === "pricing" ? this.threadUsageLedger.pricingPageOverlay(request.threadId, backend) : undefined;
     const pricingHistoryPage = resource === "pricing" && (backend !== "codex" || pricingOverlay)
       ? await this.overlayStore.readThreadPricingPage?.({
           backend, threadId: request.threadId, ...threadDisplayRange(request.display),
@@ -8474,7 +8498,18 @@ export class DesktopBackendRegistry {
         { backend, threadId: request.threadId }, withOrigins, undefined, [], request,
       );
       const pendingRequest = this.getPendingRequestForThread({ backend, threadId: request.threadId });
-      return { backend, threadId: request.threadId, fetchedAt: Date.now(), replay, pendingRequest, threadStatus: replay.threadStatus };
+      const target = { backend, threadId: request.threadId };
+      const [pricing, toolAccounting, captureState] = request.includeAccounting !== false
+        && (request.includeAllToolInvocations || request.includeAccounting === true)
+        ? await Promise.all([
+          this.threadUsageLedger.readThreadPricingWithLiveTokenMiser(target),
+          this.overlayStore.readThreadToolAccounting({ ...target, includeAllInvocations: request.includeAllToolInvocations })
+            .then((accounting) => this.threadUsageLedger.withTokenMiserAccounting({ ...target, accounting })),
+          request.includeAccounting === true ? this.readCaptureTokenMiserState(backend, request.threadId) : undefined,
+        ])
+        : [];
+      return { ...target, fetchedAt: Date.now(), replay, pendingRequest, threadStatus: replay.threadStatus,
+        ...captureState, ...(pricing ? { pricing } : {}), ...(toolAccounting ? { toolAccounting } : {}) };
     }
     if (isAcpBackendId(backend)) {
       const response = await this.readAcpThread(request, backend);
@@ -8482,16 +8517,7 @@ export class DesktopBackendRegistry {
         response.replay.entries.filter((entry): entry is AppServerThreadReviewEntry => entry.type === "review"));
       return {
         ...response,
-        replay: request.includeTurns === false
-          ? response.replay
-          : anchorReplayTurnUsage(this.correspondenceStore.appendToReplay(
-              { backend, threadId: request.threadId },
-              response.replay,
-              undefined,
-              response.pricing?.lines.flatMap((line) => line.scope === "turn" && line.turnId
-                ? [{ id: line.turnId, startedAt: line.startedAt, completedAt: line.completedAt }] : []),
-              { before: request.before, limit: request.limit },
-            )),
+        replay: request.includeTurns === false ? response.replay : anchorReplayTurnUsage(response.replay),
         readDurationMs: Math.max(0, Math.round(performance.now() - readStartedAt)),
       };
     }
@@ -21450,6 +21476,7 @@ export class DesktopBackendRegistry {
       return await tokenMiserRouter.handleDynamicToolCall({
         backend,
         call: hostToolCall,
+        signal,
       });
     }
     const managedReviewLedgerRouter = buildManagedReviewLedgerToolRouter(
@@ -21715,14 +21742,29 @@ export class DesktopBackendRegistry {
       requestId: routedRequest.params.requestId,
     });
 
-    if (signal?.aborted) return { decision: "cancel" };
+    const cancellation = { action: "cancel" as const, content: null, _meta: null };
+    if (signal?.aborted) return request.method === "mcpServer/elicitation/request"
+      ? cancellation : { decision: "cancel" };
+    let cancelElicitation: (() => void) | undefined;
     const response = await new Promise<SubmitServerRequestRequest["response"]>((resolve, reject) => {
-      this.pendingServerRequests.set(key, {
+      const pending: PendingServerRequest = {
         backend: routedBackend,
         notification: routedRequest,
         resolve,
         reject,
-      });
+      };
+      this.pendingServerRequests.set(key, pending);
+      if (signal && request.method === "mcpServer/elicitation/request") {
+        cancelElicitation = () => {
+          if (this.pendingServerRequests.get(key) !== pending) return;
+          void this.submitServerRequest({
+            backend: routedBackend, threadId: routedRequest.params.threadId,
+            turnId: routedRequest.params.turnId ?? undefined, requestId: routedRequest.params.requestId,
+            response: cancellation,
+          }).catch((error) => backendRegistryLog.warn("Could not withdraw elicitation", { error: String(error) }));
+        };
+        signal.addEventListener("abort", cancelElicitation, { once: true });
+      }
 
       void this.emit({
         backend: routedBackend,
@@ -21739,6 +21781,8 @@ export class DesktopBackendRegistry {
           },
         );
       });
+    }).finally(() => {
+      if (cancelElicitation) signal?.removeEventListener("abort", cancelElicitation);
     });
     if (request.method !== "mcpServer/elicitation/request") return response;
     return await this.threadMcpConnections.settleMcpProjectToolApprovalChoice(response, projectOffer);
@@ -21818,6 +21862,14 @@ export class DesktopBackendRegistry {
 
   private boundedCommandsEnabled(override?: boolean): boolean {
     return this.resolveTokenMiserBoundedCommands() && (override ?? this.resolveTokenMiserDefaultEnabledFn());
+  }
+
+  private async readCaptureTokenMiserState(backend: "claude" | "acp:antigravity", threadId: string) {
+    const override = await this.resolveTokenMiserThreadOverride(backend, threadId);
+    return {
+      tokenMiserEnabled: process.platform !== "win32" && this.boundedCommandsEnabled(override),
+      ...(override !== undefined ? { tokenMiserOverride: override } : {}),
+    };
   }
 
   private resolveTokenMiserEnabledForOverride(
@@ -23867,6 +23919,13 @@ export class DesktopBackendRegistry {
     if (isTerminal && !event.federationTarget) {
       const turnId = turnIdFromTerminalNotification(notification);
       if (turnId) {
+        try {
+          this.tokenMiserStore?.flushBoundedCommandReads(notification.params.threadId, {
+            backend: event.backend, threadId: notification.params.threadId, turnId,
+          });
+        } catch (error) {
+          backendRegistryLog.warn("Could not persist bounded command reads", { error: String(error) });
+        }
         this.boundedCommandCapture.forgetIntent({ backend: event.backend, threadId: notification.params.threadId, turnId });
         if (this.boundedCommandCapture.pending) {
           const threadId = notification.params.threadId;

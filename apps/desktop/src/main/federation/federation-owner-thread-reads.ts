@@ -1,11 +1,11 @@
 import type {
   AppServerBackendKind,
-  AppServerReadThreadRequest,
   AppServerReadThreadResponse,
   AppServerThreadMessage,
   AppServerThreadReplay,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { toThreadReadEvaluation } from "../app-server/thread-usage-math";
 import { getMainLogger } from "../log";
 import { findAssistantMessageForText } from "../messaging/find-assistant-reply-message";
 import { materializeTranscriptImageUrlsForRenderer } from "../transcript-images";
@@ -13,6 +13,7 @@ import type {
   FederationReadTurnAssistantReplyRequest,
   FederationReadTurnAssistantReplyResponse,
 } from "./federation-backend-bridge";
+import type { FederationThreadReadData, FederationThreadReadRequest } from "./federation-thread-read";
 
 const log = getMainLogger("pwragent:federation-owner-thread-reads");
 
@@ -44,9 +45,10 @@ export async function materializeTranscriptImagesForPeer(
 /** A peer's `backend.readThread`, answered from this owner's registry. */
 export async function readThreadForPeer(
   registry: FederationOwnerThreadReadRegistry,
-  request: AppServerReadThreadRequest,
-): Promise<AppServerReadThreadResponse> {
+  request: FederationThreadReadRequest,
+): Promise<FederationThreadReadData> {
   const backend = request.backend ?? "codex";
+  const includeAccounting = request.includeEvaluation === true ? true : request.includeAccounting;
   const response = await registry.readThread({
     backend,
     display: request.display,
@@ -54,6 +56,9 @@ export async function readThreadForPeer(
     threadId: request.threadId,
     ...(request.includeTurns !== undefined
       ? { includeTurns: request.includeTurns }
+      : {}),
+    ...(includeAccounting !== undefined
+      ? { includeAccounting }
       : {}),
     ...(request.includeAllToolInvocations !== undefined
       ? { includeAllToolInvocations: request.includeAllToolInvocations }
@@ -64,11 +69,14 @@ export async function readThreadForPeer(
       ? { viewOnly: request.viewOnly }
       : {}),
   });
-  return await materializeTranscriptImagesForPeer(
+  const read = await materializeTranscriptImagesForPeer(
     registry,
     { backend, threadId: request.threadId },
     response,
   );
+  if (request.includeEvaluation !== true) return read;
+  const { pricing: _pricing, toolAccounting: _toolAccounting, ...transcript } = read;
+  return { ...transcript, evaluation: toThreadReadEvaluation(read) };
 }
 
 /**

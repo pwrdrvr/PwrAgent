@@ -360,7 +360,6 @@ import {
 } from "@pwragent/shared/contracts/settings";
 import {
   type AppServerListSkillsRequest,
-  type AppServerReadThreadRequest,
   type AppServerBackendKind,
   type HandoffThreadWorkspaceRequest,
   type RenameThreadRequest,
@@ -553,6 +552,7 @@ import {
   type FederationRefreshThreadPullRequestsRequest,
   type FederationStartTurnRequest,
 } from "./federation-backend-bridge";
+import type { FederationThreadReadData, FederationThreadReadRequest } from "./federation-thread-read";
 import {
   FederationTurnInputAttachmentReceiver,
   hasFederationTurnInputAttachments,
@@ -8243,8 +8243,8 @@ function localBackendOperations(
         ? { ...state, factoryBuilderIsolation: FACTORY_BUILDER_ISOLATION } : state;
     },
     async readThread(
-      request: AppServerReadThreadRequest,
-    ): Promise<AppServerReadThreadResponse> {
+      request: FederationThreadReadRequest,
+    ): Promise<FederationThreadReadData> {
       return await readThreadForPeer(getDesktopBackendRegistry(), request);
     },
     async readTurnAssistantReply(request) {

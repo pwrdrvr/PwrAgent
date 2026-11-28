@@ -1369,6 +1369,7 @@ export type BackendRegistryOverlayStoreLike = OverlayStoreLike & Partial<Pick<Ow
     | "readThreadUsageActivities"
     | "readThreadUsageActivityForTurn"
     | "readThreadTurnUsageLines"
+    | "readThreadTurnTimings"
     | "readThreadPricingPage"
     | "readPricingHistoryRevision"
     | "readThreadSpendMicros"

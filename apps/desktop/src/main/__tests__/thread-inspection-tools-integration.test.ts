@@ -1297,6 +1297,7 @@ describe("DesktopBackendRegistry", () => {
       threadId: "remote-thread",
       limit: 10,
       includeTurns: true,
+      includeAccounting: true,
     });
 
     await registry.close();
