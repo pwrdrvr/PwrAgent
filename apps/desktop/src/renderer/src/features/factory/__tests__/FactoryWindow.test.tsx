@@ -12,6 +12,7 @@ const headOid = "a".repeat(40);
 const baseOid = "b".repeat(40);
 const nextBase = "c".repeat(40);
 const observedAt = 1_790_000_000_000;
+const aster = { key: projectKey, label: "Aster", path: "/example/aster", origin: { owner: repo.owner, repository: repo.name } };
 
 function list(count: number): FactoryProjectProjection {
   return {
@@ -43,17 +44,18 @@ function depot(count: number) {
   });
   const open = vi.fn(async (_reference: string) => {});
   vi.stubGlobal("pwragent", {
-    listFactoryProjects: async () => [{ key: projectKey, label: "Aster", path: "/example/aster" }],
+    listFactoryProjects: async () => [aster],
     openFactoryThread: open, readFactoryProject: read,
   });
   render(<FactoryWindow />);
   return { read, open };
 }
 
+/** Picks Aster on first run, which reads its pull requests; later calls refresh them. */
 async function load() {
-  const field = await screen.findByLabelText("Repository name");
-  fireEvent.change(field, { target: { value: repo.name } });
-  await click(screen.getByRole("button", { name: "Read pull requests" }));
+  const refresh = screen.queryByRole("button", { name: "Refresh pull requests" });
+  if (refresh) return await click(refresh);
+  await click(await screen.findByRole("option", { name: /^Aster\b/ }));
 }
 
 async function click(button: HTMLElement) {
@@ -62,6 +64,7 @@ async function click(button: HTMLElement) {
 
 afterEach(() => {
   cleanup();
+  window.localStorage.clear();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -142,8 +145,6 @@ function selectionResponse(number: number, candidate?: FactoryBranchProjection, 
 }
 
 function openBranchForm() {
-  const picker = screen.getByText("Project and evidence source", { selector: "summary" });
-  if (!picker.closest("details")?.open) fireEvent.click(picker);
   const options = screen.getByText("Read a local branch", { selector: "summary" });
   if (!options.closest("details")?.open) fireEvent.click(options);
 }
@@ -213,7 +214,7 @@ it("uses the owner’s repository identity and purges a same-name repository whe
   read.mockResolvedValueOnce(branchResponse(branch, "replacement-labs"));
   await loadBranch();
 
-  expect(screen.getByText("Aster · replacement-labs/Aster")).toBeVisible();
+  expect(screen.getByText("replacement-labs/Aster")).toBeVisible();
   expect(screen.queryByText(/pwrdrvr\//i)).toBeNull();
   expect(screen.queryByRole("button", { name: /^Improve cache/ })).toBeNull();
   await click(screen.getByRole("button", { name: /^fix\/focus/ }));
@@ -226,8 +227,6 @@ it("discards the comparison and old detail after a same-slug immutable repositor
   const { read } = depot(2);
   await load();
   await confirmPublication(read);
-  const toggle = screen.getByText("Project and evidence source", { selector: "summary" });
-  if (!toggle.closest("details")?.open) await click(toggle);
   read.mockResolvedValueOnce({ ...list(2), repository: { ...repo, id: "repo-B" } });
   await load();
 
@@ -329,8 +328,6 @@ it.each([false, true])("uses updated draft metadata for cached PR evidence with 
   if (linked) await confirmPublication(read);
   else await click(prRow(1));
 
-  const toggle = screen.getByText("Project and evidence source", { selector: "summary" });
-  if (!toggle.closest("details")?.open) await click(toggle);
   const inventory = list(2);
   inventory.pullRequests[0] = { ...inventory.pullRequests[0]!, title: "Improve cache 1", draft: true };
   read.mockResolvedValueOnce(inventory);
@@ -404,8 +401,6 @@ it("retains an applied check policy and the prior PR baseline after a failed sel
   });
 
   read.mockResolvedValueOnce({ ...list(2), repository: { ...repo, id: "repo-B" } });
-  const toggle = screen.getByText("Project and evidence source", { selector: "summary" });
-  if (!toggle.closest("details")?.open) await click(toggle);
   await load();
   await click(prRow(1));
   expect(read.mock.lastCall?.[0].selection).toMatchObject({
@@ -503,20 +498,54 @@ it("compares an explicitly tracked off-page PR in one selected read through the 
   expect(read.mock.lastCall?.[0].selection).toMatchObject({ repositoryId: repo.id, number: 42, expected: undefined });
 });
 
-it("refreshes registered projects from both the empty and populated picker without reading GitHub", async () => {
+it("refreshes registered projects from the empty state and when the window regains focus without reading GitHub", async () => {
   const read = vi.fn();
-  const projects = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([
-    { key: projectKey, label: "Aster", path: "/example/aster" },
-  ]).mockResolvedValueOnce([
-    { key: "directory:/example/cedar", label: "Cedar", path: "/example/cedar" },
-  ]);
+  const cedar = { key: "directory:/example/cedar", label: "Cedar", path: "/example/cedar" };
+  const projects = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([aster]).mockResolvedValueOnce([aster, cedar]);
   vi.stubGlobal("pwragent", { listFactoryProjects: projects, readFactoryProject: read, openFactoryThread: vi.fn() });
   render(<FactoryWindow />);
 
   await click(await screen.findByRole("button", { name: "Refresh projects" }));
-  expect(screen.getByRole("combobox", { name: "Project" })).toHaveTextContent("Aster");
-  await click(screen.getByRole("button", { name: "Refresh projects" }));
-  expect(screen.getByRole("combobox", { name: "Project" })).toHaveTextContent("Cedar");
+  // First run opens the picker on the list it just read.
+  expect(await screen.findByRole("option", { name: /^Aster\b/ })).toBeVisible();
+  expect(screen.queryByRole("option", { name: /^Cedar\b/ })).toBeNull();
+  expect(projects).toHaveBeenCalledTimes(2);
+
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  expect(await screen.findByRole("option", { name: /^Cedar\b/ })).toBeVisible();
   expect(projects).toHaveBeenCalledTimes(3);
+  expect(read).not.toHaveBeenCalled();
+});
+
+it("opens on the project last read here and reads its origin's pull requests without a form", async () => {
+  window.localStorage.setItem("pwragent.factory.recentProjects", JSON.stringify({ [projectKey]: 2, "directory:/example/cedar": 1 }));
+  const read = vi.fn(async () => list(3));
+  const cedar = { key: "directory:/example/cedar", label: "Cedar", path: "/example/cedar", origin: { owner: "o", repository: "Cedar" } };
+  vi.stubGlobal("pwragent", { listFactoryProjects: async () => [cedar, aster], readFactoryProject: read, openFactoryThread: vi.fn() });
+  await act(async () => { render(<FactoryWindow />); });
+  // The list, then the read it starts.
+  await act(async () => {});
+  await act(async () => {});
+
+  expect(screen.getByRole("button", { name: "Project: Aster" })).toBeVisible();
+  expect(prRow(3)).toBeVisible();
+  expect(read).toHaveBeenCalledOnce();
+  expect(read).toHaveBeenCalledWith({ projectKey, repository: repo.name, candidate: undefined });
+  expect(screen.getByText(`${repo.owner}/${repo.name}`)).toBeVisible();
+  expect(screen.queryByRole("textbox", { name: /Repository/ })).toBeNull();
+});
+
+it("names a project without a GitHub origin instead of reading it", async () => {
+  const read = vi.fn();
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [{ key: projectKey, label: "Aster", path: "/example/aster" }],
+    readFactoryProject: read, openFactoryThread: vi.fn(),
+  });
+  render(<FactoryWindow />);
+
+  await click(await screen.findByRole("option", { name: /^Aster\b/ }));
+  expect(screen.getByRole("status")).toHaveTextContent("No GitHub origin");
+  expect(screen.queryByRole("button", { name: "Refresh pull requests" })).toBeNull();
+  expect(screen.queryByText("Read a local branch")).toBeNull();
   expect(read).not.toHaveBeenCalled();
 });

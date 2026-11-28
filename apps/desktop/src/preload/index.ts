@@ -126,7 +126,7 @@ import {
 } from "../shared/native-voice";
 import { USAGE_ACTIVITY_ANALYZE_CHANNEL } from "../shared/ipc";
 import {
-  FACTORY_ADMISSION_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL,
+  FACTORY_ADMISSION_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_PROJECT_READ_CHANNEL,
   FACTORY_PROJECTS_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
 } from "../shared/ipc";
 import type { FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
@@ -2817,7 +2817,6 @@ const desktopApi = Object.freeze({
   readFactoryProject: async (request: FactoryProjectReadRequest): Promise<FactoryProjectProjection> =>
     await ipcRenderer.invoke(FACTORY_PROJECT_READ_CHANNEL, request),
   listFactoryProjects: (): Promise<FactoryProjectOption[]> => ipcRenderer.invoke(FACTORY_PROJECTS_CHANNEL),
-  openFactoryWindow: (): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_WINDOW_CHANNEL),
   openFactoryThread: (reference: string): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_THREAD_CHANNEL, reference),
   readThreadFamilyPricing: async (request: ReadThreadFamilyPricingRequest): Promise<ReadThreadFamilyPricingResponse> =>
     await ipcRenderer.invoke(THREAD_FAMILY_PRICING_READ_CHANNEL, request),

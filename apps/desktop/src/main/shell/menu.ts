@@ -64,6 +64,7 @@ export type ApplicationMenuActions = {
   showLogsWindow: () => void;
   showThirdPartyNoticesWindow: () => void;
   showUsageActivityWindow: () => void;
+  showFactoryWindow: () => void;
   /** Present only while this profile serves resource checkouts. */
   showResourcesWindow?: () => void;
 };
@@ -260,11 +261,12 @@ function buildViewMenu(options: ApplicationMenuOptions): MenuItemConstructorOpti
         label: "Automations",
         click: options.actions.openAutomations,
       },
-      // Checkouts and their queues. Otherwise it is only in the sidebar's
-      // profile menu, where an operator looking at a waiting thread won't look.
+      // Checkouts and their queues, then outcomes and their decisions. Their
+      // windows open from here; the sidebar's profile menu lists profiles.
       ...(options.actions.showResourcesWindow
         ? [{ label: "Resources", click: options.actions.showResourcesWindow }]
         : []),
+      { label: "Factory", click: options.actions.showFactoryWindow },
       { type: "separator" },
       // Recovery must remain reachable when the renderer cannot draw controls.
       { label: "Reload Window", role: "reload" },

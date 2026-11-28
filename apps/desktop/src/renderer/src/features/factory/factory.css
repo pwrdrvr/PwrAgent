@@ -41,6 +41,22 @@
   margin-block-start: 12px;
 }
 
+.factory-project-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+  margin-block-start: 10px;
+  min-width: 0;
+}
+
+.factory-origin {
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
 .factory-context,
 .factory-row-reason {
   color: var(--text-muted);
@@ -93,14 +109,6 @@
 .factory-checks .settings-input {
   min-width: 0;
   width: 100%;
-}
-
-.factory-fields > .factory-actions {
-  grid-column: 1 / -1;
-}
-
-.factory-branch-fields {
-  margin-top: 10px;
 }
 
 .factory-banner {

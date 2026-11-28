@@ -7,6 +7,11 @@ export interface FactoryProjectOption {
   key: string;
   label: string;
   path: string;
+  /**
+   * The project's GitHub `origin`, read when the list was built. Absent when
+   * origin is missing or not on github.com. A read still confirms it.
+   */
+  origin?: { owner: string; repository: string };
 }
 
 export interface FactoryProjectReadRequest {

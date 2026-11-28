@@ -590,15 +590,6 @@ type SidebarProps = {
   ) => Promise<void>;
   onOpenSettings?: () => void;
   onOpenProfile?: (profile: string) => Promise<void>;
-  /** Opens the Usage Activity window: account limits and spend across instances. */
-  onOpenUsageActivity?: () => void;
-  /**
-   * Opens the Resources screen. Present only while this build serves
-   * resource checkouts, so the menu never offers a screen with nothing
-   * behind it.
-   */
-  onOpenResources?: () => void;
-  onOpenFactory?: () => void;
   /**
    * `focusComposer` is set only for a plain click from a real mouse or
    * trackpad. A keyboard or assistive-technology activation leaves focus on
@@ -941,9 +932,6 @@ export function Sidebar(props: SidebarProps) {
     onSearchAllThreads: useStableRowCallback(props.onSearchAllThreads),
     onOpenLaunchpad: useEventCallback(props.onOpenLaunchpad),
     onOpenSettings: useStableRowCallback(props.onOpenSettings),
-    onOpenUsageActivity: useStableRowCallback(props.onOpenUsageActivity),
-    onOpenResources: useStableRowCallback(props.onOpenResources),
-    onOpenFactory: useStableRowCallback(props.onOpenFactory),
     onSelectThread: useEventCallback(props.onSelectThread),
     onThreadJumpOpenChange: useStableRowCallback(props.onThreadJumpOpenChange),
     onJumpToProject: useStableRowCallback(props.onJumpToProject),
@@ -4284,63 +4272,6 @@ function SidebarContent(props: SidebarProps) {
                       </span>
                     </button>
                   ))}
-                {props.onOpenUsageActivity ? (
-                  <>
-                    <div className="thread-context-menu__separator" role="separator" />
-                    <button
-                      className="sidebar__menu-item"
-                      role="menuitem"
-                      type="button"
-                      onClick={() => {
-                        setProfileMenuOpen(false);
-                        props.onOpenUsageActivity?.();
-                      }}
-                    >
-                      <span className="sidebar__menu-item-title">Usage Activity</span>
-                      <span className="sidebar__menu-item-detail">
-                        Account limits and spend across instances
-                      </span>
-                    </button>
-                  </>
-                ) : null}
-                {props.onOpenResources || props.onOpenFactory ? (
-                  <>
-                    {props.onOpenUsageActivity ? null : (
-                      <div className="thread-context-menu__separator" role="separator" />
-                    )}
-                    {props.onOpenResources ? (
-                      <button
-                        className="sidebar__menu-item"
-                        data-testid="profile-menu-resources"
-                        role="menuitem"
-                        type="button"
-                        onClick={() => {
-                          setProfileMenuOpen(false);
-                          props.onOpenResources?.();
-                        }}
-                      >
-                        <span className="sidebar__menu-item-title">Resources</span>
-                        <span className="sidebar__menu-item-detail">
-                          Open the checkout and queue window
-                        </span>
-                      </button>
-                    ) : null}
-                    {props.onOpenFactory ? (
-                      <button
-                        className="sidebar__menu-item"
-                        role="menuitem"
-                        type="button"
-                        onClick={() => {
-                          setProfileMenuOpen(false);
-                          props.onOpenFactory?.();
-                        }}
-                      >
-                        <span className="sidebar__menu-item-title">Factory</span>
-                        <span className="sidebar__menu-item-detail">Outcomes and decision evidence</span>
-                      </button>
-                    ) : null}
-                  </>
-                ) : null}
               </div>
             ) : null}
           </div>

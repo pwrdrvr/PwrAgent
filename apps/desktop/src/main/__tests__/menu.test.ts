@@ -69,6 +69,7 @@ function buildTemplate(
       showLogsWindow: vi.fn(),
       showThirdPartyNoticesWindow: vi.fn(),
       showUsageActivityWindow: vi.fn(),
+      showFactoryWindow: vi.fn(),
       ...options?.actions,
     },
   });
@@ -159,9 +160,16 @@ describe("buildApplicationMenuTemplate", () => {
     expect(allItems(buildTemplate(false, { isMac })).some((item) => item.label === "Resources")).toBe(false);
     const showResourcesWindow = vi.fn();
     const template = buildTemplate(false, { isMac, actions: { showResourcesWindow } });
-    expect(flatten(submenuItems(template, "View")).slice(0, 4)).toEqual(["Search Threads", "Automations", "Resources", "---"]);
+    expect(flatten(submenuItems(template, "View")).slice(0, 5)).toEqual(["Search Threads", "Automations", "Resources", "Factory", "---"]);
     click(allItems(template), "Resources");
     expect(showResourcesWindow).toHaveBeenCalledOnce();
+  });
+
+  it.each([true, false])("opens Factory from View (macOS: %s)", (isMac) => {
+    const showFactoryWindow = vi.fn();
+    const template = buildTemplate(false, { isMac, actions: { showFactoryWindow } });
+    click(submenuItems(template, "View"), "Factory");
+    expect(showFactoryWindow).toHaveBeenCalledOnce();
   });
 
   it.each([true, false])("offers one literal paste command on CmdOrCtrl+Shift+V (macOS: %s)", (isMac) => {
@@ -226,6 +234,7 @@ describe("buildApplicationMenuTemplate", () => {
       expect(flatten(submenuItems(template, "View"))).toEqual([
         "Search Threads",
         "Automations",
+        "Factory",
         "---",
         "Reload Window",
         "---",
@@ -274,6 +283,7 @@ describe("buildApplicationMenuTemplate", () => {
       expect(flatten(submenuItems(template, "View"))).toEqual([
         "Search Threads",
         "Automations",
+        "Factory",
         "---",
         "Reload Window",
         "---",
@@ -322,7 +332,7 @@ describe("buildApplicationMenuTemplate", () => {
     (isMac) => {
       const view = flatten(submenuItems(buildTemplate(true, { isMac }), "View"));
 
-      expect(view.slice(3, 7)).toEqual([
+      expect(view.slice(4, 8)).toEqual([
         "Reload Window",
         "role:forceReload",
         "role:toggleDevTools",
@@ -402,6 +412,7 @@ describe("buildApplicationMenuTemplate", () => {
       showAbout: vi.fn(),
       showLogsWindow: vi.fn(),
       showUsageActivityWindow: vi.fn(),
+      showFactoryWindow: vi.fn(),
     };
     // No window titled "Logs", or the Window menu's row for it answers first.
     const items = allItems(
@@ -419,6 +430,7 @@ describe("buildApplicationMenuTemplate", () => {
     click(items, "Search Threads");
     click(items, "Thread Maintenance…");
     click(items, "Automations");
+    click(items, "Factory");
     click(items, "PwrAgent Documentation");
     click(items, "Replay Onboarding…");
     click(items, "Report an Issue…");

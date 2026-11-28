@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import type {
   FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest,
   FactoryEvidenceSnapshot,
@@ -9,7 +9,8 @@ import { useDismissableLayer } from "../../lib/useDismissableLayer";
 import { BrandLockup } from "../chrome/BrandLockup";
 import { FactoryDecisionDrawer } from "./FactoryDecisionDrawer";
 import { FactoryObservationTime } from "./FactoryObservationTime";
-import { FactoryProjectForm } from "./FactoryProjectForm";
+import { FactoryBranchForm, FactoryProjectBar } from "./FactoryProjectForm";
+import { readFactoryRecents, recordFactoryRecent } from "./factory-recents";
 import { FACTORY_LANES, factoryRows, type FactoryRow } from "./factory-board";
 import { useFactoryReads } from "./useFactoryReads";
 import "./factory.css";
@@ -43,6 +44,14 @@ export function FactoryWindow() {
     setListError(false);
     setRetry((value) => value + 1);
   }
+  // A project registered in the main window appears when Factory is next
+  // focused, without a button for it.
+  useEffect(() => {
+    if (!list) return undefined;
+    const relist = () => setRetry((value) => value + 1);
+    window.addEventListener("focus", relist);
+    return () => window.removeEventListener("focus", relist);
+  }, [list]);
 
   const refresh = (
     <button className="button button--secondary" type="button" onClick={refreshProjects} disabled={listing}>
@@ -62,7 +71,7 @@ export function FactoryWindow() {
         <p className="factory-initial" role="status">Factory is unavailable in this window.</p>
       ) : projects?.length ? (
         <FactoryBoard projects={projects} read={api.readFactoryProject} openThread={api.openFactoryThread}
-          refresh={refresh} listError={listError} />
+          listError={listError} />
       ) : projects || listError ? (
         <div className="factory-initial">
           <h1>Factory board</h1>
@@ -83,12 +92,18 @@ function FactoryBoard(props: {
   projects: FactoryProjectOption[];
   read: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
   openThread: (reference: string) => Promise<void>;
-  refresh: ReactNode;
   listError: boolean;
 }) {
   const reads = useFactoryReads(props.read);
   const { error, pending, readPr, readScope } = reads;
-  const label = props.projects.find((project) => project.key === reads.board?.scope.projectKey)?.label;
+  const [recents, setRecents] = useState(readFactoryRecents);
+  // Opens on the project last read here, so the board is never a blank form.
+  const [projectKey, setProjectKey] = useState(() => [...recents].sort((left, right) => right[1] - left[1])
+    .map(([key]) => props.projects.find((project) => project.key === key && project.origin))
+    .find(Boolean)?.key);
+  const project = props.projects.find((candidate) => candidate.key === projectKey);
+  const scope = project?.origin ? { projectKey: project.key, repository: project.origin.repository } : undefined;
+  const label = props.projects.find((candidate) => candidate.key === reads.board?.scope.projectKey)?.label;
   const board = label === undefined ? undefined : reads.board;
   const [online, setOnline] = useState(() => navigator.onLine);
   const [selection, setSelection] = useState<Selection>();
@@ -97,6 +112,12 @@ function FactoryBoard(props: {
   const queueRef = useRef<HTMLElement>(null);
   const restore = useRef<Selection | undefined>(undefined);
   const attempted = useRef<Selection | undefined>(undefined);
+  const opened = useRef(false);
+  useEffect(() => {
+    if (opened.current || !scope) return;
+    opened.current = true;
+    void readScope(scope);
+  }, [readScope, scope]);
   useEffect(() => {
     const change = () => setOnline(navigator.onLine);
     window.addEventListener("online", change);
@@ -151,23 +172,37 @@ function FactoryBoard(props: {
       <header className="factory-heading">
         <div>
           <h1>Factory board</h1>
-          <p>{board
-            ? `${label} · ${board.repository.owner}/${board.repository.name}`
-            : "Select a registered project and repository."}</p>
+          <FactoryProjectBar projects={props.projects} selected={project} recents={recents} busy={pending}
+            confirmed={board?.scope.projectKey === projectKey ? board?.repository : undefined}
+            online={online}
+            onSelect={(next) => {
+              setProjectKey(next.key);
+              setRecents(recordFactoryRecent(next.key));
+              setSelection(undefined);
+              if (next.origin && navigator.onLine) {
+                opened.current = true;
+                void readScope({ projectKey: next.key, repository: next.origin.repository });
+              }
+            }}
+            onRefresh={() => {
+              if (scope) void readScope(scope);
+            }} />
         </div>
         {board?.inventory ? (
           <FactoryObservationTime label="Pull request inventory observed" value={board.inventory.authority.observedAt} />
         ) : null}
       </header>
-      <details className="factory-scope" open={!board}>
-        <summary>Project and evidence source</summary>
-        <FactoryProjectForm projects={props.projects} busy={pending} online={online} refresh={props.refresh}
-          observedRepository={board && repositoryId ? { scope: board.scope, id: repositoryId } : undefined}
-          onRead={(scope, candidate) => {
-            setSelection(undefined);
-            void readScope(scope, candidate);
-          }} />
-      </details>
+      {scope ? (
+        <details className="factory-scope">
+          <summary>Read a local branch</summary>
+          <FactoryBranchForm scope={scope} busy={pending}
+            observedRepository={board && repositoryId ? { scope: board.scope, id: repositoryId } : undefined}
+            onRead={(branchScope, candidate) => {
+              setSelection(undefined);
+              void readScope(branchScope, candidate);
+            }} />
+        </details>
+      ) : null}
 
       {props.listError ? <p className="factory-banner" role="alert">Could not load registered projects.</p> : null}
       {!online ? <p className="factory-banner">Network offline. Local branch evidence is still available.</p> : null}

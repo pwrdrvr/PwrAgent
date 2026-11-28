@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { SqliteThreadReviewStorage } from "@pwragent/sqlite-storage/thread-review-storage-sqlite";
 import type { ElectronApplication } from "@playwright/test";
 import { StateDb } from "../../src/main/state/state-db";
+import { clickApplicationMenuItem } from "./application-menu";
 import { expect, type Page } from "./electron-test";
 import { seedProfileOverlayState } from "./overlay-state-seeding";
 import { stateDbPathForHomeRoot } from "./readme-state-seeding";
@@ -61,19 +62,18 @@ export async function seedFactoryBoard(homeRoot: string) {
   return { worktree, head, base, mergeBase };
 }
 
+/** Opens Factory from View, then picks Aster from the picker a first run opens with. */
 export async function openFactoryBoard(app: { window: Page; electronApp: ElectronApplication }) {
-  const profile = app.window.getByRole("button", { name: /^Open PwrAgent profile menu:/ });
-  await profile.click();
-  const menu = app.window.locator(".sidebar__menu--profile");
-  await expect(menu).toBeVisible();
-  const entry = menu.getByRole("menuitem", { name: /^Factory/ });
+  await expect(app.window.getByRole("button", { name: /^Open PwrAgent profile menu:/ })).toBeVisible();
   const nextWindow = app.electronApp.waitForEvent("window");
-  await entry.click();
+  await clickApplicationMenuItem(app.electronApp, "View", "Factory");
   const factory = await nextWindow;
   await expect(factory).toHaveURL(/#factory$/);
   await expect(factory.getByRole("heading", { name: "Factory board" })).toBeVisible();
-  await expect(factory.getByText("Aster", { exact: true })).toBeVisible();
-  await factory.getByLabel("Repository name", { exact: true }).fill(factoryRepositoryName);
+  const picker = factory.getByRole("dialog", { name: "Project picker", exact: true });
+  await picker.getByRole("option", { name: /^Aster\b/ }).click();
+  await expect(factory.getByRole("button", { name: "Project: Aster", exact: true })).toBeVisible();
+  await expect(factory.getByText(`${factoryRepositoryOwner}/${factoryRepositoryName}`, { exact: true })).toBeVisible();
   return factory;
 }
 

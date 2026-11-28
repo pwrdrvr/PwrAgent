@@ -14,7 +14,7 @@ const captureDir = process.env.PWRAGENT_FACTORY_CAPTURE_DIR;
 const before = process.env.PWRAGENT_FACTORY_CAPTURE_BASELINE === "1";
 
 for (const theme of (captureDir ? ["dark", "light"] : ["dark"]) as ("dark" | "light")[]) {
-  test(`opens Factory from the profile menu and follows owner evidence (${theme})`, async () => {
+  test(`opens Factory from View and follows owner evidence (${theme})`, async () => {
     let seed: Awaited<ReturnType<typeof seedFactoryBoard>>;
     const app = await launchElectronApp({
       fixturePath,
@@ -27,11 +27,6 @@ for (const theme of (captureDir ? ["dark", "light"] : ["dark"]) as ("dark" | "li
     try {
       const { worktree, head, base } = seed!;
       const factory = await openFactoryBoard(app);
-      if (!before) {
-        const refresh = factory.getByRole("button", { name: "Refresh projects", exact: true });
-        await refresh.click();
-        await expect(refresh).toBeEnabled();
-      }
       await factory.getByText("Read a local branch", { exact: true }).click();
       await factory.getByRole("combobox", { name: "Tracking record", exact: true }).click();
       await factory.getByRole("option", { name: "Linear issue", exact: true }).click();
@@ -42,7 +37,7 @@ for (const theme of (captureDir ? ["dark", "light"] : ["dark"]) as ("dark" | "li
       const row = queue.getByRole("button", { name: /^fix\/keyboard-focus\b/ });
       await expect(row).toBeVisible();
       await expect(row).toHaveAttribute("data-row-key", `linear:${issue}`);
-      await expect(factory.getByText(`Aster · ${before ? "pwrdrvr" : repositoryOwner}/${factoryRepositoryName}`, { exact: true })).toBeVisible();
+      await expect(factory.getByText(`${before ? "pwrdrvr" : repositoryOwner}/${factoryRepositoryName}`, { exact: true })).toBeVisible();
       const suffix = `${theme}-${before ? "before" : "after"}.png`;
       if (captureDir) {
         await mkdir(captureDir, { recursive: true });

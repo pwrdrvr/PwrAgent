@@ -96,6 +96,7 @@ import {
   type ThreadPendingWakesResponse,
 } from "@pwragent/shared/contracts/thread-pending-wakes";
 import { findRemoteHomeDirectoryIndex } from "@pwragent/shared/federation-project-match";
+import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import {
   buildThreadPendingWakes,
   stopThreadPendingWake,
@@ -3918,14 +3919,21 @@ class DesktopAppServerService {
     });
   }
 
-  async listFactoryProjects() {
-    const projects = await this.getOverlayStore().listDirectoryLaunchpads();
-    return projects.flatMap((project) =>
+  async listFactoryProjects(): Promise<FactoryProjectOption[]> {
+    const projects = (await this.getOverlayStore().listDirectoryLaunchpads()).flatMap((project) =>
       project.directoryKind === "directory" && project.registeredAt !== undefined
         && project.directoryPath && project.federationTarget?.scope !== "remote"
         ? [{ key: project.directoryKey, label: project.directoryLabel, path: project.directoryPath }]
         : [],
     );
+    // The operator picks a project, not a repository name: origin names it.
+    // One `git remote get-url` per registered project, as a read does.
+    return await Promise.all(projects.map(async (project) => {
+      const origin = await readFactoryOrigin(project.path).catch(() => undefined);
+      return origin?.host === "github.com" && !origin.owner.includes("/")
+        ? { ...project, origin: { owner: origin.owner, repository: origin.repo } }
+        : project;
+    }));
   }
 
   getForgeCiClient(): ForgeCiClient {

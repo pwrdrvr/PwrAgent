@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import type { BrowserWindow } from "electron";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
-  FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
+  FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL,
 } from "../../shared/ipc";
 import { disposeFactoryIpcHandlers, registerFactoryIpcHandlers } from "../shell/ipc/factory-ipc";
 import { registerWindowChannels, WINDOW_KIND_FACTORY, WINDOW_KIND_MAIN } from "../shell/window-channels";
@@ -11,7 +11,6 @@ type Invoke = { sender: { mainFrame: object }; senderFrame: object | undefined }
 
 const mocks = vi.hoisted(() => ({
   handlers: new Map<string, (event: Invoke, request?: unknown) => unknown>(),
-  showFactoryWindow: vi.fn(),
   primary: vi.fn(),
   route: vi.fn(),
 }));
@@ -22,7 +21,6 @@ vi.mock("electron", () => ({
     removeHandler: (name: string) => mocks.handlers.delete(name),
   },
 }));
-vi.mock("../shell/factory-window", () => ({ showFactoryWindow: mocks.showFactoryWindow }));
 vi.mock("../shell/primary-main-window", () => ({ primaryMainWindowWebContents: mocks.primary }));
 vi.mock("../shell/window-show-thread", () => ({ requestShowThread: mocks.route }));
 
@@ -74,12 +72,6 @@ it("limits reads, enumeration and window creation to their authorized top-level 
     expect(() => invoke(FACTORY_PROJECTS_CHANNEL, denied)).toThrow("Factory window");
   }
   expect(list).toHaveBeenCalledOnce();
-
-  invoke(FACTORY_OPEN_WINDOW_CHANNEL, local);
-  for (const denied of [factory, remote, mainSubframe]) {
-    expect(() => invoke(FACTORY_OPEN_WINDOW_CHANNEL, denied)).toThrow("local main window");
-  }
-  expect(mocks.showFactoryWindow).toHaveBeenCalledOnce();
 });
 
 it("routes only local anchored evidence from the Factory top frame, without a fallback window", () => {
