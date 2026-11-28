@@ -1068,6 +1068,35 @@ registerSharedAudit({
   },
 });
 
+registerSharedAudit({
+  key: "agent-notifications",
+  title: "agent notices bell and Notifications list have no violations",
+  launch: (appearance) => launchAuditApp({
+    ...appearance,
+    fixturePath: path.resolve(specDir, "fixtures/agent-notifications/replay.fixture.json"),
+    env: NO_FORGE_ACCESS,
+  }),
+  exercise: async ({ window, advance }, scan) => {
+    await window.locator('.thread-row-shell[data-thread-key="codex:notice-focused"]').first().click();
+    await advance({ stepId: "started" });
+    await advance({ stepId: "notice-now" });
+    await advance({ stepId: "notice-later" });
+
+    const bell = window.getByTestId("agent-notifications-button").first();
+    await expect(bell).toHaveAccessibleName("Notifications, 1 unread, 1 scheduled");
+    await bell.click();
+    const list = window.getByTestId("agent-notifications-popover")
+      .and(window.getByRole("dialog", { name: "Notifications", exact: true }));
+    await expect(list).toBeVisible();
+    await expect(list.getByRole("region", { name: "Unread", exact: true }))
+      .toContainText("Review the 2.4 changelog");
+    await expect(list.getByRole("region", { name: "Scheduled", exact: true }))
+      .toContainText("Check the nightly benchmark");
+    // Scan the window because the dialog is portalled outside the bell's subtree.
+    await scan(window, "agent notices bell and Notifications list");
+  },
+});
+
 for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
   // Tangerine keeps its original titles so its results stay comparable.
   const colorThemeLabel = colorTheme ? `, ${colorTheme}` : "";

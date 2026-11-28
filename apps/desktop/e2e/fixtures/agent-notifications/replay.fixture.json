@@ -1,0 +1,121 @@
+{
+  "metadata": {
+    "backend": "codex",
+    "scenario": "agent-notification-toast"
+  },
+  "steps": [
+    {
+      "id": "initialize",
+      "kind": "response",
+      "method": "initialize",
+      "result": {
+        "serverInfo": {
+          "name": "Replay Codex",
+          "version": "1.0.0"
+        },
+        "methods": [
+          "thread/list"
+        ]
+      }
+    },
+    {
+      "id": "threads",
+      "kind": "response",
+      "method": "thread/list",
+      "result": [
+        {
+          "id": "notice-focused",
+          "title": "Router cleanup before the 2.4 cut",
+          "titleSource": "explicit",
+          "source": "codex",
+          "executionMode": "default",
+          "linkedDirectories": [],
+          "inbox": {
+            "inInbox": true
+          },
+          "updatedAt": 1760000000200
+        },
+        {
+          "id": "notice-source",
+          "title": "Release notes draft",
+          "titleSource": "explicit",
+          "source": "codex",
+          "executionMode": "default",
+          "linkedDirectories": [],
+          "inbox": {
+            "inInbox": true
+          },
+          "updatedAt": 1760000000100
+        }
+      ]
+    },
+    {
+      "id": "read",
+      "kind": "response",
+      "method": "thread/read",
+      "result": {
+        "entries": [],
+        "messages": [],
+        "pagination": {
+          "supportsPagination": false,
+          "hasPreviousPage": false
+        }
+      }
+    },
+    {
+      "id": "started",
+      "kind": "notification",
+      "notification": {
+        "method": "turn/started",
+        "params": {
+          "threadId": "notice-source",
+          "turn": {
+            "id": "turn-notice-1",
+            "status": "inProgress"
+          }
+        }
+      }
+    },
+    {
+      "id": "notice-now",
+      "kind": "request",
+      "request": {
+        "method": "item/tool/call",
+        "params": {
+          "threadId": "notice-source",
+          "turnId": "turn-notice-1",
+          "callId": "call-notice-now",
+          "requestId": "request-notice-now",
+          "namespace": "pwragent",
+          "tool": "notify_operator",
+          "arguments": {
+            "action": "send",
+            "title": "Review the 2.4 changelog",
+            "body": "You asked me to remind you: the changelog draft is ready for a read before the cut."
+          }
+        }
+      }
+    },
+    {
+      "id": "notice-later",
+      "kind": "request",
+      "request": {
+        "method": "item/tool/call",
+        "params": {
+          "threadId": "notice-source",
+          "turnId": "turn-notice-1",
+          "callId": "call-notice-later",
+          "requestId": "request-notice-later",
+          "namespace": "pwragent",
+          "tool": "notify_operator",
+          "arguments": {
+            "action": "send",
+            "title": "Check the nightly benchmark",
+            "body": "The nightly benchmark finishes around six. Compare it with last week's run.",
+            "delayMinutes": 120
+          }
+        }
+      }
+    }
+  ]
+}
