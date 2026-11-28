@@ -101,7 +101,7 @@ export class FactoryBranchReview {
           ? buildThreadUrl({ backend: "codex", threadId: approval.target.threadId, messageId: sourceKey }) : undefined,
       };
     };
-    if (action === "status" || previous) {
+    if (action === "status" || (previous && previous.result !== "refused")) {
       if (previous?.turnId && previous.reviewerThreadId && !previous.result && previous.runtimeId !== ports.runtimeId) {
         const artifact = await ports.readResult(approval.target.threadId, previous.turnId);
         const recovered = artifact?.pinnedBranchReview;
@@ -138,7 +138,8 @@ export class FactoryBranchReview {
           if (!sameOwner(ports.owner(), approval.owner) || !latest?.active || latest.worktree?.path !== worktree
             || latest.project.common !== revision.project.common
             || latest.headOid !== candidate.headOid || latest.baseOid !== candidate.baseOid || !await readOrigins(worktree)
-            || await verifyFactoryReviewRange(worktree, candidate.headOid, candidate.baseOid) !== mergeBase) {
+            || await verifyFactoryReviewRange(worktree, candidate.headOid, candidate.baseOid) !== mergeBase
+            || !sameOwner(ports.owner(), approval.owner)) {
             throw new Error("The Factory candidate moved before the review could start.");
           }
           readyToDispatch = true;

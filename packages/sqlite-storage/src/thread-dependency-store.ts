@@ -72,6 +72,13 @@ export class ThreadDependencyStore {
     ).all());
   }
 
+  activeMergeHolds(): ThreadDependency[] {
+    return this.decode(this.db.prepare(`
+      SELECT payload FROM thread_dependencies INDEXED BY idx_thread_dependencies_merge_holds
+      WHERE status IN ('waiting', 'ready') AND json_extract(payload, '$.holdMerge') = 1
+    `).all());
+  }
+
   list(backend: string, threadId: string): ThreadDependency[] {
     return this.decode(this.db.prepare(
       "SELECT payload FROM thread_dependencies WHERE backend = ? AND thread_id = ? ORDER BY CASE WHEN status IN ('waiting', 'ready', 'dispatching') THEN 0 ELSE 1 END, created_at DESC LIMIT 132",

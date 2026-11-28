@@ -57,7 +57,7 @@ export function assertFactoryProjectAllowsQueue(projectKey: string, threadId: st
   assertProjectAllowsQueue({ label: projectKey, automation: projects.get(projectKey) }, identity, labels);
   if (threadProject && threadProject.directoryKey !== projectKey) assertProjectAllowsQueue(threadProject, identity, labels);
   const dependencies = createThreadDependencyStorage();
-  assertMergeNotHeld(dependencies.active(), { ...thread, pullRequest },
+  assertMergeNotHeld(dependencies.activeMergeHolds(), { ...thread, pullRequest },
     (owner) => getDesktopOverlayStore().readThreadPullRequestUrls(owner));
 }
 
