@@ -1,0 +1,97 @@
+name: Windows Factory lane matched comparison
+
+on:
+  push:
+    branches: [experiment/ci-windows-factory-lane-pair]
+
+permissions:
+  contents: read
+
+jobs:
+  factory-lane:
+    name: Factory lane (${{ matrix.first }} first)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - first: baseline
+            second: seed-reuse
+          - first: seed-reuse
+            second: baseline
+    steps:
+      - name: Checkout pinned benchmark
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Node.js and dependencies
+        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        timeout-minutes: 10
+        with:
+          node-version: "^24.22.1"
+          working-directory: .
+          cache-electron: "true"
+
+      - name: Record runner model
+        shell: bash
+        run: |
+          node --input-type=module -e 'import os from "node:os"; console.log(JSON.stringify({ model: os.cpus()[0]?.model, parallelism: os.availableParallelism(), release: os.release(), node: process.version }));'
+
+      - name: Test first variant (${{ matrix.first }})
+        id: first
+        continue-on-error: true
+        timeout-minutes: 20
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.first }}
+          PWRAGENT_UNBORN_WORKSPACE_TRACE: "1"
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: bash .github/experiments/windows-test-cost/run-factory-lane.sh "$VARIANT"
+
+      - name: Verify first variant completed
+        if: steps.first.outcome == 'success'
+        run: node scripts/ci/run-retry-failures.mjs unit-verify
+
+      - name: Test second variant (${{ matrix.second }})
+        id: second
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 20
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.second }}
+          PWRAGENT_UNBORN_WORKSPACE_TRACE: "1"
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: bash .github/experiments/windows-test-cost/run-factory-lane.sh "$VARIANT"
+
+      - name: Verify second variant completed
+        if: steps.second.outcome == 'success'
+        run: node scripts/ci/run-retry-failures.mjs unit-verify
+
+      - name: Compare native case inventories
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          FIRST: ${{ steps.first.outcome }}
+          SECOND: ${{ steps.second.outcome }}
+        run: |
+          test "$FIRST" = success && test "$SECOND" = success || exit 1
+          script=.github/experiments/windows-test-cost/summarize.mjs
+          results="$RUNNER_TEMP/windows-factory-lane-pair"
+          node "$script" "$results/baseline" lane > "$results/baseline-inventory.txt"
+          node "$script" "$results/seed-reuse" lane > "$results/seed-reuse-inventory.txt"
+          diff "$results/baseline-inventory.txt" "$results/seed-reuse-inventory.txt"
+          cat "$results/baseline-inventory.txt"
+
+      - name: Upload first attempts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-factory-pair-${{ matrix.first }}-first
+          path: ${{ runner.temp }}/windows-factory-lane-pair/
+          if-no-files-found: error
+          retention-days: 7
