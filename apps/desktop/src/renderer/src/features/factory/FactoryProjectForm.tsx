@@ -23,6 +23,7 @@ export function FactoryProjectBar(props: {
   online: boolean;
   onSelect: (project: FactoryProjectOption) => void;
   onRefresh: () => void;
+  adding?: AddProjectState;
 }) {
   const directories = props.projects.map((project) => ({
     key: project.key, kind: "directory" as const, label: project.label, path: project.path,
@@ -34,6 +35,7 @@ export function FactoryProjectBar(props: {
     <div className="factory-project-bar">
       <ProjectPicker value={value} directories={directories} portal defaultOpen={!props.selected} emptyLabel="Choose a project"
         disabled={props.busy}
+        onPickFromDisk={props.adding?.add} picking={props.adding?.busy} pickError={props.adding?.error}
         onSelect={(directory) => {
           const project = props.projects.find((candidate) => candidate.key === directory.key);
           if (project) props.onSelect(project);
@@ -54,6 +56,9 @@ export function FactoryProjectBar(props: {
     </div>
   );
 }
+
+/** Registers a folder through the composer's dialog, then names the project it became. */
+export type AddProjectState = { add: () => void; busy: boolean; error?: string };
 
 export function FactoryBranchForm(props: {
   scope?: FactoryScope;

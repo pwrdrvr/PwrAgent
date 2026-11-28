@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import type {
-  FactoryBranchSelection, FactoryEvidenceSnapshot, FactoryProjectProjection, FactoryProjectReadRequest,
+  FactoryBranchSelection, FactoryChangeSummary, FactoryEvidenceSnapshot, FactoryProjectProjection, FactoryProjectReadRequest,
 } from "@pwragent/shared/factory-projection";
 import type { FactoryScope } from "./FactoryProjectForm";
 import type { FactoryBranchRow, FactoryRevision } from "./factory-board";
@@ -13,6 +13,8 @@ type PrInputs = {
 };
 type PrRead = Pick<PrInputs, "expected" | "checks"> & {
   evidence?: FactoryEvidenceSnapshot;
+  /** The selected PR's changed files and visual proof, the inputs to its landing risk. */
+  change?: FactoryChangeSummary;
   observedAt?: number;
   unavailable?: "missing" | "mismatch";
 };
@@ -184,6 +186,7 @@ export function useFactoryReads(read: ReadProject) {
       verifiedInputs.current?.prs.set(number, { expected: baseline, checks: requiredChecks });
       next.details.set(number, {
         evidence: observed, observedAt: observed ? result.authority.observedAt : undefined,
+        change: result.selected?.kind === "observed" ? result.selected.change : undefined,
         expected: baseline, checks: requiredChecks,
         unavailable: observed ? undefined : result.candidate?.publication === "mismatch" ? "mismatch" : "missing",
       });

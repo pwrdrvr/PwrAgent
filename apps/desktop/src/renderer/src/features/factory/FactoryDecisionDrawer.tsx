@@ -1,13 +1,17 @@
 import { useState, type RefObject } from "react";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
-import type { FactoryEvidenceSnapshot, FactoryReceiptProjection } from "@pwragent/shared/factory-projection";
+import type { FactoryChangeSummary, FactoryEvidenceSnapshot, FactoryReceiptProjection } from "@pwragent/shared/factory-projection";
 import type { FactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import { FactoryObservationTime } from "./FactoryObservationTime";
-import { RECEIPT_STATUS, revisionNotice, trackingLabel, type FactoryRevision, type FactoryRow } from "./factory-board";
+import { FactoryTrackView } from "./FactoryTrackView";
+import { factoryTrack, RECEIPT_STATUS, revisionNotice, trackingLabel, type FactoryRevision, type FactoryRow } from "./factory-board";
+import { landingRisk, RISK_LABELS, type RiskBand } from "./factory-landing-risk";
 
 export function FactoryDecisionDrawer(props: {
   row: FactoryRow;
   evidence?: FactoryEvidenceSnapshot;
+  /** The selected PR's changed files, read with its evidence. */
+  change?: FactoryChangeSummary;
   expected?: FactoryRevision;
   checks?: string[];
   unavailable?: "missing" | "mismatch";
@@ -29,6 +33,8 @@ export function FactoryDecisionDrawer(props: {
     ? { headOid: row.branch.headOid, baseOid: row.branch.baseOid }
     : undefined);
   const stale = evidence && revisionNotice(evidence.revisionState);
+  const moved = !!row.compared || (!!evidence && evidence.revisionState !== "current")
+    || (!!expected && !!revision && (expected.headOid !== revision.headOid || expected.baseOid !== revision.baseOid));
   return (
     <aside className="factory-drawer" id="factory-drawer" aria-labelledby="factory-outcome-title" ref={props.drawerRef}>
       <div className="factory-drawer-top">
@@ -36,6 +42,7 @@ export function FactoryDecisionDrawer(props: {
         <button className="button button--secondary" type="button" onClick={props.onClose}>Back to board</button>
       </div>
       <h2 id="factory-outcome-title" tabIndex={-1} ref={props.titleRef}>{row.title}</h2>
+      <FactoryTrackView track={factoryTrack({ ...row, evidence: evidence ?? row.evidence })} />
       <p className="factory-reason"><strong>{row.lane}</strong> · {row.reason}</p>
       {row.branch ? <TrackingRecord item={row.branch.workItem} /> : null}
       {stale && stale !== row.reason ? <p className="factory-warning">{stale}</p> : null}
@@ -44,21 +51,28 @@ export function FactoryDecisionDrawer(props: {
           ? "The selected PR does not match the local branch and target."
           : "GitHub did not confirm this selection."}</p>
       ) : null}
-      {revision ? (
-        <dl className="factory-revisions">
-          <Revision label={row.pr ? "PR head" : "Local head"} value={revision.headOid} />
-          <Revision label={row.pr ? "Target base" : "Local base"} value={revision.baseOid} />
-          {expected && expected.headOid !== revision.headOid ? <Revision label="Earlier head" value={expected.headOid} /> : null}
-          {expected && expected.baseOid !== revision.baseOid ? <Revision label="Earlier base" value={expected.baseOid} /> : null}
-        </dl>
+      {revision || row.compared || evidence?.mergeCommitOid ? (
+        // Open when a revision moved: then the object IDs are the story.
+        <details className="factory-revisions-fold" open={moved}>
+          <summary>Revisions{revision?.headOid ? ` · head ${revision.headOid.slice(0, 7)}` : ""}</summary>
+          {revision ? (
+            <dl className="factory-revisions">
+              <Revision label={row.pr ? "PR head" : "Local head"} value={revision.headOid} />
+              <Revision label={row.pr ? "Target base" : "Local base"} value={revision.baseOid} />
+              {expected && expected.headOid !== revision.headOid ? <Revision label="Earlier head" value={expected.headOid} /> : null}
+              {expected && expected.baseOid !== revision.baseOid ? <Revision label="Earlier base" value={expected.baseOid} /> : null}
+            </dl>
+          ) : null}
+          {row.compared ? (
+            <dl className="factory-revisions">
+              <Revision label="Published head at comparison" value={row.compared.headOid} />
+              <Revision label="Published target at comparison" value={row.compared.baseOid} />
+            </dl>
+          ) : null}
+          {evidence?.mergeCommitOid ? <dl className="factory-revisions"><Revision label="Merge commit" value={evidence.mergeCommitOid} /></dl> : null}
+        </details>
       ) : null}
-      {row.compared ? (
-        <dl className="factory-revisions">
-          <Revision label="Published head at comparison" value={row.compared.headOid} />
-          <Revision label="Published target at comparison" value={row.compared.baseOid} />
-        </dl>
-      ) : null}
-      {evidence?.mergeCommitOid ? <dl className="factory-revisions"><Revision label="Merge commit" value={evidence.mergeCommitOid} /></dl> : null}
+      {row.pr && props.change ? <LandingRisk change={props.change} evidence={evidence} /> : null}
 
       <section className="factory-drawer-section" aria-label="Available actions">
         <h3>Available actions</h3>
@@ -111,6 +125,44 @@ export function FactoryDecisionDrawer(props: {
     setNavigationError("");
     void props.openThread(reference).catch(() => setNavigationError("Could not open the evidence thread."));
   }
+}
+
+const BAND_LABEL: Record<RiskBand, string> = { low: "Low", medium: "Medium", high: "High" };
+
+function LandingRisk(props: { change: FactoryChangeSummary; evidence?: FactoryEvidenceSnapshot }) {
+  const risk = landingRisk(props.change, props.evidence);
+  const [lower, upper] = risk.range.bands;
+  const band = lower === upper ? BAND_LABEL[lower] : `${BAND_LABEL[lower]} to ${BAND_LABEL[upper].toLowerCase()}`;
+  const low = risk.range.low.toFixed(2);
+  const high = risk.range.high.toFixed(2);
+  return (
+    <section className="factory-drawer-section" aria-label="Landing risk">
+      <h3>Landing risk</h3>
+      <p className="factory-risk-band">
+        <strong>{band}</strong>
+        <span>Score {low === high ? low : `${low} to ${high}`} of 3</span>
+      </p>
+      <dl className="factory-risk">
+        {risk.findings.map((finding) => (
+          <div key={finding.category}>
+            <dt>{RISK_LABELS[finding.category]}</dt>
+            <dd>
+              <span className="factory-risk-verdict" data-points={finding.points}>{finding.verdict}</span>
+              {finding.reason}
+            </dd>
+          </div>
+        ))}
+      </dl>
+      {risk.sensitive.length ? (
+        <>
+          <h4>Sensitive paths</h4>
+          <ul className="factory-sensitive">
+            {risk.sensitive.map((entry) => <li key={entry.path}>{entry.path} · {entry.kind}</li>)}
+          </ul>
+        </>
+      ) : null}
+    </section>
+  );
 }
 
 const ciLabels: Record<FactoryEvidenceSnapshot["ci"], string> = {

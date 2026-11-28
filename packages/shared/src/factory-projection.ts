@@ -55,6 +55,33 @@ export interface FactoryProjectPullRequest {
   firstParty: boolean;
   /** First-party head and target, or null when GitHub could not confirm the pair. */
   revision?: { headOid: string; baseOid: string } | null;
+  /** Present on inventory rows only, never on a selected PR's evidence. */
+  activity?: FactoryPullRequestActivity;
+}
+
+/**
+ * What GitHub reported for an inventory row in the same request as the list.
+ * It sorts the board before any row is opened. It is never clearance.
+ */
+export interface FactoryPullRequestActivity {
+  author?: string;
+  updatedAt?: number;
+  size?: { additions: number; deletions: number; files: number };
+  /** The check rollup of the head commit. Absent when GitHub reported it for another commit. */
+  checks?: "passed" | "failed" | "pending" | "absent";
+  review?: "approved" | "changes_requested" | "review_required";
+}
+
+/** The changed files and visual proof of a selected PR, the inputs to its landing risk. */
+export interface FactoryChangeSummary {
+  files: { path: string; additions: number; deletions: number }[];
+  /** GitHub listed more files than one read returns. */
+  truncated: boolean;
+  additions: number;
+  deletions: number;
+  changedFiles: number;
+  /** The PR body shows an image or a recording. */
+  visualProof: boolean;
 }
 
 export type FactoryReceiptStatus =
@@ -110,7 +137,7 @@ export interface FactoryProjectProjection {
   inventory: "observed" | "unobserved";
   pullRequests: FactoryProjectPullRequest[];
   truncated: boolean;
-  selected?: { kind: "observed"; evidence: FactoryEvidenceSnapshot } | { kind: "absent" };
+  selected?: { kind: "observed"; evidence: FactoryEvidenceSnapshot; change?: FactoryChangeSummary } | { kind: "absent" };
   candidate?: FactoryBranchProjection;
 }
 

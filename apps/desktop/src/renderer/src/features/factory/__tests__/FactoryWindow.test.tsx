@@ -498,14 +498,15 @@ it("compares an explicitly tracked off-page PR in one selected read through the 
   expect(read.mock.lastCall?.[0].selection).toMatchObject({ repositoryId: repo.id, number: 42, expected: undefined });
 });
 
-it("refreshes registered projects from the empty state and when the window regains focus without reading GitHub", async () => {
+it("re-lists registered projects when the window regains focus without reading GitHub", async () => {
   const read = vi.fn();
   const cedar = { key: "directory:/example/cedar", label: "Cedar", path: "/example/cedar" };
   const projects = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([aster]).mockResolvedValueOnce([aster, cedar]);
   vi.stubGlobal("pwragent", { listFactoryProjects: projects, readFactoryProject: read, openFactoryThread: vi.fn() });
   render(<FactoryWindow />);
 
-  await click(await screen.findByRole("button", { name: "Refresh projects" }));
+  expect(await screen.findByRole("heading", { name: "Watch every change on its way to main" })).toBeVisible();
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
   // First run opens the picker on the list it just read.
   expect(await screen.findByRole("option", { name: /^Aster\b/ })).toBeVisible();
   expect(screen.queryByRole("option", { name: /^Cedar\b/ })).toBeNull();
@@ -515,6 +516,31 @@ it("refreshes registered projects from the empty state and when the window regai
   expect(await screen.findByRole("option", { name: /^Cedar\b/ })).toBeVisible();
   expect(projects).toHaveBeenCalledTimes(3);
   expect(read).not.toHaveBeenCalled();
+});
+
+it("adds a project from the first run and opens the board on it", async () => {
+  const read = vi.fn(async () => list(2));
+  const projects = vi.fn().mockResolvedValueOnce([]).mockResolvedValue([aster]);
+  const register = vi.fn()
+    .mockResolvedValueOnce({ ok: false, reason: "inaccessible", message: "That folder could not be opened." })
+    .mockResolvedValueOnce({ ok: true, directoryKey: projectKey, directoryPath: "/example/aster", directoryLabel: "Aster" });
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: projects, readFactoryProject: read, openFactoryThread: vi.fn(),
+    pickDirectoryFromDisk: async () => ({ canceled: false, path: "/example/aster" }),
+    registerDirectoryFromDisk: register,
+  });
+  render(<FactoryWindow />);
+
+  await click(await screen.findByRole("button", { name: "Add a project…" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("That folder could not be opened.");
+  expect(read).not.toHaveBeenCalled();
+
+  await click(screen.getByRole("button", { name: "Add a project…" }));
+  expect(await screen.findByRole("button", { name: "Project: Aster" })).toBeVisible();
+  await act(async () => {});
+  expect(register).toHaveBeenLastCalledWith({ path: "/example/aster" });
+  expect(read).toHaveBeenCalledWith({ projectKey, repository: repo.name, candidate: undefined });
+  expect(prRow(2)).toBeVisible();
 });
 
 it("opens on the project last read here and reads its origin's pull requests without a form", async () => {
@@ -548,4 +574,63 @@ it("names a project without a GitHub origin instead of reading it", async () => 
   expect(screen.queryByRole("button", { name: "Refresh pull requests" })).toBeNull();
   expect(screen.queryByText("Read a local branch")).toBeNull();
   expect(read).not.toHaveBeenCalled();
+});
+
+it("sorts unopened rows by what GitHub reported with the list and filters the lanes", async () => {
+  const model = list(3);
+  model.pullRequests[0]!.activity = { checks: "failed", author: "octo", updatedAt: Date.now() - 5 * 60_000, size: { additions: 12, deletions: 3, files: 2 } };
+  model.pullRequests[1]!.activity = { checks: "pending" };
+  vi.stubGlobal("pwragent", { listFactoryProjects: async () => [aster], readFactoryProject: vi.fn(async () => model), openFactoryThread: vi.fn() });
+  render(<FactoryWindow />);
+  await load();
+
+  const failing = prRow(1);
+  expect(within(screen.getByRole("region", { name: "Needs you" })).getByRole("button", { name: /^Improve cache 1\b/ })).toBe(failing);
+  expect(failing).toHaveTextContent("Checks failed on GitHub");
+  expect(failing).toHaveTextContent("octo");
+  expect(failing).toHaveTextContent("+12 −3");
+  expect(failing).toHaveAccessibleName(/Checks needs you/);
+  expect(within(screen.getByRole("region", { name: "Now" })).getByRole("button", { name: /^Improve cache 2\b/ })).toHaveTextContent("Checks in progress");
+  expect(prRow(3)).toHaveTextContent("Open to read evidence");
+
+  const filters = within(screen.getByRole("group", { name: "Show lanes" }));
+  expect(filters.getByRole("button", { name: "All 3" })).toHaveAttribute("aria-pressed", "true");
+  await click(filters.getByRole("button", { name: "Needs you 1" }));
+  expect(screen.getByRole("region", { name: "Needs you" })).toBeVisible();
+  expect(screen.queryByRole("region", { name: "Now" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "Next" })).toBeNull();
+});
+
+it("scores landing risk from the selected PR's changed files and checks", async () => {
+  const model = list(1);
+  const pullRequest = model.pullRequests[0]!;
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster], openFactoryThread: vi.fn(),
+    readFactoryProject: vi.fn(async (request: FactoryProjectReadRequest): Promise<FactoryProjectProjection> => request.selection ? {
+      ...model,
+      selected: {
+        kind: "observed",
+        evidence: {
+          pullRequest, revision: { headOid, baseOid }, revisionState: "current", ci: "passed", review: "absent",
+          reviewCoverage: "complete", digest: "synthetic", candidate: { kind: "none" }, receipts: [],
+        },
+        change: {
+          files: [{ path: "packages/sqlite-storage/src/migrations/0193.ts", additions: 40, deletions: 0 }, { path: "docs/cache.md", additions: 4, deletions: 1 }],
+          truncated: false, additions: 44, deletions: 1, changedFiles: 2, visualProof: false,
+        },
+      },
+    } : model),
+  });
+  render(<FactoryWindow />);
+  await load();
+  await click(prRow(1));
+
+  const risk = within(screen.getByRole("region", { name: "Landing risk" }));
+  // Impact large and rollback high from the migration, verification good: 14.5 to 18.5 of 7.5.
+  expect(risk.getByText("Medium to high")).toBeVisible();
+  expect(risk.getByText("Score 1.93 to 2.47 of 3")).toBeVisible();
+  expect(risk.getByText("packages/sqlite-storage/src/migrations/0193.ts · migration")).toBeVisible();
+  expect(risk.getAllByText("not assessed")).toHaveLength(2);
+  // Nothing moved, so the object IDs stay folded.
+  expect(within(screen.getByRole("complementary")).getByText("PR head")).not.toBeVisible();
 });

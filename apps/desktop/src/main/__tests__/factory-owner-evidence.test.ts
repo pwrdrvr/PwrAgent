@@ -10,7 +10,7 @@ import { appServerService, resetAppServerServiceForTests } from "../app-server/d
 import { runGitCommand } from "../app-server/git-executable";
 import * as gitExecutable from "../app-server/git-executable";
 import { resolveReviewProvenance } from "../app-server/review-provenance";
-import { collectFactoryProject } from "../factory/factory-evidence-collector";
+import { collectFactoryProject, hasVisualProof } from "../factory/factory-evidence-collector";
 import { handleOutpostCommand } from "../headless/outpost";
 import { FACTORY_PR_DEFINITION, factoryEvidenceProblem } from "../openai-decisions/factory-pr-assessment";
 import { ForgeCiClient } from "../pr-status/forge-ci-client";
@@ -424,6 +424,75 @@ function collector(fixture = forgeFixture()) {
     now: () => 100_000,
   };
 }
+
+it("reads each listed PR's author, size, review decision and the rollup of its own head", async () => {
+  const listed = (number: number, rollup: { oid: string; statusCheckRollup: { state: string } | null }, extra = {}) => ({
+    ...pull(number), headRefOid: headOid, baseRefOid: baseOid, baseRef: { target: { oid: baseOid } },
+    commits: { nodes: [{ commit: rollup }] }, ...extra,
+  });
+  const fixture = forgeFixture();
+  fixture.data.repository.pullRequests.nodes = [
+    listed(1, { oid: headOid, statusCheckRollup: { state: "FAILURE" } }, {
+      author: { login: "octo" }, updatedAt: "2026-11-28T18:00:00Z", additions: 12, deletions: 3, changedFiles: 2,
+      reviewDecision: "CHANGES_REQUESTED",
+    }),
+    // GitHub reported the rollup of an older commit; it says nothing about this head.
+    listed(2, { oid: older, statusCheckRollup: { state: "SUCCESS" } }),
+    listed(3, { oid: headOid, statusCheckRollup: null }),
+    listed(4, { oid: headOid, statusCheckRollup: { state: "EXPECTED" } }, { reviewDecision: "SOMETHING_NEW" }),
+  ] as never;
+  const result = await collectFactoryProject({ projectKey, repository: remote.repo }, collector(fixture));
+  expect(result.pullRequests.map((pr) => pr.activity)).toEqual([
+    {
+      author: "octo", updatedAt: Date.parse("2026-11-28T18:00:00Z"), size: { additions: 12, deletions: 3, files: 2 },
+      checks: "failed", review: "changes_requested",
+    },
+    {},
+    { checks: "absent" },
+    { checks: "pending" },
+  ]);
+  expect(result.selected).toBeUndefined();
+});
+
+it("reads the selected PR's changed files and whether its body shows the change", async () => {
+  const fixture = forgeFixture();
+  Object.assign(fixture.data.repository.selected!, {
+    additions: 140, deletions: 2, changedFiles: 3,
+    body: "## Screenshots\n\n![After](https://github.com/user-attachments/assets/0d6e5c1a)",
+    files: {
+      pageInfo: { hasNextPage: false },
+      nodes: [
+        { path: "apps/desktop/src/renderer/src/features/factory/FactoryWindow.tsx", additions: 120, deletions: 2 },
+        { path: "docs/factory.md", additions: 20, deletions: 0 },
+        { path: "bad\u0000path", additions: 0, deletions: 0 },
+      ],
+    },
+  });
+  const result = await collectFactoryProject(request, collector(fixture));
+  expect(result.selected).toMatchObject({ kind: "observed", change: {
+    files: [
+      { path: "apps/desktop/src/renderer/src/features/factory/FactoryWindow.tsx", additions: 120, deletions: 2 },
+      { path: "docs/factory.md", additions: 20, deletions: 0 },
+    ],
+    // GitHub counted three files and Factory kept two, so the list is incomplete.
+    truncated: true, additions: 140, deletions: 2, changedFiles: 3, visualProof: true,
+  } });
+
+  const fork = forgeFixture({ headRepositoryId: "R_fork" });
+  Object.assign(fork.data.repository.selected!, { files: { pageInfo: { hasNextPage: false }, nodes: [] } });
+  const forked = await collectFactoryProject(request, collector(fork));
+  expect(forked.selected).toMatchObject({ kind: "observed" });
+  expect(forked.selected?.kind === "observed" && forked.selected.change).toBeFalsy();
+});
+
+it("counts an image or a recording in the PR body as visual proof, not a mention of an image file", () => {
+  expect(hasVisualProof("![Before](https://github.com/user-attachments/assets/abc)")).toBe(true);
+  expect(hasVisualProof('<img width="600" alt="After" src="https://example.com/a.png">')).toBe(true);
+  expect(hasVisualProof("Recording: https://example.com/clip.mp4")).toBe(true);
+  expect(hasVisualProof("Updates build/icon.png and docs/screenshots.md.")).toBe(false);
+  expect(hasVisualProof("No UI change.")).toBe(false);
+  expect(hasVisualProof(undefined)).toBe(false);
+});
 
 it("compares an open PR against the live target tip even when its recorded base has not changed", async () => {
   const fixture = forgeFixture();
