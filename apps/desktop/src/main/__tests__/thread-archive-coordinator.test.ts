@@ -14,6 +14,7 @@ import { ArchiveCleanupCancelledError } from "../app-server/archive-cleanup-queu
 import { isArchivedCheckoutCandidate } from "../app-server/checkout-hibernation";
 import type { ThreadArchiveCoordinator } from "../app-server/thread-archive-coordinator";
 import type { ThreadArchiveCandidate } from "../app-server/thread-archive-sweeper";
+import { WorktreeArchiveService } from "../app-server/worktree-archive-service";
 import { ArchiveCleanupCheckpointStore, type ArchiveCleanupIntent } from "../state/archive-cleanup-checkpoint";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import type { StateDb } from "../state/state-db";
@@ -368,8 +369,13 @@ function intent(threadId: string, backend: AppServerBackendKind = "codex"): Arch
 function checkpointCoordinator(store: ArchiveCleanupCheckpointStore, runtimeInstanceId: string) {
   const completed: Array<Record<string, unknown>> = [];
   const events: AgentEvent[] = [];
+  const worktreeArchiveService = new WorktreeArchiveService();
   const coordinator = archiveCoordinatorStandIn({
-    registry: () => ({ runtimeInstanceId, resolveLiveProfileRuntimeInstanceIdsFn: () => [] }),
+    registry: () => ({
+      runtimeInstanceId,
+      resolveLiveProfileRuntimeInstanceIdsFn: () => [],
+      worktreeArchiveService,
+    }),
     emit: async (event) => { events.push(event); },
     dependencies: { archiveCleanupCheckpointStore: store },
   });

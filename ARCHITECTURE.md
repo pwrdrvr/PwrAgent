@@ -495,8 +495,20 @@ before Windows link cleanup. `worktree-archive-git.property.test.ts` measures
 the real Git boundary while archiving 201 checkouts and uses Git as the
 registration, branch and snapshot oracle across layouts and late mutations.
 
-Only one physical cleanup runs at a time. A bulk archive beyond the queue's 256
-slots waits as an intent and is admitted as slots free; quit checkpoints it.
+Git removal is serialized per common directory. On macOS, a queued archive
+can atomically move a top-level ignored `node_modules` directory into the
+profile's archive dependency trash immediately before Git dispatch, after the
+snapshot ref and final ownership checks. Parking requires the exact directory
+spelling and exclusion from the live index and saved tree. Cross-volume moves
+and full trash queues use Git's in-place removal. Successful Git removal and
+an absent checkout make a parked entry eligible for serial deletion after the
+queue drains. On failure or restart, an unconfirmed entry can be restored to
+the original checkout when its directory identity still matches and the
+destination is vacant. Recovery uses each owner's PID and process start
+signature so a reused PID does not keep old entries indefinitely.
+
+A bulk archive beyond the queue's 256 slots waits as an intent and is
+admitted as slots free. Quit checkpoints it.
 Waiting references are indexed by blocker, checkout and supplied path, so a
 release or a freed slot touches only its rows. The checkpoint stores one SQLite
 row per intent and writes only rows that changed. A reference boundary writes
