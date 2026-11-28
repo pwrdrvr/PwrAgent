@@ -67,7 +67,13 @@ type Scenario = {
 
 const PROJECTS = ["orca", "bb", "t3code"];
 
-type Frame = { step: string; empty: boolean; editorText: string; references: number };
+type Frame = {
+  step: string;
+  empty: boolean;
+  editorText: string;
+  editorChips: number;
+  references: number;
+};
 
 /**
  * Sends a draft, outside `act()` so React schedules the work as it does in
@@ -122,16 +128,17 @@ async function replay(scenario: Scenario): Promise<void> {
     step,
     empty: container.querySelector(".composer-tiptap-input")?.classList.contains("is-empty") ?? true,
     editorText: (container.querySelector(".ProseMirror")?.textContent ?? "").trim(),
+    editorChips: container.querySelectorAll('.ProseMirror [data-mention-kind="directory"]').length,
     references: container.querySelectorAll(".composer__directory-reference").length,
   });
   const check = (frame: Frame) => {
     // The placeholder paints over the editor; it belongs to an empty editor
-    // only. The references row lists the draft's unlinked projects, so it
-    // cannot outlive the text that holds them.
+    // only. The references row lists the unlinked projects among the chips
+    // the editor shows (the thread links the first `linked` of them).
     expect(frame).toEqual({
       ...frame,
       empty: frame.editorText === "",
-      references: frame.editorText === "" ? 0 : frame.references,
+      references: Math.max(0, frame.editorChips - scenario.linked),
     });
   };
 
@@ -140,6 +147,7 @@ async function replay(scenario: Scenario): Promise<void> {
     step: "before",
     empty: false,
     editorText: expect.stringContaining("We can check"),
+    editorChips: scenario.chips,
     references: scenario.chips - scenario.linked,
   });
   const actEnvironment = globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean };
@@ -157,7 +165,9 @@ async function replay(scenario: Scenario): Promise<void> {
       check(read(`task ${task}`));
     }
     expect(startTurn).toHaveBeenCalledOnce();
-    expect(read("final")).toEqual({ step: "final", empty: true, editorText: "", references: 0 });
+    expect(read("final")).toEqual({
+      step: "final", empty: true, editorText: "", editorChips: 0, references: 0,
+    });
   } finally {
     actEnvironment.IS_REACT_ACT_ENVIRONMENT = previousActEnvironment;
     unmount();
