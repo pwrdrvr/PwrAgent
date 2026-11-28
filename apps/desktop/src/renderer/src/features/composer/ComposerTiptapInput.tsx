@@ -4176,12 +4176,16 @@ export const ComposerTiptapInput = forwardRef<
     } else {
       applySelectionRequest(editor, props.selectionRequest);
     }
+    // `propsSignature` stands for `props.value` and `props.skillTokens`: it
+    // holds every field this sync compares. The token array itself is
+    // rebuilt whenever the Composer re-renders with a new skill catalog or
+    // profile (a navigation update), and keying on that identity re-read and
+    // serialized the whole document before each such paint.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     editor,
     editorDocument,
     props.selectionRequest,
-    props.skillTokens,
-    props.value,
     propsSignature,
     readMode,
   ]);

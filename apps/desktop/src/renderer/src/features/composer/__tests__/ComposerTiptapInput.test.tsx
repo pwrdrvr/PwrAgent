@@ -1,7 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createRef, useState } from "react";
-import type { Editor, JSONContent } from "@tiptap/react";
+import { Editor, type JSONContent } from "@tiptap/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   ComposerTiptapInput,
@@ -2633,4 +2633,30 @@ describe("leading command chip", () => {
     );
     expect(container.querySelector("[data-command-chip]")).toBeNull();
   });
+});
+
+// The Composer rebuilds its token array whenever it re-renders with a new
+// skill catalog or profile, which a navigation update from any other thread
+// can bring. The controlled sync compares content signatures, so an equal
+// draft must not re-read and serialize the editor document on each one.
+it("does not re-serialize an unchanged draft when the token array is rebuilt", async () => {
+  const props = {
+    id: "reply",
+    label: "Reply",
+    onChange: vi.fn(),
+    placeholder: "Ask anything",
+    value: "Check the CWD handling",
+  };
+  const view = render(<ComposerTiptapInput {...props} skillTokens={[]} />);
+  await screen.findByRole("textbox", { name: "Reply" });
+  const getJSON = vi.spyOn(Editor.prototype, "getJSON");
+  try {
+    for (let update = 0; update < 10; update++) {
+      view.rerender(<ComposerTiptapInput {...props} skillTokens={[]} />);
+    }
+    expect(getJSON).not.toHaveBeenCalled();
+  } finally {
+    getJSON.mockRestore();
+  }
+  expect(props.onChange).not.toHaveBeenCalled();
 });
