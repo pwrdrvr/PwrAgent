@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
+import { buildDrivers } from "../drivers/build-driver.mjs";
 import { collectDecisionFileBatches } from "../drivers/decision-file-batches.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -335,11 +336,9 @@ describe("managed-review scoring (Jev / local / default) and CLI guards", () => 
 
     try {
       const distOut = makeTempDir("pwragent-eval-direct-dist-");
-      const build = spawnSync(process.execPath, [
-        path.join(driversDir, "build-driver.mjs"),
-        "--out", distOut,
-      ], { encoding: "utf8" });
-      expect(build.status, build.stderr).toBe(0);
+      await buildDrivers(["--out", distOut], {
+        development: { "direct-decision-scorer": path.join(driversDir, "direct-decision-scorer.ts") },
+      });
 
       const scorerBundle = fs.realpathSync(path.join(distOut, "direct-decision-scorer.js"));
       const { stdout } = await execFileAsync(process.execPath, [

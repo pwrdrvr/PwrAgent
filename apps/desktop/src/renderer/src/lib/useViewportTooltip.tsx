@@ -18,6 +18,7 @@ import {
   subscribeNativeDragInteraction,
 } from "./native-drag-interaction";
 import { anchorRectsMatch, observeTooltipAnchor } from "./observe-tooltip-anchor";
+import { PathWrappingText } from "./path-wrapping-text";
 import { anchoredTooltipPosition, TOOLTIP_GAP, tooltipBridgeRect } from "./tooltip-placement";
 import { HOVER_TRANSITION_GRACE_MS } from "./useHoverTransitionGrace";
 
@@ -1223,7 +1224,9 @@ export function useViewportTooltip(options: {
               visibility: state.left === undefined ? "hidden" : undefined,
             }}
           >
-            {state.content}
+            {typeof state.content === "string"
+              ? <PathWrappingText text={state.content} />
+              : state.content}
             {interactive?.bridge ? (
               <div ref={bridgeRef} aria-hidden="true" className="tooltip-hover-bridge" style={{ display: "none" }} />
             ) : null}

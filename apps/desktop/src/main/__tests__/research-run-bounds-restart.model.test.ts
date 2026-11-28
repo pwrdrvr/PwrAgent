@@ -3,6 +3,8 @@ import fc from "fast-check";
 import { ResearchStore } from "@pwragent/sqlite-storage/research-store";
 import type { ResearchRun, ResearchThread, StartResearchRequest } from "@pwragent/shared/research";
 import { ResearchService, type ResearchPorts } from "@pwragent/owner-core/research-service";
+import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { bindResearchRegistry } from "../research/research-registry";
 import { measureSqliteWrites, resetSqliteWriteMetrics, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { StateDb } from "../state/state-db";
@@ -44,6 +46,17 @@ function launch(store: ResearchStore, shared: World, overrides: Partial<Research
   const service = new ResearchService(store, ports);
   if (options.initialize !== false) service.initialize();
   return service;
+}
+
+function researchRegistryEvents(service: ResearchService) {
+  let emit!: Parameters<DesktopBackendRegistry["onEvent"]>[0];
+  const registry = {
+    setResearchHandler: () => {},
+    researchContextIsLive: () => true,
+    onEvent: (listener) => { emit = listener; return () => {}; },
+  } satisfies Parameters<typeof bindResearchRegistry>[0];
+  const unbind = bindResearchRegistry(registry, service, () => true);
+  return { emit, unbind };
 }
 
 /** Fire the timers that have come due, in due order, as the event loop would. */
@@ -286,8 +299,14 @@ it("withdraws a resume the lowered per-worker limit has already passed, and keep
       // No withdrawn worker is offered for resume again.
       if (past.every(Boolean)) await expect(service.update(id, "resume-again", { action: "resume" }, operator)).rejects.toThrow("No worker is waiting to be resumed");
       if (cancel === "error") {
-        // An unconfirmed message that starts a turn after all is stopped at once, still at its limit.
-        for (const [index] of restarts.entries()) if (past[index]) await service.observeStart(workerThread(index + 1), `unconfirmed-${index + 1}`);
+        // The queue identifies the admitted resume, which must still stop at its limit.
+        for (const [index] of restarts.entries()) if (past[index]) {
+          const worker = workerThread(index + 1);
+          const turnId = `unconfirmed-${index + 1}`;
+          await service.observeStart(worker, turnId);
+          expect(service.read(id, operator).approaches[index]?.state).toBe("unknown");
+          await service.observeQueue(worker, `queue-${worker.threadId}`, "started", turnId);
+        }
         await advance(shared, shared.now);
         for (const [index, approach] of service.read(id, operator).approaches.entries()) {
           if (past[index]) expect({ state: approach.state, limited: /per-worker time limit/.test(approach.note ?? "") }).toEqual({ state: "stopped", limited: true });
@@ -323,6 +342,77 @@ it("budgets lowering the per-worker limit past a worker whose resume is queued",
   } finally { db.close(); removeTempStateDbDir(fixture.tempDir); }
 });
 
+it.each([
+  ["cancelled", undefined, "An exact queue cancellation releases the resume slot, settles the item, and closes the run. Duplicate evidence adds no writes."],
+  ["started", "resumed-turn", "An exact queue admission binds and stops the resumed turn, settles the item, and closes the run. Duplicate evidence adds no writes."],
+  ["terminal", "resumed-turn", "An exact terminal receipt records a failed worker, settles the item, and closes the run. Duplicate evidence adds no writes."],
+] as const)("budgets exact queue evidence for an ambiguous resume withdrawal (%s)", async (status, turnId, note) => {
+  const fixture = createTempStateDb("pwragent-research-resume-reconcile-");
+  const db = StateDb.open(fixture.dbPath);
+  try {
+    const store = new ResearchStore(db);
+    const shared = world();
+    const first = launch(store, shared);
+    const { id } = await first.start(request(1), agent);
+    end(first, shared, false);
+    const entryId = "queued-resume";
+    const service = launch(store, shared, {
+      notify: async () => ({ queueEntryId: entryId }),
+      cancelQueued: async () => { throw new Error("Lost queue cancellation response"); },
+    });
+    await service.update(id, "resume", { action: "resume" }, operator);
+    const version = service.readItem(id, "a1", operator).item.version;
+    await service.work(id, "cancel-work", { action: "work", itemId: "a1", expectedVersion: version, state: "cancelled", reason: "Cancel" }, operator);
+    await service.stop(id, operator, "stopped", "Stop");
+    expect(service.read(id, operator)).toMatchObject({ status: "stopping", activeWorkers: 1 });
+
+    const worker = workerThread(1);
+    const events = researchRegistryEvents(service);
+    const observe = () => status === "terminal" ? events.emit({ backend: worker.backend, notification: {
+      method: "thread/turnQueue/updated", params: { threadId: worker.threadId, queueEntryId: entryId, origin: "manual", status, turnId, terminalStatus: "turn/failed" },
+    } }) : service.observeQueue(worker, entryId, status, turnId);
+    const { writes } = await measureSqliteWrites(async () => {
+      await observe();
+      await observe();
+    });
+    events.unbind();
+    expect(service.read(id, operator)).toMatchObject({ status: "stopped", activeWorkers: 0 });
+    expect(service.readItem(id, "a1", operator).item.work.state).toBe("cancelled");
+    if (status === "terminal") expect(store.readItem(id, "a1")).toMatchObject({ record: { state: "failed", note: "The worker turn failed." } });
+    expect(shared.stopped).toEqual(status === "started" ? [`${worker.threadId}:${turnId}`] : []);
+    expectSqliteWriteBudget({ scenario: `research-resume-withdrawal-${status}`, note, writes });
+    expect(shared.errors).toEqual([]);
+    service.close();
+  } finally { db.close(); removeTempStateDbDir(fixture.tempDir); }
+});
+
+it("budgets retrying an exact admitted resume turn after a failed interrupt", async () => {
+  const fixture = createTempStateDb("pwragent-research-resume-retry-");
+  const db = StateDb.open(fixture.dbPath);
+  try {
+    const store = new ResearchStore(db);
+    const shared = world();
+    const first = launch(store, shared);
+    const { id } = await first.start(request(1), agent);
+    end(first, shared, false);
+    const service = launch(store, shared, {
+      notify: async () => ({ queueEntryId: "queued-resume" }),
+      cancelQueued: async () => ({ turnId: "resumed-turn" }),
+      stop: async (worker) => {
+        shared.stopped.push(`${worker.threadId}:${worker.turnId}`);
+        if (shared.stopped.length === 1) throw new Error("Transient interrupt failure");
+      },
+    });
+    await service.update(id, "resume", { action: "resume" }, operator);
+    const { result, writes } = await measureSqliteWrites(async () => await service.stop(id, operator, "stopped", "Stop"));
+    expect(result).toMatchObject({ status: "stopped", activeWorkers: 0 });
+    expect(shared.stopped).toEqual(["worker-1:resumed-turn", "worker-1:resumed-turn"]);
+    expectSqliteWriteBudget({ scenario: "research-resume-withdrawal-retry", note: "One run stop fences admission, binds the exact resumed turn, records a failed interrupt, then records the successful retry and closes the run.", writes });
+    expect(shared.errors).toEqual([]);
+    service.close();
+  } finally { db.close(); removeTempStateDbDir(fixture.tempDir); }
+});
+
 it("budgets changing a live run's bounds and stopping a worker at its limit", async () => {
   // File-backed, so the recorded WAL size is what each commit costs on disk.
   const fixture = createTempStateDb("pwragent-research-bounds-");
@@ -330,7 +420,11 @@ it("budgets changing a live run's bounds and stopping a worker at its limit", as
   try {
     const store = new ResearchStore(db);
     const shared = world();
-    const service = launch(store, shared);
+    const service = launch(store, shared, { stop: async ({ backend, threadId, turnId }) => {
+      if (!turnId) throw new Error("Expected an admitted worker turn");
+      await events.emit({ backend, notification: { method: "turn/cancelled", params: { threadId, turnId, turn: { id: turnId, status: "cancelled" } } } });
+    } });
+    const events = researchRegistryEvents(service);
     const id = (await service.start(request(8, { minutes: 120 }), agent)).id;
 
     const changed = await measureSqliteWrites(async () => await service.update(id, "operator:bounds", { action: "bounds", workers: 4, minutes: 240, turnMinutes: 30, totalWorkerMinutes: 600 }, operator));
@@ -343,6 +437,7 @@ it("budgets changing a live run's bounds and stopping a worker at its limit", as
     expect(store.readItem(id, "a8")).toMatchObject({ record: { state: "stopped", note: expect.stringMatching(/per-worker time limit/) } });
     expectSqliteWriteBudget({ scenario: "research-turn-limit-stop", note: "A worker's per-worker time limit passes: one commit records it stopped and why, then one marks the run exhausted because no worker is left and nothing was submitted.", writes: stopped.writes });
     expect(shared.errors).toEqual([]);
+    events.unbind();
     service.close();
   } finally { db.close(); removeTempStateDbDir(fixture.tempDir); }
 });
