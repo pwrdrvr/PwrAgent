@@ -192,8 +192,11 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     and heads its own row at the top of Settled. Its parent link is never
     edited, so Unsettle returns it to the tray it left, as long as that
     parent still exists and is not settled.
-  - Settle releases the harness's live session at once (Codex
-    `thread/unsubscribe`). It never calls the harness's archive.
+  - Settle releases the harness's live session at once if it is still idle.
+    Codex uses `thread/unsubscribe`, ACP uses `session/close` when the
+    runtime can reload the session, and Claude closes its idle query.
+    The thread stays available for the next turn. Settle never calls the
+    harness's archive.
   - Each project draws each thread in exactly one section: pins,
     **Unpinned**, then **Settled**. Settled appears only while the project
     has settled threads, starts folded, and uses the Unpinned divider's sticky top and

@@ -2574,6 +2574,18 @@ export class AcpBackendAdapter {
     this.findSessionOwner(backend, sessionId)?.client.retireManagedReviewSession?.(sessionId);
   }
 
+  /** Release one session on its current process, without starting a worker. */
+  async closeIdleSessionNow(
+    backend: AcpBackendId,
+    sessionId: string,
+    isSessionBusy: () => boolean,
+  ): Promise<void> {
+    if (this.closed) return;
+    const entry = this.findSessionOwner(backend, sessionId);
+    if (!entry || entry.client.disconnected || entry.disposePromise) return;
+    await entry.client.closeIdleSessions?.({ idleMs: 0, sessionId, isSessionBusy });
+  }
+
   /**
    * Close sessions idle for `idleMs` on every live ACP process, so each agent
    * stops their MCP servers (`AcpAgentClient.closeIdleSessions`). The next

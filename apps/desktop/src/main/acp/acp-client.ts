@@ -559,6 +559,7 @@ export class AcpAgentClient {
   private readonly normalizerOptions: AcpSessionReplayNormalizerOptions;
   private replayKit?: AcpReplayKit;
   private activeOperations = 0;
+  private activeIdleSessionCloses = 0;
   private readonly transferWaiters = new Map<string, PromiseWithResolvers<void>>();
 
   constructor(private readonly options: AcpAgentClientOptions) {
@@ -760,27 +761,36 @@ export class AcpAgentClient {
    * qualifies, since the next request must reload the session. A session
    * stays open while it runs a turn or a control prompt, loads, waits on a
    * permission request, or `isSessionBusy` (the owner's view: queued input,
-   * reserved turns) says so, and the whole pass is skipped while another
-   * operation is in flight. The session keeps its routing and in-memory
-   * transcript; the next request for it runs session/load first.
+   * reserved turns) says so. A targeted close can overlap a close of another
+   * idle session. Other in-flight operations keep the pass from running.
+   * The session keeps its routing and in-memory transcript; the next
+   * request for it runs session/load first.
    */
   async closeIdleSessions(params: {
     idleMs: number;
     isSessionBusy?: (sessionId: string) => boolean;
     limit?: number;
+    sessionId?: string;
   }): Promise<string[]> {
+    // Settle can close different sessions on the same process at once.
+    // Other operations may be preparing to use a session, so still defer to them.
+    const blockingOperations = params.sessionId === undefined
+      ? this.activeOperations
+      : this.activeOperations - this.activeIdleSessionCloses;
     if (
       !this.supportsSessionClose()
       || !this.supportsSessionLoad()
-      || this.hasActiveOperations()
+      || blockingOperations > 0
     ) {
       return [];
     }
     const isIdle = (sessionId: string): boolean =>
       this.sessionIsIdle(sessionId, params.idleMs)
       && params.isSessionBusy?.(sessionId) !== true;
-    const candidates = [...this.loadedSessionCwds.keys()]
-      .map((protocolSessionId) => this.appSessionIdFor(protocolSessionId))
+    const sessions = params.sessionId === undefined
+      ? [...this.loadedSessionCwds.keys()].map((protocolSessionId) => this.appSessionIdFor(protocolSessionId))
+      : [params.sessionId];
+    const candidates = sessions
       .filter(isIdle)
       .slice(0, params.limit ?? ACP_IDLE_SESSION_CLOSE_LIMIT);
     if (candidates.length === 0) return [];
@@ -792,7 +802,7 @@ export class AcpAgentClient {
         if (await this.closeIdleSession(sessionId)) released.push(sessionId);
       }
       return released;
-    });
+    }, "idle-close");
     if (closed.length > 0) {
       acpClientLog.info("closed idle ACP sessions", {
         backendId: this.options.backendId,
@@ -1011,11 +1021,13 @@ export class AcpAgentClient {
   // Count the whole public operation, including setup before the transport
   // request and state updates after it, so launch replacement cannot dispose
   // this client at either edge of an in-flight RPC.
-  private async withOperation<T>(operation: () => Promise<T>): Promise<T> {
+  private async withOperation<T>(operation: () => Promise<T>, kind?: "idle-close"): Promise<T> {
     this.activeOperations += 1;
+    if (kind === "idle-close") this.activeIdleSessionCloses += 1;
     try {
       return await operation();
     } finally {
+      if (kind === "idle-close") this.activeIdleSessionCloses -= 1;
       this.activeOperations -= 1;
       this.resolveReadyTransfers();
     }

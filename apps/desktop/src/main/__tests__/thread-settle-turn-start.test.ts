@@ -1,8 +1,16 @@
 import { setTimeout as delay } from "node:timers/promises";
+import type { Query, SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { afterEach, expect, it, vi } from "vitest";
+import { AcpAgentClient } from "../acp/acp-client";
+import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
+import { ClaudeSessionStore } from "../claude/claude-session-store";
+import { AcpAgentStore } from "../storage/acp-agent-store";
+import { AcpSessionStore } from "../storage/acp-session-store";
+import { OwnerConformanceCodexTransport } from "./fixtures/owner-conformance-codex-transport";
 import { ScriptedCodexTransport } from "./fixtures/turn-event-stream-codex-transport";
+import { createKimiAgentRecord } from "./helpers/backend-registry-fixture";
 import { startDesktopOwnerFixture } from "./helpers/desktop-owner-fixture";
 
 const owner = vi.hoisted(() => ({ registry: undefined as unknown }));
@@ -198,4 +206,130 @@ it("announces Settle Unpinned… once however many threads it settles", async ()
   }
   // Constant in the number of threads settled.
   expect(counts).toEqual([2, 2, 2]);
+});
+
+it("unsubscribes a settled Codex thread only while the owner has no pending approval", async () => {
+  ScriptedCodexTransport.reset();
+  const fixture = await startDesktopOwnerFixture({ tempPrefix: "pwragent-settle-codex", runtimeInstanceId: "settle-codex" });
+  close = fixture.close;
+  const { registry, workspace } = fixture;
+  const { backend, threadId } = await registry.startThread({ backend: "codex", cwd: workspace });
+  const ref = { backend, threadId };
+  const { turnId } = await registry.startTurn({ ...ref, input: [{ type: "text", text: "Finish work" }] });
+  ScriptedCodexTransport.notify(threadId, "turn/completed", {
+    threadId, turn: { id: turnId, status: "completed", items: [], error: null },
+  });
+  await until(() => !registry.isThreadTurnOccupied(ref));
+  const threadRequests = () => OwnerConformanceCodexTransport.requests
+    .filter((request) => request.params.threadId === threadId)
+    .map((request) => request.method);
+  const beforeRelease = threadRequests().length;
+  const approval = vi.spyOn(registry, "getPendingRequestForThread").mockImplementation(() =>
+    threadRequests().slice(beforeRelease).includes("thread/read") ? {
+      method: "item/tool/requestUserInput",
+      params: { threadId, turnId: "turn", itemId: "item", requestId: "request", questions: [] },
+    } : undefined);
+
+  // An owner-side approval arrives during Codex's idle check, after Settle.
+  await registry.releaseSettledThreadSession(ref);
+  expect(threadRequests().slice(beforeRelease)).toContain("thread/read");
+  expect(threadRequests()).not.toContain("thread/unsubscribe");
+
+  approval.mockRestore();
+  await registry.releaseSettledThreadSession(ref);
+  expect(threadRequests().filter((method) => method === "thread/unsubscribe")).toHaveLength(1);
+  expect(threadRequests()).not.toContain("thread/archive");
+});
+
+it("closes only the targeted idle ACP sessions, including when two share a process", async () => {
+  const backend = "acp:grok";
+  const transport = new FakeAcpAgentTransport({
+    initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } } },
+  });
+  let nextSession = 0;
+  const request = transport.request.bind(transport);
+  // Preserve the initialize response and assign separate IDs on this worker.
+  vi.spyOn(transport, "request").mockImplementation(async (method, params, timeoutMs) => {
+    const response = await request(method, params, timeoutMs);
+    return method === "session/new" ? { sessionId: `session-${++nextSession}` } : response;
+  });
+  let store: AcpSessionStore;
+  const fixture = await startDesktopOwnerFixture({
+    tempPrefix: "pwragent-settle-acp",
+    runtimeInstanceId: "settle-acp",
+    prepareAcp: async (db) => {
+      store = new AcpSessionStore(db);
+      new AcpAgentStore(db).upsertInstalledAgent(createKimiAgentRecord(backend));
+    },
+    createAcpClient: () => new AcpAgentClient({ backendId: backend, transport, store }),
+  });
+  close = fixture.close;
+  const { registry, workspace } = fixture;
+  const start = async () => await registry.startThread({ backend, cwd: workspace });
+  const first = await start();
+  const second = await start();
+  const busy = await start();
+  await start(); // An untargeted idle session shares the same ACP worker.
+  transport.emitSessionUpdate(busy.threadId, {
+    sessionUpdate: "background_tasks", tasks: [{ status: "running" }],
+  });
+
+  await Promise.all([first, second, busy].map((ref) => registry.releaseSettledThreadSession(ref)));
+  expect(transport.requests.filter(({ method }) => method === "session/close").map(({ params }) => params?.sessionId))
+    .toEqual([first.threadId, second.threadId]);
+  expect(transport.requests.map(({ method }) => method)).not.toContain("session/archive");
+});
+
+it("closes Claude's idle query immediately once its background task is done", async () => {
+  const finishTask = Promise.withResolvers<void>();
+  const finishStream = Promise.withResolvers<void>();
+  const closeQuery = vi.fn(() => finishStream.resolve());
+  const fixture = await startDesktopOwnerFixture({
+    tempPrefix: "pwragent-settle-claude",
+    runtimeInstanceId: "settle-claude",
+    claudeOptions: (workspace) => ({
+      store: new ClaudeSessionStore(workspace),
+      inspectInstallation: async () => ({ executable: "/fixture/claude", version: "2.1.330", authStatus: "signed-in" }),
+      discoverModels: async () => [],
+      getSessionInfo: async () => undefined,
+      taskFollowUpGraceMs: 60_000,
+      query: () => Object.assign((async function* (): AsyncGenerator<SDKMessage> {
+        yield { type: "system", subtype: "task_started", task_id: "task", description: "Background", task_type: "local_bash", is_backgrounded: true } as SDKMessage;
+        yield { type: "result", subtype: "success", is_error: false, result: "Done" } as SDKMessage;
+        await finishTask.promise;
+        yield { type: "system", subtype: "task_notification", task_id: "task", status: "completed", output_file: "", summary: "done" } as SDKMessage;
+        await finishStream.promise;
+      })(), {
+        close: closeQuery,
+        initializationResult: async () => ({ mcp_servers_applied: true }),
+      }) as unknown as Query,
+    }),
+  });
+  close = fixture.close;
+  const { registry, workspace } = fixture;
+  owner.registry = registry;
+  const ref = await registry.startThread({ backend: "claude", cwd: workspace });
+  const completed = Promise.withResolvers<void>();
+  const taskEnded = Promise.withResolvers<void>();
+  registry.onEvent(({ notification }) => {
+    if (notification.method === "turn/completed") completed.resolve();
+    if (notification.method === "thread/backgroundTasks/updated"
+      && Array.isArray(notification.params.tasks) && notification.params.tasks.length === 0) taskEnded.resolve();
+  });
+  await registry.startTurn({ ...ref, input: [{ type: "text", text: "Start a background task" }] });
+  try {
+    await completed.promise;
+    await registry.releaseSettledThreadSession(ref);
+    expect(closeQuery).not.toHaveBeenCalled();
+
+    finishTask.resolve();
+    await taskEnded.promise;
+    const { setLocalThreadSettled } = await import("../app-server/thread-settle-service");
+    await expect(setLocalThreadSettled({ ...ref, settled: true }))
+      .resolves.toMatchObject({ settledAt: expect.any(Number) });
+    await vi.waitFor(() => expect(closeQuery).toHaveBeenCalledOnce());
+  } finally {
+    finishTask.resolve();
+    finishStream.resolve();
+  }
 });
