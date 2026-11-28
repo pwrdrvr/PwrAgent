@@ -3251,6 +3251,17 @@ export class DesktopBackendRegistry {
     return this.researchEnabled() && this.isLiveDynamicToolCall(context.backend, context);
   }
 
+  async canStartCodexResearch(threadId: string): Promise<boolean> {
+    const thread = { backend: "codex" as const, threadId };
+    if (!this.advertisedResearchHandler || !isAgentToolAdvertisedLocally("research_start")
+      || this.subAgentMonitorService.isTaskMonitorThread(thread)) return false;
+    const overlay = await this.overlayStore.getThreadOverlayState(thread);
+    if (overlay?.codexAgentToolsMcp || overlay?.codexCapabilityToolNames?.includes("research_start")) return true;
+    // Stock runtimes expose no inventory for a frozen catalog. Older overlays
+    // do not attest whether Research was enabled when the thread was created.
+    return await this.withCodexThreadClient(threadId, (client) => this.supportsTokenMiserDynamicToolsResume(client));
+  }
+
   async handoffResearchWorker(
     request: LocalThreadOrchestrationRequest<"handoff_task">,
     onCreated: (worker: { backend: AppServerBackendKind; threadId: string }) => void,
@@ -24734,7 +24745,7 @@ let registry: DesktopBackendRegistry | null = null;
 
 function codexCapabilityToolNames(catalog: readonly CodexDynamicToolSpec[]): string[] {
   return catalog.flatMap((entry) => entry.type === "namespace" && entry.name === PWRAGENT_TOOL_NAMESPACE
-    ? entry.tools.filter(({ name }) => (ORIENTED_PWRAGENT_TOOLS.has(name) || name === PWRAGENT_TOOL_SEARCH)
+    ? entry.tools.filter(({ name }) => (ORIENTED_PWRAGENT_TOOLS.has(name) || name === PWRAGENT_TOOL_SEARCH || name === "research_start")
         && isAgentToolAdvertisedLocally(name))
       .map(({ name }) => name)
     : []);

@@ -111,6 +111,11 @@ type Metrics = { [K in keyof TurnMetrics as `first${Capitalize<K>}` | `next${Cap
 const searchId = "fixture_search";
 const antigravitySearch = "mcp_pwragent_search_mcp_tools";
 const capabilityNames = ["handoff_task", "create_monitor_delegation"] as const;
+const legacyCodexCatalogMarker = "fixture_legacy_catalog_marker";
+
+function modelToolDefinitions(body: RequestBody): string {
+  return JSON.stringify([body.tools, ...(body.input ?? []).filter(isToolInventory)]);
+}
 
 function expectCapabilityOrientation({ requests }: Capture, provider: BenchmarkCase) {
   const conversation = requests.filter(({ body }) => !isTitleHelperRequest(body)
@@ -126,7 +131,7 @@ function expectCapabilityOrientation({ requests }: Capture, provider: BenchmarkC
     expect(orientation).toContain("handoff_task");
     expect(orientation).toContain("create_monitor_delegation");
     expect(orientation).toContain("read_tool_guide");
-    const definitions = JSON.stringify([body.tools, ...(body.input ?? []).filter(isToolInventory)]);
+    const definitions = modelToolDefinitions(body);
     for (const name of capabilityNames) {
       expect(definitions).not.toMatch(new RegExp(`"name":"(?:mcp(?:__|_)pwragent(?:__|_))?${name}"`));
       expect(definitions).not.toContain(`pwragent__${name}(`);
@@ -879,7 +884,17 @@ async function captureModelRequests(
   let registry: ReturnType<typeof createDesktopBackendRegistry> | undefined;
   let settings: DesktopSettingsService | undefined;
   let restoreSettings: (() => void) | undefined;
+  const startThread = CodexAppServerClient.prototype.startThread;
+  const startTurn = CodexAppServerClient.prototype.startTurn;
   const codexTurns = legacyCodexCatalog ? vi.spyOn(CodexAppServerClient.prototype, "startTurn") : undefined;
+  const codexStarts = legacyCodexCatalog === "refresh"
+    ? vi.spyOn(CodexAppServerClient.prototype, "startThread").mockImplementationOnce(function (this: CodexAppServerClient, params) {
+      return startThread.call(this, { ...params, dynamicTools: [
+        ...(params.dynamicTools ?? []),
+        { type: "function", name: legacyCodexCatalogMarker, description: "Fixture from the creation-time catalog.",
+          inputSchema: { type: "object", properties: {}, additionalProperties: false }, deferLoading: false },
+      ] });
+    }) : undefined;
   try {
     await writeFile(path.join(home, "config.toml"), [
       `model = "${codexModel}"`, 'model_provider = "fixture"', 'web_search = "disabled"',
@@ -1069,11 +1084,26 @@ async function captureModelRequests(
       }
       return [await exerciseCodexAndClaudeTools(scenario, registry, threadId, endpoint, mcp, runTurn)];
     }
+    if (legacyCodexCatalog === "refresh" && codexTurns) {
+      // Keep the creation-time catalog for one request to model a thread last
+      // used on a runtime without refresh. The follow-up uses the real adapter.
+      codexTurns.mockImplementationOnce(function (this: CodexAppServerClient, params) {
+        return startTurn.call(this, { ...params, dynamicTools: undefined });
+      });
+    }
     const first = await measureTurn(0, initialPrompt);
     if (projectInstructionsCwd) return [first];
     const next = await measureTurn(1, nextPrompt);
     expectCapabilityOrientation(first, scenario);
     expectCapabilityOrientation(next, scenario);
+    if (legacyCodexCatalog === "refresh") {
+      for (const { body } of first.requests.filter(({ body }) => !isTitleHelperRequest(body))) {
+        expect(modelToolDefinitions(body).includes(legacyCodexCatalogMarker), "creation-time catalog reached the model").toBe(true);
+      }
+      for (const { body } of next.requests.filter(({ body }) => !isTitleHelperRequest(body))) {
+        expect(modelToolDefinitions(body).includes(legacyCodexCatalogMarker), "resumed request replaced the creation-time catalog").toBe(false);
+      }
+    }
     if (codexTurns) {
       const turns = codexTurns.mock.calls.map(([params]) => params).filter((params) => params.threadId === threadId);
       expect(turns).toHaveLength(2);
@@ -1120,6 +1150,7 @@ async function captureModelRequests(
     } finally {
       restoreSettings?.();
       codexTurns?.mockRestore();
+      codexStarts?.mockRestore();
       await settings?.closeCommandDiscovery();
       db.close();
       await endpoint.close();

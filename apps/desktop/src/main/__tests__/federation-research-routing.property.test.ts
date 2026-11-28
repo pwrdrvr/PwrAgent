@@ -117,6 +117,7 @@ vi.mock("../research/research-runtime", () => ({
 }));
 vi.mock("../app-server/backend-registry", () => ({
   getDesktopBackendRegistry: () => ({
+    canStartCodexResearch: vi.fn(async () => true),
     resolveThreadWorkspaceCwd: vi.fn(async () => process.cwd()),
     getCachedThreadSummary: vi.fn(() => undefined),
   }),
@@ -366,7 +367,7 @@ describe("research federation protocol authorization and secret safety", () => {
       search: vi.fn(() => ({ runId: "run-1", revision: 1, total: 0, items: [] })),
       readItem: vi.fn(() => ({ run: {} as never, item: {} as never })),
       work: vi.fn(async () => ({ run: {} as never, item: {} as never })),
-      prepare: vi.fn(() => ({ intentId: "intent-1" })),
+      prepare: vi.fn(async () => ({ intentId: "intent-1" })),
       withdraw: vi.fn(() => undefined),
       update: vi.fn(async () => ({ runId: "run-1", revision: 2, status: "stopped" as const })),
       harnessStatus: vi.fn(async () => ({

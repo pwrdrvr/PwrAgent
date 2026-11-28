@@ -134,8 +134,15 @@ export const localResearchOperations = {
     return getResearchService().readItem(request.runId, request.command.itemId, actor);
   },
 
-  prepare(request: PrepareResearchRequest): { intentId: string } {
+  async prepare(request: PrepareResearchRequest): Promise<{ intentId: string }> {
     validateResearchThread(request);
+    if (request.backend === "codex") {
+      const canStart = await getDesktopBackendRegistry().canStartCodexResearch(request.threadId);
+      requireResearchEnabled();
+      if (!canStart) {
+        throw new Error("This thread's Codex tool catalog cannot start Research. Start a new Codex thread with Research enabled.");
+      }
+    }
     return getResearchService().prepare(request);
   },
 

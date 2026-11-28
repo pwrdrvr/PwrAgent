@@ -176,7 +176,10 @@ every local thread. Codex threads are offered the five ordinary functions
 `research_start`, `research_read`, `research_update`, `research_search` and
 `research_assign` through the on-demand catalog, with no eager exemption.
 Claude and ACP threads receive the tools from the PwrAgent MCP server.
-Codex models without native tool search can use portable Code Mode. Calls
+Codex models without native tool search can use portable Code Mode. Before
+preparing a native Codex run, the owner checks for the recorded `research_start`
+tool, the thread's PwrAgent MCP transport, or negotiated catalog refresh. A
+frozen Codex thread without a record of the tool needs a new thread. Calls
 require a live turn on the owning instance. Disabling Research fences
 admissions immediately and stops owned active runs through the existing
 cancellation lifecycle.

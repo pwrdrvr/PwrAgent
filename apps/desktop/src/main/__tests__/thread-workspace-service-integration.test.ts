@@ -186,6 +186,33 @@ describe("DesktopBackendRegistry", () => {
   });
 
   describe("research handoff admission", () => {
+    it.each([false, true])("requires a recorded Research tool, MCP, or negotiated Codex refresh (%s)", async (refresh) => {
+      const codexClient = new MockBackendClient({
+        serverCapabilities: refresh
+          ? { codeModeOutputReducer: { protocolVersion: 1, dynamicToolsResumeField: "dynamicTools" } }
+          : {},
+      });
+      const overlayStore = createOverlayStoreMock();
+      const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+      onTestFinished(() => registry.close());
+      let enabled = false;
+      registry.setResearchHandler(async () => ({}), undefined, () => enabled);
+      const { threadId } = await registry.startThread({ backend: "codex", cwd: "/repo" });
+      enabled = true;
+      expect(await registry.canStartCodexResearch(threadId)).toBe(refresh);
+      expect(await registry.canStartCodexResearch("unrecorded-catalog")).toBe(refresh);
+
+      const { threadId: researchThread } = await registry.startThread({ backend: "codex", cwd: "/repo" });
+      expect((await overlayStore.getThreadOverlayState({ backend: "codex", threadId: researchThread }))
+        ?.codexCapabilityToolNames).toContain("research_start");
+      expect(await registry.canStartCodexResearch(researchThread)).toBe(true);
+
+      await overlayStore.setThreadExecutionMode({ backend: "codex", threadId: "mcp", executionMode: "default", codexAgentToolsMcp: true });
+      expect(await registry.canStartCodexResearch("mcp")).toBe(true);
+      enabled = false;
+      expect(await registry.canStartCodexResearch(researchThread)).toBe(false);
+    });
+
     it("defers Research tools while its experiment is enabled", async () => {
       let enabled = false;
       const registry = createDesktopBackendRegistry({ codexClient: new MockBackendClient({}), overlayStore: createOverlayStoreMock() });
