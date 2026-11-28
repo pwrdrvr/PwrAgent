@@ -2,7 +2,9 @@ import { spawn as spawnProcess } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import {
   chmodSync,
+  existsSync,
   mkdtempSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -70,6 +72,34 @@ function createBundledToolsDirectory(): string {
 }
 
 describe("AcpStdioJsonRpcTransport", () => {
+  it("resolves a relative Antigravity executable before moving the child to a private launch directory", async () => {
+    const owner = mkdtempSync(path.join(os.tmpdir(), "pwragent-agy-owner-"));
+    const executable = path.join(owner, process.platform === "win32" ? "agy.exe" : "agy");
+    writeFileSync(executable, "", { mode: 0o700 });
+    const spawn = vi.fn<AcpStdioSpawn>(() => new MockAcpChildProcess());
+    const transport = new AcpStdioJsonRpcTransport({
+      launchDescriptor: createDescriptor({
+        backendId: "acp:antigravity", registryId: "antigravity", distributionKind: "local",
+        command: "./" + path.basename(executable), cwd: owner, args: ["acp"],
+      }),
+      spawn,
+    });
+    try {
+      await transport.connect();
+      expect(spawn).toHaveBeenCalledTimes(1);
+      const [command, args, options] = spawn.mock.calls[0]!;
+      expect(realpathSync(command)).toBe(realpathSync(executable));
+      expect(args).toEqual(["acp"]);
+      expect(options.cwd && realpathSync(options.cwd as string)).not.toBe(realpathSync(owner));
+      expect(options.cwd && existsSync(options.cwd)).toBe(true);
+      await transport.close();
+      expect(options.cwd && existsSync(options.cwd)).toBe(false);
+    } finally {
+      await transport.close();
+      rmSync(owner, { recursive: true, force: true });
+    }
+  });
+
   it("wakes Antigravity transfer waiters when its worker exits with native work outstanding", async () => {
     const child = new MockAcpChildProcess();
     const backendId = "acp:antigravity";

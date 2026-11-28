@@ -43,6 +43,7 @@ const kimiProvider = "fixture-kimi";
 const kimiRoute = "/kimi/v1";
 const helperTitle = "Inspect checkout wait condition";
 const guideMarker = "# Waiting on work";
+const configuredInstructions = "codex-fixture-configured-provider-rule";
 const titleHelperPromptPrefix = "# Thread title guidelines\n\nYou are writing a short title for a desktop app thread";
 
 function isTitleHelperRequest(body: RequestBody): boolean {
@@ -178,7 +179,7 @@ function toolDefinitionBytes(body: RequestBody): number {
   // Charge each copy on the wire, excluding the lookup result itself.
   for (const item of input) {
     if (item && typeof item === "object" && "type" in item && item.type === "function_call_output"
-      && "call_id" in item && item.call_id === searchId && "output" in item && item.output !== undefined) {
+      && "call_id" in item && typeof item.call_id === "string" && item.call_id.startsWith(searchId) && "output" in item && item.output !== undefined) {
       bytes += jsonBytes(item.output);
     }
   }
@@ -402,8 +403,9 @@ type Comparison = { cwd: string; mode: "desktop" | "cli" };
 type Capture = { metrics: MeasuredTurn; requests: Sample[]; toolRequests?: Sample[] };
 type BenchmarkOptions = {
   projectInstructionsCwd?: string;
+  workspaceIsolation?: { ownerCwd: string; workspaces: Record<string, string | undefined> };
   comparison?: Comparison;
-  largeMcpCatalog?: "measure" | "exercise";
+  largeMcpCatalog?: "measure" | "exercise" | "reuse";
   capabilities?: true;
   legacyCodexCatalog?: "frozen" | "refresh";
 };
@@ -413,10 +415,11 @@ const toolPrompt = "Find the selected review lookup tool and use it.";
 const approvedArguments = { field_0: "approved" };
 const resultText = "Fixture lookup completed. field_0=approved";
 const catalogMarker = "full-model-request-mcp-catalog-fixture";
+const fixtureResourceUri = "fixture://reviews/rules";
 const toolsPerConnection = 80;
 const mcpServerPath = fileURLToPath(new URL("./fixtures/model-request-mcp-server.cjs", import.meta.url));
 
-async function createLargeMcpCatalog(home: string) {
+async function createLargeMcpCatalog(home: string, includeFixtureResource: boolean) {
   const catalogs = await Promise.all(["inventory", "reviews", "support"].map(async (id) => {
     const tools = Array.from({ length: toolsPerConnection }, (_, index) => ({
       name: `fixture_${id}_lookup_${index}`,
@@ -449,18 +452,25 @@ async function createLargeMcpCatalog(home: string) {
     registerBridge: async (id) => ({
       server: catalogFor(id).server, bindThread: () => {}, revoke: () => {},
     }),
-    requestGatewayToolOperation: async ({ connectionId, operation, invocation, signal }) => {
+    requestGatewayToolOperation: async ({ connectionId, operation, invocation, contextRequest, signal }) => {
       const client = new Client({ name: "benchmark-gateway", version: "1" });
       try {
         await client.connect(new StdioClientTransport(catalogFor(connectionId).server));
         if (operation === "gateway/tools/call" && invocation) {
           return await client.callTool({ name: invocation.toolName, arguments: invocation.arguments }, undefined, { signal });
         }
+        if (includeFixtureResource && connectionId === "reviews" && operation === "gateway/context/read"
+          && contextRequest?.method === "resources/read") {
+          expect(contextRequest.params).toEqual({ uri: fixtureResourceUri });
+          return await client.readResource({ uri: fixtureResourceUri }, { signal });
+        }
         if (operation !== "gateway/tools/list") throw new Error(`Unexpected benchmark MCP operation ${operation}`);
         const { tools } = await client.listTools({}, { signal });
-        return tools.map((definition) => ({
+        const rows = tools.map((definition) => ({
           connectionId, serverName: connectionId, toolName: definition.name, schemaRevision: "fixture", definition,
         }));
+        return includeFixtureResource && connectionId === "reviews"
+          ? { tools: rows, serverName: connectionId, contextMethods: ["resources/read"] } : rows;
       } finally {
         await client.close();
       }
@@ -619,6 +629,8 @@ async function exerciseAntigravityNativeTools(
 }
 
 const callId = "fixture_lookup";
+type FixtureInvocation = { tool: string; searchId: string; callId: string };
+const firstInvocation = { tool: selectedTool, searchId, callId };
 type WireObject = Record<string, unknown>;
 function object(value: unknown): WireObject {
   expect(value).toBeTypeOf("object");
@@ -630,18 +642,21 @@ function array(value: unknown): WireObject[] {
   return value as WireObject[];
 }
 
-function advertisedToolName(body: RequestBody): string {
-  const named = JSON.stringify(body).match(new RegExp(`mcp__[A-Za-z0-9_-]+__${selectedTool}\\b`, "u"))?.[0];
+function advertisedToolName(body: RequestBody, tool = selectedTool): string {
+  const named = JSON.stringify(body).match(new RegExp(`mcp__[A-Za-z0-9_-]+__${tool}\\b`, "u"))?.[0];
   expect(named, "Claude advertises the selected fixture by name before loading its schema").toBeDefined();
   return named!;
 }
 
-function nativeCodexReply(body: RequestBody, step: number): ModelReply {
+function nativeCodexReply(
+  body: RequestBody, step: number,
+  { tool, searchId, callId }: FixtureInvocation = firstInvocation,
+): ModelReply {
   const input = array(body.input);
-  const search = { type: "tool_search_call", execution: "client", call_id: searchId, arguments: { query: selectedTool, limit: 1 } } as const;
+  const search = { type: "tool_search_call", execution: "client", call_id: searchId, arguments: { query: tool, limit: 1 } } as const;
   if (step === 0) {
     expect(body.tools).toContainEqual(expect.objectContaining({ type: "tool_search", execution: "client" }));
-    expect(JSON.stringify(body)).not.toContain(catalogMarker);
+    if (searchId === firstInvocation.searchId) expect(JSON.stringify(body)).not.toContain(catalogMarker);
     return { codex: search };
   }
   expect(input).toContainEqual(expect.objectContaining(search));
@@ -650,10 +665,10 @@ function nativeCodexReply(body: RequestBody, step: number): ModelReply {
   const [namespace] = array(output?.tools);
   expect(namespace).toMatchObject({ type: "namespace", name: expect.stringMatching(/^mcp__pwragent_reviews_/) });
   expect(namespace?.tools).toContainEqual(expect.objectContaining({
-    type: "function", name: selectedTool,
+    type: "function", name: tool,
     parameters: expect.objectContaining({ properties: expect.objectContaining({ field_0: expect.objectContaining({ type: "string" }) }) }),
   }));
-  const call = { type: "function_call", name: selectedTool, namespace: String(namespace?.name),
+  const call = { type: "function_call", name: tool, namespace: String(namespace?.name),
     call_id: callId, arguments: JSON.stringify(approvedArguments) } as const;
   if (step === 1) return { codex: call };
   expect(input).toContainEqual(expect.objectContaining(call));
@@ -666,13 +681,16 @@ function nativeCodexReply(body: RequestBody, step: number): ModelReply {
   return {};
 }
 
-function claudeMcpReply(body: RequestBody, step: number, name: string): ModelReply {
+function claudeMcpReply(
+  body: RequestBody, step: number, name: string,
+  { searchId, callId }: FixtureInvocation = firstInvocation,
+): ModelReply {
   const query = { query: `select:${name}` };
   const search = { type: "tool_use", id: searchId, name: "ToolSearch", input: query } as const;
   const call = { type: "tool_use", id: callId, name, input: approvedArguments } as const;
   if (step === 0) {
     expect(body.tools).toContainEqual(expect.objectContaining({ name: "ToolSearch" }));
-    expect(JSON.stringify(body)).not.toContain(catalogMarker);
+    if (searchId === firstInvocation.searchId) expect(JSON.stringify(body)).not.toContain(catalogMarker);
     return { claude: search };
   }
   const blocks = array(body.messages).flatMap(({ content }) => Array.isArray(content) ? array(content) : []);
@@ -710,19 +728,22 @@ function kimiExecTool(body: RequestBody): string {
   return String(tools[0]!.name);
 }
 
-function kimiMcpReply(body: RequestBody, step: number): ModelReply {
+function kimiMcpReply(
+  body: RequestBody, step: number,
+  { tool, searchId, callId }: FixtureInvocation = firstInvocation,
+): ModelReply {
   const name = kimiExecTool(body);
   const input = array(body.input);
-  const searchCode = `text(await tools.tool_search({query: "${selectedTool}", limit: 1}));`;
+  const searchCode = `text(await tools.tool_search({query: "${tool}", limit: 1}));`;
   const exec = (call_id: string, code: string) =>
     ({ type: "function_call", name, call_id, arguments: JSON.stringify({ code }) }) as const;
   if (step === 0) {
-    expect(JSON.stringify(body)).not.toContain(catalogMarker);
+    if (searchId === firstInvocation.searchId) expect(JSON.stringify(body)).not.toContain(catalogMarker);
     return { codex: exec(searchId, searchCode) };
   }
   expect(input).toContainEqual(expect.objectContaining(exec(searchId, searchCode)));
   const discovery = input.find(({ call_id, type }) => call_id === searchId && type === "function_call_output");
-  const toolName = JSON.stringify(discovery).match(new RegExp(`mcp__[A-Za-z0-9_]+__${selectedTool}\\b`, "u"))?.[0];
+  const toolName = JSON.stringify(discovery).match(new RegExp(`mcp__[A-Za-z0-9_]+__${tool}\\b`, "u"))?.[0];
   expect(toolName).toMatch(/^mcp__pwragent_reviews_/u);
   expect(JSON.stringify(discovery)).toContain("field_0?: string");
   const callCode = `text(await tools[${JSON.stringify(toolName)}](${JSON.stringify(approvedArguments)}));`;
@@ -784,14 +805,23 @@ async function exerciseAntigravityCapabilities({
         case 3:
           expect(searchResult(priorResults.at(-1)).tools).toMatchObject([{ name: guide }]);
           return call(guide);
-        default:
+        case 4:
           expect(priorResults.at(-1)?.response.output).toContain("PwrAgent");
+          return find("create_monitor_delegation");
+        case 5:
+          expect(searchResult(priorResults.at(-1)).tools).toMatchObject([{ name: "create_monitor_delegation" }]);
+          return find("read_mcp_context");
+        case 6:
+          expect(searchResult(priorResults.at(-1)).tools).toMatchObject([{ name: "read_mcp_context" }]);
+          return call("read_mcp_context", { connectionId: "reviews", method: "resources/read", params: { uri: fixtureResourceUri } });
+        default:
+          expect(priorResults.at(-1)?.response.output).toContain("Fixture review resource contents.");
           return {};
       }
     });
     const first = await measureTurn(0, "Find and inspect the PwrAgent delegation workflow.");
     endpoint.assertScript();
-    expect(step).toBe(5);
+    expect(step).toBe(8);
     expectCapabilityOrientation(first, antigravity);
 
     stopMonitorCreation();
@@ -951,11 +981,129 @@ async function exerciseCodexAndClaudeTools(
   } finally { stop(); }
 }
 
+const reuseTurns = [
+  { label: "First", prompt: "Reply OK. This is the first fixture turn." },
+  { label: "Search A", prompt: "Discover and invoke orchard fixture tool A." },
+  { label: "Follow-up", prompt: "Reply OK. This is the third fixture turn." },
+  { label: "Search B", prompt: "Discover and invoke orchard fixture tool B." },
+  { label: "Reuse A", prompt: "Invoke orchard fixture tool A again." },
+] as const;
+const reuseCeilings: Record<BenchmarkCase, { requests: readonly number[]; tools: number }> = {
+  codex: { requests: [56_000, 60_000, 61_000, 66_000, 67_000], tools: 22_000 },
+  claude: { requests: [87_000, 91_000, 92_000, 96_000, 97_000], tools: 43_000 },
+  [antigravity]: { requests: [59_000, 64_000, 65_000, 70_000, 72_000], tools: 42_000 },
+  [kimi]: { requests: [40_000, 44_000, 45_000, 49_000, 51_000], tools: 29_000 },
+};
+const secondInvocation = { tool: "fixture_reviews_lookup_78", searchId: searchId + "_b", callId: callId + "_b" };
+const reusedInvocation = { ...firstInvocation, callId: callId + "_reuse" };
+
+async function exerciseToolReuse({
+  scenario, registry, threadId, endpoint, mcp, measureTurn,
+}: {
+  scenario: BenchmarkCase;
+  registry: ReturnType<typeof createDesktopBackendRegistry>;
+  threadId: string;
+  endpoint: Awaited<ReturnType<typeof startModelEndpoint>>;
+  mcp: Awaited<ReturnType<typeof createLargeMcpCatalog>>;
+  measureTurn: (index: number, text: string) => Promise<Capture>;
+}): Promise<Capture[]> {
+  const provider = scenario === kimi ? "codex" : scenario;
+  const approvals: unknown[] = [];
+  const stop = registry.onEvent(async ({ backend, notification }) => {
+    if (backend !== provider || !("threadId" in notification.params) || notification.params.threadId !== threadId) return;
+    if (notification.method !== "mcpServer/elicitation/request"
+      && notification.method !== "item/commandExecution/requestApproval") return;
+    const { params } = notification;
+    approvals.push(params);
+    await registry.submitServerRequest({
+      backend, threadId, turnId: String(params.turnId), requestId: String(params.requestId),
+      response: notification.method === "mcpServer/elicitation/request"
+        ? { action: "accept", content: null, _meta: null }
+        : { decision: "accept" },
+    });
+  });
+  const identities = new Map<string, { connectionId: string; toolName: string; schemaRevision: string }>();
+  const gatewayCall = "mcp_pwragent_call_mcp_tool";
+  const captures: Capture[] = [];
+  try {
+    for (const [index, { prompt }] of reuseTurns.entries()) {
+      const invocation = index === 3 ? secondInvocation : index === 4 ? reusedInvocation : firstInvocation;
+      const ordinary = index === 0 || index === 2;
+      const reuse = index === 4;
+      let step = reuse ? 1 : 0;
+      const fromRequest = endpoint.scriptedRequests.length;
+      endpoint.setReply((body) => {
+        const system = contentText(body.systemInstruction);
+        if (system.startsWith("You are a conversation title generator.")) return undefined;
+        const messages = body.input ?? body.messages ?? body.contents ?? [];
+        if (!contentText(messages).includes(prompt)) return undefined;
+        if (ordinary) return {};
+        const phase = step++;
+        expect(phase).toBeLessThanOrEqual(2);
+        if (scenario === "codex") return nativeCodexReply(body, phase, invocation);
+        if (scenario === kimi) return kimiMcpReply(body, phase, invocation);
+        if (scenario === "claude") {
+          return claudeMcpReply(body, phase, advertisedToolName(body, invocation.tool), invocation);
+        }
+        const responses = (body.contents ?? []).flatMap(({ parts }) =>
+          (parts ?? []).flatMap(({ functionResponse }) => functionResponse ?? []));
+        if (phase === 0) {
+          return { gemini: { functionCall: { name: antigravitySearch, args: {
+            query: invocation.tool, limit: 1, toolSummary: "Find the fixture lookup tool",
+          } } } };
+        }
+        if (phase === 1) {
+          if (!reuse) {
+            const listing = responses.at(-1)?.response.output?.split("\n").find((line) => line.startsWith('{"tools":'));
+            const found = listing ? JSON.parse(listing).tools[0] : undefined;
+            expect(found).toMatchObject({ connectionId: "reviews", toolName: invocation.tool });
+            const { connectionId, toolName, schemaRevision } = found;
+            identities.set(invocation.tool, { connectionId, toolName, schemaRevision });
+          }
+          return { gemini: { functionCall: { name: gatewayCall, args: {
+            ...identities.get(invocation.tool), arguments: approvedArguments, toolSummary: "Look up the fixture",
+          } } } };
+        }
+        expect(responses.at(-1)).toMatchObject({ name: gatewayCall, response: { output: expect.stringContaining(resultText) } });
+        return {};
+      });
+      const capture = await measureTurn(index, prompt);
+      endpoint.assertScript();
+      const toolRequests = endpoint.scriptedRequests.slice(fromRequest);
+      expect(toolRequests, `${scenario} turn ${index + 1}`).toHaveLength(ordinary ? 1 : reuse ? 2 : 3);
+      captures.push({ ...capture, toolRequests });
+    }
+    expect(approvals, `${scenario} approvals for A, B, A`).toHaveLength(3);
+    for (const [index, { tool }] of [firstInvocation, secondInvocation, reusedInvocation].entries()) {
+      const approval = approvals[index];
+      if (scenario === antigravity) {
+        expect(approval).toMatchObject({
+          threadId, serverName: "reviews", _meta: { tool_params_display: [{ name: "field_0", value: "approved" }] },
+        });
+      } else if (scenario === "claude") {
+        expect(approval).toMatchObject({ threadId, toolName: expect.stringContaining(tool), arguments: approvedArguments });
+      } else {
+        expect(approval).toMatchObject({ threadId, _meta: { tool_name: tool, tool_params: approvedArguments } });
+      }
+    }
+    for (const { id, listingLog } of mcp.catalogs) {
+      const calls = await readFile(listingLog + ".calls", "utf8").catch((error) => {
+        if (error.code === "ENOENT") return "";
+        throw error;
+      });
+      expect(calls.split("\n").filter(Boolean).map((line) => JSON.parse(line)), `calls received by ${id}`)
+        .toEqual(id === "reviews" ? [firstInvocation, secondInvocation, reusedInvocation]
+          .map(({ tool }) => ({ name: tool, arguments: approvedArguments })) : []);
+    }
+    return captures;
+  } finally { stop(); }
+}
+
 async function captureModelRequests(
   scenario: BenchmarkCase,
   codexExecutable: string,
   antigravityExecutable: string,
-  { comparison, largeMcpCatalog, projectInstructionsCwd, capabilities, legacyCodexCatalog }: BenchmarkOptions = {},
+  { comparison, largeMcpCatalog, projectInstructionsCwd, workspaceIsolation, capabilities, legacyCodexCatalog }: BenchmarkOptions = {},
 ): Promise<Capture[]> {
   const provider = scenario === kimi ? "codex" : scenario;
   const home = await mkdtemp(path.join(os.tmpdir(), "pwragent-model-request-"));
@@ -990,10 +1138,25 @@ async function captureModelRequests(
       ] });
     }) : undefined;
   try {
+    const scratch = path.join(home, "scratch");
+    let codexCommand = codexExecutable;
+    if (workspaceIsolation) {
+      await mkdir(scratch);
+      // Match the owner-process launch directory even for the shared Codex
+      // server. Claude's SDK starts the executable with the workspace cwd.
+      if (provider === "codex") {
+        codexCommand = path.join(home, "codex-from-owner");
+        const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+        await writeFile(codexCommand,
+          `#!/bin/sh\ncd ${shellQuote(workspaceIsolation.ownerCwd)} || exit 1\nexec ${shellQuote(codexExecutable)} "$@"\n`,
+          { mode: 0o700 });
+      }
+    }
     await writeFile(path.join(home, "config.toml"), [
       `model = "${codexModel}"`, 'model_provider = "fixture"', 'web_search = "disabled"',
       `approval_policy = "${codexPolicy.approvalPolicy ?? "never"}"`,
       `sandbox_mode = "${codexPolicy.sandbox ?? "read-only"}"`,
+      ...(workspaceIsolation ? [`developer_instructions = "${configuredInstructions}"`] : []),
       "[features]", "apps = false", "plugins = false",
       "[model_providers.fixture]", 'name = "Synthetic model endpoint"', `base_url = "${endpoint.origin}/v1"`,
       'wire_api = "responses"', "requires_openai_auth = false",
@@ -1035,16 +1198,18 @@ async function captureModelRequests(
         verificationStatus: "not-applicable", allowlistRuleId: "local-antigravity-cli", installedAt: 1, updatedAt: 1,
         launchDescriptor: {
           backendId: antigravity, registryId: "antigravity", distributionKind: "local",
-          command: antigravityExecutable, args: ["acp", "--disable-telemetry", "--cloud_code_endpoint", endpoint.origin],
-          cwd, env: {},
+          command: antigravityExecutable, args: ["acp", "--disable-telemetry", "--cloud_code_endpoint", endpoint.origin,
+            ...(workspaceIsolation ? ["--process-per-session"] : [])],
+          cwd: workspaceIsolation?.ownerCwd ?? cwd, env: {},
         },
       });
     }
     const codexClient = new CodexAppServerClient({
-      command: codexExecutable, env, directoryResolver: async () => [],
-      resolveCommand: async () => ({ command: codexExecutable, source: "config" }),
+      command: codexCommand, env, directoryResolver: async () => [],
+      resolveCommand: async () => ({ command: codexCommand, source: "config" }),
     });
-    const mcp = largeMcpCatalog ? await createLargeMcpCatalog(home) : undefined;
+    const includeFixtureResource = capabilities === true && provider === antigravity;
+    const mcp = largeMcpCatalog || includeFixtureResource ? await createLargeMcpCatalog(home, includeFixtureResource) : undefined;
     if (scenario === kimi || legacyCodexCatalog) {
       const configPath = path.join(home, "pwragent.toml");
       await writeFile(configPath, [
@@ -1061,8 +1226,8 @@ async function captureModelRequests(
       settings = new DesktopSettingsService({
         env, codexHome: home, configPath, secretStore: new MemoryDesktopSecretStore(),
       });
-      vi.spyOn(settings, "resolveCodexCommandPreference").mockReturnValue(codexExecutable);
-      vi.spyOn(settings, "resolveCodexCommand").mockResolvedValue({ command: codexExecutable, source: "config" });
+      vi.spyOn(settings, "resolveCodexCommandPreference").mockReturnValue(codexCommand);
+      vi.spyOn(settings, "resolveCodexCommand").mockResolvedValue({ command: codexCommand, source: "config" });
       vi.spyOn(settings, "resolveCodexSpawnEnv").mockReturnValue(env);
       vi.spyOn(settings, "resolveCodexSpawnEnvAsync").mockResolvedValue(env);
       const settingsSpy = vi.spyOn(desktopSettings, "getDesktopSettingsService").mockReturnValue(settings);
@@ -1074,16 +1239,19 @@ async function captureModelRequests(
     }
     const overlayStore = new SqliteOverlayStore(db);
     const acpSessionLifecycle: string[] = [];
+    const acpTransports: AcpStdioJsonRpcTransport[] = [];
     registry = createDesktopBackendRegistry({
       ...(scenario === kimi || legacyCodexCatalog ? {} : { codexClient }), overlayStore, messagingStore: null,
       ...(capabilities ? { acpSessionIdleCloseMs: 0 } : {}),
+      ...(workspaceIsolation ? { createScratchProjectDirectory: async () => scratch } : {}),
       mcpConnectionService: mcp?.service ?? null,
       discoverLocalAcpAgents: async () => [],
       acpAgentStore, acpSessionStore: new AcpSessionStore(db),
       createAcpTransport: (agent) => {
         if (!agent.launchDescriptor) throw new Error("Missing benchmark ACP launch descriptor.");
         const transport = new AcpStdioJsonRpcTransport({ launchDescriptor: agent.launchDescriptor, baseEnv: env });
-        if (capabilities) {
+        if (capabilities || workspaceIsolation) {
+          acpTransports.push(transport);
           const request = transport.request.bind(transport);
           vi.spyOn(transport, "request").mockImplementation((method, params, timeoutMs) => {
             if (method === "session/close" || method === "session/load") acpSessionLifecycle.push(method);
@@ -1104,12 +1272,54 @@ async function captureModelRequests(
         } }),
       },
     });
-    const { threadId } = await registry.startThread({
-      backend: provider, cwd, ...codexPolicy,
+    const startThread = (workspace: string | undefined, persona: string | null = instructions) => registry!.startThread({
+      backend: provider, cwd: workspace, ...codexPolicy,
       ...(mcp ? { mcpConnectionIds: mcp.connectionIds } : {}),
       ...(provider === "codex" ? { model: scenario === kimi ? `@${kimiProvider}/${kimiModel}` : codexModel } : provider === "claude" ? { model: "sonnet" } : {}),
-      ...(comparison ? {} : { agent: { name: "Checkout test fixture", instructions } }),
+      ...(comparison || persona === null ? {} : { agent: { name: "Checkout test fixture", instructions: persona } }),
     });
+    if (workspaceIsolation) {
+      const terminal = new Map<string, string[]>();
+      registry.onEvent(({ backend, notification }) => {
+        if (backend !== provider || (notification.method !== "turn/completed" && notification.method !== "turn/failed")) return;
+        const { threadId } = notification.params;
+        const turns = terminal.get(threadId) ?? [];
+        turns.push(notification.method);
+        terminal.set(threadId, turns);
+      });
+      const sessions = await Promise.all(Object.entries(workspaceIsolation.workspaces).map(async ([name, workspace]) =>
+        ({ name, ...(await startThread(workspace, provider === "codex" && !workspace ? null : `fixture-persona-${name}`)) })));
+      let offset = 0;
+      const captures: Capture[] = [];
+      const phases = provider === antigravity ? ["first", "reload", "post-compact"] : ["first", "follow-up"];
+      for (const [index, phase] of phases.entries()) {
+        if (phase === "post-compact") {
+          const { threadId } = sessions[0]!;
+          await registry.compactThread({ backend: provider, threadId });
+          await vi.waitFor(() => expect(terminal.get(threadId)?.[index]).toBe("turn/completed"), { timeout: 15_000 });
+          terminal.get(threadId)!.pop();
+        }
+        const turns = sessions.map(({ name, threadId }) => ({ text: workspacePrompt(name, phase), threadId }));
+        await Promise.all(turns.map(async ({ threadId, text }) => {
+          await registry!.startTurn({ backend: provider, threadId, input: [{ type: "text", text }] });
+          await vi.waitFor(() => expect(terminal.get(threadId)?.[index]).toBe("turn/completed"), { timeout: 15_000 });
+        }));
+        const requests = endpoint.requests.slice(offset);
+        offset = endpoint.requests.length;
+        captures.push({ metrics: turnMetrics(requests, turns[0]!.text), requests });
+        if (phase === "first" && provider === antigravity) {
+          await registry.whenThreadTitleGenerationSettledForTests();
+          expect(acpTransports).toHaveLength(1);
+          await acpTransports[0]!.close();
+        }
+      }
+      if (provider === antigravity) {
+        expect(acpSessionLifecycle).toContain("session/load");
+        expect(acpTransports).toHaveLength(2);
+      }
+      return captures;
+    }
+    const { threadId } = await startThread(cwd);
     const terminal: Array<{ method: string; params: unknown }> = [];
     registry.onEvent(({ backend, notification }) => {
       if (backend === provider && (notification.method === "turn/completed" || notification.method === "turn/failed")
@@ -1178,6 +1388,9 @@ async function captureModelRequests(
         expectCapabilityOrientation({ ...capture, requests: endpoint.scriptedRequests.slice(0, 1) }, scenario);
         return [capture];
       } finally { stop(); }
+    }
+    if (largeMcpCatalog === "reuse" && mcp) {
+      return await exerciseToolReuse({ scenario, registry, threadId, endpoint, mcp, measureTurn });
     }
     if (largeMcpCatalog === "exercise" && mcp) {
       const runTurn = () => measureTurn(0, toolPrompt);
@@ -1338,6 +1551,48 @@ for (const [boundary, executable] of [["frozen", codexExecutable], ["refresh", r
     30_000,
   );
 }
+it.runIf(Boolean(codexExecutable && antigravityExecutable)).each(catalogCases)(
+  "%s traces five turns from discovery through reuse",
+  async (provider) => {
+    const captures = await captureModelRequests(provider, codexExecutable!, antigravityExecutable!, { largeMcpCatalog: "reuse" });
+    const rows = [
+      `### ${provider} five-turn wire capture (bytes)`, "",
+      "| Turn | Request | Request bytes (ceiling) | Harness declarations | PwrAgent declarations | Selected MCP declarations | Discovery payloads | Tool definitions total (ceiling) |",
+      "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ];
+    const ceiling = reuseCeilings[provider];
+    const groupBytes = (group: WireObject[]) => group.length === 0 ? 0 : jsonBytes(group);
+    for (const [index, capture] of captures.entries()) {
+      for (const [request, { body, bytes }] of capture.toolRequests!.entries()) {
+        const declared = array(body.tools ?? []).flatMap((tool) =>
+          tool.functionDeclarations ? array(tool.functionDeclarations) : [tool]);
+        const fixture = declared.filter(({ name }) => /fixture_(inventory|reviews|support)_lookup_/u.test(String(name)));
+        const pwragent = declared.filter((tool) =>
+          !fixture.includes(tool) && /^mcp(?:__|_)pwragent(?:__|_)/u.test(String(tool.name)));
+        const native = declared.filter((tool) => !fixture.includes(tool) && !pwragent.includes(tool));
+        const tools = toolDefinitionBytes(body);
+        const discoveryBytes = tools - jsonBytes(body.tools ?? []);
+        expect.soft(bytes, `${provider} ${reuseTurns[index]!.label} request ${request + 1}`).toBeLessThanOrEqual(ceiling.requests[index]!);
+        expect.soft(tools, `${provider} ${reuseTurns[index]!.label} tool definition bytes`).toBeLessThanOrEqual(ceiling.tools);
+        if (index === 0 || index === 2) {
+          const loaded = [...JSON.stringify(body).matchAll(
+            /full-model-request-mcp-catalog-fixture: field \d+ for (\w+) lookup (\d+)/gu,
+          )].map(([, connection, tool]) => `fixture_${connection}_lookup_${tool}`);
+          // Claude exposes the explicitly learned schema again and the other
+          // routes can replay their earlier discovery result in history.
+          expect(loaded.filter((name) => index === 0 || name !== selectedTool)).toEqual([]);
+        }
+        const phase = request === 0 ? "Primary" : (index === 1 || index === 3) && request === 1
+          ? "After search" : "After invocation";
+        rows.push(`| ${reuseTurns[index]!.label} | ${phase} | ${bytes} (${ceiling.requests[index]}) | ${groupBytes(native)} | ${groupBytes(pwragent)} | ${groupBytes(fixture)} | ${discoveryBytes} | ${tools} (${ceiling.tools}) |`);
+      }
+    }
+    const report = rows.join("\n") + "\n";
+    if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, report);
+    console.info(report);
+  },
+  45_000,
+);
 it.runIf(Boolean(codexExecutable && antigravityExecutable))(
   "Antigravity searches PwrAgent capabilities, validates arguments and reuses a tool after reload",
   async () => {
@@ -1495,13 +1750,13 @@ function contentText(value: unknown): string {
   return "";
 }
 
-function firstProjectRequest(requests: Sample[]) {
+function firstProjectRequest(requests: Sample[], prompt = initialPrompt) {
   const first = requests.find(({ body }) => {
     const messages = body.input ?? body.messages ?? body.contents ?? [];
     if (isTitleRequest(body)) return false;
     return messages.some((message) =>
       message && typeof message === "object" && "role" in message && message.role === "user"
-      && contentText(message).includes(initialPrompt));
+      && contentText(message).includes(prompt));
   });
   expect(first, "first conversation request carrying the fixture prompt").toBeDefined();
   return first!.body;
@@ -1522,6 +1777,73 @@ function deliveredProjectRules(body: RequestBody, files: { root: string; child: 
   }
   return delivered;
 }
+
+const workspacePrompt = (workspace: string, phase: string) => `Reply OK. Fixture workspace ${workspace}, phase ${phase}.`;
+
+it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
+  "keeps owner and sibling instructions and skills outside each model request", async () => {
+    if (!codexExecutable || !antigravityExecutable) throw new Error("Set both pinned agent executable paths.");
+    const fixture = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-rule-isolation-")));
+    const names = ["owner", "orchard", "garden"] as const;
+    const rows = [
+      "### Workspace isolation (pinned harnesses)", "",
+      "| Route | Workspace (phase) | Primary bytes | System text bytes | Tool bytes | Owner rule | Owner skill |",
+      "| --- | --- | ---: | ---: | ---: | --- | --- |",
+    ];
+    try {
+      for (const name of names) {
+        const dir = path.join(fixture, name);
+        await mkdir(dir);
+        await promisify(execFile)("git", ["init", "--quiet", dir]);
+        await writeFile(path.join(dir, "AGENTS.md"), `Use rule sentinel ${name}-instruction-marker.\n`);
+        for (const source of [".agents", ".claude"]) {
+          const skill = path.join(dir, source, "skills", `${name}-skill`);
+          await mkdir(skill, { recursive: true });
+          await writeFile(path.join(skill, "SKILL.md"), [
+            "---", `name: ${name}-skill`, `description: Use skill sentinel ${name}-skill-marker.`, "---",
+            "When requested, explain how to label the fixture.", "",
+          ].join("\n"));
+        }
+      }
+      for (const provider of catalogCases) {
+        const captures = await captureModelRequests(provider, codexExecutable, antigravityExecutable, {
+          workspaceIsolation: {
+            ownerCwd: path.join(fixture, "owner"),
+            workspaces: { orchard: path.join(fixture, "orchard"), garden: path.join(fixture, "garden"), scratch: undefined },
+          },
+        });
+        for (const [index, capture] of captures.entries()) {
+          const phases = provider === antigravity ? ["first", "reload", "post-compact"] : ["first", "follow-up"];
+          for (const workspace of ["orchard", "garden", "scratch"] as const) {
+            const phase = phases[index]!;
+            const first = firstProjectRequest(capture.requests, workspacePrompt(workspace, phase));
+            const wire = JSON.stringify(first);
+            const rule = (name: typeof names[number]) => wire.includes(`${name}-instruction-marker`);
+            const skill = (name: typeof names[number]) => wire.includes(`${name}-skill-marker`);
+            const system = contentText(first.instructions ?? first.system ?? first.systemInstruction);
+            rows.push(`| ${provider} | ${workspace} (${phase}) | ${capture.requests.find(({ body }) => body === first)!.bytes} | ${Buffer.byteLength(system)} | ${toolDefinitionBytes(first)} | ${rule("owner")} | ${skill("owner")} |`);
+            for (const name of names) {
+              expect.soft(rule(name), `${provider} ${workspace} ${phase} rule scope: ${name}`).toBe(name === workspace);
+              expect.soft(skill(name), `${provider} ${workspace} ${phase} skill scope: ${name}`).toBe(name === workspace);
+            }
+            const personas = ["orchard", "garden", "scratch"] as const;
+            const configuredCodex = (provider === "codex" || provider === kimi) && workspace === "scratch";
+            expect.soft(wire.includes(configuredInstructions), `${provider} configured developer instructions`).toBe(configuredCodex);
+            for (const name of personas) {
+              expect.soft(wire.includes(`fixture-persona-${name}`), `${provider} ${workspace} ${phase} persona: ${name}`)
+                .toBe(!configuredCodex && name === workspace);
+            }
+          }
+        }
+      }
+    } finally {
+      const report = rows.join("\n") + "\n";
+      if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, report);
+      console.info(report);
+      await rm(fixture, { recursive: true, force: true });
+    }
+  }, 90_000,
+);
 
 it("measures the first conversation even when only a larger continuation carries the rules", () => {
   const messages = [{ role: "user", content: initialPrompt }];

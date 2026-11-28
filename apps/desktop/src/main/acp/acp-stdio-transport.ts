@@ -1,5 +1,8 @@
 import type { SpawnOptionsWithoutStdio } from "node:child_process";
 import { spawn } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import {
   normalizeAcpLaunchDescriptor,
@@ -258,6 +261,7 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
 
 class AcpLineStdioTransport implements JsonRpcTransport {
   private childProcess: AcpStdioChildProcess | null = null;
+  private launchDirectory?: Promise<string>;
   private messageHandler: (message: string) => void = () => undefined;
   private closeHandler: (error?: Error) => void = () => undefined;
   private failure?: Error;
@@ -316,25 +320,39 @@ class AcpLineStdioTransport implements JsonRpcTransport {
         ...(this.options.platform ? { platform: this.options.platform } : {}),
       },
     );
-    if (descriptor.backendId === "acp:antigravity" && process.platform !== "win32") {
+    if (descriptor.backendId !== "acp:antigravity") {
+      this.spawnChild(descriptor, descriptor.command, env, descriptor.cwd);
+      return;
+    }
+    // Antigravity reads project rules and skills from both the process cwd
+    // and the session workspace. A pooled process must start outside every
+    // checkout so session/new and session/load determine the project context.
+    this.launchDirectory = mkdtemp(path.join(tmpdir(), "pwragent-agy-acp-"));
+    const cwd = await this.launchDirectory;
+    this.assertOpen();
+    if (process.platform !== "win32") {
       await spawnWithAntigravityRuntimeHold(
         descriptor.command,
         { env, cwd: descriptor.cwd },
         (command, managed) => this.spawnChild(
-          descriptor, command, managed ? { ...env, ...MANAGED_ANTIGRAVITY_ENV } : env,
+          descriptor, command, managed ? { ...env, ...MANAGED_ANTIGRAVITY_ENV } : env, cwd,
         ),
         () => this.assertOpen(),
         descriptor.managedAntigravityFallback,
       );
       return;
     }
-    this.spawnChild(descriptor, descriptor.command, env);
+    const command = path.basename(descriptor.command) === descriptor.command
+      ? descriptor.command
+      : path.resolve(descriptor.cwd ?? process.cwd(), descriptor.command);
+    this.spawnChild(descriptor, command, env, cwd);
   }
 
   private spawnChild(
     descriptor: AcpLaunchDescriptor,
     command: string,
     env: NodeJS.ProcessEnv,
+    cwd: string | undefined,
   ): AcpStdioChildProcess {
     const invocation = createCommandInvocation({
       command,
@@ -353,7 +371,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
     const child = spawnProcess(invocation.command, invocation.args, {
       stdio: ["pipe", "pipe", "pipe"],
       env,
-      cwd: descriptor.cwd,
+      cwd,
       detached: process.platform !== "win32",
       windowsVerbatimArguments: invocation.windowsVerbatimArguments,
     });
@@ -409,6 +427,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
       // used by termination confirms it has gone.
       if (this.childProcess && isOwnedProcessTreeAlive(this.childProcess)) throw error;
       this.childProcess = null;
+      await this.removeLaunchDirectory();
       this.closePromise = undefined;
     }
   }
@@ -479,6 +498,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
         });
       }
       this.childProcess = null;
+      await this.removeLaunchDirectory();
     });
     this.closePromise = Promise.all([flush, cleanup]).then(() => undefined);
     void this.closePromise.catch((error: unknown) => {
@@ -487,6 +507,15 @@ class AcpLineStdioTransport implements JsonRpcTransport {
         error: asError(error).message,
       });
     });
+  }
+
+  private async removeLaunchDirectory(): Promise<void> {
+    const cwd = await this.launchDirectory?.catch(() => undefined);
+    if (cwd) {
+      await rm(cwd, { recursive: true, force: true }).catch((error: unknown) => {
+        acpTransportLog.warn("failed to remove ACP launch directory", { error: asError(error).message });
+      });
+    }
   }
 
   send(message: string, onWrite?: (error?: Error | null) => void): void {
