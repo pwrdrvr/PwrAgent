@@ -387,7 +387,12 @@ export class ThreadArchiveCoordinator {
       batchId: `${this.host().runtimeInstanceId}:${progress.batch}`,
       active: progress.active.flatMap(({ key, worktreePath }) => {
         const identity = parseThreadIdentityKey(key);
-        return identity ? [{ backend: identity.backend, threadId: identity.threadId, ...(worktreePath ? { worktreePath } : {}) }] : [];
+        if (!identity) return [];
+        // Archived threads can be absent from every viewer's loaded rows; the
+        // owner's cache still names them for the progress notice.
+        const threadTitle = this.host().getCachedThreadSummary(identity)?.title.trim();
+        return [{ backend: identity.backend, threadId: identity.threadId,
+          ...(worktreePath ? { worktreePath } : {}), ...(threadTitle ? { threadTitle } : {}) }];
       }),
       queued: progress.queued + overflow,
       completed: progress.completed,

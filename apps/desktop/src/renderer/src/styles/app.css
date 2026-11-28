@@ -14796,6 +14796,65 @@ button.stack-display__thread,
   padding-right: 6px;
 }
 
+/* Archive cleanup runs for minutes in a bottom-anchored stack, so its body
+   fixes the card's width and holds one 20px row per cleanup slot, idle or
+   not. Neither the job count nor a path's length can move the card's top
+   edge, and a count growing a digit cannot widen it. */
+.app-notice-toast:has(.archive-cleanup-progress) {
+  width: 340px;
+}
+
+.archive-cleanup-progress {
+  padding: 0 8px 0 15px;
+}
+
+.archive-cleanup-progress__slots {
+  display: grid;
+  grid-auto-rows: 20px;
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.archive-cleanup-progress__slot {
+  display: grid;
+  min-width: 0;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 10px;
+}
+
+.archive-cleanup-progress__name {
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 12.5px;
+  line-height: 17px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.archive-cleanup-progress__checkout {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+/* Counts change several times a second; fixed-width digits keep them still. */
+.app-notice-toast:has(.archive-cleanup-progress) .app-notice-toast__title,
+.app-notice-toast:has(.archive-cleanup-progress) .app-notice-toast__status,
+.app-notice-toast:has(.archive-cleanup-progress) .app-notice-toast__message {
+  font-variant-numeric: tabular-nums;
+}
+
+/* One title line, never a wrap: the minimized title also carries the count. */
+.app-notice-toast:has(.archive-cleanup-progress) .app-notice-toast__title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .app-notice-toast__link {
   color: var(--accent-bright);
   font-size: 12px;

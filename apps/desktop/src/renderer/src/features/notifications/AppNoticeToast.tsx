@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import {
+  ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  ChevronUpIcon,
   CloseIcon,
   CopyIcon,
 } from "../../icons";
@@ -82,6 +84,15 @@ export type AppNoticeToastNotice = {
   };
   /** At most one auto-dismissing notice is retained for a producer slot. */
   transientSlot?: string;
+  /**
+   * Lets a long-running notice fold to its title row and `body`. Minimized,
+   * `title` replaces the notice's title and the text rows are hidden.
+   */
+  minimize?: {
+    minimized: boolean;
+    onToggle: () => void;
+    title: string;
+  };
 };
 
 export function AppNoticeToast(props: {
@@ -205,6 +216,7 @@ export function AppNoticeToast(props: {
               ? "error"
               : "neutral";
   const facts = props.notice.facts ?? [];
+  const minimized = props.notice.minimize?.minimized === true;
   const dismissAllText = props.navigation?.dismissAll?.actionLabel ?? "Dismiss all";
   const dismissNotice = props.notice.onDismiss ?? props.onDismiss;
   const { warningSuppressionId } = props.notice;
@@ -263,8 +275,22 @@ export function AppNoticeToast(props: {
           aria-hidden="true"
           ref={pulsing ? statusPulseRef : undefined}
         />
-        <p className="app-notice-toast__title">{props.notice.title}</p>
+        <p className="app-notice-toast__title">{minimized ? props.notice.minimize?.title : props.notice.title}</p>
         <div className="app-notice-toast__actions">
+          {props.notice.minimize ? (
+            <button
+              className="app-notice-toast__icon-button"
+              type="button"
+              aria-expanded={!minimized}
+              aria-label={minimized ? "Expand notice" : "Minimize notice"}
+              title={minimized ? "Expand notice" : "Minimize notice"}
+              onClick={props.notice.minimize.onToggle}
+            >
+              {minimized
+                ? <ChevronUpIcon size={13} aria-hidden="true" />
+                : <ChevronDownIcon size={13} aria-hidden="true" />}
+            </button>
+          ) : null}
           <button
             className="app-notice-toast__icon-button"
             type="button"
@@ -288,7 +314,7 @@ export function AppNoticeToast(props: {
           </button>
         </div>
       </div>
-      <div className="app-notice-toast__content">
+      {minimized ? null : <div className="app-notice-toast__content">
         {props.notice.status ? (
           <p
             className="app-notice-toast__status"
@@ -341,7 +367,7 @@ export function AppNoticeToast(props: {
             ) : null}
           </>
         ) : null}
-      </div>
+      </div>}
       {props.notice.body || props.children ? (
         <div className="app-notice-toast__body">{props.notice.body}{props.children}</div>
       ) : null}
