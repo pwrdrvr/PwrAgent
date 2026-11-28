@@ -18,11 +18,11 @@
   "tasks": {
     "//#ci:turbo:windows-main": {
       "cache": false,
-      "inputs": ["apps/desktop/src/main/**", "apps/desktop/src/preload/**", "packages/**"]
+      "inputs": ["apps/desktop/src/main/**", "apps/desktop/src/preload/**", "packages/**", "!**/node_modules/**"]
     },
     "//#ci:turbo:windows-renderer": {
       "cache": false,
-      "inputs": ["apps/desktop/src/renderer/**", "apps/desktop/src/preload/**", "packages/**"]
+      "inputs": ["apps/desktop/src/renderer/**", "apps/desktop/src/preload/**", "packages/**", "!**/node_modules/**"]
     },
     "//#ci:turbo:linux-e2e-composer": {
       "cache": false,
@@ -30,7 +30,7 @@
         "apps/desktop/src/main/**", "apps/desktop/src/preload/**", "packages/**",
         "apps/desktop/src/renderer/src/features/composer/**",
         "apps/desktop/e2e/composer-*.spec.ts", "apps/desktop/e2e/fixtures/**",
-        "apps/desktop/e2e/canary-report.ts", "apps/desktop/e2e/global-*.ts"
+        "apps/desktop/e2e/canary-report.ts", "apps/desktop/e2e/global-*.ts", "!**/node_modules/**"
       ]
     },
     "//#ci:turbo:linux-e2e-rest": {
@@ -38,7 +38,7 @@
       "inputs": [
         "apps/desktop/src/main/**", "apps/desktop/src/preload/**", "packages/**",
         "apps/desktop/src/renderer/**", "!apps/desktop/src/renderer/src/features/composer/**",
-        "apps/desktop/e2e/**", "!apps/desktop/e2e/composer-*.spec.ts"
+        "apps/desktop/e2e/**", "!apps/desktop/e2e/composer-*.spec.ts", "!**/node_modules/**"
       ]
     },
     "//#ci:turbo:scaling-audit": {
