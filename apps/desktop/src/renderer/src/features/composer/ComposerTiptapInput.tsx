@@ -4062,7 +4062,12 @@ export const ComposerTiptapInput = forwardRef<
     };
   }, [editor, readMode]);
 
-  useEffect(() => {
+  // A layout effect, so the editor shows the controlled value in the same
+  // commit as the rest of the composer. A send that awaits reference
+  // inspection clears the draft outside the key press; as a passive effect
+  // this sync then ran after a paint, and that frame drew the sent text, now
+  // under the empty draft's placeholder, without the references row.
+  useLayoutEffect(() => {
     if (!editor) {
       return;
     }
