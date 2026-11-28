@@ -95,13 +95,16 @@ it.skipIf(process.platform === "win32")("re-probes journal candidates while prun
         start.mockClear();
         const recover = () => new StackOperationsService().resumeInterrupted(inputs, registry);
         expect((await Promise.all(concurrent ? [recover(), recover()] : [recover()])).flat()).toEqual([]);
-        for (const commonDir of journals) {
-          expect(await store.hasJournal(commonDir)).toBe(!reachable.has(commonDir));
-          await expect(readFile(path.join(commonDir, "gh-stack"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
-        }
         const launches = start.mock.calls.filter(([, [verb], purpose]) => verb === "rev-parse" && purpose === "stack-checkout");
         expect(launches.every(([, , , source]) => source === "recovery")).toBe(true);
         const checked = launches.map(([cwd]) => cwd);
+        for (const commonDir of journals) {
+          expect(await store.hasJournal(commonDir)).toBe(!reachable.has(commonDir));
+          await expect(readFile(path.join(commonDir, "gh-stack"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
+          if (reachable.has(commonDir)) {
+            expect(checked.some((cwd) => commons[directories.indexOf(cwd)] === commonDir)).toBe(true);
+          }
+        }
         const empty = inputs.filter((cwd) => {
           const commonDir = commons[directories.indexOf(cwd)];
           return commonDir && !journals.has(commonDir);
