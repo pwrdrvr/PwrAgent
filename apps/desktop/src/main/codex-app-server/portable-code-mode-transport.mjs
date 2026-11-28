@@ -11,6 +11,7 @@ const portableErrors = new Set([
   "Portable discovery requires third-party tools to stay inside Codex Code Mode.",
   "Portable discovery requires Codex Code Mode.",
   "Portable discovery bootstrap exceeds 32 KiB including core tools.",
+  "Portable title requests cannot contain tool history or tool calls.",
 ]);
 
 /** Apply the transport's required harness mode on start, resume and fork alike. */
@@ -36,6 +37,43 @@ function decodeCode(argumentsValue) {
     if (value && typeof value.code === "string" && Object.keys(value).length === 1) return value.code;
   } catch { /* Return executable error feedback through Codex's own executor. */ }
   return invalidCode;
+}
+
+function isTitleTurn(headers) {
+  const threadId = headers["thread-id"];
+  const raw = headers["x-codex-turn-metadata"];
+  if (typeof threadId !== "string" || typeof raw !== "string") return false;
+  try {
+    const turn = JSON.parse(raw);
+    return turn?.thread_id === threadId && turn.thread_source === "thread_title" && turn.request_kind === "turn";
+  } catch { return false; }
+}
+
+function toolFreeTitleRequest(request) {
+  const rejectTools = () => { throw new Error("Portable title requests cannot contain tool history or tool calls."); };
+  if (request.previous_response_id) rejectTools();
+  // Responses Lite carries tool declarations in the input alongside the prompt.
+  const input = Array.isArray(request.input) ? request.input.filter((item) => {
+    if (item.type === "additional_tools") return false;
+    if (item.type !== "message") rejectTools();
+    return true;
+  }) : request.input;
+  const checkItem = (item) => {
+    if (item.type !== "message" && item.type !== "reasoning") rejectTools();
+  };
+  const translateResponse = (response) => {
+    for (const item of response.output ?? []) checkItem(item);
+    return response;
+  };
+  return {
+    body: { ...request, input, tools: [], tool_choice: "none", parallel_tool_calls: false },
+    translateResponse,
+    translateEvent: (event) => {
+      if (event.item) checkItem(event.item);
+      if (event.response) translateResponse(event.response);
+      return event;
+    },
+  };
 }
 
 /** Per-request identities; no catalog, credential or thread cache. */
@@ -159,8 +197,13 @@ export async function startPortableCodeModeTransport({ send, onDiagnostic, clien
       const raw = await readBounded(req);
       const request = JSON.parse(raw);
       phase = "request_translation";
-      const { body, translateResponse, translateEvent } = translateCodeModeRequest(request);
-      if (requireNestedDiscovery) {
+      // The model catalog forces Code Mode even with thread feature switches off.
+      // Codex marks its temporary title thread in the turn metadata header.
+      const title = isTitleTurn(req.headers);
+      const { body, translateResponse, translateEvent } = title
+        ? toolFreeTitleRequest(request)
+        : translateCodeModeRequest(request);
+      if (requireNestedDiscovery && !title) {
         const specs = [...request.tools ?? [], ...(Array.isArray(request.input) ? request.input : []).filter(item => item.type === "additional_tools").flatMap(item => item.tools ?? [])];
         if (specs.some(spec => spec.type === "namespace" && !["functions", "clock", "collaboration"].includes(spec.name)
           || spec.name?.startsWith("mcp__"))) throw new Error("Portable discovery requires third-party tools to stay inside Codex Code Mode.");

@@ -157,6 +157,113 @@ it("retains whole-table request policy while supplying required Code Mode featur
   expect(configured.params.config.features.code_mode).toEqual({ enabled: true, max_output_tokens_ceiling: 500 });
 });
 
+it("omits portable definitions only from the harness's title requests", async () => {
+  const send = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+    new Response(JSON.stringify({ status: "completed", output: [] })));
+  const runtime = await preparePortableProviderRuntime(provider, undefined, { fetch: send });
+  try {
+    await fc.assert(fc.asyncProperty(fc.uuid(), fc.boolean(), fc.boolean(), async (threadId, title, sameThread) => {
+      const input = [{ type: "message", role: "user", content: "Name this thread" }];
+      const text = { format: { type: "json_schema", name: "codex_output_schema", schema: { type: "object" } } };
+      const request = {
+        model: "fixture", input, text, tool_choice: "auto", parallel_tool_calls: true,
+        tools: [{ type: "custom", name: "exec", format: { type: "grammar", syntax: "lark" } },
+          { type: "function", name: "wait" }],
+      };
+      const response = await fetch(`${runtime.baseUrl}/responses`, {
+        method: "POST",
+        headers: {
+          "thread-id": threadId,
+          "x-codex-turn-metadata": JSON.stringify({
+            thread_source: title ? "thread_title" : "user",
+            thread_id: sameThread ? threadId : "different-thread",
+            request_kind: "turn",
+          }),
+        },
+        body: JSON.stringify(request),
+      });
+      await response.text();
+      expect(response.status).toBe(200);
+      const body = JSON.parse(send.mock.lastCall![1]?.body as string);
+      expect(body).toMatchObject({ model: request.model, input, text });
+      if (title && sameThread) {
+        expect(body).toMatchObject({ tools: [], tool_choice: "none", parallel_tool_calls: false });
+      } else {
+        expect(body.tools).toHaveLength(2);
+        expect(body.tool_choice).toBe("auto");
+      }
+    }), { numRuns: 5, examples: [["title-thread", true, true]] });
+  } finally { await runtime.close(); }
+});
+
+it.each(["none", "function_call", "function_call_output", "previous_response_id"] as const)(
+  "strips Responses Lite title definitions and rejects actual tool history (%s)",
+  async (history) => {
+    const send = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      new Response(JSON.stringify({ status: "completed", output: [] })));
+    const runtime = await preparePortableProviderRuntime(provider, undefined, { fetch: send });
+    const message = { type: "message", role: "user", content: [{ type: "input_text", text: "Name this sample thread." }] };
+    const text = { format: { type: "json_schema", name: "codex_output_schema", schema: { type: "object" } } };
+    try {
+      const response = await fetch(`${runtime.baseUrl}/responses`, {
+        method: "POST",
+        headers: {
+          "thread-id": "title-thread",
+          "x-codex-turn-metadata": JSON.stringify({
+            thread_source: "thread_title", thread_id: "title-thread", request_kind: "turn",
+          }),
+        },
+        body: JSON.stringify({
+          model: "portable-fixture",
+          // Codex 0.172.0 with use_responses_lite emits its definitions as a developer input item.
+          input: [{
+            type: "additional_tools", id: "msg_tools", role: "developer",
+            tools: [{ type: "namespace", name: "functions", tools: [
+              { type: "custom", name: "exec", format: { type: "grammar", syntax: "lark" } },
+              { type: "function", name: "wait" },
+            ] }],
+          }, message, ...(history === "none" || history === "previous_response_id" ? [] : [{ type: history, call_id: "call_fixture" }])],
+          ...(history === "previous_response_id" ? { previous_response_id: "resp_fixture" } : {}),
+          text,
+        }),
+      });
+      await response.text();
+      if (history === "none") {
+        expect(response.status).toBe(200);
+        expect(send).toHaveBeenCalledOnce();
+        expect(JSON.parse(send.mock.lastCall![1]?.body as string)).toMatchObject({
+          model: "portable-fixture", input: [message], text, tools: [], tool_choice: "none",
+        });
+      } else {
+        expect(response.status).toBe(400);
+        expect(send).not.toHaveBeenCalled();
+      }
+    } finally { await runtime.close(); }
+  },
+);
+
+it("rejects a tool call returned for a tool-free title", async () => {
+  const send = vi.fn(async () => new Response(JSON.stringify({
+    status: "completed", output: [{ type: "custom_tool_call", name: "exec", input: "" }],
+  })));
+  const runtime = await preparePortableProviderRuntime(provider, undefined, { fetch: send });
+  try {
+    const response = await fetch(`${runtime.baseUrl}/responses`, {
+      method: "POST",
+      headers: {
+        "thread-id": "title-thread",
+        "x-codex-turn-metadata": JSON.stringify({
+          thread_source: "thread_title", thread_id: "title-thread", request_kind: "turn",
+        }),
+      },
+      body: JSON.stringify({ model: "fixture", input: "Name this thread" }),
+    }).catch(() => null);
+    // The bridge aborts response delivery if the provider returns a tool call.
+    expect(send).toHaveBeenCalledOnce();
+    expect(response).toBeNull();
+  } finally { await runtime.close(); }
+});
+
 it("uses the owner's scoped credential and Responses endpoint, then disposes the local transport", async () => {
   const send = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
     expect(new Headers(init?.headers).get("authorization")).toBe("Bearer fixture-key");
