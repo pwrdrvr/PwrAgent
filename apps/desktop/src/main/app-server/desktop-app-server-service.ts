@@ -43,7 +43,7 @@ import { readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git
 import { readFactoryOrigin } from "../factory/factory-branch-evidence";
 import { collectFactoryProject } from "../factory/factory-evidence-collector";
 import { createInventoryRemoteConfigReader } from "../pr-status/git-remote-inventory";
-import { prGitSubprocessCaller } from "../diagnostics/git-subprocess-diagnostics";
+import { prGitSubprocessCaller, type StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
 import { getDesktopStackReader, StackReadObservation, stackMemberships, type StackReader, type StackThreadActivity } from "../stacks/stack-reader";
 import { GithubForgeStackDiscovery, githubForgeStackRepository, type GithubForgeStack } from "../stacks/github-forge-stacks";
 import { StackOperationsService } from "../stacks/stack-operations-service";
@@ -1313,7 +1313,9 @@ class DesktopAppServerService {
   private readonly stackPublishActive = new Map<string, AbortController>();
   private readonly stackPublishAwaitingObservation = new Map<string, string>();
   private readonly stackOperations = new StackOperationsService(undefined, async (cwd) =>
-    (await this.readScopedStacks([cwd], undefined, new StackReadObservation({ priority: () => PR_METADATA_PRIORITY.selected }))).stacks);
+    (await this.readScopedStacks([cwd], undefined, new StackReadObservation(
+      { priority: () => PR_METADATA_PRIORITY.selected }, { source: "selected-stack" },
+    ))).stacks);
 
   async resumeInterruptedStackOperations(): Promise<void> {
     const registry = getDesktopBackendRegistry();
@@ -2548,7 +2550,7 @@ class DesktopAppServerService {
       });
 
     const { stacks } = await this.stackReader.read(threadsWithWorkingState, this.knownStackPullRequests(), undefined,
-      (key) => this.stackThreadActivity(key));
+      (key) => this.stackThreadActivity(key), new StackReadObservation({}, { source: "owner-navigation" }));
     if (replaceThreadPrAttachments) this.publishedStacks = stacks;
     const memberships = stackMemberships(stacks);
     const threadsWithStacks = threadsWithWorkingState.map((thread) => {
@@ -3987,7 +3989,11 @@ class DesktopAppServerService {
     }))];
   }
 
-  private createPrStackScopeReader(demand: PrMetadataDemand = {}, observeActivity?: ReviewStackHoldObservation["readActivity"]) {
+  private createPrStackScopeReader(
+    source: StackCheckoutSource = "review-hold",
+    demand: PrMetadataDemand = {},
+    observeActivity?: ReviewStackHoldObservation["readActivity"],
+  ) {
     const scopes = new Map<string, {
       catalogs: ReturnType<StackReader["preflightCatalogs"]>;
       project: () => ReturnType<StackReader["read"]>;
@@ -4000,7 +4006,7 @@ class DesktopAppServerService {
       const key = JSON.stringify(directories);
       const existing = scopes.get(key);
       if (existing) return existing;
-      const observation = new StackReadObservation(demand);
+      const observation = new StackReadObservation(demand, { source });
       let projection: ReturnType<StackReader["read"]> | undefined;
       const project = async () => {
         const { threads } = await (listing ??= this.listThreads({}));
@@ -4091,7 +4097,7 @@ class DesktopAppServerService {
     let threadPaths: string[] | undefined;
     // Share one observation per checkout scope within this admission. The
     // final admission guard creates a fresh reader and rechecks live state.
-    const readScope = this.createPrStackScopeReader({}, observation?.readActivity);
+    const readScope = this.createPrStackScopeReader("auto-fix", {}, observation?.readActivity);
     for (const pr of this.canonicalizePrs(attachment?.prs ?? [])) {
       if (isTerminalPullRequest(pr) || !this.matchesPrimaryRepository(pr, attachment?.primaryRepoKey)) continue;
       if (reviewedKeys.size ? !reviewedKeys.has(getPrStatusKey(pr)) : branch && pr.headRefName !== branch) continue;
@@ -4195,7 +4201,7 @@ class DesktopAppServerService {
   private async advanceObservedStacks(open: readonly PrSummary[]): Promise<void> {
     const byLayer = new Map(open.map((pr) => [`${pr.provider}:${pr.org}/${pr.repo}#${pr.number}`.toLowerCase(), pr]));
     // Publication requires a checkout with a local stack catalog.
-    const observation = new StackReadObservation();
+    const observation = new StackReadObservation({}, { source: "publication" });
     const directories = await observation.hints.markerCandidates(open.flatMap((pr) => this.prStackDirectories(pr)));
     if (!directories.length) return;
     const { stacks } = await this.readScopedStacks(directories, undefined, observation, open);
@@ -4215,7 +4221,7 @@ class DesktopAppServerService {
     }
     const repository = { provider: "github" as const, host: ref.provider, owner: ref.org, repo: ref.repo };
     const preflight = await this.stackReader.preflightCatalogs(
-      this.prReviewOfferDirectories(thread, pr), new StackReadObservation(),
+      this.prReviewOfferDirectories(thread, pr), new StackReadObservation({}, { source: "merge-preflight" }),
     );
     const catalogs = preflight.flatMap((catalog) => catalog.status === "ok" ? [catalog.catalog] : []);
     const ci = this.getForgeCiClient();
@@ -4417,7 +4423,7 @@ class DesktopAppServerService {
       if (!context.turnId && (!this.ownerNavigationActive || !projectAllowsPrWatches(this.threadForgeAutomation(context)))) {
         throw new ForgeReadError("tools_disabled", "Project automation is paused.");
       }
-      const stacks = (await this.readPrStacks(live, this.createPrStackScopeReader({
+      const stacks = (await this.readPrStacks(live, this.createPrStackScopeReader("publish-action", {
         signal: context.signal,
         priority: () => context.turnId ? PR_METADATA_PRIORITY.selected : PR_METADATA_PRIORITY.background,
       }))).filter((stack) => !stack.inferred);
@@ -4458,7 +4464,8 @@ class DesktopAppServerService {
             sync: { repository, github: (...parameters) => this.getForgeCiClient().requestGithub(...parameters), signal: context.signal },
           } : {}),
           infer: async () => (await this.readScopedStacks(
-            scope.directories, { ...actor, prs: this.canonicalizePrs(scope.attached) }, new StackReadObservation(stackDemand),
+            scope.directories, { ...actor, prs: this.canonicalizePrs(scope.attached) },
+            new StackReadObservation(stackDemand, { source: "selected-stack" }),
           )).stacks,
         }, getDesktopBackendRegistry());
       } catch (error) {
@@ -4470,7 +4477,7 @@ class DesktopAppServerService {
       const repository = args.repository && this.forgePrToolService().resolveRepository(args, scope);
       const { stacks, catalogs } = await this.readScopedStacks(scope.directories, {
         backend: context.backend, threadId: context.threadId, prs: this.canonicalizePrs(scope.attached),
-      }, new StackReadObservation(stackDemand));
+      }, new StackReadObservation(stackDemand, { source: "selected-stack" }));
       return {
         stacks: repository ? stacks.filter((stack) => stack.repository === githubStackRepository(repository)) : stacks,
         catalogIssues: catalogs.flatMap((catalog) => ["ok", "missing"].includes(catalog.status) ? [] : [catalog]),
@@ -5607,7 +5614,7 @@ class DesktopAppServerService {
     prs: PrSummary[],
   ): Promise<Array<{ text: string; held?: boolean }>> {
     if (!prs.length) return [];
-    const readScope = this.createPrStackScopeReader();
+    const readScope = this.createPrStackScopeReader("selected-stack");
     const scoped = await Promise.allSettled(prs.map((pr) => this.readPrStacks(pr, readScope)));
     return prs.flatMap((pr, offset) => {
       const result = scoped[offset]!;
@@ -9647,7 +9654,7 @@ class DesktopAppServerService {
         isBackgroundPollingEnabled: () => this.isPrAutoDispatchAvailable(),
         getBudgetConfig: () => this.prAutoDispatchBudgetConfig,
         onActivity: (event) => this.prActivity.record(event),
-        stackHold: (pr) => this.prStackHold(pr),
+        stackHold: (pr) => this.prStackHold(pr, this.createPrStackScopeReader("auto-fix")),
         getCurrentPr: (prKey) => this.prStatusRegistry.get(prKey)?.pr,
         allowsEventKind: (identity, kind) =>
           projectAllowsAutoFixKind(this.threadForgeAutomation(identity), kind),
@@ -9876,7 +9883,7 @@ class DesktopAppServerService {
         currentPr: (key) => this.prStatusRegistry.get(key)?.pr,
         canStartChecksWake: (thread) => getDesktopBackendRegistry().canStartThreadTurnImmediately(thread),
         stackHold: async (pr) => {
-          const hold = await this.prStackHold(pr);
+          const hold = await this.prStackHold(pr, this.createPrStackScopeReader("checks-watch"));
           if (hold) this.prActivity.record({
             category: "repair", source: "PR watch", tone: "warning", message: hold,
             prKeys: [getPrStatusKey(pr)], threadKeys: [...this.primaryPrThreadsByKey.get(getPrStatusKey(pr)) ?? []],
@@ -10215,7 +10222,7 @@ class DesktopAppServerService {
           if (pr.headSha !== entry.ciRun.headSha || isTerminalPullRequest(pr)
             || (entry.ciRun.branch !== undefined && pr.headRefName !== entry.ciRun.branch)
             || `${pr.provider}:${pr.org}/${pr.repo}`.toLowerCase() !== repo) continue;
-          const hold = await this.prStackHold(pr);
+          const hold = await this.prStackHold(pr, this.createPrStackScopeReader("dependency"));
           if (hold) return hold;
         }
       } else if ((condition.when === "ci_passed" || condition.when === "merge_build") && entry.prUrl) {
@@ -10231,7 +10238,7 @@ class DesktopAppServerService {
           }
         }
         if (!isTerminalPullRequest(fresh.pr)) {
-          const hold = await this.prStackHold(fresh.pr);
+          const hold = await this.prStackHold(fresh.pr, this.createPrStackScopeReader("dependency"));
           if (hold) return hold;
         }
       }

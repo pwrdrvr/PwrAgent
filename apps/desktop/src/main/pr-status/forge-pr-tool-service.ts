@@ -115,7 +115,7 @@ export class ForgePrToolService {
       return r && repositoryKey(r) === repositoryKey(repository) && Number.isSafeInteger(pr.number) ? [{ number: pr.number, headRefName: pr.headRefName }] : [];
     });
     const stackEvidence = operation === "merge_pull_request" && repository.provider === "github"
-      ? await readLiveStackCatalogs(scope.directories, { signal })
+      ? await readLiveStackCatalogs(scope.directories, { signal }, "merge-preflight")
       : undefined;
     if (stackEvidence?.some(({ status }) => status === "unavailable")) {
       throw new ForgeReadError("unavailable", "Could not verify local stack evidence. Retry the merge when the checkout is available.");

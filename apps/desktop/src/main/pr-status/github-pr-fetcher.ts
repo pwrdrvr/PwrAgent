@@ -610,7 +610,8 @@ export class GithubPrFetcher {
     signal?: AbortSignal,
   ): Promise<GithubStackMergeCheck> {
     const cwd = params.cwd;
-    const catalogs = cwd ? (await readStackClones([cwd], { signal })).flatMap(({ catalog }) => catalog.status === "ok" ? [catalog.catalog] : []) : [];
+    const catalogs = cwd ? (await readStackClones([cwd], { signal }, "merge-preflight"))
+      .flatMap(({ catalog }) => catalog.status === "ok" ? [catalog.catalog] : []) : [];
     const repository = { provider: "github" as const, host: reference.provider, owner: reference.org, repo: reference.repo };
     const transport = stackTransport;
     const stackRead = params.confirmedQueue?.stackRead;

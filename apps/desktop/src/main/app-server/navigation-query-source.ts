@@ -40,6 +40,7 @@ import { getMainLogger } from "../log";
 import { withCodexRequestActivity } from "../codex-app-server/request-activity";
 import { PR_METADATA_PRIORITY, SharedPrMetadataRead, type PrMetadataDemand } from "../pr-status/pr-metadata-process";
 import { getDesktopStackReader, StackReadObservation } from "../stacks/stack-reader";
+import type { StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
 import {
   compactStackMembership, MAX_COMPACT_STACK_MEMBERSHIPS, STACK_DETAIL_REUSE_MS,
   type CompactStackMembership, type SelectedStackLayer, type StackSummary,
@@ -753,7 +754,7 @@ function refreshSidebarStacks(read: SidebarStackRead, registry: DesktopBackendRe
       if (!row.stackMemberships) return row;
       const { stackMemberships: _members, stackLeadPrKey: _lead, ...unadorned } = row;
       return unadorned;
-    }), registry, PR_METADATA_PRIORITY.background, AbortSignal.timeout(30_000)))
+    }), registry, PR_METADATA_PRIORITY.background, AbortSignal.timeout(30_000), "sidebar"))
     .then(({ projection, prScope }) => {
       if (!isCurrent()) return;
       if (backend === "all" && startedEpoch !== undefined && owner.coverage?.state === "complete" && live.isCurrent(owner)) {
@@ -960,7 +961,8 @@ async function projectNavigationIndexStacks(
     && Boolean(nativeRows && observedAt !== undefined && pins.every((thread) => thread.federation));
   const { projection, prScope } = share
     ? await readActiveNavigationStacks(nativeRows!, observedAt!, registry, version, priority, signal)
-    : await projectNavigationStacks(local.threads, registry, priority, signal);
+    : await projectNavigationStacks(local.threads, registry, priority, signal,
+      priority === PR_METADATA_PRIORITY.selected ? "selected-detail" : "owner-navigation");
   if (!projection) return { index: local, prScope };
   return {
     index: createNavigationQuerySnapshot({
@@ -993,7 +995,7 @@ async function readActiveNavigationStacks(
   };
   const read = new SharedPrMetadataRead(async (demand) => {
     try {
-      return await projectNavigationStacks(nativeRows, registry, priority, demand.signal!);
+      return await projectNavigationStacks(nativeRows, registry, priority, demand.signal!, "owner-navigation");
     } finally {
       release();
     }
@@ -1011,6 +1013,7 @@ async function projectNavigationStacks(
   registry: DesktopBackendRegistry,
   priority: number,
   signal: AbortSignal,
+  source: StackCheckoutSource,
 ): Promise<NavigationStackProjection> {
   const prKeys = new Set<string>();
   const repositories = new Set<string>();
@@ -1049,7 +1052,7 @@ async function projectNavigationStacks(
   ]));
   const { stacks, catalogs } = await stackReader.read(rows, [], undefined,
     (key) => registry.readStackThreadActivity?.(key) ?? Promise.resolve({}),
-    new StackReadObservation(demand), async (row, attachmentDemand) => {
+    new StackReadObservation(demand, { source }), async (row, attachmentDemand) => {
       const prs = await registry.canonicalizeNavigationPullRequests(row.prs, attachmentDemand);
       validated.set(buildThreadIdentityKey(row.source, row.id), prs);
       return prs;

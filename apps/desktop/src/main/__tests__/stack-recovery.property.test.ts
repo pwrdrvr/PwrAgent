@@ -99,8 +99,9 @@ it.skipIf(process.platform === "win32")("re-probes journal candidates while prun
           expect(await store.hasJournal(commonDir)).toBe(!reachable.has(commonDir));
           await expect(readFile(path.join(commonDir, "gh-stack"), "utf8")).rejects.toMatchObject({ code: "ENOENT" });
         }
-        const checked = start.mock.calls.filter(([, [verb], purpose]) => verb === "rev-parse" && purpose === "stack-checkout")
-          .map(([cwd]) => cwd);
+        const launches = start.mock.calls.filter(([, [verb], purpose]) => verb === "rev-parse" && purpose === "stack-checkout");
+        expect(launches.every(([, , , source]) => source === "recovery")).toBe(true);
+        const checked = launches.map(([cwd]) => cwd);
         const empty = inputs.filter((cwd) => {
           const commonDir = commons[directories.indexOf(cwd)];
           return commonDir && !journals.has(commonDir);

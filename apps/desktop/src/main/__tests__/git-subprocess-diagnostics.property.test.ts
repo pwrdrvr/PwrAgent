@@ -43,3 +43,38 @@ it("keeps caller rows distinct for the same command and checkout", () => {
     .toEqual(callers.map((caller) => [caller, 1]));
   expect(JSON.stringify(snapshot)).not.toMatch(/secret-checkout|secret-remote/);
 });
+
+it("accounts for stack checkout sources after the bucket loses every stack detail row", () => {
+  const sources = ["recovery", "sidebar", "selected-detail", "checks-watch", "auto-fix", "publication", undefined] as const;
+  fc.assert(fc.property(
+    fc.array(fc.constantFrom(...sources), { minLength: 45, maxLength: 65 }),
+    (stackSources) => {
+      let now = 0;
+      const diagnostics = new GitSubprocessDiagnostics(() => now, () => now);
+      for (let index = 0; index < 32; index++) {
+        diagnostics.startGit(`/fixture/opaque-${index}`, ["status"])(false);
+      }
+      const finish = stackSources.map((source) => diagnostics.startGit(
+        "/fixture/secret-stack-directory", ["rev-parse", "--show-toplevel"], "stack-checkout", source,
+      ));
+      diagnostics.startGit("/fixture/secret-stack-directory", ["worktree", "list"], "stack-status")(false);
+      now = 2_000;
+      finish.forEach((complete, index) => complete(index % 2 === 0));
+
+      const [starts, completions] = diagnostics.snapshot().buckets;
+      expect(starts.rows).toHaveLength(32);
+      expect(starts.rows.every((row) => row.purpose === "unspecified")).toBe(true);
+      expect(starts.startsByStackCheckoutSource).toEqual(Object.fromEntries(
+        sources.filter((source) => stackSources.includes(source)).map((source) =>
+          [source ?? "unknown", stackSources.filter((candidate) => candidate === source).length]),
+      ));
+      expect(Object.values(starts.startsByStackCheckoutSource).reduce((total, count) => total + count, 0))
+        .toBe(starts.startsByPurpose["stack-checkout"]);
+      expect(starts.overflow.started).toBe(stackSources.length + 1);
+      expect(completions.startsByStackCheckoutSource).toEqual({});
+      expect(completions.totals.failed).toBe(Math.ceil(stackSources.length / 2));
+      expect(completions.rows.every((row) => row.stackCheckoutSource !== undefined)).toBe(true);
+      expect(JSON.stringify(diagnostics.snapshot())).not.toMatch(/secret-stack-directory|show-toplevel/);
+    },
+  ), { numRuns: 5 });
+});
