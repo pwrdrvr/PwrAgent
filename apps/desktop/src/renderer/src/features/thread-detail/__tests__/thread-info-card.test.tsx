@@ -263,28 +263,37 @@ describe("thread chip hover card", () => {
   });
 
   it("reads a peer thread the window has not loaded from its owner", async () => {
-    api.getNavigationQueryPage.mockResolvedValueOnce({ entries: [{ row: {
+    const ownerPage = { entries: [{ row: {
       ref: { backend: "codex", threadId: THREAD_ID, ownerInstanceId: "lab" },
       id: THREAD_ID, source: "codex", title: "Archived worktree cleanup flake", titleSource: "generated",
       threadStatus: "active", model: "gpt-6.1-sol", reasoningEffort: "high", executionMode: "default",
       linkedDirectories: [], inbox: { unread: false }, ordinaryChildCount: 0, nativeSubAgentGroupPresent: false,
-    } as unknown as NavigationRow }] } as unknown as NavigationQueryPage);
+    } as unknown as NavigationRow }] } as unknown as NavigationQueryPage;
+    let finishPassive!: (page: NavigationQueryPage) => void;
+    const passivePage = new Promise<NavigationQueryPage>((resolve) => { finishPassive = resolve; });
+    api.getNavigationQueryPage.mockImplementation(({ readReason }) =>
+      readReason === "demand" ? Promise.resolve(ownerPage) : passivePage);
     api.readThreadFamilyPricing.mockResolvedValueOnce(family([member({ self: true, totalCostMicros: 840_000 })]));
     renderChip({ instanceId: "lab", instanceLabel: "lab-mini / default" }, []);
-    const card = await openCard();
+    try {
+      const card = await openCard();
 
-    expect(api.getNavigationQueryPage).toHaveBeenCalledWith(expect.objectContaining({
-      inventory: "owner", federationTarget: { scope: "remote", instanceId: "lab" },
-      query: { kind: "exact", identities: [{ backend: "codex", threadId: THREAD_ID }] },
-    }));
-    expect(api.readThreadFamilyPricing).toHaveBeenCalledWith({
-      backend: "codex", threadId: THREAD_ID, federationTarget: { scope: "remote", instanceId: "lab" },
-    });
-    expect(card).toHaveTextContent("lab-mini / default");
-    expect(card).toHaveTextContent("Running");
-    expect(card).toHaveTextContent("Default Access");
-    expect(card).toHaveTextContent("$0.84");
-    expect(card).toHaveTextContent("this thread");
+      expect(api.getNavigationQueryPage).toHaveBeenCalledWith(expect.objectContaining({
+        consumer: "exact-link", readReason: "demand",
+        inventory: "owner", federationTarget: { scope: "remote", instanceId: "lab" },
+        query: { kind: "exact", identities: [{ backend: "codex", threadId: THREAD_ID }] },
+      }));
+      expect(api.readThreadFamilyPricing).toHaveBeenCalledWith({
+        backend: "codex", threadId: THREAD_ID, federationTarget: { scope: "remote", instanceId: "lab" },
+      });
+      expect(card).toHaveTextContent("lab-mini / default");
+      expect(card).toHaveTextContent("Running");
+      expect(card).toHaveTextContent("Default Access");
+      expect(card).toHaveTextContent("$0.84");
+      expect(card).toHaveTextContent("this thread");
+    } finally {
+      await act(async () => finishPassive(ownerPage));
+    }
   });
 
   it("shows a local archived thread that is absent from the active inventory", async () => {
@@ -312,12 +321,13 @@ describe("thread chip hover card", () => {
   });
 
   it("does not call a thread missing when the read fails", async () => {
-    api.getNavigationQueryPage.mockRejectedValueOnce(new Error("offline"));
+    api.getNavigationQueryPage.mockRejectedValue(new Error("offline"));
     renderChip({}, []);
     const card = await openCard();
 
     expect(card).not.toHaveTextContent("not found");
     expect(card).toHaveTextContent("Provider");
+    expect(api.getNavigationQueryPage).toHaveBeenCalledWith(expect.objectContaining({ readReason: "demand" }));
   });
 
   it("leaves archive coverage failures unknown and retries the next hover", async () => {
