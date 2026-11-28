@@ -149,6 +149,17 @@ describe("ArchiveSweepField", () => {
     expect(await screen.findByText("Nothing to clean up.")).toBeInTheDocument();
   });
 
+  it("explains why a development sweep skipped hibernation and offers Sweep now", async () => {
+    const { api } = sweepApi({
+      running: false, finishedAt: FINISHED_AT, deleted: 0, failed: 0,
+      hibernation: { checked: 0, hibernated: 0, kept: {}, skipped: "Automatic hibernation is off in development builds" },
+    });
+    render(<ArchiveSweepField desktopApi={api} />);
+    expect(await screen.findByText("Automatic hibernation is off in development builds. Use Sweep now to check idle checkouts when hibernation is enabled.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Sweep now" })).not.toHaveAttribute("aria-disabled");
+    expect(screen.queryByText("Nothing to clean up.")).toBeNull();
+  });
+
   it("counts failures and shows the first error", async () => {
     const { api } = sweepApi({
       running: false, finishedAt: FINISHED_AT, nextAt: NEXT_AT, deleted: 1, failed: 2,

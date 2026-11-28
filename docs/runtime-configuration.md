@@ -20,6 +20,13 @@ Read this before changing desktop configuration, profiles, runtime storage, deve
 - Instances running the same PwrAgent version can share one profile database.
 - Do not add a lock file for this database.
 
+`PWRAGENT_HOME` selects PwrAgent state. Codex keeps its own home and thread
+inventory. The unpackaged Electron app skips automatic checkout hibernation,
+including when the profile enables hibernation. For development checks that
+exercise hibernation, use a disposable Codex inventory and run **Sweep now** in
+Worktrees or review the checkouts in **Thread Maintenance**. A **Sweep now**
+request received during an automatic sweep runs after it finishes.
+
 ### Sharing a profile across versions
 
 Quit every instance using a profile before opening it with a different
