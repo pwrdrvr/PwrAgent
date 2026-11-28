@@ -1076,7 +1076,7 @@ function usesAcpCatalogDiscovery(context: AgentToolMcpClientContext): boolean {
 
 function directAcpTool(context: AgentToolMcpClientContext, name: string): boolean {
   return !ORIENTED_PWRAGENT_TOOLS.has(name)
-    && (!usesManagedAcpConnectionGateway(context.backend) || context.stdioFallback !== undefined
+    && (context.backend !== "acp:antigravity" || context.stdioFallback !== undefined
       || ACP_GATEWAY_DIRECT_MCP_TOOLS.has(name));
 }
 

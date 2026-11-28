@@ -79,8 +79,13 @@ it.each(["acp:antigravity", "acp:gemini", "acp:kimi"] as const)(
     try {
       const client = await server.registerClient({ ...turn, backend });
       const listing = (await post(client, "tools/list")).result;
-      expect(listing.tools.map(({ name }: { name: string }) => name).sort()).toEqual([...directTools, ...discoveryTools].sort());
-      expect(Buffer.byteLength(JSON.stringify(listing.tools))).toBeLessThanOrEqual(16 * 1024);
+      const names = listing.tools.map(({ name }: { name: string }) => name).sort();
+      if (backend === "acp:antigravity") {
+        expect(names).toEqual([...directTools, ...discoveryTools].sort());
+        expect(Buffer.byteLength(JSON.stringify(listing.tools))).toBeLessThanOrEqual(16 * 1024);
+      } else {
+        expect(names).toEqual(expect.arrayContaining([...directTools, ...discoveryTools, "read_mcp_context"]));
+      }
       const call = async (name: string, args: object) =>
         (await post(client, "tools/call", { name, arguments: args })).result.structuredContent;
       const found = await call("search_mcp_tools", { query: "triage", connectionId: "orchard" });

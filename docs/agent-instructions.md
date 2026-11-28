@@ -226,7 +226,7 @@ Antigravity, Gemini CLI and Kimi Code discover PwrAgent-managed MCP
 connections through `search_mcp_tools` and invoke the selected connection
 tool through `call_mcp_tool`. The gateway checks the current selection,
 schema and approval on each call. It also exposes declared connection
-resources through the deferred `read_mcp_context` tool.
+resources through `read_mcp_context`.
 
 ## Writes
 
