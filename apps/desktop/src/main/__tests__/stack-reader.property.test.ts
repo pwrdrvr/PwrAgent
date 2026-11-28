@@ -1643,7 +1643,7 @@ describe("stack checkout demand", () => {
       await writeCatalog(primary, "shared");
       const reader = new StackReader();
       const first = new StackReadObservation({}, { source: "publication" });
-      const second = new StackReadObservation({ priority: () => PR_METADATA_PRIORITY.selected }, { source: "checks-watch" });
+      const second = new StackReadObservation({ priority: () => PR_METADATA_PRIORITY.selected }, { source: "pr-watch" });
       const readShared = SharedPrMetadataRead.prototype.read;
       const shared = vi.spyOn(SharedPrMetadataRead.prototype, "read").mockImplementation(function (
         this: SharedPrMetadataRead<unknown>, demand,
@@ -1682,7 +1682,7 @@ describe("stack checkout demand", () => {
         expect((await reads).map(({ status }) => status)).toEqual(["fulfilled", "fulfilled"]);
         const checkoutSources = (cwd: string) => start.mock.calls.filter(([directory, [verb], purpose]) =>
           directory === cwd && verb === "rev-parse" && purpose === "stack-checkout").map(([, , , source]) => source);
-        expect(checkoutSources(primary)).toEqual(["publication", "checks-watch"]);
+        expect(checkoutSources(primary)).toEqual(["publication", "pr-watch"]);
         expect(checkoutSources(sibling)).toEqual(["publication"]);
       } finally {
         releaseLookup.resolve();

@@ -4932,7 +4932,7 @@ class DesktopAppServerService {
     const prAutomation = await this.getThreadPullRequestAutomationStatus({
       backend: args.backend,
       threadId,
-    });
+    }, undefined, "pr-watch");
     const failureCoveredByAutoFix = prAutomation.autoFixActive
       && ciEvents.includes("failure");
     if (isTerminalPullRequest(pr)) {
@@ -5117,7 +5117,7 @@ class DesktopAppServerService {
         prAutomation: await this.getThreadPullRequestAutomationStatus({
           backend: args.backend,
           threadId,
-        }),
+        }, undefined, "pr-watch"),
         armed,
         reason,
         message: describePrWatchArming({
@@ -5432,6 +5432,7 @@ class DesktopAppServerService {
       threadId: string;
     },
     context?: PwrAgentThreadInspectionContext,
+    stackCheckoutSource: "selected-stack" | "pr-watch" = "selected-stack",
   ): Promise<ThreadPullRequestAutomationStatus> {
     const overlay = await this.getOverlayStore().getThreadOverlayState(params);
     const autoFixEnabled = overlay?.prAutoDispatchEnabled === true;
@@ -5551,7 +5552,7 @@ class DesktopAppServerService {
     const neverMergeGuidance = neverMerge && readinessGuidance.length === 0 && !showsOnlyMergeablePrs
       ? [buildProjectNeverMergeRefusal({ projectLabel: neverMerge, mergeBranches })]
       : [];
-    const stackGuidance = await this.threadStackGuidance(primaryPrs);
+    const stackGuidance = await this.threadStackGuidance(primaryPrs, stackCheckoutSource);
     const stackLines = stackGuidance.map(({ text }) => text);
     const guidance = (stackGuidance.some(({ held }) => held)
       ? [...stackLines, ...handsOffGuidance, ...switchedOffGuidance, ...neverMergeGuidance]
@@ -5611,10 +5612,10 @@ class DesktopAppServerService {
   }
 
   private async threadStackGuidance(
-    prs: PrSummary[],
+    prs: PrSummary[], source: StackCheckoutSource,
   ): Promise<Array<{ text: string; held?: boolean }>> {
     if (!prs.length) return [];
-    const readScope = this.createPrStackScopeReader("selected-stack");
+    const readScope = this.createPrStackScopeReader(source);
     const scoped = await Promise.allSettled(prs.map((pr) => this.readPrStacks(pr, readScope)));
     return prs.flatMap((pr, offset) => {
       const result = scoped[offset]!;
@@ -9883,7 +9884,7 @@ class DesktopAppServerService {
         currentPr: (key) => this.prStatusRegistry.get(key)?.pr,
         canStartChecksWake: (thread) => getDesktopBackendRegistry().canStartThreadTurnImmediately(thread),
         stackHold: async (pr) => {
-          const hold = await this.prStackHold(pr, this.createPrStackScopeReader("checks-watch"));
+          const hold = await this.prStackHold(pr, this.createPrStackScopeReader("pr-watch"));
           if (hold) this.prActivity.record({
             category: "repair", source: "PR watch", tone: "warning", message: hold,
             prKeys: [getPrStatusKey(pr)], threadKeys: [...this.primaryPrThreadsByKey.get(getPrStatusKey(pr)) ?? []],

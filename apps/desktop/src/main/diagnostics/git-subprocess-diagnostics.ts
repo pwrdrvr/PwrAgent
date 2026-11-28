@@ -8,7 +8,7 @@ export type GitSubprocessPurpose =
 
 export type StackCheckoutSource =
   | "recovery" | "sidebar" | "owner-navigation" | "selected-detail" | "selected-stack"
-  | "checks-watch" | "auto-fix" | "review-hold" | "dependency"
+  | "pr-watch" | "auto-fix" | "review-hold" | "dependency"
   | "publication" | "publish-action" | "merge-preflight" | "unknown";
 
 type PrGitSubprocessCaller = "pr-scheduled-prefetch" | "pr-live-branch-lookup" | "pr-stored-attachment-validation"

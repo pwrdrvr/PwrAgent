@@ -87,12 +87,13 @@ row.
 Schema version 3 also counts `stack-checkout` attempts by
 `startsByStackCheckoutSource`. This fixed set of source names distinguishes
 startup recovery, sidebar and owner projections, selected detail and stack
-tools, checks watches, Auto-fix, review holds, dependencies, publication
-discovery and publishing actions, and merge preflight. The sum equals the
-bucket's `stack-checkout` starts, including `unknown` when a source was absent
-and including attempts whose rows overflowed. The shared Git read belongs to
-the observation that started it. The 120-second retention and 32-row limit
-still apply.
+tools, PR watches, Auto-fix, review holds, dependencies, publication
+discovery and publishing actions, and merge preflight. The `pr-watch` source
+covers arming guidance, checks dispatch, and merge-queue removal. The sum
+equals the bucket's `stack-checkout` starts, including `unknown` when a source
+was absent and including attempts whose rows overflowed. The shared Git read
+belongs to the observation that started it. The 120-second retention and
+32-row limit still apply.
 
 The highest fixed bucket is a lower bound on the peak over any rolling
 two-second interval. Measuring the rolling peak requires individual start

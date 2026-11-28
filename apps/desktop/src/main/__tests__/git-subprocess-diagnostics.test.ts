@@ -40,12 +40,12 @@ describe("Git subprocess diagnostics", () => {
   it("keeps stack sources separate when two starts share a checkout", () => {
     const diagnostics = new GitSubprocessDiagnostics(() => 0);
     diagnostics.observeRepository("/fixture/secret-checkout", "/fixture/secret-common");
-    for (const source of ["checks-watch", "publication"] as const) {
+    for (const source of ["pr-watch", "publication"] as const) {
       diagnostics.startGit("/fixture/secret-checkout", ["rev-parse"], "stack-checkout", source)(false);
     }
     const bucket = diagnostics.snapshot().buckets[0]!;
-    expect(bucket.startsByStackCheckoutSource).toEqual({ "checks-watch": 1, publication: 1 });
-    expect(bucket.rows.map((row) => row.stackCheckoutSource)).toEqual(["checks-watch", "publication"]);
+    expect(bucket.startsByStackCheckoutSource).toEqual({ "pr-watch": 1, publication: 1 });
+    expect(bucket.rows.map((row) => row.stackCheckoutSource)).toEqual(["pr-watch", "publication"]);
     expect(bucket.rows[0]?.commonDirectoryId).toEqual(expect.any(String));
     expect(bucket.rows[1]?.commonDirectoryId).toBe(bucket.rows[0]?.commonDirectoryId);
   });

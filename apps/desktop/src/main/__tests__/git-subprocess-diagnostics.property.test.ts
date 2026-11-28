@@ -45,7 +45,7 @@ it("keeps caller rows distinct for the same command and checkout", () => {
 });
 
 it("accounts for stack checkout sources after the bucket loses every stack detail row", () => {
-  const sources = ["recovery", "sidebar", "selected-detail", "checks-watch", "auto-fix", "publication", undefined] as const;
+  const sources = ["recovery", "sidebar", "selected-detail", "pr-watch", "auto-fix", "publication", undefined] as const;
   fc.assert(fc.property(
     fc.array(fc.constantFrom(...sources), { minLength: 45, maxLength: 65 }),
     (stackSources) => {
@@ -72,8 +72,19 @@ it("accounts for stack checkout sources after the bucket loses every stack detai
         .toBe(starts.startsByPurpose["stack-checkout"]);
       expect(starts.overflow.started).toBe(stackSources.length + 1);
       expect(completions.startsByStackCheckoutSource).toEqual({});
-      expect(completions.totals.failed).toBe(Math.ceil(stackSources.length / 2));
-      expect(completions.rows.every((row) => row.stackCheckoutSource !== undefined)).toBe(true);
+      const expectedCompletions = new Map<string, { succeeded: number; failed: number; durationMs: number }>();
+      for (const [index, source] of stackSources.entries()) {
+        const key = source ?? "unknown";
+        const totals = expectedCompletions.get(key) ?? { succeeded: 0, failed: 0, durationMs: 0 };
+        if (index % 2 === 0) totals.failed++;
+        else totals.succeeded++;
+        totals.durationMs += 2_000;
+        expectedCompletions.set(key, totals);
+      }
+      expect(completions.rows).toHaveLength(expectedCompletions.size);
+      expect(new Map(completions.rows.map(({ stackCheckoutSource, succeeded, failed, durationMs }) =>
+        [stackCheckoutSource, { succeeded, failed, durationMs }],
+      ))).toEqual(expectedCompletions);
       expect(JSON.stringify(diagnostics.snapshot())).not.toMatch(/secret-stack-directory|show-toplevel/);
     },
   ), { numRuns: 5 });
