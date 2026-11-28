@@ -47,9 +47,14 @@ const titleHelperPromptPrefix = "# Thread title guidelines\n\nYou are writing a 
 
 function isTitleHelperRequest(body: RequestBody): boolean {
   const input = body.input ?? body.messages ?? body.contents ?? [];
+  const textBlockType = body.input ? "input_text" : body.messages ? "text" : undefined;
   return input.some((item) => {
     if (!item || typeof item !== "object" || !("role" in item) || item.role !== "user") return false;
-    const text = contentText(item);
+    const blocks = "content" in item ? item.content : "parts" in item ? item.parts : undefined;
+    // Claude puts tool_result blocks in user messages. Read only top-level prompt text.
+    const text = Array.isArray(blocks)
+      ? blocks.map((block) => block?.type === textBlockType && typeof block?.text === "string" ? block.text : "").join("")
+      : typeof blocks === "string" ? blocks : "";
     return text.startsWith(titleHelperPromptPrefix) || text.startsWith(`<USER_REQUEST>\n${titleHelperPromptPrefix}`);
   });
 }
@@ -241,6 +246,30 @@ it("keeps title growth out of the conversation budget while charging tool contin
     fc.string({ maxLength: 100 }), fc.string({ maxLength: 100 }),
     checkConversationBudget,
   ), { numRuns: 5, examples: [["Long title request ".repeat(32), "Larger tool response"]] });
+});
+
+function checkClaudeToolResultAccounting(suffix: string, asTextBlock: boolean) {
+  const sample = (body: RequestBody) => ({ body, route: "/v1/messages", bytes: jsonBytes(body) });
+  const messages = [{ role: "user", content: [{ type: "text", text: initialPrompt }] }];
+  const primary = sample({ messages });
+  const resultText = titleHelperPromptPrefix + suffix;
+  const continuation = sample({ messages: [
+    ...messages,
+    { role: "assistant", content: [{ type: "tool_use", id: "lookup", name: "lookup", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "lookup",
+      content: asTextBlock ? [{ type: "text", text: resultText }] : resultText }] },
+  ] });
+  expect(turnMetrics([primary, continuation], initialPrompt)).toMatchObject({
+    bytes: primary.bytes + continuation.bytes, calls: 2, title: { bytes: 0, calls: 0 },
+  });
+}
+
+it.each([["string", false], ["text block", true]] as const)("charges a Claude tool result with a title helper prefix in a %s", (_, asTextBlock) => {
+  checkClaudeToolResultAccounting("", asTextBlock);
+});
+
+it("charges Claude continuations independently of the tool result text", () => {
+  fc.assert(fc.property(fc.string({ maxLength: 80 }), fc.boolean(), checkClaudeToolResultAccounting), { numRuns: 5 });
 });
 
 function turnMetrics(samples: Sample[], prompt: string, agentInstructions?: string): MeasuredTurn {
@@ -1187,8 +1216,22 @@ function budget<T extends Record<string, number>>(description: string, observed:
 }
 
 function hasFullMcpSchemas({ requests }: Capture): boolean {
-  return requests.some(({ body }) => !isTitleRequest(body) && JSON.stringify(body).includes(catalogMarker));
+  return requests.some(({ body }) => JSON.stringify(body).includes(catalogMarker));
 }
+
+it("detects eager MCP schemas advertised only by a title helper", () => {
+  const sample = (body: RequestBody) => ({ body, route: "/v1/responses", bytes: jsonBytes(body) });
+  const primary = sample({ input: [{ role: "user", content: [{ type: "input_text", text: initialPrompt }] }] });
+  const helper = sample({
+    input: [{ role: "user", content: [{ type: "input_text", text: titleHelperPromptPrefix }] }],
+    tools: [{ name: "lookup", description: catalogMarker }],
+  });
+  const requests = [primary, helper];
+  const metrics = turnMetrics(requests, initialPrompt);
+  expect(metrics.calls).toBe(1);
+  expect(hasFullMcpSchemas({ metrics, requests: [primary] })).toBe(false);
+  expect(hasFullMcpSchemas({ metrics, requests })).toBe(true);
+});
 
 const codexExecutable = process.env.PWRAGENT_MODEL_BENCH_CODEX;
 const antigravityExecutable = process.env.PWRAGENT_MODEL_BENCH_AGY;
@@ -1387,8 +1430,10 @@ it("measures the first conversation even when only a larger continuation carries
   const messages = [{ role: "user", content: initialPrompt }];
   const first = { messages };
   const later = { messages, system: projectInstructionFile("root") };
+  const titlePrompt = `${titleHelperPromptPrefix}\n${initialPrompt}`;
   const bodies = [
-    { messages: [{ role: "user", content: `${titleHelperPromptPrefix}\n${initialPrompt}` }] },
+    { messages: [{ role: "user", content: titlePrompt }] },
+    { messages: [{ role: "user", content: [{ type: "text", text: titlePrompt }] }] },
     { messages, systemInstruction: { parts: [{ text: "You are a conversation title generator." }] } },
     first, later,
   ];
