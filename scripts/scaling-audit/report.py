@@ -9,6 +9,9 @@ COUNTERS = {
     "live-threads": ["indicatorVisits", "retentionVisits", "projections", "projectionRows", "backgroundProjections", "commits", "ownerReads"],
     "navigation": ["joined", "targeted", "directoryRows", "providerLists", "checkoutPaths", "slotCopies", "lensTests"],
     "shape-navigation": ["joined", "targeted", "directoryRows", "providerLists", "checkoutPaths", "slotCopies", "lensTests"],
+    "directory-lifecycle": ["joined", "targeted", "directoryRows", "providerLists", "checkoutPaths", "compact",
+                            "visibilityRows", "ownerPositionRows", "projectionRows", "childRows", "lensTests",
+                            "watchJoined", "watchDirectoryRows", "watchProviderLists", "watchAnnouncements"],
     "sqlite": ["joined", "lists", "compact", "checkoutPaths"],
     "terminal": ["activity", "reviews"],
     "held-auto-fix": ["reviewGets", "stackHoldChecks"],
@@ -26,6 +29,7 @@ def verify_measurements(rows, suites, archived):
     # use the same broken probe. Zero archive pressure collapses two scenarios.
     expected = {
         "navigation": {"navigation": 54, "shape-navigation": 12},
+        "directory-lifecycle": {"directory-lifecycle": 12},
         "sqlite": {"sqlite": 10 if archived else 6},
         "terminal": {"terminal": 14}, "held-auto-fix": {"held-auto-fix": 10},
         "pricing": {"pricing": 4}, "federation": {"federation": 9},

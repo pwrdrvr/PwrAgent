@@ -54,7 +54,8 @@ vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () 
 vi.mock("../messaging/desktop-messaging-store", () => ({ getDesktopMessagingStore: () => mocks.messaging }));
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: vi.fn() }));
 vi.mock("../app-server/scratch-projects", () => ({ resolveScratchProjectsRoots: () => [] }));
-import { loadLocalNavigationQueryIndex, loadSidebarNavigationQueryIndex, navigationPullRequestProjection, navigationQueryShowsStacks, projectBoundNavigationStacks, projectSelectedStackLayers, readNavigationStackLayers } from "../app-server/navigation-query-source";
+import { getNavigationDirectorySetAnnouncer, loadLocalNavigationQueryIndex, loadSidebarNavigationQueryIndex, navigationPullRequestProjection, navigationQueryShowsStacks, projectBoundNavigationStacks, projectSelectedStackLayers, readNavigationStackLayers } from "../app-server/navigation-query-source";
+import { LiveNavigationIndex } from "../app-server/live-navigation-index";
 import { StackReader, readStackClones } from "../stacks/stack-reader";
 import { StackOperationsService } from "../stacks/stack-operations-service";
 import { resolveNavigationWorktreeProjects } from "../app-server/navigation-worktree-projects";
@@ -106,6 +107,157 @@ function createSource(coverage: "complete" | "checking" | "degraded" = "complete
     },
   };
 }
+
+it.each(["unchanged checkout", "expired checkout with a new Git root"] as const)(
+  "scopes Codex lifecycle reads for an %s", async (scenario) => {
+  const source = createSource();
+  const seed: NavigationThreadSummary = { id: "seed", source: "codex", title: "Seed", titleSource: "explicit",
+    projectKey: "/fixture/known", linkedDirectories: [{ id: "/fixture/known", kind: "local", path: "/fixture/known", label: "Known" }],
+    inbox: { inInbox: false }, updatedAt: 1 };
+  const newcomer = { ...seed, id: "new", title: "New", updatedAt: 2 };
+  const verified = Promise.withResolvers<void>();
+  source.registry.publishLocalEvent = async (event) => {
+    if (event.notification.method === "navigation/invalidated") verified.resolve();
+  };
+  source.registry.getCachedNavigationThread = ({ threadId }) => threadId === newcomer.id ? newcomer : seed;
+  source.listThreads.mockResolvedValue([seed]);
+  const read = () => loadSidebarNavigationQueryIndex({ registry: source.registry, callerReason: "renderer-navigation-query" });
+  const emit = (notification: AgentEvent["notification"]) => {
+    const event: AgentEvent = { backend: "codex", notification };
+    source.navigationDirectoryScope.invalidate(event);
+    for (const listener of source.listeners) listener(event);
+  };
+  let checkoutDirectory = seed.linkedDirectories[0]!;
+  using checkout = vi.spyOn(checkoutStore, "readNavigationCheckouts").mockImplementation(async (paths) =>
+    paths.map(() => ({ directories: [checkoutDirectory] })));
+  using targeted = vi.spyOn(checkoutStore, "readNavigationCheckout").mockImplementation(async () => ({ directories: [checkoutDirectory] }));
+  using joined = vi.spyOn(mocks.store, "readNavigationQueryIndex").mockImplementation(({ threads: inputs }) => {
+    const { threads } = mocks.store.readNavigationQueryThreads({ threads: inputs });
+    return { threads, directories: buildDirectorySummaries({ threads }) };
+  });
+  using directories = vi.spyOn(mocks.store, "readNavigationQueryDirectories");
+  await read();
+  await verified.promise;
+  const initial = await read();
+  checkout.mockClear();
+  joined.mockClear();
+  directories.mockClear();
+  if (scenario === "expired checkout with a new Git root") {
+    checkoutDirectory = { id: "/fixture", kind: "local", path: "/fixture", label: "Fixture" };
+    const checked = Promise.withResolvers<{ directories: typeof seed.linkedDirectories }>();
+    targeted.mockReturnValueOnce(checked.promise);
+    emit({ method: "thread/started", params: { thread: newcomer } });
+    try {
+      expect(await read()).toBe(initial);
+    } finally {
+      checked.resolve({ directories: [checkoutDirectory] });
+    }
+    let started = await read();
+    for (let attempt = 0; attempt < 20 && started.directories[0]?.path !== "/fixture"; attempt++) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      started = await read();
+    }
+    expect(started.directories.map(({ path, threadKeys }) => [path, [...threadKeys].sort()]))
+      .toEqual([["/fixture", ["codex:new", "codex:seed"]]]);
+    expect(targeted).toHaveBeenCalledExactlyOnceWith(path.resolve("/fixture/known"));
+    return;
+  }
+  emit({ method: "thread/started", params: { thread: newcomer } });
+  const started = await read();
+  expect(started.directories[0]?.latestUpdatedAt).toBe(2);
+  expect(source.navigationDirectoryScope.forEvent({ backend: "codex", notification: {
+    method: "thread/backgroundTasks/updated", params: { threadId: newcomer.id },
+  } } as AgentEvent)?.directoryKeys).toEqual(["directory:/fixture/known"]);
+  emit({ method: "thread/archived", params: { threadId: newcomer.id } });
+  expect((await read()).directories).toEqual(initial.directories);
+  expect(targeted).toHaveBeenCalledExactlyOnceWith(path.resolve("/fixture/known"));
+  expect(checkout).not.toHaveBeenCalled();
+  expect(joined).not.toHaveBeenCalled();
+  expect(directories).not.toHaveBeenCalled();
+});
+
+it.each(["a settled observation", "a failed live read", "an unindexed pin"] as const)("keeps a directory-set watcher current after %s", async (outcome) => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  using _projects = vi.spyOn(worktreeProjects, "resolveNavigationWorktreeProjects")
+    .mockImplementation(async (directories) => ({ directories }));
+  const source = createSource();
+  const seed: NavigationThreadSummary = { id: "member", source: "claude", title: "Member", titleSource: "explicit",
+    linkedDirectories: [{ id: "/fixture/known", kind: "local", path: "/fixture/known", label: "Known" }],
+    inbox: { inInbox: false }, updatedAt: 1 };
+  const threads = [seed];
+  source.listThreads.mockResolvedValue(threads);
+  source.registry.getCachedNavigationThread = ({ threadId }) => threads.find((thread) => thread.id === threadId);
+  vi.mocked(getDesktopBackendRegistry).mockReturnValue(source.registry);
+  let reconciled = Promise.withResolvers<void>();
+  const announcements: string[] = [];
+  source.registry.publishLocalEvent = async (event) => {
+    if (event.notification.method === "navigation/invalidated") reconciled.resolve();
+    if (event.notification.method === "navigation/directorySet/changed") announcements.push(event.notification.params.reason as string);
+  };
+  const read = () => loadSidebarNavigationQueryIndex({ callerReason: "renderer-navigation-query" });
+  const emit = (notification: AgentEvent["notification"]) => {
+    const event: AgentEvent = { backend: "claude", notification };
+    source.navigationDirectoryScope.invalidate(event);
+    for (const listener of source.listeners) listener(event);
+  };
+  using joined = vi.spyOn(mocks.store, "readNavigationQueryIndex").mockImplementation(({ threads: inputs }) => {
+    const { threads } = mocks.store.readNavigationQueryThreads({ threads: inputs });
+    return { threads, directories: buildDirectorySummaries({ threads }) };
+  });
+  const watcher = getNavigationDirectorySetAnnouncer();
+  try {
+    await read();
+    await reconciled.promise;
+    const initial = await read();
+    watcher.observe(initial.directories);
+    watcher.setWatched(true);
+    joined.mockClear();
+    emit({ method: "thread/pin/added", params: { threadId: seed.id, pinnedRank: "100" } });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(joined).not.toHaveBeenCalled();
+    const newcomer = { ...seed, id: "new-member", updatedAt: 2 };
+    threads.push(newcomer);
+    emit({ method: "thread/started", params: { threadId: newcomer.id } });
+    const started = await read();
+    expect(started.directories[0]!.threadKeys).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(250);
+    threads.pop();
+    emit({ method: "thread/archived", params: { threadId: newcomer.id } });
+    if (outcome === "a failed live read") {
+      using failure = vi.spyOn(LiveNavigationIndex.prototype, "read").mockRejectedValueOnce(new Error("Live owner read failed"));
+      await vi.advanceTimersByTimeAsync(250);
+      expect(failure).toHaveBeenCalledOnce();
+      // A failed live shortcut still owes the subscriber a complete read.
+      expect(joined).toHaveBeenCalledOnce();
+    } else {
+      await vi.advanceTimersByTimeAsync(250);
+      expect(joined).not.toHaveBeenCalled();
+    }
+    const archived = await read();
+    expect(archived.directories).toEqual(initial.directories);
+    expect(announcements).toEqual([]);
+
+    reconciled = Promise.withResolvers<void>();
+    const newDirectory = { ...newcomer, linkedDirectories: [{ id: "/fixture/new", kind: "local" as const, path: "/fixture/new", label: "New" }] };
+    threads.push(newDirectory);
+    if (outcome === "an unindexed pin") {
+      emit({ method: "thread/pin/added", params: { threadId: newDirectory.id, pinnedRank: "100" } });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(announcements).toEqual(["changed"]);
+      return;
+    }
+    emit({ method: "thread/started", params: { thread: newDirectory } });
+    expect(await read()).toBe(archived);
+    await reconciled.promise;
+    await vi.advanceTimersByTimeAsync(250);
+    expect((await read()).directories.map((directory) => directory.key)).toEqual(["directory:/fixture/known", "directory:/fixture/new"]);
+    expect(announcements).toEqual(["changed"]);
+  } finally {
+    watcher.dispose();
+    vi.mocked(getDesktopBackendRegistry).mockReset();
+    vi.useRealTimers();
+  }
+});
 
 it.each([8, 16, 32])("keeps a filter switch and %i row changes off inventory discovery", async (size) => {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });

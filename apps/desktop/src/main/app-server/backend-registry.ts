@@ -3693,7 +3693,21 @@ export class DesktopBackendRegistry {
   rememberNavigationVisibilityIndex(snapshot: {
     threads: NavigationThreadSummary[];
     directories: NavigationDirectorySummary[];
+  }, edit?: {
+    added: boolean;
+    row: NavigationThreadSummary;
+    directory?: NavigationDirectorySummary;
+    rows: ReadonlyMap<string, NavigationThreadSummary>;
   }): void {
+    if (edit) {
+      const { directory } = edit;
+      if (directory) {
+        this.createdThreadDirectoryVisibility.set(directory.key, this.readCreatedThreadDirectoryVisibility(directory, edit.rows));
+        this.navigationDirectoriesByKey.set(directory.key, directory);
+        getProjectForgeAutomationIndex().rememberLifecycleMembership(directory, buildThreadIdentityKey(edit.row.source, edit.row.id), edit.added);
+      }
+      return;
+    }
     // Key each thread the way `directory.threadKeys` names it. A remote row
     // pinned into a local directory is listed there under its federated key,
     // so keying everything locally made every remote pin invisible to the
@@ -3707,60 +3721,61 @@ export class DesktopBackendRegistry {
         thread,
       ]),
     );
-    this.createdThreadDirectoryVisibility = new Map(
-      snapshot.directories.map((directory) => {
-        const directoryThreadKeys = new Set(directory.threadKeys);
-        let hasPinnedTopLevelThread = false;
-        const rowsByThreadKey = new Map<string, CreatedThreadVisibilityRow>();
-        const rowKeysByLocalKey = new Map<string, string>();
-        for (const threadKey of directory.threadKeys) {
-          const thread = threadsByKey.get(threadKey);
-          if (!thread) continue;
-          // Resolved with the renderer's own rule so "top-level in this
-          // directory" means the same thing on both sides: a parent outside
-          // this directory leaves the row top-level here.
-          const parentKey = resolveThreadParentKey(thread, threadsByKey);
-          const nestedHere = Boolean(
-            parentKey && directoryThreadKeys.has(parentKey),
-          );
-          rowsByThreadKey.set(threadKey, {
-            backend: thread.source,
-            ...(nestedHere ? { parentKey } : {}),
-            pinned: Boolean(thread.pinnedRank),
-            remote: Boolean(thread.federation?.ref),
-            subthreadsCollapsed: thread.subthreadsCollapsed === true,
-            threadId: thread.id,
-          });
-          rowKeysByLocalKey.set(
-            buildThreadIdentityKey(thread.source, thread.id),
-            threadKey,
-          );
-          if (thread.pinnedRank && !nestedHere) {
-            hasPinnedTopLevelThread = true;
-          }
-        }
-        return [
-          directory.key,
-          {
-            key: directory.key,
-            kind: directory.kind,
-            path: directory.path,
-            checkoutPaths: directory.checkoutPaths,
-            directoryThreadsCollapsed:
-              directory.directoryThreadsCollapsed === true,
-            hasPinnedTopLevelThread,
-            rowsByThreadKey,
-            rowKeysByLocalKey,
-          },
-        ];
-      }),
-    );
+    this.createdThreadDirectoryVisibility = new Map(snapshot.directories.map((directory) =>
+      [directory.key, this.readCreatedThreadDirectoryVisibility(directory, threadsByKey)]));
     this.navigationDirectoriesByKey = new Map(
       snapshot.directories.map((directory) => [directory.key, directory]),
     );
     // Forge Automation files each thread under the project this complete
     // scan shows it in, worktrees included.
     getProjectForgeAutomationIndex().rememberDirectories(snapshot.directories);
+  }
+
+  private readCreatedThreadDirectoryVisibility(
+    directory: NavigationDirectorySummary,
+    threadsByKey: ReadonlyMap<string, NavigationThreadSummary>,
+  ): CreatedThreadDirectoryVisibility {
+    const directoryThreadKeys = new Set(directory.threadKeys);
+    let hasPinnedTopLevelThread = false;
+    const rowsByThreadKey = new Map<string, CreatedThreadVisibilityRow>();
+    const rowKeysByLocalKey = new Map<string, string>();
+    for (const threadKey of directory.threadKeys) {
+      const thread = threadsByKey.get(threadKey);
+      if (!thread) continue;
+      // Resolved with the renderer's own rule so "top-level in this
+      // directory" means the same thing on both sides: a parent outside
+      // this directory leaves the row top-level here.
+      const parentKey = resolveThreadParentKey(thread, threadsByKey);
+      const nestedHere = Boolean(
+        parentKey && directoryThreadKeys.has(parentKey),
+      );
+      rowsByThreadKey.set(threadKey, {
+        backend: thread.source,
+        ...(nestedHere ? { parentKey } : {}),
+        pinned: Boolean(thread.pinnedRank),
+        remote: Boolean(thread.federation?.ref),
+        subthreadsCollapsed: thread.subthreadsCollapsed === true,
+        threadId: thread.id,
+      });
+      rowKeysByLocalKey.set(
+        buildThreadIdentityKey(thread.source, thread.id),
+        threadKey,
+      );
+      if (thread.pinnedRank && !nestedHere) {
+        hasPinnedTopLevelThread = true;
+      }
+    }
+    return {
+      key: directory.key,
+      kind: directory.kind,
+      path: directory.path,
+      checkoutPaths: directory.checkoutPaths,
+      directoryThreadsCollapsed:
+        directory.directoryThreadsCollapsed === true,
+      hasPinnedTopLevelThread,
+      rowsByThreadKey,
+      rowKeysByLocalKey,
+    };
   }
 
   async publishLocalEvent(event: AgentEvent): Promise<void> {
