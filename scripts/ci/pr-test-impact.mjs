@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
@@ -12,6 +12,8 @@ const e2eDirectory = "apps/desktop/e2e/";
 const e2eSpec = /^apps\/desktop\/e2e\/(?!.*\.inspect\.spec\.ts$).+\.(?:spec|test)\.[cm]?[jt]sx?$/;
 const full = (reason, file) => ({ mode: "full", reason, ...(file ? { file } : {}) });
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 8 * 1024 * 1024 });
+export const scalingAuditDirectory = "scripts/scaling-audit/";
+const scalingAuditManifest = "scripts/ci/opt-in-scaling-audit-inputs.json";
 
 function gitFiles(root, revisions) {
   const records = git(root, "diff", "--no-ext-diff", "--no-renames", "--name-status", "-z", revisions, "--")
@@ -115,6 +117,44 @@ export function wholeSuiteReason(files) {
     }
   }
   return undefined;
+}
+
+// Only called after the ordinary planner finds an unowned audit input. Keep
+// Vitest's graph and literal owners, and leave audit-only changes on the
+// existing path. The reviewed inputs belong to the opt-in audit workflow.
+export function unownedScalingAuditInputs(root, diff) {
+  if (!diff?.mergeFiles || diff.fallback) return [];
+  const base = diff.testedBase ?? diff.before;
+  const head = diff.merge ?? diff.after;
+  if (!sha.test(base) || !sha.test(head)
+    || !diff.mergeFiles.some(({ file }) => !nonProduct(file) && /^(?:apps\/desktop\/src|packages)\//.test(file))) return [];
+  const changed = diff.mergeFiles.filter(({ file }) => file.startsWith(scalingAuditDirectory));
+  if (!changed.length || changed.some(({ status }) => status !== "A" && status !== "M")) return [];
+
+  try {
+    const reviewed = new Set(JSON.parse(git(root, "show", `${head}:${scalingAuditManifest}`)));
+    if (changed.some(({ file }) => !reviewed.has(file))) return [];
+    const paths = changed.map(({ file }) => file);
+    const entries = git(root, "ls-tree", "-z", "--full-tree", head, "--", ...paths).split("\0").slice(0, -1);
+    if (entries.length !== paths.length || entries.some((entry) => !/^100(?:644|755) blob /.test(entry))) return [];
+
+    // Check both trees so removing or adding an outside reference in this
+    // diff keeps the full plan. These exact paths describe or run the audit,
+    // or implement the exception. A new reference elsewhere keeps fallback.
+    const excluded = [
+      `${scalingAuditDirectory}**`, scalingAuditManifest, "scripts/ci/pr-test-impact.mjs",
+      "scripts/ci/pr-test-impact.property.test.mjs", ".github/workflows/scaling-audit.yml",
+      ".agents/skills/pwragent-profile-scaling/SKILL.md", "AGENTS.md", "packages/pwragent/README.md",
+    ].map((file) => `:(exclude)${file}`);
+    const isolated = [base, head].every((revision) => spawnSync("git", [
+      "grep", "--quiet", "-I", "-i", "-F",
+      "-e", "scaling-audit/", "-e", "scaling-audit\\", "-e", '"scaling-audit"', "-e", "'scaling-audit'",
+      revision, "--", ".", ...excluded,
+    ], { cwd: root, timeout: 15_000, stdio: "ignore" }).status === 1);
+    return isolated ? paths : [];
+  } catch {
+    return [];
+  }
 }
 
 /**

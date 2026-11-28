@@ -35,7 +35,7 @@ try {
     await withVitestImpact(root, async (unit) => {
       let inventory;
       plan = await planImpact(files, {
-        unit,
+        unit: (changes) => unit(changes, diff),
         e2e: {
           inventory: () => inventory ??= listE2eFiles(root),
           affected: () => listAffectedE2eFiles(root, diff.testedBase ?? diff.before),
