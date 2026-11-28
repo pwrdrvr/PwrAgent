@@ -363,7 +363,10 @@ it.each(["written", "start fails", "stop fails", "write fails"] as const)(
     expect(logger.warn).toHaveBeenCalledTimes(1);
     expect(events.filter((event) => event.type === "profile-cap-warning")).toHaveLength(1);
     expect(events.filter((event) => event.type === "profile-written")).toHaveLength(firstWrittenCount);
-    expect(profiler.rearmableCapture).toMatchObject(expectedOffer);
+    expect(profiler.rearmableCapture).toMatchObject({
+      ...expectedOffer,
+      postCapWarning: onPostCapHotCpu.mock.calls[0][0],
+    });
 
     // Only the final capture can be used to rearm, and a duplicate click
     // cannot grant a third batch.
@@ -378,6 +381,7 @@ it.each(["written", "start fails", "stop fails", "write fails"] as const)(
       captureLimit: 1,
       profileFilename: "profile-2.cpuprofile",
     });
+    expect(profiler.rearmableCapture).not.toHaveProperty("postCapWarning");
     await vi.advanceTimersByTimeAsync(60_000);
     processCpuMs += 1_800;
     await vi.advanceTimersByTimeAsync(SAMPLE_MS);

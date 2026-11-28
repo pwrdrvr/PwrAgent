@@ -14,12 +14,19 @@ export type AppNoticeState = {
   transient: AppNoticeToastNotice[];
 };
 
+export type UncoalescedDurableNotice = AppNoticeToastNotice & {
+  autoDismiss: false;
+  coalescing?: never;
+};
+
 export type AppNoticeAction =
   | ({ type: "codex-stream-event" } & CodexStreamSignal)
   | { type: "show"; notice: AppNoticeToastNotice }
+  | { type: "show-durable-batch"; notices: readonly UncoalescedDurableNotice[] }
   | { type: "update-durable"; notice: AppNoticeToastNotice }
   | { type: "backend-error"; signal: BackendErrorSignal }
   | { type: "dismiss"; id: string }
+  | { type: "dismiss-ids"; ids: readonly string[] }
   | { type: "dismiss-prefix"; prefix: string };
 
 export const INITIAL_APP_NOTICE_STATE: AppNoticeState = {
@@ -45,6 +52,19 @@ export function appNoticeReducer(
   if (action.type === "show") {
     return showNotice(state, action.notice);
   }
+  if (action.type === "show-durable-batch") {
+    if (action.notices.length === 0) return state;
+    const pending = new Map(action.notices.map((notice) => [notice.id, notice]));
+    const transient = state.transient.filter((notice) => !pending.has(notice.id));
+    const durable = state.durable.map((notice) => {
+      const id = notice.id;
+      const replacement = pending.get(id);
+      if (!replacement) return notice;
+      pending.delete(id);
+      return replacement;
+    });
+    return { durable: [...durable, ...pending.values()], transient };
+  }
 
   if (action.type === "update-durable") {
     const index = state.durable.findIndex((notice) => notice.id === action.notice.id);
@@ -61,22 +81,17 @@ export function appNoticeReducer(
     return showNotice(nextState, notice);
   }
 
-  if (action.type === "dismiss") {
-    const durable = state.durable.filter((notice) => notice.id !== action.id);
-    const transient = state.transient.filter((notice) => notice.id !== action.id);
-    if (
-      durable.length === state.durable.length
-      && transient.length === state.transient.length
-    ) return state;
-    return { durable, transient };
+  let keep: (notice: AppNoticeToastNotice) => boolean;
+  if (action.type === "dismiss-ids") {
+    const ids = new Set(action.ids);
+    keep = (notice) => !ids.has(notice.id);
+  } else if (action.type === "dismiss") {
+    keep = (notice) => notice.id !== action.id;
+  } else {
+    keep = (notice) => !notice.id.startsWith(action.prefix);
   }
-
-  const durable = state.durable.filter(
-    (notice) => !notice.id.startsWith(action.prefix),
-  );
-  const transient = state.transient.filter(
-    (notice) => !notice.id.startsWith(action.prefix),
-  );
+  const durable = state.durable.filter(keep);
+  const transient = state.transient.filter(keep);
   if (
     durable.length === state.durable.length
     && transient.length === state.transient.length

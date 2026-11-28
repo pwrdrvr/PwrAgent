@@ -1,4 +1,5 @@
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { useCallback, useReducer } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import type {
   HotCpuFinalCaptureFailedEvent,
@@ -6,10 +7,14 @@ import type {
   HotCpuProfileCapturedEvent,
   HotCpuRearmableCapture,
 } from "../../../../../shared/hot-cpu-profile";
-import type { AppNoticeAction } from "../app-notice-state";
+import { AppNoticeStack } from "../AppNoticeStack";
+import { appNoticeReducer, INITIAL_APP_NOTICE_STATE, type AppNoticeAction } from "../app-notice-state";
 import { useHotCpuProfileNotices } from "../useHotCpuProfileNotices";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  window.sessionStorage.clear();
+});
 
 const finalAttempt = {
   capturedAt: "2026-11-25T18:00:00.000Z",
@@ -28,6 +33,122 @@ const savedCapture = {
   triggerThresholdPercent: 50,
 } as const;
 
+async function mountNotices(
+  api: Parameters<typeof useHotCpuProfileNotices>[0],
+  onAction?: (action: AppNoticeAction) => void,
+) {
+  function Harness() {
+    const [state, dispatch] = useReducer(appNoticeReducer, INITIAL_APP_NOTICE_STATE);
+    const dispatchNotice = useCallback((action: AppNoticeAction) => {
+      onAction?.(action);
+      dispatch(action);
+    }, [dispatch]);
+    useHotCpuProfileNotices(api, dispatchNotice);
+    return <AppNoticeStack
+      durableNotices={state.durable}
+      onDismissDurable={(id) => dispatch({ type: "dismiss", id })}
+    />;
+  }
+  const view = render(<Harness />);
+  await act(async () => {});
+  return view;
+}
+
+it.each([
+  { button: "Dismiss notice", captures: [savedCapture], tryRearm: true },
+  {
+    button: "Dismiss all CPU profile notices",
+    captures: [savedCapture, { ...finalAttempt, sessionDirectoryName: "hot-cpu-second" }],
+    tryRearm: false,
+  },
+])("restores only unacknowledged offers after $button and reload", async ({ button, captures, tryRearm }) => {
+  const listRearmableHotCpuProfiles = vi.fn<() => Promise<HotCpuRearmableCapture[]>>();
+  const rearmHotCpuProfile = vi.fn(async () => { throw new Error("Temporary IPC failure"); });
+  const api = { listRearmableHotCpuProfiles, rearmHotCpuProfile };
+  const onAction = vi.fn<(action: AppNoticeAction) => void>();
+  async function mount(offers: HotCpuRearmableCapture[]) {
+    listRearmableHotCpuProfiles.mockResolvedValueOnce(offers);
+    return mountNotices(api, onAction);
+  }
+
+  const firstWindow = await mount(captures);
+  const restoreActions = onAction.mock.calls.length;
+  if (tryRearm) {
+    fireEvent.click(screen.getByRole("button", { name: "Rearm" }));
+    await screen.findByText("Could not rearm CPU profiling.");
+  }
+  onAction.mockClear();
+  fireEvent.click(screen.getByRole("button", { name: button }));
+  // Neither restoring nor dismissing a batch should rescan the queue per offer.
+  expect({ restoreActions, dismissActions: onAction.mock.calls.length }).toEqual({
+    restoreActions: 1,
+    dismissActions: 1,
+  });
+  expect(screen.queryByRole("button", { name: "Dismiss notice" })).toBeNull();
+  firstWindow.unmount();
+
+  // Main still has the same offers after dismissal, along with an unseen renderer capture.
+  const freshCapture = {
+    ...finalAttempt,
+    profileFilename: "renderer-hot-0005.cpuprofile",
+    sessionDirectoryName: "hot-cpu-renderer",
+    target: "renderer",
+  } as const;
+  const reloaded = await mount([...captures, freshCapture]);
+  expect(screen.getByText("Renderer CPU profile capture failed")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Previous notice" })).toHaveProperty("disabled", true);
+  reloaded.unmount();
+
+  // The same profiler can reach its cap again after Rearm in another window.
+  const nextBatch = {
+    ...savedCapture,
+    profileFilename: "main-hot-0010.cpuprofile",
+    profilePath: "/example/main-hot-0010.cpuprofile",
+  };
+  await mount([nextBatch]);
+  expect(screen.getByRole("button", { name: "Rearm" })).toBeTruthy();
+  expect(screen.getByText(/Saved main-hot-0010\.cpuprofile/)).toBeTruthy();
+});
+
+it("restores an undismissed post-cap warning after the capture toast was dismissed", async () => {
+  const warning: HotCpuPostCapEvent = {
+    captureCount: 5,
+    capturedAt: "2026-11-25T18:01:00.000Z",
+    sessionId: "example",
+    target: "main",
+    rearm: {
+      captureLimit: finalAttempt.captureLimit,
+      profileFilename: finalAttempt.profileFilename,
+      sessionDirectoryName: finalAttempt.sessionDirectoryName,
+    },
+  };
+  let onPostCap: ((event: HotCpuPostCapEvent) => void) | undefined;
+  let offer: HotCpuRearmableCapture = savedCapture;
+  const api = {
+    listRearmableHotCpuProfiles: async () => [offer],
+    onHotCpuPostCap: (callback: typeof onPostCap) => { onPostCap = callback; return () => {}; },
+    rearmHotCpuProfile: vi.fn(async () => true),
+  };
+  const first = await mountNotices(api);
+  expect(screen.getByText("Main CPU profile captured")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
+  offer = { ...savedCapture, postCapWarning: warning };
+  act(() => onPostCap?.(warning));
+  const warningTitle = "Main process high CPU detected after capture limit";
+  expect(screen.getByText(warningTitle)).toBeTruthy();
+  first.unmount();
+
+  const reloaded = await mountNotices(api);
+  expect(screen.getByText(warningTitle)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Rearm" })).toBeTruthy();
+  expect(screen.getByText("1 of 1")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
+  reloaded.unmount();
+
+  await mountNotices(api);
+  expect(screen.queryByRole("button", { name: "Dismiss notice" })).toBeNull();
+});
+
 it.each([
   [savedCapture, "Main CPU profile captured"],
   [finalAttempt, "Main CPU profile capture failed"],
@@ -40,11 +161,11 @@ it.each([
   await waitFor(() => expect(dispatch).toHaveBeenCalledOnce());
   const action = dispatch.mock.calls[0][0];
   expect(action).toMatchObject({
-    type: "show",
-    notice: { title, actions: [expect.objectContaining({ label: "Rearm" })] },
+    type: "show-durable-batch",
+    notices: [{ title, actions: [expect.objectContaining({ label: "Rearm" })] }],
   });
-  if (action.type !== "show") throw new Error("Expected a restored capture notice");
-  await act(async () => { await action.notice.actions?.[0].onClick(); });
+  if (action.type !== "show-durable-batch") throw new Error("Expected a restored capture notice");
+  await act(async () => { await action.notices[0]?.actions?.[0].onClick(); });
   expect(rearmHotCpuProfile).toHaveBeenCalledExactlyOnceWith({
     sessionDirectoryName: capture.sessionDirectoryName,
     profileFilename: capture.profileFilename,
