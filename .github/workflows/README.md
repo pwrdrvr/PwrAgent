@@ -133,9 +133,11 @@ fails. The trusted publisher on `main` updates one numeric report per PR into
 `main`. Each artifact uses the first parent of the tested merge as its baseline
 when a successful `main` run has that measurement. Otherwise it uses a recent
 successful `main` push. The report identifies missing cases and historical
-measurements. Catalog deltas span Antigravity routes. Scripted tool-use deltas
-require the same route in both runs. Docs-only PRs that skip Lint have no
-measurements.
+measurements. Conversation totals and ceilings include continuations. A
+collapsed section shows bytes and calls from native and PwrAgent title
+generation. Total-byte and call deltas require matching title accounting.
+Catalog deltas span Antigravity routes. Scripted tool-use deltas require the
+same route in both runs. Docs-only PRs that skip Lint have no measurements.
 
 For a local run, set `PWRAGENT_MODEL_BENCH_CODEX` and `PWRAGENT_MODEL_BENCH_AGY`
 to the pinned executables in the OS temp directory. Use the full Codex npm

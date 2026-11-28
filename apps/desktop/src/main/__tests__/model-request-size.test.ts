@@ -43,7 +43,27 @@ const kimiProvider = "fixture-kimi";
 const kimiRoute = "/kimi/v1";
 const helperTitle = "Inspect checkout wait condition";
 const guideMarker = "# Waiting on work";
-const isTitleHelperRequest = (body: RequestBody) => JSON.stringify(body).includes("# Thread title guidelines");
+const titleHelperPromptPrefix = "# Thread title guidelines\n\nYou are writing a short title for a desktop app thread";
+
+function isTitleHelperRequest(body: RequestBody): boolean {
+  const input = body.input ?? body.messages ?? body.contents ?? [];
+  const textBlockType = body.input ? "input_text" : body.messages ? "text" : undefined;
+  return input.some((item) => {
+    if (!item || typeof item !== "object" || !("role" in item) || item.role !== "user") return false;
+    const blocks = "content" in item ? item.content : "parts" in item ? item.parts : undefined;
+    // Claude puts tool_result blocks in user messages. Read only top-level prompt text.
+    const text = Array.isArray(blocks)
+      ? blocks.map((block) => block?.type === textBlockType && typeof block?.text === "string" ? block.text : "").join("")
+      : typeof blocks === "string" ? blocks : "";
+    return text.startsWith(titleHelperPromptPrefix) || text.startsWith(`<USER_REQUEST>\n${titleHelperPromptPrefix}`);
+  });
+}
+
+// Antigravity 1.5.16 sends this system instruction for the conversation's
+// native title and again when titling the PwrAgent helper session.
+const isNativeTitleRequest = (body: RequestBody) =>
+  contentText(body.systemInstruction).startsWith("You are a conversation title generator.");
+const isTitleRequest = (body: RequestBody) => isNativeTitleRequest(body) || isTitleHelperRequest(body);
 
 type CodexToolCall =
   | { type: "tool_search_call"; execution: "client"; call_id: string; arguments: { query: string; limit: number } }
@@ -83,6 +103,7 @@ function claudeResponse(index: number, model: string | undefined, call?: ClaudeT
 }
 
 const antigravity = "acp:antigravity";
+const antigravityFirstTitleByteCeiling = 2_000;
 // Keep the expected route explicit so a fallback to eager schemas cannot pass a gateway budget.
 const antigravityUsesGateway = true;
 const providers = ["codex", "claude", antigravity] as const;
@@ -99,13 +120,16 @@ type RequestBody = {
   instructions?: unknown;
   tools?: unknown[];
   contents?: Array<{ role?: string; parts?: Array<{
+    text?: string;
     functionCall?: GeminiCall;
     functionResponse?: GeminiResult;
   }> }>;
   systemInstruction?: unknown;
 };
 type Sample = { bytes: number; route: string; body: RequestBody };
-type TurnMetrics = { bytes: number; calls: number; primaryBytes: number; inputBytes: number; instructionBytes: number; toolBytes: number };
+type Traffic = { bytes: number; calls: number };
+type TurnMetrics = Traffic & { primaryBytes: number; inputBytes: number; instructionBytes: number; toolBytes: number };
+type MeasuredTurn = TurnMetrics & { title: Traffic };
 type Metrics = { [K in keyof TurnMetrics as `first${Capitalize<K>}` | `next${Capitalize<K>}`]: number };
 
 const searchId = "fixture_search";
@@ -113,7 +137,7 @@ const antigravitySearch = "mcp_pwragent_search_mcp_tools";
 const capabilityNames = ["handoff_task", "create_monitor_delegation"] as const;
 
 function expectCapabilityOrientation({ requests }: Capture, provider: BenchmarkCase) {
-  const conversation = requests.filter(({ body }) => !isTitleHelperRequest(body)
+  const conversation = requests.filter(({ body }) => !isTitleRequest(body)
     && (provider !== antigravity || JSON.stringify(body.tools ?? []).includes("mcp_pwragent_tool_search")));
   expect(conversation.length, `${provider} conversation sample count`).toBeGreaterThan(0);
   for (const { body } of conversation) {
@@ -189,9 +213,78 @@ it("charges every encoded schema-bearing discovery payload to tool definition by
   }), { numRuns: 5, examples: [['A \"quote\" and é', 2]] });
 });
 
-function turnMetrics(samples: Sample[], prompt: string, agentInstructions?: string): TurnMetrics {
-  const primary = samples.filter(({ body }) => !isTitleHelperRequest(body)
-    && JSON.stringify(body).includes(prompt)
+function checkConversationBudget(titlePadding: string, continuationPadding: string) {
+  const user = (text: string) => ({ role: "user", parts: [{ text }] });
+  const system = (text: string) => ({ parts: [{ text }] });
+  const helperPrompt = `${titleHelperPromptPrefix}\n${initialPrompt}\n${titlePadding}`;
+  const nativeInstruction = system("You are a conversation title generator.");
+  const sample = (body: RequestBody) => ({
+    body, route: "/v1beta/models/fixture:streamGenerateContent", bytes: jsonBytes(body),
+  });
+  const primary = sample({ contents: [user(initialPrompt)], systemInstruction: system(instructions) });
+  const continuation = sample({ contents: [{ role: "user", parts: [
+    { functionResponse: { id: "lookup", name: "lookup", response: { output: `Quoted text: ${titleHelperPromptPrefix}\n${continuationPadding}` } } },
+  ] }] });
+  const titles = [
+    sample({ contents: [user(`${initialPrompt}\n${titlePadding}`)], systemInstruction: nativeInstruction }),
+    sample({ contents: [user(helperPrompt)], systemInstruction: nativeInstruction }),
+    sample({ contents: [user(`<USER_REQUEST>\n${helperPrompt}\n</USER_REQUEST>`)] }),
+  ];
+  const allRequests = [titles[0]!, primary, titles[1]!, continuation, titles[2]!];
+  const first = turnMetrics([primary], initialPrompt);
+  expect(turnMetrics(allRequests, initialPrompt)).toEqual({
+    ...first, bytes: primary.bytes + continuation.bytes, calls: 2,
+    title: { bytes: titles.reduce((total, { bytes }) => total + bytes, 0), calls: 3 },
+  });
+}
+
+it("counts a native title for the helper session once and includes a continuation without the prompt", () => {
+  checkConversationBudget("", "");
+});
+
+it("keeps title growth out of the conversation budget while charging tool continuations", () => {
+  fc.assert(fc.property(
+    fc.string({ maxLength: 100 }), fc.string({ maxLength: 100 }),
+    checkConversationBudget,
+  ), { numRuns: 5, examples: [["Long title request ".repeat(32), "Larger tool response"]] });
+});
+
+function checkClaudeToolResultAccounting(suffix: string, asTextBlock: boolean) {
+  const sample = (body: RequestBody) => ({ body, route: "/v1/messages", bytes: jsonBytes(body) });
+  const messages = [{ role: "user", content: [{ type: "text", text: initialPrompt }] }];
+  const primary = sample({ messages });
+  const resultText = titleHelperPromptPrefix + suffix;
+  const continuation = sample({ messages: [
+    ...messages,
+    { role: "assistant", content: [{ type: "tool_use", id: "lookup", name: "lookup", input: {} }] },
+    { role: "user", content: [{ type: "tool_result", tool_use_id: "lookup",
+      content: asTextBlock ? [{ type: "text", text: resultText }] : resultText }] },
+  ] });
+  expect(turnMetrics([primary, continuation], initialPrompt)).toMatchObject({
+    bytes: primary.bytes + continuation.bytes, calls: 2, title: { bytes: 0, calls: 0 },
+  });
+}
+
+it.each([["string", false], ["text block", true]] as const)("charges a Claude tool result with a title helper prefix in a %s", (_, asTextBlock) => {
+  checkClaudeToolResultAccounting("", asTextBlock);
+});
+
+it("charges Claude continuations independently of the tool result text", () => {
+  fc.assert(fc.property(fc.string({ maxLength: 80 }), fc.boolean(), checkClaudeToolResultAccounting), { numRuns: 5 });
+});
+
+function turnMetrics(samples: Sample[], prompt: string, agentInstructions?: string): MeasuredTurn {
+  const conversation: Sample[] = [];
+  const title = { bytes: 0, calls: 0 };
+  for (const sample of samples) {
+    if (isTitleRequest(sample.body)) {
+      title.bytes += sample.bytes;
+      title.calls++;
+    } else {
+      conversation.push(sample);
+    }
+  }
+  const primary = conversation.filter(({ body }) => JSON.stringify(body).includes(prompt)
     && (agentInstructions === undefined || JSON.stringify(body).includes(agentInstructions)))
     .reduce<Sample | undefined>((largest, sample) =>
       !largest || sample.bytes >= largest.bytes ? sample : largest, undefined);
@@ -212,12 +305,13 @@ function turnMetrics(samples: Sample[], prompt: string, agentInstructions?: stri
   expect.soft(JSON.stringify(input).split(prompt)).toHaveLength(2);
   if (agentInstructions !== undefined) expect.soft(JSON.stringify(body).split(agentInstructions)).toHaveLength(2);
   return {
-    bytes: samples.reduce((total, sample) => total + sample.bytes, 0),
-    calls: samples.length,
+    bytes: conversation.reduce((total, sample) => total + sample.bytes, 0),
+    calls: conversation.length,
     primaryBytes: bytes,
     inputBytes: jsonBytes(input.filter((item) => !isInstruction(item) && !isToolInventory(item))),
     instructionBytes: jsonBytes(instructionBlocks),
     toolBytes: toolDefinitionBytes(body),
+    title,
   };
 }
 
@@ -266,7 +360,7 @@ async function startModelEndpoint(provider: BenchmarkCase) {
       const title = isTitleHelperRequest(body);
       const text = title ? JSON.stringify({ title: helperTitle }) : answer;
       let scripted: ModelReply | undefined;
-      if (!title && modelReply) {
+      if (!title && !isNativeTitleRequest(body) && modelReply) {
         try {
           scripted = modelReply(body);
           if (scripted) scriptedRequests.push(sample);
@@ -300,7 +394,7 @@ async function startModelEndpoint(provider: BenchmarkCase) {
 }
 
 type Comparison = { cwd: string; mode: "desktop" | "cli" };
-type Capture = { metrics: TurnMetrics; requests: Sample[]; toolRequests?: Sample[] };
+type Capture = { metrics: MeasuredTurn; requests: Sample[]; toolRequests?: Sample[] };
 type BenchmarkOptions = {
   projectInstructionsCwd?: string;
   comparison?: Comparison;
@@ -988,7 +1082,7 @@ async function captureModelRequests(
       await registry!.whenThreadTitleGenerationSettledForTests();
       const requests = endpoint.requests.slice(start);
       if (scenario === kimi) {
-        const conversation = requests.filter(({ body }) => !isTitleHelperRequest(body));
+        const conversation = requests.filter(({ body }) => !isTitleRequest(body));
         expect(conversation.length).toBeGreaterThan(0);
         for (const { route, body } of conversation) {
           expect(route).toBe(kimiRoute + "/responses");
@@ -997,7 +1091,16 @@ async function captureModelRequests(
           expect(JSON.stringify(body.input)).not.toContain('"type":"additional_tools"');
         }
       }
-      return { metrics: turnMetrics(requests, text, comparison ? undefined : instructions), requests };
+      const metrics = turnMetrics(requests, text, comparison ? undefined : instructions);
+      if (provider === antigravity) {
+        const expectedTitleCalls = index === 0 ? 1 : 0;
+        const nativeTitleCalls = requests.filter(({ body }) => isNativeTitleRequest(body)).length;
+        expect.soft(nativeTitleCalls, "Antigravity native title calls").toBe(expectedTitleCalls);
+        expect.soft(metrics.title.calls, "Antigravity total title calls").toBe(expectedTitleCalls);
+        expect.soft(metrics.title.bytes, "Antigravity title body bytes")
+          .toBeLessThanOrEqual(index === 0 ? antigravityFirstTitleByteCeiling : 0);
+      }
+      return { metrics, requests };
     }
     if (mcp && scenario === antigravity) {
       const report = await registry.describeThreadMcpConnections({ backend: provider, threadId });
@@ -1045,16 +1148,10 @@ async function captureModelRequests(
     const next = await measureTurn(1, nextPrompt);
     expectCapabilityOrientation(first, scenario);
     expectCapabilityOrientation(next, scenario);
-    // Antigravity names the primary session through its native title route.
-    const expectedHelperCalls = provider === "codex" ? 1 : 0;
-    expect.soft(first.requests.filter(({ body }) => isTitleHelperRequest(body)).length,
-      `${provider} first-turn PwrAgent title helper traffic`).toBe(expectedHelperCalls);
-    expect.soft(next.requests.filter(({ body }) => isTitleHelperRequest(body)).length,
-      `${provider} follow-up PwrAgent title helper traffic`).toBe(0);
     if (mcp) {
       if (provider === antigravity && antigravityUsesGateway) {
         for (const capture of [first, next]) {
-          const primary = capture.requests.find(({ bytes }) => bytes === capture.metrics.primaryBytes)!;
+          const primary = capture.requests.find(({ body, bytes }) => bytes === capture.metrics.primaryBytes && !isTitleRequest(body))!;
           const definitions = JSON.stringify(primary.body.tools);
           for (const name of ["search_mcp_tools", "call_mcp_tool"]) {
             expect.soft(definitions).toContain(`"name":"mcp_pwragent_${name}"`);
@@ -1083,11 +1180,10 @@ async function captureModelRequests(
   }
 }
 
-// Byte ceilings leave headroom for native runtime and OS metadata. Call
-// ceilings include native and PwrAgent title-generation traffic.
+// Conversation byte ceilings leave headroom for native runtime and OS metadata.
 const ceilings: Record<Provider, Metrics> = {
   codex: {
-    firstBytes: 84_000, firstCalls: 2, nextBytes: 59_000, nextCalls: 1,
+    firstBytes: 58_000, firstCalls: 1, nextBytes: 59_000, nextCalls: 1,
     firstPrimaryBytes: 58_000, firstInputBytes: 2_600, firstInstructionBytes: 38_000, firstToolBytes: 16_500,
     nextPrimaryBytes: 59_000, nextInputBytes: 3_500, nextInstructionBytes: 38_000, nextToolBytes: 16_500,
   },
@@ -1097,7 +1193,7 @@ const ceilings: Record<Provider, Metrics> = {
     nextPrimaryBytes: 75_000, nextInputBytes: 1_600, nextInstructionBytes: 29_000, nextToolBytes: 44_000,
   },
   [antigravity]: {
-    firstBytes: 60_000, firstCalls: 2, nextBytes: 57_000, nextCalls: 1,
+    firstBytes: 55_000, firstCalls: 1, nextBytes: 57_000, nextCalls: 1,
     firstPrimaryBytes: 55_000, firstInputBytes: 1_650, firstInstructionBytes: 21_000, firstToolBytes: 32_000,
     nextPrimaryBytes: 56_000, nextInputBytes: 2_500, nextInstructionBytes: 21_000, nextToolBytes: 32_000,
   },
@@ -1105,22 +1201,22 @@ const ceilings: Record<Provider, Metrics> = {
 
 type CatalogMetrics = Pick<Metrics, "firstBytes" | "nextBytes" | "firstToolBytes" | "nextToolBytes" | "firstCalls" | "nextCalls">;
 const mcpCeilings: Record<BenchmarkCase, CatalogMetrics> = {
-  codex: { firstBytes: 81_000, nextBytes: 55_000, firstToolBytes: 16_000, nextToolBytes: 16_000, firstCalls: 2, nextCalls: 1 },
+  codex: { firstBytes: 55_000, nextBytes: 55_000, firstToolBytes: 16_000, nextToolBytes: 16_000, firstCalls: 1, nextCalls: 1 },
   claude: { firstBytes: 88_000, nextBytes: 90_000, firstToolBytes: 40_000, nextToolBytes: 40_000, firstCalls: 1, nextCalls: 1 },
   [antigravity]: antigravityUsesGateway
-    ? { firstBytes: 60_000, nextBytes: 56_000, firstToolBytes: 34_000, nextToolBytes: 34_000, firstCalls: 2, nextCalls: 1 }
-    : { firstBytes: 173_000, nextBytes: 124_000, firstToolBytes: 100_000, nextToolBytes: 100_000, firstCalls: 4, nextCalls: 1 },
-  [kimi]: { firstBytes: 55_000, nextBytes: 39_000, firstToolBytes: 23_000, nextToolBytes: 23_000, firstCalls: 2, nextCalls: 1 },
+    ? { firstBytes: 56_000, nextBytes: 56_000, firstToolBytes: 34_000, nextToolBytes: 34_000, firstCalls: 1, nextCalls: 1 }
+    : { firstBytes: 124_000, nextBytes: 124_000, firstToolBytes: 100_000, nextToolBytes: 100_000, firstCalls: 1, nextCalls: 1 },
+  [kimi]: { firstBytes: 39_000, nextBytes: 39_000, firstToolBytes: 23_000, nextToolBytes: 23_000, firstCalls: 1, nextCalls: 1 },
 };
 
 type ToolUseMetrics = { bytes: number; primaryBytes: number; toolBytes: number; continuationBytes: number; calls: number; roundTripCalls: number };
 const toolUseCeilings: Record<BenchmarkCase, ToolUseMetrics> = {
-  codex: { bytes: 193_000, primaryBytes: 57_000, toolBytes: 18_500, continuationBytes: 115_000, calls: 4, roundTripCalls: 2 },
+  codex: { bytes: 168_000, primaryBytes: 57_000, toolBytes: 18_500, continuationBytes: 115_000, calls: 3, roundTripCalls: 2 },
   claude: { bytes: 270_000, primaryBytes: 91_000, toolBytes: 40_000, continuationBytes: 181_000, calls: 3, roundTripCalls: 2 },
   [antigravity]: antigravityUsesGateway
-    ? { bytes: 300_000, primaryBytes: 62_000, toolBytes: 36_500, continuationBytes: 239_000, calls: 6, roundTripCalls: 4 }
-    : { bytes: 289_000, primaryBytes: 120_000, toolBytes: 100_000, continuationBytes: 120_000, calls: 5, roundTripCalls: 1 },
-  [kimi]: { bytes: 136_000, primaryBytes: 42_000, toolBytes: 25_500, continuationBytes: 81_000, calls: 4, roundTripCalls: 2 },
+    ? { bytes: 300_000 - antigravityFirstTitleByteCeiling, primaryBytes: 62_000, toolBytes: 36_500, continuationBytes: 239_000, calls: 5, roundTripCalls: 4 }
+    : { bytes: 240_000, primaryBytes: 120_000, toolBytes: 100_000, continuationBytes: 120_000, calls: 2, roundTripCalls: 1 },
+  [kimi]: { bytes: 120_000, primaryBytes: 42_000, toolBytes: 25_500, continuationBytes: 81_000, calls: 3, roundTripCalls: 2 },
 };
 
 function budget<T extends Record<string, number>>(description: string, observed: T, limits: T) {
@@ -1132,6 +1228,20 @@ function budget<T extends Record<string, number>>(description: string, observed:
 function hasFullMcpSchemas({ requests }: Capture): boolean {
   return requests.some(({ body }) => JSON.stringify(body).includes(catalogMarker));
 }
+
+it("detects eager MCP schemas advertised only by a title helper", () => {
+  const sample = (body: RequestBody) => ({ body, route: "/v1/responses", bytes: jsonBytes(body) });
+  const primary = sample({ input: [{ role: "user", content: [{ type: "input_text", text: initialPrompt }] }] });
+  const helper = sample({
+    input: [{ role: "user", content: [{ type: "input_text", text: titleHelperPromptPrefix }] }],
+    tools: [{ name: "lookup", description: catalogMarker }],
+  });
+  const requests = [primary, helper];
+  const metrics = turnMetrics(requests, initialPrompt);
+  expect(metrics.calls).toBe(1);
+  expect(hasFullMcpSchemas({ metrics, requests: [primary] })).toBe(false);
+  expect(hasFullMcpSchemas({ metrics, requests })).toBe(true);
+});
 
 const codexExecutable = process.env.PWRAGENT_MODEL_BENCH_CODEX;
 const antigravityExecutable = process.env.PWRAGENT_MODEL_BENCH_AGY;
@@ -1167,11 +1277,11 @@ it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
         nextBytes: next.bytes, nextCalls: next.calls, nextPrimaryBytes: next.primaryBytes,
         nextInputBytes: next.inputBytes, nextInstructionBytes: next.instructionBytes, nextToolBytes: next.toolBytes,
       };
-      results.push({ provider, observed, ceilings: ceilings[provider] });
+      results.push({ provider, observed, ceilings: ceilings[provider], title: { first: first.title, next: next.title } });
     }
     if (artifactPath) {
       const baseSha = process.env.PWRAGENT_MODEL_BENCH_BASE_SHA ?? null;
-      await writeFile(artifactPath, JSON.stringify({ version: 2, baseSha, results }) + "\n");
+      await writeFile(artifactPath, JSON.stringify({ version: 3, baseSha, results }) + "\n");
     }
     for (const { provider, observed, ceilings: limits } of results) {
       for (const key of Object.keys(limits) as Array<keyof Metrics>) {
@@ -1184,18 +1294,18 @@ it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
 
 describe.runIf(Boolean(mcpArtifactPath || artifactPath || (codexExecutable && antigravityExecutable)))("240 configured MCP tools", () => {
   type CatalogRow = {
-    provider: BenchmarkCase; first: TurnMetrics; next: TurnMetrics;
+    provider: BenchmarkCase; first: MeasuredTurn; next: MeasuredTurn;
     ceilings: CatalogMetrics; fullSchemasAdvertised: boolean[];
   };
   const catalogs = new Map<BenchmarkCase, CatalogRow>();
-  const toolUse = new Map<BenchmarkCase, { provider: BenchmarkCase; observed: ToolUseMetrics; ceilings: ToolUseMetrics }>();
+  const toolUse = new Map<BenchmarkCase, { provider: BenchmarkCase; observed: ToolUseMetrics; ceilings: ToolUseMetrics; title: Traffic }>();
 
   afterAll(async () => {
     const results = providers.flatMap((provider) => catalogs.get(provider) ?? []);
     if (mcpArtifactPath && (catalogs.size || toolUse.size)) {
       const baseSha = process.env.PWRAGENT_MODEL_BENCH_BASE_SHA ?? null;
       await writeFile(mcpArtifactPath, JSON.stringify({
-        version: 4, baseSha, antigravityNative: !antigravityUsesGateway,
+        version: 5, baseSha, antigravityNative: !antigravityUsesGateway,
         results, thirdParty: catalogs.get(kimi) ?? null, toolUse: [...toolUse.values()],
       }) + "\n");
     }
@@ -1233,7 +1343,7 @@ describe.runIf(Boolean(mcpArtifactPath || artifactPath || (codexExecutable && an
       roundTripCalls: continuations.length,
     };
     const limits = toolUseCeilings[provider];
-    toolUse.set(provider, { provider, observed, ceilings: limits });
+    toolUse.set(provider, { provider, observed, ceilings: limits, title: capture!.metrics.title });
     expect(observed.roundTripCalls, `${provider} tool results reaching the model`).toBe(limits.roundTripCalls);
     budget(`${provider} scripted tool use`, observed, limits);
   }, 30_000);
@@ -1250,12 +1360,15 @@ it.runIf(Boolean(comparisonPath))("compares Desktop first turns and follow-ups w
       const [desktop, desktopFollowUp] = await captureModelRequests(provider, codexExecutable, antigravityExecutable, { comparison: { cwd, mode: "desktop" } });
       const [cli] = await captureModelRequests(provider, codexExecutable, antigravityExecutable, { comparison: { cwd, mode: "cli" } });
       const modelFor = (capture: Capture) => {
-        const mainRequest = capture.requests.find(({ bytes }) => bytes === capture.metrics.primaryBytes)!;
+        const mainRequest = capture.requests.find(({ body, bytes }) => bytes === capture.metrics.primaryBytes && !isTitleRequest(body))!;
         return mainRequest.body.model ?? mainRequest.route;
       };
       const model = modelFor(desktop!);
       expect(modelFor(desktopFollowUp!)).toBe(model);
       expect(modelFor(cli!)).toBe(model);
+      const expectedTitleCalls = provider === "claude" ? 0 : 1;
+      expect(desktop!.metrics.title.calls, `${provider} first-turn title traffic`).toBe(expectedTitleCalls);
+      expect(desktopFollowUp!.metrics.title.calls, `${provider} follow-up title traffic`).toBe(0);
       results.push({ provider, model, desktop, desktopFollowUp, cli });
     }
     // This local opt-in contains synthetic request bodies. CI uploads only sizes.
@@ -1294,8 +1407,7 @@ function contentText(value: unknown): string {
 function firstProjectRequest(requests: Sample[]) {
   const first = requests.find(({ body }) => {
     const messages = body.input ?? body.messages ?? body.contents ?? [];
-    // Antigravity also sends the original prompt to its native title model.
-    if (isTitleHelperRequest(body) || contentText(body.systemInstruction).startsWith("You are a conversation title generator.")) return false;
+    if (isTitleRequest(body)) return false;
     return messages.some((message) =>
       message && typeof message === "object" && "role" in message && message.role === "user"
       && contentText(message).includes(initialPrompt));
@@ -1324,8 +1436,10 @@ it("measures the first conversation even when only a larger continuation carries
   const messages = [{ role: "user", content: initialPrompt }];
   const first = { messages };
   const later = { messages, system: projectInstructionFile("root") };
+  const titlePrompt = `${titleHelperPromptPrefix}\n${initialPrompt}`;
   const bodies = [
-    { messages, system: "# Thread title guidelines" },
+    { messages: [{ role: "user", content: titlePrompt }] },
+    { messages: [{ role: "user", content: [{ type: "text", text: titlePrompt }] }] },
     { messages, systemInstruction: { parts: [{ text: "You are a conversation title generator." }] } },
     first, later,
   ];

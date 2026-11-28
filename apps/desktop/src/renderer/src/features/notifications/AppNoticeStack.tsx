@@ -30,6 +30,7 @@ export function AppNoticeStack(props: {
     durableNotices.findIndex((notice) => notice.id === activeId),
   );
   const activeNotice = durableNotices[activeIndex];
+  const activeNoticeDismiss = activeNotice?.onDismiss;
   const activeDismissGroup = activeNotice?.dismissGroup;
   const groupedNotices = activeDismissGroup
     ? durableNotices.filter(
@@ -80,6 +81,13 @@ export function AppNoticeStack(props: {
     setActiveId(next.id);
   };
 
+  const dismissActiveNotice = (dismiss?: () => void): void => {
+    if (!activeNotice) return;
+    lastActiveIndexRef.current = activeIndex;
+    if (dismiss) dismiss();
+    else props.onDismissDurable(activeNotice.id);
+  };
+
   return (
     <div
       ref={stackRef}
@@ -102,7 +110,9 @@ export function AppNoticeStack(props: {
       )}
       <AppNoticeToast
         desktopApi={props.desktopApi}
-        notice={activeNotice}
+        notice={activeNotice && activeNoticeDismiss
+          ? { ...activeNotice, onDismiss: () => dismissActiveNotice(activeNoticeDismiss) }
+          : activeNotice}
         noticeRef={durableToastRef}
         onFocusLeave={revealPendingNotice}
         onOpenThread={props.onOpenThread}
@@ -119,7 +129,7 @@ export function AppNoticeStack(props: {
                       actionLabel: activeDismissGroup.actionLabel,
                       onDismiss: () => {
                         if (activeDismissGroup.onDismissAll) {
-                          activeDismissGroup.onDismissAll();
+                          activeDismissGroup.onDismissAll(groupedNotices);
                           return;
                         }
                         for (const notice of groupedNotices) {
@@ -141,11 +151,7 @@ export function AppNoticeStack(props: {
                 : undefined,
             }
           : undefined}
-        onDismiss={() => {
-          if (!activeNotice) return;
-          lastActiveIndexRef.current = activeIndex;
-          props.onDismissDurable(activeNotice.id);
-        }}
+        onDismiss={dismissActiveNotice}
       />
       {props.children}
     </div>

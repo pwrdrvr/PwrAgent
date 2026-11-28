@@ -1724,6 +1724,17 @@ export class DesktopBackendRegistry {
     return this.forgeToolBridge.prepareOperatorPullRequestPolicy(threadId, repository);
   }
 
+  async trackFactoryPullRequest(threadId: string, url: string, fence: { prepareDispatch(): Promise<void>; assertCurrent(): void }): Promise<boolean> {
+    const result = await this.forgeToolBridge.handleAttachThreadPullRequestInspectionRequest(
+      { backend: "codex", threadId, url }, { forgeUrl: true, ...fence },
+    );
+    return result.ok;
+  }
+
+  prepareFactoryStandingForgePolicy(...args: Parameters<ForgeToolBridge["prepareFactoryStandingForgePolicy"]>): Promise<() => void> {
+    return this.forgeToolBridge.prepareFactoryStandingForgePolicy(...args);
+  }
+
   setForgeToolPolicyResolver(resolve: () => ForgeAgentToolPolicy): void {
     this.forgeToolBridge.setForgeToolPolicyResolver(resolve);
   }

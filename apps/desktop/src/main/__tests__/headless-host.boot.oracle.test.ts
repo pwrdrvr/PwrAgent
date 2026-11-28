@@ -66,6 +66,7 @@ it("boots and shuts down the real Node owners while preserving desktop-encrypted
     app.startHeadlessHost().then(async services => {
       process.once("message", () => { process.disconnect(); process.emit("SIGTERM", "SIGTERM"); });
       const registry = services.registry;
+      const standing = await app.handleOutpostCommand(services, "factory-standing", { action: "status", projectKey: "directory:/synthetic" });
       const advertisedNames = [];
       for (const tokenMiser of [true, false]) for (const discovery of [true, false]) {
         advertisedNames.push(...names(await registry.buildCodexParentDynamicTools(tokenMiser, discovery)));
@@ -76,7 +77,7 @@ it("boots and shuts down the real Node owners while preserving desktop-encrypted
         responses.push(await registry.handleServerRequest("codex", { method: "item/tool/call", params: { threadId: "fixture-thread", turnId: "fixture-turn", requestId: "r" + index, callId: "c" + index, arguments: {}, ...call } }));
       }
       const pdfServer = await registry.registerPdfMcpClient({});
-      process.send({ ready: true, advertised, responses, pdfServerOffered: pdfServer !== undefined, pdfServerWired: Boolean(registry.pdfToolMcpServer), errors: await services.settings.readFederationKeyAccessErrors(), leaseHeld: services.leaseManager.snapshot("federation").leaseHeld, messagingHeld: services.leaseManager.snapshot("messaging").leaseHeld });
+      process.send({ ready: true, standing, advertised, responses, pdfServerOffered: pdfServer !== undefined, pdfServerWired: Boolean(registry.pdfToolMcpServer), errors: await services.settings.readFederationKeyAccessErrors(), leaseHeld: services.leaseManager.snapshot("federation").leaseHeld, messagingHeld: services.leaseManager.snapshot("messaging").leaseHeld });
     }).catch(error => { require("node:fs").writeSync(2, error.stack + "\\n"); process.exitCode = 1; });`);
   const child = fork(driver, [], { env, execArgv: ["--require", guard], stdio: ["ignore", "pipe", "pipe", "ipc"] });
   let output = "";
@@ -102,7 +103,7 @@ it("boots and shuts down the real Node owners while preserving desktop-encrypted
     exited.then(([code]) => { throw new Error(`Node owner exited before ready (${code}): ${output}`); }),
   ]);
   signal.throwIfAborted();
-  expect(ready).toMatchObject({ ready: true, leaseHeld: true, messagingHeld: true, errors: [
+  expect(ready).toMatchObject({ ready: true, standing: { status: "shadow" }, leaseHeld: true, messagingHeld: true, errors: [
     { name: "federationInstancePrivateKey", reason: expect.stringContaining("desktop OS keychain") },
     { name: "federationNoiseStaticPrivateKey", reason: expect.stringContaining("desktop OS keychain") },
   ] });

@@ -64,6 +64,7 @@ same parameter object as the desktop owner contracts:
 | `factory-publication` | `action`, `approvalId`, and the publication fields below |
 | `factory-landing` | `action`, `approvalId`, and the check or confirmation fields below |
 | `factory-board` | `projectKey` from `register-directory`, `repository` matching the registered GitHub origin, optional `limit`, `candidate` and `selection` |
+| `factory-standing` | Project scope preview and arm, shadow, advance, job status, resume and stop |
 | `show` | `backend`, `threadId` |
 | `submit` | `SubmitDurableTurnRequest`: immutable client request ID, creation time, payload hash and request |
 | `receipt` | Durable client request `id`, `backend`, `threadId` |
@@ -468,7 +469,9 @@ is unarmed. Repairs, pushes, and publication stay with the publisher.
 Use the same request with `action: "status"` after a disconnect or restart.
 The response includes the approval and implementation turn, the reviewed range,
 and the reviewer and turn IDs when known. A completed reviewer result includes
-a link to its artifact. Repeating `start` for the same range returns the existing attempt.
+a link to its artifact. Repeating `start` for the same range returns the existing
+attempt. If the owner recorded a refusal before dispatch, repeating `start`
+rechecks the range and can start the review once the cause is resolved.
 An ambiguous start stays fenced, including if the branch moves to a different
 head. If the owner recovers the exact durable review artifact, it records that
 verdict without starting another review.
@@ -700,3 +703,139 @@ by a GitHub removal can be reset using `action: "reset"` and the attempt ID as
 Use `pause` or `cancel` to invalidate a preview before dispatch. `resume`
 releases a pause. To reset a cancellation, confirm its returned reset ID.
 Once a request may have reached GitHub, inspect or remove the entry there.
+
+### Use standing authority for a bounded Factory pilot
+
+Standing authority starts off. The local Outpost operator can preview and arm
+one nonrenewing grant per registered project. It can reserve one to three
+jobs, expires within 24 hours, and stays stopped after `pause` or `revoke`.
+The grant is bound to that project, its active owner, the GitHub repository
+name and node ID, and one protected queue target. This command is available on
+the operator's local Outpost socket. A restricted Factory builder profile,
+agent tools, and federation have no standing-authority endpoint.
+
+Preview and arm each verify the repository node ID, write permission, target
+tip and protected queue against GitHub before the grant can be stored.
+
+Pass this request to `pwragent factory-standing --params-file /request.json`
+with a future expiry in epoch milliseconds. Replace the example model with
+the exact model ID the owner sends to the selected provider and expects in its reply.
+
+```json
+{
+  "action": "preview",
+  "scope": {
+    "projectKey": "directory:/projects/example",
+    "repository": "your-org/example",
+    "repositoryId": "R_example",
+    "target": "main",
+    "changeClass": "documentation",
+    "paths": ["docs/guide.md"],
+    "effects": {
+      "publication": "open_or_reuse",
+      "trackPullRequest": true,
+      "enqueueProtected": true
+    },
+    "evidencePolicy": "independent_review_and_operator_attested_scaling_v2",
+    "assessment": {
+      "provider": "jev",
+      "model": "your-jev-model",
+      "preset": "factory_pr_review_v1"
+    },
+    "requiredChecks": ["integration / test"],
+    "notReadyLabel": "hold-for-operator",
+    "jobCap": 1,
+    "expiresAt": 1795846800000
+  }
+}
+```
+
+The preview shows the exact scope, scoring thresholds and effects. Owner Git
+must resolve the tracking ref to the named source branch of the selected
+repository. A custom fetch mapping to another branch fails even when both
+branches have the same commit. To arm it,
+send the same scope with `action` set to `arm` and `confirm` set to the preview
+digest. Set `publication` to `reuse` to limit the grant to adopting a matching
+existing PR. `open_or_reuse` can also open one ready PR with a fixed title and
+empty body. Opening a PR can start CI. GitHub accepts branch names at creation
+and can observe a ref move after the final preflight. A creation that comes
+back on different revisions is fenced for manual reconciliation. Enqueuing
+can start merge-group workflows, and repository workflow configuration
+determines how many runs occur. GitHub's protected queue decides whether the
+PR lands.
+
+Supply the approved branch to `shadow` or `advance`. The owner takes the
+work item from the existing completed local approval.
+
+```json
+{
+  "action": "shadow",
+  "candidate": {
+    "approvalId": "24617983-8584-4b8c-bca0-d3ee242e70ea",
+    "projectKey": "directory:/projects/example",
+    "repository": "your-org/example",
+    "branch": "factory/documentation",
+    "baseRef": "refs/remotes/origin/main",
+    "headOid": "<full Git commit ID>",
+    "baseOid": "<full Git commit ID>"
+  }
+}
+```
+
+An armed shadow runs read-only preflights and returns the decision and reason
+without invoking a model. The pilot accepts a current same-repository GitHub
+work item and modifications to at most four named existing regular Markdown
+documents. It reads both versions from owner Git and requires a clear
+independent managed review and a current passing version-2 scaling receipt
+for the exact head and base. The operator accepts the scaling attestation
+when arming the scope. Auth, secrets, payment, infrastructure, migration,
+irreversible operational changes, UI work, forks, and external contributors'
+PRs go to manual review. GitHub must identify an existing PR's author as an
+owner or member. GitHub must confirm repository write access and a protected
+queue. The project's pause, target restrictions, hands-off rules, hold
+labels, and Continue After holds still apply. Standing requires **Allow** for
+the applicable PR creation and approval/merge rules. Ask, Auto, and Off go
+to the operator under this background pilot's policy.
+
+An eligible `advance` reserves a job slot at model dispatch through the
+existing Decisions service, after matching the wire provider and model and
+rechecking the Git target and grant. It sends the approved documents'
+before and after text and owner revision evidence to the explicitly selected
+provider. The pilot covers text decisions through configured and enabled Jev
+or OpenAI. OpenAI standing assessments use the Decisions wire model `gpt-6-luna`. Jev
+uses the exact configured model ID. The model named in a successful reply
+must also match the grant. A complete result
+requires limited impact, low regression risk, an evidence score of at least
+2.5 on a 0–3 scale, and confidence of at least 0.8 for all three answers.
+Local System One models, provider fallbacks, advisory packets supplied by a
+caller, and incomplete replies cannot grant standing authority. The owner
+records the input and evidence digest with the decision. Errors and
+uncertain model requests use the reserved slot. Standing transport sends
+one request with retries disabled. A wire model mismatch spends no slot and
+sends no evidence. Assessments recorded before wire verification require
+manual review. A spent cap prevents new jobs,
+while a charged job can continue within its unexpired active grant.
+
+After publication, the owner attaches the PR to its implementation thread.
+If the attachment is interrupted, advance the same candidate again. The owner
+rechecks standing publication policy and confirms the attachment without
+repeating a recorded assessment or PR creation.
+When existing background PR polling sees the matching head pass, `job` can
+report `wake: "head_passing"` as a hint. The observer uses an indexed lookup
+and records no Factory writes or forge effects. The owner can also recover
+the hint on restart from its existing PR status cache. Head success alone
+cannot clear exact integration.
+
+The local operator or completion workflow submits
+`{"action":"resume","approvalId":"<approval UUID>"}` to check exact
+integration and proceed within the grant without another confirmation.
+The owner rechecks live GitHub evidence and policy. An early resume that
+finds integration pending allows one more explicit resume. A failed or
+uncertain queue request goes to manual reconciliation. Repeated deliveries
+and restarts cannot spend the job again or replay a queue intent.
+
+Use `job` with the approval ID to read a decision and `status`, `pause`, or
+`revoke` with the project key to inspect or stop the grant. Stop fences future
+effects. An already dispatched GitHub request can still complete. The manual
+publication and landing commands continue to handle out-of-scope items,
+changed revisions, and uncertain provider results.

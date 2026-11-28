@@ -118,12 +118,12 @@ const QUEUE_NEXT_STEP = "Nothing has merged yet. watch_thread_pull_request with 
 export function createGithubPullRequest(
   request: ForgeCiClient["requestGithub"], repository: ForgeRepository,
   params: { title: string; head: string; base: string; body?: string; draft?: boolean },
-  options?: { signal?: AbortSignal; beforeDispatch?: () => void },
+  options?: { signal?: AbortSignal; prepareDispatch?: () => Promise<void>; beforeDispatch?: () => void },
 ) {
   const { title, head, base, body = "", draft = false } = params;
   return request(repository, {
     method: "POST", path: `repos/${encodeURIComponent(repository.owner)}/${encodeURIComponent(repository.repo)}/pulls`,
-    body: { title, head, base, body, draft }, beforeDispatch: options?.beforeDispatch,
+    body: { title, head, base, body, draft }, prepareDispatch: options?.prepareDispatch, beforeDispatch: options?.beforeDispatch,
   }, options?.signal);
 }
 

@@ -9,6 +9,8 @@ const MCP_ARTIFACT = "model-request-mcp-results";
 const MCP_RESULT = "model-request-mcp-result.json";
 const MARKER = "<!-- pwragent-model-request -->";
 const MAX_ARTIFACT_BYTES = 16 * 1024;
+const DEFAULT_TITLE_SPLIT_VERSION = 3;
+const MCP_TITLE_SPLIT_VERSION = 5;
 const GIT_SHA = /^[a-f0-9]{40}$/;
 const ANTIGRAVITY = "acp:antigravity";
 const PROVIDERS = { codex: "Codex", claude: "Claude", [ANTIGRAVITY]: "Antigravity" };
@@ -18,6 +20,13 @@ const SUMMARY_METRICS = {
   nextBytes: "Follow-up total body bytes",
   nextCalls: "Follow-up model calls",
 };
+const CONVERSATION_SUMMARY_METRICS = {
+  firstBytes: "First turn conversation bytes",
+  firstCalls: "First turn conversation calls",
+  nextBytes: "Follow-up conversation bytes",
+  nextCalls: "Follow-up conversation calls",
+};
+const TURN_TOTAL_KEYS = Object.keys(SUMMARY_METRICS);
 const DETAIL_METRICS = {
   firstPrimaryBytes: "First turn primary body",
   firstInputBytes: "First turn input and history",
@@ -65,17 +74,26 @@ function validMetrics(value, keys = METRIC_KEYS) {
     && keys.every((key) => Number.isSafeInteger(value[key]) && value[key] > 0);
 }
 
+function validTitleTraffic(value) {
+  return hasKeys(value, ["bytes", "calls"])
+    && Number.isSafeInteger(value.bytes) && Number.isSafeInteger(value.calls) && value.calls >= 0
+    && (value.calls === 0 ? value.bytes === 0 : value.bytes >= value.calls);
+}
+
 function validateResult(result) {
-  if (!hasKeys(result, ["version", "baseSha", "results"]) || result.version !== 2
+  if (!hasKeys(result, ["version", "baseSha", "results"]) || ![2, DEFAULT_TITLE_SPLIT_VERSION].includes(result.version)
     || !validBaseSha(result.baseSha)
     || !Array.isArray(result.results) || result.results.length !== Object.keys(PROVIDERS).length) {
     return undefined;
   }
+  const split = result.version === DEFAULT_TITLE_SPLIT_VERSION;
+  const rowKeys = ["provider", "observed", "ceilings", ...(split ? ["title"] : [])];
   const seen = new Set();
   for (const row of result.results) {
-    if (!hasKeys(row, ["provider", "observed", "ceilings"]) || typeof row.provider !== "string"
+    if (!hasKeys(row, rowKeys) || typeof row.provider !== "string"
       || !Object.hasOwn(PROVIDERS, row.provider) || seen.has(row.provider) || !validMetrics(row.observed)
       || !validMetrics(row.ceilings)
+      || (split && (!hasKeys(row.title, ["first", "next"]) || ![row.title.first, row.title.next].every(validTitleTraffic)))
       || row.observed.firstPrimaryBytes > row.observed.firstBytes
       || row.observed.nextPrimaryBytes > row.observed.nextBytes) {
       return undefined;
@@ -92,20 +110,24 @@ function validRows(rows, providers, validate, complete = true) {
     && rows.every((row) => typeof row?.provider === "string" && Object.hasOwn(providers, row.provider) && validate(row));
 }
 
-function validCatalogRow(row) {
+function validCatalogRow(row, split) {
+  const turnKeys = split ? [...TURN_KEYS, "title"] : TURN_KEYS;
   return hasKeys(row, ["provider", "first", "next", "ceilings", "fullSchemasAdvertised"])
     && typeof row.provider === "string"
-    && [row.first, row.next].every((turn) => validMetrics(turn, TURN_KEYS)
+    && [row.first, row.next].every((turn) => hasKeys(turn, turnKeys)
+      && TURN_KEYS.every((key) => Number.isSafeInteger(turn[key]) && turn[key] > 0)
+      && (!split || validTitleTraffic(turn.title))
       && turn.toolBytes <= turn.primaryBytes && turn.primaryBytes <= turn.bytes)
     && validMetrics(row.ceilings, Object.keys(LARGE_METRICS))
     && Array.isArray(row.fullSchemasAdvertised) && row.fullSchemasAdvertised.length === 2
     && row.fullSchemasAdvertised.every((value) => typeof value === "boolean");
 }
 
-function validToolUseRow(row) {
+function validToolUseRow(row, split) {
   const keys = Object.keys(TOOL_USE_METRICS);
-  return hasKeys(row, ["provider", "observed", "ceilings"]) && typeof row.provider === "string"
+  return hasKeys(row, ["provider", "observed", "ceilings", ...(split ? ["title"] : [])]) && typeof row.provider === "string"
     && validMetrics(row.observed, keys) && validMetrics(row.ceilings, keys)
+    && (!split || validTitleTraffic(row.title))
     && row.observed.primaryBytes <= row.observed.bytes
     && row.observed.toolBytes <= row.observed.primaryBytes
     && row.observed.continuationBytes < row.observed.bytes
@@ -117,6 +139,7 @@ function validateMcpResult(result) {
   switch (result?.version) {
     case 1:
       break;
+    case MCP_TITLE_SPLIT_VERSION:
     case 4:
       if (!validBaseSha(result.baseSha)) return undefined;
       keys.push("baseSha");
@@ -131,11 +154,12 @@ function validateMcpResult(result) {
     default:
       return undefined;
   }
-  if (!hasKeys(result, keys) || !validRows(result.results, PROVIDERS, validCatalogRow, result.version < 4)) return undefined;
+  const split = result.version === MCP_TITLE_SPLIT_VERSION;
+  if (!hasKeys(result, keys) || !validRows(result.results, PROVIDERS, (row) => validCatalogRow(row, split), result.version < 4)) return undefined;
   if (result.version === 1) return result;
-  if (result.thirdParty !== null && (!validCatalogRow(result.thirdParty) || result.thirdParty.provider !== KIMI)) return undefined;
-  if (!validRows(result.toolUse, TOOL_USE_PROVIDERS, validToolUseRow, false)) return undefined;
-  if (result.version === 4 && !result.results.length && !result.thirdParty && !result.toolUse.length) return undefined;
+  if (result.thirdParty !== null && (!validCatalogRow(result.thirdParty, split) || result.thirdParty.provider !== KIMI)) return undefined;
+  if (!validRows(result.toolUse, TOOL_USE_PROVIDERS, (row) => validToolUseRow(row, split), false)) return undefined;
+  if (result.version >= 4 && !result.results.length && !result.thirdParty && !result.toolUse.length) return undefined;
   return result;
 }
 
@@ -184,14 +208,14 @@ function impact(current, baseline, metric) {
   return `${sign}${format(Math.abs(change), metric)} (${sign}${(Math.abs(change) / baseline * 100).toFixed(1)}%)`;
 }
 
-function renderTable(rows, baselineRows, metrics, { exactBytes = false, flagIncreases = false } = {}) {
+function renderTable(rows, baselineRows, metrics, { exactBytes = false, flagIncreases = false, incomparable = [] } = {}) {
   const historical = new Map(baselineRows.map(({ provider, observed }) => [provider, observed]));
   return [
     "| Provider | Metric | Main baseline | This PR | Impact | PR ceiling | Status |",
     "| --- | --- | ---: | ---: | ---: | ---: | :---: |",
     ...rows.flatMap(({ provider, name, observed, ceilings }) => Object.entries(metrics).map(([key, label]) => {
       const value = observed[key];
-      const base = historical.get(provider)?.[key];
+      const base = incomparable.includes(key) ? undefined : historical.get(provider)?.[key];
       const limit = ceilings[key];
       const display = (amount) => exactBytes && key.toLowerCase().endsWith("bytes")
         ? `${amount.toLocaleString("en-US")} B` : format(amount, key);
@@ -207,6 +231,10 @@ function catalogTableRow(row) {
   return { ...row, observed, name: TOOL_USE_PROVIDERS[row.provider] };
 }
 
+function differentTitleAccounting(current, baseline, version) {
+  return baseline && (current.version >= version) !== (baseline.version >= version);
+}
+
 function addMcpReport(lines, current, baseline) {
   const options = { exactBytes: true, flagIncreases: true };
   lines.push("### 240 configured MCP tools", "");
@@ -215,6 +243,10 @@ function addMcpReport(lines, current, baseline) {
     return;
   }
   if (!baseline) lines.push("> The selected main run has no usable 240-tool measurement. Deltas are unavailable.", "");
+  const split = current.version >= MCP_TITLE_SPLIT_VERSION;
+  const accountingChanged = differentTitleAccounting(current, baseline, MCP_TITLE_SPLIT_VERSION);
+  const catalogMetrics = split ? { ...LARGE_METRICS, ...CONVERSATION_SUMMARY_METRICS } : LARGE_METRICS;
+  const catalogOptions = { ...options, incomparable: accountingChanged ? TURN_TOTAL_KEYS : [] };
   const results = current.results.map(catalogTableRow);
   const availableCatalogs = new Set(results.map(({ provider }) => provider));
   const historicalCatalogs = new Set(baseline?.results.map(({ provider }) => provider));
@@ -230,7 +262,7 @@ function addMcpReport(lines, current, baseline) {
   const violations = catalogs.filter(({ observed, ceilings }) => Object.keys(LARGE_METRICS)
     .some((key) => observed[key] > ceilings[key]));
   if (violations.length) lines.push(`❌ Budget exceeded by ${violations.map(({ name }) => name).join(", ")}.`, "");
-  if (results.length) lines.push(...renderTable(results, baseline?.results.map(catalogTableRow) ?? [], LARGE_METRICS, options), "");
+  if (results.length) lines.push(...renderTable(results, baseline?.results.map(catalogTableRow) ?? [], catalogMetrics, catalogOptions), "");
   if (current.antigravityNative) {
     lines.push("> Antigravity uses native stdio and is expected to advertise a subset of fixture schemas up front.", "");
   }
@@ -249,7 +281,7 @@ function addMcpReport(lines, current, baseline) {
   if (current.thirdParty) {
     if (!baseline?.thirdParty) lines.push("> The selected main run has no Kimi K3 measurement. Deltas are unavailable.", "");
     lines.push(...renderTable([catalogTableRow(current.thirdParty)],
-      baseline?.thirdParty ? [catalogTableRow(baseline.thirdParty)] : [], LARGE_METRICS, options), "");
+      baseline?.thirdParty ? [catalogTableRow(baseline.thirdParty)] : [], catalogMetrics, catalogOptions), "");
   } else {
     lines.push("> This CI attempt has no Kimi K3 measurement.", "");
   }
@@ -267,7 +299,7 @@ function addMcpReport(lines, current, baseline) {
       lines.push("> Antigravity used a different MCP route from the selected main run. Scripted tool-use deltas are unavailable for that case.", "");
     }
     if (missingBaseline.length) lines.push(`> The selected main run has no tool-use measurement for ${missingBaseline.map(([, name]) => name).join(", ")}. Deltas are unavailable for those cases.`, "");
-    if ((current.version === 4) !== (baseline?.version === 4)) {
+    if ((current.version >= 4) !== (baseline?.version >= 4)) {
       const affected = [KIMI, ...(!current.antigravityNative ? [ANTIGRAVITY] : [])]
         .filter((provider) => available.has(provider) && historical.has(provider));
       for (const provider of affected) {
@@ -278,9 +310,11 @@ function addMcpReport(lines, current, baseline) {
         lines.push(`> Peak tool definition deltas for ${affected.map((provider) => TOOL_USE_PROVIDERS[provider]).join(", ")} require matching discovery accounting.`, "");
       }
     }
+    const toolUseMetrics = split ? { ...TOOL_USE_METRICS, bytes: "Total conversation bytes", calls: "Total conversation calls" }
+      : TOOL_USE_METRICS;
     lines.push(...renderTable(Object.entries(TOOL_USE_PROVIDERS).flatMap(([provider, name]) =>
       available.has(provider) ? [{ ...available.get(provider), name }] : []),
-    [...historical.values()], TOOL_USE_METRICS, options), "",
+    [...historical.values()], toolUseMetrics, { ...options, incomparable: accountingChanged ? ["bytes", "calls"] : [] }), "",
     "Continuations count requests carrying tool results. Peak tool definition bytes include schema-bearing discovery results in the conversation requests.", "");
   } else {
     lines.push("> This CI attempt has no scripted tool-use measurements.", "");
@@ -291,6 +325,8 @@ function addDefaultReport(lines, current, baseline, exactBase) {
   const measurements = new Map(current.results.map((row) => [row.provider, row]));
   const baselineMeasurements = new Map(baseline?.results.map((row) => [row.provider, row]));
   const providers = Object.entries(PROVIDERS);
+  const summary = current.version >= DEFAULT_TITLE_SPLIT_VERSION ? CONVERSATION_SUMMARY_METRICS : SUMMARY_METRICS;
+  const incomparable = differentTitleAccounting(current, baseline, DEFAULT_TITLE_SPLIT_VERSION) ? TURN_TOTAL_KEYS : [];
   const withinBudget = current.results.every(({ observed, ceilings }) =>
     METRIC_KEYS.every((key) => observed[key] <= ceilings[key]));
   lines.push(withinBudget
@@ -301,21 +337,54 @@ function addDefaultReport(lines, current, baseline, exactBase) {
   } else if (!exactBase) {
     lines.push("> Deltas use the latest available successful `main` measurement. The exact base has no usable measurement.", "");
   }
-
   const rows = providers.map(([provider, name]) => ({ ...measurements.get(provider), name }));
   const historical = baseline?.results ?? [];
-  lines.push(...renderTable(rows, historical, SUMMARY_METRICS), "", "<details>",
+  lines.push(...renderTable(rows, historical, summary, { incomparable }), "", "<details>",
     "<summary>Primary request, input and history, instructions, and tools</summary>", "",
     ...renderTable(rows, historical, DETAIL_METRICS), "", "</details>", "");
   if (baseline) {
     const changes = providers.flatMap(([provider, name]) => {
       const previous = baselineMeasurements.get(provider).ceilings;
       const next = measurements.get(provider).ceilings;
-      return METRIC_KEYS.filter((key) => previous[key] !== next[key]).map((key) =>
-        `- ${name} · ${METRICS[key]} from ${format(previous[key], key)} to ${format(next[key], key)}`);
+      return METRIC_KEYS.filter((key) => !incomparable.includes(key) && previous[key] !== next[key]).map((key) =>
+        `- ${name} · ${summary[key] ?? DETAIL_METRICS[key]} from ${format(previous[key], key)} to ${format(next[key], key)}`);
     });
     if (changes.length) lines.push("**Ceiling changes**", "", ...changes, "");
   }
+}
+
+function titleTrafficRows(defaultResult, mcpResult) {
+  const turns = (scenario, provider, first, next) => [
+    { scenario: `${scenario} first turn`, provider, traffic: first },
+    { scenario: `${scenario} follow-up`, provider, traffic: next },
+  ];
+  const defaults = defaultResult?.version >= DEFAULT_TITLE_SPLIT_VERSION ? defaultResult.results : [];
+  const catalogs = mcpResult?.version >= MCP_TITLE_SPLIT_VERSION
+    ? [...mcpResult.results, ...(mcpResult.thirdParty ? [mcpResult.thirdParty] : [])] : [];
+  const toolUse = mcpResult?.version >= MCP_TITLE_SPLIT_VERSION ? mcpResult.toolUse : [];
+  return [
+    ...defaults.flatMap(({ provider, title }) => turns("Default", provider, title.first, title.next)),
+    ...catalogs.flatMap(({ provider, first, next }) => turns("240 tools", provider, first.title, next.title)),
+    ...toolUse.map(({ provider, title }) => ({ scenario: "Scripted MCP tool use", provider, traffic: title })),
+  ];
+}
+
+function addTitleReport(lines, current, currentMcp, baseline, baselineMcp) {
+  const rows = titleTrafficRows(current, currentMcp);
+  if (!rows.length) return;
+  const key = ({ scenario, provider }) => `${scenario} / ${provider}`;
+  const historical = new Map(titleTrafficRows(baseline, baselineMcp).map((row) => [key(row), row.traffic]));
+  if (currentMcp?.antigravityNative !== baselineMcp?.antigravityNative) {
+    historical.delete(key({ scenario: "Scripted MCP tool use", provider: ANTIGRAVITY }));
+  }
+  lines.push("<details>", "<summary>Thread title requests</summary>", "",
+    "Title requests include PwrAgent helpers and native harness title generation.", "",
+    "| Scenario | Provider | Main bytes | PR bytes | Main calls | PR calls |",
+    "| --- | --- | ---: | ---: | ---: | ---: |",
+    ...rows.map((row) => {
+      const previous = historical.get(key(row));
+      return `| ${row.scenario} | ${TOOL_USE_PROVIDERS[row.provider]} | ${previous ? format(previous.bytes, "bytes") : "—"} | ${format(row.traffic.bytes, "bytes")} | ${previous?.calls ?? "—"} | ${row.traffic.calls} |`;
+    }), "", "</details>", "");
 }
 
 function renderComment({
@@ -330,6 +399,14 @@ function renderComment({
     return lines.join("\n");
   }
 
+  const missingSplitComparisons = [
+    ["default", current, baseline, DEFAULT_TITLE_SPLIT_VERSION],
+    ["MCP", currentMcp, baselineMcp, MCP_TITLE_SPLIT_VERSION],
+  ].filter(([, artifact, base, version]) => artifact && differentTitleAccounting(artifact, base, version))
+    .map(([name]) => name);
+  if (missingSplitComparisons.length) {
+    lines.push(`> Total-byte, call, and title comparisons are unavailable for ${missingSplitComparisons.join(" and ")} measurements. Historical totals combine both.`, "");
+  }
   if (current) {
     addDefaultReport(lines, current, baseline, exactBase);
   } else {
@@ -339,7 +416,11 @@ function renderComment({
     lines.push("> MCP deltas use a recent successful `main` measurement. The tested base has no usable MCP measurement or is unavailable.", "");
   }
   addMcpReport(lines, currentMcp, baselineMcp);
-  lines.push("Real agent processes sent these HTTP request bodies to local fake model endpoints. Totals include PwrAgent and native title generation. First turn and follow-up breakdowns measure JSON fields in the primary conversation request. Bold deltas mark increases in the MCP tables.", "");
+  addTitleReport(lines, current, currentMcp, baseline, baselineMcp);
+  const legacy = (current && current.version < DEFAULT_TITLE_SPLIT_VERSION) || (currentMcp && currentMcp.version < MCP_TITLE_SPLIT_VERSION);
+  lines.push("Real agent processes sent these HTTP request bodies to local fake model endpoints. "
+    + (legacy ? "Legacy totals include PwrAgent and native title generation. " : "")
+    + "Conversation totals include continuations. First turn and follow-up breakdowns measure JSON fields in the primary conversation request. Bold deltas mark increases in the MCP tables.", "");
   if (currentMcp) lines.push(`The \`${MCP_ARTIFACT}-attempt-${source.attempt}\` artifact is in the [CI run](${runUrl(source.id)}).`, "");
   const baselineLink = ({ id, sha }) => `[\`${sha.slice(0, 7)}\`](${runUrl(id)})`;
   const baselines = baselineRun && baselineMcpRun && baselineRun.id !== baselineMcpRun.id
