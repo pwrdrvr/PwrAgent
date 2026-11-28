@@ -1,0 +1,72 @@
+name: Windows Factory fixture benchmark
+
+on:
+  push:
+    branches: [experiment/ci-windows-factory-fixture]
+
+permissions:
+  contents: read
+
+jobs:
+  factory-fixture:
+    runs-on: windows-latest
+    timeout-minutes: 32
+    env:
+      PWRAGENT_UNBORN_WORKSPACE_TRACE: "1"
+      PWRAGENT_DEV_SQLITE_WRITE_METRICS: "1"
+    steps:
+      - name: Checkout candidate
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Install dependencies
+        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        with:
+          node-version: "^24.22.1"
+          cache-electron: "true"
+
+      - name: Run original Factory publication suite
+        id: baseline
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        shell: bash
+        run: |
+          fixture=apps/desktop/src/main/__tests__/factory-publication.test.ts
+          cp "$fixture" "$RUNNER_TEMP/factory-candidate.ts"
+          trap 'cp "$RUNNER_TEMP/factory-candidate.ts" "$fixture"' EXIT
+          git show "e6bf637f697288218166030cfb1cf69e5263be34:$fixture" > "$fixture"
+          GIT_TRACE2_EVENT="$RUNNER_TEMP/factory-baseline.trace" pnpm test "$fixture"
+
+      - name: Run Factory publication with reusable Git seeds
+        id: candidate
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        if: ${{ !cancelled() && steps.baseline.outcome != 'skipped' }}
+        shell: bash
+        run: |
+          fixture=apps/desktop/src/main/__tests__/factory-publication.test.ts
+          cmp "$RUNNER_TEMP/factory-candidate.ts" "$fixture"
+          GIT_TRACE2_EVENT="$RUNNER_TEMP/factory-candidate.trace" pnpm test "$fixture"
+
+      - name: Report Git process starts
+        if: ${{ !cancelled() && steps.baseline.outcome != 'skipped' }}
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          import { existsSync, readFileSync } from "node:fs";
+          import path from "node:path";
+          for (const variant of ["baseline", "candidate"]) {
+            const file = path.join(process.env.RUNNER_TEMP, `factory-${variant}.trace`);
+            if (!existsSync(file)) throw new Error(`Missing Git trace for ${variant}`);
+            const events = readFileSync(file, "utf8").trim().split("\n").map(line => JSON.parse(line));
+            const starts = events.filter(({ event }) => event === "start");
+            const commands = events.filter(({ event }) => event === "cmd_name");
+            const counts = {};
+            for (const { name } of commands) counts[name] = (counts[name] ?? 0) + 1;
+            console.log(JSON.stringify({ variant, starts: starts.length, commands: counts }));
+          }
+          JS

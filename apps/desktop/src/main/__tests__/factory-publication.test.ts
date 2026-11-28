@@ -1,11 +1,11 @@
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
-import { afterEach, expect, it, onTestFinished, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, expect, it, onTestFinished, vi } from "vitest";
 import { factoryAdmissionSubject, type FactoryAdmissionRow } from "@pwragent/owner-core/factory-admission";
 import type { FactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import { SqliteFactoryAdmissionStore } from "@pwragent/sqlite-storage/factory-admission-store";
@@ -73,8 +73,48 @@ const policy = {
   acceptOperatorAttestedScaling: true,
 };
 
+const localGit = async (cwd: string, args: string[]) => (await runGitCommand(cwd, args)).stdout.trim();
+const commit = (cwd: string, title: string) => localGit(cwd, [
+  "-c", "user.name=Factory", "-c", "user.email=factory@example.invalid", "-c", "commit.gpgsign=false",
+  "commit", "--allow-empty", "-m", title,
+]);
+
+async function buildSeed(project: string, standing: boolean) {
+  await mkdir(project);
+  await localGit(project, ["init", "--template=", "-b", "main"]);
+  if (standing) {
+    await mkdir(path.join(project, "docs"));
+    await writeFile(path.join(project, "docs/guide.md"), "A small readme.\n");
+    await localGit(project, ["add", "docs/guide.md"]);
+  }
+  await commit(project, "base");
+  const baseOid = await localGit(project, ["rev-parse", "HEAD"]);
+  await localGit(project, ["switch", "-c", branch]);
+  const modifiedPath = standing ? "docs/guide.md" : "candidate";
+  await writeFile(path.join(project, modifiedPath), "fixture\n");
+  await localGit(project, ["add", modifiedPath]);
+  await commit(project, "candidate");
+  const headOid = await localGit(project, ["rev-parse", "HEAD"]);
+  await localGit(project, ["switch", "main"]);
+  await localGit(project, ["remote", "add", "origin", `https://github.com/${repository}.git`]);
+  await localGit(project, ["update-ref", baseRef, baseOid]);
+  return { project, baseOid, headOid };
+}
+
+let seedRoot: string;
+let standardSeed: Awaited<ReturnType<typeof buildSeed>>;
+let standingSeed: Awaited<ReturnType<typeof buildSeed>>;
+beforeAll(async () => {
+  seedRoot = await mkdtemp(path.join(process.platform === "win32" ? tmpdir() : "/tmp", "fp-seed-"));
+  standardSeed = await buildSeed(path.join(seedRoot, "standard"), false);
+  standingSeed = await buildSeed(path.join(seedRoot, "standing"), true);
+});
+
+afterAll(async () => {
+  if (seedRoot) await rm(seedRoot, { recursive: true, force: true });
+});
+
 async function fixture(workItem?: FactoryWorkItem, standing = false, selectedBaseRef = baseRef) {
-  const baseRef = selectedBaseRef;
   const root = await mkdtemp(path.join(process.platform === "win32" ? tmpdir() : "/tmp", "fp-"));
   let db: StateDb | undefined;
   let server: net.Server | undefined;
@@ -89,30 +129,18 @@ async function fixture(workItem?: FactoryWorkItem, standing = false, selectedBas
   const project = path.join(root, "project");
   const worktree = path.join(root, "worktree");
   const dbPath = path.join(root, "factory.db");
-  await mkdir(project);
-  const localGit = async (cwd: string, args: string[]) => (await runGitCommand(cwd, args)).stdout.trim();
-  const commit = (cwd: string, title: string) => localGit(cwd, [
-    "-c", "user.name=Factory", "-c", "user.email=factory@example.invalid", "-c", "commit.gpgsign=false",
-    "commit", "--allow-empty", "-m", title,
-  ]);
-  await localGit(project, ["init", "--template=", "-b", "main"]);
-  if (standing) {
-    await mkdir(path.join(project, "docs"));
-    await writeFile(path.join(project, "docs/guide.md"), "A small readme.\n");
-    await localGit(project, ["add", "docs/guide.md"]);
+  const seed = standing ? standingSeed : standardSeed;
+  const { baseOid, headOid } = seed;
+  // Each test gets its own refs, objects and Git-created worktree metadata.
+  // Copy the seed before Git registers any path-dependent linked checkout.
+  await cp(seed.project, project, { recursive: true });
+  await localGit(project, ["worktree", "add", worktree, branch]);
+  if (selectedBaseRef !== baseRef) {
+    await localGit(project, ["update-ref", "-d", baseRef]);
+    await localGit(project, ["update-ref", selectedBaseRef, baseOid]);
   }
-  await commit(project, "base");
-  const baseOid = await localGit(project, ["rev-parse", "HEAD"]);
-  await localGit(project, ["worktree", "add", "-b", branch, worktree]);
-  const modifiedPath = standing ? "docs/guide.md" : "candidate";
-  await writeFile(path.join(worktree, modifiedPath), "fixture\n");
-  await localGit(worktree, ["add", modifiedPath]);
-  await commit(worktree, "candidate");
-  const headOid = await localGit(worktree, ["rev-parse", "HEAD"]);
-  await localGit(project, ["remote", "add", "origin", `https://github.com/${repository}.git`]);
-  await localGit(project, ["update-ref", baseRef, baseOid]);
   const projectKey = `directory:${project}`;
-  const selection = { branch, baseRef, headOid, baseOid };
+  const selection = { branch, baseRef: selectedBaseRef, headOid, baseOid };
   const approvalId = randomUUID();
   const subject = { approvalId, projectKey, repository, ...(workItem ? { workItem } : { issueId }) };
   const params = { ...subject, ...selection, policy, notReadyLabel: "hold-for-operator" };
@@ -417,7 +445,7 @@ async function fixture(workItem?: FactoryWorkItem, standing = false, selectedBas
     scaling: (exitCode?: number, previousReceiptId: string | null = null, expected = { headOid, baseOid }) => command<{
       status: string; receipt?: { receiptId: string; content: { source: string } };
     }>("factory-scaling", {
-      projectKey, repository, approvalId, candidate: { ...(workItem ? { workItem } : { issueId }), branch, baseRef },
+      projectKey, repository, approvalId, candidate: { ...(workItem ? { workItem } : { issueId }), branch, baseRef: selectedBaseRef },
       ...(exitCode === undefined ? { action: "status" } : {
         action: "record", expected: { headOid: expected.headOid, baseOid: expected.baseOid }, previousReceiptId,
         report: { exitCode, counterexamples: [], workloads: [{
