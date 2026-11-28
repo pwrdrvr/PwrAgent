@@ -31,6 +31,7 @@ const THREAD_TITLE_RESPONSE_SCHEMA = {
 
 export type ThreadTitleAdapterParams = {
   backend?: AppServerBackendKind;
+  model?: string;
   prompt: string;
   promptVersion: string;
   schema: Record<string, unknown>;

@@ -22,6 +22,8 @@ function fixture() {
   const providers = new Map<string, string>();
   const reported = new Map<string, string>();
   const raw = {
+    generateTitle: vi.fn(async (params: { model?: string }) => ({ status: "ok", model: params.model ?? "gpt-6-luna" })),
+    resolveHelperModelSelection: vi.fn(async (params: { model?: string }) => ({ model: params.model ?? "gpt-6-luna" })),
     generateStructuredObject: vi.fn(async (params: { model?: string }) => ({ status: params.model === "Bonsai.gguf" ? "ok" : "unavailable" })),
     startThread: vi.fn(async () => ({ threadId: "new-thread" })),
     forkThread: vi.fn(async () => ({ threadId: "forked-thread" })),
@@ -106,6 +108,31 @@ describe("provider-specific Codex runtimes", () => {
     expect(local.raw.generateStructuredObject).toHaveBeenCalledTimes(1);
     expect(primary.raw.generateStructuredObject).not.toHaveBeenCalled();
     await client.close();
+  });
+
+  it("uses the saved title provider for both title generation and its model preview", async () => {
+    const primary = fixture();
+    const local = fixture();
+    let savedModel: string | undefined;
+    const client = createProviderRuntimeClient(primary.client, {
+      resolveProviders: () => [bonsai],
+      create: () => local.client,
+      resolveTitleHelperModel: () => savedModel,
+    });
+    const title = { backend: "codex" as const, threadId: "parent-openai-thread", prompt: "",
+      schema: {}, schemaName: "thread_title", promptVersion: "v3", timeoutMs: 1000 };
+    try {
+      await expect(client.generateTitle(title)).resolves.toMatchObject({ model: "gpt-6-luna" });
+      const { threadId } = await client.startThread({ model: "@bonsai/Bonsai.gguf" });
+      await client.generateTitle({ ...title, threadId });
+      expect(local.raw.generateTitle).toHaveBeenCalledWith({ ...title, threadId });
+      savedModel = "@bonsai/Bonsai.gguf";
+      await expect(client.generateTitle(title)).resolves.toMatchObject({ model: savedModel });
+      await expect(client.resolveHelperModelSelection({ helper: "thread_titles" })).resolves.toMatchObject({ model: savedModel });
+      expect(local.raw.generateTitle).toHaveBeenCalledWith({ ...title, model: "Bonsai.gguf" });
+      expect(local.raw.resolveHelperModelSelection).toHaveBeenCalledWith({ helper: "thread_titles", model: "Bonsai.gguf" });
+      expect(primary.raw.generateTitle).toHaveBeenCalledExactlyOnceWith(title);
+    } finally { await client.close(); }
   });
 
   it("routes verified portable models to their owner independently of native search and rejects unverified models", async () => {
