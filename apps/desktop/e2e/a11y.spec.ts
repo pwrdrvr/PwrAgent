@@ -1078,6 +1078,8 @@ registerSharedAudit({
   }),
   exercise: async ({ window, advance }, scan) => {
     await window.locator('.thread-row-shell[data-thread-key="codex:notice-focused"]').first().click();
+    // The replay cannot advance past thread/read until the transcript loads.
+    await expect(window.getByText("Compare the release notes with the changelog.", { exact: true })).toBeVisible();
     await advance({ stepId: "started" });
     await advance({ stepId: "notice-now" });
     await advance({ stepId: "notice-later" });

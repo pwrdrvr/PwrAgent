@@ -11,6 +11,7 @@ test("an agent's notice reaches the operator while another thread is focused", a
 
     await window.locator('.thread-row-shell[data-thread-key="codex:notice-focused"]').first().click();
     await expect(window.getByRole("heading", { level: 2, name: "Router cleanup before the 2.4 cut" })).toBeVisible();
+    await expect(window.getByText("Compare the release notes with the changelog.", { exact: true })).toBeVisible();
     // No notice yet: the bell is not in the window.
     await expect(window.getByTestId("agent-notifications-button")).toHaveCount(0);
     await window.screenshot({ path: testInfo.outputPath("agent-notice-before.png") });

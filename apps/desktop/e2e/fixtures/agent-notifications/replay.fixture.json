@@ -54,8 +54,21 @@
       "kind": "response",
       "method": "thread/read",
       "result": {
-        "entries": [],
-        "messages": [],
+        "entries": [
+          {
+            "type": "message",
+            "id": "notice-transcript-message",
+            "role": "user",
+            "text": "Compare the release notes with the changelog."
+          }
+        ],
+        "messages": [
+          {
+            "id": "notice-transcript-message",
+            "role": "user",
+            "text": "Compare the release notes with the changelog."
+          }
+        ],
         "pagination": {
           "supportsPagination": false,
           "hasPreviousPage": false
