@@ -295,6 +295,25 @@ it.each(["navigation/thread/seen", "turn/started"] as const)("refreshes off-page
   } finally { f.queries.dispose(); }
 });
 
+it("refreshes the indexed project count without rereading an unrelated complete tray", async () => {
+  const f = fixture(513, 1);
+  const sibling = { ...f.rows.at(-1)!, inbox: { inInbox: true } };
+  try {
+    f.rows[f.rows.length - 1] = sibling;
+    f.publish();
+    f.queries.setDemand(f.demand);
+    await f.settled();
+    expect(f.queries.getSnapshot().resources.get("tray-0")!.state.page?.metadataDependencies).toBeUndefined();
+    f.wire.length = 0;
+    f.rows[f.rows.length - 1] = { ...sibling, inbox: { inInbox: false } };
+    f.publish();
+    f.seen(sibling.id);
+    await f.queries.refresh(undefined, undefined, true);
+    expect(f.wire).toHaveLength(1);
+    expect(f.queries.getSnapshot().resources.get("directory-index")!.state.page?.directories?.[0]?.counts.unread).toBe(0);
+  } finally { f.queries.dispose(); }
+});
+
 it("queues each cold tray read at most once across several waves of replies", async () => {
   const f = fixture(32, 12);
   // Count queue admissions independently of the owner and IPC traffic.

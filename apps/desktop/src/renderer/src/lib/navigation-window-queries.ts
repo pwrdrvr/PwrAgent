@@ -96,7 +96,7 @@ function activityDirectoryIndex(state: NavigationPageState | undefined,
   return { request: state.request, keys };
 }
 
-/** A complete tray can use its own membership for activity. Its embedded
+/** A complete tray can use its own membership for activity and seen notices. Its embedded
  * descriptor is redundant when the window already refreshes that project
  * through its directory index. Partial trays still need off-page counts. */
 function indexCoversTrayActivity(index: ActivityDirectoryIndex | undefined, request: NavigationQueryRequest,
@@ -796,7 +796,7 @@ export class NavigationWindowQueries {
     const params = notification?.params as { sourceMethod?: unknown; threadId?: unknown; worktreePath?: unknown; rowChanges?: unknown } | undefined;
     const method = notification?.method === "navigation/invalidated" ? params?.sourceMethod : notification?.method;
     const workingState = method === "navigation/threadGitWorkingState/updated";
-    const activityIndex = !id && method === "turn/started"
+    const activityIndex = !id && (method === "turn/started" || method === "navigation/thread/seen")
       ? activityDirectoryIndex(this.resources.get("directory-index")?.value.state, this.activityDirectoryKeys) : undefined;
     const gitRevisions = notification?.method === "navigation/directoryGitStatus/updated"
       || (notification?.method === "navigation/invalidated" && notification.params?.sourceMethod === "navigation/directoryGitStatus/updated")
@@ -1135,7 +1135,7 @@ export class NavigationWindowQueries {
       // A complete tray proves its own rows. Its descriptor counts the whole
       // project even when the owner could not include the dependency proof.
       if (request.query.kind === "children" && request.query.directoryKey && page.selectionDirectory) {
-        if (seen) return "selection-directory";
+        if (seen && !indexCoversTrayActivity(activityIndex, request, page)) return "selection-directory";
         if (scopedActivity && directoryScope.includes(request.query.directoryKey)) return true;
       }
     }
