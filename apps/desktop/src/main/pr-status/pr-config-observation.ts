@@ -22,7 +22,7 @@ export function readPrConfigInputs(cwd: string, scope?: "inventory") {
   const env = buildPwrAgentChildProcessEnv(process.env);
   const preference = gitCommandPreference(env);
   const executable = bundledGitExecutable();
-  if (getSelectedManagedGit() || (preference && path.normalize(preference) !== path.normalize(executable))) return "native-only" as const;
+  if (preference ? path.normalize(preference) !== path.normalize(executable) : getSelectedManagedGit()) return "native-only" as const;
   // Inventory can borrow a sample from the exact packaged executable.
   // Scheduled prefetch keeps its checkout-specific native path.
   const packagedInventory = scope === "inventory" && preference !== undefined && isPackagedBundledGit(preference);

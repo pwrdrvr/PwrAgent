@@ -437,6 +437,33 @@ describe.skipIf(process.platform === "win32")("bundled Git system config visibil
     }
   });
 
+  it.skipIf(process.platform === "win32")("rechecks the system config when an inherited wrapper symlink is retargeted", async () => {
+    const { root } = await fixture();
+    try {
+      const inherited = path.join(root, "inherited");
+      const pending = path.join(root, "pending");
+      const wrappers = [path.join(root, "first-wrapper"), path.join(root, "second-wrapper")];
+      const configs = [path.join(root, "system-first"), path.join(root, "system-second")];
+      for (const [index, wrapper] of wrappers.entries()) {
+        await writeFile(wrapper, `# Written by PwrGit: defaults\n[include]\n\tpath = ${configs[index]}\n`);
+        await writeFile(configs[index], "[core]\n\tabbrev = 12\n");
+      }
+      const read = () => customGitEnvironment({ GIT_CONFIG_SYSTEM: inherited }, bundledGitExecutable()).GIT_CONFIG_SYSTEM;
+      await symlink(wrappers[0], inherited);
+      expect(read()).toBe(configs[0]);
+      expect(read()).toBe(configs[0]);
+      await symlink(wrappers[1], pending);
+      await rename(pending, inherited);
+      expect(read()).toBe(configs[1]);
+      await rm(wrappers[1]);
+      expect(read()).toBe(inherited);
+      await writeFile(wrappers[1], `# Written by PwrGit: defaults\n[include]\n\tpath = ${configs[0]}\n`);
+      expect(read()).toBe(configs[0]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("enables reflink checkouts at system scope, where global config can turn them off", async () => {
     const { root, globalConfig, source } = await fixture();
     try {

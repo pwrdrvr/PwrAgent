@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import { mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -5,13 +6,18 @@ import { expect, it, onTestFinished, vi } from "vitest";
 import * as git from "../app-server/git-executable";
 import { bundledGitDirectory, bundledGitExecutable, configureBundledGit } from "../bundled-git";
 import { prGitSubprocessCaller } from "../diagnostics/git-subprocess-diagnostics";
-import { setGitCommandResolver } from "../git-command";
+import { setGitCommandResolver, setManagedGitSelectionResolver } from "../git-command";
 import { clearGitHubRemoteCache, observeForgeRepositoriesForDirectory, parseForgeRemote, resolveGitHubRepoForDirectory } from "../pr-status/git-remote";
 import { createInventoryRemoteConfigReader } from "../pr-status/git-remote-inventory";
 import { filterStoredDiscoveredPullRequests } from "../pr-status/pr-detection";
 import { PR_METADATA_PRIORITY } from "../pr-status/pr-metadata-process";
 import * as checkoutConfig from "../pr-status/pr-remote-heads";
 import { isolateProcessGitEnvironment } from "./helpers/isolated-git";
+
+vi.mock("node:fs", async (importOriginal) => {
+  const fs = await importOriginal<typeof import("node:fs")>();
+  return { ...fs, openSync: vi.fn(fs.openSync), readFileSync: vi.fn(fs.readFileSync) };
+});
 
 const origin = "https://github.com/fixture/original.git";
 const editedOrigin = "https://github.com/fixture/edited.git";
@@ -135,6 +141,43 @@ it.skipIf(process.platform === "win32")("shares a conventional SSH origin's Git 
   expect(parseForgeRemote(current.stdout)).toEqual(parseForgeRemote(editedOrigin));
   expect(await read(selected, true)).toEqual(parseForgeRemote(current.stdout));
   expect(configStarts()).toHaveLength(2);
+});
+
+it.skipIf(process.platform === "win32")("reads an unchanged operator system config once across cold inventory siblings", async () => {
+  const { root, checkouts } = await ordinaryWorktrees(8);
+  configureBundledGit(path.dirname(bundledGitDirectory()));
+  process.env.PWRAGENT_GIT_PATH = bundledGitExecutable();
+  const system = path.join(root, "operator-config");
+  await writeFile(system, "[core]\n\tabbrev = 12\n");
+  process.env.GIT_CONFIG_SYSTEM = system;
+  delete process.env.GIT_CONFIG_NOSYSTEM;
+  const open = vi.mocked(fs.openSync).mockClear();
+  const readFile = vi.mocked(fs.readFileSync).mockClear();
+  const runner = vi.spyOn(git, "runGitCommand");
+  onTestFinished(() => { runner.mockRestore(); configureBundledGit(); });
+
+  const inventoryConfig = createInventoryRemoteConfigReader();
+  const observed = await Promise.all(checkouts.map((cwd) => resolveGitHubRepoForDirectory(cwd, { inventoryConfig })));
+  expect(observed).toEqual(checkouts.map(() => parseForgeRemote(origin)));
+  expect(runner.mock.calls.filter(([, args]) => args[0] === "config")).toHaveLength(1);
+  expect([...open.mock.calls, ...readFile.mock.calls].filter(([file]) => file === system)).toHaveLength(1);
+});
+
+it.skipIf(process.platform === "win32")("shares inventory config when explicit bundled Git overrides a managed selection", async () => {
+  const { checkouts } = await ordinaryWorktrees(8);
+  configureBundledGit(path.dirname(bundledGitDirectory()));
+  const executable = bundledGitExecutable();
+  process.env.PWRAGENT_GIT_PATH = executable;
+  setManagedGitSelectionResolver(() => "saved-managed-release");
+  onTestFinished(() => { setManagedGitSelectionResolver(undefined); configureBundledGit(); });
+  await expect(git.resolveGitExecutable()).resolves.toBe(executable);
+  const runner = vi.spyOn(git, "runGitCommand");
+  onTestFinished(() => { runner.mockRestore(); });
+
+  const inventoryConfig = createInventoryRemoteConfigReader();
+  const observed = await Promise.all(checkouts.map((cwd) => resolveGitHubRepoForDirectory(cwd, { inventoryConfig })));
+  expect(observed).toEqual(checkouts.map(() => parseForgeRemote(origin)));
+  expect(runner.mock.calls.filter(([, args]) => args[0] === "config")).toHaveLength(1);
 });
 
 it.skipIf(process.platform === "win32")("refreshes stored default branches without listing proved remote names again", async () => {
