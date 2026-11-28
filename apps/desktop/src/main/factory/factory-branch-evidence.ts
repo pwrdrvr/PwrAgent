@@ -19,12 +19,13 @@ export function isFactoryIntegrationRef(ref: string): boolean {
   return /^refs\/(?:heads\/.+|remotes\/[^/]+\/.+)$/.test(ref);
 }
 
-async function git(cwd: string, args: string[], maxBuffer = 32_768): Promise<string | undefined> {
+async function git(cwd: string, args: string[], maxBuffer = 32_768, trim = true): Promise<string | undefined> {
   // Owner observations address the selected checkout, not a caller's Git index or object store.
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
-  return (await runGitCommand(cwd, args, {
+  const result = await runGitCommand(cwd, args, {
     env: { ...env, GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0", GIT_NO_REPLACE_OBJECTS: "1" }, timeout: 3_000, maxBuffer,
-  }).catch(() => undefined))?.stdout.trim();
+  }).catch(() => undefined);
+  return trim ? result?.stdout.trim() : result?.stdout;
 }
 
 async function checkout(directory: string) {
@@ -258,4 +259,43 @@ export async function readFactoryBranch(
     };
   }
   return { candidate: result, baseBranch };
+}
+
+const standingDocument = /^docs\/(?:[a-z\d][a-z\d_-]*\/)*[a-z\d][a-z\d_-]*\.md$/;
+const excludedDocument = /(^|[/_-])(access|acl|api|auth[a-z]*|backup[a-z]*|billing|ci|credential[a-z]*|deploy[a-z]*|dependency|destruct[a-z]*|disaster|helm|infra[a-z]*|irrevers[a-z]*|legal|licens[a-z]*|migrat[a-z]*|network[a-z]*|oauth|operator|payment[a-z]*|permission[a-z]*|polic[a-z]*|privacy|provision[a-z]*|release[a-z]*|restore[a-z]*|rollback[a-z]*|runbook[a-z]*|sandbox[a-z]*|schema[a-z]*|secret[a-z]*|secur[a-z]*|setup|sign[a-z]*|storage|token[a-z]*|ui|ux|webhook[a-z]*|workflow[a-z]*)(?=[/_.-]|$)/;
+const sensitiveDocumentText = /\b(?:authenticat\w*|authoriz\w*|billing|credentials?|data loss|decommission\w*|delete (?:all|production|users?)|deploy\w*|infrastructure|migrat\w*|payment\w*|private key|production secrets?|rollback|rotate (?:keys?|tokens?)|security policy)\b/i;
+const obviousSecret = /-----BEGIN [A-Z ]*PRIVATE KEY-----|github_pat_[\da-z_]{20,}|gh[pousr]_[\da-z]{20,}|sk-[\da-z_-]{20,}|(?<![A-Z0-9])(?:AKIA|ASIA)[A-Z0-9]{16}/i;
+
+export function isFactoryStandingDocument(value: string): boolean {
+  return standingDocument.test(value) && !excludedDocument.test(value);
+}
+
+/** Inspect the exact committed trees, including file modes and both sides of each text change. */
+export async function readFactoryStandingDocuments(worktree: string, headOid: string, baseOid: string, allowedPaths: string[]) {
+  const [ancestry, raw] = await Promise.all([
+    git(worktree, ["merge-base", "--is-ancestor", baseOid, headOid]),
+    git(worktree, ["diff", "--raw", "--no-abbrev", "--no-renames", "--no-ext-diff", "--ignore-submodules=none",
+      "-z", baseOid, headOid, "--"], 8_192, false),
+  ]);
+  if (ancestry === undefined || !raw || !raw.endsWith("\0")) return undefined;
+  const entries = raw.slice(0, -1).split("\0");
+  if (entries.length % 2 !== 0 || entries.length > allowedPaths.length * 2) return undefined;
+  const changes: { path: string; before: string; after: string }[] = [];
+  for (let i = 0; i < entries.length; i += 2) {
+    const entry = /^:100644 100644 ([a-f0-9]+) ([a-f0-9]+) M$/.exec(entries[i]!);
+    const path = entries[i + 1]!;
+    if (!entry || !isGitObjectId(entry[1]!) || !isGitObjectId(entry[2]!) || !allowedPaths.includes(path)) return undefined;
+    changes.push({ path, before: entry[1]!, after: entry[2]! });
+  }
+  const contents = await Promise.all(changes.map(async (entry) => {
+    const [before, after] = await Promise.all([entry.before, entry.after].map((oid) =>
+      git(worktree, ["cat-file", "blob", oid], 4_096, false)));
+    if (before === undefined || after === undefined) return undefined;
+    const text = `${before}\n${after}`;
+    if (/[\0\uFFFD]/.test(text) || obviousSecret.test(text) || sensitiveDocumentText.test(text)) return undefined;
+    return { path: entry.path, before, after };
+  }));
+  if (contents.some((entry) => !entry)) return undefined;
+  const change = JSON.stringify(contents);
+  return change.length <= 4_096 ? change : undefined;
 }

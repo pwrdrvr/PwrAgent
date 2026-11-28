@@ -5,7 +5,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import type { AppServerBackendScope, AppServerThreadSummary, LinkedDirectorySummary } from "@pwragent/shared/contracts/normalized-app-server";
 import type { NavigationDirectorySummary, NavigationIdentity, NavigationQueryRequest, NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
-import { buildPullRequestStatusKey, buildThreadIdentityKey, NAVIGATION_INDEX_MAX_INPUT_BYTES } from "@pwragent/shared/contracts/navigation";
+import { buildPullRequestStatusKey, buildThreadIdentityKey, isThreadLinkNavigationQuery, NAVIGATION_INDEX_MAX_INPUT_BYTES } from "@pwragent/shared/contracts/navigation";
 import { navigationPathIdentity } from "@pwragent/shared/directory-navigation";
 import { isWorkspaceHandoffDirectory } from "@pwragent/shared/navigation-state";
 import {
@@ -400,7 +400,7 @@ export function navigationQueryShowsStacks(
   query: NavigationQueryRequest["query"],
   consumer?: NavigationQueryRequest["consumer"],
 ): boolean {
-  if (consumer === "mentions") return false;
+  if (consumer === "mentions" || isThreadLinkNavigationQuery({ query, consumer })) return false;
   return query.kind === "lens" || query.kind === "directory" || query.kind === "children"
     || query.kind === "exact" || query.kind === "search" || query.kind === "star-map";
 }

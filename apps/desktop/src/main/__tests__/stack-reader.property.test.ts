@@ -1198,7 +1198,7 @@ describe("stack checkout demand", () => {
           { branch: "topic", pullRequest: { number: 4393, lifecycleState: "open" }, thread: { key: "codex:upper" } },
         ],
       });
-      // A forge stack has no fork points, so it claims no local sync state.
+      // A forge stack without PR commit evidence claims no local sync state.
       for (const layer of stacks[0]!.layers) expect(["parent_merged", "needs_restack"]).not.toContain(layer.health);
     } finally {
       await rm(sandbox, { recursive: true, force: true });

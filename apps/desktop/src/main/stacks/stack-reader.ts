@@ -14,7 +14,7 @@ import { stackAutomationGates } from "@pwragent/shared/stacks/stack-automation";
 import { PR_METADATA_PRIORITY, runPrMetadataFileProbe, runPrMetadataGit, SharedPrMetadataRead, type PrMetadataDemand } from "../pr-status/pr-metadata-process";
 import { createStoredAttachmentObservation, type PrAttachmentDemand } from "../pr-status/pr-detection";
 import { createStackCheckoutHints, STACK_CHECKOUT_SCAN_LIMITS } from "../git-info/stack-checkout-store";
-import { githubForgeStackCatalog, githubForgeStacksIn, readGithubForgeStack } from "./github-forge-stacks";
+import { githubForgeStackCatalog, githubForgeStackLayerHealth, githubForgeStacksIn, readGithubForgeStack } from "./github-forge-stacks";
 
 type CatalogRead = GhStackCatalogRead | { status: "missing" | "unavailable" };
 
@@ -117,11 +117,14 @@ export async function readGhStackCatalog(commonDir: string): Promise<CatalogRead
   return (await observeCatalog(commonDir)).catalog;
 }
 
-async function git(cwd: string, args: string[], demand?: PrMetadataDemand, checkout = false): Promise<string> {
+async function git(
+  cwd: string, args: string[], demand?: PrMetadataDemand, mode: "status" | "checkout" | "local-graph" = "status",
+): Promise<string> {
   return (await runPrMetadataGit(cwd, args, {
-    timeout: 3_000, signal: demand?.signal, purpose: checkout ? "stack-checkout" : "stack-status",
+    timeout: 3_000, signal: demand?.signal, purpose: mode === "checkout" ? "stack-checkout" : "stack-status",
     ownProcessTree: demand?.signal !== undefined,
-    ...(checkout && { env: { ...process.env, LC_ALL: "C", LANGUAGE: "C" } }),
+    ...(mode === "checkout" && { env: { ...process.env, LC_ALL: "C", LANGUAGE: "C" } }),
+    ...(mode === "local-graph" && { env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } }),
   }, demand)).stdout;
 }
 
@@ -158,7 +161,7 @@ function configCanVaryAcrossWorktrees(config: string, commonDir: string): boolea
 }
 
 async function readEffectiveConfig(cwd: string, demand: PrMetadataDemand): Promise<string> {
-  return await git(cwd, ["config", "--includes", "--null", "--list"], demand, true);
+  return await git(cwd, ["config", "--includes", "--null", "--list"], demand, "checkout");
 }
 
 function effectiveConfigVersion(config: string): string {
@@ -184,7 +187,7 @@ async function stackJournalInFlight(commonDir: string): Promise<boolean> {
 async function locateCheckout(cwd: string, demand?: PrMetadataDemand): Promise<CheckoutLookup> {
   try {
     const args = ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"];
-    const stdout = await git(cwd, args, demand, true);
+    const stdout = await git(cwd, args, demand, "checkout");
     const fields = (process.platform === "win32" ? stdout.replace(/\r\n/g, "\n") : stdout).replace(/\n$/, "").split("\n");
     if (fields.length !== 2 || !fields[0] || !fields[1]) return "unavailable";
     const [root, commonDir] = await Promise.all([realpath(fields[0]), realpath(fields[1])]);
@@ -345,7 +348,7 @@ export class StackReadObservation {
       // conditional directives even when their target is disabled at the seed.
       const config = await readEffectiveConfig(checkout.root, demand);
       if (!configCanVaryAcrossWorktrees(config, before.commonDir)) {
-        const output = await git(checkout.root, ["worktree", "list", "--porcelain", "-z"], demand, true);
+        const output = await git(checkout.root, ["worktree", "list", "--porcelain", "-z"], demand, "checkout");
         const roots = new Set(worktreeRecords(output).filter(({ entries, branch }) =>
           (branch || entries.includes("detached")) && !entries.some((entry) => /^prunable(?: |$)/.test(entry)))
           .map(({ path }) => path));
@@ -494,6 +497,7 @@ function parseRefs(output: string): Refs {
 }
 
 const COMMIT_GRAPH_ANSWERS = 4_096;
+type CommitGraphScope = { key: string; complete: boolean };
 
 /**
  * Whether one commit reaches another, and whether every patch of a range is
@@ -508,7 +512,7 @@ const COMMIT_GRAPH_ANSWERS = 4_096;
 class CommitGraphMemo {
   private readonly answers = new Map<string, boolean>();
 
-  async scope(commonDir: string): Promise<string | undefined> {
+  async scope(commonDir: string): Promise<CommitGraphScope | undefined> {
     const names = ["shallow", path.join("info", "grafts"), path.join("refs", "replace")];
     try {
       const stats = await Promise.all(names.map((name) => lstat(path.join(commonDir, name), { bigint: true })
@@ -516,7 +520,10 @@ class CommitGraphMemo {
           if (error.code === "ENOENT" || error.code === "ENOTDIR") return null;
           throw error;
         })));
-      return JSON.stringify([commonDir, ...stats.map((stat) => stat && catalogVersion(stat))]);
+      return {
+        key: JSON.stringify([commonDir, ...stats.map((stat) => stat && catalogVersion(stat))]),
+        complete: stats[0] === null,
+      };
     } catch {
       // Unknown graph metadata leaves this projection unmemoized.
       return undefined;
@@ -543,27 +550,28 @@ class CommitGraphMemo {
 
 /** One clone's commit-graph questions within a projection. */
 type CommitGraph = {
-  isAncestor(ancestor: string | undefined, head: string | undefined): Promise<boolean | undefined>;
+  isAncestor(ancestor: string | undefined, head: string | undefined, localProof?: boolean): Promise<boolean | undefined>;
   patchesUpstream(upstream: string, head: string): Promise<boolean | undefined>;
 };
 
-function commitGraph(cwd: string, memo: CommitGraphMemo, scope: string | undefined, demand?: PrMetadataDemand): CommitGraph {
+function commitGraph(cwd: string, memo: CommitGraphMemo, scope: CommitGraphScope | undefined, demand?: PrMetadataDemand): CommitGraph {
   return {
-    async isAncestor(ancestor, head) {
+    async isAncestor(ancestor, head, localProof = false) {
       if (!ancestor || !head || !SHA.test(ancestor) || !SHA.test(head)) return undefined;
       if (ancestor === head) return true;
-      return await memo.answer(scope, ["is-ancestor", ancestor, head], async () => {
+      return await memo.answer(scope?.key, [localProof ? "local-is-ancestor" : "is-ancestor", ancestor, head], async () => {
         try {
-          await git(cwd, ["merge-base", "--is-ancestor", ancestor, head], demand);
+          await git(cwd, ["merge-base", "--is-ancestor", ancestor, head], demand, localProof ? "local-graph" : "status");
           return true;
         } catch (error) {
-          return (error as { code?: number }).code === 1 ? false : undefined;
+          // A shallow boundary can hide a parent even when both objects exist.
+          return (error as { code?: number }).code === 1 && (!localProof || scope?.complete) ? false : undefined;
         }
       });
     },
     async patchesUpstream(upstream, head) {
       if (!SHA.test(upstream) || !SHA.test(head)) return undefined;
-      return await memo.answer(scope, ["cherry", upstream, head], async () =>
+      return await memo.answer(scope?.key, ["cherry", upstream, head], async () =>
         await git(cwd, ["cherry", upstream, head], demand).then((output) => !output.trim(), () => undefined));
     },
   };
@@ -691,9 +699,12 @@ async function projectCatalogLayers(input: {
   worktrees: readonly StackWorktree[];
   threads: readonly StackThread[];
   graph: CommitGraph;
+  forgeOnly: boolean;
 }): Promise<StackLayer[]> {
-  const { stack, refs, prs, worktrees, threads, graph } = input;
+  const { stack, refs, prs, worktrees, threads, graph, forgeOnly } = input;
   const local = (branch: GhStackBranch) => refs.get(`refs/heads/${branch.branch}`);
+  const trunk = local(stack.trunk);
+  const observedTrunkTip = (trunk?.upstream ? refs.get(trunk.upstream)?.head : undefined) ?? trunk?.head;
   const byBranch = new Map<string, PrSummary[]>();
   for (const pr of prs) {
     if (!pr.headRefName || !sameRepositoryHead(pr)) continue;
@@ -732,24 +743,39 @@ async function projectCatalogLayers(input: {
     const activeParent = retargeted ? stack.trunk : parent;
     const parentTip = retargeted ? stack.trunk.head : local(activeParent)?.head;
     const remoteHead = current?.upstream ? refs.get(current.upstream)?.head : undefined;
-    const compareBase = branch.base === parentTip ? parentTip : undefined;
-    const compareRemote = remoteHead !== branch.head && remoteHead !== pr?.headSha ? remoteHead : undefined;
-    const trunkTip = local(stack.trunk)?.head;
+    const basedOnTrunk = activeParent === stack.trunk;
+    const expectedForgeBase = retargeted ? observedTrunkTip : basedOnTrunk ? pr?.baseSha : parentPr?.headSha ?? parent.head;
+    // Both polls must agree on a stacked parent. After retargeting, require
+    // the recorded base and the observed trunk tip to agree before checking replay.
+    const forgeBase = forgeOnly && pr?.lifecycleState === "open" && binding.role !== "ambiguous"
+      && sameRepositoryHead(pr) && pr.headRefName === branch.branch && pr.baseRefName === activeParent.branch
+      && localHead && localHead === pr.headSha && pr.baseSha === expectedForgeBase
+      ? pr.baseSha : undefined;
+    const compareBase = forgeOnly ? forgeBase : branch.base === parentTip ? parentTip : undefined;
+    // The head from a GitHub member list is not a local catalog checkpoint.
+    const catalogHead = forgeOnly ? undefined : branch.head;
+    const compareRemote = remoteHead !== catalogHead && remoteHead !== pr?.headSha ? remoteHead : undefined;
+    const trunkTip = trunk?.head;
     const parentIntegrated = !retargeted && !parentPr && !parent.pullRequest && index > 0 && trunkTip && parentTip
       ? await graph.patchesUpstream(trunkTip, parentTip)
       : undefined;
     const [baseIsAncestor, remoteIsAncestor] = await Promise.all([
-      graph.isAncestor(compareBase, localHead),
-      graph.isAncestor(compareRemote, localHead),
+      graph.isAncestor(compareBase, localHead, forgeOnly),
+      graph.isAncestor(compareRemote, localHead, forgeOnly),
     ]);
-    return {
-      branch: branch.branch, parent: parent.branch, role: binding.role,
-      ...(retargeted ? { activeBase: activeParent.branch } : {}),
-      health: retargeted && branch.base !== parentTip && !branch.pullRequest?.merged ? "parent_merged" : stackLayerHealth({
-        branch,
+    const health = !forgeOnly && retargeted && branch.base !== parentTip && !branch.pullRequest?.merged
+      ? "parent_merged" : stackLayerHealth({
+        branch: forgeOnly ? { ...branch, head: undefined } : branch,
         parent: activeParent, pr, parentPr: retargeted ? undefined : parentPr, localHead, parentTip, remoteHead,
         baseIsAncestor, remoteIsAncestor, parentIntegrated, ambiguous: binding.role === "ambiguous",
-      }),
+      });
+    return {
+      branch: branch.branch, parent: parent.branch, role: binding.role,
+      ...(localHead ? { localHead } : {}),
+      ...(retargeted ? { activeBase: activeParent.branch } : {}),
+      health: forgeOnly ? githubForgeStackLayerHealth(
+        health, compareRemote && remoteIsAncestor === undefined ? undefined : baseIsAncestor, basedOnTrunk, retargeted,
+      ) : health,
       ...(pr ? { pullRequest: stackPullRequest(pr) } : number !== undefined ? { pullRequest: {
         number, lifecycleState: branch.pullRequest?.merged ? "merged" : undefined,
       } } : {}),
@@ -1098,10 +1124,8 @@ async function projectClone(
       const name = stack.branches[0]!.branch;
       const forgeStack = stack.number !== undefined ? forgeNumbers.get(stack.number) : undefined;
       const forge = forgeStack !== undefined;
-      const projected = await projectCatalogLayers({ stack, refs, prs, worktrees, threads: bindings, graph });
-      // Only GitHub records this stack: no fork point is known for its layers,
-      // so it claims no local restack or sync state. A layer no thread polls
-      // takes its state from GitHub's member list.
+      const projected = await projectCatalogLayers({ stack, refs, prs, worktrees, threads: bindings, graph, forgeOnly: forge });
+      // A layer no thread polls takes its lifecycle from GitHub's member list.
       const layers = forgeStack
         ? projected.map((layer, index) => {
           const member = forgeStack.layers[index];
@@ -1109,7 +1133,6 @@ async function projectClone(
             ?? (member ? member.open ? "open" as const : member.merged ? "merged" as const : "closed" as const : undefined);
           return {
             ...layer,
-            ...(layer.health === "parent_merged" || layer.health === "needs_restack" ? { health: "unknown" as const } : {}),
             ...(layer.pullRequest && lifecycleState ? { pullRequest: { ...layer.pullRequest, lifecycleState } } : {}),
           };
         })

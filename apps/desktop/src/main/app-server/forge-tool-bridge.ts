@@ -291,19 +291,26 @@ export class ForgeToolBridge {
     return await this.forgeReadHandler(operation, args, context);
   };
 
-  readonly gatedForgePrToolHandler: ForgePrToolHandler = async (operation, args, context) => {
+  readonly gatedForgePrToolHandler = async (
+    operation: ForgePrToolOperation,
+    args: ForgePrToolArgs,
+    context: AgentToolCallContext,
+    onApprovalDelivered?: () => void,
+  ): Promise<unknown> => {
     const group = forgePrToolGroup(operation, args);
     context = this.resolveTaskMonitorForgeContext(context, group === "read");
     this.assertForgeToolAllowed(group, operation);
     let target = args;
     let notes: ForgeWriteApprovalNotes | undefined;
     if (group !== "read") {
+      this.assertForgeWriteTurn(operation, context);
       // Settle the call before asking: an approved call that then fails on its
       // arguments makes the agent retry and the operator approve it twice.
       const prepared = this.forgePrToolPreflight ? await this.forgePrToolPreflight(operation, args, context) : undefined;
       const repository = prepared?.repository ?? args.repository;
       let settled = prepared?.args ?? args;
-      const approval = await this.approveForgeToolWrite(operation, settled, context, group, repository, prepared?.mergeMethods, prepared?.mergeQueue);
+      const approval = await this.approveForgeToolWrite(operation, settled, context, group, repository,
+        prepared?.mergeMethods, prepared?.mergeQueue, onApprovalDelivered);
       notes = approval.notes;
       // The operator's pick from the merge menu replaces the settled method.
       if (approval.mergeMethod) settled = { ...settled, method: approval.mergeMethod };
@@ -411,6 +418,16 @@ export class ForgeToolBridge {
     };
   }
 
+  async prepareFactoryStandingForgePolicy(threadId: string, repository: ForgeRepository, group: "pull_requests" | "approve_merge"): Promise<() => void> {
+    const identity = await this.resolveForgeAgentIdentity({ backend: "codex", threadId });
+    return () => {
+      const { level } = resolveForgeAgentToolAccess(this.resolveForgeToolPolicy(), group, repository, identity);
+      if (level !== "allow") {
+        throw new ForgeReadError("approval_required", `Settings → Git → Agent forge tools requires an operator for ${FORGE_AGENT_TOOL_GROUP_LABELS[group]} (${level}).`);
+      }
+    };
+  }
+
   /** `ruleRepositoryProjectLabel` for a forge call's repository. */
   private async forgeProjectLabel(repository: ForgeRepository | undefined): Promise<string | undefined> {
     if (!repository) return undefined;
@@ -453,10 +470,9 @@ export class ForgeToolBridge {
     repository?: ForgeRepository,
     mergeMethods?: ForgePrToolPreflightResult["mergeMethods"],
     mergeQueue?: ForgePrToolPreflightResult["mergeQueue"],
+    onApprovalDelivered?: () => void,
   ): Promise<{ notes?: ForgeWriteApprovalNotes; mergeMethod?: ThreadTodoMergeMethod }> {
-    if (this.isForgePlanTurn(context)) {
-      throw new ForgeReadError("plan_mode", claudePlanTurnRefusal(operation));
-    }
+    this.assertForgeWriteTurn(operation, context);
     const identity = await this.resolveForgeAgentIdentity(context);
     const resolution = resolveForgeAgentToolAccess(this.resolveForgeToolPolicy(), group, repository, identity);
     const access = resolution.level;
@@ -596,6 +612,12 @@ export class ForgeToolBridge {
       mergeMethod?: ThreadTodoMergeMethod;
     } | false;
     const approved = await new Promise<Approval>((resolve, reject) => {
+      let notifiedDelivery = false;
+      const confirmDelivery = (): void => {
+        if (notifiedDelivery) return;
+        notifiedDelivery = true;
+        onApprovalDelivered?.();
+      };
       const finish = (value: Approval, error?: unknown): void => {
         signal.removeEventListener("abort", aborted);
         this.host().pendingServerRequests.delete(key);
@@ -612,6 +634,8 @@ export class ForgeToolBridge {
         backend: context.backend, notification,
         resolve: (response) => {
           if (signal.aborted) { aborted(); return; }
+          // A response can arrive before dispatch to all subscribers finishes.
+          confirmDelivery();
           const accepted = Boolean(response && "action" in response && response.action === "accept");
           if (!accepted) { finish(false); return; }
           const responseMeta = response && "_meta" in response ? readRecord(response._meta) : undefined;
@@ -635,7 +659,9 @@ export class ForgeToolBridge {
       });
       signal.addEventListener("abort", aborted, { once: true });
       if (signal.aborted) { aborted(); return; }
-      void this.context.emit({ backend: context.backend, notification }).catch((error) => finish(false, error));
+      void this.context.emit({ backend: context.backend, notification }).then(() => {
+        if (this.host().pendingServerRequests.has(key)) confirmDelivery();
+      }, (error) => finish(false, error));
     });
     if (!approved) throw new ForgeReadError("declined", `The operator declined ${operation}. Do not retry it or use the gh or glab CLI instead; ask what they want changed.`);
     if (approved.grant === "session") {
@@ -993,6 +1019,12 @@ export class ForgeToolBridge {
     return { ...context, backend: monitor.parentBackend, threadId: monitor.parentThreadId, turnId: monitor.parentTurnId };
   }
 
+  private assertForgeWriteTurn(operation: ForgePrToolOperation, context: AgentToolCallContext): void {
+    if (this.isForgePlanTurn(context)) {
+      throw new ForgeReadError("plan_mode", claudePlanTurnRefusal(operation));
+    }
+  }
+
   /** The live turn's plan mode is independent of its saved approval mode. */
   private isForgePlanTurn(context: AgentToolCallContext): boolean {
     if (context.backend === "claude") return this.context.providers.claude.livePermissionMode(context.threadId) === "plan";
@@ -1041,7 +1073,7 @@ export class ForgeToolBridge {
 
   async handleAttachThreadPullRequestInspectionRequest(
     args: AttachThreadPullRequestToolArgs,
-    options: { forgeUrl?: boolean } = {},
+    options: { forgeUrl?: boolean; prepareDispatch?: () => Promise<void>; assertCurrent?: () => void } = {},
   ): Promise<PwrAgentThreadInspectionResponse> {
     if (!args.backend || !isAppServerBackendKind(args.backend)) {
       return {
@@ -1104,6 +1136,8 @@ export class ForgeToolBridge {
       url: ref.url,
     };
 
+    if (options.prepareDispatch) await options.prepareDispatch();
+    options.assertCurrent?.();
     const overlay = await this.context.stores.pullRequests.addThreadPullRequestReference({
       backend: args.backend,
       threadId,

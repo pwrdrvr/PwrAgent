@@ -2239,6 +2239,7 @@ class DesktopAppServerService {
     const token = consumerId ?? `service-exact:${++nextTransientNavigationConsumer}`;
     try {
       return await navigationQueryPool.readExact({ kind: "detail", consumerId: token,
+        detailResource: request.collection?.name === "stackLayers" ? "stackLayers" : undefined,
         owner: request.federationTarget, ref: request.ref,
         identity: JSON.stringify([request.ref.backend, request.ref.threadId]),
         operation: JSON.stringify([request.knownRevision ?? null, request.probeWorkingStates === true,
@@ -3869,7 +3870,7 @@ class DesktopAppServerService {
     return this.prStatusRegistry.get(this.prRepositoryAliases.canonicalizeKey(prKey));
   }
 
-  private async readFactoryCachedPrStatus(prKey: string) {
+  async readFactoryCachedPrStatus(prKey: string) {
     if (this.prStatusRegistryLoaded) return this.getCachedPrStatus(prKey);
     // Read one durable row without hydrating the registry or publishing status.
     const key = this.prRepositoryAliases.canonicalizeKey(prKey);
@@ -4101,7 +4102,7 @@ class DesktopAppServerService {
       const parentHead = parent && this.prStatusRegistry.get(getPrStatusKey({
         provider: pr.provider, org: pr.org, repo: pr.repo, number: parent.number,
       }))?.pr.headSha;
-      const signature = JSON.stringify([stack.key, next.unsettled, pr.headSha, pr.baseRefName, parent?.lifecycleState, parentHead]);
+      const signature = JSON.stringify([stack.key, next.unsettled, next.localHead, pr.headSha, pr.baseRefName, parent?.lifecycleState, parentHead]);
       if (attempt && "signature" in attempt && attempt.signature === signature && (attempt.retryAfter ?? Infinity) > Date.now()) return;
       const ref = parsePullRequestReferenceUrl(pr.url);
       if (ref?.kind !== "github") return;
@@ -4109,11 +4110,13 @@ class DesktopAppServerService {
       this.stackPublishActive.set(key, controller);
       this.stackPublishAttempts.set(key, { signature });
       if (this.stackPublishAttempts.size > 1024) this.stackPublishAttempts.delete(this.stackPublishAttempts.keys().next().value!);
+      let approvalDelivered = false;
       try {
         const result = await registry.publishStackLayer({
           number: pr.number, expectedHeadSha: pr.headSha,
           repository: { provider: "github", host: ref.provider, owner: ref.org, repo: ref.repo },
-        }, { ...actor, transport: "mcp", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]) });
+        }, { ...actor, transport: "mcp", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]) },
+        () => { approvalDelivered = true; });
         if (result && typeof result === "object" && "pushed" in result && result.pushed === true) {
           this.stackPublishAwaitingObservation.set(key, pr.headSha);
           if (this.stackPublishAwaitingObservation.size > 1024) {
@@ -4121,9 +4124,13 @@ class DesktopAppServerService {
           }
         }
       } catch (error) {
-        this.stackPublishAttempts.set(key, error instanceof ForgeReadError && error.code === "declined"
-          ? { declinedHead: pr.headSha }
-          : { signature, retryAfter: Date.now() + 30_000 });
+        if (error instanceof ForgeReadError && error.code === "declined") {
+          this.stackPublishAttempts.set(key, { declinedHead: pr.headSha });
+        } else if (!approvalDelivered) {
+          this.stackPublishAttempts.set(key, { signature, retryAfter: Date.now() + 30_000 });
+        }
+        // Once an approval was delivered, keep the attempt recorded until its
+        // evidence changes, including when it timed out or the write failed.
         this.prActivity.record({
           category: "repair", source: "Stack publishing", tone: "warning", prKeys: [key], threadKeys: [next.thread.key],
           message: error instanceof Error ? error.message : String(error),
@@ -4345,9 +4352,12 @@ class DesktopAppServerService {
       const { repository } = prepared;
       if (repository.provider !== "github") throw new ForgeReadError("unsupported_provider", "Stack publishing requires GitHub.");
       const pr = this.stackPublishAttachment(args, scope, repository);
-      if (args.expectedHeadSha) return prepared;
-      const head = await readStackPublishHead(repository, pr.number,
+      const head = args.expectedHeadSha ?? await readStackPublishHead(repository, pr.number,
         (...params) => this.getForgeCiClient().requestGithub(...params), context.signal);
+      if (pr.headRefName) {
+        await this.stackOperations.verifyPublishHead({ repository, directories: scope.directories,
+          automated: !context.turnId, signal: context.signal }, pr.headRefName, head);
+      }
       return { ...prepared, args: { ...prepared.args, expectedHeadSha: head } };
     }
     if (operation !== "merge_pull_request") {
@@ -5800,6 +5810,7 @@ class DesktopAppServerService {
     const accepted: PrSummary[] = [];
     const changed: PrSummary[] = [];
     const cacheChanged: PrSummary[] = [];
+    const stackBaseChanged: PrSummary[] = [];
     const transitions: PrStatusTransition[] = [];
     const staleKeys: string[] = [];
     const labelChangedKeys: string[] = [];
@@ -5833,10 +5844,11 @@ class DesktopAppServerService {
         if (current && isTerminalPullRequest(current.pr) !== isTerminalPullRequest(pr)) {
           endedChanged.add(key);
         }
-      } else if (pr.baseSha !== current.pr.baseSha && confirmedGithubPrMergeState(pr)) {
+      } else if (pr.baseSha !== current.pr.baseSha) {
         // A confirmed result applies to this base tip after a restart too.
-        // Advancing the baseline alone doesn't change the published status.
-        cacheChanged.push(pr);
+        if (confirmedGithubPrMergeState(pr)) cacheChanged.push(pr);
+        // The cached ancestry proof for native stacks uses the exact base.
+        if (pr.lifecycleState === "open" && pr.githubStack) stackBaseChanged.push(pr);
       }
       this.prStatusRegistry.set(key, {
         ...current,
@@ -5867,7 +5879,7 @@ class DesktopAppServerService {
     }
     if (labelChangedKeys.length > 0) this.prReviewOfferCoordinator?.reevaluate(labelChangedKeys);
     this.publishPrAutoFixPrEndedChanges(endedChanged);
-    return { accepted, changed, cacheChanged };
+    return { accepted, changed, cacheChanged, ...(stackBaseChanged.length ? { stackBaseChanged } : {}) };
   }
 
   /**
@@ -7635,7 +7647,7 @@ class DesktopAppServerService {
       return;
     }
     const fetchedAt = this.nextPrObservationTimestamp();
-    const { accepted, changed } = this.rememberPrStatuses(
+    const { accepted, changed, stackBaseChanged } = this.rememberPrStatuses(
       refreshed,
       fetchedAt,
       "auto-fix-enable",
@@ -7643,7 +7655,7 @@ class DesktopAppServerService {
     await this.writePrStatusesToCache(accepted, fetchedAt);
     await this.publishPullRequestStatusUpdates({
       backend: enabledRequests[0]!.backend,
-      prs: changed,
+      prs: [...changed, ...(stackBaseChanged ?? [])],
     });
     await this.handlePrAutoDispatchSnapshots(
       accepted,
@@ -7738,7 +7750,7 @@ class DesktopAppServerService {
       return commitShas.length > 0 ? { ...pr, commitShas } : pr;
     });
 
-    const { changed, cacheChanged } = this.rememberPrStatuses(merged, fetchedAt, "background-poll", { fetchedAtByKey, transcriptOnlyPrs });
+    const { changed, cacheChanged, stackBaseChanged } = this.rememberPrStatuses(merged, fetchedAt, "background-poll", { fetchedAtByKey, transcriptOnlyPrs });
     const canonical = this.canonicalizePrs(merged);
     const changedKeys = new Set(changed.map(getPrStatusKey));
     const hasCurrentObservation = (pr: PrSummary) => {
@@ -7766,14 +7778,15 @@ class DesktopAppServerService {
         .catch((error) => appServerLog.warn("thread dependency evaluation failed", { error: String(error) }));
     }
     if (cacheChanged.length > 0) await this.writePrStatusesToCache(cacheChanged, fetchedAt, fetchedAtByKey);
-    if (changed.length === 0) {
+    const published = stackBaseChanged ? [...changed, ...stackBaseChanged] : changed;
+    if (published.length === 0) {
       return [];
     }
 
     // Publish on the backend that owns each PR's thread. Group so we emit one
     // batch per backend rather than one call per PR.
     const changedByBackend = new Map<AppServerBackendKind, PrSummary[]>();
-    for (const pr of changed) {
+    for (const pr of published) {
       const backend = this.prPollBackendByKey.get(getPrStatusKey(pr)) ?? "codex";
       const bucket = changedByBackend.get(backend);
       if (bucket) {
@@ -7787,7 +7800,7 @@ class DesktopAppServerService {
         await this.publishPullRequestStatusUpdates({ backend, prs, stackAlreadyObserved: true }),
       ),
     );
-    return changed.map((pr) => getPrStatusKey(pr));
+    return published.map((pr) => getPrStatusKey(pr));
   }
 
   private async refreshPendingPrAutoDispatches(
@@ -8381,7 +8394,7 @@ class DesktopAppServerService {
       try {
         page = await this.getNavigationQueryPage({
           protocol: 2,
-          consumer: "exact-link",
+          consumer: "remote-window",
           inventory: "owner",
           federationTarget: { scope: "remote", instanceId: parentInstanceId },
           query: {

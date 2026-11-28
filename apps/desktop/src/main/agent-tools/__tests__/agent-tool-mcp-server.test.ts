@@ -44,8 +44,8 @@ describe("AgentToolMcpServer", () => {
     const server = new AgentToolMcpServer({
       resolveCatalogs: () => [{ id: "thread_orchestration", router }],
       resolveCallContext: () => undefined,
-      isToolAdvertised: async () => {
-        if (--visitsUntilBlocked === 0) {
+      isToolAdvertised: async (name) => {
+        if (name === "create_monitor_delegation" && --visitsUntilBlocked === 0) {
           listingEntered.resolve();
           await releaseListing.promise;
         }
@@ -246,6 +246,51 @@ describe("AgentToolMcpServer", () => {
     }
   });
 
+  it("keeps wrapped stdio handoffs open for approval and cancels only the matching call", async () => {
+    const approval = Promise.withResolvers<void>();
+    const admitted = new Map<string, AbortSignal>();
+    const router = new AgentToolRouter([{
+      namespace: "pwragent", name: "handoff_task", description: "Fixture handoff", inputSchema: { type: "object" },
+      dispatch: async (args, context) => {
+        admitted.set(String(args.task), context.signal!);
+        await approval.promise;
+        context.signal?.throwIfAborted();
+        return agentToolSuccess({ handoff: args.task });
+      },
+    }]);
+    const server = new AgentToolMcpServer({
+      resolveCatalogs: () => [buildCatalog(router)],
+      resolveCallContext: () => ({ backend: "acp:qwen", threadId: "thread", turnId: "turn" }),
+    });
+    openServers.push(server);
+    const registration = await server.registerClient({ backend: "acp:qwen", threadId: "thread", stdioFallback: true });
+    const transport = buildAgentToolStdioServer(registration.server);
+    // Expire the short deadline immediately if the bridge selects it for a
+    // wrapped handoff. Initialization and normal calls use their real timeout.
+    const bridge = transport.args[1].replace("AbortSignal.timeout(15000)",
+      'AbortSignal.timeout(request.params?.name === "call_pwragent_tool" ? 0 : 15000)');
+    const client = new Client({ name: "stdio-handoff-fixture", version: "1" });
+    await client.connect(new StdioClientTransport({ ...transport, args: ["-e", bridge] }));
+    const invoke = (task: string, signal?: AbortSignal) => client.callTool({
+      name: "call_pwragent_tool", arguments: { toolName: "handoff_task", arguments: { task } },
+    }, undefined, { signal });
+    const controller = new AbortController();
+    const cancelled = invoke("cancelled", controller.signal).catch(() => undefined);
+    const survivor = invoke("survivor").catch((error: unknown) => error);
+    try {
+      await expect.poll(() => admitted.size).toBe(2);
+      controller.abort();
+      await expect.poll(() => admitted.get("cancelled")?.aborted).toBe(true);
+      expect(admitted.get("survivor")?.aborted).toBe(false);
+      approval.resolve();
+      expect(await survivor).toMatchObject({ structuredContent: { handoff: "survivor" } });
+    } finally {
+      approval.resolve();
+      await Promise.allSettled([cancelled, survivor]);
+      await client.close();
+    }
+  });
+
   it("forwards upstream progress under the stdio caller's token before the tool completes", async () => {
     const finish = Promise.withResolvers<void>();
     const progress = { progress: 3, total: 7, message: "Read page 3" };
@@ -339,7 +384,7 @@ describe("AgentToolMcpServer", () => {
         "read_star_map_view", "read_operator_focus", "list_todos", "list_reviews",
         "search_mcp_tools", "search_token_miser_output", "read_token_miser_output",
         "read_token_miser_output_batch", "read_all_token_miser_output", "read_token_miser_segment",
-        "read_tool_guide",
+        "tool_search",
         "scan_thread_maintenance",
         "decisions_list",
         "decisions_batch_results",
@@ -350,7 +395,7 @@ describe("AgentToolMcpServer", () => {
       for (const tool of tools) {
         expect(tool.annotations?.readOnlyHint, tool.name).toBe(readOnlyNames.includes(tool.name));
       }
-      expect(tools.map((tool) => tool.name)).not.toContain("tool_search");
+      expect(tools.map((tool) => tool.name)).not.toContain("read_tool_guide");
       expect(tools.map((tool) => tool.name)).not.toContain("get_current_location");
       expect(tools.map((tool) => tool.name)).not.toContain("render_messaging_pdf_pages");
 
@@ -365,7 +410,9 @@ describe("AgentToolMcpServer", () => {
       expect(PWRAGENT_TOOL_GUIDE).toMatch(/workMode=worktree for Git work unless .*share/);
       expect(PWRAGENT_TOOL_GUIDE).toMatch(/do not ask the child to create .*worktree/i);
 
-      expect(client.getInstructions()).toBe(buildPwrAgentMcpInstructions(tools.map((tool) => tool.name)));
+      expect(client.getInstructions()).toBe(buildPwrAgentMcpInstructions(
+        catalogs.flatMap((catalog) => catalog.router.buildMcpTools()).map(({ name }) => name), true,
+      ));
       expect(client.getInstructions()).toContain("skill://waiting-on-work/SKILL.md");
       expect(client.getInstructions()).toContain("follow prAutomation.guidance and use watch_thread_pull_request");
       expect(client.getInstructions()).toContain("ci_run for standalone CI, and local_file for watcher markers");
@@ -374,12 +421,17 @@ describe("AgentToolMcpServer", () => {
       expect(PWRAGENT_TOOL_GUIDE).toContain("Use list_ci_artifacts and download_ci_artifact");
       expect(PWRAGENT_TOOL_GUIDE).toMatch(/inputsFile by script.*\$TMPDIR \(not \/tmp on macOS\)/);
       expect(PWRAGENT_TOOL_GUIDE).toMatch(/pass outputFile .*filter scores by script, and read only flagged items/);
-      // Native dynamic-tool discovery reaches the same definition as MCP tools/list.
+      // Native and MCP discovery reach the same authored guide.
       expect(searchPwrAgentTools(catalogs.flatMap((catalog) => catalog.dynamicTools), "PwrAgent tool guide")[0]?.name).toBe("read_tool_guide");
-      await expect(client.callTool({ name: "read_tool_guide", arguments: {} })).resolves.toMatchObject({
-        content: [{ type: "text", text: PWRAGENT_TOOL_GUIDE }],
-        structuredContent: { guide: PWRAGENT_TOOL_GUIDE },
-      });
+      await expect(client.callTool({ name: "tool_search", arguments: { query: "read_tool_guide", limit: 1 } }))
+        .resolves.toMatchObject({ structuredContent: { tools: [expect.objectContaining({
+          name: "read_tool_guide", annotations: { readOnlyHint: true },
+        })] } });
+      await expect(client.callTool({ name: "call_pwragent_tool", arguments: { toolName: "read_tool_guide", arguments: {} } }))
+        .resolves.toMatchObject({
+          content: [{ type: "text", text: PWRAGENT_TOOL_GUIDE }],
+          structuredContent: { guide: PWRAGENT_TOOL_GUIDE },
+        });
     } finally {
       await client.close();
     }

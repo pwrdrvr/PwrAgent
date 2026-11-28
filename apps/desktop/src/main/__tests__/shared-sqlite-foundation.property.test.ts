@@ -76,6 +76,8 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
     && row.tbl_name !== "factory_branch_reviews"
     && row.tbl_name !== "factory_publications"
     && row.tbl_name !== "factory_landings"
+    && row.tbl_name !== "factory_standing_grants"
+    && row.tbl_name !== "factory_standing_jobs"
     && row.tbl_name !== "openai_decision_versions"
     && row.tbl_name !== "thread_compaction_recovery_guards"
     && row.tbl_name !== "thread_automatic_wake_guards"

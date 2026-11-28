@@ -36,7 +36,8 @@ For open GitHub PRs, the registry keeps the last confirmed mergeability
 while the forge recalculates it for the same head and base refs and commits.
 Branch discovery and by-number polling use the same rule. When a poll
 confirms the same mergeability for a new base commit, the registry persists
-the new baseline without publishing a status event.
+the new baseline. A base-only update publishes a status event for an open
+GitHub stack member, whose stack projection uses the exact base commit.
 
 **Every path that serves PR chips to a client MUST canonicalize the
 overlay rows through the status registry.** The seam is the injected
@@ -284,6 +285,14 @@ closed. Inconclusive status also waits for evidence. A merged layer stops
 blocking once its operation finishes. Its immediate child becomes eligible
 for sync. A PR closed without a merge requires an explicit stack change.
 
+For a stack known only to GitHub, the reader can verify the PR's reported
+base against the matching local head. An upper layer missing the confirmed
+tip of its parent needs a restack. Mismatched parent evidence and ancestry
+obscured by shallow history keep stacked-layer repairs on hold. After a
+retarget, the reported base must match the observed trunk tip and be an
+ancestor of the PR head. The reader checks local objects without triggering
+a fetch. This proof supplies no local replay boundary for the stack publisher.
+
 PR Auto-fix, review Auto-fix, watches, Continue After CI, and forge offers use
 the same gate as the stack projection. The lowest unsettled layer supplies the
 reason. A scheduled CI repair marks its own PR, even when several layers
@@ -309,9 +318,11 @@ therefore needs at most *n*−1 upper replays and pushes after a bottom fix that
 settles without further repair. The stack publisher uses the normal Git
 agent-tool policy under **Stack publishing**, which defaults to Ask and
 supports repository and agent rules. Project Forge Automation can pause the
-background publisher. Approval is bound to the current PR head. Unchanged
-transport or local-operation failures can retry on a later observation after
-a short cooldown. A local sync forecast reads the remote trunk tip and
+background publisher. Approval is bound to the current PR head. Once the
+approval card is delivered, a timeout or publish failure suppresses repeat
+requests until the evidence changes, such as the local branch tip. An explicit
+decline applies to that PR head. Failures before approval delivery can retry
+after a short cooldown. A local sync forecast reads the remote trunk tip and
 requires that commit to be available locally. The publisher fetches it.
 
 Sync proves trunk contains the parent's merge commit and excludes the parent's

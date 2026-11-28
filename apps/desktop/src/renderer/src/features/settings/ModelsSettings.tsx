@@ -89,6 +89,7 @@ import {
   ManagedRuntimeProgressStrip,
   useManagedRuntimeProgress,
 } from "./ManagedRuntimeProgress";
+import { useOpenAiCodexInstall } from "./useOpenAiCodexInstall";
 import {
   ProviderCatalogRefreshControl,
   useProviderCatalogRefresh,
@@ -358,7 +359,7 @@ export function ModelsSettings(props: {
    *  models strip does not say it a second time. */
   const readCatalog = async (
     refreshModels: "codex" | false,
-    options: { reportsFailure?: boolean } = {},
+    options: { reportsFailure?: boolean; discovered?: boolean } = {},
   ): Promise<string | undefined> => {
     const fail = (message: string): string => {
       setCatalogError(options.reportsFailure ? undefined : message);
@@ -369,7 +370,7 @@ export function ModelsSettings(props: {
     }
     setRefreshingCatalog(true);
     try {
-      if (refreshModels) {
+      if (refreshModels && !options.discovered) {
         if (!props.desktopApi.refreshCodexDiscovery) {
           throw new Error("Codex executable discovery is unavailable in this build.");
         }
@@ -398,6 +399,20 @@ export function ModelsSettings(props: {
       setRefreshingCatalog(false);
     }
   };
+
+  // OpenAI's Codex that PwrAgent installed: its daily update check and any
+  // install report here, so a checksum failure or an offline backoff is not
+  // silent. Retry asks for the install again, then rediscovers.
+  const openAiCodexInstall = useOpenAiCodexInstall({
+    desktopApi: props.desktopApi,
+    discoveryIntent: "settings-user-action",
+    // The install's discovery already selected the new Codex: read its
+    // models, which the catalog cache does not have yet. A failure here shows
+    // in the models strip, not as an install failure.
+    onInstalled: async () => {
+      await readCatalog("codex", { discovered: true });
+    },
+  });
 
   const checkManagedCodexUpdates = async (): Promise<void> => {
     setManagedCodexCheckError(undefined);
@@ -489,6 +504,32 @@ export function ModelsSettings(props: {
   const codexSection = (
       <SettingsSection eyebrow="Models" title="Codex">
         <div className="settings-fields">
+          {openAiCodexInstall.progress || openAiCodexInstall.error ? (
+            <SettingsField
+              label="OpenAI Codex"
+              sub="PwrAgent installs OpenAI's Codex release and keeps it up to date."
+              source="openai/codex"
+              error={openAiCodexInstall.progress?.phase === "failed" ? undefined : openAiCodexInstall.error}
+              control={openAiCodexInstall.progress ? (
+                <ManagedRuntimeProgressStrip
+                  progress={openAiCodexInstall.progress}
+                  onRetry={openAiCodexInstall.installing
+                    ? undefined
+                    : () => void openAiCodexInstall.install()}
+                />
+              ) : (
+                <div className="settings-inline-actions">
+                  <button
+                    className="button button--primary"
+                    type="button"
+                    onClick={() => void openAiCodexInstall.install()}
+                  >
+                    Try again
+                  </button>
+                </div>
+              )}
+            />
+          ) : null}
           {props.onManagedCodexBuildsChange ? (
             <ToggleField
               checked={managedCodexOn}

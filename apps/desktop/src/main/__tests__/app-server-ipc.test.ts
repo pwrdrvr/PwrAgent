@@ -2718,8 +2718,9 @@ describe("app server ipc", () => {
     canonicalizeNavigationPullRequests.mockImplementation(async (prs) => await canonicalizer(prs));
 
     const handler = navigationReadHandler("backend.getNavigationQueryPage")!;
-    const read = async (query: import("@pwragent/shared/contracts/navigation").NavigationQueryRequest["query"], known?: NavigationQueryPage) =>
-      await handler({ sender: { id: 90490, once: vi.fn() } }, { protocol: 2, consumer: "exact-link", pageSize: 1, query,
+    const read = async (query: import("@pwragent/shared/contracts/navigation").NavigationQueryRequest["query"],
+      known?: NavigationQueryPage, link?: { consumer: "exact-link"; readReason?: "demand" }) =>
+      await handler({ sender: { id: 90490, once: vi.fn() } }, { protocol: 2, consumer: "remote-window", pageSize: 1, query, ...link,
         ...(known ? { completeBaselineRevision: known.countsRevision } : {}) }) as NavigationQueryPage;
 
     await read({ kind: "directory-index" });
@@ -2734,6 +2735,13 @@ describe("app server ipc", () => {
     expect(runner).not.toHaveBeenCalled();
     expect(readNavigationPullRequests).not.toHaveBeenCalled();
     const exact = (index: number) => ({ kind: "exact" as const, identities: [{ backend: "codex" as const, threadId: `page-${index}` }] });
+    for (const readReason of [undefined, "demand"] as const) {
+      const link = await read(exact(0), undefined, { consumer: "exact-link", readReason });
+      expect(link.entries.map(({ row }) => row.id)).toEqual(["page-0"]);
+      expect(link.entries[0]?.row.prs).toBeUndefined();
+    }
+    expect(readNavigationPullRequests).not.toHaveBeenCalled();
+    expect(runner).not.toHaveBeenCalled();
     const first = await read(exact(0));
     expect(first.entries[0]?.row.prs ?? []).toEqual([]);
     expect(readNavigationPullRequests).toHaveBeenCalledExactlyOnceWith([{ backend: "codex", threadId: "page-0" }]);
@@ -7893,7 +7901,7 @@ describe("app server ipc", () => {
     expect(
       federationMock.runtime.remoteNavigationQueryPage,
     ).toHaveBeenLastCalledWith({ scope: "remote", instanceId: "peer-parent" }, expect.objectContaining({
-      protocol: 2, consumer: "exact-link", inventory: "owner", pageSize: 1,
+      protocol: 2, consumer: "remote-window", inventory: "owner", pageSize: 1,
       query: { kind: "exact", identities: [{ backend: "codex", threadId: "parent-1", ownerInstanceId: "peer-parent" }], includeAncestry: false },
     }), expect.objectContaining({ signal: expect.any(AbortSignal), deadlineAt: expect.any(Number) }));
     expect(federationMock.remoteThreadSummaries.threadFromPeer).not.toHaveBeenCalled();
@@ -12935,6 +12943,45 @@ describe("app server ipc", () => {
         for (const key of keys) service["prStatusRegistry"].delete(key);
         service["prStatusRegistryLoaded"] = wasLoaded;
         automation.mockRestore();
+      }
+    });
+  });
+
+  it("publishes a base-only update for an open native stack PR once", async () => {
+    const { appServerService: service } = await import("../shell/ipc/app-server");
+    const { measureSqliteWrites } = await import("../state/sqlite-write-metrics");
+    await withRenamedRepositoryStore("native-stack-base-tip-", async ({ store }) => {
+      const pr = githubPr({
+        org: "fixture", repo: "native-stack-base-tip", number: 1, state: "passing", mergeState: "mergeable",
+        url: "https://github.com/fixture/native-stack-base-tip/pull/1",
+        headRefName: "topic", headSha: "a".repeat(40), baseRefName: "main", baseSha: "b".repeat(40),
+        githubStack: { number: 1, position: 1, size: 2 },
+      });
+      const key = buildPullRequestStatusKey(pr);
+      const initial = service["nextPrObservationTimestamp"]();
+      const automation = vi.spyOn(service as unknown as { handlePrAutoDispatchSnapshots: () => Promise<void> },
+        "handlePrAutoDispatchSnapshots").mockResolvedValue(undefined);
+      const discovery = vi.spyOn(service["githubForgeStackDiscovery"], "observe").mockReturnValue(undefined);
+      const poll = (observed: PrSummary) => service["applyPolledPrStatuses"]([observed], service["nextPrObservationTimestamp"]());
+      try {
+        await store.writePrStatusCacheEntries([{ provider: pr.provider, prKey: key, fetchedAt: initial, pr }]);
+        service["rememberPrStatuses"]([pr], initial, "seed");
+        publishLocalEvent.mockClear();
+        const advanced = { ...pr, baseSha: "c".repeat(40) };
+        const first = await measureSqliteWrites(() => poll(advanced));
+        const duplicate = await measureSqliteWrites(() => poll(advanced));
+        expect(first.writes.commits).toBe(1);
+        expect(duplicate.writes.commits).toBe(0);
+        const published = publishLocalEvent.mock.calls.flatMap(([event]) => {
+          const notification = (event as AgentEvent).notification;
+          return notification.method === "pullRequest/status/updated" && notification.params.prKey === key
+            ? [(notification.params.pr as PrSummary).baseSha] : [];
+        });
+        expect(published).toEqual([advanced.baseSha]);
+      } finally {
+        service["prStatusRegistry"].delete(key);
+        automation.mockRestore();
+        discovery.mockRestore();
       }
     });
   });

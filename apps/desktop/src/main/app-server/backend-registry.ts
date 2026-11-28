@@ -577,6 +577,7 @@ import {
   type PwrAgentMessagingHandler,
 } from "../agent-tools/pwragent-messaging-agent-tools";
 import {
+  type LocalThreadOrchestrationRequest,
   PwrAgentFederatedThreadMessageError,
   type PwrAgentFederatedThreadControlHandler,
   type PwrAgentFederatedThreadMessageHandler,
@@ -603,9 +604,11 @@ import {
   toDynamicToolResponse,
 } from "../agent-tools/agent-tool-router";
 import { buildTokenMiserToolDefinitions } from "../agent-tools/token-miser-agent-tools";
+import { buildPwrAgentCapabilityOrientation, CREATE_JOB_MONITOR, ORIENTED_PWRAGENT_TOOLS } from "../agent-tools/pwragent-capability-orientation";
 import {
   buildPwrAgentToolSearchDefinition,
   MESSAGING_EAGER_TOOLS,
+  PWRAGENT_TOOL_SEARCH,
   VOICE_MANAGER_EAGER_TOOLS,
   withPwrAgentToolDiscovery,
 } from "../agent-tools/pwragent-tool-search";
@@ -1713,12 +1716,23 @@ export class DesktopBackendRegistry {
     this.forgeToolBridge.setForgePrToolHandler(handler, preflight);
   }
 
-  publishStackLayer(args: ForgePrToolArgs, context: AgentToolCallContext): Promise<unknown> {
-    return this.forgeToolBridge.gatedForgePrToolHandler("publish_stack_layer", args, context);
+  publishStackLayer(args: ForgePrToolArgs, context: AgentToolCallContext, onApprovalDelivered: () => void): Promise<unknown> {
+    return this.forgeToolBridge.gatedForgePrToolHandler("publish_stack_layer", args, context, onApprovalDelivered);
   }
 
   prepareOperatorPullRequestPolicy(threadId: string, repository: Parameters<ForgeToolBridge["prepareOperatorPullRequestPolicy"]>[1]): Promise<() => void> {
     return this.forgeToolBridge.prepareOperatorPullRequestPolicy(threadId, repository);
+  }
+
+  async trackFactoryPullRequest(threadId: string, url: string, fence: { prepareDispatch(): Promise<void>; assertCurrent(): void }): Promise<boolean> {
+    const result = await this.forgeToolBridge.handleAttachThreadPullRequestInspectionRequest(
+      { backend: "codex", threadId, url }, { forgeUrl: true, ...fence },
+    );
+    return result.ok;
+  }
+
+  prepareFactoryStandingForgePolicy(...args: Parameters<ForgeToolBridge["prepareFactoryStandingForgePolicy"]>): Promise<() => void> {
+    return this.forgeToolBridge.prepareFactoryStandingForgePolicy(...args);
   }
 
   setForgeToolPolicyResolver(resolve: () => ForgeAgentToolPolicy): void {
@@ -2346,6 +2360,7 @@ export class DesktopBackendRegistry {
       generateStructuredObject: (...args: Parameters<typeof this.generateStructuredObject>) => this.generateStructuredObject(...args),
       getActiveTurnForThread: (...args: Parameters<typeof this.getActiveTurnForThread>) => this.getActiveTurnForThread(...args),
       getBackendLaunchpadOptions: (...args: Parameters<typeof this.getBackendLaunchpadOptions>) => this.getBackendLaunchpadOptions(...args),
+      getPendingRequestForThread: (...args: Parameters<typeof this.getPendingRequestForThread>) => this.getPendingRequestForThread(...args),
       projectOutpostLaunchpadSettings: <T extends NavigationLaunchpadDefaults>(settings: T, options?: BackendLaunchpadOptions) =>
         this.projectOutpostLaunchpadSettings(settings, options),
       getCachedThreadSummary: (...args: Parameters<typeof this.getCachedThreadSummary>) => this.getCachedThreadSummary(...args),
@@ -3249,7 +3264,7 @@ export class DesktopBackendRegistry {
   }
 
   async handoffResearchWorker(
-    request: PwrAgentThreadOrchestrationRequest<"handoff_task">,
+    request: LocalThreadOrchestrationRequest<"handoff_task">,
     onCreated: (worker: { backend: AppServerBackendKind; threadId: string }) => void,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     return await this.handleThreadOrchestrationRequest(request, onCreated);
@@ -6860,6 +6875,7 @@ export class DesktopBackendRegistry {
     mcpRegistration?: AcpMcpRegistrationSource;
     hidden?: boolean;
     managedReview?: boolean;
+    taskMonitor?: true;
     requiredAntigravityMode?: string;
   }): Promise<{
     threadId: string;
@@ -6889,6 +6905,7 @@ export class DesktopBackendRegistry {
       additionalMcpRegistration: params.mcpRegistration,
       ...(params.hidden ? { hidden: true } : {}),
       ...(params.managedReview ? { managedReview: true } : {}),
+      ...(params.taskMonitor ? { taskMonitor: true } : {}),
       requiredAntigravityMode: params.requiredAntigravityMode,
     }));
     if (
@@ -9968,6 +9985,7 @@ export class DesktopBackendRegistry {
             ...identity, executionMode: effectiveExecutionMode,
             ...(codexSkillProfile ? { codexSkillProfile } : {}),
             ...(useAgentToolsMcp ? { codexAgentToolsMcp: true } : {}),
+            ...(dynamicTools ? { codexCapabilityToolNames: codexCapabilityToolNames(dynamicTools) } : {}),
           });
           metadata.codexSkillProfile = codexSkillProfile;
         } catch (error) {
@@ -12831,12 +12849,13 @@ export class DesktopBackendRegistry {
             ? { type: "http" as const, url: server.url, headers: Object.fromEntries(server.headers.map(({ name, value }) => [name, value])) }
             : { type: "stdio" as const, command: server.command, args: server.args, env: server.env }]));
           const instructions = providerDeliveredAgentInstructions(await this.getThreadAgentMetadata(params));
+          const orientation = await owned?.readCapabilityOrientation?.();
           const messageOrigin = resolveThreadMessageOrigin(params);
           prepared = {
             ...params, input, model: modelSettings.model, reasoningEffort: modelSettings.reasoningEffort,
             messageOrigin,
             executionMode: params.executionMode ?? overlay?.executionMode,
-            instructions,
+            instructions: [orientation, instructions].filter(Boolean).join("\n\n") || undefined,
             readAgentMemory: this.readAgentMemoryContext.bind(this, { backend: params.backend, threadId: params.threadId }),
             mcpServers,
             ...(this.subAgentMonitorService.taskMonitorForThread(params) ? { strictMcpConfig: true } : {}),
@@ -13246,6 +13265,7 @@ export class DesktopBackendRegistry {
             tokenMiserConfig,
           );
           const agentMemoryContext = await this.readAgentMemoryContext(params);
+          const orientation = await this.codexCapabilityOrientation(params, overlay, dynamicTools);
           const start = () => listingDiagnostics.trace("workflow", { query: "provider-turn-start" }, () => client.startTurn({
             threadId: params.threadId,
             ...(builderRun ? { onFactoryBuilderConfigReplaced: () => {
@@ -13255,6 +13275,7 @@ export class DesktopBackendRegistry {
               params.agentMessages?.map((message) => message.origin) ?? params.agentMessageOrigins),
             input,
             agentMemoryContext,
+            ...(orientation ? { additionalContext: { pwragent_capabilities: { kind: "application", value: orientation } } } : {}),
             ...(pendingMessageContextId ? {
               onInputTextPrepared: (text: string | undefined) => {
                 this.updatePendingThreadMessageText(pendingMessageContextId, text);
@@ -18303,6 +18324,25 @@ export class DesktopBackendRegistry {
     });
   }
 
+  private async codexCapabilityOrientation(
+    params: { backend: AppServerBackendKind; threadId: string },
+    overlay: ThreadOverlayState | undefined,
+    dynamicTools: CodexDynamicToolSpec[] | undefined,
+  ): Promise<string | undefined> {
+    if (params.backend !== "codex" || this.subAgentMonitorService.isTaskMonitorThread(params)) return undefined;
+    const mcp = overlay?.codexAgentToolsMcp === true;
+    const catalog = dynamicTools ? codexCapabilityToolNames(dynamicTools) : overlay?.codexCapabilityToolNames;
+    if (!mcp && !catalog) return undefined;
+    const monitor = (mcp || catalog?.includes(CREATE_JOB_MONITOR)) && await this.isJobMonitorCreationEnabled(params);
+    const search = mcp || (catalog?.includes(PWRAGENT_TOOL_SEARCH) && isAgentToolAdvertisedLocally(PWRAGENT_TOOL_SEARCH));
+    return buildPwrAgentCapabilityOrientation(
+      (name) => isAgentToolAdvertisedLocally(name)
+        && (mcp || catalog?.includes(name) === true)
+        && (name !== CREATE_JOB_MONITOR || monitor === true),
+      search ? "codex" : "codexDirect",
+    );
+  }
+
   private async buildCodexParentDynamicTools(
     tokenMiserEnabled: boolean,
     options: {
@@ -22028,7 +22068,7 @@ export class DesktopBackendRegistry {
   }
 
   private async handleThreadOrchestrationRequest(
-    request: PwrAgentThreadOrchestrationRequest,
+    request: LocalThreadOrchestrationRequest,
     onCreated?: (worker: { backend: AppServerBackendKind; threadId: string }) => void,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     if (request.operation === "attach_thread_directory") {
@@ -24711,6 +24751,14 @@ export class DesktopBackendRegistry {
 }
 
 let registry: DesktopBackendRegistry | null = null;
+
+function codexCapabilityToolNames(catalog: readonly CodexDynamicToolSpec[]): string[] {
+  return catalog.flatMap((entry) => entry.type === "namespace" && entry.name === PWRAGENT_TOOL_NAMESPACE
+    ? entry.tools.filter(({ name }) => (ORIENTED_PWRAGENT_TOOLS.has(name) || name === PWRAGENT_TOOL_SEARCH)
+        && isAgentToolAdvertisedLocally(name))
+      .map(({ name }) => name)
+    : []);
+}
 
 function projectQueuedExecutionMode(entry: {
   mode: ThreadExecutionMode;

@@ -338,24 +338,30 @@ describe("auto-compaction lifecycle", () => {
 
   it("never sends a continuation when a steered turn was cancelled or failed", () => {
     fc.assert(fc.property(opsArb, (ops) => {
-      let abortedSteer = false;
+      let steeredTurnId: string | undefined;
+      const abortedTurns = new Set<string>();
       for (const trace of run(ops)) {
-        if (trace.before.phase === "armed") {
-          abortedSteer = false;
+        if (trace.command?.kind === "steer-compact") {
+          steeredTurnId = trace.command.turnId;
         }
-        if (
-          trace.before.via === "steer"
-          && trace.input.kind === "turn-ended"
-          && trace.input.outcome !== "completed"
-          && (trace.input.turnId === undefined || trace.before.turnId === undefined || trace.input.turnId === trace.before.turnId)
-        ) {
-          abortedSteer = true;
+        if (trace.input.kind === "turn-ended" && trace.input.turnId && trace.input.outcome !== "completed") {
+          abortedTurns.add(trace.input.turnId);
         }
-        if (abortedSteer) {
-          expect(trace.command?.kind).not.toBe("start-continuation");
+        if (trace.command?.kind === "start-continuation") {
+          expect(steeredTurnId).toBeDefined();
+          expect(abortedTurns).not.toContain(steeredTurnId);
         }
       }
-    }));
+    }), {
+      // CI hit a cancelled turn whose unanswered steer was deferred. A later
+      // turn received its own steer and completed compaction successfully.
+      examples: [[[
+        { kind: "start-turn" }, { kind: "fill", used: TRIGGER },
+        { kind: "end-turn", outcome: "cancelled" }, { kind: "defer" },
+        { kind: "start-turn" }, { kind: "fill", used: TRIGGER }, { kind: "accept" },
+        { kind: "fill", used: 0 }, { kind: "end-turn", outcome: "completed" },
+      ]]],
+    });
   });
 
   it("clears compacting immediately without retry or false no-shrink hold when a compaction turn is cancelled or fails", () => {

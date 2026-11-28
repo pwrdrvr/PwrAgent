@@ -6,9 +6,9 @@ const CHECK_LIMIT = 64;
 const query = `query FactoryLanding($owner: String!, $name: String!, $number: Int!, $id: ID!) {
   viewer { id login }
   repository(owner: $owner, name: $name) {
-    id nameWithOwner viewerPermission
+    id nameWithOwner viewerPermission isFork
     pullRequest(number: $number) {
-      id number state isDraft headRefName headRefOid baseRefName
+      id number state isDraft headRefName headRefOid baseRefName authorAssociation
       headRepository { id } baseRepository { id }
       headRef { target { oid } } baseRef { target { oid } }
       labels(first: 32) { nodes { name } pageInfo { hasNextPage } }
@@ -48,6 +48,7 @@ const check = z.discriminatedUnion("__typename", [
 ]);
 const pr = z.object({
   id, number: z.int().positive(), state: z.enum(["OPEN", "CLOSED", "MERGED"]), isDraft: z.boolean(),
+  authorAssociation: z.string().optional(),
   headRefName: id, headRefOid: oid, baseRefName: id, headRef: ref, baseRef: ref,
   headRepository: z.object({ id }).nullable(), baseRepository: z.object({ id }).nullable(),
   labels: z.object({ nodes: z.array(z.object({ name: id })).max(32), pageInfo }),
@@ -71,7 +72,7 @@ const response = z.object({ errors: z.array(z.unknown()).max(0).optional(), data
   viewer: z.object({ id, login: id }),
   repository: z.object({
     id, nameWithOwner: id, viewerPermission: z.enum(["ADMIN", "MAINTAIN", "WRITE", "TRIAGE", "READ"]).nullable(),
-    pullRequest: pr.nullable(),
+    isFork: z.boolean().optional(), pullRequest: pr.nullable(),
   }).nullable(),
 }) });
 
@@ -99,7 +100,7 @@ export async function observeFactoryGithubLanding(
     || pull.headRefName !== identity.branch || pull.baseRefName !== identity.base || pull.headRefOid !== identity.headOid) {
     return { status: "stale" as const, reason: "The published PR identity, head or target branch changed." };
   }
-  return { status: "observed" as const, viewer, permission: repository.viewerPermission, pull };
+  return { status: "observed" as const, viewer, permission: repository.viewerPermission, isFork: repository.isFork, pull };
 }
 
 type Pull = z.infer<typeof pr>;
