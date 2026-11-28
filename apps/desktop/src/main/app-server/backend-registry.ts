@@ -11429,15 +11429,15 @@ export class DesktopBackendRegistry {
     return results.filter(Boolean).length;
   }
 
-  /** Resolves once none of these turns is running, or at the deadline. */
+  /** Resolves once no targeted thread has a registered turn, or at the deadline. */
   async waitForQuietRestartTurns(
     targets: readonly QuietRestartTarget[],
     timeoutMs: number,
   ): Promise<"ended" | "deadline"> {
-    // The target list and unregister notification both use turn registrations.
-    // Codex retains execution metadata past unregister to finish delivering
-    // the terminal event, and clearing that metadata emits no notification.
-    const running = () => targets.some((target) => this.context.turnState.hasRegisteredTurn(target));
+    // A target names one turn to steer. Its thread can have other live turns.
+    // Match the unregister notification's lifetime: Codex retains execution
+    // metadata past unregister while it delivers the terminal event.
+    const running = () => targets.some((target) => this.context.turnState.hasRegisteredTurnForThread(target));
     if (!running()) return "ended";
     let timer: ReturnType<typeof setTimeout> | undefined;
     let unsubscribe: (() => void) | undefined;

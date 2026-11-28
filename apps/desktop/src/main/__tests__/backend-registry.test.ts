@@ -182,6 +182,52 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
+  it.each([
+    { first: "older", waitBeforeCompletion: true },
+    { first: "newer", waitBeforeCompletion: true },
+    { first: "older", waitBeforeCompletion: false },
+    { first: "newer", waitBeforeCompletion: false },
+  ])("waits for both Codex turns when $first completes first (already waiting=$waitBeforeCompletion)", async ({
+    first, waitBeforeCompletion,
+  }) => {
+    const client = new MockBackendClient({});
+    const registry = createDesktopBackendRegistry({
+      codexClient: client, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+    });
+    const threadId = "quiet-restart-thread";
+    const finish = (turnId: string) => client.emit({
+      method: "turn/completed", params: { threadId, turnId, turn: { id: turnId, status: "completed", output: [] } },
+    });
+    try {
+      const live = new Set(["older", "newer"]);
+      for (const turnId of live) {
+        await client.emit({
+          method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress", items: [] } },
+        });
+      }
+      const targets = registry.beginQuietRestart();
+      expect(targets).toEqual([{ backend: "codex", threadId, turnId: "older" }]);
+
+      const ended = vi.fn();
+      const wait = () => {
+        const quiet = registry.waitForQuietRestartTurns(targets, 1_000);
+        void quiet.then(ended);
+        return quiet;
+      };
+      let quiet = waitBeforeCompletion ? wait() : undefined;
+      await finish(first);
+      live.delete(first);
+      quiet ??= wait();
+      await Promise.resolve();
+      // A thread gets one continuation, but every registered turn must finish.
+      expect(ended).toHaveBeenCalledTimes(live.size === 0 ? 1 : 0);
+      for (const turnId of live) await finish(turnId);
+      await expect(quiet).resolves.toBe("ended");
+    } finally {
+      await registry.close();
+    }
+  });
+
   it.each([false, true])("keeps local MCP endpoints open through Codex client close (failure=%s)", async (failure) => {
     const client = new MockBackendClient({ threads: [] });
     const agentMcp = createPdfMcpServerMock();
