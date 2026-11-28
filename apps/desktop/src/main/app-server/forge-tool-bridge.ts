@@ -291,7 +291,12 @@ export class ForgeToolBridge {
     return await this.forgeReadHandler(operation, args, context);
   };
 
-  readonly gatedForgePrToolHandler: ForgePrToolHandler = async (operation, args, context) => {
+  readonly gatedForgePrToolHandler = async (
+    operation: ForgePrToolOperation,
+    args: ForgePrToolArgs,
+    context: AgentToolCallContext,
+    onApprovalRequested?: () => void,
+  ): Promise<unknown> => {
     const group = forgePrToolGroup(operation, args);
     context = this.resolveTaskMonitorForgeContext(context, group === "read");
     this.assertForgeToolAllowed(group, operation);
@@ -303,7 +308,8 @@ export class ForgeToolBridge {
       const prepared = this.forgePrToolPreflight ? await this.forgePrToolPreflight(operation, args, context) : undefined;
       const repository = prepared?.repository ?? args.repository;
       let settled = prepared?.args ?? args;
-      const approval = await this.approveForgeToolWrite(operation, settled, context, group, repository, prepared?.mergeMethods, prepared?.mergeQueue);
+      const approval = await this.approveForgeToolWrite(operation, settled, context, group, repository,
+        prepared?.mergeMethods, prepared?.mergeQueue, onApprovalRequested);
       notes = approval.notes;
       // The operator's pick from the merge menu replaces the settled method.
       if (approval.mergeMethod) settled = { ...settled, method: approval.mergeMethod };
@@ -453,6 +459,7 @@ export class ForgeToolBridge {
     repository?: ForgeRepository,
     mergeMethods?: ForgePrToolPreflightResult["mergeMethods"],
     mergeQueue?: ForgePrToolPreflightResult["mergeQueue"],
+    onApprovalRequested?: () => void,
   ): Promise<{ notes?: ForgeWriteApprovalNotes; mergeMethod?: ThreadTodoMergeMethod }> {
     if (this.isForgePlanTurn(context)) {
       throw new ForgeReadError("plan_mode", claudePlanTurnRefusal(operation));
@@ -635,6 +642,7 @@ export class ForgeToolBridge {
       });
       signal.addEventListener("abort", aborted, { once: true });
       if (signal.aborted) { aborted(); return; }
+      onApprovalRequested?.();
       void this.context.emit({ backend: context.backend, notification }).catch((error) => finish(false, error));
     });
     if (!approved) throw new ForgeReadError("declined", `The operator declined ${operation}. Do not retry it or use the gh or glab CLI instead; ask what they want changed.`);

@@ -222,6 +222,24 @@ describe("ForgeToolBridge", () => {
       expect(github).not.toHaveBeenCalled();
     });
 
+    it("reports a background stack approval before it receives an answer", async () => {
+      const { bridge, pendingServerRequests, github } = commentsBridge();
+      const controller = new AbortController();
+      const onApprovalRequested = vi.fn();
+      const call = bridge.gatedForgePrToolHandler("publish_stack_layer", { number: 9 }, {
+        ...callContext, turnId: undefined, signal: controller.signal,
+      }, onApprovalRequested);
+      const outcome = call.catch((error: unknown) => error);
+
+      await vi.waitFor(() => expect(pendingServerRequests.size).toBe(1));
+      expect(onApprovalRequested).toHaveBeenCalledTimes(1);
+      const timeout = new DOMException("Approval timed out", "TimeoutError");
+      controller.abort(timeout);
+      await expect(outcome).resolves.toBe(timeout);
+      expect(github).not.toHaveBeenCalled();
+      expect(pendingServerRequests.size).toBe(0);
+    });
+
     it("refuses every write in a Codex plan turn before asking", async () => {
       const policy = structuredClone(DEFAULT_FORGE_AGENT_TOOL_POLICY);
       policy.access.comments = "allow";
