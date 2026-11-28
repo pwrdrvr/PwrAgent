@@ -4101,7 +4101,7 @@ class DesktopAppServerService {
       const parentHead = parent && this.prStatusRegistry.get(getPrStatusKey({
         provider: pr.provider, org: pr.org, repo: pr.repo, number: parent.number,
       }))?.pr.headSha;
-      const signature = JSON.stringify([stack.key, next.unsettled, pr.headSha, pr.baseRefName, parent?.lifecycleState, parentHead]);
+      const signature = JSON.stringify([stack.key, next.unsettled, next.localHead, pr.headSha, pr.baseRefName, parent?.lifecycleState, parentHead]);
       if (attempt && "signature" in attempt && attempt.signature === signature && (attempt.retryAfter ?? Infinity) > Date.now()) return;
       const ref = parsePullRequestReferenceUrl(pr.url);
       if (ref?.kind !== "github") return;
@@ -4109,13 +4109,13 @@ class DesktopAppServerService {
       this.stackPublishActive.set(key, controller);
       this.stackPublishAttempts.set(key, { signature });
       if (this.stackPublishAttempts.size > 1024) this.stackPublishAttempts.delete(this.stackPublishAttempts.keys().next().value!);
-      let approvalRequested = false;
+      let approvalDelivered = false;
       try {
         const result = await registry.publishStackLayer({
           number: pr.number, expectedHeadSha: pr.headSha,
           repository: { provider: "github", host: ref.provider, owner: ref.org, repo: ref.repo },
         }, { ...actor, transport: "mcp", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]) },
-        () => { approvalRequested = true; });
+        () => { approvalDelivered = true; });
         if (result && typeof result === "object" && "pushed" in result && result.pushed === true) {
           this.stackPublishAwaitingObservation.set(key, pr.headSha);
           if (this.stackPublishAwaitingObservation.size > 1024) {
@@ -4125,10 +4125,10 @@ class DesktopAppServerService {
       } catch (error) {
         if (error instanceof ForgeReadError && error.code === "declined") {
           this.stackPublishAttempts.set(key, { declinedHead: pr.headSha });
-        } else if (!approvalRequested) {
+        } else if (!approvalDelivered) {
           this.stackPublishAttempts.set(key, { signature, retryAfter: Date.now() + 30_000 });
         }
-        // Once an approval was shown, keep the attempt recorded until its
+        // Once an approval was delivered, keep the attempt recorded until its
         // evidence changes, including when it timed out or the write failed.
         this.prActivity.record({
           category: "repair", source: "Stack publishing", tone: "warning", prKeys: [key], threadKeys: [next.thread.key],

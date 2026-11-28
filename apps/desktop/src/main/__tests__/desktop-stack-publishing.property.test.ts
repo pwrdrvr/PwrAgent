@@ -85,8 +85,8 @@ function startPublishPolling(failure: Error, requestApproval = false) {
   const service = initializeDesktopAppServerService();
   service["ownerNavigationActive"] = true;
   service["backgroundPrPollingEnabled"] = true;
-  publishStackLayer.mockReset().mockImplementation(async (_args, _context, onApprovalRequested?: () => void) => {
-    if (requestApproval) onApprovalRequested?.();
+  publishStackLayer.mockReset().mockImplementation(async (_args, _context, onApprovalDelivered?: () => void) => {
+    if (requestApproval) onApprovalDelivered?.();
     throw failure;
   });
 
@@ -109,12 +109,13 @@ function startPublishPolling(failure: Error, requestApproval = false) {
   };
 
   let fetchedAt = 0;
-  return async (parentHead: number, childHead = firstChildHead) => {
+  return async (parentHead: number, childHead = firstChildHead, localHead?: string) => {
     const parent: PrSummary = {
       ...upperPr, number: 1, url: "https://github.com/fixture/stack/pull/1",
       headRefName: "lower", baseRefName: "main", headSha: parentHead.toString(16).padStart(40, "0"),
     };
     const child = { ...upperPr, headSha: childHead };
+    upper.localHead = localHead;
     service["rememberPrStatuses"]([parent, child], ++fetchedAt, "background-poll");
     await service["advanceStackFromObservation"](child, stack, upper);
   };
@@ -174,6 +175,29 @@ it("does not ask again after an approved background publish fails", async () => 
 
 it("does not ask again after a background approval times out", async () => {
   await checkApprovalObservations([180_000], new DOMException("Approval timed out", "TimeoutError"));
+});
+
+async function checkLocalHeadObservations(localHeads: readonly number[]) {
+  const observe = startPublishPolling(new DOMException("Approval timed out", "TimeoutError"), true);
+  let previousHead: number | undefined;
+  let expectedAttempts = 0;
+  for (const head of localHeads) {
+    await observe(1, firstChildHead, head.toString(16).padStart(40, "0"));
+    if (head !== previousHead) expectedAttempts += 1;
+    expect(publishStackLayer).toHaveBeenCalledTimes(expectedAttempts);
+    previousHead = head;
+  }
+}
+
+it("asks for a new local layer tip after an earlier approval timed out", async () => {
+  await checkLocalHeadObservations([1, 1, 2, 2]);
+});
+
+it("distinguishes local tip updates from redelivered observations", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.boolean(), { minLength: 2, maxLength: 16 }), (commits) => {
+    let head = 1;
+    return checkLocalHeadObservations([head, ...commits.map((commit) => commit ? ++head : head)]);
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 });
 
 it("requests at most one approval across redeliveries of an unchanged observation", async () => {

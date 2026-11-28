@@ -744,6 +744,7 @@ async function projectCatalogLayers(input: {
     ]);
     return {
       branch: branch.branch, parent: parent.branch, role: binding.role,
+      ...(localHead ? { localHead } : {}),
       ...(retargeted ? { activeBase: activeParent.branch } : {}),
       health: retargeted && branch.base !== parentTip && !branch.pullRequest?.merged ? "parent_merged" : stackLayerHealth({
         branch,
