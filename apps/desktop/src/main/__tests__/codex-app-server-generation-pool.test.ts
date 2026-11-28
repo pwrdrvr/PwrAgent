@@ -86,6 +86,40 @@ describe("Codex app server generations", () => {
     expect(fixture.gen(1).state.retired).toBe(false);
   });
 
+  async function expectQuietThreadMigration(threadCount: number): Promise<void> {
+    const info = vi.fn();
+    const fixture = poolFixture({ logger: { info, warn: vi.fn() } });
+    try {
+      const busy = (await fixture.pool.startThread({})).threadId;
+      await fixture.pool.startTurn({ threadId: busy, input: [] });
+      const idle = [];
+      for (let index = 0; index < threadCount; index += 1) {
+        idle.push((await fixture.pool.startThread({})).threadId);
+      }
+
+      fixture.select("/selected/codex");
+      await fixture.pool.rolloverAppServer({ selection: 1 });
+      for (const threadId of idle) {
+        await fixture.pool.readThread({ threadId });
+      }
+
+      expect(fixture.gen(2).calls.map((entry) => entry.threadId)).toEqual(idle);
+      expect(fixture.gen(1).released).toEqual(idle);
+      // Info describes the generation replacement once, independent of its inventory.
+      expect(info.mock.calls.map(([message]) => message)).toEqual(["Codex app server generation replaced"]);
+    } finally {
+      await fixture.pool.close();
+    }
+  }
+
+  it.each([1, 626])("keeps generation info logging bounded when %i idle threads move", expectQuietThreadMigration);
+
+  it("emits the same info records for different draining inventories", async () => {
+    await fc.assert(fc.asyncProperty(fc.integer({ min: 1, max: 30 }), expectQuietThreadMigration), {
+      numRuns: 5,
+    });
+  });
+
   it("keeps a thread with process-bound owner work on the old process, but not one with only queued input", async () => {
     const fixture = poolFixture();
     const terminal = (await fixture.pool.startThread({})).threadId;
