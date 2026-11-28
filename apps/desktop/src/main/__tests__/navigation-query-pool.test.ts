@@ -4,6 +4,7 @@ import type {
   NavigationQueryPage,
   NavigationQueryRequest,
   NavigationLaunchpadConfigResponse,
+  NavigationSelectedDetailResponse,
 } from "@pwragent/shared/contracts/navigation";
 import { NavigationQueryPool } from "../app-server/navigation-query-pool";
 
@@ -23,6 +24,80 @@ const page: NavigationQueryPage = {
   entries: [],
   complete: true,
 };
+
+function threadLinkRequest(threadId: string): NavigationQueryRequest {
+  return { ...request, consumer: "exact-link", query: { kind: "exact", identities: [{ backend: "codex", threadId }] } };
+}
+
+async function checkThreadLinkContention(linkCount: number, ownerOffset: number) {
+  const pool = new NavigationQueryPool();
+  const releases: Array<() => void> = [];
+  let holdLinks = true;
+  const links = Array.from({ length: linkCount }, (_, i) => pool.read({
+    consumerId: `link-${i}`,
+    request: threadLinkRequest(`thread-${ownerOffset + i}`),
+    load: () => holdLinks
+      ? new Promise<NavigationQueryPage>((resolve) => { releases.push(() => resolve(page)); }) : Promise.resolve(page),
+  }));
+  try {
+    expect(releases.length).toBeLessThanOrEqual(4);
+    const foreground = vi.fn(async () => page);
+    const sidebar = pool.read({ consumerId: "sidebar", request, load: foreground });
+    const ref = { backend: "codex" as const, threadId: "selected" };
+    const detail: NavigationSelectedDetailResponse = { protocol: 2, ref, readiness: "ready", identity: "present", revision: "stack" };
+    const readDetail = vi.fn(async () => detail);
+    const stack = pool.readExact({ kind: "detail", consumerId: "stack", ref,
+      identity: ref.threadId, operation: "stack", detailResource: "stackLayers", load: readDetail });
+    expect(foreground).toHaveBeenCalledOnce();
+    expect(readDetail).toHaveBeenCalledOnce();
+    await Promise.all([sidebar, stack]);
+  } finally {
+    holdLinks = false;
+    releases.forEach((release) => release());
+    await Promise.allSettled(links);
+    links.forEach((_, i) => pool.release(`link-${i}`));
+    pool.release("sidebar");
+    pool.release("stack");
+  }
+}
+
+it("admits a sidebar page during a burst of passive thread-link reads", async () => {
+  await checkThreadLinkContention(8, 0);
+});
+
+it("keeps capacity available after passive callers time out while their owner reads finish", async () => {
+  vi.useFakeTimers();
+  const pool = new NavigationQueryPool({ onDiagnosticWarning: () => {} });
+  const releases: Array<() => void> = [];
+  try {
+    const links = Array.from({ length: 4 }, (_, i) => pool.read({
+      consumerId: `expired-${i}`,
+      request: { ...threadLinkRequest(`expired-${i}`), deadlineAt: Date.now() + 20 },
+      load: () => new Promise<NavigationQueryPage>((resolve) => { releases.push(() => resolve(page)); }),
+    }));
+    const expired = Promise.allSettled(links);
+    await vi.advanceTimersByTimeAsync(21);
+    expect((await expired).map(({ status }) => status)).toEqual(Array(4).fill("rejected"));
+    expect(pool.getBudgetUsage().activeReads).toBe(4);
+    const queuedLoad = vi.fn(async () => page);
+    const queued = pool.read({ consumerId: "queued", request: threadLinkRequest("queued"), load: queuedLoad });
+    const sidebar = pool.read({ consumerId: "sidebar", request, load: async () => page });
+    await expect(sidebar).resolves.toEqual(page);
+    expect(queuedLoad).not.toHaveBeenCalled();
+    releases.splice(0).forEach((release) => release());
+    await expect(queued).resolves.toEqual(page);
+  } finally {
+    releases.forEach((release) => release());
+    await vi.advanceTimersByTimeAsync(0);
+    vi.useRealTimers();
+  }
+});
+
+it("bounds passive navigation occupancy across link bursts", async () => {
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 8, max: 40 }), fc.nat(), checkThreadLinkContention), {
+    numRuns: Number(process.env.MBT_RUNS ?? 5),
+  });
+});
 
 describe("NavigationQueryPool", () => {
   it("bounds coalesced waiters even when all requests reuse one consumer token", async () => {

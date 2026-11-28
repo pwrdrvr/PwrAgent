@@ -2769,6 +2769,14 @@ export type NavigationQueryRequest = {
   retainedRange?: { revision: string; ownerEpoch: string; start: number; count: number };
 };
 
+/** Transcript chips and their hover cards need thread facts, without sidebar enrichment. */
+export function isThreadLinkNavigationQuery(request: {
+  query: NavigationQuery;
+  consumer?: NavigationQueryConsumerClass;
+}): boolean {
+  return request.consumer === "exact-link" && request.query.kind === "exact";
+}
+
 export type NavigationQueryPlacement =
   | { kind: "root" }
   | { kind: "child"; parent: NavigationIdentity };

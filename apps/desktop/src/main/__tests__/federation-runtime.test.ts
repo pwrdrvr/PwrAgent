@@ -1234,7 +1234,7 @@ describe("DesktopFederationRuntime", () => {
 
       expect(materialize).toHaveBeenCalledTimes(1);
       expect(parentQuery).toHaveBeenCalledWith({ scope: "remote", instanceId: "parent-peer" }, expect.objectContaining({
-        protocol: 2, consumer: "exact-link", inventory: "owner", pageSize: 1,
+        protocol: 2, consumer: "remote-window", inventory: "owner", pageSize: 1,
         query: { kind: "exact", identities: [{ backend: "codex", threadId: "parent", ownerInstanceId: "parent-peer" }], includeAncestry: false },
       }), expect.objectContaining({ signal: expect.any(AbortSignal), deadlineAt: expect.any(Number) }));
       expect(threadFromPeer).not.toHaveBeenCalled();

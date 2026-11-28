@@ -1971,6 +1971,12 @@ it("never requests stack projection for composer mention queries", () => {
   }
 });
 
+it("reserves stack discovery for consumers that render it", () => {
+  const query: NavigationQueryRequest["query"] = { kind: "exact", identities: [{ backend: "codex", threadId: "t1" }] };
+  expect(navigationQueryShowsStacks(query, "exact-link")).toBe(false);
+  expect(navigationQueryShowsStacks(query, "main-sidebar")).toBe(true);
+});
+
 it.each([true, false])("bounds cold and repeated navigation stack discovery with worktree config %s", async (extension) => {
   const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-navigation-stack-fleet-")));
   const restoreGit = isolateProcessGitEnvironment();

@@ -11,7 +11,7 @@ import type {
   NavigationQueueProjection,
 } from "@pwragent/shared/contracts/navigation";
 import type { ListScheduledThreadActionsResponse } from "@pwragent/shared/contracts/scheduled-thread-actions";
-import { NAVIGATION_QUERY_MAX_RESULT_BYTES } from "@pwragent/shared/contracts/navigation";
+import { isThreadLinkNavigationQuery, NAVIGATION_QUERY_MAX_RESULT_BYTES } from "@pwragent/shared/contracts/navigation";
 import { navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
 import { navigationQueryKey } from "@pwragent/owner-core/navigation-query-projection";
 import { getMainLogger } from "../log";
@@ -21,9 +21,13 @@ const MAX_QUERIES = 8;
 const MAX_EXACT_RESOURCES = 32;
 const MAX_RETAINED_BYTES = 64 * 1024 * 1024;
 const MAX_ACTIVE_READS = 8;
+// Each query can hold one physical slot. Leave room in both budgets for
+// navigation driven by the operator when a transcript mounts many links.
+const MAX_THREAD_LINK_QUERIES = 4;
 const DEADLINE_MS = 10_000;
 const MAX_PENDING_READS = 256;
 const MAX_CONSUMERS = 256;
+const NON_LINK_ADMISSION_RESERVE = 32;
 const DEFAULT_SLOW_READ_THRESHOLD_MS = 2_000;
 const BUSY_WARNING_COOLDOWN_MS = 1_000;
 const navigationPoolLog = getMainLogger("pwragent:navigation-pool");
@@ -51,6 +55,7 @@ type Read = {
 
 type Query = {
   kind: "query" | keyof ExactResources;
+  threadLink: boolean;
   ownerKey: string;
   threadKey?: string;
   active: boolean;
@@ -110,6 +115,7 @@ export class NavigationQueryPool {
       kind: "query",
       queryKind: params.request.query.kind,
       consumer: params.request.consumer,
+      threadLink: isThreadLinkNavigationQuery(params.request),
       ownerKey: ownerKey(params.request.federationTarget),
       // Mention reads omit stack projection even when their query matches a full navigation read.
       key: JSON.stringify(["query", params.scopeKey ?? "renderer", params.request.federationTarget ?? { scope: "local" },
@@ -131,6 +137,7 @@ export class NavigationQueryPool {
     identity: string;
     operation: string;
     deadlineAt?: number;
+    detailResource?: "stackLayers";
     load: Load<ExactResources[K]>;
   }): Promise<ExactResources[K]> {
     return this.readOperation({ ...params, queryKind: params.kind, ownerKey: ownerKey(params.owner),
@@ -154,6 +161,8 @@ export class NavigationQueryPool {
     kind: Query["kind"];
     queryKind?: string;
     consumer?: string;
+    threadLink?: boolean;
+    detailResource?: "stackLayers";
     ownerKey: string;
     threadKey?: string;
     consumerId: string;
@@ -168,6 +177,7 @@ export class NavigationQueryPool {
       kind: params.kind,
       ...(params.queryKind ? { queryKind: params.queryKind } : {}),
       ...(params.consumer ? { consumer: params.consumer } : {}),
+      ...(params.detailResource ? { detailResource: params.detailResource } : {}),
       elapsedMs: Math.max(0, Date.now() - startedAt),
       ...(observedRead?.startedAt !== undefined ? { waitMs: Math.max(0, observedRead.startedAt - startedAt) } : {}),
       activeReads: this.activeReads,
@@ -194,8 +204,9 @@ export class NavigationQueryPool {
       });
     const consumers = new Set(this.consumerKeys.keys());
     const pendingAdmissions = [...this.admissions.values()].reduce((count, entries) => count + entries.size, 0);
-    if ((!consumers.has(params.consumerId) && consumers.size >= MAX_CONSUMERS)
-      || this.pendingReads + pendingAdmissions >= MAX_PENDING_READS) {
+    const reserve = params.threadLink ? NON_LINK_ADMISSION_RESERVE : 0;
+    if ((!consumers.has(params.consumerId) && consumers.size >= MAX_CONSUMERS - reserve)
+      || this.pendingReads + pendingAdmissions >= MAX_PENDING_READS - reserve) {
       const error = new NavigationQueryError("navigation_busy", "Navigation demand budget is occupied.");
       this.reportDiagnostic("navigation query busy", diagnosticFields("error", { reason: error.message }));
       throw error;
@@ -231,22 +242,25 @@ export class NavigationQueryPool {
       while (!query) {
         this.evictUnused();
         const isQuery = params.kind === "query";
-        let occupied = [...this.queries.values()].filter((entry) => (entry.kind === "query") === isQuery).length;
-        if (occupied >= (isQuery ? MAX_QUERIES : MAX_EXACT_RESOURCES)) {
+        const entries = [...this.queries.values()].filter((entry) => (entry.kind === "query") === isQuery);
+        const linkLimitReached = params.threadLink && entries.filter((entry) => entry.threadLink).length >= MAX_THREAD_LINK_QUERIES;
+        let atLimit = linkLimitReached || entries.length >= (isQuery ? MAX_QUERIES : MAX_EXACT_RESOURCES);
+        if (atLimit) {
           // Mounted views own their displayed pages and owner cursors. An idle
           // process cache entry must not reserve admission for their lifetime.
           // Preserve consumer leases separately so eviction cannot bypass the
           // consumer budget or cancel physical work still in progress.
           for (const [idleKey, idle] of this.queries) {
-            if ((idle.kind === "query") !== isQuery || idle.active || idle.reads.size || idle.overtaken.size) continue;
+            if ((idle.kind === "query") !== isQuery || (linkLimitReached && !idle.threadLink)
+              || idle.active || idle.reads.size || idle.overtaken.size) continue;
             for (const page of idle.pages.values()) this.retainedBytes -= page.bytes;
             this.queries.delete(idleKey);
-            occupied -= 1;
+            atLimit = false;
             break;
           }
         }
-        if (occupied < (isQuery ? MAX_QUERIES : MAX_EXACT_RESOURCES)) {
-          query = { kind: params.kind, ownerKey: params.ownerKey, threadKey: params.threadKey,
+        if (!atLimit) {
+          query = { kind: params.kind, threadLink: params.threadLink === true, ownerKey: params.ownerKey, threadKey: params.threadKey,
             active: false, invalidationSequence: 0, consumers: new Set(), pages: new Map(), reads: new Map(), overtaken: new Set() };
           this.queries.set(key, query);
           break;

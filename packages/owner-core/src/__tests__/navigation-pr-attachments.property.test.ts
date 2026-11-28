@@ -1,7 +1,8 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
-import { buildPullRequestStatusKey, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
-import { projectNavigationQuery } from "../navigation-query-projection";
+import { describe, expect, it, vi } from "vitest";
+import { buildPullRequestStatusKey, type NavigationQueryRequest, type NavigationThreadSummary, type PrSummary } from "@pwragent/shared/contracts/navigation";
+import { createNavigationQuerySnapshot, projectNavigationQuery } from "../navigation-query-projection";
+import { NavigationQueryStore } from "../navigation-query-store";
 
 function preview(prs: PrSummary[], stackLeadPrKey?: string) {
   const thread: NavigationThreadSummary = {
@@ -25,6 +26,29 @@ function pullRequest(index: number, state: PrSummary["state"]): PrSummary {
 }
 
 describe("navigation PR attachment previews", () => {
+  it("hydrates thread links without validating PRs and keeps the full sidebar answer separate", async () => {
+    const pr = pullRequest(0, "passing");
+    const thread: NavigationThreadSummary = {
+      id: "thread", source: "codex", title: "Thread", titleSource: "derived",
+      linkedDirectories: [], inbox: { inInbox: false }, prs: [pr],
+    };
+    const index = createNavigationQuerySnapshot({ threads: [thread], directories: [] });
+    const store = new NavigationQueryStore();
+    const lookup = { loadIndex: async () => index, scopeKey: "desktop" };
+    const read = vi.fn(async () => [[pr]]);
+    const pullRequests = { read, verify: vi.fn(async () => [[pr]]) };
+    const request: NavigationQueryRequest = { protocol: 2, consumer: "exact-link",
+      query: { kind: "exact", identities: [{ backend: "codex", threadId: thread.id }] } };
+    const link = await store.readPage({ ...lookup, request, pullRequests });
+    expect(link.entries[0]?.row.title).toBe(thread.title);
+    expect(link.entries[0]?.row.prs).toBeUndefined();
+    expect(read).not.toHaveBeenCalled();
+    const sidebar = await store.readPage({ ...lookup, request: { ...request, consumer: "main-sidebar" }, pullRequests });
+    expect(sidebar.queryKey).not.toBe(link.queryKey);
+    expect(sidebar.entries[0]?.row.prs).toEqual([pr]);
+    expect(read).toHaveBeenCalledOnce();
+  });
+
   it("keeps a compact preview, reports the full count, and surfaces the only open PR", () => {
     fc.assert(fc.property(
       fc.integer({ min: 17, max: 128 }),
