@@ -561,7 +561,10 @@ export class LiveNavigationIndex {
         this.gaps.add(change.backend);
         continue;
       }
-      const base = change.listing ?? (cached && (!previous || change.discovered) ? compact(cached) : previous!);
+      // A provider can replay thread/started when resuming a known thread.
+      // A point summary can refresh its activity, but discovery owns its
+      // creation time and checkout placement until a directory change arrives.
+      const base = change.listing ?? previous ?? compact(cached!);
       const provider = { ...base, ...change.provider };
       if (fresh && change.activity && !change.provider?.title) {
         provider.title = fresh.title;

@@ -17,6 +17,8 @@ export type NavigationPageState = {
   pendingSequence: number;
   stale: boolean;
   error?: string;
+  /** Exact ancestry cannot supply presentation after a failed authority read. */
+  ancestryWithdrawn?: boolean;
   rebaselineRequired?: boolean;
 };
 
@@ -115,6 +117,11 @@ export function isNavigationPeerUnavailable(message: string | undefined): boolea
     || message.includes("FEDERATION_PEER_UNAVAILABLE")));
 }
 
+/** Busy replies report admission or a deadline, with no observation of the thread. */
+export function navigationReadWasBusy(message: string): boolean {
+  return message.includes("[navigation_busy]");
+}
+
 function mergeEntries(
   previous: readonly NavigationQueryEntry[],
   incoming: readonly NavigationQueryEntry[],
@@ -190,7 +197,7 @@ export function applyNavigationPage(params: {
       },
     };
   }
-  return { ...state, page, stale: false, error: undefined, rebaselineRequired: false };
+  return { ...state, page, stale: false, error: undefined, rebaselineRequired: false, ancestryWithdrawn: undefined };
 }
 
 export function isNavigationCursorExpired(error: unknown): boolean {
@@ -290,7 +297,10 @@ export function failNavigationPageRead(
   if (sequence !== state.pendingSequence) return state;
   const message = error instanceof Error ? error.message : String(error);
   const expired = isNavigationCursorExpired(error) || isNavigationAnchorMissing(error);
-  return { ...state, stale: Boolean(state.page), error: message, rebaselineRequired: state.rebaselineRequired || expired };
+  const ancestryWithdrawn = state.ancestryWithdrawn
+    || (state.request.query.kind === "exact" && state.request.query.ancestryScope === "directory" && !navigationReadWasBusy(message));
+  return { ...state, stale: Boolean(state.page), error: message, rebaselineRequired: state.rebaselineRequired || expired,
+    ...(ancestryWithdrawn ? { ancestryWithdrawn } : {}) };
 }
 
 export function selectNavigationIdentity(

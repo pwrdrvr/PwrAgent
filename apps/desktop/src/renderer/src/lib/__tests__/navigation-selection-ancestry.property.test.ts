@@ -99,6 +99,41 @@ it("does not present another owner's current exact page after the window target 
   finally { controller.dispose(); }
 });
 
+it("keeps an admitted off-page pin through a busy exact refresh at turn start", async () => {
+  const selected = ref("child");
+  const population = [thread("parent"), thread("child", "parent")];
+  const registry = { directories: [directory], threads: population };
+  const demand = new Map([["selected-viewer-mount", exact(selected.threadId)]]);
+  let outcome: "present" | "busy" | "denied" | "absent" = "present";
+  const controller = new NavigationWindowQueries({
+    getNavigationQueryPage: async (request) => {
+      if (outcome === "busy") throw new Error("[navigation_busy] Navigation read cancelled or its deadline expired.");
+      if (outcome === "denied") throw new Error("Permission denied.");
+      return navigationQueryFixture(request, outcome === "absent" ? { ...registry, threads: [] } : registry);
+    },
+  });
+  const refresh = async (next: typeof outcome) => {
+    outcome = next;
+    controller.invalidate();
+    await controller.refresh(undefined, undefined, true);
+  };
+  const presented = () => controller.selectionAncestry(selected, undefined, controller.getSnapshot());
+  try {
+    controller.setDemand(demand);
+    await controller.refresh();
+    const accepted = presented();
+    expect(accepted?.entries.find(({ placement }) => placement.kind === "root")?.row.id).toBe("parent");
+    await refresh("busy");
+    expect(presented()).toBe(accepted);
+    await refresh("denied");
+    expect(presented()).toBeUndefined();
+    await refresh("busy");
+    expect(presented()).toBeUndefined();
+    await refresh("absent");
+    expect(presented()?.entries).toEqual([]);
+  } finally { controller.dispose(); }
+});
+
 it.each([6, 12].flatMap((count) => [false, true].map((cachedEmpty) => ({ count, cachedEmpty }))))(
   "borrows bounded ancestry with $count children, cachedEmpty=$cachedEmpty, and zero additional reads", async ({ count, cachedEmpty }) => {
   const population = [thread("parent"), ...Array.from({ length: count }, (_, i) => thread(`child-${i}`, "parent"))];

@@ -6,6 +6,7 @@ import type { NavigationQueryPage, NavigationQueryRequest, NavigationThreadSumma
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import { appendViewerNavigationPins } from "../app-server/navigation-viewer-pins";
 import { buildDirectorySummaries } from "@pwragent/shared/directory-navigation";
+import { buildTierPinRanks } from "@pwragent/shared/thread-pins";
 import { expandNavigationRemoteOwner, navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
@@ -524,6 +525,148 @@ it("applies a single-row IPC patch to the mounted renderer page", async () => {
     expect(mounted.entries).toHaveLength(4);
     expect(mounted.entries.find((entry) => entry.row.id === "b")?.row.title).toBe("renamed");
   } finally { window.dispose(); f.close(); }
+});
+
+type TurnStartScenario = {
+  depth: number;
+  hasChildren?: boolean;
+  pin: "none" | "pinned" | "kept" | "tied";
+  pinsOnTop: boolean;
+  resume: "none" | "same-summary" | "partial-summary";
+  delivery: "status-first" | "turn-first" | "coalesced";
+  activity?: boolean;
+};
+
+async function replayTurnStart({ depth, hasChildren, pin, pinsOnTop, resume, delivery, activity }: TurnStartScenario) {
+  const store = new NavigationQueryStore();
+  let pointSummary: AppServerThreadSummary | undefined;
+  const f = fixture((event) => store.observeAttentionEvent(event), false, async () => pointSummary);
+  const wire = new NavigationWindowPageDeltas();
+  const window = new NavigationWindowQueries({ getNavigationQueryPage: async (request, consumer) => {
+    const { windowPageBase, ...ownerRequest } = request;
+    const page = await store.readPage({ incremental: true, scopeKey: "viewer", request: ownerRequest, loadIndex: () => f.live.read() });
+    return wire.encode(consumer!, windowPageBase ?? "", page);
+  } });
+  try {
+    const root = f.providers.get("a")!;
+    root.projectKey = "/project";
+    root.createdAt = 1;
+    const pinRank = pin === "kept" ? buildTierPinRanks(["a"], true).a
+      : pin === "tied" ? "2048" : pin === "pinned" ? "1024" : undefined;
+    f.overlays.set("a", { pinnedRank: pinRank, inbox: { inInbox: true } });
+    f.overlays.set("b", { pinnedRank: "2048", inbox: { inInbox: true } });
+    f.providers.get("b")!.threadStatus = "active";
+    f.providers.get("b")!.updatedAt = 4;
+    const chain = [root];
+    for (let level = 1; level <= depth + Number(hasChildren ?? false); level++) {
+      const parent = chain[level - 1]!;
+      const child = { ...root, id: `child-${level}`, createdAt: level + 1 };
+      const sibling = { ...child, id: `sibling-${level}`, createdAt: level + 2 };
+      for (const row of [child, sibling]) {
+        f.providers.set(row.id, row);
+        f.overlays.set(row.id, { parentThreadId: parent.id, parentThreadBackend: "codex", inbox: { inInbox: false } });
+      }
+      f.overlays.set(parent.id, { ...f.overlays.get(parent.id), subthreadOrder: [sibling.id, child.id] });
+      chain.push(child);
+    }
+    const thread = chain[depth]!;
+    const threadId = thread.id;
+    const directoryKey = (await f.live.read()).directories.find(({ path }) => path === "/project")!.key;
+    const ref = (threadId: string) => ({ backend: "codex" as const, threadId });
+    const queries = new Map<string, NavigationQueryRequest["query"]>([
+      ["project pins", { kind: "directory", directoryKey, roots: "pinned" }],
+      ["project unpinned", { kind: "directory", directoryKey, roots: "unpinned" }],
+      ["Updated", { kind: "lens", lens: "inbox", ...(pinsOnTop ? { roots: "unpinned" } : {}) }],
+      ["Created", { kind: "lens", lens: "recents", ...(pinsOnTop ? { roots: "unpinned" } : {}) }],
+      ["Attention", { kind: "lens", lens: "attention" }],
+      ["Attention running", { kind: "lens", lens: "attention", attention: "active" }],
+      ["Attention review", { kind: "lens", lens: "attention", attention: "review" }],
+      ["Drafts", { kind: "exact", identities: [ref(threadId), ref("c")], includeAncestry: true }],
+    ]);
+    if (pinsOnTop) {
+      queries.set("Updated pins", { kind: "lens", lens: "inbox", roots: "pinned" });
+      queries.set("Created pins", { kind: "lens", lens: "recents", roots: "pinned" });
+    }
+    for (const parent of chain.slice(0, -1)) {
+      queries.set(`project tray ${parent.id}`, { kind: "children", directoryKey, parent: ref(parent.id) });
+      queries.set(`tray ${parent.id}`, { kind: "children", parent: ref(parent.id) });
+    }
+    window.setDemand(new Map([...queries].map(([id, query]) => [id, { protocol: 2, consumer: "main-sidebar", inventory: "viewer",
+      attentionView: { id: "turn-start", promoteOnTurnEnd: true }, pageSize: 100, query }])));
+    await window.refresh();
+    const placements = () => Object.fromEntries([...window.getSnapshot().resources].map(([id, { state }]) =>
+      [id, state.page?.entries.map(({ row, placement }) => [row.id, placement])]));
+    const before = placements();
+    const stable = (observed: typeof before) => Object.fromEntries(Object.entries(observed)
+      .filter(([id]) => !id.startsWith("Attention") && !(id === "Updated" && activity)));
+    const expected = stable(before);
+    const publications: ReturnType<typeof placements>[] = [];
+    const unsubscribe = window.subscribe(() => { publications.push(placements()); });
+    const emit = (notification: AgentEvent["notification"]) => {
+      f.emit(notification);
+      window.invalidate(undefined, undefined, { backend: "codex", notification });
+    };
+    const refresh = async () => {
+      await window.refresh(undefined, undefined, true);
+      for (const publication of publications.splice(0)) expect(stable(publication)).toEqual(expected);
+    };
+    const status = { method: "thread/status/changed" as const, params: { threadId, status: { type: "active" as const } } };
+    const started = { method: "turn/started" as const, params: { threadId, turn: { id: "turn" } } };
+    const checkAttention = () => {
+      const pages = placements();
+      expect(pages["Attention running"]?.map(([id]) => id)).toEqual([threadId, "b"]);
+      expect(pages["Attention review"]?.map(([id]) => id)).toEqual(depth === 0 ? [] : ["a"]);
+      expect(pages.Attention?.map(([id]) => id)).toEqual(depth === 0 ? ["a", "b"] : [threadId, "b", "a"]);
+    };
+    try {
+      if (resume !== "none") {
+        // A resume can replay thread/started. The point summary can lack the
+        // worktree/link fields the listing used to place this existing thread.
+        pointSummary = { ...thread, ...(activity ? { updatedAt: 10 } : {}),
+          ...(resume === "partial-summary" ? { createdAt: undefined, projectKey: undefined, linkedDirectories: [] } : {}) };
+        emit({ method: "thread/started", params: { threadId } });
+        if (delivery !== "coalesced") await refresh();
+      }
+      const events = delivery === "status-first" ? [status, started, status] : [started, status, started];
+      for (const notification of events) {
+        emit(notification);
+        if (delivery !== "coalesced") {
+          await refresh();
+          checkAttention();
+        }
+      }
+      if (delivery === "coalesced") await refresh();
+      checkAttention();
+    } finally { unsubscribe(); }
+    const after = placements();
+    if (activity) {
+      const previous = before.Updated!.find(([id]) => id === threadId);
+      expect(after.Updated).toEqual(previous ? [previous, ...before.Updated!.filter(([id]) => id !== threadId)] : before.Updated);
+    }
+    expect(f.lists).toEqual(["all"]);
+  } finally { window.dispose(); f.close(); }
+}
+
+it("keeps an existing pinned project root in place when its resume summary omits checkout metadata", () =>
+  replayTurnStart({ depth: 0, hasChildren: true, pin: "pinned", pinsOnTop: true, resume: "partial-summary", delivery: "status-first" }));
+
+it("keeps a resumed grandchild in its project tray at its saved sibling position", () =>
+  replayTurnStart({ depth: 2, pin: "none", pinsOnTop: false, resume: "partial-summary", delivery: "turn-first" }));
+
+it("keeps equal-ranked project and global pins in place when turn activity advances", () =>
+  replayTurnStart({ depth: 0, pin: "tied", pinsOnTop: true, resume: "same-summary", delivery: "status-first", activity: true }));
+
+it("keeps turn-start publications stable across browsing lenses and admits running work to Attention", async () => {
+  const scenario = fc.record({
+    depth: fc.integer({ min: 0, max: 4 }),
+    hasChildren: fc.boolean(),
+    pin: fc.constantFrom("none", "pinned", "kept", "tied"),
+    pinsOnTop: fc.boolean(),
+    resume: fc.constantFrom("none", "same-summary", "partial-summary"),
+    delivery: fc.constantFrom("status-first", "turn-first", "coalesced"),
+    activity: fc.boolean(),
+  }).map((scenario) => ({ ...scenario, activity: scenario.resume !== "none" && scenario.activity }));
+  await fc.assert(fc.asyncProperty(scenario, replayTurnStart), { numRuns: 5 });
 });
 
 it("patches local rows and counts underneath mounted peer pins", async () => {

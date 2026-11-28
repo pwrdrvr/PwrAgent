@@ -34,7 +34,7 @@ import {
   applyNavigationPage, beginNavigationPageRead, createNavigationPageState,
   failNavigationPageRead, isNavigationAnchorMissing, isNavigationContinuationInvalid,
   isNavigationCursorExpired, navigationAnchorsEqual,
-  navigationFallbackAnchor, navigationIdentitiesEqual, navigationIdentityKey, navigationRetainedRange, type NavigationPageState,
+  navigationFallbackAnchor, navigationIdentitiesEqual, navigationIdentityKey, navigationReadWasBusy, navigationRetainedRange, type NavigationPageState,
 } from "./navigation-query-state";
 
 // Changes to one owner's threads or checkouts. A PR status can affect a local thread
@@ -313,10 +313,14 @@ export class NavigationWindowQueries {
     const matches = (state: NavigationPageState | undefined): boolean => state?.request.query.kind === "exact"
       && state.request.query.identities.length === 1 && navigationIdentitiesEqual(state.request.query.identities[0]!, selection);
     if (!selectedResource?.restoredFromCache && matches(selected) && federationTargetsEqual(selected?.request.federationTarget, target)
-      && (selected?.page || selected?.error)) return selected.error ? undefined : selected.page;
+      && (selected?.page || selected?.error)) {
+      // A busy refresh leaves the accepted placement as the sidebar's
+      // baseline. An authority failure still supersedes that placement.
+      return selected.ancestryWithdrawn || (selected.error && !navigationReadWasBusy(selected.error)) ? undefined : selected.page;
+    }
     const ownerResource = snapshot.resources.get("selected-context");
     const owner = ownerResource?.state;
-    if (matches(owner) && owner?.error) return undefined;
+    if (matches(owner) && (owner?.error || owner?.ancestryWithdrawn)) return undefined;
     // Restored ranges supply provisional membership. Their old absence or
     // relationship cannot supersede the child the operator just clicked.
     const freshOwner = matches(owner) && !ownerResource?.restoredFromCache && !owner?.stale;
@@ -328,7 +332,7 @@ export class NavigationWindowQueries {
     for (const candidate of candidates) {
       const query = candidate?.request.query;
       const page = candidate?.page;
-      if (!candidate || candidate.error || query?.kind !== "exact" || query.identities.length !== 1 || !query.includeAncestry || query.ancestryScope !== "directory"
+      if (!candidate || candidate.error || candidate.ancestryWithdrawn || query?.kind !== "exact" || query.identities.length !== 1 || !query.includeAncestry || query.ancestryScope !== "directory"
         || candidate.request.inventory !== (target?.scope === "remote" ? "owner" : "viewer")
         || !federationTargetsEqual(candidate.request.federationTarget, target) || !page?.selectionDirectory) continue;
       const root = page.entries.find((entry) => entry.placement.kind === "root");
