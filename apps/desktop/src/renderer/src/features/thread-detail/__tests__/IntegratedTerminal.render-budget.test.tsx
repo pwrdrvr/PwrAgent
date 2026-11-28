@@ -1,7 +1,12 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { IntegratedTerminalOutputEvent } from "../../../../../shared/integrated-terminal";
+import type { FederationConnectionState } from "@pwragent/shared/contracts/federation";
+import type {
+  IntegratedTerminalCreateResponse,
+  IntegratedTerminalOutputEvent,
+  IntegratedTerminalSessionSummary,
+} from "../../../../../shared/integrated-terminal";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { useIntegratedTerminals } from "../../../lib/useIntegratedTerminals";
 import { IntegratedTerminal } from "../IntegratedTerminal";
@@ -322,6 +327,70 @@ function lineText(terminal: Terminal, row: number): string {
   return terminal.buffer.active.getLine(row)?.translateToString(true) ?? "";
 }
 
+function mountRemoteOwner(initialStatus: "running" | "exited") {
+  const terminal = terminalApi();
+  const { api } = terminal;
+  const threadId = "thread-budget";
+  const remote = { instanceId: "peer", instanceLabel: "Build host" };
+  const thread = {
+    id: threadId, source: "codex" as const,
+    federation: { instanceLabel: remote.instanceLabel, ref: {
+      backend: "codex" as const, threadId, target: { scope: "remote" as const, instanceId: remote.instanceId },
+    } },
+  };
+  let session: IntegratedTerminalSessionSummary = {
+    sessionId: SESSION, threadKey: "codex:thread-budget", cwd: "/repo/budget",
+    shell: "/bin/zsh", createdAt: 1, panelHidden: false, status: initialStatus, remote,
+  };
+  let seq = 1;
+  let data = SCREEN;
+  let publish: Parameters<NonNullable<DesktopApi["onIntegratedTerminalSessions"]>>[0];
+  let reportExit: Parameters<NonNullable<DesktopApi["onIntegratedTerminalExit"]>>[0];
+  let starts = 0;
+  api.listIntegratedTerminals = async () => [session];
+  api.onIntegratedTerminalSessions = (listener) => {
+    publish = listener;
+    return () => undefined;
+  };
+  api.onIntegratedTerminalExit = (listener) => {
+    reportExit = listener;
+    return () => undefined;
+  };
+  const attach = vi.fn<NonNullable<DesktopApi["createIntegratedTerminal"]>>(async (request) => {
+    if (request.resume && session.status === "exited") {
+      starts++;
+      session = { ...session, status: "running" };
+      publish({ sessions: [session] });
+    }
+    return {
+      ...session, snapshot: { seq, data, cols: 100, rows: 20, timestamp: 1, truncated: false },
+    };
+  });
+  api.createIntegratedTerminal = attach;
+  function View({ status, show }: { status: FederationConnectionState; show: boolean }) {
+    const slot = useThreadTerminalHost();
+    const terminals = useIntegratedTerminals(api);
+    return <>
+      {show ? <div ref={slot.attach} /> : null}
+      <ThreadTerminalPanels desktopApi={api} terminals={terminals} host={slot.host}
+        activeThread={slot.attached ? thread : undefined}
+        peers={[{ id: remote.instanceId, role: "client", label: remote.instanceLabel, status, capabilities: ["remote_pty"] }]} />
+    </>;
+  }
+  const view = render(<View status="connected" show />);
+  return {
+    terminal, attach,
+    owner: () => ({ status: session.status, starts }),
+    connection: (status: FederationConnectionState, show = true) => view.rerender(<View status={status} show={show} />),
+    replaceOwnerScreen: (screen: string) => { data = screen; seq++; },
+    exit: () => act(() => {
+      reportExit({ sessionId: SESSION, exitCode: 0, signal: null });
+      session = { ...session, status: "exited", exitCode: 0 };
+      publish({ sessions: [session] });
+    }),
+  };
+}
+
 /** One WidthCache entry per distinct glyph and weight/style on screen, plus
  *  the 'W' xterm measures for its default letter spacing. */
 function distinctGlyphs(terminal: Terminal): number {
@@ -566,6 +635,118 @@ describe("IntegratedTerminal render budget (real xterm)", () => {
     expect(xterm.cols).toBe(90);
     expect(xterm.buffer.active.getLine(0)?.getCell(9)?.getFgColor()).toBe(1);
     expect(terminal.raw.createIntegratedTerminal).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["queued", false], ["queued", true], ["live", false], ["live", true],
+  ] as const)("answers a %s cursor query once after a snapshot (split=%s)", async (delivery, split) => {
+    const terminal = terminalApi();
+    mount(terminal.api, { visible: false });
+    const xterm = await attached();
+    act(() => {
+      for (const listener of terminal.listeners) {
+        listener({
+          sessionId: SESSION, data: "",
+          snapshot: {
+            seq: 1, data: "fresh\x1b[6n", pendingEscape: split ? "\x1b[" : undefined,
+            cols: 100, rows: 20, timestamp: 1, truncated: false,
+          },
+        });
+      }
+      if (delivery === "queued") terminal.emit(split ? "6n" : "\x1b[6n");
+    });
+    if (delivery === "live") {
+      await waitFor(() => expect(lineText(xterm, 0)).toBe("fresh"));
+      terminal.emit(split ? "6n" : "\x1b[6n");
+    }
+    await waitFor(() => expect(terminal.raw.writeIntegratedTerminal).toHaveBeenCalledExactlyOnceWith({
+      sessionId: SESSION, data: "\x1b[1;6R",
+    }));
+  });
+
+  it("answers a live query already waiting in xterm before a replacement snapshot", async () => {
+    const terminal = terminalApi();
+    mount(terminal.api, { visible: false });
+    await attached();
+    terminal.emit("\x1b[H\x1b[6n");
+    act(() => {
+      for (const listener of terminal.listeners) {
+        listener({
+          sessionId: SESSION, data: "",
+          snapshot: {
+            seq: 2, data: "fresh\x1b[6n", cols: 100, rows: 20, timestamp: 1, truncated: false,
+          },
+        });
+      }
+    });
+    await waitFor(() => expect(lineText(xtermState.instances[0]!, 0)).toBe("fresh"));
+    expect(terminal.raw.writeIntegratedTerminal).toHaveBeenCalledExactlyOnceWith({
+      sessionId: SESSION, data: "\x1b[1;1R",
+    });
+  });
+
+  it("keeps a remote screen readable and blocks input until the reconnect snapshot", async () => {
+    const replay = mountRemoteOwner("running");
+    const xterm = await attached();
+    const screen = xterm.element;
+
+    replay.connection("disconnected");
+    expect(screen).toBeInTheDocument();
+    expect(lineText(xterm, 2)).toContain("漢字かな");
+    expect(xterm.options.disableStdin).toBe(true);
+    act(() => xterm.input("offline"));
+    expect(replay.terminal.raw.writeIntegratedTerminal).not.toHaveBeenCalled();
+
+    replay.replaceOwnerScreen("output from the owner");
+    replay.connection("connected");
+    await waitFor(() => expect(lineText(xterm, 0)).toBe("output from the owner"));
+    expect(xterm.element).toBe(screen);
+    expect(xterm.options.disableStdin).toBe(false);
+    act(() => xterm.input("online"));
+    expect(replay.terminal.raw.writeIntegratedTerminal).toHaveBeenCalledExactlyOnceWith({
+      sessionId: SESSION, data: "online",
+    });
+    expect(replay.attach).toHaveBeenCalledTimes(2);
+  });
+
+  it("reattaches a hidden remote shell that exited after restart without starting a new one", async () => {
+    const replay = mountRemoteOwner("exited");
+    await attached();
+    fireEvent.click(screen.getByRole("button", { name: "Restart shell" }));
+    await waitFor(() => expect(replay.owner()).toEqual({ status: "running", starts: 1 }));
+    await waitFor(() => expect(xtermState.instances.at(-1)?.options.disableStdin).toBe(false));
+    replay.exit();
+
+    replay.connection("disconnected", false);
+    replay.connection("connected", false);
+    await waitFor(() => expect(replay.attach).toHaveBeenCalledTimes(3));
+    expect(replay.owner()).toEqual({ status: "exited", starts: 1 });
+    expect(replay.attach.mock.lastCall?.[0]).toMatchObject({ sessionId: SESSION, attachOnly: true });
+    expect(replay.attach.mock.lastCall?.[0].resume).toBeUndefined();
+    expect(xtermState.instances.at(-1)?.options.disableStdin).toBe(true);
+  });
+
+  it("ignores a late snapshot reply from an earlier reconnect", async () => {
+    const replay = mountRemoteOwner("running");
+    const xterm = await attached();
+    let deliver: (response: IntegratedTerminalCreateResponse) => void;
+    replay.attach.mockReturnValueOnce(new Promise((resolve) => { deliver = resolve; }));
+    replay.connection("disconnected");
+    replay.connection("connected");
+    expect(replay.attach).toHaveBeenCalledTimes(2);
+    expect(xterm.options.disableStdin).toBe(true);
+
+    replay.connection("disconnected");
+    replay.replaceOwnerScreen("current snapshot");
+    replay.connection("connected");
+    await waitFor(() => expect(lineText(xterm, 0)).toBe("current snapshot"));
+    await act(async () => deliver({
+      sessionId: SESSION, threadKey: "codex:thread-budget", shell: "/bin/zsh", cwd: "/repo/budget",
+      status: "running", snapshot: { seq: 1, data: "stale reply", cols: 100, rows: 20, timestamp: 1, truncated: false },
+    }));
+    await act(async () => new Promise<void>((resolve) => xterm.write("", resolve)));
+    expect(lineText(xterm, 0)).toBe("current snapshot");
+    expect(replay.attach).toHaveBeenCalledTimes(3);
   });
 
   it("re-measures each glyph once for a device-pixel-ratio change, and not at all while never shown", async () => {

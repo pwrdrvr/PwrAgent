@@ -67,13 +67,11 @@ export function ThreadTerminalPanels({ desktopApi, terminals, host, activeThread
     <Suspense fallback={null}>
       {groups.map(([key, panes]) => {
         const { threadKey, remote } = panes[0]!;
-        // Recover the stream on a peer reconnect. Terminal IPC is window
-        // scoped and only the affected peer's panes should reattach.
-        const api = remote && disconnectedPeers.has(remote.instanceId) ? undefined : desktopApi;
         return (
           <LazyThreadTerminalPanel
             key={key}
-            desktopApi={api}
+            desktopApi={desktopApi}
+            disconnected={remote !== undefined && disconnectedPeers.has(remote.instanceId)}
             terminals={terminals}
             threadKey={threadKey}
             panes={panes}

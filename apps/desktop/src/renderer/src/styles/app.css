@@ -29360,7 +29360,8 @@ button.stack-display__thread,
    transcript, banners, and the composer, which the lock also disables) and
    the lock card sits centered over it. Opacity only: a filter would make each
    dimmed pane a containing block for its fixed-position descendants. */
-.thread-view__primary--locked > :not(.thread-lock-layer):not(.celestial-watermark) {
+.thread-view__primary--locked > :not(.thread-lock-layer):not(.celestial-watermark):not(.thread-terminal-slot),
+.thread-view__primary--locked > .thread-terminal-slot .thread-terminal-panel {
   opacity: 0.45;
 }
 
