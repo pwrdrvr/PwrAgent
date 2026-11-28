@@ -246,6 +246,51 @@ describe("AgentToolMcpServer", () => {
     }
   });
 
+  it("keeps wrapped stdio handoffs open for approval and cancels only the matching call", async () => {
+    const approval = Promise.withResolvers<void>();
+    const admitted = new Map<string, AbortSignal>();
+    const router = new AgentToolRouter([{
+      namespace: "pwragent", name: "handoff_task", description: "Fixture handoff", inputSchema: { type: "object" },
+      dispatch: async (args, context) => {
+        admitted.set(String(args.task), context.signal!);
+        await approval.promise;
+        context.signal?.throwIfAborted();
+        return agentToolSuccess({ handoff: args.task });
+      },
+    }]);
+    const server = new AgentToolMcpServer({
+      resolveCatalogs: () => [buildCatalog(router)],
+      resolveCallContext: () => ({ backend: "acp:qwen", threadId: "thread", turnId: "turn" }),
+    });
+    openServers.push(server);
+    const registration = await server.registerClient({ backend: "acp:qwen", threadId: "thread", stdioFallback: true });
+    const transport = buildAgentToolStdioServer(registration.server);
+    // Expire the short deadline immediately if the bridge selects it for a
+    // wrapped handoff. Initialization and normal calls use their real timeout.
+    const bridge = transport.args[1].replace("AbortSignal.timeout(15000)",
+      'AbortSignal.timeout(request.params?.name === "call_pwragent_tool" ? 0 : 15000)');
+    const client = new Client({ name: "stdio-handoff-fixture", version: "1" });
+    await client.connect(new StdioClientTransport({ ...transport, args: ["-e", bridge] }));
+    const invoke = (task: string, signal?: AbortSignal) => client.callTool({
+      name: "call_pwragent_tool", arguments: { toolName: "handoff_task", arguments: { task } },
+    }, undefined, { signal });
+    const controller = new AbortController();
+    const cancelled = invoke("cancelled", controller.signal).catch(() => undefined);
+    const survivor = invoke("survivor").catch((error: unknown) => error);
+    try {
+      await expect.poll(() => admitted.size).toBe(2);
+      controller.abort();
+      await expect.poll(() => admitted.get("cancelled")?.aborted).toBe(true);
+      expect(admitted.get("survivor")?.aborted).toBe(false);
+      approval.resolve();
+      expect(await survivor).toMatchObject({ structuredContent: { handoff: "survivor" } });
+    } finally {
+      approval.resolve();
+      await Promise.allSettled([cancelled, survivor]);
+      await client.close();
+    }
+  });
+
   it("forwards upstream progress under the stdio caller's token before the tool completes", async () => {
     const finish = Promise.withResolvers<void>();
     const progress = { progress: 3, total: 7, message: "Read page 3" };

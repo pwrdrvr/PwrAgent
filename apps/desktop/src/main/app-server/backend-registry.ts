@@ -577,6 +577,7 @@ import {
   type PwrAgentMessagingHandler,
 } from "../agent-tools/pwragent-messaging-agent-tools";
 import {
+  type LocalThreadOrchestrationRequest,
   PwrAgentFederatedThreadMessageError,
   type PwrAgentFederatedThreadControlHandler,
   type PwrAgentFederatedThreadMessageHandler,
@@ -603,10 +604,11 @@ import {
   toDynamicToolResponse,
 } from "../agent-tools/agent-tool-router";
 import { buildTokenMiserToolDefinitions } from "../agent-tools/token-miser-agent-tools";
-import { buildPwrAgentCapabilityOrientation, CREATE_JOB_MONITOR } from "../agent-tools/pwragent-capability-orientation";
+import { buildPwrAgentCapabilityOrientation, CREATE_JOB_MONITOR, ORIENTED_PWRAGENT_TOOLS } from "../agent-tools/pwragent-capability-orientation";
 import {
   buildPwrAgentToolSearchDefinition,
   MESSAGING_EAGER_TOOLS,
+  PWRAGENT_TOOL_SEARCH,
   VOICE_MANAGER_EAGER_TOOLS,
   withPwrAgentToolDiscovery,
 } from "../agent-tools/pwragent-tool-search";
@@ -2343,6 +2345,7 @@ export class DesktopBackendRegistry {
       generateStructuredObject: (...args: Parameters<typeof this.generateStructuredObject>) => this.generateStructuredObject(...args),
       getActiveTurnForThread: (...args: Parameters<typeof this.getActiveTurnForThread>) => this.getActiveTurnForThread(...args),
       getBackendLaunchpadOptions: (...args: Parameters<typeof this.getBackendLaunchpadOptions>) => this.getBackendLaunchpadOptions(...args),
+      getPendingRequestForThread: (...args: Parameters<typeof this.getPendingRequestForThread>) => this.getPendingRequestForThread(...args),
       projectOutpostLaunchpadSettings: <T extends NavigationLaunchpadDefaults>(settings: T, options?: BackendLaunchpadOptions) =>
         this.projectOutpostLaunchpadSettings(settings, options),
       getCachedThreadSummary: (...args: Parameters<typeof this.getCachedThreadSummary>) => this.getCachedThreadSummary(...args),
@@ -3246,7 +3249,7 @@ export class DesktopBackendRegistry {
   }
 
   async handoffResearchWorker(
-    request: PwrAgentThreadOrchestrationRequest<"handoff_task">,
+    request: LocalThreadOrchestrationRequest<"handoff_task">,
     onCreated: (worker: { backend: AppServerBackendKind; threadId: string }) => void,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     return await this.handleThreadOrchestrationRequest(request, onCreated);
@@ -9967,6 +9970,7 @@ export class DesktopBackendRegistry {
             ...identity, executionMode: effectiveExecutionMode,
             ...(codexSkillProfile ? { codexSkillProfile } : {}),
             ...(useAgentToolsMcp ? { codexAgentToolsMcp: true } : {}),
+            ...(dynamicTools ? { codexCapabilityToolNames: codexCapabilityToolNames(dynamicTools) } : {}),
           });
           metadata.codexSkillProfile = codexSkillProfile;
         } catch (error) {
@@ -18311,14 +18315,15 @@ export class DesktopBackendRegistry {
     dynamicTools: CodexDynamicToolSpec[] | undefined,
   ): Promise<string | undefined> {
     if (params.backend !== "codex" || this.subAgentMonitorService.isTaskMonitorThread(params)) return undefined;
-    const catalog = dynamicTools?.flatMap((entry) => entry.type === "namespace"
-      ? entry.name === PWRAGENT_TOOL_NAMESPACE ? entry.tools.map(({ name }) => name) : []
-      : entry.name);
-    const monitor = catalog ? catalog.includes(CREATE_JOB_MONITOR) : await this.isJobMonitorCreationEnabled(params);
-    const search = overlay?.codexAgentToolsMcp || this.resolveCodexToolDiscoveryFn();
+    const mcp = overlay?.codexAgentToolsMcp === true;
+    const catalog = dynamicTools ? codexCapabilityToolNames(dynamicTools) : overlay?.codexCapabilityToolNames;
+    if (!mcp && !catalog) return undefined;
+    const monitor = (mcp || catalog?.includes(CREATE_JOB_MONITOR)) && await this.isJobMonitorCreationEnabled(params);
+    const search = mcp || (catalog?.includes(PWRAGENT_TOOL_SEARCH) && isAgentToolAdvertisedLocally(PWRAGENT_TOOL_SEARCH));
     return buildPwrAgentCapabilityOrientation(
       (name) => isAgentToolAdvertisedLocally(name)
-        && (catalog ? catalog.includes(name) : name !== CREATE_JOB_MONITOR || monitor),
+        && (mcp || catalog?.includes(name) === true)
+        && (name !== CREATE_JOB_MONITOR || monitor === true),
       search ? "codex" : "codexDirect",
     );
   }
@@ -22048,7 +22053,7 @@ export class DesktopBackendRegistry {
   }
 
   private async handleThreadOrchestrationRequest(
-    request: PwrAgentThreadOrchestrationRequest,
+    request: LocalThreadOrchestrationRequest,
     onCreated?: (worker: { backend: AppServerBackendKind; threadId: string }) => void,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     if (request.operation === "attach_thread_directory") {
@@ -24731,6 +24736,14 @@ export class DesktopBackendRegistry {
 }
 
 let registry: DesktopBackendRegistry | null = null;
+
+function codexCapabilityToolNames(catalog: readonly CodexDynamicToolSpec[]): string[] {
+  return catalog.flatMap((entry) => entry.type === "namespace" && entry.name === PWRAGENT_TOOL_NAMESPACE
+    ? entry.tools.filter(({ name }) => (ORIENTED_PWRAGENT_TOOLS.has(name) || name === PWRAGENT_TOOL_SEARCH)
+        && isAgentToolAdvertisedLocally(name))
+      .map(({ name }) => name)
+    : []);
+}
 
 function projectQueuedExecutionMode(entry: {
   mode: ThreadExecutionMode;

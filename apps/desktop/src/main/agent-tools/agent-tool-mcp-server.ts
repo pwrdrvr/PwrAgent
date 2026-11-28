@@ -764,6 +764,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       tool: name,
       args,
       signal: name === "resource_checkout_acquire" || isManagedStdioGatewayTool(clientContext, name)
+        || (clientContext.stdioFallback && name === HANDOFF_TASK)
         ? AbortSignal.any([extra.signal, disconnectSignal])
         : extra.signal,
       responseFlushed,
@@ -922,7 +923,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     const flush = createResponseFlush();
     // Capture stdio cancellation even during catalog resolution, before the
     // response stream exists and its reader can observe the disconnect.
-    const stdioDisconnect = clientContext.stdioFallback === "managed-connections" ? new AbortController() : undefined;
+    const stdioDisconnect = clientContext.stdioFallback ? new AbortController() : undefined;
     response.once("finish", () => flush.finish());
     response.once("close", () => {
       if (response.writableFinished) return;

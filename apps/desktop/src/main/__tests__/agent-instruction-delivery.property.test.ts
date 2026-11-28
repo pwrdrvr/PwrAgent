@@ -55,6 +55,12 @@ const SECOND = "SECOND-INSTRUCTIONS answer only in limericks";
 const agent = (instructions: string) => ({ name: "Fixture Agent", instructions });
 const text = (value: string) => [{ type: "text" as const, text: value }];
 
+function emitFixtureReply(transport: FakeAcpAgentTransport, sessionId: string) {
+  transport.emitSessionUpdate(sessionId, {
+    sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Fixture reply." },
+  });
+}
+
 const registries: DesktopBackendRegistry[] = [];
 const databases: StateDb[] = [];
 const roots: string[] = [];
@@ -71,14 +77,17 @@ class HeldPromptTransport extends FakeAcpAgentTransport {
   hold = false;
   private readonly finishers: Array<() => void> = [];
 
-  constructor() {
-    super({ initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+  constructor(supportsClose = false) {
+    super({ initialize: { protocolVersion: 1, agentCapabilities: {
+      loadSession: true, ...(supportsClose ? { sessionCapabilities: { close: {} } } : {}),
+    } } });
   }
 
   override async request(method: string, params?: Record<string, unknown>, timeoutMs?: number): Promise<unknown> {
     if (method !== "session/prompt") return await super.request(method, params, timeoutMs);
     this.requests.push({ method, params });
     if (this.hold) await new Promise<void>((resolve) => { this.finishers.push(resolve); });
+    emitFixtureReply(this, String(params?.sessionId));
     return { stopReason: "end_turn" };
   }
 
@@ -471,7 +480,7 @@ describe("the ACP instruction block", () => {
   // changes nothing.
   type Compaction = "none" | "reported" | "halved" | "dipped" | "preflight";
   type Step =
-    | { kind: "turn"; fails: boolean; compaction: Compaction }
+    | { kind: "turn"; fails: boolean; compaction: Compaction; response?: "cancelled" | "empty"; command?: string }
     | { kind: "edit"; instructions: string }
     | { kind: "reload"; replaysCompaction: boolean }
     | { kind: "restart"; replaysCompaction: boolean };
@@ -479,6 +488,10 @@ describe("the ACP instruction block", () => {
   const step: fc.Arbitrary<Step> = fc.oneof(
     { weight: 4, arbitrary: fc.record({ kind: fc.constant("turn" as const), fails: fc.constant(false), compaction }) },
     { weight: 2, arbitrary: fc.record({ kind: fc.constant("turn" as const), fails: fc.constant(true), compaction }) },
+    fc.record({ kind: fc.constant("turn" as const), fails: fc.constant(false), compaction: fc.constant("none" as const),
+      response: fc.constantFrom("cancelled" as const, "empty" as const) }),
+    fc.record({ kind: fc.constant("turn" as const), fails: fc.constant(false), compaction: fc.constant("none" as const),
+      command: fc.constantFrom("/status", "/context", "/doctor") }),
     { weight: 3, arbitrary: fc.constantFrom("", "alpha", "beta\nsecond line").map((instructions) => ({ kind: "edit" as const, instructions })) },
     { weight: 2, arbitrary: fc.record({ kind: fc.constant("reload" as const), replaysCompaction: fc.boolean() }) },
     { weight: 2, arbitrary: fc.record({ kind: fc.constant("restart" as const), replaysCompaction: fc.boolean() }) },
@@ -495,6 +508,7 @@ describe("the ACP instruction block", () => {
     const settlement = createAcpPromptSettlement();
     const store = new AcpSessionStore(db);
     let failNext = false;
+    let nextResponse: "cancelled" | "empty" | undefined;
     let compactNext: Compaction = "none";
     let replayCompaction = false;
     let fill = 40_000;
@@ -517,9 +531,8 @@ describe("the ACP instruction block", () => {
             : fill + 5_000;
           transport.emitSessionUpdate(protocolSessionId, fillUpdate(fill));
           if (failNext) throw new Error("JSON-RPC -32000 fixture prompt failure");
-          transport.emitSessionUpdate(protocolSessionId, {
-            sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Fixture reply." },
-          });
+          if (nextResponse === "cancelled") return { stopReason: "cancelled" };
+          if (!nextResponse) emitFixtureReply(transport, protocolSessionId);
           return { stopReason: "end_turn" };
         }
         if (method === "session/load" && replayCompaction) {
@@ -568,6 +581,13 @@ describe("the ACP instruction block", () => {
           await client.ensureSession(store.getSession(ACP, sessionId)!);
         } else {
           failNext = next.fails;
+          nextResponse = next.response;
+          if (next.command && next.command !== "/status") {
+            transport.emitSessionUpdate(sessionId, {
+              sessionUpdate: "available_commands_update",
+              availableCommands: [{ name: "status" }, { name: "context" }, { name: "doctor" }],
+            });
+          }
           compactNext = next.compaction;
           if (next.compaction === "preflight") {
             // A live report can arrive after preflight starts and before the
@@ -577,12 +597,13 @@ describe("the ACP instruction block", () => {
             heldOrientation = false;
           }
           const sent = transport.requests.length;
-          await settlement.finish(client, { sessionId, prompt: "operator text", agentInstructions: current });
+          const operatorText = next.command ?? "operator text";
+          await settlement.finish(client, { sessionId, prompt: operatorText, agentInstructions: current });
           expect(client.hasActiveTurns()).toBe(false);
           expect(transport.requests.length).toBeGreaterThan(sent);
           const prompt = transport.requests.at(-1)!.params!.prompt as Array<{ type: string; text: string }>;
-          expect(prompt.at(-1)).toEqual({ type: "text", text: "operator text" });
-          expect(prompt.slice(0, -1)).toEqual(current === held && heldOrientation
+          expect(prompt.at(-1)).toEqual({ type: "text", text: operatorText });
+          expect(prompt.slice(0, -1)).toEqual(next.command || (current === held && heldOrientation)
             ? []
             : [{ type: "text", text: buildAcpAgentInstructionBlock(
                 current === held ? undefined : current,
@@ -593,7 +614,7 @@ describe("the ACP instruction block", () => {
           if (compacted) {
             held = "";
             heldOrientation = false;
-          } else if (!next.fails) {
+          } else if (!next.fails && !next.response && !next.command) {
             held = current;
             heldOrientation = true;
           }
@@ -604,6 +625,24 @@ describe("the ACP instruction block", () => {
       db.close();
     }
   }
+
+  it.each(["/status", "/context", "/doctor"])("keeps %s first and delivers pending instructions on the next chat", async (command) => {
+    await replayInstructionDelivery([
+      { kind: "edit", instructions: "alpha" },
+      { kind: "turn", fails: false, compaction: "none", command },
+      { kind: "turn", fails: false, compaction: "none" },
+      { kind: "turn", fails: false, compaction: "none" },
+    ]);
+  });
+
+  it.each(["cancelled", "empty"] as const)("redelivers instructions when the reply is %s", async (response) => {
+    await replayInstructionDelivery([
+      { kind: "edit", instructions: "alpha" },
+      { kind: "turn", fails: false, compaction: "none", response },
+      { kind: "turn", fails: false, compaction: "none" },
+      { kind: "turn", fails: false, compaction: "none" },
+    ]);
+  });
 
   it("restores persona and capability guidance after compaction during prompt preflight", async () => {
     await replayInstructionDelivery([
@@ -669,6 +708,7 @@ describe("the ACP instruction block", () => {
       if (method === "session/prompt") {
         transport.requests.push({ method, params });
         transport.emitSessionUpdate(String(params!.sessionId), { sessionUpdate: "usage_update", used: fills.shift(), size: 1_000_000 });
+        emitFixtureReply(transport, String(params!.sessionId));
         return { stopReason: "end_turn" };
       }
       return await request(method, params, timeoutMs);
@@ -702,10 +742,7 @@ describe("the ACP instruction block", () => {
     roots.push(tempDir);
     const db = StateDb.open(dbPath);
     const store = new AcpSessionStore(db);
-    const transport = new FakeAcpAgentTransport({
-      initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
-      "session/prompt": { stopReason: "end_turn" },
-    });
+    const transport = new HeldPromptTransport();
     const settlement = createAcpPromptSettlement();
     const client = new AcpAgentClient({
       backendId: ACP, store, transport, ...settlement.callbacks,
@@ -803,11 +840,7 @@ describe("the ACP instruction block", () => {
   it("is not sent again when a caller reloads the session with metadata captured before it was sent", async () => {
     const db = openInMemoryStateDb();
     const store = new AcpSessionStore(db);
-    const transport = new FakeAcpAgentTransport({
-      initialize: { protocolVersion: 1, agentCapabilities: {
-        loadSession: true, sessionCapabilities: { close: {} },
-      } },
-    });
+    const transport = new HeldPromptTransport(true);
     const settlement = createAcpPromptSettlement();
     const client = new AcpAgentClient({ backendId: ACP, store, transport, ...settlement.callbacks });
     const prompts = () => transport.requests.filter((request) => request.method === "session/prompt");

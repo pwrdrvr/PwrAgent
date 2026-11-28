@@ -122,6 +122,7 @@ export interface RegistryHostPorts {
     threadId: string;
   }): AppServerThreadSummary | undefined;
   getClient(backend: AppServerBackendKind, executionMode?: ThreadExecutionMode): BackendClient;
+  getPendingRequestForThread(params: { backend: AppServerBackendKind; threadId: string }): AppServerPendingRequestNotification | undefined;
   invalidateThreadListCache(
     backend?: AppServerBackendKind,
     workspaceChanged?: boolean,

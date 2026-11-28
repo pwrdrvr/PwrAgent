@@ -11,7 +11,7 @@ import { stripAgentMemoryChunk } from "@pwragent/shared/contracts/agent-memory";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import { ACP_AGENT_ELICITATION_META_KEY } from "@pwragent/shared/mcp-elicitation-purpose";
 import { buildAcpAgentInstructionBlock } from "../../shared/agent-instruction-delivery.js";
-import { isAcpCompactPromptBlocks } from "./acp-compact";
+import { isAcpCompactPromptBlocks, isAcpSlashCommandPrompt } from "./acp-compact";
 import { extractAcpContentImageParts } from "./acp-tool-images.js";
 import type {
   AcpBackendId,
@@ -349,7 +349,7 @@ type AcpActiveTurn = {
   hasAssistantImage?: boolean;
   /** The agent compacted its history while this prompt ran. */
   compacted?: boolean;
-  deliveredAgentInstructions?: string | null;
+  pendingAgentInstructionsReceipt?: string | null;
   /** The prompt itself is a leading `/compact` slash command. */
   isCompactCommand?: boolean;
   compactUsage?: AcpCompactPromptUsage;
@@ -1657,7 +1657,8 @@ export class AcpAgentClient {
       throw error;
     }
     const finishedAt = this.now();
-    this.finishTrackedTurn(params.sessionId, finishedAt);
+    const cancelled = promptWasCancelled(result);
+    this.finishTrackedTurn(params.sessionId, finishedAt, { acceptAgentInstructions: !cancelled });
     this.appendHistoryUpdate(params.sessionId, finishedAt, {
       kind: "turn_finished",
       turnId,
@@ -1948,6 +1949,7 @@ export class AcpAgentClient {
       || isAcpCompactPromptBlocks(prompt, session?.availableCommands);
     const needsWorkspaceContext = Boolean(
       !isCompactCommand
+      && !isAcpSlashCommandPrompt(prompt, session?.availableCommands)
       && session?.antigravityWorkspaceRebound
       && !session.antigravityWorkspaceContextDelivered,
     );
@@ -2092,9 +2094,12 @@ export class AcpAgentClient {
         const finished = this.finishTrackedTurn(
           sessionId,
           receivedAt,
-          cancelled ? "interrupted" : "completed",
-          !cancelled && activeTurn.sentWorkspaceContext,
-          clearAgentInstructionsDigest,
+          {
+            status: cancelled ? "interrupted" : "completed",
+            workspaceContextDelivered: !cancelled && activeTurn.sentWorkspaceContext,
+            clearAgentInstructionsDigest,
+            acceptAgentInstructions: !cancelled,
+          },
         );
         this.appendHistoryUpdate(sessionId, receivedAt, {
           kind: "turn_finished",
@@ -3836,20 +3841,19 @@ export class AcpAgentClient {
       // The agent keeps the block in the session's history, so a session
       // loaded again (after an idle close or an app restart) is not sent it
       // a second time. The stored record says what this agent session holds.
-      // Never prepend instructions or append memory to a `/compact` command:
-      // ACP agents such as Antigravity require `/compact` as leading text,
-      // and appending memory would turn bare `/compact` into compact-and-continue.
+      // Provider commands must keep their leading slash command and arguments.
       const storedSession = this.options.store.getSession(
         this.options.backendId,
         params.sessionId,
       );
-      const isCompactCommand =
+      const isProviderCommand =
         params.isCompactCommand === true
-        || isAcpCompactPromptBlocks(params.prompt, storedSession?.availableCommands);
+        || isAcpCompactPromptBlocks(params.prompt, storedSession?.availableCommands)
+        || isAcpSlashCommandPrompt(params.prompt, storedSession?.availableCommands);
       const storedReceipt = storedSession?.agentInstructionsDigest;
       const systemCapability = retainedSystemCapabilityReceipt(storedReceipt);
-      const instructions = isCompactCommand ? undefined : params.agentInstructions;
-      const memory = !isCompactCommand && params.readAgentMemory
+      const instructions = isProviderCommand ? undefined : params.agentInstructions;
+      const memory = !isProviderCommand && params.readAgentMemory
         ? await params.readAgentMemory()
         : undefined;
       if (cancelledBeforePrompt) return cancelled;
@@ -3858,7 +3862,7 @@ export class AcpAgentClient {
       } else if (this.agentToolCatalogIsStale(params.sessionId)) {
         await this.refreshAgentToolCatalog(params.sessionId);
       }
-      const readOrientation = isCompactCommand || systemCapability
+      const readOrientation = isProviderCommand || systemCapability
         ? undefined
         : this.sessionMcpServers.get(params.sessionId)?.readCapabilityOrientation;
       // A session without an orientation reader can dispatch in this tick.
@@ -3897,14 +3901,13 @@ export class AcpAgentClient {
         },
         ACP_TURN_PROMPT_REQUEST_TIMEOUT_MS,
       );
-      // Recorded once the agent has answered the prompt. A prompt that fails,
-      // or that compacted the block away, leaves the session due it again.
+      // Terminal validation decides whether to save this candidate receipt.
       if ((sendInstructions || sendOrientation) && activeTurn && !activeTurn.compacted) {
         // A legacy row has just the persona digest. Store both in the same
         // receipt so an orientation change does not resend a persona.
         const digest = systemCapability ? `${personaDigest}${systemCapability}`
           : orientationDigest ? `${personaDigest}/${orientationDigest}` : personaDigest || undefined;
-        activeTurn.deliveredAgentInstructions = digest ?? null;
+        activeTurn.pendingAgentInstructionsReceipt = digest ?? null;
       }
       return result;
     };
@@ -3918,9 +3921,12 @@ export class AcpAgentClient {
   private finishTrackedTurn(
     sessionId: string,
     completedAt: number,
-    status: "completed" | "interrupted" = "completed",
-    workspaceContextDelivered?: boolean,
-    clearAgentInstructionsDigest?: boolean,
+    options: {
+      status?: "completed" | "interrupted";
+      workspaceContextDelivered?: boolean;
+      clearAgentInstructionsDigest?: boolean;
+      acceptAgentInstructions?: boolean;
+    } = {},
   ): {
     assistantText: string;
     completedAssistantMessage?: AppServerThreadMessageEntry;
@@ -3938,7 +3944,7 @@ export class AcpAgentClient {
     const replay = normalizer.recordTurnFinished(
       activeTurn?.turnId,
       completedAt,
-      status,
+      options.status ?? "completed",
     );
     const completedAssistantMessage = previousActiveAssistantId
       ? normalizer.readMessageEntry(previousActiveAssistantId)
@@ -3947,9 +3953,10 @@ export class AcpAgentClient {
     // or clearing delivered instructions after `/compact` does not introduce
     // another per-turn commit.
     this.updateSessionStatus(sessionId, "idle", this.now(), {
-      workspaceContextDelivered,
-      clearAgentInstructionsDigest,
-      deliveredAgentInstructions: activeTurn?.compacted ? undefined : activeTurn?.deliveredAgentInstructions,
+      workspaceContextDelivered: options.workspaceContextDelivered,
+      clearAgentInstructionsDigest: options.clearAgentInstructionsDigest,
+      deliveredAgentInstructions: options.acceptAgentInstructions && !activeTurn?.compacted
+        ? activeTurn?.pendingAgentInstructionsReceipt : undefined,
     });
     return {
       assistantText: activeTurn?.assistantText ?? "",

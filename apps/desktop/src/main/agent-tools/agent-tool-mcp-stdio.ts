@@ -1,5 +1,7 @@
 import type { AcpMcpServerConfig } from "../acp/acp-client";
 import type { AgentToolHttpMcpServerConfig } from "./agent-tool-mcp-server";
+import { CALL_PWRAGENT_TOOL } from "./antigravity-mcp-catalog";
+import { HANDOFF_TASK } from "./pwragent-capability-orientation";
 
 // The child only forwards MCP frames. Its owner-bound credential selects the
 // restricted stdio catalog through the same authorization path as HTTP.
@@ -21,9 +23,11 @@ async function forward(request, line, controller) {
     if (Object.hasOwn(frame, "id") && frame.id === request.id) replied = true;
   };
   try {
-    // Gateway deadlines include approval time and are extended by upstream progress.
-    const gatewayCall = request.method === "tools/call"
-      && ["search_mcp_tools", "call_mcp_tool", "read_mcp_context"].includes(request.params?.name);
+    // Calls that can ask the operator retain the owner-side approval lifetime.
+    const approvalAwareCall = request.method === "tools/call"
+      && (["search_mcp_tools", "call_mcp_tool", "read_mcp_context"].includes(request.params?.name)
+        || (request.params?.name === ${JSON.stringify(CALL_PWRAGENT_TOOL)}
+          && request.params?.arguments?.toolName === ${JSON.stringify(HANDOFF_TASK)}));
     const response = await new Promise((resolve, reject) => {
       http.request(url, {
         method: "POST",
@@ -32,7 +36,7 @@ async function forward(request, line, controller) {
           ...(sessionId ? { "mcp-session-id": sessionId } : {}),
           ...(protocolVersion ? { "mcp-protocol-version": protocolVersion } : {}),
         },
-        signal: gatewayCall ? controller.signal : AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
+        signal: approvalAwareCall ? controller.signal : AbortSignal.any([controller.signal, AbortSignal.timeout(15000)]),
       }, resolve).on("error", reject).end(line);
     });
     if (response.statusCode === 202) {

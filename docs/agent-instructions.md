@@ -203,9 +203,14 @@ creation, and a call based on an earlier result is rejected. The stdio
 bridge exposes only its scoped catalog. A Job Monitor's own session exposes
 its progress and completion calls through that bridge.
 
-The ACP fallback keeps a receipt alongside the persona's digest. A successful
-prompt records both in the existing terminal write. Live compaction resets the
-prompt receipt, so the first eligible subsequent prompt restores the hint.
+Legacy Codex resumes use the capability names recorded at thread creation
+when no replacement catalog is available. Threads whose catalog is unknown
+receive no orientation unless the PwrAgent MCP registration is confirmed.
+
+The ACP fallback skips provider slash commands. A successful prompt records
+the guidance and persona receipts in the existing terminal write. Live
+compaction resets the prompt receipt, so the first eligible subsequent prompt
+restores the hint.
 The system-append receipt survives that reset.
 
 ## Writes
