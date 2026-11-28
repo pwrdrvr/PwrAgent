@@ -69,8 +69,18 @@ function supersedesRevision(current: FactoryRevision | null | undefined, observe
   return current.headOid !== observed?.headOid || current.baseOid !== observed?.baseOid;
 }
 
-/** Reconcile the displayed page and linked outcome on every new open inventory. */
+/**
+ * Reconcile the displayed page and linked outcome on every new open inventory.
+ * Read evidence survives only while GitHub reports the same check rollup and
+ * review decision for its PR: a newer list must never be outranked by older
+ * evidence of the same head.
+ */
 function withInventory(previous: BoardRead, inventory: FactoryProjectProjection): BoardRead {
+  const before = new Map(previous.inventory?.pullRequests.map((pr) => [pr.number, pr.activity]));
+  const moved = (pr: FactoryProjectProjection["pullRequests"][number]) => {
+    const earlier = before.get(pr.number);
+    return earlier?.checks !== pr.activity?.checks || earlier?.review !== pr.activity?.review;
+  };
   const details = new Map<number, PrRead>();
   let branch = previous.branch;
   const linked = branch?.linked?.pullRequest;
@@ -80,7 +90,7 @@ function withInventory(previous: BoardRead, inventory: FactoryProjectProjection)
     const prior = previous.details.get(pr.number);
     const observed = prior?.evidence?.pullRequest;
     if (prior && observed?.firstParty === pr.firstParty && observed.lifecycle === pr.lifecycle
-      && !supersedesRevision(pr.revision, prior.evidence?.revision)) {
+      && !supersedesRevision(pr.revision, prior.evidence?.revision) && !moved(pr)) {
       details.set(pr.number, prior);
     }
   }
@@ -88,7 +98,7 @@ function withInventory(previous: BoardRead, inventory: FactoryProjectProjection)
     const retainLink = linkedRow
       ? linkedRow.firstParty && linked.lifecycle === linkedRow.lifecycle
       : inventory.truncated || linked.lifecycle !== "open";
-    if (!retainLink) {
+    if (!retainLink || (linkedRow && moved(linkedRow))) {
       branch = withoutPublication(branch);
     } else if (supersedesRevision(linkedRow?.revision, branch.linked?.revision)) {
       branch = {
