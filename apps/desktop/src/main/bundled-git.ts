@@ -3,12 +3,16 @@ import path from "node:path";
 import dugite from "dugite";
 import { createHash } from "node:crypto";
 import {
+  closeSync,
   existsSync,
+  fstatSync,
   mkdirSync,
+  openSync,
   readFileSync,
   readlinkSync,
   realpathSync,
   renameSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { access } from "node:fs/promises";
@@ -369,18 +373,50 @@ function isBundledGitSystemConfig(bundleRoot: string, file: string): boolean {
     && existsSync(path.join(gitDirectory, "libexec", "git-core"));
 }
 
+const MAX_CACHED_SYSTEM_CONFIG_FILES = 16;
+const systemConfigIncludes = new Map<string, { identity: string; ours: boolean; included: string | undefined | null }>();
+
+function systemConfigIdentity(file: string | number): string | undefined {
+  try {
+    const stat = typeof file === "number" ? fstatSync(file, { bigint: true }) : statSync(file, { bigint: true });
+    if (stat.isFile()) return [stat.dev, stat.ino, stat.mode, stat.size, stat.mtimeNs, stat.ctimeNs].join(":");
+  } catch { /* Retry missing or unreadable files on the next lookup. */ }
+  return undefined;
+}
+
 /**
  * For a config a Pwr app generated, the system config it includes, or
  * undefined when it includes none. Null for any other file.
  */
 function generatedConfigInclude(file: string): string | undefined | null {
   const ours = isInsideDirectory(path.resolve(bundledGitConfigDirectory()), file);
-  let content: string;
+  // Many checkouts share this runtime input. Recheck each file in the include
+  // chain without rereading its contents while the same file is still present.
+  const cached = systemConfigIncludes.get(file);
+  if (cached && cached.ours === ours && systemConfigIdentity(file) === cached.identity) return cached.included;
   try {
-    content = readFileSync(file, "utf8");
+    const fd = openSync(file, "r");
+    try {
+      // Stamp the opened file so the answer stays tied to the bytes read if a
+      // symlink or directory is replaced while the read is in flight.
+      const identity = systemConfigIdentity(fd);
+      const included = parseGeneratedConfigInclude(file, readFileSync(fd, "utf8"), ours);
+      if (identity && systemConfigIdentity(fd) === identity) {
+        if (!cached && systemConfigIncludes.size >= MAX_CACHED_SYSTEM_CONFIG_FILES) {
+          systemConfigIncludes.delete(systemConfigIncludes.keys().next().value!);
+        }
+        systemConfigIncludes.set(file, { identity, ours, included });
+      }
+      return included;
+    } finally {
+      closeSync(fd);
+    }
   } catch {
     return ours ? undefined : null;
   }
+}
+
+function parseGeneratedConfigInclude(file: string, content: string, ours: boolean): string | undefined | null {
   if (!ours && !PWR_GENERATED_CONFIG.test(content)) return null;
   const include = content.lastIndexOf("[include]");
   if (include < 0) return undefined;
