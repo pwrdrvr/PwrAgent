@@ -5,6 +5,7 @@ import {
   createKimiAcpRegistry,
 } from "./helpers/backend-registry-fixture";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import type { AcpMcpRegistrationSource } from "../acp/acp-client";
 import {
   describe,
   expect,
@@ -395,26 +396,29 @@ describe("DesktopBackendRegistry", () => {
       expect(overlay?.mcpConnectionIds ?? []).toEqual(ids);
     });
 
-    it("passes the defaults to an ACP session before it starts", async () => {
-      const { listConnections, registerBridge } = threadRegistry();
+    it.each(["acp:kimi", "acp:gemini"] as const)("passes default connections through the native fallback for %s", async (backend) => {
+      const { listConnections, registerBridge, bindThread } = threadRegistry();
       const overlayStore = createOverlayStoreMock();
       const { registry, acpClient, acpBackendId } = createKimiAcpRegistry({
+        acpBackendId: backend,
         overlayStore,
         mcpConnectionService: { listConnections, registerBridge },
       });
       onTestFinished(() => registry.close());
+      const startSession = acpClient.startSession.getMockImplementation()!;
+      acpClient.startSession.mockImplementationOnce(async (params) => {
+        expect(registerBridge).not.toHaveBeenCalled();
+        const { additionalMcpRegistration } = params as typeof params & { additionalMcpRegistration?: AcpMcpRegistrationSource };
+        if (typeof additionalMcpRegistration !== "function") throw new Error("Expected a lazy ACP connection registration.");
+        const registration = await additionalMcpRegistration();
+        expect(registration?.servers.map(({ name }) => name)).toEqual(["datadog", "rovo"]);
+        return await startSession(params);
+      });
 
       const result = await registry.startThread({ backend: acpBackendId });
 
       expect(registerBridge.mock.calls.map(([id]) => id)).toEqual(["datadog", "rovo"]);
-      expect(acpClient.startSession).toHaveBeenCalledWith(expect.objectContaining({
-        additionalMcpRegistration: expect.objectContaining({
-          servers: [
-            expect.objectContaining({ name: "datadog" }),
-            expect.objectContaining({ name: "rovo" }),
-          ],
-        }),
-      }));
+      expect(bindThread.mock.calls).toEqual([[result.threadId], [result.threadId]]);
       await expect(overlayStore.getThreadOverlayState({ backend: acpBackendId, threadId: result.threadId }))
         .resolves.toMatchObject({ mcpConnectionIds: ["datadog", "rovo"] });
     });
