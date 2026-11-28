@@ -276,6 +276,8 @@ export class NavigationWindowQueries {
   private readonly pageSizes = new WeakMap<NavigationQueryPage, number>();
   private readonly pageDependencies = new WeakMap<NavigationQueryPage, NavigationMetadataDependencies | undefined>();
   private readonly activityDirectoryKeys = new WeakMap<NavigationQueryPage, ReadonlySet<string>>();
+  private readonly placementEpochs = new WeakMap<NavigationQueryPage, number>();
+  private readonly contradictedAncestry = new WeakSet<NavigationQueryPage>();
   private readonly recentPinPublications = new Set<string>();
   private readonly readWaiters = new Set<() => void>();
   private readonly pendingWindowRefreshes = new Map<string, Promise<void>>();
@@ -342,8 +344,11 @@ export class NavigationWindowQueries {
     if (!selectedResource?.restoredFromCache && matches(selected) && federationTargetsEqual(selected?.request.federationTarget, target)
       && (selected?.page || selected?.error)) {
       // A busy refresh leaves the accepted placement as the sidebar's
-      // baseline. An authority failure still supersedes that placement.
-      return selected.ancestryWithdrawn || (selected.error && !navigationReadWasBusy(selected.error)) ? undefined : selected.page;
+      // baseline until an authority failure or a newer tray supersedes it.
+      if (selected.ancestryWithdrawn || (selected.error && !navigationReadWasBusy(selected.error))) return undefined;
+      const page = selected.page;
+      if (page && selected.stale && this.traysContradictAncestry(page, selected.request, snapshot)) return undefined;
+      return page;
     }
     const ownerResource = snapshot.resources.get("selected-context");
     const owner = ownerResource?.state;
@@ -361,7 +366,8 @@ export class NavigationWindowQueries {
       const page = candidate?.page;
       if (!candidate || candidate.error || candidate.ancestryWithdrawn || query?.kind !== "exact" || query.identities.length !== 1 || !query.includeAncestry || query.ancestryScope !== "directory"
         || candidate.request.inventory !== (target?.scope === "remote" ? "owner" : "viewer")
-        || !federationTargetsEqual(candidate.request.federationTarget, target) || !page?.selectionDirectory) continue;
+        || !federationTargetsEqual(candidate.request.federationTarget, target) || !page?.selectionDirectory
+        || this.contradictedAncestry.has(page)) continue;
       const root = page.entries.find((entry) => entry.placement.kind === "root");
       if (!root) continue;
       let placements = scopedPlacements.get(page.selectionDirectory.key);
@@ -397,6 +403,42 @@ export class NavigationWindowQueries {
       }
     }
     return undefined;
+  }
+
+  private traysContradictAncestry(page: NavigationQueryPage, exact: NavigationQueryRequest,
+    snapshot: NavigationWindowQueriesState): boolean {
+    if (this.contradictedAncestry.has(page)) return true;
+    const epoch = this.placementEpochs.get(page);
+    const directory = page.selectionDirectory?.key;
+    if (epoch === undefined || !directory) return false;
+    const placements = new Map(page.entries.map((entry) => [navigationIdentityKey(entry.row.ref), entry.placement]));
+    const children = new Map(page.entries.flatMap(({ row, placement }) => placement.kind === "child"
+      ? [[navigationIdentityKey(placement.parent), navigationIdentityKey(row.ref)] as const] : []));
+    for (const { state, restoredFromCache } of snapshot.resources.values()) {
+      const { query, federationTarget, backend, inventory } = state.request;
+      const tray = state.page;
+      if (query.kind !== "children" || query.directoryKey !== directory || !federationTargetsEqual(federationTarget, exact.federationTarget)
+        || (backend ?? "all") !== (exact.backend ?? "all") || (inventory ?? "owner") !== (exact.inventory ?? "owner")
+        || restoredFromCache || state.stale || tray?.coverage.state !== "complete" || (this.placementEpochs.get(tray) ?? -1) <= epoch) continue;
+      const parent = navigationIdentityKey(query.parent);
+      const formerChild = children.get(parent);
+      let foundFormerChild = false;
+      for (const { row, placement } of tray.entries) {
+        const key = navigationIdentityKey(row.ref);
+        const old = placements.get(key);
+        if (old && placement.kind === "child" && navigationIdentityKey(placement.parent) === parent
+          && (old.kind !== "child" || navigationIdentityKey(old.parent) !== parent)) {
+          this.contradictedAncestry.add(page);
+          return true;
+        }
+        if (key === formerChild) foundFormerChild = true;
+      }
+      if (formerChild && !foundFormerChild && tray.complete && (tray.rangeStart ?? 0) === 0) {
+        this.contradictedAncestry.add(page);
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Pages enter through IPC or immutable range merges; measure each owned value exactly once. */
@@ -1274,6 +1316,7 @@ export class NavigationWindowQueries {
     if (publishLoading) this.publish();
     const promise = Promise.resolve().then(async () => {
       let acquired = false;
+      let placementEpoch = 0;
       // A published range can fold several IPC pages together. Correlate its
       // decision with the last contributing reply, without keeping a reply list.
       let lastReply: ReplyDiagnostic | undefined;
@@ -1286,10 +1329,14 @@ export class NavigationWindowQueries {
       const acceptReply = (next: RetainableState, reply: ReplyDiagnostic | undefined) => {
         const before = resource.value.state.page;
         this.acceptState(resource, next, Boolean(cursor));
+        const page = resource.value.state.page;
+        if (page && page !== before && (started.request.query.kind === "children" || started.request.query.kind === "exact")) {
+          const epoch = cursor && before ? this.placementEpochs.get(before) : placementEpoch;
+          if (epoch !== undefined) this.placementEpochs.set(page, epoch);
+        }
         if (explicitLoadMore) this.sessionExpandedQueries.add(queryKey);
         if (reply === lastReply) lastReply = undefined;
         if (!reply || !navigationListingDiagnostics.isRecording(reply.generation)) return;
-        const page = resource.value.state.page;
         const selectionBefore = before?.selectionDirectory;
         const selection = page?.selectionDirectory;
         const unreadBefore = before?.counts?.unread;
@@ -1326,6 +1373,7 @@ export class NavigationWindowQueries {
         }
         resource.invalidated = false;
         resource.refreshAfterPending = false;
+        placementEpoch = this.nextDiagnosticBatch;
         if (started.request.consumer === "main-sidebar" && resource.membershipUncertain) {
           resource.membershipRead = { paths: new Set() };
         }

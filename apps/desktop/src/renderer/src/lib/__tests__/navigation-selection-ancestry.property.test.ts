@@ -134,6 +134,43 @@ it("keeps an admitted off-page pin through a busy exact refresh at turn start", 
   } finally { controller.dispose(); }
 });
 
+it.each([false, true])("withdraws a busy exact page after the trays confirm reparenting (former tray first: %s)", async (formerFirst) => {
+  const selected = ref("child");
+  const former = request({ kind: "children", parent: ref("former"), directoryKey: directory.key });
+  const next = request({ kind: "children", parent: ref("next"), directoryKey: directory.key });
+  const demands = new Map<string, NavigationQueryRequest>([
+    ["selected-viewer-mount", exact("child")],
+    ...formerFirst ? [["former", former], ["next", next]] as const : [["next", next], ["former", former]] as const,
+  ]);
+  let parent = "former";
+  let busy = false;
+  const controller = new NavigationWindowQueries({
+    getNavigationQueryPage: async (query) => {
+      if (busy && query.query.kind === "exact") throw new Error("[navigation_busy] Deadline expired.");
+      return navigationQueryFixture(query, { directories: [directory], threads: [thread("former"), thread("next"), thread("child", parent)] });
+    },
+  });
+  const presented = () => controller.selectionAncestry(selected, undefined, controller.getSnapshot());
+  try {
+    controller.setDemand(demands);
+    await controller.refresh();
+    expect(presented()?.entries.find(({ placement }) => placement.kind === "root")?.row.id).toBe("former");
+    parent = "next";
+    busy = true;
+    controller.invalidate();
+    await controller.refresh(undefined, undefined, true);
+    expect(controller.getSnapshot().resources.get("former")?.state.page?.entries).toEqual([]);
+    expect(controller.getSnapshot().resources.get("next")?.state.page?.entries.map(({ row }) => row.id)).toEqual(["child"]);
+    expect(presented()).toBeUndefined();
+    controller.setDemand(new Map([["selected-viewer-mount", exact("child")]]));
+    expect(presented()).toBeUndefined();
+    busy = false;
+    controller.invalidate();
+    await controller.refresh(undefined, undefined, true);
+    expect(presented()?.entries.find(({ placement }) => placement.kind === "root")?.row.id).toBe("next");
+  } finally { controller.dispose(); }
+});
+
 it.each([6, 12].flatMap((count) => [false, true].map((cachedEmpty) => ({ count, cachedEmpty }))))(
   "borrows bounded ancestry with $count children, cachedEmpty=$cachedEmpty, and zero additional reads", async ({ count, cachedEmpty }) => {
   const population = [thread("parent"), ...Array.from({ length: count }, (_, i) => thread(`child-${i}`, "parent"))];

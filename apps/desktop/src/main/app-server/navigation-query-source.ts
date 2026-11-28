@@ -1279,9 +1279,15 @@ function admitLiveIndex(owner: LiveOwner, backend: AppServerBackendScope, live: 
     if (total <= NAVIGATION_RETAINED_BYTE_BUDGET) break;
     if (candidate === scope || !candidate.live) continue;
     total -= candidate.bytes;
+    candidate.live.setTrayBudget(0);
     owner.scopes.delete(key);
     candidate.unsubscribe();
   }
+  const active = [...owner.scopes.values()].flatMap((candidate) => candidate.live ? [candidate.live] : []);
+  const spare = Math.max(0, NAVIGATION_RETAINED_BYTE_BUDGET - total);
+  const share = Math.floor(spare / (2 * Math.max(1, active.length)));
+  if (!scope.live) live.setTrayBudget(0);
+  for (const admitted of active) admitted.setTrayBudget(share);
 }
 
 function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBackendScope, callerReason: string,

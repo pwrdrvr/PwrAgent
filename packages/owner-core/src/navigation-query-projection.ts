@@ -129,7 +129,9 @@ type ScopedTrayProjection = {
 type TrayProjection = {
   childrenByParent: ReadonlyMap<string, NavigationThreadSummary[]>;
   directories: WeakMap<NavigationDirectorySummary, ScopedTrayProjection>;
+  bytes: number;
 };
+const MAX_TRAY_PROJECTION_BYTES = 1024 * 1024;
 
 export type NavigationProjectionWork = (stage: "index" | "children" | "tray-index" | "tray-candidates", threads: number) => void;
 export type NavigationDirectoryActivity = Pick<NavigationDirectorySummary, "latestUpdatedAt" | "needsAttentionCount">;
@@ -141,7 +143,9 @@ type CertifiedSnapshot = {
   shell: SnapshotShell;
   sharedThreads: readonly NavigationThreadSummary[];
   rowOwners?: readonly string[];
-  acceleration: { projection?: ProjectionIndex; trays?: TrayProjection };
+  acceleration: { projection?: ProjectionIndex };
+  trays?: TrayProjection;
+  trayBudget?: number;
   bytes: number;
   counts?: NavigationCounts;
   attentionDelta?: NavigationAttentionDelta;
@@ -279,12 +283,6 @@ export function createNavigationQuerySnapshot(index: NavigationQueryIndex, onWor
   if (!bytes) {
     bytes = 1_024 + 512 * copy.threads.length + 256 * copy.directories.length;
     for (const map of Object.values(projection)) for (const key of map.keys()) bytes += 2 * key.length;
-    // Reserve for the lazy tray index and per-project scopes, including each
-    // membership of a thread linked to several projects.
-    bytes += 128 * copy.threads.length;
-    for (const directory of copy.directories) {
-      for (const key of directory.threadKeys) bytes += 128 + 2 * key.length;
-    }
   }
   // Off-page rows and foreign parents are dependencies too. Keep the proof
   // optional and bounded even when the viewer has links across a large fleet.
@@ -351,7 +349,7 @@ export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacem
   // its optional acceleration before updating the maps synchronously. A reader
   // still holding an older observation can always derive its own maps from it.
   previous.acceleration.projection = undefined;
-  previous.acceleration.trays = undefined;
+  previous.trays = undefined;
   const projection = prepared;
   let ownersChanged = false;
   let sameLensOrder = true;
@@ -403,7 +401,7 @@ export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacem
   const next = Object.freeze({ ...index, threads: detached, directories: detachedDirectories, observedAt,
     inputRequestThreadKeys: sameKeys ? index.inputRequestThreadKeys : detachSnapshotKeys(inputRequestThreadKeys) });
   const token = Symbol("navigation-index");
-  snapshots.set(next, { ...previous, token, lensOrder: sameLensOrder ? previous.lensOrder : token, sharedThreads: detached,
+  snapshots.set(next, { ...previous, token, lensOrder: sameLensOrder ? previous.lensOrder : token, sharedThreads: detached, trays: undefined,
     acceleration: { projection }, counts: compactThreadCounts(counts), rowOwners: ownersChanged ? snapshotRowOwners(next) : previous.rowOwners,
     attentionDelta: attentionRows && { from: previous.token, rows: attentionRows } });
   return next;
@@ -439,12 +437,24 @@ export function navigationQuerySnapshotAuxiliaryBytes(index: NavigationQueryInde
   return snapshots.get(index)?.bytes ?? 0;
 }
 
+export function navigationQuerySnapshotTrayBytes(index: NavigationQueryIndex): number {
+  return snapshots.get(index)?.trays?.bytes ?? 0;
+}
+
+/** A retention owner gives lazy tray caches spare capacity after admitting the base index. */
+export function setNavigationQuerySnapshotTrayBudget(index: NavigationQueryIndex, bytes: number): void {
+  const snapshot = snapshots.get(index);
+  if (!snapshot) return;
+  snapshot.trayBudget = Math.min(bytes, MAX_TRAY_PROJECTION_BYTES);
+  if (snapshot.trays && snapshot.trays.bytes > snapshot.trayBudget) snapshot.trays = undefined;
+}
+
 /** The pool may keep a large inventory without its optional acceleration. */
 export function releaseNavigationQuerySnapshotProjection(index: NavigationQueryIndex): void {
   const snapshot = snapshots.get(index);
   if (!snapshot) return;
   snapshot.acceleration.projection = undefined;
-  snapshot.acceleration.trays = undefined;
+  snapshot.trays = undefined;
   snapshot.bytes = 0;
 }
 
@@ -1628,7 +1638,11 @@ function childParentKey(thread: NavigationThreadSummary, candidates: ReadonlyMap
   return parent && identityKey(parent);
 }
 
-function buildTrayProjection(index: NavigationQueryIndex, prepared: ProjectionIndex, onWork?: NavigationProjectionWork): TrayProjection {
+function readTrayProjection(index: NavigationQueryIndex, snapshot: CertifiedSnapshot,
+  prepared: ProjectionIndex, onWork?: NavigationProjectionWork): TrayProjection | undefined {
+  if (snapshot.trays) return snapshot.trays;
+  const bytes = 128 * index.threads.length + 256;
+  if (bytes > (snapshot.trayBudget ?? MAX_TRAY_PROJECTION_BYTES)) return undefined;
   onWork?.("tray-index", index.threads.length);
   const childrenByParent = new Map<string, NavigationThreadSummary[]>();
   // Preserve the inventory's order for siblings with the same creation time.
@@ -1640,11 +1654,11 @@ function buildTrayProjection(index: NavigationQueryIndex, prepared: ProjectionIn
     if (children) children.push(thread);
     else childrenByParent.set(key, [thread]);
   }
-  return { childrenByParent, directories: new WeakMap() };
+  return snapshot.trays = { childrenByParent, directories: new WeakMap(), bytes };
 }
 
 function scopedTrayProjection(trays: TrayProjection, directory: NavigationDirectorySummary,
-  index: NavigationQueryIndex, prepared: ProjectionIndex, onWork?: NavigationProjectionWork): ScopedTrayProjection {
+  index: NavigationQueryIndex, prepared: ProjectionIndex, budget: number, onWork?: NavigationProjectionWork): ScopedTrayProjection {
   const existing = trays.directories.get(directory);
   if (existing) return existing;
   const { threadsByLegacyKey, parentCandidates } = prepared;
@@ -1660,7 +1674,14 @@ function scopedTrayProjection(trays: TrayProjection, directory: NavigationDirect
   if (dependencyKeys) Object.freeze(dependencyKeys);
   freezeSnapshot(descriptor);
   const result = { members, counts, descriptor: descriptor!, dependencyKeys };
-  trays.directories.set(directory, result);
+  // A thread can be a member of several projects. Charge each cached
+  // membership and its dependency key to the scope that retains it.
+  let bytes = 512 + 128 * directory.threadKeys.length;
+  if (trays.bytes + bytes <= budget) for (const key of directory.threadKeys) bytes += 2 * key.length;
+  if (trays.bytes + bytes <= budget) {
+    trays.directories.set(directory, result);
+    trays.bytes += bytes;
+  }
   return result;
 }
 
@@ -1994,8 +2015,9 @@ export function projectNavigationQuery(params: {
   const { threadsByIdentity, threadsByLegacyKey, parentCandidates, repositories, checkoutProjects, workspaceProjects } = prepared;
   const scopedDirectory = queryDirectory({ query, index: params.index, threadsByLegacyKey });
   const trays = query.kind === "children" && snapshot?.acceleration.projection
-    ? snapshot.acceleration.trays ??= buildTrayProjection(params.index, prepared, onWork) : undefined;
-  const scopedTray = trays && scopedDirectory ? scopedTrayProjection(trays, scopedDirectory, params.index, prepared, onWork) : undefined;
+    ? readTrayProjection(params.index, snapshot, prepared, onWork) : undefined;
+  const scopedTray = trays && scopedDirectory
+    ? scopedTrayProjection(trays, scopedDirectory, params.index, prepared, snapshot?.trayBudget ?? MAX_TRAY_PROJECTION_BYTES, onWork) : undefined;
   const scopedMembers = scopedTray?.members ?? (scopedDirectory ? new Set(directoryMemberThreads(scopedDirectory, threadsByLegacyKey)) : undefined);
   const { childCountByParent, viewerChildCountByParent } = scopedTray?.counts ?? (scopedMembers
     ? buildChildCounts(scopedMembers, prepared, onWork)
