@@ -661,7 +661,7 @@ export class WorktreeArchiveService {
           const dependencies = path.join(worktreePath, "node_modules");
           if (this.dependencyTrash && dependencyParking
             && await this.canParkIgnoredDependencies(worktreePath, dependencies, dependencyParking.snapshotCommit)) {
-            return await this.dependencyTrash.withParking(dependencies, remove);
+            return await this.dependencyTrash.withParking(dependencyParking.checkout, remove);
           }
           return await remove();
         },
@@ -672,6 +672,9 @@ export class WorktreeArchiveService {
   private async canParkIgnoredDependencies(worktreePath: string, dependencies: string, snapshotCommit: string): Promise<boolean> {
     try {
       if (!(await lstat(dependencies)).isDirectory()) return false;
+      // A case-insensitive host can resolve a differently spelled directory
+      // that the exact Git pathspecs below would miss.
+      if (await realpath(dependencies) !== dependencies) return false;
       await this.runGit(worktreePath, ["check-ignore", "--quiet", "--", "node_modules/"]);
       return !(await this.runGit(worktreePath, ["ls-files", "--", "node_modules"])).stdout
         && !(await this.runGit(worktreePath, ["ls-tree", snapshotCommit, "--", "node_modules"])).stdout;

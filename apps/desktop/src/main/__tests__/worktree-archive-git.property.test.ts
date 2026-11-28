@@ -32,7 +32,7 @@ async function repository(root: string): Promise<string> {
   return repo;
 }
 
-it.each(["ignored", "tracked", "revoked", "late-lock", "replaced-checkout", "missing-gitfile", "retargeted-gitdir"] as const)(
+it.each(["ignored", "tracked", "case-alias", "revoked", "late-lock", "lock-after-parking", "replaced-checkout", "missing-gitfile", "retargeted-gitdir"] as const)(
   "parks dependencies at Git dispatch only after an admitted snapshot (%s)", async (scenario) => {
     const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-archive-dependencies-")));
     let boundary: ReturnType<typeof vi.spyOn> | undefined;
@@ -50,19 +50,22 @@ it.each(["ignored", "tracked", "revoked", "late-lock", "replaced-checkout", "mis
       if (scenario === "retargeted-gitdir") {
         await mkdir(unrelatedGitDirectory);
         await symlink(gitDirectory, gitAlias, linkType);
+        // Git for Windows hides the .git pointer. Replace it so writeFile
+        // can create the fixture on every platform.
+        await rm(path.join(checkout, ".git"), { force: true });
         await writeFile(path.join(checkout, ".git"), `gitdir: ${gitAlias.replaceAll("\\", "/")}\n`);
       }
-      const deps = path.join(checkout, "node_modules");
+      const deps = path.join(checkout, scenario === "case-alias" ? "Node_Modules" : "node_modules");
       await mkdir(deps);
       await writeFile(path.join(deps, "dependency.js"), "cached");
-      if (scenario === "tracked") {
-        await git(checkout, "add", "-f", "node_modules/dependency.js");
+      if (scenario === "tracked" || scenario === "case-alias") {
+        await git(checkout, "add", "-f", `${path.basename(deps)}/dependency.js`);
         await git(checkout, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "track dependency");
         await writeFile(path.join(deps, "dependency.js"), "tracked edit");
       }
       await writeFile(path.join(checkout, "preserved.txt"), "snapshot me");
       const trashRoot = path.join(root, "trash");
-      const trash = new ArchiveDependencyTrash(trashRoot);
+      const trash = new ArchiveDependencyTrash(trashRoot, async () => "0123456789abcdef");
       const service = new WorktreeArchiveService({ dependencyTrash: trash });
       let revoked = false;
       let dependenciesAtSpawn: boolean | undefined;
@@ -83,6 +86,7 @@ it.each(["ignored", "tracked", "revoked", "late-lock", "replaced-checkout", "mis
             symlinkSync(unrelatedGitDirectory, gitAlias, linkType);
           }
           options?.beforeSpawn?.(executable, env);
+          if (scenario === "lock-after-parking") writeFileSync(path.join(gitDirectory, "locked"), "fixture lock\n");
           dependenciesAtSpawn = existsSync(deps);
         } });
       });
@@ -94,8 +98,9 @@ it.each(["ignored", "tracked", "revoked", "late-lock", "replaced-checkout", "mis
           return () => { if (revoked) throw new Error("Removal admission revoked"); };
         },
       });
-      if (scenario === "revoked" || scenario === "late-lock") {
+      if (scenario === "revoked" || scenario === "late-lock" || scenario === "lock-after-parking") {
         await expect(archive).rejects.toThrow(scenario === "revoked" ? "Removal admission revoked" : /locked/i);
+        await trash.purgeWhenIdle(() => true);
         expect(await readFile(path.join(deps, "dependency.js"), "utf8")).toBe("cached");
         expect(await git(repo, "worktree", "list", "--porcelain")).toContain("checkout");
       } else if (scenario === "replaced-checkout" || scenario === "missing-gitfile" || scenario === "retargeted-gitdir") {
@@ -107,11 +112,11 @@ it.each(["ignored", "tracked", "revoked", "late-lock", "replaced-checkout", "mis
         );
       } else {
         const snapshot = await archive;
-        expect(dependenciesAtSpawn).toBe(scenario === "tracked");
+        expect(dependenciesAtSpawn).toBe(scenario === "tracked" || scenario === "case-alias");
         expect(existsSync(checkout)).toBe(false);
         expect(await git(repo, "worktree", "list", "--porcelain")).not.toContain(`worktree ${checkout.replaceAll("\\", "/")}\n`);
-        if (scenario === "tracked") {
-          expect(await git(repo, "show", `${snapshot.snapshotRef}:node_modules/dependency.js`)).toBe("tracked edit");
+        if (scenario === "tracked" || scenario === "case-alias") {
+          expect(await git(repo, "show", `${snapshot.snapshotRef}:${path.basename(deps)}/dependency.js`)).toBe("tracked edit");
         }
       }
     } finally {
