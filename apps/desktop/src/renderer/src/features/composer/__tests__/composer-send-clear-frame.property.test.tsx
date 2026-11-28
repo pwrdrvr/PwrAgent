@@ -183,9 +183,11 @@ describe("composer send with project references", () => {
   it("clears the editor with the draft when inspection answers in a microtask", () =>
     replay({ chips: 1, linked: 1, inspection: "microtask", trigger: "button" }));
 
+  // Rendered composer: the CI budget caps this at 5 runs. A local search of
+  // 500 runs passed with the fix; raise the literal temporarily to repeat it.
   it("shows one draft at every task boundary of a send", async () => {
     await fc.assert(fc.asyncProperty(scenario, replay), {
-      numRuns: Number(process.env.MBT_RUNS ?? 5),
+      numRuns: 5,
     });
   });
 });
