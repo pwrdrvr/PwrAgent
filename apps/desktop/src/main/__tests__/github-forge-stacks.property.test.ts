@@ -1,10 +1,12 @@
 import fc from "fast-check";
 import { beforeEach, describe, expect, it } from "vitest";
 import type { PrSummary } from "@pwragent/shared/contracts/navigation";
+import { stackAutomationGates, stackDispatchBlock, type StackUnsettledReason } from "@pwragent/shared/stacks/stack-automation";
 import {
   forgetGithubForgeStacks,
   GithubForgeStackDiscovery,
   githubForgeStackCatalog,
+  githubForgeStackLayerHealth,
   githubForgeStackReadReason,
   githubForgeStackRepository,
   githubForgeStacksIn,
@@ -188,4 +190,50 @@ describe("when a poll reads a stack's members", () => {
     await new Promise((resolve) => setImmediate(resolve));
     expect(readGithubForgeStack(KEY, 4402)?.layers).toHaveLength(2);
   });
+});
+
+type Evidence = "ready" | "ancestor missing" | "diverged" | "checks running" | "operation in flight";
+const evidence = fc.constantFrom<Evidence>("ready", "ancestor missing", "diverged", "checks running", "operation in flight");
+
+it("holds each layer behind the first incomplete native stack prerequisite as evidence changes", () => {
+  const updates = fc.array(fc.record({ layer: fc.integer({ min: 0, max: 2 }), evidence }), {
+    minLength: 1, maxLength: 18, size: "max",
+  });
+  fc.assert(fc.property(updates, (updates) => {
+    const observed: Evidence[] = ["ready", "ready", "ready"];
+    for (const update of updates) {
+      observed[update.layer] = update.evidence;
+      const layers = observed.map((evidence, index) => ({
+        number: index + 1, branch: `layer-${index + 1}`,
+        health: githubForgeStackLayerHealth(
+          evidence === "operation in flight" ? "held" : "unknown",
+          evidence === "ancestor missing" ? undefined : evidence !== "diverged",
+          index === 0,
+        ),
+        checks: "passing" as const,
+        checksRunning: evidence === "checks running",
+        conflict: false,
+      }));
+      const actual = stackAutomationGates(layers);
+      const expected = observed.map((evidence, index): StackUnsettledReason | undefined => {
+        switch (evidence) {
+          case "ready": return undefined;
+          case "ancestor missing": return index === 0 ? "settlement unknown" : "stack base unverified";
+          case "diverged": return index === 0 ? "settlement unknown" : "needs restack";
+          case "checks running": return "CI running";
+          case "operation in flight": return "stack operation in flight";
+        }
+      });
+      const firstBlock = expected.findIndex((reason) => reason !== undefined);
+      expect(actual.map((layer, index) => [
+        layer.unsettled,
+        layer.heldBy?.number,
+        stackDispatchBlock({ ...layer, branch: layers[index]!.branch, pullRequest: { number: index + 1 } })?.number,
+      ])).toEqual(expected.map((reason, index) => {
+        const lowerHold = firstBlock >= 0 && firstBlock < index ? firstBlock + 1 : undefined;
+        const ownHold = reason === "needs restack" || reason === "stack base unverified" || reason === "stack operation in flight";
+        return [reason, lowerHold, lowerHold ?? (ownHold ? index + 1 : undefined)];
+      }));
+    }
+  }));
 });

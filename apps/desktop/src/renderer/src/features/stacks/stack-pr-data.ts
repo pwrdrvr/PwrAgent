@@ -44,6 +44,7 @@ const healthLabels: Partial<Record<StackLayerHealth, string>> = {
   parent_merged: "parent merged · needs sync",
   needs_push: "needs push",
   remote_ahead: "remote has newer commits",
+  base_unverified: "waiting for stack base evidence",
   drift: "moved outside the stack",
   held: "stack operation in progress",
 };
@@ -70,7 +71,7 @@ export function describeStackLayerHealth(
   return {
     label: heldBy ? `merge ${stackHoldLabel(heldBy)}` : healthLabels[health],
     stale,
-    warnOnTag: Boolean(heldBy) || stale || health === "needs_push",
+    warnOnTag: Boolean(heldBy) || stale || health === "needs_push" || health === "base_unverified",
   };
 }
 

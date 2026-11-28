@@ -5800,6 +5800,7 @@ class DesktopAppServerService {
     const accepted: PrSummary[] = [];
     const changed: PrSummary[] = [];
     const cacheChanged: PrSummary[] = [];
+    const stackBaseChanged: PrSummary[] = [];
     const transitions: PrStatusTransition[] = [];
     const staleKeys: string[] = [];
     const labelChangedKeys: string[] = [];
@@ -5833,10 +5834,11 @@ class DesktopAppServerService {
         if (current && isTerminalPullRequest(current.pr) !== isTerminalPullRequest(pr)) {
           endedChanged.add(key);
         }
-      } else if (pr.baseSha !== current.pr.baseSha && confirmedGithubPrMergeState(pr)) {
+      } else if (pr.baseSha !== current.pr.baseSha) {
         // A confirmed result applies to this base tip after a restart too.
-        // Advancing the baseline alone doesn't change the published status.
-        cacheChanged.push(pr);
+        if (confirmedGithubPrMergeState(pr)) cacheChanged.push(pr);
+        // The cached ancestry proof for native stacks uses the exact base.
+        if (pr.lifecycleState === "open" && pr.githubStack) stackBaseChanged.push(pr);
       }
       this.prStatusRegistry.set(key, {
         ...current,
@@ -5867,7 +5869,7 @@ class DesktopAppServerService {
     }
     if (labelChangedKeys.length > 0) this.prReviewOfferCoordinator?.reevaluate(labelChangedKeys);
     this.publishPrAutoFixPrEndedChanges(endedChanged);
-    return { accepted, changed, cacheChanged };
+    return { accepted, changed, cacheChanged, ...(stackBaseChanged.length ? { stackBaseChanged } : {}) };
   }
 
   /**
@@ -7635,7 +7637,7 @@ class DesktopAppServerService {
       return;
     }
     const fetchedAt = this.nextPrObservationTimestamp();
-    const { accepted, changed } = this.rememberPrStatuses(
+    const { accepted, changed, stackBaseChanged } = this.rememberPrStatuses(
       refreshed,
       fetchedAt,
       "auto-fix-enable",
@@ -7643,7 +7645,7 @@ class DesktopAppServerService {
     await this.writePrStatusesToCache(accepted, fetchedAt);
     await this.publishPullRequestStatusUpdates({
       backend: enabledRequests[0]!.backend,
-      prs: changed,
+      prs: [...changed, ...(stackBaseChanged ?? [])],
     });
     await this.handlePrAutoDispatchSnapshots(
       accepted,
@@ -7738,7 +7740,7 @@ class DesktopAppServerService {
       return commitShas.length > 0 ? { ...pr, commitShas } : pr;
     });
 
-    const { changed, cacheChanged } = this.rememberPrStatuses(merged, fetchedAt, "background-poll", { fetchedAtByKey, transcriptOnlyPrs });
+    const { changed, cacheChanged, stackBaseChanged } = this.rememberPrStatuses(merged, fetchedAt, "background-poll", { fetchedAtByKey, transcriptOnlyPrs });
     const canonical = this.canonicalizePrs(merged);
     const changedKeys = new Set(changed.map(getPrStatusKey));
     const hasCurrentObservation = (pr: PrSummary) => {
@@ -7766,14 +7768,15 @@ class DesktopAppServerService {
         .catch((error) => appServerLog.warn("thread dependency evaluation failed", { error: String(error) }));
     }
     if (cacheChanged.length > 0) await this.writePrStatusesToCache(cacheChanged, fetchedAt, fetchedAtByKey);
-    if (changed.length === 0) {
+    const published = stackBaseChanged ? [...changed, ...stackBaseChanged] : changed;
+    if (published.length === 0) {
       return [];
     }
 
     // Publish on the backend that owns each PR's thread. Group so we emit one
     // batch per backend rather than one call per PR.
     const changedByBackend = new Map<AppServerBackendKind, PrSummary[]>();
-    for (const pr of changed) {
+    for (const pr of published) {
       const backend = this.prPollBackendByKey.get(getPrStatusKey(pr)) ?? "codex";
       const bucket = changedByBackend.get(backend);
       if (bucket) {
@@ -7787,7 +7790,7 @@ class DesktopAppServerService {
         await this.publishPullRequestStatusUpdates({ backend, prs, stackAlreadyObserved: true }),
       ),
     );
-    return changed.map((pr) => getPrStatusKey(pr));
+    return published.map((pr) => getPrStatusKey(pr));
   }
 
   private async refreshPendingPrAutoDispatches(

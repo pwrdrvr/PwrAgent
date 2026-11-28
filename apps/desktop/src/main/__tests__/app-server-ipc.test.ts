@@ -12939,6 +12939,45 @@ describe("app server ipc", () => {
     });
   });
 
+  it("publishes a base-only update for an open native stack PR once", async () => {
+    const { appServerService: service } = await import("../shell/ipc/app-server");
+    const { measureSqliteWrites } = await import("../state/sqlite-write-metrics");
+    await withRenamedRepositoryStore("native-stack-base-tip-", async ({ store }) => {
+      const pr = githubPr({
+        org: "fixture", repo: "native-stack-base-tip", number: 1, state: "passing", mergeState: "mergeable",
+        url: "https://github.com/fixture/native-stack-base-tip/pull/1",
+        headRefName: "topic", headSha: "a".repeat(40), baseRefName: "main", baseSha: "b".repeat(40),
+        githubStack: { number: 1, position: 1, size: 2 },
+      });
+      const key = buildPullRequestStatusKey(pr);
+      const initial = service["nextPrObservationTimestamp"]();
+      const automation = vi.spyOn(service as unknown as { handlePrAutoDispatchSnapshots: () => Promise<void> },
+        "handlePrAutoDispatchSnapshots").mockResolvedValue(undefined);
+      const discovery = vi.spyOn(service["githubForgeStackDiscovery"], "observe").mockReturnValue(undefined);
+      const poll = (observed: PrSummary) => service["applyPolledPrStatuses"]([observed], service["nextPrObservationTimestamp"]());
+      try {
+        await store.writePrStatusCacheEntries([{ provider: pr.provider, prKey: key, fetchedAt: initial, pr }]);
+        service["rememberPrStatuses"]([pr], initial, "seed");
+        publishLocalEvent.mockClear();
+        const advanced = { ...pr, baseSha: "c".repeat(40) };
+        const first = await measureSqliteWrites(() => poll(advanced));
+        const duplicate = await measureSqliteWrites(() => poll(advanced));
+        expect(first.writes.commits).toBe(1);
+        expect(duplicate.writes.commits).toBe(0);
+        const published = publishLocalEvent.mock.calls.flatMap(([event]) => {
+          const notification = (event as AgentEvent).notification;
+          return notification.method === "pullRequest/status/updated" && notification.params.prKey === key
+            ? [(notification.params.pr as PrSummary).baseSha] : [];
+        });
+        expect(published).toEqual([advanced.baseSha]);
+      } finally {
+        service["prStatusRegistry"].delete(key);
+        automation.mockRestore();
+        discovery.mockRestore();
+      }
+    });
+  });
+
   it.each((["in-app-merge", "identical-poll"] as const).flatMap(laterObservation =>
     (["pending", "failing"] as const).map(headCheck => ({ laterObservation, headCheck }))))(
     "preserves terminal PR status across $laterObservation with a $headCheck check",
