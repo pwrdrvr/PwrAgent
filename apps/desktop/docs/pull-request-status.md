@@ -318,9 +318,11 @@ therefore needs at most *n*−1 upper replays and pushes after a bottom fix that
 settles without further repair. The stack publisher uses the normal Git
 agent-tool policy under **Stack publishing**, which defaults to Ask and
 supports repository and agent rules. Project Forge Automation can pause the
-background publisher. Approval is bound to the current PR head. Unchanged
-transport or local-operation failures can retry on a later observation after
-a short cooldown. A local sync forecast reads the remote trunk tip and
+background publisher. Approval is bound to the current PR head. Once the
+approval card is delivered, a timeout or publish failure suppresses repeat
+requests until the evidence changes, such as the local branch tip. An explicit
+decline applies to that PR head. Failures before approval delivery can retry
+after a short cooldown. A local sync forecast reads the remote trunk tip and
 requires that commit to be available locally. The publisher fetches it.
 
 Sync proves trunk contains the parent's merge commit and excludes the parent's

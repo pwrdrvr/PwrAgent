@@ -4101,7 +4101,7 @@ class DesktopAppServerService {
       const parentHead = parent && this.prStatusRegistry.get(getPrStatusKey({
         provider: pr.provider, org: pr.org, repo: pr.repo, number: parent.number,
       }))?.pr.headSha;
-      const signature = JSON.stringify([stack.key, next.unsettled, pr.headSha, pr.baseRefName, parent?.lifecycleState, parentHead]);
+      const signature = JSON.stringify([stack.key, next.unsettled, next.localHead, pr.headSha, pr.baseRefName, parent?.lifecycleState, parentHead]);
       if (attempt && "signature" in attempt && attempt.signature === signature && (attempt.retryAfter ?? Infinity) > Date.now()) return;
       const ref = parsePullRequestReferenceUrl(pr.url);
       if (ref?.kind !== "github") return;
@@ -4109,11 +4109,13 @@ class DesktopAppServerService {
       this.stackPublishActive.set(key, controller);
       this.stackPublishAttempts.set(key, { signature });
       if (this.stackPublishAttempts.size > 1024) this.stackPublishAttempts.delete(this.stackPublishAttempts.keys().next().value!);
+      let approvalDelivered = false;
       try {
         const result = await registry.publishStackLayer({
           number: pr.number, expectedHeadSha: pr.headSha,
           repository: { provider: "github", host: ref.provider, owner: ref.org, repo: ref.repo },
-        }, { ...actor, transport: "mcp", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]) });
+        }, { ...actor, transport: "mcp", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]) },
+        () => { approvalDelivered = true; });
         if (result && typeof result === "object" && "pushed" in result && result.pushed === true) {
           this.stackPublishAwaitingObservation.set(key, pr.headSha);
           if (this.stackPublishAwaitingObservation.size > 1024) {
@@ -4121,9 +4123,13 @@ class DesktopAppServerService {
           }
         }
       } catch (error) {
-        this.stackPublishAttempts.set(key, error instanceof ForgeReadError && error.code === "declined"
-          ? { declinedHead: pr.headSha }
-          : { signature, retryAfter: Date.now() + 30_000 });
+        if (error instanceof ForgeReadError && error.code === "declined") {
+          this.stackPublishAttempts.set(key, { declinedHead: pr.headSha });
+        } else if (!approvalDelivered) {
+          this.stackPublishAttempts.set(key, { signature, retryAfter: Date.now() + 30_000 });
+        }
+        // Once an approval was delivered, keep the attempt recorded until its
+        // evidence changes, including when it timed out or the write failed.
         this.prActivity.record({
           category: "repair", source: "Stack publishing", tone: "warning", prKeys: [key], threadKeys: [next.thread.key],
           message: error instanceof Error ? error.message : String(error),
@@ -4345,9 +4351,12 @@ class DesktopAppServerService {
       const { repository } = prepared;
       if (repository.provider !== "github") throw new ForgeReadError("unsupported_provider", "Stack publishing requires GitHub.");
       const pr = this.stackPublishAttachment(args, scope, repository);
-      if (args.expectedHeadSha) return prepared;
-      const head = await readStackPublishHead(repository, pr.number,
+      const head = args.expectedHeadSha ?? await readStackPublishHead(repository, pr.number,
         (...params) => this.getForgeCiClient().requestGithub(...params), context.signal);
+      if (pr.headRefName) {
+        await this.stackOperations.verifyPublishHead({ repository, directories: scope.directories,
+          automated: !context.turnId, signal: context.signal }, pr.headRefName, head);
+      }
       return { ...prepared, args: { ...prepared.args, expectedHeadSha: head } };
     }
     if (operation !== "merge_pull_request") {

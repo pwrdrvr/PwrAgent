@@ -1713,8 +1713,8 @@ export class DesktopBackendRegistry {
     this.forgeToolBridge.setForgePrToolHandler(handler, preflight);
   }
 
-  publishStackLayer(args: ForgePrToolArgs, context: AgentToolCallContext): Promise<unknown> {
-    return this.forgeToolBridge.gatedForgePrToolHandler("publish_stack_layer", args, context);
+  publishStackLayer(args: ForgePrToolArgs, context: AgentToolCallContext, onApprovalDelivered: () => void): Promise<unknown> {
+    return this.forgeToolBridge.gatedForgePrToolHandler("publish_stack_layer", args, context, onApprovalDelivered);
   }
 
   prepareOperatorPullRequestPolicy(threadId: string, repository: Parameters<ForgeToolBridge["prepareOperatorPullRequestPolicy"]>[1]): Promise<() => void> {

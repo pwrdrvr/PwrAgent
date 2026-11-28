@@ -771,6 +771,7 @@ async function projectCatalogLayers(input: {
       });
     return {
       branch: branch.branch, parent: parent.branch, role: binding.role,
+      ...(localHead ? { localHead } : {}),
       ...(retargeted ? { activeBase: activeParent.branch } : {}),
       health: forgeOnly ? githubForgeStackLayerHealth(
         health, compareRemote && remoteIsAncestor === undefined ? undefined : baseIsAncestor, basedOnTrunk, retargeted,
