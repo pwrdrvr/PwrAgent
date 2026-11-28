@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstatSync } from "node:fs";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { lstat, mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -12,7 +12,7 @@ import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { runGitCommand } from "./git-executable";
 import { withWorktreeTerminalsClosed } from "../terminal/worktree-terminals";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
-import { sameRegisteredWorktree, worktreeDirectoryIdentity, type CheckoutIdentity } from "./worktree-maintenance-registration";
+import { sameRegisteredWorktree, worktreeDirectoryIdentity, worktreeDirectoryIdentitySync, type CheckoutIdentity } from "./worktree-maintenance-registration";
 import { addManagedWorktree, removeManagedWorktree } from "./managed-worktree";
 import { lockApprovalMatches, readWorktreeLock, WorktreeLockedError } from "./worktree-volume-lock";
 import type { ArchiveDependencyTrash } from "./archive-dependency-trash";
@@ -286,33 +286,52 @@ function findWorktree(
   return worktrees.find((worktree) => path.resolve(worktree.path) === resolvedPath);
 }
 
+type ArchiveRegistration = {
+  files: Array<{ path: string; contents: string }>;
+  paths: Array<{ path: string; resolved: string }>;
+};
+
 async function checkArchiveRegistration(params: {
   worktreePath: string;
   gitDirectory: string;
   commonDirectory: string;
   removing?: boolean;
   approvedLockReason?: string;
-}): Promise<void> {
+}): Promise<ArchiveRegistration> {
   const { worktreePath, gitDirectory, commonDirectory } = params;
   const unregistered = () => new Error(`Worktree is ${params.removing ? "no longer" : "not"} registered with Git: ${worktreePath}`);
+  let registration: ArchiveRegistration;
   try {
     // A linked checkout and its one admin entry must point at each other in
     // the expected repository. Never enumerate sibling admin entries here.
     const gitFile = path.join(worktreePath, ".git");
     const contents = await readFile(gitFile, "utf8");
     const target = /^gitdir: (.+?)[\r\n]*$/.exec(contents)?.[1];
-    if (!target || path.dirname(gitDirectory) !== await realpath(path.join(commonDirectory, "worktrees"))) throw unregistered();
-    const registeredFile = (await readFile(path.join(gitDirectory, "gitdir"), "utf8")).trim();
-    const registeredCommon = (await readFile(path.join(gitDirectory, "commondir"), "utf8")).trim();
-    const backlink = path.resolve(gitDirectory, registeredFile);
-    if (await realpath(path.resolve(worktreePath, target)) !== gitDirectory
-      // Resolve the owning checkout, preserving a valid final .git symlink.
-      // Resolving that symlink would also hide a backlink to another checkout.
-      || path.basename(backlink) !== ".git"
-      || await realpath(path.dirname(backlink)) !== worktreePath
-      || await realpath(path.resolve(gitDirectory, registeredCommon)) !== commonDirectory) {
-      throw unregistered();
+    const adminParent = { path: path.join(commonDirectory, "worktrees"), resolved: path.dirname(gitDirectory) };
+    if (!target || await realpath(adminParent.path) !== adminParent.resolved) throw unregistered();
+    const backlinkFile = path.join(gitDirectory, "gitdir");
+    const commonFile = path.join(gitDirectory, "commondir");
+    const registeredFile = await readFile(backlinkFile, "utf8");
+    const registeredCommon = await readFile(commonFile, "utf8");
+    const backlink = path.resolve(gitDirectory, registeredFile.trim());
+    if (path.basename(backlink) !== ".git") throw unregistered();
+    const pointers = [
+      { path: path.resolve(worktreePath, target), resolved: gitDirectory },
+      // Resolve the owning directory, preserving a valid final .git symlink.
+      { path: path.dirname(backlink), resolved: worktreePath },
+      { path: path.resolve(gitDirectory, registeredCommon.trim()), resolved: commonDirectory },
+    ];
+    for (const pointer of pointers) {
+      if (await realpath(pointer.path) !== pointer.resolved) throw unregistered();
     }
+    registration = {
+      files: [
+        { path: gitFile, contents },
+        { path: backlinkFile, contents: registeredFile },
+        { path: commonFile, contents: registeredCommon },
+      ],
+      paths: [adminParent, ...pointers],
+    };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT"
       || (error as NodeJS.ErrnoException).code === "ENOTDIR") throw unregistered();
@@ -324,6 +343,20 @@ async function checkArchiveRegistration(params: {
   if (lock.holder === "other" && !lockApprovalMatches(lock, params.approvedLockReason)) {
     throw new WorktreeLockedError(worktreePath, lock.reason ?? "");
   }
+  return registration;
+}
+
+function assertParkingRegistrationCurrent(checkout: CheckoutIdentity, registration: ArchiveRegistration): void {
+  const message = "The Git checkout changed during archive cleanup; the worktree was kept.";
+  try {
+    if (worktreeDirectoryIdentitySync(checkout.worktreePath) === checkout.checkoutIdentity
+      && worktreeDirectoryIdentitySync(checkout.gitDirectory) === checkout.gitDirectoryIdentity
+      && registration.files.every((file) => readFileSync(file.path, "utf8") === file.contents)
+      && registration.paths.every((pointer) => realpathSync.native(pointer.path) === pointer.resolved)) return;
+  } catch (error) {
+    throw new Error(message, { cause: error });
+  }
+  throw new Error(message);
 }
 
 async function unlinkWindowsWorktreeLinks(worktreePath: string, assertRemoval?: () => void): Promise<void> {
@@ -466,7 +499,9 @@ export class WorktreeArchiveService {
       checkoutIdentity: await worktreeDirectoryIdentity(worktreePath),
       gitDirectoryIdentity: await worktreeDirectoryIdentity(gitDirectory),
     });
-    const checkout = params.verifyCheckoutIdentity || params.onCheckoutVerified || params.expectedCheckout ? await readIdentity() : undefined;
+    const deferIgnoredDependencies = params.deferIgnoredDependencies && this.dependencyTrash;
+    const checkout = params.verifyCheckoutIdentity || params.onCheckoutVerified || params.expectedCheckout || deferIgnoredDependencies
+      ? await readIdentity() : undefined;
     const changedCheckout = () => new Error("The Git checkout changed during archive cleanup; the worktree was kept.");
     if (params.expectedCheckout && (!checkout || !sameRegisteredWorktree(params.expectedCheckout, checkout))) {
       throw changedCheckout();
@@ -519,7 +554,7 @@ export class WorktreeArchiveService {
     try {
       await this.removeCheckout({ worktreePath, gitDirectory, commonDirectory, repositoryPath, head, assertRemoval,
         approvedLockReason: params.approvedLockReason,
-        ...(params.deferIgnoredDependencies && this.dependencyTrash ? { snapshotCommit } : {}),
+        ...(deferIgnoredDependencies && checkout ? { dependencyParking: { snapshotCommit, checkout } } : {}),
         verifyIdentity: checkout && (async () => {
           if (!sameRegisteredWorktree(checkout, await readIdentity())
             || await realpath(path.resolve(params.worktreePath)) !== worktreePath) throw changedCheckout();
@@ -578,7 +613,7 @@ export class WorktreeArchiveService {
     head: string;
     assertRemoval?: () => void;
     approvedLockReason?: string;
-    snapshotCommit?: string;
+    dependencyParking?: { snapshotCommit: string; checkout: CheckoutIdentity };
     verifyIdentity?: () => Promise<void>;
     onRemovalStarted: () => void;
     onStage?: (stage: ThreadMaintenanceRunStage) => void;
@@ -588,7 +623,7 @@ export class WorktreeArchiveService {
     await this.repositoryRemovals.run(commonDirectory, async () => await withWorktreeTerminalsClosed(worktreePath, async () => {
       // Removal admission and terminal teardown can await other work. Recheck
       // Git's lock protection before modifying even ignored link entries.
-      await checkArchiveRegistration({ worktreePath, gitDirectory, commonDirectory, removing: true,
+      const registration = await checkArchiveRegistration({ worktreePath, gitDirectory, commonDirectory, removing: true,
         approvedLockReason: params.approvedLockReason });
       if (trimGitOutput((await this.runGit(worktreePath, ["rev-parse", "--verify", "HEAD"])).stdout) !== head) {
         throw new Error("Worktree HEAD changed during snapshot preparation; the worktree was kept.");
@@ -606,6 +641,7 @@ export class WorktreeArchiveService {
         ...(params.approvedLockReason !== undefined ? { approvedLockReason: params.approvedLockReason } : {}),
         git: async (args) => (await this.runGit(repositoryPath, args)).stdout,
         removeGit: async (args) => {
+          const { dependencyParking } = params;
           const remove = async (park?: () => void) => (await this.runGit(
             repositoryPath,
             args,
@@ -613,14 +649,18 @@ export class WorktreeArchiveService {
             // exits. Await the entire owned process tree.
             { ownProcessTree: true, beforeSpawn: () => {
               assertRemoval?.();
-              // An external Git client may have locked it since the unlock.
-              if (park && !lstatSync(path.join(gitDirectory, "locked"), { throwIfNoEntry: false })) park();
+              if (park && dependencyParking) {
+                // Parking runs before Git can validate the worktree itself.
+                assertParkingRegistrationCurrent(dependencyParking.checkout, registration);
+                // An external Git client may have locked it since the unlock.
+                if (!lstatSync(path.join(gitDirectory, "locked"), { throwIfNoEntry: false })) park();
+              }
               params.onRemovalStarted();
             } },
           )).stdout;
           const dependencies = path.join(worktreePath, "node_modules");
-          if (this.dependencyTrash && params.snapshotCommit
-            && await this.canParkIgnoredDependencies(worktreePath, dependencies, params.snapshotCommit)) {
+          if (this.dependencyTrash && dependencyParking
+            && await this.canParkIgnoredDependencies(worktreePath, dependencies, dependencyParking.snapshotCommit)) {
             return await this.dependencyTrash.withParking(dependencies, remove);
           }
           return await remove();

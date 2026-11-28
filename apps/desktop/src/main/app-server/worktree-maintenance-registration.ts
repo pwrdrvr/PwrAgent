@@ -1,3 +1,4 @@
+import { lstatSync, type BigIntStats } from "node:fs";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import type { ThreadWorktreeRegistration } from "@pwragent/shared/contracts/navigation";
@@ -6,7 +7,14 @@ import { runGitCommand } from "./git-executable";
 export type CheckoutIdentity = Omit<ThreadWorktreeRegistration, "authorizedAt" | "requestedBy">;
 
 export async function worktreeDirectoryIdentity(directory: string): Promise<string> {
-  const info = await lstat(directory, { bigint: true });
+  return directoryIdentity(await lstat(directory, { bigint: true }));
+}
+
+export function worktreeDirectoryIdentitySync(directory: string): string {
+  return directoryIdentity(lstatSync(directory, { bigint: true }));
+}
+
+function directoryIdentity(info: BigIntStats): string {
   if (!info.isDirectory()) throw new Error("The checkout and its Git directory must be real directories.");
   return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
 }

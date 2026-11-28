@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -32,7 +32,7 @@ async function repository(root: string): Promise<string> {
   return repo;
 }
 
-it.each(["ignored", "tracked", "revoked", "late-lock"] as const)(
+it.each(["ignored", "tracked", "revoked", "late-lock", "replaced-checkout", "missing-gitfile", "retargeted-gitdir"] as const)(
   "parks dependencies at Git dispatch only after an admitted snapshot (%s)", async (scenario) => {
     const root = await realpath(await mkdtemp(path.join(os.tmpdir(), "pwragent-archive-dependencies-")));
     let boundary: ReturnType<typeof vi.spyOn> | undefined;
@@ -44,6 +44,14 @@ it.each(["ignored", "tracked", "revoked", "late-lock"] as const)(
       const checkout = path.join(root, "checkout");
       await git(repo, "worktree", "add", "--detach", checkout);
       const gitDirectory = await git(checkout, "rev-parse", "--absolute-git-dir");
+      const gitAlias = path.join(root, "git-alias");
+      const unrelatedGitDirectory = path.join(root, "other-gitdir");
+      const linkType = process.platform === "win32" ? "junction" : "dir";
+      if (scenario === "retargeted-gitdir") {
+        await mkdir(unrelatedGitDirectory);
+        await symlink(gitDirectory, gitAlias, linkType);
+        await writeFile(path.join(checkout, ".git"), `gitdir: ${gitAlias.replaceAll("\\", "/")}\n`);
+      }
       const deps = path.join(checkout, "node_modules");
       await mkdir(deps);
       await writeFile(path.join(deps, "dependency.js"), "cached");
@@ -64,6 +72,16 @@ it.each(["ignored", "tracked", "revoked", "late-lock"] as const)(
         return await runGit(cwd, args, { ...options, beforeSpawn: (executable, env) => {
           if (scenario === "revoked") revoked = true;
           if (scenario === "late-lock") writeFileSync(path.join(gitDirectory, "locked"), "fixture lock\n");
+          if (scenario === "replaced-checkout") {
+            renameSync(checkout, path.join(root, "original-checkout"));
+            mkdirSync(deps, { recursive: true });
+            writeFileSync(path.join(deps, "dependency.js"), "replacement directory");
+          }
+          if (scenario === "missing-gitfile") renameSync(path.join(checkout, ".git"), path.join(root, "original-gitfile"));
+          if (scenario === "retargeted-gitdir") {
+            renameSync(gitAlias, path.join(root, "original-git-alias"));
+            symlinkSync(unrelatedGitDirectory, gitAlias, linkType);
+          }
           options?.beforeSpawn?.(executable, env);
           dependenciesAtSpawn = existsSync(deps);
         } });
@@ -80,6 +98,13 @@ it.each(["ignored", "tracked", "revoked", "late-lock"] as const)(
         await expect(archive).rejects.toThrow(scenario === "revoked" ? "Removal admission revoked" : /locked/i);
         expect(await readFile(path.join(deps, "dependency.js"), "utf8")).toBe("cached");
         expect(await git(repo, "worktree", "list", "--porcelain")).toContain("checkout");
+      } else if (scenario === "replaced-checkout" || scenario === "missing-gitfile" || scenario === "retargeted-gitdir") {
+        // Changing the checkout after admission does not authorize moving
+        // its dependencies before Git can refuse the stale registration.
+        await expect(archive).rejects.toThrow();
+        expect(await readFile(path.join(deps, "dependency.js"), "utf8")).toBe(
+          scenario === "replaced-checkout" ? "replacement directory" : "cached",
+        );
       } else {
         const snapshot = await archive;
         expect(dependenciesAtSpawn).toBe(scenario === "tracked");
