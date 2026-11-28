@@ -1045,8 +1045,8 @@ async function captureModelRequests(
     const next = await measureTurn(1, nextPrompt);
     expectCapabilityOrientation(first, scenario);
     expectCapabilityOrientation(next, scenario);
-    // Antigravity also makes its native title request for the helper session.
-    const expectedHelperCalls = provider === antigravity ? 2 : provider === "codex" ? 1 : 0;
+    // Antigravity names the primary session through its native title route.
+    const expectedHelperCalls = provider === "codex" ? 1 : 0;
     expect.soft(first.requests.filter(({ body }) => isTitleHelperRequest(body)).length,
       `${provider} first-turn PwrAgent title helper traffic`).toBe(expectedHelperCalls);
     expect.soft(next.requests.filter(({ body }) => isTitleHelperRequest(body)).length,
