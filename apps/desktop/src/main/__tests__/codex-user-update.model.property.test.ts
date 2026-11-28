@@ -33,7 +33,9 @@ type Version = (typeof VERSIONS)[number];
 type InstallKind = "homebrew" | "unknown" | "pwragent-openai";
 
 type Command =
-  | { kind: "read" }
+  | { kind: "read"; wait: boolean }
+  /** One pending `readTarget` answers: the oldest, or the newest first. */
+  | { kind: "targetAnswers"; newestFirst: boolean }
   | { kind: "answer"; latest: Version | "deferred" | "error" }
   | { kind: "press"; presses: 1 | 2 }
   | { kind: "exit"; code: 0 | 1; installs: Version | "same"; switchesCommand: boolean }
@@ -41,7 +43,8 @@ type Command =
   | { kind: "advance"; ms: number };
 
 const command: fc.Arbitrary<Command> = fc.oneof(
-  { weight: 3, arbitrary: fc.constant({ kind: "read" as const }) },
+  { weight: 3, arbitrary: fc.record({ kind: fc.constant("read" as const), wait: fc.boolean() }) },
+  { weight: 2, arbitrary: fc.record({ kind: fc.constant("targetAnswers" as const), newestFirst: fc.boolean() }) },
   { weight: 3, arbitrary: fc.record({
     kind: fc.constant("answer" as const),
     latest: fc.constantFrom<Version | "deferred" | "error">(...VERSIONS, "deferred", "error"),
@@ -67,6 +70,10 @@ type Scenario = {
   ignoresTerm: boolean;
   /** Homebrew's `brew` is where the Caskroom says it is. */
   brewFound: boolean;
+  /** The settings service answers `readTarget` only when a command says so,
+   *  so a read that began before Codex changed can land after one that began
+   *  later. Otherwise it answers at once. */
+  targetReadsLag: boolean;
   commands: Command[];
 };
 const scenario: fc.Arbitrary<Scenario> = fc.record({
@@ -74,6 +81,7 @@ const scenario: fc.Arbitrary<Scenario> = fc.record({
   initial: fc.constantFrom(...VERSIONS),
   ignoresTerm: fc.boolean(),
   brewFound: fc.boolean(),
+  targetReadsLag: fc.boolean(),
   commands: fc.array(command, { minLength: 1, maxLength: 30, size: "max" }),
 });
 
@@ -95,7 +103,7 @@ async function flush(): Promise<void> {
 
 type FakeChild = ChildProcess & { finished: boolean };
 
-async function replay({ install, initial, ignoresTerm, brewFound, commands }: Scenario): Promise<void> {
+async function replay({ install, initial, ignoresTerm, brewFound, targetReadsLag, commands }: Scenario): Promise<void> {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   const initialCommand = install === "unknown" ? "/opt/tools/codex" : BREW;
   let target: CodexUpdateTarget = {
@@ -134,18 +142,35 @@ async function replay({ install, initial, ignoresTerm, brewFound, commands }: Sc
     children.push(child);
     // Recorded, not asserted here: the runner turns a throwing spawn into a
     // failed run, which would swallow the assertion.
+    // Scope: when Codex changed outside PwrAgent and the owner has not been
+    // told yet (no answered recompute saw it), it runs on what it knows; that
+    // check-then-run window is not this promise's to close.
     spawnedFor.push({
       install,
       brewFound,
-      behind: lastAnswer !== undefined && below(target.version, lastAnswer),
+      behind: lastAnswer !== undefined
+        && (knownTarget !== target || below(target.version, lastAnswer)),
     });
     const running = children.filter((entry) => !entry.finished).length;
     maxConcurrent = Math.max(maxConcurrent, running);
     return child;
   };
 
+  // `readTarget` answers with the target as it was when asked.
+  const targetReads: Array<() => void> = [];
+  const readTarget = (): Promise<CodexUpdateTarget | undefined> => {
+    const asked = target;
+    if (!targetReadsLag) return Promise.resolve(asked);
+    return new Promise((resolve) => targetReads.push(() => resolve(asked)));
+  };
+  const answerTargetRead = (newestFirst: boolean): boolean => {
+    const answer = newestFirst ? targetReads.pop() : targetReads.shift();
+    answer?.();
+    return answer !== undefined;
+  };
+
   const service = new CodexUserUpdateService({
-    readTarget: async () => target,
+    readTarget,
     resolvePath: async (cmd) => (cmd === BREW ? `/opt/homebrew/Caskroom/codex/${target.version}/codex` : cmd),
     resolveEnv: async () => ({}),
     fetchLatestVersion: () => new Promise<string | undefined>((resolve, reject) => {
@@ -167,15 +192,71 @@ async function replay({ install, initial, ignoresTerm, brewFound, commands }: Sc
     spawn,
     timeoutMs: 15 * 60_000,
   });
-  service.subscribe((state) => published.push(state));
+  // What the owner has asked and been told about Codex, through offer
+  // recomputes: the target the newest one asked about, and the target behind
+  // the newest one that has answered.
+  let newestTargetAsked: CodexUpdateTarget | undefined;
+  let knownTarget: CodexUpdateTarget | undefined;
+  let asks = 0;
+  let newestAnswer = 0;
+  const internals = service as unknown as { recomputeOffer: () => Promise<boolean> };
+  const recompute = internals.recomputeOffer.bind(service);
+  internals.recomputeOffer = async () => {
+    const asked = target;
+    newestTargetAsked = asked;
+    asks += 1;
+    const ask = asks;
+    try {
+      return await recompute();
+    } finally {
+      if (ask > newestAnswer) {
+        newestAnswer = ask;
+        knownTarget = asked;
+      }
+    }
+  };
+
+  // A window applies pushes and replies in the order main sent them, as the
+  // sidebar pill does: a push when published, a reply when the call returns.
+  let windowState: CodexUserUpdateState = {};
+  service.subscribe((state) => {
+    published.push(state);
+    windowState = state;
+  });
+  const reply = (call: Promise<CodexUserUpdateState>): Promise<void> =>
+    call.then((state) => {
+      windowState = state;
+    }, () => undefined);
 
   const succeededRuns = new Set<number>();
   let lastRunPhase: { id: number; phase: string } | undefined;
   let everRead = false;
   let exitedAt: number | undefined;
 
-  const check = async (label: string) => {
+  // Every pending target read answers, in the order this scenario chose.
+  const settle = async (newestFirst: boolean) => {
     await flush();
+    while (answerTargetRead(newestFirst)) await flush();
+  };
+
+  // `final` adds a fresh read, which recomputes and publishes the offer. Run
+  // after every step, that read repaired what a step forgot to publish before
+  // the next step could show it.
+  const check = async (label: string, newestFirst: boolean, final = false) => {
+    // Only the final check answers pending target reads, so reads overlap
+    // across steps.
+    if (final) await settle(newestFirst);
+    else await flush();
+    // Once nothing is in flight, a window shows the owner's state. Checked
+    // before the fresh read below, which would publish what main forgot to.
+    if (targetReads.length === 0) {
+      expect({ label, window: windowState }).toEqual({ label, window: service.snapshot() });
+    }
+    // The owner's offer follows the newest target it asked about: a read that
+    // began before Codex changed must not land last and restore the old offer.
+    // A change no read has seen yet is not the owner's to know.
+    const unseenChange = newestTargetAsked !== target;
+    const before = service.snapshot().offer;
     const state = service.snapshot();
     const run = state.run;
     // An installer starts only for a recognized install that is behind.
@@ -196,7 +277,9 @@ async function replay({ install, initial, ignoresTerm, brewFound, commands }: Sc
     }
     if (run) lastRunPhase = { id: run.id, phase: run.phase };
     // Credit only a real update of the same command, and restart only then.
-    if (run?.phase === "succeeded") {
+    // "restarting" is the step that restarts Codex; "succeeded" follows once
+    // the offer is recomputed, which can wait on a target read.
+    if (run?.phase === "succeeded" || run?.phase === "restarting") {
       succeededRuns.add(run.id);
       expect({
         label,
@@ -210,11 +293,21 @@ async function replay({ install, initial, ignoresTerm, brewFound, commands }: Sc
       expect({ label, stuck: Date.now() - exitedAt > 5_000 }).toEqual({ label, stuck: false });
     }
     if (everRead) {
-      // The background check never stops: a fetch is waiting or a timer is set.
-      expect({ label, alive: fetches.length > 0 || vi.getTimerCount() > 0 }).toEqual({ label, alive: true });
+      // The background check never stops: a fetch or a target read is waiting,
+      // or a timer is set.
+      expect({
+        label,
+        alive: fetches.length > 0 || targetReads.length > 0 || vi.getTimerCount() > 0,
+      }).toEqual({ label, alive: true });
+    }
+    if (everRead && final) {
       // Every subscribed window sees the offer a fresh read returns.
-      const fresh = await service.readState();
-      await flush();
+      const freshRead = service.readState();
+      await settle(newestFirst);
+      const fresh = await freshRead;
+      if (!unseenChange) {
+        expect({ label, owner: before ?? null }).toEqual({ label, owner: fresh.offer ?? null });
+      }
       const lastPublished = published.at(-1);
       if (lastPublished !== undefined || fresh.offer !== undefined) {
         expect({ label, windows: lastPublished?.offer ?? null }).toEqual({ label, windows: fresh.offer ?? null });
@@ -222,15 +315,27 @@ async function replay({ install, initial, ignoresTerm, brewFound, commands }: Sc
     }
   };
 
+  const newestFirst = commands.some((entry) => entry.kind === "targetAnswers" && entry.newestFirst);
   try {
     for (const [step, cmd] of commands.entries()) {
       const label = `${step}: ${JSON.stringify(cmd)}`;
       switch (cmd.kind) {
-        case "read":
+        case "read": {
           everRead = true;
-          await service.readState();
+          const read = reply(service.readState());
+          if (cmd.wait) {
+            await settle(false);
+            await read;
+          }
+          break;
+        }
+        case "targetAnswers":
+          if (!answerTargetRead(cmd.newestFirst)) continue;
           break;
         case "answer": {
+          // Scope: npm's latest tag moving back (a pulled release) is out of
+          // this model; an Update racing it would run a no-op installer.
+          if (cmd.latest !== "deferred" && cmd.latest !== "error" && below(cmd.latest, lastAnswer)) continue;
           const resolve = fetches.shift();
           const reject = fetchFailures.shift();
           if (!resolve || !reject) continue;
@@ -244,7 +349,7 @@ async function replay({ install, initial, ignoresTerm, brewFound, commands }: Sc
         }
         case "press":
           for (let press = 0; press < cmd.presses; press += 1) {
-            void service.startUpdate().catch(() => undefined);
+            void reply(service.startUpdate());
           }
           break;
         case "exit": {
@@ -266,8 +371,9 @@ async function replay({ install, initial, ignoresTerm, brewFound, commands }: Sc
           await vi.advanceTimersByTimeAsync(cmd.ms);
           break;
       }
-      await check(label);
+      await check(label, newestFirst);
     }
+    await check("final", newestFirst, true);
   } finally {
     service.dispose();
     vi.useRealTimers();
@@ -287,8 +393,9 @@ describe("Codex update service model", () => {
       initial: "0.174.0",
       ignoresTerm: false,
       brewFound: true,
+      targetReadsLag: false,
       commands: [
-        { kind: "read" },
+        { kind: "read", wait: true },
         { kind: "answer", latest: "0.174.0" },
         { kind: "externalUpdate", version: "0.171.0" },
       ],
@@ -304,13 +411,91 @@ describe("Codex update service model", () => {
       initial: "0.171.0",
       ignoresTerm: true,
       brewFound: true,
+      targetReadsLag: false,
       commands: [
-        { kind: "read" },
+        { kind: "read", wait: true },
         { kind: "answer", latest: "0.174.0" },
         { kind: "press", presses: 1 },
         { kind: "advance", ms: 6 * 60 * 60_000 + 1 },
         { kind: "press", presses: 1 },
-        { kind: "read" },
+        { kind: "read", wait: true },
+      ],
+    });
+  });
+
+  // Found by this model: an Update press after Codex was updated outside
+  // PwrAgent recomputed the offer (nothing newer), refused, and published
+  // nothing, so every window kept offering the update that was gone.
+  it("tells every window when an Update press finds nothing newer", async () => {
+    await replay({
+      install: "homebrew",
+      initial: "0.171.0",
+      ignoresTerm: false,
+      brewFound: true,
+      targetReadsLag: false,
+      commands: [
+        { kind: "read", wait: false },
+        { kind: "answer", latest: "0.173.0" },
+        { kind: "externalUpdate", version: "0.173.0" },
+        { kind: "press", presses: 1 },
+      ],
+    });
+  });
+
+  // Found by this model: a window's read set an offer for Codex 0.171. The
+  // background check's recompute, on 0.174 after an outside update, cleared
+  // it but compared with the offer from before its awaits, saw no change, and
+  // told no window.
+  it("tells every window when an overlapping recompute clears the offer", async () => {
+    await replay({
+      install: "homebrew",
+      initial: "0.171.0",
+      ignoresTerm: false,
+      brewFound: false,
+      targetReadsLag: true,
+      commands: [
+        { kind: "read", wait: false },
+        { kind: "externalUpdate", version: "0.174.0" },
+        { kind: "answer", latest: "0.173.0" },
+        { kind: "press", presses: 1 },
+      ],
+    });
+  });
+
+  // Found by this model: a window's read asked about Codex 0.171, then the
+  // background check asked about 0.172 after an outside update. The older
+  // answer landed last and the owner offered an update from 0.171.
+  it("keeps the offer for the newest Codex it asked about", async () => {
+    await replay({
+      install: "homebrew",
+      initial: "0.171.0",
+      ignoresTerm: false,
+      brewFound: false,
+      targetReadsLag: true,
+      commands: [
+        { kind: "read", wait: false },
+        { kind: "externalUpdate", version: "0.172.0" },
+        { kind: "answer", latest: "0.174.0" },
+        { kind: "targetAnswers", newestFirst: true },
+      ],
+    });
+  });
+
+  // Found by this model: Update kept its own copy of the offer while it read
+  // the target again. The background check landed meanwhile (Codex 0.173,
+  // the latest) and withdrew the offer, and Update ran `brew upgrade` anyway.
+  it("does not run an update the owner withdrew while it was starting", async () => {
+    await replay({
+      install: "homebrew",
+      initial: "0.171.0",
+      ignoresTerm: false,
+      brewFound: true,
+      targetReadsLag: true,
+      commands: [
+        { kind: "read", wait: false },
+        { kind: "press", presses: 1 },
+        { kind: "externalUpdate", version: "0.173.0" },
+        { kind: "answer", latest: "0.173.0" },
       ],
     });
   });
