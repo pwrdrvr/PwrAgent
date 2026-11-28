@@ -106,10 +106,16 @@ describe("composer model picker properties", () => {
         fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "/review" } });
         fireEvent.keyDown(screen.getByLabelText("Reply"), { key: "Enter" });
         const reviewCard = screen.getByRole("group", { name: "Review target" });
-        // A review starts its own thread, so it offers every provider.
+        // The rail picks the Codex model provider, so the list offers that
+        // provider's models, as the composer's pill does.
         expectModelSettingsToList(
           openModelSettings("Reviewer model", within(reviewCard)),
-          expectedModelDropdown({ kind: "codex", models, otherInline: true }),
+          expectedModelDropdown({
+            kind: "codex",
+            models,
+            thread: { model: threadModel.id },
+            otherInline: true,
+          }),
         );
       } finally {
         cleanup();

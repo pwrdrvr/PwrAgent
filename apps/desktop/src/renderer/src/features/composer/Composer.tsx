@@ -15595,6 +15595,10 @@ function useComposerController(props: ComposerProps) {
     ): ModelOption | undefined =>
       summary?.launchpadOptions?.models?.find((candidate) => candidate.id === id);
     const { stops, hasModelDefault } = splitEffortChoices(reviewerReasoningOptions);
+    // Each Codex model provider is its own rail entry, as on a new thread,
+    // so the checked entry is the provider the pill names.
+    const reviewerProviderEntries = buildProviderPickerEntries(reviewerBackendOptions);
+    const reviewerProviderChoices = providerPickerDropdownOptions(reviewerProviderEntries, props.backends);
     const threadSummary = props.backends?.find(
       (candidate) => candidate.kind === props.thread?.source,
     );
@@ -15613,13 +15617,21 @@ function useComposerController(props: ComposerProps) {
           : "Reviewer",
         showInPill: true,
         choices: {
-          options: reviewerBackendOptions.map((candidate) => ({
-            value: candidate.kind,
-            label: formatBackendLabel(candidate.kind, props.backends),
-          })),
-          value: reviewerBackend ?? "",
+          options: reviewerProviderChoices.options,
+          unavailable: reviewerProviderChoices.otherOptions,
+          unavailableLabel: reviewerProviderChoices.otherLabel,
+          value: reviewerBackend
+            ? providerPickerValue(reviewerBackend, reviewerSelection.model?.id)
+            : "",
           onChange: (value) => {
-            patchReviewer(() => ({ backend: value as AppServerBackendKind }));
+            const entry = reviewerProviderEntries.find((candidate) => candidate.value === value);
+            if (!entry) return;
+            // A Codex entry names its provider through the model id, so
+            // moving between Codex entries picks that provider's model.
+            const model = entry.backend === "codex"
+              ? (entry.models.find((candidate) => candidate.current) ?? entry.models[0])?.id
+              : undefined;
+            patchReviewer(() => ({ backend: entry.backend, ...(model ? { model } : {}) }));
           },
         },
       },
@@ -15628,6 +15640,9 @@ function useComposerController(props: ComposerProps) {
         label: reviewerSelection.model?.label ?? reviewerSelection.model?.id ?? "Default model",
         kind: reviewerBackend,
         models: reviewerModelOptions,
+        // The rail picks the Codex model provider, so the list offers only
+        // that provider's models, as the composer's pill does.
+        ...(reviewerBackend === "codex" ? { thread: { model: reviewerSelection.model?.id } } : {}),
         emptyOptions: [{ value: "", label: "Default model" }],
         disabled: reviewerModelOptions.length === 0,
         onChange: (value) => {

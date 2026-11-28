@@ -11406,12 +11406,10 @@ describe("Composer", () => {
     const reviewer = within(reviewTarget);
     const panel = openModelSettings("Reviewer model", reviewer);
     const list = within(panel).getByRole("listbox", { name: "Model" });
-    expect(composerDropdownOptionLabels(list)).toEqual([
-      ...CURRENT_CODEX_MODEL_LABELS,
-      "Ternary-Bonsai-27B",
-    ]);
-    expect(within(list).getByRole("group", { name: "PrismML Bonsai (local)" }))
-      .toBeInTheDocument();
+    expect(composerDropdownOptionLabels(list)).toEqual(CURRENT_CODEX_MODEL_LABELS);
+    // A Codex model provider's models sit behind its own rail entry.
+    expect(modelSettingsOptionNames("Provider", "Reviewer model", reviewer))
+      .toContain("PrismML Bonsai (local)");
 
     fireEvent.click(within(panel).getByRole("button", { name: "Other" }));
     const other = within(panel).getByRole("listbox", { name: "Model: Other" });
@@ -11427,6 +11425,85 @@ describe("Composer", () => {
     });
     expect(startReview).toHaveBeenCalledWith(
       expect.objectContaining({ reviewBackend: "codex", model: "gpt-5.6-terra" })
+    );
+  });
+
+  it("checks the reviewer's Codex model provider in the rail the pill names", async () => {
+    const startReview = vi.fn(async () => ({
+      backend: "codex" as const,
+      threadId: "codex-thread",
+      reviewThreadId: "review-1",
+      turnId: "turn-1",
+    }));
+    const codex = backendSummary("codex", {
+      models: [
+        { id: "gpt-5.6-sol", label: "GPT-5.6-Sol", current: true, supportsReasoning: true, reasoningEfforts: ["medium", "high"] },
+        { id: "@bonsai/local-model", label: "Bonsai model", current: true, providerId: "bonsai", providerLabel: "Bonsai", supportsReasoning: true, reasoningEfforts: ["medium", "high"] },
+      ],
+    });
+    codex.label = "OpenAI";
+    codex.capabilities = {
+      ...codex.capabilities,
+      startReview: true,
+      reviewRunner: true,
+      reviewRunMode: true,
+      reviewCodexSubAgent: true,
+    };
+
+    render(
+      <Composer
+        backends={[codex]}
+        desktopApi={{
+          onAgentEvent: () => () => undefined,
+          listModelSettingsRecents: async () => ({ recents: [] }),
+          recordModelSettingsRecent: vi.fn(async () => undefined),
+          startReview,
+        }}
+        disabled={false}
+        skills={[]}
+        thread={{
+          id: "codex-thread",
+          title: "Codex thread",
+          titleSource: "explicit",
+          source: "codex",
+          model: "gpt-5.6-sol",
+          executionMode: "default",
+          linkedDirectories: [],
+          inbox: { inInbox: false },
+        }}
+      />
+    );
+
+    fireEvent.change(screen.getByLabelText("Reply"), {
+      target: { value: "/review" },
+    });
+    fireEvent.keyDown(screen.getByLabelText("Reply"), { key: "Enter" });
+
+    const reviewer = within(screen.getByRole("group", { name: "Review target" }));
+    const checkedProvider = (): string | undefined => {
+      const rail = within(openModelSettings("Reviewer model", reviewer))
+        .getByRole("listbox", { name: "Provider" });
+      return within(rail).getAllByRole("option")
+        .find((option) => option.getAttribute("aria-selected") === "true")
+        ?.querySelector(".model-settings__option-label")?.textContent ?? undefined;
+    };
+    expect(checkedProvider()).toBe("OpenAI");
+
+    chooseModelSettingsOption("Provider", /^Bonsai/, "Reviewer model", reviewer);
+
+    // The pill names the model provider, and the rail checks the same one.
+    const pill = modelSettingsPill("Reviewer model", reviewer);
+    expect(pill).toHaveTextContent("Bonsai");
+    expect(pill).toHaveAttribute("data-model", "@bonsai/local-model");
+    expect(checkedProvider()).toBe("Bonsai");
+    // Only that provider's models are offered.
+    expect(modelSettingsOptionNames("Model", "Reviewer model", reviewer)).toEqual(["Bonsai model"]);
+
+    await act(async () => {
+      fireEvent.click(reviewer.getByRole("button", { name: "Start review" }));
+    });
+    expect(startReview).toHaveBeenCalledWith(
+      expect.objectContaining({ reviewBackend: "codex", model: "@bonsai/local-model" })
     );
   });
 
