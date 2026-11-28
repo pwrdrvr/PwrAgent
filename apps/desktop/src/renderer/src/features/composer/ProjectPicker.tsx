@@ -254,7 +254,7 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
             aria-label="Tracked directories"
           >
             {sorted.length === 0 ? (
-              <li className="project-picker__empty">
+              <li className="project-picker__empty" role="presentation">
                 {query ? "No matches." : "No tracked directories yet."}
               </li>
             ) : (
@@ -262,7 +262,7 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
                 const active =
                   props.value && props.value.key === directory.key;
                 return (
-                  <li key={directory.key}>
+                  <li key={directory.key} role="presentation">
                     <button
                       type="button"
                       role="option"

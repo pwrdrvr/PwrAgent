@@ -75,7 +75,6 @@ for (const theme of (captureDir ? ["dark", "light"] : ["dark"]) as ("dark" | "li
         BrowserWindow.getAllWindows().find((window) => window.webContents.getURL().endsWith("#factory"))?.setSize(1100, 800);
       });
       await factory.keyboard.press("Escape");
-      const scope = factory.getByText("Project and evidence source", { exact: true });
       const branchForm = factory.getByText("Read a local branch", { exact: true });
       const alternateRecords: Array<{ label: string; item: FactoryWorkItem; filename: string }> = [
         { label: "GitHub issue", item: { provider: "github", kind: "issue", repositoryId: "R_aster_fixture", number: 42 }, filename: "github-issue" },
@@ -83,7 +82,6 @@ for (const theme of (captureDir ? ["dark", "light"] : ["dark"]) as ("dark" | "li
         { label: "Jira issue", item: { provider: "jira", siteId: "aster-cloud", id: "10042" }, filename: "jira-issue" },
       ];
       for (const { label, item, filename } of alternateRecords) {
-        if (!await scope.evaluate((summary) => summary.closest("details")?.open)) await scope.click();
         if (!await branchForm.evaluate((summary) => summary.closest("details")?.open)) await branchForm.click();
         await factory.getByRole("combobox", { name: "Tracking record", exact: true }).click();
         await factory.getByRole("option", { name: label, exact: true }).click();
