@@ -14778,6 +14778,31 @@ describe("useThreadNavigation", () => {
     expect(result.current.threads[0]?.prs?.[0]?.autoFixOff).toBe(true);
   });
 
+  it("publishes a complete empty PR list for a row whose page omitted attachments", async () => {
+    const listeners = new Set<(event: AgentEvent) => void>();
+    const api: DesktopApi = {
+      readPopulation: vi.fn(async (): Promise<NavigationSnapshot> => ({
+        backend: "all", fetchedAt: Date.now(), unchanged: false, inboxThreadKeys: [], directories: [],
+        threads: [{ id: "thread-without-preview", title: "Thread", titleSource: "explicit", source: "codex",
+          linkedDirectories: [], inbox: { inInbox: true } }],
+        launchpadDefaults: { backend: "codex", executionMode: "default" },
+      })),
+      onAgentEvent: (listener) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+    };
+    const { result } = renderHook(() => useThreadNavigation(api));
+    await waitFor(() => expect(result.current.threads).toHaveLength(1));
+    expect(result.current.threads[0]?.prs).toBeUndefined();
+    act(() => {
+      for (const listener of listeners) listener({ backend: "codex", notification: {
+        method: "thread/pullRequests/updated", params: { threadId: "thread-without-preview", prs: [] },
+      } });
+    });
+    expect(result.current.threads[0]?.prs).toEqual([]);
+  });
+
   it("applies a peer's PR events to its pinned rows without touching local threads", async () => {
     // A pinned remote row is the only place a peer's PR chip is shown,
     // and the main window has no federation target, so these events do

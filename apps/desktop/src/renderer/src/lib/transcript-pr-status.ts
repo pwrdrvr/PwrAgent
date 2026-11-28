@@ -27,11 +27,10 @@ export class TranscriptPrStatusStore {
     return this.entries.get(key)?.pr;
   }
 
-  subscribe(pr: PrSummary, visible: boolean, listener: () => void): () => void {
-    const key = buildPullRequestStatusKey(pr);
+  subscribe(key: string, url: string, visible: boolean, listener: () => void): () => void {
     let entry = this.entries.get(key);
     if (!entry) {
-      entry = { url: pr.url, subscribers: new Map(), visibleCount: 0, fetchedAt: 0 };
+      entry = { url, subscribers: new Map(), visibleCount: 0, fetchedAt: 0 };
       this.entries.set(key, entry);
     }
     const wasVisible = entry.visibleCount > 0;
@@ -101,7 +100,11 @@ export function useTranscriptPullRequest(
 ): PrSummary {
   const fallback = useLivePullRequest(pr);
   const links = usePullRequestLinks();
-  const preferNavigationSnapshot = Boolean(links?.hasPeerStatusAuthority(pr));
+  const subscribeToNavigation = useCallback((listener: () => void) => links?.subscribe(pr, listener) ?? (() => {}), [links, pr]);
+  const readPeerAuthority = useCallback(() => links?.hasPeerStatusAuthority(pr) ?? false, [links, pr]);
+  // A retained shorthand can display the same snapshot after peer authority
+  // disappears. Track authority independently so local polling still resumes.
+  const preferNavigationSnapshot = useSyncExternalStore(subscribeToNavigation, readPeerAuthority, () => false);
   const api = useDesktopApi();
   const store = useMemo(() => {
     if (!api?.setTranscriptPullRequests || !api.onTranscriptPullRequestStatuses) return undefined;
@@ -112,17 +115,17 @@ export function useTranscriptPullRequest(
     }
     return existing;
   }, [api]);
-  const key = buildPullRequestStatusKey(fallback);
+  const key = buildPullRequestStatusKey(pr);
+  const { url } = pr;
   const subscribe = useCallback((listener: () => void) => {
     if (!interest.seen || !store || preferNavigationSnapshot) return () => {};
-    return store.subscribe(fallback, interest.visible, listener);
-  }, [fallback, interest.seen, interest.visible, preferNavigationSnapshot, store]);
+    return store.subscribe(key, url, interest.visible, listener);
+  }, [key, url, interest.seen, interest.visible, preferNavigationSnapshot, store]);
   const getSnapshot = useCallback(() => store?.getSnapshot(key), [key, store]);
   const live = useSyncExternalStore(subscribe, getSnapshot, () => undefined);
+  const liveWithAuthoredUrl = useMemo(() => live && live.url !== url ? { ...live, url } : live, [live, url]);
   // Peer-owned observations win in every window, including pinned threads in
   // the main window. A local primary attachment is selected by the metadata
   // store instead; transcript-only gaps still use the on-demand cache.
-  return useMemo(() => live && !preferNavigationSnapshot
-    ? { ...live, url: fallback.url }
-    : fallback, [live, fallback, preferNavigationSnapshot]);
+  return !preferNavigationSnapshot && liveWithAuthoredUrl ? liveWithAuthoredUrl : fallback;
 }

@@ -2279,7 +2279,9 @@ function applyThreadPullRequestsUpdate(
       return thread;
     }
 
-    if (!thread.prsTruncated && prSummariesEqual(thread.prs, params.prs)) {
+    // An omitted preview has no attachment evidence. Keep an explicit empty
+    // list from the owner so references can distinguish a detach from a gap.
+    if (thread.prs !== undefined && !thread.prsTruncated && prSummariesEqual(thread.prs, params.prs)) {
       return thread;
     }
 
