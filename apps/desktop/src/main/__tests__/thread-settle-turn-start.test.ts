@@ -212,14 +212,23 @@ it("unsubscribes a settled Codex thread only while the owner has no pending appr
   ScriptedCodexTransport.reset();
   const fixture = await startDesktopOwnerFixture({ tempPrefix: "pwragent-settle-codex", runtimeInstanceId: "settle-codex" });
   close = fixture.close;
-  const { registry, workspace } = fixture;
+  const { codexClient, registry, workspace } = fixture;
   const { backend, threadId } = await registry.startThread({ backend: "codex", cwd: workspace });
   const ref = { backend, threadId };
   const { turnId } = await registry.startTurn({ ...ref, input: [{ type: "text", text: "Finish work" }] });
+  // The client calls listeners in order. Wait for the registry's terminal
+  // listener to finish retiring the turn before asking for idle release.
+  const delivered = Promise.withResolvers<void>();
+  const unsubscribe = codexClient.onNotification((notification) => {
+    if (notification.method === "turn/completed" && notification.params.threadId === threadId) {
+      delivered.resolve();
+    }
+  });
   ScriptedCodexTransport.notify(threadId, "turn/completed", {
     threadId, turn: { id: turnId, status: "completed", items: [], error: null },
   });
-  await until(() => !registry.isThreadTurnOccupied(ref));
+  await delivered.promise;
+  unsubscribe();
   const threadRequests = () => OwnerConformanceCodexTransport.requests
     .filter((request) => request.params.threadId === threadId)
     .map((request) => request.method);
