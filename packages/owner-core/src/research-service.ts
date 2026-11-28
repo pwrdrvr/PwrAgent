@@ -77,6 +77,12 @@ export type ResearchRunParticipantsContext = {
   participants: ResearchRunParticipant[];
 };
 
+type QueuedResearchResume = {
+  entryId: string;
+  turnId?: string;
+  withdrawal?: { note?: string; promise: Promise<void> };
+};
+
 /**
  * Owns only structured research, never provider transcripts. Commands and
  * observers validate against the stored projections, the run header and the
@@ -97,13 +103,13 @@ export class ResearchService {
   private readonly turnLimits = new Map<string, Map<string, { at: number; cancel: () => void }>>();
   /** Run ID to the timer for when its workers' time reaches the operator's total. */
   private readonly workerTimeLimits = new Map<string, { at: number; cancel: () => void }>();
-  /** Run ID to the approaches whose start is unresolved. */
-  private readonly pendingStarts = new Map<string, Set<string>>();
+  /** Run ID to the approaches whose spawn or resume is unresolved. */
+  private readonly pendingStarts = new Map<string, Map<string, "spawn" | "resume">>();
   /** Run ID to the revision deliveries whose send is unresolved, each with the queue events seen meanwhile. */
   private readonly pendingDeliveries = new Map<string, Map<string, Map<string, { status: string; turnId?: string }>>>();
   private readonly stops = new Map<string, Promise<ResearchRunHeader>>();
-  /** Run ID to the resumed workers whose message waits in their thread's queue, by queue entry ID. */
-  private readonly queuedResumes = new Map<string, Map<string, string>>();
+  /** Run ID to each approach's queued resume, retained until an ambiguous withdrawal is resolved. */
+  private readonly queuedResumes = new Map<string, Map<string, QueuedResearchResume>>();
   /** Run ID to queued coordinator submission review notices waiting in the coordinator's queue, by submission ID. */
   private readonly queuedReviewNotices = new Map<string, Map<string, string>>();
   private readonly workerStops = new Map<string, Promise<void>>();
@@ -614,8 +620,8 @@ export class ResearchService {
       this.settleItemCancellation(id, approach.id);
       return;
     }
-    const starting = this.pendingStarts.get(id) ?? new Set<string>();
-    this.pendingStarts.set(id, starting.add(approach.id));
+    const starting = this.pendingStarts.get(id) ?? new Map<string, "spawn" | "resume">();
+    this.pendingStarts.set(id, starting.set(approach.id, "spawn"));
     this.append(this.requireHeader(id), `starting:${approach.id}`, context, { type: "worker", approachId: approach.id, state: "starting" });
     try {
       const readyRaw = this.readyDecisionsRaw();
@@ -883,7 +889,7 @@ export class ResearchService {
     // An approach that holds no slot has ended, stopped or failed with no revision pending. A start or
     // resume still in flight checks the run itself once it settles; its worker's recorded turn may be stale.
     for (const approach of this.storage.approaches(id, { occupying: true })) {
-      if (this.pendingStarts.get(id)?.has(approach.id)) continue;
+      if (this.pendingStarts.get(id)?.has(approach.id) || this.queuedResumes.get(id)?.has(approach.id)) continue;
       if (approach.worker && !["ended", "stopped", "failed"].includes(approach.state)) await this.stopWorker(id, approach.id, actor);
       else if (approach.state === "pending") this.append(this.requireHeader(id), `unstarted:${approach.id}`, actor, { type: "worker", approachId: approach.id, state: "stopped" });
     }
@@ -951,7 +957,8 @@ export class ResearchService {
       }
       await this.ports.stop(worker);
       const current = this.requireHeader(id);
-      if (this.requireApproach(id, approachId).worker?.turnId !== worker.turnId) return;
+      const latest = this.requireApproach(id, approachId);
+      if (latest.worker?.turnId !== worker.turnId || ["ended", "stopped", "failed"].includes(latest.state)) return;
       this.append(current, `stopped:${approachId}:${worker.turnId}`, actor, { type: "worker", approachId, state: "stopped", ...(note ? { note } : {}) });
       this.settleItemCancellation(id, approachId);
     } catch (error) {
@@ -968,15 +975,21 @@ export class ResearchService {
     for (const run of this.storage.activeRuns(thread)) {
       if (run.ownerId !== this.ports.ownerId) continue;
       if (sameResearchThread(run.coordinator, thread) && this.observeCoordinatorReviewNotice(run.id, queueEntryId, status)) continue;
-      const resumed = [...this.queuedResumes.get(run.id) ?? []].find(([, entry]) => entry === queueEntryId)?.[0];
-      if (resumed !== undefined) {
-        // A started turn is recorded by observeStart. A message that will never start leaves the worker cut off, to resume again.
-        if (["cancelled", "failed", "blocked"].includes(status)) {
-          this.forgetQueuedResume(run.id, resumed);
-          if (this.requireApproach(run.id, resumed).state === "starting") this.append(run, `resume-withdrawn:${resumed}:${queueEntryId}`, this.operator(run),
-            { type: "worker", approachId: resumed, state: "stopped", interrupted: true, note: "The resume message did not start. Resume the worker again to continue." });
-          this.finishStopping(this.requireHeader(run.id));
+      const queued = [...this.queuedResumes.get(run.id) ?? []].find(([, resume]) => resume.entryId === queueEntryId);
+      if (queued) {
+        const [resumed, resume] = queued;
+        const approach = this.requireApproach(run.id, resumed);
+        if (!approach.worker || !sameResearchThread(approach.worker, thread)) continue;
+        if (resume.withdrawal) {
+          await this.reconcileResumeWithdrawal(run.id, approach, resume, this.operator(run), status, turnId);
+          continue;
         }
+        // A blocked entry stays in the FIFO. Only an entry that will never start leaves the worker cut off again.
+        if (status !== "cancelled" && status !== "failed") continue;
+        this.forgetQueuedResume(run.id, resumed);
+        if (approach.state === "starting") this.append(run, `resume-withdrawn:${resumed}:${queueEntryId}`, this.operator(run),
+          { type: "worker", approachId: resumed, state: "stopped", interrupted: true, note: "The resume message did not start. Resume the worker again to continue." });
+        this.finishStopping(this.requireHeader(run.id));
         continue;
       }
       const delivery = this.storage.deliveries(run.id, { queueEntryId }).find((d) => sameResearchThread(d.target, thread));
@@ -1023,6 +1036,8 @@ export class ResearchService {
       if (run.ownerId !== this.ports.ownerId) continue;
       const approach = this.storage.approaches(run.id, { worker: thread })[0];
       if (!approach || approach.worker?.turnId === turnId) continue;
+      // A thread start alone cannot identify the queue entry whose withdrawal is unresolved.
+      if (this.queuedResumes.get(run.id)?.get(approach.id)?.withdrawal) continue;
       // A worker that held no slot takes one now. It may only below the worker count; one already holding a slot keeps it.
       const newcomer = !researchApproachOccupiesSlot(approach);
       this.append(run, `observed-start:${approach.id}:${turnId}`, this.operator(run), {
@@ -1051,11 +1066,16 @@ export class ResearchService {
         }
       }
       const approach = this.storage.approaches(run.id, { worker: thread }).find((a) => a.worker?.turnId === turnId);
-      // A queued resume can still carry the last turn's ID after that turn was retired.
-      if (!approach || ["ended", "stopped", "failed"].includes(approach.state) || this.turnEnded(run.id, approach.id, turnId)) {
+      // Until a resume starts, the approach still carries the cut-off turn's ID.
+      const queued = approach && this.queuedResumes.get(run.id)?.get(approach.id);
+      const resuming = queued ? !queued.turnId
+        : approach?.state === "starting" && this.pendingStarts.get(run.id)?.get(approach.id) === "resume";
+      if (!approach || resuming
+        || ["ended", "stopped", "failed"].includes(approach.state) || this.turnEnded(run.id, approach.id, turnId)) {
         if (current.status === "stopping") this.finishStopping(current);
         continue;
       }
+      if (queued) this.forgetQueuedResume(run.id, approach.id);
       this.append(current, `ended:${approach.id}:${turnId}`, this.operator(run), { type: "worker", approachId: approach.id,
         state: outcome.failed ? "failed" : "ended", ...(outcome.note ? { note: outcome.note.slice(0, 2000) } : {}) });
       this.settleItemCancellation(run.id, approach.id);
@@ -1116,9 +1136,9 @@ export class ResearchService {
     // A cut-off worker may still hold its slot for a revision queued before the restart; it is not counted twice.
     if (held.activeWorkers + targets.filter((approach) => !researchApproachOccupiesSlot(approach)).length > held.workerLimit) throw new Error("Research worker limit reached; resume fewer workers or wait for one to end");
     this.append(held, requestId, actor, { type: "resumed", approachIds: targets.map((approach) => approach.id) }, signature);
-    const starting = this.pendingStarts.get(id) ?? new Set<string>();
+    const starting = this.pendingStarts.get(id) ?? new Map<string, "spawn" | "resume">();
     this.pendingStarts.set(id, starting);
-    for (const approach of targets) starting.add(approach.id);
+    for (const approach of targets) starting.set(approach.id, "resume");
     const readyRaw = this.readyDecisionsRaw();
     const readyDecisions = isPromiseLike(readyRaw) ? await readyRaw : readyRaw;
     await Promise.all(targets.map(async (approach) => {
@@ -1132,8 +1152,8 @@ export class ResearchService {
           this.append(this.requireHeader(id), `resume-started:${approach.id}:${receipt.turnId}`, actor, { type: "worker", approachId: approach.id, state: "running", worker: { ...thread, turnId: receipt.turnId } });
         } else if (!receipt.turnId && receipt.queueEntryId && current.state === "starting") {
           // Held so a stop can withdraw it; the worker is running again once its turn is seen to start.
-          const queued = this.queuedResumes.get(id) ?? new Map<string, string>();
-          this.queuedResumes.set(id, queued.set(approach.id, receipt.queueEntryId));
+          const queued = this.queuedResumes.get(id) ?? new Map<string, QueuedResearchResume>();
+          this.queuedResumes.set(id, queued.set(approach.id, { entryId: receipt.queueEntryId }));
         }
         // A stop or a closed item can win while the message is in flight, as it can for a start.
         // The per-worker limit may have been lowered past this worker's turn while the message was sent.
@@ -1163,24 +1183,61 @@ export class ResearchService {
    * An outcome the queue cannot confirm is recorded as unknown and keeps the worker's slot.
    */
   private async withdrawResume(id: string, approachId: string, actor: ResearchActor, note?: string): Promise<void> {
-    const entry = this.queuedResumes.get(id)?.get(approachId);
-    if (entry !== undefined) {
-      this.forgetQueuedResume(id, approachId);
-      try {
-        const receipt = await this.ports.cancelQueued(entry);
-        const current = this.requireApproach(id, approachId);
-        if (!receipt.turnId) {
-          if (current.state === "starting") this.append(this.requireHeader(id), `resume-withdrawn:${approachId}:${entry}`, actor, { type: "worker", approachId, state: "stopped", note: note ?? "The resume message was withdrawn before it started." });
-          return;
-        }
-        if (current.worker?.turnId !== receipt.turnId) this.append(this.requireHeader(id), `resume-started:${approachId}:${receipt.turnId}`, actor,
-          { type: "worker", approachId, state: "running", worker: { backend: current.worker!.backend, threadId: current.worker!.threadId, turnId: receipt.turnId } });
-      } catch (error) {
-        if (this.requireApproach(id, approachId).state === "starting") this.append(this.requireHeader(id), `resume-unknown:${approachId}:${entry}`, actor, { type: "worker", approachId, state: "unknown", note: message(error) });
-        return;
-      }
+    const resume = this.queuedResumes.get(id)?.get(approachId);
+    if (resume) {
+      // Install the withdrawal before calling the queue, which may publish a receipt synchronously.
+      resume.withdrawal ??= { note, promise: Promise.resolve().then(() => this.performResumeWithdrawal(id, approachId, resume, actor)) };
+      return await resume.withdrawal.promise;
     }
     if (this.requireApproach(id, approachId).state === "running") await this.stopWorker(id, approachId, actor, note);
+  }
+
+  private async performResumeWithdrawal(id: string, approachId: string, resume: QueuedResearchResume, actor: ResearchActor): Promise<void> {
+    if (this.queuedResumes.get(id)?.get(approachId) !== resume || resume.turnId) return;
+    let receipt: { turnId?: string };
+    try {
+      receipt = await this.ports.cancelQueued(resume.entryId);
+    } catch (error) {
+      if (this.queuedResumes.get(id)?.get(approachId) === resume && !resume.turnId && this.requireApproach(id, approachId).state === "starting") {
+        this.append(this.requireHeader(id), `resume-unknown:${approachId}:${resume.entryId}`, actor,
+          { type: "worker", approachId, state: "unknown", note: message(error) });
+      }
+      return;
+    }
+    if (this.queuedResumes.get(id)?.get(approachId) !== resume) return;
+    await this.reconcileResumeWithdrawal(id, this.requireApproach(id, approachId), resume, actor, receipt.turnId ? "started" : "cancelled", receipt.turnId);
+  }
+
+  private async reconcileResumeWithdrawal(id: string, approach: ResearchApproach, resume: QueuedResearchResume, actor: ResearchActor, status: string, turnId?: string): Promise<void> {
+    const { id: approachId, worker } = approach;
+    const note = resume.withdrawal?.note;
+    if (status === "cancelled" || status === "failed") {
+      if (resume.turnId) return;
+      this.forgetQueuedResume(id, approachId);
+      this.append(this.requireHeader(id), `resume-withdrawn:${approachId}:${resume.entryId}`, actor,
+        { type: "worker", approachId, state: "stopped", note: note ?? "The resume message was withdrawn before it started." });
+    } else if (status === "started" || status === "terminal") {
+      if (!worker || !turnId || researchTurnIsPlaceholder(worker, turnId)
+        || (resume.turnId ? resume.turnId !== turnId : worker.turnId === turnId)) return;
+      const admitted = { backend: worker.backend, threadId: worker.threadId, turnId };
+      if (status === "started") {
+        if (resume.turnId) return;
+        resume.turnId = turnId;
+        this.append(this.requireHeader(id), `resume-started:${approachId}:${turnId}`, actor,
+          { type: "worker", approachId, state: "running", worker: admitted });
+        await this.stopWorker(id, approachId, actor, note);
+        if (this.queuedResumes.get(id)?.get(approachId) !== resume || this.requireApproach(id, approachId).state !== "stopped") return;
+        this.forgetQueuedResume(id, approachId);
+      } else {
+        this.forgetQueuedResume(id, approachId);
+        this.append(this.requireHeader(id), `ended:${approachId}:${turnId}`, actor,
+          { type: "worker", approachId, state: "ended", worker: admitted });
+      }
+    } else return;
+    this.settleItemCancellation(id, approachId);
+    const current = this.requireHeader(id);
+    if (current.status === "stopping") this.finishStopping(current);
+    else if (note) this.finishExploration(current);
   }
 
   private forgetQueuedResume(id: string, approachId: string): void {

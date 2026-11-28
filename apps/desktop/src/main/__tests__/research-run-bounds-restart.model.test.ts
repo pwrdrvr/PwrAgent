@@ -286,8 +286,14 @@ it("withdraws a resume the lowered per-worker limit has already passed, and keep
       // No withdrawn worker is offered for resume again.
       if (past.every(Boolean)) await expect(service.update(id, "resume-again", { action: "resume" }, operator)).rejects.toThrow("No worker is waiting to be resumed");
       if (cancel === "error") {
-        // An unconfirmed message that starts a turn after all is stopped at once, still at its limit.
-        for (const [index] of restarts.entries()) if (past[index]) await service.observeStart(workerThread(index + 1), `unconfirmed-${index + 1}`);
+        // The queue identifies the admitted resume, which must still stop at its limit.
+        for (const [index] of restarts.entries()) if (past[index]) {
+          const worker = workerThread(index + 1);
+          const turnId = `unconfirmed-${index + 1}`;
+          await service.observeStart(worker, turnId);
+          expect(service.read(id, operator).approaches[index]?.state).toBe("unknown");
+          await service.observeQueue(worker, `queue-${worker.threadId}`, "started", turnId);
+        }
         await advance(shared, shared.now);
         for (const [index, approach] of service.read(id, operator).approaches.entries()) {
           if (past[index]) expect({ state: approach.state, limited: /per-worker time limit/.test(approach.note ?? "") }).toEqual({ state: "stopped", limited: true });
@@ -318,6 +324,44 @@ it("budgets lowering the per-worker limit past a worker whose resume is queued",
     const lowered = await measureSqliteWrites(async () => await service.update(id, "operator:lower", { action: "bounds", turnMinutes: 60 }, operator));
     expect(store.readItem(id, "a1")).toMatchObject({ record: { state: "stopped", note: expect.stringMatching(/per-worker time limit/) } });
     expectSqliteWriteBudget({ scenario: "research-bounds-withdraw-resumes", note: "One operator change lowers the per-worker limit past two workers whose resume messages are queued: one commit records the bounds, then one per worker records its message withdrawn and why it stopped.", writes: lowered.writes });
+    expect(shared.errors).toEqual([]);
+    service.close();
+  } finally { db.close(); removeTempStateDbDir(fixture.tempDir); }
+});
+
+it.each([
+  ["cancelled", undefined, "An exact queue cancellation releases the resume slot, settles the item, and closes the run. Duplicate evidence adds no writes."],
+  ["started", "resumed-turn", "An exact queue admission binds and stops the resumed turn, settles the item, and closes the run. Duplicate evidence adds no writes."],
+  ["terminal", "resumed-turn", "An exact terminal receipt releases the resume slot, settles the item, and closes the run. Duplicate evidence adds no writes."],
+] as const)("budgets exact queue evidence for an ambiguous resume withdrawal (%s)", async (status, turnId, note) => {
+  const fixture = createTempStateDb("pwragent-research-resume-reconcile-");
+  const db = StateDb.open(fixture.dbPath);
+  try {
+    const store = new ResearchStore(db);
+    const shared = world();
+    const first = launch(store, shared);
+    const { id } = await first.start(request(1), agent);
+    end(first, shared, false);
+    const entryId = "queued-resume";
+    const service = launch(store, shared, {
+      notify: async () => ({ queueEntryId: entryId }),
+      cancelQueued: async () => { throw new Error("Lost queue cancellation response"); },
+    });
+    await service.update(id, "resume", { action: "resume" }, operator);
+    const version = service.readItem(id, "a1", operator).item.version;
+    await service.work(id, "cancel-work", { action: "work", itemId: "a1", expectedVersion: version, state: "cancelled", reason: "Cancel" }, operator);
+    await service.stop(id, operator, "stopped", "Stop");
+    expect(service.read(id, operator)).toMatchObject({ status: "stopping", activeWorkers: 1 });
+
+    const worker = workerThread(1);
+    const { writes } = await measureSqliteWrites(async () => {
+      await service.observeQueue(worker, entryId, status, turnId);
+      await service.observeQueue(worker, entryId, status, turnId);
+    });
+    expect(service.read(id, operator)).toMatchObject({ status: "stopped", activeWorkers: 0 });
+    expect(service.readItem(id, "a1", operator).item.work.state).toBe("cancelled");
+    expect(shared.stopped).toEqual(status === "started" ? [`${worker.threadId}:${turnId}`] : []);
+    expectSqliteWriteBudget({ scenario: `research-resume-withdrawal-${status}`, note, writes });
     expect(shared.errors).toEqual([]);
     service.close();
   } finally { db.close(); removeTempStateDbDir(fixture.tempDir); }
