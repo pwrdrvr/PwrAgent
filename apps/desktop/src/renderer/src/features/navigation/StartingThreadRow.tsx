@@ -98,6 +98,7 @@ export function StartingThreadRow(props: {
         nested ? " thread-row-shell--nested" : ""
       }`}
       data-starting-thread={creation.selectionKey}
+      data-starting-thread-key={creation.threadKey}
       role="listitem"
       style={
         nested && props.nestedDepth! > 1

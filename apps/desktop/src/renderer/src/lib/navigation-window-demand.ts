@@ -74,6 +74,8 @@ export function buildNavigationWindowDemand(params: {
   disclosedParentDirectoryKeys?: ReadonlyMap<string, string>;
   /** Viewer-owned draft identities only, from any owner. Bounded per read below; no draft text. */
   draftRefs?: readonly NavigationIdentity[];
+  /** Finished starts may be absent from a narrowed Attention page. Read their state by identity. */
+  startingAttentionRefs?: readonly NavigationIdentity[];
   /** `general.pinned_threads_on_top`; defaults on, as the setting does. */
   pinnedThreadsOnTop?: boolean;
   /** Attention narrowed to one kind of member; ignored by every other lens. */
@@ -154,6 +156,15 @@ export function buildNavigationWindowDemand(params: {
       ? { kind: "lens", lens: "attention", attention: params.attentionScope }
       : { kind: "lens", lens: params.browseMode },
     params.browseMode === "attention" ? NAVIGATION_QUERY_MAX_PAGE_ROWS : undefined));
+    if (params.browseMode === "attention") {
+      const refs = params.startingAttentionRefs ?? [];
+      for (let offset = 0; offset < refs.length; offset += NAVIGATION_QUERY_MAX_PAGE_ROWS) {
+        demand.set(`attention-starts:${offset}`, request({ kind: "exact",
+          identities: refs.slice(offset, offset + NAVIGATION_QUERY_MAX_PAGE_ROWS),
+          ...(params.target?.scope === "remote" ? {} : { resolveFromOwners: true }),
+        }, NAVIGATION_QUERY_MAX_PAGE_ROWS));
+      }
+    }
   }
   const settledDirectoryKeys = new Set(params.directories
     .filter((directory) => (directory.settledRootCount ?? 0) > 0).map((directory) => directory.key));

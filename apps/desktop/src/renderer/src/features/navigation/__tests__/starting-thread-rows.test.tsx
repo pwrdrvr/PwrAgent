@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, within } from "@testing-library/rea
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { FederationHealthStatus } from "@pwragent/shared/contracts/federation";
 import type {
+  NavigationAttentionScope,
   NavigationDirectorySummary,
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
@@ -128,6 +129,7 @@ function renderSidebar(props: {
   drafts?: SubthreadLaunchpadDraft[];
   selectedItemKey?: string;
   loading?: boolean;
+  attentionScope?: NavigationAttentionScope;
   onSelectPendingLaunchpad?: (entry: PendingSidebarRow) => void;
   onDiscardSubthreadDraft?: (draft: SubthreadLaunchpadDraft) => void;
   onDetachSubthreadDraft?: (draft: SubthreadLaunchpadDraft) => void;
@@ -137,6 +139,7 @@ function renderSidebar(props: {
     <Sidebar
       backends={[]}
       browseMode={props.browseMode}
+      attentionScope={props.attentionScope}
       directories={props.directories ?? directories}
       inboxThreads={[]}
       loaded
@@ -164,6 +167,17 @@ function rowNames(list: HTMLElement): string[] {
 }
 
 describe("a thread that is still starting", () => {
+  it.each(["active", "active-local"] as const)("keeps idle completed rows out of %s Attention while their collection catches up", (attentionScope) => {
+    const finished = { ...creation({ threadKey: "codex:finished" }), awaitingCollection: true };
+    const view = renderSidebar({ browseMode: "attention", attentionScope, creations: [finished],
+      threads: [thread("finished", { threadStatus: "idle" })] });
+    expect(screen.queryByRole("button", { name: /Add a crop tool, starting/ })).toBeNull();
+    view.unmount();
+
+    renderSidebar({ browseMode: "directories", creations: [finished], selectedItemKey: finished.selectionKey, threads: [] });
+    expect(screen.getByRole("button", { name: /Add a crop tool, starting/ })).toBeVisible();
+  });
+
   it.each(["kind", "label"] as const)("identifies the remote owner with %s location chips", (locationMode) => {
     const starting = creation({ target: PEER_TARGET });
     const pendingRow = (health?: FederationHealthStatus) => (
@@ -290,6 +304,7 @@ describe("a thread that is still starting", () => {
     const pending = screen.getByRole("button", { name: "Add a crop tool, starting in PwrSnap" });
     expect(pending).toBeVisible();
     expect(pending).toHaveAttribute("aria-pressed", "true");
+    expect(pending.closest(".thread-row-shell")).toHaveAttribute("data-starting-thread-key", "codex:created");
     rerender(view(threads));
     expect(screen.getByRole("button", { name: "created" })).toBeVisible();
     expect(screen.queryByRole("button", { name: /starting in PwrSnap/ })).toBeNull();

@@ -3159,6 +3159,8 @@ export type PendingLaunchpadCreation = {
    * creation's slot as soon as it renders there.
    */
   threadKey?: string;
+  /** Startup finished, and the row is holding its place until a collection admits it. */
+  awaitingCollection?: boolean;
   /** Status-only until an owner start has a view or an openable thread. */
   selectable?: boolean;
   title: string;
@@ -4178,6 +4180,15 @@ export function useThreadNavigation(
     () => pendingThreadStartRows(pendingThreadStarts, localFederationInstanceId),
     [localFederationInstanceId, pendingThreadStarts],
   );
+  const startingAttentionRefs = useMemo(() => {
+    if (browseMode !== "attention") return undefined;
+    const keys = new Set<string>();
+    for (const row of [...sidebarLaunchpadCreations, ...pendingThreadStartRowList]) {
+      if (row.awaitingCollection && row.threadKey && row.threadKey !== selectedItemKey) keys.add(row.threadKey);
+    }
+    if (!keys.size) return undefined;
+    return [...keys].flatMap((key) => navigationIdentityFromThreadKey(key, rendererFederationTarget) ?? []);
+  }, [browseMode, pendingThreadStartRowList, rendererFederationTarget, selectedItemKey, sidebarLaunchpadCreations]);
   const draftVersion = useSyncExternalStore(
     useCallback((listener: () => void) => draftStore?.subscribeDraftPresence(listener) ?? (() => undefined), [draftStore]),
     useCallback(() => draftStore?.getDraftPresenceVersion() ?? 0, [draftStore]),
@@ -4209,7 +4220,7 @@ export function useThreadNavigation(
     expandedByKey: directoryDisclosure.expandedByKey, unpinnedExpandedByKey: directoryDisclosure.unpinnedExpandedByKey,
     settledExpandedByKey: directoryDisclosure.settledExpandedByKey,
     selectedRef: selectedIdentity, selectedDirectoryKeys, removedDirectoryKeys, disclosedParents,
-    draftRefs,
+    draftRefs, startingAttentionRefs,
   });
   const { invalidate: invalidateNavigation, refresh: refreshBoundedNavigation } = boundedNavigation;
   // With no threads every thread lens is empty, and an empty saved lens reads
@@ -4519,6 +4530,7 @@ export function useThreadNavigation(
     if (!ownerKeys.size && !landingLaunchpadRows.length) return;
     const keys = new Set([...ownerKeys.values(), ...landingLaunchpadRows.flatMap(({ threadKey }) => threadKey ?? [])]);
     const admitted = settledStartingThreadKeys(keys, {
+      browseMode: shownBrowseMode, attentionScope: shownBrowseMode === "attention" ? attentionScope : undefined,
       resources: boundedNavigation.resources, acceptedPages, loadedRows: state.rows?.threadRows, archivedThreadKeys,
     });
     if (admitted.size === 0) return;
@@ -4530,7 +4542,7 @@ export function useThreadNavigation(
     if (landingLaunchpadRows.length) {
       setLandingLaunchpadRows((current) => current.filter(({ threadKey }) => !threadKey || !admitted.has(threadKey)));
     }
-  }, [acceptedPages, archivedThreadKeys, boundedNavigation.resources, landingLaunchpadRows, pendingThreadStarts, state.rows?.threadRows]);
+  }, [acceptedPages, archivedThreadKeys, attentionScope, boundedNavigation.resources, landingLaunchpadRows, pendingThreadStarts, shownBrowseMode, state.rows?.threadRows]);
 
   useLayoutEffect(() => {
     if (!state.refreshing && !pagesAwaitingRows.length) contextWindows.settlePages(state.rows?.threadRows);
@@ -9090,6 +9102,7 @@ export function useThreadNavigation(
           pendingLaunchpadCreationsRef.current.set(launchpadSelectionKey, {
             ...landing,
             threadKey: nextThreadKey,
+            awaitingCollection: true,
           });
           setPendingLaunchpadCreations([...pendingLaunchpadCreationsRef.current.values()]);
         }

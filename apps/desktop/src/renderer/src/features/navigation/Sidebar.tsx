@@ -240,6 +240,7 @@ import {
   isThreadRemoteWorkHere,
 } from "./ThreadRowStatus";
 import { SelectedThreadDock } from "./SelectedThreadDock";
+import { completedStartInAttention } from "./pending-thread-starts";
 import { type BridgedHoverCard, sidebarPrCardBridge } from "../../lib/hover-card-bridge";
 import {
   ATTENTION_SCOPE_LABELS,
@@ -1338,13 +1339,22 @@ function SidebarContent(props: SidebarProps) {
   const startingThreads = useMemo((): PendingSidebarRow[] => {
     if (props.browseMode === "drafts") return NO_STARTING_THREADS;
     const launchpads = props.pendingLaunchpadCreations ?? NO_STARTING_THREADS;
-    const creations = props.pendingThreadStartRows?.length
+    let creations = props.pendingThreadStartRows?.length
       ? [...launchpads, ...props.pendingThreadStartRows]
       : launchpads;
+    if (props.browseMode === "attention" && creations.length) {
+      const eligible = creations.filter((creation) => {
+        const thread = creation.awaitingCollection && creation.threadKey ? rowsByKey.get(creation.threadKey) : undefined;
+        // A missing collection row can also mean the owner has yet to publish
+        // it. Only known thread state establishes that the start left Attention.
+        return !thread || completedStartInAttention(thread, attentionScope);
+      });
+      if (eligible.length !== creations.length) creations = eligible;
+    }
     return props.subthreadLaunchpadDrafts?.length
       ? [...creations, ...props.subthreadLaunchpadDrafts]
       : creations;
-  }, [props.browseMode, props.pendingLaunchpadCreations, props.pendingThreadStartRows, props.subthreadLaunchpadDrafts]);
+  }, [attentionScope, props.browseMode, props.pendingLaunchpadCreations, props.pendingThreadStartRows, props.subthreadLaunchpadDrafts, rowsByKey]);
   const onCreateThreadWithoutDirectory = props.onCreateThreadWithoutDirectory;
   const onAddProjectDirectory = props.onAddProjectDirectory;
   // The list's own way to begin. Not while it loads, and not without a

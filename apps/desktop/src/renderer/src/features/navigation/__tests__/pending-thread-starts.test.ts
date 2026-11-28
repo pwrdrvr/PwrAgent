@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { AppServerPendingThreadStart } from "@pwragent/shared/contracts/normalized-app-server";
-import type { NavigationQueryRequest } from "@pwragent/shared/contracts/navigation";
+import type { NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { createNavigationPageState } from "../../../lib/navigation-query-state";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import {
@@ -33,7 +33,7 @@ type Step =
   | { kind: "report"; report: PendingThreadStartReport }
   | { kind: "read"; observation: Observation };
 
-const incompleteObservations = ["omitted", "exact", "uninstalled", "unloaded", "stale", "cached", "failed", "reset"] as const;
+const incompleteObservations = ["omitted", "exact", "uninstalled", "unloaded", "stale", "cached", "failed", "reset", "other-lens"] as const;
 type Observation = typeof incompleteObservations[number] | "admitted";
 
 type Scenario = { created: boolean; admittedBeforeEnd: boolean; duplicates: number[]; reads: Observation[] };
@@ -42,16 +42,19 @@ function readThread(index: number, observation: Observation) {
   const threadId = `thread-${index}`;
   const ref = { backend: "codex", threadId } as const;
   const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar",
-    query: observation === "exact" ? { kind: "exact", identities: [ref] } : { kind: "lens", lens: "inbox" } };
-  const page = navigationQueryFixture(request, { directories: [], threads: observation === "omitted" ? [] : [{
+    query: observation === "exact" ? { kind: "exact", identities: [ref] }
+      : { kind: "lens", lens: observation === "other-lens" ? "recents" : "inbox" } };
+  const row: NavigationThreadSummary = {
     id: threadId, source: ref.backend, title: threadId, titleSource: "explicit", linkedDirectories: [], inbox: { inInbox: false },
-  }] });
+  };
+  const page = navigationQueryFixture(request, { directories: [], threads: observation === "omitted" ? [] : [row] });
   return {
+    browseMode: "inbox" as const,
     resources: new Map([["read", { id: "read", loading: false, restoredFromCache: observation === "cached",
       state: { ...createNavigationPageState(request), page, stale: observation === "stale",
         rebaselineRequired: observation === "reset", error: observation === "failed" ? "read failed" : undefined } }]]),
     acceptedPages: new Map(observation === "uninstalled" ? [] : [["read", page]]),
-    loadedRows: new Set(observation === "unloaded" ? [] : [`codex:${threadId}`]),
+    loadedRows: new Map(observation === "unloaded" ? [] : [[`codex:${threadId}`, row]]),
     archivedThreadKeys: new Set<string>(),
   };
 }
@@ -162,6 +165,20 @@ describe("pending thread starts in the list", () => {
     const keys = new Set(["codex:thread-0"]);
     expect(settledStartingThreadKeys(keys, readThread(0, observation))).toEqual(new Set());
     expect(settledStartingThreadKeys(keys, readThread(0, "admitted"))).toEqual(keys);
+  });
+
+  it("keeps the handoff when an older owner lists an idle thread in Active", () => {
+    const read = readThread(0, "admitted");
+    const keys = new Set(["codex:thread-0"]);
+    const resource = read.resources.get("read")!;
+    resource.state.request = { ...resource.state.request, query: { kind: "lens", lens: "attention", attention: "active" } };
+    const row = read.loadedRows.get("codex:thread-0")!;
+    const activeView = { ...read, browseMode: "attention" as const, attentionScope: "active" as const };
+    row.threadStatus = "idle";
+    expect(settledStartingThreadKeys(keys, activeView)).toEqual(new Set());
+    row.threadStatus = "active";
+    expect(settledStartingThreadKeys(keys, activeView)).toEqual(keys);
+    expect(settledStartingThreadKeys(keys, { ...activeView, attentionScope: "active-local" })).toEqual(new Set());
   });
 
   it("does not read unrelated collection identities on repeated checks for an exact-only start", () => {
