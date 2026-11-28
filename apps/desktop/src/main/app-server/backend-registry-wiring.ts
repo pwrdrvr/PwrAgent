@@ -1656,6 +1656,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     managedMaintenanceRoots,
     readThreadArchivePolicy,
     readCheckoutHibernationPolicy,
+    disableAutomaticCheckoutHibernation: getOwnerHostServices().disableAutomaticCheckoutHibernation,
     archiveCleanupCheckpointStore,
     worktreeContainerService,
   }, handlers, () => ports);

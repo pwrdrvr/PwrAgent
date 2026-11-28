@@ -188,6 +188,7 @@ export interface ThreadArchiveCoordinatorDependencies {
   readonly managedMaintenanceRoots: () => Promise<string[]>;
   readonly readThreadArchivePolicy: () => DesktopThreadArchivePolicy;
   readonly readCheckoutHibernationPolicy: () => DesktopCheckoutHibernationPolicy;
+  readonly disableAutomaticCheckoutHibernation?: boolean;
   readonly archiveCleanupCheckpointStore?: ArchiveCleanupCheckpointStorage;
   readonly worktreeContainerService: WorktreeContainerService;
 }
@@ -271,6 +272,7 @@ export class ThreadArchiveCoordinator {
     this.managedMaintenanceRoots = dependencies.managedMaintenanceRoots;
     this.readThreadArchivePolicy = dependencies.readThreadArchivePolicy;
     this.readCheckoutHibernationPolicy = dependencies.readCheckoutHibernationPolicy;
+    this.disableAutomaticCheckoutHibernation = dependencies.disableAutomaticCheckoutHibernation;
     this.archiveCleanupCheckpointStore = dependencies.archiveCleanupCheckpointStore;
     this.worktreeContainerService = dependencies.worktreeContainerService;
     this.messagingArchiveCleaner = handlers.messagingArchiveCleaner;
@@ -477,6 +479,7 @@ export class ThreadArchiveCoordinator {
   private readonly readThreadArchivePolicy: () => DesktopThreadArchivePolicy;
 
   private readonly readCheckoutHibernationPolicy: () => DesktopCheckoutHibernationPolicy;
+  private readonly disableAutomaticCheckoutHibernation?: boolean;
 
   private readonly managedMaintenanceRoots: () => Promise<string[]>;
 
@@ -875,6 +878,7 @@ export class ThreadArchiveCoordinator {
       cleanupRetention: async (onFailure) => await this.sweepArchivedThreadRetention(onFailure),
       listCandidates: async (signal) => await this.listAutoArchiveCandidates(undefined, signal),
       hibernation: {
+        disableAutomatic: this.disableAutomaticCheckoutHibernation,
         getPolicy: () => this.readCheckoutHibernationPolicy(),
         keepReason: (candidate, candidates, policy, now, owners) =>
           this.checkoutHibernationKeepReason(candidate, candidates, policy, now, owners),

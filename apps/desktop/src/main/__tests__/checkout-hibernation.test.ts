@@ -38,6 +38,7 @@ import { ArchiveWorktreeTransport } from "./fixtures/archive-worktree-transport"
 import type { CodexEnvironmentCommandRunner } from "../app-server/codex-environment-runtime";
 import * as codexEnvironmentConfig from "../app-server/codex-environment-config";
 import { inspectRegisterableWorktree } from "../app-server/worktree-maintenance-registration";
+import { getOwnerHostServices, installOwnerHostServices } from "../owner-host";
 
 /**
  * Real Git and real SQLite. Each keep case builds the Git state it names
@@ -499,6 +500,46 @@ describe("hibernating a checkout (real Git)", () => {
 });
 
 describe("idle checkout hibernation and restore", () => {
+  it("keeps a shared Codex checkout through a development background sweep", ownFixtureTest(async () => {
+    const fixture = await createFixture({ worktreeRoot: ".codex" });
+    vi.stubEnv("CODEX_HOME", path.join(fixture.root, ".codex"));
+    vi.stubEnv("PWRAGENT_HOME", path.join(fixture.root, "dev-home"));
+    const edit = "uncommitted work in a shared Codex checkout\n";
+    await writeFile(path.join(fixture.worktree, "file.txt"), edit);
+    const host = getOwnerHostServices();
+    const developmentHost = { ...host, disableAutomaticCheckoutHibernation: true };
+    installOwnerHostServices(developmentHost);
+    try {
+      const { registry, store } = fixture.open();
+      expect(await store.getThreadOverlayState(identity)).toBeUndefined();
+      const hibernation = await sweep(registry);
+      const refs = (await git(fixture.repo, ["for-each-ref", "--format=%(refname)", "refs/codex/snapshots/"])).trim();
+      expect({
+        hibernation,
+        checkoutExists: await exists(fixture.worktree),
+        snapshotRefs: refs,
+        snapshot: await snapshotOf(store),
+      }).toEqual({
+        hibernation: { checked: 0, hibernated: 0, kept: {}, skipped: "Automatic hibernation is off in development builds" },
+        checkoutExists: true,
+        snapshotRefs: "",
+        snapshot: undefined,
+      });
+      const registrations = await git(fixture.repo, ["worktree", "list", "--porcelain"]);
+      expect(registrations.replaceAll("\\", "/")).toContain(fixture.worktree.replaceAll("\\", "/"));
+      expect(await readFile(path.join(fixture.worktree, "file.txt"), "utf8")).toBe(edit);
+
+      // An operator who explicitly runs a sweep can still exercise hibernation.
+      await registry.sweepInactiveThreads({ manual: true });
+      expect(registry.getThreadArchiveSweepStatus().hibernation).toMatchObject({ checked: 1, hibernated: 1 });
+      const snapshot = await snapshotOf(store);
+      expect(snapshot?.state).toBe("hibernated");
+      expect(await git(fixture.repo, ["show", `${snapshot!.snapshotRef}:file.txt`])).toBe(edit);
+    } finally {
+      installOwnerHostServices(host);
+    }
+  }));
+
   it("hibernates an idle checkout with one commit and restores it on the same path, branch and tree", ownFixtureTest(async () => {
     const fixture = await createFixture();
     await writeFile(path.join(fixture.worktree, "file.txt"), "uncommitted edit\n");
