@@ -886,6 +886,52 @@ describe("ensureManagedCodexRuntime", () => {
     }
   });
 
+  it("reports a verified background install to the caller that received the cached build", async () => {
+    const rootDir = await temporaryRoot();
+    const cachedTag = "pwragent-v0.163.0-pwragent.1";
+    const version = "0.171.0-pwragent.5";
+    const tag = `pwragent-v${version}`;
+    await writeManagedCache(rootDir, { channel: "latest", tag: cachedTag, version: "0.163.0-pwragent.1" });
+    const archive = Buffer.from("verified Codex archive");
+    const installable = releaseFetch({
+      archive,
+      archiveName: `pwragent-codex-${version}-linux-x86_64.tar.gz`,
+      digest: createHash("sha256").update(archive).digest("hex"),
+      tag,
+    });
+    const releaseLookup = Promise.withResolvers<void>();
+    const onBackgroundUpdate = vi.fn(async () => undefined);
+    const options = {
+      arch: "x64",
+      channel: "prerelease",
+      checkMode: "ttl",
+      extractArchive: async (_archivePath: string, targetDir: string) => {
+        await writeFakeBundle(targetDir, "linux");
+      },
+      fetch: async (input: string | URL | Request) => {
+        if (String(input) === MANAGED_CODEX_RELEASES_URL) await releaseLookup.promise;
+        return await installable(input);
+      },
+      now: () => 101,
+      onBackgroundUpdate,
+      platform: "linux",
+      probeVersion: versionByTag({ [cachedTag]: "0.163.0-pwragent.1" }, version),
+      rootDir,
+    } as const;
+
+    try {
+      await expect(ensureManagedCodexRuntime(options)).resolves.toMatchObject({ metadata: { tag: cachedTag } });
+      expect(onBackgroundUpdate).not.toHaveBeenCalled();
+    } finally {
+      releaseLookup.resolve();
+    }
+
+    await vi.waitFor(() => expect(onBackgroundUpdate).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      command: path.join(rootDir, "versions", tag, "codex"),
+      metadata: expect.objectContaining({ channel: "prerelease", tag }),
+    })));
+  });
+
   it("preserves a runtime marked by the current process while pruning", async () => {
     const rootDir = await temporaryRoot();
     const activeTag = "pwragent-v0.200.0-pwragent.1";

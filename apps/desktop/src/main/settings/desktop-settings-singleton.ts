@@ -90,16 +90,16 @@ export function initializeDesktopSettingsService(): DesktopSettingsService {
       ensureManagedCodexRuntime: async ({
         channel,
         checkMode,
+        onBackgroundUpdate,
         signal,
-        waitForUpdate,
       }) =>
         await (evalRuntime ??= readEvalManagedRuntime(app.isPackaged))
         ?? await ensureManagedCodexRuntime({
           channel,
           checkMode,
+          onBackgroundUpdate,
           requirePlatformSignature: app.isPackaged === true,
           signal,
-          waitForUpdate,
         }),
       resolveActiveManagedGrokCommand,
       resolveAppVersion: () => app.getVersion(),

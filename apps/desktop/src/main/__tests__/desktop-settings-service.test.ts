@@ -17,6 +17,7 @@ import { readBootstrapAppearance } from "../settings/appearance-bootstrap";
 import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
 import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
 import { CodexDiscoveryCoordinator } from "../codex-discovery-coordinator";
+import type { ManagedCodexRuntime } from "../codex-managed-runtime";
 import { StateDb } from "../state/state-db";
 import { DurableConfigSnapshotStore } from "../storage/durable-config-snapshot-store";
 import { createTempStateDb } from "./sqlite-test-utils";
@@ -2969,6 +2970,117 @@ describe("DesktopSettingsService", () => {
     stop();
     configStore.dispose();
   });
+
+  it.each([
+    { installation: "already installed", background: false, switchTrack: false },
+    { installation: "installed in the background", background: true, switchTrack: false },
+    { installation: "installed after a track switch", background: true, switchTrack: true },
+  ])(
+    "uses the current managed track when a Prerelease build is $installation",
+    async ({ background, switchTrack }) => {
+      const configPath = path.join(createTempRoot(), "config.toml");
+      fs.writeFileSync(configPath, [
+        "[models.codex]",
+        "managed_builds = true",
+        'managed_build_channel = "prerelease"',
+        "",
+      ].join("\n"));
+      const makeRuntime = (version: string, channel: "latest" | "prerelease"): ManagedCodexRuntime => {
+        const tag = `pwragent-v${version}`;
+        const root = path.join(process.env.PWRAGENT_HOME!, "agents", "codex", "versions", tag);
+        return {
+          appServerCommand: path.join(root, "codex-app-server"),
+          codeModeHostCommand: path.join(root, "codex-code-mode-host"),
+          command: path.join(root, "codex"),
+          metadata: {
+            asset: `pwragent-codex-${version}-test.tar.gz`,
+            channel,
+            checkedAt: 1,
+            installedAt: 1,
+            repository: "pwrdrvr/codex",
+            schemaVersion: 1,
+            sha256: "a".repeat(64),
+            tag,
+            version,
+          },
+        };
+      };
+      const previous = makeRuntime("0.163.0-pwragent.1", "latest");
+      const update = makeRuntime("0.171.0-pwragent.5", "prerelease");
+      fs.mkdirSync(path.dirname(previous.command), { recursive: true });
+      fs.writeFileSync(previous.command, "fixture", { mode: 0o755 });
+      const configStore = new DesktopConfigStore({ configPath });
+      configStore.recordProviderDiscovery("codex", {
+        candidates: [{ command: previous.command, source: "config", version: previous.metadata.version }],
+        selectedCommand: previous.command,
+        selectedVersion: previous.metadata.version,
+      });
+      const discover = vi.fn(async (command?: string) => {
+        const runtime = command === update.command ? update : previous;
+        return {
+          candidates: [{
+            command: runtime.command, source: "config" as const,
+            executable: true, selected: true, version: runtime.metadata.version,
+          }],
+          selectedCommand: runtime.command,
+        };
+      });
+      let finishUpdate: ((runtime: ManagedCodexRuntime) => Promise<void>) | undefined;
+      const firstInstall = Promise.withResolvers<ManagedCodexRuntime>();
+      const ensureManaged = vi.fn(async (options: {
+        onBackgroundUpdate?: (runtime: ManagedCodexRuntime) => Promise<void>;
+      }) => {
+        finishUpdate = options.onBackgroundUpdate;
+        return await firstInstall.promise;
+      });
+      const service = new DesktopSettingsService({
+        configPath, configStore, env: {}, secretStore: new MemoryDesktopSecretStore(),
+        ensureManagedCodexRuntime: ensureManaged,
+        retainCachedCodexCommand: vi.fn(async () => undefined),
+        codexDiscoveryCoordinator: { discover, invalidate: vi.fn(), resolve: vi.fn() },
+      });
+      const changes = vi.fn(async () => (await service.resolveCodexCommand()).command);
+      const stop = service.watchManagedCodexRuntime(changes);
+      try {
+        const startup = service.refreshStartupDiscovery(issueProviderDiscoveryPermit("startup"));
+        await expect(service.resolveCodexCommand()).resolves.toMatchObject({ command: previous.command });
+        firstInstall.resolve(background ? previous : update);
+        await startup;
+        expect(ensureManaged).toHaveBeenCalledWith(expect.objectContaining({
+          channel: "prerelease",
+          checkMode: "ttl",
+        }));
+        if (background) {
+          await expect(service.resolveCodexCommand()).resolves.toMatchObject({ command: previous.command });
+          const completeStartupUpdate = finishUpdate;
+          if (switchTrack) {
+            await service.writeConfigPatchTargeted(
+              { models: { codex: { managedBuildChannel: "latest" } } },
+              issueProviderDiscoveryPermit("settings-user-action"),
+            );
+          }
+          await completeStartupUpdate?.(update);
+        }
+
+        const expected = switchTrack ? previous : update;
+        await expect(service.resolveCodexCommand()).resolves.toMatchObject({ command: expected.command });
+        if (switchTrack) {
+          expect(changes).not.toHaveBeenCalled();
+        } else {
+          expect(changes).toHaveBeenCalledExactlyOnceWith({ enabled: true, reason: "update", runtime: update });
+          await expect(changes.mock.results[0]?.value).resolves.toBe(update.command);
+        }
+        const snapshot = await service.readSettingsProjection();
+        expect(snapshot.runtime.tokenMiser?.managedCodex).toMatchObject({ version: expected.metadata.version });
+        expect(snapshot.models.codex.discovery.selectedCommand).toBe(expected.command);
+        expect(configStore.read("providers").codex.lastKnownGood?.selectedCommand).toBe(expected.command);
+      } finally {
+        stop();
+        configStore.dispose();
+        fs.rmSync(previous.command, { force: true });
+      }
+    },
+  );
 
   it("does not start a managed Codex update from a passive observer", async () => {
     const configPath = path.join(createTempRoot(), "config.toml");

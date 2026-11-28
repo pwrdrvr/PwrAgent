@@ -204,11 +204,6 @@ export function createCodexAppServerGenerationPool(
       void owner.client.releaseThread?.(threadId).catch(() => false);
       scheduleRetirement(owner, retireSettleMs);
     }
-    options.logger?.info("Codex thread moved to the current app server generation", {
-      threadId,
-      from: owner.id,
-      to: current.id,
-    });
     return current;
   };
 

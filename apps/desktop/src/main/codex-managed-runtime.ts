@@ -150,6 +150,8 @@ type ManagedCodexRuntimeOptions = {
   fetch?: typeof globalThis.fetch;
   isProcessAlive?: (pid: number) => boolean;
   now?: () => number;
+  /** The result of a TTL re-check started while serving the cached build. */
+  onBackgroundUpdate?: (runtime: ManagedCodexRuntime) => Promise<void>;
   platform?: NodeJS.Platform;
   probeVersion?: (command: string) => Promise<string>;
   requirePlatformSignature?: boolean;
@@ -269,6 +271,8 @@ export async function ensureManagedCodexRuntime(
   if (checkMode === "ttl" && !options.waitForUpdate) {
     const cached = await readCachedRuntime(rootDir, options);
     if (cached) {
+      // Retain the executable before a background install can prune versions.
+      const active = await activateRuntime(rootDir, cached, options);
       const now = options.now?.() ?? Date.now();
       // A cache installed for the other track still serves this launch, the
       // same as a stale one: startup never waits on a download. Its refresh
@@ -283,6 +287,8 @@ export async function ensureManagedCodexRuntime(
         void ensureManagedCodexRuntime({
           ...options,
           waitForUpdate: true,
+        }).then(async (runtime) => {
+          if (!options.signal?.aborted) await options.onBackgroundUpdate?.(runtime);
         }).catch((error) => {
           managedCodexLog.warn("managed_codex_background_update_failed", {
             error: error instanceof Error ? error.message : String(error),
@@ -290,7 +296,7 @@ export async function ensureManagedCodexRuntime(
           });
         });
       }
-      return await activateRuntime(rootDir, cached, options);
+      return active;
     }
   }
   const channel = options.channel ?? MANAGED_CODEX_BUILD_CHANNEL_DEFAULT;
