@@ -3841,6 +3841,9 @@ textarea,
   margin-top: 2px;
   color: var(--text-muted);
   font: 500 11px/1.35 var(--font-sans, sans-serif);
+  /* The subline can be an account URL (a Feishu tenant), which has no space
+     to wrap at; without this it ran out of the popover. */
+  overflow-wrap: anywhere;
 }
 
 .messaging-status-popover__details {
@@ -42135,7 +42138,11 @@ div.composer-error-row__toggle {
 
 /* Portal-rendered tooltip rendered by the useViewportTooltip hook, and by
    DataTooltipLayer for every `tooltip-target[data-tooltip]`. It lives on
-   document.body, so no pane's overflow clips it. */
+   document.body, so no pane's overflow clips it. `overflow-wrap` breaks a
+   word too long for the box (a hash, a token) instead of letting it run out
+   of the border; paths break at their slashes first (`.path-wrapping-text`).
+   `break-word`, not `anywhere`: it leaves min-content alone, so flex and grid
+   rows inside a card tooltip do not squeeze a label to one letter a line. */
 .viewport-tooltip {
   position: fixed;
   z-index: 90;
@@ -42153,6 +42160,7 @@ div.composer-error-row__toggle {
   pointer-events: none;
   text-align: left;
   white-space: pre-wrap;
+  overflow-wrap: break-word;
 }
 
 /* The DataTooltipLayer portal. One instance serves every declarative
@@ -42160,10 +42168,19 @@ div.composer-error-row__toggle {
    such a control can sit in: the composer and transcript, the director voice
    panel (135), and the full-window Settings and Automations layers (120).
    That is the 140 layer `.pr-status-card` and `.messaging-status-tooltip` use
-   for the same reason. `overflow-wrap` is for the path tooltips (directory
-   references, skill chips), which have no spaces to wrap at. */
+   for the same reason. */
 .viewport-tooltip.data-tooltip-layer {
   z-index: 140;
+}
+
+/* A path from PathWrappingText (lib/path-wrapping-text.tsx). Each segment
+   ends at a `/` or `\` and is an atomic inline, so a line breaks only
+   between directories: never after a hyphen inside a name, which the
+   browser otherwise prefers to a slash. A segment wider than the box is
+   capped to it and wraps inside itself rather than overflowing. */
+.path-wrapping-text__segment {
+  display: inline-block;
+  max-width: 100%;
   overflow-wrap: anywhere;
 }
 
