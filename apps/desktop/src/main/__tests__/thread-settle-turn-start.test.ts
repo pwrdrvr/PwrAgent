@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import { afterEach, expect, it, vi } from "vitest";
 import { ScriptedCodexTransport } from "./fixtures/turn-event-stream-codex-transport";
 import { startDesktopOwnerFixture } from "./helpers/desktop-owner-fixture";
@@ -179,9 +180,11 @@ it("announces Settle Unpinned… once however many threads it settles", async ()
   const { loadLocalNavigationQueryIndex } = await import("../app-server/navigation-query-source");
   const counts: number[] = [];
   for (const size of [2, 4, 8]) {
-    for (let count = 0; count < size; count += 1) await registry.startThread({ backend: "codex", cwd: workspace });
+    let threadId = "";
+    for (let count = 0; count < size; count += 1) ({ threadId } = await registry.startThread({ backend: "codex", cwd: workspace }));
     const index = await loadLocalNavigationQueryIndex({ callerReason: "test", registry });
-    const directoryKey = index.directories.find((directory) => directory.path === workspace)?.key;
+    // By membership, not path: on Windows the index normalizes the workspace path.
+    const directoryKey = index.directories.find((directory) => directory.threadKeys.includes(buildThreadIdentityKey("codex", threadId)))?.key;
     expect(directoryKey).toBeDefined();
     const preview = await settleLocalDirectoryUnpinned({ directoryKey: directoryKey! });
     expect(preview.candidates).toHaveLength(size);
