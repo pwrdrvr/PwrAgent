@@ -5268,7 +5268,9 @@ export function useThreadNavigation(
         // context and loaded rows cover a thread the owner had not cached.
         const active = progress.active.map((job) => {
           if (job.threadTitle) return job;
-          const key = agentEventThreadIdentityKey(event, job.threadId);
+          // The owner publishes progress as "codex" for every backend; the
+          // job carries the archived thread's own.
+          const key = agentEventThreadIdentityKey({ ...event, backend: job.backend }, job.threadId);
           const threadTitle = archiveCleanupContexts.current.get(key)?.threadLink?.title
             ?? stateRef.current.rows?.threadRows.get(key)?.title;
           // An error context titles an untitled thread with its id.

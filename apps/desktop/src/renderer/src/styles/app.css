@@ -14797,11 +14797,12 @@ button.stack-display__thread,
 }
 
 /* Archive cleanup runs for minutes in a bottom-anchored stack, so its body
-   fixes the card's width and holds one 20px row per cleanup slot, idle or
-   not. Neither the job count nor a path's length can move the card's top
-   edge, and a count growing a digit cannot widen it. */
+   takes the stack's full width, as the update banner does, and holds one
+   20px row per cleanup slot, idle or not. Neither the job count nor a
+   path's length can move the card's top edge, and a count growing a digit
+   cannot widen it. */
 .app-notice-toast:has(.archive-cleanup-progress) {
-  width: 340px;
+  width: 100%;
 }
 
 .archive-cleanup-progress {

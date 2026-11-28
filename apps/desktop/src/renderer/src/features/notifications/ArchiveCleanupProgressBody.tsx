@@ -23,6 +23,9 @@ export function ArchiveCleanupProgressBody(props: {
     <div className="archive-cleanup-progress" data-minimized={props.minimized ? "true" : undefined}>
       <span
         aria-label={props.label}
+        // The card is a live region; the counts above already announce
+        // progress, so the bar and the rows stay quiet as jobs come and go.
+        aria-live="off"
         aria-valuemax={100}
         aria-valuemin={0}
         aria-valuenow={props.percent}
@@ -32,13 +35,13 @@ export function ArchiveCleanupProgressBody(props: {
         <i style={{ width: `${props.percent}%` }} />
       </span>
       {props.minimized ? null : (
-        <ul className="archive-cleanup-progress__slots" aria-label="Checkouts being removed">
+        <ul aria-label="Checkouts being removed" aria-live="off" className="archive-cleanup-progress__slots">
           {props.rows.map((row, index) => row ? (
             <li
-              className="archive-cleanup-progress__slot"
+              className={`archive-cleanup-progress__slot${row.worktreePath ? " tooltip-target" : ""}`}
               data-slot={index}
+              data-tooltip={row.worktreePath}
               key={`slot-${index}`}
-              title={row.worktreePath}
             >
               <span className="archive-cleanup-progress__name">{row.name}</span>
               {row.checkout ? <span className="archive-cleanup-progress__checkout">{row.checkout}</span> : null}
