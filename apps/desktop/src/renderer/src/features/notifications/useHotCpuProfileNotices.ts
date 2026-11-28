@@ -9,6 +9,14 @@ import {
   type HotCpuRearmGroup,
 } from "./hot-cpu-profile-notice";
 
+function wasCaptureDismissed(key: string): boolean {
+  try {
+    return window.sessionStorage.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+
 export function useHotCpuProfileNotices(
   desktopApi: Pick<
     DesktopApi,
@@ -26,10 +34,29 @@ export function useHotCpuProfileNotices(
     const updateNotice = (notice: AppNoticeToastNotice) => dispatchNotice({ type: "update-durable", notice });
     const rearmGroup: HotCpuRearmGroup = new Map();
     const showCapture = (event: HotCpuProfileCapturedEvent | HotCpuFinalCaptureFailedEvent) => {
-      dispatchNotice({
-        type: "show",
-        notice: buildHotCpuCaptureNotice(event, desktopApi.rearmHotCpuProfile, updateNotice, rearmGroup),
+      // Only cap offers can be replayed by main. Keep dismissal local to this
+      // window across reloads, while the profiler keeps its Rearm offer.
+      const dismissalKey = event.captureLimit === undefined ? undefined
+        : `pwragent:hot-cpu-dismissed:${event.sessionDirectoryName}:${event.profileFilename}`;
+      if (dismissalKey && wasCaptureDismissed(dismissalKey)) return;
+
+      const publish = (type: "show" | "update-durable", notice: AppNoticeToastNotice) => dispatchNotice({
+        type,
+        notice: dismissalKey ? {
+          ...notice,
+          onDismiss: () => {
+            try {
+              window.sessionStorage.setItem(dismissalKey, "1");
+            } catch {
+              // The toast can still be dismissed when storage is unavailable.
+            }
+            dispatchNotice({ type: "dismiss", id: notice.id });
+          },
+        } : notice,
       });
+      publish("show", buildHotCpuCaptureNotice(
+        event, desktopApi.rearmHotCpuProfile, (notice) => publish("update-durable", notice), rearmGroup,
+      ));
     };
     const showLiveCapture = (event: HotCpuProfileCapturedEvent | HotCpuFinalCaptureFailedEvent) => {
       if (event.captureLimit !== undefined) liveSessions?.add(event.sessionDirectoryName);

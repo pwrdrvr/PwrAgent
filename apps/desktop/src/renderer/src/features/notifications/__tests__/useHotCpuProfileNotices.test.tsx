@@ -1,4 +1,5 @@
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { useReducer } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import type {
   HotCpuFinalCaptureFailedEvent,
@@ -6,10 +7,14 @@ import type {
   HotCpuProfileCapturedEvent,
   HotCpuRearmableCapture,
 } from "../../../../../shared/hot-cpu-profile";
-import type { AppNoticeAction } from "../app-notice-state";
+import { AppNoticeStack } from "../AppNoticeStack";
+import { appNoticeReducer, INITIAL_APP_NOTICE_STATE, type AppNoticeAction } from "../app-notice-state";
 import { useHotCpuProfileNotices } from "../useHotCpuProfileNotices";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  window.sessionStorage.clear();
+});
 
 const finalAttempt = {
   capturedAt: "2026-11-25T18:00:00.000Z",
@@ -27,6 +32,64 @@ const savedCapture = {
   triggerMode: "sustained",
   triggerThresholdPercent: 50,
 } as const;
+
+it.each([
+  { button: "Dismiss notice", captures: [savedCapture], tryRearm: true },
+  {
+    button: "Dismiss all CPU profile notices",
+    captures: [savedCapture, { ...finalAttempt, sessionDirectoryName: "hot-cpu-second" }],
+    tryRearm: false,
+  },
+])("restores only unacknowledged offers after $button and reload", async ({ button, captures, tryRearm }) => {
+  const listRearmableHotCpuProfiles = vi.fn<() => Promise<HotCpuRearmableCapture[]>>();
+  const rearmHotCpuProfile = vi.fn(async () => { throw new Error("Temporary IPC failure"); });
+  const api = { listRearmableHotCpuProfiles, rearmHotCpuProfile };
+  function Harness() {
+    const [state, dispatch] = useReducer(appNoticeReducer, INITIAL_APP_NOTICE_STATE);
+    useHotCpuProfileNotices(api, dispatch);
+    return <AppNoticeStack
+      durableNotices={state.durable}
+      onDismissDurable={(id) => dispatch({ type: "dismiss", id })}
+    />;
+  }
+  async function mount(offers: HotCpuRearmableCapture[]) {
+    listRearmableHotCpuProfiles.mockResolvedValueOnce(offers);
+    const view = render(<Harness />);
+    await act(async () => {});
+    return view;
+  }
+
+  const firstWindow = await mount(captures);
+  if (tryRearm) {
+    fireEvent.click(screen.getByRole("button", { name: "Rearm" }));
+    await screen.findByText("Could not rearm CPU profiling.");
+  }
+  fireEvent.click(screen.getByRole("button", { name: button }));
+  expect(screen.queryByRole("button", { name: "Dismiss notice" })).toBeNull();
+  firstWindow.unmount();
+
+  // Main still has the same offers after dismissal, along with an unseen renderer capture.
+  const freshCapture = {
+    ...finalAttempt,
+    profileFilename: "renderer-hot-0005.cpuprofile",
+    sessionDirectoryName: "hot-cpu-renderer",
+    target: "renderer",
+  } as const;
+  const reloaded = await mount([...captures, freshCapture]);
+  expect(screen.getByText("Renderer CPU profile capture failed")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Previous notice" })).toHaveProperty("disabled", true);
+  reloaded.unmount();
+
+  // The same profiler can reach its cap again after Rearm in another window.
+  const nextBatch = {
+    ...savedCapture,
+    profileFilename: "main-hot-0010.cpuprofile",
+    profilePath: "/example/main-hot-0010.cpuprofile",
+  };
+  await mount([nextBatch]);
+  expect(screen.getByRole("button", { name: "Rearm" })).toBeTruthy();
+  expect(screen.getByText(/Saved main-hot-0010\.cpuprofile/)).toBeTruthy();
+});
 
 it.each([
   [savedCapture, "Main CPU profile captured"],
