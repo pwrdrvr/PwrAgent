@@ -23,10 +23,10 @@ import {
   resolveWorkspacePackageSpecifier,
 } from "../../shared/workspace-resolve.mjs";
 
-function parseArg(name, fallback) {
-  const idx = process.argv.indexOf(name);
-  if (idx >= 0 && idx + 1 < process.argv.length) {
-    return process.argv[idx + 1];
+function parseArg(argv, name, fallback) {
+  const idx = argv.indexOf(name);
+  if (idx >= 0 && idx + 1 < argv.length) {
+    return argv[idx + 1];
   }
   return fallback;
 }
@@ -35,30 +35,11 @@ const scriptDir = path.dirname(fileURLToPath(import.meta.url));
 const evalsRoot = path.resolve(scriptDir, "../..");
 const defaultRepo = fs.realpathSync(path.resolve(evalsRoot, ".."));
 const defaultDesktop = path.join(defaultRepo, "apps/desktop");
-const repoRoot = fs.realpathSync(path.resolve(parseArg("--repo", defaultRepo)));
-const desktop = path.join(repoRoot, "apps/desktop");
-const outdir = path.resolve(
-  parseArg("--out", path.join(evalsRoot, ".cache/dist")),
-);
-const promptFileArg = parseArg("--prompt-file", "");
-const promptFile = promptFileArg ? path.resolve(promptFileArg) : undefined;
-if (promptFile && !fs.existsSync(promptFile)) {
-  throw new Error(`Prompt override file not found: ${promptFile}`);
-}
-const isolatedOutdir = path.join(outdir, "isolated");
 
 // Load esbuild from the tooling checkout so historical --rev worktrees never
 // need donor node_modules symlinks.
-let phaseStarted = performance.now();
-const mark = (phase) => {
-  const now = performance.now();
-  console.error(`[eval-phase] ${phase}: ${(now - phaseStarted).toFixed(1)} ms`);
-  phaseStarted = now;
-};
 const toolingRequire = createRequire(path.join(defaultDesktop, "package.json"));
 const { build } = toolingRequire("esbuild");
-mark("load esbuild JS");
-const workspacePackages = discoverWorkspacePackages(repoRoot);
 
 const PORTABLE_EXTERNALS = [
   "better-sqlite3",
@@ -69,7 +50,7 @@ const PORTABLE_EXTERNALS = [
   "electron-log/node.js",
 ];
 
-function mapResolveDirToTooling(resolveDir) {
+function mapResolveDirToTooling(resolveDir, repoRoot) {
   if (!resolveDir || !path.isAbsolute(resolveDir)) return defaultDesktop;
   let canonicalDir = resolveDir;
   try {
@@ -92,33 +73,32 @@ function mapResolveDirToTooling(resolveDir) {
   return defaultDesktop;
 }
 
-const candidateSiblingWorkers = {
-  "storage-maintenance-worker": path.join(
-    desktop,
-    "src/main/state/storage-maintenance-worker.ts",
-  ),
-  "claude-session-reader-worker": path.join(
-    desktop,
-    "src/main/claude/claude-session-reader-worker.ts",
-  ),
-  "mcp-connection-bridge": path.join(
-    desktop,
-    "src/main/mcp-connections/mcp-connection-bridge-entry.ts",
-  ),
-  "token-miser-hook": path.join(
-    desktop,
-    "src/main/token-miser/token-miser-hook-entry.ts",
-  ),
-};
+function defaultEntryPoints(desktop) {
+  const candidateSiblingWorkers = {
+    "storage-maintenance-worker": path.join(desktop, "src/main/state/storage-maintenance-worker.ts"),
+    "claude-session-reader-worker": path.join(desktop, "src/main/claude/claude-session-reader-worker.ts"),
+    "mcp-connection-bridge": path.join(desktop, "src/main/mcp-connections/mcp-connection-bridge-entry.ts"),
+    "token-miser-hook": path.join(desktop, "src/main/token-miser/token-miser-hook-entry.ts"),
+  };
+  // Older revisions (for example v1.5.1) may not have every newer worker file.
+  const siblingWorkers = Object.fromEntries(
+    Object.entries(candidateSiblingWorkers).filter(([, file]) => fs.existsSync(file)),
+  );
+  const directScorerEntry = path.join(scriptDir, "direct-decision-scorer.ts");
+  return {
+    development: {
+      "review-matrix-driver": path.join(scriptDir, "matrix-driver.ts"),
+      ...(fs.existsSync(directScorerEntry) ? { "direct-decision-scorer": directScorerEntry } : {}),
+      ...siblingWorkers,
+    },
+    isolated: {
+      "isolated-review-runner": path.join(scriptDir, "isolated-runner.ts"),
+      ...siblingWorkers,
+    },
+  };
+}
 
-// Older revisions (for example v1.5.1) may not have every newer worker file.
-const siblingWorkers = Object.fromEntries(
-  Object.entries(candidateSiblingWorkers).filter(([, file]) => fs.existsSync(file)),
-);
-
-const directScorerEntry = path.join(scriptDir, "direct-decision-scorer.ts");
-
-function makeDepsPlugin({ portable }) {
+function makeDepsPlugin({ portable, repoRoot, workspacePackages, promptFile }) {
   return {
     name: portable ? "managed-review-eval-isolated-deps" : "managed-review-eval-driver-deps",
     setup(builder) {
@@ -154,7 +134,7 @@ function makeDepsPlugin({ portable }) {
           return;
         }
         const resolveFromTooling = async (kind = args.kind) => {
-          const mappedDir = mapResolveDirToTooling(args.resolveDir);
+          const mappedDir = mapResolveDirToTooling(args.resolveDir, repoRoot);
           const primary = await builder.resolve(args.path, {
             resolveDir: mappedDir,
             kind,
@@ -232,53 +212,69 @@ const commonOptions = {
   format: "cjs",
   sourcemap: "external",
   logLevel: "info",
-  absWorkingDir: desktop,
-  nodePaths: [
-    path.join(desktop, "node_modules"),
-    path.join(repoRoot, "node_modules"),
-    ...(repoRoot !== defaultRepo
-      ? [path.join(defaultDesktop, "node_modules"), path.join(defaultRepo, "node_modules")]
-      : []),
-  ].filter((dir) => fs.existsSync(dir)),
   define: {
     "process.env.NODE_ENV": '"production"',
     "import.meta.url": "__pwragentModuleUrl",
     "import.meta.dirname": "__dirname",
   },
   banner: {
-    js: 'const __evalLoadStart = performance.now(); const __pwragentModuleUrl = require("node:url").pathToFileURL(__filename).href;',
+    js: 'const __pwragentModuleUrl = require("node:url").pathToFileURL(__filename).href;',
   },
 };
 
-await mkdir(outdir, { recursive: true });
-await mkdir(isolatedOutdir, { recursive: true });
+/**
+ * Build the CLI's complete driver distribution, or selected entries with the
+ * same development and isolated resolver settings.
+ * @param {string[]} argv
+ * @param {{development?: Record<string, string>, isolated?: Record<string, string>}} [entries]
+ */
+export async function buildDrivers(argv, entries) {
+  const repoRoot = fs.realpathSync(path.resolve(parseArg(argv, "--repo", defaultRepo)));
+  const desktop = path.join(repoRoot, "apps/desktop");
+  const outdir = path.resolve(parseArg(argv, "--out", path.join(evalsRoot, ".cache/dist")));
+  const promptFileArg = parseArg(argv, "--prompt-file", "");
+  const promptFile = promptFileArg ? path.resolve(promptFileArg) : undefined;
+  if (promptFile && !fs.existsSync(promptFile)) {
+    throw new Error(`Prompt override file not found: ${promptFile}`);
+  }
 
-mark("resolve workspace and mkdir");
+  const workspacePackages = discoverWorkspacePackages(repoRoot);
+  const options = {
+    ...commonOptions,
+    absWorkingDir: desktop,
+    nodePaths: [
+      path.join(desktop, "node_modules"),
+      path.join(repoRoot, "node_modules"),
+      ...(repoRoot !== defaultRepo
+        ? [path.join(defaultDesktop, "node_modules"), path.join(defaultRepo, "node_modules")]
+        : []),
+    ].filter((dir) => fs.existsSync(dir)),
+  };
 
-// 1. Local development matrix driver (+ optional direct decision scorer).
-await build({
-  ...commonOptions,
-  entryPoints: {
-    "review-matrix-driver": path.join(scriptDir, "matrix-driver.ts"),
-    ...(fs.existsSync(directScorerEntry) ? { "direct-decision-scorer": directScorerEntry } : {}),
-    ...siblingWorkers,
-  },
-  outdir,
-  plugins: [makeDepsPlugin({ portable: false })],
-});
+  const { development, isolated } = entries ?? defaultEntryPoints(desktop);
+  if (development) {
+    await mkdir(outdir, { recursive: true });
+    await build({
+      ...options,
+      entryPoints: development,
+      outdir,
+      plugins: [makeDepsPlugin({ portable: false, repoRoot, workspacePackages, promptFile })],
+    });
+  }
+  if (isolated) {
+    const isolatedOutdir = path.join(outdir, "isolated");
+    await mkdir(isolatedOutdir, { recursive: true });
+    await build({
+      ...options,
+      entryPoints: isolated,
+      outdir: isolatedOutdir,
+      plugins: [makeDepsPlugin({ portable: true, repoRoot, workspacePackages, promptFile })],
+    });
+  }
+  return outdir;
+}
 
-mark("esbuild development entries");
-
-// 2. Portable isolated reviewer runner + workers.
-await build({
-  ...commonOptions,
-  entryPoints: {
-    "isolated-review-runner": path.join(scriptDir, "isolated-runner.ts"),
-    ...siblingWorkers,
-  },
-  outdir: isolatedOutdir,
-  plugins: [makeDepsPlugin({ portable: true })],
-});
-
-mark("esbuild portable entries");
-console.log(`Built managed-review eval driver and portable isolated runner into ${outdir}`);
+if (import.meta.main) {
+  const outdir = await buildDrivers(process.argv.slice(2));
+  console.log(`Built managed-review eval driver and portable isolated runner into ${outdir}`);
+}

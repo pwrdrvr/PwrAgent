@@ -79,9 +79,6 @@ async function runPool<T, R>(
 }
 
 async function main(): Promise<void> {
-  // @ts-expect-error Temporary measurement from the esbuild banner.
-  console.error("[eval-phase] scorer module load " + (performance.now() - __evalLoadStart).toFixed(1) + " ms");
-  const started = performance.now();
   const scoringDir = path.resolve(parseArg("--scoring", ""));
   if (!scoringDir || !process.argv.includes("--scoring")) {
     throw new Error("Usage: direct-decision-scorer.js --scoring <dir> [--concurrency 8] [--decision-endpoint <url>] [--decision-model <id>]");
@@ -204,7 +201,6 @@ async function main(): Promise<void> {
     executed += 1;
   }
 
-  console.error("[eval-phase] scorer body " + (performance.now() - started).toFixed(1) + " ms");
   console.log(JSON.stringify({ executed, complete: plan.complete + executed }));
 }
 
