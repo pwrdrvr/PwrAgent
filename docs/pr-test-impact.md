@@ -137,6 +137,35 @@ names, and a non-module input such as an image or recorded fixture select the
 full suite. Unrepresentable paths and selections wider than one lane
 (a quarter of the inventory) also widen the plan.
 
+## Linux Desktop E2E shadow report
+
+Ordinary same-repository PRs against `main` can get a shadow report for an
+edit confined to the renderer's image-animation detector. The planner
+compares the verified merge to its tested base, checks that the edit stays
+inside the function body, and confirms Playwright collects all five proposed
+replay specs. Companion unit tests are allowed when the planner verifies
+they are test-only. CI runs its existing plan and checks.
+
+The **Consolidate test retries** summary compares the proposed list to the
+actual full Linux Desktop E2E results. It reports omitted case counts, time
+spent executing those cases, and whether an omitted failure reproduced on
+retry. Incomplete results are excluded from the time estimate. The
+`linux-e2e-shadow-<attempt>` artifact includes exact failing case names.
+
+Use one authenticated GitHub CLI command to roll up first-attempt artifacts
+since the rollout date. Pass that date as `YYYY-MM-DD`.
+
+```sh
+node scripts/ci/report-linux-e2e-shadow.mjs rollup pwrdrvr/PwrAgent YYYY-MM-DD
+```
+
+The rollup shows how many distinct eligible PRs were observed, how many
+complete runs had failures, and which failures the proposal would miss.
+Use green runs to measure omitted work and known regressions or observed
+failures to measure coverage. Omitted test time excludes job setup and does
+not predict the workflow's elapsed time. Review those results before
+proposing any change to the actual schedule.
+
 ## Known blind spots
 
 - A test that launches a subprocess can execute a file that nothing imports

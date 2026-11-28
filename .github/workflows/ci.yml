@@ -1838,6 +1838,32 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 30
+      - name: Download the Linux E2E shadow proposal
+        id: linux-shadow-plan
+        if: needs.pr-test-impact-plan.outputs.linux_e2e_shadow == 'true'
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          name: pr-test-impact-plan
+          path: .local/ci/shadow-plan
+      - name: Compare the Linux E2E shadow proposal to the full run
+        id: linux-shadow-compare
+        if: steps.linux-shadow-plan.outcome == 'success'
+        continue-on-error: true
+        run: >-
+          node scripts/ci/report-linux-e2e-shadow.mjs compare
+          .local/ci/shadow-plan/plan.json .local/ci/flake-report/flake-report.json
+          .local/ci/linux-e2e-shadow.json
+      - name: Upload Linux E2E shadow evidence
+        if: steps.linux-shadow-compare.outcome == 'success'
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-e2e-shadow-${{ github.run_attempt }}
+          path: .local/ci/linux-e2e-shadow.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30
       - name: Download macOS unit timing artifacts
         if: ${{ !cancelled() && needs.changes.outputs.full_platforms == 'true' }}
         continue-on-error: true
@@ -1870,6 +1896,7 @@ jobs:
       unit_windows_renderer_lanes: ${{ steps.lanes.outputs.unit_windows_renderer_lanes }}
       e2e_lanes: ${{ steps.lanes.outputs.e2e_lanes }}
       e2e_windows_mode: ${{ steps.lanes.outputs.e2e_windows_mode }}
+      linux_e2e_shadow: ${{ steps.lanes.outputs.linux_e2e_shadow }}
       e2e_macos_lanes: ${{ steps.lanes.outputs.e2e_macos_lanes }}
       lane_inventory: ${{ steps.lanes.outputs.lane_inventory }}
       e2e_windows_lanes: ${{ steps.lanes.outputs.e2e_windows_lanes }}
@@ -1910,6 +1937,14 @@ jobs:
 
       - name: Plan the affected tests
         env:
+          LINUX_E2E_SHADOW: >-
+            ${{ github.event_name == 'pull_request'
+            && github.event.pull_request.base.ref == 'main'
+            && github.event.pull_request.head.repo.full_name == github.repository
+            && needs.changes.outputs.full_platforms == 'false'
+            && needs.changes.outputs.a11y == 'false'
+            && needs.changes.outputs.windows_e2e == 'false'
+            && !contains(github.event.pull_request.labels.*.name, 'ci:windows-shutdown-diagnostics') }}
           FULL_PLATFORMS: ${{ needs.changes.outputs.full_platforms }}
           A11Y_REQUESTED: ${{ needs.changes.outputs.a11y == 'true' && needs.changes.outputs.full_platforms != 'true' }}
           E2E_ONLY: ${{ needs.changes.outputs.e2e_only }}
