@@ -762,7 +762,7 @@ type WorkPhaseRow = WorkPhaseGroup & { rowKey: number };
 type WorkPhaseRows = {
   threadId?: string;
   items: Array<Extract<TranscriptRenderItem, { type: "entry" }> | WorkPhaseRow>;
-  byId: Map<string, WorkPhaseRow>;
+  byId: Map<string, WorkPhaseRow[]>;
   byTail: Map<string, WorkPhaseRow | undefined>;
   nextKey: number;
 };
@@ -779,7 +779,7 @@ function reconcileWorkPhaseRows(
 ): WorkPhaseRows {
   const prior = previous?.threadId === threadId ? previous : undefined;
   let nextKey = prior?.nextKey ?? 0;
-  const byId = new Map<string, WorkPhaseRow>();
+  const byId = new Map<string, WorkPhaseRow[]>();
   const byTail = new Map<string, WorkPhaseRow | undefined>();
   const ids = new Set<string>();
   for (const item of items) {
@@ -787,18 +787,20 @@ function reconcileWorkPhaseRows(
   }
   const rows = items.map((item) => {
     if (item.type !== "workPhaseGroup") return item;
+    const sameId = byId.get(item.id) ?? [];
     const tail = workPhaseTail(item);
     const priorTail = tail === undefined || byTail.has(tail) ? undefined : prior?.byTail.get(tail);
     // Prepending history or backfilling work can rename a folded group by
     // changing its first entry. Keep its gallery mounted if the other end
     // still matches and the old group's exact identity has not survived.
-    const match = prior?.byId.get(item.id)
+    const match = prior?.byId.get(item.id)?.[sameId.length]
       ?? (priorTail && !ids.has(priorTail.id) ? priorTail : undefined);
     const entries = match?.entries.length === item.entries.length
       && match.entries.every((entry, index) => entry === item.entries[index])
       ? match.entries : item.entries;
     const row = { ...item, entries, rowKey: match?.rowKey ?? nextKey++ };
-    byId.set(item.id, row);
+    sameId.push(row);
+    byId.set(item.id, sameId);
     if (tail !== undefined) byTail.set(tail, byTail.has(tail) ? undefined : row);
     return row;
   });
@@ -1939,8 +1941,15 @@ export function TranscriptList(props: TranscriptListProps) {
           if (event.clientX >= rect.left + container.clientWidth) disableBottomGlue();
         }}
         onKeyDown={(event) => {
-          if (event.target === event.currentTarget
-            && ["ArrowUp", "PageUp", "Home"].includes(event.key)) disableBottomGlue();
+          if (event.target !== event.currentTarget) return;
+          if (event.key === "End" && !event.shiftKey) {
+            // Layout can already have clamped the viewport to the bottom,
+            // so a deliberate End press may produce no scroll event.
+            event.preventDefault();
+            scrollToBottom();
+          } else if (["ArrowUp", "PageUp", "Home"].includes(event.key)) {
+            disableBottomGlue();
+          }
         }}
         onTouchMove={disableBottomGlue}
         onWheel={(event) => {

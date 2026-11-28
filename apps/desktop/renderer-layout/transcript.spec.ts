@@ -107,6 +107,41 @@ for (const [name, updates, identified, position] of [
   });
 }
 
+test("End resumes following when a pane resize already reached the bottom", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => window.transcriptLayout.reset());
+  const before = await park(page, "near-tail");
+  expect(before.bottomDistance).toBeGreaterThan(1);
+
+  const list = page.locator(".transcript-list__items");
+  const bottomDistance = () => list.evaluate((element) =>
+    element.scrollHeight - element.clientHeight - element.scrollTop);
+  await list.evaluate((element) => {
+    const panel = element.closest<HTMLElement>(".transcript-panel")!;
+    panel.style.height = `${panel.clientHeight + 80}px`;
+  });
+  // Resize can reach the bottom, but only End expresses the intent to follow.
+  await expect.poll(bottomDistance).toBeLessThanOrEqual(1);
+  await list.press("End");
+  await page.evaluate(() => window.transcriptLayout.appendReply());
+  await expect.poll(bottomDistance).toBeLessThanOrEqual(1);
+});
+
+test("keeps focus on the first of two replayed work disclosures after an append", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => window.transcriptLayout.reset(true, true));
+  const disclosures = page.locator(".transcript-work-phase-group__toggle");
+  await expect(disclosures).toHaveCount(2);
+  const first = disclosures.first();
+  await first.focus();
+  await expect(first).toBeFocused();
+
+  await page.evaluate(() => window.transcriptLayout.appendReply());
+
+  await expect(disclosures).toHaveCount(2);
+  await expect(first).toBeFocused();
+});
+
 const modelRuns = Number(process.env.PWRAGENT_TRANSCRIPT_LAYOUT_RUNS ?? 0);
 if (modelRuns > 0) {
   test("keeps the reading position through generated background updates", async ({ page }) => {

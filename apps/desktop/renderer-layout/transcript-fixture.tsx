@@ -43,7 +43,21 @@ const final: AppServerThreadEntry = {
   text: "The dashboards are ready.", turn,
 };
 const tail = [message("follow-up", "Confirm the filters and the small-screen layout.")];
+const reply: AppServerThreadEntry = {
+  type: "message", id: "new-reply", role: "assistant", text: "I checked the next dashboard.",
+};
 const history = [message("older", "Earlier turn.\n\nIts content arrived on a history page.")];
+
+const replayedCommentary: AppServerThreadEntry = {
+  type: "message", id: "replayed-commentary", role: "assistant", phase: "commentary",
+  text: "I am checking the layout.",
+};
+const duplicateGroups = [
+  replayedCommentary,
+  message("steer", "Check the filters too."),
+  { ...replayedCommentary },
+  ...tail,
+];
 
 const defaultTranscript = {
   entries: [first, ...captures, final, ...tail],
@@ -71,10 +85,19 @@ export type TranscriptUpdate =
   | "prepend" | "prepend-and-append" | "finish" | "regroup" | "image";
 
 const transcriptLayout = {
-  reset(identified = true) {
+  reset(identified = true, replayDuplicates = false) {
     flushSync(() => root.render(null));
     threadId = identified ? "codex:fixture" : undefined;
-    transcript = defaultTranscript;
+    transcript = replayDuplicates
+      ? { ...defaultTranscript, entries: duplicateGroups }
+      : defaultTranscript;
+    draw();
+  },
+  appendReply() {
+    transcript = {
+      ...transcript,
+      entries: [...transcript.entries, reply],
+    };
     draw();
   },
   async update(kind: TranscriptUpdate) {
@@ -117,9 +140,7 @@ const transcriptLayout = {
         const append = kind === "prepend-and-append" && !expanded.some((entry) => entry.id === "new-reply");
         transcript = {
           ...transcript,
-          entries: append ? [...expanded, {
-            type: "message", id: "new-reply", role: "assistant", text: "I checked the next dashboard.",
-          }] : expanded,
+          entries: append ? [...expanded, reply] : expanded,
           prependAnchorId: "older",
         };
         break;
