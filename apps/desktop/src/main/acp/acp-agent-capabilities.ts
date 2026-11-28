@@ -6,6 +6,11 @@ export type AcpAgentCapabilities = {
   steerTurn: boolean;
 };
 
+/** These runtimes can put the selected MCP schemas directly in every prompt. */
+export function usesManagedAcpConnectionGateway(backend: string): boolean {
+  return backend === "acp:antigravity" || backend === "acp:gemini" || backend === "acp:kimi";
+}
+
 const DEFAULT_ACP_AGENT_CAPABILITIES: AcpAgentCapabilities = {
   conversationRewind: false,
   liveWorkspaceHandoff: false,

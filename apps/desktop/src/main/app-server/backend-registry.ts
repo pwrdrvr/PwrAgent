@@ -75,6 +75,7 @@ import {
   formatAcpCompactCommandPrompt,
   isAcpCompactTurnInput,
 } from "../acp/acp-compact";
+import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import { checkAgentAccessRequest, isAgentAccessRefusalMessage } from "../agent-tools/agent-access-ceiling";
 
 
@@ -9806,7 +9807,7 @@ export class DesktopBackendRegistry {
           revoke: () => registration.revokeUnbound?.(),
         }])
       : Promise.resolve([]));
-    const deferAcpConnections = backend === "acp:antigravity";
+    const deferAcpConnections = usesManagedAcpConnectionGateway(backend);
     const connectionPreparation = resources.registerConnections(backend === "codex" || (isAcpBackendId(backend) && !deferAcpConnections)
       ? this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend)
       : Promise.resolve([]));

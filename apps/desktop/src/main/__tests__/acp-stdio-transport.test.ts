@@ -2,8 +2,12 @@ import { spawn as spawnProcess } from "node:child_process";
 import { EventEmitter, once } from "node:events";
 import {
   chmodSync,
+  existsSync,
   mkdtempSync,
+  mkdirSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -70,6 +74,47 @@ function createBundledToolsDirectory(): string {
 }
 
 describe("AcpStdioJsonRpcTransport", () => {
+  it.each([false, true])("isolates a relative Antigravity executable with a worktree temp root set to %s", async (worktreeTemp) => {
+    const owner = mkdtempSync(path.join(os.tmpdir(), "pwragent-agy-owner-"));
+    const executable = path.join(owner, process.platform === "win32" ? "agy.exe" : "agy");
+    writeFileSync(executable, "", { mode: 0o700 });
+    const spawn = vi.fn<AcpStdioSpawn>(() => new MockAcpChildProcess());
+    const transport = new AcpStdioJsonRpcTransport({
+      launchDescriptor: createDescriptor({
+        backendId: "acp:antigravity", registryId: "antigravity", distributionKind: "local",
+        command: "./" + path.basename(executable), cwd: owner, args: ["acp"],
+      }),
+      spawn,
+    });
+    try {
+      if (worktreeTemp) {
+        const nested = path.join(owner, "tmp");
+        const linked = path.join(owner, "linked-tmp");
+        mkdirSync(nested);
+        writeFileSync(path.join(owner, ".git"), "gitdir: worktree-metadata\n");
+        symlinkSync(nested, linked, process.platform === "win32" ? "junction" : "dir");
+        vi.stubEnv("TMPDIR", linked);
+        vi.stubEnv("TMP", linked);
+        vi.stubEnv("TEMP", linked);
+      }
+      await transport.connect();
+      expect(spawn).toHaveBeenCalledTimes(1);
+      const [command, args, options] = spawn.mock.calls[0]!;
+      expect(realpathSync(command)).toBe(realpathSync(executable));
+      expect(args).toEqual(["acp"]);
+      expect(options.cwd && realpathSync(options.cwd as string)).not.toBe(realpathSync(owner));
+      const relative = path.relative(realpathSync(owner), realpathSync(String(options.cwd)));
+      expect(relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)).toBe(true);
+      expect(options.cwd && existsSync(options.cwd)).toBe(true);
+      await transport.close();
+      expect(options.cwd && existsSync(options.cwd)).toBe(false);
+    } finally {
+      if (worktreeTemp) vi.unstubAllEnvs();
+      await transport.close();
+      rmSync(owner, { recursive: true, force: true });
+    }
+  });
+
   it("wakes Antigravity transfer waiters when its worker exits with native work outstanding", async () => {
     const child = new MockAcpChildProcess();
     const backendId = "acp:antigravity";

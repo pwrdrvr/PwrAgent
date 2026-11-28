@@ -1,5 +1,6 @@
 import { resolveMainEntryPath, runtimeResourcesPath } from "../runtime-resources";
 import { externalLinks as shell } from "../owner-host";
+import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { chmod, mkdtemp, rm, stat } from "node:fs/promises";
@@ -5189,7 +5190,7 @@ export class McpConnectionGatewayService {
         cursors.add(cursor);
       }
     } catch (error) {
-      if (!skills?.contextOnToolListError || scope.backend !== "acp:antigravity" || scope.delegation || !contextMethods.length) {
+      if (!skills?.contextOnToolListError || !usesManagedAcpConnectionGateway(scope.backend) || scope.delegation || !contextMethods.length) {
         throw error;
       }
       skills.signal?.throwIfAborted();
@@ -5344,7 +5345,7 @@ export class McpConnectionGatewayService {
         const contextRequest = operation === "gateway/context/read" ? parseMcpContextRequest(params) : undefined;
         if (contextRequest) {
           const scope = this.gatewaySelectionScope(grant);
-          if (scope.backend !== "acp:antigravity" || scope.delegation) {
+          if (!usesManagedAcpConnectionGateway(scope.backend) || scope.delegation) {
             throw new Error("This thread cannot read managed MCP context through the gateway.");
           }
           await this.requireGatewaySelection(grant);

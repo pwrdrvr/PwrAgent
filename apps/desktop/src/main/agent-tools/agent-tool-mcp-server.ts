@@ -1,3 +1,4 @@
+import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { createResponseFlush } from "../util/response-flush";
 import {
@@ -22,8 +23,8 @@ import { loadedMcpTypes, mcpServer as mcpServerSdk, mcpServerStreamableHttp, mcp
 import type { ResolvedAgentToolCatalog } from "./agent-tool-catalog-registry.js";
 import { agentToolFailure } from "./agent-tool-definition.js";
 import {
-  ANTIGRAVITY_DIRECT_MCP_TOOLS,
-  ANTIGRAVITY_MCP_CONNECTION_INSTRUCTIONS,
+  ACP_GATEWAY_DIRECT_MCP_TOOLS,
+  ACP_MCP_CONNECTION_INSTRUCTIONS,
   ACP_MCP_TOOL_DISCOVERY,
   ACP_MCP_TOOL_DISCOVERY_INSTRUCTIONS,
   CALL_PWRAGENT_TOOL,
@@ -126,7 +127,7 @@ const agentToolMcpLog = getMainLogger("pwragent:agent-tool-mcp");
 export type AgentToolMcpClientContext = {
   backend: AppServerBackendKind;
   threadId?: string;
-  /** Stdio has a restricted catalog. Only the Antigravity gateway adds selected connections. */
+  /** Stdio has a restricted catalog. The managed gateway includes selected connections. */
   stdioFallback?: boolean | "managed-connections";
   managedReview?: boolean;
   /** The monitor gets lifecycle calls even when it starts over restricted stdio. */
@@ -530,8 +531,8 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
           : buildPwrAgentMcpInstructions(toolNames, oriented)
             + (deferTools && !oriented
               ? ` ${ACP_MCP_TOOL_DISCOVERY_INSTRUCTIONS}` : "")
-            + (params.clientContext.backend === "acp:antigravity" && toolNames.includes("search_mcp_tools") && toolNames.includes("call_mcp_tool")
-              ? ` ${ANTIGRAVITY_MCP_CONNECTION_INSTRUCTIONS}` : ""),
+            + (usesManagedAcpConnectionGateway(params.clientContext.backend) && toolNames.includes("search_mcp_tools") && toolNames.includes("call_mcp_tool")
+              ? ` ${ACP_MCP_CONNECTION_INSTRUCTIONS}` : ""),
       },
     );
     mcpServer.setRequestHandler(ListSkillsRequestSchema, async (request) => {
@@ -1065,7 +1066,7 @@ function allowsStdioFallbackTool(context: AgentToolMcpClientContext, name: strin
 }
 
 function isManagedStdioGatewayTool(context: AgentToolMcpClientContext, name: string): boolean {
-  return context.backend === "acp:antigravity" && context.stdioFallback === "managed-connections"
+  return usesManagedAcpConnectionGateway(context.backend) && context.stdioFallback === "managed-connections"
     && (name === "search_mcp_tools" || name === "call_mcp_tool" || name === "read_mcp_context");
 }
 
@@ -1076,7 +1077,7 @@ function usesAcpCatalogDiscovery(context: AgentToolMcpClientContext): boolean {
 function directAcpTool(context: AgentToolMcpClientContext, name: string): boolean {
   return !ORIENTED_PWRAGENT_TOOLS.has(name)
     && (context.backend !== "acp:antigravity" || context.stdioFallback !== undefined
-      || ANTIGRAVITY_DIRECT_MCP_TOOLS.has(name));
+      || ACP_GATEWAY_DIRECT_MCP_TOOLS.has(name));
 }
 
 function canDeferAcpTools(discoveryTools: readonly AgentMcpTool[]): boolean {

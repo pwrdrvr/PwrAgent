@@ -50,6 +50,7 @@ import {
   isAntigravitySteerableVersion,
   isPwrAgentGrokBuildVersion,
   type AcpAgentCapabilities,
+  usesManagedAcpConnectionGateway,
 } from "../acp/acp-agent-capabilities";
 import {
   AcpAgentClient,
@@ -3560,7 +3561,8 @@ export class AcpBackendAdapter {
   }
 
   usesManagedMcpGateway(backend: AppServerBackendKind, sessionId: string): boolean {
-    return backend === "acp:antigravity"
+    return usesManagedAcpConnectionGateway(backend)
+      && isAcpBackendId(backend)
       && isAgentToolAdvertisedLocally("search_mcp_tools")
       && isAgentToolAdvertisedLocally("call_mcp_tool")
       && this.findSessionOwner(backend, sessionId)?.client.usesManagedMcpGateway?.(sessionId) === true;
@@ -4323,7 +4325,7 @@ export class AcpBackendAdapter {
             return { servers: [] };
           }
         }
-        const useManagedGateway = backendId === "acp:antigravity" && this.managedMcpGatewayAvailable
+        const useManagedGateway = usesManagedAcpConnectionGateway(backendId) && this.managedMcpGatewayAvailable
           && isAgentToolAdvertisedLocally("search_mcp_tools") && isAgentToolAdvertisedLocally("call_mcp_tool");
         const taskMonitor = startingTaskMonitor || (sessionId && this.options.isTaskMonitorThread?.(backendId, sessionId));
         if (this.agentToolMcpServer) {
@@ -4363,9 +4365,9 @@ export class AcpBackendAdapter {
             });
           }
         }
-        // A large connection catalog can crowd out even the small PwrAgent
-        // catalog in Antigravity. Its fixed gateway tools read the selected
-        // connections live and retain PwrAgent's per-tool approval policy.
+        // These runtimes can eagerly send large catalogs to the model.
+        // The gateway reads selected connections live and enforces approval
+        // for the specific tool and schema revision.
         if (baseRegistration && useManagedGateway) {
           return { ...baseRegistration, managedConnectionsViaGateway: true };
         }

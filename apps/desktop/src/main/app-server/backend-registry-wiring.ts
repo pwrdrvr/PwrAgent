@@ -1,3 +1,4 @@
+import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import { ThreadModelSettings } from "./thread-model-settings";
 import { AcpSessionRuntimeOptions } from "./acp-session-runtime-options";
 import { HeadlessAutomationTurns } from "./headless-automation-turns";
@@ -1033,7 +1034,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               checkoutMode: ports.resourceCheckoutToolMode(context),
             }, {
               taskMonitorRole: "all",
-              antigravityMcpContext: context.backend === "acp:antigravity" && context.stdioFallback !== true,
+              antigravityMcpContext: usesManagedAcpConnectionGateway(context.backend) && context.stdioFallback !== true,
             }),
           authorizeToolCall: (params) =>
             ports.authorizeAgentToolMcpCall(params),
