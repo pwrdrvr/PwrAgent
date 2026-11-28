@@ -1,5 +1,5 @@
 import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
-import { useReducer } from "react";
+import { useCallback, useReducer } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import type {
   HotCpuFinalCaptureFailedEvent,
@@ -33,10 +33,17 @@ const savedCapture = {
   triggerThresholdPercent: 50,
 } as const;
 
-async function mountNotices(api: Parameters<typeof useHotCpuProfileNotices>[0]) {
+async function mountNotices(
+  api: Parameters<typeof useHotCpuProfileNotices>[0],
+  onAction?: (action: AppNoticeAction) => void,
+) {
   function Harness() {
     const [state, dispatch] = useReducer(appNoticeReducer, INITIAL_APP_NOTICE_STATE);
-    useHotCpuProfileNotices(api, dispatch);
+    const dispatchNotice = useCallback((action: AppNoticeAction) => {
+      onAction?.(action);
+      dispatch(action);
+    }, [dispatch]);
+    useHotCpuProfileNotices(api, dispatchNotice);
     return <AppNoticeStack
       durableNotices={state.durable}
       onDismissDurable={(id) => dispatch({ type: "dismiss", id })}
@@ -58,17 +65,25 @@ it.each([
   const listRearmableHotCpuProfiles = vi.fn<() => Promise<HotCpuRearmableCapture[]>>();
   const rearmHotCpuProfile = vi.fn(async () => { throw new Error("Temporary IPC failure"); });
   const api = { listRearmableHotCpuProfiles, rearmHotCpuProfile };
+  const onAction = vi.fn<(action: AppNoticeAction) => void>();
   async function mount(offers: HotCpuRearmableCapture[]) {
     listRearmableHotCpuProfiles.mockResolvedValueOnce(offers);
-    return mountNotices(api);
+    return mountNotices(api, onAction);
   }
 
   const firstWindow = await mount(captures);
+  const restoreActions = onAction.mock.calls.length;
   if (tryRearm) {
     fireEvent.click(screen.getByRole("button", { name: "Rearm" }));
     await screen.findByText("Could not rearm CPU profiling.");
   }
+  onAction.mockClear();
   fireEvent.click(screen.getByRole("button", { name: button }));
+  // Neither restoring nor dismissing a batch should rescan the queue per offer.
+  expect({ restoreActions, dismissActions: onAction.mock.calls.length }).toEqual({
+    restoreActions: 1,
+    dismissActions: 1,
+  });
   expect(screen.queryByRole("button", { name: "Dismiss notice" })).toBeNull();
   firstWindow.unmount();
 
@@ -146,11 +161,11 @@ it.each([
   await waitFor(() => expect(dispatch).toHaveBeenCalledOnce());
   const action = dispatch.mock.calls[0][0];
   expect(action).toMatchObject({
-    type: "show",
-    notice: { title, actions: [expect.objectContaining({ label: "Rearm" })] },
+    type: "show-durable-batch",
+    notices: [{ title, actions: [expect.objectContaining({ label: "Rearm" })] }],
   });
-  if (action.type !== "show") throw new Error("Expected a restored capture notice");
-  await act(async () => { await action.notice.actions?.[0].onClick(); });
+  if (action.type !== "show-durable-batch") throw new Error("Expected a restored capture notice");
+  await act(async () => { await action.notices[0]?.actions?.[0].onClick(); });
   expect(rearmHotCpuProfile).toHaveBeenCalledExactlyOnceWith({
     sessionDirectoryName: capture.sessionDirectoryName,
     profileFilename: capture.profileFilename,

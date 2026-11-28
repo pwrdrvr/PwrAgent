@@ -129,7 +129,7 @@ export function AppNoticeStack(props: {
                       actionLabel: activeDismissGroup.actionLabel,
                       onDismiss: () => {
                         if (activeDismissGroup.onDismissAll) {
-                          activeDismissGroup.onDismissAll();
+                          activeDismissGroup.onDismissAll(groupedNotices);
                           return;
                         }
                         for (const notice of groupedNotices) {
