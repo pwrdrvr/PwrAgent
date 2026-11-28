@@ -21,7 +21,6 @@ function Fixture(props: { showInput?: boolean }) {
         ) : null}
         <button type="button" disabled={busy} onClick={() => setBusy(true)}>Send</button>
         <button type="button" data-composer-focus-home="">Home</button>
-        <button type="button" onClick={() => setShowButton(false)} aria-label="Remove later" />
       </form>
       <button type="button">Sidebar</button>
       <p>Transcript</p>
@@ -73,13 +72,18 @@ it("falls back to the marked control when the input is not shown", async () => {
 
 it("leaves focus the user moved away from the composer", async () => {
   render(<Fixture />);
-  const remove = screen.getByRole("button", { name: "Remove" });
-  act(() => remove.focus());
-  // A click on transcript text: focus falls to <body> by the user's hand.
+  const send = screen.getByRole<HTMLButtonElement>("button", { name: "Send" });
+  act(() => send.focus());
+  await act(async () => fireEvent.click(send));
+  // The user clicks transcript text while Send is disabling. When Chromium
+  // then drops focus from the disabled button, that is the user's doing,
+  // not a stranding to repair.
   fireEvent.pointerDown(screen.getByText("Transcript"));
-  act(() => remove.blur());
-  await flushFrames();
-  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Remove later" })));
+  act(() => {
+    send.disabled = false;
+    send.blur();
+    send.disabled = true;
+  });
   await flushFrames();
   expect(document.activeElement).toBe(document.body);
 
