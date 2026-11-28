@@ -178,6 +178,7 @@ vi.mock("../../shell/window-show-thread", () => ({
 
 type DynamicToolTestSpec = {
   name: string;
+  deferLoading?: boolean;
   description?: string;
   inputSchema?: {
     required?: string[];

@@ -411,7 +411,7 @@ describe("DesktopBackendRegistry", () => {
       await registry.startTurn({ backend: "codex", threadId, input: [{ type: "text", text: "Continue." }] });
       await emitCompletedTurn(registry, "codex", threadId);
       return pwragentDynamicTools(codexClient.lastStartTurnParams?.dynamicTools)
-        .filter((tool) => !(tool as { deferLoading?: boolean }).deferLoading)
+        .filter((tool) => !tool.deferLoading)
         .map((tool) => tool.name)
         .sort();
     };
@@ -420,7 +420,10 @@ describe("DesktopBackendRegistry", () => {
       // searched seven times before its first useful call.
       const baseline = ["get_current_turn_input_source", "tool_search"];
       expect(await eagerNames("voice-manager")).toEqual([...baseline, ...VOICE_MANAGER_EAGER_TOOLS].sort());
-      expect(await eagerNames("bound-thread")).toEqual([...baseline, ...MESSAGING_EAGER_TOOLS].sort());
+      const messagingTools = await eagerNames("bound-thread");
+      expect(messagingTools).toEqual([...baseline, ...MESSAGING_EAGER_TOOLS].sort());
+      expect(messagingTools).toContain("handoff_task");
+      expect(messagingTools).not.toContain("create_monitor_delegation");
       expect(await eagerNames("thread-1")).toEqual(baseline);
     } finally {
       await registry.close();

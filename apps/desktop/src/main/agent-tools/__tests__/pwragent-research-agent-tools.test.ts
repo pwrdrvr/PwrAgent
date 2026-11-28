@@ -11,7 +11,7 @@ import { withPwrAgentToolDiscovery, searchPwrAgentTools } from "../pwragent-tool
 describe("ordinary research tools", () => {
   it("never adds research schemas to the eager working set", () => {
     const catalog = resolveAgentToolCatalogs({ researchHandler: async () => ({}) }).flatMap((entry) => entry.dynamicTools);
-    const specs = withPwrAgentToolDiscovery(catalog, true);
+    const specs = withPwrAgentToolDiscovery(catalog);
     const tools = specs.flatMap((spec) => spec.type === "namespace" ? spec.tools : [spec]);
     expect(tools.filter((tool) => tool.name.startsWith("research_"))).toHaveLength(5);
     expect(tools.filter((tool) => tool.name.startsWith("research_")).every((tool) => tool.deferLoading === true)).toBe(true);
@@ -52,7 +52,7 @@ describe("ordinary research tools", () => {
     try {
       const handler = createResearchAgentHandler(service, (context) => context.backend === "codex" && Boolean(context.turnId), () => true);
       const catalog = resolveAgentToolCatalogs({ researchHandler: handler }).find((c) => c.id === "thread_orchestration")!;
-      const deferred = withPwrAgentToolDiscovery(catalog.dynamicTools, true).flatMap((spec) => spec.type === "namespace" ? spec.tools : [spec]).filter((tool) => tool.name.startsWith("research_"));
+      const deferred = withPwrAgentToolDiscovery(catalog.dynamicTools).flatMap((spec) => spec.type === "namespace" ? spec.tools : [spec]).filter((tool) => tool.name.startsWith("research_"));
       expect(deferred).toHaveLength(5);
       expect(deferred.every((tool) => tool.deferLoading === true)).toBe(true);
       const result = await catalog.router.handleDynamicToolCall({ backend: "codex", call: { namespace: "pwragent", tool: "research_start", threadId: "coordinator", turnId: "parent", callId: "start",
