@@ -17,7 +17,10 @@ type Scenario = {
   rewriteBeforeRetarget: boolean;
   extraChildCommits: number;
   rewriteAgain?: boolean;
+  earlierRewrites?: number;
+  revisitFormerBase?: boolean;
   reintroduceParent?: boolean;
+  adoptCurrentParent?: boolean;
   omitHistory?: boolean;
   omitRange?: boolean;
   pushAtMerge?: boolean;
@@ -111,13 +114,22 @@ async function replay(scenario: Scenario) {
       head = commit(target);
     }
   }
-  if (scenario.rewriteBeforeRetarget) rewrite(3);
-  history.push({ previousRefName: base, currentRefName: trunk, createdAt: timestamp(4) });
+  for (let index = 0; index < (scenario.earlierRewrites ?? 0); index++) rewrite(3 + index);
+  if (scenario.rewriteBeforeRetarget) rewrite(20);
+  history.push({ previousRefName: base, currentRefName: trunk, createdAt: timestamp(21) });
   base = trunk;
-  if (!scenario.rewriteBeforeRetarget) rewrite(5);
-  if (scenario.rewriteAgain) rewrite(6);
+  if (!scenario.rewriteBeforeRetarget) rewrite(22);
+  if (scenario.rewriteAgain) rewrite(23);
+  if (scenario.revisitFormerBase) {
+    history.push(
+      { previousRefName: trunk, currentRefName: parent, createdAt: timestamp(24) },
+      { previousRefName: parent, currentRefName: trunk, createdAt: timestamp(26) },
+    );
+    rewrite(25);
+  }
   for (let index = 0; index < scenario.extraChildCommits; index++) head = commit(head);
   if (scenario.reintroduceParent) head = commit(head, originalParent);
+  if (scenario.adoptCurrentParent) head = commit(head, parentHead);
   expect(visible()).toBe(false);
   const checkedHead = head;
 
@@ -127,7 +139,15 @@ async function replay(scenario: Scenario) {
   // A detached head needs positive evidence, including the comparison page.
   const detached = scenario.change === "rebase" && !scenario.omitHistory && !scenario.reintroduceParent
     && !scenario.omitRange;
-  if (detached && !scenario.pushAtMerge) {
+  if (scenario.adoptCurrentParent) {
+    expect({
+      result, comparisons: routes.filter((route) => route.startsWith("/compare/")).length,
+    }).toMatchObject({
+      result: { error: { code: "stack_parent_open", message: expect.stringContaining("depends on #1") } },
+      comparisons: 1,
+    });
+    expect(mergedHeads).toEqual([]);
+  } else if (detached && !scenario.pushAtMerge) {
     expect(result).toEqual({ merged: url });
     expect(mergedHeads).toEqual([checkedHead]);
   } else {
@@ -164,6 +184,12 @@ it("keeps holding when the bounded page cannot prove that the old parent commits
   await replay({ ...detached, extraChildCommits: 64, omitRange: true });
 });
 
+it.each([0, 1, 3, 7])("identifies a live dependency without rereading %i earlier rewrites", async (earlierRewrites) => {
+  // The former parent was independently rewritten, then its current tip
+  // entered the child after detachment. The earlier heads cannot name it.
+  await replay({ ...detached, parentMove: "rewrite", earlierRewrites, adoptCurrentParent: true });
+});
+
 it("does not merge a different head from the one proved detached", async () => {
   await replay({ ...detached, pushAtMerge: true });
 });
@@ -173,7 +199,7 @@ it("checks detached layers against a commit graph as their base and head change"
     change: fc.constantFrom("keep" as const, "rebase" as const, "rebase-with-parent" as const),
     parentMove: fc.constantFrom("keep" as const, "advance" as const, "rewrite" as const), trunkMoves: fc.nat({ max: 16 }),
     rewriteBeforeRetarget: fc.boolean(), extraChildCommits: fc.nat({ max: 4 }),
-    rewriteAgain: fc.boolean(), omitHistory: fc.boolean(), reintroduceParent: fc.boolean(),
+    rewriteAgain: fc.boolean(), revisitFormerBase: fc.boolean(), omitHistory: fc.boolean(), reintroduceParent: fc.boolean(),
   });
   await fc.assert(fc.asyncProperty(scenario, async (input) => {
     await replay(input);

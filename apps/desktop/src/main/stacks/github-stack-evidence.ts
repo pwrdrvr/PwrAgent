@@ -21,6 +21,7 @@ type StackParent = { number: number; branch: string; merged: boolean };
 type HeadRewrite = { at: number; before: string };
 type BaseHistory = { windows: BaseWindow[]; rewrites?: HeadRewrite[] };
 type CommitComparison = { merge_base_commit?: { sha?: string }; ahead_by?: number; commits?: Array<{ sha?: string }> };
+type FormerBaseRelationship = "cleared" | "depends_on_parent" | undefined;
 
 const HISTORY_LIMIT = 16;
 const BASE_LIMIT = 4;
@@ -210,12 +211,15 @@ export async function readGithubStackParents(input: {
     }
     return comparedRanges.get(tip);
   };
-  const provesFormerBaseCleared = async (branch: string, parentHead: string): Promise<boolean> => {
-    if (base !== trunk || child.stack || !isSha(trunkHead) || !isSha(head)) return false;
+  const formerBaseRelationship = async (branch: string, parentHead: string): Promise<FormerBaseRelationship> => {
+    if (base !== trunk || child.stack || !isSha(trunkHead) || !isSha(head)) return undefined;
     const oldHeads = formerHeads(branch, history);
-    if (!oldHeads?.size) return false;
+    if (!oldHeads?.size) return undefined;
     const changed = await commitsOutsideTrunk(trunkHead, head);
-    if (!changed?.size) return false;
+    if (!changed?.size) return undefined;
+    // A current parent tip in the child's off-trunk range already establishes
+    // the dependency. Historical comparisons could exhaust its budget first.
+    if (changed.has(parentHead)) return "depends_on_parent";
     oldHeads.add(parentHead);
     // Compare lists commits reachable from each head and missing from trunk.
     // The current and old ranges must be disjoint even when the histories
@@ -223,9 +227,9 @@ export async function readGithubStackParents(input: {
     for (const oldHead of oldHeads) {
       if (oldHead === trunkHead) continue;
       const oldRange = await commitsOutsideTrunk(trunkHead, oldHead);
-      if (!oldRange || [...oldRange].some((commit) => changed.has(commit))) return false;
+      if (!oldRange || [...oldRange].some((commit) => changed.has(commit))) return undefined;
     }
-    return true;
+    return "cleared";
   };
   const followMerge = async (intermediate: GithubStackPull, seen: Set<number>): Promise<void> => {
     const target = intermediate.base?.ref;
@@ -273,8 +277,9 @@ export async function readGithubStackParents(input: {
       unresolved = true;
       continue;
     }
-    if (branch !== base && await provesFormerBaseCleared(branch, ancestor)) continue;
-    if (!(await includesCommit(ancestor, descendant))) {
+    const historical = branch === base ? undefined : await formerBaseRelationship(branch, ancestor);
+    if (historical === "cleared") continue;
+    if (historical !== "depends_on_parent" && !(await includesCommit(ancestor, descendant))) {
       unresolved = true;
       continue;
     }
