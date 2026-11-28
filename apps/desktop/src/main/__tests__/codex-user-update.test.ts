@@ -318,6 +318,20 @@ describe("CodexUserUpdateService", () => {
     );
   });
 
+  it("says the restart failed when Codex updated but would not restart", async () => {
+    const h = harness({ versionAfter: "0.173.0" });
+    h.restartCodex.mockRejectedValueOnce(new Error("app server did not start"));
+    await readUntilOffered(h.service);
+    await h.service.startUpdate();
+    const done = await h.settled();
+    expect(done.run).toMatchObject({
+      phase: "failed",
+      failedPhase: "restarting",
+      toVersion: "0.173.0",
+      error: "app server did not start",
+    });
+  });
+
   it("reports an installer with nothing newer without restarting Codex", async () => {
     const h = harness({ versionAfter: "0.172.0" });
     await readUntilOffered(h.service);
@@ -332,7 +346,12 @@ describe("CodexUserUpdateService", () => {
     await readUntilOffered(h.service);
     await h.service.startUpdate();
     const done = await h.settled();
-    expect(done.run).toMatchObject({ phase: "failed", error: "The update exited with code 1.", outputTail: "done\n" });
+    expect(done.run).toMatchObject({
+      phase: "failed",
+      failedPhase: "updating",
+      error: "The update exited with code 1.",
+      outputTail: "done\n",
+    });
     expect(h.rediscover).not.toHaveBeenCalled();
     expect(h.restartCodex).not.toHaveBeenCalled();
   });

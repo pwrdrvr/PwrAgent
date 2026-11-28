@@ -10,6 +10,7 @@ import {
 } from "../../../../../shared/codex-user-update";
 import {
   buildCodexUpdatePillView,
+  buildCodexUpdateStrip,
   codexUpdateOfferDismissKey,
 } from "../codex-update-pill";
 
@@ -44,6 +45,7 @@ const run: fc.Arbitrary<CodexUserUpdateRun> = fc.record({
   targetVersion: version,
   toVersion: fc.option(version, { nil: undefined }),
   error: fc.option(fc.constantFrom("The update exited with code 1.", "\n  boom\nmore"), { nil: undefined }),
+  failedPhase: fc.option(fc.constantFrom<CodexUserUpdatePhase>("updating", "verifying", "restarting"), { nil: undefined }),
 }).map((input) => ({
   id: input.id,
   phase: input.phase,
@@ -52,6 +54,7 @@ const run: fc.Arbitrary<CodexUserUpdateRun> = fc.record({
   targetVersion: input.targetVersion,
   ...(input.toVersion ? { toVersion: input.toVersion } : {}),
   ...(input.error ? { error: input.error } : {}),
+  ...(input.phase === "failed" && input.failedPhase ? { failedPhase: input.failedPhase } : {}),
   startedAt: 1,
   updatedAt: 2,
 }));
@@ -115,7 +118,7 @@ describe("Codex update pill", () => {
   });
 
   it("says which installer has nothing newer", () => {
-    expect(buildCodexUpdatePillView({
+    const view = buildCodexUpdatePillView({
       run: {
         id: 1,
         phase: "unchanged",
@@ -126,11 +129,60 @@ describe("Codex update pill", () => {
         startedAt: 1,
         updatedAt: 2,
       },
-    }, new Set())).toMatchObject({
+    }, new Set());
+    expect(view).toMatchObject({
+      kind: "run",
       tone: "warning",
-      title: "Codex is still 0.172.0",
-      description: "Homebrew has no Codex 0.173.0 yet. Try again later.",
+      strip: {
+        tone: "notice",
+        eyebrow: "Codex not updated",
+        tag: "0.173.0",
+        line: "Homebrew has no Codex 0.173.0 yet. Try again later.",
+      },
     });
+    expect(view?.kind === "run" && view.strip.steps.map((step) => step.state)).toEqual(["done", "failed", "todo"]);
+  });
+
+  // The strip is one height from the click to the outcome: every line but a
+  // failure's own error is reserved from the start, and the reserve does not
+  // depend on the phase (the version found only arrives at the end).
+  it("reserves every line a run can show from its first phase", () => {
+    fc.assert(fc.property(run, (current) => {
+      const first = buildCodexUpdateStrip({ ...current, phase: "updating", toVersion: undefined, error: undefined });
+      const strip = buildCodexUpdateStrip(current);
+      expect(strip.reservedLines).toEqual(first.reservedLines);
+      if (current.phase !== "failed") expect(first.reservedLines).toContain(strip.line);
+      expect(strip.steps.map((step) => step.key)).toEqual(["updating", "verifying", "restarting"]);
+    }));
+  });
+
+  it("marks one step running while active and the failing step when a run fails", () => {
+    fc.assert(fc.property(run, (current) => {
+      const states = buildCodexUpdateStrip(current).steps.map((step) => step.state);
+      const count = (state: string) => states.filter((entry) => entry === state).length;
+      if (CODEX_USER_UPDATE_ACTIVE_PHASES.has(current.phase)) {
+        expect(count("now")).toBe(1);
+        expect(states[["updating", "verifying", "restarting"].indexOf(current.phase)]).toBe("now");
+      } else {
+        expect(count("now")).toBe(0);
+      }
+      if (current.phase === "succeeded") expect(states).toEqual(["done", "done", "done"]);
+      if (current.phase === "failed") {
+        expect(count("failed")).toBe(1);
+        expect(states[["updating", "verifying", "restarting"].indexOf(current.failedPhase ?? "updating")]).toBe("failed");
+      }
+    }));
+  });
+
+  it("shows the run's strip from the Update click, before main answers", () => {
+    fc.assert(fc.property(state, dismissed, (current, keys) => {
+      const view = buildCodexUpdatePillView(current, keys, { starting: true });
+      const active = current.run !== undefined && CODEX_USER_UPDATE_ACTIVE_PHASES.has(current.run.phase);
+      if (!active && current.offer?.canRunUpdate) {
+        expect(view).toMatchObject({ kind: "run", key: "starting", tone: "loading", dismissKeys: [] });
+        expect(view?.kind === "run" && view.strip.tag).toBe(current.offer.latestVersion);
+      }
+    }));
   });
 
   it("copies the command when PwrAgent cannot run it", () => {

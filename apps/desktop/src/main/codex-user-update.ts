@@ -610,7 +610,10 @@ export class CodexUserUpdateService {
 
   private setRun(phase: CodexUserUpdatePhase, patch: Partial<CodexUserUpdateRun> = {}): void {
     if (!this.run) return;
-    this.run = { ...this.run, ...patch, phase, updatedAt: this.now() };
+    const failedPhase = phase === "failed" && this.run.phase !== "failed"
+      ? { failedPhase: this.run.phase }
+      : {};
+    this.run = { ...this.run, ...patch, ...failedPhase, phase, updatedAt: this.now() };
     this.publish();
   }
 

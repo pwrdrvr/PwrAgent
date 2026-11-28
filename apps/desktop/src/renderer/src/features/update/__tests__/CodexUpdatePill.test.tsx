@@ -49,8 +49,46 @@ describe("CodexUpdatePill", () => {
     fireEvent.click(screen.getByRole("button", { name: "Update" }));
     expect(await screen.findByText("Updating Codex")).toBeInTheDocument();
     expect(api.startCodexUserUpdate).toHaveBeenCalledTimes(1);
-    expect(screen.queryByRole("button", { name: "Dismiss Codex update" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("codex-update-strip")).toBeInTheDocument();
+    expect(screen.getByText("Installing with Homebrew…")).toBeInTheDocument();
+    // The Dismiss row is held, hidden, until the run has an outcome.
+    expect(screen.queryByRole("button")).not.toBeInTheDocument();
     expect(screen.getByTestId("codex-update-pill")).toHaveAttribute("aria-busy", "true");
+  });
+
+  it("switches to the progress strip on the click, before main answers", async () => {
+    const { api } = setup(OFFER);
+    api.startCodexUserUpdate.mockImplementationOnce(() => new Promise<CodexUserUpdateState>(() => undefined));
+    await screen.findByText("Codex 0.173.0 available");
+    fireEvent.click(screen.getByRole("button", { name: "Update" }));
+    expect(screen.getByTestId("codex-update-strip")).toBeInTheDocument();
+    expect(screen.getByText("Updating Codex")).toBeInTheDocument();
+    expect(screen.getByText("0.173.0")).toBeInTheDocument();
+  });
+
+  it("offers Try again on a failed run, with Dismiss last", async () => {
+    const { push } = setup(OFFER);
+    await screen.findByText("Codex 0.173.0 available");
+    push({
+      ...OFFER,
+      run: {
+        id: 1,
+        phase: "failed",
+        failedPhase: "updating",
+        installer: "homebrew",
+        fromVersion: "0.172.0",
+        targetVersion: "0.173.0",
+        error: "The update exited with code 1.",
+        startedAt: 1,
+        updatedAt: 2,
+      },
+    });
+    expect(screen.getByText("Codex update failed")).toBeInTheDocument();
+    expect(screen.getByText("The update exited with code 1.")).toBeInTheDocument();
+    expect(screen.getAllByRole("button").map((button) => button.textContent)).toEqual(["Try again", "Dismiss"]);
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    // Dismissing the result also retires the offer for the release it went after.
+    expect(screen.queryByTestId("codex-update-pill")).not.toBeInTheDocument();
   });
 
   it("stays dismissed for the same release", async () => {

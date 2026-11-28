@@ -73,6 +73,8 @@ export type CodexUserUpdateRun = {
   /** The version found after the installer ran. */
   toVersion?: string;
   error?: string;
+  /** For a failed run, the phase it failed in. */
+  failedPhase?: CodexUserUpdatePhase;
   /** The installer's last output lines, for a failure. Memory only. */
   outputTail?: string;
   /** What ran, as the operator would type it. */

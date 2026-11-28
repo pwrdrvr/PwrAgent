@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { CodexUserUpdateState } from "../../../../shared/codex-user-update";
-import { PendingSpinner } from "../../components/PendingSpinner";
+import { ProgressStrip } from "../../components/ProgressStrip";
 import { CloseIcon } from "../../icons";
 import { OPENAI_CODEX_RELEASES_URL } from "../../lib/codex-release-channel";
 import { copyText } from "../../lib/copy-text";
@@ -15,8 +15,10 @@ type CodexUpdateApi = Pick<
 /**
  * The sidebar's Codex update status: a newer stock Codex, the update PwrAgent
  * is running, or how it ended. Small and at the bottom of the rail, never a
- * dialog. Dismissals last for this window's session; a release still not
- * installed asks again at the next launch.
+ * dialog. An offer is a one-line pill; from the Update click on, the run is
+ * the shared `ProgressStrip` every download card draws. Dismissals last for
+ * this window's session; a release still not installed asks again at the next
+ * launch.
  */
 export function CodexUpdatePill(props: {
   desktopApi?: CodexUpdateApi;
@@ -54,12 +56,20 @@ export function CodexUpdatePill(props: {
     };
   }, [desktopApi, codexIdentity]);
 
-  const baseView = useMemo(() => buildCodexUpdatePillView(state, dismissed), [state, dismissed]);
-  const view = useMemo(() => (
-    baseView && startError && baseView.tone === "available"
-      ? { ...baseView, tone: "error" as const, description: startError }
-      : baseView
-  ), [baseView, startError]);
+  const baseView = useMemo(
+    () => buildCodexUpdatePillView(state, dismissed, { starting }),
+    [state, dismissed, starting],
+  );
+  const view = useMemo(() => {
+    if (!baseView || !startError) return baseView;
+    if (baseView.kind === "offer") {
+      return { ...baseView, tone: "error" as const, description: startError };
+    }
+    // Try again on a settled run that main refused to start.
+    return baseView.dismissKeys.length
+      ? { ...baseView, strip: { ...baseView.strip, tone: "error" as const, line: startError } }
+      : baseView;
+  }, [baseView, startError]);
 
   const dismiss = useCallback(() => {
     if (!view) return;
@@ -95,17 +105,74 @@ export function CodexUpdatePill(props: {
   }, [desktopApi, starting]);
 
   if (!view) return null;
-  const busy = view.tone === "loading";
+  if (view.kind === "run") {
+    const { strip } = view;
+    return (
+      <div
+        className={`codex-update-pill codex-update-pill--run codex-update-pill--${view.tone}`}
+        role="status"
+        aria-live="polite"
+        aria-busy={view.tone === "loading" || undefined}
+        data-testid="codex-update-pill"
+      >
+        <ProgressStrip
+          eyebrow={strip.eyebrow}
+          line={strip.line}
+          reservedLines={strip.reservedLines}
+          steps={strip.steps}
+          tag={strip.tag}
+          testId="codex-update-strip"
+          tone={strip.tone}
+          track={strip.track}
+        >
+          {view.dismissKeys.length ? (
+            <div className="codex-update-pill__actions">
+              {view.action ? (
+                <button
+                  className="button button--primary codex-update-pill__button"
+                  type="button"
+                  disabled={starting}
+                  onClick={() => { void runAction(view.action!); }}
+                >
+                  {view.action.label}
+                </button>
+              ) : null}
+              <button
+                className="button button--ghost codex-update-pill__button"
+                type="button"
+                onClick={dismiss}
+              >
+                Dismiss
+              </button>
+            </div>
+          ) : (
+            // A running update has nothing to dismiss yet. The row's space
+            // is held anyway, so Dismiss arriving with the outcome does not
+            // move the card.
+            <div aria-hidden="true" className="codex-update-pill__actions codex-update-pill__actions--reserved">
+              <button
+                className="button button--ghost codex-update-pill__button"
+                disabled
+                tabIndex={-1}
+                type="button"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+        </ProgressStrip>
+      </div>
+    );
+  }
   return (
     <div
       className={`codex-update-pill codex-update-pill--${view.tone}`}
       role="status"
       aria-live="polite"
-      aria-busy={busy || undefined}
       data-testid="codex-update-pill"
     >
       <span className="codex-update-pill__mark" aria-hidden="true">
-        {busy ? <PendingSpinner pairing="paired" size="sm" /> : <span className="codex-update-pill__dot" />}
+        <span className="codex-update-pill__dot" />
       </span>
       <div className="codex-update-pill__text">
         <span className="codex-update-pill__title">{view.title}</span>
@@ -121,16 +188,14 @@ export function CodexUpdatePill(props: {
           {view.action.label}
         </button>
       ) : null}
-      {view.dismissKeys.length ? (
-        <button
-          className="codex-update-pill__dismiss"
-          type="button"
-          aria-label="Dismiss Codex update"
-          onClick={dismiss}
-        >
-          <CloseIcon size={12} aria-hidden="true" />
-        </button>
-      ) : null}
+      <button
+        className="codex-update-pill__dismiss"
+        type="button"
+        aria-label="Dismiss Codex update"
+        onClick={dismiss}
+      >
+        <CloseIcon size={12} aria-hidden="true" />
+      </button>
     </div>
   );
 }
