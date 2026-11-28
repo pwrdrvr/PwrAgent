@@ -154,6 +154,37 @@ describe("buildCodexVersionNotice", () => {
     expect(notice?.detail).toContain("install OpenAI's latest Codex");
   });
 
+  it("offers the installer's own update with its command beside it, and says while it runs", () => {
+    const onUpdate = vi.fn();
+    const base = {
+      advisory: advisory(),
+      onCopyCommand: vi.fn(),
+      onDismiss: vi.fn(),
+      onOpenCodexSettings: vi.fn(),
+      onOpenReleasePage: vi.fn(),
+    };
+    const offered = buildCodexVersionNotice({
+      ...base,
+      userUpdate: { installerLabel: "Homebrew", running: false, onUpdate },
+      openAiInstall: { onInstall: vi.fn() },
+    });
+    expect(offered?.actions?.map((action) => [action.label, action.tone])).toEqual([
+      ["Update Codex", "primary"],
+      ["Copy command", "secondary"],
+    ]);
+    expect(offered?.detail).toContain("update it with Homebrew");
+    expect(offered?.detail).not.toContain("OpenAI");
+    offered?.actions?.[0]?.onClick();
+    expect(onUpdate).toHaveBeenCalledOnce();
+
+    const running = buildCodexVersionNotice({
+      ...base,
+      userUpdate: { installerLabel: "Homebrew", running: true },
+    });
+    expect(running?.status).toEqual({ label: "Updating Codex with Homebrew…", state: "progress" });
+    expect(running?.actions?.map((action) => action.label)).toEqual(["Copy command"]);
+  });
+
   it("leaves PwrAgent's own installs on their own guidance", () => {
     for (const installer of ["pwragent", "pwragent-openai"] as const) {
       const notice = buildCodexVersionNotice({
@@ -466,10 +497,12 @@ describe("CodexVersionNotice", () => {
       });
       expect(screen.queryByRole("button", { name: "Install latest Codex" })).not.toBeInTheDocument();
       expect(screen.getByRole("switch")).toBeDisabled();
+      // The strip takes its place from the click, before main reports anything.
+      expect(screen.getByTestId("managed-progress-openai-codex")).toHaveClass("progress-strip--busy");
 
       // PwrAgent's own build reports on another runtime; it is not this install.
-      act(() => sendProgress({ runtime: "codex", phase: "checking", updatedAt: Date.now() }));
-      expect(screen.queryByTestId("managed-progress-openai-codex")).not.toBeInTheDocument();
+      act(() => sendProgress({ runtime: "codex", phase: "failed", error: "pwrdrvr/codex failed", updatedAt: Date.now() }));
+      expect(screen.getByTestId("managed-progress-openai-codex")).not.toHaveTextContent("pwrdrvr/codex failed");
       act(() => sendProgress({ runtime: "codex", phase: "idle", updatedAt: Date.now() }));
 
       act(() => sendProgress({
@@ -535,6 +568,71 @@ describe("CodexVersionNotice", () => {
       expect(screen.getByRole("button", { name: "Copy command" })).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Install latest Codex" })).not.toBeInTheDocument();
       expect(screen.getByRole("switch")).toBeInTheDocument();
+    });
+
+    function userUpdateState(canRunUpdate: boolean, run?: { phase: "updating" | "failed" }) {
+      return {
+        offer: {
+          installedVersion: "0.152.0",
+          latestVersion: "0.160.0",
+          installer: "homebrew" as const,
+          upgradeCommand: "brew upgrade codex",
+          canRunUpdate,
+        },
+        ...(run ? {
+          run: {
+            id: 1, phase: run.phase, installer: "homebrew" as const,
+            fromVersion: "0.152.0", targetVersion: "0.160.0", startedAt: 1, updatedAt: 1,
+          },
+        } : {}),
+      };
+    }
+
+    it("runs the sidebar's own update when PwrAgent can run this Codex's installer, not a second install", async () => {
+      const { api: bridge } = progressBridge();
+      let push: ((state: ReturnType<typeof userUpdateState>) => void) | undefined;
+      const api = {
+        ...bridge,
+        refreshCodexDiscovery: vi.fn(),
+        readCodexUserUpdate: vi.fn(async () => userUpdateState(true)),
+        startCodexUserUpdate: vi.fn(async () => userUpdateState(true, { phase: "updating" })),
+        onCodexUserUpdate: vi.fn((callback: (state: ReturnType<typeof userUpdateState>) => void) => {
+          push = callback;
+          return () => undefined;
+        }),
+      };
+      render(<Host desktopApi={api} snapshot={userSnapshot()} onOpenCodexSettings={vi.fn()}
+        onManagedBuildsChange={vi.fn(async () => true)} />);
+      const update = await screen.findByRole("button", { name: "Update Codex" });
+      expect(screen.queryByRole("button", { name: "Install latest Codex" })).not.toBeInTheDocument();
+      expect(screen.getByText(/update it with Homebrew/u)).toBeInTheDocument();
+
+      fireEvent.click(update);
+      await waitFor(() => expect(api.startCodexUserUpdate).toHaveBeenCalledOnce());
+      expect(api.refreshCodexDiscovery).not.toHaveBeenCalled();
+      await screen.findByText("Updating Codex with Homebrew…");
+      expect(screen.queryByRole("button", { name: "Update Codex" })).not.toBeInTheDocument();
+      expect(screen.getByRole("switch")).toBeDisabled();
+
+      // A failed run offers the same update again.
+      act(() => push?.(userUpdateState(true, { phase: "failed" })));
+      expect(await screen.findByRole("button", { name: "Update Codex" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Install latest Codex" })).not.toBeInTheDocument();
+    });
+
+    it("offers OpenAI's Codex when PwrAgent cannot run this Codex's installer", async () => {
+      const { api: bridge } = progressBridge();
+      const api = {
+        ...bridge,
+        refreshCodexDiscovery: vi.fn(),
+        readCodexUserUpdate: vi.fn(async () => userUpdateState(false)),
+        startCodexUserUpdate: vi.fn(),
+        onCodexUserUpdate: () => () => undefined,
+      };
+      render(<Host desktopApi={api} snapshot={userSnapshot()} onOpenCodexSettings={vi.fn()} />);
+      await act(async () => {});
+      expect(screen.getByRole("button", { name: "Install latest Codex" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Update Codex" })).not.toBeInTheDocument();
     });
 
     it("shows an install another window started", async () => {

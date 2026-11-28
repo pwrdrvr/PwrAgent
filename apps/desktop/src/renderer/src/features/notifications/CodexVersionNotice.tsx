@@ -12,6 +12,11 @@ import { ManagedRuntimeProgressStrip, useManagedRuntimeProgress } from "../setti
 import { SettingsSwitch } from "../settings/SettingsSwitch";
 import { useOpenAiCodexInstall } from "../settings/useOpenAiCodexInstall";
 import type { ManagedRuntimeProgress } from "../../../../shared/managed-runtime-progress";
+import {
+  CODEX_USER_UPDATE_ACTIVE_PHASES,
+  codexInstallerLabel,
+  type CodexUserUpdateState,
+} from "../../../../shared/codex-user-update";
 
 /**
  * Every durable notice id this producer can emit, as prefixes, for the host to
@@ -27,7 +32,13 @@ export const CODEX_VERSION_NOTICE_ID_PREFIXES = ["codex-version:"] as const;
 export function CodexVersionNotice(props: {
   desktopApi?: Pick<
     DesktopApi,
-    "copyText" | "onManagedRuntimeProgress" | "readManagedRuntimeProgress" | "refreshCodexDiscovery"
+    | "copyText"
+    | "onManagedRuntimeProgress"
+    | "readManagedRuntimeProgress"
+    | "refreshCodexDiscovery"
+    | "readCodexUserUpdate"
+    | "startCodexUserUpdate"
+    | "onCodexUserUpdate"
   >;
   snapshot?: DesktopSettingsSnapshot;
   onNoticeChanged: (notice: AppNoticeToastNotice | undefined) => void;
@@ -64,6 +75,7 @@ export function CodexVersionNotice(props: {
   // Turning the build on installs it; the strip shows from the click.
   const progress = useManagedRuntimeProgress(props.desktopApi, "codex", { installing: pendingNext === true });
   const [operationError, setOperationError] = useState<string>();
+  const userUpdate = useCodexUserUpdate(props.desktopApi, advisoryKey);
   const [failedOperation, setFailedOperation] = useState<{ next: boolean; check: boolean }>();
   const inFlight = useRef(false);
   const managedRequired = props.snapshot?.models?.codex?.managedBuildsRequiredBy !== undefined;
@@ -71,16 +83,25 @@ export function CodexVersionNotice(props: {
   const runtime = props.snapshot?.runtime?.tokenMiser?.managedCodex;
   const customBusy = pendingNext !== undefined || isRunning(progress);
   const displayedAdvisory = advisory ?? operationAdvisory;
-  // The same offer Get started makes: OpenAI's Codex fills in over a
-  // user-installed Codex that is too old, but never over a path the
+  // When PwrAgent can run this Codex's own installer (the sidebar's Update),
+  // that is the way out here too: one Codex, one update, in both places.
+  const runnableUpdate = userUpdate.state?.offer?.canRunUpdate === true
+    && props.desktopApi?.startCodexUserUpdate !== undefined;
+  const userUpdateRun = userUpdate.state?.run;
+  const userUpdateRunning = userUpdate.starting
+    || (userUpdateRun !== undefined && CODEX_USER_UPDATE_ACTIVE_PHASES.has(userUpdateRun.phase));
+  // Otherwise, the same offer Get started makes: OpenAI's Codex fills in over
+  // a user-installed Codex that is too old, but never over a path the
   // operator chose. PwrAgent's own installs keep their own guidance.
   const openAiOffered = props.desktopApi?.refreshCodexDiscovery !== undefined
+    && !runnableUpdate
+    && !userUpdateRunning
     && advisory !== undefined
     && advisory.installer !== "pwragent-openai"
     && codexInstallOffer({ snapshot: props.snapshot, discovering: false })?.reason === "outdated";
   const openAiProgress = openAiRequested || openAiOffered ? openAi.progress : undefined;
   const openAiBusy = openAi.installing || isRunning(openAiProgress);
-  const busy = customBusy || openAiBusy;
+  const busy = customBusy || openAiBusy || userUpdateRunning;
   const { onManagedBuildsChange, onCheckManagedBuildUpdates } = props;
   const changeBuild = useCallback(async (next: boolean, check = false) => {
     if (inFlight.current) return;
@@ -104,6 +125,7 @@ export function CodexVersionNotice(props: {
       setPendingNext(undefined);
     }
   }, [displayedAdvisory, onManagedBuildsChange, onCheckManagedBuildUpdates]);
+  const { start: startUserUpdate } = userUpdate;
   const { install: installOpenAi } = openAi;
   const installOpenAiCodex = useCallback(() => {
     setOperationAdvisory(displayedAdvisory);
@@ -151,9 +173,19 @@ export function CodexVersionNotice(props: {
       openAiInstall: openAiOffered || openAiRequested
         ? { onInstall: !busy && !openAiProgress ? installOpenAiCodex : undefined }
         : undefined,
+      userUpdate: runnableUpdate && userUpdate.state?.offer
+        ? {
+            installerLabel: codexInstallerLabel(userUpdate.state.offer.installer),
+            running: userUpdateRunning,
+            onUpdate: busy ? undefined : startUserUpdate,
+          }
+        : undefined,
       waitingForIdle: runtime?.state === "pending-switch",
-      body: onManagedBuildsChange || openAiProgress || openAi.error ? (
+      body: onManagedBuildsChange || openAiProgress || openAi.error || userUpdate.error ? (
         <div className="codex-version-build">
+          {userUpdate.error ? (
+            <p className="app-notice-toast__suppression-error">{userUpdate.error}</p>
+          ) : null}
           {openAiProgress ? (
             <ManagedRuntimeProgressStrip
               progress={openAiProgress}
@@ -185,7 +217,8 @@ export function CodexVersionNotice(props: {
       onManagedBuildsChange, onCheckManagedBuildUpdates, pendingNext, managedOn,
       busy, customBusy, managedRequired, progress, runtime?.state, operationError, changeBuild,
       retryOperation, openAiOffered, openAiProgress, openAiRequested, openAi.installing, openAi.error,
-      openAiInstalled, openAiInstalledVersion, installOpenAiCodex],
+      openAiInstalled, openAiInstalledVersion, installOpenAiCodex,
+      runnableUpdate, userUpdate.state?.offer, userUpdate.error, userUpdateRunning, startUserUpdate],
   );
 
   useEffect(() => {
@@ -193,6 +226,45 @@ export function CodexVersionNotice(props: {
   }, [notice, onNoticeChanged]);
 
   return null;
+}
+
+/**
+ * #4666's update of a user-installed Codex, as the sidebar's Update pill sees
+ * it: the offer, the run, and the same start action. Read again when the
+ * advisory changes, which is when the Codex PwrAgent launches changed.
+ */
+function useCodexUserUpdate(
+  desktopApi: Pick<DesktopApi, "readCodexUserUpdate" | "startCodexUserUpdate" | "onCodexUserUpdate"> | undefined,
+  advisoryKey: string | undefined,
+) {
+  const [state, setState] = useState<CodexUserUpdateState>();
+  const [starting, setStarting] = useState(false);
+  const [error, setError] = useState<string>();
+  useEffect(() => desktopApi?.onCodexUserUpdate?.((next) => setState(next)), [desktopApi]);
+  useEffect(() => {
+    let current = true;
+    void desktopApi?.readCodexUserUpdate?.()
+      .then((next) => {
+        if (current) setState(next);
+      })
+      .catch(() => undefined);
+    return () => {
+      current = false;
+    };
+  }, [desktopApi, advisoryKey]);
+  const start = useCallback(async () => {
+    if (!desktopApi?.startCodexUserUpdate) return;
+    setStarting(true);
+    setError(undefined);
+    try {
+      setState(await desktopApi.startCodexUserUpdate());
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      setStarting(false);
+    }
+  }, [desktopApi]);
+  return { state, starting, error, start };
 }
 
 /** A download that has started and not yet settled. */
@@ -288,6 +360,11 @@ export function buildCodexVersionNotice(params: {
   openAiInstall?: { onInstall?: () => void };
   /** OpenAI's Codex, installed from this notice, is ready. */
   openAiInstalled?: { version?: string };
+  /**
+   * PwrAgent can run this Codex's own installer, as the sidebar's Update does.
+   * `onUpdate` is absent while it runs: the sidebar shows the run.
+   */
+  userUpdate?: { installerLabel: string; running: boolean; onUpdate?: () => void };
 }): AppNoticeToastNotice | undefined {
   const { advisory } = params;
   if (!advisory || advisory.version === params.dismissedVersion) {
@@ -362,6 +439,30 @@ export function buildCodexVersionNotice(params: {
         "PwrAgent installed this Codex from OpenAI and updates it on its own."
         + " Once the newer release downloads, check again in Codex settings to use it.",
       actions: [{ ...openSettings, tone: "primary" }],
+    };
+  }
+
+  const userUpdate = params.userUpdate;
+  if (userUpdate) {
+    const command = advisory.upgradeCommand;
+    return {
+      ...base,
+      title: "Update Codex for GPT-6.1-Sol",
+      message,
+      detail: `PwrAgent can update it with ${userUpdate.installerLabel} and restart Codex.`
+        + (command ? ` Or run this in a terminal, then restart PwrAgent:\n${command}` : ""),
+      ...(command ? { copyText: command } : {}),
+      ...(userUpdate.running
+        ? { status: { label: `Updating Codex with ${userUpdate.installerLabel}…`, state: "progress" as const } }
+        : {}),
+      actions: [
+        ...(userUpdate.onUpdate
+          ? [{ label: "Update Codex", onClick: userUpdate.onUpdate, tone: "primary" as const }]
+          : []),
+        ...(command
+          ? [{ label: "Copy command", onClick: () => params.onCopyCommand(command), tone: "secondary" as const }]
+          : [openSettings]),
+      ],
     };
   }
 
