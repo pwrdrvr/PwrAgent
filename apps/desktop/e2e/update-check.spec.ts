@@ -256,8 +256,8 @@ for (const theme of ["dark", "light"] as const) {
       const banner = window.locator(".app-update-banner:not(.app-update-banner--progress)");
       const bannerRestart = banner.getByRole("button", { name: "Restart", exact: true });
       await expect(bannerRestart).toBeVisible();
-      const background = theme === "dark" ? "rgb(255, 138, 31)" : "rgb(183, 76, 0)";
-      const hoverBackground = theme === "dark" ? "rgb(255, 163, 61)" : "rgb(179, 74, 0)";
+      const background = theme === "dark" ? "rgb(255, 138, 31)" : "rgb(181, 74, 0)";
+      const hoverBackground = theme === "dark" ? "rgb(255, 163, 61)" : "rgb(177, 73, 0)";
       const foreground = theme === "dark" ? "rgb(18, 8, 0)" : "rgb(255, 255, 255)";
       const assertPrimary = async (button: Locator) => {
         await window.mouse.move(0, 0);
