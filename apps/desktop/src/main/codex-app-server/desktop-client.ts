@@ -31,7 +31,11 @@ export class CodexAppServerClient extends OwnerCodexAppServerClient {
     let spawnEnv = options.env ?? process.env;
     const computerUse = runtimePolicy ? undefined
       : getOwnerHostServices().createComputerUseRuntime?.(() => spawnEnv);
-    super({ ...options, ...(runtimePolicy ? { helperExecutionPolicy: { approvalPolicy: "never" as const, sandbox: "read-only" as const } } : {}) }, {
+    super({
+      ...options,
+      tagTitleHelperThread: options.portableDiscovery,
+      ...(runtimePolicy ? { helperExecutionPolicy: { approvalPolicy: "never" as const, sandbox: "read-only" as const } } : {}),
+    }, {
       createTransport: (callbacks) => {
         const transport = new StdioJsonRpcTransport({
           ...options,

@@ -728,6 +728,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     {
       resolveProviders: () => settingsService?.resolveCodexModelProviders?.() ?? [],
       create: createCodexGenerations,
+      resolveTitleHelperModels: () => {
+        const settings = ports.resolveHelperModelSettingsFn();
+        return [settings.helpers.thread_titles?.model, settings.defaultModel];
+      },
       openAiProviderEnabled,
     },
   );
