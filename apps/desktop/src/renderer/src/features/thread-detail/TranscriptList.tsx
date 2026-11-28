@@ -105,6 +105,7 @@ import type { McpApprovalPersistence, PendingMcpInteractionState } from "./mcp-e
 import {
   ACTIVE_WORK_GROUP_THRESHOLD_MS,
   buildTranscriptRenderItems,
+  type TranscriptRenderItem,
 } from "./transcript-render-items";
 import { approvalDisplayCommand } from "./approval-display-command";
 import { readRendererSequence } from "./live-transcript-activity";
@@ -242,10 +243,7 @@ type ScrollSnapshot = {
   clientHeight: number;
   distanceFromBottom: number;
   firstMessageId?: string;
-  itemCount: number;
   lastMessageId?: string;
-  pendingStatusText?: string;
-  runningTurnUsageText?: string;
   scrollHeight: number;
   scrollTop: number;
   threadId?: string;
@@ -253,10 +251,11 @@ type ScrollSnapshot = {
 
 type SyncScrollStateOptions = {
   keepReadingAnchor?: boolean;
-  preserveGlueOnResize?: boolean;
+  fromScrollEvent?: boolean;
 };
 
-const BOTTOM_THRESHOLD_PX = 24;
+const LEGACY_BOTTOM_THRESHOLD_PX = 24;
+const BOTTOM_ROUNDING_PX = 1;
 const LOAD_OLDER_THRESHOLD_PX = 160;
 // Callers that do not need skill links should not invalidate every memoized
 // transcript message on an unrelated live-turn render.
@@ -758,6 +757,54 @@ export function transcriptItemBox(item: Element): Element {
   return item.firstElementChild ?? item;
 }
 
+type WorkPhaseGroup = Extract<TranscriptRenderItem, { type: "workPhaseGroup" }>;
+type WorkPhaseRow = WorkPhaseGroup & { rowKey: number };
+type WorkPhaseRows = {
+  threadId?: string;
+  items: Array<Extract<TranscriptRenderItem, { type: "entry" }> | WorkPhaseRow>;
+  byId: Map<string, WorkPhaseRow>;
+  byTail: Map<string, WorkPhaseRow | undefined>;
+  nextKey: number;
+};
+
+function workPhaseTail(item: WorkPhaseGroup) {
+  const tail = item.entries.at(-1);
+  return item.collapsible && tail ? JSON.stringify([tail.turn?.id, tail.id]) : undefined;
+}
+
+function reconcileWorkPhaseRows(
+  items: readonly TranscriptRenderItem[],
+  threadId: string | undefined,
+  previous: WorkPhaseRows | undefined,
+): WorkPhaseRows {
+  const prior = previous?.threadId === threadId ? previous : undefined;
+  let nextKey = prior?.nextKey ?? 0;
+  const byId = new Map<string, WorkPhaseRow>();
+  const byTail = new Map<string, WorkPhaseRow | undefined>();
+  const ids = new Set<string>();
+  for (const item of items) {
+    if (item.type === "workPhaseGroup") ids.add(item.id);
+  }
+  const rows = items.map((item) => {
+    if (item.type !== "workPhaseGroup") return item;
+    const tail = workPhaseTail(item);
+    const priorTail = tail === undefined || byTail.has(tail) ? undefined : prior?.byTail.get(tail);
+    // Prepending history or backfilling work can rename a folded group by
+    // changing its first entry. Keep its gallery mounted if the other end
+    // still matches and the old group's exact identity has not survived.
+    const match = prior?.byId.get(item.id)
+      ?? (priorTail && !ids.has(priorTail.id) ? priorTail : undefined);
+    const entries = match?.entries.length === item.entries.length
+      && match.entries.every((entry, index) => entry === item.entries[index])
+      ? match.entries : item.entries;
+    const row = { ...item, entries, rowKey: match?.rowKey ?? nextKey++ };
+    byId.set(item.id, row);
+    if (tail !== undefined) byTail.set(tail, byTail.has(tail) ? undefined : row);
+    return row;
+  });
+  return { threadId, items: rows, byId, byTail, nextKey };
+}
+
 export function TranscriptList(props: TranscriptListProps) {
   const localInstanceId = useThreadLinkLocalInstanceId();
   const pendingLinkSource = useMemo(
@@ -787,7 +834,6 @@ export function TranscriptList(props: TranscriptListProps) {
   const handledLinkedMessageRequestRef = useRef<string | undefined>(undefined);
   const [olderPageRequestSettledKey, setOlderPageRequestSettledKey] = useState(0);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string>();
-  const shouldScrollToBottomRef = useRef(true);
   const isGluedToBottomRef = useRef(true);
   const [hasContentBelow, setHasContentBelow] = useState(false);
   // Top-edge fade visibility (issue #240). The bottom-fade visibility
@@ -1091,8 +1137,8 @@ export function TranscriptList(props: TranscriptListProps) {
     () => (directoryPathsKey ? directoryPathsKey.split("\u0000") : undefined),
     [directoryPathsKey],
   );
-  const previousWorkGroupEntriesRef = useRef<Map<string, AppServerThreadEntry[]>>(new Map());
-  const transcriptRenderItems = useMemo(() => {
+  const previousWorkPhaseRows = useRef<WorkPhaseRows | undefined>(undefined);
+  const projectedRows = useMemo(() => {
     const items = buildTranscriptRenderItems({
       entries: transcriptEntries,
       backend: props.parentThreadBackend,
@@ -1103,35 +1149,22 @@ export function TranscriptList(props: TranscriptListProps) {
       alwaysVisibleEntryIds: alwaysVisibleTransientMessageIds,
       now: renderNow,
     });
-    const prevById = previousWorkGroupEntriesRef.current;
-    const nextById = new Map<string, AppServerThreadEntry[]>();
-    for (let i = 0; i < items.length; i += 1) {
-      const item = items[i]!;
-      if (item.type !== "workPhaseGroup") continue;
-      const prevEntries = prevById.get(item.id);
-      if (
-        prevEntries
-        && prevEntries.length === item.entries.length
-        && prevEntries.every((entry, idx) => entry === item.entries[idx])
-      ) {
-        items[i] = { ...item, entries: prevEntries };
-        nextById.set(item.id, prevEntries);
-      } else {
-        nextById.set(item.id, item.entries);
-      }
-    }
-    previousWorkGroupEntriesRef.current = nextById;
-    return items;
+    return reconcileWorkPhaseRows(items, props.threadId, previousWorkPhaseRows.current);
   }, [
     props.activeTurnId,
     props.activeTurnStartedAt,
     props.parentThreadBackend,
     props.pendingAssistantMessage?.id,
+    props.threadId,
     props.transientMessage?.id,
     alwaysVisibleTransientMessageIds,
     renderNow,
     transcriptEntries,
   ]);
+  useLayoutEffect(() => {
+    previousWorkPhaseRows.current = projectedRows;
+  }, [projectedRows]);
+  const transcriptRenderItems = projectedRows.items;
   const visibleItemCount =
     transcriptEntries.length +
     (props.pendingStatusText || props.runningTurnUsageText ? 1 : 0) +
@@ -1240,10 +1273,10 @@ export function TranscriptList(props: TranscriptListProps) {
     const readingRowIds: string[] = [];
     // A replay can repeat an entry id. React can strand the earlier row's DOM
     // when it reconciles duplicate keys, including across a thread switch.
-    const rowOccurrences = new Map<string, number>();
+    const rowOccurrences = new Map<string | number, number>();
     const rows = transcriptRenderItems.map((item) => {
       const entryKey =
-        item.type === "workPhaseGroup" ? item.id : item.entry.id;
+        item.type === "workPhaseGroup" ? item.rowKey : item.entry.id;
       const occurrence = rowOccurrences.get(entryKey) ?? 0;
       rowOccurrences.set(entryKey, occurrence + 1);
       const rowKey = JSON.stringify([props.threadId, entryKey, occurrence]);
@@ -1430,38 +1463,28 @@ export function TranscriptList(props: TranscriptListProps) {
       clientHeight: container.clientHeight,
       distanceFromBottom,
       firstMessageId,
-      itemCount: visibleItemCount,
       lastMessageId,
-      pendingStatusText: props.pendingStatusText,
-      runningTurnUsageText: props.runningTurnUsageText,
       scrollHeight: container.scrollHeight,
       scrollTop: container.scrollTop,
       threadId: props.threadId
     };
   }, [
-    props.pendingStatusText,
     props.prependAnchorId,
-    props.runningTurnUsageText,
     props.threadId,
     transcriptEntries,
-    visibleItemCount
   ]);
 
   const syncScrollState = useCallback((options?: SyncScrollStateOptions) => {
     let snapshot = captureSnapshot();
     const previousSnapshot = snapshotRef.current;
     const wasGluedToBottom = isGluedToBottomRef.current;
-    const resizedWhileBottomPinned = Boolean(
-      options?.preserveGlueOnResize &&
-        snapshot &&
-        previousSnapshot &&
-        wasGluedToBottom &&
-        snapshot.distanceFromBottom > 0 &&
-        (snapshot.clientHeight !== previousSnapshot.clientHeight ||
-          snapshot.scrollHeight !== previousSnapshot.scrollHeight)
+    const resized = snapshot && previousSnapshot && (
+      snapshot.clientHeight !== previousSnapshot.clientHeight
+      || snapshot.scrollHeight !== previousSnapshot.scrollHeight
     );
 
-    if (resizedWhileBottomPinned) {
+    if (options?.fromScrollEvent && resized && snapshot && wasGluedToBottom
+      && snapshot.distanceFromBottom > 0) {
       const container = scrollContainerRef.current;
       if (container) {
         container.scrollTop = container.scrollHeight;
@@ -1470,12 +1493,18 @@ export function TranscriptList(props: TranscriptListProps) {
     }
 
     snapshotRef.current = snapshot;
-    const isAtBottom = Boolean(snapshot && snapshot.distanceFromBottom <= BOTTOM_THRESHOLD_PX);
-    if (isAtBottom) {
-      isGluedToBottomRef.current = true;
+    const isAtBottom = Boolean(snapshot && snapshot.distanceFromBottom <= BOTTOM_ROUNDING_PX);
+    // Resize, hydration and our own anchor corrections can leave the reader
+    // near the end or clamp them to it. Only actual scroll movement with
+    // unchanged geometry can implicitly change their bottom-follow intent.
+    if (options?.fromScrollEvent && !resized && snapshot && previousSnapshot
+      && snapshot.scrollTop !== previousSnapshot.scrollTop) {
+      isGluedToBottomRef.current = isAtBottom
+        && (wasGluedToBottom || snapshot.scrollTop > previousSnapshot.scrollTop);
+    }
+    if (isGluedToBottomRef.current) {
       readingAnchor.clear();
     } else {
-      isGluedToBottomRef.current = false;
       const container = scrollContainerRef.current;
       if (container && snapshot && !options?.keepReadingAnchor) {
         readingAnchor.capture(
@@ -1619,12 +1648,6 @@ export function TranscriptList(props: TranscriptListProps) {
   ]);
 
   useEffect(() => {
-    if (props.loading && !hasTranscriptContent) {
-      shouldScrollToBottomRef.current = true;
-    }
-  }, [hasTranscriptContent, props.loading]);
-
-  useEffect(() => {
     if (typeof props.reglueRequestKey !== "number" || props.reglueRequestKey <= 0) {
       return;
     }
@@ -1675,25 +1698,12 @@ export function TranscriptList(props: TranscriptListProps) {
         previousSnapshot.lastMessageId === lastMessageId &&
         previousSnapshot.firstMessageId !== firstMessageId
     );
-    if (previousSnapshot?.threadId === props.threadId && isGluedToBottomRef.current) {
-      // Hydration can replace/reorder rows without appending an entry. Bottom
-      // follow is an intent; preserve it through both growth and shrinkage.
-      scrollToBottom();
-      return;
-    }
-    const keptReadingAnchor = previousSnapshot !== undefined
-      && previousSnapshot.threadId === props.threadId
-      && readingAnchor.restore(container, hasPrependedMessages);
-    if (hasPrependedMessages && previousSnapshot && !keptReadingAnchor) {
-      const heightDelta = container.scrollHeight - previousSnapshot.scrollHeight;
-      container.scrollTop = previousSnapshot.scrollTop + heightDelta;
-    } else if (previousSnapshot?.threadId !== props.threadId) {
+    if (!previousSnapshot || previousSnapshot.threadId !== props.threadId) {
       if (restoredViewport) {
         const shouldRestoreBottom =
           restoredViewport.isGluedToBottom ??
-          restoredViewport.distanceFromBottom <= BOTTOM_THRESHOLD_PX;
+          restoredViewport.distanceFromBottom <= LEGACY_BOTTOM_THRESHOLD_PX;
         if (shouldRestoreBottom) {
-          isGluedToBottomRef.current = true;
           scrollToBottom();
         } else {
           isGluedToBottomRef.current = false;
@@ -1703,22 +1713,22 @@ export function TranscriptList(props: TranscriptListProps) {
           );
           syncScrollState();
         }
-        shouldScrollToBottomRef.current = false;
         return;
       }
 
       scrollToBottom();
-      shouldScrollToBottomRef.current = false;
       return;
-    } else if (
-      shouldScrollToBottomRef.current ||
-      !previousSnapshot
-    ) {
+    }
+    if (isGluedToBottomRef.current) {
       scrollToBottom();
-      shouldScrollToBottomRef.current = false;
       return;
     }
 
+    const keptReadingAnchor = readingAnchor.restore(container);
+    if (hasPrependedMessages && !keptReadingAnchor) {
+      const heightDelta = container.scrollHeight - previousSnapshot.scrollHeight;
+      container.scrollTop = previousSnapshot.scrollTop + heightDelta;
+    }
     syncScrollState({ keepReadingAnchor: keptReadingAnchor });
   }, [
     hasTranscriptContent,
@@ -1949,7 +1959,7 @@ export function TranscriptList(props: TranscriptListProps) {
             return;
           }
           if (!isGluedToBottomRef.current) readingAnchor.restore(event.currentTarget);
-          syncScrollState({ preserveGlueOnResize: true });
+          syncScrollState({ fromScrollEvent: true });
           if (event.currentTarget.scrollTop <= LOAD_OLDER_THRESHOLD_PX) {
             requestOlderPage();
           }

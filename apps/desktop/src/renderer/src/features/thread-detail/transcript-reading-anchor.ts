@@ -203,7 +203,7 @@ export function createTranscriptReadingAnchor() {
       }
     },
 
-    restore(scroller: HTMLElement, prepending = false): boolean {
+    restore(scroller: HTMLElement): boolean {
       if (!anchor) return false;
       const { element } = anchor;
       if (!scroller.contains(element)) {
@@ -215,10 +215,6 @@ export function createTranscriptReadingAnchor() {
         anchor.element = replacement;
       }
       const scrollTop = scroller.scrollTop;
-      if (scrollTop <= 0 && !prepending) {
-        anchor = undefined;
-        return false;
-      }
       const rect = anchor.element.getBoundingClientRect();
       if (rect.height <= 0) {
         anchor = undefined;
