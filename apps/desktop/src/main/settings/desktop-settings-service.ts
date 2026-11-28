@@ -1343,10 +1343,6 @@ export class DesktopSettingsService {
           config.experimental?.tokenMiserDefaultEnabled,
           true,
         ),
-        codexToolDiscovery: this.resolveConfigBoolean(
-          config.experimental?.codexToolDiscovery,
-          true,
-        ),
         codexAgentToolsMcp: this.resolveConfigBoolean(
           config.experimental?.codexAgentToolsMcp,
           false,
@@ -2599,15 +2595,11 @@ export class DesktopSettingsService {
     ).value;
   }
 
-  resolveCodexToolDiscovery(): boolean {
-    return this.readExperimentalConfig().codexToolDiscovery ?? true;
-  }
-
   resolveCodexAgentToolsMcp(): boolean {
     return this.readExperimentalConfig().codexAgentToolsMcp === true;
   }
 
-  /** Research is for every local backend. Codex Tool Discovery decides only whether Codex threads are offered its tools. */
+  /** Research is for every local backend and defaults off. */
   resolveResearchEnabled(): boolean {
     return this.readExperimentalConfig().researchEnabled === true;
   }

@@ -1640,7 +1640,6 @@ export type DesktopSettingsSnapshot = {
      */
     tokenMiserDefaultEnabled?: DesktopSettingsValue<boolean>;
     /** Load PwrAgent tool schemas on demand in Codex Code Mode. */
-    codexToolDiscovery?: DesktopSettingsValue<boolean>;
     codexAgentToolsMcp?: DesktopSettingsValue<boolean>;
     /** Opt-in native research UI and tools. Defaults to off. */
     researchEnabled?: DesktopSettingsValue<boolean>;
@@ -2051,7 +2050,6 @@ export type DesktopSettingsConfigPatch = {
     tokenMiserGate?: TokenMiserGateProvider;
     tokenMiserSummarizer?: TokenMiserSummarizerMode;
     tokenMiserDefaultEnabled?: boolean;
-    codexToolDiscovery?: boolean;
     codexAgentToolsMcp?: boolean;
     researchEnabled?: boolean;
     resourceCheckoutsEnabled?: boolean;

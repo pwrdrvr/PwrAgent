@@ -319,6 +319,7 @@ export const VOICE_MANAGER_EAGER_TOOLS: ReadonlySet<string> = new Set([
 export const MESSAGING_EAGER_TOOLS: ReadonlySet<string> = new Set([
   "get_current_messaging_surface",
   "attach_thread_here",
+  // Messaging-bound Codex threads intentionally receive the handoff declaration eagerly.
   "handoff_task",
   "read_thread",
   "get_thread_status",
@@ -330,10 +331,8 @@ export const MESSAGING_EAGER_TOOLS: ReadonlySet<string> = new Set([
 /** Adds native Codex discovery to a parent dynamic-tool catalog. */
 export function withPwrAgentToolDiscovery(
   catalog: DynamicToolSpec[],
-  enabled: boolean,
   eagerTools: ReadonlySet<string> = new Set(),
 ): DynamicToolSpec[] {
-  if (!enabled) return catalog;
   const bootstrap = new AgentToolRouter([buildPwrAgentToolSearchDefinition([])]).buildDynamicToolSpecs()[0];
   return catalog.map((spec) => {
     if (spec.type !== "namespace" || spec.name !== PWRAGENT_TOOL_NAMESPACE || bootstrap.type !== "namespace") return spec;

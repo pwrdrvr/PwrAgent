@@ -26,7 +26,7 @@ function fullCatalog() {
     taskMonitorHandler: stub, threadInspectionHandler: stub, forgeReadHandler: stub,
     forgePrToolHandler: stub, threadOrchestrationHandler: stub, tokenMiserStore: {} as never,
     starMapHandler: stub, threadTodoHandler: stub,
-  }, { taskMonitorRole: "all" })), true);
+  }, { taskMonitorRole: "all" })));
 }
 function names(specs: readonly unknown[]): string[] {
   return specs.flatMap((spec) => {

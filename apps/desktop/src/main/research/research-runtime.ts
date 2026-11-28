@@ -203,7 +203,7 @@ export function createResearchAgentHandler(
   };
   return async (name, args, context) => {
     if (!enabled()) throw new Error("Research runs are disabled. Enable Research runs in Settings → Experimental.");
-    if (!isLive(context) || !context.turnId || !context.callId) throw new Error("Research tools require a live turn on the owning instance. In Codex threads they also require Codex Tool Discovery.");
+    if (!isLive(context) || !context.turnId || !context.callId) throw new Error("Research tools require a live turn on the owning instance.");
     const actor: ResearchActor & { kind: "agent"; turnId: string; callId: string } = { backend: context.backend, threadId: context.threadId, kind: "agent", turnId: context.turnId, callId: context.callId };
     if (name === "research_start") {
       const started = await current.start(args as unknown as StartResearchRequest, actor);

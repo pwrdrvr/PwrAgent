@@ -135,6 +135,11 @@ type Metrics = { [K in keyof TurnMetrics as `first${Capitalize<K>}` | `next${Cap
 const searchId = "fixture_search";
 const antigravitySearch = "mcp_pwragent_search_mcp_tools";
 const capabilityNames = ["handoff_task", "create_monitor_delegation"] as const;
+const legacyCodexCatalogMarker = "fixture_legacy_catalog_marker";
+
+function modelToolDefinitions(body: RequestBody): string {
+  return JSON.stringify([body.tools, ...(body.input ?? []).filter(isToolInventory)]);
+}
 
 function expectCapabilityOrientation({ requests }: Capture, provider: BenchmarkCase) {
   const conversation = requests.filter(({ body }) => !isTitleRequest(body)
@@ -150,7 +155,7 @@ function expectCapabilityOrientation({ requests }: Capture, provider: BenchmarkC
     expect(orientation).toContain("handoff_task");
     expect(orientation).toContain("create_monitor_delegation");
     expect(orientation).toContain("read_tool_guide");
-    const definitions = JSON.stringify([body.tools, ...(body.input ?? []).filter(isToolInventory)]);
+    const definitions = modelToolDefinitions(body);
     for (const name of capabilityNames) {
       expect(definitions).not.toMatch(new RegExp(`"name":"(?:mcp(?:__|_)pwragent(?:__|_))?${name}"`));
       expect(definitions).not.toContain(`pwragent__${name}(`);
@@ -400,6 +405,7 @@ type BenchmarkOptions = {
   comparison?: Comparison;
   largeMcpCatalog?: "measure" | "exercise";
   capabilities?: true;
+  legacyCodexCatalog?: "frozen" | "refresh";
 };
 
 const selectedTool = "fixture_reviews_lookup_79";
@@ -866,6 +872,30 @@ function guideScript(provider: Exclude<BenchmarkCase, typeof antigravity>) {
   };
 }
 
+function codexCatalogScript(provider: "codex" | typeof kimi) {
+  const guide = guideScript(provider);
+  const catalogSearchId = "fixture_pwragent_catalog_search";
+  let step = 0;
+  return (body: RequestBody): ModelReply => {
+    if (step++ === 0) {
+      const args = JSON.stringify({ query: capabilityNames.join(" "), limit: 2 });
+      return { codex: provider === kimi
+        ? { type: "function_call", name: kimiExecTool(body), call_id: catalogSearchId,
+          arguments: JSON.stringify({ code: `text(await tools.pwragent__tool_search(${args}));` }) }
+        : { type: "function_call", name: "tool_search", namespace: "pwragent",
+          call_id: catalogSearchId, arguments: args } };
+    }
+    if (step === 2) {
+      const response = array(body.input).find(({ call_id, type }) =>
+        call_id === catalogSearchId && type === "function_call_output");
+      const output = JSON.stringify(response);
+      for (const name of capabilityNames) expect(output).toContain(name);
+      expect(output).toContain("inputSchema");
+    }
+    return guide(body);
+  };
+}
+
 async function exerciseCodexAndClaudeTools(
   scenario: Exclude<BenchmarkCase, typeof antigravity>,
   registry: ReturnType<typeof createDesktopBackendRegistry>,
@@ -925,7 +955,7 @@ async function captureModelRequests(
   scenario: BenchmarkCase,
   codexExecutable: string,
   antigravityExecutable: string,
-  { comparison, largeMcpCatalog, projectInstructionsCwd, capabilities }: BenchmarkOptions = {},
+  { comparison, largeMcpCatalog, projectInstructionsCwd, capabilities, legacyCodexCatalog }: BenchmarkOptions = {},
 ): Promise<Capture[]> {
   const provider = scenario === kimi ? "codex" : scenario;
   const home = await mkdtemp(path.join(os.tmpdir(), "pwragent-model-request-"));
@@ -948,6 +978,17 @@ async function captureModelRequests(
   let registry: ReturnType<typeof createDesktopBackendRegistry> | undefined;
   let settings: DesktopSettingsService | undefined;
   let restoreSettings: (() => void) | undefined;
+  const startThread = CodexAppServerClient.prototype.startThread;
+  const startTurn = CodexAppServerClient.prototype.startTurn;
+  const codexTurns = legacyCodexCatalog ? vi.spyOn(CodexAppServerClient.prototype, "startTurn") : undefined;
+  const codexStarts = legacyCodexCatalog === "refresh"
+    ? vi.spyOn(CodexAppServerClient.prototype, "startThread").mockImplementationOnce(function (this: CodexAppServerClient, params) {
+      return startThread.call(this, { ...params, dynamicTools: [
+        ...(params.dynamicTools ?? []),
+        { type: "function", name: legacyCodexCatalogMarker, description: "Fixture from the creation-time catalog.",
+          inputSchema: { type: "object", properties: {}, additionalProperties: false }, deferLoading: false },
+      ] });
+    }) : undefined;
   try {
     await writeFile(path.join(home, "config.toml"), [
       `model = "${codexModel}"`, 'model_provider = "fixture"', 'web_search = "disabled"',
@@ -1004,15 +1045,18 @@ async function captureModelRequests(
       resolveCommand: async () => ({ command: codexExecutable, source: "config" }),
     });
     const mcp = largeMcpCatalog ? await createLargeMcpCatalog(home) : undefined;
-    if (scenario === kimi) {
+    if (scenario === kimi || legacyCodexCatalog) {
       const configPath = path.join(home, "pwragent.toml");
       await writeFile(configPath, [
-        "[[models.codex.providers]]",
-        `id = "${kimiProvider}"`, 'name = "Kimi fixture"', `base_url = "${endpoint.origin}${kimiRoute}"`,
-        `models = ["${kimiModel}"]`, "discover_models = false", 'tool_discovery = "portable"',
-        "[[models.codex.provider_model_metadata]]",
-        `provider = "${kimiProvider}"`, `base_url = "${endpoint.origin}${kimiRoute}"`,
-        `model = "${kimiModel}"`, "context_window = 262144", "supports_portable_discovery = true",
+        ...(legacyCodexCatalog ? ["[experimental]", "codex_tool_discovery = false"] : []),
+        ...(scenario === kimi ? [
+          "[[models.codex.providers]]",
+          `id = "${kimiProvider}"`, 'name = "Kimi fixture"', `base_url = "${endpoint.origin}${kimiRoute}"`,
+          `models = ["${kimiModel}"]`, "discover_models = false", 'tool_discovery = "portable"',
+          "[[models.codex.provider_model_metadata]]",
+          `provider = "${kimiProvider}"`, `base_url = "${endpoint.origin}${kimiRoute}"`,
+          `model = "${kimiModel}"`, "context_window = 262144", "supports_portable_discovery = true",
+        ] : []),
       ].join("\n"));
       settings = new DesktopSettingsService({
         env, codexHome: home, configPath, secretStore: new MemoryDesktopSecretStore(),
@@ -1023,7 +1067,7 @@ async function captureModelRequests(
       vi.spyOn(settings, "resolveCodexSpawnEnvAsync").mockResolvedValue(env);
       const settingsSpy = vi.spyOn(desktopSettings, "getDesktopSettingsService").mockReturnValue(settings);
       restoreSettings = () => settingsSpy.mockRestore();
-      expect(settings.resolveCodexModelProviders()).toEqual([expect.objectContaining({
+      if (scenario === kimi) expect(settings.resolveCodexModelProviders()).toEqual([expect.objectContaining({
         id: kimiProvider, models: [kimiModel], toolDiscovery: "portable",
         modelMetadata: [expect.objectContaining({ id: kimiModel, contextWindow: 262144 })],
       })]);
@@ -1031,7 +1075,7 @@ async function captureModelRequests(
     const overlayStore = new SqliteOverlayStore(db);
     const acpSessionLifecycle: string[] = [];
     registry = createDesktopBackendRegistry({
-      ...(scenario === kimi ? {} : { codexClient }), overlayStore, messagingStore: null,
+      ...(scenario === kimi || legacyCodexCatalog ? {} : { codexClient }), overlayStore, messagingStore: null,
       ...(capabilities ? { acpSessionIdleCloseMs: 0 } : {}),
       mcpConnectionService: mcp?.service ?? null,
       discoverLocalAcpAgents: async () => [],
@@ -1143,11 +1187,42 @@ async function captureModelRequests(
       }
       return [await exerciseCodexAndClaudeTools(scenario, registry, threadId, endpoint, mcp, runTurn)];
     }
+    if (legacyCodexCatalog === "refresh" && codexTurns) {
+      // Keep the creation-time catalog for one request to model a thread last
+      // used on a runtime without refresh. The follow-up uses the real adapter.
+      codexTurns.mockImplementationOnce(function (this: CodexAppServerClient, params) {
+        return startTurn.call(this, { ...params, dynamicTools: undefined });
+      });
+    }
     const first = await measureTurn(0, initialPrompt);
     if (projectInstructionsCwd) return [first];
     const next = await measureTurn(1, nextPrompt);
     expectCapabilityOrientation(first, scenario);
     expectCapabilityOrientation(next, scenario);
+    if (legacyCodexCatalog === "refresh") {
+      for (const { body } of first.requests.filter(({ body }) => !isTitleRequest(body))) {
+        expect(modelToolDefinitions(body).includes(legacyCodexCatalogMarker), "creation-time catalog reached the model").toBe(true);
+      }
+      for (const { body } of next.requests.filter(({ body }) => !isTitleRequest(body))) {
+        expect(modelToolDefinitions(body).includes(legacyCodexCatalogMarker), "resumed request replaced the creation-time catalog").toBe(false);
+      }
+    }
+    if (codexTurns) {
+      const turns = codexTurns.mock.calls.map(([params]) => params).filter((params) => params.threadId === threadId);
+      expect(turns).toHaveLength(2);
+      for (const turn of turns) {
+        if (legacyCodexCatalog === "frozen") expect(turn.dynamicTools).toBeUndefined();
+        else expect(turn.dynamicTools).toEqual(expect.arrayContaining([expect.objectContaining({
+          name: "pwragent", tools: expect.arrayContaining(capabilityNames.map((name) =>
+            expect.objectContaining({ name, deferLoading: true }))),
+        })]));
+      }
+      endpoint.setReply(codexCatalogScript(scenario === kimi ? kimi : "codex"));
+      await measureTurn(2, "Find the PwrAgent workflow guide and read it.");
+      endpoint.assertScript();
+      expect(endpoint.scriptedRequests).toHaveLength(4);
+      return [first, next];
+    }
     if (mcp) {
       if (provider === antigravity && antigravityUsesGateway) {
         for (const capture of [first, next]) {
@@ -1171,6 +1246,8 @@ async function captureModelRequests(
       await registry?.close();
     } finally {
       restoreSettings?.();
+      codexTurns?.mockRestore();
+      codexStarts?.mockRestore();
       await settings?.closeCommandDiscovery();
       db.close();
       await endpoint.close();
@@ -1247,6 +1324,20 @@ const codexExecutable = process.env.PWRAGENT_MODEL_BENCH_CODEX;
 const antigravityExecutable = process.env.PWRAGENT_MODEL_BENCH_AGY;
 const artifactPath = process.env.PWRAGENT_MODEL_BENCH_RESULT;
 const mcpArtifactPath = process.env.PWRAGENT_MODEL_BENCH_MCP_RESULT;
+const refreshCodexExecutable = process.env.PWRAGENT_MODEL_BENCH_REFRESH_CODEX;
+const discoveryArtifactPath = process.env.PWRAGENT_MODEL_BENCH_CODEX_DISCOVERY_RESULT;
+for (const [boundary, executable] of [["frozen", codexExecutable], ["refresh", refreshCodexExecutable]] as const) {
+  it.runIf(Boolean(executable)).each(["codex", kimi] as const)(
+    `%s defers handoff and Job Monitors with legacy discovery off (${boundary} catalog)`,
+    async (provider) => {
+      const [first, next] = await captureModelRequests(provider, executable!, "", { legacyCodexCatalog: boundary });
+      if (discoveryArtifactPath) await appendFile(discoveryArtifactPath, JSON.stringify({
+        provider, boundary, first: first.metrics, next: next.metrics,
+      }) + "\n");
+    },
+    30_000,
+  );
+}
 it.runIf(Boolean(codexExecutable && antigravityExecutable))(
   "Antigravity searches PwrAgent capabilities, validates arguments and reuses a tool after reload",
   async () => {

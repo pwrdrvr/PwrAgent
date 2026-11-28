@@ -205,7 +205,8 @@ const router = new AgentToolRouter(managedHandles ? buildTokenMiserToolDefinitio
   record("owner_tool_output", { bytes: toMcpToolResponse(result).content.reduce((n, c) => n + Buffer.byteLength(c.text ?? ""), 0) });
   return result;
 } }]);
-const specs = withPwrAgentToolDiscovery(router.buildDynamicToolSpecs(), discovery);
+const commandTools = router.buildDynamicToolSpecs();
+const specs = discovery ? withPwrAgentToolDiscovery(commandTools) : commandTools;
 let managedStore;
 let searches = 0;
 const server = new AgentToolMcpServer({ resolveCallContext: () => caller,

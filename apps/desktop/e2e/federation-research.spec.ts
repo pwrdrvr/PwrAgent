@@ -6,6 +6,8 @@ import { expect, test, type Page } from "./fixtures/electron-test";
 import type { DesktopApi } from "../src/renderer/src/lib/desktop-api";
 import { generateFederationIdentityKeyPair } from "../src/main/federation/federation-identity";
 import { generateFederationNoiseStaticKeyPair } from "../src/main/federation/federation-noise";
+import { SqliteOverlayStore } from "../src/main/state/overlay-store-sqlite";
+import { StateDb } from "../src/main/state/state-db";
 import { launchElectronApp } from "./fixtures/electron-app";
 import { stateDbPathForHomeRoot } from "./fixtures/readme-state-seeding";
 import {
@@ -132,7 +134,15 @@ test.describe("federation research", () => {
             ].join("\n"),
           );
           enableResearchFixture(homeRoot);
-          seedResearchState(stateDbPathForHomeRoot(homeRoot));
+          const dbPath = stateDbPathForHomeRoot(homeRoot);
+          seedResearchState(dbPath);
+          const db = StateDb.open(dbPath);
+          try {
+            await new SqliteOverlayStore(db).setThreadExecutionMode({
+              backend: "codex", threadId: OWNER_THREAD_ID, executionMode: "default",
+              codexCapabilityToolNames: ["research_start"],
+            });
+          } finally { db.close(); }
         },
       });
       await restoreE2eFederationIdentity({

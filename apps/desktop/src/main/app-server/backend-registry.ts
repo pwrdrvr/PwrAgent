@@ -613,7 +613,7 @@ import {
   withPwrAgentToolDiscovery,
 } from "../agent-tools/pwragent-tool-search";
 import { buildMcpGatewayToolDefinitions } from "../agent-tools/pwragent-mcp-gateway-tools";
-import { researchToolsOffered, researchToolSurface, type ResearchAgentHandler, type ResearchToolSurface } from "../agent-tools/pwragent-research-agent-tools";
+import type { ResearchAgentHandler } from "../agent-tools/pwragent-research-agent-tools";
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
 import { agentToolFailure, agentToolSuccess } from "../agent-tools/agent-tool-definition";
 import type { MessagingWorkingUpdatesHandler } from "../agent-tools/messaging-working-updates-agent-tools";
@@ -1950,7 +1950,6 @@ export class DesktopBackendRegistry {
    */
   private readonly isCodexBootstrapDeferredFn: () => boolean;
   private readonly resolveCodexDefaultModeRequestUserInputFn: () => boolean;
-  private readonly resolveCodexToolDiscoveryFn: () => boolean;
   private readonly resolveCodexAgentToolsMcpFn: () => boolean;
   private readonly resolveDefaultPrAutoDispatchEnabledFn: () => boolean;
   private readonly resolveProviderModelDefaultsFn: () => Record<
@@ -2107,7 +2106,6 @@ export class DesktopBackendRegistry {
     this.correspondenceStore = dependencies.correspondenceStore;
     this.pendingEnvironmentLaunchStore = dependencies.pendingEnvironmentLaunchStore;
     this.resolveCodexDefaultModeRequestUserInputFn = dependencies.resolveCodexDefaultModeRequestUserInputFn;
-    this.resolveCodexToolDiscoveryFn = dependencies.resolveCodexToolDiscoveryFn;
     this.resolveCodexAgentToolsMcpFn = dependencies.resolveCodexAgentToolsMcpFn;
     this.resolveDefaultPrAutoDispatchEnabledFn = dependencies.resolveDefaultPrAutoDispatchEnabledFn;
     this.resolveProviderModelDefaultsFn = dependencies.resolveProviderModelDefaultsFn;
@@ -2556,7 +2554,7 @@ export class DesktopBackendRegistry {
       get checkoutHandler() { return current().checkoutHandler; },
       resourceCheckoutToolMode: (thread: { backend: AppServerBackendKind; threadId?: string }) => this.resourceCheckoutToolMode(thread),
       get advertisedResearchHandler() { return current().advertisedResearchHandler; },
-      get mcpResearchHandler() { return current().mcpResearchHandler; },
+      get mcpResearchHandler() { return current().advertisedResearchHandler; },
       isResearchDecisionsReady: () => current().isResearchDecisionsReady(),
       get threadTurnQueue() { return current().threadTurnQueue; },
       get tokenMiserCodeModeGroupingVersion() { return current().tokenMiserCodeModeGroupingVersion; },
@@ -3244,23 +3242,24 @@ export class DesktopBackendRegistry {
     }
   }
 
-  private researchOffered(surface: ResearchToolSurface): boolean {
-    return researchToolsOffered(surface, { enabled: this.researchEnabled(), codexToolDiscovery: this.resolveCodexToolDiscoveryFn });
-  }
-
-  /** The handler for Codex's own dynamic tools. */
   private get advertisedResearchHandler(): ResearchAgentHandler | undefined {
-    return this.researchOffered("codex") ? this.researchHandler : undefined;
+    return this.researchEnabled() ? this.researchHandler : undefined;
   }
 
-  /** The handler for the PwrAgent MCP server that Claude and ACP threads use. */
-  private get mcpResearchHandler(): ResearchAgentHandler | undefined {
-    return this.researchOffered("mcp") ? this.researchHandler : undefined;
-  }
-
-  /** A live turn of any local backend whose tool surface offers research. */
+  /** A live turn of any local backend while Research is enabled. */
   researchContextIsLive(context: AgentToolCallContext): boolean {
-    return this.researchOffered(researchToolSurface(context.backend)) && this.isLiveDynamicToolCall(context.backend, context);
+    return this.researchEnabled() && this.isLiveDynamicToolCall(context.backend, context);
+  }
+
+  async canStartCodexResearch(threadId: string): Promise<boolean> {
+    const thread = { backend: "codex" as const, threadId };
+    if (!this.advertisedResearchHandler || !isAgentToolAdvertisedLocally("research_start")
+      || this.subAgentMonitorService.isTaskMonitorThread(thread)) return false;
+    const overlay = await this.overlayStore.getThreadOverlayState(thread);
+    if (overlay?.codexAgentToolsMcp || overlay?.codexCapabilityToolNames?.includes("research_start")) return true;
+    // Stock runtimes expose no inventory for a frozen catalog. Older overlays
+    // do not attest whether Research was enabled when the thread was created.
+    return await this.withCodexThreadClient(threadId, (client) => this.supportsTokenMiserDynamicToolsResume(client));
   }
 
   async handoffResearchWorker(
@@ -9776,7 +9775,7 @@ export class DesktopBackendRegistry {
       : Promise.resolve(undefined));
     const resolvedDynamicTools =
       backend === "codex" && !useAgentToolsMcp
-        ? withPwrAgentToolDiscovery(buildCodexParentDynamicToolSpecs(agentToolCatalogs), this.resolveCodexToolDiscoveryFn())
+        ? withPwrAgentToolDiscovery(buildCodexParentDynamicToolSpecs(agentToolCatalogs))
         : undefined;
     // Custom MCP servers can report READY without Codex exposing their tools
     // to the model. Keep the dynamic PDF surface as the compatible fallback.
@@ -18346,14 +18345,13 @@ export class DesktopBackendRegistry {
   private async buildCodexParentDynamicTools(
     tokenMiserEnabled: boolean,
     options: {
-      discoveryEnabled?: boolean;
       eagerTools?: ReadonlySet<string>;
       caller?: import("@pwragent/shared/contracts/app-tools").PwrAgentAppManagementContext;
       jobMonitorCreationEnabled?: boolean;
       tokenMiserOverride?: boolean;
     } = {},
   ): Promise<CodexDynamicToolSpec[]> {
-    const { caller, discoveryEnabled = this.resolveCodexToolDiscoveryFn(), eagerTools } = options;
+    const { caller, eagerTools } = options;
     const jobMonitorCreationEnabled = options.jobMonitorCreationEnabled ?? (caller?.threadId
       ? await this.isJobMonitorCreationEnabled({ backend: "codex", threadId: caller.threadId, turnId: caller.turnId })
       : true);
@@ -18390,7 +18388,7 @@ export class DesktopBackendRegistry {
         checkoutHandler: this.checkoutHandler,
         checkoutMode: this.resourceCheckoutToolMode({ backend: "codex", threadId: caller?.threadId }),
       }, { jobMonitorCreationEnabled }),
-    ), discoveryEnabled, eagerTools);
+    ), eagerTools);
     // Tool search reads this catalog too, so it must not name refused tools.
     const allowlist = localAgentToolAllowlist();
     return allowlist ? filterAdvertisedAgentTools(allowlist, tools) : tools;
@@ -18407,12 +18405,8 @@ export class DesktopBackendRegistry {
     if (!(await this.supportsTokenMiserDynamicToolsResume(params.client))) {
       return undefined;
     }
-    const discoveryEnabled = this.resolveCodexToolDiscoveryFn();
     return this.buildCodexParentDynamicTools(params.tokenMiserEnabled, {
-      discoveryEnabled,
-      eagerTools: discoveryEnabled
-        ? await this.resolveEagerPwrAgentTools(params.threadId)
-        : undefined,
+      eagerTools: await this.resolveEagerPwrAgentTools(params.threadId),
       caller: { backend: "codex", threadId: params.threadId },
       jobMonitorCreationEnabled: await this.isJobMonitorCreationEnabled({ backend: "codex", threadId: params.threadId, turnId: params.turnId }),
     });
@@ -21397,8 +21391,6 @@ export class DesktopBackendRegistry {
         return toDynamicToolResponse({ ok: false, code: "forbidden", message: "Job Monitors may use only their lifecycle, read-only forge and MCP gateway tools." });
       }
     }
-    // Keep dispatch available after disabling the experiment: older runtimes
-    // can retain the previously advertised schema until a new thread starts.
     const toolSearchRouter = new AgentToolRouter([buildPwrAgentToolSearchDefinition([])]);
     if (hostToolCall && toolSearchRouter.acceptsDynamicToolCall(hostToolCall)) {
       if (backend !== "codex" || !this.isLiveDynamicToolCall(backend, hostToolCall)) {
@@ -21411,7 +21403,6 @@ export class DesktopBackendRegistry {
       const tokenMiserEnabled = await this.isTokenMiserDynamicToolCallEnabled(backend, hostToolCall);
       const router = new AgentToolRouter([buildPwrAgentToolSearchDefinition(
         await this.buildCodexParentDynamicTools(tokenMiserEnabled, {
-          discoveryEnabled: false,
           caller: { backend, threadId: hostToolCall.threadId, turnId: hostToolCall.turnId },
         }),
         tokenMiserEnabled ? this.tokenMiserStore : undefined,
@@ -24754,7 +24745,7 @@ let registry: DesktopBackendRegistry | null = null;
 
 function codexCapabilityToolNames(catalog: readonly CodexDynamicToolSpec[]): string[] {
   return catalog.flatMap((entry) => entry.type === "namespace" && entry.name === PWRAGENT_TOOL_NAMESPACE
-    ? entry.tools.filter(({ name }) => (ORIENTED_PWRAGENT_TOOLS.has(name) || name === PWRAGENT_TOOL_SEARCH)
+    ? entry.tools.filter(({ name }) => (ORIENTED_PWRAGENT_TOOLS.has(name) || name === PWRAGENT_TOOL_SEARCH || name === "research_start")
         && isAgentToolAdvertisedLocally(name))
       .map(({ name }) => name)
     : []);

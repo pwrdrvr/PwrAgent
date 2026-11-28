@@ -53,10 +53,9 @@ describe("PwrAgent tool discovery", () => {
     expect(instructions).toContain("local_file for watcher markers");
     expect(instructions).not.toContain("Other waits: create_monitor_delegation");
   });
-  it("leaves the default catalog untouched and keeps only search eager when enabled", () => {
+  it("leaves the input catalog untouched and keeps search eager", () => {
     const before = JSON.stringify(catalog);
-    expect(withPwrAgentToolDiscovery(catalog, false)).toBe(catalog);
-    const discovered = withPwrAgentToolDiscovery(catalog, true);
+    const discovered = withPwrAgentToolDiscovery(catalog);
     const tools = discovered.flatMap((spec) => spec.type === "namespace" ? spec.tools : []);
     expect(tools.filter((tool) => !tool.deferLoading).map((tool) => tool.name)).toEqual(["tool_search"]);
     expect(tools.slice(1)).toEqual(catalog.flatMap((spec) => spec.type === "namespace" ? spec.tools.map((tool) => ({ ...tool, deferLoading: true })) : []));
@@ -73,7 +72,7 @@ describe("PwrAgent tool discovery", () => {
     for (const eager of [VOICE_MANAGER_EAGER_TOOLS, MESSAGING_EAGER_TOOLS]) {
       // A renamed or removed tool would otherwise silently fall back to search.
       expect(names).toEqual(expect.arrayContaining([...eager]));
-      const tools = withPwrAgentToolDiscovery(catalog, true, eager)
+      const tools = withPwrAgentToolDiscovery(catalog, eager)
         .flatMap((spec) => spec.type === "namespace" ? spec.tools : []);
       expect(tools.filter((tool) => !tool.deferLoading).map((tool) => tool.name).sort())
         .toEqual(["tool_search", ...eager].sort());

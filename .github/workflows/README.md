@@ -147,6 +147,14 @@ The benchmark uses the workspace's pinned Claude SDK binary. Set
 `PWRAGENT_MODEL_BENCH_RESULT` or `PWRAGENT_MODEL_BENCH_MCP_RESULT` to output files
 to export the respective numeric results.
 
+To check Codex with a retired `codex_tool_discovery = false` value, run the
+benchmark with `-t 'legacy discovery off'`. The CI Codex pin verifies the frozen
+catalog boundary. Set `PWRAGENT_MODEL_BENCH_REFRESH_CODEX` to a PwrAgent Codex
+build that advertises `dynamicToolsResumeField` to verify replacement on
+resume. Both run native and portable Code Mode. Set
+`PWRAGENT_MODEL_BENCH_CODEX_DISCOVERY_RESULT` to a new local file to export
+the startup and follow-up byte counts as JSON lines.
+
 Set `PWRAGENT_MODEL_BENCH_COMPARISON` to a new local file to also capture a
 fresh turn and follow-up through PwrAgent and a fresh turn directly from each
 CLI. Both paths use the same binary, model, first prompt, and synthetic starting

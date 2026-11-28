@@ -40,7 +40,6 @@ export function ExperimentalSettings(props: {
   onTokenMiserDiagnosticsEnabledChange: (enabled: boolean) => Promise<void>;
   onTokenMiserPollingReviewsEnabledChange: (enabled: boolean) => Promise<void>;
   onTokenMiserDefaultEnabledChange: (enabled: boolean) => Promise<void>;
-  onCodexToolDiscoveryChange: (enabled: boolean) => Promise<void>;
   onCodexAgentToolsMcpChange: (enabled: boolean) => Promise<void>;
   onResearchEnabledChange: (enabled: boolean) => Promise<void>;
   onResourceCheckoutsEnabledChange: (enabled: boolean) => Promise<void>;
@@ -51,8 +50,6 @@ export function ExperimentalSettings(props: {
     enabled: boolean,
   ) => Promise<void>;
 }) {
-  const codexToolDiscovery = props.snapshot.experimental.codexToolDiscovery
-    ?? { value: true, source: "default" as const };
   const codexAgentToolsMcp = props.snapshot.experimental.codexAgentToolsMcp
     ?? { value: false, source: "default" as const };
   const researchEnabled = props.snapshot.experimental.researchEnabled
@@ -81,26 +78,6 @@ export function ExperimentalSettings(props: {
         title="Experimental features"
         help="Features that may change shape or be removed without notice."
       />
-
-      <SettingsSection
-        eyebrow="Experimental"
-        title="Codex Tool Discovery"
-        description="Reduce startup context by letting Codex search for PwrAgent tools and load their instructions when needed. Enabled by default."
-        chip={codexToolDiscovery.value ? "On" : "Off"}
-        chipKind={codexToolDiscovery.value ? "ok" : "default"}
-      >
-        <div className="settings-fields">
-          <ToggleField
-            checked={codexToolDiscovery.value}
-            disabled={props.saving}
-            label="Load PwrAgent tools on demand"
-            sub="Use tool search in Codex Code Mode."
-            help="Applies to new threads and the next turn when the Codex runtime supports refreshing tools. Start a new thread on older runtimes. Other providers are unchanged."
-            source={sourceBadge(codexToolDiscovery)}
-            onChange={props.onCodexToolDiscoveryChange}
-          />
-        </div>
-      </SettingsSection>
 
       <SettingsSection
         eyebrow="Experimental"
@@ -133,9 +110,7 @@ export function ExperimentalSettings(props: {
             checked={researchEnabled.value}
             disabled={props.saving}
             label="Enable research runs"
-            sub={codexToolDiscovery.value
-              ? "Works in Codex, Claude and ACP threads."
-              : "Works in Claude and ACP threads. Codex threads also need Codex Tool Discovery."}
+            sub="Works in Codex, Claude and ACP threads."
             help="Turning this off hides the Research panel, removes its tools and stops active research runs. Saved findings remain available when re-enabled. New threads and runtimes with tool refresh pick up changes on their next turn."
             source={sourceBadge(researchEnabled)}
             onChange={props.onResearchEnabledChange}
