@@ -68,8 +68,8 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
   // automation turn, and PR watch indexes, plus pricing summary deltas and scheduled
   // action projections, app update notices, targeted managed membership,
   // subthread lookup indexes, pin mount tokens, lifetime automation cost,
-  // transcript accounting indexes, pending ACP compaction storage, Factory workflow tables,
-  // and the active merge-hold lookup.
+  // transcript accounting indexes, pending ACP compaction storage, Factory
+  // workflow tables, the active merge-hold lookup, and active notice protection.
   // Restore the v80 SQL for the indexes replaced by v83 and v84.
   const compared = rows.filter(row =>
     row.tbl_name !== "owner_jobs"
@@ -126,6 +126,7 @@ function schemaAtV80(db: StateDb): { sha256: string; objects: number; userVersio
     && row.name !== "thread_pricing_summary_delta_update"
     && row.name !== "thread_pricing_summary_delta_delete"
     && !row.name.startsWith("scheduled_action_projection_")
+    && row.name !== "scheduled_action_protect_active_notices"
     && !row.name.startsWith("thread_managed_legacy_")
     && row.name !== "thread_sub_agents_padded_child"
     && row.name !== "idx_scheduled_thread_actions_projection_order"
