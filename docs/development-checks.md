@@ -152,6 +152,44 @@ terminal search.
 - Dependency-boundary checks run uncached so resolution configuration changes
   always rebuild the graph.
 
+### Property budget before commit
+
+Run `pnpm lint:property-budget` for the same full scan used by CI. The
+optional pre-commit check uses the same rules and reads the tests and
+baseline from Git's index, so it checks what the commit will contain even
+with partially staged files. It skips unrelated changes and scans all
+staged-tree tests when the checker or baseline changes.
+
+With Git 2.54 or later, run these commands from the repository root in a
+shell such as Bash or Git Bash to register a configured hook:
+
+```sh
+git config --local hook.pwragent-property-budget.command 'if test -f scripts/lint-staged-property-budget.mjs; then node scripts/lint-staged-property-budget.mjs; fi'
+git config --local hook.pwragent-property-budget.event pre-commit
+git hook list --show-scope pre-commit
+```
+
+The local configuration applies to all linked worktrees of this clone and
+coexists with existing hooks, including Git LFS. Git runs the check from
+the committing worktree. Branches without the script skip it. Make sure
+`node` is on the committing client's `PATH`, and run a separate
+`pnpm install` in each worktree before committing property tests.
+
+With older Git, add the following to your existing repository-local
+`pre-commit` hook before it exits. With the default hook directory and no
+existing hook, create an executable shell script with a `#!/bin/sh` header
+at the path printed by `git rev-parse --git-path hooks/pre-commit`.
+
+```sh
+if test -f scripts/lint-staged-property-budget.mjs; then
+  node scripts/lint-staged-property-budget.mjs || exit $?
+fi
+```
+
+Run `node scripts/lint-staged-property-budget.mjs` from the repository root
+to check the index on demand. To remove the configured hook, run
+`git config --local --remove-section hook.pwragent-property-budget`.
+
 ### Typecheck projects
 
 `pnpm typecheck` builds the workspace package references and checks desktop

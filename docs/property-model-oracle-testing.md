@@ -205,6 +205,10 @@ only what is cheap:
 - Raise `numRuns` locally to search, but don't commit it. Never fit a test
   by raising its timeout or retrying it.
 
+Run `pnpm lint:property-budget` before pushing changes to property tests.
+For automatic feedback on staged tests, enable the
+[optional pre-commit check](development-checks.md#property-budget-before-commit).
+
 ## The updater is shared with PwrGit
 
 PwrAgent's update feature was ported from PwrGit (see
