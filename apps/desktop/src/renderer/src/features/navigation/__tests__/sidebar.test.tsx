@@ -6139,6 +6139,28 @@ describe("Sidebar", () => {
     expect(onArchiveDirectories).toHaveBeenCalledWith(projects.map((project) => project.key));
   });
 
+  it("sets Archive apart from Mark Read in a menu for several projects", () => {
+    // Archive's separator waited for a path or forge section, which a menu
+    // for several projects has neither of: it ran into Mark Read.
+    const projects = [0, 1].map((index) => ({ ...directories[0]!,
+      key: `directory:/project-${index}`, label: `Project ${index}`, path: `/project-${index}`, threadKeys: [],
+    }));
+    render(<Sidebar backends={backends} browseMode="directories" directories={projects}
+      inboxThreads={[]} threads={[]} loading={false} onArchiveDirectories={async () => undefined}
+      onMarkDirectoriesSeen={async () => undefined}
+      onBrowseModeChange={() => undefined} onCreateThread={async () => undefined}
+      onOpenLaunchpad={async () => undefined}
+      onSelectThread={() => undefined} />);
+    const first = screen.getByRole("button", { name: "Project 0" });
+    const last = screen.getByRole("button", { name: "Project 1" });
+    fireEvent.click(first, { metaKey: true });
+    fireEvent.click(last, { shiftKey: true });
+    fireEvent.contextMenu(last);
+    const shape = [...screen.getByRole("menu").children].map((node) => node.getAttribute("role") === "separator"
+      ? "|" : [...node.querySelectorAll("[role^='menuitem']")].map((item) => item.textContent).join(", "));
+    expect(shape).toEqual(["Mark Read", "|", "Archive Threads and Remove Projects"]);
+  });
+
   it("offers Clean Up Project for one local project and opens maintenance scoped to its path", () => {
     const openThreadMaintenance = vi.fn();
     const projects = [0, 1].map((index) => ({ ...directories[0]!,
@@ -6367,16 +6389,19 @@ describe("Sidebar", () => {
     const sections = [...menu.children].filter((child) =>
       child.classList.contains("thread-context-menu__section"),
     );
-    expect(sections).toHaveLength(4);
+    expect(sections).toHaveLength(5);
     expect(sections[0]).toHaveTextContent("Pinned");
-    expect(sections[1]).toHaveTextContent("Sub-thread in Same Worktree");
-    expect(sections[1]).toHaveTextContent("Fork into New Worktree");
-    expect(sections[2]).toHaveTextContent("Move Up");
-    expect(sections[2]).toHaveTextContent("Archive Thread");
-    expect(sections[3]).toHaveTextContent("Copy Thread Link");
+    // Archive puts a finished thread away, as Settle does, so it leads the
+    // actions below the pin items instead of closing the management ones.
+    expect(sections[1]).toHaveTextContent("Archive Thread");
+    expect(sections[2]).toHaveTextContent("Sub-thread in Same Worktree");
+    expect(sections[2]).toHaveTextContent("Fork into New Worktree");
+    expect(sections[3]).toHaveTextContent("Move Up");
+    expect(sections[3]).not.toHaveTextContent("Archive Thread");
+    expect(sections[4]).toHaveTextContent("Copy Thread Link");
     expect(
       menu.querySelectorAll(".thread-context-menu__separator"),
-    ).toHaveLength(3);
+    ).toHaveLength(4);
   });
 
   it("splits parent archive actions between ungrouping children and archiving the group", async () => {
@@ -8484,10 +8509,10 @@ describe("Sidebar", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open thread actions" }));
 
     const menu = screen.getByRole("menu");
-    expect(within(menu).getByRole("separator")).toBeInTheDocument();
+    expect(within(menu).getAllByRole("separator")).toHaveLength(2);
     expect(within(menu).getAllByRole("menuitem").map(menuItemLabel)).toEqual([
-      "Rename Thread",
       "Archive Thread",
+      "Rename Thread",
       "Copy Thread Link",
       "Copy Thread ID",
       "Copy Worktree Path",
@@ -8608,9 +8633,11 @@ describe("Sidebar", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Open thread actions" }));
     const menu = screen.getByRole("menu");
-    const items = within(menu).getAllByRole("menuitem").map(menuItemLabel);
-    // Beside Archive: a Move ends in one.
-    expect(items.indexOf("Send to Another Machine…")).toBe(items.indexOf("Archive Thread") - 1);
+    // It closes the thread's own management items; Archive sits above with
+    // Settle, where the actions that put a thread away live.
+    const send = within(menu).getByRole("menuitem", { name: "Send to Another Machine…" });
+    expect(send.parentElement!.lastElementChild).toBe(send);
+    expect(send.parentElement).not.toContainElement(within(menu).getByRole("menuitem", { name: "Archive Thread" }));
     await clickElement(screen.getByRole("menuitem", { name: "Send to Another Machine…" }));
 
     expect(onSendThreadToMachine).toHaveBeenCalledWith(sharedThread);
@@ -10946,6 +10973,36 @@ describe("Sidebar directory pinning", () => {
       expect(await screen.findByRole("menu", {
         name: "Start a new thread in ProjectA on another machine",
       })).toBeInTheDocument();
+    });
+
+    it("opens Other machines… under the header's own machine button, not where the card was", async () => {
+      // The card closes as the menu opens. Anchored to the card's row, the
+      // menu floated where the card had been, under nothing.
+      renderSidebar([projectADirectory], {
+        newThreadFederationTargets: peers,
+        onCreateThreadOnFederationTarget: async () => undefined,
+        threads: [peerThread("t-build", "build", 100), peerThread("t-air", "laptop", 300)],
+      });
+      const card = await openCard(getDirectorySummary(/ProjectA/i));
+      const more = within(card).getByText("Other machines…");
+      const machines = ".directory-row__launchpad-cluster [aria-haspopup='menu']";
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+        if (this.matches(machines)) return new DOMRect(300, 40, 24, 24);
+        if (this.matches(".project-card__target--more")) return new DOMRect(700, 500, 200, 28);
+        return new DOMRect(0, 0, 0, 0);
+      });
+      vi.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(function (this: HTMLElement) {
+        return (this.matches(machines) ? [new DOMRect(300, 40, 24, 24)] : []) as unknown as DOMRectList;
+      });
+      try {
+        fireEvent.click(more);
+        const menu = await screen.findByRole("menu", { name: "Start a new thread in ProjectA on another machine" });
+        await waitFor(() => expect(menu.style.visibility).not.toBe("hidden"));
+        expect({ left: menu.style.left, top: menu.style.top }).toEqual({ left: "324px", top: "68px" });
+        expect(document.querySelector(machines)).toHaveAttribute("aria-expanded", "true");
+      } finally {
+        vi.restoreAllMocks();
+      }
     });
 
     it("does not open on a brief pass over the header", () => {
