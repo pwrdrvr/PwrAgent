@@ -3,10 +3,11 @@ import { describe, expect, it } from "vitest";
 import type {
   FactoryBranchProjection, FactoryEvidenceSnapshot, FactoryProjectProjection, FactoryProjectPullRequest, FactoryReceiptStatus,
 } from "@pwragent/shared/factory-projection";
-import { FACTORY_STAGES, factoryRows, factoryTrack, prStatus } from "../factory-board";
+import { FACTORY_STAGES, factoryRows, factoryTrack, prStatus, rollupPassedAtHead } from "../factory-board";
 
 const HEAD = "a".repeat(40);
 const BASE = "b".repeat(40);
+const OLDER = "c".repeat(40);
 const RECEIPT_STATUSES: FactoryReceiptStatus[] = [
   "current", "absent", "stale_head", "stale_base", "stale", "inconclusive", "pending", "failed", "conflict",
 ];
@@ -17,8 +18,10 @@ const pullRequest = (number: number) => fc.record({
   firstParty: fc.boolean(),
   checks: fc.option(fc.constantFrom("passed", "failed", "pending", "absent"), { nil: undefined }),
   review: fc.option(fc.constantFrom("approved", "changes_requested", "review_required"), { nil: undefined }),
-}).map(({ checks, review, ...rest }): FactoryProjectPullRequest => ({
+  head: fc.constantFrom(HEAD, OLDER),
+}).map(({ checks, review, head, ...rest }): FactoryProjectPullRequest => ({
   number, title: `Pull request ${number}`, url: `https://github.com/northwind-labs/Aster/pull/${number}`, ...rest,
+  revision: { headOid: head, baseOid: BASE },
   activity: { ...(checks ? { checks } : {}), ...(review ? { review } : {}) },
 }));
 
@@ -26,6 +29,7 @@ const evidenceFor = (pr: FactoryProjectPullRequest) => fc.record({
   ci: fc.constantFrom("passed", "failed", "pending", "inconclusive", "absent", "conflict"),
   review: fc.constantFrom("absent", "stale_head", "inconclusive", "blocked", "conflict"),
   revisionState: fc.constantFrom("current", "current", "absent", "head_changed", "base_changed", "head_and_base_changed", "outside_scope"),
+  revision: fc.constantFrom({ headOid: HEAD, baseOid: BASE }, { headOid: OLDER, baseOid: BASE }),
 }).map((facts): FactoryEvidenceSnapshot => ({
   // Evidence carries the selected PR without inventory activity, as the collector returns it.
   pullRequest: { ...pr, activity: undefined }, ...facts, reviewCoverage: "complete", candidate: { kind: "none" }, receipts: [], digest: "fixture",
@@ -85,7 +89,10 @@ describe("factoryTrack", () => {
         expect(track.Land === "done").toBe(merged);
         if (track.Checks === "done" && !merged) {
           if (row.evidence) {
-            expect(row.evidence.ci).toBe("passed");
+            // Read evidence passed, or, with no required checks selected, GitHub's rollup passed at the same head.
+            expect(row.evidence.ci === "passed"
+              || (row.evidence.ci === "inconclusive" && row.pr?.activity?.checks === "passed"
+                && row.pr.revision?.headOid === row.evidence.revision?.headOid)).toBe(true);
             expect(row.evidence.revisionState).toBe("current");
           } else {
             expect(row.pr?.activity?.checks).toBe("passed");
@@ -133,4 +140,24 @@ it("blocks Review for a published branch whose local review failed while its PR'
   const [row] = rowsOf([[], [], [local, linked]]);
   expect(row).toMatchObject({ lane: "Needs you", reason: "Local review evidence needs attention" });
   expect(factoryTrack(row!)).toEqual({ Publish: "done", Checks: "done", Review: "blocked", Land: "waiting" });
+});
+
+it("keeps a green PR's Checks done after it is opened with no required checks selected", () => {
+  // The shrunk counterexample: GitHub's rollup passed at the head, but with no
+  // required checks the read evidence is inconclusive, and opening the row
+  // took the passing Checks stage away.
+  const pr: FactoryProjectPullRequest = {
+    number: 5, title: "Green", url: "https://github.com/northwind-labs/Aster/pull/5", lifecycle: "open", draft: false, firstParty: true,
+    revision: { headOid: HEAD, baseOid: BASE }, activity: { checks: "passed" },
+  };
+  const evidence: FactoryEvidenceSnapshot = {
+    pullRequest: { ...pr, activity: undefined }, revision: { headOid: HEAD, baseOid: BASE }, revisionState: "current",
+    ci: "inconclusive", review: "absent", reviewCoverage: "complete", candidate: { kind: "none" }, receipts: [], digest: "fixture",
+  };
+  const [row] = rowsOf([[pr], [[5, evidence]], undefined]);
+  expect(rollupPassedAtHead(row!.pr, evidence)).toBe(true);
+  expect(factoryTrack(row!).Checks).toBe("done");
+  // A rollup for an earlier head says nothing about this one.
+  const [moved] = rowsOf([[{ ...pr, revision: { headOid: OLDER, baseOid: BASE } }], [[5, evidence]], undefined]);
+  expect(factoryTrack(moved!).Checks).toBe("waiting");
 });

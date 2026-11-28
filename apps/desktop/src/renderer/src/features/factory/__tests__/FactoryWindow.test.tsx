@@ -634,3 +634,21 @@ it("scores landing risk from the selected PR's changed files and checks", async 
   // Nothing moved, so the object IDs stay folded.
   expect(within(screen.getByRole("complementary")).getByText("PR head")).not.toBeVisible();
 });
+
+it("waits for the network before reading the project it reopens on", async () => {
+  window.localStorage.setItem("pwragent.factory.recentProjects", JSON.stringify({ [projectKey]: 2 }));
+  const onLine = vi.spyOn(window.navigator, "onLine", "get").mockReturnValue(false);
+  const read = vi.fn(async () => list(1));
+  vi.stubGlobal("pwragent", { listFactoryProjects: async () => [aster], readFactoryProject: read, openFactoryThread: vi.fn() });
+  await act(async () => { render(<FactoryWindow />); });
+  await act(async () => {});
+  expect(screen.getByRole("button", { name: "Project: Aster" })).toBeVisible();
+  expect(read).not.toHaveBeenCalled();
+  expect(screen.queryByRole("alert")).toBeNull();
+
+  onLine.mockReturnValue(true);
+  await act(async () => { window.dispatchEvent(new Event("online")); });
+  await act(async () => {});
+  expect(read).toHaveBeenCalledOnce();
+  expect(prRow(1)).toBeVisible();
+});

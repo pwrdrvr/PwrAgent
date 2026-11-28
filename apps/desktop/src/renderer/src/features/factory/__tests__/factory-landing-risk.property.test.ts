@@ -80,6 +80,8 @@ const PATHS = [
   "packages/shared/src/factory-projection.ts",
   "docs/usage-activity.md",
   "packages/sqlite-storage/src/migrations/0193-factory.ts",
+  "apps/desktop/src/renderer/src/features/factory/__tests__/FactoryWindow.test.tsx",
+  "docs/plans/2026-11-01-state-migration.md",
   "apps/desktop/src/main/auth/oauth-client.ts",
   "pnpm-lock.yaml",
   ".github/workflows/ci.yml",
@@ -101,17 +103,18 @@ const evidence = fc.option(fc.record({
 
 describe("landingRisk", () => {
   it("applies the sensitive-path, migration, visual-proof and unread rules", () => {
-    fc.assert(fc.property(change, evidence, (summary, read) => {
-      const risk = landingRisk(summary, read);
+    fc.assert(fc.property(change, evidence, fc.boolean(), (summary, read, rollupPassed) => {
+      const risk = landingRisk(summary, read, rollupPassed);
       const found = Object.fromEntries(risk.findings.map((finding) => [finding.category, finding.points]));
       if (risk.sensitive.length || summary.truncated) expect(found.impact).toBe(3);
       if (risk.sensitive.some((entry) => entry.kind === "migration")) expect(found.rollback).toBe(3);
       if (!read) expect(found.verification).toBeUndefined();
       if (read && (read.ci !== "passed" && read.ci !== "pending" && read.ci !== "inconclusive")) expect(found.verification).toBe(3);
       if (read && read.revisionState !== "current") expect(found.verification).toBe(3);
-      const ui = summary.files.some((file) => /\.(tsx|css)$/.test(file.path));
+      const ui = summary.files.some((file) => /\.(tsx|css)$/.test(file.path) && !file.path.includes("__tests__"));
       if (read && ui && !summary.visualProof) expect(found.verification).toBe(3);
-      if (found.verification === 1) expect(read?.ci).toBe("passed");
+      if (found.verification === 1) expect(read?.ci === "passed" || (read?.ci === "inconclusive" && rollupPassed)).toBe(true);
+      if (read?.ci === "inconclusive" && !rollupPassed) expect(found.verification).not.toBe(1);
       expect(found.alignment).toBeUndefined();
       expect(found.errorDetection).toBeUndefined();
     }));
@@ -129,5 +132,23 @@ describe("landingRisk", () => {
     expect(sensitiveKind("apps/desktop/src/main/token-miser/capture.ts")).toBeUndefined();
     expect(sensitiveKind("apps/desktop/src/main/codex-app-server/session-store.ts")).toBeUndefined();
     expect(sensitiveKind("apps/desktop/src/renderer/src/features/factory/FactoryWindow.tsx")).toBeUndefined();
+    // Tests and documentation ship nothing, whatever their names say.
+    expect(sensitiveKind("docs/plans/2026-11-01-state-migration.md")).toBeUndefined();
+    expect(sensitiveKind("packages/sqlite-storage/src/migrations/__tests__/0193.test.ts")).toBeUndefined();
+    expect(sensitiveKind("apps/desktop/src/main/auth/oauth-client.test.ts")).toBeUndefined();
+  });
+
+  it("does not ask a test-only change for screenshots, and credits GitHub's rollup without required checks", () => {
+    const testOnly: FactoryChangeSummary = {
+      files: [{ path: "apps/desktop/src/renderer/src/features/factory/__tests__/FactoryWindow.test.tsx", additions: 30, deletions: 2 }],
+      truncated: false, additions: 30, deletions: 2, changedFiles: 1, visualProof: false,
+    };
+    const verification = (read: FactoryEvidenceSnapshot, rollupPassed = false) =>
+      landingRisk(testOnly, read, rollupPassed).findings.find((finding) => finding.category === "verification");
+    expect(verification(EVIDENCE)).toMatchObject({ points: 1 });
+    const inconclusive = { ...EVIDENCE, ci: "inconclusive" as const };
+    expect(verification(inconclusive)).toMatchObject({ points: 2 });
+    expect(verification(inconclusive, true)).toMatchObject({ points: 1 });
+    expect(verification({ ...EVIDENCE, revisionState: "absent" })).toMatchObject({ points: 3, reason: "GitHub did not confirm this head and base." });
   });
 });

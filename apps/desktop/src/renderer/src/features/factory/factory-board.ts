@@ -182,7 +182,7 @@ export function factoryTrack(row: FactoryRow): FactoryTrack {
   }
   return {
     Publish: unpublished ? "blocked" : "done",
-    Checks: evidence ? evidenceChecks(evidence) : activityChecks(pr.activity),
+    Checks: evidence ? evidenceChecks(evidence, rollupPassedAtHead(pr, evidence)) : activityChecks(pr.activity),
     Review: localReview ? "blocked"
       : evidence ? evidenceReview(evidence) : pr.activity?.review === "changes_requested" ? "blocked" : "waiting",
     Land: "waiting",
@@ -193,10 +193,20 @@ function attention(receipt: FactoryReceiptProjection): boolean {
   return ["failed", "conflict", "stale_head", "stale_base"].includes(receipt.status);
 }
 
-function evidenceChecks(evidence: FactoryEvidenceSnapshot): FactoryStageState {
+function evidenceChecks(evidence: FactoryEvidenceSnapshot, rollupPassed: boolean): FactoryStageState {
   if (evidence.ci === "failed" || evidence.ci === "conflict" || evidence.revisionState !== "current") return "blocked";
   if (evidence.ci === "pending") return "active";
-  return evidence.ci === "passed" ? "done" : "waiting";
+  return evidence.ci === "passed" || (evidence.ci === "inconclusive" && rollupPassed) ? "done" : "waiting";
+}
+
+/**
+ * GitHub's check rollup passed for the very head the evidence read. With no
+ * required checks selected, read evidence stays inconclusive even then, and
+ * opening a green PR must not take its passing checks away.
+ */
+export function rollupPassedAtHead(pr: FactoryProjectPullRequest | undefined, evidence: FactoryEvidenceSnapshot): boolean {
+  const head = evidence.revision?.headOid;
+  return pr?.activity?.checks === "passed" && !!head && pr.revision?.headOid === head;
 }
 
 function evidenceReview(evidence: FactoryEvidenceSnapshot): FactoryStageState {

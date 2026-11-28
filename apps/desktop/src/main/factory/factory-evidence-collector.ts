@@ -200,9 +200,12 @@ function inventoryRow(node: RecordValue, repository: FactoryProjectProjection["r
   return { ...row, activity };
 }
 
-const VISUAL_PROOF = /!\[[^\]]*\]\(\S+\)|<(?:img|video)\s|https:\/\/github\.com\/user-attachments\/assets\/|https:\/\/\S+\.(?:png|jpe?g|gif|webp|mp4|mov|webm)\b/i;
+const VISUAL_PROOF = /!\[[^\]]*\]\(\S+\)|<(?:img|video)\s|https:\/\/github\.com\/user-attachments\/assets\/|https:\/\/(?!github\.com\/[^/\s]+\/[^/\s]+\/(?:blob|tree)\/)\S+\.(?:png|jpe?g|gif|webp|mp4|mov|webm)\b/i;
 
-/** The PR body shows an image or a recording: a Markdown image, an img or video tag, or a linked image or video. */
+/**
+ * The PR body shows an image or a recording: a Markdown image, an img or video
+ * tag, or a linked image or video. A link to a file in a repository is not one.
+ */
 export function hasVisualProof(body: unknown): boolean {
   return typeof body === "string" && VISUAL_PROOF.test(body.slice(0, 65_536));
 }

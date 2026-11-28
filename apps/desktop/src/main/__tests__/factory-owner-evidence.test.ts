@@ -187,6 +187,13 @@ it("reads a parked or checked-out issue candidate without a forge call and keeps
       expect(await appServerService.listFactoryProjects()).toEqual([
         { key, label: "Synthetic", path: projectPath, origin: { owner: "pwrdrvr", repository: "Synthetic" } },
       ]);
+      // Factory re-lists on every window focus; that must not run Git per project each time.
+      const relist = vi.spyOn(gitExecutable, "runGitCommand");
+      expect(await appServerService.listFactoryProjects()).toEqual([
+        { key, label: "Synthetic", path: projectPath, origin: { owner: "pwrdrvr", repository: "Synthetic" } },
+      ]);
+      expect(relist).not.toHaveBeenCalled();
+      relist.mockRestore();
       const git = vi.spyOn(gitExecutable, "runGitCommand");
       const unpublished = await read(params);
       const gitCalls = git.mock.calls.map(([, args]) => args);
@@ -490,6 +497,7 @@ it("counts an image or a recording in the PR body as visual proof, not a mention
   expect(hasVisualProof('<img width="600" alt="After" src="https://example.com/a.png">')).toBe(true);
   expect(hasVisualProof("Recording: https://example.com/clip.mp4")).toBe(true);
   expect(hasVisualProof("Updates build/icon.png and docs/screenshots.md.")).toBe(false);
+  expect(hasVisualProof("Replaces https://github.com/pwrdrvr/PwrAgent/blob/main/build/icon.png")).toBe(false);
   expect(hasVisualProof("No UI change.")).toBe(false);
   expect(hasVisualProof(undefined)).toBe(false);
 });

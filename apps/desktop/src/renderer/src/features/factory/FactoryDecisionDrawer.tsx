@@ -4,7 +4,9 @@ import type { FactoryChangeSummary, FactoryEvidenceSnapshot, FactoryReceiptProje
 import type { FactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import { FactoryObservationTime } from "./FactoryObservationTime";
 import { FactoryTrackView } from "./FactoryTrackView";
-import { factoryTrack, RECEIPT_STATUS, revisionNotice, trackingLabel, type FactoryRevision, type FactoryRow } from "./factory-board";
+import {
+  factoryTrack, RECEIPT_STATUS, revisionNotice, rollupPassedAtHead, trackingLabel, type FactoryRevision, type FactoryRow,
+} from "./factory-board";
 import { landingRisk, RISK_LABELS, type RiskBand } from "./factory-landing-risk";
 
 export function FactoryDecisionDrawer(props: {
@@ -72,7 +74,10 @@ export function FactoryDecisionDrawer(props: {
           {evidence?.mergeCommitOid ? <dl className="factory-revisions"><Revision label="Merge commit" value={evidence.mergeCommitOid} /></dl> : null}
         </details>
       ) : null}
-      {row.pr && props.change ? <LandingRisk change={props.change} evidence={evidence} /> : null}
+      {row.pr && props.change ? (
+        <LandingRisk change={props.change} evidence={evidence}
+          rollupPassed={!!evidence && rollupPassedAtHead(row.pr, evidence)} />
+      ) : null}
 
       <section className="factory-drawer-section" aria-label="Available actions">
         <h3>Available actions</h3>
@@ -129,8 +134,8 @@ export function FactoryDecisionDrawer(props: {
 
 const BAND_LABEL: Record<RiskBand, string> = { low: "Low", medium: "Medium", high: "High" };
 
-function LandingRisk(props: { change: FactoryChangeSummary; evidence?: FactoryEvidenceSnapshot }) {
-  const risk = landingRisk(props.change, props.evidence);
+function LandingRisk(props: { change: FactoryChangeSummary; evidence?: FactoryEvidenceSnapshot; rollupPassed: boolean }) {
+  const risk = landingRisk(props.change, props.evidence, props.rollupPassed);
   const [lower, upper] = risk.range.bands;
   const band = lower === upper ? BAND_LABEL[lower] : `${BAND_LABEL[lower]} to ${BAND_LABEL[upper].toLowerCase()}`;
   const low = risk.range.low.toFixed(2);

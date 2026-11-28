@@ -175,10 +175,11 @@ function FactoryBoard(props: {
   const attempted = useRef<Selection | undefined>(undefined);
   const opened = useRef(false);
   useEffect(() => {
-    if (opened.current || !scope) return;
+    // Offline, wait: the read starts when the network returns, as a choice would.
+    if (opened.current || !scope || !online) return;
     opened.current = true;
     void readScope(scope);
-  }, [readScope, scope]);
+  }, [online, readScope, scope]);
   const handled = useRef(props.added);
   useEffect(() => {
     const next = props.projects.find((project) => project.key === props.added);

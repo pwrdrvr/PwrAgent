@@ -48,11 +48,19 @@ const SENSITIVE: [SensitiveKind, RegExp][] = [
   ["infrastructure", /(^|\/)(\.github\/|infra\/|deploy\/|helm\/|k8s\/|terraform\/)|(^|\/)Dockerfile[^/]*$|(^|\/)docker-compose[^/]*$|\.tf$/i],
 ];
 
+/** Tests, fixtures and documentation change no shipped behavior, whatever their names say. */
+const NOT_SHIPPED = /(^|\/)(__tests__|__mocks__|__fixtures__|tests?|e2e|fixtures|docs?)\/|\.(test|spec|stories)\.[a-z]+$|\.mdx?$/i;
+
 export function sensitiveKind(path: string): SensitiveKind | undefined {
+  if (NOT_SHIPPED.test(path)) return undefined;
   return SENSITIVE.find(([, pattern]) => pattern.test(path))?.[0];
 }
 
 const VISIBLE_UI = /\.(tsx|jsx|css|scss|less|html|vue|svelte)$/i;
+
+function changesUi(path: string): boolean {
+  return VISIBLE_UI.test(path) && !NOT_SHIPPED.test(path);
+}
 
 export type RiskFinding = { category: RiskCategory; points?: RiskPoints; verdict: string; reason: string };
 export type LandingRisk = {
@@ -77,7 +85,7 @@ export function riskVerdict(category: RiskCategory, points?: RiskPoints): string
  * The categories Factory can read without a reviewer. Alignment and error
  * detection need someone to read the diff, so they stay unassessed.
  */
-export function landingRisk(change: FactoryChangeSummary, evidence?: FactoryEvidenceSnapshot): LandingRisk {
+export function landingRisk(change: FactoryChangeSummary, evidence?: FactoryEvidenceSnapshot, rollupPassed = false): LandingRisk {
   const sensitive = change.files.flatMap((file) => {
     const kind = sensitiveKind(file.path);
     return kind ? [{ path: file.path, kind }] : [];
@@ -113,13 +121,14 @@ export function landingRisk(change: FactoryChangeSummary, evidence?: FactoryEvid
     rollbackReason = "Not every changed file was read.";
   }
 
-  const ui = change.files.some((file) => VISIBLE_UI.test(file.path));
+  const ui = change.files.some((file) => changesUi(file.path));
   let verification: RiskPoints | undefined;
   let verificationReason = "Read evidence to assess checks at the current head.";
   if (evidence) {
     if (evidence.revisionState !== "current") {
       verification = 3;
-      verificationReason = "Checks refer to an earlier revision.";
+      verificationReason = evidence.revisionState === "absent" ? "GitHub did not confirm this head and base."
+        : "Checks refer to an earlier revision.";
     } else if (evidence.ci === "failed" || evidence.ci === "conflict" || evidence.ci === "absent") {
       verification = 3;
       verificationReason = evidence.ci === "failed" ? "A check failed at this head."
@@ -127,6 +136,10 @@ export function landingRisk(change: FactoryChangeSummary, evidence?: FactoryEvid
     } else if (ui && !change.visualProof) {
       verification = 3;
       verificationReason = "Changes UI without a screenshot or recording in the PR.";
+    } else if (evidence.ci === "inconclusive" && rollupPassed) {
+      verification = 1;
+      verificationReason = ui ? "GitHub's checks passed at this head. The PR shows the UI change."
+        : "GitHub's checks passed at this head. No required checks are selected.";
     } else if (evidence.ci === "pending" || evidence.ci === "inconclusive") {
       verification = 2;
       verificationReason = evidence.ci === "pending" ? "Checks are still running." : "Check results are inconclusive.";
