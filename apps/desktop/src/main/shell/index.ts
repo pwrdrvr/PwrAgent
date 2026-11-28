@@ -60,6 +60,7 @@ import {
 import { showAppLogWindow } from "./app-log-window";
 import { showChangelogWindow } from "./changelog-window";
 import { showUsageActivityWindow } from "./usage-activity-window";
+import { showFactoryWindow } from "./factory-window";
 import { showResourcesWindow } from "./resources-window";
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
 import {
@@ -1071,6 +1072,9 @@ function installApplicationMenu(): void {
       showThirdPartyNoticesWindow,
       showUsageActivityWindow: () => {
         showUsageActivityWindow({ sourceWindow: BrowserWindow.getFocusedWindow() ?? undefined });
+      },
+      showFactoryWindow: () => {
+        showFactoryWindow({ sourceWindow: BrowserWindow.getFocusedWindow() ?? undefined });
       },
       ...(resourceCheckouts ? {
         showResourcesWindow: () => {

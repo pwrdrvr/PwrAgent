@@ -4,7 +4,8 @@ import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/cont
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import {
   FACTORY_PROJECT_PAGE_LIMIT,
-  type FactoryBranchSelection, type FactoryEvidenceSnapshot, type FactoryProjectProjection, type FactoryProjectPullRequest, type FactoryProjectReadRequest,
+  type FactoryBranchSelection, type FactoryChangeSummary, type FactoryEvidenceSnapshot, type FactoryProjectProjection,
+  type FactoryProjectPullRequest, type FactoryProjectReadRequest, type FactoryPullRequestActivity,
   type FactoryReceiptProjection, type FactoryReceiptStatus,
 } from "@pwragent/shared/factory-projection";
 import { parseFactoryWorkItem, type FactoryWorkItem } from "@pwragent/shared/factory-work-item";
@@ -18,13 +19,17 @@ const HOST = "github.com";
 const CHECK_LIMIT = 64;
 const REVIEW_LIMIT = 8;
 const STATUS_MAX_AGE_MS = 60_000;
+const FILE_LIMIT = 100;
 
 const ROW = "number title state isDraft headRepository { id } headRefOid baseRefOid baseRef { target { oid } }";
+// Read with the list so every row has a lane before it is opened.
+const ACTIVITY = `author { login } updatedAt additions deletions changedFiles reviewDecision
+        commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }`;
 const PROJECT_QUERY = `query FactoryProject($owner: String!, $name: String!, $limit: Int!) {
   repository(owner: $owner, name: $name) {
     id nameWithOwner
     pullRequests(first: $limit, states: [OPEN], orderBy: {field: CREATED_AT, direction: DESC}) {
-      nodes { ${ROW} }
+      nodes { ${ROW} ${ACTIVITY} }
       pageInfo { hasNextPage }
     }
   }
@@ -36,6 +41,8 @@ const SELECTION_QUERY = PROJECT_QUERY.replace(
     selected: pullRequest(number: $number) {
       ${ROW}
       headRefName baseRefName mergeCommit { oid }
+      additions deletions changedFiles body
+      files(first: ${FILE_LIMIT}) { pageInfo { hasNextPage } nodes { path additions deletions } }
       commits(last: 1) { nodes { commit {
         checkSuites(first: ${CHECK_LIMIT}) { pageInfo { hasNextPage } nodes { status workflowRun { id } } }
         oid statusCheckRollup {
@@ -155,6 +162,72 @@ function prRow(node: RecordValue, repository: FactoryProjectProjection["reposito
     url: `https://${HOST}/${repository.owner}/${repository.name}/pull/${number}`,
     draft: node.isDraft === true,
     firstParty, revision: firstParty ? revision : undefined,
+  };
+}
+
+function count(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+const ROLLUP: Record<string, FactoryPullRequestActivity["checks"]> = {
+  SUCCESS: "passed", FAILURE: "failed", ERROR: "failed", PENDING: "pending", EXPECTED: "pending",
+};
+const REVIEW_DECISION: Record<string, FactoryPullRequestActivity["review"]> = {
+  APPROVED: "approved", CHANGES_REQUESTED: "changes_requested", REVIEW_REQUIRED: "review_required",
+};
+
+function inventoryRow(node: RecordValue, repository: FactoryProjectProjection["repository"]): FactoryProjectPullRequest {
+  const row = prRow(node, repository);
+  const author = text(record(node.author).login, 100);
+  const updatedAt = typeof node.updatedAt === "string" ? Date.parse(node.updatedAt) : Number.NaN;
+  const additions = count(node.additions);
+  const deletions = count(node.deletions);
+  const files = count(node.changedFiles);
+  const commits = record(node.commits).nodes;
+  const commit = Array.isArray(commits) && commits.length === 1 ? record(record(commits[0]).commit) : undefined;
+  const headOid = oid(node.headRefOid);
+  // A rollup reported for another commit says nothing about this head.
+  const checks = !commit || !headOid || oid(commit.oid) !== headOid ? undefined
+    : commit.statusCheckRollup === null ? "absent" : ROLLUP[String(record(commit.statusCheckRollup).state)];
+  const review = REVIEW_DECISION[String(node.reviewDecision)];
+  const activity: FactoryPullRequestActivity = {
+    ...(author ? { author } : {}),
+    ...(Number.isFinite(updatedAt) ? { updatedAt } : {}),
+    ...(additions !== undefined && deletions !== undefined && files !== undefined ? { size: { additions, deletions, files } } : {}),
+    ...(checks ? { checks } : {}),
+    ...(review ? { review } : {}),
+  };
+  return { ...row, activity };
+}
+
+const VISUAL_PROOF = /!\[[^\]]*\]\(\S+\)|<(?:img|video)\s|https:\/\/github\.com\/user-attachments\/assets\/|https:\/\/(?!github\.com\/[^/\s]+\/[^/\s]+\/(?:blob|tree)\/)\S+\.(?:png|jpe?g|gif|webp|mp4|mov|webm)\b/i;
+
+/**
+ * The PR body shows an image or a recording: a Markdown image, an img or video
+ * tag, or a linked image or video. A link to a file in a repository is not one.
+ */
+export function hasVisualProof(body: unknown): boolean {
+  return typeof body === "string" && VISUAL_PROOF.test(body.slice(0, 65_536));
+}
+
+function changeSummary(node: RecordValue): FactoryChangeSummary | undefined {
+  const page = record(node.files);
+  if (!Array.isArray(page.nodes)) return undefined;
+  const files = page.nodes.slice(0, FILE_LIMIT).flatMap((raw) => {
+    const file = record(raw);
+    const filePath = text(file.path, 4096);
+    const additions = count(file.additions);
+    const deletions = count(file.deletions);
+    return filePath && additions !== undefined && deletions !== undefined ? [{ path: filePath, additions, deletions }] : [];
+  });
+  const changedFiles = count(node.changedFiles) ?? files.length;
+  return {
+    files,
+    truncated: record(page.pageInfo).hasNextPage !== false || files.length < changedFiles,
+    additions: count(node.additions) ?? files.reduce((sum, file) => sum + file.additions, 0),
+    deletions: count(node.deletions) ?? files.reduce((sum, file) => sum + file.deletions, 0),
+    changedFiles,
+    visualProof: hasVisualProof(node.body),
   };
 }
 
@@ -293,7 +366,7 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
   const result: FactoryProjectProjection = {
     projectKey, repository, authority: { source: "local_owner_github", observedAt },
     inventory: "observed",
-    pullRequests: page.nodes.slice(0, limit).map((node) => prRow(record(node), repository)),
+    pullRequests: page.nodes.slice(0, limit).map((node) => inventoryRow(record(node), repository)),
     truncated: morePullRequests !== false || page.nodes.length > limit, candidate,
   };
   if (!selection) return result;
@@ -314,7 +387,9 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
     mergeCommitOid: pullRequest.firstParty && pullRequest.lifecycle === "merged" ? oid(record(node.mergeCommit).oid) : undefined,
     assessment: selection.assessment,
   });
-  if (!candidate) return { ...result, selected: { kind: "observed", evidence } };
+  const change = pullRequest.firstParty ? changeSummary(node) : undefined;
+  const observed = { kind: "observed", evidence, ...(change ? { change } : {}) } as const;
+  if (!candidate) return { ...result, selected: observed };
   const baseBranch = branch?.baseBranch;
   const anchor = candidate.workItem;
   if (!pullRequest.firstParty || node.headRefName !== candidate.branch || !baseBranch || node.baseRefName !== baseBranch
@@ -324,7 +399,7 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
   }
   const confirmed = revision !== undefined && candidate.headOid === revision.headOid && candidate.baseOid === revision.baseOid;
   return {
-    ...result, selected: { kind: "observed", evidence },
+    ...result, selected: observed,
     candidate: confirmed ? { ...candidate, stage: "published", publication: "confirmed" }
       : { ...candidate, publication: "revision_changed" },
   };

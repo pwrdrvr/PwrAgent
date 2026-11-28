@@ -59,6 +59,10 @@ export type ProjectPickerProps = {
    * host that clips or is narrower than the 440px panel (the context rail).
    */
   portal?: boolean;
+  /** The trigger's text with no project selected. */
+  emptyLabel?: string;
+  /** Opens on mount, for a surface whose first step is choosing a project. */
+  defaultOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
 };
 
@@ -80,8 +84,29 @@ function isPickable(directory: NavigationDirectorySummary): boolean {
   return directory.kind !== "unlinked";
 }
 
+/**
+ * The rows the picker lists: the ten most recent pickable directories, or,
+ * with a query, the ten most recent of every pickable directory that matches
+ * it by label or path. A search reaches past the recent ten: finding an
+ * older project is what the search field is for.
+ */
+export function projectPickerRows(
+  directories: readonly NavigationDirectorySummary[],
+  query: string,
+): NavigationDirectorySummary[] {
+  const ordered = directories.filter(isPickable).sort(
+    (left, right) => (right.latestUpdatedAt ?? 0) - (left.latestUpdatedAt ?? 0),
+  );
+  const trimmed = query.trim().toLowerCase();
+  const matches = trimmed
+    ? ordered.filter((directory) => formatLabel(directory).toLowerCase().includes(trimmed)
+      || (directory.path ?? "").toLowerCase().includes(trimmed))
+    : ordered;
+  return matches.slice(0, RECENTS_LIMIT);
+}
+
 export function ProjectPicker(props: ProjectPickerProps): ReactElement {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(props.defaultOpen === true);
   const [query, setQuery] = useState("");
   const containerRef = useRef<HTMLSpanElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
@@ -130,24 +155,9 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
     };
   }, [open]);
 
-  const sorted = useMemo(() => {
-    const pickable = props.directories.filter(isPickable);
-    const ordered = [...pickable].sort(
-      (left, right) => (right.latestUpdatedAt ?? 0) - (left.latestUpdatedAt ?? 0),
-    );
-    const top = ordered.slice(0, RECENTS_LIMIT);
-    const trimmed = query.trim().toLowerCase();
-    if (!trimmed) {
-      return top;
-    }
-    return top.filter((directory) => {
-      const label = formatLabel(directory).toLowerCase();
-      const path = (directory.path ?? "").toLowerCase();
-      return label.includes(trimmed) || path.includes(trimmed);
-    });
-  }, [props.directories, query]);
+  const sorted = useMemo(() => projectPickerRows(props.directories, query), [props.directories, query]);
 
-  const buttonLabel = props.value ? formatLabel(props.value) : "No selected project";
+  const buttonLabel = props.value ? formatLabel(props.value) : props.emptyLabel ?? "No selected project";
   const isEmpty = !props.value;
 
   return (
@@ -244,7 +254,7 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
             aria-label="Tracked directories"
           >
             {sorted.length === 0 ? (
-              <li className="project-picker__empty">
+              <li className="project-picker__empty" role="presentation">
                 {query ? "No matches." : "No tracked directories yet."}
               </li>
             ) : (
@@ -252,7 +262,7 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
                 const active =
                   props.value && props.value.key === directory.key;
                 return (
-                  <li key={directory.key}>
+                  <li key={directory.key} role="presentation">
                     <button
                       type="button"
                       role="option"

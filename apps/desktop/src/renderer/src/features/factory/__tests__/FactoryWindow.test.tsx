@@ -12,6 +12,7 @@ const headOid = "a".repeat(40);
 const baseOid = "b".repeat(40);
 const nextBase = "c".repeat(40);
 const observedAt = 1_790_000_000_000;
+const aster = { key: projectKey, label: "Aster", path: "/example/aster", origin: { owner: repo.owner, repository: repo.name } };
 
 function list(count: number): FactoryProjectProjection {
   return {
@@ -43,17 +44,18 @@ function depot(count: number) {
   });
   const open = vi.fn(async (_reference: string) => {});
   vi.stubGlobal("pwragent", {
-    listFactoryProjects: async () => [{ key: projectKey, label: "Aster", path: "/example/aster" }],
+    listFactoryProjects: async () => [aster],
     openFactoryThread: open, readFactoryProject: read,
   });
   render(<FactoryWindow />);
   return { read, open };
 }
 
+/** Picks Aster on first run, which reads its pull requests; later calls refresh them. */
 async function load() {
-  const field = await screen.findByLabelText("Repository name");
-  fireEvent.change(field, { target: { value: repo.name } });
-  await click(screen.getByRole("button", { name: "Read pull requests" }));
+  const refresh = screen.queryByRole("button", { name: "Refresh pull requests" });
+  if (refresh) return await click(refresh);
+  await click(await screen.findByRole("option", { name: /^Aster\b/ }));
 }
 
 async function click(button: HTMLElement) {
@@ -62,6 +64,7 @@ async function click(button: HTMLElement) {
 
 afterEach(() => {
   cleanup();
+  window.localStorage.clear();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -142,8 +145,6 @@ function selectionResponse(number: number, candidate?: FactoryBranchProjection, 
 }
 
 function openBranchForm() {
-  const picker = screen.getByText("Project and evidence source", { selector: "summary" });
-  if (!picker.closest("details")?.open) fireEvent.click(picker);
   const options = screen.getByText("Read a local branch", { selector: "summary" });
   if (!options.closest("details")?.open) fireEvent.click(options);
 }
@@ -213,7 +214,7 @@ it("uses the owner’s repository identity and purges a same-name repository whe
   read.mockResolvedValueOnce(branchResponse(branch, "replacement-labs"));
   await loadBranch();
 
-  expect(screen.getByText("Aster · replacement-labs/Aster")).toBeVisible();
+  expect(screen.getByText("replacement-labs/Aster")).toBeVisible();
   expect(screen.queryByText(/pwrdrvr\//i)).toBeNull();
   expect(screen.queryByRole("button", { name: /^Improve cache/ })).toBeNull();
   await click(screen.getByRole("button", { name: /^fix\/focus/ }));
@@ -226,8 +227,6 @@ it("discards the comparison and old detail after a same-slug immutable repositor
   const { read } = depot(2);
   await load();
   await confirmPublication(read);
-  const toggle = screen.getByText("Project and evidence source", { selector: "summary" });
-  if (!toggle.closest("details")?.open) await click(toggle);
   read.mockResolvedValueOnce({ ...list(2), repository: { ...repo, id: "repo-B" } });
   await load();
 
@@ -329,8 +328,6 @@ it.each([false, true])("uses updated draft metadata for cached PR evidence with 
   if (linked) await confirmPublication(read);
   else await click(prRow(1));
 
-  const toggle = screen.getByText("Project and evidence source", { selector: "summary" });
-  if (!toggle.closest("details")?.open) await click(toggle);
   const inventory = list(2);
   inventory.pullRequests[0] = { ...inventory.pullRequests[0]!, title: "Improve cache 1", draft: true };
   read.mockResolvedValueOnce(inventory);
@@ -404,8 +401,6 @@ it("retains an applied check policy and the prior PR baseline after a failed sel
   });
 
   read.mockResolvedValueOnce({ ...list(2), repository: { ...repo, id: "repo-B" } });
-  const toggle = screen.getByText("Project and evidence source", { selector: "summary" });
-  if (!toggle.closest("details")?.open) await click(toggle);
   await load();
   await click(prRow(1));
   expect(read.mock.lastCall?.[0].selection).toMatchObject({
@@ -503,20 +498,157 @@ it("compares an explicitly tracked off-page PR in one selected read through the 
   expect(read.mock.lastCall?.[0].selection).toMatchObject({ repositoryId: repo.id, number: 42, expected: undefined });
 });
 
-it("refreshes registered projects from both the empty and populated picker without reading GitHub", async () => {
+it("re-lists registered projects when the window regains focus without reading GitHub", async () => {
   const read = vi.fn();
-  const projects = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([
-    { key: projectKey, label: "Aster", path: "/example/aster" },
-  ]).mockResolvedValueOnce([
-    { key: "directory:/example/cedar", label: "Cedar", path: "/example/cedar" },
-  ]);
+  const cedar = { key: "directory:/example/cedar", label: "Cedar", path: "/example/cedar" };
+  const projects = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([aster]).mockResolvedValueOnce([aster, cedar]);
   vi.stubGlobal("pwragent", { listFactoryProjects: projects, readFactoryProject: read, openFactoryThread: vi.fn() });
   render(<FactoryWindow />);
 
-  await click(await screen.findByRole("button", { name: "Refresh projects" }));
-  expect(screen.getByRole("combobox", { name: "Project" })).toHaveTextContent("Aster");
-  await click(screen.getByRole("button", { name: "Refresh projects" }));
-  expect(screen.getByRole("combobox", { name: "Project" })).toHaveTextContent("Cedar");
+  expect(await screen.findByRole("heading", { name: "Watch every change on its way to main" })).toBeVisible();
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  // First run opens the picker on the list it just read.
+  expect(await screen.findByRole("option", { name: /^Aster\b/ })).toBeVisible();
+  expect(screen.queryByRole("option", { name: /^Cedar\b/ })).toBeNull();
+  expect(projects).toHaveBeenCalledTimes(2);
+
+  await act(async () => { window.dispatchEvent(new Event("focus")); });
+  expect(await screen.findByRole("option", { name: /^Cedar\b/ })).toBeVisible();
   expect(projects).toHaveBeenCalledTimes(3);
   expect(read).not.toHaveBeenCalled();
+});
+
+it("adds a project from the first run and opens the board on it", async () => {
+  const read = vi.fn(async () => list(2));
+  const projects = vi.fn().mockResolvedValueOnce([]).mockResolvedValue([aster]);
+  const register = vi.fn()
+    .mockResolvedValueOnce({ ok: false, reason: "inaccessible", message: "That folder could not be opened." })
+    .mockResolvedValueOnce({ ok: true, directoryKey: projectKey, directoryPath: "/example/aster", directoryLabel: "Aster" });
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: projects, readFactoryProject: read, openFactoryThread: vi.fn(),
+    pickDirectoryFromDisk: async () => ({ canceled: false, path: "/example/aster" }),
+    registerDirectoryFromDisk: register,
+  });
+  render(<FactoryWindow />);
+
+  await click(await screen.findByRole("button", { name: "Add a project…" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("That folder could not be opened.");
+  expect(read).not.toHaveBeenCalled();
+
+  await click(screen.getByRole("button", { name: "Add a project…" }));
+  expect(await screen.findByRole("button", { name: "Project: Aster" })).toBeVisible();
+  await act(async () => {});
+  expect(register).toHaveBeenLastCalledWith({ path: "/example/aster" });
+  expect(read).toHaveBeenCalledWith({ projectKey, repository: repo.name, candidate: undefined });
+  expect(prRow(2)).toBeVisible();
+});
+
+it("opens on the project last read here and reads its origin's pull requests without a form", async () => {
+  window.localStorage.setItem("pwragent.factory.recentProjects", JSON.stringify({ [projectKey]: 2, "directory:/example/cedar": 1 }));
+  const read = vi.fn(async () => list(3));
+  const cedar = { key: "directory:/example/cedar", label: "Cedar", path: "/example/cedar", origin: { owner: "o", repository: "Cedar" } };
+  vi.stubGlobal("pwragent", { listFactoryProjects: async () => [cedar, aster], readFactoryProject: read, openFactoryThread: vi.fn() });
+  await act(async () => { render(<FactoryWindow />); });
+  // The list, then the read it starts.
+  await act(async () => {});
+  await act(async () => {});
+
+  expect(screen.getByRole("button", { name: "Project: Aster" })).toBeVisible();
+  expect(prRow(3)).toBeVisible();
+  expect(read).toHaveBeenCalledOnce();
+  expect(read).toHaveBeenCalledWith({ projectKey, repository: repo.name, candidate: undefined });
+  expect(screen.getByText(`${repo.owner}/${repo.name}`)).toBeVisible();
+  expect(screen.queryByRole("textbox", { name: /Repository/ })).toBeNull();
+});
+
+it("names a project without a GitHub origin instead of reading it", async () => {
+  const read = vi.fn();
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [{ key: projectKey, label: "Aster", path: "/example/aster" }],
+    readFactoryProject: read, openFactoryThread: vi.fn(),
+  });
+  render(<FactoryWindow />);
+
+  await click(await screen.findByRole("option", { name: /^Aster\b/ }));
+  expect(screen.getByRole("status")).toHaveTextContent("No GitHub origin");
+  expect(screen.queryByRole("button", { name: "Refresh pull requests" })).toBeNull();
+  expect(screen.queryByText("Read a local branch")).toBeNull();
+  expect(read).not.toHaveBeenCalled();
+});
+
+it("sorts unopened rows by what GitHub reported with the list and filters the lanes", async () => {
+  const model = list(3);
+  model.pullRequests[0]!.activity = { checks: "failed", author: "octo", updatedAt: Date.now() - 5 * 60_000, size: { additions: 12, deletions: 3, files: 2 } };
+  model.pullRequests[1]!.activity = { checks: "pending" };
+  vi.stubGlobal("pwragent", { listFactoryProjects: async () => [aster], readFactoryProject: vi.fn(async () => model), openFactoryThread: vi.fn() });
+  render(<FactoryWindow />);
+  await load();
+
+  const failing = prRow(1);
+  expect(within(screen.getByRole("region", { name: "Needs you" })).getByRole("button", { name: /^Improve cache 1\b/ })).toBe(failing);
+  expect(failing).toHaveTextContent("Checks failed on GitHub");
+  expect(failing).toHaveTextContent("octo");
+  expect(failing).toHaveTextContent("+12 −3");
+  expect(failing).toHaveAccessibleName(/Checks needs you/);
+  expect(within(screen.getByRole("region", { name: "Now" })).getByRole("button", { name: /^Improve cache 2\b/ })).toHaveTextContent("Checks in progress");
+  expect(prRow(3)).toHaveTextContent("Open to read evidence");
+
+  const filters = within(screen.getByRole("group", { name: "Show lanes" }));
+  expect(filters.getByRole("button", { name: "All 3" })).toHaveAttribute("aria-pressed", "true");
+  await click(filters.getByRole("button", { name: "Needs you 1" }));
+  expect(screen.getByRole("region", { name: "Needs you" })).toBeVisible();
+  expect(screen.queryByRole("region", { name: "Now" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "Next" })).toBeNull();
+});
+
+it("scores landing risk from the selected PR's changed files and checks", async () => {
+  const model = list(1);
+  const pullRequest = model.pullRequests[0]!;
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster], openFactoryThread: vi.fn(),
+    readFactoryProject: vi.fn(async (request: FactoryProjectReadRequest): Promise<FactoryProjectProjection> => request.selection ? {
+      ...model,
+      selected: {
+        kind: "observed",
+        evidence: {
+          pullRequest, revision: { headOid, baseOid }, revisionState: "current", ci: "passed", review: "absent",
+          reviewCoverage: "complete", digest: "synthetic", candidate: { kind: "none" }, receipts: [],
+        },
+        change: {
+          files: [{ path: "packages/sqlite-storage/src/migrations/0193.ts", additions: 40, deletions: 0 }, { path: "docs/cache.md", additions: 4, deletions: 1 }],
+          truncated: false, additions: 44, deletions: 1, changedFiles: 2, visualProof: false,
+        },
+      },
+    } : model),
+  });
+  render(<FactoryWindow />);
+  await load();
+  await click(prRow(1));
+
+  const risk = within(screen.getByRole("region", { name: "Landing risk" }));
+  // Impact large and rollback high from the migration, verification good: 14.5 to 18.5 of 7.5.
+  expect(risk.getByText("Medium to high")).toBeVisible();
+  expect(risk.getByText("Score 1.93 to 2.47 of 3")).toBeVisible();
+  expect(risk.getByText("packages/sqlite-storage/src/migrations/0193.ts · migration")).toBeVisible();
+  expect(risk.getAllByText("not assessed")).toHaveLength(2);
+  // Nothing moved, so the object IDs stay folded.
+  expect(within(screen.getByRole("complementary")).getByText("PR head")).not.toBeVisible();
+});
+
+it("waits for the network before reading the project it reopens on", async () => {
+  window.localStorage.setItem("pwragent.factory.recentProjects", JSON.stringify({ [projectKey]: 2 }));
+  const onLine = vi.spyOn(window.navigator, "onLine", "get").mockReturnValue(false);
+  const read = vi.fn(async () => list(1));
+  vi.stubGlobal("pwragent", { listFactoryProjects: async () => [aster], readFactoryProject: read, openFactoryThread: vi.fn() });
+  await act(async () => { render(<FactoryWindow />); });
+  await act(async () => {});
+  expect(screen.getByRole("button", { name: "Project: Aster" })).toBeVisible();
+  expect(read).not.toHaveBeenCalled();
+  expect(screen.queryByRole("alert")).toBeNull();
+
+  onLine.mockReturnValue(true);
+  await act(async () => { window.dispatchEvent(new Event("online")); });
+  await act(async () => {});
+  expect(read).toHaveBeenCalledOnce();
+  expect(prRow(1)).toBeVisible();
 });
