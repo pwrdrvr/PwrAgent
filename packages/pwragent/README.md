@@ -469,7 +469,9 @@ is unarmed. Repairs, pushes, and publication stay with the publisher.
 Use the same request with `action: "status"` after a disconnect or restart.
 The response includes the approval and implementation turn, the reviewed range,
 and the reviewer and turn IDs when known. A completed reviewer result includes
-a link to its artifact. Repeating `start` for the same range returns the existing attempt.
+a link to its artifact. Repeating `start` for the same range returns the existing
+attempt. If the owner recorded a refusal before dispatch, repeating `start`
+rechecks the range and can start the review once the cause is resolved.
 An ambiguous start stays fenced, including if the branch moves to a different
 head. If the owner recovers the exact durable review artifact, it records that
 verdict without starting another review.

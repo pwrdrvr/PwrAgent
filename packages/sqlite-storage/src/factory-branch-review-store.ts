@@ -27,10 +27,21 @@ export class SqliteFactoryBranchReviewStore {
   }
 
   claim(attempt: FactoryBranchReviewAttempt): boolean {
-    return this.durable(() => this.state.raw.prepare(`
-      INSERT INTO factory_branch_reviews (id, approval_id, worktree, runtime_id, merge_base_oid)
-      VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
-    `).run(attempt.id, attempt.approvalId, attempt.worktree, attempt.runtimeId, attempt.mergeBaseOid).changes === 1);
+    return this.durable(() => {
+      // A refusal before turn dispatch proves there is no provider effect to
+      // reconcile. The same partial unique indexes still fence competing work.
+      if (this.read(attempt.id)?.result === "refused") {
+        return this.state.raw.prepare(`
+          UPDATE OR IGNORE factory_branch_reviews
+          SET worktree = ?, runtime_id = ?, merge_base_oid = ?, result = NULL
+          WHERE id = ? AND approval_id = ? AND result = 'refused' AND turn_id IS NULL AND reviewer_thread_id IS NULL
+        `).run(attempt.worktree, attempt.runtimeId, attempt.mergeBaseOid, attempt.id, attempt.approvalId).changes === 1;
+      }
+      return this.state.raw.prepare(`
+        INSERT INTO factory_branch_reviews (id, approval_id, worktree, runtime_id, merge_base_oid)
+        VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING
+      `).run(attempt.id, attempt.approvalId, attempt.worktree, attempt.runtimeId, attempt.mergeBaseOid).changes === 1;
+    });
   }
 
   observe(id: string, reviewerThreadId: string | null, turnId: string | null, result: FactoryBranchReviewResult | null): void {
