@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { IntegratedTerminalCreateResponse, IntegratedTerminalExitEvent, IntegratedTerminalOutputEvent } from "../../../../../shared/integrated-terminal";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { TerminalPreferencesProvider } from "../../../lib/terminal-preferences";
 import { IntegratedTerminal } from "../IntegratedTerminal";
@@ -16,8 +17,11 @@ const xtermState = vi.hoisted(() => ({
     write: ReturnType<typeof vi.fn>;
     keyHandler?: (event: KeyboardEvent) => boolean;
     selection: string;
+    screenData: string;
   }>,
   deferWriteCallbacks: false,
+  deferParsing: false,
+  pendingWrites: [] as Array<() => void>,
   pendingWriteCallbacks: [] as Array<() => void>,
   replayDataEvents: new Map<string, string[]>(),
   fit: vi.fn(),
@@ -31,6 +35,7 @@ vi.mock("@xterm/xterm", () => ({
     handlers: Array<(data: string) => void> = [];
     keyHandler?: (event: KeyboardEvent) => boolean;
     selection = "";
+    screenData = "";
 
     constructor(public options: unknown) {
       xtermState.instances.push(this);
@@ -43,21 +48,18 @@ vi.mock("@xterm/xterm", () => ({
     hasSelection = () => this.selection.length > 0;
     getSelection = () => this.selection;
     open = vi.fn();
-    reset = vi.fn();
+    reset = vi.fn(() => { this.screenData = ""; });
     resize = vi.fn();
     write = vi.fn((data: string, callback?: () => void) => {
-      const responses = xtermState.replayDataEvents.get(data) ?? [];
-      for (const response of responses) {
-        this.emitData(response);
-      }
-      if (!callback) {
-        return;
-      }
-      if (xtermState.deferWriteCallbacks) {
-        xtermState.pendingWriteCallbacks.push(callback);
-      } else {
-        callback();
-      }
+      const parse = () => {
+        this.screenData += data;
+        const responses = xtermState.replayDataEvents.get(data) ?? [];
+        for (const response of responses) this.emitData(response);
+        if (callback && xtermState.deferWriteCallbacks) xtermState.pendingWriteCallbacks.push(callback);
+        else callback?.();
+      };
+      if (xtermState.deferParsing) xtermState.pendingWrites.push(parse);
+      else parse();
     });
     dispose = vi.fn();
 
@@ -112,6 +114,8 @@ describe("IntegratedTerminal", () => {
   beforeEach(() => {
     xtermState.instances.length = 0;
     xtermState.deferWriteCallbacks = false;
+    xtermState.deferParsing = false;
+    xtermState.pendingWrites.length = 0;
     xtermState.pendingWriteCallbacks.length = 0;
     xtermState.replayDataEvents.clear();
     xtermState.fit.mockClear();
@@ -644,6 +648,85 @@ describe("IntegratedTerminal", () => {
     expect(createIntegratedTerminal).toHaveBeenCalledTimes(1);
   });
 
+  it("marks hidden output queued during the attach replay once, above the snapshot watermark", async () => {
+    const replay = await mountOutputReplay();
+    await replay.answer(1, "snapshot");
+    replay.show(false);
+    replay.frame(1, "duplicate");
+    replay.frame(2, "live");
+    replay.frame(2, "duplicate");
+    replay.drain();
+
+    expect(replay.terminal.screenData).toBe("snapshotlive");
+    expect(replay.onHiddenOutput).toHaveBeenCalledTimes(1);
+    expect(replay.attach).toHaveBeenCalledTimes(1);
+  });
+
+  it("applies an owner replacement snapshot queued during attach before its following delta", async () => {
+    const replay = await mountOutputReplay();
+    replay.snapshot(3, "replacement", "\x1b[");
+    replay.frame(3, "covered");
+    replay.frame(4, "0mnext");
+    await replay.answer(1, "outdated");
+    replay.drain();
+
+    expect(replay.terminal.screenData).toBe("replacement\x1b[0mnext");
+    expect(replay.attach).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["live text", "a replacement snapshot"] as const)(
+    "orders the owner's replacement after %s in xterm's parse queue",
+    async (prior) => {
+      const replay = await mountOutputReplay();
+      await replay.answer(1, "saved");
+      replay.drain();
+      if (prior === "live text") replay.frame(2, "live");
+      else replay.snapshot(2, "savedlive");
+      replay.snapshot(2, "savedlive");
+      replay.drain();
+
+      expect(replay.terminal.screenData).toBe("savedlive");
+      expect(replay.attach).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["first attach", "gap recovery"] as const)("keeps a shell read-only when it exits before the %s reply", async (phase) => {
+    const replay = await mountOutputReplay();
+    if (phase === "gap recovery") {
+      await replay.answer(1, "saved");
+      replay.drain();
+      replay.frame(3, "after a gap");
+    }
+    replay.exit(4);
+    await replay.answer(3, "final screen");
+    replay.drain();
+    act(() => replay.terminal.emitData("key"));
+    expect(replay.terminal.screenData).toBe("final screen");
+    expect(replay.onExit).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("Shell exited with exit code 4")).toBeInTheDocument();
+    expect(replay.write).not.toHaveBeenCalled();
+  });
+
+  it("repairs a gap queued during replay by attaching to the same shell without resuming it", async () => {
+    const replay = await mountOutputReplay({ resume: true });
+    await replay.answer(1, "snapshot");
+    replay.show(false);
+    replay.frame(3, "after missing frame");
+    replay.drain();
+
+    expect(replay.terminal.screenData).toBe("snapshot");
+    expect(replay.attach).toHaveBeenCalledTimes(2);
+    expect(replay.attach.mock.calls[1]?.[0]).toMatchObject({ sessionId: "replay-shell", attachOnly: true });
+    expect(replay.attach.mock.calls[1]?.[0].resume).toBeUndefined();
+    await replay.answer(3, "repaired");
+    replay.frame(4, "live");
+    replay.drain();
+
+    expect(replay.terminal.screenData).toBe("repairedlive");
+    expect(replay.onHiddenOutput).toHaveBeenCalled();
+    expect(replay.attach).toHaveBeenCalledTimes(2);
+  });
+
   it("does not send terminal replies from replayed output back to the pty", async () => {
     xtermState.replayDataEvents.set("saved terminal output", [
       "\u001b[>0;276;0c\u001b]10;rgb:cccc/cccc/cccc\u001b\\",
@@ -989,6 +1072,67 @@ function mockAnimationFrames() {
     pending.clear();
     for (const callback of callbacks) callback(0);
   } };
+}
+
+async function mountOutputReplay({ resume }: { resume?: boolean } = {}) {
+  xtermState.deferParsing = true;
+  const session = {
+    sessionId: "replay-shell", threadKey: "codex:thread-a", cwd: "/repo/a", shell: "/bin/zsh",
+  };
+  const replies: ((response: IntegratedTerminalCreateResponse) => void)[] = [];
+  const attach = vi.fn<NonNullable<DesktopApi["createIntegratedTerminal"]>>(
+    () => new Promise((resolve) => { replies.push(resolve); }),
+  );
+  let output: (event: IntegratedTerminalOutputEvent) => void;
+  let exit: (event: IntegratedTerminalExitEvent) => void;
+  const write = vi.fn(async () => undefined);
+  const api: DesktopApi = {
+    createIntegratedTerminal: attach,
+    writeIntegratedTerminal: write,
+    onIntegratedTerminalOutput: (listener) => {
+      output = listener;
+      return () => undefined;
+    },
+    onIntegratedTerminalExit: (listener) => {
+      exit = listener;
+      return () => undefined;
+    },
+  };
+  const onHiddenOutput = vi.fn();
+  const onExit = vi.fn();
+  const pane = (visible: boolean) => <IntegratedTerminal
+    desktopApi={api} threadKey={session.threadKey} sessionId={session.sessionId}
+    attachOnly resume={resume} visible={visible} height={260} chrome="hosted"
+    onHiddenOutput={onHiddenOutput} onClose={() => undefined} onExit={onExit}
+  />;
+  const view = render(pane(true));
+  await act(async () => { await vi.dynamicImportSettled(); });
+  expect(replies).toHaveLength(1);
+  const screen = (seq: number, data: string, pendingEscape?: string) => ({
+    seq, data, pendingEscape, cols: 80, rows: 24, timestamp: 1, truncated: false,
+  });
+  return {
+    attach,
+    onHiddenOutput,
+    onExit,
+    write,
+    terminal: xtermState.instances.at(-1)!,
+    unmount: view.unmount,
+    show: (visible: boolean) => { view.rerender(pane(visible)); },
+    answer: async (seq: number, data: string) => {
+      const resolve = replies.shift();
+      expect(resolve).toBeDefined();
+      await act(async () => { resolve!({ ...session, status: "running", snapshot: screen(seq, data) }); });
+    },
+    exit: (exitCode: number) => act(() => exit({ sessionId: session.sessionId, exitCode, signal: null })),
+    frame: (seq: number, data: string) =>
+      act(() => output({ sessionId: session.sessionId, seq, data })),
+    snapshot: (seq: number, data: string, pendingEscape?: string) =>
+      act(() => output({ sessionId: session.sessionId, data: "", snapshot: screen(seq, data, pendingEscape) })),
+    drain: () => act(() => {
+      while (xtermState.pendingWrites.length) xtermState.pendingWrites.shift()!();
+    }),
+  };
 }
 
 function terminalApiStub(): DesktopApi {

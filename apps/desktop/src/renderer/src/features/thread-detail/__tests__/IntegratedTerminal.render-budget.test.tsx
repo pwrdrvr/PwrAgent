@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { IntegratedTerminalOutputEvent } from "../../../../../shared/integrated-terminal";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { useIntegratedTerminals } from "../../../lib/useIntegratedTerminals";
 import { IntegratedTerminal } from "../IntegratedTerminal";
@@ -264,7 +265,7 @@ async function settle(rounds = 5) {
 }
 
 function terminalApi() {
-  const listeners = new Set<(event: { sessionId: string; data: string; seq?: number }) => void>();
+  const listeners = new Set<(event: IntegratedTerminalOutputEvent) => void>();
   const raw = {
     platform: "darwin",
     createIntegratedTerminal: vi.fn(async () => ({
@@ -278,7 +279,7 @@ function terminalApi() {
     writeIntegratedTerminal: vi.fn(async () => undefined),
     resizeIntegratedTerminal: vi.fn(async () => undefined),
     showIntegratedTerminalContextMenu: vi.fn(async () => undefined),
-    onIntegratedTerminalOutput: vi.fn((listener: (event: { sessionId: string; data: string; seq?: number }) => void) => {
+    onIntegratedTerminalOutput: vi.fn((listener: (event: IntegratedTerminalOutputEvent) => void) => {
       listeners.add(listener);
       return () => { listeners.delete(listener); };
     }),
@@ -541,6 +542,30 @@ describe("IntegratedTerminal render budget (real xterm)", () => {
     await act(async () => updateSessions({ sessions: [] }));
     expect(dispose).toHaveBeenCalledTimes(1);
     expect(terminal.listeners.size).toBe(0);
+  });
+
+  it("cancels an incomplete escape before replaying the owner's screen and parser tail", async () => {
+    const terminal = terminalApi();
+    mount(terminal.api, { visible: false });
+    const xterm = await attached();
+    terminal.emit("\x1b]0;unfinished title");
+    act(() => {
+      for (const listener of terminal.listeners) {
+        listener({
+          sessionId: SESSION, data: "",
+          snapshot: {
+            seq: 2, data: "restored ", pendingEscape: "\x1b[", cols: 90, rows: 20,
+            timestamp: 1, truncated: false,
+          },
+        });
+      }
+    });
+    terminal.emit("31mtext");
+
+    await waitFor(() => expect(lineText(xterm, 0)).toBe("restored text"));
+    expect(xterm.cols).toBe(90);
+    expect(xterm.buffer.active.getLine(0)?.getCell(9)?.getFgColor()).toBe(1);
+    expect(terminal.raw.createIntegratedTerminal).toHaveBeenCalledTimes(1);
   });
 
   it("re-measures each glyph once for a device-pixel-ratio change, and not at all while never shown", async () => {
