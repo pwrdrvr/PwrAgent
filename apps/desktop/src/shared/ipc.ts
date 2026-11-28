@@ -459,6 +459,7 @@ export const MCP_CONNECTION_DESCRIBE_THREAD_CHANNEL =
 export const OWNER_REQUEST_CHANNEL = "owner:request";
 export const NAVIGATION_SNAPSHOT_CHANNEL = "navigation:get-snapshot";
 export const NAVIGATION_QUERY_RELEASE_CHANNEL = "navigation:release-query";
+export const NAVIGATION_PROJECT_PROOF_CHANNEL = "navigation:project-proof";
 export const NAVIGATION_SET_BROWSE_MODE_CHANNEL =
   "navigation:set-browse-mode";
 export const NAVIGATION_SET_RESUME_STATE_CHANNEL = "navigation:set-resume-state";

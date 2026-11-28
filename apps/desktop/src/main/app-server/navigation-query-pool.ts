@@ -427,10 +427,13 @@ export class NavigationQueryPool {
       const load = () => params.load({ signal, deadlineAt: params.deadlineAt });
       const page = await (params.query.kind === "query" ? listingDiagnostics.trace("owner-read", {}, load) : load());
       signal.throwIfAborted();
-      const bytes = Buffer.byteLength(JSON.stringify(page), "utf8");
+      const localPage = params.query.kind === "query" && !("remoteOwner" in page && page.remoteOwner);
+      const bytes = localPage ? navigationQueryPageBudgetBytes(page as NavigationQueryPage)
+        : Buffer.byteLength(JSON.stringify(page), "utf8");
       // The budget is the owner's content. A viewer's `remoteOwner` block is
       // retained and counted below, but it has its own cap.
-      if ((params.query.kind === "query" ? navigationQueryPageBudgetBytes(page as NavigationQueryPage) : bytes) > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
+      if ((params.query.kind === "query" && !localPage ? navigationQueryPageBudgetBytes(page as NavigationQueryPage) : bytes)
+        > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
         throw new NavigationQueryError("navigation_item_too_large", "Navigation page exceeds its result budget.");
       }
       if (params.read.loadedAt !== params.query.invalidationSequence) {

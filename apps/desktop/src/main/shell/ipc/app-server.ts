@@ -1,5 +1,7 @@
 import type { FactoryAdmission } from "@pwragent/owner-core/factory-admission";
 import { NavigationWindowPageDeltas } from "../../app-server/navigation-window-page-deltas";
+import type { NavigationQueryPage } from "@pwragent/shared/contracts/navigation";
+import { NAVIGATION_PROJECT_PROOF_CHANNEL } from "../../../shared/ipc";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import { AGENT_MEMORY_CHANNEL, AGENT_PRESETS_CHANNEL } from "../../../shared/ipc";
 import type { ManageAgentPresetsRequest } from "@pwragent/shared/contracts/agent-presets";
@@ -353,15 +355,12 @@ async function withNavigationConsumer<T>(event: IpcMainInvokeEvent, consumerId: 
   }
 }
 const windowPageDeltas = new NavigationWindowPageDeltas();
+function isProjectProofCoordinate(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= 128;
+}
+
 const ownerNavigationTransport = new LocalOwnerNavigationTransport({
-  getNavigationQueryPage: async ({ windowPageBase, ...request }, options) => {
-    const consumer = options?.localConsumerId;
-    const page = await appServerService.getNavigationQueryWirePage(request, consumer);
-    if (consumer && request.consumer === "main-sidebar" && !request.cursor && typeof windowPageBase === "string") {
-      return windowPageDeltas.encode(consumer, windowPageBase, page);
-    }
-    return page;
-  },
+  getNavigationQueryPage: (request, options) => appServerService.getNavigationQueryWirePage(request, options?.localConsumerId),
   getNavigationSelectedDetail: (request, options) => appServerService.getNavigationSelectedDetail(request, options?.localConsumerId),
   getNavigationQueueProjection: (request, options) => appServerService.getNavigationQueueProjection(request, options?.localConsumerId),
   getNavigationLaunchpadConfig: (request, options) => appServerService.getNavigationLaunchpadConfig(request, options?.localConsumerId),
@@ -852,11 +851,14 @@ export function registerAppServerIpcHandlers(
   ipcMain.removeHandler(OWNER_REQUEST_CHANNEL);
   ipcMain.handle(OWNER_REQUEST_CHANNEL, async (event, request: OwnerNavigationRequest, consumerId?: string) => {
     const query = request.method === "backend.getNavigationQueryPage" ? request.params : undefined;
-    const dispatch = () => withNavigationConsumer(event, consumerId, (token) => {
-      const qualified = request.method === "backend.getNavigationQueryPage"
-        ? { ...request, params: navigationAttentionViewLeases.qualify(event.sender.id, request.params) }
-        : request;
-      return ownerNavigationTransport.request(qualified, token);
+    const dispatch = () => withNavigationConsumer(event, consumerId, async (token) => {
+      if (request.method !== "backend.getNavigationQueryPage") return ownerNavigationTransport.request(request, token);
+      const { windowPageBase, windowProjectProofView, ...query } = navigationAttentionViewLeases.qualify(event.sender.id, request.params);
+      const page = await ownerNavigationTransport.request({ ...request, params: query }, token) as NavigationQueryPage;
+      if (query.consumer !== "main-sidebar" || query.cursor || typeof windowPageBase !== "string") return page;
+      const project = query.query.kind === "children" && query.query.directoryKey && query.federationTarget?.scope !== "remote"
+        && isProjectProofCoordinate(windowProjectProofView) ? { sender: event.sender.id, view: windowProjectProofView } : undefined;
+      return windowPageDeltas.encode(token, windowPageBase, page, project);
     });
     return query
       ? listingDiagnostics.trace("ipc", { ...listingRequestFields(query), sender: event.sender.id }, dispatch)
@@ -871,6 +873,10 @@ export function registerAppServerIpcHandlers(
     navigationQueryConsumersBySender.get(event.sender.id)?.delete(token);
     navigationQueryPool.release(token);
   });
+  ipcMain.removeHandler(NAVIGATION_PROJECT_PROOF_CHANNEL);
+  ipcMain.handle(NAVIGATION_PROJECT_PROOF_CHANNEL, (event, view: unknown, token: unknown) =>
+    isProjectProofCoordinate(view) && isProjectProofCoordinate(token)
+      ? windowPageDeltas.readProjectProof(event.sender.id, view, token) : undefined);
   ipcMain.removeHandler(NAVIGATION_REMOVE_DIRECTORY_CHANNEL);
   ipcMain.removeHandler(NAVIGATION_MARK_DIRECTORY_SEEN_CHANNEL);
   ipcMain.handle(NAVIGATION_MARK_DIRECTORY_SEEN_CHANNEL, async (_event, request: MarkNavigationDirectorySeenRequest) =>
@@ -1785,6 +1791,7 @@ export async function disposeAppServerIpcHandlers(): Promise<void> {
   ipcMain.removeHandler(NAVIGATION_MARK_DIRECTORY_SEEN_CHANNEL);
   await navigationAttentionViewLeases.dispose();
   ipcMain.removeHandler(NAVIGATION_QUERY_RELEASE_CHANNEL);
+  ipcMain.removeHandler(NAVIGATION_PROJECT_PROOF_CHANNEL);
   for (const consumers of navigationQueryConsumersBySender.values()) {
     for (const token of consumers) navigationQueryPool.release(token);
   }

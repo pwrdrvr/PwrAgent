@@ -1683,6 +1683,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     request: NavigationQueryRequest,
     consumerId?: string,
   ) => Promise<NavigationQueryPage>;
+  getNavigationProjectProof?: (view: string, token: string) => Promise<readonly string[] | undefined>;
   releaseNavigationQuery?: (consumerId: string) => Promise<void>;
   releaseNavigationAttentionView?: (request: NavigationAttentionViewReleaseRequest) => Promise<void>;
   markNavigationDirectorySeen?: (request: MarkNavigationDirectorySeenRequest) => Promise<MarkNavigationDirectorySeenResponse>;

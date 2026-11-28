@@ -1368,6 +1368,7 @@ import {
   NAVIGATION_RESET_DIRECTORY_LAUNCHPAD_CHANNEL,
   OWNER_REQUEST_CHANNEL,
   NAVIGATION_QUERY_RELEASE_CHANNEL,
+  NAVIGATION_PROJECT_PROOF_CHANNEL,
   NAVIGATION_ATTENTION_VIEW_RELEASE_CHANNEL,
   NAVIGATION_REMOVE_DIRECTORY_CHANNEL,
   NAVIGATION_MARK_DIRECTORY_SEEN_CHANNEL,
@@ -3328,6 +3329,8 @@ const desktopApi = Object.freeze({
     unwrapNavigationRead(await ipcRenderer.invoke(OWNER_REQUEST_CHANNEL, { method: "backend.getNavigationQueryPage", params: request }, consumerId)),
   releaseNavigationQuery: async (consumerId: string): Promise<void> =>
     await ipcRenderer.invoke(NAVIGATION_QUERY_RELEASE_CHANNEL, consumerId),
+  getNavigationProjectProof: async (view: string, token: string): Promise<readonly string[] | undefined> =>
+    await ipcRenderer.invoke(NAVIGATION_PROJECT_PROOF_CHANNEL, view, token),
   releaseNavigationAttentionView: async (request: NavigationAttentionViewReleaseRequest): Promise<void> =>
     await ipcRenderer.invoke(NAVIGATION_ATTENTION_VIEW_RELEASE_CHANNEL, request),
   markNavigationDirectorySeen: async (request: MarkNavigationDirectorySeenRequest): Promise<MarkNavigationDirectorySeenResponse> =>

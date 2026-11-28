@@ -77,7 +77,7 @@ export function stampRemoteNavigationQueryPage(params: {
 export function navigationRequestForOwner(request: FederationNavigationPageRequest, target: FederationRemoteTarget): FederationNavigationPageRequest {
   const localize = (ref: NavigationIdentity): NavigationIdentity => ref.ownerInstanceId === target.instanceId
     ? { backend: ref.backend, threadId: ref.threadId } : ref;
-  const { federationTarget: _target, windowPageBase: _window, ...ownerRequest } = request;
+  const { federationTarget: _target, windowPageBase: _window, windowProjectProofView: _projectProof, ...ownerRequest } = request;
   const query = request.query.kind === "exact"
     ? { ...request.query, identities: request.query.identities.map(localize) }
     : request.query.kind === "group-members" ? { ...request.query, roots: request.query.roots.map(localize) }

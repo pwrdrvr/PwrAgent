@@ -1,5 +1,6 @@
 import type { NavigationQueryPage } from "./contracts/navigation";
 import { buildFederatedThreadRef } from "./contracts/federation";
+import { sharedNavigationThreadKeyBytes } from "./navigation-metadata-dependencies";
 
 /**
  * What a viewer adds to a page another instance owns.
@@ -107,7 +108,14 @@ export function expandNavigationRemoteOwner(page: NavigationQueryPage): Navigati
  * measurement taken at that moment.
  */
 export function navigationQueryPageBudgetBytes(page: NavigationQueryPage): number {
-  if (!page.remoteOwner) return jsonBytes(page);
+  if (!page.remoteOwner) {
+    const proof = page.metadataDependencies;
+    if (proof) {
+      const bytes = sharedNavigationThreadKeyBytes(proof.threadKeys);
+      if (bytes !== undefined) return bytes - 2 + jsonBytes({ ...page, metadataDependencies: { ...proof, threadKeys: [] } });
+    }
+    return jsonBytes(page);
+  }
   if (page.remoteOwner.ownerContentBytes !== undefined) return page.remoteOwner.ownerContentBytes;
   const { remoteOwner: _block, ...content } = page;
   return jsonBytes(content);

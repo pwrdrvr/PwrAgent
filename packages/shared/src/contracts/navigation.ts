@@ -2810,6 +2810,8 @@ export type NavigationQueryRequest = {
   completeBaselineRevision?: string;
   /** Local window transport only. Empty requests a full baseline. Echo its token when accepting a delta. */
   windowPageBase?: string;
+  /** Local IPC only. Opt into a proof dictionary for this window lifetime. */
+  windowProjectProofView?: string;
   /** Conditional acknowledgment of exactly the retained range, never a complete baseline. */
   retainedRange?: { revision: string; ownerEpoch: string; start: number; count: number };
 };
@@ -2853,6 +2855,8 @@ export type NavigationQueryPage = {
   /** Complete projection dependencies, before pagination. Omitted when
    * coverage or the bounded metadata budget cannot establish an exclusion. */
   metadataDependencies?: NavigationMetadataDependencies;
+  /** Local IPC only. On a reference, the remainder belongs to this page. */
+  windowProjectProof?: { token: string; remainder?: Omit<NavigationMetadataDependencies, "threadKeys"> };
   /** Peer owners of rows and parents in the complete viewer inventory.
    * A local mount publication or an uncertain baseline withdraws this proof. */
   viewerRowOwners?: readonly string[];
@@ -2914,7 +2918,7 @@ export type NavigationRemoteOwner = {
 export type NavigationMetadataDependencies = {
   version: 1;
   /** JSON tuples [ownerInstanceId or null, backend, threadId]. */
-  threadKeys: string[];
+  threadKeys: readonly string[];
   /** Viewer-local raw attachment keys. Owner proofs only certify an empty set. */
   prKeys: string[];
   prKeysComplete?: true;

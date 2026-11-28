@@ -2,6 +2,28 @@ import type { NavigationDirectoryGitProof, NavigationDirectoryGitRevisions, Navi
 
 export const NAVIGATION_METADATA_DEPENDENCY_MAX_KEYS = 512;
 export const NAVIGATION_METADATA_DEPENDENCY_MAX_BYTES = 64 * 1024;
+export const NAVIGATION_WINDOW_PROJECT_PROOF_LIMIT = 32;
+
+declare const TextEncoder: new () => { encode(text: string): { byteLength: number } };
+const immutableThreadKeyBytes = new WeakMap<readonly string[], number>();
+
+/** Price and check an immutable project basis once, including JSON escaping. */
+export function navigationThreadKeyBytes(keys: readonly string[]): number | undefined {
+  if (keys.length > NAVIGATION_METADATA_DEPENDENCY_MAX_KEYS) return undefined;
+  const frozen = Object.isFrozen(keys);
+  const cached = frozen ? immutableThreadKeyBytes.get(keys) : undefined;
+  if (cached !== undefined) return cached;
+  if (!keys.every((key) => typeof key === "string")) return undefined;
+  const bytes = new TextEncoder().encode(JSON.stringify(keys)).byteLength;
+  if (bytes > NAVIGATION_METADATA_DEPENDENCY_MAX_BYTES) return undefined;
+  if (frozen) immutableThreadKeyBytes.set(keys, bytes);
+  return bytes;
+}
+
+/** Only certified immutable keys can bypass serializing the whole proof. */
+export function sharedNavigationThreadKeyBytes(keys: readonly string[]): number | undefined {
+  return immutableThreadKeyBytes.get(keys);
+}
 
 /** The proof is optional: old peers, unknown versions and excess metadata
  * retain ordinary refreshes. Never truncate an authoritative set. */
@@ -13,15 +35,16 @@ export function readNavigationMetadataDependencies(value: unknown): NavigationMe
     || (proof.prKeysComplete !== undefined && proof.prKeysComplete !== true)
     || (paths !== undefined && !Array.isArray(paths))
     || proof.threadKeys.length + proof.prKeys.length + (paths?.length ?? 0) > NAVIGATION_METADATA_DEPENDENCY_MAX_KEYS
-    || !proof.threadKeys.every((key) => typeof key === "string") || !proof.prKeys.every((key) => typeof key === "string")
+    || !proof.prKeys.every((key) => typeof key === "string")
     || (paths && !paths.every((path) => typeof path === "string"))) return undefined;
-  let bytes = 0;
-  for (const char of JSON.stringify(proof)) {
-    const point = char.codePointAt(0)!;
-    bytes += point <= 0x7f ? 1 : point <= 0x7ff ? 2 : point <= 0xffff ? 3 : 4;
-    if (bytes > NAVIGATION_METADATA_DEPENDENCY_MAX_BYTES) return undefined;
+  if (!Object.isFrozen(proof.threadKeys)) {
+    return proof.threadKeys.every((key) => typeof key === "string")
+      && new TextEncoder().encode(JSON.stringify(proof)).byteLength <= NAVIGATION_METADATA_DEPENDENCY_MAX_BYTES ? proof : undefined;
   }
-  return proof;
+  const keysBytes = navigationThreadKeyBytes(proof.threadKeys);
+  if (keysBytes === undefined) return undefined;
+  const remainderBytes = new TextEncoder().encode(JSON.stringify({ ...proof, threadKeys: [] })).byteLength - 2;
+  return keysBytes + remainderBytes <= NAVIGATION_METADATA_DEPENDENCY_MAX_BYTES ? proof : undefined;
 }
 
 export const DIRECTORY_GIT_PROOF_MAX_KEYS = 32;

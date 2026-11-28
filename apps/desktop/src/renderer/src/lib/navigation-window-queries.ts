@@ -16,7 +16,7 @@ import {
   navigationWorkingStatePath,
   readNavigationDirectoryScope,
 } from "@pwragent/shared/navigation-query-events";
-import { readDirectoryGitProof, readDirectoryGitRevisions, readNavigationMetadataDependencies } from "@pwragent/shared/navigation-metadata-dependencies";
+import { NAVIGATION_WINDOW_PROJECT_PROOF_LIMIT, navigationThreadKeyBytes, readDirectoryGitProof, readDirectoryGitRevisions, readNavigationMetadataDependencies } from "@pwragent/shared/navigation-metadata-dependencies";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { federationTargetKey, type FederationTarget } from "@pwragent/shared/contracts/federation";
 import type {
@@ -224,7 +224,8 @@ function loadedRows(page: NavigationQueryPage | undefined): number {
 /** Semantic demand ignores object insertion order and identity-set ordering. */
 export function navigationDemandKey(request: NavigationQueryRequest): string {
   return JSON.stringify(request, (key, value: unknown) => {
-    if (key === "readReason" || key === "deadlineAt" || key === "diagnostic" || key === "windowPageBase") return undefined;
+    if (key === "readReason" || key === "deadlineAt" || key === "diagnostic" || key === "windowPageBase"
+      || key === "windowProjectProofView") return undefined;
     if (Array.isArray(value) && ["identities", "roots", "keys"].includes(key)) {
       return [...value].sort((a, b) => JSON.stringify(a, Object.keys(a ?? {}).sort()).localeCompare(JSON.stringify(b, Object.keys(b ?? {}).sort())));
     }
@@ -273,6 +274,9 @@ export class NavigationWindowQueries {
   // Optional proofs are only held for active pages and can be evicted without
   // replacing a published page or invalidating its rows.
   private readonly ownerPageProofs = new Map<NavigationQueryPage, OwnerPageProof>();
+  // The dictionary can retain at most 2 MiB of optional bases beyond the pages.
+  private readonly projectProofs = new Map<string, Promise<readonly string[] | undefined>>();
+  private projectProofView?: string;
   private readonly pageSizes = new WeakMap<NavigationQueryPage, number>();
   private readonly pageDependencies = new WeakMap<NavigationQueryPage, NavigationMetadataDependencies | undefined>();
   private readonly activityDirectoryKeys = new WeakMap<NavigationQueryPage, ReadonlySet<string>>();
@@ -286,7 +290,7 @@ export class NavigationWindowQueries {
   private nextLogical = 0;
   private nextDiagnosticBatch = 0;
   private nextDiagnosticRead = 0;
-  constructor(private readonly api: Pick<DesktopApi, "getNavigationQueryPage" | "releaseNavigationQuery">,
+  constructor(private readonly api: Pick<DesktopApi, "getNavigationQueryPage" | "getNavigationProjectProof" | "releaseNavigationQuery">,
     private readonly diagnostic = { view: createNavigationDiagnosticView(), effect: 1 },
     private readonly resume: {
       loadedRowsByQuery?: Readonly<Record<string, number>>;
@@ -452,6 +456,38 @@ export class NavigationWindowQueries {
       this.pageSizes.set(page, bytes);
     }
     return bytes;
+  }
+
+  private rememberProjectProof(token: string, proof: Promise<readonly string[] | undefined>): void {
+    this.projectProofs.delete(token);
+    this.projectProofs.set(token, proof);
+    if (this.projectProofs.size > NAVIGATION_WINDOW_PROJECT_PROOF_LIMIT) this.projectProofs.delete(this.projectProofs.keys().next().value!);
+  }
+
+  private async expandProjectProof(page: NavigationQueryPage, view: string): Promise<NavigationQueryPage | undefined> {
+    const { windowProjectProof, ...rows } = page;
+    if (!windowProjectProof) return page;
+    const { token, remainder } = windowProjectProof;
+    if (!remainder) {
+      const keys = rows.metadataDependencies?.threadKeys;
+      if (!Array.isArray(keys)) return undefined;
+      Object.freeze(keys);
+      if (!readNavigationMetadataDependencies(rows.metadataDependencies)) return undefined;
+      this.rememberProjectProof(token, Promise.resolve(keys));
+      return rows;
+    }
+    let proof = this.projectProofs.get(token);
+    if (!proof) {
+      proof = Promise.resolve().then(() => this.api.getNavigationProjectProof?.(view, token)).then((keys) =>
+        Array.isArray(keys) && navigationThreadKeyBytes(Object.freeze(keys)) !== undefined ? keys : undefined,
+      () => undefined);
+    }
+    // Share one lookup even when the definition was evicted and later reads
+    // will need full pages. A new definition can replace a cached miss.
+    this.rememberProjectProof(token, proof);
+    const keys = await proof;
+    const metadataDependencies = keys && readNavigationMetadataDependencies({ ...remainder, threadKeys: keys });
+    return metadataDependencies ? { ...rows, metadataDependencies } : undefined;
   }
 
   private retainableState(state: NavigationPageState): RetainableState {
@@ -1436,25 +1472,27 @@ export class NavigationWindowQueries {
               const delta = request.consumer === "main-sidebar" && !request.cursor;
               const sent = { ...request, pageSize: rows, diagnostic: { ...diagnostic },
                 ...(delta ? { windowPageBase: baseline ? wireBase!.token : "" } : {}),
+                ...(delta && request.query.kind === "children" && request.query.directoryKey
+                  && request.federationTarget?.scope !== "remote" && this.api.getNavigationProjectProof
+                  ? { windowProjectProofView: this.projectProofView ??= crypto.randomUUID() } : {}),
                 ...(charged && budget?.until !== undefined ? { deadlineAt: Math.min(request.deadlineAt ?? Infinity, budget.until) } : {}),
                 readReason: continuation ? "continuation" : explicitAnchor || fromStart ? "rebaseline" : reason,
               } satisfies NavigationQueryRequest;
-              page = await this.api.getNavigationQueryPage!(sent, resource.token);
-              if (page.windowPagePatch) {
-                const { token } = page.windowPagePatch;
-                const expanded = expandWindowNavigationPage(page, baseline, wireBase?.token);
-                if (expanded) {
-                  page = expanded;
-                  resource.wireBase = rememberWindowPage(page, token);
-                } else {
-                  resource.wireBase = undefined;
-                  const fresh = await this.api.getNavigationQueryPage!({ ...sent, completeBaselineRevision: undefined,
-                    retainedRange: undefined, windowPageBase: undefined }, resource.token);
-                  const full = expandWindowNavigationPage(fresh);
-                  if (!full || full.unchanged || full.rangeUnchanged) throw new Error("Navigation owner did not return a fresh page.");
-                  page = full;
-                  if (fresh.windowPagePatch) resource.wireBase = rememberWindowPage(page, fresh.windowPagePatch.token);
-                }
+              const wire = await this.api.getNavigationQueryPage!(sent, resource.token);
+              const withProof = wire.windowProjectProof && sent.windowProjectProofView
+                ? await this.expandProjectProof(wire, sent.windowProjectProofView) : wire;
+              const expanded = withProof && expandWindowNavigationPage(withProof, baseline, wireBase?.token);
+              if (expanded) {
+                page = expanded;
+                if (wire.windowPagePatch) resource.wireBase = rememberWindowPage(page, wire.windowPagePatch.token);
+              } else {
+                resource.wireBase = undefined;
+                const fresh = await this.api.getNavigationQueryPage!({ ...sent, completeBaselineRevision: undefined,
+                  retainedRange: undefined, windowPageBase: undefined, windowProjectProofView: undefined }, resource.token);
+                const full = expandWindowNavigationPage(fresh);
+                if (!full || full.unchanged || full.rangeUnchanged || full.windowProjectProof) throw new Error("Navigation owner did not return a fresh page.");
+                page = full;
+                if (fresh.windowPagePatch) resource.wireBase = rememberWindowPage(page, fresh.windowPagePatch.token);
               }
               navigationListingDiagnostics.record({ ...attemptFields, phase: "settled", outcome: "ok", durationMs: Math.max(0, Date.now() - sentAt) }, generation);
             } catch (error) {
@@ -1677,6 +1715,7 @@ export class NavigationWindowQueries {
     this.resources.clear();
     this.activePageBytes = 0;
     this.ownerPageProofs.clear();
+    this.projectProofs.clear();
     this.ownerProofBytes = 0;
     this.retained.clear();
     this.publish();
