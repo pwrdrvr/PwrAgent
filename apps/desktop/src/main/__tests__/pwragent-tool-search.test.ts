@@ -141,6 +141,23 @@ describe("PwrAgent tool discovery", () => {
     expect(mixed).toHaveLength(3);
   });
 
+  it("checks catalog names a bounded number of times for a multi-name search", () => {
+    const names = Array.from({ length: 240 }, (_, index) => `fixture${index}`);
+    const requested = names.slice(0, 16).reverse();
+    let nameReads = 0;
+    const fixture: DynamicToolSpec[] = [{
+      type: "namespace", name: "pwragent", description: "Fixture",
+      tools: names.map((name) => ({
+        type: "function", description: "Fixture", inputSchema: { type: "object" },
+        get name() { nameReads++; return name; },
+      })),
+    }];
+
+    const results = searchPwrAgentTools(fixture, [...requested, requested[0]].join(" "), 1);
+    expect(results.map(({ name }) => name)).toEqual(requested);
+    expect(nameReads).toBeLessThanOrEqual(2 * (names.length + requested.length));
+  });
+
   it.each([
     ["handoff child thread", "handoff_task"],
     ["split parallel tasks", "handoff_task"],

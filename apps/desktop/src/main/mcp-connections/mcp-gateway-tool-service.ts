@@ -212,6 +212,7 @@ export class McpGatewayToolService {
       const readsContext = this.canReadContext(context);
       /** Connections with at least one tool, before host policy narrows them. */
       const listsTools = new Set<string>();
+      const permittedToolConnections = new Set<string>();
       let candidateBytes = 0;
       const unavailable: McpGatewaySearchResult["unavailable"] = [];
       const resourceTools = context.backend === "codex"
@@ -254,6 +255,7 @@ export class McpGatewayToolService {
                 instructions.set(connectionId, { serverName: tool.serverName, instructions: serverInstructions });
               }
               candidates.push(tool);
+              permittedToolConnections.add(tool.connectionId);
             }
           } catch (error) {
             signal.throwIfAborted();
@@ -349,7 +351,7 @@ export class McpGatewayToolService {
         const matchingContext = methods && (toolMatches.has(connectionId)
           || args.connectionId === connectionId || scoreText(`${serverName} ${connectionId}`) > 0);
         if (!matchingSkill && !matchingContext) continue;
-        if (listsTools.has(connectionId) && !candidates.some((tool) => tool.connectionId === connectionId)) continue;
+        if (listsTools.has(connectionId) && !permittedToolConnections.has(connectionId)) continue;
         const servers = [...(result.servers ?? []), serverEntry(connectionId, serverName, identities.get(connectionId), serverNameInAgent, resourceTools, methods)];
         if (Buffer.byteLength(JSON.stringify({ ...result, servers })) > MAX_SEARCH_RESULT_BYTES) continue;
         result.servers = servers;

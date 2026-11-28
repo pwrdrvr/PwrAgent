@@ -206,16 +206,24 @@ function rankPwrAgentTools<T extends { name: string; description: string }, Defi
   limit: number,
   definitionFor: (tool: T) => Definition,
 ): Definition[] {
-  const terms = [...new Set(words(query))];
-  const runtimeModelDiscovery = isRuntimeModelDiscoveryQuery(query);
   // A named tool is a request, not a ranking hint. The 2026-10-01 Voice
   // manager turn asked for four names with limit 2, got two, then spent six
   // more searches recovering the rest. The limit caps only ranked matches.
-  const named = [...new Set(exactToolNames(query))]
-    .flatMap((name) => tools.filter((tool) => tool.name === name));
+  const exact = new Map<string, T[]>(exactToolNames(query).map((name) => [name, []]));
+  const remaining: T[] = [];
+  for (const tool of tools) {
+    const matches = exact.get(tool.name);
+    if (matches) matches.push(tool);
+    else remaining.push(tool);
+  }
+  const result = [...exact.values()].flatMap((matches) => matches.map(definitionFor));
+  const bounded = Math.min(5, Math.max(1, Number.isFinite(limit) ? Math.trunc(limit) : 3));
+  if (result.length >= bounded) return result;
+
+  const terms = [...new Set(words(query))];
+  const runtimeModelDiscovery = isRuntimeModelDiscoveryQuery(query);
   const preferred = preferredWaitTool(query);
-  const ranked = tools.filter((tool) => !named.includes(tool)
-    && (!runtimeModelDiscovery || describesRuntimeModelDiscovery(tool))).map((tool) => {
+  const ranked = remaining.filter((tool) => !runtimeModelDiscovery || describesRuntimeModelDiscovery(tool)).map((tool) => {
     const name = new Set(words(tool.name));
     const aliases = new Set(words(SEARCH_ALIASES[tool.name] ?? ""));
     const description = new Set(words(tool.description));
@@ -225,14 +233,12 @@ function rankPwrAgentTools<T extends { name: string; description: string }, Defi
   }).filter((match) => match.preferred || match.score > 0)
     .sort((a, b) => Number(b.preferred) - Number(a.preferred) || b.score - a.score || a.tool.name.localeCompare(b.tool.name))
     .map(({ tool }) => tool);
-  const bounded = Math.min(5, Math.max(1, Number.isFinite(limit) ? Math.trunc(limit) : 3));
   // Explicit names are requests, including their complete schemas. Only
   // ranked fill is budgeted, and its first result must remain callable even
   // when that one definition exceeds the budget by itself.
-  const result = named.map(definitionFor);
   let characters = JSON.stringify({ tools: result }).length;
   for (const tool of ranked) {
-    if (result.length >= Math.max(bounded, named.length)) break;
+    if (result.length >= bounded) break;
     const definition = definitionFor(tool);
     const addedCharacters = JSON.stringify(definition).length + (result.length ? 1 : 0);
     if (result.length && characters + addedCharacters > RANKED_RESULT_CHARACTER_BUDGET) break;
