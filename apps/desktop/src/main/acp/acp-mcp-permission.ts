@@ -113,7 +113,14 @@ export function inspectAcpMcpPermission(params: {
   if (toolCall.kind !== "other") {
     return undefined;
   }
-  const reportedName = readReportedMcpToolName(toolCall);
+  const geminiMcp = backendId === "acp:gemini"
+    ? asRecord(asRecord(asRecord(toolCall._meta)?.["gemini-cli"])?.mcp)
+    : undefined;
+  const geminiServer = readString(geminiMcp, "server_name");
+  const geminiTool = readString(geminiMcp, "tool_name");
+  const reportedName = geminiServer === PWRAGENT_TOOL_NAMESPACE && geminiTool
+    && /^[A-Za-z0-9_.-]+$/u.test(geminiTool) && servers?.registeredNames?.has(geminiServer)
+    ? `mcp__${geminiServer}__${geminiTool}` : readReportedMcpToolName(toolCall);
   if (!reportedName) {
     return undefined;
   }

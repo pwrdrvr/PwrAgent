@@ -174,7 +174,9 @@ function validateMcpResult(result) {
 }
 
 function validateWireResult(rows) {
-  const validRow = (row) => hasKeys(row, ["version", "provider", "requests"]) && row.version === 1
+  const validRow = (row) => hasKeys(row, ["version", "provider", "requests", ...(row?.testedBase ? ["testedBase"] : [])]) && row.version === 1
+    && (!row.testedBase || (hasKeys(row.testedBase, ["sha", "ref"]) && typeof row.testedBase.sha === "string"
+      && validBaseSha(row.testedBase.sha) && typeof row.testedBase.ref === "string" && Boolean(row.testedBase.ref)))
     && Array.isArray(row.requests) && row.requests.length === 10
     && row.requests.every((request) => hasKeys(request, WIRE_REQUEST_KEYS)
       && WIRE_REQUEST_KEYS.every((key) => Number.isSafeInteger(request[key])
@@ -580,6 +582,13 @@ async function publish({ github, context, core }) {
   ]);
   const current = measurement?.baseSha ? measurement : undefined;
   const currentMcp = mcpMeasurement?.baseSha === null ? undefined : mcpMeasurement;
+  const testedBases = (currentWire ?? []).flatMap(({ testedBase }) => testedBase ? [testedBase] : []);
+  const testedShas = [current?.baseSha, currentMcp?.baseSha, ...testedBases.map(({ sha }) => sha)].filter(Boolean);
+  const matchesTestedBase = (pull) => run.pull_requests?.length === 1 || (
+    testedShas.length > 0 && new Set(testedShas).size === 1
+    && (testedBases.length > 0 ? testedBases.every(({ ref }) => ref === pull.base.ref) : testedShas[0] === pull.base.sha)
+  );
+  if (!matchesTestedBase(matchedPull)) return core.info("An unassociated run must identify the base tested for this pull request.");
   const hasMeasurement = current || currentMcp || currentWire;
   if (!hasMeasurement && run.conclusion === "success") {
     return core.info("This successful CI attempt has no usable model request measurement.");
@@ -599,7 +608,7 @@ async function publish({ github, context, core }) {
   const comparison = current || currentMcp ? await findBaseline(github, context.repo, run, current, currentMcp, core) : {};
   const body = renderComment({ current, currentMcp, currentWire, source, runUrl, ...comparison });
   const { data: pull } = await github.rest.pulls.get({ ...context.repo, pull_number: pullNumber });
-  if (!matchesPull(pull, run, context.payload.repository.id) || pull.base.ref !== matchedPull.base.ref) {
+  if (!matchesPull(pull, run, context.payload.repository.id) || pull.base.ref !== matchedPull.base.ref || !matchesTestedBase(pull)) {
     return core.info("The pull request no longer matches this CI run.");
   }
   if (existing) {

@@ -485,9 +485,9 @@ async function createLargeMcpCatalog(home: string, includeFixtureResource: boole
       authMode: "oauth", enabled: true, configured: true, state: "ready", selectForNewThreads: false,
       createdAt: 0, updatedAt: 0,
     })),
-    registerBridge: async (id) => ({
+    registerBridge: vi.fn(async (id) => ({
       server: catalogFor(id).server, bindThread: () => {}, revoke: () => {},
-    }),
+    })),
     requestGatewayToolOperation: async ({ connectionId, operation, invocation, contextRequest, signal }) => {
       const client = new Client({ name: "benchmark-gateway", version: "1" });
       try {
@@ -1048,12 +1048,14 @@ async function exerciseToolReuse({
   const provider = scenario === kimi ? "codex" : scenario;
   const gatewayRoute = scenario === antigravity || scenario === geminiCli || scenario === kimiCode;
   const approvals: unknown[] = [];
+  const geminiGenericApprovals: unknown[] = [];
   const stop = registry.onEvent(async ({ backend, notification }) => {
     if (backend !== provider || !("threadId" in notification.params) || notification.params.threadId !== threadId) return;
     if (notification.method !== "mcpServer/elicitation/request"
       && notification.method !== "item/commandExecution/requestApproval") return;
     const { params } = notification;
     if (!gatewayRoute || notification.method === "mcpServer/elicitation/request") approvals.push(params);
+    if (scenario === geminiCli && notification.method === "item/commandExecution/requestApproval") geminiGenericApprovals.push(params);
     await registry.submitServerRequest({
       backend, threadId, turnId: String(params.turnId), requestId: String(params.requestId),
       response: notification.method === "mcpServer/elicitation/request"
@@ -1123,6 +1125,7 @@ async function exerciseToolReuse({
       captures.push({ ...capture, toolRequests });
     }
     expect(approvals, `${scenario} approvals for A, B, A`).toHaveLength(3);
+    expect(geminiGenericApprovals, "Gemini gateway calls use only the connection's source approval").toEqual([]);
     for (const [index, { tool }] of [firstInvocation, secondInvocation, reusedInvocation].entries()) {
       const approval = approvals[index];
       if (gatewayRoute) {
@@ -1442,6 +1445,7 @@ async function captureModelRequests(
       const report = await registry.describeThreadMcpConnections({ backend: provider, threadId });
       expect(Boolean(report.managedConnectionsViaGateway)).toBe(scenario === antigravity ? antigravityUsesGateway : true);
       expect(report.connections.map(({ connectionId }) => connectionId)).toEqual(mcp.connectionIds);
+      if (report.managedConnectionsViaGateway) expect(mcp.service.registerBridge).not.toHaveBeenCalled();
     }
     if (capabilities) {
       if (scenario === geminiCli || scenario === kimiCode) throw new Error("Use the five-turn gateway scenario.");
@@ -1653,12 +1657,16 @@ async function reportToolReuse(provider: BenchmarkCase, captures: Capture[]) {
       const name = (tool: WireObject) => String(tool.function ? object(tool.function).name : tool.name);
       const fixture = declared.filter((tool) => /fixture_(inventory|reviews|support)_lookup_/u.test(name(tool)));
       const pwragent = declared.filter((tool) =>
-        !fixture.includes(tool) && /^mcp(?:__|_)pwragent(?:__|_)/u.test(name(tool)));
+        !fixture.includes(tool) && ((tool.type === "namespace" && tool.name === "pwragent")
+          || /^mcp(?:__|_)pwragent(?:__|_)/u.test(name(tool))));
       const native = declared.filter((tool) => !fixture.includes(tool) && !pwragent.includes(tool));
       const tools = toolDefinitionBytes(body);
       const discoveryBytes = tools - jsonBytes(body.tools ?? []);
       const nativeBytes = groupBytes(native);
       const pwragentBytes = groupBytes(pwragent);
+      if (provider === "codex" && index === 0 && request === 0) {
+        expect(pwragentBytes, "Codex's native PwrAgent namespace contributes to the PwrAgent bytes").toBeGreaterThan(0);
+      }
       measurements.push({
         bytes, requestCeiling: ceiling.requests[index]!, nativeBytes, pwragentBytes, toolBytes: tools, toolCeiling: ceiling.tools,
       });
@@ -1678,7 +1686,11 @@ async function reportToolReuse(provider: BenchmarkCase, captures: Capture[]) {
     }
   }
   const report = rows.join("\n") + "\n";
-  if (wireArtifactPath) await appendFile(wireArtifactPath, JSON.stringify({ version: 1, provider, requests: measurements }) + "\n");
+  if (wireArtifactPath) {
+    const { PWRAGENT_MODEL_BENCH_BASE_SHA: sha, GITHUB_BASE_REF: ref } = process.env;
+    const testedBase = sha && ref ? { sha, ref } : undefined;
+    await appendFile(wireArtifactPath, JSON.stringify({ version: 1, provider, requests: measurements, testedBase }) + "\n");
+  }
   if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, report);
   console.info(report);
 }

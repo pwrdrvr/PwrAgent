@@ -393,14 +393,16 @@ jobs:
             PWRAGENT_MODEL_BENCH_BASE_SHA="$(node -e 'process.stdout.write(require("./scripts/ci/model-request-report.cjs").testedMergeBase())')"
             export PWRAGENT_MODEL_BENCH_BASE_SHA
           fi
+          status=0
           pnpm test apps/desktop/src/main/__tests__/model-request-size.test.ts \
             apps/desktop/src/main/__tests__/acp-supported-agents.test.ts \
             apps/desktop/src/main/__tests__/agent-instruction-delivery.property.test.ts \
             apps/desktop/src/main/__tests__/antigravity-mcp-catalog.property.test.ts \
-            scripts/ci/model-request-report.property.test.mjs scripts/ci/model-request-report.test.mjs --maxWorkers=2
-          node scripts/ci/native-acp-model-request-benchmark.mjs "${{ steps.model-runtimes.outputs.directory }}/node_modules/.bin/qwen"
-          node scripts/ci/native-acp-model-request-benchmark.mjs "${{ steps.model-runtimes.outputs.directory }}/node_modules/.bin/grok" grok
+            scripts/ci/model-request-report.property.test.mjs scripts/ci/model-request-report.test.mjs --maxWorkers=2 || status=$?
+          node scripts/ci/native-acp-model-request-benchmark.mjs "${{ steps.model-runtimes.outputs.directory }}/node_modules/.bin/qwen" || status=$?
+          node scripts/ci/native-acp-model-request-benchmark.mjs "${{ steps.model-runtimes.outputs.directory }}/node_modules/.bin/grok" grok || status=$?
           printf '\n### ACP protocol contracts\n\nThe owner tests cover all supported ACP routes. Qwen Code and Grok use direct ACP for their model captures.\n' >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
       - name: Upload model request measurements
         if: ${{ !cancelled() && (steps.model-request.outcome == 'success' || steps.model-request.outcome == 'failure') }}

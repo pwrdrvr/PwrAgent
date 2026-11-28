@@ -1,7 +1,6 @@
 import type { SpawnOptionsWithoutStdio } from "node:child_process";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { rm } from "node:fs/promises";
 import path from "node:path";
 import type { Readable, Writable } from "node:stream";
 import {
@@ -21,6 +20,7 @@ import {
 import { buildPwrAgentChildProcessEnv } from "../child-process-env.js";
 import { prependBundledToolsToPath } from "../bundled-tools.js";
 import { getMainLogger } from "../log.js";
+import { createAntigravityLaunchDirectory } from "./antigravity-launch-directory.js";
 import {
   isOwnedProcessTreeAlive,
   terminateOwnedProcessTree,
@@ -331,7 +331,7 @@ class AcpLineStdioTransport implements JsonRpcTransport {
     // checkout so session/new and session/load determine the project context.
     let cwd = this.options.isolatedLaunchDirectory;
     if (!cwd) {
-      this.launchDirectory = mkdtemp(path.join(tmpdir(), "pwragent-agy-acp-"));
+      this.launchDirectory = createAntigravityLaunchDirectory("pwragent-agy-acp-");
       cwd = await this.launchDirectory;
     }
     this.assertOpen();

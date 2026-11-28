@@ -126,11 +126,14 @@ continuation bytes, and number of model calls. Peak tool definition bytes
 include schema-bearing discovery results. Continuations are model requests after
 tool results and exclude title generation.
 
-The job uploads `model-request-results-attempt-N` for the default case and
-`model-request-mcp-results-attempt-N` for the large catalog and tool-use cases.
+The job uploads `model-request-results-attempt-N` for the default case,
+`model-request-mcp-results-attempt-N` for the large catalog and tool-use cases,
+and `model-request-five-turn-results-attempt-N` for the eight-route table.
 Completed MCP cases and budget violations remain visible when another case
-fails. The trusted publisher on `main` updates one numeric report per PR into
-`main`. Each artifact uses the first parent of the tested merge as its baseline
+fails. The trusted publisher on `main` updates one numeric report per PR,
+including stacked PRs. Runs without a GitHub PR association must identify the
+tested base before the publisher writes a comment. The report uses the first
+parent of the tested merge as its baseline
 when a successful `main` run has that measurement. Otherwise it uses a recent
 successful `main` push. The report identifies missing cases and historical
 measurements. Conversation totals and ceilings include continuations. A

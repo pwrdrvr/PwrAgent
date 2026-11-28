@@ -101,9 +101,9 @@ it("leaves an unassociated run alone when two open PRs share its exact head", as
   expect(api.github.rest.actions.listWorkflowRunArtifacts).not.toHaveBeenCalled();
 });
 
-it("rechecks the base branch before writing the report", async () => {
+it.skipIf(process.platform === "win32")("rechecks the base branch before writing the report", async () => {
   const api = fixtureApi({ associated: false, baseRef: "feature/parent" });
-  api.run.conclusion = "failure";
+  api.upload(api.run, archiveFixture(JSON.stringify({ ...result(100, 200), baseSha: mainSha })));
   api.github.rest.pulls.get.mockResolvedValueOnce({
     data: { ...api.pull, base: { ...api.pull.base, ref: "main" } },
   });
@@ -111,6 +111,19 @@ it("rechecks the base branch before writing the report", async () => {
   expect(api.comments).toHaveLength(0);
   expect(api.github.rest.pulls.get).toHaveBeenCalledTimes(1);
 });
+
+it.skipIf(process.platform === "win32").each(["feature/parent", "main"])(
+  "matches a fork wire run to its tested base ref when the current base is %s",
+  async (baseRef) => {
+    const api = fixtureApi({ associated: false, baseRef, eventBase: "d".repeat(40) });
+    const request = { bytes: 100, requestCeiling: 80, nativeBytes: 20, pwragentBytes: 0, toolBytes: 20, toolCeiling: 30 };
+    const row = { version: 1, provider: "acp:qwen", requests: Array(10).fill(request),
+      testedBase: { sha: mainSha, ref: "feature/parent" } };
+    api.upload(api.run, archiveFixture(JSON.stringify(row) + "\n", "model-request-five-turn.jsonl"), "wire");
+    await report.publish(api);
+    expect(api.comments).toHaveLength(baseRef === "feature/parent" ? 1 : 0);
+  },
+);
 
 it.skipIf(process.platform === "win32")("publishes all-route wire measurements independently of the legacy artifacts", async () => {
   const api = fixtureApi({ baseRef: "feature/parent" });
@@ -159,7 +172,7 @@ it.skipIf(process.platform === "win32")("selects the real first parent of the ch
     const prArchive = archiveFixture(JSON.stringify({ ...result(100, 200), baseSha: recorded }));
     const baseArchive = archiveFixture(JSON.stringify(result(100, 200)));
     for (const associated of [true, false]) {
-      const api = fixtureApi({ associated, eventBase, exactBase });
+      const api = fixtureApi({ associated, eventBase: associated ? eventBase : exactBase, exactBase });
       api.upload(api.run, prArchive);
       api.upload(api.exact, baseArchive);
       api.upload(api.recent, baseArchive);

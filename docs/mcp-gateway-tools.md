@@ -479,12 +479,14 @@ that are still opening. Cancellation cannot undo an already completed external
 effect; the gateway never automatically retries side effects.
 
 Ordinary search results are capped at 24,000 bytes and always contain whole
-schemas. Antigravity's explicit single-tool lookup can use up to 64,000 bytes.
-An oversized definition on another backend requires native invocation.
-`call_mcp_tool` accepts up to 64,000 serialized bytes on Antigravity and
-16,000 bytes on other backends, including the invocation identity. Both
-Antigravity access modes use the same limits and follow their existing consent
-policy. Size rejection happens before dispatch, and any error after dispatch
+schemas. Antigravity, Gemini CLI and Kimi Code can request up to 64,000 bytes
+with an explicit single-tool lookup. `call_mcp_tool` accepts up to 64,000
+serialized bytes on those routes and 16,000 bytes on other backends, including
+the invocation identity. Both Antigravity access modes use the same limits and
+follow their existing consent policy. Tools beyond these limits require a
+native MCP attachment. Gemini and Kimi use the gateway for selected managed
+connections, so oversized calls on those sessions are currently unavailable.
+Size rejection happens before dispatch, and any error after dispatch
 returns through the original call without replay. Catalog reads allow at
 most 20 pages, 2,000 tools and 2 MB per connection. Search scans at most 64
 selected connections, four at a time, with an 8 MB combined catalog budget.

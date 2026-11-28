@@ -1,6 +1,6 @@
 import { spawn, type SpawnOptions } from "node:child_process";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { devNull, tmpdir } from "node:os";
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import { devNull } from "node:os";
 import path from "node:path";
 import { createCommandInvocation } from "@pwrdrvr/agent-transport";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env.js";
@@ -8,6 +8,7 @@ import { isSafeExternalOpenUrl } from "../external-url-policy.js";
 import { terminateOwnedProcessTree } from "../process-tree.js";
 import type { AcpLaunchDescriptor } from "./acp-launch-descriptor.js";
 import { AcpStdioJsonRpcTransport, type AcpStdioSpawn } from "./acp-stdio-transport.js";
+import { createAntigravityLaunchDirectory } from "./antigravity-launch-directory.js";
 import { holdAntigravityExecutable, MANAGED_ANTIGRAVITY_ENV } from "./antigravity-runtime-retention.js";
 
 export const ANTIGRAVITY_SIGN_IN_TIMEOUT_MS = 5 * 60_000;
@@ -121,7 +122,7 @@ export class AntigravitySignIn {
     input: LoginInput,
     onReady: () => void,
   ): Promise<string> {
-    const cwd = await mkdtemp(path.join(tmpdir(), "pwragent-agy-sign-in-")).catch(() => {
+    const cwd = await createAntigravityLaunchDirectory("pwragent-agy-sign-in-").catch(() => {
       throw new Error("Could not create an Antigravity sign-in workspace.");
     });
     try {

@@ -193,6 +193,7 @@ try {
   const requestCeilings = grok ? [58_000, 61_000, 62_000, 65_000, 66_000] : [82_000, 85_000, 86_000, 89_000, 90_000];
   const toolCeiling = grok ? 54_000 : 34_000;
   const measurements = [];
+  const budgetFailures = [];
   const rows = [
     `### ${routeName} direct ACP capture (bytes)`, "",
     "| Turn | Request | Request bytes (ceiling) | Native declarations | Discovery payloads | Tool bytes (ceiling) |",
@@ -220,11 +221,21 @@ try {
         bytes, requestCeiling: requestCeilings[index], nativeBytes, pwragentBytes: 0,
         toolBytes: nativeBytes + discoveryBytes, toolCeiling,
       });
-      assert(bytes <= requestCeilings[index], `${routeName} turn ${index + 1} request exceeded its ceiling (${bytes})`);
-      assert(nativeBytes + discoveryBytes <= toolCeiling, `${routeName} turn ${index + 1} tool bytes exceeded their ceiling`);
+      if (bytes > requestCeilings[index]) {
+        budgetFailures.push(`${routeName} turn ${index + 1} request exceeded its ceiling (${bytes})`);
+      }
+      if (nativeBytes + discoveryBytes > toolCeiling) {
+        budgetFailures.push(`${routeName} turn ${index + 1} tool bytes exceeded their ceiling (${nativeBytes + discoveryBytes})`);
+      }
       const phase = step === 0 ? "Primary" : plan.search && step === 1 ? "After search" : "After invocation";
       rows.push(`| ${index + 1} | ${phase} | ${bytes} (${requestCeilings[index]}) | ${nativeBytes} | ${discoveryBytes} | ${nativeBytes + discoveryBytes} (${toolCeiling}) |`);
     }
+  }
+  const wireArtifactPath = process.env.PWRAGENT_MODEL_BENCH_WIRE_RESULT;
+  if (wireArtifactPath) {
+    const { PWRAGENT_MODEL_BENCH_BASE_SHA: sha, GITHUB_BASE_REF: ref } = process.env;
+    const testedBase = sha && ref ? { sha, ref } : undefined;
+    await appendFile(wireArtifactPath, JSON.stringify({ version: 1, provider: `acp:${provider}`, requests: measurements, testedBase }) + "\n");
   }
   const siblingPrompt = "Reply OK. Sibling workspace.";
   const siblingStart = requests.length;
@@ -266,12 +277,9 @@ try {
   assert.equal(delivered.child === files.child.slice(0, expectedRuleBytes), true);
   rows.push("", `Nested instruction bytes: ${scopeBytes[0]} root, ${scopeBytes[1]} child.`);
   const report = rows.join("\n") + "\n";
-  const wireArtifactPath = process.env.PWRAGENT_MODEL_BENCH_WIRE_RESULT;
-  if (wireArtifactPath) {
-    await appendFile(wireArtifactPath, JSON.stringify({ version: 1, provider: `acp:${provider}`, requests: measurements }) + "\n");
-  }
   if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, report);
   process.stdout.write(report);
+  assert.equal(budgetFailures.length, 0, budgetFailures.join("\n"));
 } finally {
   child?.kill();
   server.closeAllConnections();
