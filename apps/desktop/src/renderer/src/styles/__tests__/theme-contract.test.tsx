@@ -1714,26 +1714,38 @@ describe("Tangerine Terminal theme contract", () => {
 
     const loneRule = extractRuleBody(
       css,
-      ".directory-row__header--with-launchpad:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta",
+      ".directory-row__header--with-launchpad:has(.directory-row__launchpad-cluster [aria-expanded=\"true\"]) .directory-row__summary-meta",
     );
     expect(loneRule).toContain("opacity: 0;");
     expect(loneRule).toContain(`min-width: ${buttonWidth}px;`);
 
     const splitRule = extractRuleBody(
       css,
-      ".directory-row__header--with-launchpad.directory-row__header--split:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta",
+      ".directory-row__header--with-launchpad.directory-row__header--split:has(.directory-row__launchpad-cluster [aria-expanded=\"true\"]) .directory-row__summary-meta",
     );
     expect(splitRule).toContain(`min-width: ${buttonWidth + targetsWidth}px;`);
 
     // extractRuleBody reads only the selector line before `{`, which is the
-    // keyboard half. Pin the mouse half to the same rules.
+    // open-menu arm. Pin the mouse and keyboard arms to the same rules.
     expect(css).toContain(
       ".directory-row__header--with-launchpad:hover .directory-row__summary-meta,\n"
-        + ".directory-row__header--with-launchpad:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta {",
+        + ".directory-row__header--with-launchpad:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta,\n"
+        + ".directory-row__header--with-launchpad:has(.directory-row__launchpad-cluster [aria-expanded=\"true\"]) .directory-row__summary-meta {",
     );
     expect(css).toContain(
       ".directory-row__header--with-launchpad.directory-row__header--split:hover .directory-row__summary-meta,\n"
-        + ".directory-row__header--with-launchpad.directory-row__header--split:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta {",
+        + ".directory-row__header--with-launchpad.directory-row__header--split:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta,\n"
+        + ".directory-row__header--with-launchpad.directory-row__header--split:has(.directory-row__launchpad-cluster [aria-expanded=\"true\"]) .directory-row__summary-meta {",
+    );
+  });
+
+  it("keeps a project header's machine button shown while its menu is open", () => {
+    // Other machines… on a project card hangs its menu from this button as
+    // the card closes. Shown only on hover or keyboard focus, the button
+    // faded once the pointer left the header, and the menu hung under
+    // nothing, as the row kebab's menu did before its open arm.
+    expect(css).toMatch(
+      /\.directory-row__header:hover \.directory-row__launchpad-cluster,\s*\.directory-row__launchpad-cluster:has\(:focus-visible\),\s*\.directory-row__launchpad-cluster:has\(\[aria-expanded="true"\]\),[^{]*\{\s*opacity:\s*1;\s*\}/,
     );
   });
 

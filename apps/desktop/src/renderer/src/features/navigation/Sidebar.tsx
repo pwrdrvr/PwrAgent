@@ -201,6 +201,7 @@ import { ProjectIndex, type ProjectIndexEntry } from "./ProjectIndex";
 import { projectTurnMarks } from "./project-index";
 import { ForgeAutomationDialog } from "../forge-automation/ForgeAutomationDialog";
 import { SettleUnpinnedDialog } from "./SettleUnpinnedDialog";
+import { bulkSettleTargets } from "./bulk-settle";
 import {
   threadSettleOffered,
   threadSettleRefusal,
@@ -701,6 +702,7 @@ type SidebarProps = {
   onSetThreadSettled?: (
     thread: NavigationThreadSummary,
     settled: boolean,
+    options?: { keepError?: boolean },
   ) => Promise<SetThreadSettledResponse | undefined>;
   /** Settle Unpinned… on a project's owner: candidates, then the confirmed list. */
   onSettleDirectoryUnpinned?: (
@@ -2659,7 +2661,18 @@ function SidebarContent(props: SidebarProps) {
     directory: NavigationDirectorySummary,
     anchor: HTMLElement,
   ): void => {
-    const rect = anchor.getBoundingClientRect();
+    // The card closes as the menu opens, so the menu hangs from the header's
+    // own machine button, which shows it as open. A header scrolled out of
+    // the lane is still laid out, so it counts only inside the scroll
+    // region; otherwise the card's button, read before the card goes.
+    const header = [...sidebarRef.current?.querySelectorAll<HTMLElement>("section.directory-row") ?? []]
+      .find((section) => section.dataset.directoryKey === directory.key);
+    const machines = header?.querySelector<HTMLElement>(".directory-row__launchpad-cluster [aria-haspopup='menu']");
+    const region = scrollRegionRef.current?.getBoundingClientRect();
+    const machinesRect = machines?.getClientRects().length ? machines.getBoundingClientRect() : undefined;
+    const rect = machinesRect && (!region || (machinesRect.top >= region.top && machinesRect.bottom <= region.bottom))
+      ? machinesRect
+      : anchor.getBoundingClientRect();
     openDirectoryTargetMenu(directory, {
       x: rect.right,
       y: rect.bottom + 4,
@@ -3784,14 +3797,7 @@ function SidebarContent(props: SidebarProps) {
     Boolean(contextMenuStop) ||
     contextMenuCanMarkRead ||
     contextMenuCanMarkUnread ||
-    contextMenuCanSendToMachine ||
-    contextMenuCanArchive;
-  const contextMenuHasTopActions =
-    contextMenuHasCheckSection ||
-    contextMenuCanSettle ||
-    contextMenuHasCreationActions ||
-    contextMenuHasManagementActions ||
-    contextMenuCanRemoveRemotePin;
+    contextMenuCanSendToMachine;
   const contextMenuHasBindings = Boolean(
     !contextMenuIsBulk &&
       contextMenu &&
@@ -3824,7 +3830,6 @@ function SidebarContent(props: SidebarProps) {
   const bulkHasManagementActions = Boolean(
     (bulkUnlinkableThreads.length > 0
       && (props.onUnlinkThreads || props.onSetThreadParent)) ||
-      bulkArchivableThreads.length > 0 ||
       bulkCanMarkRead,
   );
   const bulkThreadLinks = uniqueContextMenuValues(
@@ -3913,7 +3918,6 @@ function SidebarContent(props: SidebarProps) {
       || directoryContextMenu?.directory.kind === "workspace")
     ? directoryContextMenu.directory.path
     : undefined;
-  const directoryMenuHasPathSection = directoryMenuPath !== undefined;
   const directoryMenuForgeRepository =
     !directoryContextMenuIsBulk && !directoryMenuIsPlaceholder && props.onOpenForgePermissions
       ? directoryContextMenu?.directory.repositoryKey
@@ -4019,8 +4023,11 @@ function SidebarContent(props: SidebarProps) {
     // row's own count answers here, on every hover and update; the loaded
     // rows, which can run ahead of that count, are walked only on a click.
     const hasChildThreads = ordinaryChildCountOf(live) > 0;
-    const openMenu = (anchor: HTMLElement): void => {
-      const rect = anchor.getBoundingClientRect();
+    const openMenu = (): void => {
+      // The card closes as its menu opens, so the menu hangs from the row's
+      // own ⋮, which shows while its menu is open, not from where the card
+      // was. A row without one anchors it to the row itself.
+      const rect = (row.querySelector<HTMLElement>(".thread-row__overflow-button") ?? row).getBoundingClientRect();
       openThreadContextMenu(
         thread,
         {
@@ -4076,10 +4083,10 @@ function SidebarContent(props: SidebarProps) {
       ...(threadCanMarkRead(thread) ? { markRead: () => markReadFromContextMenu([thread]) } : {}),
       ...(!hasChildThreads && canArchiveThread(thread) && threadCanRouteRemoteCapability(thread, "turn_control")
         ? {
-            archive: (anchor: HTMLElement) => {
+            archive: () => {
               // A sub-thread loaded before its parent's count caught up:
               // the menu offers the two archives instead.
-              if (countArchiveGroup(live, navigationThreads, navigationThreadByKey).childCount > 0) openMenu(anchor);
+              if (countArchiveGroup(live, navigationThreads, navigationThreadByKey).childCount > 0) openMenu();
               else archiveFromContextMenu(thread);
             },
           }
@@ -4632,6 +4639,27 @@ function SidebarContent(props: SidebarProps) {
         {federationLabel ? null : props.footerStatus}
 
         {(function renderThreadContextMenu() {
+          // A selection settles as the single menu does, tray by tray.
+          const bulkSettle = contextMenuIsBulk && props.onSetThreadSettled
+            ? bulkSettleTargets(contextMenuThreads, navigationThreadByKey, threadCanSettle)
+            : undefined;
+          const settleThreads = (threads: NavigationThreadSummary[], settled: boolean): void => {
+            setContextMenu(undefined);
+            // Only the first request clears the last settle notice, so an
+            // earlier thread's refusal stays shown while the rest settle.
+            let sent = 0;
+            const settleOne = async (thread: NavigationThreadSummary): Promise<void> => {
+              const response = await props.onSetThreadSettled?.(thread, settled, sent++ ? { keepError: true } : undefined);
+              // Refused, the tray stays out, so the selected threads it held
+              // back settle on their own.
+              if (settled && (!response || response.refusal)) {
+                for (const held of bulkSettle?.held.get(threadSummaryIdentityKey(thread)) ?? []) await settleOne(held);
+              }
+            };
+            void revealHoverStableSnapshot(async () => {
+              for (const thread of threads) await settleOne(thread);
+            });
+          };
           return (
             contextMenu ? (
               <div
@@ -4653,10 +4681,9 @@ function SidebarContent(props: SidebarProps) {
                 onClick={(event) => event.stopPropagation()}
               >
                 {contextMenuIsBulk ? (
-                  <>
-                    {bulkRemovableRemotePins.length > 0 ? (
-                      <>
-                        <div className="thread-context-menu__section">
+                  joinMenuSections([
+                    bulkRemovableRemotePins.length > 0 ? (
+                        <div key="remote-pins" className="thread-context-menu__section">
                           <button
                             aria-label={`Remove ${formatThreadCount(bulkRemovableRemotePins.length)} from My List. Threads on their owning instances are untouched.`}
                             className="thread-context-menu__button--stacked"
@@ -4670,11 +4697,9 @@ function SidebarContent(props: SidebarProps) {
                             </span>
                           </button>
                         </div>
-                        <div className="thread-context-menu__separator" role="separator" />
-                      </>
-                    ) : null}
-                    {bulkHasPinActions ? (
-                      <div className="thread-context-menu__section">
+                    ) : null,
+                    bulkHasPinActions ? (
+                      <div key="pin" className="thread-context-menu__section">
                         {bulkPinnedThreads.length > 0 ? (
                           <button
                             role="menuitem"
@@ -4694,12 +4719,67 @@ function SidebarContent(props: SidebarProps) {
                           </button>
                         ) : null}
                       </div>
-                    ) : null}
-                    {bulkHasPinActions && bulkHasManagementActions ? (
-                      <div className="thread-context-menu__separator" role="separator" />
-                    ) : null}
-                    {bulkHasManagementActions ? (
-                      <div className="thread-context-menu__section">
+                    ) : null,
+                    // Settle, Unsettle and Archive put threads away, as in
+                    // the single thread's menu.
+                    bulkSettle?.settle.length || bulkSettle?.unsettle.length || bulkSettle?.working
+                      || bulkArchivableThreads.length > 0 ? (
+                      <div key="put-away" className="thread-context-menu__section">
+                        {bulkSettle?.settle.length ? (
+                          <button
+                            aria-label={bulkSettle.working
+                              ? `Settle ${formatThreadCount(bulkSettle.settle.length)}. Skips ${formatThreadCount(bulkSettle.working).toLowerCase()} working`
+                              : undefined}
+                            className={bulkSettle.working ? "thread-context-menu__button--stacked" : undefined}
+                            role="menuitem"
+                            type="button"
+                            onClick={() => settleThreads(bulkSettle.settle, true)}
+                          >
+                            <span>Settle {formatThreadCount(bulkSettle.settle.length)}</span>
+                            {bulkSettle.working ? (
+                              <span className="thread-context-menu__item-detail">
+                                Skips {formatThreadCount(bulkSettle.working).toLowerCase()} working
+                              </span>
+                            ) : null}
+                          </button>
+                        ) : bulkSettle?.working ? (
+                          <button
+                            aria-disabled="true"
+                            className="thread-context-menu__button--stacked"
+                            role="menuitem"
+                            type="button"
+                            onClick={(event) => event.preventDefault()}
+                          >
+                            <span>Settle</span>
+                            <span className="thread-context-menu__item-detail">
+                              {formatThreadCount(bulkSettle.working)} working; settle them once idle
+                            </span>
+                          </button>
+                        ) : null}
+                        {bulkSettle?.unsettle.length ? (
+                          <button
+                            role="menuitem"
+                            type="button"
+                            onClick={() => settleThreads(bulkSettle.unsettle, false)}
+                          >
+                            Unsettle {formatThreadCount(bulkSettle.unsettle.length)}
+                          </button>
+                        ) : null}
+                        {bulkArchivableThreads.length > 0 ? (
+                          <button
+                            role="menuitem"
+                            type="button"
+                            onClick={() =>
+                              archiveThreadsFromContextMenu(bulkArchivableThreads)
+                            }
+                          >
+                            Archive {formatThreadCount(bulkArchivableThreads.length)}
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null,
+                    bulkHasManagementActions ? (
+                      <div key="manage" className="thread-context-menu__section">
                         {bulkCanMarkRead ? (
                           <button
                             role="menuitem"
@@ -4722,23 +4802,9 @@ function SidebarContent(props: SidebarProps) {
                             Parent
                           </button>
                         ) : null}
-                        {bulkArchivableThreads.length > 0 ? (
-                          <button
-                            role="menuitem"
-                            type="button"
-                            onClick={() =>
-                              archiveThreadsFromContextMenu(bulkArchivableThreads)
-                            }
-                          >
-                            Archive {formatThreadCount(bulkArchivableThreads.length)}
-                          </button>
-                        ) : null}
                       </div>
-                    ) : null}
-                    {bulkHasPinActions || bulkHasManagementActions ? (
-                      <div className="thread-context-menu__separator" role="separator" />
-                    ) : null}
-                    <div className="thread-context-menu__section">
+                    ) : null,
+                    <div key="copy" className="thread-context-menu__section">
                       <button
                         role="menuitem"
                         type="button"
@@ -4771,22 +4837,20 @@ function SidebarContent(props: SidebarProps) {
                           Copy Branch Names
                         </button>
                       ) : null}
-                    </div>
-                  </>
+                    </div>,
+                  ])
                 ) : (
-                  <>
-                    {contextMenu.openIn ? (
-                      <>
-                        <ThreadOpenInMenuItems
-                          targets={contextMenu.openIn.targets}
-                          run={contextMenu.openIn.run}
-                          onDone={() => setContextMenu(undefined)}
-                        />
-                        <div className="thread-context-menu__separator" role="separator" />
-                      </>
-                    ) : null}
-                    {contextMenuCanRemoveRemotePin ? (
-                      <div className="thread-context-menu__section">
+                  joinMenuSections([
+                    contextMenu.openIn?.targets.length ? (
+                      <ThreadOpenInMenuItems
+                        key="open-in"
+                        targets={contextMenu.openIn.targets}
+                        run={contextMenu.openIn.run}
+                        onDone={() => setContextMenu(undefined)}
+                      />
+                    ) : null,
+                    contextMenuCanRemoveRemotePin ? (
+                      <div key="remote-pin" className="thread-context-menu__section">
                         <button
                           aria-label="Remove from My List. The thread on the owning instance is untouched."
                           className="thread-context-menu__button--stacked"
@@ -4804,12 +4868,9 @@ function SidebarContent(props: SidebarProps) {
                           </span>
                         </button>
                       </div>
-                    ) : null}
-                    {contextMenuCanRemoveRemotePin && contextMenuHasCheckSection ? (
-                      <div className="thread-context-menu__separator" role="separator" />
-                    ) : null}
-                    {contextMenuHasCheckSection ? (
-                      <div className="thread-context-menu__section">
+                    ) : null,
+                    contextMenuHasCheckSection ? (
+                      <div key="checks" className="thread-context-menu__section">
                         {contextMenuHasPinAction ? (
                         <button
                           role="menuitemcheckbox"
@@ -4857,14 +4918,12 @@ function SidebarContent(props: SidebarProps) {
                           </button>
                         ) : null}
                       </div>
-                    ) : null}
-                    {contextMenuCanSettle ? (
-                      <>
-                        {contextMenuHasCheckSection ? (
-                          <div className="thread-context-menu__separator" role="separator" />
-                        ) : null}
-                        <div className="thread-context-menu__section">
-                          {contextMenuSettleRefusal ? (
+                    ) : null,
+                    // Settle and Archive both put a finished thread away, so
+                    // they share a section: Settle first, Archive after it.
+                    contextMenuCanSettle || contextMenuCanArchive ? (
+                      <div key="put-away" className="thread-context-menu__section">
+                        {!contextMenuCanSettle ? null : contextMenuSettleRefusal ? (
                             <button
                               aria-disabled="true"
                               className="thread-context-menu__button--stacked"
@@ -4886,19 +4945,56 @@ function SidebarContent(props: SidebarProps) {
                               {contextMenuPinThread!.settledAt !== undefined ? "Unsettle" : "Settle"}
                             </button>
                           )}
-                        </div>
-                        {!contextMenuHasCheckSection
-                          && (contextMenuHasCreationActions || contextMenuHasManagementActions) ? (
-                          <div className="thread-context-menu__separator" role="separator" />
+                        {contextMenuCanArchive && contextMenuHasChildThreads ? (
+                          <>
+                            <button
+                              aria-label={`Archive Thread Only. ${contextMenuUngroupLabel}`}
+                              className="thread-context-menu__button--stacked"
+                              role="menuitem"
+                              type="button"
+                              onClick={() =>
+                                archiveFromContextMenu(contextMenu.thread, {
+                                  includeSubthreads: false,
+                                })
+                              }
+                            >
+                              <span>Archive Thread Only</span>
+                              <span className="thread-context-menu__item-detail">
+                                {contextMenuUngroupLabel}
+                              </span>
+                            </button>
+                            <button
+                              aria-label={`Archive Thread and Sub-Threads. ${contextMenuArchiveGroupLabel}`}
+                              className="thread-context-menu__button--stacked"
+                              role="menuitem"
+                              type="button"
+                              onClick={() =>
+                                archiveFromContextMenu(contextMenu.thread, {
+                                  includeSubthreads: true,
+                                })
+                              }
+                            >
+                              <span>Archive Thread + Sub-Threads</span>
+                              <span className="thread-context-menu__item-detail">
+                                {contextMenuArchiveGroupLabel}
+                              </span>
+                            </button>
+                          </>
+                        ) : contextMenuCanArchive ? (
+                          <button
+                            role="menuitem"
+                            type="button"
+                            aria-keyshortcuts={ariaKeyShortcutsFor(keybindings, "threads.archive")}
+                            onClick={() => archiveFromContextMenu(contextMenu.thread)}
+                          >
+                            <span>Archive Thread</span>
+                            {menuShortcut("threads.archive")}
+                          </button>
                         ) : null}
-                      </>
-                    ) : null}
-                    {contextMenuHasCheckSection &&
-                    (contextMenuHasCreationActions || contextMenuHasManagementActions) ? (
-                      <div className="thread-context-menu__separator" role="separator" />
-                    ) : null}
-                    {contextMenuHasCreationActions ? (
-                      <div className="thread-context-menu__section">
+                      </div>
+                    ) : null,
+                    contextMenuHasCreationActions ? (
+                      <div key="create" className="thread-context-menu__section">
                         {contextMenuCanCreateSubthread ? (
                           <>
                             <button
@@ -4986,12 +5082,9 @@ function SidebarContent(props: SidebarProps) {
                           </>
                         ) : null}
                       </div>
-                    ) : null}
-                    {contextMenuHasCreationActions && contextMenuHasManagementActions ? (
-                      <div className="thread-context-menu__separator" role="separator" />
-                    ) : null}
-                    {contextMenuHasManagementActions ? (
-                      <div className="thread-context-menu__section">
+                    ) : null,
+                    contextMenuHasManagementActions ? (
+                      <div key="manage" className="thread-context-menu__section">
                         {contextMenuCanUnlinkSubthread ? (
                           <button
                             role="menuitem"
@@ -5150,59 +5243,10 @@ function SidebarContent(props: SidebarProps) {
                             Send to Another Machine…
                           </button>
                         ) : null}
-                        {contextMenuCanArchive && contextMenuHasChildThreads ? (
-                          <>
-                            <button
-                              aria-label={`Archive Thread Only. ${contextMenuUngroupLabel}`}
-                              className="thread-context-menu__button--stacked"
-                              role="menuitem"
-                              type="button"
-                              onClick={() =>
-                                archiveFromContextMenu(contextMenu.thread, {
-                                  includeSubthreads: false,
-                                })
-                              }
-                            >
-                              <span>Archive Thread Only</span>
-                              <span className="thread-context-menu__item-detail">
-                                {contextMenuUngroupLabel}
-                              </span>
-                            </button>
-                            <button
-                              aria-label={`Archive Thread and Sub-Threads. ${contextMenuArchiveGroupLabel}`}
-                              className="thread-context-menu__button--stacked"
-                              role="menuitem"
-                              type="button"
-                              onClick={() =>
-                                archiveFromContextMenu(contextMenu.thread, {
-                                  includeSubthreads: true,
-                                })
-                              }
-                            >
-                              <span>Archive Thread + Sub-Threads</span>
-                              <span className="thread-context-menu__item-detail">
-                                {contextMenuArchiveGroupLabel}
-                              </span>
-                            </button>
-                          </>
-                        ) : contextMenuCanArchive ? (
-                          <button
-                            role="menuitem"
-                            type="button"
-                            aria-keyshortcuts={ariaKeyShortcutsFor(keybindings, "threads.archive")}
-                            onClick={() => archiveFromContextMenu(contextMenu.thread)}
-                          >
-                            <span>Archive Thread</span>
-                            {menuShortcut("threads.archive")}
-                          </button>
-                        ) : null}
                       </div>
-                    ) : null}
-                    {contextMenuHasTopActions && contextMenuHasBindings ? (
-                      <div className="thread-context-menu__separator" role="separator" />
-                    ) : null}
-                    {contextMenuHasBindings ? (
-                      <div className="thread-context-menu__section">
+                    ) : null,
+                    contextMenuHasBindings ? (
+                      <div key="bindings" className="thread-context-menu__section">
                         {(contextMenu.thread.messagingBindings ?? []).map((binding) => {
                           const action = `Unbind from ${formatPlatformLabel(binding.platform)}`;
                           const name = binding.conversationTitle
@@ -5236,11 +5280,8 @@ function SidebarContent(props: SidebarProps) {
                           );
                         })}
                       </div>
-                    ) : null}
-                    {contextMenuHasTopActions || contextMenuHasBindings ? (
-                      <div className="thread-context-menu__separator" role="separator" />
-                    ) : null}
-                    <div className="thread-context-menu__section">
+                    ) : null,
+                    <div key="copy" className="thread-context-menu__section">
                       {contextMenuPullRequest ? (
                         <>
                           <button
@@ -5366,8 +5407,8 @@ function SidebarContent(props: SidebarProps) {
                           Copy Diagnostics Info
                         </button>
                       ) : null}
-                    </div>
-                  </>
+                    </div>,
+                  ])
                 )}
               </div>
             ) : null
@@ -5513,8 +5554,9 @@ function SidebarContent(props: SidebarProps) {
             }}
             onClick={(event) => event.stopPropagation()}
           >
-            {directoryMenuCanMarkRead || directoryMenuCanSettleUnpinned ? (
-              <div className="thread-context-menu__section">
+            {joinMenuSections([
+            directoryMenuCanMarkRead || directoryMenuCanSettleUnpinned ? (
+              <div key="read-settle" className="thread-context-menu__section">
                 {directoryMenuCanMarkRead ? (
                   <button
                     role="menuitem"
@@ -5537,12 +5579,9 @@ function SidebarContent(props: SidebarProps) {
                   </button>
                 ) : null}
               </div>
-            ) : null}
-            {(directoryMenuCanMarkRead || directoryMenuCanSettleUnpinned) && directoryMenuHasPinActions ? (
-              <div className="thread-context-menu__separator" role="separator" />
-            ) : null}
-            {directoryMenuHasPinActions ? (
-              <div className="thread-context-menu__section">
+            ) : null,
+            directoryMenuHasPinActions ? (
+              <div key="pin" className="thread-context-menu__section">
                 {directoryMenuCanPin ? (
                   <button
                     role="menuitem"
@@ -5591,13 +5630,9 @@ function SidebarContent(props: SidebarProps) {
                   </>
                 ) : null}
               </div>
-            ) : null}
-            {directoryMenuHasPathSection
-              && (directoryMenuCanMarkRead || directoryMenuCanSettleUnpinned || directoryMenuHasPinActions) ? (
-              <div className="thread-context-menu__separator" role="separator" />
-            ) : null}
-            {directoryMenuPath !== undefined ? (
-              <div className="thread-context-menu__section">
+            ) : null,
+            directoryMenuPath !== undefined ? (
+              <div key="path" className="thread-context-menu__section">
                 {canRevealPath ? (
                   <button
                     role="menuitem"
@@ -5628,13 +5663,9 @@ function SidebarContent(props: SidebarProps) {
                     }}>Project Checkouts…</button>
                   ) : null}
               </div>
-            ) : null}
-            {directoryMenuHasForgeSection
-              && (directoryMenuCanMarkRead || directoryMenuCanSettleUnpinned || directoryMenuHasPinActions || directoryMenuHasPathSection) ? (
-              <div className="thread-context-menu__separator" role="separator" />
-            ) : null}
-            {directoryMenuHasForgeSection ? (
-              <div className="thread-context-menu__section">
+            ) : null,
+            directoryMenuHasForgeSection ? (
+              <div key="forge" className="thread-context-menu__section">
                 {directoryMenuCanForgeAutomation ? (
                   <>
                     <button
@@ -5671,13 +5702,9 @@ function SidebarContent(props: SidebarProps) {
                   </button>
                 ) : null}
               </div>
-            ) : null}
-            {(directoryMenuHasForgeSection || directoryMenuHasPathSection)
-              && (directoryMenuCanArchive || directoryMenuCanCleanUp) ? (
-              <div className="thread-context-menu__separator" role="separator" />
-            ) : null}
-            {directoryMenuCanCleanUp || directoryMenuCanArchive ? (
-              <div className="thread-context-menu__section">
+            ) : null,
+            directoryMenuCanCleanUp || directoryMenuCanArchive ? (
+              <div key="archive" className="thread-context-menu__section">
                 {directoryMenuCanCleanUp ? (
                   <button
                     role="menuitem"
@@ -5711,13 +5738,9 @@ function SidebarContent(props: SidebarProps) {
                   </button>
                 ) : null}
               </div>
-            ) : null}
-            {directoryMenuCanRemove
-              && (directoryMenuCanMarkRead || directoryMenuCanSettleUnpinned || directoryMenuHasPinActions) ? (
-              <div className="thread-context-menu__separator" role="separator" />
-            ) : null}
-            {directoryMenuCanRemove ? (
-              <div className="thread-context-menu__section">
+            ) : null,
+            directoryMenuCanRemove ? (
+              <div key="remove" className="thread-context-menu__section">
                 <button
                   role="menuitem"
                   type="button"
@@ -5728,7 +5751,8 @@ function SidebarContent(props: SidebarProps) {
                   Remove Directory
                 </button>
               </div>
-            ) : null}
+            ) : null,
+            ])}
           </div>
         ) : null}
 
@@ -5881,6 +5905,14 @@ function formatProfileIdentityTooltip(params: {
 function formatPlatformLabel(platform: string): string {
   if (!platform) return platform;
   return platform.charAt(0).toUpperCase() + platform.slice(1);
+}
+
+/** A menu's present sections, with one separator between each pair. */
+function joinMenuSections(sections: readonly ReactNode[]): ReactNode[] {
+  return sections.filter(Boolean).flatMap((section, index) => index === 0 ? [section] : [
+    <div key={`separator-${index}`} className="thread-context-menu__separator" role="separator" />,
+    section,
+  ]);
 }
 
 function placeThreadContextMenu(

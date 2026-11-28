@@ -78,9 +78,9 @@ export type SidebarThreadCardActions = {
   markRead?: () => void;
   stop?: () => void;
   /** Archives the thread, or opens the menu's two archives for a parent. */
-  archive?: (anchor: HTMLElement) => void;
-  /** The row's own context menu, anchored to the card's ⋯. */
-  openMenu: (anchor: HTMLElement) => void;
+  archive?: () => void;
+  /** The row's own context menu, beside the row's ⋮ as the card closes. */
+  openMenu: () => void;
 };
 
 /** Everything the card reads about a row when it opens. */
@@ -638,8 +638,8 @@ function ThreadCardActions(props: {
       {!props.running && actions.archive ? (
         <CardIconButton
           label="Archive thread"
-          onClick={(anchor) => {
-            actions.archive?.(anchor);
+          onClick={() => {
+            actions.archive?.();
             onDone();
           }}
         >
@@ -648,8 +648,8 @@ function ThreadCardActions(props: {
       ) : null}
       <CardIconButton
         label="More thread actions"
-        onClick={(anchor) => {
-          actions.openMenu(anchor);
+        onClick={() => {
+          actions.openMenu();
           onDone();
         }}
       >
@@ -663,7 +663,7 @@ function ThreadCardActions(props: {
 function CardIconButton(props: {
   label: string;
   pressed?: boolean;
-  onClick: (anchor: HTMLElement) => void;
+  onClick: () => void;
   children: ReactElement;
 }): ReactElement {
   return (
@@ -674,7 +674,7 @@ function CardIconButton(props: {
       data-tooltip={props.label}
       tabIndex={-1}
       type="button"
-      onClick={(event) => props.onClick(event.currentTarget)}
+      onClick={props.onClick}
     >
       {props.children}
     </button>

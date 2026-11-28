@@ -3635,11 +3635,13 @@ export function useThreadNavigation(
   /**
    * Settle or Unsettle a thread on its owner. Settling a peer thread from
    * the main window also drops this viewer's pin of it. An owner's refusal
-   * is shown as a notice and resolved.
+   * is shown as a notice and resolved. `keepError` leaves the last notice
+   * up, for each request after a selection's first.
    */
   setThreadSettled?: (
     thread: NavigationThreadSummary,
     settled: boolean,
+    options?: { keepError?: boolean },
   ) => Promise<SetThreadSettledResponse | undefined>;
   /** Settle Unpinned…: without `threads`, the owner's candidates; with them, settles exactly those. */
   settleDirectoryUnpinned?: (
@@ -10613,10 +10615,14 @@ export function useThreadNavigation(
   );
 
   const setThreadSettled = useCallback(
-    async (thread: NavigationThreadSummary, settled: boolean): Promise<SetThreadSettledResponse | undefined> => {
+    async (
+      thread: NavigationThreadSummary,
+      settled: boolean,
+      options?: { keepError?: boolean },
+    ): Promise<SetThreadSettledResponse | undefined> => {
       if (!setThreadSettledRequest) return undefined;
       const federationTarget = thread.federation?.ref.target ?? readRendererFederationTarget();
-      publishThreadActionError("settle-thread");
+      if (!options?.keepError) publishThreadActionError("settle-thread");
       try {
         // A peer thread pinned in the main window holds this viewer's pin.
         // Settle files it away everywhere, so that pin goes too.
