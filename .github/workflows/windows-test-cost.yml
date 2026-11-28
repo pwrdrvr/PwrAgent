@@ -1,0 +1,169 @@
+name: Windows desktop-main cost experiment
+
+on:
+  push:
+    branches: [experiment/ci-windows-desktop-main-cost]
+
+permissions:
+  contents: read
+
+jobs:
+  profile:
+    name: Profile ${{ matrix.suite }}
+    runs-on: windows-latest
+    timeout-minutes: 26
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [factory-publication, checkout-hibernation, archive-worktree-restart]
+    steps:
+      - name: Checkout exact pilot tree and experiment scripts
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Node.js and dependencies
+        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        timeout-minutes: 10
+        with:
+          node-version: "^24.22.1"
+          working-directory: .
+          cache-electron: "true"
+
+      - name: Test without instrumentation
+        shell: bash
+        env:
+          SUITE: ${{ matrix.suite }}
+          PWRAGENT_UNBORN_WORKSPACE_TRACE: "1"
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/windows-test-cost"
+          export PWRAGENT_CI_TEST_REPORT="$RUNNER_TEMP/windows-test-cost/clean.json"
+          pnpm test "apps/desktop/src/main/__tests__/$SUITE.test.ts" --project desktop-main \
+            --reporter=default --reporter=./scripts/ci/vitest-ci-reporter.mjs
+
+      - name: Prepare phase and process measurements
+        shell: bash
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          scripts=.github/experiments/windows-test-cost
+          node "$scripts/instrument.mjs" "apps/desktop/src/main/__tests__/$SUITE.test.ts"
+          pwsh -NoProfile -NonInteractive -File "$scripts/capture-windows-processes.ps1" start
+
+      - name: Test with phase and process measurements
+        id: profiled
+        shell: bash
+        env:
+          SUITE: ${{ matrix.suite }}
+          PWRAGENT_UNBORN_WORKSPACE_TRACE: "1"
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          scripts=.github/experiments/windows-test-cost
+          file="apps/desktop/src/main/__tests__/$SUITE.test.ts"
+          export PWRAGENT_COST_DIR="$(cygpath -am "$RUNNER_TEMP/windows-test-cost")"
+          export PWRAGENT_COST_MODULE="$(cygpath -am "$GITHUB_WORKSPACE/$scripts/profile.cjs")"
+          export PWRAGENT_CI_TEST_REPORT="$PWRAGENT_COST_DIR/profile.json"
+          export GIT_TRACE2_EVENT="$PWRAGENT_COST_DIR/git.trace"
+          export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--require=$PWRAGENT_COST_MODULE"
+          pnpm test "$file" --project desktop-main \
+            --reporter=default --reporter=./scripts/ci/vitest-ci-reporter.mjs
+
+      - name: Collect descendant process counts
+        if: ${{ !cancelled() && steps.profiled.outcome != 'skipped' }}
+        shell: bash
+        run: pwsh -NoProfile -NonInteractive -File .github/experiments/windows-test-cost/capture-windows-processes.ps1 stop
+
+      - name: Verify native case inventory and summarize
+        shell: bash
+        run: node .github/experiments/windows-test-cost/summarize.mjs "$RUNNER_TEMP/windows-test-cost"
+
+      - name: Upload measurement and case inventories
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-cost-${{ matrix.suite }}
+          path: ${{ runner.temp }}/windows-test-cost/*.json
+          if-no-files-found: error
+          retention-days: 7
+
+  factory-lane:
+    name: Replay Factory lane (${{ matrix.variant }}, sample ${{ matrix.sample }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, seed-reuse]
+        sample: [1, 2]
+    steps:
+      - name: Checkout exact pilot tree and experiment scripts
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Node.js and dependencies
+        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        timeout-minutes: 10
+        with:
+          node-version: "^24.22.1"
+          working-directory: .
+          cache-electron: "true"
+
+      - name: Prepare the recorded plan and selected fixture variant
+        shell: bash
+        env:
+          SEED_REUSE: ${{ matrix.variant == 'seed-reuse' }}
+        run: |
+          scripts=.github/experiments/windows-test-cost
+          mkdir -p .local/ci/pr-test-impact
+          cp "$scripts/original-plan.json" .local/ci/pr-test-impact/plan.json
+          node --input-type=module -e 'import os from "node:os"; console.log(JSON.stringify({ model: os.cpus()[0]?.model, workers: os.availableParallelism(), release: os.release(), node: process.version }));'
+          if [[ "$SEED_REUSE" == true ]]; then
+            git apply "$scripts/factory-fixture.patch"
+          fi
+
+      - name: Test
+        id: first
+        continue-on-error: true
+        shell: bash
+        timeout-minutes: 20
+        env:
+          PWRAGENT_UNBORN_WORKSPACE_TRACE: "1"
+          PWRAGENT_CI_TEST_REPORT: ${{ github.workspace }}/.local/ci/retry/unit-first.json
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: pnpm exec node scripts/ci/run-pr-test-impact.mjs unit windows-main 3
+
+      - name: Verify the unit slice completed
+        if: steps.first.outcome == 'success'
+        run: node scripts/ci/run-retry-failures.mjs unit-verify
+
+      - name: Retry failed unit tests
+        if: steps.first.outcome == 'failure'
+        shell: bash
+        env:
+          PWRAGENT_UNBORN_WORKSPACE_TRACE: "1"
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: pnpm exec node scripts/ci/run-retry-failures.mjs unit
+
+      - name: Print first-attempt case inventory
+        if: steps.first.outcome == 'success'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/windows-test-cost-lane"
+          cp .local/ci/retry/unit-first.json "$RUNNER_TEMP/windows-test-cost-lane/first.json"
+          node .github/experiments/windows-test-cost/summarize.mjs "$RUNNER_TEMP/windows-test-cost-lane" lane
+
+      - name: Upload unit slice evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-cost-factory-lane-${{ matrix.variant }}-${{ matrix.sample }}
+          path: .local/ci/retry/unit-*.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
