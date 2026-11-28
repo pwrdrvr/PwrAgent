@@ -81,6 +81,32 @@ export type NavigationWindowQueriesState = {
   admissionError?: string;
 };
 type WindowPageRows = Pick<NavigationQueryPage, "ownerEpoch" | "queryKey" | "remoteOwner" | "entries" | "directories">;
+type ActivityDirectoryIndex = { request: NavigationQueryRequest; keys: ReadonlySet<string> };
+
+function activityDirectoryIndex(state: NavigationPageState | undefined,
+  cache: WeakMap<NavigationQueryPage, ReadonlySet<string>>): ActivityDirectoryIndex | undefined {
+  const page = state?.page;
+  if (state?.request.query.kind !== "directory-index" || page?.coverage.state !== "complete") return undefined;
+  let keys = cache.get(page);
+  if (!keys) {
+    keys = new Set(page.directories?.map(({ key }) => key));
+    cache.set(page, keys);
+  }
+  return { request: state.request, keys };
+}
+
+/** A complete tray can use its own membership for activity. Its embedded
+ * descriptor is redundant when the window already refreshes that project
+ * through its directory index. Partial trays still need off-page counts. */
+function indexCoversTrayActivity(index: ActivityDirectoryIndex | undefined, request: NavigationQueryRequest,
+  page: NavigationQueryPage | undefined): boolean {
+  return Boolean(index && request.query.kind === "children" && request.query.directoryKey !== undefined
+    && page?.complete && (page.rangeStart ?? 0) === 0 && page.coverage.state === "complete"
+    && federationTargetsEqual(index.request.federationTarget, request.federationTarget)
+    && (index.request.inventory ?? "owner") === (request.inventory ?? "owner")
+    && (index.request.backend ?? "all") === (request.backend ?? "all")
+    && index.keys.has(request.query.directoryKey));
+}
 
 /** A retained range can have a new page shell or append another block. Keep only
  * weak references to its individual rows so mounted rows remain usable as a base. */
@@ -249,6 +275,7 @@ export class NavigationWindowQueries {
   private readonly ownerPageProofs = new Map<NavigationQueryPage, OwnerPageProof>();
   private readonly pageSizes = new WeakMap<NavigationQueryPage, number>();
   private readonly pageDependencies = new WeakMap<NavigationQueryPage, NavigationMetadataDependencies | undefined>();
+  private readonly activityDirectoryKeys = new WeakMap<NavigationQueryPage, ReadonlySet<string>>();
   private readonly recentPinPublications = new Set<string>();
   private readonly readWaiters = new Set<() => void>();
   private readonly pendingWindowRefreshes = new Map<string, Promise<void>>();
@@ -671,13 +698,15 @@ export class NavigationWindowQueries {
     const params = notification?.params as { sourceMethod?: unknown; threadId?: unknown; worktreePath?: unknown; rowChanges?: unknown } | undefined;
     const method = notification?.method === "navigation/invalidated" ? params?.sourceMethod : notification?.method;
     const workingState = method === "navigation/threadGitWorkingState/updated";
+    const activityIndex = !id && method === "turn/started"
+      ? activityDirectoryIndex(this.resources.get("directory-index")?.value.state, this.activityDirectoryKeys) : undefined;
     const gitRevisions = notification?.method === "navigation/directoryGitStatus/updated"
       || (notification?.method === "navigation/invalidated" && notification.params?.sourceMethod === "navigation/directoryGitStatus/updated")
       ? readDirectoryGitRevisions(notification.params?.directoryGitRevisions) : undefined;
     for (const resource of this.resources.values()) {
       if (id && resource.value.id !== id) continue;
       if (owners && !owners.some((owner) => federationTargetsEqual(owner, resource.value.state.request.federationTarget))) continue;
-      const affected = event ? this.eventAffectsResource(resource, event, directoryScope, gitRevisions) : true;
+      const affected = event ? this.eventAffectsResource(resource, event, directoryScope, gitRevisions, activityIndex) : true;
       if (!affected) continue;
       if (correlatedPinPublication) resource.pinPublicationPending = true;
       count++;
@@ -908,7 +937,7 @@ export class NavigationWindowQueries {
   }
 
   private eventAffectsResource(resource: Resource, event: AgentEvent, directoryScope?: readonly string[],
-    gitRevisions?: NavigationDirectoryGitRevisions): boolean | NavigationSeenReason {
+    gitRevisions?: NavigationDirectoryGitRevisions, activityIndex?: ActivityDirectoryIndex): boolean | NavigationSeenReason {
     const request = resource.value.state.request;
     const params = event.notification.params as { sourceMethod?: unknown; threadId?: unknown; worktreePath?: unknown; directoryKey?: unknown; instanceId?: string;
       rowChanges?: Array<{ backend: AgentEvent["backend"]; threadId: string; ownerInstanceId: string }> };
@@ -974,7 +1003,8 @@ export class NavigationWindowQueries {
       }
     }
     const scopedActivity = method === "turn/started" && directoryScope !== undefined && request.query.kind === "children"
-      && federationTargetsEqual(request.federationTarget, event.federationTarget);
+      && federationTargetsEqual(request.federationTarget, event.federationTarget)
+      && !indexCoversTrayActivity(activityIndex, request, page);
     if ((seen || scopedActivity) && !resource.membershipUncertain && page?.coverage.state === "complete"
       && typeof params?.threadId === "string") {
       const dependencies = this.ownerPageProofs.get(page)?.dependencies ?? this.metadataDependencies(page);

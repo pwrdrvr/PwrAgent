@@ -217,6 +217,58 @@ it("an unrelated row event cannot fence an in-flight metadata-only child read", 
   } finally { queries.dispose(); }
 });
 
+async function checkTurnStartFanout(params: { starts: number[]; trays: number; partial?: boolean; indexOmitsProject?: boolean }) {
+  const { starts, trays, partial, indexOmitsProject } = params;
+  const directoryKey = "directory:/project";
+  const groupIds = Array.from({ length: trays }, (_, i) => `parent-${i}`);
+  const identities = groupIds.flatMap((parent) => [parent, `${parent}-child`]);
+  const descriptor = { key: directoryKey, kind: "directory" as const, label: "Project",
+    counts: { total: identities.length, active: 0, unread: 0, review: 0 },
+    pinnedRootCount: 0, unpinnedRootCount: trays, launchpadPresent: false };
+  const active = new Set<number>();
+  const read = vi.fn(async (sent: NavigationQueryRequest) => {
+    const response = page(sent);
+    const selectionDirectory = { ...descriptor, counts: { ...descriptor.counts, active: active.size } };
+    if (sent.query.kind === "directory-index") return { ...response, entries: [], directories: indexOmitsProject ? [] : [selectionDirectory] };
+    if (sent.query.kind !== "children") throw new Error("Expected a child query.");
+    response.entries[0]!.row.threadStatus = active.has(groupIds.indexOf(sent.query.parent.threadId)) ? "active" : "idle";
+    return { ...response, selectionDirectory, metadataDependencies: { version: 1 as const, prKeys: [],
+      threadKeys: identities.map((id) => JSON.stringify([null, "codex", id])) },
+      ...(partial ? { complete: false, nextCursor: "next" } : {}) };
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  const tray = (i: number): NavigationQueryRequest => ({ ...request(i), inventory: "viewer",
+    query: { kind: "children", directoryKey, parent: { backend: "codex", threadId: `parent-${i}` } } });
+  try {
+    queries.setDemand(new Map([
+      ["directory-index", { ...request(0), inventory: "viewer", query: { kind: "directory-index" } }] as const,
+      ...groupIds.map((_, i) => [`tray-${i}`, tray(i)] as const),
+    ]));
+    await until(() => idle(queries));
+    read.mockClear();
+    for (const index of starts) {
+      active.add(index);
+      queries.invalidate(undefined, undefined, { ...event(index, "turn/started"),
+        navigationDirectoryScope: { version: 1, directoryKeys: [directoryKey] } });
+    }
+    await queries.refresh(undefined, undefined, true);
+    const expected = groupIds.flatMap((_, index) => partial || indexOmitsProject || active.has(index) ? [tray(index).query] : []);
+    expect(read.mock.calls.map(([sent]) => sent.query)).toEqual([{ kind: "directory-index" }, ...expected]);
+    const resources = queries.getSnapshot().resources;
+    if (!indexOmitsProject) expect(resources.get("directory-index")?.state.page?.directories?.[0]?.counts.active).toBe(active.size);
+    for (const index of active) expect(resources.get(`tray-${index}`)?.state.page?.entries[0]?.row.threadStatus).toBe("active");
+  } finally { queries.dispose(); }
+}
+
+it("refreshes the project descriptor once when an existing turn starts in a complete tray", () =>
+  checkTurnStartFanout({ trays: 2, starts: [0] }));
+
+it("scopes batched turn starts only when tray membership and the project descriptor are available", async () => {
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 2, max: 8 }), fc.array(fc.nat(20), { minLength: 1, maxLength: 8 }),
+    fc.boolean(), fc.boolean(), (trays, starts, partial, indexOmitsProject) =>
+      checkTurnStartFanout({ trays, starts: starts.map((i) => i % trays), partial, indexOmitsProject })), { numRuns: 12 });
+});
+
 it("queued demand consumes all events before dispatch without issuing a doomed page first", async () => {
   const finishes: Array<() => void> = [];
   const read = vi.fn((sent: NavigationQueryRequest) => new Promise<NavigationQueryPage>((resolve) => {
