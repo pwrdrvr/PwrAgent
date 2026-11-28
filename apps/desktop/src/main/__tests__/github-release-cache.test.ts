@@ -14,6 +14,7 @@ const APP = "https://api.github.com/repos/pwrdrvr/PwrAgent/releases?per_page=30"
 const GIT = "https://api.github.com/repos/pwrdrvr/PwrGit/releases/latest";
 const SNAP = "https://api.github.com/repos/pwrdrvr/PwrSnap/releases/latest";
 const CLOUD = "https://api.github.com/repos/cloudflare/cloudflared/releases/latest";
+const NPM = "https://registry.npmjs.org/@openai/codex/latest";
 let directory: string;
 let network: ReturnType<typeof vi.fn<typeof fetch>>;
 const options = () => ({ directory, fetch: network });
@@ -117,6 +118,27 @@ describe("persistent GitHub release budget", () => {
     await expect(read(APP, { manual: true })).resolves.toMatchObject({ observedAt: resetAt });
     await read(GIT);
     expect(network).toHaveBeenCalledTimes(4);
+  });
+
+  it("honors a legacy GitHub reset alongside a separate npm reset", async () => {
+    const githubResetAt = Date.now() + 15 * 60_000;
+    const npmResetAt = Date.now() + 20 * 60_000;
+    writeFileSync(path.join(directory, "state.json"), JSON.stringify({
+      version: 1,
+      createdAt: Date.now() - RELEASE_FIRST_CHECK_DELAY_MS,
+      automaticAttempts: [],
+      rateLimitUntil: githubResetAt,
+      entries: {},
+    }));
+    network.mockResolvedValueOnce(new Response(null, { status: 429, headers: { "retry-after": "1200" } }));
+    expect((await read(NPM)).status).toBe(429);
+    await expect(read(APP, { manual: true })).rejects.toMatchObject({ reason: "rate-limit", retryAt: githubResetAt });
+    expect(() => reserveAppReleaseCheck(true, options())).toThrow(ReleaseCheckDeferredError);
+
+    vi.setSystemTime(githubResetAt);
+    reserveAppReleaseCheck(true, options());
+    expect((await read(APP)).ok).toBe(true);
+    await expect(read(NPM, { manual: true })).rejects.toMatchObject({ reason: "rate-limit", retryAt: npmResetAt });
   });
 
   it.each([

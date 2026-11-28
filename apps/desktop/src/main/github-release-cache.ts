@@ -8,6 +8,7 @@ import { resolvePwragentRoot } from "./profile";
 export const RELEASE_FIRST_CHECK_DELAY_MS = 10 * 60_000;
 export const RELEASE_AUTOMATIC_TTL_MS = 60 * 60_000;
 export const RELEASE_AUTOMATIC_HOURLY_BUDGET = 6;
+const GITHUB_API_HOST = "api.github.com";
 const REQUEST_LEASE_MS = 30_000;
 const REQUEST_LEASE_POLL_MS = 100;
 
@@ -26,6 +27,7 @@ type State = {
   automaticAttempts: number[];
   appCheckAt?: number;
   rateLimitUntil?: number;
+  rateLimitUntilByHost?: Record<string, number>;
   entries: Record<string, Entry>;
 };
 
@@ -103,10 +105,17 @@ function freshRootDelay(state: State, now: number): number {
   return Math.max(state.createdAt + RELEASE_FIRST_CHECK_DELAY_MS, now < state.createdAt ? now + RELEASE_FIRST_CHECK_DELAY_MS : 0);
 }
 
+function rateLimitUntilForHost(state: State, host: string): number {
+  const deadline = state.rateLimitUntilByHost?.[host];
+  // Older versions stored GitHub's deadline in a single field.
+  const legacyDeadline = host === GITHUB_API_HOST ? state.rateLimitUntil ?? 0 : 0;
+  return Math.max(typeof deadline === "number" ? deadline : 0, legacyDeadline);
+}
+
 /** Reserve the whole updater check, including the generic manifest request. */
 export function reserveAppReleaseCheck(manual: boolean, options: Options = {}): void {
   const retryAt = withState(options, (state, now) => {
-    const blockedUntil = Math.max(state.rateLimitUntil ?? 0, manual ? 0 : freshRootDelay(state, now),
+    const blockedUntil = Math.max(rateLimitUntilForHost(state, GITHUB_API_HOST), manual ? 0 : freshRootDelay(state, now),
       manual || state.appCheckAt === undefined ? 0 : state.appCheckAt + RELEASE_AUTOMATIC_TTL_MS);
     if (now < blockedUntil) return { value: blockedUntil };
     state.appCheckAt = now;
@@ -155,6 +164,7 @@ export async function fetchGitHubReleaseMetadata(
   init: RequestInit = {},
   options: Options = {},
 ): Promise<ReleaseMetadataResponse> {
+  const host = new URL(url).host;
   const key = createHash("sha256").update(url).digest("hex");
   const ttl = options.ttlMs ?? RELEASE_AUTOMATIC_TTL_MS;
   const reservation = await coordinateReleaseCache(options, () => withState<Reservation>(options, (state, now) => {
@@ -164,10 +174,11 @@ export async function fetchGitHubReleaseMetadata(
       ? Math.min(...attempts) + RELEASE_AUTOMATIC_TTL_MS : 0;
     // A failed manual refresh updates nextAttempt but leaves the last good list fresh.
     const freshUntil = entry.lastSuccess === undefined ? 0 : entry.lastSuccess + ttl;
-    const blockedUntil = Math.max(state.rateLimitUntil ?? 0, entry.pendingUntil ?? 0,
+    const rateLimitUntil = rateLimitUntilForHost(state, host);
+    const blockedUntil = Math.max(rateLimitUntil, entry.pendingUntil ?? 0,
       options.manual ? 0 : Math.max(freshRootDelay(state, now), freshUntil, entry.nextAttempt ?? 0, budgetUntil));
     if (now < blockedUntil) {
-      const rateLimited = now < (state.rateLimitUntil ?? 0);
+      const rateLimited = now < rateLimitUntil;
       const pending = now < (entry.pendingUntil ?? 0);
       return { value: { entry, blockedUntil, rateLimited, pending } };
     }
@@ -210,9 +221,12 @@ export async function fetchGitHubReleaseMetadata(
           const reset = Number(response.headers.get("x-ratelimit-reset")) * 1_000;
           const retry = response.headers.get("retry-after");
           const retryAt = retry && /^\d+$/.test(retry) ? now + Number(retry) * 1_000 : Date.parse(retry ?? "");
-          state.rateLimitUntil = Math.max(state.rateLimitUntil ?? 0,
-            Number.isFinite(reset) && reset > now ? reset : now + RELEASE_FIRST_CHECK_DELAY_MS,
-            Number.isFinite(retryAt) ? retryAt : 0);
+          state.rateLimitUntilByHost = {
+            ...state.rateLimitUntilByHost,
+            [host]: Math.max(rateLimitUntilForHost(state, host),
+              Number.isFinite(reset) && reset > now ? reset : now + RELEASE_FIRST_CHECK_DELAY_MS,
+              Number.isFinite(retryAt) ? retryAt : 0),
+          };
         }
       }
       return { value: success ? now : undefined, changed: true };

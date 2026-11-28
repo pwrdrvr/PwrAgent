@@ -11,7 +11,8 @@
 //       the state file byte-for-byte unchanged. Reading the cache never
 //       resets a failure count, a budget slot or a retry time.
 //   G2  At most 6 automatic requests in any hour of elapsed time.
-//   G3  No request at all, manual or automatic, before a rate limit resets.
+//   G3  No request to a rate-limited host, manual or automatic, before its
+//       reset. Other hosts can still send requests.
 //   G4  After a failure, the next automatic request waits out the failure
 //       backoff: 5, 10, 20, 40, then 60 minutes for consecutive failures,
 //       manual or automatic. Only a successful response starts it over.
@@ -31,12 +32,15 @@ import {
   RELEASE_AUTOMATIC_TTL_MS,
   RELEASE_FIRST_CHECK_DELAY_MS,
   fetchGitHubReleaseMetadata,
+  reserveAppReleaseCheck,
 } from "../github-release-cache";
 
 const MINUTE = 60_000;
 // Every release check on the machine spends from one budget: the updater,
 // managed runtimes and Grok each read their own release list.
 const URLS = [0, 1, 2, 3, 4, 5, 6, 7].map((index) => `https://api.github.com/repos/pwrdrvr/project-${index}/releases`);
+const NPM_URL = "https://registry.npmjs.org/@openai/codex/latest";
+const MIN_RETRY_SECONDS = RELEASE_FIRST_CHECK_DELAY_MS / 1_000;
 
 type Outcome = "ok" | "notModified" | "serverError" | "rateLimited" | "throws";
 type Command =
@@ -200,7 +204,53 @@ function checkRequest(requests: Request[], index: number, firstCallElapsed: numb
   }
 }
 
+async function checkHostRateLimit(limited: "npm" | "github", retrySeconds: number, manual: boolean): Promise<void> {
+  const directory = mkdtempSync(path.join(tmpdir(), "pwragent-release-cache-host-property-"));
+  const limitedUrl = limited === "npm" ? NPM_URL : URLS[0]!;
+  const sameHostUrl = limited === "npm" ? "https://registry.npmjs.org/@openai/codex" : URLS[1]!;
+  const otherHostUrl = limited === "npm" ? URLS[0]! : NPM_URL;
+  let wall = Date.parse("2026-11-01T00:00:00.000Z");
+  let nextResponse = new Response(null, { status: 429, headers: { "retry-after": String(retrySeconds) } });
+  const options = { directory, manual, now: () => wall, fetch: async () => nextResponse };
+
+  try {
+    reserveAppReleaseCheck(true, options);
+    wall += RELEASE_FIRST_CHECK_DELAY_MS;
+    const resetAt = wall + retrySeconds * 1_000;
+    expect((await fetchGitHubReleaseMetadata(limitedUrl, {}, options)).status).toBe(429);
+
+    wall = resetAt - 1;
+    nextResponse = new Response("{}");
+    await expect(fetchGitHubReleaseMetadata(sameHostUrl, {}, options)).rejects.toMatchObject({
+      reason: "rate-limit", retryAt: resetAt,
+    });
+    await expect(fetchGitHubReleaseMetadata(otherHostUrl, {}, options)).resolves.toMatchObject({ status: 200 });
+    if (limited === "npm") {
+      expect(() => reserveAppReleaseCheck(true, options)).not.toThrow();
+    } else {
+      expect(() => reserveAppReleaseCheck(true, options)).toThrow();
+    }
+
+    wall = resetAt;
+    nextResponse = new Response("{}");
+    await expect(fetchGitHubReleaseMetadata(sameHostUrl, {}, options)).resolves.toMatchObject({ status: 200 });
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
 describe("GitHub release cache request budget", () => {
+  it("allows GitHub checks when the npm registry returns 429", () => checkHostRateLimit("npm", MIN_RETRY_SECONDS, false));
+
+  it("honors 429 deadlines only for the host that returned them", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.constantFrom("npm" as const, "github" as const),
+      fc.integer({ min: MIN_RETRY_SECONDS, max: 3_600 }),
+      fc.boolean(),
+      checkHostRateLimit,
+    ), { numRuns: 5 });
+  });
+
   it("holds the budget, backoff and rate limit, and reads never write", async () => {
     await fc.assert(
       fc.asyncProperty(sessionArbitrary, runSession),
