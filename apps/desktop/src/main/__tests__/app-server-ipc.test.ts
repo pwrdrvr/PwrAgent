@@ -4402,6 +4402,26 @@ describe("app server ipc", () => {
     return response.data.pullRequestWatch;
   }
 
+  it.each(["success", "merged"] as const)("attributes guidance requested while arming a PR %s watch to that watch", async (event) => {
+    const pr = githubPr({
+      number: 3198, org: "pwrdrvr", repo: "PwrAgent", state: "pending",
+      headSha: "a".repeat(40), url: "https://github.com/pwrdrvr/PwrAgent/pull/3198",
+    });
+    const watch = await prepareWatchForAttachedPr(pr, { fetchedAt: Date.now() });
+    const { appServerService } = await import("../shell/ipc/app-server");
+    const owner = appServerService as unknown as {
+      threadStackGuidance(prs: PrSummary[], source: string): Promise<{ text: string }[]>;
+    };
+    const guidance = vi.spyOn(owner, "threadStackGuidance");
+    try {
+      const response = await watch({ backend: "codex", threadId: "thread-1", url: pr.url, notifyOn: [event] });
+      expect(pullRequestWatchOf(response).armed).toBe(true);
+      expect(guidance.mock.calls.map(([, source]) => source)).toEqual(["pr-watch", "pr-watch"]);
+    } finally {
+      guidance.mockRestore();
+    }
+  });
+
   it.each([
     ["merged", "success", 0],
     ["closed", "failure", 60_000],

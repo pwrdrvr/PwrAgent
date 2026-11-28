@@ -11,6 +11,7 @@ import {
 } from "@pwragent/shared/stacks/stack-status";
 import { resolveCheckState } from "@pwragent/shared/pull-request-rollup";
 import { stackAutomationGates } from "@pwragent/shared/stacks/stack-automation";
+import type { StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
 import { PR_METADATA_PRIORITY, runPrMetadataFileProbe, runPrMetadataGit, SharedPrMetadataRead, type PrMetadataDemand } from "../pr-status/pr-metadata-process";
 import { createStoredAttachmentObservation, type PrAttachmentDemand } from "../pr-status/pr-detection";
 import { createStackCheckoutHints, STACK_CHECKOUT_SCAN_LIMITS } from "../git-info/stack-checkout-store";
@@ -118,12 +119,13 @@ export async function readGhStackCatalog(commonDir: string): Promise<CatalogRead
 }
 
 async function git(
-  cwd: string, args: string[], demand?: PrMetadataDemand, mode: "status" | "checkout" | "local-graph" = "status",
+  cwd: string, args: string[], demand?: PrMetadataDemand,
+  mode: "status" | "local-graph" | { checkoutSource: StackCheckoutSource } = "status",
 ): Promise<string> {
   return (await runPrMetadataGit(cwd, args, {
-    timeout: 3_000, signal: demand?.signal, purpose: mode === "checkout" ? "stack-checkout" : "stack-status",
+    timeout: 3_000, signal: demand?.signal, purpose: typeof mode === "object" ? "stack-checkout" : "stack-status",
     ownProcessTree: demand?.signal !== undefined,
-    ...(mode === "checkout" && { env: { ...process.env, LC_ALL: "C", LANGUAGE: "C" } }),
+    ...(typeof mode === "object" && { env: { ...process.env, LC_ALL: "C", LANGUAGE: "C" }, stackCheckoutSource: mode.checkoutSource }),
     ...(mode === "local-graph" && { env: { ...process.env, GIT_NO_LAZY_FETCH: "1" } }),
   }, demand)).stdout;
 }
@@ -160,8 +162,8 @@ function configCanVaryAcrossWorktrees(config: string, commonDir: string): boolea
   });
 }
 
-async function readEffectiveConfig(cwd: string, demand: PrMetadataDemand): Promise<string> {
-  return await git(cwd, ["config", "--includes", "--null", "--list"], demand, "checkout");
+async function readEffectiveConfig(cwd: string, demand: PrMetadataDemand, checkoutSource: StackCheckoutSource): Promise<string> {
+  return await git(cwd, ["config", "--includes", "--null", "--list"], demand, { checkoutSource });
 }
 
 function effectiveConfigVersion(config: string): string {
@@ -184,10 +186,10 @@ async function stackJournalInFlight(commonDir: string): Promise<boolean> {
   return observed.some(Boolean);
 }
 
-async function locateCheckout(cwd: string, demand?: PrMetadataDemand): Promise<CheckoutLookup> {
+async function locateCheckout(cwd: string, source: StackCheckoutSource, demand: PrMetadataDemand): Promise<CheckoutLookup> {
   try {
     const args = ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"];
-    const stdout = await git(cwd, args, demand, "checkout");
+    const stdout = await git(cwd, args, demand, { checkoutSource: source });
     const fields = (process.platform === "win32" ? stdout.replace(/\r\n/g, "\n") : stdout).replace(/\n$/, "").split("\n");
     if (fields.length !== 2 || !fields[0] || !fields[1]) return "unavailable";
     const [root, commonDir] = await Promise.all([realpath(fields[0]), realpath(fields[1])]);
@@ -210,6 +212,7 @@ async function locateCheckout(cwd: string, demand?: PrMetadataDemand): Promise<C
 export class StackReadObservation {
   hints: ReturnType<typeof createStackCheckoutHints>;
   readonly inventoryDemand: PrMetadataDemand;
+  readonly source: StackCheckoutSource;
   private readonly checkouts = new Map<string, Promise<CheckoutLookup>>();
   private readonly preflightCheckoutVersions = new Map<string, string | undefined>();
   private readonly catalogs = new Map<string, Promise<CatalogObservation>>();
@@ -221,13 +224,17 @@ export class StackReadObservation {
   private backgroundTtlRevalidations = 0;
   private readonly reservedTtlRevalidations = new Set<string>();
 
-  constructor(readonly demand: PrMetadataDemand = {}, purpose: "read" | "recovery" = "read") {
+  constructor(
+    readonly demand: PrMetadataDemand = {},
+    { purpose = "read", source = "unknown" }: { purpose?: "read" | "recovery"; source?: StackCheckoutSource } = {},
+  ) {
     // A selected request can promote the explicit checkout without putting
     // its speculative inventory work ahead of other selected reads.
     this.inventoryDemand = {
       signal: demand.signal,
       priority: () => Math.min(demand.priority?.() ?? PR_METADATA_PRIORITY.background, PR_METADATA_PRIORITY.page),
     };
+    this.source = source;
     this.hints = createStackCheckoutHints(this.inventoryDemand, purpose);
   }
 
@@ -249,7 +256,7 @@ export class StackReadObservation {
     this.demand.signal?.throwIfAborted();
     let read = this.checkouts.get(cwd);
     if (!read) {
-      read = locateCheckout(cwd, demand);
+      read = locateCheckout(cwd, this.source, demand);
       this.checkouts.set(cwd, read);
     }
     return read;
@@ -273,7 +280,7 @@ export class StackReadObservation {
       // A live Git lookup could return the same root and common dir even
       // after this member acquired config that invalidates its attachment proof.
       if (this.rosterByCheckout.has(checkout)) return false;
-      const current = await locateCheckout(cwd, this.inventoryDemand);
+      const current = await locateCheckout(cwd, this.source, this.inventoryDemand);
       return Boolean(current && current !== "unavailable" && current.root === root && current.commonDir === commonDir);
     }, STACK_CHECKOUT_SCAN_LIMITS);
     let unchanged = true;
@@ -304,7 +311,7 @@ export class StackReadObservation {
       if (member) rosters.add(member.roster);
     }
     const matches = await Promise.all([...rosters].map(async ({ seed, configVersion }) => {
-      const config = await readEffectiveConfig(seed.root, this.inventoryDemand).catch(() => undefined);
+      const config = await readEffectiveConfig(seed.root, this.inventoryDemand, this.source).catch(() => undefined);
       return config !== undefined && effectiveConfigVersion(config) === configVersion;
     }));
     this.demand.signal?.throwIfAborted();
@@ -346,9 +353,9 @@ export class StackReadObservation {
     try {
       // Follow unconditional includes in all config scopes. Git reports
       // conditional directives even when their target is disabled at the seed.
-      const config = await readEffectiveConfig(checkout.root, demand);
+      const config = await readEffectiveConfig(checkout.root, demand, this.source);
       if (!configCanVaryAcrossWorktrees(config, before.commonDir)) {
-        const output = await git(checkout.root, ["worktree", "list", "--porcelain", "-z"], demand, "checkout");
+        const output = await git(checkout.root, ["worktree", "list", "--porcelain", "-z"], demand, { checkoutSource: this.source });
         const roots = new Set(worktreeRecords(output).filter(({ entries, branch }) =>
           (branch || entries.includes("detached")) && !entries.some((entry) => /^prunable(?: |$)/.test(entry)))
           .map(({ path }) => path));
@@ -466,12 +473,12 @@ export class StackReadObservation {
   }
 }
 
-export async function readStackClones(directories: readonly string[], demand?: PrMetadataDemand): Promise<Clone[]> {
-  return await new StackReadObservation({ priority: () => PR_METADATA_PRIORITY.selected, ...demand }).clones(directories);
+export async function readStackClones(directories: readonly string[], demand?: PrMetadataDemand, source?: StackCheckoutSource): Promise<Clone[]> {
+  return await new StackReadObservation({ priority: () => PR_METADATA_PRIORITY.selected, ...demand }, { source }).clones(directories);
 }
 
-export async function readLiveStackCatalogs(directories: readonly string[], demand?: PrMetadataDemand): Promise<CatalogRead[]> {
-  return await new StackReadObservation({ priority: () => PR_METADATA_PRIORITY.selected, ...demand }).checkoutCatalogs(directories);
+export async function readLiveStackCatalogs(directories: readonly string[], demand?: PrMetadataDemand, source?: StackCheckoutSource): Promise<CatalogRead[]> {
+  return await new StackReadObservation({ priority: () => PR_METADATA_PRIORITY.selected, ...demand }, { source }).checkoutCatalogs(directories);
 }
 
 function worktreeRecords(output: string) {
@@ -676,7 +683,7 @@ async function resolveAttachmentCheckouts(
     }
     // The selected executable can depend on config outside the checkout.
     // Ask Git for current provenance when the filesystem cannot prove it.
-    return [cwd, await locateCheckout(cwd, inventoryDemand)] as const;
+    return [cwd, await locateCheckout(cwd, observation.source, inventoryDemand)] as const;
   }, STACK_CHECKOUT_SCAN_LIMITS);
   for await (const [cwd, checkout] of scan) resolved.set(cwd, checkout);
   return resolved;
@@ -1369,7 +1376,7 @@ export class StackReader {
       return recordWitness(result.checkout, result.corroborated);
     }
     const result = await this.sharedInventoryCheckout(key, version, inventoryDemand,
-      (demand) => read(demand, () => locateCheckout(cwd, demand), createStackCheckoutHints(demand)));
+      (demand) => read(demand, () => locateCheckout(cwd, observation.source, demand), createStackCheckoutHints(demand)));
     const { checkout } = result;
     if (result.cwd === cwd) return recordWitness(checkout, result.corroborated);
     // Another spelling can use only positive evidence for its verified
@@ -1491,7 +1498,7 @@ export class StackReader {
     const retryProjection = async (): Promise<{ stacks: StackSummary[]; catalogs: CatalogRead[] }> => {
       if (retried) return { stacks: [], catalogs: [{ status: "unavailable" }] };
       return await this.readProjection(
-        threads, knownPrs, directories, activity, new StackReadObservation(demand), true, validateAttachments, publishingPrs,
+        threads, knownPrs, directories, activity, new StackReadObservation(demand, { source: observation.source }), true, validateAttachments, publishingPrs,
       );
     };
 
@@ -1637,7 +1644,7 @@ export class StackReader {
       const recheck = new IterableMapper(siblings, async (cwd) => {
         const candidates = await refreshed.possibleCommonDirs(cwd);
         if (!candidates?.some((commonDir) => rediscoveredClones.has(commonDir))) return { cwd };
-        return { cwd, checkout: await locateCheckout(cwd, inventoryDemand) };
+        return { cwd, checkout: await locateCheckout(cwd, observation.source, inventoryDemand) };
       }, STACK_CHECKOUT_SCAN_LIMITS);
       for await (const result of recheck) {
         if (!("checkout" in result)) continue;
@@ -1658,7 +1665,7 @@ export class StackReader {
       const verifyOtherPaths = new IterableMapper(otherPaths, async (cwd) => {
         const candidates = await refreshed.possibleCommonDirs(cwd);
         const checkout = candidates?.length === 0 && !refreshed.requiresGitDiscovery
-          ? undefined : await locateCheckout(cwd, inventoryDemand);
+          ? undefined : await locateCheckout(cwd, observation.source, inventoryDemand);
         return { cwd, checkout };
       }, STACK_CHECKOUT_SCAN_LIMITS);
       for await (const { cwd, checkout } of verifyOtherPaths) {

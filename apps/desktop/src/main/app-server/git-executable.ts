@@ -6,7 +6,7 @@ import { gitCommandEnvironment, resolveRuntimeGitExecutable } from "../git-runti
 import { formatWindowsJobStartupTimeout, startWindowsJobReadyPoll, windowsJobCleanupVerified, wrapCommandInWindowsJob } from "../windows-job-wrapper";
 import { windowsJobLauncherPath } from "../windows-job-launcher-path";
 import { terminateOwnedProcessTree } from "../process-tree";
-import { gitSubprocessDiagnostics, type GitSubprocessPurpose } from "../diagnostics/git-subprocess-diagnostics";
+import { gitSubprocessDiagnostics, type GitSubprocessPurpose, type StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
 
 const execFile = promisify(execFileCallback);
 
@@ -26,6 +26,7 @@ export async function runGitCommand(
     input?: string;
     beforeSpawn?: (executable: string, env: NodeJS.ProcessEnv) => void;
     purpose?: GitSubprocessPurpose;
+    stackCheckoutSource?: StackCheckoutSource;
   } = {},
 ): Promise<{
   stdout: string;
@@ -56,7 +57,7 @@ export async function runGitCommand(
     env,
   };
 
-  const finishDiagnostic = gitSubprocessDiagnostics.startGit(cwd, args, options.purpose);
+  const finishDiagnostic = gitSubprocessDiagnostics.startGit(cwd, args, options.purpose, options.stackCheckoutSource);
   let failed = true;
   try {
     if (options.ownProcessTree) {

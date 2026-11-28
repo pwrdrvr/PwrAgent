@@ -99,7 +99,7 @@ async function stackPublishClone({ directories, repository, automated, signal }:
   const candidates = (await readStackClones(directories, {
     signal,
     priority: () => automated ? PR_METADATA_PRIORITY.background : PR_METADATA_PRIORITY.selected,
-  })).filter(({ catalog }) => catalog.status === "ok"
+  }, "publish-action")).filter(({ catalog }) => catalog.status === "ok"
     && catalog.catalog.repository.toLowerCase() === repoKey
     && catalog.catalog.stacks.some(({ branches }) => branches.some((layer) => layer.branch === branch)));
   if (candidates.length !== 1) throw new Error("Publishing requires one tracked checkout for this layer");
@@ -153,7 +153,7 @@ export class StackOperationsService {
   }
 
   async resumeInterrupted(directories: readonly string[], registry: DesktopBackendRegistry): Promise<string[]> {
-    const observation = new StackReadObservation({}, "recovery");
+    const observation = new StackReadObservation({}, { purpose: "recovery", source: "recovery" });
     // Recovery keys on the journal because an interrupted adoption may not
     // have written its catalog yet. The locked recovery still verifies it.
     const candidates = await observation.hints.markerCandidates(directories, STACK_OPERATION_JOURNAL);
@@ -173,7 +173,7 @@ export class StackOperationsService {
     scope: StackScope,
     registry: DesktopBackendRegistry,
   ): Promise<unknown> {
-    const clones = await readStackClones(scope.directories);
+    const clones = await readStackClones(scope.directories, undefined, "selected-stack");
     const matches = await Promise.all(clones.map(async (clone) => ({ clone, linked: (await readForgeRepositoryRemotes(clone.cwd))
       .some(({ host, owner, repo }) => `${host}:${owner}/${repo}`.toLowerCase() === scope.repository) })));
     const linked = matches.filter((candidate) => candidate.linked);
