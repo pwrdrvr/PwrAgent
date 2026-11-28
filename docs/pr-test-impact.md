@@ -143,8 +143,10 @@ Ordinary same-repository PRs against `main` can get a shadow report for an
 edit confined to the renderer's image-animation detector. The planner
 compares the verified merge to its tested base, checks that the edit stays
 inside the function body, and confirms Playwright collects all five proposed
-replay specs. Companion unit tests are allowed when the planner verifies
-they are test-only. CI runs its existing plan and checks.
+replay specs. Companion changes must be test-only in Vitest and yield an
+empty selection under the existing Playwright dependency checks. Those
+checks cover tracked imports across the mixed diff and references to the
+companions in the harness. CI runs its existing plan and checks.
 
 The **Consolidate test retries** summary compares the proposed list to the
 actual full Linux Desktop E2E results. It reports omitted case counts, time
@@ -161,6 +163,8 @@ node scripts/ci/report-linux-e2e-shadow.mjs rollup pwrdrvr/PwrAgent YYYY-MM-DD
 
 The rollup shows how many distinct eligible PRs were observed, how many
 complete runs had failures, and which failures the proposal would miss.
+It also reports the sample count and omitted test time for complete runs
+with zero initial failures.
 Use green runs to measure omitted work and known regressions or observed
 failures to measure coverage. Omitted test time excludes job setup and does
 not predict the workflow's elapsed time. Review those results before

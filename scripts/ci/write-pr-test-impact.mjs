@@ -37,20 +37,17 @@ try {
   } else {
     await withVitestImpact(root, async (unit) => {
       let inventory;
-      const listSpecs = () => inventory ??= listE2eFiles(root);
-      plan = await planImpact(files, {
-        unit,
-        e2e: {
-          inventory: listSpecs,
-          affected: () => listAffectedE2eFiles(root, diff.testedBase ?? diff.before),
-          testOnly: unit.testOnly,
-          harness: harnessReferences(root),
-        },
-      });
+      const e2eInputs = {
+        inventory: () => inventory ??= listE2eFiles(root),
+        affected: () => listAffectedE2eFiles(root, diff.testedBase ?? diff.before),
+        testOnly: unit.testOnly,
+        harness: harnessReferences(root),
+      };
+      plan = await planImpact(files, { unit, e2e: e2eInputs });
       if (process.env.LINUX_E2E_SHADOW === "true" && plan.unit.mode === "selected" && plan.e2e.mode === "full") {
         try {
           linuxE2eShadow = await planLinuxE2eShadow({
-            root, diff, pullNumber: event.pull_request?.number, testOnly: unit.testOnly, inventory: listSpecs,
+            root, diff, pullNumber: event.pull_request?.number, ...e2eInputs,
           });
         } catch (error) {
           shadowError = String(error.message ?? error);

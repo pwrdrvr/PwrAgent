@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "vitest";
 import { createSlice } from "./flake-report.mjs";
+import { harnessReferences } from "./pr-test-impact.mjs";
 import { planLinuxE2eShadow } from "./pr-test-impact-linux-e2e-shadow.mjs";
 import { evaluateLinuxE2eShadow, summarizeLinuxE2eShadow } from "./report-linux-e2e-shadow.mjs";
 
@@ -13,7 +14,8 @@ const specs = [
   "composer-image-thread-switch.spec.ts", "launchpad-composer-bounds.spec.ts", "star-map-composer-attachments.spec.ts",
 ];
 const inventory = () => specs.map((spec) => `apps/desktop/e2e/${spec}`);
-const inputs = { diff, pullNumber: 8, inventory, testOnly: () => true, readSource: (revision) => revision === "base" ? before : after };
+const inputs = { diff, pullNumber: 8, inventory, testOnly: () => true, affected: () => [],
+  harness: () => ({ specs: [], suite: false }), readSource: (revision) => revision === "base" ? before : after };
 
 test("proposes a list only for a verified edit inside the supported function body", async () => {
   assert.deepEqual((await planLinuxE2eShadow(inputs)).specs, specs);
@@ -30,6 +32,23 @@ test("proposes a list only for a verified edit inside the supported function bod
     { readSource: (revision) => revision === "base" ? before : after.replace("return", "const =") },
   ];
   for (const overrides of cases) assert.equal(await planLinuxE2eShadow({ ...inputs, ...overrides }), undefined);
+});
+
+test("rejects companion fixtures reached by Playwright even when Vitest considers them test-only", async () => {
+  const companion = { status: "M", file: "apps/desktop/src/main/__tests__/helpers/claude-owner-cli-releases.ts" };
+  const playwrightSpec = "apps/desktop/e2e/claude-turn-start.spec.ts";
+  const mixed = { ...inputs, diff: { ...diff, mergeFiles: [...diff.mergeFiles, companion] },
+    inventory: () => [...inventory(), playwrightSpec] };
+  const harness = harnessReferences();
+  assert.ok(harness(companion.file).specs.includes(playwrightSpec));
+  for (const dependencies of [
+    { harness },
+    { affected: () => [playwrightSpec] },
+    { harness: () => ({ specs: [], suite: true }) },
+    { affected: () => { throw new Error("Playwright could not collect tests"); } },
+  ]) {
+    assert.equal(await planLinuxE2eShadow({ ...mixed, ...dependencies }), undefined);
+  }
 });
 
 test("compares actual full-run outcomes and discounts incomplete lanes and skips", () => {
@@ -68,5 +87,24 @@ test("compares actual full-run outcomes and discounts incomplete lanes and skips
   assert.equal(totals.eligiblePullRequests, 1);
   assert.equal(totals.measuredRunsWithFailures, 1);
   assert.equal(totals.inconclusiveRuns, 1);
-  assert.equal(totals.omittedTestMs, 3000);
+  assert.equal(totals.greenRuns, 0);
+  assert.equal(totals.greenOmittedTestMs, 0);
+});
+
+test("rolls up timing only from complete runs with no first-attempt failures", () => {
+  const green = { measured: true, observedFailures: 0, omittedTestMs: 1500, omittedFailures: [] };
+  const failure = { file: "omitted.spec.ts", id: "late-timeout", retry: "failed" };
+  const recovered = { ...failure, id: "transient", retry: "recovered" };
+  const totals = summarizeLinuxE2eShadow([
+    { ...green, pullNumber: 1 },
+    { ...green, pullNumber: 2, omittedTestMs: 2500 },
+    { ...green, pullNumber: 3, observedFailures: 1, omittedTestMs: 30000, omittedFailures: [failure] },
+    { ...green, pullNumber: 4, observedFailures: 1, omittedTestMs: 500, omittedFailures: [recovered] },
+    { ...green, pullNumber: 5, measured: false },
+  ]);
+  assert.equal(totals.greenRuns, 2);
+  assert.equal(totals.greenOmittedTestMs, 4000);
+  assert.equal(totals.measuredRunsWithFailures, 2);
+  assert.deepEqual(totals.omittedFailures.map(({ id, retry }) => [id, retry]),
+    [["late-timeout", "failed"], ["transient", "recovered"]]);
 });

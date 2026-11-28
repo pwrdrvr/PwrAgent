@@ -34,12 +34,14 @@ export function evaluateLinuxE2eShadow(plan, report) {
 
 export function summarizeLinuxE2eShadow(reports) {
   const measured = reports.filter((report) => report.measured);
+  const green = measured.filter(({ observedFailures }) => observedFailures === 0);
   return {
     eligiblePullRequests: new Set(reports.map(({ pullNumber }) => pullNumber)).size,
     measuredRuns: measured.length,
     inconclusiveRuns: reports.length - measured.length,
     measuredRunsWithFailures: measured.filter(({ observedFailures }) => observedFailures > 0).length,
-    omittedTestMs: measured.reduce((sum, { omittedTestMs }) => sum + omittedTestMs, 0),
+    greenRuns: green.length,
+    greenOmittedTestMs: green.reduce((sum, { omittedTestMs }) => sum + omittedTestMs, 0),
     omittedFailures: reports.flatMap((report) =>
       report.omittedFailures.map((failure) => ({ pullNumber: report.pullNumber, runId: report.runId, ...failure }))),
   };
@@ -53,12 +55,15 @@ const misses = (failures) => ["failed", "recovered", "unknown"]
 function writeComparison(planFile, reportFile, output) {
   const result = evaluateLinuxE2eShadow(readJson(planFile), readJson(reportFile));
   writeFileSync(output, `${JSON.stringify(result, null, 2)}\n`);
+  const timing = !result.measured
+    ? "This run is inconclusive because the full suite results were incomplete, had execution errors, or did not include every proposed spec."
+    : result.observedFailures > 0
+      ? "This run contributes failure evidence. Timing estimates use complete runs with no initial failures."
+      : `Would omit ${result.omittedCases} executed cases accounting for ${minutes(result.omittedTestMs)} minutes of test execution. This excludes job setup and parallel elapsed time.`;
   const summary = [
     "### Linux Desktop E2E selection in shadow mode", "",
     `Proposed specs: ${result.specs.join(", ")}. The normal full Linux E2E suite ran.`,
-    result.measured
-      ? `Would omit ${result.omittedCases} executed cases accounting for ${minutes(result.omittedTestMs)} minutes of test execution. This excludes job setup and parallel elapsed time.`
-      : "This run is inconclusive because the full suite results were incomplete, had execution errors, or did not include every proposed spec.",
+    timing,
     `Observed initial failures: ${result.observedFailures}. Outside the proposed list: ${misses(result.omittedFailures)} on retry.`,
     "The shadow artifact records the exact cases. Green runs measure test volume. Runs with failures measure what the proposed list catches.",
   ].join("\n");
