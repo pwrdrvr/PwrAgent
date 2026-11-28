@@ -134,6 +134,10 @@ import {
 } from "../chrome/federation-thread-targets";
 import { FederationTargetMenuSection } from "../chrome/FederationTargetMenuSection";
 import {
+  placeAnchoredMenu,
+  type AnchoredMenuRequest,
+} from "../chrome/anchored-menu-placement";
+import {
   SubthreadMachineCascade,
   type SubthreadMachineChoice,
 } from "./SubthreadMachineCascade";
@@ -251,11 +255,7 @@ type ThreadCardOpenIn = {
   run: (target: ThreadCardOpenTarget) => void;
 };
 
-type ThreadContextMenuPosition = {
-  x: number;
-  y: number;
-  anchorTop?: number;
-};
+type ThreadContextMenuPosition = AnchoredMenuRequest;
 
 /**
  * A callback forwarded to a thread row, with a permanently stable identity.
@@ -2664,6 +2664,8 @@ function SidebarContent(props: SidebarProps) {
       x: rect.right,
       y: rect.bottom + 4,
       anchorTop: rect.top,
+      anchorLeft: rect.left,
+      anchorRight: rect.right,
     });
   });
   const startProjectCardThreadOnPeer = useEventCallback((
@@ -4021,7 +4023,13 @@ function SidebarContent(props: SidebarProps) {
       const rect = anchor.getBoundingClientRect();
       openThreadContextMenu(
         thread,
-        { x: rect.left, y: rect.bottom + 4, anchorTop: rect.top },
+        {
+          x: rect.left,
+          y: rect.bottom + 4,
+          anchorTop: rect.top,
+          anchorLeft: rect.left,
+          anchorRight: rect.right,
+        },
         open?.more.length ? { targets: open.more, run: open.run } : undefined,
       );
       // The card closes with the menu open; focus goes back to the row.
@@ -5879,28 +5887,12 @@ function placeThreadContextMenu(
   requestedPosition: ThreadContextMenuPosition,
   menuRect: DOMRect
 ): { x: number; y: number } {
-  const viewportMargin = 8;
-  const triggerGap = 4;
-  const menuWidth = menuRect.width || 168;
-  const menuHeight = menuRect.height;
-  const maxX = window.innerWidth - menuWidth - viewportMargin;
-  const maxY = window.innerHeight - menuHeight - viewportMargin;
-
-  const belowTop = requestedPosition.y;
-  const wouldOverflowBottom =
-    menuHeight > 0 && belowTop + menuHeight + viewportMargin > window.innerHeight;
-  const flippedTop =
-    requestedPosition.anchorTop !== undefined
-      ? requestedPosition.anchorTop - menuHeight - triggerGap
-      : requestedPosition.y - menuHeight - triggerGap;
-
-  return {
-    x: Math.max(viewportMargin, Math.min(requestedPosition.x, maxX)),
-    y: Math.max(
-      viewportMargin,
-      Math.min(wouldOverflowBottom ? flippedTop : belowTop, maxY)
-    ),
-  };
+  return placeAnchoredMenu(
+    requestedPosition,
+    menuRect,
+    { width: window.innerWidth, height: window.innerHeight },
+    168,
+  );
 }
 
 function ProfileIdentityButton(props: {

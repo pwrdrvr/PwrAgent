@@ -120,6 +120,7 @@ import {
   topDockRegionOf,
   topDockReserve,
 } from "./selected-thread-dock-reserve";
+import type { AnchoredMenuRequest } from "../chrome/anchored-menu-placement";
 
 /**
  * Scroll a project's section to the top of the lens, expanding it first.
@@ -201,7 +202,7 @@ type DirectoriesListProps = {
   onOpenPullRequestContextMenu?: (
     thread: NavigationThreadSummary,
     pr: PrSummary,
-    position: { x: number; y: number; anchorTop?: number }
+    position: AnchoredMenuRequest
   ) => void;
   onOpenLaunchpad: (
     directory: NavigationDirectorySummary,
@@ -214,7 +215,7 @@ type DirectoriesListProps = {
    */
   onOpenFederationTargetMenu?: (
     directory: NavigationDirectorySummary,
-    position: { x: number; y: number; anchorTop?: number },
+    position: AnchoredMenuRequest,
   ) => void;
   /** Directory key whose federation target menu is currently open, if any. */
   openFederationTargetMenuDirectoryKey?: string;
@@ -283,7 +284,7 @@ type DirectoriesListProps = {
    */
   onOpenDirectoryContextMenu?: (
     directory: NavigationDirectorySummary,
-    position: { x: number; y: number; anchorTop?: number },
+    position: AnchoredMenuRequest,
   ) => void;
   /**
    * Whether a placeholder row (a peer's project with no local checkout)
@@ -1383,6 +1384,8 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       x: rect.right,
       y: rect.bottom + 4,
       anchorTop: rect.top,
+      anchorLeft: rect.left,
+      anchorRight: rect.right,
     });
   };
 
