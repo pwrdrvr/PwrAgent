@@ -58,7 +58,7 @@ export function placeAnchoredMenu(
     ? request.anchorTop - menuHeight - gap
     : request.y - menuHeight - gap;
   if (aboveTop >= margin) {
-    return { x: clampX(request.x), y: aboveTop };
+    return { x: clampX(request.x), y: clampY(aboveTop) };
   }
 
   // Too tall for either side of the anchor: open beside it instead of

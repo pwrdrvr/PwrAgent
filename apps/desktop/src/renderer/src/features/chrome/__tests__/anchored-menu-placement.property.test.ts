@@ -25,13 +25,15 @@ function buttonScenario(
   viewport: Scenario["viewport"],
   menu: Scenario["menu"],
   button: Rect,
+  align: "start" | "end" = "start",
 ): Scenario {
   return {
     viewport,
     menu,
-    // What the thread-row ⋮ and the other button triggers send.
+    // What the thread-row ⋮ and the other button triggers send. The pricing
+    // kebab and the directory target menu right-align the menu to the button.
     request: {
-      x: button.left,
+      x: align === "end" ? button.right - menu.width : button.left,
       y: button.bottom + GAP,
       anchorTop: button.top,
       anchorLeft: button.left,
@@ -65,15 +67,16 @@ const scenario: fc.Arbitrary<Scenario> = fc
       }),
       { nil: undefined },
     ),
+    align: fc.constantFrom("start" as const, "end" as const),
   })
-  .map(({ viewport, menu, leftPermille, topPermille, size, cursor }) => {
+  .map(({ viewport, menu, leftPermille, topPermille, size, cursor, align }) => {
     const width = Math.min(size.width, viewport.width - 2 * MARGIN);
     const height = Math.min(size.height, viewport.height - 2 * MARGIN);
     const left = MARGIN + Math.round(((viewport.width - 2 * MARGIN - width) * leftPermille) / 1000);
     const top = MARGIN + Math.round(((viewport.height - 2 * MARGIN - height) * topPermille) / 1000);
     const row = { left, top, right: left + width, bottom: top + height };
     if (!cursor) {
-      return buttonScenario(viewport, menu, row);
+      return buttonScenario(viewport, menu, row, align);
     }
     // A right-click: the menu opens at the cursor and flips above the row.
     const x = left + Math.round((width * cursor.xPermille) / 1000);
@@ -150,6 +153,20 @@ describe("placeAnchoredMenu", () => {
     );
     checkPromises(s);
     expect(placedRect(s).right).toBe(600 - GAP);
+  });
+
+  // The pricing kebab and the directory target menu right-align the menu to
+  // the button, so `x` is not the button's left edge. The beside step must
+  // use the button's extent, not `x`.
+  it("opens a right-aligned menu beside its button", () => {
+    const s = buttonScenario(
+      { width: 1400, height: 740 },
+      { width: 240, height: 500 },
+      { left: 353, top: 447, right: 379, bottom: 471 },
+      "end",
+    );
+    checkPromises(s);
+    expect(placedRect(s).left).toBe(379 + GAP);
   });
 
   it("keeps the ordinary below and above placements", () => {
