@@ -12351,16 +12351,33 @@ export class DesktopBackendRegistry {
   }
 
   /**
-   * Settle releases the thread's live session at once rather than at the
-   * idle sweep. It never archives at the harness; the next turn resumes the
-   * session. Only Codex keeps a per-thread subscription to release.
+   * Release the thread's idle session after Settle. The next turn can resume
+   * the thread. Check again here because work can arrive after Settle commits.
    */
-  async releaseSettledThreadSession(params: {
+  async releaseSettledThreadSession({ backend, threadId }: {
     backend: AppServerBackendKind;
     threadId: string;
   }): Promise<void> {
-    if (params.backend !== "codex") return;
-    await this.codexRuntimeSupervisor.releaseCodexThreadNow(params.threadId);
+    const ref = { backend, threadId };
+    const isBusy = () => this.closed
+      || this.shutdownRequested
+      || this.threadSettleBusy(ref) !== undefined
+      || this.threadTurnQueue.hasDispatchInFlight(ref)
+      || this.getPendingRequestForThread(ref) !== undefined;
+    try {
+      if (backend === "codex") {
+        await this.codexRuntimeSupervisor.releaseCodexThreadNow(threadId, isBusy);
+      } else if (isAcpBackendId(backend)) {
+        await this.acpBackend.closeSettledSession(backend, threadId, isBusy, async () =>
+          (await this.overlayStore.getThreadOverlayState(ref))?.settledAt !== undefined);
+      } else if (backend === "claude" && !isBusy()) {
+        this.claudeBackend.releaseIdleSession(threadId);
+      }
+    } catch (error) {
+      backendRegistryLog.warn("settled thread session release failed", {
+        backend, threadId, error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   /**

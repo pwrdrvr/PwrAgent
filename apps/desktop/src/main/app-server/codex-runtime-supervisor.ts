@@ -400,7 +400,7 @@ export class CodexRuntimeSupervisor {
    * it, or a sub-agent thread, keeps the subscription. The next operation
    * on the thread resumes it. Never throws.
    */
-  async releaseCodexThreadNow(threadId: string): Promise<boolean> {
+  async releaseCodexThreadNow(threadId: string, isBusy: () => boolean): Promise<boolean> {
     const unsubscribe = this.context.providers.codex.unsubscribeIdleThreads?.bind(this.context.providers.codex);
     if (this.context.lifecycle.closed || this.host().shutdownRequested || !unsubscribe) return false;
     try {
@@ -409,7 +409,8 @@ export class CodexRuntimeSupervisor {
         threadIds: [threadId],
         isThreadBusy: (candidate) => this.context.lifecycle.closed
           || this.host().shutdownRequested
-          || this.codexThreadNeedsLiveEvents(candidate),
+          || this.codexThreadNeedsLiveEvents(candidate)
+          || isBusy(),
       });
       return Array.isArray(released) && released.includes(threadId);
     } catch (error) {

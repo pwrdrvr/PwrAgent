@@ -67,7 +67,7 @@ export async function setLocalThreadSettled(
     : await write();
   if (refusal) return { ...ref, refusal };
   await announceSettleChanges(changed, request.seenUpdatedAt);
-  if (request.settled) void registry.releaseSettledThreadSession(ref).catch(() => {});
+  if (request.settled) void registry.releaseSettledThreadSession(ref);
   const overlay = await getDesktopOverlayStore().getThreadOverlayState(ref);
   return { ...ref, ...(overlay?.settledAt !== undefined ? { settledAt: overlay.settledAt } : {}) };
 }
@@ -112,7 +112,7 @@ export async function settleLocalDirectoryUnpinned(
   });
   await announceDirectorySettle(request.directoryKey, changed);
   for (const thread of changed) {
-    void registry.releaseSettledThreadSession(thread).catch(() => {});
+    void registry.releaseSettledThreadSession(thread);
   }
   return { directoryKey: request.directoryKey, candidates, skippedBusy, settled: changed.length };
 }
