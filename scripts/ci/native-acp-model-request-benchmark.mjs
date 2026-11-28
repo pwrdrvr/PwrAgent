@@ -21,6 +21,7 @@ const searchTool = grok ? "search_tool" : "tool_search";
 const mcpServer = fileURLToPath(new URL("../../apps/desktop/src/main/__tests__/fixtures/model-request-mcp-server.cjs", import.meta.url));
 const root = await mkdtemp(path.join(tmpdir(), `pwr-${provider}-wire-`));
 const requests = [];
+const fixtureToolCount = 240;
 const fixtureName = (index) => `${grok ? "" : "mcp__"}fixtures__fixture_lookup_${index}`;
 const modelTurns = [
   { prompt: "Reply OK. First turn." },
@@ -101,7 +102,7 @@ try {
   }
   const catalog = path.join(root, "catalog.json");
   const listingLog = path.join(root, "calls");
-  await writeFile(catalog, JSON.stringify(Array.from({ length: 240 }, (_, i) => ({
+  await writeFile(catalog, JSON.stringify(Array.from({ length: fixtureToolCount }, (_, i) => ({
     name: `fixture_lookup_${i}`, description: "Look up a fixture", inputSchema: { type: "object",
       properties: Object.fromEntries(Array.from({ length: 16 }, (_, field) => [`field_${field}`,
         { type: "string", description: `full-native-fixture-schema-${i}: record field ${field}` }])),
@@ -133,10 +134,16 @@ try {
   child = spawn(executable, args, { cwd: owner, env, stdio: ["pipe", "pipe", "pipe"] });
   child.stderr.on("data", (chunk) => process.stderr.write(chunk));
   const pending = new Map();
+  const grokMcpToolCounts = new Map();
   const lines = createInterface({ input: child.stdout });
   lines.on("line", (line) => {
     const message = JSON.parse(line);
     if (message.method) {
+      if (grok && message.method === "_x.ai/mcp_initialized") {
+        const { sessionId, mcpToolCount } = message.params;
+        grokMcpToolCounts.set(sessionId, mcpToolCount);
+        lines.emit(`grok-mcp-initialized:${sessionId}`, mcpToolCount);
+      }
       if (message.id !== undefined) {
         const allowed = message.method === "session/request_permission" && JSON.stringify(message.params).includes("fixture_lookup_");
         const choice = allowed && message.params.options.find(option => option.kind === "allow_once");
@@ -165,6 +172,15 @@ try {
       args: [mcpServer, catalog, listingLog], env: [] }] }),
     rpc("session/new", { cwd: garden, mcpServers: [] }),
   ]);
+  if (grok) {
+    // Grok can finish indexing before or after session/new returns. The empty
+    // sibling session also sends this notification, so use the fixture session ID.
+    const toolCount = grokMcpToolCounts.get(session.sessionId)
+      ?? (await once(lines, `grok-mcp-initialized:${session.sessionId}`, {
+        signal: AbortSignal.timeout(8000),
+      }))[0];
+    assert.equal(toolCount, fixtureToolCount, "Grok MCP fixture tool count before the measured turns");
+  }
   for (turn = 0; turn < modelTurns.length; turn++) {
     const prompt = await rpc("session/prompt", { sessionId: session.sessionId,
       prompt: [{ type: "text", text: modelTurns[turn].prompt }] });
@@ -173,7 +189,7 @@ try {
   }
   const calls = (await readFile(listingLog + ".calls", "utf8")).trim().split("\n").map(JSON.parse);
   assert.deepEqual(calls, [79, 78, 79].map(index => ({ name: `fixture_lookup_${index}`, arguments: { field_0: "approved" } })));
-  assert((await readFile(listingLog, "utf8")).includes("240\n"), `${routeName} listed the complete fixture catalog.`);
+  assert((await readFile(listingLog, "utf8")).includes(`${fixtureToolCount}\n`), `${routeName} listed the complete fixture catalog.`);
   const requestCeilings = grok ? [58_000, 61_000, 62_000, 65_000, 66_000] : [82_000, 85_000, 86_000, 89_000, 90_000];
   const toolCeiling = grok ? 54_000 : 34_000;
   const measurements = [];
