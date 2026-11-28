@@ -55,6 +55,7 @@ vi.mock("../messaging/desktop-messaging-store", () => ({ getDesktopMessagingStor
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: vi.fn() }));
 vi.mock("../app-server/scratch-projects", () => ({ resolveScratchProjectsRoots: () => [] }));
 import { getNavigationDirectorySetAnnouncer, loadLocalNavigationQueryIndex, loadSidebarNavigationQueryIndex, navigationPullRequestProjection, navigationQueryShowsStacks, projectBoundNavigationStacks, projectSelectedStackLayers, readNavigationStackLayers } from "../app-server/navigation-query-source";
+import { LiveNavigationIndex } from "../app-server/live-navigation-index";
 import { StackReader, readStackClones } from "../stacks/stack-reader";
 import { StackOperationsService } from "../stacks/stack-operations-service";
 import { resolveNavigationWorktreeProjects } from "../app-server/navigation-worktree-projects";
@@ -150,7 +151,7 @@ it("reuses a verified checkout for a Codex start and archive while another membe
   expect(directories).not.toHaveBeenCalled();
 });
 
-it("lets one directory-set watcher reuse settled lifecycle observations and announce new directory identities", async () => {
+it.each(["a settled observation", "a failed live read"] as const)("keeps a directory-set watcher current after %s", async (outcome) => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
   const source = createSource();
   const seed: NavigationThreadSummary = { id: "member", source: "claude", title: "Member", titleSource: "explicit",
@@ -192,11 +193,19 @@ it("lets one directory-set watcher reuse settled lifecycle observations and anno
     await vi.advanceTimersByTimeAsync(250);
     threads.pop();
     emit({ method: "thread/archived", params: { threadId: newcomer.id } });
-    await vi.advanceTimersByTimeAsync(250);
+    if (outcome === "a failed live read") {
+      using failure = vi.spyOn(LiveNavigationIndex.prototype, "read").mockRejectedValueOnce(new Error("Live owner read failed"));
+      await vi.advanceTimersByTimeAsync(250);
+      expect(failure).toHaveBeenCalledOnce();
+      // A failed live shortcut still owes the subscriber a complete read.
+      expect(joined).toHaveBeenCalledOnce();
+    } else {
+      await vi.advanceTimersByTimeAsync(250);
+      expect(joined).not.toHaveBeenCalled();
+    }
     const archived = await read();
     expect(archived.directories).toEqual(initial.directories);
     expect(announcements).toEqual([]);
-    expect(joined).not.toHaveBeenCalled();
 
     reconciled = Promise.withResolvers<void>();
     const newDirectory = { ...newcomer, linkedDirectories: [{ id: "/fixture/new", kind: "local" as const, path: "/fixture/new", label: "New" }] };

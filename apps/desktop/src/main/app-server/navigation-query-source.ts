@@ -901,8 +901,8 @@ export function getNavigationDirectorySetAnnouncer(): NavigationDirectorySetAnno
         const owner = liveOwners.get(registry);
         const live = owner?.overlay === getDesktopOverlayStore() ? owner.scopes.get("all")?.reference.deref() : undefined;
         if (live) {
-          const index = await live.read();
-          if (index.coverage?.state === "complete" && live.isCurrent(index)) {
+          const index = await live.read().catch(() => undefined);
+          if (index?.coverage?.state === "complete" && live.isCurrent(index)) {
             getNavigationDirectorySetAnnouncer().observe(index.directories);
             return;
           }

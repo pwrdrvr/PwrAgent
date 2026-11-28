@@ -24,13 +24,21 @@ export class NavigationDirectoryMembership {
   private readonly positions = new Map<string, number>();
   private readonly uncertainKeys = new Set<string>();
   private readonly dependentLabels = new Set<string>();
-  private readonly labelCounts = new Map<string, number>();
+  private readonly tiedDirectoryKeys = new Set<string>();
 
   constructor(index: NavigationQueryIndex, private readonly workspaceRoots?: string[]) {
     const membership = new Map<string, NavigationDirectorySummary>();
+    const ordered = index.directories.toSorted((left, right) => left.label.localeCompare(right.label));
+    for (let i = 1; i < ordered.length; i++) {
+      const left = ordered[i - 1]!;
+      const right = ordered[i]!;
+      if (left.label.localeCompare(right.label) === 0) {
+        this.tiedDirectoryKeys.add(left.key);
+        this.tiedDirectoryKeys.add(right.key);
+      }
+    }
     for (const [position, directory] of index.directories.entries()) {
       this.positions.set(directory.key, position);
-      this.labelCounts.set(directory.label, (this.labelCounts.get(directory.label) ?? 0) + 1);
       const aliases = [...(index.directoryCaseAliases?.[directory.key] ?? []),
         ...(index.worktreeProjectAliases?.[directory.key] ?? []),
         ...(directory.checkoutPaths ?? []).map((path) => `directory:${path}`)];
@@ -71,11 +79,15 @@ export class NavigationDirectoryMembership {
     if (position === undefined || this.uncertainKeys.has(home.key)) return undefined;
     const directory = index.directories[position]!;
     const keys = directory.threadKeys;
-    const tiedLabel = (this.labelCounts.get(directory.label) ?? 0) > 1;
+    const tiedLabel = this.tiedDirectoryKeys.has(directory.key);
     // Across a zero-member boundary the saved launchpad must keep the row's
     // label and place. A disappearing project could be another checkout's donor.
-    if (directory.label !== home.label || (keys.length <= Number(!added)
-      && (!directory.launchpad || directory.launchpad.directoryLabel !== directory.label || tiedLabel))) return undefined;
+    if (directory.label !== home.label || directory.path !== home.path || directory.kind !== home.kind) return undefined;
+    if (keys.length <= Number(!added)) {
+      const launchpad = directory.launchpad;
+      if (!launchpad || tiedLabel || launchpad.directoryLabel !== directory.label
+        || launchpad.directoryPath !== directory.path || launchpad.directoryKind !== directory.kind) return undefined;
+    }
     const oldSlot = added ? -1 : keys.indexOf(id);
     if (!added && oldSlot === -1) return undefined;
     if (!added && tiedLabel

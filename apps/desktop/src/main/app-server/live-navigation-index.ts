@@ -282,6 +282,7 @@ export class LiveNavigationIndex {
     const before = this.version;
     if (before === version) return;
     this.version = version;
+    if (this.directoryReconciliation) this.visibilityChanged = true;
     if (version.split(/[|:]/, 1)[0] !== before.split(/[|:]/, 1)[0]) {
       this.gaps.add("saved");
       return;
@@ -503,11 +504,15 @@ export class LiveNavigationIndex {
     const patch: RowPatch = { rows: new Map(), directories: new Map() };
     // Point reads may span several waves of notices before readers get a new
     // snapshot. Keep the replacements against the last published inventory.
-    while (this.changes.size && !this.disposed) {
+    while (!this.disposed) {
+      // A different process can advance the overlay while checkout discovery
+      // is suspended. Check again before publishing the replacement.
+      if (this.directoryReconciliation) this.observeVersion();
       if (this.visibilityChanged) {
         visibility = this.source.visibility?.(nextNavigationObservation());
         this.visibilityChanged = false;
       }
+      if (!this.changes.size) break;
       const changes = this.changes;
       this.changes = new Map();
       index = await this.apply(index!, changes, patch);

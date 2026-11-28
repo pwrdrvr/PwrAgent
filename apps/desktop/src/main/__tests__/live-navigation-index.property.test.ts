@@ -2,7 +2,7 @@ import fc from "fast-check";
 import { expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
-import type { NavigationQueryPage, NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type { DirectoryLaunchpadOverlayState, NavigationQueryPage, NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import { appendViewerNavigationPins } from "../app-server/navigation-viewer-pins";
 import { buildDirectorySummaries } from "@pwragent/shared/directory-navigation";
@@ -24,11 +24,14 @@ function fixture(observe?: (event: AgentEvent) => void, durable = false,
     [id, { id, source: "codex", title: id, titleSource: "explicit", updatedAt: 2, linkedDirectories: [{ id: "project", label: "Project", path: "/project", kind: "local" }], threadStatus: "idle" }]));
   const archived = new Set<string>();
   const overlays = new Map<string, Partial<NavigationThreadSummary>>();
+  const launchpads: Record<string, DirectoryLaunchpadOverlayState> = {};
   const rows = () => [...providers.values()].filter((row) => !archived.has(row.id));
   const projectRows = (threads: AppServerThreadSummary[]): NavigationThreadSummary[] => storage
     ? storage.readNavigationQueryThreads({ backend: "all", threads }).threads
     : threads.map((row) => ({ ...row, inbox: { inInbox: false }, ...overlays.get(row.id) }));
-  const directories = (threads: NavigationThreadSummary[]) => ({ directories: storage ? storage.readNavigationQueryDirectories(threads).directories : buildDirectorySummaries({ threads }) });
+  const directories = (threads: NavigationThreadSummary[]) => ({
+    directories: storage ? storage.readNavigationQueryDirectories(threads).directories : buildDirectorySummaries({ threads, launchpadsByKey: launchpads }),
+  });
   const directoryPass = vi.fn(directories);
   const full = () => {
     const inputs = rows();
@@ -48,6 +51,7 @@ function fixture(observe?: (event: AgentEvent) => void, durable = false,
   let gate: Promise<void> | undefined;
   let inputKeys = new Set<string>();
   let version = 0;
+  const changedOverlays: string[] = [];
   const lists: string[] = [];
   const notified = vi.fn(() => complete.resolve());
   const join = vi.fn(async (rows: AppServerThreadSummary[], coverage: ReturnType<typeof full>["coverage"], mode: string) => {
@@ -56,7 +60,8 @@ function fixture(observe?: (event: AgentEvent) => void, durable = false,
     return { threads, coverage, ...directories(threads) };
   });
   const live = new LiveNavigationIndex({
-    backend: "all", version: () => String(version) + ":0", changedKeys: () => undefined,
+    backend: "all", version: () => `${version}:${changedOverlays.length}`,
+    changedKeys: (before) => changedOverlays.slice(Number(before.split(":")[1])),
     sqlite: async (known) => { const result = structuredClone(rows().filter((row) => known.some((old) => old.id === row.id))); await gate; return result; },
     list: async (scope) => {
       lists.push(scope);
@@ -79,10 +84,11 @@ function fixture(observe?: (event: AgentEvent) => void, durable = false,
     observe?.(event);
     live.event(event);
   };
-  return { live, providers, archived, overlays, full, emit, lists, persist, directoryPass, join, notified, close: () => { live.close(); db?.close(); },
+  return { live, providers, archived, overlays, launchpads, full, emit, lists, persist, directoryPass, join, notified, close: () => { live.close(); db?.close(); },
     block: (promise: Promise<void>) => { gate = promise; },
     setInputKeys: (...keys: string[]) => { inputKeys = new Set(keys); },
     external: () => { version++; },
+    overlayWrite: (key: string) => { changedOverlays.push(key); },
     completion: () => { complete = Promise.withResolvers<void>(); return complete.promise; } };
 }
 
@@ -553,6 +559,148 @@ it("starts and archives in a known directory without reprojecting the inventory"
     expect(started.directories[1]!.latestUpdatedAt).toBe(4);
     expect(f.directoryPass).not.toHaveBeenCalled();
   } finally { f.close(); }
+});
+
+it("reorders locale-equivalent directory labels after archiving the first member", async () => {
+  const f = fixture();
+  const labels = ["Caf\u00e9", "Cafe\u0301"];
+  for (const id of ["a", "b", "c"]) {
+    const alternate = id === "b";
+    const path = alternate ? "/alternate" : "/primary";
+    f.providers.get(id)!.linkedDirectories = [{ id: path, path, kind: "local", label: labels[Number(alternate)]! }];
+  }
+  f.archived.add("d");
+  try {
+    const before = await f.live.read();
+    expect(before.directories.map((directory) => directory.path)).toEqual(["/primary", "/alternate"]);
+    f.archived.add("a");
+    f.emit({ method: "thread/archived", params: { threadId: "a" } });
+    const settled = await settledOwner(f.live);
+    expect(settled.directories.map((directory) => directory.path)).toEqual(["/alternate", "/primary"]);
+    expect(settled.directories).toEqual(f.full().directories);
+  } finally { f.close(); }
+});
+
+it.each(["start", "archive"] as const)("rebuilds when %s crosses a registered directory's geometry boundary", async (operation) => {
+  const f = fixture();
+  for (const id of ["b", "c", "d"]) f.archived.add(id);
+  // A saved launchpad can retain the old path spelling under a canonical key.
+  f.launchpads["directory:/project"] = {
+    directoryKey: "directory:/project", directoryLabel: "Project", directoryKind: "directory",
+    directoryPath: "/project/", registeredAt: 1, createdAt: 1, updatedAt: 1, backend: "codex",
+    executionMode: "default", workMode: "local", prompt: "",
+  };
+  const starting = operation === "start";
+  if (starting) f.archived.add("a");
+  try {
+    const before = await f.live.read();
+    expect(before.directories[0]?.path).toBe(starting ? "/project/" : "/project");
+    if (starting) f.archived.delete("a");
+    else f.archived.add("a");
+    const params = { threadId: "a" };
+    f.emit(starting ? { method: "thread/started", params } : { method: "thread/archived", params });
+    const after = await settledOwner(f.live);
+    expect(after.directories).toEqual(f.full().directories);
+    expect(after.directories[0]?.path).toBe(starting ? "/project" : "/project/");
+  } finally { f.close(); }
+});
+
+it.each(["external insert", "keyed overlay write"] as const)(
+  "publishes only the current directories when a store change overtakes reconciliation (%s)", async (change) => {
+  const f = fixture();
+  const gate = Promise.withResolvers<void>();
+  try {
+    const before = await f.live.read();
+    f.block(gate.promise);
+    const newcomer = { ...f.providers.get("a")!, id: "new", linkedDirectories: [{ id: "new", kind: "local" as const, path: "/new", label: "New" }] };
+    f.providers.set(newcomer.id, newcomer);
+    const published = f.completion();
+    f.emit({ method: "thread/started", params: { thread: newcomer } });
+    expect(await f.live.read()).toBe(before);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    // Directory discovery has captured its inputs. No local reader or event
+    // delivers this new store revision before the first publication.
+    if (change === "external insert") {
+      f.providers.set("external", { ...f.providers.get("a")!, id: "external" });
+      f.external();
+    } else {
+      f.overlays.set("b", { inbox: { inInbox: true } });
+      f.overlayWrite("codex:b");
+    }
+    gate.resolve();
+    await published;
+    expect((await f.live.read()).directories).toEqual(f.full().directories);
+    await settledOwner(f.live);
+    expect(f.notified).toHaveBeenCalledTimes(1);
+  } finally { gate.resolve(); f.close(); }
+});
+
+async function settledOwner(live: LiveNavigationIndex) {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    const index = await live.read();
+    if (live.isCurrent(index)) return index;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+  throw new Error("Navigation owner did not settle");
+}
+
+it("matches the full owner when lifecycle notices overtake a suspended row projection", async () => {
+  const operation = fc.record({
+    kind: fc.constantFrom("start", "archive", "rewind"), slot: fc.integer({ min: 0, max: 3 }),
+    time: fc.integer({ min: 0, max: 8 }), alternate: fc.boolean(), redeliver: fc.boolean(),
+  });
+  await fc.assert(fc.asyncProperty(fc.array(operation, { minLength: 5, maxLength: 20 }), async (operations) => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let paused = false;
+    const f = fixture(undefined, false, undefined, () => {
+      if (paused) return undefined;
+      paused = true;
+      entered.resolve();
+      return release.promise;
+    });
+    const rewind = (row: AppServerThreadSummary, time: number) => {
+      row.updatedAt = time;
+      f.emit({ method: "thread/rewound", params: { threadId: row.id, updatedAt: time } });
+    };
+    try {
+      const before = await f.live.read();
+      const seed = f.providers.get("a")!;
+      rewind(seed, 9);
+      const read = f.live.read();
+      await entered.promise;
+      for (const { kind, slot, time, alternate, redeliver } of operations) {
+        const id = `queued-${slot}`;
+        const row = f.providers.get(id);
+        let notice: AgentEvent["notification"];
+        if (kind === "start" && !row) {
+          const path = alternate ? "/new" : "/project";
+          const thread = { ...seed, id, createdAt: slot, updatedAt: time,
+            linkedDirectories: [{ id: path, path, kind: "local" as const, label: alternate ? "New" : "Project" }] };
+          f.providers.set(id, thread);
+          notice = { method: "thread/started", params: { threadId: id } };
+        } else if (kind === "archive" && row) {
+          f.archived.add(id);
+          notice = { method: "thread/archived", params: { threadId: id } };
+        } else if (kind === "rewind") {
+          if (row && !f.archived.has(id)) rewind(row, time);
+          else rewind(seed, time);
+          continue;
+        } else continue;
+        f.emit(notice);
+        if (redeliver) f.emit(notice);
+      }
+      release.resolve();
+      await read;
+      const after = await settledOwner(f.live);
+      const full = f.full();
+      const activity = (threads: NavigationThreadSummary[]) =>
+        threads.map(({ id, updatedAt }) => ({ id, updatedAt })).sort((left, right) => left.id.localeCompare(right.id));
+      expect({ directories: after.directories, activity: activity(after.threads) })
+        .toEqual({ directories: full.directories, activity: activity(full.threads) });
+      expect(before.threads[0]!.updatedAt).toBe(2);
+    } finally { release.resolve(); f.close(); }
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 });
 
 it("matches full directories through repeated starts and archives with secondary links and changing activity", async () => {

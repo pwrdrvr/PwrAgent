@@ -10,13 +10,32 @@ import {
 } from "@pwragent/shared/navigation-query-events";
 import type { NavigationQueryIndex } from "./navigation-query-projection";
 
+type ScopedThread = { directories: Set<string>; path?: string };
+type ScopedPath = { threads: number; directories: Map<string, number> };
+
+function updatePathMembership(paths: Map<string, ScopedPath>, { directories, path }: ScopedThread, delta: 1 | -1): void {
+  if (!path) return;
+  const entry = paths.get(path) ?? { threads: 0, directories: new Map<string, number>() };
+  entry.threads += delta;
+  if (entry.threads === 0) {
+    paths.delete(path);
+    return;
+  }
+  for (const directory of directories) {
+    const count = (entry.directories.get(directory) ?? 0) + delta;
+    if (count > 0) entry.directories.set(directory, count);
+    else entry.directories.delete(directory);
+  }
+  paths.set(path, entry);
+}
+
 /** Membership authority outlives row freshness, but never a membership boundary. */
 export class NavigationDirectoryScope {
   private revision = 0;
   private rememberedRevision = -1;
   private pendingLifecycleKey?: string;
-  private byThread?: Map<string, Set<string>>;
-  private byPath?: Map<string, Map<string, number>>;
+  private byThread?: Map<string, ScopedThread>;
+  private byPath?: Map<string, ScopedPath>;
 
   checkpoint(): number { return this.revision; }
 
@@ -61,21 +80,16 @@ export class NavigationDirectoryScope {
         members.set(key, keys);
       }
     }
-    const byThread = new Map<string, Set<string>>();
-    const byPath = new Map<string, Map<string, number>>();
+    const byThread = new Map<string, ScopedThread>();
+    const byPath = new Map<string, ScopedPath>();
     for (const thread of index.threads) {
       // Native agents also affect their owner's working marker. Their owner
       // publishes subAgents/updated separately; never guess its dependency here.
       if (thread.federation || thread.codexNativeSubAgent) continue;
       const key = buildThreadIdentityKey(thread.source, thread.id);
-      const keys = members.get(key) ?? new Set<string>();
-      byThread.set(key, keys);
-      const path = navigationWorkingStatePath(thread);
-      if (path) {
-        const paths = byPath.get(path) ?? new Map<string, number>();
-        for (const directory of keys) paths.set(directory, (paths.get(directory) ?? 0) + 1);
-        byPath.set(path, paths);
-      }
+      const member = { directories: members.get(key) ?? new Set<string>(), path: navigationWorkingStatePath(thread) };
+      byThread.set(key, member);
+      updatePathMembership(byPath, member, 1);
     }
     this.byThread = byThread;
     this.byPath = byPath;
@@ -85,20 +99,20 @@ export class NavigationDirectoryScope {
   rememberLifecycle(checkpoint: number, row: NavigationThreadSummary, directory: string | undefined, added: boolean): boolean {
     const id = buildThreadIdentityKey(row.source, row.id);
     if (checkpoint !== this.revision || this.pendingLifecycleKey !== id || !this.byThread || !this.byPath
-      || this.byThread.has(id) === added || row.federation || row.codexNativeSubAgent) return false;
+      || row.federation || row.codexNativeSubAgent) return false;
     const keys = directory === undefined ? [] : [directory];
     const previous = this.byThread.get(id);
-    if (!added && (previous?.size !== keys.length || keys.some((key) => !previous.has(key)))) return false;
-    if (added) this.byThread.set(id, new Set(keys));
-    else this.byThread.delete(id);
-    const path = navigationWorkingStatePath(row);
-    if (path && directory !== undefined) {
-      const paths = this.byPath.get(path) ?? new Map<string, number>();
-      const count = (paths.get(directory) ?? 0) + (added ? 1 : -1);
-      if (count > 0) paths.set(directory, count);
-      else paths.delete(directory);
-      if (paths.size) this.byPath.set(path, paths);
-      else this.byPath.delete(path);
+    if (added) {
+      if (previous) return false;
+      const member = { directories: new Set(keys), path: navigationWorkingStatePath(row) };
+      this.byThread.set(id, member);
+      updatePathMembership(this.byPath, member, 1);
+    } else {
+      if (previous?.directories.size !== keys.length || keys.some((key) => !previous.directories.has(key))) return false;
+      this.byThread.delete(id);
+      // A separate full observation may have recorded a different checkout.
+      // Subtract the exact contribution stored for this identity.
+      updatePathMembership(this.byPath, previous, -1);
     }
     this.rememberedRevision = checkpoint;
     this.pendingLifecycleKey = undefined;
@@ -115,9 +129,9 @@ export class NavigationDirectoryScope {
     if (method === "navigation/directoryGitStatus/updated") return undefined;
     let keys: Iterable<string> | undefined;
     if (method === "navigation/threadGitWorkingState/updated" && typeof params.worktreePath === "string") {
-      keys = this.byPath?.get(params.worktreePath)?.keys();
+      keys = this.byPath?.get(params.worktreePath)?.directories.keys();
     } else if (typeof params.threadId === "string") {
-      keys = this.byThread.get(buildThreadIdentityKey(event.backend, params.threadId));
+      keys = this.byThread.get(buildThreadIdentityKey(event.backend, params.threadId))?.directories;
     }
     if (!keys) return undefined;
     const scope = { version: 1 as const, directoryKeys: [...keys] };
