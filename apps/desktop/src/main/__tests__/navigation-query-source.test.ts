@@ -1603,6 +1603,31 @@ it("keeps confirmed stack badges for unchanged rows while Git revalidates", asyn
   }
 });
 
+it("serves stored PRs that need no checkout validation without scheduling enrichment", async () => {
+  const source = createSource();
+  const publish = vi.fn(async () => {});
+  source.registry.publishLocalEvent = publish;
+  const stored: PrSummary = {
+    provider: "github.com", org: "fixture", repo: "project", number: 1, state: "pending",
+    url: "https://github.com/fixture/project/pull/1",
+  };
+  const explicit: PrSummary = { ...stored, explicitlyAttached: true, linkedDirectoryPaths: ["/fixture"] };
+  const unbound = { ...stored, number: 2, url: "https://github.com/fixture/project/pull/2" };
+  const batches = [[explicit], [unbound]];
+  const current = batches.map((rows) => rows.map((pr) => ({ ...pr, state: "passing" as const })));
+  const canonicalize = vi.fn<DesktopBackendRegistry["canonicalizeNavigationPullRequests"]>(
+    async (rows) => rows.map((pr) => ({ ...pr, state: "passing" as const })),
+  );
+  source.registry.canonicalizeNavigationPullRequests = canonicalize;
+  const projection = navigationPullRequestProjection({ kind: "directory", registry: source.registry, backgroundValidation: true });
+  const rendered = await projection.verify(batches);
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  expect(rendered).toEqual(current);
+  expect(canonicalize.mock.calls.map(([, , verify]) => verify)).toEqual([false, false]);
+  expect(publish).not.toHaveBeenCalled();
+});
+
 it.each([8, 16, 32])("reuses checkout verdicts when one PR changes across %i mounted lists", async (count) => {
   const source = createSource();
   const verify = vi.fn<DesktopBackendRegistry["canonicalizeNavigationPullRequests"]>(async (prs) => prs);

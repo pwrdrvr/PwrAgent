@@ -322,6 +322,11 @@ async function readSidebarPullRequests(registry: DesktopBackendRegistry, prs: Pr
   demand: PrMetadataDemand): Promise<PrSummary[]> {
   demand.signal?.throwIfAborted();
   if (!prs.length) return [];
+  // Explicit attachments and rows without checkout paths already have
+  // membership. Apply current status without spending a validation slot.
+  if (prs.every((pr) => pr.explicitlyAttached || !pr.linkedDirectoryPaths?.length)) {
+    return await registry.canonicalizeNavigationPullRequests(prs, demand, false);
+  }
   const cache = sidebarPrCache(registry);
   // A post-turn lookup can rewrite the stored snapshot with fresh status.
   // Reuse checkout verification while the attachment bindings are the same.
