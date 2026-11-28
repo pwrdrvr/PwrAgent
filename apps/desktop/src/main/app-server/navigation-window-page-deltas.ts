@@ -1,15 +1,47 @@
 import { createHash, randomUUID } from "node:crypto";
 import { NAVIGATION_QUERY_MAX_RESULT_BYTES, type NavigationQueryPage } from "@pwragent/shared/contracts/navigation";
+import { NAVIGATION_WINDOW_PROJECT_PROOF_LIMIT, sharedNavigationThreadKeyBytes } from "@pwragent/shared/navigation-metadata-dependencies";
 import { navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
 import { navigationPageFingerprints, navigationPageSlots, type PageFingerprints } from "../navigation-page-slots";
 
 type Baseline = PageFingerprints & { scope: string; token: string };
 
-/** The owner keeps fingerprints only. A missed response, eviction or owner restart sends a fresh page. */
+/** Row baselines retain fingerprints. The bounded proof dictionary can resend a lost definition. */
 export class NavigationWindowPageDeltas {
   private readonly baselines = new Map<string, Baseline>();
+  private readonly projectProofTokens = new WeakMap<readonly string[], string>();
+  private readonly projectProofs = new Map<string, readonly string[]>();
 
-  encode(consumer: string, base: string, page: NavigationQueryPage): NavigationQueryPage {
+  encode(consumer: string, base: string, page: NavigationQueryPage,
+    project?: { sender: number; view: string }): NavigationQueryPage {
+    return this.encodeRows(consumer, base, project ? this.encodeProjectProof(project, page) : page);
+  }
+
+  private encodeProjectProof({ sender, view }: { sender: number; view: string }, page: NavigationQueryPage): NavigationQueryPage {
+    const { metadataDependencies, ...rows } = page;
+    if (!metadataDependencies || page.remoteOwner || page.coverage.state !== "complete") return page;
+    const { threadKeys, ...remainder } = metadataDependencies;
+    if (!threadKeys.length || sharedNavigationThreadKeyBytes(threadKeys) === undefined) return page;
+    let token = this.projectProofTokens.get(threadKeys);
+    if (!token) {
+      token = randomUUID();
+      this.projectProofTokens.set(threadKeys, token);
+    }
+    const key = JSON.stringify([sender, view, token]);
+    const known = this.projectProofs.delete(key);
+    const result = known ? { ...rows, windowProjectProof: { token, remainder } }
+      : { ...page, windowProjectProof: { token } };
+    if (navigationQueryPageBudgetBytes(result) > NAVIGATION_QUERY_MAX_RESULT_BYTES) return page;
+    this.projectProofs.set(key, threadKeys);
+    if (this.projectProofs.size > NAVIGATION_WINDOW_PROJECT_PROOF_LIMIT) this.projectProofs.delete(this.projectProofs.keys().next().value!);
+    return result;
+  }
+
+  readProjectProof(sender: number, view: string, token: string): readonly string[] | undefined {
+    return this.projectProofs.get(JSON.stringify([sender, view, token]));
+  }
+
+  private encodeRows(consumer: string, base: string, page: NavigationQueryPage): NavigationQueryPage {
     if (page.unchanged || page.rangeUnchanged) return page;
     const directories = Boolean(page.directories?.length && !page.entries.length);
     const collection = directories ? page.directories! : page.entries;
@@ -31,7 +63,8 @@ export class NavigationWindowPageDeltas {
       }
     }
     if (page.remoteOwner) result.windowPagePatch!.ownerContentBytes = navigationQueryPageBudgetBytes(page);
-    if (Buffer.byteLength(JSON.stringify(result)) > NAVIGATION_QUERY_MAX_RESULT_BYTES) return page;
+    if ((result.remoteOwner ? Buffer.byteLength(JSON.stringify(result)) : navigationQueryPageBudgetBytes(result))
+      > NAVIGATION_QUERY_MAX_RESULT_BYTES) return page;
     this.baselines.delete(consumer);
     if (this.baselines.size >= 128) this.baselines.delete(this.baselines.keys().next().value!);
     this.baselines.set(consumer, { token, scope, ...fingerprints });

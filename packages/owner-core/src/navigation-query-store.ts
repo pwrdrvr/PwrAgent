@@ -7,6 +7,8 @@ import {
   NAVIGATION_QUERY_MAX_RESULT_BYTES,
   NAVIGATION_QUERY_PROTOCOL_VERSION,
 } from "@pwragent/shared/contracts/navigation";
+import { sharedNavigationThreadKeyBytes } from "@pwragent/shared/navigation-metadata-dependencies";
+import { navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
 import {
   explainMissingNavigationAnchor,
   navigationQueryKey,
@@ -390,8 +392,10 @@ function fingerprintEntries(entries: NavigationQueryMaterialization["entries"], 
   return { tree, bytes, hash: level[0]?.hash ?? "" };
 }
 
-/** Stream canonical fields, substituting the ordered entry digest on live sidebar reads.
- * Admission always counts the full serialized payload, including those entries. */
+const projectThreadKeyDigests = new WeakMap<readonly string[], string>();
+
+/** Stream canonical fields, substituting digests for ordered rows and a shared project basis.
+ * Admission always counts the full serialized payload. */
 export function fingerprintNavigationMaterialization(materialization: NavigationQueryMaterialization, viewerRowOwners?: readonly string[],
   directoryGitProof?: NavigationQueryPage["directoryGitProof"], entryDigest?: { hash: string; bytes: number; length?: number }): {
   revision: string; retainedBytes: number; viewerRowOwners?: readonly string[]; directoryGitProof?: NavigationQueryPage["directoryGitProof"];
@@ -416,6 +420,20 @@ export function fingerprintNavigationMaterialization(materialization: Navigation
     append(":");
     if (key === "entries" && entryDigest) {
       append(JSON.stringify([entryDigest.length ?? materialization.entries.length, entryDigest.hash]), entryDigest.bytes);
+    } else if (key === "metadataDependencies" && materialization.metadataDependencies) {
+      const proof = materialization.metadataDependencies;
+      const keyBytes = sharedNavigationThreadKeyBytes(proof.threadKeys);
+      if (keyBytes === undefined) {
+        append(JSON.stringify(proof));
+      } else {
+        let digest = projectThreadKeyDigests.get(proof.threadKeys);
+        if (!digest) {
+          digest = createHash("sha256").update(JSON.stringify(proof.threadKeys)).digest("base64url");
+          projectThreadKeyDigests.set(proof.threadKeys, digest);
+        }
+        const remainder = JSON.stringify({ ...proof, threadKeys: [] });
+        append(`project-thread-keys-v1\0${digest}\0${remainder}`, keyBytes - 2 + Buffer.byteLength(remainder));
+      }
     } else if (Array.isArray(value)) {
       append("[");
       for (let index = 0; index < value.length; index += 1) {
@@ -445,7 +463,12 @@ export function fingerprintNavigationMaterialization(materialization: Navigation
 function pageForReader(page: NavigationQueryPage, generation: NavigationQueryGeneration): NavigationQueryPage {
   if (!generation.incremental) return page;
   const { directoryGitProof, ...mutable } = page;
+  const proof = mutable.metadataDependencies;
+  const keys = proof?.threadKeys;
+  const share = keys && sharedNavigationThreadKeyBytes(keys) !== undefined;
+  if (share && proof) mutable.metadataDependencies = { ...proof, threadKeys: [] };
   const detached = structuredClone(mutable);
+  if (share && detached.metadataDependencies) detached.metadataDependencies.threadKeys = keys;
   return directoryGitProof ? { ...detached, directoryGitProof } : detached;
 }
 
@@ -1009,7 +1032,7 @@ export class NavigationQueryStore {
       ...(collectionKind === "models" ? { modelGroups: [] } : collectionKind === "directories" ? { directories: [] } : {}),
       complete: false,
     };
-    let bytes = serializedBytes(page);
+    let bytes = navigationQueryPageBudgetBytes(page);
     let nextOffset = params.offset;
     for (
       ; nextOffset < length
@@ -1069,22 +1092,26 @@ export class NavigationQueryStore {
     delete page.directoryGitProof;
     const metadata = generation.materialization.metadataDependencies;
     if (metadata?.workingStatePaths) delete page.metadataDependencies;
-    let bytes = serializedBytes(page);
+    let bytes = navigationQueryPageBudgetBytes(page);
     if (bytes > NAVIGATION_QUERY_MAX_RESULT_BYTES) {
       throw new NavigationQueryError("navigation_item_too_large", "Navigation response exceeds the result budget.");
     }
-    const fits = (field: object) => {
-      const size = serializedBytes(field) - 1;
+    const fits = (size: number) => {
       if (bytes + size > NAVIGATION_QUERY_MAX_RESULT_BYTES) return false;
       bytes += size;
       return true;
     };
     const { viewerRowOwners, directoryGitProof } = generation;
-    if (viewerRowOwners && fits({ viewerRowOwners })) page.viewerRowOwners = viewerRowOwners;
-    if (metadata?.workingStatePaths && fits({ metadataDependencies: metadata })) page.metadataDependencies = metadata;
+    if (viewerRowOwners && fits(serializedBytes({ viewerRowOwners }) - 1)) page.viewerRowOwners = viewerRowOwners;
+    if (metadata?.workingStatePaths) {
+      const keyBytes = sharedNavigationThreadKeyBytes(metadata.threadKeys);
+      const metadataBytes = keyBytes === undefined ? serializedBytes({ metadataDependencies: metadata }) - 1
+        : serializedBytes({ metadataDependencies: { ...metadata, threadKeys: [] } }) + keyBytes - 3;
+      if (fits(metadataBytes)) page.metadataDependencies = metadata;
+    }
     // An acknowledgment already names the exact revision of the prior rows
     // and proofs. Keep potentially multi-directory metadata off idle replies.
-    if (!page.unchanged && !page.rangeUnchanged && directoryGitProof && fits({ directoryGitProof })) {
+    if (!page.unchanged && !page.rangeUnchanged && directoryGitProof && fits(serializedBytes({ directoryGitProof }) - 1)) {
       page.directoryGitProof = directoryGitProof;
     }
   }

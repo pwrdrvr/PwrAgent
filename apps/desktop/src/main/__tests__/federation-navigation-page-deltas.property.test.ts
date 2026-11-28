@@ -158,6 +158,25 @@ it("scopes tokens to the authenticated requester, page size, view and anchor and
   expect((await viewer.raw({ ...query, ownerPageBase: base })).entries).toHaveLength(8);
 });
 
+it("keeps project dependency proofs inline across older and delta-capable peer connections", async () => {
+  const f = fixture(8);
+  const directoryKey = "directory:/project";
+  f.threads[1] = { ...f.threads[1]!, parentThreadId: "0", parentThreadBackend: "codex" };
+  f.directories.push({ key: directoryKey, path: "/project", label: "Project", kind: "directory",
+    needsAttentionCount: 0, threadKeys: f.threads.map((thread) => `codex:${thread.id}`) });
+  f.publish();
+  const query: FederationNavigationPageRequest = { ...request(8), windowProjectProofView: "local-window",
+    query: { kind: "children", directoryKey, parent: { backend: "codex", threadId: "0" } } };
+  expect(navigationRequestForOwner(query, target).windowProjectProofView).toBeUndefined();
+  for (const negotiated of [false, true]) {
+    const peer = f.connect(String(negotiated), negotiated);
+    const wire = await peer.raw({ ...query, ownerPageBase: "" });
+    expect(wire.entries.map(({ row }) => row.id)).toEqual(["1"]);
+    expect(wire.metadataDependencies?.threadKeys).toHaveLength(8);
+    expect(wire.windowProjectProof).toBeUndefined();
+  }
+});
+
 it("reconstructs fresh owner projections through generated membership, order, metadata and connection changes", async () => {
   await fc.assert(fc.asyncProperty(fc.array(fc.tuple(fc.nat(31),
     fc.constantFrom("unread", "insert", "promote", "remove", "rename", "coverage", "restart", "reconnect")),

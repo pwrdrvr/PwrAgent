@@ -5,7 +5,7 @@ type Baseline = { page: NavigationQueryPage; token?: string };
 type Load = (request: FederationNavigationPageRequest) => Promise<FederationNavigationPageResult>;
 
 function acknowledgesCompletePage(wire: FederationNavigationPageResult, previous: NavigationQueryPage): boolean {
-  return wire.unchanged === true && !wire.ownerPagePatch && !wire.remoteOwner && !wire.windowPagePatch
+  return wire.unchanged === true && !wire.ownerPagePatch && !wire.remoteOwner && !wire.windowPagePatch && !wire.windowProjectProof
     && !wire.rangeUnchanged && wire.complete && !wire.nextCursor
     && hasNavigationPageRows(wire) && !wire.entries.length && !wire.directories?.length && !wire.modelGroups?.length
     && wire.protocol === 2 && wire.queryKey === previous.queryKey && wire.countsRevision === previous.countsRevision
@@ -25,7 +25,7 @@ export class RemoteNavigationPageBaselines {
   }
 
   async read(request: NavigationQueryRequest, load: Load, negotiated = false): Promise<NavigationQueryPage> {
-    const { ownerPageBase: _peer, windowPageBase: _window, retainedRange, completeBaselineRevision: _revision,
+    const { ownerPageBase: _peer, windowPageBase: _window, windowProjectProofView: _projectProof, retainedRange, completeBaselineRevision: _revision,
       ...ownerRequest } = request as FederationNavigationPageRequest;
     const target = request.federationTarget;
     const key = ownerPageKey(target?.scope === "remote" ? target.instanceId : "", ownerRequest);
