@@ -171,6 +171,31 @@ describe("AppNoticeToast", () => {
     expect(container.querySelectorAll(".status-dot")).toHaveLength(1);
   });
 
+  it("folds a minimizable notice to its title row and body", () => {
+    const onToggle = vi.fn();
+    const minimizable = {
+      ...notice,
+      status: { label: "3 of 16 done", state: "progress" as const },
+      body: <span data-testid="notice-body">track</span>,
+      minimize: { minimized: false, onToggle, title: "Cleaning up worktrees · 3 of 16" },
+    };
+    const { rerender } = render(<AppNoticeToast notice={minimizable} onDismiss={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "Minimize notice" }));
+    expect(onToggle).toHaveBeenCalledTimes(1);
+    expect(screen.getByText("3 of 16 done")).toBeInTheDocument();
+
+    rerender(
+      <AppNoticeToast
+        notice={{ ...minimizable, minimize: { ...minimizable.minimize, minimized: true } }}
+        onDismiss={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Expand notice" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByText("Cleaning up worktrees · 3 of 16")).toBeInTheDocument();
+    expect(screen.queryByText("3 of 16 done")).not.toBeInTheDocument();
+    expect(screen.getByTestId("notice-body")).toBeInTheDocument();
+  });
+
   it("renders an originating thread as an actionable thread chip", () => {
     const onOpenThread = vi.fn();
     const threadLink = {

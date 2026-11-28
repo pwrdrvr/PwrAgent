@@ -4,7 +4,14 @@ import {
   type SettleDirectoryUnpinnedCandidate,
   type SettleDirectoryUnpinnedResponse,
 } from "@pwragent/shared/contracts/thread-settle";
-import { formatArchiveCleanupNotice, formatArchiveCleanupProgress, type ArchiveThreadNotice } from "./archive-cleanup-notice";
+import {
+  archiveCleanupJobKey,
+  assignArchiveCleanupSlots,
+  formatArchiveCleanupNotice,
+  formatArchiveCleanupProgress,
+  type ArchiveCleanupSlots,
+  type ArchiveThreadNotice,
+} from "./archive-cleanup-notice";
 import { newThreadModelSettingsRecent } from "./model-settings-recents";
 import { useLockedArchiveWorktreeNotice } from "./useLockedArchiveWorktreeNotice";
 import { lockChangedBeforeHandoffNotice } from "./locked-worktree-notice";
@@ -3837,7 +3844,23 @@ export function useThreadNavigation(
     reset: resetLockedArchiveWorktrees,
   } = useLockedArchiveWorktreeNotice({ desktopApi, setNotice: setArchiveThreadNotice });
   const archiveCleanupContexts = useRef(new Map<string, ThreadActionErrorContext>());
-  const [archiveCleanupProgressNotice, setArchiveCleanupProgressNotice] = useState<AppNoticeToastNotice>();
+  // Progress keeps its rows across updates: a job stays in its slot until it
+  // ends, so a card that runs for minutes never reshuffles or resizes.
+  const [archiveCleanupProgress, setArchiveCleanupProgress] = useState<{
+    progress: ArchiveCleanupProgress;
+    slots: ArchiveCleanupSlots;
+  }>();
+  // One choice for the session: a later batch opens the way the last was left.
+  const [archiveCleanupProgressMinimized, setArchiveCleanupProgressMinimized] = useState(false);
+  const toggleArchiveCleanupProgressMinimized = useCallback(() => {
+    setArchiveCleanupProgressMinimized((minimized) => !minimized);
+  }, []);
+  const archiveCleanupProgressNotice = useMemo(() => archiveCleanupProgress
+    && formatArchiveCleanupProgress(archiveCleanupProgress.progress, {
+      slots: archiveCleanupProgress.slots,
+      minimized: archiveCleanupProgressMinimized,
+      onToggleMinimized: toggleArchiveCleanupProgressMinimized,
+    }), [archiveCleanupProgress, archiveCleanupProgressMinimized, toggleArchiveCleanupProgressMinimized]);
   const [archiveCleanupSummaryNotice, setArchiveCleanupSummaryNotice] = useState<AppNoticeToastNotice>();
   const [backgroundCleanupReport] = useState(() => new BackgroundArchiveCleanupReport());
   const backgroundCleanupReportTimer = useRef<number | undefined>(undefined);
@@ -5236,7 +5259,28 @@ export function useThreadNavigation(
 
       if (method === "archiveCleanup/progress") {
         const progress = event.notification.params as ArchiveCleanupProgress;
-        if (dismissedArchiveCleanupBatch.current !== progress.batchId) setArchiveCleanupProgressNotice(formatArchiveCleanupProgress(progress));
+        if (dismissedArchiveCleanupBatch.current === progress.batchId) return;
+        if (progress.active.length === 0 && progress.queued === 0) {
+          setArchiveCleanupProgress(undefined);
+          return;
+        }
+        // The owner names each thread from its cache; this window's archive
+        // context and loaded rows cover a thread the owner had not cached.
+        const active = progress.active.map((job) => {
+          if (job.threadTitle) return job;
+          // The owner publishes progress as "codex" for every backend; the
+          // job carries the archived thread's own.
+          const key = agentEventThreadIdentityKey({ ...event, backend: job.backend }, job.threadId);
+          const threadTitle = archiveCleanupContexts.current.get(key)?.threadLink?.title
+            ?? stateRef.current.rows?.threadRows.get(key)?.title;
+          // An error context titles an untitled thread with its id.
+          return threadTitle && threadTitle !== job.threadId ? { ...job, threadTitle } : job;
+        });
+        setArchiveCleanupProgress((current) => ({
+          progress: { ...progress, active },
+          slots: assignArchiveCleanupSlots(current?.progress.batchId === progress.batchId ? current.slots : [],
+            active.map(archiveCleanupJobKey)),
+        }));
         return;
       }
 
@@ -11039,9 +11083,9 @@ export function useThreadNavigation(
   }, [resetLockedArchiveWorktrees]);
 
   const dismissArchiveCleanupProgressNotice = useCallback((): void => {
-    if (archiveCleanupProgressNotice) dismissedArchiveCleanupBatch.current = archiveCleanupProgressNotice.id.slice("archive-cleanup:".length);
-    setArchiveCleanupProgressNotice(undefined);
-  }, [archiveCleanupProgressNotice]);
+    if (archiveCleanupProgress) dismissedArchiveCleanupBatch.current = archiveCleanupProgress.progress.batchId;
+    setArchiveCleanupProgress(undefined);
+  }, [archiveCleanupProgress]);
 
   const dismissArchiveCleanupSummaryNotice = useCallback((): void => {
     backgroundCleanupReport.dismiss();
