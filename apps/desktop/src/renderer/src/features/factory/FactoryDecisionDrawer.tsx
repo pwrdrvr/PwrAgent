@@ -16,7 +16,7 @@ export function FactoryDecisionDrawer(props: {
   change?: FactoryChangeSummary;
   expected?: FactoryRevision;
   checks?: string[];
-  unavailable?: "missing" | "mismatch";
+  unavailable?: "missing" | "mismatch" | "revision_changed";
   observedAt?: number;
   trackedNumber?: number;
   busy: boolean;
@@ -51,7 +51,8 @@ export function FactoryDecisionDrawer(props: {
       {props.unavailable ? (
         <p className="factory-warning">{props.unavailable === "mismatch"
           ? "The selected PR does not match the local branch and target."
-          : "GitHub did not confirm this selection."}</p>
+          : props.unavailable === "revision_changed" ? "Evidence for the current revision is unavailable."
+            : "GitHub did not confirm this selection."}</p>
       ) : null}
       {revision || row.compared || evidence?.mergeCommitOid ? (
         // Open when a revision moved: then the object IDs are the story.

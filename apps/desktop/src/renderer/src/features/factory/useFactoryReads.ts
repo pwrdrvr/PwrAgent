@@ -16,7 +16,7 @@ type PrRead = Pick<PrInputs, "expected" | "checks"> & {
   /** The selected PR's changed files and visual proof, the inputs to its landing risk. */
   change?: FactoryChangeSummary;
   observedAt?: number;
-  unavailable?: "missing" | "mismatch";
+  unavailable?: "missing" | "mismatch" | "revision_changed";
 };
 type Repository = FactoryProjectProjection["repository"];
 type BoardRead = {
@@ -155,8 +155,8 @@ export function useFactoryReads(read: ReadProject) {
     }
   }
 
-  function readScope(scope: FactoryScope, candidate?: FactoryBranchSelection) {
-    return request({ ...scope, candidate }, (before, result) => {
+  function readScope(scope: FactoryScope, candidate?: FactoryBranchSelection, refresh = false) {
+    return request({ ...scope, candidate, ...(refresh ? { refresh } : {}) }, (before, result) => {
       const branch = result.candidate;
       const previous = before.branch;
       if (candidate && branch) {
@@ -172,7 +172,9 @@ export function useFactoryReads(read: ReadProject) {
     });
   }
 
-  function readPr(number: number, compare: boolean, checks?: string[], repositoryId = board?.inventory?.repository.id) {
+  function readPr(number: number, compare: boolean, {
+    checks, repositoryId = board?.inventory?.repository.id, refresh,
+  }: { checks?: string[]; repositoryId?: string; refresh?: boolean } = {}) {
     if (busy.current || !board || !repositoryId) return;
     const verified = verifiedInputs.current;
     const inputs = board.inventory?.repository.id === repositoryId && verified?.repositoryId === repositoryId
@@ -188,17 +190,20 @@ export function useFactoryReads(read: ReadProject) {
     return request({
       ...board.scope,
       candidate: bound?.request,
+      ...(refresh ? { refresh } : {}),
       selection: { repositoryId, number, expected, requiredChecks },
     }, (current, result) => {
       const observed = result.selected?.kind === "observed" ? result.selected.evidence : undefined;
       const next = withInventory(current, result);
       const baseline = expected ?? observed?.revision;
       verifiedInputs.current?.prs.set(number, { expected: baseline, checks: requiredChecks });
+      const detail = result.selected?.kind === "observed" ? result.selected : undefined;
       next.details.set(number, {
-        evidence: observed, observedAt: observed ? result.authority.observedAt : undefined,
-        change: result.selected?.kind === "observed" ? result.selected.change : undefined,
+        evidence: observed, observedAt: detail && (detail.observedAt ?? result.authority.observedAt),
+        change: detail?.change,
         expected: baseline, checks: requiredChecks,
-        unavailable: observed ? undefined : result.candidate?.publication === "mismatch" ? "mismatch" : "missing",
+        unavailable: observed ? undefined : result.selected?.kind === "revision_changed" ? "revision_changed"
+          : result.candidate?.publication === "mismatch" ? "mismatch" : "missing",
       });
       if (bound && result.candidate) {
         const candidate = result.candidate;

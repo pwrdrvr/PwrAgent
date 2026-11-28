@@ -454,6 +454,7 @@ it.each([
 });
 
 it("displays inventory, PR evidence and local branch times from their own observations", async () => {
+  vi.spyOn(Date, "now").mockReturnValue(observedAt + 6 * 60_000);
   const { read } = depot(2);
   await load();
   await confirmPublication(read);
@@ -466,12 +467,38 @@ it("displays inventory, PR evidence and local branch times from their own observ
   });
   await click(prRow(2));
   await click(prRow(1));
-  expect(screen.getByText(/Pull request inventory observed/).querySelector("time"))
-    .toHaveAttribute("datetime", new Date(observedAt + 120_000).toISOString());
+  for (const [label, offset] of [
+    [/Pull request inventory observed/, 2], [/GitHub evidence observed/, 0], [/Local branch observed/, 1],
+  ] as const) {
+    const time = screen.getByText(label).querySelector("time");
+    expect(time).toHaveAttribute("datetime", new Date(observedAt + offset * 60_000).toISOString());
+    expect(time).toHaveTextContent(new Intl.RelativeTimeFormat(undefined, { style: "short" }).format(offset - 6, "minute"));
+  }
+});
+
+it("passes refresh only from refresh controls and shows the selected observation age", async () => {
+  vi.spyOn(Date, "now").mockReturnValue(observedAt + 6 * 60_000);
+  const { read } = depot(2);
+  await load();
+  expect(read.mock.lastCall?.[0].refresh).toBeUndefined();
+  const result = selectionResponse(1);
+  if (result.selected?.kind !== "observed") throw new Error("Expected selection fixture");
+  read.mockResolvedValueOnce({
+    ...result,
+    authority: { source: "local_owner_github", observedAt: observedAt + 2 * 60_000 },
+    selected: { ...result.selected, observedAt },
+  });
+  await click(prRow(1));
+  expect(read.mock.lastCall?.[0].refresh).toBeUndefined();
   expect(screen.getByText(/GitHub evidence observed/).querySelector("time"))
     .toHaveAttribute("datetime", new Date(observedAt).toISOString());
-  expect(screen.getByText(/Local branch observed/).querySelector("time"))
-    .toHaveAttribute("datetime", new Date(observedAt + 60_000).toISOString());
+  await act(async () => { fireEvent.focus(window); });
+  expect(read.mock.lastCall?.[0]).toMatchObject({ projectKey, repository: repo.name });
+  expect(read.mock.lastCall?.[0].refresh).toBeUndefined();
+  await click(screen.getByRole("button", { name: "Refresh evidence" }));
+  expect(read.mock.lastCall?.[0]).toMatchObject({ refresh: true, selection: { number: 1 } });
+  await load();
+  expect(read.mock.lastCall?.[0].refresh).toBe(true);
 });
 
 it("compares an explicitly tracked off-page PR in one selected read through the local row", async () => {
