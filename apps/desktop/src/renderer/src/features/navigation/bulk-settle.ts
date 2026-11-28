@@ -10,6 +10,12 @@ export type BulkSettleTargets = {
   unsettle: NavigationThreadSummary[];
   /** Selected threads left alone because they or their loaded tray work. */
   working: number;
+  /**
+   * Selected threads held back for the nearest settled ancestor's tray, by
+   * that ancestor's key. The owner checks the whole tray, loaded or not, so
+   * when it refuses the ancestor these are settled on their own.
+   */
+  held: Map<string, NavigationThreadSummary[]>;
 };
 
 const MAX_DEPTH = 32;
@@ -69,7 +75,7 @@ export function bulkSettleTargets(
     })) continue;
     candidates.push([key, thread, chain]);
   }
-  if (candidates.length === 0) return { settle: [], unsettle, working: 0 };
+  if (candidates.length === 0) return { settle: [], unsettle, working: 0, held: new Map() };
 
   const children = new Map<string, NavigationThreadSummary[]>();
   for (const [key, thread] of threadsByKey) {
@@ -105,9 +111,13 @@ export function bulkSettleTargets(
     idle.add(key);
     settleable.push([thread, chain]);
   }
-  return {
-    settle: settleable.flatMap(([thread, chain]) => chain.some((ancestor) => idle.has(ancestor)) ? [] : [thread]),
-    unsettle,
-    working,
-  };
+  const settle: NavigationThreadSummary[] = [];
+  const held = new Map<string, NavigationThreadSummary[]>();
+  for (const [thread, chain] of settleable) {
+    // The chain runs from the parent up, so the first idle one is nearest.
+    const holder = chain.find((ancestor) => idle.has(ancestor));
+    if (holder === undefined) settle.push(thread);
+    else held.set(holder, [...held.get(holder) ?? [], thread]);
+  }
+  return { settle, unsettle, working, held };
 }

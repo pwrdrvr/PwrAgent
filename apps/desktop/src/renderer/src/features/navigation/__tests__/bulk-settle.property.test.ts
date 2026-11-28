@@ -80,6 +80,18 @@ function check(input: Scenario) {
     .toEqual({ label, unsettle: [...Array(COUNT).keys()].filter((i) => input.selected[i] && input.offered[i] && settledNow(i)) });
   expect({ label, working: result.working })
     .toEqual({ label, working: [...Array(COUNT).keys()].filter((i) => eligible(i) && works(i)).length });
+
+  // When the owner refuses every tray (it checks sub-threads this window has
+  // not loaded), the threads each refusal releases are tried on their own:
+  // every eligible idle thread is still tried, once.
+  const tried: number[] = [];
+  const refuseAll = (thread: NavigationThreadSummary): void => {
+    tried.push(index(thread));
+    for (const held of result.held.get(threadSummaryIdentityKey(thread)) ?? []) refuseAll(held);
+  };
+  result.settle.forEach(refuseAll);
+  expect({ label, tried: [...tried].sort() })
+    .toEqual({ label, tried: [...Array(COUNT).keys()].filter((i) => eligible(i) && !works(i)) });
 }
 
 it("settles a parent and its selected sub-thread as one tray", () => {
@@ -87,6 +99,11 @@ it("settles a parent and its selected sub-thread as one tray", () => {
   // parent's Unsettle.
   check({ parents: [-1, 0, -1, -1, -1, -1, -1], settled: Array(COUNT).fill(false), pinned: Array(COUNT).fill(false),
     working: Array(COUNT).fill(false), offered: Array(COUNT).fill(true), selected: [true, true, false, false, false, false, false] });
+});
+
+it("tries a held grandchild once when its parent and grandparent are refused", () => {
+  check({ parents: [-1, 0, 1, -1, -1, -1, -1], settled: Array(COUNT).fill(false), pinned: Array(COUNT).fill(false),
+    working: Array(COUNT).fill(false), offered: Array(COUNT).fill(true), selected: [true, true, true, false, false, false, false] });
 });
 
 it("settles an idle sub-thread whose parent works, and leaves the parent", () => {

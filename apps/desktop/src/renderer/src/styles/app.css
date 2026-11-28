@@ -11788,8 +11788,13 @@ button.stack-display__thread,
   transition: opacity 120ms ease;
 }
 
+/* A machine menu that is open keeps its button shown, as a row's kebab
+   stays while its menu is open: focus is in the menu and the pointer may
+   have left the header, so the menu would otherwise hang under nothing.
+   This state also joins the count block's fade below. */
 .directory-row__header:hover .directory-row__launchpad-cluster,
 .directory-row__launchpad-cluster:has(:focus-visible),
+.directory-row__launchpad-cluster:has([aria-expanded="true"]),
 .directory-row__header--has-draft .directory-row__launchpad-cluster {
   opacity: 1;
 }
@@ -11889,7 +11894,8 @@ button.stack-display__thread,
    `--has-draft`) replace per-hover :has() subtree scans with plain
    class matches — DirectoriesList already knows all three booleans. */
 .directory-row__header--with-launchpad:hover .directory-row__summary-meta,
-.directory-row__header--with-launchpad:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta {
+.directory-row__header--with-launchpad:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta,
+.directory-row__header--with-launchpad:has(.directory-row__launchpad-cluster [aria-expanded="true"]) .directory-row__summary-meta {
   opacity: 0;
   /* The faded block keeps at least the cluster's width, so a long name
      ellipsizes beside the "+" instead of running under it. Without this
@@ -11900,7 +11906,8 @@ button.stack-display__thread,
 }
 
 .directory-row__header--with-launchpad.directory-row__header--split:hover .directory-row__summary-meta,
-.directory-row__header--with-launchpad.directory-row__header--split:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta {
+.directory-row__header--with-launchpad.directory-row__header--split:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta,
+.directory-row__header--with-launchpad.directory-row__header--split:has(.directory-row__launchpad-cluster [aria-expanded="true"]) .directory-row__summary-meta {
   min-width: 40px;
 }
 

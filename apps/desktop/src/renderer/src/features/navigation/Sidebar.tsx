@@ -702,6 +702,7 @@ type SidebarProps = {
   onSetThreadSettled?: (
     thread: NavigationThreadSummary,
     settled: boolean,
+    options?: { keepError?: boolean },
   ) => Promise<SetThreadSettledResponse | undefined>;
   /** Settle Unpinned… on a project's owner: candidates, then the confirmed list. */
   onSettleDirectoryUnpinned?: (
@@ -2661,12 +2662,17 @@ function SidebarContent(props: SidebarProps) {
     anchor: HTMLElement,
   ): void => {
     // The card closes as the menu opens, so the menu hangs from the header's
-    // own machine button, which shows it as open. A header scrolled away
-    // leaves the card's button, read before the card goes.
+    // own machine button, which shows it as open. A header scrolled out of
+    // the lane is still laid out, so it counts only inside the scroll
+    // region; otherwise the card's button, read before the card goes.
     const header = [...sidebarRef.current?.querySelectorAll<HTMLElement>("section.directory-row") ?? []]
       .find((section) => section.dataset.directoryKey === directory.key);
     const machines = header?.querySelector<HTMLElement>(".directory-row__launchpad-cluster [aria-haspopup='menu']");
-    const rect = (machines?.getClientRects().length ? machines : anchor).getBoundingClientRect();
+    const region = scrollRegionRef.current?.getBoundingClientRect();
+    const machinesRect = machines?.getClientRects().length ? machines.getBoundingClientRect() : undefined;
+    const rect = machinesRect && (!region || (machinesRect.top >= region.top && machinesRect.bottom <= region.bottom))
+      ? machinesRect
+      : anchor.getBoundingClientRect();
     openDirectoryTargetMenu(directory, {
       x: rect.right,
       y: rect.bottom + 4,
@@ -4631,8 +4637,19 @@ function SidebarContent(props: SidebarProps) {
             : undefined;
           const settleThreads = (threads: NavigationThreadSummary[], settled: boolean): void => {
             setContextMenu(undefined);
+            // Only the first request clears the last settle notice, so an
+            // earlier thread's refusal stays shown while the rest settle.
+            let sent = 0;
+            const settleOne = async (thread: NavigationThreadSummary): Promise<void> => {
+              const response = await props.onSetThreadSettled?.(thread, settled, sent++ ? { keepError: true } : undefined);
+              // Refused, the tray stays out, so the selected threads it held
+              // back settle on their own.
+              if (settled && (!response || response.refusal)) {
+                for (const held of bulkSettle?.held.get(threadSummaryIdentityKey(thread)) ?? []) await settleOne(held);
+              }
+            };
             void revealHoverStableSnapshot(async () => {
-              for (const thread of threads) await props.onSetThreadSettled?.(thread, settled);
+              for (const thread of threads) await settleOne(thread);
             });
           };
           return (

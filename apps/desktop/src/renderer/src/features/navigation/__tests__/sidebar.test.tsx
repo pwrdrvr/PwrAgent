@@ -5921,7 +5921,11 @@ describe("Sidebar", () => {
       inbox: { inInbox: false },
     })) as [NavigationThreadSummary, NavigationThreadSummary, NavigationThreadSummary, NavigationThreadSummary];
     const threads = [parent, { ...child, parentThreadId: parent.id }, root, { ...busy, threadStatus: "active" as const }];
-    const onSetThreadSettled = vi.fn(async (_thread: NavigationThreadSummary, _settled: boolean) => undefined);
+    const refused = new Set<string>();
+    const onSetThreadSettled = vi.fn(async (
+      thread: NavigationThreadSummary, _settled: boolean, _options?: { keepError?: boolean },
+    ) => ({ backend: thread.source, threadId: thread.id,
+      ...(refused.has(thread.id) ? { refusal: "subthread-working" as const } : { settledAt: 5 }) }));
     render(<Sidebar backends={backends} browseMode="recents" directories={directories}
       inboxThreads={threads} threads={threads} loading={false}
       onArchiveThread={async () => undefined} onSetThreadSettled={onSetThreadSettled}
@@ -5940,8 +5944,18 @@ describe("Sidebar", () => {
     expect(shape.filter((part) => part === "|")).toHaveLength(shape.length >> 1);
     expect(within(menu).getByRole("menuitem", { name: "Settle 2 Threads. Skips 1 thread working" })).toBeInTheDocument();
     await act(async () => { fireEvent.click(within(menu).getByRole("menuitem", { name: /^Settle 2 Threads/ })); });
-    expect(onSetThreadSettled.mock.calls.map(([thread, settled]) => [thread.id, settled]))
-      .toEqual([[parent.id, true], [root.id, true]]);
+    // Only the first request clears the last settle notice, so a refusal of
+    // the parent stays shown while the rest settle.
+    expect(onSetThreadSettled.mock.calls.map(([thread, settled, options]) => [thread.id, settled, options]))
+      .toEqual([[parent.id, true, undefined], [root.id, true, { keepError: true }]]);
+
+    // The owner checks sub-threads this window has not loaded. Refused, the
+    // parent's tray stays out, so the child it held back settles on its own.
+    onSetThreadSettled.mockClear();
+    refused.add(parent.id);
+    fireEvent.contextMenu(row("Root"));
+    await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: /^Settle 2 Threads/ })); });
+    expect(onSetThreadSettled.mock.calls.map(([thread]) => thread.id)).toEqual([parent.id, child.id, root.id]);
   });
 
   it("limits each batch action to its compatible thread subset", async () => {
@@ -11005,9 +11019,10 @@ describe("Sidebar directory pinning", () => {
       })).toBeInTheDocument();
     });
 
-    it("opens Other machines… under the header's own machine button, not where the card was", async () => {
-      // The card closes as the menu opens. Anchored to the card's row, the
-      // menu floated where the card had been, under nothing.
+    // The card closes as the menu opens. Anchored to the card's row, the
+    // menu floated where the card had been, under nothing; anchored to a
+    // header scrolled out of the lane, it was clamped to the window's edge.
+    const openOtherMachinesAt = async (machinesTop: number): Promise<{ left: string; top: string }> => {
       renderSidebar([projectADirectory], {
         newThreadFederationTargets: peers,
         onCreateThreadOnFederationTarget: async () => undefined,
@@ -11017,22 +11032,34 @@ describe("Sidebar directory pinning", () => {
       const more = within(card).getByText("Other machines…");
       const machines = ".directory-row__launchpad-cluster [aria-haspopup='menu']";
       vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
-        if (this.matches(machines)) return new DOMRect(300, 40, 24, 24);
+        if (this.matches(machines)) return new DOMRect(300, machinesTop, 24, 24);
         if (this.matches(".project-card__target--more")) return new DOMRect(700, 500, 200, 28);
+        if (this.matches(".sidebar__scroll-region")) return new DOMRect(0, 0, 320, 700);
         return new DOMRect(0, 0, 0, 0);
       });
       vi.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(function (this: HTMLElement) {
-        return (this.matches(machines) ? [new DOMRect(300, 40, 24, 24)] : []) as unknown as DOMRectList;
+        return (this.matches(machines) ? [new DOMRect(300, machinesTop, 24, 24)] : []) as unknown as DOMRectList;
       });
       try {
         fireEvent.click(more);
         const menu = await screen.findByRole("menu", { name: "Start a new thread in ProjectA on another machine" });
         await waitFor(() => expect(menu.style.visibility).not.toBe("hidden"));
-        expect({ left: menu.style.left, top: menu.style.top }).toEqual({ left: "324px", top: "68px" });
         expect(document.querySelector(machines)).toHaveAttribute("aria-expanded", "true");
+        return { left: menu.style.left, top: menu.style.top };
       } finally {
         vi.restoreAllMocks();
       }
+    };
+
+    it("opens Other machines… under the header's own machine button, not where the card was", async () => {
+      expect(await openOtherMachinesAt(40)).toEqual({ left: "324px", top: "68px" });
+    });
+
+    it("opens Other machines… under the card when its header is scrolled out of the lane", async () => {
+      // A header scrolled away is still laid out, so it has client rects.
+      // The card's button (right edge 900) is clamped inside the window.
+      expect(await openOtherMachinesAt(-200))
+        .toEqual({ left: `${Math.min(900, window.innerWidth - 168 - 8)}px`, top: "532px" });
     });
 
     it("does not open on a brief pass over the header", () => {
