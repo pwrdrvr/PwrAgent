@@ -428,6 +428,12 @@ import {
 } from "@pwragent/shared/contracts/federation-short-names";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { markLocalThreadSeen } from "../app-server/mark-local-thread-seen";
+import { SETTLE_DIRECTORY_UNPINNED_MAX_THREADS } from "@pwragent/shared/contracts/thread-settle";
+import {
+  afterLocalThreadParentChanged,
+  setLocalThreadSettled,
+  settleLocalDirectoryUnpinned,
+} from "../app-server/thread-settle-service";
 import { setLocalDirectoryPin, reorderLocalDirectoryPins } from "../app-server/local-directory-pins";
 import { linkedDirectoryForRegistration, registerDirectoryFromDisk } from "../app-server/directory-registration-service";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
@@ -829,6 +835,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "thread_dependency_provenance_v1",
   "thread_research",
   "agent_notifications",
+  "thread_settle_snooze",
 ];
 
 const REMOTE_THREAD_SUMMARY_EVENT_CONSUMER_ID =
@@ -914,6 +921,7 @@ const NAVIGATION_EVENT_METHODS = new Set<string>([
   "directory/pin/removed",
   "directory/pin/reordered",
   "directory/threadsCollapsed/updated",
+  "directory/settledCollapsed/updated",
   "directory/forgeAutomation/updated",
   "navigation/directoryGitStatus/updated",
   "navigation/threadDirectories/updated",
@@ -943,6 +951,7 @@ const NAVIGATION_EVENT_METHODS = new Set<string>([
   "thread/pin/removed",
   "thread/pin/reordered",
   "thread/reactions/updated",
+  "thread/settled/updated",
   "thread/prAutoDispatch/pendingUpdated",
   "thread/prAutoDispatch/updated",
   "thread/prWatches/updated",
@@ -1058,6 +1067,9 @@ export function navigationInvalidationForLocalEvent(event: AgentEvent): AgentEve
         ...(event.notification.method === "navigation/threadGitWorkingState/updated"
           ? { worktreePath: identity(params.worktreePath) } : {}),
         threadId: identity(params.threadId ?? thread?.id ?? action?.threadId),
+        // One Settle commit can change many threads; each moves a page anchor.
+        ...(event.notification.method === "thread/settled/updated" && Array.isArray(params.threadIds)
+          ? { threadIds: params.threadIds.slice(0, SETTLE_DIRECTORY_UNPINNED_MAX_THREADS).map(identity).filter(Boolean) } : {}),
         ...(event.notification.method === "navigation/directoryGitStatus/updated"
           || event.notification.method === "directory/forgeAutomation/updated"
           ? { directoryKey: identity(params.directoryKey) } : {}),
@@ -8377,6 +8389,14 @@ function localBackendOperations(
         pinnedRank: overlay.pinnedRank,
       };
     },
+    async setThreadSettledV1(request) {
+      // The same path as the owner's own window, so its windows and other
+      // viewers hear about a peer's settle.
+      return await setLocalThreadSettled(request);
+    },
+    async settleDirectoryUnpinnedV1(request) {
+      return await settleLocalDirectoryUnpinned(request);
+    },
     async setDirectoryPin(request) {
       return await setLocalDirectoryPin(request);
     },
@@ -8578,6 +8598,8 @@ function localBackendOperations(
         parentThreadInstanceId: request.parentThreadInstanceId,
         expectedParent: request.expectedParent,
       });
+      // A working thread moved into a settled tray brings that tray back.
+      await afterLocalThreadParentChanged({ backend, threadId: request.threadId });
       if (overlay.parentThreadId && overlay.parentThreadInstanceId) {
         // A viewer moved this thread under one of its own threads. Without
         // that parent mounted here, this instance cannot place the thread.

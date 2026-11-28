@@ -397,7 +397,7 @@ it("admits remote rows independently of optional proof volume and still refreshe
     const members = (group: number) => Array.from({ length: 500 }, (_, index) =>
       `00000000-0000-4000-800${group}-${String(index).padStart(12, "0")}`);
     const ownerMembers = [members(0), members(1)];
-    const demand = new Map(Array.from({ length: trays * 2 }, (_, index) => {
+    const demand = new Map<string, NavigationQueryRequest>(Array.from({ length: trays * 2 }, (_, index) => {
       const group = index % 2;
       const query = { kind: "children" as const, directoryKey: `directory:${group}`,
         parent: { backend: "codex" as const, threadId: ownerMembers[group]![index >> 1]!, ownerInstanceId: target.instanceId } };

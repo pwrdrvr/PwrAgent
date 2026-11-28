@@ -3416,6 +3416,21 @@ export type AppServerNotification =
       };
     }
   | {
+      /** Settle or Unsettle, including the unsettle any turn start makes. */
+      method: "thread/settled/updated";
+      params: {
+        threadId: string;
+        /** Absent once the thread is unsettled. */
+        settledAt?: number;
+        /**
+         * One commit that changed several threads the same way, such as
+         * Settle Unpinned… or a turn start un-settling a tray, is announced
+         * once: every changed thread, `threadId` first.
+         */
+        threadIds?: string[];
+      };
+    }
+  | {
       method: "thread/pin/reordered";
       params: {
         pinnedRanks: Record<string, string>;
@@ -3540,6 +3555,13 @@ export type AppServerNotification =
     }
   | {
       method: "directory/threadsCollapsed/updated";
+      params: {
+        directoryKey: string;
+        collapsed: boolean;
+      };
+    }
+  | {
+      method: "directory/settledCollapsed/updated";
       params: {
         directoryKey: string;
         collapsed: boolean;

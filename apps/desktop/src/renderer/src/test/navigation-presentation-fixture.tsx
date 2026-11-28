@@ -25,13 +25,18 @@ type FixtureProps = {
   attentionScope?: ComponentProps<typeof Sidebar>["attentionScope"];
   pinnedThreadsOnTop?: boolean;
   draftThreadKeys?: Record<string, boolean>;
+  /**
+   * The owner's threads as of its last pages, when they lag the live rows in
+   * `threads`: an action has changed a row and the next read is still due.
+   */
+  ownerThreads?: NavigationThreadSummary[];
 };
 
 /** Whole test populations play the owner; the components receive distinct pages and descriptors. */
 function usePresentationOwner(props: FixtureProps) {
   const [limits, setLimits] = useState<Record<string, number>>({});
   const order = useRef(createAttentionOrderState());
-  const ownerThreads = props.threads.map((thread) => props.thinkingThreadKeys?.[threadSummaryIdentityKey(thread)]
+  const ownerThreads = (props.ownerThreads ?? props.threads).map((thread) => props.thinkingThreadKeys?.[threadSummaryIdentityKey(thread)]
     ? { ...thread, threadStatus: "active" as const } : thread);
   const attention = reconcileAttentionOrder({ previous: order.current,
     threads: ownerThreads.filter((thread) => thread.threadStatus === "active" || thread.inbox.inInbox),
@@ -51,6 +56,8 @@ function usePresentationOwner(props: FixtureProps) {
     if (query.kind === "directory" && selectedThread && !selectedThread.parentThreadId
       && selectedThreadDirectoryKeys.includes(query.directoryKey)
       && (query.roots === "pinned" ? Boolean(selectedThread.pinnedRank) : !selectedThread.pinnedRank)
+      // Settled pages only settled roots, and Unpinned leaves them out.
+      && (query.settled === undefined || (query.settled === "only") === (selectedThread.settledAt !== undefined))
       && !page.entries.some((entry) => entry.row.id === selectedThread.id && entry.row.source === selectedThread.source
         && entry.row.ref.ownerInstanceId === (selectedThread.federation?.ref.target.scope === "remote" ? selectedThread.federation.ref.target.instanceId : undefined))) {
       request.anchor = { kind: "thread", ref: { backend: selectedThread.source, threadId: selectedThread.id,
@@ -83,7 +90,14 @@ function usePresentationOwner(props: FixtureProps) {
   } else if (mode !== "directories") add("lens", { kind: "lens", lens: mode }, ownerThreads);
   for (const directory of props.directories) {
     add(`directory-pins:${directory.key}`, { kind: "directory", directoryKey: directory.key, roots: "pinned" });
-    if (!directory.directoryThreadsCollapsed) add(`directory:${directory.key}`, { kind: "directory", directoryKey: directory.key, roots: "unpinned" });
+    // As the real demand: Settled pages on its own while open; Unpinned then asks for the rest.
+    const descriptor = index.directories?.find((row) => row.key === directory.key);
+    const hasSettled = (descriptor?.settledRootCount ?? 0) > 0;
+    if (!directory.directoryThreadsCollapsed) add(`directory:${directory.key}`, { kind: "directory", directoryKey: directory.key, roots: "unpinned",
+      ...(hasSettled ? { settled: "exclude" as const } : {}) });
+    if (hasSettled && descriptor?.settledCollapsed === false) {
+      add(`directory-settled:${directory.key}`, { kind: "directory", directoryKey: directory.key, roots: "unpinned", settled: "only" });
+    }
   }
   const byKey = new Map(ownerThreads.map((thread) => [threadSummaryIdentityKey(thread), thread]));
   const parents = new Set(ownerThreads.map((thread) => resolveThreadParentKey(thread, byKey)).filter(Boolean));
@@ -96,8 +110,10 @@ function usePresentationOwner(props: FixtureProps) {
       return membership ? membership.includes(threadSummaryIdentityKey(thread))
         : thread.linkedDirectories.some((linked) => classifyDirectory(linked).key === directory.key);
     }) : undefined;
+    // As the real demand: a tray in a project with settled threads leaves out those settled apart from it.
+    const settled = directory && (index.directories?.find((row) => row.key === directory.key)?.settledRootCount ?? 0) > 0;
     add(`children:${navigationIdentityKey(parent)}`, { kind: "children", parent,
-      ...(directory ? { directoryKey: directory.key } : {}) });
+      ...(directory ? { directoryKey: directory.key } : {}), ...(settled ? { settled: "exclude" as const } : {}) });
   }
   const directories = (index.directories ?? []).map((descriptor) => ({ ...descriptor,
     launchpad: props.directories.find((directory) => directory.key === descriptor.key)?.launchpad }));
@@ -118,8 +134,9 @@ export function FixtureSidebar(props: ComponentProps<typeof Sidebar>) {
   return <Sidebar {...props} directories={owner.directories} pagedNavigation={props.pagedNavigation ?? owner.navigation}
     selectedThreadDirectoryKeys={owner.selectedThreadDirectoryKeys} onMarkDirectoriesSeen={markDirectoriesSeen} />;
 }
-export function FixtureDirectoriesList(props: ComponentProps<typeof DirectoriesList>) {
-  const owner = usePresentationOwner(props);
+export function FixtureDirectoriesList({ ownerThreads, ...props }: ComponentProps<typeof DirectoriesList>
+  & Pick<FixtureProps, "ownerThreads">) {
+  const owner = usePresentationOwner({ ...props, ownerThreads });
   return <DirectoriesList {...props} directories={owner.directories} pagedNavigation={props.pagedNavigation ?? owner.navigation}
     selectedThreadDirectoryKeys={owner.selectedThreadDirectoryKeys} />;
 }

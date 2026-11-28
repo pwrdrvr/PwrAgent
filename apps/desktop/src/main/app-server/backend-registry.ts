@@ -12318,6 +12318,71 @@ export class DesktopBackendRegistry {
     return this.threadHasActiveTurn(params.threadId, params.backend);
   }
 
+  /**
+   * Why Settle must wait, by this owner's own records: a live turn (where an
+   * approval or question also waits) or a queued send. Settle never stops
+   * or cancels either.
+   */
+  threadSettleBusy(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): "running" | "queued" | undefined {
+    if (this.threadHasActiveTurn(params.threadId, params.backend)) return "running";
+    if (this.threadTurnQueue.getQueuedEntries(params).length > 0) return "queued";
+    return undefined;
+  }
+
+  /**
+   * Settle releases the thread's live session at once rather than at the
+   * idle sweep. It never archives at the harness; the next turn resumes the
+   * session. Only Codex keeps a per-thread subscription to release.
+   */
+  async releaseSettledThreadSession(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Promise<void> {
+    if (params.backend !== "codex") return;
+    await this.codexRuntimeSupervisor.releaseCodexThreadNow(params.threadId);
+  }
+
+  /**
+   * Any turn start returns a settled thread to its project's sidebar, whoever
+   * starts it. A sub-thread's turn also returns each settled ancestor, so the
+   * working thread is never filed away in a settled tray; a working thread
+   * moved under a settled one does the same. The walk follows
+   * this owner's parent links, stops at a peer's parent, a cycle or the
+   * 32-level group budget, and clears every flag in one commit.
+   */
+  async unsettleThreadAndAncestors(backend: AppServerBackendKind, threadId: string): Promise<void> {
+    try {
+      const settled: Array<{ backend: AppServerBackendKind; threadId: string }> = [];
+      const seen = new Set<string>();
+      let current: { backend: AppServerBackendKind; threadId: string } | undefined = { backend, threadId };
+      while (current && seen.size < 32 && !seen.has(buildThreadIdentityKey(current.backend, current.threadId))) {
+        seen.add(buildThreadIdentityKey(current.backend, current.threadId));
+        const overlay = await this.overlayStore.getThreadOverlayState(current);
+        if (overlay?.settledAt !== undefined) settled.push(current);
+        current = overlay?.parentThreadId && !overlay.parentThreadInstanceId
+          ? { backend: overlay.parentThreadBackend ?? current.backend, threadId: overlay.parentThreadId }
+          : undefined;
+      }
+      if (!settled.length) return;
+      const changed = this.overlayStore.setThreadsSettled({ threads: settled, settled: false, at: Date.now() });
+      // One commit, one announcement per provider for the whole tray.
+      for (const changedBackend of new Set(changed.map((thread) => thread.backend))) {
+        const threadIds = changed.filter((thread) => thread.backend === changedBackend).map((thread) => thread.threadId);
+        await this.publishLocalEvent({ backend: changedBackend, notification: {
+          method: "thread/settled/updated",
+          params: { threadId: threadIds[0]!, ...(threadIds.length > 1 ? { threadIds } : {}) },
+        } });
+      }
+    } catch (error) {
+      backendRegistryLog.warn("unsettling a working thread's tray failed", {
+        backend, threadId, error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   private getPendingTurnForThread(params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -24263,6 +24328,7 @@ export class DesktopBackendRegistry {
         { backend: event.backend, threadId: notification.params.threadId, turnId: turnId },
         codexStartDelivery,
       );
+      if (commitCodexStart) void this.unsettleThreadAndAncestors(event.backend, notification.params.threadId);
       if (isAcpBackendId(event.backend)) {
         backendRegistryLog.info("ACP active turn registered", {
           backend: event.backend,

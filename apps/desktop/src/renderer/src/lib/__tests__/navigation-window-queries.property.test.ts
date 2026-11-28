@@ -489,6 +489,61 @@ it("retires either root anchor named by one companion mount before the first req
   }), { numRuns: 12, examples: [[true, 1], [false, 1]] });
 });
 
+// Settle and Unsettle move rows out of a page split by Settle in either
+// direction. A peer's invalidation carries no direction, and Settle
+// Unpinned... names every thread it moved in one event; the anchor must step
+// past all of them either way, or the next read names a row that has left.
+it("moves the anchor past every thread a Settle or Unsettle takes out of its section", async () => {
+  await fc.assert(fc.asyncProperty(fc.constantFrom("exclude" as const, "only" as const), fc.boolean(),
+    fc.integer({ min: 1, max: 3 }), fc.nat(), fc.integer({ min: 0, max: 3 }), async (settled, remote, movedCount, anchorPick, survivors) => {
+    const target = remote ? { scope: "remote" as const, instanceId: "peer" } : undefined;
+    const ref = (threadId: string) => ({ backend: "codex" as const, threadId, ...(target ? { ownerInstanceId: target.instanceId } : {}) });
+    const moved = Array.from({ length: movedCount }, (_, index) => ref(`moved-${index}`));
+    const remaining = Array.from({ length: survivors }, (_, index) => ref(`survivor-${index}`));
+    const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", inventory: remote ? "owner" : "viewer",
+      federationTarget: target, query: { kind: "directory", directoryKey: "project", roots: "unpinned", settled } };
+    let after = false;
+    const read = vi.fn(async (sent: NavigationQueryRequest): Promise<NavigationQueryPage> => {
+      const roots = after ? remaining : [...moved, ...remaining];
+      const anchor = sent.anchor;
+      if (anchor?.kind === "thread" && !roots.some((row) => navigationIdentityKey(row) === navigationIdentityKey(anchor.ref))) {
+        throw new Error("[navigation_anchor_missing] The anchor has left this section");
+      }
+      return { protocol: 2, queryKey: "project", generation: after ? "new" : "old", ownerEpoch: "owner",
+        countsRevision: after ? "new" : "old", counts: { total: roots.length, active: 0, unread: 0, review: 0 },
+        coverage: { state: "complete" }, complete: true, entries: roots.map((row) => ({
+          row: { ref: row, id: row.threadId, source: row.backend, title: row.threadId, titleSource: "explicit", rowRevision: "r",
+            linkedDirectories: [], inbox: { inInbox: false }, ordinaryChildCount: 0, nativeSubAgentGroupPresent: false,
+            queueCount: 0, queueState: "unknown" }, placement: { kind: "root" }, orderKey: row.threadId,
+        })) };
+    });
+    const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+    try {
+      queries.setDemand(new Map([["section", request]]));
+      await queries.refresh();
+      queries.setVisibleAnchor("section", { kind: "thread", ref: moved[anchorPick % movedCount]! });
+      read.mockClear();
+      after = true;
+      const threadIds = moved.length > 1 ? { threadIds: moved.map((row) => row.threadId) } : {};
+      const event: AgentEvent = remote
+        ? { backend: "codex", federationTarget: target, notification: { method: "navigation/invalidated",
+          params: { sourceMethod: "thread/settled/updated", threadId: moved[0]!.threadId, ...threadIds } } }
+        // Locally the event says which way: Settle leaves Unpinned, Unsettle leaves Settled.
+        : { backend: "codex", notification: { method: "thread/settled/updated",
+          params: { threadId: moved[0]!.threadId, ...(settled === "exclude" ? { settledAt: 5 } : {}), ...threadIds } } };
+      queries.invalidate(undefined, [target ?? { scope: "local" }], event);
+      await queries.refresh(undefined, undefined, true);
+      expect(read.mock.calls.map(([sent]) => sent.anchor)).toEqual([remaining[0] ? { kind: "thread", ref: remaining[0] } : undefined]);
+      expect(queries.getSnapshot().resources.get("section")?.state.page?.entries.map(({ row }) => row.ref)).toEqual(remaining);
+    } finally { queries.dispose(); }
+  }), { numRuns: 24, examples: [
+    // A peer settles the anchored thread: its invalidation carries no settledAt.
+    ["exclude", true, 1, 0, 1],
+    // Settle Unpinned... moves three threads in one event; the anchor is the second.
+    ["exclude", false, 3, 1, 2],
+  ] });
+});
+
 // The owner is a fixed ordered list. A metadata event can fence a read but
 // cannot revoke the operator's saved Load more demand for that list.
 async function interruptedResume(firstPage: number, extraRows: number, interruptedPage: number) {
