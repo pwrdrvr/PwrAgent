@@ -4,6 +4,7 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { performance } from "node:perf_hooks";
 import { getPrDiff, getPushDiff, harnessReferences, listAffectedE2eFiles, listE2eFiles, planImpact, playwrightListPath, scheduleImpact, wholeSuiteReason } from "./pr-test-impact.mjs";
 import { withVitestImpact } from "./pr-test-impact-vitest.mjs";
+import { selectLinuxImagePilot } from "./linux-image-pilot.mjs";
 
 const directory = ".local/ci/pr-test-impact";
 const read = (file) => JSON.parse(readFileSync(file, "utf8"));
@@ -53,6 +54,10 @@ try {
 const allPlatforms = process.env.FULL_PLATFORMS === "true";
 const { e2e, nativeE2e, windowsMode, lanes } = scheduleImpact(plan, {
   allPlatforms,
+  linuxPilot: selectLinuxImagePilot({
+    enabled: process.env.LINUX_IMAGE_PILOT === "true" && !plannerError,
+    root, diff, plan, inventory: () => listE2eFiles(root),
+  }),
   windowsFull: process.env.WINDOWS_E2E_REQUESTED === "true" || process.env.WINDOWS_DIAGNOSTICS === "true",
   auditRequested: process.env.A11Y_REQUESTED === "true",
   e2eOnly: process.env.E2E_ONLY === "true",
@@ -64,7 +69,7 @@ for (const [name, suite] of [["linux", e2e], ["native", nativeE2e]]) {
   }
 }
 writeFileSync(`${directory}/plan.json`, `${JSON.stringify({
-  schemaVersion: 4, diff, plan, lanes, plannerError, plannerWallMs: Math.round(performance.now() - started),
+  schemaVersion: 4, diff, plan, linuxE2e: e2e, lanes, plannerError, plannerWallMs: Math.round(performance.now() - started),
 }, null, 2)}\n`);
 const outputs = {
   unit_mode: plan.unit.mode,

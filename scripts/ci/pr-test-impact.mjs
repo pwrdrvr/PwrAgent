@@ -243,13 +243,15 @@ for (const { spec, seconds } of desktopE2eTimings.groups) {
 }
 
 // Every matrix and the retry report consume the same lane inventory.
-export function scheduleImpact(plan, { allPlatforms, windowsFull, auditRequested, e2eOnly }) {
-  const { e2e, a11y } = separateA11y(plan.e2e);
+export function scheduleImpact(plan, { allPlatforms, windowsFull, auditRequested, e2eOnly, linuxPilot }) {
+  const original = separateA11y(plan.e2e);
+  const { e2e, a11y } = linuxPilot && !allPlatforms && !windowsFull && !auditRequested && !e2eOnly
+    ? separateA11y(linuxPilot) : original;
   const unit = (group) => range(plan.unit.mode === "selected"
     ? unitLaneCount(unitGroupFiles(plan.unit.selected, group).length, group)
     : unitGroups[group].lanes);
   const e2eLanes = (suite, fullLanes) => suite.mode === "full" ? range(fullLanes) : range(suite.selected.length ? 1 : 0);
-  const nativeE2e = allPlatforms ? plan.e2e : e2e;
+  const nativeE2e = allPlatforms ? plan.e2e : original.e2e;
   let windowsMode = "off";
   if (windowsFull || ((allPlatforms || e2eOnly) && nativeE2e.mode === "full")) {
     windowsMode = "full";
