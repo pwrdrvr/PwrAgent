@@ -635,6 +635,64 @@ describe("CodexVersionNotice", () => {
       expect(screen.queryByRole("button", { name: "Update Codex" })).not.toBeInTheDocument();
     });
 
+    it("offers nothing to click until it knows whether the installer can run", async () => {
+      const { api: bridge } = progressBridge();
+      let answer: ((state: ReturnType<typeof userUpdateState>) => void) | undefined;
+      const api = {
+        ...bridge,
+        refreshCodexDiscovery: vi.fn(),
+        readCodexUserUpdate: vi.fn(() => new Promise<ReturnType<typeof userUpdateState>>((resolve) => {
+          answer = resolve;
+        })),
+        startCodexUserUpdate: vi.fn(),
+        onCodexUserUpdate: () => () => undefined,
+      };
+      render(<Host desktopApi={api} snapshot={userSnapshot()} onOpenCodexSettings={vi.fn()} />);
+      await act(async () => {});
+      expect(screen.queryByRole("button", { name: "Install latest Codex" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Update Codex" })).not.toBeInTheDocument();
+
+      await act(async () => answer?.(userUpdateState(true)));
+      expect(screen.getByRole("button", { name: "Update Codex" })).toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Install latest Codex" })).not.toBeInTheDocument();
+    });
+
+    it("keeps a pushed state over an older read, and clears a start error when it arrives", async () => {
+      const { api: bridge } = progressBridge();
+      let answer: ((state: ReturnType<typeof userUpdateState>) => void) | undefined;
+      let push: ((state: ReturnType<typeof userUpdateState>) => void) | undefined;
+      const api = {
+        ...bridge,
+        refreshCodexDiscovery: vi.fn(),
+        readCodexUserUpdate: vi.fn(() => new Promise<ReturnType<typeof userUpdateState>>((resolve) => {
+          answer = resolve;
+        })),
+        startCodexUserUpdate: vi.fn(async () => {
+          throw new Error("Homebrew is busy.");
+        }),
+        onCodexUserUpdate: vi.fn((callback: (state: ReturnType<typeof userUpdateState>) => void) => {
+          push = callback;
+          return () => undefined;
+        }),
+      };
+      render(<Host desktopApi={api} snapshot={userSnapshot()} onOpenCodexSettings={vi.fn()}
+        onManagedBuildsChange={vi.fn(async () => true)} />);
+      await act(async () => {});
+      act(() => push?.(userUpdateState(true)));
+      // The read began before the push, so its answer is older.
+      await act(async () => answer?.(userUpdateState(false)));
+      expect(screen.getByRole("button", { name: "Update Codex" })).toBeInTheDocument();
+
+      const update = screen.getByRole("button", { name: "Update Codex" });
+      fireEvent.click(update);
+      fireEvent.click(update);
+      expect(await screen.findByText("Homebrew is busy.")).toBeInTheDocument();
+      expect(api.startCodexUserUpdate).toHaveBeenCalledOnce();
+
+      act(() => push?.(userUpdateState(true, { phase: "failed" })));
+      expect(screen.queryByText("Homebrew is busy.")).not.toBeInTheDocument();
+    });
+
     it("shows an install another window started", async () => {
       const { api: bridge } = progressBridge([
         { runtime: "openai-codex", phase: "unpacking", tag: "0.160.0", updatedAt: Date.now() },

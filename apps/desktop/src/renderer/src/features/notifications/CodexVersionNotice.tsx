@@ -8,6 +8,7 @@ import { copyText } from "../../lib/copy-text";
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { AppNoticeToastNotice } from "./AppNoticeToast";
 import { codexInstallOffer } from "../onboarding/get-started-agents";
+import { codexNoticeAction } from "./codex-notice-action";
 import { ManagedRuntimeProgressStrip, useManagedRuntimeProgress } from "../settings/ManagedRuntimeProgress";
 import { SettingsSwitch } from "../settings/SettingsSwitch";
 import { useOpenAiCodexInstall } from "../settings/useOpenAiCodexInstall";
@@ -83,22 +84,26 @@ export function CodexVersionNotice(props: {
   const runtime = props.snapshot?.runtime?.tokenMiser?.managedCodex;
   const customBusy = pendingNext !== undefined || isRunning(progress);
   const displayedAdvisory = advisory ?? operationAdvisory;
-  // When PwrAgent can run this Codex's own installer (the sidebar's Update),
-  // that is the way out here too: one Codex, one update, in both places.
-  const runnableUpdate = userUpdate.state?.offer?.canRunUpdate === true
-    && props.desktopApi?.startCodexUserUpdate !== undefined;
   const userUpdateRun = userUpdate.state?.run;
   const userUpdateRunning = userUpdate.starting
     || (userUpdateRun !== undefined && CODEX_USER_UPDATE_ACTIVE_PHASES.has(userUpdateRun.phase));
-  // Otherwise, the same offer Get started makes: OpenAI's Codex fills in over
-  // a user-installed Codex that is too old, but never over a path the
+  // One way out: the Codex's own installer when PwrAgent can run it (the
+  // sidebar's Update, so one Codex has one update in both places); otherwise
+  // the same OpenAI install Get started offers, never over a path the
   // operator chose. PwrAgent's own installs keep their own guidance.
-  const openAiOffered = props.desktopApi?.refreshCodexDiscovery !== undefined
-    && !runnableUpdate
-    && !userUpdateRunning
-    && advisory !== undefined
-    && advisory.installer !== "pwragent-openai"
-    && codexInstallOffer({ snapshot: props.snapshot, discovering: false })?.reason === "outdated";
+  const action = codexNoticeAction({
+    installer: advisory?.installer,
+    installOffer: codexInstallOffer({ snapshot: props.snapshot, discovering: false })?.reason,
+    canInstallOpenAi: props.desktopApi?.refreshCodexDiscovery !== undefined,
+    canStartUserUpdate: props.desktopApi?.startCodexUserUpdate !== undefined,
+    userUpdate: {
+      loaded: userUpdate.loaded,
+      canRunUpdate: userUpdate.state?.offer?.canRunUpdate === true,
+      running: userUpdateRunning,
+    },
+  });
+  const runnableUpdate = action === "user-update";
+  const openAiOffered = action === "openai-install";
   const openAiProgress = openAiRequested || openAiOffered ? openAi.progress : undefined;
   const openAiBusy = openAi.installing || isRunning(openAiProgress);
   const busy = customBusy || openAiBusy || userUpdateRunning;
@@ -238,22 +243,38 @@ function useCodexUserUpdate(
   advisoryKey: string | undefined,
 ) {
   const [state, setState] = useState<CodexUserUpdateState>();
+  const [read, setRead] = useState(false);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string>();
-  useEffect(() => desktopApi?.onCodexUserUpdate?.((next) => setState(next)), [desktopApi]);
+  const inFlight = useRef(false);
+  // Counts pushed states, so a read that resolves after one does not replace
+  // the newer state with its older answer.
+  const pushed = useRef(0);
+  useEffect(() => desktopApi?.onCodexUserUpdate?.((next) => {
+    pushed.current += 1;
+    setState(next);
+    // A start error describes the state it was pressed in; a newer one
+    // replaces it, as in the sidebar pill.
+    setError(undefined);
+  }), [desktopApi]);
   useEffect(() => {
     let current = true;
+    const pushedBefore = pushed.current;
     void desktopApi?.readCodexUserUpdate?.()
       .then((next) => {
-        if (current) setState(next);
+        if (current && pushed.current === pushedBefore) setState(next);
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        if (current) setRead(true);
+      });
     return () => {
       current = false;
     };
   }, [desktopApi, advisoryKey]);
   const start = useCallback(async () => {
-    if (!desktopApi?.startCodexUserUpdate) return;
+    if (!desktopApi?.startCodexUserUpdate || inFlight.current) return;
+    inFlight.current = true;
     setStarting(true);
     setError(undefined);
     try {
@@ -261,10 +282,13 @@ function useCodexUserUpdate(
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : String(caught));
     } finally {
+      inFlight.current = false;
       setStarting(false);
     }
   }, [desktopApi]);
-  return { state, starting, error, start };
+  // A window that cannot read the state has nothing to wait for.
+  const loaded = read || desktopApi?.readCodexUserUpdate === undefined;
+  return { state, loaded, starting, error, start };
 }
 
 /** A download that has started and not yet settled. */

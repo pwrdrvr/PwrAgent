@@ -359,7 +359,7 @@ export function ModelsSettings(props: {
    *  models strip does not say it a second time. */
   const readCatalog = async (
     refreshModels: "codex" | false,
-    options: { reportsFailure?: boolean } = {},
+    options: { reportsFailure?: boolean; discovered?: boolean } = {},
   ): Promise<string | undefined> => {
     const fail = (message: string): string => {
       setCatalogError(options.reportsFailure ? undefined : message);
@@ -370,7 +370,7 @@ export function ModelsSettings(props: {
     }
     setRefreshingCatalog(true);
     try {
-      if (refreshModels) {
+      if (refreshModels && !options.discovered) {
         if (!props.desktopApi.refreshCodexDiscovery) {
           throw new Error("Codex executable discovery is unavailable in this build.");
         }
@@ -406,9 +406,11 @@ export function ModelsSettings(props: {
   const openAiCodexInstall = useOpenAiCodexInstall({
     desktopApi: props.desktopApi,
     discoveryIntent: "settings-user-action",
+    // The install's discovery already selected the new Codex: read its
+    // models, which the catalog cache does not have yet. A failure here shows
+    // in the models strip, not as an install failure.
     onInstalled: async () => {
-      await props.onRefresh();
-      await readCatalog(false);
+      await readCatalog("codex", { discovered: true });
     },
   });
 
