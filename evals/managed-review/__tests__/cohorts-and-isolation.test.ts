@@ -63,6 +63,16 @@ describe("managed-review cohorts, codex-native isolation, and prompt-override bu
   });
 
   it("injects --prompt-file into bundled drivers without mutating source files", () => {
+    const started = performance.now();
+    let previous = started;
+    const mark = (phase: string, detail = "") => {
+      const now = performance.now();
+      console.error(`[eval-phase] ${phase}: ${(now - previous).toFixed(1)} ms (total ${(now - started).toFixed(1)} ms) ${detail}`);
+      previous = now;
+    };
+    const startup = spawnSync(process.execPath, ["-e", ""], { encoding: "utf8" });
+    expect(startup.status, startup.stderr).toBe(0);
+    mark("empty Node process");
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-eval-prompt-bundle-"));
     tempDirs.push(tmp);
     const sentinel = "SENTINEL_EVAL_PROMPT_OVERRIDE_V1";
@@ -75,10 +85,12 @@ describe("managed-review cohorts, codex-native isolation, and prompt-override bu
       "--out", distDir,
       "--prompt-file", promptPath,
     ], { encoding: "utf8" });
+    mark("build-driver process", built.stderr.split("\n").filter((line) => line.startsWith("[eval-phase]")).join(" | "));
     expect(built.status, built.stderr).toBe(0);
 
     const devBundle = fs.readFileSync(path.join(distDir, "review-matrix-driver.js"), "utf8");
     const isoBundle = fs.readFileSync(path.join(distDir, "isolated", "isolated-review-runner.js"), "utf8");
+    mark("read both bundles");
     expect(devBundle).toContain(sentinel);
     expect(isoBundle).toContain(sentinel);
   });

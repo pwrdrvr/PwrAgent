@@ -288,7 +288,18 @@ describe("managed-review scoring (Jev / local / default) and CLI guards", () => 
   });
 
   it("executes direct System One (local/jev) scoring against a local loopback server, forwards --decision-model, and avoids fabricating $0 cost", async () => {
+    const started = performance.now();
+    let previous = started;
+    const mark = (phase: string, detail = "") => {
+      const now = performance.now();
+      console.error(`[eval-phase] ${phase}: ${(now - previous).toFixed(1)} ms (total ${(now - started).toFixed(1)} ms) ${detail}`);
+      previous = now;
+    };
+    const startup = spawnSync(process.execPath, ["-e", ""], { encoding: "utf8" });
+    expect(startup.status, startup.stderr).toBe(0);
+    mark("empty Node process");
     const f = createScoringFixture({ blind: false });
+    mark("local Git fixture");
     const prep = spawnSync(process.execPath, [
       path.join(driversDir, "prepare-scoring-batches.mjs"),
       "--repo", f.repo,
@@ -300,11 +311,13 @@ describe("managed-review scoring (Jev / local / default) and CLI guards", () => 
     ], { encoding: "utf8" });
     expect(prep.status, prep.stderr).toBe(0);
 
+    mark("local scoring preparation");
     const seenModels: string[] = [];
     const server = http.createServer((req, res) => {
       let body = "";
       req.on("data", (chunk) => { body += chunk; });
       req.on("end", () => {
+        const received = performance.now();
         const parsed = JSON.parse(body) as {
           model?: string;
           questions: Record<string, { type: string; criteria: Record<string, unknown> }>;
@@ -326,10 +339,12 @@ describe("managed-review scoring (Jev / local / default) and CLI guards", () => 
         }
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ answers }));
+        console.error("[eval-phase] local server handler " + (performance.now() - received).toFixed(1) + " ms");
       });
     });
 
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+    mark("local server listen");
     const address = server.address();
     const port = typeof address === "object" && address ? address.port : 0;
 
@@ -339,16 +354,18 @@ describe("managed-review scoring (Jev / local / default) and CLI guards", () => 
         path.join(driversDir, "build-driver.mjs"),
         "--out", distOut,
       ], { encoding: "utf8" });
+      mark("build-driver process", build.stderr.split("\n").filter((line) => line.startsWith("[eval-phase]")).join(" | "));
       expect(build.status, build.stderr).toBe(0);
 
       const scorerBundle = fs.realpathSync(path.join(distOut, "direct-decision-scorer.js"));
-      const { stdout } = await execFileAsync(process.execPath, [
+      const { stdout, stderr } = await execFileAsync(process.execPath, [
         scorerBundle,
         "--scoring", f.scoring,
         "--decision-endpoint", `http://127.0.0.1:${port}`,
         "--decision-model", "clef-custom-v2",
         "--concurrency", "2",
       ], { encoding: "utf8" });
+      mark("local scorer process", stderr.trim());
       expect(JSON.parse(stdout).executed).toBe(3);
       expect(seenModels.length).toBeGreaterThan(0);
       expect(seenModels.every((m) => m === "clef-custom-v2")).toBe(true);
@@ -366,12 +383,14 @@ describe("managed-review scoring (Jev / local / default) and CLI guards", () => 
       ], { encoding: "utf8" });
       expect(agg.status, agg.stderr).toBe(0);
 
+      mark("aggregation subprocess");
       const summary = JSON.parse(fs.readFileSync(path.join(f.runDir, "eval-matrix-summary.json"), "utf8"));
       expect(summary.decisionScoring.model).toBe("clef-custom-v2");
       expect(summary.decisionScoring.totalCostUsd).toBeNull();
 
       // OpenAI direct mode also honors --decision-model and records actual model.
       const openaiFixture = createScoringFixture({ blind: false });
+      mark("OpenAI Git fixture");
       const prepOpenAi = spawnSync(process.execPath, [
         path.join(driversDir, "prepare-scoring-batches.mjs"),
         "--repo", openaiFixture.repo,
@@ -383,11 +402,13 @@ describe("managed-review scoring (Jev / local / default) and CLI guards", () => 
       ], { encoding: "utf8" });
       expect(prepOpenAi.status, prepOpenAi.stderr).toBe(0);
 
+      mark("OpenAI scoring preparation");
       const openAiModels: string[] = [];
       const openAiServer = http.createServer((req, res) => {
         let body = "";
         req.on("data", (chunk) => { body += chunk; });
         req.on("end", () => {
+          const received = performance.now();
           const parsed = JSON.parse(body) as {
             model?: string;
             questions: Array<{ name: string; type: string; choices?: Array<{ value: string }> }>;
@@ -402,9 +423,11 @@ describe("managed-review scoring (Jev / local / default) and CLI guards", () => 
           });
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ model: parsed.model, answers }));
+          console.error("[eval-phase] OpenAI server handler " + (performance.now() - received).toFixed(1) + " ms");
         });
       });
       await new Promise<void>((resolve) => openAiServer.listen(0, "127.0.0.1", () => resolve()));
+      mark("OpenAI server listen");
       const openAiAddr = openAiServer.address();
       const openAiPort = typeof openAiAddr === "object" && openAiAddr ? openAiAddr.port : 0;
       try {
@@ -418,10 +441,12 @@ describe("managed-review scoring (Jev / local / default) and CLI guards", () => 
           encoding: "utf8",
           env: { ...process.env, OPENAI_DECISIONS_API_KEY: "test-key" },
         });
+        mark("OpenAI scorer process", openAiRun.stderr.trim());
         expect(JSON.parse(openAiRun.stdout).executed).toBe(3);
         expect(openAiModels.every((m) => m === "gpt-6-luna-custom")).toBe(true);
       } finally {
         await new Promise<void>((resolve) => openAiServer.close(() => resolve()));
+        mark("OpenAI server close");
       }
 
       // Direct mode rejects --judge-provider default instead of silently misrouting to jev.
@@ -432,10 +457,12 @@ describe("managed-review scoring (Jev / local / default) and CLI guards", () => 
         "--mode", "direct",
         "--judge-provider", "default",
       ], { encoding: "utf8" });
+      mark("default rejection subprocess");
       expect(defaultDirect.status).not.toBe(0);
       expect(defaultDirect.stderr).toMatch(/--judge-provider default.*--mode mcp/i);
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      mark("local server close and final cleanup");
     }
   });
 

@@ -49,8 +49,15 @@ const isolatedOutdir = path.join(outdir, "isolated");
 
 // Load esbuild from the tooling checkout so historical --rev worktrees never
 // need donor node_modules symlinks.
+let phaseStarted = performance.now();
+const mark = (phase) => {
+  const now = performance.now();
+  console.error(`[eval-phase] ${phase}: ${(now - phaseStarted).toFixed(1)} ms`);
+  phaseStarted = now;
+};
 const toolingRequire = createRequire(path.join(defaultDesktop, "package.json"));
 const { build } = toolingRequire("esbuild");
+mark("load esbuild JS");
 const workspacePackages = discoverWorkspacePackages(repoRoot);
 
 const PORTABLE_EXTERNALS = [
@@ -239,12 +246,14 @@ const commonOptions = {
     "import.meta.dirname": "__dirname",
   },
   banner: {
-    js: 'const __pwragentModuleUrl = require("node:url").pathToFileURL(__filename).href;',
+    js: 'const __evalLoadStart = performance.now(); const __pwragentModuleUrl = require("node:url").pathToFileURL(__filename).href;',
   },
 };
 
 await mkdir(outdir, { recursive: true });
 await mkdir(isolatedOutdir, { recursive: true });
+
+mark("resolve workspace and mkdir");
 
 // 1. Local development matrix driver (+ optional direct decision scorer).
 await build({
@@ -258,6 +267,8 @@ await build({
   plugins: [makeDepsPlugin({ portable: false })],
 });
 
+mark("esbuild development entries");
+
 // 2. Portable isolated reviewer runner + workers.
 await build({
   ...commonOptions,
@@ -269,4 +280,5 @@ await build({
   plugins: [makeDepsPlugin({ portable: true })],
 });
 
+mark("esbuild portable entries");
 console.log(`Built managed-review eval driver and portable isolated runner into ${outdir}`);
