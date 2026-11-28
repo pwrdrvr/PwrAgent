@@ -561,6 +561,30 @@ it("starts and archives in a known directory without reprojecting the inventory"
   } finally { f.close(); }
 });
 
+it("refreshes warmed directory trays when a child starts and archives", async () => {
+  const f = fixture();
+  const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar",
+    query: { kind: "children", parent: { backend: "codex", threadId: "a" }, directoryKey: "directory:/project" } };
+  const children = (index: Awaited<ReturnType<LiveNavigationIndex["read"]>>) =>
+    projectNavigationQuery({ index, request }).entries.map(({ row }) => row.id);
+  try {
+    const before = await f.live.read();
+    expect(children(before)).toEqual([]);
+    const thread = { ...f.providers.get("a")!, id: "child" };
+    f.providers.set(thread.id, thread);
+    f.overlays.set(thread.id, { parentThreadId: "a", parentThreadBackend: "codex" });
+    f.emit({ method: "thread/started", params: { threadId: thread.id } });
+    const started = await f.live.read();
+    expect(children(started)).toEqual(["child"]);
+    f.archived.add(thread.id);
+    f.emit({ method: "thread/archived", params: { threadId: thread.id } });
+    expect(children(await f.live.read())).toEqual([]);
+    expect(children(before)).toEqual([]);
+    expect(children(started)).toEqual(["child"]);
+    expect(f.directoryPass).not.toHaveBeenCalled();
+  } finally { f.close(); }
+});
+
 it("reorders locale-equivalent directory labels after archiving the first member", async () => {
   const f = fixture();
   const labels = ["Caf\u00e9", "Cafe\u0301"];
