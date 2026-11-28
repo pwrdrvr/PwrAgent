@@ -534,11 +534,24 @@ it("binds evidence and the advisory packet to exactly the observed head/base pai
 });
 
 it.each([25, 50, 100])("reads one bounded page and one selected PR at a project size of %s", async (history) => {
-  const ports = collector(forgeFixture({ history }));
+  const fixture = forgeFixture({ history });
+  const rows = fixture.data.repository.pullRequests.nodes;
+  Object.assign(rows[0]!, { headRefOid: headOid, baseRefOid: older, baseRef: { target: { oid: baseOid } } });
+  Object.assign(rows[1]!, { headRefOid: headOid, baseRefOid: older });
+  Object.assign(rows[2]!, { headRepository: { id: "R_fork" }, headRefOid: headOid, baseRef: { target: { oid: baseOid } } });
+  const ports = collector(fixture);
   const result = await collectFactoryProject(request, ports);
   expect(result.pullRequests).toHaveLength(25);
   expect(result.truncated).toBe(history > 25);
+  expect(result.pullRequests[0]?.revision).toEqual({ headOid, baseOid });
+  expect(result.pullRequests[1]?.revision).toBeNull();
+  expect(result.pullRequests[2]?.revision).toBeUndefined();
   expect(ports.github).toHaveBeenCalledTimes(1);
+  expect(ports.github).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({
+    body: expect.objectContaining({
+      query: expect.stringContaining("headRefOid baseRefOid baseRef { target { oid } }"),
+    }),
+  }));
   expect(ports.resolveProject).toHaveBeenCalledTimes(1);
   expect(ports.cachedStatus).toHaveBeenCalledTimes(1);
 });

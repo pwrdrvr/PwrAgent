@@ -19,7 +19,7 @@ const CHECK_LIMIT = 64;
 const REVIEW_LIMIT = 8;
 const STATUS_MAX_AGE_MS = 60_000;
 
-const ROW = "number title state isDraft headRepository { id }";
+const ROW = "number title state isDraft headRepository { id } headRefOid baseRefOid baseRef { target { oid } }";
 const PROJECT_QUERY = `query FactoryProject($owner: String!, $name: String!, $limit: Int!) {
   repository(owner: $owner, name: $name) {
     id nameWithOwner
@@ -35,7 +35,7 @@ const SELECTION_QUERY = PROJECT_QUERY.replace(
 ).replace("id nameWithOwner", `id nameWithOwner
     selected: pullRequest(number: $number) {
       ${ROW}
-      headRefName baseRefName headRefOid baseRefOid baseRef { target { oid } } mergeCommit { oid }
+      headRefName baseRefName mergeCommit { oid }
       commits(last: 1) { nodes { commit {
         checkSuites(first: ${CHECK_LIMIT}) { pageInfo { hasNextPage } nodes { status workflowRun { id } } }
         oid statusCheckRollup {
@@ -144,12 +144,17 @@ function prRow(node: RecordValue, repository: FactoryProjectProjection["reposito
   if (!positiveInt(number, 2_147_483_647) || (state !== "OPEN" && state !== "CLOSED" && state !== "MERGED")) {
     throw new Error("GitHub returned an invalid pull request.");
   }
+  const firstParty = record(node.headRepository).id === repository.id;
+  const headOid = oid(node.headRefOid);
+  // GitHub can retain the PR's recorded base after its target branch advances.
+  const baseOid = state === "OPEN" ? oid(record(record(node.baseRef).target).oid) : oid(node.baseRefOid);
+  const revision = headOid && baseOid && headOid.length === baseOid.length ? { headOid, baseOid } : null;
   return {
     number, title: typeof node.title === "string" ? node.title.slice(0, 300) : "",
     lifecycle: state === "OPEN" ? "open" : state === "CLOSED" ? "closed" : "merged",
     url: `https://${HOST}/${repository.owner}/${repository.name}/pull/${number}`,
     draft: node.isDraft === true,
-    firstParty: record(node.headRepository).id === repository.id,
+    firstParty, revision: firstParty ? revision : undefined,
   };
 }
 
@@ -296,10 +301,7 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
   const node = record(data.selected);
   const pullRequest = prRow(node, repository);
   if (pullRequest.number !== selection.number) throw new Error("GitHub returned a different PR than requested.");
-  const headOid = oid(node.headRefOid);
-  // GitHub can retain the PR's recorded base after its target branch advances.
-  const baseOid = pullRequest.lifecycle === "open" ? oid(record(record(node.baseRef).target).oid) : oid(node.baseRefOid);
-  const revision = pullRequest.firstParty && headOid && baseOid && headOid.length === baseOid.length ? { headOid, baseOid } : undefined;
+  const revision = pullRequest.revision ?? undefined;
   const checks = revision ? checkObservations(node, revision.headOid, pullRequest.url)
     : { checks: [], checkContextsComplete: false, checksTruncated: false, checkRollup: undefined };
   const cache = revision ? cacheReceipt(await ports.cachedStatus(buildPullRequestStatusKey({
