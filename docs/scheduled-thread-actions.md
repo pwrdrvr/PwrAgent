@@ -255,11 +255,15 @@ the payload file, never in SQLite.
   composer queue nor messaging `/scheduled` shows one as a message.
 - **Mixed builds.** Waiting and dispatching notices use private SQLite
   statuses that pre-notice schedulers skip. A database trigger also protects
-  those rows from legacy history cleanup. The notice-capable scheduler
+  those rows from legacy history cleanup. When a notice ends, its payload
+  reference changes so an earlier cleanup scan cannot delete fresh history.
+  The notice-capable scheduler
   still lists them as `scheduled` or `dispatching` and owns their delivery
   and recovery. The upgrade converts waiting notices from the original
   notice build in one transaction. Update instances of that build too,
-  since they can still insert rows a pre-notice scheduler can claim.
+  since they can still insert rows a pre-notice scheduler can claim. If
+  you roll back to that original build, protected notices wait until you
+  reopen the profile with a build that recognizes them.
 
 ### Bounds
 

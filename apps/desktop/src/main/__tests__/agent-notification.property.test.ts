@@ -201,6 +201,20 @@ function legacyDueAction(db: StateDb, now: number): unknown {
   ).get(now);
 }
 
+function legacyHistoryScan(db: StateDb, cutoff: number): Array<{ action_id: string; payload_ref: string }> {
+  return db.raw.prepare(
+    `SELECT action_id, payload_ref FROM scheduled_thread_actions
+     WHERE status NOT IN ('held', 'scheduled', 'dispatching', 'queued') AND updated_at < ?`,
+  ).all(cutoff) as Array<{ action_id: string; payload_ref: string }>;
+}
+
+function legacyHistoryDelete(db: StateDb, row: { action_id: string; payload_ref: string }): number {
+  return db.raw.prepare(
+    `DELETE FROM scheduled_thread_actions WHERE action_id = ? AND payload_ref = ?
+     AND status NOT IN ('held', 'scheduled', 'dispatching', 'queued')`,
+  ).run(row.action_id, row.payload_ref).changes;
+}
+
 async function checkMixedBuildClaim(world: NoticeWorld, delayMinutes: number, lateBy: number): Promise<void> {
   const created = await world.send(THREADS[0]!, delayMinutes);
   if (!("id" in created)) throw new Error(created.refused);
@@ -360,25 +374,44 @@ describe("agent notices", () => {
         expect(legacyDueAction(upgraded, 100)).toBeUndefined();
         // A notice can wait longer than legacy history retention. The legacy
         // scheduler only deletes the payload when its DELETE changes a row.
-        const legacyCleanup = upgraded.raw.prepare(
-          `DELETE FROM scheduled_thread_actions
-           WHERE action_id = ? AND updated_at < ?
-             AND status NOT IN ('held', 'scheduled', 'dispatching', 'queued')`,
-        );
-        expect(legacyCleanup.run(noticeId, 99).changes).toBe(0);
+        const [stale] = legacyHistoryScan(upgraded, 99);
+        expect(stale?.action_id).toBe(noticeId);
+        expect(legacyHistoryDelete(upgraded, stale!)).toBe(0);
         store.cleanupTerminalBefore(99);
         const expected = expect.objectContaining({ id: noticeId, status: "scheduled", displayText: "Still waiting" });
         expect(store.listAgentNotifications({ deliveredSince: 99, limit: 10 })).toEqual([expected]);
         expect(store.listPendingWakes({ ...thread, endedLimit: 0 }).actions).toEqual([expected]);
         expect(store.listProjectionPage({ terminalUpdatedAfter: 99 }).actions).toEqual([expected]);
         expect(store.cancel(noticeId, 99)?.status).toBe("cancelled");
-        expect(legacyCleanup.run(noticeId, 100).changes).toBe(1);
+        expect(legacyHistoryDelete(upgraded, stale!)).toBe(0);
+        store.cleanupTerminalBefore(100);
+        expect(store.get(noticeId)).toBeUndefined();
       } finally {
         upgraded.close();
       }
     } finally {
       removeTempStateDbDir(temp.tempDir);
     }
+  });
+
+  it("keeps fresh notice history when a legacy scan ran before delivery", async () => {
+    await withWorld(async (world) => {
+      const createdAt = world.clock;
+      const day = 24 * 60 * MINUTE;
+      const delay = 31 * day;
+      const created = await world.send(THREADS[0]!, delay / MINUTE);
+      if (!("id" in created)) throw new Error(created.refused);
+
+      // Model the legacy scan and delete as separate operations. Only its
+      // scan checks age, so delivery must invalidate a previously read ref.
+      const [stale] = legacyHistoryScan(world.db, createdAt + day);
+      expect(stale?.action_id).toBe(created.id);
+      await world.tick(delay);
+      expect(world.deliveredCount(created.id)).toBe(1);
+      expect(legacyHistoryDelete(world.db, stale!)).toBe(0);
+      expect(world.store.listAgentNotifications({ deliveredSince: world.clock, limit: 10 }))
+        .toEqual([expect.objectContaining({ id: created.id, status: "started" })]);
+    });
   });
 
   it("deliver each notice at most once, on time, never after a cancel, and keep the operator's bounds", async () => {

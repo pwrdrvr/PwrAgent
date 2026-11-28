@@ -47,6 +47,7 @@ import {
 
 type StoredActionStatus = ScheduledThreadActionStatus | typeof NOTICE_SCHEDULED | typeof NOTICE_DISPATCHING;
 type DueActionRow = { action_id: string; scheduled_for: number };
+type PayloadReplacement = { previous?: string; next: string };
 
 type ScheduledThreadActionRow = {
   action_id: string;
@@ -994,7 +995,9 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
     now: number,
     protectedOwnerIds: ReadonlySet<string> = new Set(),
   ): ScheduledThreadAction[] {
-    return this.stateDb.raw.transaction(() => {
+    const payloadReplacements: PayloadReplacement[] = [];
+    const expiredClaim = { clearClaim: true, requireExpiredAt: now, payloadReplacements };
+    const recover = this.stateDb.raw.transaction(() => {
       const rows = this.stateDb.raw.prepare(
         `SELECT action_id, claim_owner, status, backend, thread_id, queue_entry_id
          FROM scheduled_thread_actions
@@ -1029,7 +1032,7 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
                   "PwrAgent stopped while this held action was being released. It was not sent again, because it may already have started. Check the thread before scheduling it again.",
               },
               now,
-              { clearClaim: true, requireExpiredAt: now },
+              expiredClaim,
             )
           : current?.manualReleaseRequired
           ? this.transition(
@@ -1037,7 +1040,7 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
               ["dispatching", "queued"],
               { status: "held", queueEntryId: undefined },
               now,
-              { clearClaim: true, requireExpiredAt: now },
+              expiredClaim,
             )
           : current?.origin === "agent" && row.status === "queued"
             // The in-memory queue may have started this follow-up just before
@@ -1052,7 +1055,7 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
                     "PwrAgent stopped while this follow-up waited behind another turn. It was not sent again, because it may already have started. Check the thread before scheduling it again.",
                 },
                 now,
-                { clearClaim: true, requireExpiredAt: now },
+                expiredClaim,
               )
           : row.status !== "queued"
             ? this.transition(
@@ -1064,18 +1067,29 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
                     "The scheduler lease expired while this action was being dispatched. Check the thread before scheduling it again.",
                 },
                 now,
-                { clearClaim: true, requireExpiredAt: now },
+                expiredClaim,
               )
             : this.transition(
                 row.action_id,
                 ["queued"],
                 { status: "scheduled", queueEntryId: undefined },
                 now,
-                { clearClaim: true, requireExpiredAt: now },
+                expiredClaim,
               );
         return updated ? [updated] : [];
       });
-    })();
+    });
+    let recovered: ScheduledThreadAction[];
+    try {
+      recovered = recover();
+    } catch (error) {
+      for (const { next } of payloadReplacements) this.payloadStore.delete(next);
+      throw error;
+    }
+    for (const { previous } of payloadReplacements) {
+      if (previous) this.payloadStore.delete(previous);
+    }
+    return recovered;
   }
 
   cleanupTerminalBefore(cutoff: number): void {
@@ -1120,6 +1134,8 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
       holder?: string;
       expectedOwner?: string;
       requireExpiredAt?: number;
+      /** The caller deletes superseded files after its enclosing transaction commits. */
+      payloadReplacements?: PayloadReplacement[];
     },
   ): ScheduledThreadAction | undefined {
     const current = this.get(id);
@@ -1128,7 +1144,13 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
     const expectedStoredStatuses = new Set(
       expectedStatuses.flatMap((status) => [status, storedStatus(current.kind, status)]),
     );
-    const updatesPayload = patch.manualReleaseRequired !== undefined;
+    // Legacy cleanup checks age only when it scans, then deletes by id
+    // and payload ref. Invalidate any ref it read while this notice was
+    // still protected by the active-notice delete trigger.
+    const endsNotice = current.kind === "notification"
+      && (current.status === "scheduled" || current.status === "dispatching")
+      && (updated.status === "started" || updated.status === "cancelled" || updated.status === "failed");
+    const updatesPayload = patch.manualReleaseRequired !== undefined || endsNotice;
     const previousPayloadRef = updatesPayload ? this.readPayloadRef(id) : undefined;
     const nextPayloadRef = updatesPayload
       ? this.payloadStore.write(id, payloadFromAction(updated))
@@ -1168,12 +1190,16 @@ export class ScheduledThreadActionStore implements ScheduledThreadActionStorage 
         if (nextPayloadRef) this.payloadStore.delete(nextPayloadRef);
         return undefined;
       }
-      if (previousPayloadRef) this.payloadStore.delete(previousPayloadRef);
-      return updated;
     } catch (error) {
       if (nextPayloadRef) this.payloadStore.delete(nextPayloadRef);
       throw error;
     }
+    if (nextPayloadRef && claim?.payloadReplacements) {
+      claim.payloadReplacements.push({ previous: previousPayloadRef, next: nextPayloadRef });
+    } else if (previousPayloadRef) {
+      this.payloadStore.delete(previousPayloadRef);
+    }
+    return updated;
   }
 
   private write(action: ScheduledThreadAction): void {
