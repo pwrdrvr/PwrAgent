@@ -50,6 +50,7 @@ import {
 } from "./StartingThreadRow";
 import { PendingThreadRow } from "./SubthreadDraftRow";
 import type { SubthreadLaunchpadDraft } from "../../lib/useThreadNavigation";
+import type { AnchoredMenuRequest } from "../chrome/anchored-menu-placement";
 
 type RecentsListProps = {
   presentationOrder?: NavigationPresentationOrder;
@@ -130,7 +131,7 @@ type RecentsListProps = {
   onOpenPullRequestContextMenu?: (
     thread: NavigationThreadSummary,
     pr: PrSummary,
-    position: { x: number; y: number; anchorTop?: number }
+    position: AnchoredMenuRequest
   ) => void;
   onPrefetchPullRequests?: (thread: NavigationThreadSummary) => void;
   onPrefetchGitWorkingState?: (thread: NavigationThreadSummary) => void;

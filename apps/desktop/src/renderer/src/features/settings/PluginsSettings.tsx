@@ -4316,7 +4316,13 @@ function McpServerRow(props: {
   const openMenu = (event: { currentTarget: HTMLButtonElement }) => {
     const rect = event.currentTarget.getBoundingClientRect();
     menuInvokerRef.current = event.currentTarget;
-    setMenuPosition({ x: rect.left, y: rect.bottom + 4, anchorTop: rect.top });
+    setMenuPosition({
+      x: rect.left,
+      y: rect.bottom + 4,
+      anchorTop: rect.top,
+      anchorLeft: rect.left,
+      anchorRight: rect.right,
+    });
   };
 
   return (

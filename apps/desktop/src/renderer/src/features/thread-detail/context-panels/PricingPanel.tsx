@@ -1569,6 +1569,8 @@ function PricingUsageActions(props: {
     const rect = trigger.getBoundingClientRect();
     setPosition({
       anchorTop: rect.top,
+      anchorLeft: rect.left,
+      anchorRight: rect.right,
       x: rect.right - 220,
       y: rect.bottom + 4,
     });
