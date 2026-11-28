@@ -1,4 +1,8 @@
 {
+  "research-resume-withdrawal-retry": {"commits": 5, "note": "One run stop fences admission, binds the exact resumed turn, records a failed interrupt, then records the successful retry and closes the run.", "observedWalBytes": 123600, "rowsChanged": 10, "statements": 11},
+  "research-resume-withdrawal-terminal": {"commits": 3, "note": "An exact terminal receipt records a failed worker, settles the item, and closes the run. Duplicate evidence adds no writes.", "observedWalBytes": 86520, "rowsChanged": 6, "statements": 7},
+  "research-resume-withdrawal-started": {"commits": 4, "note": "An exact queue admission binds and stops the resumed turn, settles the item, and closes the run. Duplicate evidence adds no writes.", "observedWalBytes": 107120, "rowsChanged": 8, "statements": 9},
+  "research-resume-withdrawal-cancelled": {"commits": 3, "note": "An exact queue cancellation releases the resume slot, settles the item, and closes the run. Duplicate evidence adds no writes.", "observedWalBytes": 86520, "rowsChanged": 6, "statements": 6},
   "factory-publication-create-refusal": {"commits": 2, "note": "One claim and one definitive refusal with a zero-write replay after restart.", "observedWalBytes": 28840, "rowsChanged": 2, "statements": 2},
   "factory-publication-create-recovery": {"commits": 2, "note": "A lost reply uses one claim and one eventual PR binding across concurrency, retry, and restart.", "observedWalBytes": 16480, "rowsChanged": 2, "statements": 2},
   "factory-publication-create": {"commits": 2, "note": "One durable claim and one immutable PR binding, with a zero-write replay after restart.", "observedWalBytes": 28840, "rowsChanged": 2, "statements": 2},

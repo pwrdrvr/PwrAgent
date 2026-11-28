@@ -1,4 +1,4 @@
-import { ResearchAdmissionRefused, type ResearchPorts, type ResearchService } from "@pwragent/owner-core/research-service";
+import { ResearchAdmissionRefused, type ResearchPorts, type ResearchService, type ResearchTurnOutcome } from "@pwragent/owner-core/research-service";
 import type {
   HandoffTaskResult,
   SendMessageToThreadResult,
@@ -8,6 +8,14 @@ import { getMainLogger } from "../log";
 import { createResearchAgentHandler, type ResearchAgentDecisionsAdapter } from "./research-runtime";
 
 const mainLog = getMainLogger("pwragent:main");
+
+function researchTerminalOutcome(status?: string, note?: string, method?: string): ResearchTurnOutcome {
+  return {
+    failed: status === "failed" || status === "turn/failed" || method === "turn/failed",
+    cancelled: status === "cancelled" || status === "interrupted" || status === "turn/cancelled" || method === "turn/cancelled",
+    note,
+  };
+}
 
 export function createResearchRegistryPorts(registry: DesktopBackendRegistry): Pick<ResearchPorts, "spawn" | "stop" | "notify" | "cancelQueued"> {
   return {
@@ -60,7 +68,7 @@ export function createResearchRegistryPorts(registry: DesktopBackendRegistry): P
 }
 
 export function bindResearchRegistry(
-  registry: DesktopBackendRegistry,
+  registry: Pick<DesktopBackendRegistry, "setResearchHandler" | "researchContextIsLive" | "onEvent">,
   research: ResearchService,
   enabled: () => boolean,
   decisions?: ResearchAgentDecisionsAdapter & { isReady?: () => Promise<boolean> },
@@ -74,8 +82,9 @@ export function bindResearchRegistry(
   return registry.onEvent((event) => {
     const method = event.notification.method;
     if (method === "thread/turnQueue/updated") {
-      const params = event.notification.params as { threadId?: string; queueEntryId?: string; status?: string; turnId?: string };
-      if (params.threadId && params.queueEntryId && params.status) void research.observeQueue({ backend: event.backend, threadId: params.threadId }, params.queueEntryId, params.status, params.turnId)
+      const params = event.notification.params as { threadId?: string; queueEntryId?: string; status?: string; turnId?: string; terminalStatus?: string; errorMessage?: string };
+      const outcome = params.status === "terminal" ? researchTerminalOutcome(params.terminalStatus, params.errorMessage) : undefined;
+      if (params.threadId && params.queueEntryId && params.status) void research.observeQueue({ backend: event.backend, threadId: params.threadId }, params.queueEntryId, params.status, params.turnId, outcome)
         .catch((error) => mainLog.warn("research queue reconciliation failed", { error: String(error) }));
       return;
     }
@@ -85,6 +94,6 @@ export function bindResearchRegistry(
     if (!params.threadId || !turnId) return;
     const target = { backend: event.backend, threadId: params.threadId };
     if (method === "turn/started") void research.observeStart(target, turnId).catch((error) => mainLog.warn("research worker cancellation failed", { error: String(error) }));
-    else research.observeEnd(target, turnId, { failed: method === "turn/failed" || params.turn?.status === "failed", note: params.turn?.error?.message });
+    else research.observeEnd(target, turnId, researchTerminalOutcome(params.turn?.status, params.turn?.error?.message, method));
   });
 }
