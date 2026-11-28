@@ -15,11 +15,13 @@ import { AgentToolMcpServer } from "../src/main/agent-tools/agent-tool-mcp-serve
 import { AgentToolRouter } from "../src/main/agent-tools/agent-tool-router";
 import {
   CODEX_AGENT_TOOL_GRANT,
+  CODEX_AGENT_TOOL_SERVER_NAME,
   readRegistrationPreface,
   type CodexAgentToolStdioConfig,
   type CodexIpcConnection,
 } from "../src/main/agent-tools/codex-agent-tool-ipc";
 import { buildCurrentTurnInputSourceTool } from "../src/main/agent-tools/current-turn-input-source-tool";
+import { buildCodexAgentToolsMcpConfig } from "../src/main/app-server/codex-thread-config";
 
 const tool = "get_current_turn_input_source";
 const deadline = 20_000;
@@ -242,17 +244,17 @@ async function realCodex(helper: string, codex: string, cwd: string) {
     appServer.notify("initialized");
     const registered = await owner.server.registerCodexClient({ backend: "codex" });
     const accepting = owner.accept();
-    const ready = appServer.waitForMcpStartup("pwragent_apps");
+    const ready = appServer.waitForMcpStartup(CODEX_AGENT_TOOL_SERVER_NAME);
     const starting = appServer.request<{ thread: { id: string } }>("thread/start", {
       cwd, ephemeral: true, approvalPolicy: "never", sandbox: "read-only",
-      config: { mcp_servers: { pwragent_apps: { required: true, enabled: true, ...registered.server } } },
+      config: buildCodexAgentToolsMcpConfig(registered),
     });
     const [started, readyThreadId] = await Promise.all([starting, ready, accepting]);
     const threadId = started.thread.id;
     assert.equal(readyThreadId, threadId);
     registered.bindThread(threadId);
     const idle = await appServer.request<{ isError?: boolean; structuredContent?: { code?: string } }>("mcpServer/tool/call", {
-      threadId, server: "pwragent_apps", tool, arguments: {}, _meta: { threadId },
+      threadId, server: CODEX_AGENT_TOOL_SERVER_NAME, tool, arguments: {}, _meta: { threadId },
     });
     assert.equal(idle.isError, true, "the real Codex call must be refused while the thread is idle");
     assert.equal(idle.structuredContent?.code, "forbidden");
