@@ -346,6 +346,32 @@ it("cancels a send waiting for catalog refresh without cancelling the provider s
 });
 
 describe("AcpAgentClient idle session close", () => {
+  it("releases a targeted idle session after an unrelated session starts", async () => {
+    const { client, transport } = await createClient();
+    await client.startSession({ cwd: "/repo", executionMode: "default" });
+    const siblingStarted = Promise.withResolvers<void>();
+    const finishSiblingStart = Promise.withResolvers<void>();
+    const request = transport.request.bind(transport);
+    vi.spyOn(transport, "request").mockImplementation(async (method, params, timeoutMs) => {
+      if (method !== "session/new") return await request(method, params, timeoutMs);
+      siblingStarted.resolve();
+      await finishSiblingStart.promise;
+      return { sessionId: "sibling" };
+    });
+    const sibling = client.startSession({ cwd: "/sibling", executionMode: "default" });
+    await siblingStarted.promise;
+    const release = client.closeIdleSessions({ idleMs: 0, sessionId: "grok-session" });
+    try {
+      expect(transport.methods()).not.toContain("session/close");
+    } finally {
+      finishSiblingStart.resolve();
+      await sibling;
+    }
+    await expect(release).resolves.toEqual(["grok-session"]);
+    expect(transport.requests.filter(({ method }) => method === "session/close").map(({ params }) => params?.sessionId))
+      .toEqual(["grok-session"]);
+  });
+
   it("closes a session idle past the grace period, once", async () => {
     const { client, transport } = await createClient();
     await client.startSession({ cwd: "/repo", executionMode: "default" });

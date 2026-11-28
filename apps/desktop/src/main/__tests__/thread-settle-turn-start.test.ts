@@ -250,16 +250,22 @@ it("unsubscribes a settled Codex thread only while the owner has no pending appr
   expect(threadRequests()).not.toContain("thread/archive");
 });
 
-it("closes only the targeted idle ACP sessions, including when two share a process", async () => {
+it("serializes bulk ACP closes on one worker and rechecks queued targets", async () => {
   const backend = "acp:grok";
   const transport = new FakeAcpAgentTransport({
     initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } } },
   });
   let nextSession = 0;
+  const firstCloseStarted = Promise.withResolvers<void>();
+  const finishFirstClose = Promise.withResolvers<void>();
   const request = transport.request.bind(transport);
   // Preserve the initialize response and assign separate IDs on this worker.
   vi.spyOn(transport, "request").mockImplementation(async (method, params, timeoutMs) => {
     const response = await request(method, params, timeoutMs);
+    if (method === "session/close" && params?.sessionId === "session-1") {
+      firstCloseStarted.resolve();
+      await finishFirstClose.promise;
+    }
     return method === "session/new" ? { sessionId: `session-${++nextSession}` } : response;
   });
   let store: AcpSessionStore;
@@ -273,24 +279,38 @@ it("closes only the targeted idle ACP sessions, including when two share a proce
     createAcpClient: () => new AcpAgentClient({ backendId: backend, transport, store }),
   });
   close = fixture.close;
-  const { registry, workspace } = fixture;
+  const { registry, overlayStore, workspace } = fixture;
   const start = async () => await registry.startThread({ backend, cwd: workspace });
   const first = await start();
   const second = await start();
   const busy = await start();
+  const unsettled = await start();
   await start(); // An untargeted idle session shares the same ACP worker.
-  transport.emitSessionUpdate(busy.threadId, {
-    sessionUpdate: "background_tasks", tasks: [{ status: "running" }],
-  });
-
-  await Promise.all([first, second, busy].map((ref) => registry.releaseSettledThreadSession(ref)));
-  expect(transport.requests.filter(({ method }) => method === "session/close").map(({ params }) => params?.sessionId))
-    .toEqual([first.threadId, second.threadId]);
+  const targets = [first, second, busy, unsettled];
+  overlayStore.setThreadsSettled({ threads: targets, settled: true, at: 1 });
+  const closes = () => transport.requests
+    .filter(({ method }) => method === "session/close").map(({ params }) => params?.sessionId);
+  const releasing = Promise.all(targets.map((ref) => registry.releaseSettledThreadSession(ref)));
+  let closesBeforeFirstFinished: ReturnType<typeof closes>;
+  try {
+    await firstCloseStarted.promise;
+    closesBeforeFirstFinished = closes();
+    overlayStore.setThreadsSettled({ threads: [unsettled], settled: false, at: 2 });
+    transport.emitSessionUpdate(busy.threadId, {
+      sessionUpdate: "background_tasks", tasks: [{ status: "running" }],
+    });
+  } finally {
+    finishFirstClose.resolve();
+    await releasing;
+  }
+  expect(closesBeforeFirstFinished).toEqual([first.threadId]);
+  expect(closes()).toEqual([first.threadId, second.threadId]);
   expect(transport.requests.map(({ method }) => method)).not.toContain("session/archive");
 });
 
-it("closes Claude's idle query immediately once its background task is done", async () => {
+it("preserves Claude's follow-up when Settle lands after a background task completes", async () => {
   const finishTask = Promise.withResolvers<void>();
+  const startFollowUp = Promise.withResolvers<void>();
   const finishStream = Promise.withResolvers<void>();
   const closeQuery = vi.fn(() => finishStream.resolve());
   const fixture = await startDesktopOwnerFixture({
@@ -307,6 +327,11 @@ it("closes Claude's idle query immediately once its background task is done", as
         yield { type: "result", subtype: "success", is_error: false, result: "Done" } as SDKMessage;
         await finishTask.promise;
         yield { type: "system", subtype: "task_notification", task_id: "task", status: "completed", output_file: "", summary: "done" } as SDKMessage;
+        await startFollowUp.promise;
+        yield { type: "system", subtype: "session_state_changed", state: "running" } as SDKMessage;
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "follow-up", content: [{ type: "text", text: "The task finished." }] } } as SDKMessage;
+        yield { type: "result", subtype: "success", is_error: false, result: "The task finished." } as SDKMessage;
+        yield { type: "system", subtype: "session_state_changed", state: "idle" } as SDKMessage;
         await finishStream.promise;
       })(), {
         close: closeQuery,
@@ -319,9 +344,14 @@ it("closes Claude's idle query immediately once its background task is done", as
   owner.registry = registry;
   const ref = await registry.startThread({ backend: "claude", cwd: workspace });
   const completed = Promise.withResolvers<void>();
+  const followUpCompleted = Promise.withResolvers<void>();
   const taskEnded = Promise.withResolvers<void>();
+  let completions = 0;
   registry.onEvent(({ notification }) => {
-    if (notification.method === "turn/completed") completed.resolve();
+    if (notification.method === "turn/completed") {
+      if (++completions === 1) completed.resolve();
+      else followUpCompleted.resolve();
+    }
     if (notification.method === "thread/backgroundTasks/updated"
       && Array.isArray(notification.params.tasks) && notification.params.tasks.length === 0) taskEnded.resolve();
   });
@@ -333,12 +363,21 @@ it("closes Claude's idle query immediately once its background task is done", as
 
     finishTask.resolve();
     await taskEnded.promise;
+    const release = vi.spyOn(registry, "releaseSettledThreadSession");
     const { setLocalThreadSettled } = await import("../app-server/thread-settle-service");
     await expect(setLocalThreadSettled({ ...ref, settled: true }))
       .resolves.toMatchObject({ settledAt: expect.any(Number) });
-    await vi.waitFor(() => expect(closeQuery).toHaveBeenCalledOnce());
+    expect(release).toHaveBeenCalledOnce();
+    await release.mock.results[0]?.value;
+    expect(closeQuery).not.toHaveBeenCalled();
+
+    startFollowUp.resolve();
+    await followUpCompleted.promise;
+    expect(closeQuery).toHaveBeenCalledOnce();
+    expect((await fixture.overlayStore.getThreadOverlayState(ref))?.settledAt).toBeUndefined();
   } finally {
     finishTask.resolve();
+    startFollowUp.resolve();
     finishStream.resolve();
   }
 });

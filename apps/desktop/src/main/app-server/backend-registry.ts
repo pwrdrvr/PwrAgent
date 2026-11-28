@@ -12365,9 +12365,10 @@ export class DesktopBackendRegistry {
       if (backend === "codex") {
         await this.codexRuntimeSupervisor.releaseCodexThreadNow(threadId, isBusy);
       } else if (isAcpBackendId(backend)) {
-        await this.acpBackend.closeIdleSessionNow(backend, threadId, isBusy);
+        await this.acpBackend.closeSettledSession(backend, threadId, isBusy, async () =>
+          (await this.overlayStore.getThreadOverlayState(ref))?.settledAt !== undefined);
       } else if (backend === "claude" && !isBusy()) {
-        await this.claudeBackend.releaseIdleSession(threadId);
+        this.claudeBackend.releaseIdleSession(threadId);
       }
     } catch (error) {
       backendRegistryLog.warn("settled thread session release failed", {

@@ -1179,15 +1179,11 @@ export class ClaudeBackend {
     if (!live.turn) live.wake.wake();
   }
 
-  /** End an idle query during the grace period for a task's follow-up. */
-  async releaseIdleSession(threadId: string): Promise<void> {
+  /** Wake the query's normal idle exit once any task follow-up has settled. */
+  releaseIdleSession(threadId: string): void {
     const live = this.sessions.get(threadId);
-    if (!live || live.closing || this.hasActiveOperation(threadId) || this.processHoldsWork(live)) return;
-    if (live.sessionState !== undefined && live.sessionState !== "idle") return;
-    // Claim the close before yielding. A new turn waits for cleanup, then resumes.
-    live.closing = true;
+    if (!live || live.closing || live.released || this.hasActiveOperation(threadId) || !this.sessionSettled(live)) return;
     live.wake.wake();
-    await live.done;
   }
 
   async readThread(threadId: string, options?: Pick<AppServerReadThreadRequest, "before" | "includeTurns" | "limit"> & {
@@ -1926,21 +1922,20 @@ export class ClaudeBackend {
     let failure: string | undefined;
     const iterator = live.query![Symbol.asyncIterator]();
     try {
-      while (!live.closing) {
+      for (;;) {
         const pending = iterator.next();
         // A wake can close the session while this read waits. Closing the
         // query then rejects it, which nothing else observes.
         pending.catch(() => {});
         let step: IteratorResult<SDKMessage, void> | typeof CLAUDE_WAKE;
         while ((step = await Promise.race([pending, live.wake.promise])) === CLAUDE_WAKE) {
-          if (live.closing) break;
           live.wake = claudeWakeSignal();
           // Claude did not answer a Stop in time. End the turn here; the
           // session stays up for its tasks.
           if (live.turn?.abandoned) await this.endTurn(live, live.turn);
           if (!live.turn && this.sessionSettled(live)) break;
         }
-        if (live.closing || step === CLAUDE_WAKE || step.done) break;
+        if (step === CLAUDE_WAKE || step.done) break;
         const message = step.value;
         live.messageSeq += 1;
         const topLevel = (message.type === "assistant" || message.type === "stream_event") && !message.parent_tool_use_id;

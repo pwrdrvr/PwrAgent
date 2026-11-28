@@ -2575,15 +2575,22 @@ export class AcpBackendAdapter {
   }
 
   /** Release one session on its current process, without starting a worker. */
-  async closeIdleSessionNow(
+  async closeSettledSession(
     backend: AcpBackendId,
     sessionId: string,
     isSessionBusy: () => boolean,
+    isStillSettled: () => Promise<boolean>,
   ): Promise<void> {
     if (this.closed) return;
     const entry = this.findSessionOwner(backend, sessionId);
     if (!entry || entry.client.disconnected || entry.disposePromise) return;
-    await entry.client.closeIdleSessions?.({ idleMs: 0, sessionId, isSessionBusy });
+    await entry.client.closeIdleSessions?.({
+      idleMs: 0,
+      sessionId,
+      isStillSettled,
+      isSessionBusy: () => this.closed || Boolean(entry.disposePromise)
+        || this.findSessionOwner(backend, sessionId) !== entry || isSessionBusy(),
+    });
   }
 
   /**
