@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
+  copyFile,
   mkdir,
   mkdtemp,
   readFile,
@@ -777,6 +778,46 @@ describe("ensureManagedCodexRuntime", () => {
     }
   });
 
+  it.each([
+    { sharedChannel: "latest", sharedCheckedAt: 200, valid: true, useShared: true },
+    { sharedChannel: "latest", sharedCheckedAt: 50, valid: true, useShared: false },
+    { sharedChannel: "latest", sharedCheckedAt: 200, valid: false, useShared: false },
+    { sharedChannel: "prerelease", sharedCheckedAt: 200, valid: true, useShared: false },
+  ] as const)(
+    "reuses the newest valid Latest receipt with a $sharedChannel shared receipt checked at $sharedCheckedAt (valid=$valid)",
+    async ({ sharedChannel, sharedCheckedAt, valid, useShared }) => {
+      const rootDir = await temporaryRoot();
+      const trackedVersion = "0.171.0-pwragent.5";
+      const trackedTag = `pwragent-v${trackedVersion}`;
+      const sharedVersion = "0.163.0-pwragent.1";
+      const sharedTag = `pwragent-v${sharedVersion}`;
+      await writeManagedCache(rootDir, { channel: "latest", tag: trackedTag, version: trackedVersion });
+      await copyFile(
+        path.join(rootDir, "managed-release.json"),
+        path.join(rootDir, "managed-release.latest.json"),
+      );
+      // Older PwrAgent writes only the shared receipt. A later selection can
+      // be a downgrade, so the oracle compares receipt times, not versions.
+      await writeManagedCache(rootDir, {
+        channel: sharedChannel, tag: sharedTag, version: sharedVersion, checkedAt: sharedCheckedAt,
+      });
+      if (!valid) await rm(path.join(rootDir, "versions", sharedTag, "codex"));
+
+      const network = vi.fn(async () => new Response("offline", { status: 503 }));
+      const options = {
+        arch: "x64", channel: "latest", checkMode: "ttl", fetch: network, now: () => 201,
+        platform: "linux", probeVersion: versionByTag({ [trackedTag]: trackedVersion }, sharedVersion),
+        rootDir,
+      } as const;
+      const expectedTag = useShared ? sharedTag : trackedTag;
+      await expect(ensureManagedCodexRuntime(options)).resolves.toMatchObject({ metadata: { tag: expectedTag } });
+      await expect(retainManagedCodexCommand(
+        path.join(rootDir, "versions", expectedTag, "codex"), options,
+      )).resolves.toBeUndefined();
+      expect(network).not.toHaveBeenCalled();
+    },
+  );
+
   it("checks the new track after an in-flight check for the other one", async () => {
     // A track switch can land while the old track's check is still running.
     // Joining that check would hand the switch the build the operator left.
@@ -987,6 +1028,62 @@ describe("ensureManagedCodexRuntime", () => {
       command: path.join(rootDir, "versions", tag, "codex"),
       metadata: expect.objectContaining({ channel: "prerelease", tag }),
     })));
+  });
+
+  it("does not publish a different fallback after a rate-limited Latest background check", async () => {
+    const rootDir = await temporaryRoot();
+    const promotedVersion = "0.163.0-pwragent.1";
+    const promotedTag = `pwragent-v${promotedVersion}`;
+    const unpromotedVersion = "0.171.0-pwragent.5";
+    const unpromotedTag = `pwragent-v${unpromotedVersion}`;
+    await writeManagedCache(rootDir, { channel: "prerelease", tag: promotedTag, version: promotedVersion });
+
+    const lookupEntered = Promise.withResolvers<void>();
+    const finishLookup = Promise.withResolvers<void>();
+    const onBackgroundUpdate = vi.fn(async () => undefined);
+    let sharedReceiptReplaced = false;
+    const probe = versionByTag({ [promotedTag]: promotedVersion }, unpromotedVersion);
+    const options = {
+      arch: "x64",
+      channel: "latest",
+      checkMode: "ttl",
+      fetch: async (input: string | URL | Request) => {
+        if (String(input) === MANAGED_CODEX_RELEASES_URL) {
+          lookupEntered.resolve();
+          await finishLookup.promise;
+          return new Response(null, { status: 429 });
+        }
+        return new Response(`<link href="https://github.com/pwrdrvr/codex/releases/tag/${unpromotedTag}"/>`);
+      },
+      now: () => 101,
+      onBackgroundUpdate,
+      platform: "linux",
+      probeVersion: async (command: string) => {
+        if (!sharedReceiptReplaced) {
+          sharedReceiptReplaced = true;
+          // The running profile already read the promoted receipt. Model a
+          // legacy Prerelease profile publishing its new install before re-check.
+          await writeManagedCache(rootDir, {
+            channel: "prerelease", tag: unpromotedTag, version: unpromotedVersion,
+          });
+        }
+        return await probe(command);
+      },
+      rootDir,
+    } as const;
+
+    try {
+      await expect(ensureManagedCodexRuntime(options)).resolves.toMatchObject({
+        metadata: { tag: promotedTag },
+      });
+      await lookupEntered.promise;
+      const completedCheck = ensureManagedCodexRuntime({ ...options, waitForUpdate: true });
+      finishLookup.resolve();
+      await completedCheck;
+      expect(onBackgroundUpdate).not.toHaveBeenCalled();
+    } finally {
+      finishLookup.resolve();
+    }
   });
 
   it("preserves a runtime marked by the current process while pruning", async () => {
@@ -1488,7 +1585,7 @@ async function writeFakeBundle(
 
 async function writeManagedCache(
   rootDir: string,
-  params: { channel?: "latest" | "prerelease"; tag: string; version: string },
+  params: { channel?: "latest" | "prerelease"; checkedAt?: number; tag: string; version: string },
 ): Promise<void> {
   const versionRoot = path.join(rootDir, "versions", params.tag);
   await writeFakeBundle(versionRoot, "linux");
@@ -1497,7 +1594,7 @@ async function writeManagedCache(
     `${JSON.stringify({
       asset: `pwragent-codex-${params.version}-linux-x86_64.tar.gz`,
       ...(params.channel ? { channel: params.channel } : {}),
-      checkedAt: 100,
+      checkedAt: params.checkedAt ?? 100,
       installedAt: 100,
       repository: "pwrdrvr/codex",
       schemaVersion: 1,

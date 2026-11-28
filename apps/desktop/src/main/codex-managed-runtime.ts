@@ -151,7 +151,7 @@ type ManagedCodexRuntimeOptions = {
   fetch?: typeof globalThis.fetch;
   isProcessAlive?: (pid: number) => boolean;
   now?: () => number;
-  /** The result of a TTL re-check started while serving the cached build. */
+  /** The build confirmed for the selected track by a background TTL re-check. */
   onBackgroundUpdate?: (runtime: ManagedCodexRuntime) => Promise<void>;
   platform?: NodeJS.Platform;
   probeVersion?: (command: string) => Promise<string>;
@@ -212,10 +212,15 @@ type ParsedSemver = {
   prerelease: string[];
 };
 
+type ManagedCodexCheckResult = {
+  kind: "confirmed" | "fallback";
+  runtime: ManagedCodexRuntime;
+};
+
 const processChecks = new Set<string>();
 const activeChecks = new Map<string, {
   channel: DesktopUpdateChannel;
-  check: Promise<ManagedCodexRuntime>;
+  check: Promise<ManagedCodexCheckResult>;
 }>();
 const retryChecksAfter = new Map<string, number>();
 const markedRuntimeCommands = new Map<string, string>();
@@ -285,11 +290,10 @@ export async function ensureManagedCodexRuntime(
         )
         && now >= (retryChecksAfter.get(rootDir) ?? 0)
       ) {
-        void ensureManagedCodexRuntime({
-          ...options,
-          waitForUpdate: true,
-        }).then(async (runtime) => {
-          if (!options.signal?.aborted) await options.onBackgroundUpdate?.(runtime);
+        void checkManagedCodexRuntime(rootDir, options).then(async (result) => {
+          if (result.kind === "confirmed" && !options.signal?.aborted) {
+            await options.onBackgroundUpdate?.(result.runtime);
+          }
         }).catch((error) => {
           managedCodexLog.warn("managed_codex_background_update_failed", {
             error: error instanceof Error ? error.message : String(error),
@@ -300,6 +304,13 @@ export async function ensureManagedCodexRuntime(
       return active;
     }
   }
+  return (await checkManagedCodexRuntime(rootDir, options)).runtime;
+}
+
+async function checkManagedCodexRuntime(
+  rootDir: string,
+  options: ManagedCodexRuntimeOptions,
+): Promise<ManagedCodexCheckResult> {
   const channel = options.channel ?? MANAGED_CODEX_BUILD_CHANNEL_DEFAULT;
   for (
     let existing = activeChecks.get(rootDir);
@@ -315,7 +326,7 @@ export async function ensureManagedCodexRuntime(
     // Let it finish, then check this track.
     await existing.check.catch(() => undefined);
   }
-  const check = ensureManagedCodexRuntimeInner(rootDir, options)
+  const check = runManagedCodexCheck(rootDir, channel, options)
     .finally(() => {
       if (activeChecks.get(rootDir)?.check === check) {
         activeChecks.delete(rootDir);
@@ -325,14 +336,14 @@ export async function ensureManagedCodexRuntime(
   return await check;
 }
 
-async function ensureManagedCodexRuntimeInner(
+async function runManagedCodexCheck(
   rootDir: string,
+  channel: DesktopUpdateChannel,
   options: ManagedCodexRuntimeOptions,
-): Promise<ManagedCodexRuntime> {
+): Promise<ManagedCodexCheckResult> {
   const now = options.now?.() ?? Date.now();
   const cached = await readCachedRuntime(rootDir, options);
   const checkMode = options.checkMode ?? "ttl";
-  const channel = options.channel ?? MANAGED_CODEX_BUILD_CHANNEL_DEFAULT;
   if (
     !(cached && isCachedForOtherTrack(cached, options))
     && (
@@ -347,7 +358,10 @@ async function ensureManagedCodexRuntimeInner(
     if (!cached) {
       throw new Error("No verified managed Codex runtime is installed.");
     }
-    return await activateRuntime(rootDir, cached, options);
+    return {
+      kind: cached.metadata.channel === channel ? "confirmed" : "fallback",
+      runtime: await activateRuntime(rootDir, cached, options),
+    };
   }
 
   processChecks.add(rootDir);
@@ -392,11 +406,10 @@ async function ensureManagedCodexRuntimeInner(
       // Nothing new to fetch: the check ends quietly instead of leaving a
       // "Checking" strip up for a build that was already installed.
       progress.idle();
-      return await activateRuntime(
-        rootDir,
-        { ...installed, metadata },
-        options,
-      );
+      return {
+        kind: "confirmed",
+        runtime: await activateRuntime(rootDir, { ...installed, metadata }, options),
+      };
     }
     const runtime = await installRelease(
       rootDir,
@@ -414,7 +427,7 @@ async function ensureManagedCodexRuntimeInner(
     });
     const active = await activateRuntime(rootDir, runtime, options);
     progress.ready(runtime.metadata.tag);
-    return active;
+    return { kind: "confirmed", runtime: active };
   } catch (error) {
     managedCodexLog.warn("managed_codex_runtime_update_failed", {
       channel,
@@ -433,7 +446,7 @@ async function ensureManagedCodexRuntimeInner(
       if (!options.signal?.aborted) {
         retryChecksAfter.set(rootDir, now + MANAGED_CODEX_RETRY_BACKOFF_MS);
       }
-      return await activateRuntime(rootDir, cached, options);
+      return { kind: "fallback", runtime: await activateRuntime(rootDir, cached, options) };
     }
     throw error;
   }
@@ -1683,8 +1696,33 @@ async function readCachedRuntime(
   options: ManagedCodexRuntimeOptions,
 ): Promise<ManagedCodexRuntime | undefined> {
   const channel = options.channel ?? MANAGED_CODEX_BUILD_CHANNEL_DEFAULT;
-  return await readRuntimeReceipt(rootDir, trackReceiptName(channel), options)
-    ?? await readRuntimeReceipt(rootDir, "managed-release.json", options);
+  const [tracked, shared] = await Promise.all([
+    readRuntimeReceiptMetadata(rootDir, trackReceiptName(channel)),
+    readRuntimeReceiptMetadata(rootDir, "managed-release.json"),
+  ]);
+  // An older PwrAgent can write a newer shared receipt for this track. Use
+  // the most recently checked selection, which may be a version downgrade.
+  const sharedIsNewer = shared?.channel === channel
+    && typeof shared.checkedAt === "number"
+    && typeof tracked?.checkedAt === "number"
+    && shared.checkedAt > tracked.checkedAt;
+  const [preferred, fallback] = sharedIsNewer ? [shared, tracked] : [tracked, shared];
+  return await validateRuntimeReceipt(rootDir, preferred, options)
+    ?? await validateRuntimeReceipt(rootDir, fallback, options);
+}
+
+async function readRuntimeReceiptMetadata(
+  rootDir: string,
+  receipt: string,
+): Promise<Partial<ManagedCodexMetadata> | undefined> {
+  try {
+    const metadata = JSON.parse(
+      await readFile(path.join(rootDir, receipt), "utf8"),
+    ) as Partial<ManagedCodexMetadata> | null;
+    return metadata ?? undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 async function readRuntimeReceipt(
@@ -1693,12 +1731,19 @@ async function readRuntimeReceipt(
   options: ManagedCodexRuntimeOptions,
   expectedTag?: string,
 ): Promise<ManagedCodexRuntime | undefined> {
+  const metadata = await readRuntimeReceiptMetadata(rootDir, receipt);
+  return await validateRuntimeReceipt(rootDir, metadata, options, expectedTag);
+}
+
+async function validateRuntimeReceipt(
+  rootDir: string,
+  metadata: Partial<ManagedCodexMetadata> | undefined,
+  options: ManagedCodexRuntimeOptions,
+  expectedTag?: string,
+): Promise<ManagedCodexRuntime | undefined> {
   try {
-    const metadata = JSON.parse(
-      await readFile(path.join(rootDir, receipt), "utf8"),
-    ) as Partial<ManagedCodexMetadata>;
     if (
-      metadata.schemaVersion !== MANAGED_CODEX_METADATA_VERSION
+      metadata?.schemaVersion !== MANAGED_CODEX_METADATA_VERSION
       || metadata.repository !== MANAGED_CODEX_REPOSITORY
       || typeof metadata.tag !== "string"
       || !isManagedCodexTagEligible(metadata.tag)
@@ -1818,14 +1863,8 @@ async function pruneSupersededVersions(
   const entries = await readdir(versionsRoot, { withFileTypes: true });
   const trackTags = await Promise.all(
     (["latest", "prerelease"] as const).map(async (channel) => {
-      try {
-        const metadata = JSON.parse(
-          await readFile(path.join(rootDir, trackReceiptName(channel)), "utf8"),
-        ) as Partial<ManagedCodexMetadata>;
-        return readMetadataTag(metadata.tag);
-      } catch {
-        return undefined;
-      }
+      const metadata = await readRuntimeReceiptMetadata(rootDir, trackReceiptName(channel));
+      return readMetadataTag(metadata?.tag);
     }),
   );
   const superseded = entries
