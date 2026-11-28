@@ -20,47 +20,57 @@ export function ownerTakesSettle(capabilities: readonly string[] | undefined): b
 }
 
 /**
- * Whether a row offers Settle at all. Roots only. In this instance's own
- * windows (`windowOwnerTakesSettle` undefined) a local row always does and a
- * peer's row does while that peer is connected and takes Settle. In a peer's
- * window, the window's owner decides for every row.
+ * Whether a row offers Settle at all: any ordinary thread, a sub-thread
+ * included; a provider's native sub-agent is not the operator's to file. In
+ * this instance's own windows (`windowOwnerTakesSettle` undefined) a local
+ * row always does and a peer's row does while that peer is connected and
+ * takes Settle. In a peer's window, the window's owner decides for every row.
  */
 export function threadSettleOffered(
-  thread: Pick<NavigationThreadSummary, "parentThreadId" | "codexNativeSubAgent" | "federation">,
+  thread: Pick<NavigationThreadSummary, "codexNativeSubAgent" | "federation">,
   windowOwnerTakesSettle?: boolean,
 ): boolean {
-  if (thread.parentThreadId || thread.codexNativeSubAgent !== undefined) return false;
+  if (thread.codexNativeSubAgent !== undefined) return false;
   if (windowOwnerTakesSettle !== undefined) return windowOwnerTakesSettle;
   return !thread.federation
     || (thread.federation.peerStatus === "connected" && ownerTakesSettle(thread.federation.capabilities));
 }
 
 /** Why Settle is refused for a thread right now, or undefined when it is allowed. */
-export type ThreadSettleRefusal = "subthread" | "running" | "queued";
+export type ThreadSettleRefusal = "running" | "queued" | "subthread-working";
+
+type ThreadSettleWork = Pick<NavigationThreadSummary, "threadStatus" | "hasActiveSubAgent" | "hasBackgroundTasks" | "queuedTurns">;
 
 /**
- * Settle files a root thread away. It is refused while the thread needs the
- * operator or is doing work: a live turn (which is also where an approval or
- * question waits), a running sub-agent or background task, or a queued send.
- * Refusing never stops or cancels anything.
+ * Settle files a thread away with its whole tray. It is refused while the
+ * thread or any thread in its tray needs the operator or is doing work: a
+ * live turn (which is also where an approval or question waits), a running
+ * sub-agent or background task, or a queued send. Refusing never stops or
+ * cancels anything. A window passes the descendants it has loaded; the owner
+ * checks them all.
  */
 export function threadSettleRefusal(
-  thread: Pick<NavigationThreadSummary, "parentThreadId" | "threadStatus" | "hasActiveSubAgent" | "hasBackgroundTasks" | "queuedTurns">,
+  thread: ThreadSettleWork,
+  descendants: Iterable<ThreadSettleWork> = [],
 ): ThreadSettleRefusal | undefined {
-  if (thread.parentThreadId) return "subthread";
-  if (isNavigationThreadRunning(thread)) return "running";
-  if ((thread.queuedTurns?.length ?? 0) > 0) return "queued";
+  const busy = (candidate: ThreadSettleWork) => isNavigationThreadRunning(candidate)
+    ? "running" : (candidate.queuedTurns?.length ?? 0) > 0 ? "queued" : undefined;
+  const own = busy(thread);
+  if (own) return own;
+  for (const descendant of descendants) {
+    if (busy(descendant)) return "subthread-working";
+  }
   return undefined;
 }
 
 export function threadSettleRefusalText(refusal: ThreadSettleRefusal): string {
   switch (refusal) {
-    case "subthread":
-      return "Sub-threads are settled with their parent";
     case "running":
       return "Working now; settle it once it is idle";
     case "queued":
       return "Has a queued message waiting to send";
+    case "subthread-working":
+      return "A sub-thread is working or has a queued message";
   }
 }
 

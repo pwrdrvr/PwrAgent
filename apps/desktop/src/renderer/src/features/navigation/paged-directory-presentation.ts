@@ -3,13 +3,18 @@ import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 import type { NavigationQueryPage, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { comparePinnedThreads, isPinnedThread } from "@pwragent/shared/thread-pins";
 
-/** A root filed in its project's Settled section; a pin wins if both are ever stored. */
+/** A thread with its own settle; a pin wins if both are ever stored. */
 export function isSettledThread(thread: Pick<NavigationThreadSummary, "pinnedRank" | "settledAt">): boolean {
   return thread.settledAt !== undefined && !thread.pinnedRank;
 }
 import type { NavigationDirectoryView } from "../../lib/navigation-loaded-rows";
 import type { NavigationWindowQueriesState } from "../../lib/navigation-window-queries";
 import { navigationThreadSelectionKey } from "../../lib/navigation-query-state";
+
+/** A row's children still in its tray: the owner counts those settled apart from it separately. */
+function trayChildCount(row: Pick<NavigationQueryPage["entries"][number]["row"], "ordinaryChildCount" | "settledChildCount">): number {
+  return row.ordinaryChildCount - (row.settledChildCount ?? 0);
+}
 export type PagedDirectoryPresentation = {
   directoryPinnedThreads: NavigationThreadSummary[];
   unpinnedThreads: NavigationThreadSummary[];
@@ -61,7 +66,7 @@ function projectPagedDirectoryChildren<Row>(
       directories.set(query.directoryKey, directory);
     }
     for (const { row } of resource.state.page?.entries ?? []) {
-      directory.ordinaryChildCounts.set(navigationThreadSelectionKey(row.ref), row.ordinaryChildCount);
+      directory.ordinaryChildCounts.set(navigationThreadSelectionKey(row.ref), trayChildCount(row));
     }
     for (const entry of presentation.get(resource.id) ?? []) {
       if (entry.placement.kind !== "child") continue;
@@ -130,7 +135,7 @@ export function buildPagedDirectoryPresentation(params: {
   const ordinaryChildCounts = new Map(children.ordinaryChildCounts);
   for (const id of [`directory-pins:${params.directory.key}`, `directory:${params.directory.key}`, `directory-settled:${params.directory.key}`]) {
     for (const { row } of params.resources.get(id)?.state.page?.entries ?? []) {
-      ordinaryChildCounts.set(navigationThreadSelectionKey(row.ref), row.ordinaryChildCount);
+      ordinaryChildCounts.set(navigationThreadSelectionKey(row.ref), trayChildCount(row));
     }
   }
   const directoryPinnedThreads = roots.filter(isPinnedThread);
@@ -153,7 +158,8 @@ export function buildPagedDirectoryPresentation(params: {
   const directoryThreadsCollapsed = params.directory.directoryThreadsCollapsed === true
     || ((params.directory.pinnedRootCount ?? 0) > 0
       && params.directory.unpinnedRootCount !== undefined
-      && params.directory.unpinnedRootCount - directorySettledRootCount === 0);
+      && params.directory.unpinnedRootCount
+        - (params.directory.settledUnpinnedRootCount ?? directorySettledRootCount) === 0);
   const unpinnedThreads = directoryThreadsCollapsed ? [] : roots.filter((thread) => !isPinnedThread(thread) && !isSettledThread(thread));
   const settledCollapsed = directorySettledRootCount === 0 || params.directory.settledCollapsed !== false;
   const settledThreads = settledCollapsed ? [] : settledRoots.filter(isSettledThread);
@@ -176,7 +182,7 @@ export function buildPagedDirectoryPresentation(params: {
       ...selectedSettledThreads, ...settledThreads].map(threadSummaryIdentityKey));
     for (const entry of selected.entries) {
       const key = navigationThreadSelectionKey(entry.row.ref);
-      if (!ordinaryChildCounts.has(key)) ordinaryChildCounts.set(key, entry.row.ordinaryChildCount);
+      if (!ordinaryChildCounts.has(key)) ordinaryChildCounts.set(key, trayChildCount(entry.row));
       if (entry.placement.kind !== "child") continue;
       const parentKey = navigationThreadSelectionKey(entry.placement.parent);
       if (!visibleParents.has(parentKey)) continue;
@@ -187,11 +193,26 @@ export function buildPagedDirectoryPresentation(params: {
       }
     }
   }
+  // Each row's live summary decides whether a child left its tray for
+  // Settled, so settling or unsettling a sub-thread moves it before the next
+  // read. A settled thread's tray keeps its settled children.
+  const inSettled = new Set<string>();
+  const pendingSettled = [...selectedSettledThreads, ...settledThreads].map(threadSummaryIdentityKey);
+  while (pendingSettled.length) {
+    const key = pendingSettled.pop()!;
+    if (inSettled.has(key)) continue;
+    inSettled.add(key);
+    for (const child of childThreadsByParentKey.get(key) ?? []) pendingSettled.push(threadSummaryIdentityKey(child));
+  }
+  if ([...childThreadsByParentKey].some(([parentKey, rows]) => !inSettled.has(parentKey) && rows.some(isSettledThread))) {
+    childThreadsByParentKey = new Map([...childThreadsByParentKey].map(([parentKey, rows]) =>
+      [parentKey, inSettled.has(parentKey) ? rows : rows.filter((row) => !isSettledThread(row))]));
+  }
   return {
     directoryPinnedThreads, unpinnedThreads, selectedUnpinnedThreads, childThreadsByParentKey,
     ownerChildOrder: children.ownerChildOrder, ordinaryChildCounts, directoryThreadsCollapsed,
     directoryUnpinnedThreadCount: (params.directory.unpinnedThreadCount ?? params.directory.unpinnedRootCount ?? 0)
-      - directorySettledThreadCount,
+      - (directorySettledRootCount > 0 ? params.directory.settledUnpinnedThreadCount ?? directorySettledThreadCount : 0),
     settledThreads, selectedSettledThreads, settledCollapsed, directorySettledThreadCount,
   };
 }

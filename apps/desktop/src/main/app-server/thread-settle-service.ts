@@ -8,7 +8,10 @@ import {
   type SettleDirectoryUnpinnedResponse,
 } from "@pwragent/shared/contracts/thread-settle";
 import { buildThreadIdentityKey, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
-import { listNavigationDirectoryUnpinnedRoots } from "@pwragent/owner-core/navigation-query-projection";
+import {
+  listNavigationDirectoryUnpinnedRoots,
+  navigationThreadDescendantsResolver,
+} from "@pwragent/owner-core/navigation-query-projection";
 import {
   getDesktopBackendRegistry,
   getExistingDesktopBackendRegistry,
@@ -20,9 +23,10 @@ type ThreadRef = { backend: AppServerBackendKind; threadId: string };
 
 /**
  * Settle and Unsettle on a thread this desktop owns, for its own windows or
- * for a peer. Settle files a root away in its project's Settled section: it
- * clears the pin and marks the thread read in one commit, then releases its
- * live session. It never archives at the harness. Refused, it changes
+ * for a peer. Settle files a thread and its tray away in its project's
+ * Settled section: it clears the pin and marks the thread read in one
+ * commit, then releases its live session. It never archives at the harness.
+ * Refused while the thread or any thread in its tray is working, it changes
  * nothing and says why.
  */
 export async function setLocalThreadSettled(
@@ -34,6 +38,8 @@ export async function setLocalThreadSettled(
   if (request.settled) {
     const busy = registry.threadSettleBusy(ref);
     if (busy) return { ...ref, refusal: busy };
+    const index = await loadLocalNavigationQueryIndex({ callerReason: "settle-thread", registry });
+    if (trayBusy(navigationThreadDescendantsResolver(index)(ref))) return { ...ref, refusal: "subthread-working" };
   }
   const write = async () => getDesktopOverlayStore().setThreadsSettled({
     threads: [{ ...ref, ...(request.seenUpdatedAt !== undefined ? { seenUpdatedAt: request.seenUpdatedAt } : {}) }],
@@ -65,11 +71,11 @@ export async function settleLocalDirectoryUnpinned(
     registry,
   });
   const roots = listNavigationDirectoryUnpinnedRoots(index, request.directoryKey);
+  const descendantsOf = navigationThreadDescendantsResolver(index);
   const idle: NavigationThreadSummary[] = [];
   let skippedBusy = 0;
   for (const root of roots) {
-    const ref = { backend: root.source, threadId: root.id };
-    if (threadSettleRefusal(root) || registry.threadSettleBusy(ref)) skippedBusy += 1;
+    if (trayBusy([root, ...descendantsOf({ backend: root.source, threadId: root.id })])) skippedBusy += 1;
     else idle.push(root);
   }
   const candidates = idle.slice(0, SETTLE_DIRECTORY_UNPINNED_MAX_THREADS).map((thread) => ({
@@ -93,6 +99,13 @@ export async function settleLocalDirectoryUnpinned(
     void registry.releaseSettledThreadSession(thread).catch(() => {});
   }
   return { directoryKey: request.directoryKey, candidates, skippedBusy, settled: changed.length };
+}
+
+/** Any of these threads is working or has a queued send, by its summary or this owner's live records. */
+function trayBusy(threads: readonly NavigationThreadSummary[]): boolean {
+  const registry = getDesktopBackendRegistry();
+  return threads.some((thread) => threadSettleRefusal(thread) !== undefined
+    || registry.threadSettleBusy({ backend: thread.source, threadId: thread.id }) !== undefined);
 }
 
 async function announceSettleChanges(

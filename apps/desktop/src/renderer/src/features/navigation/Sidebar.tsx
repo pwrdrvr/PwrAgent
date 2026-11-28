@@ -269,6 +269,34 @@ type ThreadContextMenuPosition = {
  * decide whether to render the affordance at all, and a wrapper whose backing
  * prop has gone away must no-op rather than call `undefined`.
  */
+/** The loaded threads in a row's tray, at any depth, within the 32-level group budget. */
+function loadedDescendants(
+  thread: NavigationThreadSummary,
+  threadsByKey: ReadonlyMap<string, NavigationThreadSummary>,
+): NavigationThreadSummary[] {
+  const children = new Map<string, NavigationThreadSummary[]>();
+  for (const [key, candidate] of threadsByKey) {
+    const parentKey = candidate.parentThreadId ? resolveThreadParentKey(candidate, threadsByKey) : undefined;
+    if (!parentKey || parentKey === key) continue;
+    const siblings = children.get(parentKey) ?? [];
+    siblings.push(candidate);
+    children.set(parentKey, siblings);
+  }
+  const result: NavigationThreadSummary[] = [];
+  const seen = new Set([threadSummaryIdentityKey(thread)]);
+  let level = [...seen];
+  for (let depth = 0; depth < 32 && level.length; depth += 1) {
+    level = level.flatMap((key) => (children.get(key) ?? []).filter((child) => {
+      const childKey = threadSummaryIdentityKey(child);
+      if (seen.has(childKey)) return false;
+      seen.add(childKey);
+      result.push(child);
+      return true;
+    }).map(threadSummaryIdentityKey));
+  }
+  return result;
+}
+
 function useStableRowCallback<Args extends unknown[], Result>(
   operation: ((...args: Args) => Result) | undefined,
 ): ((...args: Args) => Result) | undefined {
@@ -3713,13 +3741,14 @@ function SidebarContent(props: SidebarProps) {
       && props.onReorderThreadPins,
   );
   // Settle sits right below the pin items. A settled row offers Unsettle in
-  // its place. Settle waits while the thread is working or has a queued
-  // send, and says so.
+  // its place. Settle files the row's tray with it, so it waits while the
+  // thread or a loaded sub-thread is working or has a queued send, and says
+  // so. The owner checks the whole tray again when asked.
   const contextMenuCanSettle = Boolean(
     contextMenuPinThread && !contextMenuIsBulk && threadCanSettle(contextMenuPinThread),
   );
   const contextMenuSettleRefusal = contextMenuCanSettle && contextMenuPinThread!.settledAt === undefined
-    ? threadSettleRefusal(contextMenuPinThread!)
+    ? threadSettleRefusal(contextMenuPinThread!, loadedDescendants(contextMenuPinThread!, navigationThreadByKey))
     : undefined;
   const contextMenuHasCreationActions =
     contextMenuCanCreateSubthread || contextMenuCanFork;

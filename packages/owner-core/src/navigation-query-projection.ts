@@ -595,6 +595,73 @@ function directoryParentResolver(
   };
 }
 
+/**
+ * Where Settle files each thread of one project. A thread is in Settled when
+ * it or an ancestor in the project is settled, so a settled thread's tray
+ * goes with it. A thread settled while its parent is not is drawn as its own
+ * row at the top of Settled. Its parent link is never edited, so Unsettle
+ * returns it to the tray it left. A pin wins over a settle on one thread.
+ */
+type DirectorySettleSections = {
+  inSettled: (thread: NavigationThreadSummary) => boolean;
+  /** Settled while its parent in the project is not. */
+  detached: (thread: NavigationThreadSummary) => boolean;
+  /** The parent a section draws the thread under. */
+  displayParent: (thread: NavigationThreadSummary) => NavigationIdentity | undefined;
+};
+
+function directorySettleSections(
+  members: readonly NavigationThreadSummary[],
+  parentOf: (thread: NavigationThreadSummary) => NavigationIdentity | undefined,
+): DirectorySettleSections {
+  const byKey = new Map(members.map((thread) => [threadKey(thread), thread]));
+  const parentThreadOf = (thread: NavigationThreadSummary) => {
+    const parent = parentOf(thread);
+    return parent ? byKey.get(identityKey(parent)) : undefined;
+  };
+  const settled = new Map<NavigationThreadSummary, boolean>();
+  const inSettled = (thread: NavigationThreadSummary): boolean => {
+    // Walk up to the first answered or settled thread, within the 32-level
+    // group budget, then answer the whole chain: each is a descendant of it.
+    const chain = new Set<NavigationThreadSummary>();
+    let current: NavigationThreadSummary | undefined = thread;
+    let result = false;
+    while (current && chain.size < 32 && !chain.has(current)) {
+      const known = settled.get(current);
+      if (known !== undefined) {
+        result = known;
+        break;
+      }
+      chain.add(current);
+      if (isSettledDirectoryRoot(current)) {
+        result = true;
+        break;
+      }
+      current = parentThreadOf(current);
+    }
+    for (const visited of chain) settled.set(visited, result);
+    return settled.get(thread) ?? result;
+  };
+  const detached = (thread: NavigationThreadSummary): boolean => {
+    if (!isSettledDirectoryRoot(thread)) return false;
+    const parent = parentThreadOf(thread);
+    return parent !== undefined && !inSettled(parent);
+  };
+  return {
+    inSettled,
+    detached,
+    displayParent: (thread) => detached(thread) ? undefined : parentOf(thread),
+  };
+}
+
+/** The directory parent, except for a thread settled apart from its tray. */
+function directorySettleParentResolver(
+  members: readonly NavigationThreadSummary[],
+  parentCandidates: ReadonlyMap<string, readonly NavigationThreadSummary[]>,
+): (thread: NavigationThreadSummary) => NavigationIdentity | undefined {
+  return directorySettleSections(members, directoryParentResolver(members, parentCandidates)).displayParent;
+}
+
 function directoryMemberThreads(
   directory: NavigationDirectorySummary | undefined,
   threadsByLegacyKey: ReadonlyMap<string, NavigationThreadSummary>,
@@ -622,6 +689,46 @@ export function listNavigationDirectoryUnpinnedRoots(
     .filter((thread) => !thread.federation && isOrdinaryThread(thread) && !parentOf(thread)
       && thread.pinnedRank === undefined && thread.settledAt === undefined)
     .sort(compareDirectoryMembers);
+}
+
+/**
+ * Lists every thread in a local thread's tray, at any depth, that this owner
+ * holds: what Settle files away with it. Within the 32-level group budget.
+ * Build once per index and ask for as many threads as needed.
+ */
+export function navigationThreadDescendantsResolver(
+  index: NavigationQueryIndex,
+): (ref: { backend: NavigationThreadSummary["source"]; threadId: string }) => NavigationThreadSummary[] {
+  const parentCandidates = buildParentCandidates(index);
+  const children = new Map<string, NavigationThreadSummary[]>();
+  for (const thread of index.threads) {
+    if (thread.federation) continue;
+    const parent = parentIdentity(thread, parentCandidates);
+    if (!parent || parent.ownerInstanceId) continue;
+    const key = identityKey(parent);
+    const siblings = children.get(key) ?? [];
+    siblings.push(thread);
+    children.set(key, siblings);
+  }
+  return (ref) => {
+    const result: NavigationThreadSummary[] = [];
+    const seen = new Set<string>([identityKey({ backend: ref.backend, threadId: ref.threadId })]);
+    let level = [...seen];
+    for (let depth = 0; depth < 32 && level.length; depth += 1) {
+      const next: string[] = [];
+      for (const key of level) {
+        for (const child of children.get(key) ?? []) {
+          const childKey = threadKey(child);
+          if (seen.has(childKey)) continue;
+          seen.add(childKey);
+          result.push(child);
+          next.push(childKey);
+        }
+      }
+      level = next;
+    }
+    return result;
+  };
 }
 
 function matchesDirectoryKey(index: NavigationQueryIndex, directory: NavigationDirectorySummary, key: string): boolean {
@@ -824,6 +931,7 @@ function projectStackMemberships(thread: Pick<NavigationThreadSummary, "stacks" 
 function projectNavigationRow(params: {
   childCount: number;
   viewerChildCount?: number;
+  settledChildCount?: number;
   needsInput: boolean;
   repositories: ReadonlyMap<string, RepositoryIdentity>;
   thread: NavigationThreadSummary & { nativeSubAgentCount?: number };
@@ -909,6 +1017,7 @@ function projectNavigationRow(params: {
       ? { parentThreadInstanceId: thread.parentThreadInstanceId }
       : {}),
     ordinaryChildCount: params.childCount,
+    ...(params.settledChildCount ? { settledChildCount: params.settledChildCount } : {}),
     ...(params.viewerChildCount !== undefined ? { viewerChildCount: params.viewerChildCount } : {}),
     nativeSubAgentGroupPresent: nativeSubAgentCount > 0,
     ...(nativeSubAgentCount > 0 ? { nativeSubAgentCount } : {}),
@@ -1021,8 +1130,8 @@ export function navigationDirectoryGitRevisions(status: NavigationDirectoryGitSt
 }
 
 /**
- * A root filed in its project's Settled section. A pin wins if both are ever
- * stored, so a thread is never in two sections.
+ * A thread with its own settle. A pin wins if both are ever stored, so a
+ * thread is never in two sections.
  */
 export function isSettledDirectoryRoot(thread: Pick<NavigationThreadSummary, "pinnedRank" | "settledAt">): boolean {
   return thread.pinnedRank === undefined && thread.settledAt !== undefined;
@@ -1051,26 +1160,31 @@ function buildDirectoryRows(params: {
       }
     }
     const pinnedRootCount = rootThreads.filter((thread) => thread.pinnedRank).length;
+    const sections = directorySettleSections(memberThreads, parentOf);
     // Count the complete unpinned forest once, without loading child pages.
-    // A child's own pin does not move it out of its root's section, and a
-    // settled root's subtree is filed with it.
-    const pending = rootThreads.filter((thread) => !thread.pinnedRank)
-      .map((thread) => ({ thread, settled: isSettledDirectoryRoot(thread) }));
+    // A child's own pin does not move it out of its root's section.
+    const pending = rootThreads.filter((thread) => !thread.pinnedRank);
     const visited = new Set<string>();
     let unpinnedThreadCount = 0;
-    let settledThreadCount = 0;
+    let settledUnpinnedThreadCount = 0;
     while (pending.length) {
-      const { thread, settled } = pending.pop()!;
+      const thread = pending.pop()!;
       const key = threadKey(thread);
       if (visited.has(key)) continue;
       visited.add(key);
       if (isOrdinaryThread(thread)) {
         unpinnedThreadCount += 1;
-        if (settled) settledThreadCount += 1;
+        if (sections.inSettled(thread)) settledUnpinnedThreadCount += 1;
       }
-      for (const child of children.get(key) ?? []) pending.push({ thread: child, settled });
+      pending.push(...children.get(key) ?? []);
     }
-    const settledRootCount = rootThreads.filter(isSettledDirectoryRoot).length;
+    // Settled draws each settled thread whose parent stays out as its own row,
+    // including a sub-thread settled from a pinned tray.
+    const ordinaryMembers = memberThreads.filter(isOrdinaryThread);
+    const settledRootCount = ordinaryMembers.filter((thread) =>
+      sections.inSettled(thread) && !sections.displayParent(thread)).length;
+    const settledThreadCount = ordinaryMembers.filter(sections.inSettled).length;
+    const settledUnpinnedRootCount = rootThreads.filter(isSettledDirectoryRoot).length;
     const gitStatus = projectDirectoryGitStatus(directory.gitStatus);
     // A checkout reads its own remotes; a placeholder carries the peer's.
     const repositoryKey = directory.gitStatus?.originRepository ?? directory.repositoryKey;
@@ -1094,7 +1208,9 @@ function buildDirectoryRows(params: {
       pinnedRootCount,
       unpinnedRootCount: rootThreads.length - pinnedRootCount,
       unpinnedThreadCount,
-      ...(settledRootCount ? { settledRootCount, settledThreadCount } : {}),
+      ...(settledRootCount
+        ? { settledRootCount, settledThreadCount, settledUnpinnedRootCount, settledUnpinnedThreadCount }
+        : {}),
       ...(directory.latestUpdatedAt !== undefined
         ? { latestUpdatedAt: directory.latestUpdatedAt }
         : {}),
@@ -1433,7 +1549,11 @@ function selectQueryThreads(params: {
     const candidates = params.childrenByParent
       ? params.childrenByParent.get(key) ?? [] : params.index.threads;
     params.onWork?.("tray-candidates", candidates.length);
+    // A tray outside Settled leaves out each child settled apart from it.
+    const sections = members && query.settled === "exclude"
+      ? directorySettleSections([...members], directoryParentResolver([...members], params.parentCandidates)) : undefined;
     const children = candidates.filter((thread) => (!members || members.has(thread))
+      && !sections?.detached(thread)
       && (params.childrenByParent !== undefined || (isOrdinaryThread(thread)
         && childParentKey(thread, params.parentCandidates) === key)));
     return sortSubthreadSummaries(parent ?? {}, children);
@@ -1509,12 +1629,12 @@ function selectQueryThreads(params: {
     const disclosedParents = new Set(query.disclosedParentThreadKeys ?? []);
     const members = directoryMemberThreads(directory, params.threadsByLegacyKey);
     const parentOf = directoryParentResolver(members, params.parentCandidates);
+    const sections = query.settled === undefined ? undefined : directorySettleSections(members, parentOf);
     return members
       .filter((thread) => {
-        const parent = parentOf(thread);
+        if (sections && sections.inSettled(thread) !== (query.settled === "only")) return false;
+        const parent = sections ? sections.displayParent(thread) : parentOf(thread);
         if (parent) return disclosedParents.has(buildThreadIdentityKey(parent.backend, parent.threadId));
-        if (query.settled !== undefined
-          && isSettledDirectoryRoot(thread) !== (query.settled === "only")) return false;
         return query.roots === "pinned" ? thread.pinnedRank !== undefined
           : query.roots === "unpinned" ? thread.pinnedRank === undefined : true;
       })
@@ -1557,8 +1677,10 @@ function selectQueryThreads(params: {
   const selected = new Map<string, NavigationThreadSummary>();
   const visiting = new Set<string>();
   const directory = queryDirectory(params);
+  // Selection in Directories stops at a thread settled apart from its tray:
+  // Settled draws it as its own row.
   const parentOf = query.ancestryScope === "directory"
-    ? directoryParentResolver(directoryMemberThreads(directory, params.threadsByLegacyKey), params.parentCandidates) : undefined;
+    ? directorySettleParentResolver(directoryMemberThreads(directory, params.threadsByLegacyKey), params.parentCandidates) : undefined;
   const addWithAncestry = (thread: NavigationThreadSummary): void => {
     const key = threadKey(thread);
     if (selected.has(key) || visiting.has(key)) return;
@@ -1813,15 +1935,18 @@ export function explainMissingNavigationAnchor(params: {
   if (!directory) return "directory-not-indexed";
   const threadsByLegacyKey = buildThreadsByLegacyKey(params.index);
   if (!directory.threadKeys.some((key) => threadsByLegacyKey.get(key) === thread)) return "other-directory";
-  const parent = directoryParentResolver(directoryMemberThreads(directory, threadsByLegacyKey), buildParentCandidates(params.index))(thread);
+  const members = directoryMemberThreads(directory, threadsByLegacyKey);
+  const parentOf = directoryParentResolver(members, buildParentCandidates(params.index));
+  const sections = query.settled === undefined ? undefined : directorySettleSections(members, parentOf);
+  if (query.settled === "exclude" && sections?.inSettled(thread)) return "settled";
+  if (query.settled === "only" && !sections?.inSettled(thread)) return "unsettled";
+  const parent = sections ? sections.displayParent(thread) : parentOf(thread);
   if (parent) {
     return query.disclosedParentThreadKeys?.includes(buildThreadIdentityKey(parent.backend, parent.threadId))
       ? "ref-mismatch" : "child";
   }
   if (query.roots === "unpinned" && thread.pinnedRank !== undefined) return "pinned";
   if (query.roots === "pinned" && thread.pinnedRank === undefined) return "unpinned";
-  if (query.settled === "exclude" && isSettledDirectoryRoot(thread)) return "settled";
-  if (query.settled === "only" && !isSettledDirectoryRoot(thread)) return "unsettled";
   return "ref-mismatch";
 }
 
@@ -2136,6 +2261,19 @@ export function projectNavigationQuery(params: {
     ? directoryMemberThreads(scopedDirectory, threadsByLegacyKey)
     : undefined;
   const directoryParentOf = directoryMembers ? directoryParentResolver(directoryMembers, parentCandidates) : undefined;
+  // A query that splits out Settled draws a thread settled apart from its
+  // tray as its own row, and tells its parent how many children left.
+  const settleMembers = (query.kind === "directory" && query.settled !== undefined)
+    || (query.kind === "exact" && query.ancestryScope === "directory") ? directoryMembers
+    : query.kind === "children" && query.settled === "exclude" && scopedMembers ? [...scopedMembers] : undefined;
+  const settleParentOf = settleMembers && (directoryParentOf ?? directoryParentResolver(settleMembers, parentCandidates));
+  const settleSections = settleMembers && settleParentOf ? directorySettleSections(settleMembers, settleParentOf) : undefined;
+  const settledChildCounts = new Map<string, number>();
+  for (const member of settleSections ? settleMembers! : []) {
+    if (!isOrdinaryThread(member) || !settleSections!.detached(member)) continue;
+    const key = identityKey(settleParentOf!(member)!);
+    settledChildCounts.set(key, (settledChildCounts.get(key) ?? 0) + 1);
+  }
   const homeProjects = query.kind === "group-members"
     ? buildHomeProjects(params.index.directories, threadsByLegacyKey) : undefined;
   // Exact metadata batches can contain only some mounted siblings. Keep the
@@ -2173,11 +2311,12 @@ export function projectNavigationQuery(params: {
     const parent = parentIdentity(thread, parentCandidates);
     const placementParent = attentionMemberKeys && parent && !attentionMemberKeys.has(identityKey(parent))
       ? undefined
-      : directoryParentOf ? directoryParentOf(thread)
+      : directoryParentOf ? (settleSections?.displayParent ?? directoryParentOf)(thread)
       : query.kind === "exact" && query.includeAncestry
       ? availableParentIdentity(thread, parentCandidates, params.index.coverage) : parent;
     const identity = threadKey(thread);
     const childCount = childCountByParent.get(identity) ?? 0;
+    const settledChildCount = settledChildCounts.get(identity);
     const viewerChildCount = params.request.inventory === "viewer" && navigationIdentity(thread).ownerInstanceId
       ? viewerChildCountByParent.get(identity) ?? 0 : undefined;
     const needsInput = threadNeedsInput(thread, params.index);
@@ -2185,9 +2324,10 @@ export function projectNavigationQuery(params: {
     const homeProject = homeProjects?.get(thread);
     const old = previousSources?.entries.get(thread);
     const row = old && old.row.ordinaryChildCount === childCount && old.row.viewerChildCount === viewerChildCount
+      && old.row.settledChildCount === settledChildCount
       && old.row.needsInput === needsInput && old.row.parentThreadInstanceId === parentOwner
       && isDeepStrictEqual(old.row.homeProject, homeProject) ? old.row : projectNavigationRow({
-        childCount, viewerChildCount, needsInput, repositories, homeProject,
+        childCount, viewerChildCount, settledChildCount, needsInput, repositories, homeProject,
         thread: parentOwner && !thread.parentThreadInstanceId ? { ...thread, parentThreadInstanceId: parentOwner } : thread,
         checkoutProject: query.kind === "star-map" ? starMapProjectForThread(thread, prepared) : checkoutProjectForThread(thread, checkoutProjects),
         omitPullRequests: omitPullRequests || defer,

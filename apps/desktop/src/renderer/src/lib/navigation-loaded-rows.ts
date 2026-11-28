@@ -21,6 +21,8 @@ export type NavigationDirectoryView = Pick<NavigationDirectoryRow,
   unpinnedThreadCount?: number;
   settledRootCount?: number;
   settledThreadCount?: number;
+  settledUnpinnedRootCount?: number;
+  settledUnpinnedThreadCount?: number;
   latestUpdatedAt?: number;
   launchpadPresent?: boolean;
   launchpadBackend?: NavigationDirectoryRow["launchpadBackend"];

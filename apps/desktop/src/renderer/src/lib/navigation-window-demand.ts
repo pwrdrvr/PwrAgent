@@ -155,13 +155,18 @@ export function buildNavigationWindowDemand(params: {
       : { kind: "lens", lens: params.browseMode },
     params.browseMode === "attention" ? NAVIGATION_QUERY_MAX_PAGE_ROWS : undefined));
   }
+  const settledDirectoryKeys = new Set(params.directories
+    .filter((directory) => (directory.settledRootCount ?? 0) > 0).map((directory) => directory.key));
   for (const parent of params.disclosedParents ?? []) {
     const directoryKey = params.browseMode === "directories"
       ? params.disclosedParentDirectoryKeys?.get(navigationIdentityKey(parent)) : undefined;
     if (directoryKey) {
       // The serving inventory owns this directory's mounted membership. A
       // parent's native owner can have different paths and other projects.
-      demand.set(`children:${navigationIdentityKey(parent)}`, request({ kind: "children", parent, directoryKey }));
+      // A tray leaves out each child settled apart from it, which Settled
+      // draws; a project with nothing settled asks what it always has.
+      demand.set(`children:${navigationIdentityKey(parent)}`, request({ kind: "children", parent, directoryKey,
+        ...(settledDirectoryKeys.has(directoryKey) ? { settled: "exclude" as const } : {}) }));
       continue;
     }
     demand.set(`children:${navigationIdentityKey(parent)}`, { ...request({ kind: "children", parent }),

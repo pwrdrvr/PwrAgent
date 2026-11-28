@@ -14,8 +14,9 @@ import {
  * Who offers Settle. Settle is the owner's state, so a row offers it only
  * when its owner holds Settle (`thread_settle_snooze`) and lets this machine
  * change its sidebar (`thread_navigation`). A peer that is not connected
- * cannot answer, an older peer has no Settle, and a sub-thread is settled
- * with its root. In a peer's own window, that peer is the owner of every row.
+ * cannot answer, and an older peer has no Settle. Any ordinary thread can be
+ * settled, a sub-thread included; a provider's native sub-agent cannot. In a
+ * peer's own window, that peer is the owner of every row.
  */
 
 const STATES: FederationConnectionState[] = [
@@ -52,7 +53,7 @@ function thread(spec: Row) {
 
 /** The rule as a table, written without the implementation's helpers. */
 function oracle(spec: Row): boolean {
-  if (spec.sub !== "root") return false;
+  if (spec.sub === "native-sub-agent") return false;
   const takes = (caps: FederationCapability[] | undefined) =>
     (caps ?? []).includes("thread_settle_snooze") && (caps ?? []).includes("thread_navigation");
   if (spec.windowOwner !== null) return takes(spec.windowOwner);
@@ -71,7 +72,8 @@ describe("Settle across federation", () => {
   it("covers each corner of the matrix", () => {
     const both: FederationCapability[] = ["thread_settle_snooze", "thread_navigation"];
     expect(threadSettleOffered({})).toBe(true);
-    expect(threadSettleOffered({ parentThreadId: "r" })).toBe(false);
+    expect(threadSettleOffered({ parentThreadId: "r" } as never)).toBe(true);
+    expect(threadSettleOffered({ codexNativeSubAgent: { depth: 1 } as never })).toBe(false);
     const peer = (peerStatus: FederationConnectionState, capabilities?: FederationCapability[]) => ({
       federation: { ref: {} as never, instanceLabel: "Peer", peerStatus, ...(capabilities ? { capabilities } : {}) },
     });
@@ -85,10 +87,28 @@ describe("Settle across federation", () => {
     expect(threadSettleOffered(peer("disconnected"), true)).toBe(true);
   });
 
-  it("refuses Settle for sub-threads, working threads and queued sends", () => {
-    expect(threadSettleRefusal({ parentThreadId: "r" })).toBe("subthread");
+  it("refuses Settle while the thread or anything in its tray is working", () => {
+    const work = fc.record({
+      threadStatus: fc.option(fc.constantFrom("idle", "active", "notLoaded"), { nil: undefined }),
+      hasActiveSubAgent: fc.option(fc.boolean(), { nil: undefined }),
+      hasBackgroundTasks: fc.option(fc.boolean(), { nil: undefined }),
+      queued: fc.boolean(),
+    }).map(({ queued, ...spec }) => ({ ...spec, ...(queued ? { queuedTurns: [{}] } : {}) }) as never);
+    const busy = (thread: { threadStatus?: string; hasActiveSubAgent?: boolean; hasBackgroundTasks?: boolean;
+      queuedTurns?: unknown[] }) => thread.threadStatus === "active" || thread.hasActiveSubAgent === true
+      || thread.hasBackgroundTasks === true || (thread.queuedTurns?.length ?? 0) > 0;
+    fc.assert(fc.property(work, fc.array(work, { maxLength: 4 }), (thread, descendants) => {
+      const refusal = threadSettleRefusal(thread, descendants);
+      // The thread's own work names itself first; any tray work refuses too.
+      expect(refusal === undefined).toBe(!busy(thread) && !descendants.some(busy));
+      if (busy(thread)) expect(["running", "queued"]).toContain(refusal);
+      else if (descendants.some(busy)) expect(refusal).toBe("subthread-working");
+    }));
+    expect(threadSettleRefusal({ parentThreadId: "r" } as never)).toBeUndefined();
     expect(threadSettleRefusal({ threadStatus: "active" })).toBe("running");
     expect(threadSettleRefusal({ queuedTurns: [{}] } as never)).toBe("queued");
+    expect(threadSettleRefusal({}, [{}, { threadStatus: "active" }])).toBe("subthread-working");
+    expect(threadSettleRefusal({}, [{ queuedTurns: [{}] } as never])).toBe("subthread-working");
     expect(threadSettleRefusal({})).toBeUndefined();
   });
 

@@ -2512,6 +2512,12 @@ export type NavigationRow = {
   ordinaryChildCount: number;
   /** Viewer inventory only: children whose owner differs from this mounted parent. */
   viewerChildCount?: number;
+  /**
+   * Of `ordinaryChildCount`, the children settled apart from this row's tray
+   * and drawn in the project's Settled section. Sent only on a Directories
+   * query that splits out Settled.
+   */
+  settledChildCount?: number;
   nativeSubAgentGroupPresent: boolean;
   nativeSubAgentCount?: number;
   subthreadsCollapsed?: boolean;
@@ -2594,13 +2600,18 @@ export type NavigationDirectoryRow = {
    */
   unpinnedThreadCount?: number;
   /**
-   * Settled roots, a subset of `unpinnedRootCount`: a settled thread is never
-   * pinned. Absent, or zero, draws no Settled section. An owner that predates
-   * Settle never sends it, and its viewers list every unpinned root together.
+   * Rows at the top of the Settled section: each settled root, and each
+   * sub-thread settled while its parent is not. Absent, or zero, draws no
+   * Settled section. An owner that predates Settle never sends it, and its
+   * viewers list every unpinned root together.
    */
   settledRootCount?: number;
-  /** Ordinary threads under settled roots, including all descendants; a subset of `unpinnedThreadCount`. */
+  /** Ordinary threads in the Settled section, including all descendants. */
   settledThreadCount?: number;
+  /** Settled roots: the part of `unpinnedRootCount` that Settled holds. */
+  settledUnpinnedRootCount?: number;
+  /** The part of `unpinnedThreadCount` that Settled holds. */
+  settledUnpinnedThreadCount?: number;
   latestUpdatedAt?: number;
   pinnedRank?: string;
   directoryThreadsCollapsed?: boolean;
@@ -2697,12 +2708,13 @@ export type NavigationQuery =
       directoryKey: string;
       roots?: "all" | "pinned" | "unpinned";
       /**
-       * Split unpinned roots by Settle: `exclude` lists the active ones (the
-       * Unpinned section, or a pinless project's flat list) and `only` the
-       * Settled section. A root's subtree goes with it. Absent keeps settled
-       * roots among the unpinned, which is what a viewer that predates Settle
-       * asks for. An owner that predates Settle ignores the field and has no
-       * settled threads to split.
+       * Split threads by Settle: `exclude` lists the ones outside Settled
+       * (Pinned, Unpinned, or a pinless project's flat list) and `only` the
+       * Settled section. A settled thread's subtree goes with it, and a
+       * sub-thread settled while its parent is not is listed as a root of
+       * Settled. Absent lists every thread where it would be without Settle,
+       * which is what a viewer that predates Settle asks for. An owner that
+       * predates Settle ignores the field and has no settled threads to split.
        */
       settled?: "exclude" | "only";
       /** Parent rows whose children are explicitly disclosed by the viewer. */
@@ -2713,6 +2725,11 @@ export type NavigationQuery =
       parent: NavigationIdentity;
       /** Directories only: both parent and children must belong to this serving inventory's project. */
       directoryKey?: string;
+      /**
+       * With `directoryKey`: leave out each child settled while this parent
+       * is not, since the Settled section draws it. Absent lists every child.
+       */
+      settled?: "exclude";
     }
   | {
       kind: "group-members";

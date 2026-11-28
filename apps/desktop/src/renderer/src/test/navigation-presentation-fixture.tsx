@@ -103,8 +103,10 @@ function usePresentationOwner(props: FixtureProps) {
       return membership ? membership.includes(threadSummaryIdentityKey(thread))
         : thread.linkedDirectories.some((linked) => classifyDirectory(linked).key === directory.key);
     }) : undefined;
+    // As the real demand: a tray in a project with settled threads leaves out those settled apart from it.
+    const settled = directory && (index.directories?.find((row) => row.key === directory.key)?.settledRootCount ?? 0) > 0;
     add(`children:${navigationIdentityKey(parent)}`, { kind: "children", parent,
-      ...(directory ? { directoryKey: directory.key } : {}) });
+      ...(directory ? { directoryKey: directory.key } : {}), ...(settled ? { settled: "exclude" as const } : {}) });
   }
   const directories = (index.directories ?? []).map((descriptor) => ({ ...descriptor,
     launchpad: props.directories.find((directory) => directory.key === descriptor.key)?.launchpad }));

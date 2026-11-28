@@ -2,12 +2,15 @@ import fc from "fast-check";
 import { expect, it } from "vitest";
 import type { NavigationDirectoryRow } from "@pwragent/shared/contracts/navigation";
 import { buildNavigationWindowDemand } from "../navigation-window-demand";
+import { navigationIdentityKey } from "../navigation-query-state";
 
 /**
  * The sidebar asks the owner for a project's Settled section only when the
  * project has settled roots and the section is open, and Unpinned then asks
- * for the rest. The Settled fold never decides Unpinned, and a project with
- * nothing settled asks exactly what it asked before Settle existed.
+ * for the rest. Each open tray in such a project leaves out the sub-threads
+ * settled apart from it. The Settled fold never decides Unpinned, and a
+ * project with nothing settled asks exactly what it asked before Settle
+ * existed.
  */
 
 const KEYS = ["directory:a", "directory:b", "directory:c"];
@@ -35,11 +38,16 @@ const scenario = fc.record({
 
 type Scenario = typeof scenario extends fc.Arbitrary<infer T> ? T : never;
 
+/** One open tray per project. */
+const trayParent = (key: string) => ({ backend: "codex" as const, threadId: `parent-${key}` });
+
 const demandOf = (input: Scenario, directories: readonly NavigationDirectoryRow[]) =>
   buildNavigationWindowDemand({
     browseMode: "directories", attentionView: { id: "window", promoteOnTurnEnd: true },
     directories, expandedByKey: input.expandedByKey, unpinnedExpandedByKey: input.unpinnedExpandedByKey,
     ...(input.settledExpandedByKey ? { settledExpandedByKey: input.settledExpandedByKey } : {}),
+    disclosedParents: KEYS.map(trayParent),
+    disclosedParentDirectoryKeys: new Map(KEYS.map((key) => [navigationIdentityKey(trayParent(key)), key])),
   });
 
 it("asks for Settled only when a project has settled roots and the section is open", () => {
@@ -60,6 +68,8 @@ it("asks for Settled only when a project has settled roots and the section is op
         expect(unpinned.query).toEqual({ kind: "directory", directoryKey: directory.key, roots: "unpinned",
           ...(hasSettled ? { settled: "exclude" } : {}) });
       }
+      expect(demand.get(`children:${navigationIdentityKey(trayParent(directory.key))}`)?.query).toEqual({ kind: "children",
+        parent: trayParent(directory.key), directoryKey: directory.key, ...(hasSettled ? { settled: "exclude" } : {}) });
     }
   }));
 });

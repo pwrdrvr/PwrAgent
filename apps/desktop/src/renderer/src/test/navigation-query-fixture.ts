@@ -66,6 +66,21 @@ export function navigationQueryFixture(
     const parent = resolveParentKey(thread);
     if (parent) childCounts.set(parent, (childCounts.get(parent) ?? 0) + 1);
   }
+  // Settle within one project, as the owner files it: a thread is in Settled
+  // with its own settle or an ancestor's, and one settled while its parent
+  // is not is drawn as its own root there.
+  const settleSections = (members: readonly NavigationPresentedThread[]) => {
+    const memberKeys = new Set(members.map(key));
+    const parentOf = (thread: NavigationThreadSummary) => {
+      const parent = byKey.get(resolveParentKey(thread) ?? "");
+      return parent && memberKeys.has(key(parent)) ? parent : undefined;
+    };
+    const own = (thread: NavigationThreadSummary) => !thread.pinnedRank && thread.settledAt !== undefined;
+    const inSettled = (thread: NavigationThreadSummary, depth = 0): boolean => own(thread)
+      || (depth < 32 && parentOf(thread) !== undefined && inSettled(parentOf(thread)!, depth + 1));
+    const detached = (thread: NavigationThreadSummary) => own(thread) && parentOf(thread) !== undefined && !inSettled(parentOf(thread)!);
+    return { parentOf, inSettled, detached };
+  };
   let threads = all;
   if (query.kind === "star-map" && query.projectKey !== undefined) {
     threads = all.filter((thread) => (thread.linkedDirectories[0]
@@ -117,10 +132,11 @@ export function navigationQueryFixture(
     const directory = population.directories?.find((directory) => directory.key === query.directoryKey);
     const members = directory ? inDirectory(directory) : [];
     const memberKeys = new Set(members.map(key));
-    threads = members.filter((thread) => !resolveParentKey(thread) || !memberKeys.has(resolveParentKey(thread)!))
+    const sections = settleSections(members);
+    threads = members.filter((thread) => !resolveParentKey(thread) || !memberKeys.has(resolveParentKey(thread)!)
+      || (query.settled !== undefined && sections.detached(thread)))
       .filter((thread) => query.roots === "pinned" ? Boolean(thread.pinnedRank) : query.roots === "unpinned" ? !thread.pinnedRank : true)
-      // Settled is the owner's: an unpinned root with `settledAt`.
-      .filter((thread) => !query.settled || (query.settled === "only") === (!thread.pinnedRank && thread.settledAt !== undefined))
+      .filter((thread) => !query.settled || (query.settled === "only") === sections.inSettled(thread))
       .sort((left, right) => left.pinnedRank && right.pinnedRank ? Number(left.pinnedRank) - Number(right.pinnedRank)
         : Number(Boolean(right.pinnedRank)) - Number(Boolean(left.pinnedRank)) || (right.createdAt ?? 0) - (left.createdAt ?? 0));
   }
@@ -130,15 +146,22 @@ export function navigationQueryFixture(
       ? population.directories?.find((directory) => inDirectory(directory).some((thread) => key(thread) === navigationThreadSelectionKey(query.identities[0]!)))
       : undefined;
   const scopedMembers = scopedDirectory ? new Set(inDirectory(scopedDirectory).map(key)) : undefined;
+  // Queries that split out Settled draw a thread settled apart from its tray as a root.
+  const scopedSettle = scopedDirectory && ((query.kind === "directory" && query.settled !== undefined)
+    || (query.kind === "children" && query.settled === "exclude")
+    || (query.kind === "exact" && query.ancestryScope === "directory"))
+    ? settleSections(inDirectory(scopedDirectory)) : undefined;
   if (query.kind === "children") threads = all.filter((thread) => resolveParentKey(thread) === navigationThreadSelectionKey(query.parent)
-    && (!scopedMembers || (scopedMembers.has(key(thread)) && scopedMembers.has(navigationThreadSelectionKey(query.parent)))));
+    && (!scopedMembers || (scopedMembers.has(key(thread)) && scopedMembers.has(navigationThreadSelectionKey(query.parent))))
+    && !scopedSettle?.detached(thread));
   if (query.kind === "exact") {
     const selected = new Map<string, NavigationThreadSummary>();
     const add = (thread: NavigationThreadSummary): void => {
       if (selected.has(key(thread))) return;
       selected.set(key(thread), thread);
       const parent = byKey.get(resolveParentKey(thread) ?? "");
-      if (query.includeAncestry && parent && (!scopedMembers || scopedMembers.has(key(parent)))) add(parent);
+      if (query.includeAncestry && parent && (!scopedMembers || scopedMembers.has(key(parent)))
+        && !scopedSettle?.detached(thread)) add(parent);
     };
     for (const ref of query.identities) {
       const thread = byKey.get(navigationThreadSelectionKey(ref));
@@ -169,11 +192,12 @@ export function navigationQueryFixture(
         return root;
       };
       const unpinnedThreadCount = members.filter((thread) => !rootInDirectory(thread).pinnedRank && !thread.codexNativeSubAgent).length;
-      const settledRootCount = roots.filter((thread) => !thread.pinnedRank && thread.settledAt !== undefined).length;
-      const settledThreadCount = members.filter((thread) => {
-        const root = rootInDirectory(thread);
-        return !root.pinnedRank && root.settledAt !== undefined && !thread.codexNativeSubAgent;
-      }).length;
+      const sections = settleSections(members);
+      const ordinary = members.filter((thread) => !thread.codexNativeSubAgent && sections.inSettled(thread));
+      const settledRootCount = ordinary.filter((thread) => !sections.parentOf(thread) || sections.detached(thread)).length;
+      const settledThreadCount = ordinary.length;
+      const settledUnpinnedRootCount = roots.filter((thread) => !thread.pinnedRank && thread.settledAt !== undefined).length;
+      const settledUnpinnedThreadCount = ordinary.filter((thread) => !rootInDirectory(thread).pinnedRank).length;
       return { key: directory.key, kind: directory.kind, label: directory.label, path: directory.path,
         ...(directory.checkoutPaths ? { checkoutPaths: directory.checkoutPaths } : {}),
         ...(directory.repositoryKey ? { repositoryKey: directory.repositoryKey } : {}),
@@ -185,7 +209,8 @@ export function navigationQueryFixture(
         pinnedRootCount: roots.filter((thread) => thread.pinnedRank).length,
         unpinnedRootCount: roots.filter((thread) => !thread.pinnedRank).length,
         unpinnedThreadCount,
-        ...(settledRootCount > 0 ? { settledRootCount, settledThreadCount } : {}),
+        ...(settledRootCount > 0
+          ? { settledRootCount, settledThreadCount, settledUnpinnedRootCount, settledUnpinnedThreadCount } : {}),
         ...(directory.settledCollapsed !== undefined ? { settledCollapsed: directory.settledCollapsed } : {}),
         launchpadPresent: Boolean(directory.launchpad), launchpadBackend: directory.launchpad?.backend };
     });
@@ -235,6 +260,9 @@ export function navigationQueryFixture(
         fastMode: thread.fastMode, ordinaryChildCount: scopedMembers
           ? all.filter((child) => scopedMembers.has(key(child)) && resolveParentKey(child) === key(thread)).length
           : childCounts.get(key(thread)) ?? 0,
+        ...(scopedSettle && all.some((child) => scopedSettle.detached(child) && resolveParentKey(child) === key(thread))
+          ? { settledChildCount: all.filter((child) => scopedSettle.detached(child) && resolveParentKey(child) === key(thread)).length }
+          : {}),
         nativeSubAgentGroupPresent: Boolean(thread.codexNativeSubAgents?.length), nativeSubAgentCount: thread.codexNativeSubAgents?.length,
         queueCount: 0, queueState: "unknown",
       };
@@ -242,6 +270,7 @@ export function navigationQueryFixture(
       const parentInCollection = (!attentionMemberKeys || attentionMemberKeys.has(resolveParentKey(thread) ?? ""))
         && (!scopedMembers || scopedMembers.has(resolveParentKey(thread) ?? ""));
       return { row, orderKey: String(offset + index), placement: thread.parentThreadId && parentInCollection
+        && !scopedSettle?.detached(thread)
         ? { kind: "child", parent: { backend: thread.parentThreadBackend ?? resolvedParent?.source ?? thread.source, threadId: thread.parentThreadId,
             ownerInstanceId: thread.parentThreadInstanceId ?? row.ref.ownerInstanceId } }
         : { kind: "root" } };

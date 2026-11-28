@@ -293,10 +293,15 @@ function validateRequest(request: NavigationQueryRequest): void {
     && !["all", "pinned", "unpinned"].includes(request.query.roots)) {
     throw new NavigationQueryError("navigation_invalid_request", "Invalid directory root disclosure.");
   }
+  // Pinned holds no settled roots, but a pinned tray leaves out the children settled from it.
   if (request.query.kind === "directory" && request.query.settled !== undefined
     && (!["exclude", "only"].includes(request.query.settled)
-      || (request.query.roots !== undefined && request.query.roots !== "all" && request.query.roots !== "unpinned"))) {
+      || (request.query.settled === "only" && request.query.roots === "pinned"))) {
     throw new NavigationQueryError("navigation_invalid_request", "Invalid directory Settled split.");
+  }
+  if (request.query.kind === "children" && request.query.settled !== undefined
+    && (request.query.settled !== "exclude" || request.query.directoryKey === undefined)) {
+    throw new NavigationQueryError("navigation_invalid_request", "Invalid children Settled split.");
   }
   if (request.query.kind === "lens" && request.query.roots !== undefined
     && !["pinned", "unpinned"].includes(request.query.roots)) {

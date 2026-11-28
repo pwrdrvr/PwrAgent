@@ -69,3 +69,75 @@ it("un-settles a settled thread when a turn starts, and leaves an unsettled one 
   await delay(50);
   expect(settledEvents().map((event) => event.notification.params)).toEqual([{ threadId: settled }]);
 });
+
+it("un-settles every settled ancestor when a sub-thread's turn starts, in one commit", async () => {
+  // A settled tray holds its sub-threads, so a sub-thread that starts work
+  // must bring each settled thread above it back, or it works out of sight.
+  ScriptedCodexTransport.reset();
+  const fixture = await startDesktopOwnerFixture({ tempPrefix: "pwragent-settle-tray", runtimeInstanceId: "settle-tray-desktop" });
+  close = fixture.close;
+  owner.registry = fixture.registry;
+  const { registry, overlayStore, workspace } = fixture;
+  const events: AgentEvent[] = [];
+  registry.onEvent((event) => { events.push(event); });
+
+  // root (settled) → child → grandchild (settled) → leaf, plus a settled bystander.
+  const ids: string[] = [];
+  for (let count = 0; count < 5; count += 1) ids.push((await registry.startThread({ backend: "codex", cwd: workspace })).threadId);
+  const [root, child, grandchild, leaf, bystander] = ids as [string, string, string, string, string];
+  for (const [threadId, parentThreadId] of [[child, root], [grandchild, child], [leaf, grandchild]] as const) {
+    await overlayStore.setThreadParent({ backend: "codex", threadId, parentThreadId, parentThreadBackend: "codex" });
+  }
+  overlayStore.setThreadsSettled({
+    threads: [root, grandchild, bystander].map((threadId) => ({ backend: "codex" as const, threadId })), settled: true, at: 5,
+  });
+
+  const writes = vi.spyOn(overlayStore, "setThreadsSettled");
+  ScriptedCodexTransport.notify(leaf, "turn/started", {
+    threadId: leaf, turn: { id: "turn-leaf", status: "inProgress", items: [], error: null },
+  });
+  const settledEvents = () => events.filter((event) => event.notification.method === "thread/settled/updated");
+  await until(() => settledEvents().length >= 2);
+  const state = async (threadId: string) => (await overlayStore.getThreadOverlayState({ backend: "codex", threadId }))?.settledAt;
+  expect(await state(root)).toBeUndefined();
+  expect(await state(grandchild)).toBeUndefined();
+  // A thread outside the leaf's line stays settled.
+  expect(await state(bystander)).toBe(5);
+  await delay(50);
+  expect(settledEvents().map((event) => (event.notification.params as { threadId: string }).threadId).sort())
+    .toEqual([root, grandchild].sort());
+  expect(writes).toHaveBeenCalledTimes(1);
+});
+
+it("refuses Settle while a sub-thread anywhere in the tray is working, and settles once it is idle", async () => {
+  // Settle files a thread's whole tray, so a working grandchild must hold it.
+  ScriptedCodexTransport.reset();
+  const fixture = await startDesktopOwnerFixture({ tempPrefix: "pwragent-settle-busy", runtimeInstanceId: "settle-busy-desktop" });
+  close = fixture.close;
+  owner.registry = fixture.registry;
+  const { registry, overlayStore, workspace } = fixture;
+  const { setLocalThreadSettled } = await import("../app-server/thread-settle-service");
+  const ids: string[] = [];
+  for (let count = 0; count < 3; count += 1) ids.push((await registry.startThread({ backend: "codex", cwd: workspace })).threadId);
+  const [root, child, grandchild] = ids as [string, string, string];
+  await overlayStore.setThreadParent({ backend: "codex", threadId: child, parentThreadId: root, parentThreadBackend: "codex" });
+  await overlayStore.setThreadParent({ backend: "codex", threadId: grandchild, parentThreadId: child, parentThreadBackend: "codex" });
+
+  ScriptedCodexTransport.notify(grandchild, "turn/started", {
+    threadId: grandchild, turn: { id: "turn-grandchild", status: "inProgress", items: [], error: null },
+  });
+  await until(() => registry.threadSettleBusy({ backend: "codex", threadId: grandchild }) === "running");
+  for (const threadId of [root, child]) {
+    expect(await setLocalThreadSettled({ backend: "codex", threadId, settled: true }))
+      .toEqual({ backend: "codex", threadId, refusal: "subthread-working" });
+    expect((await overlayStore.getThreadOverlayState({ backend: "codex", threadId }))?.settledAt).toBeUndefined();
+  }
+
+  ScriptedCodexTransport.notify(grandchild, "turn/completed", {
+    threadId: grandchild, turn: { id: "turn-grandchild", status: "completed", items: [], error: null },
+  });
+  await until(() => registry.threadSettleBusy({ backend: "codex", threadId: grandchild }) === undefined);
+  const settled = await setLocalThreadSettled({ backend: "codex", threadId: child, settled: true });
+  expect(settled.refusal).toBeUndefined();
+  expect(settled.settledAt).toEqual(expect.any(Number));
+});
