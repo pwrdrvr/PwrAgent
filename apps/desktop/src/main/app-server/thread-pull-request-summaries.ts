@@ -61,6 +61,8 @@ export type PrStatusObservations = {
   accepted: PrSummary[];
   changed: PrSummary[];
   cacheChanged: PrSummary[];
+  /** Native stacks consume base evidence even when their chip status is unchanged. */
+  stackBaseChanged?: PrSummary[];
 };
 
 export function confirmedGithubPrMergeState(pr: PrSummary): "mergeable" | "conflicting" | undefined {
