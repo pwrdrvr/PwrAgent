@@ -176,6 +176,7 @@ try {
   assert((await readFile(listingLog, "utf8")).includes("240\n"), `${routeName} listed the complete fixture catalog.`);
   const requestCeilings = grok ? [58_000, 61_000, 62_000, 65_000, 66_000] : [82_000, 85_000, 86_000, 89_000, 90_000];
   const toolCeiling = grok ? 54_000 : 34_000;
+  const measurements = [];
   const rows = [
     `### ${routeName} direct ACP capture (bytes)`, "",
     "| Turn | Request | Request bytes (ceiling) | Native declarations | Discovery payloads | Tool bytes (ceiling) |",
@@ -199,6 +200,10 @@ try {
         : index < 3 || index === 3 && step === 0 ? 1 : 2);
       const nativeBytes = Buffer.byteLength(declared);
       const discoveryBytes = payloads.reduce((total, entry) => total + Buffer.byteLength(JSON.stringify(entry.content)), 0);
+      measurements.push({
+        bytes, requestCeiling: requestCeilings[index], nativeBytes, pwragentBytes: 0,
+        toolBytes: nativeBytes + discoveryBytes, toolCeiling,
+      });
       assert(bytes <= requestCeilings[index], `${routeName} turn ${index + 1} request exceeded its ceiling (${bytes})`);
       assert(nativeBytes + discoveryBytes <= toolCeiling, `${routeName} turn ${index + 1} tool bytes exceeded their ceiling`);
       const phase = step === 0 ? "Primary" : plan.search && step === 1 ? "After search" : "After invocation";
@@ -245,6 +250,10 @@ try {
   assert.equal(delivered.child === files.child.slice(0, expectedRuleBytes), true);
   rows.push("", `Nested instruction bytes: ${scopeBytes[0]} root, ${scopeBytes[1]} child.`);
   const report = rows.join("\n") + "\n";
+  const wireArtifactPath = process.env.PWRAGENT_MODEL_BENCH_WIRE_RESULT;
+  if (wireArtifactPath) {
+    await appendFile(wireArtifactPath, JSON.stringify({ version: 1, provider: `acp:${provider}`, requests: measurements }) + "\n");
+  }
   if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, report);
   process.stdout.write(report);
 } finally {

@@ -7,16 +7,16 @@ import { expect, it, vi } from "vitest";
 import report from "./model-request-report.cjs";
 import { currentSha, legacyMcpResult, mainSha, mcpResult, result, runUrl, source, splitMcpResult, splitResult } from "./fixtures/model-request-report.fixture.mjs";
 
-function fixtureApi({ associated = true, eventBase = mainSha, exactBase = mainSha } = {}) {
+function fixtureApi({ associated = true, eventBase = mainSha, exactBase = mainSha, baseRef = "main" } = {}) {
   const pull = {
     number: 14, state: "open",
     head: { sha: currentSha, ref: "topic", repo: { id: 2 } },
-    base: { sha: eventBase, ref: "main", repo: { id: 1 } },
+    base: { sha: eventBase, ref: baseRef, repo: { id: 1 } },
   };
   const run = {
     event: "pull_request", id: 20, workflow_id: 5, run_number: 6, run_attempt: 1,
     head_sha: currentSha, head_branch: "topic", head_repository: { id: 2, owner: { login: "fork" } },
-    pull_requests: associated ? [{ number: 14, base: { sha: eventBase } }] : [],
+    pull_requests: associated ? [{ number: 14, base: { sha: eventBase, ref: baseRef } }] : [],
     conclusion: "success",
   };
   const exact = { id: 10, run_attempt: 1, head_sha: exactBase };
@@ -27,9 +27,9 @@ function fixtureApi({ associated = true, eventBase = mainSha, exactBase = mainSh
   const artifacts = new Map();
   const downloads = new Map();
   function upload({ id, run_attempt: attempt }, archive, kind = "default") {
-    const artifactId = id * 100 + attempt + (kind === "mcp" ? 50 : 0);
+    const artifactId = id * 100 + attempt + (kind === "wire" ? 75 : kind === "mcp" ? 50 : 0);
     const retained = artifacts.get(id) ?? [];
-    const name = kind === "mcp" ? "model-request-mcp-results" : "model-request-results";
+    const name = kind === "wire" ? "model-request-five-turn-results" : kind === "mcp" ? "model-request-mcp-results" : "model-request-results";
     retained.push({ name: `${name}-attempt-${attempt}`, id: artifactId, size_in_bytes: archive.length });
     artifacts.set(id, retained);
     downloads.set(artifactId, archive);
@@ -79,6 +79,62 @@ function archiveFixture(body, member = "model-request-result.json") {
   }
 }
 
+it.skipIf(process.platform === "win32").each([true, false])(
+  "publishes a stacked PR's CI measurements when the run association is %s",
+  async (associated) => {
+    const api = fixtureApi({ associated, baseRef: "feature/parent" });
+    api.upload(api.run, archiveFixture(JSON.stringify({ ...result(100, 200), baseSha: mainSha })));
+    await report.publish(api);
+    expect(api.comments).toHaveLength(1);
+    expect(api.comments[0].body).toContain("First turn total body bytes");
+    expect(api.github.rest.pulls.list).toHaveBeenCalledTimes(associated ? 0 : 1);
+  },
+);
+
+it("leaves an unassociated run alone when two open PRs share its exact head", async () => {
+  const api = fixtureApi({ associated: false, baseRef: "feature/parent" });
+  api.run.conclusion = "failure";
+  const other = { ...api.pull, number: 15, base: { ...api.pull.base, ref: "main" } };
+  api.github.rest.pulls.list.mockResolvedValue([other, api.pull]);
+  await report.publish(api);
+  expect(api.comments).toHaveLength(0);
+  expect(api.github.rest.actions.listWorkflowRunArtifacts).not.toHaveBeenCalled();
+});
+
+it("rechecks the base branch before writing the report", async () => {
+  const api = fixtureApi({ associated: false, baseRef: "feature/parent" });
+  api.run.conclusion = "failure";
+  api.github.rest.pulls.get.mockResolvedValueOnce({
+    data: { ...api.pull, base: { ...api.pull.base, ref: "main" } },
+  });
+  await report.publish(api);
+  expect(api.comments).toHaveLength(0);
+  expect(api.github.rest.pulls.get).toHaveBeenCalledTimes(1);
+});
+
+it.skipIf(process.platform === "win32")("publishes all-route wire measurements independently of the legacy artifacts", async () => {
+  const api = fixtureApi({ baseRef: "feature/parent" });
+  const request = (index) => ({
+    bytes: 10_000 + index * 1_000, requestCeiling: 18_000, nativeBytes: 1_125, pwragentBytes: 0,
+    toolBytes: 2_000 + index * 100, toolCeiling: 3_000,
+  });
+  const providers = ["codex", "claude", "acp:antigravity", "codex:kimi-k3", "acp:gemini", "acp:kimi", "acp:qwen", "acp:grok"];
+  const rows = providers.map((provider) => ({ version: 1, provider, requests: Array.from({ length: 10 }, (_, index) => request(index)) }));
+  const jsonl = rows.map((row) => JSON.stringify(row)).join("\n") + "\n";
+  const artifact = archiveFixture(jsonl, "model-request-five-turn.jsonl");
+  api.upload(api.run, artifact, "wire");
+  await report.publish(api);
+  const body = api.comments[0].body;
+  expect(body).toContain("Five-turn model requests");
+  expect(body).toContain("| Qwen Code | 10,000 | 1,125 | 0 | 12,000 | 14,000 | 16,000 | 19,000 | 2,900 | 3,000 | ❌ |");
+  expect(body).toContain("| Grok Build |");
+  expect(body.split("\n").filter((line) => line.endsWith("❌ |"))).toHaveLength(8);
+  expect(api.github.rest.actions.listWorkflowRuns).not.toHaveBeenCalled();
+  expect(report.readArtifact(archiveFixture(jsonl + JSON.stringify(rows[0]), "model-request-five-turn.jsonl"), "wire")).toBeUndefined();
+  rows[0].requests[0].nativeBytes = "@owner";
+  expect(report.validateWireResult(rows)).toBeUndefined();
+});
+
 it.skipIf(process.platform === "win32")("selects the real first parent of the checked-out merge for associated and fork runs", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "model-request-merge-"));
   try {
@@ -112,7 +168,8 @@ it.skipIf(process.platform === "win32")("selects the real first parent of the ch
       expect(api.comments[0].body).toContain(runUrl(api.exact.id));
       expect(api.comments[0].body).not.toContain("latest available successful");
       if (!associated) {
-        expect(api.github.rest.pulls.list).toHaveBeenCalledWith(expect.objectContaining({ head: "fork:topic", base: "main" }));
+        expect(api.github.rest.pulls.list).toHaveBeenCalledWith(expect.objectContaining({ head: "fork:topic" }));
+        expect(api.github.rest.pulls.list.mock.calls[0][0]).not.toHaveProperty("base");
       }
     }
   } finally {

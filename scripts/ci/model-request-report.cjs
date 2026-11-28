@@ -7,6 +7,8 @@ const ARTIFACT = "model-request-results";
 const RESULT = "model-request-result.json";
 const MCP_ARTIFACT = "model-request-mcp-results";
 const MCP_RESULT = "model-request-mcp-result.json";
+const WIRE_ARTIFACT = "model-request-five-turn-results";
+const WIRE_RESULT = "model-request-five-turn.jsonl";
 const MARKER = "<!-- pwragent-model-request -->";
 const MAX_ARTIFACT_BYTES = 16 * 1024;
 const DEFAULT_TITLE_SPLIT_VERSION = 3;
@@ -59,6 +61,14 @@ const TOOL_USE_METRICS = {
 const KIMI = "codex:kimi-k3";
 const KIMI_LABEL = "Codex · Kimi K3";
 const TOOL_USE_PROVIDERS = { ...PROVIDERS, [KIMI]: KIMI_LABEL };
+const WIRE_PROVIDERS = {
+  ...TOOL_USE_PROVIDERS,
+  "acp:gemini": "Gemini CLI",
+  "acp:kimi": "Kimi Code",
+  "acp:qwen": "Qwen Code",
+  "acp:grok": "Grok Build",
+};
+const WIRE_REQUEST_KEYS = ["bytes", "requestCeiling", "nativeBytes", "pwragentBytes", "toolBytes", "toolCeiling"];
 
 function hasKeys(value, keys) {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -163,6 +173,22 @@ function validateMcpResult(result) {
   return result;
 }
 
+function validateWireResult(rows) {
+  const validRow = (row) => hasKeys(row, ["version", "provider", "requests"]) && row.version === 1
+    && Array.isArray(row.requests) && row.requests.length === 10
+    && row.requests.every((request) => hasKeys(request, WIRE_REQUEST_KEYS)
+      && WIRE_REQUEST_KEYS.every((key) => Number.isSafeInteger(request[key])
+        && request[key] >= (key === "nativeBytes" || key === "pwragentBytes" ? 0 : 1))
+      && request.toolBytes <= request.bytes
+      && request.toolCeiling === row.requests[0].toolCeiling);
+  return Array.isArray(rows) && rows.length > 0 && validRows(rows, WIRE_PROVIDERS, validRow, false) ? rows : undefined;
+}
+
+function artifactName(kind) {
+  if (kind === "wire") return WIRE_ARTIFACT;
+  return kind === "mcp" ? MCP_ARTIFACT : ARTIFACT;
+}
+
 function testedMergeBase(cwd = process.cwd()) {
   // Read the commit object directly so both parents are visible in a shallow
   // checkout of GitHub's synthetic merge.
@@ -174,7 +200,7 @@ function testedMergeBase(cwd = process.cwd()) {
 }
 
 function readArtifact(data, kind = "default") {
-  const [member, validate] = kind === "mcp" ? [MCP_RESULT, validateMcpResult] : [RESULT, validateResult];
+  const member = kind === "wire" ? WIRE_RESULT : kind === "mcp" ? MCP_RESULT : RESULT;
   const bytes = data instanceof ArrayBuffer ? Buffer.from(data) : data;
   if (!Buffer.isBuffer(bytes) || bytes.length > MAX_ARTIFACT_BYTES) return undefined;
   const directory = mkdtempSync(join(tmpdir(), "model-request-report-"));
@@ -186,7 +212,8 @@ function readArtifact(data, kind = "default") {
       encoding: "utf8", maxBuffer: MAX_ARTIFACT_BYTES, timeout: 5_000,
     });
     if (result.status !== 0 || result.error) return undefined;
-    return validate(JSON.parse(result.stdout));
+    if (kind === "wire") return validateWireResult(result.stdout.trim().split("\n").map((line) => JSON.parse(line)));
+    return (kind === "mcp" ? validateMcpResult : validateResult)(JSON.parse(result.stdout));
   } catch {
     return undefined;
   } finally {
@@ -388,9 +415,9 @@ function addTitleReport(lines, current, currentMcp, baseline, baselineMcp) {
 }
 
 function renderComment({
-  current, currentMcp, baseline, baselineMcp, source, baselineRun, baselineMcpRun, exactBase, exactMcpBase, runUrl,
+  current, currentMcp, currentWire, baseline, baselineMcp, source, baselineRun, baselineMcpRun, exactBase, exactMcpBase, runUrl,
 }) {
-  const hasMeasurement = current || currentMcp;
+  const hasMeasurement = current || currentMcp || currentWire;
   const stamp = `<!-- model-request-run ${source.sha} ${source.number} ${source.attempt} ${hasMeasurement ? "result" : "missing"} -->`;
   const lines = [MARKER, stamp, "## Model request impact", ""];
   const sourceLink = `[\`${source.sha.slice(0, 7)}\`](${runUrl(source.id)})`;
@@ -399,6 +426,9 @@ function renderComment({
     return lines.join("\n");
   }
 
+  if (currentWire) {
+    lines.push(...renderWireTable(currentWire), "");
+  }
   const missingSplitComparisons = [
     ["default", current, baseline, DEFAULT_TITLE_SPLIT_VERSION],
     ["MCP", currentMcp, baselineMcp, MCP_TITLE_SPLIT_VERSION],
@@ -430,8 +460,33 @@ function renderComment({
   return lines.join("\n");
 }
 
+function renderWireTable(rows) {
+  const formatBytes = (value) => value.toLocaleString("en-US");
+  const byProvider = new Map(rows.map((row) => [row.provider, row.requests]));
+  const table = ["### Five-turn model requests", "",
+    "| Route | First request | First native tools | First PwrAgent tools | A search result | Follow-up | B search result | Reuse result | Peak tool bytes | Tool ceiling | Budgets |",
+    "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |",
+  ];
+  const missing = [];
+  for (const [provider, label] of Object.entries(WIRE_PROVIDERS)) {
+    const requests = byProvider.get(provider);
+    if (!requests) {
+      missing.push(label);
+      continue;
+    }
+    const first = requests[0];
+    const cells = [first.bytes, first.nativeBytes, first.pwragentBytes, requests[2].bytes, requests[4].bytes,
+      requests[6].bytes, requests[9].bytes, Math.max(...requests.map(({ toolBytes }) => toolBytes)), first.toolCeiling];
+    const withinBudget = requests.every((row) => row.bytes <= row.requestCeiling && row.toolBytes <= row.toolCeiling);
+    table.push(`| ${label} | ${cells.map(formatBytes).join(" | ")} | ${withinBudget ? "✅" : "❌"} |`);
+  }
+  table.push("", "Sizes are serialized bytes. Search and reuse columns show the model request after the tool result. Peak tool bytes include schema-bearing discovery results. Each request has its own body ceiling in the CI benchmark summary.");
+  if (missing.length) table.push("", `No five-turn measurement for ${missing.join(", ")} in this attempt.`);
+  return table;
+}
+
 function matchesPull(pull, source, repositoryId) {
-  return pull.state === "open" && pull.base.ref === "main" && pull.base.repo?.id === repositoryId
+  return pull.state === "open" && pull.base.repo?.id === repositoryId
     && pull.head.repo?.id === source.head_repository?.id
     && pull.head.ref === source.head_branch && pull.head.sha === source.head_sha;
 }
@@ -441,20 +496,22 @@ async function findPull(github, context, source) {
   if (!source.head_repository?.id || !source.head_branch || !GIT_SHA.test(source.head_sha)) return undefined;
   const associated = source.pull_requests ?? [];
   if (associated.length === 1) {
-    const { data: pull } = await github.rest.pulls.get({ ...context.repo, pull_number: associated[0].number });
-    return matchesPull(pull, source, repositoryId) ? pull : undefined;
+    const [association] = associated;
+    const { data: pull } = await github.rest.pulls.get({ ...context.repo, pull_number: association.number });
+    return matchesPull(pull, source, repositoryId) && (!association.base?.ref || pull.base.ref === association.base.ref)
+      ? pull : undefined;
   }
   // workflow_run commonly omits the association for fork branches.
   const pulls = await github.paginate(github.rest.pulls.list, {
     ...context.repo, state: "open", head: `${source.head_repository.owner.login}:${source.head_branch}`,
-    base: "main", per_page: 100,
+    per_page: 100,
   });
   const matching = pulls.filter((pull) => matchesPull(pull, source, repositoryId));
   return matching.length === 1 ? matching[0] : undefined;
 }
 
 function findAttemptArtifact(artifacts, attempt, kind = "default") {
-  const name = `${kind === "mcp" ? MCP_ARTIFACT : ARTIFACT}-attempt-${attempt}`;
+  const name = `${artifactName(kind)}-attempt-${attempt}`;
   return artifacts.find((artifact) => artifact.name === name && !artifact.expired
     && artifact.size_in_bytes > 0 && artifact.size_in_bytes <= MAX_ARTIFACT_BYTES);
 }
@@ -463,7 +520,7 @@ async function downloadMeasurement(github, repo, run, core, kind = "default") {
   if (!Number.isSafeInteger(run.run_attempt) || run.run_attempt < 1) return undefined;
   try {
     const { data } = await github.rest.actions.listWorkflowRunArtifacts({
-      ...repo, run_id: run.id, name: `${kind === "mcp" ? MCP_ARTIFACT : ARTIFACT}-attempt-${run.run_attempt}`, per_page: 100,
+      ...repo, run_id: run.id, name: `${artifactName(kind)}-attempt-${run.run_attempt}`, per_page: 100,
     });
     const artifact = findAttemptArtifact(data.artifacts, run.run_attempt, kind);
     if (!artifact) return undefined;
@@ -514,15 +571,16 @@ async function findBaseline(github, repo, source, current, currentMcp, core) {
 async function publish({ github, context, core }) {
   const run = context.payload.workflow_run;
   const matchedPull = await findPull(github, context, run);
-  if (!matchedPull) return core.info("No current pull request into main matches this CI run.");
+  if (!matchedPull) return core.info("No unique current pull request matches this CI run.");
   const pullNumber = matchedPull.number;
-  const [measurement, mcpMeasurement] = await Promise.all([
+  const [measurement, mcpMeasurement, currentWire] = await Promise.all([
     downloadMeasurement(github, context.repo, run, core),
     downloadMeasurement(github, context.repo, run, core, "mcp"),
+    downloadMeasurement(github, context.repo, run, core, "wire"),
   ]);
   const current = measurement?.baseSha ? measurement : undefined;
   const currentMcp = mcpMeasurement?.baseSha === null ? undefined : mcpMeasurement;
-  const hasMeasurement = current || currentMcp;
+  const hasMeasurement = current || currentMcp || currentWire;
   if (!hasMeasurement && run.conclusion === "success") {
     return core.info("This successful CI attempt has no usable model request measurement.");
   }
@@ -538,10 +596,10 @@ async function publish({ github, context, core }) {
     return core.info("The comment already has a newer or more complete measurement for this head.");
   }
 
-  const comparison = hasMeasurement ? await findBaseline(github, context.repo, run, current, currentMcp, core) : {};
-  const body = renderComment({ current, currentMcp, source, runUrl, ...comparison });
+  const comparison = current || currentMcp ? await findBaseline(github, context.repo, run, current, currentMcp, core) : {};
+  const body = renderComment({ current, currentMcp, currentWire, source, runUrl, ...comparison });
   const { data: pull } = await github.rest.pulls.get({ ...context.repo, pull_number: pullNumber });
-  if (!matchesPull(pull, run, context.payload.repository.id)) {
+  if (!matchesPull(pull, run, context.payload.repository.id) || pull.base.ref !== matchedPull.base.ref) {
     return core.info("The pull request no longer matches this CI run.");
   }
   if (existing) {
@@ -551,4 +609,4 @@ async function publish({ github, context, core }) {
   }
 }
 
-module.exports = { findAttemptArtifact, publish, readArtifact, renderComment, testedMergeBase, validateMcpResult, validateResult };
+module.exports = { findAttemptArtifact, publish, readArtifact, renderComment, testedMergeBase, validateMcpResult, validateResult, validateWireResult };

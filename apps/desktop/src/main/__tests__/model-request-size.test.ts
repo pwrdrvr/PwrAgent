@@ -1614,6 +1614,7 @@ const codexExecutable = process.env.PWRAGENT_MODEL_BENCH_CODEX;
 const antigravityExecutable = process.env.PWRAGENT_MODEL_BENCH_AGY;
 const artifactPath = process.env.PWRAGENT_MODEL_BENCH_RESULT;
 const mcpArtifactPath = process.env.PWRAGENT_MODEL_BENCH_MCP_RESULT;
+const wireArtifactPath = process.env.PWRAGENT_MODEL_BENCH_WIRE_RESULT;
 const refreshCodexExecutable = process.env.PWRAGENT_MODEL_BENCH_REFRESH_CODEX;
 const discoveryArtifactPath = process.env.PWRAGENT_MODEL_BENCH_CODEX_DISCOVERY_RESULT;
 for (const [boundary, executable] of [["frozen", codexExecutable], ["refresh", refreshCodexExecutable]] as const) {
@@ -1636,6 +1637,7 @@ async function reportToolReuse(provider: BenchmarkCase, captures: Capture[]) {
     "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
   ];
   const ceiling = reuseCeilings[provider];
+  const measurements = [];
   const groupBytes = (group: WireObject[]) => group.length === 0 ? 0 : jsonBytes(group);
   for (const [index, capture] of captures.entries()) {
     for (const [request, { body, bytes }] of capture.toolRequests!.entries()) {
@@ -1648,6 +1650,11 @@ async function reportToolReuse(provider: BenchmarkCase, captures: Capture[]) {
       const native = declared.filter((tool) => !fixture.includes(tool) && !pwragent.includes(tool));
       const tools = toolDefinitionBytes(body);
       const discoveryBytes = tools - jsonBytes(body.tools ?? []);
+      const nativeBytes = groupBytes(native);
+      const pwragentBytes = groupBytes(pwragent);
+      measurements.push({
+        bytes, requestCeiling: ceiling.requests[index]!, nativeBytes, pwragentBytes, toolBytes: tools, toolCeiling: ceiling.tools,
+      });
       expect.soft(bytes, `${provider} ${reuseTurns[index]!.label} request ${request + 1}`).toBeLessThanOrEqual(ceiling.requests[index]!);
       expect.soft(tools, `${provider} ${reuseTurns[index]!.label} tool definition bytes`).toBeLessThanOrEqual(ceiling.tools);
       if (index === 0 || index === 2) {
@@ -1660,10 +1667,11 @@ async function reportToolReuse(provider: BenchmarkCase, captures: Capture[]) {
       }
       const phase = request === 0 ? "Primary" : (index === 1 || index === 3) && request === 1
         ? "After search" : "After invocation";
-      rows.push(`| ${reuseTurns[index]!.label} | ${phase} | ${bytes} (${ceiling.requests[index]}) | ${groupBytes(native)} | ${groupBytes(pwragent)} | ${groupBytes(fixture)} | ${discoveryBytes} | ${tools} (${ceiling.tools}) |`);
+      rows.push(`| ${reuseTurns[index]!.label} | ${phase} | ${bytes} (${ceiling.requests[index]}) | ${nativeBytes} | ${pwragentBytes} | ${groupBytes(fixture)} | ${discoveryBytes} | ${tools} (${ceiling.tools}) |`);
     }
   }
   const report = rows.join("\n") + "\n";
+  if (wireArtifactPath) await appendFile(wireArtifactPath, JSON.stringify({ version: 1, provider, requests: measurements }) + "\n");
   if (process.env.GITHUB_STEP_SUMMARY) await appendFile(process.env.GITHUB_STEP_SUMMARY, report);
   console.info(report);
 }

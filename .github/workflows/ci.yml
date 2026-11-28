@@ -386,6 +386,7 @@ jobs:
           PWRAGENT_MODEL_BENCH_KIMI: ${{ steps.model-runtimes.outputs.directory }}/node_modules/.bin/kimi
           PWRAGENT_MODEL_BENCH_RESULT: ${{ runner.temp }}/model-request-result.json
           PWRAGENT_MODEL_BENCH_MCP_RESULT: ${{ runner.temp }}/model-request-mcp-result.json
+          PWRAGENT_MODEL_BENCH_WIRE_RESULT: ${{ runner.temp }}/model-request-five-turn.jsonl
         shell: bash
         run: |
           if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
@@ -416,6 +417,15 @@ jobs:
         with:
           name: model-request-mcp-results-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/model-request-mcp-result.json
+          if-no-files-found: ${{ steps.model-request.outcome == 'success' && 'error' || 'ignore' }}
+          retention-days: 30
+
+      - name: Upload five-turn model request measurements
+        if: ${{ !cancelled() && (steps.model-request.outcome == 'success' || steps.model-request.outcome == 'failure') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: model-request-five-turn-results-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/model-request-five-turn.jsonl
           if-no-files-found: ${{ steps.model-request.outcome == 'success' && 'error' || 'ignore' }}
           retention-days: 30
 
