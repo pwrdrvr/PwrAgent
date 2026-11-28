@@ -95,7 +95,7 @@ import {
 import type { SystemOneTarget } from "../decision/system-one";
 import { imageCodec } from "../owner-host";
 import { decisionImageReferences, hasDecisionImageParts, prepareDecisionInput, type PreparedDecisionInput } from "./decision-images";
-import { FACTORY_PR_DEFINITION, FACTORY_PR_PRESET, factoryEvidenceProblem } from "./factory-pr-assessment";
+import { FACTORY_PR_DEFINITION, FACTORY_PR_PRESET, factoryEvidenceProblem, type FactoryDecisionAuthority } from "./factory-pr-assessment";
 import { buildSystemOneDecisionRequest, postSystemOneDecision } from "./system-one-decisions";
 import {
   postOpenAIDecision,
@@ -526,6 +526,13 @@ export class OpenAIDecisionsService {
     return { decisionId: current.decisionId, name: current.name, deleted: true };
   }
 
+  invokeFactoryAssessment(
+    caller: OpenAIDecisionCaller, authority: FactoryDecisionAuthority, input: unknown, signal?: AbortSignal,
+  ): Promise<Record<string, unknown>> {
+    return this.invoke(caller, { definition: { preset: FACTORY_PR_PRESET, provider: authority.provider },
+      input, detail: "compact" }, signal, undefined, authority);
+  }
+
   /**
    * Runs one input, or a batch. Every batch gets a batch id and keeps its
    * finished items in owner memory and in its thread's result file, so
@@ -538,6 +545,7 @@ export class OpenAIDecisionsService {
     args: Record<string, unknown>,
     signal?: AbortSignal,
     onProgress?: (message: string) => void,
+    authority?: FactoryDecisionAuthority,
   ): Promise<Record<string, unknown>> {
     for (const key of Object.keys(args)) {
       if (!INVOKE_KEYS.has(key)) throw new OpenAIDecisionsError("invalid_input", `Unknown property "${key}".`);
@@ -605,8 +613,11 @@ export class OpenAIDecisionsService {
     if (!bulk) {
       const input = validated[0] as PreparedDecisionInput;
       await this.imageReferences(input, false);
-      const run = await this.itemRunner(caller, record, signal);
-      const raw = await this.inLane(record.decisionId, signal, async () => await run(input));
+      const run = authority ? undefined : await this.itemRunner(caller, record, signal);
+      const raw = await this.inLane(record.decisionId, signal, async () => {
+        const selected = run ?? await this.itemRunner(caller, record, signal, authority);
+        return await selected(input);
+      });
       return await this.finishSingleInvoke(raw, detail, outputFile, inlineResults, fileAccess);
     }
     if (background && this.batches.unfinishedBackground(caller) >= DECISION_BATCH_LIMITS.backgroundPerThread) {
@@ -1599,8 +1610,9 @@ export class OpenAIDecisionsService {
     caller: OpenAIDecisionCaller,
     record: OpenAIDecisionVersionRecord,
     signal: AbortSignal | undefined,
+    authority?: FactoryDecisionAuthority,
   ): Promise<RunDecisionItem> {
-    const run = await this.untimedItemRunner(caller, record, signal);
+    const run = await this.untimedItemRunner(caller, record, signal, authority);
     // decisions_list shows timing for saved decisions only. An ad-hoc
     // definition would take a slot and evict a saved one's window.
     if (isAdHocDecisionId(record.decisionId)) return run;
@@ -1616,8 +1628,9 @@ export class OpenAIDecisionsService {
     caller: OpenAIDecisionCaller,
     record: OpenAIDecisionVersionRecord,
     signal: AbortSignal | undefined,
+    authority?: FactoryDecisionAuthority,
   ): Promise<RunDecisionItem> {
-    const run = await this.ungatedItemRunner(caller, record, signal);
+    const run = await this.ungatedItemRunner(caller, record, signal, authority);
     // Checked again per item: turning a provider off stops a batch that is
     // running and a call waiting in its lane. The error stops the batch.
     return async (input) => {
@@ -1630,6 +1643,7 @@ export class OpenAIDecisionsService {
     caller: OpenAIDecisionCaller,
     record: OpenAIDecisionVersionRecord,
     signal: AbortSignal | undefined,
+    authority?: FactoryDecisionAuthority,
   ): Promise<RunDecisionItem> {
     this.assertProviderEnabled(record.provider);
     if (record.provider !== "openai") {
@@ -1647,7 +1661,7 @@ export class OpenAIDecisionsService {
         if (input.images.length > 0 && !decisionImageCapabilities(provider, target.model).supported) {
           throw new OpenAIDecisionsError("images_unsupported", unsupportedImagesMessage(provider));
         }
-        return await this.postSystemOne(record, provider, target, input, signal);
+        return await this.postSystemOne(record, provider, target, input, signal, authority);
       };
     }
     const apiKey = (await this.options.readApiKey())?.trim();
@@ -1657,7 +1671,7 @@ export class OpenAIDecisionsService {
         "No OpenAI Decisions API key is saved. Add one in Settings → AI Providers → OpenAI Decisions.",
       );
     }
-    return async (input) => await this.post(caller, record, input, apiKey, signal);
+    return async (input) => await this.post(caller, record, input, apiKey, signal, authority);
   }
 
   /**
@@ -1873,12 +1887,30 @@ export class OpenAIDecisionsService {
     };
   }
 
+  private async prepareFactoryDispatch(
+    authority: FactoryDecisionAuthority, provider: RegisteredDecisionProvider, model: string, signal?: AbortSignal,
+  ): Promise<() => void> {
+    if (provider !== authority.provider || model !== authority.model) {
+      throw new OpenAIDecisionsError("model_unavailable", "The wire provider or model differs from the Factory standing grant.");
+    }
+    const claim = await authority.prepareDispatch();
+    return () => {
+      signal?.throwIfAborted();
+      this.assertProviderEnabled(provider);
+      if (provider === "jev" && this.options.readProviderModel?.(provider) !== model) {
+        throw new OpenAIDecisionsError("model_unavailable", "The configured Jev model changed before Factory dispatch.");
+      }
+      claim();
+    };
+  }
+
   private async post(
     caller: OpenAIDecisionCaller,
     record: OpenAIDecisionVersionRecord,
     input: PreparedDecisionInput,
     apiKey: string,
     signal: AbortSignal | undefined,
+    authority?: FactoryDecisionAuthority,
   ): Promise<DecisionItemResult> {
     const account = this.options.readAccountSettings();
     const body = buildOpenAIDecisionsRequestBody({
@@ -1893,8 +1925,10 @@ export class OpenAIDecisionsService {
         threadId: caller.threadId,
       })),
     });
+    if (authority) (await this.prepareFactoryDispatch(authority, "openai", body.model, signal))();
     const result = await postOpenAIDecision({
       body,
+      ...(authority ? { maxRetries: 0 as const } : {}),
       apiKey,
       ...(account.organizationId ? { organizationId: account.organizationId } : {}),
       ...(account.projectId ? { projectId: account.projectId } : {}),
@@ -1962,6 +1996,7 @@ export class OpenAIDecisionsService {
     target: SystemOneTarget,
     input: PreparedDecisionInput,
     signal: AbortSignal | undefined,
+    authority?: FactoryDecisionAuthority,
   ): Promise<DecisionItemResult> {
     const request = buildSystemOneDecisionRequest({
       questions: record.questions,
@@ -1969,6 +2004,7 @@ export class OpenAIDecisionsService {
       input: input.value,
       media: { provider, images: input.images },
     });
+    if (authority) (await this.prepareFactoryDispatch(authority, provider, target.model, signal))();
     const result = await postSystemOneDecision({
       target,
       request,
@@ -1994,7 +2030,7 @@ export class OpenAIDecisionsService {
       name: record.name,
       version: record.version,
       provider,
-      model: result.model ?? target.model,
+      model: result.model ?? (authority ? undefined : target.model),
       answers: result.answers,
       // System One reports no token usage, so PwrAgent records no spend line.
       usage: { priceStatus: "unavailable", priceUnavailableReason: "the provider reports no token usage" },

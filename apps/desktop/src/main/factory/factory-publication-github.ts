@@ -6,16 +6,17 @@ import type { ForgeRepository } from "../pr-status/forge-tool-contract";
 const PR_FIELDS = `id number state isDraft headRefName headRefOid baseRefName
   headRepository { id } baseRepository { id } baseRef { target { oid } }
   labels(first: 32) { nodes { name } pageInfo { hasNextPage } }`;
-const query = (tracked: boolean) => `query FactoryPublication(
-  $owner: String!, $name: String!, $head: String!, $base: String!, ${tracked ? "$number: Int!" : "$branch: String!"}
+const query = (tracked: boolean, standing: boolean) => `query FactoryPublication(
+  $owner: String!, $name: String!, $head: String!, $base: String!, ${standing ? "$target: String!, " : ""}${tracked ? "$number: Int!" : "$branch: String!"}
 ) {
   repository(owner: $owner, name: $name) {
     id nameWithOwner
+    ${standing ? "isFork viewerPermission mergeQueue(branch: $target) { id }" : ""}
     head: ref(qualifiedName: $head) { target { oid } }
     base: ref(qualifiedName: $base) { target { oid } }
-    ${tracked ? `selected: pullRequest(number: $number) { ${PR_FIELDS} }`
+    ${tracked ? `selected: pullRequest(number: $number) { ${PR_FIELDS} ${standing ? "authorAssociation" : ""} }`
       : `matches: pullRequests(first: 2, headRefName: $branch) {
-        nodes { ${PR_FIELDS} } pageInfo { hasNextPage }
+        nodes { ${PR_FIELDS} ${standing ? "authorAssociation" : ""} } pageInfo { hasNextPage }
       }`}
   }
 }`;
@@ -29,10 +30,13 @@ const pr = z.object({
   id, number: z.int().positive(), state: z.enum(["OPEN", "CLOSED", "MERGED"]), isDraft: z.boolean(),
   headRefName: z.string(), headRefOid: oid, baseRefName: z.string(),
   headRepository: repoId.nullable(), baseRepository: repoId.nullable(), baseRef: ref,
+  authorAssociation: z.string().optional(),
   labels: z.object({ nodes: z.array(z.object({ name: z.string() })).max(32), pageInfo }).nullable(),
 });
 const repository = z.object({
   id, nameWithOwner: z.string(), head: ref, base: ref,
+  isFork: z.boolean().optional(), viewerPermission: z.string().nullable().optional(),
+  mergeQueue: repoId.nullable().optional(),
   selected: pr.nullable().optional(),
   matches: z.object({ nodes: z.array(pr).max(2), pageInfo }).optional(),
 });
@@ -42,6 +46,7 @@ export type FactoryPublishedPr = {
   id: string;
   number: number;
   url: string;
+  standingLabels?: string[];
   readiness: "draft" | "not_ready_label" | "ready" | "unknown";
 };
 
@@ -53,6 +58,32 @@ type Observation =
 export function factoryGithubRepository(repository: string): ForgeRepository {
   const [owner = "", repo = ""] = repository.split("/");
   return { provider: "github", host: "github.com", owner, repo };
+}
+
+function hasStandingQueue(repo: { isFork?: boolean; mergeQueue?: { id: string } | null; viewerPermission?: string | null }) {
+  return repo.isFork === false && !!repo.mergeQueue && ["ADMIN", "MAINTAIN", "WRITE"].includes(repo.viewerPermission ?? "");
+}
+
+const standingScopeResponse = z.object({ data: z.object({ repository: repository.pick({
+  id: true, nameWithOwner: true, isFork: true, viewerPermission: true, mergeQueue: true, base: true,
+}).nullable() }), errors: z.array(z.unknown()).max(0).optional() });
+
+export async function verifyFactoryGithubStandingScope(
+  github: ForgeCiClient["requestGithub"], expected: { repository: string; repositoryId: string; target: string }, baseOid: string,
+): Promise<boolean> {
+  const target = factoryGithubRepository(expected.repository);
+  const payload = await github(target, { path: "", graphql: true, body: {
+    query: `query FactoryStandingScope($owner: String!, $name: String!, $target: String!, $base: String!) {
+      repository(owner: $owner, name: $name) {
+        id nameWithOwner isFork viewerPermission mergeQueue(branch: $target) { id }
+        base: ref(qualifiedName: $base) { target { oid } }
+      }
+    }`,
+    variables: { owner: target.owner, name: target.repo, target: expected.target, base: `refs/heads/${expected.target}` },
+  } }).catch(() => undefined);
+  const repo = standingScopeResponse.safeParse(payload).data?.data.repository;
+  return !!repo && repo.id === expected.repositoryId && repo.nameWithOwner.toLowerCase() === expected.repository
+    && repo.base?.target.oid === baseOid && hasStandingQueue(repo);
 }
 
 const createdIdentity = z.object({ node_id: id, number: z.int().min(1).max(2_147_483_647) });
@@ -80,15 +111,16 @@ export async function observeFactoryGithubPublication(
   github: ForgeCiClient["requestGithub"],
   args: {
     repository: string; branch: string; base: string; headOid: string; baseOid: string;
-    repositoryId?: string; prNumber?: number; prId?: string; notReadyLabel?: string;
+    repositoryId?: string; prNumber?: number; prId?: string; notReadyLabel?: string; standing?: boolean;
   },
 ): Promise<Observation> {
   const target = factoryGithubRepository(args.repository);
   const tracked = args.prNumber !== undefined;
   const payload = await github(target, {
     path: "", graphql: true,
-    body: { query: query(tracked), variables: {
+    body: { query: query(tracked, args.standing === true), variables: {
       owner: target.owner, name: target.repo, head: `refs/heads/${args.branch}`, base: `refs/heads/${args.base}`,
+      ...(args.standing ? { target: args.base } : {}),
       ...(tracked ? { number: args.prNumber } : { branch: args.branch }),
     } },
   }).catch(() => undefined);
@@ -104,6 +136,10 @@ export async function observeFactoryGithubPublication(
     && selected.headRepository?.id === repo.id && selected.baseRepository?.id === repo.id
     && selected.headRefName === args.branch && selected.baseRefName === args.base;
   const prIdentity = !ambiguous && matchesIdentity && selected ? { id: selected.id, number: selected.number } : undefined;
+  if (args.standing && (!hasStandingQueue(repo)
+    || (selected && !["OWNER", "MEMBER"].includes(selected.authorAssociation ?? "")))) {
+    return { status: "conflict", reason: "Standing authority requires a first-party repository, a protected queue, write access and first-party PR authorship." };
+  }
   if (!repo.head || !repo.base) return { status: "missing", reason: "The pushed branch or target branch is missing on GitHub.", prIdentity };
   if (repo.head.target.oid !== args.headOid || repo.base.target.oid !== args.baseOid) {
     return { status: "stale", reason: "The pushed head or target tip differs from the reviewed revision.", prIdentity };
@@ -122,6 +158,9 @@ export async function observeFactoryGithubPublication(
   if (selected.headRefOid !== args.headOid || selected.baseRef?.target.oid !== args.baseOid) {
     return { status: "stale", reason: "The pull request differs from the reviewed head or target tip.", prIdentity };
   }
+  if (args.standing && (!selected.labels || selected.labels.pageInfo.hasNextPage)) {
+    return { status: "uncertain", reason: "GitHub did not return the complete PR label list." };
+  }
   const holdLabel = args.notReadyLabel?.toLowerCase();
   const readiness = selected.isDraft ? "draft"
     : !holdLabel ? "ready"
@@ -130,6 +169,7 @@ export async function observeFactoryGithubPublication(
   return {
     status: "current", repositoryId: repo.id, pr: {
       id: selected.id, number: selected.number, url: `https://github.com/${args.repository}/pull/${selected.number}`, readiness,
+      ...(args.standing && selected.labels ? { standingLabels: selected.labels.nodes.map(({ name }) => name) } : {}),
     },
   };
 }

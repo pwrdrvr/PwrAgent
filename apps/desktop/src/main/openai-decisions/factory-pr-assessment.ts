@@ -1,5 +1,12 @@
 import type { OpenAIDecisionAdHocDefinition } from "@pwragent/shared/openai-decisions";
 
+/** Owner-only admission before an enrolled model can receive Factory evidence. */
+export type FactoryDecisionAuthority = {
+  provider: "openai" | "jev";
+  model: string;
+  prepareDispatch(): Promise<() => void>;
+};
+
 export const FACTORY_PR_PRESET = "factory_pr_review_v1";
 
 const sha = { type: "string", minLength: 40, maxLength: 64 };

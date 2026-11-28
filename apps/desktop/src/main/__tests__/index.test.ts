@@ -3683,6 +3683,7 @@ vi.mock("../runtime-lease-manager", () => {
 vi.mock("../app-server/desktop-app-server-service", () => {
   const service = {
     archiveThread: appServerArchiveThreadMock,
+    onPrStatusTransition: vi.fn(() => () => undefined),
     setThreadPin: appServerSetThreadPinMock,
     markThreadSeen: appServerMarkThreadSeenMock,
     setThreadParent: vi.fn(),

@@ -64,6 +64,7 @@ type GithubMergeOptions = {
   deadlineAt?: number;
   /** An explicit operator confirmation backed by a revision-bound Factory plan. */
   confirmedQueue?: {
+    stackRead?: ForgeCiClient["requestGithub"];
     refresh: (signal?: AbortSignal) => Promise<{ gate: GithubMergeQueueGate; beforeEnqueue: () => void }>;
   };
   /**
@@ -420,7 +421,7 @@ export class GithubPrFetcher {
       }
       assertStackMergeBaseUnchanged(checked.base, gate.baseRef);
       const graphql = this.queueGraphql(reference, run, true);
-      await runGithubQueueMerge(gate, async (query, variables) => {
+      await runGithubQueueMerge(gate, (query, variables) => {
         params.assertCanMerge?.(reference.url);
         beforeEnqueue();
         return graphql(query, ["-f", `id=${variables.id}`, "-f", `head=${variables.head}`]);
@@ -581,11 +582,13 @@ export class GithubPrFetcher {
     reference: PullRequestReferenceIdentity,
     run: (args: string[]) => Promise<{ stdout: string }>,
     signal?: AbortSignal,
+    read?: ForgeCiClient["requestGithub"],
   ): (route: string) => Promise<unknown> {
     const endpoint = `repos/${encodeURIComponent(reference.org)}/${encodeURIComponent(reference.repo)}`;
     const repository = { provider: "github" as const, host: reference.provider, owner: reference.org, repo: reference.repo };
     const transport = stackTransport;
     return async (route) => {
+      if (read) return await read(repository, { path: endpoint + route }, signal);
       if (transport) return await transport.requestGithubForOperatorMergePreflight(repository, { path: endpoint + route }, signal);
       const response = await run(["api", "--hostname", reference.provider, endpoint + route]);
       return JSON.parse(response.stdout);
@@ -602,7 +605,8 @@ export class GithubPrFetcher {
     const catalogs = cwd ? (await readStackClones([cwd], { signal })).flatMap(({ catalog }) => catalog.status === "ok" ? [catalog.catalog] : []) : [];
     const repository = { provider: "github" as const, host: reference.provider, owner: reference.org, repo: reference.repo };
     const transport = stackTransport;
-    const githubGet = this.githubGet(reference, run, signal);
+    const stackRead = params.confirmedQueue?.stackRead;
+    const githubGet = this.githubGet(reference, run, signal, stackRead);
     let remaining = 8;
     const assertBudget = () => {
       if (params.confirmedQueue && remaining-- <= 0) {
@@ -614,6 +618,9 @@ export class GithubPrFetcher {
       return githubGet(route);
     }, async (query, variables) => {
       assertBudget();
+      if (stackRead) {
+        return (await stackRead(repository, { graphql: true, path: "", body: { query, variables } }, signal) as { data?: unknown }).data;
+      }
       if (transport) {
         return (await transport.requestGithubForOperatorMergePreflight(repository, {
           graphql: true, path: "", body: { query, variables },

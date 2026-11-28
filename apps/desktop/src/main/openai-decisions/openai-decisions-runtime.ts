@@ -82,7 +82,7 @@ export function createOpenAIDecisionsAgentToolsHandler(params: {
   resolveResearchRunContext?: OpenAIDecisionsServiceOptions["resolveResearchRunContext"];
   /** Called when a background batch settles; `woken` is false when no wake-up turn was delivered. */
   onBackgroundBatchSettled?: OpenAIDecisionsServiceOptions["onBackgroundBatchSettled"];
-}): PwrAgentOpenAIDecisionsHandler {
+}): PwrAgentOpenAIDecisionsHandler & Pick<OpenAIDecisionsService, "invokeFactoryAssessment"> {
   // Opened on first tool call, so installing the handler never touches the
   // profile database during boot.
   let store: OpenAIDecisionRegistryStorage | undefined;
@@ -170,6 +170,7 @@ export function createOpenAIDecisionsAgentToolsHandler(params: {
     register: (caller, args) => service.register(caller, args),
     list: (caller, args) => service.list(caller, args),
     invoke: async (caller, args, signal, onProgress) => await service.invoke(caller, args, signal, onProgress),
+    invokeFactoryAssessment: (caller, authority, input, signal) => service.invokeFactoryAssessment(caller, authority, input, signal),
     update: (caller, args) => service.update(caller, args),
     delete: (caller, args) => service.delete(caller, args),
     batchResults: async (caller, args) => await service.batchResults(caller, args),
