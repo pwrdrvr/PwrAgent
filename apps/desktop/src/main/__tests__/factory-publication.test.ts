@@ -18,6 +18,7 @@ import { DEFAULT_PROJECT_FORGE_AUTOMATION } from "@pwragent/shared/project-forge
 import { SqliteFactoryPublicationStore } from "@pwragent/sqlite-storage/factory-publication-store";
 import { getProjectForgeAutomationIndex } from "../app-server/project-forge-automation-index";
 import { createFactoryOperatorCommands } from "../factory/factory-operator-commands";
+import { assertFactoryProjectAllowsQueue } from "../factory/factory-landing";
 import type { createOwnerFactoryStanding } from "../factory/factory-standing";
 import { computePrStatusTransition } from "../pr-status/pr-transitions";
 import { GithubPrFetcher, installGithubMergeStackTransport } from "../pr-status/github-pr-fetcher";
@@ -37,7 +38,7 @@ import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-w
 import {
   createFactoryAdmissionStorage, createFactoryBranchReviewStorage, createFactoryPublicationStorage, createFactoryLandingStorage, createFactoryStandingStorage,
 } from "../storage/factory-admission-storage";
-import { resetDesktopOverlayStoreForTests, setDesktopOverlayStoreForTests } from "../storage/desktop-overlay-store";
+import { getDesktopOverlayStore, resetDesktopOverlayStoreForTests, setDesktopOverlayStoreForTests } from "../storage/desktop-overlay-store";
 import { SqliteOverlayStore } from "../storage/overlay-store-sqlite";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 
@@ -752,6 +753,71 @@ it("blocks drafts, hold labels, head-only or skipped CI, stale identity, project
   });
   expect(await h.enqueue(good.planId)).toMatchObject({ status: "blocked", reason: expect.stringContaining("Merge held") });
   expect(h.providerWrites).not.toHaveBeenCalled();
+});
+
+it("checks a candidate's merge hold without decoding unrelated waits or rereading a holder thread", async () => {
+  const h = await fixture();
+  const db = StateDb.open(h.dbPath);
+  const active = vi.spyOn(h.dependencies, "active");
+  const overlay = getDesktopOverlayStore();
+  const attached = vi.spyOn(overlay, "readThreadPullRequestUrls");
+  const pullRequest = `https://github.com/${repository}/pull/42`;
+  await overlay.addThreadPullRequestReference({
+    backend: "codex", threadId: "holder", pr: {
+      provider: "github", org: "pwrdrvr", repo: "synthetic", number: 42, url: pullRequest, state: "pending", reviewState: "ready_for_review",
+    },
+  });
+  const assertPolicy = () => assertFactoryProjectAllowsQueue(
+    h.projectKey, "implementation", { base: "main", repository }, [], pullRequest,
+  );
+  try {
+    const insert = db.raw.prepare(`
+      INSERT INTO thread_dependencies (dependency_id, backend, thread_id, status, created_at, payload)
+      VALUES (?, 'codex', ?, 'waiting', 1, ?)
+    `);
+    const seed = (id: string, threadId: string, holdMerge: boolean) => insert.run(id, threadId, JSON.stringify({
+      id, backend: "codex", threadId, holdMerge, status: "waiting", mode: "all", conditions: [
+        { backend: "codex", threadId: "prerequisite", when: "turn_completed" },
+      ],
+    }));
+    seed("hold-one", "holder", true);
+    seed("hold-two", "holder", true);
+    let seeded = 0;
+    const probes = db.raw.transaction((count: number) => {
+      while (seeded < count) {
+        seed(`unrelated-${seeded}`, `unrelated-${seeded}`, false);
+        seeded++;
+      }
+    });
+    const costs = [];
+    for (const count of [128, 256, 512]) {
+      probes(count);
+      active.mockClear();
+      attached.mockClear();
+      const { writes } = await measureSqliteWrites(() => expect(assertPolicy).toThrow("Merge held"));
+      costs.push({
+        decodedNonHolds: active.mock.results.reduce((sum, result) => sum + (result.value?.length ?? 0) - 2, 0),
+        attachmentReads: attached.mock.calls.length,
+        commits: writes.commits,
+      });
+    }
+    expect(costs).toEqual(Array.from({ length: 3 }, () => ({ decodedNonHolds: 0, attachmentReads: 1, commits: 0 })));
+    expect(h.dependencies.activeMergeHolds().map(({ id }) => id).sort()).toEqual(["hold-one", "hold-two"]);
+    const { writes } = await measureSqliteWrites(() => {
+      h.dependencies.cancel("codex", "holder", "hold-one", 2);
+      h.dependencies.cancel("codex", "holder", "hold-two", 2);
+    });
+    expect(assertPolicy).not.toThrow();
+    expectSqliteWriteBudget({
+      scenario: "factory-merge-hold-index-retirement",
+      note: "One existing commit per cancelled hold. The partial index retires each entry in that commit.",
+      writes,
+    });
+  } finally {
+    active.mockRestore();
+    attached.mockRestore();
+    db.close();
+  }
 });
 
 it("fences competing and paused work during stack reads, and never replays an unknown provider reply", async () => {

@@ -90,6 +90,7 @@ async function fixture(workItem?: FactoryWorkItem) {
   });
   const runtimeIdentity = vi.spyOn(profile, "getProcessRuntimeIdentity");
   let generation = 0;
+  let leaseHeld = true;
   const overlay = new SqliteOverlayStore(db);
   await overlay.upsertDirectoryLaunchpad({
     directoryKey: request.projectKey, directoryKind: "directory", directoryLabel: "Fixture", directoryPath: project,
@@ -124,7 +125,7 @@ async function fixture(workItem?: FactoryWorkItem) {
     vi.mocked(createFactoryBranchReviewStorage).mockReturnValue(store);
     runtimeIdentity.mockReturnValue({ instanceId: `review-owner-${++generation}`, startedAt: Date.now() });
     setDesktopOverlayStoreForTests(new SqliteOverlayStore(db));
-    return { client, reviews, ownerRegistry, store, service: createOwnerFactoryBranchReview(ownerRegistry, federation, () => true) };
+    return { client, reviews, ownerRegistry, store, service: createOwnerFactoryBranchReview(ownerRegistry, federation, () => leaseHeld) };
   };
   let runtime = createOwner();
   const command = (action: string, fields = {}) => handleOutpostCommand(
@@ -133,6 +134,7 @@ async function fixture(workItem?: FactoryWorkItem) {
   ) as ReturnType<typeof runtime.service.command>;
   return {
     project, worktree, request, commit, command, approve, threadState,
+    setLease(value: boolean) { leaseHeld = value; },
     get client() { return runtime.client; },
     get reviews() { return runtime.reviews; },
     get registry() { return runtime.ownerRegistry; },
@@ -335,6 +337,24 @@ it("refuses a moved target during child setup before a review turn can start", a
     return startThread(params);
   });
   expect(await h.command("start")).toMatchObject({ status: "stale", recordedResult: "refused" });
+  expect(h.client.startTurnCallCount).toBe(0);
+  await git(h.project, ["update-ref", baseRef, h.request.baseOid]);
+  await h.restart();
+  expect(await h.command("start")).toMatchObject({ status: "started" });
+  expect(h.client.startTurnCallCount).toBe(1);
+});
+
+it("refuses to start after the owner loses its lease during the final committed-range check", async () => {
+  const h = await fixture();
+  h.approve();
+  const invoke = gitExecutable.runGitCommand;
+  let ranges = 0;
+  vi.spyOn(gitExecutable, "runGitCommand").mockImplementation(async (...args) => {
+    const result = await invoke(...args);
+    if (args[1][0] === "merge-base" && ++ranges === 2) h.setLease(false);
+    return result;
+  });
+  expect(await h.command("start")).toMatchObject({ status: "refused" });
   expect(h.client.startTurnCallCount).toBe(0);
 });
 
