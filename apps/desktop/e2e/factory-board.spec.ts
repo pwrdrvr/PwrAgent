@@ -48,6 +48,11 @@ for (const theme of (captureDir ? ["dark", "light"] : ["dark"]) as ("dark" | "li
       await row.press("Enter");
       const drawer = factory.getByRole("complementary");
       await expect(drawer.getByRole("heading", { name: branch, exact: true })).toBeFocused();
+      if (!before) {
+        // Nothing moved, so the object IDs start folded under Revisions.
+        await expect(drawer.getByText(head, { exact: true })).toBeHidden();
+        await drawer.locator("summary", { hasText: "Revisions" }).click();
+      }
       await expect(drawer.getByText(head, { exact: true })).toBeVisible();
       await expect(drawer.getByText(base, { exact: true })).toBeVisible();
       await expect(drawer.getByText(reviewId, { exact: true })).toBeVisible();
