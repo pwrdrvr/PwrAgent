@@ -69,6 +69,31 @@ it("withdraws authority at membership ingress and never revives it from an overt
   }));
 });
 
+it("matches a complete scan when archiving one of two members sharing a checkout path", () => {
+  const index = population([1]);
+  const first = index.threads[0]!;
+  const second = { ...first, id: "second" };
+  const scopes = new NavigationDirectoryScope();
+  const key = index.directories[0]!.key;
+  const started = { backend: second.source, notification: { method: "thread/started", params: { thread: second } } } as AgentEvent;
+  const git = change(first, "navigation/threadGitWorkingState/updated");
+  scopes.remember(index, scopes.checkpoint());
+  scopes.invalidate(started);
+  expect(scopes.forEvent(git)).toBeUndefined();
+  expect(scopes.rememberLifecycle(scopes.checkpoint(), second, key, true)).toBe(true);
+  expect(scopes.forEvent(change(second))?.directoryKeys).toEqual([key]);
+  scopes.invalidate(change(first, "thread/archived"));
+  expect(scopes.rememberLifecycle(scopes.checkpoint(), first, key, false)).toBe(true);
+  expect(scopes.forEvent(change(first))).toBeUndefined();
+  expect(scopes.forEvent(git)?.directoryKeys).toEqual([key]);
+  scopes.invalidate(change(second, "thread/archived"));
+  const overtaken = scopes.checkpoint();
+  scopes.invalidate(change(first, "thread/parent/set"));
+  expect(scopes.rememberLifecycle(overtaken, second, key, false)).toBe(false);
+  expect(scopes.rememberLifecycle(scopes.checkpoint(), second, key, false)).toBe(false);
+  expect(scopes.forEvent(git)).toBeUndefined();
+});
+
 it("omits unknown identities, membership changes, foreign owners and scopes over the exact UTF-8 wire budget", () => {
   const index = population([1]);
   const scopes = new NavigationDirectoryScope();

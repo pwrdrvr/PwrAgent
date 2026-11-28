@@ -29,6 +29,7 @@ function fixture(observe?: (event: AgentEvent) => void, durable = false,
     ? storage.readNavigationQueryThreads({ backend: "all", threads }).threads
     : threads.map((row) => ({ ...row, inbox: { inInbox: false }, ...overlays.get(row.id) }));
   const directories = (threads: NavigationThreadSummary[]) => ({ directories: storage ? storage.readNavigationQueryDirectories(threads).directories : buildDirectorySummaries({ threads }) });
+  const directoryPass = vi.fn(directories);
   const full = () => {
     const inputs = rows();
     const threads = storage ? storage.readNavigationQueryIndex({ backend: "all", threads: inputs }) : undefined;
@@ -48,6 +49,12 @@ function fixture(observe?: (event: AgentEvent) => void, durable = false,
   let inputKeys = new Set<string>();
   let version = 0;
   const lists: string[] = [];
+  const notified = vi.fn(() => complete.resolve());
+  const join = vi.fn(async (rows: AppServerThreadSummary[], coverage: ReturnType<typeof full>["coverage"], mode: string) => {
+    if (mode === "refresh") await gate;
+    const threads = projectRows(rows);
+    return { threads, coverage, ...directories(threads) };
+  });
   const live = new LiveNavigationIndex({
     backend: "all", version: () => String(version) + ":0", changedKeys: () => undefined,
     sqlite: async (known) => { const result = structuredClone(rows().filter((row) => known.some((old) => old.id === row.id))); await gate; return result; },
@@ -57,25 +64,22 @@ function fixture(observe?: (event: AgentEvent) => void, durable = false,
       await gate;
       return { rows: captured, coverage: { state: "complete" } };
     },
-    join: async (rows, coverage) => {
-      const threads = projectRows(rows);
-      return { threads, coverage, ...directories(threads) };
-    },
+    join,
     cached: (_, id) => providers.get(id), refresh,
     projectRows: async (rows) => {
       const pause = pauseProjection?.();
       if (pause) await pause;
       return projectRows(rows);
     },
-    directories: async (threads) => { await gate; return directories(threads); },
-    inputKeys: () => inputKeys, retentionChanged: () => {}, notify: () => complete.resolve(), failed: (error) => { throw error; },
+    directories: async (threads) => { await gate; return directoryPass(threads); },
+    inputKeys: () => inputKeys, retentionChanged: () => {}, notify: notified, failed: (error) => { throw error; },
   });
   const emit = (notification: AgentEvent["notification"]) => {
     const event = { backend: "codex" as const, notification };
     observe?.(event);
     live.event(event);
   };
-  return { live, providers, archived, overlays, full, emit, lists, persist, close: () => { live.close(); db?.close(); },
+  return { live, providers, archived, overlays, full, emit, lists, persist, directoryPass, join, notified, close: () => { live.close(); db?.close(); },
     block: (promise: Promise<void>) => { gate = promise; },
     setInputKeys: (...keys: string[]) => { inputKeys = new Set(keys); },
     external: () => { version++; },
@@ -125,7 +129,14 @@ async function compareSequence(ops: readonly { kind: string; id: string; on: boo
         f.emit({ method: "navigation/thread/seen", params: { threadId: id } });
       }
       if (kind === "pin" || kind === "parent" || kind === "seen") f.persist(id);
-      const index = await f.live.read();
+      let index = await f.live.read();
+      // Losing a directory's last member can require checkout discovery. The
+      // reader may see the last observation before the owner settles.
+      for (let attempt = 0; attempt < 8 && !f.live.isCurrent(index); attempt++) {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        index = await f.live.read();
+      }
+      expect(f.live.isCurrent(index)).toBe(true);
       const reference = createNavigationQuerySnapshot({ ...f.full(), observedAt: index.observedAt });
       for (const query of [
         { kind: "lens", lens: "inbox", roots: "pinned" }, { kind: "directory-index" },
@@ -150,7 +161,24 @@ async function compareSequence(ops: readonly { kind: string; id: string; on: boo
 }
 
 it("agrees with full projection after status, pin, archive, parent, seen and reconnect events", async () => {
-  await fc.assert(fc.asyncProperty(fc.array(operation, { minLength: 5, maxLength: 18 }), (ops) => compareSequence(ops)), { numRuns: 5 });
+  await fc.assert(fc.asyncProperty(fc.array(operation, { minLength: 5, maxLength: 18 }), (ops) => compareSequence(ops)),
+    { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});
+
+it("serves the last directory until archiving its final member is settled", async () => {
+  const f = fixture();
+  for (const id of ["b", "c", "d"]) f.archived.add(id);
+  try {
+    const before = await f.live.read();
+    const done = f.completion();
+    f.archived.add("a");
+    f.emit({ method: "thread/archived", params: { threadId: "a" } });
+    expect(await f.live.read()).toBe(before);
+    expect(before.directories).toHaveLength(1);
+    await done;
+    expect((await f.live.read()).directories).toEqual(f.full().directories);
+    expect(f.notified).toHaveBeenCalledTimes(1);
+  } finally { f.close(); }
 });
 
 it("publishes one sparse Attention delta when status edits arrive during row projection", async () => {
@@ -499,6 +527,99 @@ it("serves the last observation while directory discovery is blocked", async () 
     const index = await f.live.read();
     expect(index.directories).toEqual(f.full().directories);
     expect(index.threads[0]!.linkedDirectories[0]?.path).toBe("/new");
+  } finally { gate.resolve(); f.close(); }
+});
+
+it("starts and archives in a known directory without reprojecting the inventory", async () => {
+  const f = fixture();
+  const seed = f.providers.get("a")!;
+  f.providers.set("elsewhere", { ...seed, id: "elsewhere",
+    linkedDirectories: [{ id: "other", kind: "local", path: "/other", label: "Other" }] });
+  try {
+    const initial = await f.live.read();
+    const thread = { ...seed, id: "new", updatedAt: 4, createdAt: 3 };
+    f.overlays.set(thread.id, { inbox: { inInbox: true } });
+    f.providers.set(thread.id, thread);
+    f.emit({ method: "thread/started", params: { thread } });
+    const started = await f.live.read();
+    expect(started.directories).toEqual(f.full().directories);
+    expect(started.directories[0]).toBe(initial.directories[0]);
+    f.archived.add(thread.id);
+    f.emit({ method: "thread/archived", params: { threadId: thread.id } });
+    const archived = await f.live.read();
+    expect(archived.directories).toEqual(f.full().directories);
+    expect(archived.directories[0]).toBe(initial.directories[0]);
+    expect(initial.directories[1]!.latestUpdatedAt).toBe(2);
+    expect(started.directories[1]!.latestUpdatedAt).toBe(4);
+    expect(f.directoryPass).not.toHaveBeenCalled();
+  } finally { f.close(); }
+});
+
+it("matches full directories through repeated starts and archives with secondary links and changing activity", async () => {
+  await fc.assert(fc.asyncProperty(fc.array(fc.record({
+    slot: fc.integer({ min: 0, max: 2 }), archive: fc.boolean(),
+    updatedAt: fc.integer({ min: 0, max: 5 }), unread: fc.boolean(), child: fc.boolean(),
+  }), { minLength: 5, maxLength: 16 }), async (ops) => {
+    const f = fixture();
+    const seed = f.providers.get("a")!;
+    const secondary = { id: "secondary", kind: "local" as const, path: "/secondary", label: "Secondary" };
+    const requests: NavigationQueryRequest[] = [
+      { protocol: 2, consumer: "main-sidebar", query: { kind: "lens", lens: "attention", attention: "active" } },
+      { protocol: 2, consumer: "main-sidebar", query: { kind: "exact", identities: [{ backend: "codex", threadId: "a" }] } },
+    ];
+    f.providers.set("elsewhere", { ...seed, id: "elsewhere", linkedDirectories: [secondary] });
+    try {
+      const first = await f.live.read();
+      for (const op of ops) {
+        const id = "new-" + op.slot;
+        if (op.archive) {
+          f.providers.delete(id);
+          f.emit({ method: "thread/archived", params: { threadId: id } });
+        } else {
+          if (f.providers.has(id)) continue;
+          const thread = { ...seed, id, createdAt: op.slot, updatedAt: op.updatedAt, threadStatus: "active" as const,
+            linkedDirectories: [...seed.linkedDirectories, secondary] };
+          f.providers.set(id, thread);
+          f.overlays.set(id, { inbox: { inInbox: op.unread },
+            ...(op.child && { parentThreadId: seed.id, parentThreadBackend: seed.source }) });
+          f.emit({ method: "thread/started", params: { thread } });
+        }
+        const actual = await f.live.read();
+        const expected = f.full();
+        expect(actual.directories).toEqual(expected.directories);
+        expect(actual.directories[1]).toBe(first.directories[1]);
+        for (const request of requests) {
+          expect(projectNavigationQuery({ index: actual, request })).toEqual(projectNavigationQuery({ index: expected, request }));
+        }
+      }
+      expect(f.directoryPass).not.toHaveBeenCalled();
+    } finally { f.close(); }
+  }), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
+});
+
+it("publishes once after missing checkout evidence and interleaved archive settle", async () => {
+  const f = fixture();
+  const gate = Promise.withResolvers<void>();
+  try {
+    const old = await f.live.read();
+    const thread = { ...f.providers.get("a")!, id: "new-checkout", projectKey: "/new-checkout" };
+    const done = f.completion();
+    f.block(gate.promise);
+    f.providers.set(thread.id, thread);
+    f.emit({ method: "thread/started", params: { thread } });
+    expect(await f.live.read()).toBe(old);
+    expect(f.notified).not.toHaveBeenCalled();
+    f.archived.add("b");
+    f.emit({ method: "thread/archived", params: { threadId: "b" } });
+    expect(await f.live.read()).toBe(old);
+    gate.resolve();
+    await done;
+    const fresh = await f.live.read();
+    expect(fresh.directories).toEqual(f.full().directories);
+    expect(fresh.threads.map((row) => row.id)).toEqual(["a", "c", "d", thread.id]);
+    expect(f.notified).toHaveBeenCalledTimes(1);
+    expect(f.join.mock.calls.map(([, , mode]) => mode)).toEqual(["saved", "refresh"]);
+    expect(f.directoryPass).not.toHaveBeenCalled();
   } finally { gate.resolve(); f.close(); }
 });
 

@@ -331,6 +331,99 @@ function patchDirectoryActivity(source: NavigationDirectorySummary[], changes: R
   return directories;
 }
 
+/** Publish one local membership edit with settled directory geometry. The
+ * caller excludes rows whose identity can change another thread's parent,
+ * plus checkout and workspace membership that needs its own projection. */
+export function replaceNavigationQueryMember(index: NavigationQueryIndex, member: NavigationThreadSummary,
+  removedAt: number | undefined, directory: { position: number; row: NavigationDirectorySummary } | undefined,
+  inputRequestThreadKeys: ReadonlySet<string>, observedAt: number): NavigationQueryIndex {
+  const previous = snapshots.get(index);
+  const projection = previous?.acceleration.projection;
+  const threads = index.threads.slice();
+  const added = removedAt === undefined;
+  if (added) threads.push(member);
+  else threads.splice(removedAt, 1);
+  const directories = directory ? patchSnapshotCollection(index.directories, new Map([[directory.position, directory.row]])) : index.directories;
+  if (!previous || !projection || !certifiedCollections.has(index.threads) || !certifiedCollections.has(directories)) {
+    return createNavigationQuerySnapshot({ ...index, threads, directories, inputRequestThreadKeys, observedAt }, undefined, undefined, index);
+  }
+  let row = added ? member : index.threads[removedAt]!;
+  if (added) {
+    row = structuredClone(member);
+    if (!freezeSnapshot(row)) return createNavigationQuerySnapshot({ ...index, threads, directories, inputRequestThreadKeys, observedAt });
+    certifiedRows.add(row);
+    threads[threads.length - 1] = row;
+  }
+  certifiedCollections.add(Object.freeze(threads));
+  const counts = { ...(previous.counts ?? countsForThreads(index.threads)) };
+  const sameKeys = isDeepStrictEqual(inputRequestThreadKeys, new Set(index.inputRequestThreadKeys));
+  const next = Object.freeze({ ...index, threads, directories, observedAt,
+    inputRequestThreadKeys: sameKeys ? index.inputRequestThreadKeys : detachSnapshotKeys(inputRequestThreadKeys) });
+
+  previous.acceleration.projection = undefined;
+  previous.trays = undefined;
+  const identity = threadKey(row);
+  const legacyKey = buildThreadIdentityKey(row.source, row.id);
+  const candidateKey = JSON.stringify([null, row.id]);
+  const priorCandidates = projection.parentCandidates.get(candidateKey) ?? [];
+  const candidates = added ? [...priorCandidates, row] : priorCandidates.filter((candidate) => candidate !== row);
+  const candidateKeys = [candidateKey];
+  if (index.localInstanceId) candidateKeys.push(JSON.stringify([index.localInstanceId, row.id]));
+  const sign = added ? 1 : -1;
+  let bytes = sign * (512 + 2 * (identity.length + legacyKey.length));
+  for (const key of candidateKeys) {
+    const existed = projection.parentCandidates.has(key);
+    if (candidates.length) projection.parentCandidates.set(key, candidates);
+    else projection.parentCandidates.delete(key);
+    bytes += 2 * key.length * (Number(Boolean(candidates.length)) - Number(existed));
+  }
+  if (added) {
+    projection.threadsByIdentity.set(identity, row);
+    projection.threadsByLegacyKey.set(legacyKey, row);
+  } else {
+    projection.threadsByIdentity.delete(identity);
+    projection.threadsByLegacyKey.delete(legacyKey);
+  }
+  bytes += adjustThreadCounts(counts, projection, row, sign);
+  const token = Symbol("navigation-index");
+  snapshots.set(next, { ...previous, token, lensOrder: token, sharedThreads: threads, trays: undefined, acceleration: { projection },
+    bytes: previous.bytes + bytes, counts: compactThreadCounts(counts), attentionDelta: undefined,
+    rowOwners: row.parentThreadInstanceId ? snapshotRowOwners(next) : previous.rowOwners });
+  return next;
+}
+
+function adjustThreadCounts(counts: NavigationCounts, projection: ProjectionIndex, member: NavigationThreadSummary, sign: number): number {
+  if (!isOrdinaryThread(member)) return 0;
+  let bytes = 0;
+  const parent = parentIdentity(member, projection.parentCandidates);
+  if (parent) {
+    const id = identityKey(parent);
+    const before = projection.childCountByParent.get(id) ?? 0;
+    const count = before + sign;
+    bytes += 2 * id.length * (Number(Boolean(count)) - Number(Boolean(before)));
+    if (count) projection.childCountByParent.set(id, count);
+    else projection.childCountByParent.delete(id);
+    if (parent.ownerInstanceId) {
+      const before = projection.viewerChildCountByParent.get(id) ?? 0;
+      const viewerCount = before + sign;
+      bytes += 2 * id.length * (Number(Boolean(viewerCount)) - Number(Boolean(before)));
+      if (viewerCount) projection.viewerChildCountByParent.set(id, viewerCount);
+      else projection.viewerChildCountByParent.delete(id);
+    }
+  }
+  counts.total += sign;
+  if (isActive(member)) {
+    counts.active += sign;
+    if (member.federation?.ref.target.scope === "remote") counts.activeRemote = (counts.activeRemote ?? 0) + sign;
+  }
+  if (member.inbox.inInbox) {
+    counts.unread += sign;
+    if (!isActive(member)) counts.review += sign;
+  }
+  if (member.pinnedRank) counts.pinned = (counts.pinned ?? 0) + sign;
+  return bytes;
+}
+
 /** Publish one immutable owner observation for a batch with stable membership and
  * directory geometry. Cursor readers can still use every map in the older observation. */
 export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacements: ReadonlyMap<number, NavigationThreadSummary>,
@@ -352,6 +445,7 @@ export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacem
   previous.trays = undefined;
   const projection = prepared;
   let ownersChanged = false;
+  let bytes = previous.bytes;
   let sameLensOrder = true;
   let attentionRows = sameKeys && index.observedAt !== undefined && observedAt > index.observedAt
     ? new Map<string, NavigationAttentionRowEdit>() : undefined;
@@ -372,37 +466,14 @@ export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacem
     if (index.localInstanceId) projection.parentCandidates.set(JSON.stringify([index.localInstanceId, row.id]), nextCandidates);
     projection.threadsByIdentity.set(threadKey(row), row);
     projection.threadsByLegacyKey.set(buildThreadIdentityKey(row.source, row.id), row);
-    for (const [member, sign] of [[old, -1], [row, 1]] as const) {
-      if (!isOrdinaryThread(member)) continue;
-      const parent = parentIdentity(member, projection.parentCandidates);
-      if (parent) {
-        const id = identityKey(parent);
-        const count = (projection.childCountByParent.get(id) ?? 0) + sign;
-        if (count) projection.childCountByParent.set(id, count);
-        else projection.childCountByParent.delete(id);
-        if (parent.ownerInstanceId) {
-          const viewerCount = (projection.viewerChildCountByParent.get(id) ?? 0) + sign;
-          if (viewerCount) projection.viewerChildCountByParent.set(id, viewerCount);
-          else projection.viewerChildCountByParent.delete(id);
-        }
-      }
-      counts.total += sign;
-      if (isActive(member)) {
-        counts.active += sign;
-        if (member.federation?.ref.target.scope === "remote") counts.activeRemote = (counts.activeRemote ?? 0) + sign;
-      }
-      if (member.inbox.inInbox) {
-        counts.unread += sign;
-        if (!isActive(member)) counts.review += sign;
-      }
-      if (member.pinnedRank) counts.pinned = (counts.pinned ?? 0) + sign;
-    }
+    bytes += adjustThreadCounts(counts, projection, old, -1);
+    bytes += adjustThreadCounts(counts, projection, row, 1);
   }
   const next = Object.freeze({ ...index, threads: detached, directories: detachedDirectories, observedAt,
     inputRequestThreadKeys: sameKeys ? index.inputRequestThreadKeys : detachSnapshotKeys(inputRequestThreadKeys) });
   const token = Symbol("navigation-index");
   snapshots.set(next, { ...previous, token, lensOrder: sameLensOrder ? previous.lensOrder : token, sharedThreads: detached, trays: undefined,
-    acceleration: { projection }, counts: compactThreadCounts(counts), rowOwners: ownersChanged ? snapshotRowOwners(next) : previous.rowOwners,
+    acceleration: { projection }, bytes, counts: compactThreadCounts(counts), rowOwners: ownersChanged ? snapshotRowOwners(next) : previous.rowOwners,
     attentionDelta: attentionRows && { from: previous.token, rows: attentionRows } });
   return next;
 }

@@ -30,6 +30,7 @@ import { NAVIGATION_RETAINED_BYTE_BUDGET, NavigationIndexReadPool, type Navigati
 import { nextNavigationObservation } from "./navigation-observation-clock";
 import { resolveNavigationWorktreeProjects } from "./navigation-worktree-projects";
 import {
+  canReuseLiveDirectorySet,
   DIRECTORY_SET_RECHECK_INTERVAL_MS,
   directorySetMayHaveChanged,
   NavigationDirectorySetAnnouncer,
@@ -784,6 +785,15 @@ function refreshSidebarStacks(read: SidebarStackRead, registry: DesktopBackendRe
     }).catch((error: unknown) => navigationQueryLog.warn("sidebar stack refresh failed", { error: String(error) }));
 }
 
+function navigationCheckoutPath(thread: AppServerThreadSummary): string | undefined {
+  // The overlay projection below still owns explicit attachments.
+  if (thread.source !== "codex" || !thread.projectKey || thread.workspaceHandoff || thread.linkedDirectories.length > 1) return undefined;
+  const [directory] = thread.linkedDirectories;
+  if (directory && (isWorkspaceHandoffDirectory(directory) || directory.worktreeOwnership
+    || (directory.kind === "worktree" && !directory.worktreePath))) return undefined;
+  return path.resolve(thread.projectKey);
+}
+
 async function projectNavigationCheckoutDirectories(
   threads: AppServerThreadSummary[],
   signal: AbortSignal,
@@ -794,13 +804,8 @@ async function projectNavigationCheckoutDirectories(
   const fresh = verified || options.refreshProviders === true;
   const candidates = new Map<string, AppServerThreadSummary[]>();
   for (const thread of threads) {
-    // Recheck provider-derived relationships, including remembered Git roots.
-    // The overlay projection below still owns explicit attachments.
-    if (thread.source !== "codex" || !thread.projectKey || thread.workspaceHandoff || thread.linkedDirectories.length > 1) continue;
-    const [directory] = thread.linkedDirectories;
-    if (directory && (isWorkspaceHandoffDirectory(directory) || directory.worktreeOwnership
-      || (directory.kind === "worktree" && !directory.worktreePath))) continue;
-    const cwd = path.resolve(thread.projectKey);
+    const cwd = navigationCheckoutPath(thread);
+    if (!cwd) continue;
     const rows = candidates.get(cwd) ?? [];
     rows.push(thread);
     candidates.set(cwd, rows);
@@ -890,13 +895,24 @@ export function getNavigationDirectorySetAnnouncer(): NavigationDirectorySetAnno
         notification: { method: NAVIGATION_DIRECTORY_SET_CHANGED_METHOD, params: { reason } },
       });
     },
-    rebuild: ({ refreshProviders }) => loadLocalNavigationQueryIndex({
-      callerReason: "directory-set-announcer",
-      refreshProviders,
-    }),
+    rebuild: async ({ refreshProviders, reuseLive }) => {
+      if (reuseLive) {
+        const registry = getDesktopBackendRegistry();
+        const owner = liveOwners.get(registry);
+        const live = owner?.overlay === getDesktopOverlayStore() ? owner.scopes.get("all")?.reference.deref() : undefined;
+        if (live) {
+          const index = await live.read();
+          if (index.coverage?.state === "complete" && live.isCurrent(index)) {
+            getNavigationDirectorySetAnnouncer().observe(index.directories);
+            return;
+          }
+        }
+      }
+      await loadLocalNavigationQueryIndex({ callerReason: "directory-set-announcer", refreshProviders });
+    },
     subscribeInputs: (changed) => {
       const unsubscribeEvents = getDesktopBackendRegistry().onEvent?.((event) => {
-        if (directorySetMayHaveChanged(event)) changed();
+        if (directorySetMayHaveChanged(event)) changed(canReuseLiveDirectorySet(event));
       });
       const unsubscribeLaunchpads = getDesktopOverlayStore().onDirectoryLaunchpadsChanged?.(changed);
       return () => {
@@ -1317,6 +1333,17 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
     return { projectKey, linkedDirectories, observedGitBranch };
   }
   let checkouts = new Map<string, { input: CheckoutFields; output: CheckoutFields }>();
+  const checkoutSignaturesById = new Map<string, string>();
+  const checkoutSignatures = new Map<string, Set<string>>();
+  function checkoutSignature(row: AppServerThreadSummary): string | undefined {
+    return navigationCheckoutPath(row) && JSON.stringify([row.projectKey, row.linkedDirectories, row.observedGitBranch]);
+  }
+  function rememberCheckoutSignature(id: string, signature: string): void {
+    checkoutSignaturesById.set(id, signature);
+    const known = checkoutSignatures.get(signature);
+    if (known) known.add(id);
+    else checkoutSignatures.set(signature, new Set([id]));
+  }
   let managedKeys: ReadonlySet<string> | undefined;
   // Keep SQLite's aggregate admission limit across incremental joins as well.
   const rowBytes = new Map<string, number>();
@@ -1338,10 +1365,22 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
     joined: ReturnType<typeof overlay.readNavigationQueryIndex>;
   } | undefined;
   const handoffChildren = new Map<string, Set<string>>();
+  const handoffSources = new Map<string, Set<string>>();
   function rememberHandoffDependency(child: string, dependency: string): void {
     const children = handoffChildren.get(dependency);
     if (children) children.add(child);
     else handoffChildren.set(dependency, new Set([child]));
+    const sources = handoffSources.get(child);
+    if (sources) sources.add(dependency);
+    else handoffSources.set(child, new Set([dependency]));
+  }
+  function forgetHandoffDependencies(id: string): void {
+    for (const dependency of handoffSources.get(id) ?? []) {
+      const children = handoffChildren.get(dependency)!;
+      children.delete(id);
+      if (!children.size) handoffChildren.delete(dependency);
+    }
+    handoffSources.delete(id);
   }
   function useCheckout<T extends AppServerThreadSummary>(input: T): T {
     const prior = checkouts.get(buildThreadIdentityKey(input.source, input.id));
@@ -1355,9 +1394,14 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
       const version = overlay.readOwnerNavigationSourceVersion?.();
       const fence = registry.navigationDirectoryScope?.checkpoint();
       latestVisibilityScanByRegistry.set(registry, observedAt);
-      return (index) => {
+      return (index, edit) => {
         if (latestVisibilityScanByRegistry.get(registry) !== observedAt || version !== overlay.readOwnerNavigationSourceVersion?.()
           || registry.navigationDirectoryScope?.checkpoint() !== fence) return;
+        if (index.coverage?.state === "complete" && edit && fence !== undefined
+          && registry.navigationDirectoryScope.rememberLifecycle(fence, edit.row, edit.directory?.key, edit.added)) {
+          registry.rememberNavigationVisibilityIndex?.(index, edit);
+          return;
+        }
         if (fence !== undefined) registry.navigationDirectoryScope.remember(index, fence);
         if (index.coverage?.state === "complete") registry.rememberNavigationVisibilityIndex?.(index);
         if (announce) getNavigationDirectorySetAnnouncer().observe(index.directories);
@@ -1386,6 +1430,27 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
     refresh: (backend, threadId, activity, workers) => registry.refreshNavigationThread?.({ backend, threadId }, activity, workers),
     verifySeedDirectories: (index) => index.directories.some((directory) => directory.kind === "directory" && directory.path && path.isAbsolute(directory.path)),
     status: (row) => registry.navigationThreadStatus?.(row),
+    workspaceRoots: resolveScratchProjectsRoots,
+    needsCheckoutRefresh: (previous, row) => {
+      if ((row ?? previous)?.source !== "codex") return false;
+      // Same-origin siblings can supply inherited links. Removing a checkout
+      // can also remove the only known primary for a separate Git directory.
+      if (previous?.gitOriginUrl || row?.gitOriginUrl) return true;
+      if (previous && row) return Boolean(navigationCheckoutPath(previous) || navigationCheckoutPath(row));
+      if (previous) {
+        const signature = checkoutSignature(previous);
+        return Boolean(signature && (checkoutSignatures.get(signature)?.size ?? 0) < 2);
+      }
+      const signature = row && checkoutSignature(row);
+      if (!row || !signature) return false;
+      const donor = checkoutSignatures.get(signature)?.values().next().value;
+      const checkout = donor === undefined ? undefined : checkouts.get(donor);
+      if (!checkout) return true;
+      const id = buildThreadIdentityKey(row.source, row.id);
+      checkouts.set(id, checkout);
+      rememberCheckoutSignature(id, signature);
+      return false;
+    },
     join: (rows, coverage, mode, seedCurrent) => listingDiagnostics.trace("index", {}, async () => {
       const seed = seedJoin;
       seedJoin = undefined;
@@ -1395,6 +1460,14 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
       aliases = projected.worktreeRepositoryAliases;
       checkouts = new Map(rows.map((input, i) => [buildThreadIdentityKey(input.source, input.id),
         { input: checkoutFields(input), output: checkoutFields(projected.threads[i]!) }]));
+      if (mode !== "reuse") {
+        checkoutSignatures.clear();
+        checkoutSignaturesById.clear();
+        if (mode === "refresh") for (const row of rows) {
+          const signature = checkoutSignature(row);
+          if (signature) rememberCheckoutSignature(buildThreadIdentityKey(row.source, row.id), signature);
+        }
+      }
       const workspaceRoots = resolveScratchProjectsRoots();
       const version = seedCurrent?.() ? overlay.readNavigationSeedJoinVersion?.() : undefined;
       const now = version === undefined ? 0 : Date.now();
@@ -1407,6 +1480,7 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
         joined = seed.joined;
       } else {
         handoffChildren.clear();
+        handoffSources.clear();
         rowBytes.clear();
         totalBytes = 0;
         const inboxClock = mode === "saved" && version !== undefined ? { now,
@@ -1427,9 +1501,21 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
     }),
     releaseSeedJoin: () => { seedJoin = undefined; },
     decorate: (rows) => applySidebarStackRows(registry, backend, rows),
-    forget: (id) => { measureRow(id, 0); checkouts.delete(id); },
+    forget: (id) => {
+      measureRow(id, 0);
+      checkouts.delete(id);
+      forgetHandoffDependencies(id);
+      const signature = checkoutSignaturesById.get(id);
+      if (signature) {
+        checkoutSignaturesById.delete(id);
+        const known = checkoutSignatures.get(signature)!;
+        known.delete(id);
+        if (!known.size) checkoutSignatures.delete(signature);
+      }
+    },
     dependents: (id) => handoffChildren.get(id),
     projectRows: async (inputs, hasProvider) => {
+      for (const row of inputs) forgetHandoffDependencies(buildThreadIdentityKey(row.source, row.id));
       const rows = inputs.map(useCheckout);
       const { threads } = overlay.readNavigationQueryThreads({ backend, threads: rows, workspaceRoots: resolveScratchProjectsRoots(),
         worktreeRepositoryAliases: aliases, hasProvider, measureRow, handoffDependency: rememberHandoffDependency,

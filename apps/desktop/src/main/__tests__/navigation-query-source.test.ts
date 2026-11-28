@@ -54,7 +54,7 @@ vi.mock("../storage/desktop-overlay-store", () => ({ getDesktopOverlayStore: () 
 vi.mock("../messaging/desktop-messaging-store", () => ({ getDesktopMessagingStore: () => mocks.messaging }));
 vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: vi.fn() }));
 vi.mock("../app-server/scratch-projects", () => ({ resolveScratchProjectsRoots: () => [] }));
-import { loadLocalNavigationQueryIndex, loadSidebarNavigationQueryIndex, navigationPullRequestProjection, navigationQueryShowsStacks, projectBoundNavigationStacks, projectSelectedStackLayers, readNavigationStackLayers } from "../app-server/navigation-query-source";
+import { getNavigationDirectorySetAnnouncer, loadLocalNavigationQueryIndex, loadSidebarNavigationQueryIndex, navigationPullRequestProjection, navigationQueryShowsStacks, projectBoundNavigationStacks, projectSelectedStackLayers, readNavigationStackLayers } from "../app-server/navigation-query-source";
 import { StackReader, readStackClones } from "../stacks/stack-reader";
 import { StackOperationsService } from "../stacks/stack-operations-service";
 import { resolveNavigationWorktreeProjects } from "../app-server/navigation-worktree-projects";
@@ -106,6 +106,113 @@ function createSource(coverage: "complete" | "checking" | "degraded" = "complete
     },
   };
 }
+
+it("reuses a verified checkout for a Codex start and archive while another member still supplies it", async () => {
+  const source = createSource();
+  const seed: NavigationThreadSummary = { id: "seed", source: "codex", title: "Seed", titleSource: "explicit",
+    projectKey: "/fixture/known", linkedDirectories: [{ id: "/fixture/known", kind: "local", path: "/fixture/known", label: "Known" }],
+    inbox: { inInbox: false }, updatedAt: 1 };
+  const newcomer = { ...seed, id: "new", title: "New", updatedAt: 2 };
+  const verified = Promise.withResolvers<void>();
+  source.registry.publishLocalEvent = async (event) => {
+    if (event.notification.method === "navigation/invalidated") verified.resolve();
+  };
+  source.registry.getCachedNavigationThread = ({ threadId }) => threadId === newcomer.id ? newcomer : seed;
+  source.listThreads.mockResolvedValue([seed]);
+  const read = () => loadSidebarNavigationQueryIndex({ registry: source.registry, callerReason: "renderer-navigation-query" });
+  const emit = (notification: AgentEvent["notification"]) => {
+    const event: AgentEvent = { backend: "codex", notification };
+    source.navigationDirectoryScope.invalidate(event);
+    for (const listener of source.listeners) listener(event);
+  };
+  using checkout = vi.spyOn(checkoutStore, "readNavigationCheckouts").mockResolvedValue([]);
+  using joined = vi.spyOn(mocks.store, "readNavigationQueryIndex").mockImplementation(({ threads: inputs }) => {
+    const { threads } = mocks.store.readNavigationQueryThreads({ threads: inputs });
+    return { threads, directories: buildDirectorySummaries({ threads }) };
+  });
+  using directories = vi.spyOn(mocks.store, "readNavigationQueryDirectories");
+  await read();
+  await verified.promise;
+  const initial = await read();
+  checkout.mockClear();
+  joined.mockClear();
+  directories.mockClear();
+  emit({ method: "thread/started", params: { thread: newcomer } });
+  const started = await read();
+  expect(started.directories[0]?.latestUpdatedAt).toBe(2);
+  expect(source.navigationDirectoryScope.forEvent({ backend: "codex", notification: {
+    method: "thread/backgroundTasks/updated", params: { threadId: newcomer.id },
+  } } as AgentEvent)?.directoryKeys).toEqual(["directory:/fixture/known"]);
+  emit({ method: "thread/archived", params: { threadId: newcomer.id } });
+  expect((await read()).directories).toEqual(initial.directories);
+  expect(checkout).not.toHaveBeenCalled();
+  expect(joined).not.toHaveBeenCalled();
+  expect(directories).not.toHaveBeenCalled();
+});
+
+it("lets one directory-set watcher reuse settled lifecycle observations and announce new directory identities", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  const source = createSource();
+  const seed: NavigationThreadSummary = { id: "member", source: "claude", title: "Member", titleSource: "explicit",
+    linkedDirectories: [{ id: "/fixture/known", kind: "local", path: "/fixture/known", label: "Known" }],
+    inbox: { inInbox: false }, updatedAt: 1 };
+  const threads = [seed];
+  source.listThreads.mockResolvedValue(threads);
+  source.registry.getCachedNavigationThread = ({ threadId }) => threads.find((thread) => thread.id === threadId);
+  vi.mocked(getDesktopBackendRegistry).mockReturnValue(source.registry);
+  let reconciled = Promise.withResolvers<void>();
+  const announcements: string[] = [];
+  source.registry.publishLocalEvent = async (event) => {
+    if (event.notification.method === "navigation/invalidated") reconciled.resolve();
+    if (event.notification.method === "navigation/directorySet/changed") announcements.push(event.notification.params.reason as string);
+  };
+  const read = () => loadSidebarNavigationQueryIndex({ callerReason: "renderer-navigation-query" });
+  const emit = (notification: AgentEvent["notification"]) => {
+    const event: AgentEvent = { backend: "claude", notification };
+    source.navigationDirectoryScope.invalidate(event);
+    for (const listener of source.listeners) listener(event);
+  };
+  using joined = vi.spyOn(mocks.store, "readNavigationQueryIndex").mockImplementation(({ threads: inputs }) => {
+    const { threads } = mocks.store.readNavigationQueryThreads({ threads: inputs });
+    return { threads, directories: buildDirectorySummaries({ threads }) };
+  });
+  const watcher = getNavigationDirectorySetAnnouncer();
+  try {
+    await read();
+    await reconciled.promise;
+    const initial = await read();
+    watcher.observe(initial.directories);
+    watcher.setWatched(true);
+    joined.mockClear();
+    const newcomer = { ...seed, id: "new-member", updatedAt: 2 };
+    threads.push(newcomer);
+    emit({ method: "thread/started", params: { threadId: newcomer.id } });
+    const started = await read();
+    expect(started.directories[0]!.threadKeys).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(250);
+    threads.pop();
+    emit({ method: "thread/archived", params: { threadId: newcomer.id } });
+    await vi.advanceTimersByTimeAsync(250);
+    const archived = await read();
+    expect(archived.directories).toEqual(initial.directories);
+    expect(announcements).toEqual([]);
+    expect(joined).not.toHaveBeenCalled();
+
+    reconciled = Promise.withResolvers<void>();
+    const newDirectory = { ...newcomer, linkedDirectories: [{ id: "/fixture/new", kind: "local" as const, path: "/fixture/new", label: "New" }] };
+    threads.push(newDirectory);
+    emit({ method: "thread/started", params: { thread: newDirectory } });
+    expect(await read()).toBe(archived);
+    await reconciled.promise;
+    await vi.advanceTimersByTimeAsync(250);
+    expect((await read()).directories.map((directory) => directory.key)).toEqual(["directory:/fixture/known", "directory:/fixture/new"]);
+    expect(announcements).toEqual(["changed"]);
+  } finally {
+    watcher.dispose();
+    vi.mocked(getDesktopBackendRegistry).mockReset();
+    vi.useRealTimers();
+  }
+});
 
 it.each([8, 16, 32])("keeps a filter switch and %i row changes off inventory discovery", async (size) => {
   vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });

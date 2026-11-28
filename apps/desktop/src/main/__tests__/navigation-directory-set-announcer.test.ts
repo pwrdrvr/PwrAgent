@@ -99,8 +99,8 @@ describe("NavigationDirectorySetAnnouncer", () => {
 
   function announcer() {
     const published: string[] = [];
-    const rebuilds: Array<{ refreshProviders: boolean }> = [];
-    let changed: (() => void) | undefined;
+    const rebuilds: Array<{ refreshProviders: boolean; reuseLive?: true }> = [];
+    let changed: ((reuseLive?: boolean) => void) | undefined;
     const unsubscribe = vi.fn();
     let finishRebuild: (() => void) | undefined;
     let holdRebuilds = false;
@@ -123,7 +123,7 @@ describe("NavigationDirectorySetAnnouncer", () => {
       published,
       rebuilds,
       unsubscribe,
-      inputChanged: () => changed?.(),
+      inputChanged: (reuseLive?: boolean) => changed?.(reuseLive),
       hold: () => { holdRebuilds = true; },
       finish: () => { holdRebuilds = false; finishRebuild?.(); },
     };
@@ -169,6 +169,21 @@ describe("NavigationDirectorySetAnnouncer", () => {
     harness.instance.setWatched(true);
     await vi.advanceTimersByTimeAsync(DIRECTORY_SET_RECHECK_INTERVAL_MS + 250);
     expect(harness.rebuilds).toEqual([{ refreshProviders: true }]);
+  });
+
+  it("reuses a live observation only for a batch composed entirely of lifecycle events", async () => {
+    const harness = announcer();
+    harness.instance.setWatched(true);
+    try {
+      harness.inputChanged(true);
+      harness.inputChanged(true);
+      await vi.advanceTimersByTimeAsync(250);
+      harness.inputChanged(true);
+      harness.inputChanged();
+      harness.inputChanged(true);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(harness.rebuilds).toEqual([{ refreshProviders: false, reuseLive: true }, { refreshProviders: false }]);
+    } finally { harness.instance.dispose(); }
   });
 
   it("does nothing while unwatched", async () => {

@@ -5,10 +5,11 @@ import { buildThreadIdentityKey, parseThreadIdentityKey, type NavigationThreadSu
 import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD, navigationInvalidationMayChangeMembership, navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
 import { isThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { compactNavigationProviderRow } from "@pwragent/shared/navigation-state";
-import { createNavigationQuerySnapshot, replaceNavigationQueryRows, navigationQuerySnapshotAuxiliaryBytes, setNavigationQuerySnapshotTrayBudget,
+import { createNavigationQuerySnapshot, replaceNavigationQueryMember, replaceNavigationQueryRows, navigationQuerySnapshotAuxiliaryBytes, setNavigationQuerySnapshotTrayBudget,
   type NavigationDirectoryActivity, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { retainedIndexBytes } from "./navigation-index-read-pool";
 import { nextNavigationObservation } from "./navigation-observation-clock";
+import { NavigationDirectoryMembership, type DirectoryLifecycleEdit } from "./navigation-directory-membership";
 import { isDeepStrictEqual } from "node:util";
 
 type ProviderRow = AppServerThreadSummary & { nativeSubAgentCount?: number };
@@ -56,7 +57,7 @@ function clearRowPatch(patch: RowPatch): void {
 type Source = {
   backend: AppServerBackendScope;
   recheckMs?: number;
-  visibility?(observedAt: number): (index: NavigationQueryIndex) => void;
+  visibility?(observedAt: number): (index: NavigationQueryIndex, edit?: DirectoryLifecycleEdit) => void;
   version(): string;
   sqlite(rows: ProviderRow[]): Promise<ProviderRow[]>;
   changedKeys(before: string, after: string): string[] | undefined;
@@ -65,6 +66,8 @@ type Source = {
   status?(row: ProviderRow): ProviderRow["threadStatus"];
   refresh?(backend: AppServerBackendKind, id: string, activity: boolean, workers: boolean): Promise<AppServerThreadSummary | undefined> | undefined;
   cached(backend: AppServerBackendKind, id: string): AppServerThreadSummary | undefined;
+  workspaceRoots?(): string[];
+  needsCheckoutRefresh?(previous: ProviderRow | undefined, row: ProviderRow | undefined): boolean;
   join(rows: ProviderRow[], coverage: NavigationQueryIndex["coverage"], checkouts: "saved" | "reuse" | "refresh",
     seedCurrent?: () => boolean): Promise<NavigationQueryIndex>;
   releaseSeedJoin?(): void;
@@ -95,9 +98,8 @@ function key(row: AppServerThreadSummary): string {
   return buildThreadIdentityKey(row.source, row.id);
 }
 
-function directoryInputsChanged(previous: NavigationThreadSummary | undefined, row: NavigationThreadSummary | undefined): boolean {
-  return !previous || !row || (previous.updatedAt ?? 0) > (row.updatedAt ?? 0)
-    || previous.projectKey !== row.projectKey || previous.gitOriginUrl !== row.gitOriginUrl
+function directoryInputsChanged(previous: NavigationThreadSummary, row: NavigationThreadSummary): boolean {
+  return previous.projectKey !== row.projectKey || previous.gitOriginUrl !== row.gitOriginUrl
     || previous.createdAt !== row.createdAt || !isDeepStrictEqual(previous.linkedDirectories, row.linkedDirectories);
 }
 
@@ -109,13 +111,18 @@ export class LiveNavigationIndex {
   private rows = new Map<string, NavigationThreadSummary>();
   private positions = new Map<string, number>();
   private publishedPositions = this.positions;
+  private positionEdit?: { id: string; position: number; added: boolean };
   private snapshot?: NavigationQueryIndex;
   private lastPatch?: { from: WeakRef<NavigationQueryIndex>; to: NavigationQueryIndex; rows: number[]; directories: number[] };
   private directoryPositions = new Map<string, number[]>();
+  private directoryMembership?: NavigationDirectoryMembership;
+  private lifecycleEdit?: DirectoryLifecycleEdit;
+  private parentIds = new Map<string, number>();
   private changes = new Map<string, RowChange>();
   private readonly gaps = new Set<AppServerBackendScope | "overlay" | "saved" | "checkout" | "geometry">();
   private pending?: Promise<void>;
   private reconciling = false;
+  private directoryReconciliation = false;
   private background?: ReturnType<typeof Promise.withResolvers<void>>;
   private version: string;
   private disposed = false;
@@ -395,6 +402,8 @@ export class LiveNavigationIndex {
     const observedAt = nextNavigationObservation();
     const prior = this.snapshot;
     let index = prior;
+    this.positionEdit = undefined;
+    this.lifecycleEdit = undefined;
     this.needsRetry = false;
     this.observeVersion();
     const gaps = [...this.gaps];
@@ -402,7 +411,7 @@ export class LiveNavigationIndex {
     const seedVerification = this.seedVerification;
     this.seedVerification = undefined;
     this.reconciling = !index || Boolean(gaps.length);
-    const visibility = this.reconciling || this.visibilityChanged ? this.source.visibility?.(observedAt) : undefined;
+    let visibility = this.reconciling || this.visibilityChanged ? this.source.visibility?.(observedAt) : undefined;
     this.visibilityChanged = false;
     // A named provider can replace just its partition while every other
     // provider and its overlay rows stay mounted.
@@ -488,24 +497,33 @@ export class LiveNavigationIndex {
           if (coverage.state === "complete") coverage = { state: "checking" };
         }
       }
-      index = createNavigationQuerySnapshot({ ...joined, coverage, observedAt }, undefined, undefined, prior);
-      this.rememberDirectories(index);
-      this.rows = new Map(index.threads.map((row) => [key(row), row]));
-      this.positions = new Map(index.threads.map((row, i) => [key(row), i]));
+      index = this.replaceInventory({ ...joined, coverage, observedAt }, prior);
     }
     if (prior) this.seedCoverage = undefined;
     const patch: RowPatch = { rows: new Map(), directories: new Map() };
     // Point reads may span several waves of notices before readers get a new
     // snapshot. Keep the replacements against the last published inventory.
     while (this.changes.size && !this.disposed) {
+      if (this.visibilityChanged) {
+        visibility = this.source.visibility?.(nextNavigationObservation());
+        this.visibilityChanged = false;
+      }
       const changes = this.changes;
       this.changes = new Map();
       index = await this.apply(index!, changes, patch);
     }
     if (this.disposed) throw new Error("Navigation source was replaced.");
+    if (prior && this.directoryReconciliation && this.gaps.size) {
+      // A gap discovered while staging this observation has no authority to
+      // publish a partial result. Rebuild the writer's staged maps as well.
+      if (index !== prior || patch.rows.size || patch.directories.size) this.gaps.add("overlay");
+      return;
+    }
     if (index) index = this.publishRowPatch(index, patch);
     if (this.lastPatch?.to !== index) this.lastPatch = undefined;
+    if (index) this.advancePositions(index, true);
     this.snapshot = index;
+    this.publishedPositions = this.positions;
     if (prior && prior !== index) setNavigationQuerySnapshotTrayBudget(prior, 0);
     if (index && this.source.retentionChanged) {
       const patch = this.lastPatch?.from.deref() === prior ? this.lastPatch : undefined;
@@ -515,9 +533,9 @@ export class LiveNavigationIndex {
       }
       this.reportRetention();
     }
-    this.publishedPositions = this.positions;
-    if (index && !this.gaps.size && !this.visibilityChanged) visibility?.(index);
+    if (index && !this.gaps.size && !this.visibilityChanged) visibility?.(index, this.lifecycleEdit);
     if (prior && this.reconciling) this.source.notify();
+    this.directoryReconciliation = false;
   }
 
   private publishRowPatch(index: NavigationQueryIndex, patch: RowPatch): NavigationQueryIndex {
@@ -532,6 +550,7 @@ export class LiveNavigationIndex {
   }
 
   private rememberDirectories(index: NavigationQueryIndex): void {
+    this.directoryMembership = new NavigationDirectoryMembership(index, this.source.workspaceRoots?.());
     this.directoryPositions.clear();
     index.directories.forEach((directory, position) => {
       for (const id of directory.threadKeys) {
@@ -542,18 +561,71 @@ export class LiveNavigationIndex {
     });
   }
 
+  private replaceInventory(joined: NavigationQueryIndex, prior?: NavigationQueryIndex): NavigationQueryIndex {
+    const index = createNavigationQuerySnapshot(joined, undefined, undefined, prior);
+    this.rememberDirectories(index);
+    this.rows = new Map(index.threads.map((row) => [key(row), row]));
+    this.positions = new Map(index.threads.map((row, i) => [key(row), i]));
+    this.parentIds.clear();
+    for (const row of this.rows.values()) this.trackParent(row, 1);
+    return index;
+  }
+
+  private advancePositions(index: NavigationQueryIndex, publishing: boolean): void {
+    const edit = this.positionEdit;
+    if (!edit) return;
+    this.positionEdit = undefined;
+    // An interleaved event can need the draft positions before publication.
+    // Its readers still resolve attachments against the old positions.
+    if (!publishing && this.positions === this.publishedPositions) this.positions = new Map(this.positions);
+    if (edit.added) this.positions.set(edit.id, edit.position);
+    else {
+      this.positions.delete(edit.id);
+      for (let position = edit.position; position < index.threads.length; position++) {
+        this.positions.set(key(index.threads[position]!), position);
+      }
+    }
+  }
+
+  private trackParent(row: NavigationThreadSummary | undefined, change: number): void {
+    if (!row?.parentThreadId) return;
+    const origin = row.handoffOrigin?.groupingMode === "subthread" ? row.handoffOrigin.sourceThreadId : undefined;
+    const parent = row.parentThreadId.trim();
+    for (const id of [row.parentThreadId, parent !== row.parentThreadId ? parent : undefined, origin]) {
+      if (!id) continue;
+      const count = (this.parentIds.get(id) ?? 0) + change;
+      if (count) this.parentIds.set(id, count);
+      else this.parentIds.delete(id);
+    }
+  }
+
+  private async beginDirectoryReconciliation(): Promise<void> {
+    const wasReconciling = this.reconciling;
+    this.reconciling = true;
+    this.directoryReconciliation = true;
+    this.background?.resolve();
+    if (!wasReconciling) await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+
   private async apply(index: NavigationQueryIndex, changes: Map<string, RowChange>, patch: RowPatch): Promise<NavigationQueryIndex> {
+    this.advancePositions(index, false);
+    const canPublishLifecycleEdit = index === this.snapshot;
+    this.lifecycleEdit = undefined;
     const observedAt = nextNavigationObservation();
-    for (const id of [...changes.keys()]) for (const child of this.source.dependents?.(id) ?? []) {
+    // Map iteration also visits newly queued dependents. A cycle cannot enqueue
+    // the same identity twice.
+    for (const id of changes.keys()) for (const child of this.source.dependents?.(id) ?? []) {
       const row = this.providers.get(child);
       if (row && !changes.has(child)) changes.set(child, { backend: row.source, id: row.id });
     }
     const inputs: ProviderRow[] = [];
+    let refreshCheckouts = false;
     for (const [id, change] of changes) {
       if (change.enrichment) continue;
       const previous = this.providers.get(id);
       if (change.removed) {
-        if (previous?.source === "codex" && (previous.projectKey || previous.gitOriginUrl)) this.gaps.add("checkout");
+        refreshCheckouts ||= this.source.needsCheckoutRefresh?.(previous, undefined)
+          ?? Boolean(previous?.source === "codex" && (previous.projectKey || previous.gitOriginUrl));
         if (this.source.retentionChanged) this.providerBytes -= jsonBytes(previous);
         this.providers.delete(id);
         this.source.forget?.(id);
@@ -598,10 +670,18 @@ export class LiveNavigationIndex {
       if (change.discovered) delete provider.archivedAt;
       if (provider.source === "codex" && (previous?.projectKey || provider.projectKey || previous?.gitOriginUrl || provider.gitOriginUrl)
         && (!previous || previous.projectKey !== provider.projectKey || previous.gitOriginUrl !== provider.gitOriginUrl
-          || !isDeepStrictEqual(previous.linkedDirectories, provider.linkedDirectories))) this.gaps.add("checkout");
+          || !isDeepStrictEqual(previous.linkedDirectories, provider.linkedDirectories))) {
+        refreshCheckouts ||= this.source.needsCheckoutRefresh?.(previous, provider) ?? true;
+      }
       inputs.push(provider);
       if (this.source.retentionChanged) this.providerBytes += jsonBytes(provider) - jsonBytes(previous);
       this.providers.set(id, provider);
+    }
+    if (refreshCheckouts) {
+      clearRowPatch(patch);
+      await this.beginDirectoryReconciliation();
+      const joined = await this.source.join([...this.providers.values()], index.coverage, "refresh");
+      return this.replaceInventory({ ...joined, observedAt }, index);
     }
     const base = inputs.length ? await this.source.projectRows(inputs, (key) => this.providers.has(key)) : [];
     for (const [id, change] of changes) {
@@ -611,26 +691,42 @@ export class LiveNavigationIndex {
     const projected = new Map((this.source.decorate?.(base) ?? base).map((row) => [key(row), row]));
     let geometry = false;
     let changed = false;
+    const recalculateLatest = new Set<number>();
+    const structural: { id: string; added: boolean; member: NavigationThreadSummary }[] = [];
     for (const id of changes.keys()) {
       const row = projected.get(id);
       const previous = this.rows.get(id);
       if (isDeepStrictEqual(previous, row)) continue;
       changed = true;
-      geometry ||= directoryInputsChanged(previous, row);
-      if (!geometry && previous && row && (previous.inbox.inInbox !== row.inbox.inInbox || previous.updatedAt !== row.updatedAt)) {
+      this.trackParent(previous, -1);
+      this.trackParent(row, 1);
+      if (!previous || !row) structural.push({ id, added: Boolean(row), member: (row ?? previous)! });
+      else geometry ||= directoryInputsChanged(previous, row);
+      if (previous && row && (previous.inbox.inInbox !== row.inbox.inInbox || previous.updatedAt !== row.updatedAt)) {
         for (const position of this.directoryPositions.get(id) ?? []) {
-          const directory = patch.directories.get(position) ?? index.directories[position]!;
+          const summary = index.directories[position]!;
+          const directory = patch.directories.get(position) ?? summary;
+          if ((previous.updatedAt ?? 0) >= (directory.latestUpdatedAt ?? 0) && (previous.updatedAt ?? 0) > (row.updatedAt ?? 0)) {
+            if (this.directoryMembership?.canRecount(summary)) recalculateLatest.add(position);
+            else geometry = true;
+          }
           patch.directories.set(position, { latestUpdatedAt: Math.max(directory.latestUpdatedAt ?? 0, row.updatedAt ?? 0),
             needsAttentionCount: directory.needsAttentionCount + Number(row.inbox.inInbox) - Number(previous.inbox.inInbox) });
         }
       }
       if (row) {
         this.rows.set(id, row);
-        if (!geometry) patch.rows.set(this.positions.get(id)!, row);
+        if (!geometry && previous) patch.rows.set(this.positions.get(id)!, row);
       } else this.rows.delete(id);
     }
+    for (const position of recalculateLatest) {
+      const directory = index.directories[position]!;
+      let latest = directory.launchpad?.updatedAt ?? 0;
+      for (const id of directory.threadKeys) latest = Math.max(latest, this.rows.get(id)?.updatedAt ?? 0);
+      patch.directories.get(position)!.latestUpdatedAt = latest;
+    }
     const inputRequestThreadKeys = this.source.inputKeys();
-    if (!geometry) {
+    if (!geometry && structural.length === 0) {
       const previousKeys = patch.observation?.inputRequestThreadKeys ?? index.inputRequestThreadKeys;
       const inputKeysChanged = !isDeepStrictEqual(inputRequestThreadKeys, new Set(previousKeys));
       if (changed || inputKeysChanged) {
@@ -640,17 +736,47 @@ export class LiveNavigationIndex {
       // A later wave can restore the prior set while advancing its watermark.
       return inputKeysChanged ? this.publishRowPatch(index, patch) : index;
     }
-    // The structural projection consumes the already updated rows and
-    // recomputes directory activity, so it supersedes any pending patch.
+    const edit = structural[0];
+    if (!geometry && structural.length === 1 && edit) {
+      const membership = this.directoryMembership?.patch(index, edit.member, edit.added, this.positions, (id) => this.rows.get(id));
+      if (membership && (membership.position === undefined || !patch.directories.has(membership.position))) {
+        const isolated = !patch.rows.size && !this.parentIds.has(edit.member.id) && !edit.member.federation;
+        let next: NavigationQueryIndex;
+        if (isolated) {
+          next = replaceNavigationQueryMember(index, edit.member, edit.added ? undefined : this.positions.get(edit.id)!,
+            membership.position === undefined ? undefined : { position: membership.position, row: membership.directory }, inputRequestThreadKeys, observedAt);
+          const previousBytes = this.snapshotBytes.get(index);
+          if (previousBytes !== undefined) {
+            const memberBytes = jsonBytes(edit.member) + Number(index.threads.length > Number(!edit.added));
+            const directoryBytes = membership.position === undefined ? 0
+              : jsonBytes(next.directories[membership.position]) - jsonBytes(index.directories[membership.position]);
+            const keysBytes = next.inputRequestThreadKeys === index.inputRequestThreadKeys ? 0
+              : jsonBytes([...(next.inputRequestThreadKeys ?? [])]) - jsonBytes([...(index.inputRequestThreadKeys ?? [])]);
+            const observationBytes = jsonBytes(next.observedAt) - jsonBytes(index.observedAt);
+            this.snapshotBytes.set(next, previousBytes + (edit.added ? memberBytes : -memberBytes) + directoryBytes + keysBytes + observationBytes);
+          }
+        } else {
+          const nextDirectories = patch.directories.size || membership.directory ? index.directories.slice() : index.directories;
+          for (const [position, activity] of patch.directories) nextDirectories[position] = { ...nextDirectories[position]!, ...activity };
+          if (membership.position !== undefined) nextDirectories[membership.position] = membership.directory;
+          next = createNavigationQuerySnapshot({ ...index, threads: [...this.rows.values()], directories: nextDirectories, inputRequestThreadKeys,
+            observedAt }, undefined, undefined, index);
+        }
+        if (edit.added && membership.position !== undefined) this.directoryPositions.set(edit.id, [membership.position]);
+        else if (!edit.added) this.directoryPositions.delete(edit.id);
+        this.positionEdit = { id: edit.id, added: edit.added,
+          position: edit.added ? index.threads.length : this.positions.get(edit.id)! };
+        if (canPublishLifecycleEdit && isolated && changes.size === 1) {
+          this.lifecycleEdit = { added: edit.added, row: edit.member, directory: membership.directory, rows: this.rows };
+        }
+        clearRowPatch(patch);
+        return next;
+      }
+    }
     clearRowPatch(patch);
+    await this.beginDirectoryReconciliation();
     const threads = [...this.rows.values()];
-    // If physical directory discovery spans a turn of the event loop, release
-    // waiting displays and announce completion when the observation is ready.
-    const release = setImmediate(() => {
-      this.reconciling = true;
-      this.background?.resolve();
-    });
-    const projects = await this.source.directories(threads).finally(() => clearImmediate(release));
+    const projects = await this.source.directories(threads);
     const next = createNavigationQuerySnapshot({ ...projects, coverage: index.coverage, threads, inputRequestThreadKeys,
       observedAt }, undefined, undefined, index);
     this.rememberDirectories(next);
