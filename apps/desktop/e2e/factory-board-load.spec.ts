@@ -9,6 +9,7 @@ import { expect, test } from "./fixtures/electron-test";
 import {
   factoryRepositoryName, factoryRepositoryOwner, openFactoryBoard, seedFactoryBoard,
 } from "./fixtures/factory-board";
+import { retryTransientRpcCall } from "./fixtures/transient-rpc-poll";
 
 const fixturePath = fileURLToPath(new URL("./fixtures/smoke/replay.fixture.json", import.meta.url));
 const captureDir = process.env.PWRAGENT_FACTORY_CAPTURE_DIR;
@@ -35,7 +36,7 @@ for (const theme of themes) {
       }));
       // Replace the provider-shaped response inside this disposable Electron fixture.
       // The window, preload and renderer still use the real read IPC boundary.
-      await app.electronApp.evaluate(({ ipcMain }, input) => {
+      await retryTransientRpcCall(() => app.electronApp.evaluate(({ ipcMain }, input) => {
         const calls: (number | null)[] = [];
         Reflect.set(globalThis, "factoryLoadAuditCalls", calls);
         ipcMain.removeHandler(input.channel);
@@ -60,7 +61,7 @@ for (const theme of themes) {
           } };
           return observed;
         });
-      }, { channel: FACTORY_PROJECT_READ_CHANNEL, repository, revision, rows, checkName });
+      }, { channel: FACTORY_PROJECT_READ_CHANNEL, repository, revision, rows, checkName }));
       const calls = () => app.electronApp.evaluate(() => Reflect.get(globalThis, "factoryLoadAuditCalls") as (number | null)[]);
       await factory.getByRole("button", { name: "Read pull requests", exact: true }).click();
       const queue = factory.getByRole("region", { name: "Outcomes", exact: true });
