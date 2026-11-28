@@ -1329,6 +1329,10 @@ export type ArchiveThreadCleanupResult = {
   unchanged?: boolean;
 };
 
+/** Cleanup jobs an owner runs at once. The progress notice draws one row
+ * for each, so the owner's queue and the notice read the same number. */
+export const ARCHIVE_CLEANUP_CONCURRENCY = 4;
+
 export type ArchiveCleanupProgress = {
   batchId: string;
   /** Jobs running now. `threadTitle` is the archived thread's title as the

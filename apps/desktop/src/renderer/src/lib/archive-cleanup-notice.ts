@@ -1,14 +1,15 @@
-import type {
-  ArchiveCleanupProgress,
-  ArchiveThreadCleanupResult,
+import {
+  ARCHIVE_CLEANUP_CONCURRENCY,
+  type ArchiveCleanupProgress,
+  type ArchiveThreadCleanupResult,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { createElement } from "react";
 import type { AppNoticeToastNotice } from "../features/notifications/AppNoticeToast";
 import { ArchiveCleanupProgressBody, type ArchiveCleanupSlotRow } from "../features/notifications/ArchiveCleanupProgressBody";
 import { withThreadActionErrorContext, type ThreadActionErrorContext } from "./thread-action-error-context";
 
-/** Slots the progress notice draws: main's ARCHIVE_CLEANUP_CONCURRENCY. */
-export const ARCHIVE_CLEANUP_SLOTS = 4;
+/** Rows the progress notice draws: one per job the owner runs at once. */
+export const ARCHIVE_CLEANUP_SLOTS = ARCHIVE_CLEANUP_CONCURRENCY;
 
 const CHECKOUT_LABEL_MAX = 22;
 
@@ -20,8 +21,8 @@ export function archiveCleanupJobKey(job: ArchiveCleanupProgress["active"][numbe
 
 /**
  * Places running jobs in rows. A job keeps its row from start to finish, a
- * new job takes the lowest free row, and the row count stays `slotCount`
- * unless more jobs run than that.
+ * new job takes the lowest free row, and the row count never shrinks within
+ * a batch: it is `slotCount`, or the most rows the batch has needed.
  */
 export function assignArchiveCleanupSlots(
   previous: ArchiveCleanupSlots,
@@ -29,7 +30,7 @@ export function assignArchiveCleanupSlots(
   slotCount = ARCHIVE_CLEANUP_SLOTS,
 ): (string | undefined)[] {
   const active = new Set(activeKeys);
-  const slots: (string | undefined)[] = Array.from({ length: slotCount }, (_, index) => {
+  const slots: (string | undefined)[] = Array.from({ length: Math.max(slotCount, previous.length) }, (_, index) => {
     const key = previous[index];
     return key !== undefined && active.has(key) ? key : undefined;
   });
@@ -71,7 +72,11 @@ export function formatArchiveCleanupProgress(
   const rows: (ArchiveCleanupSlotRow | undefined)[] = slots.map((key) => {
     const job = key === undefined ? undefined : jobs.get(key);
     if (!job || key === undefined) return undefined;
-    const title = (job.threadTitle ?? options.threadTitle?.(job))?.trim();
+    // Some sources title an untitled thread with its id; a checkout label
+    // reads better than a UUID.
+    const title = [job.threadTitle, options.threadTitle?.(job)]
+      .map((candidate) => candidate?.trim())
+      .find((candidate) => candidate && candidate !== job.threadId);
     const checkout = job.worktreePath ? shortCheckoutLabel(job.worktreePath) : undefined;
     return {
       key,
@@ -96,7 +101,7 @@ export function formatArchiveCleanupProgress(
     } : {}),
     body: createElement(ArchiveCleanupProgressBody, { percent, label: counts, rows, minimized }),
     copyText: [title, counts, message, ...rows.flatMap((row) => row
-      ? [[row.name !== row.checkout ? row.name : undefined, row.worktreePath].filter(Boolean).join(": ")]
+      ? [row.checkout && row.worktreePath ? `${row.name}: ${row.worktreePath}` : row.worktreePath ?? row.name]
       : [])].join("\n"),
   };
 }

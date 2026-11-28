@@ -88,6 +88,23 @@ describe("archive cleanup notices", () => {
     }));
   });
 
+  // A fifth concurrent job, should the owner ever run one, must not add a row
+  // on one update and drop it on the next.
+  it("never shrinks the rows within a batch", () => {
+    const five = assignArchiveCleanupSlots([], ["a", "b", "c", "d", "e"]);
+    expect(five).toEqual(["a", "b", "c", "d", "e"]);
+    expect(assignArchiveCleanupSlots(five, ["a"])).toEqual(["a", undefined, undefined, undefined, undefined]);
+  });
+
+  it("shows the checkout label rather than a thread id used as a title", () => {
+    const notice = formatArchiveCleanupProgress({ batchId: "fixture", queued: 0, completed: 0, total: 1,
+      active: [{ backend: "codex", threadId: "thread-1", threadTitle: "thread-1", worktreePath: "/contrived/worktrees/mwzx9hhf/PwrAgnt" }] });
+    const rows = (notice!.body as ReactElement<{ rows: readonly (ArchiveCleanupSlotRow | undefined)[] }>).props.rows;
+    expect(rows[0]).toMatchObject({ name: "mwzx9hhf/PwrAgnt" });
+    expect(rows[0]?.checkout).toBeUndefined();
+    expect(notice?.copyText?.split("\n")).toContain("/contrived/worktrees/mwzx9hhf/PwrAgnt");
+  });
+
   it("trims a long checkout label in the middle, keeping both ends", () => {
     fc.assert(fc.property(fc.array(fc.stringMatching(/^[a-zA-Z0-9._-]{1,40}$/), { minLength: 1, maxLength: 8 }), (parts) => {
       const label = shortCheckoutLabel(`/${parts.join("/")}`);

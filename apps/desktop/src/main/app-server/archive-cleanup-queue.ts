@@ -1,4 +1,5 @@
 import path from "node:path";
+import { ARCHIVE_CLEANUP_CONCURRENCY } from "@pwragent/shared/contracts/normalized-app-server";
 import { IterableQueueMapper } from "@shutterstock/p-map-iterable";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
 import { canonicalWorktreePaths } from "./archive-worktree-references";
@@ -6,7 +7,7 @@ import { canonicalWorktreePaths } from "./archive-worktree-references";
 export const ARCHIVE_CLEANUP_SLICE_SIZE = 25;
 export const ARCHIVE_CLEANUP_PAUSE_MS = 25;
 export const ARCHIVE_CLEANUP_QUEUE_LIMIT = 256;
-export const ARCHIVE_CLEANUP_CONCURRENCY = 4;
+export { ARCHIVE_CLEANUP_CONCURRENCY };
 
 export class ArchiveCleanupCancelledError extends Error {
   constructor() {
