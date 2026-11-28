@@ -875,6 +875,28 @@ function appendCaptureInferenceEdits(
   }
 }
 
+function appendRetiredExperimentalSettingComments(
+  edits: TomlEdit[],
+  current: TomlTables[string] | undefined,
+): void {
+  if (current?.chat_reply_composer !== undefined) {
+    edits.push({
+      op: "ensureCommentBefore",
+      path: ["experimental", "chat_reply_composer"],
+      marker: LEGACY_SETTINGS_MARKER,
+      comment: legacyChatReplyComposerComment(),
+    });
+  }
+  if (typeof current?.[LEGACY_CODEX_TOOL_DISCOVERY[1]] === "boolean") {
+    edits.push({
+      op: "ensureCommentBefore",
+      path: LEGACY_CODEX_TOOL_DISCOVERY,
+      marker: LEGACY_SETTINGS_MARKER,
+      comment: `# ${LEGACY_SETTINGS_MARKER} key=${LEGACY_CODEX_TOOL_DISCOVERY[1]} shape=boolean used_through=${LEGACY_CODEX_TOOL_DISCOVERY_LAST_VERSION} kept_for_older_clients`,
+    });
+  }
+}
+
 export function desktopSettingsPatchToEdits(
   patch: DesktopSettingsConfigPatch,
   currentTables: TomlTables = {},
@@ -888,22 +910,7 @@ export function desktopSettingsPatchToEdits(
     if (value === undefined) return;
     edits.push({ op: "set", path: pathSegments, value });
   };
-  if (currentTables.experimental?.chat_reply_composer !== undefined) {
-    edits.push({
-      op: "ensureCommentBefore",
-      path: ["experimental", "chat_reply_composer"],
-      marker: LEGACY_SETTINGS_MARKER,
-      comment: legacyChatReplyComposerComment(),
-    });
-  }
-  if (typeof currentTables.experimental?.[LEGACY_CODEX_TOOL_DISCOVERY[1]] === "boolean") {
-    edits.push({
-      op: "ensureCommentBefore",
-      path: LEGACY_CODEX_TOOL_DISCOVERY,
-      marker: LEGACY_SETTINGS_MARKER,
-      comment: `# ${LEGACY_SETTINGS_MARKER} key=${LEGACY_CODEX_TOOL_DISCOVERY[1]} shape=boolean used_through=${LEGACY_CODEX_TOOL_DISCOVERY_LAST_VERSION} kept_for_older_clients`,
-    });
-  }
+  appendRetiredExperimentalSettingComments(edits, currentTables.experimental);
   const setAuthorizedContacts = (
     tablePath: readonly string[],
     legacyKey: string,
