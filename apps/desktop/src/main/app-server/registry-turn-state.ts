@@ -175,6 +175,12 @@ export class RegistryTurnState {
       : this.otherProviderRegistrations.has(key);
   }
 
+  hasRegisteredTurnForThread({ backend, threadId }: Pick<TurnIdentity, "backend" | "threadId">): boolean {
+    return backend === "codex"
+      ? this.codex(threadId).turns.some((turn) => turn.phase === "announced")
+      : this.otherProviderTurnsByThread.has(buildThreadIdentityKey(backend, threadId));
+  }
+
   registeredOtherProviderTurnsForThread(thread: Pick<TurnIdentity, "backend" | "threadId">): TurnIdentity[] {
     return Array.from(this.otherProviderTurnsByThread.get(buildThreadIdentityKey(thread.backend, thread.threadId)) ?? []);
   }

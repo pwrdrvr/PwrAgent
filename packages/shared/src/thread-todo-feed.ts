@@ -108,6 +108,7 @@ export class ThreadTodoFeedFollower {
     await Promise.resolve();
     try {
       do {
+        if (this.closed) return;
         this.again = false;
         let snapshot: ThreadTodoFeedSnapshot;
         try {

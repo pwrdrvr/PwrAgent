@@ -1249,6 +1249,28 @@ describe("agent ipc", () => {
     disposeAgentIpcHandlers();
   });
 
+  it("carries temporary remote backend unavailability as data across IPC", async () => {
+    const { registerAgentIpcHandlers, disposeAgentIpcHandlers } = createAgentIpcHarness();
+    const { BACKEND_LIST_CHANNEL } = await import("../../shared/ipc");
+    const { FederationPeerUnavailableError } = await import("../federation/federation-peer-unavailable-error");
+    const { unwrapNavigationRead } = await import("../../shared/navigation-ipc-result");
+    const federationTarget = { scope: "remote", instanceId: "client_one" } as const;
+    registerAgentIpcHandlers();
+    try {
+      const read = () => handlers.get(BACKEND_LIST_CHANNEL)?.({}, { federationTarget });
+      const unavailable = new FederationPeerUnavailableError(federationTarget.instanceId);
+      federationMock.remoteBackend.listBackends.mockRejectedValueOnce(unavailable);
+      const result = await read();
+      expect(() => unwrapNavigationRead(result)).toThrow(expect.objectContaining({
+        code: unavailable.code, instanceId: federationTarget.instanceId,
+      }));
+      federationMock.remoteBackend.listBackends.mockRejectedValueOnce(new Error("invalid backend catalog"));
+      await expect(read()).rejects.toThrow("invalid backend catalog");
+    } finally {
+      disposeAgentIpcHandlers();
+    }
+  });
+
   it("only forwards Antigravity usage intent from a visible focused window to the selected owner", async () => {
     const { registerAgentIpcHandlers, disposeAgentIpcHandlers } = createAgentIpcHarness();
     const { BACKEND_LIST_CHANNEL } = await import("../../shared/ipc");

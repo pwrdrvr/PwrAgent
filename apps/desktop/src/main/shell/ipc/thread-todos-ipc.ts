@@ -33,10 +33,26 @@ import { expectedNavigationReadFailure } from "../../../shared/navigation-ipc-re
 import type { OwnerQueueEvents } from "../../owner-queue-services";
 import { federationTargetForChannelSubscriber, subscribersForChannel } from "../window-channels";
 
-let unsubscribeLocalTodos: (() => void) | undefined;
-let unsubscribeRemoteTodos: (() => void) | undefined;
-let unsubscribePeerStatus: (() => void) | undefined;
+let disposeSubscriptions: (() => void) | undefined;
 const todoLog = getMainLogger("pwragent:thread-todos");
+const channels = {
+  listReviews: THREAD_REVIEWS_LIST_CHANNEL, updateReview: THREAD_REVIEWS_UPDATE_CHANNEL,
+  readReviewAutoFix: THREAD_REVIEWS_READ_AUTO_FIX_CHANNEL,
+  disarmReviewAutoFix: THREAD_REVIEWS_DISARM_AUTO_FIX_CHANNEL,
+  listTodos: THREAD_TODOS_LIST_CHANNEL, resolveTodo: THREAD_TODOS_RESOLVE_CHANNEL,
+  runAction: THREAD_TODOS_RUN_ACTION_CHANNEL, listProjects: THREAD_TODOS_LIST_PROJECTS_CHANNEL,
+  setItemChecked: THREAD_TODOS_SET_ITEM_CHECKED_CHANNEL, setProject: THREAD_TODOS_SET_PROJECT_CHANNEL,
+  setAccess: THREAD_TODOS_SET_ACCESS_CHANNEL,
+  listDispatchEnvironments: THREAD_TODOS_LIST_DISPATCH_ENVIRONMENTS_CHANNEL,
+  reviewCiDeployment: THREAD_TODOS_REVIEW_CI_DEPLOYMENT_CHANNEL,
+} as const;
+
+export function disposeThreadTodoIpcHandlers(): void {
+  ipcMain.removeHandler(THREAD_TODOS_SNAPSHOT_CHANNEL);
+  for (const channel of Object.values(channels)) ipcMain.removeHandler(channel);
+  disposeSubscriptions?.();
+  disposeSubscriptions = undefined;
+}
 
 /**
  * A federation viewer hears only its owner's changes. `everyWindow` is for
@@ -69,11 +85,20 @@ function hasThreadTodoViewers(target: FederationRemoteTarget | undefined): boole
 }
 
 export function registerThreadTodoIpcHandlers(events: OwnerQueueEvents): void {
+  disposeThreadTodoIpcHandlers();
   const runtime = getDesktopFederationRuntime();
-  const mountedThreads = async () => (await getDesktopOverlayStore().listRemoteThreadPins())
-    .filter((pin) => pin.ref.target.scope === "remote")
-    .map((pin) => ({ ...pin.ref, target: pin.ref.target as FederationRemoteTarget }));
-  const onUnavailable = (error: unknown) => todoLog.warn("mounted thread to-dos unavailable", { error: String(error) });
+  let disposed = false;
+  const mountedThreads = async () => {
+    const pins = await getDesktopOverlayStore().listRemoteThreadPins();
+    if (disposed) return [];
+    return pins.filter((pin) => pin.ref.target.scope === "remote")
+      .map((pin) => ({ ...pin.ref, target: pin.ref.target as FederationRemoteTarget }));
+  };
+  const onUnavailable = (error: unknown) => {
+    if (!disposed && expectedNavigationReadFailure(error)?.code !== "FEDERATION_PEER_UNAVAILABLE") {
+      todoLog.warn("mounted thread to-dos unavailable", { error: String(error) });
+    }
+  };
   const hub = new ThreadTodoViewHub({
     local: { snapshot: () => localThreadTodoOperations.snapshotFeed() },
     remote: {
@@ -87,7 +112,6 @@ export function registerThreadTodoIpcHandlers(events: OwnerQueueEvents): void {
     send: sendThreadTodoDelta,
     onUnavailable,
   });
-  unsubscribeLocalTodos?.();
   const onLocalChange = (event: ThreadTodosChangedEvent): void => {
     broadcastThreadTodosChanged(event);
     hub.localChanged();
@@ -95,10 +119,6 @@ export function registerThreadTodoIpcHandlers(events: OwnerQueueEvents): void {
   const onLocalDelta = (delta: ThreadTodoFeedDelta): void => hub.localDelta(delta);
   events.on("threadTodosChanged", onLocalChange);
   events.on("threadTodoDelta", onLocalDelta);
-  unsubscribeLocalTodos = () => {
-    events.off("threadTodosChanged", onLocalChange);
-    events.off("threadTodoDelta", onLocalDelta);
-  };
 
   const service = new FederatedThreadTodoService({
     local: localThreadTodoOperations,
@@ -106,8 +126,7 @@ export function registerThreadTodoIpcHandlers(events: OwnerQueueEvents): void {
     mountedThreads,
     onUnavailable,
   });
-  unsubscribeRemoteTodos?.();
-  unsubscribeRemoteTodos = runtime.onRemoteBackendEvent((event) => {
+  const unsubscribeRemoteTodos = runtime.onRemoteBackendEvent((event) => {
     hub.handleRemoteEvent(event);
     if (event.notification.method === "thread/todos/changed" || event.notification.method === "thread/todoDetails/changed") {
       broadcastThreadTodosChanged({ ...(event.notification.params as ThreadTodosChangedEvent), federationTarget: event.federationTarget?.scope === "remote"
@@ -118,28 +137,22 @@ export function registerThreadTodoIpcHandlers(events: OwnerQueueEvents): void {
       });
     }
   });
-  unsubscribePeerStatus?.();
-  unsubscribePeerStatus = runtime.onPeerStatusChanged(() => {
+  const unsubscribePeerStatus = runtime.onPeerStatusChanged(() => {
     broadcastThreadTodosChanged({ at: Date.now() }, true);
     hub.peerStatusChanged();
   });
-  ipcMain.removeHandler(THREAD_TODOS_SNAPSHOT_CHANNEL);
+  disposeSubscriptions = () => {
+    disposed = true;
+    events.off("threadTodosChanged", onLocalChange);
+    events.off("threadTodoDelta", onLocalDelta);
+    unsubscribeRemoteTodos();
+    unsubscribePeerStatus();
+    hub.close();
+  };
   ipcMain.handle(THREAD_TODOS_SNAPSHOT_CHANNEL, (event): Promise<ThreadTodoFeedSnapshot> =>
     hub.snapshot(federationTargetForChannelSubscriber(event.sender)));
-  const channels = {
-    listReviews: THREAD_REVIEWS_LIST_CHANNEL, updateReview: THREAD_REVIEWS_UPDATE_CHANNEL,
-    readReviewAutoFix: THREAD_REVIEWS_READ_AUTO_FIX_CHANNEL,
-    disarmReviewAutoFix: THREAD_REVIEWS_DISARM_AUTO_FIX_CHANNEL,
-    listTodos: THREAD_TODOS_LIST_CHANNEL, resolveTodo: THREAD_TODOS_RESOLVE_CHANNEL,
-    runAction: THREAD_TODOS_RUN_ACTION_CHANNEL, listProjects: THREAD_TODOS_LIST_PROJECTS_CHANNEL,
-    setItemChecked: THREAD_TODOS_SET_ITEM_CHECKED_CHANNEL, setProject: THREAD_TODOS_SET_PROJECT_CHANNEL,
-    setAccess: THREAD_TODOS_SET_ACCESS_CHANNEL,
-    listDispatchEnvironments: THREAD_TODOS_LIST_DISPATCH_ENVIRONMENTS_CHANNEL,
-    reviewCiDeployment: THREAD_TODOS_REVIEW_CI_DEPLOYMENT_CHANNEL,
-  } as const;
   // The feed snapshot has its own per-window channel above.
   for (const operation of Object.keys(channels) as Array<keyof typeof channels & ThreadTodoOperation>) {
-    ipcMain.removeHandler(channels[operation]);
     ipcMain.handle(channels[operation], async (event, request = {}) => {
       try {
         return await service.request(operation, request, federationTargetForChannelSubscriber(event.sender));

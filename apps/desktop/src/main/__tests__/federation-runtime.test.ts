@@ -652,9 +652,22 @@ describe("DesktopFederationRuntime", () => {
     expect(published).toHaveBeenCalledWith(expect.objectContaining({ notification: {
       method: "federation/shutdown/changed", params: { notices: [expect.objectContaining({ label: "Test gateway" })] },
     } }));
+    // Scheduled shutdown is a temporary route loss for remote reads. Use
+    // the same classification whether the viewer or its peer is quitting.
+    const backend = runtime.remoteBackend({ scope: "remote", instanceId: "gateway_one" });
+    for (const side of ["peer", "viewer"]) {
+      if (side === "viewer") {
+        runtime.shutdown.disconnected("gateway_one");
+        runtime.shutdown.begin(Date.now() + 10_000);
+        sent.mockClear();
+      }
+      await expect(backend.listBackends()).rejects.toMatchObject({
+        code: "FEDERATION_PEER_UNAVAILABLE", instanceId: "gateway_one",
+      });
+      expect(sent).not.toHaveBeenCalled();
+    }
+    runtime.shutdown.cancel();
     const request: FederationProtocolEnvelope = { id: "request", kind: "request", method: "work", params: {}, protocolVersion: 1, sourceInstanceId: "viewer_one", createdAt: Date.now() };
-    expect(() => harness.sendEnvelopeToTarget("gateway_one", request)).toThrow("preparing to shut down");
-    runtime.shutdown.disconnected("gateway_one");
     expect(() => harness.sendEnvelopeToTarget("gateway_one", request)).not.toThrow();
     expect(sent).toHaveBeenCalledWith(request);
   });

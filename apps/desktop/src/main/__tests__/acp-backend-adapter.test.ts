@@ -5034,7 +5034,8 @@ describe("AcpBackendAdapter", () => {
     expect(bindThread).toHaveBeenCalledWith(session.sessionId);
 
     await adapter.close();
-    expect(closeMcpServer).toHaveBeenCalledOnce();
+    // The registry owns this endpoint and waits for all providers before closing it.
+    expect(closeMcpServer).not.toHaveBeenCalled();
   });
 
   // Rule: every MCP server PwrAgent offers an ACP session is either the

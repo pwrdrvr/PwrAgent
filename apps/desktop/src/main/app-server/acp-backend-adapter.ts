@@ -389,6 +389,7 @@ export type AcpBackendAdapterOptions = {
   acpRolloutStore?: (Pick<AcpRolloutStore, "appendUpdate" | "readReplay" | "readUpdates"> & Partial<Pick<AcpRolloutStore, "deleteSession">>) | null;
   acpSessionStore?: AcpSessionStoreLike | null;
   captureStores: ProtocolCaptureStore[];
+  /** Registry-owned endpoint shared with Codex and Claude. */
   agentToolMcpServer?: AgentToolMcpServerLike;
   readJobMonitorCreationPreference?: (backend: AcpBackendId, sessionId: string) => Promise<boolean>;
   isTaskMonitorThread?: (backend: AcpBackendId, threadId: string) => boolean;
@@ -3488,7 +3489,6 @@ export class AcpBackendAdapter {
         if (drained.value.error !== undefined) throw drained.value.error;
       }),
       ...quotaProbes,
-      Promise.resolve().then(() => this.agentToolMcpServer?.close()),
     ];
     const cleanup = Promise.allSettled(resources).then((results) => {
       const errors: unknown[] = [];
@@ -3499,8 +3499,7 @@ export class AcpBackendAdapter {
             resource:
               index < acpClients.length
                 ? acpClients[index]?.[0]
-                : index < resources.length - quotaProbes.length - 1 ? "ephemeral"
-                  : index < resources.length - 1 ? "antigravity-quota" : "agent-tool-mcp",
+                : index < resources.length - quotaProbes.length ? "ephemeral" : "antigravity-quota",
             error:
               result.reason instanceof Error
                 ? result.reason.message

@@ -155,6 +155,108 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
+  it("ends a quiet restart wait when its Codex turn reports completion", async () => {
+    const client = new MockBackendClient({});
+    const registry = createDesktopBackendRegistry({
+      codexClient: client, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+    });
+    try {
+      const threadId = "quiet-restart-thread";
+      const turn = await registry.startTurn({
+        backend: "codex", threadId, input: [{ type: "text", text: "Finish the task" }], executionMode: "auto",
+      });
+      await client.emit({
+        method: "turn/started", params: { threadId, turn: { id: turn.turnId, status: "inProgress", items: [] } },
+      });
+      const targets = registry.beginQuietRestart();
+      expect(targets).toEqual([turn]);
+      const quiet = registry.waitForQuietRestartTurns(targets, 1_000);
+      await client.emit({
+        method: "turn/completed", params: {
+          threadId, turnId: turn.turnId, turn: { id: turn.turnId, status: "completed", output: [] },
+        },
+      });
+      await expect(quiet).resolves.toBe("ended");
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each([
+    { first: "older", waitBeforeCompletion: true },
+    { first: "newer", waitBeforeCompletion: true },
+    { first: "older", waitBeforeCompletion: false },
+    { first: "newer", waitBeforeCompletion: false },
+  ])("waits for both Codex turns when $first completes first (already waiting=$waitBeforeCompletion)", async ({
+    first, waitBeforeCompletion,
+  }) => {
+    const client = new MockBackendClient({});
+    const registry = createDesktopBackendRegistry({
+      codexClient: client, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+    });
+    const threadId = "quiet-restart-thread";
+    const finish = (turnId: string) => client.emit({
+      method: "turn/completed", params: { threadId, turnId, turn: { id: turnId, status: "completed", output: [] } },
+    });
+    try {
+      const live = new Set(["older", "newer"]);
+      for (const turnId of live) {
+        await client.emit({
+          method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress", items: [] } },
+        });
+      }
+      const targets = registry.beginQuietRestart();
+      expect(targets).toEqual([{ backend: "codex", threadId, turnId: "older" }]);
+
+      const ended = vi.fn();
+      const wait = () => {
+        const quiet = registry.waitForQuietRestartTurns(targets, 1_000);
+        void quiet.then(ended);
+        return quiet;
+      };
+      let quiet = waitBeforeCompletion ? wait() : undefined;
+      await finish(first);
+      live.delete(first);
+      quiet ??= wait();
+      await Promise.resolve();
+      // A thread gets one continuation, but every registered turn must finish.
+      expect(ended).toHaveBeenCalledTimes(live.size === 0 ? 1 : 0);
+      for (const turnId of live) await finish(turnId);
+      await expect(quiet).resolves.toBe("ended");
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each([false, true])("keeps local MCP endpoints open through Codex client close (failure=%s)", async (failure) => {
+    const client = new MockBackendClient({ threads: [] });
+    const agentMcp = createPdfMcpServerMock();
+    const pdfMcp = createPdfMcpServerMock();
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const duringClose = vi.fn();
+    vi.spyOn(client, "close").mockImplementation(async () => {
+      entered.resolve();
+      await finish.promise;
+      duringClose(agentMcp.close.mock.calls.length, pdfMcp.close.mock.calls.length);
+      if (failure) throw new Error("fixture Codex close failure");
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: client, overlayStore: createOverlayStoreMock(),
+      agentToolMcpServer: agentMcp.server, pdfToolMcpServer: pdfMcp.server,
+    });
+    const closing = registry.close();
+    await entered.promise;
+    // A graceful client closes its HTTP sessions as part of closing.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    finish.resolve();
+    if (failure) await expect(closing).rejects.toThrow("Desktop backend registry close failed: codex");
+    else await closing;
+    expect(duringClose).toHaveBeenCalledWith(0, 0);
+    expect(agentMcp.close).toHaveBeenCalledOnce();
+    expect(pdfMcp.close).toHaveBeenCalledOnce();
+  });
+
   it("refuses generated thread/turn admissions before host preparation when another profile owner holds the lease", async () => {
     const cases = (["codex", "claude", "acp:kimi"] as const).flatMap(backend =>
       [false, true].map(turn => ({ backend, turn })));

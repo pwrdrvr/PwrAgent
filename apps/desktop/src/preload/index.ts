@@ -2363,11 +2363,11 @@ const desktopApi = Object.freeze({
   listBackends: async (
     request?: ListBackendsRequest
   ): Promise<ListBackendsResponse> =>
-    await invokeWithStartupProfileTiming(
+    unwrapNavigationRead<ListBackendsResponse>(await invokeWithStartupProfileTiming(
       "listBackends",
       BACKEND_LIST_CHANNEL,
       request,
-    ),
+    )),
   listAcpAgents: async (
     request?: ListAcpAgentSettingsRequest,
   ): Promise<ListAcpAgentSettingsResponse> =>
