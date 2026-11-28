@@ -919,6 +919,7 @@ type NavigationThreadInputs = {
   hasProvider?: (key: string) => boolean;
   handoffDependency?: (child: string, dependency: string) => void;
   managedMembership?: (keys: ReadonlySet<string>) => void;
+  inboxClock?: { now: number; observeSnooze(until: number): void };
 };
 
 type NavigationUnreadBaseline = { seenUpdatedAt: Record<string, number>; knownThreadKeys: string[] };
@@ -1009,6 +1010,16 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     const external = this.stateDb.raw.pragma("data_version", { simple: true });
     const local = sqliteOwnerNavigationChangeVersion(this.stateDb.raw);
     return `${external}:${local}${this.stateDb.raw.inTransaction ? `:transaction:${++this.transactionNavigationRead}` : ""}`;
+  }
+
+  /** The cold join proof covers every local and external write, including
+   * join dependencies normally refreshed by events such as Auto-fix claims. */
+  readNavigationSeedJoinVersion(): string | undefined {
+    const db = this.stateDb.raw;
+    if (db.inTransaction) return undefined;
+    const external = db.pragma("data_version", { simple: true });
+    const { changes } = db.prepare("SELECT total_changes() AS changes").get() as { changes: number };
+    return `${external}:${changes}`;
   }
 
   readViewerNavigationSourceVersion(): string {
@@ -1277,6 +1288,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       const overlay = normalizeThreadOverlayState(
         Object.fromEntries(Object.entries(value).filter(([, field]) => field !== null)) as ThreadOverlayState,
       );
+      if (overlay.snoozedUntil) params.inboxClock?.observeSnooze(overlay.snoozedUntil);
       if (params.worktreeRepositoryAliases?.size && overlay.extraLinkedDirectories.length) {
         const identity = (value: string) => navigationPathIdentity(value, process.platform === "win32");
         overlay.extraLinkedDirectories = overlay.extraLinkedDirectories.map((directory) => {
@@ -1331,6 +1343,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       }
     });
     const threads = materializeNavigationThreads({ threads: withContext, overlayByThreadKey: overlays, workspaceRoots: params.workspaceRoots,
+      now: params.inboxClock?.now,
       firstSnapshot: !baseline && !backendState?.lastSnapshotHash,
       previousKnownThreadKeys: previousKnownThreadKeys ?? [] }).map((thread) => {
         const key = buildThreadIdentityKey(thread.source, thread.id);
@@ -7582,13 +7595,16 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     }).immediate();
   }
 
-  async readPrStatusCache(): Promise<Record<string, PrStatusCacheEntry>> {
-    const rows = this.stateDb.raw
-      .prepare(
+  async readPrStatusCache(prKey?: string): Promise<Record<string, PrStatusCacheEntry>> {
+    const rows = (prKey === undefined
+      ? this.stateDb.raw.prepare(
         `SELECT pr_key, provider, fetched_at, payload
          FROM pr_status_cache`,
-      )
-      .all() as Array<{
+      ).all()
+      : this.stateDb.raw.prepare(
+        `SELECT pr_key, provider, fetched_at, payload
+         FROM pr_status_cache WHERE pr_key = ?`,
+      ).all(prKey)) as Array<{
         pr_key: string;
         provider: string | null;
         fetched_at: number;
@@ -7935,6 +7951,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     updatedAt?: number;
     codexSkillProfile?: ThreadOverlayState["codexSkillProfile"];
     codexAgentToolsMcp?: true;
+    codexCapabilityToolNames?: string[];
   }): Promise<ThreadOverlayState> {
     const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
     const stored = this.getThread(threadKey);
@@ -7949,6 +7966,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       executionModeUpdatedAt: params.updatedAt ?? Date.now(),
       ...(params.codexSkillProfile ? { codexSkillProfile: params.codexSkillProfile } : {}),
       ...(params.codexAgentToolsMcp ? { codexAgentToolsMcp: true } : {}),
+      ...(params.codexCapabilityToolNames ? { codexCapabilityToolNames: params.codexCapabilityToolNames } : {}),
     };
     // Every turn start re-asserts the mode. Only an ACP thread reads the
     // timestamp (to rank the overlay against a provider snapshot), so an
@@ -7958,6 +7976,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       && stored.executionMode === nextState.executionMode
       && stored.codexSkillProfile === nextState.codexSkillProfile
       && stored.codexAgentToolsMcp === nextState.codexAgentToolsMcp
+      && stored.codexCapabilityToolNames === nextState.codexCapabilityToolNames
       && (
         !isAcpBackendId(params.backend)
         || stored.executionModeUpdatedAt === nextState.executionModeUpdatedAt

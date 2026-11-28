@@ -315,6 +315,10 @@ import { readThreadDependencyIndicator, useThreadDependencyIndicatorsContext } f
 type SidebarProps = {
   /** Director voice's mic, rendered first in the masthead; it subscribes to voice itself. */
   mastheadVoiceControl?: ReactNode;
+  /** The agent notices bell; it renders nothing while there is none. */
+  mastheadNotificationsControl?: ReactNode;
+  /** A small status at the rail's foot, such as a Codex update; renders nothing while idle. */
+  footerStatus?: ReactNode;
   directoryDisclosure?: NavigationDirectoryDisclosure;
   /** True while a full-window layer (Settings, Automations) covers it. */
   inert?: boolean;
@@ -364,6 +368,7 @@ type SidebarProps = {
   runtimeIdentity?: RuntimeIdentity;
   activeProfile?: string;
   onRefreshRateLimits?: () => void;
+  onRequestAntigravityQuota?: () => void;
   automationsActive?: boolean;
   automationsSchedulingStatus?: AutomationSchedulingStatus;
   profiles?: DesktopPwrAgentProfileSummary[];
@@ -538,6 +543,7 @@ type SidebarProps = {
    * behind it.
    */
   onOpenResources?: () => void;
+  onOpenFactory?: () => void;
   /**
    * `focusComposer` is set only for a plain click from a real mouse or
    * trackpad. A keyboard or assistive-technology activation leaves focus on
@@ -862,6 +868,7 @@ export function Sidebar(props: SidebarProps) {
     onOpenSettings: useStableRowCallback(props.onOpenSettings),
     onOpenUsageActivity: useStableRowCallback(props.onOpenUsageActivity),
     onOpenResources: useStableRowCallback(props.onOpenResources),
+    onOpenFactory: useStableRowCallback(props.onOpenFactory),
     onSelectThread: useEventCallback(props.onSelectThread),
     onThreadJumpOpenChange: useStableRowCallback(props.onThreadJumpOpenChange),
     onJumpToProject: useStableRowCallback(props.onJumpToProject),
@@ -4019,6 +4026,7 @@ function SidebarContent(props: SidebarProps) {
             >
               <SearchIcon size={16} aria-hidden />
             </MastheadActionButton>
+            {federationLabel ? null : props.mastheadNotificationsControl}
             {/* Automations and Settings are LOCAL surfaces. In a remote
                 federation window, showing them would open this machine's
                 screens inside a window branded as another instance — hide
@@ -4106,6 +4114,7 @@ function SidebarContent(props: SidebarProps) {
               menuOpen={profileMenuVisible}
               tooltipText={profileTooltip}
               onRefresh={props.onRefreshRateLimits}
+              onRequestAntigravityQuota={props.onRequestAntigravityQuota}
               onToggle={(event) => {
                 // Stopped, so the other menus' outside-click listeners never
                 // see this click. Close them here instead.
@@ -4179,26 +4188,42 @@ function SidebarContent(props: SidebarProps) {
                     </button>
                   </>
                 ) : null}
-                {props.onOpenResources ? (
+                {props.onOpenResources || props.onOpenFactory ? (
                   <>
                     {props.onOpenUsageActivity ? null : (
                       <div className="thread-context-menu__separator" role="separator" />
                     )}
-                    <button
-                      className="sidebar__menu-item"
-                      data-testid="profile-menu-resources"
-                      role="menuitem"
-                      type="button"
-                      onClick={() => {
-                        setProfileMenuOpen(false);
-                        props.onOpenResources?.();
-                      }}
-                    >
-                      <span className="sidebar__menu-item-title">Resources</span>
-                      <span className="sidebar__menu-item-detail">
-                        Open the checkout and queue window
-                      </span>
-                    </button>
+                    {props.onOpenResources ? (
+                      <button
+                        className="sidebar__menu-item"
+                        data-testid="profile-menu-resources"
+                        role="menuitem"
+                        type="button"
+                        onClick={() => {
+                          setProfileMenuOpen(false);
+                          props.onOpenResources?.();
+                        }}
+                      >
+                        <span className="sidebar__menu-item-title">Resources</span>
+                        <span className="sidebar__menu-item-detail">
+                          Open the checkout and queue window
+                        </span>
+                      </button>
+                    ) : null}
+                    {props.onOpenFactory ? (
+                      <button
+                        className="sidebar__menu-item"
+                        role="menuitem"
+                        type="button"
+                        onClick={() => {
+                          setProfileMenuOpen(false);
+                          props.onOpenFactory?.();
+                        }}
+                      >
+                        <span className="sidebar__menu-item-title">Factory</span>
+                        <span className="sidebar__menu-item-detail">Outcomes and decision evidence</span>
+                      </button>
+                    ) : null}
                   </>
                 ) : null}
               </div>
@@ -4478,6 +4503,7 @@ function SidebarContent(props: SidebarProps) {
             )}
           </div>
         </section>
+        {federationLabel ? null : props.footerStatus}
 
         {(function renderThreadContextMenu() {
           return (
@@ -5707,6 +5733,7 @@ function ProfileIdentityButton(props: {
   label: string;
   menuOpen: boolean;
   onRefresh?: () => void;
+  onRequestAntigravityQuota?: () => void;
   tooltipText?: string;
   onToggle: (event: ReactMouseEvent<HTMLButtonElement>) => void;
 }) {
@@ -5738,7 +5765,10 @@ function ProfileIdentityButton(props: {
           props.onToggle(event);
         }}
         onFocus={(event) => showTooltip(event.currentTarget)}
-        onMouseEnter={(event) => showTooltip(event.currentTarget)}
+        onMouseEnter={(event) => {
+          props.onRequestAntigravityQuota?.();
+          showTooltip(event.currentTarget);
+        }}
         onMouseLeave={tooltip.hide}
       >
         <span className="runtime-identity__text">{props.label}</span>

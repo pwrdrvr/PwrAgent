@@ -1,9 +1,10 @@
-import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { buildDrivers } from "../drivers/build-driver.mjs";
 import { containsMachinePath } from "../drivers/cohort-data.mjs";
 import {
   buildIsolatedEnv,
@@ -12,7 +13,7 @@ import {
 
 const suiteDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cohortsDir = path.join(suiteDir, "cohorts");
-const driversDir = path.join(suiteDir, "drivers");
+const requireBundle = createRequire(import.meta.url);
 const tempDirs: string[] = [];
 
 afterEach(() => {
@@ -62,7 +63,7 @@ describe("managed-review cohorts, codex-native isolation, and prompt-override bu
     expect(env.CODEX_HOME).toBe("/tmp/cell-x/codex-home");
   });
 
-  it("injects --prompt-file into bundled drivers without mutating source files", () => {
+  it("injects --prompt-file into the managed-review prompt in both bundle modes", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-eval-prompt-bundle-"));
     tempDirs.push(tmp);
     const sentinel = "SENTINEL_EVAL_PROMPT_OVERRIDE_V1";
@@ -70,16 +71,21 @@ describe("managed-review cohorts, codex-native isolation, and prompt-override bu
     const distDir = path.join(tmp, "dist");
     fs.writeFileSync(promptPath, `# Custom Variant\n\n${sentinel}\n`);
 
-    const built = spawnSync(process.execPath, [
-      path.join(driversDir, "build-driver.mjs"),
-      "--out", distDir,
-      "--prompt-file", promptPath,
-    ], { encoding: "utf8" });
-    expect(built.status, built.stderr).toBe(0);
+    const promptModule = path.resolve(suiteDir, "../../apps/desktop/src/main/app-server/managed-review.ts");
+    const ledgerPath = path.join(path.dirname(promptModule), "managed-review-guidance-ledger.md");
+    const originalLedger = fs.readFileSync(ledgerPath, "utf8");
+    const entryPoints = { "managed-review": promptModule };
+    await buildDrivers(["--out", distDir, "--prompt-file", promptPath], {
+      development: entryPoints,
+      isolated: entryPoints,
+    });
 
-    const devBundle = fs.readFileSync(path.join(distDir, "review-matrix-driver.js"), "utf8");
-    const isoBundle = fs.readFileSync(path.join(distDir, "isolated", "isolated-review-runner.js"), "utf8");
-    expect(devBundle).toContain(sentinel);
-    expect(isoBundle).toContain(sentinel);
+    for (const outDir of [distDir, path.join(distDir, "isolated")]) {
+      const { buildManagedReviewPrompt } = requireBundle(path.join(outDir, "managed-review.js"));
+      const target = { type: "uncommittedChanges" };
+      expect(buildManagedReviewPrompt(target, { candidateLedger: true })).toContain(sentinel);
+      expect(buildManagedReviewPrompt(target)).not.toContain(sentinel);
+    }
+    expect(fs.readFileSync(ledgerPath, "utf8")).toBe(originalLedger);
   });
 });

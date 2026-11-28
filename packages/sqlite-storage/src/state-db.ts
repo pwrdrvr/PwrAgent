@@ -3161,6 +3161,80 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     // claimed version 74, so a profile can hold either version without the
     // other's table. Both are idempotent.
     db.exec(DURABLE_TURN_REQUEST_SCHEMA);
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS factory_admission (
+        project_key TEXT NOT NULL,
+        issue_id TEXT NOT NULL,
+        active INTEGER NOT NULL CHECK (active IN (0, 1)),
+        revision INTEGER NOT NULL,
+        row_json TEXT NOT NULL,
+        PRIMARY KEY (project_key, issue_id)
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS factory_admission_active
+        ON factory_admission(active) WHERE active = 1;
+      CREATE UNIQUE INDEX IF NOT EXISTS factory_admission_approval
+        ON factory_admission(json_extract(row_json, '$.id'));
+      CREATE TABLE IF NOT EXISTS factory_branch_reviews (
+        id TEXT PRIMARY KEY NOT NULL,
+        approval_id TEXT NOT NULL,
+        worktree TEXT NOT NULL,
+        runtime_id TEXT NOT NULL,
+        merge_base_oid TEXT NOT NULL,
+        reviewer_thread_id TEXT,
+        turn_id TEXT,
+        result TEXT
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS factory_branch_review_active_approval
+        ON factory_branch_reviews(approval_id) WHERE result IS NULL;
+      CREATE UNIQUE INDEX IF NOT EXISTS factory_branch_review_active_worktree
+        ON factory_branch_reviews(worktree) WHERE result IS NULL;
+      CREATE TABLE IF NOT EXISTS factory_publications (
+        approval_id TEXT PRIMARY KEY NOT NULL,
+        plan_id TEXT NOT NULL,
+        plan_json TEXT NOT NULL,
+        pr_number INTEGER,
+        pr_id TEXT UNIQUE,
+        CHECK ((pr_number IS NULL) = (pr_id IS NULL))
+      );
+      CREATE TABLE IF NOT EXISTS factory_standing_grants (
+        id TEXT PRIMARY KEY,
+        project_key TEXT NOT NULL UNIQUE,
+        scope_json TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        job_cap INTEGER NOT NULL CHECK (job_cap BETWEEN 1 AND 3),
+        state TEXT NOT NULL CHECK (state IN ('active', 'paused', 'revoked'))
+      );
+      CREATE TABLE IF NOT EXISTS factory_standing_jobs (
+        approval_id TEXT PRIMARY KEY,
+        grant_id TEXT NOT NULL REFERENCES factory_standing_grants(id),
+        plan_id TEXT NOT NULL,
+        evidence_id TEXT NOT NULL,
+        input_digest TEXT NOT NULL,
+        head_oid TEXT NOT NULL,
+        assessment_json TEXT,
+        pr_key TEXT UNIQUE,
+        attachment_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (attachment_confirmed IN (0, 1)),
+        wake_used INTEGER NOT NULL DEFAULT 0,
+        wake_result TEXT
+      );
+      CREATE INDEX IF NOT EXISTS factory_standing_jobs_grant ON factory_standing_jobs(grant_id);
+      CREATE TABLE IF NOT EXISTS factory_landings (
+        approval_id TEXT PRIMARY KEY NOT NULL,
+        revision INTEGER NOT NULL,
+        state_json TEXT NOT NULL
+      );
+    `);
+    if (!tableColumnExists(db, "factory_publications", "creation_state")) {
+      db.exec(`ALTER TABLE factory_publications ADD COLUMN creation_state TEXT NOT NULL DEFAULT 'none'
+        CHECK (creation_state IN ('none', 'pending', 'returned', 'fenced', 'refused'))`);
+    }
+    if (!tableColumnExists(db, "factory_standing_jobs", "attachment_confirmed")) {
+      db.exec(`ALTER TABLE factory_standing_jobs ADD COLUMN attachment_confirmed INTEGER NOT NULL DEFAULT 0
+        CHECK (attachment_confirmed IN (0, 1))`);
+    }
+    db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS factory_publication_creation_branch ON factory_publications (
+        json_extract(plan_json, '$.repositoryId'), json_extract(plan_json, '$.selection.branch')
+      ) WHERE creation_state IN ('pending', 'returned', 'fenced')`);
     db.exec(THREAD_REVIEW_SCHEMA);
     db.exec(OPERATOR_REQUEST_SCHEMA);
     db.exec(OPERATOR_REQUEST_SCOPE_INDEXES);
@@ -4734,6 +4808,8 @@ function tableColumnExists(
     | "automation_pruned_run_costs"
     | "automation_runs"
     | "automations"
+    | "factory_publications"
+    | "factory_standing_jobs"
     | "openai_decision_versions"
     | "pr_lookup_cache"
     | "pr_status_cache"
@@ -4846,6 +4922,8 @@ function readTableInfo(
     | "automation_pruned_run_costs"
     | "automation_runs"
     | "automations"
+    | "factory_publications"
+    | "factory_standing_jobs"
     | "openai_decision_versions"
     | "pr_lookup_cache"
     | "pr_status_cache"
@@ -4879,6 +4957,10 @@ function readTableInfo(
       }>;
     case "automations":
       return db.prepare("PRAGMA table_info(automations)").all() as Array<{ name: string }>;
+    case "factory_publications":
+      return db.prepare("PRAGMA table_info(factory_publications)").all() as Array<{ name: string }>;
+    case "factory_standing_jobs":
+      return db.prepare("PRAGMA table_info(factory_standing_jobs)").all() as Array<{ name: string }>;
     case "pr_lookup_cache":
       return db.prepare("PRAGMA table_info(pr_lookup_cache)").all() as Array<{
         name: string;

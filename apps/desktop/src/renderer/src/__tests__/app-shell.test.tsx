@@ -643,6 +643,74 @@ describe("App", () => {
     ).toBeInTheDocument();
   });
 
+  it("keeps terminal attachments across thread search", async () => {
+    vi.stubGlobal("ResizeObserver", class {
+      observe() {}
+      disconnect() {}
+    });
+    onTestFinished(() => { vi.unstubAllGlobals(); });
+    const sessions = Array.from({ length: 5 }, (_, index) => ({
+      sessionId: `terminal-${index}`,
+      threadKey: "codex:terminal-thread",
+      cwd: "/repo/history",
+      shell: "/bin/zsh",
+      panelHidden: true,
+      createdAt: index,
+      status: "running" as const,
+    }));
+    const snapshot = {
+      data: `${"x".repeat(62)}\r\n`.repeat(100) + "\x1b[?25h",
+      seq: 10,
+      timestamp: 1,
+      cols: 80,
+      rows: 24,
+      truncated: false,
+    };
+    let snapshotCharacters = 0;
+    const attach = vi.fn<NonNullable<DesktopApi["createIntegratedTerminal"]>>(async (request) => {
+      expect(request.attachOnly).toBe(true);
+      const session = sessions.find(({ sessionId }) => sessionId === request.sessionId)!;
+      snapshotCharacters += snapshot.data.length;
+      return { ...session, snapshot };
+    });
+    Object.defineProperty(window, "pwragent", {
+      configurable: true,
+      value: ownerApi({
+        platform: "darwin",
+        listBackends: async () => ({ fetchedAt: 1, backends: [] }),
+        getNavigationSnapshot: async (): Promise<NavigationSnapshot> => ({
+          backend: "all", fetchedAt: 1, unchanged: false,
+          directories: [], inboxThreadKeys: ["codex:terminal-thread"],
+          launchpadDefaults: { backend: "codex", executionMode: "default" },
+          threads: [{
+            id: "terminal-thread", title: "Terminal thread", source: "codex", titleSource: "explicit",
+            linkedDirectories: [], inbox: { inInbox: true }, updatedAt: 1,
+          }],
+        }),
+        listIntegratedTerminals: async () => sessions,
+        createIntegratedTerminal: attach,
+      }),
+    });
+
+    await renderThreadApp();
+    const main = within(screen.getByRole("main"));
+    await main.findByRole("heading", { level: 2, name: "Terminal thread" });
+    await waitFor(() => expect(main.getAllByText("/repo/history", { selector: "[role=status]" })).toHaveLength(sessions.length));
+    expect(attach).toHaveBeenCalledTimes(sessions.length);
+    attach.mockClear();
+    snapshotCharacters = 0;
+
+    fireEvent.keyDown(window, { metaKey: true, shiftKey: true, code: "KeyF", key: "F" });
+    await main.findByRole("heading", { level: 2, name: "Search" });
+    expect(main.queryByRole("heading", { level: 2, name: "Terminal thread" })).toBeNull();
+    await clickButton("Back", () => main.getByRole("group", { name: "History navigation" }));
+    await main.findByRole("heading", { level: 2, name: "Terminal thread" });
+    await waitFor(() => expect(main.getAllByText("/repo/history", { selector: "[role=status]" })).toHaveLength(sessions.length));
+
+    // Window navigation must reuse every unchanged shell's attachment and history.
+    expect({ attaches: attach.mock.calls.length, snapshotCharacters }).toEqual({ attaches: 0, snapshotCharacters: 0 });
+  });
+
   it("puts the caret in the new-thread composer after jumping to a project", async () => {
     const project = (label: string) => ({
       key: `directory:/Users/me/repos/${label}`,
@@ -3154,6 +3222,9 @@ describe("App", () => {
     const writeSettingsConfig = vi.fn(
       async () => await new Promise<never>(() => {}),
     );
+    const listBackends = vi.fn<NonNullable<DesktopApi["listBackends"]>>(
+      async () => ({ fetchedAt: Date.now(), backends: [] }),
+    );
 
     Object.defineProperty(window, "pwragent", {
       configurable: true,
@@ -3179,7 +3250,7 @@ describe("App", () => {
         })),
         readSettings: () => settings.promise,
         writeSettingsConfig,
-        listBackends: async () => ({ fetchedAt: Date.now(), backends: [] }),
+        listBackends,
         getNavigationSnapshot: async (): Promise<NavigationSnapshot> => ({
           backend: "all",
           fetchedAt: Date.now(),
@@ -3268,6 +3339,30 @@ describe("App", () => {
       within(context).getByRole("tab", { name: "Changes" }),
     ).toHaveAttribute("aria-selected", "true");
     expect(within(context).getByRole("tab", { name: "Details" })).toHaveAttribute("aria-selected", "true");
+
+    const focus = vi.spyOn(document, "hasFocus").mockReturnValue(true);
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+    try {
+      const quotaRequests = () => listBackends.mock.calls.filter(([request]) => request?.refreshAntigravityQuota);
+      expect(quotaRequests()).toHaveLength(0);
+      await act(async () => { fireEvent.click(within(context).getByRole("tab", { name: "AI provider info" })); });
+      expect(quotaRequests()).toHaveLength(1);
+      await clickButton("Hide context rail");
+      expect(quotaRequests()).toHaveLength(1);
+      await clickButton("Show context rail");
+      expect(quotaRequests()).toHaveLength(2);
+      await act(async () => {
+        fireEvent.keyDown(window, { metaKey: true, altKey: true, code: "KeyB", key: "b" });
+      });
+      expect(quotaRequests()).toHaveLength(2);
+      await act(async () => {
+        fireEvent.keyDown(window, { metaKey: true, altKey: true, code: "KeyB", key: "b" });
+      });
+      expect(quotaRequests()).toHaveLength(3);
+    } finally {
+      focus.mockRestore();
+      visibility.mockRestore();
+    }
   });
 
   it("renders the live thread shell with transcript history", async () => {
@@ -4920,7 +5015,8 @@ describe("App", () => {
 
     // `[onboarding] completed = true` says this operator already answered every
     // question the wizard asks. A missing provider is a health problem to point
-    // at, not setup to redo, so the wizard must stay closed.
+    // at, not setup to redo, so the wizard must stay closed. The restored
+    // thread covers the main pane's agent setup, so the notice points at it.
     expect(
       await screen.findByText("No agent backend is available"),
     ).toBeInTheDocument();
@@ -4930,6 +5026,104 @@ describe("App", () => {
     expect(
       screen.queryByRole("heading", { name: /A few short choices/i }),
     ).not.toBeInTheDocument();
+    expect(ensureDirectoryLaunchpad).not.toHaveBeenCalled();
+  });
+
+  it("turns an empty completed profile's main pane into agent setup when no backend is usable", async () => {
+    const ensureDirectoryLaunchpad = vi.fn();
+
+    Object.defineProperty(window, "pwragent", {
+      configurable: true,
+      value: ownerApi({
+        readSettings: async () => ({
+          snapshot: {
+            general: {
+              appearance: {
+                theme: { value: "system", source: "default" },
+                darkTheme: { value: "tangerine-dark", source: "default" },
+                lightTheme: { value: "tangerine-light", source: "default" },
+                themedDockIcon: { value: true, source: "default" },
+                terminalMinimumContrast: { value: false, source: "default" },
+                calmMotion: { value: false, source: "default" },
+                density: { value: "mission-control", source: "default" },
+                sidebarTextSize: { value: "md", source: "default" },
+                transcriptTextSize: { value: "md", source: "default" },
+              },
+              codexProfileModel: { value: "shared", source: "default" },
+            },
+            onboarding: {
+              completed: { value: true, source: "config" },
+              completedSource: { value: "migrated", source: "default" },
+            },
+            imageUploads: {
+              pastedImageMaxPatches: { value: 1536, source: "default" },
+            },
+            models: {
+              codex: {
+                path: { value: "", source: "default" },
+                profile: { value: "", source: "default" },
+                discovery: {
+                  selectedCommand: undefined,
+                  candidates: [],
+                },
+                profiles: {
+                  profileRoot: "/home/example/.codex/profiles",
+                  effectiveCodexHome: "/home/example/.codex",
+                  profiles: [],
+                },
+              },
+            },
+            experimental: {
+              fullAccessRiskWarningDismissed: {
+                value: false,
+                source: "default",
+              },
+            },
+          } as unknown as DesktopSettingsSnapshot,
+        }),
+        listBackends: async () => ({
+          fetchedAt: Date.now(),
+          backends: [],
+        }),
+        getNavigationSnapshot: async () => ({
+          backend: "all" as const,
+          fetchedAt: Date.now(),
+          unchanged: false,
+          inboxThreadKeys: [],
+          threads: [],
+          directories: [],
+          launchpadDefaults: {
+            backend: "codex" as const,
+            executionMode: "default" as const,
+          },
+        }),
+        ensureDirectoryLaunchpad,
+        onAgentEvent: () => () => undefined,
+      }),
+    });
+
+    // The pane is lazy, and its first import compiles Get started's module.
+    // Load it before rendering so the wait below doesn't race that compile on
+    // a slow lane.
+    await import("../features/onboarding/AgentSetupPane");
+    await renderApp();
+
+    // A fresh install that skipped Get started without an agent. The wizard
+    // stays closed (first run is done), but the window must still carry the
+    // next step: with no thread to show, the main pane is the agent setup,
+    // offering Codex's one-click install, and no warning toast repeats it.
+    const pane = await screen.findByTestId("agent-setup-pane", {}, { timeout: 3_000 });
+    expect(
+      within(pane).getByRole("heading", { name: "Set up an agent to start." }),
+    ).toBeInTheDocument();
+    expect(
+      await within(pane).findByRole("button", { name: "Install Codex" }),
+    ).toBeInTheDocument();
+    expect({
+      selectAThread: Boolean(screen.queryByText("Select a thread")),
+      notice: Boolean(screen.queryByText("No agent backend is available")),
+      wizard: Boolean(screen.queryByRole("dialog", { name: "Get started" })),
+    }).toEqual({ selectAThread: false, notice: false, wizard: false });
     expect(ensureDirectoryLaunchpad).not.toHaveBeenCalled();
   });
 

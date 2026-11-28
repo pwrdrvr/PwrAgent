@@ -10,6 +10,7 @@ import type { AddressInfo, Socket } from "node:net";
 import type { RequestHandlerExtra } from "@modelcontextprotocol/sdk/shared/protocol.js";
 import type {
   CallToolRequest,
+  Progress,
   ServerNotification,
   ServerRequest,
 } from "@modelcontextprotocol/sdk/types.js";
@@ -23,8 +24,8 @@ import { agentToolFailure } from "./agent-tool-definition.js";
 import {
   ANTIGRAVITY_DIRECT_MCP_TOOLS,
   ANTIGRAVITY_MCP_CONNECTION_INSTRUCTIONS,
-  ANTIGRAVITY_TOOL_DISCOVERY,
-  ANTIGRAVITY_TOOL_DISCOVERY_INSTRUCTIONS,
+  ACP_MCP_TOOL_DISCOVERY,
+  ACP_MCP_TOOL_DISCOVERY_INSTRUCTIONS,
   CALL_PWRAGENT_TOOL,
   readPwrAgentCallTarget,
 } from "./antigravity-mcp-catalog.js";
@@ -39,6 +40,12 @@ import {
   PWRAGENT_SKILLS_EXTENSION,
   PWRAGENT_WORKFLOW_SKILLS,
 } from "./pwragent-workflow-skills.js";
+import {
+  buildPwrAgentCapabilityOrientation,
+  CREATE_JOB_MONITOR,
+  HANDOFF_TASK,
+  ORIENTED_PWRAGENT_TOOLS,
+} from "./pwragent-capability-orientation.js";
 import { PWRAGENT_TOOL_SEARCH, searchPwrAgentMcpTools } from "./pwragent-tool-search.js";
 
 // The SDK's built-in request union does not yet include the skills extension.
@@ -55,7 +62,7 @@ const skillRequestSchemas = lazyModule(async () => {
   };
 });
 
-export function buildPwrAgentMcpInstructions(toolNames: readonly string[]): string {
+export function buildPwrAgentMcpInstructions(toolNames: readonly string[], oriented = false): string {
   const has = (name: string) => toolNames.includes(name);
   return PWRAGENT_AGENT_TOOL_NAMESPACE_DESCRIPTION
     + (has("watch_thread_pull_request")
@@ -69,14 +76,16 @@ export function buildPwrAgentMcpInstructions(toolNames: readonly string[]): stri
     + (has("schedule_follow_up")
       ? " Timed waits: schedule_follow_up."
       : "")
-    + (has("create_monitor_delegation")
+    + (!oriented && has(CREATE_JOB_MONITOR)
       ? " Explicit Job Monitor or no built-in wait: create_monitor_delegation."
       : "")
     + (has("watch_thread_pull_request") || has("manage_thread_dependencies") || has("create_monitor_delegation")
       ? " Register the wait and end the turn."
       : "")
     + (has("read_tool_guide")
-      ? " Read read_tool_guide or use resources/read for skill://waiting-on-work/SKILL.md and skill://tool-guide/SKILL.md."
+      ? (oriented
+        ? " For durable wait guidance, use resources/read for skill://waiting-on-work/SKILL.md."
+        : " Read read_tool_guide or use resources/read for skill://waiting-on-work/SKILL.md and skill://tool-guide/SKILL.md.")
       : "");
 }
 
@@ -117,8 +126,11 @@ const agentToolMcpLog = getMainLogger("pwragent:agent-tool-mcp");
 export type AgentToolMcpClientContext = {
   backend: AppServerBackendKind;
   threadId?: string;
-  stdioFallback?: boolean;
+  /** Stdio has a restricted catalog. Only the Antigravity gateway adds selected connections. */
+  stdioFallback?: boolean | "managed-connections";
   managedReview?: boolean;
+  /** The monitor gets lifecycle calls even when it starts over restricted stdio. */
+  taskMonitor?: true;
   observeJobMonitorCatalog?: boolean;
   tokenMiserEnabled?: boolean;
 };
@@ -146,6 +158,7 @@ export type AgentToolMcpRegistration = {
   readListedJobMonitorCreation?: () => boolean | undefined;
   /** The live tool description. Use catalog scope for a deferred invocation's target. */
   readTool?: (name: string, scope?: "listed" | "catalog") => Promise<AgentMcpTool | undefined>;
+  readCapabilityOrientation?: () => Promise<string | undefined>;
 };
 
 type JobMonitorCatalogListing = { scope: string; enabled?: boolean };
@@ -264,13 +277,20 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       ...(listing ? {
         readListedJobMonitorCreation: () => this.jobMonitorListings.get(token) === listing ? listing.enabled : undefined,
       } : {}),
+      readCapabilityOrientation: async () => {
+        const current = this.contextsByToken.get(token);
+        if (!current || current.managedReview) return undefined;
+        const catalog = await this.resolveMcpTools(current, ORIENTED_PWRAGENT_TOOLS);
+        return this.capabilityOrientation(current, catalog, await this.resolveAcpDiscoveryTools(current, catalog));
+      },
       readTool: async (name, scope = "listed") => {
         const current = this.contextsByToken.get(token);
         if (!current) return undefined;
-        if (scope === "listed" && usesAntigravityCatalog(current) && !ANTIGRAVITY_DIRECT_MCP_TOOLS.has(name)) {
-          const wrapper = ANTIGRAVITY_TOOL_DISCOVERY.find((tool) => tool.name === name);
-          if (wrapper) return await this.isToolAdvertised(name, current) ? wrapper : undefined;
-          if (canDeferAntigravityTools(await this.resolveAntigravityDiscoveryTools(current))) return undefined;
+        if (scope === "listed" && usesAcpCatalogDiscovery(current)) {
+          const wrapper = ACP_MCP_TOOL_DISCOVERY.find((tool) => tool.name === name);
+          if (wrapper) return (await this.resolveAcpDiscoveryTools(current)).find((tool) => tool.name === name);
+          if (current.stdioFallback && ORIENTED_PWRAGENT_TOOLS.has(name)) return undefined;
+          if (!directAcpTool(current, name) && canDeferAcpTools(await this.resolveAcpDiscoveryTools(current))) return undefined;
         }
         return await this.resolveMcpTool(current, name);
       },
@@ -337,8 +357,9 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     const normalizedThreadId = context.threadId?.trim();
     const normalizedContext = {
       backend: context.backend,
-      ...(context.stdioFallback ? { stdioFallback: true } : {}),
+      ...(context.stdioFallback ? { stdioFallback: context.stdioFallback } : {}),
       ...(context.managedReview ? { managedReview: true } : {}),
+      ...(context.taskMonitor ? { taskMonitor: true as const } : {}),
       ...(context.tokenMiserEnabled ? { tokenMiserEnabled: true } : {}),
       ...(normalizedThreadId ? { threadId: normalizedThreadId } : {}),
     };
@@ -470,7 +491,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     ] = await Promise.all([mcpServerSdk.load(), mcpServerStreamableHttp.load(), mcpTypes.load(), skillRequestSchemas.load()]);
     const body = await readMcpRequestBody(params.request);
     const messages = Array.isArray(body) ? body : [body];
-    const streamed = !params.clientContext.stdioFallback && messages.some((message) =>
+    const streamed = params.clientContext.stdioFallback !== true && messages.some((message) =>
       !!message && typeof message === "object" && (message as { method?: unknown }).method === "tools/call");
     const initializing = messages.some(isInitializeRequest);
     if (initializing && sessionNonce) {
@@ -485,10 +506,11 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     const toolCalls: Promise<unknown>[] = [];
     const clientGone = new AbortController();
     const disconnectSignal = AbortSignal.any([clientGone.signal, params.request.signal]);
-    const toolNames = (await this.resolveMcpTools(params.clientContext)).map((tool) => tool.name);
-    const isAntigravity = usesAntigravityCatalog(params.clientContext);
-    const discoveryTools = isAntigravity ? await this.resolveAntigravityDiscoveryTools(params.clientContext) : [];
-    const deferTools = canDeferAntigravityTools(discoveryTools);
+    const catalog = await this.resolveMcpTools(params.clientContext);
+    const toolNames = catalog.map((tool) => tool.name);
+    const discoveryTools = await this.resolveAcpDiscoveryTools(params.clientContext, catalog);
+    const deferTools = canDeferAcpTools(discoveryTools);
+    const oriented = Boolean(this.capabilityOrientation(params.clientContext, catalog, discoveryTools));
     const hasToolGuide = toolNames.includes("read_tool_guide");
     // The PDF-only MCP surface shares this server but has no workflow tools.
     const skills = hasToolGuide ? PWRAGENT_WORKFLOW_SKILLS : [];
@@ -505,10 +527,10 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         },
         instructions: params.clientContext.managedReview
           ? "PwrAgent in-memory review candidate ledger for this review turn."
-          : buildPwrAgentMcpInstructions(toolNames)
-            + (deferTools
-              ? ` ${ANTIGRAVITY_TOOL_DISCOVERY_INSTRUCTIONS}` : "")
-            + (isAntigravity && toolNames.includes("search_mcp_tools") && toolNames.includes("call_mcp_tool")
+          : buildPwrAgentMcpInstructions(toolNames, oriented)
+            + (deferTools && !oriented
+              ? ` ${ACP_MCP_TOOL_DISCOVERY_INSTRUCTIONS}` : "")
+            + (params.clientContext.backend === "acp:antigravity" && toolNames.includes("search_mcp_tools") && toolNames.includes("call_mcp_tool")
               ? ` ${ANTIGRAVITY_MCP_CONNECTION_INSTRUCTIONS}` : ""),
       },
     );
@@ -548,12 +570,17 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     });
     mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
       const catalog = await this.resolveMcpTools(params.clientContext);
+      const discoveryTools = await this.resolveAcpDiscoveryTools(params.clientContext, catalog);
+      const deferTools = canDeferAcpTools(discoveryTools);
       // Only defer tools if the agent may invoke them through the dispatcher.
-      const tools = deferTools
-        ? [...catalog.filter(({ name }) => ANTIGRAVITY_DIRECT_MCP_TOOLS.has(name)), ...discoveryTools]
-        : [...catalog, ...discoveryTools];
+      const tools = [
+        ...catalog.filter(({ name }) => deferTools
+          ? directAcpTool(params.clientContext, name)
+          : !params.clientContext.stdioFallback || !ORIENTED_PWRAGENT_TOOLS.has(name)),
+        ...discoveryTools,
+      ];
       if (observedListing && sessionNonce) {
-        observedListing.enabled = tools.some(({ name }) => name === "create_monitor_delegation");
+        observedListing.enabled = (deferTools ? catalog : tools).some(({ name }) => name === CREATE_JOB_MONITOR);
       }
       return { tools };
     });
@@ -576,7 +603,16 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
             params: { progressToken: progressToken!, progress, message },
           }).catch(() => undefined);
         };
-        const heartbeat = progressToken === undefined
+        // The native bridge relays upstream units and totals unchanged. A
+        // synthetic heartbeat would share that token and corrupt its counter.
+        const relayUpstream = params.clientContext.stdioFallback === "managed-connections"
+          && request.params.name === "call_mcp_tool";
+        const reportMcpProgress = !relayUpstream || progressToken === undefined ? undefined : (update: Progress) => {
+          if (!settled) void extra.sendNotification({
+            method: "notifications/progress", params: { ...update, progressToken },
+          }).catch(() => undefined);
+        };
+        const heartbeat = progressToken === undefined || relayUpstream
           ? undefined
           : setInterval(sendProgress, this.options.progressIntervalMs ?? AGENT_TOOL_MCP_PROGRESS_INTERVAL_MS);
         heartbeat?.unref?.();
@@ -586,13 +622,13 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
           clearInterval(heartbeat);
         };
         clientGone.signal.addEventListener("abort", stopHeartbeat, { once: true });
-        const reportProgress = progressToken === undefined
+        const reportProgress = progressToken === undefined || relayUpstream
           ? undefined
           : (line: string) => {
               message = line;
               if (Date.now() - lastSentAt >= AGENT_TOOL_MCP_REPORTED_PROGRESS_MIN_GAP_MS) sendProgress();
             };
-        const call = this.callTool(request, extra, disconnectSignal, sessionNonce, params.responseFlushed, reportProgress);
+        const call = this.callTool(request, extra, disconnectSignal, sessionNonce, params.responseFlushed, reportProgress, reportMcpProgress);
         toolCalls.push(call.catch(() => undefined));
         try {
           return await call;
@@ -640,6 +676,7 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     sessionNonce: string | undefined,
     responseFlushed?: Promise<void>,
     reportProgress?: (message: string) => void,
+    reportMcpProgress?: (update: Progress) => void,
   ): Promise<AgentMcpToolCallResponse> {
     const token = extra.authInfo?.token;
     const clientContext = token
@@ -671,13 +708,13 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       );
     }
     if (!allowsStdioFallbackTool(clientContext, request.params.name)) {
-      return forbiddenMcpResponse("This ACP stdio client may call agent_memory and list_reviews only.");
+      return forbiddenMcpResponse("This tool is unavailable to this ACP stdio client.");
     }
     let { name, arguments: args } = request.params;
-    if (usesAntigravityCatalog(clientContext) && (name === PWRAGENT_TOOL_SEARCH || name === CALL_PWRAGENT_TOOL)) {
+    if (usesAcpCatalogDiscovery(clientContext) && (name === PWRAGENT_TOOL_SEARCH || name === CALL_PWRAGENT_TOOL)) {
       const denial = await this.toolPermissionDenial(callContext, name, args);
       if (denial) return denial;
-      if (!await this.isToolAdvertised(name, clientContext)) {
+      if (!(await this.resolveAcpDiscoveryTools(clientContext)).some((tool) => tool.name === name)) {
         return forbiddenMcpResponse("This client may not call the requested PwrAgent discovery tool.");
       }
       if (name === PWRAGENT_TOOL_SEARCH) {
@@ -689,9 +726,15 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         if (!target) {
           return invalidMcpArguments("Provide a toolName and an arguments object.");
         }
-        if (!await this.resolveMcpTool(clientContext, target.name)) return unsupportedMcpTool();
+        if (!await this.resolveMcpTool(clientContext, target.name)) {
+          return target.name === CREATE_JOB_MONITOR && allowsStdioFallbackTool(clientContext, target.name)
+            ? forbiddenMcpResponse("Job Monitor creation is unavailable for this thread.")
+            : unsupportedMcpTool();
+        }
         ({ name, args } = target);
       }
+    } else if (clientContext.stdioFallback && ORIENTED_PWRAGENT_TOOLS.has(name)) {
+      return unsupportedMcpTool();
     }
     const catalogs = await this.options.resolveCatalogs(clientContext);
     const catalog = catalogs.find((candidate) =>
@@ -720,10 +763,12 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
         : randomUUID(),
       tool: name,
       args,
-      signal: name === "resource_checkout_acquire"
+      signal: name === "resource_checkout_acquire" || isManagedStdioGatewayTool(clientContext, name)
+        || (clientContext.stdioFallback && name === HANDOFF_TASK)
         ? AbortSignal.any([extra.signal, disconnectSignal])
         : extra.signal,
       responseFlushed,
+      ...(reportMcpProgress ? { reportMcpProgress } : {}),
       ...(reportProgress ? { reportProgress } : {}),
     });
     if (callContext.backend === "codex") {
@@ -776,12 +821,35 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     return (await this.options.isToolAdvertised?.(name, context)) ?? true;
   }
 
-  private async resolveAntigravityDiscoveryTools(context: AgentToolMcpClientContext): Promise<AgentMcpTool[]> {
+  private async resolveAcpDiscoveryTools(
+    context: AgentToolMcpClientContext,
+    catalog?: readonly AgentMcpTool[],
+  ): Promise<AgentMcpTool[]> {
+    if (!usesAcpCatalogDiscovery(context)) return [];
+    // Antigravity's HTTP catalog already defers general PwrAgent tools.
+    const antigravityHttp = context.backend === "acp:antigravity" && !context.stdioFallback;
+    if (!antigravityHttp) {
+      const candidates = catalog ?? await this.resolveMcpTools(context, ORIENTED_PWRAGENT_TOOLS);
+      if (!candidates.some(({ name }) => name === HANDOFF_TASK || name === CREATE_JOB_MONITOR)) return [];
+    }
     const tools: AgentMcpTool[] = [];
-    for (const tool of ANTIGRAVITY_TOOL_DISCOVERY) {
+    for (const tool of ACP_MCP_TOOL_DISCOVERY) {
       if (await this.isToolAdvertised(tool.name, context)) tools.push(tool);
     }
-    return tools;
+    return antigravityHttp || canDeferAcpTools(tools) ? tools : [];
+  }
+
+  private capabilityOrientation(
+    context: AgentToolMcpClientContext,
+    catalog: readonly AgentMcpTool[],
+    discoveryTools: readonly AgentMcpTool[],
+  ): string | undefined {
+    const search = canDeferAcpTools(discoveryTools);
+    if (context.managedReview || (context.stdioFallback && !search)) return undefined;
+    return buildPwrAgentCapabilityOrientation(
+      (name) => catalog.some((tool) => tool.name === name),
+      context.backend === "claude" ? "claude" : context.backend === "codex" ? "codex" : search ? "acp" : "acpDirect",
+    );
   }
 
   /** One tool in the full allowed catalog, without checking the others. */
@@ -796,10 +864,11 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
     return matches[0];
   }
 
-  private async resolveMcpTools(context: AgentToolMcpClientContext): Promise<AgentMcpTool[]> {
+  private async resolveMcpTools(context: AgentToolMcpClientContext, only?: ReadonlySet<string>): Promise<AgentMcpTool[]> {
     const toolsByName = new Map<string, AgentMcpTool>();
     for (const catalog of await this.options.resolveCatalogs(context)) {
       for (const tool of catalog.router.buildMcpTools()) {
+        if (only && !only.has(tool.name)) continue;
         if (!allowsStdioFallbackTool(context, tool.name)) continue;
         if (!await this.isToolAdvertised(tool.name, context)) continue;
         if (toolsByName.has(tool.name)) {
@@ -852,10 +921,17 @@ export class AgentToolMcpServer implements AgentToolMcpServerLike {
       return;
     }
     const flush = createResponseFlush();
+    // Capture stdio cancellation even during catalog resolution, before the
+    // response stream exists and its reader can observe the disconnect.
+    const stdioDisconnect = clientContext.stdioFallback ? new AbortController() : undefined;
     response.once("finish", () => flush.finish());
-    response.once("close", () => { if (!response.writableFinished) flush.finish(new Error("MCP client disconnected before acknowledgement.")); });
+    response.once("close", () => {
+      if (response.writableFinished) return;
+      stdioDisconnect?.abort();
+      flush.finish(new Error("MCP client disconnected before acknowledgement."));
+    });
     const webResponse = await this.handleMcpProtocolRequest({
-      request: await toWebRequest(request, requestUrl),
+      request: await toWebRequest(request, requestUrl, stdioDisconnect?.signal),
       token,
       clientContext,
       responseFlushed: flush.promise,
@@ -980,16 +1056,30 @@ function unsupportedMcpTool(): AgentMcpToolCallResponse {
 }
 
 function allowsStdioFallbackTool(context: AgentToolMcpClientContext, name: string): boolean {
-  return !context.stdioFallback || name === "agent_memory" || name === "list_reviews";
+  return !context.stdioFallback || name === "agent_memory" || name === "list_reviews"
+    || (context.taskMonitor && (name === "inject_progress" || name === "complete_monitoring"))
+    || (usesAcpCatalogDiscovery(context) && (
+      ORIENTED_PWRAGENT_TOOLS.has(name) || name === PWRAGENT_TOOL_SEARCH || name === CALL_PWRAGENT_TOOL
+    ))
+    || isManagedStdioGatewayTool(context, name);
 }
 
-function usesAntigravityCatalog(context: AgentToolMcpClientContext): boolean {
-  return context.backend === "acp:antigravity"
-    && !context.stdioFallback
-    && !context.managedReview;
+function isManagedStdioGatewayTool(context: AgentToolMcpClientContext, name: string): boolean {
+  return context.backend === "acp:antigravity" && context.stdioFallback === "managed-connections"
+    && (name === "search_mcp_tools" || name === "call_mcp_tool" || name === "read_mcp_context");
 }
 
-function canDeferAntigravityTools(discoveryTools: readonly AgentMcpTool[]): boolean {
+function usesAcpCatalogDiscovery(context: AgentToolMcpClientContext): boolean {
+  return context.backend.startsWith("acp:") && !context.managedReview && !context.taskMonitor;
+}
+
+function directAcpTool(context: AgentToolMcpClientContext, name: string): boolean {
+  return !ORIENTED_PWRAGENT_TOOLS.has(name)
+    && (context.backend !== "acp:antigravity" || context.stdioFallback !== undefined
+      || ANTIGRAVITY_DIRECT_MCP_TOOLS.has(name));
+}
+
+function canDeferAcpTools(discoveryTools: readonly AgentMcpTool[]): boolean {
   return discoveryTools.some(({ name }) => name === PWRAGENT_TOOL_SEARCH)
     && discoveryTools.some(({ name }) => name === CALL_PWRAGENT_TOOL);
 }
@@ -1001,8 +1091,9 @@ function boundThreadKey(
   return JSON.stringify([
     context.backend,
     threadId,
-    context.stdioFallback === true,
+    context.stdioFallback ?? false,
     context.managedReview === true,
+    context.taskMonitor === true,
   ]);
 }
 
@@ -1041,6 +1132,7 @@ function writeJsonResponse(
 async function toWebRequest(
   request: IncomingMessage,
   url: URL,
+  signal?: AbortSignal,
 ): Promise<Request> {
   const headers = new Headers();
   for (const [name, value] of Object.entries(request.headers)) {
@@ -1061,6 +1153,7 @@ async function toWebRequest(
     method,
     headers,
     body: body?.toString("utf8"),
+    signal,
   });
 }
 

@@ -607,13 +607,14 @@ describe("native research run lifecycle model", () => {
                 if (resumed) {
                   const item = service.readItem(runId, cutOff.id, OP).item;
                   if (["open", "assigned", "claimed", "in_progress", "blocked"].includes(item.work.state)) {
+                    const resumeEntry = `q-${queueSeq}`;
                     const cancelledBefore = cancelledQueues.length;
                     const stoppedBefore = stoppedTurns.length;
                     await service.work(runId, `cancel-qres-${cmdSeq}`, { action: "work", itemId: cutOff.id, expectedVersion: item.version, state: "cancelled", reason: "Cancel queued resume" }, OP);
-                    // Cancelling an approach whose resume is queued MUST withdraw the queued resume,
-                    // NOT try to stop the dead pre-restart turn!
-                    expect(cancelledQueues.length).toBe(cancelledBefore + 1);
-                    expect(stoppedTurns.length).toBe(stoppedBefore);
+                    // Cancellation must withdraw the exact resume and leave the cut-off turn alone.
+                    // It may also cancel a separate revision for the same worker.
+                    expect(cancelledQueues.slice(cancelledBefore).filter((id) => id === resumeEntry)).toEqual([resumeEntry]);
+                    expect(stoppedTurns.slice(stoppedBefore)).not.toContainEqual({ threadId: cutOff.worker!.threadId, turnId: cutOff.worker!.turnId });
                   }
                 }
               }
@@ -751,12 +752,12 @@ describe("native research run lifecycle model", () => {
     second.close();
   });
 
-  // Shrunk counterexample from 1,000-run model (seed 2110435440):
-  // work(state: "cancelled") on an approach whose resume is queued called ports.stop
-  // on the dead pre-restart turn instead of withdrawing the queued resume message.
-  it("withdraws a queued resume instead of stopping the pre-restart turn when work cancels an approach", async () => {
+  type ResumeObservation = "blocked" | "old_turn_completed" | "old_turn_failed" | "unrelated_entry" | "wrong_thread";
+
+  async function checkQueuedResumeCancellation(withRevision: boolean, observations: ResumeObservation[] = [], oldEndBeforeReceipt = false) {
     const storage = new MemoryResearchStorage();
     let liveOwner = "owner-1";
+    let beforeResumeReceipt: (() => void) | undefined;
     const stopped: Array<{ threadId: string; turnId?: string }> = [];
     const cancelledQueues: string[] = [];
     const makePorts = (ownerId: string): ResearchPorts => ({
@@ -772,24 +773,251 @@ describe("native research run lifecycle model", () => {
         return w;
       },
       stop: async (w) => { stopped.push({ threadId: w.threadId, turnId: w.turnId }); },
-      notify: async () => ({ queueEntryId: "q-resume-1" }),
+      notify: async (_actor, _target, prompt) => {
+        if (prompt.includes("Revision requested")) return { turnId: "t-revision" };
+        beforeResumeReceipt?.();
+        return { queueEntryId: "q-resume-1" };
+      },
       cancelQueued: async (entry) => { cancelledQueues.push(entry); return {}; },
       changed: () => {},
       onError: () => {},
     });
     const first = new ResearchService(storage, makePorts("owner-1"));
     const started = await first.start({ objective: "Obj", workspaceMode: "none", approaches: [{ title: "A1", task: "T1" }] }, COORD_AGENT);
+    await first.update(started.id, "submit", { action: "submit", approachId: "a1", text: "Candidate", paths: [] }, COORD_AGENT);
+    const { id: submissionId } = first.read(started.id, OP).submissions[0]!;
     first.close();
     liveOwner = "owner-2";
     const second = new ResearchService(storage, makePorts("owner-2"));
     second.initialize();
+    if (withRevision) {
+      await second.update(started.id, "review", { action: "review", submissionId, decision: "revision_requested", reason: "Revise" }, OP);
+      expect(second.read(started.id, OP).deliveries[0]).toMatchObject({ state: "started", turnId: "t-revision" });
+    }
+    if (oldEndBeforeReceipt) {
+      const cutOff = second.read(started.id, OP).approaches[0]!.worker!;
+      beforeResumeReceipt = () => second.observeEnd(cutOff, "t-old");
+    }
     await second.update(started.id, "resume-1", { action: "resume", approachIds: ["a1"] }, OP);
+    const resumed = second.read(started.id, OP);
+    const worker = resumed.approaches[0]!.worker!;
+    expect(resumed.approaches[0]!.state).toBe("starting");
+    expect(resumed.activeWorkers).toBe(1);
+    // A blocked entry stays in the FIFO. An unrelated receipt or the old turn's end
+    // also leaves the queued resume as the owner of this slot.
+    for (const observation of observations) {
+      if (observation === "old_turn_completed" || observation === "old_turn_failed") {
+        second.observeEnd(worker, "t-old", { failed: observation === "old_turn_failed" });
+      } else {
+        await second.observeQueue(
+          observation === "wrong_thread" ? COORD : worker,
+          observation === "unrelated_entry" ? "q-other" : "q-resume-1",
+          observation === "blocked" ? "blocked" : "cancelled",
+        );
+      }
+      expect(second.read(started.id, OP).revision, observation).toBe(resumed.revision);
+    }
     const item = second.readItem(started.id, "a1", OP).item;
     const cancelled = await second.work(started.id, "cancel-1", { action: "work", itemId: "a1", expectedVersion: item.version, state: "cancelled", reason: "Cancel" }, OP);
     expect(cancelled.work.state).toBe("cancelled");
     expect(cancelledQueues).toEqual(["q-resume-1"]);
-    expect(stopped).toEqual([]);
+    expect(stopped).toEqual(withRevision ? [{ threadId: "w-1", turnId: "t-revision" }] : []);
+    expect(second.read(started.id, OP).activeWorkers).toBe(0);
     second.close();
+  }
+
+  it("withdraws a queued resume when work cancels the approach", () => checkQueuedResumeCancellation(false));
+
+  it("withdraws a queued resume and stops only the admitted revision when work cancels the approach", () =>
+    checkQueuedResumeCancellation(true));
+
+  it("keeps a blocked resume reserved and withdraws it when work is cancelled", () =>
+    checkQueuedResumeCancellation(false, ["blocked"]));
+
+  it("ignores the cut-off turn's late end while a resume is queued", () =>
+    checkQueuedResumeCancellation(false, ["old_turn_completed"]));
+
+  it("ignores the cut-off turn's late end before the resume receipt arrives", () =>
+    checkQueuedResumeCancellation(false, [], true));
+
+  it("ignores queue cancellation for the resume entry from the wrong thread", () =>
+    checkQueuedResumeCancellation(false, ["wrong_thread"]));
+
+  it("keeps a queued resume reserved across blocked and unrelated lifecycle observations", async () => {
+    const observation = fc.constantFrom<ResumeObservation>("blocked", "old_turn_completed", "old_turn_failed", "unrelated_entry", "wrong_thread");
+    await fc.assert(fc.asyncProperty(fc.boolean(), fc.array(observation, { minLength: 1, maxLength: 6 }), fc.boolean(), checkQueuedResumeCancellation), { numRuns: 8 });
+  });
+
+  type WithdrawalEvidence = "late_cancel" | "early_cancel" | "admitted_reply" | "admitted_retry" | "queue_start_then_end" | "queue_end" | "queue_failed" | "terminal_during_stop";
+
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason: Error) => void;
+    const promise = new Promise<T>((accept, refuse) => { resolve = accept; reject = refuse; });
+    return { promise, resolve, reject };
+  }
+
+  async function replayResumeWithdrawal(evidence: WithdrawalEvidence, overlapRunStop: boolean, staleObservations: boolean, stopFailures = 1) {
+    const storage = new MemoryResearchStorage();
+    const worker: ResearchThread = { backend: "codex", threadId: "w-1" };
+    const entryId = "q-resume-1";
+    const cutOffTurn = "t-old";
+    const admittedTurn = "t-admitted";
+    let liveOwner = "owner-1";
+    const enteredCancellation = deferred<void>();
+    const cancelReply = deferred<{ turnId?: string }>();
+    const enteredStop = deferred<void>();
+    const stopReply = deferred<void>();
+    const withdrawn: string[] = [];
+    const stopped: Array<typeof worker & { turnId?: string }> = [];
+    const makePorts = (ownerId: string): ResearchPorts => ({
+      ownerId,
+      ownerPid: 1,
+      ownerStartedAt: START_TIME,
+      isOwnerAlive: (owner) => owner.ownerId === liveOwner,
+      now: () => START_TIME,
+      schedule: () => () => {},
+      spawn: async (_context, _task, _title, _mode, created) => { created(worker); return { ...worker, turnId: cutOffTurn }; },
+      notify: async () => ({ queueEntryId: entryId }),
+      cancelQueued: (id) => {
+        withdrawn.push(id);
+        enteredCancellation.resolve();
+        return cancelReply.promise;
+      },
+      stop: async ({ backend, threadId, turnId }) => {
+        stopped.push({ backend, threadId, turnId });
+        if (evidence === "queue_start_then_end") throw new Error("Lost stop response");
+        if (evidence === "admitted_retry" && stopped.length <= stopFailures) throw new Error("Transient stop failure");
+        if (evidence === "terminal_during_stop") {
+          enteredStop.resolve();
+          await stopReply.promise;
+        }
+      },
+      changed: () => {},
+      onError: (error) => { throw error; },
+    });
+    const first = new ResearchService(storage, makePorts(liveOwner));
+    const { id } = await first.start({ objective: "Obj", workspaceMode: "none", approaches: [{ title: "A1", task: "T1" }] }, COORD_AGENT);
+    first.close();
+    liveOwner = "owner-2";
+    const second = new ResearchService(storage, makePorts(liveOwner));
+    const read = () => second.read(id, OP);
+    const workState = () => second.readItem(id, "a1", OP).item.work.state;
+    const observeStale = async () => {
+      const { revision } = read();
+      second.observeEnd(worker, cutOffTurn);
+      await second.observeStart(worker, "t-unrelated");
+      second.observeEnd(worker, "t-unrelated");
+      await second.observeQueue(worker, "q-other", "cancelled");
+      await second.observeQueue(COORD, entryId, "cancelled");
+      await second.observeQueue(worker, entryId, "blocked");
+      await second.observeQueue(worker, entryId, "terminal", cutOffTurn);
+      expect(read().revision).toBe(revision);
+    };
+
+    try {
+      second.initialize();
+      await second.update(id, "resume", { action: "resume" }, OP);
+      const { version } = second.readItem(id, "a1", OP).item;
+      const work = second.work(id, "cancel-work", { action: "work", itemId: "a1", expectedVersion: version, state: "cancelled", reason: "Cancel" }, OP);
+      await enteredCancellation.promise;
+      const stopping = overlapRunStop ? second.stop(id, OP, "stopped", "Stop") : undefined;
+      expect(read()).toMatchObject({ activeWorkers: 1, status: overlapRunStop ? "stopping" : "running" });
+      expect(workState()).toBe("cancel_requested");
+      if (staleObservations) await observeStale();
+
+      if (evidence === "early_cancel") {
+        await second.observeQueue(worker, entryId, "cancelled");
+        expect(read().activeWorkers).toBe(0);
+        expect(workState()).toBe("cancelled");
+      }
+      if (evidence === "terminal_during_stop") {
+        const acknowledging = second.observeQueue(worker, entryId, "started", admittedTurn);
+        expect(await Promise.race([enteredStop.promise.then(() => true), acknowledging.then(() => false)])).toBe(true);
+        expect(read()).toMatchObject({ activeWorkers: 1, approaches: [{ state: "running", worker: { turnId: admittedTurn } }] });
+        await second.observeQueue(worker, entryId, "terminal", admittedTurn);
+        expect(read().activeWorkers).toBe(0);
+        const { revision } = read();
+        stopReply.resolve();
+        await acknowledging;
+        expect(read().revision).toBe(revision);
+      }
+      if (evidence === "admitted_reply" || evidence === "admitted_retry") cancelReply.resolve({ turnId: admittedTurn });
+      else cancelReply.reject(new Error("Lost queue cancellation response"));
+      await work;
+      await stopping;
+
+      if (evidence === "admitted_retry" && (!overlapRunStop || stopFailures > 1)) {
+        expect(read()).toMatchObject({ activeWorkers: 1, approaches: [{ state: "unknown", worker: { turnId: admittedTurn } }] });
+        await second.stop(id, OP, "stopped", "Retry stop");
+      }
+
+      if (["late_cancel", "queue_start_then_end", "queue_end", "queue_failed"].includes(evidence)) {
+        // The failed response leaves the slot and cancellation pending until the exact queue supplies evidence.
+        expect(read()).toMatchObject({ activeWorkers: 1, approaches: [{ state: "unknown" }] });
+        expect(workState()).toBe("cancel_requested");
+        expect(stopped).toEqual([]);
+        if (staleObservations) await observeStale();
+      }
+      if (evidence === "late_cancel") await second.observeQueue(worker, entryId, "cancelled");
+      if (evidence === "queue_start_then_end") {
+        await second.observeQueue(worker, entryId, "started", admittedTurn);
+        expect(read()).toMatchObject({ activeWorkers: 1, approaches: [{ state: "unknown", worker: { turnId: admittedTurn } }] });
+        expect(workState()).toBe("cancel_requested");
+        await second.observeQueue(worker, entryId, "terminal", "t-other");
+        expect(read().activeWorkers).toBe(1);
+      }
+      if (evidence === "queue_start_then_end" || evidence === "queue_end") {
+        await second.observeQueue(worker, entryId, "terminal", admittedTurn);
+      }
+      if (evidence === "queue_failed") {
+        await second.observeQueue(worker, entryId, "terminal", admittedTurn, { failed: true });
+        second.observeEnd(worker, admittedTurn, { failed: true });
+        expect(read().approaches[0]).toMatchObject({ state: "failed", note: "The worker turn failed." });
+      }
+
+      expect(read().activeWorkers).toBe(0);
+      expect(workState()).toBe("cancelled");
+      if (overlapRunStop || evidence === "admitted_retry") expect(read().status).toBe("stopped");
+      if (evidence === "admitted_retry") expect(read().approaches[0]).toMatchObject({ state: "stopped", note: "The resumed worker was stopped." });
+      expect(withdrawn).toEqual([entryId]);
+      const expectedStops = evidence === "admitted_retry" ? stopFailures + 1
+        : ["admitted_reply", "queue_start_then_end", "terminal_during_stop"].includes(evidence) ? 1 : 0;
+      expect(stopped).toEqual(Array.from({ length: expectedStops }, () => ({ ...worker, turnId: admittedTurn })));
+      const { revision } = read();
+      await second.observeQueue(worker, entryId, "cancelled");
+      await second.observeQueue(worker, entryId, "terminal", admittedTurn);
+      expect(read().revision).toBe(revision);
+    } finally {
+      second.close();
+    }
+  }
+
+  it("settles an ambiguous resume withdrawal on a late exact cancellation", () =>
+    replayResumeWithdrawal("late_cancel", false, false));
+
+  it("shares an in-flight resume withdrawal between work cancellation and run stop", () =>
+    replayResumeWithdrawal("admitted_reply", true, true));
+
+  it("retries an admitted resume after the first interrupt fails during run stop", () =>
+    replayResumeWithdrawal("admitted_retry", true, true));
+
+  it("retries the same admitted turn on a later stop request", () =>
+    replayResumeWithdrawal("admitted_retry", true, true, 2));
+
+  it("reconciles an admitted resume whose stop response was also lost", () =>
+    replayResumeWithdrawal("queue_start_then_end", false, true));
+
+  it("settles an admitted resume when terminal evidence arrives before the stop response", () =>
+    replayResumeWithdrawal("terminal_during_stop", true, true));
+
+  it("records a provider failure when its exact queue terminal receipt arrives first", () =>
+    replayResumeWithdrawal("queue_failed", true, true));
+
+  it("agrees with the queue outcome across resume withdrawal and admission orderings", async () => {
+    const evidence = fc.constantFrom<WithdrawalEvidence>("late_cancel", "early_cancel", "admitted_reply", "admitted_retry", "queue_start_then_end", "queue_end", "queue_failed", "terminal_during_stop");
+    await fc.assert(fc.asyncProperty(evidence, fc.boolean(), fc.boolean(), (result, overlap, stale) =>
+      replayResumeWithdrawal(result, overlap, stale)), { numRuns: 8 });
   });
 
   // Cancelling an approach while resume() is awaiting ports.notify() must wait for

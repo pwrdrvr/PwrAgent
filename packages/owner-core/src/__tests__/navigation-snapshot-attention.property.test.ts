@@ -25,12 +25,16 @@ async function assertAttentionBudget(n: number, q: number) {
     });
     const store = new NavigationQueryStore();
     try {
-      for (let i = 0; i < q; i++) await store.readPage({ scopeKey: "viewer", request: { ...request,
-        query: { kind: "exact", identities: [{ backend: "codex", threadId: `thread-${i}` }] } }, loadIndex: async () => snapshot });
+      for (let i = 0; i < q; i++) {
+        const threadId = `thread-${i}`;
+        const page = await store.readPage({ scopeKey: "viewer", request: { ...request,
+          query: { kind: "exact", identities: [{ backend: "codex", threadId }] } }, loadIndex: async () => snapshot });
+        expect(page.entries.map(({ row }) => row.id)).toEqual([threadId]);
+      }
     } finally { filter.mockRestore(); }
-    // Each query still selects its ordinary rows; only the one Attention
-    // reconciliation may filter the complete inventory in addition.
-    expect(fullFilters).toBe(q + 1);
+    // Exact reads select by identity. Only Attention reconciliation filters
+    // the complete inventory, once for this observation.
+    expect(fullFilters).toBe(1);
   }
 }
 

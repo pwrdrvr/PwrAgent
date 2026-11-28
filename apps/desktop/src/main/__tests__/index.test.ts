@@ -472,6 +472,10 @@ vi.mock("../resource-checkouts/checkout-runtime", () => {
   };
 });
 
+vi.mock("../shell/ipc/agent-notifications-ipc", () => ({
+  registerAgentNotificationIpcHandlers: vi.fn(),
+}));
+
 vi.mock("../shell/ipc/scheduled-actions-ipc", () => ({
   registerScheduledActionIpcHandlers: registerScheduledActionIpcHandlersMock,
   disposeScheduledActionIpcHandlers: disposeScheduledActionIpcHandlersMock,
@@ -604,6 +608,11 @@ vi.mock("../shell/ipc/boot-info", () => ({
 vi.mock("../shell/ipc/quit-blockers", () => ({
   registerQuitBlockerIpcHandlers: registerQuitBlockerIpcHandlersMock,
   disposeQuitBlockerIpcHandlers: disposeQuitBlockerIpcHandlersMock,
+}));
+
+vi.mock("../shell/ipc/codex-user-update", () => ({
+  registerCodexUserUpdateIpc: vi.fn(),
+  disposeCodexUserUpdateIpc: vi.fn(),
 }));
 
 vi.mock("../shell/ipc/restart-gate", () => ({
@@ -3674,6 +3683,7 @@ vi.mock("../runtime-lease-manager", () => {
 vi.mock("../app-server/desktop-app-server-service", () => {
   const service = {
     archiveThread: appServerArchiveThreadMock,
+    onPrStatusTransition: vi.fn(() => () => undefined),
     setThreadPin: appServerSetThreadPinMock,
     markThreadSeen: appServerMarkThreadSeenMock,
     setThreadParent: vi.fn(),

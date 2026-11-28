@@ -719,7 +719,7 @@ export class ThreadPullRequestLookup {
       cwd: params.lookupDirectoryPaths[0] ?? params.request.directoryPaths[0],
     });
     const statusPrs = dedupePrsByStatusKey([...discoveredPrs, ...retainedPrs]);
-    const { accepted, changed } = this.ports.rememberPrStatuses(
+    const { accepted, changed, stackBaseChanged } = this.ports.rememberPrStatuses(
       statusPrs,
       fetchedAt,
       `thread-lookup:${trigger}`,
@@ -727,7 +727,7 @@ export class ThreadPullRequestLookup {
     await this.ports.writePrStatusesToCache(accepted, fetchedAt);
     await this.ports.publishPullRequestStatusUpdates({
       backend: params.backend,
-      prs: changed,
+      prs: [...changed, ...(stackBaseChanged ?? [])],
     });
     // Keep discovery membership and provenance. The registry supplies the
     // status written to the attachment row and published to its subscribers.

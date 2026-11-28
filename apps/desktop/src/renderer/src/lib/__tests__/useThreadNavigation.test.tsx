@@ -14579,7 +14579,7 @@ describe("useThreadNavigation", () => {
     });
   });
 
-  it("persists and optimistically applies the Directory threads disclosure", async () => {
+  it("persists and optimistically applies the Unpinned disclosure", async () => {
     const directory = {
       key: "directory:/Users/me/repos/PwrAgent",
       kind: "directory" as const,
@@ -14628,7 +14628,7 @@ describe("useThreadNavigation", () => {
     expect(result.current.directories[0]?.directoryThreadsCollapsed).toBe(true);
   });
 
-  it("keeps a remote viewer's Directory threads disclosure independent of the owner", async () => {
+  it("keeps a remote viewer's Unpinned disclosure independent of the owner", async () => {
     const federationTarget = {
       scope: "remote" as const,
       instanceId: "remote-instance",
@@ -14776,6 +14776,31 @@ describe("useThreadNavigation", () => {
       expect(result.current.threads[0]?.prs?.[0]?.labels).toEqual(["bug", "takeover:in-progress"]);
     });
     expect(result.current.threads[0]?.prs?.[0]?.autoFixOff).toBe(true);
+  });
+
+  it("publishes a complete empty PR list for a row whose page omitted attachments", async () => {
+    const listeners = new Set<(event: AgentEvent) => void>();
+    const api: DesktopApi = {
+      readPopulation: vi.fn(async (): Promise<NavigationSnapshot> => ({
+        backend: "all", fetchedAt: Date.now(), unchanged: false, inboxThreadKeys: [], directories: [],
+        threads: [{ id: "thread-without-preview", title: "Thread", titleSource: "explicit", source: "codex",
+          linkedDirectories: [], inbox: { inInbox: true } }],
+        launchpadDefaults: { backend: "codex", executionMode: "default" },
+      })),
+      onAgentEvent: (listener) => {
+        listeners.add(listener);
+        return () => { listeners.delete(listener); };
+      },
+    };
+    const { result } = renderHook(() => useThreadNavigation(api));
+    await waitFor(() => expect(result.current.threads).toHaveLength(1));
+    expect(result.current.threads[0]?.prs).toBeUndefined();
+    act(() => {
+      for (const listener of listeners) listener({ backend: "codex", notification: {
+        method: "thread/pullRequests/updated", params: { threadId: "thread-without-preview", prs: [] },
+      } });
+    });
+    expect(result.current.threads[0]?.prs).toEqual([]);
   });
 
   it("applies a peer's PR events to its pinned rows without touching local threads", async () => {

@@ -1,10 +1,12 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import fc from "fast-check";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import { compactStackMembership, type StackSummary } from "@pwragent/shared/stacks/stack-status";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { PrChip } from "../../pr-status/PrChip";
+import { PrRollupChip } from "../../pr-status/PrRollupChip";
+import { StackNavigationContext } from "../StackBody";
 import { resetStackDetailCacheForTests, STACK_DETAIL_FRESH_MS, STACK_DETAIL_USABLE_MS } from "../stack-detail-cache";
 import { useSelectedStackDetails } from "../useSelectedStackDetails";
 
@@ -67,6 +69,95 @@ function openStack(thread: NavigationThreadSummary, pr: PrSummary, hoverFirst: b
   const loadedRows = () => popover.querySelectorAll(".stack-display__layer:not([data-placeholder])").length;
   return { view, popover, loadedRows };
 }
+
+type MergeDelivery = "stack detail" | "navigation row";
+
+async function checkMergeDelivery(first: MergeDelivery) {
+  const { prs, stack, thread } = fixture(2);
+  const lower = stack.layers[0]!;
+  lower.health = "needs_push";
+  const merged: PrSummary = { ...prs[0]!, lifecycleState: "merged" };
+  let lowerRow = thread(1, "open");
+  let upperRow = thread(2, "open");
+  installOwner(stack);
+  const open = vi.fn();
+  const viewForRows = () => (
+    <StackNavigationContext.Provider value={{
+      findThread: (_owner, key) => key === "codex:layer-1" ? lowerRow : undefined,
+      openThread: open,
+    }}>
+      <PrChip stackThread={upperRow} pr={prs[1]!} onOpen={open} showRepoPrefix={false} showStackTag />
+    </StackNavigationContext.Provider>
+  );
+  const view = render(viewForRows());
+  async function check(step: string, isMerged: boolean) {
+    await act(async () => {});
+    const layer = screen.getByRole("dialog", { name: "Stack for #41" }).querySelector('[data-position="1"]');
+    expect({
+      step,
+      status: layer?.querySelector(".stack-display__status")?.textContent,
+      warning: layer?.querySelector(".stack-display__warning")?.textContent,
+    }).toEqual({
+      step,
+      status: isMerged ? "#40 · merged" : "#40 · needs push",
+      warning: isMerged ? undefined : "needs push",
+    });
+  }
+  try {
+    fireEvent.click(screen.getByRole("button", { name: /^Stack position/ }));
+    await check("before merge", false);
+
+    // Both snapshots belong to one owner. Either read can expose the merge
+    // while the other still shows the same PR as open.
+    const second = first === "stack detail" ? "navigation row" : "stack detail";
+    for (const delivery of [first, second]) {
+      if (delivery === "stack detail") {
+        stack.layers[0] = { ...lower, pullRequest: { number: merged.number, lifecycleState: "merged" } };
+        upperRow = thread(2, "merged");
+      } else {
+        lowerRow = { ...thread(1, "merged"), prs: [merged] };
+      }
+      view.rerender(viewForRows());
+      await check(delivery, true);
+    }
+  } finally {
+    view.unmount();
+  }
+}
+
+it("keeps the navigation row's merge visible while the stack detail still reports open", async () => {
+  await checkMergeDelivery("navigation row");
+});
+
+it("keeps a fresh stack detail's merge visible while the layer's navigation row still reports open", async () => {
+  await checkMergeDelivery("stack detail");
+});
+
+it("shows a cached stack detail's merge in a grouped rollup without reading again", async () => {
+  const { prs, stack, thread } = fixture(2);
+  const lower = stack.layers[0]!;
+  lower.health = "needs_push";
+  const lowerRow = thread(1, "r1");
+  const upperRow = thread(2, "r1");
+  stack.layers[0] = { ...lower, pullRequest: { number: prs[0]!.number, lifecycleState: "merged" } };
+  const read = installOwner(stack);
+  const stackPopover = openStack(upperRow, prs[1]!, false);
+  await act(async () => {});
+  expect(within(stackPopover.popover).getByText("#40 · merged", { exact: true })).toBeDefined();
+  stackPopover.view.unmount();
+
+  const rollupThread = {
+    ...upperRow, prs, stackMemberships: [...lowerRow.stackMemberships!, ...upperRow.stackMemberships!],
+  };
+  render(<PrRollupChip stackThread={rollupThread} prs={prs} onOpen={vi.fn()}
+    threadTitle={rollupThread.title} repoPrefixedUrls="" />);
+  fireEvent.click(screen.getByRole("button", { name: /^2 pull requests/ }));
+  const rollup = screen.getByRole("group", { name: /^Pull requests for/ });
+  const row = within(rollup).getByRole("button", { name: /^Open example\/ledger#40,/ });
+  expect({ status: row.querySelector(".pr-rollup-popover__status")?.textContent, name: row.getAttribute("aria-label") })
+    .toEqual({ status: "1/2 · merged", name: "Open example/ledger#40, Ledger change 1 (merged) in browser" });
+  expect(read).toHaveBeenCalledTimes(1);
+});
 
 it("opens a stack another member already loaded at the same revision with every layer and no new read", async () => {
   await fc.assert(fc.asyncProperty(

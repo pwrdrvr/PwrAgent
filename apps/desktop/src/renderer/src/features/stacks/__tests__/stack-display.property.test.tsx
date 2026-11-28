@@ -91,6 +91,77 @@ it("draws the stack top first and keeps actionable status in the metadata on all
   }), { numRuns: 25 });
 });
 
+function checkMergedLayerDisplay(health: "needs_push" | "needs_restack" | "held", legacy: boolean) {
+  const height = 2;
+  const { prs, thread } = fixture(height, false, amberStates[1]);
+  const bottom = prs[0]!;
+  const stack = thread.stacks![0]!.stack;
+  stack.layers[0]!.health = health;
+  const projected = {
+    ...thread,
+    stackMemberships: [compactStackMembership(stack, 1)!, ...thread.stackMemberships!.slice(1)],
+  };
+  const merged: PrSummary = legacy
+    ? { ...bottom, lifecycleState: undefined, state: "merged" }
+    : { ...bottom, lifecycleState: "merged", mergedAt: Date.now() };
+  const open = vi.fn();
+  const surfaces = (snapshot: NavigationThreadSummary) => (
+    <>
+      <PrChip stackThread={snapshot} pr={snapshot.prs![0]!} onOpen={open} showRepoPrefix={false} showStackTag />
+      <PrRollupChip stackThread={snapshot} prs={snapshot.prs!} onOpen={open}
+        threadTitle={thread.title} repoPrefixedUrls="" />
+      <PullRequestsPanel thread={snapshot} />
+    </>
+  );
+  const view = render(surfaces(projected));
+  try {
+    const tag = screen.getByRole("button", { name: `Stack position 1 of ${height} for #10` });
+    fireEvent.click(tag);
+    fireEvent.click(screen.getByRole("button", { name: /^\d+ pull requests/ }));
+    if (health !== "held") expect(tag.getAttribute("data-warning")).toBe("true");
+
+    // The registry can publish the merge while both stack projections still
+    // carry branch health from when the PR was open.
+    view.rerender(surfaces({ ...projected, prs: [merged, ...prs.slice(1)] }));
+    const popover = screen.getByRole("dialog", { name: "Stack for #10" });
+    const rollup = screen.getByRole("group", { name: /^Pull requests for/ });
+    const rail = view.container.querySelector(".stack-rail-card")!;
+    const lists = [popover, rollup, rail];
+    const lowerRows = lists.map((surface) => surface.querySelector('[data-position="1"]')!);
+    const mergedLabel = legacy ? "merged" : "merged just now";
+    const operation = health === "held" ? " · stack operation in progress" : "";
+    expect({
+      tagWarning: tag.getAttribute("data-warning"),
+      lowerStatuses: lowerRows.map((row) =>
+        row.querySelector(".stack-display__status, .pr-rollup-popover__status")?.textContent),
+      lowerStale: lowerRows.map((row) => row.hasAttribute("data-stale")),
+      lowerAccessibleName: within(rollup).getByRole("button", { name: /^Open example\/ledger#10,/ }).getAttribute("aria-label"),
+      upperWarnings: lists.map((surface) =>
+        surface.querySelector(`[data-position="${height}"] .stack-display__warning`)?.textContent),
+    }).toEqual({
+      tagWarning: operation ? "true" : null,
+      lowerStatuses: [`#10 · ${mergedLabel}${operation}`, `1/${height} · ${mergedLabel}${operation}`, `#10 · ${mergedLabel}${operation}`],
+      lowerStale: [false, false, false],
+      lowerAccessibleName: `Open example/ledger#10, Ledger change 1 (merged${operation}) in browser`,
+      upperWarnings: ["needs push", "needs push", "needs push"],
+    });
+  } finally {
+    view.unmount();
+  }
+}
+
+it("shows the bottom PR as merged when the stack still says it needs push", () => {
+  checkMergedLayerDisplay("needs_push", false);
+});
+
+it("clears a merged PR's restack warning and dashed spine for older PR summaries", () => {
+  checkMergedLayerDisplay("needs_restack", true);
+});
+
+it("shows an active stack operation alongside a merged PR's status", () => {
+  checkMergedLayerDisplay("held", false);
+});
+
 it("puts stack positions only inside their PR chips, including duplicate memberships", () => {
   fc.assert(fc.property(fc.integer({ min: 2, max: 24 }), fc.boolean(), (height, duplicate) => {
     const { prs, thread } = fixture(height, false);
@@ -159,4 +230,30 @@ it("draws the bottom PR's base as the trunk for older compact rows", () => {
   fireEvent.click(screen.getByRole("button", { name: /^2 pull requests/ }));
   const rollup = screen.getByRole("group", { name: /^Pull requests for/ });
   expect(rollup.querySelector(".stack-display__trunk")?.textContent).toBe("main");
+});
+
+// A thread row re-asks for its own card when the pointer moves from a chip
+// onto the rest of the row, so every part of a stacked pill (number, stack
+// tag, ✕) and the PR rollup must count as one chip that opens its own card.
+it("marks every part of a stacked PR pill and the rollup as a chip with its own card", () => {
+  const { prs, thread } = fixture(3, false);
+  const view = render(
+    <>
+      <PrChip stackThread={thread} pr={prs.at(-1)!} onOpen={vi.fn()} onDetach={vi.fn()}
+        showRepoPrefix={false} showStackTag />
+      <PrRollupChip stackThread={thread} prs={prs} onOpen={vi.fn()} threadTitle={thread.title}
+        repoPrefixedUrls="" onDetachAll={vi.fn()} />
+    </>,
+  );
+  const pill = view.container.querySelector(".pr-chip--stacked")!;
+  const parts = [
+    pill.querySelector("[data-pr-chip]"),
+    pill.querySelector(".pr-chip__stack"),
+    pill.querySelector(".pr-chip__detach"),
+    view.container.querySelector("[data-pr-rollup]"),
+  ];
+  for (const part of parts) {
+    expect(part).not.toBeNull();
+    expect(part!.closest("[data-hover-card-trigger]")).not.toBeNull();
+  }
 });

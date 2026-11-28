@@ -1,4 +1,6 @@
+import type { FactoryCpuRequest, FactoryCpuStatus } from "@pwragent/owner-core/resource-checkout-authority";
 import { CHECKOUT_FEDERATION_METHOD } from "../resource-checkouts/resource-checkout-service";
+import { FACTORY_CPU_FEDERATION_METHOD, registerFactoryCpuFederationHandler } from "../resource-checkouts/factory-cpu-federation";
 import { readDirectoryGitRevisions } from "@pwragent/shared/navigation-metadata-dependencies";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import { FederationRoleDeniedError } from "@pwragent/federation/federation-router";
@@ -28,6 +30,12 @@ import { FEDERATION_OPERATOR_QUESTION_CAPABILITIES, FEDERATION_OPERATOR_QUESTION
   type OperatorQuestionOperationRequest, type OperatorQuestionOperationResponse } from "./federation-operator-questions";
 import { localThreadTodoOperations } from "../thread-todos/thread-todo-operations";
 import { localResearchOperations } from "../research/research-operations";
+import { manageLocalAgentNotifications } from "../scheduled-actions/agent-notification-operations";
+import {
+  FEDERATION_AGENT_NOTIFICATION_CAPABILITIES,
+  FEDERATION_AGENT_NOTIFICATION_METHODS,
+  registerFederationAgentNotificationHandlers,
+} from "./federation-agent-notifications";
 import { desktopThreadPullRequestMergeDeps } from "../pr-status/desktop-thread-pull-request-merge";
 import {
   mergeThreadPullRequest,
@@ -244,6 +252,8 @@ import type {
   CreateScheduledThreadActionRequest,
   ListScheduledThreadActionsRequest,
   ListScheduledThreadActionsResponse,
+  ManageAgentNotificationsRequest,
+  ManageAgentNotificationsResponse,
   ScheduledThreadActionIdRequest,
   ScheduledThreadActionMutationResponse,
   SteerFallbackInputSource,
@@ -457,6 +467,7 @@ import {
   steerInputOutcome,
   type CreatedThread,
 } from "./turn-input-viewers";
+import { FACTORY_BUILDER_ISOLATION } from "@pwragent/shared/contracts/durable-turn-requests";
 import type {
   SubmitDurableTurnRequest,
   GetDurableTurnRequest,
@@ -817,6 +828,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "thread_dependencies_v1",
   "thread_dependency_provenance_v1",
   "thread_research",
+  "agent_notifications",
 ];
 
 const REMOTE_THREAD_SUMMARY_EVENT_CONSUMER_ID =
@@ -996,6 +1008,9 @@ export function federationEventClassForMethod(
   }
   if (method === THREAD_TODO_FEED_ACKNOWLEDGED_METHOD) {
     return "todo_feed";
+  }
+  if (method === "agentNotifications/updated") {
+    return "agent_notifications";
   }
   // Fail closed: newly introduced notification methods do not reach
   // navigation-only or Star Map subscribers until explicitly classified.
@@ -1227,8 +1242,9 @@ export function eventMatchesThreadSelection(
   selection: FederationThreadSelection,
 ): boolean {
   if (selection.kind === "all") return true;
-  // A directory set and a To-do feed belong to the owner, never to one thread.
-  if (eventClass === "directory_set" || eventClass === "todo_feed") return true;
+  // A directory set, a To-do feed and agent notices belong to the owner,
+  // never to one thread.
+  if (eventClass === "directory_set" || eventClass === "todo_feed" || eventClass === "agent_notifications") return true;
   // Private execution threads do not appear in navigation. Notice events
   // name their visible owner separately, so its sparse subscribers receive
   // both the incident and model-progress recovery before the terminal event.
@@ -1291,6 +1307,10 @@ function eventClassAllowedByCapabilities(
       return capabilities.includes("thread_navigation");
     case "todo_feed":
       return capabilities.includes("thread_navigation") && capabilities.includes("thread_todo_feed");
+    case "agent_notifications":
+      // It names only a thread; the notices themselves are read with
+      // thread_detail.
+      return capabilities.includes("thread_navigation");
   }
 }
 
@@ -1400,6 +1420,21 @@ export class DesktopFederationRuntime {
     return result;
   }
 
+  private factoryCpuHandler?: (gateway: string, request: unknown) => FactoryCpuStatus | null;
+
+  setFactoryCpuHandler(handler: (gateway: string, request: unknown) => FactoryCpuStatus | null): void {
+    this.factoryCpuHandler = handler;
+  }
+
+  async requestFactoryCpu(instanceId: FederationInstanceId, request: FactoryCpuRequest): Promise<FactoryCpuStatus | null> {
+    if (localMemberRole() !== "full" || !this.router?.getConnection(instanceId)) {
+      throw new FederationRoleDeniedError("The selected Factory CPU authority is unavailable.");
+    }
+    return await this.rpcFor({ scope: "remote", instanceId }).request({
+      method: FACTORY_CPU_FEDERATION_METHOD, params: request, timeoutMs: 1_500,
+    });
+  }
+
   messagingSourceInstanceId(): FederationInstanceId {
     return this.ensureLocalInstanceId();
   }
@@ -1436,6 +1471,20 @@ export class DesktopFederationRuntime {
       method: FEDERATION_MESSAGING_DESTINATION_METHOD, params: operation, timeoutMs: 30_000,
     });
   }
+  /** Factory probes only the explicitly selected executor on this gateway. */
+  factoryExecutorHost(instanceId: FederationInstanceId): FederationHostInfo | undefined {
+    if (instanceId === this.knownLocalInstanceId()) return this.localHostInfo;
+    if (localMemberRole() !== "full") return undefined;
+    const connection = this.router?.getConnection(instanceId);
+    if (!connection || !connection.capabilities.includes("thread_navigation")
+        || !connection.capabilities.includes("turn_control") || !connection.capabilities.includes("durable_turn_requests_v1")) return undefined;
+    const peer = this.store().getPeer(instanceId);
+    if (peer?.status === "connected" && !peer.revokedAt && (!peer.permissionRole || peer.permissionRole === "full")) {
+      return peer.host;
+    }
+    return undefined;
+  }
+
   private durableTurnRequests?: DurableTurnRequestService;
   private unsubscribeDurableTurnEvents?: () => void;
   /** Which peer viewers sent input to each running turn on this owner. */
@@ -1522,8 +1571,11 @@ export class DesktopFederationRuntime {
           admitTurn: (request) => getDesktopBackendRegistry().assertThreadCodexInferenceAvailable(request),
         } : {}),
         authorize: async (_scope, request) => {
-          const resolved = await backend.resolveThread({ backend: request.backend, threadId: request.threadId });
-          if (!resolved.thread) throw new DurableTurnRequestError("request_destination_unavailable");
+          const thread = await getDesktopBackendRegistry().resolveThread(
+            { backend: request.backend, threadId: request.threadId },
+            "durable-turn-ownership",
+          );
+          if (!thread) throw new DurableTurnRequestError("request_destination_unavailable");
         },
         dispatch: async (request, scope) => {
           const sourceInstanceId = (JSON.parse(scope) as string[])[1]!;
@@ -3029,6 +3081,36 @@ export class DesktopFederationRuntime {
     });
   }
 
+  /**
+   * A peer's agent notices: its snapshot, or a dismiss or cancel there. A
+   * peer without `agent_notifications` has none to show.
+   */
+  async requestAgentNotifications(
+    target: FederationRemoteTarget,
+    request: ManageAgentNotificationsRequest,
+  ): Promise<ManageAgentNotificationsResponse> {
+    // Reading needs thread_detail and changing needs turn_control, as the
+    // owner's router requires. A peer that grants neither is not asked.
+    const grant = request.action === "snapshot" ? "thread_detail" : "turn_control";
+    const unsupported = this.todoQueueUnavailableInstance(target, "agent_notifications");
+    const unavailable = unsupported ?? this.todoQueueUnavailableInstance(target, grant);
+    if (unavailable) {
+      if (request.action === "snapshot") return { ok: true, snapshot: { unread: [], scheduled: [], earlier: [] } };
+      return { ok: false, error: { code: "unavailable", message: unavailable.reason === "disconnected"
+        ? `${unavailable.label} is disconnected.`
+        : unsupported
+          ? `${unavailable.label} does not share agent notices. Update that PwrAgent instance.`
+          : `${unavailable.label} does not allow this machine to change its notices.` } };
+    }
+    const { federationTarget: _target, ...owned } = request as ManageAgentNotificationsRequest & { federationTarget?: unknown };
+    return await this.rpcFor(target).request({
+      method: request.action === "snapshot"
+        ? FEDERATION_AGENT_NOTIFICATION_METHODS.snapshot
+        : FEDERATION_AGENT_NOTIFICATION_METHODS.manage,
+      params: owned,
+    });
+  }
+
   async requestResearchOperation<K extends ResearchOperation>(
     target: FederationRemoteTarget,
     operation: K,
@@ -4329,7 +4411,7 @@ export class DesktopFederationRuntime {
       if (owner !== localInstanceId) {
         const target = { scope: "remote" as const, instanceId: owner };
         const page = await this.remoteNavigationQueryPage(target, {
-          protocol: 2, consumer: "exact-link", inventory: "owner", backend, pageSize: 1,
+          protocol: 2, consumer: "remote-window", inventory: "owner", backend, pageSize: 1,
           query: { kind: "exact", includeAncestry: false, identities: [{ backend, threadId, ownerInstanceId: owner }] },
           deadlineAt: ancestryDeadlineAt,
         }, { deadlineAt: ancestryDeadlineAt });
@@ -4569,6 +4651,7 @@ export class DesktopFederationRuntime {
         ...FEDERATION_THREAD_TODO_CAPABILITIES,
         ...FEDERATION_OPERATOR_QUESTION_CAPABILITIES,
         ...FEDERATION_RESEARCH_CAPABILITIES,
+        ...FEDERATION_AGENT_NOTIFICATION_CAPABILITIES,
         ...FEDERATION_PTY_METHOD_CAPABILITIES,
         ...SERVICE_METHOD_CAPABILITIES,
         ...FILE_PUSH_METHOD_CAPABILITIES,
@@ -4636,11 +4719,26 @@ export class DesktopFederationRuntime {
     registerFederationThreadTodoHandlers(router, localThreadTodoOperations);
     registerFederationOperatorQuestionHandlers(router);
     registerFederationResearchHandlers(router, localResearchOperations);
+    registerFederationAgentNotificationHandlers(router, manageLocalAgentNotifications);
     router.registerHandler(CHECKOUT_FEDERATION_METHOD, (envelope) => {
       if (!this.resourceCheckoutHandler || !this.resourceCheckoutPeerConnected(envelope.sourceInstanceId)) {
         throw new FederationRoleDeniedError("This Federation owner does not provide checkout access to the peer.");
       }
       return this.resourceCheckoutHandler(envelope.sourceInstanceId, envelope.params);
+    });
+    registerFactoryCpuFederationHandler({
+      router,
+      enrolledPeer: (instanceId) => this.store().getPeer(instanceId),
+      // The upstream gateway is authenticated by its pinned enrollment,
+      // even when it has no downstream peer-store row.
+      pinnedGateway: () => this.gatewayInstanceId === desktopFederationState.read("gatewayInstanceId")
+        && desktopFederationState.read("gatewayPublicKey") ? this.gatewayInstanceId : undefined,
+      execute: (gateway, request) => {
+        if (localMemberRole() !== "full" || !this.factoryCpuHandler) {
+          throw new FederationRoleDeniedError("Factory CPU is unavailable.");
+        }
+        return this.factoryCpuHandler(gateway, request);
+      },
     });
     registerFederationBackendHandlers({
       router,
@@ -7835,7 +7933,7 @@ async function resolveFederatedWorktreeGitReadContext(request: {
  * remote parent is mounted beside it. Import that parent as part of accepting
  * the child creation request, or a link a viewer moves one of this instance's
  * threads into, then mirror the normal created-thread visibility rule when the
- * child's Directory Threads section is collapsed.
+ * child's Unpinned section is collapsed.
  */
 async function mountRemoteParentForLocalChild(
   request: Pick<MaterializeDirectoryLaunchpadRequest,
@@ -7885,7 +7983,7 @@ async function mountRemoteParentForLocalChild(
       pool.release(consumerId);
     }
   };
-  const parentPage = await readPage({ protocol: 2, consumer: "exact-link", inventory: "owner",
+  const parentPage = await readPage({ protocol: 2, consumer: "remote-window", inventory: "owner",
     federationTarget: target, pageSize: 1,
     query: { kind: "exact", identities: [{ backend: parentBackend, threadId: parentThreadId, ownerInstanceId: parentInstanceId }],
       includeAncestry: false },
@@ -7936,7 +8034,7 @@ async function mountRemoteParentForLocalChild(
   // Query the owner with its supplied path. Resolving a POSIX-shaped path on
   // Windows adds a drive prefix and changes this exact directory-index filter.
   const directoryPage = launchpadDirectoryKey || normalizedLaunchpadDirectoryPath
-    ? await readPage({ protocol: 2, consumer: "exact-link", inventory: "owner", pageSize: 2,
+    ? await readPage({ protocol: 2, consumer: "remote-window", inventory: "owner", pageSize: 2,
         query: { kind: "directory-index", keys: launchpadDirectoryKey ? [launchpadDirectoryKey] : [],
           paths: launchpadDirectoryPath ? [launchpadDirectoryPath] : [] } })
     : undefined;
@@ -8065,6 +8163,7 @@ function localBackendOperations(
     async getNavigationSelectedDetail(request, rpcOptions) {
       return withFederationNavigationConsumer(rpcOptions, (consumerId, scopeKey) =>
         getDesktopNavigationQueryPool().readExact({ kind: "detail", consumerId, scopeKey, ref: request.ref,
+          detailResource: request.collection?.name === "stackLayers" ? "stackLayers" : undefined,
           identity: JSON.stringify([request.ref.backend, request.ref.threadId]),
           operation: JSON.stringify([request.knownRevision ?? null, request.probeWorkingStates === true,
             request.includeWorkspaceConfiguration === true, request.collection ?? null, request.lookup ?? null]), deadlineAt: rpcOptions?.deadlineAt,
@@ -8139,8 +8238,9 @@ function localBackendOperations(
       return await getDesktopBackendRegistry().isThreadActiveForService({ backend: "codex", threadId });
     },
     async resolveThreadAdmissionState(request) {
-      return await new DesktopMessagingBackendBridge()
-        .getThreadAdmissionState(request);
+      const state = await new DesktopMessagingBackendBridge().getThreadAdmissionState(request);
+      return await getDesktopBackendRegistry().isFactoryBuilderPrepared(request, state.thread)
+        ? { ...state, factoryBuilderIsolation: FACTORY_BUILDER_ISOLATION } : state;
     },
     async readThread(
       request: AppServerReadThreadRequest,

@@ -86,8 +86,9 @@ const ICON_PROPS = {
 const RAIL_OPEN_DELAY_MS = 120;
 const RAIL_CLOSE_DELAY_MS = 180;
 
-export function ThreadTerminalPanel({ desktopApi, terminals, threadKey, panes, visible }: {
+export function ThreadTerminalPanel({ desktopApi, disconnected = false, terminals, threadKey, panes, visible }: {
   desktopApi?: DesktopApi;
+  disconnected?: boolean;
   terminals: IntegratedTerminalsController;
   threadKey: string;
   panes: IntegratedTerminalPane[];
@@ -115,6 +116,18 @@ export function ThreadTerminalPanel({ desktopApi, terminals, threadKey, panes, v
   const hoverTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
   const listRef = useRef<HTMLDivElement>(null);
   const railRef = useRef<HTMLDivElement>(null);
+  const sectionRef = useRef<HTMLElement>(null);
+  /** What the panel paints, which a short window can hold below `height`. */
+  const [painted, setPainted] = useState<number>();
+  useEffect(() => {
+    const section = sectionRef.current;
+    if (!visible || !section || typeof ResizeObserver === "undefined") return;
+    const measure = () => setPainted(Math.round(section.getBoundingClientRect().height));
+    const observer = new ResizeObserver(measure);
+    observer.observe(section);
+    measure();
+    return () => observer.disconnect();
+  }, [visible]);
   const cancelRenameRef = useRef(false);
   const menuIndex = menu ? panes.findIndex((pane) => pane.sessionId === menu.sessionId) : -1;
   // The menu's terminal can go away under it (closed elsewhere, or a remote
@@ -123,7 +136,7 @@ export function ThreadTerminalPanel({ desktopApi, terminals, threadKey, panes, v
   useEffect(() => {
     if (menu && menuIndex < 0) setMenu(undefined);
   }, [menu, menuIndex]);
-  const menuOpen = menuIndex >= 0;
+  const menuOpen = visible && menuIndex >= 0;
   const open = hovered || focusWithin || editing !== undefined || menuOpen;
   const closeMenu = useCallback(() => setMenu(undefined), []);
   useMenuNavigation({ open: menuOpen, menuRef, triggerRef: menuTriggerRef, onClose: closeMenu });
@@ -135,9 +148,33 @@ export function ThreadTerminalPanel({ desktopApi, terminals, threadKey, panes, v
     if (!menu || !element) return;
     const overflow = element.getBoundingClientRect().bottom - window.innerHeight + 8;
     element.style.top = `${overflow > 0 ? menu.y - overflow : menu.y}px`;
-  }, [menu]);
+  }, [menu, menuOpen]);
 
   useEffect(() => () => clearTimeout(hoverTimer.current), []);
+
+  useEffect(() => {
+    if (visible) return;
+    clearTimeout(hoverTimer.current);
+    pointerFocusRef.current = false;
+    setMenu(undefined);
+    setEditing(undefined);
+    setHot(undefined);
+    setHovered(false);
+    setFocusWithin(false);
+    setFocusRequest(undefined);
+  }, [visible]);
+
+  useEffect(() => {
+    const sessionIds = new Set(panes.map((pane) => pane.sessionId));
+    setUnseen((current) => {
+      const remaining = [...current].filter((id) => sessionIds.has(id));
+      return remaining.length === current.size ? current : new Set(remaining);
+    });
+    setRestarts((current) => {
+      const remaining = Object.entries(current).filter(([id]) => sessionIds.has(id));
+      return remaining.length === Object.keys(current).length ? current : Object.fromEntries(remaining);
+    });
+  }, [panes]);
 
   useEffect(() => {
     if (!visible || !selectedId) return;
@@ -154,9 +191,9 @@ export function ThreadTerminalPanel({ desktopApi, terminals, threadKey, panes, v
   // login shell for every terminal of every thread at once.
   const selectedStatus = selected?.status;
   useEffect(() => {
-    if (!visible || !selectedId || selectedStatus !== "restored") return;
+    if (!visible || disconnected || !selectedId || selectedStatus !== "restored") return;
     setRestarts((current) => current[selectedId] ? current : { ...current, [selectedId]: 1 });
-  }, [visible, selectedId, selectedStatus]);
+  }, [visible, disconnected, selectedId, selectedStatus]);
 
   const hover = (next: boolean) => {
     clearTimeout(hoverTimer.current);
@@ -183,13 +220,26 @@ export function ThreadTerminalPanel({ desktopApi, terminals, threadKey, panes, v
   const focusTab = (index: number) =>
     listRef.current?.querySelectorAll<HTMLButtonElement>('[role="tab"]')[index]?.focus();
   const changeHeight = (value: number) => terminals.setHeight(threadKey, Math.max(140, Math.min(560, value)));
+  /** In a short window the panel paints shorter than its remembered height.
+   *  Resizing starts from what is on screen, or a drag down would move
+   *  nothing until it had covered the difference. */
+  const paintedHeight = (grip: HTMLElement) =>
+    Math.round(grip.parentElement?.getBoundingClientRect().height ?? height);
+  /** Shrinking goes from the painted height. Growing never drops below the
+   *  remembered height: the panel cannot paint taller in this window, and
+   *  pressing the grip or asking it to grow must not forget that height. */
+  const resizeFrom = (painted: number, delta: number) => {
+    const next = painted + delta;
+    changeHeight(delta >= 0 ? Math.max(next, height) : next);
+  };
   const resize = (event: PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
     const start = event.clientY;
     const target = event.currentTarget;
-    const move = (next: globalThis.PointerEvent) => changeHeight(height + start - next.clientY);
+    const startHeight = paintedHeight(target);
+    const move = (next: globalThis.PointerEvent) => resizeFrom(startHeight, start - next.clientY);
     const end = () => {
       target.removeEventListener("pointermove", move);
       target.removeEventListener("lostpointercapture", end);
@@ -232,13 +282,13 @@ export function ThreadTerminalPanel({ desktopApi, terminals, threadKey, panes, v
   const editingIndex = panes.findIndex((pane) => pane.sessionId === editing);
 
   return (
-    <section className="thread-terminal-panel" aria-label="Thread terminals" hidden={!visible}
+    <section ref={sectionRef} className="thread-terminal-panel" aria-label="Thread terminals" hidden={!visible}
       style={{ "--integrated-terminal-height": `${height}px` } as CSSProperties}>
       <div className="integrated-terminal__resize-handle" role="separator" tabIndex={0}
-        aria-label="Resize terminal" aria-orientation="horizontal" aria-valuemin={140} aria-valuemax={560} aria-valuenow={height}
+        aria-label="Resize terminal" aria-orientation="horizontal" aria-valuemin={140} aria-valuemax={560} aria-valuenow={Math.min(height, painted ?? height)}
         onPointerDown={resize} onKeyDown={(event) => {
           if (event.key === "ArrowUp" || event.key === "ArrowDown") {
-            event.preventDefault(); changeHeight(height + (event.key === "ArrowUp" ? 16 : -16));
+            event.preventDefault(); resizeFrom(paintedHeight(event.currentTarget), event.key === "ArrowUp" ? 16 : -16);
           }
         }} />
       <div className="thread-terminal-panel__body">
@@ -252,7 +302,7 @@ export function ThreadTerminalPanel({ desktopApi, terminals, threadKey, panes, v
                 aria-labelledby={`terminal-tab-${pane.sessionId}`} hidden={pane !== selected}>
                 <IntegratedTerminal key={restartCount} desktopApi={desktopApi} threadKey={threadKey} sessionId={pane.sessionId}
                   attachOnly={!pane.pending} newSession={pane.newSession} cwd={pane.cwd} remote={pane.remote} height={height} chrome="hosted"
-                  resume={restartCount > 0}
+                  resume={restartCount > 0} disconnected={disconnected}
                   visible={visible && pane === selected} onClose={() => terminals.closeTerminal(pane)}
                   onExit={() => terminals.handleExit(threadKey)} onHiddenOutput={() => markUnseen(pane.sessionId)}
                   focusRequest={focusRequest?.sessionId === pane.sessionId ? focusRequest.count : undefined} />
@@ -262,7 +312,7 @@ export function ThreadTerminalPanel({ desktopApi, terminals, threadKey, panes, v
                     <span className="thread-terminal-panel__ended-text">
                       <b>{state === "failed" ? `Exited with code ${pane.exitCode}` : "Shell exited"}</b>
                     </span>
-                    <button type="button" className="thread-terminal-panel__new-here" onClick={() => restart(pane)}>
+                    <button type="button" className="thread-terminal-panel__new-here" disabled={disconnected} onClick={() => restart(pane)}>
                       <svg {...ICON_PROPS}><path d="M3.5 8a4.5 4.5 0 1 0 1.4-3.3M3.5 3v2.4h2.4" /></svg>
                       Restart shell
                     </button>
@@ -301,7 +351,7 @@ export function ThreadTerminalPanel({ desktopApi, terminals, threadKey, panes, v
                   <InstanceChip icon={remote.celestialIcon} instanceId={remote.instanceId} label={remote.instanceLabel} />
                 ) : null}
               </span>
-              <button type="button" className="tooltip-target" aria-label="New terminal" data-tooltip="New terminal"
+              <button type="button" className="tooltip-target" aria-label="New terminal" data-tooltip="New terminal" disabled={disconnected}
                 onClick={() => terminals.createTerminal(threadKey, selected?.cwd, selected?.remote)}>
                 <svg {...ICON_PROPS}><path d="M8 3v10M3 8h10" /></svg>
               </button>
@@ -377,6 +427,7 @@ export function ThreadTerminalPanel({ desktopApi, terminals, threadKey, panes, v
         pane={panes[menuIndex]!}
         label={labels[menuIndex]!}
         state={states[menuIndex]!}
+        disconnected={disconnected}
         onClose={closeMenu}
         onRename={(pane, label) => startRename(pane, label)}
         onCopyPath={(pane) => { if (pane.cwd) void copyText(pane.cwd, desktopApi); }}
@@ -388,12 +439,13 @@ export function ThreadTerminalPanel({ desktopApi, terminals, threadKey, panes, v
   );
 }
 
-function TerminalMenu({ menuRef, menu, pane, label, state, onClose, onRename, onCopyPath, onNewHere, onRestart, onCloseTerminal }: {
+function TerminalMenu({ menuRef, menu, pane, label, state, disconnected, onClose, onRename, onCopyPath, onNewHere, onRestart, onCloseTerminal }: {
   menuRef: RefObject<HTMLDivElement | null>;
   menu: { x: number; y: number };
   pane: IntegratedTerminalPane;
   label: string;
   state: TerminalState;
+  disconnected: boolean;
   onClose: () => void;
   onRename: (pane: IntegratedTerminalPane, label: string) => void;
   onCopyPath: (pane: IntegratedTerminalPane) => void;
@@ -413,11 +465,11 @@ function TerminalMenu({ menuRef, menu, pane, label, state, onClose, onRename, on
         onClick={act(() => onCopyPath(pane))}>
         Copy path
       </button>
-      <button type="button" role="menuitem" className="terminal-menu__item" onClick={act(() => onNewHere(pane))}>
+      <button type="button" role="menuitem" className="terminal-menu__item" disabled={disconnected} onClick={act(() => onNewHere(pane))}>
         New terminal here
       </button>
       {ended ? (
-        <button type="button" role="menuitem" className="terminal-menu__item" onClick={act(() => onRestart(pane))}>
+        <button type="button" role="menuitem" className="terminal-menu__item" disabled={disconnected} onClick={act(() => onRestart(pane))}>
           Restart shell
         </button>
       ) : null}

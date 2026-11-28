@@ -20,10 +20,21 @@ export function blockingMergeDependencies(
   readPullRequestUrls: (thread: Pick<ThreadDependency, "backend" | "threadId">) => string[],
 ): ThreadDependency[] {
   const key = target.pullRequest ? prKey(target.pullRequest) : undefined;
+  const attachmentMatches = new Map<string, boolean>();
+  const sharesPullRequest = (dependency: ThreadDependency) => {
+    if (key === undefined) return false;
+    const owner = JSON.stringify([dependency.backend, dependency.threadId]);
+    let matches = attachmentMatches.get(owner);
+    if (matches === undefined) {
+      matches = readPullRequestUrls(dependency).some((url) => prKey(url) === key);
+      attachmentMatches.set(owner, matches);
+    }
+    return matches;
+  };
   return active.filter((dependency) => dependency.holdMerge
     && (dependency.status === "waiting" || dependency.status === "ready")
     && ((dependency.backend === target.backend && dependency.threadId === target.threadId)
-      || (key !== undefined && readPullRequestUrls(dependency).some((url) => prKey(url) === key))));
+      || sharesPullRequest(dependency)));
 }
 
 /**

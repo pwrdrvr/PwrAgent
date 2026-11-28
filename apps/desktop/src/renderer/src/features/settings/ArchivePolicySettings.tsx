@@ -1,5 +1,6 @@
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import {
+  DEVELOPMENT_HIBERNATION_SKIP_REASON,
   normalizeThreadArchivePolicy,
   type DesktopThreadArchivePolicy,
   type DesktopThreadArchiveSweepStatus,
@@ -31,9 +32,10 @@ function describeKept(kept: Record<string, number> | undefined): string {
  * worktrees. The sweep never archives a thread, so there is no threads line. */
 export function archiveSweepSummaryLines(status: DesktopThreadArchiveSweepStatus): string[] {
   const lines: string[] = [];
-  // A pass that is off says nothing here; its switch is beside this row.
   const hibernation = status.hibernation;
-  if (hibernation && !hibernation.skipped && hibernation.checked > 0) {
+  if (hibernation?.skipped === DEVELOPMENT_HIBERNATION_SKIP_REASON) {
+    lines.push(`${hibernation.skipped}. Use Sweep now to check idle checkouts when hibernation is enabled.`);
+  } else if (hibernation && !hibernation.skipped && hibernation.checked > 0) {
     lines.push([
       `Hibernated ${hibernation.hibernated} idle ${hibernation.hibernated === 1 ? "checkout" : "checkouts"}.`,
       describeKept(hibernation.kept),
@@ -152,8 +154,7 @@ function useThreadArchiveSweepStatus(api: DesktopApi | undefined, onChanged?: ()
   return { status, error, setError, receive };
 }
 
-/** Settings → Worktrees → Last sweep. The hourly sweep hibernates idle
- * checkouts and cleans up after archived threads; it never archives one. */
+/** Settings → Worktrees → Last sweep. */
 export function ArchiveSweepField(props: { desktopApi?: DesktopApi }) {
   const api = props.desktopApi;
   const { status, error: requestError, setError: setRequestError, receive } = useThreadArchiveSweepStatus(api);
@@ -185,7 +186,7 @@ export function ArchiveSweepField(props: { desktopApi?: DesktopApi }) {
   const unlisted = finished ? Math.max(0, status.failed - failures.length) : 0;
   return (
     <SettingsField label="Last sweep"
-      sub="Sweeps run hourly. They hibernate idle checkouts and clean up after archived threads. They never archive a thread. Thread Maintenance… lists idle threads to archive."
+      sub="Hourly sweeps clean up after archived threads. They never archive a thread. Thread Maintenance… lists idle threads to archive."
       control={
         <div className="settings-archive-sweep">
           <div className="settings-archive-sweep__line">

@@ -31,6 +31,10 @@ import {
   DESKTOP_MARKDOWN_RENDERING_DEFAULTS,
   DESKTOP_UI_LAYOUT_DEFAULTS,
 } from "@pwragent/shared/contracts/settings";
+import {
+  AGENT_NOTIFICATION_LIMITS_DEFAULT,
+  type AgentNotificationLimits,
+} from "@pwragent/shared/contracts/scheduled-thread-actions";
 import { FORGE_PRODUCTS, type ForgeKind } from "@pwragent/shared/forge-product";
 import { codexAuthState } from "../codex-auth-state";
 import type {
@@ -40,6 +44,7 @@ import type {
   DesktopAppearanceTheme,
   DesktopTextSize,
   DesktopContextMoonStyle,
+  DesktopAgentNotificationPolicy,
   DesktopSpendAlertPolicy,
   DesktopToolOutputAlertPolicy,
   DesktopApplicationsSnapshot,
@@ -98,7 +103,14 @@ import { readFile, realpath } from "node:fs/promises";
 import { accessSync, constants, statSync } from "node:fs";
 import { readManagedCodexTrackTags, retainManagedCodexCommand } from "../codex-managed-runtime";
 import { managedCodexTagForCommand } from "../codex-build-channel";
+import {
+  applyOpenAiCodexFallback,
+  openAiCodexVersionForCommand,
+  type OpenAiCodexCheckMode,
+  type OpenAiCodexRuntime,
+} from "../codex-openai-runtime";
 import { buildCodexVersionAdvisory } from "./codex-version-advisory";
+import type { CodexUpdateTarget } from "../../shared/codex-user-update";
 import path from "node:path";
 import {
   DEFAULT_BACKGROUND_PR_POLLING,
@@ -135,6 +147,7 @@ import {
   MAX_REPEATED_LARGE_OUTPUT_PERCENT,
   isMessagingRuntimeSecret,
   MAX_SPEND_ALERT_THRESHOLD_USD,
+  MAX_AGENT_NOTIFICATION_BOUND,
   MIN_PR_AUTO_DISPATCH_BUDGET_CAPACITY,
   MIN_PR_AUTO_DISPATCH_BUDGET_REFILL_PER_MINUTE,
   MIN_REPEATED_LARGE_OUTPUT_CALLS,
@@ -388,6 +401,14 @@ type DesktopSettingsServiceOptions = {
     signal?: AbortSignal;
     waitForUpdate?: boolean;
   }) => Promise<ManagedCodexRuntime>;
+  /**
+   * OpenAI's own Codex, installed by PwrAgent for an operator who has no
+   * working one. Absent in tests that do not exercise it.
+   */
+  ensureOpenAiCodexRuntime?: (options: {
+    checkMode: OpenAiCodexCheckMode;
+    signal?: AbortSignal;
+  }) => Promise<OpenAiCodexRuntime | undefined>;
   resolveActiveManagedGrokCommand?: () => string | undefined;
   env?: NodeJS.ProcessEnv;
   argv?: readonly string[];
@@ -744,6 +765,8 @@ export class DesktopSettingsService {
   private terminalSpawnEnv?: NodeJS.ProcessEnv;
   private terminalSpawnEnvHydrationPromise?: Promise<NodeJS.ProcessEnv>;
   private managedCodexRuntime?: ManagedCodexRuntime;
+  /** The PwrAgent-installed OpenAI Codex, while discovery selects it. */
+  private openAiCodexRuntime?: OpenAiCodexRuntime;
   private sessionCodexCommand?: ResolvedCodexCommandCandidate;
   private sessionCodexSelectionGeneration = 0;
   private sessionCodexRetention: Promise<void> = Promise.resolve();
@@ -947,24 +970,7 @@ export class DesktopSettingsService {
       : new Set<string>();
     const managedCodexRuntime = this.managedCodexRuntime;
     const managedCodexError = this.managedCodexError;
-    const codexDiscoveryCommand = this.resolveActiveCodexCommand(config);
-    let codexDiscovery = this.codexDiscoveryCoordinator.peek?.(
-      codexDiscoveryCommand,
-    ) ?? codexDiscoveryFromProvider(this.configStore.read("providers").codex);
-    // Startup discovery may find the next launch's executable while this
-    // process retains its current one. "Using" must describe that selection.
-    const sessionCommand = this.sessionCodexCommand;
-    if (sessionCommand) {
-      const candidates = codexDiscovery.candidates
-        .filter((candidate) => candidate.command !== sessionCommand.command)
-        .map((candidate) => ({ ...candidate, selected: false }));
-      codexDiscovery = {
-        ...codexDiscovery,
-        selectedCommand: sessionCommand.command,
-        selectedSource: sessionCommand.source,
-        candidates: [{ ...sessionCommand, executable: true, selected: true }, ...candidates],
-      };
-    }
+    const codexDiscovery = this.readActiveCodexDiscovery(config);
     const codexProfiles = this.readCodexProfiles();
     const codexVersionAdvisory = await this.readCodexVersionAdvisory(
       codexDiscovery,
@@ -1224,6 +1230,9 @@ export class DesktopSettingsService {
             MAX_SPEND_ALERT_THRESHOLD_USD,
           ),
         },
+        agentNotifications: this.resolveAgentNotificationSettings(
+          config.general?.agentNotifications,
+        ),
         appearance: {
           theme: this.resolveAppearanceTheme(
             config.general?.appearance?.theme,
@@ -2366,11 +2375,87 @@ export class DesktopSettingsService {
     ).value;
   }
 
+  /** The operator's bounds on agents' `notify_operator` notices. */
+  resolveAgentNotificationLimits(): AgentNotificationLimits {
+    const resolved = this.resolveAgentNotificationSettings(
+      this.readGeneralConfig().agentNotifications,
+    );
+    return {
+      maxPerThreadPerDay: resolved.maxPerThreadPerDay.value,
+      maxPerProfilePerDay: resolved.maxPerProfilePerDay.value,
+      maxScheduledPerThread: resolved.maxScheduledPerThread.value,
+    };
+  }
+
+  private resolveAgentNotificationSettings(
+    config: Partial<DesktopAgentNotificationPolicy> | undefined,
+  ): NonNullable<DesktopSettingsSnapshot["general"]["agentNotifications"]> {
+    const bound = (value: number | undefined, fallback: number): DesktopSettingsValue<number> =>
+      value !== undefined && Number.isFinite(value) && value >= 0
+        ? { value: Math.min(MAX_AGENT_NOTIFICATION_BOUND, Math.floor(value)), source: "config" }
+        : { value: fallback, source: "default" };
+    return {
+      maxPerThreadPerDay: bound(config?.maxPerThreadPerDay, AGENT_NOTIFICATION_LIMITS_DEFAULT.maxPerThreadPerDay),
+      maxPerProfilePerDay: bound(config?.maxPerProfilePerDay, AGENT_NOTIFICATION_LIMITS_DEFAULT.maxPerProfilePerDay),
+      maxScheduledPerThread: bound(config?.maxScheduledPerThread, AGENT_NOTIFICATION_LIMITS_DEFAULT.maxScheduledPerThread),
+    };
+  }
+
   resolveNotificationsEnabled(): boolean {
     return this.resolveConfigBoolean(
       this.readGeneralConfig().notificationsEnabled,
       false,
     ).value;
+  }
+
+  /** Discovery as "Using" shows it: the session's retained command wins. */
+  private readActiveCodexDiscovery(
+    config: Pick<DesktopSettingsConfig, "models">,
+  ): DesktopCodexDiscoverySnapshot {
+    const codexDiscoveryCommand = this.resolveActiveCodexCommand(config);
+    let codexDiscovery = this.codexDiscoveryCoordinator.peek?.(
+      codexDiscoveryCommand,
+    ) ?? codexDiscoveryFromProvider(this.configStore.read("providers").codex);
+    // Startup discovery may find the next launch's executable while this
+    // process retains its current one. "Using" must describe that selection.
+    const sessionCommand = this.sessionCodexCommand;
+    if (sessionCommand) {
+      const candidates = codexDiscovery.candidates
+        .filter((candidate) => candidate.command !== sessionCommand.command)
+        .map((candidate) => ({ ...candidate, selected: false }));
+      codexDiscovery = {
+        ...codexDiscovery,
+        selectedCommand: sessionCommand.command,
+        selectedSource: sessionCommand.source,
+        candidates: [{ ...sessionCommand, executable: true, selected: true }, ...candidates],
+      };
+    }
+    return codexDiscovery;
+  }
+
+  /**
+   * The Codex PwrAgent launches, with its version and where it came from, for
+   * the update check. Waits for a discovery that is already running, and never
+   * starts one: an unanswered discovery means there is nothing to check yet.
+   */
+  async readCodexUpdateTarget(): Promise<CodexUpdateTarget | undefined> {
+    await this.codexDiscoveryPromise?.catch(() => undefined);
+    const { config } = this.readConfig();
+    const discovery = this.readActiveCodexDiscovery(config);
+    const managed = this.managedCodexRuntime;
+    const selected = discovery.candidates.find((candidate) => candidate.selected);
+    const command = managed?.command ?? discovery.selectedCommand;
+    const version = managed?.metadata.version ?? selected?.version;
+    if (!command || !version) return undefined;
+    return {
+      command,
+      version,
+      ...(discovery.selectedSource ? { source: discovery.selectedSource } : {}),
+      managedByPwrAgent:
+        managed !== undefined || managedCodexTagForCommand(command) !== undefined,
+      openAiInstalledByPwrAgent:
+        managed === undefined && openAiCodexVersionForCommand(command) !== undefined,
+    };
   }
 
   /**
@@ -2394,6 +2479,10 @@ export class DesktopSettingsService {
       managedByPwrAgent:
         managed !== undefined
         || (command !== undefined && managedCodexTagForCommand(command) !== undefined),
+      // Never PwrAgent's own build: its notice names OpenAI and the one-click
+      // update, not the custom build's update check.
+      openAiInstalledByPwrAgent:
+        managed === undefined && openAiCodexVersionForCommand(command) !== undefined,
       resolvePath: async (target) => {
         // Keyed on the version too, so an upgrade or reinstall at the same
         // path is looked at again. A failed lookup is not remembered: the
@@ -3409,11 +3498,22 @@ export class DesktopSettingsService {
 
   async refreshCodexDiscovery(
     permit: ProviderDiscoveryPermit,
+    options: { installOpenAiCodex?: boolean } = {},
   ): Promise<DesktopSettingsSnapshot> {
     assertProviderDiscoveryPermit(permit, [
       "settings-user-action",
       "setup-user-action",
     ]);
+    if (options.installOpenAiCodex) {
+      // The operator asked for OpenAI's Codex. Install or update it before
+      // discovery runs, so the discovery below can select it; a failure
+      // reaches the caller instead of a selection that silently lacks it.
+      if (!this.options.ensureOpenAiCodexRuntime) {
+        throw new Error("PwrAgent can't install Codex on this computer.");
+      }
+      const installed = await this.options.ensureOpenAiCodexRuntime({ checkMode: "force" });
+      if (!installed) throw new Error("PwrAgent couldn't install Codex.");
+    }
     // Explicit Settings/setup discovery retains its existing opt-in switch
     // behavior; only automatic background startup discovery is pinned.
     this.sessionCodexSelectionGeneration += 1;
@@ -3526,6 +3626,8 @@ export class DesktopSettingsService {
       durationMs: Math.round(performance.now() - executableStartedAt),
       candidateCount: discovery.candidates.length,
     });
+    const effective = await this.applyInstalledOpenAiCodex(discovery);
+    if (signal.aborted) return;
     const profilesStartedAt = performance.now();
     this.codexProfiles = normalizeCodexProfilesSnapshot(
       discoverCodexAuthProfiles({
@@ -3533,9 +3635,9 @@ export class DesktopSettingsService {
         env: this.env,
       }),
     );
-    const selected = discovery.candidates.find((candidate) => candidate.selected);
+    const selected = effective.candidates.find((candidate) => candidate.selected);
     this.configStore.recordProviderDiscovery("codex", {
-      candidates: discovery.candidates.map((candidate) => ({
+      candidates: effective.candidates.map((candidate) => ({
         command: candidate.command,
         source: candidate.source,
         ...(candidate.version ? { version: candidate.version } : {}),
@@ -3546,16 +3648,48 @@ export class DesktopSettingsService {
             }
           : {}),
       })),
-      ...(discovery.error ? { error: discovery.error } : {}),
-      ...(discovery.selectedCommand
-        ? { selectedCommand: discovery.selectedCommand }
+      ...(effective.error ? { error: effective.error } : {}),
+      ...(effective.selectedCommand
+        ? { selectedCommand: effective.selectedCommand }
         : {}),
       ...(selected?.version ? { selectedVersion: selected.version } : {}),
     });
-    if (discovery.selectedCommand) this.rejectedStartupCachedCommand = false;
+    if (effective.selectedCommand) this.rejectedStartupCachedCommand = false;
     settingsLog.info("Codex discovery profile snapshot completed", {
       durationMs: Math.round(performance.now() - profilesStartedAt),
     });
+  }
+
+  /**
+   * Discovery's answer with the PwrAgent-installed OpenAI Codex filling in when
+   * no user-installed Codex works. Only an install discovery actually selects
+   * is marked in use and checked for updates: one a working PATH Codex
+   * outranks stays on disk untouched rather than downloading releases nobody
+   * runs.
+   */
+  private async applyInstalledOpenAiCodex(
+    discovery: DesktopCodexDiscoverySnapshot,
+  ): Promise<DesktopCodexDiscoverySnapshot> {
+    const ensure = this.options.ensureOpenAiCodexRuntime;
+    if (!ensure) return discovery;
+    try {
+      const installed = await ensure({ checkMode: "read" });
+      const effective = applyOpenAiCodexFallback(discovery, installed);
+      if (!installed || effective.selectedCommand !== installed.command) {
+        this.openAiCodexRuntime = undefined;
+        return effective;
+      }
+      // Marks this version in use, prunes the others, and starts the daily
+      // update check. The selection stays on this version for the session.
+      this.openAiCodexRuntime = await ensure({ checkMode: "ttl" }) ?? installed;
+      return applyOpenAiCodexFallback(discovery, this.openAiCodexRuntime);
+    } catch (error) {
+      settingsLog.warn("OpenAI Codex install could not be read", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+      this.openAiCodexRuntime = undefined;
+      return discovery;
+    }
   }
 
   async resolveCodexCommand(): Promise<ResolvedCodexCommandCandidate> {
@@ -3615,9 +3749,11 @@ export class DesktopSettingsService {
       };
     }
     const configuredCommand = this.resolveCodexCommandPreference();
-    const cached = this.codexDiscoveryCoordinator.peek?.(configuredCommand)
+    const observed = this.codexDiscoveryCoordinator.peek?.(configuredCommand)
       ?? (this.rejectedStartupCachedCommand ? undefined
         : codexDiscoveryFromProvider(this.configStore.read("providers").codex));
+    const cached = observed
+      && applyOpenAiCodexFallback(observed, this.openAiCodexRuntime);
     const selected = cached?.candidates.find((candidate) => candidate.selected);
     if (
       !selected

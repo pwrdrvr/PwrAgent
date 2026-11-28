@@ -538,6 +538,16 @@ export type DesktopSpendAlertPolicy = {
   threadSpendThresholdUsd: number;
 };
 
+/** The shape of `[general.agent_notifications]`; zero turns a bound off. */
+export type DesktopAgentNotificationPolicy = {
+  maxPerThreadPerDay: number;
+  maxPerProfilePerDay: number;
+  maxScheduledPerThread: number;
+};
+
+/** A ceiling on what a bound can be set to, so a typo cannot overflow it. */
+export const MAX_AGENT_NOTIFICATION_BOUND = 100_000;
+
 export const MIN_SPEND_ALERT_THRESHOLD_USD = 0.01;
 export const MAX_SPEND_ALERT_THRESHOLD_USD = 10_000;
 
@@ -621,7 +631,12 @@ export type DesktopSettingsSource =
 
 export const TOKEN_MISER_GATE_PROVIDERS = ["none", "openai", "jev", "local"] as const;
 export type TokenMiserGateProvider = (typeof TOKEN_MISER_GATE_PROVIDERS)[number];
-export const TOKEN_MISER_SUMMARIZER_MODES = ["off", "configured"] as const;
+/**
+ * `helper` summarizes every thread type with the Helper model; `configured`
+ * also lets a thread type name its own model, and one that names none uses
+ * the Helper model.
+ */
+export const TOKEN_MISER_SUMMARIZER_MODES = ["off", "helper", "configured"] as const;
 export type TokenMiserSummarizerMode = (typeof TOKEN_MISER_SUMMARIZER_MODES)[number];
 
 /** Legacy excerpt selection. Its consent covered only ambiguous large captures. */
@@ -1067,6 +1082,15 @@ export type DesktopGeneralSettingsSnapshot = {
     threadSpendEnabled: DesktopSettingsValue<boolean>;
     threadSpendThresholdUsd: DesktopSettingsValue<number>;
   };
+  /**
+   * Bounds on agents' `notify_operator` notices, in
+   * `[general.agent_notifications]`. Zero turns a bound off.
+   */
+  agentNotifications?: {
+    maxPerThreadPerDay: DesktopSettingsValue<number>;
+    maxPerProfilePerDay: DesktopSettingsValue<number>;
+    maxScheduledPerThread: DesktopSettingsValue<number>;
+  };
   appearance: DesktopAppearanceSnapshot;
   /**
    * How transcripts render Markdown, both on by default. Stored in
@@ -1124,8 +1148,12 @@ export type DesktopCodexInstaller =
   | "npm"
   | "pnpm"
   | "bun"
+  /** OpenAI's own installer (`install.sh` / `install.ps1`). */
+  | "standalone"
   | "application"
   | "pwragent"
+  /** OpenAI's Codex, installed and kept current by PwrAgent. */
+  | "pwragent-openai"
   | "unknown";
 
 /**
@@ -1979,6 +2007,7 @@ export type DesktopSettingsConfigPatch = {
     notificationsEnabled?: boolean;
     toolOutputAlerts?: Partial<DesktopToolOutputAlertPolicy>;
     spendAlerts?: Partial<DesktopSpendAlertPolicy>;
+    agentNotifications?: Partial<DesktopAgentNotificationPolicy>;
     appearance?: {
       theme?: DesktopAppearanceTheme;
       darkTheme?: DesktopDarkTheme;
@@ -2389,6 +2418,11 @@ export type ClearDesktopSettingsSecretRequest = {
 
 export type RefreshDesktopCodexDiscoveryRequest = {
   discoveryIntent: "settings-user-action" | "setup-user-action";
+  /**
+   * Install or update OpenAI's Codex under the PwrAgent root before
+   * discovering, so a machine with no working Codex selects it.
+   */
+  installOpenAiCodex?: boolean;
 };
 
 export type SetCodexModelProviderApiKeyRequest = {

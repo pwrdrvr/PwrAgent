@@ -399,7 +399,7 @@ describe("Tangerine Terminal theme contract", () => {
       /min-height:\s*24px;/,
     );
 
-    // The Directories lane's "Directory threads" disclosure is an 11px
+    // The Directories lane's "Unpinned" disclosure is an 11px
     // uppercase label, which left the button 13px tall — under the floor,
     // with 23px of safe clickable space between the rows above and below it.
     // Pinned because the CSS comment says "do not trade this back for
@@ -608,7 +608,7 @@ describe("Tangerine Terminal theme contract", () => {
     expect(extractRuleBody(css, ".directory-row__header")).toMatch(/\btop:\s*0;/);
   });
 
-  it("sticks the Directory threads divider under its project header", () => {
+  it("sticks the Unpinned divider under its project header", () => {
     // With a long project open, the disclosure that closes it scrolled away
     // with the first rows and was lost among 150 others. It sticks at the
     // header's measured height, opaque and as wide as the header so rows
@@ -628,6 +628,32 @@ describe("Tangerine Terminal theme contract", () => {
       Number(/\bz-index:\s*(\d+);/.exec(extractRuleBody(css, rule))?.[1]);
     expect(zIndex(".directory-row__thread-divider")).toBeLessThan(zIndex(".directory-row__header"));
     expect(zIndex(".directory-row__thread-divider")).toBeGreaterThan(zIndex(".thread-row__subthread-toggle"));
+    // A target row partly under the stuck divider or the header keeps its
+    // insertion line and nest ring there: the bands paint over them.
+    for (const indicator of [
+      ".thread-row-shell.is-drop-target-before::before,\n.thread-row-shell.is-drop-target-after::after",
+      ".thread-row-shell.is-drop-target-inside::after",
+    ]) {
+      expect(zIndex(indicator)).toBeLessThan(zIndex(".directory-row__thread-divider"));
+    }
+  });
+
+  it("sticks the Unpinned divider to the lane's bottom edge while the pins run past", () => {
+    // In a project with 100+ pins the Unpinned section, open or closed,
+    // was hundreds of rows down. The divider also sticks to the bottom.
+    // A sticky box stops short of the scroller's end pad, which left a
+    // strip of pins showing under the rail, so the inset cancels the pad
+    // the lane itself declares.
+    const list = extractRuleBody(css, ".directory-list");
+    const divider = extractRuleBody(css, ".directory-row__thread-divider");
+    expect(list).toMatch(/--directory-list-end-pad:\s*16px;/);
+    expect(list).toMatch(/\bpadding-bottom:\s*var\(--directory-list-end-pad\);/);
+    expect(divider).toMatch(/\bbottom:\s*calc\(-1 \* var\(--directory-list-end-pad, 0px\)\);/);
+    // Keyboard focus scrolled to the bottom edge must clear the stuck
+    // divider: a headless Tab walk through 60 pins left 4 focused rows
+    // partly behind it without this.
+    const dividerHeight = Number(/\bmin-height:\s*(\d+)px;/.exec(divider)?.[1]);
+    expect(list).toMatch(new RegExp(`\\bscroll-padding-bottom:\\s*${dividerHeight}px;`));
   });
 
   it("does not leave unresolved theme token references in app.css", () => {
@@ -650,6 +676,8 @@ describe("Tangerine Terminal theme contract", () => {
       "directory-row-header-height",
       "directory-thread-row-gap",
       "directory-thread-divider-margin",
+      // The Directories lane's end pad — defined on `.directory-list`.
+      "directory-list-end-pad",
       // Pane resize seams — defined on the two resize handles, not `:root`.
       // How far the 11px hit band reaches over the scrolling neighbour's
       // edge; both seams read it so their geometry cannot drift apart.
@@ -989,7 +1017,7 @@ describe("Tangerine Terminal theme contract", () => {
     }
     const settled = extractRuleBody(
       css,
-      ".managed-progress--ok,\n.managed-progress--error,\n.managed-progress--notice",
+      ".progress-strip--ok,\n.progress-strip--error,\n.progress-strip--notice",
     );
     expect(settled).toContain("border-color: var(--border-subtle);");
     expect(settled).toContain("background: var(--bg-panel-elevated);");
@@ -2399,7 +2427,7 @@ describe("Tangerine Terminal theme contract", () => {
       expect(directoriesDivider).toContain(fragment);
     }
 
-    // The Directory threads disclosure reuses the divider primitive.
+    // The Unpinned disclosure reuses the divider primitive.
     // A late `font:` shorthand would reset the inherited 11px divider
     // size to the sidebar row size, making this label visibly oversized.
     const directoryThreadsDivider = extractRuleBody(
@@ -3631,6 +3659,21 @@ describe("color theme contract", () => {
     }
   });
 
+  it("keeps each accent ramp step visible", () => {
+    // Hover and pressed states swap --accent for --accent-strong (the
+    // incident explorer's token bars). Retuning --accent alone in Latte left
+    // the pair 1.007:1 apart, so the swap drew nothing. The tightest designed
+    // step is Phosphor's 1.030:1.
+    const RAMP_STEP_FLOOR = 1.025;
+    for (const [name, theme] of Object.entries(themes)) {
+      const color = (token: string): string => paint(theme, theme[token], "#000000");
+      expect(contrastRatio(color("accent"), color("accent-strong")), `${name}: accent to strong`)
+        .toBeGreaterThanOrEqual(RAMP_STEP_FLOOR);
+      expect(contrastRatio(color("accent-strong"), color("accent-bright")), `${name}: strong to bright`)
+        .toBeGreaterThanOrEqual(RAMP_STEP_FLOOR);
+    }
+  });
+
   it("keeps borrowed palettes on their upstream colors unless AA moves them", () => {
     // Each token starts from Catppuccin's own color. One that clears its
     // floor there keeps it; one that fails moves by lightness only, so it
@@ -3747,13 +3790,30 @@ describe("color theme contract", () => {
     // Thread rows hover in the sidebar and the panel, and secondary buttons
     // and cards sit raised on the panel. A hover or raised token equal to
     // the surface under it draws nothing, which is how both Solarized
-    // themes first shipped.
-    for (const [name, theme] of Object.entries(themes)) {
+    // themes first shipped. A hover one step off the surface draws nothing
+    // either: Catppuccin Latte's thread rows hovered at 1.02:1 in the
+    // sidebar, and Tangerine light's at 1.036:1. Every other theme's hover
+    // steps at least 1.048:1.
+    const HOVER_STEP_FLOOR = 1.04;
+    const root = extractRootTokens(css);
+    const hovered = {
+      "tangerine-dark": root,
+      "tangerine-light": {
+        ...root,
+        ...extractTokensForSelector(css, ':root[data-theme="light"]'),
+      },
+      ...themes,
+    };
+    for (const [name, theme] of Object.entries(hovered)) {
       const surface = (token: string): string => paint(theme, theme[token], "#000000");
-      expect(surface("bg-panel-hover"), `${name}: hover on the panel`)
-        .not.toBe(surface("bg-panel"));
-      expect(surface("bg-panel-hover"), `${name}: hover in the sidebar`)
-        .not.toBe(surface("bg-sidebar"));
+      expect(
+        contrastRatio(surface("bg-panel-hover"), surface("bg-panel")),
+        `${name}: hover on the panel`,
+      ).toBeGreaterThanOrEqual(HOVER_STEP_FLOOR);
+      expect(
+        contrastRatio(surface("bg-panel-hover"), surface("bg-sidebar")),
+        `${name}: hover in the sidebar`,
+      ).toBeGreaterThanOrEqual(HOVER_STEP_FLOOR);
       expect(surface("bg-panel-elevated"), `${name}: raised on the panel`)
         .not.toBe(surface("bg-panel"));
     }

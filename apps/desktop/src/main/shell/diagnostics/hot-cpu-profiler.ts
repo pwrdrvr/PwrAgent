@@ -482,7 +482,7 @@ export class HotCpuProfiler {
         };
         this.logger.warn("[pwragent:hot-cpu] hot CPU detected after profile cap reached", detail);
         const offer = this.rearmableCapture;
-        this.onPostCapHotCpu?.({
+        const warning: HotCpuPostCapEvent = {
           captureCount: this.profileCount,
           capturedAt,
           sessionId: this.session.id,
@@ -494,7 +494,9 @@ export class HotCpuProfiler {
               sessionDirectoryName: offer.sessionDirectoryName,
             },
           } : {}),
-        });
+        };
+        if (offer) this.pendingRearm = { ...offer, postCapWarning: warning };
+        this.onPostCapHotCpu?.(warning);
         await this.session.appendEvent({ capturedAt, type: "profile-cap-warning", detail });
       } else if (!this.stopped && this.profileCount < this.captureCap) {
         await this.maintainRecording(capturedAtMs);

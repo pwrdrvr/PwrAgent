@@ -1211,6 +1211,8 @@ export type AppServerThreadPlanEntry = {
   turn?: AppServerThreadTurnMetadata;
 };
 
+export type PinnedBranchReviewVerdict = "clear" | "findings" | "inconclusive";
+
 export type AppServerThreadReviewEntry = {
   type: "review";
   id: string;
@@ -1235,6 +1237,8 @@ export type AppServerThreadReviewEntry = {
    */
   context?: AppServerReviewContext;
   output?: AppServerReviewOutput;
+  /** Owner proof paired with the terminal artifact for restart recovery. */
+  pinnedBranchReview?: { attemptId: string; verdict: PinnedBranchReviewVerdict };
   turn?: AppServerThreadTurnMetadata;
 };
 
@@ -3370,6 +3374,14 @@ export type AppServerNotification =
       params: {
         action: ScheduledThreadAction;
       };
+    }
+  | {
+      /**
+       * The owner's agent notices changed: one was delivered, dismissed,
+       * scheduled or cancelled. Windows re-read the snapshot.
+       */
+      method: "agentNotifications/updated";
+      params: { threadId?: string };
     }
   | {
       method: "thread/reactions/updated";

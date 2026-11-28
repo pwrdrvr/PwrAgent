@@ -28,6 +28,7 @@ import { getMainLogger } from "../log";
 /** Electron implements the owner contracts; owner modules never import this file. */
 export function createDesktopOwnerHostServices(): OwnerHostServices {
   return {
+    disableAutomaticCheckoutHibernation: !app.isPackaged,
     createComputerUseRuntime: (env) => new ComputerUseRuntime({
       codexHome: () => env().CODEX_HOME || resolveDefaultCodexHome(),
       executorId: () => env().BROWSER_USE_ACCESS_EXECUTOR_ID,

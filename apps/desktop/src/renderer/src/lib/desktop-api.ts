@@ -1,4 +1,5 @@
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
+import type { FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import type { AgentPreset, ManageAgentPresetsRequest } from "@pwragent/shared/contracts/agent-presets";
 import type { ClaudeGatewayRequest, ClaudeGatewayResponse } from "@pwragent/shared/contracts/claude-gateway";
 import type { DecisionModelListing, DecisionProviderId, DecisionProvidersReadiness } from "@pwragent/shared/decision-models";
@@ -170,6 +171,7 @@ import type {
 import type { HotCpuFinalCaptureFailedEvent, HotCpuPostCapEvent, HotCpuProfileCapturedEvent, HotCpuRearmableCapture, RearmHotCpuProfileRequest } from "../../../shared/hot-cpu-profile";
 import type { ManagedGrokSignatureRejectedEvent } from "../../../shared/managed-grok-signature";
 import type { ManagedRuntimeProgress } from "../../../shared/managed-runtime-progress";
+import type { CodexUserUpdateState } from "../../../shared/codex-user-update";
 import type {
   PwrSuiteAppId,
   PwrSuiteInstallerActionResult,
@@ -1540,6 +1542,10 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   /** Opens or raises Resources; `focus` selects one resource there. */
   openResourceCheckoutsWindow?: (focus?: ResourceCheckoutsWindowFocus) => Promise<void>;
   openResourceCheckoutThread?: (thread: ResourceThreadRef) => Promise<void>;
+  openFactoryWindow?: () => Promise<void>;
+  listFactoryProjects?: () => Promise<FactoryProjectOption[]>;
+  readFactoryProject?: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
+  openFactoryThread?: (reference: string) => Promise<void>;
   readResourceCheckouts?: () => Promise<ResourceCheckoutsSnapshot>;
   /** Marker event; re-read with `readResourceCheckouts`. */
   onResourceCheckoutsChanged?: (
@@ -1563,6 +1569,12 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   cancelScheduledThreadAction?: (
     request: ScheduledThreadActionIdRequest,
   ) => Promise<ScheduledThreadActionMutationResponse>;
+  /** Read, dismiss or cancel the agent notices of this window's owner. */
+  manageAgentNotifications?: (
+    request: import("@pwragent/shared/contracts/scheduled-thread-actions").ManageAgentNotificationsRequest,
+  ) => Promise<import("@pwragent/shared/contracts/scheduled-thread-actions").ManageAgentNotificationsResponse>;
+  /** A peer's agent notices changed; read the window's notices again. */
+  onAgentNotificationsChanged?: (callback: () => void) => () => void;
   sendScheduledThreadActionNow?: (
     request: ScheduledThreadActionIdRequest,
   ) => Promise<ScheduledThreadActionMutationResponse>;
@@ -2250,6 +2262,13 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   ) => () => void;
   /** The current progress of each running managed download, for a window that opened mid-download. */
   readManagedRuntimeProgress?: () => Promise<ManagedRuntimeProgress[]>;
+  /** Whether a newer stock Codex is out, and any update this machine is running. */
+  readCodexUserUpdate?: () => Promise<CodexUserUpdateState>;
+  /** Run the offered Codex update; progress arrives through `onCodexUserUpdate`. */
+  startCodexUserUpdate?: () => Promise<CodexUserUpdateState>;
+  onCodexUserUpdate?: (
+    callback: (state: CodexUserUpdateState) => void,
+  ) => () => void;
   /**
    * Subscription for main → renderer appearance broadcasts. Fired
    * whenever the user changes theme or density in Settings → the

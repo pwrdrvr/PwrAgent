@@ -27,16 +27,15 @@ import {
   Fragment,
   useCallback,
   useEffect,
-  lazy,
   useMemo,
   useRef,
   useState,
-  Suspense,
   type ComponentProps,
   type Dispatch,
   type SetStateAction,
   type CSSProperties,
   type MouseEvent as ReactMouseEvent,
+  type ReactNode,
 } from "react";
 import type {
   MoveThreadToMainCheckoutResponse,
@@ -246,11 +245,6 @@ import {
   collectThreadImageGallery,
   threadGalleryImageMatches,
 } from "./thread-image-gallery";
-
-const LazyThreadTerminalPanel = lazy(async () => {
-  const module = await import("./ThreadTerminalPanel");
-  return { default: module.ThreadTerminalPanel };
-});
 
 const noop = (): void => {};
 
@@ -732,6 +726,14 @@ function activityHasFileDiff(entry: AppServerThreadActivityEntry | undefined): b
 }
 
 export type ThreadViewProps = {
+  /**
+   * Replaces "Select a thread" while no thread, launchpad or fork is shown.
+   * App passes the agent setup here when the profile has no agent, so an
+   * empty window always shows its next step.
+   */
+  emptyContent?: ReactNode;
+  /** Header title for the empty state; "Pick a Thread" by default. */
+  emptyTitle?: string;
   activeFederationOwnerLabel?: string;
   activeFederationTarget?: FederationRemoteTarget;
   activeTurnId?: string;
@@ -741,6 +743,7 @@ export type ThreadViewProps = {
    * component's unmounts. See `useIntegratedTerminals`.
    */
   terminals: IntegratedTerminalsController;
+  terminalSlotRef?: (slot: HTMLDivElement | null) => void;
   addOptimisticReviewEntry?: (displayText: string) => string;
   bindOptimisticReviewEntryToTurn?: (id: string, turnId: string) => void;
   beginReviewSubmission?: () => (() => void) | undefined;
@@ -751,6 +754,7 @@ export type ThreadViewProps = {
   bindOptimisticUserMessageToTurn?: (id: string, turnId: string) => void;
   backendError?: string;
   backends: BackendSummary[];
+  onRequestAntigravityQuota?: () => void;
   applications?: DesktopApplicationsSnapshot;
   codexFastAllowed?: boolean;
   providerModelDefaults?: Record<string, DesktopProviderModelDefaults>;
@@ -928,6 +932,7 @@ export type ThreadViewProps = {
    * window chrome; App always supplies them.
    */
   contextRailPinned?: boolean;
+  onToggleContextRail?: () => void;
   onContextRailPinnedChange?: (pinned: boolean) => void;
   activeContextTab?: ContextTabId;
   onActiveContextTabChange?: (tab: ContextTabId) => void;
@@ -1331,10 +1336,6 @@ export function ThreadView(props: ThreadViewProps) {
       parts,
     };
   }, [launchpadSubmittedInput, submittedCreation?.input, submittedCreation?.submittedAt]);
-  // Terminal state is owned by `useIntegratedTerminals` up in App, mirroring
-  // the main process's registry. It cannot live here: ThreadView unmounts on
-  // search and on any refresh that flips `threadDetailPending`, which used to
-  // orphan every running PTY.
   const terminals = props.terminals;
   const [launchpadMaterializeError, setLaunchpadMaterializeError] =
     useState<string>();
@@ -3818,7 +3819,11 @@ export function ThreadView(props: ThreadViewProps) {
             pinned rail's width whenever a thread or launchpad replaced the
             empty state, and the composer rewrapped as the column narrowed
             under it. */}
-        {emptyView ? (
+        {emptyView && props.emptyContent ? (
+          <div key="empty" className="thread-empty-state thread-empty-state--setup">
+            {props.emptyContent}
+          </div>
+        ) : emptyView ? (
           <div key="empty" className="thread-empty-state">
             <div className="thread-empty-state__content">
               <p className="eyebrow">Thread detail</p>
@@ -3875,21 +3880,15 @@ export function ThreadView(props: ThreadViewProps) {
                   }}
                 />
               ) : null}
-              {threadView ? [...new Set(terminals.panes.map((pane) => JSON.stringify([pane.threadKey, pane.remote?.instanceId ?? "local"])))].map((panelKey) => {
-                const panes = terminals.panes.filter((pane) => JSON.stringify([pane.threadKey, pane.remote?.instanceId ?? "local"]) === panelKey);
-                const first = panes[0]!;
-                return <Suspense key={panelKey} fallback={null}>
-                  <LazyThreadTerminalPanel desktopApi={props.desktopApi} terminals={terminals} threadKey={first.threadKey}
-                    panes={panes} visible={first.threadKey === selectedThreadKey
-                      && first.remote?.instanceId === selectedThreadTerminalRemote?.instanceId
-                      && terminals.isPanelOpen(first.threadKey)} />
-                </Suspense>;
-              }) : null}
+              {threadView && props.terminalSlotRef ? (
+                <div className="thread-terminal-slot" ref={props.terminalSlotRef} />
+              ) : null}
             </div>
             <ThreadContextPanel
               activeTab={activeContextTab}
               backendError={props.backendError}
               backends={props.backends}
+              onRequestAntigravityQuota={props.onRequestAntigravityQuota}
               ownerBackends={peerOwnerTarget ? peerOwnerSummaries.backends : undefined}
               desktopApi={props.desktopApi}
               onOpenAutomations={props.onOpenAutomations}
@@ -4263,7 +4262,7 @@ function renderThreadViewHeader({
       sidebarOpen: !sidebarHidden,
       railOpen: contextRailPinned,
       onToggleSidebar,
-      onToggleRail: () => onContextRailPinnedChange(!contextRailPinned),
+      onToggleRail: props.onToggleContextRail ?? (() => onContextRailPinnedChange(!contextRailPinned)),
     },
     masthead: props.mastheadActions,
     history: props.historyNav,
@@ -4332,7 +4331,7 @@ function renderThreadViewHeader({
       title="Forking thread"
     />
   ) : emptyView ? (
-    <ThreadPlaceholderHeader {...headerChrome} title="Pick a Thread" />
+    <ThreadPlaceholderHeader {...headerChrome} title={props.emptyTitle ?? "Pick a Thread"} />
   ) : composerLaunchpad ? (
     <ThreadPlaceholderHeader
       {...headerChrome}

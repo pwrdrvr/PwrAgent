@@ -5460,7 +5460,7 @@ script = "printf setup"
     }
   });
 
-  it("persists a confirmed Default Access handoff cwd as a trusted directory", async () => {
+  it.each(["approve", "cancel"] as const)("persists a Default Access handoff cwd only after approval (%s)", async (decision) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-handoff-cwd-trust-"));
     const parentPath = path.join(root, "parent-project");
     const repoPath = path.join(root, "trusted-project");
@@ -5515,6 +5515,7 @@ script = "printf setup"
         overlayStore,
         threadTitleGenerationService: null,
       });
+      onTestFinished(() => registry.close());
       const events: AgentEvent[] = [];
       const unsubscribe = registry.onEvent((event) => {
         events.push(event);
@@ -5531,23 +5532,19 @@ script = "printf setup"
         },
       });
 
-      const responsePromise = codexClient.emitRequest({
-        method: "item/tool/call",
-        params: {
-          threadId: "ordinary-thread",
-          turnId: "turn-1",
-          callId: "call-1",
-          requestId: "call-1",
-          namespace: "pwragent",
-          tool: "handoff_task",
-          arguments: {
-            task: "Investigate the trusted project.",
-            title: "Trusted project handoff",
-            workspaceMode: "project_local",
-            cwd: repoPath,
-          },
+      const controller = new AbortController();
+      const identity = { backend: "codex" as const, threadId: "ordinary-thread" };
+      const responsePromise = registry.handoffResearchWorker({
+        operation: "handoff_task",
+        context: { ...identity, turnId: "turn-1", callId: "call-1" },
+        signal: controller.signal,
+        args: {
+          task: "Investigate the trusted project.",
+          title: "Trusted project handoff",
+          workspaceMode: "project_local",
+          cwd: repoPath,
         },
-      } as AppServerPendingRequestNotification);
+      }, () => undefined);
 
       await vi.waitFor(() => {
         expect(
@@ -5564,6 +5561,20 @@ script = "printf setup"
           >;
         } => event.notification.method === "item/tool/requestUserInput",
       )!.notification;
+      const realRepoPath = expectedDir(await realpath(repoPath));
+      if (decision === "cancel") {
+        controller.abort();
+        await expect(responsePromise).resolves.toMatchObject({ ok: false, error: { code: "forbidden" } });
+        expect(registry.getPendingRequestForThread(identity)).toBeUndefined();
+        expect(codexClient.lastStartThreadParams).toBeUndefined();
+        await expect(overlayStore.getDirectoryLaunchpad({ directoryKey: `directory:${realRepoPath}` })).resolves.toBeUndefined();
+        await vi.waitFor(() => expect(events.map(({ notification }) => notification)).toContainEqual({
+          method: "serverRequest/resolved",
+          params: { threadId: identity.threadId, turnId: "turn-1", requestId: inputRequest.params.requestId },
+        }));
+        unsubscribe();
+        return;
+      }
       await registry.submitServerRequest({
         backend: "codex",
         threadId: "ordinary-thread",
@@ -5580,8 +5591,7 @@ script = "printf setup"
 
       const response = await responsePromise;
 
-      expect(response).toMatchObject({ success: true });
-      const realRepoPath = expectedDir(await realpath(repoPath));
+      expect(response).toMatchObject({ ok: true });
       expect(codexClient.lastStartThreadParams?.cwd).toBe(realRepoPath);
       await expect(
         overlayStore.getDirectoryLaunchpad({

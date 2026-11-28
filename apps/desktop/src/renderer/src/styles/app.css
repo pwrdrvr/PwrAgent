@@ -336,7 +336,7 @@
   --brand-mark-plate: #ffffff;
   --theme-swatch-tangerine-light-app: #ffffff;
   --theme-swatch-tangerine-light-sidebar: #f7f4ef;
-  --theme-swatch-tangerine-light-accent: #b74c00;
+  --theme-swatch-tangerine-light-accent: #b54a00;
   --theme-swatch-tangerine-light-text: #1a1612;
   --theme-swatch-catppuccin-mocha-app: #1e1e2e;
   --theme-swatch-catppuccin-mocha-sidebar: #181825;
@@ -344,7 +344,7 @@
   --theme-swatch-catppuccin-mocha-text: #cdd6f4;
   --theme-swatch-catppuccin-latte-app: #eff1f5;
   --theme-swatch-catppuccin-latte-sidebar: #e6e9ef;
-  --theme-swatch-catppuccin-latte-accent: #983801;
+  --theme-swatch-catppuccin-latte-accent: #953500;
   --theme-swatch-catppuccin-latte-text: #343648;
   --theme-swatch-solarized-dark-app: #002b36;
   --theme-swatch-solarized-dark-sidebar: #073642;
@@ -399,7 +399,7 @@
    on a light surface is darker:
 
      dark   #ff8a1f -> #ffa33d -> #ffb35c   (emphasis = lightness)
-     light  #b74c00 -> #b34a00 -> #a35200   (emphasis = depth)
+     light  #b54a00 -> #b14900 -> #984b00   (emphasis = depth)
 
    The original light palette flipped --accent-strong but left --accent-bright
    travelling the dark-theme direction, which left ~100 `color: var(--accent-
@@ -416,23 +416,29 @@
    "Darkest background" includes ACCENT-TINTED surfaces, not just the flat
    --bg-* tokens. 34 rules pair `background: var(--accent-soft)` (12% accent)
    with `color: var(--accent-bright)`, and that composite is darker than
-   --bg-panel-hover: over a hovered row it lands at #eddccc. --accent-bright
-   is therefore floored against the tint (4.64:1 there) rather than against
-   the flat surface (5.45:1), which is why it sits darker than a
+   --bg-panel-hover: over a hovered row it lands at #ebdaca. --accent-bright
+   is therefore floored against the tint (4.61:1 there) rather than against
+   the flat surface (5.43:1), which is why it sits darker than a
    flat-surface-only reading would suggest.
+
+   HOVER STEP. --bg-panel-hover sits 1.055:1 off the sidebar. It was #f4f0e8
+   at 1.036:1, too close for a hovered thread row to read, and moved to
+   #f2eee6. Every token measured on it moved by the least OKLCH lightness
+   that kept its worst case where it was (or at 4.55:1 for text), so the
+   figures here and in the list below are against the new hover.
 
    NOT COVERED — pre-existing light-theme debt this pass did NOT fix. Do not
    read the block below as uniformly AA-clean:
-     --accent on --accent-soft            3.88-4.39  (7 rules: 6 onboarding
+     --accent on --accent-soft            3.91-4.4   (7 rules: 6 onboarding
                                           wizard + .launchpad-pending__status.
                                           Darkening --accent to fix it would
                                           cost the brand mark more than it is
                                           worth — move those rules to
                                           --accent-bright instead.)
-     --status-warning  #a86b00            3.87       (16 `color:` rules)
-     --info-teal       #0e9b95            3.01       (1 rule)
-     --text-subtle     rgba(26,22,18,.42) 2.38       (3 rules)
-     --status-ok       #2e7d3c            4.49       (2 rules, marginal)
+     --status-warning  #a66900            3.91       (16 `color:` rules)
+     --info-teal       #089993            3.03       (1 rule)
+     --text-subtle     rgba(26,22,18,.43) 2.71       (3 rules)
+     --status-ok       #2c7b3b            4.53       (2 rules, marginal)
 
    apps/desktop/e2e/a11y.spec.ts gates light as well as dark, but it only
    proves the surfaces it drives — the onboarding wizard is not one of them.
@@ -451,7 +457,7 @@
   --bg-sidebar: #f7f4ef;
   --bg-panel: #fdfcfa;
   --bg-panel-elevated: #ffffff;
-  --bg-panel-hover: #f4f0e8;
+  --bg-panel-hover: #f2eee6;
   --bg-row-active: #fff5e9;
   --bg-input: #ffffff;
 
@@ -466,10 +472,10 @@
      47% to 42% lightness. The old value cleared AA only against pure
      white (4.34:1) and missed on every tinted surface it actually paints
      on — 4.23:1 on --bg-panel (the six .context-grid dt thread-info
-     labels), 3.96:1 on the sidebar, 3.82:1 on a hovered row. Now 4.55:1
-     at worst. */
-  --text-muted: #736c64;
-  --text-subtle: rgba(26, 22, 18, 0.42);
+     labels), 3.96:1 on the sidebar, 3.82:1 on a hovered row. Now 4.61:1
+     at worst, on the hover. */
+  --text-muted: #716a62;
+  --text-subtle: rgba(26, 22, 18, 0.43);
 
   /* Accent — darker Tangerine variants for contrast on white. The three
      derived accent-soft / -border / -shadow are color-mix() of --accent
@@ -479,16 +485,14 @@
      Hue and saturation are held at the original values (25deg / 30deg,
      fully saturated) so this stays the same tangerine; only lightness
      moves. See the ramp-direction note in the block comment above.
-     Worst-case ratios: accent 4.57:1 and strong 4.74:1 against
-     --bg-panel-hover, the darkest flat surface (strong's value is
-     unchanged — it already cleared AA and still lands between the other
-     two). --accent-bright is floored against the --accent-soft tint
-     instead, at 4.64:1, because that is where 34 of its rules put it;
-     on flat surfaces it reads 5.45:1. White --accent-on /
-     --button-text on an --accent fill is 5.19:1. */
-  --accent: #b74c00;
-  --accent-strong: #b34a00;
-  --accent-bright: #994c00;
+     Worst-case ratios: accent 4.60:1 and strong 4.75:1 against
+     --bg-panel-hover, the darkest flat surface. --accent-bright is floored
+     against the --accent-soft tint instead, at 4.61:1, because that is
+     where 34 of its rules put it; on flat surfaces it reads 5.43:1. White
+     --accent-on / --button-text on an --accent fill is 5.32:1. */
+  --accent: #b54a00;
+  --accent-strong: #b14900;
+  --accent-bright: #984b00;
   /* Light foreground on the darker light-theme accent fill. */
   --accent-on: #ffffff;
   --focus-ring: var(--accent);
@@ -528,10 +532,10 @@
   --info-text: #1a4f8a;
 
   /* Status indicators — darker for visibility on light. */
-  --status-ok: #2e7d3c;
-  --status-warning: #a86b00;
+  --status-ok: #2c7b3b;
+  --status-warning: #a66900;
   --status-suspended: #6b6660;
-  --status-error: #a8472a;
+  --status-error: #a64528;
   --context-moon-umbra: var(--text-primary);
   --usage-series-1: var(--accent);
   --usage-series-2: #2f64a8;
@@ -543,10 +547,10 @@
   /* A verdict is a figure the operator reads, not an 8px pip, and
      --status-warning is 4.0:1 on the rail card here. This amber is 5.0:1.
      The other savings tokens follow their base tokens into this theme. */
-  --savings-over: #945c00;
+  --savings-over: #925a00;
   /* The same amber for any warning read as text: 4.7:1 on the warning chip,
      where --status-warning is 3.8:1. */
-  --status-warning-text: #945c00;
+  --status-warning-text: #925a00;
 
   /* Button text on accent flips: white reads better on the darker
      light-theme accent (vs. near-black on the brighter dark-theme one). */
@@ -589,7 +593,7 @@
   --danger-base: #8a1f12;
 
   /* One-off accent colors — darker variants for light surface. */
-  --info-teal: #0e9b95;
+  --info-teal: #089993;
   --brand-purple: #6a4ba8;
   --danger-text-light: #b03517;
 }
@@ -752,7 +756,11 @@
   --bg-sidebar: #e6e9ef;
   --bg-panel: #eff1f5;
   --bg-panel-elevated: #f7f8fa;
-  --bg-panel-hover: #e4e7ed;
+  /* Between mantle and crust, 1.06:1 off the sidebar. The earlier #e4e7ed
+     sat 1.02:1 off it, so a hovered thread row drew nothing there. Every
+     text and mark token below was retuned to its floor against this hover
+     (and the accent tints over it), so darkening it means moving them. */
+  --bg-panel-hover: #dfe3ea;
   --bg-row-active: #f1e3de;
   --bg-input: #f7f8fa;
 
@@ -760,17 +768,20 @@
   --border-subtle: color-mix(in srgb, var(--text-primary) 9%, transparent);
   --border-strong: color-mix(in srgb, var(--text-primary) 18%, transparent);
 
-  /* Text: subtext0 needs AA (#53566b at the floor), which leaves no room
-     between it and Catppuccin's text, so primary darkens to keep a ladder. */
+  /* Text: subtext0 needs AA (#515363 at the floor, set by the accent tint
+     over hover), which leaves no room between it and Catppuccin's text, so
+     primary darkens to keep a ladder. */
   --text-primary: #343648;
   --text-secondary: #454756;
-  --text-muted: #545666;
-  --text-subtle: color-mix(in srgb, var(--text-primary) 79%, transparent);
+  --text-muted: #515363;
+  --text-subtle: color-mix(in srgb, var(--text-primary) 80%, transparent);
 
   /* Accent: Peach */
-  --accent: #983801;
-  --accent-strong: #933601;
-  --accent-bright: #8e3401;
+  --accent: #953500;
+  /* The ramp steps 1.048:1 each way; moving --accent alone collapses it
+     onto --accent-strong, which the incident explorer's hover relies on. */
+  --accent-strong: #903300;
+  --accent-bright: #8b3100;
   /* Peach is 2.6:1 as text on base, so text and marks take a darker
      orange; fills keep Catppuccin's peach under dark ink (6.3:1). */
   --accent-fill: #fe640b;
@@ -805,33 +816,33 @@
   --danger-base: #d20f39;
   --danger-soft: color-mix(in srgb, var(--danger-base) 24%, transparent);
   --danger-border: color-mix(in srgb, var(--danger-base) 45%, transparent);
-  --danger-text: #86001f;
-  --danger-text-light: #b1012b;
+  --danger-text: #82001c;
+  --danger-text-light: #ac0027;
   --success-soft: color-mix(in srgb, #40a02b 18%, transparent);
   --success-border: color-mix(in srgb, #40a02b 32%, transparent);
-  --success-text: #245918;
+  --success-text: #225716;
   --info-soft: color-mix(in srgb, #1e66f5 16%, transparent);
   --info-border: color-mix(in srgb, #1e66f5 28%, transparent);
-  --info-text: #0841b4;
-  --info-teal: #0f6065;
-  --brand-purple: #6e13e6;
+  --info-text: #053eb1;
+  --info-teal: #0c5e63;
+  --brand-purple: #6c0ce3;
 
   /* Status */
-  --status-ok: #28631b;
+  --status-ok: #256018;
   /* Dots, strokes, and meters take Catppuccin's yellow at the 3:1 mark floor,
      measured against the selected row (#f1e3de) as well. Warning text keeps
      the darker amber. At text strength the PR chip's pending dot read as the
      closed dot. */
-  --status-warning: #be6f00;
-  --status-error: #b1012b;
-  --status-suspended: #7c8297;
-  --status-warning-text: #7d4c00;
+  --status-warning: #bc6d00;
+  --status-error: #ac0027;
+  --status-suspended: #7a7f94;
+  --status-warning-text: #7a4900;
   --savings-over: var(--status-warning-text);
   --usage-series-1: var(--accent);
   --usage-series-2: #1e66f5;
-  --usage-series-3: #179097;
+  --usage-series-3: #148e95;
   --usage-series-4: #8839ef;
-  --usage-series-5: #b67418;
+  --usage-series-5: #b37214;
 }
 
 :root[data-color-theme="solarized-dark"] {
@@ -1773,7 +1784,12 @@
   padding-left: 8px;
 }
 
-.pr-rollup-popover__item:hover,
+/* Hover is a neutral wash; the accent belongs to the keyboard-focused row
+   and the menu target, which the pointer does not move. */
+.pr-rollup-popover__item:hover:not(.is-menu-target) {
+  background: var(--surface-overlay-hover);
+}
+
 .pr-rollup-popover__item:has(.pr-rollup-popover__row:focus-visible) {
   background: var(--accent-soft);
 }
@@ -3825,6 +3841,9 @@ textarea,
   margin-top: 2px;
   color: var(--text-muted);
   font: 500 11px/1.35 var(--font-sans, sans-serif);
+  /* The subline can be an account URL (a Feishu tenant), which has no space
+     to wrap at; without this it ran out of the popover. */
+  overflow-wrap: anywhere;
 }
 
 .messaging-status-popover__details {
@@ -5323,6 +5342,149 @@ textarea,
      Leave the ring to `:focus-visible`. */
 }
 
+/* Agent notices (`notify_operator`): the bell shows only while a notice is
+   unread or scheduled. Its count is unread notices, on the accent fill. */
+.agent-notifications {
+  position: relative;
+  display: inline-flex;
+}
+
+.sidebar__icon-button.agent-notifications-button {
+  position: relative;
+}
+
+.agent-notifications__count {
+  position: absolute;
+  top: 1px;
+  right: 0;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 7px;
+  background: var(--accent-fill);
+  color: var(--accent-on);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 14px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.agent-notifications__popover {
+  position: fixed;
+  z-index: 60;
+  width: 360px;
+  max-width: calc(100vw - 32px);
+  max-height: min(480px, calc(100vh - 80px));
+  overflow-y: auto;
+  padding: 6px 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+  box-shadow: var(--shadow-popover);
+  color: var(--text-primary);
+  text-align: left;
+}
+
+.agent-notifications__popover:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.agent-notifications__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 12px 8px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.agent-notifications__head h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.agent-notifications__group {
+  margin: 10px 12px 4px;
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.agent-notifications__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.agent-notifications__row {
+  display: grid;
+  grid-template-columns: 10px minmax(0, 1fr) auto;
+  column-gap: 8px;
+  align-items: start;
+  padding: 6px 12px;
+}
+
+.agent-notifications__dot {
+  width: 7px;
+  height: 7px;
+  margin-top: 5px;
+  border-radius: 50%;
+  background: var(--text-muted);
+}
+
+.agent-notifications__dot.is-high {
+  background: var(--status-warning);
+}
+
+.agent-notifications__dot.is-read {
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+}
+
+.agent-notifications__text {
+  min-width: 0;
+}
+
+.agent-notifications__title,
+.agent-notifications__meta {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.agent-notifications__title {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 17px;
+}
+
+.agent-notifications__meta {
+  margin-top: 1px;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 16px;
+}
+
+.agent-notifications__acts {
+  display: flex;
+  gap: 4px;
+}
+
+.agent-notifications__act {
+  min-height: 24px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+
 .sidebar__new-thread {
   position: relative;
 }
@@ -5648,6 +5810,145 @@ textarea,
   flex: 1;
   min-height: 0;
   border-bottom: 0;
+}
+
+/* Codex update status at the rail's foot (`CodexUpdatePill`). A neutral
+   strip: the tone lives on the dot, not on the surface. */
+.codex-update-pill {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin: 6px var(--sidebar-masthead-pull) 10px;
+  padding: 6px 6px 6px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--surface-overlay-soft);
+  color: var(--text-primary);
+}
+
+/* From the Update click on, the run is the shared progress strip with its
+   own frame, the same card every download draws. The pill keeps only its
+   place in the rail. */
+.codex-update-pill--run {
+  display: block;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+.codex-update-pill__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+/* A running update holds the Dismiss row's space, so the outcome's buttons
+   do not move the card. */
+.codex-update-pill__actions--reserved {
+  visibility: hidden;
+}
+
+/* Unsized, a `.button` inherits the 16px document default and a 34px
+   height built for dialogs; the rail's foot is smaller. 24px keeps the
+   WCAG 2.2 target size. */
+.button.codex-update-pill__button {
+  min-height: 24px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.codex-update-pill__mark {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 12px;
+  height: 12px;
+}
+
+.codex-update-pill__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--accent);
+}
+
+.codex-update-pill--error .codex-update-pill__dot {
+  background: var(--status-error);
+}
+
+.codex-update-pill__text {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.codex-update-pill__title {
+  overflow: hidden;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.codex-update-pill__description {
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 15px;
+  overflow-wrap: anywhere;
+}
+
+.codex-update-pill__action {
+  flex: 0 0 auto;
+  padding: 3px 8px;
+  border: 1px solid var(--accent-border);
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 16px;
+  cursor: pointer;
+}
+
+.codex-update-pill__action:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.codex-update-pill__action:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.codex-update-pill__dismiss {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.codex-update-pill__dismiss:hover {
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.codex-update-pill__action:focus-visible,
+.codex-update-pill__dismiss:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
 }
 
 .sidebar__scroll-region {
@@ -7194,9 +7495,14 @@ a.button {
   margin-top: 5px;
 }
 
-.stack-display__layer[data-current],
-.stack-display__layer:has(.stack-display__open:hover) {
+.stack-display__layer[data-current] {
   background: var(--accent-soft);
+}
+
+/* Hover is a neutral wash, never the current PR's accent. The current
+   layer keeps its accent under the pointer. */
+.stack-display__layer:not([data-current]):has(.stack-display__open:hover) {
+  background: var(--surface-overlay-hover);
 }
 
 .stack-display__text {
@@ -7813,7 +8119,10 @@ button.stack-display__thread,
   position: absolute;
   right: 8px;
   left: 8px;
-  z-index: 6;
+  /* Under the sticky bands rows scroll beneath (the Unpinned divider, z 5,
+     and the project header, z 6), as `.directory-row__pin-drop-boundary`
+     is: a target row partly behind one keeps its line there. */
+  z-index: 4;
   height: 3px;
   border-radius: 999px;
   background: var(--accent);
@@ -7837,7 +8146,8 @@ button.stack-display__thread,
   content: "";
   position: absolute;
   inset: 0;
-  z-index: 6;
+  /* Under the sticky bands, as the insertion line is. */
+  z-index: 4;
   border: 2px solid var(--accent);
   border-radius: 8px;
   background: color-mix(in srgb, var(--accent) 10%, transparent);
@@ -11016,8 +11326,17 @@ button.stack-display__thread,
 }
 
 .directory-list {
+  /* The lane's end pad, from `.sidebar-list`. A sticky box stops this far
+     above the lane's bottom edge, so the Unpinned divider that sticks
+     there offsets its inset by it and sits flush on the edge. */
+  --directory-list-end-pad: 16px;
   gap: 0;
   padding-top: 0;
+  padding-bottom: var(--directory-list-end-pad);
+  /* Tab into a pinned row at the bottom edge and the browser scrolls it
+     only as far as the edge, behind that stuck divider (its 24px
+     min-height), focus ring and all. Native focus scrolling honours this. */
+  scroll-padding-bottom: 24px;
 }
 
 .directory-row {
@@ -11054,7 +11373,7 @@ button.stack-display__thread,
   display: grid;
   position: sticky;
   top: 0;
-  /* One above the Directory threads divider, which sticks under it and
+  /* One above the Unpinned divider, which sticks under it and
      slides beneath it as its list scrolls out. */
   z-index: 6;
   /* One column: the launchpad cluster no longer owns a lane outside the
@@ -11679,7 +11998,7 @@ button.stack-display__thread,
 
 .directory-row__threads-slot {
   /* `role="listitem"` box around the children of `.directory-row__threads`
-     that are not thread rows: the "Directory threads" disclosure, "Show
+     that are not thread rows: the "Unpinned" disclosure, "Show
      more", and a row's sub-thread list. That container is a `role="list"`
      (its rows carry `role="listitem"` and need it), and a list owns only
      listitem — so a bare <button> or a nested `role="list"` there fails
@@ -11699,7 +12018,12 @@ button.stack-display__thread,
 
 .directory-row__pin-drop-boundary {
   position: relative;
-  z-index: 7;
+  /* Above the rows its append slot reaches up over (and their sub-thread
+     toggles, z 4, which come before it), below the sticky bands that cover
+     rows: the Unpinned divider (z 5) and the project header (z 6). At z 7
+     the Keep at top slot and the append line drew over the header and the
+     stuck divider while the lane scrolled under a held card. */
+  z-index: 4;
   height: 0;
   flex: 0 0 auto;
   /* The list contributes a 2px gap on both sides of this flex item. Cancel
@@ -11847,14 +12171,23 @@ button.stack-display__thread,
   min-height: 24px;
   /* Sticks under its project's header while the project's unpinned rows
      scroll past, so with a long list open the disclosure that closes it is
-     still one click away instead of 150 rows up. Its containing block is
+     still one click away instead of 150 rows up. It also sticks to the
+     bottom of the list while the project's pinned rows run past it, so in
+     a project with hundreds of pins the Unpinned section is one click
+     away from anywhere among them, open or closed. Its containing block is
      `.directory-row__threads` (the slot around it is `display: contents`),
      so it lets go with the last row and slides under the header (z 6).
-     Above the rows' own layers (the sub-thread toggle is z 4). The offset
-     is the header's measured height, published on the section by
-     DirectoriesList; 24px is the summary's floor, for the first frame. */
+     At the bottom it rises no higher than the start of that list, so a
+     project scrolling in from below shows its header, then the divider,
+     and its pins come out from behind the divider as they rise. Above
+     the rows' own layers (the sub-thread toggle is z 4). The top offset is
+     the header's measured height, published on the section by
+     DirectoriesList; 24px is the summary's floor, for the first frame.
+     The selected thread's bottom dock sits above the stuck divider
+     (`stuckBandBottom`). */
   position: sticky;
   top: var(--directory-row-header-height);
+  bottom: calc(-1 * var(--directory-list-end-pad, 0px));
   z-index: 5;
   /* Opaque and as wide as the header: out to the section edges over the
      lane's 8px insets (`.directory-row__threads`), so a selected row's
@@ -11865,8 +12198,23 @@ button.stack-display__thread,
   background: var(--bg-sidebar);
 }
 
-.directory-row__thread-divider:hover:not(:disabled) {
+:root:not([data-native-drag-active]) .directory-row__thread-divider:hover:not(:disabled) {
   color: var(--text-secondary);
+}
+
+/* The drag guard above (`:root[data-native-drag-active] .sidebar button`)
+   makes every sidebar button transparent to hit testing while a card is
+   held. This one is an opaque band stuck over rows, under the header or on
+   the lane's bottom edge, so a transparent divider let a release over it
+   land on the row hidden behind it: a pin moved beside a pin the operator
+   could not see, with its insertion line drawn under the band. It stays
+   hit-testable and takes no drop of its own, stuck or in place: a pin
+   released over it stays put, and an unpinned card pins, as it does
+   anywhere. It neither lights nor shows its pointer while a card is held,
+   so it never reads as a target. */
+:root[data-native-drag-active] .sidebar .directory-row__thread-divider {
+  pointer-events: auto !important;
+  cursor: default;
 }
 
 /* Inside its box, as `.directory-row__summary` does: the band now reaches
@@ -14172,7 +14520,8 @@ button.stack-display__thread,
   -webkit-app-region: no-drag;
 }
 
-.app-update-banner__content {
+.app-update-banner__content,
+.app-update-banner .progress-strip {
   min-width: 0;
   user-select: text;
 }
@@ -14439,6 +14788,18 @@ button.stack-display__thread,
   font-size: 12px;
 }
 
+/* A strip's Try again and the build's own buttons sit in the body, where
+   `.button` would take the 16px document default; size them as the footer's. */
+.codex-version-build .button {
+  justify-self: start;
+  min-height: 24px;
+  padding: 0 9px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
 .quit-blocker-queue__list {
   max-height: min(240px, 40vh);
   overflow-y: auto;
@@ -14677,6 +15038,10 @@ button.stack-display__thread,
   display: flex;
   gap: 8px;
   margin-left: auto;
+}
+
+.app-update-banner__actions--reserved {
+  visibility: hidden;
 }
 
 /* 13px, the card's own body size. Unsized, a `.button` here inherits the
@@ -19935,12 +20300,15 @@ button.stack-display__thread,
 }
 
 /* ------------------------------------------------------------------
-   Managed build progress strip (Codex + Grok). One layout for every phase:
-   state line, track, byte meter, four-step rail. The track copies
+   Download progress strip (`ProgressStrip`): the managed builds (Codex,
+   Grok, Git, Antigravity) and PwrAgent's own update card. One layout for
+   every phase: state line, status line, track, step rail. No row comes or
+   goes, and none changes height, between the first busy phase and the end;
+   a phase change swaps text in place. The track has the measurements of
    `.app-update-banner__track`, so the app keeps one bar language.
    ------------------------------------------------------------------ */
 
-.managed-progress {
+.progress-strip {
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -19954,55 +20322,91 @@ button.stack-display__thread,
   background: color-mix(in srgb, var(--bg-panel-elevated) 94%, var(--accent) 6%);
 }
 
+/* Inside a card that draws its own frame (the update card): the strip
+   brings its rows, not a second border. */
+.progress-strip--flat,
+.progress-strip--flat.progress-strip--ok,
+.progress-strip--flat.progress-strip--error,
+.progress-strip--flat.progress-strip--notice {
+  max-width: none;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
 /* A settled strip is a neutral card: the eyebrow carries ok, error, and
    notice. A tinted fill read as a salmon or beige box in the cool themes.
    The busy strip keeps the accent wash of the bar it shares with the
    update banner. */
-.managed-progress--ok,
-.managed-progress--error,
-.managed-progress--notice {
+.progress-strip--ok,
+.progress-strip--error,
+.progress-strip--notice {
   border-color: var(--border-subtle);
   background: var(--bg-panel-elevated);
 }
 
-.managed-progress__head {
+/* One line, whether or not the tag has arrived: it lands after `checking`,
+   and a wrapping row would grow a line when it did. */
+.progress-strip__head {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
-  gap: 4px 12px;
+  gap: 12px;
+  min-width: 0;
 }
 
-.managed-progress__eyebrow {
+.progress-strip__eyebrow {
+  overflow: hidden;
+  min-width: 0;
   margin: 0;
   color: var(--accent-bright);
   font-size: 11px;
   font-weight: 700;
   line-height: 1.2;
+  text-overflow: ellipsis;
   text-transform: uppercase;
+  white-space: nowrap;
 }
 
-.managed-progress--ok .managed-progress__eyebrow {
+.progress-strip--ok .progress-strip__eyebrow {
   color: var(--success-text);
 }
 
-.managed-progress--error .managed-progress__eyebrow {
+.progress-strip--error .progress-strip__eyebrow {
   color: var(--danger-text);
 }
 
-.managed-progress--notice .managed-progress__eyebrow {
+.progress-strip--notice .progress-strip__eyebrow {
   color: var(--info-text);
 }
 
-.managed-progress__tag {
+.progress-strip__tag {
+  flex: none;
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 600;
-  overflow-wrap: anywhere;
+  line-height: 1.2;
+  white-space: nowrap;
 }
 
-.managed-progress__message {
+/* Every line the slot can show sits in one grid cell; the current one is
+   visible and the rest only hold the cell at the longest one's height. */
+.progress-strip__status {
+  display: grid;
+  min-width: 0;
+}
+
+.progress-strip__status > * {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+
+.progress-strip__reserve {
+  visibility: hidden;
+}
+
+.progress-strip__message {
   margin: 0;
   color: var(--text-secondary);
   font-size: 12px;
@@ -20010,7 +20414,7 @@ button.stack-display__thread,
   overflow-wrap: anywhere;
 }
 
-.managed-progress__track {
+.progress-strip__track {
   display: block;
   overflow: hidden;
   height: 5px;
@@ -20018,7 +20422,7 @@ button.stack-display__thread,
   background: color-mix(in srgb, var(--text-primary) 9%, transparent);
 }
 
-.managed-progress__track i {
+.progress-strip__track i {
   display: block;
   width: 0;
   height: 100%;
@@ -20028,12 +20432,12 @@ button.stack-display__thread,
   transition: width 120ms linear;
 }
 
-.managed-progress__track--full i {
+.progress-strip__track--full i {
   width: 100%;
   background: var(--status-ok);
 }
 
-.managed-progress__track--indeterminate i {
+.progress-strip__track--indeterminate i {
   width: 35%;
   animation: app-update-banner-sweep 1.1s ease-in-out infinite;
   transition: none;
@@ -20042,34 +20446,31 @@ button.stack-display__thread,
 /* Fill the track, dimmed, rather than park a 35% bar that reads as a download
    stuck at 35%: "working, extent unknown". */
 @media (prefers-reduced-motion: reduce) {
-  .managed-progress__track i {
+  .progress-strip__track i {
     transition: none;
   }
 
-  .managed-progress__track--indeterminate i {
+  .progress-strip__track--indeterminate i {
     width: 100%;
     animation: none;
     opacity: 0.5;
   }
 }
 
-.managed-progress__foot {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px 12px;
-}
-
-.managed-progress__meter {
+/* The meter's length changes on every report, so it never wraps. */
+.progress-strip__meter {
+  overflow: hidden;
   margin: 0;
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 11px;
   font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.managed-progress__steps {
+.progress-strip__steps {
   display: flex;
   flex-wrap: wrap;
   gap: 4px 12px;
@@ -20082,20 +20483,20 @@ button.stack-display__thread,
   letter-spacing: 0.04em;
 }
 
-.managed-progress__steps li {
+.progress-strip__steps li {
   white-space: nowrap;
 }
 
-.managed-progress__steps .is-done {
+.progress-strip__steps .is-done {
   color: var(--success-text);
 }
 
-.managed-progress__steps .is-now {
+.progress-strip__steps .is-now {
   color: var(--accent-bright);
   font-weight: 600;
 }
 
-.managed-progress__steps .is-failed {
+.progress-strip__steps .is-failed {
   color: var(--danger-text);
   font-weight: 600;
 }
@@ -28563,6 +28964,8 @@ button.stack-display__thread,
   font-family: var(--font-mono);
   font-size: 10.5px;
   font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 
@@ -29175,7 +29578,8 @@ button.stack-display__thread,
    transcript, banners, and the composer, which the lock also disables) and
    the lock card sits centered over it. Opacity only: a filter would make each
    dimmed pane a containing block for its fixed-position descendants. */
-.thread-view__primary--locked > :not(.thread-lock-layer):not(.celestial-watermark) {
+.thread-view__primary--locked > :not(.thread-lock-layer):not(.celestial-watermark):not(.thread-terminal-slot),
+.thread-view__primary--locked > .thread-terminal-slot .thread-terminal-panel {
   opacity: 0.45;
 }
 
@@ -41746,7 +42150,11 @@ div.composer-error-row__toggle {
 
 /* Portal-rendered tooltip rendered by the useViewportTooltip hook, and by
    DataTooltipLayer for every `tooltip-target[data-tooltip]`. It lives on
-   document.body, so no pane's overflow clips it. */
+   document.body, so no pane's overflow clips it. `overflow-wrap` breaks a
+   word too long for the box (a hash, a token) instead of letting it run out
+   of the border; paths break at their slashes first (`.path-wrapping-text`).
+   `break-word`, not `anywhere`: it leaves min-content alone, so flex and grid
+   rows inside a card tooltip do not squeeze a label to one letter a line. */
 .viewport-tooltip {
   position: fixed;
   z-index: 90;
@@ -41764,6 +42172,7 @@ div.composer-error-row__toggle {
   pointer-events: none;
   text-align: left;
   white-space: pre-wrap;
+  overflow-wrap: break-word;
 }
 
 /* The DataTooltipLayer portal. One instance serves every declarative
@@ -41771,10 +42180,19 @@ div.composer-error-row__toggle {
    such a control can sit in: the composer and transcript, the director voice
    panel (135), and the full-window Settings and Automations layers (120).
    That is the 140 layer `.pr-status-card` and `.messaging-status-tooltip` use
-   for the same reason. `overflow-wrap` is for the path tooltips (directory
-   references, skill chips), which have no spaces to wrap at. */
+   for the same reason. */
 .viewport-tooltip.data-tooltip-layer {
   z-index: 140;
+}
+
+/* A path from PathWrappingText (lib/path-wrapping-text.tsx). Each segment
+   ends at a `/` or `\` and is an atomic inline, so a line breaks only
+   between directories: never after a hyphen inside a name, which the
+   browser otherwise prefers to a slash. A segment wider than the box is
+   capped to it and wraps inside itself rather than overflowing. */
+.path-wrapping-text__segment {
+  display: inline-block;
+  max-width: 100%;
   overflow-wrap: anywhere;
 }
 
@@ -47560,10 +47978,15 @@ button.details-row {
   overflow: hidden;
 }
 
+/* Pinned to the top, as every terminal is. The fit addon rounds the row
+   count down, so up to one row of height is always left over; anchored to
+   the bottom, that remainder opened a 1-16px gap between the pane's top
+   edge and the first line, which read as a reserved band. At the top it
+   falls below the last row, against the pane's bottom edge. */
 .integrated-terminal .xterm {
   position: absolute;
+  top: 0;
   right: 0;
-  bottom: 0;
   left: 0;
   background: var(--terminal-bg);
   padding: 0;
@@ -55104,19 +55527,28 @@ button.stepped-bar__tick:focus-visible {
   color: var(--text-primary);
 }
 
+/* The panel stands in for the input inside `.composer__box`, so the box's
+   rim is its rim. A border of its own drew a second, inset rim, and the
+   legend pulled that border down half a line, leaving the box's rim showing
+   above the panel as a stray outline. The fill stays, inside the box's
+   inner corners, to set the panel off from the control row below. */
 .composer__review-config {
   display: flex;
   flex-direction: column;
   gap: 10px;
   margin: 0;
   padding: 10px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 8px;
+  border: 0;
+  border-radius: 7px 7px 0 0;
   background: var(--bg-panel);
 }
 
+/* With no border to sit on, the legend is the panel's first row: a floated
+   legend is not the fieldset's rendered legend, so it lays out as a flex item
+   inside the panel's padding instead of hugging the box's top edge. */
 .composer__review-config legend {
-  padding: 0 4px;
+  float: left;
+  padding: 0 2px;
   color: var(--text-secondary);
   font-size: 11px;
   font-weight: 700;
@@ -55124,9 +55556,10 @@ button.stepped-bar__tick:focus-visible {
   text-transform: uppercase;
 }
 
-/* A panel a to-do card opened carries the accent edge for as long as it
-   belongs to that card, so it reads as the task the card is waiting on. */
-.composer__review-config--from-todo {
+/* A panel a to-do card opened puts the accent edge on the composer box for
+   as long as it belongs to that card, so it reads as the task the card is
+   waiting on. */
+.composer__box--review-from-todo {
   border-color: var(--accent-border);
   box-shadow: 0 0 0 1px var(--accent-border);
 }
@@ -55164,13 +55597,13 @@ button.stepped-bar__tick:focus-visible {
 @media (prefers-reduced-motion: no-preference) {
   /* Each arrival alternates between two names for one animation, so a
      second Show restarts it. */
-  .composer__review-config--from-todo.is-arriving-odd {
+  .composer__box--review-from-todo.is-arriving-odd {
     animation:
       composer-review-arrive-odd 220ms ease-out,
       composer-review-glow-odd 900ms ease-out;
   }
 
-  .composer__review-config--from-todo.is-arriving-even {
+  .composer__box--review-from-todo.is-arriving-even {
     animation:
       composer-review-arrive-even 220ms ease-out,
       composer-review-glow-even 900ms ease-out;
@@ -56596,6 +57029,48 @@ button.stepped-bar__tick:focus-visible {
   max-width: 520px;
 }
 
+/* The empty state while the profile has no agent: Get started's agent list
+   in the main pane. Tall lists scroll inside the pane, so the column starts
+   at the top instead of centring and clipping its first rows. */
+.thread-empty-state--setup {
+  justify-content: flex-start;
+  padding-inline: 24px;
+  overflow-y: auto;
+}
+.agent-setup-pane {
+  display: flex;
+  justify-content: center;
+  padding: 48px 0 32px;
+}
+.agent-setup-pane__content {
+  display: flex;
+  width: min(640px, 100%);
+  flex-direction: column;
+  gap: 18px;
+  container: agent-setup / inline-size;
+}
+/* Get started's rows are drawn for its 760px dialog. The main pane can be
+   much narrower, where status and action left the name and detail no width
+   at all; there the action moves under the text. */
+@container agent-setup (max-width: 520px) {
+  .agent-setup-pane .get-started__agent-main {
+    grid-template-columns: 28px minmax(0, 1fr) auto;
+    row-gap: 8px;
+  }
+  .agent-setup-pane .get-started__agent-main > :nth-child(4) {
+    grid-column: 2 / -1;
+    justify-self: start;
+  }
+}
+.agent-setup-pane code {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+.agent-setup-pane__more {
+  display: flex;
+  margin-inline-start: -6px;
+}
+
 .renderer-error-boundary {
   display: flex;
   min-height: 100vh;
@@ -56898,7 +57373,7 @@ button.stepped-bar__tick:focus-visible {
   }
 
   :root[data-motion="calm"] .app-update-banner__track--indeterminate i,
-  :root[data-motion="calm"] .managed-progress__track--indeterminate i {
+  :root[data-motion="calm"] .progress-strip__track--indeterminate i {
     animation:
       app-update-banner-sweep 1.1s ease-in-out 2,
       calm-motion-progress-rest 0s 2.2s forwards;
@@ -61577,18 +62052,38 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   white-space: nowrap;
 }
 
+/* Keep the window-owned panels in the thread column's flex layout. */
+.thread-terminal-slot { display: contents; }
+
 /* Thread terminals: one shell canvas plus a 40px strip of session tiles. The
    strip's rail flies out over the shell with names, so the shell never gives
    up more than the strip and never reflows when the names show. */
+/* The remembered height is a preference, not a promise: in a window too short
+   for it beside the composer, the panel shrinks (down to 140px) instead of
+   running past the window's bottom edge with the prompt row out of sight. */
 .thread-terminal-panel {
+  position: relative;
   height: var(--integrated-terminal-height, 260px);
   min-height: 140px;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   border-top: 1px solid var(--border-subtle);
   background: var(--terminal-bg);
 }
 .thread-terminal-panel[hidden], .thread-terminal-panel [hidden] { display: none; }
-.thread-terminal-panel__body { display: flex; height: calc(100% - 10px); min-height: 0; }
+/* The resize grip lies over the panel's top border instead of taking a 10px
+   band of its own above the shell. Its hit area covers only the shell's top
+   padding, never a row of text, and stops short of the session strip so the
+   New terminal button keeps its full target. */
+.thread-terminal-panel > .integrated-terminal__resize-handle {
+  position: absolute;
+  z-index: 2;
+  top: -1px;
+  right: 40px;
+  left: 0;
+  height: 8px;
+  min-height: 0;
+}
+.thread-terminal-panel__body { display: flex; height: 100%; min-height: 0; }
 .thread-terminal-panel__screens { flex: 1; min-width: 0; }
 .thread-terminal-panel__screens > [role="tabpanel"] { height: 100%; display: flex; flex-direction: column; }
 .thread-terminal-panel__screens > [role="tabpanel"][hidden] { display: none; }
@@ -64182,4 +64677,66 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
 .auto-compaction-rule__add {
   padding: 12px 18px 14px;
   border-top: 1px solid var(--border-subtle);
+}
+
+/* Token Miser (v2): the two worked examples, then one model pill per
+   thread type under the excerpt picker. */
+.settings-token-miser__examples {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 8px;
+}
+
+.settings-token-miser__example {
+  padding: 8px 10px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel-elevated);
+}
+
+.settings-token-miser__example p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.settings-token-miser__example .settings-token-miser__example-title {
+  margin-bottom: 4px;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.settings-token-miser__status {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.settings-token-miser__origins {
+  display: grid;
+  grid-template-columns: minmax(120px, max-content) minmax(0, 1fr);
+  gap: 10px 14px;
+  align-items: start;
+  margin-top: 8px;
+}
+
+.settings-token-miser__origin {
+  display: contents;
+}
+
+.settings-token-miser__origin-name {
+  padding-top: 6px;
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.settings-token-miser__origin-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 0;
 }

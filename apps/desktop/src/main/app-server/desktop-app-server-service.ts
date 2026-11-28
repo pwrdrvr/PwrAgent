@@ -40,6 +40,8 @@ import { GitlabPrToolClient } from "../pr-status/gitlab-pr-tool-client";
 import type { ForgePrToolArgs, ForgePrToolOperation } from "../pr-status/forge-pr-tool-contract";
 import { ForgeReadError, type ForgeReadArgs, type ForgeReadOperation, type ForgeRepository } from "../pr-status/forge-tool-contract";
 import { readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
+import { readFactoryOrigin } from "../factory/factory-branch-evidence";
+import { collectFactoryProject } from "../factory/factory-evidence-collector";
 import { createInventoryRemoteConfigReader } from "../pr-status/git-remote-inventory";
 import { prGitSubprocessCaller } from "../diagnostics/git-subprocess-diagnostics";
 import { getDesktopStackReader, StackReadObservation, stackMemberships, type StackReader, type StackThreadActivity } from "../stacks/stack-reader";
@@ -61,6 +63,7 @@ import {
 import { describePrReviewReadiness } from "../pr-status/pr-review-readiness";
 import { getThreadReviewService } from "../thread-reviews/thread-review-runtime";
 import { reviewContextPullRequests, type ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
+import type { ReviewStackHoldObservation } from "../thread-reviews/review-auto-fix";
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
 import { publishedPrCommitShas } from "../../shared/pull-request-publication";
 import {
@@ -430,7 +433,7 @@ import { hydrateLaunchpadCodexEnvironmentOptions } from "../app-server/codex-env
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { setLocalDirectoryPin, reorderLocalDirectoryPins, rejectNonUserDirectoryKey } from "./local-directory-pins";
 import { markLocalThreadSeen } from "../app-server/mark-local-thread-seen";
-import { getAppScheduledThreadActionStore, getAppStateMode } from "../storage/desktop-runtime-storage";
+import { createThreadReviewStorage, getAppScheduledThreadActionStore, getAppStateMode } from "../storage/desktop-runtime-storage";
 import {
   SandboxerPrCleanupService,
   formatSandboxCleanupLines,
@@ -1246,6 +1249,12 @@ type PrStatusRegistryEntry = {
   lastScheduledRefreshRequestedAt?: number;
   lastUserRefreshRequestedAt?: number;
 };
+
+function isStalePrStatus(current: PrStatusRegistryEntry, pr: PrSummary, fetchedAt: number): boolean {
+  // A merge is irreversible, including across a restart or a racing read.
+  return current.fetchedAt > fetchedAt
+    || (current.pr.lifecycleState === "merged" && pr.lifecycleState !== "merged");
+}
 
 /** Bounded sample of PR keys carried by the stale-observation debug line. */
 const STALE_PR_OBSERVATION_LOG_SAMPLE = 5;
@@ -2230,6 +2239,7 @@ class DesktopAppServerService {
     const token = consumerId ?? `service-exact:${++nextTransientNavigationConsumer}`;
     try {
       return await navigationQueryPool.readExact({ kind: "detail", consumerId: token,
+        detailResource: request.collection?.name === "stackLayers" ? "stackLayers" : undefined,
         owner: request.federationTarget, ref: request.ref,
         identity: JSON.stringify([request.ref.backend, request.ref.threadId]),
         operation: JSON.stringify([request.knownRevision ?? null, request.probeWorkingStates === true,
@@ -3856,6 +3866,45 @@ class DesktopAppServerService {
   private githubPrToolClient?: GithubPrToolClient;
   private gitlabPrToolClient?: GitlabPrToolClient;
 
+  getCachedPrStatus(prKey: string): Readonly<Pick<PrStatusRegistryEntry, "pr" | "fetchedAt">> | undefined {
+    return this.prStatusRegistry.get(this.prRepositoryAliases.canonicalizeKey(prKey));
+  }
+
+  async readFactoryCachedPrStatus(prKey: string) {
+    if (this.prStatusRegistryLoaded) return this.getCachedPrStatus(prKey);
+    // Read one durable row without hydrating the registry or publishing status.
+    const key = this.prRepositoryAliases.canonicalizeKey(prKey);
+    const persisted = (await this.getOverlayStore().readPrStatusCache(key))[key];
+    const current = this.getCachedPrStatus(prKey);
+    if (this.prStatusRegistryLoaded || !persisted || key !== this.prRepositoryAliases.canonicalizeKey(prKey)
+      || (current && isStalePrStatus(current, persisted.pr, persisted.fetchedAt))) return current;
+    return persisted;
+  }
+
+  readFactoryProject(request: unknown) {
+    let reviews: ReturnType<typeof createThreadReviewStorage> | undefined;
+    return collectFactoryProject(request, {
+      resolveProject: async (directoryKey) => {
+        const project = await this.getOverlayStore().getDirectoryLaunchpad({ directoryKey });
+        if (!project?.registeredAt || !project.directoryPath || project.federationTarget?.scope === "remote") return undefined;
+        return { path: project.directoryPath, origin: await readFactoryOrigin(project.directoryPath) };
+      },
+      cachedStatus: (key) => this.readFactoryCachedPrStatus(key),
+      readReview: (id) => (reviews ??= createThreadReviewStorage()).get(id),
+      github: (...args) => this.getForgeCiClient().requestGithub(...args),
+    });
+  }
+
+  async listFactoryProjects() {
+    const projects = await this.getOverlayStore().listDirectoryLaunchpads();
+    return projects.flatMap((project) =>
+      project.directoryKind === "directory" && project.registeredAt !== undefined
+        && project.directoryPath && project.federationTarget?.scope !== "remote"
+        ? [{ key: project.directoryKey, label: project.directoryLabel, path: project.directoryPath }]
+        : [],
+    );
+  }
+
   getForgeCiClient(): ForgeCiClient {
     this.forgeCiClient ??= new ForgeCiClient({
       gitlab: this.getPrFetcher().gitlab,
@@ -3915,7 +3964,7 @@ class DesktopAppServerService {
     }))];
   }
 
-  private createPrStackScopeReader(demand: PrMetadataDemand = {}) {
+  private createPrStackScopeReader(demand: PrMetadataDemand = {}, observeActivity?: ReviewStackHoldObservation["readActivity"]) {
     const scopes = new Map<string, {
       catalogs: ReturnType<StackReader["preflightCatalogs"]>;
       project: () => ReturnType<StackReader["read"]>;
@@ -3934,7 +3983,7 @@ class DesktopAppServerService {
         const { threads } = await (listing ??= this.listThreads({}));
         await observation.revalidateAfterListing();
         return await this.projectScopedStackInventory(
-          directories, observation, inventory ??= this.readScopedStackInventory(threads),
+          directories, observation, inventory ??= this.readScopedStackInventory(threads), undefined, observeActivity,
         );
       };
       const scope = {
@@ -3963,12 +4012,22 @@ class DesktopAppServerService {
     return scoped.stacks.filter(matches);
   }
 
-  private async prStackHoldEvidence(pr: PrSummary, readScope?: ReturnType<DesktopAppServerService["createPrStackScopeReader"]>): Promise<{ reason: string; lowerKey?: string } | undefined> {
+  private async prStackHoldEvidence(
+    pr: PrSummary,
+    readScope?: ReturnType<DesktopAppServerService["createPrStackScopeReader"]>,
+    observation?: ReviewStackHoldObservation,
+  ): Promise<{ reason: string; lowerKey?: string } | undefined> {
     try {
       for (const stack of await this.readPrStacks(pr, readScope)) {
+        observation?.observeOperation?.(stack.layers.flatMap(({ thread }) => thread ? [thread.key] : []), stack.journalHeld === true);
         const layer = stack.layers.find((entry) => entry.pullRequest?.number === pr.number);
         const block = layer && stackDispatchBlock(layer);
-        if (block) return {
+        if (!block) continue;
+        if (observation && block.reason === "repair in progress") {
+          const lower = stack.layers.find(({ branch }) => branch === block.branch);
+          if (lower?.thread) observation.heldBy(lower.thread.key);
+        }
+        return {
           reason: describeStackAutomationBlock(block),
           ...(layer?.heldBy?.number !== undefined && {
             lowerKey: getPrStatusKey({ provider: pr.provider, org: pr.org, repo: pr.repo, number: layer.heldBy.number }),
@@ -3976,16 +4035,24 @@ class DesktopAppServerService {
         };
       }
     } catch (error) {
+      observation?.unavailable?.();
       appServerLog.debug("could not read stack automation gate", { pr: pr.url, error: String(error) });
       return { reason: "Held while stack settlement is unavailable" };
     }
   }
 
-  private async prStackHold(pr: PrSummary, readScope?: ReturnType<DesktopAppServerService["createPrStackScopeReader"]>): Promise<string | undefined> {
-    return (await this.prStackHoldEvidence(pr, readScope))?.reason;
+  private async prStackHold(
+    pr: PrSummary,
+    readScope?: ReturnType<DesktopAppServerService["createPrStackScopeReader"]>,
+    observation?: ReviewStackHoldObservation,
+  ): Promise<string | undefined> {
+    return (await this.prStackHoldEvidence(pr, readScope, observation))?.reason;
   }
 
-  async automationStackHold(review: Pick<ThreadReview, "backend" | "threadId" | "context">): Promise<string | undefined> {
+  async automationStackHold(
+    review: Pick<ThreadReview, "backend" | "threadId" | "context">,
+    observation?: ReviewStackHoldObservation,
+  ): Promise<string | undefined> {
     const reviewed = reviewContextPullRequests(review.context);
     const reviewedKeys = new Set(reviewed.map((pr) => this.prRepositoryAliases.canonicalizeKey(getPrStatusKey(pr))));
     const observed = review.context ? undefined : getDesktopBackendRegistry().getCachedThreadSummary(review);
@@ -4001,7 +4068,7 @@ class DesktopAppServerService {
     let threadPaths: string[] | undefined;
     // Share one observation per checkout scope within this admission. The
     // final admission guard creates a fresh reader and rechecks live state.
-    const readScope = this.createPrStackScopeReader();
+    const readScope = this.createPrStackScopeReader({}, observation?.readActivity);
     for (const pr of this.canonicalizePrs(attachment?.prs ?? [])) {
       if (isTerminalPullRequest(pr) || !this.matchesPrimaryRepository(pr, attachment?.primaryRepoKey)) continue;
       if (reviewedKeys.size ? !reviewedKeys.has(getPrStatusKey(pr)) : branch && pr.headRefName !== branch) continue;
@@ -4011,7 +4078,7 @@ class DesktopAppServerService {
             ?? getDesktopBackendRegistry().getCachedThreadSummary(review) ?? { linkedDirectories: [] });
         if (!paths.some((value) => workspacePaths.has(pathKey(value)))) continue;
       }
-      const hold = await this.prStackHold(pr, readScope);
+      const hold = await this.prStackHold(pr, readScope, observation);
       if (hold) return hold;
     }
   }
@@ -4035,7 +4102,7 @@ class DesktopAppServerService {
       const parentHead = parent && this.prStatusRegistry.get(getPrStatusKey({
         provider: pr.provider, org: pr.org, repo: pr.repo, number: parent.number,
       }))?.pr.headSha;
-      const signature = JSON.stringify([stack.key, next.unsettled, pr.headSha, pr.baseRefName, parent?.lifecycleState, parentHead]);
+      const signature = JSON.stringify([stack.key, next.unsettled, next.localHead, pr.headSha, pr.baseRefName, parent?.lifecycleState, parentHead]);
       if (attempt && "signature" in attempt && attempt.signature === signature && (attempt.retryAfter ?? Infinity) > Date.now()) return;
       const ref = parsePullRequestReferenceUrl(pr.url);
       if (ref?.kind !== "github") return;
@@ -4043,11 +4110,13 @@ class DesktopAppServerService {
       this.stackPublishActive.set(key, controller);
       this.stackPublishAttempts.set(key, { signature });
       if (this.stackPublishAttempts.size > 1024) this.stackPublishAttempts.delete(this.stackPublishAttempts.keys().next().value!);
+      let approvalDelivered = false;
       try {
         const result = await registry.publishStackLayer({
           number: pr.number, expectedHeadSha: pr.headSha,
           repository: { provider: "github", host: ref.provider, owner: ref.org, repo: ref.repo },
-        }, { ...actor, transport: "mcp", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]) });
+        }, { ...actor, transport: "mcp", signal: AbortSignal.any([controller.signal, AbortSignal.timeout(180_000)]) },
+        () => { approvalDelivered = true; });
         if (result && typeof result === "object" && "pushed" in result && result.pushed === true) {
           this.stackPublishAwaitingObservation.set(key, pr.headSha);
           if (this.stackPublishAwaitingObservation.size > 1024) {
@@ -4055,9 +4124,13 @@ class DesktopAppServerService {
           }
         }
       } catch (error) {
-        this.stackPublishAttempts.set(key, error instanceof ForgeReadError && error.code === "declined"
-          ? { declinedHead: pr.headSha }
-          : { signature, retryAfter: Date.now() + 30_000 });
+        if (error instanceof ForgeReadError && error.code === "declined") {
+          this.stackPublishAttempts.set(key, { declinedHead: pr.headSha });
+        } else if (!approvalDelivered) {
+          this.stackPublishAttempts.set(key, { signature, retryAfter: Date.now() + 30_000 });
+        }
+        // Once an approval was delivered, keep the attempt recorded until its
+        // evidence changes, including when it timed out or the write failed.
         this.prActivity.record({
           category: "repair", source: "Stack publishing", tone: "warning", prKeys: [key], threadKeys: [next.thread.key],
           message: error instanceof Error ? error.message : String(error),
@@ -4184,10 +4257,14 @@ class DesktopAppServerService {
     directories: readonly string[], observation: StackReadObservation,
     inventory: ReturnType<DesktopAppServerService["readScopedStackInventory"]>,
     publishingPrs?: readonly PrSummary[],
+    observeActivity?: ReviewStackHoldObservation["readActivity"],
   ) {
     const { rows, knownPrs } = inventory;
     return this.stackReader.read(rows, knownPrs, directories,
-      (key) => this.stackThreadActivity(key), observation, undefined, publishingPrs);
+      (key) => {
+        observeActivity?.(key);
+        return this.stackThreadActivity(key);
+      }, observation, undefined, publishingPrs);
   }
 
   private forgePrToolService(context?: AgentToolCallContext): ForgePrToolService {
@@ -4275,9 +4352,12 @@ class DesktopAppServerService {
       const { repository } = prepared;
       if (repository.provider !== "github") throw new ForgeReadError("unsupported_provider", "Stack publishing requires GitHub.");
       const pr = this.stackPublishAttachment(args, scope, repository);
-      if (args.expectedHeadSha) return prepared;
-      const head = await readStackPublishHead(repository, pr.number,
+      const head = args.expectedHeadSha ?? await readStackPublishHead(repository, pr.number,
         (...params) => this.getForgeCiClient().requestGithub(...params), context.signal);
+      if (pr.headRefName) {
+        await this.stackOperations.verifyPublishHead({ repository, directories: scope.directories,
+          automated: !context.turnId, signal: context.signal }, pr.headRefName, head);
+      }
       return { ...prepared, args: { ...prepared.args, expectedHeadSha: head } };
     }
     if (operation !== "merge_pull_request") {
@@ -5730,6 +5810,7 @@ class DesktopAppServerService {
     const accepted: PrSummary[] = [];
     const changed: PrSummary[] = [];
     const cacheChanged: PrSummary[] = [];
+    const stackBaseChanged: PrSummary[] = [];
     const transitions: PrStatusTransition[] = [];
     const staleKeys: string[] = [];
     const labelChangedKeys: string[] = [];
@@ -5739,10 +5820,7 @@ class DesktopAppServerService {
       const key = getPrStatusKey(normalized);
       const prFetchedAt = options.fetchedAtByKey?.get(key) ?? fetchedAt;
       const current = this.prStatusRegistry.get(key);
-      // A merge is irreversible. Reads started either side of the write can
-      // briefly report the pre-merge state.
-      if (current && (current.fetchedAt > prFetchedAt
-        || (current.pr.lifecycleState === "merged" && normalized.lifecycleState !== "merged"))) {
+      if (current && isStalePrStatus(current, normalized, prFetchedAt)) {
         staleKeys.push(key);
         continue;
       }
@@ -5766,10 +5844,11 @@ class DesktopAppServerService {
         if (current && isTerminalPullRequest(current.pr) !== isTerminalPullRequest(pr)) {
           endedChanged.add(key);
         }
-      } else if (pr.baseSha !== current.pr.baseSha && confirmedGithubPrMergeState(pr)) {
+      } else if (pr.baseSha !== current.pr.baseSha) {
         // A confirmed result applies to this base tip after a restart too.
-        // Advancing the baseline alone doesn't change the published status.
-        cacheChanged.push(pr);
+        if (confirmedGithubPrMergeState(pr)) cacheChanged.push(pr);
+        // The cached ancestry proof for native stacks uses the exact base.
+        if (pr.lifecycleState === "open" && pr.githubStack) stackBaseChanged.push(pr);
       }
       this.prStatusRegistry.set(key, {
         ...current,
@@ -5800,7 +5879,7 @@ class DesktopAppServerService {
     }
     if (labelChangedKeys.length > 0) this.prReviewOfferCoordinator?.reevaluate(labelChangedKeys);
     this.publishPrAutoFixPrEndedChanges(endedChanged);
-    return { accepted, changed, cacheChanged };
+    return { accepted, changed, cacheChanged, ...(stackBaseChanged.length ? { stackBaseChanged } : {}) };
   }
 
   /**
@@ -7568,7 +7647,7 @@ class DesktopAppServerService {
       return;
     }
     const fetchedAt = this.nextPrObservationTimestamp();
-    const { accepted, changed } = this.rememberPrStatuses(
+    const { accepted, changed, stackBaseChanged } = this.rememberPrStatuses(
       refreshed,
       fetchedAt,
       "auto-fix-enable",
@@ -7576,7 +7655,7 @@ class DesktopAppServerService {
     await this.writePrStatusesToCache(accepted, fetchedAt);
     await this.publishPullRequestStatusUpdates({
       backend: enabledRequests[0]!.backend,
-      prs: changed,
+      prs: [...changed, ...(stackBaseChanged ?? [])],
     });
     await this.handlePrAutoDispatchSnapshots(
       accepted,
@@ -7671,7 +7750,7 @@ class DesktopAppServerService {
       return commitShas.length > 0 ? { ...pr, commitShas } : pr;
     });
 
-    const { changed, cacheChanged } = this.rememberPrStatuses(merged, fetchedAt, "background-poll", { fetchedAtByKey, transcriptOnlyPrs });
+    const { changed, cacheChanged, stackBaseChanged } = this.rememberPrStatuses(merged, fetchedAt, "background-poll", { fetchedAtByKey, transcriptOnlyPrs });
     const canonical = this.canonicalizePrs(merged);
     const changedKeys = new Set(changed.map(getPrStatusKey));
     const hasCurrentObservation = (pr: PrSummary) => {
@@ -7699,14 +7778,15 @@ class DesktopAppServerService {
         .catch((error) => appServerLog.warn("thread dependency evaluation failed", { error: String(error) }));
     }
     if (cacheChanged.length > 0) await this.writePrStatusesToCache(cacheChanged, fetchedAt, fetchedAtByKey);
-    if (changed.length === 0) {
+    const published = stackBaseChanged ? [...changed, ...stackBaseChanged] : changed;
+    if (published.length === 0) {
       return [];
     }
 
     // Publish on the backend that owns each PR's thread. Group so we emit one
     // batch per backend rather than one call per PR.
     const changedByBackend = new Map<AppServerBackendKind, PrSummary[]>();
-    for (const pr of changed) {
+    for (const pr of published) {
       const backend = this.prPollBackendByKey.get(getPrStatusKey(pr)) ?? "codex";
       const bucket = changedByBackend.get(backend);
       if (bucket) {
@@ -7720,7 +7800,7 @@ class DesktopAppServerService {
         await this.publishPullRequestStatusUpdates({ backend, prs, stackAlreadyObserved: true }),
       ),
     );
-    return changed.map((pr) => getPrStatusKey(pr));
+    return published.map((pr) => getPrStatusKey(pr));
   }
 
   private async refreshPendingPrAutoDispatches(
@@ -8314,7 +8394,7 @@ class DesktopAppServerService {
       try {
         page = await this.getNavigationQueryPage({
           protocol: 2,
-          consumer: "exact-link",
+          consumer: "remote-window",
           inventory: "owner",
           federationTarget: { scope: "remote", instanceId: parentInstanceId },
           query: {
@@ -8363,7 +8443,7 @@ class DesktopAppServerService {
   /**
    * Mirror of the created-thread visibility auto-pin (backend-registry):
    * when the freshly pinned remote thread's home directory group has its
-   * Directory Threads section collapsed and the pinned section is in use,
+   * Unpinned section collapsed and the pinned section is in use,
    * the row would be invisible — give its top-level row a VIEWER-owned rank
    * so it surfaces at the top of Pins. The top-level row is the companion
    * parent when one is pinned; otherwise the thread itself, since a child

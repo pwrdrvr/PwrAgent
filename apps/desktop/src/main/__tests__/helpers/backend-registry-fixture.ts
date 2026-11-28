@@ -925,11 +925,13 @@ export function createOverlayStoreMock(params?: {
       threadId,
       executionMode,
       codexAgentToolsMcp,
+      codexCapabilityToolNames,
     }: {
       backend: ThreadOverlayState["backend"];
       threadId: string;
       executionMode: "default" | "auto" | "full-access";
       codexAgentToolsMcp?: true;
+      codexCapabilityToolNames?: string[];
     }) => {
       const key = `${backend}:${threadId}`;
       const next = {
@@ -938,6 +940,7 @@ export function createOverlayStoreMock(params?: {
         threadId,
         executionMode,
         ...(codexAgentToolsMcp ? { codexAgentToolsMcp } : {}),
+        ...(codexCapabilityToolNames ? { codexCapabilityToolNames } : {}),
         extraLinkedDirectories: overlays.get(key)?.extraLinkedDirectories ?? [],
       } as ThreadOverlayState;
       overlays.set(key, next);
@@ -1853,6 +1856,7 @@ export class MockBackendClient {
     config?: CodexThreadForkParams["config"];
   };
   lastStartTurnParams?: {
+    additionalContext?: Parameters<CodexAppServerClient["startTurn"]>[0]["additionalContext"];
     parentTurnId?: string;
     rootTurnId?: string;
     backend?: AppServerBackendKind;
@@ -2327,6 +2331,7 @@ export class MockBackendClient {
   }
 
   async startTurn(params: {
+    additionalContext?: Parameters<CodexAppServerClient["startTurn"]>[0]["additionalContext"];
     parentTurnId?: string;
     rootTurnId?: string;
     backend?: AppServerBackendKind;

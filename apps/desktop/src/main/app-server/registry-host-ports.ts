@@ -1,3 +1,4 @@
+import type { BoundedDurableTurnStart, FACTORY_BUILDER_ISOLATION } from "@pwragent/shared/contracts/durable-turn-requests";
 import type { UsageLimitObservation } from "@pwragent/shared/contracts/usage-activity";
 import type { TurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import type {
@@ -121,6 +122,7 @@ export interface RegistryHostPorts {
     threadId: string;
   }): AppServerThreadSummary | undefined;
   getClient(backend: AppServerBackendKind, executionMode?: ThreadExecutionMode): BackendClient;
+  getPendingRequestForThread(params: { backend: AppServerBackendKind; threadId: string }): AppServerPendingRequestNotification | undefined;
   invalidateThreadListCache(
     backend?: AppServerBackendKind,
     workspaceChanged?: boolean,
@@ -203,6 +205,7 @@ export interface RegistryHostPorts {
     mcpRegistration?: AcpMcpRegistrationSource;
     hidden?: boolean;
     managedReview?: boolean;
+    taskMonitor?: true;
     requiredAntigravityMode?: string;
   }): Promise<{
     threadId: string;
@@ -306,6 +309,8 @@ export interface RegistryHostPorts {
     automationRunId?: string;
     messageOrigin?: AppServerThreadMessageOrigin;
     delivery?: "new_turn";
+    boundedStart?: BoundedDurableTurnStart;
+    factoryBuilderIsolation?: typeof FACTORY_BUILDER_ISOLATION;
   }, turnInputSource?: TurnInputSource): Promise<ThreadTurnQueueSubmissionResult>;
   taskMonitorForThread(context: { backend: AppServerBackendKind; threadId: string }): TaskMonitorDelegationRecord | undefined;
   threadHasActiveTurn(

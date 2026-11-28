@@ -5278,7 +5278,7 @@ describe("DesktopBackendRegistry", () => {
     { name: "all remaining roots are pinned", unpinnedThreadIds: [], pinned: true },
     { name: "the new root is already indexed", unpinnedThreadIds: ["thread-1"], pinned: true },
     { name: "an older unpinned root remains", unpinnedThreadIds: ["older-unpinned"], pinned: false },
-  ])("places a new thread when $name and Directory threads is open", async ({ unpinnedThreadIds, pinned }) => {
+  ])("places a new thread when $name and Unpinned is open", async ({ unpinnedThreadIds, pinned }) => {
     const directoryPath = expectedDir(path.join(os.tmpdir(), "pwragent-all-pinned-project"));
     const directoryKey = `directory:${directoryPath}`;
     const overlayStore = createOverlayStoreMock();
@@ -12962,6 +12962,21 @@ command = "pnpm dev"
     }
   });
 
+  it("refuses an unisolated bounded start before it reaches the normal provider or queue", async () => {
+    const client = new MockBackendClient({ initializeResult: { methods: ["turn/start"] } });
+    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null });
+    try {
+      const worker = { backend: "codex" as const, threadId: "idle-target" };
+      await expect(registry.submitTurn({
+        ...worker, input: [{ type: "text", text: "Approved outcome" }],
+        boundedStart: { before: Date.now() + 60_000, worktreePath: "/factory/worktree", repository: "asterlabs/synthetic" },
+      })).rejects.toMatchObject({ code: "request_start_refused" });
+      expect(registry.getQueuedTurnsSnapshot()[buildThreadIdentityKey(worker.backend, worker.threadId)] ?? []).toEqual([]);
+      expect(client.lastStartTurnParams).toBeUndefined();
+    } finally {
+      await registry.close();
+    }
+  });
   it("admits the next submission before a starting provider responds", async () => {
     const providerEntered = createDeferred<void>();
     const providerRelease = createDeferred<void>();

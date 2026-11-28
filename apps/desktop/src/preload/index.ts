@@ -119,7 +119,11 @@ import {
   type OpenVoiceManagerResponse,
 } from "../shared/native-voice";
 import { USAGE_ACTIVITY_ANALYZE_CHANNEL } from "../shared/ipc";
-import { USAGE_ACTIVITY_READ_CHANNEL } from "../shared/ipc";
+import {
+  FACTORY_ADMISSION_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_OPEN_WINDOW_CHANNEL, FACTORY_PROJECT_READ_CHANNEL,
+  FACTORY_PROJECTS_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
+} from "../shared/ipc";
+import type { FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import { THREAD_FAMILY_PRICING_READ_CHANNEL } from "../shared/ipc";
 import {
   USAGE_ACTIVITY_OPEN_THREAD_CHANNEL,
@@ -876,6 +880,7 @@ import type {
 import type { HotCpuFinalCaptureFailedEvent, HotCpuPostCapEvent, HotCpuProfileCapturedEvent, HotCpuRearmableCapture, RearmHotCpuProfileRequest } from "../shared/hot-cpu-profile";
 import type { ManagedGrokSignatureRejectedEvent } from "../shared/managed-grok-signature";
 import type { ManagedRuntimeProgress } from "../shared/managed-runtime-progress";
+import type { CodexUserUpdateState } from "../shared/codex-user-update";
 import type {
   PwrSuiteAppId,
   PwrSuiteInstallerActionResult,
@@ -923,6 +928,8 @@ import {
   AGENT_MOVE_QUEUED_TURN_CHANNEL,
   AGENT_SET_QUEUED_TURN_PAUSED_CHANNEL,
   SCHEDULED_ACTIONS_CANCEL_CHANNEL,
+  AGENT_NOTIFICATIONS_CHANGED_EVENT_CHANNEL,
+  AGENT_NOTIFICATIONS_MANAGE_CHANNEL,
   SCHEDULED_ACTIONS_CREATE_CHANNEL,
   SCHEDULED_ACTIONS_LIST_CHANNEL,
   SCHEDULED_ACTIONS_SEND_NOW_CHANNEL,
@@ -1089,6 +1096,9 @@ import {
   MANAGED_GROK_SIGNATURE_REJECTED_EVENT_CHANNEL,
   MANAGED_RUNTIME_PROGRESS_EVENT_CHANNEL,
   MANAGED_RUNTIME_PROGRESS_READ_CHANNEL,
+  CODEX_USER_UPDATE_EVENT_CHANNEL,
+  CODEX_USER_UPDATE_READ_CHANNEL,
+  CODEX_USER_UPDATE_START_CHANNEL,
   APP_SERVER_LIST_THREADS_CHANNEL,
   THREAD_SEARCH_CHANNEL,
   THREAD_SEARCH_PROGRESS_CHANNEL,
@@ -2792,6 +2802,15 @@ const desktopApi = Object.freeze({
     ),
   readUsageActivity: async (request: ReadUsageActivityRequest): Promise<ReadUsageActivityResponse> =>
     await ipcRenderer.invoke(USAGE_ACTIVITY_READ_CHANNEL, request),
+  factoryLanding: async (request: unknown): Promise<unknown> =>
+    await ipcRenderer.invoke(FACTORY_LANDING_CHANNEL, request),
+  factoryAdmission: async (request: unknown): Promise<unknown> =>
+    await ipcRenderer.invoke(FACTORY_ADMISSION_CHANNEL, request),
+  readFactoryProject: async (request: FactoryProjectReadRequest): Promise<FactoryProjectProjection> =>
+    await ipcRenderer.invoke(FACTORY_PROJECT_READ_CHANNEL, request),
+  listFactoryProjects: (): Promise<FactoryProjectOption[]> => ipcRenderer.invoke(FACTORY_PROJECTS_CHANNEL),
+  openFactoryWindow: (): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_WINDOW_CHANNEL),
+  openFactoryThread: (reference: string): Promise<void> => ipcRenderer.invoke(FACTORY_OPEN_THREAD_CHANNEL, reference),
   readThreadFamilyPricing: async (request: ReadThreadFamilyPricingRequest): Promise<ReadThreadFamilyPricingResponse> =>
     await ipcRenderer.invoke(THREAD_FAMILY_PRICING_READ_CHANNEL, request),
   analyzeUsageActivity: async (request: AnalyzeUsageActivityRequest): Promise<AnalyzeUsageActivityResponse> =>
@@ -3102,6 +3121,17 @@ const desktopApi = Object.freeze({
     request: ScheduledThreadActionIdRequest,
   ): Promise<ScheduledThreadActionMutationResponse> =>
     await ipcRenderer.invoke(SCHEDULED_ACTIONS_SEND_NOW_CHANNEL, request),
+  manageAgentNotifications: async (
+    request: import("@pwragent/shared/contracts/scheduled-thread-actions").ManageAgentNotificationsRequest,
+  ): Promise<import("@pwragent/shared/contracts/scheduled-thread-actions").ManageAgentNotificationsResponse> =>
+    await ipcRenderer.invoke(AGENT_NOTIFICATIONS_MANAGE_CHANNEL, request),
+  onAgentNotificationsChanged: (callback: () => void): (() => void) => {
+    const listener = () => callback();
+    ipcRenderer.on(AGENT_NOTIFICATIONS_CHANGED_EVENT_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(AGENT_NOTIFICATIONS_CHANGED_EVENT_CHANNEL, listener);
+    };
+  },
   stopThread: async (request: StopThreadRequest): Promise<void> =>
     await ipcRenderer.invoke(AGENT_STOP_THREAD_CHANNEL, request),
   interruptTurn: async (
@@ -4021,6 +4051,22 @@ const desktopApi = Object.freeze({
   },
   readManagedRuntimeProgress: async (): Promise<ManagedRuntimeProgress[]> =>
     await ipcRenderer.invoke(MANAGED_RUNTIME_PROGRESS_READ_CHANNEL),
+  readCodexUserUpdate: async (): Promise<CodexUserUpdateState> =>
+    await ipcRenderer.invoke(CODEX_USER_UPDATE_READ_CHANNEL),
+  startCodexUserUpdate: async (): Promise<CodexUserUpdateState> =>
+    await ipcRenderer.invoke(CODEX_USER_UPDATE_START_CHANNEL),
+  onCodexUserUpdate: (
+    callback: (state: CodexUserUpdateState) => void,
+  ): (() => void) => {
+    const listener = (
+      _event: Electron.IpcRendererEvent,
+      payload: CodexUserUpdateState,
+    ) => callback(payload);
+    ipcRenderer.on(CODEX_USER_UPDATE_EVENT_CHANNEL, listener);
+    return () => {
+      ipcRenderer.off(CODEX_USER_UPDATE_EVENT_CHANNEL, listener);
+    };
+  },
   onGithubPrAuthenticationFailure: (
     callback: (event: GithubPrAuthenticationFailureEvent) => void,
   ): (() => void) => {

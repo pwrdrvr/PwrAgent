@@ -8,6 +8,7 @@ import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { AppServerBackendScope } from "@pwragent/shared/contracts/normalized-app-server";
 import type { NavigationLaunchpadDraft, NavigationQueryRequest, NavigationThreadSummary, PrSummary } from "@pwragent/shared/contracts/navigation";
 import { buildPullRequestStatusKey } from "@pwragent/shared/contracts/navigation";
+import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD } from "@pwragent/shared/navigation-query-events";
 import { buildDirectorySummaries, canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { findPeerCounterpartDirectory } from "@pwragent/shared/federation-project-match";
 import type { ThreadPullRequestWatchSummary } from "@pwragent/shared/contracts/thread-tools";
@@ -59,6 +60,7 @@ import { StackOperationsService } from "../stacks/stack-operations-service";
 import { resolveNavigationWorktreeProjects } from "../app-server/navigation-worktree-projects";
 import * as worktreeProjects from "../app-server/navigation-worktree-projects";
 import * as checkoutStore from "../git-info/directory-store";
+import * as worktreeStore from "../git-info/worktree-store";
 import { runGitCommand } from "../app-server/git-executable";
 import { configureBundledGit } from "../bundled-git";
 import { gitSubprocessDiagnostics, prGitSubprocessCaller } from "../diagnostics/git-subprocess-diagnostics";
@@ -188,6 +190,174 @@ it("verifies a registered directory even when the seed contains no provider rows
     await vi.waitFor(() => expect(probe).toHaveBeenCalled());
     expect(source.listThreads).toHaveBeenCalledTimes(1);
   } finally { joined.mockImplementation(original); probe.mockRestore(); }
+});
+
+it.each(["unchanged", "saved", "directory", "overlay", "claim write", "snooze expiry", "missing provider row", "concurrent discovery"] as const)(
+  "reconciles a cold sidebar through checkout verification with %s inputs", async (change) => {
+    const db = StateDb.open(":memory:");
+    const overlay = new SqliteOverlayStore(db);
+    const source = createSource();
+    const root = path.resolve(os.tmpdir(), "synthetic-sidebar");
+    const nested = path.join(root, "nested");
+    const directory = (cwd: string) => ({ id: cwd, path: cwd, label: path.basename(cwd), kind: "local" as const });
+    const thread: NavigationThreadSummary = { id: "thread", source: "codex", title: "Fixture", titleSource: "explicit",
+      projectKey: nested, updatedAt: 1, linkedDirectories: [directory(nested)], inbox: { inInbox: false } };
+    if (change === "saved" || change === "missing provider row") {
+      source.registry.readSavedNavigationThreads = async () => [thread];
+    }
+    source.listThreads.mockResolvedValue(change === "missing provider row" ? [] : [structuredClone(thread)]);
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const published = Promise.withResolvers<void>();
+    const joins = vi.spyOn(overlay, "readNavigationQueryIndex");
+    const checkout = vi.spyOn(checkoutStore, "readNavigationCheckouts").mockImplementationOnce(async () => {
+      started.resolve();
+      await release.promise;
+      return change === "directory" ? [{ directories: [directory(root)] }] : [];
+    }).mockResolvedValue([]);
+    const projects = vi.spyOn(worktreeProjects, "resolveNavigationWorktreeProjects").mockImplementation(async (directories) => ({ directories }));
+    const notify = vi.fn<DesktopBackendRegistry["publishLocalEvent"]>(async () => published.resolve());
+    source.registry.publishLocalEvent = notify;
+    mocks.profileStore = overlay;
+    const store = new NavigationQueryStore();
+    const loadIndex = () => loadSidebarNavigationQueryIndex({ registry: source.registry, callerReason: "cold-sidebar" });
+    const read = () => store.readPage({ scopeKey: "cold-sidebar", incremental: true, loadIndex,
+      request: { protocol: 2, consumer: "main-sidebar", query: { kind: "lens", lens: "inbox" } } });
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    try {
+      if (change === "claim write" || change === "snooze expiry") {
+        db.raw.prepare("INSERT INTO threads(thread_id, payload) VALUES (?, ?)").run(`codex:${thread.id}`, JSON.stringify({
+          backend: "codex", threadId: thread.id, lastSeenUpdatedAt: 0,
+          ...(change === "snooze expiry" ? { snoozedUntil: now + 1 } : {}),
+        }));
+      }
+      const first = await read();
+      expect(first.coverage.state).toBe("checking");
+      expect(first.entries.map(({ row }) => row.id)).toEqual([thread.id]);
+      expect((await loadIndex()).directories.map(({ path }) => path)).toEqual([canonicalizeNavigationPath(nested)]);
+      await started.promise;
+      expect(await read()).toMatchObject({ coverage: first.coverage, entries: first.entries });
+      expect(joins).toHaveBeenCalledTimes(1);
+      if (change === "overlay") await overlay.setThreadPin({ backend: "codex", threadId: thread.id, pinnedRank: "fixture" });
+      if (change === "claim write") db.raw.prepare(`INSERT INTO pr_auto_dispatch_claims
+        (backend, thread_id, pr_key, fingerprint, status, scheduled_at, created_at, updated_at, payload)
+        VALUES ('codex', ?, 'fixture-pr', 'fixture-incident', 'dispatching', 1, 1, 1, '{}')`).run(thread.id);
+      if (change === "snooze expiry") {
+        expect(first.entries[0]?.row.inbox.inInbox).toBe(false);
+        clock.mockReturnValue(now + 1);
+      }
+      if (change === "concurrent discovery") source.emit("navigation/providerThreads/refreshed");
+      release.resolve();
+      await published.promise;
+      expect(notify.mock.calls[0]?.[0].notification).toEqual({ method: "navigation/invalidated",
+        params: { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD } });
+      const verified = await read();
+      expect(verified.coverage.state).toBe("complete");
+      expect(verified.entries.map(({ row }) => row.id)).toEqual(change === "missing provider row" ? [] : [thread.id]);
+      expect((await loadIndex()).directories.map(({ path }) => path)).toEqual(change === "missing provider row"
+        ? [] : [canonicalizeNavigationPath(change === "directory" ? root : nested)]);
+      expect(verified.entries[0]?.row.pinnedRank).toBe(change === "overlay" ? "fixture" : undefined);
+      if (change === "claim write") expect(verified.entries[0]?.row.prAutoDispatchActive).toBe(true);
+      if (change === "snooze expiry") expect(verified.entries[0]?.row.inbox.inInbox).toBe(true);
+      expect(joins).toHaveBeenCalledTimes(change === "unchanged" || change === "saved" ? 1 : 2);
+
+      if (change === "unchanged") {
+        await loadSidebarNavigationQueryIndex({ registry: source.registry, callerReason: "remove-navigation-directory", requireVerifiedDirectories: true });
+        expect(source.listThreads).toHaveBeenCalledTimes(2);
+        expect(checkout).toHaveBeenLastCalledWith([nested], expect.objectContaining({ fresh: true, verified: true }));
+        expect(joins).toHaveBeenCalledTimes(2);
+      }
+      if (change === "concurrent discovery") await vi.waitFor(() => expect(notify).toHaveBeenCalledTimes(2));
+    } finally {
+      release.resolve();
+      clock.mockRestore();
+      checkout.mockRestore();
+      projects.mockRestore();
+      mocks.profileStore = undefined;
+      db.close();
+    }
+  },
+);
+
+it("rejoins legacy worktree attachments when only checkout aliases change", async () => {
+  const db = StateDb.open(":memory:");
+  const overlay = new SqliteOverlayStore(db);
+  const source = createSource();
+  const root = path.resolve(os.tmpdir(), "synthetic-separate-git");
+  const primary = path.join(root, "primary");
+  const common = path.join(root, "admin");
+  const linked = path.join(root, "linked");
+  const repository = { path: primary, id: primary, label: "Primary", kind: "local" as const };
+  const worktree = { ...repository, worktreePath: linked, kind: "worktree" as const };
+  const row = (id: string, projectKey: string, directory: typeof repository | typeof worktree): NavigationThreadSummary => ({
+    id, projectKey, source: "codex", title: id, titleSource: "explicit", linkedDirectories: [directory], inbox: { inInbox: false },
+  });
+  source.listThreads.mockResolvedValue([row("primary", primary, repository), row("linked", linked, worktree)]);
+  const published = Promise.withResolvers<void>();
+  source.registry.publishLocalEvent = async () => published.resolve();
+  const checkout = vi.spyOn(checkoutStore, "readNavigationCheckouts").mockResolvedValue([
+    { separateGit: { commonDirectory: common, checkoutRoot: primary, primary: repository } },
+    { separateGit: { commonDirectory: common, checkoutRoot: linked } },
+  ]);
+  const projects = vi.spyOn(worktreeProjects, "resolveNavigationWorktreeProjects").mockImplementation(async (directories) => ({ directories }));
+  const joins = vi.spyOn(overlay, "readNavigationQueryIndex");
+  const read = () => loadSidebarNavigationQueryIndex({ registry: source.registry, callerReason: "cold-sidebar" });
+  mocks.profileStore = overlay;
+  try {
+    db.raw.prepare("INSERT INTO threads(thread_id, payload) VALUES (?, ?)").run("codex:linked", JSON.stringify({
+      backend: "codex", threadId: "linked", extraLinkedDirectories: [{ ...worktree, path: common }],
+    }));
+    expect((await read()).threads.find(({ id }) => id === "linked")?.linkedDirectories[0]?.path).toBe(common);
+    await published.promise;
+    expect((await read()).threads.find(({ id }) => id === "linked")?.linkedDirectories[0]?.path).toBe(primary);
+    expect(joins).toHaveBeenCalledTimes(2);
+    expect(joins.mock.calls[0]![0].threads).toStrictEqual(joins.mock.calls[1]![0].threads);
+    expect(joins.mock.calls[0]![0].worktreeRepositoryAliases).toBeUndefined();
+    expect(joins.mock.calls[1]![0].worktreeRepositoryAliases?.size).toBe(1);
+  } finally {
+    checkout.mockRestore();
+    projects.mockRestore();
+    mocks.profileStore = undefined;
+    db.close();
+  }
+});
+
+it("visits each membership once when worktree aliases share a project", async () => {
+  const root = canonicalizeNavigationPath(path.resolve(os.tmpdir(), "synthetic-worktree-memberships"));
+  const primary = `${root}/main`;
+  const dir = (cwd: string, threadKeys: string[], latestUpdatedAt: number): NavigationQueryIndex["directories"][number] => ({
+    key: `directory:${cwd}`, label: path.basename(cwd), path: cwd, kind: "directory", threadKeys,
+    latestUpdatedAt, needsAttentionCount: 1,
+  });
+  const primaryRow = dir(primary, Array.from({ length: 12 }, (_, i) => `codex:audit-primary-${i}`), 50);
+  const aliases = Array.from({ length: 12 }, (_, i) => dir(`${root}/work-${i}`, [
+    primaryRow.threadKeys[0]!, `codex:audit-work-${i}`,
+  ], 50 + i));
+  const owner = vi.spyOn(worktreeStore, "resolveWorktreeRepositoryDirectory").mockImplementation(async (cwd) =>
+    cwd === primary ? undefined : { id: primary, path: primary, kind: "local", label: "main" });
+  const separate = vi.spyOn(worktreeStore, "readSeparateGitProjectCheckout").mockResolvedValue(undefined);
+  const add = Set.prototype.add;
+  let visits = 0;
+  const membership = vi.spyOn(Set.prototype, "add").mockImplementation(function (this: Set<unknown>, value: unknown) {
+    if (typeof value === "string" && value.startsWith("codex:audit-")) visits++;
+    return add.call(this, value);
+  });
+  let result: Awaited<ReturnType<typeof resolveNavigationWorktreeProjects>>;
+  try {
+    result = await resolveNavigationWorktreeProjects([primaryRow, ...aliases], { threads: [] });
+  } finally {
+    membership.mockRestore();
+    separate.mockRestore();
+    owner.mockRestore();
+  }
+  // Keep the primary order, then each unseen member in alias order. Repeated
+  // identities cannot force earlier memberships to be admitted again.
+  expect(result.directories).toEqual([{ ...primaryRow, needsAttentionCount: 13, latestUpdatedAt: 61,
+    threadKeys: [...primaryRow.threadKeys, ...aliases.map(({ threadKeys }) => threadKeys[1])],
+  }]);
+  expect(result.worktreeProjectAliases).toEqual({ [primaryRow.key]: aliases.map(({ key }) => key) });
+  expect(visits).toBe(primaryRow.threadKeys.length + aliases.length * 2);
 });
 
 it("evicts an older live backend scope when several individually admissible inventories exceed the shared byte budget", async () => {
@@ -1301,7 +1471,7 @@ it.each([8, 16, 32])("reuses checkout verdicts when one PR changes across %i mou
   expect((await page.verify(batches))[0]).toEqual([pr]);
   expect(verify.mock.calls.map(([rows, , checkout]) => [rows[0]?.number, checkout])).toEqual([[1, false]]);
   verify.mockClear();
-  await page.verify([[pr]]);
+  expect((await page.verify([[pr]]))[0]).toEqual([pr]);
   await settle();
   expect((await page.verify([[pr]]))[0]).toEqual([pr]);
   expect(verify.mock.calls.filter(([, , checkout]) => checkout !== false)).toHaveLength(0);
@@ -1311,6 +1481,82 @@ it.each([8, 16, 32])("reuses checkout verdicts when one PR changes across %i mou
   await settle();
   expect((await page.verify([[moved]]))[0]).toEqual([]);
   expect(verify.mock.calls.filter(([, , checkout]) => checkout !== false)).toHaveLength(1);
+});
+
+it("keeps a verified PR visible when a post-turn lookup rewrites its saved status", async () => {
+  const source = createSource();
+  const publish = vi.fn(async () => {});
+  source.registry.publishLocalEvent = publish;
+  const previous: PrSummary = { provider: "github.com", org: "fixture", repo: "project", number: 42,
+    url: "https://github.com/fixture/project/pull/42", state: "passing", headRefName: "topic",
+    headSha: "a".repeat(40), linkedDirectoryPaths: ["/fixture/project"] };
+  let canonical = previous;
+  const verify = vi.fn<DesktopBackendRegistry["canonicalizeNavigationPullRequests"]>(async () => [canonical]);
+  source.registry.canonicalizeNavigationPullRequests = verify;
+  const projection = navigationPullRequestProjection({ kind: "directory", registry: source.registry, backgroundValidation: true });
+  const read = async (stored: PrSummary) => (await projection.verify([[stored]]))[0];
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  await read(previous);
+  await settle();
+  expect(await read(previous)).toEqual([previous]);
+  await settle();
+  publish.mockClear();
+
+  canonical = { ...previous, state: "pending", headSha: "b".repeat(40) };
+  for (const listener of source.listeners) listener({ backend: "codex", notification: {
+    method: "pullRequest/status/updated", params: { prKey: buildPullRequestStatusKey(canonical), pr: canonical },
+  } });
+
+  // The post-turn lookup stores new status alongside the same attachment.
+  // The checkout never changed, so the next read must still include the PR.
+  expect(await read(canonical)).toEqual([canonical]);
+  expect(await read(previous)).toEqual([canonical]);
+  await settle();
+  expect(verify.mock.calls.filter(([, , checkout]) => checkout !== false)).toHaveLength(1);
+  expect(publish).not.toHaveBeenCalled();
+});
+
+it("retains checkout membership across status notifications and overlay writes in either order", async () => {
+  const observations = fc.array(fc.record({
+    checkState: fc.constantFrom("pending", "passing", "failing", "unknown"),
+    mergeState: fc.constantFrom("mergeable", "conflicting", "unknown"),
+    newHead: fc.boolean(),
+    writeFirst: fc.boolean(),
+    redeliver: fc.boolean(),
+  }), { minLength: 1, maxLength: 16, size: "max" });
+  await fc.assert(fc.asyncProperty(observations, async (steps) => {
+    const source = createSource();
+    const initial: PrSummary = { provider: "github.com", org: "fixture", repo: "project", number: 53,
+      url: "https://github.com/fixture/project/pull/53", state: "passing", headRefName: "topic",
+      headSha: "a".repeat(40), lifecycleState: "open", linkedDirectoryPaths: ["/fixture/project"] };
+    let canonical = initial;
+    let stored = initial;
+    const verify = vi.fn<DesktopBackendRegistry["canonicalizeNavigationPullRequests"]>(async () => [canonical]);
+    source.registry.canonicalizeNavigationPullRequests = verify;
+    const projection = navigationPullRequestProjection({ kind: "directory", registry: source.registry, backgroundValidation: true });
+    const read = async () => (await projection.verify([[stored]]))[0];
+    await read();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(await read()).toEqual([canonical]);
+
+    for (const [index, { checkState, mergeState, newHead, writeFirst, redeliver }] of steps.entries()) {
+      canonical = { ...canonical, state: checkState, checkState, mergeState,
+        headSha: newHead ? (index + 1).toString(16).padStart(40, "0") : canonical.headSha };
+      const send = () => {
+        for (const listener of source.listeners) listener({ backend: "codex", notification: {
+          method: "pullRequest/status/updated", params: { prKey: buildPullRequestStatusKey(initial), pr: canonical },
+        } });
+      };
+      if (writeFirst) stored = canonical;
+      else send();
+      expect(await read()).toEqual([canonical]);
+      if (writeFirst) send();
+      else stored = canonical;
+      if (redeliver) send();
+      expect(await read()).toEqual([canonical]);
+    }
+    expect(verify.mock.calls.filter(([, , checkout]) => checkout !== false)).toHaveLength(1);
+  }), { numRuns: 5 });
 });
 
 it.each(["owner", "viewer"] as const)("releases a cancelled sidebar %s waiter while another reader completes", async (stage) => {
@@ -1363,6 +1609,47 @@ it("keeps rejected automatic PRs hidden across sidebar cache pressure", async ()
     expect(verifyAttachments.mock.calls.filter(([prs, , verify]) => prs[0]?.number === 1 && verify !== false)).toHaveLength(2);
     expect(registry.publishLocalEvent).not.toHaveBeenCalled();
   } finally { clock.mockRestore(); }
+});
+
+it.each([false, true])("leaves a warm validation evicted during canonicalization unindexed (binding changed: %s)", async (bindingChanged) => {
+  const source = createSource();
+  const gate = Promise.withResolvers<void>();
+  const batches = Array.from({ length: 257 }, (_, index): PrSummary[] => [{
+    number: index + 1, provider: "github.com", org: "fixture", repo: "project", state: "passing",
+    url: `https://github.com/fixture/project/pull/${index + 1}`, headRefName: "topic",
+  }]);
+  const first = batches[0]![0]!;
+  const changed: PrSummary = { ...first, state: "pending" };
+  const verify = vi.fn<DesktopBackendRegistry["canonicalizeNavigationPullRequests"]>(async (prs, _demand, checkouts) => {
+    if (prs[0] === changed && checkouts === false) {
+      await gate.promise;
+      return [bindingChanged ? { ...changed, headRefName: "other-topic" } : changed];
+    }
+    return prs;
+  });
+  source.registry.canonicalizeNavigationPullRequests = verify;
+  const projection = navigationPullRequestProjection({ kind: "directory", registry: source.registry, backgroundValidation: true });
+  const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+  await projection.verify(batches.slice(0, 256));
+  await settle();
+  verify.mockClear();
+
+  // The second read evicts the first while it is suspended in canonicalization.
+  const reading = projection.verify([[changed], batches[256]!]);
+  gate.resolve();
+  await reading;
+  await settle();
+  const event: AgentEvent = { backend: "codex", notification: {
+    method: "pullRequest/status/updated", params: { pr: changed, prKey: buildPullRequestStatusKey(changed) },
+  } };
+  // Count entries a status event finds through the reverse index.
+  const add = vi.spyOn(Set.prototype, "add");
+  try {
+    for (const listener of source.listeners) listener(event);
+    const invalidated = add.mock.calls.length;
+    expect(invalidated).toBe(0);
+  } finally { add.mockRestore(); }
+  expect(verify.mock.calls.filter(([prs, , checkouts]) => prs[0]?.number === first.number && checkouts !== false)).toHaveLength(0);
 });
 
 it("reuses membership across a PR status burst while pages observe the current registry", async () => {
@@ -1682,6 +1969,12 @@ it("never requests stack projection for composer mention queries", () => {
   for (const query of queries) {
     expect((navigationQueryShowsStacks as (q: NavigationQueryRequest["query"], c?: NavigationQueryRequest["consumer"]) => boolean)(query, "mentions")).toBe(false);
   }
+});
+
+it("reserves stack discovery for consumers that render it", () => {
+  const query: NavigationQueryRequest["query"] = { kind: "exact", identities: [{ backend: "codex", threadId: "t1" }] };
+  expect(navigationQueryShowsStacks(query, "exact-link")).toBe(false);
+  expect(navigationQueryShowsStacks(query, "main-sidebar")).toBe(true);
 });
 
 it.each([true, false])("bounds cold and repeated navigation stack discovery with worktree config %s", async (extension) => {

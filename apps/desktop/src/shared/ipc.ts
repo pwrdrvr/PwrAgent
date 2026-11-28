@@ -165,6 +165,9 @@ export const MANAGED_RUNTIME_PROGRESS_EVENT_CHANNEL =
   "managed-runtime:progress-event";
 export const MANAGED_RUNTIME_PROGRESS_READ_CHANNEL =
   "managed-runtime:progress-read";
+export const CODEX_USER_UPDATE_READ_CHANNEL = "codex-user-update:read";
+export const CODEX_USER_UPDATE_START_CHANNEL = "codex-user-update:start";
+export const CODEX_USER_UPDATE_EVENT_CHANNEL = "codex-user-update:state-event";
 export const GITHUB_PR_AUTHENTICATION_FAILURE_EVENT_CHANNEL =
   "app-server:github-pr-authentication-failure";
 export const GITHUB_PR_AUTHENTICATION_FAILURE_ACK_CHANNEL =
@@ -223,6 +226,8 @@ export const SCHEDULED_ACTIONS_LIST_CHANNEL = "scheduled-actions:list";
 export const SCHEDULED_ACTIONS_CREATE_CHANNEL = "scheduled-actions:create";
 export const SCHEDULED_ACTIONS_UPDATE_CHANNEL = "scheduled-actions:update";
 export const SCHEDULED_ACTIONS_CANCEL_CHANNEL = "scheduled-actions:cancel";
+export const AGENT_NOTIFICATIONS_MANAGE_CHANNEL = "agent-notifications:manage";
+export const AGENT_NOTIFICATIONS_CHANGED_EVENT_CHANNEL = "agent-notifications:changed";
 export const SCHEDULED_ACTIONS_SEND_NOW_CHANNEL = "scheduled-actions:send-now";
 export const THREAD_TODOS_LIST_CHANNEL = "thread-todos:list";
 export const THREAD_REVIEWS_LIST_CHANNEL = "thread-reviews:list";
@@ -1098,6 +1103,10 @@ export const NAVIGATION_MARK_DIRECTORY_SEEN_CHANNEL = "navigation:mark-directory
 export const NAVIGATION_ATTENTION_VIEW_RELEASE_CHANNEL = "navigation:release-attention-view";
 
 export const USAGE_ACTIVITY_READ_CHANNEL = "usage-activity:readUsageActivity";
+export const FACTORY_PROJECT_READ_CHANNEL = "factory:readProject";
+export const FACTORY_PROJECTS_CHANNEL = "factory:projects";
+export const FACTORY_OPEN_WINDOW_CHANNEL = "factory:openWindow";
+export const FACTORY_OPEN_THREAD_CHANNEL = "factory:openThread";
 
 /** Stored pricing totals for a thread and every sub-thread under it. */
 export const THREAD_FAMILY_PRICING_READ_CHANNEL = "pricing:readThreadFamilyPricing";
@@ -1126,3 +1135,6 @@ export const NAVIGATION_CONTINUE_THREAD_ENVIRONMENT_STARTUP_CHANNEL =
 export const THREAD_PULL_REQUEST_READ_MERGE_CHANNEL = "thread-pull-request:read-merge";
 /** Merges one of a local thread's attached PRs from its PR card. */
 export const THREAD_PULL_REQUEST_MERGE_CHANNEL = "thread-pull-request:merge";
+
+export const FACTORY_LANDING_CHANNEL = "factory:landing";
+export const FACTORY_ADMISSION_CHANNEL = "factory:admission";

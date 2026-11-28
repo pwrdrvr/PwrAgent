@@ -1,3 +1,6 @@
+import { createFactoryOperatorCommands, lazyFactoryCommand } from "./factory/factory-operator-commands";
+import { createOwnerFactoryBranchReview } from "./factory/factory-branch-review-runtime";
+import { createOwnerFactoryAdmission } from "./factory/factory-admission-runtime";
 import path from "node:path";
 import type { ApprovedLabCheckout } from "./resource-checkouts/pwrsuitelab-checkout-adapter";
 import { createResourceCheckoutToolHandler } from "./agent-tools/pwragent-resource-checkout-agent-tools";
@@ -490,6 +493,19 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       },
     )
     : undefined;
+  const factoryOwner = {
+    federation: federationRuntime,
+    leaseHeld: () => federationLease.snapshot().leaseHeld,
+  };
+  const factoryAdmission = resourceCheckouts && createOwnerFactoryAdmission({ ...factoryOwner, checkouts: resourceCheckouts });
+  const factoryScaling = resourceCheckouts && lazyFactoryCommand(async () => {
+    const { createOwnerFactoryScaling } = await import("./factory/factory-scaling-runtime");
+    return createOwnerFactoryScaling(factoryOwner);
+  });
+  const factoryOperator = bootMode === "active-profile" && !host.runtimePolicy?.factoryBuilderWorkspaceRoot;
+  const factoryBranchReview = bootMode === "active-profile" && createOwnerFactoryBranchReview(
+    registry, federationRuntime, () => federationLease.snapshot().leaseHeld,
+  );
   if (resourceCheckouts) registry.setResourceCheckoutHandler(
     createResourceCheckoutToolHandler(
       resourceCheckouts,
@@ -529,35 +545,61 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   // tab and the strip above the composer read it); a background batch
   // wakes the thread with a queued turn when it ends.
   let researchServiceRef: ReturnType<typeof initializeResearchRuntime> | undefined;
-  getDesktopBackendRegistry().setPwrAgentOpenAIDecisionsHandler(
-    createOpenAIDecisionsAgentToolsHandler({
-      settings: getDesktopSettingsService(),
-      recordUsageLines: async (lines) =>
-        await getDesktopBackendRegistry().recordOpenAIDecisionsUsageLines(lines),
-      announceBatch: async (update) =>
-        await getDesktopBackendRegistry().publishDecisionBatchUpdate(update),
-      wakeThread: async (caller, wake) =>
-        await getDesktopBackendRegistry().deliverDecisionBatchWakeup({ ...caller, ...wake }),
-      resolveThreadRoots: async (caller) =>
-        await getDesktopBackendRegistry().resolveThreadFileAccessRoots(caller.backend, caller.threadId),
-      privateStorageRoots: () => getDesktopBackendRegistry().getLocalFilePrivateStorageRoots(),
-      resolveCallerResearchRuns: (caller) => researchServiceRef?.memberRuns({
-        backend: caller.backend as AppServerBackendKind,
-        threadId: caller.threadId,
-      }) ?? [],
-      resolveResearchRunContext: (caller, runId) => researchServiceRef?.runParticipants(runId, {
-        backend: caller.backend as AppServerBackendKind,
-        threadId: caller.threadId,
-      }),
-      onBackgroundBatchSettled: (caller, woken) => {
-        if (woken) return;
-        researchServiceRef?.observeDecisionBatchFinished({
-          backend: caller.backend as AppServerBackendKind,
-          threadId: caller.threadId,
-        });
-      },
+  const decisionHandler = createOpenAIDecisionsAgentToolsHandler({
+    settings: getDesktopSettingsService(),
+    recordUsageLines: async (lines) =>
+      await getDesktopBackendRegistry().recordOpenAIDecisionsUsageLines(lines),
+    announceBatch: async (update) =>
+      await getDesktopBackendRegistry().publishDecisionBatchUpdate(update),
+    wakeThread: async (caller, wake) =>
+      await getDesktopBackendRegistry().deliverDecisionBatchWakeup({ ...caller, ...wake }),
+    resolveThreadRoots: async (caller) =>
+      await getDesktopBackendRegistry().resolveThreadFileAccessRoots(caller.backend, caller.threadId),
+    privateStorageRoots: () => getDesktopBackendRegistry().getLocalFilePrivateStorageRoots(),
+    resolveCallerResearchRuns: (caller) => researchServiceRef?.memberRuns({
+      backend: caller.backend as AppServerBackendKind,
+      threadId: caller.threadId,
+    }) ?? [],
+    resolveResearchRunContext: (caller, runId) => researchServiceRef?.runParticipants(runId, {
+      backend: caller.backend as AppServerBackendKind,
+      threadId: caller.threadId,
     }),
-  );
+    onBackgroundBatchSettled: (caller, woken) => {
+      if (woken) return;
+      researchServiceRef?.observeDecisionBatchFinished({
+        backend: caller.backend as AppServerBackendKind,
+        threadId: caller.threadId,
+      });
+    },
+  });
+  registry.setPwrAgentOpenAIDecisionsHandler(decisionHandler);
+  const factoryCommands = factoryOperator ? createFactoryOperatorCommands({
+    publication: {
+      ...factoryOwner,
+      prepareCreatePolicy: (threadId, repository, standing) => standing
+        ? registry.prepareFactoryStandingForgePolicy(threadId, repository, "pull_requests")
+        : registry.prepareOperatorPullRequestPolicy(threadId, repository),
+      github: async (...args) => {
+        if (!settings.isForgeEnabled("github")) throw new Error("GitHub reads are disabled.");
+        return service.getForgeCiClient().requestGithub(...args);
+      },
+    },
+    landing: {
+      ...factoryOwner,
+      githubEnabled: () => settings.isForgeEnabled("github"),
+      github: (...args) => service.getForgeCiClient().requestGithubForOperatorMergePreflight(...args),
+      githubStanding: (...args) => service.getForgeCiClient().requestGithub(...args),
+    },
+    standing: {
+      ...factoryOwner,
+      prepareQueuePolicy: (threadId, repository) => registry.prepareFactoryStandingForgePolicy(threadId, repository, "approve_merge"),
+      assess: (threadId, authority, input) => decisionHandler.invokeFactoryAssessment({ backend: "codex", threadId },
+        authority, input, AbortSignal.timeout(60_000)),
+      track: (threadId, url, fence) => registry.trackFactoryPullRequest(threadId, url, fence),
+    },
+    readPrStatus: async (key) => (await service.readFactoryCachedPrStatus(key))?.pr,
+  }) : undefined;
+  if (factoryCommands) service.onPrStatusTransition(factoryCommands.observeStandingPr);
   const researchEnabled = () => getDesktopSettingsService().resolveResearchEnabled?.() === true;
   const readReadyDecisionProviders = async () =>
     readyDecisionProviders(await readDecisionProvidersReadiness(getDesktopSettingsService()));
@@ -805,7 +847,7 @@ wireOwnerRendererEvents();
   const queues = startOwnerQueues(federationRuntime, {
     registry,
     readDefaultMergeMethod: () => settings.resolveDefaultMergeMethod(),
-    readReviewStackHold: (review) => getDesktopAppServerService().automationStackHold(review),
+    readReviewStackHold: (review, observation) => getDesktopAppServerService().automationStackHold(review, observation),
     registerContinueAfter: async ({ backend, threadId, continueAfter }) => {
       await getDesktopAppServerService().manageThreadDependencies({
         action: "create",
@@ -958,7 +1000,10 @@ wireOwnerRendererEvents();
   return {
     registry, service, config, settings, federationRuntime, messagingRuntime,
     mcpGateway, scheduledActions, automations, leaseManager, federationLease, messagingLease,
-    queues, resourceCheckouts,
+    queues, resourceCheckouts, factoryAdmission, factoryBranchReview, factoryScaling,
+    factoryPublication: factoryCommands?.factoryPublication,
+    factoryLanding: factoryCommands?.factoryLanding,
+    factoryStanding: factoryCommands?.factoryStanding,
     prewarm: prewarmInitialThreadList,
     onConfigPatchWritten: async (patch: DesktopSettingsConfigPatch, previousProviderDefaults?: Record<string, DesktopProviderModelDefaults>) => {
       if (previousProviderDefaults) {

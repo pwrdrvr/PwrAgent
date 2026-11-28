@@ -21,7 +21,8 @@ import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
 import { useModalDialog } from "../../lib/useModalDialog";
 import type { ClaudeSignInControls } from "../notifications/useClaudeSignIn";
 import { findCodexLaunchFailure } from "../notifications/CodexLaunchNotice";
-import { ManagedRuntimeProgressStrip, useManagedRuntimeProgress } from "../settings/ManagedRuntimeProgress";
+import { ManagedRuntimeProgressStrip } from "../settings/ManagedRuntimeProgress";
+import { useOpenAiCodexInstall } from "../settings/useOpenAiCodexInstall";
 import type { DesktopSettingsState } from "../settings/useDesktopSettings";
 import type { ManagedRuntimeProgress } from "../../../../shared/managed-runtime-progress";
 import {
@@ -603,7 +604,7 @@ const CLAUDE_SIGN_IN_COMMAND = "claude auth login";
 
 type AgentRow = { definition: AgentDefinition; state: GetStartedAgentState };
 
-type AgentsModel = {
+export type AgentsModel = {
   rows: AgentRow[];
   refreshing: boolean;
   error?: string;
@@ -619,7 +620,7 @@ type AgentsModel = {
   codexInstall: CodexInstallModel;
 };
 
-/** PwrAgent installing its own verified Codex build from this page. */
+/** PwrAgent installing OpenAI’s Codex from this page. */
 type CodexInstallModel = {
   offer?: CodexInstallOffer;
   installing: boolean;
@@ -643,12 +644,27 @@ function acpEnabled(snapshot: DesktopSettingsSnapshot | undefined, id: AcpAgentI
  * after an install or a browser sign-in. Nothing installs or signs in
  * until its button is clicked.
  */
-function useGetStartedAgents(params: {
+export function useGetStartedAgents(params: {
   settings: DesktopSettingsState;
   desktopApi?: DesktopApi;
   separateLogin: boolean;
+  /**
+   * The Codex login Codex's row checks and signs in to. First run signs in
+   * to this computer's own (`""`, `~/.codex/`); an existing profile signs in
+   * to the one it runs Codex with.
+   */
+  codexAuthProfile?: string;
+  /**
+   * When coming back to the window rechecks every agent. Get started does
+   * while no agent is ready yet; a page that can stay up indefinitely only
+   * after the user opened an install or sign-in step from it.
+   */
+  recheckOnFocus?: "while-not-ready" | "after-setup-step";
 }): AgentsModel {
   const { settings, desktopApi, separateLogin } = params;
+  const codexAuthProfile = params.codexAuthProfile ?? "";
+  const codexAuthProfileRef = useRef(codexAuthProfile);
+  codexAuthProfileRef.current = codexAuthProfile;
   // Read here, not from the app's backend summaries, which first run does
   // not load. Claude Code's row is drawn from it.
   const [backends, setBackends] = useState<readonly BackendSummary[]>();
@@ -677,7 +693,7 @@ function useGetStartedAgents(params: {
       || (current.kind === "signed-out" && current.cancelled === true);
     setCodexSignIn((current) => keep(current) ? current : { kind: "checking" });
     try {
-      const result = await api.checkCodexAuthProfileStatus({ profile: "" });
+      const result = await api.checkCodexAuthProfileStatus({ profile: codexAuthProfileRef.current });
       setCodexSignIn((current) => result.authenticated
         ? { kind: "signed-in", email: result.email, planType: result.planType }
         : keep(current)
@@ -781,8 +797,8 @@ function useGetStartedAgents(params: {
     setupStepOpenedRef.current = true;
     setCodexSignIn({ kind: "starting" });
     try {
-      // This computer's own login: the empty profile is `~/.codex/`.
-      const result = await api.startCodexAuthProfileLogin({ profile: "" });
+      // First run: this computer's own login, the empty profile `~/.codex/`.
+      const result = await api.startCodexAuthProfileLogin({ profile: codexAuthProfileRef.current });
       if (result.authenticated) {
         await checkCodexSignIn();
         return;
@@ -813,7 +829,6 @@ function useGetStartedAgents(params: {
     snapshot,
     discovering: codexDiscovering,
     desktopApi,
-    settingsRef,
     refresh,
   });
   const rows = useMemo((): AgentRow[] => AGENTS.map((definition) => {
@@ -842,7 +857,7 @@ function useGetStartedAgents(params: {
   }), [acpEntries, backends, codexDiscovering, codexSignIn, optimisticEnabled, separateLogin, snapshot]);
 
   recheckOnFocusRef.current = codexSignIn.kind === "waiting"
-    || !canStartWithAgents(rows.map((row) => row.state));
+    || (params.recheckOnFocus !== "after-setup-step" && !canStartWithAgents(rows.map((row) => row.state)));
 
   return {
     rows,
@@ -862,58 +877,33 @@ function useGetStartedAgents(params: {
 }
 
 /**
- * Install PwrAgent's verified Codex build for a user with no working Codex,
- * as T3 Code does, instead of sending them to a terminal. Turning the build
- * on downloads, verifies and activates it before the write returns; the
- * discovery that follows makes it the Codex this page signs in with. If the
- * build is already on and a first install failed, discovery retries it.
+ * Install OpenAI's Codex for a user with no working Codex, as T3 Code does,
+ * instead of sending them to a terminal. The request downloads, verifies and
+ * places the latest release under the PwrAgent root before it returns; the
+ * discovery it runs makes that the Codex this page signs in with, and PwrAgent
+ * keeps it current from then on. A user-installed Codex that works still wins.
  */
 function useCodexInstall(params: {
   snapshot: DesktopSettingsSnapshot | undefined;
   discovering: boolean;
   desktopApi?: DesktopApi;
-  settingsRef: { current: DesktopSettingsState };
   refresh: () => Promise<void>;
 }): CodexInstallModel {
-  const { snapshot, discovering, desktopApi, settingsRef, refresh } = params;
-  const [installing, setInstalling] = useState(false);
-  const [error, setError] = useState<string>();
-  const progress = useManagedRuntimeProgress(desktopApi, "codex");
+  const { snapshot, discovering, desktopApi, refresh } = params;
   const offer = codexInstallOffer({
     snapshot,
     discovering,
     launchFailure: findCodexLaunchFailure(snapshot?.models?.codex?.discovery),
   });
-  const install = useCallback(async (): Promise<void> => {
-    setInstalling(true);
-    setError(undefined);
-    try {
-      const codex = settingsRef.current.snapshot?.models.codex;
-      const managedOn = codex?.managedBuildsRequiredBy !== undefined || codex?.managedBuilds?.value === true;
-      if (!managedOn) {
-        const saved = await settingsRef.current.writeConfig({ models: { codex: { managedBuilds: true } } });
-        if (!saved) {
-          setError("PwrAgent couldn't install its Codex build. Try again, or install Codex yourself.");
-          return;
-        }
-      }
-      await refresh();
-    } catch (caught) {
-      setError(caught instanceof Error ? caught.message : String(caught));
-    } finally {
-      setInstalling(false);
-    }
-  }, [refresh, settingsRef]);
-  return {
-    offer,
-    installing,
-    ...(error ? { error } : {}),
-    ...(progress ? { progress } : {}),
-    install,
-  };
+  const install = useOpenAiCodexInstall({
+    desktopApi,
+    discoveryIntent: "setup-user-action",
+    onInstalled: refresh,
+  });
+  return { offer, ...install };
 }
 
-function AgentList(props: {
+export function AgentList(props: {
   agents: AgentsModel;
   desktopApi?: DesktopApi;
   claudeSignIn?: ClaudeSignInControls;
@@ -1128,9 +1118,9 @@ function AgentRowView(props: {
   const detail = codexWaiting
     ? "Finish signing in on the page that opened. PwrAgent checks again when you come back."
     : codexInstallOffer?.reason === "missing" && state.kind === "not-installed"
-      ? "PwrAgent can download and verify its own Codex build for you."
+      ? "PwrAgent can install OpenAI’s Codex for you and keep it up to date."
       : codexInstallOffer?.reason === "broken" && state.kind === "not-installed"
-        ? "The Codex on this computer doesn't start. PwrAgent can install its own verified build."
+        ? "The Codex on this computer doesn't start. PwrAgent can install OpenAI’s Codex for you."
         : "detail" in state ? state.detail : undefined;
   const showCodexInstallPanel = definition.id === "codex"
     && (codexInstallOffer !== undefined || codexProgress !== undefined || codexInstall.error !== undefined);
@@ -1222,8 +1212,8 @@ function CodexInstallPanel(props: {
         <>
           <p className="get-started__agent-note">
             Codex {offer.version} is too old for the newest models, which need
-            Codex {offer.minimumVersion} or later. PwrAgent can install its own
-            verified build and keep it current.
+            Codex {offer.minimumVersion} or later. PwrAgent can install
+            OpenAI’s latest Codex and keep it up to date.
           </p>
           <div className="get-started__row-actions">
             <button
@@ -1232,7 +1222,7 @@ function CodexInstallPanel(props: {
               disabled={props.installing}
               onClick={() => void install.install()}
             >
-              {props.installing ? "Installing…" : "Use PwrAgent's Codex"}
+              {props.installing ? "Installing…" : "Install latest Codex"}
             </button>
           </div>
         </>

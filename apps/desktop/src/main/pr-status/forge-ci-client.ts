@@ -24,10 +24,15 @@ export type GithubRequest = {
   accept?: string;
   raw?: boolean;
   graphql?: boolean;
+  /** Allow a missing `repository.selected` pull request in a partial GraphQL response. */
+  allowMissingSelectedPullRequest?: boolean;
   /** Archive path to write the ZIP response to. */
   downloadArtifact?: string;
   /** Apply a profile’s enterprise account selection for Continue After. */
   enterpriseCi?: boolean;
+  /** Last synchronous check after admission and authentication, before sending a write. */
+  prepareDispatch?: () => Promise<void>;
+  beforeDispatch?: () => void;
 };
 const FAILED = new Set(["failure", "failed", "timed_out", "action_required", "startup_failure"]);
 function object(value: unknown): Payload {
@@ -349,6 +354,7 @@ export class ForgeCiClient {
     if (checkHost) this.assertEnterpriseCiHost(r.host);
     const token = await readToken();
     if (!token) throw new ForgeReadError("unauthenticated", `Sign in with GitHub CLI for ${r.host} in Settings → Git.`);
+    if (request.prepareDispatch) await request.prepareDispatch();
     signal?.throwIfAborted();
     if (!this.options.enabled("github")) throw new ForgeReadError("provider_disabled", "GitHub was disabled before the request started.");
     if (checkHost) this.assertEnterpriseCiHost(r.host);
@@ -360,7 +366,9 @@ export class ForgeCiClient {
     const method = request.graphql ? "POST" : request.method ?? "GET";
     const headers: Record<string, string> = { Authorization: `Bearer ${token}`, Accept: request.accept ?? "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" };
     if (request.body !== undefined) headers["Content-Type"] = "application/json";
-    let response = await fetcher(url, { method, signal: requestSignal, redirect: "manual", headers, ...(request.body !== undefined ? { body: JSON.stringify(request.body) } : {}) });
+    const requestBody = request.body === undefined ? undefined : JSON.stringify(request.body);
+    request.beforeDispatch?.();
+    let response = await fetcher(url, { method, signal: requestSignal, redirect: "manual", headers, ...(requestBody !== undefined ? { body: requestBody } : {}) });
     if ((raw || request.downloadArtifact) && response.status === 302) {
       const location = response.headers.get("location");
       let url: URL;
@@ -421,8 +429,16 @@ export class ForgeCiClient {
     if (!body) return null;
     const parsed = JSON.parse(body) as unknown;
     if (request.graphql) {
-      const errors = (parsed as { errors?: Array<{ message?: unknown }> }).errors;
+      const { data, errors } = parsed as {
+        data?: { repository?: { selected?: unknown } };
+        errors?: Array<{ message?: unknown; type?: unknown; path?: unknown }>;
+      };
       if (Array.isArray(errors) && errors.length) {
+        if (request.allowMissingSelectedPullRequest && data?.repository?.selected === null
+          && errors.every((entry) => entry?.type === "NOT_FOUND" && Array.isArray(entry.path)
+            && entry.path.length === 2 && entry.path[0] === "repository" && entry.path[1] === "selected")) {
+          return { data };
+        }
         const error = new ForgeReadError("rejected", `GitHub GraphQL refused the request: ${redactForgeLog(String(errors[0]?.message ?? "unknown error")).slice(0, 600)}`);
         throw Object.assign(error, { providerReported: true });
       }

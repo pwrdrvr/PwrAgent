@@ -102,11 +102,12 @@ export function codexAgentState(params: {
 }
 
 /**
- * Why Get started should offer PwrAgent's own Codex build, if it should.
+ * Why Get started should offer to install OpenAI's Codex, if it should.
  *
  * T3 Code and similar apps install Codex for the user instead of leaving them
- * at a terminal. PwrAgent already ships a verified Codex build, so the three
- * dead ends a new user can hit all lead to the same one-click install:
+ * at a terminal. PwrAgent installs OpenAI's release under its own root and
+ * keeps it current, so the three dead ends a new user can hit all lead to the
+ * same one-click install:
  * - `missing`: no Codex at all;
  * - `broken`: a Codex was found but does not start;
  * - `outdated`: a working Codex too old for the newest models.
@@ -124,8 +125,9 @@ export function codexInstallOffer(params: {
   launchFailure?: { command: string };
 }): CodexInstallOffer | undefined {
   const codex = params.snapshot?.models?.codex;
-  if (!codex || codex.path?.source === "env") return undefined;
-  if (!selectedCodexCandidate(params.snapshot)) {
+  if (!codex?.discovery || codex.path?.source === "env") return undefined;
+  const selected = selectedCodexCandidate(params.snapshot);
+  if (!selected) {
     if (params.discovering) return undefined;
     return params.launchFailure
       ? { reason: "broken", command: params.launchFailure.command }
@@ -133,7 +135,9 @@ export function codexInstallOffer(params: {
   }
   const advisory = codex.versionAdvisory;
   const managedOn = codex.managedBuildsRequiredBy !== undefined || codex.managedBuilds?.value === true;
-  if (advisory && advisory.installer !== "pwragent" && !managedOn) {
+  // A path the operator chose keeps winning over the install (main's
+  // `applyOpenAiCodexFallback`), so installing would change nothing.
+  if (advisory && advisory.installer !== "pwragent" && !managedOn && selected.source !== "config") {
     return { reason: "outdated", version: advisory.version, minimumVersion: advisory.minimumVersion };
   }
   return undefined;
