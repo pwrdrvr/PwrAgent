@@ -6,7 +6,7 @@ import type {
   NavigationDirectorySummary,
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
-import { FixtureSidebar as Sidebar } from "../../../test/navigation-presentation-fixture";
+import { FixtureDirectoriesList, FixtureSidebar as Sidebar } from "../../../test/navigation-presentation-fixture";
 import { FederationDisplayLabelsProvider } from "../../../lib/federation-display-label";
 import type {
   PendingLaunchpadCreation,
@@ -127,6 +127,7 @@ function renderSidebar(props: {
   directories?: NavigationDirectorySummary[];
   drafts?: SubthreadLaunchpadDraft[];
   selectedItemKey?: string;
+  loading?: boolean;
   onSelectPendingLaunchpad?: (entry: PendingSidebarRow) => void;
   onDiscardSubthreadDraft?: (draft: SubthreadLaunchpadDraft) => void;
   onDetachSubthreadDraft?: (draft: SubthreadLaunchpadDraft) => void;
@@ -139,7 +140,7 @@ function renderSidebar(props: {
       directories={props.directories ?? directories}
       inboxThreads={[]}
       loaded
-      loading={false}
+      loading={props.loading ?? false}
       pendingLaunchpadCreations={props.creations}
       pendingThreadStartRows={props.pendingThreadStarts}
       subthreadLaunchpadDrafts={props.drafts}
@@ -240,6 +241,58 @@ describe("a thread that is still starting", () => {
     expect(screen.getByRole("list", { name: "Threads in PwrSnap" }))
       .toContainElement(screen.getByRole("button", { name: "Add a crop tool, starting in PwrSnap" }));
     expect(screen.queryByText("No threads in this directory yet.")).not.toBeInTheDocument();
+  });
+
+  it.each(["directories", "inbox", "recents", "attention"] as const)("keeps a submitted row while %s reloads during setup", (browseMode) => {
+    const starting = creation();
+    renderSidebar({
+      browseMode,
+      threads: [thread("Older thread")],
+      creations: [starting],
+      selectedItemKey: starting.selectionKey,
+      loading: true,
+    });
+
+    expect(screen.getByRole("button", { name: "Add a crop tool, starting in PwrSnap" })).toBeVisible();
+  });
+
+  it("keeps a newly admitted pin visible while the unpinned page loads", () => {
+    renderSidebar({
+      browseMode: "inbox",
+      threads: [thread("Created thread", { pinnedRank: "1024" })],
+      creations: [],
+      selectedItemKey: "codex:Created thread",
+      loading: true,
+    });
+
+    expect(screen.getByRole("button", { name: "Created thread, pinned" })).toBeVisible();
+  });
+
+  it.each(["root", "child"] as const)("keeps an unplaced %s start until a list actually admits its created row", (placement) => {
+    const parentThreadId = placement === "child" ? "parent" : undefined;
+    const starting = creation({ directoryKey: "directory:/other/checkout", threadKey: "codex:created",
+      parentThreadKey: parentThreadId && `codex:${parentThreadId}` });
+    const created = thread("created", { parentThreadId });
+    const threads = parentThreadId ? [thread(parentThreadId), created] : [created];
+    const view = (ownerThreads: NavigationThreadSummary[]) => (
+      <FixtureDirectoriesList
+        directories={directories}
+        ownerThreads={ownerThreads}
+        threads={threads}
+        startingThreads={[starting]}
+        selectedItemKey="codex:created"
+        onSelectThread={() => undefined}
+        onOpenLaunchpad={async () => undefined}
+        onOpenThreadContextMenu={() => undefined}
+      />
+    );
+    const { rerender } = render(view([]));
+    const pending = screen.getByRole("button", { name: "Add a crop tool, starting in PwrSnap" });
+    expect(pending).toBeVisible();
+    expect(pending).toHaveAttribute("aria-pressed", "true");
+    rerender(view(threads));
+    expect(screen.getByRole("button", { name: "created" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /starting in PwrSnap/ })).toBeNull();
   });
 
   it("starts a peer's thread in the local project its row lands in", () => {

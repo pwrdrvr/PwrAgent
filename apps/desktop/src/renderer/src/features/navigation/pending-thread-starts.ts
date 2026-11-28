@@ -6,6 +6,8 @@ import type {
   AppServerPendingThreadStart,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { applyLaunchpadEnvironmentSetupProgress, type LaunchpadEnvironmentSetupProgress } from "../../lib/launchpad-setup-progress";
+import type { NavigationWindowQueriesState } from "../../lib/navigation-window-queries";
+import { navigationThreadSelectionKey } from "../../lib/navigation-query-state";
 import type { PendingLaunchpadCreation } from "../../lib/useThreadNavigation";
 
 /**
@@ -78,6 +80,31 @@ export function retirePendingThreadStart(
   return starts.some((entry) => entry.start.startId === startId)
     ? starts.filter((entry) => entry.start.startId !== startId)
     : starts;
+}
+
+/** A reply, exact lookup or empty refresh cannot replace a starting row.
+ * Only an admitted collection page carrying the row (or an archive) can. */
+export function settledStartingThreadKeys(keys: ReadonlySet<string>, params: {
+  resources: NavigationWindowQueriesState["resources"];
+  acceptedPages: ReadonlyMap<string, unknown>;
+  loadedRows: { has: (key: string) => boolean } | undefined;
+  archivedThreadKeys: ReadonlySet<string>;
+}): Set<string> {
+  const settled = new Set([...keys].filter((key) => params.archivedThreadKeys.has(key)));
+  if (!params.loadedRows || settled.size === keys.size) return settled;
+  for (const [id, { state, restoredFromCache }] of params.resources) {
+    const kind = state.request.query.kind;
+    if (kind !== "lens" && kind !== "directory" && kind !== "children") continue;
+    const page = state.page;
+    if (!page || restoredFromCache || state.stale || state.error || state.rebaselineRequired
+      || params.acceptedPages.get(id) !== page) continue;
+    for (const { row } of page.entries) {
+      const key = navigationThreadSelectionKey(row.ref);
+      if (keys.has(key) && params.loadedRows.has(key)) settled.add(key);
+    }
+    if (settled.size === keys.size) break;
+  }
+  return settled;
 }
 
 /** A thread's row key, as `threadSummaryIdentityKey` spells it in this machine's list. */

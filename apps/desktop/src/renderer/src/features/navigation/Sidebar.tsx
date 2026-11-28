@@ -1491,11 +1491,12 @@ function SidebarContent(props: SidebarProps) {
   const handleProjectRevealComplete = useCallback(() => {
     setProjectReveal(undefined);
   }, []);
-  // Shown in place of the list, which then takes no footer.
-  const listStatus = props.loading ? (
+  // Page reads complete independently. Keep the rows we can already show
+  // while a directory or the other half of a split lens reloads.
+  const hasListRows = startingThreads.length > 0 || renderedThreads.length > 0;
+  const listStatus = hasListRows ? null : props.loading ? (
     <p className="sidebar-empty">Loading threads…</p>
-  ) : props.providerRefresh?.state === "checking"
-    && renderedThreads.length === 0 ? (
+  ) : props.providerRefresh?.state === "checking" ? (
     <p className="sidebar-empty">Checking providers…</p>
   ) : props.error && !props.loaded ? (
     <p className="sidebar-error">{props.error}</p>

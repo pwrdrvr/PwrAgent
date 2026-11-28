@@ -7625,14 +7625,15 @@ describe("useThreadNavigation", () => {
         materializations.push(deferred);
         return await deferred.promise;
       });
+      const readPopulation = vi.fn(async () => snapshot);
       const desktopApi: DesktopApi = {
         ensureDirectoryLaunchpad,
-        readPopulation: vi.fn(async () => snapshot),
+        readPopulation,
         materializeDirectoryLaunchpad,
         onAgentEvent: () => () => undefined,
       };
       const rendered = renderHook(() => useThreadNavigation(desktopApi));
-      return { ...rendered, materializations, materializeDirectoryLaunchpad };
+      return { ...rendered, materializations, materializeDirectoryLaunchpad, readPopulation, snapshot };
     };
 
     it("uses every submitted text part for the starting title", async () => {
@@ -7659,7 +7660,7 @@ describe("useThreadNavigation", () => {
     });
 
     it("frees the directory's launchpad for another thread", async () => {
-      const { result, materializations, materializeDirectoryLaunchpad } =
+      const { result, materializations, materializeDirectoryLaunchpad, readPopulation, snapshot } =
         renderStartingLaunchpad();
       await waitFor(() => {
         expect(result.current.selectedThread?.id).toBe("thread-existing");
@@ -7723,6 +7724,10 @@ describe("useThreadNavigation", () => {
       expect(result.current.selectedItemKey).toBe(second!.selectionKey);
       expect(result.current.pendingLaunchpadCreations.map((creation) => creation.selectionKey))
         .toEqual([second!.selectionKey]);
+      expect(result.current.sidebarLaunchpadCreations).toEqual([
+        expect.objectContaining({ selectionKey: first!.selectionKey, threadKey: "codex:thread-first" }),
+        expect.objectContaining({ selectionKey: second!.selectionKey }),
+      ]);
 
       await act(async () => {
         materializations[1]!.resolve({
@@ -7735,6 +7740,24 @@ describe("useThreadNavigation", () => {
       });
       expect(result.current.selectedThread?.id).toBe("thread-second");
       expect(result.current.pendingLaunchpadCreations).toEqual([]);
+      expect(result.current.sidebarLaunchpadCreations.map((creation) => creation.threadKey))
+        .toEqual(["codex:thread-first", "codex:thread-second"]);
+      await act(async () => {
+        result.current.selectPendingLaunchpad(first!.selectionKey);
+        await result.current.refresh();
+      });
+      expect(result.current.selectedItemKey).toBe("codex:thread-first");
+
+      const firstPublished = {
+        ...snapshot.threads[0]!, id: "thread-first", title: "Set up the first thread",
+        linkedDirectories: [{ id: directoryKey, kind: "local" as const, label: "PwrAgent", path: snapshot.directories[0]!.path! }],
+      };
+      readPopulation.mockResolvedValue({ ...snapshot, threads: [...snapshot.threads, firstPublished],
+        directories: [{ ...snapshot.directories[0]!, threadKeys: ["codex:thread-existing", "codex:thread-first"] }],
+      });
+      await act(async () => { await result.current.refresh(); });
+      await waitFor(() => expect(result.current.sidebarLaunchpadCreations.map((creation) => creation.threadKey))
+        .toEqual(["codex:thread-second"]));
     });
 
     it("returns to the directory's launchpad when no thread could be created", async () => {

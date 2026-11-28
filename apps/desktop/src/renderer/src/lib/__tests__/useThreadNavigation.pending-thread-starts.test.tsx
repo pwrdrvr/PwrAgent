@@ -63,7 +63,7 @@ function mount() {
     },
   };
   const hook = renderHook(() => useThreadNavigation(api));
-  return { ...hook, emit: (event: AgentEvent) => act(() => { emit?.(event); }) };
+  return { ...hook, readPopulation, emit: (event: AgentEvent) => act(() => { emit?.(event); }) };
 }
 
 afterEach(() => {
@@ -71,8 +71,8 @@ afterEach(() => {
 });
 
 describe("useThreadNavigation pending thread starts", () => {
-  it("draws a start from starting, keys it on landing, and retires it after a read once ended", async () => {
-    const { result, emit } = mount();
+  it("holds the starting row across a successful read that omits the thread", async () => {
+    const { result, emit, readPopulation } = mount();
     await waitFor(() => expect(result.current.loading).toBe(false));
 
     emit(report("starting"));
@@ -88,10 +88,12 @@ describe("useThreadNavigation pending thread starts", () => {
     expect(result.current.pendingThreadStartTarget(selectionKey)).toEqual({ backend: "codex", threadId: "child" });
 
     emit(report("ended", {}, "child"));
-    await waitFor(() => expect(result.current.pendingThreadStartRows).toEqual([]));
+    await act(async () => { await result.current.refresh(); });
+    expect(readPopulation).toHaveBeenCalled();
+    expect(result.current.pendingThreadStartRows[0]).toMatchObject({ threadKey: "codex:child" });
     // A late repeat of the start's reports never draws it again.
     emit(report("starting"));
-    expect(result.current.pendingThreadStartRows).toEqual([]);
+    expect(result.current.pendingThreadStartRows[0]).toMatchObject({ threadKey: "codex:child" });
   });
 
   it("drops a refused start as soon as it ends", async () => {
@@ -101,6 +103,22 @@ describe("useThreadNavigation pending thread starts", () => {
     emit(report("starting"));
     expect(result.current.pendingThreadStartRows).toHaveLength(1);
     emit(report("ended"));
+    expect(result.current.pendingThreadStartRows).toEqual([]);
+  });
+
+  it("drops an ended starting row on archive even if its collection never admitted it", async () => {
+    const { result, emit } = mount();
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    emit(report("starting"));
+    await act(async () => {
+      emit(report("ended", {}, "child"));
+      await result.current.refresh();
+    });
+    expect(result.current.pendingThreadStartRows[0]).toMatchObject({ threadKey: "codex:child" });
+
+    emit({ backend: "codex", notification: { method: "thread/archived", params: { threadId: "child" } } });
+    expect(result.current.pendingThreadStartRows).toEqual([]);
+    emit(report("landed", {}, "child"));
     expect(result.current.pendingThreadStartRows).toEqual([]);
   });
 

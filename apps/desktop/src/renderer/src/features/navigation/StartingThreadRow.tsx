@@ -192,6 +192,10 @@ export function selectUnlandedStartingThreads<Entry extends PendingSidebarRow>(
   );
 }
 
+export function startingThreadIsSelected(entry: PendingSidebarRow, selectionKey: string | undefined): boolean {
+  return selectionKey !== undefined && (selectionKey === entry.selectionKey || selectionKey === entry.threadKey);
+}
+
 export type StartingTrayEntry =
   | { kind: "thread"; thread: NavigationThreadSummary }
   | { kind: "starting"; creation: PendingSidebarRow; depth: number };

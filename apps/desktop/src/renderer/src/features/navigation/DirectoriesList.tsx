@@ -103,6 +103,7 @@ import {
   interleaveStartingSubthreads,
   isSubthreadLaunchpadDraft,
   selectUnlandedStartingThreads,
+  startingThreadIsSelected,
   type PendingSidebarRow,
 } from "./StartingThreadRow";
 import { startingThreadHomeDirectoryKey, withStartingPlaceholderDirectories } from "./starting-thread-home";
@@ -630,12 +631,8 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     const homeKey = startingThreadHomeKey(creation);
     return homeKey ? [homeKey] : [];
   }, [startingThreadHomeKey, threadsByKey]);
-  const unplacedStartingThreads = selectUnlandedStartingThreads(
-    props.startingThreads?.filter((creation) =>
-      !startingThreadHomeKey(creation)
-      && !(creation.parentThreadKey && threadsByKey.has(creation.parentThreadKey))),
-    threadsByKey,
-  );
+  const startingThreadsWithoutProject = (props.startingThreads ?? [])
+    .filter((creation) => !startingThreadHomeKey(creation));
   const projectHeaders = useRef(new Map<string, HTMLButtonElement>());
   // Collapsing Unpinned from its stuck position removes every row
   // below it. Left alone, the list would land on later projects with this
@@ -1173,7 +1170,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       return;
     }
     const selectedStartingThread = props.startingThreads?.find(
-      (creation) => creation.selectionKey === selectedItemKey,
+      (creation) => startingThreadIsSelected(creation, selectedItemKey),
     );
     const startingDirectoryKeys = selectedStartingThread
       ? startingThreadDirectoryKeys(selectedStartingThread)
@@ -1352,7 +1349,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
 
   // A starting thread with no loaded project still needs its row: an empty
   // index is exactly when navigation shows this lens for the first thread.
-  if (visibleDirectories.length === 0 && unplacedStartingThreads.length === 0) {
+  if (visibleDirectories.length === 0 && startingThreadsWithoutProject.length === 0) {
     return (
       <>
         <p className="sidebar-empty">{props.emptyLabel ?? "No directory-linked threads."}</p>
@@ -1389,6 +1386,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     });
   };
 
+  const placedStartingThreadKeys = new Set<string>();
   const renderDirectoryRow = (
     directory: NavigationDirectorySummary,
   ): ReactElement => {
@@ -1414,7 +1412,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     );
     const selectedThreadInDirectory = props.selectedThreadDirectoryKeys?.includes(directory.key) ?? false;
     const selectedStartingThread = Boolean(props.startingThreads?.some((creation) =>
-      creation.selectionKey === props.selectedItemKey
+      startingThreadIsSelected(creation, props.selectedItemKey)
       && startingThreadDirectoryKeys(creation).includes(directory.key)));
     const expanded =
       expandedByKey[directory.key] ??
@@ -1546,7 +1544,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                     entry={entry.creation}
                     locationMode="kind"
                     nestedDepth={entry.depth}
-                    selected={props.selectedItemKey === entry.creation.selectionKey}
+                    selected={startingThreadIsSelected(entry.creation, props.selectedItemKey)}
                     onOpenSubthreadDraftContextMenu={props.onOpenSubthreadDraftContextMenu}
                     onSelect={props.onSelectStartingThread}
                   />,
@@ -1664,6 +1662,12 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       { has: (threadKey) => renderedThreadKeys.has(threadKey) || trays.folded(threadKey) });
     const startingSubthreads = directoryStartingThreads.filter((creation) =>
       creation.parentThreadKey && renderedThreadKeys.has(creation.parentThreadKey));
+    for (const creation of startingThreadsWithoutProject) {
+      if ((creation.threadKey && (renderedThreadKeys.has(creation.threadKey) || trays.folded(creation.threadKey)))
+        || (creation.parentThreadKey && (renderedThreadKeys.has(creation.parentThreadKey) || trays.folded(creation.parentThreadKey)))) {
+        placedStartingThreadKeys.add(creation.selectionKey);
+      }
+    }
     const startingRootThreads = directoryStartingThreads.filter((creation) =>
       startingThreadHomeKey(creation) === directory.key && !startingSubthreads.includes(creation)
       // A sub-thread of a folded row belongs inside the fold, not at the top.
@@ -1688,7 +1692,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
               compact
               entry={creation}
               locationMode="kind"
-              selected={props.selectedItemKey === creation.selectionKey}
+              selected={startingThreadIsSelected(creation, props.selectedItemKey)}
               onSelect={props.onSelectStartingThread}
             />
           ))
@@ -2336,6 +2340,13 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
         );
       };
 
+  const pinnedDirectoryRows = pinnedDirectories.map(renderDirectoryRow);
+  const unpinnedDirectoryRows = unpinnedDirectories.map(renderDirectoryRow);
+  // A row in the detail cache or an unread page is not necessarily in this
+  // list. Keep an unplaced start until a project actually takes it.
+  const unplacedStartingThreads = startingThreadsWithoutProject.filter(
+    (creation) => !placedStartingThreadKeys.has(creation.selectionKey),
+  );
   return (
     <div
       ref={directoryListRef}
@@ -2352,7 +2363,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
               compact
               entry={creation}
               locationMode="label"
-              selected={props.selectedItemKey === creation.selectionKey}
+              selected={startingThreadIsSelected(creation, props.selectedItemKey)}
               showParent
               onOpenSubthreadDraftContextMenu={props.onOpenSubthreadDraftContextMenu}
               onSelect={props.onSelectStartingThread}
@@ -2366,7 +2377,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
           Pin
         </div>
       ) : null}
-      {pinnedDirectories.map(renderDirectoryRow)}
+      {pinnedDirectoryRows}
       {directoryDragEnabled && pinnedDirectories.length > 0 ? (
         <div
           ref={directoryDividerRef}
@@ -2377,7 +2388,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
           <span>Directories</span>
         </div>
       ) : null}
-      {unpinnedDirectories.map(renderDirectoryRow)}
+      {unpinnedDirectoryRows}
       {props.footer}
       <div ref={jumpTailRef} className="directory-list__jump-tail" aria-hidden="true" />
       {unavailableDirectoryTooltip.tooltipNode}

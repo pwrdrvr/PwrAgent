@@ -46,6 +46,7 @@ import {
   interleaveStartingSubthreads,
   isSubthreadLaunchpadDraft,
   selectUnlandedStartingThreads,
+  startingThreadIsSelected,
   type PendingSidebarRow,
 } from "./StartingThreadRow";
 import { PendingThreadRow } from "./SubthreadDraftRow";
@@ -404,7 +405,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
                 entry={entry.creation}
                 locationMode="label"
                 nestedDepth={entry.depth}
-                selected={props.selectedThreadKey === entry.creation.selectionKey}
+                selected={startingThreadIsSelected(entry.creation, props.selectedThreadKey)}
                 onOpenSubthreadDraftContextMenu={props.onOpenSubthreadDraftContextMenu}
                 onSelect={props.onSelectStartingThread}
               />,
@@ -691,7 +692,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
           <PendingThreadRow
             entry={creation}
             locationMode="label"
-            selected={props.selectedThreadKey === creation.selectionKey}
+            selected={startingThreadIsSelected(creation, props.selectedThreadKey)}
             showParent
             onOpenSubthreadDraftContextMenu={props.onOpenSubthreadDraftContextMenu}
             onSelect={props.onSelectStartingThread}

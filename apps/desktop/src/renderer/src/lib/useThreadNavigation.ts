@@ -51,6 +51,7 @@ import {
   pendingThreadStartOpenTarget,
   pendingThreadStartRows,
   retirePendingThreadStart,
+  settledStartingThreadKeys,
   type PendingThreadStart,
   type PendingThreadStartReport,
 } from "../features/navigation/pending-thread-starts";
@@ -3295,6 +3296,8 @@ export function useThreadNavigation(
   recentThreads: NavigationThreadSummary[];
   launchpadError?: string;
   pendingLaunchpadCreations: PendingLaunchpadCreation[];
+  /** Launchpad rows waiting on setup or on a collection to publish their threads. */
+  sidebarLaunchpadCreations: PendingLaunchpadCreation[];
   /** This owner's in-flight starts, shown as sidebar rows. */
   pendingThreadStartRows: PendingLaunchpadCreation[];
   selectedPendingThreadStartFailure?: CodexEnvironmentStartupFailure;
@@ -3810,6 +3813,12 @@ export function useThreadNavigation(
   const pendingLaunchpadCreationsRef = useRef(new Map<string, PendingLaunchpadCreation>());
   const [pendingLaunchpadCreations, setPendingLaunchpadCreations] =
     useState<PendingLaunchpadCreation[]>([]);
+  const [landingLaunchpadRows, setLandingLaunchpadRows] = useState<PendingLaunchpadCreation[]>([]);
+  // A completed launch keeps its place among overlapping starts while the
+  // list catches up, regardless of the order the owners answered.
+  const sidebarLaunchpadCreations = useMemo(() => [...pendingLaunchpadCreations, ...landingLaunchpadRows]
+    .sort((left, right) => left.submittedAt - right.submittedAt || left.operationId.localeCompare(right.operationId)),
+  [landingLaunchpadRows, pendingLaunchpadCreations]);
   // Starts the owner reports while it prepares their workspaces (to-do cards).
   const [pendingThreadStarts, setPendingThreadStarts] = useState<readonly PendingThreadStart[]>([]);
   const retiredPendingThreadStartIdsRef = useRef(new Set<string>());
@@ -4503,6 +4512,27 @@ export function useThreadNavigation(
     .map(([id]) => id), [boundedNavigation.resources, acceptedPages]);
 
   useLayoutEffect(() => {
+    const ownerKeys = new Map<string, string>();
+    for (const { start, ended, createdThreadId } of pendingThreadStarts) {
+      if (ended && createdThreadId) ownerKeys.set(start.startId, buildThreadIdentityKey(start.backend, createdThreadId));
+    }
+    if (!ownerKeys.size && !landingLaunchpadRows.length) return;
+    const keys = new Set([...ownerKeys.values(), ...landingLaunchpadRows.flatMap(({ threadKey }) => threadKey ?? [])]);
+    const admitted = settledStartingThreadKeys(keys, {
+      resources: boundedNavigation.resources, acceptedPages, loadedRows: state.rows?.threadRows, archivedThreadKeys,
+    });
+    if (admitted.size === 0) return;
+    const retired = retiredPendingThreadStartIdsRef.current;
+    for (const [startId, key] of ownerKeys) if (admitted.has(key)) retired.add(startId);
+    if (ownerKeys.size) {
+      setPendingThreadStarts((current) => current.filter(({ start }) => !retired.has(start.startId)));
+    }
+    if (landingLaunchpadRows.length) {
+      setLandingLaunchpadRows((current) => current.filter(({ threadKey }) => !threadKey || !admitted.has(threadKey)));
+    }
+  }, [acceptedPages, archivedThreadKeys, boundedNavigation.resources, landingLaunchpadRows, pendingThreadStarts, state.rows?.threadRows]);
+
+  useLayoutEffect(() => {
     if (!state.refreshing && !pagesAwaitingRows.length) contextWindows.settlePages(state.rows?.threadRows);
   }, [contextWindows, pagesAwaitingRows, state.refreshing, state.rows?.threadRows]);
 
@@ -4839,15 +4869,9 @@ export function useThreadNavigation(
         }
         setPendingThreadStarts((current) => applyPendingThreadStartReport(current, report, retired));
         if (report.phase !== "ended") return;
-        // The thread's row replaces the starting row once a read brings it
-        // in; until then the starting row holds the slot, so nothing blinks.
-        const retire = () => {
-          retiredPendingThreadStartIdsRef.current.add(startId);
-          setPendingThreadStarts((current) => retirePendingThreadStart(current, startId));
-        };
         void refresh(undefined, undefined, false, {
           invalidatedOnly: true, includeDirectoryIndex: true, diagnosticTrigger: "event/thread-start-ended",
-        }).finally(retire);
+        }).catch((error: unknown) => console.warn("Refreshing a newly started thread failed.", error));
         return;
       }
       if (method === "navigation/thread/seen" && federationTargetsEqual(event.federationTarget, windowTarget)) {
@@ -6822,10 +6846,18 @@ export function useThreadNavigation(
       return;
     }
     const creation = pendingLaunchpadCreationsRef.current.get(selectionKey);
-    if (!creation) return;
+    if (!creation) {
+      const landed = landingLaunchpadRows.find((row) => row.selectionKey === selectionKey)?.threadKey;
+      const ref = landed ? navigationIdentityFromThreadKey(landed, rendererFederationTarget) : undefined;
+      if (ref) void showThread({
+        backend: ref.backend, threadId: ref.threadId,
+        federationTarget: ref.ownerInstanceId ? { scope: "remote", instanceId: ref.ownerInstanceId } : undefined,
+      }).catch((error: unknown) => console.warn("Opening a newly created thread failed.", error));
+      return;
+    }
     if (creation.federatedSession) setFederatedLaunchpad(creation.federatedSession);
     setSelectedItemKey(creation.selectionKey);
-  }, [pendingThreadStartRowList, setFederatedLaunchpad, setSelectedItemKey]);
+  }, [landingLaunchpadRows, pendingThreadStartRowList, rendererFederationTarget, setFederatedLaunchpad, setSelectedItemKey, showThread]);
 
   const createThread = useCallback(
     async (
@@ -8904,6 +8936,9 @@ export function useThreadNavigation(
             if (!current) return;
             pendingLaunchpadCreationsRef.current.set(launchpadSelectionKey, {
               ...current, startup,
+              ...(startup.threadId ? { threadKey: buildLaunchpadRelativeThreadKey(
+                startup.backend ?? current.launchpad.backend, startup.threadId, undefined, submittedFederationTarget,
+              ) } : {}),
               setupProgress: startup.setupProgress
                 ? applyLaunchpadEnvironmentSetupProgress(current.setupProgress, startup.setupProgress)
                 : current.setupProgress,
@@ -9213,6 +9248,10 @@ export function useThreadNavigation(
           throw new LaunchpadSkillProfilePersistenceError(skillProfileFailure.message);
         }
       } finally {
+        const landing = pendingLaunchpadCreationsRef.current.get(launchpadSelectionKey);
+        if (materialized && landing?.threadKey) {
+          setLandingLaunchpadRows((current) => [...current, { ...landing, input: [], onCancel: undefined }]);
+        }
         pendingLaunchpadCreationsRef.current.delete(launchpadSelectionKey);
         setPendingLaunchpadCreations([...pendingLaunchpadCreationsRef.current.values()]);
         if (releasesLaunchpad && !materialized) {
@@ -11124,6 +11163,7 @@ export function useThreadNavigation(
     recentThreads,
     launchpadError,
     pendingLaunchpadCreations,
+    sidebarLaunchpadCreations,
     pendingThreadStartRows: pendingThreadStartRowList,
     selectedPendingThreadStartFailure: selectedThreadKey ? pendingThreadStartFailures.get(selectedThreadKey) : undefined,
     dismissPendingThreadStartFailure,
