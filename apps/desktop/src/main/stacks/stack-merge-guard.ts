@@ -185,7 +185,7 @@ export function githubStackLayersAboveNote(number: number, stack: GithubNativeSt
   return `${lead}: the ${above === 1 ? "layer" : `${above} layers`} above it ${above === 1 ? "is" : "are"} still open.`;
 }
 
-export type GithubStackMergeCheck = { base: string; headSha?: string; nativeStack?: GithubNativeStack };
+export type GithubStackMergeCheck = { base: string; headSha?: string; nativeStack?: GithubNativeStack; clearedFormerBase?: boolean };
 
 export async function assertGithubStackMergeAllowed(
   repository: ForgeRepository,
@@ -212,7 +212,7 @@ export async function checkGithubStackMerge(
   const base = current?.base?.ref;
   if (!base) throw new ForgeReadError("unavailable", `Could not confirm the base of pull request #${number}.`);
   const nativeStack = await assertGithubNativeStackMergeAllowed(number, current, get, observeLower, { repository, ...options });
-  const checked = { base, ...(current.head?.sha ? { headSha: current.head.sha } : {}), ...(nativeStack ? { nativeStack } : {}) };
+  const checked: GithubStackMergeCheck = { base, ...(current.head?.sha ? { headSha: current.head.sha } : {}), ...(nativeStack ? { nativeStack } : {}) };
   // The operator chose this layer's open lower layers too, and GitHub's own
   // stack orders them: its asynchronous merge lands them bottom first.
   if (nativeStack?.mergesWith?.length) return checked;
@@ -250,14 +250,25 @@ export async function checkGithubStackMerge(
       for (const parent of evidence.parents) observeLower?.(parent.number);
       const block = githubStackBlock(number, base, evidence);
       if (block) throw block;
+      if (evidence.clearedFormerBase) checked.clearedFormerBase = true;
     },
   });
   return checked;
 }
 
-/** A retarget can leave the head SHA unchanged. The queue read must agree with the guard. */
+/** A retarget can leave the head SHA unchanged. The latest read must agree with the guard. */
 export function assertStackMergeBaseUnchanged(checked: string, current: string | undefined): void {
   if (current !== checked) {
     throw new ForgeReadError("stack_parent_open", "The pull request base changed while checking stack order. Read it again before merging.");
   }
+}
+
+/** The merge APIs pin the head only. Check the destination just before a
+ * direct merge when preflight cleared a former dependency on the trunk base. */
+export async function recheckDetachedMergeBase(
+  checked: GithubStackMergeCheck | undefined, number: number, get: (route: string) => Promise<unknown>,
+): Promise<void> {
+  if (!checked?.clearedFormerBase) return;
+  const current = await get(`/pulls/${number}`) as GithubStackPull;
+  assertStackMergeBaseUnchanged(checked.base, current?.base?.ref);
 }
