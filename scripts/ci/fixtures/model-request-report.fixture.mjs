@@ -37,3 +37,23 @@ export const mcpResult = (codex, claude, antigravity) => {
   const thirdParty = { ...catalogRow(result(120, 200).results[0]), provider: "codex:kimi-k3" };
   return { version: 2, results, thirdParty, toolUse: [...results, thirdParty].map(toolUseRow) };
 };
+
+const noTitle = { bytes: 0, calls: 0 };
+export const splitResult = (...sizes) => {
+  const legacy = result(...sizes);
+  return { ...legacy, version: 3, results: legacy.results.map((row) => ({
+    ...row, title: { first: { ...noTitle }, next: { ...noTitle } },
+  })) };
+};
+
+export const splitMcpResult = (...sizes) => {
+  const legacy = mcpResult(...sizes);
+  const catalog = (row) => ({
+    ...row, first: { ...row.first, title: { ...noTitle } }, next: { ...row.next, title: { ...noTitle } },
+  });
+  return {
+    ...legacy, version: 5, baseSha: null, antigravityNative: false,
+    results: legacy.results.map(catalog), thirdParty: catalog(legacy.thirdParty),
+    toolUse: legacy.toolUse.map((row) => ({ ...row, title: { ...noTitle } })),
+  };
+};

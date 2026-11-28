@@ -98,6 +98,20 @@ export class DurableConfigSnapshotStore implements DesktopConfigSnapshotStorage 
     return deepFreeze(providers);
   }
 
+  updateProvider(
+    provider: ProviderId,
+    update: (current: ProviderProjection) => ProviderProjection | undefined,
+  ): ProviderProjection | undefined {
+    // Reserve the write before reading so another process cannot publish a
+    // different discovery result between the read and the targeted update.
+    return this.stateDb.raw.transaction(() => {
+      const current = this.readProviders()[provider];
+      const next = current && update(current);
+      if (next) this.writeProvider(next);
+      return next;
+    }).immediate();
+  }
+
   writeProvider(projection: ProviderProjection): void {
     const validatedAt = projection.lastKnownGood?.validatedAt;
     if (validatedAt === undefined) {

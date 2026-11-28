@@ -14,6 +14,7 @@ import {
   PROVIDER_IDS,
   deepFreeze,
   normalizeConfigDomains,
+  providerLastKnownGoodMatchesConfig,
   type ConfigDomainMap,
   type ConfigFileStatus,
   type ConfigStoreSnapshot,
@@ -561,6 +562,35 @@ export class DesktopConfigStore {
     return this.snapshot.domains.providers[provider];
   }
 
+  recordCodexVersion(command: string, version: string, sessionVersionChanged: boolean): void {
+    const current = this.snapshot.domains.providers.codex;
+    const update = (projection: ProviderProjection): ProviderProjection | undefined => {
+      const known = projection.lastKnownGood;
+      if (
+        !known
+        || projection.dependencyFingerprint !== current.dependencyFingerprint
+        || !providerLastKnownGoodMatchesConfig(projection)
+      ) return undefined;
+      const updatesSelection = known.selectedCommand === command && known.selectedVersion !== version;
+      const updatesCandidate = known.candidates.some((entry) => entry.command === command && entry.version !== version);
+      if (!updatesSelection && !updatesCandidate) return undefined;
+      return {
+        ...projection,
+        lastKnownGood: {
+          ...known,
+          ...(updatesSelection ? { selectedVersion: version } : {}),
+          candidates: known.candidates.map((entry) => entry.command === command ? { ...entry, version } : entry),
+        },
+      };
+    };
+    const persisted = this.durable?.updateProvider("codex", update);
+    if (persisted) this.durableProviderIdentities.set("codex", providerDurableIdentity(persisted));
+    const updated = update(current);
+    // A command can be pinned by this session alone. Publish a Settings
+    // refresh for its changed version even when discovery has no matching row.
+    if (updated || sessionVersionChanged) this.publishProvider(updated ?? current, false);
+  }
+
   dispose(): void {
     this.watcher?.close();
     this.watcher = undefined;
@@ -603,7 +633,7 @@ export class DesktopConfigStore {
     for (const listener of this.codexModelProviderSubscriptions) listener();
   }
 
-  private publishProvider(projection: ProviderProjection): void {
+  private publishProvider(projection: ProviderProjection, persist = true): void {
     const current = this.snapshot.domains.providers[projection.provider];
     if (current.dependencyFingerprint !== projection.dependencyFingerprint) {
       return;
@@ -621,7 +651,8 @@ export class DesktopConfigStore {
       }),
     });
     if (
-      this.durable
+      persist
+      && this.durable
       && projection.validation.state === "valid"
       && projection.lastKnownGood
     ) {

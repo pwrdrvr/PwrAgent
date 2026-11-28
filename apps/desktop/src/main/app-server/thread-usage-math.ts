@@ -20,12 +20,14 @@ import {
   type AppServerThreadEntry,
   type AppServerThreadReplay,
   type AppServerBackendKind,
+  type AppServerReadThreadResponse,
   type ThreadTokenMiserAccounting,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { type ThreadSubAgentSummary } from "@pwragent/shared/contracts/navigation";
 import {
   type ThreadReadEvaluationPricing,
   type ThreadReadEvaluationTokenMiser,
+  type ThreadReadResult,
   MAX_THREAD_READ_EVALUATION_PRICING_SUMMARIES,
 } from "@pwragent/shared/contracts/thread-tools";
 import { type TaskMonitorUsageSnapshot } from "@pwragent/shared/contracts/task-monitor-tools";
@@ -1228,6 +1230,18 @@ export function tokenMiserMonitorId(entry: TokenMiserObjectMetadata): string {
   return `system:token-miser:${entry.objectId}`;
 }
 
+export function priceBoundedCommandDelivery(entry: TokenMiserObjectMetadata, parent?: ThreadUsageLineRecord) {
+  if (!parent?.model) return undefined;
+  const { model, serviceTier, fastMode } = parent;
+  const cost = (uncachedInputTokens: number) => estimateTokenUsageCost({
+    at: entry.createdAt, model, serviceTier, fastMode,
+    uncachedInputTokens, cachedInputTokens: 0, outputTokens: 0,
+  })?.uncachedInputCostMicros;
+  const baseline = cost(entry.baselineParentTokens);
+  const delivered = cost(estimateTokenCount(entry.replacementCharacters) + estimateTokenCount(entry.retrievedCharacters));
+  return baseline === undefined || delivered === undefined ? undefined : { baseline, delivered };
+}
+
 /**
  * One gate's dollar accounting and the lines it was priced from. The rail
  * card and the thread savings total both call this, so they cannot drift.
@@ -1306,7 +1320,7 @@ export function withLegacyTokenMiserReplayAccounting(
     return accounting;
   }
   const interceptions = accounting.interceptions.map((entry) => {
-    if (entry.replayTrackingVersion === 2) {
+    if (entry.boundedCapture || entry.replayTrackingVersion === 2) {
       return entry;
     }
     const cachedReplayCount = replays.countAfterInvocation({
@@ -1347,7 +1361,17 @@ export function withLegacyTokenMiserReplayAccounting(
   };
 }
 
-export function toThreadReadEvaluationPricing(
+export function toThreadReadEvaluation(response: AppServerReadThreadResponse): NonNullable<ThreadReadResult["evaluation"]> {
+  const { tokenMiserEnabled, tokenMiserOverride, pricing, toolAccounting } = response;
+  return {
+    ...(tokenMiserEnabled !== undefined ? { tokenMiserEnabled } : {}),
+    ...(tokenMiserOverride !== undefined ? { tokenMiserOverride } : {}),
+    ...(pricing ? { pricing: toThreadReadEvaluationPricing(pricing) } : {}),
+    ...(toolAccounting?.tokenMiser ? { tokenMiser: toThreadReadEvaluationTokenMiser(toolAccounting.tokenMiser) } : {}),
+  };
+}
+
+function toThreadReadEvaluationPricing(
   pricing: ThreadPricingLedger,
 ): ThreadReadEvaluationPricing {
   return {
@@ -1364,7 +1388,7 @@ export function toThreadReadEvaluationPricing(
   };
 }
 
-export function toThreadReadEvaluationTokenMiser(
+function toThreadReadEvaluationTokenMiser(
   accounting: ThreadTokenMiserAccounting,
 ): ThreadReadEvaluationTokenMiser {
   return {
@@ -1409,7 +1433,8 @@ export function toThreadReadEvaluationTokenMiser(
           },
         }
       : {}),
-    interceptionCount: accounting.interceptionCount,
+    interceptionCount: Math.max(0, accounting.interceptionCount - (accounting.boundedCaptureCount ?? 0)),
+    ...(accounting.boundedCaptureCount ? { boundedCaptureCount: accounting.boundedCaptureCount } : {}),
     ...(accounting.passThroughCount !== undefined
       ? { passThroughCount: accounting.passThroughCount }
       : {}),
@@ -1442,7 +1467,7 @@ export function toThreadReadEvaluationTokenMiser(
             accounting.estimatedCachedReplayTokensSaved,
         }
       : {}),
-    interceptionDetailCount: accounting.interceptions?.length ?? 0,
+    interceptionDetailCount: accounting.interceptions?.filter((entry) => !entry.boundedCapture).length ?? 0,
     ...(accounting.codeMode
       ? {
           codeMode: {

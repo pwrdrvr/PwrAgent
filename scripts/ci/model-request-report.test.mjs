@@ -5,18 +5,18 @@ import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { expect, it, vi } from "vitest";
 import report from "./model-request-report.cjs";
-import { currentSha, legacyMcpResult, mainSha, mcpResult, result, runUrl } from "./fixtures/model-request-report.fixture.mjs";
+import { currentSha, legacyMcpResult, mainSha, mcpResult, result, runUrl, source, splitMcpResult, splitResult } from "./fixtures/model-request-report.fixture.mjs";
 
-function fixtureApi({ associated = true, eventBase = mainSha, exactBase = mainSha } = {}) {
+function fixtureApi({ associated = true, eventBase = mainSha, exactBase = mainSha, baseRef = "main" } = {}) {
   const pull = {
     number: 14, state: "open",
     head: { sha: currentSha, ref: "topic", repo: { id: 2 } },
-    base: { sha: eventBase, ref: "main", repo: { id: 1 } },
+    base: { sha: eventBase, ref: baseRef, repo: { id: 1 } },
   };
   const run = {
     event: "pull_request", id: 20, workflow_id: 5, run_number: 6, run_attempt: 1,
     head_sha: currentSha, head_branch: "topic", head_repository: { id: 2, owner: { login: "fork" } },
-    pull_requests: associated ? [{ number: 14, base: { sha: eventBase } }] : [],
+    pull_requests: associated ? [{ number: 14, base: { sha: eventBase, ref: baseRef } }] : [],
     conclusion: "success",
   };
   const exact = { id: 10, run_attempt: 1, head_sha: exactBase };
@@ -27,9 +27,9 @@ function fixtureApi({ associated = true, eventBase = mainSha, exactBase = mainSh
   const artifacts = new Map();
   const downloads = new Map();
   function upload({ id, run_attempt: attempt }, archive, kind = "default") {
-    const artifactId = id * 100 + attempt + (kind === "mcp" ? 50 : 0);
+    const artifactId = id * 100 + attempt + (kind === "wire" ? 75 : kind === "mcp" ? 50 : 0);
     const retained = artifacts.get(id) ?? [];
-    const name = kind === "mcp" ? "model-request-mcp-results" : "model-request-results";
+    const name = kind === "wire" ? "model-request-five-turn-results" : kind === "mcp" ? "model-request-mcp-results" : "model-request-results";
     retained.push({ name: `${name}-attempt-${attempt}`, id: artifactId, size_in_bytes: archive.length });
     artifacts.set(id, retained);
     downloads.set(artifactId, archive);
@@ -79,6 +79,75 @@ function archiveFixture(body, member = "model-request-result.json") {
   }
 }
 
+it.skipIf(process.platform === "win32").each([true, false])(
+  "publishes a stacked PR's CI measurements when the run association is %s",
+  async (associated) => {
+    const api = fixtureApi({ associated, baseRef: "feature/parent" });
+    api.upload(api.run, archiveFixture(JSON.stringify({ ...result(100, 200), baseSha: mainSha })));
+    await report.publish(api);
+    expect(api.comments).toHaveLength(1);
+    expect(api.comments[0].body).toContain("First turn total body bytes");
+    expect(api.github.rest.pulls.list).toHaveBeenCalledTimes(associated ? 0 : 1);
+  },
+);
+
+it("leaves an unassociated run alone when two open PRs share its exact head", async () => {
+  const api = fixtureApi({ associated: false, baseRef: "feature/parent" });
+  api.run.conclusion = "failure";
+  const other = { ...api.pull, number: 15, base: { ...api.pull.base, ref: "main" } };
+  api.github.rest.pulls.list.mockResolvedValue([other, api.pull]);
+  await report.publish(api);
+  expect(api.comments).toHaveLength(0);
+  expect(api.github.rest.actions.listWorkflowRunArtifacts).not.toHaveBeenCalled();
+});
+
+it.skipIf(process.platform === "win32")("rechecks the base branch before writing the report", async () => {
+  const api = fixtureApi({ associated: false, baseRef: "feature/parent" });
+  api.upload(api.run, archiveFixture(JSON.stringify({ ...result(100, 200), baseSha: mainSha })));
+  api.github.rest.pulls.get.mockResolvedValueOnce({
+    data: { ...api.pull, base: { ...api.pull.base, ref: "main" } },
+  });
+  await report.publish(api);
+  expect(api.comments).toHaveLength(0);
+  expect(api.github.rest.pulls.get).toHaveBeenCalledTimes(1);
+});
+
+it.skipIf(process.platform === "win32").each(["feature/parent", "main"])(
+  "matches a fork wire run to its tested base ref when the current base is %s",
+  async (baseRef) => {
+    const api = fixtureApi({ associated: false, baseRef, eventBase: "d".repeat(40) });
+    const request = { bytes: 100, requestCeiling: 80, nativeBytes: 20, pwragentBytes: 0, toolBytes: 20, toolCeiling: 30 };
+    const row = { version: 1, provider: "acp:qwen", requests: Array(10).fill(request),
+      testedBase: { sha: mainSha, ref: "feature/parent" } };
+    api.upload(api.run, archiveFixture(JSON.stringify(row) + "\n", "model-request-five-turn.jsonl"), "wire");
+    await report.publish(api);
+    expect(api.comments).toHaveLength(baseRef === "feature/parent" ? 1 : 0);
+  },
+);
+
+it.skipIf(process.platform === "win32")("publishes all-route wire measurements independently of the legacy artifacts", async () => {
+  const api = fixtureApi({ baseRef: "feature/parent" });
+  const request = (index) => ({
+    bytes: 10_000 + index * 1_000, requestCeiling: 18_000, nativeBytes: 1_125, pwragentBytes: 0,
+    toolBytes: 2_000 + index * 100, toolCeiling: 3_000,
+  });
+  const providers = ["codex", "claude", "acp:antigravity", "codex:kimi-k3", "acp:gemini", "acp:kimi", "acp:qwen", "acp:grok"];
+  const rows = providers.map((provider) => ({ version: 1, provider, requests: Array.from({ length: 10 }, (_, index) => request(index)) }));
+  const jsonl = rows.map((row) => JSON.stringify(row)).join("\n") + "\n";
+  const artifact = archiveFixture(jsonl, "model-request-five-turn.jsonl");
+  api.upload(api.run, artifact, "wire");
+  await report.publish(api);
+  const body = api.comments[0].body;
+  expect(body).toContain("Five-turn model requests");
+  expect(body).toContain("| Qwen Code | 10,000 | 1,125 | 0 | 12,000 | 14,000 | 16,000 | 19,000 | 2,900 | 3,000 | ❌ |");
+  expect(body).toContain("| Grok Build |");
+  expect(body.split("\n").filter((line) => line.endsWith("❌ |"))).toHaveLength(8);
+  expect(api.github.rest.actions.listWorkflowRuns).not.toHaveBeenCalled();
+  expect(report.readArtifact(archiveFixture(jsonl + JSON.stringify(rows[0]), "model-request-five-turn.jsonl"), "wire")).toBeUndefined();
+  rows[0].requests[0].nativeBytes = "@owner";
+  expect(report.validateWireResult(rows)).toBeUndefined();
+});
+
 it.skipIf(process.platform === "win32")("selects the real first parent of the checked-out merge for associated and fork runs", async () => {
   const root = mkdtempSync(path.join(os.tmpdir(), "model-request-merge-"));
   try {
@@ -103,7 +172,7 @@ it.skipIf(process.platform === "win32")("selects the real first parent of the ch
     const prArchive = archiveFixture(JSON.stringify({ ...result(100, 200), baseSha: recorded }));
     const baseArchive = archiveFixture(JSON.stringify(result(100, 200)));
     for (const associated of [true, false]) {
-      const api = fixtureApi({ associated, eventBase, exactBase });
+      const api = fixtureApi({ associated, eventBase: associated ? eventBase : exactBase, exactBase });
       api.upload(api.run, prArchive);
       api.upload(api.exact, baseArchive);
       api.upload(api.recent, baseArchive);
@@ -112,7 +181,8 @@ it.skipIf(process.platform === "win32")("selects the real first parent of the ch
       expect(api.comments[0].body).toContain(runUrl(api.exact.id));
       expect(api.comments[0].body).not.toContain("latest available successful");
       if (!associated) {
-        expect(api.github.rest.pulls.list).toHaveBeenCalledWith(expect.objectContaining({ head: "fork:topic", base: "main" }));
+        expect(api.github.rest.pulls.list).toHaveBeenCalledWith(expect.objectContaining({ head: "fork:topic" }));
+        expect(api.github.rest.pulls.list.mock.calls[0][0]).not.toHaveProperty("base");
       }
     }
   } finally {
@@ -245,6 +315,48 @@ it("reports Antigravity catalog deltas across routes and compares scripted calls
 
   gateway.results[2].fullSchemasAdvertised[0] = true;
   expect(render(gateway, native)).toContain("❌ Antigravity advertised full fixture schemas on the first turn.");
+});
+
+it.skipIf(process.platform === "win32")("publishes primary and continuation deltas when the exact baseline predates the title split", async () => {
+  const api = fixtureApi();
+  const current = { ...splitResult(100, 200), baseSha: mainSha };
+  const baseline = result(120, 200);
+  baseline.results[0].ceilings.firstCalls = 2;
+  const currentMcp = { ...splitMcpResult(100, 200), baseSha: mainSha };
+  const baselineMcp = { ...mcpResult(120, 200), version: 4, baseSha: null, antigravityNative: false };
+  currentMcp.toolUse[0].observed.continuationBytes = 330;
+  currentMcp.toolUse[0].title = { bytes: 110, calls: 1 };
+  const member = "model-request-mcp-result.json";
+  api.upload(api.run, archiveFixture(JSON.stringify(current)));
+  api.upload(api.run, archiveFixture(JSON.stringify(currentMcp), member), "mcp");
+  api.upload(api.exact, archiveFixture(JSON.stringify(baseline)));
+  api.upload(api.exact, archiveFixture(JSON.stringify(baselineMcp), member), "mcp");
+  await report.publish(api);
+  const body = api.comments[0].body;
+  expect(body).toContain("Historical totals combine both.");
+  expect(body).toContain("| Codex | First turn conversation bytes | — | 100 B | — | 300 B | ✅ |");
+  expect(body).toContain("| Codex | First turn conversation calls | — | 1 | — | 1 | ✅ |");
+  expect(body).toContain("| Codex | First turn primary body | 120 B | 100 B | −20 B");
+  expect(body).not.toContain("**Ceiling changes**");
+  expect(body.split("### 240 configured MCP tools")[1]).toContain("| Codex | First turn conversation bytes | — | 100 B | — | 300 B | ✅ |");
+  expect(body).toContain("| Codex | First turn tool definitions | 40 B | 40 B | 0 |");
+  expect(body).toContain("| Codex | Total conversation bytes | — | 529 B | — | 600 B | ✅ |");
+  expect(body).toContain("| Codex | Continuation body bytes | 325 B | 330 B | **+5 B (+1.5%)** |");
+  expect(body).toContain("| Antigravity | Peak tool definitions | 40 B | 40 B | 0 |");
+  expect(body).toContain("| Scripted MCP tool use | Codex | — | 110 B | — | 1 |");
+  expect(body).toContain(runUrl(api.exact.id));
+});
+
+it("shows separate title measurements for compatible MCP baselines", () => {
+  const currentMcp = splitMcpResult(100, 200);
+  const baselineMcp = splitMcpResult(110, 200);
+  currentMcp.results[0].first.title = { bytes: 200, calls: 2 };
+  baselineMcp.results[0].first.title = { bytes: 150, calls: 1 };
+  currentMcp.toolUse[0].observed.bytes = 605;
+  const body = report.renderComment({ currentMcp, baselineMcp, source, runUrl });
+  expect(body).toContain("| Codex | First turn conversation bytes | 110 B | 100 B | −10 B");
+  expect(body).toContain("| Codex | Total conversation bytes | 529 B | 605 B | **+76 B (+14.4%)** | 600 B | ❌ |");
+  expect(body).toContain("| 240 tools first turn | Codex | 150 B | 200 B | 1 | 2 |");
 });
 
 it.skipIf(process.platform === "win32").each(["missing", "invalid"])(

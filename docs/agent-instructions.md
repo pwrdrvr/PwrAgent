@@ -203,8 +203,12 @@ creation, and a call based on an earlier result is rejected. The stdio
 bridge exposes only its scoped catalog. A Job Monitor's own session exposes
 its progress and completion calls through that bridge.
 
-Legacy Codex resumes use the capability names recorded at thread creation
-when no replacement catalog is available. Threads whose catalog is unknown
+Codex registers the discovery catalog at thread creation and replaces it on
+resume when the runtime advertises `dynamicToolsResumeField`. Older runtimes
+keep their creation-time catalog, including any declarations it loaded
+eagerly. Messaging-bound Codex threads with tool refresh intentionally load
+`handoff_task` eagerly as part of their messaging working set. The Voice
+manager has its own eager working set. Threads whose catalog is unknown
 receive no orientation unless the PwrAgent MCP registration is confirmed.
 
 The ACP fallback skips provider slash commands. A successful prompt records
@@ -212,6 +216,17 @@ the guidance and persona receipts in the existing terminal write. Live
 compaction resets the prompt receipt, so the first eligible subsequent prompt
 restores the hint.
 The system-append receipt survives that reset.
+
+Antigravity starts its pooled ACP process in a private temporary directory.
+The thread's workspace travels with `session/new` and `session/load`, where
+the harness discovers project instructions and skills. The personal sign-in
+probe uses the private directory already allocated for that sign-in attempt.
+
+Antigravity, Gemini CLI and Kimi Code discover PwrAgent-managed MCP
+connections through `search_mcp_tools` and invoke the selected connection
+tool through `call_mcp_tool`. The gateway checks the current selection,
+schema and approval on each call. It also exposes declared connection
+resources through `read_mcp_context`.
 
 ## Writes
 

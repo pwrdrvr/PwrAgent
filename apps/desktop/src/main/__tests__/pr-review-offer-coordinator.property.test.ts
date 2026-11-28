@@ -697,6 +697,9 @@ function checkInvariants(harness: Harness): void {
     expect(newest).toBeUndefined();
     // The card names its PR, so the composer reviews that PR, not the checkout.
     expect(card.action.pullRequest).toBe(PR_URL);
+    // Review offers survive equivalent heads and CI reruns, so a retained
+    // card cannot claim that the current head has passed.
+    expect(card.detail ?? "").not.toContain("CI is green at ");
   }
   if (world.lifecycle !== "open" || world.ci !== "passing") return;
   const latest = [...world.reviews].map((entry) => entry.review).sort((a, b) => b.createdAt - a.createdAt)[0];
@@ -722,7 +725,29 @@ describe("PR review and merge offers", () => {
       } finally {
         harness.close();
       }
-    }), { numRuns: 8 });
+    }), { numRuns: Number(process.env.MBT_RUNS ?? 8) });
+  });
+
+  it("keeps the review offer through an equivalent head without showing its old CI claim", async () => {
+    const harness = createHarness();
+    try {
+      const { world, todos } = harness;
+      world.ci = "passing";
+      await transition(harness, { checkState: { from: "pending", to: "passing" } });
+      const [card] = openOfferCards(todos);
+      expect(card?.action?.type).toBe("start_review");
+      // Simulate a card persisted by an older owner.
+      todos.update({ id: card!.id, detail: `CI is green at ${world.head.slice(0, 7)}, and no review covers this change yet.` });
+      await push(harness, world.changeOf.get(world.head)!);
+      expect(openOfferCards(todos).map(({ id }) => id)).toEqual([card!.id]);
+      checkInvariants(harness);
+      world.ci = "passing";
+      await transition(harness, { checkState: { from: "pending", to: "passing" } });
+      expect(openOfferCards(todos).map(({ id }) => id)).toEqual([card!.id]);
+      checkInvariants(harness);
+    } finally {
+      harness.close();
+    }
   });
 
   it("does no Git work while CI is pending or failing", async () => {

@@ -7,6 +7,14 @@ import type {
   ManageThreadDependenciesRequest,
   ManageThreadDependenciesResponse,
 } from "@pwragent/shared/contracts/thread-dependencies";
+import {
+  readSetThreadSettledRequest,
+  readSettleDirectoryUnpinnedRequest,
+  type SetThreadSettledRequest,
+  type SetThreadSettledResponse,
+  type SettleDirectoryUnpinnedRequest,
+  type SettleDirectoryUnpinnedResponse,
+} from "@pwragent/shared/contracts/thread-settle";
 import { authenticateMessageOrigin, type ResolvedSourceInstance } from "@pwragent/federation/federation-message-origin";
 import { resolveTurnInputSource, type TurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import {
@@ -58,7 +66,10 @@ import type {
   SetProjectForgeAutomationRequest,
   SetProjectForgeAutomationResponse,
 } from "@pwragent/shared/project-forge-automation";
-import { projectFederationThreadRead, materializeFederationThreadRead, type FederationThreadReadResponse } from "./federation-thread-read";
+import {
+  projectFederationThreadRead, materializeFederationThreadRead,
+  type FederationThreadReadData, type FederationThreadReadRequest, type FederationThreadReadResponse,
+} from "./federation-thread-read";
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
 import { projectFederatedLaunchpad } from "@pwragent/shared/contracts/navigation";
 import type {
@@ -95,7 +106,6 @@ import type {
   AppServerListSkillsResponse,
   AppServerListThreadsRequest,
   AppServerListThreadsResponse,
-  AppServerReadThreadRequest,
   AppServerReadThreadResponse,
   AppServerLocalFileInputItem,
   AppServerLocalImageInputItem,
@@ -785,8 +795,8 @@ export type FederationBackendOperations = NavigationBackendOperations & {
     threadId: string;
   }): Promise<ThreadAdmissionState>;
   readThread(
-    request: AppServerReadThreadRequest,
-  ): Promise<AppServerReadThreadResponse>;
+    request: FederationThreadReadRequest,
+  ): Promise<FederationThreadReadData>;
   /**
    * Optional on owner adapters: an owner without it does not advertise
    * `turn_assistant_reply`, and a gateway reads a transcript page instead.
@@ -832,6 +842,9 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   ): Promise<SetThreadLockResponse>;
   setThreadCheckoutHibernation?(request: SetThreadCheckoutHibernationRequest): Promise<SetThreadCheckoutHibernationResponse>;
   setThreadPin(request: SetThreadPinRequest): Promise<SetThreadPinResponse>;
+  /** Settle on this owner's threads; absent on owners that predate `thread_settle_snooze`. */
+  setThreadSettledV1?(request: Omit<SetThreadSettledRequest, "federationTarget">): Promise<SetThreadSettledResponse>;
+  settleDirectoryUnpinnedV1?(request: Omit<SettleDirectoryUnpinnedRequest, "federationTarget">): Promise<SettleDirectoryUnpinnedResponse>;
   reorderThreadPins(
     request: ReorderThreadPinsRequest,
   ): Promise<ReorderThreadPinsResponse>;
@@ -1318,7 +1331,7 @@ export function registerFederationBackendHandlers(params: {
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.readThread,
     async (envelope) => {
-      const request = envelope.params as AppServerReadThreadRequest;
+      const request = envelope.params as FederationThreadReadRequest;
       let response = await params.backend.readThread(request);
 
       // Federation needs the complete replay to mint reliable cursors for a
@@ -1584,6 +1597,20 @@ export function registerFederationBackendHandlers(params: {
         envelope.params as SendThreadPrAutoDispatchNowRequest,
       ),
   );
+  if (params.backend.setThreadSettledV1) {
+    params.router.registerHandler(FEDERATION_BACKEND_METHODS.setThreadSettledV1, async (envelope) => {
+      const request = readSetThreadSettledRequest(envelope.params);
+      if (!request) throw new Error("Invalid Settle request.");
+      return await params.backend.setThreadSettledV1!(request);
+    });
+  }
+  if (params.backend.settleDirectoryUnpinnedV1) {
+    params.router.registerHandler(FEDERATION_BACKEND_METHODS.settleDirectoryUnpinnedV1, async (envelope) => {
+      const request = readSettleDirectoryUnpinnedRequest(envelope.params);
+      if (!request) throw new Error("Invalid Settle Unpinned request.");
+      return await params.backend.settleDirectoryUnpinnedV1!(request);
+    });
+  }
   if (params.backend.manageThreadDependencies) {
     params.router.registerHandler(
       FEDERATION_BACKEND_METHODS.manageThreadDependencies,
@@ -2634,10 +2661,11 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   }
 
   async readThread(
-    request: AppServerReadThreadRequest,
-  ): Promise<AppServerReadThreadResponse> {
+    request: FederationThreadReadRequest,
+  ): Promise<FederationThreadReadData> {
     const key = JSON.stringify([request.backend, request.threadId, request.before, request.limit,
-      request.includeTurns, request.includeAllToolInvocations, request.viewOnly, request.knownRevision, request.readReason, request.display]);
+      request.includeTurns, request.includeAccounting, request.includeEvaluation, request.includeAllToolInvocations, request.viewOnly,
+      request.knownRevision, request.readReason, request.display]);
     const pending = this.pendingThreadReads.get(key);
     if (pending) return await pending;
     const read = this.rpc.request<FederationThreadReadResponse>({
@@ -2803,6 +2831,16 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
 
   async legacyManageThreadMergeHolds(request: unknown): Promise<{ holds: []; dependents: [] }> {
     return await this.rpc.request<{ holds: []; dependents: [] }>({ method: FEDERATION_BACKEND_METHODS.manageThreadMergeHolds, params: request });
+  }
+
+  async setThreadSettledV1(request: Omit<SetThreadSettledRequest, "federationTarget">): Promise<SetThreadSettledResponse> {
+    return await this.rpc.request<SetThreadSettledResponse>({ method: FEDERATION_BACKEND_METHODS.setThreadSettledV1, params: request });
+  }
+
+  async settleDirectoryUnpinnedV1(
+    request: Omit<SettleDirectoryUnpinnedRequest, "federationTarget">,
+  ): Promise<SettleDirectoryUnpinnedResponse> {
+    return await this.rpc.request<SettleDirectoryUnpinnedResponse>({ method: FEDERATION_BACKEND_METHODS.settleDirectoryUnpinnedV1, params: request });
   }
 
   async manageThreadDependencies(request: ManageThreadDependenciesRequest): Promise<ManageThreadDependenciesResponse> {

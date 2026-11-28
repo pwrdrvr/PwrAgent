@@ -6,25 +6,6 @@ import { agentToolFailure, agentToolSuccess } from "./agent-tool-definition";
 export type ResearchToolName = "research_start" | "research_read" | "research_update" | "research_search" | "research_assign";
 export type ResearchAgentHandler = (name: ResearchToolName, args: Record<string, unknown>, context: AgentToolCallContext) => Promise<unknown>;
 
-/**
- * How a thread reaches the research tools. Codex threads use Codex's own dynamic
- * tools; Claude and ACP threads use the PwrAgent MCP server.
- */
-export type ResearchToolSurface = "codex" | "mcp";
-
-export function researchToolSurface(backend: AgentToolCallContext["backend"]): ResearchToolSurface {
-  return backend === "codex" ? "codex" : "mcp";
-}
-
-/**
- * Research is for every local backend once the operator enables it. Codex
- * offers the tools only through Codex Tool Discovery, so they stay deferred
- * there. That setting is Codex's and does not affect Claude or ACP threads.
- */
-export function researchToolsOffered(surface: ResearchToolSurface, gates: { enabled: boolean; codexToolDiscovery: () => boolean }): boolean {
-  return gates.enabled && (surface === "mcp" || gates.codexToolDiscovery());
-}
-
 export type ResearchToolDefinitionsOptions = {
   /** Only include Decisions guidance in tool descriptions when at least one Decision provider is ready. */
   decisionsReady?: boolean;

@@ -201,8 +201,11 @@ async function withResolvedAntigravityExecutable<T>(
   use: (command: string, kind?: "release" | "staging") => T,
 ): Promise<T> {
   const root = managedAntigravityRoot();
-  if (process.platform === "win32" || !(await lstat(root).catch(missingPath))?.isDirectory()) {
+  if (process.platform === "win32") {
     return use(command);
+  }
+  if (!(await lstat(root).catch(missingPath))?.isDirectory()) {
+    return use(await resolveAntigravityCommandPath(command, environment) ?? command);
   }
   const canonicalRoot = await realpath(root);
   const resolved = await resolveAntigravityCommandPath(command, environment);

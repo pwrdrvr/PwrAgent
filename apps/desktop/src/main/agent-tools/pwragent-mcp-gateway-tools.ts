@@ -89,7 +89,7 @@ export function buildMcpGatewayToolDefinitions(service?: McpGatewayToolService, 
         query: { type: "string", minLength: 1, maxLength: MCP_GATEWAY_SEARCH_QUERY_MAX_LENGTH },
         connectionId: { type: "string", minLength: 1 },
         limit: { type: "integer", minimum: 1, maximum: 5 },
-        includeLargeSchema: { type: "boolean", description: "Antigravity only. With connectionId and the exact tool name as query, return one schema in a response of up to 64,000 bytes." },
+        includeLargeSchema: { type: "boolean", description: "For ACP managed gateways. With connectionId and the exact tool name as query, return one schema in a response of up to 64,000 bytes." },
       },
     },
     dispatch: async (args, context) => {

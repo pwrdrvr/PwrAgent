@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
-import { NavigationIndexReadPool } from "../app-server/navigation-index-read-pool";
+import { NavigationIndexReadPool, NAVIGATION_RETAINED_BYTE_BUDGET, retainedIndexBytes } from "../app-server/navigation-index-read-pool";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
-import { createNavigationQuerySnapshot, navigationQuerySnapshotAuxiliaryBytes } from "@pwragent/owner-core/navigation-query-projection";
+import { createNavigationQuerySnapshot, navigationQuerySnapshotAuxiliaryBytes, navigationQuerySnapshotTrayBytes,
+  projectNavigationQuery } from "@pwragent/owner-core/navigation-query-projection";
 
 const index = { threads: [], directories: [], inputRequestThreadKeys: new Set<string>() } as NavigationQueryIndex;
 function deferred() {
@@ -419,4 +420,54 @@ it("keeps the exact 8 MiB boundary and evicts aggregate backing before admitting
   expect(pool.retainedUsage()).toEqual({ entries: 1,
     bytes: Buffer.byteLength(JSON.stringify({ ...index, inputRequestThreadKeys: [] })) });
   pool.invalidate("small");
+});
+
+it("keeps reusable base maps for a large directory before opening a tray", async () => {
+  const pool = new NavigationIndexReadPool(1_000);
+  const threads: NavigationQueryIndex["threads"] = Array.from({ length: 8_000 }, (_, i) => ({
+    id: `row-${i}`, source: "codex", title: `Fixture ${i} ${"x".repeat(96)}`, titleSource: "explicit",
+    linkedDirectories: [], inbox: { inInbox: false },
+  }));
+  const backing = createNavigationQuerySnapshot({ threads, directories: [{ key: "project", kind: "directory", label: "Project",
+    needsAttentionCount: 0, threadKeys: threads.map(({ id }) => `codex:${id}`) }] });
+  await pool.read("large", async () => backing);
+  try {
+    const work = vi.fn();
+    projectNavigationQuery({ index: backing, onIndexWork: work,
+      request: { protocol: 2, consumer: "main-sidebar", query: { kind: "directory-index" } } });
+    expect(work).not.toHaveBeenCalled();
+    expect(pool.retainedUsage().bytes).toBe(retainedIndexBytes(backing, 0, Infinity) + navigationQuerySnapshotAuxiliaryBytes(backing));
+    expect(pool.retainedUsage().bytes).toBeLessThanOrEqual(NAVIGATION_RETAINED_BYTE_BUDGET);
+  } finally { pool.invalidate("large"); }
+});
+
+it("reclaims a loaded tray before pressure can evict either base snapshot", async () => {
+  const pool = new NavigationIndexReadPool(1_000);
+  const parent = { id: "parent", source: "codex" as const, title: "Parent", titleSource: "explicit" as const,
+    linkedDirectories: [], inbox: { inInbox: false } };
+  const backing = createNavigationQuerySnapshot({ threads: [parent, { ...parent, id: "child", parentThreadId: parent.id }],
+    directories: [{ key: "project", kind: "directory", label: "Project", needsAttentionCount: 0, threadKeys: ["codex:parent", "codex:child"] }] });
+  const readTray = () => projectNavigationQuery({ index: backing, request: { protocol: 2, consumer: "main-sidebar", query: {
+    kind: "children", directoryKey: "project", parent: { backend: "codex", threadId: "parent" },
+  } } });
+  await pool.read("project", async () => backing);
+  const base = pool.retainedUsage().bytes;
+  try {
+    const entries = readTray().entries;
+    expect(entries).toHaveLength(1);
+    const lazy = navigationQuerySnapshotTrayBytes(backing);
+    expect(lazy).toBeGreaterThan(0);
+    expect(pool.retainedUsage().bytes).toBe(base + lazy);
+    const pressure = { ...index, inputRequestThreadKeys: new Set([""]) };
+    const margin = 128;
+    pressure.inputRequestThreadKeys = new Set(["x".repeat(NAVIGATION_RETAINED_BYTE_BUDGET
+      - base - margin - retainedIndexBytes(pressure, 0, Infinity))]);
+    await pool.read("pressure", async () => pressure);
+    expect(pool.retainedUsage()).toEqual({ entries: 2, bytes: NAVIGATION_RETAINED_BYTE_BUDGET - margin });
+    expect(readTray().entries).toEqual(entries);
+    expect(navigationQuerySnapshotTrayBytes(backing)).toBe(0);
+    pool.invalidate("pressure");
+    expect(readTray().entries).toEqual(entries);
+    expect(navigationQuerySnapshotTrayBytes(backing)).toBe(lazy);
+  } finally { pool.invalidate("pressure"); pool.invalidate("project"); }
 });

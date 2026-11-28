@@ -50,6 +50,7 @@ import { matchMoveHotkey } from "./thread-action-hotkeys";
 import { revealThreadRowAtNearestEdge } from "./reveal-selected-thread-row";
 import { threadRowInstanceKey, type ThreadRowInstance } from "./thread-row-instance";
 import { formatRelativeTime } from "./thread-time";
+import type { AnchoredMenuRequest } from "../chrome/anchored-menu-placement";
 
 const HOVER_PREFETCH_DELAY_MS = 750;
 
@@ -126,12 +127,12 @@ type ThreadRowProps = {
   actionsMenuOpen?: boolean;
   onOpenContextMenu: (
     thread: NavigationThreadSummary,
-    position: { x: number; y: number; anchorTop?: number }
+    position: AnchoredMenuRequest
   ) => void;
   onOpenPullRequestContextMenu?: (
     thread: NavigationThreadSummary,
     pr: PrSummary,
-    position: { x: number; y: number; anchorTop?: number }
+    position: AnchoredMenuRequest
   ) => void;
   /**
    * Fired after a 750ms hover over a non-merged PR chip. The parent
@@ -314,7 +315,7 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
   const openPrContextMenu = useEventCallback(
     (
       targetPr: PrSummary,
-      position: { x: number; y: number; anchorTop?: number },
+      position: AnchoredMenuRequest,
     ) => props.onOpenPullRequestContextMenu?.(props.thread, targetPr, position),
   );
   // A string, not a callback or a Set: the memoized rollup chip compares it
@@ -759,6 +760,8 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
                     x: rect.left,
                     y: rect.bottom + 4,
                     anchorTop: rect.top,
+                    anchorLeft: rect.left,
+                    anchorRight: rect.right,
                   });
                 }}
               >

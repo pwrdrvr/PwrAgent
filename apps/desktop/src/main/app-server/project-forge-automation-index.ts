@@ -160,6 +160,13 @@ export class ProjectForgeAutomationIndex {
     }
   }
 
+  /** Directory identity and its settings survived the lifecycle edit. */
+  rememberLifecycleMembership(directory: NavigationDirectorySummary, threadKey: string, added: boolean): void {
+    if (!isLocalProjectRow(directory)) return;
+    if (added) this.directoryKeyByThreadKey.set(threadKey, directory.key);
+    else this.directoryKeyByThreadKey.delete(threadKey);
+  }
+
   /** Display label for a project, from the last scan or its path. */
   label(directoryKey: string): string {
     return this.labelByDirectoryKey.get(directoryKey)

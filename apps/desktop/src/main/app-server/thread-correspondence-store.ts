@@ -201,6 +201,10 @@ export class ThreadCorrespondenceStore {
     return Boolean(this.load(source).get(id)?.stackNotice);
   }
 
+  hasRecords(source: ThreadRef): boolean {
+    return this.load(source).size > 0;
+  }
+
   rememberStackReads(source: ThreadRef, paths: readonly string[]): void {
     const key = this.key(source);
     const next = this.pendingStackReads.get(key) ?? new Set<string>();

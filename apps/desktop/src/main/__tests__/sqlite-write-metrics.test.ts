@@ -493,8 +493,8 @@ describe("sqlite write metrics", () => {
       expectSqliteWriteBudget({
         scenario: `antigravity-${status}-${reportsUsage ? "with-usage" : "without-usage"}`,
         note: reportsUsage
-          ? "One Antigravity prompt settlement with usage. Usage adds 2 commits and 148,320 WAL bytes over the completion baseline, or 14.8 MB/day at 100 turns/day."
-          : "One Antigravity prompt settlement without usage, the baseline for terminal accounting.",
+          ? "One Antigravity prompt settlement with usage. Usage adds one commit and 78,280 WAL bytes over the completion baseline, or 7.83 MB/day at 100 turns/day."
+          : "One Antigravity prompt settlement without usage. Terminal accounting makes no writes.",
         writes,
       });
     } finally {

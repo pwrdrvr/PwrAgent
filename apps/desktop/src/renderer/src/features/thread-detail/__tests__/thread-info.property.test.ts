@@ -154,6 +154,33 @@ it("uses the latest navigation observation even when an earlier encounter finish
   }), { numRuns: 25 });
 });
 
+it.each([false, true])("opens a card ahead of pending chip hydration (passive settles first: %s)", async (passiveFirst) => {
+  const target = { backend: "codex" as const, threadId: "t" };
+  const stale = { id: "t", source: "codex", ref: target, title: "Earlier title" } as NavigationRow;
+  const current = { ...stale, title: "Opened card title" };
+  const response = (row: NavigationRow) => ({ entries: [{ row }] }) as NavigationQueryPage;
+  let finishPassive!: (page: NavigationQueryPage) => void;
+  let finishDemand!: (page: NavigationQueryPage) => void;
+  const api = { getNavigationQueryPage: vi.fn<NonNullable<DesktopApi["getNavigationQueryPage"]>>((request) =>
+    new Promise((resolve) => {
+      if (request.readReason === "demand") finishDemand = resolve;
+      else finishPassive = resolve;
+    })) };
+  const passive = readThreadLinkRow(api, target, undefined);
+  const card = readThreadInfoRow(api, target, undefined);
+  const secondCard = readThreadInfoRow(api, target, undefined);
+  expect(api.getNavigationQueryPage.mock.calls.map(([request]) => [request.consumer, request.readReason]))
+    .toEqual([["exact-link", undefined], ["exact-link", "demand"]]);
+  if (passiveFirst) finishPassive(response(stale));
+  finishDemand(response(current));
+  await expect(card).resolves.toBe(current);
+  await expect(secondCard).resolves.toBe(current);
+  if (!passiveFirst) finishPassive(response(stale));
+  await expect(passive).resolves.toBe(current);
+  await expect(readThreadLinkRow(api, target, undefined)).resolves.toBe(current);
+  expect(api.getNavigationQueryPage).toHaveBeenCalledTimes(2);
+});
+
 // Rule: a compact count never reads as a thousand of its own unit ("1000k").
 it("rounds a count up into the next unit instead of writing 1000k", () => {
   fc.assert(fc.property(fc.integer({ min: 0, max: 5_000_000 }), (value) => {

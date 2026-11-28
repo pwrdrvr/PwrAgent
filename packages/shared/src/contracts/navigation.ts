@@ -220,6 +220,13 @@ export type NavigationThreadSummary = AppServerThreadSummary & {
   /** User-curated position in the pinned section. Lower ranks sort first. */
   pinnedRank?: string;
   /**
+   * When the owner's operator settled this root thread: filed away in its
+   * project's Settled section until it is unsettled or a turn starts on it.
+   * Owner-held, like the pin, and never set together with one. Absent from
+   * an owner that predates Settle.
+   */
+  settledAt?: number;
+  /**
    * UI-only sub-thread relationship. The child remains an independent
    * agent thread; this only controls sidebar grouping.
    */
@@ -1746,6 +1753,8 @@ export type NavigationDirectorySummary = {
    * "Unpinned" section while keeping pinned threads visible.
    */
   directoryThreadsCollapsed?: boolean;
+  /** The Settled section's fold. Absent means folded. */
+  settledCollapsed?: boolean;
   /**
    * The owner's Forge Automation for this project. Absent means the
    * defaults. A peer window's rows carry what the peer stored, and so does a
@@ -2503,6 +2512,12 @@ export type NavigationRow = {
   ordinaryChildCount: number;
   /** Viewer inventory only: children whose owner differs from this mounted parent. */
   viewerChildCount?: number;
+  /**
+   * Of `ordinaryChildCount`, the children settled apart from this row's tray
+   * and drawn in the project's Settled section. Sent only on a Directories
+   * query that splits out Settled.
+   */
+  settledChildCount?: number;
   nativeSubAgentGroupPresent: boolean;
   nativeSubAgentCount?: number;
   subthreadsCollapsed?: boolean;
@@ -2584,9 +2599,24 @@ export type NavigationDirectoryRow = {
    * Absent on older serving instances; independent of pagination/disclosure.
    */
   unpinnedThreadCount?: number;
+  /**
+   * Rows at the top of the Settled section: each settled root, and each
+   * sub-thread settled while its parent is not. Absent, or zero, draws no
+   * Settled section. An owner that predates Settle never sends it, and its
+   * viewers list every unpinned root together.
+   */
+  settledRootCount?: number;
+  /** Ordinary threads in the Settled section, including all descendants. */
+  settledThreadCount?: number;
+  /** Settled roots: the part of `unpinnedRootCount` that Settled holds. */
+  settledUnpinnedRootCount?: number;
+  /** The part of `unpinnedThreadCount` that Settled holds. */
+  settledUnpinnedThreadCount?: number;
   latestUpdatedAt?: number;
   pinnedRank?: string;
   directoryThreadsCollapsed?: boolean;
+  /** The Settled section's fold. Absent means folded. */
+  settledCollapsed?: boolean;
   /**
    * The owner's Forge Automation. Absent means defaults. A placeholder row
    * carries it only with a `peerProject`, as that peer stored it.
@@ -2677,6 +2707,16 @@ export type NavigationQuery =
       kind: "directory";
       directoryKey: string;
       roots?: "all" | "pinned" | "unpinned";
+      /**
+       * Split threads by Settle: `exclude` lists the ones outside Settled
+       * (Pinned, Unpinned, or a pinless project's flat list) and `only` the
+       * Settled section. A settled thread's subtree goes with it, and a
+       * sub-thread settled while its parent is not is listed as a root of
+       * Settled. Absent lists every thread where it would be without Settle,
+       * which is what a viewer that predates Settle asks for. An owner that
+       * predates Settle ignores the field and has no settled threads to split.
+       */
+      settled?: "exclude" | "only";
       /** Parent rows whose children are explicitly disclosed by the viewer. */
       disclosedParentThreadKeys?: string[];
     }
@@ -2685,6 +2725,11 @@ export type NavigationQuery =
       parent: NavigationIdentity;
       /** Directories only: both parent and children must belong to this serving inventory's project. */
       directoryKey?: string;
+      /**
+       * With `directoryKey`: leave out each child settled while this parent
+       * is not, since the Settled section draws it. Absent lists every child.
+       */
+      settled?: "exclude";
     }
   | {
       kind: "group-members";
@@ -2730,7 +2775,7 @@ export type NavigationQueryRequest = {
   /** Viewer inventory includes this machine's mounts; it is never served over Federation. Defaults to owner. */
   inventory?: "owner" | "viewer";
   consumer: NavigationQueryConsumerClass;
-  /** Bounded diagnostic attribution. Pin refreshes also skip the archive planning wait. */
+  /** Bounded attribution. Exact-link demand gets interactive admission and pins skip the archive planning wait. */
   readReason?: "demand" | "refresh" | "continuation" | "rebaseline" | "pins";
   /** Opaque counters and fixed vocabulary only; ignored by semantic query identity. */
   diagnostic?: {
@@ -2765,9 +2810,19 @@ export type NavigationQueryRequest = {
   completeBaselineRevision?: string;
   /** Local window transport only. Empty requests a full baseline. Echo its token when accepting a delta. */
   windowPageBase?: string;
+  /** Local IPC only. Opt into a proof dictionary for this window lifetime. */
+  windowProjectProofView?: string;
   /** Conditional acknowledgment of exactly the retained range, never a complete baseline. */
   retainedRange?: { revision: string; ownerEpoch: string; start: number; count: number };
 };
+
+/** Transcript chips and their hover cards need thread facts, without sidebar enrichment. */
+export function isThreadLinkNavigationQuery(request: {
+  query: NavigationQuery;
+  consumer?: NavigationQueryConsumerClass;
+}): boolean {
+  return request.consumer === "exact-link" && request.query.kind === "exact";
+}
 
 export type NavigationQueryPlacement =
   | { kind: "root" }
@@ -2800,6 +2855,8 @@ export type NavigationQueryPage = {
   /** Complete projection dependencies, before pagination. Omitted when
    * coverage or the bounded metadata budget cannot establish an exclusion. */
   metadataDependencies?: NavigationMetadataDependencies;
+  /** Local IPC only. On a reference, the remainder belongs to this page. */
+  windowProjectProof?: { token: string; remainder?: Omit<NavigationMetadataDependencies, "threadKeys"> };
   /** Peer owners of rows and parents in the complete viewer inventory.
    * A local mount publication or an uncertain baseline withdraws this proof. */
   viewerRowOwners?: readonly string[];
@@ -2849,6 +2906,8 @@ export type NavigationRemoteOwner = {
   celestialIcon?: CelestialIconId;
   /** This viewer's disclosure for the page's directories, by directory key. */
   directoryThreadsCollapsed?: Record<string, boolean>;
+  /** This viewer's Settled fold for the page's directories, by directory key. */
+  settledCollapsed?: Record<string, boolean>;
   /**
    * UTF-8 bytes of the owner's content as it arrived, recorded when rows are
    * filled in. Its presence marks a page whose rows are already filled in.
@@ -2859,7 +2918,7 @@ export type NavigationRemoteOwner = {
 export type NavigationMetadataDependencies = {
   version: 1;
   /** JSON tuples [ownerInstanceId or null, backend, threadId]. */
-  threadKeys: string[];
+  threadKeys: readonly string[];
   /** Viewer-local raw attachment keys. Owner proofs only certify an empty set. */
   prKeys: string[];
   prKeysComplete?: true;
@@ -3487,6 +3546,8 @@ export type ReorderDirectoryPinsResponse = {
 export type SetDirectoryThreadsCollapsedRequest = {
   directoryKey: string;
   collapsed: boolean;
+  /** The section to fold. Absent is Unpinned, the only section an older main process knows. */
+  section?: "settled";
   /**
    * Remote-viewer disclosures are viewer-owned display state. The target
    * namespaces the local preference; it is never routed to the owner.
@@ -3497,6 +3558,7 @@ export type SetDirectoryThreadsCollapsedRequest = {
 export type SetDirectoryThreadsCollapsedResponse = {
   directoryKey: string;
   collapsed: boolean;
+  section?: "settled";
 };
 
 /**
@@ -3815,6 +3877,8 @@ export type DirectoryOverlayState = {
   pinnedRank?: string;
   /** Hide unpinned directory threads while leaving pinned threads visible. */
   directoryThreadsCollapsed?: boolean;
+  /** The Settled section's fold. Absent means folded. */
+  settledCollapsed?: boolean;
   /**
    * Per-project Forge Automation. Absent means the defaults. Owner-scoped:
    * only the instance that owns the project's threads stores or enforces it.
@@ -3840,7 +3904,7 @@ export type ThreadOverlayState = {
   codexSkillProfile?: CodexThreadSkillProfile;
   /** Tool transport selected when this Codex thread was created. */
   codexAgentToolsMcp?: true;
-  /** Capability guidance names installed with the initial Codex dynamic catalog. */
+  /** Names needed for capability guidance and Research admission in the initial Codex dynamic catalog. */
   codexCapabilityToolNames?: string[];
   /** Absent follows the profile default. */
   monitorJobSuggestionsEnabled?: boolean;
@@ -3981,6 +4045,8 @@ export type ThreadOverlayState = {
   threadSpendAlertPending?: ThreadSpendAlert;
   /** User-curated position in the pinned section. Undefined means unpinned. */
   pinnedRank?: string;
+  /** Settled by the operator; cleared by Unsettle, a pin, archive, or any turn start. */
+  settledAt?: number;
   /**
    * UI-only parent relationship. This does not grant the child agent
    * access to the parent transcript or state.

@@ -47,7 +47,7 @@ export type AppNoticeToastNotice = {
      * Dismisses the whole group in one call, including members the stack
      * is not showing. Without it the stack dismisses each shown member.
      */
-    onDismissAll?: () => void;
+    onDismissAll?: (visibleMembers: readonly AppNoticeToastNotice[]) => void;
   };
   id: string;
   title: string;

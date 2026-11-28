@@ -1,5 +1,6 @@
 import type { NavigationQueryPage } from "./contracts/navigation";
 import { buildFederatedThreadRef } from "./contracts/federation";
+import { sharedNavigationThreadKeyBytes } from "./navigation-metadata-dependencies";
 
 /**
  * What a viewer adds to a page another instance owns.
@@ -47,10 +48,13 @@ export function expandNavigationRemoteOwner(page: NavigationQueryPage): Navigati
   if (!page.remoteOwner || page.remoteOwner.ownerContentBytes !== undefined) return page;
   const owner = { ...page.remoteOwner, ownerContentBytes: page.windowPagePatch?.ownerContentBytes ?? navigationQueryPageBudgetBytes(page) };
   const collapsed = owner.directoryThreadsCollapsed;
-  const disclose = <T extends { key: string; directoryThreadsCollapsed?: boolean }>(directory: T): T =>
-    collapsed && Object.hasOwn(collapsed, directory.key)
-      ? { ...directory, directoryThreadsCollapsed: collapsed[directory.key] }
-      : directory;
+  const settledCollapsed = owner.settledCollapsed;
+  const disclose = <T extends { key: string; directoryThreadsCollapsed?: boolean; settledCollapsed?: boolean }>(directory: T): T => {
+    let next = directory;
+    if (collapsed && Object.hasOwn(collapsed, directory.key)) next = { ...next, directoryThreadsCollapsed: collapsed[directory.key] };
+    if (settledCollapsed && Object.hasOwn(settledCollapsed, directory.key)) next = { ...next, settledCollapsed: settledCollapsed[directory.key] };
+    return next;
+  };
   return {
     ...page,
     remoteOwner: owner,
@@ -104,7 +108,14 @@ export function expandNavigationRemoteOwner(page: NavigationQueryPage): Navigati
  * measurement taken at that moment.
  */
 export function navigationQueryPageBudgetBytes(page: NavigationQueryPage): number {
-  if (!page.remoteOwner) return jsonBytes(page);
+  if (!page.remoteOwner) {
+    const proof = page.metadataDependencies;
+    if (proof) {
+      const bytes = sharedNavigationThreadKeyBytes(proof.threadKeys);
+      if (bytes !== undefined) return bytes - 2 + jsonBytes({ ...page, metadataDependencies: { ...proof, threadKeys: [] } });
+    }
+    return jsonBytes(page);
+  }
   if (page.remoteOwner.ownerContentBytes !== undefined) return page.remoteOwner.ownerContentBytes;
   const { remoteOwner: _block, ...content } = page;
   return jsonBytes(content);

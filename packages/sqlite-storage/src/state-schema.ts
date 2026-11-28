@@ -20,6 +20,9 @@ CREATE INDEX IF NOT EXISTS idx_thread_dependencies_consumer
   ON thread_dependencies(backend, thread_id, created_at);
 CREATE INDEX IF NOT EXISTS idx_thread_dependencies_active
   ON thread_dependencies(status) WHERE status IN ('waiting', 'ready', 'dispatching');
+CREATE INDEX IF NOT EXISTS idx_thread_dependencies_merge_holds
+  ON thread_dependencies(backend, thread_id)
+  WHERE status IN ('waiting', 'ready') AND json_extract(payload, '$.holdMerge') = 1;
 CREATE TABLE IF NOT EXISTS thread_compaction_recovery_guards (
   backend TEXT NOT NULL,
   thread_id TEXT NOT NULL,

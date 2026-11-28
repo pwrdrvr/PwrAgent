@@ -6063,22 +6063,28 @@ describe("DesktopSettingsService", () => {
     );
   });
 
-  it("defaults tool discovery on and preserves an explicit opt-out without replacing other config", async () => {
+  it.each([false, true])("ignores legacy Codex discovery %s and preserves it for downgrade", async (discovery) => {
     const root = createTempRoot();
     const configPath = path.join(root, "config.toml");
-    fs.writeFileSync(configPath, "# keep this comment\n[experimental]\nmanaged_review = true\n");
+    const original = `[experimental]\n# keep this comment\ncodex_tool_discovery = ${discovery}\nmanaged_review = true\n`;
+    fs.writeFileSync(configPath, original);
     const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
-    expect((await service.readSettingsProjection()).experimental.codexToolDiscovery).toEqual({ value: true, source: "default" });
-    expect(service.resolveCodexToolDiscovery()).toBe(true);
-    for (const enabled of [false, true]) {
-      await service.writeConfigPatchTargeted({ experimental: { codexToolDiscovery: enabled } });
-      expect(service.resolveCodexToolDiscovery()).toBe(enabled);
-      expect((await service.readSettingsProjection()).experimental.codexToolDiscovery).toEqual({ value: enabled, source: "config" });
-      const config = fs.readFileSync(configPath, "utf8");
-      expect(config).toContain(`codex_tool_discovery = ${enabled}`);
-      expect(config).toContain("# keep this comment");
-      expect(config).toContain("managed_review = true");
-    }
+    expect((await service.readSettingsProjection()).experimental).not.toHaveProperty("codexToolDiscovery");
+    expect(fs.readFileSync(configPath, "utf8")).toBe(original);
+    await service.writeConfigPatchTargeted({ experimental: { researchEnabled: true } });
+    const saved = fs.readFileSync(configPath, "utf8");
+    expect(saved).toContain(`codex_tool_discovery = ${discovery}`);
+    expect(saved.match(/pwragent-legacy-settings key=codex_tool_discovery/g)).toHaveLength(1);
+    await service.writeConfigPatchTargeted({ experimental: { researchEnabled: false } });
+    expect(fs.readFileSync(configPath, "utf8").match(/pwragent-legacy-settings key=codex_tool_discovery/g)).toHaveLength(1);
+    expect(saved).toContain("# keep this comment");
+    expect(saved).toContain("managed_review = true");
+    expect(retireLegacyDesktopSettings(configPath, "1.6.9").retired).toEqual([]);
+    expect(retireLegacyDesktopSettings(configPath, "1.7.0-alpha.1").retired).toEqual(["experimental.codex_tool_discovery"]);
+    expect(fs.readFileSync(configPath, "utf8")).not.toContain("codex_tool_discovery");
+    expect(fs.readFileSync(configPath, "utf8")).toContain("managed_review = true");
+    expect(fs.readFileSync(configPath, "utf8")).toContain("# keep this comment");
+    expect(fs.readFileSync(configPath, "utf8")).toContain("research_enabled = false");
   });
 
   it("research is an additive default-off experiment with a targeted config round trip", async () => {
@@ -6097,7 +6103,7 @@ describe("DesktopSettingsService", () => {
     }
   });
 
-  it("research is on exactly when its own setting is on; Codex Tool Discovery never turns it off", async () => {
+  it("resolves Research independently of the retired discovery value", async () => {
     for (const research of [undefined, false, true]) {
       for (const discovery of [undefined, false, true]) {
         const root = createTempRoot();
@@ -6109,7 +6115,6 @@ describe("DesktopSettingsService", () => {
         fs.writeFileSync(configPath, `[experimental]\n${lines.join("\n")}\n`);
         const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
         expect(service.resolveResearchEnabled()).toBe(research === true);
-        expect(service.resolveCodexToolDiscovery()).toBe(discovery ?? true);
       }
     }
   });

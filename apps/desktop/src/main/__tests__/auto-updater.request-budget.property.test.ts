@@ -62,7 +62,7 @@ type Request = { at: number; manual: boolean; resetAt?: number };
 type DiskBudget = {
   createdAt: number;
   automaticAttempts: number[];
-  rateLimitUntil?: number;
+  rateLimitUntilByHost?: Record<string, number>;
   entries: Record<string, { lastAttempt?: number; lastSuccess?: number; pendingUntil?: number; body?: string }>;
 };
 
@@ -220,7 +220,7 @@ function checkBudget(world: World): void {
     log.filter((request) => !request.manual && request.at > (lastRequest?.at ?? world.firstLaunchAt) - 60 * MINUTE)
       .map((request) => request.at),
   );
-  expect(durable.rateLimitUntil, "back-off must survive the next launch").toBe(
+  expect(durable.rateLimitUntilByHost?.["api.github.com"], "back-off must survive the next launch").toBe(
     log.filter((request) => request.resetAt !== undefined).map((request) => request.resetAt!).sort((a, b) => a - b).at(-1),
   );
   const entries = Object.values(durable.entries);

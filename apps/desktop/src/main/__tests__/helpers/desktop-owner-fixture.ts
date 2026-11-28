@@ -31,6 +31,7 @@ export type DesktopOwnerFixtureOptions = {
   profileRoot?: string;
   /** Seeds ACP state before the registry starts; also wires the ACP stores. */
   prepareAcp?: (db: StateDb, workspace: string) => Promise<void>;
+  createAcpClient?: RegistryOptions["createAcpClient"];
   claudeOptions?: (workspace: string) => RegistryOptions["claudeBackendOptions"];
   /** Titles generated through the Codex fixture's helper threads. */
   protocolHelperTitle?: string;
@@ -106,6 +107,7 @@ export async function startDesktopOwnerFixture(options: DesktopOwnerFixtureOptio
       ...(providerThreadSnapshots ? { providerThreadSnapshotStore: new ProviderThreadSnapshotStore(db) } : {}),
       ...(retainedOwnerThreads ? { retainedOwnerThreadStorage: new RetainedOwnerThreadStore(db, retainedRoot) } : {}),
       ...(prepareAcp ? { acpAgentStore: new AcpAgentStore(db), acpSessionStore: new AcpSessionStore(db) } : {}),
+      createAcpClient: options.createAcpClient,
       ...(claudeOptions ? { claudeBackendOptions: claudeOptions(workspace) } : {}),
       threadTitleGenerationService: protocolHelperTitle
         ? new ThreadTitleGenerationService({ generators: { codex: codexClient } })

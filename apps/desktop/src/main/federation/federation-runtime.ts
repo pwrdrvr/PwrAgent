@@ -360,7 +360,6 @@ import {
 } from "@pwragent/shared/contracts/settings";
 import {
   type AppServerListSkillsRequest,
-  type AppServerReadThreadRequest,
   type AppServerBackendKind,
   type HandoffThreadWorkspaceRequest,
   type RenameThreadRequest,
@@ -429,6 +428,12 @@ import {
 } from "@pwragent/shared/contracts/federation-short-names";
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import { markLocalThreadSeen } from "../app-server/mark-local-thread-seen";
+import { SETTLE_DIRECTORY_UNPINNED_MAX_THREADS } from "@pwragent/shared/contracts/thread-settle";
+import {
+  afterLocalThreadParentChanged,
+  setLocalThreadSettled,
+  settleLocalDirectoryUnpinned,
+} from "../app-server/thread-settle-service";
 import { setLocalDirectoryPin, reorderLocalDirectoryPins } from "../app-server/local-directory-pins";
 import { linkedDirectoryForRegistration, registerDirectoryFromDisk } from "../app-server/directory-registration-service";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
@@ -553,6 +558,7 @@ import {
   type FederationRefreshThreadPullRequestsRequest,
   type FederationStartTurnRequest,
 } from "./federation-backend-bridge";
+import type { FederationThreadReadData, FederationThreadReadRequest } from "./federation-thread-read";
 import {
   FederationTurnInputAttachmentReceiver,
   hasFederationTurnInputAttachments,
@@ -829,6 +835,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "thread_dependency_provenance_v1",
   "thread_research",
   "agent_notifications",
+  "thread_settle_snooze",
 ];
 
 const REMOTE_THREAD_SUMMARY_EVENT_CONSUMER_ID =
@@ -914,6 +921,7 @@ const NAVIGATION_EVENT_METHODS = new Set<string>([
   "directory/pin/removed",
   "directory/pin/reordered",
   "directory/threadsCollapsed/updated",
+  "directory/settledCollapsed/updated",
   "directory/forgeAutomation/updated",
   "navigation/directoryGitStatus/updated",
   "navigation/threadDirectories/updated",
@@ -943,6 +951,7 @@ const NAVIGATION_EVENT_METHODS = new Set<string>([
   "thread/pin/removed",
   "thread/pin/reordered",
   "thread/reactions/updated",
+  "thread/settled/updated",
   "thread/prAutoDispatch/pendingUpdated",
   "thread/prAutoDispatch/updated",
   "thread/prWatches/updated",
@@ -1058,6 +1067,9 @@ export function navigationInvalidationForLocalEvent(event: AgentEvent): AgentEve
         ...(event.notification.method === "navigation/threadGitWorkingState/updated"
           ? { worktreePath: identity(params.worktreePath) } : {}),
         threadId: identity(params.threadId ?? thread?.id ?? action?.threadId),
+        // One Settle commit can change many threads; each moves a page anchor.
+        ...(event.notification.method === "thread/settled/updated" && Array.isArray(params.threadIds)
+          ? { threadIds: params.threadIds.slice(0, SETTLE_DIRECTORY_UNPINNED_MAX_THREADS).map(identity).filter(Boolean) } : {}),
         ...(event.notification.method === "navigation/directoryGitStatus/updated"
           || event.notification.method === "directory/forgeAutomation/updated"
           ? { directoryKey: identity(params.directoryKey) } : {}),
@@ -4411,7 +4423,7 @@ export class DesktopFederationRuntime {
       if (owner !== localInstanceId) {
         const target = { scope: "remote" as const, instanceId: owner };
         const page = await this.remoteNavigationQueryPage(target, {
-          protocol: 2, consumer: "exact-link", inventory: "owner", backend, pageSize: 1,
+          protocol: 2, consumer: "remote-window", inventory: "owner", backend, pageSize: 1,
           query: { kind: "exact", includeAncestry: false, identities: [{ backend, threadId, ownerInstanceId: owner }] },
           deadlineAt: ancestryDeadlineAt,
         }, { deadlineAt: ancestryDeadlineAt });
@@ -5992,7 +6004,9 @@ export class DesktopFederationRuntime {
       || this.shutdown.peerDraining(targetInstanceId)
       || (!this.router?.getConnection(targetInstanceId) && this.gatewayInstanceId
         && this.shutdown.peerDraining(this.gatewayInstanceId)))) {
-      throw new Error("Federation is preparing to shut down. Try again after it reconnects.");
+      throw new FederationPeerUnavailableError(
+        targetInstanceId, "Federation is preparing to shut down. Try again after it reconnects.",
+      );
     }
     if (this.router?.sendToPeer(targetInstanceId, envelope)) {
       return;
@@ -7983,7 +7997,7 @@ async function mountRemoteParentForLocalChild(
       pool.release(consumerId);
     }
   };
-  const parentPage = await readPage({ protocol: 2, consumer: "exact-link", inventory: "owner",
+  const parentPage = await readPage({ protocol: 2, consumer: "remote-window", inventory: "owner",
     federationTarget: target, pageSize: 1,
     query: { kind: "exact", identities: [{ backend: parentBackend, threadId: parentThreadId, ownerInstanceId: parentInstanceId }],
       includeAncestry: false },
@@ -8034,7 +8048,7 @@ async function mountRemoteParentForLocalChild(
   // Query the owner with its supplied path. Resolving a POSIX-shaped path on
   // Windows adds a drive prefix and changes this exact directory-index filter.
   const directoryPage = launchpadDirectoryKey || normalizedLaunchpadDirectoryPath
-    ? await readPage({ protocol: 2, consumer: "exact-link", inventory: "owner", pageSize: 2,
+    ? await readPage({ protocol: 2, consumer: "remote-window", inventory: "owner", pageSize: 2,
         query: { kind: "directory-index", keys: launchpadDirectoryKey ? [launchpadDirectoryKey] : [],
           paths: launchpadDirectoryPath ? [launchpadDirectoryPath] : [] } })
     : undefined;
@@ -8163,6 +8177,7 @@ function localBackendOperations(
     async getNavigationSelectedDetail(request, rpcOptions) {
       return withFederationNavigationConsumer(rpcOptions, (consumerId, scopeKey) =>
         getDesktopNavigationQueryPool().readExact({ kind: "detail", consumerId, scopeKey, ref: request.ref,
+          detailResource: request.collection?.name === "stackLayers" ? "stackLayers" : undefined,
           identity: JSON.stringify([request.ref.backend, request.ref.threadId]),
           operation: JSON.stringify([request.knownRevision ?? null, request.probeWorkingStates === true,
             request.includeWorkspaceConfiguration === true, request.collection ?? null, request.lookup ?? null]), deadlineAt: rpcOptions?.deadlineAt,
@@ -8242,8 +8257,8 @@ function localBackendOperations(
         ? { ...state, factoryBuilderIsolation: FACTORY_BUILDER_ISOLATION } : state;
     },
     async readThread(
-      request: AppServerReadThreadRequest,
-    ): Promise<AppServerReadThreadResponse> {
+      request: FederationThreadReadRequest,
+    ): Promise<FederationThreadReadData> {
       return await readThreadForPeer(getDesktopBackendRegistry(), request);
     },
     async readTurnAssistantReply(request) {
@@ -8375,6 +8390,14 @@ function localBackendOperations(
         threadId: request.threadId,
         pinnedRank: overlay.pinnedRank,
       };
+    },
+    async setThreadSettledV1(request) {
+      // The same path as the owner's own window, so its windows and other
+      // viewers hear about a peer's settle.
+      return await setLocalThreadSettled(request);
+    },
+    async settleDirectoryUnpinnedV1(request) {
+      return await settleLocalDirectoryUnpinned(request);
     },
     async setDirectoryPin(request) {
       return await setLocalDirectoryPin(request);
@@ -8577,6 +8600,8 @@ function localBackendOperations(
         parentThreadInstanceId: request.parentThreadInstanceId,
         expectedParent: request.expectedParent,
       });
+      // A working thread moved into a settled tray brings that tray back.
+      await afterLocalThreadParentChanged({ backend, threadId: request.threadId });
       if (overlay.parentThreadId && overlay.parentThreadInstanceId) {
         // A viewer moved this thread under one of its own threads. Without
         // that parent mounted here, this instance cannot place the thread.

@@ -1,3 +1,4 @@
+import { createFactoryOperatorCommands, lazyFactoryCommand } from "./factory/factory-operator-commands";
 import { createOwnerFactoryBranchReview } from "./factory/factory-branch-review-runtime";
 import { createOwnerFactoryAdmission } from "./factory/factory-admission-runtime";
 import path from "node:path";
@@ -9,7 +10,6 @@ import { ProfileThreadOwnerAdmission } from "@pwragent/owner-core/thread-owner-a
 import { createResearchOwnerIdentity } from "./research/research-owner-identity";
 import { initializeResearchRuntime, closeResearchRuntime } from "./research/research-runtime";
 import { bindResearchRegistry, createResearchRegistryPorts } from "./research/research-registry";
-import { researchToolsOffered } from "./agent-tools/pwragent-research-agent-tools";
 import { isAcpBackendId } from "@pwragent/shared/contracts/navigation";
 import { initializeDesktopAutomationService, prepareDesktopAutomationShutdown, disposeDesktopAutomationService } from "./automations/desktop-automation-service";
 import { initializeScheduledThreadActionService } from "./scheduled-actions/scheduled-thread-action-service";
@@ -106,18 +106,6 @@ import { appServerService } from "./app-server/desktop-app-server-service";
 import { startOwnerQueues } from "./owner-queue-services";
 import { changesOperatorQueueMounts } from "./operator-requests/operator-request-mount-change";
 import { disposeOperatorRequestService } from "./operator-requests/operator-request-runtime";
-
-// These owner commands load their validation and forge dependencies on first use.
-function lazyFactoryCommand<T>(load: () => Promise<(params: unknown) => Promise<T>>) {
-  let command: ReturnType<typeof load> | undefined;
-  return async (params: unknown) => {
-    command ??= load().catch((error: unknown) => {
-      command = undefined;
-      throw error;
-    });
-    return (await command)(params);
-  };
-}
 
 const MAIN_PROCESS_SHUTDOWN_TIMEOUT_MS = 12_000;
 const RUNNING_TURNS_STOP_TIMEOUT_MS = 2_000;
@@ -514,25 +502,6 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     return createOwnerFactoryScaling(factoryOwner);
   });
   const factoryOperator = bootMode === "active-profile" && !host.runtimePolicy?.factoryBuilderWorkspaceRoot;
-  const factoryPublication = factoryOperator && lazyFactoryCommand(async () => {
-    const { createOwnerFactoryPublication } = await import("./factory/factory-publication");
-    return createOwnerFactoryPublication({
-      ...factoryOwner,
-      prepareCreatePolicy: (threadId, repository) => registry.prepareOperatorPullRequestPolicy(threadId, repository),
-      github: async (...args) => {
-        if (!settings.isForgeEnabled("github")) throw new Error("GitHub reads are disabled.");
-        return service.getForgeCiClient().requestGithub(...args);
-      },
-    });
-  });
-  const factoryLanding = factoryOperator && lazyFactoryCommand(async () => {
-    const { createOwnerFactoryLanding } = await import("./factory/factory-landing");
-    return createOwnerFactoryLanding({
-      ...factoryOwner,
-      githubEnabled: () => settings.isForgeEnabled("github"),
-      github: (...args) => service.getForgeCiClient().requestGithubForOperatorMergePreflight(...args),
-    });
-  });
   const factoryBranchReview = bootMode === "active-profile" && createOwnerFactoryBranchReview(
     registry, federationRuntime, () => federationLease.snapshot().leaseHeld,
   );
@@ -575,35 +544,61 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   // tab and the strip above the composer read it); a background batch
   // wakes the thread with a queued turn when it ends.
   let researchServiceRef: ReturnType<typeof initializeResearchRuntime> | undefined;
-  getDesktopBackendRegistry().setPwrAgentOpenAIDecisionsHandler(
-    createOpenAIDecisionsAgentToolsHandler({
-      settings: getDesktopSettingsService(),
-      recordUsageLines: async (lines) =>
-        await getDesktopBackendRegistry().recordOpenAIDecisionsUsageLines(lines),
-      announceBatch: async (update) =>
-        await getDesktopBackendRegistry().publishDecisionBatchUpdate(update),
-      wakeThread: async (caller, wake) =>
-        await getDesktopBackendRegistry().deliverDecisionBatchWakeup({ ...caller, ...wake }),
-      resolveThreadRoots: async (caller) =>
-        await getDesktopBackendRegistry().resolveThreadFileAccessRoots(caller.backend, caller.threadId),
-      privateStorageRoots: () => getDesktopBackendRegistry().getLocalFilePrivateStorageRoots(),
-      resolveCallerResearchRuns: (caller) => researchServiceRef?.memberRuns({
-        backend: caller.backend as AppServerBackendKind,
-        threadId: caller.threadId,
-      }) ?? [],
-      resolveResearchRunContext: (caller, runId) => researchServiceRef?.runParticipants(runId, {
-        backend: caller.backend as AppServerBackendKind,
-        threadId: caller.threadId,
-      }),
-      onBackgroundBatchSettled: (caller, woken) => {
-        if (woken) return;
-        researchServiceRef?.observeDecisionBatchFinished({
-          backend: caller.backend as AppServerBackendKind,
-          threadId: caller.threadId,
-        });
-      },
+  const decisionHandler = createOpenAIDecisionsAgentToolsHandler({
+    settings: getDesktopSettingsService(),
+    recordUsageLines: async (lines) =>
+      await getDesktopBackendRegistry().recordOpenAIDecisionsUsageLines(lines),
+    announceBatch: async (update) =>
+      await getDesktopBackendRegistry().publishDecisionBatchUpdate(update),
+    wakeThread: async (caller, wake) =>
+      await getDesktopBackendRegistry().deliverDecisionBatchWakeup({ ...caller, ...wake }),
+    resolveThreadRoots: async (caller) =>
+      await getDesktopBackendRegistry().resolveThreadFileAccessRoots(caller.backend, caller.threadId),
+    privateStorageRoots: () => getDesktopBackendRegistry().getLocalFilePrivateStorageRoots(),
+    resolveCallerResearchRuns: (caller) => researchServiceRef?.memberRuns({
+      backend: caller.backend as AppServerBackendKind,
+      threadId: caller.threadId,
+    }) ?? [],
+    resolveResearchRunContext: (caller, runId) => researchServiceRef?.runParticipants(runId, {
+      backend: caller.backend as AppServerBackendKind,
+      threadId: caller.threadId,
     }),
-  );
+    onBackgroundBatchSettled: (caller, woken) => {
+      if (woken) return;
+      researchServiceRef?.observeDecisionBatchFinished({
+        backend: caller.backend as AppServerBackendKind,
+        threadId: caller.threadId,
+      });
+    },
+  });
+  registry.setPwrAgentOpenAIDecisionsHandler(decisionHandler);
+  const factoryCommands = factoryOperator ? createFactoryOperatorCommands({
+    publication: {
+      ...factoryOwner,
+      prepareCreatePolicy: (threadId, repository, standing) => standing
+        ? registry.prepareFactoryStandingForgePolicy(threadId, repository, "pull_requests")
+        : registry.prepareOperatorPullRequestPolicy(threadId, repository),
+      github: async (...args) => {
+        if (!settings.isForgeEnabled("github")) throw new Error("GitHub reads are disabled.");
+        return service.getForgeCiClient().requestGithub(...args);
+      },
+    },
+    landing: {
+      ...factoryOwner,
+      githubEnabled: () => settings.isForgeEnabled("github"),
+      github: (...args) => service.getForgeCiClient().requestGithubForOperatorMergePreflight(...args),
+      githubStanding: (...args) => service.getForgeCiClient().requestGithub(...args),
+    },
+    standing: {
+      ...factoryOwner,
+      prepareQueuePolicy: (threadId, repository) => registry.prepareFactoryStandingForgePolicy(threadId, repository, "approve_merge"),
+      assess: (threadId, authority, input) => decisionHandler.invokeFactoryAssessment({ backend: "codex", threadId },
+        authority, input, AbortSignal.timeout(60_000)),
+      track: (threadId, url, fence) => registry.trackFactoryPullRequest(threadId, url, fence),
+    },
+    readPrStatus: async (key) => (await service.readFactoryCachedPrStatus(key))?.pr,
+  }) : undefined;
+  if (factoryCommands) service.onPrStatusTransition(factoryCommands.observeStandingPr);
   const researchEnabled = () => getDesktopSettingsService().resolveResearchEnabled?.() === true;
   const readReadyDecisionProviders = async () =>
     readyDecisionProviders(await readDecisionProvidersReadiness(getDesktopSettingsService()));
@@ -647,21 +642,12 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       };
     },
   }));
-  // Codex threads are offered research only while Codex Tool Discovery is on.
-  const codexResearchOffered = () => researchToolsOffered("codex", { enabled: researchEnabled(), codexToolDiscovery: () => getDesktopSettingsService().resolveCodexToolDiscovery?.() !== false });
   let researchWasEnabled = researchEnabled();
-  let codexResearchWasOffered = codexResearchOffered();
   ownerSubscriptions.add(getDesktopConfigStore().subscribe(["experimental"], () => {
     const next = researchEnabled();
-    const codexNext = codexResearchOffered();
     const stop = researchWasEnabled && !next;
-    // A Codex coordinator and its workers can no longer post, review or stop, so their native runs stop.
-    const stopCodex = !stop && codexResearchWasOffered && !codexNext;
     researchWasEnabled = next;
-    codexResearchWasOffered = codexNext;
     if (stop) void research.stopOwnedRuns("Research runs were disabled in Experimental settings").catch((error) => mainLog.warn("research disable cancellation failed", { error: String(error) }));
-    if (stopCodex) void research.stopOwnedRuns("Codex Tool Discovery was turned off, so Codex threads can no longer use research tools", (run) => run.coordinator.backend === "codex" && !run.harness)
-      .catch((error) => mainLog.warn("research Codex discovery cancellation failed", { error: String(error) }));
   }));
   // Injected rather than owned by the registry: the federation runtime
   // already imports the registry, so the reverse import would be a cycle.
@@ -1004,7 +990,10 @@ wireOwnerRendererEvents();
   return {
     registry, service, config, settings, federationRuntime, messagingRuntime,
     mcpGateway, scheduledActions, automations, leaseManager, federationLease, messagingLease,
-    queues, resourceCheckouts, factoryAdmission, factoryBranchReview, factoryScaling, factoryPublication, factoryLanding,
+    queues, resourceCheckouts, factoryAdmission, factoryBranchReview, factoryScaling,
+    factoryPublication: factoryCommands?.factoryPublication,
+    factoryLanding: factoryCommands?.factoryLanding,
+    factoryStanding: factoryCommands?.factoryStanding,
     prewarm: prewarmInitialThreadList,
     onConfigPatchWritten: async (patch: DesktopSettingsConfigPatch, previousProviderDefaults?: Record<string, DesktopProviderModelDefaults>) => {
       if (previousProviderDefaults) {

@@ -53,10 +53,9 @@ describe("PwrAgent tool discovery", () => {
     expect(instructions).toContain("local_file for watcher markers");
     expect(instructions).not.toContain("Other waits: create_monitor_delegation");
   });
-  it("leaves the default catalog untouched and keeps only search eager when enabled", () => {
+  it("leaves the input catalog untouched and keeps search eager", () => {
     const before = JSON.stringify(catalog);
-    expect(withPwrAgentToolDiscovery(catalog, false)).toBe(catalog);
-    const discovered = withPwrAgentToolDiscovery(catalog, true);
+    const discovered = withPwrAgentToolDiscovery(catalog);
     const tools = discovered.flatMap((spec) => spec.type === "namespace" ? spec.tools : []);
     expect(tools.filter((tool) => !tool.deferLoading).map((tool) => tool.name)).toEqual(["tool_search"]);
     expect(tools.slice(1)).toEqual(catalog.flatMap((spec) => spec.type === "namespace" ? spec.tools.map((tool) => ({ ...tool, deferLoading: true })) : []));
@@ -73,7 +72,7 @@ describe("PwrAgent tool discovery", () => {
     for (const eager of [VOICE_MANAGER_EAGER_TOOLS, MESSAGING_EAGER_TOOLS]) {
       // A renamed or removed tool would otherwise silently fall back to search.
       expect(names).toEqual(expect.arrayContaining([...eager]));
-      const tools = withPwrAgentToolDiscovery(catalog, true, eager)
+      const tools = withPwrAgentToolDiscovery(catalog, eager)
         .flatMap((spec) => spec.type === "namespace" ? spec.tools : []);
       expect(tools.filter((tool) => !tool.deferLoading).map((tool) => tool.name).sort())
         .toEqual(["tool_search", ...eager].sort());
@@ -140,6 +139,23 @@ describe("PwrAgent tool discovery", () => {
     expect(mixed[0]).toBe("read_thread");
     expect(mixed).toContain("watch_thread_pull_request");
     expect(mixed).toHaveLength(3);
+  });
+
+  it("checks catalog names a bounded number of times for a multi-name search", () => {
+    const names = Array.from({ length: 240 }, (_, index) => `fixture${index}`);
+    const requested = names.slice(0, 16).reverse();
+    let nameReads = 0;
+    const fixture: DynamicToolSpec[] = [{
+      type: "namespace", name: "pwragent", description: "Fixture",
+      tools: names.map((name) => ({
+        type: "function", description: "Fixture", inputSchema: { type: "object" },
+        get name() { nameReads++; return name; },
+      })),
+    }];
+
+    const results = searchPwrAgentTools(fixture, [...requested, requested[0]].join(" "), 1);
+    expect(results.map(({ name }) => name)).toEqual(requested);
+    expect(nameReads).toBeLessThanOrEqual(2 * (names.length + requested.length));
   });
 
   it.each([

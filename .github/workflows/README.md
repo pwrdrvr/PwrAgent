@@ -126,16 +126,21 @@ continuation bytes, and number of model calls. Peak tool definition bytes
 include schema-bearing discovery results. Continuations are model requests after
 tool results and exclude title generation.
 
-The job uploads `model-request-results-attempt-N` for the default case and
-`model-request-mcp-results-attempt-N` for the large catalog and tool-use cases.
+The job uploads `model-request-results-attempt-N` for the default case,
+`model-request-mcp-results-attempt-N` for the large catalog and tool-use cases,
+and `model-request-five-turn-results-attempt-N` for the eight-route table.
 Completed MCP cases and budget violations remain visible when another case
-fails. The trusted publisher on `main` updates one numeric report per PR into
-`main`. Each artifact uses the first parent of the tested merge as its baseline
+fails. The trusted publisher on `main` updates one numeric report per PR,
+including stacked PRs. Runs without a GitHub PR association must identify the
+tested base before the publisher writes a comment. The report uses the first
+parent of the tested merge as its baseline
 when a successful `main` run has that measurement. Otherwise it uses a recent
 successful `main` push. The report identifies missing cases and historical
-measurements. Catalog deltas span Antigravity routes. Scripted tool-use deltas
-require the same route in both runs. Docs-only PRs that skip Lint have no
-measurements.
+measurements. Conversation totals and ceilings include continuations. A
+collapsed section shows bytes and calls from native and PwrAgent title
+generation. Total-byte and call deltas require matching title accounting.
+Catalog deltas span Antigravity routes. Scripted tool-use deltas require the
+same route in both runs. Docs-only PRs that skip Lint have no measurements.
 
 For a local run, set `PWRAGENT_MODEL_BENCH_CODEX` and `PWRAGENT_MODEL_BENCH_AGY`
 to the pinned executables in the OS temp directory. Use the full Codex npm
@@ -144,6 +149,14 @@ Then run `pnpm test apps/desktop/src/main/__tests__/model-request-size.test.ts -
 The benchmark uses the workspace's pinned Claude SDK binary. Set
 `PWRAGENT_MODEL_BENCH_RESULT` or `PWRAGENT_MODEL_BENCH_MCP_RESULT` to output files
 to export the respective numeric results.
+
+To check Codex with a retired `codex_tool_discovery = false` value, run the
+benchmark with `-t 'legacy discovery off'`. The CI Codex pin verifies the frozen
+catalog boundary. Set `PWRAGENT_MODEL_BENCH_REFRESH_CODEX` to a PwrAgent Codex
+build that advertises `dynamicToolsResumeField` to verify replacement on
+resume. Both run native and portable Code Mode. Set
+`PWRAGENT_MODEL_BENCH_CODEX_DISCOVERY_RESULT` to a new local file to export
+the startup and follow-up byte counts as JSON lines.
 
 Set `PWRAGENT_MODEL_BENCH_COMPARISON` to a new local file to also capture a
 fresh turn and follow-up through PwrAgent and a fresh turn directly from each

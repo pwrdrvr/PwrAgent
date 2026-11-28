@@ -61,6 +61,12 @@ function withoutPublication(local: BranchRead): BranchRead {
   };
 }
 
+function supersedesRevision(current: FactoryRevision | null | undefined, observed: FactoryRevision | undefined): boolean {
+  if (current === undefined) return false;
+  if (current === null) return observed !== undefined;
+  return current.headOid !== observed?.headOid || current.baseOid !== observed?.baseOid;
+}
+
 /** Reconcile the displayed page and linked outcome on every new open inventory. */
 function withInventory(previous: BoardRead, inventory: FactoryProjectProjection): BoardRead {
   const details = new Map<number, PrRead>();
@@ -71,7 +77,8 @@ function withInventory(previous: BoardRead, inventory: FactoryProjectProjection)
     if (pr.number === linked?.number) linkedRow = pr;
     const prior = previous.details.get(pr.number);
     const observed = prior?.evidence?.pullRequest;
-    if (prior && observed?.firstParty === pr.firstParty && observed.lifecycle === pr.lifecycle) {
+    if (prior && observed?.firstParty === pr.firstParty && observed.lifecycle === pr.lifecycle
+      && !supersedesRevision(pr.revision, prior.evidence?.revision)) {
       details.set(pr.number, prior);
     }
   }
@@ -79,11 +86,16 @@ function withInventory(previous: BoardRead, inventory: FactoryProjectProjection)
     const retainLink = linkedRow
       ? linkedRow.firstParty && linked.lifecycle === linkedRow.lifecycle
       : inventory.truncated || linked.lifecycle !== "open";
-    if (retainLink) {
+    if (!retainLink) {
+      branch = withoutPublication(branch);
+    } else if (supersedesRevision(linkedRow?.revision, branch.linked?.revision)) {
+      branch = {
+        ...withoutPublication(branch), compared: linkedRow?.revision ?? undefined,
+        branch: { ...branch.branch, publication: linkedRow?.revision ? "revision_changed" : "unobserved" },
+      };
+    } else {
       const prior = previous.details.get(linked.number);
       if (prior) details.set(linked.number, prior);
-    } else {
-      branch = withoutPublication(branch);
     }
   }
   return { ...previous, inventory, branch, details };

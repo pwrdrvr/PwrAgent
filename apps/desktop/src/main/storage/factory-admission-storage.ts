@@ -1,3 +1,4 @@
+import { SqliteFactoryStandingStore } from "@pwragent/sqlite-storage/factory-standing-store";
 import { SqliteFactoryLandingStore } from "@pwragent/sqlite-storage/factory-landing-store";
 import { SqliteFactoryBranchReviewStore } from "@pwragent/sqlite-storage/factory-branch-review-store";
 import { SqliteFactoryAdmissionStore } from "@pwragent/sqlite-storage/factory-admission-store";
@@ -20,3 +21,8 @@ export function createFactoryPublicationStorage(): SqliteFactoryPublicationStore
 export function createFactoryLandingStorage(): SqliteFactoryLandingStore {
   return new SqliteFactoryLandingStore(getAppStateDb());
 }
+
+export function createFactoryStandingStorage(): SqliteFactoryStandingStore {
+  return new SqliteFactoryStandingStore(getAppStateDb());
+}
+export type { FactoryStandingGrant, FactoryStandingJob } from "@pwragent/sqlite-storage/factory-standing-store";

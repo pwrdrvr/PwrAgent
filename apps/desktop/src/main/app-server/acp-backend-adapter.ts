@@ -50,6 +50,7 @@ import {
   isAntigravitySteerableVersion,
   isPwrAgentGrokBuildVersion,
   type AcpAgentCapabilities,
+  usesManagedAcpConnectionGateway,
 } from "../acp/acp-agent-capabilities";
 import {
   AcpAgentClient,
@@ -388,6 +389,7 @@ export type AcpBackendAdapterOptions = {
   acpRolloutStore?: (Pick<AcpRolloutStore, "appendUpdate" | "readReplay" | "readUpdates"> & Partial<Pick<AcpRolloutStore, "deleteSession">>) | null;
   acpSessionStore?: AcpSessionStoreLike | null;
   captureStores: ProtocolCaptureStore[];
+  /** Registry-owned endpoint shared with Codex and Claude. */
   agentToolMcpServer?: AgentToolMcpServerLike;
   readJobMonitorCreationPreference?: (backend: AcpBackendId, sessionId: string) => Promise<boolean>;
   isTaskMonitorThread?: (backend: AcpBackendId, threadId: string) => boolean;
@@ -2574,6 +2576,25 @@ export class AcpBackendAdapter {
     this.findSessionOwner(backend, sessionId)?.client.retireManagedReviewSession?.(sessionId);
   }
 
+  /** Release one session on its current process, without starting a worker. */
+  async closeSettledSession(
+    backend: AcpBackendId,
+    sessionId: string,
+    isSessionBusy: () => boolean,
+    isStillSettled: () => Promise<boolean>,
+  ): Promise<void> {
+    if (this.closed) return;
+    const entry = this.findSessionOwner(backend, sessionId);
+    if (!entry || entry.client.disconnected || entry.disposePromise) return;
+    await entry.client.closeIdleSessions?.({
+      idleMs: 0,
+      sessionId,
+      isStillSettled,
+      isSessionBusy: () => this.closed || Boolean(entry.disposePromise)
+        || this.findSessionOwner(backend, sessionId) !== entry || isSessionBusy(),
+    });
+  }
+
   /**
    * Close sessions idle for `idleMs` on every live ACP process, so each agent
    * stops their MCP servers (`AcpAgentClient.closeIdleSessions`). The next
@@ -3487,7 +3508,6 @@ export class AcpBackendAdapter {
         if (drained.value.error !== undefined) throw drained.value.error;
       }),
       ...quotaProbes,
-      Promise.resolve().then(() => this.agentToolMcpServer?.close()),
     ];
     const cleanup = Promise.allSettled(resources).then((results) => {
       const errors: unknown[] = [];
@@ -3498,8 +3518,7 @@ export class AcpBackendAdapter {
             resource:
               index < acpClients.length
                 ? acpClients[index]?.[0]
-                : index < resources.length - quotaProbes.length - 1 ? "ephemeral"
-                  : index < resources.length - 1 ? "antigravity-quota" : "agent-tool-mcp",
+                : index < resources.length - quotaProbes.length ? "ephemeral" : "antigravity-quota",
             error:
               result.reason instanceof Error
                 ? result.reason.message
@@ -3560,7 +3579,8 @@ export class AcpBackendAdapter {
   }
 
   usesManagedMcpGateway(backend: AppServerBackendKind, sessionId: string): boolean {
-    return backend === "acp:antigravity"
+    return usesManagedAcpConnectionGateway(backend)
+      && isAcpBackendId(backend)
       && isAgentToolAdvertisedLocally("search_mcp_tools")
       && isAgentToolAdvertisedLocally("call_mcp_tool")
       && this.findSessionOwner(backend, sessionId)?.client.usesManagedMcpGateway?.(sessionId) === true;
@@ -4324,7 +4344,7 @@ export class AcpBackendAdapter {
             return { servers: [] };
           }
         }
-        const useManagedGateway = backendId === "acp:antigravity" && this.managedMcpGatewayAvailable
+        const useManagedGateway = usesManagedAcpConnectionGateway(backendId) && this.managedMcpGatewayAvailable
           && isAgentToolAdvertisedLocally("search_mcp_tools") && isAgentToolAdvertisedLocally("call_mcp_tool");
         const taskMonitor = startingTaskMonitor || (sessionId && this.options.isTaskMonitorThread?.(backendId, sessionId));
         if (this.agentToolMcpServer) {
@@ -4373,9 +4393,9 @@ export class AcpBackendAdapter {
             });
           }
         }
-        // A large connection catalog can crowd out even the small PwrAgent
-        // catalog in Antigravity. Its fixed gateway tools read the selected
-        // connections live and retain PwrAgent's per-tool approval policy.
+        // These runtimes can eagerly send large catalogs to the model.
+        // The gateway reads selected connections live and enforces approval
+        // for the specific tool and schema revision.
         if (baseRegistration && useManagedGateway) {
           return { ...baseRegistration, managedConnectionsViaGateway: true };
         }

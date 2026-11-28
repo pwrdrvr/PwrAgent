@@ -444,6 +444,7 @@ export type BackendClient = {
   unsubscribeIdleThreads?(params: {
     idleMs: number;
     isThreadBusy: (threadId: string) => boolean;
+    threadIds?: readonly string[];
   }): Promise<string[] | void>;
   resetAppServerRestarts?(reason: string): void;
   readAppServerProcessSample?(): Promise<CodexAppServerProcessSample | undefined>;
@@ -1369,6 +1370,7 @@ export type BackendRegistryOverlayStoreLike = OverlayStoreLike & Partial<Pick<Ow
     | "readThreadUsageActivities"
     | "readThreadUsageActivityForTurn"
     | "readThreadTurnUsageLines"
+    | "readThreadTurnTimings"
     | "readThreadPricingPage"
     | "readPricingHistoryRevision"
     | "readThreadSpendMicros"

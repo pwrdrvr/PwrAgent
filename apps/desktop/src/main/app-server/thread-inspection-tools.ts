@@ -119,10 +119,7 @@ import {
   truncateThreadInspectionText,
 } from "./thread-inspection-summaries";
 import { buildPendingRequestKey } from "./thread-turn-keys";
-import {
-  toThreadReadEvaluationPricing,
-  toThreadReadEvaluationTokenMiser,
-} from "./thread-usage-math";
+import { toThreadReadEvaluation } from "./thread-usage-math";
 
 // The registry's logger name, so moved log lines read as they did.
 const backendRegistryLog = getMainLogger("pwragent:backend-registry");
@@ -1893,6 +1890,7 @@ export class ThreadInspectionTools {
       DEFAULT_THREAD_INSPECTION_READ_ENTRY_CHARS,
       MAX_THREAD_INSPECTION_READ_ENTRY_CHARS,
     );
+    const includeAccounting = args.includeEvaluation === true;
 
     let response: AppServerReadThreadResponse | undefined;
     let remote: PwrAgentFederatedThreadInspectionResult | undefined;
@@ -1903,6 +1901,7 @@ export class ThreadInspectionTools {
           backend: args.backend,
           threadId,
           includeTurns: true,
+          includeAccounting,
           ...(before ? { before } : {}),
           limit,
         });
@@ -1920,6 +1919,7 @@ export class ThreadInspectionTools {
           ...(before ? { before } : {}),
           limit,
           includeTurns: true,
+          includeAccounting,
         });
         response = remote?.read;
       } catch (error) {
@@ -2035,33 +2035,8 @@ export class ThreadInspectionTools {
               : status
                 ? { status }
                 : {}),
-            ...(args.includeEvaluation
-              ? {
-                  evaluation: {
-                    ...(response.tokenMiserEnabled !== undefined
-                      ? {
-                          tokenMiserEnabled: response.tokenMiserEnabled,
-                        }
-                      : {}),
-                    ...(response.tokenMiserOverride !== undefined
-                      ? { tokenMiserOverride: response.tokenMiserOverride }
-                      : {}),
-                    ...(response.pricing
-                      ? {
-                          pricing: toThreadReadEvaluationPricing(
-                            response.pricing,
-                          ),
-                        }
-                      : {}),
-                    ...(response.toolAccounting?.tokenMiser
-                      ? {
-                          tokenMiser: toThreadReadEvaluationTokenMiser(
-                            response.toolAccounting.tokenMiser,
-                          ),
-                        }
-                      : {}),
-                  },
-                }
+            ...(includeAccounting
+              ? { evaluation: remote?.evaluation ?? toThreadReadEvaluation(response) }
               : {}),
           },
         },

@@ -46,6 +46,7 @@ import type {
 import { buildProviderPickerEntries } from "@pwragent/shared/provider-picker";
 import { GIT_LFS_UNAVAILABLE_REASON } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
+import type { ManagedRuntimeProgress } from "../../../../../shared/managed-runtime-progress";
 import { ProviderSetupStep } from "../guided-setup/MessagingSetupSteps";
 import { chooseSelectOption, selectOptionLabels } from "../../../test/select";
 import {
@@ -3478,20 +3479,16 @@ describe("SettingsScreen", () => {
     await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ experimental: { resourceCheckoutsEnabled: true } }));
   });
 
-  it("lets research be turned on without Codex Tool Discovery, which only Codex threads need", async () => {
-    for (const discovery of [true, false]) {
-      const snapshot = createSnapshot();
-      const settings = createSettingsState({ ...snapshot, experimental: { ...snapshot.experimental, codexToolDiscovery: { value: discovery, source: "config" } } });
-      const { unmount } = render(<SettingsScreen initialSection="experimental" settings={settings} />);
-      const toggle = screen.getByRole("switch", { name: "Enable research runs" });
-      expect(toggle).toBeEnabled();
-      expect(screen.getByText(discovery ? "Works in Codex, Claude and ACP threads." : "Works in Claude and ACP threads. Codex threads also need Codex Tool Discovery.")).toBeInTheDocument();
-      fireEvent.click(toggle);
-      await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ experimental: { researchEnabled: true } }));
-      unmount();
-    }
+  it("offers Research for all local backends without a discovery toggle", async () => {
+    const settings = createSettingsState();
+    render(<SettingsScreen initialSection="experimental" settings={settings} />);
+    expect(screen.queryByRole("switch", { name: "Load PwrAgent tools on demand" })).not.toBeInTheDocument();
+    expect(screen.getByText("Works in Codex, Claude and ACP threads.")).toBeInTheDocument();
+    const toggle = screen.getByRole("switch", { name: "Enable research runs" });
+    expect(toggle).toBeEnabled();
+    fireEvent.click(toggle);
+    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ experimental: { researchEnabled: true } }));
   });
-
 
   it("refreshes Archived Threads after leaving and reopening the tab", async () => {
     const listThreads = vi.fn(async () => ({ backend: "all" as const, fetchedAt: Date.now(), threads: [] as AppServerThreadSummary[] }));
@@ -5017,23 +5014,6 @@ describe("SettingsScreen", () => {
     expect(readTokenMiserUsage).toHaveBeenCalledTimes(1);
   });
 
-  it("offers tool discovery as an on-by-default experimental toggle with an opt-out", async () => {
-    const snapshot = createSnapshot();
-    const settings = createSettingsState(snapshot);
-    render(
-      <SettingsScreen
-        desktopApi={{} as unknown as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
-        initialSection="experimental"
-        settings={settings}
-        onClose={() => undefined}
-      />,
-    );
-    const toggle = screen.getByRole("switch", { name: "Load PwrAgent tools on demand" });
-    expect(toggle).toHaveAttribute("aria-checked", "true");
-    fireEvent.click(toggle);
-    await waitFor(() => expect(settings.writeConfig).toHaveBeenCalledWith({ experimental: { codexToolDiscovery: false } }));
-  });
-
   it("offers the default-off Codex MCP tool transport and writes its own setting", async () => {
     const settings = createSettingsState(createSnapshot());
     render(<SettingsScreen
@@ -5838,6 +5818,119 @@ describe("SettingsScreen", () => {
     expect(screen.queryByRole("radiogroup", { name: "Build track" }))
       .not.toBeInTheDocument();
     expect(readManagedCodexTrackTags).not.toHaveBeenCalled();
+  });
+
+  it("shows a failed OpenAI Codex update and retries it as an install", async () => {
+    // The daily check reports on `openai-codex`; Settings followed only
+    // `codex`, so a checksum failure or an offline backoff never showed.
+    const snapshot = createSnapshot();
+    const settings = createSettingsState(snapshot);
+    const handlers = new Set<(event: ManagedRuntimeProgress) => void>();
+    const refreshCodexDiscovery = vi.fn(async () => ({ snapshot }));
+    const listBackends = vi.fn(async () => ({ fetchedAt: Date.now(), backends: [] }));
+    render(
+      <SettingsScreen
+        desktopApi={{
+          listBackends,
+          refreshCodexDiscovery,
+          readManagedRuntimeProgress: async () => [{
+            runtime: "openai-codex",
+            phase: "failed",
+            failedPhase: "verifying",
+            error: "SHA-256 mismatch for codex-package-aarch64-apple-darwin",
+            fallbackTag: "0.159.0",
+            updatedAt: Date.now(),
+          }],
+          onManagedRuntimeProgress: (handler: (event: ManagedRuntimeProgress) => void) => {
+            handlers.add(handler);
+            return () => { handlers.delete(handler); };
+          },
+        } as unknown as DesktopApi}
+        initialSection="models"
+        initialSubsection="codex"
+        settings={settings}
+        onClose={() => undefined}
+      />,
+    );
+
+    const strip = await screen.findByTestId("managed-progress-openai-codex");
+    expect(strip).toHaveTextContent("Could not check for updates");
+    expect(strip).toHaveTextContent("SHA-256 mismatch");
+    expect(screen.getByText("OpenAI Codex")).toBeInTheDocument();
+    expect(refreshCodexDiscovery).not.toHaveBeenCalled();
+
+    fireEvent.click(within(strip).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(refreshCodexDiscovery).toHaveBeenCalledExactlyOnceWith({
+      discoveryIntent: "settings-user-action",
+      installOpenAiCodex: true,
+    }));
+    await waitFor(() => expect(settings.refresh).toHaveBeenCalled());
+
+    // The retry's own progress replaces the failure, and PwrAgent's build
+    // reports elsewhere.
+    act(() => {
+      for (const handler of handlers) {
+        handler({ runtime: "codex", phase: "failed", error: "pwrdrvr/codex failed", updatedAt: Date.now() });
+        handler({
+          runtime: "openai-codex", phase: "downloading", tag: "0.160.0",
+          receivedBytes: 40, totalBytes: 100, updatedAt: Date.now(),
+        });
+      }
+    });
+    const live = screen.getByTestId("managed-progress-openai-codex");
+    expect(within(live).getByRole("progressbar")).toHaveAttribute("aria-valuenow", "40");
+    expect(live).not.toHaveTextContent("pwrdrvr/codex failed");
+  });
+
+  it("names an OpenAI Codex failure once when its retry fails again", async () => {
+    const snapshot = createSnapshot();
+    const refreshCodexDiscovery = vi.fn(async () => {
+      throw new Error("Error invoking remote method 'settings:refreshCodexDiscovery': Error: PwrAgent couldn't install Codex.");
+    });
+    render(
+      <SettingsScreen
+        desktopApi={{
+          listBackends: vi.fn(async () => ({ fetchedAt: Date.now(), backends: [] })),
+          refreshCodexDiscovery,
+          readManagedRuntimeProgress: async () => [{
+            runtime: "openai-codex", phase: "failed", failedPhase: "checking",
+            error: "registry.npmjs.org is unreachable", updatedAt: Date.now(),
+          }],
+          onManagedRuntimeProgress: () => () => undefined,
+        } as unknown as DesktopApi}
+        initialSection="models"
+        initialSubsection="codex"
+        settings={createSettingsState(snapshot)}
+        onClose={() => undefined}
+      />,
+    );
+    const strip = await screen.findByTestId("managed-progress-openai-codex");
+    fireEvent.click(within(strip).getByRole("button", { name: "Try again" }));
+    // The retained strip still names the last failure; the request's own
+    // reason is not shown twice.
+    await waitFor(() => expect(refreshCodexDiscovery).toHaveBeenCalledOnce());
+    expect(screen.queryByText("PwrAgent couldn't install Codex.")).not.toBeInTheDocument();
+    expect(screen.getByTestId("managed-progress-openai-codex")).toHaveTextContent("registry.npmjs.org is unreachable");
+  });
+
+  it("shows no OpenAI Codex row while nothing is installing", async () => {
+    const readManagedRuntimeProgress = vi.fn(async () => []);
+    render(
+      <SettingsScreen
+        desktopApi={{
+          readManagedRuntimeProgress,
+          onManagedRuntimeProgress: () => () => undefined,
+        } as unknown as DesktopApi}
+        initialSection="models"
+        initialSubsection="codex"
+        settings={createSettingsState()}
+        onClose={() => undefined}
+      />,
+    );
+    await waitFor(() => expect(readManagedRuntimeProgress).toHaveBeenCalled());
+    await act(async () => {});
+    expect(screen.queryByText("OpenAI Codex")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("managed-progress-openai-codex")).not.toBeInTheDocument();
   });
 
   it("rediscovers Codex models after installing a newer managed build", async () => {

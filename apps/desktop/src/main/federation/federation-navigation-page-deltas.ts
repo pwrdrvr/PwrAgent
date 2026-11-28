@@ -106,7 +106,7 @@ export function expandOwnerPage(
 ): NavigationQueryPage | undefined {
   if (!wire || !hasNavigationPageRows(wire)) return undefined;
   const { ownerPagePatch: patch, ...page } = wire;
-  if (page.protocol !== 2 || page.windowPagePatch || page.remoteOwner || page.unchanged || page.rangeUnchanged) return undefined;
+  if (page.protocol !== 2 || page.windowPagePatch || page.windowProjectProof || page.remoteOwner || page.unchanged || page.rangeUnchanged) return undefined;
   if (!patch) return page;
   if (typeof patch.token !== "string" || !patch.token.length || patch.token.length > 128) return undefined;
   if (patch.base === undefined) return patch.slots || patch.orderKeys || patch.length !== undefined ? undefined : page;

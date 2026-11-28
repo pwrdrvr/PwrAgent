@@ -1,5 +1,8 @@
 import { OPEN_REPLAY_GATE } from "./token-miser-storage-sqlite";
 import {
+  NOTICE_SCHEDULED,
+  PROTECT_ACTIVE_NOTICES_SCHEMA,
+  hasActiveNoticeProtection,
   hasScheduledActionProjectionSchema,
   SCHEDULED_ACTION_PROJECTION_SCHEMA,
 } from "./scheduled-thread-action-projection-schema";
@@ -49,7 +52,7 @@ import {
 import { DIRECT_REPLACEMENT, DIRECT_SPEND_HISTORY, GAP_CEILING, ROLLED_UP_REPLACEMENT, ROLLED_UP_SPEND_HISTORY, ensureThreadPricingSummaryDeltas } from "./thread-pricing-summary-schema";
 import { ensureThreadManagedMembershipSchema, reclaimEmptyLegacyMembershipIndex } from "./thread-managed-membership";
 
-export const CURRENT_STATE_DB_USER_VERSION = 88;
+export const CURRENT_STATE_DB_USER_VERSION = 89;
 export const STATE_DB_WAL_AUTOCHECKPOINT_PAGES = 1000;
 export const STATE_DB_JOURNAL_SIZE_LIMIT_BYTES = 16 * 1024 * 1024;
 
@@ -2369,6 +2372,19 @@ export class StateDb {
         }).immediate();
       }
       ensureAutomationCostAccounting(db);
+      if ((db.pragma("user_version", { simple: true }) as number) < 89 || !hasActiveNoticeProtection(db)) {
+        db.transaction(() => {
+          const version = db.pragma("user_version", { simple: true }) as number;
+          if (version >= 89 && hasActiveNoticeProtection(db)) return;
+          db.exec(PROTECT_ACTIVE_NOTICES_SCHEMA);
+          // Move waiting notices from the original notice build before the
+          // scheduler starts. Claims already taken settle under their leases.
+          db.prepare(
+            "UPDATE scheduled_thread_actions SET status = ? WHERE kind = 'notification' AND status = 'scheduled'",
+          ).run(NOTICE_SCHEDULED);
+          if (version < 89) db.pragma("user_version = 89");
+        }).immediate();
+      }
       db.exec(OWNER_JOB_SCHEMA);
       // Converge a profile whose v79 or v80 came from another branch. On a
       // current profile every statement is IF NOT EXISTS and writes nothing.
@@ -3196,6 +3212,28 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
         pr_id TEXT UNIQUE,
         CHECK ((pr_number IS NULL) = (pr_id IS NULL))
       );
+      CREATE TABLE IF NOT EXISTS factory_standing_grants (
+        id TEXT PRIMARY KEY,
+        project_key TEXT NOT NULL UNIQUE,
+        scope_json TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        job_cap INTEGER NOT NULL CHECK (job_cap BETWEEN 1 AND 3),
+        state TEXT NOT NULL CHECK (state IN ('active', 'paused', 'revoked'))
+      );
+      CREATE TABLE IF NOT EXISTS factory_standing_jobs (
+        approval_id TEXT PRIMARY KEY,
+        grant_id TEXT NOT NULL REFERENCES factory_standing_grants(id),
+        plan_id TEXT NOT NULL,
+        evidence_id TEXT NOT NULL,
+        input_digest TEXT NOT NULL,
+        head_oid TEXT NOT NULL,
+        assessment_json TEXT,
+        pr_key TEXT UNIQUE,
+        attachment_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (attachment_confirmed IN (0, 1)),
+        wake_used INTEGER NOT NULL DEFAULT 0,
+        wake_result TEXT
+      );
+      CREATE INDEX IF NOT EXISTS factory_standing_jobs_grant ON factory_standing_jobs(grant_id);
       CREATE TABLE IF NOT EXISTS factory_landings (
         approval_id TEXT PRIMARY KEY NOT NULL,
         revision INTEGER NOT NULL,
@@ -3205,6 +3243,10 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     if (!tableColumnExists(db, "factory_publications", "creation_state")) {
       db.exec(`ALTER TABLE factory_publications ADD COLUMN creation_state TEXT NOT NULL DEFAULT 'none'
         CHECK (creation_state IN ('none', 'pending', 'returned', 'fenced', 'refused'))`);
+    }
+    if (!tableColumnExists(db, "factory_standing_jobs", "attachment_confirmed")) {
+      db.exec(`ALTER TABLE factory_standing_jobs ADD COLUMN attachment_confirmed INTEGER NOT NULL DEFAULT 0
+        CHECK (attachment_confirmed IN (0, 1))`);
     }
     db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS factory_publication_creation_branch ON factory_publications (
         json_extract(plan_json, '$.repositoryId'), json_extract(plan_json, '$.selection.branch')
@@ -4783,6 +4825,7 @@ function tableColumnExists(
     | "automation_runs"
     | "automations"
     | "factory_publications"
+    | "factory_standing_jobs"
     | "openai_decision_versions"
     | "pr_lookup_cache"
     | "pr_status_cache"
@@ -4896,6 +4939,7 @@ function readTableInfo(
     | "automation_runs"
     | "automations"
     | "factory_publications"
+    | "factory_standing_jobs"
     | "openai_decision_versions"
     | "pr_lookup_cache"
     | "pr_status_cache"
@@ -4931,6 +4975,8 @@ function readTableInfo(
       return db.prepare("PRAGMA table_info(automations)").all() as Array<{ name: string }>;
     case "factory_publications":
       return db.prepare("PRAGMA table_info(factory_publications)").all() as Array<{ name: string }>;
+    case "factory_standing_jobs":
+      return db.prepare("PRAGMA table_info(factory_standing_jobs)").all() as Array<{ name: string }>;
     case "pr_lookup_cache":
       return db.prepare("PRAGMA table_info(pr_lookup_cache)").all() as Array<{
         name: string;

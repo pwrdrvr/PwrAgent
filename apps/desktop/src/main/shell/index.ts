@@ -34,7 +34,7 @@ import {
   registerScheduledActionIpcHandlers,
 } from "./ipc/scheduled-actions-ipc";
 import { registerAgentNotificationIpcHandlers } from "./ipc/agent-notifications-ipc";
-import { registerThreadTodoIpcHandlers } from "./ipc/thread-todos-ipc";
+import { disposeThreadTodoIpcHandlers, registerThreadTodoIpcHandlers } from "./ipc/thread-todos-ipc";
 import { registerThreadPullRequestMergeIpcHandlers } from "./ipc/thread-pull-request-merge-ipc";
 import { registerCodexEnvironmentEditorIpcHandlers } from "./ipc/codex-environment-editor-ipc";
 import { registerResourceCheckoutIpcHandlers } from "./ipc/resource-checkout-ipc";
@@ -500,6 +500,7 @@ function disposeMainProcessResourcesSync(options?: {
   disposeComposerDraftIpcHandlers();
   disposeDiagnosticsIpcHandlers();
   disposeRendererErrorIpcHandlers();
+  disposeThreadTodoIpcHandlers();
   disposeFederationIpcHandlers();
   disposeStarMapIpcHandlers();
   disposeImageNormalizationIpcHandlers();
@@ -1484,14 +1485,11 @@ export function bootstrapApp(): void {
     registerRestartGateIpcHandlers();
     registerAppIconDragIpcHandlers();
     registerCodexUserUpdateIpc({
-      // Called only after the operator presses Update and the installer
-      // succeeds: the same consent as Settings' own rediscovery, and the only
-      // way to learn the new version.
-      rediscoverCodex: async () => {
-        await getDesktopSettingsService().refreshCodexDiscovery(
+      refreshTargetVersion: async (command) =>
+        await getDesktopSettingsService().refreshCodexUpdateVersion(
+          command,
           issueProviderDiscoveryPermit("settings-user-action"),
-        );
-      },
+        ),
     });
     registerSettingsIpcHandlers(undefined, {
       onConfigPatchWritten: async (patch, previousProviderDefaults) => {

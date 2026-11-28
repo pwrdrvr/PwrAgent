@@ -1,7 +1,7 @@
 import fc from "fast-check";
 import { expect, it } from "vitest";
 import report from "./model-request-report.cjs";
-import { legacyMcpResult, mainSha, mcpResult, result, runUrl, source } from "./fixtures/model-request-report.fixture.mjs";
+import { legacyMcpResult, mainSha, mcpResult, result, runUrl, source, splitMcpResult, splitResult } from "./fixtures/model-request-report.fixture.mjs";
 
 it("accepts only bounded numeric measurements and keeps untrusted text out of the report", () => {
   fc.assert(fc.property(
@@ -52,6 +52,45 @@ it("compares each provider with its own baseline regardless of artifact order", 
       expect(comment).toContain(codex > 300 || claude > 340 || antigravity > 380 ? "exceeded one or more ceilings" : "stayed within their ceilings");
     },
   ), { examples: [[[300, 340, 380, 299, 341, 378], false, true], [[300, 340, 381, 299, 341, 380], true, false]] });
+});
+
+it("changes the conversation status only when the conversation exceeds its ceiling", () => {
+  fc.assert(fc.property(
+    fc.integer({ min: 300, max: 500 }), fc.integer({ min: 1, max: 500 }), fc.constantFrom("none", "bytes", "calls"),
+    (titleBytes, titleCalls, regression) => {
+      const baseline = splitResult(300, 200);
+      const current = splitResult(regression === "bytes" ? 301 : 300, 200);
+      if (regression === "calls") current.results[0].observed.firstCalls = 2;
+      current.results[0].title.first = { bytes: titleBytes + titleCalls, calls: titleCalls };
+      expect(report.validateResult(current)).toBe(current);
+      const comment = report.renderComment({ current, baseline, source, runUrl, exactBase: true });
+      expect(comment).toContain(regression === "bytes"
+        ? "| Codex | First turn conversation bytes | 300 B | 301 B | +1 B (+0.3%) | 300 B | ❌ |"
+        : "| Codex | First turn conversation bytes | 300 B | 300 B | 0 | 300 B | ✅ |");
+      expect(comment).toContain(regression === "calls"
+        ? "| Codex | First turn conversation calls | 1 | 2 | +1 (+100.0%) | 1 | ❌ |"
+        : "| Codex | First turn conversation calls | 1 | 1 | 0 | 1 | ✅ |");
+      expect(comment).toContain(regression === "none" ? "stayed within their ceilings" : "exceeded one or more ceilings");
+      expect(comment).toContain("<summary>Thread title requests</summary>");
+      expect(comment).toContain(`| Default first turn | Codex | 0 B | ${titleBytes + titleCalls} B | 0 | ${titleCalls} |`);
+    },
+  ), { numRuns: 5, examples: [[300, 1, "none"], [300, 1, "bytes"], [300, 1, "calls"]] });
+});
+
+it("requires coherent numeric title traffic in split artifacts", () => {
+  for (const traffic of [{ bytes: 1, calls: 0 }, { bytes: 0, calls: 1 }, { bytes: 0, calls: -1 }, { bytes: 100, calls: "1" }]) {
+    const current = splitResult(100, 200);
+    const mcp = splitMcpResult(100, 200);
+    expect(report.validateResult(current)).toBe(current);
+    expect(report.validateMcpResult(mcp)).toBe(mcp);
+    current.results[0].title.first = traffic;
+    mcp.thirdParty.first.title = traffic;
+    expect(report.validateResult(current)).toBeUndefined();
+    expect(report.validateMcpResult(mcp)).toBeUndefined();
+    mcp.thirdParty.first.title = { bytes: 0, calls: 0 };
+    mcp.toolUse[0].title = traffic;
+    expect(report.validateMcpResult(mcp)).toBeUndefined();
+  }
 });
 
 it("shows missing baselines, fallback baselines and changes to the ceilings", () => {

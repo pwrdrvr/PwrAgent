@@ -12,6 +12,7 @@ import type {
   PwrAgentThreadInspectionOperationName,
   PwrAgentThreadInspectionRequest,
   PwrAgentThreadInspectionResponse,
+  ThreadReadResult,
 } from "@pwragent/shared/contracts/thread-tools";
 import { AGENT_MEMORY_NOTE_ID_PATTERN } from "@pwragent/shared/contracts/agent-memory";
 import {
@@ -43,6 +44,7 @@ export type PwrAgentFederatedThreadInspectionRequest = {
   before?: string;
   limit: number;
   includeTurns: boolean;
+  includeAccounting?: boolean;
 };
 
 export type PwrAgentFederatedThreadInspectionResult = {
@@ -54,6 +56,7 @@ export type PwrAgentFederatedThreadInspectionResult = {
   /** Enriched owner navigation row when the thread is active and available. */
   summary?: NavigationThreadSummary;
   read: AppServerReadThreadResponse;
+  evaluation?: ThreadReadResult["evaluation"];
 };
 
 export type PwrAgentFederatedThreadInspectionHandler = (

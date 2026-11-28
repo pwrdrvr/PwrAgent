@@ -257,7 +257,7 @@ it("shares the physical owner scan with viewers while retaining separate invento
 
 it.each([8, 16])("budgets projection work and real SQLite commits for %i expanded collections", async (n) => {
   const create = projection.createNavigationQuerySnapshot;
-  const work = { index: 0, children: 0 };
+  const work = { index: 0, children: 0, "tray-index": 0, "tray-candidates": 0 };
   const prepared = vi.spyOn(projection, "createNavigationQuerySnapshot").mockImplementation((index, _onWork, owner, previous) =>
     create(index, (stage, rows) => { work[stage] += rows; }, owner, previous));
   const f = await fixture(n);
@@ -268,16 +268,18 @@ it.each([8, 16])("budgets projection work and real SQLite commits for %i expande
     // N roots, N children, N viewer mounts. The owner and viewer share one
     // physical scan, but intentionally prepare distinct 2N and 3N inventories.
     expect(prepared).toHaveBeenCalledTimes(2);
-    expect(work).toEqual({ index: 5 * n, children: 8 * n });
+    expect(work).toEqual({ index: 5 * n, children: 8 * n, "tray-index": 3 * n, "tray-candidates": n });
     expect(f.read).toHaveBeenCalledTimes(1 + 2 * n);
     expect(f.provider).toHaveBeenCalledTimes(1);
     expect(f.materialize).toHaveBeenCalledTimes(1);
     expect(writes.commits).toBe(0);
     f.reset();
-    prepared.mockClear(); work.index = 0; work.children = 0;
+    prepared.mockClear();
+    Object.assign(work, { index: 0, children: 0, "tray-index": 0, "tray-candidates": 0 });
     await f.queries.refresh(); await until(f.idle);
     expect(prepared).not.toHaveBeenCalled();
     expect(work.index).toBe(0);
+    expect(work["tray-index"]).toBe(0);
     // Cursor-bearing collections can reuse their admitted projection.
     expect(work.children).toBeLessThanOrEqual(3 * n);
     expect(f.read).toHaveBeenCalledTimes(1 + 2 * n);

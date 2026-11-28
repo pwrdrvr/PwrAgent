@@ -113,6 +113,7 @@ import type {
   AppServerThreadActivityEntry,
   AppServerThreadMessageOrigin,
   AppServerThreadSummary,
+  AppServerThreadTurnMetadata,
   LinkedDirectorySummary,
   ThreadExecutionMode,
   ThreadGitWorkingState,
@@ -1451,6 +1452,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             'lastSeenUpdatedAt', json_extract(payload, '$.lastSeenUpdatedAt'),
             'extraLinkedDirectories', json_extract(payload, '$.extraLinkedDirectories'),
             'pinnedRank', json_extract(payload, '$.pinnedRank'),
+            'settledAt', json_extract(payload, '$.settledAt'),
             'parentThreadId', json_extract(payload, '$.parentThreadId'),
             'parentThreadBackend', json_extract(payload, '$.parentThreadBackend'),
             'parentThreadInstanceId', json_extract(payload, '$.parentThreadInstanceId'),
@@ -3887,7 +3889,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           const prices = page.prices;
           try {
             page.accounting.project(history, tokenMiserGateTotals, {
-              gate: (id) => prices.gate(id) ?? overlay?.liveGate?.(id), parent: prices.parent, focusedCost: prices.focusedCost,
+              gate: (id) => prices.gate(id) ?? overlay?.liveGate?.(id), parent: prices.parent, auxiliaryHelperCost: prices.auxiliaryHelperCost,
               invocations: () => (prepareSqliteRead(db, `SELECT * FROM thread_tool_invocations WHERE backend = ? AND thread_id = ?
                 ORDER BY observed_at DESC, invocation_id DESC LIMIT 200`).all(backend, threadId) as ThreadToolInvocationRow[]).map(threadToolInvocationFromRow),
             }, params.deferGates);
@@ -4025,6 +4027,29 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       return read();
     }
     return lines;
+  }
+
+  /** Transcript anchors need only the parent turns' persisted timestamps. */
+  async readThreadTurnTimings(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    turnIds: readonly string[];
+  }): Promise<AppServerThreadTurnMetadata[]> {
+    if (!params.turnIds.length) return [];
+    const rows = prepareSqliteRead(this.stateDb.raw,
+      `SELECT line.turn_id AS id, turn.started_at AS startedAt, turn.completed_at AS completedAt
+        FROM thread_usage_lines AS line INDEXED BY idx_thread_usage_lines_turn
+        JOIN thread_usage_turns AS turn ON turn.usage_turn_id = line.usage_turn_id
+        WHERE line.backend = @backend AND line.thread_id = @threadId
+          AND line.scope = 'turn' AND line.status != 'superseded'
+          AND line.turn_id IN (SELECT value FROM json_each(@turnIds))
+          AND turn.backend = line.backend AND turn.thread_id = line.thread_id
+        ORDER BY line.created_at DESC, line.usage_line_id DESC`,
+    ).all({ ...params, turnIds: JSON.stringify(params.turnIds) }) as Array<{
+      id: string; startedAt: number | null; completedAt: number | null;
+    }>;
+    return rows.map(({ id, startedAt, completedAt }) =>
+      ({ id, startedAt: startedAt ?? undefined, completedAt: completedAt ?? undefined }));
   }
 
   private materializeThreadPricing(params: ThreadPricingReadParams): ThreadPricingLedgerRead {
@@ -5668,6 +5693,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       archiveTombstonedAt: params.archivedAt,
       archiveRestoredAt: params.restoredAt ?? current.archiveRestoredAt,
       archiveRetentionStartedAt: params.restoredAt === undefined ? current.archiveRetentionStartedAt : undefined,
+      // Archive clears Settle, and a restored thread comes back active.
+      settledAt: params.archivedAt !== undefined || params.restoredAt !== undefined ? undefined : current.settledAt,
     };
     this.putThread(threadKey, nextState);
     return nextState;
@@ -5734,10 +5761,55 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       const nextState: ThreadOverlayState = {
         ...current,
         pinnedRank: pinnedRank || undefined,
+        // A pin and Settle never hold together: pinning un-settles.
+        settledAt: pinnedRank ? undefined : current.settledAt,
       };
       this.putThread(threadKey, nextState);
       return nextState;
     }).immediate();
+  }
+
+  /**
+   * Settle or unsettle threads in one commit. Settle clears the pin and
+   * marks the thread read: its watermark only moves forward, as bulk Mark
+   * Read's does. Rows already in the asked state are left untouched, so a
+   * repeat writes nothing. Returns the threads whose state changed, with
+   * whether a pin was cleared.
+   */
+  setThreadsSettled(params: {
+    threads: readonly { backend: ThreadOverlayState["backend"]; threadId: string; seenUpdatedAt?: number }[];
+    settled: boolean;
+    at: number;
+  }): Array<{ backend: ThreadOverlayState["backend"]; threadId: string; settledAt?: number; unpinned: boolean }> {
+    const changed = params.threads.filter((thread) => {
+      const current = this.getThread(buildThreadIdentityKey(thread.backend, thread.threadId));
+      return params.settled ? current?.settledAt === undefined : current?.settledAt !== undefined;
+    });
+    if (!changed.length) return [];
+    return this.stateDb.raw.transaction(() => changed.flatMap((thread) => {
+      const threadKey = buildThreadIdentityKey(thread.backend, thread.threadId);
+      const current = this.getThread(threadKey) ?? {
+        backend: thread.backend,
+        threadId: thread.threadId,
+        executionMode: "default" as const,
+        extraLinkedDirectories: [],
+      };
+      if (params.settled ? current.settledAt !== undefined : current.settledAt === undefined) return [];
+      if (!params.settled) {
+        this.putThread(threadKey, { ...current, settledAt: undefined });
+        return [{ backend: thread.backend, threadId: thread.threadId, unpinned: false }];
+      }
+      const lastSeenUpdatedAt = thread.seenUpdatedAt === undefined ? current.lastSeenUpdatedAt
+        : Math.max(thread.seenUpdatedAt, current.lastSeenUpdatedAt ?? 0);
+      this.putThread(threadKey, {
+        ...current,
+        settledAt: params.at,
+        pinnedRank: undefined,
+        lastSeenAt: params.at,
+        lastSeenUpdatedAt,
+      });
+      return [{ backend: thread.backend, threadId: thread.threadId, settledAt: params.at, unpinned: Boolean(current.pinnedRank) }];
+    })).immediate();
   }
 
   async addRemoteThreadPin(params: {
@@ -7131,11 +7203,15 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   async setDirectoryThreadsCollapsed(params: {
     directoryKey: string;
     collapsed: boolean;
+    /** Absent folds Unpinned, as it always has. */
+    section?: "settled";
   }): Promise<DirectoryOverlayState> {
     const nextState: DirectoryOverlayState = {
       ...this.getDirectoryOverlay(params.directoryKey),
       directoryKey: params.directoryKey,
-      directoryThreadsCollapsed: params.collapsed,
+      ...(params.section === "settled"
+        ? { settledCollapsed: params.collapsed }
+        : { directoryThreadsCollapsed: params.collapsed }),
     };
     this.putDirectoryOverlay(params.directoryKey, nextState);
     return nextState;
@@ -7180,11 +7256,14 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     instanceId: string;
     directoryKey: string;
     collapsed: boolean;
+    section?: "settled";
   }): Promise<DirectoryOverlayState> {
     const nextState: RemoteDirectoryOverlayPayload = {
       ...this.readRemoteDirectoryOverlay(params.instanceId, params.directoryKey),
       directoryKey: params.directoryKey,
-      directoryThreadsCollapsed: params.collapsed,
+      ...(params.section === "settled"
+        ? { settledCollapsed: params.collapsed }
+        : { directoryThreadsCollapsed: params.collapsed }),
     };
     this.writeRemoteDirectoryOverlay(params.instanceId, nextState);
     return nextState;
@@ -12800,7 +12879,7 @@ const OWNER_OVERLAY_FIELDS = [
   ["executionModeUpdatedAt", "executionModeUpdatedAt"], ["reasoningEffortsByModel", "reasoningEffortsByModel"],
   ["modelMigrationRevision", "modelMigrationRevision"], ["modelSettingsManuallyUpdatedAt", "modelSettingsManuallyUpdatedAt"],
   ["createdAt", "createdAt"], ["updatedAt", "updatedAt"], ["cwd", "cwd"],
-  ["pinnedRank", "pinnedRank"], ["seenAt", "lastSeenAt"], ["seenUpdatedAt", "lastSeenUpdatedAt"],
+  ["pinnedRank", "pinnedRank"], ["settledAt", "settledAt"], ["seenAt", "lastSeenAt"], ["seenUpdatedAt", "lastSeenUpdatedAt"],
   ["archivedAt", "archiveTombstonedAt"], ["restoredAt", "archiveRestoredAt"],
   ["archiveRetentionStartedAt", "archiveRetentionStartedAt"],
   ["subthreadOrder", "subthreadOrder"], ["subthreadsCollapsed", "subthreadsCollapsed"],
@@ -14063,6 +14142,7 @@ export type OverlayStoreLike = Pick<
   | "setThreadArchiveTombstone"
   | "setThreadScheduledStart"
   | "setThreadPin"
+  | "setThreadsSettled"
   | "setThreadParent"
   | "setThreadAgent"
   | "setQueuedThreadAgentChange"

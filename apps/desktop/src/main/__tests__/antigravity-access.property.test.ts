@@ -16,6 +16,7 @@ import {
   createOverlayStoreMock,
   MockBackendClient,
   nonRepositoryCwd,
+  waitForCondition,
 } from "./helpers/backend-registry-fixture";
 import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 import {
@@ -357,10 +358,15 @@ async function exercise(
           }
           case "finish-with-blocked-close": {
             closeBlocked = true;
+            const attempts = closeAttempts;
             const previous = active!;
             active = undefined;
             previous.reply();
             await previous.done;
+            // Terminal delivery runs independently of the mode flush. Wait
+            // for the rejected close and the flush to restore the queue.
+            await waitForCondition(() => closeAttempts > attempts
+              && registry.getQueuedExecutionModeForThread({ backend, threadId: sessionId }) !== undefined);
             model.active = false;
             break;
           }

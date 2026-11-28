@@ -50,9 +50,9 @@ describe("thread pins", () => {
     });
   });
 
-  it("sorts pinned threads by rank with updated/id tie breakers", () => {
+  it("sorts equal-ranked pins by stable identity as their activity changes", () => {
     const sorted = [
-      { id: "b", pinnedRank: "2048", updatedAt: 3 },
+      { id: "b", pinnedRank: "2048", updatedAt: 7 },
       { id: "c", pinnedRank: "1024", updatedAt: 1 },
       { id: "a", pinnedRank: "2048", updatedAt: 5 },
     ].sort(comparePinnedThreads);

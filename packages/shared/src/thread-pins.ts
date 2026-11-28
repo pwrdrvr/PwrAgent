@@ -1,3 +1,5 @@
+import type { NavigationThreadSummary } from "./contracts/navigation";
+
 export const PIN_RANK_STEP = 1024;
 
 /**
@@ -14,10 +16,9 @@ export const PIN_RANK_STEP = 1024;
 export const KEEP_AT_TOP_RANK_BOUNDARY = -(2 ** 39);
 const KEEP_AT_TOP_RANK_BASE = -(2 ** 40);
 
-type PinSortableThread = {
+type PinSortableThread = Partial<Pick<NavigationThreadSummary, "source" | "federation">> & {
   id: string;
   pinnedRank?: string;
-  updatedAt?: number;
 };
 
 type CreationSortableThread = {
@@ -37,10 +38,15 @@ export function comparePinnedThreads<T extends PinSortableThread>(
   const rankComparison = comparePinRanks(left.pinnedRank, right.pinnedRank);
   if (rankComparison !== 0) return rankComparison;
 
-  const updatedComparison = (right.updatedAt ?? 0) - (left.updatedAt ?? 0);
-  if (updatedComparison !== 0) return updatedComparison;
-
-  return left.id.localeCompare(right.id);
+  // A tie can survive a migration or a mount from another owner. Activity
+  // must never reorder pins; use the stable thread identity to break the tie.
+  const leftTarget = left.federation?.ref.target;
+  const rightTarget = right.federation?.ref.target;
+  return left.id.localeCompare(right.id)
+    || (left.source ?? "").localeCompare(right.source ?? "")
+    || (leftTarget?.scope === "remote" ? leftTarget.instanceId : "").localeCompare(
+      rightTarget?.scope === "remote" ? rightTarget.instanceId : "",
+    );
 }
 
 export function comparePinRanks(left?: string, right?: string): number {

@@ -130,11 +130,9 @@ const idle = (window: NavigationWindowQueries) => [...window.getSnapshot().resou
 
 async function exerciseMetadata(groups: number, group: number, tray: number, kind: "seen" | "working", coverage: "complete" | "degraded" = "complete") {
   let data = population(groups, coverage);
-  let indexWork = 0;
-  let childWork = 0;
+  const work = { index: 0, children: 0, "tray-index": 0, "tray-candidates": 0 };
   const snapshot = () => createNavigationQuerySnapshot(data, (stage, threads) => {
-    if (stage === "index") indexWork += threads;
-    else childWork += threads;
+    work[stage] += threads;
   });
   let index = snapshot();
   const store = new NavigationQueryStore();
@@ -168,7 +166,8 @@ async function exerciseMetadata(groups: number, group: number, tray: number, kin
     const publications: unknown[] = [];
     const off = window.subscribe(() => publications.push(rows()));
     try {
-      attempts.length = indexReads = indexWork = childWork = 0;
+      attempts.length = indexReads = 0;
+      Object.assign(work, { index: 0, children: 0, "tray-index": 0, "tray-candidates": 0 });
       logicalReads.clear();
       listingDiagnostics.setEnabled(true, "replay");
       data = { ...data, threads: data.threads.map((thread) => thread.id !== child ? thread : kind === "seen"
@@ -185,8 +184,13 @@ async function exerciseMetadata(groups: number, group: number, tray: number, kin
       expect(new Set(starts.map((event) => event.logical))).toEqual(logicalReads);
       expect(logicalReads.size).toBe(attempts.length); // this first-page demand does not require a continuation
       expect(indexReads).toBe(attempts.length);
-      expect(indexWork).toBe(data.threads.length);
-      expect(childWork).toBeLessThanOrEqual(data.threads.length + 9 * attempts.length);
+      expect(work.index).toBe(data.threads.length);
+      expect(work.children).toBeLessThanOrEqual(data.threads.length + 9 * attempts.length);
+      const trayReads = attempts.filter((id) => id.startsWith("children:")).length;
+      // One snapshot can share a single full tray index. Each opened tray
+      // then selects from its own two children, including the off-page row.
+      expect(work["tray-index"]).toBeLessThanOrEqual(trayReads ? data.threads.length : 0);
+      expect(work["tray-candidates"]).toBeLessThanOrEqual(2 * trayReads);
       for (const commit of publications) expect(commit).toEqual(initial);
       if (kind === "seen") {
         expect(window.getSnapshot().resources.get(id)?.state.page?.counts.unread).toBe(1);

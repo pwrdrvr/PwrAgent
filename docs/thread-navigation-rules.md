@@ -169,6 +169,60 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     start without toggling.
   - The selected thread's dock and row reveal treat rows behind the stuck
     divider as hidden, at the bottom as at the top.
+- **Settle** files a thread and its tray away without archiving them. Any
+  ordinary thread can be settled, a sub-thread or grandchild included; a
+  provider's native sub-agent cannot. The owner holds `settledAt` beside
+  `pinnedRank`; a profile that never settles stores and reads exactly what it
+  did before.
+  - A thread is pinned, settled, or neither. Settle clears the pin and marks
+    the thread read in one commit, up to the update the operator saw.
+    Pinning un-settles; archive and restore clear it.
+  - Any turn start un-settles, wherever the turn came from, and also
+    un-settles each settled ancestor, so a working thread is never filed away
+    in a settled tray. The owner's registry does it as the harness reports
+    the turn, in one commit. Moving a working thread, or one whose tray
+    works, under a settled thread un-settles the threads above it the same
+    way. Nothing settles a thread on its own.
+  - Settle is refused, never forced, while the thread or any thread in its
+    tray works (a live turn, which is also where an approval waits, a
+    running sub-agent or a background task) or has a queued send. The menu
+    checks the loaded sub-threads; the owner checks the whole tray.
+  - A settled thread's tray goes with it, its own settled sub-threads
+    included. A sub-thread settled while its parent is not leaves that tray
+    and heads its own row at the top of Settled. Its parent link is never
+    edited, so Unsettle returns it to the tray it left, as long as that
+    parent still exists and is not settled.
+  - Settle releases the harness's live session when it is safe to do so.
+    Codex uses `thread/unsubscribe` on idle threads. ACP uses `session/close`
+    when the runtime can reload the session, one close at a time per worker
+    after in-flight operations finish. Claude keeps its normal grace period
+    for background task follow-ups before closing its idle query.
+    The thread stays available for the next turn. Settle never calls the
+    harness's archive.
+  - Each project draws each thread in exactly one section: pins,
+    **Unpinned**, then **Settled**. Settled appears only while the project
+    has settled threads, starts folded, and uses the Unpinned divider's sticky top and
+    bottom; stuck together at the bottom, Unpinned sits above Settled and the
+    band ends above both. Its fold is `settledCollapsed` (absent means
+    folded), saved on the owner like the Unpinned fold.
+  - Settled rows page as their own resource (`directory-settled:<key>`,
+    `settled: "only"`); Unpinned then asks `settled: "exclude"`, and so does
+    each tray (`children` with `settled: "exclude"`), which leaves out the
+    sub-threads settled apart from it. A row's `settledChildCount` says how
+    many left its tray. A project with nothing settled asks exactly the old
+    queries, and the row's unpinned counts still include settled threads
+    (`settledUnpinnedRootCount` and `settledUnpinnedThreadCount` give their
+    share), so an older viewer lists them where they were.
+  - Updated and Created still list every thread. Attention drops a settled
+    thread because Settle marks it read and refuses one that is working.
+  - **Settle Unpinned…** on a project's menu (also on a right-click of its
+    Unpinned divider) lists the idle Unpinned roots by title as the owner
+    counts them, says how many busy ones stay, and settles exactly the
+    confirmed list in one commit. The owner skips any that changed since.
+  - Federation: `thread_settle_snooze` plus a `thread_navigation` grant.
+    Without both, a peer's rows offer no Settle and its projects draw no
+    Settled section. Requests are new `backend.setThreadSettledV1` and
+    `backend.settleDirectoryUnpinnedV1` methods; contained peers are denied.
 - Project folders, sub-threads, and pins all use one pointer drag:
   a 4px lift, the tilted held card, the dimmed source, Escape to cancel.
   Never native HTML drag (see `pointer-reorder-drag.ts`).

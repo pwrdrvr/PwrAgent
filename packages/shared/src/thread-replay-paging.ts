@@ -3,6 +3,7 @@ import type {
   AppServerThreadEntry,
   AppServerThreadMessage,
   AppServerThreadReplay,
+  AppServerThreadTurnMetadata,
 } from "./contracts/normalized-app-server";
 
 /**
@@ -27,6 +28,7 @@ type ReplayPagingIndex = {
   indexById: Map<string, number>;
   firstTurnlessIndex: number;
   firstIndexByTurnId: Map<string, number>;
+  turnStartIndexes?: number[];
 };
 
 const replayPagingIndexes = new WeakMap<AppServerThreadEntry[], ReplayPagingIndex>();
@@ -60,6 +62,27 @@ function getReplayPagingIndex(entries: AppServerThreadEntry[]): ReplayPagingInde
   };
   replayPagingIndexes.set(entries, built);
   return built;
+}
+
+/** Find the first whole turn on the newer side of an entry cursor. */
+export function nextThreadReplayTurn(replay: AppServerThreadReplay, before: string): AppServerThreadTurnMetadata | undefined {
+  const index = getReplayPagingIndex(replay.entries);
+  const cursor = index.indexById.get(before);
+  if (cursor === undefined) return undefined;
+  const atCursor = replay.entries[cursor]?.turn;
+  if (atCursor && index.firstIndexByTurnId.get(atCursor.id) === cursor) return atCursor;
+  // Some older replays paginate by entry, which can cut a turn in two or
+  // name a turnless entry. Reuse the same sorted starts for those cursors.
+  const starts = index.turnStartIndexes ??= [...index.firstIndexByTurnId.values()];
+  let low = 0;
+  let high = starts.length;
+  while (low < high) {
+    const middle = Math.floor((low + high) / 2);
+    if (starts[middle]! < cursor) low = middle + 1;
+    else high = middle;
+  }
+  const following = starts[low];
+  return following === undefined ? undefined : replay.entries[following]?.turn;
 }
 
 export function pageThreadReplay(

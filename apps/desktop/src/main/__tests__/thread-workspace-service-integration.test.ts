@@ -186,28 +186,52 @@ describe("DesktopBackendRegistry", () => {
   });
 
   describe("research handoff admission", () => {
-    it("research catalogs follow the live experiment and discovery gates", async () => {
+    it.each([false, true])("requires a recorded Research tool, MCP, or negotiated Codex refresh (%s)", async (refresh) => {
+      const codexClient = new MockBackendClient({
+        serverCapabilities: refresh
+          ? { codeModeOutputReducer: { protocolVersion: 1, dynamicToolsResumeField: "dynamicTools" } }
+          : {},
+      });
+      const overlayStore = createOverlayStoreMock();
+      const registry = createDesktopBackendRegistry({ codexClient, overlayStore });
+      onTestFinished(() => registry.close());
       let enabled = false;
-      let discovery = true;
-      const registry = createDesktopBackendRegistry({ codexClient: new MockBackendClient({}), overlayStore: createOverlayStoreMock(), resolveCodexToolDiscovery: () => discovery });
+      registry.setResearchHandler(async () => ({}), undefined, () => enabled);
+      const { threadId } = await registry.startThread({ backend: "codex", cwd: "/repo" });
+      enabled = true;
+      expect(await registry.canStartCodexResearch(threadId)).toBe(refresh);
+      expect(await registry.canStartCodexResearch("unrecorded-catalog")).toBe(refresh);
+
+      const { threadId: researchThread } = await registry.startThread({ backend: "codex", cwd: "/repo" });
+      expect((await overlayStore.getThreadOverlayState({ backend: "codex", threadId: researchThread }))
+        ?.codexCapabilityToolNames).toContain("research_start");
+      expect(await registry.canStartCodexResearch(researchThread)).toBe(true);
+
+      await overlayStore.setThreadExecutionMode({ backend: "codex", threadId: "mcp", executionMode: "default", codexAgentToolsMcp: true });
+      expect(await registry.canStartCodexResearch("mcp")).toBe(true);
+      enabled = false;
+      expect(await registry.canStartCodexResearch(researchThread)).toBe(false);
+    });
+
+    it("defers Research tools while its experiment is enabled", async () => {
+      let enabled = false;
+      const registry = createDesktopBackendRegistry({ codexClient: new MockBackendClient({}), overlayStore: createOverlayStoreMock() });
       onTestFinished(() => registry.close());
       registry.setResearchHandler(async () => ({}), undefined, () => enabled);
       const catalog = registry as unknown as { buildCodexParentDynamicTools: (tokenMiser: boolean) => Promise<DynamicToolSpec[]> };
-      for (const [feature, discover] of [[false, true], [true, true], [true, false], [false, true]]) {
-        enabled = feature; discovery = discover;
+      for (const feature of [false, true, false]) {
+        enabled = feature;
         const tools = (await catalog.buildCodexParentDynamicTools(false)).flatMap((spec) => spec.type === "namespace" ? spec.tools : [spec]).filter((tool) => tool.name.startsWith("research_"));
-        expect(tools).toHaveLength(feature && discover ? 5 : 0);
+        expect(tools).toHaveLength(feature ? 5 : 0);
         expect(tools.every((tool) => tool.deferLoading === true)).toBe(true);
       }
     });
 
-    it("offers and accepts research on every backend; Codex Tool Discovery gates only Codex's own catalog", async () => {
-      // Every combination of the two settings, through the real MCP server an ACP or Claude thread uses.
-      for (const [enabled, discovery] of [[false, false], [false, true], [true, false], [true, true]] as const) {
+    it("offers and accepts research on local backends while enabled", async () => {
+      for (const enabled of [false, true]) {
         const backend = "acp:kimi" as const;
         const threadId = "kimi-session-1";
         const { registry } = createKimiAcpRegistry({
-          resolveCodexToolDiscovery: () => discovery,
           startPrompt: vi.fn((params) => ({ sessionId: params.sessionId, turnId: params.turnId! })),
         });
         const summaries = vi.fn(() => []);
@@ -220,7 +244,7 @@ describe("DesktopBackendRegistry", () => {
         try {
           const catalog = registry as unknown as { buildCodexParentDynamicTools: (tokenMiser: boolean) => Promise<DynamicToolSpec[]> };
           const codexTools = (await catalog.buildCodexParentDynamicTools(false)).flatMap((spec) => spec.type === "namespace" ? spec.tools : [spec]).filter((tool) => tool.name.startsWith("research_"));
-          expect(codexTools).toHaveLength(enabled && discovery ? 5 : 0);
+          expect(codexTools).toHaveLength(enabled ? 5 : 0);
 
           await registry.startThread({ backend, cwd: "/repo", executionMode: "default" });
           const turn = await registry.startTurn({ backend, threadId, input: [{ type: "text", text: "Coordinate research" }] }, "federation");

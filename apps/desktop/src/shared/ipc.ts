@@ -459,6 +459,7 @@ export const MCP_CONNECTION_DESCRIBE_THREAD_CHANNEL =
 export const OWNER_REQUEST_CHANNEL = "owner:request";
 export const NAVIGATION_SNAPSHOT_CHANNEL = "navigation:get-snapshot";
 export const NAVIGATION_QUERY_RELEASE_CHANNEL = "navigation:release-query";
+export const NAVIGATION_PROJECT_PROOF_CHANNEL = "navigation:project-proof";
 export const NAVIGATION_SET_BROWSE_MODE_CHANNEL =
   "navigation:set-browse-mode";
 export const NAVIGATION_SET_RESUME_STATE_CHANNEL = "navigation:set-resume-state";
@@ -484,6 +485,10 @@ export const NAVIGATION_ACKNOWLEDGE_THREAD_ENVIRONMENT_FAILURE_CHANNEL =
   "navigation:acknowledge-thread-environment-failure";
 export const NAVIGATION_SET_THREAD_PIN_CHANNEL =
   "navigation:set-thread-pin";
+export const NAVIGATION_SET_THREAD_SETTLED_CHANNEL =
+  "navigation:set-thread-settled";
+export const NAVIGATION_SETTLE_DIRECTORY_UNPINNED_CHANNEL =
+  "navigation:settle-directory-unpinned";
 export const AGENT_MEMORY_CHANNEL = "agent-memory:access";
 export const AGENT_PRESETS_CHANNEL = "agent-presets:manage";
 export const NAVIGATION_SET_THREAD_AGENT_CHANNEL =

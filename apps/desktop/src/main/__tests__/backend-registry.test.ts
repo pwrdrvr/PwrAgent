@@ -155,6 +155,108 @@ describe("DesktopBackendRegistry", () => {
     }
   });
 
+  it("ends a quiet restart wait when its Codex turn reports completion", async () => {
+    const client = new MockBackendClient({});
+    const registry = createDesktopBackendRegistry({
+      codexClient: client, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+    });
+    try {
+      const threadId = "quiet-restart-thread";
+      const turn = await registry.startTurn({
+        backend: "codex", threadId, input: [{ type: "text", text: "Finish the task" }], executionMode: "auto",
+      });
+      await client.emit({
+        method: "turn/started", params: { threadId, turn: { id: turn.turnId, status: "inProgress", items: [] } },
+      });
+      const targets = registry.beginQuietRestart();
+      expect(targets).toEqual([turn]);
+      const quiet = registry.waitForQuietRestartTurns(targets, 1_000);
+      await client.emit({
+        method: "turn/completed", params: {
+          threadId, turnId: turn.turnId, turn: { id: turn.turnId, status: "completed", output: [] },
+        },
+      });
+      await expect(quiet).resolves.toBe("ended");
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each([
+    { first: "older", waitBeforeCompletion: true },
+    { first: "newer", waitBeforeCompletion: true },
+    { first: "older", waitBeforeCompletion: false },
+    { first: "newer", waitBeforeCompletion: false },
+  ])("waits for both Codex turns when $first completes first (already waiting=$waitBeforeCompletion)", async ({
+    first, waitBeforeCompletion,
+  }) => {
+    const client = new MockBackendClient({});
+    const registry = createDesktopBackendRegistry({
+      codexClient: client, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+    });
+    const threadId = "quiet-restart-thread";
+    const finish = (turnId: string) => client.emit({
+      method: "turn/completed", params: { threadId, turnId, turn: { id: turnId, status: "completed", output: [] } },
+    });
+    try {
+      const live = new Set(["older", "newer"]);
+      for (const turnId of live) {
+        await client.emit({
+          method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress", items: [] } },
+        });
+      }
+      const targets = registry.beginQuietRestart();
+      expect(targets).toEqual([{ backend: "codex", threadId, turnId: "older" }]);
+
+      const ended = vi.fn();
+      const wait = () => {
+        const quiet = registry.waitForQuietRestartTurns(targets, 1_000);
+        void quiet.then(ended);
+        return quiet;
+      };
+      let quiet = waitBeforeCompletion ? wait() : undefined;
+      await finish(first);
+      live.delete(first);
+      quiet ??= wait();
+      await Promise.resolve();
+      // A thread gets one continuation, but every registered turn must finish.
+      expect(ended).toHaveBeenCalledTimes(live.size === 0 ? 1 : 0);
+      for (const turnId of live) await finish(turnId);
+      await expect(quiet).resolves.toBe("ended");
+    } finally {
+      await registry.close();
+    }
+  });
+
+  it.each([false, true])("keeps local MCP endpoints open through Codex client close (failure=%s)", async (failure) => {
+    const client = new MockBackendClient({ threads: [] });
+    const agentMcp = createPdfMcpServerMock();
+    const pdfMcp = createPdfMcpServerMock();
+    const entered = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<void>();
+    const duringClose = vi.fn();
+    vi.spyOn(client, "close").mockImplementation(async () => {
+      entered.resolve();
+      await finish.promise;
+      duringClose(agentMcp.close.mock.calls.length, pdfMcp.close.mock.calls.length);
+      if (failure) throw new Error("fixture Codex close failure");
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: client, overlayStore: createOverlayStoreMock(),
+      agentToolMcpServer: agentMcp.server, pdfToolMcpServer: pdfMcp.server,
+    });
+    const closing = registry.close();
+    await entered.promise;
+    // A graceful client closes its HTTP sessions as part of closing.
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    finish.resolve();
+    if (failure) await expect(closing).rejects.toThrow("Desktop backend registry close failed: codex");
+    else await closing;
+    expect(duringClose).toHaveBeenCalledWith(0, 0);
+    expect(agentMcp.close).toHaveBeenCalledOnce();
+    expect(pdfMcp.close).toHaveBeenCalledOnce();
+  });
+
   it("refuses generated thread/turn admissions before host preparation when another profile owner holds the lease", async () => {
     const cases = (["codex", "claude", "acp:kimi"] as const).flatMap(backend =>
       [false, true].map(turn => ({ backend, turn })));
@@ -1163,7 +1265,7 @@ describe("DesktopBackendRegistry", () => {
     });
     const client = Object.assign(codexClient, { prepareFreshNativeVoiceThread: prepare });
     const overlayStore = { ...createOverlayStoreMock(), getVoiceManagerThread: () => ({ backend: "codex", threadId: "thread-1" }) };
-    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore, resolveCodexToolDiscovery: () => true, threadTitleGenerationService: null });
+    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore, threadTitleGenerationService: null });
     try {
       const started = await registry.startThread({ backend: "codex", cwd: "/sample/voice-manager", tokenMiserEnabled: false });
       const voice = await registry.acquireNativeVoiceBackend(started.threadId);
@@ -1193,7 +1295,6 @@ describe("DesktopBackendRegistry", () => {
           backend, threadId, executionMode: "default", extraLinkedDirectories: [], jobMonitorCreationEnabled: false,
         }),
       },
-      resolveCodexToolDiscovery: () => false,
       threadTitleGenerationService: null,
     });
     try {
@@ -1231,7 +1332,7 @@ describe("DesktopBackendRegistry", () => {
     const overlayStore = { ...createOverlayStoreMock({ overlays: {
       [`codex:${threadId}`]: { backend: "codex", threadId, model: "gpt-5.4", reasoningEffort: "high", serviceTier: "priority", executionMode: "full-access", extraLinkedDirectories: [] },
     } }), getVoiceManagerThread: () => ({ backend: "codex", threadId }) };
-    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore, resolveCodexToolDiscovery: () => true });
+    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore });
     try {
       const voice = await registry.acquireNativeVoiceBackend(threadId);
       expect(resume).toHaveBeenCalledWith(expect.objectContaining({
@@ -1709,6 +1810,51 @@ describe("DesktopBackendRegistry", () => {
     expect(mark).not.toHaveBeenCalled();
     for (const backend of ["codex", "claude", "acp:antigravity"] as const) {
       expect(registry.readBackendComposerSettings(backend).tokenMiser?.enabled).toBe(true);
+    }
+  });
+
+  it.skipIf(process.platform === "win32").each(["approval deadline", "turn completion"] as const)("withdraws a pending Codex capture approval at %s", async (boundary) => {
+    const codexClient = Object.assign(new MockBackendClient({ threads: [] }), {
+      listBackgroundTerminals: async () => ({ supported: true, terminals: [] }),
+      terminateBackgroundTerminal: async () => true,
+    });
+    const registry = createDesktopBackendRegistry({ codexClient, overlayStore: createOverlayStoreMock(),
+      resolveTokenMiserBoundedCommands: () => true });
+    onTestFinished(() => registry.close());
+    const target = { backend: "codex" as const, threadId: "fixture", turnId: "turn" };
+    await registry.setThreadTokenMiser({ ...target, enabled: true });
+    const events: AgentEvent[] = [];
+    registry.onEvent((event) => { events.push(event); });
+    const deadline = new AbortController();
+    const nativeTimeout = AbortSignal.timeout.bind(AbortSignal);
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation((ms) =>
+      ms === 30_000 ? deadline.signal : nativeTimeout(ms));
+    try {
+      registryModules(registry).turnState.registerTurn("codex:fixture:turn");
+      const result = codexClient.emitRequest({ method: "item/tool/call", params: {
+        ...target, callId: "capture", requestId: "capture", namespace: "pwragent",
+        tool: "capture_token_miser_command", arguments: { command: "git diff" },
+      } });
+      const request = await vi.waitFor(() => {
+        const pending = registry.getPendingRequestForThread(target);
+        expect(pending?.method).toBe("mcpServer/elicitation/request");
+        return pending!;
+      });
+      if (boundary === "approval deadline") deadline.abort();
+      else await emitCompletedTurn(registry, target.backend, target.threadId, target.turnId);
+      await vi.waitFor(() => {
+        expect(registry.getPendingRequestForThread(target)).toBeUndefined();
+        expect(events.some(({ notification }) => notification.method === "serverRequest/resolved"
+          && notification.params.requestId === request.params.requestId)).toBe(true);
+      });
+      await expect(result).resolves.toMatchObject({ success: false, contentItems: [expect.objectContaining({
+        text: expect.stringContaining(boundary === "approval deadline" ? "Approval timed out" : "cancelled"),
+      })] });
+      await expect(registry.submitServerRequest({ ...target, requestId: request.params.requestId,
+        response: { action: "accept", content: null, _meta: null } })).rejects.toThrow("No pending server request");
+      expect(timeout.mock.calls.some(([ms]) => ms <= 35_000)).toBe(true);
+    } finally {
+      timeout.mockRestore();
     }
   });
 

@@ -1,3 +1,4 @@
+import { ownerTakesSettle } from "@pwragent/shared/contracts/thread-settle";
 import { TodoDispatchProvider } from "./features/thread-todos/TodoDispatchProvider";
 import { threadTodoThreadKey, type ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { type AddRemoteThreadPinResponse } from "@pwragent/shared/contracts/navigation";
@@ -733,6 +734,7 @@ function DesktopAppShell(props: {
     return capabilities?.includes("project_forge_automation") === true
       && capabilities.includes("turn_control");
   }, [liveFederationHealth]);
+  const federationOwnerSettle = useFederationOwnerSettle(liveFederationHealth);
   // This instance's windows offer the same items on a placeholder row
   // standing for a connected peer's project, under the same rule.
   const peerForgeAutomationInstanceIds = useMemo(() => new Set(
@@ -784,6 +786,7 @@ function DesktopAppShell(props: {
     syncCodexLaunchNotice,
     changeCodexManagedBuilds,
     checkCodexManagedBuildUpdates,
+    refreshAfterOpenAiCodexInstall,
   } = useAppOwnerNotifications(claudeSignIn.controls.onSignIn);
 
   function useAppOwnerNotifications(onClaudeLogin: (() => void) | undefined) {
@@ -1080,6 +1083,13 @@ function DesktopAppShell(props: {
     const checkCodexManagedBuildUpdates = useCallback(async () => {
       await checkForManagedCodexUpdates(desktopApi);
       await refreshSettings();
+    }, [desktopApi, refreshSettings]);
+    // Discovery has already selected the new Codex; read it and its models.
+    // Codex is installed by now, so a model-list failure is not an install
+    // failure: the picker keeps its last list and Settings → Codex can retry.
+    const refreshAfterOpenAiCodexInstall = useCallback(async () => {
+      await refreshSettings();
+      await refreshManagedCodexModelCatalog(desktopApi).catch(() => undefined);
     }, [desktopApi, refreshSettings]);
 
     useEffect(() => {
@@ -1728,6 +1738,7 @@ function DesktopAppShell(props: {
       syncCodexLaunchNotice,
       changeCodexManagedBuilds,
       checkCodexManagedBuildUpdates,
+      refreshAfterOpenAiCodexInstall,
     };
   }
 
@@ -4972,6 +4983,10 @@ function DesktopAppShell(props: {
             onSetDirectoryThreadsCollapsed={
               navigation.setDirectoryThreadsCollapsed
             }
+            onSetDirectorySettledCollapsed={navigation.setDirectorySettledCollapsed}
+            onSetThreadSettled={desktopApi?.setThreadSettled ? navigation.setThreadSettled : undefined}
+            onSettleDirectoryUnpinned={desktopApi?.settleDirectoryUnpinned ? navigation.settleDirectoryUnpinned : undefined}
+            federationOwnerSettle={federationOwnerSettle}
             onSetProjectForgeAutomation={
               desktopApi?.setProjectForgeAutomation
                 ? navigation.setProjectForgeAutomation
@@ -5300,6 +5315,7 @@ function DesktopAppShell(props: {
             onOpenCodexSettings={openCodexSettings}
             onManagedBuildsChange={changeCodexManagedBuilds}
             onCheckManagedBuildUpdates={checkCodexManagedBuildUpdates}
+            onOpenAiCodexInstalled={refreshAfterOpenAiCodexInstall}
           />
           <CodexLaunchNotice
             discovery={settings.snapshot?.models?.codex?.discovery}
@@ -5453,6 +5469,20 @@ function isSettingsSection(
   return (
     section !== undefined && SETTINGS_SECTIONS.has(section as SettingsSection)
   );
+}
+
+/**
+ * A peer window offers Settle only when the peer holds it and lets this
+ * machine change its sidebar.
+ */
+function useFederationOwnerSettle(health: ReturnType<typeof useFederationHealth>["health"]) {
+  return useMemo(() => {
+    const ownerId = readRendererFederationTarget()?.instanceId;
+    const capabilities = ownerId === undefined
+      ? undefined
+      : health?.peers.find((peer) => peer.id === ownerId)?.capabilities;
+    return ownerTakesSettle(capabilities);
+  }, [health]);
 }
 
 function useShellBackendSummaries(

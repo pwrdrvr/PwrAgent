@@ -16,7 +16,7 @@ import {
   navigationWorkingStatePath,
   readNavigationDirectoryScope,
 } from "@pwragent/shared/navigation-query-events";
-import { readDirectoryGitProof, readDirectoryGitRevisions, readNavigationMetadataDependencies } from "@pwragent/shared/navigation-metadata-dependencies";
+import { NAVIGATION_WINDOW_PROJECT_PROOF_LIMIT, navigationThreadKeyBytes, readDirectoryGitProof, readDirectoryGitRevisions, readNavigationMetadataDependencies, sharedNavigationThreadKeyBytes } from "@pwragent/shared/navigation-metadata-dependencies";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { federationTargetKey, type FederationTarget } from "@pwragent/shared/contracts/federation";
 import type {
@@ -34,7 +34,7 @@ import {
   applyNavigationPage, beginNavigationPageRead, createNavigationPageState,
   failNavigationPageRead, isNavigationAnchorMissing, isNavigationContinuationInvalid,
   isNavigationCursorExpired, navigationAnchorsEqual,
-  navigationFallbackAnchor, navigationIdentitiesEqual, navigationIdentityKey, navigationRetainedRange, type NavigationPageState,
+  navigationFallbackAnchor, navigationIdentitiesEqual, navigationIdentityKey, navigationReadWasBusy, navigationRetainedRange, type NavigationPageState,
 } from "./navigation-query-state";
 
 // Changes to one owner's threads or checkouts. A PR status can affect a local thread
@@ -42,7 +42,7 @@ import {
 const OWNER_ROW_CHANGES = new Set([
   "thread/started", "thread/archived", "thread/unarchived", "thread/deleted", "thread/parent/set", "thread/parent/cleared",
   "thread/pin/added", "thread/pin/removed", "thread/pin/reordered", "thread/subthreadsCollapsed/updated", "thread/subthreadOrder/updated",
-  "thread/status/changed", "thread/subAgents/updated", "thread/name/updated", "thread/modelSettings/updated",
+  "thread/settled/updated", "thread/status/changed", "thread/subAgents/updated", "thread/name/updated", "thread/modelSettings/updated",
   "thread/backgroundTasks/updated", "thread/turnQueue/updated", "navigation/thread/seen", "federation/peerStatus/changed",
   "turn/started", "turn/completed", "turn/failed", "turn/cancelled", "navigation/directoryGitStatus/updated",
   "navigation/threadDirectories/updated",
@@ -65,6 +65,7 @@ const MAX_LOAD_MORE_READS = 8;
  * still in place, rather than with a spinner whose length nobody can bound. */
 const MAX_LOAD_MORE_MS = 10_000;
 const RESUME_BUDGET_REACHED = Symbol("navigation-resume-budget");
+const READ_OVERTAKEN = Symbol("navigation-read-overtaken");
 let nextWindow = 0;
 
 export type NavigationWindowResource = {
@@ -81,6 +82,32 @@ export type NavigationWindowQueriesState = {
   admissionError?: string;
 };
 type WindowPageRows = Pick<NavigationQueryPage, "ownerEpoch" | "queryKey" | "remoteOwner" | "entries" | "directories">;
+type ActivityDirectoryIndex = { request: NavigationQueryRequest; keys: ReadonlySet<string> };
+
+function activityDirectoryIndex(state: NavigationPageState | undefined,
+  cache: WeakMap<NavigationQueryPage, ReadonlySet<string>>): ActivityDirectoryIndex | undefined {
+  const page = state?.page;
+  if (state?.request.query.kind !== "directory-index" || page?.coverage.state !== "complete") return undefined;
+  let keys = cache.get(page);
+  if (!keys) {
+    keys = new Set(page.directories?.map(({ key }) => key));
+    cache.set(page, keys);
+  }
+  return { request: state.request, keys };
+}
+
+/** A complete tray can use its own membership for activity and seen notices. Its embedded
+ * descriptor is redundant when the window already refreshes that project
+ * through its directory index. Partial trays still need off-page counts. */
+function indexCoversTrayActivity(index: ActivityDirectoryIndex | undefined, request: NavigationQueryRequest,
+  page: NavigationQueryPage | undefined): boolean {
+  return Boolean(index && request.query.kind === "children" && request.query.directoryKey !== undefined
+    && page?.complete && (page.rangeStart ?? 0) === 0 && page.coverage.state === "complete"
+    && federationTargetsEqual(index.request.federationTarget, request.federationTarget)
+    && (index.request.inventory ?? "owner") === (request.inventory ?? "owner")
+    && (index.request.backend ?? "all") === (request.backend ?? "all")
+    && index.keys.has(request.query.directoryKey));
+}
 
 /** A retained range can have a new page shell or append another block. Keep only
  * weak references to its individual rows so mounted rows remain usable as a base. */
@@ -177,6 +204,7 @@ type OwnerPageProof = {
   bytes: number;
 };
 type RetainableState = { state: NavigationPageState; ownerProof?: OwnerPageProof };
+type WindowProjectProof = { keys?: readonly string[]; lookup?: PromiseWithResolvers<void> };
 type ReplyDiagnostic = ReturnType<typeof navigationDiagnosticPageShape> & {
   generation: number;
   logical: number;
@@ -198,7 +226,8 @@ function loadedRows(page: NavigationQueryPage | undefined): number {
 /** Semantic demand ignores object insertion order and identity-set ordering. */
 export function navigationDemandKey(request: NavigationQueryRequest): string {
   return JSON.stringify(request, (key, value: unknown) => {
-    if (key === "readReason" || key === "deadlineAt" || key === "diagnostic" || key === "windowPageBase") return undefined;
+    if (key === "readReason" || key === "deadlineAt" || key === "diagnostic" || key === "windowPageBase"
+      || key === "windowProjectProofView") return undefined;
     if (Array.isArray(value) && ["identities", "roots", "keys"].includes(key)) {
       return [...value].sort((a, b) => JSON.stringify(a, Object.keys(a ?? {}).sort()).localeCompare(JSON.stringify(b, Object.keys(b ?? {}).sort())));
     }
@@ -247,17 +276,24 @@ export class NavigationWindowQueries {
   // Optional proofs are only held for active pages and can be evicted without
   // replacing a published page or invalidating its rows.
   private readonly ownerPageProofs = new Map<NavigationQueryPage, OwnerPageProof>();
+  // The dictionary can retain at most 2 MiB of optional bases beyond the pages.
+  private readonly projectProofs = new Map<string, WindowProjectProof>();
+  private projectProofView?: string;
+  private readonly projectMembership = new WeakMap<readonly string[], ReadonlySet<string>>();
   private readonly pageSizes = new WeakMap<NavigationQueryPage, number>();
   private readonly pageDependencies = new WeakMap<NavigationQueryPage, NavigationMetadataDependencies | undefined>();
+  private readonly activityDirectoryKeys = new WeakMap<NavigationQueryPage, ReadonlySet<string>>();
+  private readonly placementEpochs = new WeakMap<NavigationQueryPage, number>();
+  private readonly contradictedAncestry = new WeakSet<NavigationQueryPage>();
   private readonly recentPinPublications = new Set<string>();
-  private readonly readWaiters = new Set<() => void>();
+  private readonly readWaiters = new Map<Resource, (admitted: boolean) => void>();
   private readonly pendingWindowRefreshes = new Map<string, Promise<void>>();
   private snapshot: NavigationWindowQueriesState = { resources: new Map() };
 
   private nextLogical = 0;
   private nextDiagnosticBatch = 0;
   private nextDiagnosticRead = 0;
-  constructor(private readonly api: Pick<DesktopApi, "getNavigationQueryPage" | "releaseNavigationQuery">,
+  constructor(private readonly api: Pick<DesktopApi, "getNavigationQueryPage" | "getNavigationProjectProof" | "releaseNavigationQuery">,
     private readonly diagnostic = { view: createNavigationDiagnosticView(), effect: 1 },
     private readonly resume: {
       loadedRowsByQuery?: Readonly<Record<string, number>>;
@@ -292,9 +328,11 @@ export class NavigationWindowQueries {
     navigationListingDiagnostics.record({ ...this.diagnostic, phase: "cancel", logical: resource.diagnosticLogical, count: resource.pending ? 1 : 0 });
     resource.released = true;
     resource.membershipRead = undefined;
+    const waiter = this.readWaiters.get(resource);
+    this.readWaiters.delete(resource);
+    waiter?.(false);
     // Every lifetime has its own token: a delayed release cannot cancel its successor.
     void this.api.releaseNavigationQuery?.(resource.token).catch(() => undefined);
-    this.wakeReaders();
   }
 
   private retainedKey(id: string, requestKey: string): string {
@@ -313,10 +351,17 @@ export class NavigationWindowQueries {
     const matches = (state: NavigationPageState | undefined): boolean => state?.request.query.kind === "exact"
       && state.request.query.identities.length === 1 && navigationIdentitiesEqual(state.request.query.identities[0]!, selection);
     if (!selectedResource?.restoredFromCache && matches(selected) && federationTargetsEqual(selected?.request.federationTarget, target)
-      && (selected?.page || selected?.error)) return selected.error ? undefined : selected.page;
+      && (selected?.page || selected?.error)) {
+      // A busy refresh leaves the accepted placement as the sidebar's
+      // baseline until an authority failure or a newer tray supersedes it.
+      if (selected.ancestryWithdrawn || (selected.error && !navigationReadWasBusy(selected.error))) return undefined;
+      const page = selected.page;
+      if (page && selected.stale && this.traysContradictAncestry(page, selected.request, snapshot)) return undefined;
+      return page;
+    }
     const ownerResource = snapshot.resources.get("selected-context");
     const owner = ownerResource?.state;
-    if (matches(owner) && owner?.error) return undefined;
+    if (matches(owner) && (owner?.error || owner?.ancestryWithdrawn)) return undefined;
     // Restored ranges supply provisional membership. Their old absence or
     // relationship cannot supersede the child the operator just clicked.
     const freshOwner = matches(owner) && !ownerResource?.restoredFromCache && !owner?.stale;
@@ -328,9 +373,10 @@ export class NavigationWindowQueries {
     for (const candidate of candidates) {
       const query = candidate?.request.query;
       const page = candidate?.page;
-      if (!candidate || candidate.error || query?.kind !== "exact" || query.identities.length !== 1 || !query.includeAncestry || query.ancestryScope !== "directory"
+      if (!candidate || candidate.error || candidate.ancestryWithdrawn || query?.kind !== "exact" || query.identities.length !== 1 || !query.includeAncestry || query.ancestryScope !== "directory"
         || candidate.request.inventory !== (target?.scope === "remote" ? "owner" : "viewer")
-        || !federationTargetsEqual(candidate.request.federationTarget, target) || !page?.selectionDirectory) continue;
+        || !federationTargetsEqual(candidate.request.federationTarget, target) || !page?.selectionDirectory
+        || this.contradictedAncestry.has(page)) continue;
       const root = page.entries.find((entry) => entry.placement.kind === "root");
       if (!root) continue;
       let placements = scopedPlacements.get(page.selectionDirectory.key);
@@ -368,6 +414,42 @@ export class NavigationWindowQueries {
     return undefined;
   }
 
+  private traysContradictAncestry(page: NavigationQueryPage, exact: NavigationQueryRequest,
+    snapshot: NavigationWindowQueriesState): boolean {
+    if (this.contradictedAncestry.has(page)) return true;
+    const epoch = this.placementEpochs.get(page);
+    const directory = page.selectionDirectory?.key;
+    if (epoch === undefined || !directory) return false;
+    const placements = new Map(page.entries.map((entry) => [navigationIdentityKey(entry.row.ref), entry.placement]));
+    const children = new Map(page.entries.flatMap(({ row, placement }) => placement.kind === "child"
+      ? [[navigationIdentityKey(placement.parent), navigationIdentityKey(row.ref)] as const] : []));
+    for (const { state, restoredFromCache } of snapshot.resources.values()) {
+      const { query, federationTarget, backend, inventory } = state.request;
+      const tray = state.page;
+      if (query.kind !== "children" || query.directoryKey !== directory || !federationTargetsEqual(federationTarget, exact.federationTarget)
+        || (backend ?? "all") !== (exact.backend ?? "all") || (inventory ?? "owner") !== (exact.inventory ?? "owner")
+        || restoredFromCache || state.stale || tray?.coverage.state !== "complete" || (this.placementEpochs.get(tray) ?? -1) <= epoch) continue;
+      const parent = navigationIdentityKey(query.parent);
+      const formerChild = children.get(parent);
+      let foundFormerChild = false;
+      for (const { row, placement } of tray.entries) {
+        const key = navigationIdentityKey(row.ref);
+        const old = placements.get(key);
+        if (old && placement.kind === "child" && navigationIdentityKey(placement.parent) === parent
+          && (old.kind !== "child" || navigationIdentityKey(old.parent) !== parent)) {
+          this.contradictedAncestry.add(page);
+          return true;
+        }
+        if (key === formerChild) foundFormerChild = true;
+      }
+      if (formerChild && !foundFormerChild && tray.complete && (tray.rangeStart ?? 0) === 0) {
+        this.contradictedAncestry.add(page);
+        return true;
+      }
+    }
+    return false;
+  }
+
   /** Pages enter through IPC or immutable range merges; measure each owned value exactly once. */
   private pageBytes(page: NavigationQueryPage | undefined): number {
     if (!page) return 0;
@@ -379,6 +461,53 @@ export class NavigationWindowQueries {
       this.pageSizes.set(page, bytes);
     }
     return bytes;
+  }
+
+  private async expandProjectProof(page: NavigationQueryPage, view: string): Promise<NavigationQueryPage | undefined> {
+    const { windowProjectProof, ...rows } = page;
+    if (!windowProjectProof) return page;
+    const { token, remainder } = windowProjectProof;
+    const proof = this.projectProofs.get(token) ?? {};
+    this.projectProofs.delete(token);
+    this.projectProofs.set(token, proof);
+    if (this.projectProofs.size > NAVIGATION_WINDOW_PROJECT_PROOF_LIMIT) this.projectProofs.delete(this.projectProofs.keys().next().value!);
+    if (!remainder) {
+      const inline = rows.metadataDependencies;
+      if (!inline || !Array.isArray(inline.threadKeys)) return undefined;
+      // The lookup and the definition can settle in either order. Once a
+      // basis is admitted, both paths use the same immutable array.
+      const keys = proof.keys ?? Object.freeze(inline.threadKeys);
+      const metadataDependencies = readNavigationMetadataDependencies({ ...inline, threadKeys: keys });
+      if (!metadataDependencies) return undefined;
+      proof.keys = keys;
+      proof.lookup?.resolve();
+      return { ...rows, metadataDependencies };
+    }
+    if (!proof.keys) {
+      // Keep misses so later references fall back without repeating the lookup.
+      if (!proof.lookup) {
+        const lookup = proof.lookup = Promise.withResolvers<void>();
+        void Promise.resolve().then(() => this.api.getNavigationProjectProof?.(view, token)).then((keys) => {
+          if (!proof.keys && Array.isArray(keys) && navigationThreadKeyBytes(Object.freeze(keys)) !== undefined) proof.keys = keys;
+        }).then(lookup.resolve, () => lookup.resolve());
+      }
+      await proof.lookup.promise;
+    }
+    const metadataDependencies = proof.keys && readNavigationMetadataDependencies({ ...remainder, threadKeys: proof.keys });
+    return metadataDependencies ? { ...rows, metadataDependencies } : undefined;
+  }
+
+  private sharedProjectMembership(keys: readonly string[]): ReadonlySet<string> | undefined {
+    let members = this.projectMembership.get(keys);
+    if (!members && sharedNavigationThreadKeyBytes(keys) !== undefined) {
+      members = new Set(keys);
+      this.projectMembership.set(keys, members);
+    }
+    return members;
+  }
+
+  private hasThreadDependency({ threadKeys }: NavigationMetadataDependencies, key: string): boolean {
+    return this.sharedProjectMembership(threadKeys)?.has(key) ?? threadKeys.includes(key);
   }
 
   private retainableState(state: NavigationPageState): RetainableState {
@@ -667,13 +796,15 @@ export class NavigationWindowQueries {
     const params = notification?.params as { sourceMethod?: unknown; threadId?: unknown; worktreePath?: unknown; rowChanges?: unknown } | undefined;
     const method = notification?.method === "navigation/invalidated" ? params?.sourceMethod : notification?.method;
     const workingState = method === "navigation/threadGitWorkingState/updated";
+    const activityIndex = !id && (method === "turn/started" || method === "navigation/thread/seen")
+      ? activityDirectoryIndex(this.resources.get("directory-index")?.value.state, this.activityDirectoryKeys) : undefined;
     const gitRevisions = notification?.method === "navigation/directoryGitStatus/updated"
       || (notification?.method === "navigation/invalidated" && notification.params?.sourceMethod === "navigation/directoryGitStatus/updated")
       ? readDirectoryGitRevisions(notification.params?.directoryGitRevisions) : undefined;
     for (const resource of this.resources.values()) {
       if (id && resource.value.id !== id) continue;
       if (owners && !owners.some((owner) => federationTargetsEqual(owner, resource.value.state.request.federationTarget))) continue;
-      const affected = event ? this.eventAffectsResource(resource, event, directoryScope, gitRevisions) : true;
+      const affected = event ? this.eventAffectsResource(resource, event, directoryScope, gitRevisions, activityIndex) : true;
       if (!affected) continue;
       if (correlatedPinPublication) resource.pinPublicationPending = true;
       count++;
@@ -772,7 +903,7 @@ export class NavigationWindowQueries {
     if (navigationIdentitiesEqual(ref, { ...parent, ownerInstanceId: parent.ownerInstanceId ?? (remote ? target.instanceId : undefined) })) return false;
     const key = navigationIdentityKey(remote ? { ...ref, ownerInstanceId: undefined } : ref);
     const dependencies = this.ownerPageProofs.get(page)?.dependencies ?? this.metadataDependencies(page);
-    if (!dependencies || dependencies.threadKeys.includes(key)) return false;
+    if (!dependencies || this.hasThreadDependency(dependencies, key)) return false;
 
     // An old baseline can only nominate an apparently offscreen notice for
     // verification. The replacement may add this child or count it through
@@ -813,7 +944,15 @@ export class NavigationWindowQueries {
     const page = candidate?.state.page;
     const dependencies = page?.coverage.state === "complete"
       ? candidate?.ownerProof?.dependencies ?? this.metadataDependencies(page) : undefined;
-    const match = dependencies?.threadKeys.find((key) => batches.has(key));
+    const members = dependencies && this.sharedProjectMembership(dependencies.threadKeys);
+    let match: string | undefined;
+    if (members) {
+      // Preserve the diagnostic attribution to the first matching key in
+      // the owner's sorted project basis, even when the notices arrived out of order.
+      for (const key of batches.keys()) if (members.has(key) && (match === undefined || key < match)) match = key;
+    } else {
+      match = dependencies?.threadKeys.find((key) => batches.has(key));
+    }
     const batch = match === undefined ? batches.values().next().value : batches.get(match);
     const reason = match !== undefined ? "thread-dependency" : dependencies ? "proof-excludes"
       : page && page.coverage.state !== "complete" ? "partial-coverage" : "missing-proof";
@@ -878,20 +1017,29 @@ export class NavigationWindowQueries {
     const anchor = resource.anchor;
     if (request.query.kind !== "directory" || anchor?.kind !== "thread") return false;
     const params = event.notification.params as { sourceMethod?: string; threadId?: string; instanceId?: string; pinned?: boolean;
-      anchorChanges?: NavigationIdentity[] };
+      anchorChanges?: NavigationIdentity[]; threadIds?: unknown };
     const method = event.notification.method === "navigation/invalidated" ? params.sourceMethod : event.notification.method;
     const viewerPin = method === "navigation/remoteThreadPins/changed";
     const pinned = viewerPin ? params.pinned : method === "thread/pin/added" ? true
       : method === "thread/pin/removed" ? false : undefined;
-    if (pinned === undefined || !params.threadId
-      || request.query.roots !== (pinned ? "unpinned" : "pinned")) return false;
+    // Settle moves a row between Settled and the rest the same way. A row in
+    // a page split by Settle is there because of its settle state, so a
+    // change in either direction takes it out: no direction is needed, which
+    // a peer's invalidation does not carry.
+    const settledChange = method === "thread/settled/updated";
+    const leaves = pinned !== undefined ? request.query.roots === (pinned ? "unpinned" : "pinned")
+      : settledChange && request.query.settled !== undefined;
+    if (!leaves || !params.threadId) return false;
     // Owner pins never change a mounted thread's viewer-owned rank.
     if (!federationTargetsEqual(request.federationTarget, event.federationTarget)
       || (viewerPin && (request.federationTarget?.scope === "remote" || !params.instanceId))) return false;
     const ref = { backend: event.backend, threadId: params.threadId,
       ownerInstanceId: viewerPin ? params.instanceId
         : event.federationTarget?.scope === "remote" ? event.federationTarget.instanceId : undefined };
-    const moved = viewerPin && params.anchorChanges?.length ? params.anchorChanges : [ref];
+    const settledIds = settledChange && Array.isArray(params.threadIds)
+      ? params.threadIds.filter((threadId): threadId is string => typeof threadId === "string") : [];
+    const moved = viewerPin && params.anchorChanges?.length ? params.anchorChanges
+      : settledIds.length ? settledIds.map((threadId) => ({ ...ref, threadId })) : [ref];
     const moves = (ref: NavigationIdentity) => moved.some((changed) => navigationIdentitiesEqual(changed, ref));
     if (!moves(anchor.ref)) return false;
     const entries = page?.entries ?? [];
@@ -904,7 +1052,7 @@ export class NavigationWindowQueries {
   }
 
   private eventAffectsResource(resource: Resource, event: AgentEvent, directoryScope?: readonly string[],
-    gitRevisions?: NavigationDirectoryGitRevisions): boolean | NavigationSeenReason {
+    gitRevisions?: NavigationDirectoryGitRevisions, activityIndex?: ActivityDirectoryIndex): boolean | NavigationSeenReason {
     const request = resource.value.state.request;
     const params = event.notification.params as { sourceMethod?: unknown; threadId?: unknown; worktreePath?: unknown; directoryKey?: unknown; instanceId?: string;
       rowChanges?: Array<{ backend: AgentEvent["backend"]; threadId: string; ownerInstanceId: string }> };
@@ -970,7 +1118,8 @@ export class NavigationWindowQueries {
       }
     }
     const scopedActivity = method === "turn/started" && directoryScope !== undefined && request.query.kind === "children"
-      && federationTargetsEqual(request.federationTarget, event.federationTarget);
+      && federationTargetsEqual(request.federationTarget, event.federationTarget)
+      && !indexCoversTrayActivity(activityIndex, request, page);
     if ((seen || scopedActivity) && !resource.membershipUncertain && page?.coverage.state === "complete"
       && typeof params?.threadId === "string") {
       const dependencies = this.ownerPageProofs.get(page)?.dependencies ?? this.metadataDependencies(page);
@@ -978,10 +1127,16 @@ export class NavigationWindowQueries {
       const ref = { backend: event.backend, threadId: params.threadId,
         ownerInstanceId: request.federationTarget?.scope === "remote" ? undefined : sourceOwner };
       if (dependencies) {
-        if (dependencies.threadKeys.includes(navigationIdentityKey(ref))) return seen ? "thread-dependency" : true;
+        if (this.hasThreadDependency(dependencies, navigationIdentityKey(ref))) return seen ? "thread-dependency" : true;
         const parent = request.query.kind === "children" && request.query.parent.backend === ref.backend
           && request.query.parent.threadId === ref.threadId && request.query.parent.ownerInstanceId === sourceOwner;
         return parent && (seen ? "parent-or-row" : true);
+      }
+      // A complete tray proves its own rows. Its descriptor counts the whole
+      // project even when the owner could not include the dependency proof.
+      if (request.query.kind === "children" && request.query.directoryKey && page.selectionDirectory) {
+        if (seen && !indexCoversTrayActivity(activityIndex, request, page)) return "selection-directory";
+        if (scopedActivity && directoryScope.includes(request.query.directoryKey)) return true;
       }
     }
     if (request.federationTarget?.scope === "remote" && federationTargetsEqual(request.federationTarget, event.federationTarget)) {
@@ -1001,12 +1156,12 @@ export class NavigationWindowQueries {
       const dependencies = this.metadataDependencies(page);
       if (dependencies && event.federationTarget?.scope !== "remote"
         && method === "navigation/remoteThreadPins/changed" && params.rowChanges && params.instanceId) {
-        return params.rowChanges.some((ref) => dependencies.threadKeys.includes(navigationIdentityKey(ref)));
+        return params.rowChanges.some((ref) => this.hasThreadDependency(dependencies, navigationIdentityKey(ref)));
       }
       if (dependencies && !navigationInvalidationMayChangeMembership(method) && typeof params.threadId === "string") {
         const ref = { backend: event.backend, threadId: params.threadId,
           ownerInstanceId: event.federationTarget?.scope === "remote" ? event.federationTarget.instanceId : undefined };
-        return dependencies.threadKeys.includes(navigationIdentityKey(ref)) && (seen ? "thread-dependency" : true);
+        return this.hasThreadDependency(dependencies, navigationIdentityKey(ref)) && (seen ? "thread-dependency" : true);
       }
     }
     if (request.query.kind === "directory" && directoryScope && !resource.membershipUncertain
@@ -1145,11 +1300,6 @@ export class NavigationWindowQueries {
       && this.resources.get(resource.value.id) === resource;
   }
 
-  private wakeReaders(): void {
-    for (const wake of this.readWaiters) wake();
-    this.readWaiters.clear();
-  }
-
   private canResumeExpansion(budget: ResumeBudget | undefined): boolean {
     return Boolean(budget && budget.reads > 0 && Date.now() < (budget.until ?? Infinity));
   }
@@ -1196,13 +1346,25 @@ export class NavigationWindowQueries {
     }
   }
 
-  private async acquireReadSlot(resource: Resource): Promise<boolean> {
-    while (this.isCurrent(resource) && this.activeReads >= MAX_CONCURRENT_READS) {
-      await new Promise<void>((resolve) => this.readWaiters.add(resolve));
-    }
+  private acquireReadSlot(resource: Resource): boolean | Promise<boolean> {
     if (!this.isCurrent(resource)) return false;
+    if (this.activeReads >= MAX_CONCURRENT_READS) {
+      return new Promise<boolean>((resolve) => this.readWaiters.set(resource, resolve));
+    }
     this.activeReads += 1;
     return true;
+  }
+
+  private releaseReadSlot(): void {
+    // Transfer the occupied slot to the oldest live waiter. Only that
+    // reader wakes, and new demand cannot overtake its reservation.
+    for (const [resource, admit] of this.readWaiters) {
+      this.readWaiters.delete(resource);
+      const current = this.isCurrent(resource);
+      admit(current);
+      if (current) return;
+    }
+    this.activeReads -= 1;
   }
 
   private read(resource: Resource, continuation: boolean, anchor?: NavigationQueryAnchor, fromStart = false,
@@ -1240,6 +1402,7 @@ export class NavigationWindowQueries {
     if (publishLoading) this.publish();
     const promise = Promise.resolve().then(async () => {
       let acquired = false;
+      let placementEpoch = 0;
       // A published range can fold several IPC pages together. Correlate its
       // decision with the last contributing reply, without keeping a reply list.
       let lastReply: ReplyDiagnostic | undefined;
@@ -1252,10 +1415,14 @@ export class NavigationWindowQueries {
       const acceptReply = (next: RetainableState, reply: ReplyDiagnostic | undefined) => {
         const before = resource.value.state.page;
         this.acceptState(resource, next, Boolean(cursor));
+        const page = resource.value.state.page;
+        if (page && page !== before && (started.request.query.kind === "children" || started.request.query.kind === "exact")) {
+          const epoch = cursor && before ? this.placementEpochs.get(before) : placementEpoch;
+          if (epoch !== undefined) this.placementEpochs.set(page, epoch);
+        }
         if (explicitLoadMore) this.sessionExpandedQueries.add(queryKey);
         if (reply === lastReply) lastReply = undefined;
         if (!reply || !navigationListingDiagnostics.isRecording(reply.generation)) return;
-        const page = resource.value.state.page;
         const selectionBefore = before?.selectionDirectory;
         const selection = page?.selectionDirectory;
         const unreadBefore = before?.counts?.unread;
@@ -1272,7 +1439,7 @@ export class NavigationWindowQueries {
       };
       try {
         acquired = await this.acquireReadSlot(resource);
-        if (!acquired) return;
+        if (!acquired || !this.isCurrent(resource)) return;
         const waitMs = Math.max(0, Date.now() - queuedAt);
         // A queued read has made no observation yet. Consume invalidations at
         // dispatch; only events after this point require a replacement read.
@@ -1292,6 +1459,7 @@ export class NavigationWindowQueries {
         }
         resource.invalidated = false;
         resource.refreshAfterPending = false;
+        placementEpoch = this.nextDiagnosticBatch;
         if (started.request.consumer === "main-sidebar" && resource.membershipUncertain) {
           resource.membershipRead = { paths: new Set() };
         }
@@ -1337,6 +1505,13 @@ export class NavigationWindowQueries {
               cause: diagnostic.cause, caller: diagnostic.caller, trigger: diagnostic.trigger, invalidations: diagnostic.invalidations,
               cursor: Boolean(request.cursor), rows, waitMs };
             const generation = navigationListingDiagnostics.recordingGeneration;
+            const replyDiagnostic = (page: NavigationQueryPage): ReplyDiagnostic | undefined => navigationListingDiagnostics.isRecording(generation)
+              ? { generation, logical: diagnostic.logical, attempt: diagnostic.attempt, ...navigationDiagnosticPageShape(page) } : undefined;
+            const assertCurrentRead = (page: NavigationQueryPage) => {
+              if (this.isCurrent(resource) && resource.value.state.pendingSequence === started.pendingSequence) return;
+              lastReply = replyDiagnostic(page);
+              throw READ_OVERTAKEN;
+            };
             navigationListingDiagnostics.record({ ...attemptFields, phase: "dispatch" });
             let page: NavigationQueryPage;
             try {
@@ -1345,34 +1520,38 @@ export class NavigationWindowQueries {
               const delta = request.consumer === "main-sidebar" && !request.cursor;
               const sent = { ...request, pageSize: rows, diagnostic: { ...diagnostic },
                 ...(delta ? { windowPageBase: baseline ? wireBase!.token : "" } : {}),
+                ...(delta && request.query.kind === "children" && request.query.directoryKey
+                  && request.federationTarget?.scope !== "remote" && this.api.getNavigationProjectProof
+                  ? { windowProjectProofView: this.projectProofView ??= crypto.randomUUID() } : {}),
                 ...(charged && budget?.until !== undefined ? { deadlineAt: Math.min(request.deadlineAt ?? Infinity, budget.until) } : {}),
                 readReason: continuation ? "continuation" : explicitAnchor || fromStart ? "rebaseline" : reason,
               } satisfies NavigationQueryRequest;
-              page = await this.api.getNavigationQueryPage!(sent, resource.token);
-              if (page.windowPagePatch) {
-                const { token } = page.windowPagePatch;
-                const expanded = expandWindowNavigationPage(page, baseline, wireBase?.token);
-                if (expanded) {
-                  page = expanded;
-                  resource.wireBase = rememberWindowPage(page, token);
-                } else {
-                  resource.wireBase = undefined;
-                  const fresh = await this.api.getNavigationQueryPage!({ ...sent, completeBaselineRevision: undefined,
-                    retainedRange: undefined, windowPageBase: undefined }, resource.token);
-                  const full = expandWindowNavigationPage(fresh);
-                  if (!full || full.unchanged || full.rangeUnchanged) throw new Error("Navigation owner did not return a fresh page.");
-                  page = full;
-                  if (fresh.windowPagePatch) resource.wireBase = rememberWindowPage(page, fresh.windowPagePatch.token);
-                }
+              const wire = await this.api.getNavigationQueryPage!(sent, resource.token);
+              assertCurrentRead(wire);
+              const withProof = wire.windowProjectProof && sent.windowProjectProofView
+                ? await this.expandProjectProof(wire, sent.windowProjectProofView) : wire;
+              assertCurrentRead(withProof ?? wire);
+              const expanded = withProof && expandWindowNavigationPage(withProof, baseline, wireBase?.token);
+              if (expanded) {
+                page = expanded;
+                if (wire.windowPagePatch) resource.wireBase = rememberWindowPage(page, wire.windowPagePatch.token);
+              } else {
+                resource.wireBase = undefined;
+                const fresh = await this.api.getNavigationQueryPage!({ ...sent, completeBaselineRevision: undefined,
+                  retainedRange: undefined, windowPageBase: undefined, windowProjectProofView: undefined }, resource.token);
+                assertCurrentRead(fresh);
+                const full = expandWindowNavigationPage(fresh);
+                if (!full || full.unchanged || full.rangeUnchanged || full.windowProjectProof) throw new Error("Navigation owner did not return a fresh page.");
+                page = full;
+                if (fresh.windowPagePatch) resource.wireBase = rememberWindowPage(page, fresh.windowPagePatch.token);
               }
               navigationListingDiagnostics.record({ ...attemptFields, phase: "settled", outcome: "ok", durationMs: Math.max(0, Date.now() - sentAt) }, generation);
             } catch (error) {
-              navigationListingDiagnostics.record({ ...attemptFields, phase: "settled", outcome: "error", durationMs: Math.max(0, Date.now() - sentAt) }, generation);
+              navigationListingDiagnostics.record({ ...attemptFields, phase: "settled", outcome: error === READ_OVERTAKEN ? "ok" : "error",
+                durationMs: Math.max(0, Date.now() - sentAt) }, generation);
               throw error;
             }
-            lastReply = navigationListingDiagnostics.isRecording(generation)
-              ? { generation, logical: diagnostic.logical, attempt: diagnostic.attempt, ...navigationDiagnosticPageShape(page) }
-              : undefined;
+            lastReply = replyDiagnostic(page);
             if (this.pageBytes(page) <= NAVIGATION_QUERY_MAX_RESULT_BYTES) return page;
             discardReply();
             // One row over the budget is the owner's own error to raise.
@@ -1539,6 +1718,7 @@ export class NavigationWindowQueries {
         resource.membershipUncertain = false;
         resource.prAttachmentsUncertain = false;
       } catch (error) {
+        if (error === READ_OVERTAKEN) return;
         if (explicitLoadMore && loadedRows(resource.value.state.page) <= restoringBeforeRead) {
           resource.expandedRows = previousExpandedRows;
         }
@@ -1555,10 +1735,7 @@ export class NavigationWindowQueries {
           && (!resource.refreshAfterPending || resource.value.state.pendingSequence === started.pendingSequence)) {
           this.finishResume(resource);
         }
-        if (acquired) {
-          this.activeReads -= 1;
-          this.wakeReaders();
-        }
+        if (acquired) this.releaseReadSlot();
         if (resource.pending === promise) resource.pending = undefined;
         if (this.isCurrent(resource)) {
           const repeat = resource.refreshAfterPending;
@@ -1586,6 +1763,7 @@ export class NavigationWindowQueries {
     this.resources.clear();
     this.activePageBytes = 0;
     this.ownerPageProofs.clear();
+    this.projectProofs.clear();
     this.ownerProofBytes = 0;
     this.retained.clear();
     this.publish();

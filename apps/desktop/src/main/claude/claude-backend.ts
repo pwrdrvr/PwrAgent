@@ -1183,6 +1183,13 @@ export class ClaudeBackend {
     if (!live.turn) live.wake.wake();
   }
 
+  /** Wake the query's normal idle exit once any task follow-up has settled. */
+  releaseIdleSession(threadId: string): void {
+    const live = this.sessions.get(threadId);
+    if (!live || live.closing || live.released || this.hasActiveOperation(threadId) || !this.sessionSettled(live)) return;
+    live.wake.wake();
+  }
+
   async readThread(threadId: string, options?: Pick<AppServerReadThreadRequest, "before" | "includeTurns" | "limit"> & {
     importReviews?: (entries: AppServerThreadReviewEntry[]) => readonly string[] | void;
   }): Promise<AppServerThreadReplay> {

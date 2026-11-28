@@ -31,10 +31,11 @@ export function fixtureStores() {
   return mocks;
 }
 
-export function createSource(threads) {
+export function createSource(threads, options = {}) {
   const listeners = new Set();
   const discovered = Promise.withResolvers<void>();
   const listThreads = vi.fn(async () => threads);
+  const navigationDirectoryScope = new NavigationDirectoryScope();
   const registry = {
     listThreads,
     onEvent(listener) {
@@ -49,21 +50,24 @@ export function createSource(threads) {
     withNavigationSubAgentActivity: (rows) => rows,
     getNavigationInputRequestThreadKeys: () => new Set(),
     rememberNavigationVisibilityIndex: vi.fn(),
-    navigationDirectoryScope: new NavigationDirectoryScope(),
+    navigationDirectoryScope,
     getStartupProviderRefreshStatus: () => ({ state: "ready" }),
     isIncompleteThreadList: () => false,
     canonicalizeNavigationPullRequests: async (prs) => prs,
-    getCachedNavigationThread: ({ backend, threadId }) =>
-      threads.find((row) => row.source === backend && row.id === threadId),
+    getCachedNavigationThread: options.cached ?? (({ backend, threadId }) =>
+      threads.find((row) => row.source === backend && row.id === threadId)),
   };
   // The 1.5 releases predate the sidebar-specific owner entry point.
   const load = process.env.AUDIT_LEGACY_OWNER === "1"
     ? navigation.loadLocalNavigationQueryIndex : navigation.loadSidebarNavigationQueryIndex;
   return {
     listThreads,
-    loadIndex: () => load({ registry, callerReason: "renderer-navigation-query", includeStacks: true }),
+    registry,
+    loadIndex: () => load({ ...(options.useDefaultRegistry ? {} : { registry }), callerReason: "renderer-navigation-query", includeStacks: true }),
     emit(backend, method, params) {
-      for (const listener of listeners) listener({ backend, notification: { method, params } });
+      const event = { backend, notification: { method, params } };
+      if (options.fenceMembership) navigationDirectoryScope.invalidate(event);
+      for (const listener of listeners) listener(event);
     },
     async waitForDiscovery() {
       if (process.env.AUDIT_LIVE_INDEX === "1") await discovered.promise;

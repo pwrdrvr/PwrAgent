@@ -76,6 +76,7 @@ const registerComposerDraftIpcHandlersMock = vi.fn();
 const disposeComposerDraftIpcHandlersMock = vi.fn();
 const registerFederationIpcHandlersMock = vi.fn();
 const disposeFederationIpcHandlersMock = vi.fn();
+const disposeThreadTodoIpcHandlersMock = vi.fn();
 const registerStarMapIpcHandlersMock = vi.fn();
 const disposeStarMapIpcHandlersMock = vi.fn();
 const registerPreloadLogIpcHandlersMock = vi.fn();
@@ -445,6 +446,7 @@ vi.mock("../shell/permission-policy", () => ({
 
 vi.mock("../shell/ipc/thread-todos-ipc", () => ({
   registerThreadTodoIpcHandlers: vi.fn(),
+  disposeThreadTodoIpcHandlers: disposeThreadTodoIpcHandlersMock,
 }));
 
 vi.mock("../shell/ipc/thread-pull-request-merge-ipc", () => ({
@@ -1132,6 +1134,7 @@ describe("bootstrapApp", () => {
     disposeComposerDraftIpcHandlersMock.mockReset();
     registerFederationIpcHandlersMock.mockReset();
     disposeFederationIpcHandlersMock.mockReset();
+    disposeThreadTodoIpcHandlersMock.mockReset();
     registerStarMapIpcHandlersMock.mockReset();
     disposeStarMapIpcHandlersMock.mockReset();
     registerPreloadLogIpcHandlersMock.mockReset();
@@ -2967,6 +2970,10 @@ describe("bootstrapApp", () => {
     );
     expect(disposeDesktopMessagingRuntimeMock).toHaveBeenCalledTimes(1);
     expect(disposeDesktopFederationRuntimeMock).toHaveBeenCalledTimes(1);
+    expect(disposeThreadTodoIpcHandlersMock).toHaveBeenCalledOnce();
+    expect(disposeThreadTodoIpcHandlersMock.mock.invocationCallOrder[0]).toBeLessThan(
+      disposeDesktopFederationRuntimeMock.mock.invocationCallOrder[0],
+    );
     expect(closeMcpConnectionGatewayServiceMock).toHaveBeenCalledTimes(1);
     expect(disposeAppStateMock).toHaveBeenCalledTimes(1);
     expect(quitMock).toHaveBeenCalledTimes(1);
@@ -3683,6 +3690,7 @@ vi.mock("../runtime-lease-manager", () => {
 vi.mock("../app-server/desktop-app-server-service", () => {
   const service = {
     archiveThread: appServerArchiveThreadMock,
+    onPrStatusTransition: vi.fn(() => () => undefined),
     setThreadPin: appServerSetThreadPinMock,
     markThreadSeen: appServerMarkThreadSeenMock,
     setThreadParent: vi.fn(),

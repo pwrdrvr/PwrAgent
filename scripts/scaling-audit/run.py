@@ -18,7 +18,7 @@ REVISIONS = json.loads((KIT / "revisions.json").read_text())
 MATCHED = ["navigation", "sqlite", "terminal", "held-auto-fix", "pricing", "federation", "reopen", "stream", "properties"]
 LIVE = "live-threads"
 CI = MATCHED + [LIVE, "token-miser"]
-EXTRA = ["width", "pins", "git", "dispatcher", "incremental"]
+EXTRA = ["width", "pins", "git", "dispatcher", "directory-lifecycle", "incremental"]
 # Exact historical heads for workloads introduced during the investigation.
 HISTORICAL = {
     "main2": ["sqlite"], "pr4589": ["pricing"], "pr4593": ["pricing"], "pr4593new": ["pricing"],
@@ -96,7 +96,7 @@ def run(repo, output, suites, args):
                 stage(folder / "scaling-audit-model.ts", (KIT / "matched-model.ts").read_text())
         if "pricing" in suites or "token-miser" in suites:
             stage(MAIN / "scaling-audit-pricing-rows.ts", (ROOT / MAIN / "pricing-read-counts.ts").read_text())
-        if "navigation" in suites or "sqlite" in suites:
+        if any(name in suites for name in ("navigation", "sqlite", "directory-lifecycle")):
             stage(MAIN / "scaling-audit-navigation-fixture.ts", (KIT / "navigation-fixture.ts").read_text())
             stage(MAIN / "scaling-audit-generate.mjs", (KIT / "generate.mjs").read_text().replace("./shape.json", "./scaling-audit-shape.json"))
             stage(MAIN / "scaling-audit-shape.json", (KIT / "shape.json").read_text())
@@ -111,7 +111,8 @@ def run(repo, output, suites, args):
                    AUDIT_COPIES=str(args.copies), AUDIT_ARCHIVED=str(args.archived),
                    AUDIT_LEGACY_OWNER=str(int(label in ("v150", "v151", "v152"))),
                    AUDIT_LIVE_INDEX=str(int((repo / MAIN.parent / "app-server/live-navigation-index.ts").is_file())),
-                   AUDIT_COUNT_PROJECTION=str(int("navigation" in suites)))
+                   AUDIT_COUNT_PROJECTION=str(int("navigation" in suites)),
+                   AUDIT_DIRECTORY_LIFECYCLE=str(int("directory-lifecycle" in suites)))
         result = subprocess.run(["pnpm", "exec", "vitest", "run", "--config", config, "--maxWorkers=1",
                                  "--testTimeout=180000", "--reporter=json", "--outputFile", str(output / "vitest.json")],
                                 cwd=repo, env=env)

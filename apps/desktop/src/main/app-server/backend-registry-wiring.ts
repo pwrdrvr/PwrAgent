@@ -1,3 +1,4 @@
+import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import { ThreadModelSettings } from "./thread-model-settings";
 import { AcpSessionRuntimeOptions } from "./acp-session-runtime-options";
 import { HeadlessAutomationTurns } from "./headless-automation-turns";
@@ -345,16 +346,6 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         return false;
       }
     });
-  const resolveCodexToolDiscoveryFn = options?.resolveCodexToolDiscovery ?? (() => {
-    try {
-      return settingsService?.resolveCodexToolDiscovery() ?? true;
-    } catch (error) {
-      backendRegistryLog.warn("failed to resolve Codex tool discovery setting", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return true;
-    }
-  });
   const resolveCodexAgentToolsMcpFn = options?.resolveCodexAgentToolsMcp ?? (() => {
     try {
       return settingsService?.resolveCodexAgentToolsMcp() ?? false;
@@ -847,6 +838,11 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             });
           });
         },
+        onBoundedCommandAccountingUpdated: ({ backend, threadId }) => {
+          void ports.publishLocalEvent({ backend, notification: {
+            method: "thread/pricing/updated", params: { threadId, displayInvalidated: true, pricing: { lines: [], summaries: [] } },
+          } }).catch((error) => backendRegistryLog.warn("Could not publish bounded command accounting", { error: String(error) }));
+        },
       },
     );
     const tokenMiserService = new TokenMiserService({
@@ -1038,7 +1034,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
               checkoutMode: ports.resourceCheckoutToolMode(context),
             }, {
               taskMonitorRole: "all",
-              antigravityMcpContext: context.backend === "acp:antigravity" && context.stdioFallback !== true,
+              antigravityMcpContext: usesManagedAcpConnectionGateway(context.backend) && context.stdioFallback !== true,
             }),
           authorizeToolCall: (params) =>
             ports.authorizeAgentToolMcpCall(params),
@@ -1768,7 +1764,6 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     correspondenceStore,
     pendingEnvironmentLaunchStore,
     resolveCodexDefaultModeRequestUserInputFn,
-    resolveCodexToolDiscoveryFn,
     resolveCodexAgentToolsMcpFn,
     resolveDefaultPrAutoDispatchEnabledFn,
     resolveProviderModelDefaultsFn,

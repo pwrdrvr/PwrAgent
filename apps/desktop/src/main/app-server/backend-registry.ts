@@ -75,6 +75,7 @@ import {
   formatAcpCompactCommandPrompt,
   isAcpCompactTurnInput,
 } from "../acp/acp-compact";
+import { usesManagedAcpConnectionGateway } from "../acp/acp-agent-capabilities";
 import { checkAgentAccessRequest, isAgentAccessRefusalMessage } from "../agent-tools/agent-access-ceiling";
 
 
@@ -233,6 +234,7 @@ import {
 } from "../../shared/agent-instruction-delivery";
 import { usageActivityScope } from "./overlay-transcript-entries";
 import { pageNormalizedReplay } from "./thread-replay-pagination";
+import { nextThreadReplayTurn } from "@pwragent/shared/thread-replay-paging";
 import {
   type AcpBackendId,
   type AppServerBackgroundTask,
@@ -613,7 +615,7 @@ import {
   withPwrAgentToolDiscovery,
 } from "../agent-tools/pwragent-tool-search";
 import { buildMcpGatewayToolDefinitions } from "../agent-tools/pwragent-mcp-gateway-tools";
-import { researchToolsOffered, researchToolSurface, type ResearchAgentHandler, type ResearchToolSurface } from "../agent-tools/pwragent-research-agent-tools";
+import type { ResearchAgentHandler } from "../agent-tools/pwragent-research-agent-tools";
 import type { AgentToolCallContext } from "../agent-tools/agent-tool-definition";
 import { agentToolFailure, agentToolSuccess } from "../agent-tools/agent-tool-definition";
 import type { MessagingWorkingUpdatesHandler } from "../agent-tools/messaging-working-updates-agent-tools";
@@ -1725,6 +1727,17 @@ export class DesktopBackendRegistry {
     return this.forgeToolBridge.prepareOperatorPullRequestPolicy(threadId, repository);
   }
 
+  async trackFactoryPullRequest(threadId: string, url: string, fence: { prepareDispatch(): Promise<void>; assertCurrent(): void }): Promise<boolean> {
+    const result = await this.forgeToolBridge.handleAttachThreadPullRequestInspectionRequest(
+      { backend: "codex", threadId, url }, { forgeUrl: true, ...fence },
+    );
+    return result.ok;
+  }
+
+  prepareFactoryStandingForgePolicy(...args: Parameters<ForgeToolBridge["prepareFactoryStandingForgePolicy"]>): Promise<() => void> {
+    return this.forgeToolBridge.prepareFactoryStandingForgePolicy(...args);
+  }
+
   setForgeToolPolicyResolver(resolve: () => ForgeAgentToolPolicy): void {
     this.forgeToolBridge.setForgeToolPolicyResolver(resolve);
   }
@@ -1940,7 +1953,6 @@ export class DesktopBackendRegistry {
    */
   private readonly isCodexBootstrapDeferredFn: () => boolean;
   private readonly resolveCodexDefaultModeRequestUserInputFn: () => boolean;
-  private readonly resolveCodexToolDiscoveryFn: () => boolean;
   private readonly resolveCodexAgentToolsMcpFn: () => boolean;
   private readonly resolveDefaultPrAutoDispatchEnabledFn: () => boolean;
   private readonly resolveProviderModelDefaultsFn: () => Record<
@@ -2000,12 +2012,13 @@ export class DesktopBackendRegistry {
       await this.resolveTokenMiserThreadOverride(caller.backend, caller.threadId),
     );
     return enabled && !this.closed && this.isLiveDynamicToolCall(caller.backend, caller);
-  }, async (caller, command, helper) => {
+  }, async (caller, command, helper, signal) => {
     if (caller.backend === "codex") {
       const supported = await this.withCodexThreadClient(caller.threadId, async (client) =>
         !!client.terminateBackgroundTerminal && (await client.listBackgroundTerminals?.(caller.threadId))?.supported === true);
       if (!supported) throw new Error("This Codex runtime cannot stop an individual captured terminal.");
     }
+    if (signal.aborted || !this.isLiveDynamicToolCall(caller.backend, caller)) return false;
     const response = await this.handleServerRequest(caller.backend, {
       method: "mcpServer/elicitation/request",
       params: {
@@ -2015,9 +2028,15 @@ export class DesktopBackendRegistry {
         message: `Allow Token Miser to retain output from one native shell invocation of ${command}? The command uses the shell's working directory and permissions. Its full output will be available to this turn for up to five minutes.${helper ? ` The command, bounded output, and recent assistant message may be sent to ${helper}.` : ""}`,
         _meta: null,
       },
-    });
+    }, signal);
     return readRecord(response)?.action === "accept";
-  }, (caller) => this.resolveBoundedCommandHelper(caller));
+  }, (caller) => this.resolveBoundedCommandHelper(caller), (delivery) => {
+    try {
+      this.tokenMiserStore?.recordBoundedCommandDelivery(delivery);
+    } catch (error) {
+      backendRegistryLog.warn("Could not record bounded command delivery", { error: String(error) });
+    }
+  });
   private readonly tokenMiserStore?: TokenMiserStore;
   private readonly tokenMiserDiagnostics?: TokenMiserDiagnostics;
   private readonly tokenMiserService?: TokenMiserService;
@@ -2097,7 +2116,6 @@ export class DesktopBackendRegistry {
     this.correspondenceStore = dependencies.correspondenceStore;
     this.pendingEnvironmentLaunchStore = dependencies.pendingEnvironmentLaunchStore;
     this.resolveCodexDefaultModeRequestUserInputFn = dependencies.resolveCodexDefaultModeRequestUserInputFn;
-    this.resolveCodexToolDiscoveryFn = dependencies.resolveCodexToolDiscoveryFn;
     this.resolveCodexAgentToolsMcpFn = dependencies.resolveCodexAgentToolsMcpFn;
     this.resolveDefaultPrAutoDispatchEnabledFn = dependencies.resolveDefaultPrAutoDispatchEnabledFn;
     this.resolveProviderModelDefaultsFn = dependencies.resolveProviderModelDefaultsFn;
@@ -2546,7 +2564,7 @@ export class DesktopBackendRegistry {
       get checkoutHandler() { return current().checkoutHandler; },
       resourceCheckoutToolMode: (thread: { backend: AppServerBackendKind; threadId?: string }) => this.resourceCheckoutToolMode(thread),
       get advertisedResearchHandler() { return current().advertisedResearchHandler; },
-      get mcpResearchHandler() { return current().mcpResearchHandler; },
+      get mcpResearchHandler() { return current().advertisedResearchHandler; },
       isResearchDecisionsReady: () => current().isResearchDecisionsReady(),
       get threadTurnQueue() { return current().threadTurnQueue; },
       get tokenMiserCodeModeGroupingVersion() { return current().tokenMiserCodeModeGroupingVersion; },
@@ -3234,23 +3252,24 @@ export class DesktopBackendRegistry {
     }
   }
 
-  private researchOffered(surface: ResearchToolSurface): boolean {
-    return researchToolsOffered(surface, { enabled: this.researchEnabled(), codexToolDiscovery: this.resolveCodexToolDiscoveryFn });
-  }
-
-  /** The handler for Codex's own dynamic tools. */
   private get advertisedResearchHandler(): ResearchAgentHandler | undefined {
-    return this.researchOffered("codex") ? this.researchHandler : undefined;
+    return this.researchEnabled() ? this.researchHandler : undefined;
   }
 
-  /** The handler for the PwrAgent MCP server that Claude and ACP threads use. */
-  private get mcpResearchHandler(): ResearchAgentHandler | undefined {
-    return this.researchOffered("mcp") ? this.researchHandler : undefined;
-  }
-
-  /** A live turn of any local backend whose tool surface offers research. */
+  /** A live turn of any local backend while Research is enabled. */
   researchContextIsLive(context: AgentToolCallContext): boolean {
-    return this.researchOffered(researchToolSurface(context.backend)) && this.isLiveDynamicToolCall(context.backend, context);
+    return this.researchEnabled() && this.isLiveDynamicToolCall(context.backend, context);
+  }
+
+  async canStartCodexResearch(threadId: string): Promise<boolean> {
+    const thread = { backend: "codex" as const, threadId };
+    if (!this.advertisedResearchHandler || !isAgentToolAdvertisedLocally("research_start")
+      || this.subAgentMonitorService.isTaskMonitorThread(thread)) return false;
+    const overlay = await this.overlayStore.getThreadOverlayState(thread);
+    if (overlay?.codexAgentToolsMcp || overlay?.codexCapabilityToolNames?.includes("research_start")) return true;
+    // Stock runtimes expose no inventory for a frozen catalog. Older overlays
+    // do not attest whether Research was enabled when the thread was created.
+    return await this.withCodexThreadClient(threadId, (client) => this.supportsTokenMiserDynamicToolsResume(client));
   }
 
   async handoffResearchWorker(
@@ -3676,7 +3695,21 @@ export class DesktopBackendRegistry {
   rememberNavigationVisibilityIndex(snapshot: {
     threads: NavigationThreadSummary[];
     directories: NavigationDirectorySummary[];
+  }, edit?: {
+    added: boolean;
+    row: NavigationThreadSummary;
+    directory?: NavigationDirectorySummary;
+    rows: ReadonlyMap<string, NavigationThreadSummary>;
   }): void {
+    if (edit) {
+      const { directory } = edit;
+      if (directory) {
+        this.createdThreadDirectoryVisibility.set(directory.key, this.readCreatedThreadDirectoryVisibility(directory, edit.rows));
+        this.navigationDirectoriesByKey.set(directory.key, directory);
+        getProjectForgeAutomationIndex().rememberLifecycleMembership(directory, buildThreadIdentityKey(edit.row.source, edit.row.id), edit.added);
+      }
+      return;
+    }
     // Key each thread the way `directory.threadKeys` names it. A remote row
     // pinned into a local directory is listed there under its federated key,
     // so keying everything locally made every remote pin invisible to the
@@ -3690,60 +3723,61 @@ export class DesktopBackendRegistry {
         thread,
       ]),
     );
-    this.createdThreadDirectoryVisibility = new Map(
-      snapshot.directories.map((directory) => {
-        const directoryThreadKeys = new Set(directory.threadKeys);
-        let hasPinnedTopLevelThread = false;
-        const rowsByThreadKey = new Map<string, CreatedThreadVisibilityRow>();
-        const rowKeysByLocalKey = new Map<string, string>();
-        for (const threadKey of directory.threadKeys) {
-          const thread = threadsByKey.get(threadKey);
-          if (!thread) continue;
-          // Resolved with the renderer's own rule so "top-level in this
-          // directory" means the same thing on both sides: a parent outside
-          // this directory leaves the row top-level here.
-          const parentKey = resolveThreadParentKey(thread, threadsByKey);
-          const nestedHere = Boolean(
-            parentKey && directoryThreadKeys.has(parentKey),
-          );
-          rowsByThreadKey.set(threadKey, {
-            backend: thread.source,
-            ...(nestedHere ? { parentKey } : {}),
-            pinned: Boolean(thread.pinnedRank),
-            remote: Boolean(thread.federation?.ref),
-            subthreadsCollapsed: thread.subthreadsCollapsed === true,
-            threadId: thread.id,
-          });
-          rowKeysByLocalKey.set(
-            buildThreadIdentityKey(thread.source, thread.id),
-            threadKey,
-          );
-          if (thread.pinnedRank && !nestedHere) {
-            hasPinnedTopLevelThread = true;
-          }
-        }
-        return [
-          directory.key,
-          {
-            key: directory.key,
-            kind: directory.kind,
-            path: directory.path,
-            checkoutPaths: directory.checkoutPaths,
-            directoryThreadsCollapsed:
-              directory.directoryThreadsCollapsed === true,
-            hasPinnedTopLevelThread,
-            rowsByThreadKey,
-            rowKeysByLocalKey,
-          },
-        ];
-      }),
-    );
+    this.createdThreadDirectoryVisibility = new Map(snapshot.directories.map((directory) =>
+      [directory.key, this.readCreatedThreadDirectoryVisibility(directory, threadsByKey)]));
     this.navigationDirectoriesByKey = new Map(
       snapshot.directories.map((directory) => [directory.key, directory]),
     );
     // Forge Automation files each thread under the project this complete
     // scan shows it in, worktrees included.
     getProjectForgeAutomationIndex().rememberDirectories(snapshot.directories);
+  }
+
+  private readCreatedThreadDirectoryVisibility(
+    directory: NavigationDirectorySummary,
+    threadsByKey: ReadonlyMap<string, NavigationThreadSummary>,
+  ): CreatedThreadDirectoryVisibility {
+    const directoryThreadKeys = new Set(directory.threadKeys);
+    let hasPinnedTopLevelThread = false;
+    const rowsByThreadKey = new Map<string, CreatedThreadVisibilityRow>();
+    const rowKeysByLocalKey = new Map<string, string>();
+    for (const threadKey of directory.threadKeys) {
+      const thread = threadsByKey.get(threadKey);
+      if (!thread) continue;
+      // Resolved with the renderer's own rule so "top-level in this
+      // directory" means the same thing on both sides: a parent outside
+      // this directory leaves the row top-level here.
+      const parentKey = resolveThreadParentKey(thread, threadsByKey);
+      const nestedHere = Boolean(
+        parentKey && directoryThreadKeys.has(parentKey),
+      );
+      rowsByThreadKey.set(threadKey, {
+        backend: thread.source,
+        ...(nestedHere ? { parentKey } : {}),
+        pinned: Boolean(thread.pinnedRank),
+        remote: Boolean(thread.federation?.ref),
+        subthreadsCollapsed: thread.subthreadsCollapsed === true,
+        threadId: thread.id,
+      });
+      rowKeysByLocalKey.set(
+        buildThreadIdentityKey(thread.source, thread.id),
+        threadKey,
+      );
+      if (thread.pinnedRank && !nestedHere) {
+        hasPinnedTopLevelThread = true;
+      }
+    }
+    return {
+      key: directory.key,
+      kind: directory.kind,
+      path: directory.path,
+      checkoutPaths: directory.checkoutPaths,
+      directoryThreadsCollapsed:
+        directory.directoryThreadsCollapsed === true,
+      hasPinnedTopLevelThread,
+      rowsByThreadKey,
+      rowKeysByLocalKey,
+    };
   }
 
   async publishLocalEvent(event: AgentEvent): Promise<void> {
@@ -6720,10 +6754,8 @@ export class DesktopBackendRegistry {
       throw new Error(`ACP session not found: ${request.threadId}`);
     }
 
-    const replay = pageNormalizedReplay(
-      await this.acpBackend.readReplay(backend, request.threadId),
-      { ...request, backend },
-    );
+    const providerReplay = await this.acpBackend.readReplay(backend, request.threadId);
+    const replay = pageNormalizedReplay(providerReplay, { ...request, backend });
     const overlay = await this.overlayStore.getThreadOverlayState({
       backend,
       threadId: request.threadId,
@@ -6833,14 +6865,32 @@ export class DesktopBackendRegistry {
       backend,
       threadId: request.threadId,
     });
+    const captureState = backend === "acp:antigravity" && request.includeAccounting === true
+      ? await this.readCaptureTokenMiserState(backend, request.threadId)
+      : undefined;
+    const source = { backend, threadId: request.threadId };
+    let transcript = replayWithReviewMetadata;
+    if (appendTranscriptOverlays && this.correspondenceStore.hasRecords(source)) {
+      // A cold older page needs the next turn to bound inter-turn sends, even
+      // when the caller requests only transcript content.
+      const following = request.before !== undefined && transcript.entries.length
+        ? nextThreadReplayTurn(providerReplay, request.before)
+        : undefined;
+      const turnIds = new Set(transcript.entries.flatMap((entry) => entry.turn ? [entry.turn.id] : []));
+      if (following) turnIds.add(following.id);
+      const timings = await this.overlayStore.readThreadTurnTimings?.({ ...source, turnIds: [...turnIds] }) ?? [];
+      transcript = this.correspondenceStore.appendToReplay(
+        source, transcript, undefined, following ? [following, ...timings] : timings, request,
+      );
+    }
     return {
       backend,
       fetchedAt: Date.now(),
       ...(pricing ? { pricing } : {}),
       threadId: request.threadId,
-      ...(overlay?.tokenMiserEnabled !== undefined
+      ...(captureState ?? (overlay?.tokenMiserEnabled !== undefined
         ? { tokenMiserEnabled: overlay.tokenMiserEnabled }
-        : {}),
+        : {})),
       ...(overlay?.monitorJobSuggestionsEnabled !== undefined
         ? { monitorJobSuggestionsEnabled: overlay.monitorJobSuggestionsEnabled }
         : {}),
@@ -6849,7 +6899,7 @@ export class DesktopBackendRegistry {
       ...(replayWithReviewMetadata.threadStatus
         ? { threadStatus: replayWithReviewMetadata.threadStatus }
         : {}),
-      replay: replayWithReviewMetadata,
+      replay: transcript,
     };
   }
 
@@ -8291,7 +8341,7 @@ export class DesktopBackendRegistry {
     )) {
       await this.threadUsageLedger.repairTokenMiserHistory(request.threadId);
     }
-    const pricingOverlay = resource === "pricing" && backend === "codex" ? this.threadUsageLedger.pricingPageOverlay(request.threadId) : undefined;
+    const pricingOverlay = resource === "pricing" ? this.threadUsageLedger.pricingPageOverlay(request.threadId, backend) : undefined;
     const pricingHistoryPage = resource === "pricing" && (backend !== "codex" || pricingOverlay)
       ? await this.overlayStore.readThreadPricingPage?.({
           backend, threadId: request.threadId, ...threadDisplayRange(request.display),
@@ -8465,7 +8515,18 @@ export class DesktopBackendRegistry {
         { backend, threadId: request.threadId }, withOrigins, undefined, [], request,
       );
       const pendingRequest = this.getPendingRequestForThread({ backend, threadId: request.threadId });
-      return { backend, threadId: request.threadId, fetchedAt: Date.now(), replay, pendingRequest, threadStatus: replay.threadStatus };
+      const target = { backend, threadId: request.threadId };
+      const [pricing, toolAccounting, captureState] = request.includeAccounting !== false
+        && (request.includeAllToolInvocations || request.includeAccounting === true)
+        ? await Promise.all([
+          this.threadUsageLedger.readThreadPricingWithLiveTokenMiser(target),
+          this.overlayStore.readThreadToolAccounting({ ...target, includeAllInvocations: request.includeAllToolInvocations })
+            .then((accounting) => this.threadUsageLedger.withTokenMiserAccounting({ ...target, accounting })),
+          request.includeAccounting === true ? this.readCaptureTokenMiserState(backend, request.threadId) : undefined,
+        ])
+        : [];
+      return { ...target, fetchedAt: Date.now(), replay, pendingRequest, threadStatus: replay.threadStatus,
+        ...captureState, ...(pricing ? { pricing } : {}), ...(toolAccounting ? { toolAccounting } : {}) };
     }
     if (isAcpBackendId(backend)) {
       const response = await this.readAcpThread(request, backend);
@@ -8473,16 +8534,7 @@ export class DesktopBackendRegistry {
         response.replay.entries.filter((entry): entry is AppServerThreadReviewEntry => entry.type === "review"));
       return {
         ...response,
-        replay: request.includeTurns === false
-          ? response.replay
-          : anchorReplayTurnUsage(this.correspondenceStore.appendToReplay(
-              { backend, threadId: request.threadId },
-              response.replay,
-              undefined,
-              response.pricing?.lines.flatMap((line) => line.scope === "turn" && line.turnId
-                ? [{ id: line.turnId, startedAt: line.startedAt, completedAt: line.completedAt }] : []),
-              { before: request.before, limit: request.limit },
-            )),
+        replay: request.includeTurns === false ? response.replay : anchorReplayTurnUsage(response.replay),
         readDurationMs: Math.max(0, Math.round(performance.now() - readStartedAt)),
       };
     }
@@ -9756,7 +9808,7 @@ export class DesktopBackendRegistry {
           revoke: () => registration.revokeUnbound?.(),
         }])
       : Promise.resolve([]));
-    const deferAcpConnections = backend === "acp:antigravity";
+    const deferAcpConnections = usesManagedAcpConnectionGateway(backend);
     const connectionPreparation = resources.registerConnections(backend === "codex" || (isAcpBackendId(backend) && !deferAcpConnections)
       ? this.threadMcpConnections.registerMcpConnections(mcpConnectionIds, undefined, backend)
       : Promise.resolve([]));
@@ -9766,7 +9818,7 @@ export class DesktopBackendRegistry {
       : Promise.resolve(undefined));
     const resolvedDynamicTools =
       backend === "codex" && !useAgentToolsMcp
-        ? withPwrAgentToolDiscovery(buildCodexParentDynamicToolSpecs(agentToolCatalogs), this.resolveCodexToolDiscoveryFn())
+        ? withPwrAgentToolDiscovery(buildCodexParentDynamicToolSpecs(agentToolCatalogs))
         : undefined;
     // Custom MCP servers can report READY without Codex exposing their tools
     // to the model. Keep the dynamic PDF surface as the compatible fallback.
@@ -11379,13 +11431,15 @@ export class DesktopBackendRegistry {
     return results.filter(Boolean).length;
   }
 
-  /** Resolves once none of these turns is running, or at the deadline. */
+  /** Resolves once no targeted thread has a registered turn, or at the deadline. */
   async waitForQuietRestartTurns(
     targets: readonly QuietRestartTarget[],
     timeoutMs: number,
   ): Promise<"ended" | "deadline"> {
-    const running = () => targets.some((target) =>
-      this.getActiveTurnForThread(target)?.turnId === target.turnId);
+    // A target names one turn to steer. Its thread can have other live turns.
+    // Match the unregister notification's lifetime: Codex retains execution
+    // metadata past unregister while it delivers the terminal event.
+    const running = () => targets.some((target) => this.context.turnState.hasRegisteredTurnForThread(target));
     if (!running()) return "ended";
     let timer: ReturnType<typeof setTimeout> | undefined;
     let unsubscribe: (() => void) | undefined;
@@ -12281,6 +12335,88 @@ export class DesktopBackendRegistry {
     threadId: string;
   }): boolean {
     return this.threadHasActiveTurn(params.threadId, params.backend);
+  }
+
+  /**
+   * Why Settle must wait, by this owner's own records: a live turn (where an
+   * approval or question also waits) or a queued send. Settle never stops
+   * or cancels either.
+   */
+  threadSettleBusy(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): "running" | "queued" | undefined {
+    if (this.threadHasActiveTurn(params.threadId, params.backend)) return "running";
+    if (this.threadTurnQueue.getQueuedEntries(params).length > 0) return "queued";
+    return undefined;
+  }
+
+  /**
+   * Release the thread's idle session after Settle. The next turn can resume
+   * the thread. Check again here because work can arrive after Settle commits.
+   */
+  async releaseSettledThreadSession({ backend, threadId }: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Promise<void> {
+    const ref = { backend, threadId };
+    const isBusy = () => this.closed
+      || this.shutdownRequested
+      || this.threadSettleBusy(ref) !== undefined
+      || this.threadTurnQueue.hasDispatchInFlight(ref)
+      || this.getPendingRequestForThread(ref) !== undefined;
+    try {
+      if (backend === "codex") {
+        await this.codexRuntimeSupervisor.releaseCodexThreadNow(threadId, isBusy);
+      } else if (isAcpBackendId(backend)) {
+        await this.acpBackend.closeSettledSession(backend, threadId, isBusy, async () =>
+          (await this.overlayStore.getThreadOverlayState(ref))?.settledAt !== undefined);
+      } else if (backend === "claude" && !isBusy()) {
+        this.claudeBackend.releaseIdleSession(threadId);
+      }
+    } catch (error) {
+      backendRegistryLog.warn("settled thread session release failed", {
+        backend, threadId, error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /**
+   * Any turn start returns a settled thread to its project's sidebar, whoever
+   * starts it. A sub-thread's turn also returns each settled ancestor, so the
+   * working thread is never filed away in a settled tray; a working thread
+   * moved under a settled one does the same. The walk follows
+   * this owner's parent links, stops at a peer's parent, a cycle or the
+   * 32-level group budget, and clears every flag in one commit.
+   */
+  async unsettleThreadAndAncestors(backend: AppServerBackendKind, threadId: string): Promise<void> {
+    try {
+      const settled: Array<{ backend: AppServerBackendKind; threadId: string }> = [];
+      const seen = new Set<string>();
+      let current: { backend: AppServerBackendKind; threadId: string } | undefined = { backend, threadId };
+      while (current && seen.size < 32 && !seen.has(buildThreadIdentityKey(current.backend, current.threadId))) {
+        seen.add(buildThreadIdentityKey(current.backend, current.threadId));
+        const overlay = await this.overlayStore.getThreadOverlayState(current);
+        if (overlay?.settledAt !== undefined) settled.push(current);
+        current = overlay?.parentThreadId && !overlay.parentThreadInstanceId
+          ? { backend: overlay.parentThreadBackend ?? current.backend, threadId: overlay.parentThreadId }
+          : undefined;
+      }
+      if (!settled.length) return;
+      const changed = this.overlayStore.setThreadsSettled({ threads: settled, settled: false, at: Date.now() });
+      // One commit, one announcement per provider for the whole tray.
+      for (const changedBackend of new Set(changed.map((thread) => thread.backend))) {
+        const threadIds = changed.filter((thread) => thread.backend === changedBackend).map((thread) => thread.threadId);
+        await this.publishLocalEvent({ backend: changedBackend, notification: {
+          method: "thread/settled/updated",
+          params: { threadId: threadIds[0]!, ...(threadIds.length > 1 ? { threadIds } : {}) },
+        } });
+      }
+    } catch (error) {
+      backendRegistryLog.warn("unsettling a working thread's tray failed", {
+        backend, threadId, error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   private getPendingTurnForThread(params: {
@@ -17738,18 +17874,9 @@ export class DesktopBackendRegistry {
 
     this.codexRuntimeSupervisor.rejectPendingInvalidIdRecoveriesForShutdown();
     const recoveryDrain = this.codexRuntimeSupervisor.invalidIdRecoveryDrain;
-    const resources = [
+    const providers = [
       { name: "acp", close: () => this.acpBackend.close() },
       { name: "claude", close: () => this.claudeBackend.close() },
-      {
-        name: "codex-protocol-capture",
-        close: () => this.codexProtocolCaptureSession?.close(),
-      },
-      { name: "pdf-mcp", close: () => this.pdfToolMcpServer?.close() },
-      {
-        name: "token-miser-hook-bridge",
-        close: () => this.tokenMiserHookBridge?.close(),
-      },
       {
         name: "codex",
         close: async () => {
@@ -17763,18 +17890,48 @@ export class DesktopBackendRegistry {
           }
         },
       },
+    ];
+    const providersClosed = Promise.allSettled(
+      providers.map((provider) => Promise.resolve().then(provider.close)),
+    );
+    const resources = [
+      {
+        name: "codex-protocol-capture",
+        close: () => this.codexProtocolCaptureSession?.close(),
+      },
+      {
+        name: "token-miser-hook-bridge",
+        close: () => this.tokenMiserHookBridge?.close(),
+      },
+      // Providers may send their final MCP session DELETE while closing.
+      {
+        name: "pdf-mcp",
+        close: async () => {
+          await providersClosed;
+          await this.pdfToolMcpServer?.close();
+        },
+      },
+      {
+        name: "agent-tool-mcp",
+        close: async () => {
+          await providersClosed;
+          await this.agentToolMcpServer?.close();
+        },
+      },
       { name: "bounded-command-capture", close: () => this.boundedCommandCapture.close() },
       ...this.captureStores.splice(0).map((store, index) => ({
         name: `capture-${index}`,
         close: () => store.close(),
       })),
     ];
-    const results = await Promise.allSettled(
+    const resourcesClosed = Promise.allSettled(
       resources.map((resource) => Promise.resolve().then(resource.close)),
     );
+    const results = [...await providersClosed, ...await resourcesClosed];
+    const names = [...providers, ...resources].map((resource) => resource.name);
     const failures = results.flatMap((result, index) =>
       result.status === "rejected"
-        ? [{ name: resources[index].name, reason: result.reason }]
+        ? [{ name: names[index], reason: result.reason }]
         : [],
     );
     // Producers are now closed and previously admitted observations drained.
@@ -18341,14 +18498,13 @@ export class DesktopBackendRegistry {
   private async buildCodexParentDynamicTools(
     tokenMiserEnabled: boolean,
     options: {
-      discoveryEnabled?: boolean;
       eagerTools?: ReadonlySet<string>;
       caller?: import("@pwragent/shared/contracts/app-tools").PwrAgentAppManagementContext;
       jobMonitorCreationEnabled?: boolean;
       tokenMiserOverride?: boolean;
     } = {},
   ): Promise<CodexDynamicToolSpec[]> {
-    const { caller, discoveryEnabled = this.resolveCodexToolDiscoveryFn(), eagerTools } = options;
+    const { caller, eagerTools } = options;
     const jobMonitorCreationEnabled = options.jobMonitorCreationEnabled ?? (caller?.threadId
       ? await this.isJobMonitorCreationEnabled({ backend: "codex", threadId: caller.threadId, turnId: caller.turnId })
       : true);
@@ -18385,7 +18541,7 @@ export class DesktopBackendRegistry {
         checkoutHandler: this.checkoutHandler,
         checkoutMode: this.resourceCheckoutToolMode({ backend: "codex", threadId: caller?.threadId }),
       }, { jobMonitorCreationEnabled }),
-    ), discoveryEnabled, eagerTools);
+    ), eagerTools);
     // Tool search reads this catalog too, so it must not name refused tools.
     const allowlist = localAgentToolAllowlist();
     return allowlist ? filterAdvertisedAgentTools(allowlist, tools) : tools;
@@ -18402,12 +18558,8 @@ export class DesktopBackendRegistry {
     if (!(await this.supportsTokenMiserDynamicToolsResume(params.client))) {
       return undefined;
     }
-    const discoveryEnabled = this.resolveCodexToolDiscoveryFn();
     return this.buildCodexParentDynamicTools(params.tokenMiserEnabled, {
-      discoveryEnabled,
-      eagerTools: discoveryEnabled
-        ? await this.resolveEagerPwrAgentTools(params.threadId)
-        : undefined,
+      eagerTools: await this.resolveEagerPwrAgentTools(params.threadId),
       caller: { backend: "codex", threadId: params.threadId },
       jobMonitorCreationEnabled: await this.isJobMonitorCreationEnabled({ backend: "codex", threadId: params.threadId, turnId: params.turnId }),
     });
@@ -21392,8 +21544,6 @@ export class DesktopBackendRegistry {
         return toDynamicToolResponse({ ok: false, code: "forbidden", message: "Job Monitors may use only their lifecycle, read-only forge and MCP gateway tools." });
       }
     }
-    // Keep dispatch available after disabling the experiment: older runtimes
-    // can retain the previously advertised schema until a new thread starts.
     const toolSearchRouter = new AgentToolRouter([buildPwrAgentToolSearchDefinition([])]);
     if (hostToolCall && toolSearchRouter.acceptsDynamicToolCall(hostToolCall)) {
       if (backend !== "codex" || !this.isLiveDynamicToolCall(backend, hostToolCall)) {
@@ -21406,7 +21556,6 @@ export class DesktopBackendRegistry {
       const tokenMiserEnabled = await this.isTokenMiserDynamicToolCallEnabled(backend, hostToolCall);
       const router = new AgentToolRouter([buildPwrAgentToolSearchDefinition(
         await this.buildCodexParentDynamicTools(tokenMiserEnabled, {
-          discoveryEnabled: false,
           caller: { backend, threadId: hostToolCall.threadId, turnId: hostToolCall.turnId },
         }),
         tokenMiserEnabled ? this.tokenMiserStore : undefined,
@@ -21454,6 +21603,7 @@ export class DesktopBackendRegistry {
       return await tokenMiserRouter.handleDynamicToolCall({
         backend,
         call: hostToolCall,
+        signal,
       });
     }
     const managedReviewLedgerRouter = buildManagedReviewLedgerToolRouter(
@@ -21719,14 +21869,29 @@ export class DesktopBackendRegistry {
       requestId: routedRequest.params.requestId,
     });
 
-    if (signal?.aborted) return { decision: "cancel" };
+    const cancellation = { action: "cancel" as const, content: null, _meta: null };
+    if (signal?.aborted) return request.method === "mcpServer/elicitation/request"
+      ? cancellation : { decision: "cancel" };
+    let cancelElicitation: (() => void) | undefined;
     const response = await new Promise<SubmitServerRequestRequest["response"]>((resolve, reject) => {
-      this.pendingServerRequests.set(key, {
+      const pending: PendingServerRequest = {
         backend: routedBackend,
         notification: routedRequest,
         resolve,
         reject,
-      });
+      };
+      this.pendingServerRequests.set(key, pending);
+      if (signal && request.method === "mcpServer/elicitation/request") {
+        cancelElicitation = () => {
+          if (this.pendingServerRequests.get(key) !== pending) return;
+          void this.submitServerRequest({
+            backend: routedBackend, threadId: routedRequest.params.threadId,
+            turnId: routedRequest.params.turnId ?? undefined, requestId: routedRequest.params.requestId,
+            response: cancellation,
+          }).catch((error) => backendRegistryLog.warn("Could not withdraw elicitation", { error: String(error) }));
+        };
+        signal.addEventListener("abort", cancelElicitation, { once: true });
+      }
 
       void this.emit({
         backend: routedBackend,
@@ -21743,6 +21908,8 @@ export class DesktopBackendRegistry {
           },
         );
       });
+    }).finally(() => {
+      if (cancelElicitation) signal?.removeEventListener("abort", cancelElicitation);
     });
     if (request.method !== "mcpServer/elicitation/request") return response;
     return await this.threadMcpConnections.settleMcpProjectToolApprovalChoice(response, projectOffer);
@@ -21822,6 +21989,14 @@ export class DesktopBackendRegistry {
 
   private boundedCommandsEnabled(override?: boolean): boolean {
     return this.resolveTokenMiserBoundedCommands() && (override ?? this.resolveTokenMiserDefaultEnabledFn());
+  }
+
+  private async readCaptureTokenMiserState(backend: "claude" | "acp:antigravity", threadId: string) {
+    const override = await this.resolveTokenMiserThreadOverride(backend, threadId);
+    return {
+      tokenMiserEnabled: process.platform !== "win32" && this.boundedCommandsEnabled(override),
+      ...(override !== undefined ? { tokenMiserOverride: override } : {}),
+    };
   }
 
   private resolveTokenMiserEnabledForOverride(
@@ -23871,6 +24046,13 @@ export class DesktopBackendRegistry {
     if (isTerminal && !event.federationTarget) {
       const turnId = turnIdFromTerminalNotification(notification);
       if (turnId) {
+        try {
+          this.tokenMiserStore?.flushBoundedCommandReads(notification.params.threadId, {
+            backend: event.backend, threadId: notification.params.threadId, turnId,
+          });
+        } catch (error) {
+          backendRegistryLog.warn("Could not persist bounded command reads", { error: String(error) });
+        }
         this.boundedCommandCapture.forgetIntent({ backend: event.backend, threadId: notification.params.threadId, turnId });
         if (this.boundedCommandCapture.pending) {
           const threadId = notification.params.threadId;
@@ -24208,6 +24390,7 @@ export class DesktopBackendRegistry {
         { backend: event.backend, threadId: notification.params.threadId, turnId: turnId },
         codexStartDelivery,
       );
+      if (commitCodexStart) void this.unsettleThreadAndAncestors(event.backend, notification.params.threadId);
       if (isAcpBackendId(event.backend)) {
         backendRegistryLog.info("ACP active turn registered", {
           backend: event.backend,
@@ -24749,7 +24932,7 @@ let registry: DesktopBackendRegistry | null = null;
 
 function codexCapabilityToolNames(catalog: readonly CodexDynamicToolSpec[]): string[] {
   return catalog.flatMap((entry) => entry.type === "namespace" && entry.name === PWRAGENT_TOOL_NAMESPACE
-    ? entry.tools.filter(({ name }) => (ORIENTED_PWRAGENT_TOOLS.has(name) || name === PWRAGENT_TOOL_SEARCH)
+    ? entry.tools.filter(({ name }) => (ORIENTED_PWRAGENT_TOOLS.has(name) || name === PWRAGENT_TOOL_SEARCH || name === "research_start")
         && isAgentToolAdvertisedLocally(name))
       .map(({ name }) => name)
     : []);
