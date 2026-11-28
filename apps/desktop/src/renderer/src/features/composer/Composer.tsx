@@ -471,6 +471,7 @@ import {
 import { useComposerPopoverClamp } from "./useComposerPopoverClamp";
 import { useOwnedComposerDraftStore } from "./useOwnedComposerDraftStore";
 import { useComposerTip } from "./useComposerTip";
+import { useComposerFocusRetention } from "./useComposerFocusRetention";
 import { PendingSpinner } from "../../components/PendingSpinner";
 import { useComposerDictation } from "./useComposerDictation";
 import { ComposerDictationFeedback } from "./ComposerDictationFeedback";
@@ -3518,6 +3519,7 @@ function useComposerController(props: ComposerProps) {
     recentFileAuthorityKeyRef,
     inputRef,
     focusComposerInput,
+    setComposerFormElement,
     inputWrapRef,
     autocompleteListRef,
     activeTurnIdRef,
@@ -3749,6 +3751,11 @@ function useComposerController(props: ComposerProps) {
     // A queued thumbnail's lightbox can close after its row has gone (the
     // message was sent); focus then comes back to the input.
     const focusComposerInput = (): void => inputRef.current?.focus();
+    // A control that removes itself while focused (a review target that
+    // starts the review, Start review, Remove on an attachment) hands the
+    // keyboard back to the input instead of dropping it on <body>.
+    const [composerFormElement, setComposerFormElement] = useState<HTMLFormElement | null>(null);
+    useComposerFocusRetention(composerFormElement, focusComposerInput);
     const inputWrapRef = useRef<HTMLDivElement>(null);
     const autocompleteListRef = useRef<HTMLDivElement>(null);
     const activeTurnIdRef = useRef<string | undefined>(props.activeTurnId);
@@ -4261,6 +4268,7 @@ function useComposerController(props: ComposerProps) {
       recentFileAuthorityKeyRef,
       inputRef,
       focusComposerInput,
+      setComposerFormElement,
       inputWrapRef,
       autocompleteListRef,
       activeTurnIdRef,
@@ -14881,6 +14889,7 @@ function useComposerController(props: ComposerProps) {
               type="button"
               data-review-target={option.target}
               aria-pressed={reviewConfig?.target === option.target}
+              data-composer-focus-home={reviewConfig?.target === option.target ? "" : undefined}
               className={`composer__review-option${reviewConfig?.target === option.target ? " is-active" : ""}`}
               tabIndex={reviewConfig?.target === option.target ? 0 : -1}
               onClick={() => {
@@ -17862,6 +17871,7 @@ function useComposerController(props: ComposerProps) {
     return (
       <>
         <form
+          ref={setComposerFormElement}
           className="composer"
           aria-busy={preparingSend}
           data-composer-implementation="tiptap-wysiwyg-markdown-chips"
