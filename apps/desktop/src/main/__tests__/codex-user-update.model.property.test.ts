@@ -115,6 +115,7 @@ async function replay({ install, initial, ignoresTerm, brewFound, commands }: Sc
   let restarts = 0;
   const published: CodexUserUpdateState[] = [];
 
+  const spawnedFor: Array<{ install: InstallKind; brewFound: boolean; behind: boolean }> = [];
   const spawn: SpawnCodexUpdate = () => {
     const child = new EventEmitter() as FakeChild;
     const stream = (): EventEmitter & { destroy: () => void } =>
@@ -131,12 +132,13 @@ async function replay({ install, initial, ignoresTerm, brewFound, commands }: Sc
     };
     Object.assign(child, { stdout: stream(), stderr: stream(), kill, finished: false });
     children.push(child);
-    // Promise: an installer starts only for a recognized install that is behind.
-    expect({
+    // Recorded, not asserted here: the runner turns a throwing spawn into a
+    // failed run, which would swallow the assertion.
+    spawnedFor.push({
       install,
       brewFound,
       behind: lastAnswer !== undefined && below(target.version, lastAnswer),
-    }).toEqual({ install: "homebrew", brewFound: true, behind: true });
+    });
     const running = children.filter((entry) => !entry.finished).length;
     maxConcurrent = Math.max(maxConcurrent, running);
     return child;
@@ -176,6 +178,10 @@ async function replay({ install, initial, ignoresTerm, brewFound, commands }: Sc
     await flush();
     const state = service.snapshot();
     const run = state.run;
+    // An installer starts only for a recognized install that is behind.
+    for (const spawned of spawnedFor) {
+      expect({ label, ...spawned }).toEqual({ label, install: "homebrew", brewFound: true, behind: true });
+    }
     // One installer at a time, including one a timed-out run left behind.
     expect({ label, concurrentInstallers: maxConcurrent > 1 }).toEqual({ label, concurrentInstallers: false });
     // Phases only move forward within a run.

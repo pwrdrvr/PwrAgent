@@ -460,6 +460,25 @@ describe("review regressions", () => {
     expect(kill.mock.calls).toEqual([["SIGTERM"], ["SIGKILL"]]);
   });
 
+  it("does not time out or signal an installer that exits just before the deadline", async () => {
+    vi.useFakeTimers();
+    const kill = vi.fn((_signal?: NodeJS.Signals) => true);
+    const spawn: SpawnCodexUpdate = () => {
+      const child = new EventEmitter() as ChildProcess;
+      Object.assign(child, { stdout: new PassThrough(), stderr: new PassThrough(), kill });
+      // Exits 0, but a grandchild holds the pipes past the deadline.
+      setTimeout(() => child.emit("exit", 0, null), 99_000);
+      return child;
+    };
+    const result = runCodexUpdateProcess(
+      { file: "/bin/sh", args: [], env: {} },
+      { env: {}, spawn, timeoutMs: 100_000 },
+    );
+    await vi.advanceTimersByTimeAsync(99_000 + 2_000);
+    await expect(result).resolves.toEqual({ exitCode: 0, signal: null, outputTail: "", timedOut: false });
+    expect(kill).not.toHaveBeenCalled();
+  });
+
   it("starts a POSIX installer in its own process group and signals the group", async () => {
     const options: Array<{ detached?: boolean }> = [];
     const spawn: SpawnCodexUpdate = (_file, _args, spawnOptions) => {

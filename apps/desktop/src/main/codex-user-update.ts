@@ -396,6 +396,9 @@ export async function runCodexUpdateProcess(
       finish({ exitCode: null, signal: null });
     });
     child.once("exit", (exitCode, signal) => {
+      // An installer that exits on its own did not time out, even if the
+      // drain below runs past the deadline; its process group is gone.
+      if (!timedOut) clearTimeout(timer);
       // 'close' also waits for every holder of the pipes; give the output a
       // moment to drain, then settle on the exit status regardless.
       if (drainTimer) clearTimeout(drainTimer);
@@ -610,7 +613,8 @@ export class CodexUserUpdateService {
 
   private setRun(phase: CodexUserUpdatePhase, patch: Partial<CodexUserUpdateRun> = {}): void {
     if (!this.run) return;
-    const failedPhase = phase === "failed" && this.run.phase !== "failed"
+    // Only a step that was running can be the one that failed.
+    const failedPhase = phase === "failed" && CODEX_USER_UPDATE_ACTIVE_PHASES.has(this.run.phase)
       ? { failedPhase: this.run.phase }
       : {};
     this.run = { ...this.run, ...patch, ...failedPhase, phase, updatedAt: this.now() };
