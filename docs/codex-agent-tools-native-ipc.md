@@ -3,8 +3,9 @@
 [PR #4368](https://github.com/pwrdrvr/PwrAgent/pull/4368) introduced the
 default-off `pwragent_apps` experiment. The owner issued a loopback Streamable
 HTTP URL and a bearer grant for each thread. This follow-up issues a required
-stdio server configuration with an absolute relay command, a private endpoint
-argument, and an environment-scoped registration grant. The owner retains
+stdio server configuration with a process-scoped `pwragent_apps_…` name, an
+absolute relay command, a private endpoint argument, and an environment-scoped
+registration grant. The owner retains
 the MCP catalog, instructions, enumeration, and tool dispatcher. Local
 Claude Code and the verified Antigravity ACP worker can use the same relay on
 macOS. The separate Codex PDF MCP server still uses HTTP.
