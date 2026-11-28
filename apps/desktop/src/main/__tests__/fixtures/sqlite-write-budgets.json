@@ -1,4 +1,5 @@
 {
+  "stock-codex-verified-version": {"commits": 1, "note": "one successful in-place stock Codex verification after installer exit", "observedWalBytes": 4120, "rowsChanged": 1, "statements": 1},
   "factory-publication-create-refusal": {"commits": 2, "note": "One claim and one definitive refusal with a zero-write replay after restart.", "observedWalBytes": 28840, "rowsChanged": 2, "statements": 2},
   "factory-publication-create-recovery": {"commits": 2, "note": "A lost reply uses one claim and one eventual PR binding across concurrency, retry, and restart.", "observedWalBytes": 16480, "rowsChanged": 2, "statements": 2},
   "factory-publication-create": {"commits": 2, "note": "One durable claim and one immutable PR binding, with a zero-write replay after restart.", "observedWalBytes": 28840, "rowsChanged": 2, "statements": 2},

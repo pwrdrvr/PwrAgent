@@ -21,6 +21,7 @@ import { CodexUserUpdateService, type SpawnCodexUpdate } from "../codex-user-upd
  * - one installer at a time;
  * - an installer runs only for a recognized install behind the latest release;
  * - version verification is requested for the command the installer updated;
+ * - a failed probe is reported as a verification failure;
  * - "succeeded" and a Codex restart only when the same command moved forward;
  * - a run leaves "updating" once its installer exits, or times out;
  * - every subscribed window sees the offer a fresh read returns;
@@ -37,7 +38,7 @@ type Command =
   | { kind: "read" }
   | { kind: "answer"; latest: Version | "deferred" | "error" }
   | { kind: "press"; presses: 1 | 2 }
-  | { kind: "exit"; code: 0 | 1; installs: Version | "same"; switchesCommand: boolean }
+  | { kind: "exit"; code: 0 | 1; installs: Version | "same"; switchesCommand: boolean; probeFails: boolean }
   | { kind: "externalUpdate"; version: Version }
   | { kind: "advance"; ms: number };
 
@@ -53,6 +54,7 @@ const command: fc.Arbitrary<Command> = fc.oneof(
     code: fc.constantFrom<0 | 1>(0, 0, 1),
     installs: fc.constantFrom<Version | "same">(...VERSIONS, "same"),
     switchesCommand: fc.boolean(),
+    probeFails: fc.boolean(),
   }) },
   { weight: 1, arbitrary: fc.record({ kind: fc.constant("externalUpdate" as const), version: fc.constantFrom(...VERSIONS) }) },
   { weight: 2, arbitrary: fc.record({
@@ -107,6 +109,7 @@ async function replay({ install, initial, ignoresTerm, brewFound, commands }: Sc
   };
   // What the installer leaves on disk for the original command.
   let diskVersion = initial;
+  let probeFails = false;
   let lastAnswer: Version | undefined;
   const fetches: Array<(value: string | undefined) => void> = [];
   const fetchFailures: Array<(error: Error) => void> = [];
@@ -114,6 +117,7 @@ async function replay({ install, initial, ignoresTerm, brewFound, commands }: Sc
   let maxConcurrent = 0;
   let restarts = 0;
   const verifiedCommands: Array<{ requested: string; updated: string | undefined }> = [];
+  const failedProbes = new Set<number>();
   const published: CodexUserUpdateState[] = [];
 
   const spawnedFor: Array<{ command: string; install: InstallKind; brewFound: boolean; behind: boolean }> = [];
@@ -156,7 +160,13 @@ async function replay({ install, initial, ignoresTerm, brewFound, commands }: Sc
     }),
     refreshTargetVersion: async (command) => {
       verifiedCommands.push({ requested: command, updated: spawnedFor.at(-1)?.command });
-      if (command === target.command) target = { ...target, version: diskVersion };
+      if (command !== target.command) return undefined;
+      if (probeFails) {
+        failedProbes.add(service.snapshot().run!.id);
+        throw new Error("Could not verify Codex");
+      }
+      target = { ...target, version: diskVersion };
+      return diskVersion;
     },
     restartCodex: async () => {
       restarts += 1;
@@ -198,6 +208,11 @@ async function replay({ install, initial, ignoresTerm, brewFound, commands }: Sc
       }
     }
     if (run) lastRunPhase = { id: run.id, phase: run.phase };
+    if (run && failedProbes.has(run.id)) {
+      expect({ label, phase: run.phase, failedPhase: run.failedPhase }).toEqual({
+        label, phase: "failed", failedPhase: "verifying",
+      });
+    }
     // Credit only a real update of the same command, and restart only then.
     if (run?.phase === "succeeded") {
       succeededRuns.add(run.id);
@@ -255,6 +270,7 @@ async function replay({ install, initial, ignoresTerm, brewFound, commands }: Sc
           if (!child) continue;
           child.finished = true;
           if (cmd.code === 0 && cmd.installs !== "same") diskVersion = cmd.installs;
+          probeFails = cmd.probeFails;
           if (cmd.switchesCommand) {
             target = { command: OTHER, version: "0.174.0", managedByPwrAgent: false };
           }
@@ -284,6 +300,21 @@ afterEach(() => {
 });
 
 describe("Codex update service model", () => {
+  it("reports a failed verification when the binary moved forward on disk", async () => {
+    await replay({
+      install: "homebrew",
+      initial: "0.171.0",
+      ignoresTerm: false,
+      brewFound: true,
+      commands: [
+        { kind: "read" },
+        { kind: "answer", latest: "0.174.0" },
+        { kind: "press", presses: 1 },
+        { kind: "exit", code: 0, installs: "0.174.0", switchesCommand: false, probeFails: true },
+      ],
+    });
+  });
+
   // Found by this model: a window's read recomputed the offer after Codex
   // changed outside PwrAgent, but only that window learned of it.
   it("tells every window when one window's read changes the offer", async () => {

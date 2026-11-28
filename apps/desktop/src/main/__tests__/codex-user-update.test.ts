@@ -20,11 +20,17 @@ import {
   type SpawnCodexUpdate,
 } from "../codex-user-update";
 import { RELEASE_FIRST_CHECK_DELAY_MS } from "../github-release-cache";
+import { CodexDiscoveryCoordinator } from "../codex-discovery-coordinator";
 import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
 import { classifyCodexInstaller } from "../settings/codex-version-advisory";
 import { MemoryDesktopSecretStore } from "../settings/desktop-secret-store";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
+import { StateDb } from "../state/state-db";
+import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
+import { DurableConfigSnapshotStore } from "../storage/durable-config-snapshot-store";
+import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
+import { createTempStateDb } from "./sqlite-test-utils";
 
 const ALL_EXECUTABLE = async (): Promise<boolean> => true;
 const NOT_ON_PATH = async (): Promise<string | undefined> => undefined;
@@ -263,6 +269,7 @@ function harness(params: {
     if (target.current && params.versionAfter) {
       target.current = { ...target.current, version: params.versionAfter };
     }
+    return target.current?.version;
   });
   const restartCodex = vi.fn(async () => undefined);
   const states: CodexUserUpdateState[] = [];
@@ -323,7 +330,13 @@ describe("CodexUserUpdateService", () => {
     );
   });
 
-  it("updates and restarts the retained Codex when startup discovery prefers another command", async () => {
+  it.each([
+    ["retains and restarts an in-place upgrade", "updated"],
+    ["reports a timed-out probe as a verification failure", "timed_out"],
+    ["keeps the executable when its version probe reports a missing interpreter", "not_found"],
+    ["rediscovers after the installer removes the retained executable", "removed"],
+    ["rejects stale discovery when the removed executable has no replacement", "no_replacement"],
+  ] as const)("%s when startup discovery prefers another command", async (_label, outcome) => {
     const root = mkdtempSync(path.join(tmpdir(), "pwragent-codex-update-"));
     const configPath = path.join(root, "config.toml");
     const command = path.join(root, "retained-codex");
@@ -334,22 +347,33 @@ describe("CodexUserUpdateService", () => {
     configStore.recordProviderDiscovery("codex", {
       candidates: [retained], selectedCommand: command, selectedVersion: retained.version,
     });
-    const discover = vi.fn(async () => ({
-      candidates: [
-        { ...preferred, executable: true, selected: true },
-        { ...retained, executable: true, selected: false },
-      ],
-      selectedCommand: preferred.command,
-      selectedSource: preferred.source,
-    }));
-    const settings = new DesktopSettingsService({
-      configPath, configStore, env: {}, secretStore: new MemoryDesktopSecretStore(),
-      resolveCodexShellEnv: () => ({}),
-      codexDiscoveryCoordinator: { discover, invalidate: vi.fn(), resolve: vi.fn() },
+    let removed = false;
+    const discover = vi.fn(async () => {
+      if (removed && outcome === "no_replacement") return { candidates: [], error: "Codex unavailable" };
+      return {
+        candidates: [
+          { ...preferred, executable: true, selected: true },
+          ...(removed ? [] : [{ ...retained, executable: true, selected: false }]),
+        ],
+        selectedCommand: preferred.command,
+        selectedSource: preferred.source,
+      };
     });
-    const probe = vi.spyOn(codexDiscovery, "readCommandVersion").mockImplementation(async ({ parseVersion }) => ({
-      outcome: "ok", ran: true, version: parseVersion("codex-cli 0.173.0"), timeoutMs: 1000,
-    }));
+    const settings = new DesktopSettingsService({
+      configPath, configStore, env: { CODEX_HOME: path.join(root, "codex-home") },
+      secretStore: new MemoryDesktopSecretStore(),
+      resolveCodexShellEnv: () => ({}),
+      codexDiscoveryCoordinator: new CodexDiscoveryCoordinator({ discover, resolveEnv: async () => ({}) }),
+    });
+    const probe = vi.spyOn(codexDiscovery, "readCommandVersion").mockImplementation(async ({ parseVersion }) => {
+      if (outcome === "removed" || outcome === "no_replacement") {
+        rmSync(command);
+        removed = true;
+      }
+      if (outcome === "timed_out") return { outcome: "timed_out", ran: false };
+      if (outcome !== "updated") return { outcome: "not_found", ran: false };
+      return { outcome: "ok", ran: true, version: parseVersion("codex-cli 0.173.0") };
+    });
     const restartedWith = vi.fn(async () => await settings.resolveCodexCommand());
     const h = harness({ command, overrides: {
       readTarget: async () => await settings.readCodexUpdateTarget(),
@@ -362,14 +386,32 @@ describe("CodexUserUpdateService", () => {
       await settings.refreshStartupDiscovery(issueProviderDiscoveryPermit("startup"));
       expect(configStore.read("providers").codex.lastKnownGood?.selectedCommand).toBe(preferred.command);
       await expect(settings.resolveCodexCommand()).resolves.toEqual(retained);
+      const published = vi.fn();
+      configStore.subscribe(["providers"], published);
       await readUntilOffered(h.service);
       await h.service.startUpdate();
+      const { run, offer } = await h.settled();
+      expect(probe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ command }));
+
+      // Recovery may select a replacement only when the retained path is gone.
+      if (outcome !== "updated") {
+        if (outcome === "no_replacement") {
+          await expect(settings.resolveCodexCommand()).rejects.toThrow("has not selected an executable");
+          expect(offer).toBeUndefined();
+        } else {
+          await expect(settings.resolveCodexCommand()).resolves.toEqual(removed ? preferred : retained);
+        }
+        expect(run).toMatchObject({ phase: "failed", failedPhase: "verifying" });
+        expect(discover).toHaveBeenCalledTimes(removed ? 2 : 1);
+        expect(restartedWith).not.toHaveBeenCalled();
+        return;
+      }
 
       // An in-place upgrade advances the retained command and the generation
       // it restarts, even when the next launch has a different preference.
       const updated = { ...retained, version: "0.173.0" };
       expect({
-        run: (await h.settled()).run,
+        run,
         selected: await settings.resolveCodexCommand(),
         restarted: await Promise.all(restartedWith.mock.results.map((result) => result.value)),
       }).toEqual({
@@ -377,7 +419,12 @@ describe("CodexUserUpdateService", () => {
         selected: updated,
         restarted: [updated],
       });
-      expect(probe).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ command }));
+      expect(published).toHaveBeenCalledOnce();
+      expect(configStore.read("providers").codex.lastKnownGood).toMatchObject({
+        selectedCommand: preferred.command,
+        selectedVersion: preferred.version,
+        candidates: [preferred, updated],
+      });
       expect(discover).toHaveBeenCalledTimes(1);
     } finally {
       h.service.dispose();
@@ -385,6 +432,64 @@ describe("CodexUserUpdateService", () => {
       probe.mockRestore();
       configStore.dispose();
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("persists a verified version while preserving a newer durable selection from another owner", async () => {
+    const { dbPath, tempDir } = createTempStateDb("pwragent-codex-version-db-");
+    const configPath = path.join(tempDir, "config.toml");
+    const retained = { command: path.join(tempDir, "codex"), source: "path", version: "0.172.0" };
+    const other = { command: path.join(tempDir, "other-codex"), source: "path", version: "0.175.0" };
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const db = StateDb.open(dbPath);
+    const storage = new DurableConfigSnapshotStore(db);
+    const configStore = new DesktopConfigStore({ configPath, storage });
+    configStore.recordProviderDiscovery("codex", {
+      candidates: [retained], selectedCommand: retained.command, selectedVersion: retained.version,
+    });
+    const settings = new DesktopSettingsService({
+      configPath, configStore, env: { CODEX_HOME: path.join(tempDir, "codex-home") },
+      secretStore: new MemoryDesktopSecretStore(), resolveCodexShellEnv: () => ({}),
+    });
+    const probe = vi.spyOn(codexDiscovery, "readCommandVersion")
+      .mockResolvedValueOnce({ outcome: "ok", ran: true, version: "0.173.0" })
+      .mockResolvedValueOnce({ outcome: "ok", ran: true, version: "0.174.0" });
+    const permit = issueProviderDiscoveryPermit("settings-user-action");
+    const otherOwner = new DesktopConfigStore({ configPath, storage });
+    try {
+      await expect(settings.resolveCodexCommand()).resolves.toEqual(retained);
+      const { writes } = await measureSqliteWrites(async () => {
+        await settings.refreshCodexUpdateVersion(retained.command, permit);
+      });
+      const updated = { ...retained, version: "0.173.0" };
+      expect(storage.readProviders().codex?.lastKnownGood).toMatchObject({
+        selectedCommand: retained.command, selectedVersion: updated.version, candidates: [updated],
+      });
+      expectSqliteWriteBudget({
+        scenario: "stock-codex-verified-version",
+        note: "one successful in-place stock Codex verification after installer exit",
+        writes,
+      });
+
+      otherOwner.recordProviderDiscovery("codex", {
+        candidates: [other], selectedCommand: other.command, selectedVersion: other.version,
+      });
+      const subsequent = await measureSqliteWrites(async () => {
+        await settings.refreshCodexUpdateVersion(retained.command, permit);
+      });
+      await expect(settings.resolveCodexCommand()).resolves.toMatchObject({ command: retained.command, version: "0.174.0" });
+      expect(storage.readProviders().codex?.lastKnownGood).toMatchObject({
+        selectedCommand: other.command, selectedVersion: other.version, candidates: [other],
+      });
+      expect(subsequent.writes.commits).toBe(0);
+    } finally {
+      await settings.closeCommandDiscovery();
+      probe.mockRestore();
+      otherOwner.dispose();
+      configStore.dispose();
+      db.close();
+      rmSync(tempDir, { recursive: true, force: true });
+      vi.unstubAllEnvs();
     }
   });
 

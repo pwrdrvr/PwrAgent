@@ -2414,9 +2414,12 @@ export class DesktopSettingsService {
     config: Pick<DesktopSettingsConfig, "models">,
   ): DesktopCodexDiscoverySnapshot {
     const codexDiscoveryCommand = this.resolveActiveCodexCommand(config);
+    const provider = this.configStore.read("providers").codex;
     let codexDiscovery = this.codexDiscoveryCoordinator.peek?.(
       codexDiscoveryCommand,
-    ) ?? codexDiscoveryFromProvider(this.configStore.read("providers").codex);
+    ) ?? codexDiscoveryFromProvider(
+      this.rejectedStartupCachedCommand ? { ...provider, lastKnownGood: undefined } : provider,
+    );
     // Startup discovery may find the next launch's executable while this
     // process retains its current one. "Using" must describe that selection.
     const sessionCommand = this.sessionCodexCommand;
@@ -3497,11 +3500,11 @@ export class DesktopSettingsService {
     return await this.readSettingsProjection();
   }
 
-  /** Re-probe the updated command without changing the session's selection. */
+  /** Verify the updated path. Only a confirmed deletion releases the session pin. */
   async refreshCodexUpdateVersion(
     command: string,
     permit: ProviderDiscoveryPermit,
-  ): Promise<void> {
+  ): Promise<string | undefined> {
     assertProviderDiscoveryPermit(permit, ["settings-user-action"]);
     await this.sessionCodexRetention;
     await this.codexDiscoveryPromise?.catch(() => undefined);
@@ -3511,17 +3514,43 @@ export class DesktopSettingsService {
 
     const generation = this.sessionCodexSelectionGeneration;
     const signal = this.commandDiscoveryLifetime.signal;
-    await this.commandDiscoveryLifetime.run(async () => {
+    const selectionChanged = () => signal.aborted || generation !== this.sessionCodexSelectionGeneration;
+    return await this.commandDiscoveryLifetime.run(async () => {
       const env = await this.resolveCodexSpawnEnvAsync();
-      if (signal.aborted || generation !== this.sessionCodexSelectionGeneration) return;
-      const { version } = await readCommandVersion({
+      if (selectionChanged()) return;
+      const { outcome, version } = await readCommandVersion({
         command,
         env,
         parseVersion: (output) => output.match(/\b(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)\b/u)?.[1],
       });
-      if (version && !signal.aborted && generation === this.sessionCodexSelectionGeneration) {
+      if (selectionChanged()) return;
+      if (outcome === "ok" && version) {
+        const changed = this.sessionCodexCommand?.version !== version;
+        if (changed) this.codexDiscoveryCoordinator.invalidate();
         this.noteRunningCodexVersion(command, version);
+        this.configStore.recordCodexVersion(command, version, changed);
+        return version;
       }
+
+      // Spawn can report ENOENT for a missing interpreter, and on Windows a
+      // missing shim can instead return a nonzero exit. Check the path itself.
+      const hasPath = command.includes("/") || (path.sep === "\\" && command.includes("\\"));
+      const missing = hasPath && await realpath(command).then(
+        () => false,
+        (error: NodeJS.ErrnoException) => error.code === "ENOENT" || error.code === "ENOTDIR",
+      );
+      if (selectionChanged()) return;
+      if (missing) {
+        this.sessionCodexSelectionGeneration += 1;
+        this.sessionCodexCommand = undefined;
+        this.rejectedStartupCachedCommand = true;
+        this.codexDiscoveryCoordinator.invalidate();
+        await this.runCodexDiscovery(permit);
+        throw new Error("The Codex executable was removed during the update.");
+      }
+      throw new Error(outcome === "timed_out"
+        ? "Checking the installed Codex version timed out."
+        : "PwrAgent could not verify the installed Codex version.");
     }, undefined);
   }
 

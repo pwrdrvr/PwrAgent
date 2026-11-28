@@ -1484,12 +1484,11 @@ export function bootstrapApp(): void {
     registerRestartGateIpcHandlers();
     registerAppIconDragIpcHandlers();
     registerCodexUserUpdateIpc({
-      refreshTargetVersion: async (command) => {
+      refreshTargetVersion: async (command) =>
         await getDesktopSettingsService().refreshCodexUpdateVersion(
           command,
           issueProviderDiscoveryPermit("settings-user-action"),
-        );
-      },
+        ),
     });
     registerSettingsIpcHandlers(undefined, {
       onConfigPatchWritten: async (patch, previousProviderDefaults) => {

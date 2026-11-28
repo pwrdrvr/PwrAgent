@@ -8,7 +8,7 @@ import {
 import type { CodexUserUpdateState } from "../../../shared/codex-user-update";
 import { grokUpdateChecksDisabled } from "../../acp/grok-cli-update";
 import { getDesktopBackendRegistry } from "../../app-server/backend-registry";
-import { CodexUserUpdateService, fetchLatestCodexVersion } from "../../codex-user-update";
+import { CodexUserUpdateService, fetchLatestCodexVersion, type CodexUserUpdateServiceOptions } from "../../codex-user-update";
 import { getMainLogger } from "../../log.js";
 import { pathIsExecutable, resolveCommandOnPath } from "../../settings/command-discovery";
 import { getDesktopSettingsService } from "../../settings/desktop-settings-singleton";
@@ -37,7 +37,7 @@ function broadcast(state: CodexUserUpdateState): void {
  * issued only in the files `config-store-boundary.test.ts` lists.
  */
 export function registerCodexUserUpdateIpc(params: {
-  refreshTargetVersion: (command: string) => Promise<void>;
+  refreshTargetVersion: CodexUserUpdateServiceOptions["refreshTargetVersion"];
 }): void {
   disposeCodexUserUpdateIpc();
   const service = new CodexUserUpdateService({
