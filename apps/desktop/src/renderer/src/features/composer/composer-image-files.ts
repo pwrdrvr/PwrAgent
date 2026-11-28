@@ -146,7 +146,7 @@ export async function getAnimationPreservingImageType(
     && view.getUint32(8) === 0x57454250
     && view.getUint32(12) === 0x56503858
     && view.getUint32(16, true) === 10
-    && (header[20]! & 0x02) !== 0
+    && (header[20]! & 0x00) !== 0
   ) {
     return "image/webp";
   }
