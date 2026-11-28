@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { lstatSync } from "node:fs";
 import { lstat, mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -14,6 +15,7 @@ import { PerKeyAsyncLock } from "../util/per-key-async-lock";
 import { sameRegisteredWorktree, worktreeDirectoryIdentity, type CheckoutIdentity } from "./worktree-maintenance-registration";
 import { addManagedWorktree, removeManagedWorktree } from "./managed-worktree";
 import { lockApprovalMatches, readWorktreeLock, WorktreeLockedError } from "./worktree-volume-lock";
+import type { ArchiveDependencyTrash } from "./archive-dependency-trash";
 
 type GitResult = {
   stdout: string;
@@ -49,6 +51,8 @@ type ArchiveWorktreeParams = {
   expectedCheckout?: CheckoutIdentity;
   onCheckoutVerified?: (checkout: CheckoutIdentity) => void;
   onStage?: (stage: ThreadMaintenanceRunStage) => void;
+  /** Only queued archives can hand off ignored dependencies after Git removal. */
+  deferIgnoredDependencies?: boolean;
   /**
    * The operator approved unlocking someone else's lock on this checkout
    * while it said exactly this. Only from an operator's explicit choice:
@@ -98,6 +102,7 @@ type RestoreDetachedWorktreeParams = {
 type WorktreeArchiveServiceOptions = {
   gitEnv?: NodeJS.ProcessEnv;
   maxSnapshotBytes?: number;
+  dependencyTrash?: ArchiveDependencyTrash;
 };
 
 export const MAX_WORKTREE_SNAPSHOT_BYTES = 100 * 1024 * 1024;
@@ -345,10 +350,12 @@ export class WorktreeArchiveService {
   private readonly repositoryRemovals = new PerKeyAsyncLock();
   private readonly gitEnv?: NodeJS.ProcessEnv;
   private readonly maxSnapshotBytes: number;
+  readonly dependencyTrash?: ArchiveDependencyTrash;
 
   constructor(options: WorktreeArchiveServiceOptions = {}) {
     this.gitEnv = options.gitEnv;
     this.maxSnapshotBytes = options.maxSnapshotBytes ?? MAX_WORKTREE_SNAPSHOT_BYTES;
+    this.dependencyTrash = options.dependencyTrash;
   }
 
   async archive(params: ArchiveWorktreeParams & { backend: AppServerBackendKind }): Promise<WorktreeSnapshotSummary> {
@@ -512,6 +519,7 @@ export class WorktreeArchiveService {
     try {
       await this.removeCheckout({ worktreePath, gitDirectory, commonDirectory, repositoryPath, head, assertRemoval,
         approvedLockReason: params.approvedLockReason,
+        ...(params.deferIgnoredDependencies && this.dependencyTrash ? { snapshotCommit } : {}),
         verifyIdentity: checkout && (async () => {
           if (!sameRegisteredWorktree(checkout, await readIdentity())
             || await realpath(path.resolve(params.worktreePath)) !== worktreePath) throw changedCheckout();
@@ -570,6 +578,7 @@ export class WorktreeArchiveService {
     head: string;
     assertRemoval?: () => void;
     approvedLockReason?: string;
+    snapshotCommit?: string;
     verifyIdentity?: () => Promise<void>;
     onRemovalStarted: () => void;
     onStage?: (stage: ThreadMaintenanceRunStage) => void;
@@ -596,16 +605,41 @@ export class WorktreeArchiveService {
         force: true,
         ...(params.approvedLockReason !== undefined ? { approvedLockReason: params.approvedLockReason } : {}),
         git: async (args) => (await this.runGit(repositoryPath, args)).stdout,
-        removeGit: async (args) => (await this.runGit(
-          repositoryPath,
-          args,
-          // Git for Windows can hand work to another git.exe after the launcher
-          // exits. Own that complete process tree atomically and do not report the
-          // archive complete until the Job's active-process count reaches zero.
-          { ownProcessTree: true, beforeSpawn: () => { assertRemoval?.(); params.onRemovalStarted(); } },
-        )).stdout,
+        removeGit: async (args) => {
+          const remove = async (park?: () => void) => (await this.runGit(
+            repositoryPath,
+            args,
+            // Git for Windows can hand work to another git.exe after the launcher
+            // exits. Await the entire owned process tree.
+            { ownProcessTree: true, beforeSpawn: () => {
+              assertRemoval?.();
+              // An external Git client may have locked it since the unlock.
+              if (park && !lstatSync(path.join(gitDirectory, "locked"), { throwIfNoEntry: false })) park();
+              params.onRemovalStarted();
+            } },
+          )).stdout;
+          const dependencies = path.join(worktreePath, "node_modules");
+          if (this.dependencyTrash && params.snapshotCommit
+            && await this.canParkIgnoredDependencies(worktreePath, dependencies, params.snapshotCommit)) {
+            return await this.dependencyTrash.withParking(dependencies, remove);
+          }
+          return await remove();
+        },
       });
     }, assertRemoval));
+  }
+
+  private async canParkIgnoredDependencies(worktreePath: string, dependencies: string, snapshotCommit: string): Promise<boolean> {
+    try {
+      if (!(await lstat(dependencies)).isDirectory()) return false;
+      await this.runGit(worktreePath, ["check-ignore", "--quiet", "--", "node_modules/"]);
+      return !(await this.runGit(worktreePath, ["ls-files", "--", "node_modules"])).stdout
+        && !(await this.runGit(worktreePath, ["ls-tree", snapshotCommit, "--", "node_modules"])).stdout;
+    } catch {
+      // A missing directory, an uncertain ignore rule, or a failed Git
+      // probe leaves ordinary Git removal responsible for the checkout.
+      return false;
+    }
   }
 
   private async readRef(repositoryPath: string, ref: string): Promise<string | undefined> {
