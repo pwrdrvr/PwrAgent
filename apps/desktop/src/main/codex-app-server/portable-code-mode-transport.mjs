@@ -51,8 +51,13 @@ function isTitleTurn(headers) {
 
 function toolFreeTitleRequest(request) {
   const rejectTools = () => { throw new Error("Portable title requests cannot contain tool history or tool calls."); };
-  if (request.previous_response_id
-    || (Array.isArray(request.input) && request.input.some(item => item.type !== "message"))) rejectTools();
+  if (request.previous_response_id) rejectTools();
+  // Responses Lite carries tool declarations in the input alongside the prompt.
+  const input = Array.isArray(request.input) ? request.input.filter((item) => {
+    if (item.type === "additional_tools") return false;
+    if (item.type !== "message") rejectTools();
+    return true;
+  }) : request.input;
   const checkItem = (item) => {
     if (item.type !== "message" && item.type !== "reasoning") rejectTools();
   };
@@ -61,7 +66,7 @@ function toolFreeTitleRequest(request) {
     return response;
   };
   return {
-    body: { ...request, tools: [], tool_choice: "none", parallel_tool_calls: false },
+    body: { ...request, input, tools: [], tool_choice: "none", parallel_tool_calls: false },
     translateResponse,
     translateEvent: (event) => {
       if (event.item) checkItem(event.item);

@@ -138,13 +138,34 @@ const PROVIDER_WORK = new Set<Method>([
   "startRealtime", "appendRealtimeText", "runHelperToolTurn",
 ]);
 
+function providerAllowsModel(provider: CodexModelProviderSettings, model: string): boolean {
+  return provider.toolDiscovery !== "portable"
+    || provider.modelMetadata?.some((entry) => entry.id === model && entry.supportsPortableDiscovery === true) === true;
+}
+
+function selectTitleProvider(
+  choices: readonly (string | undefined)[],
+  resolveProviders: () => readonly CodexModelProviderSettings[],
+): { provider: CodexModelProviderSettings; model: string } | undefined {
+  for (const value of choices) {
+    const choice = value?.trim();
+    if (!choice) continue;
+    const { providerId, model } = parseCodexProviderModelId(choice);
+    // Leave an unqualified choice to the runtime's existing catalog resolver.
+    if (!providerId) return undefined;
+    const provider = resolveProviders().find((entry) => entry.id === providerId);
+    if (provider && providerAllowsModel(provider, model)) return { provider, model };
+  }
+  return undefined;
+}
+
 /** Independent clients own their processes, caches, turn state, recovery and RPC IDs. */
 export function createProviderRuntimeClient(
   primary: CodexAppServerClient,
   options: {
     resolveProviders: () => readonly CodexModelProviderSettings[];
     create: (provider: CodexModelProviderSettings) => CodexAppServerClient;
-    resolveTitleHelperModel?: () => string | undefined;
+    resolveTitleHelperModels?: () => readonly (string | undefined)[];
     openAiProviderEnabled?: boolean;
   },
 ): CodexAppServerClient {
@@ -219,17 +240,20 @@ export function createProviderRuntimeClient(
     const startedAtGeneration = generation;
     const params = record(args[0]);
     const titleHelper = method === "generateTitle" || (method === "resolveHelperModelSelection" && params?.helper === "thread_titles");
-    const configuredModel = typeof params?.model === "string"
-      ? params.model : titleHelper ? options.resolveTitleHelperModel?.() : undefined;
+    const configuredModel = typeof params?.model === "string" ? params.model : undefined;
     const selection = configuredModel ? parseCodexProviderModelId(configuredModel) : undefined;
-    const titleProvider = titleHelper && selection?.providerId
-      ? options.resolveProviders().find((provider) => provider.id === selection.providerId)
+    const titleSelection = titleHelper
+      ? selectTitleProvider(
+          [configuredModel, ...(options.resolveTitleHelperModels?.() ?? [])],
+          options.resolveProviders,
+        )
       : undefined;
+    const requested = titleHelper ? titleSelection?.provider.id : selection?.providerId;
     // A title uses a new helper thread and may explicitly choose its own provider.
-    const threadId = titleProvider ? undefined : route === "threadId" ? args[0] : params?.threadId;
+    const threadId = titleSelection ? undefined : route === "threadId" ? args[0] : params?.threadId;
     const openAiDisabled = options.openAiProviderEnabled === false;
     if (openAiDisabled && (method === "generateTitle" || method === "generateStructuredObject" || method === "resolveHelperModelSelection")
-      && !options.resolveProviders().some((provider) => provider.id === selection?.providerId)) {
+      && !titleSelection && !options.resolveProviders().some((provider) => provider.id === requested)) {
       return method === "resolveHelperModelSelection" ? { source: "backend_current", verified: false }
         : { status: "unavailable", reason: "codex_structured_generation_unavailable" };
     }
@@ -249,28 +273,26 @@ export function createProviderRuntimeClient(
       }
       owner = providerForThread(threadId);
     }
-    const requested = titleHelper ? titleProvider?.id : selection?.providerId;
     if (typeof threadId === "string" && requested && requested !== owner && method !== "forkThread") {
       throw new Error(`This thread runs on ${owner ?? "Codex's default provider"}. Hand it off to a new thread to change providers.`);
     }
     if (generation !== startedAtGeneration) throw new Error("Codex runtime pool closed during routing.");
     const provider = method === "forkThread" ? requested ?? owner : owner ?? requested;
-    const settings = titleProvider ?? options.resolveProviders().find(entry => entry.id === provider);
+    const settings = titleSelection?.provider ?? options.resolveProviders().find(entry => entry.id === provider);
     const exactProviderModel = method === "generateStructuredObject" && params?.requireExactModel === true && requested;
     if (exactProviderModel && !settings) return { status: "unavailable", reason: "configured_helper_provider_unavailable" };
     if (restricted) {
       assertOutpostCodexProvider(provider);
       if (!settings) throw new Error(`Codex model provider ${provider} is no longer configured on this Outpost.`);
     }
-    const selectedModel = !titleHelper || titleProvider ? selection?.model : undefined;
-    if (settings?.toolDiscovery === "portable" && selectedModel && !PERSISTED_OPERATIONS.has(method)
-      && !settings.modelMetadata?.some(model => model.id === selectedModel && model.supportsPortableDiscovery === true)) {
+    const selectedModel = titleHelper ? titleSelection?.model : selection?.model;
+    if (settings && selectedModel && !PERSISTED_OPERATIONS.has(method) && !providerAllowsModel(settings, selectedModel)) {
       throw new Error(`Test portable discovery for ${selectedModel} in Settings → Models and save before using it.`);
     }
     // Persisted history remains manageable when the inference server is offline.
     const client = provider && PERSISTED_OPERATIONS.has(method) && !runtimes.has(provider) ? primary : runtime(provider, selectedModel);
     // The qualifier selects the runtime. Its own model catalog contains upstream IDs.
-    const result = await invoke(client, method, exactProviderModel || titleProvider
+    const result = await invoke(client, method, exactProviderModel || titleSelection
       ? [{ ...params, model: selectedModel }, ...args.slice(1)] : args);
     observe(result, client === primary ? undefined : provider);
     if (titleHelper && settings) {

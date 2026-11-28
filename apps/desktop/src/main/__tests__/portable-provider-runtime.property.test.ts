@@ -196,6 +196,52 @@ it("omits portable definitions only from the harness's title requests", async ()
   } finally { await runtime.close(); }
 });
 
+it.each(["none", "function_call", "function_call_output", "previous_response_id"] as const)(
+  "strips Responses Lite title definitions and rejects actual tool history (%s)",
+  async (history) => {
+    const send = vi.fn(async (_url: string | URL | Request, _init?: RequestInit) =>
+      new Response(JSON.stringify({ status: "completed", output: [] })));
+    const runtime = await preparePortableProviderRuntime(provider, undefined, { fetch: send });
+    const message = { type: "message", role: "user", content: [{ type: "input_text", text: "Name this sample thread." }] };
+    const text = { format: { type: "json_schema", name: "codex_output_schema", schema: { type: "object" } } };
+    try {
+      const response = await fetch(`${runtime.baseUrl}/responses`, {
+        method: "POST",
+        headers: {
+          "thread-id": "title-thread",
+          "x-codex-turn-metadata": JSON.stringify({
+            thread_source: "thread_title", thread_id: "title-thread", request_kind: "turn",
+          }),
+        },
+        body: JSON.stringify({
+          model: "portable-fixture",
+          // Codex 0.172.0 with use_responses_lite emits its definitions as a developer input item.
+          input: [{
+            type: "additional_tools", id: "msg_tools", role: "developer",
+            tools: [{ type: "namespace", name: "functions", tools: [
+              { type: "custom", name: "exec", format: { type: "grammar", syntax: "lark" } },
+              { type: "function", name: "wait" },
+            ] }],
+          }, message, ...(history === "none" || history === "previous_response_id" ? [] : [{ type: history, call_id: "call_fixture" }])],
+          ...(history === "previous_response_id" ? { previous_response_id: "resp_fixture" } : {}),
+          text,
+        }),
+      });
+      await response.text();
+      if (history === "none") {
+        expect(response.status).toBe(200);
+        expect(send).toHaveBeenCalledOnce();
+        expect(JSON.parse(send.mock.lastCall![1]?.body as string)).toMatchObject({
+          model: "portable-fixture", input: [message], text, tools: [], tool_choice: "none",
+        });
+      } else {
+        expect(response.status).toBe(400);
+        expect(send).not.toHaveBeenCalled();
+      }
+    } finally { await runtime.close(); }
+  },
+);
+
 it("rejects a tool call returned for a tool-free title", async () => {
   const send = vi.fn(async () => new Response(JSON.stringify({
     status: "completed", output: [{ type: "custom_tool_call", name: "exec", input: "" }],

@@ -117,7 +117,7 @@ describe("provider-specific Codex runtimes", () => {
     const client = createProviderRuntimeClient(primary.client, {
       resolveProviders: () => [bonsai],
       create: () => local.client,
-      resolveTitleHelperModel: () => savedModel,
+      resolveTitleHelperModels: () => [savedModel],
     });
     const title = { backend: "codex" as const, threadId: "parent-openai-thread", prompt: "",
       schema: {}, schemaName: "thread_title", promptVersion: "v3", timeoutMs: 1000 };
@@ -132,6 +132,42 @@ describe("provider-specific Codex runtimes", () => {
       expect(local.raw.generateTitle).toHaveBeenCalledWith({ ...title, model: "Bonsai.gguf" });
       expect(local.raw.resolveHelperModelSelection).toHaveBeenCalledWith({ helper: "thread_titles", model: "Bonsai.gguf" });
       expect(primary.raw.generateTitle).toHaveBeenCalledExactlyOnceWith(title);
+    } finally { await client.close(); }
+  });
+
+  it.each([
+    { verification: "removed", fallback: undefined, expected: "gpt-6-luna" },
+    { verification: "unverified", fallback: "gpt-5.5", expected: "gpt-5.5" },
+    { verification: "unverified", fallback: "@bonsai/Bonsai.gguf", expected: "@bonsai/Bonsai.gguf" },
+  ])("uses $expected for both title entry points when the Portable choice is $verification", async ({ verification, fallback, expected }) => {
+    const primary = fixture();
+    const local = fixture();
+    const saved = "@flint/fixture";
+    const portable: CodexModelProviderSettings = {
+      id: "flint", name: "Flint", baseUrl: "https://fixture.example/v1", toolDiscovery: "portable",
+      modelMetadata: verification === "removed" ? [] : [{ id: "fixture", supportsPortableDiscovery: false }],
+    };
+    const create = vi.fn(() => local.client);
+    if (fallback && !fallback.startsWith("@")) {
+      // The primary client resolves plain Helper models against its own catalog.
+      primary.raw.generateTitle.mockResolvedValue({ status: "ok", model: fallback });
+      primary.raw.resolveHelperModelSelection.mockResolvedValue({ model: fallback });
+    }
+    const client = createProviderRuntimeClient(primary.client, {
+      resolveProviders: () => [portable, bonsai],
+      create,
+      resolveTitleHelperModels: () => [saved, fallback],
+    });
+    try {
+      const title = { backend: "codex" as const, threadId: "parent-openai-thread", prompt: "",
+        schema: {}, schemaName: "thread_title", promptVersion: "v3", timeoutMs: 1000 };
+      await expect(client.startThread({ model: saved })).rejects.toThrow("Test portable discovery");
+      const [preview, generated] = await Promise.all([
+        client.resolveHelperModelSelection({ helper: "thread_titles" }),
+        client.generateTitle(title),
+      ]);
+      expect([preview.model, generated.model]).toEqual([expected, expected]);
+      expect(create.mock.calls).toEqual(expected.startsWith("@") ? [[bonsai]] : []);
     } finally { await client.close(); }
   });
 
