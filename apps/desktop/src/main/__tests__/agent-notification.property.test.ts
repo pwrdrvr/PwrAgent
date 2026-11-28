@@ -186,6 +186,34 @@ async function withWorld<T>(run: (world: NoticeWorld) => Promise<T>): Promise<T>
   }
 }
 
+function legacyDueAction(db: StateDb, now: number): unknown {
+  // The pre-notice scheduler applies its follow-up guard to all agent rows.
+  return db.raw.prepare(
+    `SELECT action_id FROM scheduled_thread_actions
+     WHERE status = 'scheduled' AND scheduled_for <= ?
+       AND NOT (origin = 'agent' AND EXISTS (
+         SELECT 1 FROM thread_agent_follow_up_guards AS guard
+         WHERE guard.backend = scheduled_thread_actions.backend
+           AND guard.thread_id = scheduled_thread_actions.thread_id
+           AND guard.suspended_at IS NOT NULL
+       ))
+     ORDER BY scheduled_for ASC, created_at ASC LIMIT 1`,
+  ).get(now);
+}
+
+async function checkMixedBuildClaim(world: NoticeWorld, delayMinutes: number, lateBy: number): Promise<void> {
+  const created = await world.send(THREADS[0]!, delayMinutes);
+  if (!("id" in created)) throw new Error(created.refused);
+  const elapsed = delayMinutes * MINUTE + lateBy;
+
+  // Any number of old scheduler passes can run after the notice is due.
+  // The notice must wait for a scheduler capable of delivering it.
+  expect(legacyDueAction(world.db, world.clock + elapsed)).toBeUndefined();
+  expect(world.store.nextScheduledAt()).toBe(world.clock + delayMinutes * MINUTE);
+  await world.tick(elapsed);
+  expect(world.deliveredCount(created.id)).toBe(1);
+}
+
 // ---------------------------------------------------------------------------
 // Model: send now or later, cancel, tick, crash mid-delivery and restart.
 //
@@ -292,6 +320,67 @@ const commands = [
 ];
 
 describe("agent notices", () => {
+  it("a legacy scheduler skips a notice due at its next pass", async () => {
+    await withWorld((world) => checkMixedBuildClaim(world, 1, 0));
+  });
+
+  it("leaves due notices for the notice-capable scheduler across schedule times", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.integer({ min: 1, max: 180 }),
+      fc.integer({ min: 0, max: 60 * MINUTE }),
+      (delay, lateBy) => withWorld((world) => checkMixedBuildClaim(world, delay, lateBy)),
+    ), { numRuns: 5 });
+  });
+
+  it("migrates a waiting notice without exposing it to legacy claims or history cleanup", () => {
+    const temp = createTempStateDb("pwragent-legacy-notice-");
+    try {
+      const original = StateDb.open(temp.dbPath);
+      const thread = THREADS[0]!;
+      const noticeId = "legacy-notice";
+      try {
+        const store = new ScheduledThreadActionStore(original);
+        store.create({
+          ...thread, id: noticeId, kind: "notification", origin: "agent",
+          now: 1, scheduledFor: 100, displayText: "Still waiting",
+          notification: { title: "Still waiting", body: "Created before the upgrade.", urgency: "normal" },
+        });
+        // Recreate the v88 representation of an already persisted notice.
+        original.raw.exec("DROP TRIGGER IF EXISTS scheduled_action_protect_active_notices");
+        original.raw.prepare("UPDATE scheduled_thread_actions SET status = 'scheduled' WHERE action_id = ?").run(noticeId);
+        original.raw.pragma("user_version = 88");
+        expect(legacyDueAction(original, 100)).toEqual({ action_id: noticeId });
+      } finally {
+        original.close();
+      }
+
+      const upgraded = StateDb.open(temp.dbPath);
+      try {
+        const store = new ScheduledThreadActionStore(upgraded);
+        expect(legacyDueAction(upgraded, 100)).toBeUndefined();
+        // A notice can wait longer than legacy history retention. The legacy
+        // scheduler only deletes the payload when its DELETE changes a row.
+        const legacyCleanup = upgraded.raw.prepare(
+          `DELETE FROM scheduled_thread_actions
+           WHERE action_id = ? AND updated_at < ?
+             AND status NOT IN ('held', 'scheduled', 'dispatching', 'queued')`,
+        );
+        expect(legacyCleanup.run(noticeId, 99).changes).toBe(0);
+        store.cleanupTerminalBefore(99);
+        const expected = expect.objectContaining({ id: noticeId, status: "scheduled", displayText: "Still waiting" });
+        expect(store.listAgentNotifications({ deliveredSince: 99, limit: 10 })).toEqual([expected]);
+        expect(store.listPendingWakes({ ...thread, endedLimit: 0 }).actions).toEqual([expected]);
+        expect(store.listProjectionPage({ terminalUpdatedAfter: 99 }).actions).toEqual([expected]);
+        expect(store.cancel(noticeId, 99)?.status).toBe("cancelled");
+        expect(legacyCleanup.run(noticeId, 100).changes).toBe(1);
+      } finally {
+        upgraded.close();
+      }
+    } finally {
+      removeTempStateDbDir(temp.tempDir);
+    }
+  });
+
   it("deliver each notice at most once, on time, never after a cancel, and keep the operator's bounds", async () => {
     await fc.assert(fc.asyncProperty(fc.commands(commands, { maxCommands: 40 }), async (cmds) => {
       await withWorld(async (world) => {
@@ -317,6 +406,11 @@ describe("agent notices", () => {
       expect(world.alive).toBe(false);
       expect(world.deliveries).toHaveLength(1);
       const id = world.deliveries[0]!.id;
+      expect(world.db.raw.prepare(
+        `SELECT action_id FROM scheduled_thread_actions
+         WHERE status IN ('dispatching', 'queued')
+           AND (claim_owner IS NULL OR claim_expires_at IS NULL OR claim_expires_at <= ?)`,
+      ).get(world.clock + LEASE_MS + 1)).toBeUndefined();
       await world.restart();
       await world.tick(24 * 60 * MINUTE);
       expect(world.deliveredCount(id)).toBe(1);

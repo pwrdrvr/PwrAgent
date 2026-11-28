@@ -40,8 +40,8 @@ not stop the main-process timer.
   it.
 - `started`: handed to a backend turn or review.
 - `held`: durable, and waiting for the operator instead of the clock. The
-  timer never dispatches it, because `claimNextDue` selects `scheduled` rows
-  only. It is not editable, because `update` accepts `scheduled` only.
+  timer never dispatches it, because `claimNextDue` selects actions waiting
+  for the clock. It is not editable, because `update` accepts `scheduled` only.
 - `cancelled` / `failed`: terminal.
 
 `ScheduledThreadActionStatus` in
@@ -253,10 +253,13 @@ the payload file, never in SQLite.
   slot and is delivered while the thread's follow-ups are suspended.
   `schedule_follow_up` lists a notice but cannot cancel it, and neither the
   composer queue nor messaging `/scheduled` shows one as a message.
-- **Mixed builds.** A build from before notices that shares the profile
-  treats any agent-origin scheduled row as a follow-up. If it claims a
-  notice first, it marks the notice failed (no turn payload) and spends a
-  follow-up slot. It cannot show the notice twice.
+- **Mixed builds.** Waiting and dispatching notices use private SQLite
+  statuses that pre-notice schedulers skip. A database trigger also protects
+  those rows from legacy history cleanup. The notice-capable scheduler
+  still lists them as `scheduled` or `dispatching` and owns their delivery
+  and recovery. The upgrade converts waiting notices from the original
+  notice build in one transaction. Update instances of that build too,
+  since they can still insert rows a pre-notice scheduler can claim.
 
 ### Bounds
 
