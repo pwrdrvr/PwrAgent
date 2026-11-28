@@ -8,6 +8,7 @@ export type FactoryStandingGrant = {
 export type FactoryStandingJob = {
   approvalId: string; grantId: string; planId: string; evidenceId: string; inputDigest: string;
   assessmentJson: string | null; prKey: string | null; headOid: string;
+  attachmentConfirmed: number;
   wakeUsed: number; wakeResult: string | null;
 };
 
@@ -44,7 +45,7 @@ export class SqliteFactoryStandingStore {
     return this.state.raw.prepare(`
       SELECT approval_id AS approvalId, grant_id AS grantId, plan_id AS planId, evidence_id AS evidenceId,
         input_digest AS inputDigest, assessment_json AS assessmentJson, pr_key AS prKey, head_oid AS headOid,
-        wake_used AS wakeUsed, wake_result AS wakeResult
+        attachment_confirmed AS attachmentConfirmed, wake_used AS wakeUsed, wake_result AS wakeResult
       FROM factory_standing_jobs WHERE approval_id = ?
     `).get(approvalId) as FactoryStandingJob | undefined;
   }
@@ -84,6 +85,13 @@ export class SqliteFactoryStandingStore {
         UPDATE OR IGNORE factory_standing_jobs SET pr_key = ? WHERE approval_id = ? AND plan_id = ? AND pr_key IS NULL
       `).run(prKey, job.approvalId, job.planId).changes === 1;
     });
+  }
+
+  confirmAttachment(job: FactoryStandingJob, prKey: string): boolean {
+    return durableFactoryWrite(this.state, () => this.state.raw.prepare(`
+      UPDATE factory_standing_jobs SET attachment_confirmed = 1
+      WHERE approval_id = ? AND plan_id = ? AND pr_key = ? AND attachment_confirmed = 0
+    `).run(job.approvalId, job.planId, prKey).changes === 1);
   }
 
   claimWake(job: FactoryStandingJob, attempt: 1 | 2, assertActive: () => void): boolean {

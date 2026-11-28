@@ -3213,6 +3213,7 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
         head_oid TEXT NOT NULL,
         assessment_json TEXT,
         pr_key TEXT UNIQUE,
+        attachment_confirmed INTEGER NOT NULL DEFAULT 0 CHECK (attachment_confirmed IN (0, 1)),
         wake_used INTEGER NOT NULL DEFAULT 0,
         wake_result TEXT
       );
@@ -3226,6 +3227,10 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
     if (!tableColumnExists(db, "factory_publications", "creation_state")) {
       db.exec(`ALTER TABLE factory_publications ADD COLUMN creation_state TEXT NOT NULL DEFAULT 'none'
         CHECK (creation_state IN ('none', 'pending', 'returned', 'fenced', 'refused'))`);
+    }
+    if (!tableColumnExists(db, "factory_standing_jobs", "attachment_confirmed")) {
+      db.exec(`ALTER TABLE factory_standing_jobs ADD COLUMN attachment_confirmed INTEGER NOT NULL DEFAULT 0
+        CHECK (attachment_confirmed IN (0, 1))`);
     }
     db.exec(`CREATE UNIQUE INDEX IF NOT EXISTS factory_publication_creation_branch ON factory_publications (
         json_extract(plan_json, '$.repositoryId'), json_extract(plan_json, '$.selection.branch')
@@ -4804,6 +4809,7 @@ function tableColumnExists(
     | "automation_runs"
     | "automations"
     | "factory_publications"
+    | "factory_standing_jobs"
     | "openai_decision_versions"
     | "pr_lookup_cache"
     | "pr_status_cache"
@@ -4917,6 +4923,7 @@ function readTableInfo(
     | "automation_runs"
     | "automations"
     | "factory_publications"
+    | "factory_standing_jobs"
     | "openai_decision_versions"
     | "pr_lookup_cache"
     | "pr_status_cache"
@@ -4952,6 +4959,8 @@ function readTableInfo(
       return db.prepare("PRAGMA table_info(automations)").all() as Array<{ name: string }>;
     case "factory_publications":
       return db.prepare("PRAGMA table_info(factory_publications)").all() as Array<{ name: string }>;
+    case "factory_standing_jobs":
+      return db.prepare("PRAGMA table_info(factory_standing_jobs)").all() as Array<{ name: string }>;
     case "pr_lookup_cache":
       return db.prepare("PRAGMA table_info(pr_lookup_cache)").all() as Array<{
         name: string;

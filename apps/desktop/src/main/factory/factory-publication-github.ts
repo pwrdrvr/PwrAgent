@@ -60,6 +60,32 @@ export function factoryGithubRepository(repository: string): ForgeRepository {
   return { provider: "github", host: "github.com", owner, repo };
 }
 
+function hasStandingQueue(repo: { isFork?: boolean; mergeQueue?: { id: string } | null; viewerPermission?: string | null }) {
+  return repo.isFork === false && !!repo.mergeQueue && ["ADMIN", "MAINTAIN", "WRITE"].includes(repo.viewerPermission ?? "");
+}
+
+const standingScopeResponse = z.object({ data: z.object({ repository: repository.pick({
+  id: true, nameWithOwner: true, isFork: true, viewerPermission: true, mergeQueue: true, base: true,
+}).nullable() }), errors: z.array(z.unknown()).max(0).optional() });
+
+export async function verifyFactoryGithubStandingScope(
+  github: ForgeCiClient["requestGithub"], expected: { repository: string; repositoryId: string; target: string }, baseOid: string,
+): Promise<boolean> {
+  const target = factoryGithubRepository(expected.repository);
+  const payload = await github(target, { path: "", graphql: true, body: {
+    query: `query FactoryStandingScope($owner: String!, $name: String!, $target: String!, $base: String!) {
+      repository(owner: $owner, name: $name) {
+        id nameWithOwner isFork viewerPermission mergeQueue(branch: $target) { id }
+        base: ref(qualifiedName: $base) { target { oid } }
+      }
+    }`,
+    variables: { owner: target.owner, name: target.repo, target: expected.target, base: `refs/heads/${expected.target}` },
+  } }).catch(() => undefined);
+  const repo = standingScopeResponse.safeParse(payload).data?.data.repository;
+  return !!repo && repo.id === expected.repositoryId && repo.nameWithOwner.toLowerCase() === expected.repository
+    && repo.base?.target.oid === baseOid && hasStandingQueue(repo);
+}
+
 const createdIdentity = z.object({ node_id: id, number: z.int().min(1).max(2_147_483_647) });
 const createdRef = z.object({ ref: z.string(), sha: oid, repo: z.object({ node_id: id }) });
 const createdPr = createdIdentity.extend({ state: z.literal("open"), draft: z.boolean(), head: createdRef, base: createdRef });
@@ -110,8 +136,7 @@ export async function observeFactoryGithubPublication(
     && selected.headRepository?.id === repo.id && selected.baseRepository?.id === repo.id
     && selected.headRefName === args.branch && selected.baseRefName === args.base;
   const prIdentity = !ambiguous && matchesIdentity && selected ? { id: selected.id, number: selected.number } : undefined;
-  if (args.standing && (repo.isFork !== false || !repo.mergeQueue
-    || !["ADMIN", "MAINTAIN", "WRITE"].includes(repo.viewerPermission ?? "")
+  if (args.standing && (!hasStandingQueue(repo)
     || (selected && !["OWNER", "MEMBER"].includes(selected.authorAssociation ?? "")))) {
     return { status: "conflict", reason: "Standing authority requires a first-party repository, a protected queue, write access and first-party PR authorship." };
   }

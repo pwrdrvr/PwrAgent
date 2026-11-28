@@ -91,7 +91,7 @@ function providerOutcome(remote: Observed, identity: FactoryLandingIdentity, att
 
 export function createOwnerFactoryLanding(options: Parameters<typeof createFactoryPublicationEvidence>[0] & {
   github: ForgeCiClient["requestGithub"];
-  githubStanding?: ForgeCiClient["requestGithub"];
+  githubStanding: ForgeCiClient["requestGithub"];
   githubEnabled(): boolean;
   fetcher?: Pick<GithubPrFetcher, "mergePullRequest">;
   now?: () => number;
@@ -144,7 +144,7 @@ export function createOwnerFactoryLanding(options: Parameters<typeof createFacto
     const raced = () => stop("stale", "The local landing state changed. Read the current state and prepare again.");
     const observe = (signal?: AbortSignal) => {
       if (!options.githubEnabled()) return Promise.resolve(stop("blocked", "GitHub is disabled in this profile."));
-      return observeFactoryGithubLanding(standing ? options.githubStanding ?? options.github : options.github, identity, signal);
+      return observeFactoryGithubLanding(standing ? options.githubStanding : options.github, identity, signal);
     };
     const thread = { backend: "codex" as const, threadId: approval.target.threadId };
     const assertPolicy = (labels: string[]) => {
@@ -181,7 +181,13 @@ export function createOwnerFactoryLanding(options: Parameters<typeof createFacto
       // runner then fences the local receipts and persists the intent synchronously.
       const dispatchEvidence = signal ? await evidence.verify(selection, plan) : undefined;
       if (dispatchEvidence && dispatchEvidence.status !== "current") return { result: dispatchEvidence };
-      const remote = await observe(signal);
+      let remote = await observe(signal);
+      if (standing && dispatchEvidence && remote.status === "observed" && liveRevisionMatches(remote, identity)) {
+        // Local ref resolution can yield long enough for GitHub's base to move.
+        // Refresh integration after it, then fence and record synchronously.
+        await dispatchEvidence.assertTargetCurrent();
+        remote = await observe(signal);
+      }
       if (remote.status !== "observed") return { result: remote };
       const outcome = providerOutcome(remote, identity, attempt);
       if (outcome) return { result: outcome };
@@ -258,6 +264,7 @@ export function createOwnerFactoryLanding(options: Parameters<typeof createFacto
           thread,
           deadlineAt: now() + 30_000,
           confirmedQueue: {
+            stackRead: standing && options.githubStanding,
             refresh: async (signal) => {
               const fresh = await evaluate(request.requiredChecks, signal);
               if (fresh.result) throw new LandingRefusal(fresh.result);
@@ -265,7 +272,6 @@ export function createOwnerFactoryLanding(options: Parameters<typeof createFacto
               return {
                 gate: { required: true, open: true, checks: "SUCCESS", headSha: identity.headOid,
                   baseRef: identity.base, pullRequestId: identity.id },
-                prepareEnqueue: standing && (() => fresh.local.assertTargetCurrent()),
                 beforeEnqueue: () => {
                   fresh.local.assertCurrent();
                   assertPolicy(fresh.labels);

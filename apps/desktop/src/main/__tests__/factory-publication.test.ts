@@ -20,15 +20,16 @@ import { getProjectForgeAutomationIndex } from "../app-server/project-forge-auto
 import { createFactoryOperatorCommands } from "../factory/factory-operator-commands";
 import type { createOwnerFactoryStanding } from "../factory/factory-standing";
 import { computePrStatusTransition } from "../pr-status/pr-transitions";
-import { GithubPrFetcher } from "../pr-status/github-pr-fetcher";
+import { GithubPrFetcher, installGithubMergeStackTransport } from "../pr-status/github-pr-fetcher";
 import { createThreadDependencyStorage } from "../storage/desktop-runtime-storage";
 import { runGitCommand } from "../app-server/git-executable";
+import * as gitExecutable from "../app-server/git-executable";
 import { factoryBranchReviewId } from "../factory/factory-branch-review";
 import type { createOwnerFactoryPublication } from "../factory/factory-publication";
 import { createOwnerFactoryScaling } from "../factory/factory-scaling-runtime";
 import { handleOutpostCommand } from "../headless/outpost";
 import type { FactoryDecisionAuthority } from "../openai-decisions/factory-pr-assessment";
-import { createOpenAIDecisionsAgentToolsHandler } from "../openai-decisions/openai-decisions-runtime";
+import { createOpenAIDecisionsAgentToolsHandler, flushOpenAIDecisionsUsage } from "../openai-decisions/openai-decisions-runtime";
 import { OPENAI_DECISIONS_MODEL } from "@pwragent/shared/openai-decisions";
 import { ForgeCiClient } from "../pr-status/forge-ci-client";
 import { StateDb } from "../state/state-db";
@@ -147,16 +148,22 @@ async function fixture(workItem?: FactoryWorkItem, standing = false, selectedBas
   });
   const client = new ForgeCiClient({
     gitlab: { readApi: async () => { throw new Error("Unexpected GitLab request"); } },
-    enabled: () => true, takeToken: () => true, fetch: post,
+    enabled: () => true, takeToken: () => true,
+    fetch: (url, init) => init?.method === "GET" ? Promise.resolve(Response.json({ unrelated: true })) : post(url, init),
     githubToken: async () => { await beforeToken(); return "synthetic-token"; },
   });
   const requestGithub = vi.fn<ForgeCiClient["requestGithub"]>(async (repo, request) => {
     expect(repo).toEqual({ host: "github.com", provider: "github", owner: "pwrdrvr", repo: "synthetic" });
     if (request.method === "POST") return client.requestGithub(repo, request);
+    const body = request.body as { query: string; variables: { number?: number } };
+    if (body.query.startsWith("query FactoryStandingScope")) {
+      expect(request.body).toMatchObject({ variables: { owner: "pwrdrvr", name: "synthetic", target: "main", base: "refs/heads/main" } });
+      return { data: { repository: { id: repositoryId, nameWithOwner: repository, base: remote.base,
+        isFork: remote.isFork, viewerPermission: "WRITE", mergeQueue: remote.mergeQueue } } };
+    }
     expect(request).toMatchObject({ graphql: true, path: "", body: { variables: {
       head: `refs/heads/${branch}`, base: "refs/heads/main",
     } } });
-    const body = request.body as { query: string; variables: { number?: number } };
     expect(body.query).toMatch(/^query FactoryPublication/);
     expect(request.method).toBeUndefined();
     if (remote.unreadable) throw new Error("Lost provider reply");
@@ -229,6 +236,11 @@ async function fixture(workItem?: FactoryWorkItem, standing = false, selectedBas
     discoverGhCommands: async () => ({ selectedCommand: "/fixture/gh" }) as never,
     runGhCommand,
   });
+  const sharedStack = vi.fn<ForgeCiClient["requestGithub"]>(async (_repo, request) => {
+    const args = request.graphql
+      ? [`query=${(request.body as { query: string }).query}`] : [request.path];
+    return JSON.parse((await runGhCommand("/fixture/gh", args)).stdout);
+  });
   const federation = {
     knownLocalInstanceId: () => owner.instanceId,
     factoryExecutorHost: () => owner,
@@ -257,6 +269,7 @@ async function fixture(workItem?: FactoryWorkItem, standing = false, selectedBas
   let queueLevel: "allow" | "ask" = "allow";
   let now = Date.now();
   let attached: ReturnType<typeof vi.fn> | undefined;
+  let attachmentFailure: "before_write" | "after_write" | undefined;
   let services: Services;
   let observeStandingPr: ReturnType<typeof createFactoryOperatorCommands>["observeStandingPr"];
   let cachePr: (pr: PrSummary) => Promise<void>;
@@ -280,17 +293,22 @@ async function fixture(workItem?: FactoryWorkItem, standing = false, selectedBas
     const track = vi.fn<Parameters<typeof createOwnerFactoryStanding>[0]["track"]>(async (threadId, url, fence) => {
       await fence.prepareDispatch();
       fence.assertCurrent();
+      if (attachmentFailure === "before_write") return false;
       await overlay.addThreadPullRequestReference({
         backend: "codex", threadId,
         pr: { provider: "github", org: "pwrdrvr", repo: "synthetic", number: pr.number, url,
           state: "pending", reviewState: "ready_for_review" },
       });
-      return true;
+      return attachmentFailure !== "after_write";
     });
     attached = track;
     const commands = createFactoryOperatorCommands({
       publication: options,
-      landing: { ...options, github: requestLanding, githubEnabled: () => forge.enabled, fetcher },
+      landing: { ...options, github: requestLanding, githubEnabled: () => forge.enabled, fetcher,
+        githubStanding: (repo, request, signal) =>
+          (request.body as { query?: string } | undefined)?.query?.startsWith("query FactoryLanding")
+            ? requestLanding(repo, request, signal) : sharedStack(repo, request, signal),
+      },
       standing: { ...options, now: () => now, track, assess,
         prepareQueuePolicy: async () => () => { if (queueLevel !== "allow") throw new Error("Ask requires an operator."); },
       },
@@ -361,7 +379,8 @@ async function fixture(workItem?: FactoryWorkItem, standing = false, selectedBas
     setBeforeToken(value: typeof beforeToken) { beforeToken = value; },
     setPolicy(value: boolean) { policyEnabled = value; },
     setCreate(value: typeof onCreate) { onCreate = value; },
-    dependencies, forge, integration, live, providerWrites, requestLanding, runGhCommand,
+    dependencies, forge, integration, live, providerWrites, requestLanding, runGhCommand, sharedStack,
+    unrelatedRead: () => client.requestGithub({ provider: "github", host: "github.com", owner: "other", repo: "other" }, { path: "repos/other/other" }),
     landing: <T = { status: string; planId: string; resetId: string }>(action: string, extra = {}) =>
       command<T>("factory-landing", { action, approvalId, ...extra }),
     directLanding: (action: string, extra = {}) => handleOutpostCommand(services, "factory-landing", { action, approvalId, ...extra }),
@@ -369,6 +388,9 @@ async function fixture(workItem?: FactoryWorkItem, standing = false, selectedBas
     setDecisionHandler(value: typeof assessViaHandler) { assessViaHandler = value; },
     setModel(value: typeof modeled) { modeled = value; },
     setQueueLevel(value: typeof queueLevel) { queueLevel = value; },
+    setAttachmentFailure(value: typeof attachmentFailure) { attachmentFailure = value; },
+    recordUsage: (lines: Parameters<SqliteOverlayStore["upsertThreadUsageLines"]>[0]["lines"]) =>
+      new SqliteOverlayStore(db!).upsertThreadUsageLines({ lines }),
     setNow(value: number) { now = value; },
     ownerNow: () => now,
     command,
@@ -892,7 +914,7 @@ async function standingFixture() {
     h.command<{ status: string; confirm: string }>("factory-standing", { action, ...params }, false, cliCall);
   await h.clearReview();
   expect(await h.scaling(0)).toMatchObject({ status: "current" });
-  return { ...h, scope, candidate, run, armStanding: async (chosenScope = scope) => {
+  return { ...h, scope, candidate, run, armStanding: async (chosenScope: typeof scope & { notReadyLabel?: string } = scope) => {
     const preview = await run("preview", { scope: chosenScope }, true);
     expect(preview).toMatchObject({ status: "preview", scope: chosenScope });
     expect(await run("arm", { scope: { ...chosenScope, target: "other" }, confirm: preview.confirm })).toMatchObject({ status: "needs_you" });
@@ -949,11 +971,11 @@ it("uses one standing job and the existing publication and queue CAS across pend
     expect(h.providerWrites).not.toHaveBeenCalled();
     expect(await h.run("resume", { approvalId }, true)).toMatchObject({ status: "queued" });
     expect(h.providerWrites).toHaveBeenCalledExactlyOnceWith(headOid);
-    expect(h.requestLanding).toHaveBeenCalledTimes(2);
+    expect(h.requestLanding).toHaveBeenCalledTimes(3);
     expect(h.runGhCommand).toHaveBeenCalledTimes(3);
     for (const count of [16, 32, 64]) {
       await Promise.all(Array.from({ length: count }, () => h.event("passing")));
-      expect(h.requestLanding).toHaveBeenCalledTimes(2);
+      expect(h.requestLanding).toHaveBeenCalledTimes(3);
       expect(h.runGhCommand).toHaveBeenCalledTimes(3);
     }
     h.restart();
@@ -969,7 +991,7 @@ it("uses one standing job and the existing publication and queue CAS across pend
     expect(h.providerWrites).toHaveBeenCalledTimes(1);
   });
   expectSqliteWriteBudget({ scenario: "factory-standing-create-and-queue",
-    note: "One grant, model claim and receipt, publication claim and binding, poll attachment and key, explicit resume claim and result, and queue intent and acknowledgement. Background events, shadow, refusals and replays write nothing.", writes });
+    note: "One grant, model claim and receipt, publication claim and binding, poll attachment claim, write and confirmation, resume claim and result, and queue intent and acknowledgement. Background events and completed replays write nothing.", writes });
 });
 
 it("recovers the standing wake from the existing PR cache without a replayed transition", async () => {
@@ -1009,7 +1031,7 @@ it("uses a bounded resume after a head-only wake and fences a revocation during 
     expect(h.assess).toHaveBeenCalledTimes(1);
   });
   expectSqliteWriteBudget({ scenario: "factory-standing-reuse-and-revoke",
-    note: "One model claim and receipt, PR reuse and tracking, two bounded wake decisions, and one revocation. The queue intent is fenced.", writes });
+    note: "One model claim and receipt, PR reuse and confirmed attachment, two bounded wake decisions, and one revocation. The queue intent is fenced.", writes });
 });
 
 it("charges one rejected model assessment, retains its reason, and fences expired grants", async () => {
@@ -1051,7 +1073,8 @@ it("does not preview a grant for origin/main when real Git maps it from release 
   expect(h.requestGithub).not.toHaveBeenCalled();
 });
 
-function realAssessment(fetched: typeof fetch, jevModel: () => string, readKey?: () => Promise<string>) {
+function realAssessment(fetched: typeof fetch, jevModel: () => string, readKey?: () => Promise<string>,
+  recordUsageLines: Parameters<typeof createOpenAIDecisionsAgentToolsHandler>[0]["recordUsageLines"] = async () => {}) {
   vi.stubGlobal("fetch", fetched);
   return createOpenAIDecisionsAgentToolsHandler({
     settings: {
@@ -1062,7 +1085,7 @@ function realAssessment(fetched: typeof fetch, jevModel: () => string, readKey?:
       hasOpenAIDecisionsApiKey: async () => true,
       hasDecisionApiKey: async () => true,
     },
-    recordUsageLines: async () => {},
+    recordUsageLines,
   });
 }
 
@@ -1094,6 +1117,7 @@ function remapStandingTarget(h: Awaited<ReturnType<typeof standingFixture>>) {
 it("rejects the same-OID target remap in armed candidate shadow and advance", async () => {
   const h = await standingFixture();
   await h.armStanding();
+  h.requestGithub.mockClear();
   await remapStandingTarget(h);
   expect(await h.run("shadow", { candidate: h.candidate })).toMatchObject({ status: "shadow", decision: "needs_you" });
   expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "needs_you", reason: expect.stringContaining("target") });
@@ -1110,6 +1134,48 @@ it("rechecks the target after GitHub credential resolution, before claiming crea
   });
   expect(h.post).not.toHaveBeenCalled();
   expect(h.row()).toBeUndefined();
+  await expect(h.unrelatedRead()).resolves.toEqual({ unrelated: true });
+});
+
+it("refuses a GitHub base change during the final local Git read", async () => {
+  const h = await standingFixture();
+  await h.armStanding();
+  expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "waiting_for_integration" });
+  const runGit = gitExecutable.runGitCommand;
+  const git = vi.spyOn(gitExecutable, "runGitCommand").mockImplementation(async (...args) => {
+    const result = await runGit(...args);
+    if (h.requestLanding.mock.calls.length === 2 && args[1].includes("get-url")) {
+      h.live.baseRef = { target: { oid: h.candidate.headOid } };
+    }
+    return result;
+  });
+  try {
+    expect(await h.run("resume", { approvalId: h.approvalId })).toMatchObject({
+      status: "needs_you", reason: expect.stringContaining("target tip"),
+    });
+    expect(h.providerWrites).not.toHaveBeenCalled();
+    expect(await h.landing("reconcile")).toMatchObject({ status: "stale" });
+  } finally { git.mockRestore(); }
+});
+
+it.each([16, 32, 64])("uses two shared stack reads with %i integration checks", async (size) => {
+  const h = await standingFixture();
+  const checks = h.integration.statusCheckRollup.contexts.nodes;
+  const [required] = checks;
+  checks.push(...Array.from({ length: size - 1 }, (_, index) => ({
+    ...required!, id: `CR_unrelated_${index}`, name: `unrelated ${index}`, isRequired: false,
+  })));
+  const reserved = vi.fn(async () => { throw new Error("Operator reserve unavailable"); });
+  const uninstall = installGithubMergeStackTransport({ requestGithubForOperatorMergePreflight: reserved });
+  try {
+    await h.armStanding();
+    expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "waiting_for_integration" });
+    expect(await h.run("resume", { approvalId: h.approvalId })).toMatchObject({ status: "queued" });
+    expect(reserved).not.toHaveBeenCalled();
+    expect(h.sharedStack.mock.calls.map(([, request]) => Boolean(request.graphql))).toEqual([false, true]);
+    expect(h.requestLanding).toHaveBeenCalledTimes(3);
+    expect(h.providerWrites).toHaveBeenCalledTimes(1);
+  } finally { uninstall(); }
 });
 
 it("fences resume before claiming a wake and rechecks the target after the final forge observation", async () => {
@@ -1153,6 +1219,83 @@ const acceptedDecisionAnswers = [
   { type: "score", name: "evidence_coverage", score: 3, confidence: 1 },
   { type: "choice", name: "regression_risk", choice: "low", confidence: 1 },
 ];
+
+it.each(["before_write", "after_write"] as const)("repairs a claimed attachment interrupted %s only when the PR still passes standing policy", async (failure) => {
+  const h = await standingFixture();
+  await h.armStanding({ ...h.scope, notReadyLabel: "hold-for-operator" });
+  h.setAttachmentFailure(failure);
+  expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "needs_you" });
+  h.restart();
+  h.setAttachmentFailure(undefined);
+  h.pr.labels.nodes = [{ name: "hold-for-operator" }];
+  expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "needs_you" });
+  expect(h.attached()).not.toHaveBeenCalled();
+  h.pr.labels.nodes = [];
+  expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "waiting_for_integration" });
+  expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "waiting_for_integration" });
+  expect(h.attached()).toHaveBeenCalledTimes(failure === "before_write" ? 1 : 0);
+  expect(h.post).toHaveBeenCalledTimes(1);
+  expect(h.assess).toHaveBeenCalledTimes(1);
+});
+
+it("holds a recovered creation when the PR has become a draft", async () => {
+  const h = await standingFixture();
+  await h.armStanding();
+  h.setCreate(async () => {
+    h.pr.isDraft = true;
+    h.remote.pullRequests = [h.pr];
+    throw new Error("Lost creation reply");
+  });
+  expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "needs_you" });
+  h.restart();
+  expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "needs_you", reason: expect.stringContaining("draft") });
+  expect(h.attached()).not.toHaveBeenCalled();
+  expect(h.assess).toHaveBeenCalledTimes(1);
+  expect(h.post).toHaveBeenCalledTimes(1);
+});
+
+it("leaves the grant slot free when GitHub cannot confirm the repository or protected queue", async () => {
+  const h = await standingFixture();
+  expect(await h.run("preview", { scope: { ...h.scope, repositoryId: "R_wrong" } }))
+    .toMatchObject({ status: "needs_you" });
+  const preview = await h.run("preview", { scope: h.scope });
+  h.remote.mergeQueue = null;
+  expect(await h.run("arm", { scope: h.scope, confirm: preview.confirm })).toMatchObject({ status: "needs_you" });
+  expect(await h.run("status", { projectKey: h.projectKey })).toMatchObject({ status: "shadow" });
+});
+
+it.each(["merge", "creation", "project"] as const)("keeps documents local and the job slot unused when %s policy changes during key resolution", async (policyChange) => {
+  const h = await standingFixture();
+  const scope = { ...h.scope, assessment: { ...h.scope.assessment, provider: "openai", model: OPENAI_DECISIONS_MODEL } };
+  await h.armStanding(scope);
+  const fetched = vi.fn<typeof fetch>(async () => Response.json({ model: OPENAI_DECISIONS_MODEL, answers: acceptedDecisionAnswers }));
+  bindRealAssessment(h, fetched, undefined, async () => {
+    if (policyChange === "merge") h.setQueueLevel("ask");
+    if (policyChange === "creation") h.setPolicy(false);
+    if (policyChange === "project") getProjectForgeAutomationIndex().set(h.projectKey, { ...DEFAULT_PROJECT_FORGE_AUTOMATION, paused: true });
+    return "fake-key";
+  });
+  expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "needs_you" });
+  expect(fetched).not.toHaveBeenCalled();
+  expect(await h.run("status", { projectKey: h.projectKey })).toMatchObject({ used: 0 });
+});
+
+it("budgets the real OpenAI standing usage flush separately from the Factory outcome", async () => {
+  const h = await standingFixture();
+  const scope = { ...h.scope, assessment: { ...h.scope.assessment, provider: "openai", model: OPENAI_DECISIONS_MODEL } };
+  await h.armStanding(scope);
+  const handler = realAssessment(async () => Response.json({
+    model: OPENAI_DECISIONS_MODEL, answers: acceptedDecisionAnswers,
+    usage: { input_tokens: 10, input_tokens_details: { cached_tokens: 0 }, output_tokens: 2 },
+  }), () => "unused", undefined, async (lines) => { await h.recordUsage(lines); });
+  h.setDecisionHandler((threadId, authority, input) => handler.invokeFactoryAssessment({ backend: "codex", threadId }, authority, input));
+  expect(await h.run("advance", { candidate: h.candidate })).toMatchObject({ status: "waiting_for_integration" });
+  const { writes } = await measureSqliteWrites(flushOpenAIDecisionsUsage);
+  expect(writes.commits).toBe(1);
+  expectSqliteWriteBudget({ scenario: "factory-standing-openai-usage-flush",
+    note: "One measured Decisions usage batch flush after a billed OpenAI standing assessment.", writes });
+  expect((await measureSqliteWrites(flushOpenAIDecisionsUsage)).writes.commits).toBe(0);
+});
 
 it.each(["openai", "jev"] as const)("uses the real %s decision handler and reconciles unknown forge replies without another wire call", async (provider) => {
   const h = await standingFixture();

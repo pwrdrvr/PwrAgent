@@ -206,22 +206,25 @@ export function createOwnerFactoryPublication(options: {
   const store = createFactoryPublicationStorage();
   const creating = new Set<string>();
 
-  function readRemote(selection: FactoryPublicationPlan["selection"], repositoryId?: string, saved?: FactoryPublicationRow) {
+  function readRemote(selection: FactoryPublicationPlan["selection"], repositoryId?: string, saved?: FactoryPublicationRow, standing = false) {
     const tracked = selection.workItem.provider === "github" && selection.workItem.kind === "pull_request"
       ? selection.workItem : undefined;
     return observeFactoryGithubPublication(options.github, {
       ...selection, repositoryId: repositoryId ?? tracked?.repositoryId,
-      prNumber: saved?.prNumber ?? selection.pullRequestNumber, prId: saved?.prId ?? undefined,
+      prNumber: saved?.prNumber ?? selection.pullRequestNumber, prId: saved?.prId ?? undefined, standing,
     });
   }
 
-  async function reconcile(saved: FactoryPublicationRow) {
+  async function reconcile(saved: FactoryPublicationRow, standing?: StandingPublication) {
     const plan = readFactoryPublicationPlan(saved);
     const row = resolveApproval(plan.selection);
     const identity = { approvalId: saved.approvalId, planId: saved.planId, recordedPrNumber: saved.prNumber };
     const unresolved = (reason: string) => ({ ...identity, ...stopped("uncertain", reason) });
     if (creating.has(saved.approvalId)) return unresolved("The claimed PR creation is still in progress. Reconcile after it finishes.");
-    const remote = await readRemote(plan.selection, plan.repositoryId, saved);
+    if (standing && (plan.repositoryId !== standing.repositoryId || plan.selection.base !== standing.target)) {
+      return { ...identity, ...stopped("stale", "The recorded publication is outside the standing scope.") };
+    }
+    const remote = await readRemote(plan.selection, plan.repositoryId, saved, standing !== undefined);
     const pending = saved.creationState === "pending";
     const pr = remote.status === "current" ? remote.pr : undefined;
     // Resolve a possible write even when the old local revision is stale. A
@@ -245,6 +248,11 @@ export function createOwnerFactoryPublication(options: {
     if (!pr) return current.creationState === "refused"
       ? { ...identity, ...stopped("blocked", "GitHub refused creation. Prepare and confirm a replacement plan to try again.") }
       : { ...identity, ...stopped("missing", "No pull request is visible for the armed revision.") };
+    if (standing) {
+      if (pr.readiness !== "ready") return { ...identity, ...stopped("blocked", "The matching pull request is held or in draft.") };
+      standing.assertPolicy(pr.standingLabels ?? [], pr.url);
+      standing.assertAuthority(plan, local);
+    }
     if ((current.prId !== null || !store.settle(current, "none", pr)) && store.read(saved.approvalId)?.prId !== pr.id) {
       return { ...identity, ...stopped("conflict", "A different pull request or approval already owns this publication.") };
     }
@@ -252,7 +260,8 @@ export function createOwnerFactoryPublication(options: {
   }
 
   async function create(plan: FactoryPublicationPlan, record: FactoryPublicationRow, previous: FactoryPublicationRow | undefined,
-    row: ReturnType<typeof resolveApproval>, observedAt: number, checkPolicy: () => void, local: FactoryVerifiedEvidence, fence?: () => void) {
+    row: ReturnType<typeof resolveApproval>, observedAt: number, checkPolicy: () => void, local: FactoryVerifiedEvidence,
+    fence?: () => void, standing?: StandingPublication) {
     const { selection } = plan;
     const creation = selection.creation!;
     let claimed = false;
@@ -265,7 +274,7 @@ export function createOwnerFactoryPublication(options: {
             try { await local.assertTargetCurrent(); }
             catch (error) {
               denial = stopped("stale", error instanceof Error ? error.message : "The standing target changed.");
-              throw error;
+              throw new ForgeReadError("cancelled", denial.reason);
             }
           }),
           beforeDispatch: () => {
@@ -302,14 +311,14 @@ export function createOwnerFactoryPublication(options: {
     if (!receipt || !store.settle(record, receipt.matches ? "returned" : "fenced", receipt)) {
       return { planId: record.planId, ...stopped("uncertain", "GitHub did not confirm the PR creation identity. Reconcile this approval.") };
     }
-    return reconcile(store.read(record.approvalId)!);
+    return reconcile(store.read(record.approvalId)!, standing);
   }
 
   return async (params: unknown, standing?: StandingPublication) => {
     const request = command.parse(params);
     const saved = store.read(request.approvalId);
     if (request.action === "reconcile") {
-      return saved ? reconcile(saved) : { status: "not_armed", approvalId: request.approvalId };
+      return saved ? reconcile(saved, standing) : { status: "not_armed", approvalId: request.approvalId };
     }
     const { action } = request;
     const confirm = request.action === "arm" ? request.confirm : undefined;
@@ -319,7 +328,7 @@ export function createOwnerFactoryPublication(options: {
     if (saved) {
       previous = readFactoryPublicationPlan(saved);
       const { base: _resolvedBase, ...previousRequest } = previous.selection;
-      if (action === "arm" && confirm === saved.planId && JSON.stringify(selection) === JSON.stringify(previousRequest)) return reconcile(saved);
+      if (action === "arm" && confirm === saved.planId && JSON.stringify(selection) === JSON.stringify(previousRequest)) return reconcile(saved, standing);
       if (selection.previousPlanId !== saved.planId) return { status: "already_armed", approvalId: saved.approvalId, planId: saved.planId };
       if (saved.creationState === "pending") return stopped("uncertain", "Reconcile the possible PR creation before preparing a replacement plan.");
       if (previous.selection.branch !== selection.branch
@@ -387,12 +396,12 @@ export function createOwnerFactoryPublication(options: {
       standing.assertPolicy(pr?.standingLabels ?? [], pr?.url);
       standing.assertAuthority(plan, local);
     });
-    if (checkPolicy) return create(plan, record, saved, row, observedAt, checkPolicy, local, fence);
+    if (checkPolicy) return create(plan, record, saved, row, observedAt, checkPolicy, local, fence, standing);
     if (standing) await local.assertTargetCurrent();
     if (!store.arm(record, saved, fence)) {
       const concurrent = store.read(selection.approvalId);
       if (concurrent?.planId !== planId) return stopped("conflict", "A different plan or approval already owns this publication.");
-      return reconcile(concurrent);
+      return reconcile(concurrent, standing);
     }
     return result(plan, planId, pr);
   };

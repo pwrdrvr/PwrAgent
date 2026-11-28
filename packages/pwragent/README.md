@@ -712,6 +712,9 @@ name and node ID, and one protected queue target. This command is available on
 the operator's local Outpost socket. A restricted Factory builder profile,
 agent tools, and federation have no standing-authority endpoint.
 
+Preview and arm each verify the repository node ID, write permission, target
+tip and protected queue against GitHub before the grant can be stored.
+
 Pass this request to `pwragent factory-standing --params-file /request.json`
 with a future expiry in epoch milliseconds. Replace the example model with
 the exact model ID the owner sends to the selected provider and expects in its reply.
@@ -812,6 +815,9 @@ manual review. A spent cap prevents new jobs,
 while a charged job can continue within its unexpired active grant.
 
 After publication, the owner attaches the PR to its implementation thread.
+If the attachment is interrupted, advance the same candidate again. The owner
+rechecks standing publication policy and confirms the attachment without
+repeating a recorded assessment or PR creation.
 When existing background PR polling sees the matching head pass, `job` can
 report `wake: "head_passing"` as a hint. The observer uses an indexed lookup
 and records no Factory writes or forge effects. The owner can also recover

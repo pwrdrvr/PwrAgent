@@ -19,7 +19,7 @@ export function lazyFactoryCommand<Args extends unknown[], Result>(load: () => P
 export function createFactoryOperatorCommands(options: {
   publication: Parameters<typeof createOwnerFactoryPublication>[0];
   landing: Parameters<typeof createOwnerFactoryLanding>[0];
-  standing: Omit<Parameters<typeof createOwnerFactoryStanding>[0], "publication" | "landing" | "headPassing">;
+  standing: Omit<Parameters<typeof createOwnerFactoryStanding>[0], "publication" | "landing" | "headPassing" | "github" | "prepareCreatePolicy">;
   readPrStatus: Parameters<typeof createFactoryStandingWake>[0]["readPrStatus"];
 }) {
   const factoryPublication = lazyFactoryCommand(async () => {
@@ -40,6 +40,7 @@ export function createFactoryOperatorCommands(options: {
     const { createOwnerFactoryStanding } = await import("./factory-standing");
     const standing = createOwnerFactoryStanding({
       ...options.standing, publication: factoryPublication, landing: factoryLanding,
+      github: options.publication.github, prepareCreatePolicy: (...args) => options.publication.prepareCreatePolicy(...args),
       headPassing: (job) => wake.headPassing(job),
     });
     return (params: unknown) => standing.command(params);

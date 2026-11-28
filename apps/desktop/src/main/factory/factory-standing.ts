@@ -2,13 +2,14 @@ import { z } from "zod";
 import { buildPullRequestStatusKey } from "@pwragent/shared/contracts/navigation";
 import { factoryWorkItemKey } from "@pwragent/shared/factory-work-item";
 import { FACTORY_PR_PRESET, type FactoryDecisionAuthority } from "../openai-decisions/factory-pr-assessment";
+import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import {
   createFactoryAdmissionStorage, createFactoryPublicationStorage, createFactoryStandingStorage, type FactoryStandingGrant, type FactoryStandingJob,
 } from "../storage/factory-admission-storage";
 import { isFactoryBranchName, isFactoryStandingDocument, readFactoryIntegrationTarget, readFactoryStandingDocuments } from "./factory-branch-evidence";
 import { assertFactoryProjectAllowsQueue, factoryRequiredChecks, type createOwnerFactoryLanding } from "./factory-landing";
 import { localFactoryOwner, registeredFactoryProject, sameFactoryOwner } from "./factory-local-authority";
-import { factoryGithubRepository } from "./factory-publication-github";
+import { factoryGithubRepository, verifyFactoryGithubStandingScope } from "./factory-publication-github";
 import {
   createFactoryPublicationEvidence, factoryPlanDigest, factoryPublicationSubject, normalizeFactoryPublication, readFactoryPublicationPlan,
   type createOwnerFactoryPublication, type FactoryPublicationPlan, type FactoryVerifiedEvidence,
@@ -54,6 +55,8 @@ type TrackingFence = { prepareDispatch: () => Promise<void>; assertCurrent: () =
 type Options = Parameters<typeof createFactoryPublicationEvidence>[0] & {
   publication: ReturnType<typeof createOwnerFactoryPublication>;
   landing: ReturnType<typeof createOwnerFactoryLanding>;
+  github: Parameters<typeof verifyFactoryGithubStandingScope>[0];
+  prepareCreatePolicy: Parameters<typeof createOwnerFactoryPublication>[0]["prepareCreatePolicy"];
   prepareQueuePolicy(threadId: string, repository: ReturnType<typeof factoryGithubRepository>): Promise<PolicyCheck>;
   assess(threadId: string, authority: FactoryDecisionAuthority, input: unknown): Promise<unknown>;
   track(threadId: string, url: string, fence: TrackingFence): Promise<boolean>;
@@ -156,6 +159,11 @@ export function createOwnerFactoryStanding(options: Options) {
     }
     if (expiresAt <= now() || expiresAt > now() + DAY) return needsYou("Select an expiry within the next 24 hours.");
     const id = digest(config);
+    if (request.action === "arm" && request.confirm !== id) return needsYou("Preview and confirm the exact scope and owner before arming.");
+    if (!await verifyFactoryGithubStandingScope(options.github, config, target.oid)) {
+      return needsYou("GitHub did not confirm the first-party repository, target tip, write permission and protected queue.");
+    }
+    if (!sameFactoryOwner(owner(), local) || expiresAt <= now()) return needsYou("The Factory owner or grant expiry changed during preflight.");
     if (request.action === "preview") return {
       status: "preview", confirm: id, scope: config,
       reason: "One model assessment and at most one publication and protected queue admission per charged job.",
@@ -167,7 +175,6 @@ export function createOwnerFactoryStanding(options: Options) {
       ],
       acceptance: { impact: "limited", regressionRisk: "low", coverage: 2.5, confidence: 0.8 },
     };
-    if (request.confirm !== id) return needsYou("Preview and confirm the exact scope and owner before arming.");
     return store.arm({ id, projectKey, expiresAt, jobCap, state: "active", scopeJson: JSON.stringify(config) })
       ? { status: "armed", grantId: id, reason: "Standing effects are available only within this scope and budget." }
       : needsYou("The project already has a pilot grant.");
@@ -202,7 +209,7 @@ export function createOwnerFactoryStanding(options: Options) {
         return needsYou("The saved publication or target revision changed.");
       }
       await evidence.assertTarget(selection, config.target);
-      return jobDecision(job);
+      if (job.attachmentConfirmed || job.wakeUsed) return jobDecision(job);
     }
     if (!job && store.used(grant.id) >= config.jobCap) return needsYou("The nonrenewing job budget is spent.");
     const local = await evidence.verify(selection);
@@ -216,10 +223,6 @@ export function createOwnerFactoryStanding(options: Options) {
     const checkQueuePolicy = await options.prepareQueuePolicy(approved.target.threadId, repository);
     checkQueuePolicy();
 
-    const trackingFence: TrackingFence = {
-      prepareDispatch: () => local.assertTargetCurrent(),
-      assertCurrent: () => { active(config, grant); local.assertCurrent(); },
-    };
     const standing = {
       repositoryId: config.repositoryId, target: config.target, allowOpen: config.effects.publication === "open_or_reuse",
       assertPolicy: (labels: string[], url?: string) => {
@@ -232,10 +235,21 @@ export function createOwnerFactoryStanding(options: Options) {
       },
     };
     const existing = publications.read(input.approvalId);
+    const finishPublication = async (claimed: FactoryStandingJob, result: Awaited<ReturnType<Options["publication"]>>) => {
+      const pr = result.status === "published" ? result.pullRequest : undefined;
+      return trackPublished(claimed, approved.target.threadId, {
+        prepareDispatch: () => local.assertTargetCurrent(),
+        assertCurrent: () => {
+          local.assertCurrent();
+          assertAssessed(config, grant, claimed, local);
+          standing.assertPolicy(pr?.standingLabels ?? [], pr?.url);
+        },
+      }, result);
+    };
     if (existing && existing.planId !== job?.planId) return needsYou("This item already has a manual publication plan.");
     if (existing && job && !shadow) {
       assertAssessed(config, grant, job, local);
-      return trackPublished(job, approved.target.threadId, trackingFence, await options.publication({ action: "reconcile", approvalId: input.approvalId }));
+      return finishPublication(job, await options.publication({ action: "reconcile", approvalId: input.approvalId }, standing));
     }
 
     const prepared = await options.publication({ action: "prepare", ...fields }, standing);
@@ -264,6 +278,8 @@ export function createOwnerFactoryStanding(options: Options) {
       return needsYou("This job was charged for different evidence or a different publication plan.");
     }
     if (!job) {
+      const checkCreatePolicy = prepared.mode === "open_pr"
+        ? await options.prepareCreatePolicy(approved.target.threadId, repository, true) : undefined;
       let reserved = false;
       const { planId } = prepared;
       let raw: unknown;
@@ -273,8 +289,10 @@ export function createOwnerFactoryStanding(options: Options) {
           prepareDispatch: async () => {
             await local.assertTargetCurrent();
             return () => {
+              checkCreatePolicy?.();
+              standing.assertPolicy(prepared.pullRequest?.standingLabels ?? [], prepared.pullRequest?.url);
               if (reserved || !store.reserve(grant, { approvalId: input.approvalId, planId, evidenceId: observedEvidenceId,
-                inputDigest, headOid: input.headOid }, now, trackingFence.assertCurrent)) {
+                inputDigest, headOid: input.headOid }, now, local.assertCurrent)) {
                 active(config, grant);
                 throw new Error("The job is already reserved or the standing budget changed.");
               }
@@ -292,7 +310,7 @@ export function createOwnerFactoryStanding(options: Options) {
     }
     if (!job) return needsYou("The assessment receipt is unavailable.");
     assertAssessed(config, grant, job, local);
-    return trackPublished(job, approved.target.threadId, trackingFence, await options.publication({ action: "arm", ...fields, confirm: prepared.planId }, standing));
+    return finishPublication(job, await options.publication({ action: "arm", ...fields, confirm: prepared.planId }, standing));
   }
 
   async function trackPublished(job: FactoryStandingJob, threadId: string, fence: TrackingFence,
@@ -306,12 +324,18 @@ export function createOwnerFactoryStanding(options: Options) {
     const [org, repo] = repository.split("/");
     const prKey = buildPullRequestStatusKey({ provider: "github.com", org: org!, repo: repo!, number: saved.prNumber });
     await fence.prepareDispatch();
-    if (store.track(job, prKey, fence.assertCurrent)) {
-      if (!await options.track(threadId, result.pullRequest.url, fence).catch(() => false)) {
-        return needsYou("The PR was published. Owner polling could not attach it. Use resume after exact integration succeeds.");
-      }
-    } else if (store.job(job.approvalId)?.prKey !== prKey) {
+    if (!store.track(job, prKey, fence.assertCurrent) && store.job(job.approvalId)?.prKey !== prKey) {
       return needsYou("Another job owns this PR's event delivery.");
+    }
+    // If the process stopped after the overlay write, use the existing durable
+    // attachment as evidence and avoid replaying its side effects.
+    const [attachments] = getDesktopOverlayStore().readNavigationPullRequests([{ backend: "codex", threadId }]);
+    const alreadyAttached = attachments?.some((pr) => pr.explicitlyAttached && buildPullRequestStatusKey(pr) === prKey);
+    if (!alreadyAttached && !await options.track(threadId, result.pullRequest.url, fence).catch(() => false)) {
+      return needsYou("The PR was published. Owner polling could not attach it. Advance the exact candidate again.");
+    }
+    if (!store.confirmAttachment(job, prKey) && !store.job(job.approvalId)?.attachmentConfirmed) {
+      return needsYou("The PR attachment could not be confirmed.");
     }
     return { status: "waiting_for_integration", reason: "The verified PR is published. A fresh exact integration success may admit it to the protected queue.",
       pullRequest: result.pullRequest, inputDigest: job.inputDigest };
@@ -320,7 +344,9 @@ export function createOwnerFactoryStanding(options: Options) {
   function jobDecision(job: FactoryStandingJob) {
     if (job.wakeResult) return JSON.parse(job.wakeResult) as Decision;
     if (job.wakeUsed) return needsYou("A wake was claimed. Inspect the existing landing receipt before manual action.");
-    if (job.prKey) return { status: "waiting_for_integration", reason: "Waiting for an exact integration success wake.", prKey: job.prKey };
+    if (job.prKey) return job.attachmentConfirmed
+      ? { status: "waiting_for_integration", reason: "Waiting for an exact integration success wake.", prKey: job.prKey }
+      : needsYou("Advance the exact candidate again to confirm the PR attachment.");
     const assessment = job.assessmentJson ? assessmentReceipt.parse(JSON.parse(job.assessmentJson)) : undefined;
     if (!assessment?.passed) return needsYou(assessment?.reason ?? "The model request has no complete receipt. Use manual review.");
     return needsYou("There is no tracked publication. Advance the exact candidate or inspect its publication receipt.");
@@ -335,7 +361,7 @@ export function createOwnerFactoryStanding(options: Options) {
 
   async function resumeOnce(job: FactoryStandingJob) {
     const afterPending = job.wakeUsed === 1 && jobDecision(job).status === "waiting_for_integration";
-    if (!job.prKey || (job.wakeUsed && !afterPending)) return jobDecision(job);
+    if (!job.prKey || (!job.attachmentConfirmed && !job.wakeUsed) || (job.wakeUsed && !afterPending)) return jobDecision(job);
     const attempt = afterPending ? 2 : 1;
     const saved = publications.read(job.approvalId);
     if (saved?.planId !== job.planId) return needsYou("The recorded publication changed.");
