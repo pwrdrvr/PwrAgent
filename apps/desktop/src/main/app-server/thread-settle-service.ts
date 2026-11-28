@@ -35,21 +35,35 @@ export async function setLocalThreadSettled(
   const backend = request.backend ?? "codex";
   const ref = { backend, threadId: request.threadId };
   const registry = getDesktopBackendRegistry();
+  let tray: NavigationThreadSummary[] = [];
   if (request.settled) {
     const busy = registry.threadSettleBusy(ref);
     if (busy) return { ...ref, refusal: busy };
     const index = await loadLocalNavigationQueryIndex({ callerReason: "settle-thread", registry });
-    if (trayBusy(navigationThreadDescendantsResolver(index)(ref))) return { ...ref, refusal: "subthread-working" };
+    tray = navigationThreadDescendantsResolver(index)(ref);
+    if (trayBusy(tray)) return { ...ref, refusal: "subthread-working" };
   }
-  const write = async () => getDesktopOverlayStore().setThreadsSettled({
-    threads: [{ ...ref, ...(request.seenUpdatedAt !== undefined ? { seenUpdatedAt: request.seenUpdatedAt } : {}) }],
-    settled: request.settled,
-    at: Date.now(),
-  });
+  // Check the live records again at the write: a turn that started while the
+  // index loaded has already run its un-settle, so it must refuse here.
+  let refusal: SetThreadSettledResponse["refusal"];
+  const write = async () => {
+    if (request.settled) {
+      refusal = registry.threadSettleBusy(ref)
+        ?? (tray.some((thread) => registry.threadSettleBusy({ backend: thread.source, threadId: thread.id }))
+          ? "subthread-working" : undefined);
+      if (refusal) return [];
+    }
+    return getDesktopOverlayStore().setThreadsSettled({
+      threads: [{ ...ref, ...(request.seenUpdatedAt !== undefined ? { seenUpdatedAt: request.seenUpdatedAt } : {}) }],
+      settled: request.settled,
+      at: Date.now(),
+    });
+  };
   const existing = getExistingDesktopBackendRegistry();
   const changed = existing
     ? await existing.withThreadLifecycleMutation(ref, write)
     : await write();
+  if (refusal) return { ...ref, refusal };
   await announceSettleChanges(changed, request.seenUpdatedAt);
   if (request.settled) void registry.releaseSettledThreadSession(ref).catch(() => {});
   const overlay = await getDesktopOverlayStore().getThreadOverlayState(ref);

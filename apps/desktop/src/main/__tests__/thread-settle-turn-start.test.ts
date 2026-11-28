@@ -141,3 +141,25 @@ it("refuses Settle while a sub-thread anywhere in the tray is working, and settl
   expect(settled.refusal).toBeUndefined();
   expect(settled.settledAt).toEqual(expect.any(Number));
 });
+
+it("refuses a Settle whose thread starts a turn while the owner reads the tray", async () => {
+  // The busy check and the write are separated by the index read. A turn
+  // that starts in that gap has already run its un-settle, so the write
+  // itself must see the turn and refuse.
+  ScriptedCodexTransport.reset();
+  const fixture = await startDesktopOwnerFixture({ tempPrefix: "pwragent-settle-race", runtimeInstanceId: "settle-race-desktop" });
+  close = fixture.close;
+  owner.registry = fixture.registry;
+  const { registry, overlayStore, workspace } = fixture;
+  const { setLocalThreadSettled } = await import("../app-server/thread-settle-service");
+  const threadId = (await registry.startThread({ backend: "codex", cwd: workspace })).threadId;
+
+  const pending = setLocalThreadSettled({ backend: "codex", threadId, settled: true });
+  ScriptedCodexTransport.notify(threadId, "turn/started", {
+    threadId, turn: { id: "turn-race", status: "inProgress", items: [], error: null },
+  });
+  await until(() => registry.threadSettleBusy({ backend: "codex", threadId }) === "running");
+  expect(await pending).toEqual({ backend: "codex", threadId, refusal: "running" });
+  await delay(50);
+  expect((await overlayStore.getThreadOverlayState({ backend: "codex", threadId }))?.settledAt).toBeUndefined();
+});

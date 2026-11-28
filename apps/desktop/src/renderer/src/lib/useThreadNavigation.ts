@@ -1,7 +1,8 @@
-import type {
-  SetThreadSettledResponse,
-  SettleDirectoryUnpinnedCandidate,
-  SettleDirectoryUnpinnedResponse,
+import {
+  threadSettleRefusalText,
+  type SetThreadSettledResponse,
+  type SettleDirectoryUnpinnedCandidate,
+  type SettleDirectoryUnpinnedResponse,
 } from "@pwragent/shared/contracts/thread-settle";
 import { formatArchiveCleanupNotice, formatArchiveCleanupProgress, type ArchiveThreadNotice } from "./archive-cleanup-notice";
 import { newThreadModelSettingsRecent } from "./model-settings-recents";
@@ -3625,9 +3626,9 @@ export function useThreadNavigation(
     collapsed: boolean,
   ) => Promise<void>;
   /**
-   * Settle or Unsettle a root on its owner. Settling a peer thread from the
-   * main window also drops this viewer's pin of it. Resolves the owner's
-   * refusal, if any.
+   * Settle or Unsettle a thread on its owner. Settling a peer thread from
+   * the main window also drops this viewer's pin of it. An owner's refusal
+   * is shown as a notice and resolved.
    */
   setThreadSettled?: (
     thread: NavigationThreadSummary,
@@ -10586,6 +10587,9 @@ export function useThreadNavigation(
           ...(settled && thread.updatedAt !== undefined ? { seenUpdatedAt: thread.updatedAt } : {}),
           ...(federationTarget ? { federationTarget } : {}),
         });
+        // The owner checks the whole tray, which this window may not have
+        // loaded, so a refusal the menu could not foresee still says why.
+        if (response.refusal) publishThreadActionError("settle-thread", new Error(threadSettleRefusalText(response.refusal)));
         invalidateNavigation();
         return response;
       } catch (error) {

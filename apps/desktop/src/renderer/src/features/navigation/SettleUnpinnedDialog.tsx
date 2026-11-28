@@ -22,7 +22,9 @@ type DialogState =
   | { kind: "loading" }
   | { kind: "ready"; preview: SettleDirectoryUnpinnedResponse }
   | { kind: "settling"; preview: SettleDirectoryUnpinnedResponse }
-  | { kind: "failed"; message: string; preview?: SettleDirectoryUnpinnedResponse };
+  | { kind: "failed"; message: string; preview?: SettleDirectoryUnpinnedResponse }
+  /** The owner settled fewer than confirmed: the rest changed since the list was read. */
+  | { kind: "partial"; settled: number; left: number };
 
 function formatThreads(count: number): string {
   return count === 1 ? "1 thread" : `${count} threads`;
@@ -54,13 +56,17 @@ export function SettleUnpinnedDialog(props: SettleUnpinnedDialogProps) {
     return () => { current = false; };
   }, [directory, settle]);
 
-  const preview = state.kind === "loading" ? undefined : state.preview;
+  const preview = state.kind === "loading" || state.kind === "partial" ? undefined : state.preview;
   const candidates = preview?.candidates ?? [];
   const confirm = (): void => {
     if (!preview || candidates.length === 0) return;
     setState({ kind: "settling", preview });
     settle(directory, candidates).then(
-      () => onClose(),
+      (result) => {
+        const settled = result.settled ?? candidates.length;
+        if (settled >= candidates.length) onClose();
+        else setState({ kind: "partial", settled, left: candidates.length - settled });
+      },
       (error: unknown) => setState({
         kind: "failed", preview, message: error instanceof Error ? error.message : String(error),
       }),
@@ -84,16 +90,20 @@ export function SettleUnpinnedDialog(props: SettleUnpinnedDialogProps) {
         role="dialog"
       >
         <h2 id="settle-unpinned-title">
-          {candidates.length > 0
-            ? `Settle ${formatThreads(candidates.length)} in ${directory.label}?`
-            : `Settle unpinned threads in ${directory.label}`}
+          {state.kind === "partial"
+            ? `Settled ${formatThreads(state.settled)} in ${directory.label}`
+            : candidates.length > 0
+              ? `Settle ${formatThreads(candidates.length)} in ${directory.label}?`
+              : `Settle unpinned threads in ${directory.label}`}
         </h2>
         <p id="settle-unpinned-summary">
-          {state.kind === "loading"
-            ? "Finding idle unpinned threads…"
-            : candidates.length > 0
-              ? "Each moves to Settled and is marked read. A new turn brings a thread back to Unpinned."
-              : "No idle unpinned threads to settle."}
+          {state.kind === "partial"
+            ? `${formatThreads(state.left)} changed since this list was read and ${state.left === 1 ? "stays" : "stay"} where ${state.left === 1 ? "it was" : "they were"}.`
+            : state.kind === "loading"
+              ? "Finding idle unpinned threads…"
+              : candidates.length > 0
+                ? "Each moves to Settled and is marked read. A new turn brings a thread back to Unpinned."
+                : "No idle unpinned threads to settle."}
           {preview && preview.skippedBusy > 0
             ? ` ${formatThreads(preview.skippedBusy)} still working or waiting to send ${preview.skippedBusy === 1 ? "stays" : "stay"} in Unpinned.`
             : ""}
@@ -110,7 +120,7 @@ export function SettleUnpinnedDialog(props: SettleUnpinnedDialogProps) {
         ) : null}
         <div className="pr-detach-warning-dialog__actions">
           <button ref={cancelRef} type="button" onClick={onClose}>
-            Cancel
+            {state.kind === "partial" ? "Close" : "Cancel"}
           </button>
           {candidates.length > 0 ? (
             <button
