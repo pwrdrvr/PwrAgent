@@ -67,7 +67,7 @@ type Source = {
   refresh?(backend: AppServerBackendKind, id: string, activity: boolean, workers: boolean): Promise<AppServerThreadSummary | undefined> | undefined;
   cached(backend: AppServerBackendKind, id: string): AppServerThreadSummary | undefined;
   workspaceRoots?(): string[];
-  needsCheckoutRefresh?(previous: ProviderRow | undefined, row: ProviderRow | undefined): boolean;
+  needsCheckoutRefresh?(previous: ProviderRow | undefined, row: ProviderRow | undefined): boolean | Promise<boolean>;
   join(rows: ProviderRow[], coverage: NavigationQueryIndex["coverage"], checkouts: "saved" | "reuse" | "refresh",
     seedCurrent?: () => boolean): Promise<NavigationQueryIndex>;
   releaseSeedJoin?(): void;
@@ -319,6 +319,10 @@ export class LiveNavigationIndex {
   attachments(ref: NavigationIdentity) {
     const position = this.publishedPositions.get(buildThreadIdentityKey(ref.backend, ref.threadId));
     return position === undefined ? [] : this.snapshot?.threads[position]?.prs ?? [];
+  }
+
+  hasPublishedThread(ref: NavigationIdentity): boolean {
+    return this.publishedPositions.has(buildThreadIdentityKey(ref.backend, ref.threadId));
   }
 
   async viewer(owner: NavigationQueryIndex, viewer: NavigationViewerProjection, version: string): Promise<NavigationQueryIndex> {
@@ -612,6 +616,20 @@ export class LiveNavigationIndex {
     if (!wasReconciling) await new Promise<void>((resolve) => setImmediate(resolve));
   }
 
+  private async allowStaleWhileReading<T>(work: Promise<T>, recheckDirectoryVersion = false): Promise<T> {
+    const release = setImmediate(() => {
+      this.reconciling = true;
+      this.directoryReconciliation ||= recheckDirectoryVersion;
+      this.background?.resolve();
+    });
+    try { return await work; } finally { clearImmediate(release); }
+  }
+
+  private needsCheckoutRefresh(previous: ProviderRow | undefined, row: ProviderRow | undefined, fallback: boolean): boolean | Promise<boolean> {
+    const result = this.source.needsCheckoutRefresh?.(previous, row) ?? fallback;
+    return typeof result === "boolean" ? result : this.allowStaleWhileReading(result, true);
+  }
+
   private async apply(index: NavigationQueryIndex, changes: Map<string, RowChange>, patch: RowPatch): Promise<NavigationQueryIndex> {
     this.advancePositions(index, false);
     const canPublishLifecycleEdit = index === this.snapshot;
@@ -629,8 +647,11 @@ export class LiveNavigationIndex {
       if (change.enrichment) continue;
       const previous = this.providers.get(id);
       if (change.removed) {
-        refreshCheckouts ||= this.source.needsCheckoutRefresh?.(previous, undefined)
-          ?? Boolean(previous?.source === "codex" && (previous.projectKey || previous.gitOriginUrl));
+        if (!refreshCheckouts) {
+          const refresh = this.needsCheckoutRefresh(previous, undefined,
+            Boolean(previous?.source === "codex" && (previous.projectKey || previous.gitOriginUrl)));
+          refreshCheckouts = typeof refresh === "boolean" ? refresh : await refresh;
+        }
         if (this.source.retentionChanged) this.providerBytes -= jsonBytes(previous);
         this.providers.delete(id);
         this.source.forget?.(id);
@@ -641,11 +662,7 @@ export class LiveNavigationIndex {
         ? this.source.refresh?.(change.backend, change.id, Boolean(change.activity), Boolean(change.workers)) : undefined;
       let fresh: AppServerThreadSummary | undefined;
       if (refresh) {
-        const release = setImmediate(() => {
-          this.reconciling = true;
-          this.background?.resolve();
-        });
-        try { fresh = await refresh; } catch (error) { this.source.failed(error); } finally { clearImmediate(release); }
+        try { fresh = await this.allowStaleWhileReading(refresh); } catch (error) { this.source.failed(error); }
       }
       const cached = change.listing ?? fresh ?? this.source.cached(change.backend, change.id);
       if (!previous && !cached) {
@@ -673,10 +690,11 @@ export class LiveNavigationIndex {
         && (provider.updatedAt ?? 0) < cached.updatedAt) provider.updatedAt = cached.updatedAt;
       provider.threadStatus = this.source.status?.(provider) ?? provider.threadStatus;
       if (change.discovered) delete provider.archivedAt;
-      if (provider.source === "codex" && (previous?.projectKey || provider.projectKey || previous?.gitOriginUrl || provider.gitOriginUrl)
+      if (!refreshCheckouts && provider.source === "codex" && (previous?.projectKey || provider.projectKey || previous?.gitOriginUrl || provider.gitOriginUrl)
         && (!previous || previous.projectKey !== provider.projectKey || previous.gitOriginUrl !== provider.gitOriginUrl
           || !isDeepStrictEqual(previous.linkedDirectories, provider.linkedDirectories))) {
-        refreshCheckouts ||= this.source.needsCheckoutRefresh?.(previous, provider) ?? true;
+        const refresh = this.needsCheckoutRefresh(previous, provider, true);
+        refreshCheckouts = typeof refresh === "boolean" ? refresh : await refresh;
       }
       inputs.push(provider);
       if (this.source.retentionChanged) this.providerBytes += jsonBytes(provider) - jsonBytes(previous);

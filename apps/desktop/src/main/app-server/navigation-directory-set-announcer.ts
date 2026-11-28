@@ -1,5 +1,5 @@
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
-import type { NavigationDirectorySummary } from "@pwragent/shared/contracts/navigation";
+import type { NavigationDirectorySummary, NavigationIdentity } from "@pwragent/shared/contracts/navigation";
 import {
   NAVIGATION_DIRECTORY_SET_CHANGED_METHOD,
   NAVIGATION_LIVE_INDEX_RECONCILED_METHOD,
@@ -65,11 +65,12 @@ export function directorySetMayHaveChanged(event: AgentEvent): boolean {
 
 /** These notices also reach the live owner. An invalidation without the
  * original lifecycle event needs the ordinary directory-set discovery. */
-export function canReuseLiveDirectorySet(event: AgentEvent): boolean {
+export function canReuseLiveDirectorySet(event: AgentEvent, containsThread: (ref: NavigationIdentity) => boolean): boolean {
   if (event.federationTarget?.scope === "remote") return false;
   const { method, params } = event.notification;
   return method === "thread/started" || method === "thread/archived" || method === "thread/deleted" || method === "thread/unarchived"
-    || method === "thread/pin/added"
+    || (method === "thread/pin/added" && typeof params.threadId === "string"
+      && containsThread({ backend: event.backend, threadId: params.threadId }))
     || (method === "navigation/threadDirectories/updated" && params.reason === "thread-created");
 }
 

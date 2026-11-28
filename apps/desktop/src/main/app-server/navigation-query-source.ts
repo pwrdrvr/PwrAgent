@@ -45,7 +45,7 @@ import {
   type CompactStackMembership, type SelectedStackLayer, type StackSummary,
 } from "@pwragent/shared/stacks/stack-status";
 import { comparePullRequestStack } from "@pwragent/shared/pull-request-rollup";
-import { readNavigationCheckouts } from "../git-info/directory-store";
+import { readNavigationCheckout, readNavigationCheckouts } from "../git-info/directory-store";
 
 // Keep a bounded comparison candidate across nearby refreshes. The serving
 // window and the provider/filesystem validation on its expiry still apply.
@@ -794,11 +794,14 @@ function navigationCheckoutPath(thread: AppServerThreadSummary): string | undefi
   return path.resolve(thread.projectKey);
 }
 
+type NavigationCheckoutEvidence = Awaited<ReturnType<typeof readNavigationCheckout>>;
+
 async function projectNavigationCheckoutDirectories(
   threads: AppServerThreadSummary[],
   signal: AbortSignal,
   checkpoint: NavigationIndexCheckpoint,
-  options: { requireVerifiedDirectories?: boolean; refreshProviders?: boolean },
+  options: { requireVerifiedDirectories?: boolean; refreshProviders?: boolean;
+    recordCheckout?: (cwd: string, evidence: NavigationCheckoutEvidence) => void },
 ) {
   const verified = options.requireVerifiedDirectories === true;
   const fresh = verified || options.refreshProviders === true;
@@ -838,6 +841,7 @@ async function projectNavigationCheckoutDirectories(
   const projected = new Map<AppServerThreadSummary, AppServerThreadSummary>();
   const worktreeRepositoryAliases = new Map<string, { adminPath: string; path: string; label: string }>();
   for (const { cwd, rows, checkout } of observed) {
+    options.recordCheckout?.(cwd, checkout);
     if (!checkout) continue;
     const separate = checkout.separateGit;
     const primary = separate && !separate.primary && primaryByCommon.get(separate.commonDirectory);
@@ -886,6 +890,11 @@ async function projectNavigationCheckoutDirectories(
 const directorySetLog = getMainLogger("pwragent:navigation-directory-set");
 let directorySetAnnouncer: NavigationDirectorySetAnnouncer | undefined;
 
+function readLiveDirectoryOwner(registry: DesktopBackendRegistry): LiveNavigationIndex | undefined {
+  const owner = liveOwners.get(registry);
+  return owner?.overlay === getDesktopOverlayStore() ? owner.scopes.get("all")?.reference.deref() : undefined;
+}
+
 /** This owner's announcer; the federation runtime says when viewers watch it. */
 export function getNavigationDirectorySetAnnouncer(): NavigationDirectorySetAnnouncer {
   directorySetAnnouncer ??= new NavigationDirectorySetAnnouncer({
@@ -898,8 +907,7 @@ export function getNavigationDirectorySetAnnouncer(): NavigationDirectorySetAnno
     rebuild: async ({ refreshProviders, reuseLive }) => {
       if (reuseLive) {
         const registry = getDesktopBackendRegistry();
-        const owner = liveOwners.get(registry);
-        const live = owner?.overlay === getDesktopOverlayStore() ? owner.scopes.get("all")?.reference.deref() : undefined;
+        const live = readLiveDirectoryOwner(registry);
         if (live) {
           const index = await live.read().catch(() => undefined);
           if (index?.coverage?.state === "complete" && live.isCurrent(index)) {
@@ -911,8 +919,10 @@ export function getNavigationDirectorySetAnnouncer(): NavigationDirectorySetAnno
       await loadLocalNavigationQueryIndex({ callerReason: "directory-set-announcer", refreshProviders });
     },
     subscribeInputs: (changed) => {
-      const unsubscribeEvents = getDesktopBackendRegistry().onEvent?.((event) => {
-        if (directorySetMayHaveChanged(event)) changed(canReuseLiveDirectorySet(event));
+      const registry = getDesktopBackendRegistry();
+      const unsubscribeEvents = registry.onEvent?.((event) => {
+        if (directorySetMayHaveChanged(event)) changed(canReuseLiveDirectorySet(event,
+          (ref) => readLiveDirectoryOwner(registry)?.hasPublishedThread(ref) === true));
       });
       const unsubscribeLaunchpads = getDesktopOverlayStore().onDirectoryLaunchpadsChanged?.(changed);
       return () => {
@@ -1333,6 +1343,7 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
     return { projectKey, linkedDirectories, observedGitBranch };
   }
   let checkouts = new Map<string, { input: CheckoutFields; output: CheckoutFields }>();
+  let checkoutEvidence = new Map<string, NavigationCheckoutEvidence>();
   const checkoutSignaturesById = new Map<string, string>();
   const checkoutSignatures = new Map<string, Set<string>>();
   function checkoutSignature(row: AppServerThreadSummary): string | undefined {
@@ -1446,18 +1457,28 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
       const donor = checkoutSignatures.get(signature)?.values().next().value;
       const checkout = donor === undefined ? undefined : checkouts.get(donor);
       if (!checkout) return true;
-      const id = buildThreadIdentityKey(row.source, row.id);
-      checkouts.set(id, checkout);
-      rememberCheckoutSignature(id, signature);
-      return false;
+      const cwd = navigationCheckoutPath(row)!;
+      // The Git store owns the observation's lifetime. A matching provider
+      // signature alone cannot tell whether checkout geometry has changed.
+      return readNavigationCheckout(cwd).then((observed) => {
+        if (!isDeepStrictEqual(observed, checkoutEvidence.get(cwd))) return true;
+        checkoutEvidence.set(cwd, observed);
+        const id = buildThreadIdentityKey(row.source, row.id);
+        checkouts.set(id, checkout);
+        rememberCheckoutSignature(id, signature);
+        return false;
+      });
     },
     join: (rows, coverage, mode, seedCurrent) => listingDiagnostics.trace("index", {}, async () => {
       const seed = seedJoin;
       seedJoin = undefined;
       const enrich = mode !== "saved";
-      const projected = mode === "refresh" ? await projectNavigationCheckoutDirectories(rows, AbortSignal.timeout(30_000), () => {}, {})
-        : { threads: rows.map(useCheckout), worktreeRepositoryAliases: aliases };
+      const evidence = mode === "refresh" ? new Map<string, NavigationCheckoutEvidence>() : checkoutEvidence;
+      const projected = mode === "refresh" ? await projectNavigationCheckoutDirectories(rows, AbortSignal.timeout(30_000), () => {}, {
+        recordCheckout: (cwd, observed) => { evidence.set(cwd, observed); },
+      }) : { threads: rows.map(useCheckout), worktreeRepositoryAliases: aliases };
       aliases = projected.worktreeRepositoryAliases;
+      checkoutEvidence = evidence;
       checkouts = new Map(rows.map((input, i) => [buildThreadIdentityKey(input.source, input.id),
         { input: checkoutFields(input), output: checkoutFields(projected.threads[i]!) }]));
       if (mode !== "reuse") {

@@ -108,7 +108,8 @@ function createSource(coverage: "complete" | "checking" | "degraded" = "complete
   };
 }
 
-it("reuses a verified checkout for a Codex start and archive while another member still supplies it", async () => {
+it.each(["unchanged checkout", "expired checkout with a new Git root"] as const)(
+  "scopes Codex lifecycle reads for an %s", async (scenario) => {
   const source = createSource();
   const seed: NavigationThreadSummary = { id: "seed", source: "codex", title: "Seed", titleSource: "explicit",
     projectKey: "/fixture/known", linkedDirectories: [{ id: "/fixture/known", kind: "local", path: "/fixture/known", label: "Known" }],
@@ -126,7 +127,10 @@ it("reuses a verified checkout for a Codex start and archive while another membe
     source.navigationDirectoryScope.invalidate(event);
     for (const listener of source.listeners) listener(event);
   };
-  using checkout = vi.spyOn(checkoutStore, "readNavigationCheckouts").mockResolvedValue([]);
+  let checkoutDirectory = seed.linkedDirectories[0]!;
+  using checkout = vi.spyOn(checkoutStore, "readNavigationCheckouts").mockImplementation(async (paths) =>
+    paths.map(() => ({ directories: [checkoutDirectory] })));
+  using targeted = vi.spyOn(checkoutStore, "readNavigationCheckout").mockImplementation(async () => ({ directories: [checkoutDirectory] }));
   using joined = vi.spyOn(mocks.store, "readNavigationQueryIndex").mockImplementation(({ threads: inputs }) => {
     const { threads } = mocks.store.readNavigationQueryThreads({ threads: inputs });
     return { threads, directories: buildDirectorySummaries({ threads }) };
@@ -138,6 +142,26 @@ it("reuses a verified checkout for a Codex start and archive while another membe
   checkout.mockClear();
   joined.mockClear();
   directories.mockClear();
+  if (scenario === "expired checkout with a new Git root") {
+    checkoutDirectory = { id: "/fixture", kind: "local", path: "/fixture", label: "Fixture" };
+    const checked = Promise.withResolvers<{ directories: typeof seed.linkedDirectories }>();
+    targeted.mockReturnValueOnce(checked.promise);
+    emit({ method: "thread/started", params: { thread: newcomer } });
+    try {
+      expect(await read()).toBe(initial);
+    } finally {
+      checked.resolve({ directories: [checkoutDirectory] });
+    }
+    let started = await read();
+    for (let attempt = 0; attempt < 20 && started.directories[0]?.path !== "/fixture"; attempt++) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      started = await read();
+    }
+    expect(started.directories.map(({ path, threadKeys }) => [path, [...threadKeys].sort()]))
+      .toEqual([["/fixture", ["codex:new", "codex:seed"]]]);
+    expect(targeted).toHaveBeenCalledExactlyOnceWith(path.resolve("/fixture/known"));
+    return;
+  }
   emit({ method: "thread/started", params: { thread: newcomer } });
   const started = await read();
   expect(started.directories[0]?.latestUpdatedAt).toBe(2);
@@ -146,13 +170,16 @@ it("reuses a verified checkout for a Codex start and archive while another membe
   } } as AgentEvent)?.directoryKeys).toEqual(["directory:/fixture/known"]);
   emit({ method: "thread/archived", params: { threadId: newcomer.id } });
   expect((await read()).directories).toEqual(initial.directories);
+  expect(targeted).toHaveBeenCalledExactlyOnceWith(path.resolve("/fixture/known"));
   expect(checkout).not.toHaveBeenCalled();
   expect(joined).not.toHaveBeenCalled();
   expect(directories).not.toHaveBeenCalled();
 });
 
-it.each(["a settled observation", "a failed live read"] as const)("keeps a directory-set watcher current after %s", async (outcome) => {
+it.each(["a settled observation", "a failed live read", "an unindexed pin"] as const)("keeps a directory-set watcher current after %s", async (outcome) => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
+  using _projects = vi.spyOn(worktreeProjects, "resolveNavigationWorktreeProjects")
+    .mockImplementation(async (directories) => ({ directories }));
   const source = createSource();
   const seed: NavigationThreadSummary = { id: "member", source: "claude", title: "Member", titleSource: "explicit",
     linkedDirectories: [{ id: "/fixture/known", kind: "local", path: "/fixture/known", label: "Known" }],
@@ -185,6 +212,9 @@ it.each(["a settled observation", "a failed live read"] as const)("keeps a direc
     watcher.observe(initial.directories);
     watcher.setWatched(true);
     joined.mockClear();
+    emit({ method: "thread/pin/added", params: { threadId: seed.id, pinnedRank: "100" } });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(joined).not.toHaveBeenCalled();
     const newcomer = { ...seed, id: "new-member", updatedAt: 2 };
     threads.push(newcomer);
     emit({ method: "thread/started", params: { threadId: newcomer.id } });
@@ -210,6 +240,12 @@ it.each(["a settled observation", "a failed live read"] as const)("keeps a direc
     reconciled = Promise.withResolvers<void>();
     const newDirectory = { ...newcomer, linkedDirectories: [{ id: "/fixture/new", kind: "local" as const, path: "/fixture/new", label: "New" }] };
     threads.push(newDirectory);
+    if (outcome === "an unindexed pin") {
+      emit({ method: "thread/pin/added", params: { threadId: newDirectory.id, pinnedRank: "100" } });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(announcements).toEqual(["changed"]);
+      return;
+    }
     emit({ method: "thread/started", params: { thread: newDirectory } });
     expect(await read()).toBe(archived);
     await reconciled.promise;
