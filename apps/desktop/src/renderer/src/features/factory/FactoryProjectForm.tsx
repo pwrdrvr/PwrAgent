@@ -32,7 +32,7 @@ export function FactoryProjectBar(props: {
   const origin = props.selected?.origin;
   return (
     <div className="factory-project-bar">
-      <ProjectPicker value={value} directories={directories} portal defaultOpen={!props.selected}
+      <ProjectPicker value={value} directories={directories} portal defaultOpen={!props.selected} emptyLabel="Choose a project"
         disabled={props.busy}
         onSelect={(directory) => {
           const project = props.projects.find((candidate) => candidate.key === directory.key);

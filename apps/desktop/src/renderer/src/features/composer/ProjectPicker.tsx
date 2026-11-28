@@ -59,6 +59,8 @@ export type ProjectPickerProps = {
    * host that clips or is narrower than the 440px panel (the context rail).
    */
   portal?: boolean;
+  /** The trigger's text with no project selected. */
+  emptyLabel?: string;
   /** Opens on mount, for a surface whose first step is choosing a project. */
   defaultOpen?: boolean;
   onOpenChange?: (open: boolean) => void;
@@ -155,7 +157,7 @@ export function ProjectPicker(props: ProjectPickerProps): ReactElement {
 
   const sorted = useMemo(() => projectPickerRows(props.directories, query), [props.directories, query]);
 
-  const buttonLabel = props.value ? formatLabel(props.value) : "No selected project";
+  const buttonLabel = props.value ? formatLabel(props.value) : props.emptyLabel ?? "No selected project";
   const isEmpty = !props.value;
 
   return (
