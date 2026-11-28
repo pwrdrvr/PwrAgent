@@ -12234,9 +12234,16 @@ button.stack-display__thread,
 /* With a Settled section below it, Unpinned stacks on top of Settled at the
    bottom of the list: each header below the viewport sticks there, in
    section order, and a later header covers an earlier one at the top. The
-   offset is Settled's band: its 24px floor plus the margin above it. */
+   offset is Settled's stuck box alone, its 24px floor: a stuck box keeps
+   none of its flow margin, so adding Settled's margin-top here opened a
+   4px strip between the two bands where rows showed through. */
 .directory-row__threads--settled .directory-row__thread-divider[data-section="unpinned"] {
-  bottom: calc(24px + var(--directory-thread-divider-margin) - var(--directory-list-end-pad, 0px));
+  bottom: calc(24px - var(--directory-list-end-pad, 0px));
+}
+
+/* Focus scrolling must clear both stacked bands, not just one. */
+.directory-list:has(.directory-row__threads--settled) {
+  scroll-padding-bottom: 48px;
 }
 
 :root:not([data-native-drag-active]) .directory-row__thread-divider:hover:not(:disabled) {

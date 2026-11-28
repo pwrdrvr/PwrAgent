@@ -656,6 +656,43 @@ describe("Tangerine Terminal theme contract", () => {
     expect(list).toMatch(new RegExp(`\\bscroll-padding-bottom:\\s*${dividerHeight}px;`));
   });
 
+  it("stacks Unpinned flush on Settled at the lane's bottom edge", () => {
+    // Oracle: both bands stuck to the bottom form one opaque run from the
+    // lane's edge up. A stuck box keeps none of its flow margin, so an
+    // Unpinned inset that also counted Settled's margin-top opened a 4px
+    // strip between the bands where pinned rows showed through. A headless
+    // Chromium sweep of the real sidebar found it at every scroll position
+    // that sticks both, and found focus scrolling a row behind the pair.
+    const vars: Record<string, number> = {
+      "--directory-list-end-pad": Number(/--directory-list-end-pad:\s*(\d+)px;/
+        .exec(extractRuleBody(css, ".directory-list"))?.[1]),
+      "--directory-thread-divider-margin": Number(/--directory-thread-divider-margin:\s*(\d+)px;/.exec(css)?.[1]),
+    };
+    // Resolves `calc()` over px literals and the custom properties above.
+    const px = (value: string): number => {
+      const expression = value
+        .replace(/var\((--[\w-]+)(?:,\s*[^)]*)?\)/g, (_, name: string) => {
+          expect(vars[name], name).toEqual(expect.any(Number));
+          return String(vars[name]);
+        })
+        .replace(/calc\(/g, "(")
+        .replace(/px/g, "");
+      expect(expression).toMatch(/^[\d\s+\-*/().]+$/);
+      return Number(new Function(`return (${expression});`)());
+    };
+    const insetOf = (selector: string) => px(/\bbottom:\s*([^;]+);/.exec(extractRuleBody(css, selector))![1]!);
+    const divider = extractRuleBody(css, ".directory-row__thread-divider");
+    const height = Number(/\bmin-height:\s*(\d+)px;/.exec(divider)?.[1]);
+    // A bottom-stuck box ends `end pad + inset` above the lane's visible edge.
+    const settledBottom = vars["--directory-list-end-pad"]! + insetOf(".directory-row__thread-divider");
+    const unpinnedBottom = vars["--directory-list-end-pad"]!
+      + insetOf('.directory-row__threads--settled .directory-row__thread-divider[data-section="unpinned"]');
+    expect({ settledBottom, unpinnedBottom }).toEqual({ settledBottom: 0, unpinnedBottom: settledBottom + height });
+    // Focus scrolling clears the pair, not one band.
+    expect(extractRuleBody(css, ".directory-list:has(.directory-row__threads--settled)"))
+      .toMatch(new RegExp(`\\bscroll-padding-bottom:\\s*${height * 2}px;`));
+  });
+
   it("does not leave unresolved theme token references in app.css", () => {
     const localTokens = new Set([
       "thinking-scanner-beam-width",
