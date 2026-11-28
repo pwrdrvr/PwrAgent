@@ -1,7 +1,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import fc from "fast-check";
 import { useMemo, type ComponentProps } from "react";
-import { beforeAll, describe, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import type { BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
@@ -10,7 +10,7 @@ import {
   expectModelSettingsToList,
   expectedModelDropdown,
 } from "../../../test/model-catalog";
-import { openModelSettings } from "../../../test/model-settings";
+import { modelSettingsPill, openModelSettings } from "../../../test/model-settings";
 import { Composer as ProductionComposer } from "../Composer";
 
 /**
@@ -117,6 +117,29 @@ describe("composer model picker properties", () => {
             otherInline: true,
           }),
         );
+      } finally {
+        cleanup();
+      }
+    }), { numRuns: 10 });
+  });
+
+  it("checks the rail entry for the provider the reviewer pill names, for any catalog", async () => {
+    await fc.assert(fc.asyncProperty(codexCatalogWithChoiceArbitrary, async ([models, threadModel]) => {
+      try {
+        await renderThreadComposer(models, threadModel.id);
+        fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "/review" } });
+        fireEvent.keyDown(screen.getByLabelText("Reply"), { key: "Enter" });
+        const reviewCard = within(screen.getByRole("group", { name: "Review target" }));
+        const pillProvider = modelSettingsPill("Reviewer model", reviewCard)
+          .querySelector(".model-settings__pill-provider")?.textContent;
+        const panel = openModelSettings("Reviewer model", reviewCard);
+        // The rail and its Unavailable list: every listbox named Provider.
+        const checked = within(panel).getAllByRole("listbox")
+          .filter((list) => (list.getAttribute("aria-label") ?? "").startsWith("Provider"))
+          .flatMap((list) => within(list).getAllByRole("option"))
+          .filter((option) => option.getAttribute("aria-selected") === "true")
+          .map((option) => option.querySelector(".model-settings__option-label")?.textContent);
+        expect(checked).toEqual([pillProvider]);
       } finally {
         cleanup();
       }
