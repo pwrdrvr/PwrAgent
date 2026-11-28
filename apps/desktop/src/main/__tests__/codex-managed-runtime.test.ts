@@ -720,6 +720,63 @@ describe("ensureManagedCodexRuntime", () => {
     });
   });
 
+  it("reuses the verified Prerelease bundle after another profile installs Latest", async () => {
+    const rootDir = await temporaryRoot();
+    const prereleaseVersion = "0.171.0-pwragent.5";
+    const prereleaseTag = `pwragent-v${prereleaseVersion}`;
+    await writeManagedCache(rootDir, {
+      channel: "prerelease", tag: prereleaseTag, version: prereleaseVersion,
+    });
+    const latestVersion = "0.163.0-pwragent.1";
+    const latestTag = `pwragent-v${latestVersion}`;
+    const archive = Buffer.from("promoted Codex archive");
+    const latestFetch = releaseFetch({
+      archive,
+      archiveName: `pwragent-codex-${latestVersion}-linux-x86_64.tar.gz`,
+      digest: createHash("sha256").update(archive).digest("hex"),
+      tag: latestTag,
+    });
+    const common = {
+      arch: "x64",
+      extractArchive: async (_archivePath: string, targetDir: string) => {
+        await writeFakeBundle(targetDir, "linux");
+      },
+      now: () => 101,
+      platform: "linux",
+      probeVersion: versionByTag({ [prereleaseTag]: prereleaseVersion }, latestVersion),
+      rootDir,
+    } as const;
+    await expect(ensureManagedCodexRuntime({
+      ...common, channel: "latest", checkMode: "force", fetch: latestFetch,
+    })).resolves.toMatchObject({ metadata: { tag: latestTag } });
+
+    const network = vi.fn(async () => new Response("offline", { status: 503 }));
+    const controller = new AbortController();
+    try {
+      const latest = await ensureManagedCodexRuntime({
+        ...common, channel: "latest", checkMode: "ttl", fetch: network,
+      });
+      const prerelease = await ensureManagedCodexRuntime({
+        ...common, channel: "prerelease", checkMode: "ttl", fetch: network,
+        signal: controller.signal,
+      });
+      expect(existsSync(path.join(rootDir, "versions", prereleaseTag, "codex"))).toBe(true);
+      expect(latest.metadata.tag).toBe(latestTag);
+      expect(prerelease.metadata.tag).toBe(prereleaseTag);
+      expect(network).not.toHaveBeenCalled();
+      // The default profile may still remember Latest from an earlier boot.
+      // Its startup pin must give way if the saved track has a verified build.
+      await expect(retainManagedCodexCommand(latest.command, {
+        ...common, channel: "prerelease",
+      })).rejects.toThrow("Cached managed Codex selection is no longer valid");
+      await expect(retainManagedCodexCommand(prerelease.command, {
+        ...common, channel: "prerelease",
+      })).resolves.toBeUndefined();
+    } finally {
+      controller.abort();
+    }
+  });
+
   it("checks the new track after an in-flight check for the other one", async () => {
     // A track switch can land while the old track's check is still running.
     // Joining that check would hand the switch the build the operator left.

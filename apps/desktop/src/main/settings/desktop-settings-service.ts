@@ -395,7 +395,7 @@ type DesktopSettingsServiceOptions = {
   configStore?: DesktopConfigStore;
   defaultDeveloperMode?: boolean;
   defaultManagedGrokBuilds?: boolean;
-  retainCachedCodexCommand?: (command: string) => Promise<void>;
+  retainCachedCodexCommand?: (command: string, channel?: DesktopUpdateChannel) => Promise<void>;
   ensureManagedCodexRuntime?: (options: {
     channel: DesktopUpdateChannel;
     checkMode: ManagedCodexCheckMode;
@@ -3433,7 +3433,14 @@ export class DesktopSettingsService {
           this.sessionCodexRetention = Promise.resolve()
             .then(async () => {
               if (this.commandDiscoveryLifetime.signal.aborted) return;
-              await (this.options.retainCachedCodexCommand ?? retainManagedCodexCommand)(cached.command);
+              const channel = this.resolveManagedCodexEnabled()
+                ? this.resolveManagedCodexBuildChannel()
+                : undefined;
+              if (this.options.retainCachedCodexCommand) {
+                await this.options.retainCachedCodexCommand(cached.command, channel);
+              } else {
+                await retainManagedCodexCommand(cached.command, { channel });
+              }
             })
             .then(() => {
               if (this.commandDiscoveryLifetime.signal.aborted

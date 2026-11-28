@@ -79,8 +79,9 @@ export function initializeDesktopSettingsService(): DesktopSettingsService {
       // keep managed downloads opt-in until the downstream signing lane is
       // configured and publishing signed Apple/Windows assets.
       defaultManagedGrokBuilds: app.isPackaged !== true,
-      retainCachedCodexCommand: async (command) => {
+      retainCachedCodexCommand: async (command, channel) => {
         await retainManagedCodexCommand(command, {
+          channel,
           requirePlatformSignature: app.isPackaged === true,
         });
         await retainOpenAiCodexCommand(command);
