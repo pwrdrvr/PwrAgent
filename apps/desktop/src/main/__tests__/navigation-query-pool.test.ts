@@ -7,6 +7,7 @@ import type {
   NavigationSelectedDetailResponse,
 } from "@pwragent/shared/contracts/navigation";
 import { NavigationQueryPool } from "../app-server/navigation-query-pool";
+import { navigationRequestForOwner } from "../federation/federation-navigation-query";
 
 const request: NavigationQueryRequest = {
   protocol: 2,
@@ -29,15 +30,19 @@ function threadLinkRequest(threadId: string): NavigationQueryRequest {
   return { ...request, consumer: "exact-link", query: { kind: "exact", identities: [{ backend: "codex", threadId }] } };
 }
 
-async function checkThreadLinkContention(linkCount: number, ownerOffset: number) {
+async function checkThreadLinkContention(linkCount: number, ownerOffset: number, openQueuedLink = false) {
   const pool = new NavigationQueryPool();
   const releases: Array<() => void> = [];
+  const passiveLoads = new Set<number>();
   let holdLinks = true;
   const links = Array.from({ length: linkCount }, (_, i) => pool.read({
     consumerId: `link-${i}`,
     request: threadLinkRequest(`thread-${ownerOffset + i}`),
-    load: () => holdLinks
-      ? new Promise<NavigationQueryPage>((resolve) => { releases.push(() => resolve(page)); }) : Promise.resolve(page),
+    load: () => {
+      passiveLoads.add(i);
+      return holdLinks
+        ? new Promise<NavigationQueryPage>((resolve) => { releases.push(() => resolve(page)); }) : Promise.resolve(page);
+    },
   }));
   try {
     expect(releases.length).toBeLessThanOrEqual(4);
@@ -51,6 +56,13 @@ async function checkThreadLinkContention(linkCount: number, ownerOffset: number)
     expect(foreground).toHaveBeenCalledOnce();
     expect(readDetail).toHaveBeenCalledOnce();
     await Promise.all([sidebar, stack]);
+    if (openQueuedLink) {
+      const loadCard = vi.fn(async () => page);
+      const card = pool.read({ consumerId: "opened-link",
+        request: { ...threadLinkRequest(`thread-${ownerOffset + 4}`), readReason: "demand" }, load: loadCard });
+      expect(loadCard).toHaveBeenCalledOnce();
+      await expect(card).resolves.toEqual(page);
+    }
   } finally {
     holdLinks = false;
     releases.forEach((release) => release());
@@ -58,11 +70,82 @@ async function checkThreadLinkContention(linkCount: number, ownerOffset: number)
     links.forEach((_, i) => pool.release(`link-${i}`));
     pool.release("sidebar");
     pool.release("stack");
+    pool.release("opened-link");
   }
+  if (openQueuedLink) expect(passiveLoads.has(4)).toBe(false);
 }
 
 it("admits a sidebar page during a burst of passive thread-link reads", async () => {
   await checkThreadLinkContention(8, 0);
+});
+
+it("opens a card for a queued chip while four unrelated passive reads are active", async () => {
+  await checkThreadLinkContention(8, 0, true);
+});
+
+it("sends demand to the owner when the card's passive RPC is already in flight", async () => {
+  const pool = new NavigationQueryPool();
+  const request = { ...threadLinkRequest("remote-thread"),
+    federationTarget: { scope: "remote", instanceId: "peer" } as const };
+  let finishPassive!: (value: NavigationQueryPage) => void;
+  const passive = pool.read({ consumerId: "passive", request,
+    load: () => new Promise((resolve) => { finishPassive = resolve; }) });
+  const loadDemand = vi.fn(async () => page);
+  const demand = pool.read({ consumerId: "card", request: { ...request, readReason: "demand" }, load: loadDemand });
+  try {
+    expect(loadDemand).toHaveBeenCalledOnce();
+    await expect(demand).resolves.toEqual(page);
+  } finally {
+    finishPassive(page);
+    await Promise.allSettled([passive, demand]);
+    pool.release("passive");
+    pool.release("card");
+  }
+});
+
+async function checkReciprocalThreadLinks(count: number, openedEvery: number): Promise<void> {
+  vi.useFakeTimers();
+  try {
+    const pools = [new NavigationQueryPool({ onDiagnosticWarning: () => {} }),
+      new NavigationQueryPool({ onDiagnosticWarning: () => {} })] as const;
+    const deadlineAt = Date.now() + 50;
+    const ownerReads = vi.fn(async () => page);
+    const requests = pools.flatMap((viewer, source) => {
+      const destination = source === 0 ? 1 : 0;
+      const owner = pools[destination];
+      return Array.from({ length: count }, (_, i) => {
+        const consumerId = `out-${source}-${i}`;
+        const peerConsumerId = `in-${source}-${i}`;
+        const readReason = openedEvery > 0 && i % openedEvery === 0 ? "demand" as const : undefined;
+        const target = { scope: "remote" as const, instanceId: `instance-${destination}` };
+        const request = { ...threadLinkRequest(`thread-${i}`), deadlineAt, readReason, federationTarget: target };
+        return viewer.read({ consumerId, request,
+          load: async () => {
+            // Both viewers can fill their outbound allowance before delivery.
+            await Promise.resolve();
+            return owner.read({ consumerId: peerConsumerId, scopeKey: `federation:instance-${source}`,
+              request: navigationRequestForOwner(request, target), load: ownerReads }).finally(() => owner.release(peerConsumerId));
+          },
+        }).finally(() => viewer.release(consumerId));
+      });
+    });
+    const results = Promise.allSettled(requests);
+    await vi.advanceTimersByTimeAsync(50);
+    expect((await results).map(({ status }) => status)).toEqual(Array(2 * count).fill("fulfilled"));
+    expect(ownerReads).toHaveBeenCalledTimes(2 * count);
+    expect(pools.map((pool) => pool.getBudgetUsage().activeReads)).toEqual([0, 0]);
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
+it("completes simultaneous outbound link bursts on both owners", async () => {
+  await checkReciprocalThreadLinks(4, 0);
+});
+
+it("completes reciprocal passive and opened link reads with one owner load per request", async () => {
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 4, max: 20 }), fc.integer({ min: 0, max: 4 }),
+    checkReciprocalThreadLinks), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
 });
 
 it("keeps capacity available after passive callers time out while their owner reads finish", async () => {
@@ -94,7 +177,7 @@ it("keeps capacity available after passive callers time out while their owner re
 });
 
 it("bounds passive navigation occupancy across link bursts", async () => {
-  await fc.assert(fc.asyncProperty(fc.integer({ min: 8, max: 40 }), fc.nat(), checkThreadLinkContention), {
+  await fc.assert(fc.asyncProperty(fc.integer({ min: 8, max: 40 }), fc.nat(), fc.boolean(), checkThreadLinkContention), {
     numRuns: Number(process.env.MBT_RUNS ?? 5),
   });
 });

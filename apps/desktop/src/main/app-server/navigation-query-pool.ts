@@ -21,13 +21,16 @@ const MAX_QUERIES = 8;
 const MAX_EXACT_RESOURCES = 32;
 const MAX_RETAINED_BYTES = 64 * 1024 * 1024;
 const MAX_ACTIVE_READS = 8;
-// Each query can hold one physical slot. Leave room in both budgets for
-// navigation driven by the operator when a transcript mounts many links.
-const MAX_THREAD_LINK_QUERIES = 4;
+// Each query can hold one physical slot. A viewer can spend four slots on
+// passive links and two more on explicit remote cards. Those six outbound
+// waits must leave room for owner reads when two peers call each other.
+const THREAD_LINK_QUERY_LIMITS = { passive: 4, incoming: 2, "outbound-demand": 2 } as const;
+type ThreadLinkAdmission = keyof typeof THREAD_LINK_QUERY_LIMITS;
 const DEADLINE_MS = 10_000;
 const MAX_PENDING_READS = 256;
 const MAX_CONSUMERS = 256;
 const NON_LINK_ADMISSION_RESERVE = 32;
+const INTERACTIVE_ADMISSION_RESERVE = 16;
 const DEFAULT_SLOW_READ_THRESHOLD_MS = 2_000;
 const BUSY_WARNING_COOLDOWN_MS = 1_000;
 const navigationPoolLog = getMainLogger("pwragent:navigation-pool");
@@ -55,7 +58,7 @@ type Read = {
 
 type Query = {
   kind: "query" | keyof ExactResources;
-  threadLink: boolean;
+  threadLinkAdmission?: ThreadLinkAdmission;
   ownerKey: string;
   threadKey?: string;
   active: boolean;
@@ -74,6 +77,14 @@ function readsOf(query: Query): Read[] {
 
 function ownerKey(target?: FederationTarget): string {
   return JSON.stringify(target?.scope === "remote" ? ["remote", target.instanceId] : ["local"]);
+}
+
+function threadLinkAdmission(request: NavigationQueryRequest, fromPeer: boolean): ThreadLinkAdmission | undefined {
+  if (!isThreadLinkNavigationQuery(request)) return undefined;
+  if (request.readReason === "demand") {
+    return !fromPeer && request.federationTarget?.scope === "remote" ? "outbound-demand" : undefined;
+  }
+  return fromPeer ? "incoming" : "passive";
 }
 
 function navigationReadCancelled(): NavigationQueryError {
@@ -108,17 +119,21 @@ export class NavigationQueryPool {
     request: NavigationQueryRequest;
     load: Load<NavigationQueryPage>;
   }): Promise<NavigationQueryPage> {
+    const fromPeer = params.scopeKey?.startsWith("federation:") === true;
+    const admission = threadLinkAdmission(params.request, fromPeer);
     return listingDiagnostics.trace("navigation", { ...listingRequestFields(params.request),
-      ...(params.scopeKey?.startsWith("federation:") ? { source: "owner" as const } : {}),
+      ...(fromPeer ? { source: "owner" as const } : {}),
     }, () => this.readOperation({
       ...params,
       kind: "query",
       queryKind: params.request.query.kind,
       consumer: params.request.consumer,
-      threadLink: isThreadLinkNavigationQuery(params.request),
+      threadLinkAdmission: admission,
       ownerKey: ownerKey(params.request.federationTarget),
-      // Mention reads omit stack projection even when their query matches a full navigation read.
+      // Mention reads omit stack projection. Opening a remote card must also
+      // reach the peer as demand even if a passive RPC is already in flight.
       key: JSON.stringify(["query", params.scopeKey ?? "renderer", params.request.federationTarget ?? { scope: "local" },
+        admission === "outbound-demand",
         params.request.consumer === "mentions", params.request.query.kind === "group-members" && params.request.readReason === "pins",
         navigationQueryKey(params.request)]),
       operationKey: JSON.stringify([params.request.cursor ?? null, params.request.anchor ?? null,
@@ -161,7 +176,7 @@ export class NavigationQueryPool {
     kind: Query["kind"];
     queryKind?: string;
     consumer?: string;
-    threadLink?: boolean;
+    threadLinkAdmission?: ThreadLinkAdmission;
     detailResource?: "stackLayers";
     ownerKey: string;
     threadKey?: string;
@@ -204,7 +219,8 @@ export class NavigationQueryPool {
       });
     const consumers = new Set(this.consumerKeys.keys());
     const pendingAdmissions = [...this.admissions.values()].reduce((count, entries) => count + entries.size, 0);
-    const reserve = params.threadLink ? NON_LINK_ADMISSION_RESERVE : 0;
+    const reserve = params.threadLinkAdmission === "passive" ? NON_LINK_ADMISSION_RESERVE
+      : params.threadLinkAdmission === "incoming" ? INTERACTIVE_ADMISSION_RESERVE : 0;
     if ((!consumers.has(params.consumerId) && consumers.size >= MAX_CONSUMERS - reserve)
       || this.pendingReads + pendingAdmissions >= MAX_PENDING_READS - reserve) {
       const error = new NavigationQueryError("navigation_busy", "Navigation demand budget is occupied.");
@@ -243,7 +259,9 @@ export class NavigationQueryPool {
         this.evictUnused();
         const isQuery = params.kind === "query";
         const entries = [...this.queries.values()].filter((entry) => (entry.kind === "query") === isQuery);
-        const linkLimitReached = params.threadLink && entries.filter((entry) => entry.threadLink).length >= MAX_THREAD_LINK_QUERIES;
+        const linkAdmission = params.threadLinkAdmission;
+        const linkLimitReached = linkAdmission !== undefined
+          && entries.filter((entry) => entry.threadLinkAdmission === linkAdmission).length >= THREAD_LINK_QUERY_LIMITS[linkAdmission];
         let atLimit = linkLimitReached || entries.length >= (isQuery ? MAX_QUERIES : MAX_EXACT_RESOURCES);
         if (atLimit) {
           // Mounted views own their displayed pages and owner cursors. An idle
@@ -251,7 +269,7 @@ export class NavigationQueryPool {
           // Preserve consumer leases separately so eviction cannot bypass the
           // consumer budget or cancel physical work still in progress.
           for (const [idleKey, idle] of this.queries) {
-            if ((idle.kind === "query") !== isQuery || (linkLimitReached && !idle.threadLink)
+            if ((idle.kind === "query") !== isQuery || (linkLimitReached && idle.threadLinkAdmission !== linkAdmission)
               || idle.active || idle.reads.size || idle.overtaken.size) continue;
             for (const page of idle.pages.values()) this.retainedBytes -= page.bytes;
             this.queries.delete(idleKey);
@@ -260,9 +278,12 @@ export class NavigationQueryPool {
           }
         }
         if (!atLimit) {
-          query = { kind: params.kind, threadLink: params.threadLink === true, ownerKey: params.ownerKey, threadKey: params.threadKey,
+          query = { kind: params.kind, threadLinkAdmission: linkAdmission, ownerKey: params.ownerKey, threadKey: params.threadKey,
             active: false, invalidationSequence: 0, consumers: new Set(), pages: new Map(), reads: new Map(), overtaken: new Set() };
           this.queries.set(key, query);
+          // A passive caller already waiting for the same local query can
+          // join this read as soon as the opened card admits it.
+          if (!linkAdmission && params.consumer === "exact-link" && params.queryKind === "exact") this.wake();
           break;
         }
         try {

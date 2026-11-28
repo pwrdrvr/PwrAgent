@@ -2730,7 +2730,7 @@ export type NavigationQueryRequest = {
   /** Viewer inventory includes this machine's mounts; it is never served over Federation. Defaults to owner. */
   inventory?: "owner" | "viewer";
   consumer: NavigationQueryConsumerClass;
-  /** Bounded diagnostic attribution. Pin refreshes also skip the archive planning wait. */
+  /** Bounded attribution. Exact-link demand gets interactive admission and pins skip the archive planning wait. */
   readReason?: "demand" | "refresh" | "continuation" | "rebaseline" | "pins";
   /** Opaque counters and fixed vocabulary only; ignored by semantic query identity. */
   diagnostic?: {
