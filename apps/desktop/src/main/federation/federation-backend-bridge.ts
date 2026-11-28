@@ -58,7 +58,10 @@ import type {
   SetProjectForgeAutomationRequest,
   SetProjectForgeAutomationResponse,
 } from "@pwragent/shared/project-forge-automation";
-import { projectFederationThreadRead, materializeFederationThreadRead, type FederationThreadReadResponse } from "./federation-thread-read";
+import {
+  projectFederationThreadRead, materializeFederationThreadRead,
+  type FederationThreadReadData, type FederationThreadReadRequest, type FederationThreadReadResponse,
+} from "./federation-thread-read";
 import type { NavigationAttentionViewReleaseRequest } from "@pwragent/shared/contracts/navigation";
 import { projectFederatedLaunchpad } from "@pwragent/shared/contracts/navigation";
 import type {
@@ -95,7 +98,6 @@ import type {
   AppServerListSkillsResponse,
   AppServerListThreadsRequest,
   AppServerListThreadsResponse,
-  AppServerReadThreadRequest,
   AppServerReadThreadResponse,
   AppServerLocalFileInputItem,
   AppServerLocalImageInputItem,
@@ -785,8 +787,8 @@ export type FederationBackendOperations = NavigationBackendOperations & {
     threadId: string;
   }): Promise<ThreadAdmissionState>;
   readThread(
-    request: AppServerReadThreadRequest,
-  ): Promise<AppServerReadThreadResponse>;
+    request: FederationThreadReadRequest,
+  ): Promise<FederationThreadReadData>;
   /**
    * Optional on owner adapters: an owner without it does not advertise
    * `turn_assistant_reply`, and a gateway reads a transcript page instead.
@@ -1318,7 +1320,7 @@ export function registerFederationBackendHandlers(params: {
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.readThread,
     async (envelope) => {
-      const request = envelope.params as AppServerReadThreadRequest;
+      const request = envelope.params as FederationThreadReadRequest;
       let response = await params.backend.readThread(request);
 
       // Federation needs the complete replay to mint reliable cursors for a
@@ -2634,10 +2636,11 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   }
 
   async readThread(
-    request: AppServerReadThreadRequest,
-  ): Promise<AppServerReadThreadResponse> {
+    request: FederationThreadReadRequest,
+  ): Promise<FederationThreadReadData> {
     const key = JSON.stringify([request.backend, request.threadId, request.before, request.limit,
-      request.includeTurns, request.includeAllToolInvocations, request.viewOnly, request.knownRevision, request.readReason, request.display]);
+      request.includeTurns, request.includeAccounting, request.includeEvaluation, request.includeAllToolInvocations, request.viewOnly,
+      request.knownRevision, request.readReason, request.display]);
     const pending = this.pendingThreadReads.get(key);
     if (pending) return await pending;
     const read = this.rpc.request<FederationThreadReadResponse>({

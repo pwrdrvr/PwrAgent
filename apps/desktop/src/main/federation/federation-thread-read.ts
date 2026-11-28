@@ -1,14 +1,25 @@
 import { isDeepStrictEqual } from "node:util";
 import type {
+  AppServerReadThreadRequest,
   AppServerReadThreadResponse,
   AppServerThreadMessage,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import type { ThreadReadResult } from "@pwragent/shared/contracts/thread-tools";
 
 type MessageReference = { entryIndex: number; fields: string[] };
 type TextReference = { messageIndex: number };
 
+export type FederationThreadReadRequest = AppServerReadThreadRequest & {
+  /** Attach the compact Agent read_thread evaluation instead of accounting details. */
+  includeEvaluation?: true;
+};
+
+export type FederationThreadReadData = AppServerReadThreadResponse & {
+  evaluation?: ThreadReadResult["evaluation"];
+};
+
 /** A replay carries message content once, in its ordered transcript entries. */
-export type FederationThreadReadResponse = Omit<AppServerReadThreadResponse, "replay"> & {
+export type FederationThreadReadResponse = Omit<FederationThreadReadData, "replay"> & {
   replay: Omit<AppServerReadThreadResponse["replay"], "messages" | "lastUserMessage" | "lastAssistantMessage"> & {
     messages: Array<AppServerThreadMessage | MessageReference>;
     lastUserMessage?: string | TextReference;
@@ -16,7 +27,7 @@ export type FederationThreadReadResponse = Omit<AppServerReadThreadResponse, "re
   };
 };
 
-export function projectFederationThreadRead(response: AppServerReadThreadResponse): FederationThreadReadResponse {
+export function projectFederationThreadRead(response: FederationThreadReadData): FederationThreadReadResponse {
   const entries = response.replay.entries;
   const byId = new Map(entries.map((entry, index) => [entry.id, index]));
   const messages = response.replay.messages.map((message): AppServerThreadMessage | MessageReference => {
@@ -50,7 +61,7 @@ export function projectFederationThreadRead(response: AppServerReadThreadRespons
   };
 }
 
-export function materializeFederationThreadRead(response: FederationThreadReadResponse): AppServerReadThreadResponse {
+export function materializeFederationThreadRead(response: FederationThreadReadResponse): FederationThreadReadData {
   const { lastUserMessage, lastAssistantMessage, ...replay } = response.replay;
   const messages = response.replay.messages.map((message): AppServerThreadMessage => {
     if (!("entryIndex" in message)) return message;

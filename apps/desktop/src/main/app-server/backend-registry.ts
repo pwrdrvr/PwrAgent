@@ -6850,14 +6850,17 @@ export class DesktopBackendRegistry {
       backend,
       threadId: request.threadId,
     });
+    const captureState = backend === "acp:antigravity" && request.includeAccounting === true
+      ? await this.readCaptureTokenMiserState(backend, request.threadId)
+      : undefined;
     return {
       backend,
       fetchedAt: Date.now(),
       ...(pricing ? { pricing } : {}),
       threadId: request.threadId,
-      ...(overlay?.tokenMiserEnabled !== undefined
+      ...(captureState ?? (overlay?.tokenMiserEnabled !== undefined
         ? { tokenMiserEnabled: overlay.tokenMiserEnabled }
-        : {}),
+        : {})),
       ...(overlay?.monitorJobSuggestionsEnabled !== undefined
         ? { monitorJobSuggestionsEnabled: overlay.monitorJobSuggestionsEnabled }
         : {}),
@@ -8483,16 +8486,17 @@ export class DesktopBackendRegistry {
       );
       const pendingRequest = this.getPendingRequestForThread({ backend, threadId: request.threadId });
       const target = { backend, threadId: request.threadId };
-      const [pricing, toolAccounting] = request.includeAccounting !== false
+      const [pricing, toolAccounting, captureState] = request.includeAccounting !== false
         && (request.includeAllToolInvocations || request.includeAccounting === true)
         ? await Promise.all([
           this.threadUsageLedger.readThreadPricingWithLiveTokenMiser(target),
           this.overlayStore.readThreadToolAccounting({ ...target, includeAllInvocations: request.includeAllToolInvocations })
             .then((accounting) => this.threadUsageLedger.withTokenMiserAccounting({ ...target, accounting })),
+          request.includeAccounting === true ? this.readCaptureTokenMiserState(backend, request.threadId) : undefined,
         ])
         : [];
       return { ...target, fetchedAt: Date.now(), replay, pendingRequest, threadStatus: replay.threadStatus,
-        ...(pricing ? { pricing } : {}), ...(toolAccounting ? { toolAccounting } : {}) };
+        ...captureState, ...(pricing ? { pricing } : {}), ...(toolAccounting ? { toolAccounting } : {}) };
     }
     if (isAcpBackendId(backend)) {
       const response = await this.readAcpThread(request, backend);
@@ -21862,6 +21866,14 @@ export class DesktopBackendRegistry {
 
   private boundedCommandsEnabled(override?: boolean): boolean {
     return this.resolveTokenMiserBoundedCommands() && (override ?? this.resolveTokenMiserDefaultEnabledFn());
+  }
+
+  private async readCaptureTokenMiserState(backend: "claude" | "acp:antigravity", threadId: string) {
+    const override = await this.resolveTokenMiserThreadOverride(backend, threadId);
+    return {
+      tokenMiserEnabled: process.platform !== "win32" && this.boundedCommandsEnabled(override),
+      ...(override !== undefined ? { tokenMiserOverride: override } : {}),
+    };
   }
 
   private resolveTokenMiserEnabledForOverride(

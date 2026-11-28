@@ -11,6 +11,7 @@ import { OPENAI_DECISIONS_MODEL, OPENAI_DECISIONS_ORIGIN, openAIDecisionSafetyMa
 import { codexModelProviderAccountKey, usageAccountKey } from "../usage-account-identity";
 import { ClaudeBackend } from "../claude/claude-backend";
 import { AcpBackendAdapter } from "../app-server/acp-backend-adapter";
+import { readThreadForPeer } from "../federation/federation-owner-thread-reads";
 import type { BoundedCommandHelper } from "../token-miser/bounded-command-helper";
 import type { BoundedCommandCaller, BoundedCommandCapture } from "../token-miser/bounded-command";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
@@ -423,21 +424,55 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
     },
   );
 
-  it("returns Claude capture evidence and pricing for the Savings Explorer request", async () => {
+  it.each(["claude", "acp:antigravity"] as const)("returns %s capture evidence in local and owner reads", async (backend) => {
     const outputs = new TokenMiserStore(directory);
-    Object.assign(registry, { tokenMiserStore: outputs });
-    const target = { backend: "claude", threadId: "claude-parent" } as const;
-    const { claudeBackend } = registry as unknown as { claudeBackend: ClaudeBackend };
-    vi.spyOn(claudeBackend, "readThread").mockResolvedValue({
-      entries: [], messages: [], pagination: { supportsPagination: false, hasPreviousPage: false },
+    Object.assign(registry, {
+      tokenMiserStore: outputs,
+      resolveTokenMiserBoundedCommands: () => true,
+      resolveTokenMiserDefaultEnabledFn: () => true,
     });
+    const target = { backend, threadId: "capture-parent" };
+    const replay = { entries: [], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } };
+    if (backend === "claude") {
+      const { claudeBackend } = registry as unknown as { claudeBackend: ClaudeBackend };
+      vi.spyOn(claudeBackend, "readThread").mockResolvedValue(replay);
+    } else {
+      const { acpBackend } = registry as unknown as { acpBackend: AcpBackendAdapter };
+      vi.spyOn(acpBackend, "getSession").mockReturnValue({
+        backendId: backend, sessionId: target.threadId, title: "Fixture", cwd: directory,
+        createdAt: 1, updatedAt: 1, status: "active", executionMode: "default",
+      });
+      vi.spyOn(acpBackend, "readReplay").mockResolvedValue(replay);
+    }
     outputs.recordBoundedCommandDelivery({ caller: { ...target, turnId: "turn" }, objectId: "o1",
       itemId: "native", originalBytes: 1600, deliveredBytes: 100 });
+    // IDs are provider-scoped. An observation on another backend with the
+    // same identifier must stay out of this provider's totals.
+    outputs.recordBoundedCommandDelivery({
+      caller: { ...target, backend: backend === "claude" ? "acp:antigravity" : "claude", turnId: "turn" },
+      objectId: "o2", itemId: "other", originalBytes: 3_200, deliveredBytes: 200,
+    });
+    await registryModules(registry).threadUsageLedger.recordTokenMiserHelperInference({
+      threadId: target.threadId, turnId: "turn", inferenceId: "capture-summary",
+      usage: { status: "ok", object: {}, model: "gpt-6-luna",
+        tokenUsage: { inputTokens: 1_000, outputTokens: 100, totalTokens: 1_100 } },
+    }, backend);
     const explorer = await registry.readThread({ ...target, includeAllToolInvocations: true, viewOnly: true });
-    expect(explorer.toolAccounting?.tokenMiser).toMatchObject({ estimatedParentTokensSaved: 375 });
-    expect(explorer.pricing?.lines).toEqual([]);
-    const evaluation = await registry.readThread({ ...target, includeAccounting: true, viewOnly: true });
-    expect(evaluation.toolAccounting?.tokenMiser).toEqual(explorer.toolAccounting?.tokenMiser);
+    expect(explorer.toolAccounting?.tokenMiser).toMatchObject({ boundedCaptureCount: 1, estimatedParentTokensSaved: 375 });
+    expect(explorer.toolAccounting?.tokenMiser?.savings).toBeUndefined();
+    expect(explorer.pricing?.lines).toEqual([expect.objectContaining({
+      sourceItemId: "system:token-miser-capture:capture-summary", parentThreadId: target.threadId,
+      priceStatus: "priced",
+    })]);
+    const demand = { ...target, includeAccounting: true, viewOnly: true };
+    const local = await registry.readThread(demand);
+    const peer = await readThreadForPeer(registry, demand);
+    const expected = {
+      tokenMiserEnabled: process.platform !== "win32",
+      pricing: explorer.pricing,
+      toolAccounting: { tokenMiser: explorer.toolAccounting?.tokenMiser },
+    };
+    expect({ local, peer }).toMatchObject({ local: expected, peer: expected });
   });
 
   it("preserves raw capture size and caps the counterfactual Codex result", async () => {

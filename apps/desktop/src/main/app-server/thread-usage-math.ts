@@ -20,12 +20,14 @@ import {
   type AppServerThreadEntry,
   type AppServerThreadReplay,
   type AppServerBackendKind,
+  type AppServerReadThreadResponse,
   type ThreadTokenMiserAccounting,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { type ThreadSubAgentSummary } from "@pwragent/shared/contracts/navigation";
 import {
   type ThreadReadEvaluationPricing,
   type ThreadReadEvaluationTokenMiser,
+  type ThreadReadResult,
   MAX_THREAD_READ_EVALUATION_PRICING_SUMMARIES,
 } from "@pwragent/shared/contracts/thread-tools";
 import { type TaskMonitorUsageSnapshot } from "@pwragent/shared/contracts/task-monitor-tools";
@@ -1359,7 +1361,17 @@ export function withLegacyTokenMiserReplayAccounting(
   };
 }
 
-export function toThreadReadEvaluationPricing(
+export function toThreadReadEvaluation(response: AppServerReadThreadResponse): NonNullable<ThreadReadResult["evaluation"]> {
+  const { tokenMiserEnabled, tokenMiserOverride, pricing, toolAccounting } = response;
+  return {
+    ...(tokenMiserEnabled !== undefined ? { tokenMiserEnabled } : {}),
+    ...(tokenMiserOverride !== undefined ? { tokenMiserOverride } : {}),
+    ...(pricing ? { pricing: toThreadReadEvaluationPricing(pricing) } : {}),
+    ...(toolAccounting?.tokenMiser ? { tokenMiser: toThreadReadEvaluationTokenMiser(toolAccounting.tokenMiser) } : {}),
+  };
+}
+
+function toThreadReadEvaluationPricing(
   pricing: ThreadPricingLedger,
 ): ThreadReadEvaluationPricing {
   return {
@@ -1376,7 +1388,7 @@ export function toThreadReadEvaluationPricing(
   };
 }
 
-export function toThreadReadEvaluationTokenMiser(
+function toThreadReadEvaluationTokenMiser(
   accounting: ThreadTokenMiserAccounting,
 ): ThreadReadEvaluationTokenMiser {
   return {

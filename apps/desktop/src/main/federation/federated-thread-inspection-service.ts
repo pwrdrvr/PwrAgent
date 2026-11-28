@@ -69,10 +69,12 @@ export function createFederatedThreadInspectionHandler(
     } finally {
       pool.release(consumerId);
     }
-    const read = await match.backend.readThread({
+    const { evaluation, ...read } = await match.backend.readThread({
       backend: request.backend,
       threadId: request.threadId,
       includeTurns: request.includeTurns,
+      ...(request.includeAccounting !== undefined ? { includeAccounting: request.includeAccounting } : {}),
+      ...(request.includeAccounting === true ? { includeEvaluation: true } : {}),
       ...(request.before ? { before: request.before } : {}),
       limit: request.limit,
       viewOnly: true,
@@ -83,6 +85,7 @@ export function createFederatedThreadInspectionHandler(
       thread: match.thread,
       archived: match.archived,
       ...(summary ? { summary } : {}),
+      ...(evaluation ? { evaluation } : {}),
       read,
     };
   };
