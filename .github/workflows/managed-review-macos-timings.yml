@@ -6,7 +6,7 @@ permissions:
   contents: read
 jobs:
   macos:
-    name: Profile macOS unit lane 2
+    name: Measure managed-review phases on macOS
     runs-on: macos-26
     timeout-minutes: 15
     steps:
@@ -18,33 +18,19 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: 3
       - name: Install Node.js and dependencies
         uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f
         timeout-minutes: 10
         with:
           node-version: "^24.22.1"
           cache-electron: "true"
-      - name: Select an Xcode with actool 26
-        id: xcode
-        uses: ./.github/actions/select-xcode-for-actool
-      - name: Profile macOS unit lane
-        env:
-          DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
-          PWRAGENT_REQUIRE_ACTOOL: "1"
-          PWRAGENT_CI_TEST_REPORT: ${{ github.workspace }}/.local/ci/retry/unit-first.json
-          PWRAGENT_NATIVE_ORACLE_PROFILE: ${{ github.workspace }}/.local/ci/native-relay-profile.jsonl
+      - name: Compare focused tests on the same runner
+        if: ${{ !cancelled() }}
         run: |
           node --version
           sysctl -n hw.model hw.logicalcpu
           mkdir -p .local/ci
-          pnpm test --shard=2/4 --disableConsoleIntercept --reporter=default --reporter=json --reporter=./scripts/ci/vitest-ci-reporter.mjs --outputFile=.local/ci/macos-unit-results.json > .local/ci/profile.log 2>&1 || result=$?
-          rg 'eval-phase|scoring-and-cli.test.ts|cohorts-and-isolation.test.ts|Test Files|Tests ' .local/ci/profile.log
-          node -e 'const r = require("./.local/ci/macos-unit-results.json"); for (const f of r.testResults) for (const t of f.assertionResults) if (/executes direct System One|injects --prompt-file/.test(t.title)) console.log(t.status, t.duration, t.title)'
-          exit "${result:-0}"
-      - name: Compare focused tests on the same runner
-        if: ${{ !cancelled() }}
-        run: |
           review=evals/managed-review
           files=("$review/__tests__/cohorts-and-isolation.test.ts" "$review/__tests__/scoring-and-cli.test.ts")
           profiled=("${files[@]}" "$review/drivers/build-driver.mjs" "$review/drivers/direct-decision-scorer.ts")
@@ -56,7 +42,7 @@ jobs:
             rg 'eval-phase|✓.*(executes direct System One|injects --prompt-file)|FAIL|Test Files|Tests ' ".local/ci/$label.log"
             return "$result"
           }
-          git restore --source=HEAD^ -- "${profiled[@]}"
+          git restore --source=30c0862d917e04045de09e90490ad2bdfcb66ff5 -- "${profiled[@]}"
           profile baseline || true
           git restore --source=HEAD -- "${profiled[@]}"
           profile candidate
