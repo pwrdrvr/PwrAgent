@@ -29381,7 +29381,8 @@ button.stack-display__thread,
    transcript, banners, and the composer, which the lock also disables) and
    the lock card sits centered over it. Opacity only: a filter would make each
    dimmed pane a containing block for its fixed-position descendants. */
-.thread-view__primary--locked > :not(.thread-lock-layer):not(.celestial-watermark) {
+.thread-view__primary--locked > :not(.thread-lock-layer):not(.celestial-watermark):not(.thread-terminal-slot),
+.thread-view__primary--locked > .thread-terminal-slot .thread-terminal-panel {
   opacity: 0.45;
 }
 
@@ -61839,6 +61840,9 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   line-height: 17px;
   white-space: nowrap;
 }
+
+/* Keep the window-owned panels in the thread column's flex layout. */
+.thread-terminal-slot { display: contents; }
 
 /* Thread terminals: one shell canvas plus a 40px strip of session tiles. The
    strip's rail flies out over the shell with names, so the shell never gives

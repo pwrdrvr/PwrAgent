@@ -64,6 +64,7 @@ vi.mock("../IntegratedTerminal", () => ({
 }));
 
 import { useIntegratedTerminals } from "../../../lib/useIntegratedTerminals";
+import { ThreadTerminalPanels, useThreadTerminalHost } from "../ThreadTerminalPanels";
 import {
   ThreadView as ThreadViewWithTerminals,
   type ThreadViewProps,
@@ -72,14 +73,25 @@ import {
 
 
 /**
- * `terminals` is owned by App in production (it has to outlive ThreadView's
- * unmounts). Tests drive ThreadView directly, so stand the real controller up
- * here against each test's mock `desktopApi` — that keeps the terminal
- * assertions exercising the actual open/hide/close logic rather than a stub.
+ * App owns the terminal controller and panels; ThreadView provides their slot.
+ * Use the same host here so tests can drive the real open/hide/close logic.
  */
 function ThreadView(props: Omit<ThreadViewProps, "terminals">): ReactElement {
   const terminals = useIntegratedTerminals(props.desktopApi);
-  return <ThreadViewWithTerminals {...props} terminals={terminals} />;
+  const terminalHost = useThreadTerminalHost();
+  return (
+    <>
+      <ThreadViewWithTerminals {...props} terminals={terminals} terminalSlotRef={terminalHost.attach} />
+      {terminals.panes.length > 0 ? (
+        <ThreadTerminalPanels
+          desktopApi={props.desktopApi}
+          terminals={terminals}
+          host={terminalHost.host}
+          activeThread={terminalHost.attached ? props.selectedThread : undefined}
+        />
+      ) : null}
+    </>
+  );
 }
 
 function buildTimestampPricingLine(params: {
@@ -2463,10 +2475,8 @@ describe("ThreadView", () => {
     expect(pane).toHaveAttribute("data-remote-label", "Peer Mac");
   });
 
-  // Regression: terminal state used to live in ThreadView's useState, so every
-  // unmount (search view, or a refresh that flips `threadDetailPending`) left
-  // the PTY running in main with nothing in the UI pointing at it. Main is the
-  // owner now, so a freshly mounted ThreadView must rediscover live sessions.
+  // The window's terminal controller discovers live sessions from their owner
+  // and shows the selected thread's open panel as soon as its slot mounts.
   it("restores a running terminal reported by the main process without a click", async () => {
     const selectedThread: NavigationThreadSummary = {
       id: "thread-detached",
@@ -2569,7 +2579,7 @@ describe("ThreadView", () => {
       name: "Show running integrated terminal",
     });
     expect(toggle).toHaveClass("is-running");
-    expect(screen.getByLabelText("Integrated terminal")).not.toBeVisible();
+    expect(await screen.findByLabelText("Integrated terminal")).not.toBeVisible();
   });
 
   it("opens the integrated terminal in the local handoff directory when projectKey is stale", async () => {
