@@ -120,10 +120,11 @@ source key returns the existing record and never reopens settled findings.
 The `start_review` tool admits one review request per turn. It refuses calls
 from a merge-conflict repair or a turn fixing review findings. A review-fix
 turn can start from Auto-fix or Fix, or become a repair when the agent records
-an addressed finding during another turn, such as a CI watch wake. Addressing
-a finding cancels an agent review already queued by that turn. A review the
-operator queues separately still runs. PR review readiness can still offer
-the operator a review for a materially changed patch.
+a finding as addressed during another turn, such as a CI watch wake. A new
+transition to addressed cancels an agent review already queued by that turn.
+The `update_review_item` result includes `cancelledReview` with its pending
+ID and reason. A review the operator queues separately still runs. PR review
+readiness can still offer the operator a review for a materially changed patch.
 
 A matching retry returns the pending review. Across turns, the
 owner refuses another agent review of the same full commit or captured PR diff,
@@ -132,8 +133,9 @@ non-review-fix operator turns. New commits, CI wakes, review-fix turns and call
 IDs do not reset the limit. The owner records the claim before scheduling it,
 so a restart cannot replay that admission. Even a failed start counts as an
 attempt. A new non-review-fix turn started by the operator clears used attempts
-durably, independent of wall-clock ordering. The operator can also start an
-individual review directly.
+durably, independent of wall-clock ordering. If that turn later addresses a
+finding, settling the finding restores the previous budget in the same
+transaction. The operator can also start an individual review directly.
 
 ## Import and the queue
 

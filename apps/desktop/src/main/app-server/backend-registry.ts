@@ -1670,7 +1670,7 @@ export class DesktopBackendRegistry {
     this.context.turnState.bindStartingOrigin(entry, turn);
     const identity = { ...turn, backend: entry.backend };
     const isPendingCodexTurn = entry.backend === "codex" && isPendingTurnId(turn.threadId, turn.turnId);
-    if (!entry.reviewFix && !isPendingCodexTurn) {
+    if (!entry.reviewFix && !isPendingCodexTurn && !this.isReviewFixTurn(identity)) {
       this.managedReviewService.observeOperatorReviewInput(identity, entry.turnInputSource);
     }
     if ((entry.turnInputSource !== undefined || entry.reviewFix) && !terminalObserved
@@ -3171,15 +3171,22 @@ export class DesktopBackendRegistry {
       ...handler,
       reviews: {
         ...reviews,
-        update: (identity, request, turnId) => {
-          const review = reviews.update(identity, request);
-          if (turnId && request.itemId && review.items.some((item) => item.id === request.itemId && item.status === "addressed")) {
-            const turn = { ...identity, turnId };
-            if (this.isLiveDynamicToolCall(turn.backend, turn) && this.context.turnState.markTurnReviewFix(turn)) {
-              this.managedReviewService.cancelAgentReviewAfterFix(turn);
-            }
+        update: (identity, request, context) => {
+          const turn = context?.turnId ? { ...identity, turnId: context.turnId } : undefined;
+          const outcome = reviews.update(identity, request, turn && {
+            beforeAddressingFinding: () => {
+              // Both writes share the review transaction in the profile database.
+              if (this.isLiveDynamicToolCall(turn.backend, turn)) {
+                this.managedReviewService.preserveReviewBudgetForRepair(turn, this.currentTurnInputSource(turn));
+              }
+            },
+          });
+          if (outcome.addressedFinding && turn
+            && this.isLiveDynamicToolCall(turn.backend, turn) && this.context.turnState.markTurnReviewFix(turn)) {
+            const cancelledReview = this.managedReviewService.cancelAgentReviewAfterFix(turn);
+            if (cancelledReview) return { ...outcome, cancelledReview };
           }
-          return review;
+          return outcome;
         },
       },
     } : handler ?? undefined;
@@ -24405,8 +24412,9 @@ export class DesktopBackendRegistry {
           : undefined;
         const canTransferPending = this.context.turnState.transferPendingCodexTurnInputSource(threadId, turnId, observedTurnSequence);
         if (canTransferPending) {
-          if (pendingSource !== undefined && !pendingReviewFix) {
-            this.managedReviewService.observeOperatorReviewInput({ backend: "codex", threadId, turnId }, pendingSource);
+          const turn = { backend: "codex" as const, threadId, turnId };
+          if (pendingSource !== undefined && !pendingReviewFix && !this.isReviewFixTurn(turn)) {
+            this.managedReviewService.observeOperatorReviewInput(turn, pendingSource);
           }
           this.bindDeferredJobMonitorCreation(threadId, turnId);
         }

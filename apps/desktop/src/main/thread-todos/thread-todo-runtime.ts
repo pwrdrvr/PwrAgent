@@ -655,7 +655,7 @@ export function installThreadTodoRuntime(params: {
         });
       },
       list: (identity, status) => reviews.list({ ...identity, status }),
-      update: (identity, request) => {
+      update: (identity, request, context) => {
         // A deferral names a card this thread raised; the lookup refuses any other.
         let todo: { id: string; title: string } | undefined;
         if (request.todoId) {
@@ -672,7 +672,7 @@ export function installThreadTodoRuntime(params: {
           }
           todo = card;
         }
-        return reviews.update(request, "agent", identity, todo && { id: todo.id, title: todo.title });
+        return reviews.updateWithOutcome(request, "agent", identity, todo && { id: todo.id, title: todo.title }, context?.beforeAddressingFinding);
       },
     },
     importReviews: (identity, entries) => {

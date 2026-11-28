@@ -8,7 +8,7 @@ import {
   type PrMergeQueueStatus,
   type PrSummary,
 } from "@pwragent/shared/contracts/navigation";
-import { type AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerThreadMessageOrigin, AppServerTurnInputItem } from "@pwragent/shared/contracts/normalized-app-server";
 import { ForgeCiClient } from "../pr-status/forge-ci-client";
 import type { ForgeRepository } from "../pr-status/forge-tool-contract";
 import type { ForgePrToolContext } from "../pr-status/forge-pr-tool-shared";
@@ -753,6 +753,42 @@ describe("a GitLab merge train car that merged", () => {
 });
 
 describe("a merge queue removal wakes merge watches", () => {
+  it.each(["merge_conflict", "checks_failed"] as const)("classifies a %s dequeue for review admission", async (reason) => {
+    const db = openInMemoryStateDb();
+    const store = new SqliteOverlayStore(db);
+    const submitTurnIfIdle = vi.fn(async (_request: { messageOrigin?: AppServerThreadMessageOrigin }) => ({ status: "started" as const, turnId: "wake" }));
+    const coordinator = new PrStatusWatchCoordinator({ store, registry: { submitTurnIfIdle }, now: () => 1_000 });
+    try {
+      await registerMergeWatch(store, "merge-thread", 1);
+      await coordinator.handleStatusSnapshot(removedAt(500, reason), 950);
+      expect(submitTurnIfIdle).toHaveBeenCalledOnce();
+      const origin = submitTurnIfIdle.mock.calls[0]![0].messageOrigin?.prAutomation;
+      expect(origin?.outcome).toBe("dequeued");
+      expect(origin?.eventKinds).toEqual(reason === "merge_conflict" ? ["merge-conflict"] : undefined);
+    } finally { db.close(); }
+  });
+
+  it("retries a dequeue when its reason becomes a conflict during wake admission", async () => {
+    const db = openInMemoryStateDb();
+    const store = new SqliteOverlayStore(db);
+    let fresh = removedAt(500);
+    const submitTurnIfIdle = vi.fn(async (request: { canAdmit?: () => Promise<boolean> }) => {
+      fresh = removedAt(500, "merge_conflict");
+      return await request.canAdmit?.() ? { status: "started" as const, turnId: "wake" } : { status: "busy" as const };
+    });
+    const coordinator = new PrStatusWatchCoordinator({ store, registry: { submitTurnIfIdle }, currentPr: () => fresh, now: () => 1_000 });
+    try {
+      await registerMergeWatch(store, "merge-thread", 1);
+      await coordinator.handleStatusSnapshot(fresh, 950);
+      expect(await store.listPendingPrTerminalWatchObservations()).toHaveLength(1);
+      await coordinator.handleStatusSnapshot(fresh, 951);
+      expect(await store.listPendingPrTerminalWatchObservations()).toEqual([]);
+      expect(submitTurnIfIdle).toHaveBeenLastCalledWith(expect.objectContaining({ messageOrigin: {
+        kind: "pwragent", prAutomation: expect.objectContaining({ outcome: "dequeued", eventKinds: ["merge-conflict"] }),
+      } }));
+    } finally { db.close(); }
+  });
+
   it("wakes each watch armed before the removal exactly once, and none armed after it", async () => {
     await fc.assert(fc.asyncProperty(
       fc.uniqueArray(fc.integer({ min: 1, max: 400 }), { minLength: 1, maxLength: 6 }),

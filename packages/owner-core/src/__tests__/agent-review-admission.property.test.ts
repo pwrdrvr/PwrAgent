@@ -4,6 +4,7 @@ import {
   AGENT_REVIEW_LIMIT,
   canClaimAgentReview,
   claimAgentReviewBudget,
+  preserveAgentReviewBudgetForRepair,
   rearmAgentReviewBudget,
   type AgentReviewBudget,
   type AgentReviewRefusal,
@@ -286,6 +287,28 @@ describe("agent review admission model", () => {
     expect(rearmAgentReviewBudget(legacy, { turnId: "op-legacy" })).toBeUndefined();
     expect(canClaimAgentReview(legacy, { turnId: "auto-4", diff: "d4" })).toBe("limit");
     const rearmed = rearmAgentReviewBudget(legacy, { turnId: "op-next" });
-    expect(rearmed).toEqual({ operatorTurnId: "op-next", attempts: [] });
+    expect(rearmed).toEqual({ operatorTurnId: "op-next", attempts: [],
+      beforeOperatorTurn: { operatorTurnId: "op-legacy", attempts: legacy.attempts },
+    });
+  });
+
+  it("preserves an earlier window only when the repair owns the current operator boundary", () => {
+    fc.assert(fc.property(fc.integer({ min: 1, max: AGENT_REVIEW_LIMIT }), fc.boolean(), (count, queuedReview) => {
+      const prior: AgentReviewBudget = {
+        operatorTurnId: "earlier-operator",
+        attempts: Array.from({ length: count }, (_, index) => ({ turnId: `attempt-${index}` })),
+      };
+      const reset = rearmAgentReviewBudget(prior, { turnId: "repair" });
+      const pending = queuedReview ? claimAgentReviewBudget(reset, {
+        backend: "codex", threadId: "thread", turnId: "repair", isOperatorTurn: true,
+      }) : reset;
+      if (!pending || typeof pending === "string") throw new Error("Expected the provisional window");
+      const reloaded: AgentReviewBudget = JSON.parse(JSON.stringify(pending));
+      expect(preserveAgentReviewBudgetForRepair(reloaded, "repair")).toEqual(prior);
+      expect(preserveAgentReviewBudgetForRepair(reloaded, "earlier-operator")).toBeUndefined();
+      const next = claimAgentReviewBudget(reloaded, { backend: "codex", threadId: "thread", turnId: "later-wake" });
+      if (typeof next === "string") throw new Error("Expected admission for the later wake");
+      expect(preserveAgentReviewBudgetForRepair(next, "repair")).toBeUndefined();
+    }));
   });
 });

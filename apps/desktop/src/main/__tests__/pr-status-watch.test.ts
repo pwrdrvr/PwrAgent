@@ -201,6 +201,36 @@ it("keeps a busy CI wake outside the turn queue and checks the latest head on th
   expect(await store.listActiveThreadPrStatusWatches(watch)).toMatchObject([{ headSha: fresh.headSha, notifyOn: ["failure"] }]);
 });
 
+it.each([
+  ["conflicting", "before"], ["mergeable", "before"], ["conflicting", "during"], ["mergeable", "during"],
+] as const)("retries a failure watch when its %s classification changes %s the stack check", async (initial, changeAt) => {
+  const watch = await registerWatch(store, ["failure"]);
+  const before = pr({ state: "failing", checkState: "failing", mergeState: initial });
+  const after = { ...before, mergeState: initial === "conflicting" ? "mergeable" as const : "conflicting" as const };
+  let fresh = before;
+  let admitting = false;
+  const admitted: Array<AppServerThreadMessageOrigin["prAutomation"]> = [];
+  const submitTurnIfIdle = vi.fn(async (request: { canAdmit?: () => Promise<boolean>; messageOrigin?: AppServerThreadMessageOrigin }) => {
+    admitting = true;
+    if (changeAt === "before") fresh = after;
+    if (!await request.canAdmit?.()) return { status: "busy" as const };
+    admitted.push(request.messageOrigin?.prAutomation);
+    return { status: "started" as const, turnId: "fresh-watch" };
+  });
+  const coordinator = new PrStatusWatchCoordinator({ store, registry: { submitTurnIfIdle }, currentPr: () => fresh, now: () => now,
+    stackHold: async () => {
+      if (changeAt === "during" && admitting) fresh = after;
+      return undefined;
+    },
+  });
+  await coordinator.handleStatusSnapshot(before, now);
+  expect(admitted).toEqual([]);
+  expect(await store.listActiveThreadPrStatusWatches(watch)).toMatchObject([{ watchId: watch.watchId }]);
+  await coordinator.handleStatusSnapshot(after, ++now);
+  expect(admitted).toHaveLength(1);
+  expect(admitted[0]?.eventKinds).toEqual(after.mergeState === "conflicting" ? ["merge-conflict"] : undefined);
+});
+
 it("does not claim or release CI watches on each poll of a known busy consumer", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   useFileStateDb();

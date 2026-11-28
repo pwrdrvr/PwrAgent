@@ -247,6 +247,10 @@ export class ManagedReviewService {
     }
   }
 
+  preserveReviewBudgetForRepair(turn: { backend: AppServerBackendKind; threadId: string; turnId: string }, source: TurnInputSource): void {
+    if (isOperatorReviewInput(source)) this.context.stores.reviews.preserveAgentReviewBudgetForRepair(turn, turn.turnId);
+  }
+
   turnEventObservers(): Record<"forwarding" | "output" | "terminal" | "boundary" | "metadata", TurnEventObserver> {
     return {
       forwarding: { name: "review-forwarding", onEvent: async ({ event }) => { await this.forwardManagedReviewActivity(event); } },
@@ -1517,15 +1521,18 @@ export class ManagedReviewService {
     return true;
   }
 
-  cancelAgentReviewAfterFix(turn: { backend: AppServerBackendKind; threadId: string; turnId: string }): void {
+  cancelAgentReviewAfterFix(turn: { backend: AppServerBackendKind; threadId: string; turnId: string }):
+    { pendingReviewId: string; reason: string } | undefined {
     // An agent can request a review before its finding update returns. A
     // review queued separately by the operator still runs after this turn.
     const pending = this.context.turnState.reviewAdmissionsForThread(turn).find((candidate) =>
       candidate.invokingTurnId === turn.turnId && candidate.agentRequestKey !== undefined && candidate.status === "scheduled",
     );
-    if (pending) void this.cancelScheduledReview(pending, REPAIR_REVIEW_REFUSAL).catch((error: unknown) => {
+    if (!pending) return undefined;
+    void this.cancelScheduledReview(pending, REPAIR_REVIEW_REFUSAL).catch((error: unknown) => {
       backendRegistryLog.warn("Could not publish cancelled agent review", { threadId: turn.threadId, error: String(error) });
     });
+    return { pendingReviewId: pending.pendingReviewId, reason: REPAIR_REVIEW_REFUSAL };
   }
 
   private async cancelScheduledReview(pending: PendingReviewStartRecord, error: string): Promise<void> {
