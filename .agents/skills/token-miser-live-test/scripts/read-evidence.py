@@ -22,44 +22,50 @@ def excerpt(value, limit):
     return f"{text[:half]}\n[excerpt shortened]\n{text[-half:]}"
 
 
+def diagnostic_records(path):
+    for source in (Path(f"{path}.2"), Path(f"{path}.1"), path):
+        try:
+            diagnostics = source.open(encoding="utf-8")
+        except FileNotFoundError:
+            continue
+        with diagnostics:
+            for line in diagnostics:
+                if not line.endswith("\n"):
+                    break  # The app may still be appending this record.
+                yield json.loads(line)
+
+
 def gate_events(path, thread_id):
     recent = OrderedDict()
-    if not path.is_file():
-        return [], "No diagnostics file for this runtime instance."
-
-    with path.open(encoding="utf-8") as diagnostics:
-        for line in diagnostics:
-            if not line.endswith("\n"):
-                break  # The app may still be appending this record.
-            record = json.loads(line)
-            if record.get("threadId") != thread_id:
+    for record in diagnostic_records(path):
+        if record.get("threadId") != thread_id:
+            continue
+        for event in record.get("events", []):
+            if event["kind"] != "gate":
                 continue
-            for event in record.get("events", []):
-                if event["kind"] != "gate":
-                    continue
-                data = event["data"]
-                delivered = data.get("delivered") or {}
-                same_as_before = delivered.get("sameAsBefore", False)
-                helper = data.get("helper") or {}
-                key = (event["turnId"], event["sequence"])
-                recent[key] = {
-                    "sequence": event["sequence"],
-                    "toolName": data.get("toolName"),
-                    "disposition": data.get("disposition"),
-                    "baselineParentTokens": data.get("baselineParentTokens"),
-                    "originalBytes": data.get("originalBytes"),
-                    "replacementBytes": data.get("replacementBytes"),
-                    "sameAsBefore": same_as_before,
-                    "delivered": excerpt(data.get("before") if same_as_before else delivered, 800),
-                    "summary": excerpt(data.get("summary"), 400),
-                    "helperModel": helper.get("model"),
-                    "helperEffort": helper.get("reasoningEffort"),
-                    "helperUsage": excerpt(helper.get("usage"), 400),
-                }
-                recent.move_to_end(key)
-                if len(recent) > RESULT_LIMIT:
-                    recent.popitem(last=False)
-    return list(recent.values()), "No sampled gate events for this thread." if not recent else None
+            data = event["data"]
+            delivered = data.get("delivered") or {}
+            same_as_before = delivered.get("sameAsBefore", False)
+            helper = data.get("helper") or {}
+            key = (event["turnId"], event["sequence"])
+            recent[key] = {
+                "sequence": event["sequence"],
+                "toolName": data.get("toolName"),
+                "disposition": data.get("disposition"),
+                "baselineParentTokens": data.get("baselineParentTokens"),
+                "originalBytes": data.get("originalBytes"),
+                "replacementBytes": data.get("replacementBytes"),
+                "sameAsBefore": same_as_before,
+                "delivered": excerpt(data.get("before") if same_as_before else delivered, 800),
+                "summary": excerpt(data.get("summary"), 400),
+                "helperModel": helper.get("model"),
+                "helperEffort": helper.get("reasoningEffort"),
+                "helperUsage": excerpt(helper.get("usage"), 400),
+            }
+            recent.move_to_end(key)
+            if len(recent) > RESULT_LIMIT:
+                recent.popitem(last=False)
+    return list(recent.values()), "No sampled gate events found for this thread." if not recent else None
 
 
 def capture_usage(path, thread_id):
