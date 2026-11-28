@@ -358,7 +358,9 @@ jobs:
         id: model-runtimes
         if: >-
           !cancelled() && steps.lint-toolchain.outcome == 'success'
-          && (github.base_ref == 'main' || github.ref == 'refs/heads/main')
+          && (github.base_ref == 'main' || github.ref == 'refs/heads/main'
+            || github.base_ref == 'experiment/ci-runner-time-baseline-base'
+            || github.base_ref == 'experiment/ci-runner-time-candidate-base')
         timeout-minutes: 4
         shell: bash
         run: |
