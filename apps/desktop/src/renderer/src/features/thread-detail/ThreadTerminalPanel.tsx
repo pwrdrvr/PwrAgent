@@ -135,7 +135,7 @@ export function ThreadTerminalPanel({ desktopApi, terminals, threadKey, panes, v
   useEffect(() => {
     if (menu && menuIndex < 0) setMenu(undefined);
   }, [menu, menuIndex]);
-  const menuOpen = menuIndex >= 0;
+  const menuOpen = visible && menuIndex >= 0;
   const open = hovered || focusWithin || editing !== undefined || menuOpen;
   const closeMenu = useCallback(() => setMenu(undefined), []);
   useMenuNavigation({ open: menuOpen, menuRef, triggerRef: menuTriggerRef, onClose: closeMenu });
@@ -147,9 +147,33 @@ export function ThreadTerminalPanel({ desktopApi, terminals, threadKey, panes, v
     if (!menu || !element) return;
     const overflow = element.getBoundingClientRect().bottom - window.innerHeight + 8;
     element.style.top = `${overflow > 0 ? menu.y - overflow : menu.y}px`;
-  }, [menu]);
+  }, [menu, menuOpen]);
 
   useEffect(() => () => clearTimeout(hoverTimer.current), []);
+
+  useEffect(() => {
+    if (visible) return;
+    clearTimeout(hoverTimer.current);
+    pointerFocusRef.current = false;
+    setMenu(undefined);
+    setEditing(undefined);
+    setHot(undefined);
+    setHovered(false);
+    setFocusWithin(false);
+    setFocusRequest(undefined);
+  }, [visible]);
+
+  useEffect(() => {
+    const sessionIds = new Set(panes.map((pane) => pane.sessionId));
+    setUnseen((current) => {
+      const remaining = [...current].filter((id) => sessionIds.has(id));
+      return remaining.length === current.size ? current : new Set(remaining);
+    });
+    setRestarts((current) => {
+      const remaining = Object.entries(current).filter(([id]) => sessionIds.has(id));
+      return remaining.length === Object.keys(current).length ? current : Object.fromEntries(remaining);
+    });
+  }, [panes]);
 
   useEffect(() => {
     if (!visible || !selectedId) return;

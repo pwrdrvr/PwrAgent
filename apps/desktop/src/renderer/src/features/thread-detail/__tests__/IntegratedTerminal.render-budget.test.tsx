@@ -1,8 +1,10 @@
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DesktopApi } from "../../../lib/desktop-api";
+import { useIntegratedTerminals } from "../../../lib/useIntegratedTerminals";
 import { IntegratedTerminal } from "../IntegratedTerminal";
+import { ThreadTerminalPanels, useThreadTerminalHost } from "../ThreadTerminalPanels";
 import type { Terminal } from "@xterm/xterm";
 
 // Operation budgets for the real xterm DOM renderer behind IntegratedTerminal.
@@ -479,6 +481,66 @@ describe("IntegratedTerminal render budget (real xterm)", () => {
     await settle();
     expect(budget().widthReads).toBe(0);
     expect(budget().rowRenders).toBeGreaterThan(0);
+  });
+
+  it("keeps the screen and unread output through slot removal and disposes on close", async () => {
+    const terminal = terminalApi();
+    const { api } = terminal;
+    const thread = { id: "thread-budget", source: "codex" as const };
+    const sessions = [{
+      sessionId: SESSION, threadKey: "codex:thread-budget", cwd: "/repo/budget",
+      shell: "/bin/zsh", createdAt: 1, panelHidden: false, status: "running" as const,
+    }];
+    let updateSessions: Parameters<NonNullable<DesktopApi["onIntegratedTerminalSessions"]>>[0];
+    api.listIntegratedTerminals = async () => sessions;
+    api.onIntegratedTerminalSessions = (listener) => {
+      updateSessions = listener;
+      return () => undefined;
+    };
+    function View({ show }: { show: boolean }) {
+      const slot = useThreadTerminalHost();
+      const terminals = useIntegratedTerminals(api);
+      return (
+        <>
+          {show ? <div data-testid="terminal-slot" ref={slot.attach} /> : null}
+          <ThreadTerminalPanels desktopApi={api} terminals={terminals} host={slot.host}
+            activeThread={slot.attached ? thread : undefined} />
+        </>
+      );
+    }
+    const view = render(<View show />);
+    const xterm = await attached();
+    const element = xterm.element;
+    const dispose = vi.spyOn(xterm, "dispose");
+    const tab = screen.getByRole("tab");
+    const dot = tab.querySelector(".thread-terminal-panel__dot");
+    fireEvent.contextMenu(tab);
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+
+    view.rerender(<View show={false} />);
+    expect(element).not.toBeInTheDocument();
+    expect(screen.queryByRole("menu")).not.toBeInTheDocument();
+    terminal.emit("\r\noutput while away");
+    act(() => {
+      for (const listener of terminal.listeners) {
+        listener({ sessionId: SESSION, data: "\r\nduplicate", seq: 2 });
+      }
+    });
+    await settle();
+    expect(dot).toHaveClass("is-unseen");
+
+    view.rerender(<View show />);
+    await settle();
+    expect(screen.getByTestId("terminal-slot").querySelector(".xterm")).toBe(element);
+    expect(lineText(xterm, 6)).toBe("output while away");
+    expect(lineText(xterm, 7)).toBe("");
+    expect(dot).toHaveClass("is-running");
+    expect(terminal.raw.createIntegratedTerminal).toHaveBeenCalledTimes(1);
+    expect(dispose).not.toHaveBeenCalled();
+
+    await act(async () => updateSessions({ sessions: [] }));
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(terminal.listeners.size).toBe(0);
   });
 
   it("re-measures each glyph once for a device-pixel-ratio change, and not at all while never shown", async () => {

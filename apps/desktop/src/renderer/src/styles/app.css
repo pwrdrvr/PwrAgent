@@ -61819,6 +61819,9 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   white-space: nowrap;
 }
 
+/* Keep the window-owned panels in the thread column's flex layout. */
+.thread-terminal-slot { display: contents; }
+
 /* Thread terminals: one shell canvas plus a 40px strip of session tiles. The
    strip's rail flies out over the shell with names, so the shell never gives
    up more than the strip and never reflows when the names show. */

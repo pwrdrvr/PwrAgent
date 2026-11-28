@@ -115,7 +115,7 @@ export function IntegratedTerminal({
   const [status, setStatus] = useState<string>("Starting shell...");
   const [error, setError] = useState<string>();
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     visibleRef.current = visible;
   }, [visible]);
 
