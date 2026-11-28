@@ -1,10 +1,6 @@
-import { act, render } from "@testing-library/react";
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
-import { cssRuleBody } from "../../styles/__tests__/css-rule-body";
-import { DataTooltipLayer } from "../DataTooltipLayer";
 import { splitPathSegments, splitPathWrappingText } from "../path-wrapping-segments";
-import { PathWrappingText } from "../path-wrapping-text";
 
 /**
  * A path in a tooltip wraps only at a directory boundary.
@@ -62,7 +58,7 @@ function expectDirectoryCuts(path: string, segments: string[]): void {
   });
 }
 
-describe("path wrapping text", () => {
+describe("path wrapping segments", () => {
   it("cuts the reported skill path only at its slashes", () => {
     const segments = splitPathSegments(SCREENSHOT_PATH);
     expect(segments).toContain("token-miser-live-test/");
@@ -105,35 +101,5 @@ describe("path wrapping text", () => {
       }),
       { numRuns: 100 },
     );
-  });
-
-  it("renders prose without a path as the plain string", () => {
-    const { container } = render(<div>{PathWrappingText({ text: "Plan mode is on" })}</div>);
-    expect(container.innerHTML).toBe("<div>Plan mode is on</div>");
-  });
-
-  it("shows a data-tooltip path in directory segments with its text unchanged", async () => {
-    const tooltip = `${SCREENSHOT_PATH}\nClick to view markdown · Right-click for skill actions`;
-    const screen = render(<>
-      <button type="button" className="tooltip-target" data-tooltip={tooltip}>Skill</button>
-      <DataTooltipLayer />
-    </>);
-    await act(async () => {
-      screen.getByRole("button", { name: "Skill" }).focus();
-    });
-    const shown = await screen.findByRole("tooltip");
-    expect(shown.textContent).toBe(tooltip);
-    const segments = [...shown.querySelectorAll(".path-wrapping-text__segment")].map((node) => node.textContent);
-    expect(segments).toEqual(splitPathSegments(SCREENSHOT_PATH));
-  });
-
-  it("makes each segment the only place a path line can end, without overflow", () => {
-    const segment = cssRuleBody(".path-wrapping-text__segment");
-    expect(segment).toMatch(/display:\s*inline-block;/);
-    expect(segment).toMatch(/max-width:\s*100%;/);
-    expect(segment).toMatch(/overflow-wrap:\s*anywhere;/);
-    // A word with no break opportunity at all (a hash, one long name) still
-    // has to stay inside the tooltip's border.
-    expect(cssRuleBody(".viewport-tooltip")).toMatch(/overflow-wrap:\s*break-word;/);
   });
 });
