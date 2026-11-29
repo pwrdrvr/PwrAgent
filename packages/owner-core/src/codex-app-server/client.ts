@@ -509,6 +509,7 @@ export type CodexClientOptions = {
   /** Test seam: counts below the running app server for the idle recycle. */
   sampleAppServerProcessTree?: (
     process: CodexAppServerProcessInfo,
+    options?: { includeDescendants?: boolean },
   ) => Promise<{ childProcessCount?: number; openFdCount?: number; ownRssBytes?: number }>;
   /** Test seam for the idle recycle and idle-thread unsubscribe clock. */
   now?: () => number;
@@ -9233,19 +9234,35 @@ export class CodexAppServerClient {
 
   /**
    * The running app server's age and what it has started, or `undefined`
-   * when none is running. It never starts Codex.
+   * when none is running. It never starts Codex. When `minUptimeMs` is
+   * provided and the process is younger than that floor, returns the uptime
+   * without spawning OS process-sampling helpers.
    */
-  async readAppServerProcessSample(): Promise<CodexAppServerProcessSample | undefined> {
+  async readAppServerProcessSample(options?: {
+    includeDescendants?: boolean;
+    minUptimeMs?: number;
+  }): Promise<CodexAppServerProcessSample | undefined> {
     const info = this.initialized ? this.transport.getProcessInfo?.() : undefined;
     if (!info) return undefined;
     const sampledAt = this.now();
-    const counts = await (this.options.sampleAppServerProcessTree ?? this.host.sampleAppServerProcessTree)(info)
-      .catch(() => ({}));
+    const uptimeMs = Math.max(0, sampledAt - info.startedAt);
+    if (options?.minUptimeMs !== undefined && uptimeMs < options.minUptimeMs) {
+      return {
+        pid: info.pid,
+        startedAt: info.startedAt,
+        sampledAt,
+        uptimeMs,
+      };
+    }
+    const counts = await (this.options.sampleAppServerProcessTree ?? this.host.sampleAppServerProcessTree)(
+      info,
+      { includeDescendants: options?.includeDescendants ?? true },
+    ).catch(() => ({}));
     return {
       pid: info.pid,
       startedAt: info.startedAt,
       sampledAt,
-      uptimeMs: Math.max(0, sampledAt - info.startedAt),
+      uptimeMs,
       ...counts,
     };
   }
@@ -9304,7 +9321,7 @@ export class CodexAppServerClient {
     const idleSince = this.lastAppServerActivityAt;
     const idleMs = this.now() - idleSince;
     if (idleMs < params.settings.idleMs) return { kind: "not-idle", idleMs };
-    const sample = await this.readAppServerProcessSample();
+    const sample = await this.readAppServerProcessSample({ minUptimeMs: params.settings.minUptimeMs });
     if (!sample) return { kind: "not-running" };
     const reasons = decideCodexAppServerRecycle(params.settings, sample);
     if (reasons.length === 0) return { kind: "healthy", sample };

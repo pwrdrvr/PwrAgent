@@ -11,6 +11,7 @@ import { ThreadCorrespondenceStore } from "../app-server/thread-correspondence-s
 import { buildTurnUserMessageOriginId } from "../app-server/thread-transcript-helpers";
 import {
   AUTO_COMPACTION_CONTINUATION_TEXT,
+  AUTO_COMPACTION_IDLE_RETRY_MS,
   AUTO_COMPACTION_ORIGIN,
   createRegistryAutoCompactionMonitor,
   readCodexContextFill,
@@ -1126,5 +1127,95 @@ describe("ACP registry cache fallback and shared /compact dispatch", () => {
     expect(slept.startCalls).toBe(0);
     expect(slept.state).toMatchObject({ phase: "armed" });
     expect(slept.state?.lastActivityAt).toBeUndefined();
+  });
+
+  // Counterexample F1: blocked / busy-without-ready idle ticks back off instead of spinning at 0ms.
+  it("backs off blocked or busy idle compaction retries by AUTO_COMPACTION_IDLE_RETRY_MS and stops before expiry", async () => {
+    let now = 0;
+    const scheduled = new Map<number, { fireAt: number; delayMs: number; callback: () => void }>();
+    let nextTimerId = 1;
+    const world = fakeRegistry({
+      backend: "claude",
+      model: "claude-sonnet-5-5",
+      canSteer: false,
+    });
+    // Return busy without a readiness promise (e.g. a hold lock).
+    world.registry.startAutoCompaction.mockResolvedValue({ status: "busy" });
+    const rules: readonly DesktopAutoCompactionRule[] = [
+      { provider: "claude", model: "*", enabled: true, idleBeforeCacheExpiry: true },
+    ];
+    const monitor = createRegistryAutoCompactionMonitor({
+      registry: { ...world.registry, resolveAutoCompactionPromptCacheTier: () => "api" },
+      resolveSavedRules: () => rules,
+      log: { info: vi.fn(), warn: vi.fn() },
+      now: () => now,
+      setTimer: (callback, ms) => {
+        const id = nextTimerId++;
+        scheduled.set(id, { fireAt: now + ms, delayMs: ms, callback });
+        return id;
+      },
+      clearTimer: (timer) => {
+        scheduled.delete(timer as number);
+      },
+    });
+    monitor.start();
+    try {
+      world.turnStarted("turn-1");
+      world.fill(100_000, 200_000);
+      world.turnCompleted("turn-1");
+      await monitor.idle();
+
+      // Drain every scheduled timer across the 2-minute warm window (3m..5m).
+      let ticks = 0;
+      const retryDelays: number[] = [];
+      while (scheduled.size > 0) {
+        const [[id, next]] = [...scheduled.entries()].sort((a, b) => a[1].fireAt - b[1].fireAt);
+        scheduled.delete(id);
+        now = next.fireAt;
+        if (ticks > 0) retryDelays.push(next.delayMs);
+        ticks += 1;
+        next.callback();
+        await monitor.idle();
+        if (ticks > 20) throw new Error("idle compaction spun without backoff");
+      }
+      // Every retry waited the full backoff (never 0ms) and stopped before 5m expiry.
+      expect(retryDelays.length).toBeGreaterThan(0);
+      expect(retryDelays.every((delay) => delay === AUTO_COMPACTION_IDLE_RETRY_MS)).toBe(true);
+      expect(world.registry.startAutoCompaction.mock.calls.length).toBeLessThanOrEqual(8);
+    } finally {
+      monitor.dispose();
+    }
+  });
+
+  // Scaling bound F7: Claude-only idle rule performs zero model lookups or allocations on unrelated Codex turns.
+  it("does not allocate entries or read thread models for unrelated Codex turns when only Claude enables idle compaction", async () => {
+    const world = fakeRegistry({ backend: "codex", model: "gpt-5", canSteer: false });
+    const rules: readonly DesktopAutoCompactionRule[] = [
+      { provider: "claude", model: "*", enabled: true, idleBeforeCacheExpiry: true },
+    ];
+    const monitor = createRegistryAutoCompactionMonitor({
+      registry: { ...world.registry, resolveAutoCompactionPromptCacheTier: () => undefined },
+      resolveSavedRules: () => rules,
+      log: { info: vi.fn(), warn: vi.fn() },
+    });
+    monitor.start();
+    try {
+      for (let index = 0; index < 100; index += 1) {
+        world.emit({
+          method: "turn/completed",
+          params: {
+            threadId: `codex-thread-${index}`,
+            turnId: `turn-${index}`,
+            turn: { id: `turn-${index}`, status: "completed" },
+          },
+        } as AgentEvent["notification"]);
+      }
+      await monitor.idle();
+      expect(world.registry.resolveAutoCompactionModel).not.toHaveBeenCalled();
+      expect(monitor.stateFor("codex", "codex-thread-0")).toBeUndefined();
+      expect(monitor.stateFor("codex", "codex-thread-99")).toBeUndefined();
+    } finally {
+      monitor.dispose();
+    }
   });
 });

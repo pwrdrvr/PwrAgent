@@ -672,7 +672,67 @@ describe("Codex app server generation model", () => {
     }));
     expect(fixture.gen(1).state.retired).toBe(true);
     expect(fixture.gen(1).state.hungRetirements).toBe(1);
+    // Counterexample F6: silent-hang rollover must not send a doomed retireAppServerWhenIdle RPC to the hung process.
+    expect(fixture.gen(1).state.retireAttempts).toBe(0);
     expect(fixture.delivered.some((event) => event.method === "turn/failed" && event.threadId === threadId)).toBe(true);
+  });
+
+  // Scaling bound F8: periodic health checks throttle own-RSS sampling to the recycle cadence and skip descendant scans.
+  it("throttles periodic own-RSS sampling and requests lightweight own-RSS-only samples", async () => {
+    let now = 0;
+    const settings = { ...DEFAULT_CODEX_APP_SERVER_RECYCLE_SETTINGS };
+    const fixture = poolFixture({
+      resolveRecycleSettings: () => settings,
+      now: () => now,
+    });
+    await fixture.pool.startThread({});
+    fixture.gen(1).state.sample = {
+      pid: 1001,
+      startedAt: 0,
+      sampledAt: 60 * 60_000,
+      uptimeMs: 60 * 60_000,
+      ownRssBytes: 256 * 1024 * 1024,
+    };
+
+    // Simulate 10 consecutive 1-minute periodic health ticks without explicit override.
+    for (let minute = 0; minute < 10; minute += 1) {
+      now = minute * 60_000;
+      await fixture.pool.checkAppServerHealth();
+    }
+    // 5-minute recycle cadence => sampled at minute 0 and minute 5 (2 times, not 10).
+    expect(fixture.gen(1).raw.readAppServerProcessSample).toHaveBeenCalledTimes(2);
+    expect(fixture.gen(1).raw.readAppServerProcessSample).toHaveBeenCalledWith({
+      includeDescendants: false,
+      minUptimeMs: settings.minUptimeMs,
+    });
+  });
+
+  // Counterexample F6: if a silent-hang generation wakes up during candidate startup, drain normally instead of killing it.
+  it("falls back to normal draining when a replaced silent-hang generation resumes during candidate handshake", async () => {
+    const settings = { ...DEFAULT_CODEX_APP_SERVER_RECYCLE_SETTINGS };
+    const fixture = poolFixture({ resolveRecycleSettings: () => settings });
+    const { threadId } = await fixture.pool.startThread({});
+    await fixture.pool.startTurn({ threadId, input: [] });
+    fixture.gen(1).state.watchdogDecision = {
+      kind: "silent-hang",
+      silentMs: 120_000,
+      hungTurns: [{ threadId, turnId: "g1-turn-2", silentMs: 120_000 }],
+    };
+    // Simulate generation 1 waking up while generation 2 completes its handshake.
+    let resolveHandshake!: () => void;
+    fixture.handshakes.push(new Promise<void>((resolve) => { resolveHandshake = resolve; }));
+    const checking = fixture.pool.checkAppServerHealth();
+    fixture.gen(1).state.watchdogDecision = { kind: "blocked", reason: "active-progress" };
+    resolveHandshake();
+    await checking;
+
+    expect(fixture.pool.readAppServerGenerationStatus().current).toBe(2);
+    expect(fixture.gen(1).state.hungRetirements).toBe(0);
+    expect(fixture.gen(1).state.retired).toBe(false);
+    // Completing the turn lets generation 1 retire normally.
+    fixture.gen(1).completeTurn(threadId);
+    await settle();
+    expect(fixture.gen(1).state.retired).toBe(true);
   });
 
   it("retires a draining generation if its remaining accepted turn silently hangs", async () => {

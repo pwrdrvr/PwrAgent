@@ -81,7 +81,11 @@ export class CodexAppServerClient extends OwnerCodexAppServerClient {
         buildPwrAgentChildProcessEnv(env), directory ? { directory } : {},
       ),
       enrichThreadDirectory,
-      sampleAppServerProcessTree: async (process) => {
+      sampleAppServerProcessTree: async (process, options) => {
+        if (options?.includeDescendants === false) {
+          const ownRssBytes = await readProcessRssBytes(process.pid);
+          return ownRssBytes !== undefined ? { ownRssBytes } : {};
+        }
         const [table, openFdCount, ownRssBytes] = await Promise.all([
           readProcessTable().catch(() => undefined),
           countOpenFileDescriptors(process.pid),

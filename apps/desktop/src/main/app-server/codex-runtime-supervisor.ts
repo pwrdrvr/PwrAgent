@@ -343,15 +343,20 @@ export class CodexRuntimeSupervisor {
     const checkHealth = this.context.providers.codex.checkAppServerHealth?.bind(this.context.providers.codex);
     if (!settings.enabled || (!recycle && !checkHealth)) return;
     const check = (async () => {
-      if (recycle) {
-        await recycle({
-          settings,
-          isQuiescent: () => !this.context.lifecycle.closed
-            && !this.host().shutdownRequested
-            && !this.hasCodexWorkBlockingRecycle(),
-        });
-      }
-      if (checkHealth && !this.context.lifecycle.closed && !this.host().shutdownRequested) {
+      const outcome = recycle
+        ? await recycle({
+            settings,
+            isQuiescent: () => !this.context.lifecycle.closed
+              && !this.host().shutdownRequested
+              && !this.hasCodexWorkBlockingRecycle(),
+          })
+        : undefined;
+      // When idle recycle already confirmed the process is stopped, recycled,
+      // or idle and healthy (including own-RSS), skip redundant health sampling.
+      const needsHealthCheck = outcome === undefined
+        || outcome.kind === "busy"
+        || outcome.kind === "not-idle";
+      if (checkHealth && needsHealthCheck && !this.context.lifecycle.closed && !this.host().shutdownRequested) {
         await checkHealth(settings);
       }
     })().catch((error) => {

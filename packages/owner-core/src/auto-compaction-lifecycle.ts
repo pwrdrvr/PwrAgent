@@ -321,6 +321,11 @@ function finishDeferredCompaction(
   state: AutoCompactionState,
   context: AutoCompactionContext,
 ): AutoCompactionStep {
+  if (state.reason === "idle-cache-expiry") {
+    // Idle pre-expiry compactions never retry or hold on no-shrink; re-arm
+    // immediately so a later user turn above the threshold compacts normally.
+    return { state: armed(state, { clearActivity: true }) };
+  }
   const next: AutoCompactionState = {
     ...armed(state, { clearActivity: true }),
     phase: "verifying",
@@ -593,9 +598,10 @@ export function stepAutoCompaction(
       if (state.phase !== "steering" && state.phase !== "starting") return { state };
       if (state.evidence) return { state: armed(state, { clearActivity: true }) };
       if (state.reason === "idle-cache-expiry") {
-        // Stay armed with `lastActivityAt` intact so the next idle tick can
-        // retry if the gate opens while the prompt cache is still warm.
-        return { state: armed(state) };
+        // If another turn started while our idle compaction was in flight,
+        // drop the stale idle anchor. Otherwise stay armed with `lastActivityAt`
+        // intact so a backed-off retry can run if the gate opens while warm.
+        return { state: armed(state, { clearActivity: state.turnId !== undefined }) };
       }
       return {
         state: {

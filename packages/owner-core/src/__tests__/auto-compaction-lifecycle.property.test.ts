@@ -914,4 +914,82 @@ describe("prompt-cache-aware idle compaction", () => {
       reason: "idle-cache-expiry",
     });
   });
+
+  // Counterexample F5: deferred-fill idle compaction must re-arm directly instead of falsely holding later threshold turns.
+  it("does not falsely hold a thread as no-shrink after a deferred-fill idle compaction when a later user turn crosses the threshold", () => {
+    const deferredIdle: AutoCompactionContext = { ...idle, reportsFillOnNextTurn: true };
+    const deferredRunning: AutoCompactionContext = { ...running, reportsFillOnNextTurn: true };
+    const threshold = { triggerTokens: 160_000, rearmTokens: 144_000, duringTurn: "wait" as const };
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, {
+      kind: "fill",
+      usedTokens: 100_000,
+      threshold,
+      context: deferredRunning,
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "turn-ended",
+      turnId: "t1",
+      outcome: "completed",
+      now: 0,
+      context: deferredIdle,
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "idle-tick",
+      now: 58 * MINUTE,
+      policy: subscriptionPolicy,
+      context: deferredIdle,
+    });
+    expect(step.command).toMatchObject({ kind: "start-compact", reason: "idle-cache-expiry" });
+    step = stepAutoCompaction(step.state, {
+      kind: "dispatch-accepted",
+      turnId: "c1",
+      context: { ...deferredRunning, turnId: "c1" },
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "turn-ended",
+      turnId: "c1",
+      outcome: "completed",
+      now: 58 * MINUTE + 5_000,
+      context: deferredIdle,
+    });
+    expect(step.state.phase).toBe("armed");
+    // Next user turn grows past threshold -> must queue threshold compaction, not hold("no-shrink").
+    step = stepAutoCompaction(step.state, { kind: "turn-started", turnId: "t2" });
+    step = stepAutoCompaction(step.state, {
+      kind: "fill",
+      usedTokens: 170_000,
+      threshold,
+      context: { ...deferredRunning, turnId: "t2" },
+    });
+    expect(step.state.phase).toBe("due");
+    expect(step.state.heldReason).toBeUndefined();
+  });
+
+  // Counterexample F6: a user turn winning the race while idle start-compact is in flight clears lastActivityAt on defer.
+  it("drops the stale idle activity anchor when another turn starts before an idle compaction is deferred", () => {
+    let step = stepAutoCompaction(INITIAL_AUTO_COMPACTION_STATE, {
+      kind: "fill",
+      usedTokens: 100_000,
+      context: running,
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "turn-ended",
+      turnId: "t1",
+      outcome: "completed",
+      now: 0,
+      context: idle,
+    });
+    step = stepAutoCompaction(step.state, {
+      kind: "idle-tick",
+      now: 58 * MINUTE,
+      policy: subscriptionPolicy,
+      context: idle,
+    });
+    expect(step.state.phase).toBe("starting");
+    // Competing user turn wins before startCompact answers busy/deferred.
+    step = stepAutoCompaction(step.state, { kind: "turn-started", turnId: "t-user" });
+    step = stepAutoCompaction(step.state, { kind: "dispatch-deferred" });
+    expect(step.state.phase).toBe("armed");
+    expect(step.state.lastActivityAt).toBeUndefined();
+  });
 });

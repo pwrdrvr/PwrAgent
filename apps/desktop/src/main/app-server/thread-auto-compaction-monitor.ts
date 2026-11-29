@@ -1,11 +1,13 @@
 import { readCodexContextWindow } from "@pwragent/shared/thread-context-window";
 import {
+  AUTO_COMPACTION_ALL,
   effectiveAutoCompactionRules,
   resolveAutoCompactionThreshold,
   resolveIdleAutoCompactionPolicy,
   type AutoCompactionThreshold,
   type ClaudePromptCacheTier,
   type DesktopAutoCompactionRule,
+  type EffectiveAutoCompactionRule,
   type IdleAutoCompactionPolicy,
 } from "@pwragent/shared/auto-compaction";
 import type { AgentEvent, SteerTurnResponse } from "@pwragent/shared/contracts/agent";
@@ -46,6 +48,11 @@ export const AUTO_COMPACTION_CONTINUATION_TEXT = [
  * or a provider compaction report) before judging that it did not help.
  */
 export const AUTO_COMPACTION_SETTLE_MS = 15_000;
+/**
+ * Backoff before retrying a blocked or busy idle pre-expiry compaction while
+ * the prompt cache is still warm, preventing a tight 0ms timer loop.
+ */
+export const AUTO_COMPACTION_IDLE_RETRY_MS = 15_000;
 
 type CompactStartResult = { status: "started"; turnId?: string } | { status: "busy"; ready?: Promise<void> };
 
@@ -98,6 +105,7 @@ type ThreadEntry = {
   settleTimer?: unknown;
   idleTimer?: unknown;
   idleScheduledAt?: number;
+  idleRetryNotBefore?: number;
   startReadiness?: Promise<void>;
   lastFill?: ContextFill;
   published?: string;
@@ -148,6 +156,9 @@ export class ThreadAutoCompactionMonitor {
   private readonly threads = new Map<string, ThreadEntry>();
   private unsubscribe?: () => void;
   private rulesKey = "";
+  private cachedSavedRules?: readonly DesktopAutoCompactionRule[];
+  private cachedEffectiveRules: EffectiveAutoCompactionRule[] = [];
+  private cachedIdleBackends = new Set<string>();
   private requestSequence = 0;
 
   constructor(private readonly host: ThreadAutoCompactionHost) {}
@@ -241,7 +252,7 @@ export class ThreadAutoCompactionMonitor {
             }),
           });
         };
-        if (outcome === "completed" && this.hasIdleCompactionRules()) {
+        if (outcome === "completed" && this.mayHaveIdleCompactionRule(event.backend)) {
           this.enqueue(event.backend, threadId, work);
         } else {
           this.enqueueKnown(event.backend, threadId, work);
@@ -304,18 +315,28 @@ export class ThreadAutoCompactionMonitor {
     return (this.host.now ?? Date.now)();
   }
 
-  private hasIdleCompactionRules(): boolean {
-    return effectiveAutoCompactionRules(this.host.resolveSavedRules())
-      .some((rule) => rule.enabled && rule.idleBeforeCacheExpiry === true);
+  private mayHaveIdleCompactionRule(backend: AppServerBackendKind): boolean {
+    this.resolveRules();
+    return this.cachedIdleBackends.has(AUTO_COMPACTION_ALL)
+      || this.cachedIdleBackends.has(backend);
   }
 
-  private resolveRules() {
+  private resolveRules(): readonly EffectiveAutoCompactionRule[] {
     const saved = this.host.resolveSavedRules();
+    if (saved === this.cachedSavedRules && this.rulesKey !== "") {
+      return this.cachedEffectiveRules;
+    }
     const key = JSON.stringify(saved);
     if (key !== this.rulesKey) {
       // A rule change starts every thread over; the next fill re-evaluates it.
       const first = this.rulesKey === "";
       this.rulesKey = key;
+      this.cachedEffectiveRules = effectiveAutoCompactionRules(saved);
+      this.cachedIdleBackends = new Set(
+        this.cachedEffectiveRules
+          .filter((rule) => rule.enabled && rule.idleBeforeCacheExpiry === true)
+          .map((rule) => rule.provider),
+      );
       if (!first) {
         for (const entry of this.threads.values()) {
           // An open or accepted request keeps its tracking: reset, its answer
@@ -324,19 +345,21 @@ export class ThreadAutoCompactionMonitor {
           this.clearSettleTimer(entry);
           this.clearIdleTimer(entry);
           entry.idlePolicy = undefined;
+          entry.idleRetryNotBefore = undefined;
           entry.state = INITIAL_AUTO_COMPACTION_STATE;
         }
       }
     }
-    return effectiveAutoCompactionRules(saved);
+    this.cachedSavedRules = saved;
+    return this.cachedEffectiveRules;
   }
 
   private async refreshIdlePolicy(
     entry: ThreadEntry,
-    options: { rules?: ReturnType<ThreadAutoCompactionMonitor["resolveRules"]>; model?: string } = {},
+    options: { rules?: readonly EffectiveAutoCompactionRule[]; model?: string } = {},
   ): Promise<IdleAutoCompactionPolicy | undefined> {
     const rules = options.rules ?? this.resolveRules();
-    if (!rules.some((rule) => rule.enabled && rule.idleBeforeCacheExpiry === true)) {
+    if (!this.cachedIdleBackends.has(AUTO_COMPACTION_ALL) && !this.cachedIdleBackends.has(entry.backend)) {
       entry.idlePolicy = undefined;
       return undefined;
     }
@@ -436,8 +459,28 @@ export class ThreadAutoCompactionMonitor {
   }
 
   private async apply(entry: ThreadEntry, input: AutoCompactionInput): Promise<void> {
-    const step = stepAutoCompaction(entry.state, input);
+    const previous = entry.state;
+    const step = stepAutoCompaction(previous, input);
     entry.state = step.state;
+    if (step.state.lastActivityAt !== previous.lastActivityAt || input.kind === "turn-started") {
+      entry.idleRetryNotBefore = undefined;
+    } else if (
+      input.kind === "idle-tick"
+      && !step.command
+      && step.state.phase === "armed"
+      && step.state.lastActivityAt !== undefined
+      && input.context.canStart === "blocked"
+    ) {
+      entry.idleRetryNotBefore = input.now + AUTO_COMPACTION_IDLE_RETRY_MS;
+    } else if (
+      input.kind === "dispatch-deferred"
+      && previous.reason === "idle-cache-expiry"
+      && step.state.phase === "armed"
+      && step.state.lastActivityAt !== undefined
+      && !entry.startReadiness
+    ) {
+      entry.idleRetryNotBefore = this.now() + AUTO_COMPACTION_IDLE_RETRY_MS;
+    }
     this.syncSettleTimer(entry);
     this.syncIdleTimer(entry);
     await this.publishState(entry);
@@ -532,6 +575,7 @@ export class ThreadAutoCompactionMonitor {
       this.enqueueKnown(entry.backend, entry.threadId, async (current) => {
         if (current.startReadiness !== ready) return;
         current.startReadiness = undefined;
+        current.idleRetryNotBefore = undefined;
         if (current.state.phase === "due" && current.lastFill) {
           await this.onFill(current, current.lastFill);
           return;
@@ -560,44 +604,57 @@ export class ThreadAutoCompactionMonitor {
   }
 
   private syncIdleTimer(entry: ThreadEntry): void {
-    if (entry.state.phase !== "armed" || entry.startReadiness) {
+    if (
+      entry.state.phase !== "armed"
+      || entry.startReadiness
+      || this.host.activeTurnId(entry) !== undefined
+    ) {
       this.clearIdleTimer(entry);
       return;
     }
+    const now = this.now();
     const window = evaluateIdleCompactionWindow({
       lastActivityAt: entry.state.lastActivityAt,
       usedTokens: entry.state.lastFill,
-      now: this.now(),
+      now,
       policy: entry.idlePolicy,
     });
     if (window.kind !== "wait" && window.kind !== "due") {
       this.clearIdleTimer(entry);
       return;
     }
-    const delayMs = window.kind === "wait" ? Math.max(0, window.delayMs) : 0;
-    if (entry.idleTimer !== undefined && entry.idleScheduledAt === window.compactAt) return;
+    const targetAt = window.kind === "wait"
+      ? window.compactAt
+      : Math.max(now, entry.idleRetryNotBefore ?? now);
+    if (targetAt >= window.expiresAt) {
+      // Backed-off retry would land after the prompt cache already expired.
+      this.clearIdleTimer(entry);
+      return;
+    }
+    const delayMs = Math.max(0, targetAt - now);
+    if (entry.idleTimer !== undefined && entry.idleScheduledAt === targetAt) return;
     this.clearIdleTimer(entry);
     const setTimer = this.host.setTimer ?? ((callback: () => void, ms: number) => {
       const timer = setTimeout(callback, ms);
       timer.unref?.();
       return timer;
     });
-    entry.idleScheduledAt = window.compactAt;
+    entry.idleScheduledAt = targetAt;
     entry.idleTimer = setTimer(() => {
       entry.idleTimer = undefined;
       entry.idleScheduledAt = undefined;
       this.enqueueKnown(entry.backend, entry.threadId, async (current) => {
         const policy = await this.refreshIdlePolicy(current);
-        const now = this.now();
+        const tickNow = this.now();
         const currentWindow = evaluateIdleCompactionWindow({
           lastActivityAt: current.state.lastActivityAt,
           usedTokens: current.state.lastFill,
-          now,
+          now: tickNow,
           policy,
         });
         await this.apply(current, {
           kind: "idle-tick",
-          now,
+          now: tickNow,
           policy,
           context: await this.context(current, { includeSupport: currentWindow.kind === "due" }),
         });

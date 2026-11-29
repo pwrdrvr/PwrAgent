@@ -18440,6 +18440,34 @@ describe("CodexAppServerClient", () => {
       expect(transport.closeCount).toBe(0);
       await client.close();
     });
+
+    // Scaling bound F8: skips process-tree sampling before minUptimeMs and passes includeDescendants: false for own-RSS checks.
+    it("skips sampleAppServerProcessTree before minUptimeMs and forwards includeDescendants: false", async () => {
+      const sampler = vi.fn(async (_process, options?: { includeDescendants?: boolean }) => ({
+        ...(options?.includeDescendants !== false ? { childProcessCount: 4 } : {}),
+        ownRssBytes: 256 * 1024 * 1024,
+      }));
+      const { client, advance } = await recycleFixture(4, { sampleAppServerProcessTree: sampler });
+      advance(10 * MINUTE);
+      const young = await client.readAppServerProcessSample({
+        includeDescendants: false,
+        minUptimeMs: 30 * MINUTE,
+      });
+      expect(young).toMatchObject({ uptimeMs: 10 * MINUTE });
+      expect(young?.ownRssBytes).toBeUndefined();
+      expect(sampler).not.toHaveBeenCalled();
+
+      advance(25 * MINUTE);
+      const mature = await client.readAppServerProcessSample({
+        includeDescendants: false,
+        minUptimeMs: 30 * MINUTE,
+      });
+      expect(mature).toMatchObject({ uptimeMs: 35 * MINUTE, ownRssBytes: 256 * 1024 * 1024 });
+      expect(mature?.childProcessCount).toBeUndefined();
+      expect(sampler).toHaveBeenCalledTimes(1);
+      expect(sampler).toHaveBeenCalledWith(expect.any(Object), { includeDescendants: false });
+      await client.close();
+    });
   });
 
   describe("idle thread unsubscribe", () => {

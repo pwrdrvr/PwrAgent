@@ -21,6 +21,8 @@
  */
 
 export const DEFAULT_CODEX_TURN_SILENT_WATCHDOG_MS = 120_000;
+/** Hard cap on out-of-order pre-acceptance entries so untracked threads stay O(1) bounded. */
+export const MAX_CODEX_WATCHDOG_EARLY_ENTRIES = 64;
 
 export type CodexAcceptedTurnWatchEntry = {
   threadId: string;
@@ -36,13 +38,13 @@ export type CodexSilentWatchdogState = {
   /** Active turns by thread id. */
   turns: Record<string, CodexAcceptedTurnWatchEntry>;
   /**
-   * Turns whose first progress arrived before `turn/start`'s RPC response
-   * returned, keyed by `threadId` -> `turnId` (or `"*"` when turnId was absent).
+   * Turns whose concrete-turnId progress arrived before `turn/start`'s RPC
+   * response returned, keyed by `threadId` -> `turnId` (bounded).
    */
   earlyProgress: Record<string, string>;
   /**
-   * Turns whose terminal event arrived before `turn/start`'s RPC response
-   * returned, keyed by `threadId` -> `turnId`.
+   * Turns whose concrete-turnId terminal event arrived before `turn/start`'s
+   * RPC response returned, keyed by `threadId` -> `turnId` (bounded).
    */
   earlyEnded: Record<string, string>;
   /** Timestamp of the most recent inbound wire activity from this process. */
@@ -93,6 +95,33 @@ function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
   return copy;
 }
 
+function setBoundedEntry(
+  record: Record<string, string>,
+  key: string,
+  value: string,
+): Record<string, string> {
+  if (record[key] === value) return record;
+  const copy = { ...record };
+  if (!(key in copy)) {
+    const keys = Object.keys(copy);
+    if (keys.length >= MAX_CODEX_WATCHDOG_EARLY_ENTRIES) {
+      delete copy[keys[0]!];
+    }
+  }
+  copy[key] = value;
+  return copy;
+}
+
+function isPendingWatchdogTurnId(turnId: string): boolean {
+  return turnId.startsWith("pending:");
+}
+
+function matchesWatchdogTurnId(existingTurnId: string, incomingTurnId?: string): boolean {
+  return !incomingTurnId
+    || incomingTurnId === existingTurnId
+    || isPendingWatchdogTurnId(existingTurnId);
+}
+
 export function stepCodexSilentWatchdog(
   state: CodexSilentWatchdogState,
   input: CodexSilentWatchdogInput,
@@ -101,11 +130,12 @@ export function stepCodexSilentWatchdog(
     case "reset":
       return INITIAL_CODEX_SILENT_WATCHDOG_STATE;
 
-    case "inbound-activity":
-      return {
-        ...state,
-        lastInboundActivityAt: bumpActivity(state.lastInboundActivityAt, input.now),
-      };
+    case "inbound-activity": {
+      const lastInboundActivityAt = bumpActivity(state.lastInboundActivityAt, input.now);
+      return lastInboundActivityAt === state.lastInboundActivityAt
+        ? state
+        : { ...state, lastInboundActivityAt };
+    }
 
     case "turn-accepted": {
       const lastInboundActivityAt = bumpActivity(state.lastInboundActivityAt, input.now);
@@ -119,7 +149,7 @@ export function stepCodexSilentWatchdog(
         };
       }
       const earlyProgressId = state.earlyProgress[input.threadId];
-      const sawProgress = earlyProgressId === "*" || earlyProgressId === input.turnId;
+      const sawProgress = earlyProgressId !== undefined && earlyProgressId === input.turnId;
       return {
         ...state,
         turns: {
@@ -142,26 +172,37 @@ export function stepCodexSilentWatchdog(
       const lastInboundActivityAt = bumpActivity(state.lastInboundActivityAt, input.now);
       const existing = state.turns[input.threadId];
       if (!existing) {
-        return {
-          ...state,
-          earlyProgress: {
-            ...state.earlyProgress,
-            [input.threadId]: input.turnId ?? "*",
-          },
-          lastInboundActivityAt,
-        };
+        // Only record concrete turnIds so a trailing turnId-less event from an
+        // earlier turn (e.g. thread/tokenUsage/updated) can never poison the next turn.
+        if (!input.turnId) {
+          return lastInboundActivityAt === state.lastInboundActivityAt
+            ? state
+            : { ...state, lastInboundActivityAt };
+        }
+        const earlyProgress = setBoundedEntry(state.earlyProgress, input.threadId, input.turnId);
+        if (earlyProgress === state.earlyProgress && lastInboundActivityAt === state.lastInboundActivityAt) {
+          return state;
+        }
+        return { ...state, earlyProgress, lastInboundActivityAt };
       }
-      if (input.turnId && input.turnId !== existing.turnId) {
-        return { ...state, lastInboundActivityAt };
+      if (!matchesWatchdogTurnId(existing.turnId, input.turnId)) {
+        return lastInboundActivityAt === state.lastInboundActivityAt
+          ? state
+          : { ...state, lastInboundActivityAt };
       }
-      if (existing.sawProgress) {
-        return { ...state, lastInboundActivityAt };
+      const adoptedTurnId = input.turnId && isPendingWatchdogTurnId(existing.turnId)
+        ? input.turnId
+        : existing.turnId;
+      if (existing.sawProgress && adoptedTurnId === existing.turnId) {
+        return lastInboundActivityAt === state.lastInboundActivityAt
+          ? state
+          : { ...state, lastInboundActivityAt };
       }
       return {
         ...state,
         turns: {
           ...state.turns,
-          [input.threadId]: { ...existing, sawProgress: true },
+          [input.threadId]: { ...existing, turnId: adoptedTurnId, sawProgress: true },
         },
         lastInboundActivityAt,
       };
@@ -170,7 +211,14 @@ export function stepCodexSilentWatchdog(
     case "turn-safety-buffering": {
       const lastInboundActivityAt = bumpActivity(state.lastInboundActivityAt, input.now);
       const existing = state.turns[input.threadId];
-      if (!existing) return { ...state, lastInboundActivityAt };
+      if (!existing) {
+        return lastInboundActivityAt === state.lastInboundActivityAt
+          ? state
+          : { ...state, lastInboundActivityAt };
+      }
+      if (existing.safetyBuffering === input.buffering && lastInboundActivityAt === state.lastInboundActivityAt) {
+        return state;
+      }
       return {
         ...state,
         turns: {
@@ -188,17 +236,23 @@ export function stepCodexSilentWatchdog(
       const lastInboundActivityAt = bumpActivity(state.lastInboundActivityAt, input.now);
       const existing = state.turns[input.threadId];
       if (!existing) {
-        return {
-          ...state,
-          ...(input.turnId
-            ? { earlyEnded: { ...state.earlyEnded, [input.threadId]: input.turnId } }
-            : {}),
-          earlyProgress: omitKey(state.earlyProgress, input.threadId),
-          lastInboundActivityAt,
-        };
+        const earlyEnded = input.turnId
+          ? setBoundedEntry(state.earlyEnded, input.threadId, input.turnId)
+          : state.earlyEnded;
+        const earlyProgress = omitKey(state.earlyProgress, input.threadId);
+        if (
+          earlyEnded === state.earlyEnded
+          && earlyProgress === state.earlyProgress
+          && lastInboundActivityAt === state.lastInboundActivityAt
+        ) {
+          return state;
+        }
+        return { ...state, earlyEnded, earlyProgress, lastInboundActivityAt };
       }
-      if (input.turnId && input.turnId !== existing.turnId) {
-        return { ...state, lastInboundActivityAt };
+      if (!matchesWatchdogTurnId(existing.turnId, input.turnId)) {
+        return lastInboundActivityAt === state.lastInboundActivityAt
+          ? state
+          : { ...state, lastInboundActivityAt };
       }
       return {
         ...state,

@@ -5,6 +5,7 @@ import {
   type CodexInstallationChangeReason,
 } from "@pwragent/owner-core/codex-app-server/app-server-installation";
 import {
+  codexAppServerRecycleCheckIntervalMs,
   decideCodexAppServerRssDrain,
   type CodexAppServerRecycleSettings,
 } from "@pwragent/owner-core/codex-app-server/app-server-recycle-policy";
@@ -168,6 +169,8 @@ export function createCodexAppServerGenerationPool(
   // Bumped by close(): a rollover that started earlier must not promote.
   let epoch = 0;
   let checkedAt = Number.NEGATIVE_INFINITY;
+  let lastRssSampleAt = Number.NEGATIVE_INFINITY;
+  let rssSampleGenerationId = -1;
   let check: Promise<void> | undefined;
   let healthCheck: Promise<void> | undefined;
   let rollover: Promise<CodexAppServerRolloverOutcome> | undefined;
@@ -399,7 +402,9 @@ export function createCodexAppServerGenerationPool(
     } catch (error) {
       options.logger?.warn("Codex generation promotion listener failed", { error: String(error) });
     }
-    void tryRetire(replaced);
+    // A silent-hang rollover retires the wedged generation through
+    // `retireHungAppServer` without sending a doomed `thread/loaded/list` RPC.
+    if (reason !== "silent-hang") void tryRetire(replaced);
   };
 
   const startRollover = (
@@ -556,14 +561,29 @@ export function createCodexAppServerGenerationPool(
         }).catch(() => undefined);
         if (retired?.kind === "retired") {
           finalize(generation, "retired");
+        } else {
+          // The replaced generation resumed activity during candidate startup;
+          // drain it normally without interrupting its active work.
+          void tryRetire(generation);
         }
       }
       return;
     }
 
-    // Own-RSS ceiling drain: start a fresh generation for new work and let
-    // active turns finish uninterrupted on the draining generation.
-    const sample = await generation.client.readAppServerProcessSample?.().catch(() => undefined);
+    // Own-RSS ceiling drain: throttle OS process sampling on periodic ticks to
+    // the recycle cadence and skip descendant process-table scans + pre-minUptime
+    // subprocesses so steady-state overhead stays bounded.
+    const sampleIntervalMs = codexAppServerRecycleCheckIntervalMs(settings);
+    const shouldSampleRss = settingsOverride !== undefined
+      || generation.id !== rssSampleGenerationId
+      || now() - lastRssSampleAt >= sampleIntervalMs;
+    if (!shouldSampleRss) return;
+    rssSampleGenerationId = generation.id;
+    lastRssSampleAt = now();
+    const sample = await generation.client.readAppServerProcessSample?.({
+      includeDescendants: false,
+      minUptimeMs: settings.minUptimeMs,
+    }).catch(() => undefined);
     if (!sample || generation !== current || !decideCodexAppServerRssDrain(settings, sample)) return;
     options.logger?.info("Codex app server exceeded own-RSS ceiling; draining onto a new generation", {
       generation: generation.id,

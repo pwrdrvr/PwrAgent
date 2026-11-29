@@ -11,6 +11,7 @@ import {
 import {
   DEFAULT_CODEX_TURN_SILENT_WATCHDOG_MS,
   INITIAL_CODEX_SILENT_WATCHDOG_STATE,
+  MAX_CODEX_WATCHDOG_EARLY_ENTRIES,
   evaluateCodexSilentWatchdog,
   stepCodexSilentWatchdog,
   type CodexSilentWatchdogState,
@@ -329,5 +330,100 @@ describe("Codex accepted-turn silent-hang watchdog model", () => {
       .toEqual({ kind: "blocked", reason: "process-active" });
     expect(evaluateCodexSilentWatchdog({ state, now: 10 * MINUTE + TIMEOUT_MS, timeoutMs: TIMEOUT_MS }).kind)
       .toBe("silent-hang");
+  });
+
+  // Counterexample F2: trailing turnId-less notification after Turn 1 must not poison Turn 2.
+  it("does not let a trailing turnId-less event from an earlier turn silence-mask the next accepted turn", () => {
+    let state = stepCodexSilentWatchdog(INITIAL_CODEX_SILENT_WATCHDOG_STATE, {
+      kind: "turn-accepted",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      now: 1_000,
+    });
+    state = stepCodexSilentWatchdog(state, {
+      kind: "turn-ended",
+      threadId: "thread-1",
+      turnId: "turn-1",
+      now: 2_000,
+    });
+    // Trailing thread/tokenUsage/updated arrives with no turnId after Turn 1 ended.
+    state = stepCodexSilentWatchdog(state, {
+      kind: "turn-progress",
+      threadId: "thread-1",
+      now: 2_050,
+    });
+    // Turn 2 is accepted and then hangs silently for 120s.
+    state = stepCodexSilentWatchdog(state, {
+      kind: "turn-accepted",
+      threadId: "thread-1",
+      turnId: "turn-2",
+      now: 10_000,
+    });
+    expect(state.turns["thread-1"]?.sawProgress).toBe(false);
+    expect(evaluateCodexSilentWatchdog({ state, now: 10_000 + TIMEOUT_MS, timeoutMs: TIMEOUT_MS })).toEqual({
+      kind: "silent-hang",
+      silentMs: TIMEOUT_MS,
+      hungTurns: [{ threadId: "thread-1", turnId: "turn-2", silentMs: TIMEOUT_MS }],
+    });
+  });
+
+  // Counterexample F4: synthetic pending: turnId adopts real turnId on progress and clears on end.
+  it("adopts the real turnId for a pending placeholder turn on progress and clears on turn-ended", () => {
+    let state = stepCodexSilentWatchdog(INITIAL_CODEX_SILENT_WATCHDOG_STATE, {
+      kind: "turn-accepted",
+      threadId: "thread-1",
+      turnId: "pending:thread-1:1",
+      now: 1_000,
+    });
+    state = stepCodexSilentWatchdog(state, {
+      kind: "turn-progress",
+      threadId: "thread-1",
+      turnId: "turn-real-1",
+      now: 1_500,
+    });
+    expect(state.turns["thread-1"]).toMatchObject({ turnId: "turn-real-1", sawProgress: true });
+    expect(evaluateCodexSilentWatchdog({ state, now: 10 * MINUTE, timeoutMs: TIMEOUT_MS }))
+      .toEqual({ kind: "blocked", reason: "active-progress" });
+
+    state = stepCodexSilentWatchdog(state, {
+      kind: "turn-ended",
+      threadId: "thread-1",
+      turnId: "turn-real-1",
+      now: 2_000,
+    });
+    expect(state.turns["thread-1"]).toBeUndefined();
+    expect(evaluateCodexSilentWatchdog({ state, now: 10 * MINUTE, timeoutMs: TIMEOUT_MS }))
+      .toEqual({ kind: "healthy" });
+  });
+
+  // Scaling bound F3: untracked sub-agent streaming deltas stay O(1) bounded and avoid redundant copies.
+  it("bounds earlyProgress and earlyEnded maps under high-volume untracked streaming deltas", () => {
+    let state = INITIAL_CODEX_SILENT_WATCHDOG_STATE;
+    let sameRefSkips = 0;
+    for (let threadIndex = 0; threadIndex < 200; threadIndex += 1) {
+      const threadId = `subagent-${threadIndex}`;
+      const turnId = `subturn-${threadIndex}`;
+      const ts = 10_000 + threadIndex;
+      for (let delta = 0; delta < 10; delta += 1) {
+        const next = stepCodexSilentWatchdog(state, {
+          kind: "turn-progress",
+          threadId,
+          turnId,
+          now: ts,
+        });
+        if (next === state) sameRefSkips += 1;
+        state = next;
+      }
+      state = stepCodexSilentWatchdog(state, {
+        kind: "turn-ended",
+        threadId,
+        turnId,
+        now: ts,
+      });
+    }
+    expect(Object.keys(state.earlyProgress).length).toBeLessThanOrEqual(MAX_CODEX_WATCHDOG_EARLY_ENTRIES);
+    expect(Object.keys(state.earlyEnded).length).toBeLessThanOrEqual(MAX_CODEX_WATCHDOG_EARLY_ENTRIES);
+    // Repeated deltas for the same untracked (threadId, turnId, ts) reuse state without copying.
+    expect(sameRefSkips).toBe(200 * 9);
   });
 });

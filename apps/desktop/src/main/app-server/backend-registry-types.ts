@@ -463,7 +463,10 @@ export type BackendClient = {
     threadIds?: readonly string[];
   }): Promise<string[] | void>;
   resetAppServerRestarts?(reason: string): void;
-  readAppServerProcessSample?(): Promise<CodexAppServerProcessSample | undefined>;
+  readAppServerProcessSample?(options?: {
+    includeDescendants?: boolean;
+    minUptimeMs?: number;
+  }): Promise<CodexAppServerProcessSample | undefined>;
   getAppServerRecycleStatus?(): CodexAppServerRecycleStatus;
   /**
    * Move new work onto the Codex now selected, draining the old process
