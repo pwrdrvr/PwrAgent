@@ -89,6 +89,33 @@ it.each(["missing cursor", "fallback", "old generation"] as const)("refreshes di
   }
 });
 
+it.each(["scheduled", "explicit"] as const)("fences a completed archive walk across restore before the %s refresh", async (refresh) => {
+  const client = new CodexAppServerClient({ directoryResolver: async () => [] });
+  await client.getInitializeResult();
+  const transport = ArchiveCleanupTransport.latest;
+  const identity = { id: "thread", source: "cli" };
+  const archived = { ...identity, name: "Archived title", updatedAt: 2 };
+  const restored = { ...identity, name: "Restored title", updatedAt: 1 };
+  let archivedRows = [archived];
+  transport.listReply = (params) => ({ result: {
+    data: params.archived ? archivedRows : [restored], nextCursor: null,
+  } });
+  const read = (archived: boolean) => client.listThreads({ archived, enrichDirectories: false });
+  try {
+    expect((await read(true))[0]?.title).toBe("Archived title");
+    archivedRows = [];
+    client.invalidateThreadListings({ method: "thread/unarchived", params: { threadId: identity.id } });
+    if (refresh === "explicit") expect(await read(true)).toEqual([]);
+
+    // The old row would win on timestamp even though the provider has restored the thread.
+    expect((await read(false))[0]).toMatchObject({ title: "Restored title", updatedAt: 1_000 });
+    await flushAsync();
+    expect(transport.listings.filter(({ archived }) => archived)).toHaveLength(2);
+  } finally {
+    await client.close();
+  }
+});
+
 it("shares archive metadata only with its matching filter and keeps its existing expiry", async () => {
   const client = new CodexAppServerClient({ directoryResolver: async () => [] });
   await client.getInitializeResult();

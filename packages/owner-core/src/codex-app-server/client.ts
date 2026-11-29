@@ -8188,7 +8188,7 @@ export class CodexAppServerClient {
   ) => Promise<ThreadDirectoryEnrichment>;
   private readonly archivedThreadMetadataByFilter = new Map<
     string,
-    { generation: number; refreshedAt: number; rows: ReadonlyMap<string, RawCodexThreadSummary> }
+    { refreshedAt: number; rows: ReadonlyMap<string, RawCodexThreadSummary> }
   >();
   private readonly archivedThreadMetadataInFlightByFilter = new Map<
     string,
@@ -10216,6 +10216,9 @@ export class CodexAppServerClient {
       "thread/started", "thread/status/changed", "navigation/thread/seen", "thread/pin/added", "thread/pin/removed",
       "thread/pin/reordered"].includes(notification.method)) {
       this.archivedThreadListingGeneration += 1;
+      // A pre-mutation observation can neither decorate active rows nor
+      // satisfy freshness after the archive generation advances.
+      this.archivedThreadMetadataByFilter.clear();
     }
   }
 
@@ -10447,7 +10450,7 @@ export class CodexAppServerClient {
   private rememberArchivedThreadMetadata(cacheKey: string, generation: number, threads: RawCodexThreadSummary[]): void {
     if (generation === this.archivedThreadListingGeneration) {
       this.archivedThreadMetadataByFilter.set(cacheKey, {
-        generation, refreshedAt: Date.now(), rows: new Map(threads.map((thread) => [thread.id, thread])),
+        refreshedAt: Date.now(), rows: new Map(threads.map((thread) => [thread.id, thread])),
       });
     }
   }
@@ -10471,8 +10474,7 @@ export class CodexAppServerClient {
     this.archivedThreadMetadataScheduledByFilter.add(cacheKey);
     setTimeout(() => {
       this.archivedThreadMetadataScheduledByFilter.delete(cacheKey);
-      const cached = this.archivedThreadMetadataByFilter.get(cacheKey);
-      if (cached?.generation === this.archivedThreadListingGeneration && this.isArchivedThreadMetadataFresh(cached.refreshedAt)) return;
+      if (this.isArchivedThreadMetadataFresh(this.archivedThreadMetadataByFilter.get(cacheKey)?.refreshedAt)) return;
       void withCodexRequestActivity({ countsAsActivity: false }, () =>
         this.refreshArchivedThreadMetadata(filter, diagnostics)).catch((error) => {
         this.host.logger.warn("archived thread metadata refresh failed", {
