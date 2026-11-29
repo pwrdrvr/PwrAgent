@@ -41,7 +41,7 @@ const ACP_AGENT_CAPABILITY_CATALOG: Record<string, AcpAgentCapabilities> = {
     conversationRewind: true,
     liveWorkspaceHandoff: false,
     managedReview: true,
-    steerTurn: false,
+    steerTurn: true,
   },
   qwen: {
     conversationRewind: false,
@@ -76,8 +76,4 @@ export function isAntigravitySteerableVersion(
     if (diff !== 0) return diff > 0;
   }
   return true;
-}
-
-export function isPwrAgentGrokBuildVersion(version: string | undefined): boolean {
-  return /^\d+\.\d+\.\d+-pwragent\.\d+(?:[.+-].*)?$/.test(version ?? "");
 }

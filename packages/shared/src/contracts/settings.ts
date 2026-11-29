@@ -110,14 +110,6 @@ export type DesktopUpdateChannel = (typeof DESKTOP_UPDATE_CHANNELS)[number];
 export const DESKTOP_UPDATE_CHANNEL_DEFAULT: DesktopUpdateChannel = "latest";
 
 /**
- * The managed Grok build follows the same two tracks as the application, and
- * defaults to Latest for the same reason: a build published for testing is
- * something an operator opts into, never something they inherit.
- */
-export const MANAGED_GROK_BUILD_CHANNEL_DEFAULT: DesktopUpdateChannel =
-  "latest";
-
-/**
  * PwrAgent's managed Codex build follows the same two tracks, for the same
  * reason: pwrdrvr/codex publishes a build for testing as a GitHub pre-release,
  * and an operator has to opt in to run one.
@@ -1880,10 +1872,6 @@ export type DesktopSettingsSnapshot = {
        * chat-launch discovery path.
        */
       enabled: boolean;
-      /** Download and prefer PwrAgent's verified Grok fork build. */
-      managedBuilds?: boolean;
-      /** Which grok-build track the managed runtime follows. */
-      managedBuildChannel?: DesktopUpdateChannel;
     };
     kimi: {
       /**
@@ -2254,8 +2242,6 @@ export type DesktopSettingsConfigPatch = {
     grok?: {
       cliPath?: string;
       enabled?: boolean;
-      managedBuilds?: boolean;
-      managedBuildChannel?: DesktopUpdateChannel;
     };
     kimi?: {
       cliPath?: string;

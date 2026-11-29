@@ -36,7 +36,7 @@ export async function installTestOwnerHost(): Promise<void> {
       showItemInFolder: (path) => links?.showItemInFolder(path),
     },
     images: { createFromBuffer: async (buffer) => image?.createFromBuffer(buffer) ?? unavailable() },
-    renderer: { subscribers: (channel) => windowChannels.subscribersForChannel(channel), agentEvent: () => {}, environmentSetupProgress: () => {}, inboundPreview: () => {}, managedRuntimeProgress: () => {}, managedGrokSignatureRejected: () => {} },
+    renderer: { subscribers: (channel) => windowChannels.subscribersForChannel(channel), agentEvent: () => {}, environmentSetupProgress: () => {}, inboundPreview: () => {}, managedRuntimeProgress: () => {} },
     appearance: { broadcast: () => {}, syncDock: () => {} },
     threads: { showThread: requestShowThread, openMaintenance: unavailable, openThread: unavailable },
     notifications: {

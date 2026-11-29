@@ -239,11 +239,6 @@ export function ModelsSettings(props: {
   onAcpCliPathChange: (registryId: string, cliPath: string) => Promise<boolean>;
   /** Persist a per-ACP-agent enabled flag (off = hidden from the model picker). */
   onAcpEnabledChange: (registryId: string, enabled: boolean) => Promise<void>;
-  /** Persist the Grok managed-build preference. */
-  onManagedGrokBuildsChange?: (enabled: boolean) => Promise<boolean>;
-  onManagedGrokBuildChannelChange?: (
-    channel: DesktopUpdateChannel,
-  ) => Promise<boolean>;
 }) {
   const [codexPath, setCodexPath] = useState(props.snapshot.models.codex.path.value);
   const [backends, setBackends] = useState<BackendSummary[]>(
@@ -974,10 +969,6 @@ export function ModelsSettings(props: {
           snapshot={props.snapshot}
           onCliPathChange={props.onAcpCliPathChange}
           onEnabledChange={props.onAcpEnabledChange}
-          onManagedGrokBuildsChange={props.onManagedGrokBuildsChange}
-          onManagedGrokBuildChannelChange={
-            props.onManagedGrokBuildChannelChange
-          }
         >
           <ProviderDefaultsStrip
             backendKind={focusedAcpEntry?.backendId}

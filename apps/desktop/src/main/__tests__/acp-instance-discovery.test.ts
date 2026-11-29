@@ -9,7 +9,6 @@ import {
   discoverLocalAcpAgentRecords,
   isLegacyPythonKimiCli,
 } from "../acp/acp-instance-discovery";
-import { resolveBundledGrokCommand } from "../acp/acp-bundled-agent";
 
 function instance(
   command: string,
@@ -255,53 +254,26 @@ describe("discoverAcpAgentInstances", () => {
     const discover = vi.fn(async () => [group("gemini", [])]);
     const result = await discoverAcpAgentInstances({
       discover,
-      bundledGrokCommand: null,
     });
     expect(result.has("gemini")).toBe(false);
   });
 
-  it("uses the bundled Grok executable as the last fallback", async () => {
-    const discover = vi.fn(async () => [
-      group("grok", [instance("/usr/local/bin/grok", "path", "0.2.112")]),
-    ]);
-
-    const result = await discoverAcpAgentInstances({
-      discover,
-      bundledGrokCommand: "/app/resources/agents/grok/grok",
-      readVersionOutput: async () => undefined,
-    });
-
-    expect(result.get("grok")).toEqual({
-      activeCommand: "/usr/local/bin/grok",
-      instances: [
-        {
-          command: "/usr/local/bin/grok",
-          source: "path",
-          version: "0.2.112",
-        },
-        {
-          command: "/app/resources/agents/grok/grok",
-          source: "fallback",
-        },
-      ],
-    });
-  });
-
-  it("prefers a managed Grok build after an explicit override and before PATH", async () => {
-    const managed = "/pwragent/agents/grok/versions/latest/grok";
+  it("prefers a managed Grok install after an explicit override and before PATH", async () => {
+    const managed = "/pwragent/agents/grok/versions/1.0.92-0123456789abcdef/grok";
     const discover = vi.fn(async () => [
       group("grok", [
         instance("/custom/grok", "override", "3.0.0"),
-        instance("/usr/local/bin/grok", "path", "1.0.0"),
+        instance("/usr/local/bin/grok", "path", "1.0.90"),
       ]),
     ]);
 
     const result = await discoverAcpAgentInstances({
       discover,
-      managedGrok: { enabled: true, checkMode: "once-per-process" },
-      resolveManagedGrokCommand: async () => managed,
-      readVersionOutput: async (command) =>
-        command === managed ? "grok 2.0.0-pwragent.1" : undefined,
+      useManagedGrok: true,
+      readManagedGrok: async () => ({
+        status: "installed",
+        runtime: { command: managed, version: "1.0.92" },
+      }),
     });
 
     expect(result.get("grok")?.instances.map((entry) => entry.command)).toEqual([
@@ -312,17 +284,20 @@ describe("discoverAcpAgentInstances", () => {
     expect(result.get("grok")?.activeCommand).toBe("/custom/grok");
   });
 
-  it("does not resolve a managed Grok build when Grok is disabled", async () => {
-    const resolveManagedGrokCommand = vi.fn(async () => "/managed/grok");
+  it("does not read managed Grok status when Grok is disabled", async () => {
+    const readManagedGrok = vi.fn(async () => ({
+      status: "installed" as const,
+      runtime: { command: "/managed/grok", version: "1.0.92" },
+    }));
 
     await discoverAcpAgentInstances({
       discover: async () => [],
       enabledRegistryIds: ["qwen"],
-      managedGrok: { enabled: true },
-      resolveManagedGrokCommand,
+      useManagedGrok: true,
+      readManagedGrok,
     });
 
-    expect(resolveManagedGrokCommand).not.toHaveBeenCalled();
+    expect(readManagedGrok).not.toHaveBeenCalled();
   });
 });
 
@@ -334,7 +309,6 @@ describe("discoverLocalAcpAgentRecords", () => {
       throw new Error("No provider executables in the fixture");
     });
     await discoverLocalAcpAgentRecords({
-      bundledGrokCommand: null,
       env: { PATH: bin },
       fallbackRootDir: root,
       pathProbeRootDir: bin,
@@ -352,7 +326,6 @@ describe("discoverLocalAcpAgentRecords", () => {
     const current = "/fixtures/current/agy";
     const [record] = await discoverLocalAcpAgentRecords({
       enabledRegistryIds: ["antigravity"],
-      bundledGrokCommand: null,
       fallbackRootDir: "/fixtures/empty",
       listExecutables: (command) => command === "agy" ? [older, current] : [],
       discover: async (options) => await discoverLocalAcpAgentInstances({
@@ -577,7 +550,6 @@ describe("discoverLocalAcpAgentRecords", () => {
     const discover = vi.fn(async () => [group("gemini", [])]);
     const records = await discoverLocalAcpAgentRecords({
       discover,
-      bundledGrokCommand: null,
     });
     expect(records).toEqual([]);
   });
@@ -668,29 +640,29 @@ describe("discoverLocalAcpAgentRecords", () => {
     expect(discover).toHaveBeenCalledWith(expect.objectContaining({ strategies: [] }));
   });
 
-  it("surfaces bundled Grok when no system installation exists", async () => {
+  it("surfaces managed Grok when no system installation exists", async () => {
     const discover = vi.fn(async () => []);
-    const bundledGrokCommand = "/app/resources/agents/grok/grok";
-    const readVersionOutput = vi.fn(async () =>
-      "grok 1.0.0-pwragent.1 (297a0c4) [stable]"
-    );
+    const managedGrokCommand = "/pwragent/agents/grok/versions/1.0.92-0123456789abcdef/grok";
 
     const [record, ...rest] = await discoverLocalAcpAgentRecords({
       discover,
-      bundledGrokCommand,
+      useManagedGrok: true,
+      readManagedGrok: async () => ({
+        status: "installed",
+        runtime: { command: managedGrokCommand, version: "1.0.92" },
+      }),
       now: () => 4242,
       enabledRegistryIds: ["grok"],
-      readVersionOutput,
     });
 
     expect(rest).toHaveLength(0);
     expect(record).toMatchObject({
       backendId: "acp:grok",
       registryId: "grok",
-      version: "1.0.0-pwragent.1",
-      activeCommand: bundledGrokCommand,
+      version: "1.0.92",
+      activeCommand: managedGrokCommand,
       launchDescriptor: {
-        command: bundledGrokCommand,
+        command: managedGrokCommand,
         args: ["agent", "stdio"],
         env: {
           GROK_INSTALLER: "pwragent",
@@ -699,84 +671,57 @@ describe("discoverLocalAcpAgentRecords", () => {
       },
       instances: [
         {
-          command: bundledGrokCommand,
+          command: managedGrokCommand,
           source: "fallback",
-          version: "1.0.0-pwragent.1",
+          version: "1.0.92",
         },
       ],
       registryAgent: {
-        version: "1.0.0-pwragent.1",
+        version: "1.0.92",
       },
     });
-    expect(readVersionOutput).toHaveBeenCalledWith(
-      bundledGrokCommand,
-      expect.any(Object),
-    );
   });
 
-  it("allows an explicit Grok override to win over the bundle", async () => {
+  it("allows an explicit Grok override to win over the managed runtime", async () => {
     const discover = vi.fn(async () => [
-      group("grok", [instance("/custom/grok", "override", "0.3.0")]),
+      group("grok", [instance("/custom/grok", "override", "1.0.91")]),
     ]);
 
     const [record] = await discoverLocalAcpAgentRecords({
       discover,
-      bundledGrokCommand: "/app/resources/agents/grok/grok",
+      useManagedGrok: true,
+      readManagedGrok: async () => ({
+        status: "installed",
+        runtime: { command: "/pwragent/agents/grok/versions/1.0.92-0123456789abcdef/grok", version: "1.0.92" },
+      }),
       preferences: { grok: { overridePath: "/custom/grok" } },
-      readVersionOutput: async () => undefined,
     });
 
     expect(record?.activeCommand).toBe("/custom/grok");
     expect(record?.launchDescriptor?.env).toEqual({ NO_COLOR: "1" });
   });
 
-  it("marks managed Grok launches as PwrAgent-installed", async () => {
-    const managedGrokCommand = "/pwragent/agents/grok/versions/latest/grok";
+  it("marks managed Grok launches as PwrAgent-installed ahead of PATH", async () => {
+    const managedGrokCommand = "/pwragent/agents/grok/versions/1.0.92-0123456789abcdef/grok";
     const [record] = await discoverLocalAcpAgentRecords({
       discover: async () => [
-        group("grok", [instance("/usr/local/bin/grok", "path", "1.0.0")]),
+        group("grok", [instance("/usr/local/bin/grok", "path", "1.0.90")]),
       ],
       enabledRegistryIds: ["grok"],
-      managedGrok: { enabled: true },
-      resolveManagedGrokCommand: async () => managedGrokCommand,
-      readVersionOutput: async () => "grok 2.0.0-pwragent.1",
+      useManagedGrok: true,
+      readManagedGrok: async () => ({
+        status: "installed",
+        runtime: { command: managedGrokCommand, version: "1.0.92" },
+      }),
     });
 
     expect(record).toMatchObject({
       activeCommand: managedGrokCommand,
-      version: "2.0.0-pwragent.1",
+      version: "1.0.92",
       launchDescriptor: {
         command: managedGrokCommand,
         env: { GROK_INSTALLER: "pwragent", NO_COLOR: "1" },
       },
     });
-  });
-});
-
-describe("resolveBundledGrokCommand", () => {
-  it("resolves the packaged Unix executable", () => {
-    const exists = vi.fn(() => true);
-    const command = resolveBundledGrokCommand({
-      resourcesPath: "/Applications/PwrAgent.app/Contents/Resources",
-      platform: "darwin",
-      exists,
-    });
-
-    expect(command).toBe(
-      "/Applications/PwrAgent.app/Contents/Resources/agents/grok/grok",
-    );
-    expect(exists).toHaveBeenCalledWith(command);
-  });
-
-  it("uses Windows path semantics and the executable suffix", () => {
-    const exists = vi.fn(() => true);
-    const command = resolveBundledGrokCommand({
-      resourcesPath: "C:\\PwrAgent\\resources",
-      platform: "win32",
-      exists,
-    });
-
-    expect(command).toBe("C:\\PwrAgent\\resources\\agents\\grok\\grok.exe");
-    expect(exists).toHaveBeenCalledWith(command);
   });
 });

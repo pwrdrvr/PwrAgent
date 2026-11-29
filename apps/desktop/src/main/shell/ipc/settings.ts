@@ -21,7 +21,6 @@ import { IterableMapper } from "@shutterstock/p-map-iterable";
 import type {
   AcpAgentPreference,
   AcpAgentSettingsEntry,
-  AcpManagedBuildStatus,
   AcknowledgeAcpAgentUpdateRequest,
   AcknowledgeAcpAgentUpdateResponse,
   ListAcpAgentSettingsRequest,
@@ -154,11 +153,8 @@ import {
 import {
   acpProviderCommandOverrideFromSnapshot,
   acpProviderEnabledFromSnapshot,
-  managedGrokBuildChannelFromSnapshot,
-  managedGrokBuildsEnabledFromSnapshot,
   providerProjectionForRegistryId,
 } from "../../settings/config-store/provider-runtime-config";
-import type { ConfigDomainMap } from "../../settings/config-store/config-domains";
 import {
   getDesktopBackendRegistry,
 } from "../../app-server/backend-registry";
@@ -199,7 +195,8 @@ import { discoverLocalAcpAgentRecords } from "../../acp/acp-instance-discovery";
 import { resolveE2eAcpDiscoveryOptions } from "../../acp/acp-e2e-discovery";
 import { ACP_LOCAL_AGENT_STRATEGIES, ANTIGRAVITY_ACP_STRATEGY } from "../../acp/acp-local-strategies";
 import { registerAntigravitySetupIpc } from "./antigravity-setup";
-import { grokUpdateChecksDisabled } from "../../acp/grok-cli-update";
+import { registerGrokSetupIpc } from "./grok-setup";
+import { grokUpdateChecksDisabled, isPwrAgentOwnedGrokRuntime } from "../../acp/grok-cli-update";
 import {
   ensureAcpRuntimeDiscoveryWorkspace,
   probeAcpRuntimeCapabilities,
@@ -208,15 +205,6 @@ import { retainedManagedAntigravityCatalog, shouldReprobeAcpCapabilities } from 
 import { acpDiscoveryActionRequiredMessage } from "../../acp/acp-discovery-error";
 import { acpAgentLaunchIdentity } from "../../acp/acp-launch-descriptor";
 import { describeDistributionSource } from "../../acp/acp-install-provenance";
-import { isPwrAgentOwnedGrokRuntime } from "../../acp/grok-cli-update";
-import {
-  MANAGED_GROK_REPOSITORY,
-  readManagedGrokInstallSummary,
-} from "../../acp/grok-managed-runtime";
-import {
-  isPwrAgentSuppliedGrokCommand,
-  managedGrokTagForCommand,
-} from "../../acp/grok-build-channel";
 import { selectAcpDistributionForCurrentPlatform } from "../../acp/acp-platform-distribution";
 import { AcpRegistryService } from "../../acp/acp-registry-service";
 import type {
@@ -301,6 +289,7 @@ const LOCAL_ACP_REGISTRY_IDS = Object.keys(LOCAL_ACP_AGENTS) as Array<
 const inFlightAcpRefreshes = new Set<InFlightAcpRefresh>();
 let antigravityDiscoveryRevision = 0;
 let disposeAntigravitySetup: (() => void) | undefined;
+let disposeGrokSetup: (() => void) | undefined;
 const recentAcpRefreshes = new Set<
   InFlightAcpRefresh & {
     completedAt: number;
@@ -386,6 +375,28 @@ async function refreshAntigravitySetup(
     });
   }
   return records.find((record) => record.registryId === "antigravity" && record.installStatus === "installed")?.launchDescriptor;
+}
+
+async function refreshGrokSetup(
+  settingsService: DesktopSettingsService,
+  probeCapabilities: boolean,
+): Promise<void> {
+  const registryIds = ["grok"];
+  invalidateRecentAcpRefreshes(new Set(registryIds));
+  const registry = getDesktopBackendRegistry();
+  registry.invalidateProviderRuntimeSelections({ acp: true, acpRegistryIds: registryIds, codex: false });
+  const store = new AcpAgentService();
+  const env = await settingsService.resolveTerminalSpawnEnvAsync().catch(() => undefined);
+  await listInstalledAndLocalAcpAgents(store, {
+    permit: issueProviderDiscoveryPermit("settings-user-action"),
+    readProviders: () => settingsService.readProvidersConfig(),
+    refreshLocal: true,
+    registryIds,
+    probeCapabilities,
+    force: probeCapabilities,
+    env,
+  });
+  registry.invalidateProviderRuntimeSelections({ acp: true, acpRegistryIds: registryIds, codex: false });
 }
 
 function permitAcpDiscoveryRequest(
@@ -638,108 +649,11 @@ async function listAcpAgentSettingsImpl(
   for (const entry of orderedEntries) {
     entry.enabled = acpProviderEnabledFromSnapshot(providers, entry.registryId);
   }
-  await decorateManagedGrokBuild(orderedEntries, providers);
 
   return {
     fetchedAt: snapshot?.fetchedAt ?? Date.now(),
     entries: orderedEntries,
     ...(error ? { error } : {}),
-  };
-}
-
-/**
- * Label each Grok executable with the channel that publishes it, and attach
- * the managed channel's own state.
- *
- * Two products answer to the word "Grok" on this pane: xAI's CLI, which the
- * operator updates from x.ai/build, and the `-pwragent` builds PwrAgent
- * downloads, verifies and installs itself. They carry different version
- * strings and different release pages, so a surface that cannot tell them
- * apart ends up describing one in the other's terms.
- *
- * Everything reported here was already written to disk by the last release
- * check, so this adds no network call and starts no download — the pane can
- * name the installed tag and say when it was checked without one.
- */
-async function decorateManagedGrokBuild(
-  entries: AcpAgentSettingsEntry[],
-  providers: ConfigDomainMap["providers"],
-): Promise<void> {
-  const index = entries.findIndex((entry) => entry.registryId === "grok");
-  if (index === -1) {
-    return;
-  }
-  const entry = entries[index];
-  // Provenance is labeled whether or not the channel is enabled: the copy
-  // inside the app bundle is a PwrAgent build even with managed downloads off,
-  // and so is a managed version an operator pinned before turning them off.
-  const instances = entry.instances?.map((instance) => {
-    const tag = managedGrokTagForCommand(instance.command);
-    if (tag === undefined && !isPwrAgentSuppliedGrokCommand(instance.command)) {
-      return instance;
-    }
-    return {
-      ...instance,
-      pwrAgentBuild: true,
-      ...(tag !== undefined ? { pwrAgentBuildTag: tag } : {}),
-    };
-  });
-
-  if (
-    !managedGrokBuildsEnabledFromSnapshot(
-      providers,
-      process.env,
-      app?.isPackaged === true,
-    )
-  ) {
-    if (instances) {
-      entries[index] = { ...entry, instances };
-    }
-    return;
-  }
-
-  const summary = await readManagedGrokInstallSummary();
-  const activeTag = managedGrokTagForCommand(entry.activeCommand);
-  // `pinnedBehind` is what the pane and the durable notice cite as the *cause*
-  // ("a manual path pins X"), so verify that cause rather than inferring it
-  // from a tag mismatch. The managed root is machine-wide: a sibling instance
-  // or profile can install a newer tag while this instance's durable record
-  // still names the older one, and a mismatch alone would then accuse an
-  // override that does not exist.
-  const pinnedBy = acpProviderCommandOverrideFromSnapshot(providers, "grok");
-  const managedBuild: AcpManagedBuildStatus = {
-    repository: MANAGED_GROK_REPOSITORY,
-    channel: managedGrokBuildChannelFromSnapshot(providers),
-    ...(summary
-      ? {
-          installedTag: summary.tag,
-          checkedAt: summary.checkedAt,
-          installedAt: summary.installedAt,
-          // Both tracks as the last check resolved them. A check that fell
-          // back to the Atom feed knows one track only, so a missing tag here
-          // means "not observed", never "no such release".
-          ...(summary.latestTag ? { latestTag: summary.latestTag } : {}),
-          ...(summary.prereleaseTag
-            ? { prereleaseTag: summary.prereleaseTag }
-            : {}),
-        }
-      : {}),
-    ...(activeTag !== undefined ? { activeTag } : {}),
-    // Only a managed build can be *behind* this channel. A vendor install is
-    // on a different channel entirely, and calling it "behind" a `-pwragent`
-    // tag is exactly the cross-channel comparison this work exists to remove.
-    ...(summary
-      && activeTag !== undefined
-      && activeTag !== summary.tag
-      && pinnedBy !== undefined
-      && pinnedBy === entry.activeCommand
-      ? { pinnedBehind: true }
-      : {}),
-  };
-  entries[index] = {
-    ...entry,
-    ...(instances ? { instances } : {}),
-    managedBuild,
   };
 }
 
@@ -904,25 +818,11 @@ async function listInstalledAndLocalAcpAgents(
       const fixtureDiscovery = resolveE2eAcpDiscoveryOptions(app?.isPackaged);
       discovered = (await discoverLocalAcpAgentRecords({
         enabledRegistryIds: discoveryRegistryIds,
+        useManagedGrok: true,
         useManagedAntigravity: true,
         antigravitySelectionConfigPath: isBootstrapProfile()
           ? resolveBootstrapProfilePath("config.toml")
           : resolveActiveProfilePath("config.toml"),
-        managedGrok: {
-          channel: managedGrokBuildChannelFromSnapshot(providers),
-          enabled:
-            managedGrokBuildsEnabledFromSnapshot(
-              providers,
-              options?.env ?? process.env,
-              app?.isPackaged === true,
-            ),
-          checkMode: options.force
-            ? "force"
-            : app?.isPackaged === true
-              ? "ttl"
-              : "once-per-process",
-          requirePlatformSignature: app?.isPackaged === true,
-        },
         ...(Object.keys(preferences).length > 0 ? { preferences } : {}),
         ...(fixtureDiscovery ?? (options?.env ? { env: options.env } : {})),
       })).map((record) => {
@@ -1876,6 +1776,11 @@ export function registerSettingsIpcHandlers(
     // The same predicate that keeps the Grok vendor check out of E2E captures.
     updateChecksDisabled: grokUpdateChecksDisabled({ isPackaged: app?.isPackaged === true }),
   });
+  disposeGrokSetup?.();
+  disposeGrokSetup = registerGrokSetupIpc({
+    refresh: (probeCapabilities) => refreshGrokSetup(getService(service), probeCapabilities),
+    updateChecksDisabled: grokUpdateChecksDisabled({ isPackaged: app?.isPackaged === true }),
+  });
   recentAcpRefreshes.clear();
   ipcMain.removeHandler(ACP_AGENTS_LIST_CHANNEL);
   ipcMain.handle(
@@ -2762,6 +2667,8 @@ export function registerSettingsIpcHandlers(
 export function disposeSettingsIpcHandlers(): void {
   disposeAntigravitySetup?.();
   disposeAntigravitySetup = undefined;
+  disposeGrokSetup?.();
+  disposeGrokSetup = undefined;
   codexLoginManager.dispose();
   pendingCodexProviderRecovery.clear();
   recentAcpRefreshes.clear();

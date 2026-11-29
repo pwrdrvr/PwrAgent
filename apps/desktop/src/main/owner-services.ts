@@ -31,7 +31,6 @@ import { initializeDesktopAutomationService, prepareDesktopAutomationShutdown, d
 import { initializeScheduledThreadActionService } from "./scheduled-actions/scheduled-thread-action-service";
 import { createRegistryAutoCompactionMonitor } from "./app-server/thread-auto-compaction-monitor";
 import { getThreadTodoService, setThreadTodoHandsOffRuleWriter } from "./thread-todos/thread-todo-runtime";
-import { setManagedGrokSignatureRejectionReporter } from "./acp/grok-managed-runtime";
 import { subscribeManagedRuntimeProgress } from "./managed-runtime-progress";
 import { setInboundPreviewSink } from "./messaging/inbound-preview-bus";
 import { setFederationMessagingPlatformStatusReader } from "./federation/federation-runtime";
@@ -366,7 +365,6 @@ export function startOwnerServices(host: OwnerHostServices, options: OwnerStartO
 async function constructOwnerServices(host: OwnerHostServices, options: OwnerStartOptions) {
   if (ownerShutdownStarted) throw new Error("Owner startup was cancelled by shutdown.");
   installOwnerHostServices(host);
-  setManagedGrokSignatureRejectionReporter((event) => host.renderer.managedGrokSignatureRejected(event));
   ownerSubscriptions.add(subscribeManagedRuntimeProgress((event) => host.renderer.managedRuntimeProgress(event)));
   shutdownOwner = createShutdownBarrier({
     globalTimeoutMs: MAIN_PROCESS_SHUTDOWN_TIMEOUT_MS,
@@ -1450,7 +1448,6 @@ export function prepareOwnerShutdown(): void {
   ownerShutdownStarted = true;
   for (const unsubscribe of ownerSubscriptions) unsubscribe();
   ownerSubscriptions.clear();
-  setManagedGrokSignatureRejectionReporter(undefined);
   try { getExistingDesktopBackendRegistry()?.checkpointArchiveCleanupsForQuit(); }
   catch (error) { mainLog.error("archive cleanup quit checkpoint failed", { error: error instanceof Error ? error.message : String(error) }); }
   // Announce while the sockets and publishers still exist. No peer acknowledgement wait.

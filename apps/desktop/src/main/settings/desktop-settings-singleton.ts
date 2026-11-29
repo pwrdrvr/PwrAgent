@@ -75,10 +75,6 @@ export function initializeDesktopSettingsService(): DesktopSettingsService {
       codexHome: getOwnerHostServices().runtimePolicy?.codexHome,
       defaultDeveloperMode: app.isPackaged === true ? false : true,
       configStore,
-      // Dev follows the newest downstream build automatically. Packaged apps
-      // keep managed downloads opt-in until the downstream signing lane is
-      // configured and publishing signed Apple/Windows assets.
-      defaultManagedGrokBuilds: app.isPackaged !== true,
       retainCachedCodexCommand: async (command, channel) => {
         await retainManagedCodexCommand(command, {
           channel,

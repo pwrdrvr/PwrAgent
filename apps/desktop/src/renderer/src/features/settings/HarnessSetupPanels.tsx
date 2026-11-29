@@ -22,6 +22,7 @@ import {
   ANTIGRAVITY_ACCOUNT_FIELD_ID,
   ANTIGRAVITY_RUNTIME_FIELD_ID,
 } from "./AntigravitySetup";
+import { GROK_RUNTIME_FIELD_ID } from "./GrokSetup";
 
 /*
  * The Setup checklist on each harness screen, wired to the actions that
@@ -431,6 +432,7 @@ export function AcpSetupChecklist(props: {
   const signInCommand = status.action === "terminal-sign-in"
     ? acpSignInCommand(registryId, entry?.activeCommand, isWindows(props.desktopApi))
     : undefined;
+  const grokManaged = registryId === "grok" && Boolean(props.desktopApi?.grokSetup);
   const checkButton = (
     <button type="button" className="button button--primary" disabled={busy} onClick={props.onCheck}>
       {props.checking ? "Checking…" : "Check again"}
@@ -476,11 +478,11 @@ export function AcpSetupChecklist(props: {
           <div className="settings-inline-actions">{checkButton}</div>
         ) : (
           <div className="settings-inline-actions">
-            {antigravity ? (
+            {antigravity || grokManaged ? (
               <button
                 type="button"
                 className="button button--primary"
-                onClick={() => revealSettingsField(ANTIGRAVITY_RUNTIME_FIELD_ID)}
+                onClick={() => revealSettingsField(antigravity ? ANTIGRAVITY_RUNTIME_FIELD_ID : GROK_RUNTIME_FIELD_ID)}
               >
                 Go to install
               </button>
