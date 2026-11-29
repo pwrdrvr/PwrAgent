@@ -1,4 +1,4 @@
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import fc from "fast-check";
 import type { TranscriptUpdate } from "./transcript-fixture";
 
@@ -48,25 +48,39 @@ async function sample(page: Page, position: ReadingPosition, kind?: TranscriptUp
   }, { position, kind });
 }
 
-async function park(page: Page, position: ReadingPosition) {
-  const list = page.locator(".transcript-list__items");
-  const images = list.locator("img");
-  for (const image of await images.all()) {
-    await image.scrollIntoViewIfNeeded();
-    await expect.poll(() => image.evaluate((element: HTMLImageElement) => element.naturalWidth))
-      .toBeGreaterThan(0);
-  }
-  await page.evaluate((position) => {
-    const image = document.querySelector<HTMLImageElement>('img[alt="Dashboard 8"]')!;
-    const scroller = image.closest<HTMLElement>(".transcript-list__items")!;
+function positionReader(list: Locator, position: ReadingPosition) {
+  return list.evaluate((scroller, position) => {
     scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
-    scroller.scrollTop = {
-      gallery: scroller.scrollTop + image.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 32,
-      "near-tail": scroller.scrollHeight - scroller.clientHeight - 38,
-      top: 0,
-    }[position];
+    const end = scroller.scrollHeight - scroller.clientHeight;
+    if (position === "gallery") {
+      const image = scroller.querySelector('img[alt="Dashboard 8"]')!;
+      scroller.scrollTop += image.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 32;
+    } else {
+      scroller.scrollTop = position === "near-tail" ? end - 38 : 0;
+    }
     scroller.dispatchEvent(new Event("scroll"));
+    return end - scroller.scrollTop;
   }, position);
+}
+
+async function park(page: Page, position: ReadingPosition) {
+  const pane = page.locator(".transcript-panel");
+  // Keep the full gallery in view while its lazy images acquire their
+  // intrinsic sizes. Bottom-follow during a resize can undo an individual
+  // scrollIntoView before IntersectionObserver has even seen the tile.
+  const originalHeight = await pane.evaluate((element) => {
+    const height = element.style.height;
+    element.style.height = "100vh";
+    return height;
+  });
+  const list = pane.locator(".transcript-list__items");
+  const images = list.locator("img");
+  await expect(images).toHaveCount(12);
+  await expect.poll(() => images.evaluateAll((elements: HTMLImageElement[]) =>
+    elements.filter((image) => image.complete && image.naturalWidth > 0).length
+  )).toBe(12);
+  await pane.evaluate((element, height) => { element.style.height = height; }, originalHeight);
+  await positionReader(list, position);
   return (await sample(page, position)).at(-1)!;
 }
 
@@ -109,13 +123,12 @@ for (const [name, updates, identified, position] of [
 
 test("End resumes following when a pane resize already reached the bottom", async ({ page }) => {
   await open(page);
-  await page.evaluate(() => window.transcriptLayout.reset());
-  const before = await park(page, "near-tail");
-  expect(before.bottomDistance).toBeGreaterThan(1);
+  await page.evaluate(() => window.transcriptLayout.reset(true, "navigation"));
 
   const list = page.locator(".transcript-list__items");
   const bottomDistance = () => list.evaluate((element) =>
     element.scrollHeight - element.clientHeight - element.scrollTop);
+  expect(await positionReader(list, "near-tail")).toBe(38);
   await list.evaluate((element) => {
     const panel = element.closest<HTMLElement>(".transcript-panel")!;
     panel.style.height = `${panel.clientHeight + 80}px`;
@@ -129,7 +142,7 @@ test("End resumes following when a pane resize already reached the bottom", asyn
 
 test("keeps focus on the first of two replayed work disclosures after an append", async ({ page }) => {
   await open(page);
-  await page.evaluate(() => window.transcriptLayout.reset(true, true));
+  await page.evaluate(() => window.transcriptLayout.reset(true, "replay"));
   const disclosures = page.locator(".transcript-work-phase-group__toggle");
   await expect(disclosures).toHaveCount(2);
   const first = disclosures.first();
