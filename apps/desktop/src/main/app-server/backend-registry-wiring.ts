@@ -713,6 +713,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     createCodexAppServerGenerationPool(() => createCodexClient(provider), {
       isThreadBusy: (threadId) => ports.codexThreadNeedsLiveEvents(threadId),
       isThreadPinned: (threadId) => ports.codexThreadBoundToAppServer(threadId),
+      resolveRecycleSettings: () => resolveCodexAppServerRecycleSettingsFn(),
       onGenerationPromoted: (event) => {
         if (provider) return;
         ports.handleCodexAppServerGenerationPromoted(event);

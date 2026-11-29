@@ -434,6 +434,8 @@ export type DesktopSettingsConfig = {
         maxUptimeHours?: number;
         maxChildProcesses?: number;
         maxOpenFds?: number;
+        maxOwnRssMb?: number;
+        turnSilentTimeoutSeconds?: number;
       };
     };
   };
@@ -2296,6 +2298,10 @@ export function desktopSettingsPatchToEdits(
       ...(rule.contextWindowTokens !== undefined ? { context_window: rule.contextWindowTokens } : {}),
       ...(rule.compactAtPercent !== undefined ? { compact_at_percent: rule.compactAtPercent } : {}),
       ...(rule.duringTurn ? { during_turn: rule.duringTurn } : {}),
+      ...(rule.idleBeforeCacheExpiry ? { idle_before_cache_expiry: true } : {}),
+      ...(rule.idleCacheTtlMinutes !== undefined ? { idle_cache_ttl_minutes: rule.idleCacheTtlMinutes } : {}),
+      ...(rule.idleLeadMinutes !== undefined ? { idle_lead_minutes: rule.idleLeadMinutes } : {}),
+      ...(rule.idleMinTokens !== undefined ? { idle_min_tokens: rule.idleMinTokens } : {}),
     }));
     edits.push(entries.length
       ? { op: "setTableArray", path: ["models", "auto_compaction"], value: entries }
@@ -3070,6 +3076,10 @@ function normalizeDesktopConfig(
                   codexAppServerRecycle.max_child_processes,
                 ),
                 maxOpenFds: readPositiveNumber(codexAppServerRecycle.max_open_fds),
+                maxOwnRssMb: readPositiveNumber(codexAppServerRecycle.max_own_rss_mb),
+                turnSilentTimeoutSeconds: readPositiveNumber(
+                  codexAppServerRecycle.turn_silent_timeout_seconds,
+                ),
               },
             }
           : {}),
@@ -4709,6 +4719,10 @@ function readAutoCompactionRules(
       contextWindowTokens: item.context_window,
       compactAtPercent: item.compact_at_percent,
       duringTurn: item.during_turn,
+      idleBeforeCacheExpiry: item.idle_before_cache_expiry,
+      idleCacheTtlMinutes: item.idle_cache_ttl_minutes,
+      idleLeadMinutes: item.idle_lead_minutes,
+      idleMinTokens: item.idle_min_tokens,
     }];
   }));
   return rules.length > 0 ? rules : undefined;

@@ -30,6 +30,8 @@ export const CODEX_CLIENT_ROUTES: Record<keyof CodexAppServerClient, Route> = {
   threadDependsOnAppServer: "primary",
   releaseThread: "primary",
   retireAppServerWhenIdle: "primary",
+  inspectAppServerSilentWatchdog: "primary",
+  retireHungAppServer: "primary",
   // Each runtime owns a process; each decides from its own sample.
   maybeRecycleIdleAppServer: "all",
   getSubscribedThreadCount: "primary",
@@ -326,6 +328,17 @@ export function createProviderRuntimeClient(
             return rollover ? rollover.call(client, params) : Promise.resolve<CodexAppServerRolloverOutcome>({ kind: "current" });
           }));
           return combineCodexAppServerRolloverOutcomes(outcomes);
+        };
+      }
+      if (property === "checkAppServerHealth") {
+        if (typeof Reflect.get(target, property, target) !== "function") return undefined;
+        return async (...args: unknown[]): Promise<void> => {
+          await Promise.all([primary, ...runtimes.values()].map((client) => {
+            const checkHealth = Reflect.get(client, property, client) as
+              | ((...values: unknown[]) => Promise<void>)
+              | undefined;
+            return checkHealth ? checkHealth.apply(client, args) : Promise.resolve();
+          }));
         };
       }
       if (typeof property !== "string" || !Object.hasOwn(ROUTES, property)
