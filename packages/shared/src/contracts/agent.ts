@@ -1,5 +1,7 @@
 import type {
+  AppServerApprovalPolicy,
   AppServerBackendKind,
+  AppServerReasoningSummary,
   AppServerMcpElicitationResponse,
   AppServerNotification,
   AppServerThreadActivityEntry,
@@ -47,7 +49,7 @@ export type StartThreadRequest = {
   cwd?: string;
   directoryKey?: string;
   model?: string;
-  approvalPolicy?: string;
+  approvalPolicy?: AppServerApprovalPolicy;
   sandbox?: string;
   serviceTier?: string;
   reasoningEffort?: string;
@@ -135,11 +137,18 @@ export type ForkThreadRequest = {
   excludedWorktreePaths?: string[];
   branchName?: string;
   model?: string;
-  approvalPolicy?: string;
+  modelProvider?: string;
+  approvalPolicy?: AppServerApprovalPolicy;
   sandbox?: string;
   serviceTier?: string;
   reasoningEffort?: string;
   fastMode?: boolean;
+  /** Inclusive turn id for mid-thread fork (turns after `lastTurnId` are omitted). */
+  lastTurnId?: string;
+  /** Exclusive turn id for mid-thread fork (this turn and later turns are omitted). */
+  beforeTurnId?: string;
+  /** Carry the source thread's goal into the fork without auto-continuing immediately. */
+  deferGoalContinuation?: boolean;
   /**
    * Renderer-owned key used to correlate setup progress while a fork request is
    * still preparing a new worktree and no destination thread id exists yet.
@@ -291,13 +300,15 @@ export type StartTurnRequest = {
    */
   queueEntryId?: string;
   input: AppServerTurnInputItem[];
+  clientUserMessageId?: string;
   executionMode?: ThreadExecutionMode;
-  approvalPolicy?: string;
+  approvalPolicy?: AppServerApprovalPolicy;
   sandbox?: string;
   model?: string;
   collaborationMode?: AppServerCollaborationModeRequest;
   serviceTier?: string;
   reasoningEffort?: string;
+  reasoningSummary?: AppServerReasoningSummary;
   fastMode?: boolean;
   /** True when submitted from a review card's Auto-fix / Fix control. */
   reviewFix?: boolean;
@@ -1079,6 +1090,52 @@ export type SubmitServerRequestResponse = {
   threadId: ThreadIdentifier;
   turnId?: string;
   requestId: string;
+};
+
+export type ApproveGuardianDeniedActionRequest = {
+  backend: AppServerBackendKind;
+  federationTarget?: FederationTarget;
+  threadId: ThreadIdentifier;
+  event: Record<string, unknown>;
+};
+
+export type ApproveGuardianDeniedActionResponse = {
+  approved: boolean;
+};
+
+export type CodexHookMetadataSummary = {
+  key: string;
+  eventName: string;
+  matcher: string | null;
+  statusMessage: string | null;
+  sourcePath: string;
+  source: string;
+  pluginId: string | null;
+  enabled: boolean;
+  isManaged: boolean;
+  currentHash: string;
+  trustStatus: string;
+  handlerType: string;
+  command?: string;
+  server?: string;
+  tool?: string;
+};
+
+export type CodexHooksListDirectoryEntry = {
+  cwd: string;
+  hooks: CodexHookMetadataSummary[];
+  warnings: string[];
+  errors: Array<{ path: string; message: string }>;
+};
+
+export type ListCodexHooksRequest = {
+  federationTarget?: FederationTarget;
+  cwds?: string[];
+};
+
+export type ListCodexHooksResponse = {
+  supported: boolean;
+  data: CodexHooksListDirectoryEntry[];
 };
 
 export type TrustCodexProjectRequest = {

@@ -1755,6 +1755,96 @@ describe("buildTranscriptRenderItems", () => {
       expect.objectContaining({ type: "entry", entry: expect.objectContaining({ id: "activity-browser" }) }),
     ]);
   });
+
+  it("keeps standalone reasoning, denied Guardian reviews, and imageGeneration visible at top level while folding reasoning with tools into one work group", () => {
+    const turn = completedTurn("turn-codex-prd02", 4_000);
+    const reasoningEntry: AppServerThreadEntry = {
+      type: "reasoning",
+      id: "reason-standalone",
+      status: "completed",
+      durationMs: 2_000,
+      summary: ["Checking icon dimensions."],
+      content: [],
+      turn,
+    };
+    const guardianEntry: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "guardian-denied-1",
+      summary: "Auto review: Denied",
+      tone: "warning",
+      status: "failed",
+      details: [
+        {
+          id: "rev-1",
+          kind: "command",
+          label: "Auto review: Denied",
+          status: "failed",
+          guardianReview: {
+            reviewId: "rev-1",
+            threadId: "thread-1",
+            status: "denied",
+            actionSummary: "npm publish",
+          },
+        },
+      ],
+      turn,
+    };
+    const imageEntry: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "image-gen-1",
+      summary: "Generated image",
+      status: "completed",
+      details: [
+        {
+          id: "img-1",
+          kind: "command",
+          label: "Generated image",
+          status: "completed",
+          imageGeneration: {
+            status: "completed",
+            revisedPrompt: "Copper icon",
+            transparentBackground: true,
+          },
+        },
+      ],
+      turn,
+    };
+
+    // Standalone reasoning + denied Guardian + imageGeneration: no empty work group.
+    const standaloneItems = buildTranscriptRenderItems({
+      backend: "codex",
+      entries: [
+        { type: "message", id: "u-1", role: "user", text: "Generate an icon", turn },
+        reasoningEntry,
+        guardianEntry,
+        imageEntry,
+        final("a-1", "Done.", turn),
+      ],
+    });
+    expect(standaloneItems.map((item) => item.type)).toEqual([
+      "entry",
+      "entry",
+      "entry",
+      "entry",
+      "entry",
+    ]);
+
+    // Reasoning paired with concrete tool work stays inside one unified work group.
+    const withTools = buildTranscriptRenderItems({
+      backend: "codex",
+      entries: [
+        { type: "message", id: "u-2", role: "user", text: "Inspect and edit", turn },
+        reasoningEntry,
+        tool("tool-1", turn),
+        final("a-2", "Done.", turn),
+      ],
+    });
+    expect(withTools).toEqual([
+      expect.objectContaining({ type: "entry", entry: expect.objectContaining({ id: "u-2" }) }),
+      expect.objectContaining({ type: "workPhaseGroup", entries: [reasoningEntry, expect.objectContaining({ id: "tool-1" })] }),
+      expect.objectContaining({ type: "entry", entry: expect.objectContaining({ id: "a-2" }) }),
+    ]);
+  });
 });
 
 function groupedEntries(items: ReturnType<typeof buildTranscriptRenderItems>): AppServerThreadEntry[] {

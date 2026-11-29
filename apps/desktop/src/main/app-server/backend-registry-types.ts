@@ -43,6 +43,8 @@ import type {
 } from "../storage/desktop-overlay-store";
 import { type McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
 import {
+  type AppServerApprovalPolicy,
+  type AppServerReasoningSummary,
   type ArchiveThreadRequest,
   type ArchiveThreadCleanupResult,
   type ArchiveThreadResponse,
@@ -195,6 +197,14 @@ export type ForgeWriteApprovalNotes = {
 export type BackendClient = {
   listBackgroundTerminals?(threadId: string): Promise<ListBackgroundTerminalsResponse>;
   terminateBackgroundTerminal?(threadId: string, processId: string): Promise<boolean>;
+  cleanBackgroundTerminals?(threadId: string): Promise<boolean>;
+  approveGuardianDeniedAction?(threadId: string, event: Record<string, unknown>): Promise<boolean>;
+  listHooks?: CodexAppServerClient["listHooks"];
+  batchWriteConfig?: CodexAppServerClient["batchWriteConfig"];
+  readConfigRequirements?: CodexAppServerClient["readConfigRequirements"];
+  consumeRateLimitResetCredit?: CodexAppServerClient["consumeRateLimitResetCredit"];
+  sampleThread?: CodexAppServerClient["sampleThread"];
+  cancelThreadSample?: CodexAppServerClient["cancelThreadSample"];
   exportThreadForHandoff?(threadId: string): Promise<import("@pwragent/shared/contracts/thread-instance-handoff").ThreadHandoffExport>;
   startRealtime?: CodexAppServerClient["startRealtime"];
   stopRealtime?: CodexAppServerClient["stopRealtime"];
@@ -348,7 +358,7 @@ export type BackendClient = {
     cwd?: string;
     ephemeral?: boolean;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     approvalsReviewer?: "user" | "auto_review";
     sandbox?: string;
     serviceTier?: string;
@@ -366,20 +376,25 @@ export type BackendClient = {
   forkThread?(params: {
     skillExclusions?: readonly string[];
     threadId: string;
+    lastTurnId?: string;
+    beforeTurnId?: string;
     path?: string;
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    modelProvider?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     approvalsReviewer?: "user" | "auto_review";
     sandbox?: string;
     serviceTier?: string;
     fastMode?: boolean;
+    deferGoalContinuation?: boolean;
     codexEnvironmentRuntime?: CodexThreadEnvironmentRuntime;
     config?: CodexThreadForkParams["config"];
   }): Promise<{ threadId: string }>;
   readTurnRoot?(params: { threadId: string; turnId: string }): Promise<string | undefined>;
   startTurn(params: {
     threadId: string;
+    clientUserMessageId?: string;
     onFactoryBuilderConfigReplaced?: () => void;
     agentMemoryContext?: string;
     additionalContext?: Parameters<CodexAppServerClient["startTurn"]>[0]["additionalContext"];
@@ -388,13 +403,14 @@ export type BackendClient = {
     input: AppServerTurnInputItem[];
     onInputTextPrepared?: (text: string | undefined) => void;
     cwd?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     approvalsReviewer?: "user" | "auto_review";
     sandbox?: string;
     model?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
     reasoningEffort?: string;
+    reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
     codexEnvironmentRuntime?: CodexThreadEnvironmentRuntime;
     config?: CodexThreadStartParams["config"];
@@ -501,7 +517,7 @@ export type BackendClient = {
     threadId: string;
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     approvalsReviewer?: "user" | "auto_review";
     sandbox?: string;
     serviceTier?: string;
@@ -1329,7 +1345,7 @@ export type CodexRetryableTurnStart = {
     turnInputSource?: TurnInputSource;
     reviewFix?: boolean;
     executionMode?: ThreadExecutionMode;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     collaborationMode?: AppServerCollaborationModeRequest;

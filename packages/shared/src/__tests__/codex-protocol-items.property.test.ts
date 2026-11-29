@@ -1,0 +1,193 @@
+import fc from "fast-check";
+import { describe, expect, it } from "vitest";
+import {
+  applyCodexReasoningDelta,
+  buildCodexImageGenerationDetail,
+  buildCodexReasoningEntry,
+  buildCodexSleepDetail,
+  hasReasoningEntryText,
+  type CodexReasoningDeltaNotification,
+} from "../codex-protocol-items";
+import type { AppServerThreadReasoningEntry } from "../contracts/normalized-app-server";
+
+describe("codex-protocol-items properties", () => {
+  it("keeps live streaming reasoning deltas in exact parity with completed replay items", () => {
+    const deltaOpArb = fc.oneof(
+      fc.record({
+        method: fc.constant("item/reasoning/summaryPartAdded" as const),
+        params: fc.record({
+          itemId: fc.constant("reason-1"),
+          summaryIndex: fc.integer({ min: 0, max: 4 }),
+        }),
+      }),
+      fc.record({
+        method: fc.constant("item/reasoning/summaryTextDelta" as const),
+        params: fc.record({
+          itemId: fc.constant("reason-1"),
+          summaryIndex: fc.integer({ min: 0, max: 4 }),
+          delta: fc.string({ maxLength: 24 }),
+        }),
+      }),
+      fc.record({
+        method: fc.constant("item/reasoning/textDelta" as const),
+        params: fc.record({
+          itemId: fc.constant("reason-1"),
+          contentIndex: fc.integer({ min: 0, max: 4 }),
+          delta: fc.string({ maxLength: 24 }),
+        }),
+      }),
+    );
+
+    fc.assert(
+      fc.property(
+        fc.array(deltaOpArb, { minLength: 1, maxLength: 24 }),
+        (deltas: CodexReasoningDeltaNotification[]) => {
+          // Stream live deltas from an initial item/started state.
+          let streamed: AppServerThreadReasoningEntry | undefined = buildCodexReasoningEntry(
+            { id: "reason-1", summary: [], content: [] },
+            { createdAt: 1_000, status: "in_progress" },
+          );
+          const oracleSummary: string[] = [];
+          const oracleContent: string[] = [];
+
+          for (const notification of deltas) {
+            streamed = applyCodexReasoningDelta(streamed, notification, { now: 1_200 });
+            if (notification.method === "item/reasoning/summaryPartAdded") {
+              while (oracleSummary.length <= notification.params.summaryIndex) {
+                oracleSummary.push("");
+              }
+            } else if (notification.method === "item/reasoning/summaryTextDelta") {
+              while (oracleSummary.length <= notification.params.summaryIndex) {
+                oracleSummary.push("");
+              }
+              oracleSummary[notification.params.summaryIndex] += notification.params.delta;
+            } else {
+              while (oracleContent.length <= notification.params.contentIndex) {
+                oracleContent.push("");
+              }
+              oracleContent[notification.params.contentIndex] += notification.params.delta;
+            }
+          }
+
+          expect(streamed?.summary).toEqual(oracleSummary);
+          expect(streamed?.content).toEqual(oracleContent);
+
+          // Replay builds the same summary/content from the completed wire item.
+          const replayed = buildCodexReasoningEntry(
+            {
+              id: "reason-1",
+              summary: oracleSummary,
+              content: oracleContent,
+              durationMs: 450,
+            },
+            { createdAt: 1_000, status: "completed" },
+          );
+          expect(replayed?.summary).toEqual(streamed?.summary);
+          expect(replayed?.content).toEqual(streamed?.content);
+          expect(hasReasoningEntryText(replayed!)).toBe(hasReasoningEntryText(streamed!));
+
+          // Finalizing the live entry with an empty completed payload preserves streamed text.
+          const completedFromEmpty = buildCodexReasoningEntry(
+            { id: "reason-1", summary: [], content: [] },
+            { completedAt: 1_450, status: "completed", existing: streamed },
+          );
+          expect(completedFromEmpty?.summary).toEqual(oracleSummary);
+          expect(completedFromEmpty?.content).toEqual(oracleContent);
+          expect(completedFromEmpty?.durationMs).toBe(450);
+        },
+      ),
+    );
+  });
+
+  it("normalizes imageGeneration metadata and previews identically across live and replay", () => {
+    const statusArb = fc.constantFrom(
+      "generating",
+      "in_progress",
+      "partial_image",
+      "completed",
+      "failed",
+      "cancelled",
+    );
+    const failureArb = fc.oneof(
+      fc.constant(undefined),
+      fc.record({
+        type: fc.constant("usageLimitExceeded"),
+        limitId: fc.option(fc.stringMatching(/^[a-z_]{3,12}$/), { nil: undefined }),
+      }),
+      fc.record({
+        type: fc.constant("error"),
+        message: fc.stringMatching(/^[A-Za-z0-9 ._-]{3,40}$/),
+      }),
+    );
+
+    fc.assert(
+      fc.property(
+        statusArb,
+        fc.option(fc.stringMatching(/^[A-Za-z0-9 ,._-]{3,50}$/), { nil: undefined }),
+        fc.option(fc.stringMatching(/^\/tmp\/[a-z0-9_-]{3,16}\.png$/), { nil: undefined }),
+        fc.option(fc.boolean(), { nil: undefined }),
+        failureArb,
+        fc.boolean(),
+        (rawStatus, revisedPrompt, savedPath, transparentBackground, failure, includeBase64) => {
+          const item: Record<string, unknown> = {
+            id: "img-1",
+            status: rawStatus,
+            ...(revisedPrompt ? { revisedPrompt } : {}),
+            ...(savedPath ? { savedPath } : {}),
+            ...(transparentBackground !== undefined ? { transparentBackground } : {}),
+            ...(failure ? { failure } : {}),
+            ...(includeBase64 ? { result: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB" } : {}),
+          };
+
+          const detail = buildCodexImageGenerationDetail(item);
+          expect(detail.id).toBe("img-1");
+          expect(detail.imageGeneration?.revisedPrompt).toBe(revisedPrompt?.trim());
+          expect(detail.imageGeneration?.savedPath).toBe(savedPath);
+          expect(detail.imageGeneration?.transparentBackground).toBe(transparentBackground);
+
+          if (failure) {
+            expect(detail.status).toBe("failed");
+            expect(detail.imageGeneration?.failureMessage).toBeTruthy();
+          } else if (rawStatus === "generating" || rawStatus === "in_progress" || rawStatus === "partial_image") {
+            expect(detail.status).toBe("in_progress");
+          } else if (rawStatus === "failed") {
+            expect(detail.status).toBe("failed");
+          } else if (rawStatus === "cancelled") {
+            expect(detail.status).toBe("cancelled");
+          } else {
+            expect(detail.status).toBe("completed");
+          }
+
+          if (includeBase64) {
+            expect(detail.images?.[0]?.url).toMatch(/^data:image\/png;base64,/);
+          } else if (savedPath) {
+            expect(detail.images?.[0]?.url).toMatch(/^file:\/\//);
+          } else {
+            expect(detail.images).toBeUndefined();
+          }
+        },
+      ),
+    );
+  });
+
+  it("formats sleep items cleanly for both live started and completed notifications", () => {
+    fc.assert(
+      fc.property(
+        fc.option(fc.integer({ min: 0, max: 3_600_000 }), { nil: undefined }),
+        fc.constantFrom<"item/started" | "item/completed">("item/started", "item/completed"),
+        (durationMs, method) => {
+          const detail = buildCodexSleepDetail(
+            {
+              id: "sleep-1",
+              ...(durationMs !== undefined ? { durationMs } : {}),
+            },
+            { notificationMethod: method },
+          );
+          expect(detail.id).toBe("sleep-1");
+          expect(detail.status).toBe(method === "item/started" ? "in_progress" : "completed");
+          expect(detail.label.startsWith(method === "item/started" ? "Sleeping" : "Slept")).toBe(true);
+        },
+      ),
+    );
+  });
+});

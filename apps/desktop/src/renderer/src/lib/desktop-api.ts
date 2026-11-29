@@ -325,6 +325,10 @@ import type {
   SubmitThreadReplyRequest,
   SubmitThreadReplyResponse,
   StartTurnResponse,
+  ApproveGuardianDeniedActionRequest,
+  ApproveGuardianDeniedActionResponse,
+  ListCodexHooksRequest,
+  ListCodexHooksResponse,
   SubmitServerRequestRequest,
   SubmitServerRequestResponse,
   TrustCodexProjectRequest,
@@ -1654,6 +1658,12 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   ) => Promise<RunCodexEnvironmentActionResponse>;
   listBackgroundTerminals?: (request: ListBackgroundTerminalsRequest) => Promise<ListBackgroundTerminalsResponse>;
   terminateBackgroundTerminal?: (request: TerminateBackgroundTerminalRequest) => Promise<TerminateBackgroundTerminalResponse>;
+  approveGuardianDeniedAction?: (
+    request: ApproveGuardianDeniedActionRequest,
+  ) => Promise<ApproveGuardianDeniedActionResponse>;
+  listCodexHooks?: (
+    request?: ListCodexHooksRequest,
+  ) => Promise<ListCodexHooksResponse>;
   stopCodexEnvironmentAction?: (
     request: StopCodexEnvironmentActionRequest,
   ) => Promise<StopCodexEnvironmentActionResponse>;

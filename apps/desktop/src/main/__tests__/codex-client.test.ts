@@ -1341,6 +1341,17 @@ class MockTransport implements JsonRpcTransport {
       return;
     }
 
+    if (payload.method === "thread/backgroundTerminals/clean") {
+      this.messageHandler(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: payload.id,
+          result: {},
+        }),
+      );
+      return;
+    }
+
     if (payload.method === "thread/unsubscribe") {
       // Codex unloads an idle thread once its last subscriber leaves.
       this.loadedThreads.delete(String(payload.params?.threadId));

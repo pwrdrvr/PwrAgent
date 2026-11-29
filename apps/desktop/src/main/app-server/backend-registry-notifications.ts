@@ -318,6 +318,13 @@ export function buildHeadlessAutomationRequestCancelResponse(
     };
   }
 
+  if (request.method === "item/permissions/requestApproval") {
+    return {
+      permissions: {},
+      scope: "turn",
+    };
+  }
+
   return { decision: "cancel" };
 }
 

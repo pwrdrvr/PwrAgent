@@ -65373,3 +65373,247 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   gap: 4px;
   min-width: 0;
 }
+
+/* Codex Guardian denial override card */
+.transcript-guardian-review {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--danger-border);
+  border-radius: 8px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+}
+
+.transcript-guardian-review__header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+}
+
+.transcript-guardian-review__summary {
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  word-break: break-word;
+}
+
+.transcript-guardian-review__meta {
+  color: var(--status-warning-text);
+  font-size: 11px;
+  font-weight: 500;
+}
+
+.transcript-guardian-review__rationale {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.transcript-guardian-review__actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.transcript-guardian-review__approve-button {
+  padding: 4px 10px;
+  border: 1px solid var(--accent-border);
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+  font: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.transcript-guardian-review__approve-button:hover:not(:disabled) {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--accent-on);
+}
+
+.transcript-guardian-review__approve-button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.transcript-guardian-review__approve-button:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.transcript-guardian-review__approved {
+  color: var(--success-text);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.transcript-guardian-review__error {
+  margin: 0;
+  color: var(--danger-text);
+  font-size: 11.5px;
+}
+
+/* Codex reasoning / thinking disclosure */
+.transcript-reasoning {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 4px 0;
+}
+
+.transcript-reasoning__header {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.transcript-reasoning__toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.transcript-reasoning__toggle:hover {
+  color: var(--text-secondary);
+}
+
+.transcript-reasoning__toggle:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+.transcript-reasoning__toggle[aria-expanded="true"] .transcript-activity__chevron {
+  transform: rotate(45deg);
+}
+
+.transcript-reasoning__static {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+.transcript-reasoning__label {
+  flex: none;
+  font-weight: 500;
+}
+
+.transcript-reasoning__preview {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-subtle);
+  font-size: 12px;
+}
+
+.transcript-reasoning__body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-left: 6px;
+  padding: 6px 0 6px 12px;
+  border-left: 2px solid var(--border-subtle);
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.transcript-reasoning__section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.transcript-reasoning__section--raw {
+  color: var(--text-muted);
+}
+
+.transcript-reasoning__paragraph {
+  margin: 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+/* Codex imageGeneration metadata */
+.transcript-activity__image-button--transparent {
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background-color: var(--bg-panel);
+  background-image:
+    linear-gradient(45deg, var(--bg-panel-elevated) 25%, transparent 25%),
+    linear-gradient(-45deg, var(--bg-panel-elevated) 25%, transparent 25%),
+    linear-gradient(45deg, transparent 75%, var(--bg-panel-elevated) 75%),
+    linear-gradient(-45deg, transparent 75%, var(--bg-panel-elevated) 75%);
+  background-size: 16px 16px;
+  background-position: 0 0, 0 8px, 8px -8px, -8px 0;
+  overflow: hidden;
+}
+
+.transcript-image-generation {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 8px 12px 0;
+}
+
+.transcript-image-generation__item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.transcript-image-generation__prompt {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.transcript-image-generation__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.transcript-image-generation__badge {
+  padding: 1px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+.transcript-image-generation__path {
+  color: var(--text-muted);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  word-break: break-all;
+}
+
+.transcript-image-generation__error {
+  margin: 0;
+  color: var(--danger-text);
+  font-size: 12px;
+}

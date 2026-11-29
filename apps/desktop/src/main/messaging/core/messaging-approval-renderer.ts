@@ -200,7 +200,8 @@ function buildDecisions(
 }
 
 function execpolicyPrefix(action: PendingRequestAction): string | undefined {
-  const responseDecision = objectField(action.response.decision);
+  const responseDecision =
+    "decision" in action.response ? objectField(action.response.decision) : undefined;
   const amendment = objectField(
     responseDecision?.acceptWithExecpolicyAmendment
     ?? responseDecision?.accept_with_execpolicy_amendment,

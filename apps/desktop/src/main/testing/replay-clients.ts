@@ -1,4 +1,5 @@
 import type {
+  AppServerApprovalPolicy,
   AppServerBackendKind,
   AppServerListSkillsResponse,
   AppServerNotification,
@@ -82,7 +83,7 @@ export type ReplayRuntimeClient = {
   startThread(params: {
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;

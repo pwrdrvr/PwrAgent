@@ -17,13 +17,35 @@ export type PendingRequestActionDecision =
   | "cancel";
 export type PendingRequestActionStyle = "primary" | "secondary" | "danger";
 
+export type CodexPermissionsApprovalResponse = {
+  permissions: Record<string, unknown>;
+  scope: "turn" | "session";
+};
+
+export type PendingRequestResponsePayload =
+  | { decision: unknown }
+  | CodexPermissionsApprovalResponse;
+
 export type PendingRequestAction = {
   id: string;
   label: string;
   decision: PendingRequestActionDecision;
   style: PendingRequestActionStyle;
   fallbackText: string;
-  response: { decision: unknown };
+  response: PendingRequestResponsePayload;
+};
+
+export type PendingRequestMacosPermission = {
+  kind:
+    | "preferences"
+    | "automations"
+    | "launchServices"
+    | "accessibility"
+    | "calendar"
+    | "reminders"
+    | "contacts";
+  label: string;
+  access: string;
 };
 
 export type PendingRequestApprovalContext = {
@@ -33,6 +55,7 @@ export type PendingRequestApprovalContext = {
   displayPath?: string;
   files?: PendingRequestApprovalFileContext[];
   grantRoot?: string;
+  macosPermissions?: PendingRequestMacosPermission[];
   path?: string;
 };
 
@@ -83,7 +106,10 @@ export function buildPendingRequestApprovalContext(
   const resolvedPath = path ?? primaryFile?.path;
   const resolvedAction = action ?? primaryFile?.action;
   const resolvedDiff = diff ?? primaryFile?.diff;
-  const hasSubject = Boolean(resolvedPath || grantRoot || resolvedDiff || inferredFiles.length);
+  const macosPermissions = extractAdditionalMacosPermissions(params);
+  const hasSubject = Boolean(
+    resolvedPath || grantRoot || resolvedDiff || inferredFiles.length || macosPermissions.length,
+  );
 
   const context: PendingRequestApprovalContext = {
     ...(hasSubject && resolvedAction ? { action: resolvedAction } : {}),
@@ -100,10 +126,100 @@ export function buildPendingRequestApprovalContext(
           displayGrantRoot: formatApprovalPath(grantRoot, options.directoryPaths),
         }
       : {}),
+    ...(macosPermissions.length ? { macosPermissions } : {}),
     ...(resolvedDiff ? { diff: resolvedDiff } : {}),
   };
 
   return Object.keys(context).length > 0 ? context : undefined;
+}
+
+function extractAdditionalMacosPermissions(
+  params: Record<string, unknown>,
+): PendingRequestMacosPermission[] {
+  const additional =
+    asRecord(params.additionalPermissions)
+    ?? asRecord(params.additional_permissions)
+    ?? asRecord(params.permissions);
+  const macos = asRecord(additional?.macos);
+  if (!macos) {
+    return [];
+  }
+
+  const extracted: PendingRequestMacosPermission[] = [];
+  const preferences = readString(macos.preferences);
+  if (preferences && preferences !== "none") {
+    extracted.push({
+      kind: "preferences",
+      label: "Preferences",
+      access: formatMacosAccessMode(preferences),
+    });
+  }
+  const automations = macos.automations;
+  if (automations === "all") {
+    extracted.push({
+      kind: "automations",
+      label: "Automation",
+      access: "all applications",
+    });
+  } else if (Array.isArray(automations)) {
+    const bundleIds = automations
+      .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+      .map((entry) => entry.trim());
+    if (bundleIds.length > 0) {
+      extracted.push({
+        kind: "automations",
+        label: "Automation",
+        access: bundleIds.join(", "),
+      });
+    }
+  }
+  if (macos.launchServices === true || macos.launch_services === true) {
+    extracted.push({
+      kind: "launchServices",
+      label: "Launch Services",
+      access: "allowed",
+    });
+  }
+  if (macos.accessibility === true) {
+    extracted.push({
+      kind: "accessibility",
+      label: "Accessibility",
+      access: "allowed",
+    });
+  }
+  if (macos.calendar === true) {
+    extracted.push({
+      kind: "calendar",
+      label: "Calendar",
+      access: "allowed",
+    });
+  }
+  if (macos.reminders === true) {
+    extracted.push({
+      kind: "reminders",
+      label: "Reminders",
+      access: "allowed",
+    });
+  }
+  const contacts = readString(macos.contacts);
+  if (contacts && contacts !== "none") {
+    extracted.push({
+      kind: "contacts",
+      label: "Contacts",
+      access: formatMacosAccessMode(contacts),
+    });
+  }
+  return extracted;
+}
+
+function formatMacosAccessMode(value: string): string {
+  if (value === "read_only" || value === "readOnly") {
+    return "read-only";
+  }
+  if (value === "read_write" || value === "readWrite") {
+    return "read/write";
+  }
+  return value.replace(/_/g, " ");
 }
 
 function inferFileChangeApprovalFiles(
@@ -373,9 +489,16 @@ export function formatApprovalPath(
 export function buildPendingRequestResponse(
   request: AppServerPendingRequestNotification,
   decision: PendingRequestDecision | PendingRequestAction,
-): { decision: unknown } {
+): PendingRequestResponsePayload {
   if (typeof decision !== "string") {
     return decision.response;
+  }
+
+  if (isCodexPermissionsApproval(request)) {
+    return buildCodexPermissionsApprovalResponse(
+      request.params.permissions,
+      decision === "approve" ? "accept" : decision,
+    );
   }
 
   const availableAction = selectAvailableAction(request, decision);
@@ -689,9 +812,95 @@ function actionFromDecisionString(
   });
 }
 
+function isCodexPermissionsApproval(
+  request: AppServerPendingRequestNotification,
+): boolean {
+  return (
+    request.method === "item/permissions/requestApproval"
+    || request.method.includes("permissions/requestApproval")
+  );
+}
+
+/**
+ * Normalize Codex `RequestPermissionProfile` (nullable fields) into
+ * `GrantedPermissionProfile` (omitting null/unset sections).
+ */
+export function buildGrantedPermissionsProfile(
+  rawPermissions: unknown,
+): Record<string, unknown> {
+  const record = asRecord(rawPermissions);
+  if (!record) {
+    return {};
+  }
+  const granted: Record<string, unknown> = {};
+  const network = asRecord(record.network);
+  if (network) {
+    granted.network = network;
+  }
+  const fileSystem = asRecord(record.fileSystem) ?? asRecord(record.file_system);
+  if (fileSystem) {
+    granted.fileSystem = fileSystem;
+  }
+  return granted;
+}
+
+export function buildCodexPermissionsApprovalResponse(
+  rawPermissions: unknown,
+  decision: "accept" | "accept_for_session" | "decline" | "cancel",
+): CodexPermissionsApprovalResponse {
+  if (decision === "accept" || decision === "accept_for_session") {
+    return {
+      permissions: buildGrantedPermissionsProfile(rawPermissions),
+      scope: decision === "accept_for_session" ? "session" : "turn",
+    };
+  }
+  return {
+    permissions: {},
+    scope: "turn",
+  };
+}
+
 function defaultPendingRequestActions(
   request: AppServerPendingRequestNotification,
 ): PendingRequestAction[] {
+  if (isCodexPermissionsApproval(request)) {
+    return [
+      {
+        id: "approval:accept",
+        label: "Approve for turn",
+        decision: "accept",
+        style: "primary",
+        fallbackText: "1",
+        response: buildCodexPermissionsApprovalResponse(
+          request.params.permissions,
+          "accept",
+        ),
+      },
+      {
+        id: "approval:accept_for_session",
+        label: "Approve for session",
+        decision: "accept_for_session",
+        style: "secondary",
+        fallbackText: "2",
+        response: buildCodexPermissionsApprovalResponse(
+          request.params.permissions,
+          "accept_for_session",
+        ),
+      },
+      {
+        id: "approval:decline",
+        label: "Decline",
+        decision: "decline",
+        style: "danger",
+        fallbackText: "3",
+        response: buildCodexPermissionsApprovalResponse(
+          request.params.permissions,
+          "decline",
+        ),
+      },
+    ];
+  }
+
   if (request.method.includes("commandExecution/requestApproval")) {
     return [
       buildAction({

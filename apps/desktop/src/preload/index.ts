@@ -107,6 +107,8 @@ import type {
 import {
   AGENT_LIST_BACKGROUND_TERMINALS_CHANNEL,
   AGENT_TERMINATE_BACKGROUND_TERMINAL_CHANNEL,
+  AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL,
+  AGENT_LIST_CODEX_HOOKS_CHANNEL,
 } from "../shared/ipc";
 import type { ReceivingFolderRequest, ReceivingFolderResponse } from "../shared/federation-receiving-folder";
 import { SETTINGS_RECEIVING_FOLDER_CHANNEL, SETTINGS_WORKTREE_FOLDER_CHECK_CHANNEL } from "../shared/ipc";
@@ -343,6 +345,10 @@ import type {
   SubmitThreadReplyRequest,
   SubmitThreadReplyResponse,
   StartTurnResponse,
+  ApproveGuardianDeniedActionRequest,
+  ApproveGuardianDeniedActionResponse,
+  ListCodexHooksRequest,
+  ListCodexHooksResponse,
   SubmitServerRequestRequest,
   SubmitServerRequestResponse,
   TrustCodexProjectRequest,
@@ -3278,6 +3284,14 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(AGENT_LIST_BACKGROUND_TERMINALS_CHANNEL, request),
   terminateBackgroundTerminal: async (request: TerminateBackgroundTerminalRequest): Promise<TerminateBackgroundTerminalResponse> =>
     await ipcRenderer.invoke(AGENT_TERMINATE_BACKGROUND_TERMINAL_CHANNEL, request),
+  approveGuardianDeniedAction: async (
+    request: ApproveGuardianDeniedActionRequest,
+  ): Promise<ApproveGuardianDeniedActionResponse> =>
+    await ipcRenderer.invoke(AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL, request),
+  listCodexHooks: async (
+    request?: ListCodexHooksRequest,
+  ): Promise<ListCodexHooksResponse> =>
+    await ipcRenderer.invoke(AGENT_LIST_CODEX_HOOKS_CHANNEL, request),
   stopCodexEnvironmentAction: async (
     request: StopCodexEnvironmentActionRequest,
   ): Promise<StopCodexEnvironmentActionResponse> =>

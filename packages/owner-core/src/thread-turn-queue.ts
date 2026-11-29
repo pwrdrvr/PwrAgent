@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type {
+  AppServerApprovalPolicy,
   AppServerBackendKind,
+  AppServerReasoningSummary,
   AppServerThreadMessageOrigin,
   AppServerThreadMessageOriginKind,
   AppServerTurnInputItem,
@@ -33,13 +35,15 @@ export type ThreadTurnQueueEntry = {
   agentMessages?: QueuedAgentMessage[];
   agentMessageOrigins?: AppServerThreadMessageOrigin[];
   input: AppServerTurnInputItem[];
+  clientUserMessageId?: string;
   executionMode?: ThreadExecutionMode;
-  approvalPolicy?: string;
+  approvalPolicy?: AppServerApprovalPolicy;
   sandbox?: string;
   model?: string;
   collaborationMode?: AppServerCollaborationModeRequest;
   serviceTier?: string;
   reasoningEffort?: string;
+  reasoningSummary?: AppServerReasoningSummary;
   fastMode?: boolean;
   reviewFix?: boolean;
   isCompactCommand?: boolean;

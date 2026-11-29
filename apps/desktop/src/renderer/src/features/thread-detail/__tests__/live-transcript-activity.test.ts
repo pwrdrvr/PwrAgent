@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   appendCommandOutputDelta,
+  buildFileChangePatchDetails,
+  buildFileChangePatchEntry,
   buildLiveToolDetails,
   buildTaskMonitorUsageActivityEntry,
   buildTokenUsageActivityEntry,
@@ -1213,4 +1215,95 @@ it("extracts and preserves Codex Browser Use metadata across live MCP tool updat
   }, undefined, "item/completed");
   expect(summarizeLiveActivity([...runningSummary, ...failedProbe])).toBe("Used 2 tools");
   expect(summarizeLiveActivity([...runningSummary, ...failedProbe, ...completed])).toBe("Check pricing page");
+});
+
+it("builds live details for Codex imageGeneration, sleep, Guardian review, and fileChange patch updates", () => {
+  const imageDetails = buildLiveToolDetails({
+    type: "imageGeneration",
+    id: "img-live-1",
+    status: "completed",
+    revisedPrompt: "Minimal copper terminal icon",
+    savedPath: "/tmp/icon.png",
+    transparentBackground: true,
+    result: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB",
+  }, undefined, "item/completed");
+  expect(imageDetails).toHaveLength(1);
+  expect(imageDetails[0]).toMatchObject({
+    id: "img-live-1",
+    label: "Generated image",
+    status: "completed",
+    path: "/tmp/icon.png",
+    imageGeneration: {
+      status: "completed",
+      revisedPrompt: "Minimal copper terminal icon",
+      savedPath: "/tmp/icon.png",
+      transparentBackground: true,
+    },
+  });
+  expect(imageDetails[0]?.images?.[0]?.url).toMatch(/^data:image\/png;base64,/);
+
+  const sleepDetails = buildLiveToolDetails({
+    type: "sleep",
+    id: "sleep-live-1",
+    durationMs: 2_500,
+  }, undefined, "item/started");
+  expect(sleepDetails).toEqual([
+    {
+      id: "sleep-live-1",
+      kind: "command",
+      label: "Sleeping for 2.5s",
+      status: "in_progress",
+    },
+  ]);
+
+  const guardianDetails = buildLiveToolDetails({
+    type: "autoApprovalReview",
+    id: "auto-review-rev-1",
+    text: "Auto review: Denied",
+    data: {
+      detail: "rm -rf /tmp/foo",
+      status: "failed",
+      guardianReview: {
+        reviewId: "rev-1",
+        threadId: "thread-1",
+        status: "denied",
+        actionSummary: "rm -rf /tmp/foo",
+        approvalEvent: { id: "rev-1", status: "denied" },
+      },
+    },
+  }, undefined, "item/completed");
+  expect(guardianDetails[0]?.guardianReview).toMatchObject({
+    reviewId: "rev-1",
+    status: "denied",
+    actionSummary: "rm -rf /tmp/foo",
+  });
+
+  const patchDetails = buildFileChangePatchDetails(
+    [
+      {
+        path: "src/app.ts",
+        kind: { type: "update" },
+        diff: "@@ -1,2 +1,3 @@\n const a = 1;\n-const b = 2;\n+const b = 3;\n+const c = 4;",
+      },
+    ],
+    "live-file-change-1",
+  );
+  expect(patchDetails).toHaveLength(1);
+  expect(patchDetails[0]).toMatchObject({
+    kind: "write",
+    label: "Modified app.ts",
+    path: "src/app.ts",
+    fileDiff: {
+      kind: "update",
+      additions: 2,
+      removals: 1,
+    },
+  });
+
+  const patchEntry = buildFileChangePatchEntry({
+    id: "live-file-change-1",
+    changes: [{ path: "src/new.ts", kind: "add", diff: "+export const ok = true;\n" }],
+  });
+  expect(patchEntry?.summary).toContain("Changed 1 file");
+  expect(patchEntry?.summary).toContain("+1, -0");
 });

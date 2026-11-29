@@ -2937,6 +2937,28 @@ export function ThreadView(props: ThreadViewProps) {
         return;
       }
 
+      if (event.notification.method === "hook/completed") {
+        const notice: ProtocolActivityNotice = {
+          method: "hook/completed",
+          params: event.notification.params as unknown as Record<string, unknown>,
+        };
+        const turn = buildLiveTurnMetadata({
+          turnId: liveNotificationTurnId(
+            typeof event.notification.params.turnId === "string"
+              ? event.notification.params.turnId
+              : undefined,
+          ),
+          activeTurnStartedAt: props.activeTurnStartedAt,
+        });
+        updatePendingProtocolActivityEntries((current) =>
+          applyProtocolActivityNotice(current, notice, {
+            threadId: selectedThread.id,
+            ...(turn ? { turn } : {}),
+          })
+        );
+        return;
+      }
+
       if (
         event.notification.method === "turn/modelRerouted"
         || event.notification.method === "turn/verificationRequested"

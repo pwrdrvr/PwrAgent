@@ -3,6 +3,7 @@ import path from "node:path";
 import { codexProviderIdOfModel } from "@pwragent/shared/codex-model-providers";
 import type { AppServerCollaborationModeRequest } from "@pwragent/shared/contracts/agent";
 import type {
+  AppServerApprovalPolicy,
   AppServerBackendKind,
   ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -41,7 +42,7 @@ export interface OwnerRuntimePolicy {
 export interface OwnerExecutionRequest {
   backend: AppServerBackendKind;
   executionMode?: ThreadExecutionMode;
-  approvalPolicy?: string;
+  approvalPolicy?: AppServerApprovalPolicy;
   sandbox?: string;
   model?: string;
   collaborationMode?: AppServerCollaborationModeRequest;

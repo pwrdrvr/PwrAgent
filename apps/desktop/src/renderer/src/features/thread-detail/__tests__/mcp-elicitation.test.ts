@@ -543,4 +543,58 @@ describe("MCP elicitation helpers", () => {
       note: " as typed ",
     });
   });
+
+  it.each(["openai/form", "openaiForm"] as const)(
+    "normalizes Codex %s elicitation mode to form",
+    (rawMode) => {
+      const state = createMcpElicitationState(
+        buildRequest({
+          mode: rawMode as unknown as "form",
+          requestedSchema: {
+            type: "object",
+            properties: {
+              branch: { type: "string", title: "Branch" },
+            },
+            required: ["branch"],
+          },
+        }),
+      );
+
+      expect(state).toBeDefined();
+      expect(state?.mode).toBe("form");
+      expect(state?.purpose).toBe("form");
+      expect(state?.form?.fields).toHaveLength(1);
+    },
+  );
+
+  it("classifies Codex cua_repl computer-use elicitation as tool-approval with metadata", () => {
+    const state = createMcpElicitationState(
+      buildRequest({
+        serverName: "cua_repl",
+        message: "Allow Computer Use to control Safari?",
+        requestedSchema: { type: "object", properties: {} },
+        _meta: {
+          connector_id: "computer-use",
+          connector_name: "Computer Use",
+          persist: ["session", "always"],
+          riskLevel: "high",
+          subtitle: "Grants mouse and keyboard access to Safari.",
+          tool_params: { app: "com.apple.Safari" },
+          tool_params_display: [
+            { name: "app", display_name: "App", value: "Safari" },
+          ],
+        },
+      }),
+    );
+
+    expect(state).toBeDefined();
+    expect(state?.purpose).toBe("tool-approval");
+    expect(state?.computerUse).toEqual({
+      appId: "com.apple.Safari",
+      appName: "Safari",
+      riskLevel: "high",
+      warning: "Grants mouse and keyboard access to Safari.",
+    });
+    expect(readMcpApprovalPersistence(state!)).toEqual(["session", "always"]);
+  });
 });

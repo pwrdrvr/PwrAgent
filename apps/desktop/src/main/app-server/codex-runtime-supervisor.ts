@@ -12,8 +12,16 @@ import type {
 } from "@pwragent/shared/contracts/background-terminals";
 import { withCodexRequestActivity } from "../codex-app-server/request-activity";
 import { randomUUID } from "node:crypto";
-import { type AgentEvent, type AppServerCollaborationModeRequest } from "@pwragent/shared/contracts/agent";
 import {
+  type AgentEvent,
+  type AppServerCollaborationModeRequest,
+  type ApproveGuardianDeniedActionRequest,
+  type ApproveGuardianDeniedActionResponse,
+  type ListCodexHooksRequest,
+  type ListCodexHooksResponse,
+} from "@pwragent/shared/contracts/agent";
+import {
+  type AppServerApprovalPolicy,
   type AppServerNotification,
   type AppServerThreadMessageOrigin,
   type AppServerTurnInputItem,
@@ -112,7 +120,7 @@ export interface CodexRuntimeSupervisorHost extends Pick<RegistryHostPorts,
     input: AppServerTurnInputItem[];
     origin?: ThreadTurnQueueOrigin;
     executionMode?: ThreadExecutionMode;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
@@ -613,6 +621,29 @@ export class CodexRuntimeSupervisor {
       // The renderer re-reads after Stop and surfaces a failing list itself.
     }
     return { terminated };
+  }
+
+  async approveGuardianDeniedAction(
+    request: ApproveGuardianDeniedActionRequest,
+  ): Promise<ApproveGuardianDeniedActionResponse> {
+    if (request.backend !== "codex") {
+      throw new Error("Guardian denial override is only available for Codex threads.");
+    }
+    const approved = await this.host().withCodexThreadClient(request.threadId, async (client) => {
+      if (!client.approveGuardianDeniedAction) {
+        throw new Error("This Codex runtime cannot override Guardian denials.");
+      }
+      return await client.approveGuardianDeniedAction(request.threadId, request.event);
+    });
+    return { approved };
+  }
+
+  async listCodexHooks(request?: ListCodexHooksRequest): Promise<ListCodexHooksResponse> {
+    const client = this.context.providers.codex;
+    if (!client.listHooks) {
+      return { supported: false, data: [] };
+    }
+    return await client.listHooks(request?.cwds?.length ? { cwds: request.cwds } : undefined);
   }
 
   async handleCodexTurnTerminalForInvalidIdRecovery(
