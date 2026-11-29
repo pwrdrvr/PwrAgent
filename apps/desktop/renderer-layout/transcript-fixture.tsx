@@ -58,6 +58,9 @@ const duplicateGroups = [
   { ...replayedCommentary },
   ...tail,
 ];
+const navigationMessages = Array.from({ length: 8 }, (_, index) =>
+  message(`navigation-${index}`, `Dashboard follow-up ${index + 1}`),
+);
 
 const defaultTranscript = {
   entries: [first, ...captures, final, ...tail],
@@ -84,13 +87,18 @@ export type TranscriptUpdate =
   | "tools" | "usage" | "pricing" | "loading" | "saved-viewport"
   | "prepend" | "prepend-and-append" | "finish" | "regroup" | "image";
 
+const fixtureEntries = {
+  gallery: defaultTranscript.entries,
+  replay: duplicateGroups,
+  navigation: navigationMessages,
+};
+
 const transcriptLayout = {
-  reset(identified = true, replayDuplicates = false) {
+  reset(identified = true, contents: keyof typeof fixtureEntries = "gallery") {
     flushSync(() => root.render(null));
     threadId = identified ? "codex:fixture" : undefined;
-    transcript = replayDuplicates
-      ? { ...defaultTranscript, entries: duplicateGroups }
-      : defaultTranscript;
+    const entries = fixtureEntries[contents];
+    transcript = { ...defaultTranscript, entries, prependAnchorId: entries[0]!.id };
     draw();
   },
   appendReply() {
