@@ -1962,7 +1962,12 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
             return { ...result, accountKey };
           } },
         });
-      } catch {
+      } catch (error) {
+        backendRegistryLog.warn("Token Miser bounded command helper resolution failed", {
+          backend: caller.backend,
+          threadId: caller.threadId,
+          error: error instanceof Error ? error.message : String(error),
+        });
         return undefined;
       }
     },

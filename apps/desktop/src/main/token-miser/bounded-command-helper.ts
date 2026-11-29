@@ -10,8 +10,11 @@ import { buildOpenAIDecisionsRequestBody, OPENAI_DECISIONS_MODEL, OPENAI_DECISIO
 import type { BackendClient } from "../app-server/backend-registry-types";
 import { readSystemOneTarget, type DecisionSettingsReader } from "../openai-decisions/decision-provider-targets";
 import { buildSystemOneDecisionRequest, postSystemOneDecision } from "../openai-decisions/system-one-decisions";
+import { getMainLogger } from "../log";
 
 import { takeUtf8Prefix, type TokenMiserHelperUsage } from "./token-miser-types";
+
+const tokenMiserLog = getMainLogger("pwragent:token-miser");
 
 export const BOUNDED_HELPER_TIMEOUT_MS = 8_000;
 const AUTOMATIC_HELPER_TIMEOUT_MS = 6_000;
@@ -140,10 +143,17 @@ function resolveGate(settings: Settings, provider: Exclude<TokenMiserGateProvide
     return {
       identity, label: `OpenAI Decisions (${OPENAI_DECISIONS_MODEL})`,
       score: async (input: string, signal: AbortSignal) => {
+        const startedAt = Date.now();
         const apiKey = await settings.resolveOpenAIDecisionsApiKey!();
         const current = settings.resolveOpenAIDecisionsSettings?.();
         if (signal.aborted || !apiKey || settings.resolveTokenMiserGate() !== provider || !current
-          || current.enabled === false || current.organizationId !== account.organizationId || current.projectId !== account.projectId) return;
+          || current.enabled === false || current.organizationId !== account.organizationId || current.projectId !== account.projectId) {
+          tokenMiserLog.info("Token Miser gate skipped before request", {
+            provider, backend: route.origin, threadId: route.threadId,
+            reason: signal.aborted ? "aborted" : !apiKey ? "missing_api_key" : "settings_changed",
+          });
+          return;
+        }
         const body = buildOpenAIDecisionsRequestBody({
           questions, input, promptCacheKey: "pwragent-token-miser-gate-v1",
           safetyIdentifier: createHash("sha256").update(openAIDecisionSafetyMaterial({
@@ -159,7 +169,27 @@ function resolveGate(settings: Settings, provider: Exclude<TokenMiserGateProvide
             version: 1, attempt, accountKey, now: Date.now(), fallbackId: randomUUID(),
           }));
         if (lines.length) await decisions.recordUsageLines(lines);
-        return result.ok ? gateScores(result.body.answers) : undefined;
+        const elapsedMs = Date.now() - startedAt;
+        if (!result.ok) {
+          tokenMiserLog.warn("Token Miser decision gate request failed", {
+            provider, model: OPENAI_DECISIONS_MODEL, backend: route.origin, threadId: route.threadId,
+            elapsedMs, code: result.code, status: result.status, detail: result.detail,
+          });
+          return;
+        }
+        const parsed = gateScores(result.body.answers);
+        if (!parsed) {
+          tokenMiserLog.warn("Token Miser decision gate returned unusable answers", {
+            provider, model: OPENAI_DECISIONS_MODEL, backend: route.origin, threadId: route.threadId,
+            elapsedMs, answerCount: Array.isArray(result.body.answers) ? result.body.answers.length : -1,
+          });
+          return;
+        }
+        tokenMiserLog.info("Token Miser decision gate scored", {
+          provider, model: OPENAI_DECISIONS_MODEL, backend: route.origin, threadId: route.threadId,
+          elapsedMs, ...parsed,
+        });
+        return parsed;
       },
     };
   }
@@ -170,13 +200,45 @@ function resolveGate(settings: Settings, provider: Exclude<TokenMiserGateProvide
   return {
     identity, label: `${provider === "local" ? "local" : "Jev"} decision model ${model}`,
     score: async (input: string, signal: AbortSignal) => {
+      const startedAt = Date.now();
       const target = await readSystemOneTarget(settings, provider);
       const current = resolveDecisionModelSettings(settings.resolveDecisionModelSettings());
       if (!target || signal.aborted || settings.resolveTokenMiserGate() !== provider || !current.enabled[provider]
-        || decisionIdentity(current, provider) !== identity || JSON.stringify([provider, target.model, target.endpoint]) !== identity) return;
+        || decisionIdentity(current, provider) !== identity || JSON.stringify([provider, target.model, target.endpoint]) !== identity) {
+        tokenMiserLog.info("Token Miser gate skipped before request", {
+          provider, model, backend: route.origin, threadId: route.threadId,
+          reason: !target ? "missing_target_or_api_key" : signal.aborted ? "aborted" : "settings_changed",
+        });
+        return;
+      }
       const request = buildSystemOneDecisionRequest({ questions, input });
       const result = await postSystemOneDecision({ target, questions, request, signal, timeoutMs: GATE_TIMEOUT_MS });
-      return result.ok ? gateScores(result.answers) : undefined;
+      const elapsedMs = Date.now() - startedAt;
+      if (!result.ok) {
+        tokenMiserLog.warn("Token Miser decision gate request failed", {
+          provider, model: target.model, backend: route.origin, threadId: route.threadId,
+          elapsedMs, code: result.code, status: result.status, detail: result.detail,
+        });
+        return;
+      }
+      const parsed = gateScores(result.answers);
+      if (!parsed) {
+        tokenMiserLog.warn("Token Miser decision gate returned unusable answers", {
+          provider, model: target.model, backend: route.origin, threadId: route.threadId,
+          elapsedMs,
+          answers: result.answers.map((a) => ({
+            name: a.name,
+            type: a.type,
+            ...(a.type === "unavailable" ? { reason: a.reason } : {}),
+          })),
+        });
+        return;
+      }
+      tokenMiserLog.info("Token Miser decision gate scored", {
+        provider, model: result.model ?? target.model, backend: route.origin, threadId: route.threadId,
+        elapsedMs, ...parsed,
+      });
+      return parsed;
     },
   };
 }
@@ -248,9 +310,19 @@ export function boundedCommandHelper(settings: Settings, codex: HelperClient,
       + (intent ? "\nPre-command agent message: " + takeUtf8Prefix(intent, 384) : "");
     let scores: AutomaticHelperScores | undefined;
     if (gate) {
+      const gateStartedAt = Date.now();
       scores = await withDeadline(lifetime, GATE_TIMEOUT_MS, signal => gate.score(signals + "\n" + takeUtf8Prefix(evidence.sample, 512), signal));
-      if (!scores || lifetime.aborted || !stillApproved()) return;
+      if (!scores || lifetime.aborted || !stillApproved()) {
+        tokenMiserLog.warn("Token Miser decision gate did not produce scores; falling back to digest", {
+          gate: gate.label, backend: route.origin, threadId: route.threadId,
+          bytes, elapsedMs: Date.now() - gateStartedAt, aborted: lifetime.aborted,
+        });
+        return;
+      }
       if (scores.miss >= 0.7) {
+        tokenMiserLog.info("Token Miser gate flagged miss", {
+          gate: gate.label, backend: route.origin, threadId: route.threadId, bytes, ...scores,
+        });
         return {
           action: "digest",
           scores,
@@ -258,6 +330,9 @@ export function boundedCommandHelper(settings: Settings, codex: HelperClient,
         };
       }
       if (scores.noise < 0.5 && scores.summary < 0.7 && bytes <= providerCapBytes) {
+        tokenMiserLog.info("Token Miser gate chose pass_through", {
+          gate: gate.label, backend: route.origin, threadId: route.threadId, bytes, ...scores,
+        });
         return {
           action: "pass_through",
           summary: `Passed through after decision check (noise=${scores.noise.toFixed(2)}, summary=${scores.summary.toFixed(2)}).`,
@@ -265,13 +340,22 @@ export function boundedCommandHelper(settings: Settings, codex: HelperClient,
         };
       }
       if (scores.summary < 0.7) {
+        tokenMiserLog.info("Token Miser gate chose deterministic digest (summary score below threshold)", {
+          gate: gate.label, backend: route.origin, threadId: route.threadId, bytes, ...scores,
+        });
         return { action: "digest", scores };
       }
     }
     if (!target?.client.generateStructuredObject || (eligible && !await eligible()) || lifetime.aborted || !stillApproved()) {
+      tokenMiserLog.info("Token Miser automatic helper unavailable; using deterministic digest", {
+        backend: route.origin, threadId: route.threadId, bytes,
+        hasTarget: Boolean(target), hasGenerate: Boolean(target?.client.generateStructuredObject),
+        aborted: lifetime.aborted,
+      });
       return { action: "digest", ...(scores ? { scores } : {}) };
     }
     const generate = target.client.generateStructuredObject.bind(target.client);
+    const helperStartedAt = Date.now();
     const evaluated = await withDeadline(lifetime, AUTOMATIC_HELPER_TIMEOUT_MS, async signal => {
       const result = await generate({
         helper: target.helper, model: target.model, requireExactModel: target.exact, reasoningEffort: target.effort, disableExecution: true,
@@ -288,6 +372,7 @@ export function boundedCommandHelper(settings: Settings, codex: HelperClient,
         },
         isMatch: row => (row.disposition === "pass_through" || row.disposition === "summarize") && typeof row.summary === "string",
       });
+      const helperElapsedMs = Date.now() - helperStartedAt;
       const helperUsage: TokenMiserHelperUsage | undefined = result.tokenUsage ? {
         ...(result.accountKey ? { accountKey: result.accountKey } : {}),
         ...(result.helperThreadId ? { helperThreadId: result.helperThreadId } : {}),
@@ -299,11 +384,23 @@ export function boundedCommandHelper(settings: Settings, codex: HelperClient,
       } : undefined;
       const recordStandaloneUsage = result.tokenUsage && onUsage ? () => onUsage(result) : undefined;
       if (result.status !== "ok" || signal.aborted) {
+        tokenMiserLog.warn("Token Miser automatic helper did not complete", {
+          backend: route.origin, threadId: route.threadId,
+          helperBackend: target.backend, requestedModel: target.model, model: result.model,
+          status: result.status, reason: result.status === "ok" ? "aborted" : result.reason,
+          elapsedMs: helperElapsedMs,
+        });
         await recordStandaloneUsage?.();
         return { action: "digest" as const, ...(scores ? { scores } : {}) };
       }
       const parsed = result.object as { disposition?: unknown; summary?: unknown } | null;
       const summaryText = typeof parsed?.summary === "string" ? parsed.summary.trim() : "";
+      tokenMiserLog.info("Token Miser automatic helper decided", {
+        backend: route.origin, threadId: route.threadId,
+        helperBackend: target.backend, model: result.model ?? target.model,
+        disposition: parsed?.disposition, hasSummary: Boolean(summaryText),
+        hasTokenUsage: Boolean(result.tokenUsage), elapsedMs: helperElapsedMs,
+      });
       if (parsed?.disposition === "pass_through") {
         return {
           action: "pass_through" as const,
@@ -327,6 +424,13 @@ export function boundedCommandHelper(settings: Settings, codex: HelperClient,
       await recordStandaloneUsage?.();
       return { action: "digest" as const, ...(scores ? { scores } : {}) };
     });
+    if (!evaluated) {
+      tokenMiserLog.warn("Token Miser automatic helper timed out; falling back to digest", {
+        backend: route.origin, threadId: route.threadId,
+        helperBackend: target.backend, model: target.model,
+        elapsedMs: Date.now() - helperStartedAt,
+      });
+    }
     return evaluated ?? { action: "digest", ...(scores ? { scores } : {}) };
   } };
 }

@@ -15,6 +15,9 @@ import {
 } from "./token-miser-output-cache.js";
 import type { BoundedCommandHelper } from "./bounded-command-helper.js";
 import type { TokenMiserStagedObject, TokenMiserStore } from "./token-miser-store.js";
+import { getMainLogger } from "../log.js";
+
+const tokenMiserAutoLog = getMainLogger("pwragent:token-miser");
 
 export type AutomaticCommandBackend = "acp:antigravity" | "claude";
 
@@ -670,6 +673,14 @@ export class AutomaticCommandTokenMiser {
         threadId: slot.threadId,
         turnId: slot.turnId,
       });
+      if (!helper && this.options.resolveHelper) {
+        tokenMiserAutoLog.info("Token Miser automatic reduction running without decision/helper policy", {
+          backend: slot.backend,
+          threadId: slot.threadId,
+          bytes: originalBytes,
+          providerCapBytes,
+        });
+      }
       if (helper?.evaluateAutomatic && !slot.closed) {
         const decision = await helper.evaluateAutomatic(
           {

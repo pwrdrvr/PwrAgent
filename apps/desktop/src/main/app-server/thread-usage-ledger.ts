@@ -3302,13 +3302,26 @@ export class ThreadUsageLedger {
         }
       }
     }
-    if (typeof this.context.stores.usage.readLatestThreadUsageModel !== "function") {
-      return undefined;
+    const latest = typeof this.context.stores.usage.readLatestThreadUsageModel === "function"
+      ? await this.context.stores.usage.readLatestThreadUsageModel({
+          backend,
+          threadId,
+        })
+      : undefined;
+    if (latest?.model) {
+      return latest;
     }
-    return this.context.stores.usage.readLatestThreadUsageModel({
-      backend,
-      threadId,
-    });
+    if (isAcpBackendId(backend)) {
+      const runtime = this.context.providers.acp.getSession(backend, threadId)?.acpRuntime;
+      const sessionModel = runtime?.currentModelId?.trim();
+      if (sessionModel) {
+        return {
+          model: sessionModel,
+          ...(runtime?.reasoningEffort ? { reasoningEffort: runtime.reasoningEffort } : {}),
+        };
+      }
+    }
+    return latest;
   }
 
   async recordTokenMiserParentModelRequest(
