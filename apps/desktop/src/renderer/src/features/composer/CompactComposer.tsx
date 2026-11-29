@@ -791,6 +791,7 @@ export function CompactComposer(props: CompactComposerProps) {
         <div
           aria-label="Pasted images"
           className="compact-composer__attachments"
+          role="group"
         >
           {imageAttachments.map((attachment, index) => (
             <div className="compact-composer__attachment" key={attachment.id}>
@@ -820,6 +821,7 @@ export function CompactComposer(props: CompactComposerProps) {
         <div
           aria-label="Attached files"
           className="compact-composer__files"
+          role="group"
         >
           {fileAttachments.map((attachment) => (
             <span className="compact-composer__file" key={attachment.id}>
