@@ -55,6 +55,23 @@ describe("native helper fixture ownership", () => {
   });
 
   it.each([
+    "factory-publication.test.ts",
+    "git-command-contract.test.ts",
+    "git-runtime.test.ts",
+    "git-working-state-service.test.ts",
+    "stack-reader.property.test.ts",
+  ])("prepares only the compiled Job launcher for standalone Windows %s runs", (filename) => {
+    const suite = path.resolve("apps/desktop/src/main/__tests__", filename);
+    expect(nativeHelperConsumers([suite], "win32")).toEqual(["windowsGitJobLauncher"]);
+    expect(nativeHelperConsumers([suite], "darwin")).toEqual([]);
+  });
+
+  it("does not prepare the compiled Job launcher for non-consumer git-head-branch-environment.property.test.ts", () => {
+    const suite = path.resolve("apps/desktop/src/main/__tests__/git-head-branch-environment.property.test.ts");
+    expect(nativeHelperConsumers([suite], "win32")).toEqual([]);
+  });
+
+  it.each([
     ["windowsGitJobLauncher", "src/main/__tests__/windows-git-job-launcher.test.ts"],
     ["windowsPipeProbe", "scripts/windows-pipe-observation.test.mjs"],
   ] as const)("rebuilds %s on a selected watch rerun", async (consumer, testFile) => {

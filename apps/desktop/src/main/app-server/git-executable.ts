@@ -15,6 +15,7 @@ const COMPILED_WINDOWS_JOB_PURPOSES = new Set<GitSubprocessPurpose>([
   "stack-status",
   "worktree-archive",
   "worktree-restore",
+  "branch-probe",
 ]);
 
 export async function resolveGitExecutable(env: NodeJS.ProcessEnv = process.env): Promise<string> {
@@ -279,15 +280,23 @@ export async function streamGitCommand(
     env?: NodeJS.ProcessEnv;
     timeout: number;
     onStdout: (chunk: string) => boolean;
+    purpose?: GitSubprocessPurpose;
   },
 ): Promise<{ stopped: boolean }> {
   const env = gitCommandEnvironment(options.env ?? process.env);
   const command = await resolveGitExecutable(options.env ?? process.env);
   const gitArgs = ["-C", cwd, ...args];
   const job = process.platform === "win32"
-    ? wrapCommandInWindowsJob({ command, args: gitArgs, env, cwd: os.tmpdir() })
+    ? wrapCommandInWindowsJob({
+        command,
+        args: gitArgs,
+        env,
+        cwd: os.tmpdir(),
+        keepDrainEvidenceOnStop: true,
+        compiledLauncher: windowsJobLauncherPath(),
+      })
     : undefined;
-  const finishDiagnostic = gitSubprocessDiagnostics.startGit(cwd, args);
+  const finishDiagnostic = gitSubprocessDiagnostics.startGit(cwd, args, options.purpose);
   let failed = true;
   try {
     const result = await new Promise<{ stopped: boolean }>((resolve, reject) => {
@@ -301,25 +310,44 @@ export async function streamGitCommand(
       let stopped = false;
       let consumerError: unknown;
       let termination: Promise<void> | undefined;
+      let timer: NodeJS.Timeout | undefined;
+      let forceStop: NodeJS.Timeout | undefined;
+      let readyPoll: ReturnType<typeof startWindowsJobReadyPoll> | undefined;
+      const cancelDeadline = () => {
+        clearTimeout(timer);
+        readyPoll?.cancel();
+      };
       const stop = () => {
         if (stopped) return;
         stopped = true;
-        // Windows owns descendants atomically in the Job, so killing the
-        // launcher closes that Job. POSIX uses the dedicated process group.
-        termination = process.platform === "win32"
-          ? Promise.resolve().then(() => { child.kill(); })
-          : terminateOwnedProcessTree(child, { gracefulTimeoutMs: 250, forceTimeoutMs: 1_000 });
-        void termination.catch(reject);
+        cancelDeadline();
+        if (!job) {
+          // POSIX uses the dedicated process group.
+          termination = terminateOwnedProcessTree(child, { gracefulTimeoutMs: 250, forceTimeoutMs: 1_000 });
+          termination.catch(() => undefined);
+        } else if (child.pid && child.exitCode === null && child.signalCode === null) {
+          // The Job wrapper can stop and drain its descendants without a process
+          // snapshot. An unresponsive wrapper is still fenced by KILL_ON_JOB_CLOSE.
+          try {
+            if (!job.requestStop) throw new Error("Windows Git Job has no stop channel.");
+            job.requestStop();
+            forceStop = setTimeout(() => child.kill("SIGKILL"), 3_000);
+          } catch {
+            child.kill("SIGKILL");
+          }
+        }
       };
-      let timer: NodeJS.Timeout | undefined;
-      // The metadata budget begins when Git is running. PowerShell startup has
-      // its own existing, progress-aware deadline rather than consuming it.
-      const readyPoll = job ? startWindowsJobReadyPoll({
-        launch: job,
-        onReady: () => { timer = setTimeout(stop, options.timeout); },
-        onTimeout: stop,
-      }) : undefined;
-      if (!job) timer = setTimeout(stop, options.timeout);
+      // The metadata budget begins when Git is running. Launcher startup has
+      // its own progress-aware deadline rather than consuming it.
+      if (job) {
+        readyPoll = startWindowsJobReadyPoll({
+          launch: job,
+          onReady: () => { timer = setTimeout(stop, options.timeout); },
+          onTimeout: stop,
+        });
+      } else {
+        timer = setTimeout(stop, options.timeout);
+      }
       child.stdout.setEncoding("utf8");
       child.stdout.on("data", (chunk: string) => {
         if (stopped) return;
@@ -332,16 +360,29 @@ export async function streamGitCommand(
       });
       // Always drain stderr, including after truncation, to avoid pipe blockage.
       child.stderr.resume();
+      const finish = () => {
+        cancelDeadline();
+        clearTimeout(forceStop);
+      };
       child.once("error", (error) => {
-        clearTimeout(timer);
-        readyPoll?.cancel();
+        if (child.pid !== undefined) {
+          consumerError ??= error;
+          stop();
+          return;
+        }
+        finish();
         reject(error);
       });
       child.once("close", (code) => {
-        clearTimeout(timer);
-        readyPoll?.cancel();
+        finish();
         void (async () => {
           await termination;
+          if (stopped && job && child.pid && !windowsJobCleanupVerified(job)) {
+            throw new Error(
+              "The Windows Git Job exited without confirming cleanup.",
+              consumerError ? { cause: consumerError } : undefined,
+            );
+          }
           if (consumerError) throw consumerError;
           if (!stopped && code !== 0) throw new Error(`git exited with code ${code}`);
           resolve({ stopped });

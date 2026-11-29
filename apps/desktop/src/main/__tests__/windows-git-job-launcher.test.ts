@@ -1,10 +1,12 @@
 import * as childProcess from "node:child_process";
 import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, inject, it, vi } from "vitest";
-import { runGitCommand } from "../app-server/git-executable";
+import { runGitCommand, streamGitCommand } from "../app-server/git-executable";
+import { GitWorkingStateService } from "../app-server/git-working-state-service";
+import { readCurrentGitBranch } from "../app-server/linked-directory-identity";
 import { WorktreeArchiveService } from "../app-server/worktree-archive-service";
 import { PR_METADATA_PRIORITY, runPrMetadataGit } from "../pr-status/pr-metadata-process";
 import { windowsJobLauncherPath } from "../windows-job-launcher-path";
@@ -16,7 +18,7 @@ vi.mock("node:child_process", async (importOriginal) => {
   return { ...actual, spawn: vi.fn(actual.spawn) };
 });
 
-describe.skipIf(process.platform !== "win32")("compiled Windows stack and archive Git launcher", () => {
+describe.skipIf(process.platform !== "win32")("compiled Windows Git Job launcher", () => {
   let launcher: string;
   let sandbox: string;
   let git: string;
@@ -59,6 +61,20 @@ describe.skipIf(process.platform !== "win32")("compiled Windows stack and archiv
         cwd: process.env.FIXTURE_WORKTREE, detached: true, stdio: 'ignore', windowsHide: true,
       });
       child.once('spawn', () => child.unref());
+    `);
+    await writeFile(path.join(sandbox, "stream-handoff.cjs"), `
+      const fs = require('node:fs');
+      const child = require('node:child_process').spawn(process.execPath, [require.resolve('./hold-checkout.cjs')], {
+        cwd: process.env.FIXTURE_WORKTREE, detached: true, stdio: 'ignore', windowsHide: true,
+      });
+      child.once('spawn', () => {
+        const wait = () => {
+          if (!fs.existsSync(process.env.FIXTURE_PID)) return setTimeout(wait, 10);
+          child.unref();
+          process.stdout.write('stream-ready\\n', () => process.exit(0));
+        };
+        wait();
+      });
     `);
   }, 30_000);
 
@@ -233,11 +249,43 @@ describe.skipIf(process.platform !== "win32")("compiled Windows stack and archiv
     }
   }, 30_000);
 
+  it("routes readCurrentGitBranch fallback through the compiled launcher without PowerShell", async () => {
+    const branchWorktree = path.join(sandbox, "branch probe worktree");
+    const detachedWorktree = path.join(sandbox, "detached probe worktree");
+    runFixtureGit("worktree", "add", "-b", "feature/compiled-branch-probe", branchWorktree);
+    runFixtureGit("worktree", "add", "--detach", detachedWorktree);
+    const spawn = vi.mocked(childProcess.spawn);
+    spawn.mockClear();
+    // Setting PWRAGENT_GIT_PATH forces probeCurrentGitBranch to defer to owned Git.
+    vi.stubEnv("PWRAGENT_GIT_PATH", git);
+    vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+    if (gitEnv.GIT_CONFIG_GLOBAL) vi.stubEnv("GIT_CONFIG_GLOBAL", gitEnv.GIT_CONFIG_GLOBAL);
+    try {
+      const expectedBranch = childProcess.execFileSync(git, ["-C", branchWorktree, "rev-parse", "--abbrev-ref", "HEAD"], {
+        env: gitEnv, encoding: "utf8", windowsHide: true,
+      }).trim();
+      const expectedDetached = childProcess.execFileSync(git, ["-C", detachedWorktree, "rev-parse", "--abbrev-ref", "HEAD"], {
+        env: gitEnv, encoding: "utf8", windowsHide: true,
+      }).trim();
+      expect(await readCurrentGitBranch(branchWorktree)).toBe(expectedBranch);
+      expect(await readCurrentGitBranch(detachedWorktree)).toBe(expectedDetached);
+      await expect(readCurrentGitBranch(branchWorktree, AbortSignal.abort())).rejects.toMatchObject({ name: "AbortError" });
+      expect(spawn.mock.calls.map(([command]) => command)).toEqual([launcher, launcher]);
+    } finally {
+      vi.unstubAllEnvs();
+      spawn.mockClear();
+      runFixtureGit("worktree", "remove", "--force", branchWorktree);
+      runFixtureGit("worktree", "remove", "--force", detachedWorktree);
+    }
+  }, 30_000);
+
   it.each([
     ["worktree-archive", "abort"],
     ["worktree-archive", "timeout"],
     ["worktree-restore", "abort"],
     ["worktree-restore", "timeout"],
+    ["branch-probe", "abort"],
+    ["branch-probe", "timeout"],
   ] as const)("drains a %s launcher handoff with verified cleanup after %s", async (purpose, stop) => {
     const checkout = path.join(sandbox, `checkout ${purpose} ${stop}`);
     const pidFile = path.join(sandbox, `${purpose}-${stop}.pid`);
@@ -264,11 +312,12 @@ describe.skipIf(process.platform !== "win32")("compiled Windows stack and archiv
       ]);
       const launch = spawn.mock.calls.find(([command]) => command === launcher);
       expect(launch).toBeDefined();
+      expect(spawn.mock.calls.every(([command]) => command === launcher)).toBe(true);
       const startupStatusFilePath = (launch?.[2] as childProcess.SpawnOptions | undefined)?.env?.PWRAGENT_JOB_WRAPPER_STARTUP_STATUS_FILE;
       expect(startupStatusFilePath).toBeTruthy();
       await vi.waitFor(() => {
         const phases = readWindowsJobStartupTelemetry({ startupStatusFilePath: startupStatusFilePath! }).phases;
-        expect(phases.map(({ phase }) => phase)).toEqual(expect.arrayContaining(["native-job-started", "target-exited"]));
+        expect(phases.map(({ phase }) => phase)).toEqual(expect.arrayContaining(["native-job-started", "ready", "target-exited"]));
       });
       expect(() => process.kill(pid, 0)).not.toThrow();
       if (stop === "abort") {
@@ -283,6 +332,106 @@ describe.skipIf(process.platform !== "win32")("compiled Windows stack and archiv
     } finally {
       controller.abort();
       await running.catch(() => undefined);
+      spawn.mockClear();
+    }
+  }, 30_000);
+
+  it("streams untracked files and early-stops through the compiled launcher without PowerShell", async () => {
+    const untrackedDir = path.join(root, "untracked dir");
+    await mkdir(untrackedDir, { recursive: true });
+    const names = Array.from({ length: 20 }, (_, index) => `file-${String(index).padStart(2, "0")}-ü.txt`);
+    await Promise.all(names.map((name) => writeFile(path.join(untrackedDir, name), "untracked\n")));
+    const env = { ...gitEnv, PWRAGENT_GIT_PATH: git };
+    const args = ["--no-optional-locks", "ls-files", "--others", "--exclude-standard", "-z", "--", "untracked dir"];
+    const expected = childProcess.execFileSync(git, ["-C", root, ...args], { env, encoding: "utf8", windowsHide: true });
+    const spawn = vi.mocked(childProcess.spawn);
+    spawn.mockClear();
+    try {
+      let fullOutput = "";
+      const full = await streamGitCommand(root, args, {
+        env,
+        timeout: 10_000,
+        purpose: "working-state",
+        onStdout: (chunk) => {
+          fullOutput += chunk;
+          return true;
+        },
+      });
+      expect(full).toEqual({ stopped: false });
+      expect(fullOutput).toBe(expected);
+
+      let earlyChunks = 0;
+      const stopped = await streamGitCommand(root, args, {
+        env,
+        timeout: 10_000,
+        purpose: "working-state",
+        onStdout: () => {
+          earlyChunks += 1;
+          return false;
+        },
+      });
+      expect(stopped).toEqual({ stopped: true });
+      expect(earlyChunks).toBe(1);
+
+      const service = new GitWorkingStateService({ gitEnv: env });
+      const listed = await service.listOtherChanges(root, { maxFiles: 3 });
+      expect(listed.truncated).toBe(true);
+      expect(listed.changes).toHaveLength(3);
+      expect(spawn.mock.calls.map(([command]) => command)).toEqual([launcher, launcher, launcher]);
+    } finally {
+      spawn.mockClear();
+      await rm(untrackedDir, { force: true, recursive: true });
+    }
+  }, 30_000);
+
+  it.each(["early-stop", "timeout"] as const)("drains a streamGitCommand launcher handoff with verified cleanup after %s", async (stop) => {
+    const checkout = path.join(sandbox, `checkout stream ${stop}`);
+    const pidFile = path.join(sandbox, `stream-${stop}.pid`);
+    runFixtureGit("worktree", "add", "--detach", checkout);
+    const spawn = vi.mocked(childProcess.spawn);
+    spawn.mockClear();
+    let seenReady = false;
+    const streaming = streamGitCommand(checkout, [path.join(sandbox, "stream-handoff.cjs")], {
+      timeout: stop === "timeout" ? 5_000 : 30_000,
+      env: { ...gitEnv, PWRAGENT_GIT_PATH: process.execPath, FIXTURE_WORKTREE: checkout, FIXTURE_PID: pidFile },
+      purpose: "working-state",
+      onStdout: (chunk) => {
+        if (chunk.includes("stream-ready")) seenReady = true;
+        return stop === "early-stop" ? false : true;
+      },
+    });
+    void streaming.catch(() => undefined);
+    try {
+      const pid = await Promise.race([
+        vi.waitFor(async () => {
+          const recorded = Number(await readFile(pidFile, "utf8"));
+          expect(recorded).toBeGreaterThan(0);
+          return recorded;
+        }, { timeout: 10_000 }),
+        streaming.then(async (result) => {
+          if (stop === "early-stop" && existsSync(pidFile)) return Number(await readFile(pidFile, "utf8"));
+          throw new Error(`The stream fixture settled before its descendant recorded its PID: ${JSON.stringify(result)}`);
+        }),
+      ]);
+      const launch = spawn.mock.calls.find(([command]) => command === launcher);
+      expect(launch).toBeDefined();
+      expect(spawn.mock.calls.every(([command]) => command === launcher)).toBe(true);
+      if (stop === "timeout") {
+        const startupStatusFilePath = (launch?.[2] as childProcess.SpawnOptions | undefined)?.env?.PWRAGENT_JOB_WRAPPER_STARTUP_STATUS_FILE;
+        expect(startupStatusFilePath).toBeTruthy();
+        await vi.waitFor(() => {
+          const phases = readWindowsJobStartupTelemetry({ startupStatusFilePath: startupStatusFilePath! }).phases;
+          expect(phases.map(({ phase }) => phase)).toEqual(expect.arrayContaining(["native-job-started", "ready", "target-exited"]));
+        });
+        expect(() => process.kill(pid, 0)).not.toThrow();
+      }
+      await expect(streaming).resolves.toEqual({ stopped: true });
+      expect(seenReady).toBe(true);
+      expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
+      runFixtureGit("worktree", "remove", checkout);
+      expect(existsSync(checkout)).toBe(false);
+    } finally {
+      await streaming.catch(() => undefined);
       spawn.mockClear();
     }
   }, 30_000);
