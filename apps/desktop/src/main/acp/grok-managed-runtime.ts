@@ -242,7 +242,7 @@ async function readActiveGrokRuntime(
       lstat(path.join(root, "versions", raw.releaseDir)),
       lstat(command),
     ]);
-    const executableOk = platform === "win32" || (binaryInfo.mode & 0o100) !== 0;
+    const executableOk = platform === "win32" || process.platform === "win32" || (binaryInfo.mode & 0o100) !== 0;
     if (
       rootInfo.isDirectory()
       && versionsInfo.isDirectory()
@@ -536,7 +536,7 @@ async function isVerifiedReleaseDirIntact(
 ): Promise<boolean> {
   try {
     const [dirInfo, binInfo] = await Promise.all([lstat(targetDir), lstat(targetCommand)]);
-    const executableOk = platform === "win32" || (binInfo.mode & 0o100) !== 0;
+    const executableOk = platform === "win32" || process.platform === "win32" || (binInfo.mode & 0o100) !== 0;
     if (!dirInfo.isDirectory() || !binInfo.isFile() || !executableOk) {
       return false;
     }
