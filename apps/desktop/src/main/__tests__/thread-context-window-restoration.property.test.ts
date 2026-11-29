@@ -151,6 +151,240 @@ it("restores the persisted context window on ACP and Codex transcript reads afte
   }
 });
 
+it("suppresses persisted context window while an ACP compaction is unsettled and restores it after settlement", async () => {
+  const db = openInMemoryStateDb();
+  try {
+    const store = new SqliteOverlayStore(db);
+    const threadId = "acp-compact-thread";
+
+    await store.upsertThreadUsageLine({
+      line: usageLine("acp:antigravity", threadId, 1, {
+        createdAt: baseTimestamp + 1_000,
+        completedAt: baseTimestamp + 1_500,
+        model: "gemini-4-neon",
+        finalContextTokens: 800_000,
+        modelContextWindow: 1_048_576,
+      }),
+    });
+    await store.upsertThreadUsageLine({
+      line: usageLine("acp:antigravity", threadId, 2, {
+        createdAt: baseTimestamp + 2_000,
+        model: "gemini-4-neon",
+      }),
+    });
+    await store.completeThreadUsageTurn({
+      backend: "acp:antigravity",
+      threadId,
+      turnId: "turn-2",
+      completedAt: baseTimestamp + 2_500,
+      acpCompletion: {
+        backend: "acp:antigravity",
+        threadId,
+        turnId: "turn-2",
+        completedAt: baseTimestamp + 2_500,
+        compacted: true,
+      },
+    });
+
+    const { registry } = createKimiAcpRegistry({
+      acpBackendId: "acp:antigravity",
+      sessionId: threadId,
+      sessions: [{
+        backendId: "acp:antigravity",
+        sessionId: threadId,
+        title: "ACP compaction thread",
+        createdAt: baseTimestamp,
+        updatedAt: baseTimestamp,
+        executionMode: "default",
+        status: "idle",
+      }],
+      overlayStore: store as unknown as Parameters<typeof createKimiAcpRegistry>[0] extends { overlayStore?: infer T } ? T : never,
+      codexClient: createCodexClient(threadId),
+    });
+
+    // Unsettled ACP compaction hides the stale pre-compaction fill.
+    const duringUnsettled = await registry.readThread({
+      backend: "acp:antigravity",
+      threadId,
+      display: { resource: "transcript" },
+    });
+    expect(duringUnsettled.replay.contextWindow).toBeUndefined();
+
+    // Once the next turn settles the compaction with a post-compaction fill, it restores.
+    await store.upsertThreadUsageLine({
+      line: usageLine("acp:antigravity", threadId, 3, {
+        createdAt: baseTimestamp + 3_000,
+        model: "gemini-4-neon",
+      }),
+    });
+    await store.completeThreadUsageTurn({
+      backend: "acp:antigravity",
+      threadId,
+      turnId: "turn-3",
+      completedAt: baseTimestamp + 3_500,
+      acpCompletion: {
+        backend: "acp:antigravity",
+        threadId,
+        turnId: "turn-3",
+        completedAt: baseTimestamp + 3_500,
+        context: {
+          firstContextTokens: 120_000,
+          firstObservedAt: baseTimestamp + 3_100,
+          finalContextTokens: 140_000,
+          peakContextTokens: 140_000,
+          modelContextWindow: 1_048_576,
+        },
+      },
+    });
+
+    const afterSettled = await registry.readThread({
+      backend: "acp:antigravity",
+      threadId,
+      display: { resource: "transcript" },
+    });
+    expect(afterSettled.replay.contextWindow).toEqual({
+      usedTokens: 140_000,
+      modelContextWindow: 1_048_576,
+    });
+  } finally {
+    db.close();
+  }
+});
+
+it("uses in-memory ACP and buffered live ledger context windows while respecting recorded and buffered compactions", async () => {
+  const db = openInMemoryStateDb();
+  try {
+    const store = new SqliteOverlayStore(db);
+    const acpThreadId = "acp-live-thread";
+    const codexThreadId = "codex-live-thread";
+
+    await store.upsertThreadUsageLine({
+      line: usageLine("acp:antigravity", acpThreadId, 1, {
+        createdAt: baseTimestamp + 1_000,
+        finalContextTokens: 500_000,
+        modelContextWindow: 1_048_576,
+      }),
+    });
+
+    const { registry } = createKimiAcpRegistry({
+      acpBackendId: "acp:antigravity",
+      sessionId: acpThreadId,
+      sessions: [{
+        backendId: "acp:antigravity",
+        sessionId: acpThreadId,
+        title: "ACP live thread",
+        createdAt: baseTimestamp,
+        updatedAt: baseTimestamp,
+        executionMode: "default",
+        status: "idle",
+      }],
+      overlayStore: store as unknown as Parameters<typeof createKimiAcpRegistry>[0] extends { overlayStore?: infer T } ? T : never,
+      codexClient: createCodexClient(codexThreadId),
+    });
+
+    const ledger = (registry as unknown as {
+      threadUsageLedger: {
+        acpTurnContexts: Map<string, {
+          firstContextTokens: number;
+          firstObservedAt: number;
+          finalContextTokens: number;
+          peakContextTokens: number;
+          modelContextWindow: number;
+        }>;
+        pendingLiveThreadUsageLines: Map<string, {
+          backend: AppServerBackendKind;
+          line: ThreadUsageLineRecord;
+          observationSequence: number;
+          acpCompletion?: {
+            backend: "acp:antigravity";
+            threadId: string;
+            turnId: string;
+            completedAt: number;
+            compacted?: boolean;
+            context?: {
+              firstContextTokens: number;
+              firstObservedAt: number;
+              finalContextTokens: number;
+              peakContextTokens: number;
+              modelContextWindow: number;
+            };
+          };
+        }>;
+        readLatestThreadContextWindow: (params: {
+          backend: AppServerBackendKind;
+          threadId: string;
+          afterObservedAt?: number;
+        }) => Promise<{ usedTokens: number; modelContextWindow: number } | undefined>;
+      };
+    }).threadUsageLedger;
+
+    // 1. In-flight ACP context in acpTurnContexts takes precedence over older SQLite state.
+    const activeAcpKey = JSON.stringify(["acp:antigravity", acpThreadId, "turn-2"]);
+    ledger.acpTurnContexts.set(activeAcpKey, {
+      firstContextTokens: 610_000,
+      firstObservedAt: baseTimestamp + 2_000,
+      finalContextTokens: 640_000,
+      peakContextTokens: 640_000,
+      modelContextWindow: 1_048_576,
+    });
+    expect(await ledger.readLatestThreadContextWindow({
+      backend: "acp:antigravity",
+      threadId: acpThreadId,
+    })).toEqual({ usedTokens: 640_000, modelContextWindow: 1_048_576 });
+
+    // 2. Buffered ACP compaction in pendingLiveThreadUsageLines suppresses older in-memory and SQLite readings.
+    ledger.pendingLiveThreadUsageLines.set("acp-compact-pending", {
+      backend: "acp:antigravity",
+      line: usageLine("acp:antigravity", acpThreadId, 3, {
+        createdAt: baseTimestamp + 3_000,
+      }),
+      observationSequence: 1,
+      acpCompletion: {
+        backend: "acp:antigravity",
+        threadId: acpThreadId,
+        turnId: "turn-3",
+        completedAt: baseTimestamp + 3_000,
+        compacted: true,
+      },
+    });
+    expect(await ledger.readLatestThreadContextWindow({
+      backend: "acp:antigravity",
+      threadId: acpThreadId,
+    })).toBeUndefined();
+
+    // 3. Buffered Codex line in pendingLiveThreadUsageLines is returned until a recorded compaction supersedes it.
+    ledger.pendingLiveThreadUsageLines.set("codex-live-pending", {
+      backend: "codex",
+      line: usageLine("codex", codexThreadId, 1, {
+        createdAt: baseTimestamp + 4_000,
+        finalContextTokens: 180_000,
+        modelContextWindow: 400_000,
+      }),
+      observationSequence: 2,
+    });
+    expect(await ledger.readLatestThreadContextWindow({
+      backend: "codex",
+      threadId: codexThreadId,
+    })).toEqual({ usedTokens: 180_000, modelContextWindow: 400_000 });
+
+    await store.recordThreadCompaction({
+      compaction: {
+        backend: "codex",
+        threadId: codexThreadId,
+        compactionId: "codex-compaction-1",
+        observedAt: baseTimestamp + 5_000,
+        updatedAt: baseTimestamp + 5_000,
+      },
+    });
+    expect(await ledger.readLatestThreadContextWindow({
+      backend: "codex",
+      threadId: codexThreadId,
+    })).toBeUndefined();
+  } finally {
+    db.close();
+  }
+});
+
 it("matches the latest valid context reading observed strictly after any compaction or rewind", async () => {
   type TimelineEvent =
     | { kind: "turn"; usedTokens?: number; modelContextWindow?: number }

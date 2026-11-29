@@ -7532,7 +7532,10 @@ export function useThreadSessionState(params: {
         && event.notification.params.source !== "compaction"
         ? readContextWindowFill(event.notification.params)
         : undefined;
-      if (retainTranscript && liveContextWindow) {
+      const liveTokenUsageContextWindow = event.notification.method === "thread/tokenUsage/updated"
+        ? normalizeThreadContextWindowState(event.notification.params.tokenUsage)
+        : undefined;
+      if (retainTranscript && (liveContextWindow || liveTokenUsageContextWindow)) {
         const previous = liveContextWindowVersionsRef.current.get(targetThreadKey) ?? 0;
         liveContextWindowVersionsRef.current.set(targetThreadKey, previous + 1);
       }
@@ -9051,9 +9054,7 @@ export function useThreadSessionState(params: {
         }
 
         if (event.notification.method === "thread/tokenUsage/updated") {
-          const contextWindow = normalizeThreadContextWindowState(
-            event.notification.params.tokenUsage
-          );
+          const contextWindow = liveTokenUsageContextWindow;
           const notificationTurnId =
             typeof event.notification.params.turnId === "string"
               ? event.notification.params.turnId

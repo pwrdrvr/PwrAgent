@@ -458,20 +458,36 @@ export class ThreadUsageLedger {
   /**
    * Latest context-window fill for a thread across in-flight live observations
    * and persisted `thread_usage_turns`, excluding readings at or before
-   * `afterObservedAt` or any recorded compaction.
+   * `afterObservedAt` or any recorded or buffered compaction.
    */
   async readLatestThreadContextWindow(params: {
     backend: AppServerBackendKind;
     threadId: string;
     afterObservedAt?: number;
   }): Promise<{ usedTokens: number; modelContextWindow: number } | undefined> {
-    const minObservedAt = params.afterObservedAt;
+    let floorObservedAt = params.afterObservedAt;
+    const latestCompactionAt = await this.context.stores.usage.readLatestThreadCompactionAt?.({
+      backend: params.backend,
+      threadId: params.threadId,
+    });
+    if (latestCompactionAt !== undefined && (floorObservedAt === undefined || latestCompactionAt > floorObservedAt)) {
+      floorObservedAt = latestCompactionAt;
+    }
+    for (const entry of this.pendingLiveThreadUsageLines.values()) {
+      if (entry.backend !== params.backend || entry.line.threadId !== params.threadId) continue;
+      if (!entry.acpCompletion?.compacted) continue;
+      const compactedAt = entry.acpCompletion.completedAt ?? entry.line.createdAt;
+      if (floorObservedAt === undefined || compactedAt > floorObservedAt) {
+        floorObservedAt = compactedAt;
+      }
+    }
+
     if (isAcpBackendId(params.backend)) {
       let liveAcp: { observedAt: number; usedTokens: number; modelContextWindow: number } | undefined;
       const prefix = JSON.stringify([params.backend, params.threadId]).slice(0, -1) + ",";
       for (const [key, context] of this.acpTurnContexts) {
         if (!key.startsWith(prefix)) continue;
-        if (minObservedAt !== undefined && context.firstObservedAt <= minObservedAt) continue;
+        if (floorObservedAt !== undefined && context.firstObservedAt <= floorObservedAt) continue;
         const reading = threadContextWindowReading(context.finalContextTokens, context.modelContextWindow);
         if (!reading) continue;
         if (!liveAcp || context.firstObservedAt >= liveAcp.observedAt) {
@@ -498,7 +514,7 @@ export class ThreadUsageLedger {
       const usedTokens = entry.acpCompletion?.context?.finalContextTokens ?? line.finalContextTokens;
       const modelContextWindow = entry.acpCompletion?.context?.modelContextWindow ?? line.modelContextWindow;
       const observedAt = entry.acpCompletion?.completedAt ?? line.createdAt;
-      if (minObservedAt !== undefined && observedAt <= minObservedAt) continue;
+      if (floorObservedAt !== undefined && observedAt <= floorObservedAt) continue;
       const reading = threadContextWindowReading(usedTokens, modelContextWindow);
       if (!reading) continue;
       if (!pendingLive || observedAt >= pendingLive.observedAt) {
@@ -516,7 +532,10 @@ export class ThreadUsageLedger {
       };
     }
 
-    return await this.context.stores.usage.readThreadContextWindow?.(params);
+    return await this.context.stores.usage.readThreadContextWindow?.({
+      ...params,
+      ...(floorObservedAt !== undefined ? { afterObservedAt: floorObservedAt } : {}),
+    });
   }
 
   private readonly liveThreadUsageBaselines = new Map<

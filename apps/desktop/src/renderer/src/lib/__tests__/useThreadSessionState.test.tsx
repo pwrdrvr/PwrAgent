@@ -17639,6 +17639,153 @@ describe("useThreadSessionState", () => {
     });
   });
 
+  it("adopts a changed replay contextWindow on Codex stream recovery and preserves newer racing tokenUsage updates", async () => {
+    let agentEventHandler: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0] | undefined;
+    const pendingReads: Array<(usedTokens: number) => void> = [];
+    const target = { scope: "remote" as const, instanceId: "owner-1" };
+    const thread: NavigationThreadSummary = {
+      ...buildThread({ id: "thread-1", updatedAt: 1_000 }),
+      federation: {
+        instanceLabel: "Owner",
+        ref: { backend: "codex", threadId: "thread-1", target },
+      },
+    };
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (callback) => {
+        agentEventHandler = callback;
+        return () => undefined;
+      },
+      readThread: vi.fn(({ backend, threadId }) => new Promise<AppServerReadThreadResponse>((resolve) => {
+        pendingReads.push((usedTokens) => {
+          resolve({
+            backend: backend ?? "codex",
+            fetchedAt: Date.now(),
+            threadId,
+            replayRevision: `rev:${usedTokens}`,
+            replay: {
+              entries: [],
+              messages: [],
+              contextWindow: { usedTokens, modelContextWindow: 200_000 },
+              pagination: { supportsPagination: false, hasPreviousPage: false },
+            },
+          });
+        });
+      })),
+    };
+
+    const { result } = renderHook(() =>
+      useThreadSessionState({
+        desktopApi,
+        thread,
+      })
+    );
+
+    await waitFor(() => {
+      expect(pendingReads).toHaveLength(1);
+    });
+    await act(async () => {
+      pendingReads.shift()?.(40_000);
+    });
+    expect(result.current.contextWindow?.totalTokens).toBe(40_000);
+
+    // Rich live Codex tokenUsage arrives with breakdown fields.
+    act(() => {
+      agentEventHandler?.({
+        backend: "codex",
+        federationTarget: target,
+        notification: {
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: "thread-1",
+            tokenUsage: {
+              last: { inputTokens: 45_000, outputTokens: 5_000, totalTokens: 50_000 },
+              total: { totalTokens: 90_000 },
+              modelContextWindow: 200_000,
+            },
+          },
+        },
+      });
+    });
+    expect(result.current.contextWindow?.totalTokens).toBe(50_000);
+    expect(result.current.contextWindow?.inputTokens).toBe(45_000);
+
+    // Stream recovery with unchanged fill preserves the richer live breakdown.
+    act(() => {
+      agentEventHandler?.({
+        backend: "codex",
+        federationTarget: target,
+        notification: {
+          method: "federation/eventStream/changed",
+          params: { instanceId: target.instanceId, epoch: "epoch-1" },
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(pendingReads).toHaveLength(1);
+    });
+    await act(async () => {
+      pendingReads.shift()?.(50_000);
+    });
+    expect(result.current.contextWindow?.totalTokens).toBe(50_000);
+    expect(result.current.contextWindow?.inputTokens).toBe(45_000);
+
+    // Stream recovery with a changed fill adopts the recovered snapshot.
+    act(() => {
+      agentEventHandler?.({
+        backend: "codex",
+        federationTarget: target,
+        notification: {
+          method: "federation/eventStream/changed",
+          params: { instanceId: target.instanceId, epoch: "epoch-2" },
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(pendingReads).toHaveLength(1);
+    });
+    await act(async () => {
+      pendingReads.shift()?.(80_000);
+    });
+    expect(result.current.contextWindow?.totalTokens).toBe(80_000);
+
+    // A live Codex tokenUsage update racing an in-flight recovery read must win.
+    act(() => {
+      agentEventHandler?.({
+        backend: "codex",
+        federationTarget: target,
+        notification: {
+          method: "federation/eventStream/changed",
+          params: { instanceId: target.instanceId, epoch: "epoch-3" },
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(pendingReads).toHaveLength(1);
+    });
+    act(() => {
+      agentEventHandler?.({
+        backend: "codex",
+        federationTarget: target,
+        notification: {
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: "thread-1",
+            tokenUsage: {
+              last: { inputTokens: 90_000, outputTokens: 10_000, totalTokens: 100_000 },
+              total: { totalTokens: 190_000 },
+              modelContextWindow: 200_000,
+            },
+          },
+        },
+      });
+    });
+    await act(async () => {
+      pendingReads.shift()?.(85_000);
+    });
+    expect(result.current.contextWindow?.totalTokens).toBe(100_000);
+    expect(result.current.contextWindow?.inputTokens).toBe(90_000);
+  });
+
   it("stores a fill-only context window without recording turn usage", async () => {
     // ACP usage_update (Kimi Code 2.0.0) reports only how full the window is.
     // It must light the same indicator Codex uses, and must not become a
