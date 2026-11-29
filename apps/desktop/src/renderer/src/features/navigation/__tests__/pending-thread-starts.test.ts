@@ -1,16 +1,20 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { AppServerPendingThreadStart } from "@pwragent/shared/contracts/normalized-app-server";
+import type { NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { createNavigationPageState } from "../../../lib/navigation-query-state";
+import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import {
   applyPendingThreadStartReport,
   pendingThreadStartOpenTarget,
   pendingThreadStartRows,
   retirePendingThreadStart,
+  settledStartingThreadKeys,
   type PendingThreadStart,
   type PendingThreadStartReport,
 } from "../pending-thread-starts";
 import { selectUnlandedStartingThreads } from "../StartingThreadRow";
-import { startingThreadHomeDirectoryKey } from "../starting-thread-home";
+import { indexStartingThreadHomes } from "../starting-thread-home";
 
 /**
  * The rule the starting row keeps in the list: a start is drawn exactly once
@@ -19,20 +23,41 @@ import { startingThreadHomeDirectoryKey } from "../starting-thread-home";
  * start the owner refused leaves nothing behind.
  *
  * Steps per start, in the order the owner and the window produce them:
- * `starting`, then for a created thread `landed`, its row read into the
- * list, `ended`, and the retirement the window runs once a read after
- * `ended` returns; for a refused start `starting` then `ended`. The owner
- * reports `landed` before anything else it says about the thread, so the
- * thread's row is never read before it. Several starts interleave, and a
- * report can arrive twice, including after its start retired.
+ * The owner keys a successful start before exposing its thread. Refreshes
+ * and the `ended` report can arrive before or after the collection admits
+ * the thread. A refused start simply ends. Independent starts interleave
+ * and a report can arrive again after its start retires.
  */
 
 type Step =
   | { kind: "report"; report: PendingThreadStartReport }
-  | { kind: "row-read" }
-  | { kind: "retire" };
+  | { kind: "read"; observation: Observation };
 
-type Scenario = { created: boolean; duplicates: number[] };
+const incompleteObservations = ["omitted", "exact", "uninstalled", "unloaded", "stale", "cached", "failed", "reset", "other-lens"] as const;
+type Observation = typeof incompleteObservations[number] | "admitted";
+
+type Scenario = { created: boolean; admittedBeforeEnd: boolean; duplicates: number[]; reads: Observation[] };
+
+function readThread(index: number, observation: Observation) {
+  const threadId = `thread-${index}`;
+  const ref = { backend: "codex", threadId } as const;
+  const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar",
+    query: observation === "exact" ? { kind: "exact", identities: [ref] }
+      : { kind: "lens", lens: observation === "other-lens" ? "recents" : "inbox" } };
+  const row: NavigationThreadSummary = {
+    id: threadId, source: ref.backend, title: threadId, titleSource: "explicit", linkedDirectories: [], inbox: { inInbox: false },
+  };
+  const page = navigationQueryFixture(request, { directories: [], threads: observation === "omitted" ? [] : [row] });
+  return {
+    browseMode: "inbox" as const,
+    resources: new Map([["read", { id: "read", loading: false, restoredFromCache: observation === "cached",
+      state: { ...createNavigationPageState(request), page, stale: observation === "stale",
+        rebaselineRequired: observation === "reset", error: observation === "failed" ? "read failed" : undefined } }]]),
+    acceptedPages: new Map(observation === "uninstalled" ? [] : [["read", page]]),
+    loadedRows: new Map(observation === "unloaded" ? [] : [[`codex:${threadId}`, row]]),
+    archivedThreadKeys: new Set<string>(),
+  };
+}
 
 const start = (index: number): AppServerPendingThreadStart => ({
   startId: `thread-todo:${index}`,
@@ -51,8 +76,12 @@ function stepsFor(index: number, scenario: Scenario): Step[] {
     kind: "report",
     report: { start: start(index), phase, ...(landed ? { createdThreadId: `thread-${index}` } : {}) },
   });
+  const admitted: Step = { kind: "read", observation: "admitted" };
+  const reads: Step[] = scenario.reads.map((observation) => ({ kind: "read", observation }));
   const steps: Step[] = scenario.created
-    ? [report("starting", false), report("landed", true), { kind: "row-read" }, report("ended", true), { kind: "retire" }]
+    ? [report("starting", false), report("landed", true),
+      ...(scenario.admittedBeforeEnd ? [...reads, admitted, report("ended", true)]
+        : [report("ended", true), ...reads, admitted])]
     : [report("starting", false), report("ended", false)];
   // A report delivered again, at any later point, changes nothing.
   for (const duplicate of scenario.duplicates) {
@@ -65,7 +94,9 @@ function stepsFor(index: number, scenario: Scenario): Step[] {
 
 const scenarioArbitrary: fc.Arbitrary<Scenario> = fc.record({
   created: fc.boolean(),
+  admittedBeforeEnd: fc.boolean(),
   duplicates: fc.array(fc.nat({ max: 20 }), { maxLength: 3 }),
+  reads: fc.array(fc.constantFrom(...incompleteObservations), { maxLength: 5 }),
 });
 
 /** Merges each start's steps in a generated order, keeping each start's own order. */
@@ -98,6 +129,7 @@ describe("pending thread starts in the list", () => {
       const renderedThreadKeys = new Set<string>();
       const begun = new Set<number>();
       const refusedEnded = new Set<number>();
+      const lastRead = new Map<number, ReturnType<typeof readThread>>();
       for (const { index, step } of order) {
         if (step.kind === "report") {
           starts = applyPendingThreadStartReport(starts, step.report, retired);
@@ -107,11 +139,16 @@ describe("pending thread starts in the list", () => {
             retired.add(step.report.start.startId);
             refusedEnded.add(index);
           }
-        } else if (step.kind === "row-read") {
-          renderedThreadKeys.add(`codex:thread-${index}`);
         } else {
-          retired.add(start(index).startId);
-          starts = retirePendingThreadStart(starts, start(index).startId);
+          lastRead.set(index, readThread(index, step.observation));
+          if (step.observation === "admitted") renderedThreadKeys.add(`codex:thread-${index}`);
+        }
+        const read = lastRead.get(index);
+        const entry = starts.find(({ start: candidate }) => candidate.startId === start(index).startId);
+        if (read && entry?.ended && entry.createdThreadId
+          && settledStartingThreadKeys(new Set([`codex:${entry.createdThreadId}`]), read).size > 0) {
+          retired.add(entry.start.startId);
+          starts = retirePendingThreadStart(starts, entry.start.startId);
         }
         const startingRows = selectUnlandedStartingThreads(pendingThreadStartRows(starts, undefined), renderedThreadKeys);
         scenarios.forEach((_, each) => {
@@ -121,7 +158,42 @@ describe("pending thread starts in the list", () => {
           expect(drawn, `start ${each} after ${step.kind}`).toBe(expected);
         });
       }
+    }), { numRuns: Number(process.env.MBT_RUNS ?? 25) });
+  });
+
+  it.each(incompleteObservations)("keeps an ended start when the read is %s", (observation) => {
+    const keys = new Set(["codex:thread-0"]);
+    expect(settledStartingThreadKeys(keys, readThread(0, observation))).toEqual(new Set());
+    expect(settledStartingThreadKeys(keys, readThread(0, "admitted"))).toEqual(keys);
+  });
+
+  it("keeps the handoff when an older owner lists an idle thread in Active", () => {
+    const read = readThread(0, "admitted");
+    const keys = new Set(["codex:thread-0"]);
+    const resource = read.resources.get("read")!;
+    resource.state.request = { ...resource.state.request, query: { kind: "lens", lens: "attention", attention: "active" } };
+    const row = read.loadedRows.get("codex:thread-0")!;
+    const activeView = { ...read, browseMode: "attention" as const, attentionScope: "active" as const };
+    row.threadStatus = "idle";
+    expect(settledStartingThreadKeys(keys, activeView)).toEqual(new Set());
+    row.threadStatus = "active";
+    expect(settledStartingThreadKeys(keys, activeView)).toEqual(keys);
+    expect(settledStartingThreadKeys(keys, { ...activeView, attentionScope: "active-local" })).toEqual(new Set());
+  });
+
+  it("does not read unrelated collection identities on repeated checks for an exact-only start", () => {
+    const read = readThread(0, "admitted");
+    const page = read.resources.get("read")!.state.page;
+    let reads = 0;
+    const entry = page.entries[0]!;
+    page.entries = Array.from({ length: 32 }, (_, index) => ({
+      ...entry, row: { ...entry.row, get ref() { reads++; return { backend: "codex" as const, threadId: `other-${index}` }; } },
     }));
+    const keys = new Set(["codex:thread-0"]);
+    for (let check = 0; check < 8; check++) {
+      expect(settledStartingThreadKeys(keys, read).size).toBe(0);
+    }
+    expect(reads).toBeLessThanOrEqual(32);
   });
 
   function expectLatestProgress(outputs: [string, string], snapshotFirst: boolean) {
@@ -182,10 +254,10 @@ describe("pending thread starts in the list", () => {
         const exact = { ...checkout, key: `directory:${cwd}` };
         const caseVariant = { ...checkout, key: `directory:${checkoutPath.toUpperCase()}` };
 
-        expect(startingThreadHomeDirectoryKey(row!, [unrelated, checkout])).toBe(checkout.key);
-        expect(startingThreadHomeDirectoryKey(row!, [unrelated, project])).toBe(project.key);
-        expect(startingThreadHomeDirectoryKey(row!, [project, exact])).toBe(exact.key);
-        expect(startingThreadHomeDirectoryKey(row!, [caseVariant, checkout])).toBe(checkout.key);
+        expect(indexStartingThreadHomes([unrelated, checkout])(row!)).toBe(checkout.key);
+        expect(indexStartingThreadHomes([unrelated, project])(row!)).toBe(project.key);
+        expect(indexStartingThreadHomes([project, exact])(row!)).toBe(exact.key);
+        expect(indexStartingThreadHomes([caseVariant, checkout])(row!)).toBe(checkout.key);
       },
     ));
   });
@@ -193,9 +265,9 @@ describe("pending thread starts in the list", () => {
   it("leaves a Windows start without a project when case is the only evidence of a match", () => {
     const report = { ...start(0), cwd: "C:/Projects/repo", parentThreadId: undefined };
     const [row] = pendingThreadStartRows([{ start: report }], undefined);
-    expect(startingThreadHomeDirectoryKey(row!, [
+    expect(indexStartingThreadHomes([
       { key: "directory:C:/Projects/Repo", kind: "directory", label: "Repo" },
-    ])).toBeUndefined();
+    ])(row!)).toBeUndefined();
   });
 
   it("keys a peer parent by its machine, and a parent on this machine locally", () => {

@@ -4,13 +4,15 @@ import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/cont
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import {
   FACTORY_PROJECT_PAGE_LIMIT,
-  type FactoryBranchSelection, type FactoryEvidenceSnapshot, type FactoryProjectProjection, type FactoryProjectPullRequest, type FactoryProjectReadRequest,
+  type FactoryBranchSelection, type FactoryChangeSummary, type FactoryEvidenceSnapshot, type FactoryProjectProjection,
+  type FactoryProjectPullRequest, type FactoryProjectReadRequest, type FactoryPullRequestActivity,
   type FactoryReceiptProjection, type FactoryReceiptStatus,
 } from "@pwragent/shared/factory-projection";
 import { parseFactoryWorkItem, type FactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
 import type { GitHubRepoRef } from "../pr-status/git-remote";
+import { repositoryKey } from "../pr-status/forge-tool-contract";
 import { hasWorkflowRunsStillRunning } from "../pr-status/pr-derivations";
 import { isFactoryBranchName, isFactoryIntegrationRef, readFactoryBranch } from "./factory-branch-evidence";
 
@@ -18,13 +20,18 @@ const HOST = "github.com";
 const CHECK_LIMIT = 64;
 const REVIEW_LIMIT = 8;
 const STATUS_MAX_AGE_MS = 60_000;
+const FILE_LIMIT = 100;
+const REPOSITORY_CACHE_LIMIT = 32;
 
-const ROW = "number title state isDraft headRepository { id } headRefOid baseRefOid baseRef { target { oid } }";
+const ROW = "number createdAt title state isDraft headRepository { id } headRefOid baseRefOid baseRef { target { oid } }";
+// Read with the list so every row has a lane before it is opened.
+const ACTIVITY = `author { login } updatedAt additions deletions changedFiles reviewDecision
+        commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }`;
 const PROJECT_QUERY = `query FactoryProject($owner: String!, $name: String!, $limit: Int!) {
   repository(owner: $owner, name: $name) {
-    id nameWithOwner
+    id nameWithOwner createdAt
     pullRequests(first: $limit, states: [OPEN], orderBy: {field: CREATED_AT, direction: DESC}) {
-      nodes { ${ROW} }
+      nodes { ${ROW} ${ACTIVITY} }
       pageInfo { hasNextPage }
     }
   }
@@ -32,10 +39,12 @@ const PROJECT_QUERY = `query FactoryProject($owner: String!, $name: String!, $li
 
 const SELECTION_QUERY = PROJECT_QUERY.replace(
   "$limit: Int!", "$limit: Int!, $number: Int!",
-).replace("id nameWithOwner", `id nameWithOwner
+).replace("id nameWithOwner createdAt", `id nameWithOwner createdAt
     selected: pullRequest(number: $number) {
       ${ROW}
       headRefName baseRefName mergeCommit { oid }
+      additions deletions changedFiles body reviewDecision
+      files(first: ${FILE_LIMIT}) { pageInfo { hasNextPage } nodes { path additions deletions } }
       commits(last: 1) { nodes { commit {
         checkSuites(first: ${CHECK_LIMIT}) { pageInfo { hasNextPage } nodes { status workflowRun { id } } }
         oid statusCheckRollup {
@@ -56,12 +65,14 @@ const SELECTION_QUERY = PROJECT_QUERY.replace(
 
 type RecordValue = Record<string, unknown>;
 type ProjectResolver = (key: string) => Promise<{ path: string; origin?: GitHubRepoRef } | undefined>;
-type CachedStatus = { pr: Pick<PrSummary, "headSha" | "baseSha" | "checkState">; fetchedAt: number };
+type CachedStatus = { pr: Pick<PrSummary, "headSha" | "baseSha" | "checkState" | "lifecycleState" | "reviewState" | "title" | "checksAllSkipped" | "createdAt">; fetchedAt: number };
 
 interface FactoryEvidencePorts {
   resolveProject: ProjectResolver;
+  forgeCache: FactoryForgeCache;
   github: ForgeCiClient["requestGithub"];
-  cachedStatus: (key: string) => CachedStatus | undefined | Promise<CachedStatus | undefined>;
+  cachedStatuses: (keys: readonly string[]) => ReadonlyMap<string, CachedStatus | undefined>
+    | Promise<ReadonlyMap<string, CachedStatus | undefined>>;
   readReview: (id: string) => ThreadReview | undefined;
   now?: () => number;
 }
@@ -119,9 +130,11 @@ function readRequest(value: unknown): FactoryProjectReadRequest & { candidate?: 
   const repository = text(input.repository, 100);
   const limit = input.limit ?? FACTORY_PROJECT_PAGE_LIMIT;
   if (!projectKey?.startsWith("directory:") || !repository || !/^[a-z0-9_.-]+$/i.test(repository)
-    || !positiveInt(limit, FACTORY_PROJECT_PAGE_LIMIT)) requestError();
+    || !positiveInt(limit, FACTORY_PROJECT_PAGE_LIMIT)
+    || (input.refresh !== undefined && typeof input.refresh !== "boolean")) requestError();
+  const refresh = input.refresh === true;
   const candidate = readFactoryBranchSelection(input.candidate);
-  if (input.selection === undefined) return { projectKey, repository, limit, candidate };
+  if (input.selection === undefined) return { projectKey, repository, limit, refresh, candidate };
   const selection = record(input.selection);
   const repositoryId = text(selection.repositoryId, 256);
   const number = selection.number;
@@ -134,7 +147,7 @@ function readRequest(value: unknown): FactoryProjectReadRequest & { candidate?: 
   const baseOid = oid(pair.baseOid);
   if (selection.expected !== undefined && (!headOid || !baseOid || headOid.length !== baseOid.length)) requestError();
   const expected = headOid && baseOid ? { headOid, baseOid } : undefined;
-  return { projectKey, repository, limit, candidate, selection: {
+  return { projectKey, repository, limit, refresh, candidate, selection: {
     repositoryId, number, expected, requiredChecks: [...new Set(requiredChecks)], assessment: assessment(selection.assessment),
   } };
 }
@@ -155,6 +168,72 @@ function prRow(node: RecordValue, repository: FactoryProjectProjection["reposito
     url: `https://${HOST}/${repository.owner}/${repository.name}/pull/${number}`,
     draft: node.isDraft === true,
     firstParty, revision: firstParty ? revision : undefined,
+  };
+}
+
+function count(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+const ROLLUP: Record<string, FactoryPullRequestActivity["checks"]> = {
+  SUCCESS: "passed", FAILURE: "failed", ERROR: "failed", PENDING: "pending", EXPECTED: "pending",
+};
+const REVIEW_DECISION: Record<string, FactoryPullRequestActivity["review"]> = {
+  APPROVED: "approved", CHANGES_REQUESTED: "changes_requested", REVIEW_REQUIRED: "review_required",
+};
+
+function inventoryRow(node: RecordValue, repository: FactoryProjectProjection["repository"]): FactoryProjectPullRequest {
+  const row = prRow(node, repository);
+  const author = text(record(node.author).login, 100);
+  const updatedAt = typeof node.updatedAt === "string" ? Date.parse(node.updatedAt) : Number.NaN;
+  const additions = count(node.additions);
+  const deletions = count(node.deletions);
+  const files = count(node.changedFiles);
+  const commits = record(node.commits).nodes;
+  const commit = Array.isArray(commits) && commits.length === 1 ? record(record(commits[0]).commit) : undefined;
+  const headOid = oid(node.headRefOid);
+  // A rollup reported for another commit says nothing about this head.
+  const checks = !commit || !headOid || oid(commit.oid) !== headOid ? undefined
+    : commit.statusCheckRollup === null ? "absent" : ROLLUP[String(record(commit.statusCheckRollup).state)];
+  const review = REVIEW_DECISION[String(node.reviewDecision)];
+  const activity: FactoryPullRequestActivity = {
+    ...(author ? { author } : {}),
+    ...(Number.isFinite(updatedAt) ? { updatedAt } : {}),
+    ...(additions !== undefined && deletions !== undefined && files !== undefined ? { size: { additions, deletions, files } } : {}),
+    ...(checks ? { checks } : {}),
+    ...(review ? { review } : {}),
+  };
+  return { ...row, activity };
+}
+
+const VISUAL_PROOF = /!\[[^\]]*\]\(\S+\)|<(?:img|video)\s|https:\/\/github\.com\/user-attachments\/assets\/|https:\/\/(?!github\.com\/[^/\s]+\/[^/\s]+\/(?:blob|tree)\/)\S+\.(?:png|jpe?g|gif|webp|mp4|mov|webm)\b/i;
+
+/**
+ * The PR body shows an image or a recording: a Markdown image, an img or video
+ * tag, or a linked image or video. A link to a file in a repository is not one.
+ */
+export function hasVisualProof(body: unknown): boolean {
+  return typeof body === "string" && VISUAL_PROOF.test(body.slice(0, 65_536));
+}
+
+function changeSummary(node: RecordValue): FactoryChangeSummary | undefined {
+  const page = record(node.files);
+  if (!Array.isArray(page.nodes)) return undefined;
+  const files = page.nodes.slice(0, FILE_LIMIT).flatMap((raw) => {
+    const file = record(raw);
+    const filePath = text(file.path, 4096);
+    const additions = count(file.additions);
+    const deletions = count(file.deletions);
+    return filePath && additions !== undefined && deletions !== undefined ? [{ path: filePath, additions, deletions }] : [];
+  });
+  const changedFiles = count(node.changedFiles) ?? files.length;
+  return {
+    files,
+    truncated: record(page.pageInfo).hasNextPage !== false || files.length < changedFiles,
+    additions: count(node.additions) ?? files.reduce((sum, file) => sum + file.additions, 0),
+    deletions: count(node.deletions) ?? files.reduce((sum, file) => sum + file.deletions, 0),
+    changedFiles,
+    visualProof: hasVisualProof(node.body),
   };
 }
 
@@ -249,9 +328,229 @@ function cacheReceipt(cached: CachedStatus | undefined, revision: { headOid: str
   return { ...receipt, status: conflict ? "conflict" : "current" };
 }
 
-/** All rows, revision facts and provider receipts come from one bounded admitted read. */
+type Repository = FactoryProjectProjection["repository"] & { id: string };
+type Selection = NonNullable<FactoryProjectReadRequest["selection"]>;
+type InventoryRow = ReturnType<typeof readInventoryRow>;
+
+function githubTimestamp(value: unknown): number | undefined {
+  const time = typeof value === "string" ? Date.parse(value) : Number.NaN;
+  return Number.isFinite(time) ? time : undefined;
+}
+
+function readInventoryRow(node: RecordValue, repository: Repository) {
+  return { pr: inventoryRow(node, repository), head: oid(node.headRefOid), createdAt: githubTimestamp(node.createdAt) };
+}
+
+const noChecks = { checks: [], checkContextsComplete: false, checksTruncated: false, checkRollup: undefined };
+const noReviews = { reviews: [], reviewCoverage: "unobserved" as const };
+
+function readDetail(node: RecordValue, repository: Repository, selection: Selection) {
+  const row = readInventoryRow(node, repository);
+  const { pr } = row;
+  if (pr.number !== selection.number) throw new Error("GitHub returned a different PR than requested.");
+  return {
+    row, headRef: text(node.headRefName, 256), baseRef: text(node.baseRefName, 256),
+    checks: pr.revision ? checkObservations(node, pr.revision.headOid, pr.url) : noChecks,
+    reviews: pr.revision ? reviewObservations(node, pr.revision.headOid, pr.url) : noReviews,
+    change: pr.firstParty && pr.revision ? changeSummary(node) : undefined,
+    mergeCommitOid: pr.firstParty && pr.lifecycle === "merged" ? oid(record(node.mergeCommit).oid) : undefined,
+  };
+}
+
+type Detail = {
+  value: ReturnType<typeof readDetail> | null;
+  observedAt: number;
+  sampledAt: number;
+  listed?: InventoryRow;
+};
+type Inventory = {
+  repository: Repository;
+  rows: InventoryRow[];
+  truncated: boolean;
+  observedAt: number;
+  sampledAt: number;
+  createdAt?: number;
+};
+type Observation = { inventory: Inventory; detail?: Detail };
+type CachedDetail = Detail & { order: number; checksInvalidated?: true };
+type RepositoryCache = { inventory: Inventory; order: number; details: Map<number, CachedDetail> };
+
+function putBounded<K, V>(map: Map<K, V>, key: K, value: V, capacity: number) {
+  map.delete(key);
+  map.set(key, value);
+  if (map.size > capacity) map.delete(map.keys().next().value!);
+}
+
+/** Provider observations shared by Factory windows and operator reads for this owner. */
+export class FactoryForgeCache {
+  private readonly repositories = new Map<string, RepositoryCache>();
+  private readonly pending = new Map<string, Promise<RepositoryCache>>();
+  private order = 0;
+
+  get(key: string) {
+    const entry = this.repositories.get(key);
+    if (entry) putBounded(this.repositories, key, entry, REPOSITORY_CACHE_LIMIT);
+    return entry;
+  }
+
+  fetch(key: string, selection: Selection | undefined, guarded: boolean, load: () => Promise<Observation>): Promise<RepositoryCache> {
+    const requestKey = JSON.stringify([key, selection?.repositoryId, selection?.number, guarded]);
+    const pending = this.pending.get(requestKey);
+    if (pending) return pending;
+    const order = ++this.order;
+    const request = load().then(({ inventory, detail }) => {
+      const current = this.repositories.get(key);
+      const sameRepository = current?.inventory.repository.id === inventory.repository.id;
+      if (current && !sameRepository && current.order > order) return current;
+      const details = current && sameRepository ? current.details : new Map<number, CachedDetail>();
+      const entry = current && sameRepository && current.order > order
+        ? { ...current, details } : { inventory, order, details };
+      // Latch changes as pages arrive, even when nobody has the drawer open.
+      for (const row of entry.inventory.rows) {
+        const cached = details.get(row.pr.number);
+        if (cached && entry.order > cached.order) invalidateChecks(cached, row.head, row.pr.activity?.checks);
+      }
+      if (selection && detail && (entry.details.get(selection.number)?.order ?? 0) <= order) {
+        const cached: CachedDetail = { ...detail, order };
+        const listed = entry.order > order && entry.inventory.rows.find(({ pr }) => pr.number === selection.number);
+        // A newer page can have observed a rerun while this detail was in flight.
+        if (listed && listed.head && listed.head === cached.value?.row.head) cached.checksInvalidated = true;
+        putBounded(entry.details, selection.number, cached, FACTORY_PROJECT_PAGE_LIMIT);
+      }
+      putBounded(this.repositories, key, entry, REPOSITORY_CACHE_LIMIT);
+      return entry;
+    }).finally(() => this.pending.delete(requestKey));
+    this.pending.set(requestKey, request);
+    return request;
+  }
+}
+
+function repositoryError(): never {
+  throw new Error("The selected project repository could not be confirmed by GitHub.");
+}
+
+async function observeGithub(
+  ports: FactoryEvidencePorts, remote: GitHubRepoRef, selection: Selection | undefined, now: () => number,
+): Promise<Observation> {
+  const sampledAt = now();
+  const response = record(await ports.github({ ...remote, provider: "github" }, {
+    path: "", graphql: true,
+    allowMissingSelectedPullRequest: selection !== undefined,
+    body: {
+      query: selection ? SELECTION_QUERY : PROJECT_QUERY,
+      variables: { owner: remote.owner, name: remote.repo, limit: FACTORY_PROJECT_PAGE_LIMIT, ...(selection ? { number: selection.number } : {}) },
+    },
+  }));
+  const data = record(record(response.data).repository);
+  const id = text(data.id, 256);
+  const fullName = text(data.nameWithOwner, 101 + remote.owner.length);
+  const name = fullName?.split("/")[1];
+  if ((Array.isArray(response.errors) && response.errors.length > 0)
+    || !id || !name || fullName?.toLowerCase() !== `${remote.owner}/${remote.repo}`.toLowerCase()
+    || (selection && id !== selection.repositoryId)) repositoryError();
+
+  const repository = { host: HOST, id, owner: remote.owner, name } as const;
+  const observedAt = now();
+  const page = record(data.pullRequests);
+  const morePullRequests = record(page.pageInfo).hasNextPage;
+  if (!Array.isArray(page.nodes) || (selection && data.selected === null && typeof morePullRequests !== "boolean")) {
+    throw new Error("GitHub returned an invalid project PR list.");
+  }
+  const rows = page.nodes.slice(0, FACTORY_PROJECT_PAGE_LIMIT).map((node) => readInventoryRow(record(node), repository));
+  return {
+    inventory: {
+      repository, observedAt, sampledAt, createdAt: githubTimestamp(data.createdAt),
+      rows,
+      truncated: morePullRequests !== false || page.nodes.length > FACTORY_PROJECT_PAGE_LIMIT,
+    },
+    detail: selection ? {
+      observedAt, sampledAt,
+      value: data.selected === null ? null : readDetail(record(data.selected), repository, selection),
+      listed: rows.find(({ pr }) => pr.number === selection.number),
+    } : undefined,
+  };
+}
+
+function statusKey(repository: Repository, number: number) {
+  return buildPullRequestStatusKey({ provider: HOST, org: repository.owner, repo: repository.name, number });
+}
+
+/** The slug can outlive a repository. A status must fit the verified repository's lifetime. */
+function scopedStatus(inventory: Inventory, row: InventoryRow | undefined, status: CachedStatus | undefined) {
+  if (!status || inventory.createdAt === undefined || status.fetchedAt < inventory.createdAt) return undefined;
+  const prCreatedAt = status.pr.createdAt;
+  if (prCreatedAt !== undefined && (prCreatedAt < inventory.createdAt
+    || (row?.createdAt !== undefined && prCreatedAt !== row.createdAt))) return undefined;
+  if (row?.createdAt !== undefined && status.fetchedAt < row.createdAt) return undefined;
+  return status;
+}
+
+function currentStatus(status: CachedStatus | undefined, sampledAt: number) {
+  // A merge for this PR is irreversible. Other facts are ordered by their samples.
+  return status?.pr.lifecycleState && (status.pr.lifecycleState === "merged" || status.fetchedAt > sampledAt)
+    ? status : undefined;
+}
+
+function matchesRevision(expected: InventoryRow | undefined, known: CachedStatus | undefined, detail: Detail) {
+  const head = oid(known?.pr.headSha) ?? expected?.head;
+  const base = expected?.pr.revision?.baseOid;
+  if (!detail.value) return expected?.head === detail.listed?.head && base === detail.listed?.pr.revision?.baseOid;
+  const { row } = detail.value;
+  return (!head || head === row.head)
+    && (!expected?.head || expected.pr.firstParty === row.pr.firstParty)
+    && (!base || !row.pr.firstParty || base === row.pr.revision?.baseOid)
+    && (!known?.pr.lifecycleState || known.pr.lifecycleState === row.pr.lifecycle);
+}
+
+const OWNER_CHECKS = {
+  passing: "passed", failing: "failed", pending: "pending", unknown: undefined,
+} as const;
+
+function canonicalizeRow({ pr, head }: InventoryRow, status: CachedStatus | undefined): FactoryProjectPullRequest {
+  if (!status) return pr;
+  const observed = status.pr;
+  const statusHead = oid(observed.headSha);
+  const headMoved = !!statusHead && statusHead !== head;
+  const activity = pr.activity;
+  const checks = observed.checkState && statusHead
+    ? observed.checksAllSkipped ? undefined : OWNER_CHECKS[observed.checkState]
+    : headMoved ? undefined : activity?.checks;
+  // The registry stores GitHub's recorded baseRefOid. Factory compares against
+  // the live baseRef target, which can advance independently of that value.
+  const base = pr.revision?.baseOid;
+  const revision = !pr.firstParty ? undefined : !headMoved ? pr.revision
+    : statusHead && base && statusHead.length === base.length ? { headOid: statusHead, baseOid: base } : null;
+  return {
+    ...pr, revision, title: observed.title ?? pr.title,
+    lifecycle: observed.lifecycleState ?? pr.lifecycle,
+    draft: observed.reviewState ? observed.reviewState === "draft" : pr.draft,
+    activity: { ...activity, checks, ...(headMoved ? { size: undefined, review: undefined } : {}) },
+  };
+}
+
+function invalidateChecks(detail: CachedDetail, head: string | undefined, checks: FactoryPullRequestActivity["checks"]) {
+  const original = detail.value?.row;
+  if (original && head && head === original.head && checks !== original.pr.activity?.checks) detail.checksInvalidated = true;
+}
+
+function detailChecks(detail: CachedDetail, pr: FactoryProjectPullRequest, cache: FactoryReceiptProjection | undefined) {
+  const value = detail.value!;
+  if (!detail.checksInvalidated && (cache?.status === "conflict" || pr.activity?.checks === value.row.pr.activity?.checks)) {
+    return value.checks;
+  }
+  // Keep the latest aggregate while withholding the superseded contexts.
+  const rollup = pr.activity?.checks === "failed" ? "FAILURE" : pr.activity?.checks === "pending" ? "PENDING" : undefined;
+  return { ...noChecks, checkRollup: rollup };
+}
+
+function registryStatus(
+  inventory: Inventory, row: InventoryRow | undefined, sampledAt: number, status: CachedStatus | undefined,
+) {
+  return currentStatus(scopedStatus(inventory, row, status), sampledAt);
+}
+
 export async function collectFactoryProject(value: unknown, ports: FactoryEvidencePorts): Promise<FactoryProjectProjection> {
-  const { projectKey, repository: name, limit = FACTORY_PROJECT_PAGE_LIMIT, selection, candidate: requestedBranch } = readRequest(value);
+  const { projectKey, repository: name, limit = FACTORY_PROJECT_PAGE_LIMIT, refresh, selection, candidate: requestedBranch } = readRequest(value);
   const project = await ports.resolveProject(projectKey);
   const remote = project?.origin;
   if (!project || !remote || remote.host !== HOST || remote.owner.includes("/") || remote.repo.toLowerCase() !== name.toLowerCase()) requestError();
@@ -265,66 +564,109 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
     inventory: "unobserved", pullRequests: [], truncated: false, candidate,
   };
 
-  const response = record(await ports.github({ ...remote, provider: "github" }, {
-    path: "", graphql: true,
-    allowMissingSelectedPullRequest: selection !== undefined,
-    body: {
-      query: selection ? SELECTION_QUERY : PROJECT_QUERY,
-      variables: { owner, name, limit, ...(selection ? { number: selection.number } : {}) },
-    },
-  }));
-  const data = record(record(response.data).repository);
-  const id = text(data.id, 256);
-  const fullName = text(data.nameWithOwner, 101 + owner.length);
-  const canonicalName = fullName?.split("/")[1];
-  if ((Array.isArray(response.errors) && response.errors.length > 0)
-    || !id || !canonicalName || fullName?.toLowerCase() !== `${owner.toLowerCase()}/${name.toLowerCase()}`
-    || (selection && id !== selection.repositoryId)) {
-    throw new Error("The selected project repository could not be confirmed by GitHub.");
+  const key = repositoryKey({ ...remote, provider: "github" });
+  const readStatuses = ({ inventory, details }: RepositoryCache) => {
+    const numbers = new Set(inventory.rows.slice(0, limit).map(({ pr }) => pr.number));
+    for (const number of details.keys()) numbers.add(number);
+    if (selection) numbers.add(selection.number);
+    return ports.cachedStatuses([...numbers].map((number) => statusKey(inventory.repository, number)));
+  };
+  let entry = ports.forgeCache.get(key);
+  if (selection && entry && entry.inventory.repository.id !== selection.repositoryId) repositoryError();
+  let statuses: Awaited<ReturnType<FactoryEvidencePorts["cachedStatuses"]>> | undefined;
+  let detail = selection && entry?.details.get(selection.number);
+  let retry: { inventory: Inventory; listed?: InventoryRow; status: CachedStatus; sampledAt: number } | undefined;
+  if (selection && detail && entry && !refresh) {
+    const { inventory } = entry;
+    statuses = await readStatuses(entry);
+    const listed = inventory.rows.find(({ pr }) => pr.number === selection.number);
+    const sampledAt = listed ? inventory.sampledAt : detail.sampledAt;
+    const status = registryStatus(inventory, listed ?? detail.value?.row, sampledAt, statuses.get(statusKey(inventory.repository, selection.number)));
+    if (!matchesRevision(listed, status, detail)
+      && (entry.order > detail.order || (status?.fetchedAt ?? 0) > detail.observedAt)) {
+      if (status) retry = { inventory, listed, status, sampledAt };
+      detail = undefined;
+    }
   }
-
-  const repository = { host: HOST, id, owner, name: canonicalName } as const;
-  const observedAt = now();
-  const page = record(data.pullRequests);
-  const morePullRequests = record(page.pageInfo).hasNextPage;
-  if (!Array.isArray(page.nodes) || (selection && data.selected === null && typeof morePullRequests !== "boolean")) {
-    throw new Error("GitHub returned an invalid project PR list.");
+  if (refresh || !entry || (selection && !detail)) {
+    entry = await ports.forgeCache.fetch(key, selection, !!retry, async () => {
+      const next = await observeGithub(ports, remote, selection, now);
+      // A cache-miss read for an already known revision can lag behind that
+      // observation. Keep the requested subject and cache the unsuccessful read.
+      if (retry && next.detail && !matchesRevision(retry.listed, retry.status, next.detail)) {
+        return { inventory: retry.inventory, detail: { ...next.detail, sampledAt: retry.sampledAt } };
+      }
+      return next;
+    });
+    detail = selection && entry.details.get(selection.number);
+    statuses = undefined;
+  }
+  const { inventory } = entry;
+  const { repository, rows, observedAt } = inventory;
+  if (selection && selection.repositoryId !== repository.id) repositoryError();
+  const canonical = statuses ?? await readStatuses(entry);
+  const statusFor = (number: number) => canonical.get(statusKey(repository, number));
+  const terminalPullRequestNumbers: number[] = [];
+  const page = rows.slice(0, limit);
+  const pullRequests = page.map((row) => {
+    const number = row.pr.number;
+    const status = registryStatus(inventory, row, inventory.sampledAt, statusFor(number));
+    const pr = canonicalizeRow(row, status);
+    const cached = entry.details.get(number);
+    if (cached && status && status.fetchedAt > cached.sampledAt) {
+      invalidateChecks(cached, oid(status.pr.headSha), pr.activity?.checks);
+    }
+    if (pr.lifecycle !== "open") terminalPullRequestNumbers.push(number);
+    return pr;
+  }).filter((pr) => pr.lifecycle === "open");
+  const listedNumbers = new Set(page.map(({ pr }) => pr.number));
+  for (const [number, cached] of entry.details) {
+    const row = cached.value?.row;
+    if (listedNumbers.has(number) || !row) continue;
+    const status = registryStatus(inventory, row, cached.sampledAt, statusFor(number));
+    if (status?.pr.lifecycleState === "merged" || status?.pr.lifecycleState === "closed") terminalPullRequestNumbers.push(number);
+    if (status && status.fetchedAt > cached.sampledAt) {
+      invalidateChecks(cached, oid(status.pr.headSha), canonicalizeRow(row, status).activity?.checks);
+    }
   }
   const result: FactoryProjectProjection = {
     projectKey, repository, authority: { source: "local_owner_github", observedAt },
-    inventory: "observed",
-    pullRequests: page.nodes.slice(0, limit).map((node) => prRow(record(node), repository)),
-    truncated: morePullRequests !== false || page.nodes.length > limit, candidate,
+    inventory: "observed", pullRequests, truncated: inventory.truncated || rows.length > limit, candidate,
+    ...(terminalPullRequestNumbers.length ? { terminalPullRequestNumbers } : {}),
   };
-  if (!selection) return result;
-  if (data.selected === null) return { ...result, selected: { kind: "absent" } };
-  const node = record(data.selected);
-  const pullRequest = prRow(node, repository);
-  if (pullRequest.number !== selection.number) throw new Error("GitHub returned a different PR than requested.");
+  if (!selection || !detail) return result;
+  const listed = rows.find(({ pr }) => pr.number === selection.number);
+  const status = scopedStatus(inventory, listed ?? detail.value?.row, statusFor(selection.number));
+  const current = currentStatus(status, listed ? inventory.sampledAt : detail.sampledAt);
+  if (!matchesRevision(listed, current, detail)) return { ...result, selected: { kind: "revision_changed" } };
+  if (!detail.value) return { ...result, selected: { kind: "absent" } };
+
+  const node = detail.value;
+  const currentActivity = listed && entry.order > detail.order ? listed.pr.activity : node.row.pr.activity;
+  const pullRequest = canonicalizeRow({ ...node.row, pr: { ...node.row.pr, activity: currentActivity } }, current);
   const revision = pullRequest.revision ?? undefined;
-  const checks = revision ? checkObservations(node, revision.headOid, pullRequest.url)
-    : { checks: [], checkContextsComplete: false, checksTruncated: false, checkRollup: undefined };
-  const cache = revision ? cacheReceipt(await ports.cachedStatus(buildPullRequestStatusKey({
-    provider: HOST, org: owner, repo: canonicalName, number: pullRequest.number,
-  })), revision, now(), checks.checkRollup) : undefined;
+  const comparableRollup = !detail.checksInvalidated && status && status.fetchedAt >= detail.sampledAt
+    ? node.checks.checkRollup : undefined;
+  const cache = revision ? cacheReceipt(status, revision, now(), comparableRollup) : undefined;
   const evidence = deriveFactoryEvidence({
-    repositoryId: id, pullRequest, revision, expected: selection.expected,
-    ...checks, requiredChecks: selection.requiredChecks ?? [], cache,
-    ...(revision ? reviewObservations(node, revision.headOid, pullRequest.url) : { reviews: [], reviewCoverage: "unobserved" }),
-    mergeCommitOid: pullRequest.firstParty && pullRequest.lifecycle === "merged" ? oid(record(node.mergeCommit).oid) : undefined,
+    repositoryId: repository.id, pullRequest, revision, expected: selection.expected,
+    ...detailChecks(detail, pullRequest, cache), requiredChecks: selection.requiredChecks ?? [], cache,
+    ...(currentActivity?.review === node.row.pr.activity?.review ? node.reviews : noReviews),
+    mergeCommitOid: node.mergeCommitOid,
     assessment: selection.assessment,
   });
-  if (!candidate) return { ...result, selected: { kind: "observed", evidence } };
+  const observed = { kind: "observed", evidence, change: node.change, observedAt: detail.observedAt } as const;
+  if (!candidate) return { ...result, selected: observed };
   const baseBranch = branch?.baseBranch;
   const anchor = candidate.workItem;
-  if (!pullRequest.firstParty || node.headRefName !== candidate.branch || !baseBranch || node.baseRefName !== baseBranch
+  if (!pullRequest.firstParty || node.headRef !== candidate.branch || !baseBranch || node.baseRef !== baseBranch
     || (anchor.provider === "github" && anchor.kind === "pull_request"
-      && (anchor.repositoryId !== id || anchor.number !== pullRequest.number))) {
+      && (anchor.repositoryId !== repository.id || anchor.number !== pullRequest.number))) {
     return { ...result, candidate: { ...candidate, publication: "mismatch" } };
   }
   const confirmed = revision !== undefined && candidate.headOid === revision.headOid && candidate.baseOid === revision.baseOid;
   return {
-    ...result, selected: { kind: "observed", evidence },
+    ...result, selected: observed,
     candidate: confirmed ? { ...candidate, stage: "published", publication: "confirmed" }
       : { ...candidate, publication: "revision_changed" },
   };

@@ -63,7 +63,7 @@ for (const theme of themes) {
         });
       }, { channel: FACTORY_PROJECT_READ_CHANNEL, repository, revision, rows, checkName }));
       const calls = () => app.electronApp.evaluate(() => Reflect.get(globalThis, "factoryLoadAuditCalls") as (number | null)[]);
-      await factory.getByRole("button", { name: "Read pull requests", exact: true }).click();
+      await factory.getByRole("button", { name: "Refresh pull requests", exact: true }).click();
       const queue = factory.getByRole("region", { name: "Outcomes", exact: true });
       const row = (number: number) => queue.locator(`[data-pr-number="${number}"]`);
       await expect(queue.locator("[data-pr-number]")).toHaveCount(25);

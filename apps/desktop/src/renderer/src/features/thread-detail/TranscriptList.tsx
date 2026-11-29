@@ -97,7 +97,10 @@ import { TranscriptPlan } from "./TranscriptPlan";
 import { TranscriptReview } from "./TranscriptReview";
 import { TranscriptWorkPhaseGroup } from "./TranscriptWorkPhaseGroup";
 import { createTranscriptReadingAnchor } from "./transcript-reading-anchor";
-import { installDisclosureAnchor } from "./transcript-scroll-fit";
+import {
+  installDisclosureAnchor,
+  registerTranscriptBottomGlueDetacher,
+} from "./transcript-scroll-fit";
 import { TranscriptDiff } from "./TranscriptDiff";
 import { TranscriptError } from "./TranscriptError";
 import type { PendingQuestionnaireState } from "./questionnaire";
@@ -1584,6 +1587,18 @@ export function TranscriptList(props: TranscriptListProps) {
 
   const disableBottomGlue = useCallback(() => {
     isGluedToBottomRef.current = false;
+    if (bottomFollowFrameRef.current !== undefined) {
+      cancelAnimationFrame(bottomFollowFrameRef.current);
+      bottomFollowFrameRef.current = undefined;
+    }
+    const snapshot = snapshotRef.current;
+    if (snapshot?.threadId) {
+      savedViewportsRef.current.set(snapshot.threadId, {
+        distanceFromBottom: snapshot.distanceFromBottom,
+        isGluedToBottom: false,
+        scrollTop: snapshot.scrollTop,
+      });
+    }
   }, []);
 
   useEffect(() => {
@@ -1616,6 +1631,7 @@ export function TranscriptList(props: TranscriptListProps) {
       handledLinkedMessageRequestRef.current = requestKey;
       linkedMessageHistoryRequestRef.current = undefined;
       disableBottomGlue();
+      readingAnchor.clear();
       transcriptItemBox(target).scrollIntoView({ behavior: "smooth", block: "center" });
       setHighlightedMessageId(messageId);
       onLinkedMessageHandled?.();
@@ -1646,6 +1662,7 @@ export function TranscriptList(props: TranscriptListProps) {
     onLinkedMessageHandled,
     props.pagination?.hasPreviousPage,
     props.pagination?.previousCursor,
+    readingAnchor,
     requestOlderPage,
   ]);
 
@@ -1860,6 +1877,17 @@ export function TranscriptList(props: TranscriptListProps) {
       if (imageLayoutFrame !== undefined) cancelAnimationFrame(imageLayoutFrame);
     };
   }, [hasScrollContainer, readingAnchor]);
+
+  useLayoutEffect(() => {
+    const container = scrollContainerRef.current;
+    if (!container) {
+      return undefined;
+    }
+    return registerTranscriptBottomGlueDetacher(container, () => {
+      disableBottomGlue();
+      readingAnchor.clear();
+    });
+  }, [disableBottomGlue, hasScrollContainer, readingAnchor]);
 
   // A disclosure the operator clicks stays where it was clicked, whether it
   // was pinned to the top of the pane or was the last row of a transcript

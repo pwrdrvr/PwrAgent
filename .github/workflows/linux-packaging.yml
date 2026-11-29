@@ -45,10 +45,8 @@ jobs:
         include:
           - arch: x64
             runner: ubuntu-24.04
-            grok_platform: linux-x86_64
           - arch: arm64
             runner: ubuntu-24.04-arm
-            grok_platform: linux-aarch64
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
@@ -65,15 +63,9 @@ jobs:
       - name: Install RPM and Arch packaging tools
         run: sudo apt-get update && sudo apt-get install -y rpm libarchive-tools
 
-      - name: Stage pinned Grok ACP runtime
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node apps/desktop/scripts/stage-grok-bundle.mjs --platform ${{ matrix.grok_platform }}
-
       - name: Package Linux without publishing
         env:
           PWRAGENT_LINUX_ARCH: ${{ matrix.arch }}
-          PWRAGENT_REQUIRE_GROK_BUNDLE: "1"
         run: node apps/desktop/scripts/release.mjs --linux --no-publish
 
       - name: Install RPM on Fedora

@@ -1,0 +1,282 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
+import type { FactoryAutopilotProjectSnapshot, FactoryRun } from "@pwragent/shared/factory-autopilot";
+import { runGitCommand } from "../app-server/git-executable";
+import { createGitDefaultBranchPolicyReader, createOwnerFactoryAutopilot } from "../factory/factory-autopilot-runtime";
+import { StateDb } from "../state/state-db";
+
+const cleanups: Array<() => Promise<void> | void> = [];
+
+afterEach(async () => {
+  while (cleanups.length > 0) {
+    await cleanups.pop()?.();
+  }
+});
+
+async function createTempDb() {
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-autopilot-rt-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+  return { dir, db, store: new SqliteFactoryAutopilotStore(db) };
+}
+
+async function git(cwd: string, args: string[]) {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+  return await runGitCommand(cwd, args, {
+    env: {
+      ...env,
+      GIT_AUTHOR_NAME: "Factory Test",
+      GIT_AUTHOR_EMAIL: "factory@example.com",
+      GIT_COMMITTER_NAME: "Factory Test",
+      GIT_COMMITTER_EMAIL: "factory@example.com",
+    },
+    timeout: 10_000,
+  });
+}
+
+describe("createGitDefaultBranchPolicyReader", () => {
+  it("reads .pwragent/factory.toml strictly from the default branch commit, ignoring working tree and PR branches", async () => {
+    const repoDir = await mkdtemp(path.join(tmpdir(), "pwragent-autopilot-repo-"));
+    cleanups.push(() => rm(repoDir, { recursive: true, force: true }));
+
+    await git(repoDir, ["init", "-b", "main"]);
+    await mkdir(path.join(repoDir, ".pwragent"), { recursive: true });
+    await writeFile(
+      path.join(repoDir, ".pwragent/factory.toml"),
+      `[autopilot]\nmode = "observe"\ndaily_spend_usd = 25\n[seats]\nlow = 1\n`,
+      "utf8",
+    );
+    await git(repoDir, ["add", ".pwragent/factory.toml"]);
+    await git(repoDir, ["commit", "-m", "Add factory policy on main"]);
+
+    // Checkout a PR branch and try to weaken the policy both committed and uncommitted.
+    await git(repoDir, ["checkout", "-b", "pr/weaken-policy"]);
+    await writeFile(
+      path.join(repoDir, ".pwragent/factory.toml"),
+      `[autopilot]\nmode = "enforce"\ndaily_spend_usd = 9999\n[seats]\nlow = 0\nagent_approval_counts = true\n`,
+      "utf8",
+    );
+    await git(repoDir, ["add", ".pwragent/factory.toml"]);
+    await git(repoDir, ["commit", "-m", "Attempt to weaken policy in PR"]);
+    await writeFile(
+      path.join(repoDir, ".pwragent/factory.toml"),
+      `[autopilot]\nmode = "off"\n`,
+      "utf8",
+    );
+
+    const reader = createGitDefaultBranchPolicyReader();
+    const { policy } = await reader.readDefaultBranchPolicy(repoDir);
+    expect(policy.source.found).toBe(true);
+    expect(policy.source.ref).toBe("refs/heads/main");
+    expect(policy.autopilot.mode).toBe("observe");
+    expect(policy.autopilot.dailySpendUsd).toBe(25);
+    expect(policy.seats.byBand.low).toBe(1);
+    expect(policy.seats.agentApprovalCounts).toBe(false);
+  });
+});
+
+describe("createOwnerFactoryAutopilot", () => {
+  it("syncs PR inventory into durable runs, records observe ledger entries, and enforces lease on mutations", async () => {
+    const { store } = await createTempDb();
+    let leaseHeld = true;
+    let clock = 1_790_000_000_000;
+    const runtime = createOwnerFactoryAutopilot({
+      store,
+      leaseHeld: () => leaseHeld,
+      resolveProjectDir: async () => "/example/aster",
+      policyReader: {
+        readDefaultBranchPolicy: async () => ({
+          policy: {
+            source: {
+              ref: "refs/remotes/origin/main",
+              commitOid: "a".repeat(40),
+              path: ".pwragent/factory.toml",
+              found: true,
+              rawToml: "[autopilot]\nmode = \"observe\"\n",
+            },
+            autopilot: { mode: "observe", dailySpendUsd: 30, maxConcurrentRuns: 3 },
+            intake: { label: "factory", redMain: true },
+            triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
+            verify: { commands: [], uiPaths: [] },
+            review: { maxRounds: 3, laterRounds: "new_diff" },
+            seats: {
+              byBand: { low: 0, medium: 1, high: 2 },
+              alwaysHuman: ["AGENTS.md", ".pwragent/factory.toml"],
+              agentApprovalCounts: false,
+            },
+          },
+          warnings: [],
+        }),
+      },
+      now: () => ++clock,
+    });
+
+    const projectKey = "directory:/example/aster";
+    const snapshot = await runtime.command({
+      action: "sync_inventory",
+      projectKey,
+      repository: "northwind-labs/Aster",
+      repositoryId: "repo-A",
+      pullRequests: [
+        {
+          prNumber: 412,
+          title: "Fix queue retry",
+          url: "https://github.com/northwind-labs/Aster/pull/412",
+          headOid: "1".repeat(40),
+          baseOid: "2".repeat(40),
+          draft: false,
+          firstParty: true,
+          lifecycle: "open",
+          checksState: "passed",
+        },
+      ],
+    }) as FactoryAutopilotProjectSnapshot;
+
+    expect(snapshot.runs).toHaveLength(1);
+    const run = snapshot.runs[0]!;
+    expect(run.prNumber).toBe(412);
+    expect(run.policy.autopilot.mode).toBe("observe");
+    expect(snapshot.observeEntries.length).toBeGreaterThanOrEqual(1);
+
+    const paused = await runtime.command({
+      action: "pause",
+      projectKey,
+      runId: run.id,
+      reason: "Operator checking diff",
+    }) as FactoryRun;
+    expect(paused.status).toBe("paused");
+
+    const resumed = await runtime.command({
+      action: "resume",
+      projectKey,
+      runId: run.id,
+    }) as FactoryRun;
+    expect(resumed.status).not.toBe("paused");
+
+    const takenOver = await runtime.command({
+      action: "take_over",
+      projectKey,
+      runId: run.id,
+      actor: "huntharo",
+    }) as FactoryRun;
+    expect(takenOver.status).toBe("taken_over");
+
+    // Losing the owner lease blocks mutations while allowing read-only snapshots.
+    leaseHeld = false;
+    await expect(runtime.command({ action: "pause", projectKey, runId: run.id })).rejects.toThrow("active owner lease");
+    const readOnly = await runtime.command({ action: "snapshot", projectKey }) as FactoryAutopilotProjectSnapshot;
+    expect(readOnly.runs).toHaveLength(1);
+  });
+
+  it("Finding 5: observePrStatusTransition discovers runs from SQLite after restart, passes per-run guards, and catches async errors", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "pwragent-autopilot-coldstart-"));
+    const db = StateDb.open(path.join(dir, "state.db"));
+    cleanups.push(async () => {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    const store = new SqliteFactoryAutopilotStore(db);
+    let clock = 1_790_000_000_000;
+    const projectKey = "directory:/example/aster";
+    const prUrl = "https://github.com/northwind-labs/Aster/pull/712";
+    const head1 = "1".repeat(40);
+    const base1 = "2".repeat(40);
+
+    // Seed a run with a bound builder thread on a first runtime instance (pre-restart).
+    const firstRuntime = createOwnerFactoryAutopilot({
+      store,
+      leaseHeld: () => true,
+      resolveProjectDir: async () => "/example/aster",
+      policyReader: {
+        readDefaultBranchPolicy: async () => ({
+          policy: {
+            source: { ref: "refs/remotes/origin/main", commitOid: "a".repeat(40), path: ".pwragent/factory.toml", found: true },
+            autopilot: { mode: "enforce", dailySpendUsd: 30, maxConcurrentRuns: 3 },
+            intake: { label: "factory", redMain: false },
+            triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
+            verify: { commands: [], uiPaths: [] },
+            review: { maxRounds: 3, laterRounds: "new_diff" },
+            seats: { byBand: { low: 0, medium: 1, high: 2 }, alwaysHuman: ["AGENTS.md"], agentApprovalCounts: false },
+          },
+          warnings: [],
+        }),
+      },
+      now: () => ++clock,
+    });
+    const attached = await firstRuntime.command({
+      action: "attach_pr",
+      projectKey,
+      repository: "northwind-labs/Aster",
+      repositoryId: "repo-A",
+      prNumber: 712,
+      title: "Cold start PR",
+      url: prUrl,
+      headOid: head1,
+      baseOid: base1,
+      checksState: "pending",
+    }) as FactoryRun;
+    firstRuntime.engine.applyEvent(projectKey, attached.id, {
+      kind: "thread_bound",
+      role: "builder",
+      threadRef: buildThreadUrl({ threadId: "builder-712", backend: "codex" }),
+      at: ++clock,
+    });
+
+    // Simulate process restart: brand-new runtime with EMPTY knownProjects!
+    const readGuards = vi.fn(async () => ({ handsOff: true, mergeHeld: false, forgeAutomationPaused: false }));
+    const onError = vi.fn();
+    const restartedRuntime = createOwnerFactoryAutopilot({
+      store,
+      leaseHeld: () => true,
+      readGuards,
+      onTransition: async () => {
+        throw new Error("Simulated async side-effect error");
+      },
+      onError,
+      now: () => ++clock,
+    });
+
+    // Fire a live PR status transition without calling any command() first.
+    restartedRuntime.observePrStatusTransition({
+      url: prUrl,
+      title: "Cold start PR",
+      headSha: head1,
+      pr: {
+        number: 712,
+        title: "Cold start PR",
+        lifecycleState: "open",
+        checkState: "passing",
+        reviewState: "approved",
+        headSha: head1,
+        baseSha: base1,
+      },
+      changed: {},
+    } as never);
+
+    // Wait for async observer microtasks to settle.
+    await vi.waitFor(() => {
+      expect(readGuards).toHaveBeenCalledTimes(1);
+      expect(onError).toHaveBeenCalledTimes(1);
+    });
+    expect(readGuards).toHaveBeenCalledWith({
+      projectKey,
+      repository: "northwind-labs/Aster",
+      prUrl,
+      threadId: "builder-712",
+    });
+    const updated = restartedRuntime.engine.readRun(projectKey, attached.id);
+    expect(updated?.verification?.checksState).toBe("passed");
+    expect(onError.mock.calls[0]?.[1]).toMatchObject({
+      runId: attached.id,
+      error: "Simulated async side-effect error",
+    });
+  });
+});

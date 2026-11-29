@@ -566,6 +566,24 @@ describe("sidebar thread card", () => {
     expect(card()).toBeNull();
   });
 
+  it("opens the card's ⋮ menu beside the row's own ⋮, not where the card was", () => {
+    // The card closes as its menu opens. Anchored to the card's button, the
+    // menu floated out over the transcript with nothing under it.
+    renderSidebar({ threads: [thread("a")], onArchiveThread: async () => undefined });
+    const shown = hoverOpen("a");
+    const layout = vi.mocked(HTMLElement.prototype.getBoundingClientRect).getMockImplementation()!;
+    vi.mocked(HTMLElement.prototype.getBoundingClientRect).mockImplementation(function (this: HTMLElement) {
+      if (this.classList.contains("thread-row__overflow-button")) return new DOMRect(400, 130, 26, 24);
+      if (this.classList.contains("sidebar-thread-card__icon")) return new DOMRect(900, 600, 28, 28);
+      return layout.call(this);
+    });
+    fireEvent.click(within(shown).getByRole("button", { name: "More thread actions", hidden: true }));
+    expect(card()).toBeNull();
+    const menu = screen.getByRole("menu");
+    expect({ left: menu.style.left, top: menu.style.top }).toEqual({ left: "400px", top: "158px" });
+    expect(row("a").querySelector(".thread-row__overflow-button")).toHaveAttribute("aria-expanded", "true");
+  });
+
   // Found by the scaling audit: every hover, and every navigation update
   // while a card was up, walked the whole thread list for its sub-threads.
   it("walks no thread list to open a card or keep it current", async () => {

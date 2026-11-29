@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import type {
-  FactoryBranchSelection, FactoryEvidenceSnapshot, FactoryProjectProjection, FactoryProjectReadRequest,
+  FactoryBranchSelection, FactoryChangeSummary, FactoryEvidenceSnapshot, FactoryProjectProjection, FactoryProjectReadRequest,
 } from "@pwragent/shared/factory-projection";
 import type { FactoryScope } from "./FactoryProjectForm";
 import type { FactoryBranchRow, FactoryRevision } from "./factory-board";
@@ -13,8 +13,10 @@ type PrInputs = {
 };
 type PrRead = Pick<PrInputs, "expected" | "checks"> & {
   evidence?: FactoryEvidenceSnapshot;
+  /** The selected PR's changed files and visual proof, the inputs to its landing risk. */
+  change?: FactoryChangeSummary;
   observedAt?: number;
-  unavailable?: "missing" | "mismatch";
+  unavailable?: "missing" | "mismatch" | "revision_changed";
 };
 type Repository = FactoryProjectProjection["repository"];
 type BoardRead = {
@@ -67,8 +69,18 @@ function supersedesRevision(current: FactoryRevision | null | undefined, observe
   return current.headOid !== observed?.headOid || current.baseOid !== observed?.baseOid;
 }
 
-/** Reconcile the displayed page and linked outcome on every new open inventory. */
+/**
+ * Reconcile the displayed page and linked outcome on every new open inventory.
+ * Read evidence survives only while GitHub reports the same check rollup and
+ * review decision for its PR: a newer list must never be outranked by older
+ * evidence of the same head.
+ */
 function withInventory(previous: BoardRead, inventory: FactoryProjectProjection): BoardRead {
+  const before = new Map(previous.inventory?.pullRequests.map((pr) => [pr.number, pr.activity]));
+  const moved = (pr: FactoryProjectProjection["pullRequests"][number]) => {
+    const earlier = before.get(pr.number);
+    return earlier?.checks !== pr.activity?.checks || earlier?.review !== pr.activity?.review;
+  };
   const details = new Map<number, PrRead>();
   let branch = previous.branch;
   const linked = branch?.linked?.pullRequest;
@@ -78,15 +90,16 @@ function withInventory(previous: BoardRead, inventory: FactoryProjectProjection)
     const prior = previous.details.get(pr.number);
     const observed = prior?.evidence?.pullRequest;
     if (prior && observed?.firstParty === pr.firstParty && observed.lifecycle === pr.lifecycle
-      && !supersedesRevision(pr.revision, prior.evidence?.revision)) {
+      && !supersedesRevision(pr.revision, prior.evidence?.revision) && !moved(pr)) {
       details.set(pr.number, prior);
     }
   }
   if (branch && linked) {
     const retainLink = linkedRow
       ? linkedRow.firstParty && linked.lifecycle === linkedRow.lifecycle
-      : inventory.truncated || linked.lifecycle !== "open";
-    if (!retainLink) {
+      : (inventory.truncated || linked.lifecycle !== "open")
+        && !inventory.terminalPullRequestNumbers?.includes(linked.number);
+    if (!retainLink || (linkedRow && moved(linkedRow))) {
       branch = withoutPublication(branch);
     } else if (supersedesRevision(linkedRow?.revision, branch.linked?.revision)) {
       branch = {
@@ -143,8 +156,8 @@ export function useFactoryReads(read: ReadProject) {
     }
   }
 
-  function readScope(scope: FactoryScope, candidate?: FactoryBranchSelection) {
-    return request({ ...scope, candidate }, (before, result) => {
+  function readScope(scope: FactoryScope, candidate?: FactoryBranchSelection, refresh = false) {
+    return request({ ...scope, candidate, ...(refresh ? { refresh } : {}) }, (before, result) => {
       const branch = result.candidate;
       const previous = before.branch;
       if (candidate && branch) {
@@ -160,7 +173,9 @@ export function useFactoryReads(read: ReadProject) {
     });
   }
 
-  function readPr(number: number, compare: boolean, checks?: string[], repositoryId = board?.inventory?.repository.id) {
+  function readPr(number: number, compare: boolean, {
+    checks, repositoryId = board?.inventory?.repository.id, refresh,
+  }: { checks?: string[]; repositoryId?: string; refresh?: boolean } = {}) {
     if (busy.current || !board || !repositoryId) return;
     const verified = verifiedInputs.current;
     const inputs = board.inventory?.repository.id === repositoryId && verified?.repositoryId === repositoryId
@@ -176,16 +191,20 @@ export function useFactoryReads(read: ReadProject) {
     return request({
       ...board.scope,
       candidate: bound?.request,
+      ...(refresh ? { refresh } : {}),
       selection: { repositoryId, number, expected, requiredChecks },
     }, (current, result) => {
       const observed = result.selected?.kind === "observed" ? result.selected.evidence : undefined;
       const next = withInventory(current, result);
       const baseline = expected ?? observed?.revision;
       verifiedInputs.current?.prs.set(number, { expected: baseline, checks: requiredChecks });
+      const detail = result.selected?.kind === "observed" ? result.selected : undefined;
       next.details.set(number, {
-        evidence: observed, observedAt: observed ? result.authority.observedAt : undefined,
+        evidence: observed, observedAt: detail && (detail.observedAt ?? result.authority.observedAt),
+        change: detail?.change,
         expected: baseline, checks: requiredChecks,
-        unavailable: observed ? undefined : result.candidate?.publication === "mismatch" ? "mismatch" : "missing",
+        unavailable: observed ? undefined : result.selected?.kind === "revision_changed" ? "revision_changed"
+          : result.candidate?.publication === "mismatch" ? "mismatch" : "missing",
       });
       if (bound && result.candidate) {
         const candidate = result.candidate;

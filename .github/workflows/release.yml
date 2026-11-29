@@ -314,18 +314,12 @@ jobs:
           node-version: "^24.22.1"
           cache-electron: "true"
 
-      - name: Stage pinned Grok ACP runtime
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node apps/desktop/scripts/stage-grok-bundle.mjs --platform macos-universal
-
       - name: Install Rust targets for the universal MCP stdio relay
         run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
 
       - name: Prepare release stage
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-          PWRAGENT_REQUIRE_GROK_BUNDLE: "1"
         run: node apps/desktop/scripts/release.mjs --prepare-only
 
       - name: Retain darwin-universal debug artifact
@@ -340,15 +334,9 @@ jobs:
           include-hidden-files: true
           retention-days: 30
 
-      - name: Stage pinned Grok ACP runtime for Apple Silicon
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node apps/desktop/scripts/stage-grok-bundle.mjs --platform macos-aarch64
-
       - name: Prepare Apple Silicon release stage
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-          PWRAGENT_REQUIRE_GROK_BUNDLE: "1"
         run: node apps/desktop/scripts/release.mjs --prepare-only --mac-arch=arm64
 
       - name: Retain darwin-arm64 debug artifact
@@ -449,8 +437,6 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
           APPLE_TEAM_ID: T44CNHC4UH
-
-          PWRAGENT_REQUIRE_GROK_BUNDLE: "1"
         run: |
           node apps/desktop/scripts/release.mjs --sign-stage-only --no-publish
           node apps/desktop/scripts/release.mjs --sign-stage-only --no-publish --mac-arch=arm64
@@ -493,10 +479,8 @@ jobs:
       matrix:
         include:
           - builder_arch: x64
-            grok_platform: linux-x86_64
             runner: ubuntu-24.04
           - builder_arch: arm64
-            grok_platform: linux-aarch64
             runner: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
@@ -517,11 +501,6 @@ jobs:
           RELEASE_TAG: ${{ github.ref_name }}
         run: pnpm release:check
 
-      - name: Stage pinned Grok ACP runtime
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node apps/desktop/scripts/stage-grok-bundle.mjs --platform ${{ matrix.grok_platform }}
-
       - name: Install RPM and Arch packaging tools
         run: sudo apt-get update && sudo apt-get install -y rpm libarchive-tools
 
@@ -529,7 +508,6 @@ jobs:
         env:
           RELEASE_TAG: ${{ github.ref_name }}
           PWRAGENT_LINUX_ARCH: ${{ matrix.builder_arch }}
-          PWRAGENT_REQUIRE_GROK_BUNDLE: "1"
         run: node apps/desktop/scripts/release.mjs --linux --no-publish
 
       - name: Retain linux-${{ matrix.builder_arch }} debug artifact
@@ -588,15 +566,9 @@ jobs:
           working-directory: .
           cache-electron: "true"
 
-      - name: Stage pinned Grok ACP runtime
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: node apps/desktop/scripts/stage-grok-bundle.mjs --platform windows-x86_64
-
       - name: Prepare Windows release stage
         env:
           RELEASE_TAG: ${{ github.ref_name }}
-          PWRAGENT_REQUIRE_GROK_BUNDLE: "1"
         run: node apps/desktop/scripts/release.mjs --win --prepare-only
 
       - name: Retain win32-x64 debug artifact
@@ -694,7 +666,6 @@ jobs:
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
-          PWRAGENT_REQUIRE_GROK_BUNDLE: "1"
         run: >-
           node apps/desktop/scripts/release.mjs
           --win --sign-stage-only --no-publish --require-signing

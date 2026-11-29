@@ -438,6 +438,9 @@ const SkillMention = Mention.extend({
 // The composer offers only the marks it can send. Markdown has no underline,
 // so an Underline mark would show formatting the reply silently drops.
 const MarkdownStarterKit = StarterKit.configure({
+  // The class lets the block-gap rule in app.css skip the block after a rule
+  // with a class-keyed sibling selector (see `.composer-tiptap-input__editor`).
+  horizontalRule: { HTMLAttributes: { class: "composer-tiptap-input__hr" } },
   link: false,
   underline: false,
   undoRedo: {

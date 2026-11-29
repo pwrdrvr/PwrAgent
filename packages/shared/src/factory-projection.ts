@@ -7,6 +7,11 @@ export interface FactoryProjectOption {
   key: string;
   label: string;
   path: string;
+  /**
+   * The project's GitHub `origin`, read when the list was built. Absent when
+   * origin is missing or not on github.com. A read still confirms it.
+   */
+  origin?: { owner: string; repository: string };
 }
 
 export interface FactoryProjectReadRequest {
@@ -15,6 +20,8 @@ export interface FactoryProjectReadRequest {
   /** Explicit GitHub repository name of the registered project’s origin. */
   repository: string;
   limit?: number;
+  /** Explicitly refresh the inventory and any selected PR from GitHub. */
+  refresh?: boolean;
   candidate?: FactoryBranchSelection;
   selection?: {
     /** Immutable ID returned by an earlier project read. */
@@ -50,6 +57,33 @@ export interface FactoryProjectPullRequest {
   firstParty: boolean;
   /** First-party head and target, or null when GitHub could not confirm the pair. */
   revision?: { headOid: string; baseOid: string } | null;
+  /** Present on inventory rows only, never on a selected PR's evidence. */
+  activity?: FactoryPullRequestActivity;
+}
+
+/**
+ * What GitHub reported for an inventory row in the same request as the list.
+ * It sorts the board before any row is opened. It is never clearance.
+ */
+export interface FactoryPullRequestActivity {
+  author?: string;
+  updatedAt?: number;
+  size?: { additions: number; deletions: number; files: number };
+  /** The check rollup of the head commit. Absent when GitHub reported it for another commit. */
+  checks?: "passed" | "failed" | "pending" | "absent";
+  review?: "approved" | "changes_requested" | "review_required";
+}
+
+/** The changed files and visual proof of a selected PR, the inputs to its landing risk. */
+export interface FactoryChangeSummary {
+  files: { path: string; additions: number; deletions: number }[];
+  /** GitHub listed more files than one read returns. */
+  truncated: boolean;
+  additions: number;
+  deletions: number;
+  changedFiles: number;
+  /** The PR body shows an image or a recording. */
+  visualProof: boolean;
 }
 
 export type FactoryReceiptStatus =
@@ -104,8 +138,11 @@ export interface FactoryProjectProjection {
   /** Bounded newest-open-PR snapshot. One row never triggers another read. */
   inventory: "observed" | "unobserved";
   pullRequests: FactoryProjectPullRequest[];
+  /** Confirmed terminal PRs are omitted from the open page, even when it is truncated. */
+  terminalPullRequestNumbers?: number[];
   truncated: boolean;
-  selected?: { kind: "observed"; evidence: FactoryEvidenceSnapshot } | { kind: "absent" };
+  selected?: { kind: "observed"; evidence: FactoryEvidenceSnapshot; change?: FactoryChangeSummary; observedAt?: number }
+    | { kind: "absent" | "revision_changed" };
   candidate?: FactoryBranchProjection;
 }
 

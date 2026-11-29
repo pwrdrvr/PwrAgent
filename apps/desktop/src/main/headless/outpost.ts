@@ -49,6 +49,10 @@ export async function handleOutpostCommand(services: Services, method: string, p
       if (!services.factoryStanding) throw new Error("Factory standing authority requires the operator's active owner profile.");
       return services.factoryStanding.command(params);
     }
+    case "factory-autopilot": {
+      if (!services.factoryAutopilot) throw new Error("Factory Autopilot requires the operator's active owner profile.");
+      return services.factoryAutopilot.command(params);
+    }
     case "factory-board": return services.service.readFactoryProject(params);
     case "start-thread": return registry.startThread(params as Parameters<typeof registry.startThread>[0]);
     case "register-directory": {

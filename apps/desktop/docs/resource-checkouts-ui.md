@@ -28,8 +28,9 @@ work.
 
 ## Entry points and gating
 
-The local profile menu exposes Resources once the owner serves
-`openResourceCheckoutsWindow`. The popout reads through these optional
+**View → Resources** appears once the owner serves resource checkouts; a
+waiting thread's context rail and the Continue After dialog also open it
+through `openResourceCheckoutsWindow`. The popout reads through these optional
 `DesktopApi` methods (`lib/desktop-api.ts`):
 
 ```ts
@@ -39,8 +40,7 @@ performResourceCheckoutAction?: (request: ResourceCheckoutActionRequest) => Prom
 ```
 
 `createDesktopResourceCheckoutsSource` returns `null` when any of them is
-missing. The profile menu places **Resources** under Usage Activity. It
-opens or focuses one native utility window without covering the thread
+missing. The menu row opens or focuses one native utility window without covering the thread
 window. A stored view from the earlier in-window explorer opens the thread
 view. Clicking a holder opens that thread in the primary window.
 

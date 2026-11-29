@@ -98,6 +98,7 @@ export function StartingThreadRow(props: {
         nested ? " thread-row-shell--nested" : ""
       }`}
       data-starting-thread={creation.selectionKey}
+      data-starting-thread-key={creation.threadKey}
       role="listitem"
       style={
         nested && props.nestedDepth! > 1
@@ -192,9 +193,33 @@ export function selectUnlandedStartingThreads<Entry extends PendingSidebarRow>(
   );
 }
 
+export function startingThreadIsSelected(entry: PendingSidebarRow, selectionKey: string | undefined): boolean {
+  return selectionKey !== undefined && (selectionKey === entry.selectionKey || selectionKey === entry.threadKey);
+}
+
 export type StartingTrayEntry =
   | { kind: "thread"; thread: NavigationThreadSummary }
   | { kind: "starting"; creation: PendingSidebarRow; depth: number };
+
+export function indexStartingSubthreads(creations: readonly PendingSidebarRow[]) {
+  const byParent = new Map<string, { creation: PendingSidebarRow; order: number }[]>();
+  creations.forEach((creation, order) => {
+    const parentKey = creation.parentThreadKey;
+    if (!parentKey) return;
+    const entry = { creation, order };
+    const siblings = byParent.get(parentKey);
+    if (siblings) siblings.push(entry);
+    else byParent.set(parentKey, [entry]);
+  });
+  return (trayKey: string, childKeys: readonly string[]): PendingSidebarRow[] => {
+    if (!byParent.size) return [];
+    const matches = [...byParent.get(trayKey) ?? []];
+    for (const key of childKeys) {
+      for (const entry of byParent.get(key) ?? []) matches.push(entry);
+    }
+    return matches.sort((left, right) => left.order - right.order).map(({ creation }) => creation);
+  };
+}
 
 /**
  * Interleave starting sub-threads into a tray where their threads will land.
@@ -212,32 +237,47 @@ export function interleaveStartingSubthreads(params: {
   depthOf: (threadKey: string) => number;
   creations: readonly PendingSidebarRow[];
 }): StartingTrayEntry[] {
-  const entries: StartingTrayEntry[] = params.subtree.map((thread) => ({ kind: "thread", thread }));
-  const keyOf = (entry: StartingTrayEntry): string | undefined =>
-    entry.kind === "thread" ? threadSummaryIdentityKey(entry.thread) : undefined;
-  const depthOfEntry = (entry: StartingTrayEntry): number =>
-    entry.kind === "thread" ? params.depthOf(threadSummaryIdentityKey(entry.thread)) : entry.depth;
-  // Past `index` and every deeper row under it.
-  const endOfSubtree = (index: number): number => {
-    const depth = depthOfEntry(entries[index]!);
-    let end = index + 1;
-    while (end < entries.length && depthOfEntry(entries[end]!) > depth) end += 1;
-    return end;
-  };
+  if (!params.creations.length) return params.subtree.map((thread) => ({ kind: "thread", thread }));
+  const positions = new Map<string, number>();
+  const depths: number[] = [];
+  const ends: number[] = [];
+  const open: number[] = [];
+  params.subtree.forEach((thread, index) => {
+    const key = threadSummaryIdentityKey(thread);
+    const depth = params.depthOf(key);
+    while (open.length && depths[open.at(-1)!]! >= depth) ends[open.pop()!] = index;
+    open.push(index);
+    depths.push(depth);
+    if (!positions.has(key)) positions.set(key, index);
+  });
+  for (const index of open) ends[index] = params.subtree.length;
+  const insertions = new Map<number, Extract<StartingTrayEntry, { kind: "starting" }>[]>();
   for (const creation of params.creations) {
     const parentKey = creation.parentThreadKey;
     if (!parentKey) continue;
-    const parentIndex = parentKey === params.trayKey
-      ? -1
-      : entries.findIndex((entry) => keyOf(entry) === parentKey);
-    if (parentKey !== params.trayKey && parentIndex < 0) continue;
-    const depth = parentIndex < 0 ? 1 : depthOfEntry(entries[parentIndex]!) + 1;
-    const sourceIndex = creation.sourceThreadKey && creation.sourceThreadKey !== parentKey
-      ? entries.findIndex((entry, index) =>
-        index > parentIndex && keyOf(entry) === creation.sourceThreadKey && depthOfEntry(entry) === depth)
-      : -1;
-    const at = sourceIndex >= 0 ? endOfSubtree(sourceIndex) : parentIndex + 1;
-    entries.splice(at, 0, { kind: "starting", creation, depth });
+    const parentIndex = parentKey === params.trayKey ? -1 : positions.get(parentKey);
+    if (parentIndex === undefined) continue;
+    const depth = parentIndex < 0 ? 1 : depths[parentIndex]! + 1;
+    const source = creation.sourceThreadKey && creation.sourceThreadKey !== parentKey
+      ? positions.get(creation.sourceThreadKey) : undefined;
+    const at = source !== undefined && source > parentIndex && depths[source] === depth
+      ? ends[source]! : parentIndex + 1;
+    const entry = { kind: "starting", creation, depth } as const;
+    const bucket = insertions.get(at);
+    if (bucket) bucket.push(entry);
+    else insertions.set(at, [entry]);
   }
+  const entries: StartingTrayEntry[] = [];
+  // Deeper starts are still inside any shallower source subtree ending at
+  // this boundary. At the same depth, a later insertion precedes its peers.
+  const emit = (index: number) => {
+    const bucket = insertions.get(index);
+    if (bucket) for (const entry of bucket.reverse().sort((left, right) => right.depth - left.depth)) entries.push(entry);
+  };
+  params.subtree.forEach((thread, index) => {
+    emit(index);
+    entries.push({ kind: "thread", thread });
+  });
+  emit(params.subtree.length);
   return entries;
 }

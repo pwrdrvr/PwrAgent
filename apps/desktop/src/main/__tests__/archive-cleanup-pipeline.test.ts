@@ -141,10 +141,11 @@ function build(active: AppServerThreadSummary[], target = codexThread({ id: "tar
   // Reads and writes below are contrived, so no filesystem admission is needed.
   // Real-store concurrency tests exercise the shared-profile mutation lock.
   vi.spyOn(claudeStore, "withMutation").mockImplementation(async (_id, work) => await work());
+  const purgeWhenIdle = vi.fn(async (_isIdle: () => boolean) => {});
   const registry = createDesktopBackendRegistry({ codexClient: client as never, overlayStore: store as never,
     claudeBackendOptions: { store: claudeStore },
     archiveCleanupCheckpointStore: checkpoint, runtimeInstanceId: "cleanup-fixture", resolveLiveProfileRuntimeInstanceIds: () => ["cleanup-fixture"],
-    worktreeArchiveService: { archive: archiveWorktree } as never, threadTitleGenerationService: null });
+    worktreeArchiveService: { archive: archiveWorktree, dependencyTrash: { purgeWhenIdle } } as never, threadTitleGenerationService: null });
   registries.push(registry);
   const events: AgentEvent[] = [];
   const completion = new Promise<AgentEvent>((resolve) => {
@@ -153,7 +154,7 @@ function build(active: AppServerThreadSummary[], target = codexThread({ id: "tar
       if (event.notification.method === "thread/archiveCleanup/completed") resolve(event);
     });
   });
-  return { registry, client, counts, events, overlays, store, claudeStore, archiveWorktree, completion, removedWorktrees };
+  return { registry, client, counts, events, overlays, store, claudeStore, archiveWorktree, completion, removedWorktrees, purgeWhenIdle };
 }
 
 function buildArchiveBurst(active: AppServerThreadSummary[], targets: AppServerThreadSummary[], history: AppServerThreadSummary[] = [], checkpoint?: Pick<ArchiveCleanupCheckpointStore, "save" | "recover">) {
@@ -206,6 +207,26 @@ function buildRepair() {
 }
 
 describe("archive cleanup pipeline", () => {
+  it("hands off dependency deletion when the final archive job settles", async () => {
+    vi.useFakeTimers();
+    const targets = ["first", "last"].map((id) => codexThread({ id, linkedDirectories: [{
+      id, kind: "worktree", label: "repo", path: "/contrived/repo", worktreePath: `/contrived/${id}`,
+    }] }));
+    const fixture = buildArchiveBurst([], targets);
+    const handoffs: Array<{ completed: number; idle: boolean }> = [];
+    fixture.purgeWhenIdle.mockImplementation(async (isIdle) => {
+      const completed = registryLog.info.mock.calls.filter(([message]) => message === "archive cleanup completed").length;
+      handoffs.push({ completed, idle: isIdle() });
+    });
+    await Promise.all(targets.map((thread) => fixture.registry.archiveThread({
+      backend: "codex", threadId: thread.id, backgroundCleanup: true,
+    })));
+    expect(handoffs).toEqual([]);
+    await drivePacer(fixture.registry, fixture.finished);
+    await yieldToEventLoop();
+    expect(handoffs).toEqual([{ completed: targets.length, idle: true }]);
+  });
+
   it("returns the owning inventory's blocker identities and names with a shared checkout", async () => {
     vi.useFakeTimers();
     await fc.assert(fc.asyncProperty(fc.uniqueArray(fc.uuid(), { minLength: 1, maxLength: 4 }), async (ids) => {

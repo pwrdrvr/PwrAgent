@@ -175,16 +175,24 @@ describe("TranscriptList", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Edited 1 file · 2 edits" }));
-    const patchToggles = screen.getAllByRole("button", { name: "Edited rules.md" });
+    const patchToggles = screen.getAllByRole("button", { name: "Edited /work/rules.md" });
     expect(patchToggles).toHaveLength(2);
     fireEvent.click(patchToggles[0]!);
     fireEvent.click(patchToggles[1]!);
-    expect(screen.getByText(/draft rule/)).toBeInTheDocument();
-    expect(screen.getByText(/final rule/)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        (_, element) => element?.tagName === "CODE" && /draft rule/.test(element.textContent ?? ""),
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        (_, element) => element?.tagName === "CODE" && /final rule/.test(element.textContent ?? ""),
+      ),
+    ).toBeInTheDocument();
   });
 
   it("does not offer an edit expansion that only repeats its heading", () => {
-    render(
+    const { container } = render(
       <TranscriptList
         entries={[{
           type: "activity", id: "edit-without-patch", summary: "Edited rules.md",
@@ -200,8 +208,10 @@ describe("TranscriptList", () => {
         onLoadOlder={async () => undefined}
       />,
     );
-    expect(screen.getByText("Edited rules.md")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Edited rules.md" })).not.toBeInTheDocument();
+    expect(container.querySelector(".transcript-activity__label")).toHaveTextContent(
+      "Edited /work/rules.md",
+    );
+    expect(screen.queryByRole("button", { name: "Edited /work/rules.md" })).not.toBeInTheDocument();
   });
 
   it.each([false, true])("copies the full error with history present: %s", async (hasHistory) => {
@@ -3632,12 +3642,15 @@ Implementation notes remain in a readable bubble.`;
 
     fireEvent.click(toggle);
 
-    expect(screen.getByText("Update useThreadSessionState.ts")).toBeInTheDocument();
+    const detailToggle = screen.getByRole("button", {
+      name: /Update \/repo\/apps\/desktop\/src\/renderer\/src\/lib\/useThreadSessionState\.ts/i,
+    });
+    expect(detailToggle).toBeInTheDocument();
     expect(screen.getAllByText("-2")[0]).toBeInTheDocument();
     expect(screen.getAllByText("+1")[0]).toBeInTheDocument();
     expect(screen.queryByText("function messageMatchesOptimisticEntry(")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /Update useThreadSessionState.ts/i }));
+    fireEvent.click(detailToggle);
 
     expect(screen.getByText("function messageMatchesOptimisticEntry(")).toBeInTheDocument();
   });
@@ -3720,6 +3733,8 @@ Implementation notes remain in a readable bubble.`;
         onLoadOlder={async () => undefined}
       />
     );
+
+    fireEvent.click(screen.getByRole("button", { name: "Edited 1 file · Ran 1 command" }));
 
     const transcriptText = document.body.textContent ?? "";
     const firstActivityIndex = transcriptText.indexOf("Used 2 tools");
@@ -4443,8 +4458,11 @@ Implementation notes remain in a readable bubble.`;
 
     fireEvent.click(screen.getByRole("button", { name: /Edited 1 file/i }));
 
-    expect(screen.getByText("Update TranscriptList.tsx")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /Update TranscriptList.tsx/i }));
+    const detailToggle = screen.getByRole("button", {
+      name: /Update \/repo\/apps\/desktop\/src\/renderer\/src\/features\/thread-detail\/TranscriptList\.tsx/i,
+    });
+    expect(detailToggle).toBeInTheDocument();
+    fireEvent.click(detailToggle);
 
     expect(screen.getByText("const b = 2;")).toBeInTheDocument();
     expect(screen.getByText("const c = 3;")).toBeInTheDocument();
@@ -5738,6 +5756,95 @@ Implementation notes remain in a readable bubble.`;
     expect(onViewportChange).toHaveBeenLastCalledWith(expect.objectContaining({ isGluedToBottom: true }));
   });
 
+  it("cancels a pending bottom-follow animation frame when bottom-glue is disabled", () => {
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 1;
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      const id = nextFrameId++;
+      frames.set(id, callback);
+      return id;
+    });
+    const cafSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+      frames.delete(id);
+    });
+    try {
+      scrollHeight = 720;
+      render(
+        <TranscriptList
+          entries={[{ type: "message", id: "tail", role: "assistant", text: "Latest reply" }]}
+          loading={false}
+          loadingMore={false}
+          threadId="cancel-raf"
+          onLoadOlder={async () => undefined}
+        />,
+      );
+      const list = screen.getByRole("list");
+      expect(frames.size).toBeGreaterThan(0);
+
+      fireEvent.wheel(list, { deltaY: -10 });
+
+      expect(cafSpy).toHaveBeenCalled();
+      expect(frames.size).toBe(0);
+    } finally {
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+    }
+  });
+
+  it("detaches bottom-glue before markdown fragment links scroll while content grows", () => {
+    scrollHeight = 720;
+    const onViewportChange = vi.fn();
+    const originalScrollIntoView = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "scrollIntoView",
+    );
+    const view = render(
+      <TranscriptList
+        entries={[
+          {
+            type: "message",
+            id: "doc",
+            role: "assistant",
+            text: "## Overview\n\nEarlier text.\n\n[Jump to overview](#overview)",
+          },
+        ]}
+        loading={false}
+        loadingMore={false}
+        threadId="markdown-fragment-glue"
+        onLoadOlder={async () => undefined}
+        onViewportChange={onViewportChange}
+      />,
+    );
+    const list = screen.getByRole("list");
+    list.scrollTop = 480;
+    fireEvent.scroll(list);
+
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      writable: true,
+      value: vi.fn(() => {
+        scrollHeight = 840;
+        list.scrollTop = 40;
+        fireEvent.scroll(list);
+      }),
+    });
+    try {
+      fireEvent.click(screen.getByRole("link", { name: "Jump to overview" }));
+
+      expect(list.scrollTop).toBe(40);
+      view.unmount();
+      expect(onViewportChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({ scrollTop: 40, isGluedToBottom: false }),
+      );
+    } finally {
+      if (originalScrollIntoView) {
+        Object.defineProperty(HTMLElement.prototype, "scrollIntoView", originalScrollIntoView);
+      } else {
+        delete (HTMLElement.prototype as Partial<HTMLElement>).scrollIntoView;
+      }
+    }
+  });
+
   it("keeps the bottom pinned when the transcript viewport shrinks without user scroll", () => {
     const entries = Array.from({ length: 18 }, (_, index) => ({
       type: "message" as const,
@@ -6390,7 +6497,12 @@ Implementation notes remain in a readable bubble.`;
     expect(screen.getByRole("group", { name: "Pending approval" })).toBeInTheDocument();
     expect(screen.getByText(/File: \/Users\/fixture-user\/fixtureuser_rocks\.txt/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Hide diff/ })).toBeInTheDocument();
-    expect(screen.getByText(/new dumb sentence/)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        (_, element) =>
+          element?.tagName === "CODE" && /new dumb sentence/.test(element.textContent ?? ""),
+      ),
+    ).toBeInTheDocument();
   });
 
   it("does not render an empty diff disclosure for a placeholder file add", () => {

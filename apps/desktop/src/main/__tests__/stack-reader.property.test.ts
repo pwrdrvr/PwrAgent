@@ -1632,6 +1632,8 @@ describe("stack checkout demand", () => {
     const sandbox = await mkdtemp(path.join(os.tmpdir(), "pwragent-stack-shared-inventory-"));
     const primary = path.join(sandbox, "primary");
     const sibling = path.join(sandbox, "sibling");
+    const lookupEntered = Promise.withResolvers<void>();
+    const secondReaderJoined = Promise.withResolvers<void>();
     const releaseLookup = Promise.withResolvers<void>();
     const start = vi.spyOn(gitSubprocessDiagnostics, "startGit");
     try {
@@ -1640,35 +1642,53 @@ describe("stack checkout demand", () => {
       git(primary, "worktree", "add", "-b", "sibling", sibling);
       await writeCatalog(primary, "shared");
       const reader = new StackReader();
-      const observations = [new StackReadObservation(), new StackReadObservation()];
-      let siblingWitnesses = 0;
-      for (const observation of observations) {
-        const witness = observation.hints.checkoutIdentity.bind(observation.hints);
-        observation.hints.checkoutIdentity = async (cwd) => {
-          const result = await witness(cwd);
-          if (cwd === sibling && result) siblingWitnesses++;
-          return result;
-        };
-      }
+      const first = new StackReadObservation({}, { source: "publication" });
+      const second = new StackReadObservation({ priority: () => PR_METADATA_PRIORITY.selected }, { source: "pr-watch" });
+      const readShared = SharedPrMetadataRead.prototype.read;
+      const shared = vi.spyOn(SharedPrMetadataRead.prototype, "read").mockImplementation(function (
+        this: SharedPrMetadataRead<unknown>, demand,
+      ) {
+        const reading = readShared.call(this, demand);
+        if (demand === second.inventoryDemand) secondReaderJoined.resolve();
+        return reading;
+      });
       const runGitCommand = gitExecutable.runGitCommand;
+      let lookupBlocked = false;
       const run = vi.spyOn(gitExecutable, "runGitCommand").mockImplementation(async (cwd, args, options) => {
-        if (cwd === sibling && args[0] === "rev-parse") await releaseLookup.promise;
+        if (!lookupBlocked && cwd === sibling && args[0] === "rev-parse") {
+          lookupBlocked = true;
+          lookupEntered.resolve();
+          await releaseLookup.promise;
+        }
         return await runGitCommand(cwd, args, options);
       });
       const rows = [row(primary, "primary"), row(sibling, "sibling")];
-      const reads = Promise.allSettled(observations.map((observation) => reader.read(rows, [], [primary], undefined, observation)));
+      const read = (observation: StackReadObservation) => reader.read(rows, [], [primary], undefined, observation);
+      // The first request owns the sibling lookup while the higher-priority
+      // reader joins it. A shared launch has exactly one initiating source.
+      const reads = Promise.allSettled([
+        read(first).finally(lookupEntered.resolve),
+        lookupEntered.promise.then(() => read(second)).finally(secondReaderJoined.resolve),
+      ]);
       try {
-        await vi.waitFor(() => expect(siblingWitnesses).toBe(2));
-        await runPrMetadataProcess(async () => {});
+        await secondReaderJoined.promise;
+        expect(lookupBlocked).toBe(true);
+        const firstRead = shared.mock.calls.findIndex(([demand]) => demand === first.inventoryDemand);
+        const secondRead = shared.mock.calls.findIndex(([demand]) => demand === second.inventoryDemand);
+        expect(firstRead).toBeGreaterThanOrEqual(0);
+        expect(secondRead).toBeGreaterThan(firstRead);
+        expect(shared.mock.contexts[secondRead]).toBe(shared.mock.contexts[firstRead]);
         releaseLookup.resolve();
         expect((await reads).map(({ status }) => status)).toEqual(["fulfilled", "fulfilled"]);
-        const checkoutStarts = (cwd: string) => start.mock.calls.filter(([path, args]) => path === cwd && args[0] === "rev-parse").length;
-        expect(checkoutStarts(primary)).toBe(2);
-        expect(checkoutStarts(sibling)).toBe(1);
+        const checkoutSources = (cwd: string) => start.mock.calls.filter(([directory, [verb], purpose]) =>
+          directory === cwd && verb === "rev-parse" && purpose === "stack-checkout").map(([, , , source]) => source);
+        expect(checkoutSources(primary)).toEqual(["publication", "pr-watch"]);
+        expect(checkoutSources(sibling)).toEqual(["publication"]);
       } finally {
         releaseLookup.resolve();
         await reads;
         run.mockRestore();
+        shared.mockRestore();
       }
     } finally {
       start.mockRestore();

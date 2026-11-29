@@ -45,6 +45,7 @@ import type {
   DesktopAppearanceTheme,
 } from "@pwragent/shared/contracts/settings";
 import { expect, test, type Locator, type Page } from "./fixtures/electron-test";
+import { clickApplicationMenuItem } from "./fixtures/application-menu";
 import { launchElectronApp } from "./fixtures/electron-app";
 import {
   factoryBranch, factoryReviewId, factoryWorktreePath, fillFactoryBranch, openFactoryBoard, seedFactoryBoard,
@@ -633,11 +634,10 @@ registerSharedAudit({
     const row = factory.getByRole("region", { name: "Outcomes", exact: true })
       .getByRole("button", { name: /^fix\/keyboard-focus\b/ });
     await expect(row).toBeVisible();
-    const picker = factory.getByText("Project and evidence source", { exact: true });
-    if (!await picker.evaluate((summary) => summary.closest("details")?.open)) await picker.click();
-    await expect(factory.getByRole("button", { name: "Refresh projects", exact: true })).toBeVisible();
+    await factory.getByRole("button", { name: "Project: Aster", exact: true }).click();
+    await expect(factory.getByRole("dialog", { name: "Project picker", exact: true })).toBeVisible();
     await scan(factory, "Factory board and project picker");
-    await picker.click();
+    await factory.keyboard.press("Escape");
     await row.click();
     const drawer = factory.getByRole("complementary");
     await expect(drawer.getByRole("heading", { name: factoryBranch, exact: true })).toBeFocused();
@@ -1352,10 +1352,9 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
       });
       try {
         const mainWindow = app.window;
-        const profile = mainWindow.getByRole("button", { name: /^Open PwrAgent profile menu:/ });
-        await profile.click();
+        await expect(mainWindow.getByRole("button", { name: /^Open PwrAgent profile menu:/ })).toBeVisible();
         const opened = app.electronApp.waitForEvent("window");
-        await mainWindow.getByTestId("profile-menu-resources").click();
+        await clickApplicationMenuItem(app.electronApp, "View", "Resources");
         const window = await opened;
         const resources = window.getByRole("region", { name: "Resources", exact: true });
         const row = (resourceId: string) => resources.locator(`li[data-resource-id="${resourceId}"]`);
@@ -1558,8 +1557,8 @@ for (const { colorTheme, darkTheme, lightTheme, theme } of AUDIT_APPEARANCES) {
           await runAxe(window, "Resources inspector, pending registration");
         });
 
-        await profile.click();
-        await mainWindow.getByTestId("profile-menu-resources").click();
+        await mainWindow.bringToFront();
+        await clickApplicationMenuItem(app.electronApp, "View", "Resources");
         expect(app.electronApp.windows().filter((page) => page.url().endsWith("#resources"))).toEqual([window]);
         await expect(mainWindow.getByRole("region", { name: "Resources", exact: true })).toHaveCount(0);
       } finally {

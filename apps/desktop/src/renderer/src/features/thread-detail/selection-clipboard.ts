@@ -213,7 +213,10 @@ function cloneSelectedNode(node: Node, range: Range): Node | null {
     return document.createTextNode(`$${mathSource(node)}$`);
   }
 
-  if (node.getAttribute("aria-hidden") === "true") {
+  if (
+    node.getAttribute("aria-hidden") === "true"
+    || node.classList.contains("transcript-codeblock__header")
+  ) {
     return null;
   }
 

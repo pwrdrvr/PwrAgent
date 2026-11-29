@@ -3269,8 +3269,10 @@ describe("Composer", () => {
       />
     );
 
-    expect(screen.getByText(unavailableReason)).toBeInTheDocument();
-    expect(screen.getByText(unavailableReason)).toHaveClass("composer__meta--error");
+    const reason = screen.getByText(unavailableReason);
+    expect(reason).toBeInTheDocument();
+    expect(reason.closest(".composer__band")).not.toBeNull();
+    expect(reason.closest(".composer__queued--unavailable")).toHaveClass("composer__queued--failed");
   });
 
   it("does not label pending configuration as an unavailable backend", () => {

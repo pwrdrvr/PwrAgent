@@ -8,7 +8,7 @@ import { detectUsageSpendAlerts } from "../app-server/usage-spend-alerts";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import * as gitDiscovery from "../settings/git-discovery";
 import { suggestedSlackAppName } from "../messaging/messaging-settings-domain";
-import { managedGrokBuildsEnabledForRuntime, readDesktopSettingsConfig, retireLegacyDesktopSettings } from "../settings/desktop-config";
+import { readDesktopSettingsConfig, retireLegacyDesktopSettings } from "../settings/desktop-config";
 import {
   MemoryDesktopSecretStore,
   type DesktopSecretStore,
@@ -17,6 +17,7 @@ import { readBootstrapAppearance } from "../settings/appearance-bootstrap";
 import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
 import { DesktopConfigStore } from "../settings/config-store/desktop-config-store";
 import { CodexDiscoveryCoordinator } from "../codex-discovery-coordinator";
+import type { ManagedCodexRuntime } from "../codex-managed-runtime";
 import { StateDb } from "../state/state-db";
 import { DurableConfigSnapshotStore } from "../storage/durable-config-snapshot-store";
 import { createTempStateDb } from "./sqlite-test-utils";
@@ -2970,6 +2971,117 @@ describe("DesktopSettingsService", () => {
     configStore.dispose();
   });
 
+  it.each([
+    { installation: "already installed", background: false, switchTrack: false },
+    { installation: "installed in the background", background: true, switchTrack: false },
+    { installation: "installed after a track switch", background: true, switchTrack: true },
+  ])(
+    "uses the current managed track when a Prerelease build is $installation",
+    async ({ background, switchTrack }) => {
+      const configPath = path.join(createTempRoot(), "config.toml");
+      fs.writeFileSync(configPath, [
+        "[models.codex]",
+        "managed_builds = true",
+        'managed_build_channel = "prerelease"',
+        "",
+      ].join("\n"));
+      const makeRuntime = (version: string, channel: "latest" | "prerelease"): ManagedCodexRuntime => {
+        const tag = `pwragent-v${version}`;
+        const root = path.join(process.env.PWRAGENT_HOME!, "agents", "codex", "versions", tag);
+        return {
+          appServerCommand: path.join(root, "codex-app-server"),
+          codeModeHostCommand: path.join(root, "codex-code-mode-host"),
+          command: path.join(root, "codex"),
+          metadata: {
+            asset: `pwragent-codex-${version}-test.tar.gz`,
+            channel,
+            checkedAt: 1,
+            installedAt: 1,
+            repository: "pwrdrvr/codex",
+            schemaVersion: 1,
+            sha256: "a".repeat(64),
+            tag,
+            version,
+          },
+        };
+      };
+      const previous = makeRuntime("0.163.0-pwragent.1", "latest");
+      const update = makeRuntime("0.171.0-pwragent.5", "prerelease");
+      fs.mkdirSync(path.dirname(previous.command), { recursive: true });
+      fs.writeFileSync(previous.command, "fixture", { mode: 0o755 });
+      const configStore = new DesktopConfigStore({ configPath });
+      configStore.recordProviderDiscovery("codex", {
+        candidates: [{ command: previous.command, source: "config", version: previous.metadata.version }],
+        selectedCommand: previous.command,
+        selectedVersion: previous.metadata.version,
+      });
+      const discover = vi.fn(async (command?: string) => {
+        const runtime = command === update.command ? update : previous;
+        return {
+          candidates: [{
+            command: runtime.command, source: "config" as const,
+            executable: true, selected: true, version: runtime.metadata.version,
+          }],
+          selectedCommand: runtime.command,
+        };
+      });
+      let finishUpdate: ((runtime: ManagedCodexRuntime) => Promise<void>) | undefined;
+      const firstInstall = Promise.withResolvers<ManagedCodexRuntime>();
+      const ensureManaged = vi.fn(async (options: {
+        onBackgroundUpdate?: (runtime: ManagedCodexRuntime) => Promise<void>;
+      }) => {
+        finishUpdate = options.onBackgroundUpdate;
+        return await firstInstall.promise;
+      });
+      const service = new DesktopSettingsService({
+        configPath, configStore, env: {}, secretStore: new MemoryDesktopSecretStore(),
+        ensureManagedCodexRuntime: ensureManaged,
+        retainCachedCodexCommand: vi.fn(async () => undefined),
+        codexDiscoveryCoordinator: { discover, invalidate: vi.fn(), resolve: vi.fn() },
+      });
+      const changes = vi.fn(async () => (await service.resolveCodexCommand()).command);
+      const stop = service.watchManagedCodexRuntime(changes);
+      try {
+        const startup = service.refreshStartupDiscovery(issueProviderDiscoveryPermit("startup"));
+        await expect(service.resolveCodexCommand()).resolves.toMatchObject({ command: previous.command });
+        firstInstall.resolve(background ? previous : update);
+        await startup;
+        expect(ensureManaged).toHaveBeenCalledWith(expect.objectContaining({
+          channel: "prerelease",
+          checkMode: "ttl",
+        }));
+        if (background) {
+          await expect(service.resolveCodexCommand()).resolves.toMatchObject({ command: previous.command });
+          const completeStartupUpdate = finishUpdate;
+          if (switchTrack) {
+            await service.writeConfigPatchTargeted(
+              { models: { codex: { managedBuildChannel: "latest" } } },
+              issueProviderDiscoveryPermit("settings-user-action"),
+            );
+          }
+          await completeStartupUpdate?.(update);
+        }
+
+        const expected = switchTrack ? previous : update;
+        await expect(service.resolveCodexCommand()).resolves.toMatchObject({ command: expected.command });
+        if (switchTrack) {
+          expect(changes).not.toHaveBeenCalled();
+        } else {
+          expect(changes).toHaveBeenCalledExactlyOnceWith({ enabled: true, reason: "update", runtime: update });
+          await expect(changes.mock.results[0]?.value).resolves.toBe(update.command);
+        }
+        const snapshot = await service.readSettingsProjection();
+        expect(snapshot.runtime.tokenMiser?.managedCodex).toMatchObject({ version: expected.metadata.version });
+        expect(snapshot.models.codex.discovery.selectedCommand).toBe(expected.command);
+        expect(configStore.read("providers").codex.lastKnownGood?.selectedCommand).toBe(expected.command);
+      } finally {
+        stop();
+        configStore.dispose();
+        fs.rmSync(previous.command, { force: true });
+      }
+    },
+  );
+
   it("does not start a managed Codex update from a passive observer", async () => {
     const configPath = path.join(createTempRoot(), "config.toml");
     fs.writeFileSync(configPath, [
@@ -4647,55 +4759,32 @@ describe("DesktopSettingsService", () => {
     expect(snapshot.acpAgents.gemini.enabled).toBe(true);
   });
 
-  it("defaults managed Grok builds on and round-trips the opt-out", async () => {
+  it("retires legacy Grok fork managed-build keys after the 1.6 series", () => {
     const root = createTempRoot();
     const configPath = path.join(root, "config.toml");
-    const service = new DesktopSettingsService({
+    fs.writeFileSync(
       configPath,
-      env: {},
-      secretStore: new MemoryDesktopSecretStore(),
-    });
+      [
+        "[acp_agents.grok]",
+        "enabled = true",
+        "managed_builds = false",
+        'managed_build_channel = "prerelease"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
 
-    expect((await service.readSettingsProjection()).acpAgents.grok.managedBuilds).toBe(true);
-
-    const packagedDefault = new DesktopSettingsService({
-      configPath: path.join(root, "packaged-config.toml"),
-      defaultManagedGrokBuilds: false,
-      env: {},
-      secretStore: new MemoryDesktopSecretStore(),
-    });
-    expect(
-      (await packagedDefault.readSettingsProjection()).acpAgents.grok.managedBuilds,
-    ).toBe(false);
-
-    await service.writeConfigPatchTargeted({
-      acpAgents: { grok: { managedBuilds: false } },
-    });
-
-    const tomlOnDisk = fs.readFileSync(configPath, "utf8");
-    expect(tomlOnDisk).toContain("[acp_agents.grok]");
-    expect(tomlOnDisk).toContain("managed_builds = false");
-    expect((await service.readSettingsProjection()).acpAgents.grok.managedBuilds).toBe(false);
-  });
-
-  it("suppresses managed Grok builds only for unpackaged E2E runtimes", () => {
-    const config = {
-      acpAgents: { grok: { managedBuilds: true } },
-    } as Parameters<typeof managedGrokBuildsEnabledForRuntime>[0];
-    const e2eEnv = { PWRAGENT_E2E: "1" };
-
-    expect(managedGrokBuildsEnabledForRuntime(config, {
-      env: e2eEnv,
-      isPackaged: false,
-    })).toBe(false);
-    expect(managedGrokBuildsEnabledForRuntime(config, {
-      env: e2eEnv,
-      isPackaged: true,
-    })).toBe(true);
-    expect(managedGrokBuildsEnabledForRuntime(config, {
-      env: {},
-      isPackaged: false,
-    })).toBe(true);
+    expect(retireLegacyDesktopSettings(configPath, "1.6.9").changed).toBe(false);
+    const retired = retireLegacyDesktopSettings(configPath, "1.7.0");
+    expect(retired.changed).toBe(true);
+    expect(retired.retired).toEqual(expect.arrayContaining([
+      "acp_agents.grok.managed_builds",
+      "acp_agents.grok.managed_build_channel",
+    ]));
+    const after = fs.readFileSync(configPath, "utf8");
+    expect(after).toContain("enabled = true");
+    expect(after).not.toContain("managed_builds");
+    expect(after).not.toContain("managed_build_channel");
   });
 
   it("sets CODEX_HOME for the selected Codex auth profile", () => {
@@ -4791,7 +4880,6 @@ describe("DesktopSettingsService", () => {
         })),
       },
       configPath,
-      defaultManagedGrokBuilds: true,
       ensureManagedCodexRuntime,
       env: {},
       resolveActiveManagedGrokCommand,
@@ -4831,7 +4919,6 @@ describe("DesktopSettingsService", () => {
     );
     const service = new DesktopSettingsService({
       configPath,
-      defaultManagedGrokBuilds: true,
       env: {},
       secretStore: new MemoryDesktopSecretStore(),
     });
@@ -4865,7 +4952,6 @@ describe("DesktopSettingsService", () => {
     );
     const service = new DesktopSettingsService({
       configPath,
-      defaultManagedGrokBuilds: true,
       env: {},
       resolveActiveManagedGrokCommand,
       secretStore: new MemoryDesktopSecretStore(),
@@ -4900,7 +4986,6 @@ describe("DesktopSettingsService", () => {
     );
     const service = new DesktopSettingsService({
       configPath,
-      defaultManagedGrokBuilds: true,
       env: {},
       resolveActiveManagedGrokCommand,
       secretStore: new MemoryDesktopSecretStore(),

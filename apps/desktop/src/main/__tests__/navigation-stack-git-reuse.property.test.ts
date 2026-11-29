@@ -12,6 +12,7 @@ import {
   type PrSummary,
 } from "@pwragent/shared/contracts/navigation";
 import { buildDirectorySummaries } from "@pwragent/shared/directory-navigation";
+import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD } from "@pwragent/shared/navigation-query-events";
 import { STACK_DETAIL_REUSE_MS } from "@pwragent/shared/stacks/stack-status";
 import { NavigationDirectoryScope } from "@pwragent/owner-core/navigation-directory-scope";
 import type { NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
@@ -19,7 +20,7 @@ import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import * as gitExecutable from "../app-server/git-executable";
 import { appendViewerNavigationPins } from "../app-server/navigation-viewer-pins";
 import { NavigationQueryStore } from "../app-server/navigation-query-store";
-import { gitSubprocessDiagnostics, type GitSubprocessPurpose } from "../diagnostics/git-subprocess-diagnostics";
+import { gitSubprocessDiagnostics, type GitSubprocessPurpose, type StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
 import { GitUserRefreshBudget } from "../git-info/read-cache";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
@@ -49,6 +50,7 @@ vi.mock("../windows-job-launcher-path", () => ({ windowsJobLauncherPath: () => m
 import { getDesktopBackendRegistry } from "../app-server/backend-registry";
 import {
   loadLocalNavigationQueryIndex,
+  loadSidebarNavigationQueryIndex,
   projectSelectedStackLayers,
   readNavigationStackLayers,
 } from "../app-server/navigation-query-source";
@@ -57,6 +59,7 @@ type GitLaunchRecord = {
   cwd: string;
   args: string[];
   purpose: GitSubprocessPurpose;
+  stackCheckoutSource?: StackCheckoutSource;
   failed?: boolean;
 };
 
@@ -337,10 +340,10 @@ async function createRealGitSidebarFixture(catalogCount: number) {
 
   const launches: GitLaunchRecord[] = [];
   const originalStartGit = gitSubprocessDiagnostics.startGit;
-  const startGitSpy = vi.spyOn(gitSubprocessDiagnostics, "startGit").mockImplementation((cwd, args, purpose) => {
-    const launch: GitLaunchRecord = { cwd, args: [...args], purpose: purpose ?? "unspecified" };
+  const startGitSpy = vi.spyOn(gitSubprocessDiagnostics, "startGit").mockImplementation((cwd, args, purpose, stackCheckoutSource) => {
+    const launch: GitLaunchRecord = { cwd, args: [...args], purpose: purpose ?? "unspecified", stackCheckoutSource };
     launches.push(launch);
-    const finish = originalStartGit.call(gitSubprocessDiagnostics, cwd, args, purpose);
+    const finish = originalStartGit.call(gitSubprocessDiagnostics, cwd, args, purpose, stackCheckoutSource);
     return (failed) => {
       launch.failed = failed;
       finish(failed);
@@ -406,6 +409,48 @@ describe("desktop sidebar background stack Git reuse", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.restoreAllMocks();
+  });
+
+  it.each(["sidebar", "selected-detail"] as const)("attributes live %s checkout launches to the requesting navigation route", async (source) => {
+    const fixture = await createRealGitSidebarFixture(1);
+    const ref = { backend: "codex", threadId: "bound-parent" } as const;
+    try {
+      if (source === "sidebar") {
+        const reconciled = Promise.withResolvers<void>();
+        fixture.registry.publishLocalEvent = async ({ notification }) => {
+          if (notification.method === "navigation/invalidated"
+            && (notification.params as { sourceMethod?: string })?.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) {
+            reconciled.resolve();
+          }
+        };
+        const completed = Promise.withResolvers<Awaited<ReturnType<StackReader["read"]>>>();
+        const read = StackReader.prototype.read;
+        const projection = vi.spyOn(StackReader.prototype, "read").mockImplementation(function (this: StackReader, ...args) {
+          const result = read.apply(this, args);
+          void result.then(completed.resolve, completed.reject);
+          return result;
+        });
+        try {
+          const readSidebar = () => loadSidebarNavigationQueryIndex({
+            registry: fixture.registry, callerReason: "renderer-navigation-query", includeStacks: true,
+          });
+          if ((await readSidebar()).coverage?.state === "checking") {
+            await reconciled.promise;
+            expect((await readSidebar()).coverage?.state).toBe("complete");
+          }
+          expect((await completed.promise).stacks).toHaveLength(1);
+        } finally {
+          projection.mockRestore();
+        }
+      } else {
+        expect((await readNavigationStackLayers(ref)).count).toBe(1);
+      }
+      const launches = fixture.launches.filter(({ purpose }) => purpose === "stack-checkout");
+      expect(launches.length).toBeGreaterThan(0);
+      expect(new Set(launches.map(({ stackCheckoutSource }) => stackCheckoutSource))).toEqual(new Set([source]));
+    } finally {
+      await fixture.cleanup();
+    }
   });
 
   it.each([

@@ -1,5 +1,6 @@
 import { lstat, stat } from "node:fs/promises";
 import path from "node:path";
+import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import {
   REBUILDABLE_OUTPUT_NAMES,
   type ThreadMaintenanceWorkspace,
@@ -15,6 +16,15 @@ export type MaintenanceWorkspaceInspection =
   | { keep: string }
   | { keep?: undefined; workspace: ThreadMaintenanceWorkspace };
 
+export type MaintenanceWorkspaceGitMetadata = {
+  gitDirectory: string;
+  head: string;
+};
+
+export type MaintenanceWorkspaceWithGitInspection =
+  | { keep: string }
+  | { keep?: undefined; workspace: ThreadMaintenanceWorkspace; git?: MaintenanceWorkspaceGitMetadata };
+
 /**
  * Reads one checkout the way a reviewed archive will treat it. It measures the
  * same files a recovery snapshot stages (tracked changes and untracked files
@@ -26,6 +36,17 @@ export async function inspectMaintenanceWorkspace(
   cwd: string,
   options: { signal: AbortSignal; limitBytes: number; rebuildableOutputIsClean: boolean },
 ): Promise<MaintenanceWorkspaceInspection> {
+  const inspected = await inspectMaintenanceWorkspaceWithGit(cwd, options);
+  return inspected.keep !== undefined ? { keep: inspected.keep } : { workspace: inspected.workspace };
+}
+
+/** Same inspection as `inspectMaintenanceWorkspace`, also returning the Git
+ * metadata observed during this pass so callers like hibernation can avoid
+ * repeating identical `rev-parse` probes on the same checkout. */
+export async function inspectMaintenanceWorkspaceWithGit(
+  cwd: string,
+  options: { signal: AbortSignal; limitBytes: number; rebuildableOutputIsClean: boolean },
+): Promise<MaintenanceWorkspaceWithGitInspection> {
   try {
     await stat(cwd);
   } catch (error) {
@@ -33,36 +54,61 @@ export async function inspectMaintenanceWorkspace(
     throw error;
   }
   const git = async (args: string[]) => (await runGitCommand(cwd, args, { signal: options.signal, timeout: 15_000 })).stdout;
-  let metadata: string;
+  let gitDirectory: string;
+  let commonDirectory: string;
+  let head: string | undefined;
   try {
-    // One Git invocation observes this checkout's layout. This value belongs
-    // only to this inspection, never a later review/admission/removal boundary.
-    metadata = await git(["rev-parse", "--path-format=absolute", "--is-inside-work-tree", "--absolute-git-dir", "--git-common-dir"]);
+    // One Git invocation observes this checkout's layout and HEAD commit. This
+    // value belongs only to this inspection, never a later boundary.
+    const combined = await git([
+      "rev-parse", "--path-format=absolute", "--is-inside-work-tree", "--absolute-git-dir", "--git-common-dir", "--verify", "--quiet", "HEAD",
+    ]);
+    const fields = combined.trimEnd().split(/\r?\n/);
+    if (fields.length === 4 && isGitObjectId(fields[3]!.trim())) {
+      gitDirectory = fields[1]!.trim();
+      commonDirectory = fields[2]!.trim();
+      head = fields[3]!.trim();
+    } else {
+      const [dir, common, verified] = await Promise.all([
+        git(["rev-parse", "--absolute-git-dir"]),
+        git(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+        git(["rev-parse", "--verify", "--quiet", "HEAD"]),
+      ]);
+      gitDirectory = dir.trim();
+      commonDirectory = common.trim();
+      head = verified.trim();
+    }
   } catch (error) {
     // Archive leaves a folder with no repository at or above it in place.
     // A broken worktree link reports a different message and fails closed.
     if (isOutsideAnyGitRepository(error)) return { workspace: { kind: "notGit" } };
-    throw error;
+    // Unborn HEAD fails `--verify HEAD` while still inside a valid checkout.
+    // Distinguish primary checkouts (inPlace) from linked unborn checkouts.
+    let metadata: string;
+    try {
+      metadata = await git(["rev-parse", "--path-format=absolute", "--is-inside-work-tree", "--absolute-git-dir", "--git-common-dir"]);
+    } catch (layoutError) {
+      if (isOutsideAnyGitRepository(layoutError)) return { workspace: { kind: "notGit" } };
+      throw layoutError;
+    }
+    const fields = metadata.trimEnd().split(/\r?\n/);
+    const [dir, common] = fields.length === 3
+      ? [fields[1]!, fields[2]!]
+      : await Promise.all([
+          git(["rev-parse", "--absolute-git-dir"]),
+          git(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
+        ]);
+    gitDirectory = dir.trim();
+    commonDirectory = common.trim();
   }
   // Archive removes only linked worktrees. A primary checkout stays where it
   // is, so its changes and ignored files are never at risk.
-  const fields = metadata.trimEnd().split("\n");
-  // rev-parse separates path answers with newlines, not NULs. A legal path
-  // containing a newline needs the original separate answers to avoid using
-  // one checkout's admin directory as its common directory (or vice versa).
-  const [gitDirectory, commonDirectory] = fields.length === 3
-    ? [fields[1]!, fields[2]!]
-    : await Promise.all([
-        git(["rev-parse", "--absolute-git-dir"]),
-        git(["rev-parse", "--path-format=absolute", "--git-common-dir"]),
-      ]);
-  if (path.resolve(gitDirectory.trim()) === path.resolve(commonDirectory.trim())) return { workspace: { kind: "inPlace" } };
-  try {
-    await git(["rev-parse", "--verify", "--quiet", "HEAD"]);
-  } catch {
+  if (path.resolve(gitDirectory) === path.resolve(commonDirectory)) return { workspace: { kind: "inPlace" } };
+  if (!head) {
     // An unborn branch has nothing a branch retains and no HEAD to diff.
     return { keep: "No commits yet" };
   }
+  const gitInfo: MaintenanceWorkspaceGitMetadata = { gitDirectory, head };
   const changedOutput = await git(["diff", "--name-only", "-z", "HEAD", "--", "."]);
   const untracked = (await git(["ls-files", "--others", "--exclude-standard", "-z"])).split("\0").filter(Boolean);
   const ignored = (await git(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"]))
@@ -76,7 +122,7 @@ export async function inspectMaintenanceWorkspace(
   if (retained !== "0") return { keep: WORKSPACE_KEEP_REASONS.unretained };
   const rebuildableOutput = rebuildable.size ? [...rebuildable].sort() : undefined;
   const files = new Set([...changedOutput.split("\0").filter(Boolean), ...untracked]);
-  if (!files.size) return { workspace: { kind: "clean", ...(rebuildableOutput ? { rebuildableOutput } : {}) } };
+  if (!files.size) return { workspace: { kind: "clean", ...(rebuildableOutput ? { rebuildableOutput } : {}) }, git: gitInfo };
   if (files.size > MAX_MEASURED_FILES) return { keep: "Too many changed files" };
   const sizes: { path: string; bytes: number }[] = [];
   let bytes = 0;
@@ -97,9 +143,9 @@ export async function inspectMaintenanceWorkspace(
   }
   if (bytes > options.limitBytes) {
     return { workspace: { kind: "overLimit", files: files.size, bytes, limitBytes: options.limitBytes,
-      largest: sizes.sort((a, b) => b.bytes - a.bytes).slice(0, LARGEST_FILES) } };
+      largest: sizes.sort((a, b) => b.bytes - a.bytes).slice(0, LARGEST_FILES) }, git: gitInfo };
   }
-  return { workspace: { kind: "changes", files: files.size, bytes, ...(rebuildableOutput ? { rebuildableOutput } : {}) } };
+  return { workspace: { kind: "changes", files: files.size, bytes, ...(rebuildableOutput ? { rebuildableOutput } : {}) }, git: gitInfo };
 }
 
 /** The rebuildable folder an ignored entry is, as a relative path such as

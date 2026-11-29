@@ -7,7 +7,7 @@ import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/setting
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { ManagedRuntimeProgress } from "../../../../shared/managed-runtime-progress";
 import type { ClaudeSignInControls } from "../notifications/useClaudeSignIn";
-import { grokSignInCommand } from "./acp-agent-copy";
+import { acpSignInCommand } from "./acp-agent-copy";
 import { AGENT_TABS, type AgentTabId } from "./guided-setup/AgentSetupSteps";
 import { useCodexProfileLogin, rowLoginUrl } from "./guided-setup/CodexLoginRow";
 import { useGuidedSetupLauncher } from "./guided-setup/GuidedSetupLauncher";
@@ -17,11 +17,14 @@ import {
   codexSetupStatus,
 } from "./harness-setup-status";
 import { HarnessSetupChecklist, revealSettingsField } from "./HarnessSetupChecklist";
+import { ManagedRuntimeProgressStrip } from "./ManagedRuntimeProgress";
 import { SettingsCopyValue } from "./SettingsCopyValue";
+import type { OpenAiCodexInstall } from "./useOpenAiCodexInstall";
 import {
   ANTIGRAVITY_ACCOUNT_FIELD_ID,
   ANTIGRAVITY_RUNTIME_FIELD_ID,
 } from "./AntigravitySetup";
+import { GROK_RUNTIME_FIELD_ID } from "./GrokSetup";
 
 /*
  * The Setup checklist on each harness screen, wired to the actions that
@@ -56,6 +59,7 @@ export function CodexSetupChecklist(props: {
   backend?: BackendSummary;
   desktopApi?: DesktopApi;
   managedProgress?: ManagedRuntimeProgress;
+  openAiCodexInstall?: OpenAiCodexInstall;
   busy?: boolean;
   /** Rediscover Codex and re-read its models: why it failed, if it did. */
   onRefreshCodex: () => Promise<string | undefined>;
@@ -112,7 +116,15 @@ export function CodexSetupChecklist(props: {
   };
 
   const url = rowLoginUrl(login.state);
-  const busy = props.busy === true || checking;
+  const openAiInstall = props.openAiCodexInstall;
+  const openAiInstalling = openAiInstall?.installing === true
+    || (openAiInstall?.progress !== undefined
+      && openAiInstall.progress.phase !== "ready"
+      && openAiInstall.progress.phase !== "failed");
+  const canOneClickInstallCodex = openAiInstall !== undefined
+    && props.codex.path.source !== "env"
+    && props.desktopApi?.refreshCodexDiscovery !== undefined;
+  const busy = props.busy === true || checking || openAiInstalling;
   // A plain status check has nothing to offer while it runs; only a sign-in
   // started here has a browser to re-open.
   const plainCheck = login.state.kind === "checking" && login.state.signIn !== true;
@@ -161,24 +173,47 @@ export function CodexSetupChecklist(props: {
             ) : null}
           </div>
         ) : status.action === "install" ? (
-          <div className="settings-inline-actions">
-            {launch ? (
+          <>
+            {openAiInstall?.progress ? (
+              <ManagedRuntimeProgressStrip
+                progress={openAiInstall.progress}
+                onRetry={openAiInstalling ? undefined : () => void openAiInstall.install()}
+              />
+            ) : null}
+            {openAiInstall?.error && openAiInstall.progress?.phase !== "failed" ? (
+              <p className="settings-row__error" role="status">
+                {openAiInstall.error}
+              </p>
+            ) : null}
+            <div className="settings-inline-actions">
+              {canOneClickInstallCodex ? (
+                <button
+                  type="button"
+                  className="button button--primary"
+                  disabled={busy}
+                  onClick={() => void openAiInstall.install()}
+                >
+                  {openAiInstalling ? "Installing…" : "Install Codex"}
+                </button>
+              ) : null}
+              {launch ? (
+                <button
+                  type="button"
+                  className={`button ${canOneClickInstallCodex ? "button--ghost" : "button--primary"}`}
+                  onClick={() => launch({ flow: "agents", agent: "codex" })}
+                >
+                  Install step by step
+                </button>
+              ) : null}
               <button
                 type="button"
-                className="button button--primary"
-                onClick={() => launch({ flow: "agents", agent: "codex" })}
+                className="button button--ghost"
+                onClick={() => revealSettingsField(CODEX_PATH_FIELD_ID)}
               >
-                Install step by step
+                Choose a path…
               </button>
-            ) : null}
-            <button
-              type="button"
-              className="button button--ghost"
-              onClick={() => revealSettingsField(CODEX_PATH_FIELD_ID)}
-            >
-              Choose a path…
-            </button>
-          </div>
+            </div>
+          </>
         ) : status.action === "check" ? (
           <div className="settings-inline-actions">
             <button type="button" className="button button--primary" disabled={busy} onClick={() => void check()}>
@@ -428,6 +463,10 @@ export function AcpSetupChecklist(props: {
   const busy = props.busy === true || props.checking === true || enabling;
   const wizardAgent = guidedAgent(registryId);
   const antigravity = registryId === "antigravity";
+  const signInCommand = status.action === "terminal-sign-in"
+    ? acpSignInCommand(registryId, entry?.activeCommand, isWindows(props.desktopApi))
+    : undefined;
+  const grokManaged = registryId === "grok" && Boolean(props.desktopApi?.grokSetup);
   const checkButton = (
     <button type="button" className="button button--primary" disabled={busy} onClick={props.onCheck}>
       {props.checking ? "Checking…" : "Check again"}
@@ -443,7 +482,11 @@ export function AcpSetupChecklist(props: {
       busy={busy}
       checkError={props.checkError}
       onCheck={props.enabled ? props.onCheck : undefined}
-      checkInStep={status.action === "check" || status.action === "terminal-sign-in"}
+      checkInStep={
+        status.action === "check"
+        || status.action === "terminal-sign-in"
+        || status.action === "tui-sign-in"
+      }
       onChange={{ runtime: () => revealSettingsField(acpPathsFieldId(registryId)) }}
       controls={{
         enable: props.onEnable ? (
@@ -469,11 +512,11 @@ export function AcpSetupChecklist(props: {
           <div className="settings-inline-actions">{checkButton}</div>
         ) : (
           <div className="settings-inline-actions">
-            {antigravity ? (
+            {antigravity || grokManaged ? (
               <button
                 type="button"
                 className="button button--primary"
-                onClick={() => revealSettingsField(ANTIGRAVITY_RUNTIME_FIELD_ID)}
+                onClick={() => revealSettingsField(antigravity ? ANTIGRAVITY_RUNTIME_FIELD_ID : GROK_RUNTIME_FIELD_ID)}
               >
                 Go to install
               </button>
@@ -495,15 +538,17 @@ export function AcpSetupChecklist(props: {
             </button>
           </div>
         ),
-        account: status.action === "terminal-sign-in" ? (
+        account: status.action === "terminal-sign-in" && signInCommand ? (
           <>
             <SettingsCopyValue
-              value={grokSignInCommand(entry?.activeCommand ?? "grok", isWindows(props.desktopApi))}
+              value={signInCommand}
               desktopApi={props.desktopApi}
               label={`${props.name} sign-in command`}
             />
             <div className="settings-inline-actions">{checkButton}</div>
           </>
+        ) : status.action === "tui-sign-in" ? (
+          <div className="settings-inline-actions">{checkButton}</div>
         ) : status.action === "manage-account" && antigravity ? (
           <div className="settings-inline-actions">
             <button

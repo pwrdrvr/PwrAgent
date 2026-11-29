@@ -17,8 +17,12 @@ import {
   codexArb,
   codexBackendArb,
   type CodexSnapshot,
+  GEMINI_AUTH_ERROR,
+  GEMINI_CONSUMER_UNSUPPORTED,
+  KIMI_AUTH_ERROR,
   loginArb,
   managedArb,
+  QWEN_AUTH_ERROR,
 } from "./harness-setup-arbitraries";
 
 /*
@@ -33,9 +37,18 @@ import {
 function acpOracleReady(entry: AcpAgentSettingsEntry | undefined, enabled: boolean): boolean {
   if (!entry || !enabled || !entry.installed) return false;
   const diagnostic = entry.lastDiscoveryError ?? entry.lastError ?? entry.unavailableReason;
-  const grokAuthRefused = entry.registryId === "grok"
-    && (entry.authStatus === "required" || /Authentication required/i.test(diagnostic ?? ""));
-  return !grokAuthRefused
+  const supportsSignInGuidance =
+    entry.registryId === "grok"
+    || entry.registryId === "kimi"
+    || entry.registryId === "gemini"
+    || entry.registryId === "qwen";
+  const authRefused = supportsSignInGuidance && (
+    entry.authStatus === "required"
+    || /(?:^|:\s*)Authentication required\b/i.test(diagnostic ?? "")
+    || (entry.registryId === "gemini"
+      && /(?:^|:\s*)Gemini API key is missing or not configured\b/i.test(diagnostic ?? ""))
+  );
+  return !authRefused
     && entry.unavailableReason === undefined
     && entry.lastDiscoveryError === undefined
     // Never answered a capability probe: nothing has shown it starts.
@@ -134,22 +147,30 @@ describe("harness setup status", () => {
 
   // Counterexamples the pre-change Settings got wrong, kept as examples.
   describe("examples", () => {
-    const grok = (overrides: Partial<AcpAgentSettingsEntry>): AcpAgentSettingsEntry => ({
-      backendId: "acp:grok",
-      registryId: "grok",
-      name: "Grok",
+    const acpAgent = (
+      registryId: "grok" | "kimi" | "gemini" | "qwen",
+      name: string,
+      activeCommand: string,
+      overrides: Partial<AcpAgentSettingsEntry> = {},
+    ): AcpAgentSettingsEntry => ({
+      backendId: `acp:${registryId}`,
+      registryId,
+      name,
       authors: [],
       distributionKind: "local",
-      distributionSource: "grok --acp",
+      distributionSource: registryId,
       installable: false,
       installed: true,
       installStatus: "installed",
       authStatus: "not-required",
       verificationStatus: "not-applicable",
-      activeCommand: "/usr/bin/grok",
+      activeCommand,
       lastDiscoveredAt: 1_000,
       ...overrides,
     });
+
+    const grok = (overrides: Partial<AcpAgentSettingsEntry>): AcpAgentSettingsEntry =>
+      acpAgent("grok", "Grok", "/usr/bin/grok", { distributionSource: "grok --acp", ...overrides });
 
     it("a Grok whose sign-in was refused is not green anywhere", () => {
       // Before: the nav dot was `enabled && installed`, so this read ok.
@@ -157,6 +178,63 @@ describe("harness setup status", () => {
       expect(status).toMatchObject({ dot: "warn", tone: "warn", ready: false, navChip: "sign in" });
       expect(status.reviewLabel).toBe("Sign-in required");
       expect(status.action).toBe("terminal-sign-in");
+      expect(currentSetupStep(status.steps)?.detail).toMatch(/xAI/);
+      expect(currentSetupStep(status.steps)?.detail).toMatch(/separate from PwrAgent/i);
+    });
+
+    it("a Kimi Code whose sign-in was refused offers terminal sign-in for Moonshot", () => {
+      // Before: Kimi fell through to generic Check failed with no sign-in guidance.
+      const status = acpSetupStatus(
+        acpAgent("kimi", "Kimi Code", "/Users/me/.kimi-code/bin/kimi", { lastDiscoveryError: KIMI_AUTH_ERROR }),
+        { enabled: true },
+      );
+      expect(status).toMatchObject({ label: "Sign-in required", dot: "warn", tone: "warn", ready: false, navChip: "sign in" });
+      expect(status.action).toBe("terminal-sign-in");
+      expect(currentSetupStep(status.steps)).toMatchObject({ id: "account", state: "next" });
+      expect(currentSetupStep(status.steps)?.detail).toMatch(/Moonshot/);
+      expect(currentSetupStep(status.steps)?.detail).toMatch(/separate from PwrAgent/i);
+    });
+
+    it("a Gemini CLI whose sign-in was refused explains its Google TUI sign-in", () => {
+      // Before: Gemini fell through to generic Check failed with no sign-in guidance.
+      for (const refusal of [GEMINI_AUTH_ERROR, "json-rpc error (-32000): Authentication required."]) {
+        const status = acpSetupStatus(
+          acpAgent("gemini", "Gemini CLI", "/usr/local/bin/gemini", { lastDiscoveryError: refusal }),
+          { enabled: true },
+        );
+        expect(status).toMatchObject({ label: "Sign-in required", dot: "warn", tone: "warn", ready: false, navChip: "sign in" });
+        expect(status.action).toBe("tui-sign-in");
+        expect(currentSetupStep(status.steps)).toMatchObject({ id: "account", state: "next" });
+        expect(currentSetupStep(status.steps)?.detail).toMatch(/Google/);
+        expect(currentSetupStep(status.steps)?.detail).toMatch(/\/auth/);
+        expect(currentSetupStep(status.steps)?.detail).toMatch(/separate from PwrAgent/i);
+      }
+    });
+
+    it("a Qwen Code whose sign-in was refused explains its Alibaba Cloud TUI sign-in", () => {
+      // Before: Qwen fell through to generic Check failed with no sign-in guidance.
+      const status = acpSetupStatus(
+        acpAgent("qwen", "Qwen Code", "/opt/homebrew/bin/qwen", { lastDiscoveryError: QWEN_AUTH_ERROR }),
+        { enabled: true },
+      );
+      expect(status).toMatchObject({ label: "Sign-in required", dot: "warn", tone: "warn", ready: false, navChip: "sign in" });
+      expect(status.action).toBe("tui-sign-in");
+      expect(currentSetupStep(status.steps)).toMatchObject({ id: "account", state: "next" });
+      expect(currentSetupStep(status.steps)?.detail).toMatch(/Alibaba Cloud/);
+      expect(currentSetupStep(status.steps)?.detail).toMatch(/\/auth/);
+      expect(currentSetupStep(status.steps)?.detail).toMatch(/separate from PwrAgent/i);
+    });
+
+    it("Gemini CLI's consumer-account restriction keeps its tailored Action required guidance", () => {
+      const status = acpSetupStatus(
+        acpAgent("gemini", "Gemini CLI", "/usr/local/bin/gemini", {
+          lastDiscoveryError: GEMINI_CONSUMER_UNSUPPORTED,
+          unavailableReason: GEMINI_CONSUMER_UNSUPPORTED,
+        }),
+        { enabled: true },
+      );
+      expect(status).toMatchObject({ label: "Action required", dot: "warn", tone: "warn", ready: false, action: "check" });
+      expect(currentSetupStep(status.steps)?.detail).toBe(GEMINI_CONSUMER_UNSUPPORTED);
     });
 
     it("an installed agent that never answered a check is not ready", () => {

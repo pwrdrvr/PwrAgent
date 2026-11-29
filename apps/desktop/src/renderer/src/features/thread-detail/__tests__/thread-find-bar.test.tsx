@@ -1,8 +1,10 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useRef, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { ThreadFindBar } from "../ThreadFindBar";
+import { TranscriptList } from "../TranscriptList";
 
 // jsdom ships neither the CSS Custom Highlight API (which the find bar uses to
 // paint matches without touching the React-rendered transcript) nor
@@ -199,6 +201,361 @@ describe("ThreadFindBar scrolling", () => {
     // only happens to carry `this` today.)
     const scrolled = scrollIntoView.mock.contexts.at(-1) as Element | undefined;
     expect(scrolled?.textContent).toBe("gamma");
+  });
+
+  it("detaches TranscriptList bottom-glue before scrolling to a match while content grows", () => {
+    let scrollHeight = 720;
+    const clientHeight = 240;
+    const entries: AppServerThreadEntry[] = [
+      { type: "message", id: "older", role: "assistant", text: "Earlier alpha needle" },
+      { type: "message", id: "latest", role: "assistant", text: "Latest streaming reply" },
+    ];
+    const onViewportChange = vi.fn();
+
+    function GluedHarness(): ReactElement {
+      const panelRef = useRef<HTMLElement>(null);
+      return (
+        <div>
+          <ThreadFindBar
+            containerRef={panelRef}
+            refreshKey={entries}
+            onClose={() => undefined}
+          />
+          <section ref={panelRef}>
+            <TranscriptList
+              entries={entries}
+              loading={false}
+              loadingMore={false}
+              threadId="thread-find-glue"
+              onLoadOlder={async () => undefined}
+              onViewportChange={onViewportChange}
+            />
+          </section>
+        </div>
+      );
+    }
+
+    const view = render(<GluedHarness />);
+    const list = screen.getByRole("list");
+    Object.defineProperty(list, "scrollHeight", { configurable: true, get: () => scrollHeight });
+    Object.defineProperty(list, "clientHeight", { configurable: true, get: () => clientHeight });
+    list.scrollTop = 480;
+    fireEvent.scroll(list);
+
+    scrollIntoView.mockImplementation(() => {
+      // Streaming output or a lazy image grows scrollHeight in the same frame
+      // that scrollIntoView moves scrollTop up to the match.
+      scrollHeight = 840;
+      list.scrollTop = 64;
+      fireEvent.scroll(list);
+    });
+
+    typeQuery("alpha needle");
+
+    expect(list.scrollTop).toBe(64);
+    view.unmount();
+    expect(onViewportChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ scrollTop: 64, isGluedToBottom: false }),
+    );
+  });
+
+  it("detaches TranscriptList bottom-glue before seeded deep-link landing frames scroll", () => {
+    let scrollHeight = 720;
+    const clientHeight = 240;
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 1;
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      const id = nextFrameId++;
+      frames.set(id, callback);
+      return id;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+      frames.delete(id);
+    });
+    try {
+      const entries: AppServerThreadEntry[] = [
+        {
+          type: "message",
+          id: "older",
+          role: "assistant",
+          text: "Deep link target match",
+          turn: { id: "turn-1", status: "completed" },
+        },
+        {
+          type: "message",
+          id: "latest",
+          role: "assistant",
+          text: "Latest streaming reply",
+          turn: { id: "turn-2", status: "completed" },
+        },
+      ];
+      const onViewportChange = vi.fn();
+
+      function SeededGluedHarness(): ReactElement {
+        const panelRef = useRef<HTMLElement>(null);
+        return (
+          <div>
+            <ThreadFindBar
+              containerRef={panelRef}
+              initialQuery="Deep link target match"
+              turnId="turn-1"
+              refreshKey={entries}
+              onClose={() => undefined}
+            />
+            <section ref={panelRef}>
+              <TranscriptList
+                entries={entries}
+                loading={false}
+                loadingMore={false}
+                threadId="thread-find-seed-glue"
+                onLoadOlder={async () => undefined}
+                onViewportChange={onViewportChange}
+              />
+            </section>
+          </div>
+        );
+      }
+
+      const view = render(<SeededGluedHarness />);
+      const list = screen.getByRole("list");
+      Object.defineProperty(list, "scrollHeight", { configurable: true, get: () => scrollHeight });
+      Object.defineProperty(list, "clientHeight", { configurable: true, get: () => clientHeight });
+      list.scrollTop = 480;
+      fireEvent.scroll(list);
+
+      scrollIntoView.mockImplementation(() => {
+        scrollHeight = 860;
+        list.scrollTop = 48;
+        fireEvent.scroll(list);
+      });
+
+      const pending = [...frames.entries()];
+      frames.clear();
+      act(() => {
+        for (const [, callback] of pending) {
+          callback(0);
+        }
+      });
+
+      expect(list.scrollTop).toBe(48);
+      view.unmount();
+      expect(onViewportChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({ scrollTop: 48, isGluedToBottom: false }),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("clears the reading anchor on subsequent seeded landing frames so re-centering does not overshoot", () => {
+    let scrollHeight = 720;
+    const clientHeight = 240;
+    let extraHeightAboveTarget = 0;
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 1;
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      const id = nextFrameId++;
+      frames.set(id, callback);
+      return id;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+      frames.delete(id);
+    });
+    try {
+      const entries: AppServerThreadEntry[] = [
+        {
+          type: "message",
+          id: "older-0",
+          role: "user",
+          text: "Earlier context",
+          turn: { id: "turn-0", status: "completed" },
+        },
+        {
+          type: "message",
+          id: "target-1",
+          role: "assistant",
+          text: "Deep link settling match",
+          turn: { id: "turn-1", status: "completed" },
+        },
+        {
+          type: "message",
+          id: "latest-2",
+          role: "assistant",
+          text: "Latest streaming reply",
+          turn: { id: "turn-2", status: "completed" },
+        },
+      ];
+
+      function SettlingHarness(): ReactElement {
+        const panelRef = useRef<HTMLElement>(null);
+        return (
+          <div>
+            <ThreadFindBar
+              containerRef={panelRef}
+              initialQuery="Deep link settling match"
+              turnId="turn-1"
+              refreshKey={entries}
+              onClose={() => undefined}
+            />
+            <section ref={panelRef}>
+              <TranscriptList
+                entries={entries}
+                loading={false}
+                loadingMore={false}
+                threadId="thread-find-seed-overshoot"
+                onLoadOlder={async () => undefined}
+              />
+            </section>
+          </div>
+        );
+      }
+
+      render(<SettlingHarness />);
+      const list = screen.getByRole("list");
+      Object.defineProperty(list, "scrollHeight", { configurable: true, get: () => scrollHeight });
+      Object.defineProperty(list, "clientHeight", { configurable: true, get: () => clientHeight });
+      list.getBoundingClientRect = () => new DOMRect(0, 0, 600, clientHeight);
+      const items = [...list.querySelectorAll<HTMLElement>(".transcript-list__item")];
+      items.forEach((item, index) => {
+        const box = item.firstElementChild as HTMLElement | null;
+        if (!box) return;
+        box.getBoundingClientRect = () => {
+          const baseTop = index * 120 + (index >= 1 ? extraHeightAboveTarget : 0);
+          return new DOMRect(0, baseTop - list.scrollTop, 600, 100);
+        };
+      });
+
+      const drainFrame = () => {
+        const pending = [...frames.entries()];
+        frames.clear();
+        act(() => {
+          for (const [, callback] of pending) {
+            callback(0);
+          }
+        });
+      };
+
+      // Frame 0 centers the target at scrollTop = 80, capturing a reading anchor.
+      scrollIntoView.mockImplementationOnce(() => {
+        list.scrollTop = 80;
+        fireEvent.scroll(list);
+      });
+      drainFrame();
+      expect(list.scrollTop).toBe(80);
+
+      // Layout grows above the target before frame 1; frame 1 re-centers to 140.
+      // Without detaching/clearing the stale reading anchor on frame > 0,
+      // onScroll's readingAnchor.restore() adds +60 again and overshoots to 200.
+      extraHeightAboveTarget = 60;
+      scrollHeight = 780;
+      scrollIntoView.mockImplementationOnce(() => {
+        list.scrollTop = 140;
+        fireEvent.scroll(list);
+      });
+      drainFrame();
+
+      expect(list.scrollTop).toBe(140);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("cancels queued bottom-follow immediately on landing start and re-detaches on later frames", () => {
+    let scrollHeight = 720;
+    const clientHeight = 240;
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 1;
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      const id = nextFrameId++;
+      frames.set(id, callback);
+      return id;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+      frames.delete(id);
+    });
+    try {
+      const entries: AppServerThreadEntry[] = [
+        {
+          type: "message",
+          id: "older-0",
+          role: "user",
+          text: "Earlier context",
+          turn: { id: "turn-0", status: "completed" },
+        },
+        {
+          type: "message",
+          id: "target-1",
+          role: "assistant",
+          text: "Deep link late match",
+          turn: { id: "turn-1", status: "completed" },
+        },
+      ];
+
+      function LateMatchHarness(): ReactElement {
+        const panelRef = useRef<HTMLElement>(null);
+        return (
+          <div>
+            <ThreadFindBar
+              containerRef={panelRef}
+              initialQuery="Deep link late match"
+              turnId="turn-1"
+              refreshKey={entries}
+              onClose={() => undefined}
+            />
+            <section ref={panelRef}>
+              <TranscriptList
+                entries={entries}
+                loading={false}
+                loadingMore={false}
+                threadId="thread-find-seed-late-detach"
+                onLoadOlder={async () => undefined}
+              />
+            </section>
+          </div>
+        );
+      }
+
+      render(<LateMatchHarness />);
+      const list = screen.getByRole("list");
+      Object.defineProperty(list, "scrollHeight", { configurable: true, get: () => scrollHeight });
+      Object.defineProperty(list, "clientHeight", { configurable: true, get: () => clientHeight });
+
+      // TranscriptList's initial bottomFollowFrameRef RAF must already have been
+      // cancelled when landing started, leaving only ThreadFindBar's tick RAF.
+      expect(frames.size).toBe(1);
+
+      const drainFrame = () => {
+        const pending = [...frames.entries()];
+        frames.clear();
+        act(() => {
+          for (const [, callback] of pending) {
+            callback(0);
+          }
+        });
+      };
+
+      // Simulate frame 0 landing near the bottom (re-enabling bottom-glue in syncScrollState).
+      list.scrollTop = 100;
+      fireEvent.scroll(list);
+      scrollIntoView.mockImplementationOnce(() => {
+        list.scrollTop = 480;
+        fireEvent.scroll(list);
+      });
+      drainFrame();
+      expect(list.scrollTop).toBe(480);
+
+      // Frame 1 scrolls up to the real match while scrollHeight grows concurrently.
+      scrollIntoView.mockImplementationOnce(() => {
+        scrollHeight = 860;
+        list.scrollTop = 64;
+        fireEvent.scroll(list);
+      });
+      drainFrame();
+
+      expect(list.scrollTop).toBe(64);
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 

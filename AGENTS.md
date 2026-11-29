@@ -63,6 +63,7 @@ Follow [local CPU checkout](docs/local-cpu-checkout.md) to reserve CPU capacity 
 - macOS CI and release jobs must use free GitHub-hosted `macos-26`, never paid larger runners, `macos-26-intel`, or self-hosted machines. Fork PRs run every macOS job; actool 26 requires a macOS 26 host.
 - Check whether Boat is available in PwrAgent before planning remote verification. If Boat is busy or unavailable, use local checks and repository CI without waiting for a slot. Use Boat only when it can start a sandbox and the operator approves or asks in this thread, and read the [Boat verification skill](.agents/skills/boat-verification/SKILL.md) first.
 - Read the [workflow label list](.github/workflows/README.md) before using a CI-triggering label.
+- Before GHA CI performance claims, read [CI benchmarking](docs/gha-ci-benchmarking.md) and the [GHA benchmarking skill](.agents/skills/gha-ci-benchmarking/SKILL.md).
 
 ### SQLite write budgets
 

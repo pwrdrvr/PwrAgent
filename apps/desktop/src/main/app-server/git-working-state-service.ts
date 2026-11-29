@@ -867,6 +867,7 @@ async function listUntrackedDirectoryFilesLimited(
   ], {
     env: gitEnv,
     timeout: UNTRACKED_DIRECTORY_EXPANSION_TIMEOUT_MS,
+    purpose: "working-state",
     onStdout: (chunk) => {
       bytesRead += Buffer.byteLength(chunk);
       pending += chunk;

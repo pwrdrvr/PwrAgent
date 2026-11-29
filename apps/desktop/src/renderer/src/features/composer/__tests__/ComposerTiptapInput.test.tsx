@@ -2112,9 +2112,11 @@ describe("ComposerTiptapInput", () => {
       />,
     );
 
-    await screen.findByRole("textbox", { name: "Reply" });
+    const textbox = await screen.findByRole("textbox", { name: "Reply" });
 
     expect(inputRef.current?.value).toBe("- One\n\n---\n\n- Second List - One");
+    // app.css keys the block-gap exclusion for the block after a rule to this class.
+    expect(textbox.querySelector("hr")).toHaveClass("composer-tiptap-input__hr");
   });
 
   it("keeps hyphen-only bullet items as list text", async () => {

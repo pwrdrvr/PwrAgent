@@ -27,7 +27,7 @@ import {
   type AppServerTurnInputItem,
   type ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import { type AgentEvent, type GrokWorkflowBudgetPolicy } from "@pwragent/shared/contracts/agent";
+import { type AgentEvent } from "@pwragent/shared/contracts/agent";
 import {
   type BackendAcpSessionRuntimeState,
   type AcpAgentPreference,
@@ -48,7 +48,6 @@ import { isBannedAcpRegistryId } from "../acp/acp-agent-allowlist";
 import {
   acpAgentCapabilitiesForRegistryId,
   isAntigravitySteerableVersion,
-  isPwrAgentGrokBuildVersion,
   type AcpAgentCapabilities,
   usesManagedAcpConnectionGateway,
 } from "../acp/acp-agent-capabilities";
@@ -88,8 +87,6 @@ import {
 import {
   acpProviderCommandOverrideFromSnapshot,
   acpProviderEnabledFromSnapshot,
-  managedGrokBuildChannelFromSnapshot,
-  managedGrokBuildsEnabledFromSnapshot,
   providerProjectionForRegistryId,
 } from "../settings/config-store/provider-runtime-config";
 import {
@@ -190,10 +187,39 @@ const ACP_PROVIDER_STATUS_CACHE_TTL_MS = 60_000;
 const ACP_CLOSE_TIMEOUT_MS = 5_000;
 const ANTIGRAVITY_FULL_ACCESS_FLAG = "--dangerously-skip-permissions";
 const ANTIGRAVITY_FULL_ACCESS_SLOT = "antigravity-full-access";
-type AcpClientSlot = AcpBackendId | typeof ANTIGRAVITY_FULL_ACCESS_SLOT;
+const GROK_PERMISSION_MODE_FLAG = "--permission-mode";
+const GROK_ALWAYS_APPROVE_FLAG = "--always-approve";
+const GROK_AUTO_ACCESS_SLOT = "grok-auto";
+const GROK_FULL_ACCESS_SLOT = "grok-full-access";
+type AcpClientSlot =
+  | AcpBackendId
+  | typeof ANTIGRAVITY_FULL_ACCESS_SLOT
+  | typeof GROK_AUTO_ACCESS_SLOT
+  | typeof GROK_FULL_ACCESS_SLOT;
+
+function usesMultiSlotAccess(backend: AcpBackendId): boolean {
+  return backend === "acp:antigravity" || backend === "acp:grok";
+}
+
+function multiSlotOwnerKey(backend: AcpBackendId, sessionId: string): string {
+  return `${backend}:${sessionId}`;
+}
 
 function acpClientSlot(backend: AcpBackendId, mode: ThreadExecutionMode): AcpClientSlot {
-  return backend === "acp:antigravity" && mode === "full-access" ? ANTIGRAVITY_FULL_ACCESS_SLOT : backend;
+  if (backend === "acp:antigravity" && mode === "full-access") {
+    return ANTIGRAVITY_FULL_ACCESS_SLOT;
+  }
+  if (backend === "acp:grok") {
+    if (mode === "auto") return GROK_AUTO_ACCESS_SLOT;
+    if (mode === "full-access") return GROK_FULL_ACCESS_SLOT;
+  }
+  return backend;
+}
+
+function backendForClientSlot(slot: AcpClientSlot): AcpBackendId {
+  if (slot === ANTIGRAVITY_FULL_ACCESS_SLOT) return "acp:antigravity";
+  if (slot === GROK_AUTO_ACCESS_SLOT || slot === GROK_FULL_ACCESS_SLOT) return "acp:grok";
+  return slot;
 }
 
 function withAntigravityAccess(agent: AcpInstalledAgentRecord, mode: ThreadExecutionMode): AcpInstalledAgentRecord {
@@ -203,6 +229,61 @@ function withAntigravityAccess(agent: AcpInstalledAgentRecord, mode: ThreadExecu
     && !arg.startsWith(`${ANTIGRAVITY_FULL_ACCESS_FLAG}=`));
   if (mode === "full-access") args.push(ANTIGRAVITY_FULL_ACCESS_FLAG);
   return { ...agent, launchDescriptor: { ...descriptor, args } };
+}
+
+export function withGrokAccess(
+  agent: AcpInstalledAgentRecord,
+  mode: ThreadExecutionMode,
+): AcpInstalledAgentRecord {
+  const descriptor = agent.launchDescriptor;
+  if (agent.backendId !== "acp:grok" || !descriptor) return agent;
+  const cleaned: string[] = [];
+  for (let index = 0; index < descriptor.args.length; index += 1) {
+    const arg = descriptor.args[index]!;
+    if (arg === GROK_ALWAYS_APPROVE_FLAG) continue;
+    if (arg === GROK_PERMISSION_MODE_FLAG) {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith(`${GROK_PERMISSION_MODE_FLAG}=`)) continue;
+    cleaned.push(arg);
+  }
+  const agentIndex = cleaned.indexOf("agent");
+  const args = mode === "full-access"
+    ? agentIndex >= 0
+      ? [...cleaned.slice(0, agentIndex + 1), GROK_ALWAYS_APPROVE_FLAG, ...cleaned.slice(agentIndex + 1)]
+      : [GROK_ALWAYS_APPROVE_FLAG, ...cleaned]
+    : [GROK_PERMISSION_MODE_FLAG, mode === "auto" ? "auto" : "default", ...cleaned];
+  return { ...agent, launchDescriptor: { ...descriptor, args } };
+}
+
+export function grokExecutionModeFromArgs(args: readonly string[]): ThreadExecutionMode {
+  if (args.includes(GROK_ALWAYS_APPROVE_FLAG)) return "full-access";
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index]!;
+    if (arg === GROK_PERMISSION_MODE_FLAG) {
+      const value = args[index + 1];
+      if (value === "auto") return "auto";
+      if (value === "bypassPermissions") return "full-access";
+      return "default";
+    }
+    if (arg.startsWith(`${GROK_PERMISSION_MODE_FLAG}=`)) {
+      const value = arg.slice(GROK_PERMISSION_MODE_FLAG.length + 1);
+      if (value === "auto") return "auto";
+      if (value === "bypassPermissions") return "full-access";
+      return "default";
+    }
+  }
+  return "default";
+}
+
+function withAcpProcessAccess(
+  agent: AcpInstalledAgentRecord,
+  mode: ThreadExecutionMode,
+): AcpInstalledAgentRecord {
+  if (agent.backendId === "acp:antigravity") return withAntigravityAccess(agent, mode);
+  if (agent.backendId === "acp:grok") return withGrokAccess(agent, mode);
+  return agent;
 }
 
 export type AcpRuntimeClient = Pick<
@@ -230,7 +311,6 @@ export type AcpRuntimeClient = Pick<
       | "retireManagedReviewSession"
       | "didSessionLoadReplayHistory"
       | "disconnected"
-      | "configureWorkflowBudget"
       | "hasActiveOperations"
       | "hasActiveTurns"
       | "hasRetainableSessions"
@@ -300,21 +380,11 @@ export function createLocalAcpAgentDiscovery(params: {
     const env = fixtureDiscovery?.env ?? await params.resolveEnv?.();
     const records = await discoverLocalAcpAgentRecords({
       enabledRegistryIds,
+      useManagedGrok: true,
       useManagedAntigravity: true,
       antigravitySelectionConfigPath: getAppStateMode() === "bootstrap"
         ? resolveBootstrapProfilePath("config.toml")
         : resolveActiveProfilePath("config.toml"),
-      managedGrok: {
-        channel: managedGrokBuildChannelFromSnapshot(providers),
-        enabled:
-          managedGrokBuildsEnabledFromSnapshot(
-            providers,
-            env ?? process.env,
-            isPackaged === true,
-          ),
-        checkMode: isPackaged ? "ttl" : "once-per-process",
-        requirePlatformSignature: isPackaged === true,
-      },
       ...(Object.keys(preferences).length > 0 ? { preferences } : {}),
       ...(fixtureDiscovery ?? (env ? { env } : {})),
     });
@@ -817,20 +887,15 @@ function effectiveAcpAgentCapabilities(
     ...configured,
     // PwrAgent owns managed review. Older discovery records can have a stale value.
     managedReview: catalog.managedReview,
-    // Grok's steering extension is downstream-only. Ignore the unconditional
-    // steerTurn value persisted by older catalog/discovery records for vendor
-    // Grok. Antigravity 1.5.0+ steers natively through overlapping
-    // session/prompt; 1.4.x queues concurrent prompts instead.
+    // Official Grok Build steers natively via `_x.ai/interject`.
+    // Antigravity 1.5.0+ steers natively through overlapping session/prompt;
+    // 1.4.x queues concurrent prompts instead.
     steerTurn:
       (agent.registryId === "antigravity"
         && isAntigravitySteerableVersion(
           agent.runtimeCapabilities?.agentInfo?.version ?? agent.version,
         ))
-      || (agent.registryId === "grok"
-        && (isPwrAgentOwnedGrokRuntime(agent)
-          || isPwrAgentGrokBuildVersion(
-            agent.runtimeCapabilities?.agentInfo?.version ?? agent.version,
-          ))),
+      || agent.registryId === "grok",
     liveWorkspaceHandoff:
       configured.liveWorkspaceHandoff ||
       agent.runtimeCapabilities?.agentCapabilities?.loadSession === true,
@@ -881,6 +946,29 @@ function buildAcpExecutionModes(
     ? (findAcpPermissionModeConfigOption(agent.runtimeCapabilities)?.values.length ?? 0) >= 2
     : acpAdvertisesRuntimeModeSelector(agent.runtimeCapabilities))) {
     return [];
+  }
+  if (agent.registryId === "grok") {
+    return [
+      {
+        mode: "default",
+        label: "Default Access",
+        available,
+        isDefault: true,
+        unavailableReason,
+      },
+      {
+        mode: "auto",
+        label: "Auto",
+        available,
+        unavailableReason,
+      },
+      {
+        mode: "full-access",
+        label: "Full Access",
+        available,
+        unavailableReason,
+      },
+    ];
   }
   return [
     {
@@ -1397,8 +1485,8 @@ export class AcpBackendAdapter {
   private readonly acpClients = new Map<AcpClientSlot, AcpClientEntry>();
   // Also records the target of an unconfirmed load. A failed load can have
   // opened a worker, so the target must be released before any other load.
-  private readonly antigravitySessionOwners = new Map<string, AcpClientEntry>();
-  private readonly antigravityTransfers = new Set<string>();
+  private readonly multiSlotSessionOwners = new Map<string, AcpClientEntry>();
+  private readonly multiSlotTransfers = new Set<string>();
   // Includes clients still initializing and clients whose disposal failed.
   private readonly ownedAcpClients = new Map<AcpClientEntry, AcpBackendId>();
   private readonly ephemeralRuns = new Set<AcpEphemeralRun>();
@@ -1933,7 +2021,9 @@ export class AcpBackendAdapter {
       subAgentState.flushTimer = undefined;
     }
     this.subAgentSessions.delete(subAgentKey);
-    if (backendId === "acp:antigravity") this.antigravitySessionOwners.delete(sessionId);
+    if (usesMultiSlotAccess(backendId)) {
+      this.multiSlotSessionOwners.delete(multiSlotOwnerKey(backendId, sessionId));
+    }
   }
 
   upsertSession(session: AcpSessionMetadata): void {
@@ -1955,7 +2045,7 @@ export class AcpBackendAdapter {
         antigravityModeSelection: targetNativeMode,
         antigravityModeExplicit: targetNativeMode !== "default",
       };
-      const target = await this.getAntigravityClientForSessionLocked(session, executionMode, loadOptions);
+      const target = await this.getMultiSlotClientForSessionLocked(session, executionMode, loadOptions);
       if (target.supportsSessionLoad?.() !== true) {
         throw new Error("This Antigravity runtime cannot load the session in another process.");
       }
@@ -1966,6 +2056,30 @@ export class AcpBackendAdapter {
         ...(this.getSession(backend, sessionId) ?? session),
         executionMode,
         antigravityFullAccessConfirmed: executionMode === "full-access" ? true : undefined,
+      });
+    });
+  }
+
+  async moveGrokSession(
+    sessionId: string,
+    executionMode: ThreadExecutionMode,
+  ): Promise<void> {
+    const backend: AcpBackendId = "acp:grok";
+    await this.environmentClientLocks.run(JSON.stringify([backend, sessionId]), async () => {
+      const session = this.getSession(backend, sessionId);
+      if (!session) throw new Error(`ACP session not found: ${sessionId}`);
+      if (session.archivedAt) throw new Error("Restore the Grok thread before changing its access.");
+      const target = await this.getMultiSlotClientForSessionLocked(session, executionMode);
+      if (target.supportsSessionLoad?.() !== true) {
+        throw new Error("This Grok runtime cannot load the session in another process.");
+      }
+      await target.loadSession(this.getSession(backend, sessionId) ?? session);
+      // Apply access only after the target process has opened the same session.
+      const current = this.getSession(backend, sessionId) ?? session;
+      this.upsertSession({
+        ...current,
+        executionMode,
+        updatedAt: Math.max(current.updatedAt, Date.now()),
       });
     });
   }
@@ -2020,7 +2134,9 @@ export class AcpBackendAdapter {
     }
     // Remove routing before yielding to process shutdown, so a new session
     // cannot acquire a client whose transport is being closed.
-    if (this.acpClients.get(backend) === owner) this.acpClients.delete(backend);
+    for (const [slot, entry] of this.acpClients) {
+      if (entry === owner) this.acpClients.delete(slot);
+    }
     this.retainedAcpClients.get(backend)?.delete(owner);
     for (const [key, value] of this.environmentClients) {
       if (value.entry === owner) this.environmentClients.delete(key);
@@ -2042,7 +2158,7 @@ export class AcpBackendAdapter {
     if (session.requiresAgentSessionRebind) throw new Error("The original ACP session identity is unavailable.");
     const key = JSON.stringify([backend, sessionId]);
     const previous = this.environmentClients.get(key);
-    const agent = withAntigravityAccess(await this.resolveInstalledAgent(backend), session.executionMode);
+    const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), session.executionMode);
     if (!agent.launchDescriptor) throw new Error(`ACP backend ${backend} has no launch descriptor`);
     const configuredAgent = {
       ...agent,
@@ -2057,7 +2173,9 @@ export class AcpBackendAdapter {
         await client.initialize();
         if (this.closed) throw new Error("ACP backend adapter is closed");
         if (client.supportsArchivedSessionRestore?.() !== true) throw new Error("This ACP provider cannot reload the archived session.");
-        if (backend === "acp:antigravity") await this.claimAntigravitySession(sessionId, entry);
+        if (backend === "acp:antigravity" || backend === "acp:grok") {
+          await this.claimMultiSlotSession(backend, sessionId, entry);
+        }
         await client.ensureSession(session);
         if (this.closed) throw new Error("ACP backend adapter is closed");
         return client;
@@ -2155,13 +2273,13 @@ export class AcpBackendAdapter {
     sessionId: string,
   ): Promise<AppServerThreadReplay> {
     this.replayKit ??= await loadAcpReplayKit();
-    if (backend === "acp:antigravity") {
+    if (usesMultiSlotAccess(backend)) {
       return await this.environmentClientLocks.run(JSON.stringify([backend, sessionId]), async () => {
         const session = this.getSession(backend, sessionId);
         if (!session || session.archivedAt) return await this.readReplayFromClient(backend, sessionId);
         try {
           const owner = this.findSessionOwner(backend, sessionId);
-          const client = await this.getAntigravityClientForSessionLocked(session);
+          const client = await this.getMultiSlotClientForSessionLocked(session);
           return await this.readReplayFromClient(backend, sessionId, client, owner?.client !== client);
         } catch (error) {
           return this.loadFailureReplayOrRolloutFallback({ backend, error, session });
@@ -2371,7 +2489,7 @@ export class AcpBackendAdapter {
       const label = params.backend === "acp:antigravity" ? "Antigravity" : "Grok";
       throw new Error(`The ${label} turn finished before steering was accepted`);
     }
-    const owner = params.backend === "acp:antigravity"
+    const owner = usesMultiSlotAccess(params.backend)
       ? this.findSessionOwner(params.backend, params.sessionId)
       : undefined;
     const client = owner
@@ -2391,34 +2509,6 @@ export class AcpBackendAdapter {
       ...(params.parts?.length ? { parts: params.parts } : {}),
       content: params.content,
       interjectionId: params.interjectionId,
-    });
-  }
-
-  async configureWorkflowBudget(params: {
-    backend: "acp:grok";
-    sessionId: string;
-    defaultAgentBudget?: number;
-    maxAgentBudget?: number;
-  }): Promise<GrokWorkflowBudgetPolicy> {
-    const session = this.getSession(params.backend, params.sessionId);
-    if (!session) {
-      throw new Error(`ACP session not found: ${params.sessionId}`);
-    }
-    if (session.status === "active") {
-      throw new Error("Wait for the active Grok turn to finish before changing budgets");
-    }
-    const client = await this.getClientForSession(
-      params.backend,
-      params.sessionId,
-    );
-    if (!client.configureWorkflowBudget) {
-      throw new Error("Installed Grok Build does not support workflow budget controls");
-    }
-    await client.ensureSession(session);
-    return await client.configureWorkflowBudget({
-      sessionId: params.sessionId,
-      defaultAgentBudget: params.defaultAgentBudget,
-      maxAgentBudget: params.maxAgentBudget,
     });
   }
 
@@ -2494,7 +2584,7 @@ export class AcpBackendAdapter {
     if (!session) {
       throw new Error(`ACP session not found: ${sessionId}`);
     }
-    const agent = withAntigravityAccess(await this.resolveInstalledAgent(backend), executionMode ?? session.executionMode);
+    const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), executionMode ?? session.executionMode);
     if (!agent.launchDescriptor) {
       throw new Error(`ACP backend ${backend} has no launch descriptor`);
     }
@@ -2509,10 +2599,11 @@ export class AcpBackendAdapter {
       && !previous.entry.disposePromise) {
       return;
     }
-    const owner = backend === "acp:antigravity"
+    const multiSlot = usesMultiSlotAccess(backend);
+    const owner = multiSlot
       ? this.findSessionOwner(backend, sessionId)?.client
       : previous ? await previous.entry.promise : await this.getClientForSession(backend, sessionId);
-    if (owner && backend !== "acp:antigravity" && !disconnected && (
+    if (owner && !multiSlot && !disconnected && (
       session.status === "active"
       || owner.hasActiveTurns?.() === true
       || owner.hasActiveOperations?.() === true
@@ -2524,7 +2615,7 @@ export class AcpBackendAdapter {
       }
       throw new Error("Wait for the ACP operation to finish before changing its environment.");
     }
-    if (backend !== "acp:antigravity"
+    if (!multiSlot
       && !(owner?.supportsSessionLoad?.() ?? acpRuntimeSupportsSessionLoad(agent.runtimeCapabilities))) {
       throw new Error("This ACP provider cannot reload an existing session with a new environment. Clear the environment selection to continue.");
     }
@@ -2544,7 +2635,7 @@ export class AcpBackendAdapter {
         if (client.supportsSessionLoad?.() === false) {
           throw new Error("This ACP provider cannot reload an existing session with a new environment.");
         }
-        if (backend === "acp:antigravity") await this.claimAntigravitySession(sessionId, entry);
+        if (multiSlot) await this.claimMultiSlotSession(backend, sessionId, entry);
         // An environment-specific replacement opens the worker here. Confirm
         // a transfer's selection on that first load, before it can be reused.
         const metadata = this.getSession(backend, sessionId) ?? session;
@@ -2608,7 +2699,7 @@ export class AcpBackendAdapter {
     const owners = new Map<AcpClientEntry, AcpBackendId>();
     for (const { backend, entry } of this.environmentClients.values()) owners.set(entry, backend);
     for (const [slot, entry] of this.acpClients) {
-      owners.set(entry, slot === ANTIGRAVITY_FULL_ACCESS_SLOT ? "acp:antigravity" : slot);
+      owners.set(entry, backendForClientSlot(slot));
     }
     for (const [backend, entries] of this.retainedAcpClients) {
       for (const entry of entries) owners.set(entry, backend);
@@ -2656,11 +2747,11 @@ export class AcpBackendAdapter {
     sessionId: string,
   ): Promise<AcpRuntimeClient> {
     const key = JSON.stringify([backend, sessionId]);
-    if (backend === "acp:antigravity") {
+    if (usesMultiSlotAccess(backend)) {
       return await this.environmentClientLocks.run(key, async () => {
         const session = this.getSession(backend, sessionId);
         if (!session) throw new Error(`ACP session not found: ${sessionId}`);
-        return await this.getAntigravityClientForSessionLocked(session);
+        return await this.getMultiSlotClientForSessionLocked(session);
       });
     }
     if (this.environmentClients.has(key)) {
@@ -2701,57 +2792,64 @@ export class AcpBackendAdapter {
     return owner && !owner.client.disconnected ? await owner.promise : current;
   }
 
-  private async getAntigravityClientForSessionLocked(
+  private async getMultiSlotClientForSessionLocked(
     session: AcpSessionMetadata,
     executionMode = session.executionMode,
     loadOptions?: Parameters<AcpRuntimeClient["loadSession"]>[1],
   ): Promise<AcpRuntimeClient> {
     const { backendId: backend, sessionId } = session;
     const key = JSON.stringify([backend, sessionId]);
+    const label = backend === "acp:antigravity" ? "Antigravity" : "Grok";
     const environment = this.environmentClients.get(key);
     if (environment) {
       await this.prepareSessionEnvironmentLocked(backend, sessionId, environment.shellEnvironment, executionMode, loadOptions);
       const entry = this.environmentClients.get(key)!.entry;
-      await this.claimAntigravitySession(sessionId, entry);
+      await this.claimMultiSlotSession(backend, sessionId, entry);
       return await entry.promise;
     }
     const client = await this.getClient(backend, executionMode);
     const entry = this.acpClients.get(acpClientSlot(backend, executionMode));
     if (!entry || entry.client !== client || entry.disposePromise) {
-      throw new Error("Antigravity's process changed while opening the session. Try again.");
+      throw new Error(`${label}'s process changed while opening the session. Try again.`);
     }
-    await this.claimAntigravitySession(sessionId, entry);
+    await this.claimMultiSlotSession(backend, sessionId, entry);
     return client;
   }
 
-  private async claimAntigravitySession(sessionId: string, target: AcpClientEntry): Promise<void> {
-    const source = this.findSessionOwner("acp:antigravity", sessionId);
+  private async claimMultiSlotSession(
+    backend: AcpBackendId,
+    sessionId: string,
+    target: AcpClientEntry,
+  ): Promise<void> {
+    const source = this.findSessionOwner(backend, sessionId);
     if (source === target) return;
     if (this.closed) throw new Error("ACP backend adapter is closed");
-    this.antigravityTransfers.add(sessionId);
+    const label = backend === "acp:antigravity" ? "Antigravity" : "Grok";
+    const ownerKey = multiSlotOwnerKey(backend, sessionId);
+    this.multiSlotTransfers.add(ownerKey);
     try {
       if (source && this.ownedAcpClients.has(source)) {
         if (target.client.supportsSessionLoad?.() !== true) {
-          throw new Error("This Antigravity runtime cannot load the session in another process.");
+          throw new Error(`This ${label} runtime cannot load the session in another process.`);
         }
         if (source.disposePromise || source.client.disconnected) {
           await this.disposeAcpClient(source);
         } else {
           if (!source.client.closeSessionForTransfer) {
-            throw new Error("This Antigravity runtime cannot release the session for transfer.");
+            throw new Error(`This ${label} runtime cannot release the session for transfer.`);
           }
           await source.client.closeSessionForTransfer(sessionId);
         }
       }
       if (this.closed) throw new Error("ACP backend adapter is closed");
-      this.antigravitySessionOwners.set(sessionId, target);
+      this.multiSlotSessionOwners.set(ownerKey, target);
     } finally {
-      this.antigravityTransfers.delete(sessionId);
+      this.multiSlotTransfers.delete(ownerKey);
     }
   }
 
   private async resolveClient(backend: AcpBackendId, mode: ThreadExecutionMode, slot: AcpClientSlot): Promise<AcpRuntimeClient> {
-    const agent = withAntigravityAccess(await this.resolveInstalledAgent(backend), mode);
+    const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), mode);
     if (this.closed) {
       throw new Error("ACP backend adapter is closed");
     }
@@ -3459,7 +3557,7 @@ export class AcpBackendAdapter {
       ([entry, backend]): [AcpBackendId, AcpClientEntry] => [backend, entry],
     );
     this.acpClients.clear();
-    this.antigravitySessionOwners.clear();
+    this.multiSlotSessionOwners.clear();
     this.environmentClients.clear();
     this.retainedAcpClients.clear();
     this.acpClientResolutions.clear();
@@ -3557,9 +3655,9 @@ export class AcpBackendAdapter {
       }
       const backend = this.ownedAcpClients.get(entry);
       this.ownedAcpClients.delete(entry);
-      if (backend === "acp:antigravity") {
-        for (const [sessionId, owner] of this.antigravitySessionOwners) {
-          if (owner === entry) this.antigravitySessionOwners.delete(sessionId);
+      if (backend && usesMultiSlotAccess(backend)) {
+        for (const [ownerKey, owner] of this.multiSlotSessionOwners) {
+          if (owner === entry) this.multiSlotSessionOwners.delete(ownerKey);
         }
       }
     }).catch((error: unknown) => {
@@ -3590,11 +3688,16 @@ export class AcpBackendAdapter {
     backend: AcpBackendId,
     sessionId: string,
   ): AcpClientEntry | undefined {
-    if (backend === "acp:antigravity") {
-      const claimed = this.antigravitySessionOwners.get(sessionId);
+    if (usesMultiSlotAccess(backend)) {
+      const claimed = this.multiSlotSessionOwners.get(multiSlotOwnerKey(backend, sessionId));
       if (claimed) return claimed;
-      const fullAccess = this.acpClients.get(ANTIGRAVITY_FULL_ACCESS_SLOT);
-      if (fullAccess?.client.ownsSession?.(sessionId) === true) return fullAccess;
+      const extraSlots: AcpClientSlot[] = backend === "acp:antigravity"
+        ? [ANTIGRAVITY_FULL_ACCESS_SLOT]
+        : [GROK_AUTO_ACCESS_SLOT, GROK_FULL_ACCESS_SLOT];
+      for (const slot of extraSlots) {
+        const entry = this.acpClients.get(slot);
+        if (entry?.client.ownsSession?.(sessionId) === true) return entry;
+      }
     }
     const environmentClient = this.environmentClients.get(JSON.stringify([backend, sessionId]));
     if (environmentClient) {
@@ -3689,10 +3792,12 @@ export class AcpBackendAdapter {
       throw new Error("ACP session store is unavailable");
     }
     const antigravity = agent.backendId === "acp:antigravity";
+    const grok = agent.backendId === "acp:grok";
     const fullAccess = antigravity && agent.launchDescriptor.args.includes(ANTIGRAVITY_FULL_ACCESS_FLAG);
+    const grokProcessMode = grok ? grokExecutionModeFromArgs(agent.launchDescriptor.args) : undefined;
     const acpCapture = createProtocolCaptureFromEnv({
       backend: agent.backendId,
-      backendInstance: fullAccess ? "full-access" : "default",
+      backendInstance: grokProcessMode ?? (fullAccess ? "full-access" : "default"),
     });
     if (acpCapture) {
       this.captureStores.push(acpCapture.store);
@@ -3715,9 +3820,20 @@ export class AcpBackendAdapter {
       ...(antigravity ? {
         antigravityFullAccess: fullAccess,
         assertSessionOwner: (sessionId: string) => {
-          const owner = this.antigravitySessionOwners.get(sessionId);
-          if (this.closed || this.antigravityTransfers.has(sessionId) || (owner && owner.client !== client)) {
+          const ownerKey = multiSlotOwnerKey("acp:antigravity", sessionId);
+          const owner = this.multiSlotSessionOwners.get(ownerKey);
+          if (this.closed || this.multiSlotTransfers.has(ownerKey) || (owner && owner.client !== client)) {
             throw new Error("The Antigravity session belongs to a different process. Try again.");
+          }
+        },
+      } : {}),
+      ...(grok ? {
+        processExecutionMode: grokProcessMode,
+        assertSessionOwner: (sessionId: string) => {
+          const ownerKey = multiSlotOwnerKey("acp:grok", sessionId);
+          const owner = this.multiSlotSessionOwners.get(ownerKey);
+          if (this.closed || this.multiSlotTransfers.has(ownerKey) || (owner && owner.client !== client)) {
+            throw new Error("The Grok session belongs to a different process. Try again.");
           }
         },
       } : {}),

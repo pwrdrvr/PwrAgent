@@ -1329,9 +1329,15 @@ export type ArchiveThreadCleanupResult = {
   unchanged?: boolean;
 };
 
+/** Cleanup jobs an owner runs at once. The progress notice draws one row
+ * for each, so the owner's queue and the notice read the same number. */
+export const ARCHIVE_CLEANUP_CONCURRENCY = 4;
+
 export type ArchiveCleanupProgress = {
   batchId: string;
-  active: Array<{ backend: AppServerBackendKind; threadId: string; worktreePath?: string }>;
+  /** Jobs running now. `threadTitle` is the archived thread's title as the
+   * owner's cache held it, so a viewer can name a thread it never loaded. */
+  active: Array<{ backend: AppServerBackendKind; threadId: string; worktreePath?: string; threadTitle?: string }>;
   queued: number;
   completed: number;
   total: number;

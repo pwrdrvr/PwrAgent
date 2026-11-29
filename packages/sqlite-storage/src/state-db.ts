@@ -9,6 +9,7 @@ import {
 import { OWNER_JOB_SCHEMA } from "./owner-job-schema";
 import { ensureAppUpdateNoticeSchema } from "./app-update-notice-store";
 import { RESEARCH_SCHEMA, ensureResearchProjections } from "./research-store";
+import { FACTORY_AUTOPILOT_SCHEMA } from "./factory-autopilot-store";
 import { removeUsageActivityIndex } from "./usage-activity-index";
 import { hasSubthreadGroupIndexes, SUBTHREAD_GROUP_INDEXES } from "./subthread-group-sqlite";
 import fs from "node:fs";
@@ -3252,6 +3253,7 @@ function ensureCurrentSchema(db: BetterSqlite3.Database): void {
         json_extract(plan_json, '$.repositoryId'), json_extract(plan_json, '$.selection.branch')
       ) WHERE creation_state IN ('pending', 'returned', 'fenced')`);
     db.exec(THREAD_REVIEW_SCHEMA);
+    db.exec(FACTORY_AUTOPILOT_SCHEMA);
     db.exec(OPERATOR_REQUEST_SCHEMA);
     db.exec(OPERATOR_REQUEST_SCOPE_INDEXES);
     ensureThreadReviewFindingStatusNames(db);

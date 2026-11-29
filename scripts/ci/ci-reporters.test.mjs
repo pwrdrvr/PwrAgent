@@ -50,11 +50,11 @@ describe("CI completion reporters", () => {
 
   it("distinguishes intentional Playwright skips from tests that never ran", () => {
     for (const [outcome, expectedStatus, results, complete] of [
-      ["expected", "passed", [{ status: "passed" }], true],
-      ["skipped", "skipped", [{ status: "skipped" }], true],
-      ["skipped", "passed", [{ status: "skipped" }], false],
+      ["expected", "passed", [{ status: "passed", duration: 250 }], true],
+      ["skipped", "skipped", [{ status: "skipped", duration: 0 }], true],
+      ["skipped", "passed", [{ status: "skipped", duration: 0 }], false],
       ["skipped", "passed", [], false],
-      ["unexpected", "passed", [{ status: "interrupted" }], false],
+      ["unexpected", "passed", [{ status: "interrupted", duration: 10 }], false],
     ]) {
       const destination = reportFile();
       const reporter = new PlaywrightReporter();
@@ -62,7 +62,9 @@ describe("CI completion reporters", () => {
         id: "test", location: { file: path.resolve("test.spec.ts") }, titlePath: () => ["test"], outcome: () => outcome, expectedStatus, results,
       }] });
       reporter.onEnd({ status: "failed" });
-      expect(JSON.parse(readFileSync(destination, "utf8")).complete).toBe(complete);
+      const report = JSON.parse(readFileSync(destination, "utf8"));
+      expect(report.complete).toBe(complete);
+      expect(report.tests[0].durationMs).toBe(results[0]?.duration ?? 0);
     }
   });
 
@@ -96,7 +98,7 @@ describe("CI completion reporters", () => {
   it("compares Playwright's selected test IDs before and after execution", () => {
     for (const change of ["none", "reorder", "missing", "extra", "replace", "duplicate"]) {
       const destination = reportFile();
-      const makeTest = (id) => ({ id, location: { file: path.resolve("test.spec.ts") }, titlePath: () => [id], outcome: () => "expected", expectedStatus: "passed", results: [{ status: "passed" }] });
+      const makeTest = (id) => ({ id, location: { file: path.resolve("test.spec.ts") }, titlePath: () => [id], outcome: () => "expected", expectedStatus: "passed", results: [{ status: "passed", duration: 10 }] });
       let tests = [makeTest("a"), makeTest("b")];
       const reporter = new PlaywrightReporter();
       reporter.onBegin({ rootDir: process.cwd() }, { allTests: () => tests });

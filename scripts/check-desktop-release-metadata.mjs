@@ -423,8 +423,8 @@ for (const expected of [
 }
 for (const expected of [
   "runs-on: ${{ matrix.runner }}",
-  "- builder_arch: x64\n            grok_platform: linux-x86_64\n            runner: ubuntu-24.04",
-  "- builder_arch: arm64\n            grok_platform: linux-aarch64\n            runner: ubuntu-24.04-arm",
+  "- builder_arch: x64\n            runner: ubuntu-24.04",
+  "- builder_arch: arm64\n            runner: ubuntu-24.04-arm",
   "PWRAGENT_LINUX_ARCH: ${{ matrix.builder_arch }}",
   "node apps/desktop/scripts/release.mjs --linux --no-publish",
   "name: linux-packages-${{ matrix.builder_arch }}",
@@ -661,7 +661,6 @@ for (const expected of [
   );
 }
 for (const expected of [
-  "stage-grok-bundle.mjs --platform macos-aarch64",
   "--prepare-only --mac-arch=arm64",
 ]) {
   assertWorkflowJobContainsText(releaseWorkflow, ".github/workflows/release.yml", "prepare", expected);

@@ -1,4 +1,20 @@
+import { factoryAdmissionSubject } from "@pwragent/owner-core/factory-admission";
+import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { createFactoryOperatorCommands, lazyFactoryCommand } from "./factory/factory-operator-commands";
+import { createOwnerFactoryAutopilot } from "./factory/factory-autopilot-runtime";
+import { createFactoryAutopilotExecution } from "./factory/factory-autopilot-execution";
+import {
+  createFactoryAutopilotLanding,
+  enqueueAutopilotPullRequest,
+  evaluateProjectAutopilotGuards,
+} from "./factory/factory-autopilot-landing";
+import {
+  appendProjectChangelogFile,
+  createFactoryAutopilotPostMerge,
+  writeRevertEvalCaseToCohortFile,
+} from "./factory/factory-autopilot-post-merge";
+import { createFactoryAutopilotSteward } from "./factory/factory-autopilot-steward";
+import { localFactoryOwner } from "./factory/factory-local-authority";
 import { createOwnerFactoryBranchReview } from "./factory/factory-branch-review-runtime";
 import { createOwnerFactoryAdmission } from "./factory/factory-admission-runtime";
 import path from "node:path";
@@ -15,7 +31,6 @@ import { initializeDesktopAutomationService, prepareDesktopAutomationShutdown, d
 import { initializeScheduledThreadActionService } from "./scheduled-actions/scheduled-thread-action-service";
 import { createRegistryAutoCompactionMonitor } from "./app-server/thread-auto-compaction-monitor";
 import { getThreadTodoService, setThreadTodoHandsOffRuleWriter } from "./thread-todos/thread-todo-runtime";
-import { setManagedGrokSignatureRejectionReporter } from "./acp/grok-managed-runtime";
 import { subscribeManagedRuntimeProgress } from "./managed-runtime-progress";
 import { setInboundPreviewSink } from "./messaging/inbound-preview-bus";
 import { setFederationMessagingPlatformStatusReader } from "./federation/federation-runtime";
@@ -40,7 +55,7 @@ import { initializeDesktopConfigStore } from "./settings/config-store/desktop-co
 import { initializeDesktopSettingsService } from "./settings/desktop-settings-singleton";
 import { initializeDesktopBackendRegistry } from "./app-server/backend-registry";
 import { getDesktopAppServerService, initializeDesktopAppServerService, startAppServerOwnerNavigation } from "./app-server/desktop-app-server-service";
-import { setGithubThreadMergeObserver } from "./pr-status/github-pr-fetcher";
+import { GithubPrFetcher, setGithubThreadMergeObserver } from "./pr-status/github-pr-fetcher";
 import { createGitHubRepositoryParentLookup } from "./pr-status/github-repository-parent";
 import { initializeDesktopFederationRuntime } from "./federation/federation-runtime";
 import { initializeDesktopMessagingRuntime } from "./messaging/messaging-runtime";
@@ -350,7 +365,6 @@ export function startOwnerServices(host: OwnerHostServices, options: OwnerStartO
 async function constructOwnerServices(host: OwnerHostServices, options: OwnerStartOptions) {
   if (ownerShutdownStarted) throw new Error("Owner startup was cancelled by shutdown.");
   installOwnerHostServices(host);
-  setManagedGrokSignatureRejectionReporter((event) => host.renderer.managedGrokSignatureRejected(event));
   ownerSubscriptions.add(subscribeManagedRuntimeProgress((event) => host.renderer.managedRuntimeProgress(event)));
   shutdownOwner = createShutdownBarrier({
     globalTimeoutMs: MAIN_PROCESS_SHUTDOWN_TIMEOUT_MS,
@@ -599,6 +613,298 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     readPrStatus: async (key) => (await service.readFactoryCachedPrStatus(key))?.pr,
   }) : undefined;
   if (factoryCommands) service.onPrStatusTransition(factoryCommands.observeStandingPr);
+  let factoryAutopilotStewardRef: ReturnType<typeof createFactoryAutopilotSteward> | undefined;
+  let factoryAutopilotLandingRef: ReturnType<typeof createFactoryAutopilotLanding> | undefined;
+  let factoryAutopilotExecutionRef: ReturnType<typeof createFactoryAutopilotExecution> | undefined;
+  let factoryAutopilotPostMergeRef: ReturnType<typeof createFactoryAutopilotPostMerge> | undefined;
+  const dispatchAutopilotTransition = async (transition: Parameters<NonNullable<typeof factoryAutopilotExecutionRef>["handleTransition"]>[0]) => {
+    await factoryAutopilotExecutionRef?.handleTransition(transition);
+    await factoryAutopilotStewardRef?.handleTransition(transition);
+    await factoryAutopilotLandingRef?.handleTransition(transition);
+    await factoryAutopilotPostMergeRef?.handleTransition(transition);
+  };
+  const factoryAutopilot = factoryOperator ? createOwnerFactoryAutopilot({
+    leaseHeld: () => federationLease.snapshot().leaseHeld,
+    readGuards: async (lookup) => evaluateProjectAutopilotGuards(lookup),
+    onTransition: dispatchAutopilotTransition,
+    onError: (message, details) => mainLog.warn(message, details),
+  }) : undefined;
+  if (factoryAutopilot) {
+    factoryAutopilotPostMergeRef = createFactoryAutopilotPostMerge(factoryAutopilot.engine, {
+      notifyRequester: async ({ run, message }) => {
+        mainLog.info("Factory Autopilot merged PR notification", {
+          runId: run.id,
+          prNumber: run.prNumber,
+          message,
+        });
+        return true;
+      },
+      appendChangelog: async ({ run, entry, prNumber }) => {
+        const projectDir = run.projectKey.startsWith("directory:")
+          ? run.projectKey.slice("directory:".length)
+          : "";
+        if (!projectDir) return false;
+        return await appendProjectChangelogFile(path.join(projectDir, "CHANGELOG.md"), entry, prNumber);
+      },
+      recordRevertEvalCase: async ({ run, evalCase }) => {
+        const projectDir = run.projectKey.startsWith("directory:")
+          ? run.projectKey.slice("directory:".length)
+          : "";
+        if (!projectDir) return { evalCaseId: evalCase.id };
+        const cohortPath = path.join(projectDir, "evals", "managed-review", "cohorts", "factory-reverts.json");
+        const result = await writeRevertEvalCaseToCohortFile(cohortPath, evalCase, run.repository);
+        return { evalCaseId: result.evalCaseId, cohortPath: result.cohortPath };
+      },
+      notifyRevert: async ({ run, revert, evalCaseId }) => {
+        mainLog.warn("Factory Autopilot detected revert on main", {
+          runId: run.id,
+          prNumber: run.prNumber,
+          revertCommitOid: revert.oid,
+          revertSubject: revert.subject,
+          evalCaseId,
+        });
+      },
+      onError: (message, details) => mainLog.warn(message, details),
+    });
+    factoryAutopilotExecutionRef = createFactoryAutopilotExecution(factoryAutopilot.engine, {
+      startSpecThread: async ({ run, brief }) => {
+        const projectDir = run.projectKey.startsWith("directory:")
+          ? run.projectKey.slice("directory:".length)
+          : "";
+        if (!projectDir) return undefined;
+        const started = await registry.startThread({
+          backend: "codex",
+          cwd: projectDir,
+          directoryKey: run.projectKey,
+          workMode: "local",
+        });
+        await registry.submitTurnIfIdle({
+          backend: "codex",
+          threadId: started.threadId,
+          input: [{ type: "text", text: brief }],
+          origin: "automation",
+          messageOrigin: { kind: "automation" },
+        });
+        return { threadId: started.threadId, threadRef: buildThreadUrl({ threadId: started.threadId, backend: "codex" }) };
+      },
+      admitWorktreeBuilder: async ({ run, brief }) => {
+        const projectDir = run.projectKey.startsWith("directory:")
+          ? run.projectKey.slice("directory:".length)
+          : "";
+        if (!projectDir) return undefined;
+        const started = await registry.startThread({
+          backend: "codex",
+          cwd: projectDir,
+          directoryKey: run.projectKey,
+          workMode: "worktree",
+          requiredWorkMode: "worktree",
+        });
+        const state = await federationRuntime.localBackend().resolveThreadAdmissionState?.({
+          backend: "codex",
+          threadId: started.threadId,
+        });
+        const worktreePath = state?.thread?.linkedDirectories.find((entry) => entry.kind === "worktree")?.worktreePath
+          ?? projectDir;
+        const owner = localFactoryOwner(federationRuntime, () => federationLease.snapshot().leaseHeld);
+        let approvalId: string | undefined;
+        if (factoryAdmission && owner && worktreePath !== projectDir && run.source.kind === "issue") {
+          const subject = factoryAdmissionSubject(run.projectKey, run.source.workItem);
+          const platform = process.platform === "win32" || process.platform === "linux" ? process.platform : "darwin";
+          const armed = await factoryAdmission.command({
+            action: "arm",
+            ...subject,
+            repository: run.repository,
+            owner,
+            target: { ...owner, threadId: started.threadId, worktreePath },
+            platform,
+            requiresE2eVm: false,
+            brief,
+          });
+          approvalId = armed.row.id;
+          await factoryAdmission.command({ action: "dispatch", ...subject, brief });
+        } else {
+          await registry.submitTurnIfIdle({
+            backend: "codex",
+            threadId: started.threadId,
+            input: [{ type: "text", text: brief }],
+            origin: "automation",
+            messageOrigin: { kind: "automation" },
+          });
+        }
+        return {
+          threadId: started.threadId,
+          threadRef: buildThreadUrl({ threadId: started.threadId, backend: "codex" }),
+          worktreePath,
+          approvalId,
+        };
+      },
+      startFreshVerifierThread: async ({ run, brief }) => {
+        const projectDir = run.projectKey.startsWith("directory:")
+          ? run.projectKey.slice("directory:".length)
+          : "";
+        if (!projectDir) return undefined;
+        const started = await registry.startThread({
+          backend: "codex",
+          cwd: projectDir,
+          directoryKey: run.projectKey,
+          workMode: "worktree",
+          requiredWorkMode: "worktree",
+        });
+        await registry.submitTurnIfIdle({
+          backend: "codex",
+          threadId: started.threadId,
+          input: [{ type: "text", text: brief }],
+          origin: "automation",
+          messageOrigin: { kind: "automation" },
+        });
+        return { threadId: started.threadId, threadRef: buildThreadUrl({ threadId: started.threadId, backend: "codex" }) };
+      },
+      onTransition: dispatchAutopilotTransition,
+      onError: (message, details) => mainLog.warn(message, details),
+    });
+    factoryAutopilotLandingRef = createFactoryAutopilotLanding(factoryAutopilot.engine, {
+      readGuards: (run) => evaluateProjectAutopilotGuards({
+        projectKey: run.projectKey,
+        repository: run.repository,
+        prUrl: run.prUrl,
+        threadId: parseThreadUrl(run.threads.builder ?? run.threads.steward ?? "")?.threadId,
+      }),
+      enqueuePullRequest: async ({ run, prNumber, headOid }) =>
+        await enqueueAutopilotPullRequest({
+          run,
+          prNumber,
+          headOid,
+          githubEnabled: () => settings.isForgeEnabled("github"),
+          github: (...args) => service.getForgeCiClient().requestGithub(...args),
+          fetcher: new GithubPrFetcher(),
+        }),
+      onError: (message, details) => mainLog.warn(message, details),
+    });
+    factoryAutopilotStewardRef = createFactoryAutopilotSteward(factoryAutopilot.engine, {
+      startPinnedReview: async ({ run, scope }) => {
+        if (!scope.baseCommitOid) return undefined;
+        const projectDir = run.projectKey.startsWith("directory:")
+          ? run.projectKey.slice("directory:".length)
+          : "";
+        if (!projectDir) return undefined;
+        let hostThreadRef = run.threads.builder ?? run.threads.steward ?? run.threads.reviewer;
+        let threadId = hostThreadRef ? parseThreadUrl(hostThreadRef)?.threadId : undefined;
+        if (!threadId) {
+          const started = await registry.startThread({
+            backend: "codex",
+            cwd: projectDir,
+            directoryKey: run.projectKey,
+            workMode: "local",
+          });
+          threadId = started.threadId;
+          hostThreadRef = buildThreadUrl({ threadId: started.threadId, backend: "codex" });
+        }
+        const hostThreadId = threadId;
+        const baseBranch = run.policy.source.ref
+          .replace(/^refs\/remotes\/origin\//, "")
+          .replace(/^refs\/heads\//, "")
+          || "main";
+        const reviewId = `autopilot:${run.id}:${scope.headCommitOid.slice(0, 7)}:r${scope.round}`;
+        const response = await registry.startPinnedManagedBranchReview(hostThreadId, {
+          id: reviewId,
+          context: {
+            workspacePath: projectDir,
+            baseBranch,
+            baseCommit: scope.baseCommitOid,
+            headCommit: scope.headCommitOid,
+          },
+          beforeTurn: async () => {},
+          observe: (reviewerThreadId, turnId, result) => {
+            if (!result) return;
+            const reviewerRef = reviewerThreadId
+              ? buildThreadUrl({ threadId: reviewerThreadId, backend: "codex" })
+              : hostThreadRef;
+            void (async () => {
+              if (result === "failed" || result === "cancelled") {
+                await factoryAutopilotStewardRef?.recordReviewFailure({
+                  projectKey: run.projectKey,
+                  runId: run.id,
+                  reason: `Pinned managed review ${result}.`,
+                });
+                return;
+              }
+              if (result === "inconclusive") {
+                await factoryAutopilotStewardRef?.recordReviewFailure({
+                  projectKey: run.projectKey,
+                  runId: run.id,
+                  reason: "Pinned managed review returned an inconclusive verdict.",
+                });
+                return;
+              }
+              const overlay = await getDesktopOverlayStore().getThreadOverlayState({
+                backend: "codex",
+                threadId: hostThreadId,
+              });
+              const entry = overlay?.managedReviewEntries?.find((item) => item.id === `managed-review:${turnId}:result`);
+              const rawFindings = entry?.output?.findings ?? [];
+              const findings = result === "findings" && rawFindings.length === 0
+                ? [{
+                    title: "Managed review reported findings",
+                    body: entry?.output?.overall_explanation || "Inspect the review thread for details.",
+                    confidence_score: 1,
+                    priority: 1,
+                    code_location: { absolute_file_path: "", line_range: { start: 0, end: 0 } },
+                  }]
+                : rawFindings;
+              await factoryAutopilotStewardRef?.ingestManagedReviewFindings({
+                projectKey: run.projectKey,
+                runId: run.id,
+                reviewId: turnId || reviewId,
+                headOid: scope.headCommitOid,
+                findings,
+                threadRef: reviewerRef,
+              });
+            })().catch((error) => {
+              mainLog.warn("Factory Autopilot failed to ingest pinned managed review verdict", {
+                runId: run.id,
+                turnId,
+                result,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            });
+          },
+        });
+        return { reviewId: response.turnId || reviewId, threadRef: hostThreadRef };
+      },
+      dispatchStewardFix: async ({ run, prompt }) => {
+        const projectDir = run.projectKey.startsWith("directory:")
+          ? run.projectKey.slice("directory:".length)
+          : "";
+        let targetRef = run.threads.steward ?? run.threads.builder;
+        let threadId = targetRef ? parseThreadUrl(targetRef)?.threadId : undefined;
+        if (!threadId) {
+          if (!projectDir) return undefined;
+          const started = await registry.startThread({
+            backend: "codex",
+            cwd: projectDir,
+            directoryKey: run.projectKey,
+            workMode: "worktree",
+            requiredWorkMode: "worktree",
+          });
+          threadId = started.threadId;
+          targetRef = buildThreadUrl({ threadId: started.threadId, backend: "codex" });
+        }
+        const submitted = await registry.submitTurnIfIdle({
+          backend: "codex",
+          threadId,
+          input: [{ type: "text", text: prompt }],
+          origin: "automation",
+          messageOrigin: { kind: "automation" },
+        });
+        return submitted.status === "started"
+          ? { threadRef: targetRef, turnId: submitted.turnId }
+          : undefined;
+      },
+      onTransition: dispatchAutopilotTransition,
+      onError: (message, details) => mainLog.warn(message, details),
+    });
+    service.onPrStatusTransition((event) => factoryAutopilot.observePrStatusTransition(event));
+  }
   const researchEnabled = () => getDesktopSettingsService().resolveResearchEnabled?.() === true;
   const readReadyDecisionProviders = async () =>
     readyDecisionProviders(await readDecisionProvidersReadiness(getDesktopSettingsService()));
@@ -994,6 +1300,7 @@ wireOwnerRendererEvents();
     factoryPublication: factoryCommands?.factoryPublication,
     factoryLanding: factoryCommands?.factoryLanding,
     factoryStanding: factoryCommands?.factoryStanding,
+    factoryAutopilot,
     prewarm: prewarmInitialThreadList,
     onConfigPatchWritten: async (patch: DesktopSettingsConfigPatch, previousProviderDefaults?: Record<string, DesktopProviderModelDefaults>) => {
       if (previousProviderDefaults) {
@@ -1141,7 +1448,6 @@ export function prepareOwnerShutdown(): void {
   ownerShutdownStarted = true;
   for (const unsubscribe of ownerSubscriptions) unsubscribe();
   ownerSubscriptions.clear();
-  setManagedGrokSignatureRejectionReporter(undefined);
   try { getExistingDesktopBackendRegistry()?.checkpointArchiveCleanupsForQuit(); }
   catch (error) { mainLog.error("archive cleanup quit checkpoint failed", { error: error instanceof Error ? error.message : String(error) }); }
   // Announce while the sockets and publishers still exist. No peer acknowledgement wait.

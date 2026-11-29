@@ -13,6 +13,7 @@ import {
 } from "node:fs";
 import {
   chmod,
+  link,
   lstat,
   mkdir,
   mkdtemp,
@@ -150,6 +151,8 @@ type ManagedCodexRuntimeOptions = {
   fetch?: typeof globalThis.fetch;
   isProcessAlive?: (pid: number) => boolean;
   now?: () => number;
+  /** The build confirmed for the selected track by a background TTL re-check. */
+  onBackgroundUpdate?: (runtime: ManagedCodexRuntime) => Promise<void>;
   platform?: NodeJS.Platform;
   probeVersion?: (command: string) => Promise<string>;
   requirePlatformSignature?: boolean;
@@ -209,10 +212,15 @@ type ParsedSemver = {
   prerelease: string[];
 };
 
+type ManagedCodexCheckResult = {
+  kind: "confirmed" | "fallback";
+  runtime: ManagedCodexRuntime;
+};
+
 const processChecks = new Set<string>();
 const activeChecks = new Map<string, {
   channel: DesktopUpdateChannel;
-  check: Promise<ManagedCodexRuntime>;
+  check: Promise<ManagedCodexCheckResult>;
 }>();
 const retryChecksAfter = new Map<string, number>();
 const markedRuntimeCommands = new Map<string, string>();
@@ -269,6 +277,8 @@ export async function ensureManagedCodexRuntime(
   if (checkMode === "ttl" && !options.waitForUpdate) {
     const cached = await readCachedRuntime(rootDir, options);
     if (cached) {
+      // Retain the executable before a background install can prune versions.
+      const active = await activateRuntime(rootDir, cached, options);
       const now = options.now?.() ?? Date.now();
       // A cache installed for the other track still serves this launch, the
       // same as a stale one: startup never waits on a download. Its refresh
@@ -280,9 +290,10 @@ export async function ensureManagedCodexRuntime(
         )
         && now >= (retryChecksAfter.get(rootDir) ?? 0)
       ) {
-        void ensureManagedCodexRuntime({
-          ...options,
-          waitForUpdate: true,
+        void checkManagedCodexRuntime(rootDir, options).then(async (result) => {
+          if (result.kind === "confirmed" && !options.signal?.aborted) {
+            await options.onBackgroundUpdate?.(result.runtime);
+          }
         }).catch((error) => {
           managedCodexLog.warn("managed_codex_background_update_failed", {
             error: error instanceof Error ? error.message : String(error),
@@ -290,9 +301,16 @@ export async function ensureManagedCodexRuntime(
           });
         });
       }
-      return await activateRuntime(rootDir, cached, options);
+      return active;
     }
   }
+  return (await checkManagedCodexRuntime(rootDir, options)).runtime;
+}
+
+async function checkManagedCodexRuntime(
+  rootDir: string,
+  options: ManagedCodexRuntimeOptions,
+): Promise<ManagedCodexCheckResult> {
   const channel = options.channel ?? MANAGED_CODEX_BUILD_CHANNEL_DEFAULT;
   for (
     let existing = activeChecks.get(rootDir);
@@ -308,7 +326,7 @@ export async function ensureManagedCodexRuntime(
     // Let it finish, then check this track.
     await existing.check.catch(() => undefined);
   }
-  const check = ensureManagedCodexRuntimeInner(rootDir, options)
+  const check = runManagedCodexCheck(rootDir, channel, options)
     .finally(() => {
       if (activeChecks.get(rootDir)?.check === check) {
         activeChecks.delete(rootDir);
@@ -318,14 +336,14 @@ export async function ensureManagedCodexRuntime(
   return await check;
 }
 
-async function ensureManagedCodexRuntimeInner(
+async function runManagedCodexCheck(
   rootDir: string,
+  channel: DesktopUpdateChannel,
   options: ManagedCodexRuntimeOptions,
-): Promise<ManagedCodexRuntime> {
+): Promise<ManagedCodexCheckResult> {
   const now = options.now?.() ?? Date.now();
   const cached = await readCachedRuntime(rootDir, options);
   const checkMode = options.checkMode ?? "ttl";
-  const channel = options.channel ?? MANAGED_CODEX_BUILD_CHANNEL_DEFAULT;
   if (
     !(cached && isCachedForOtherTrack(cached, options))
     && (
@@ -340,7 +358,10 @@ async function ensureManagedCodexRuntimeInner(
     if (!cached) {
       throw new Error("No verified managed Codex runtime is installed.");
     }
-    return await activateRuntime(rootDir, cached, options);
+    return {
+      kind: cached.metadata.channel === channel ? "confirmed" : "fallback",
+      runtime: await activateRuntime(rootDir, cached, options),
+    };
   }
 
   processChecks.add(rootDir);
@@ -367,18 +388,28 @@ async function ensureManagedCodexRuntimeInner(
       ...(latestTag ? { latestTag } : {}),
       ...(prereleaseTag ? { prereleaseTag } : {}),
     };
-    if (cached?.metadata.tag === release.tag) {
-      const metadata = { ...cached.metadata, ...observed, checkedAt: now };
+    // Preserve a verified legacy receipt before changing the shared pointer.
+    if (cached?.metadata.channel && cached.metadata.channel !== channel) {
+      await writeRuntimeReceipt(rootDir, trackReceiptName(cached.metadata.channel), cached.metadata, true);
+    }
+    const installed = cached?.metadata.tag === release.tag ? cached
+      : await readRuntimeReceipt(
+        rootDir,
+        trackReceiptName(channel === "latest" ? "prerelease" : "latest"),
+        options,
+        release.tag,
+      );
+    if (installed) {
+      const metadata = { ...installed.metadata, ...observed, checkedAt: now };
       await writeMetadata(rootDir, metadata);
       retryChecksAfter.delete(rootDir);
       // Nothing new to fetch: the check ends quietly instead of leaving a
       // "Checking" strip up for a build that was already installed.
       progress.idle();
-      return await activateRuntime(
-        rootDir,
-        { ...cached, metadata },
-        options,
-      );
+      return {
+        kind: "confirmed",
+        runtime: await activateRuntime(rootDir, { ...installed, metadata }, options),
+      };
     }
     const runtime = await installRelease(
       rootDir,
@@ -396,7 +427,7 @@ async function ensureManagedCodexRuntimeInner(
     });
     const active = await activateRuntime(rootDir, runtime, options);
     progress.ready(runtime.metadata.tag);
-    return active;
+    return { kind: "confirmed", runtime: active };
   } catch (error) {
     managedCodexLog.warn("managed_codex_runtime_update_failed", {
       channel,
@@ -415,19 +446,15 @@ async function ensureManagedCodexRuntimeInner(
       if (!options.signal?.aborted) {
         retryChecksAfter.set(rootDir, now + MANAGED_CODEX_RETRY_BACKOFF_MS);
       }
-      return await activateRuntime(rootDir, cached, options);
+      return { kind: "fallback", runtime: await activateRuntime(rootDir, cached, options) };
     }
     throw error;
   }
 }
 
 /**
- * Whether the cached bundle was installed by a check following the other
- * track. The managed root is machine-wide, so a profile on Prerelease rewrites
- * the record a profile on Latest reads next; a fresh `checkedAt` alone would
- * hand Latest the build it exists to avoid. A record written before tracks
- * existed names no channel and is left alone, so an offline machine does not
- * re-check on every launch forever.
+ * A legacy shared receipt from the other track can serve while the selected
+ * track is checked. A receipt written before tracks existed names no channel.
  */
 function isCachedForOtherTrack(
   cached: ManagedCodexRuntime,
@@ -1668,15 +1695,59 @@ async function readCachedRuntime(
   rootDir: string,
   options: ManagedCodexRuntimeOptions,
 ): Promise<ManagedCodexRuntime | undefined> {
+  const channel = options.channel ?? MANAGED_CODEX_BUILD_CHANNEL_DEFAULT;
+  const [tracked, shared] = await Promise.all([
+    readRuntimeReceiptMetadata(rootDir, trackReceiptName(channel)),
+    readRuntimeReceiptMetadata(rootDir, "managed-release.json"),
+  ]);
+  // An older PwrAgent can write a newer shared receipt for this track. Use
+  // the most recently checked selection, which may be a version downgrade.
+  const sharedIsNewer = shared?.channel === channel
+    && typeof shared.checkedAt === "number"
+    && typeof tracked?.checkedAt === "number"
+    && shared.checkedAt > tracked.checkedAt;
+  const [preferred, fallback] = sharedIsNewer ? [shared, tracked] : [tracked, shared];
+  return await validateRuntimeReceipt(rootDir, preferred, options)
+    ?? await validateRuntimeReceipt(rootDir, fallback, options);
+}
+
+async function readRuntimeReceiptMetadata(
+  rootDir: string,
+  receipt: string,
+): Promise<Partial<ManagedCodexMetadata> | undefined> {
   try {
     const metadata = JSON.parse(
-      await readFile(path.join(rootDir, "managed-release.json"), "utf8"),
-    ) as Partial<ManagedCodexMetadata>;
+      await readFile(path.join(rootDir, receipt), "utf8"),
+    ) as Partial<ManagedCodexMetadata> | null;
+    return metadata ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function readRuntimeReceipt(
+  rootDir: string,
+  receipt: string,
+  options: ManagedCodexRuntimeOptions,
+  expectedTag?: string,
+): Promise<ManagedCodexRuntime | undefined> {
+  const metadata = await readRuntimeReceiptMetadata(rootDir, receipt);
+  return await validateRuntimeReceipt(rootDir, metadata, options, expectedTag);
+}
+
+async function validateRuntimeReceipt(
+  rootDir: string,
+  metadata: Partial<ManagedCodexMetadata> | undefined,
+  options: ManagedCodexRuntimeOptions,
+  expectedTag?: string,
+): Promise<ManagedCodexRuntime | undefined> {
+  try {
     if (
-      metadata.schemaVersion !== MANAGED_CODEX_METADATA_VERSION
+      metadata?.schemaVersion !== MANAGED_CODEX_METADATA_VERSION
       || metadata.repository !== MANAGED_CODEX_REPOSITORY
       || typeof metadata.tag !== "string"
       || !isManagedCodexTagEligible(metadata.tag)
+      || (expectedTag !== undefined && metadata.tag !== expectedTag)
       || typeof metadata.asset !== "string"
       || typeof metadata.sha256 !== "string"
       || typeof metadata.checkedAt !== "number"
@@ -1756,7 +1827,9 @@ export async function retainManagedCodexCommand(
   if (path.dirname(versionRoot) !== path.join(rootDir, "versions")) return;
   // Check the installed bundle's metadata and required files before retaining
   // it. Signature and entitlement verification belong to installation.
-  const runtime = await readCachedRuntime(rootDir, options);
+  const runtime = options.channel
+    ? await readCachedRuntime(rootDir, options)
+    : await readRuntimeReceipt(rootDir, "managed-release.json", options);
   if (!runtime || runtime.command !== command) {
     throw new Error("Cached managed Codex selection is no longer valid");
   }
@@ -1788,6 +1861,12 @@ async function pruneSupersededVersions(
 ): Promise<void> {
   const versionsRoot = path.join(rootDir, "versions");
   const entries = await readdir(versionsRoot, { withFileTypes: true });
+  const trackTags = await Promise.all(
+    (["latest", "prerelease"] as const).map(async (channel) => {
+      const metadata = await readRuntimeReceiptMetadata(rootDir, trackReceiptName(channel));
+      return readMetadataTag(metadata?.tag);
+    }),
+  );
   const superseded = entries
     .filter((entry) =>
       entry.isDirectory()
@@ -1806,7 +1885,7 @@ async function pruneSupersededVersions(
   for (const entry of superseded) {
     const versionRoot = path.join(versionsRoot, entry.name);
     const active = await hasActiveRuntimeMarker(versionRoot, processAlive);
-    if (active || entry.name === compatibilityTag) {
+    if (active || entry.name === compatibilityTag || trackTags.includes(entry.name)) {
       continue;
     }
     try {
@@ -1864,14 +1943,40 @@ async function writeMetadata(
   metadata: ManagedCodexMetadata,
 ): Promise<void> {
   await mkdir(rootDir, { recursive: true });
-  const temporaryPath = path.join(
-    rootDir,
-    `.managed-release-${process.pid}-${Date.now()}.tmp`,
-  );
+  if (metadata.channel) {
+    await writeRuntimeReceipt(rootDir, trackReceiptName(metadata.channel), metadata);
+  }
+  // Older PwrAgent versions still read the last activated build here.
+  await writeRuntimeReceipt(rootDir, "managed-release.json", metadata);
+}
+
+function trackReceiptName(channel: DesktopUpdateChannel): string {
+  return `managed-release.${channel}.json`;
+}
+
+async function writeRuntimeReceipt(
+  rootDir: string,
+  receipt: string,
+  metadata: ManagedCodexMetadata,
+  preserveExisting = false,
+): Promise<void> {
+  const destination = path.join(rootDir, receipt);
+  const temporaryPath = path.join(rootDir, `.${receipt}-${randomUUID()}.tmp`);
   await writeFile(temporaryPath, `${JSON.stringify(metadata, null, 2)}\n`, {
     flag: "wx",
   });
-  await rename(temporaryPath, path.join(rootDir, "managed-release.json"));
+  try {
+    if (preserveExisting) {
+      // Publish the legacy receipt only if another profile has yet to do so.
+      await link(temporaryPath, destination);
+    } else {
+      await rename(temporaryPath, destination);
+    }
+  } catch (error) {
+    if (!preserveExisting || !isFileSystemError(error, "EEXIST")) throw error;
+  } finally {
+    await rm(temporaryPath, { force: true });
+  }
 }
 
 function versionForTag(tag: string): string {

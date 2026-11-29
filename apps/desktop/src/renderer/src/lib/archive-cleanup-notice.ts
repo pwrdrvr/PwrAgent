@@ -1,19 +1,108 @@
-import type {
-  ArchiveCleanupProgress,
-  ArchiveThreadCleanupResult,
+import {
+  ARCHIVE_CLEANUP_CONCURRENCY,
+  type ArchiveCleanupProgress,
+  type ArchiveThreadCleanupResult,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { createElement } from "react";
 import type { AppNoticeToastNotice } from "../features/notifications/AppNoticeToast";
+import { ArchiveCleanupProgressBody, type ArchiveCleanupSlotRow } from "../features/notifications/ArchiveCleanupProgressBody";
 import { withThreadActionErrorContext, type ThreadActionErrorContext } from "./thread-action-error-context";
 
-export function formatArchiveCleanupProgress(progress: ArchiveCleanupProgress): AppNoticeToastNotice | undefined {
+/** Rows the progress notice draws: one per job the owner runs at once. */
+export const ARCHIVE_CLEANUP_SLOTS = ARCHIVE_CLEANUP_CONCURRENCY;
+
+const CHECKOUT_LABEL_MAX = 22;
+
+export type ArchiveCleanupSlots = readonly (string | undefined)[];
+
+export function archiveCleanupJobKey(job: ArchiveCleanupProgress["active"][number]): string {
+  return `${job.backend}:${job.threadId}`;
+}
+
+/**
+ * Places running jobs in rows. A job keeps its row from start to finish, a
+ * new job takes the lowest free row, and the row count never shrinks within
+ * a batch: it is `slotCount`, or the most rows the batch has needed.
+ */
+export function assignArchiveCleanupSlots(
+  previous: ArchiveCleanupSlots,
+  activeKeys: readonly string[],
+  slotCount = ARCHIVE_CLEANUP_SLOTS,
+): (string | undefined)[] {
+  const active = new Set(activeKeys);
+  const slots: (string | undefined)[] = Array.from({ length: Math.max(slotCount, previous.length) }, (_, index) => {
+    const key = previous[index];
+    return key !== undefined && active.has(key) ? key : undefined;
+  });
+  const placed = new Set(slots);
+  for (const key of activeKeys) {
+    if (placed.has(key)) continue;
+    const free = slots.indexOf(undefined);
+    if (free === -1) slots.push(key);
+    else slots[free] = key;
+    placed.add(key);
+  }
+  return slots;
+}
+
+/**
+ * The last two path segments (the worktree id and the repository), trimmed in
+ * the middle when long so both ends stay readable.
+ */
+export function shortCheckoutLabel(worktreePath: string, max = CHECKOUT_LABEL_MAX): string {
+  const label = worktreePath.split(/[\\/]+/).filter(Boolean).slice(-2).join("/");
+  if (label.length <= max) return label;
+  const tail = Math.ceil((max - 1) / 2);
+  return `${label.slice(0, max - 1 - tail)}…${label.slice(-tail)}`;
+}
+
+export function formatArchiveCleanupProgress(
+  progress: ArchiveCleanupProgress,
+  options: {
+    slots?: ArchiveCleanupSlots;
+    /** A title the viewer knows when the owner sent none. */
+    threadTitle?: (job: ArchiveCleanupProgress["active"][number]) => string | undefined;
+    minimized?: boolean;
+    onToggleMinimized?: () => void;
+  } = {},
+): AppNoticeToastNotice | undefined {
   if (progress.active.length === 0 && progress.queued === 0) return undefined;
+  const jobs = new Map(progress.active.map((job) => [archiveCleanupJobKey(job), job]));
+  const slots = options.slots ?? assignArchiveCleanupSlots([], [...jobs.keys()]);
+  const rows: (ArchiveCleanupSlotRow | undefined)[] = slots.map((key) => {
+    const job = key === undefined ? undefined : jobs.get(key);
+    if (!job || key === undefined) return undefined;
+    // Some sources title an untitled thread with its id; a checkout label
+    // reads better than a UUID.
+    const title = [job.threadTitle, options.threadTitle?.(job)]
+      .map((candidate) => candidate?.trim())
+      .find((candidate) => candidate && candidate !== job.threadId);
+    const checkout = job.worktreePath ? shortCheckoutLabel(job.worktreePath) : undefined;
+    return {
+      key,
+      name: title || checkout || "Archived thread",
+      ...(title && checkout ? { checkout } : {}),
+      ...(job.worktreePath ? { worktreePath: job.worktreePath } : {}),
+    };
+  });
+  const title = "Cleaning up archived worktrees";
+  const counts = `${progress.completed} of ${progress.total} done`;
+  const message = `${progress.active.length} active · ${progress.queued} waiting`;
+  const minimized = options.minimized === true;
+  const percent = progress.total > 0 ? Math.round((progress.completed / progress.total) * 100) : 0;
   return {
     id: `archive-cleanup:${progress.batchId}`,
-    title: "Cleaning up archived worktrees",
-    message: `${progress.completed} of ${progress.total} completed · ${progress.active.length} active · ${progress.queued} waiting`,
+    title,
+    message,
     autoDismiss: false,
-    status: { label: "In progress", state: "progress" },
-    facts: progress.active.flatMap((job) => job.worktreePath ? [{ label: "Worktree", value: job.worktreePath }] : []),
+    status: { label: counts, state: "progress" },
+    ...(options.onToggleMinimized ? {
+      minimize: { minimized, onToggle: options.onToggleMinimized, title: `Cleaning up worktrees · ${progress.completed} of ${progress.total}` },
+    } : {}),
+    body: createElement(ArchiveCleanupProgressBody, { percent, label: counts, rows, minimized }),
+    copyText: [title, counts, message, ...rows.flatMap((row) => row
+      ? [row.checkout && row.worktreePath ? `${row.name}: ${row.worktreePath}` : row.worktreePath ?? row.name]
+      : [])].join("\n"),
   };
 }
 

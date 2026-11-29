@@ -26,7 +26,7 @@ import { buildActiveTurnKey, buildActiveTurnModeKey, parseActiveTurnKey, parseTh
 
 type TurnIdentity = { backend: AppServerBackendKind; threadId: string; turnId: string };
 type TurnInputSourceRecord = {
-  source: TurnInputSource;
+  source?: TurnInputSource;
   reviewFix?: boolean;
   admittedCodexTurnSequence?: number;
 };
@@ -390,11 +390,20 @@ export class RegistryTurnState {
     admittedCodexTurnSequence?: number,
     reviewFix?: boolean,
   ): void {
-    this.turnInputSources.set(turnInputSourceKey(turn), {
+    const key = turnInputSourceKey(turn);
+    this.turnInputSources.set(key, {
       source,
-      ...(reviewFix ? { reviewFix: true } : {}),
+      ...(reviewFix || this.turnInputSources.get(key)?.reviewFix ? { reviewFix: true } : {}),
       admittedCodexTurnSequence,
     });
+  }
+
+  markTurnReviewFix(turn: TurnIdentity): boolean {
+    const key = turnInputSourceKey(turn);
+    const existing = this.turnInputSources.get(key);
+    if (existing?.reviewFix) return false;
+    this.turnInputSources.set(key, { ...existing, reviewFix: true });
+    return true;
   }
 
   readTurnInputSource(turn: TurnIdentity): TurnInputSource | undefined {
@@ -433,7 +442,7 @@ export class RegistryTurnState {
     const pending = this.readPendingCodexTurnInputRecord(threadId, observedSequence);
     if (pending === undefined) return !this.turnInputSources.has(pendingKey);
     if (this.readTurnInputSource(turn) === undefined) {
-      this.rememberTurnInputSource(turn, pending.source, undefined, pending.reviewFix);
+      this.rememberTurnInputSource(turn, pending.source ?? "unknown", undefined, pending.reviewFix);
     }
     this.turnInputSources.delete(pendingKey);
     return true;

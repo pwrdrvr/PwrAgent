@@ -1,21 +1,154 @@
 import type { AcpAgentSettingsEntry } from "@pwragent/shared/contracts/backend";
 import type { DesktopUpdateChannel } from "@pwragent/shared/contracts/settings";
 
+const AUTH_REQUIRED_RE = /(?:^|:\s*)Authentication required\b/i;
+const GEMINI_API_KEY_MISSING_RE =
+  /(?:^|:\s*)Gemini API key is missing or not configured\b/i;
+
+function acpAuthDiagnostic(entry: AcpAgentSettingsEntry): string {
+  return (
+    entry.lastDiscoveryError ?? entry.lastError ?? entry.unavailableReason ?? ""
+  );
+}
+
+/** Quote a selected executable for a POSIX shell or Windows PowerShell so a
+ * bundled/custom build signs in through that exact build. */
+function quoteShellExecutable(command: string, windows: boolean): string {
+  const quoted = "'" + command.replaceAll("'", windows ? "''" : "'\"'\"'") + "'";
+  return `${windows ? "& " : ""}${quoted}`;
+}
+
+export type AcpSignInGuidance =
+  | {
+      kind: "terminal-command";
+      /** Short state text shown after the Account step title. */
+      stepLabel: string;
+      /** One sentence telling the operator how to run the command. */
+      detail: (agentName: string) => string;
+      /** Build the copyable login command for the selected executable. */
+      command: (activeCommand: string | undefined, windows: boolean) => string;
+    }
+  | {
+      kind: "tui";
+      /** Short state text shown after the Account step title. */
+      stepLabel: string;
+      /** One sentence explaining how to sign in inside the CLI's own TUI. */
+      detail: (agentName: string) => string;
+    };
+
 /** Local discovery can mark Grok as not requiring auth even when opening a
  * session returned an authentication rejection. The session is authoritative. */
-export function grokSignInRequired(entry: AcpAgentSettingsEntry): boolean {
+function grokSignInRequired(entry: AcpAgentSettingsEntry): boolean {
   if (entry.registryId !== "grok" || !entry.installed) return false;
-  const detail =
-    entry.lastDiscoveryError ?? entry.lastError ?? entry.unavailableReason;
   return entry.authStatus === "required"
-    || /(?:^|:\s*)Authentication required\b/i.test(detail ?? "");
+    || AUTH_REQUIRED_RE.test(acpAuthDiagnostic(entry));
+}
+
+/** Kimi Code 2.1.0 returns JSON-RPC -32000 "Authentication required" on
+ * `session/new` when no provider or Moonshot sign-in is configured. */
+function kimiSignInRequired(entry: AcpAgentSettingsEntry): boolean {
+  if (entry.registryId !== "kimi" || !entry.installed) return false;
+  return entry.authStatus === "required"
+    || AUTH_REQUIRED_RE.test(acpAuthDiagnostic(entry));
+}
+
+/** Gemini CLI 0.70.0 defaults to `gemini-api-key` when unconfigured and returns
+ * JSON-RPC -32000 "Gemini API key is missing or not configured." on
+ * `session/new`, or "Authentication required." from `RequestError.authRequired`.
+ * Consumer-account refusals stay on their own `unavailableReason` copy. */
+function geminiSignInRequired(entry: AcpAgentSettingsEntry): boolean {
+  if (entry.registryId !== "gemini" || !entry.installed) return false;
+  const detail = acpAuthDiagnostic(entry);
+  return entry.authStatus === "required"
+    || AUTH_REQUIRED_RE.test(detail)
+    || GEMINI_API_KEY_MISSING_RE.test(detail);
+}
+
+/** Qwen Code 0.26.1 returns JSON-RPC -32000 "Authentication required: Use Qwen
+ * Code CLI to authenticate first." on `session/new` when unauthenticated. */
+function qwenSignInRequired(entry: AcpAgentSettingsEntry): boolean {
+  if (entry.registryId !== "qwen" || !entry.installed) return false;
+  return entry.authStatus === "required"
+    || AUTH_REQUIRED_RE.test(acpAuthDiagnostic(entry));
 }
 
 /** A command to paste into a POSIX shell or Windows PowerShell. Use the
  * selected executable so a bundled/custom build signs in through that build. */
-export function grokSignInCommand(command: string, windows: boolean): string {
-  const quoted = "'" + command.replaceAll("'", windows ? "''" : "'\"'\"'") + "'";
-  return `${windows ? "& " : ""}${quoted} login`;
+function grokSignInCommand(command: string, windows: boolean): string {
+  return `${quoteShellExecutable(command, windows)} login`;
+}
+
+/** Kimi Code signs in via `kimi login` (device-code flow). */
+function kimiSignInCommand(command: string, windows: boolean): string {
+  return `${quoteShellExecutable(command, windows)} login`;
+}
+
+const ACP_SIGN_IN_HANDLERS: Record<
+  string,
+  { detect: (entry: AcpAgentSettingsEntry) => boolean; guidance: AcpSignInGuidance }
+> = {
+  grok: {
+    detect: grokSignInRequired,
+    guidance: {
+      kind: "terminal-command",
+      stepLabel: "Sign in from a terminal",
+      detail: (name) =>
+        `${name} signs in to your xAI account from its own CLI. Run this in a terminal, finish in the browser it opens, then check again. It is separate from PwrAgent.`,
+      command: (activeCommand, windows) =>
+        grokSignInCommand(activeCommand || "grok", windows),
+    },
+  },
+  kimi: {
+    detect: kimiSignInRequired,
+    guidance: {
+      kind: "terminal-command",
+      stepLabel: "Sign in from a terminal",
+      detail: (name) =>
+        `${name} signs in to your Moonshot account from its own CLI. Run this in a terminal, finish the device-code sign-in, then check again. It is separate from PwrAgent.`,
+      command: (activeCommand, windows) =>
+        kimiSignInCommand(activeCommand || "kimi", windows),
+    },
+  },
+  gemini: {
+    detect: geminiSignInRequired,
+    guidance: {
+      kind: "tui",
+      stepLabel: "Sign in inside its terminal UI",
+      detail: (name) =>
+        `${name} signs in to your Google account only inside its own terminal UI — it has no standalone login command. Open ${name} in a terminal, run /auth, then check again. It is separate from PwrAgent.`,
+    },
+  },
+  qwen: {
+    detect: qwenSignInRequired,
+    guidance: {
+      kind: "tui",
+      stepLabel: "Sign in inside its terminal UI",
+      detail: (name) =>
+        `${name} signs in to your Alibaba Cloud account only inside its own terminal UI — it has no standalone login command. Open ${name} in a terminal, run /auth, then check again. It is separate from PwrAgent.`,
+    },
+  },
+};
+
+export function acpSignInGuidance(
+  entry: AcpAgentSettingsEntry,
+): AcpSignInGuidance | undefined {
+  const handler = ACP_SIGN_IN_HANDLERS[entry.registryId];
+  return handler?.detect(entry) ? handler.guidance : undefined;
+}
+
+export function acpSignInRequired(entry: AcpAgentSettingsEntry): boolean {
+  return acpSignInGuidance(entry) !== undefined;
+}
+
+export function acpSignInCommand(
+  registryId: string,
+  activeCommand: string | undefined,
+  windows: boolean,
+): string | undefined {
+  const guidance = ACP_SIGN_IN_HANDLERS[registryId]?.guidance;
+  return guidance?.kind === "terminal-command"
+    ? guidance.command(activeCommand, windows)
+    : undefined;
 }
 
 /**

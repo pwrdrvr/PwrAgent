@@ -140,7 +140,6 @@ import {
   MANAGED_CODEX_BUILD_CHANNEL_DEFAULT,
   MANAGED_GIT_BUILD_CHANNEL_DEFAULT,
   parseDesktopUpdateChannel,
-  MANAGED_GROK_BUILD_CHANNEL_DEFAULT,
   MAX_PR_AUTO_DISPATCH_BUDGET_CAPACITY,
   MAX_PR_AUTO_DISPATCH_BUDGET_REFILL_PER_MINUTE,
   MAX_REPEATED_LARGE_OUTPUT_CALLS,
@@ -394,13 +393,12 @@ type DesktopSettingsServiceOptions = {
   configPath?: string;
   configStore?: DesktopConfigStore;
   defaultDeveloperMode?: boolean;
-  defaultManagedGrokBuilds?: boolean;
-  retainCachedCodexCommand?: (command: string) => Promise<void>;
+  retainCachedCodexCommand?: (command: string, channel?: DesktopUpdateChannel) => Promise<void>;
   ensureManagedCodexRuntime?: (options: {
     channel: DesktopUpdateChannel;
     checkMode: ManagedCodexCheckMode;
+    onBackgroundUpdate?: (runtime: ManagedCodexRuntime) => Promise<void>;
     signal?: AbortSignal;
-    waitForUpdate?: boolean;
   }) => Promise<ManagedCodexRuntime>;
   /**
    * OpenAI's own Codex, installed by PwrAgent for an operator who has no
@@ -464,19 +462,11 @@ type ConfigReadResult = {
 function providerConfigSection(provider: ProviderProjection): {
   cliPath?: string;
   enabled?: boolean;
-  managedBuilds?: boolean;
-  managedBuildChannel?: DesktopUpdateChannel;
 } {
   return {
     enabled: provider.configured.enabled,
     ...(provider.configured.commandOverride
       ? { cliPath: provider.configured.commandOverride }
-      : {}),
-    ...(provider.configured.managedBuilds !== undefined
-      ? { managedBuilds: provider.configured.managedBuilds }
-      : {}),
-    ...(provider.configured.managedBuildChannel !== undefined
-      ? { managedBuildChannel: provider.configured.managedBuildChannel }
       : {}),
   };
 }
@@ -1851,13 +1841,6 @@ export class DesktopSettingsService {
             ACP_AGENTS_GROK_CLI_PATH_ENV,
           ),
           enabled: config.acpAgents?.grok?.enabled ?? true,
-          managedBuilds:
-            config.acpAgents?.grok?.managedBuilds
-            ?? this.options.defaultManagedGrokBuilds
-            ?? true,
-          managedBuildChannel:
-            config.acpAgents?.grok?.managedBuildChannel
-            ?? MANAGED_GROK_BUILD_CHANNEL_DEFAULT,
         },
         kimi: {
           cliPath: this.resolveString(
@@ -2411,10 +2394,13 @@ export class DesktopSettingsService {
   ): DesktopCodexDiscoverySnapshot {
     const codexDiscoveryCommand = this.resolveActiveCodexCommand(config);
     const provider = this.configStore.read("providers").codex;
-    let codexDiscovery = this.codexDiscoveryCoordinator.peek?.(
-      codexDiscoveryCommand,
-    ) ?? codexDiscoveryFromProvider(
-      this.rejectedStartupCachedCommand ? { ...provider, lastKnownGood: undefined } : provider,
+    let codexDiscovery = applyOpenAiCodexFallback(
+      this.codexDiscoveryCoordinator.peek?.(
+        codexDiscoveryCommand,
+      ) ?? codexDiscoveryFromProvider(
+        this.rejectedStartupCachedCommand ? { ...provider, lastKnownGood: undefined } : provider,
+      ),
+      this.openAiCodexRuntime,
     );
     // Startup discovery may find the next launch's executable while this
     // process retains its current one. "Using" must describe that selection.
@@ -2832,7 +2818,8 @@ export class DesktopSettingsService {
         "setup-user-action",
       ]);
       // Install the track this write saves, not the one it replaces.
-      await this.ensureManagedCodexRuntime("force", {
+      this.managedCodexRuntime = await this.options.ensureManagedCodexRuntime({
+        checkMode: "force",
         channel: patch.models?.codex?.managedBuildChannel
           ?? this.resolveManagedCodexBuildChannel(),
       });
@@ -3432,7 +3419,14 @@ export class DesktopSettingsService {
           this.sessionCodexRetention = Promise.resolve()
             .then(async () => {
               if (this.commandDiscoveryLifetime.signal.aborted) return;
-              await (this.options.retainCachedCodexCommand ?? retainManagedCodexCommand)(cached.command);
+              const channel = this.resolveManagedCodexEnabled()
+                ? this.resolveManagedCodexBuildChannel()
+                : undefined;
+              if (this.options.retainCachedCodexCommand) {
+                await this.options.retainCachedCodexCommand(cached.command, channel);
+              } else {
+                await retainManagedCodexCommand(cached.command, { channel });
+              }
             })
             .then(() => {
               if (this.commandDiscoveryLifetime.signal.aborted
@@ -3574,23 +3568,25 @@ export class DesktopSettingsService {
 
   private runCodexDiscovery(
     permit: ProviderDiscoveryPermit,
+    installedUpdate?: ManagedCodexRuntime,
   ): Promise<void> {
     assertProviderDiscoveryPermit(permit);
     return this.commandDiscoveryLifetime.run(
-      () => this.runAdmittedCodexDiscovery(permit),
+      () => this.runAdmittedCodexDiscovery(permit, installedUpdate),
       undefined,
     );
   }
 
   private async runAdmittedCodexDiscovery(
     permit: ProviderDiscoveryPermit,
+    installedUpdate?: ManagedCodexRuntime,
   ): Promise<void> {
     assertProviderDiscoveryPermit(permit);
     let releaseCommandSelection!: () => void;
     const commandSelection = new Promise<void>((resolve) => {
       releaseCommandSelection = resolve;
     });
-    const attempt = this.runCodexDiscoveryAttempt(permit, releaseCommandSelection).finally(() => {
+    const attempt = this.runCodexDiscoveryAttempt(permit, releaseCommandSelection, installedUpdate).finally(() => {
       // Settled marks the attempt, not its outcome. A discovery that ran and
       // found nothing is a real answer that surfaces must be free to act on;
       // only a discovery that has not run yet leaves them without one.
@@ -3611,24 +3607,47 @@ export class DesktopSettingsService {
   private async runCodexDiscoveryAttempt(
     permit: ProviderDiscoveryPermit,
     releaseCommandSelection: () => void,
+    installedUpdate?: ManagedCodexRuntime,
   ): Promise<void> {
+    const selectionGeneration = this.sessionCodexSelectionGeneration;
     await this.sessionCodexRetention;
     const signal = this.commandDiscoveryLifetime.signal;
-    if (signal.aborted) return;
+    const selectionChanged = () =>
+      signal.aborted || selectionGeneration !== this.sessionCodexSelectionGeneration;
+    if (selectionChanged()) return;
     this.codexSpawnEnvHydratedAt = undefined;
     const config = this.readConfig().config;
     const checkMode = permit.intent === "startup" ? "ttl" : "force";
     const previousManagedCommand =
-      this.managedCodexRuntime?.command
+      this.sessionCodexCommand?.command
+      ?? this.managedCodexRuntime?.command
       ?? this.configStore.read("providers").codex.lastKnownGood?.selectedCommand;
     const managedStartedAt = performance.now();
     try {
-      this.managedCodexRuntime = await this.resolveManagedCodexRuntime(
+      const runtime = installedUpdate ?? await this.resolveManagedCodexRuntime(
         config,
         checkMode,
+        checkMode === "ttl" ? async (updated) => {
+          // Let the original executable probes finish recording the cache
+          // before the verified update starts a new selection.
+          await this.codexDiscoveryPromise?.catch(() => undefined);
+          if (selectionChanged() || !this.resolveManagedCodexEnabled()
+            || this.resolveManagedCodexBuildChannel() !== (
+              config.models?.codex?.managedBuildChannel ?? MANAGED_CODEX_BUILD_CHANNEL_DEFAULT
+            )) return;
+          if (updated.command === this.managedCodexRuntime?.command) {
+            this.managedCodexRuntime = updated;
+            this.options.onStartupDiscoveryResult?.();
+            return;
+          }
+          await this.runCodexDiscovery(permit, updated);
+        } : undefined,
       );
+      if (selectionChanged()) return;
+      this.managedCodexRuntime = runtime;
       this.managedCodexError = undefined;
     } catch (error) {
+      if (selectionChanged()) return;
       this.managedCodexError = error instanceof Error
         ? error.message
         : String(error);
@@ -3640,7 +3659,7 @@ export class DesktopSettingsService {
         failed: Boolean(this.managedCodexError),
       });
     }
-    if (signal.aborted) return;
+    if (selectionChanged()) return;
     if (this.managedCodexRuntime) {
       // Release callers already awaiting selection before a listener closes
       // their client. close() drains initialization, which would otherwise
@@ -3651,8 +3670,10 @@ export class DesktopSettingsService {
       this.managedCodexRuntime
       && this.resolveManagedCodexEnabled()
       && this.managedCodexRuntime.command !== previousManagedCommand
-      && !this.sessionCodexCommand
     ) {
+      // A retained startup executable can launch promptly. Once the managed
+      // build is verified, the next generation must resolve the new command.
+      this.sessionCodexCommand = undefined;
       this.managedCodexRuntimeSwitchPending = true;
       await this.publishManagedCodexSelectionChange({
         enabled: true,
@@ -3660,7 +3681,7 @@ export class DesktopSettingsService {
         runtime: this.managedCodexRuntime,
       });
     }
-    if (signal.aborted) return;
+    if (selectionChanged()) return;
     const configuredCommand = this.resolveActiveCodexCommand(config);
     const executableStartedAt = performance.now();
     const discovery = await this.codexDiscoveryCoordinator.discover(
@@ -3671,13 +3692,13 @@ export class DesktopSettingsService {
         signal,
       },
     );
-    if (signal.aborted) return;
+    if (selectionChanged()) return;
     settingsLog.info("Codex discovery executable probes completed", {
       durationMs: Math.round(performance.now() - executableStartedAt),
       candidateCount: discovery.candidates.length,
     });
     const effective = await this.applyInstalledOpenAiCodex(discovery);
-    if (signal.aborted) return;
+    if (selectionChanged()) return;
     const profilesStartedAt = performance.now();
     this.codexProfiles = normalizeCodexProfilesSnapshot(
       discoverCodexAuthProfiles({
@@ -3780,6 +3801,19 @@ export class DesktopSettingsService {
     throw new Error(
       "Codex discovery has not selected an executable. Select Check again under Setup in Settings → Codex.",
     );
+  }
+
+  /**
+   * The currently selected Codex executable and version, without probing.
+   */
+  readSelectedCodexSelection(): { command?: string; version?: string } {
+    const selected = this.readSelectedCodexCommand();
+    return selected
+      ? {
+          command: selected.command,
+          ...(selected.version ? { version: selected.version } : {}),
+        }
+      : {};
   }
 
   /**
@@ -3896,14 +3930,7 @@ export class DesktopSettingsService {
         .value
         .trim() || undefined
       : undefined;
-    const shouldResolveManagedGrok =
-      grokEnabled
-      && !grokOverride
-      && (
-        grok.managedBuilds
-        ?? this.options.defaultManagedGrokBuilds
-        ?? true
-      );
+    const shouldResolveManagedGrok = grokEnabled && !grokOverride;
     const codexCommand = this.resolveActiveCodexCommand({
       models: structuredClone(this.configStore.read("models")),
     });
@@ -4378,10 +4405,7 @@ export class DesktopSettingsService {
   private async resolveManagedCodexRuntime(
     config: DesktopSettingsConfig,
     checkMode: ManagedCodexCheckMode,
-    options: {
-      signal?: AbortSignal;
-      waitForUpdate?: boolean;
-    } = {},
+    onBackgroundUpdate?: (runtime: ManagedCodexRuntime) => Promise<void>,
   ): Promise<ManagedCodexRuntime | undefined> {
     if (
       !this.options.ensureManagedCodexRuntime
@@ -4398,37 +4422,13 @@ export class DesktopSettingsService {
     ) {
       return undefined;
     }
-    return await this.ensureManagedCodexRuntime(checkMode, {
+    return await this.options.ensureManagedCodexRuntime({
+      checkMode,
       channel: config.models?.codex?.managedBuildChannel
         ?? MANAGED_CODEX_BUILD_CHANNEL_DEFAULT,
-      signal: options.signal ?? this.resolveManagedCodexUpdateSignal(),
-      ...(options.waitForUpdate !== undefined
-        ? { waitForUpdate: options.waitForUpdate }
-        : {}),
+      signal: this.resolveManagedCodexUpdateSignal(),
+      ...(onBackgroundUpdate ? { onBackgroundUpdate } : {}),
     });
-  }
-
-  private async ensureManagedCodexRuntime(
-    checkMode: ManagedCodexCheckMode,
-    options: {
-      channel: DesktopUpdateChannel;
-      signal?: AbortSignal;
-      waitForUpdate?: boolean;
-    },
-  ): Promise<ManagedCodexRuntime> {
-    if (!this.options.ensureManagedCodexRuntime) {
-      throw new Error("Managed Codex installation is unavailable.");
-    }
-    const runtime = await this.options.ensureManagedCodexRuntime({
-      channel: options.channel,
-      checkMode,
-      ...(options.signal ? { signal: options.signal } : {}),
-      ...(options.waitForUpdate !== undefined
-        ? { waitForUpdate: options.waitForUpdate }
-        : {}),
-    });
-    this.managedCodexRuntime = runtime;
-    return runtime;
   }
 
   private resolveManagedCodexUpdateSignal(): AbortSignal {

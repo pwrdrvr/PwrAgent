@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { appStyleRules, parseStyleRules } from "./css-style-rules";
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const cssPath = path.resolve(testDir, "../app.css");
@@ -656,6 +657,101 @@ describe("Tangerine Terminal theme contract", () => {
     expect(list).toMatch(new RegExp(`\\bscroll-padding-bottom:\\s*${dividerHeight}px;`));
   });
 
+  it("keys every sibling combinator to a class, id, or attribute", () => {
+    // Chromium indexes `+` and `~` rules by the left compound's class, id,
+    // or attribute. A left side with none (`* + *`, `li + li`,
+    // `strong + span`) goes into one universal set, which Chromium applies
+    // to every insertion anywhere in the app: each sibling after the new
+    // node is restyled, with its matching descendants. A thread inserted at
+    // the top of a 425-row Unpinned list restyled 8,648 elements this way
+    // (2,648 at 125 rows), and as many again on removal; with every such
+    // rule rewritten it restyles 26 at any size. `:where(:not(:first-child))`
+    // keeps a rule's specificity and needs no sibling combinator. A
+    // subsequent-sibling rule onto `*` costs the same for the rows after
+    // its left element, so none is allowed either.
+    // Splits at `split` characters outside parentheses, attribute brackets,
+    // and quotes, so `:is(a, b)`, `[aria-label~="x"]`, and `[title="a + b"]`
+    // stay whole.
+    const splitTopLevel = (text: string, split: (char: string) => boolean): string[] => {
+      const parts: string[] = [];
+      let depth = 0;
+      let quote: string | undefined;
+      let current = "";
+      for (const char of text) {
+        if (quote) {
+          if (char === quote) quote = undefined;
+        } else if (char === "\"" || char === "'") quote = char;
+        else if (char === "(" || char === "[") depth += 1;
+        else if (char === ")" || char === "]") depth -= 1;
+        else if (depth === 0 && split(char)) {
+          if (current.trim()) parts.push(current.trim());
+          if (!/[\s,]/.test(char)) parts.push(char);
+          current = "";
+          continue;
+        }
+        current += char;
+      }
+      if (current.trim()) parts.push(current.trim());
+      return parts;
+    };
+    // A compound's own keys, outside any functional pseudo-class argument.
+    const isKeyed = (compound: string): boolean =>
+      /[.#[]/.test(compound.replace(/:[\w-]+\((?:[^()]|\([^()]*\))*\)/g, "").replace(/::?[\w-]+/g, ""));
+    // Every stylesheet the renderer ships of its own: app.css and the math
+    // styles loaded with KaTeX.
+    const mathCss = readFileSync(path.resolve(testDir, "../markdown-math.css"), "utf8");
+    const offenders = [...appStyleRules, ...parseStyleRules(mathCss)]
+      .flatMap((rule) => splitTopLevel(rule.selectors.join(", "), (char) => char === ","))
+      .filter((selector) => {
+        // Combinators at the top level only: `:has(+ x)` and `:is(a + b)` are not split.
+        const tokens = splitTopLevel(selector, (char) => char === "+" || char === "~" || char === ">" || /\s/.test(char));
+        return tokens.some((token, index) => (token === "+" || token === "~")
+          && (!isKeyed(tokens[index - 1] ?? "") || (token === "~" && tokens[index + 1] === "*")));
+      });
+    // The tokenizer still finds an unkeyed pair through attribute values and nesting.
+    expect(["li + li", "[title=\"a + b\"] li + li", "a[aria-label~=\"x\"] ~ *", ".x + *"].map((selector) =>
+      splitTopLevel(selector, (char) => char === "+" || char === "~" || char === ">" || /\s/.test(char))))
+      .toEqual([["li", "+", "li"], ["[title=\"a + b\"]", "li", "+", "li"], ["a[aria-label~=\"x\"]", "~", "*"], [".x", "+", "*"]]);
+    expect(offenders).toEqual([]);
+  });
+
+  it("stacks Unpinned flush on Settled at the lane's bottom edge", () => {
+    // Oracle: both bands stuck to the bottom form one opaque run from the
+    // lane's edge up. A stuck box keeps none of its flow margin, so an
+    // Unpinned inset that also counted Settled's margin-top opened a 4px
+    // strip between the bands where pinned rows showed through. A headless
+    // Chromium sweep of the real sidebar found it at every scroll position
+    // that sticks both, and found focus scrolling a row behind the pair.
+    const vars: Record<string, number> = {
+      "--directory-list-end-pad": Number(/--directory-list-end-pad:\s*(\d+)px;/
+        .exec(extractRuleBody(css, ".directory-list"))?.[1]),
+      "--directory-thread-divider-margin": Number(/--directory-thread-divider-margin:\s*(\d+)px;/.exec(css)?.[1]),
+    };
+    // Resolves `calc()` over px literals and the custom properties above.
+    const px = (value: string): number => {
+      const expression = value
+        .replace(/var\((--[\w-]+)(?:,\s*[^)]*)?\)/g, (_, name: string) => {
+          expect(vars[name], name).toEqual(expect.any(Number));
+          return String(vars[name]);
+        })
+        .replace(/calc\(/g, "(")
+        .replace(/px/g, "");
+      expect(expression).toMatch(/^[\d\s+\-*/().]+$/);
+      return Number(new Function(`return (${expression});`)());
+    };
+    const insetOf = (selector: string) => px(/(?<!-)bottom:\s*([^;]+);/.exec(extractRuleBody(css, selector))![1]!);
+    const divider = extractRuleBody(css, ".directory-row__thread-divider");
+    const height = Number(/\bmin-height:\s*(\d+)px;/.exec(divider)?.[1]);
+    // A bottom-stuck box ends `end pad + inset` above the lane's visible edge.
+    const settledBottom = vars["--directory-list-end-pad"]! + insetOf(".directory-row__thread-divider");
+    const unpinnedBottom = vars["--directory-list-end-pad"]!
+      + insetOf('.directory-row__threads--settled .directory-row__thread-divider[data-section="unpinned"]');
+    expect({ settledBottom, unpinnedBottom }).toEqual({ settledBottom: 0, unpinnedBottom: settledBottom + height });
+    // Focus scrolling clears the pair, not one band.
+    expect(extractRuleBody(css, ".directory-list:has(.directory-row__threads--settled)"))
+      .toMatch(new RegExp(`\\bscroll-padding-bottom:\\s*${height * 2}px;`));
+  });
+
   it("does not leave unresolved theme token references in app.css", () => {
     const localTokens = new Set([
       "thinking-scanner-beam-width",
@@ -672,10 +768,11 @@ describe("Tangerine Terminal theme contract", () => {
       "sidebar-lane-inset",
       "sidebar-masthead-pull",
       // Directory divider geometry. Its sticky inset comes from the project
-      // row. The thread list shares its gap and margin with the flow marker.
+      // row. The thread list shares its gap and margins with the flow marker.
       "directory-row-header-height",
       "directory-thread-row-gap",
       "directory-thread-divider-margin",
+      "directory-thread-divider-margin-bottom",
       // The Directories lane's end pad — defined on `.directory-list`.
       "directory-list-end-pad",
       // Pane resize seams — defined on the two resize handles, not `:root`.
@@ -1714,26 +1811,38 @@ describe("Tangerine Terminal theme contract", () => {
 
     const loneRule = extractRuleBody(
       css,
-      ".directory-row__header--with-launchpad:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta",
+      ".directory-row__header--with-launchpad:has(.directory-row__launchpad-cluster [aria-expanded=\"true\"]) .directory-row__summary-meta",
     );
     expect(loneRule).toContain("opacity: 0;");
     expect(loneRule).toContain(`min-width: ${buttonWidth}px;`);
 
     const splitRule = extractRuleBody(
       css,
-      ".directory-row__header--with-launchpad.directory-row__header--split:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta",
+      ".directory-row__header--with-launchpad.directory-row__header--split:has(.directory-row__launchpad-cluster [aria-expanded=\"true\"]) .directory-row__summary-meta",
     );
     expect(splitRule).toContain(`min-width: ${buttonWidth + targetsWidth}px;`);
 
     // extractRuleBody reads only the selector line before `{`, which is the
-    // keyboard half. Pin the mouse half to the same rules.
+    // open-menu arm. Pin the mouse and keyboard arms to the same rules.
     expect(css).toContain(
       ".directory-row__header--with-launchpad:hover .directory-row__summary-meta,\n"
-        + ".directory-row__header--with-launchpad:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta {",
+        + ".directory-row__header--with-launchpad:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta,\n"
+        + ".directory-row__header--with-launchpad:has(.directory-row__launchpad-cluster [aria-expanded=\"true\"]) .directory-row__summary-meta {",
     );
     expect(css).toContain(
       ".directory-row__header--with-launchpad.directory-row__header--split:hover .directory-row__summary-meta,\n"
-        + ".directory-row__header--with-launchpad.directory-row__header--split:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta {",
+        + ".directory-row__header--with-launchpad.directory-row__header--split:has(.directory-row__launchpad-cluster :focus-visible) .directory-row__summary-meta,\n"
+        + ".directory-row__header--with-launchpad.directory-row__header--split:has(.directory-row__launchpad-cluster [aria-expanded=\"true\"]) .directory-row__summary-meta {",
+    );
+  });
+
+  it("keeps a project header's machine button shown while its menu is open", () => {
+    // Other machines… on a project card hangs its menu from this button as
+    // the card closes. Shown only on hover or keyboard focus, the button
+    // faded once the pointer left the header, and the menu hung under
+    // nothing, as the row kebab's menu did before its open arm.
+    expect(css).toMatch(
+      /\.directory-row__header:hover \.directory-row__launchpad-cluster,\s*\.directory-row__launchpad-cluster:has\(:focus-visible\),\s*\.directory-row__launchpad-cluster:has\(\[aria-expanded="true"\]\),[^{]*\{\s*opacity:\s*1;\s*\}/,
     );
   });
 
@@ -3202,12 +3311,15 @@ describe("color theme contract", () => {
     const alias = value.match(/^var\(--([a-z0-9-]+)\)$/)?.[1];
     if (alias) return paint(theme, theme[alias], background);
     const overlay = value.match(
-      /^color-mix\(in srgb, (?<base>var\(--[a-z0-9-]+\)|#[0-9a-f]{6}) (?<pct>[\d.]+)%, transparent\)$/,
+      /^color-mix\(in srgb, (?<base>var\(--[a-z0-9-]+\)|#[0-9a-f]{6}) (?<pct>[\d.]+)%, (?<target>transparent|var\(--[a-z0-9-]+\)|#[0-9a-f]{6})\)$/,
     )?.groups;
     if (overlay) {
+      const targetColor = overlay.target === "transparent"
+        ? background
+        : paint(theme, overlay.target, background);
       return composite(
-        paint(theme, overlay.base, background),
-        background,
+        paint(theme, overlay.base, targetColor),
+        targetColor,
         Number(overlay.pct) / 100,
       );
     }
@@ -3917,5 +4029,82 @@ describe("color theme contract", () => {
       "terminal-ansi-red": "#dc322f",
       "terminal-ansi-blue": "#268bd2",
     });
+  });
+
+  it("keeps diff rows, intraline marks, codeblock focus rings, and diff toggles accessible across all themes", () => {
+    const root = extractRootTokens(css);
+    const allThemes = {
+      "tangerine-dark": root,
+      "tangerine-light": {
+        ...root,
+        ...extractTokensForSelector(css, ':root[data-theme="light"]'),
+      },
+      ...themes,
+    };
+
+    const readBackground = (selector: string): string => {
+      const rule = extractRuleBody(css, selector);
+      const match = rule.match(/background:\s*([^;]+);/);
+      expect(match?.[1], `background in ${selector}`).toBeDefined();
+      return match![1].trim();
+    };
+
+    const rowAddedBgExpr = readBackground(
+      ".transcript-diff__row--added,\n.transcript-diff__split-cell--added",
+    );
+    const rowRemovedBgExpr = readBackground(
+      ".transcript-diff__row--removed,\n.transcript-diff__split-cell--removed",
+    );
+    const intralineAddedBgExpr = readBackground(".transcript-diff__intraline--added");
+    const intralineRemovedBgExpr = readBackground(".transcript-diff__intraline--removed");
+
+    const fgTokens = [
+      "text-primary",
+      "text-secondary",
+      "text-muted",
+      "syntax-foreground",
+      "syntax-token-comment",
+      "syntax-token-keyword",
+      "syntax-token-string",
+      "syntax-token-function",
+      "syntax-token-constant",
+      "syntax-token-parameter",
+      "syntax-token-string-expression",
+      "syntax-token-punctuation",
+      "syntax-token-link",
+      "success-text",
+      "danger-text",
+    ];
+
+    for (const [themeName, theme] of Object.entries(allThemes)) {
+      const panel = paint(theme, theme["bg-panel"], "#000000");
+      const surfaces: Array<[string, string]> = [
+        ["row-added", paint(theme, rowAddedBgExpr, panel)],
+        ["row-removed", paint(theme, rowRemovedBgExpr, panel)],
+        ["intraline-added", paint(theme, intralineAddedBgExpr, paint(theme, rowAddedBgExpr, panel))],
+        ["intraline-removed", paint(theme, intralineRemovedBgExpr, paint(theme, rowRemovedBgExpr, panel))],
+      ];
+      for (const [surfaceName, bg] of surfaces) {
+        for (const fgToken of fgTokens) {
+          const fg = paint(theme, `var(--${fgToken})`, bg);
+          expect(
+            contrastRatio(fg, bg),
+            `${themeName}: ${fgToken} on ${surfaceName}`,
+          ).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+    }
+
+    // Code block pre focus ring stays inside the overflow:hidden frame.
+    expect(extractRuleBody(css, ".transcript-codeblock .transcript-message__pre:focus-visible"))
+      .toContain("outline-offset: -2px;");
+
+    // Code block header chrome is non-selectable during cross-message native copies.
+    expect(extractRuleBody(css, ".transcript-codeblock__header"))
+      .toContain("user-select: none;");
+
+    // Diff Unified/Split toggles meet the 24px WCAG 2.2 target-size floor.
+    expect(extractRuleBody(css, ".transcript-diff__mode-button"))
+      .toMatch(/min-height:\s*24px;/);
   });
 });

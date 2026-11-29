@@ -1,7 +1,8 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useState, type FormEvent } from "react";
 import type { FactoryBranchSelection, FactoryProjectOption, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import { parseFactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import { Select } from "../../components/Select";
+import { ProjectPicker } from "../composer/ProjectPicker";
 
 export type FactoryScope = Pick<FactoryProjectReadRequest, "projectKey" | "repository">;
 
@@ -12,28 +13,69 @@ const TRACKING_OPTIONS = [
   { value: "linear", label: "Linear issue" },
 ];
 
-export function FactoryProjectForm(props: {
+export function FactoryProjectBar(props: {
   projects: FactoryProjectOption[];
+  selected?: FactoryProjectOption;
+  /** The repository a read confirmed with GitHub, which names it canonically. */
+  confirmed?: { owner: string; name: string };
+  recents: ReadonlyMap<string, number>;
   busy: boolean;
   online: boolean;
-  refresh: ReactNode;
-  observedRepository?: { scope: FactoryScope; id: string };
-  onRead: (scope: FactoryScope, candidate?: FactoryBranchSelection) => void;
+  onSelect: (project: FactoryProjectOption) => void;
+  onRefresh: () => void;
+  adding?: AddProjectState;
 }) {
-  const [chosenKey, setProjectKey] = useState<string>();
-  const projectKey = (props.projects.find((project) => project.key === chosenKey) ?? props.projects[0])?.key ?? "";
-  const [repository, setRepository] = useState("");
+  const directories = props.projects.map((project) => ({
+    key: project.key, kind: "directory" as const, label: project.label, path: project.path,
+    latestUpdatedAt: props.recents.get(project.key),
+  }));
+  const value = directories.find((directory) => directory.key === props.selected?.key);
+  const origin = props.selected?.origin;
+  return (
+    <div className="factory-project-bar">
+      <ProjectPicker value={value} directories={directories} portal defaultOpen={!props.selected} emptyLabel="Choose a project"
+        disabled={props.busy}
+        onPickFromDisk={props.adding?.add} picking={props.adding?.busy} pickError={props.adding?.error}
+        onSelect={(directory) => {
+          const project = props.projects.find((candidate) => candidate.key === directory.key);
+          if (project) props.onSelect(project);
+        }} />
+      {origin ? (
+        <span className="factory-origin">
+          {props.confirmed ? `${props.confirmed.owner}/${props.confirmed.name}` : `${origin.owner}/${origin.repository}`}
+        </span>
+      ) : props.selected ? (
+        <span className="factory-warning" role="status">No GitHub origin. Factory reads pull requests from origin.</span>
+      ) : null}
+      {origin ? (
+        <button className="button button--secondary" type="button" onClick={props.onRefresh}
+          disabled={props.busy || !props.online}>
+          Refresh pull requests
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+/** Registers a folder through the composer's dialog, then names the project it became. */
+export type AddProjectState = { add: () => void; busy: boolean; error?: string };
+
+export function FactoryBranchForm(props: {
+  scope?: FactoryScope;
+  busy: boolean;
+  observedRepository?: { scope: FactoryScope; id: string };
+  onRead: (scope: FactoryScope, candidate: FactoryBranchSelection) => void;
+}) {
   const [tracker, setTracker] = useState("issue");
   const [trackingError, setTrackingError] = useState("");
-  const scope = { projectKey, repository };
-  const validRepository = /^[A-Za-z0-9_.-]{1,100}$/.test(repository);
+  const scope = props.scope;
   const observed = props.observedRepository;
-  const observedId = observed?.scope.projectKey === projectKey
-    && observed.scope.repository.toLowerCase() === repository.toLowerCase() ? observed.id : undefined;
+  const observedId = scope && observed?.scope.projectKey === scope.projectKey
+    && observed.scope.repository.toLowerCase() === scope.repository.toLowerCase() ? observed.id : undefined;
 
   function readBranch(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!validRepository) return;
+    if (!scope) return;
     const form = new FormData(event.currentTarget);
     const field = (name: string) => String(form.get(name) ?? "").trim();
     const record = tracker === "linear" ? { provider: "linear", id: field("linearId") }
@@ -55,56 +97,26 @@ export function FactoryProjectForm(props: {
   }
 
   return (
-    <div className="factory-form">
-      <form onSubmit={(event) => {
-        event.preventDefault();
-        if (props.online && validRepository) props.onRead(scope);
-      }}>
-        <fieldset disabled={props.busy}>
-          <div className="factory-fields">
-            <div className="factory-field">
-              <label id="factory-project-label" htmlFor="factory-project">Project</label>
-              <Select id="factory-project" className="settings-input" value={projectKey} aria-labelledby="factory-project-label"
-                options={props.projects.map(({ key, label, path }) => ({ value: key, label, description: path }))}
-                onChange={setProjectKey} />
-            </div>
-            <label>
-              Repository
-              <input className="settings-input" aria-label="Repository name" required maxLength={100}
-                value={repository} onChange={(event) => setRepository(event.target.value.trim())}
-                placeholder="Repository name from origin" spellCheck={false} />
-            </label>
-            <div className="factory-actions">
-              <button className="button button--secondary" type="submit" disabled={!props.online || !validRepository}>Read pull requests</button>
-              {props.refresh}
-            </div>
+    <form className="factory-form" onSubmit={readBranch}>
+      <fieldset disabled={props.busy}>
+        <div className="factory-fields">
+          <div className="factory-field">
+            <label id="factory-tracker-label" htmlFor="factory-tracker">Tracking record</label>
+            <Select id="factory-tracker" className="settings-input" value={tracker}
+              aria-labelledby="factory-tracker-label" options={TRACKING_OPTIONS}
+              onChange={(value) => { setTracker(value); setTrackingError(""); }} />
           </div>
-        </fieldset>
-      </form>
-      <details className="factory-branch-fields">
-        <summary>Read a local branch</summary>
-        <form onSubmit={readBranch}>
-          <fieldset disabled={props.busy}>
-            <div className="factory-fields">
-              <div className="factory-field">
-                <label id="factory-tracker-label" htmlFor="factory-tracker">Tracking record</label>
-                <Select id="factory-tracker" className="settings-input" value={tracker}
-                  aria-labelledby="factory-tracker-label" options={TRACKING_OPTIONS}
-                  onChange={(value) => { setTracker(value); setTrackingError(""); }} />
-              </div>
-              <TrackingFields key={JSON.stringify([projectKey, repository.toLowerCase(), tracker])} tracker={tracker}
-                observedId={observedId} />
-              <Field name="branch" label="Branch" placeholder="fix/keyboard-focus" maxLength={255} required />
-              <Field name="base" label="Base ref" placeholder="refs/remotes/origin/main" maxLength={255} required />
-              <Field name="worktree" label="Worktree path (optional)" placeholder="Absolute path" maxLength={4096} />
-              <Field name="reviews" label="Review IDs (optional)" placeholder="Comma-separated IDs" maxLength={2048} />
-              <button className="button button--secondary" type="submit" disabled={!validRepository}>Read branch evidence</button>
-            </div>
-            {trackingError ? <p className="factory-warning" role="alert">{trackingError}</p> : null}
-          </fieldset>
-        </form>
-      </details>
-    </div>
+          <TrackingFields key={JSON.stringify([scope?.projectKey, scope?.repository.toLowerCase(), tracker])} tracker={tracker}
+            observedId={observedId} />
+          <Field name="branch" label="Branch" placeholder="fix/keyboard-focus" maxLength={255} required />
+          <Field name="base" label="Base ref" placeholder="refs/remotes/origin/main" maxLength={255} required />
+          <Field name="worktree" label="Worktree path (optional)" placeholder="Absolute path" maxLength={4096} />
+          <Field name="reviews" label="Review IDs (optional)" placeholder="Comma-separated IDs" maxLength={2048} />
+          <button className="button button--secondary" type="submit" disabled={!scope}>Read branch evidence</button>
+        </div>
+        {trackingError ? <p className="factory-warning" role="alert">{trackingError}</p> : null}
+      </fieldset>
+    </form>
   );
 }
 

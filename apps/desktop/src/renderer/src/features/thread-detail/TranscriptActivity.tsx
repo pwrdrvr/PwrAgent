@@ -1,4 +1,4 @@
-import { memo, useId, useState } from "react";
+import { Fragment, memo, useId, useState } from "react";
 import { useTranscriptActivityDetails } from "../../lib/useTranscriptActivityDetails";
 import { transcriptImageUnavailableReason } from "@pwragent/shared/transcript-image-sources";
 import type {
@@ -14,7 +14,14 @@ import type {
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { ThreadLinkSource } from "../../lib/thread-links";
 import { formatBrowserUrlDisplay } from "@pwragent/shared/codex-browser-use";
-import { formatActivityText } from "./activity-path-display";
+import {
+  containsRtlOrBidi,
+  elideActivityDisplayPath,
+  formatActivityText,
+  parseActivityPathLabel,
+  splitBidiSafeFileName,
+  type ActivityPathLabelParts,
+} from "./activity-path-display";
 import { buildBrowserUsePresentation } from "./codex-browser-completion";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 import {
@@ -56,11 +63,20 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
   const entry = details.entry;
   const hasDetails = Boolean(entry.detailsRef)
     || (entry.details.length > 0 && !hasOnlyRepeatedLabel(entry));
-  const directDetail = singleDirectDetail(entry);
   const images = entry.details.flatMap((detail) => detail.images ?? []);
   const activityCopyText = buildActivityCopyText(entry);
   const displaySummary = formatActivityText(
     entry.summary,
+    entry.details,
+    props.directoryPaths,
+  );
+  const directDetail = resolveSingleDirectDetail(
+    entry,
+    props.directoryPaths,
+    displaySummary,
+  );
+  const summaryPathParts = parseActivityPathLabel(
+    displaySummary,
     entry.details,
     props.directoryPaths,
   );
@@ -165,9 +181,37 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
               onClick={toggleExpanded}
             >
               <span className="transcript-activity__chevron" aria-hidden="true" />
-              <span className="transcript-activity__label">{displaySummary}</span>
+              <ActivityLabelText
+                className="transcript-activity__label"
+                parts={summaryPathParts}
+                text={displaySummary}
+              />
             </button>
             <span className="transcript-activity__header-actions">
+              {directDetail?.fileDiff && !entry.detailsRef ? (
+                <span className="transcript-activity__detail-stats" aria-label="File diff summary">
+                  <span className="transcript-activity__detail-stat transcript-activity__detail-stat--removed">
+                    -{directDetail.fileDiff.removals.toLocaleString()}
+                  </span>
+                  <span className="transcript-activity__detail-stat transcript-activity__detail-stat--added">
+                    +{directDetail.fileDiff.additions.toLocaleString()}
+                  </span>
+                </span>
+              ) : null}
+              {directDetail?.fileDiff
+                && !directDetail.command
+                && !entry.detailsRef
+                && directDetail.status
+                && directDetail.status !== "completed" ? (
+                <span
+                  className={[
+                    "transcript-activity__detail-status",
+                    `transcript-activity__detail-status--${directDetail.status}`
+                  ].join(" ")}
+                >
+                  {formatActivityDetailStatus(directDetail.status)}
+                </span>
+              ) : null}
               <TranscriptCopyButton
                 className="transcript-copy-button--activity"
                 copiedLabel="Copied activity"
@@ -189,7 +233,11 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
           </>
         ) : (
           <>
-            <span className="transcript-activity__label">{displaySummary}</span>
+            <ActivityLabelText
+              className="transcript-activity__label"
+              parts={summaryPathParts}
+              text={displaySummary}
+            />
             <span className="transcript-activity__header-actions">
               <TranscriptCopyButton
                 className="transcript-copy-button--activity"
@@ -300,15 +348,24 @@ function renderActivityDetails(params: {
   if (hasDetails && directDetail && isExpanded) {
     return (
       <div id={detailsId} className="transcript-activity__detail-body">
-        <TranscriptCommandOutput
-          applications={props.applications}
-          desktopApi={props.desktopApi}
-          detail={directDetail}
-          directoryPaths={props.directoryPaths}
-          fileViewerContext={props.fileViewerContext}
-          skills={props.skills}
-          threadLinkSource={props.threadLinkSource}
-        />
+        {directDetail.fileDiff ? (
+          <TranscriptDiff
+            hideHeader
+            detail={directDetail}
+            directoryPaths={props.directoryPaths}
+          />
+        ) : null}
+        {directDetail.command ? (
+          <TranscriptCommandOutput
+            applications={props.applications}
+            desktopApi={props.desktopApi}
+            detail={directDetail}
+            directoryPaths={props.directoryPaths}
+            fileViewerContext={props.fileViewerContext}
+            skills={props.skills}
+            threadLinkSource={props.threadLinkSource}
+          />
+        ) : null}
       </div>
     );
   }
@@ -392,6 +449,11 @@ function TranscriptActivityDetailRow(props: {
     [detail],
     props.directoryPaths,
   );
+  const detailPathParts = parseActivityPathLabel(
+    displayLabel,
+    [detail],
+    props.directoryPaths,
+  );
   const markdownContent =
     markdown && !hasNestedDetails ? (
       <ThreadMarkdown
@@ -415,7 +477,11 @@ function TranscriptActivityDetailRow(props: {
       {displayLabel}
     </a>
   ) : (
-    <span className="transcript-activity__detail-label">{displayLabel}</span>
+    <ActivityLabelText
+      className="transcript-activity__detail-label"
+      parts={detailPathParts}
+      text={displayLabel}
+    />
   );
 
   return (
@@ -479,7 +545,13 @@ function TranscriptActivityDetailRow(props: {
       )}
       {hasNestedDetails && isDetailExpanded ? (
         <div id={nestedId} className="transcript-activity__detail-body">
-          {detail.fileDiff ? <TranscriptDiff detail={detail} /> : null}
+          {detail.fileDiff ? (
+            <TranscriptDiff
+              hideHeader
+              detail={detail}
+              directoryPaths={props.directoryPaths}
+            />
+          ) : null}
           {detail.command ? (
             <TranscriptCommandOutput
               applications={props.applications}
@@ -494,6 +566,86 @@ function TranscriptActivityDetailRow(props: {
         </div>
       ) : null}
     </li>
+  );
+}
+
+function ActivityLabelText(props: {
+  className: string;
+  parts: ActivityPathLabelParts | undefined;
+  text: string;
+}) {
+  if (!props.parts) {
+    return <span className={props.className}>{props.text}</span>;
+  }
+  const { verb, dirPrefix, fileName, fullPath, suffix } = props.parts;
+  const display = elideActivityDisplayPath(dirPrefix, fileName);
+  const isolateSegments = containsRtlOrBidi(display.dirPrefix) || containsRtlOrBidi(display.fileName);
+  return (
+    <span className={props.className} title={fullPath}>
+      <span className="transcript-activity__verb">{verb}</span>
+      {" "}
+      <span className="transcript-activity__path" dir="ltr">
+        {display.dirPrefix ? (
+          <span className="transcript-activity__path-dir">
+            {renderPathSegmentsWithBreaks(display.dirPrefix, isolateSegments)}
+          </span>
+        ) : null}
+        <span className="transcript-activity__path-name">
+          {isolateSegments ? renderBidiSafeFileName(display.fileName) : display.fileName}
+        </span>
+      </span>
+      {suffix ? (
+        <span className="transcript-activity__suffix" dir="ltr">
+          {suffix}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+/**
+ * Splits a directory prefix on `/` and `\` to insert `<wbr />` break
+ * opportunities right after separators (preventing ugly mid-filename wraps on
+ * narrow panes) and wraps individual segments in `<bdi>` when RTL/bidi text is
+ * present so mixed-direction paths keep their logical directory order.
+ */
+function renderPathSegmentsWithBreaks(dirPrefix: string, isolateSegments: boolean) {
+  const parts = dirPrefix.split(/([\\/])/);
+  return parts.map((part, index) => {
+    if (!part) {
+      return null;
+    }
+    if (part === "/" || part === "\\") {
+      return (
+        <Fragment key={index}>
+          {part}
+          <wbr />
+        </Fragment>
+      );
+    }
+    return isolateSegments ? (
+      <bdi key={index}>{part}</bdi>
+    ) : (
+      <Fragment key={index}>{part}</Fragment>
+    );
+  });
+}
+
+/**
+ * Isolates an RTL filename stem separately from its ASCII extension (e.g.
+ * `تقرير_مالي_2026` + `.md`) inside a `dir="ltr"` path so the Arabic/Hebrew
+ * stem reads naturally RTL without flipping `.md` to the left edge.
+ */
+function renderBidiSafeFileName(fileName: string) {
+  const { stem, ltrSuffix } = splitBidiSafeFileName(fileName);
+  if (!ltrSuffix) {
+    return <bdi>{stem}</bdi>;
+  }
+  return (
+    <>
+      <bdi>{stem}</bdi>
+      <span dir="ltr">{ltrSuffix}</span>
+    </>
   );
 }
 
@@ -525,20 +677,34 @@ function hasOnlyRepeatedLabel(entry: AppServerThreadActivityEntry): boolean {
     && (!detail.status || isPathOnlyEdit);
 }
 
-function singleDirectDetail(
+export function resolveSingleDirectDetail(
   entry: AppServerThreadActivityEntry,
+  directoryPaths?: string[],
+  displaySummary?: string,
 ): AppServerThreadActivityEntry["details"][number] | undefined {
   const detail = entry.details.length === 1 ? entry.details[0] : undefined;
   if (
-    !detail?.command ||
-    detail.fileDiff ||
-    detail.markdown ||
-    detail.url ||
-    detail.label.trim().toLowerCase() !== entry.summary.trim().toLowerCase()
+    !detail
+    || (!detail.command && !detail.fileDiff)
+    || detail.markdown
+    || detail.url
   ) {
     return undefined;
   }
-  return detail;
+  const normalizedSummary = entry.summary.trim().toLowerCase();
+  const normalizedDetailLabel = detail.label.trim().toLowerCase();
+  if (normalizedDetailLabel === normalizedSummary) {
+    return detail;
+  }
+  const formattedSummary = (
+    displaySummary ?? formatActivityText(entry.summary, entry.details, directoryPaths)
+  ).trim().toLowerCase();
+  const formattedDetailLabel = formatActivityText(
+    detail.label,
+    [detail],
+    directoryPaths,
+  ).trim().toLowerCase();
+  return formattedDetailLabel === formattedSummary ? detail : undefined;
 }
 
 function buildActivityCopyText(entry: AppServerThreadActivityEntry): string {

@@ -1,7 +1,8 @@
 import { lstat } from "node:fs/promises";
 import path from "node:path";
+import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { runGitCommand } from "./git-executable";
-import { inspectMaintenanceWorkspace } from "./thread-maintenance-workspace";
+import { inspectMaintenanceWorkspaceWithGit } from "./thread-maintenance-workspace";
 import { WORKSPACE_KEEP_REASONS } from "./thread-archive-sweeper";
 import { readWorktreeLockHolder } from "./worktree-volume-lock";
 
@@ -61,7 +62,7 @@ export async function inspectHibernationWorkspace(
   cwd: string,
   options: { signal: AbortSignal; limitBytes: number; removeRebuildableOutput: boolean },
 ): Promise<HibernationWorkspaceInspection> {
-  const inspected = await inspectMaintenanceWorkspace(cwd, {
+  const inspected = await inspectMaintenanceWorkspaceWithGit(cwd, {
     signal: options.signal,
     limitBytes: options.limitBytes,
     rebuildableOutputIsClean: true,
@@ -75,15 +76,34 @@ export async function inspectHibernationWorkspace(
 
   const git = async (args: string[]) => (await runGitCommand(cwd, args, { signal: options.signal, timeout: 15_000 })).stdout;
   // A submodule with untracked or modified content reports no path to the
-  // superproject's diff. Porcelain v2 names it with an S field.
-  const status = await git(["status", "--porcelain=v2", "--ignore-submodules=none", "--untracked-files=no"]);
-  for (const line of status.split("\n")) {
+  // superproject's diff. Porcelain v2 names it with an S field, and `--branch
+  // --show-stash` also reports the current HEAD, branch name and stash count.
+  const status = await git(["status", "--porcelain=v2", "--branch", "--show-stash", "--ignore-submodules=none", "--untracked-files=no"]);
+  let statusHead: string | undefined;
+  let statusBranch: string | undefined;
+  let stashCount = 0;
+  for (const rawLine of status.split("\n")) {
+    const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+    if (line.startsWith("# branch.oid ")) {
+      const oid = line.slice("# branch.oid ".length).trim();
+      if (isGitObjectId(oid)) statusHead = oid;
+      continue;
+    }
+    if (line.startsWith("# branch.head ")) {
+      statusBranch = line.slice("# branch.head ".length);
+      continue;
+    }
+    if (line.startsWith("# stash ")) {
+      const parsed = Number.parseInt(line.slice("# stash ".length).trim(), 10);
+      if (Number.isFinite(parsed) && parsed > 0) stashCount = parsed;
+      continue;
+    }
     const fields = line.split(" ");
     if ((fields[0] === "1" || fields[0] === "2") && fields[2]?.startsWith("S") && fields[2] !== "S...") {
       return { keep: HIBERNATION_WORKSPACE_KEEP_REASONS.submodule };
     }
   }
-  const gitDirectory = (await git(["rev-parse", "--absolute-git-dir"])).trim();
+  const gitDirectory = inspected.git?.gitDirectory ?? (await git(["rev-parse", "--absolute-git-dir"])).trim();
   for (const marker of IN_PROGRESS_MARKERS) {
     if (await exists(path.join(gitDirectory, marker))) return { keep: HIBERNATION_WORKSPACE_KEEP_REASONS.operation };
   }
@@ -91,19 +111,25 @@ export async function inspectHibernationWorkspace(
   if (await readWorktreeLockHolder(gitDirectory).catch(() => "other" as const) === "other") {
     return { keep: HIBERNATION_WORKSPACE_KEEP_REASONS.locked };
   }
-  const head = (await git(["rev-parse", "--verify", "HEAD"])).trim();
-  let branch: string | undefined;
-  try {
-    branch = (await git(["symbolic-ref", "--quiet", "--short", "HEAD"])).trim() || undefined;
-  } catch (error) {
-    // symbolic-ref exits 1 for a detached HEAD; anything else fails closed.
-    if ((error as { code?: number }).code !== 1) throw error;
-  }
-  const stashes = await git(["stash", "list", "--format=%H%x00%P%x00%gs"]);
-  for (const line of stashes.split("\n").filter(Boolean)) {
-    const [, parents = "", subject = ""] = line.split("\0");
-    if (stashBelongsToCheckout({ firstParent: parents.split(" ")[0], subject }, { branch, head })) {
-      return { keep: HIBERNATION_WORKSPACE_KEEP_REASONS.stash };
+  if (stashCount > 0) {
+    const head = statusHead ?? inspected.git?.head ?? (await git(["rev-parse", "--verify", "HEAD"])).trim();
+    let branch: string | undefined;
+    if (statusBranch !== undefined && statusBranch !== "(detached)" && statusBranch !== "(initial)") {
+      branch = statusBranch || undefined;
+    } else {
+      try {
+        branch = (await git(["symbolic-ref", "--quiet", "--short", "HEAD"])).trim() || undefined;
+      } catch (error) {
+        // symbolic-ref exits 1 for a detached HEAD; anything else fails closed.
+        if ((error as { code?: number }).code !== 1) throw error;
+      }
+    }
+    const stashes = await git(["stash", "list", "--format=%H%x00%P%x00%gs"]);
+    for (const line of stashes.split("\n").filter(Boolean)) {
+      const [, parents = "", subject = ""] = line.split("\0");
+      if (stashBelongsToCheckout({ firstParent: parents.split(" ")[0], subject }, { branch, head })) {
+        return { keep: HIBERNATION_WORKSPACE_KEEP_REASONS.stash };
+      }
     }
   }
   const removedOutput = workspace.rebuildableOutput?.length ? { removedOutput: workspace.rebuildableOutput } : {};

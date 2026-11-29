@@ -1,8 +1,8 @@
 # Usage Activity
 
 Usage Activity is its own window. Open it from **PwrAgent → Usage Activity**
-(File → Usage Activity on Windows and Linux), the profile menu at the bottom
-of the sidebar, **Usage Activity** in a thread's Pricing panel, or by clicking
+(File → Usage Activity on Windows and Linux), **Usage Activity** in a thread's
+Pricing panel, or by clicking
 the context moon beside the composer. It shows PwrAgent's pricing ledger beside
 the account limits Codex reports. It is not a billing report, and it never
 converts spend into a share of a quota.

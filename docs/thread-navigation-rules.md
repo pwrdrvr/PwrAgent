@@ -219,6 +219,12 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     Unpinned divider) lists the idle Unpinned roots by title as the owner
     counts them, says how many busy ones stay, and settles exactly the
     confirmed list in one commit. The owner skips any that changed since.
+  - A menu for several selected threads offers Settle and Unsettle beside
+    Archive. A selected sub-thread whose selected parent is also settled goes
+    with that parent's tray instead of being settled on its own, unless the
+    owner refuses the parent, and a thread whose tray works is left alone;
+    the item says how many. Only the selection's first request clears the
+    last settle notice, so a refusal stays shown while the rest settle.
   - Federation: `thread_settle_snooze` plus a `thread_navigation` grant.
     Without both, a peer's rows offer no Settle and its projects draw no
     Settled section. Requests are new `backend.setThreadSettledV1` and
@@ -259,7 +265,9 @@ Read this before changing thread lenses, Attention membership/order, unread stat
   - `setup` with the latest environment setup progress, keyed to the start.
   - `landed` with the thread id once the provider creates it, before the owner announces the thread (its parent, pin, or `thread/started`). The owner holds provider `thread/started` notifications and newly read active Codex lists during a reported fork's provider request until the fork's row can identify its thread. See [the Codex start-order capture](../apps/desktop/docs/protocol-captures.md#codex-thread-start-and-navigation).
   - `ended` exactly once, last, after a refused start has rolled its worktree back.
-- A refused start's row goes at `ended`. A landed start's row stays until a read after `ended` brings in the thread's own row.
+- A refused start's row goes at `ended`. A landed start's row stays available until a collection in the displayed lens contains its thread, or the thread is archived. Thread-detail reads, hidden-lens arrivals, and empty, failed, or superseded refreshes leave the handoff in place.
+- Attention hides a completed starting row once known thread state places it outside the current scope. Its handoff remains available in other lenses.
+- Sidebar loading and provider checks keep starting rows and already admitted rows visible.
 - The owner keeps in-flight reports in memory. Local windows subscribe to live reports before reading that snapshot. A terminal report wins over a late snapshot and the newest setup sequence wins over older output. Federation viewers see the created thread through regular navigation.
 - Selecting a to-do start opens its submitted prompt, elapsed time, and live setup output. Completing the start opens the created thread. A refused owner start returns to its source when present and drops out of history. Only a refused renderer launchpad can restore a composer visit. Windows that see a created thread's setup fail retain the warning even when its start had no preview prompt. A thread waiting on a setup decision still offers Continue and cleanup. A handoff's row opens its local source while it is starting. A starting row with no view or thread to open is status-only until it lands.
 - `thread-start-pending-row.property.test.ts` and `pending-thread-starts.test.ts` hold these rules.

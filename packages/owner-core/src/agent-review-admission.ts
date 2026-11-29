@@ -9,12 +9,16 @@ export type AgentReviewAdmission = OwnerThreadIdentity & ReviewAttempt & {
   /** True when the claiming turn itself is a genuine non-review-fix operator turn. */
   isOperatorTurn?: boolean;
 };
-export type AgentReviewBudget = {
+type AgentReviewBudgetWindow = {
   /** Last genuine operator turn that cleared or anchored this window. */
   operatorTurnId?: string;
+  attempts: ReviewAttempt[];
+};
+export type AgentReviewBudget = AgentReviewBudgetWindow & {
   /** Legacy field written by older builds; read as fallback for `operatorTurnId`. */
   operatorInput?: { turnId: string; observedAt: number };
-  attempts: ReviewAttempt[];
+  /** One previous window in case the new operator turn fixes a finding. */
+  beforeOperatorTurn?: AgentReviewBudgetWindow;
 };
 export type AgentReviewRefusal = "duplicate_turn" | "duplicate_diff" | "limit" | "review_fix_turn";
 
@@ -22,10 +26,16 @@ export interface AgentReviewAdmissionStore {
   readAgentReviewBudget(thread: OwnerThreadIdentity): AgentReviewBudget | undefined;
   claimAgentReview(request: AgentReviewAdmission): AgentReviewRefusal | undefined;
   rearmAgentReviews(thread: OwnerThreadIdentity, operatorInput: OperatorReviewInput): void;
+  preserveAgentReviewBudgetForRepair(thread: OwnerThreadIdentity, turnId: string): void;
 }
 
 function budgetOperatorTurnId(current: AgentReviewBudget | undefined): string | undefined {
   return current?.operatorTurnId ?? current?.operatorInput?.turnId;
+}
+
+function budgetWindow(current: AgentReviewBudget | undefined): AgentReviewBudgetWindow {
+  const operatorTurnId = budgetOperatorTurnId(current);
+  return { ...(operatorTurnId ? { operatorTurnId } : {}), attempts: current?.attempts ?? [] };
 }
 
 /**
@@ -40,7 +50,14 @@ export function rearmAgentReviewBudget(
 ): AgentReviewBudget | undefined {
   if (!current?.attempts.length) return undefined;
   if (budgetOperatorTurnId(current) === operatorInput.turnId) return undefined;
-  return { operatorTurnId: operatorInput.turnId, attempts: [] };
+  return { operatorTurnId: operatorInput.turnId, attempts: [], beforeOperatorTurn: budgetWindow(current) };
+}
+
+export function preserveAgentReviewBudgetForRepair(
+  current: AgentReviewBudget | undefined,
+  turnId: string,
+): AgentReviewBudget | undefined {
+  return current?.operatorTurnId === turnId ? current.beforeOperatorTurn : undefined;
 }
 
 function effectiveAttempts(
@@ -79,8 +96,12 @@ export function claimAgentReviewBudget(
   const operatorTurnId = request.isOperatorTurn
     ? request.turnId
     : budgetOperatorTurnId(current);
+  const beforeOperatorTurn = request.isOperatorTurn && (
+    request.turnId === budgetOperatorTurnId(current) ? current?.beforeOperatorTurn : budgetWindow(current)
+  );
   return {
     ...(operatorTurnId ? { operatorTurnId } : {}),
     attempts: [...attempts, { turnId: request.turnId, ...(request.diff ? { diff: request.diff } : {}) }],
+    ...(beforeOperatorTurn ? { beforeOperatorTurn } : {}),
   };
 }

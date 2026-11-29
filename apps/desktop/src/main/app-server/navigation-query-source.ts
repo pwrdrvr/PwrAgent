@@ -40,6 +40,7 @@ import { getMainLogger } from "../log";
 import { withCodexRequestActivity } from "../codex-app-server/request-activity";
 import { PR_METADATA_PRIORITY, SharedPrMetadataRead, type PrMetadataDemand } from "../pr-status/pr-metadata-process";
 import { getDesktopStackReader, StackReadObservation } from "../stacks/stack-reader";
+import type { StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
 import {
   compactStackMembership, MAX_COMPACT_STACK_MEMBERSHIPS, STACK_DETAIL_REUSE_MS,
   type CompactStackMembership, type SelectedStackLayer, type StackSummary,
@@ -251,25 +252,28 @@ function publishSidebarEnrichment(registry: DesktopBackendRegistry): void {
   });
 }
 
-type SidebarPrValidation = {
+type SidebarPrProjection = {
   input?: PrSummary[];
   rows: PrSummary[];
   prKeys: Set<string>;
   epoch: number;
   verifiedEpoch: number;
-  pending: boolean;
   expiresAt: number;
 };
+type SidebarPrValidation = SidebarPrProjection & { pending: boolean };
 type SidebarPrCache = {
   validations: Map<string, SidebarPrValidation>;
-  byPr: Map<string, Set<SidebarPrValidation>>;
+  statuses: Map<string, SidebarPrProjection>;
+  byPr: Map<string, Set<SidebarPrProjection>>;
   checkouts: Map<string, { admitted: Set<string>; expiresAt: number }>;
 };
 const sidebarPrValidations = new WeakMap<DesktopBackendRegistry, SidebarPrCache>();
 const SIDEBAR_PR_VALIDATION_REUSE_MS = 60_000;
 const MAX_SIDEBAR_PR_VALIDATIONS = 256;
 
-function indexValidation(cache: SidebarPrCache, entry: SidebarPrValidation, keys: Set<string>): void {
+const MAX_SIDEBAR_PR_STATUSES = 1024;
+
+function indexSidebarPrProjection(cache: SidebarPrCache, entry: SidebarPrProjection, keys: Set<string>): void {
   for (const key of entry.prKeys) {
     const entries = cache.byPr.get(key);
     entries?.delete(entry);
@@ -286,15 +290,16 @@ function indexValidation(cache: SidebarPrCache, entry: SidebarPrValidation, keys
 function sidebarPrCache(registry: DesktopBackendRegistry): SidebarPrCache {
   const existing = sidebarPrValidations.get(registry);
   if (existing) return existing;
-  const cache: SidebarPrCache = { validations: new Map(), byPr: new Map(), checkouts: new Map() };
+  const cache: SidebarPrCache = { validations: new Map(), statuses: new Map(), byPr: new Map(), checkouts: new Map() };
   registry.onEvent?.(({ notification, navigationPullRequestKeyAliases }) => {
     if (notification.method !== "pullRequest/status/updated") return;
     const key = extractPullRequestEventKey(notification.params);
-    const affected = new Set<SidebarPrValidation>();
+    const affected = new Set<SidebarPrProjection>();
     for (const value of [key, ...(navigationPullRequestKeyAliases ?? [])]) {
       const normalized = value && normalizedNavigationPullRequestKey(value);
       if (!normalized) {
         for (const entry of cache.validations.values()) affected.add(entry);
+        for (const entry of cache.statuses.values()) affected.add(entry);
         break;
       }
       for (const entry of cache.byPr.get(normalized) ?? []) affected.add(entry);
@@ -318,6 +323,34 @@ function sidebarCheckoutProof(cache: SidebarPrCache, binding: string) {
   return proof && proof.expiresAt > Date.now() ? proof : undefined;
 }
 
+async function readSidebarPrStatuses(registry: DesktopBackendRegistry, cache: SidebarPrCache, key: string,
+  prs: PrSummary[], demand: PrMetadataDemand): Promise<PrSummary[]> {
+  let entry = cache.statuses.get(key);
+  if (!entry) {
+    if (cache.statuses.size >= MAX_SIDEBAR_PR_STATUSES) {
+      const [oldestKey, oldest] = cache.statuses.entries().next().value!;
+      indexSidebarPrProjection(cache, oldest, new Set());
+      cache.statuses.delete(oldestKey);
+    }
+    entry = { rows: [], prKeys: new Set(), epoch: 0, verifiedEpoch: -1, expiresAt: 0 };
+    cache.statuses.set(key, entry);
+    indexSidebarPrProjection(cache, entry, new Set(prs.map(buildPullRequestStatusKey)));
+  }
+  const { epoch } = entry;
+  if (entry.expiresAt > Date.now() && entry.verifiedEpoch === epoch && isDeepStrictEqual(entry.input, prs)) return entry.rows;
+
+  const rows = await registry.canonicalizeNavigationPullRequests(prs, demand, false);
+  demand.signal?.throwIfAborted();
+  if (cache.statuses.get(key) === entry && entry.epoch === epoch) {
+    entry.input = prs;
+    entry.rows = rows;
+    entry.verifiedEpoch = epoch;
+    entry.expiresAt = Date.now() + SIDEBAR_PR_VALIDATION_REUSE_MS;
+    indexSidebarPrProjection(cache, entry, new Set([...prs, ...rows].map(buildPullRequestStatusKey)));
+  }
+  return rows;
+}
+
 async function readSidebarPullRequests(registry: DesktopBackendRegistry, prs: PrSummary[],
   demand: PrMetadataDemand): Promise<PrSummary[]> {
   demand.signal?.throwIfAborted();
@@ -326,17 +359,22 @@ async function readSidebarPullRequests(registry: DesktopBackendRegistry, prs: Pr
   // A post-turn lookup can rewrite the stored snapshot with fresh status.
   // Reuse checkout verification while the attachment bindings are the same.
   const key = createHash("sha256").update(JSON.stringify(prs.map(checkoutBinding))).digest("base64url");
+  // Explicit attachments and rows without checkout paths already have
+  // membership. Cache their status without spending validation slots.
+  if (prs.every((pr) => pr.explicitlyAttached || !pr.linkedDirectoryPaths?.length)) {
+    return await readSidebarPrStatuses(registry, cache, key, prs, demand);
+  }
   let validation = cache.validations.get(key);
   if (!validation) {
     if (cache.validations.size >= MAX_SIDEBAR_PR_VALIDATIONS) {
       const oldest = [...cache.validations].find(([, entry]) => !entry.pending);
       if (!oldest) return [];
-      indexValidation(cache, oldest[1], new Set());
+      indexSidebarPrProjection(cache, oldest[1], new Set());
       cache.validations.delete(oldest[0]);
     }
     validation = { rows: [], prKeys: new Set(), epoch: 0, verifiedEpoch: -1, expiresAt: 0, pending: false };
     cache.validations.set(key, validation);
-    indexValidation(cache, validation, new Set(prs.map(buildPullRequestStatusKey)));
+    indexSidebarPrProjection(cache, validation, new Set(prs.map(buildPullRequestStatusKey)));
   }
   const entry = validation;
   const { epoch } = entry;
@@ -360,7 +398,7 @@ async function readSidebarPullRequests(registry: DesktopBackendRegistry, prs: Pr
       entry.rows = rows;
       entry.verifiedEpoch = epoch;
       entry.expiresAt = reusable.expiresAt;
-      indexValidation(cache, entry, new Set([...prs, ...canonical].map(buildPullRequestStatusKey)));
+      indexSidebarPrProjection(cache, entry, new Set([...prs, ...canonical].map(buildPullRequestStatusKey)));
     }
     return rows;
   }
@@ -372,7 +410,7 @@ async function readSidebarPullRequests(registry: DesktopBackendRegistry, prs: Pr
       void (async () => {
         const rows = canonical ?? await registry.canonicalizeNavigationPullRequests(prs, demand, false);
         const binding = JSON.stringify(bindings ?? rows.map(checkoutBinding));
-        indexValidation(cache, entry, new Set([...prs, ...rows].map(buildPullRequestStatusKey)));
+        indexSidebarPrProjection(cache, entry, new Set([...prs, ...rows].map(buildPullRequestStatusKey)));
         const proof = sidebarCheckoutProof(cache, binding);
         const verified = proof ? rows.filter((pr) => proof.admitted.has(checkoutBinding(pr)))
           : await registry.canonicalizeNavigationPullRequests(rows, demand);
@@ -753,7 +791,7 @@ function refreshSidebarStacks(read: SidebarStackRead, registry: DesktopBackendRe
       if (!row.stackMemberships) return row;
       const { stackMemberships: _members, stackLeadPrKey: _lead, ...unadorned } = row;
       return unadorned;
-    }), registry, PR_METADATA_PRIORITY.background, AbortSignal.timeout(30_000)))
+    }), registry, PR_METADATA_PRIORITY.background, AbortSignal.timeout(30_000), "sidebar"))
     .then(({ projection, prScope }) => {
       if (!isCurrent()) return;
       if (backend === "all" && startedEpoch !== undefined && owner.coverage?.state === "complete" && live.isCurrent(owner)) {
@@ -960,7 +998,8 @@ async function projectNavigationIndexStacks(
     && Boolean(nativeRows && observedAt !== undefined && pins.every((thread) => thread.federation));
   const { projection, prScope } = share
     ? await readActiveNavigationStacks(nativeRows!, observedAt!, registry, version, priority, signal)
-    : await projectNavigationStacks(local.threads, registry, priority, signal);
+    : await projectNavigationStacks(local.threads, registry, priority, signal,
+      priority === PR_METADATA_PRIORITY.selected ? "selected-detail" : "owner-navigation");
   if (!projection) return { index: local, prScope };
   return {
     index: createNavigationQuerySnapshot({
@@ -993,7 +1032,7 @@ async function readActiveNavigationStacks(
   };
   const read = new SharedPrMetadataRead(async (demand) => {
     try {
-      return await projectNavigationStacks(nativeRows, registry, priority, demand.signal!);
+      return await projectNavigationStacks(nativeRows, registry, priority, demand.signal!, "owner-navigation");
     } finally {
       release();
     }
@@ -1011,6 +1050,7 @@ async function projectNavigationStacks(
   registry: DesktopBackendRegistry,
   priority: number,
   signal: AbortSignal,
+  source: StackCheckoutSource,
 ): Promise<NavigationStackProjection> {
   const prKeys = new Set<string>();
   const repositories = new Set<string>();
@@ -1049,7 +1089,7 @@ async function projectNavigationStacks(
   ]));
   const { stacks, catalogs } = await stackReader.read(rows, [], undefined,
     (key) => registry.readStackThreadActivity?.(key) ?? Promise.resolve({}),
-    new StackReadObservation(demand), async (row, attachmentDemand) => {
+    new StackReadObservation(demand, { source }), async (row, attachmentDemand) => {
       const prs = await registry.canonicalizeNavigationPullRequests(row.prs, attachmentDemand);
       validated.set(buildThreadIdentityKey(row.source, row.id), prs);
       return prs;

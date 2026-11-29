@@ -4,13 +4,13 @@ import path from "node:path";
 import fc from "fast-check";
 import { afterEach, expect, it, vi } from "vitest";
 import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/contracts/navigation";
-import type { FactoryProjectProjection } from "@pwragent/shared/factory-projection";
+import type { FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import { validateOpenAIDecisionInput } from "@pwragent/shared/openai-decisions";
 import { appServerService, resetAppServerServiceForTests } from "../app-server/desktop-app-server-service";
 import { runGitCommand } from "../app-server/git-executable";
 import * as gitExecutable from "../app-server/git-executable";
 import { resolveReviewProvenance } from "../app-server/review-provenance";
-import { collectFactoryProject } from "../factory/factory-evidence-collector";
+import { collectFactoryProject, FactoryForgeCache, hasVisualProof } from "../factory/factory-evidence-collector";
 import { handleOutpostCommand } from "../headless/outpost";
 import { FACTORY_PR_DEFINITION, factoryEvidenceProblem } from "../openai-decisions/factory-pr-assessment";
 import { ForgeCiClient } from "../pr-status/forge-ci-client";
@@ -61,7 +61,7 @@ function forgeFixture({
   truncated = false, reviewsTruncated = false, selected = true, headRepositoryId = repositoryId, suites = [], suitesTruncated = false,
 }: ForgeFixtureOptions = {}) {
   return { data: { repository: {
-    id: repositoryId, nameWithOwner: "pwrdrvr/Synthetic",
+    id: repositoryId, nameWithOwner: "pwrdrvr/Synthetic", createdAt: new Date(1).toISOString(),
     pullRequests: {
       nodes: Array.from({ length: Math.min(history, limit) }, (_, index) => pull(index + 1)),
       pageInfo: { hasNextPage: history > limit },
@@ -184,14 +184,23 @@ it("reads a parked or checked-out issue candidate without a forge call and keeps
       await runGitCommand(projectPath, ["branch", "target+ipc", actualBase]);
       const plus = await read({ ...params, candidate: { ...candidate, branch: "fixture+ipc", baseRef: "refs/heads/target+ipc" } });
       expect(plus.candidate).toMatchObject({ headOid: actualHead, baseOid: actualBase });
-      expect(await appServerService.listFactoryProjects()).toEqual([{ key, label: "Synthetic", path: projectPath }]);
+      expect(await appServerService.listFactoryProjects()).toEqual([
+        { key, label: "Synthetic", path: projectPath, origin: { owner: "pwrdrvr", repository: "Synthetic" } },
+      ]);
+      // Factory re-lists on every window focus; that must not run Git per project each time.
+      const relist = vi.spyOn(gitExecutable, "runGitCommand");
+      expect(await appServerService.listFactoryProjects()).toEqual([
+        { key, label: "Synthetic", path: projectPath, origin: { owner: "pwrdrvr", repository: "Synthetic" } },
+      ]);
+      expect(relist).not.toHaveBeenCalled();
+      relist.mockRestore();
       const git = vi.spyOn(gitExecutable, "runGitCommand");
       const unpublished = await read(params);
       const gitCalls = git.mock.calls.map(([, args]) => args);
-      expect(gitCalls).toHaveLength(10);
+      expect(gitCalls).toHaveLength(7);
       expect(gitCalls.filter(([command]) => command === "symbolic-ref")).toEqual([["symbolic-ref", "--quiet", "HEAD"]]);
       expect(gitCalls.every(([command]) =>
-        ["remote", "rev-parse", "check-ref-format", "for-each-ref", "symbolic-ref", "config"].includes(command))).toBe(true);
+        ["remote", "rev-parse", "for-each-ref", "symbolic-ref", "config"].includes(command))).toBe(true);
       await expect(read({ ...params, candidate: { ...candidate, branch: "fixture*ipc" } })).rejects.toThrow();
       expect(unpublished.authority.source).toBe("local_owner_git");
       expect(unpublished.inventory).toBe("unobserved");
@@ -251,14 +260,14 @@ it("reads a parked or checked-out issue candidate without a forge call and keeps
       expect((await selectPr(8, repositoryId)).candidate?.publication).toBe("mismatch");
       expect((await selectPr(7, "another-repository")).candidate?.publication).toBe("mismatch");
       fetcher.mockResolvedValueOnce(Response.json(forgeFixture({ actualHead: older, actualBase })));
-      const changed = await read({ ...params, selection: { repositoryId, number: 7, expected: { headOid: actualHead, baseOid: actualBase } } });
+      const changed = await read({ ...params, refresh: true, selection: { repositoryId, number: 7, expected: { headOid: actualHead, baseOid: actualBase } } });
       expect(readEvidence(changed).revisionState).toBe("head_changed");
       expect(changed.candidate).toMatchObject({ publication: "revision_changed", outcomeId: unpublished.candidate?.outcomeId });
       fetcher.mockResolvedValueOnce(Response.json(forgeFixture({ actualHead, actualBase: older })));
-      const movedBase = await read({ ...params, selection: { repositoryId, number: 7 } });
+      const movedBase = await read({ ...params, refresh: true, selection: { repositoryId, number: 7 } });
       expect(movedBase.candidate).toMatchObject({ publication: "revision_changed", outcomeId: unpublished.candidate?.outcomeId });
       await runGitCommand(projectPath, ["symbolic-ref", "refs/heads/local-default", "refs/heads/main"]);
-      const localDefault = await read({ ...params, candidate: { ...candidate, baseRef: "refs/heads/local-default" },
+      const localDefault = await read({ ...params, refresh: true, candidate: { ...candidate, baseRef: "refs/heads/local-default" },
         selection: { repositoryId, number: 7 } });
       expect(localDefault.candidate).toMatchObject({ baseOid: actualBase, publication: "confirmed" });
       await runGitCommand(projectPath, ["symbolic-ref", "refs/remotes/unregistered/HEAD", "refs/heads/main"]);
@@ -274,7 +283,7 @@ it("reads a parked or checked-out issue candidate without a forge call and keeps
       await runGitCommand(projectPath, ["config", "--replace-all", "remote.origin.fetch", "+refs/heads/main:refs/cache/target"]);
       await runGitCommand(projectPath, ["update-ref", "refs/cache/target", actualBase]);
       await runGitCommand(projectPath, ["symbolic-ref", "refs/remotes/origin/HEAD", "refs/cache/target"]);
-      const symbolic = { ...params, candidate: { ...candidate, baseRef: "refs/remotes/origin/HEAD" }, selection: { repositoryId, number: 7 } };
+      const symbolic = { ...params, refresh: true, candidate: { ...candidate, baseRef: "refs/remotes/origin/HEAD" }, selection: { repositoryId, number: 7 } };
       expect.soft((await read(symbolic)).candidate).toMatchObject({ baseOid: actualBase, publication: "confirmed" });
       await runGitCommand(projectPath, ["config", "--add", "remote.origin.fetch", "+refs/heads/release:refs/cache/target"]);
       expect.soft((await read(symbolic)).candidate).toMatchObject({ publication: "mismatch", baseOid: undefined });
@@ -334,22 +343,36 @@ it("reads unattached project PRs and a selected revision through the Outpost ope
     const services = { service: appServerService } as Parameters<typeof handleOutpostCommand>[0];
     const durable = vi.spyOn(store, "readPrStatusCache");
     const { writes } = await measureSqliteWrites(async () => {
-      const first = await handleOutpostCommand(services, "factory-board", { projectKey: key, repository: remote.repo }) as FactoryProjectProjection;
+      const list = { projectKey: key, repository: remote.repo };
+      const select = { ...request, projectKey: key };
+      const counts: number[] = [];
+      const read = async (args: FactoryProjectReadRequest) => {
+        const page = await handleOutpostCommand(services, "factory-board", { ...args }) as FactoryProjectProjection;
+        counts.push(fetcher.mock.calls.length);
+        return page;
+      };
+      const first = await read(list);
       expect(first.pullRequests).toHaveLength(25);
       expect(first.repository).toEqual({ host: remote.host, id: repositoryId, owner: remote.owner, name: remote.repo });
       expect(first.selected).toBeUndefined();
-      const second = await handleOutpostCommand(services, "factory-board", { ...request, projectKey: key }) as FactoryProjectProjection;
+      const second = await read(select);
       const evidence = readEvidence(second);
-      expect(evidence).toMatchObject({ revision: { headOid, baseOid }, ci: "conflict", review: "inconclusive", candidate: { kind: "none" } });
+      expect(evidence).toMatchObject({ revision: { headOid, baseOid }, ci: "passed", review: "inconclusive", candidate: { kind: "none" } });
       expect(evidence.assessment?.evidence).toContainEqual(expect.objectContaining({ observation: expect.stringContaining("build") }));
       expect(factoryEvidenceProblem(evidence.assessment)).toBeUndefined();
       expect(validateOpenAIDecisionInput(FACTORY_PR_DEFINITION.inputSchema, evidence.assessment).ok).toBe(true);
+      await read(select); // Reselect.
+      await read(list); // Refocus and list the board again.
+      await read({ ...list, refresh: true });
+      await read({ ...select, refresh: true });
+      expect(counts).toEqual([1, 2, 2, 2, 3, 4]);
       await expect(handleOutpostCommand(services, "factory-board", { ...request, projectKey: "directory:/other-profile" }))
         .rejects.toThrow("Select a registered first-party project");
     });
-    expect(fetcher).toHaveBeenCalledTimes(2);
-    expect(durable.mock.calls).toEqual([[prKey]]);
-    expect(Object.keys(await durable.mock.results[0]?.value)).toEqual([prKey]);
+    expect(fetcher).toHaveBeenCalledTimes(4);
+    expect(durable).toHaveBeenCalledTimes(6);
+    expect(durable.mock.calls.every(([keys]) => Array.isArray(keys) && keys.length === 25 && keys.includes(prKey))).toBe(true);
+    expect(Object.keys(await durable.mock.results[0]?.value)).toHaveLength(19);
     expect(appServerService.getCachedPrStatus(prKey)).toBeUndefined();
     expect(writes).toMatchObject({ commits: 0, statements: 0, rowsChanged: 0, walBytes: 0 });
 
@@ -364,7 +387,7 @@ it("reads unattached project PRs and a selected revision through the Outpost ope
     });
     const board = appServerService.readFactoryProject({ ...request, projectKey: key });
     await Promise.race([pointRead.promise, board]);
-    expect(durable).toHaveBeenCalledTimes(2);
+    expect(durable).toHaveBeenCalledTimes(7);
     await store.writePrStatusCacheEntries([{
       prKey, pr: { ...pr, checkState: "passing" }, provider: pr.provider, fetchedAt: Date.now(),
     }]);
@@ -374,7 +397,7 @@ it("reads unattached project PRs and a selected revision through the Outpost ope
       releasePoint.resolve();
     }
     expect(readEvidence(await board)).toEqual(readEvidence(await appServerService.readFactoryProject({ ...request, projectKey: key })));
-    expect(durable.mock.calls.slice(1)).toEqual([[prKey], []]);
+    expect(durable.mock.calls.slice(6)).toEqual([[expect.arrayContaining([prKey])], []]);
 
     const git = vi.spyOn(gitExecutable, "runGitCommand");
     const discoverySampled = Promise.withResolvers<void>();
@@ -413,15 +436,92 @@ it("reads unattached project PRs and a selected revision through the Outpost ope
   }
 });
 
+function statusForSelected(pr: Partial<PrSummary>, fetchedAt: number) {
+  return () => new Map([[buildPullRequestStatusKey({
+    provider: remote.host, org: remote.owner, repo: remote.repo, number: 7,
+  }), { pr, fetchedAt }]]);
+}
+
 function collector(fixture = forgeFixture()) {
   return {
+    forgeCache: new FactoryForgeCache(),
     resolveProject: vi.fn(async () => ({ path: "/synthetic/project", origin: remote })),
     github: vi.fn(async () => fixture),
-    cachedStatus: vi.fn(() => undefined),
+    cachedStatuses: vi.fn(() => new Map()),
     readReview: vi.fn(() => undefined),
     now: () => 100_000,
   };
 }
+
+it("reads each listed PR's author, size, review decision and the rollup of its own head", async () => {
+  const listed = (number: number, rollup: { oid: string; statusCheckRollup: { state: string } | null }, extra = {}) => ({
+    ...pull(number), headRefOid: headOid, baseRefOid: baseOid, baseRef: { target: { oid: baseOid } },
+    commits: { nodes: [{ commit: rollup }] }, ...extra,
+  });
+  const fixture = forgeFixture();
+  fixture.data.repository.pullRequests.nodes = [
+    listed(1, { oid: headOid, statusCheckRollup: { state: "FAILURE" } }, {
+      author: { login: "octo" }, updatedAt: "2026-11-28T18:00:00Z", additions: 12, deletions: 3, changedFiles: 2,
+      reviewDecision: "CHANGES_REQUESTED",
+    }),
+    // GitHub reported the rollup of an older commit; it says nothing about this head.
+    listed(2, { oid: older, statusCheckRollup: { state: "SUCCESS" } }),
+    listed(3, { oid: headOid, statusCheckRollup: null }),
+    listed(4, { oid: headOid, statusCheckRollup: { state: "EXPECTED" } }, { reviewDecision: "SOMETHING_NEW" }),
+  ] as never;
+  const result = await collectFactoryProject({ projectKey, repository: remote.repo }, collector(fixture));
+  expect(result.pullRequests.map((pr) => pr.activity)).toEqual([
+    {
+      author: "octo", updatedAt: Date.parse("2026-11-28T18:00:00Z"), size: { additions: 12, deletions: 3, files: 2 },
+      checks: "failed", review: "changes_requested",
+    },
+    {},
+    { checks: "absent" },
+    { checks: "pending" },
+  ]);
+  expect(result.selected).toBeUndefined();
+});
+
+it("reads the selected PR's changed files and whether its body shows the change", async () => {
+  const fixture = forgeFixture();
+  Object.assign(fixture.data.repository.selected!, {
+    additions: 140, deletions: 2, changedFiles: 3,
+    body: "## Screenshots\n\n![After](https://github.com/user-attachments/assets/0d6e5c1a)",
+    files: {
+      pageInfo: { hasNextPage: false },
+      nodes: [
+        { path: "apps/desktop/src/renderer/src/features/factory/FactoryWindow.tsx", additions: 120, deletions: 2 },
+        { path: "docs/factory.md", additions: 20, deletions: 0 },
+        { path: "bad\u0000path", additions: 0, deletions: 0 },
+      ],
+    },
+  });
+  const result = await collectFactoryProject(request, collector(fixture));
+  expect(result.selected).toMatchObject({ kind: "observed", change: {
+    files: [
+      { path: "apps/desktop/src/renderer/src/features/factory/FactoryWindow.tsx", additions: 120, deletions: 2 },
+      { path: "docs/factory.md", additions: 20, deletions: 0 },
+    ],
+    // GitHub counted three files and Factory kept two, so the list is incomplete.
+    truncated: true, additions: 140, deletions: 2, changedFiles: 3, visualProof: true,
+  } });
+
+  const fork = forgeFixture({ headRepositoryId: "R_fork" });
+  Object.assign(fork.data.repository.selected!, { files: { pageInfo: { hasNextPage: false }, nodes: [] } });
+  const forked = await collectFactoryProject(request, collector(fork));
+  expect(forked.selected).toMatchObject({ kind: "observed" });
+  expect(forked.selected?.kind === "observed" && forked.selected.change).toBeFalsy();
+});
+
+it("counts an image or a recording in the PR body as visual proof, not a mention of an image file", () => {
+  expect(hasVisualProof("![Before](https://github.com/user-attachments/assets/abc)")).toBe(true);
+  expect(hasVisualProof('<img width="600" alt="After" src="https://example.com/a.png">')).toBe(true);
+  expect(hasVisualProof("Recording: https://example.com/clip.mp4")).toBe(true);
+  expect(hasVisualProof("Updates build/icon.png and docs/screenshots.md.")).toBe(false);
+  expect(hasVisualProof("Replaces https://github.com/pwrdrvr/PwrAgent/blob/main/build/icon.png")).toBe(false);
+  expect(hasVisualProof("No UI change.")).toBe(false);
+  expect(hasVisualProof(undefined)).toBe(false);
+});
 
 it("compares an open PR against the live target tip even when its recorded base has not changed", async () => {
   const fixture = forgeFixture();
@@ -479,10 +579,7 @@ it("does not treat an old review or stale cache as evidence for the selected rev
   const fixture = forgeFixture({ actualBase: older, reviews: [review("APPROVED", older)] });
   const ports = {
     ...collector(fixture),
-    cachedStatus: () => ({
-      pr: { headSha: headOid, baseSha: baseOid, checkState: "passing" as const },
-      fetchedAt: 99_999,
-    }),
+    cachedStatuses: statusForSelected({ headSha: headOid, baseSha: baseOid, checkState: "passing" }, 99_999),
   };
   const evidence = readEvidence(await collectFactoryProject(request, ports));
   expect(evidence).toMatchObject({ revisionState: "base_changed", review: "stale_head" });
@@ -494,12 +591,12 @@ it("distinguishes current contradictory receipts from an expired cache observati
   const ports = collector(forgeFixture({ reviews: [review("APPROVED"), review("CHANGES_REQUESTED")] }));
   const pr = { headSha: headOid, baseSha: baseOid, checkState: "failing" as const };
   const conflicting = readEvidence(await collectFactoryProject(request, {
-    ...ports, cachedStatus: () => ({ pr, fetchedAt: 99_999 }),
+    ...ports, cachedStatuses: statusForSelected(pr, 100_000),
   }));
   expect(conflicting).toMatchObject({ ci: "conflict", review: "conflict" });
   expect(conflicting.receipts).toContainEqual(expect.objectContaining({ source: "owner_pr_status", status: "conflict" }));
   const expired = readEvidence(await collectFactoryProject(request, {
-    ...ports, cachedStatus: () => ({ pr, fetchedAt: 1 }),
+    ...ports, cachedStatuses: statusForSelected(pr, 1),
   }));
   expect(expired.ci).toBe("passed");
   expect(expired.receipts).toContainEqual(expect.objectContaining({ source: "owner_pr_status", status: "stale" }));
@@ -553,7 +650,7 @@ it.each([25, 50, 100])("reads one bounded page and one selected PR at a project 
     }),
   }));
   expect(ports.resolveProject).toHaveBeenCalledTimes(1);
-  expect(ports.cachedStatus).toHaveBeenCalledTimes(1);
+  expect(ports.cachedStatuses).toHaveBeenCalledTimes(1);
 });
 
 it("accepts only a selected-PR NOT_FOUND partial response through ForgeCiClient", async () => {
@@ -609,9 +706,8 @@ it.each([64, 65, 128, 256])("distinguishes a missing required check from the unr
 it("treats live ERROR and FAILURE as conflicting with a fresh passing cache for the same revision", async () => {
   for (const checkRollup of ["FAILURE", "ERROR"]) {
     const evidence = readEvidence(await collectFactoryProject(request, {
-      ...collector(forgeFixture({ checkRollup })), cachedStatus: () => ({
-        pr: { headSha: headOid, baseSha: baseOid, checkState: "passing" }, fetchedAt: 99_999,
-      }),
+      ...collector(forgeFixture({ checkRollup })),
+      cachedStatuses: statusForSelected({ headSha: headOid, baseSha: baseOid, checkState: "passing" }, 100_000),
     }));
     expect(evidence.ci).toBe("conflict");
   }
@@ -646,5 +742,5 @@ it.each([25, 50, 100])("reads an off-page immutable PR once at a project size of
     body: expect.objectContaining({ variables: expect.objectContaining({ limit: 25, number }) }),
   }));
   expect(ports.resolveProject).toHaveBeenCalledTimes(1);
-  expect(ports.cachedStatus).toHaveBeenCalledTimes(1);
+  expect(ports.cachedStatuses).toHaveBeenCalledTimes(1);
 });

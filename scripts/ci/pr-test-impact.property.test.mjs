@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -21,6 +21,103 @@ function temporaryTree(callback) {
   return Promise.resolve().then(() => callback(root, write))
     .finally(() => rmSync(root, { recursive: true, force: true }));
 }
+
+function initGitTree(root) {
+  const git = (...args) => execFileSync("git", [
+    "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgsign=false", ...args,
+  ], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  const commit = (name) => {
+    git("add", "-A");
+    git("commit", "-m", name);
+    return git("rev-parse", "HEAD");
+  };
+  git("init", "-b", "main");
+  return { git, commit };
+}
+
+it("keeps the Vitest selection for mixed product and reviewed opt-in audit changes", async () => {
+  await temporaryTree(async (root, write) => {
+    const manifest = "scripts/ci/opt-in-scaling-audit-inputs.json";
+    const auditInputs = readFileSync(manifest, "utf8");
+    const [audit] = JSON.parse(auditInputs);
+    const product = `${source}feature.mjs`;
+    const test = `${source}feature.test.mjs`;
+    const consumer = "tools/runner.txt";
+    const { git, commit } = initGitTree(root);
+    write(".gitignore", "node_modules/\n");
+    write(manifest, auditInputs);
+    write("vitest.config.mts", 'export default { test: { include: ["**/*.test.mjs"], name: "shared" } };');
+    write(product, "export const value = 1;");
+    write(test, 'import { value } from "./feature.mjs"; if (!value) throw new Error("missing value");');
+    const base = commit("base");
+    write(product, "export const value = 2;");
+    write(audit, "export const measurement = 1;");
+    const head = commit("mixed change");
+    const diff = (before, after) => getPushDiff(root, { before, after, forced: false });
+    await withVitestImpact(root, async (unit) => {
+      const plan = async (input) => planImpact(input.mergeFiles, {
+        fallback: input.fallback,
+        unit: (files) => unit(files, input),
+        e2e: {},
+      });
+
+      const narrowed = await plan(diff(base, head));
+      expect(narrowed.unit).toMatchObject({
+        mode: "selected",
+        selected: [{ file: test }],
+        ignored: [{ file: audit, reason: "verified opt-in scaling audit input" }],
+      });
+      expect(narrowed.e2e.mode).toBe("full");
+
+      write(consumer, 'audit_directory = "scaling-audit"');
+      const referenced = commit("external reference");
+      expect((await plan(diff(base, referenced))).unit).toMatchObject({ mode: "full", file: audit });
+
+      // A failed tree lookup must leave the original full-suite fallback.
+      const unverified = { ...diff(base, referenced), after: "0".repeat(40) };
+      expect((await plan(unverified)).unit).toMatchObject({ mode: "full", file: audit });
+
+      git("rm", consumer);
+      write(product, "export const value = 3;");
+      write(audit, "export const measurement = 2;");
+      const removed = commit("remove the external reference");
+      expect((await plan(diff(referenced, removed))).unit).toMatchObject({ mode: "full", file: audit });
+
+      write(path.join(path.dirname(audit), "unreviewed-probe.txt"), "measurement input");
+      const unknown = commit("add an unreviewed audit input");
+      expect((await plan(diff(base, unknown))).unit).toMatchObject({ mode: "full", file: audit });
+    }, "vitest.config.mts");
+  });
+});
+
+it("keeps the full suite when a test imports an audit module from its working directory", async () => {
+  await temporaryTree(async (root, write) => {
+    const { commit } = initGitTree(root);
+    const manifest = "scripts/ci/opt-in-scaling-audit-inputs.json";
+    const auditInputs = readFileSync(manifest, "utf8");
+    const audit = JSON.parse(auditInputs).find((file) => file.endsWith(".py"));
+    const module = path.posix.basename(audit, ".py");
+    const product = `${source}feature.mjs`;
+    write(manifest, auditInputs);
+    write("vitest.config.mts", 'export default { test: { include: ["**/*.test.mjs"], name: "shared" } };');
+    write(`${source}feature.test.mjs`, 'import { value } from "./feature.mjs"; if (!value) throw new Error("missing value");');
+    // Python resolves the module through cwd, so the test never names the file.
+    write(`${source}audit-result.test.mjs`, `import { execFileSync } from "node:child_process";
+execFileSync("python3", ["-c", "import ${module}; assert ${module}.measurement == 1"], {
+  cwd: ${JSON.stringify(path.posix.dirname(audit))},
+});`);
+    write(product, "export const value = 1;");
+    write(audit, "measurement = 1\n");
+    const before = commit("working audit module");
+    write(product, "export const value = 2;");
+    write(audit, "measurement = 0\n");
+    const after = commit("break the audit module alongside a product change");
+    const diff = getPushDiff(root, { before, after, forced: false });
+    await withVitestImpact(root, async (unit) => {
+      expect(await unit(diff.mergeFiles, diff)).toEqual({ mode: "full", reason: "no unit owner for changed input", file: audit });
+    }, "vitest.config.mts");
+  });
+});
 
 it("retains status and path identity from Git and plans from the tested merge when main advances beyond the PR fork", async () => {
   await temporaryTree(async (root, write) => {

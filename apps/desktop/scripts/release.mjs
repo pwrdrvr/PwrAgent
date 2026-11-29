@@ -486,26 +486,6 @@ function configureStageGithubReleaseType() {
   console.log(`  configured GitHub releaseType=${releaseType} for ${version}`);
 }
 
-function assertRequiredGrokBundle() {
-  if (process.env.PWRAGENT_REQUIRE_GROK_BUNDLE !== "1") {
-    return;
-  }
-  const executable = process.platform === "win32" ? "grok.exe" : "grok";
-  const bundledExecutable = join(
-    stageDir,
-    "build",
-    "bundled-agents",
-    "grok",
-    executable,
-  );
-  if (!existsSync(bundledExecutable)) {
-    throw new Error(
-      `PWRAGENT_REQUIRE_GROK_BUNDLE=1 but the staged executable is missing at ${bundledExecutable}`,
-    );
-  }
-  console.log(`  verified bundled Grok runtime: ${bundledExecutable}`);
-}
-
 function ripgrepBundlePlatform() {
   if (win) return "windows-x86_64";
   if (linux) {
@@ -557,60 +537,6 @@ function windowsPowerShellCommand() {
     }
   }
   return "powershell.exe";
-}
-
-function verifyPackagedGrok(resourcesDirectory) {
-  const executable = process.platform === "win32" ? "grok.exe" : "grok";
-  const bundledExecutable = join(
-    resourcesDirectory,
-    "agents",
-    "grok",
-    executable,
-  );
-  if (!existsSync(bundledExecutable)) {
-    if (process.env.PWRAGENT_REQUIRE_GROK_BUNDLE === "1") {
-      throw new Error(
-        `Packaged Grok runtime is missing at ${bundledExecutable}`,
-      );
-    }
-    return undefined;
-  }
-  runChecked(bundledExecutable, ["--version"], {
-    cwd: dirname(bundledExecutable),
-    env: { GROK_INSTALLER: "pwragent", NO_COLOR: "1" },
-  });
-  if (process.platform === "darwin") {
-    const codesignArgs = [
-      "--verify",
-      "--strict",
-      "--verbose=2",
-    ];
-    if (!dryrun) {
-      codesignArgs.push(
-        "--test-requirement",
-        '=anchor apple generic and certificate leaf[subject.OU] = "T44CNHC4UH"',
-      );
-    }
-    codesignArgs.push(bundledExecutable);
-    runChecked("codesign", codesignArgs);
-  } else if (process.platform === "win32" && requireSigning) {
-    runChecked(
-      windowsPowerShellCommand(),
-      [
-        "-NoProfile",
-        "-NonInteractive",
-        "-Command",
-        [
-          ...WINDOWS_SIGNATURE_PRELUDE,
-          "$signature = Get-AuthenticodeSignature -LiteralPath $env:PWRAGENT_VERIFY_EXECUTABLE",
-          "if ($signature.Status -ne 'Valid') { throw \"Bundled Grok Authenticode signature is $($signature.Status): $($signature.StatusMessage)\" }",
-          "if ($signature.SignerCertificate.Subject -notmatch '(^|,\\s*)CN=PwrDrvr LLC(,|$)') { throw \"Bundled Grok signer is not PwrDrvr LLC: $($signature.SignerCertificate.Subject)\" }",
-        ].join("; "),
-      ],
-      { env: { PWRAGENT_VERIFY_EXECUTABLE: bundledExecutable } },
-    );
-  }
-  return bundledExecutable;
 }
 
 function verifyPackagedRipgrep(resourcesDirectory) {
@@ -903,7 +829,6 @@ if (!signStageOnly) {
   } finally {
     rmSync(relayWork, { recursive: true, force: true });
   }
-  assertRequiredGrokBundle();
   assertRequiredRipgrepBundle();
 
   if (prepareOnly) {
@@ -915,7 +840,6 @@ if (!signStageOnly) {
   if (!existsSync(stageDir)) {
     throw new Error(`release-stage is missing at ${stageDir}`);
   }
-  assertRequiredGrokBundle();
   assertRequiredRipgrepBundle();
   for (const arch of relayArchitectures) {
     if (!existsSync(stagedMcpStdioRelay(stageDir, relayPlatform, arch))) {
@@ -1016,9 +940,6 @@ if (win) {
   step("verify packaged ripgrep");
   verifyPackagedRipgrep(join(builtApp, "resources"));
 
-  step("verify packaged Grok runtime");
-  verifyPackagedGrok(join(builtApp, "resources"));
-
   step("verify packaged asar contents");
   runChecked(
     "node",
@@ -1048,9 +969,6 @@ if (linux) {
 
   step("verify packaged ripgrep");
   verifyPackagedRipgrep(join(builtApp, "resources"));
-
-  step("verify packaged Grok runtime");
-  verifyPackagedGrok(join(builtApp, "resources"));
 
   step("verify packaged asar contents");
   runChecked("node", [join(desktopRoot, "scripts", "verify-asar-contents.mjs"), builtApp]);
@@ -1141,15 +1059,6 @@ for (const { binding, lipoArch, packageName } of macCanvasBindings) {
     "-verify_arch",
     lipoArch,
   ]);
-}
-
-const bundledGrokExecutable = verifyPackagedGrok(
-  join(builtApp, "Contents", "Resources"),
-);
-if (bundledGrokExecutable) {
-  // Until the pinned Grok release supplies arm64, its verified universal
-  // runtime remains a compatible fallback inside the Apple Silicon app.
-  verifyMacSlices(bundledGrokExecutable, macArch === "arm64");
 }
 
 const bundledRipgrepExecutable = verifyPackagedRipgrep(

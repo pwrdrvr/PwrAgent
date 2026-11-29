@@ -4,6 +4,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MarkdownRenderingOptionsProvider } from "../../../lib/markdown-rendering-options";
 import { scopeDesktopApiToFederationTarget } from "../../../lib/federation-desktop-api";
+import { getCachedSyntaxHighlight } from "../syntax-highlight";
 import { ThreadMarkdown } from "../ThreadMarkdown";
 import { findMarkdownAnchorTarget } from "../markdown-anchors";
 import { HtmlPreviewPreferencesProvider } from "../../../lib/html-preview-preferences";
@@ -2991,5 +2992,76 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("renders a syntax-highlighted code block header with language label, wrap toggle, and copy", async () => {
+    const copyText = vi.fn(async () => undefined);
+    const code = [
+      "export function add(a: number, b: number): number {",
+      "  return a + b;",
+      "}",
+    ].join("\n");
+
+    const { container } = render(
+      <ThreadMarkdown
+        desktopApi={{ copyText }}
+        text={`\`\`\`ts\n${code}\n\`\`\``}
+      />,
+    );
+
+    const codeblock = container.querySelector<HTMLDivElement>(".transcript-codeblock");
+    expect(codeblock).not.toBeNull();
+    expect(codeblock).toHaveAttribute("data-language", "typescript");
+    expect(codeblock).toHaveAttribute("data-wrap", "true");
+    expect(container.querySelector(".transcript-codeblock__lang")).toHaveTextContent("typescript");
+
+    const wrapButton = screen.getByRole("button", { name: "Disable line wrap" });
+    expect(wrapButton).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(wrapButton);
+    expect(codeblock).toHaveAttribute("data-wrap", "false");
+    expect(screen.getByRole("button", { name: "Wrap lines" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+
+    await waitFor(() => {
+      const styledToken = container.querySelector<HTMLSpanElement>(
+        ".transcript-message__pre code span[style]",
+      );
+      expect(styledToken).not.toBeNull();
+      expect(styledToken!.style.color).toMatch(/^var\(--syntax-/);
+    });
+
+    expect(container.querySelector(".transcript-message__pre code")?.textContent).toBe(`${code}\n`);
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy code" }));
+    await waitFor(() => {
+      expect(copyText).toHaveBeenCalledWith(`${code}\n`);
+    });
+  });
+
+  it("defers streaming code-block highlighting and avoids caching intermediate prefixes", async () => {
+    const prefix1 = "const streamAlpha_1 = 1;";
+    const prefix2 = "const streamAlpha_1 = 1;\nconst streamBeta_2 = 2;";
+    const finalCode = "const streamAlpha_1 = 1;\nconst streamBeta_2 = 2;\nexport const done = true;";
+
+    const { container, rerender } = render(
+      <ThreadMarkdown text={`\`\`\`ts\n${prefix1}\n\`\`\``} />,
+    );
+    rerender(<ThreadMarkdown text={`\`\`\`ts\n${prefix2}\n\`\`\``} />);
+    rerender(<ThreadMarkdown text={`\`\`\`ts\n${finalCode}\n\`\`\``} />);
+
+    // Intermediate mutated prefixes must not be synchronously cached during streaming.
+    expect(getCachedSyntaxHighlight(`${prefix2}\n`, "typescript")).toBeUndefined();
+
+    // After the stream debounce settles, the final block highlights cleanly without polluting the cache.
+    await waitFor(() => {
+      const styledToken = container.querySelector<HTMLSpanElement>(
+        ".transcript-message__pre code span[style]",
+      );
+      expect(styledToken).not.toBeNull();
+    });
+    expect(getCachedSyntaxHighlight(`${prefix2}\n`, "typescript")).toBeUndefined();
+    expect(getCachedSyntaxHighlight(`${finalCode}\n`, "typescript")).toBeUndefined();
   });
 });

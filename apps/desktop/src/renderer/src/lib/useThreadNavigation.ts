@@ -4,7 +4,14 @@ import {
   type SettleDirectoryUnpinnedCandidate,
   type SettleDirectoryUnpinnedResponse,
 } from "@pwragent/shared/contracts/thread-settle";
-import { formatArchiveCleanupNotice, formatArchiveCleanupProgress, type ArchiveThreadNotice } from "./archive-cleanup-notice";
+import {
+  archiveCleanupJobKey,
+  assignArchiveCleanupSlots,
+  formatArchiveCleanupNotice,
+  formatArchiveCleanupProgress,
+  type ArchiveCleanupSlots,
+  type ArchiveThreadNotice,
+} from "./archive-cleanup-notice";
 import { newThreadModelSettingsRecent } from "./model-settings-recents";
 import { useLockedArchiveWorktreeNotice } from "./useLockedArchiveWorktreeNotice";
 import { lockChangedBeforeHandoffNotice } from "./locked-worktree-notice";
@@ -44,6 +51,7 @@ import {
   pendingThreadStartOpenTarget,
   pendingThreadStartRows,
   retirePendingThreadStart,
+  settledStartingThreadKeys,
   type PendingThreadStart,
   type PendingThreadStartReport,
 } from "../features/navigation/pending-thread-starts";
@@ -1100,6 +1108,7 @@ function threadSummariesEqual(
     JSON.stringify(left.workspaceHandoff ?? {}) ===
       JSON.stringify(right.workspaceHandoff ?? {}) &&
     left.pinnedRank === right.pinnedRank &&
+    left.settledAt === right.settledAt &&
     left.parentThreadId === right.parentThreadId &&
     left.parentThreadBackend === right.parentThreadBackend &&
     left.parentThreadInstanceId === right.parentThreadInstanceId &&
@@ -3151,6 +3160,8 @@ export type PendingLaunchpadCreation = {
    * creation's slot as soon as it renders there.
    */
   threadKey?: string;
+  /** Startup finished, and the row is holding its place until a collection admits it. */
+  awaitingCollection?: boolean;
   /** Status-only until an owner start has a view or an openable thread. */
   selectable?: boolean;
   title: string;
@@ -3288,6 +3299,8 @@ export function useThreadNavigation(
   recentThreads: NavigationThreadSummary[];
   launchpadError?: string;
   pendingLaunchpadCreations: PendingLaunchpadCreation[];
+  /** Launchpad rows waiting on setup or on a collection to publish their threads. */
+  sidebarLaunchpadCreations: PendingLaunchpadCreation[];
   /** This owner's in-flight starts, shown as sidebar rows. */
   pendingThreadStartRows: PendingLaunchpadCreation[];
   selectedPendingThreadStartFailure?: CodexEnvironmentStartupFailure;
@@ -3628,11 +3641,13 @@ export function useThreadNavigation(
   /**
    * Settle or Unsettle a thread on its owner. Settling a peer thread from
    * the main window also drops this viewer's pin of it. An owner's refusal
-   * is shown as a notice and resolved.
+   * is shown as a notice and resolved. `keepError` leaves the last notice
+   * up, for each request after a selection's first.
    */
   setThreadSettled?: (
     thread: NavigationThreadSummary,
     settled: boolean,
+    options?: { keepError?: boolean },
   ) => Promise<SetThreadSettledResponse | undefined>;
   /** Settle Unpinned…: without `threads`, the owner's candidates; with them, settles exactly those. */
   settleDirectoryUnpinned?: (
@@ -3801,6 +3816,12 @@ export function useThreadNavigation(
   const pendingLaunchpadCreationsRef = useRef(new Map<string, PendingLaunchpadCreation>());
   const [pendingLaunchpadCreations, setPendingLaunchpadCreations] =
     useState<PendingLaunchpadCreation[]>([]);
+  const [landingLaunchpadRows, setLandingLaunchpadRows] = useState<PendingLaunchpadCreation[]>([]);
+  // A completed launch keeps its place among overlapping starts while the
+  // list catches up, regardless of the order the owners answered.
+  const sidebarLaunchpadCreations = useMemo(() => [...pendingLaunchpadCreations, ...landingLaunchpadRows]
+    .sort((left, right) => left.submittedAt - right.submittedAt || left.operationId.localeCompare(right.operationId)),
+  [landingLaunchpadRows, pendingLaunchpadCreations]);
   // Starts the owner reports while it prepares their workspaces (to-do cards).
   const [pendingThreadStarts, setPendingThreadStarts] = useState<readonly PendingThreadStart[]>([]);
   const retiredPendingThreadStartIdsRef = useRef(new Set<string>());
@@ -3837,7 +3858,23 @@ export function useThreadNavigation(
     reset: resetLockedArchiveWorktrees,
   } = useLockedArchiveWorktreeNotice({ desktopApi, setNotice: setArchiveThreadNotice });
   const archiveCleanupContexts = useRef(new Map<string, ThreadActionErrorContext>());
-  const [archiveCleanupProgressNotice, setArchiveCleanupProgressNotice] = useState<AppNoticeToastNotice>();
+  // Progress keeps its rows across updates: a job stays in its slot until it
+  // ends, so a card that runs for minutes never reshuffles or resizes.
+  const [archiveCleanupProgress, setArchiveCleanupProgress] = useState<{
+    progress: ArchiveCleanupProgress;
+    slots: ArchiveCleanupSlots;
+  }>();
+  // One choice for the session: a later batch opens the way the last was left.
+  const [archiveCleanupProgressMinimized, setArchiveCleanupProgressMinimized] = useState(false);
+  const toggleArchiveCleanupProgressMinimized = useCallback(() => {
+    setArchiveCleanupProgressMinimized((minimized) => !minimized);
+  }, []);
+  const archiveCleanupProgressNotice = useMemo(() => archiveCleanupProgress
+    && formatArchiveCleanupProgress(archiveCleanupProgress.progress, {
+      slots: archiveCleanupProgress.slots,
+      minimized: archiveCleanupProgressMinimized,
+      onToggleMinimized: toggleArchiveCleanupProgressMinimized,
+    }), [archiveCleanupProgress, archiveCleanupProgressMinimized, toggleArchiveCleanupProgressMinimized]);
   const [archiveCleanupSummaryNotice, setArchiveCleanupSummaryNotice] = useState<AppNoticeToastNotice>();
   const [backgroundCleanupReport] = useState(() => new BackgroundArchiveCleanupReport());
   const backgroundCleanupReportTimer = useRef<number | undefined>(undefined);
@@ -4144,6 +4181,15 @@ export function useThreadNavigation(
     () => pendingThreadStartRows(pendingThreadStarts, localFederationInstanceId),
     [localFederationInstanceId, pendingThreadStarts],
   );
+  const startingAttentionRefs = useMemo(() => {
+    if (browseMode !== "attention") return undefined;
+    const keys = new Set<string>();
+    for (const row of [...sidebarLaunchpadCreations, ...pendingThreadStartRowList]) {
+      if (row.awaitingCollection && row.threadKey && row.threadKey !== selectedItemKey) keys.add(row.threadKey);
+    }
+    if (!keys.size) return undefined;
+    return [...keys].flatMap((key) => navigationIdentityFromThreadKey(key, rendererFederationTarget) ?? []);
+  }, [browseMode, pendingThreadStartRowList, rendererFederationTarget, selectedItemKey, sidebarLaunchpadCreations]);
   const draftVersion = useSyncExternalStore(
     useCallback((listener: () => void) => draftStore?.subscribeDraftPresence(listener) ?? (() => undefined), [draftStore]),
     useCallback(() => draftStore?.getDraftPresenceVersion() ?? 0, [draftStore]),
@@ -4175,7 +4221,7 @@ export function useThreadNavigation(
     expandedByKey: directoryDisclosure.expandedByKey, unpinnedExpandedByKey: directoryDisclosure.unpinnedExpandedByKey,
     settledExpandedByKey: directoryDisclosure.settledExpandedByKey,
     selectedRef: selectedIdentity, selectedDirectoryKeys, removedDirectoryKeys, disclosedParents,
-    draftRefs,
+    draftRefs, startingAttentionRefs,
   });
   const { invalidate: invalidateNavigation, refresh: refreshBoundedNavigation } = boundedNavigation;
   // With no threads every thread lens is empty, and an empty saved lens reads
@@ -4476,6 +4522,28 @@ export function useThreadNavigation(
   const pagesAwaitingRows = useMemo(() => [...boundedNavigation.resources]
     .filter(([id, resource]) => resource.state.page && acceptedPages.get(id) !== resource.state.page)
     .map(([id]) => id), [boundedNavigation.resources, acceptedPages]);
+
+  useLayoutEffect(() => {
+    const ownerKeys = new Map<string, string>();
+    for (const { start, ended, createdThreadId } of pendingThreadStarts) {
+      if (ended && createdThreadId) ownerKeys.set(start.startId, buildThreadIdentityKey(start.backend, createdThreadId));
+    }
+    if (!ownerKeys.size && !landingLaunchpadRows.length) return;
+    const keys = new Set([...ownerKeys.values(), ...landingLaunchpadRows.flatMap(({ threadKey }) => threadKey ?? [])]);
+    const admitted = settledStartingThreadKeys(keys, {
+      browseMode: shownBrowseMode, attentionScope: shownBrowseMode === "attention" ? attentionScope : undefined,
+      resources: boundedNavigation.resources, acceptedPages, loadedRows: state.rows?.threadRows, archivedThreadKeys,
+    });
+    if (admitted.size === 0) return;
+    const retired = retiredPendingThreadStartIdsRef.current;
+    for (const [startId, key] of ownerKeys) if (admitted.has(key)) retired.add(startId);
+    if (ownerKeys.size) {
+      setPendingThreadStarts((current) => current.filter(({ start }) => !retired.has(start.startId)));
+    }
+    if (landingLaunchpadRows.length) {
+      setLandingLaunchpadRows((current) => current.filter(({ threadKey }) => !threadKey || !admitted.has(threadKey)));
+    }
+  }, [acceptedPages, archivedThreadKeys, attentionScope, boundedNavigation.resources, landingLaunchpadRows, pendingThreadStarts, shownBrowseMode, state.rows?.threadRows]);
 
   useLayoutEffect(() => {
     if (!state.refreshing && !pagesAwaitingRows.length) contextWindows.settlePages(state.rows?.threadRows);
@@ -4814,15 +4882,9 @@ export function useThreadNavigation(
         }
         setPendingThreadStarts((current) => applyPendingThreadStartReport(current, report, retired));
         if (report.phase !== "ended") return;
-        // The thread's row replaces the starting row once a read brings it
-        // in; until then the starting row holds the slot, so nothing blinks.
-        const retire = () => {
-          retiredPendingThreadStartIdsRef.current.add(startId);
-          setPendingThreadStarts((current) => retirePendingThreadStart(current, startId));
-        };
         void refresh(undefined, undefined, false, {
           invalidatedOnly: true, includeDirectoryIndex: true, diagnosticTrigger: "event/thread-start-ended",
-        }).finally(retire);
+        }).catch((error: unknown) => console.warn("Refreshing a newly started thread failed.", error));
         return;
       }
       if (method === "navigation/thread/seen" && federationTargetsEqual(event.federationTarget, windowTarget)) {
@@ -5236,7 +5298,28 @@ export function useThreadNavigation(
 
       if (method === "archiveCleanup/progress") {
         const progress = event.notification.params as ArchiveCleanupProgress;
-        if (dismissedArchiveCleanupBatch.current !== progress.batchId) setArchiveCleanupProgressNotice(formatArchiveCleanupProgress(progress));
+        if (dismissedArchiveCleanupBatch.current === progress.batchId) return;
+        if (progress.active.length === 0 && progress.queued === 0) {
+          setArchiveCleanupProgress(undefined);
+          return;
+        }
+        // The owner names each thread from its cache; this window's archive
+        // context and loaded rows cover a thread the owner had not cached.
+        const active = progress.active.map((job) => {
+          if (job.threadTitle) return job;
+          // The owner publishes progress as "codex" for every backend; the
+          // job carries the archived thread's own.
+          const key = agentEventThreadIdentityKey({ ...event, backend: job.backend }, job.threadId);
+          const threadTitle = archiveCleanupContexts.current.get(key)?.threadLink?.title
+            ?? stateRef.current.rows?.threadRows.get(key)?.title;
+          // An error context titles an untitled thread with its id.
+          return threadTitle && threadTitle !== job.threadId ? { ...job, threadTitle } : job;
+        });
+        setArchiveCleanupProgress((current) => ({
+          progress: { ...progress, active },
+          slots: assignArchiveCleanupSlots(current?.progress.batchId === progress.batchId ? current.slots : [],
+            active.map(archiveCleanupJobKey)),
+        }));
         return;
       }
 
@@ -6776,10 +6859,18 @@ export function useThreadNavigation(
       return;
     }
     const creation = pendingLaunchpadCreationsRef.current.get(selectionKey);
-    if (!creation) return;
+    if (!creation) {
+      const landed = landingLaunchpadRows.find((row) => row.selectionKey === selectionKey)?.threadKey;
+      const ref = landed ? navigationIdentityFromThreadKey(landed, rendererFederationTarget) : undefined;
+      if (ref) void showThread({
+        backend: ref.backend, threadId: ref.threadId,
+        federationTarget: ref.ownerInstanceId ? { scope: "remote", instanceId: ref.ownerInstanceId } : undefined,
+      }).catch((error: unknown) => console.warn("Opening a newly created thread failed.", error));
+      return;
+    }
     if (creation.federatedSession) setFederatedLaunchpad(creation.federatedSession);
     setSelectedItemKey(creation.selectionKey);
-  }, [pendingThreadStartRowList, setFederatedLaunchpad, setSelectedItemKey]);
+  }, [landingLaunchpadRows, pendingThreadStartRowList, rendererFederationTarget, setFederatedLaunchpad, setSelectedItemKey, showThread]);
 
   const createThread = useCallback(
     async (
@@ -8858,6 +8949,9 @@ export function useThreadNavigation(
             if (!current) return;
             pendingLaunchpadCreationsRef.current.set(launchpadSelectionKey, {
               ...current, startup,
+              ...(startup.threadId ? { threadKey: buildLaunchpadRelativeThreadKey(
+                startup.backend ?? current.launchpad.backend, startup.threadId, undefined, submittedFederationTarget,
+              ) } : {}),
               setupProgress: startup.setupProgress
                 ? applyLaunchpadEnvironmentSetupProgress(current.setupProgress, startup.setupProgress)
                 : current.setupProgress,
@@ -9009,6 +9103,7 @@ export function useThreadNavigation(
           pendingLaunchpadCreationsRef.current.set(launchpadSelectionKey, {
             ...landing,
             threadKey: nextThreadKey,
+            awaitingCollection: true,
           });
           setPendingLaunchpadCreations([...pendingLaunchpadCreationsRef.current.values()]);
         }
@@ -9167,6 +9262,10 @@ export function useThreadNavigation(
           throw new LaunchpadSkillProfilePersistenceError(skillProfileFailure.message);
         }
       } finally {
+        const landing = pendingLaunchpadCreationsRef.current.get(launchpadSelectionKey);
+        if (materialized && landing?.threadKey) {
+          setLandingLaunchpadRows((current) => [...current, { ...landing, input: [], onCancel: undefined }]);
+        }
         pendingLaunchpadCreationsRef.current.delete(launchpadSelectionKey);
         setPendingLaunchpadCreations([...pendingLaunchpadCreationsRef.current.values()]);
         if (releasesLaunchpad && !materialized) {
@@ -10569,10 +10668,14 @@ export function useThreadNavigation(
   );
 
   const setThreadSettled = useCallback(
-    async (thread: NavigationThreadSummary, settled: boolean): Promise<SetThreadSettledResponse | undefined> => {
+    async (
+      thread: NavigationThreadSummary,
+      settled: boolean,
+      options?: { keepError?: boolean },
+    ): Promise<SetThreadSettledResponse | undefined> => {
       if (!setThreadSettledRequest) return undefined;
       const federationTarget = thread.federation?.ref.target ?? readRendererFederationTarget();
-      publishThreadActionError("settle-thread");
+      if (!options?.keepError) publishThreadActionError("settle-thread");
       try {
         // A peer thread pinned in the main window holds this viewer's pin.
         // Settle files it away everywhere, so that pin goes too.
@@ -11039,9 +11142,9 @@ export function useThreadNavigation(
   }, [resetLockedArchiveWorktrees]);
 
   const dismissArchiveCleanupProgressNotice = useCallback((): void => {
-    if (archiveCleanupProgressNotice) dismissedArchiveCleanupBatch.current = archiveCleanupProgressNotice.id.slice("archive-cleanup:".length);
-    setArchiveCleanupProgressNotice(undefined);
-  }, [archiveCleanupProgressNotice]);
+    if (archiveCleanupProgress) dismissedArchiveCleanupBatch.current = archiveCleanupProgress.progress.batchId;
+    setArchiveCleanupProgress(undefined);
+  }, [archiveCleanupProgress]);
 
   const dismissArchiveCleanupSummaryNotice = useCallback((): void => {
     backgroundCleanupReport.dismiss();
@@ -11074,6 +11177,7 @@ export function useThreadNavigation(
     recentThreads,
     launchpadError,
     pendingLaunchpadCreations,
+    sidebarLaunchpadCreations,
     pendingThreadStartRows: pendingThreadStartRowList,
     selectedPendingThreadStartFailure: selectedThreadKey ? pendingThreadStartFailures.get(selectedThreadKey) : undefined,
     dismissPendingThreadStartFailure,

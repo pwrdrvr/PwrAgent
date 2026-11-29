@@ -74,6 +74,8 @@ export function buildNavigationWindowDemand(params: {
   disclosedParentDirectoryKeys?: ReadonlyMap<string, string>;
   /** Viewer-owned draft identities only, from any owner. Bounded per read below; no draft text. */
   draftRefs?: readonly NavigationIdentity[];
+  /** Finished starts may be absent from a narrowed Attention page. Read their state by identity. */
+  startingAttentionRefs?: readonly NavigationIdentity[];
   /** `general.pinned_threads_on_top`; defaults on, as the setting does. */
   pinnedThreadsOnTop?: boolean;
   /** Attention narrowed to one kind of member; ignored by every other lens. */
@@ -154,6 +156,15 @@ export function buildNavigationWindowDemand(params: {
       ? { kind: "lens", lens: "attention", attention: params.attentionScope }
       : { kind: "lens", lens: params.browseMode },
     params.browseMode === "attention" ? NAVIGATION_QUERY_MAX_PAGE_ROWS : undefined));
+    if (params.browseMode === "attention") {
+      const refs = params.startingAttentionRefs ?? [];
+      for (let offset = 0; offset < refs.length; offset += NAVIGATION_QUERY_MAX_PAGE_ROWS) {
+        demand.set(`attention-starts:${offset}`, request({ kind: "exact",
+          identities: refs.slice(offset, offset + NAVIGATION_QUERY_MAX_PAGE_ROWS),
+          ...(params.target?.scope === "remote" ? {} : { resolveFromOwners: true }),
+        }, NAVIGATION_QUERY_MAX_PAGE_ROWS));
+      }
+    }
   }
   const settledDirectoryKeys = new Set(params.directories
     .filter((directory) => (directory.settledRootCount ?? 0) > 0).map((directory) => directory.key));
@@ -197,20 +208,24 @@ export function visibleDisclosedNavigationParents(params: {
 }): NavigationIdentity[] {
   const candidates = new Map(params.disclosedParents.map((ref) => [navigationIdentityKey(ref), ref]));
   const visible = new Map<string, NavigationIdentity>();
-  const pending = [...params.collectionIds].filter((id) => isLensCollectionId(id) || (id.startsWith("directory:") || id.startsWith("directory-pins:")) || id.startsWith("drafts:"))
+  const pending = [...params.collectionIds].filter((id) => isLensCollectionId(id)
+    || id.startsWith("directory:") || id.startsWith("directory-pins:") || id.startsWith("directory-settled:") || id.startsWith("drafts:"))
     .map((id) => ({ id, directoryKey: id.startsWith("directory-pins:") ? id.slice("directory-pins:".length)
+      : id.startsWith("directory-settled:") ? id.slice("directory-settled:".length)
       : id.startsWith("directory:") ? id.slice("directory:".length) : undefined }));
   // Directory presentation admits an exact selected pin outside its page,
-  // and retains an unpinned selected root while Unpinned is closed.
-  // Both roots need child demand even though no collection page contains them.
-  // An open unpinned collection still owns its visible membership.
+  // and retains an unpinned or settled selected root while its section is
+  // closed. Those roots need child demand even though no collection page
+  // contains them. An open section still owns its visible membership.
   const selected = params.selectionAncestry !== undefined ? params.selectionAncestry
     : params.pages.get("selected-viewer-mount") ?? params.pages.get("selected-context");
   const selectedRoot = selected?.entries.find((entry) => entry.placement.kind === "root");
   if (selectedRoot && selected?.selectionDirectory
     && pending.some(({ id }) => id === `directory-pins:${selected.selectionDirectory!.key}`)
     && (selectedRoot.row.pinnedRank !== undefined
-      || !pending.some(({ id }) => id === `directory:${selected.selectionDirectory!.key}`))) {
+      || (selectedRoot.row.settledAt !== undefined
+        ? !pending.some(({ id }) => id === `directory-settled:${selected.selectionDirectory!.key}`)
+        : !pending.some(({ id }) => id === `directory:${selected.selectionDirectory!.key}`)))) {
     const key = navigationIdentityKey(selectedRoot.row.ref);
     const parent = candidates.get(key);
     if (parent && selectedRoot.row.ordinaryChildCount > 0) {
@@ -254,7 +269,8 @@ export function addVisibleMountedOwnerDemand(params: {
   const owners = new Map<string, Map<string, NavigationIdentity>>();
   for (const [id, request] of params.demand) {
     if (request.federationTarget?.scope === "remote"
-      || !(isLensCollectionId(id) || (id.startsWith("directory:") || id.startsWith("directory-pins:")) || id.startsWith("children:"))) continue;
+      || !(isLensCollectionId(id) || id.startsWith("directory:") || id.startsWith("directory-pins:")
+        || id.startsWith("directory-settled:") || id.startsWith("children:"))) continue;
     for (const { row } of params.pages.get(id)?.entries ?? []) {
       const owner = row.ref.ownerInstanceId;
       // Selected context already reads this identity from its owner.

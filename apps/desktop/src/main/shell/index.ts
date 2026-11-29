@@ -60,6 +60,7 @@ import {
 import { showAppLogWindow } from "./app-log-window";
 import { showChangelogWindow } from "./changelog-window";
 import { showUsageActivityWindow } from "./usage-activity-window";
+import { showFactoryWindow } from "./factory-window";
 import { showResourcesWindow } from "./resources-window";
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
 import {
@@ -1072,6 +1073,9 @@ function installApplicationMenu(): void {
       showUsageActivityWindow: () => {
         showUsageActivityWindow({ sourceWindow: BrowserWindow.getFocusedWindow() ?? undefined });
       },
+      showFactoryWindow: () => {
+        showFactoryWindow({ sourceWindow: BrowserWindow.getFocusedWindow() ?? undefined });
+      },
       ...(resourceCheckouts ? {
         showResourcesWindow: () => {
           showResourcesWindow({ sourceWindow: BrowserWindow.getFocusedWindow() ?? undefined });
@@ -1415,7 +1419,11 @@ export function bootstrapApp(): void {
     // window's renderer when the window manager maximizes it.
     wireWindowControlsBridge();
     installWindowFrameSync(app);
-    registerAppServerIpcHandlers(ownerServices.factoryAdmission, ownerServices.factoryLanding);
+    registerAppServerIpcHandlers(
+      ownerServices.factoryAdmission,
+      ownerServices.factoryLanding,
+      ownerServices.factoryAutopilot ? (request) => ownerServices.factoryAutopilot!.command(request) : false,
+    );
     if (bootMode === "active-profile") {
       // Projects checked on Get started, handed over by the bootstrap
       // profile. Registered once, like adding each folder by hand. Every

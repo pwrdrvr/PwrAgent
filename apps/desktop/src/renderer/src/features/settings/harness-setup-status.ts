@@ -8,7 +8,7 @@ import {
 } from "@pwragent/shared/contracts/settings";
 import { formatFilesystemPath } from "@pwragent/shared/path-display";
 import type { ManagedRuntimeProgress } from "../../../../shared/managed-runtime-progress";
-import { acpRelativeTime, grokSignInRequired } from "./acp-agent-copy";
+import { acpRelativeTime, acpSignInGuidance } from "./acp-agent-copy";
 import { describeCommandDiscoveryFailure } from "./command-discovery-failure";
 import type { SettingsChipTone } from "./SettingsLayout";
 
@@ -50,6 +50,7 @@ export type HarnessSetupAction =
   | "sign-in"
   | "sign-in-again"
   | "terminal-sign-in"
+  | "tui-sign-in"
   | "check"
   | "manage-account";
 
@@ -315,9 +316,8 @@ export function claudeSetupStatus(
    ---------------------------------------------------------------- */
 
 function acpOrigin(entry: AcpAgentSettingsEntry): string | undefined {
-  if (entry.pwrAgentManagedRuntime) return "PwrAgent build";
+  if (entry.pwrAgentManagedRuntime) return "PwrAgent install";
   const active = entry.instances?.find((instance) => instance.command === entry.activeCommand);
-  if (active?.pwrAgentBuild) return "PwrAgent build";
   if (active?.source === "override") return "your path";
   if (active?.source === "path") return "on PATH";
   if (active?.source === "fallback") return "install folder";
@@ -436,7 +436,8 @@ export function acpSetupStatus(
       ? runtimeFacts(entry.version, entry.activeCommand, acpOrigin(entry))
       : entry.version ? [`v${entry.version}`] : [],
   };
-  if (grokSignInRequired(entry)) {
+  const signIn = acpSignInGuidance(entry);
+  if (signIn) {
     return status(
       { label: "Sign-in required", tone: "warn", dot: "warn", navChip: "sign in" },
       [
@@ -444,9 +445,9 @@ export function acpSetupStatus(
         {
           id: "account",
           state: "next",
-          label: "Sign in from a terminal",
-          detail: `${entry.name} signs in to your xAI account from its own CLI. Run this in a terminal, finish in the browser it opens, then check again.`,
-          action: "terminal-sign-in",
+          label: signIn.stepLabel,
+          detail: signIn.detail(entry.name),
+          action: signIn.kind === "terminal-command" ? "terminal-sign-in" : "tui-sign-in",
         },
         readyWaiting(2),
       ],

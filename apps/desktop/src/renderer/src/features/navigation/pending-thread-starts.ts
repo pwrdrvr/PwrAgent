@@ -1,11 +1,16 @@
 import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
-import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import {
+  buildThreadIdentityKey, isNavigationThreadRunning, navigationThreadInAttentionScope,
+  type NavigationAttentionScope, type NavigationBrowseMode, type NavigationQueryPage, type NavigationThreadSummary,
+} from "@pwragent/shared/contracts/navigation";
 import type {
   AppServerBackendKind,
   AppServerPendingThreadStartReport,
   AppServerPendingThreadStart,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { applyLaunchpadEnvironmentSetupProgress, type LaunchpadEnvironmentSetupProgress } from "../../lib/launchpad-setup-progress";
+import type { NavigationWindowQueriesState } from "../../lib/navigation-window-queries";
+import { navigationThreadSelectionKey } from "../../lib/navigation-query-state";
 import type { PendingLaunchpadCreation } from "../../lib/useThreadNavigation";
 
 /**
@@ -80,6 +85,69 @@ export function retirePendingThreadStart(
     : starts;
 }
 
+// The entry array is immutable. Page admission is evaluated separately on
+// each read, because the same entries can become stale or leave the window.
+const threadKeysByPageEntries = new WeakMap<NavigationQueryPage["entries"], ReadonlySet<string>>();
+
+/** Keep the placeholder while the owner has yet to report usable state. */
+export function completedStartInAttention(thread: NavigationThreadSummary, scope?: NavigationAttentionScope): boolean {
+  const running = isNavigationThreadRunning(thread);
+  if (!running && (!thread.threadStatus || thread.threadStatus === "unknown")) return true;
+  return scope ? navigationThreadInAttentionScope(thread, scope) : running || thread.inbox.inInbox;
+}
+
+/** A reply, exact lookup or empty refresh cannot replace a starting row.
+ * Only an admitted collection page carrying the row (or an archive) can. */
+export function settledStartingThreadKeys(keys: ReadonlySet<string>, params: {
+  browseMode: NavigationBrowseMode;
+  attentionScope?: NavigationAttentionScope;
+  resources: NavigationWindowQueriesState["resources"];
+  acceptedPages: ReadonlyMap<string, unknown>;
+  loadedRows: ReadonlyMap<string, NavigationThreadSummary> | undefined;
+  archivedThreadKeys: ReadonlySet<string>;
+}): Set<string> {
+  const settled = new Set<string>();
+  const candidates = new Set<string>();
+  for (const key of keys) {
+    if (params.archivedThreadKeys.has(key)) {
+      settled.add(key);
+      continue;
+    }
+    const row = params.loadedRows?.get(key);
+    if (row && (params.browseMode !== "attention" || completedStartInAttention(row, params.attentionScope))) {
+      candidates.add(key);
+    }
+  }
+  if (!candidates.size || params.browseMode === "drafts") return settled;
+  for (const [id, { state, restoredFromCache }] of params.resources) {
+    const query = state.request.query;
+    if (query.kind === "lens") {
+      if (query.lens !== params.browseMode || query.attention !== params.attentionScope) continue;
+    } else if (query.kind === "directory") {
+      if (params.browseMode !== "directories") continue;
+    } else if (query.kind === "children") {
+      if (Boolean(query.directoryKey) !== (params.browseMode === "directories")) continue;
+    } else continue;
+    const page = state.page;
+    if (!page || restoredFromCache || state.stale || state.error || state.rebaselineRequired
+      || params.acceptedPages.get(id) !== page) continue;
+    let pageKeys = threadKeysByPageEntries.get(page.entries);
+    if (!pageKeys) {
+      pageKeys = new Set(page.entries.map(({ row }) => navigationThreadSelectionKey(row.ref)));
+      threadKeysByPageEntries.set(page.entries, pageKeys);
+    }
+    const [smaller, larger] = pageKeys.size < candidates.size ? [pageKeys, candidates] : [candidates, pageKeys];
+    for (const key of smaller) {
+      if (larger.has(key)) {
+        settled.add(key);
+        candidates.delete(key);
+      }
+    }
+    if (!candidates.size) break;
+  }
+  return settled;
+}
+
 /** A thread's row key, as `threadSummaryIdentityKey` spells it in this machine's list. */
 function threadKeyOnThisMachine(
   backend: AppServerBackendKind,
@@ -105,7 +173,7 @@ export function pendingThreadStartRows(
   starts: readonly PendingThreadStart[],
   localInstanceId: string | undefined,
 ): PendingLaunchpadCreation[] {
-  return starts.map(({ start, createdThreadId, setupProgress }) => {
+  return starts.map(({ start, createdThreadId, ended, setupProgress }) => {
     const directoryPath = start.cwd?.trim() || undefined;
     const directoryKey = start.directoryKey ?? (directoryPath ? `directory:${directoryPath}` : "");
     const directoryLabel = start.directoryLabel || pathLabel(directoryPath) || "No project";
@@ -117,6 +185,7 @@ export function pendingThreadStartRows(
       directoryKey,
       directoryLabel,
       setupProgressKey: start.startId,
+      ...(ended ? { awaitingCollection: true } : {}),
       ...(setupProgress ? { setupProgress } : {}),
       launchpad: {
         backend: start.backend,

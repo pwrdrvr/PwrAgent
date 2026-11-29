@@ -1210,7 +1210,7 @@ it("refuses a GitHub base change during the final local Git read", async () => {
   const runGit = gitExecutable.runGitCommand;
   const git = vi.spyOn(gitExecutable, "runGitCommand").mockImplementation(async (...args) => {
     const result = await runGit(...args);
-    if (h.requestLanding.mock.calls.length === 2 && args[1].includes("get-url")) {
+    if (h.requestLanding.mock.calls.length === 2 && (args[1].includes("get-url") || args[1][0] === "config")) {
       h.live.baseRef = { target: { oid: h.candidate.headOid } };
     }
     return result;

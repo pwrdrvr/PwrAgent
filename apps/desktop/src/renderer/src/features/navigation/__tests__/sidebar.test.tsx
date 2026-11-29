@@ -4687,7 +4687,7 @@ describe("Sidebar", () => {
       expect(review).toHaveAttribute("data-zero", "true");
     });
 
-    it("re-pins the scanner to the shared animation epoch when the count leaves zero", () => {
+    it("re-pins the scanner to the shared animation epoch when the count leaves zero", async () => {
       // Every thinking scanner in the app is pinned to one document-timeline
       // origin on mount (ThinkingScanner.tsx, PR #1187) so no two sweeping
       // bars are ever visibly out of phase. The zero state must therefore be
@@ -4729,6 +4729,7 @@ describe("Sidebar", () => {
         });
 
         const view = render(<Sidebar {...sidebarProps([idle])} />);
+        await Promise.resolve();
 
         const zeroTab = screen.getByRole("tab", { name: /^Attention,/ });
         expect(
@@ -4739,6 +4740,7 @@ describe("Sidebar", () => {
 
         // 0 -> 1: the scanner must MOUNT here, which is what runs the sync ref.
         view.rerender(<Sidebar {...sidebarProps([busy])} />);
+        await Promise.resolve();
 
         const liveTab = screen.getByRole("tab", { name: /^Attention,/ });
         expect(liveTab.querySelector(".thinking-scanner")).not.toBeNull();
@@ -5914,6 +5916,50 @@ describe("Sidebar", () => {
     expect(onArchiveThread.mock.calls).toEqual([[target], [added]]);
   });
 
+  it("settles a selection beside its Archive, a tray once, and skips a working thread", async () => {
+    // A selection offered Archive and Unlink but no Settle.
+    const [parent, child, root, busy] = ["Parent", "Child", "Root", "Busy"].map((title, index) => ({
+      ...sharedThread, id: `thread-${index}`, title, updatedAt: sharedThread.updatedAt - index,
+      inbox: { inInbox: false },
+    })) as [NavigationThreadSummary, NavigationThreadSummary, NavigationThreadSummary, NavigationThreadSummary];
+    const threads = [parent, { ...child, parentThreadId: parent.id }, root, { ...busy, threadStatus: "active" as const }];
+    const refused = new Set<string>();
+    const onSetThreadSettled = vi.fn(async (
+      thread: NavigationThreadSummary, _settled: boolean, _options?: { keepError?: boolean },
+    ) => ({ backend: thread.source, threadId: thread.id,
+      ...(refused.has(thread.id) ? { refusal: "subthread-working" as const } : { settledAt: 5 }) }));
+    render(<Sidebar backends={backends} browseMode="recents" directories={directories}
+      inboxThreads={threads} threads={threads} loading={false}
+      onArchiveThread={async () => undefined} onSetThreadSettled={onSetThreadSettled}
+      onSetThreadParent={async () => undefined}
+      onSelectThread={() => undefined} onBrowseModeChange={() => undefined}
+      onCreateThread={async () => undefined} onOpenLaunchpad={async () => undefined} />);
+
+    const row = (title: string) => screen.getByRole("button", { name: title });
+    for (const title of ["Parent", "Child", "Root", "Busy"]) fireEvent.click(row(title), { metaKey: true });
+    fireEvent.contextMenu(row("Root"));
+    const menu = screen.getByRole("menu", { name: "Actions for 4 threads selected" });
+    const shape = [...menu.children].map((node) => node.getAttribute("role") === "separator"
+      ? "|" : [...node.querySelectorAll("[role^='menuitem']")].map((item) => item.querySelector("span")?.textContent ?? item.textContent));
+    // The child goes with its parent's tray; the working thread stays.
+    expect(shape).toContainEqual(["Settle 2 Threads", "Archive 4 Threads"]);
+    expect(shape.filter((part) => part === "|")).toHaveLength(shape.length >> 1);
+    expect(within(menu).getByRole("menuitem", { name: "Settle 2 Threads. Skips 1 thread working" })).toBeInTheDocument();
+    await act(async () => { fireEvent.click(within(menu).getByRole("menuitem", { name: /^Settle 2 Threads/ })); });
+    // Only the first request clears the last settle notice, so a refusal of
+    // the parent stays shown while the rest settle.
+    expect(onSetThreadSettled.mock.calls.map(([thread, settled, options]) => [thread.id, settled, options]))
+      .toEqual([[parent.id, true, undefined], [root.id, true, { keepError: true }]]);
+
+    // The owner checks sub-threads this window has not loaded. Refused, the
+    // parent's tray stays out, so the child it held back settles on its own.
+    onSetThreadSettled.mockClear();
+    refused.add(parent.id);
+    fireEvent.contextMenu(row("Root"));
+    await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: /^Settle 2 Threads/ })); });
+    expect(onSetThreadSettled.mock.calls.map(([thread]) => thread.id)).toEqual([parent.id, child.id, root.id]);
+  });
+
   it("limits each batch action to its compatible thread subset", async () => {
     const onSetThreadParent = vi.fn(async () => undefined);
     const onSetThreadPin = vi.fn(async () => undefined);
@@ -6137,6 +6183,28 @@ describe("Sidebar", () => {
       fireEvent.click(screen.getByRole("menuitem", { name: "Archive Threads and Remove Projects" }));
     });
     expect(onArchiveDirectories).toHaveBeenCalledWith(projects.map((project) => project.key));
+  });
+
+  it("sets Archive apart from Mark Read in a menu for several projects", () => {
+    // Archive's separator waited for a path or forge section, which a menu
+    // for several projects has neither of: it ran into Mark Read.
+    const projects = [0, 1].map((index) => ({ ...directories[0]!,
+      key: `directory:/project-${index}`, label: `Project ${index}`, path: `/project-${index}`, threadKeys: [],
+    }));
+    render(<Sidebar backends={backends} browseMode="directories" directories={projects}
+      inboxThreads={[]} threads={[]} loading={false} onArchiveDirectories={async () => undefined}
+      onMarkDirectoriesSeen={async () => undefined}
+      onBrowseModeChange={() => undefined} onCreateThread={async () => undefined}
+      onOpenLaunchpad={async () => undefined}
+      onSelectThread={() => undefined} />);
+    const first = screen.getByRole("button", { name: "Project 0" });
+    const last = screen.getByRole("button", { name: "Project 1" });
+    fireEvent.click(first, { metaKey: true });
+    fireEvent.click(last, { shiftKey: true });
+    fireEvent.contextMenu(last);
+    const shape = [...screen.getByRole("menu").children].map((node) => node.getAttribute("role") === "separator"
+      ? "|" : [...node.querySelectorAll("[role^='menuitem']")].map((item) => item.textContent).join(", "));
+    expect(shape).toEqual(["Mark Read", "|", "Archive Threads and Remove Projects"]);
   });
 
   it("offers Clean Up Project for one local project and opens maintenance scoped to its path", () => {
@@ -6367,16 +6435,19 @@ describe("Sidebar", () => {
     const sections = [...menu.children].filter((child) =>
       child.classList.contains("thread-context-menu__section"),
     );
-    expect(sections).toHaveLength(4);
+    expect(sections).toHaveLength(5);
     expect(sections[0]).toHaveTextContent("Pinned");
-    expect(sections[1]).toHaveTextContent("Sub-thread in Same Worktree");
-    expect(sections[1]).toHaveTextContent("Fork into New Worktree");
-    expect(sections[2]).toHaveTextContent("Move Up");
-    expect(sections[2]).toHaveTextContent("Archive Thread");
-    expect(sections[3]).toHaveTextContent("Copy Thread Link");
+    // Archive puts a finished thread away, as Settle does, so it leads the
+    // actions below the pin items instead of closing the management ones.
+    expect(sections[1]).toHaveTextContent("Archive Thread");
+    expect(sections[2]).toHaveTextContent("Sub-thread in Same Worktree");
+    expect(sections[2]).toHaveTextContent("Fork into New Worktree");
+    expect(sections[3]).toHaveTextContent("Move Up");
+    expect(sections[3]).not.toHaveTextContent("Archive Thread");
+    expect(sections[4]).toHaveTextContent("Copy Thread Link");
     expect(
       menu.querySelectorAll(".thread-context-menu__separator"),
-    ).toHaveLength(3);
+    ).toHaveLength(4);
   });
 
   it("splits parent archive actions between ungrouping children and archiving the group", async () => {
@@ -8484,10 +8555,10 @@ describe("Sidebar", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open thread actions" }));
 
     const menu = screen.getByRole("menu");
-    expect(within(menu).getByRole("separator")).toBeInTheDocument();
+    expect(within(menu).getAllByRole("separator")).toHaveLength(2);
     expect(within(menu).getAllByRole("menuitem").map(menuItemLabel)).toEqual([
-      "Rename Thread",
       "Archive Thread",
+      "Rename Thread",
       "Copy Thread Link",
       "Copy Thread ID",
       "Copy Worktree Path",
@@ -8608,9 +8679,11 @@ describe("Sidebar", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "Open thread actions" }));
     const menu = screen.getByRole("menu");
-    const items = within(menu).getAllByRole("menuitem").map(menuItemLabel);
-    // Beside Archive: a Move ends in one.
-    expect(items.indexOf("Send to Another Machine…")).toBe(items.indexOf("Archive Thread") - 1);
+    // It closes the thread's own management items; Archive sits above with
+    // Settle, where the actions that put a thread away live.
+    const send = within(menu).getByRole("menuitem", { name: "Send to Another Machine…" });
+    expect(send.parentElement!.lastElementChild).toBe(send);
+    expect(send.parentElement).not.toContainElement(within(menu).getByRole("menuitem", { name: "Archive Thread" }));
     await clickElement(screen.getByRole("menuitem", { name: "Send to Another Machine…" }));
 
     expect(onSendThreadToMachine).toHaveBeenCalledWith(sharedThread);
@@ -10946,6 +11019,49 @@ describe("Sidebar directory pinning", () => {
       expect(await screen.findByRole("menu", {
         name: "Start a new thread in ProjectA on another machine",
       })).toBeInTheDocument();
+    });
+
+    // The card closes as the menu opens. Anchored to the card's row, the
+    // menu floated where the card had been, under nothing; anchored to a
+    // header scrolled out of the lane, it was clamped to the window's edge.
+    const openOtherMachinesAt = async (machinesTop: number): Promise<{ left: string; top: string }> => {
+      renderSidebar([projectADirectory], {
+        newThreadFederationTargets: peers,
+        onCreateThreadOnFederationTarget: async () => undefined,
+        threads: [peerThread("t-build", "build", 100), peerThread("t-air", "laptop", 300)],
+      });
+      const card = await openCard(getDirectorySummary(/ProjectA/i));
+      const more = within(card).getByText("Other machines…");
+      const machines = ".directory-row__launchpad-cluster [aria-haspopup='menu']";
+      vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+        if (this.matches(machines)) return new DOMRect(300, machinesTop, 24, 24);
+        if (this.matches(".project-card__target--more")) return new DOMRect(700, 500, 200, 28);
+        if (this.matches(".sidebar__scroll-region")) return new DOMRect(0, 0, 320, 700);
+        return new DOMRect(0, 0, 0, 0);
+      });
+      vi.spyOn(HTMLElement.prototype, "getClientRects").mockImplementation(function (this: HTMLElement) {
+        return (this.matches(machines) ? [new DOMRect(300, machinesTop, 24, 24)] : []) as unknown as DOMRectList;
+      });
+      try {
+        fireEvent.click(more);
+        const menu = await screen.findByRole("menu", { name: "Start a new thread in ProjectA on another machine" });
+        await waitFor(() => expect(menu.style.visibility).not.toBe("hidden"));
+        expect(document.querySelector(machines)).toHaveAttribute("aria-expanded", "true");
+        return { left: menu.style.left, top: menu.style.top };
+      } finally {
+        vi.restoreAllMocks();
+      }
+    };
+
+    it("opens Other machines… under the header's own machine button, not where the card was", async () => {
+      expect(await openOtherMachinesAt(40)).toEqual({ left: "324px", top: "68px" });
+    });
+
+    it("opens Other machines… under the card when its header is scrolled out of the lane", async () => {
+      // A header scrolled away is still laid out, so it has client rects.
+      // The card's button (right edge 900) is clamped inside the window.
+      expect(await openOtherMachinesAt(-200))
+        .toEqual({ left: `${Math.min(900, window.innerWidth - 168 - 8)}px`, top: "532px" });
     });
 
     it("does not open on a brief pass over the header", () => {

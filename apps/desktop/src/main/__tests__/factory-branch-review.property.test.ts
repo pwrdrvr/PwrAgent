@@ -372,12 +372,12 @@ it("counts constant Git work and zero writes for status across unrelated refs", 
 `).join(""));
       gitCalls.mockClear();
       expect(await h.command("status")).toMatchObject({ status: "clear" });
-      expect(gitCalls.mock.calls.filter(([, args]) => args[0] === "check-ref-format")).toHaveLength(2);
+      expect(gitCalls.mock.calls.filter(([, args]) => args[0] === "check-ref-format")).toHaveLength(0);
       expect(gitCalls.mock.calls.filter(([, args]) => args[0] === "config")).toHaveLength(1);
       counts.push(gitCalls.mock.calls.length);
     }
   });
-  expect(counts).toEqual([11, 11, 11]);
+  expect(counts).toEqual([8, 8, 8]);
   expect(h.threadState).toHaveBeenCalledTimes(1);
   expectSqliteWriteBudget({
     scenario: "factory-branch-review-status", note: "Read the exact persisted review at three ref counts with no writes.",

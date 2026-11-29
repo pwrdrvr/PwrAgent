@@ -219,8 +219,12 @@ describe("TranscriptActivity", () => {
 
     fireEvent.click(toggle);
 
-    expect(screen.getByText(label)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Copy invocation" })).toBeInTheDocument();
+    expect(screen.getByTitle(absolutePath)).toHaveTextContent(
+      "apps/desktop/src/main/acp/acp-runtime-capabilities.ts",
+    );
+    expect(screen.getByText("Read 80 lines")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy output" })).toBeInTheDocument();
+    expect(screen.queryByText("Shell")).not.toBeInTheDocument();
   });
 
   it("relativizes a slash-stripped worktree path in both the header and expanded detail", () => {
@@ -228,7 +232,7 @@ describe("TranscriptActivity", () => {
     const absolutePath = `${worktreeRoot}/docs/local-cpu-checkout.md`;
     const slashlessLabel = `File ${absolutePath.slice(1)}`;
 
-    render(
+    const { container } = render(
       <TranscriptActivity
         directoryPaths={[
           "/Users/fixture-user/pwrdrvr/PwrAgnt",
@@ -255,7 +259,15 @@ describe("TranscriptActivity", () => {
 
     fireEvent.click(toggle);
 
-    expect(screen.getAllByText("File docs/local-cpu-checkout.md")).toHaveLength(2);
+    const labels = [
+      ...container.querySelectorAll(
+        ".transcript-activity__label, .transcript-activity__detail-label",
+      ),
+    ].map((element) => element.textContent);
+    expect(labels).toEqual([
+      "File docs/local-cpu-checkout.md",
+      "File docs/local-cpu-checkout.md",
+    ]);
   });
 
   it("formats nested detail labels while keeping outside paths absolute", () => {
@@ -568,5 +580,238 @@ describe("TranscriptActivity", () => {
       expect(screen.queryByText(/Waiting for CI|PR watch/)).not.toBeInTheDocument();
       expect(screen.getByText("watch thread pull request")).toBeInTheDocument();
     });
+  });
+
+  it("isolates RTL path segments, inserts slash wrap breaks, and inner-elides extreme filenames with full title", () => {
+    const rtlPath = "/repo/مشاريع/تقرير/ملف_2026.md";
+    const { container: rtlContainer } = render(
+      <TranscriptActivity
+        directoryPaths={["/repo"]}
+        entry={{
+          type: "activity",
+          id: "rtl-read",
+          summary: "Read ملف_2026.md (lines 1-14)",
+          details: [{
+            id: "rtl-read:detail",
+            kind: "read",
+            label: "Read ملف_2026.md (lines 1-14)",
+            path: rtlPath,
+          }],
+        }}
+      />,
+    );
+
+    const rtlPathEl = rtlContainer.querySelector(".transcript-activity__path");
+    expect(rtlPathEl).toHaveAttribute("dir", "ltr");
+    expect(rtlContainer.querySelector(".transcript-activity__suffix")).toHaveAttribute("dir", "ltr");
+    expect(rtlContainer.querySelectorAll(".transcript-activity__path bdi").length).toBeGreaterThanOrEqual(3);
+    // Arabic stem is isolated inside <bdi> while its ASCII `.md` extension stays LTR on the right.
+    const rtlNameEl = rtlContainer.querySelector(".transcript-activity__path-name");
+    expect(rtlNameEl?.querySelector("bdi")?.textContent).toBe("ملف_2026");
+    expect(rtlNameEl?.querySelector("span[dir='ltr']")?.textContent).toBe(".md");
+    expect(rtlContainer.querySelectorAll(".transcript-activity__path-dir wbr").length).toBeGreaterThanOrEqual(2);
+
+    const longName =
+      "super_long_enterprise_billing_reconciliation_service_handler_2026_11_28_final_v2.test.tsx";
+    const extremePath =
+      `/repo/packages/enterprise-platform/src/modules/billing/reconciliation/adapters/${longName}`;
+    const { container: longContainer } = render(
+      <TranscriptActivity
+        directoryPaths={["/repo"]}
+        entry={{
+          type: "activity",
+          id: "long-read",
+          summary: `Read ${longName}`,
+          details: [{
+            id: "long-read:detail",
+            kind: "read",
+            label: `Read ${longName}`,
+            path: extremePath,
+          }],
+        }}
+      />,
+    );
+
+    const labelEl = longContainer.querySelector(".transcript-activity__label");
+    expect(labelEl).toHaveAttribute("title", extremePath);
+    const nameEl = longContainer.querySelector(".transcript-activity__path-name");
+    expect(nameEl?.textContent).toContain("…");
+    expect(nameEl?.textContent?.endsWith(".test.tsx")).toBe(true);
+    const dirEl = longContainer.querySelector(".transcript-activity__path-dir");
+    expect(dirEl?.textContent).toContain("…");
+  });
+
+  it("expands a single-file edit diff in one click without double-nesting or duplicating raw paths", () => {
+    const worktreeRoot = "/Users/fixture/.pwragent/worktrees/mx19ycnv/PwrAgnt";
+    const filePath = `${worktreeRoot}/apps/desktop/src/shared/ipc.ts`;
+    const diffText = [
+      "--- a/apps/desktop/src/shared/ipc.ts",
+      "+++ b/apps/desktop/src/shared/ipc.ts",
+      "@@ -202,2 +202,3 @@",
+      " export const ANTIGRAVITY_SETUP_CHANNEL = \"antigravity:setup\";",
+      "+export const GROK_SETUP_CHANNEL = \"grok:setup\";",
+    ].join("\n");
+
+    const { container } = render(
+      <TranscriptActivity
+        directoryPaths={[worktreeRoot]}
+        entry={{
+          type: "activity",
+          id: "edit-success-1",
+          summary: "Edited ipc.ts",
+          status: "completed",
+          details: [
+            {
+              id: "edit-success-1:detail",
+              kind: "write",
+              label: "Edited ipc.ts",
+              path: filePath,
+              status: "completed",
+              fileDiff: {
+                kind: "update",
+                additions: 1,
+                removals: 0,
+                diff: diffText,
+              },
+            },
+          ],
+        }}
+      />,
+    );
+
+    // Diff stats are visible on the outer header even before expanding.
+    const header = container.querySelector(".transcript-activity__header");
+    expect(header?.querySelector(".transcript-activity__detail-stats")).toHaveTextContent("-0+1");
+
+    const toggle = screen.getByRole("button", { name: "Edited apps/desktop/src/shared/ipc.ts" });
+    fireEvent.click(toggle);
+
+    // One click opens the diff directly: no nested detail list or duplicate toggle.
+    expect(container.querySelector(".transcript-activity__details")).toBeNull();
+    expect(container.querySelector(".transcript-activity__detail-toggle")).toBeNull();
+    expect(screen.getByRole("table", { name: "Edited ipc.ts diff" })).toBeInTheDocument();
+    expect(screen.getByText(/GROK_SETUP_CHANNEL/)).toBeInTheDocument();
+    // Main-transcript diff hides redundant header/stats without collapsing fixed line-number gutters.
+    expect(container.querySelector(".transcript-diff")).not.toHaveClass("transcript-diff--compact");
+    expect(container.querySelector(".transcript-diff__path")).toBeNull();
+    expect(container.querySelector(".transcript-diff__toolbar")).toBeNull();
+  });
+
+  it("renders a failed single-file edit with the compact file card instead of a redundant basename invocation", () => {
+    const worktreeRoot = "/Users/fixture/.pwragent/worktrees/mx19ycnv/PwrAgnt";
+    const filePath = `${worktreeRoot}/apps/desktop/src/shared/ipc.ts`;
+
+    const { container } = render(
+      <TranscriptActivity
+        directoryPaths={[worktreeRoot]}
+        entry={{
+          type: "activity",
+          id: "edit-failed-1",
+          summary: "Edited ipc.ts",
+          status: "failed",
+          details: [
+            {
+              id: "edit-failed-1:detail",
+              kind: "write",
+              label: "Edited ipc.ts",
+              path: filePath,
+              status: "failed",
+              command: {
+                displayCommand: "Edited ipc.ts",
+                source: "tool",
+                output: "target content not found in the file",
+              },
+            },
+          ],
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Edited apps/desktop/src/shared/ipc.ts" }));
+
+    expect(container.querySelector(".transcript-activity__details")).toBeNull();
+    expect(container.querySelector(".transcript-command--file")).not.toBeNull();
+    expect(container.querySelector(".transcript-command__file-path")).toHaveTextContent(
+      "apps/desktop/src/shared/ipc.ts",
+    );
+    expect(screen.queryByLabelText("Invocation")).not.toBeInTheDocument();
+    expect(screen.getByText("Failed")).toBeInTheDocument();
+    expect(screen.getByText("target content not found in the file")).toBeInTheDocument();
+  });
+
+  it("keeps multi-file edit groups two-level while rendering compact diffs inside each file row", () => {
+    const worktreeRoot = "/Users/fixture/.pwragent/worktrees/mx19ycnv/PwrAgnt";
+    const { container } = render(
+      <TranscriptActivity
+        directoryPaths={[worktreeRoot]}
+        entry={{
+          type: "activity",
+          id: "edit-group-2",
+          summary: "Edited 2 files",
+          status: "completed",
+          details: [
+            {
+              id: "edit-a",
+              kind: "write",
+              label: "Edited ipc.ts",
+              path: `${worktreeRoot}/apps/desktop/src/shared/ipc.ts`,
+              status: "completed",
+              fileDiff: {
+                kind: "update",
+                additions: 1,
+                removals: 0,
+                diff: "@@ -1,1 +1,2 @@\n a\n+b",
+              },
+            },
+            {
+              id: "edit-b",
+              kind: "write",
+              label: "Edited app.ts",
+              path: `${worktreeRoot}/apps/desktop/src/main/app.ts`,
+              status: "completed",
+              fileDiff: {
+                kind: "update",
+                additions: 2,
+                removals: 1,
+                diff: "@@ -1,1 +1,2 @@\n-c\n+d\n+e",
+              },
+            },
+          ],
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Edited 2 files" }));
+    const firstFileToggle = screen.getByRole("button", { name: "Edited apps/desktop/src/shared/ipc.ts" });
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+
+    fireEvent.click(firstFileToggle);
+    expect(screen.getByRole("table", { name: "Edited ipc.ts diff" })).toBeInTheDocument();
+    expect(container.querySelector(".transcript-diff")).not.toHaveClass("transcript-diff--compact");
+    expect(container.querySelector(".transcript-diff__path")).toBeNull();
+    expect(container.querySelector(".transcript-diff__toolbar")).toBeNull();
+  });
+
+  it("keeps trailing slashes outside <bdi> on RTL directory labels without extensions", () => {
+    const { container } = render(
+      <TranscriptActivity
+        directoryPaths={["/repo"]}
+        entry={{
+          type: "activity",
+          id: "rtl-dir",
+          summary: "Listed /external/مشاريع/تقرير/",
+          details: [{
+            id: "rtl-dir:detail",
+            kind: "read",
+            label: "Listed /external/مشاريع/تقرير/",
+            path: "/external/مشاريع/تقرير/",
+          }],
+        }}
+      />,
+    );
+
+    const nameEl = container.querySelector(".transcript-activity__path-name");
+    expect(nameEl?.querySelector("bdi")?.textContent).toBe("تقرير");
+    expect(nameEl?.querySelector("span[dir='ltr']")?.textContent).toBe("/");
   });
 });

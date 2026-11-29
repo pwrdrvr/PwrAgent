@@ -25,7 +25,7 @@ export type {
 } from "@pwragent/owner-core/pr-status-storage";
 import { canonicalizeDetachedPrKeys, normalizeDetachedPrKeys } from "@pwragent/owner-core/detached-pr-keys";
 import { patchOwnerThreadMetadata, type OwnerThreadIdentity, type OwnerThreadMetadataPatch, type OwnerThreadRecord, type OwnerThreadRegistry } from "@pwragent/owner-core/thread-storage";
-import { claimAgentReviewBudget, rearmAgentReviewBudget, type AgentReviewAdmission, type AgentReviewBudget, type AgentReviewRefusal, type OperatorReviewInput } from "@pwragent/owner-core/agent-review-admission";
+import { claimAgentReviewBudget, preserveAgentReviewBudgetForRepair, rearmAgentReviewBudget, type AgentReviewAdmission, type AgentReviewBudget, type AgentReviewRefusal, type OperatorReviewInput } from "@pwragent/owner-core/agent-review-admission";
 import { buildLegacyEncodedThreadIdentityKey, pullRequestAttachmentIntent } from "@pwragent/shared/contracts/navigation";
 import { mergeCausalMessagingContext } from "@pwragent/shared/messaging-causal-context";
 import {
@@ -6512,6 +6512,14 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     }).immediate();
   }
 
+  preserveAgentReviewBudgetForRepair(thread: OwnerThreadIdentity, turnId: string): void {
+    if (!preserveAgentReviewBudgetForRepair(this.readAgentReviewBudget(thread), turnId)) return;
+    this.stateDb.raw.transaction(() => {
+      const previous = preserveAgentReviewBudgetForRepair(this.readAgentReviewBudget(thread), turnId);
+      if (previous) this.stateDb.setMeta(this.agentReviewBudgetKey(thread), JSON.stringify(previous));
+    }).immediate();
+  }
+
   claimMonitorJobSuggestion(params: {
     backend: ThreadOverlayState["backend"];
     threadId: string;
@@ -7674,16 +7682,20 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     }).immediate();
   }
 
-  async readPrStatusCache(prKey?: string): Promise<Record<string, PrStatusCacheEntry>> {
+  async readPrStatusCache(prKey?: string | readonly string[]): Promise<Record<string, PrStatusCacheEntry>> {
+    if (typeof prKey === "object" && prKey.length === 0) return {};
     const rows = (prKey === undefined
       ? this.stateDb.raw.prepare(
         `SELECT pr_key, provider, fetched_at, payload
          FROM pr_status_cache`,
       ).all()
-      : this.stateDb.raw.prepare(
+      : typeof prKey === "string" ? this.stateDb.raw.prepare(
         `SELECT pr_key, provider, fetched_at, payload
          FROM pr_status_cache WHERE pr_key = ?`,
-      ).all(prKey)) as Array<{
+      ).all(prKey) : this.stateDb.raw.prepare(
+        `SELECT pr_key, provider, fetched_at, payload
+         FROM pr_status_cache WHERE pr_key IN (SELECT value FROM json_each(?))`,
+      ).all(JSON.stringify(prKey))) as Array<{
         pr_key: string;
         provider: string | null;
         fetched_at: number;
@@ -14113,6 +14125,7 @@ export type OverlayStoreLike = Pick<
   | "readAgentReviewBudget"
   | "claimAgentReview"
   | "rearmAgentReviews"
+  | "preserveAgentReviewBudgetForRepair"
   | "consumeManagedReviewContexts"
   | "upsertThreadUsageLine"
   | "readThreadPricing"

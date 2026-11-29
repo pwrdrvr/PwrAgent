@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { lstat, mkdtemp, mkdir, readFile, readdir, realpath, rm, stat, unlink } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -6,14 +7,17 @@ import type {
   AppServerBackendKind,
   WorktreeSnapshotSummary,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import type { ThreadMaintenanceRunStage } from "@pwragent/shared/thread-maintenance";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
+import type { GitSubprocessPurpose } from "../diagnostics/git-subprocess-diagnostics";
 import { runGitCommand } from "./git-executable";
 import { withWorktreeTerminalsClosed } from "../terminal/worktree-terminals";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
-import { sameRegisteredWorktree, worktreeDirectoryIdentity, type CheckoutIdentity } from "./worktree-maintenance-registration";
+import { sameRegisteredWorktree, worktreeDirectoryIdentity, worktreeDirectoryIdentitySync, type CheckoutIdentity } from "./worktree-maintenance-registration";
 import { addManagedWorktree, removeManagedWorktree } from "./managed-worktree";
 import { lockApprovalMatches, readWorktreeLock, WorktreeLockedError } from "./worktree-volume-lock";
+import type { ArchiveDependencyTrash } from "./archive-dependency-trash";
 
 type GitResult = {
   stdout: string;
@@ -49,6 +53,8 @@ type ArchiveWorktreeParams = {
   expectedCheckout?: CheckoutIdentity;
   onCheckoutVerified?: (checkout: CheckoutIdentity) => void;
   onStage?: (stage: ThreadMaintenanceRunStage) => void;
+  /** Only queued archives can hand off ignored dependencies after Git removal. */
+  deferIgnoredDependencies?: boolean;
   /**
    * The operator approved unlocking someone else's lock on this checkout
    * while it said exactly this. Only from an operator's explicit choice:
@@ -98,6 +104,7 @@ type RestoreDetachedWorktreeParams = {
 type WorktreeArchiveServiceOptions = {
   gitEnv?: NodeJS.ProcessEnv;
   maxSnapshotBytes?: number;
+  dependencyTrash?: ArchiveDependencyTrash;
 };
 
 export const MAX_WORKTREE_SNAPSHOT_BYTES = 100 * 1024 * 1024;
@@ -176,6 +183,7 @@ async function runGit(
   options: {
     env?: NodeJS.ProcessEnv;
     ownProcessTree?: boolean;
+    purpose?: GitSubprocessPurpose;
     beforeSpawn?: () => void;
   } = {},
 ): Promise<GitResult> {
@@ -281,33 +289,52 @@ function findWorktree(
   return worktrees.find((worktree) => path.resolve(worktree.path) === resolvedPath);
 }
 
+type ArchiveRegistration = {
+  files: Array<{ path: string; contents: string }>;
+  paths: Array<{ path: string; resolved: string }>;
+};
+
 async function checkArchiveRegistration(params: {
   worktreePath: string;
   gitDirectory: string;
   commonDirectory: string;
   removing?: boolean;
   approvedLockReason?: string;
-}): Promise<void> {
+}): Promise<ArchiveRegistration> {
   const { worktreePath, gitDirectory, commonDirectory } = params;
   const unregistered = () => new Error(`Worktree is ${params.removing ? "no longer" : "not"} registered with Git: ${worktreePath}`);
+  let registration: ArchiveRegistration;
   try {
     // A linked checkout and its one admin entry must point at each other in
     // the expected repository. Never enumerate sibling admin entries here.
     const gitFile = path.join(worktreePath, ".git");
     const contents = await readFile(gitFile, "utf8");
     const target = /^gitdir: (.+?)[\r\n]*$/.exec(contents)?.[1];
-    if (!target || path.dirname(gitDirectory) !== await realpath(path.join(commonDirectory, "worktrees"))) throw unregistered();
-    const registeredFile = (await readFile(path.join(gitDirectory, "gitdir"), "utf8")).trim();
-    const registeredCommon = (await readFile(path.join(gitDirectory, "commondir"), "utf8")).trim();
-    const backlink = path.resolve(gitDirectory, registeredFile);
-    if (await realpath(path.resolve(worktreePath, target)) !== gitDirectory
-      // Resolve the owning checkout, preserving a valid final .git symlink.
-      // Resolving that symlink would also hide a backlink to another checkout.
-      || path.basename(backlink) !== ".git"
-      || await realpath(path.dirname(backlink)) !== worktreePath
-      || await realpath(path.resolve(gitDirectory, registeredCommon)) !== commonDirectory) {
-      throw unregistered();
+    const adminParent = { path: path.join(commonDirectory, "worktrees"), resolved: path.dirname(gitDirectory) };
+    if (!target || await realpath(adminParent.path) !== adminParent.resolved) throw unregistered();
+    const backlinkFile = path.join(gitDirectory, "gitdir");
+    const commonFile = path.join(gitDirectory, "commondir");
+    const registeredFile = await readFile(backlinkFile, "utf8");
+    const registeredCommon = await readFile(commonFile, "utf8");
+    const backlink = path.resolve(gitDirectory, registeredFile.trim());
+    if (path.basename(backlink) !== ".git") throw unregistered();
+    const pointers = [
+      { path: path.resolve(worktreePath, target), resolved: gitDirectory },
+      // Resolve the owning directory, preserving a valid final .git symlink.
+      { path: path.dirname(backlink), resolved: worktreePath },
+      { path: path.resolve(gitDirectory, registeredCommon.trim()), resolved: commonDirectory },
+    ];
+    for (const pointer of pointers) {
+      if (await realpath(pointer.path) !== pointer.resolved) throw unregistered();
     }
+    registration = {
+      files: [
+        { path: gitFile, contents },
+        { path: backlinkFile, contents: registeredFile },
+        { path: commonFile, contents: registeredCommon },
+      ],
+      paths: [adminParent, ...pointers],
+    };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT"
       || (error as NodeJS.ErrnoException).code === "ENOTDIR") throw unregistered();
@@ -319,6 +346,20 @@ async function checkArchiveRegistration(params: {
   if (lock.holder === "other" && !lockApprovalMatches(lock, params.approvedLockReason)) {
     throw new WorktreeLockedError(worktreePath, lock.reason ?? "");
   }
+  return registration;
+}
+
+function assertParkingRegistrationCurrent(checkout: CheckoutIdentity, registration: ArchiveRegistration): void {
+  const message = "The Git checkout changed during archive cleanup; the worktree was kept.";
+  try {
+    if (worktreeDirectoryIdentitySync(checkout.worktreePath) === checkout.checkoutIdentity
+      && worktreeDirectoryIdentitySync(checkout.gitDirectory) === checkout.gitDirectoryIdentity
+      && registration.files.every((file) => readFileSync(file.path, "utf8") === file.contents)
+      && registration.paths.every((pointer) => realpathSync.native(pointer.path) === pointer.resolved)) return;
+  } catch (error) {
+    throw new Error(message, { cause: error });
+  }
+  throw new Error(message);
 }
 
 async function unlinkWindowsWorktreeLinks(worktreePath: string, assertRemoval?: () => void): Promise<void> {
@@ -345,10 +386,12 @@ export class WorktreeArchiveService {
   private readonly repositoryRemovals = new PerKeyAsyncLock();
   private readonly gitEnv?: NodeJS.ProcessEnv;
   private readonly maxSnapshotBytes: number;
+  readonly dependencyTrash?: ArchiveDependencyTrash;
 
   constructor(options: WorktreeArchiveServiceOptions = {}) {
     this.gitEnv = options.gitEnv;
     this.maxSnapshotBytes = options.maxSnapshotBytes ?? MAX_WORKTREE_SNAPSHOT_BYTES;
+    this.dependencyTrash = options.dependencyTrash;
   }
 
   async archive(params: ArchiveWorktreeParams & { backend: AppServerBackendKind }): Promise<WorktreeSnapshotSummary> {
@@ -433,18 +476,60 @@ export class WorktreeArchiveService {
     }
     let commonDirectory: string;
     let gitDirectory: string;
+    let probedHead: string | undefined;
+    let probedHeadTree: string | undefined;
+    let probedBranch: string | undefined;
     try {
-      commonDirectory = await realpath(trimGitOutput((await this.runGit(repositoryAnchor, [
-        "rev-parse", "--path-format=absolute", "--git-common-dir",
-      ])).stdout));
-      gitDirectory = await realpath(trimGitOutput((await this.runGit(worktreePath, [
-        "rev-parse", "--absolute-git-dir",
-      ])).stdout));
-    } catch (error) {
-      // A leftover folder and a checkout that vanished during the probe
-      // have different outcomes. Keep unexpected Git errors for inspection.
-      await requireArchiveGitEntry(worktreePath);
-      throw error;
+      const sameAnchor = repositoryAnchor === worktreePath;
+      const [commonOut, worktreeOut] = sameAnchor
+        ? [undefined, (await this.runGit(worktreePath, [
+            "rev-parse", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir",
+            "HEAD^{commit}", "HEAD^{tree}", "--symbolic-full-name", "HEAD",
+          ])).stdout]
+        : await Promise.all([
+            this.runGit(repositoryAnchor, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).then((r) => r.stdout),
+            this.runGit(worktreePath, [
+              "rev-parse", "--absolute-git-dir",
+              "HEAD^{commit}", "HEAD^{tree}", "--symbolic-full-name", "HEAD",
+            ]).then((r) => r.stdout),
+          ]);
+      const fields = worktreeOut.trimEnd().split(/\r?\n/);
+      const expectedFields = sameAnchor ? 5 : 4;
+      const offset = sameAnchor ? 1 : 0;
+      const rawGitDir = fields[0];
+      const rawCommon = sameAnchor ? fields[1] : trimGitOutput(commonOut!);
+      const maybeHead = fields[offset + 1]?.trim();
+      const maybeHeadTree = fields[offset + 2]?.trim();
+      const maybeHeadRef = fields[offset + 3]?.trim();
+      if (fields.length === expectedFields && rawCommon && rawGitDir
+        && maybeHead && isGitObjectId(maybeHead) && maybeHeadTree && isGitObjectId(maybeHeadTree) && maybeHeadRef) {
+        commonDirectory = await realpath(rawCommon.trim());
+        gitDirectory = await realpath(rawGitDir.trim());
+        probedHead = maybeHead;
+        probedHeadTree = maybeHeadTree;
+        probedBranch = maybeHeadRef.startsWith("refs/heads/") ? maybeHeadRef.slice("refs/heads/".length) : undefined;
+      } else {
+        commonDirectory = await realpath(trimGitOutput((await this.runGit(repositoryAnchor, [
+          "rev-parse", "--path-format=absolute", "--git-common-dir",
+        ])).stdout));
+        gitDirectory = await realpath(trimGitOutput((await this.runGit(worktreePath, [
+          "rev-parse", "--absolute-git-dir",
+        ])).stdout));
+      }
+    } catch {
+      try {
+        commonDirectory = await realpath(trimGitOutput((await this.runGit(repositoryAnchor, [
+          "rev-parse", "--path-format=absolute", "--git-common-dir",
+        ])).stdout));
+        gitDirectory = await realpath(trimGitOutput((await this.runGit(worktreePath, [
+          "rev-parse", "--absolute-git-dir",
+        ])).stdout));
+      } catch (error) {
+        // A leftover folder and a checkout that vanished during the probe
+        // have different outcomes. Keep unexpected Git errors for inspection.
+        await requireArchiveGitEntry(worktreePath);
+        throw error;
+      }
     }
     // Git discovers an enclosing repository when a nested folder lost its
     // own .git entry. A bare repository is itself the Git directory.
@@ -459,7 +544,9 @@ export class WorktreeArchiveService {
       checkoutIdentity: await worktreeDirectoryIdentity(worktreePath),
       gitDirectoryIdentity: await worktreeDirectoryIdentity(gitDirectory),
     });
-    const checkout = params.verifyCheckoutIdentity || params.onCheckoutVerified || params.expectedCheckout ? await readIdentity() : undefined;
+    const deferIgnoredDependencies = params.deferIgnoredDependencies && this.dependencyTrash;
+    const checkout = params.verifyCheckoutIdentity || params.onCheckoutVerified || params.expectedCheckout || deferIgnoredDependencies
+      ? await readIdentity() : undefined;
     const changedCheckout = () => new Error("The Git checkout changed during archive cleanup; the worktree was kept.");
     if (params.expectedCheckout && (!checkout || !sameRegisteredWorktree(params.expectedCheckout, checkout))) {
       throw changedCheckout();
@@ -468,22 +555,29 @@ export class WorktreeArchiveService {
     // Git's primary worktree is the common directory with a trailing /.git
     // removed, or the common directory itself for a bare/separate Git dir.
     const repositoryPath = path.basename(commonDirectory) === ".git" ? path.dirname(commonDirectory) : commonDirectory;
-    const head = trimGitOutput((await this.runGit(worktreePath, ["rev-parse", "--verify", "HEAD"])).stdout);
+    let head: string;
     let branch: string | undefined;
-    try {
-      branch = trimGitOutput((await this.runGit(worktreePath, ["symbolic-ref", "--quiet", "HEAD"])).stdout).replace(/^refs\/heads\//, "");
-    } catch (error) {
-      // symbolic-ref exits 1 for a detached HEAD. Other Git failures must keep
-      // the checkout rather than silently changing its saved source identity.
-      if ((error as { code?: number }).code !== 1) throw error;
+    if (probedHead !== undefined) {
+      head = probedHead;
+      branch = probedBranch;
+    } else {
+      head = trimGitOutput((await this.runGit(worktreePath, ["rev-parse", "--verify", "HEAD"])).stdout);
+      try {
+        branch = trimGitOutput((await this.runGit(worktreePath, ["symbolic-ref", "--quiet", "HEAD"])).stdout).replace(/^refs\/heads\//, "");
+      } catch (error) {
+        // symbolic-ref exits 1 for a detached HEAD. Other Git failures must keep
+        // the checkout rather than silently changing its saved source identity.
+        if ((error as { code?: number }).code !== 1) throw error;
+      }
     }
     const worktree: WorktreeInfo = { path: worktreePath, head, branch, detached: !branch };
 
-    const snapshotCommit = await this.createSnapshotCommit({
+    const { commit: snapshotCommit, tree: snapshotTree } = await this.createSnapshotCommit({
       backend: params.backend,
       threadId: params.threadId,
       worktree,
       worktreePath,
+      headTree: probedHeadTree,
       maxSnapshotBytes: params.maxSnapshotBytes,
       capSnapshotBytes: hibernation?.capSnapshotBytes,
     });
@@ -499,7 +593,6 @@ export class WorktreeArchiveService {
       if (hibernation) {
         params.onStage?.("verifying");
         // Check 6: the work about to be removed is exactly what was saved.
-        const snapshotTree = trimGitOutput((await this.runGit(repositoryPath, ["rev-parse", `${snapshotCommit}^{tree}`])).stdout);
         if (await hibernation.verifyTree(worktreePath) !== snapshotTree) throw new SnapshotTreeMismatchError(worktreePath);
         assertRemoval?.();
       }
@@ -512,6 +605,7 @@ export class WorktreeArchiveService {
     try {
       await this.removeCheckout({ worktreePath, gitDirectory, commonDirectory, repositoryPath, head, assertRemoval,
         approvedLockReason: params.approvedLockReason,
+        ...(deferIgnoredDependencies && checkout ? { dependencyParking: { snapshotCommit, checkout } } : {}),
         verifyIdentity: checkout && (async () => {
           if (!sameRegisteredWorktree(checkout, await readIdentity())
             || await realpath(path.resolve(params.worktreePath)) !== worktreePath) throw changedCheckout();
@@ -529,7 +623,7 @@ export class WorktreeArchiveService {
       // recover from it.
       const intact = await pathExists(worktreePath)
         && await hibernation.verifyTree(worktreePath).then(
-          async (tree) => tree === trimGitOutput((await this.runGit(repositoryPath, ["rev-parse", `${snapshotCommit}^{tree}`])).stdout),
+          (tree) => tree === snapshotTree,
           () => false,
         );
       if (intact) {
@@ -570,6 +664,7 @@ export class WorktreeArchiveService {
     head: string;
     assertRemoval?: () => void;
     approvedLockReason?: string;
+    dependencyParking?: { snapshotCommit: string; checkout: CheckoutIdentity };
     verifyIdentity?: () => Promise<void>;
     onRemovalStarted: () => void;
     onStage?: (stage: ThreadMaintenanceRunStage) => void;
@@ -579,7 +674,7 @@ export class WorktreeArchiveService {
     await this.repositoryRemovals.run(commonDirectory, async () => await withWorktreeTerminalsClosed(worktreePath, async () => {
       // Removal admission and terminal teardown can await other work. Recheck
       // Git's lock protection before modifying even ignored link entries.
-      await checkArchiveRegistration({ worktreePath, gitDirectory, commonDirectory, removing: true,
+      const registration = await checkArchiveRegistration({ worktreePath, gitDirectory, commonDirectory, removing: true,
         approvedLockReason: params.approvedLockReason });
       if (trimGitOutput((await this.runGit(worktreePath, ["rev-parse", "--verify", "HEAD"])).stdout) !== head) {
         throw new Error("Worktree HEAD changed during snapshot preparation; the worktree was kept.");
@@ -596,16 +691,49 @@ export class WorktreeArchiveService {
         force: true,
         ...(params.approvedLockReason !== undefined ? { approvedLockReason: params.approvedLockReason } : {}),
         git: async (args) => (await this.runGit(repositoryPath, args)).stdout,
-        removeGit: async (args) => (await this.runGit(
-          repositoryPath,
-          args,
-          // Git for Windows can hand work to another git.exe after the launcher
-          // exits. Own that complete process tree atomically and do not report the
-          // archive complete until the Job's active-process count reaches zero.
-          { ownProcessTree: true, beforeSpawn: () => { assertRemoval?.(); params.onRemovalStarted(); } },
-        )).stdout,
+        removeGit: async (args) => {
+          const { dependencyParking } = params;
+          const remove = async (park?: () => void) => (await this.runGit(
+            repositoryPath,
+            args,
+            // Git for Windows can hand work to another git.exe after the launcher
+            // exits. Await the entire owned process tree.
+            { ownProcessTree: true, purpose: "worktree-archive", beforeSpawn: () => {
+              assertRemoval?.();
+              if (park && dependencyParking) {
+                // Parking runs before Git can validate the worktree itself.
+                assertParkingRegistrationCurrent(dependencyParking.checkout, registration);
+                // An external Git client may have locked it since the unlock.
+                if (!lstatSync(path.join(gitDirectory, "locked"), { throwIfNoEntry: false })) park();
+              }
+              params.onRemovalStarted();
+            } },
+          )).stdout;
+          const dependencies = path.join(worktreePath, "node_modules");
+          if (this.dependencyTrash && dependencyParking
+            && await this.canParkIgnoredDependencies(worktreePath, dependencies, dependencyParking.snapshotCommit)) {
+            return await this.dependencyTrash.withParking(dependencyParking.checkout, remove);
+          }
+          return await remove();
+        },
       });
     }, assertRemoval));
+  }
+
+  private async canParkIgnoredDependencies(worktreePath: string, dependencies: string, snapshotCommit: string): Promise<boolean> {
+    try {
+      if (!(await lstat(dependencies)).isDirectory()) return false;
+      // A case-insensitive host can resolve a differently spelled directory
+      // that the exact Git pathspecs below would miss.
+      if (await realpath(dependencies) !== dependencies) return false;
+      await this.runGit(worktreePath, ["check-ignore", "--quiet", "--", "node_modules/"]);
+      return !(await this.runGit(worktreePath, ["ls-files", "--", "node_modules"])).stdout
+        && !(await this.runGit(worktreePath, ["ls-tree", snapshotCommit, "--", "node_modules"])).stdout;
+    } catch {
+      // A missing directory, an uncertain ignore rule, or a failed Git
+      // probe leaves ordinary Git removal responsible for the checkout.
+      return false;
+    }
   }
 
   private async readRef(repositoryPath: string, ref: string): Promise<string | undefined> {
@@ -682,14 +810,23 @@ export class WorktreeArchiveService {
       addArgs: sourceBranch
         ? [worktreePath, sourceBranch]
         : ["--detach", worktreePath, sourceHead ?? restoreCommit],
-      git: (args) => this.runGit(repositoryPath, args, { ownProcessTree: params.restoreSourceCheckout }),
+      git: (args) => this.runGit(repositoryPath, args, {
+        ownProcessTree: params.restoreSourceCheckout,
+        purpose: "worktree-restore",
+      }),
     });
     if (sourceHead && sourceHead !== restoreCommit) {
       // Populate the saved file tree, then return the index to the original
       // HEAD. Dirty and non-ignored untracked files remain working-tree edits;
       // the source branch and its unpublished commits are never advanced.
-      await this.runGit(worktreePath, ["read-tree", "--reset", "-u", restoreCommit], { ownProcessTree: true });
-      await this.runGit(worktreePath, ["read-tree", sourceHead], { ownProcessTree: true });
+      await this.runGit(worktreePath, ["read-tree", "--reset", "-u", restoreCommit], {
+        ownProcessTree: true,
+        purpose: "worktree-restore",
+      });
+      await this.runGit(worktreePath, ["read-tree", sourceHead], {
+        ownProcessTree: true,
+        purpose: "worktree-restore",
+      });
     }
 
     const restoredAt = params.now ?? Date.now();
@@ -857,7 +994,8 @@ export class WorktreeArchiveService {
     threadId: string;
     worktree: WorktreeInfo;
     worktreePath: string;
-  }): Promise<string> {
+    headTree?: string;
+  }): Promise<{ commit: string; tree: string }> {
     const tempDir = await mkdtemp(path.join(os.tmpdir(), "pwragent-worktree-index-"));
     const indexPath = path.join(tempDir, "index");
 
@@ -871,9 +1009,13 @@ export class WorktreeArchiveService {
       const changed = await this.runGit(params.worktreePath, ["diff", "--name-only", "-z", source, "--", "."], { env });
       const untracked = await this.runGit(params.worktreePath, ["ls-files", "--others", "--exclude-standard", "-z"], { env });
       const files = new Set(`${changed.stdout}${untracked.stdout}`.split("\0").filter(Boolean));
+      const resolveHeadTree = async () => params.headTree
+        ?? trimGitOutput((await this.runGit(params.worktreePath, ["rev-parse", `${params.worktree.head}^{tree}`])).stdout);
       // A clean checkout needs only a recovery pin to its existing HEAD. Do
       // not manufacture an empty-change commit (or a branch) for the archive.
-      if (files.size === 0 && params.worktree.head) return params.worktree.head;
+      if (files.size === 0 && params.worktree.head) {
+        return { commit: params.worktree.head, tree: await resolveHeadTree() };
+      }
       if (files.size > MAX_WORKTREE_SNAPSHOT_FILES) {
         throw new SnapshotLimitExceededError(`Snapshot file limit exceeded (${MAX_WORKTREE_SNAPSHOT_FILES}); the worktree was kept.`);
       }
@@ -900,8 +1042,8 @@ export class WorktreeArchiveService {
       const tree = trimGitOutput(
         (await this.runGit(params.worktreePath, ["write-tree"], { env })).stdout,
       );
-      if (params.worktree.head && tree === trimGitOutput((await this.runGit(params.worktreePath, ["rev-parse", `${params.worktree.head}^{tree}`])).stdout)) {
-        return params.worktree.head;
+      if (params.worktree.head && tree === await resolveHeadTree()) {
+        return { commit: params.worktree.head, tree };
       }
       const message = [
         `${SNAPSHOT_COMMIT_SUBJECT_PREFIX}${params.backend}:${params.threadId}`,
@@ -922,10 +1064,13 @@ export class WorktreeArchiveService {
         GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL ?? "pwragent@example.invalid",
       };
 
-      return trimGitOutput(
-        (await this.runGit(params.worktreePath, commitArgs, { env: commitEnv }))
-          .stdout,
-      );
+      return {
+        commit: trimGitOutput(
+          (await this.runGit(params.worktreePath, commitArgs, { env: commitEnv }))
+            .stdout,
+        ),
+        tree,
+      };
     } finally {
       await rm(tempDir, { force: true, recursive: true });
     }
@@ -942,6 +1087,7 @@ export class WorktreeArchiveService {
     options: {
       env?: NodeJS.ProcessEnv;
       ownProcessTree?: boolean;
+      purpose?: GitSubprocessPurpose;
       beforeSpawn?: () => void;
     } = {},
   ): Promise<GitResult> {
@@ -951,6 +1097,7 @@ export class WorktreeArchiveService {
         ...options.env,
       },
       ownProcessTree: options.ownProcessTree,
+      purpose: options.purpose,
       beforeSpawn: options.beforeSpawn,
     });
   }

@@ -1,6 +1,6 @@
 import type { AppServerBackendKind, ThreadExecutionMode } from "./normalized-app-server";
 import type { FederationTarget } from "./federation";
-import type { DesktopProviderModelDefaults, DesktopUpdateChannel } from "./settings";
+import type { DesktopProviderModelDefaults } from "./settings";
 
 export type BackendSourceKind = "builtin" | "acp";
 
@@ -511,51 +511,11 @@ export type AcpAgentSettingsEntry = {
    *  `probe-timed-out` is retryable; the other reasons are definitive failures. */
   rejectedInstances?: AcpRejectedAgentInstance[];
   activeCommand?: string;
-  /** The active install is a PwrAgent-supplied build (managed download or app
-   *  bundle) rather than a vendor install. Those runtimes follow the verified
-   *  PwrAgent release feed, so vendor update notices never apply to them. */
+  /** The active install is PwrAgent's managed install rather than a separate
+   *  PATH/manual install, so external vendor update notices do not apply. */
   pwrAgentManagedRuntime?: boolean;
-  /** State of the PwrAgent-managed build channel for this agent (Grok only
-   *  today). Present whenever the channel is enabled, whether or not the
-   *  active runtime happens to be one of its builds. */
-  managedBuild?: AcpManagedBuildStatus;
   enabled?: boolean;
   preference?: AcpAgentPreference;
-};
-
-/**
- * The PwrAgent-managed build channel, as the settings pane needs to describe
- * it. Distinct from `AcpAgentUpdateStatus`, which reports the *vendor*
- * updater's answer about a vendor install: the two channels publish different
- * artifacts under different version strings, and a surface must never describe
- * one in the other's terms.
- */
-export type AcpManagedBuildStatus = {
-  /** GitHub repository the channel publishes from, e.g. `pwrdrvr/grok-build`. */
-  repository: string;
-  /** Track this profile follows: promoted releases only, or the newest build
-   *  whether or not it has been promoted. */
-  channel: DesktopUpdateChannel;
-  /** Newest promoted tag the last check saw. Absent until a check has run, or
-   *  when the check fell back to a source that cannot report promotion. */
-  latestTag?: string;
-  /** Newest tag overall the last check saw. Equal to `latestTag` whenever the
-   *  newest build has been promoted — the state both tracks share. */
-  prereleaseTag?: string;
-  /** Newest verified build installed on this machine by the last check. */
-  installedTag?: string;
-  /** Release tag of the active runtime, when that runtime is a managed build.
-   *  Absent when a vendor install or the app-bundled copy is active. */
-  activeTag?: string;
-  /** When the last release check ran. */
-  checkedAt?: number;
-  /** When `installedTag` was installed. */
-  installedAt?: number;
-  /** `installedTag` is installed and ready but something is holding an older
-   *  managed build in place for new threads — in practice a manual path
-   *  override pinning one version directory. The one managed-channel state
-   *  that never resolves on its own. */
-  pinnedBehind?: boolean;
 };
 
 export type AcpAgentUpdateStatus = {
@@ -585,13 +545,6 @@ export type AcpAgentInstance = {
   version?: string;
   /** How the path was found: user override, a `PATH` match, or a fallback path. */
   source: AcpAgentInstanceSource;
-  /** PwrAgent supplied this executable — a managed download or the copy inside
-   *  the app bundle. A vendor install leaves it unset. Independent of whether
-   *  this is the *newest* build: provenance does not change when the channel
-   *  publishes a newer tag. */
-  pwrAgentBuild?: boolean;
-  /** Release tag of a managed download, when the executable is one. */
-  pwrAgentBuildTag?: string;
 };
 
 /** An executable that was found but did not pass ACP discovery. A timed-out

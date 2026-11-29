@@ -159,8 +159,6 @@ export const THREAD_MAINTENANCE_RUN_CHANGED_EVENT_CHANNEL =
 export const WINDOW_OPEN_THREAD_MAINTENANCE_CHANNEL = "window:open-thread-maintenance";
 export const GITHUB_PR_SAML_ENFORCEMENT_EVENT_CHANNEL =
   "app-server:github-pr-saml-enforcement";
-export const MANAGED_GROK_SIGNATURE_REJECTED_EVENT_CHANNEL =
-  "acp:managed-grok-signature-rejected";
 export const MANAGED_RUNTIME_PROGRESS_EVENT_CHANNEL =
   "managed-runtime:progress-event";
 export const MANAGED_RUNTIME_PROGRESS_READ_CHANNEL =
@@ -202,6 +200,7 @@ export const THREAD_MIGRATION_RETRY_CHANNEL = "thread-migration:retry";
 export const BACKEND_LIST_CHANNEL = "backend:list";
 export const ACP_AGENTS_LIST_CHANNEL = "acp-agents:list";
 export const ANTIGRAVITY_SETUP_CHANNEL = "antigravity:setup";
+export const GROK_SETUP_CHANNEL = "grok:setup";
 export const ACP_AGENT_UPDATE_ACKNOWLEDGE_CHANNEL =
   "acp-agents:acknowledge-update";
 export const PROVIDER_CATALOG_REFRESH_START_CHANNEL =
@@ -332,8 +331,6 @@ export const AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL =
   "agent:continue-claude-thread-in-new-session";
 export const AGENT_SIGN_IN_CLAUDE_CHANNEL = "agent:sign-in-claude";
 export const AGENT_CLAUDE_GATEWAY_CHANNEL = "agent:claude-gateway";
-export const AGENT_CONFIGURE_GROK_WORKFLOW_BUDGET_CHANNEL =
-  "agent:configure-grok-workflow-budget";
 export const AGENT_SET_THREAD_EXECUTION_MODE_CHANNEL = "agent:set-thread-execution-mode";
 export const AGENT_QUEUE_THREAD_EXECUTION_MODE_CHANNEL =
   "agent:queue-thread-execution-mode";
@@ -1110,7 +1107,6 @@ export const NAVIGATION_ATTENTION_VIEW_RELEASE_CHANNEL = "navigation:release-att
 export const USAGE_ACTIVITY_READ_CHANNEL = "usage-activity:readUsageActivity";
 export const FACTORY_PROJECT_READ_CHANNEL = "factory:readProject";
 export const FACTORY_PROJECTS_CHANNEL = "factory:projects";
-export const FACTORY_OPEN_WINDOW_CHANNEL = "factory:openWindow";
 export const FACTORY_OPEN_THREAD_CHANNEL = "factory:openThread";
 
 /** Stored pricing totals for a thread and every sub-thread under it. */
@@ -1143,3 +1139,4 @@ export const THREAD_PULL_REQUEST_MERGE_CHANNEL = "thread-pull-request:merge";
 
 export const FACTORY_LANDING_CHANNEL = "factory:landing";
 export const FACTORY_ADMISSION_CHANNEL = "factory:admission";
+export const FACTORY_AUTOPILOT_CHANNEL = "factory:autopilot";

@@ -41,7 +41,10 @@ import {
   formatExecutionModeLabel,
 } from "../../lib/execution-mode";
 import { useNavigationSettingsPreview, isNavigationPreviewCancelled } from "../../lib/navigation-settings-preview";
-import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
+import {
+  BACKEND_SUMMARIES_REFRESH_EVENT,
+  createBackendSummariesRefreshEvent,
+} from "../../lib/useBackendSummaries";
 import { useModalDialog } from "../../lib/useModalDialog";
 import {
   SettingsContextStrip,
@@ -239,11 +242,6 @@ export function ModelsSettings(props: {
   onAcpCliPathChange: (registryId: string, cliPath: string) => Promise<boolean>;
   /** Persist a per-ACP-agent enabled flag (off = hidden from the model picker). */
   onAcpEnabledChange: (registryId: string, enabled: boolean) => Promise<void>;
-  /** Persist the Grok managed-build preference. */
-  onManagedGrokBuildsChange?: (enabled: boolean) => Promise<boolean>;
-  onManagedGrokBuildChannelChange?: (
-    channel: DesktopUpdateChannel,
-  ) => Promise<boolean>;
 }) {
   const [codexPath, setCodexPath] = useState(props.snapshot.models.codex.path.value);
   const [backends, setBackends] = useState<BackendSummary[]>(
@@ -304,6 +302,11 @@ export function ModelsSettings(props: {
       : undefined;
   const onRefreshRef = useRef(props.onRefresh);
   onRefreshRef.current = props.onRefresh;
+  const suppressSelfRefreshRef = useRef(false);
+  const catalogInFlightCountRef = useRef(0);
+  const catalogRequestIdRef = useRef(0);
+  const appliedCatalogRequestIdRef = useRef(0);
+  const appliedCatalogFetchedAtRef = useRef<number | undefined>(undefined);
   useEffect(() => {
     // A background check finished an install; the snapshot still names the
     // old build. Keyed on the event, not the callback, so it cannot loop.
@@ -361,13 +364,18 @@ export function ModelsSettings(props: {
     refreshModels: "codex" | false,
     options: { reportsFailure?: boolean; discovered?: boolean } = {},
   ): Promise<string | undefined> => {
+    const requestId = ++catalogRequestIdRef.current;
     const fail = (message: string): string => {
-      setCatalogError(options.reportsFailure ? undefined : message);
+      if (requestId >= appliedCatalogRequestIdRef.current) {
+        appliedCatalogRequestIdRef.current = requestId;
+        setCatalogError(options.reportsFailure ? undefined : message);
+      }
       return message;
     };
     if (!props.desktopApi?.listBackends) {
       return fail("Provider model discovery is unavailable in this build.");
     }
+    catalogInFlightCountRef.current += 1;
     setRefreshingCatalog(true);
     try {
       if (refreshModels && !options.discovered) {
@@ -387,16 +395,45 @@ export function ModelsSettings(props: {
             }
           : {}),
       });
+      if (
+        requestId < appliedCatalogRequestIdRef.current
+        || (
+          typeof response.fetchedAt === "number"
+          && appliedCatalogFetchedAtRef.current !== undefined
+          && response.fetchedAt < appliedCatalogFetchedAtRef.current
+        )
+      ) {
+        return undefined;
+      }
+      appliedCatalogRequestIdRef.current = requestId;
+      if (typeof response.fetchedAt === "number") {
+        appliedCatalogFetchedAtRef.current = response.fetchedAt;
+      }
       setBackends(response.backends);
       setCatalogError(undefined);
       if (refreshModels) {
+        // Notify shell/composer listeners without re-triggering this screen's
+        // own cache-read listener (we already applied `response.backends`) or
+        // the unrelated ACP catalog.
+        suppressSelfRefreshRef.current = true;
+        try {
+          window.dispatchEvent(
+            createBackendSummariesRefreshEvent({ provider: refreshModels }),
+          );
+        } finally {
+          suppressSelfRefreshRef.current = false;
+        }
         await props.onRefresh();
       }
       return undefined;
     } catch (error) {
       return fail(error instanceof Error ? error.message : String(error));
     } finally {
-      setRefreshingCatalog(false);
+      catalogInFlightCountRef.current = Math.max(
+        0,
+        catalogInFlightCountRef.current - 1,
+      );
+      setRefreshingCatalog(catalogInFlightCountRef.current > 0);
     }
   };
 
@@ -461,6 +498,9 @@ export function ModelsSettings(props: {
 
   useEffect(() => {
     const refresh = (): void => {
+      if (suppressSelfRefreshRef.current) {
+        return;
+      }
       void refreshCatalog();
     };
     window.addEventListener(BACKEND_SUMMARIES_REFRESH_EVENT, refresh);
@@ -501,10 +541,17 @@ export function ModelsSettings(props: {
       : undefined;
   const editDefaults = (): void => props.onFocusChange?.(undefined);
 
+  const checklistShowsOpenAiInstall =
+    (props.focus === "codex" || props.focus === "codex-skill-profiles")
+    && codexStatus.action === "install"
+    && !envForced
+    && props.desktopApi?.refreshCodexDiscovery !== undefined;
+
   const codexSection = (
       <SettingsSection eyebrow="Models" title="Codex">
         <div className="settings-fields">
-          {openAiCodexInstall.progress || openAiCodexInstall.error ? (
+          {(openAiCodexInstall.progress || openAiCodexInstall.error)
+            && !checklistShowsOpenAiInstall ? (
             <SettingsField
               label="OpenAI Codex"
               sub="PwrAgent installs OpenAI's Codex release and keeps it up to date."
@@ -883,13 +930,19 @@ export function ModelsSettings(props: {
           backend={backends.find((backend) => backend.kind === "codex")}
           desktopApi={props.desktopApi}
           managedProgress={managedCodexProgress}
+          openAiCodexInstall={openAiCodexInstall}
           busy={props.saving === true || catalogBusy}
           onRefreshCodex={() => readCatalog("codex", { reportsFailure: true })}
           onUseAutoDiscovery={envForced ? undefined : () => {
             setCodexPath("");
             saveCodexPath("");
           }}
-          onSignedIn={props.onRefresh}
+          onSignedIn={async () => {
+            const failure = await readCatalog("codex", { discovered: true });
+            if (failure !== undefined) {
+              await props.onRefresh();
+            }
+          }}
         />
         <ProviderDefaultsStrip
           backendKind="codex"
@@ -974,10 +1027,6 @@ export function ModelsSettings(props: {
           snapshot={props.snapshot}
           onCliPathChange={props.onAcpCliPathChange}
           onEnabledChange={props.onAcpEnabledChange}
-          onManagedGrokBuildsChange={props.onManagedGrokBuildsChange}
-          onManagedGrokBuildChannelChange={
-            props.onManagedGrokBuildChannelChange
-          }
         >
           <ProviderDefaultsStrip
             backendKind={focusedAcpEntry?.backendId}

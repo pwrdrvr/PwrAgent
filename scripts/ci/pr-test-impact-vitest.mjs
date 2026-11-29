@@ -3,7 +3,7 @@ import { isBuiltin } from "node:module";
 import path from "node:path";
 import ts from "typescript";
 import { createVitest } from "vitest/node";
-import { namesFile, testSidePath } from "./pr-test-impact.mjs";
+import { namesFile, scalingAuditDirectory, testSidePath, unownedScalingAuditInputs } from "./pr-test-impact.mjs";
 
 const codeFile = /\.[cm]?[jt]sx?$/;
 // A test that lists directories can read a file that no module imports.
@@ -171,7 +171,7 @@ export async function withVitestImpact(root, callback, config = "vitest.linux-ci
       return graph = { edges, text, importers: reverse(edges) };
     };
 
-    const select = async (changes) => {
+    const select = async (changes, diff) => {
       // A file that two projects collect would need a selection per project.
       if (!specs.length || new Set(specs.map(fileOf)).size !== specs.length) {
         return { mode: "full", reason: "missing or ambiguous Vitest test inventory" };
@@ -205,6 +205,7 @@ export async function withVitestImpact(root, callback, config = "vitest.linux-ci
         selected.set(key, entry);
       };
       const ignored = [];
+      let optInAuditFiles;
 
       // Vitest decides relevance: it knows mocks, setup files, snapshots and
       // configuration. The local graph only attributes and narrows its answer.
@@ -246,7 +247,11 @@ export async function withVitestImpact(root, callback, config = "vitest.linux-ci
         const owners = literalOwners(file);
         if (owners.length) reference(owners);
         else if (file.startsWith(e2eDirectory)) ignored.push({ file, reason: "Playwright-only input" });
-        else return { mode: "full", reason: "no unit owner for changed input", file };
+        else if (file.startsWith(scalingAuditDirectory) && (optInAuditFiles ??= unownedScalingAuditInputs(root, diff)).includes(file)) {
+          ignored.push({ file, reason: "verified opt-in scaling audit input" });
+        } else {
+          return { mode: "full", reason: "no unit owner for changed input", file };
+        }
       }
       // Vitest also selects through setup files, snapshots and environments.
       for (const file of affected) {

@@ -1,6 +1,7 @@
-import { canonicalizeNavigationPath, directoryIncludesCheckout } from "@pwragent/shared/directory-navigation";
+import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import {
   findRemoteHomeDirectoryIndex,
+  indexRemoteHomeDirectories,
   remoteThreadPlaceholderDirectory,
 } from "@pwragent/shared/federation-project-match";
 import {
@@ -79,32 +80,47 @@ function startingPeerThread(
  * asks that rule about the directories the thread will link, even when the
  * peer's path happens to equal a local one, because main does too.
  *
- * Undefined when no project row will take it: a sub-thread whose parent row
- * is not here, or a peer thread with nothing to link.
+ * The lookup yields undefined when no project row will take the start.
  */
-export function startingThreadHomeDirectoryKey(
-  creation: StartingThreadPlacement,
+export function indexStartingThreadHomes(
   directories: readonly HomeCandidate[],
   /** The peer a federation window shows; absent in this machine's window. */
   windowTarget?: FederationRemoteTarget,
-): string | undefined {
-  if (!isPeerThreadInLocalList(creation, windowTarget)) {
-    // A start from a linked checkout, such as a to-do card raised in a
-    // worktree thread, lands in the project that groups that checkout.
-    const exactKey = directories.find((directory) => directory.key === creation.directoryKey)?.key
-      ?? directories.find((directory) => directoryIncludesCheckout(directory, creation.directoryKey))?.key;
-    if (exactKey) return exactKey;
-
+): (creation: StartingThreadPlacement) => string | undefined {
+  let local: { keys: Set<string>; checkouts: Map<string, string>; canonical: Map<string, string> } | undefined;
+  let remote: ReturnType<typeof indexRemoteHomeDirectories> | undefined;
+  return (creation) => {
+    if (isPeerThreadInLocalList(creation, windowTarget)) {
+      const index = findRemoteHomeDirectoryIndex(directories, startingPeerThread(creation),
+        remote ??= indexRemoteHomeDirectories(directories));
+      return index === undefined ? undefined : directories[index]?.key;
+    }
+    if (!local) {
+      const keys = new Set<string>();
+      const checkouts = new Map<string, string>();
+      const canonical = new Map<string, string>();
+      const remember = (map: Map<string, string>, key: string, group: string) => {
+        if (!map.has(key)) map.set(key, group);
+      };
+      for (const directory of directories) {
+        keys.add(directory.key);
+        remember(canonical, canonicalizeNavigationPath(directory.key), directory.key);
+        for (const checkout of directory.checkoutPaths ?? []) {
+          const key = `directory:${checkout}`;
+          remember(checkouts, key, directory.key);
+          remember(canonical, canonicalizeNavigationPath(key), directory.key);
+        }
+      }
+      local = { keys, checkouts, canonical };
+    }
+    if (local.keys.has(creation.directoryKey)) return creation.directoryKey;
+    const checkout = local.checkouts.get(creation.directoryKey);
+    if (checkout !== undefined) return checkout;
     // The owner resolves verified case aliases. Only normalize separators here.
     const [, checkoutPath] = /^directory:(.+)$/.exec(creation.directoryKey) ?? [];
     if (!checkoutPath || !isWindowsFilesystemPath(checkoutPath)) return undefined;
-    const path = canonicalizeNavigationPath(checkoutPath);
-    return directories.find((directory) =>
-      canonicalizeNavigationPath(directory.key) === `directory:${path}`
-      || directory.checkoutPaths?.some((checkout) => canonicalizeNavigationPath(checkout) === path))?.key;
-  }
-  const index = findRemoteHomeDirectoryIndex(directories, startingPeerThread(creation));
-  return index === undefined ? undefined : directories[index]!.key;
+    return local.canonical.get(`directory:${canonicalizeNavigationPath(checkoutPath)}`);
+  };
 }
 
 /**
@@ -121,14 +137,18 @@ export function withStartingPlaceholderDirectories<Directory extends HomeCandida
   /** The list's own row for main's placeholder summary. */
   toDirectory: (placeholder: NavigationDirectorySummary) => Directory,
 ): readonly Directory[] {
-  let merged: Directory[] | undefined;
+  let candidates: Directory[] | undefined;
+  let lookup: ReturnType<typeof indexRemoteHomeDirectories> | undefined;
   for (const creation of creations ?? []) {
     if (!isPeerThreadInLocalList(creation, windowTarget)) continue;
-    const current = merged ?? directories;
-    if (startingThreadHomeDirectoryKey(creation, current, windowTarget)) continue;
-    const placeholder = remoteThreadPlaceholderDirectory(startingPeerThread(creation));
-    if (!placeholder || current.some((directory) => directory.key === placeholder.key)) continue;
-    merged = [...current, toDirectory(placeholder)];
+    candidates ??= [...directories];
+    lookup ??= indexRemoteHomeDirectories(candidates);
+    const thread = startingPeerThread(creation);
+    if (findRemoteHomeDirectoryIndex(candidates, thread, lookup) !== undefined) continue;
+    const placeholder = remoteThreadPlaceholderDirectory(thread);
+    if (!placeholder || lookup.byKey.has(placeholder.key)) continue;
+    candidates.push(toDirectory(placeholder));
+    lookup.append(candidates.length - 1);
   }
-  return merged ?? directories;
+  return candidates && candidates.length > directories.length ? candidates : directories;
 }

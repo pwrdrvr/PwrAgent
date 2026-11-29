@@ -88,7 +88,7 @@ describe("StackReader installed-Git and unavailable checkout budgets", () => {
     initialize(second);
     git(first, "branch", "feat");
 
-    const observation = new StackReadObservation();
+    const observation = new StackReadObservation({}, { source: "publication" });
     const readCatalog = observation.catalog.bind(observation);
     const sampledFirst = Promise.withResolvers<void>();
     const repository = "github.com:fixture/publishing";
@@ -115,7 +115,13 @@ describe("StackReader installed-Git and unavailable checkout budgets", () => {
     const scope = [first, second];
     const target: PrSummary = { provider: "github.com", org: "fixture", repo: "publishing", number: 1,
       url: "https://github.com/fixture/publishing/pull/1", state: "passing", headRefName: "feat" };
+    const launches = vi.spyOn(gitSubprocessDiagnostics, "startGit");
+    onTestFinished(() => launches.mockRestore());
     const interrupted = await reader.read(rows, [], scope, undefined, observation, undefined, [target]);
+    const checkoutSources = launches.mock.calls.filter(([, , purpose]) => purpose === "stack-checkout")
+      .map(([, , , source]) => source);
+    expect(checkoutSources.length).toBeGreaterThan(scope.length);
+    expect(new Set(checkoutSources)).toEqual(new Set(["publication"]));
     const fresh = await reader.read(rows, [], scope);
     expect(fresh.stacks.map((stack) => stack.name)).toEqual(["feat"]);
     expect(interrupted).toEqual(fresh);

@@ -17,9 +17,11 @@ import {
   AcpBackendAdapter,
   acpSessionToThreadSummary,
   describeInstalledAcpBackend,
+  grokExecutionModeFromArgs,
   inputToAcpPrompt,
   isAcpSessionMissingForProjectError,
   withAcpModelRuntimeSelection,
+  withGrokAccess,
   type AcpBackendAdapterOptions,
   type AcpSessionMetadata,
 } from "../app-server/acp-backend-adapter";
@@ -617,24 +619,27 @@ describe("describeInstalledAcpBackend", () => {
     expect(antigravity.capabilities.steerTurn).toBe(false);
   });
 
-  it.each([undefined, "1.0.50"])("does not advertise ACP steering for vendor Grok %s", (version) => {
+  it.each([undefined, "1.0.92"])("advertises ACP steering and 3-way permission modes for official Grok %s", (version) => {
     const grok = describeInstalledAcpBackend({
       ...buildInstalledAgent(),
       backendId: "acp:grok" as AcpBackendId,
       registryId: "grok",
       name: "Grok",
       version,
-      // Older discovery records persisted the unconditional catalog entry,
-      // from before the catalog had `conversationRewind`.
       capabilities: {
         liveWorkspaceHandoff: false,
         managedReview: true,
-        steerTurn: true,
+        steerTurn: false,
       } as AcpInstalledAgentRecord["capabilities"],
     });
     const gemini = describeInstalledAcpBackend(buildInstalledAgent());
 
-    expect(grok.capabilities.steerTurn).toBe(false);
+    expect(grok.capabilities.steerTurn).toBe(true);
+    expect(grok.executionModes.map((mode) => mode.mode)).toEqual([
+      "default",
+      "auto",
+      "full-access",
+    ]);
     expect(gemini.capabilities.steerTurn).toBe(false);
   });
 
@@ -656,35 +661,42 @@ describe("describeInstalledAcpBackend", () => {
     expect(gemini.capabilities.threadRewind).toBeUndefined();
   });
 
-  it("advertises ACP steering for a manually installed PwrAgent Grok build", () => {
-    const grok = describeInstalledAcpBackend({
-      ...buildInstalledAgent(),
-      backendId: "acp:grok",
-      registryId: "grok",
-      name: "Grok",
-      version: "1.0.50-pwragent.1",
-    });
-
-    expect(grok.capabilities.steerTurn).toBe(true);
-  });
-
-  it("advertises ACP steering for a PwrAgent-supplied Grok runtime without version metadata", () => {
-    const grok = describeInstalledAcpBackend({
-      ...buildInstalledAgent(),
-      backendId: "acp:grok",
-      registryId: "grok",
-      name: "Grok",
-      launchDescriptor: {
+  it("round-trips and is idempotent across all Grok permission modes and arg shapes", () => {
+    const modes = ["default", "auto", "full-access"] as const;
+    const baseArgShapes: readonly (readonly string[])[] = [
+      ["agent", "stdio"],
+      ["--permission-mode", "default", "agent", "stdio"],
+      ["--permission-mode", "auto", "agent", "stdio"],
+      ["--permission-mode=auto", "agent", "stdio"],
+      ["agent", "--always-approve", "stdio"],
+      ["--model", "grok-4", "agent", "stdio"],
+    ];
+    for (const args of baseArgShapes) {
+      const base: AcpInstalledAgentRecord = {
+        ...buildInstalledAgent(),
         backendId: "acp:grok",
         registryId: "grok",
-        distributionKind: "local",
-        command: "/fixture/grok",
-        args: [],
-        env: { GROK_INSTALLER: "pwragent" },
-      },
-    });
-
-    expect(grok.capabilities.steerTurn).toBe(true);
+        name: "Grok",
+        launchDescriptor: {
+          backendId: "acp:grok",
+          registryId: "grok",
+          distributionKind: "local",
+          command: "/fixture/grok",
+          args: [...args],
+          env: {},
+        },
+      };
+      for (const mode1 of modes) {
+        const first = withGrokAccess(base, mode1);
+        expect(grokExecutionModeFromArgs(first.launchDescriptor?.args ?? [])).toBe(mode1);
+        const repeated = withGrokAccess(first, mode1);
+        expect(repeated.launchDescriptor?.args).toEqual(first.launchDescriptor?.args);
+        for (const mode2 of modes) {
+          const transitioned = withGrokAccess(first, mode2);
+          expect(grokExecutionModeFromArgs(transitioned.launchDescriptor?.args ?? [])).toBe(mode2);
+        }
+      }
+    }
   });
 
   it("advertises Grok 4.5 reasoning efforts in launchpad options", () => {
@@ -1015,7 +1027,7 @@ describe("describeInstalledAcpBackend", () => {
         }],
       },
     });
-    expect(backend.executionModes.map((mode) => mode.mode)).toEqual(["default", "full-access"]);
+    expect(backend.executionModes.map((mode) => mode.mode)).toEqual(["default", "auto", "full-access"]);
   });
 
   it("keeps execution modes when only a single runtime mode is advertised", () => {
@@ -1044,11 +1056,12 @@ describe("describeInstalledAcpBackend", () => {
   });
 
   it.each([
-    { registryId: "kimi", name: "Kimi Code CLI" },
-    { registryId: "grok", name: "Grok CLI" },
+    { registryId: "kimi", name: "Kimi Code CLI", expected: ["default", "full-access"] },
+    { registryId: "grok", name: "Grok CLI", expected: ["default", "auto", "full-access"] },
   ])("falls back to hardcoded execution modes for $name with no runtime mode selector", ({
     registryId,
     name,
+    expected,
   }) => {
     const backend = describeInstalledAcpBackend({
       ...buildInstalledAgent(),
@@ -1057,10 +1070,7 @@ describe("describeInstalledAcpBackend", () => {
       name,
     });
 
-    expect(backend.executionModes.map((mode) => mode.mode)).toEqual([
-      "default",
-      "full-access",
-    ]);
+    expect(backend.executionModes.map((mode) => mode.mode)).toEqual(expected);
   });
 });
 
@@ -1307,29 +1317,24 @@ describe("AcpBackendAdapter", () => {
     }
   });
 
-  it.each([
-    { version: "1.0.50", runtimeVersion: undefined, supported: false },
-    { version: "1.0.50-pwragent.1", runtimeVersion: undefined, supported: true },
-    { version: undefined, runtimeVersion: "1.0.50", supported: false },
-    { version: undefined, runtimeVersion: "1.0.50-pwragent.1", supported: true },
-  ])("gates the live Grok steering RPC for $version (runtime: $runtimeVersion)", async ({ version, runtimeVersion, supported }) => {
+  it("steers official Grok via _x.ai/interject and transfers sessions across permission mode slots", async () => {
     const backendId = "acp:grok";
     let agent: AcpInstalledAgentRecord = {
       ...buildInstalledAgent(),
       backendId,
       registryId: "grok",
       name: "Grok",
-      version,
+      version: "1.0.92",
       launchDescriptor: {
         backendId,
         registryId: "grok",
         distributionKind: "local",
         command: "/fixture/grok",
-        args: [],
+        args: ["agent", "stdio"],
         env: {},
       },
     };
-    const session: AcpSessionMetadata = {
+    let session: AcpSessionMetadata = {
       backendId,
       sessionId: "session-1",
       title: "Grok fixture",
@@ -1338,13 +1343,7 @@ describe("AcpBackendAdapter", () => {
       executionMode: "default",
       status: "active",
     };
-    const transport = new FakeAcpAgentTransport({
-      initialize: {
-        protocolVersion: 1,
-        ...(runtimeVersion ? { agentInfo: { name: "grok", version: runtimeVersion } } : {}),
-      },
-      "_x.ai/session/steer": { result: { delivery: "currentTurn" } },
-    });
+    const transportsByArgs: Array<{ args: string[]; transport: FakeAcpAgentTransport }> = [];
     const adapter = createTestAcpBackendAdapter({
       acpAgentStore: {
         getInstalledAgent: () => agent,
@@ -1354,30 +1353,58 @@ describe("AcpBackendAdapter", () => {
       acpSessionStore: {
         listSessions: () => [session],
         getSession: () => session,
-        upsertSession: vi.fn(),
+        upsertSession: vi.fn((updated: AcpSessionMetadata) => { session = updated; }),
       },
       captureStores: [],
-      createAcpTransport: () => transport,
+      createAcpTransport: (spawnedAgent) => {
+        const transport = new FakeAcpAgentTransport({
+          initialize: {
+            protocolVersion: 1,
+            agentInfo: { name: "grok", version: "1.0.92" },
+            agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } },
+          },
+          "session/load": { configOptions: [] },
+          "session/close": {},
+          "_x.ai/interject": { result: { status: "queued" } },
+        });
+        transportsByArgs.push({ args: [...(spawnedAgent.launchDescriptor?.args ?? [])], transport });
+        return transport;
+      },
       emit: vi.fn(async () => undefined),
       handleServerRequest: vi.fn(async () => ({ decision: "accept" })),
     });
     try {
-      await adapter.getClient(backendId);
-      expect(describeInstalledAcpBackend(agent).capabilities.steerTurn).toBe(supported);
-      const result = adapter.steerSession({
+      await adapter.getClientForSession(backendId, session.sessionId);
+      expect(transportsByArgs).toHaveLength(1);
+      expect(grokExecutionModeFromArgs(transportsByArgs[0]!.args)).toBe("default");
+      expect(describeInstalledAcpBackend(agent).capabilities.steerTurn).toBe(true);
+
+      await expect(adapter.steerSession({
         backend: backendId,
         sessionId: session.sessionId,
         text: "Add berries",
         content: [{ type: "text", text: "Add berries" }],
         interjectionId: "steer-1",
-      });
-      if (supported) {
-        await expect(result).resolves.toEqual({ delivery: "currentTurn" });
-      } else {
-        await expect(result).rejects.toThrow("does not support turn steering over ACP");
-      }
-      expect(transport.requests.filter((request) => request.method === "_x.ai/session/steer"))
-        .toHaveLength(supported ? 1 : 0);
+      })).resolves.toEqual({ delivery: "currentTurn" });
+      expect(transportsByArgs[0]!.transport.requests.filter((request) => request.method === "_x.ai/interject"))
+        .toHaveLength(1);
+
+      // Move session to auto slot once idle: closes on default slot and loads on auto slot.
+      session = { ...session, status: "idle" };
+      await adapter.moveGrokSession(session.sessionId, "auto");
+      expect(transportsByArgs).toHaveLength(2);
+      expect(grokExecutionModeFromArgs(transportsByArgs[1]!.args)).toBe("auto");
+      expect(session.executionMode).toBe("auto");
+      expect(transportsByArgs[0]!.transport.requests.some((request) => request.method === "session/close")).toBe(true);
+      expect(transportsByArgs[1]!.transport.requests.some((request) => request.method === "session/load")).toBe(true);
+
+      // Move session to full-access slot: closes on auto slot and loads on --always-approve slot.
+      await adapter.moveGrokSession(session.sessionId, "full-access");
+      expect(transportsByArgs).toHaveLength(3);
+      expect(grokExecutionModeFromArgs(transportsByArgs[2]!.args)).toBe("full-access");
+      expect(session.executionMode).toBe("full-access");
+      expect(transportsByArgs[1]!.transport.requests.some((request) => request.method === "session/close")).toBe(true);
+      expect(transportsByArgs[2]!.transport.requests.some((request) => request.method === "session/load")).toBe(true);
     } finally {
       await adapter.close();
     }
@@ -3264,7 +3291,7 @@ describe("AcpBackendAdapter", () => {
       handleServerRequest: async () => ({ decision: "accept" }),
     });
 
-    const client = await adapter.getClient(backendId);
+    const client = await adapter.getClient(backendId, "full-access");
     const session = await client.startSession({
       cwd: "/repo",
       executionMode: "full-access",
@@ -3424,7 +3451,7 @@ describe("AcpBackendAdapter", () => {
       handleServerRequest: async () => ({ decision: "accept" }),
     });
 
-    const client = await adapter.getClient(backendId);
+    const client = await adapter.getClient(backendId, "full-access");
     const session = await client.startSession({
       cwd: "/repo",
       executionMode: "full-access",
