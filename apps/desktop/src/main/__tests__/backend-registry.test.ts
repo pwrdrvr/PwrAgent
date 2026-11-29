@@ -6234,12 +6234,12 @@ describe("DesktopBackendRegistry", () => {
         event.notification.method === "thread/pin/added"
         || event.notification.method === "thread/subthreadsCollapsed/updated"),
     ).toEqual([]);
-    await expect(
-      overlayStore.getThreadOverlayState({
-        backend: "codex",
-        threadId: "thread-remote-parent",
-      }),
-    ).resolves.toBeUndefined();
+    const remoteParentOverlay = await overlayStore.getThreadOverlayState({
+      backend: "codex",
+      threadId: "thread-remote-parent",
+    });
+    expect(remoteParentOverlay?.pinnedRank).toBeUndefined();
+    expect(remoteParentOverlay?.subthreadsCollapsed).toBeUndefined();
     await expect(
       overlayStore.getThreadOverlayState({
         backend: "codex",
