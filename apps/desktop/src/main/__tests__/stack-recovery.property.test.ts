@@ -264,3 +264,28 @@ it("starts independent recovery discovery while a shared witness is pending", as
   expect(issued).toEqual([representative, independent]);
   expect(checkout.mock.calls.map(([cwd]) => cwd)).toHaveLength(paths.length + 1);
 });
+
+it("starts a failed cohort's sibling fallback while another witness is pending", async () => {
+  const observation = new StackReadObservation({}, { purpose: "recovery", source: "recovery" });
+  const paths = ["a-sibling", "a-witness", "b-sibling", "b-witness"];
+  vi.spyOn(observation.hints, "recoveryGroupingVersion").mockReturnValue("bundled");
+  vi.spyOn(observation.hints, "markerCandidates").mockResolvedValue(paths);
+  vi.spyOn(observation.hints, "possibleCommonDirs").mockImplementation(async (cwd) => [cwd[0]!]);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<undefined>();
+  const checkout = vi.spyOn(observation, "checkout").mockImplementation(async (cwd) => {
+    if (cwd === "a-witness") {
+      entered.resolve();
+      return release.promise;
+    }
+    return undefined;
+  });
+  const recovery = observation.recoveryCheckouts(paths, STACK_OPERATION_JOURNAL);
+  await entered.promise;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const issued = checkout.mock.calls.map(([cwd]) => cwd);
+  release.resolve(undefined);
+  await recovery;
+  expect(issued).toContain("b-sibling");
+  expect(issued).not.toContain("a-sibling");
+});
