@@ -2499,6 +2499,12 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     callback: (maximized: boolean) => void,
   ) => () => void;
   platform?: string;
+  /**
+   * `process.getSystemVersion()`, e.g. "27.2.1" on macOS. The window edge
+   * hairline reads its major version to follow the OS window corner, which
+   * macOS 26 enlarged. See `lib/window-frame.ts`.
+   */
+  systemVersion?: string;
   versions?: {
     chrome?: string;
     electron?: string;

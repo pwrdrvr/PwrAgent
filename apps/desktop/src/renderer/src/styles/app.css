@@ -2035,7 +2035,8 @@ body,
   display: flow-root;
 }
 
-/* Every window's own edge, on the one platform that draws us none.
+/* Every window's own edge, on every platform: none gives one of our dark
+   windows an edge that survives against another.
 
    Electron gives a frameless Linux window an `OpaqueFrameView`: no border, no
    rounded corners, and no drop shadow on X11. Electron 43 made
@@ -2062,14 +2063,69 @@ body,
    dark surfaces, and they need the edge just as much. On Wayland Electron
    does give frameless windows a GTK drop shadow, which is what really
    separates a GNOME window from the one behind it; on X11 this hairline is
-   all there is. */
-:root[data-platform="linux"]:not([data-window-frame="maximized"]) #root::after {
+   all there is.
+
+   Windows does draw an edge: DWM gives every window a 1px border and, on
+   Windows 11, a drop shadow. But with "Show accent color on title bars and
+   window borders" off — the default — that border is a dark grey, and the
+   shadow is all but gone against a dark desktop, so one of our dark windows
+   over another reads as one surface.
+
+   macOS is the same story. A `hiddenInset` window's own edge pixels are just
+   its content (captured without the shadow, they are pure black), and the
+   window server's outline and drop shadow are both dark: there is nothing
+   for them to darken against our near-black surfaces, so the window behind
+   shows no seam at all. Electron offers no border colour for the native
+   frame, so the hairline is the edge there too.
+
+   bb, Orca, and T3 Code leave the edge to the OS on Windows and macOS; their
+   dark windows merge the same way. The per-platform rules below fit the line
+   to each OS's corner. `data-fullscreen` drops it too: a fullscreen window is
+   flush with the screen just as a maximized one is.
+
+   The geometry arrives as custom properties set on `:root` per platform, not
+   as competing `#root::after` rules: this selector's `:is()` and two `:not()`
+   outrank any plainer per-platform rule, which would lose its `inset`
+   silently. Linux sets neither, so its line stays square at the edge. */
+:root:is([data-platform="linux"], [data-platform="win32"], [data-platform="darwin"]):not([data-window-frame="maximized"]):not([data-fullscreen="true"]) #root::after {
   content: "";
   position: fixed;
-  inset: 0;
+  inset: var(--window-edge-inset, 0);
+  border-radius: var(--window-edge-radius, 0);
   z-index: 10001;
   border: 1px solid var(--border-strong);
   pointer-events: none;
+}
+
+/* Windows 11 rounds every restored window to an 8px radius and draws DWM's
+   own 1px border along the window's outermost pixels, where it can cover a
+   frameless window's client edge. So the hairline sits one pixel in, beside
+   that border rather than possibly under it, with the 7px radius that keeps
+   it concentric with the 8px corner. Windows 10 keeps square corners; there
+   the rounding leaves a few corner pixels outside the line, which still reads
+   as the window's edge. */
+:root[data-platform="win32"] {
+  --window-edge-inset: 1px;
+  --window-edge-radius: 7px;
+}
+
+/* macOS rounds the window itself and clips our content to that curve, so the
+   hairline takes the same radius at inset 0: measured on macOS 27 from a
+   `hiddenInset` window's alpha mask, the corner is a 16pt circle, and a 16px
+   line keeps its full strength the whole way round (a squircle
+   `corner-shape` cut into the curve and was clipped). Releases before
+   macOS 26 round at 10pt; `data-macos-corner` comes from the OS version
+   (`lib/window-frame.ts`).
+
+   16px is above the desktop's 8px component-radius ceiling on purpose: it is
+   not a component radius but the window corner macOS draws, and a smaller
+   line is clipped off along that curve. */
+:root[data-platform="darwin"] {
+  --window-edge-radius: 16px;
+}
+
+:root[data-platform="darwin"][data-macos-corner="small"] {
+  --window-edge-radius: 10px;
 }
 
 body {
