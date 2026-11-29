@@ -2391,6 +2391,11 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                       ? renderSectionDivider("unpinned") : null}
 
                     {renderStartingRootThreads("unpinned")}
+                    {!directoryThreadsCollapsed && rootResource && (rootResource.state.page?.rangeStart ?? 0) > 0 && !rootResource.state.rebaselineRequired ? (
+                      <div className="directory-row__threads-slot" role="listitem">
+                        <SidebarShowMore kind="reload" busy={Boolean(rootResource.loadingMore)} label="Show threads from beginning" onClick={() => void props.pagedNavigation?.restart(rootResourceId)} />
+                      </div>
+                    ) : null}
                     {directoryThreadsCollapsed
                       ? null
                       : unpinnedThreads.map(renderUnpinnedRow)}
@@ -2401,6 +2406,11 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                       <>
                         {selectedSnoozedThreads.map(renderUnpinnedRow)}
                         {renderSectionDivider("snoozed")}
+                        {snoozedResource && !snoozedCollapsed && (snoozedResource.state.page?.rangeStart ?? 0) > 0 && !snoozedResource.state.rebaselineRequired ? (
+                          <div className="directory-row__threads-slot" role="listitem">
+                            <SidebarShowMore kind="reload" busy={Boolean(snoozedResource.loadingMore)} label="Show snoozed threads from beginning" onClick={() => void props.pagedNavigation?.restart(snoozedResourceId)} />
+                          </div>
+                        ) : null}
                         {snoozedThreads.map(renderUnpinnedRow)}
                         {snoozedResource && !snoozedCollapsed && (snoozedResource.state.rebaselineRequired
                           || snoozedResource.state.page?.nextCursor) ? (
@@ -2418,6 +2428,11 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                       <>
                         {selectedSettledThreads.map(renderUnpinnedRow)}
                         {renderSectionDivider("settled")}
+                        {settledResource && !settledCollapsed && (settledResource.state.page?.rangeStart ?? 0) > 0 && !settledResource.state.rebaselineRequired ? (
+                          <div className="directory-row__threads-slot" role="listitem">
+                            <SidebarShowMore kind="reload" busy={Boolean(settledResource.loadingMore)} label="Show settled threads from beginning" onClick={() => void props.pagedNavigation?.restart(settledResourceId)} />
+                          </div>
+                        ) : null}
                         {settledThreads.map(renderUnpinnedRow)}
                         {settledResource && !settledCollapsed && (settledResource.state.rebaselineRequired
                           || settledResource.state.page?.nextCursor) ? (
