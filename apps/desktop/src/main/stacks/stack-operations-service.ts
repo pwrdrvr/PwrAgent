@@ -156,8 +156,7 @@ export class StackOperationsService {
     const observation = new StackReadObservation({}, { purpose: "recovery", source: "recovery" });
     // Recovery keys on the journal because an interrupted adoption may not
     // have written its catalog yet. The locked recovery still verifies it.
-    const candidates = await observation.hints.markerCandidates(directories, STACK_OPERATION_JOURNAL);
-    const clones = await observation.checkoutsByClone(candidates);
+    const clones = await observation.recoveryCheckouts(directories, STACK_OPERATION_JOURNAL);
     const results = await Promise.allSettled(clones.map((clone) => this.recoverClone(clone, registry)));
     return results.flatMap((result) => result.status === "rejected" ? [String(result.reason)] : []);
   }

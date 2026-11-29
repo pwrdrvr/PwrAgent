@@ -1,3 +1,4 @@
+import { renameSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -153,3 +154,76 @@ it.skipIf(process.platform === "win32").each(["wrapper", "common-dir override"] 
     expect(await store.hasJournal(commonDir)).toBe(false);
   },
 );
+
+it.skipIf(process.platform === "win32").each(["default", "explicit"] as const)(
+  "needs one Git checkout witness for one journal reachable from ordinary %s bundled worktrees",
+  async (selection) => {
+    const sandbox = await sandboxWithPackagedGit();
+    for (const key of ["HOME", "XDG_CONFIG_HOME", "USERPROFILE"]) vi.stubEnv(key, sandbox);
+    vi.stubEnv("GIT_CONFIG_GLOBAL", undefined);
+    vi.stubEnv("GIT_CONFIG_NOSYSTEM", undefined);
+    if (selection === "default") delete process.env.PWRAGENT_GIT_PATH;
+    const primary = path.join(sandbox, "primary");
+    const siblings = ["a", "b", "c"].map((name) => path.join(sandbox, name));
+    await init(primary);
+    for (const [index, cwd] of siblings.entries()) {
+      await runIsolatedGit(primary, ["worktree", "add", "-qb", "sibling-" + index, cwd]);
+    }
+    const commonDir = path.join(primary, ".git");
+    const store = new GhStackCatalogStore();
+    const git = vi.spyOn(gitSubprocessDiagnostics, "startGit");
+    onTestFinished(() => git.mockRestore());
+    await fc.assert(fc.asyncProperty(fc.shuffledSubarray(siblings, { minLength: 2 }), async (inputs) => {
+      await writeInterruptedAdoption(store, commonDir);
+      try {
+        git.mockClear();
+        expect(await new StackOperationsService().resumeInterrupted([...inputs, inputs[0]!], registry)).toEqual([]);
+        expect(await store.hasJournal(commonDir)).toBe(false);
+        const starts = git.mock.calls.filter(([, [verb], purpose, source]) =>
+          verb === "rev-parse" && purpose === "stack-checkout" && source === "recovery");
+        expect(starts).toHaveLength(1);
+        expect(inputs).toContain(starts[0]![0]);
+      } finally {
+        await rm(path.join(commonDir, STACK_OPERATION_JOURNAL), { force: true });
+      }
+    }), {
+      examples: [[siblings.slice(0, 2)]],
+      numRuns: 1,
+    });
+  },
+);
+
+it.skipIf(process.platform === "win32")("recovers a second journal when a sibling retargets during the Git witness", async () => {
+  const sandbox = await sandboxWithPackagedGit();
+  for (const key of ["HOME", "XDG_CONFIG_HOME", "USERPROFILE", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"]) {
+    vi.stubEnv(key, key.startsWith("GIT_") ? undefined : sandbox);
+  }
+  const primary = path.join(sandbox, "primary");
+  const hidden = path.join(sandbox, "hidden");
+  const aliases = ["first-alias", "second-alias"].map((name) => path.join(sandbox, name));
+  const replacement = path.join(sandbox, "replacement");
+  await init(primary);
+  await init(hidden);
+  for (const alias of aliases) await symlink(primary, alias, "dir");
+  await symlink(hidden, replacement, "dir");
+  const store = new GhStackCatalogStore();
+  const first = path.join(primary, ".git");
+  const second = path.join(hidden, ".git");
+  await writeInterruptedAdoption(store, first);
+  await writeInterruptedAdoption(store, second);
+  const start = gitSubprocessDiagnostics.startGit.bind(gitSubprocessDiagnostics);
+  const launches: string[] = [];
+  const git = vi.spyOn(gitSubprocessDiagnostics, "startGit").mockImplementation((cwd, args, purpose, source) => {
+    if (source === "recovery" && purpose === "stack-checkout") {
+      launches.push(cwd);
+      if (launches.length === 1) renameSync(replacement, aliases.find((alias) => alias !== cwd)!);
+    }
+    return start(cwd, args, purpose, source);
+  });
+  onTestFinished(() => git.mockRestore());
+  expect(await new StackOperationsService().resumeInterrupted(aliases, registry)).toEqual([]);
+  expect(launches).toHaveLength(2);
+  expect(new Set(launches)).toEqual(new Set(aliases));
+  expect(await store.hasJournal(first)).toBe(false);
+  expect(await store.hasJournal(second)).toBe(false);
+});

@@ -15,6 +15,7 @@ import type { StackCheckoutSource } from "../diagnostics/git-subprocess-diagnost
 import { PR_METADATA_PRIORITY, runPrMetadataFileProbe, runPrMetadataGit, SharedPrMetadataRead, type PrMetadataDemand } from "../pr-status/pr-metadata-process";
 import { createStoredAttachmentObservation, type PrAttachmentDemand } from "../pr-status/pr-detection";
 import { createStackCheckoutHints, STACK_CHECKOUT_SCAN_LIMITS } from "../git-info/stack-checkout-store";
+import { collectConcurrent } from "../../shared/concurrent-work";
 import { githubForgeStackCatalog, githubForgeStackLayerHealth, githubForgeStacksIn, readGithubForgeStack } from "./github-forge-stacks";
 
 type CatalogRead = GhStackCatalogRead | { status: "missing" | "unavailable" };
@@ -131,6 +132,10 @@ async function git(
 }
 
 type Checkout = { cwd: string; root: string; commonDir: string };
+function distinctCheckoutClones(checkouts: readonly (Checkout | undefined)[]): Checkout[] {
+  return [...new Map(checkouts.flatMap((checkout) => checkout ? [[checkout.commonDir, checkout] as const] : [])).values()];
+}
+
 type CheckoutLookup = Checkout | "unavailable" | undefined;
 type InventoryCheckoutResult = { cwd: string; checkout: CheckoutLookup; corroborated: boolean };
 type Clone = Checkout & { catalog: CatalogRead };
@@ -423,8 +428,43 @@ export class StackReadObservation {
   async checkoutsByClone(directories: readonly string[], lookup = (cwd: string) => this.checkout(cwd)): Promise<Checkout[]> {
     const checkouts = await Promise.all([...new Set(directories)].map(lookup));
     this.demand.signal?.throwIfAborted();
-    const clones = new Map(checkouts.flatMap((entry) => entry ? [[entry.commonDir, entry] as const] : []));
-    return [...clones.values()];
+    return distinctCheckoutClones(checkouts);
+  }
+
+  async recoveryCheckouts(directories: readonly string[], journal: string): Promise<Checkout[]> {
+    const version = this.hints.recoveryGroupingVersion();
+    const candidates = await this.hints.markerCandidates(directories, journal);
+    if (!version || candidates.length < 2) return await this.checkoutsByClone(candidates);
+    const commonDirs = new Map<string, string>();
+    const representatives = new Map<string, string>();
+    for (const cwd of candidates) {
+      const possible = await this.hints.possibleCommonDirs(cwd);
+      // Uncertain and enclosing repositories can still contain a different
+      // journal. They need their own result from the selected executable.
+      if (possible?.length !== 1) continue;
+      const commonDir = possible[0]!;
+      commonDirs.set(cwd, commonDir);
+      // The ordinary scan gives recovery the last successful checkout.
+      representatives.set(commonDir, cwd);
+    }
+    if (commonDirs.size === representatives.size) return await this.checkoutsByClone(candidates);
+    // Check the skipped paths against live geometry after Git witnesses the
+    // representative. Neither filesystem hints nor a prior boot admit it.
+    const recheck = createStackCheckoutHints(this.inventoryDemand, "recovery");
+    const checkouts = await collectConcurrent(candidates, STACK_CHECKOUT_SCAN_LIMITS.concurrency, async (cwd) => {
+      const commonDir = commonDirs.get(cwd);
+      const representative = commonDir && representatives.get(commonDir);
+      if (representative && representative !== cwd && (await this.checkout(representative))?.commonDir === commonDir) {
+        const current = await recheck.possibleCommonDirs(cwd);
+        if (current?.length === 1 && current[0] === commonDir) return undefined;
+      }
+      return await this.checkout(cwd);
+    });
+    this.demand.signal?.throwIfAborted();
+    if (version === this.hints.recoveryGroupingVersion()) return distinctCheckoutClones(checkouts);
+    // The executable or its discovery environment changed while Git ran.
+    // Re-discover from the full inventory under the current selection.
+    return await new StackReadObservation(this.demand, { purpose: "recovery", source: this.source }).checkoutsByClone(directories);
   }
 
   async clones(directories: readonly string[], lookup?: (cwd: string) => Promise<Checkout | undefined>): Promise<Clone[]> {
