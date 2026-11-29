@@ -71,6 +71,8 @@ type ConcurrentEventSpec =
   | { kind: "other-thread-directories-updated" }
   | { kind: "target-thread-started" }
   | { kind: "target-thread-archived" }
+  | { kind: "target-thread-directories-updated" }
+  | { kind: "target-provider-refreshed" }
   | { kind: "target-directory-removed" };
 
 type Scenario = {
@@ -98,6 +100,8 @@ const eventSpecArbitrary: fc.Arbitrary<ConcurrentEventSpec> = fc.oneof(
   fc.constant({ kind: "other-thread-directories-updated" as const }),
   fc.constant({ kind: "target-thread-started" as const }),
   fc.constant({ kind: "target-thread-archived" as const }),
+  fc.constant({ kind: "target-thread-directories-updated" as const }),
+  fc.constant({ kind: "target-provider-refreshed" as const }),
   fc.constant({ kind: "target-directory-removed" as const }),
 );
 
@@ -272,6 +276,26 @@ async function replay(scenario: Scenario): Promise<void> {
         dirMembers.get(TARGET_KEY)?.delete("codex:target-1");
         targetMutated = true;
         return { backend: "codex", notification: { method: "thread/archived", params: { threadId: "target-1" } } };
+      }
+      case "target-thread-directories-updated": {
+        const id = `target-linked-${nextNewId++}`;
+        threadsById.set(id, makeThread(id, 20));
+        const members = dirMembers.get(TARGET_KEY) ?? new Set<string>();
+        members.add(`codex:${id}`);
+        dirMembers.set(TARGET_KEY, members);
+        targetMutated = true;
+        targetThreadStarted = true;
+        return { backend: "codex", notification: { method: "navigation/threadDirectories/updated", params: { reason: "selected-thread", threadIds: ["other-1", id] } } };
+      }
+      case "target-provider-refreshed": {
+        const id = `target-refreshed-${nextNewId++}`;
+        threadsById.set(id, makeThread(id, 20));
+        const members = dirMembers.get(TARGET_KEY) ?? new Set<string>();
+        members.add(`codex:${id}`);
+        dirMembers.set(TARGET_KEY, members);
+        targetMutated = true;
+        targetThreadStarted = true;
+        return { backend: "codex", notification: { method: "navigation/providerThreads/refreshed", params: { backend: "codex", failedProviders: 0 } } };
       }
       case "target-directory-removed":
         // A directory registration is only removed once empty.
@@ -487,6 +511,40 @@ it("rejects archiving or removing a project when a new thread starts in it durin
     readLagsBehindMutation: true,
     injectOnPostArchiveRecheck: true,
     events: [{ kind: "target-thread-started" }],
+  });
+});
+
+// Pinned safety case: without displayedMembershipRevision, multi-thread (params.threadIds)
+// and unscoped (no thread IDs) membership events that land before the first read completes
+// must still reject archiving and mark-seen rather than retrying past baselineKeys.
+it("rejects unscoped and multi-thread target mutations without displayedMembershipRevision on a non-lagging read", async () => {
+  await replay({
+    action: "archive",
+    useDisplayedRevision: false,
+    readLagsBehindMutation: false,
+    injectOnPostArchiveRecheck: false,
+    events: [{ kind: "target-thread-directories-updated" }],
+  });
+  await replay({
+    action: "archive",
+    useDisplayedRevision: false,
+    readLagsBehindMutation: false,
+    injectOnPostArchiveRecheck: false,
+    events: [{ kind: "target-provider-refreshed" }],
+  });
+  await replay({
+    action: "mark-seen",
+    useDisplayedRevision: false,
+    readLagsBehindMutation: false,
+    injectOnPostArchiveRecheck: false,
+    events: [{ kind: "target-thread-directories-updated" }],
+  });
+  await replay({
+    action: "mark-seen",
+    useDisplayedRevision: false,
+    readLagsBehindMutation: false,
+    injectOnPostArchiveRecheck: false,
+    events: [{ kind: "target-provider-refreshed" }],
   });
 });
 

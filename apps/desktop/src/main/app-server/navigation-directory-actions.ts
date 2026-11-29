@@ -56,10 +56,27 @@ const NON_DIRECTORY_MEMBERSHIP_METHODS = new Set([
 
 type DirectoryCheckMode = "archive" | "remove-empty" | "mark-seen";
 
+function eventThreadIds(event: AgentEvent): string[] {
+  const params = event.notification.params as {
+    threadId?: unknown;
+    thread?: { id?: unknown };
+    threadIds?: unknown;
+  } | undefined;
+  const ids: string[] = [];
+  if (typeof params?.threadId === "string" && params.threadId) ids.push(params.threadId);
+  if (typeof params?.thread?.id === "string" && params.thread.id && !ids.includes(params.thread.id)) {
+    ids.push(params.thread.id);
+  }
+  if (Array.isArray(params?.threadIds)) {
+    for (const id of params.threadIds) {
+      if (typeof id === "string" && id && !ids.includes(id)) ids.push(id);
+    }
+  }
+  return ids;
+}
+
 function eventThreadId(event: AgentEvent): string | undefined {
-  const params = event.notification.params as { threadId?: unknown; thread?: { id?: unknown } } | undefined;
-  return typeof params?.threadId === "string" ? params.threadId
-    : typeof params?.thread?.id === "string" ? params.thread.id : undefined;
+  return eventThreadIds(event)[0];
 }
 
 function eventDirectoryKey(event: AgentEvent): string | undefined {
@@ -123,6 +140,27 @@ function eventAffectsDirectoryCheck(params: {
   return true;
 }
 
+function recordRetryableInterruption(params: {
+  relevantEvents: readonly AgentEvent[];
+  mode: DirectoryCheckMode;
+  hasDisplayedRevision: boolean;
+  touchedThreadKeys: Set<string>;
+}): AgentEvent | undefined {
+  for (const event of params.relevantEvents) {
+    const ids = eventThreadIds(event);
+    if (ids.length === 0 && !params.hasDisplayedRevision && params.mode !== "remove-empty") {
+      // Without a displayed revision, an unscoped membership event (e.g. provider refresh
+      // or directory-set change) cannot be ruled out on retry because a non-lagging first
+      // read may already include newly added target members.
+      return event;
+    }
+    for (const id of ids) {
+      params.touchedThreadKeys.add(buildThreadIdentityKey(event.backend, id));
+    }
+  }
+  return undefined;
+}
+
 function sameThreadKeySet(left: ReadonlySet<string>, right: ReadonlySet<string>): boolean {
   return left.size === right.size && [...left].every((key) => right.has(key));
 }
@@ -181,18 +219,16 @@ export async function removeLocalNavigationDirectory(
       const directory = index.directories.find((candidate) => directoryIncludesCheckout(candidate, request.directoryKey));
       const keys = new Set(directory?.threadKeys ?? []);
       const relatedKeys = relatedDirectoryKeysFor(request.directoryKey, index, directory);
-      const relevantEvent = observedEvents.find((event) => eventAffectsDirectoryCheck({
+      const relevantEvents = observedEvents.filter((event) => eventAffectsDirectoryCheck({
         event, mode, directoryKey: request.directoryKey, relatedDirectoryKeys: relatedKeys,
         directoryThreadKeys: keys, hasDisplayedRevision,
       }));
-      if (relevantEvent) {
+      if (relevantEvents.length > 0) {
         baselineKeys ??= keys;
-        for (const event of observedEvents) {
-          const threadId = eventThreadId(event);
-          if (threadId) touchedThreadKeys.add(buildThreadIdentityKey(event.backend, threadId));
-        }
-        if (attempt + 1 < MAX_DIRECTORY_CHECK_ATTEMPTS) continue;
-        throw new Error(`Owner state changed during the directory check (${directoryCheckChangeDescription(relevantEvent)}). Refresh navigation and try again.`);
+        const unscopedEvent = recordRetryableInterruption({ relevantEvents, mode, hasDisplayedRevision, touchedThreadKeys });
+        if (!unscopedEvent && attempt + 1 < MAX_DIRECTORY_CHECK_ATTEMPTS) continue;
+        const reportedEvent = unscopedEvent ?? relevantEvents[0]!;
+        throw new Error(`Owner state changed during the directory check (${directoryCheckChangeDescription(reportedEvent)}). Refresh navigation and try again.`);
       }
       if (Object.values(index.directoryCaseAliases ?? {}).some((aliases) => aliases.includes(request.directoryKey))) {
         throw new Error("This directory is shown under another spelling. Choose the project from Directories.");
@@ -214,17 +250,14 @@ export async function removeLocalNavigationDirectory(
           throw new Error("Directory membership changed. Refresh navigation and try again.");
         }
         const matches = await matchesDisplayedMembership(request.directoryKey, keys, "remove-navigation-directory", request.displayedMembershipRevision);
-        const postMatchEvent = observedEvents.find((event) => eventAffectsDirectoryCheck({
+        const postMatchEvents = observedEvents.filter((event) => eventAffectsDirectoryCheck({
           event, mode, directoryKey: request.directoryKey, relatedDirectoryKeys: relatedKeys,
           directoryThreadKeys: keys, hasDisplayedRevision,
         }));
-        if (postMatchEvent) {
+        if (postMatchEvents.length > 0) {
           baselineKeys ??= keys;
-          for (const event of observedEvents) {
-            const threadId = eventThreadId(event);
-            if (threadId) touchedThreadKeys.add(buildThreadIdentityKey(event.backend, threadId));
-          }
-          if (attempt + 1 < MAX_DIRECTORY_CHECK_ATTEMPTS) continue;
+          const unscopedEvent = recordRetryableInterruption({ relevantEvents: postMatchEvents, mode, hasDisplayedRevision, touchedThreadKeys });
+          if (!unscopedEvent && attempt + 1 < MAX_DIRECTORY_CHECK_ATTEMPTS) continue;
           throw new Error("Directory membership changed. Refresh navigation and try again.");
         }
         if (!matches) {
@@ -298,18 +331,16 @@ export async function markLocalNavigationDirectorySeen(
       const directory = index.directories.find((candidate) => candidate.key === request.directoryKey);
       const keys = new Set(directory?.threadKeys ?? []);
       const relatedKeys = relatedDirectoryKeysFor(request.directoryKey, index, directory);
-      const relevantEvent = observedEvents.find((event) => eventAffectsDirectoryCheck({
+      const relevantEvents = observedEvents.filter((event) => eventAffectsDirectoryCheck({
         event, mode: "mark-seen", directoryKey: request.directoryKey, relatedDirectoryKeys: relatedKeys,
         directoryThreadKeys: keys, hasDisplayedRevision,
       }));
-      if (relevantEvent) {
+      if (relevantEvents.length > 0) {
         baselineKeys ??= keys;
-        for (const event of observedEvents) {
-          const threadId = eventThreadId(event);
-          if (threadId) touchedThreadKeys.add(buildThreadIdentityKey(event.backend, threadId));
-        }
-        if (attempt + 1 < MAX_DIRECTORY_CHECK_ATTEMPTS) continue;
-        throw new Error(`Owner state changed during the directory check (${directoryCheckChangeDescription(relevantEvent)}). Refresh navigation and try again.`);
+        const unscopedEvent = recordRetryableInterruption({ relevantEvents, mode: "mark-seen", hasDisplayedRevision, touchedThreadKeys });
+        if (!unscopedEvent && attempt + 1 < MAX_DIRECTORY_CHECK_ATTEMPTS) continue;
+        const reportedEvent = unscopedEvent ?? relevantEvents[0]!;
+        throw new Error(`Owner state changed during the directory check (${directoryCheckChangeDescription(reportedEvent)}). Refresh navigation and try again.`);
       }
       if (!directory) throw new Error("This directory is no longer available on its owner.");
       if (!hasDisplayedRevision && baselineKeys
@@ -317,17 +348,14 @@ export async function markLocalNavigationDirectorySeen(
         throw new Error("Directory membership changed. Refresh navigation and try again.");
       }
       const matches = await matchesDisplayedMembership(request.directoryKey, keys, "mark-navigation-directory-seen", request.displayedMembershipRevision);
-      const postMatchEvent = observedEvents.find((event) => eventAffectsDirectoryCheck({
+      const postMatchEvents = observedEvents.filter((event) => eventAffectsDirectoryCheck({
         event, mode: "mark-seen", directoryKey: request.directoryKey, relatedDirectoryKeys: relatedKeys,
         directoryThreadKeys: keys, hasDisplayedRevision,
       }));
-      if (postMatchEvent) {
+      if (postMatchEvents.length > 0) {
         baselineKeys ??= keys;
-        for (const event of observedEvents) {
-          const threadId = eventThreadId(event);
-          if (threadId) touchedThreadKeys.add(buildThreadIdentityKey(event.backend, threadId));
-        }
-        if (attempt + 1 < MAX_DIRECTORY_CHECK_ATTEMPTS) continue;
+        const unscopedEvent = recordRetryableInterruption({ relevantEvents: postMatchEvents, mode: "mark-seen", hasDisplayedRevision, touchedThreadKeys });
+        if (!unscopedEvent && attempt + 1 < MAX_DIRECTORY_CHECK_ATTEMPTS) continue;
         throw new Error("Directory membership changed. Refresh navigation and try again.");
       }
       if (!matches) {

@@ -503,6 +503,79 @@ describe("DesktopFederationRuntime", () => {
     }
   });
 
+  it("archives directory members through archiveThread when removing a directory over federation", async () => {
+    const stateDb = openInMemoryStateDb();
+    const overlayStore = new SqliteOverlayStore(stateDb);
+    setDesktopOverlayStoreForTests(overlayStore);
+    const directoryKey = "directory:/eval/remote-project";
+    await overlayStore.upsertDirectoryLaunchpad({
+      directoryKey,
+      directoryKind: "directory",
+      directoryLabel: "remote-project",
+      directoryPath: "/eval/remote-project",
+      backend: "codex",
+      workMode: "local",
+      executionMode: "default",
+      prompt: "",
+      createdAt: 1,
+      updatedAt: 1,
+      registeredAt: 1,
+    });
+    const archivedMembers = new Set<string>();
+    const archiveThread = vi.fn(async (request: { backend?: string; threadId: string }) => {
+      archivedMembers.add(`${request.backend ?? "codex"}:${request.threadId}`);
+      return { backend: (request.backend ?? "codex") as "codex", threadId: request.threadId, archivedAt: 2, cleanup: [] };
+    });
+    const publishLocalEvent = vi.fn(async () => undefined);
+    const registry = vi.spyOn(await import("../app-server/backend-registry"), "getDesktopBackendRegistry")
+      .mockReturnValue({
+        archiveThread,
+        publishLocalEvent,
+        onEvent: () => () => undefined,
+      } as never);
+    const source = vi.spyOn(await import("../app-server/navigation-query-source"), "loadLocalNavigationQueryIndex")
+      .mockImplementation(async () => {
+        const remaining = archivedMembers.has("codex:remote-thread") ? [] : ["codex:remote-thread"];
+        return {
+          threads: remaining.length
+            ? [{ id: "remote-thread", source: "codex", title: "Remote", titleSource: "derived", linkedDirectories: [], inbox: { inInbox: false }, updatedAt: 1 }]
+            : [],
+          directories: [{ key: directoryKey, kind: "directory", label: "remote-project", path: "/eval/remote-project", threadKeys: remaining, needsAttentionCount: 0 }],
+          coverage: { state: "complete" },
+        } as never;
+      });
+    const federationRuntimeModule = await import("../federation/federation-runtime");
+    federationRuntimeModule.initializeDesktopFederationRuntime();
+    const ungroup = vi.spyOn(
+      federationRuntimeModule.getDesktopFederationRuntime(),
+      "ungroupRemoteChildrenOfArchivedThread",
+    ).mockResolvedValue(undefined);
+    const { navigationDirectoryMembershipRevision } = await import("@pwragent/owner-core/navigation-query-projection");
+    const displayedMembershipRevision = navigationDirectoryMembershipRevision(directoryKey, new Set(["codex:remote-thread"]));
+    try {
+      const response = await new DesktopFederationRuntime().localBackend().removeNavigationDirectory!({
+        directoryKey,
+        archiveThreads: true,
+        displayedMembershipRevision,
+      });
+      expect(response).toEqual({ directoryKey, cleanup: [] });
+      expect(ungroup).toHaveBeenCalledExactlyOnceWith({
+        backend: "codex",
+        parentThreadId: "remote-thread",
+        expectedParent: undefined,
+      });
+      expect(archiveThread).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "remote-thread" });
+      expect(await overlayStore.getDirectoryLaunchpad({ directoryKey })).toBeUndefined();
+    } finally {
+      ungroup.mockRestore();
+      await federationRuntimeModule.disposeDesktopFederationRuntime();
+      source.mockRestore();
+      registry.mockRestore();
+      resetDesktopOverlayStoreForTests();
+      stateDb.close();
+    }
+  });
+
   it("runs versioned parent mutations through the owner's guarded mutation path", async () => {
     const response = { ok: false as const, error: { code: "not_found" as const, message: "Parent was not found." } };
     const mutateThreadParentV1 = vi.fn(async () => response);
