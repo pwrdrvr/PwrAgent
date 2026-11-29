@@ -4573,6 +4573,162 @@ function isActivityItemType(itemType: string | undefined): boolean {
   );
 }
 
+const MAX_COMPACTION_DETAIL_LABEL_CHARS = 4_000;
+
+function readContextCompactionErrorText(record: Record<string, unknown>): string | undefined {
+  return (
+    pickString(record, ["error"]) ??
+    pickString(asRecord(record.error) ?? {}, ["message", "text"])
+  );
+}
+
+function readContextCompactionDetailText(record: Record<string, unknown>): string | undefined {
+  return pickString(record, ["summary", "message", "text"]);
+}
+
+function extractContextCompactionItemFromReplayItem(
+  item: Record<string, unknown>
+): Record<string, unknown> | undefined {
+  if (normalizeItemType(pickString(item, ["type"])) === "contextcompaction") {
+    return item;
+  }
+
+  for (const key of ["payload", "item", "responseItem", "response_item"]) {
+    const nestedItem = asRecord(item[key]);
+    if (
+      !nestedItem ||
+      normalizeItemType(pickString(nestedItem, ["type"])) !== "contextcompaction"
+    ) {
+      continue;
+    }
+
+    const id =
+      pickString(nestedItem, ["id", "itemId", "item_id"]) ??
+      pickString(item, ["id", "itemId", "item_id"]);
+    const status =
+      pickString(nestedItem, ["status"]) ??
+      pickString(item, ["status"]);
+    const error =
+      readContextCompactionErrorText(nestedItem) ??
+      readContextCompactionErrorText(item);
+    const detailText =
+      readContextCompactionDetailText(nestedItem) ??
+      readContextCompactionDetailText(item);
+    const createdAt = timestampFromRecord(nestedItem);
+
+    return {
+      type: nestedItem.type,
+      ...(id ? { id } : {}),
+      ...(status ? { status } : {}),
+      ...(error ? { error } : {}),
+      ...(detailText ? { summary: detailText } : {}),
+      ...(createdAt !== undefined ? { createdAt } : {}),
+    };
+  }
+
+  return undefined;
+}
+
+function normalizeContextCompactionStatus(
+  value: string | undefined
+): AppServerThreadActivityStatus {
+  const normalized = value?.trim().replace(/[-_\s]/g, "").toLowerCase();
+  if (normalized === "inprogress" || normalized === "running" || normalized === "started") {
+    return "in_progress";
+  }
+  if (normalized === "failed" || normalized === "error") {
+    return "failed";
+  }
+  if (
+    normalized === "cancelled" ||
+    normalized === "canceled" ||
+    normalized === "interrupted" ||
+    normalized === "aborted"
+  ) {
+    return "cancelled";
+  }
+  return "completed";
+}
+
+function allocateUniqueEntryId(
+  baseId: string,
+  usedEntryIds: Set<string>,
+  nextIdSuffixByBase: Map<string, number>
+): string {
+  if (!usedEntryIds.has(baseId)) {
+    usedEntryIds.add(baseId);
+    return baseId;
+  }
+  let suffix = nextIdSuffixByBase.get(baseId) ?? 2;
+  let candidate = `${baseId}-${suffix}`;
+  while (usedEntryIds.has(candidate)) {
+    suffix += 1;
+    candidate = `${baseId}-${suffix}`;
+  }
+  nextIdSuffixByBase.set(baseId, suffix + 1);
+  usedEntryIds.add(candidate);
+  return candidate;
+}
+
+function summarizeContextCompactionActivity(
+  item: Record<string, unknown>,
+  createdAt?: number,
+  turn?: AppServerThreadTurnMetadata,
+  fallbackIndex = 1,
+  usedEntryIds?: Set<string>,
+  nextIdSuffixByBase?: Map<string, number>
+): AppServerThreadActivityEntry {
+  const status = normalizeContextCompactionStatus(pickString(item, ["status"]));
+  const summary =
+    status === "completed"
+      ? "Compacted context"
+      : status === "failed"
+        ? "Context compaction failed"
+        : status === "cancelled"
+          ? "Context compaction stopped"
+          : "Compacting context";
+  const rawId = pickString(item, ["id", "itemId", "item_id"]);
+  const baseId = rawId
+    ? `context-compaction-${rawId}`
+    : `context-compaction-${turn?.id ? `${turn.id}-` : ""}${fallbackIndex}`;
+  const id =
+    usedEntryIds && nextIdSuffixByBase
+      ? allocateUniqueEntryId(baseId, usedEntryIds, nextIdSuffixByBase)
+      : baseId;
+  const errorText = status === "failed" ? readContextCompactionErrorText(item) : undefined;
+  const detailText = readContextCompactionDetailText(item);
+  const rawLabel =
+    errorText ??
+    detailText ??
+    (status === "completed"
+      ? "Older context was summarized"
+      : status === "failed"
+        ? "Context compaction failed"
+        : status === "cancelled"
+          ? "Context compaction stopped"
+          : "Summarizing conversation history");
+  const label = truncateActivityText(rawLabel, MAX_COMPACTION_DETAIL_LABEL_CHARS);
+  const entryCreatedAt = createdAt ?? timestampFromRecord(item);
+
+  return {
+    type: "activity",
+    id,
+    summary,
+    ...(entryCreatedAt !== undefined ? { createdAt: entryCreatedAt } : {}),
+    status,
+    ...(status === "failed" ? { tone: "warning" as const } : {}),
+    details: [
+      {
+        id: `${id}:detail`,
+        kind: "read",
+        label,
+        status,
+      },
+    ],
+    ...(turn ? { turn } : {}),
+  };
+}
+
 function extractActivityItemFromReplayItem(
   item: Record<string, unknown>
 ): Record<string, unknown> | undefined {
@@ -5813,6 +5969,12 @@ function extractThreadEntries(
   }
 
   const entries: AppServerThreadEntry[] = [];
+  const usedEntryIds = new Set<string>();
+  const nextIdSuffixByBase = new Map<string, number>();
+  const pushEntry = (entry: AppServerThreadEntry): void => {
+    usedEntryIds.add(entry.id);
+    entries.push(entry);
+  };
   const nativeReviewTurnIds = collectNativeReviewTurnIds(turns);
 
   for (const turn of turns) {
@@ -5858,7 +6020,7 @@ function extractThreadEntries(
       pendingActivityById.clear();
       pendingActivityCreatedAt = undefined;
       if (activity) {
-        entries.push(activity);
+        pushEntry(activity);
       }
     };
 
@@ -5888,7 +6050,7 @@ function extractThreadEntries(
           (role === "assistant"
             ? phase === "final" ? turnMetadata?.completedAt : undefined
             : isOpeningPrompt ? createdAt : undefined);
-        entries.push({
+        pushEntry({
           type: "message",
           id:
             pickString(item, ["id", "messageId", "message_id", "itemId", "item_id"]) ??
@@ -5912,7 +6074,7 @@ function extractThreadEntries(
         });
         if (reasoningEntry && hasReasoningEntryText(reasoningEntry)) {
           flushActivityItems();
-          entries.push(reasoningEntry);
+          pushEntry(reasoningEntry);
         }
         continue;
       }
@@ -5920,7 +6082,7 @@ function extractThreadEntries(
       const planEntry = extractPlanEntryFromItem(item, itemCreatedAt, turnMetadata);
       if (planEntry) {
         flushActivityItems();
-        entries.push(planEntry);
+        pushEntry(planEntry);
         continue;
       }
 
@@ -5940,7 +6102,7 @@ function extractThreadEntries(
                 })
               )
             : undefined;
-        entries.push(
+        pushEntry(
           assistantReviewText
             ? {
                 ...reviewEntry,
@@ -5963,7 +6125,23 @@ function extractThreadEntries(
       );
       if (tokenUsageActivity) {
         flushActivityItems();
-        entries.push(tokenUsageActivity);
+        pushEntry(tokenUsageActivity);
+        continue;
+      }
+
+      const compactionItem = extractContextCompactionItemFromReplayItem(item);
+      if (compactionItem) {
+        flushActivityItems();
+        pushEntry(
+          summarizeContextCompactionActivity(
+            compactionItem,
+            itemCreatedAt,
+            turnMetadata,
+            turnMetadata?.id ? itemIndex + 1 : entries.length + 1,
+            usedEntryIds,
+            nextIdSuffixByBase
+          )
+        );
         continue;
       }
 
@@ -6012,7 +6190,7 @@ function extractThreadEntries(
         })
       : undefined;
     if (blockEntry) {
-      entries.push(blockEntry);
+      pushEntry(blockEntry);
     }
   }
 
