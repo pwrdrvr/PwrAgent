@@ -26,6 +26,7 @@ import { buildPrependPinRank } from "@pwragent/shared/thread-pins";
 import { resolveHelperModel, type HelperModelId } from "@pwragent/shared/helper-models";
 import type {
   AcpBackendId,
+  AppServerApprovalPolicy,
   AppServerBackendKind,
   AppServerNotification,
   AppServerAvailableCommandSummary,
@@ -1838,7 +1839,7 @@ export class MockBackendClient {
     dynamicTools?: unknown;
     ephemeral?: boolean;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;
@@ -1854,7 +1855,7 @@ export class MockBackendClient {
     path?: string;
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     fastMode?: boolean;
@@ -1870,7 +1871,7 @@ export class MockBackendClient {
     input: AppServerTurnInputItem[];
     executionMode?: "default" | "auto" | "full-access";
     cwd?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     serviceTier?: string;
@@ -1947,7 +1948,7 @@ export class MockBackendClient {
     threadId: string;
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;
@@ -2305,7 +2306,7 @@ export class MockBackendClient {
     dynamicTools?: unknown;
     ephemeral?: boolean;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;
@@ -2325,7 +2326,7 @@ export class MockBackendClient {
     path?: string;
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     fastMode?: boolean;
@@ -2345,7 +2346,7 @@ export class MockBackendClient {
     input: AppServerTurnInputItem[];
     executionMode?: "default" | "auto" | "full-access";
     cwd?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     collaborationMode?: unknown;
@@ -2448,7 +2449,7 @@ export class MockBackendClient {
     threadId: string;
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;

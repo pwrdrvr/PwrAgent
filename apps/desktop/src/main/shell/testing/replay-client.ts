@@ -1,5 +1,6 @@
 import { setImmediate } from "node:timers/promises";
 import type {
+  AppServerApprovalPolicy,
   AppServerBackendKind,
   AppServerListSkillsResponse,
   AppServerNotification,
@@ -77,7 +78,7 @@ export class ReplayClient {
     input: AppServerTurnInputItem[];
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
@@ -200,7 +201,7 @@ export class ReplayClient {
   async startThread(_params?: {
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;
@@ -217,7 +218,7 @@ export class ReplayClient {
     input: AppServerTurnInputItem[];
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
@@ -336,7 +337,7 @@ export class ReplayClient {
         input: AppServerTurnInputItem[];
         cwd?: string;
         model?: string;
-        approvalPolicy?: string;
+        approvalPolicy?: AppServerApprovalPolicy;
         sandbox?: string;
         collaborationMode?: AppServerCollaborationModeRequest;
         serviceTier?: string;

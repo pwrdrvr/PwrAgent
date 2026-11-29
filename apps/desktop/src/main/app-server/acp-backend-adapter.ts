@@ -1293,6 +1293,13 @@ export async function inputToAcpPrompt(
       continue;
     }
 
+    if (item.type === "skill") {
+      const text = `[Skill: ${item.name} (${item.path})]`;
+      promptContent.push({ type: "text", text });
+      parts.push({ type: "text", text });
+      continue;
+    }
+
     const explicitName = item.name?.trim();
     const fileName = explicitName || path.basename(item.path);
     const alreadyOwnedAsset = Boolean(options?.owner && isThreadAssetPath(item.path, options.owner));

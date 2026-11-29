@@ -39,7 +39,10 @@ export interface MessagingPendingRequestHost {
 
 export interface MessagingPendingRequestContext {
   readonly store: Pick<MessagingStoreLike, "findActiveBindingsForThread" | "findActivePendingIntentsForRequest" | "upsertPendingIntent" | "deletePendingIntent" | "getBinding" | "findActivePendingAsyncQuestionnaires">;
-  readonly backend: Pick<MessagingBackendBridge, "getThreadAdmissionState" | "steerTurn" | "submitServerRequest">;
+  readonly backend: Pick<
+    MessagingBackendBridge,
+    "approveGuardianDeniedAction" | "getThreadAdmissionState" | "steerTurn" | "submitServerRequest"
+  >;
   readonly capabilityProfile: MessagingCapabilityProfile;
   readonly now: () => number;
   readonly logger: MessagingControllerLogger;

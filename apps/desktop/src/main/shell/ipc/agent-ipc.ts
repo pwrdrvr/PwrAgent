@@ -14,6 +14,8 @@ import {
   AGENT_LIST_BACKGROUND_TERMINALS_CHANNEL,
   AGENT_CONTROL_THREAD_GOAL_CHANNEL,
   AGENT_TERMINATE_BACKGROUND_TERMINAL_CHANNEL,
+  AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL,
+  AGENT_LIST_CODEX_HOOKS_CHANNEL,
 } from "../../../shared/ipc";
 import { projectThreadDisplayEvent } from "../../app-server/thread-display-events";
 import { getDesktopNavigationQueryPool } from "../../app-server/navigation-query-pool";
@@ -109,6 +111,10 @@ import {
   type StartTurnResponse,
   type SubmitThreadReplyRequest,
   type SubmitThreadReplyResponse,
+  type ApproveGuardianDeniedActionRequest,
+  type ApproveGuardianDeniedActionResponse,
+  type ListCodexHooksRequest,
+  type ListCodexHooksResponse,
   type SubmitServerRequestRequest,
   type SubmitServerRequestResponse,
   type TrustCodexProjectRequest,
@@ -1571,6 +1577,42 @@ export function registerAgentIpcHandlers(): void {
     }
     return await registry.terminateBackgroundTerminal(request);
   });
+
+  ipcMain.removeHandler(AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL);
+  ipcMain.handle(
+    AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL,
+    async (
+      _event,
+      request: ApproveGuardianDeniedActionRequest,
+    ): Promise<ApproveGuardianDeniedActionResponse> => {
+      if (
+        request.federationTarget
+        && isRemoteFederationTarget(request.federationTarget)
+      ) {
+        return await getDesktopFederationRuntime()
+          .remoteBackend(request.federationTarget)
+          .approveGuardianDeniedAction(stripFederationTarget(request));
+      }
+      return await registry.approveGuardianDeniedAction(request);
+    },
+  );
+
+  ipcMain.removeHandler(AGENT_LIST_CODEX_HOOKS_CHANNEL);
+  ipcMain.handle(
+    AGENT_LIST_CODEX_HOOKS_CHANNEL,
+    async (
+      _event,
+      request?: ListCodexHooksRequest,
+    ): Promise<ListCodexHooksResponse> => {
+      if (
+        request?.federationTarget
+        && isRemoteFederationTarget(request.federationTarget)
+      ) {
+        throw new Error("Listing Codex hooks over Federation is not supported yet.");
+      }
+      return await registry.listCodexHooks(request);
+    },
+  );
 
   ipcMain.removeHandler(AGENT_STOP_CODEX_ENVIRONMENT_ACTION_CHANNEL);
   ipcMain.handle(

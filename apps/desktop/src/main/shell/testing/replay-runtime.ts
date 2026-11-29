@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { setImmediate } from "node:timers/promises";
 import { app } from "electron";
 import type {
+  AppServerApprovalPolicy,
   AppServerBackendKind,
   AppServerListSkillsResponse,
   AppServerNotification,
@@ -151,7 +152,7 @@ type ReplayRuntimeClient = {
   startThread(params: {
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;

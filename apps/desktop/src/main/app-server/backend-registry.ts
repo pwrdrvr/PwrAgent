@@ -48,6 +48,7 @@ import { isAgentToolAdvertisedLocally, localAgentToolAllowlist, localAgentToolRe
 import { beginUpdateBlockingWork, holdUpdateBlockingWork } from "../app-update-admission";
 import { buildPwrAgentMessagingPdfToolRouter } from "../agent-tools/pwragent-messaging-agent-tools";
 import { requestShowThread, ownerNotifications as getDesktopNotificationService, getOwnerHostServices } from "../owner-host";
+import { buildGuardianOverrideApprovedNotification } from "@pwragent/owner-core/codex-app-server/auto-review";
 import { ThreadCreationLifecycle, type PreparedThreadCreation, type ThreadCreationPreparation } from "@pwragent/owner-core/thread-creation-lifecycle";
 import { buildTurnStartEvent, buildTurnStartFailureEvent, ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
 import { ThreadInterruptionLifecycle } from "@pwragent/owner-core/thread-interruption-lifecycle";
@@ -287,6 +288,8 @@ import {
   type ReadThreadWorktreeLockResponse,
   type RemoveLockedThreadWorktreesRequest,
   type RemoveLockedThreadWorktreesResponse,
+  type AppServerApprovalPolicy,
+  type AppServerReasoningSummary,
   type WorktreeLockedKept,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
@@ -417,6 +420,10 @@ import {
   type DismissFailedSubAgentsResponse,
   type StopSubAgentRequest,
   type StopSubAgentResponse,
+  type ApproveGuardianDeniedActionRequest,
+  type ApproveGuardianDeniedActionResponse,
+  type ListCodexHooksRequest,
+  type ListCodexHooksResponse,
   type SubmitServerRequestRequest,
   type SubmitServerRequestResponse,
   type TrustCodexProjectRequest,
@@ -3515,7 +3522,7 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind;
     threadId: string;
     executionMode?: ThreadExecutionMode;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     messageOrigin?: AppServerThreadMessageOrigin;
   }): Promise<void> {
@@ -9471,7 +9478,7 @@ export class DesktopBackendRegistry {
     cwd?: string;
     directoryKey?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;
@@ -10420,6 +10427,18 @@ export class DesktopBackendRegistry {
         );
         result = await this.withArchiveWorkspaceWrite([cwd ?? "", ...linkedDirectories.map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)], async () => await this.forkCodexThreadWithPendingStart(client, {
           threadId: request.sourceThreadId,
+          ...(request.lastTurnId?.trim()
+            ? { lastTurnId: request.lastTurnId.trim() }
+            : {}),
+          ...(request.beforeTurnId?.trim()
+            ? { beforeTurnId: request.beforeTurnId.trim() }
+            : {}),
+          ...(request.modelProvider?.trim()
+            ? { modelProvider: request.modelProvider.trim() }
+            : {}),
+          ...(request.deferGoalContinuation === true
+            ? { deferGoalContinuation: true }
+            : {}),
           ...(request.sourceThreadPath?.trim()
             ? { path: request.sourceThreadPath.trim() }
             : {}),
@@ -10706,14 +10725,16 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind;
     threadId: string;
     input: AppServerTurnInputItem[];
+    clientUserMessageId?: string;
     origin?: ThreadTurnQueueOrigin;
     executionMode?: ThreadExecutionMode;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
     reasoningEffort?: string;
+    reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
     reviewFix?: boolean;
     automationRunId?: string;
@@ -10763,6 +10784,7 @@ export class DesktopBackendRegistry {
       entry.collaborationMode,
       entry.serviceTier,
       entry.reasoningEffort,
+      entry.reasoningSummary,
       entry.fastMode,
     ].some((value) => value !== undefined);
     return await this.admitThreadAttachments(entry, async (input, onAdmission) => {
@@ -10868,15 +10890,17 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind;
     threadId: string;
     input: AppServerTurnInputItem[];
+    clientUserMessageId?: string;
     holdReason: string;
     origin?: ThreadTurnQueueOrigin;
     executionMode?: ThreadExecutionMode;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
     reasoningEffort?: string;
+    reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
     messageOrigin?: AppServerThreadMessageOrigin;
     /** Names the entry in the queue and Waiting for, in place of its text. */
@@ -12849,13 +12873,15 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind;
     threadId: string;
     input: AppServerTurnInputItem[];
+    clientUserMessageId?: string;
     executionMode?: ThreadExecutionMode;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
     reasoningEffort?: string;
+    reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
     reviewFix?: boolean;
     messageOrigin?: AppServerThreadMessageOrigin;
@@ -12896,15 +12922,17 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind;
     threadId: string;
     input: AppServerTurnInputItem[];
+    clientUserMessageId?: string;
     origin?: ThreadTurnQueueOrigin;
     turnInputSource?: TurnInputSource;
     executionMode?: ThreadExecutionMode;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
     reasoningEffort?: string;
+    reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
     reviewFix?: boolean;
     messageOrigin?: AppServerThreadMessageOrigin;
@@ -12963,15 +12991,17 @@ export class DesktopBackendRegistry {
     backend: AppServerBackendKind;
     threadId: string;
     input: AppServerTurnInputItem[];
+    clientUserMessageId?: string;
     origin?: ThreadTurnQueueOrigin;
     turnInputSource?: TurnInputSource;
     executionMode?: ThreadExecutionMode;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
     reasoningEffort?: string;
+    reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
     reviewFix?: boolean;
     messageOrigin?: AppServerThreadMessageOrigin;
@@ -13378,7 +13408,9 @@ export class DesktopBackendRegistry {
               collaborationMode: params.collaborationMode,
               serviceTier: params.serviceTier,
               reasoningEffort: params.reasoningEffort,
+              reasoningSummary: params.reasoningSummary,
               fastMode: params.fastMode,
+              clientUserMessageId: params.clientUserMessageId,
               messageOrigin: params.messageOrigin,
               agentMessageOrigins: params.agentMessageOrigins,
               agentMessages: params.agentMessages,
@@ -13464,6 +13496,12 @@ export class DesktopBackendRegistry {
             ...(cwd ? { cwd } : {}),
             collaborationMode: params.collaborationMode,
             ...turnParams,
+            ...(params.clientUserMessageId
+              ? { clientUserMessageId: params.clientUserMessageId }
+              : {}),
+            ...(params.reasoningSummary !== undefined
+              ? { reasoningSummary: params.reasoningSummary }
+              : {}),
             approvalPolicy: params.approvalPolicy ?? modeSettings.approvalPolicy,
             approvalsReviewer: modeSettings.approvalsReviewer,
             sandbox: ownerSandboxForMode(getOwnerHostServices().runtimePolicy, effectiveMode, params.sandbox, modeSettings.sandbox),
@@ -17666,6 +17704,29 @@ export class DesktopBackendRegistry {
 
   terminateBackgroundTerminal(request: TerminateBackgroundTerminalRequest): Promise<TerminateBackgroundTerminalResponse> {
     return this.codexRuntimeSupervisor.terminateBackgroundTerminal(request);
+  }
+
+  async approveGuardianDeniedAction(
+    request: ApproveGuardianDeniedActionRequest,
+  ): Promise<ApproveGuardianDeniedActionResponse> {
+    const result = await this.codexRuntimeSupervisor.approveGuardianDeniedAction(request);
+    if (result.approved) {
+      const notification = buildGuardianOverrideApprovedNotification({
+        threadId: request.threadId,
+        event: request.event,
+      });
+      if (notification) {
+        await this.emitEvent({
+          backend: request.backend,
+          notification,
+        });
+      }
+    }
+    return result;
+  }
+
+  listCodexHooks(request?: ListCodexHooksRequest): Promise<ListCodexHooksResponse> {
+    return this.codexRuntimeSupervisor.listCodexHooks(request);
   }
 
   stopCodexEnvironmentAction(
@@ -23868,27 +23929,40 @@ export class DesktopBackendRegistry {
   }
 
   private rememberFileChangeApprovalContext(event: AgentEvent): void {
+    const method = event.notification.method;
     if (
-      event.notification.method !== "item/started" &&
-      event.notification.method !== "item/completed"
+      method !== "item/started"
+      && method !== "item/completed"
+      && method !== "item/fileChange/patchUpdated"
     ) {
       return;
     }
     const params = readRecord(event.notification.params);
-    const item = readRecord(params?.item);
-    const itemType = readNonEmptyString(item?.type)?.toLowerCase();
-    if (!params || !item || itemType !== "filechange") {
+    if (!params) {
       return;
+    }
+    let itemId: string | undefined;
+    let rawChanges: unknown[] | undefined;
+    if (method === "item/fileChange/patchUpdated") {
+      itemId = readNonEmptyString(params.itemId);
+      rawChanges = Array.isArray(params.changes) ? params.changes : undefined;
+    } else {
+      const item = readRecord(params.item);
+      const itemType = readNonEmptyString(item?.type)?.toLowerCase();
+      if (!item || itemType !== "filechange") {
+        return;
+      }
+      itemId = readNonEmptyString(item.id);
+      rawChanges = Array.isArray(item.changes) ? item.changes : undefined;
     }
     const threadId = readNonEmptyString(params.threadId);
     const turnId = readNonEmptyString(params.turnId);
-    const itemId = readNonEmptyString(item.id);
     if (!threadId || !itemId) {
       return;
     }
 
-    const files = Array.isArray(item.changes)
-      ? item.changes
+    const files = rawChanges
+      ? rawChanges
           .map((change) => readFileChangeApprovalFile(change))
           .filter(
             (

@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import type {
+  AppServerApprovalPolicy,
   AppServerBackendKind,
+  AppServerReasoningSummary,
   AppServerThreadMessageOrigin,
   AppServerThreadMessageOriginKind,
   AppServerTurnInputItem,
@@ -33,13 +35,15 @@ export type ThreadTurnQueueEntry = {
   agentMessages?: QueuedAgentMessage[];
   agentMessageOrigins?: AppServerThreadMessageOrigin[];
   input: AppServerTurnInputItem[];
+  clientUserMessageId?: string;
   executionMode?: ThreadExecutionMode;
-  approvalPolicy?: string;
+  approvalPolicy?: AppServerApprovalPolicy;
   sandbox?: string;
   model?: string;
   collaborationMode?: AppServerCollaborationModeRequest;
   serviceTier?: string;
   reasoningEffort?: string;
+  reasoningSummary?: AppServerReasoningSummary;
   fastMode?: boolean;
   reviewFix?: boolean;
   isCompactCommand?: boolean;
@@ -289,7 +293,8 @@ function sameAcceptance(left: ThreadTurnQueueEntry, right: ThreadTurnQueueEntry)
   const fields = [
     "backend", "threadId", "origin", "turnInputSource", "messageOrigin", "delivery", "input",
     "executionMode", "approvalPolicy", "sandbox", "model", "collaborationMode",
-    "serviceTier", "reasoningEffort", "fastMode", "reviewFix", "automationRunId", "automationName",
+    "serviceTier", "reasoningEffort", "reasoningSummary", "fastMode", "clientUserMessageId",
+    "reviewFix", "automationRunId", "automationName",
     "agentMessages", "agentMessageOrigins", "restartContinuation",
   ] as const;
   return isDeepStrictEqual(
@@ -300,7 +305,7 @@ function sameAcceptance(left: ThreadTurnQueueEntry, right: ThreadTurnQueueEntry)
 
 const TURN_SETTING_FIELDS = [
   "executionMode", "approvalPolicy", "sandbox", "model", "collaborationMode",
-  "serviceTier", "reasoningEffort", "fastMode",
+  "serviceTier", "reasoningEffort", "reasoningSummary", "fastMode",
 ] as const;
 
 /**

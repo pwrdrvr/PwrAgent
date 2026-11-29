@@ -8,6 +8,7 @@ import { readProviderResponseBlockNotification } from "@pwragent/shared/provider
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
   ThreadIncomingWorkSummary,
+  AppServerThreadGuardianReviewDetail,
   AppServerThreadPlanEntry,
   AppServerThreadReviewEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -355,6 +356,11 @@ export class MessagingBackendEventRouter {
     }
     if (event.notification.method === "serverRequest/resolved") {
       await this.context.host().handleBackendRequestResolved(event);
+      return;
+    }
+    const guardianReview = guardianReviewForBackendEvent(event);
+    if (guardianReview) {
+      await this.context.host().handleBackendGuardianReview(event, guardianReview);
       return;
     }
     const queuedParams = readExecutionModeQueuedParams(event.notification);
@@ -1016,4 +1022,48 @@ export class MessagingBackendEventRouter {
       this.planArtifactsByTurnKey.delete(artifactTurnKey(event.backend, threadId, lifecycle.turnId));
     }
   }
+}
+
+function guardianReviewForBackendEvent(
+  event: AgentEvent,
+): AppServerThreadGuardianReviewDetail | undefined {
+  if (event.notification.method !== "item/completed") {
+    return undefined;
+  }
+  const params = event.notification.params as { item?: unknown } | undefined;
+  const item = params?.item;
+  if (!item || typeof item !== "object" || Array.isArray(item)) {
+    return undefined;
+  }
+  const record = item as { type?: unknown; data?: unknown };
+  if (record.type !== "autoApprovalReview" || !record.data || typeof record.data !== "object") {
+    return undefined;
+  }
+  const review = (record.data as { guardianReview?: unknown }).guardianReview;
+  if (!review || typeof review !== "object" || Array.isArray(review)) {
+    return undefined;
+  }
+  const candidate = review as Partial<AppServerThreadGuardianReviewDetail>;
+  if (
+    typeof candidate.reviewId !== "string"
+    || !candidate.reviewId.trim()
+    || typeof candidate.threadId !== "string"
+    || !candidate.threadId.trim()
+    || typeof candidate.actionSummary !== "string"
+    || typeof candidate.status !== "string"
+  ) {
+    return undefined;
+  }
+  if (candidate.status === "approved") {
+    return candidate as AppServerThreadGuardianReviewDetail;
+  }
+  if (
+    candidate.status === "denied"
+    && candidate.approvalEvent
+    && typeof candidate.approvalEvent === "object"
+    && !Array.isArray(candidate.approvalEvent)
+  ) {
+    return candidate as AppServerThreadGuardianReviewDetail;
+  }
+  return undefined;
 }

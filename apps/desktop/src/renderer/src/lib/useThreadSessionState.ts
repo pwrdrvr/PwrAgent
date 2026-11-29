@@ -44,11 +44,19 @@ import type {
   AppServerThreadMessageEntry,
   AppServerThreadMessageOrigin,
   AppServerThreadMessagePart,
+  AppServerThreadReasoningEntry,
   AppServerThreadReviewEntry,
   AppServerTransientThreadMessageEntry,
   AppServerThreadTurnMetadata,
   AppServerThreadImagePart,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import {
+  applyCodexReasoningDelta,
+  buildCodexReasoningEntry,
+  hasReasoningEntryText,
+  type CodexReasoningDeltaNotification,
+} from "@pwragent/shared/codex-protocol-items";
+import { normalizeMcpElicitationMode } from "@pwragent/shared/mcp-elicitation-purpose";
 import type { MessagingChannelKind, MessagingConversationKind } from "@pwragent/shared/contracts/messaging";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
@@ -78,6 +86,8 @@ import {
 import {
   appendCommandOutputDelta,
   buildFileChangeOutputEntry,
+  buildFileChangePatchDetails,
+  buildFileChangePatchEntry,
   buildLiveActivityEntry,
   buildLiveToolDetails,
   buildMcpProgressDetail,
@@ -2412,6 +2422,10 @@ function logicalTranscriptMatchKeys(
     return keys;
   }
 
+  if (entry.type === "reasoning") {
+    return [JSON.stringify(["reasoning", entry.id])];
+  }
+
   return [];
 }
 
@@ -3069,6 +3083,10 @@ function isLiveOptimisticEntry(entry: AppServerThreadEntry): boolean {
 
   if (entry.type === "activity" && entry.status !== "in_progress") {
     return false;
+  }
+
+  if (entry.type === "reasoning") {
+    return entry.status === "in_progress";
   }
 
   if (entry.turn?.status) {
@@ -4110,6 +4128,15 @@ function settleTurnActivity(
     typeof turn.rootTurnId !== "string" && typeof entry.turn?.rootTurnId === "string"
       ? { ...turn, rootTurnId: entry.turn.rootTurnId }
       : turn;
+  if (entry.type === "reasoning") {
+    return {
+      ...entry,
+      turn: nextTurn,
+      ...(entry.status === "in_progress"
+        ? { status: nextTurn.status === "completed" ? ("completed" as const) : ("cancelled" as const) }
+        : {}),
+    };
+  }
   if (entry.type !== "activity") return { ...entry, turn: nextTurn };
   // A completed Codex turn can leave a command session running. Keep
   // only items with a live start notification pending their completion; other
@@ -4269,10 +4296,14 @@ function isThreadLocalTranscriptNotification(
     notification.method === "item/started" ||
     notification.method === "item/completed" ||
     notification.method === "item/agentMessage/delta" ||
+    notification.method === "item/reasoning/summaryPartAdded" ||
+    notification.method === "item/reasoning/summaryTextDelta" ||
+    notification.method === "item/reasoning/textDelta" ||
     notification.method === "item/transientMessage/updated" ||
     notification.method === "item/mcpToolCall/progress" ||
     notification.method === "item/commandExecution/outputDelta" ||
     notification.method === "item/fileChange/outputDelta" ||
+    notification.method === "item/fileChange/patchUpdated" ||
     notification.method === "thread/tokenUsage/updated" ||
     notification.method === "thread/contextWindow/updated"
   );
@@ -4321,11 +4352,17 @@ function upsertLiveActivityEntry(
 
   const flushed = flushPendingAssistantToOptimistic(current);
   const incomingIds = new Set(params.details.map((detail) => detail.id));
-  const matchingIndex = flushed.optimisticEntries.findIndex(
-    (entry): entry is AppServerThreadActivityEntry =>
-      entry.type === "activity" &&
-      entry.details.some((detail) => incomingIds.has(detail.id))
-  );
+  let matchingIndex = -1;
+  for (let index = flushed.optimisticEntries.length - 1; index >= 0; index -= 1) {
+    const entry = flushed.optimisticEntries[index];
+    if (
+      entry?.type === "activity"
+      && entry.details.some((detail) => incomingIds.has(detail.id))
+    ) {
+      matchingIndex = index;
+      break;
+    }
+  }
 
   if (matchingIndex !== -1) {
     const optimisticEntries = [...flushed.optimisticEntries];
@@ -4338,6 +4375,36 @@ function upsertLiveActivityEntry(
       lastTouchedAt: params.now,
       optimisticEntries,
     };
+  }
+
+  // If a Guardian review already settled into the replayed transcript (for
+  // example a Guardian denial overridden after turn completion), update that
+  // entry under its original id so mergeTranscriptEntries replaces it in place.
+  // Keep this scoped to Guardian review updates so streaming tool items never
+  // scan the replayed transcript or merge into hydrated replay rows.
+  if (params.details.some((detail) => detail.guardianReview !== undefined)) {
+    const replayEntries = flushed.response?.replay.entries ?? NO_RESPONSE_ENTRIES;
+    let replayedMatch: AppServerThreadActivityEntry | undefined;
+    for (let index = replayEntries.length - 1; index >= 0; index -= 1) {
+      const entry = replayEntries[index];
+      if (
+        entry?.type === "activity"
+        && entry.details.some((detail) => incomingIds.has(detail.id))
+      ) {
+        replayedMatch = entry;
+        break;
+      }
+    }
+    if (replayedMatch) {
+      const updated = updateActivityEntry(replayedMatch, params.details, params.turn);
+      return {
+        ...flushed,
+        expectOwnUpdate: true,
+        interacted: true,
+        lastTouchedAt: params.now,
+        optimisticEntries: [...flushed.optimisticEntries, updated],
+      };
+    }
   }
 
   const lastOptimisticEntry = flushed.optimisticEntries[flushed.optimisticEntries.length - 1];
@@ -4420,8 +4487,13 @@ function upsertLiveFileChangeEntry(
   );
 
   if (matchingIndex !== -1) {
+    const existing = flushed.optimisticEntries[matchingIndex] as AppServerThreadActivityEntry;
+    // Structured `item/fileChange/patchUpdated` snapshots supersede text-parsed
+    // `outputDelta` rows on the same entry; keep structured diffs and +/- counts intact.
+    if (existing.details.some((detail) => detail.fileDiff !== undefined)) {
+      return current;
+    }
     const optimisticEntries = [...flushed.optimisticEntries];
-    const existing = optimisticEntries[matchingIndex] as AppServerThreadActivityEntry;
     const mergedDetails = mergeActivityDetails(existing.details, incomingDetails);
     optimisticEntries[matchingIndex] = {
       ...existing,
@@ -4464,6 +4536,180 @@ function upsertLiveFileChangeEntry(
   };
 }
 
+function upsertLiveFileChangePatchEntry(
+  current: ThreadSessionEntry,
+  params: {
+    changes: Array<{ path?: string; kind?: unknown; diff?: string }>;
+    entryId: string;
+    now: number;
+    turn?: AppServerThreadTurnMetadata;
+  }
+): ThreadSessionEntry {
+  const incomingDetails = buildFileChangePatchDetails(params.changes, params.entryId);
+  if (incomingDetails.length === 0) {
+    return current;
+  }
+
+  const flushed = flushPendingAssistantToOptimistic(current);
+  let matchingIndex = -1;
+  for (let index = flushed.optimisticEntries.length - 1; index >= 0; index -= 1) {
+    const entry = flushed.optimisticEntries[index];
+    if (entry?.type === "activity" && entry.id === params.entryId) {
+      matchingIndex = index;
+      break;
+    }
+  }
+
+  if (matchingIndex !== -1) {
+    const optimisticEntries = [...flushed.optimisticEntries];
+    const existing = optimisticEntries[matchingIndex] as AppServerThreadActivityEntry;
+    // `item/fileChange/patchUpdated` carries the authoritative change snapshot
+    // for this item, replacing any prior text-parsed `outputDelta` rows or
+    // removed/reordered files rather than appending duplicates.
+    let additions = 0;
+    let removals = 0;
+    for (const detail of incomingDetails) {
+      additions += detail.fileDiff?.additions ?? 0;
+      removals += detail.fileDiff?.removals ?? 0;
+    }
+    optimisticEntries[matchingIndex] = {
+      ...existing,
+      summary: formatChangedFileSummary({
+        count: incomingDetails.length,
+        prefix: "Changed",
+        additions,
+        removals,
+      }),
+      details: incomingDetails,
+      ...(existing.turn ?? params.turn ? { turn: existing.turn ?? params.turn } : {}),
+    };
+    return {
+      ...flushed,
+      expectOwnUpdate: true,
+      interacted: true,
+      lastTouchedAt: params.now,
+      optimisticEntries,
+    };
+  }
+
+  const entry = buildFileChangePatchEntry({
+    changes: params.changes,
+    details: incomingDetails,
+    id: params.entryId,
+    createdAt: params.now,
+    rendererSequence: flushed.nextLiveEntrySequence,
+    turn: params.turn,
+  });
+  if (!entry) {
+    return current;
+  }
+
+  return {
+    ...flushed,
+    expectOwnUpdate: true,
+    interacted: true,
+    lastTouchedAt: params.now,
+    nextLiveEntrySequence: flushed.nextLiveEntrySequence + 1,
+    optimisticEntries: [...flushed.optimisticEntries, entry],
+  };
+}
+
+function upsertLiveReasoningEntry(
+  current: ThreadSessionEntry,
+  params: {
+    itemId: string;
+    now: number;
+    turn?: AppServerThreadTurnMetadata;
+    item?: Record<string, unknown>;
+    status?: AppServerThreadReasoningEntry["status"];
+    completed?: boolean;
+    delta?: CodexReasoningDeltaNotification;
+  },
+): ThreadSessionEntry {
+  const flushed = flushPendingAssistantToOptimistic(current);
+  let matchingIndex = -1;
+  for (let index = flushed.optimisticEntries.length - 1; index >= 0; index -= 1) {
+    const entry = flushed.optimisticEntries[index];
+    if (entry?.type === "reasoning" && entry.id === params.itemId) {
+      matchingIndex = index;
+      break;
+    }
+  }
+  let existing: AppServerThreadReasoningEntry | undefined =
+    matchingIndex !== -1
+      ? (flushed.optimisticEntries[matchingIndex] as AppServerThreadReasoningEntry)
+      : undefined;
+  if (!existing && flushed.response?.replay.entries) {
+    const replayEntries = flushed.response.replay.entries;
+    for (let index = replayEntries.length - 1; index >= 0; index -= 1) {
+      const entry = replayEntries[index];
+      if (entry?.type === "reasoning" && entry.id === params.itemId) {
+        existing = entry;
+        break;
+      }
+    }
+  }
+
+  const nextEntry = params.delta
+    ? applyCodexReasoningDelta(existing, params.delta, {
+        now: params.now,
+        turn: params.turn,
+      })
+    : params.item
+      ? buildCodexReasoningEntry(params.item, {
+          createdAt: params.now,
+          ...(params.completed ? { completedAt: params.now } : {}),
+          status: params.status ?? (params.completed ? "completed" : "in_progress"),
+          turn: params.turn,
+          existing,
+        })
+      : undefined;
+
+  if (!nextEntry || (nextEntry === existing && !params.completed)) {
+    return current;
+  }
+
+  // Drop empty encrypted-only reasoning items upon completion so live and replay match.
+  if (params.completed && !hasReasoningEntryText(nextEntry)) {
+    if (matchingIndex === -1) {
+      return current;
+    }
+    const optimisticEntries = flushed.optimisticEntries.filter((_, index) => index !== matchingIndex);
+    return {
+      ...flushed,
+      expectOwnUpdate: true,
+      interacted: true,
+      lastTouchedAt: params.now,
+      optimisticEntries,
+    };
+  }
+
+  const sequence = readRendererSequence(existing) ?? flushed.nextLiveEntrySequence;
+  const sequencedEntry = withRendererSequence(nextEntry, sequence);
+
+  if (matchingIndex !== -1) {
+    const optimisticEntries = [...flushed.optimisticEntries];
+    optimisticEntries[matchingIndex] = sequencedEntry;
+    return {
+      ...flushed,
+      expectOwnUpdate: true,
+      interacted: true,
+      lastTouchedAt: params.now,
+      nextLiveEntrySequence: Math.max(flushed.nextLiveEntrySequence, sequence + 1),
+      optimisticEntries,
+    };
+  }
+
+  return {
+    ...flushed,
+    expectOwnUpdate: true,
+    interacted: true,
+    lastTouchedAt: params.now,
+    nextLiveEntrySequence: Math.max(flushed.nextLiveEntrySequence, sequence + 1),
+    optimisticEntries: [...flushed.optimisticEntries, sequencedEntry],
+  };
+}
+
 function appendLiveCommandOutputDelta(
   current: ThreadSessionEntry,
   params: {
@@ -4472,11 +4718,17 @@ function appendLiveCommandOutputDelta(
     now: number;
   }
 ): ThreadSessionEntry {
-  const matchingIndex = current.optimisticEntries.findIndex(
-    (entry): entry is AppServerThreadActivityEntry =>
-      entry.type === "activity" &&
-      entry.details.some((detail) => detail.id === params.itemId)
-  );
+  let matchingIndex = -1;
+  for (let index = current.optimisticEntries.length - 1; index >= 0; index -= 1) {
+    const entry = current.optimisticEntries[index];
+    if (
+      entry?.type === "activity"
+      && entry.details.some((detail) => detail.id === params.itemId)
+    ) {
+      matchingIndex = index;
+      break;
+    }
+  }
   if (matchingIndex === -1) {
     return current;
   }
@@ -5798,7 +6050,7 @@ function isMcpElicitationNotification(
     typeof notification.params.requestId === "string" &&
     typeof notification.params.serverName === "string" &&
     typeof notification.params.message === "string" &&
-    (notification.params.mode === "form" || notification.params.mode === "url")
+    normalizeMcpElicitationMode(notification.params.mode) !== undefined
   );
 }
 
@@ -5807,7 +6059,11 @@ const TRANSIENT_MESSAGE_SETTLEMENT_METHODS = new Set([
   "item/commandExecution/outputDelta",
   "item/completed",
   "item/fileChange/outputDelta",
+  "item/fileChange/patchUpdated",
   "item/mcpToolCall/progress",
+  "item/reasoning/summaryPartAdded",
+  "item/reasoning/summaryTextDelta",
+  "item/reasoning/textDelta",
   "item/started",
   "thread/compacted",
   "thread/rewound",
@@ -7352,7 +7608,10 @@ export function useThreadSessionState(params: {
               optimisticEntries: transitioned.optimisticEntries.flatMap((entry) => {
                 const turn = entry.turn;
                 if (!turn || turn.id !== event.relatedReviewTurnId) return [entry];
-                if (entry.type === "activity" && entry.status === "in_progress") {
+                if (
+                  (entry.type === "activity" || entry.type === "reasoning")
+                  && entry.status === "in_progress"
+                ) {
                   return [settleTurnActivity(entry, { ...turn, status: "interrupted" })];
                 }
                 return isLiveOptimisticEntry(entry) ? [] : [entry];
@@ -7605,6 +7864,23 @@ export function useThreadSessionState(params: {
 
         if (event.notification.method === "item/started") {
           const item = getNotificationItem(event.notification.params);
+          if (item && item.type === "reasoning" && typeof item.id === "string" && item.id.trim()) {
+            const turn = buildTurnMetadata({
+              fallbackId:
+                typeof event.notification.params.turnId === "string"
+                  ? event.notification.params.turnId
+                  : current.activeTurnId,
+              fallbackStartedAt: current.activeTurnStartedAt,
+              fallbackStatus: "in_progress",
+            });
+            return upsertLiveReasoningEntry(current, {
+              itemId: item.id.trim(),
+              item,
+              now: nextLastTouchedAt,
+              status: "in_progress",
+              turn,
+            });
+          }
           const details = item ? buildLiveToolDetails(item, undefined, event.notification.method) : [];
           if (details.length === 0) {
             return current;
@@ -7795,6 +8071,66 @@ export function useThreadSessionState(params: {
             delta,
             itemId,
             now: nextLastTouchedAt,
+          });
+        }
+
+        if (
+          event.notification.method === "item/reasoning/summaryPartAdded"
+          || event.notification.method === "item/reasoning/summaryTextDelta"
+          || event.notification.method === "item/reasoning/textDelta"
+        ) {
+          if (!retainTranscript) {
+            return current;
+          }
+          const itemId = event.notification.params.itemId?.trim();
+          if (!itemId) {
+            return current;
+          }
+          const turn = buildTurnMetadata({
+            fallbackId:
+              typeof event.notification.params.turnId === "string"
+                ? event.notification.params.turnId
+                : current.activeTurnId,
+            fallbackStartedAt: current.activeTurnStartedAt,
+            fallbackStatus: "in_progress",
+          });
+          return upsertLiveReasoningEntry(current, {
+            itemId,
+            delta: event.notification,
+            now: nextLastTouchedAt,
+            turn,
+          });
+        }
+
+        if (event.notification.method === "item/fileChange/patchUpdated") {
+          if (!retainTranscript) {
+            return current;
+          }
+          const notifParams = event.notification.params;
+          const changes = Array.isArray(notifParams.changes) ? notifParams.changes : [];
+          if (changes.length === 0) {
+            return current;
+          }
+          const itemId =
+            typeof notifParams.itemId === "string" && notifParams.itemId.trim()
+              ? notifParams.itemId.trim()
+              : undefined;
+          const turn = buildTurnMetadata({
+            fallbackId:
+              typeof notifParams.turnId === "string"
+                ? notifParams.turnId
+                : current.activeTurnId,
+            fallbackStartedAt: current.activeTurnStartedAt,
+            fallbackStatus: "in_progress",
+          });
+          const entryId = `live-file-change-${
+            itemId ?? turn?.id ?? notificationThreadId
+          }`;
+          return upsertLiveFileChangePatchEntry(current, {
+            changes,
+            entryId,
+            now: nextLastTouchedAt,
+            turn,
           });
         }
 
@@ -8122,6 +8458,25 @@ export function useThreadSessionState(params: {
               ),
               response: nextResponse,
             };
+          }
+
+          if (item && item.type === "reasoning" && typeof item.id === "string" && item.id.trim()) {
+            const turn = buildTurnMetadata({
+              fallbackId:
+                typeof event.notification.params.turnId === "string"
+                  ? event.notification.params.turnId
+                  : current.activeTurnId,
+              fallbackStartedAt: current.activeTurnStartedAt,
+              fallbackStatus: "completed",
+            });
+            return upsertLiveReasoningEntry(current, {
+              itemId: item.id.trim(),
+              item,
+              completed: true,
+              now: nextLastTouchedAt,
+              status: "completed",
+              turn,
+            });
           }
 
           const details = item ? buildLiveToolDetails(item, event.rendererImageParts, event.notification.method) : [];

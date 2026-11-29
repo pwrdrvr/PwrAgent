@@ -407,6 +407,8 @@ import {
   type SteerTurnRequest,
   type StartTurnResponse,
   type SubmitServerRequestRequest,
+  type ApproveGuardianDeniedActionRequest,
+  type ApproveGuardianDeniedActionResponse,
   type StopCodexEnvironmentActionRequest,
   type DismissFailedSubAgentsRequest,
   type StopSubAgentRequest,
@@ -1254,6 +1256,26 @@ function equalFederationThreadSelections(
   return federationThreadSelectionKey(left) === federationThreadSelectionKey(right);
 }
 
+const threadSelectionKeySets = new WeakMap<
+  readonly { backend: AppServerBackendKind; threadId: string }[],
+  ReadonlySet<string>
+>();
+
+function threadSelectionKeySet(
+  threads: readonly { backend: AppServerBackendKind; threadId: string }[],
+): ReadonlySet<string> {
+  let keySet = threadSelectionKeySets.get(threads);
+  if (!keySet) {
+    const next = new Set<string>();
+    for (const thread of threads) {
+      next.add(buildThreadIdentityKey(thread.backend, thread.threadId));
+    }
+    threadSelectionKeySets.set(threads, next);
+    keySet = next;
+  }
+  return keySet;
+}
+
 export function eventMatchesThreadSelection(
   event: AgentEvent,
   eventClass: FederationEventClass,
@@ -1267,9 +1289,9 @@ export function eventMatchesThreadSelection(
   // name their visible owner separately, so its sparse subscribers receive
   // both the incident and model-progress recovery before the terminal event.
   const noticeOwner = event.errorNoticeContext;
-  if (noticeOwner && selection.threads.some((thread) =>
-    thread.backend === noticeOwner.backend
-    && thread.threadId === noticeOwner.threadId)) {
+  if (noticeOwner && threadSelectionKeySet(selection.threads).has(
+    buildThreadIdentityKey(noticeOwner.backend, noticeOwner.threadId),
+  )) {
     return true;
   }
   const params = event.notification.params as Record<string, unknown> | undefined;
@@ -1301,9 +1323,7 @@ export function eventMatchesThreadSelection(
       ? scheduledAction.backend
       : event.backend;
   const key = buildThreadIdentityKey(actionBackend, threadId);
-  return selection.threads.some((thread) =>
-    buildThreadIdentityKey(thread.backend, thread.threadId) === key
-  );
+  return threadSelectionKeySet(selection.threads).has(key);
 }
 
 function eventClassAllowedByCapabilities(
@@ -9010,6 +9030,11 @@ function localBackendOperations(
       request: SubmitServerRequestRequest,
     ): Promise<SubmitServerRequestResponse> {
       return await getDesktopBackendRegistry().submitServerRequest(request);
+    },
+    async approveGuardianDeniedAction(
+      request: ApproveGuardianDeniedActionRequest,
+    ): Promise<ApproveGuardianDeniedActionResponse> {
+      return await getDesktopBackendRegistry().approveGuardianDeniedAction(request);
     },
     async runCodexEnvironmentAction(
       request: RunCodexEnvironmentActionRequest,
