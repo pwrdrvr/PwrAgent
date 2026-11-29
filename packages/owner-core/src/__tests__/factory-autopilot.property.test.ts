@@ -14,6 +14,10 @@ import {
 } from "../factory-autopilot-engine";
 import { defaultFactoryPolicy, evaluateSeats, parseFactoryPolicy } from "../factory-policy";
 import {
+  needsUiVerification,
+  validateVerificationArtifacts,
+} from "../factory-autopilot-execution";
+import {
   buildJevTriageRequest,
   collectIntakeItems,
   findDuplicateCandidates,
@@ -762,5 +766,184 @@ describe("FactoryAutopilotEngine model properties", () => {
       redMainRuns: [{ repository: "org/repo", workflowName: "CI", runId: "999" }],
     });
     expect(intake.map((item) => item.title)).toEqual(["Labeled"]);
+  });
+
+  it("Slice 5 property: spec_needed >= threshold always requires human spec approval before Builder starts", () => {
+    fc.assert(fc.property(
+      fc.double({ min: 0.1, max: 0.9, noNaN: true }),
+      fc.double({ min: 0, max: 1, noNaN: true }),
+      (threshold, specNeeded) => {
+        const base = makePolicy("enforce");
+        const policy: FactoryPolicy = {
+          ...base,
+          triage: { ...base.triage, specNeededThreshold: threshold },
+        };
+        const run = createIssueRun({
+          id: "run-spec-gate",
+          projectKey: "directory:/repo",
+          repository: "org/repo",
+          source: { kind: "issue", workItem: { provider: "linear", id: "lin-spec" }, referenceLabel: "PWR-500" },
+          title: "Add autopilot spec gate",
+          policy,
+          now: 1000,
+        });
+        const triaged = reduceFactoryRun(run, {
+          kind: "triage_completed",
+          result: {
+            route: "agent-ready",
+            rawRoute: "agent-ready",
+            kind: "feature",
+            sensitive: "none",
+            specNeeded,
+            duplicateOf: "none",
+            overriddenBySensitive: false,
+            probabilities: {},
+            candidates: [],
+            triagedAt: 1001,
+          },
+          at: 1001,
+        }, BASE_GUARDS);
+
+        if (specNeeded >= threshold) {
+          expect(triaged.run.stage).toBe("spec");
+          expect(triaged.run.spec.required).toBe(true);
+          expect(triaged.effects.some((e) => e.kind === "start_spec")).toBe(true);
+          expect(triaged.effects.some((e) => e.kind === "start_builder")).toBe(false);
+
+          // Agent cannot approve spec.
+          const agentApprove = reduceFactoryRun(triaged.run, {
+            kind: "spec_approved",
+            actor: "codex-agent",
+            actorKind: "agent",
+            at: 1002,
+          }, BASE_GUARDS);
+          expect(agentApprove.changed).toBe(false);
+          expect(agentApprove.run.stage).toBe("spec");
+          expect(agentApprove.effects.some((e) => e.kind === "start_builder")).toBe(false);
+
+          // Human approval moves spec -> build and emits start_builder.
+          const humanApprove = reduceFactoryRun(triaged.run, {
+            kind: "spec_approved",
+            actor: "alice",
+            actorKind: "human",
+            at: 1003,
+          }, BASE_GUARDS);
+          expect(humanApprove.changed).toBe(true);
+          expect(humanApprove.run.stage).toBe("build");
+          expect(humanApprove.run.spec.approved).toBe(true);
+          expect(humanApprove.effects.some((e) => e.kind === "start_builder")).toBe(true);
+        } else {
+          expect(triaged.run.stage).toBe("build");
+          expect(triaged.run.spec.required).toBe(false);
+          expect(triaged.effects.some((e) => e.kind === "start_builder")).toBe(true);
+          expect(triaged.effects.some((e) => e.kind === "start_spec")).toBe(false);
+        }
+      },
+    ), { numRuns: 40 });
+  });
+
+  it("Slice 5 property: configured verify.commands block Verify -> Review until verifier passes at exact headOid, and UI paths require screenshot/video", () => {
+    fc.assert(fc.property(
+      fc.boolean(),
+      fc.constantFrom<"log" | "screenshot" | "video">("log", "screenshot", "video"),
+      (touchesUi, artifactKind) => {
+        const base = makePolicy("enforce");
+        const policy: FactoryPolicy = {
+          ...base,
+          verify: {
+            commands: ["pnpm typecheck"],
+            uiPaths: ["apps/desktop/src/renderer/**"],
+          },
+        };
+        const changedFiles = touchesUi
+          ? ["apps/desktop/src/renderer/src/App.tsx"]
+          : ["packages/owner-core/src/engine.ts"];
+        expect(needsUiVerification(changedFiles, policy.verify.uiPaths)).toBe(touchesUi);
+
+        const validated = validateVerificationArtifacts({
+          changedFiles,
+          policy,
+          artifacts: [{ kind: artifactKind, label: "proof", reference: "/tmp/proof" }],
+          passed: true,
+          detail: "Commands green",
+        });
+        if (touchesUi && artifactKind === "log") {
+          expect(validated.passed).toBe(false);
+        } else {
+          expect(validated.passed).toBe(true);
+        }
+
+        const issue = createIssueRun({
+          id: "run-verify-gate",
+          projectKey: "directory:/repo",
+          repository: "org/repo",
+          source: { kind: "issue", workItem: { provider: "linear", id: "lin-verify" }, referenceLabel: "PWR-501" },
+          title: "Verify fresh context gate",
+          policy,
+          now: 1000,
+        });
+        // Jump to build via triage with low specNeeded.
+        const built = reduceFactoryRun(issue, {
+          kind: "triage_completed",
+          result: {
+            route: "agent-ready",
+            rawRoute: "agent-ready",
+            kind: "bug",
+            sensitive: "none",
+            specNeeded: 0.1,
+            duplicateOf: "none",
+            overriddenBySensitive: false,
+            probabilities: {},
+            candidates: [],
+            triagedAt: 1001,
+          },
+          at: 1001,
+        }, BASE_GUARDS).run;
+
+        // PR observed with green CI -> must stop in verify and emit start_verifier, NOT start_review.
+        const prSeen = reduceFactoryRun(built, {
+          kind: "pr_observed",
+          prNumber: 501,
+          prUrl: "https://github.com/org/repo/pull/501",
+          headOid: HEAD_A,
+          baseOid: BASE_OID,
+          checksState: "passed",
+          changedFiles,
+          at: 1002,
+        }, BASE_GUARDS);
+        expect(prSeen.run.stage).toBe("verify");
+        expect(prSeen.effects.some((e) => e.kind === "start_verifier")).toBe(true);
+        expect(prSeen.effects.some((e) => e.kind === "start_review")).toBe(false);
+
+        // Stale verifier completion for another commit is ignored.
+        const staleVerify = reduceFactoryRun(prSeen.run, {
+          kind: "verifier_completed",
+          headOid: HEAD_B,
+          passed: true,
+          artifacts: [{ kind: "screenshot", label: "stale", reference: "/tmp/stale.png" }],
+          detail: "Wrong commit",
+          at: 1003,
+        }, BASE_GUARDS);
+        expect(staleVerify.changed).toBe(false);
+
+        // Exact-commit verifier completion advances to Review only when validated.passed is true.
+        const verified = reduceFactoryRun(prSeen.run, {
+          kind: "verifier_completed",
+          headOid: HEAD_A,
+          passed: validated.passed,
+          artifacts: [{ kind: artifactKind, label: "proof", reference: "/tmp/proof" }],
+          detail: validated.detail,
+          at: 1004,
+        }, BASE_GUARDS);
+        if (validated.passed) {
+          expect(verified.run.stage).toBe("review");
+          expect(verified.effects.some((e) => e.kind === "start_review")).toBe(true);
+        } else {
+          expect(verified.run.stage).toBe("verify");
+          expect(verified.run.status).toBe("needs_you");
+          expect(verified.effects.some((e) => e.kind === "start_review")).toBe(false);
+        }
+      },
+    ), { numRuns: 30 });
   });
 });

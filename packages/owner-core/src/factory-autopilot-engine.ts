@@ -242,6 +242,14 @@ export function createManualPrRun(input: {
     baseOid: input.baseOid,
     changedFiles: [...(input.changedFiles ?? [])],
     spec: { required: false, approved: true },
+    verification: input.headOid && input.checksState
+      ? {
+          headOid: input.headOid,
+          checksState: input.checksState,
+          artifacts: [],
+          verifiedAt: input.now,
+        }
+      : undefined,
     review: {
       round: 0,
       maxRounds: input.policy.review.maxRounds,
@@ -638,8 +646,11 @@ export function reduceFactoryRun(
       if (event.title) next.title = event.title;
       next.referenceLabel = `#${event.prNumber}`;
       if (event.draft !== undefined) next.prDraft = event.draft;
+      else if (next.prDraft === undefined) next.prDraft = false;
       if (event.firstParty !== undefined) next.prFirstParty = event.firstParty;
+      else if (next.prFirstParty === undefined) next.prFirstParty = true;
       if (event.lifecycle !== undefined) next.prLifecycle = event.lifecycle;
+      else if (next.prLifecycle === undefined) next.prLifecycle = "open";
       if (event.baseOid !== undefined) next.baseOid = event.baseOid;
       if (event.changedFiles !== undefined) next.changedFiles = [...event.changedFiles];
       if (event.queuedInMergeQueue !== undefined) next.queuedInMergeQueue = event.queuedInMergeQueue;

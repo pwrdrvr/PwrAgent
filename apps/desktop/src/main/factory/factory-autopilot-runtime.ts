@@ -5,6 +5,7 @@ import {
   type FactoryAutopilotTransitionResult,
 } from "@pwragent/owner-core/factory-autopilot-engine";
 import { collectIntakeItems } from "@pwragent/owner-core/factory-autopilot-triage";
+import { validateVerificationArtifacts } from "@pwragent/owner-core/factory-autopilot-execution";
 import { defaultFactoryPolicy, parseFactoryPolicy, type ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import type {
   FactoryAutopilotCommand,
@@ -443,6 +444,54 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
         },
       };
     }
+    case "spec_drafted":
+      return {
+        action: "spec_drafted",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        specPrUrl: optionalText(input.specPrUrl, 1024),
+        openQuestions: typeof input.openQuestions === "number" && Number.isInteger(input.openQuestions) && input.openQuestions >= 0
+          ? input.openQuestions
+          : undefined,
+        threadRef: optionalText(input.threadRef, 1024),
+      };
+    case "spec_approved":
+      return {
+        action: "spec_approved",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        actor: requireText(input.actor, "actor", 128),
+      };
+    case "verifier_completed": {
+      const headOid = optionalOid(input.headOid);
+      if (!headOid) throw new Error("Verifier completion requires a valid head SHA.");
+      if (typeof input.passed !== "boolean") throw new Error("Verifier completion requires a passed boolean.");
+      const artifacts = Array.isArray(input.artifacts)
+        ? input.artifacts.slice(0, 50).map((raw) => {
+          const item = asRecord(raw);
+          const kind: "command" | "screenshot" | "video" | "log" = item.kind === "screenshot"
+            || item.kind === "video" || item.kind === "log"
+            ? item.kind
+            : "command";
+          return {
+            kind,
+            label: requireText(item.label, "artifact label", 256),
+            reference: optionalText(item.reference, 1024),
+          };
+        })
+        : [];
+      return {
+        action: "verifier_completed",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        headOid,
+        passed: input.passed,
+        artifacts,
+        detail: requireText(input.detail, "detail", 1024),
+        threadRef: optionalText(input.threadRef, 1024),
+        spendUsd: typeof input.spendUsd === "number" && Number.isFinite(input.spendUsd) && input.spendUsd >= 0 ? input.spendUsd : undefined,
+      };
+    }
     default:
       throw new Error(`Unsupported Factory Autopilot action: ${action}`);
   }
@@ -721,6 +770,56 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
           kind: "triage_completed",
           result: parsed.result,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "spec_drafted": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "spec_drafted",
+          specPrUrl: parsed.specPrUrl,
+          openQuestions: parsed.openQuestions,
+          threadRef: parsed.threadRef,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "spec_approved": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "spec_approved",
+          actor: parsed.actor,
+          actorKind: "human",
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "verifier_completed": {
+        requireLease();
+        const existing = engine.readRun(parsed.projectKey, parsed.runId);
+        if (!existing) throw new Error(`Factory run ${parsed.runId} was not found.`);
+        const validated = validateVerificationArtifacts({
+          changedFiles: existing.changedFiles,
+          policy: existing.policy,
+          artifacts: parsed.artifacts,
+          passed: parsed.passed,
+          detail: parsed.detail,
+        });
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "verifier_completed",
+          headOid: parsed.headOid,
+          passed: validated.passed,
+          artifacts: parsed.artifacts,
+          detail: validated.detail,
+          threadRef: parsed.threadRef,
+          spendUsd: parsed.spendUsd,
           at: now(),
         }, guards);
         if (transition.changed) await options.onTransition?.(transition);

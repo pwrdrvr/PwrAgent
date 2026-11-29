@@ -1,4 +1,5 @@
 {
+  "factory-autopilot-spec-verify": {"commits": 4, "note": "One commit each for spec drafted, human spec approval (zero for rejected agent approval), builder PR observation, and verifier pass.", "observedWalBytes": 32960, "rowsChanged": 4, "statements": 4},
   "factory-autopilot-intake-triage": {"commits": 2, "note": "One commit to create an intake issue run, zero commits for repeated intake polls, one commit to persist Jev triage result and observe entries.", "observedWalBytes": 41232, "rowsChanged": 4, "statements": 4},
   "factory-autopilot-seats-enqueue": {"commits": 2, "note": "One commit for seat evaluation and one commit for human approval + enqueue transition; zero commits for duplicate approvals.", "observedWalBytes": 16480, "rowsChanged": 2, "statements": 2},
   "factory-autopilot-review-chain": {"commits": 3, "note": "One commit per review completion, new review comments batch, and steward push; zero commits for duplicate review IDs or repeated comments.", "observedWalBytes": 24720, "rowsChanged": 3, "statements": 3},

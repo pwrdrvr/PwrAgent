@@ -1,7 +1,10 @@
+import { factoryAdmissionSubject } from "@pwragent/owner-core/factory-admission";
 import { createFactoryOperatorCommands, lazyFactoryCommand } from "./factory/factory-operator-commands";
 import { createOwnerFactoryAutopilot } from "./factory/factory-autopilot-runtime";
+import { createFactoryAutopilotExecution } from "./factory/factory-autopilot-execution";
 import { createFactoryAutopilotLanding, evaluateProjectAutopilotGuards } from "./factory/factory-autopilot-landing";
 import { createFactoryAutopilotSteward } from "./factory/factory-autopilot-steward";
+import { localFactoryOwner } from "./factory/factory-local-authority";
 import { createOwnerFactoryBranchReview } from "./factory/factory-branch-review-runtime";
 import { createOwnerFactoryAdmission } from "./factory/factory-admission-runtime";
 import path from "node:path";
@@ -604,15 +607,112 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   if (factoryCommands) service.onPrStatusTransition(factoryCommands.observeStandingPr);
   let factoryAutopilotStewardRef: ReturnType<typeof createFactoryAutopilotSteward> | undefined;
   let factoryAutopilotLandingRef: ReturnType<typeof createFactoryAutopilotLanding> | undefined;
+  let factoryAutopilotExecutionRef: ReturnType<typeof createFactoryAutopilotExecution> | undefined;
   const factoryAutopilot = factoryOperator ? createOwnerFactoryAutopilot({
     leaseHeld: () => federationLease.snapshot().leaseHeld,
     readGuards: async (projectKey) => evaluateProjectAutopilotGuards({ projectKey }),
     onTransition: async (transition) => {
+      await factoryAutopilotExecutionRef?.handleTransition(transition);
       await factoryAutopilotStewardRef?.handleTransition(transition);
       await factoryAutopilotLandingRef?.handleTransition(transition);
     },
   }) : undefined;
   if (factoryAutopilot) {
+    factoryAutopilotExecutionRef = createFactoryAutopilotExecution(factoryAutopilot.engine, {
+      startSpecThread: async ({ run, brief }) => {
+        const projectDir = run.projectKey.startsWith("directory:")
+          ? run.projectKey.slice("directory:".length)
+          : "";
+        if (!projectDir) return undefined;
+        const started = await registry.startThread({
+          backend: "codex",
+          cwd: projectDir,
+          directoryKey: run.projectKey,
+          workMode: "local",
+        });
+        await registry.submitTurnIfIdle({
+          backend: "codex",
+          threadId: started.threadId,
+          input: [{ type: "text", text: brief }],
+          origin: "automation",
+          messageOrigin: { kind: "automation" },
+        });
+        return { threadId: started.threadId, threadRef: `thread/${started.threadId}` };
+      },
+      admitWorktreeBuilder: async ({ run, brief }) => {
+        const projectDir = run.projectKey.startsWith("directory:")
+          ? run.projectKey.slice("directory:".length)
+          : "";
+        if (!projectDir) return undefined;
+        const started = await registry.startThread({
+          backend: "codex",
+          cwd: projectDir,
+          directoryKey: run.projectKey,
+          workMode: "worktree",
+          requiredWorkMode: "worktree",
+        });
+        const state = await federationRuntime.localBackend().resolveThreadAdmissionState?.({
+          backend: "codex",
+          threadId: started.threadId,
+        });
+        const worktreePath = state?.thread?.linkedDirectories.find((entry) => entry.kind === "worktree")?.worktreePath
+          ?? projectDir;
+        const owner = localFactoryOwner(federationRuntime, () => federationLease.snapshot().leaseHeld);
+        let approvalId: string | undefined;
+        if (factoryAdmission && owner && worktreePath !== projectDir && run.source.kind === "issue") {
+          const subject = factoryAdmissionSubject(run.projectKey, run.source.workItem);
+          const platform = process.platform === "win32" || process.platform === "linux" ? process.platform : "darwin";
+          const armed = await factoryAdmission.command({
+            action: "arm",
+            ...subject,
+            repository: run.repository,
+            owner,
+            target: { ...owner, threadId: started.threadId, worktreePath },
+            platform,
+            requiresE2eVm: false,
+            brief,
+          });
+          approvalId = armed.row.id;
+          await factoryAdmission.command({ action: "dispatch", ...subject, brief });
+        } else {
+          await registry.submitTurnIfIdle({
+            backend: "codex",
+            threadId: started.threadId,
+            input: [{ type: "text", text: brief }],
+            origin: "automation",
+            messageOrigin: { kind: "automation" },
+          });
+        }
+        return {
+          threadId: started.threadId,
+          threadRef: `thread/${started.threadId}`,
+          worktreePath,
+          approvalId,
+        };
+      },
+      startFreshVerifierThread: async ({ run, brief }) => {
+        const projectDir = run.projectKey.startsWith("directory:")
+          ? run.projectKey.slice("directory:".length)
+          : "";
+        if (!projectDir) return undefined;
+        const started = await registry.startThread({
+          backend: "codex",
+          cwd: projectDir,
+          directoryKey: run.projectKey,
+          workMode: "worktree",
+          requiredWorkMode: "worktree",
+        });
+        await registry.submitTurnIfIdle({
+          backend: "codex",
+          threadId: started.threadId,
+          input: [{ type: "text", text: brief }],
+          origin: "automation",
+          messageOrigin: { kind: "automation" },
+        });
+        return { threadId: started.threadId, threadRef: `thread/${started.threadId}` };
+      },
+      onError: (message, details) => mainLog.warn(message, details),
+    });
     factoryAutopilotLandingRef = createFactoryAutopilotLanding(factoryAutopilot.engine, {
       readGuards: (run) => evaluateProjectAutopilotGuards({
         projectKey: run.projectKey,

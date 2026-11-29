@@ -495,6 +495,14 @@ function FactoryBoard(props: {
                   commitOid,
                 })
                 : undefined}
+              onApproveSpec={props.autopilot && projectKey
+                ? (runId) => void runAutopilotAction({
+                  action: "spec_approved",
+                  projectKey,
+                  runId,
+                  actor: "operator",
+                })
+                : undefined}
               onCompare={() => {
                 if (trackedPr) void readPr(trackedPr.number, true, { repositoryId: trackedPr.repositoryId });
                 else if (prNumber !== undefined) void readPr(prNumber, true);

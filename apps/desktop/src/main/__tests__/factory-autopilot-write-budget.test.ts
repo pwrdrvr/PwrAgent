@@ -324,3 +324,109 @@ it("keeps Factory Autopilot Slice 4 intake and triage writes bounded with zero w
     writes,
   });
 });
+
+it("keeps Factory Autopilot Slice 5 spec gate and verification writes bounded", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-autopilot-exec-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const store = new SqliteFactoryAutopilotStore(db);
+  let clock = 1_790_000_000_000;
+  const engine = new FactoryAutopilotEngine(store, { now: () => ++clock });
+  const basePolicy = defaultFactoryPolicy({
+    ref: "refs/remotes/origin/main",
+    commitOid: "a".repeat(40),
+    found: true,
+  });
+  const policy = {
+    ...basePolicy,
+    autopilot: { ...basePolicy.autopilot, mode: "enforce" as const },
+    triage: { ...basePolicy.triage, specNeededThreshold: 0.6 },
+    verify: { commands: ["pnpm typecheck"], uiPaths: ["apps/desktop/src/renderer/**"] },
+  };
+  const projectKey = "directory:/example/aster";
+  const head1 = "1".repeat(40);
+  const baseOid = "9".repeat(40);
+
+  const started = engine.startIssueRun({
+    projectKey,
+    repository: "northwind-labs/Aster",
+    source: { kind: "issue", workItem: { provider: "linear", id: "lin-505" }, referenceLabel: "PWR-505" },
+    title: "Spec and verify write budget",
+    policy,
+  });
+  engine.applyEvent(projectKey, started.run.id, {
+    kind: "triage_completed",
+    result: {
+      route: "agent-ready",
+      rawRoute: "agent-ready",
+      kind: "feature",
+      sensitive: "none",
+      specNeeded: 0.85,
+      duplicateOf: "none",
+      overriddenBySensitive: false,
+      probabilities: {},
+      candidates: [],
+      triagedAt: ++clock,
+    },
+    at: ++clock,
+  });
+
+  const { writes } = await measureSqliteWrites(() => {
+    // 1. Spec drafted: 1 commit.
+    engine.applyEvent(projectKey, started.run.id, {
+      kind: "spec_drafted",
+      specPrUrl: "https://github.com/northwind-labs/Aster/pull/505",
+      openQuestions: 0,
+      at: ++clock,
+    });
+    // Agent approval is rejected (0 commits).
+    engine.applyEvent(projectKey, started.run.id, {
+      kind: "spec_approved",
+      actor: "agent",
+      actorKind: "agent",
+      at: ++clock,
+    });
+    // 2. Human spec approval: 1 commit.
+    engine.applyEvent(projectKey, started.run.id, {
+      kind: "spec_approved",
+      actor: "alice",
+      actorKind: "human",
+      at: ++clock,
+    });
+    // 3. Builder PR observed -> verify: 1 commit.
+    engine.applyEvent(projectKey, started.run.id, {
+      kind: "pr_observed",
+      prNumber: 506,
+      prUrl: "https://github.com/northwind-labs/Aster/pull/506",
+      headOid: head1,
+      baseOid,
+      checksState: "passed",
+      changedFiles: ["packages/owner-core/src/a.ts"],
+      at: ++clock,
+    });
+    // 4. Verifier passed -> review: 1 commit.
+    engine.applyEvent(projectKey, started.run.id, {
+      kind: "verifier_completed",
+      headOid: head1,
+      passed: true,
+      artifacts: [{ kind: "log", label: "typecheck.log", reference: "/tmp/typecheck.log" }],
+      detail: "typecheck passed",
+      at: ++clock,
+    });
+  });
+
+  expect(writes.commits).toBe(4);
+  expectSqliteWriteBudget({
+    scenario: "factory-autopilot-spec-verify",
+    note: "One commit each for spec drafted, human spec approval (zero for rejected agent approval), builder PR observation, and verifier pass.",
+    writes,
+  });
+});

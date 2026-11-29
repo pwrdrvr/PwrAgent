@@ -34,6 +34,7 @@ export function FactoryDecisionDrawer(props: {
   onResumeRun?: (runId: string) => void;
   onTakeOverRun?: (runId: string) => void;
   onApproveCommit?: (runId: string, commitOid: string) => void;
+  onApproveSpec?: (runId: string) => void;
   openThread: (reference: string) => Promise<void>;
 }) {
   const { row, evidence, expected } = props;
@@ -67,6 +68,19 @@ export function FactoryDecisionDrawer(props: {
       ) : null}
 
       {run?.triage ? <TriageSummarySection run={run} /> : null}
+
+      {run?.spec.required ? (
+        <SpecGateSection
+          run={run}
+          busy={Boolean(props.autopilotBusy)}
+          onApproveSpec={props.onApproveSpec && run.stage === "spec" && !run.spec.approved
+            ? () => props.onApproveSpec!(run.id)
+            : undefined}
+          onOpenThread={open}
+        />
+      ) : null}
+
+      {run?.verification?.artifacts.length ? <VerificationArtifactsSection run={run} /> : null}
 
       {run?.seats ? (
         <ApprovalGateSection
@@ -219,6 +233,72 @@ function TriageSummarySection({ run }: { run: FactoryRun }) {
           </dl>
         </details>
       ) : null}
+    </section>
+  );
+}
+
+function SpecGateSection(props: {
+  run: FactoryRun;
+  busy: boolean;
+  onApproveSpec?: () => void;
+  onOpenThread: (reference: string) => void;
+}) {
+  const { spec } = props.run;
+  const threadTarget = spec.threadRef ? parseThreadUrl(spec.threadRef) : undefined;
+  const canOpen = Boolean(threadTarget?.backend && !threadTarget.instanceId && !threadTarget.profile);
+  return (
+    <section className="factory-drawer-section" aria-label="Specification gate">
+      <div className="factory-timeline-header">
+        <h3>Specification gate</h3>
+        <span className="factory-context">
+          {spec.approved ? `Approved by ${spec.approvedBy ?? "operator"}` : "Waiting for human approval"}
+        </span>
+      </div>
+      {spec.openQuestions ? (
+        <p className="factory-timeline-detail">
+          {spec.openQuestions} open {spec.openQuestions === 1 ? "question" : "questions"} in the draft spec.
+        </p>
+      ) : null}
+      <div className="factory-actions">
+        {props.onApproveSpec ? (
+          <button className="button button--primary" type="button" onClick={props.onApproveSpec} disabled={props.busy}>
+            Approve spec &amp; start builder
+          </button>
+        ) : null}
+        {spec.specPrUrl && spec.specPrUrl.startsWith("https://github.com/") ? (
+          <a className="button button--secondary" href={spec.specPrUrl} target="_blank" rel="noreferrer">
+            View spec PR
+          </a>
+        ) : null}
+        {canOpen && spec.threadRef ? (
+          <button className="button button--secondary" type="button" onClick={() => props.onOpenThread(spec.threadRef!)}>
+            Open spec thread
+          </button>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
+function VerificationArtifactsSection({ run }: { run: FactoryRun }) {
+  const verification = run.verification;
+  if (!verification?.artifacts.length) return null;
+  return (
+    <section className="factory-drawer-section" aria-label="Verification artifacts">
+      <div className="factory-timeline-header">
+        <h3>Verification artifacts</h3>
+        <span className="factory-context">
+          Head <code>{verification.headOid.slice(0, 7)}</code> · {verification.verifierPassed ? "Passed" : "Recorded"}
+        </span>
+      </div>
+      <ul className="factory-sensitive">
+        {verification.artifacts.map((artifact, index) => (
+          <li key={`${artifact.kind}:${artifact.label}:${index}`}>
+            [{artifact.kind}] {artifact.label}
+            {artifact.reference ? ` · ${artifact.reference}` : ""}
+          </li>
+        ))}
+      </ul>
     </section>
   );
 }

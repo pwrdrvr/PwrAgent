@@ -504,6 +504,31 @@ export type FactoryAutopilotCommand =
     projectKey: string;
     runId: string;
     result: FactoryTriageResult;
+  }
+  | {
+    action: "spec_drafted";
+    projectKey: string;
+    runId: string;
+    specPrUrl?: string;
+    openQuestions?: number;
+    threadRef?: string;
+  }
+  | {
+    action: "spec_approved";
+    projectKey: string;
+    runId: string;
+    actor: string;
+  }
+  | {
+    action: "verifier_completed";
+    projectKey: string;
+    runId: string;
+    headOid: string;
+    passed: boolean;
+    artifacts: FactoryVerificationEvidence["artifacts"];
+    detail: string;
+    threadRef?: string;
+    spendUsd?: number;
   };
 
 /**
