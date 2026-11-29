@@ -1,0 +1,296 @@
+name: Windows archive/restore Job launcher benchmark
+
+on:
+  push:
+    branches: [experiment/windows-archive-launcher-bench]
+
+permissions:
+  contents: read
+
+jobs:
+  same-runner-comparison:
+    name: Same-runner launcher comparison (${{ matrix.order }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [powershell-first, compiled-first]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Node.js and dependencies
+        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        timeout-minutes: 10
+        with:
+          node-version: "^24.22.1"
+          working-directory: .
+          cache-electron: "true"
+
+      - name: Compare PowerShell and compiled launchers on this runner
+        shell: bash
+        env:
+          ORDER: ${{ matrix.order }}
+          PWRAGENT_UNBORN_WORKSPACE_TRACE: "1"
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          scripts=.github/experiments/windows-archive-launcher
+          out_root="$RUNNER_TEMP/same-runner"
+          mkdir -p "$out_root"
+          node --input-type=module -e '
+            import os from "node:os";
+            import { writeFileSync } from "node:fs";
+            const info = { order: process.env.ORDER, model: os.cpus()[0]?.model, workers: os.availableParallelism(), release: os.release(), node: process.version };
+            console.log("Runner", JSON.stringify(info));
+            writeFileSync(process.argv[1], JSON.stringify(info, null, 2));
+          ' "$out_root/runner.json"
+
+          run_suite() {
+            local variant="$1"
+            local suite="$2"
+            local file="apps/desktop/src/main/__tests__/$suite.test.ts"
+            local dir="$out_root/$variant-$suite"
+            local dir_win
+            dir_win="$(cygpath -am "$dir")"
+            mkdir -p "$dir"
+
+            echo "=== [$variant] $suite: clean ==="
+            local start_ms end_ms clean_ms
+            start_ms=$(node -e 'console.log(Date.now())')
+            PWRAGENT_CI_TEST_REPORT="$dir_win/clean.json" \
+              pnpm test "$file" --project desktop-main \
+                --reporter=default --reporter=./scripts/ci/vitest-ci-reporter.mjs
+            end_ms=$(node -e 'console.log(Date.now())')
+            clean_ms=$((end_ms - start_ms))
+
+            echo "=== [$variant] $suite: instrumented ==="
+            node "$scripts/instrument.mjs" "$file"
+            pwsh -NoProfile -NonInteractive -File "$scripts/capture-windows-processes.ps1" \
+              -Mode start -Directory "$dir_win" -SessionSuffix "$variant-$suite"
+            local prof_start_ms prof_end_ms prof_ms
+            prof_start_ms=$(node -e 'console.log(Date.now())')
+            PWRAGENT_COST_DIR="$dir_win" \
+            PWRAGENT_COST_MODULE="$(cygpath -am "$GITHUB_WORKSPACE/$scripts/profile.cjs")" \
+            PWRAGENT_CI_TEST_REPORT="$dir_win/profile.json" \
+            GIT_TRACE2_EVENT="$dir_win/git.trace" \
+            NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--require=$(cygpath -am "$GITHUB_WORKSPACE/$scripts/profile.cjs")" \
+              pnpm test "$file" --project desktop-main \
+                --reporter=default --reporter=./scripts/ci/vitest-ci-reporter.mjs
+            prof_end_ms=$(node -e 'console.log(Date.now())')
+            prof_ms=$((prof_end_ms - prof_start_ms))
+            pwsh -NoProfile -NonInteractive -File "$scripts/capture-windows-processes.ps1" \
+              -Mode stop -Directory "$dir_win" -SessionSuffix "$variant-$suite"
+            git checkout -- "$file"
+
+            node "$scripts/summarize.mjs" "$dir"
+            node -e '
+              const fs = require("node:fs");
+              const timing = { variant: process.argv[1], suite: process.argv[2], cleanWallMs: Number(process.argv[3]), instrumentedWallMs: Number(process.argv[4]) };
+              fs.writeFileSync(process.argv[5], JSON.stringify(timing, null, 2));
+              console.log("Timing", JSON.stringify(timing));
+            ' "$variant" "$suite" "$clean_ms" "$prof_ms" "$dir/timing.json"
+          }
+
+          if [[ "$ORDER" == "powershell-first" ]]; then
+            variants=(powershell compiled)
+          else
+            variants=(compiled powershell)
+          fi
+
+          for variant in "${variants[@]}"; do
+            if [[ "$variant" == "compiled" ]]; then
+              git apply "$scripts/candidate.patch"
+            fi
+            run_suite "$variant" archive-worktree-restart
+            run_suite "$variant" checkout-hibernation
+            if [[ "$variant" == "compiled" ]]; then
+              git apply -R "$scripts/candidate.patch"
+              rm -f apps/desktop/src/test-setup/windows-job-launcher-fixture.ts
+            fi
+          done
+
+          node -e '
+            const fs = require("node:fs");
+            const assert = require("node:assert/strict");
+            const root = process.argv[1];
+            for (const suite of ["archive-worktree-restart", "checkout-hibernation"]) {
+              const ps = JSON.parse(fs.readFileSync(`${root}/powershell-${suite}/report.json`, "utf8"));
+              const co = JSON.parse(fs.readFileSync(`${root}/compiled-${suite}/report.json`, "utf8"));
+              assert.deepEqual(co.inventory, ps.inventory, `Inventory mismatch for ${suite}`);
+              console.log(`Inventory parity verified for ${suite}:`, JSON.stringify(co.inventory));
+            }
+          ' "$out_root"
+
+      - name: Upload same-runner comparison artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: same-runner-${{ matrix.order }}
+          path: |
+            ${{ runner.temp }}/same-runner/*.json
+            ${{ runner.temp }}/same-runner/*/*.json
+          if-no-files-found: error
+          retention-days: 7
+
+  native-parity:
+    name: Native Windows ownership and parity verification
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Node.js and dependencies
+        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        timeout-minutes: 10
+        with:
+          node-version: "^24.22.1"
+          working-directory: .
+          cache-electron: "true"
+
+      - name: Apply candidate patch
+        shell: bash
+        run: git apply .github/experiments/windows-archive-launcher/candidate.patch
+
+      - name: Run native ownership, readiness, cleanup, and archive parity suites
+        shell: bash
+        env:
+          PWRAGENT_UNBORN_WORKSPACE_TRACE: "1"
+          PWRAGENT_CI_TEST_REPORT: ${{ github.workspace }}/.local/ci/retry/unit-first.json
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          pnpm test --project desktop-main \
+            apps/desktop/src/main/__tests__/windows-git-job-launcher.test.ts \
+            apps/desktop/src/main/__tests__/windows-job-wrapper.test.ts \
+            apps/desktop/src/main/__tests__/git-owned-readiness.test.ts \
+            apps/desktop/src/main/__tests__/git-command-contract.test.ts \
+            apps/desktop/src/main/__tests__/native-helper-fixture.property.test.ts \
+            apps/desktop/src/main/__tests__/native-helper-fixtures.property.test.ts \
+            apps/desktop/scripts/dev.test.mjs \
+            apps/desktop/src/main/__tests__/worktree-archive-service.test.ts \
+            apps/desktop/src/main/__tests__/worktree-archive-git.property.test.ts \
+            apps/desktop/src/main/__tests__/thread-archive-coordinator-integration.test.ts \
+            --reporter=default --reporter=./scripts/ci/vitest-ci-reporter.mjs
+
+      - name: Verify the native parity slice completed
+        run: node scripts/ci/run-retry-failures.mjs unit-verify
+
+      - name: Upload native parity report
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-parity-report
+          path: .local/ci/retry/unit-first.json
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
+
+  matched-windows-main-lanes:
+    name: Matched windows-desktop-main (${{ matrix.variant }}, lane ${{ matrix.lane }} of 4)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, compiled]
+        lane: [1, 2, 3, 4]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install Node.js and dependencies
+        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        timeout-minutes: 10
+        with:
+          node-version: "^24.22.1"
+          working-directory: .
+          cache-electron: "true"
+
+      - name: Prepare variant and record runner hardware
+        shell: bash
+        env:
+          VARIANT: ${{ matrix.variant }}
+          LANE: ${{ matrix.lane }}
+        run: |
+          set -euo pipefail
+          mkdir -p .local/ci/retry
+          if [[ "$VARIANT" == "compiled" ]]; then
+            git apply .github/experiments/windows-archive-launcher/candidate.patch
+          fi
+          node --input-type=module -e '
+            import os from "node:os";
+            import { writeFileSync } from "node:fs";
+            const info = { variant: process.env.VARIANT, lane: Number(process.env.LANE), model: os.cpus()[0]?.model, workers: os.availableParallelism(), release: os.release(), node: process.version };
+            console.log("Runner", JSON.stringify(info));
+            writeFileSync(".local/ci/retry/runner.json", JSON.stringify(info, null, 2));
+          '
+
+      - name: Test
+        id: unit-tests
+        continue-on-error: true
+        env:
+          PWRAGENT_UNBORN_WORKSPACE_TRACE: "1"
+          PWRAGENT_CI_TEST_REPORT: ${{ github.workspace }}/.local/ci/retry/unit-first.json
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          start_ms=$(node -e 'console.log(Date.now())')
+          set +e
+          pnpm test --project desktop-main --shard=${{ matrix.lane }}/4 --reporter=default --reporter=./scripts/ci/vitest-ci-reporter.mjs
+          rc=$?
+          set -e
+          end_ms=$(node -e 'console.log(Date.now())')
+          node -e '
+            const fs = require("node:fs");
+            const timing = { firstStepWallMs: Number(process.argv[1]), exitCode: Number(process.argv[2]) };
+            fs.writeFileSync(".local/ci/retry/timing.json", JSON.stringify(timing, null, 2));
+            console.log("FirstStepTiming", JSON.stringify(timing));
+          ' "$((end_ms - start_ms))" "$rc"
+          exit "$rc"
+
+      - name: Verify the unit slice completed
+        id: unit-completion
+        if: steps.unit-tests.outcome == 'success'
+        run: node scripts/ci/run-retry-failures.mjs unit-verify
+
+      - name: Retry failed unit tests
+        id: unit-retry
+        if: steps.unit-tests.outcome == 'failure'
+        shell: bash
+        env:
+          PWRAGENT_UNBORN_WORKSPACE_TRACE: "1"
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: pnpm exec node scripts/ci/run-retry-failures.mjs unit
+
+      - name: Summarize lane inventory
+        if: ${{ !cancelled() && always() }}
+        shell: bash
+        run: |
+          if [[ -f .local/ci/retry/unit-first.json ]]; then
+            mkdir -p "$RUNNER_TEMP/lane-summary"
+            cp .local/ci/retry/unit-first.json "$RUNNER_TEMP/lane-summary/first.json"
+            node .github/experiments/windows-archive-launcher/summarize.mjs "$RUNNER_TEMP/lane-summary" lane || true
+          fi
+
+      - name: Upload lane benchmark artifacts
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-main-${{ matrix.variant }}-lane-${{ matrix.lane }}
+          path: .local/ci/retry/*.json
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7

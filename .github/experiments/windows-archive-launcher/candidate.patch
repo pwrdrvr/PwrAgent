@@ -1,0 +1,493 @@
+diff --git a/apps/desktop/src/main/__tests__/git-owned-readiness.test.ts b/apps/desktop/src/main/__tests__/git-owned-readiness.test.ts
+index 7198d4e9f..9fe5db815 100644
+--- a/apps/desktop/src/main/__tests__/git-owned-readiness.test.ts
++++ b/apps/desktop/src/main/__tests__/git-owned-readiness.test.ts
+@@ -5,6 +5,7 @@ import { expect, it, vi } from "vitest";
+ import { runGitCommand } from "../app-server/git-executable";
+ import { collectProcessTreeIds } from "../process-tree";
+ import { startWindowsJobReadyPoll, windowsJobCleanupVerified, wrapCommandInWindowsJob } from "../windows-job-wrapper";
++import { windowsJobLauncherPath } from "../windows-job-launcher-path";
+ 
+ vi.mock("node:child_process", async (importOriginal) => ({
+   ...await importOriginal<typeof import("node:child_process")>(), spawn: vi.fn(),
+@@ -17,6 +18,9 @@ vi.mock("../bundled-git-lfs-advisory", () => ({ noteBundledGitCommand: vi.fn() }
+ vi.mock("../process-tree", () => ({
+   collectProcessTreeIds: vi.fn(() => []), isProcessIdAlive: vi.fn(() => false), terminateOwnedProcessTree: vi.fn(),
+ }));
++vi.mock("../windows-job-launcher-path", () => ({
++  windowsJobLauncherPath: vi.fn(() => "C:\\fixture\\pwragent-windows-job.exe"),
++}));
+ vi.mock("../windows-job-wrapper", () => ({
+   wrapCommandInWindowsJob: vi.fn(() => ({
+     command: "fixture-job.exe", args: [], env: {}, cleanup: vi.fn(), requestStop: vi.fn(),
+@@ -95,3 +99,64 @@ it("cancels owned Windows Git through Job drain without taking a process snapsho
+     vi.clearAllMocks();
+   }
+ });
++
++it.each([
++  ["stack-checkout", true],
++  ["stack-status", true],
++  ["worktree-archive", true],
++  ["worktree-restore", true],
++  ["working-state", false],
++  [undefined, false],
++] as const)("routes owned Windows Git purpose %s to compiled launcher=%s with drain evidence", async (purpose, usesCompiled) => {
++  const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
++  Object.defineProperty(process, "platform", { ...originalPlatform, value: "win32" });
++  const child = Object.assign(new EventEmitter(), {
++    stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(),
++  });
++  vi.mocked(spawn).mockReturnValue(child as unknown as ChildProcess);
++  vi.mocked(startWindowsJobReadyPoll).mockReturnValue({ cancel: vi.fn() });
++  vi.mocked(windowsJobLauncherPath).mockReturnValue("C:\\fixture\\pwragent-windows-job.exe");
++  try {
++    const running = runGitCommand("/fixture/checkout", ["worktree", "remove", "--force", "/fixture/wt"], {
++      ownProcessTree: true,
++      purpose,
++    });
++    await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce());
++    expect(wrapCommandInWindowsJob).toHaveBeenCalledWith(expect.objectContaining({
++      keepDrainEvidenceOnStop: true,
++      compiledLauncher: usesCompiled ? "C:\\fixture\\pwragent-windows-job.exe" : undefined,
++    }));
++    child.emit("close", 0, null);
++    await expect(running).resolves.toEqual({ stdout: "", stderr: "" });
++  } finally {
++    Object.defineProperty(process, "platform", originalPlatform);
++    vi.clearAllMocks();
++  }
++});
++
++it("falls back to PowerShell when the compiled launcher is unavailable for worktree-archive", async () => {
++  const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
++  Object.defineProperty(process, "platform", { ...originalPlatform, value: "win32" });
++  const child = Object.assign(new EventEmitter(), {
++    stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(),
++  });
++  vi.mocked(spawn).mockReturnValue(child as unknown as ChildProcess);
++  vi.mocked(startWindowsJobReadyPoll).mockReturnValue({ cancel: vi.fn() });
++  vi.mocked(windowsJobLauncherPath).mockReturnValue(undefined);
++  try {
++    const running = runGitCommand("/fixture/checkout", ["worktree", "remove", "--force", "/fixture/wt"], {
++      ownProcessTree: true,
++      purpose: "worktree-archive",
++    });
++    await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce());
++    expect(wrapCommandInWindowsJob).toHaveBeenCalledWith(expect.objectContaining({
++      keepDrainEvidenceOnStop: true,
++      compiledLauncher: undefined,
++    }));
++    child.emit("close", 0, null);
++    await expect(running).resolves.toEqual({ stdout: "", stderr: "" });
++  } finally {
++    Object.defineProperty(process, "platform", originalPlatform);
++    vi.clearAllMocks();
++  }
++});
+diff --git a/apps/desktop/src/main/__tests__/native-helper-fixture.property.test.ts b/apps/desktop/src/main/__tests__/native-helper-fixture.property.test.ts
+index 170c08a3b..92adec351 100644
+--- a/apps/desktop/src/main/__tests__/native-helper-fixture.property.test.ts
++++ b/apps/desktop/src/main/__tests__/native-helper-fixture.property.test.ts
+@@ -46,6 +46,14 @@ describe("native helper fixture ownership", () => {
+     expect(nativeHelperConsumers([navigation], "darwin")).toEqual([]);
+   });
+ 
++  it("prepares only the compiled Job launcher for standalone Windows archive and hibernation reruns", () => {
++    const archive = path.resolve("apps/desktop/src/main/__tests__/archive-worktree-restart.test.ts");
++    const hibernation = path.resolve("apps/desktop/src/main/__tests__/checkout-hibernation.test.ts");
++    expect(nativeHelperConsumers([archive], "win32")).toEqual(["windowsGitJobLauncher"]);
++    expect(nativeHelperConsumers([hibernation], "win32")).toEqual(["windowsGitJobLauncher"]);
++    expect(nativeHelperConsumers([archive, hibernation], "darwin")).toEqual([]);
++  });
++
+   it.each([
+     ["windowsGitJobLauncher", "src/main/__tests__/windows-git-job-launcher.test.ts"],
+     ["windowsPipeProbe", "scripts/windows-pipe-observation.test.mjs"],
+diff --git a/apps/desktop/src/main/__tests__/windows-git-job-launcher.test.ts b/apps/desktop/src/main/__tests__/windows-git-job-launcher.test.ts
+index 1f42fefea..6502539d3 100644
+--- a/apps/desktop/src/main/__tests__/windows-git-job-launcher.test.ts
++++ b/apps/desktop/src/main/__tests__/windows-git-job-launcher.test.ts
+@@ -5,18 +5,19 @@ import os from "node:os";
+ import path from "node:path";
+ import { afterAll, beforeAll, describe, expect, inject, it, vi } from "vitest";
+ import { runGitCommand } from "../app-server/git-executable";
++import { WorktreeArchiveService } from "../app-server/worktree-archive-service";
+ import { PR_METADATA_PRIORITY, runPrMetadataGit } from "../pr-status/pr-metadata-process";
++import { windowsJobLauncherPath } from "../windows-job-launcher-path";
+ import { readWindowsJobStartupTelemetry, windowsJobCleanupVerified, wrapCommandInWindowsJob } from "../windows-job-wrapper";
+ import { isolateProcessGitEnvironment } from "./helpers/isolated-git";
+ 
+-const fixture = vi.hoisted(() => ({ launcher: "" }));
+-vi.mock("../windows-job-launcher-path", () => ({ windowsJobLauncherPath: () => fixture.launcher }));
+ vi.mock("node:child_process", async (importOriginal) => {
+   const actual = await importOriginal<typeof import("node:child_process")>();
+   return { ...actual, spawn: vi.fn(actual.spawn) };
+ });
+ 
+-describe.skipIf(process.platform !== "win32")("compiled Windows stack Git launcher", () => {
++describe.skipIf(process.platform !== "win32")("compiled Windows stack and archive Git launcher", () => {
++  let launcher: string;
+   let sandbox: string;
+   let git: string;
+   let gitEnv: NodeJS.ProcessEnv;
+@@ -27,9 +28,10 @@ describe.skipIf(process.platform !== "win32")("compiled Windows stack Git launch
+   }
+ 
+   beforeAll(async () => {
+-    const launcher = inject("nativeHelperFixtures").windowsGitJobLauncher;
+-    if (!launcher || !existsSync(launcher)) throw new Error("The compiled Windows Job launcher fixture was not prepared");
+-    fixture.launcher = launcher;
++    const prepared = inject("nativeHelperFixtures").windowsGitJobLauncher;
++    if (!prepared || !existsSync(prepared)) throw new Error("The compiled Windows Job launcher fixture was not prepared");
++    launcher = prepared;
++    expect(windowsJobLauncherPath()).toBe(launcher);
+     sandbox = await mkdtemp(path.join(os.tmpdir(), "pwragent Windows Git job "));
+     git = childProcess.execFileSync("where.exe", ["git.exe"], { encoding: "utf8", windowsHide: true }).split(/\r?\n/)[0]!;
+     // A signing-enabled global config would break the fixture's first commit.
+@@ -84,7 +86,7 @@ describe.skipIf(process.platform !== "win32")("compiled Windows stack Git launch
+         const result = await runGitCommand(root, args, { env, ownProcessTree: true, purpose: "stack-status" });
+         expect(result.stdout).toBe(expected);
+       }
+-      expect(spawn.mock.calls.map(([command]) => command)).toEqual(commands.map(() => fixture.launcher));
++      expect(spawn.mock.calls.map(([command]) => command)).toEqual(commands.map(() => launcher));
+     } finally {
+       spawn.mockClear();
+     }
+@@ -96,7 +98,7 @@ describe.skipIf(process.platform !== "win32")("compiled Windows stack Git launch
+       args: ["-e", "process.exit(42)"],
+       env: process.env,
+       cwd: sandbox,
+-      compiledLauncher: fixture.launcher,
++      compiledLauncher: launcher,
+       keepDrainEvidenceOnStop: true,
+     });
+     try {
+@@ -139,7 +141,7 @@ describe.skipIf(process.platform !== "win32")("compiled Windows stack Git launch
+         }, { timeout: 10_000 }),
+         read.then(({ stderr }) => { throw new Error(`The fixture exited before its descendant acquired the checkout: ${stderr}`); }),
+       ]);
+-      const launch = spawn.mock.calls.find(([command]) => command === fixture.launcher);
++      const launch = spawn.mock.calls.find(([command]) => command === launcher);
+       const startupStatusFilePath = (launch?.[2] as childProcess.SpawnOptions | undefined)?.env?.PWRAGENT_JOB_WRAPPER_STARTUP_STATUS_FILE;
+       expect(startupStatusFilePath).toBeTruthy();
+       await vi.waitFor(() => {
+@@ -162,4 +164,126 @@ describe.skipIf(process.platform !== "win32")("compiled Windows stack Git launch
+       spawn.mockClear();
+     }
+   }, 30_000);
++
++  it("archives and restores a dirty linked worktree through the compiled launcher without PowerShell", async () => {
++    const worktree = path.join(sandbox, "archive restore worktree");
++    const branch = "feature/compiled-archive";
++    runFixtureGit("worktree", "add", "-b", branch, worktree);
++    await writeFile(path.join(worktree, "tracked.txt"), "base\n");
++    childProcess.execFileSync(git, ["-C", worktree, "add", "--", "tracked.txt"], { env: gitEnv, windowsHide: true });
++    childProcess.execFileSync(git, [
++      "-C", worktree, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
++      "commit", "-m", "branch base",
++    ], { env: gitEnv, windowsHide: true });
++    const headBefore = childProcess.execFileSync(git, ["-C", worktree, "rev-parse", "HEAD"], {
++      env: gitEnv, encoding: "utf8", windowsHide: true,
++    }).trim();
++    await writeFile(path.join(worktree, "tracked.txt"), "dirty tracked edit ü\n");
++    await writeFile(path.join(worktree, "untracked.txt"), "dirty untracked file\n");
++
++    const archiveService = new WorktreeArchiveService({ gitEnv: { ...gitEnv, PWRAGENT_GIT_PATH: git } });
++    const spawn = vi.mocked(childProcess.spawn);
++    spawn.mockClear();
++    try {
++      const snapshot = await archiveService.archive({
++        backend: "codex",
++        threadId: "compiled-archive-parity",
++        repositoryPath: root,
++        worktreePath: worktree,
++      });
++      expect(existsSync(worktree)).toBe(false);
++      expect(snapshot.sourceBranch).toBe(branch);
++      expect(snapshot.sourceHead).toBe(headBefore);
++      expect(snapshot.snapshotCommit).not.toBe(headBefore);
++
++      const restored = await archiveService.restore({
++        backend: "codex",
++        threadId: "compiled-archive-parity",
++        repositoryPath: root,
++        worktreePath: worktree,
++        snapshotRef: snapshot.snapshotRef,
++        snapshotCommit: snapshot.snapshotCommit,
++        snapshot,
++        restoreSourceCheckout: true,
++      });
++      expect(restored.state).toBe("restored");
++      expect(restored.detachedFrom).toBeUndefined();
++      expect(restored.sourceBranch).toBe(branch);
++      expect(existsSync(worktree)).toBe(true);
++      expect(await readFile(path.join(worktree, "tracked.txt"), "utf8")).toBe("dirty tracked edit ü\n");
++      expect(await readFile(path.join(worktree, "untracked.txt"), "utf8")).toBe("dirty untracked file\n");
++      expect(childProcess.execFileSync(git, ["-C", worktree, "rev-parse", "HEAD"], {
++        env: gitEnv, encoding: "utf8", windowsHide: true,
++      }).trim()).toBe(headBefore);
++      expect(childProcess.execFileSync(git, ["-C", worktree, "symbolic-ref", "--short", "HEAD"], {
++        env: gitEnv, encoding: "utf8", windowsHide: true,
++      }).trim()).toBe(branch);
++      expect(childProcess.execFileSync(git, ["-C", worktree, "diff", "--cached", "--name-only"], {
++        env: gitEnv, encoding: "utf8", windowsHide: true,
++      }).trim()).toBe("");
++
++      // 1 worktree remove + 1 worktree add + 2 read-tree calls = 4 owned spawns.
++      expect(spawn.mock.calls.map(([command]) => command)).toEqual([launcher, launcher, launcher, launcher]);
++      expect(spawn.mock.calls.some(([command]) => /powershell/i.test(String(command)))).toBe(false);
++      for (const [, args] of spawn.mock.calls) {
++        expect(args).toEqual(expect.arrayContaining(["-C"]));
++      }
++    } finally {
++      spawn.mockClear();
++    }
++  }, 30_000);
++
++  it.each([
++    ["worktree-archive", "abort"],
++    ["worktree-archive", "timeout"],
++    ["worktree-restore", "abort"],
++    ["worktree-restore", "timeout"],
++  ] as const)("drains a %s launcher handoff with verified cleanup after %s", async (purpose, stop) => {
++    const checkout = path.join(sandbox, `checkout ${purpose} ${stop}`);
++    const pidFile = path.join(sandbox, `${purpose}-${stop}.pid`);
++    runFixtureGit("worktree", "add", "--detach", checkout);
++    const controller = new AbortController();
++    const spawn = vi.mocked(childProcess.spawn);
++    spawn.mockClear();
++    const running = runGitCommand(checkout, [path.join(sandbox, "git-handoff.cjs")], {
++      timeout: stop === "timeout" ? 5_000 : 30_000,
++      env: { ...gitEnv, PWRAGENT_GIT_PATH: process.execPath, FIXTURE_WORKTREE: checkout, FIXTURE_PID: pidFile },
++      ownProcessTree: true,
++      signal: controller.signal,
++      purpose,
++    });
++    void running.catch(() => undefined);
++    try {
++      const pid = await Promise.race([
++        vi.waitFor(async () => {
++          const recorded = Number(await readFile(pidFile, "utf8"));
++          expect(recorded).toBeGreaterThan(0);
++          return recorded;
++        }, { timeout: 10_000 }),
++        running.then(({ stderr }) => { throw new Error(`The fixture exited before its descendant acquired the checkout: ${stderr}`); }),
++      ]);
++      const launch = spawn.mock.calls.find(([command]) => command === launcher);
++      expect(launch).toBeDefined();
++      const startupStatusFilePath = (launch?.[2] as childProcess.SpawnOptions | undefined)?.env?.PWRAGENT_JOB_WRAPPER_STARTUP_STATUS_FILE;
++      expect(startupStatusFilePath).toBeTruthy();
++      await vi.waitFor(() => {
++        const phases = readWindowsJobStartupTelemetry({ startupStatusFilePath: startupStatusFilePath! }).phases;
++        expect(phases.map(({ phase }) => phase)).toEqual(expect.arrayContaining(["native-job-started", "target-exited"]));
++      });
++      expect(() => process.kill(pid, 0)).not.toThrow();
++      if (stop === "abort") {
++        controller.abort();
++        await expect(running).rejects.toMatchObject({ name: "AbortError" });
++      } else {
++        await expect(running).rejects.toMatchObject({ killed: true, signal: "SIGTERM" });
++      }
++      expect(() => process.kill(pid, 0)).toThrow(expect.objectContaining({ code: "ESRCH" }));
++      runFixtureGit("worktree", "remove", checkout);
++      expect(existsSync(checkout)).toBe(false);
++    } finally {
++      controller.abort();
++      await running.catch(() => undefined);
++      spawn.mockClear();
++    }
++  }, 30_000);
+ });
+diff --git a/apps/desktop/src/main/app-server/git-executable.ts b/apps/desktop/src/main/app-server/git-executable.ts
+index 17a4ad8e1..84cfec607 100644
+--- a/apps/desktop/src/main/app-server/git-executable.ts
++++ b/apps/desktop/src/main/app-server/git-executable.ts
+@@ -10,6 +10,13 @@ import { gitSubprocessDiagnostics, type GitSubprocessPurpose, type StackCheckout
+ 
+ const execFile = promisify(execFileCallback);
+ 
++const COMPILED_WINDOWS_JOB_PURPOSES = new Set<GitSubprocessPurpose>([
++  "stack-checkout",
++  "stack-status",
++  "worktree-archive",
++  "worktree-restore",
++]);
++
+ export async function resolveGitExecutable(env: NodeJS.ProcessEnv = process.env): Promise<string> {
+   return await resolveRuntimeGitExecutable(env);
+ }
+@@ -47,7 +54,7 @@ export async function runGitCommand(
+           env,
+           cwd: os.tmpdir(),
+           keepDrainEvidenceOnStop: true,
+-          compiledLauncher: options.purpose === "stack-checkout" || options.purpose === "stack-status"
++          compiledLauncher: options.purpose && COMPILED_WINDOWS_JOB_PURPOSES.has(options.purpose)
+             ? windowsJobLauncherPath() : undefined,
+         })
+       : undefined;
+diff --git a/apps/desktop/src/main/app-server/worktree-archive-service.ts b/apps/desktop/src/main/app-server/worktree-archive-service.ts
+index ec4b4f1cb..12c7cec8b 100644
+--- a/apps/desktop/src/main/app-server/worktree-archive-service.ts
++++ b/apps/desktop/src/main/app-server/worktree-archive-service.ts
+@@ -9,6 +9,7 @@ import type {
+ } from "@pwragent/shared/contracts/normalized-app-server";
+ import type { ThreadMaintenanceRunStage } from "@pwragent/shared/thread-maintenance";
+ import { buildPwrAgentChildProcessEnv } from "../child-process-env";
++import type { GitSubprocessPurpose } from "../diagnostics/git-subprocess-diagnostics";
+ import { runGitCommand } from "./git-executable";
+ import { withWorktreeTerminalsClosed } from "../terminal/worktree-terminals";
+ import { PerKeyAsyncLock } from "../util/per-key-async-lock";
+@@ -181,6 +182,7 @@ async function runGit(
+   options: {
+     env?: NodeJS.ProcessEnv;
+     ownProcessTree?: boolean;
++    purpose?: GitSubprocessPurpose;
+     beforeSpawn?: () => void;
+   } = {},
+ ): Promise<GitResult> {
+@@ -647,7 +649,7 @@ export class WorktreeArchiveService {
+             args,
+             // Git for Windows can hand work to another git.exe after the launcher
+             // exits. Await the entire owned process tree.
+-            { ownProcessTree: true, beforeSpawn: () => {
++            { ownProcessTree: true, purpose: "worktree-archive", beforeSpawn: () => {
+               assertRemoval?.();
+               if (park && dependencyParking) {
+                 // Parking runs before Git can validate the worktree itself.
+@@ -759,14 +761,23 @@ export class WorktreeArchiveService {
+       addArgs: sourceBranch
+         ? [worktreePath, sourceBranch]
+         : ["--detach", worktreePath, sourceHead ?? restoreCommit],
+-      git: (args) => this.runGit(repositoryPath, args, { ownProcessTree: params.restoreSourceCheckout }),
++      git: (args) => this.runGit(repositoryPath, args, {
++        ownProcessTree: params.restoreSourceCheckout,
++        purpose: "worktree-restore",
++      }),
+     });
+     if (sourceHead && sourceHead !== restoreCommit) {
+       // Populate the saved file tree, then return the index to the original
+       // HEAD. Dirty and non-ignored untracked files remain working-tree edits;
+       // the source branch and its unpublished commits are never advanced.
+-      await this.runGit(worktreePath, ["read-tree", "--reset", "-u", restoreCommit], { ownProcessTree: true });
+-      await this.runGit(worktreePath, ["read-tree", sourceHead], { ownProcessTree: true });
++      await this.runGit(worktreePath, ["read-tree", "--reset", "-u", restoreCommit], {
++        ownProcessTree: true,
++        purpose: "worktree-restore",
++      });
++      await this.runGit(worktreePath, ["read-tree", sourceHead], {
++        ownProcessTree: true,
++        purpose: "worktree-restore",
++      });
+     }
+ 
+     const restoredAt = params.now ?? Date.now();
+@@ -1019,6 +1030,7 @@ export class WorktreeArchiveService {
+     options: {
+       env?: NodeJS.ProcessEnv;
+       ownProcessTree?: boolean;
++      purpose?: GitSubprocessPurpose;
+       beforeSpawn?: () => void;
+     } = {},
+   ): Promise<GitResult> {
+@@ -1028,6 +1040,7 @@ export class WorktreeArchiveService {
+         ...options.env,
+       },
+       ownProcessTree: options.ownProcessTree,
++      purpose: options.purpose,
+       beforeSpawn: options.beforeSpawn,
+     });
+   }
+diff --git a/apps/desktop/src/main/diagnostics/git-subprocess-diagnostics.ts b/apps/desktop/src/main/diagnostics/git-subprocess-diagnostics.ts
+index cf443b8fe..1c65d3a85 100644
+--- a/apps/desktop/src/main/diagnostics/git-subprocess-diagnostics.ts
++++ b/apps/desktop/src/main/diagnostics/git-subprocess-diagnostics.ts
+@@ -4,7 +4,8 @@ import { createHmac, randomBytes } from "node:crypto";
+ export type GitSubprocessPurpose =
+   | "unspecified" | "directory-enrichment" | "directory-status"
+   | "working-state" | "pr-remotes" | "pr-discovery" | "pr-local-head"
+-  | "pr-review-coverage" | "review-working-tree" | "stack-checkout" | "stack-status";
++  | "pr-review-coverage" | "review-working-tree" | "stack-checkout" | "stack-status"
++  | "worktree-archive" | "worktree-restore";
+ 
+ export type StackCheckoutSource =
+   | "recovery" | "sidebar" | "owner-navigation" | "selected-detail" | "selected-stack"
+diff --git a/apps/desktop/src/test-setup/native-helper-fixtures.ts b/apps/desktop/src/test-setup/native-helper-fixtures.ts
+index 8cee34c56..e98973a4b 100644
+--- a/apps/desktop/src/test-setup/native-helper-fixtures.ts
++++ b/apps/desktop/src/test-setup/native-helper-fixtures.ts
+@@ -11,7 +11,29 @@ const consumers = {
+   mcpIpc: "mcp-ipc-http.test.ts",
+   markerProbe: "thread-dependency-marker-probe.property.test.ts",
+   stackEngine: ["stack-engine-ports.test.ts", "stack-provisioning.property.test.ts", "stack-recovery.property.test.ts"],
+-  windowsGitJobLauncher: ["windows-git-job-launcher.test.ts", "navigation-stack-git-reuse.property.test.ts"],
++  windowsGitJobLauncher: [
++    "windows-git-job-launcher.test.ts",
++    "navigation-stack-git-reuse.property.test.ts",
++    "archive-cleanup-discovery.property.test.ts",
++    "archive-cleanup-fleet.property.test.ts",
++    "archive-cleanup-fleet.test.ts",
++    "archive-cleanup-presence.property.test.ts",
++    "archive-cleanup-scaling.test.ts",
++    "archive-worktree-restart.test.ts",
++    "backend-registry.test.ts",
++    "checkout-hibernation.test.ts",
++    "git-command-contract.test.ts",
++    "git-workspace-handoff-service.test.ts",
++    "maintenance-workspace-git.property.test.ts",
++    "thread-archive-coordinator-integration.test.ts",
++    "thread-archive-coordinator.test.ts",
++    "thread-directory-service-integration.test.ts",
++    "workspace-handoff-removal.property.test.ts",
++    "worktree-archive-git.property.test.ts",
++    "worktree-archive-service.test.ts",
++    "worktree-lock-approval.property.test.ts",
++    "worktree-recovery-service.test.ts",
++  ],
+ } as const;
+ const pipeProbeTest = path.join(desktop, "scripts/windows-pipe-observation.test.mjs");
+ type Consumer = keyof typeof consumers | "windowsPipeProbe";
+diff --git a/apps/desktop/src/test-setup/windows-job-launcher-fixture.ts b/apps/desktop/src/test-setup/windows-job-launcher-fixture.ts
+new file mode 100644
+index 000000000..271024164
+--- /dev/null
++++ b/apps/desktop/src/test-setup/windows-job-launcher-fixture.ts
+@@ -0,0 +1,24 @@
++// Routes `windowsJobLauncherPath()` to the run-owned compiled launcher
++// prepared by `native-helper-fixtures.ts` when Vitest runs without a prior
++// desktop build. Production code stays test-unaware, explicit `moduleUrl`
++// probes (such as `dev.test.mjs`) keep exercising the real path resolver, and
++// shards without a Windows Job launcher consumer observe `undefined`.
++import { inject, vi } from "vitest";
++
++vi.mock(import("../main/windows-job-launcher-path"), async (importOriginal) => {
++  const actual = await importOriginal();
++  return {
++    ...actual,
++    windowsJobLauncherPath: (moduleUrl?: string) => {
++      if (moduleUrl === undefined) {
++        try {
++          const fixture = inject("nativeHelperFixtures")?.windowsGitJobLauncher;
++          if (fixture) return fixture;
++        } catch {
++          // Outside worker context, defer to the production resolver.
++        }
++      }
++      return actual.windowsJobLauncherPath(moduleUrl);
++    },
++  };
++});
+diff --git a/vitest.workspace.mts b/vitest.workspace.mts
+index 45a535d46..bc9583cfb 100644
+--- a/vitest.workspace.mts
++++ b/vitest.workspace.mts
+@@ -304,6 +304,9 @@ export default defineConfig({
+             "apps/desktop/src/test-setup/outbound-fetch-guard.ts",
+             // Serves each new on-disk StateDb from a migrated copy.
+             "apps/desktop/src/test-setup/state-db-template.ts",
++            // Routes `windowsJobLauncherPath()` to the run-owned compiled
++            // Windows Job launcher fixture when selected by the shard.
++            "apps/desktop/src/test-setup/windows-job-launcher-fixture.ts",
+           ],
+           // Inline @pwrdrvr/codex-discovery so vitest transforms it. Without
+           // this, the kit's bundled `import { spawn } from "child_process"`
