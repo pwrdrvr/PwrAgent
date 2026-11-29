@@ -463,3 +463,95 @@ it("keeps remote peer child placement consistent across mounts, refreshes, reord
     numRuns: 5,
   });
 });
+
+// Scaling audit: mounting a remote peer child under a local parent (or an
+// unrelated remote pin) must evict only the modified parent key from
+// `navigationOverlayCache`, not trigger an O(N) full-table cache rebuild.
+it("evicts only the affected local parent row from navigationOverlayCache regardless of profile size", async () => {
+  const measureOverlayReloads = async (profileSize: number) => {
+    const db = openInMemoryStateDb();
+    const store = new SqliteOverlayStore(db);
+    try {
+      const threads: AppServerThreadSummary[] = Array.from({ length: profileSize }, (_, index) => ({
+        id: `thread-${index}`,
+        source: "codex",
+        title: `Thread ${index}`,
+        titleSource: "explicit",
+        createdAt: index + 1,
+        updatedAt: index + 1,
+        linkedDirectories: [{ id: "project", label: "Project", path: "/project", kind: "local" }],
+        threadStatus: "idle",
+      }));
+      await store.setThreadParent({ backend: "codex", threadId: "thread-1", parentThreadId: "thread-0" });
+      // Warm navigationOverlayCache with all N rows.
+      store.readNavigationQueryThreads({ backend: "all", threads });
+      const cache = (store as unknown as {
+        navigationOverlayCache?: { rows: Map<string, string | null> };
+      }).navigationOverlayCache;
+      expect(cache?.rows.size).toBe(profileSize);
+
+      // 1) Mounting an unrelated remote pin must touch 0 cached rows and emit 0 parent updates.
+      const unrelatedParentUpdates: Array<{ backend: AppServerBackendKind; parentThreadId: string }> = [];
+      await store.addRemoteThreadPin({
+        ref: buildFederatedThreadRef({ backend: "codex", instanceId: PEER_INSTANCE, threadId: "remote-unrelated" }),
+        instanceLabel: "Peer Mac",
+        pinnedVia: "explicit",
+        localInstanceId: LOCAL_INSTANCE,
+        onLocalParentSubthreadOrderUpdated: (parent) => unrelatedParentUpdates.push(parent),
+        summary: {
+          id: "remote-unrelated",
+          source: "codex",
+          title: "Unrelated",
+          titleSource: "explicit",
+          linkedDirectories: [],
+          inbox: { inInbox: false },
+          parentThreadId: "other-peer-parent",
+          parentThreadBackend: "codex",
+          parentThreadInstanceId: PEER_INSTANCE,
+        },
+      });
+      expect(unrelatedParentUpdates).toEqual([]);
+      expect(cache?.rows.size).toBe(profileSize);
+
+      // 2) Mounting a remote child under local thread-0 must evict ONLY thread-0
+      // (leaving N - 1 cached rows warm, instead of wiping all N rows).
+      const parentUpdates: Array<{ backend: AppServerBackendKind; parentThreadId: string }> = [];
+      await store.addRemoteThreadPin({
+        ref: buildFederatedThreadRef({ backend: "claude", instanceId: PEER_INSTANCE, threadId: "remote-child" }),
+        instanceLabel: "Peer Mac",
+        pinnedVia: "child",
+        localInstanceId: LOCAL_INSTANCE,
+        onLocalParentSubthreadOrderUpdated: (parent) => parentUpdates.push(parent),
+        summary: {
+          id: "remote-child",
+          source: "claude",
+          title: "Remote child",
+          titleSource: "explicit",
+          linkedDirectories: [],
+          inbox: { inInbox: false },
+          parentThreadId: "thread-0",
+          parentThreadBackend: "codex",
+          parentThreadInstanceId: LOCAL_INSTANCE,
+        },
+      });
+      expect(parentUpdates).toEqual([{ backend: "codex", parentThreadId: "thread-0" }]);
+      const evictedOnMount = profileSize - (cache?.rows.size ?? 0);
+      // Next navigation read must reuse the N - 1 warm rows (same cache instance,
+      // not a full-table wipe/rebuild) and reload only thread-0.
+      const projected = store.readNavigationQueryThreads({ backend: "all", threads }).threads;
+      const cacheAfterRead = (store as unknown as {
+        navigationOverlayCache?: { rows: Map<string, string | null> };
+      }).navigationOverlayCache;
+      expect(cacheAfterRead).toBe(cache);
+      expect(projected.find((row) => row.id === "thread-0")?.subthreadOrder)
+        .toEqual(["remote-child", "thread-1"]);
+      expect(cache?.rows.size).toBe(profileSize);
+      return evictedOnMount;
+    } finally {
+      db.close();
+    }
+  };
+
+  expect(await measureOverlayReloads(200)).toBe(1);
+  expect(await measureOverlayReloads(800)).toBe(1);
+});

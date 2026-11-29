@@ -5842,6 +5842,10 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       pinnedVia: params.pinnedVia,
     });
     const updatedParents: Array<{ backend: ThreadOverlayState["backend"]; parentThreadId: string }> = [];
+    const writtenStorageKeys: string[] = [];
+    const previousThreadChanges = this.navigationOverlayCache && !this.stateDb.raw.inTransaction
+      ? sqliteThreadChangeVersion(this.stateDb.raw)
+      : undefined;
     const pin = this.stateDb.raw.transaction(() => {
       const localInstanceId = params.localInstanceId?.trim() || undefined;
       const existingRow = localInstanceId && instanceId !== localInstanceId
@@ -5916,6 +5920,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
               ...previous,
               subthreadOrder: previous.subthreadOrder.filter((id) => id !== params.ref.threadId),
             });
+            writtenStorageKeys.push(encodeThreadIdentityKeyForStorage(previousParent.key));
             updatedParents.push({ backend: previousParent.backend, parentThreadId: previousParent.parentThreadId });
           }
         }
@@ -5937,6 +5942,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
                 }),
                 subthreadOrder: nextOrder,
               });
+              writtenStorageKeys.push(encodeThreadIdentityKeyForStorage(nextParent.key));
               updatedParents.push({ backend: nextParent.backend, parentThreadId: nextParent.parentThreadId });
             }
           }
@@ -5958,6 +5964,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         ...(params.pinnedVia ? { pinnedVia: params.pinnedVia } : {}),
       };
     })();
+    this.evictNavigationOverlayCacheKeys(writtenStorageKeys, previousThreadChanges);
     for (const parent of updatedParents) {
       params.onLocalParentSubthreadOrderUpdated?.(parent);
     }
@@ -6869,7 +6876,11 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     ) {
       throw new Error("A thread cannot be its own parent.");
     }
-    return this.stateDb.raw.transaction(() => {
+    const writtenStorageKeys: string[] = [];
+    const previousThreadChanges = this.navigationOverlayCache && !this.stateDb.raw.inTransaction
+      ? sqliteThreadChangeVersion(this.stateDb.raw)
+      : undefined;
+    const saved = this.stateDb.raw.transaction(() => {
       const threadKey = buildThreadIdentityKey(params.backend, params.threadId);
       const current = this.getThread(threadKey) ?? {
         backend: params.backend,
@@ -6904,6 +6915,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         pinnedRank: parentThreadId ? undefined : current.pinnedRank,
       };
       this.putThread(threadKey, nextState);
+      writtenStorageKeys.push(encodeThreadIdentityKeyForStorage(threadKey));
       // A move leaves no stale rank behind in the group the thread left.
       const previousParentId = current.parentThreadId?.trim();
       const previousKey = previousParentId && !current.parentThreadInstanceId
@@ -6919,6 +6931,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             ...previous,
             subthreadOrder: previous.subthreadOrder.filter((id) => id !== params.threadId),
           });
+          writtenStorageKeys.push(encodeThreadIdentityKeyForStorage(previousKey));
         }
       }
       if (nextKey && previousKey !== nextKey) {
@@ -6936,10 +6949,13 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             ...parent,
             subthreadOrder: [params.threadId, ...(parent.subthreadOrder ?? [])],
           });
+          writtenStorageKeys.push(encodeThreadIdentityKeyForStorage(nextKey));
         }
       }
       return nextState;
     })();
+    this.evictNavigationOverlayCacheKeys(writtenStorageKeys, previousThreadChanges);
+    return saved;
   }
 
   async updateSubthreadOrder(params: Parameters<SqliteOverlayStore["commitSubthreadOrder"]>[0]): Promise<string[]> {
@@ -12493,17 +12509,29 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       persistable.snoozedUntil ?? null,
       JSON.stringify(persistable),
     );
-    if (navigationCache && !this.stateDb.raw.inTransaction
-      && navigationCache.threadChanges === previousThreadChanges) {
-      const threadChanges = sqliteThreadChangeVersion(this.stateDb.raw);
-      if (threadChanges === previousThreadChanges + 1) {
-        const compact = navigationCache.rows.get(storageKey);
-        if (navigationCache.rows.delete(storageKey)) {
-          navigationCache.bytes -= Buffer.byteLength(storageKey, "utf8") + Buffer.byteLength(compact ?? "", "utf8");
-        }
-        navigationCache.threadChanges = threadChanges;
+    this.evictNavigationOverlayCacheKeys([storageKey], previousThreadChanges);
+  }
+
+  private evictNavigationOverlayCacheKeys(
+    storageKeys: readonly string[],
+    previousThreadChanges: number | undefined,
+  ): void {
+    const navigationCache = this.navigationOverlayCache;
+    if (!navigationCache || this.stateDb.raw.inTransaction || previousThreadChanges === undefined
+      || navigationCache.threadChanges !== previousThreadChanges || !storageKeys.length) {
+      return;
+    }
+    const threadChanges = sqliteThreadChangeVersion(this.stateDb.raw);
+    if (threadChanges !== previousThreadChanges + storageKeys.length) {
+      return;
+    }
+    for (const storageKey of storageKeys) {
+      const compact = navigationCache.rows.get(storageKey);
+      if (navigationCache.rows.delete(storageKey)) {
+        navigationCache.bytes -= Buffer.byteLength(storageKey, "utf8") + Buffer.byteLength(compact ?? "", "utf8");
       }
     }
+    navigationCache.threadChanges = threadChanges;
   }
 
   private getBackend(
