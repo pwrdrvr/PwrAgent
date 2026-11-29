@@ -49558,6 +49558,68 @@ button.details-row {
   color: var(--text-secondary);
 }
 
+/* Inline tokens inside a one-line queued message preview: skills, project/
+   thread/PR/instance references, inline and block code, and blockquotes.
+   Sized to stay inside the 30px row height without pushing the line box, and
+   baseline-aligned with the surrounding 13px text via the zero-width strut. */
+.queued-preview__chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  margin: 0 1px;
+  padding: 0 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  vertical-align: baseline;
+}
+
+.queued-preview__chip::before {
+  content: "\200b" / "";
+  margin-inline-end: -3px;
+}
+
+.queued-preview__chip--skill {
+  background: var(--accent-soft);
+  color: var(--text-primary);
+}
+
+.queued-preview__chip--ref {
+  background: var(--bg-panel-hover);
+  color: var(--text-primary);
+}
+
+.queued-preview__code {
+  display: inline;
+  margin: 0 1px;
+  padding: 1px 5px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  background: var(--bg-panel);
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.2;
+}
+
+.queued-preview__code-lang {
+  margin-right: 5px;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  text-transform: lowercase;
+}
+
+.queued-preview__quote {
+  display: inline;
+  padding-left: 6px;
+  border-left: 2px solid var(--border-strong);
+  color: var(--text-secondary);
+  font-style: italic;
+}
+
 /* A sub-thread launchpad's parent, nearest the input. The queued row's card
    and height, one line: glyph, muted label, the parent's title (the part
    that truncates), the history note, then ×. */

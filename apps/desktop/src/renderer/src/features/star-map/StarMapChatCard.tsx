@@ -48,11 +48,13 @@ import {
 import { MODEL_DEFAULT_EFFORT, splitEffortChoices } from "../composer/model-settings-picker-model";
 import {
   QueuedMessageInspector,
+  QueuedMessagePreview,
   QueuedRowGrip,
   QueuedRowIconButton,
   QueuedRowPausedLabel,
   QueuedRowPositionLabel,
 } from "../composer/QueuedMessageInspector";
+import { formatQueuedMessagePreviewPlainText } from "../composer/queued-message-preview";
 import {
   planQueuedTurnMove,
   queuedMoveAnchor,
@@ -518,13 +520,17 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
   );
   const queuedTurns =
     ownedComposerDraftStore?.getQueuedTurns(composerScopeKey) ?? [];
-  const queuedReorder = useQueuedRowReorder({
-    rows: queuedTurns.map((queued) => ({
+  const queuedReorderRows = useMemo(
+    () => queuedTurns.map((queued) => ({
       id: queued.id,
-      title: queued.title ?? queuedTurnPreview(queued),
+      title: queued.title ?? formatQueuedMessagePreviewPlainText(queuedTurnPreview(queued)),
       group: queuedReorderGroup(queued, Date.now(), queuedTurnOwnerCanMove(desktopApi, thread)),
       ...(queued.paused ? { paused: true } : {}),
     })),
+    [queuedTurns, desktopApi, thread],
+  );
+  const queuedReorder = useQueuedRowReorder({
+    rows: queuedReorderRows,
     onMove: (id, toIndex) => {
       const store = ownedComposerDraftStore;
       const scopeKey = composerScopeKey;
@@ -2305,7 +2311,13 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
                 desktopApi={desktopApi}
                 leading={queuedBandHasMovableRow ? (
                   queuedReorder.canMove(queued.id) ? (
-                    <QueuedRowGrip title={queued.title ?? queuedTurnPreview(queued)} />
+                    <QueuedRowGrip
+                      title={
+                        queuedReorderRows[index]?.title
+                        ?? queued.title
+                        ?? formatQueuedMessagePreviewPlainText(queuedTurnPreview(queued))
+                      }
+                    />
                   ) : (
                     <span className="composer__queued-grip composer__queued-grip--empty" aria-hidden="true" />
                   )
@@ -2385,7 +2397,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
                     queued.title ? "" : "composer__queued-text--raw",
                   ].filter(Boolean).join(" ")}
                 >
-                  {queued.title ?? queuedTurnPreview(queued)}
+                  {queued.title ?? <QueuedMessagePreview text={queuedTurnPreview(queued)} />}
                 </span>
               </QueuedMessageInspector>
             </div>
