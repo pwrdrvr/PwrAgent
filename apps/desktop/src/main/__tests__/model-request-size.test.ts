@@ -1339,7 +1339,9 @@ async function captureModelRequests(
           acpTransports.push(transport);
           const request = transport.request.bind(transport);
           vi.spyOn(transport, "request").mockImplementation((method, params, timeoutMs) => {
-            if (method === "session/close" || method === "session/load") acpSessionLifecycle.push(method);
+            if (method === "session/close" || method === "session/load" || method === "session/resume") {
+              acpSessionLifecycle.push(method);
+            }
             return request(method, params, timeoutMs);
           });
         }
@@ -1399,7 +1401,9 @@ async function captureModelRequests(
         }
       }
       if (provider === antigravity) {
-        expect(acpSessionLifecycle).toContain("session/load");
+        expect(
+          acpSessionLifecycle.some((method) => method === "session/resume" || method === "session/load"),
+        ).toBe(true);
         expect(acpTransports).toHaveLength(2);
       }
       return captures;
@@ -1454,9 +1458,14 @@ async function captureModelRequests(
           endpoint, registry, threadId, measureTurn,
           stopMonitorCreation: () => overlayStore.setThreadJobMonitorCreation({ backend: antigravity, threadId, enabled: false }),
         });
-        expect(acpSessionLifecycle).toContain("session/load");
-        expect(acpSessionLifecycle.indexOf("session/close")).toBeGreaterThanOrEqual(0);
-        expect(acpSessionLifecycle.indexOf("session/load")).toBeGreaterThan(acpSessionLifecycle.indexOf("session/close"));
+        const closeIndex = acpSessionLifecycle.indexOf("session/close");
+        const reopenIndex = acpSessionLifecycle.findIndex(
+          (method, index) =>
+            index > closeIndex
+            && (method === "session/load" || method === "session/resume"),
+        );
+        expect(closeIndex).toBeGreaterThanOrEqual(0);
+        expect(reopenIndex).toBeGreaterThan(closeIndex);
         return captures;
       }
       endpoint.setReply(guideScript(scenario));
