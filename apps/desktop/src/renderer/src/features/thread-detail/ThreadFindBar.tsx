@@ -358,10 +358,14 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
       cachedIsMatch = false;
       return cached;
     };
-    if (!resolveTarget()) {
+    const initialTarget = resolveTarget();
+    if (!initialTarget) {
       return;
     }
     landedSeedRef.current = seed;
+    // Cancel any already-queued bottom-follow frame before the landing loop's
+    // first RAF fires, so TranscriptList cannot snap back ahead of `tick`.
+    detachTranscriptBottomGlue(initialTarget);
     // Hold the match centered across the whole settling window. A heavily
     // paginated thread keeps reflowing in bursts for a couple seconds after the
     // match renders — older pages just prepended, collapsed turn groups and
@@ -398,9 +402,7 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
       }
       const target = resolveTarget();
       if (target) {
-        if (frame === 0) {
-          detachTranscriptBottomGlue(target);
-        }
+        detachTranscriptBottomGlue(target);
         target.scrollIntoView({ block: "center", behavior: "auto" });
       }
       frame += 1;
