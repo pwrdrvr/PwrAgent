@@ -60,6 +60,7 @@ import {
 import { removeTempRoot } from "./temp-root-cleanup";
 import { tolerateTransientRpcFailure } from "./transient-rpc-poll";
 import { registerMainProcessTiming } from "./electron-test";
+import { observeImageBoundary } from "./image-boundary-observer";
 import { configureReplayCodexDiscovery } from "./replay-codex-discovery";
 
 const fixtureDir = path.dirname(fileURLToPath(import.meta.url));
@@ -615,6 +616,9 @@ async function finishElectronLaunch(args: {
   // `expect` polling has its own budget entirely.
   electronApp.context().setDefaultTimeout(20_000);
 
+  const confirmImageProbe = observeImageBoundary(
+    electronApp.context(), launchId, process.env.PWRAGENT_CI_IMAGE_BOUNDARY_LOG,
+  );
   const window = await electronApp.firstWindow();
 
   await waitForRendererReady({
@@ -626,6 +630,7 @@ async function finishElectronLaunch(args: {
     window,
   });
 
+  if (confirmImageProbe) await confirmImageProbe(window);
   if (params.windowSize) {
     await applyRendererViewport({
       electronApp,

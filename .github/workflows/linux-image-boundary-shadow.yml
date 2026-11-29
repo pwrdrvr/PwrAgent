@@ -1,0 +1,193 @@
+name: Linux image attachment boundary experiment
+
+on:
+  push:
+    branches: [experiment/ci-image-boundary-runtime-shadow]
+
+permissions:
+  contents: read
+
+jobs:
+  full:
+    name: Full Linux E2E (${{ matrix.variant }}, lane ${{ matrix.lane }})
+    if: github.repository == 'pwrdrvr/PwrAgent'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [base, shared-webp, intake-gif-only]
+        lane: [1, 2, 3, 4]
+    env:
+      PWRAGENT_E2E_SKIP_A11Y: "1"
+      PWTEST_SHARD_WEIGHTS: "86:75:65:107"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Node.js and dependencies
+        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        with:
+          node-version: "^24.22.1"
+          cache-electron: "true"
+      - name: Install Linux window manager
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y openbox x11-utils
+      - name: Prepare instrumented source
+        continue-on-error: true
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: node .github/experiments/image-boundary/prepare.mjs "$VARIANT" "$RUNNER_TEMP/image-boundary"
+      - name: Run all assigned Linux replay cases
+        id: replay
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          PWRAGENT_CI_IMAGE_BOUNDARY_LOG: ${{ runner.temp }}/image-boundary/events.jsonl
+          PWRAGENT_CI_TEST_REPORT: ${{ runner.temp }}/image-boundary/report.json
+          LANE: ${{ matrix.lane }}
+        run: |
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24 -noreset" \
+            bash .github/scripts/run-linux-desktop-e2e.sh --shard="$LANE/4" --retries=0
+      - name: Archive the full replay evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: image-${{ matrix.variant }}-${{ matrix.lane }}
+          path: ${{ runner.temp }}/image-boundary/
+          if-no-files-found: error
+          retention-days: 7
+
+  plan:
+    name: Verify runtime coverage and derive shadow lists
+    runs-on: ubuntu-latest
+    needs: full
+    outputs:
+      mode: ${{ steps.scheme.outputs.mode }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Node.js and dependencies
+        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        with:
+          node-version: "^24.22.1"
+          cache-electron: "true"
+      - name: Run fail-closed selector oracles
+        run: node --test .github/experiments/image-boundary/plan.test.mjs
+      - name: Collect the ordinary Linux Playwright inventory
+        env:
+          PWRAGENT_E2E_SKIP_A11Y: "1"
+          PWRAGENT_IMAGE_INVENTORY: ${{ runner.temp }}/image-inventory.json
+        run: >-
+          pnpm --filter @pwragent/desktop exec playwright test -c playwright.config.ts
+          --list --reporter=../../.github/experiments/image-boundary/inventory.mjs
+      - name: Download the four baseline lanes
+        uses: actions/download-artifact@v8
+        with:
+          pattern: image-base-*
+          path: ${{ runner.temp }}/image-full
+      - name: Derive lists from recorded calls
+        id: scheme
+        run: >-
+          node .github/experiments/image-boundary/plan.mjs
+          "$RUNNER_TEMP/image-full" "$RUNNER_TEMP/image-inventory.json" "$RUNNER_TEMP/image-plan"
+      - name: Archive the coverage map and proposed lists
+        uses: actions/upload-artifact@v7
+        with:
+          name: image-plan
+          path: ${{ runner.temp }}/image-plan/
+          if-no-files-found: error
+          retention-days: 7
+
+  shadow:
+    name: Shadow Linux E2E (${{ matrix.boundary }}, ${{ matrix.revision }})
+    runs-on: ubuntu-latest
+    needs: plan
+    if: needs.plan.outputs.mode == 'shadow'
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        boundary: [shared-webp, intake-gif-only]
+        revision: [green, historical]
+    env:
+      PWRAGENT_E2E_SKIP_A11Y: "1"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Node.js and dependencies
+        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        with:
+          node-version: "^24.22.1"
+          cache-electron: "true"
+      - name: Install Linux window manager
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y openbox x11-utils
+      - name: Download the verified proposed lists
+        uses: actions/download-artifact@v8
+        with:
+          name: image-plan
+          path: ${{ runner.temp }}/image-plan
+      - name: Prepare the matching instrumented source
+        env:
+          VARIANT: ${{ matrix.revision == 'green' && 'base' || matrix.boundary }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$(node -p 'require(process.argv[1]).revision' "$RUNNER_TEMP/image-plan/plan.json")"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$(node -p 'require(process.argv[1]).tree' "$RUNNER_TEMP/image-plan/plan.json")"
+          node .github/experiments/image-boundary/prepare.mjs "$VARIANT" "$RUNNER_TEMP/image-boundary"
+      - name: Run the candidate replay list
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          PWRAGENT_CI_IMAGE_BOUNDARY_LOG: ${{ runner.temp }}/image-boundary/events.jsonl
+          PWRAGENT_CI_TEST_REPORT: ${{ runner.temp }}/image-boundary/report.json
+          BOUNDARY: ${{ matrix.boundary }}
+        run: |
+          xvfb-run --auto-servernum --server-args="-screen 0 1920x1080x24 -noreset" \
+            bash .github/scripts/run-linux-desktop-e2e.sh \
+            --test-list "$RUNNER_TEMP/image-plan/$BOUNDARY.txt" --retries=0
+      - name: Archive the candidate replay evidence
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: image-shadow-${{ matrix.boundary }}-${{ matrix.revision }}
+          path: ${{ runner.temp }}/image-boundary/
+          if-no-files-found: error
+          retention-days: 7
+
+  compare:
+    name: Compare full and candidate replays
+    runs-on: ubuntu-latest
+    needs: [full, plan, shadow]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Node.js and dependencies
+        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        with:
+          node-version: "^24.22.1"
+          cache-electron: "true"
+      - name: Download full and candidate replay artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: image-*
+          path: ${{ runner.temp }}/image-results
+      - name: Verify coverage and historical sensitivity
+        run: |
+          root="$RUNNER_TEMP/image-results"
+          node .github/experiments/image-boundary/compare.mjs \
+            "$root" "$root/image-plan/plan.json" "$root" "$root/comparison.json"
+      - name: Archive the comparison
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: image-comparison
+          path: ${{ runner.temp }}/image-results/comparison.json
+          if-no-files-found: error
+          retention-days: 7
