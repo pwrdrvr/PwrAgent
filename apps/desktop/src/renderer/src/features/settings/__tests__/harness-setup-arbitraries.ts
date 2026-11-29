@@ -15,6 +15,12 @@ import type { CodexLoginObservation } from "../harness-setup-status";
 /** Synthetic provider reports for the harness Setup property tests. */
 
 export const AUTH_ERROR = "json-rpc error (-32000): Authentication required: no auth method id provided";
+export const KIMI_AUTH_ERROR = "json-rpc error (-32000): Authentication required";
+export const QWEN_AUTH_ERROR =
+  'json-rpc error (-32000): Authentication required: Use Qwen Code CLI to authenticate first.: {"authMethods":[{"id":"openai","name":"Use OpenAI API key"}]}';
+export const GEMINI_AUTH_ERROR = "json-rpc error (-32000): Gemini API key is missing or not configured.";
+export const GEMINI_CONSUMER_UNSUPPORTED =
+  "Google ended Gemini CLI access for consumer Google accounts. Set up Antigravity in AI Providers, or run /auth in Gemini CLI to switch to an eligible Code Assist Standard or Enterprise account or a paid Gemini API key. After switching, click Check again in Setup.";
 
 export type CodexSnapshot = DesktopSettingsSnapshot["models"]["codex"];
 
@@ -49,9 +55,29 @@ export const acpEntryArb: fc.Arbitrary<AcpAgentSettingsEntry> = fc.record({
   ),
   activeCommand: maybe(fc.constantFrom("/usr/bin/agent", "/Users/me/bin/agent")),
   version: maybe(fc.constantFrom("1.0.0", "0.42.0")),
-  lastDiscoveryError: maybe(fc.constantFrom(AUTH_ERROR, "Request timed out", "previous probe failed")),
-  lastError: maybe(fc.constantFrom(AUTH_ERROR, "could not verify ACP support")),
-  unavailableReason: maybe(fc.constantFrom(AUTH_ERROR, "Sign in with Google to use this agent.")),
+  lastDiscoveryError: maybe(fc.constantFrom(
+    AUTH_ERROR,
+    KIMI_AUTH_ERROR,
+    QWEN_AUTH_ERROR,
+    GEMINI_AUTH_ERROR,
+    "Request timed out",
+    "previous probe failed",
+  )),
+  lastError: maybe(fc.constantFrom(
+    AUTH_ERROR,
+    KIMI_AUTH_ERROR,
+    QWEN_AUTH_ERROR,
+    GEMINI_AUTH_ERROR,
+    "could not verify ACP support",
+  )),
+  unavailableReason: maybe(fc.constantFrom(
+    AUTH_ERROR,
+    KIMI_AUTH_ERROR,
+    QWEN_AUTH_ERROR,
+    GEMINI_AUTH_ERROR,
+    GEMINI_CONSUMER_UNSUPPORTED,
+    "Sign in with Google to use this agent.",
+  )),
   lastDiscoveredAt: maybe(fc.integer({ min: 1, max: 2_000_000_000_000 })),
   rejectedInstances: maybe(fc.array(rejectedArb, { maxLength: 2 })),
   incompatibleInstances: maybe(fc.array(rejectedArb, { maxLength: 1 })),

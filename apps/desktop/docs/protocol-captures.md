@@ -440,6 +440,26 @@ links them; with several untied launches it shows no line. Grok's
 `duration_ms`), so Grok workers have no activity line. Raw capture (ignored):
 `apps/desktop/.local/protocol-captures/antigravity-subagent-activity/capture.json`.
 
+### ACP authentication refusals (Grok, Kimi Code, Qwen Code, Gemini CLI)
+
+The November 28, 2026 macOS captures ran each CLI in an isolated empty `HOME`
+and disposable `cwd` with no provider API keys in the environment:
+
+| Agent | Build | CLI sign-in | `session/new` refusal over ACP |
+| --- | --- | --- | --- |
+| Grok | `1.0.92` | `grok login` (`--oauth` or `--device-auth`) | JSON-RPC `-32000`, `Authentication required`, `data: "no auth method id provided"` |
+| Kimi Code | `2.1.0` | `kimi login` (device-code flow; also advertised in `initialize.authMethods[0]._meta["terminal-auth"]`) | JSON-RPC `-32000`, `Authentication required` |
+| Qwen Code | `0.26.1` | Interactive TUI only (`qwen`, then `/auth`; `qwen auth` prints `qwen auth has been removed`) | JSON-RPC `-32000`, `Authentication required: Use Qwen Code CLI to authenticate first.` with `data.authMethods` |
+| Gemini CLI | `0.70.0` | Interactive TUI only (`gemini`, then `/auth`; no `login`/`auth` subcommand) | JSON-RPC `-32000`, `Gemini API key is missing or not configured.` when unconfigured (also `RequestError.authRequired()` → `-32000`, `Authentication required.`) |
+
+PwrAgent's Settings Setup checklist offers a copyable terminal login command
+only for CLIs with a standalone login command (Grok and Kimi Code), and shows
+TUI `/auth` instructions without a command box for CLIs that sign in only
+inside their interactive TUI (Gemini CLI and Qwen Code). Gemini CLI's separate
+consumer-account refusal (`This client is no longer supported for Gemini Code
+Assist for individuals.`) keeps its existing `Action required` message. Raw
+captures (ignored): `apps/desktop/.local/protocol-captures/acp-auth-refusals/`.
+
 ## Capturing Codex Account Protocol
 
 `scripts/capture-codex-usage-protocol.ts` records a complete Codex App Server

@@ -8,7 +8,7 @@ import {
 } from "@pwragent/shared/contracts/settings";
 import { formatFilesystemPath } from "@pwragent/shared/path-display";
 import type { ManagedRuntimeProgress } from "../../../../shared/managed-runtime-progress";
-import { acpRelativeTime, grokSignInRequired } from "./acp-agent-copy";
+import { acpRelativeTime, acpSignInGuidance } from "./acp-agent-copy";
 import { describeCommandDiscoveryFailure } from "./command-discovery-failure";
 import type { SettingsChipTone } from "./SettingsLayout";
 
@@ -50,6 +50,7 @@ export type HarnessSetupAction =
   | "sign-in"
   | "sign-in-again"
   | "terminal-sign-in"
+  | "tui-sign-in"
   | "check"
   | "manage-account";
 
@@ -436,7 +437,8 @@ export function acpSetupStatus(
       ? runtimeFacts(entry.version, entry.activeCommand, acpOrigin(entry))
       : entry.version ? [`v${entry.version}`] : [],
   };
-  if (grokSignInRequired(entry)) {
+  const signIn = acpSignInGuidance(entry);
+  if (signIn) {
     return status(
       { label: "Sign-in required", tone: "warn", dot: "warn", navChip: "sign in" },
       [
@@ -444,9 +446,9 @@ export function acpSetupStatus(
         {
           id: "account",
           state: "next",
-          label: "Sign in from a terminal",
-          detail: `${entry.name} signs in to your xAI account from its own CLI. Run this in a terminal, finish in the browser it opens, then check again.`,
-          action: "terminal-sign-in",
+          label: signIn.stepLabel,
+          detail: signIn.detail(entry.name),
+          action: signIn.kind === "terminal-command" ? "terminal-sign-in" : "tui-sign-in",
         },
         readyWaiting(2),
       ],
