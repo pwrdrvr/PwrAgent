@@ -66,6 +66,8 @@ export function FactoryDecisionDrawer(props: {
             : "GitHub did not confirm this selection."}</p>
       ) : null}
 
+      {run?.triage ? <TriageSummarySection run={run} /> : null}
+
       {run?.seats ? (
         <ApprovalGateSection
           run={run}
@@ -165,6 +167,60 @@ export function FactoryDecisionDrawer(props: {
     setNavigationError("");
     void props.openThread(reference).catch(() => setNavigationError("Could not open the evidence thread."));
   }
+}
+
+function TriageSummarySection({ run }: { run: FactoryRun }) {
+  const triage = run.triage;
+  if (!triage) return null;
+  const probEntries = Object.entries(triage.probabilities);
+  return (
+    <section className="factory-drawer-section" aria-label="Triage">
+      <div className="factory-timeline-header">
+        <h3>Jev triage</h3>
+        <span className="factory-context">
+          Route: <code>{triage.route}</code>
+          {triage.overriddenBySensitive ? ` (overrode ${triage.rawRoute})` : ""}
+        </span>
+      </div>
+      <dl className="factory-revisions">
+        <div><dt>Kind</dt><dd><code>{triage.kind}</code></dd></div>
+        <div><dt>Sensitive</dt><dd><code>{triage.sensitive}</code></dd></div>
+        <div>
+          <dt>Spec needed</dt>
+          <dd>
+            <code>{triage.specNeeded.toFixed(2)}</code> (threshold {run.policy.triage.specNeededThreshold.toFixed(2)})
+          </dd>
+        </div>
+        {triage.duplicateOf !== "none" ? (
+          <div><dt>Duplicate of</dt><dd><code>{triage.duplicateOf}</code></dd></div>
+        ) : null}
+        {triage.labelWritten ? (
+          <div><dt>Label written</dt><dd><code>{triage.labelWritten}</code></dd></div>
+        ) : null}
+      </dl>
+      {probEntries.length > 0 ? (
+        <details className="factory-revisions-fold">
+          <summary>Logged probabilities</summary>
+          <dl className="factory-revisions">
+            {probEntries.map(([question, dist]) => (
+              <div key={question}>
+                <dt>{question}</dt>
+                <dd>
+                  <code>
+                    {Object.entries(dist)
+                      .sort(([, a], [, b]) => b - a)
+                      .slice(0, 4)
+                      .map(([opt, prob]) => `${opt}=${prob.toFixed(2)}`)
+                      .join(" ")}
+                  </code>
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </details>
+      ) : null}
+    </section>
+  );
 }
 
 function ApprovalGateSection(props: {

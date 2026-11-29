@@ -4,6 +4,7 @@ import {
   type FactoryAutopilotStore,
   type FactoryAutopilotTransitionResult,
 } from "@pwragent/owner-core/factory-autopilot-engine";
+import { collectIntakeItems } from "@pwragent/owner-core/factory-autopilot-triage";
 import { defaultFactoryPolicy, parseFactoryPolicy, type ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import type {
   FactoryAutopilotCommand,
@@ -356,6 +357,92 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
         sensitiveMatches,
       };
     }
+    case "ingest_intake": {
+      const repository = requireText(input.repository, "repository", 256);
+      const parseStringArray = (val: unknown) =>
+        Array.isArray(val) ? val.filter((v): v is string => typeof v === "string" && v.length <= 128).slice(0, 50) : [];
+      const linearIssues = Array.isArray(input.linearIssues)
+        ? input.linearIssues.slice(0, 100).map((raw) => {
+          const item = asRecord(raw);
+          return {
+            id: requireText(item.id, "linear issue id", 128),
+            referenceLabel: requireText(item.referenceLabel, "referenceLabel", 64),
+            title: requireText(item.title, "title", 512),
+            body: typeof item.body === "string" ? item.body.slice(0, 8192) : "",
+            labels: parseStringArray(item.labels),
+            teamKey: optionalText(item.teamKey, 64),
+            url: optionalText(item.url, 1024),
+          };
+        })
+        : undefined;
+      const githubIssues = Array.isArray(input.githubIssues)
+        ? input.githubIssues.slice(0, 100).map((raw) => {
+          const item = asRecord(raw);
+          const number = item.number;
+          if (typeof number !== "number" || !Number.isSafeInteger(number) || number <= 0) {
+            throw new Error("Invalid GitHub issue number.");
+          }
+          return {
+            id: requireText(item.id, "github issue id", 128),
+            referenceLabel: requireText(item.referenceLabel, "referenceLabel", 64),
+            title: requireText(item.title, "title", 512),
+            body: typeof item.body === "string" ? item.body.slice(0, 8192) : "",
+            labels: parseStringArray(item.labels),
+            repositoryId: requireText(item.repositoryId, "repositoryId", 256),
+            number,
+            url: optionalText(item.url, 1024),
+          };
+        })
+        : undefined;
+      const redMainRuns = Array.isArray(input.redMainRuns)
+        ? input.redMainRuns.slice(0, 50).map((raw) => {
+          const item = asRecord(raw);
+          return {
+            repository: optionalText(item.repository, 256) ?? repository,
+            workflowName: requireText(item.workflowName, "workflowName", 256),
+            runId: requireText(item.runId, "runId", 128),
+            title: optionalText(item.title, 512),
+            url: optionalText(item.url, 1024),
+          };
+        })
+        : undefined;
+      return { action: "ingest_intake", projectKey, repository, linearIssues, githubIssues, redMainRuns };
+    }
+    case "triage_completed": {
+      const rawRes = asRecord(input.result);
+      const route = rawRes.route === "agent-ready" || rawRes.route === "needs-human" || rawRes.route === "unclear" || rawRes.route === "duplicate"
+        ? rawRes.route : "unclear";
+      const rawRoute = rawRes.rawRoute === "agent-ready" || rawRes.rawRoute === "needs-human" || rawRes.rawRoute === "unclear" || rawRes.rawRoute === "duplicate"
+        ? rawRes.rawRoute : route;
+      const kind = rawRes.kind === "question" || rawRes.kind === "bug" || rawRes.kind === "feature" || rawRes.kind === "chore"
+        ? rawRes.kind : "bug";
+      const sensitive = rawRes.sensitive === "auth" || rawRes.sensitive === "permissions" || rawRes.sensitive === "payments"
+        || rawRes.sensitive === "pii" || rawRes.sensitive === "migration" || rawRes.sensitive === "infra" || rawRes.sensitive === "secrets"
+        ? rawRes.sensitive : "none";
+      return {
+        action: "triage_completed",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        result: {
+          route,
+          rawRoute,
+          kind,
+          sensitive,
+          specNeeded: typeof rawRes.specNeeded === "number" && Number.isFinite(rawRes.specNeeded) ? rawRes.specNeeded : 0.5,
+          duplicateOf: optionalText(rawRes.duplicateOf, 128) ?? "none",
+          answerOnly: typeof rawRes.answerOnly === "number" && Number.isFinite(rawRes.answerOnly) ? rawRes.answerOnly : undefined,
+          overriddenBySensitive: Boolean(rawRes.overriddenBySensitive),
+          probabilities: rawRes.probabilities && typeof rawRes.probabilities === "object" && !Array.isArray(rawRes.probabilities)
+            ? rawRes.probabilities as Record<string, Record<string, number>>
+            : {},
+          candidates: Array.isArray(rawRes.candidates)
+            ? rawRes.candidates.filter((c): c is string => typeof c === "string").slice(0, 20)
+            : [],
+          triagedAt: typeof rawRes.triagedAt === "number" ? rawRes.triagedAt : Date.now(),
+          labelWritten: optionalText(rawRes.labelWritten, 64),
+        },
+      };
+    }
     default:
       throw new Error(`Unsupported Factory Autopilot action: ${action}`);
   }
@@ -595,6 +682,45 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
           score: parsed.score,
           jevMissing: parsed.jevMissing,
           sensitiveMatches: parsed.sensitiveMatches,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "ingest_intake": {
+        requireLease();
+        const { policy, warnings } = await readPolicy(parsed.projectKey);
+        knownProjects.set(parsed.projectKey, { repository: parsed.repository });
+        const items = collectIntakeItems({
+          policy,
+          repository: parsed.repository,
+          linearIssues: parsed.linearIssues?.map((issue) => ({ ...issue, provider: "linear" as const })),
+          githubIssues: parsed.githubIssues?.map((issue) => ({ ...issue, provider: "github" as const })),
+          redMainRuns: parsed.redMainRuns,
+        });
+        for (const item of items) {
+          engine.startIssueRun({
+            projectKey: parsed.projectKey,
+            repository: parsed.repository,
+            source: item.source,
+            title: item.title,
+            policy,
+          });
+        }
+        return engine.readProjectSnapshot({
+          projectKey: parsed.projectKey,
+          repository: parsed.repository,
+          policy,
+          policyWarnings: warnings,
+        });
+      }
+
+      case "triage_completed": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "triage_completed",
+          result: parsed.result,
           at: now(),
         }, guards);
         if (transition.changed) await options.onTransition?.(transition);

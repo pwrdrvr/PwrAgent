@@ -256,3 +256,71 @@ it("keeps Factory Autopilot Slice 3 seat assessment and enqueue writes bounded",
     writes,
   });
 });
+
+it("keeps Factory Autopilot Slice 4 intake and triage writes bounded with zero writes on duplicate intake polls", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-autopilot-intake-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const store = new SqliteFactoryAutopilotStore(db);
+  let clock = 1_790_000_000_000;
+  const engine = new FactoryAutopilotEngine(store, { now: () => ++clock });
+  const basePolicy = defaultFactoryPolicy({
+    ref: "refs/remotes/origin/main",
+    commitOid: "a".repeat(40),
+    found: true,
+  });
+  const policy = { ...basePolicy, autopilot: { ...basePolicy.autopilot, mode: "observe" as const } };
+  const projectKey = "directory:/example/aster";
+
+  const { writes } = await measureSqliteWrites(() => {
+    // 1. Start issue run (1 commit), then repeat 5 duplicate polls (0 commits).
+    const started = engine.startIssueRun({
+      projectKey,
+      repository: "northwind-labs/Aster",
+      source: { kind: "issue", workItem: { provider: "linear", id: "lin-1" }, referenceLabel: "PWR-301" },
+      title: "Fix retry timer",
+      policy,
+    });
+    for (let i = 0; i < 5; i += 1) {
+      engine.startIssueRun({
+        projectKey,
+        repository: "northwind-labs/Aster",
+        source: { kind: "issue", workItem: { provider: "linear", id: "lin-1" }, referenceLabel: "PWR-301" },
+        title: "Fix retry timer",
+        policy,
+      });
+    }
+    // 2. Apply triage completion (1 commit with observe entries).
+    engine.applyEvent(projectKey, started.run.id, {
+      kind: "triage_completed",
+      result: {
+        route: "agent-ready",
+        rawRoute: "agent-ready",
+        kind: "bug",
+        sensitive: "none",
+        specNeeded: 0.2,
+        duplicateOf: "none",
+        overriddenBySensitive: false,
+        probabilities: { route: { "agent-ready": 0.9 } },
+        candidates: [],
+        triagedAt: ++clock,
+      },
+      at: ++clock,
+    });
+  });
+
+  expect(writes.commits).toBe(2);
+  expectSqliteWriteBudget({
+    scenario: "factory-autopilot-intake-triage",
+    note: "One commit to create an intake issue run, zero commits for repeated intake polls, one commit to persist Jev triage result and observe entries.",
+    writes,
+  });
+});

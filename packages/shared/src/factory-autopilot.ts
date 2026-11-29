@@ -467,6 +467,43 @@ export type FactoryAutopilotCommand =
     score?: number;
     jevMissing?: boolean;
     sensitiveMatches?: Array<{ path: string; kind: string }>;
+  }
+  | {
+    action: "ingest_intake";
+    projectKey: string;
+    repository: string;
+    linearIssues?: Array<{
+      id: string;
+      referenceLabel: string;
+      title: string;
+      body: string;
+      labels: string[];
+      teamKey?: string;
+      url?: string;
+    }>;
+    githubIssues?: Array<{
+      id: string;
+      referenceLabel: string;
+      title: string;
+      body: string;
+      labels: string[];
+      repositoryId: string;
+      number: number;
+      url?: string;
+    }>;
+    redMainRuns?: Array<{
+      repository: string;
+      workflowName: string;
+      runId: string;
+      title?: string;
+      url?: string;
+    }>;
+  }
+  | {
+    action: "triage_completed";
+    projectKey: string;
+    runId: string;
+    result: FactoryTriageResult;
   };
 
 /**

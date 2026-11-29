@@ -13,6 +13,14 @@ import {
   type FactoryRunEvent,
 } from "../factory-autopilot-engine";
 import { defaultFactoryPolicy, evaluateSeats, parseFactoryPolicy } from "../factory-policy";
+import {
+  buildJevTriageRequest,
+  collectIntakeItems,
+  findDuplicateCandidates,
+  resolveJevTriageResponse,
+  TRIAGE_ROUTES,
+  TRIAGE_SENSITIVE_AREAS,
+} from "../factory-autopilot-triage";
 
 const SOURCE = {
   ref: "refs/remotes/origin/main",
@@ -680,5 +688,79 @@ describe("FactoryAutopilotEngine model properties", () => {
         }
       },
     ), { numRuns: 50 });
+  });
+
+  it("Slice 4 property: sensitive area always forces needs-human and Jev cannot invent duplicate IDs", () => {
+    const nonNoneSensitive = fc.constantFrom(...TRIAGE_SENSITIVE_AREAS.filter((area) => area !== "none"));
+    fc.assert(fc.property(
+      fc.constantFrom(...TRIAGE_ROUTES),
+      nonNoneSensitive,
+      fc.string({ minLength: 3, maxLength: 16 }),
+      (rawRoute, sensitiveArea, inventedId) => {
+        const policy = makePolicy("enforce");
+        const candidates = ["PWR-10", "PWR-11"];
+        const resolved = resolveJevTriageResponse({
+          answers: {
+            route: { choice: rawRoute, probabilities: { [rawRoute]: 0.91 } },
+            kind: { choice: "bug", probabilities: { bug: 0.95 } },
+            sensitive: { choice: sensitiveArea, probabilities: { [sensitiveArea]: 0.88 } },
+            spec_needed: { value: 0.12 },
+            duplicate_of: { choice: candidates.includes(inventedId) ? "INVENTED-999" : inventedId },
+          },
+          candidateIds: candidates,
+          policy,
+          now: 2000,
+        });
+        expect(resolved.route).toBe("needs-human");
+        expect(resolved.overriddenBySensitive).toBe(true);
+        expect(resolved.duplicateOf).toBe("none");
+        expect(resolved.probabilities.route?.[rawRoute]).toBe(0.91);
+        expect(resolved.probabilities.sensitive?.[sensitiveArea]).toBe(0.88);
+      },
+    ), { numRuns: 40 });
+  });
+
+  it("Slice 4 property: duplicate_of is omitted when deterministic search returns no candidates, and intake filters by label and redMain", () => {
+    const policy = makePolicy("enforce");
+    const emptyReq = buildJevTriageRequest({
+      reference: "PWR-200",
+      title: "Fix sidebar scrolling",
+      body: "Scroll jumps on wheel",
+      candidates: [],
+    });
+    expect("duplicate_of" in emptyReq.questions).toBe(false);
+
+    const dupCandidates = findDuplicateCandidates(
+      { id: "PWR-200", title: "Fix sidebar scroll jump on trackpad wheel", body: "Scrolling jumps in thread list" },
+      [
+        { id: "PWR-200", title: "Fix sidebar scroll jump on trackpad wheel" },
+        { id: "PWR-150", title: "Sidebar scroll jump on wheel in thread list" },
+        { id: "PWR-151", title: "Add dark theme icon" },
+      ],
+    );
+    expect(dupCandidates.map((c) => c.id)).toEqual(["PWR-150"]);
+
+    const withDupReq = buildJevTriageRequest({
+      reference: "PWR-200",
+      title: "Fix sidebar scroll jump",
+      body: "",
+      candidates: dupCandidates,
+    });
+    expect(withDupReq.questions.duplicate_of).toMatchObject({
+      type: "choice",
+      choices: ["PWR-150", "none"],
+    });
+
+    const intake = collectIntakeItems({
+      policy: { ...policy, intake: { label: "factory", linearTeam: "PWR", redMain: false } },
+      repository: "org/repo",
+      linearIssues: [
+        { provider: "linear", id: "1", referenceLabel: "PWR-1", title: "Labeled", body: "", labels: ["factory"], teamKey: "PWR" },
+        { provider: "linear", id: "2", referenceLabel: "PWR-2", title: "Unlabeled", body: "", labels: ["bug"], teamKey: "PWR" },
+        { provider: "linear", id: "3", referenceLabel: "OPS-1", title: "Wrong team", body: "", labels: ["factory"], teamKey: "OPS" },
+      ],
+      redMainRuns: [{ repository: "org/repo", workflowName: "CI", runId: "999" }],
+    });
+    expect(intake.map((item) => item.title)).toEqual(["Labeled"]);
   });
 });
