@@ -7,6 +7,7 @@ import {
   type FactoryObserveSummary,
   type FactoryObserveSummaryRow,
   type FactoryPolicy,
+  type FactoryReviewComment,
   type FactoryRiskBand,
   type FactoryRun,
   type FactoryRunSource,
@@ -14,14 +15,35 @@ import {
   type FactoryTriageResult,
   type FactoryVerificationEvidence,
 } from "@pwragent/shared/factory-autopilot";
+import {
+  buildStewardUndoNote,
+  deduplicateReviewFindings,
+  type FactoryReviewFindingInput,
+} from "./factory-autopilot-review";
 import { evaluateSeats } from "./factory-policy";
 
 export type FactoryAutopilotSideEffect =
   | { kind: "start_spec"; runId: string }
   | { kind: "start_builder"; runId: string }
   | { kind: "start_verifier"; runId: string; headOid: string; commands: string[]; uiPaths: string[] }
-  | { kind: "start_review"; runId: string; headOid: string; round: number; diffScope: "full_diff" | "new_diff" }
-  | { kind: "start_auto_fix"; runId: string; headOid: string; round: number; findingKeys: string[] }
+  | {
+    kind: "start_review";
+    runId: string;
+    headOid: string;
+    previousHeadOid?: string;
+    round: number;
+    diffScope: "full_diff" | "new_diff";
+    postedFindingKeys: string[];
+  }
+  | {
+    kind: "start_auto_fix";
+    runId: string;
+    headOid: string;
+    round: number;
+    findingKeys: string[];
+    findings: Array<{ key: string; path?: string; line?: number; severity: "blocker" | "important" | "nit"; summary: string }>;
+    comments: FactoryReviewComment[];
+  }
   | { kind: "enqueue"; runId: string; prNumber: number; headOid: string; baseOid?: string };
 
 export interface FactoryAutopilotStore {
@@ -110,9 +132,15 @@ export type FactoryRunEvent =
     kind: "review_completed";
     headOid: string;
     reviewId: string;
-    findings: Array<{ key: string; severity: "blocker" | "important" | "nit"; summary: string }>;
+    findings: FactoryReviewFindingInput[];
     threadRef?: string;
     spendUsd?: number;
+    at: number;
+  }
+  | {
+    kind: "review_comments_observed";
+    headOid: string;
+    comments: FactoryReviewComment[];
     at: number;
   }
   | {
@@ -120,7 +148,7 @@ export type FactoryRunEvent =
     previousHeadOid?: string;
     headOid: string;
     summary: string;
-    undoNote: string;
+    undoNote?: string;
     threadRef?: string;
     spendUsd?: number;
     at: number;
@@ -788,19 +816,27 @@ export function reduceFactoryRun(
       }
 
       const nextRound = Math.min(next.review.maxRounds, next.review.round + 1);
-      const postedSet = new Set(next.review.postedFindingKeys);
-      const newFindings = event.findings.filter((finding) => !postedSet.has(finding.key));
-      for (const finding of newFindings) postedSet.add(finding.key);
+      const { fresh: newFindings, allPostedKeys } = deduplicateReviewFindings(
+        event.findings,
+        next.review.postedFindingKeys,
+      );
       const openBlockers = newFindings.filter((f) => f.severity === "blocker" || f.severity === "important").length;
+      const diffScope: "full_diff" | "new_diff" = nextRound > 1
+        && next.policy.review.laterRounds === "new_diff"
+        && Boolean(next.review.lastReviewedHeadOid)
+        && next.review.lastReviewedHeadOid !== event.headOid
+        ? "new_diff"
+        : "full_diff";
 
       next.review = {
         ...next.review,
         round: nextRound,
         lastReviewedHeadOid: event.headOid,
         lastReviewId: event.reviewId,
-        postedFindingKeys: [...postedSet],
+        lastReviewDiffScope: diffScope,
+        postedFindingKeys: allPostedKeys,
         openBlockers,
-        settled: openBlockers === 0,
+        settled: openBlockers === 0 && (next.review.pendingComments?.length ?? 0) === 0,
         roundCapHit: openBlockers > 0 && nextRound >= next.review.maxRounds,
       };
 
@@ -813,7 +849,7 @@ export function reduceFactoryRun(
           ? `Review round ${nextRound} settled`
           : `Review round ${nextRound} of ${next.review.maxRounds}: ${openBlockers} finding${openBlockers === 1 ? "" : "s"}`,
         detail: openBlockers === 0
-          ? "No open blockers at current head"
+          ? diffScope === "new_diff" ? "No open blockers on new diff" : "No open blockers at current head"
           : newFindings.map((f) => f.summary).slice(0, 3).join(" · "),
         threadRef: event.threadRef,
         evidenceRef: event.headOid,
@@ -838,6 +874,7 @@ export function reduceFactoryRun(
           );
           return finalize(current, next, effects, observeEntries, event.at);
         }
+        const pendingComments = next.review.pendingComments ?? [];
         if (mode === "enforce" && checkCapsBeforeAction(event.at)) {
           next.stage = "review";
           next.status = "active";
@@ -849,6 +886,8 @@ export function reduceFactoryRun(
             headOid: event.headOid,
             round: nextRound,
             findingKeys: newFindings.map((f) => f.key),
+            findings: newFindings,
+            comments: pendingComments,
           });
         } else {
           next.stage = "review";
@@ -868,14 +907,100 @@ export function reduceFactoryRun(
       return finalize(current, next, effects, observeEntries, event.at);
     }
 
+    case "review_comments_observed": {
+      if (isStopped() || !next.headOid || event.headOid !== next.headOid) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      const addressed = new Set(next.review.addressedCommentIds ?? []);
+      const existingPending = new Set((next.review.pendingComments ?? []).map((comment) => comment.id));
+      const freshComments = event.comments.filter((comment) =>
+        comment.id.trim().length > 0 && !addressed.has(comment.id) && !existingPending.has(comment.id));
+      if (freshComments.length === 0) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      const humanCount = freshComments.filter((comment) => comment.authorKind === "human").length;
+      const botCount = freshComments.length - humanCount;
+      const allPending = [...(next.review.pendingComments ?? []), ...freshComments];
+      next.review = {
+        ...next.review,
+        pendingComments: allPending,
+        settled: false,
+      };
+      const summaryParts: string[] = [];
+      if (humanCount > 0) summaryParts.push(`${humanCount} human`);
+      if (botCount > 0) summaryParts.push(`${botCount} bot`);
+      const commentSummary = `${freshComments.length} review comment${freshComments.length === 1 ? "" : "s"} (${summaryParts.join(", ")})`;
+
+      if (next.review.round >= next.review.maxRounds) {
+        next.stage = "review";
+        next.status = "needs_you";
+        next.activeRole = undefined;
+        next.blockerKind = "round_cap";
+        next.blockerReason = `Round cap: ${next.review.maxRounds} rounds reached with ${commentSummary}`;
+        next.review.roundCapHit = true;
+        recordObserve(
+          "stop_round_cap",
+          `round_cap:comments:${event.headOid}`,
+          `Stop at round ${next.review.maxRounds}`,
+          next.blockerReason,
+          event.at,
+        );
+        return finalize(current, next, effects, observeEntries, event.at);
+      }
+
+      if (mode === "enforce" && checkCapsBeforeAction(event.at)) {
+        const nextRound = Math.max(1, next.review.round);
+        next.stage = "review";
+        next.status = "active";
+        next.activeRole = "Steward";
+        next.activeSummary = `Answering ${commentSummary}`;
+        next.review.addressedCommentIds = [...addressed, ...freshComments.map((comment) => comment.id)];
+        effects.push({
+          kind: "start_auto_fix",
+          runId: next.id,
+          headOid: event.headOid,
+          round: nextRound,
+          findingKeys: [],
+          findings: [],
+          comments: allPending,
+        });
+      } else if (mode === "observe") {
+        recordObserve(
+          "start_review",
+          `comments:${event.headOid}:${freshComments.map((c) => c.id).sort().join(",")}`,
+          `Steward answer ${commentSummary}`,
+          freshComments.map((comment) => `${comment.author}: ${comment.body.slice(0, 60)}`).join(" · "),
+          event.at,
+        );
+        next.stage = "review";
+        next.status = "waiting";
+        next.activeRole = undefined;
+        next.activeSummary = `Would answer ${commentSummary}`;
+      } else {
+        next.stage = "review";
+        next.status = "needs_you";
+        next.activeRole = undefined;
+        next.blockerKind = "review_blocked";
+        next.blockerReason = commentSummary;
+      }
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
     case "steward_pushed": {
       if (isStopped()) return { run: current, changed: false, effects: [], observeEntries: [] };
       if (event.threadRef) next.threads.steward = event.threadRef;
       if (event.spendUsd) next.spendUsd = roundUsd(next.spendUsd + event.spendUsd);
+      const undoNote = event.undoNote?.trim() || buildStewardUndoNote(event.headOid, next.prNumber);
+      const addressed = new Set(next.review.addressedCommentIds ?? []);
+      for (const comment of next.review.pendingComments ?? []) {
+        addressed.add(comment.id);
+      }
       next.headOid = event.headOid;
       next.review = {
         ...next.review,
         settled: false,
+        pendingComments: [],
+        addressedCommentIds: [...addressed],
         stewardPushes: next.review.stewardPushes + 1,
       };
       next.verification = undefined;
@@ -905,7 +1030,7 @@ export function reduceFactoryRun(
         status: "done",
         title: `Steward pushed ${event.headOid.slice(0, 7)}`,
         detail: event.summary,
-        undoNote: event.undoNote,
+        undoNote,
         threadRef: event.threadRef,
         evidenceRef: event.headOid,
         spendUsd: event.spendUsd,
@@ -1070,8 +1195,10 @@ function evaluateReadyTransitions(
             kind: "start_review",
             runId: run.id,
             headOid: head,
+            previousHeadOid: run.review.lastReviewedHeadOid,
             round: nextRound,
             diffScope,
+            postedFindingKeys: [...run.review.postedFindingKeys],
           });
         }
       } else if (mode === "observe") {

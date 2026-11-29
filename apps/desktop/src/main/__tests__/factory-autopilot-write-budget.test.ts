@@ -93,3 +93,86 @@ it("keeps Factory Autopilot run lifecycle writes bounded with zero writes on unc
     writes,
   });
 });
+
+it("keeps Factory Autopilot Slice 2 review and steward chain writes bounded with zero writes on duplicate findings/comments", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-autopilot-review-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const store = new SqliteFactoryAutopilotStore(db);
+  let clock = 1_790_000_000_000;
+  const engine = new FactoryAutopilotEngine(store, { now: () => ++clock });
+  const basePolicy = defaultFactoryPolicy({
+    ref: "refs/remotes/origin/main",
+    commitOid: "a".repeat(40),
+    found: true,
+  });
+  const policy = { ...basePolicy, autopilot: { ...basePolicy.autopilot, mode: "enforce" as const } };
+  const projectKey = "directory:/example/aster";
+  const head1 = "1".repeat(40);
+  const head2 = "2".repeat(40);
+  const baseOid = "9".repeat(40);
+
+  const attached = engine.attachOrUpdateManualPr({
+    projectKey,
+    repository: "northwind-labs/Aster",
+    repositoryId: "repo-A",
+    prNumber: 420,
+    title: "Steward budget",
+    url: "https://github.com/northwind-labs/Aster/pull/420",
+    policy,
+    headOid: head1,
+    baseOid,
+    draft: false,
+    firstParty: true,
+    lifecycle: "open",
+    checksState: "passed",
+  });
+
+  const { writes } = await measureSqliteWrites(() => {
+    // 1. Review round 1 finding -> 1 commit; duplicate reviewId writes nothing.
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "review_completed",
+      headOid: head1,
+      reviewId: "rev-1",
+      findings: [{ path: "src/a.ts", line: 10, severity: "blocker", summary: "Fix edge case" }],
+      at: ++clock,
+    });
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "review_completed",
+      headOid: head1,
+      reviewId: "rev-1",
+      findings: [{ path: "src/a.ts", line: 10, severity: "blocker", summary: "Fix edge case" }],
+      at: ++clock,
+    });
+    // 2. Human + bot comment -> 1 commit; re-observing same comments writes nothing.
+    const comments = [
+      { id: "c1", author: "alice", authorKind: "human" as const, body: "Add test", createdAt: ++clock },
+      { id: "c2", author: "bot", authorKind: "bot" as const, body: "Nit", createdAt: ++clock },
+    ];
+    engine.applyEvent(projectKey, attached.run.id, { kind: "review_comments_observed", headOid: head1, comments, at: ++clock });
+    engine.applyEvent(projectKey, attached.run.id, { kind: "review_comments_observed", headOid: head1, comments, at: ++clock });
+    // 3. Steward push -> 1 commit.
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "steward_pushed",
+      previousHeadOid: head1,
+      headOid: head2,
+      summary: "Fixed edge case and comments",
+      at: ++clock,
+    });
+  });
+
+  expect(writes.commits).toBe(3);
+  expectSqliteWriteBudget({
+    scenario: "factory-autopilot-review-chain",
+    note: "One commit per review completion, new review comments batch, and steward push; zero commits for duplicate review IDs or repeated comments.",
+    writes,
+  });
+});

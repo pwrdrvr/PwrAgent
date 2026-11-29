@@ -1,0 +1,225 @@
+import type {
+  FactoryAutopilotEngine,
+  FactoryAutopilotSideEffect,
+  FactoryAutopilotTransitionResult,
+} from "@pwragent/owner-core/factory-autopilot-engine";
+import {
+  buildManagedReviewScope,
+  buildStewardAutoFixPrompt,
+  buildStewardUndoNote,
+  type FactoryReviewFindingInput,
+  type ManagedReviewRoundScope,
+} from "@pwragent/owner-core/factory-autopilot-review";
+import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
+import type { FactoryReviewComment, FactoryRun } from "@pwragent/shared/factory-autopilot";
+
+export interface FactoryAutopilotStewardPorts {
+  /** Starts a pinned managed review for the run's current head commit. */
+  startPinnedReview(input: {
+    run: FactoryRun;
+    scope: ManagedReviewRoundScope;
+  }): Promise<{ reviewId: string; threadRef?: string } | undefined>;
+
+  /** Dispatches a Steward auto-fix turn addressing findings and human/bot comments. */
+  dispatchStewardFix(input: {
+    run: FactoryRun;
+    headOid: string;
+    round: number;
+    prompt: string;
+    findings: FactoryReviewFindingInput[];
+    comments: FactoryReviewComment[];
+  }): Promise<{ threadRef?: string; turnId?: string } | undefined>;
+
+  /** Posts an undo note comment on the PR after a Steward push. */
+  postUndoNote?(input: {
+    run: FactoryRun;
+    headOid: string;
+    undoNote: string;
+  }): Promise<void>;
+
+  /** Optional logger for non-fatal dispatch failures. */
+  onError?: (message: string, details?: Record<string, unknown>) => void;
+  now?: () => number;
+}
+
+export interface FactoryAutopilotSteward {
+  handleTransition(transition: FactoryAutopilotTransitionResult): Promise<void>;
+  ingestThreadReview(projectKey: string, runId: string, review: ThreadReview, headOid: string, threadRef?: string): Promise<FactoryAutopilotTransitionResult>;
+  recordStewardPush(input: {
+    projectKey: string;
+    runId: string;
+    previousHeadOid?: string;
+    headOid: string;
+    summary: string;
+    undoNote?: string;
+    threadRef?: string;
+    spendUsd?: number;
+  }): Promise<FactoryAutopilotTransitionResult>;
+}
+
+/**
+ * Connects Factory Autopilot's Slice 2 review & steward effects (`start_review`
+ * and `start_auto_fix`) to pinned managed review, Review Auto-fix, and
+ * idempotent PR undo notes. Never dispatches in observe or off mode.
+ */
+export function createFactoryAutopilotSteward(
+  engine: FactoryAutopilotEngine,
+  ports: FactoryAutopilotStewardPorts,
+): FactoryAutopilotSteward {
+  const now = ports.now ?? Date.now;
+  const startedReviews = new Set<string>();
+  const startedFixes = new Set<string>();
+  const postedUndoNotes = new Set<string>();
+
+  async function executeEffect(run: FactoryRun, effect: FactoryAutopilotSideEffect): Promise<void> {
+    // Hard safety guard: observe and off modes NEVER execute side effects.
+    if (run.policy.autopilot.mode !== "enforce") return;
+
+    if (effect.kind === "start_review") {
+      if (effect.round > run.review.maxRounds) return;
+      const dedupKey = `${run.id}:${effect.headOid}:r${effect.round}`;
+      if (startedReviews.has(dedupKey)) return;
+      startedReviews.add(dedupKey);
+      const scope = buildManagedReviewScope(run, effect.headOid, effect.round);
+      try {
+        await ports.startPinnedReview({ run, scope });
+      } catch (error) {
+        startedReviews.delete(dedupKey);
+        ports.onError?.("Factory Autopilot failed to start pinned managed review", {
+          runId: run.id,
+          headOid: effect.headOid,
+          round: effect.round,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      return;
+    }
+
+    if (effect.kind === "start_auto_fix") {
+      if (effect.round > run.review.maxRounds) return;
+      const commentIds = effect.comments.map((comment) => comment.id).sort().join(",");
+      const dedupKey = `${run.id}:${effect.headOid}:r${effect.round}:${effect.findingKeys.join(",")}:${commentIds}`;
+      if (startedFixes.has(dedupKey)) return;
+      startedFixes.add(dedupKey);
+      const prompt = buildStewardAutoFixPrompt({
+        run,
+        headOid: effect.headOid,
+        round: effect.round,
+        findings: effect.findings,
+        comments: effect.comments,
+      });
+      try {
+        await ports.dispatchStewardFix({
+          run,
+          headOid: effect.headOid,
+          round: effect.round,
+          prompt,
+          findings: effect.findings,
+          comments: effect.comments,
+        });
+      } catch (error) {
+        startedFixes.delete(dedupKey);
+        ports.onError?.("Factory Autopilot failed to dispatch Steward auto-fix", {
+          runId: run.id,
+          headOid: effect.headOid,
+          round: effect.round,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+  }
+
+  async function handleTransition(transition: FactoryAutopilotTransitionResult): Promise<void> {
+    if (transition.run.policy.autopilot.mode !== "enforce") return;
+    for (const effect of transition.effects) {
+      if (effect.kind === "start_review" || effect.kind === "start_auto_fix") {
+        await executeEffect(transition.run, effect);
+      }
+    }
+  }
+
+  async function ingestThreadReview(
+    projectKey: string,
+    runId: string,
+    review: ThreadReview,
+    headOid: string,
+    threadRef?: string,
+  ): Promise<FactoryAutopilotTransitionResult> {
+    const findings: FactoryReviewFindingInput[] = review.items
+      .filter((item) => item.status === "open")
+      .map((item) => ({
+        path: item.codeLocation?.absolute_file_path,
+        line: item.codeLocation?.line_range?.start,
+        severity: mapFindingPriority(item.priority),
+        summary: item.title || (item.body ?? "").slice(0, 160),
+      }));
+
+    const transition = engine.applyEvent(projectKey, runId, {
+      kind: "review_completed",
+      headOid,
+      reviewId: review.id,
+      findings,
+      threadRef,
+      at: now(),
+    });
+    if (transition.changed) await handleTransition(transition);
+    return transition;
+  }
+
+  async function recordStewardPush(input: {
+    projectKey: string;
+    runId: string;
+    previousHeadOid?: string;
+    headOid: string;
+    summary: string;
+    undoNote?: string;
+    threadRef?: string;
+    spendUsd?: number;
+  }): Promise<FactoryAutopilotTransitionResult> {
+    const undoNote = input.undoNote?.trim() || buildStewardUndoNote(input.headOid);
+    const transition = engine.applyEvent(input.projectKey, input.runId, {
+      kind: "steward_pushed",
+      previousHeadOid: input.previousHeadOid,
+      headOid: input.headOid,
+      summary: input.summary,
+      undoNote,
+      threadRef: input.threadRef,
+      spendUsd: input.spendUsd,
+      at: now(),
+    });
+    if (transition.changed && transition.run.policy.autopilot.mode === "enforce" && ports.postUndoNote) {
+      const resolvedUndo = buildStewardUndoNote(input.headOid, transition.run.prNumber);
+      const undoKey = `${transition.run.id}:${input.headOid}`;
+      if (!postedUndoNotes.has(undoKey)) {
+        postedUndoNotes.add(undoKey);
+        try {
+          await ports.postUndoNote({
+            run: transition.run,
+            headOid: input.headOid,
+            undoNote: input.undoNote?.trim() || resolvedUndo,
+          });
+        } catch (error) {
+          postedUndoNotes.delete(undoKey);
+          ports.onError?.("Factory Autopilot failed to post Steward undo note", {
+            runId: transition.run.id,
+            headOid: input.headOid,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }
+    return transition;
+  }
+
+  return {
+    handleTransition,
+    ingestThreadReview,
+    recordStewardPush,
+  };
+}
+
+function mapFindingPriority(priority: number | undefined): "blocker" | "important" | "nit" {
+  if (priority === undefined || priority <= 1) return "blocker";
+  if (priority === 2) return "important";
+  return "nit";
+}

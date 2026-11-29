@@ -178,6 +178,12 @@ function RunTimelineSection(props: {
         <h3>Run timeline</h3>
         <span className="factory-context">
           Mode: <code>{run.policy.autopilot.mode}</code>
+          {run.review.round > 0
+            ? ` · Review ${run.review.round}/${run.review.maxRounds}${run.review.lastReviewDiffScope === "new_diff" ? " (new diff)" : ""}`
+            : ""}
+          {(run.review.pendingComments?.length ?? 0) > 0
+            ? ` · ${run.review.pendingComments!.length} comment${run.review.pendingComments!.length === 1 ? "" : "s"}`
+            : ""}
           {run.spendUsd > 0 ? ` · $${run.spendUsd.toFixed(2)}` : ""}
         </span>
       </div>

@@ -203,12 +203,27 @@ export interface FactorySeatEvaluation {
   reasons: string[];
 }
 
+export interface FactoryReviewComment {
+  id: string;
+  author: string;
+  authorKind: "human" | "bot";
+  body: string;
+  path?: string;
+  line?: number;
+  commitOid?: string;
+  url?: string;
+  createdAt: number;
+}
+
 export interface FactoryReviewState {
   round: number;
   maxRounds: number;
   lastReviewedHeadOid?: string;
   lastReviewId?: string;
+  lastReviewDiffScope?: "full_diff" | "new_diff";
   postedFindingKeys: string[];
+  addressedCommentIds?: string[];
+  pendingComments?: FactoryReviewComment[];
   settled: boolean;
   openBlockers: number;
   roundCapHit: boolean;
@@ -413,6 +428,34 @@ export type FactoryAutopilotCommand =
     personAction: string;
     agreed: boolean;
     reverted?: boolean;
+  }
+  | {
+    action: "review_completed";
+    projectKey: string;
+    runId: string;
+    headOid: string;
+    reviewId: string;
+    findings: Array<{ key?: string; path?: string; line?: number; severity: "blocker" | "important" | "nit"; summary: string }>;
+    threadRef?: string;
+    spendUsd?: number;
+  }
+  | {
+    action: "steward_pushed";
+    projectKey: string;
+    runId: string;
+    previousHeadOid?: string;
+    headOid: string;
+    summary: string;
+    undoNote?: string;
+    threadRef?: string;
+    spendUsd?: number;
+  }
+  | {
+    action: "observe_review_comments";
+    projectKey: string;
+    runId: string;
+    headOid: string;
+    comments: FactoryReviewComment[];
   };
 
 /**

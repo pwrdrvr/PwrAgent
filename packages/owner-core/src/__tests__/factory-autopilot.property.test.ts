@@ -479,4 +479,143 @@ describe("FactoryAutopilotEngine model properties", () => {
     expect(hitConcurrency.run.status).toBe("needs_you");
     expect(hitConcurrency.run.blockerKind).toBe("concurrency_cap");
   });
+
+  it("Slice 2 property: never posts the same finding twice across rounds and scopes later rounds to new_diff", () => {
+    fc.assert(fc.property(
+      fc.uniqueArray(fc.string({ minLength: 3, maxLength: 18 }), { minLength: 1, maxLength: 5 }),
+      (findingTitles) => {
+        const policy = makePolicy("enforce", 3);
+        let run = createManualPrRun({
+          id: "run-dedup",
+          projectKey: "directory:/repo",
+          repository: "org/repo",
+          repositoryId: "R_1",
+          prNumber: 120,
+          title: "Dedup review findings",
+          url: "https://github.com/org/repo/pull/120",
+          policy,
+          headOid: HEAD_A,
+          baseOid: BASE_OID,
+          checksState: "passed",
+          now: 1000,
+        });
+
+        const round1Findings = findingTitles.map((title, index) => ({
+          path: "src/queue.ts",
+          line: 10 + index * 10,
+          severity: "blocker" as const,
+          summary: title,
+        }));
+
+        const r1 = reduceFactoryRun(run, {
+          kind: "review_completed",
+          headOid: HEAD_A,
+          reviewId: "rev-1",
+          findings: round1Findings,
+          at: 1001,
+        }, BASE_GUARDS);
+        run = r1.run;
+        expect(r1.effects.some((e) => e.kind === "start_auto_fix")).toBe(true);
+        const postedAfterR1 = new Set(run.review.postedFindingKeys);
+        expect(postedAfterR1.size).toBe(run.review.postedFindingKeys.length);
+
+        // Steward pushes a new commit with an automatic undo note.
+        const push = reduceFactoryRun(run, {
+          kind: "steward_pushed",
+          previousHeadOid: HEAD_A,
+          headOid: HEAD_B,
+          summary: "Fixed findings",
+          at: 1002,
+        }, BASE_GUARDS);
+        run = push.run;
+        expect(run.steps.at(-1)?.undoNote).toContain(`git revert ${HEAD_B.slice(0, 7)}`);
+
+        // Checks pass on HEAD_B -> triggers round 2 with diffScope="new_diff" and previousHeadOid=HEAD_A.
+        const checks2 = reduceFactoryRun(run, {
+          kind: "pr_observed",
+          prNumber: 120,
+          prUrl: "https://github.com/org/repo/pull/120",
+          headOid: HEAD_B,
+          baseOid: BASE_OID,
+          checksState: "passed",
+          at: 1003,
+        }, BASE_GUARDS);
+        run = checks2.run;
+        const startR2 = checks2.effects.find((e) => e.kind === "start_review");
+        expect(startR2).toMatchObject({
+          kind: "start_review",
+          round: 2,
+          diffScope: "new_diff",
+          previousHeadOid: HEAD_A,
+        });
+
+        // If round 2 repeats the exact same findings, deduplication drops all of them and settles!
+        const r2 = reduceFactoryRun(run, {
+          kind: "review_completed",
+          headOid: HEAD_B,
+          reviewId: "rev-2",
+          findings: round1Findings,
+          at: 1004,
+        }, BASE_GUARDS);
+        expect(r2.run.review.openBlockers).toBe(0);
+        expect(r2.run.review.settled).toBe(true);
+        expect(r2.run.review.postedFindingKeys).toHaveLength(postedAfterR1.size);
+        expect(r2.effects.some((e) => e.kind === "start_auto_fix")).toBe(false);
+      },
+    ), { numRuns: 40 });
+  });
+
+  it("Slice 2 property: review comments from people and bots dispatch Steward within cap and never duplicate", () => {
+    fc.assert(fc.property(
+      fc.constantFrom<"human" | "bot">("human", "bot"),
+      fc.string({ minLength: 2, maxLength: 40 }),
+      (authorKind, body) => {
+        const policy = makePolicy("enforce", 3);
+        let run = createManualPrRun({
+          id: "run-comments",
+          projectKey: "directory:/repo",
+          repository: "org/repo",
+          repositoryId: "R_1",
+          prNumber: 121,
+          title: "Answer comments",
+          url: "https://github.com/org/repo/pull/121",
+          policy,
+          headOid: HEAD_A,
+          baseOid: BASE_OID,
+          checksState: "passed",
+          now: 1000,
+        });
+        const comment = {
+          id: "comment-42",
+          author: authorKind === "bot" ? "coderabbitai" : "reviewer-sam",
+          authorKind,
+          body,
+          path: "src/app.ts",
+          line: 14,
+          createdAt: 1001,
+        };
+        const first = reduceFactoryRun(run, {
+          kind: "review_comments_observed",
+          headOid: HEAD_A,
+          comments: [comment],
+          at: 1002,
+        }, BASE_GUARDS);
+        expect(first.changed).toBe(true);
+        expect(first.run.activeRole).toBe("Steward");
+        const fixEffect = first.effects.find((e) => e.kind === "start_auto_fix");
+        expect(fixEffect?.kind === "start_auto_fix" ? fixEffect.comments : []).toHaveLength(1);
+        run = first.run;
+
+        // Observing the same comment again is a complete no-op.
+        const repeat = reduceFactoryRun(run, {
+          kind: "review_comments_observed",
+          headOid: HEAD_A,
+          comments: [comment],
+          at: 1003,
+        }, BASE_GUARDS);
+        expect(repeat.changed).toBe(false);
+        expect(repeat.effects).toEqual([]);
+      },
+    ), { numRuns: 30 });
+  });
 });

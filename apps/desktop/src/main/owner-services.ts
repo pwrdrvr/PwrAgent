@@ -1,5 +1,6 @@
 import { createFactoryOperatorCommands, lazyFactoryCommand } from "./factory/factory-operator-commands";
 import { createOwnerFactoryAutopilot } from "./factory/factory-autopilot-runtime";
+import { createFactoryAutopilotSteward } from "./factory/factory-autopilot-steward";
 import { createOwnerFactoryBranchReview } from "./factory/factory-branch-review-runtime";
 import { createOwnerFactoryAdmission } from "./factory/factory-admission-runtime";
 import path from "node:path";
@@ -600,10 +601,58 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     readPrStatus: async (key) => (await service.readFactoryCachedPrStatus(key))?.pr,
   }) : undefined;
   if (factoryCommands) service.onPrStatusTransition(factoryCommands.observeStandingPr);
+  let factoryAutopilotStewardRef: ReturnType<typeof createFactoryAutopilotSteward> | undefined;
   const factoryAutopilot = factoryOperator ? createOwnerFactoryAutopilot({
     leaseHeld: () => federationLease.snapshot().leaseHeld,
+    onTransition: async (transition) => {
+      await factoryAutopilotStewardRef?.handleTransition(transition);
+    },
   }) : undefined;
-  if (factoryAutopilot) service.onPrStatusTransition((event) => factoryAutopilot.observePrStatusTransition(event));
+  if (factoryAutopilot) {
+    factoryAutopilotStewardRef = createFactoryAutopilotSteward(factoryAutopilot.engine, {
+      startPinnedReview: async ({ run, scope }) => {
+        const builderThreadRef = run.threads.builder ?? run.threads.steward;
+        if (!builderThreadRef || !scope.baseCommitOid) return undefined;
+        const threadId = builderThreadRef.split("thread/")[1]?.split("?")[0];
+        if (!threadId) return undefined;
+        const projectDir = run.projectKey.startsWith("directory:")
+          ? run.projectKey.slice("directory:".length)
+          : "";
+        if (!projectDir) return undefined;
+        const reviewId = `autopilot:${run.id}:${scope.headCommitOid.slice(0, 7)}:r${scope.round}`;
+        const response = await registry.startPinnedManagedBranchReview(threadId, {
+          id: reviewId,
+          context: {
+            workspacePath: projectDir,
+            baseBranch: "main",
+            baseCommit: scope.baseCommitOid,
+            headCommit: scope.headCommitOid,
+          },
+          beforeTurn: async () => {},
+          observe: (_reviewerThreadId, _turnId, _result) => {},
+        });
+        return { reviewId: response.turnId || reviewId, threadRef: builderThreadRef };
+      },
+      dispatchStewardFix: async ({ run, prompt }) => {
+        const targetRef = run.threads.steward ?? run.threads.builder;
+        if (!targetRef) return undefined;
+        const threadId = targetRef.split("thread/")[1]?.split("?")[0];
+        if (!threadId) return undefined;
+        const submitted = await registry.submitTurnIfIdle({
+          backend: "codex",
+          threadId,
+          input: [{ type: "text", text: prompt }],
+          origin: "automation",
+          messageOrigin: { kind: "automation" },
+        });
+        return submitted.status === "started"
+          ? { threadRef: targetRef, turnId: submitted.turnId }
+          : undefined;
+      },
+      onError: (message, details) => mainLog.warn(message, details),
+    });
+    service.onPrStatusTransition((event) => factoryAutopilot.observePrStatusTransition(event));
+  }
   const researchEnabled = () => getDesktopSettingsService().resolveResearchEnabled?.() === true;
   const readReadyDecisionProviders = async () =>
     readyDecisionProviders(await readDecisionProvidersReadiness(getDesktopSettingsService()));

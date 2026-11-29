@@ -10,6 +10,7 @@ import type {
   FactoryAutopilotProjectSnapshot,
   FactoryAutopilotSyncPrInput,
   FactoryPolicy,
+  FactoryReviewComment,
 } from "@pwragent/shared/factory-autopilot";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { runGitCommand } from "../app-server/git-executable";
@@ -251,6 +252,81 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
         reverted: typeof input.reverted === "boolean" ? input.reverted : undefined,
       };
     }
+    case "review_completed": {
+      const headOid = optionalOid(input.headOid);
+      if (!headOid) throw new Error("Review completion requires a valid head SHA.");
+      if (!Array.isArray(input.findings) || input.findings.length > 200) {
+        throw new Error("Invalid review findings list.");
+      }
+      const findings = input.findings.map((rawFinding) => {
+        const finding = asRecord(rawFinding);
+        const severity: "blocker" | "important" | "nit" = finding.severity === "blocker"
+          || finding.severity === "important"
+          || finding.severity === "nit"
+          ? finding.severity
+          : "important";
+        return {
+          key: optionalText(finding.key, 256),
+          path: optionalText(finding.path, 512),
+          line: typeof finding.line === "number" && Number.isInteger(finding.line) && finding.line >= 0 ? finding.line : undefined,
+          severity,
+          summary: requireText(finding.summary, "finding summary", 512),
+        };
+      });
+      return {
+        action: "review_completed",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        headOid,
+        reviewId: requireText(input.reviewId, "reviewId", 128),
+        findings,
+        threadRef: optionalText(input.threadRef, 1024),
+        spendUsd: typeof input.spendUsd === "number" && Number.isFinite(input.spendUsd) && input.spendUsd >= 0 ? input.spendUsd : undefined,
+      };
+    }
+    case "steward_pushed": {
+      const headOid = optionalOid(input.headOid);
+      if (!headOid) throw new Error("Steward push requires a valid head SHA.");
+      return {
+        action: "steward_pushed",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        previousHeadOid: optionalOid(input.previousHeadOid),
+        headOid,
+        summary: requireText(input.summary, "summary", 512),
+        undoNote: optionalText(input.undoNote, 512),
+        threadRef: optionalText(input.threadRef, 1024),
+        spendUsd: typeof input.spendUsd === "number" && Number.isFinite(input.spendUsd) && input.spendUsd >= 0 ? input.spendUsd : undefined,
+      };
+    }
+    case "observe_review_comments": {
+      const headOid = optionalOid(input.headOid);
+      if (!headOid) throw new Error("Review comments require a valid head SHA.");
+      if (!Array.isArray(input.comments) || input.comments.length > 100) {
+        throw new Error("Invalid review comments list.");
+      }
+      const comments: FactoryReviewComment[] = input.comments.map((rawComment) => {
+        const comment = asRecord(rawComment);
+        return {
+          id: requireText(comment.id, "comment id", 128),
+          author: requireText(comment.author, "comment author", 128),
+          authorKind: comment.authorKind === "bot" ? "bot" : "human",
+          body: requireText(comment.body, "comment body", 2048),
+          path: optionalText(comment.path, 512),
+          line: typeof comment.line === "number" && Number.isInteger(comment.line) && comment.line >= 0 ? comment.line : undefined,
+          commitOid: optionalOid(comment.commitOid),
+          url: optionalText(comment.url, 1024),
+          createdAt: typeof comment.createdAt === "number" && Number.isFinite(comment.createdAt) ? comment.createdAt : Date.now(),
+        };
+      });
+      return {
+        action: "observe_review_comments",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        headOid,
+        comments,
+      };
+    }
     default:
       throw new Error(`Unsupported Factory Autopilot action: ${action}`);
   }
@@ -435,6 +511,49 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         });
         if (!entry) throw new Error("Observe ledger entry was not found.");
         return entry;
+      }
+
+      case "review_completed": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "review_completed",
+          headOid: parsed.headOid,
+          reviewId: parsed.reviewId,
+          findings: parsed.findings,
+          threadRef: parsed.threadRef,
+          spendUsd: parsed.spendUsd,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "steward_pushed": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "steward_pushed",
+          previousHeadOid: parsed.previousHeadOid,
+          headOid: parsed.headOid,
+          summary: parsed.summary,
+          undoNote: parsed.undoNote,
+          threadRef: parsed.threadRef,
+          spendUsd: parsed.spendUsd,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "observe_review_comments": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "review_comments_observed",
+          headOid: parsed.headOid,
+          comments: parsed.comments,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
       }
     }
   }
