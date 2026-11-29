@@ -625,7 +625,7 @@ export const RecentsList = memo(function RecentsList(props: RecentsListProps) {
       {pinnedResource.state.rebaselineRequired ? (
         <SidebarShowMore kind="reload" label="Reload pinned threads" onClick={() => void props.pagedNavigation?.restart(pinnedResource.id)} />
       ) : pinnedResource.state.page?.nextCursor ? (
-        <SidebarShowMore busy={pinnedResource.loading} label="Load more pinned threads" onClick={() => void props.pagedNavigation?.loadMore(pinnedResource.id)} />
+        <SidebarShowMore busy={Boolean(pinnedResource.loadingMore)} label="Load more pinned threads" onClick={() => void props.pagedNavigation?.loadMore(pinnedResource.id)} />
       ) : null}
     </div>
   ) : null;
