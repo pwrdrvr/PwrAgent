@@ -350,9 +350,10 @@ function summarizerOptions(helperName: string): SelectOption<TokenMiserSummarize
 }
 
 /**
- * Settings → Experimental → Token Miser (Opt-in Command Capture): optional
- * explicit `capture_token_miser_command` diagnostic tool plus optional decision
- * and helper summarizer overrides.
+ * Settings → Experimental → Token Miser (v2): automatic command output
+ * reduction in Claude and Antigravity threads plus bounded command capture
+ * across Codex, Claude and Antigravity threads without requiring a managed
+ * Codex build, together with the decision model and helper summarizer.
  */
 export function TokenMiserV2Settings(props: {
   saving: boolean;
@@ -364,6 +365,8 @@ export function TokenMiserV2Settings(props: {
 }) {
   const experimental = props.snapshot.experimental;
   const boundedCommands = experimental.tokenMiserBoundedCommands ?? DEFAULT_TOKEN_MISER_ENABLED;
+  const tokenMiserEnabled = experimental.tokenMiserEnabled ?? DEFAULT_TOKEN_MISER_ENABLED;
+  const defaultEnabled = experimental.tokenMiserDefaultEnabled ?? DEFAULT_TOKEN_MISER_DEFAULT_ENABLED;
   const captureSupported = props.snapshot.runtime.tokenMiser?.boundedCommandsSupported === true;
   const captureEnabled = captureSupported && boundedCommands.value;
   const helperModels = props.snapshot.models.helperModels ?? { helpers: {} };
@@ -376,9 +379,9 @@ export function TokenMiserV2Settings(props: {
   return (
     <SettingsSection
       eyebrow="Experimental"
-      title="Token Miser (Opt-in Command Capture)"
+      title="Token Miser (v2)"
       sectionId="token-miser-v2"
-      description="Optional explicit capture tool (`capture_token_miser_command`) and decision/summarizer helper overrides. Automatic Token Miser above handles ordinary commands without per-call approvals."
+      description="Keep long command output out of the agent’s context without requiring a custom Codex build. Automatically reduces oversized command output in Claude Code and Antigravity threads and supports bounded command capture in Codex, Claude and Antigravity."
       chip={!captureSupported ? "Unavailable" : captureEnabled ? "On" : "Off"}
       chipKind={captureEnabled ? "ok" : "default"}
     >
@@ -386,12 +389,12 @@ export function TokenMiserV2Settings(props: {
         <ToggleField
           checked={captureEnabled}
           disabled={props.saving || !captureSupported}
-          label="Expose explicit capture_token_miser_command tool"
-          switchQualifier="Token Miser (Opt-in Command Capture)"
+          label="Capture command output"
+          switchQualifier="Token Miser (v2)"
           sub={captureSupported
-            ? "Optional diagnostic/opt-in capture tool for Git diffs and focused test runs. Each explicit call asks for approval in the thread."
+            ? "Automatically bounds noisy command output in Claude Code and Antigravity threads, and enables bounded command capture across Codex, Claude and Antigravity using stock Codex."
             : "Needs macOS or Linux. This machine cannot capture command output."}
-          help="Off by default. Automatic Token Miser reduces noisy commands without exposing this extra tool."
+          help="Off: commands print into the thread as they always have. Does not switch Codex to a managed build."
           source={sourceBadge(boundedCommands)}
           onChange={(enabled) => props.onWriteConfig({ experimental: { tokenMiserBoundedCommands: enabled } })}
         />
@@ -514,6 +517,16 @@ export function TokenMiserV2Settings(props: {
             </div>
           }
         />
+        <ToggleField
+          checked={defaultEnabled.value}
+          disabled={props.saving || (!tokenMiserEnabled.value && !captureEnabled)}
+          label="Use on threads by default"
+          switchQualifier="Token Miser"
+          sub="Threads you have not changed from the composer menu use Token Miser. A thread’s own choice always wins."
+          help={tokenMiserEnabled.value ? "Also applies to Token Miser (Legacy) while it is on." : undefined}
+          source={sourceBadge(defaultEnabled)}
+          onChange={(enabled) => props.onTokenMiserDefaultEnabledChange(enabled)}
+        />
       </div>
     </SettingsSection>
   );
@@ -587,8 +600,9 @@ export function useTokenMiserLegacyState(snapshot: DesktopSettingsSnapshot): Tok
 }
 
 /**
- * Settings → Experimental → Token Miser: primary automatic output reduction
- * across Codex (direct calls and Code Mode), Claude Code, and Antigravity ACP.
+ * Settings → Experimental → Soon to be removed → Token Miser (Legacy):
+ * the managed-Codex gate (including Code Mode). Kept until Token Miser (v2)
+ * replaces it.
  */
 export function TokenMiserLegacySettings(props: {
   desktopApi?: DesktopApi;
@@ -597,7 +611,6 @@ export function TokenMiserLegacySettings(props: {
   legacy: TokenMiserLegacyState;
   usage?: DesktopTokenMiserUsage;
   onTokenMiserEnabledChange: (enabled: boolean) => Promise<void>;
-  onTokenMiserDefaultEnabledChange?: (enabled: boolean) => Promise<void>;
   onTokenMiserFocusedSummariesEnabledChange: (enabled: boolean) => Promise<void>;
   onTokenMiserDiagnosticsEnabledChange: (enabled: boolean) => Promise<void>;
   onTokenMiserPollingReviewsEnabledChange: (enabled: boolean) => Promise<void>;
@@ -638,10 +651,10 @@ export function TokenMiserLegacySettings(props: {
 
   return (
     <SettingsSection
-      eyebrow="Experimental"
-      title="Token Miser"
-      sectionId="token-miser"
-      description="Automatically shortens oversized command and tool output across Codex (including Code Mode), Claude Code, and Antigravity threads while keeping full output available for exact line retrieval."
+      eyebrow="Deprecated"
+      title="Token Miser (Legacy)"
+      sectionId="token-miser-legacy"
+      description="Shortens large tool results inside PwrAgent’s managed Codex build, including in Code Mode. Codex threads only. Token Miser (v2) replaces it."
       chip={running ? defaultEnabled.value ? "Default on" : "Opt-in" : status ?? "Off"}
       chipKind={running ? "ok" : inert ? "warn" : "default"}
     >
@@ -649,10 +662,10 @@ export function TokenMiserLegacySettings(props: {
         <ToggleField
           checked={tokenMiserWriteTarget ?? tokenMiserEnabled.value}
           disabled={props.saving || tokenMiserWriteTarget !== undefined}
-          label="Reduce oversized tool and command output automatically"
-          switchQualifier="Token Miser"
-          sub="Automatically bounds noisy command output in Codex (managed build, including Code Mode), Claude Code, and Antigravity threads while preserving exact retrieval handles and source reads."
-          help="PwrAgent checks for managed Codex updates while this setting is on and switches builds after active Codex turns finish. If a reduction is unavailable, the thread receives the original output."
+          label="Reduce tool output in managed Codex"
+          switchQualifier="Token Miser (Legacy)"
+          sub="Download PwrAgent's verified Codex build to summarize large tool results, including in Code Mode."
+          help="PwrAgent checks for updates while this setting is on and switches builds after active Codex turns finish. If a summary is unavailable, the thread receives the original output."
           source={sourceBadge(tokenMiserEnabled)}
           actions={managedCodexProgress ? (
             <ManagedRuntimeProgressStrip
@@ -670,22 +683,11 @@ export function TokenMiserLegacySettings(props: {
             });
           }}
         />
-        {props.onTokenMiserDefaultEnabledChange ? (
-          <ToggleField
-            checked={defaultEnabled.value}
-            disabled={props.saving || !tokenMiserEnabled.value}
-            label="Use on threads by default"
-            switchQualifier="Token Miser"
-            sub="Threads you have not changed from the composer menu use automatic Token Miser. A thread’s own choice always wins."
-            source={sourceBadge(defaultEnabled)}
-            onChange={(enabled) => props.onTokenMiserDefaultEnabledChange!(enabled)}
-          />
-        ) : null}
         <ToggleField
           checked={focusedSummariesEnabled.value}
           disabled={props.saving || !tokenMiserEnabled.value}
           label="Focused summaries"
-          switchQualifier="Token Miser"
+          switchQualifier="Token Miser (Legacy)"
           sub="Let agents ask specific questions about preserved output without reading the full source into context."
           help="Off by default. Uses the configured Token Miser model and incurs additional helper usage. Turning this off stops new focused summaries; ordinary Token Miser summaries and exact-source reads remain available."
           source={sourceBadge(focusedSummariesEnabled)}
@@ -695,7 +697,7 @@ export function TokenMiserLegacySettings(props: {
           checked={pollingReviewsEnabled.value}
           disabled={props.saving || !tokenMiserEnabled.value}
           label="Review hidden polling loops"
-          switchQualifier="Token Miser"
+          switchQualifier="Token Miser (Legacy)"
           sub="Ask the helper model to review ambiguous repeated tool calls before suggesting a Job Monitor."
           help="Off by default. Obvious polling is still detected locally. This review sends only bounded timing, tool metadata, redacted Code Mode snippets, and recent assistant updates to the same helper-model selector Token Miser uses; it never includes full tool output. A review that finds productive work leaves the turn alone."
           source={sourceBadge(pollingReviewsEnabled)}
@@ -705,7 +707,7 @@ export function TokenMiserLegacySettings(props: {
           checked={diagnosticsEnabled.value}
           disabled={props.saving || !tokenMiserEnabled.value}
           label="Capture diagnostic samples"
-          switchQualifier="Token Miser"
+          switchQualifier="Token Miser (Legacy)"
           sub="Save local samples of tool output, summaries, retrievals, and suspected retry bursts for offline review."
           help="Off by default. Samples can include tool output and intermediate assistant commentary, which may contain sensitive data. Final answers are never saved. Files stay on this machine, at most 24 files of 8 MB. Turning this off discards samples not yet written; saved files remain until you delete them."
           source={sourceBadge(diagnosticsEnabled)}

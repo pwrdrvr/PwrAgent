@@ -214,14 +214,32 @@ it("budgets automatic non-Codex command confirmation and direct MCP retrieval co
     writes: confirmed,
   });
 
+  // In-memory context-window tracking for Antigravity ACP costs 0 SQLite writes
+  // and charges the full retrieval round-trip inside the existing retrieval commit.
+  const { writes: ctxWrites } = await measureSqliteWrites(() => {
+    store.recordParentContextTokens({
+      backend: "acp:antigravity",
+      threadId: "owner",
+      usedTokens: 180_000,
+    });
+  });
+  expect(ctxWrites.commits).toBe(0);
+
   const { writes: retrieved } = await measureSqliteWrites(() => store.confirmDirectRetrieval({
     objectId: handle,
     threadId: "owner",
+    backend: "acp:antigravity",
     bytes: 512,
   }));
   expectSqliteWriteBudget({
     scenario: "token-miser-direct-retrieval",
     note: "One confirmed non-Codex MCP retrieval (~0.82 MB/day at 100 retrievals/day).",
     writes: retrieved,
+  });
+  expect(await store.readMetadata(staged.metadata.objectId)).toMatchObject({
+    retrievalRequestCachedTokens: 180_000,
+    retrievalRequestUncachedTokens: 9_000,
+    retrievalRequestOutputTokens: 1_000,
+    cachedRevealedTokens: 180_000,
   });
 });

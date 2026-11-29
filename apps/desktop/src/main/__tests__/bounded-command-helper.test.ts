@@ -19,8 +19,11 @@ function fixture(gate: TokenMiserGateProvider, summarize: boolean) {
     resolveOpenAIDecisionsSettings: () => ({ enabled: true }),
     resolveHelperModelSettings: () => ({ helpers: { token_miser_capture_codex: { backend: "claude", model: "haiku" } } }),
   };
-  const claude = { generateStructuredObject: vi.fn(async (_request: Parameters<NonNullable<BackendClient["generateStructuredObject"]>>[0]) =>
-    ({ status: "ok" as const, object: { summary: "Footer offset changed." } })) };
+  const claude = {
+    generateStructuredObject: vi.fn<NonNullable<BackendClient["generateStructuredObject"]>>(
+      async () => ({ status: "ok", object: { summary: "Footer offset changed." } }),
+    ),
+  };
   const route = { origin: "codex" as const, threadId: "parent", claude, decisions: { profileId: "test", recordUsageLines: vi.fn() } };
   const run = (bytes: number) => boundedCommandHelper(settings, {}, undefined, route)?.enrich({ ...evidence, bytes }, new AbortController().signal);
   return { run, settings, claude, route };
@@ -180,5 +183,58 @@ it("binds consent to the selected gate and model through both stages", async () 
     expect(await f.run(16000)).toBeUndefined();
     expect(fetch).toHaveBeenCalledOnce();
     expect(f.claude.generateStructuredObject).not.toHaveBeenCalled();
+  } finally { fetch.mockRestore(); }
+});
+
+it("evaluateAutomatic passes through low-noise clear output under cap and returns helperUsage without double-billing", async () => {
+  const f = fixture("openai", true);
+  const onUsage = vi.fn(async () => undefined);
+  const helper = boundedCommandHelper(f.settings, {}, onUsage, f.route)!;
+  const fetch = vi.spyOn(globalThis, "fetch");
+  try {
+    // Low noise & no summary needed under provider cap -> pass_through, summarizer skipped.
+    fetch.mockResolvedValueOnce(Response.json({
+      answers: [
+        { type: "predicate", name: "miss", probability: 0.05 },
+        { type: "predicate", name: "summary", probability: 0.2 },
+        { type: "score", name: "noise", score: 0.25 },
+      ],
+    }));
+    const passDecision = await helper.evaluateAutomatic!(
+      { ...evidence, bytes: 6_000, providerCapBytes: 10_240 },
+      new AbortController().signal,
+    );
+    expect(passDecision).toMatchObject({ action: "pass_through" });
+    expect(f.claude.generateStructuredObject).not.toHaveBeenCalled();
+
+    // Noisy & summary needed -> calls helper, returns helperUsage, defers onUsage to caller fallback.
+    fetch.mockResolvedValueOnce(Response.json({
+      answers: [
+        { type: "predicate", name: "miss", probability: 0.0 },
+        { type: "predicate", name: "summary", probability: 0.9 },
+        { type: "score", name: "noise", score: 0.85 },
+      ],
+    }));
+    f.claude.generateStructuredObject.mockResolvedValueOnce({
+      status: "ok",
+      model: "claude-haiku-4-5",
+      object: { summary: "3 tests failed in parser.test.ts." },
+      tokenUsage: { inputTokens: 800, outputTokens: 40, totalTokens: 840 },
+    });
+    const sumDecision = await helper.evaluateAutomatic!(
+      { ...evidence, bytes: 20_000, providerCapBytes: 10_240 },
+      new AbortController().signal,
+    );
+    expect(sumDecision).toMatchObject({
+      action: "summarize",
+      summary: "Summary: 3 tests failed in parser.test.ts.",
+      helperUsage: {
+        model: "claude-haiku-4-5",
+        tokenUsage: { inputTokens: 800, outputTokens: 40, totalTokens: 840 },
+      },
+    });
+    expect(onUsage).not.toHaveBeenCalled();
+    await sumDecision?.recordStandaloneUsage?.();
+    expect(onUsage).toHaveBeenCalledOnce();
   } finally { fetch.mockRestore(); }
 });

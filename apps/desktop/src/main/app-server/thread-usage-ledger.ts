@@ -438,6 +438,13 @@ export class ThreadUsageLedger {
       peakContextTokens: Math.max(previous?.peakContextTokens ?? 0, usedTokens),
       modelContextWindow,
     });
+    if (usedTokens > 0) {
+      this.host().tokenMiserStore?.recordParentContextTokens({
+        backend,
+        threadId,
+        usedTokens,
+      });
+    }
     if (this.acpTurnContexts.size > 1_000) {
       this.acpTurnContexts.delete(this.acpTurnContexts.keys().next().value!);
     }
@@ -3339,6 +3346,10 @@ export class ThreadUsageLedger {
     // and below a newer one's, so the same event advanced some gates and not
     // others and their replay counts drifted apart. The thread has exactly one
     // request sequence, so it gets exactly one cursor.
+    const latest = requestUsage?.latestUsage;
+    const latestUncachedInputTokens = latest?.inputTokens !== undefined
+      ? Math.max(0, latest.inputTokens - (latest.cachedInputTokens ?? 0))
+      : undefined;
     const cursorKey = [event.backend, threadId].join(":");
     const priorCursor = this.liveTokenMiserRequestCursor.get(cursorKey);
     if (priorCursor !== undefined && cumulativeInputTokens <= priorCursor) {
@@ -3356,7 +3367,9 @@ export class ThreadUsageLedger {
           backend: event.backend,
           threadId,
           cumulativeInputTokens,
-          cachedInputTokens: requestUsage?.latestUsage?.cachedInputTokens,
+          cachedInputTokens: latest?.cachedInputTokens,
+          uncachedInputTokens: latestUncachedInputTokens,
+          outputTokens: latest?.outputTokens,
           requestEpoch: this.tokenMiserRequestEpochByCursor.get(cursorKey)!,
         });
         this.logTokenMiserReplaySkip("session-reset", threadId);
@@ -3372,7 +3385,9 @@ export class ThreadUsageLedger {
       backend: event.backend,
       threadId,
       cumulativeInputTokens,
-      cachedInputTokens: requestUsage?.latestUsage?.cachedInputTokens,
+      cachedInputTokens: latest?.cachedInputTokens,
+      uncachedInputTokens: latestUncachedInputTokens,
+      outputTokens: latest?.outputTokens,
       requestEpoch: this.tokenMiserRequestEpochByCursor.get(cursorKey)
         ?? this.tokenMiserRequestEpoch,
     });

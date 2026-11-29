@@ -488,29 +488,37 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
       priceStatus: "priced",
     })]);
     const demand = { ...target, includeAccounting: true, viewOnly: true };
-    // Opt-in command capture alone has zero automatic coverage and must never
-    // report tokenMiserEnabled: true when automatic Token Miser is off.
-    const localCaptureOnly = await registry.readThread(demand);
-    const peerCaptureOnly = await readThreadForPeer(registry, demand);
+    // Token Miser (v2) enables automatic command reduction on Claude and
+    // Antigravity without requiring Legacy managed Codex (token_miser_enabled).
+    const local = await registry.readThread(demand);
+    const peer = await readThreadForPeer(registry, demand);
+    const expectedEnabled = {
+      tokenMiserEnabled: process.platform !== "win32",
+      pricing: explorer.pricing,
+      toolAccounting: { tokenMiser: explorer.toolAccounting?.tokenMiser },
+    };
+    expect({ local, peer }).toMatchObject({ local: expectedEnabled, peer: expectedEnabled });
+    // Turning off Token Miser (v2) while Legacy is also off disables it cleanly.
+    Object.assign(registry, { resolveTokenMiserBoundedCommands: () => false });
+    const localDisabled = await registry.readThread(demand);
+    const peerDisabled = await readThreadForPeer(registry, demand);
     const expectedDisabled = {
       tokenMiserEnabled: false,
       pricing: explorer.pricing,
       toolAccounting: { tokenMiser: explorer.toolAccounting?.tokenMiser },
     };
-    expect({ local: localCaptureOnly, peer: peerCaptureOnly }).toMatchObject({
+    expect({ local: localDisabled, peer: peerDisabled }).toMatchObject({
       local: expectedDisabled,
       peer: expectedDisabled,
     });
-    // Once automatic Token Miser is enabled, non-Windows threads report true.
+    // Legacy Token Miser alone also enables automatic reduction on non-Windows threads.
     Object.assign(registry, { resolveTokenMiserEnabledFn: () => true });
-    const local = await registry.readThread(demand);
-    const peer = await readThreadForPeer(registry, demand);
-    const expected = {
-      tokenMiserEnabled: process.platform !== "win32",
-      pricing: explorer.pricing,
-      toolAccounting: { tokenMiser: explorer.toolAccounting?.tokenMiser },
-    };
-    expect({ local, peer }).toMatchObject({ local: expected, peer: expected });
+    const localLegacy = await registry.readThread(demand);
+    const peerLegacy = await readThreadForPeer(registry, demand);
+    expect({ local: localLegacy, peer: peerLegacy }).toMatchObject({
+      local: expectedEnabled,
+      peer: expectedEnabled,
+    });
   });
 
   it("keeps cold ACP pagination independent of whether evaluation is requested", async () => {
@@ -1501,7 +1509,7 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
     const after = await readAccounting();
     const overhead = estimateTokenUsageCost({
       model: entry.parentModel!, serviceTier: entry.parentServiceTier, at: entry.createdAt,
-      cachedInputTokens: 199_000, uncachedInputTokens: 1, outputTokens: 0,
+      cachedInputTokens: 199_000, uncachedInputTokens: 1_000 + 1, outputTokens: 100,
     })!.totalCostMicros;
     expect(before.savings!.savingsMicros - after.savings!.savingsMicros).toBe(overhead);
     expect(after.savings!.revealedCostMicros - before.savings!.revealedCostMicros).toBe(overhead);
@@ -1518,8 +1526,12 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
     const another = await tokenMiserStore.prepareRetrievalDelivery({ objectId: second.objectId, threadId: entry.threadId, visibleText: "xxxx" });
     await tokenMiserStore.confirmModelVisibleRetrievals({ threadId: entry.threadId, output: another!.text });
     expect((await tokenMiserStore.readMetadata(second.objectId))?.retrievalRequestCachedTokens ?? 0).toBe(0);
+    expect((await tokenMiserStore.readMetadata(second.objectId))?.retrievalRequestUncachedTokens ?? 0).toBe(0);
+    expect((await tokenMiserStore.readMetadata(second.objectId))?.retrievalRequestOutputTokens ?? 0).toBe(0);
     const updated = (await tokenMiserStore.readMetadata(objectId))!;
     expect(updated.retrievalRequestCachedTokens).toBe(199_000);
+    expect(updated.retrievalRequestUncachedTokens).toBe(1_000);
+    expect(updated.retrievalRequestOutputTokens).toBe(100);
     const gate = internals.buildTokenMiserLedgerArtifact({ entry: updated, indexes: { pricing: indexTokenMiserPricingLines([]), replays: indexTokenMiserCachedReplays([]) } }).subAgent.tokenMiserAccounting;
     expect(buildTokenMiserSavingsSummary({ gateAccountings: [gate] })?.terms?.savingsMicros).toBe(after.savings!.savingsMicros);
     expect((await new TokenMiserStore(path.join(directory, "token-miser-objects")).readMetadata(objectId))?.retrievalRequestCachedTokens).toBe(199_000);
@@ -1531,6 +1543,8 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
     const next = await tokenMiserStore.prepareRetrievalDelivery({ objectId, threadId: entry.threadId, visibleText: "xxxx" });
     await tokenMiserStore.confirmModelVisibleRetrievals({ threadId: entry.threadId, output: next!.text });
     expect((await tokenMiserStore.readMetadata(objectId))?.retrievalRequestCachedTokens).toBe(397_000);
+    expect((await tokenMiserStore.readMetadata(objectId))?.retrievalRequestUncachedTokens).toBe(3_000);
+    expect((await tokenMiserStore.readMetadata(objectId))?.retrievalRequestOutputTokens).toBe(200);
   });
 
   it.each([false, true])("uses fresh retrieval usage after all replay gates compact (previous request charged=%s)", async (previouslyCharged) => {

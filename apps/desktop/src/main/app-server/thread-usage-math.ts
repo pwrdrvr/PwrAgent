@@ -1196,10 +1196,14 @@ export function buildTokenMiserSubAgentAccounting(params: {
   });
   const revealedParentTokens =
     estimateTokenCount(params.entry.replacementCharacters)
-    + estimateTokenCount(params.entry.retrievedCharacters);
+    + estimateTokenCount(params.entry.retrievedCharacters)
+    + (params.entry.retrievalRequestUncachedTokens ?? 0);
+  const retrievalRequestOutputTokens =
+    params.entry.retrievalRequestOutputTokens ?? 0;
   const revealedCost = estimateTokenUsageCost({
     ...pricingParams,
     uncachedInputTokens: revealedParentTokens,
+    outputTokens: retrievalRequestOutputTokens,
   });
   const cachedReplayCount = params.entry.replayTrackingVersion === 2
     ? params.entry.cachedReplayCount ?? 0
@@ -1229,11 +1233,13 @@ export function buildTokenMiserSubAgentAccounting(params: {
     return undefined;
   }
   const gateCostMicros = params.gateUsageLine?.totalCostMicros ?? 0;
+  const revealedParentCostMicros =
+    revealedCost.uncachedInputCostMicros + revealedCost.outputCostMicros;
   const savingsMicros =
     baselineCost.uncachedInputCostMicros
     + cachedBaselineCost.cachedInputCostMicros
     - gateCostMicros
-    - revealedCost.uncachedInputCostMicros
+    - revealedParentCostMicros
     - cachedRevealedCost.cachedInputCostMicros;
   return {
     currency: "USD",
@@ -1252,7 +1258,7 @@ export function buildTokenMiserSubAgentAccounting(params: {
     gateTotalTokens: params.gateUsageLine?.totalTokens ?? 0,
     gateCostMicros,
     revealedParentTokens,
-    revealedParentCostMicros: revealedCost.uncachedInputCostMicros,
+    revealedParentCostMicros,
     cachedRevealedTokens,
     cachedRevealedCostMicros: cachedRevealedCost.cachedInputCostMicros,
     savingsMicros,

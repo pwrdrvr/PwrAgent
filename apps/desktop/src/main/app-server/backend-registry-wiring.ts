@@ -908,7 +908,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     automaticCommandTokenMiser = new AutomaticCommandTokenMiser({
       store: tokenMiserStore,
       isEnabledForThread: async (backend, threadId) => {
-        if (!ports.resolveTokenMiserEnabledFn()) {
+        if (!ports.resolveTokenMiserBoundedCommands() && !ports.resolveTokenMiserEnabledFn()) {
           return false;
         }
         return ports.resolveAutomaticTokenMiserEnabled(
@@ -918,6 +918,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       },
       resolveParentModel: (backend, threadId) =>
         ports.resolveTokenMiserParentModel(threadId, backend),
+      resolveHelper: (caller) => ports.resolveBoundedCommandHelper(caller),
     });
     tokenMiserHookBridge = new TokenMiserHookBridge({
       stateDir: tokenMiserStateDir,
@@ -983,7 +984,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     automaticCommandTokenMiser = new AutomaticCommandTokenMiser({
       store: tokenMiserStore,
       isEnabledForThread: async (backend, threadId) => {
-        if (!ports.resolveTokenMiserEnabledFn()) {
+        if (!ports.resolveTokenMiserBoundedCommands() && !ports.resolveTokenMiserEnabledFn()) {
           return false;
         }
         return ports.resolveAutomaticTokenMiserEnabled(
@@ -993,6 +994,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       },
       resolveParentModel: (backend, threadId) =>
         ports.resolveTokenMiserParentModel(threadId, backend),
+      resolveHelper: (caller) => ports.resolveBoundedCommandHelper(caller),
     });
   }
   const acpWorktreeRepositoryResolver =

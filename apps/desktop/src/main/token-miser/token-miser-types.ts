@@ -177,6 +177,10 @@ export type TokenMiserObjectMetadata = {
   /** Full cached prompts charged once per model request that retrieves a saved result.
    * Included in cachedRevealedTokens as conservative retrieval overhead. */
   retrievalRequestCachedTokens?: number;
+  /** Full uncached input tokens charged once per model request that retrieves a saved result. */
+  retrievalRequestUncachedTokens?: number;
+  /** Full output tokens charged once per model request that retrieves a saved result. */
+  retrievalRequestOutputTokens?: number;
   replayTrackingStoppedAt?: number;
   parentRequestEpoch?: string;
   summary: TokenMiserSummary;

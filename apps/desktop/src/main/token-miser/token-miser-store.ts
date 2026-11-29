@@ -302,7 +302,15 @@ export class TokenMiserStore {
     requestEpoch: string;
     cumulativeInputTokens: number;
     cachedInputTokens?: number;
+    uncachedInputTokens?: number;
+    outputTokens?: number;
     charged: boolean;
+  }>();
+  private readonly parentContextTokens = new Map<string, {
+    threadId: string;
+    usedTokens: number;
+    lastChargedAt?: number;
+    lastChargedTokens?: number;
   }>();
   private readonly outputGenerations = new Map<string, string>();
   private readonly currentTurns = new Map<string, string>();
@@ -323,6 +331,7 @@ export class TokenMiserStore {
     const scopeKey = this.turnScopeKey(threadId, backend);
     if (this.currentTurns.get(scopeKey) === turnId) return;
     this.parentRequestUsage.delete(scopeKey);
+    this.parentContextTokens.delete(scopeKey);
     this.currentTurns.set(scopeKey, turnId);
     for (const [id, owner] of this.outputTurns) {
       if (owner.backend !== backend || owner.threadId !== threadId || owner.turnId === turnId) continue;
@@ -1290,6 +1299,9 @@ export class TokenMiserStore {
     for (const [scopeKey, entry] of this.parentRequestUsage) {
       if (entry.threadId === threadId) this.parentRequestUsage.delete(scopeKey);
     }
+    for (const [scopeKey, entry] of this.parentContextTokens) {
+      if (entry.threadId === threadId) this.parentContextTokens.delete(scopeKey);
+    }
     const key = this.threadKey(threadId);
     this.archivedThreads.add(threadId);
     for (const [objectId, owner] of this.owners) {
@@ -1475,18 +1487,53 @@ export class TokenMiserStore {
     await this.updateMetadata(objectId, (metadata) => {
       metadata.retrievedCharacters += characters;
       if (kind === "summary") metadata.focusedSummaryCharacters = (metadata.focusedSummaryCharacters ?? 0) + characters;
-      const request = this.parentRequestUsage.get(
-        this.turnScopeKey(metadata.threadId, tokenMiserMetadataBackend(metadata)),
-      );
-      if (request && !request.charged) {
-        // One requesting round can deliver several saved results. Charge its
-        // whole cached prompt to the first confirmed delivery, once across
-        // all gates, alongside the existing retrieval write. Internal reads
-        // and catalog receipts never reach this path.
-        const tokens = request.cachedInputTokens ?? 0;
-        metadata.retrievalRequestCachedTokens = (metadata.retrievalRequestCachedTokens ?? 0) + tokens;
-        metadata.cachedRevealedTokens = (metadata.cachedRevealedTokens ?? 0) + tokens;
-        request.charged = true;
+      const scopeKey = this.turnScopeKey(metadata.threadId, tokenMiserMetadataBackend(metadata));
+      const request = this.parentRequestUsage.get(scopeKey);
+      if (request) {
+        if (!request.charged) {
+          // One requesting round can deliver several saved results. Charge its
+          // entire round-trip (cached input + uncached input + output) once
+          // across all gates alongside the existing retrieval write, assuming
+          // the retrieval forced an extra model turn.
+          const cachedTokens = request.cachedInputTokens ?? 0;
+          const uncachedTokens = request.uncachedInputTokens ?? 0;
+          const outputTokens = request.outputTokens ?? 0;
+          metadata.retrievalRequestCachedTokens = (metadata.retrievalRequestCachedTokens ?? 0) + cachedTokens;
+          metadata.cachedRevealedTokens = (metadata.cachedRevealedTokens ?? 0) + cachedTokens;
+          if (uncachedTokens > 0) {
+            metadata.retrievalRequestUncachedTokens = (metadata.retrievalRequestUncachedTokens ?? 0) + uncachedTokens;
+          }
+          if (outputTokens > 0) {
+            metadata.retrievalRequestOutputTokens = (metadata.retrievalRequestOutputTokens ?? 0) + outputTokens;
+          }
+          request.charged = true;
+        }
+      } else {
+        // Backends without mid-turn per-request usage (such as Antigravity ACP)
+        // still report context window fill. Charge a conservative full-round
+        // penalty from the observed context size so extra retrieval round-trips
+        // never appear free.
+        const context = this.parentContextTokens.get(scopeKey);
+        const now = Date.now();
+        if (
+          context
+          && context.usedTokens > 0
+          && (
+            context.lastChargedAt === undefined
+            || now - context.lastChargedAt >= 250
+            || context.usedTokens !== context.lastChargedTokens
+          )
+        ) {
+          const cachedTokens = context.usedTokens;
+          const uncachedTokens = Math.max(1_000, Math.round(context.usedTokens * 0.05));
+          const outputTokens = 1_000;
+          metadata.retrievalRequestCachedTokens = (metadata.retrievalRequestCachedTokens ?? 0) + cachedTokens;
+          metadata.cachedRevealedTokens = (metadata.cachedRevealedTokens ?? 0) + cachedTokens;
+          metadata.retrievalRequestUncachedTokens = (metadata.retrievalRequestUncachedTokens ?? 0) + uncachedTokens;
+          metadata.retrievalRequestOutputTokens = (metadata.retrievalRequestOutputTokens ?? 0) + outputTokens;
+          context.lastChargedAt = now;
+          context.lastChargedTokens = context.usedTokens;
+        }
       }
       return true;
     });
@@ -1502,12 +1549,35 @@ export class TokenMiserStore {
     requestEpoch: string;
     cumulativeInputTokens: number;
     cachedInputTokens?: number;
+    uncachedInputTokens?: number;
+    outputTokens?: number;
   }): void {
     const scopeKey = this.turnScopeKey(params.threadId, params.backend);
     const previous = this.parentRequestUsage.get(scopeKey);
     if (previous?.requestEpoch === params.requestEpoch
       && params.cumulativeInputTokens <= previous.cumulativeInputTokens) return;
     this.parentRequestUsage.set(scopeKey, { ...params, charged: false });
+  }
+
+  /** Latest in-memory context-window fill for backends that do not emit
+   * mid-turn per-request token usage (zero SQLite writes). */
+  recordParentContextTokens(params: {
+    backend?: AppServerBackendKind;
+    threadId: string;
+    usedTokens: number;
+  }): void {
+    if (!Number.isFinite(params.usedTokens) || params.usedTokens <= 0) return;
+    const scopeKey = this.turnScopeKey(params.threadId, params.backend);
+    const existing = this.parentContextTokens.get(scopeKey);
+    this.parentContextTokens.set(scopeKey, {
+      threadId: params.threadId,
+      usedTokens: Math.round(params.usedTokens),
+      ...(existing?.lastChargedAt !== undefined ? { lastChargedAt: existing.lastChargedAt } : {}),
+      ...(existing?.lastChargedTokens !== undefined ? { lastChargedTokens: existing.lastChargedTokens } : {}),
+    });
+    if (this.parentContextTokens.size > 1_000) {
+      this.parentContextTokens.delete(this.parentContextTokens.keys().next().value!);
+    }
   }
 
   async recordParentModelRequest(params: ParentReplayRequest & {
@@ -1750,7 +1820,7 @@ function safeTokenUsage(value: unknown, depth = 0): unknown {
 function safeMetadata(value: TokenMiserObjectMetadata): TokenMiserObjectMetadata {
   const result = {} as TokenMiserObjectMetadata;
   // Deliberate allowlist: legacy JSON and helper objects may have extra content.
-  const keys = ["version", "objectId", "threadId", "turnId", "toolUseId", "toolName", "backend", "captureBackend", "createdAt", "originalCharacters", "baselineParentTokens", "replacementCharacters", "retrievedCharacters", "focusedSummaryCharacters", "replayTrackingVersion", "parentRequestsObservedAfterGate", "lastParentCumulativeInputTokens", "cachedReplayCount", "cachedBaselineTokens", "cachedRevealedTokens", "retrievalRequestCachedTokens", "replayTrackingStoppedAt", "parentRequestEpoch", "disposition", "groupId", "parentModel", "parentServiceTier"] as const;
+  const keys = ["version", "objectId", "threadId", "turnId", "toolUseId", "toolName", "backend", "captureBackend", "createdAt", "originalCharacters", "baselineParentTokens", "replacementCharacters", "retrievedCharacters", "focusedSummaryCharacters", "replayTrackingVersion", "parentRequestsObservedAfterGate", "lastParentCumulativeInputTokens", "cachedReplayCount", "cachedBaselineTokens", "cachedRevealedTokens", "retrievalRequestCachedTokens", "retrievalRequestUncachedTokens", "retrievalRequestOutputTokens", "replayTrackingStoppedAt", "parentRequestEpoch", "disposition", "groupId", "parentModel", "parentServiceTier"] as const;
   for (const key of keys) {
     Object.assign(result, { [key]: value[key] });
   }

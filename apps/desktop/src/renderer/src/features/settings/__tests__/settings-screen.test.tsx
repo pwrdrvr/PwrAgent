@@ -1013,6 +1013,15 @@ function messagingRoutesHeader(): Element | null {
   );
 }
 
+/**
+ * Expands Experimental → Soon to be removed. Its collapse state outlives a
+ * test, so only a collapsed group is toggled.
+ */
+function openSoonToBeRemoved() {
+  const header = screen.getByRole("button", { name: /Soon to be removed/ });
+  if (header.getAttribute("aria-expanded") === "false") fireEvent.click(header);
+}
+
 describe("SettingsScreen", () => {
   it("shows and copies a runnable Linux update fallback after a failed check", async () => {
     const manualUpdate = {
@@ -2601,7 +2610,8 @@ describe("SettingsScreen", () => {
     ).not.toBeDisabled();
 
     fireEvent.click(within(sections).getByRole("button", { name: "Experimental" }));
-    const tokenMiserSwitch = getLabeledSwitch("Reduce oversized tool and command output automatically — Token Miser");
+    openSoonToBeRemoved();
+    const tokenMiserSwitch = getLabeledSwitch("Reduce tool output in managed Codex — Token Miser (Legacy)");
     expect(tokenMiserSwitch).toHaveAttribute("aria-checked", "false");
     fireEvent.click(tokenMiserSwitch);
     await waitFor(() => {
@@ -5024,7 +5034,7 @@ describe("SettingsScreen", () => {
     const settings = createSettingsState(snapshot);
     const view = render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
       initialSection="experimental" settings={settings} onClose={() => undefined} />);
-    const toggle = screen.getByRole("switch", { name: "Focused summaries — Token Miser" });
+    const toggle = screen.getByRole("switch", { name: "Focused summaries — Token Miser (Legacy)" });
     expect(toggle).toHaveAttribute("aria-checked", "false");
     expect(toggle).not.toBeDisabled();
     fireEvent.click(toggle);
@@ -5056,7 +5066,7 @@ describe("SettingsScreen", () => {
       onClose={() => undefined}
     />);
     const toggle = screen.getByRole("switch", {
-      name: "Review hidden polling loops — Token Miser",
+      name: "Review hidden polling loops — Token Miser (Legacy)",
     });
     expect(toggle).toHaveAttribute("aria-checked", "false");
     fireEvent.click(toggle);
@@ -5089,7 +5099,7 @@ describe("SettingsScreen", () => {
       onClose={() => undefined}
     />);
     const toggle = screen.getByRole("switch", {
-      name: "Capture diagnostic samples — Token Miser",
+      name: "Capture diagnostic samples — Token Miser (Legacy)",
     });
     expect(toggle).toHaveAttribute("aria-checked", "false");
     fireEvent.click(toggle);
@@ -5128,7 +5138,7 @@ describe("SettingsScreen", () => {
 
     // Capture is off, but saved files outlive the switch, so the folder shows.
     expect(screen.getByRole("switch", {
-      name: "Capture diagnostic samples — Token Miser",
+      name: "Capture diagnostic samples — Token Miser (Legacy)",
     })).toHaveAttribute("aria-checked", "false");
     expect(screen.getByText(directory)).toBeInTheDocument();
 
@@ -5150,12 +5160,12 @@ describe("SettingsScreen", () => {
     snapshot.experimental.tokenMiserBoundedCommands = { value: true, source: "config" };
     render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
       initialSection="experimental" settings={createSettingsState(snapshot)} onClose={() => undefined} />);
-    const toggle = screen.getByRole("switch", { name: "Expose explicit capture_token_miser_command tool — Token Miser (Opt-in Command Capture)" });
+    const toggle = screen.getByRole("switch", { name: "Capture command output — Token Miser (v2)" });
     expect(toggle).toBeDisabled();
     expect(toggle).not.toBeChecked();
     expect(screen.getByText("Needs macOS or Linux. This machine cannot capture command output.")).toBeVisible();
-    expect(within(screen.getByRole("region", { name: "Token Miser (Opt-in Command Capture)" }))
-      .getByRole("button", { name: /Token Miser \(Opt-in Command Capture\).*Unavailable/ })).toBeInTheDocument();
+    expect(within(screen.getByRole("region", { name: "Token Miser (v2)" }))
+      .getByRole("button", { name: /Token Miser \(v2\).*Unavailable/ })).toBeInTheDocument();
   });
 
   it("saves the gate and summarizer separately with stock Codex while managed Token Miser is off", async () => {
@@ -5165,15 +5175,14 @@ describe("SettingsScreen", () => {
     const settings = createSettingsState(snapshot);
     render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
       initialSection="experimental" settings={settings} onClose={() => undefined} />);
-    const section = screen.getByRole("region", { name: "Token Miser (Opt-in Command Capture)" });
+    const section = screen.getByRole("region", { name: "Token Miser (v2)" });
     const switches = within(section).getAllByRole("switch");
-    expect(switches).toHaveLength(1);
-    expect(switches[0]).toHaveAccessibleName("Expose explicit capture_token_miser_command tool — Token Miser (Opt-in Command Capture)");
+    expect(switches).toHaveLength(2);
+    expect(switches[0]).toHaveAccessibleName("Capture command output — Token Miser (v2)");
+    expect(switches[1]).toHaveAccessibleName("Use on threads by default — Token Miser");
     expect(switches[0]).toBeChecked();
-    // Automatic Token Miser lives in its own primary card.
-    const primary = screen.getByRole("region", { name: "Token Miser" });
-    expect(within(primary).getByRole("switch", { name: "Reduce oversized tool and command output automatically — Token Miser" })).toBeInTheDocument();
-    expect(within(primary).getByRole("switch", { name: "Use on threads by default — Token Miser" })).toBeInTheDocument();
+    // Legacy lives in its own card under Soon to be removed.
+    expect(within(section).queryByText("Reduce tool output in managed Codex")).not.toBeInTheDocument();
     const gate = within(section).getByRole("combobox", { name: "Check each result with a decision model" });
     const summarizer = within(section).getByRole("combobox", { name: "Summarize with a helper model" });
     expect(gate).toHaveTextContent("Don’t check");
@@ -5201,7 +5210,7 @@ describe("SettingsScreen", () => {
     snapshot.experimental.tokenMiserSummarizer = { value: "off", source: "config" };
     render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
       initialSection="experimental" settings={createSettingsState(snapshot)} onClose={() => undefined} />);
-    const section = within(screen.getByRole("region", { name: "Token Miser (Opt-in Command Capture)" }));
+    const section = within(screen.getByRole("region", { name: "Token Miser (v2)" }));
     expect(section.getByRole("combobox", { name: "Check each result with a decision model" }))
       .toHaveTextContent("Local decision model");
     expect(section.getByText(/summarizes only the captures the decision model scores/)).toBeInTheDocument();
@@ -5223,7 +5232,7 @@ describe("SettingsScreen", () => {
     const settings = createSettingsState(snapshot);
     render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
       cachedBackends={backends} initialSection="experimental" settings={settings} onClose={() => undefined} />);
-    const section = within(screen.getByRole("region", { name: "Token Miser (Opt-in Command Capture)" }));
+    const section = within(screen.getByRole("region", { name: "Token Miser (v2)" }));
     const summarizer = section.getByRole("combobox", { name: "Summarize with a helper model" });
     fireEvent.click(summarizer);
     const helperOption = screen.getByRole("option", { name: "Helper model" });
@@ -5235,7 +5244,7 @@ describe("SettingsScreen", () => {
     cleanup();
     render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
       cachedBackends={backends} initialSection="experimental" settings={createSettingsState(snapshot)} onClose={() => undefined} />);
-    const after = within(screen.getByRole("region", { name: "Token Miser (Opt-in Command Capture)" }));
+    const after = within(screen.getByRole("region", { name: "Token Miser (v2)" }));
     // The saved Claude override is ignored, and kept for "with overrides".
     expect(after.getByText(/for Codex, Claude and Antigravity threads/)).toHaveTextContent(
       "Runs GPT-6-Luna on Codex for Codex, Claude and Antigravity threads, your Helper model from AI Providers → Helpers, low effort.",
@@ -5273,7 +5282,7 @@ describe("SettingsScreen", () => {
     const settings = createSettingsState(snapshot);
     render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
       cachedBackends={backends} initialSection="experimental" settings={settings} onClose={() => undefined} />);
-    const section = within(screen.getByRole("region", { name: "Token Miser (Opt-in Command Capture)" }));
+    const section = within(screen.getByRole("region", { name: "Token Miser (v2)" }));
     expect(section.getByRole("combobox", { name: "Summarize with a helper model" }))
       .toHaveTextContent("Helper model, with overrides");
     // Codex names no model, so it runs the Helper model; Claude names a
@@ -5316,7 +5325,7 @@ describe("SettingsScreen", () => {
     snapshot.models.openaiDecisions = { apiKey: { configured: true, source: "keychain", writable: true } };
     const view = render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
       initialSection="experimental" settings={createSettingsState(snapshot)} onClose={() => undefined} />);
-    const section = () => within(screen.getByRole("region", { name: "Token Miser (Opt-in Command Capture)" }));
+    const section = () => within(screen.getByRole("region", { name: "Token Miser (v2)" }));
     expect(section().getByRole("combobox", { name: "Check each result with a decision model" }))
       .toHaveTextContent("Don’t check");
     expect(section().getByRole("combobox", { name: "Summarize with a helper model" })).toHaveTextContent("Off");
@@ -5341,7 +5350,7 @@ describe("SettingsScreen", () => {
     snapshot.models.openaiDecisions = { apiKey: { configured: false, source: "unset", writable: true } };
     const view = render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
       initialSection="experimental" settings={createSettingsState(snapshot)} onClose={() => undefined} />);
-    const section = () => within(screen.getByRole("region", { name: "Token Miser (Opt-in Command Capture)" }));
+    const section = () => within(screen.getByRole("region", { name: "Token Miser (v2)" }));
     expect(section().getByText("Nothing is summarized until the decision model above is ready.")).toBeInTheDocument();
 
     snapshot.models.openaiDecisions = { apiKey: { configured: true, source: "keychain", writable: true } };
@@ -5364,7 +5373,7 @@ describe("SettingsScreen", () => {
     snapshot.models.openaiDecisions = { apiKey: { configured: false, source: "unset", writable: true } };
     const view = render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
       initialSection="experimental" settings={createSettingsState(snapshot)} onClose={() => undefined} />);
-    const section = () => within(screen.getByRole("region", { name: "Token Miser (Opt-in Command Capture)" }));
+    const section = () => within(screen.getByRole("region", { name: "Token Miser (v2)" }));
     expect(section().getByText(/needs an API key in AI Providers → OpenAI Decisions/)).toHaveTextContent(
       "gpt-6-luna needs an API key in AI Providers → OpenAI Decisions. Until then the agent gets the digest only.",
     );
@@ -5388,12 +5397,13 @@ describe("SettingsScreen", () => {
     };
     render(<SettingsScreen desktopApi={{} as Parameters<typeof SettingsScreen>[0]["desktopApi"]}
       initialSection="experimental" settings={createSettingsState(snapshot)} onClose={() => undefined} />);
-    const v2 = within(screen.getByRole("region", { name: "Token Miser (Opt-in Command Capture)" }));
-    expect(v2.getByRole("button", { name: /Token Miser \(Opt-in Command Capture\).*On/ })).toBeInTheDocument();
-    expect(v2.getByRole("switch", { name: "Expose explicit capture_token_miser_command tool — Token Miser (Opt-in Command Capture)" })).toBeChecked();
-    const primary = within(screen.getByRole("region", { name: "Token Miser" }));
-    expect(primary.getByRole("button", { name: /Token Miser.*Not running/ })).toBeInTheDocument();
-    expect(primary.getByText("Codex could not load the gate")).toBeInTheDocument();
+    const v2 = within(screen.getByRole("region", { name: "Token Miser (v2)" }));
+    expect(v2.getByRole("button", { name: /Token Miser \(v2\).*On/ })).toBeInTheDocument();
+    expect(v2.getByRole("switch", { name: "Capture command output — Token Miser (v2)" })).toBeChecked();
+    openSoonToBeRemoved();
+    const legacy = within(screen.getByRole("region", { name: "Token Miser (Legacy)" }));
+    expect(legacy.getByRole("button", { name: /Token Miser \(Legacy\).*Not running/ })).toBeInTheDocument();
+    expect(legacy.getByText("Codex could not load the gate")).toBeInTheDocument();
   });
 
   it("lets an available Token Miser experiment default threads on or off", async () => {
@@ -6041,13 +6051,14 @@ describe("SettingsScreen", () => {
       />,
     );
 
+    openSoonToBeRemoved();
     const availabilitySwitch = screen.getByRole("switch", {
-      name: "Reduce oversized tool and command output automatically — Token Miser",
+      name: "Reduce tool output in managed Codex — Token Miser (Legacy)",
     });
     fireEvent.click(availabilitySwitch);
 
     // Announced through a status region, not only the card's chip.
-    expect(within(screen.getByRole("region", { name: "Token Miser" })).getAllByRole("status")
+    expect(within(screen.getByRole("region", { name: "Token Miser (Legacy)" })).getAllByRole("status")
       .map((status) => status.textContent)).toContain("Installing");
     expect(availabilitySwitch).toHaveAttribute("aria-checked", "true");
     expect(availabilitySwitch).toBeDisabled();

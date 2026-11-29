@@ -5,10 +5,12 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  AUTOMATIC_TOKEN_MISER_DEFAULT_THRESHOLD_BYTES,
   AutomaticCommandTokenMiser,
   buildAutomaticCommandWrapper,
   buildDeterministicCommandDigest,
   classifyAutomaticCommandEligibility,
+  isInspectionCommand,
 } from "../token-miser/automatic-command-reducer";
 import {
   estimateTokenCount,
@@ -773,5 +775,204 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     const storedAll = await store.readAll({ objectId: handle!, threadId: "t-utf8", backend: "claude" });
     expect(storedAll).toBeDefined();
     expect(storedAll!.text.includes("\uFFFD")).toBe(false);
+  });
+
+  it("identifies code/VCS inspection commands accurately and passes them through under provider cap", async () => {
+    expect(isInspectionCommand("git diff")).toBe(true);
+    expect(isInspectionCommand("git -C /tmp/repo show HEAD")).toBe(true);
+    expect(isInspectionCommand('rg -n "readingAnchor|scrollToBottom;foo&&bar" apps/desktop/src/')).toBe(true);
+    expect(isInspectionCommand("cd apps/desktop && sed -n '1,80p' package.json")).toBe(true);
+    expect(isInspectionCommand("git status && pnpm test")).toBe(false);
+    expect(isInspectionCommand("OXLINT_THREADS=4 pnpm lint:oxlint")).toBe(false);
+    expect(isInspectionCommand("node /tmp/repro-race.mjs")).toBe(false);
+
+    // 4 KB default threshold and 40% / 1,536 B minimum savings floor.
+    expect(AUTOMATIC_TOKEN_MISER_DEFAULT_THRESHOLD_BYTES).toBe(4_096);
+    expect(buildDeterministicCommandDigest({
+      command: "node repro.mjs",
+      exitCode: 0,
+      output: "x".repeat(1_800),
+      handle: "o1",
+      providerCapBytes: 10_240,
+    })).toBeUndefined();
+
+    if (process.platform === "win32") return;
+    const dir = await makeTempDir("tm-inspect-cap-");
+    const store = new TestTokenMiserStore(dir);
+    const reducer = new AutomaticCommandTokenMiser({
+      store,
+      isEnabledForThread: async () => true,
+    });
+    cleanups.push(() => reducer.close());
+
+    // Under Antigravity's 10,240 B cap: `git diff` (6,800 B) must pass through untouched!
+    store.startTurn("t-cap", "turn-1", "acp:antigravity");
+    const underCap = await reducer.prepareCommand({
+      backend: "acp:antigravity",
+      threadId: "t-cap",
+      turnId: "turn-1",
+      toolUseId: "tu-diff-small",
+      toolName: "run_command",
+      command: "git diff",
+    });
+    expect(underCap).toBeDefined();
+    const outSmall = underCap!.wrappedCommand.match(/'([^']+\.out)'/)![1]!;
+    const doneSmall = underCap!.wrappedCommand.match(/'([^']+\.done)'/)![1]!;
+    const respSmall = underCap!.wrappedCommand.match(/'([^']+\.resp)'/)![1]!;
+    const readySmall = underCap!.wrappedCommand.match(/'([^']+\.ready)'/)![1]!;
+    await fs.writeFile(outSmall, `${"+line of diff code 0123456789\n".repeat(220)}`, "utf8"); // ~6.6 KB <= 10,240 B
+    await fs.writeFile(doneSmall, "0\n", "utf8");
+    const smallDeadline = Date.now() + 5_000;
+    while (Date.now() < smallDeadline) {
+      const st = await fs.stat(readySmall).catch(() => undefined);
+      if (st && st.size > 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    expect((await fs.readFile(readySmall, "utf8")).trim()).toBe("pass");
+    expect((await fs.stat(respSmall)).size).toBe(0);
+
+    // Over Antigravity's 10,240 B cap: `git diff` (22 KB) SHOULD be reduced with a handle.
+    const overCap = await reducer.prepareCommand({
+      backend: "acp:antigravity",
+      threadId: "t-cap",
+      turnId: "turn-1",
+      toolUseId: "tu-diff-huge",
+      toolName: "run_command",
+      command: "git diff",
+    });
+    const outHuge = overCap!.wrappedCommand.match(/'([^']+\.out)'/)![1]!;
+    const doneHuge = overCap!.wrappedCommand.match(/'([^']+\.done)'/)![1]!;
+    const respHuge = overCap!.wrappedCommand.match(/'([^']+\.resp)'/)![1]!;
+    const readyHuge = overCap!.wrappedCommand.match(/'([^']+\.ready)'/)![1]!;
+    await fs.writeFile(outHuge, `${"+line of huge diff code 0123456789abcdef\n".repeat(600)}`, "utf8"); // ~24 KB > 10,240 B
+    await fs.writeFile(doneHuge, "0\n", "utf8");
+    const hugeDeadline = Date.now() + 5_000;
+    while (Date.now() < hugeDeadline) {
+      const st = await fs.stat(readyHuge).catch(() => undefined);
+      if (st && st.size > 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    const respHugeText = await fs.readFile(respHuge, "utf8");
+    expect(respHugeText).toContain("Output reference: o");
+  });
+
+  it.skipIf(process.platform === "win32")("wires decision pass_through and helper summarization with Gate Compute helperUsage and discard billing", async () => {
+    const dir = await makeTempDir("tm-helper-wire-");
+    const store = new TestTokenMiserStore(dir);
+    let standaloneCalls = 0;
+    let mode: "pass_through" | "summarize" = "pass_through";
+    const reducer = new AutomaticCommandTokenMiser({
+      store,
+      isEnabledForThread: async () => true,
+      resolveHelper: () => ({
+        identity: "fixture",
+        label: "fixture helper",
+        enrich: async () => undefined,
+        evaluateAutomatic: async () => {
+          if (mode === "pass_through") {
+            return { action: "pass_through", scores: { miss: 0, summary: 0.1, noise: 0.2 } };
+          }
+          return {
+            action: "summarize",
+            summary: "Summary: 2 Playwright specs failed with timeout in transcript.spec.ts.",
+            scores: { miss: 0, summary: 0.9, noise: 0.85 },
+            helperUsage: {
+              model: "gpt-6-luna",
+              tokenUsage: { inputTokens: 1_200, outputTokens: 80, totalTokens: 1_280 },
+            },
+            recordStandaloneUsage: async () => { standaloneCalls += 1; },
+          };
+        },
+      }),
+    });
+    cleanups.push(() => reducer.close());
+
+    store.startTurn("t-helper", "turn-1", "acp:antigravity");
+    const noisyOutput = `${"ok - passing noisy output padding 0123456789abcdef\n".repeat(250)}FAIL transcript.spec.ts timeout\n`;
+
+    // 1. Decision model says clear/pass_through -> original passes through untouched.
+    const p1 = await reducer.prepareCommand({
+      backend: "acp:antigravity", threadId: "t-helper", turnId: "turn-1",
+      toolUseId: "tu-pass", toolName: "run_command", command: "pnpm test",
+    });
+    const p1Out = p1!.wrappedCommand.match(/'([^']+\.out)'/)![1]!;
+    const p1Done = p1!.wrappedCommand.match(/'([^']+\.done)'/)![1]!;
+    const p1Ready = p1!.wrappedCommand.match(/'([^']+\.ready)'/)![1]!;
+    await fs.writeFile(p1Out, noisyOutput, "utf8");
+    await fs.writeFile(p1Done, "1\n", "utf8");
+    for (let i = 0; i < 100 && !(await fs.stat(p1Ready).catch(() => undefined))?.size; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    expect((await fs.readFile(p1Ready, "utf8")).trim()).toBe("pass");
+    expect(await store.listMetadata("t-helper")).toHaveLength(0);
+
+    // 2. Decision model says summarize -> prepends Summary, attaches helperUsage, does NOT double-bill standalone usage.
+    mode = "summarize";
+    const p2 = await reducer.prepareCommand({
+      backend: "acp:antigravity", threadId: "t-helper", turnId: "turn-1",
+      toolUseId: "tu-sum", toolName: "run_command", command: "pnpm test",
+    });
+    const p2Out = p2!.wrappedCommand.match(/'([^']+\.out)'/)![1]!;
+    const p2Done = p2!.wrappedCommand.match(/'([^']+\.done)'/)![1]!;
+    const p2Resp = p2!.wrappedCommand.match(/'([^']+\.resp)'/)![1]!;
+    const p2Ready = p2!.wrappedCommand.match(/'([^']+\.ready)'/)![1]!;
+    await fs.writeFile(p2Out, noisyOutput, "utf8");
+    await fs.writeFile(p2Done, "1\n", "utf8");
+    for (let i = 0; i < 100 && !(await fs.stat(p2Ready).catch(() => undefined))?.size; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    const resp2 = await fs.readFile(p2Resp, "utf8");
+    expect(resp2).toContain("Summary: 2 Playwright specs failed with timeout in transcript.spec.ts.");
+    expect(await reducer.confirmToolCompletion({
+      backend: "acp:antigravity", threadId: "t-helper", toolUseId: "tu-sum", output: resp2,
+    })).toBe(true);
+    expect(standaloneCalls).toBe(0);
+    const meta = await store.listMetadata("t-helper");
+    expect(meta).toHaveLength(1);
+    expect(meta[0]!.helperUsage).toMatchObject({ model: "gpt-6-luna" });
+
+    // 3. If a summarized command is rejected/unconfirmed, standalone usage IS recorded so spent helper compute is never lost.
+    const p3 = await reducer.prepareCommand({
+      backend: "acp:antigravity", threadId: "t-helper", turnId: "turn-1",
+      toolUseId: "tu-discard", toolName: "run_command", command: "pnpm test",
+    });
+    const p3Out = p3!.wrappedCommand.match(/'([^']+\.out)'/)![1]!;
+    const p3Done = p3!.wrappedCommand.match(/'([^']+\.done)'/)![1]!;
+    const p3Ready = p3!.wrappedCommand.match(/'([^']+\.ready)'/)![1]!;
+    await fs.writeFile(p3Out, noisyOutput, "utf8");
+    await fs.writeFile(p3Done, "1\n", "utf8");
+    for (let i = 0; i < 100 && !(await fs.stat(p3Ready).catch(() => undefined))?.size; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    expect(await reducer.confirmToolCompletion({
+      backend: "acp:antigravity", threadId: "t-helper", toolUseId: "tu-discard", rejected: true,
+    })).toBe(false);
+    expect(standaloneCalls).toBe(1);
+
+    // 4. Retrieval after a 180k-token Antigravity context window charges the full
+    //    extra round-trip (cached + uncached + output) and turns savings negative.
+    const committed = meta[0]!;
+    store.recordParentContextTokens({
+      backend: "acp:antigravity",
+      threadId: "t-helper",
+      usedTokens: 180_000,
+    });
+    expect(await store.confirmDirectRetrieval({
+      objectId: committed.objectId,
+      threadId: "t-helper",
+      backend: "acp:antigravity",
+      bytes: committed.originalCharacters,
+    })).toBe(true);
+    const afterRetrieval = (await store.readMetadata(committed.objectId, "t-helper"))!;
+    expect(afterRetrieval).toMatchObject({
+      retrievalRequestCachedTokens: 180_000,
+      retrievalRequestUncachedTokens: 9_000,
+      retrievalRequestOutputTokens: 1_000,
+    });
+    const accounting = buildTokenMiserSubAgentAccounting({
+      entry: { ...afterRetrieval, helperUsage: undefined, parentModel: "gemini-4-neon" },
+    });
+    expect(accounting).toBeDefined();
+    expect(accounting!.savingsMicros).toBeLessThan(0);
   });
 });

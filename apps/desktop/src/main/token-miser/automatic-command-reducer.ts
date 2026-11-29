@@ -3,16 +3,17 @@ import { lstat, open, opendir, readFile, stat, unlink, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
-  TOKEN_MISER_DEFAULT_THRESHOLD_CHARACTERS,
   estimateTokenCount,
   takeUtf8Prefix,
   tokenMiserProviderModelVisibleCapBytes,
   utf8ByteLength,
+  type TokenMiserHelperUsage,
   type TokenMiserObjectMetadata,
 } from "./token-miser-types.js";
 import {
   TOKEN_MISER_OUTPUT_ENTRY_BYTES,
 } from "./token-miser-output-cache.js";
+import type { BoundedCommandHelper } from "./bounded-command-helper.js";
 import type { TokenMiserStagedObject, TokenMiserStore } from "./token-miser-store.js";
 
 export type AutomaticCommandBackend = "acp:antigravity" | "claude";
@@ -21,12 +22,15 @@ export type AutomaticCommandEligibility =
   | { eligible: true; shellMode: "subshell" | "brace" }
   | { eligible: false; reason: string };
 
+export const AUTOMATIC_TOKEN_MISER_DEFAULT_THRESHOLD_BYTES = 4_096;
+
 const MAX_WRAPPABLE_COMMAND_LENGTH = 32_768;
 const MAX_ACTIVE_SLOTS = 32;
 const DEFAULT_SLOT_TTL_MS = 2 * 60 * 60_000; // 2 hours: never unlink files under live long-running commands
-const DEFAULT_MAX_WAIT_ITERATIONS = 400; // 400 * 25ms = 10s fail-open ceiling
+const DEFAULT_MAX_WAIT_ITERATIONS = 560; // 560 * 25ms = 14s fail-open ceiling (covers 3s decision + 6s helper)
 const DEFAULT_DIGEST_TARGET_BYTES = 2_400;
-const MIN_NET_SAVINGS_BYTES = 256;
+const MIN_NET_SAVINGS_BYTES = 1_536;
+const MIN_REDUCTION_RATIO = 0.4;
 const MAX_REPETITION_PATTERNS = 2_048;
 const MAX_REGEX_LINE_SCAN_CHARS = 512;
 // Keep stored originals comfortably below TokenMiserOutputCache's 4 MiB entry
@@ -38,6 +42,10 @@ const ANSI_ESCAPE_PATTERN = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\
 const INSTRUCTION_FILE_PATTERN = /(?:^|[/\\\s"'`])(?:(?:AGENTS|CLAUDE|SKILL|UI-THEME|pr-style|pull_request_template|[^/\\\s"'`]*style-guide)\.md|action\.ya?ml|(?:\.github[/\\]+(?:PULL_REQUEST_TEMPLATE|ISSUE_TEMPLATE|workflows)|(?:\.github[/\\]+)?workflow-templates)[/\\]+[^\s"'`;&|]+\.(?:md|ya?ml))(?=$|[\s"'`\\;,)}\]])/i;
 const PROTECTED_READ_PATTERN = /\b(?:cat|head|tail|sed|nl|bat|less|more)\b[^;\n|&]*/gi;
 const LITERAL_FILE_READ_PATTERN = /^(?:cat|(?:head|tail)(?:\s+(?:-[nc]\s+\d+|-\d+))?|sed\s+-n\s+(?:'[^']+'|"[^"]+"|\d+(?:,\d+)?p)|nl(?:\s+-(?:[a-z]+(?:\s+\d+)?|[a-z]+\s+[a-z0-9_]+))*|bat(?:\s+--[a-z-]+(?:=\S+)?)*)\s+(?:--\s+)?(?:"[^"\\$`]+"|'[^']+'|[^\s"'\\$`;&|<>*?{}[\]()]+)\s*$/;
+const LEADING_ENV_ASSIGNMENTS_PATTERN = /^(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|"[^"]*"|\S+)\s+)*/;
+const INSPECTION_SEGMENT_PATTERN = /^(?:git\s+(?:(?:-[Cc]|--git-dir|--work-tree)(?:\s+\S+|=\S+)\s+)*(?:diff|show|status|log|branch|blame|ls-files|rev-parse|shortlog)\b|(?:rg|grep|egrep|fgrep|ag|ack|fd|find|ls|tree|sed|awk|nl|wc|stat|file|which|type|cat|head|tail|bat)\b)/;
+const SIMPLE_CD_SEGMENT_PATTERN = /^cd(?:\s+(?:'[^']*'|"[^"]*"|[^\s;&|]+))?\s*$/;
+const ZERO_TESTS_PATTERN = /\b(?:0\s+(?:tests?|passed|specs?)\b|no tests? (?:found|matched|ran|run))/i;
 const INTERACTIVE_COMMAND_PATTERN = /^(?:sudo\s+)?(?:vim|nvim|vi|nano|emacs|less|more|top|htop|man|ssh|tmux|screen|irb|pry|sqlite3)\b/i;
 const SHELL_STATE_ONLY_PATTERN = /^(?:cd|export|unset|alias|unalias|source|\.)(?:\s|$)/;
 const SHELL_STATE_MUTATION_PATTERN = /(?:^|[;&|]\s*)(?:cd|export|unset|alias|unalias|source|\.)\s/;
@@ -104,6 +112,26 @@ export function classifyAutomaticCommandEligibility(params: {
   return { eligible: true, shellMode: "subshell" };
 }
 
+export function isInspectionCommand(command: string): boolean {
+  const trimmed = command.trim();
+  if (!trimmed) return false;
+  const segments = splitShellControlSegments(trimmed);
+  if (segments.length === 0) return false;
+  let sawInspection = false;
+  for (const segment of segments) {
+    const withoutEnv = segment.replace(LEADING_ENV_ASSIGNMENTS_PATTERN, "").trim();
+    if (!withoutEnv || SIMPLE_CD_SEGMENT_PATTERN.test(withoutEnv)) {
+      continue;
+    }
+    const pipelineHead = firstUnquotedPipeSegment(withoutEnv).trim();
+    if (!INSPECTION_SEGMENT_PATTERN.test(pipelineHead)) {
+      return false;
+    }
+    sawInspection = true;
+  }
+  return sawInspection;
+}
+
 export function buildAutomaticCommandWrapper(params: {
   command: string;
   shellMode: "subshell" | "brace";
@@ -114,7 +142,7 @@ export function buildAutomaticCommandWrapper(params: {
   thresholdBytes?: number;
   maxWaitIterations?: number;
 }): string {
-  const threshold = Math.max(1, Math.floor(params.thresholdBytes ?? TOKEN_MISER_DEFAULT_THRESHOLD_CHARACTERS));
+  const threshold = Math.max(1, Math.floor(params.thresholdBytes ?? AUTOMATIC_TOKEN_MISER_DEFAULT_THRESHOLD_BYTES));
   const maxWait = Math.max(1, Math.floor(params.maxWaitIterations ?? DEFAULT_MAX_WAIT_ITERATIONS));
   const out = quotePosix(params.outPath);
   const done = quotePosix(params.donePath);
@@ -154,18 +182,31 @@ export function buildDeterministicCommandDigest(params: {
   handle: string;
   providerCapBytes: number;
   maxDigestBytes?: number;
+  minNetSavingsBytes?: number;
+  minReductionRatio?: number;
+  prefixNote?: string;
 }): {
   text: string;
   summary: string;
   usefulDetails: string[];
   originalBytes: number;
   replacementBytes: number;
+  totalLines: number;
+  repeatedLines: number;
+  zeroTests: boolean;
+  sample: string;
+  detail: string;
 } | undefined {
   const originalBytes = params.originalBytes ?? utf8ByteLength(params.output);
   const effectiveBaselineBytes = Math.min(originalBytes, params.providerCapBytes);
+  const minNetSavings = params.minNetSavingsBytes ?? MIN_NET_SAVINGS_BYTES;
+  const minReductionRatio = params.minReductionRatio ?? MIN_REDUCTION_RATIO;
+  const maxBySavings = Math.max(0, effectiveBaselineBytes - minNetSavings);
+  const maxByRatio = Math.floor(effectiveBaselineBytes * (1 - minReductionRatio));
   const maxDigestBytes = Math.min(
     params.maxDigestBytes ?? DEFAULT_DIGEST_TARGET_BYTES,
-    Math.max(0, effectiveBaselineBytes - MIN_NET_SAVINGS_BYTES),
+    maxBySavings,
+    maxByRatio,
   );
   if (maxDigestBytes < 320) {
     return undefined;
@@ -289,6 +330,9 @@ export function buildDeterministicCommandDigest(params: {
   const footer = `Output reference: ${params.handle} (use read_token_miser_output or search_token_miser_output with objectId "${params.handle}" for exact lines)`;
 
   const sections: string[] = [];
+  if (params.prefixNote?.trim()) {
+    sections.push(params.prefixNote.trim());
+  }
   if (failures.length > 0) {
     sections.push(`Errors / failures:\n${failures.join("\n")}`);
   }
@@ -314,15 +358,33 @@ export function buildDeterministicCommandDigest(params: {
   const body = assembleBoundedSections(sections, bodyBudget);
   const text = `${header}\n\n${body}\n\n${footer}`;
   const replacementBytes = utf8ByteLength(text);
-  if (replacementBytes >= effectiveBaselineBytes - MIN_NET_SAVINGS_BYTES) {
+  if (replacementBytes > effectiveBaselineBytes - minNetSavings || replacementBytes > maxByRatio) {
     return undefined;
   }
 
-  const summary = `${commandLabel}${exitText}: ${totalLines} lines (${originalBytes} bytes) reduced to ${replacementBytes} bytes.`;
+  const summary = params.prefixNote?.trim()
+    ? takeUtf8Prefix(params.prefixNote.trim(), 320)
+    : `${commandLabel}${exitText}: ${totalLines} lines (${originalBytes} bytes) reduced to ${replacementBytes} bytes.`;
   const usefulDetails = [
     ...failures.slice(0, 4),
     ...summaries.slice(0, 2),
   ].slice(0, 6);
+  const zeroTests = summaries.some((line) => ZERO_TESTS_PATTERN.test(line))
+    || tail.some((line) => ZERO_TESTS_PATTERN.test(line));
+  const sample = takeUtf8Prefix(
+    [...head.slice(0, 4), ...failures.slice(0, 4), ...tail.slice(-4)].join("\n"),
+    512,
+  );
+  const detail = takeUtf8Prefix(
+    [
+      ...(failures.length > 0 ? [`Failures:\n${failures.join("\n")}`] : []),
+      ...(summaries.length > 0 ? [`Summary:\n${summaries.join("\n")}`] : []),
+      ...(diffHeaders.length > 0 ? [`Diff headers:\n${diffHeaders.join("\n")}`] : []),
+      ...(head.length > 0 ? [`Head:\n${head.join("\n")}`] : []),
+      ...(tail.length > 0 ? [`Tail:\n${tail.join("\n")}`] : []),
+    ].join("\n\n"),
+    2_048,
+  );
 
   return {
     text,
@@ -330,6 +392,11 @@ export function buildDeterministicCommandDigest(params: {
     usefulDetails,
     originalBytes,
     replacementBytes,
+    totalLines,
+    repeatedLines: totalRepeatedLines,
+    zeroTests,
+    sample,
+    detail,
   };
 }
 
@@ -356,6 +423,8 @@ type ActiveSlot = {
   handle?: string;
   staged?: TokenMiserStagedObject;
   deliveredText?: string;
+  abortController: AbortController;
+  recordStandaloneHelperUsage?: () => Promise<void>;
 };
 
 export type AutomaticCommandTokenMiserOptions = {
@@ -365,6 +434,11 @@ export type AutomaticCommandTokenMiserOptions = {
     model?: string;
     serviceTier?: string;
   } | undefined>;
+  resolveHelper?: (params: {
+    backend: AutomaticCommandBackend;
+    threadId: string;
+    turnId: string;
+  }) => BoundedCommandHelper | undefined;
   onInterceptionStored?: (metadata: TokenMiserObjectMetadata) => void | Promise<void>;
   thresholdBytes?: number;
   platform?: NodeJS.Platform;
@@ -380,7 +454,7 @@ export class AutomaticCommandTokenMiser {
   private readonly slotTtlMs: number;
 
   constructor(private readonly options: AutomaticCommandTokenMiserOptions) {
-    this.thresholdBytes = options.thresholdBytes ?? TOKEN_MISER_DEFAULT_THRESHOLD_CHARACTERS;
+    this.thresholdBytes = options.thresholdBytes ?? AUTOMATIC_TOKEN_MISER_DEFAULT_THRESHOLD_BYTES;
     this.slotTtlMs = options.slotTtlMs ?? DEFAULT_SLOT_TTL_MS;
   }
 
@@ -490,6 +564,7 @@ export class AutomaticCommandTokenMiser {
       processed: false,
       confirming: false,
       closed: false,
+      abortController: new AbortController(),
     };
 
     slot.ttlTimer = setTimeout(() => {
@@ -546,6 +621,7 @@ export class AutomaticCommandTokenMiser {
 
   private async processCompletedOutput(slot: ActiveSlot, doneRaw: string): Promise<void> {
     let stagedForCleanup: TokenMiserStagedObject | undefined;
+    let unbilledHelperUsage: (() => Promise<void>) | undefined;
     try {
       const parsedExit = Number.parseInt(doneRaw.trim(), 10);
       const exitCode = Number.isInteger(parsedExit) && parsedExit >= 0 && parsedExit <= 255
@@ -559,14 +635,19 @@ export class AutomaticCommandTokenMiser {
         return;
       }
 
+      const providerCapBytes = tokenMiserProviderModelVisibleCapBytes(slot.backend, { exitCode });
+      if (isInspectionCommand(slot.originalCommand) && originalBytes <= providerCapBytes) {
+        if (!slot.closed) await writeReadyPassThrough(slot.readyPath);
+        return;
+      }
+
       const rawText = await readBoundedTextFile(slot.outPath, originalBytes, MAX_STORED_ORIGINAL_BYTES);
       if (slot.closed) {
         return;
       }
 
-      const providerCapBytes = tokenMiserProviderModelVisibleCapBytes(slot.backend, { exitCode });
       const handle = this.options.store.issueOutputHandle();
-      const digest = buildDeterministicCommandDigest({
+      const baseDigest = buildDeterministicCommandDigest({
         command: slot.originalCommand,
         exitCode,
         output: rawText,
@@ -574,9 +655,59 @@ export class AutomaticCommandTokenMiser {
         handle,
         providerCapBytes,
       });
-      if (!digest || slot.closed) {
+      if (!baseDigest || slot.closed) {
         if (!slot.closed) await writeReadyPassThrough(slot.readyPath);
         return;
+      }
+
+      let digest = baseDigest;
+      let helperUsage: TokenMiserHelperUsage | undefined;
+      const helper = this.options.resolveHelper?.({
+        backend: slot.backend,
+        threadId: slot.threadId,
+        turnId: slot.turnId,
+      });
+      if (helper?.evaluateAutomatic && !slot.closed) {
+        const decision = await helper.evaluateAutomatic(
+          {
+            command: slot.originalCommand,
+            exitCode,
+            bytes: originalBytes,
+            lines: baseDigest.totalLines,
+            repeatedLines: baseDigest.repeatedLines,
+            zeroTests: baseDigest.zeroTests,
+            sample: baseDigest.sample,
+            detail: baseDigest.detail,
+            providerCapBytes,
+          },
+          slot.abortController.signal,
+        ).catch(() => undefined);
+        if (slot.closed) {
+          await decision?.recordStandaloneUsage?.().catch(() => undefined);
+          return;
+        }
+        if (decision?.action === "pass_through") {
+          await decision.recordStandaloneUsage?.().catch(() => undefined);
+          await writeReadyPassThrough(slot.readyPath);
+          return;
+        }
+        helperUsage = decision?.helperUsage;
+        unbilledHelperUsage = decision?.recordStandaloneUsage;
+        const prefixNote = decision?.summary ?? decision?.note;
+        if (prefixNote) {
+          const enrichedDigest = buildDeterministicCommandDigest({
+            command: slot.originalCommand,
+            exitCode,
+            output: rawText,
+            originalBytes,
+            handle,
+            providerCapBytes,
+            prefixNote,
+          });
+          if (enrichedDigest) {
+            digest = enrichedDigest;
+          }
+        }
       }
 
       const parentModel = await this.options.resolveParentModel?.(
@@ -584,6 +715,8 @@ export class AutomaticCommandTokenMiser {
         slot.threadId,
       ).catch(() => undefined);
       if (slot.closed) {
+        await unbilledHelperUsage?.().catch(() => undefined);
+        unbilledHelperUsage = undefined;
         return;
       }
 
@@ -603,6 +736,7 @@ export class AutomaticCommandTokenMiser {
           usefulDetails: digest.usefulDetails,
         },
         disposition: "summarized",
+        ...(helperUsage ? { helperUsage } : {}),
         ...(parentModel?.model ? { parentModel: parentModel.model } : {}),
         ...(parentModel?.serviceTier ? { parentServiceTier: parentModel.serviceTier } : {}),
       });
@@ -612,6 +746,8 @@ export class AutomaticCommandTokenMiser {
       if (slot.closed) {
         stagedForCleanup = undefined;
         await staged.discard().catch(() => undefined);
+        await unbilledHelperUsage?.().catch(() => undefined);
+        unbilledHelperUsage = undefined;
         return;
       }
 
@@ -619,18 +755,25 @@ export class AutomaticCommandTokenMiser {
       if (slot.closed) {
         stagedForCleanup = undefined;
         await staged.discard().catch(() => undefined);
+        await unbilledHelperUsage?.().catch(() => undefined);
+        unbilledHelperUsage = undefined;
         return;
       }
 
       slot.handle = handle;
       slot.staged = staged;
       slot.deliveredText = digest.text;
+      slot.recordStandaloneHelperUsage = unbilledHelperUsage;
+      unbilledHelperUsage = undefined;
       stagedForCleanup = undefined;
 
       await writeFile(slot.readyPath, "1\n", { encoding: "utf8", mode: 0o600 });
     } catch {
       if (stagedForCleanup) {
         await stagedForCleanup.discard().catch(() => undefined);
+      }
+      if (unbilledHelperUsage) {
+        await unbilledHelperUsage().catch(() => undefined);
       }
       if (!slot.closed) {
         await writeReadyPassThrough(slot.readyPath);
@@ -668,6 +811,8 @@ export class AutomaticCommandTokenMiser {
       && typeof params.output === "string"
       && params.output.includes(`Output reference: ${handle} (`),
     );
+    const standaloneUsage = slot.recordStandaloneHelperUsage;
+    slot.recordStandaloneHelperUsage = undefined;
     await this.disposeSlot(key, slot, !confirmed);
     if (confirmed && staged) {
       try {
@@ -676,9 +821,11 @@ export class AutomaticCommandTokenMiser {
         return true;
       } catch {
         await staged.discard().catch(() => undefined);
+        await standaloneUsage?.().catch(() => undefined);
         return false;
       }
     }
+    await standaloneUsage?.().catch(() => undefined);
     return false;
   }
 
@@ -710,15 +857,60 @@ export class AutomaticCommandTokenMiser {
     const originalBytes = utf8ByteLength(params.output);
     const providerCapBytes = tokenMiserProviderModelVisibleCapBytes(params.backend);
     const handle = this.options.store.issueOutputHandle();
-    const digest = buildDeterministicCommandDigest({
+    const baseDigest = buildDeterministicCommandDigest({
       command: params.commandLabel,
       output: params.output,
       originalBytes,
       handle,
       providerCapBytes,
     });
-    if (!digest) {
+    if (!baseDigest) {
       return undefined;
+    }
+    let digest = baseDigest;
+    let helperUsage: TokenMiserHelperUsage | undefined;
+    let standaloneUsage: (() => Promise<void>) | undefined;
+    const helper = this.options.resolveHelper?.({
+      backend: params.backend,
+      threadId: params.threadId,
+      turnId: params.turnId,
+    });
+    if (helper?.evaluateAutomatic) {
+      const controller = new AbortController();
+      const decision = await helper.evaluateAutomatic(
+        {
+          command: params.commandLabel,
+          exitCode: 0,
+          bytes: originalBytes,
+          lines: baseDigest.totalLines,
+          repeatedLines: baseDigest.repeatedLines,
+          zeroTests: baseDigest.zeroTests,
+          sample: baseDigest.sample,
+          detail: baseDigest.detail,
+          providerCapBytes,
+        },
+        controller.signal,
+      ).catch(() => undefined);
+      if (decision?.action === "pass_through") {
+        await decision.recordStandaloneUsage?.().catch(() => undefined);
+        return undefined;
+      }
+      helperUsage = decision?.helperUsage;
+      standaloneUsage = decision?.recordStandaloneUsage;
+      const prefixNote = decision?.summary ?? decision?.note;
+      if (prefixNote) {
+        const enrichedDigest = buildDeterministicCommandDigest({
+          command: params.commandLabel,
+          output: params.output,
+          originalBytes,
+          handle,
+          providerCapBytes,
+          prefixNote,
+        });
+        if (enrichedDigest) {
+          digest = enrichedDigest;
+        }
+      }
     }
     const parentModel = await this.options.resolveParentModel?.(
       params.backend,
@@ -744,6 +936,7 @@ export class AutomaticCommandTokenMiser {
           usefulDetails: digest.usefulDetails,
         },
         disposition: "summarized",
+        ...(helperUsage ? { helperUsage } : {}),
         ...(parentModel?.model ? { parentModel: parentModel.model } : {}),
         ...(parentModel?.serviceTier ? { parentServiceTier: parentModel.serviceTier } : {}),
       });
@@ -751,6 +944,7 @@ export class AutomaticCommandTokenMiser {
       await this.options.onInterceptionStored?.(staged.metadata);
       return digest.text;
     } catch {
+      await standaloneUsage?.().catch(() => undefined);
       return undefined;
     }
   }
@@ -799,6 +993,7 @@ export class AutomaticCommandTokenMiser {
       this.slots.delete(key);
     }
     slot.closed = true;
+    slot.abortController.abort();
     if (slot.pollTimer) {
       clearTimeout(slot.pollTimer);
       slot.pollTimer = undefined;
@@ -810,13 +1005,102 @@ export class AutomaticCommandTokenMiser {
     if (slot.processing) {
       await slot.processing.catch(() => undefined);
     }
-    if (discardStaged && slot.staged) {
-      const staged = slot.staged;
-      slot.staged = undefined;
-      await staged.discard().catch(() => undefined);
+    if (discardStaged) {
+      if (slot.staged) {
+        const staged = slot.staged;
+        slot.staged = undefined;
+        await staged.discard().catch(() => undefined);
+      }
+      if (slot.recordStandaloneHelperUsage) {
+        const recordUsage = slot.recordStandaloneHelperUsage;
+        slot.recordStandaloneHelperUsage = undefined;
+        await recordUsage().catch(() => undefined);
+      }
     }
     await cleanupSlotFiles(slot);
   }
+}
+
+function splitShellControlSegments(command: string): string[] {
+  const segments: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | undefined;
+  let escaped = false;
+  for (let i = 0; i < command.length; i++) {
+    const ch = command[i]!;
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (quote === "'") {
+      current += ch;
+      if (ch === "'") quote = undefined;
+      continue;
+    }
+    if (ch === "\\") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (quote === '"') {
+      current += ch;
+      if (ch === '"') quote = undefined;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      current += ch;
+      quote = ch;
+      continue;
+    }
+    const next = command[i + 1];
+    if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+      if (current.trim()) segments.push(current.trim());
+      current = "";
+      i++;
+      continue;
+    }
+    if (ch === ";" || ch === "\n") {
+      if (current.trim()) segments.push(current.trim());
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+  if (current.trim()) segments.push(current.trim());
+  return segments;
+}
+
+function firstUnquotedPipeSegment(segment: string): string {
+  let quote: "'" | '"' | undefined;
+  let escaped = false;
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i]!;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quote === "'") {
+      if (ch === "'") quote = undefined;
+      continue;
+    }
+    if (ch === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = undefined;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === "|") {
+      return segment.slice(0, i);
+    }
+  }
+  return segment;
 }
 
 function containsProtectedFileRead(command: string): boolean {

@@ -2505,6 +2505,7 @@ export class DesktopBackendRegistry {
       resolveThreadMcpRootDirectories: (...args: Parameters<ThreadMcpConnections["resolveThreadMcpRootDirectories"]>) => this.threadMcpConnections.resolveThreadMcpRootDirectories(...args),
       get resolveTokenMiserDefaultEnabledFn() { return current().resolveTokenMiserDefaultEnabledFn; },
       get resolveTokenMiserBoundedCommands() { return current().resolveTokenMiserBoundedCommands; },
+      get resolveBoundedCommandHelper() { return current().resolveBoundedCommandHelper; },
       boundedCommandsEnabled: (override?: boolean) => current().boundedCommandsEnabled(override),
       get resolveTokenMiserEnabledFn() { return current().resolveTokenMiserEnabledFn; },
       resolveAutomaticTokenMiserEnabled: (...args: Parameters<typeof this.resolveAutomaticTokenMiserEnabled>) => this.resolveAutomaticTokenMiserEnabled(...args),
@@ -5216,11 +5217,14 @@ export class DesktopBackendRegistry {
     const captureEnabled = process.platform !== "win32"
       && ["codex", "claude", "acp:antigravity"].includes(backend)
       && this.resolveTokenMiserBoundedCommands();
+    const legacyAutomaticEnabled = process.platform !== "win32"
+      && (backend === "claude" || backend === "acp:antigravity")
+      && this.resolveTokenMiserEnabledFn();
     return {
       modelDefaults: showBackendDefaults ? defaults[backend] : undefined,
       modelProviderDefaults: Object.fromEntries(Object.entries(defaults)
         .filter(([key]) => (showBackendDefaults && key === backend) || (backend === "codex" && key.startsWith("codex-provider:")))),
-      ...(backend === "codex" || captureEnabled ? {
+      ...(backend === "codex" || captureEnabled || legacyAutomaticEnabled ? {
         tokenMiser: {
           enabled: captureEnabled || this.resolveTokenMiserEnabledFn(),
           defaultEnabled: this.resolveTokenMiserDefaultEnabledFn(),
@@ -22027,7 +22031,8 @@ export class DesktopBackendRegistry {
     }
     if (backend === "claude" || backend === "acp:antigravity") {
       return process.platform !== "win32"
-        && this.resolveTokenMiserEnabledForOverride(threadOverride);
+        && (this.resolveTokenMiserBoundedCommands() || this.resolveTokenMiserEnabledFn())
+        && (threadOverride ?? this.resolveTokenMiserDefaultEnabledFn());
     }
     return false;
   }
