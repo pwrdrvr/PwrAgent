@@ -184,6 +184,12 @@ export type { ThreadWorkspaceMode } from "./subthread-launchpads";
 export type ArchiveThreadOptions = {
   includeSubthreads?: boolean;
   /**
+   * Archive targets one by one in array order (used for pre-expanded
+   * descendant-first Archive Settled batches so children finish archiving
+   * before their settled parent while still coalescing into one refresh).
+   */
+  sequential?: boolean;
+  /**
    * The thread to open when the open thread is archived: the sidebar passes
    * the row after it as the operator sees the list. Without it, selection
    * falls back to the first loaded thread.
@@ -9729,7 +9735,14 @@ export function useThreadNavigation(
     archiveRefreshBatchesRef.current++;
     let results: ArchivedThreadRef[][];
     try {
-      results = await Promise.all(threads.map((thread) => archiveThread(thread, options, collectRefresh)));
+      if (options?.sequential) {
+        results = [];
+        for (const thread of threads) {
+          results.push(await archiveThread(thread, options, collectRefresh));
+        }
+      } else {
+        results = await Promise.all(threads.map((thread) => archiveThread(thread, options, collectRefresh)));
+      }
     } finally {
       archiveRefreshBatchesRef.current--;
       const eventOwners = [...archiveEventRefreshOwnersRef.current.values()];

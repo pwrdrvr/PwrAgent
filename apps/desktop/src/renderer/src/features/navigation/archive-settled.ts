@@ -1,0 +1,373 @@
+import { classifyDirectory } from "@pwragent/shared/directory-navigation";
+import {
+  isNavigationThreadRunning,
+  type NavigationThreadSummary,
+} from "@pwragent/shared/contracts/navigation";
+import type { FederationTarget } from "@pwragent/shared/contracts/federation";
+import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
+import type { DesktopApi } from "../../lib/desktop-api";
+import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
+import {
+  readNavigationArchiveGroup,
+  type NavigationArchiveMember,
+} from "../../lib/navigation-archive-group";
+import { resolveThreadParentKey } from "@pwragent/shared/subthreads";
+
+const DAY_MS = 86_400_000;
+
+/** The most settled roots one Archive Settled pass reads and plans. */
+export const ARCHIVE_SETTLED_MAX_ROOTS = 1_000;
+
+export type ArchiveSettledAgeOptionId = "7d" | "14d" | "30d" | "all";
+
+export type ArchiveSettledAgeOption = {
+  id: ArchiveSettledAgeOptionId;
+  /** Short phrase for summaries, e.g. "older than 7 days" or "all settled". */
+  label: string;
+  /** Menu item label with ellipsis. */
+  menuLabel: string;
+  /** Minimum settled age in ms, or undefined for all settled threads. */
+  minAgeMs?: number;
+  /** Whole days threshold, when age-filtered. */
+  days?: number;
+};
+
+export const ARCHIVE_SETTLED_AGE_OPTIONS: readonly ArchiveSettledAgeOption[] = [
+  { id: "7d", label: "older than 7 days", menuLabel: "Older than 7 days…", days: 7, minAgeMs: 7 * DAY_MS },
+  { id: "14d", label: "older than 14 days", menuLabel: "Older than 14 days…", days: 14, minAgeMs: 14 * DAY_MS },
+  { id: "30d", label: "older than 30 days", menuLabel: "Older than 30 days…", days: 30, minAgeMs: 30 * DAY_MS },
+  { id: "all", label: "all settled", menuLabel: "All settled…" },
+];
+
+export type ArchiveSettledMatchedRoot = {
+  root: NavigationThreadSummary;
+  /** Number of unique sub-threads in this root's tray that archive before it. */
+  descendantCount: number;
+};
+
+export type ArchiveSettledSelection = {
+  /** Matched settled roots, oldest settled first. */
+  matchedRoots: ArchiveSettledMatchedRoot[];
+  /**
+   * Exact deduplicated list to archive, in descendant-first order (children
+   * before their settled parent so no sub-thread is ungrouped back to Unpinned).
+   */
+  archiveOrder: NavigationThreadSummary[];
+  /** Total threads that will be archived (matched roots + unique tray descendants). */
+  totalCount: number;
+  /** Unique sub-threads included from settled trays. */
+  descendantCount: number;
+  /** Settled roots matching the age filter that could not be archived (busy or unsupported). */
+  skippedCount: number;
+};
+
+function isBusyForArchive(
+  thread: Pick<NavigationThreadSummary, "threadStatus" | "hasActiveSubAgent" | "hasBackgroundTasks" | "queuedTurns">,
+): boolean {
+  return isNavigationThreadRunning(thread) || (thread.queuedTurns?.length ?? 0) > 0;
+}
+
+/**
+ * Pure candidate-set selection for Archive Settled:
+ * - Includes only settled, unpinned, idle, non-archived ordinary threads
+ *   matching the chosen age filter (`all` or `now - settledAt >= minAgeMs`).
+ * - Excludes pinned, unpinned, snoozed, archived, and native sub-agent threads.
+ * - Counts settled roots matching the age filter that are busy or fail
+ *   `canArchive` (or whose tray contains a busy/unarchivable descendant) in
+ *   `skippedCount` without including them.
+ * - Orders matched roots oldest-settled first, and orders `archiveOrder`
+ *   descendant-first with deduplication.
+ */
+export function selectArchiveSettledCandidates(params: {
+  roots: readonly NavigationThreadSummary[];
+  now: number;
+  option: ArchiveSettledAgeOption;
+  canArchive: (thread: NavigationThreadSummary) => boolean;
+  /**
+   * Descendants inside a settled root's tray, in descendant-first order.
+   * Must not include the root's unsettled parent.
+   */
+  descendantsOf?: (root: NavigationThreadSummary) => readonly NavigationThreadSummary[];
+}): ArchiveSettledSelection {
+  const { roots, now, option, canArchive, descendantsOf } = params;
+  const eligibleRoots: NavigationThreadSummary[] = [];
+  let skippedCount = 0;
+
+  for (const root of roots) {
+    if (root.codexNativeSubAgent !== undefined) continue;
+    if (root.archivedAt !== undefined) continue;
+    if (root.pinnedRank !== undefined) continue;
+    if (root.settledAt === undefined || !Number.isFinite(root.settledAt)) continue;
+    if (isThreadSnoozed(root, now)) continue;
+    if (option.minAgeMs !== undefined && now - root.settledAt < option.minAgeMs) continue;
+    if (isBusyForArchive(root) || !canArchive(root)) {
+      skippedCount += 1;
+      continue;
+    }
+    eligibleRoots.push(root);
+  }
+
+  eligibleRoots.sort((left, right) =>
+    (left.settledAt ?? 0) - (right.settledAt ?? 0)
+    || left.id.localeCompare(right.id),
+  );
+
+  const rootKeys = new Set(eligibleRoots.map(threadSummaryIdentityKey));
+  const seenArchiveKeys = new Set<string>();
+  const matchedRoots: ArchiveSettledMatchedRoot[] = [];
+  const archiveOrder: NavigationThreadSummary[] = [];
+
+  for (const root of eligibleRoots) {
+    const rootKey = threadSummaryIdentityKey(root);
+    const rawDescendants = descendantsOf ? descendantsOf(root) : [];
+    const trayDescendants: NavigationThreadSummary[] = [];
+    let trayBlocked = false;
+
+    for (const descendant of rawDescendants) {
+      const descKey = threadSummaryIdentityKey(descendant);
+      if (descKey === rootKey) continue;
+      if (descendant.codexNativeSubAgent !== undefined || descendant.archivedAt !== undefined) continue;
+      if (isBusyForArchive(descendant) || !canArchive(descendant)) {
+        trayBlocked = true;
+        break;
+      }
+      if (!seenArchiveKeys.has(descKey) && !rootKeys.has(descKey)) {
+        trayDescendants.push(descendant);
+      }
+    }
+
+    if (trayBlocked) {
+      skippedCount += 1;
+      continue;
+    }
+
+    let addedDescendants = 0;
+    for (const descendant of trayDescendants) {
+      const descKey = threadSummaryIdentityKey(descendant);
+      if (seenArchiveKeys.has(descKey)) continue;
+      seenArchiveKeys.add(descKey);
+      archiveOrder.push(descendant);
+      addedDescendants += 1;
+    }
+
+    if (!seenArchiveKeys.has(rootKey)) {
+      seenArchiveKeys.add(rootKey);
+      archiveOrder.push(root);
+      matchedRoots.push({ root, descendantCount: addedDescendants });
+    }
+  }
+
+  return {
+    matchedRoots,
+    archiveOrder,
+    totalCount: archiveOrder.length,
+    descendantCount: archiveOrder.length - matchedRoots.length,
+    skippedCount,
+  };
+}
+
+function archiveMemberToSummary(
+  member: NavigationArchiveMember,
+  loadedByKey: ReadonlyMap<string, NavigationThreadSummary>,
+): NavigationThreadSummary {
+  const key = threadSummaryIdentityKey(member);
+  const existing = loadedByKey.get(key);
+  if (existing) return existing;
+  return {
+    id: member.id,
+    source: member.source,
+    title: member.title ?? member.id,
+    titleSource: member.titleSource ?? "explicit",
+    executionMode: "default",
+    createdAt: 0,
+    updatedAt: 0,
+    inbox: { inInbox: false, reason: "new-thread" },
+    linkedDirectories: member.linkedDirectories ?? [],
+    ...(member.gitBranch ? { gitBranch: member.gitBranch } : {}),
+    ...(member.federation ? { federation: member.federation } : {}),
+  };
+}
+
+function threadBelongsToDirectory(
+  thread: NavigationThreadSummary,
+  directoryKey: string,
+): boolean {
+  if (thread.checkoutProject?.key === directoryKey) return true;
+  if (thread.linkedDirectories.some((linked) => classifyDirectory(linked).key === directoryKey)) {
+    return true;
+  }
+  return directoryKey === "unlinked" && thread.linkedDirectories.length === 0 && !thread.checkoutProject;
+}
+
+function collectLoadedDescendantsPostOrder(
+  root: NavigationThreadSummary,
+  loadedThreads: readonly NavigationThreadSummary[],
+  byKey: ReadonlyMap<string, NavigationThreadSummary>,
+): NavigationThreadSummary[] {
+  const childrenByParent = new Map<string, NavigationThreadSummary[]>();
+  for (const thread of loadedThreads) {
+    const parentKey = resolveThreadParentKey(thread, byKey);
+    if (!parentKey) continue;
+    const list = childrenByParent.get(parentKey) ?? [];
+    list.push(thread);
+    childrenByParent.set(parentKey, list);
+  }
+  const result: NavigationThreadSummary[] = [];
+  const visited = new Set<string>([threadSummaryIdentityKey(root)]);
+  const visit = (parentKey: string, depth: number): void => {
+    if (depth > 32) return;
+    for (const child of childrenByParent.get(parentKey) ?? []) {
+      const key = threadSummaryIdentityKey(child);
+      if (visited.has(key)) continue;
+      visited.add(key);
+      visit(key, depth + 1);
+      result.push(child);
+    }
+  };
+  visit(threadSummaryIdentityKey(root), 0);
+  return result;
+}
+
+let nextSettledScan = 0;
+
+/**
+ * Discovers the project's complete Archive Settled plan:
+ * - Reads all settled roots from the owner via `getNavigationQueryPage`
+ *   (`kind: "directory", settled: "only"`), or falls back to `loadedThreads`
+ *   when paged queries are unavailable.
+ * - Expands settled roots that have sub-threads via `readNavigationArchiveGroup`
+ *   so trays archive completely in descendant-first order.
+ */
+export async function discoverArchiveSettledPlan(params: {
+  api?: Pick<DesktopApi, "getNavigationQueryPage" | "releaseNavigationQuery" | "readFederationHealth">;
+  directoryKey: string;
+  option: ArchiveSettledAgeOption;
+  now: number;
+  windowTarget?: FederationTarget;
+  loadedThreads: readonly NavigationThreadSummary[];
+  canArchive: (thread: NavigationThreadSummary) => boolean;
+}): Promise<ArchiveSettledSelection> {
+  const { api, directoryKey, option, now, windowTarget, loadedThreads, canArchive } = params;
+  const loadedByKey = new Map(loadedThreads.map((thread) => [threadSummaryIdentityKey(thread), thread]));
+
+  let roots: NavigationThreadSummary[];
+  const rootsWithOwnerChildren = new Set<string>();
+  if (api?.getNavigationQueryPage) {
+    const token = `archive-settled:${++nextSettledScan}`;
+    const deadlineAt = Date.now() + 10_000;
+    const discovered: NavigationThreadSummary[] = [];
+    const seenCursors = new Set<string>();
+    let cursor: string | undefined;
+    let generation: string | undefined;
+    let epoch: string | undefined;
+    try {
+      do {
+        if (Date.now() >= deadlineAt) {
+          throw new Error("Reading settled threads timed out. No threads were archived.");
+        }
+        const page = await api.getNavigationQueryPage(
+          {
+            protocol: 2,
+            consumer: "main-sidebar",
+            inventory: "owner",
+            query: { kind: "directory", directoryKey, settled: "only" },
+            pageSize: 100,
+            ...(windowTarget ? { federationTarget: windowTarget } : {}),
+            ...(cursor ? { cursor } : {}),
+            deadlineAt,
+          },
+          token,
+        );
+        if (page.coverage.state === "degraded") {
+          throw new Error("Settled thread list is incomplete: a provider did not list its threads. No threads were archived.");
+        }
+        if (page.coverage.state === "checking") {
+          throw new Error("PwrAgent is still listing threads from its providers. Try again in a moment.");
+        }
+        if (
+          page.protocol !== 2
+          || page.unchanged
+          || page.coverage.state !== "complete"
+          || (generation && (generation !== page.generation || epoch !== page.ownerEpoch))
+        ) {
+          throw new Error("Settled threads changed while reading them. Try again.");
+        }
+        generation = page.generation;
+        epoch = page.ownerEpoch;
+        for (const entry of page.entries) {
+          discovered.push(entry.row);
+          if (entry.row.ordinaryChildCount > 0 || (entry.row.viewerChildCount ?? 0) > 0) {
+            rootsWithOwnerChildren.add(threadSummaryIdentityKey(entry.row));
+          }
+          if (discovered.length >= ARCHIVE_SETTLED_MAX_ROOTS) break;
+        }
+        if (discovered.length >= ARCHIVE_SETTLED_MAX_ROOTS) break;
+        cursor = page.nextCursor;
+        if (cursor && (seenCursors.has(cursor) || page.entries.length === 0)) {
+          throw new Error("Settled thread cursor did not advance.");
+        }
+        if (cursor) seenCursors.add(cursor);
+      } while (cursor);
+    } finally {
+      await api.releaseNavigationQuery?.(token).catch(() => undefined);
+    }
+    roots = discovered;
+  } else {
+    const directoryMembers = loadedThreads.filter((thread) => threadBelongsToDirectory(thread, directoryKey));
+    const directoryByKey = new Map(directoryMembers.map((thread) => [threadSummaryIdentityKey(thread), thread]));
+    const hasSettledParentInDirectory = (thread: NavigationThreadSummary): boolean => {
+      let current: NavigationThreadSummary | undefined = thread;
+      const seen = new Set<string>();
+      for (let depth = 0; depth < 32 && current; depth += 1) {
+        const parentKey = resolveThreadParentKey(current, directoryByKey);
+        if (!parentKey || seen.has(parentKey)) return false;
+        seen.add(parentKey);
+        const parent = directoryByKey.get(parentKey);
+        if (!parent) return false;
+        if (parent.pinnedRank === undefined && parent.settledAt !== undefined) return true;
+        current = parent;
+      }
+      return false;
+    };
+    roots = directoryMembers.filter(
+      (thread) => thread.pinnedRank === undefined && thread.settledAt !== undefined && !hasSettledParentInDirectory(thread),
+    );
+  }
+
+  // First pass: identify age-matched eligible roots so we only read sub-thread
+  // groups for roots that actually matched the chosen age threshold.
+  const preliminary = selectArchiveSettledCandidates({
+    roots,
+    now,
+    option,
+    canArchive,
+  });
+
+  const descendantsByRootKey = new Map<string, NavigationThreadSummary[]>();
+  for (const { root } of preliminary.matchedRoots) {
+    const rootKey = threadSummaryIdentityKey(root);
+    const mayHaveChildren = rootsWithOwnerChildren.has(rootKey);
+    if (api?.getNavigationQueryPage && mayHaveChildren) {
+      const members = await readNavigationArchiveGroup({ api, thread: root, windowTarget });
+      descendantsByRootKey.set(
+        rootKey,
+        members
+          .filter((member) => threadSummaryIdentityKey(member) !== rootKey)
+          .map((member) => archiveMemberToSummary(member, loadedByKey)),
+      );
+    } else {
+      const loadedDescendants = collectLoadedDescendantsPostOrder(root, loadedThreads, loadedByKey);
+      if (loadedDescendants.length > 0) {
+        descendantsByRootKey.set(rootKey, loadedDescendants);
+      }
+    }
+  }
+
+  return selectArchiveSettledCandidates({
+    roots,
+    now,
+    option,
+    canArchive,
+    descendantsOf: (root) => descendantsByRootKey.get(threadSummaryIdentityKey(root)) ?? [],
+  });
+}

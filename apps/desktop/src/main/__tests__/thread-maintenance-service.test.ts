@@ -1636,4 +1636,58 @@ describe("archived checkouts removal can actually remove", () => {
       expect(run.items?.every((item) => item.status === "done")).toBe(true);
     }), { numRuns: 8 });
   });
+
+  it("offers settled threads first as archive candidates in both count and age modes", async () => {
+    const unsettledOld = candidate("unsettled-old", { daysIdle: 60 });
+    const unsettledNew = candidate("unsettled-new", { daysIdle: 35 });
+    const settledOlder: ThreadArchiveCandidate = {
+      ...candidate("settled-older", { daysIdle: 20 }),
+      overlay: { backend: "codex", threadId: "settled-older", extraLinkedDirectories: [], settledAt: NOW - 15 * DAY },
+    };
+    const settledNewer: ThreadArchiveCandidate = {
+      ...candidate("settled-newer", { daysIdle: 10 }),
+      overlay: { backend: "codex", threadId: "settled-newer", extraLinkedDirectories: [], settledAt: NOW - 3 * DAY },
+    };
+    // Sub-thread inside settledOlder's tray inherits settled priority.
+    const settledTrayChild: ThreadArchiveCandidate = {
+      ...candidate("settled-tray-child", { daysIdle: 18 }),
+      overlay: {
+        backend: "codex",
+        threadId: "settled-tray-child",
+        extraLinkedDirectories: [],
+        parentThreadId: "settled-older",
+        parentThreadBackend: "codex",
+      },
+    };
+
+    // Count mode with keepPerProject = 2: keeps the two unsettled threads and
+    // offers the settled threads first (oldest settled first).
+    const countHarness = harness(
+      [unsettledOld, unsettledNew, settledOlder, settledNewer, settledTrayChild],
+      { getPolicy: () => ({ ...DEFAULT_THREAD_ARCHIVE_POLICY, mode: "count", keepPerProject: 2 }) },
+    );
+    const countScan = await countHarness.service.scan({ steps: ["threads"] });
+    expect(countScan.threads.projects[0]?.idle.map((row) => row.threadId)).toEqual([
+      "settled-older",
+      "settled-tray-child",
+      "settled-newer",
+    ]);
+    expect(countScan.threads.projects[0]?.idle[0]?.settledAt).toBe(NOW - 15 * DAY);
+    expect(countScan.threads.projects[0]?.idle[1]?.settledAt).toBe(NOW - 15 * DAY);
+    expect(countScan.threads.projects[0]?.kept["Within the per-project limit"]).toBe(2);
+
+    // Age mode (5 days): all candidates are eligible; settled threads appear
+    // before older unsettled threads.
+    const ageHarness = harness(
+      [unsettledOld, unsettledNew, settledOlder, settledNewer],
+      { getPolicy: () => ({ ...DEFAULT_THREAD_ARCHIVE_POLICY, mode: "age", inactivityDays: 5 }) },
+    );
+    const ageScan = await ageHarness.service.scan({ steps: ["threads"] });
+    expect(ageScan.threads.projects[0]?.idle.map((row) => row.threadId)).toEqual([
+      "settled-older",
+      "settled-newer",
+      "unsettled-old",
+      "unsettled-new",
+    ]);
+  });
 });

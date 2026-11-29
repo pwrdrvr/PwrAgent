@@ -143,6 +143,8 @@ export type ThreadInfoRowFacts = {
   pr?: { pr: PrSummary; more: number };
   model?: string;
   context?: ThreadInfoContext;
+  settled?: boolean;
+  snoozed?: boolean;
 };
 
 export type ThreadInfoContext = NonNullable<NavigationThreadSummary["contextWindow"]>;
