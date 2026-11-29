@@ -5060,9 +5060,7 @@ function applyBufferedStreamingDeltas(
   if (buffer.fileChangeOutputs && buffer.fileChangeOutputs.size > 0) {
     let fileChangeMap: Map<string, AppServerThreadActivityEntry> | undefined;
     for (const [entryId, batch] of buffer.fileChangeOutputs) {
-      const joinedDelta =
-        batch.deltas.length === 1 ? batch.deltas[0]! : batch.deltas.join("");
-      if (!joinedDelta) {
+      if (batch.deltas.length === 0) {
         continue;
       }
       let matchingIndex = -1;
@@ -5081,7 +5079,19 @@ function applyBufferedStreamingDeltas(
         if (baseEntry.details.some((detail) => detail.fileDiff !== undefined)) {
           continue;
         }
-        const incomingDetails = parseFileChangeOutput(joinedDelta, entryId);
+        // Parse each raw delta independently (never concatenating across separate
+        // notifications, which could splice lines lacking trailing newlines), then
+        // apply all resulting details in one indexed O(|existing| + |batch|) pass.
+        const incomingDetails: AppServerThreadActivityDetail[] = [];
+        for (const delta of batch.deltas) {
+          if (!delta) {
+            continue;
+          }
+          const parsed = parseFileChangeOutput(delta, entryId);
+          for (const detail of parsed) {
+            incomingDetails.push(detail);
+          }
+        }
         if (incomingDetails.length === 0) {
           continue;
         }
@@ -5103,14 +5113,52 @@ function applyBufferedStreamingDeltas(
         fileChangeMap.set(entryId, updatedEntry);
         mutated = true;
       } else {
-        const created = upsertLiveFileChangeEntry(next, {
-          delta: joinedDelta,
-          entryId,
-          now: batch.now,
-          turn: batch.turn,
-        });
-        if (created !== next) {
-          next = created;
+        let createdEntry: AppServerThreadActivityEntry | undefined;
+        const remainingDetails: AppServerThreadActivityDetail[] = [];
+        for (const delta of batch.deltas) {
+          if (!delta) {
+            continue;
+          }
+          if (!createdEntry) {
+            const created = upsertLiveFileChangeEntry(next, {
+              delta,
+              entryId,
+              now: batch.now,
+              turn: batch.turn,
+            });
+            if (created !== next) {
+              next = created;
+              mutated = true;
+              for (let index = next.optimisticEntries.length - 1; index >= 0; index -= 1) {
+                const candidate = next.optimisticEntries[index];
+                if (candidate?.type === "activity" && candidate.id === entryId) {
+                  createdEntry = candidate;
+                  break;
+                }
+              }
+            }
+            continue;
+          }
+          const parsed = parseFileChangeOutput(delta, entryId);
+          for (const detail of parsed) {
+            remainingDetails.push(detail);
+          }
+        }
+        if (createdEntry && remainingDetails.length > 0) {
+          const mergedDetails = mergeActivityDetails(createdEntry.details, remainingDetails);
+          const updatedEntry: AppServerThreadActivityEntry = {
+            ...createdEntry,
+            summary: formatChangedFileSummary({
+              count: mergedDetails.length,
+              prefix: "Changed",
+              additions: 0,
+              removals: 0,
+            }),
+            details: mergedDetails,
+            ...(createdEntry.turn ?? batch.turn ? { turn: createdEntry.turn ?? batch.turn } : {}),
+          };
+          fileChangeMap ??= new Map(nextPendingFileChangeEntries);
+          fileChangeMap.set(entryId, updatedEntry);
           mutated = true;
         }
       }
@@ -5196,21 +5244,56 @@ function applyBufferedStreamingDeltas(
           typeof sequence === "number"
             ? withRendererSequence(updated, sequence)
             : updated;
+        if (
+          typeof sequence === "number"
+          && next.pendingAssistantMessage?.phase === "final"
+          && (readRendererSequence(next.pendingAssistantMessage) ?? -1) <= sequence
+        ) {
+          const bumpedSequence = Math.max(next.nextLiveEntrySequence, sequence + 1);
+          next = {
+            ...next,
+            nextLiveEntrySequence: bumpedSequence + 1,
+            pendingAssistantMessage: withRendererSequence(
+              next.pendingAssistantMessage,
+              bumpedSequence,
+            ),
+          };
+        }
         reasoningMap ??= new Map(nextPendingReasoningEntries);
         reasoningMap.set(itemId, sequencedEntry);
         mutated = true;
       } else {
-        const flushed = flushPendingAssistantToOptimistic(next);
+        // Keep an open final assistant bubble pending when a mid-response reasoning
+        // block arrives, so subsequent text deltas continue appending to the same
+        // bubble and the reasoning block orders ahead of it (matching replay).
+        const keepPendingFinalAssistant = next.pendingAssistantMessage?.phase === "final";
+        const flushed = keepPendingFinalAssistant
+          ? next
+          : flushPendingAssistantToOptimistic(next);
         const sequence =
           readRendererSequence(existing) ?? flushed.nextLiveEntrySequence;
         const sequencedEntry = withRendererSequence(updated, sequence);
+        let nextPendingAssistantMessage = flushed.pendingAssistantMessage;
+        let nextLiveEntrySequence = Math.max(flushed.nextLiveEntrySequence, sequence + 1);
+        if (
+          nextPendingAssistantMessage?.phase === "final"
+          && (readRendererSequence(nextPendingAssistantMessage) ?? -1) <= sequence
+        ) {
+          const bumpedSequence = nextLiveEntrySequence;
+          nextPendingAssistantMessage = withRendererSequence(
+            nextPendingAssistantMessage,
+            bumpedSequence,
+          );
+          nextLiveEntrySequence = bumpedSequence + 1;
+        }
         next = {
           ...flushed,
           expectOwnUpdate: true,
           interacted: true,
           lastTouchedAt: batch.now,
-          nextLiveEntrySequence: Math.max(flushed.nextLiveEntrySequence, sequence + 1),
+          nextLiveEntrySequence,
           optimisticEntries: [...flushed.optimisticEntries, sequencedEntry],
+          pendingAssistantMessage: nextPendingAssistantMessage,
         };
         mutated = true;
       }
@@ -8291,6 +8374,21 @@ export function useThreadSessionState(params: {
         const entryId = `live-file-change-${
           itemId ?? turn?.id ?? notificationThreadId
         }`;
+        const alreadyBuffered = Boolean(
+          pendingStreamingDeltasRef.current.get(targetThreadKey)?.fileChangeOutputs?.has(entryId)
+        );
+        if (alreadyBuffered) {
+          const now = Date.now();
+          appendBufferedFileChangeDelta(
+            getOrCreatePendingDeltaBuffer(now),
+            entryId,
+            delta,
+            turn,
+            now
+          );
+          schedulePendingDeltaFlush();
+          return;
+        }
         let existingEntry: AppServerThreadActivityEntry | undefined;
         if (retainedForDelta) {
           for (
@@ -8308,14 +8406,7 @@ export function useThreadSessionState(params: {
         if (existingEntry?.details.some((detail) => detail.fileDiff !== undefined)) {
           return;
         }
-        const alreadyBuffered = Boolean(
-          pendingStreamingDeltasRef.current.get(targetThreadKey)?.fileChangeOutputs?.has(entryId)
-        );
-        if (
-          existingEntry
-          || alreadyBuffered
-          || parseFileChangeOutput(delta, entryId).length === 0
-        ) {
+        if (existingEntry) {
           const now = Date.now();
           appendBufferedFileChangeDelta(
             getOrCreatePendingDeltaBuffer(now),
@@ -8325,6 +8416,9 @@ export function useThreadSessionState(params: {
             now
           );
           schedulePendingDeltaFlush();
+          return;
+        }
+        if (parseFileChangeOutput(delta, entryId).length === 0) {
           return;
         }
       }
