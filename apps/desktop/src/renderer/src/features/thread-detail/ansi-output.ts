@@ -18,6 +18,22 @@ export type AnsiSegment = {
 
 export type AnsiLine = AnsiSegment[];
 
+export type ParseAnsiLinesOptions = {
+  /** Stop parsing after emitting this many lines (bounds collapsed previews). */
+  maxLines?: number;
+  /** Stop parsing after emitting this many plain characters (including newlines). */
+  maxChars?: number;
+};
+
+export type OutputPreviewPlan = {
+  isTruncated: boolean;
+  omittedNote?: string;
+  shownLineCount: number;
+  summary: string;
+  totalLineCount: number;
+  lines: AnsiLine[];
+};
+
 const ANSI_STANDARD_COLORS = [
   "var(--terminal-ansi-black)",
   "var(--terminal-ansi-red)",
@@ -40,81 +56,257 @@ const ANSI_BRIGHT_COLORS = [
   "var(--terminal-ansi-bright-white)",
 ] as const;
 
-// Matches CSI sequences (\x1b[...<final>) and OSC sequences (\x1b]...\x07 or \x1b]...\x1b\\).
+// Matches ECMA-48 CSI sequences (including private/subparameter prefixes such
+// as >4;2m or 4:3m), OSC sequences (BEL or ST terminated), charset designators
+// (e.g. tput sgr0's ESC(B), and keypad mode switches ESC= / ESC>).
 const ANSI_ESCAPE_RE =
   // eslint-disable-next-line no-control-regex
-  /\u001b(?:\[([0-9;?]*)([@-~])|\][^\u0007\u001b]*(?:\u0007|\u001b\\))/g;
+  /\u001b(?:\[([0-9:;<=>?]*)([ -/]*)([@-~])|\][^\u0007\u001b]*(?:\u0007|\u001b\\)|[()*+\-./][0-9A-Za-z]|[=>])/g;
+
+const PURE_SGR_PARAMS_RE = /^[0-9;]*$/;
+
+// eslint-disable-next-line no-control-regex
+const DISALLOWED_CONTROL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/;
+
+// eslint-disable-next-line no-control-regex
+const DISALLOWED_CONTROL_GLOBAL_RE = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g;
 
 /**
- * Strips terminal escape sequences (CSI/OSC) and replaces disallowed control
- * characters with U+FFFD while preserving tabs and newlines. Used for plain
- * copy text, line counts, and truncation boundaries.
+ * Strips terminal escape sequences (CSI/OSC/charset) and replaces disallowed
+ * control characters with U+FFFD while preserving tabs and newlines. Used for
+ * plain copy text and exact character counting.
  */
 export function stripAnsiAndSanitizeOutput(value: string | undefined): string {
   const normalized = normalizeNewlines(value);
-  const withoutEscapes = normalized.replace(ANSI_ESCAPE_RE, "");
+  if (!normalized) {
+    return "";
+  }
+  const withoutEscapes = normalized.includes("\u001b")
+    ? normalized.replace(ANSI_ESCAPE_RE, "")
+    : normalized;
   return replaceDisallowedControlChars(withoutEscapes);
 }
 
 /**
- * Parses command output into lines of styled ANSI SGR segments. Non-SGR escape
- * sequences (cursor motion, erase-line, OSC titles/hyperlinks) are stripped;
- * genuine disallowed control characters become U+FFFD.
+ * Counts lines in raw command output without allocating split arrays, treating
+ * `\r\n`, `\r`, and `\n` consistently and ignoring a single trailing newline
+ * ("a final newline ends the last line and starts none").
  */
-export function parseAnsiLines(value: string | undefined): AnsiLine[] {
-  const normalized = normalizeNewlines(value);
-  if (!normalized) {
+export function countRawOutputLines(value: string | undefined): number {
+  if (!value) {
+    return 0;
+  }
+  let newlineCount = 0;
+  let lastNewlineEnd = -1;
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index);
+    if (code === 0x0d) {
+      if (index + 1 < value.length && value.charCodeAt(index + 1) === 0x0a) {
+        index += 1;
+      }
+      newlineCount += 1;
+      lastNewlineEnd = index + 1;
+    } else if (code === 0x0a) {
+      newlineCount += 1;
+      lastNewlineEnd = index + 1;
+    }
+  }
+  if (newlineCount === 0) {
+    if (!value.includes("\u001b")) {
+      return 1;
+    }
+    return value.replace(ANSI_ESCAPE_RE, "").length > 0 ? 1 : 0;
+  }
+  const trailingTail = value.slice(lastNewlineEnd);
+  const hasVisibleTrailingText =
+    trailingTail.length > 0
+    && (!trailingTail.includes("\u001b")
+      || trailingTail.replace(ANSI_ESCAPE_RE, "").length > 0);
+  return hasVisibleTrailingText ? newlineCount + 1 : newlineCount;
+}
+
+/**
+ * Parses command output into lines of styled ANSI SGR segments, stopping early
+ * when `maxLines` or `maxChars` is reached so collapsed previews stay O(1)
+ * bounded regardless of total output size.
+ */
+export function parseAnsiLines(
+  value: string | undefined,
+  options?: ParseAnsiLinesOptions,
+): AnsiLine[] {
+  if (!value) {
     return [];
+  }
+  const maxLines = options?.maxLines;
+  const maxChars = options?.maxChars;
+  if (maxLines !== undefined && maxLines <= 0) {
+    return [];
+  }
+  if (maxChars !== undefined && maxChars <= 0) {
+    return [];
+  }
+
+  // Fast path: no ESC byte means no ANSI styling; avoid regex scanning and
+  // bound work strictly to the requested line/char window.
+  if (!value.includes("\u001b")) {
+    return parsePlainTextLines(value, maxLines, maxChars);
   }
 
   const lines: AnsiLine[] = [[]];
   let currentStyle: AnsiStyle = {};
-  let lastIndex = 0;
+  let emittedChars = 0;
+  let reachedLimit = false;
 
-  const pushText = (rawChunk: string): void => {
-    if (!rawChunk) {
+  const pushNormalizedChunk = (rawChunk: string): void => {
+    if (!rawChunk || reachedLimit) {
       return;
     }
-    const clean = replaceDisallowedControlChars(rawChunk);
-    const parts = clean.split("\n");
+    const clean = replaceDisallowedControlChars(normalizeNewlines(rawChunk));
     const frozenStyle = hasAnyAnsiStyle(currentStyle) ? { ...currentStyle } : undefined;
-    for (let index = 0; index < parts.length; index += 1) {
-      if (index > 0) {
-        lines.push([]);
+    let start = 0;
+    while (start <= clean.length && !reachedLimit) {
+      const nl = clean.indexOf("\n", start);
+      const end = nl === -1 ? clean.length : nl;
+      let segmentText = clean.slice(start, end);
+
+      if (maxChars !== undefined && emittedChars + segmentText.length >= maxChars) {
+        const remaining = maxChars - emittedChars;
+        segmentText = segmentText.slice(0, remaining);
+        appendSegment(lines[lines.length - 1]!, segmentText, frozenStyle);
+        emittedChars = maxChars;
+        reachedLimit = true;
+        return;
       }
-      const part = parts[index]!;
-      if (!part) {
-        continue;
+
+      appendSegment(lines[lines.length - 1]!, segmentText, frozenStyle);
+      emittedChars += segmentText.length;
+
+      if (nl === -1) {
+        return;
       }
-      const line = lines[lines.length - 1]!;
-      const previous = line[line.length - 1];
-      if (previous && ansiStylesEqual(previous.style, frozenStyle)) {
-        previous.text += part;
-      } else {
-        line.push(frozenStyle ? { text: part, style: frozenStyle } : { text: part });
+
+      if (maxLines !== undefined && lines.length >= maxLines) {
+        reachedLimit = true;
+        return;
       }
+      if (maxChars !== undefined && emittedChars + 1 >= maxChars) {
+        emittedChars = maxChars;
+        reachedLimit = true;
+        return;
+      }
+
+      lines.push([]);
+      emittedChars += 1;
+      start = nl + 1;
     }
   };
 
-  ANSI_ESCAPE_RE.lastIndex = 0;
+  // Scan the raw string directly (handling CRLF/CR inside each text slice) so
+  // bounded previews do not copy or normalize megabytes past the cutoff.
+  const escapeRe = new RegExp(ANSI_ESCAPE_RE.source, "g");
+  let lastIndex = 0;
   let match: RegExpExecArray | null;
-  while ((match = ANSI_ESCAPE_RE.exec(normalized)) !== null) {
+  while (!reachedLimit && (match = escapeRe.exec(value)) !== null) {
     if (match.index > lastIndex) {
-      pushText(normalized.slice(lastIndex, match.index));
+      pushNormalizedChunk(value.slice(lastIndex, match.index));
+    }
+    if (reachedLimit) {
+      break;
     }
     const params = match[1];
-    const finalByte = match[2];
-    if (finalByte === "m" && params !== undefined && !params.includes("?")) {
+    const intermediate = match[2];
+    const finalByte = match[3];
+    if (
+      finalByte === "m"
+      && !intermediate
+      && params !== undefined
+      && PURE_SGR_PARAMS_RE.test(params)
+    ) {
       currentStyle = applySgrParams(currentStyle, params);
     }
     lastIndex = match.index + match[0].length;
   }
 
-  if (lastIndex < normalized.length) {
-    pushText(normalized.slice(lastIndex));
+  if (!reachedLimit && lastIndex < value.length) {
+    pushNormalizedChunk(value.slice(lastIndex));
   }
 
   return lines;
+}
+
+/**
+ * Computes the bounded preview (or expanded view) for a command/file output in
+ * one pass, without double-parsing or splitting all lines on collapsed views.
+ */
+export function buildAnsiOutputPreview(
+  raw: string | undefined,
+  options: {
+    isExpanded: boolean;
+    previewLineLimit: number;
+    minOmittedLines: number;
+    previewCharLimit: number;
+  },
+): OutputPreviewPlan {
+  if (!raw) {
+    return {
+      isTruncated: false,
+      shownLineCount: 0,
+      summary: "",
+      totalLineCount: 0,
+      lines: [],
+    };
+  }
+
+  const totalLineCount = countRawOutputLines(raw);
+  const lineLimited =
+    !options.isExpanded
+    && totalLineCount >= options.previewLineLimit + options.minOmittedLines;
+
+  if (lineLimited) {
+    const omittedLines = totalLineCount - options.previewLineLimit;
+    const omittedNote =
+      `... ${omittedLines.toLocaleString()} line${omittedLines === 1 ? "" : "s"} omitted`;
+    const summary =
+      `Show ${omittedLines.toLocaleString()} more line${omittedLines === 1 ? "" : "s"}`;
+    const lines = parseAnsiLines(raw, { maxLines: options.previewLineLimit });
+    return {
+      isTruncated: true,
+      omittedNote,
+      shownLineCount: options.previewLineLimit + 1,
+      summary,
+      totalLineCount,
+      lines,
+    };
+  }
+
+  if (!options.isExpanded && raw.length > options.previewCharLimit) {
+    const plain = stripAnsiAndSanitizeOutput(raw);
+    if (plain.length > options.previewCharLimit) {
+      const omittedChars = plain.length - options.previewCharLimit;
+      const omittedNote =
+        `... ${omittedChars.toLocaleString()} character${omittedChars === 1 ? "" : "s"} omitted`;
+      const summary =
+        `Show ${omittedChars.toLocaleString()} more character${omittedChars === 1 ? "" : "s"}`;
+      const lines = parseAnsiLines(raw, { maxChars: options.previewCharLimit });
+      return {
+        isTruncated: true,
+        omittedNote,
+        shownLineCount: lines.length + 1,
+        summary,
+        totalLineCount,
+        lines,
+      };
+    }
+  }
+
+  const lines = parseAnsiLines(raw);
+  return {
+    isTruncated: false,
+    shownLineCount: totalLineCount,
+    summary: "",
+    totalLineCount,
+    lines,
+  };
 }
 
 export function ansiStyleToCss(style: AnsiStyle | undefined): CSSProperties | undefined {
@@ -152,23 +344,89 @@ export function ansiStyleToCss(style: AnsiStyle | undefined): CSSProperties | un
   return css;
 }
 
+function parsePlainTextLines(
+  raw: string,
+  maxLines: number | undefined,
+  maxChars: number | undefined,
+): AnsiLine[] {
+  const lines: AnsiLine[] = [];
+  let index = 0;
+  let emittedChars = 0;
+
+  while (index <= raw.length) {
+    let lineEnd = index;
+    let nextIndex = raw.length + 1;
+    while (lineEnd < raw.length) {
+      const code = raw.charCodeAt(lineEnd);
+      if (code === 0x0a) {
+        nextIndex = lineEnd + 1;
+        break;
+      }
+      if (code === 0x0d) {
+        nextIndex =
+          lineEnd + 1 < raw.length && raw.charCodeAt(lineEnd + 1) === 0x0a
+            ? lineEnd + 2
+            : lineEnd + 1;
+        break;
+      }
+      lineEnd += 1;
+    }
+
+    let text = replaceDisallowedControlChars(raw.slice(index, lineEnd));
+    if (maxChars !== undefined && emittedChars + text.length >= maxChars) {
+      text = text.slice(0, maxChars - emittedChars);
+      lines.push(text ? [{ text }] : []);
+      return lines;
+    }
+
+    lines.push(text ? [{ text }] : []);
+    emittedChars += text.length;
+
+    if (nextIndex > raw.length) {
+      return lines;
+    }
+    if (maxLines !== undefined && lines.length >= maxLines) {
+      return lines;
+    }
+    if (maxChars !== undefined && emittedChars + 1 >= maxChars) {
+      return lines;
+    }
+    emittedChars += 1;
+    index = nextIndex;
+  }
+
+  return lines;
+}
+
+function appendSegment(
+  line: AnsiLine,
+  text: string,
+  style: AnsiStyle | undefined,
+): void {
+  if (!text) {
+    return;
+  }
+  const previous = line[line.length - 1];
+  if (previous && ansiStylesEqual(previous.style, style)) {
+    previous.text += text;
+  } else {
+    line.push(style ? { text, style } : { text });
+  }
+}
+
 function normalizeNewlines(value: string | undefined): string {
-  return (value ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  if (!value) {
+    return "";
+  }
+  return value.includes("\r")
+    ? value.replace(/\r\n/g, "\n").replace(/\r/g, "\n")
+    : value;
 }
 
 function replaceDisallowedControlChars(text: string): string {
-  let sanitized = "";
-  for (const character of text) {
-    const codePoint = character.codePointAt(0) ?? 0;
-    const isDisallowedControl =
-      codePoint <= 0x08
-      || codePoint === 0x0b
-      || codePoint === 0x0c
-      || (codePoint >= 0x0e && codePoint <= 0x1f)
-      || codePoint === 0x7f;
-    sanitized += isDisallowedControl ? "\uFFFD" : character;
-  }
-  return sanitized;
+  return DISALLOWED_CONTROL_RE.test(text)
+    ? text.replace(DISALLOWED_CONTROL_GLOBAL_RE, "\uFFFD")
+    : text;
 }
 
 function applySgrParams(previous: AnsiStyle, rawParams: string): AnsiStyle {

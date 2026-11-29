@@ -209,6 +209,37 @@ type RenderGroup = {
   label: string;
 };
 
+const renderGroupCache = new WeakMap<AppServerThreadEntry, RenderGroup>();
+
+/**
+ * Reuses the previous `RenderGroup` (and its `entries` array reference) when
+ * its membership and metadata are unchanged so streaming token deltas on an
+ * active turn do not invalidate `React.memo(TranscriptWorkPhaseGroup)` across
+ * earlier interim or completed work groups.
+ */
+function reuseStableRenderGroup(candidate: RenderGroup): RenderGroup {
+  const firstEntry = candidate.entries[0];
+  if (!firstEntry) {
+    return candidate;
+  }
+  const cached = renderGroupCache.get(firstEntry);
+  if (
+    cached
+    && cached.id === candidate.id
+    && cached.label === candidate.label
+    && cached.collapsible === candidate.collapsible
+    && cached.defaultExpanded === candidate.defaultExpanded
+    && cached.activeStartedAt === candidate.activeStartedAt
+    && cached.activeVerb === candidate.activeVerb
+    && cached.entries.length === candidate.entries.length
+    && cached.entries.every((entry, index) => entry === candidate.entries[index])
+  ) {
+    return cached;
+  }
+  renderGroupCache.set(firstEntry, candidate);
+  return candidate;
+}
+
 function collectReviewTurnIds(entries: AppServerThreadEntry[]): Set<string> {
   const turnIds = new Set<string>();
   for (const entry of entries) {
@@ -286,12 +317,12 @@ function buildActiveWorkGroups(
       const baseId = `work:${activeTurnId}:${firstEntryId}:interim`;
       const id = groupIds.has(baseId) ? `${baseId}:${groups.length}` : baseId;
       groupIds.add(id);
-      groups.push({
+      groups.push(reuseStableRenderGroup({
         collapsible: true,
         entries: currentRun,
         id,
         label: summarizeActiveWorkLabel(currentRun, "Previous work"),
-      });
+      }));
     }
     currentRun = [];
   };
@@ -318,22 +349,22 @@ function buildActiveWorkGroups(
       typeof elapsedMs === "number"
       && elapsedMs > ACTIVE_WORK_GROUP_THRESHOLD_MS;
     if (pastThreshold) {
-      groups.push({
+      groups.push(reuseStableRenderGroup({
         activeStartedAt: startedAt,
         collapsible: true,
         defaultExpanded: true,
         entries: activeEntries,
         id: `work:${activeTurnId}:active`,
         label: `Working for ${formatElapsedMs(elapsedMs)}`,
-      });
+      }));
     } else if (activeEntries.length >= 2) {
-      groups.push({
+      groups.push(reuseStableRenderGroup({
         collapsible: true,
         defaultExpanded: true,
         entries: activeEntries,
         id: `work:${activeTurnId}:active`,
         label: summarizeActiveWorkLabel(activeEntries, "Working"),
-      });
+      }));
     }
   }
 
@@ -471,7 +502,7 @@ function buildCompletedGroups(
     const repeatedWorkTurn = hasWork && completedWorkTurnIds.has(currentTurnId);
     const id = groupIds.has(baseId) ? `${baseId}:${groups.length}` : baseId;
     groupIds.add(id);
-    groups.push({
+    groups.push(reuseStableRenderGroup({
       // Same id the finished turn will produce, so a group opened mid-review
       // stays open when the review completes.
       ...(liveReview
@@ -495,7 +526,7 @@ function buildCompletedGroups(
                 reviewTurnIds?.has(currentTurnId) ? "Reviewed" : "Worked",
               )
           : previousMessagesLabel(currentEntries.filter(isAssistantMessage).length),
-    });
+    }));
     if (hasWork) {
       completedWorkTurnIds.add(currentTurnId);
     }

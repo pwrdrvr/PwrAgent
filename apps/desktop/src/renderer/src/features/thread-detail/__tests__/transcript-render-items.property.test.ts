@@ -128,4 +128,72 @@ describe("buildTranscriptRenderItems active-turn grouping properties", () => {
       { numRuns: 100 },
     );
   });
+
+  it("preserves unchanged interim group entries array identity across streaming deltas", () => {
+    const turn = {
+      id: "turn-stream",
+      status: "in_progress" as const,
+      startedAt: 1_000,
+    };
+    const baseEntries: AppServerThreadEntry[] = [];
+    for (let group = 0; group < 4; group += 1) {
+      for (let step = 0; step < 3; step += 1) {
+        baseEntries.push({
+          type: "activity",
+          id: `read-${group}-${step}`,
+          summary: `Read file-${step}.ts`,
+          details: [
+            {
+              id: `d-${group}-${step}`,
+              kind: "read",
+              label: `Read file-${step}.ts`,
+              path: `/repo/src/file-${step}.ts`,
+            },
+          ],
+          turn,
+        });
+      }
+      baseEntries.push({
+        type: "message",
+        id: `interim-${group}`,
+        role: "assistant",
+        phase: "final",
+        text: `Interim ${group}`,
+        turn,
+      });
+    }
+    const tailMessage: AppServerThreadMessageEntry = {
+      type: "message",
+      id: "streaming-tail",
+      role: "assistant",
+      phase: "final",
+      text: "Streaming",
+      turn,
+    };
+
+    const initial = buildTranscriptRenderItems({
+      entries: [...baseEntries, tailMessage],
+      activeTurnId: turn.id,
+      now: 90_000,
+    });
+    const initialRefs = initial
+      .filter((item) => item.type === "workPhaseGroup")
+      .map((item) => item.entries);
+    expect(initialRefs).toHaveLength(4);
+
+    for (let delta = 1; delta <= 20; delta += 1) {
+      const next = buildTranscriptRenderItems({
+        entries: [...baseEntries, { ...tailMessage, text: `Streaming ${delta}` }],
+        activeTurnId: turn.id,
+        now: 90_000 + delta * 100,
+      });
+      const nextRefs = next
+        .filter((item) => item.type === "workPhaseGroup")
+        .map((item) => item.entries);
+      expect(nextRefs).toHaveLength(4);
+      for (let index = 0; index < initialRefs.length; index += 1) {
+        expect(nextRefs[index]).toBe(initialRefs[index]);
+      }
+    }
+  });
 });

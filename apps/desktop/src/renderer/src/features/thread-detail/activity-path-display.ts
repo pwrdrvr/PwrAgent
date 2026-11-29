@@ -13,11 +13,14 @@ export type ActivityPathLabelParts = {
   suffix: string;
 };
 
-const FILE_ACTION_BASENAME_PATTERN =
-  /^(Read|Reading|Listed|Listing|Edited|Editing|Wrote|Writing|Created|Creating|Deleted|Deleting|Updated|Updating|Update|Create|Delete|Add|Added)\s+([^/\s\\`]+?)(\s+\([^)]+\))?$/;
+const FILE_ACTION_VERB_PATTERN =
+  /^(Read|Reading|Listed|Listing|Edited|Editing|Wrote|Writing|Created|Creating|Deleted|Deleting|Updated|Updating|Update|Create|Delete|Add|Added)\s+/;
 
-const STRUCTURED_FILE_ACTION_PATTERN =
-  /^(Read|Reading|Listed|Listing|Edited|Editing|Wrote|Writing|Created|Creating|Deleted|Deleting|Updated|Updating|Update|Create|Delete|Add|Added|File|Dir)\s+(.+?)(?:(\s+\([^)]+\)))?$/;
+const STRUCTURED_FILE_ACTION_VERB_PATTERN =
+  /^(Read|Reading|Listed|Listing|Edited|Editing|Wrote|Writing|Created|Creating|Deleted|Deleting|Updated|Updating|Update|Create|Delete|Add|Added|File|Dir)\s+/;
+
+// One or more trailing parenthesized metadata suffixes, e.g. " (lines 1-14) (12ms)".
+const TRAILING_PAREN_SUFFIXES_PATTERN = /^(?:\s+\([^)]+\))*$/;
 
 /**
  * Rewrite paths inside an activity label to directory-relative form, and
@@ -37,7 +40,8 @@ export function formatActivityText(
   directoryPaths: string[] | undefined,
 ): string {
   const pathDetails = details.filter(
-    (detail): detail is typeof detail & { path: string } => Boolean(detail.path),
+    (detail): detail is typeof detail & { path: string } =>
+      typeof detail.path === "string" && detail.path.length > 0,
   );
   // Most entries — commands, searches, plan updates — carry no path at all.
   // Work phase labels run this over every tool entry of a turn on each
@@ -111,45 +115,48 @@ export function parseActivityPathLabel(
   details: AppServerThreadActivityEntry["details"],
   directoryPaths: string[] | undefined,
 ): ActivityPathLabelParts | undefined {
-  const pathDetails = details.filter(
-    (detail): detail is typeof detail & { path: string } =>
-      typeof detail.path === "string"
-      && detail.path.length > 0
-      && (detail.kind === "read" || detail.kind === "write")
-      && !/^https?:\/\//iu.test(detail.path),
-  );
-  if (pathDetails.length !== 1) {
+  const detail = findSingleFilePathDetail(details);
+  if (!detail) {
     return undefined;
   }
-  const detail = pathDetails[0]!;
-  const match = STRUCTURED_FILE_ACTION_PATTERN.exec(formattedText);
-  if (!match) {
+  const verbMatch = STRUCTURED_FILE_ACTION_VERB_PATTERN.exec(formattedText);
+  if (!verbMatch) {
     return undefined;
   }
-  const verb = match[1]!;
-  const operand = match[2]!;
-  const suffix = match[3] ?? "";
+  const verb = verbMatch[1]!;
+  const rest = formattedText.slice(verbMatch[0].length);
   // Preserve backtick-quoted provider labels verbatim without altering markup.
-  if (operand.startsWith("`") || operand.endsWith("`")) {
+  if (rest.startsWith("`")) {
     return undefined;
   }
   const displayPath = formatPathRelativeToDirectories(detail.path, directoryPaths);
   const baseName = pathBaseName(detail.path);
   const caseInsensitive = isWindowsFilesystemPath(detail.path);
-  const matchesDisplayPath = samePathText(operand, displayPath, caseInsensitive);
-  const matchesBaseName = samePathText(operand, baseName, caseInsensitive);
-  if (!matchesDisplayPath && !matchesBaseName) {
-    return undefined;
+
+  // Match the longer canonical displayPath before baseName so paths containing
+  // spaces or parenthesized segments (e.g. "docs/Archive (Old)") stay intact.
+  const candidates = samePathText(displayPath, baseName, caseInsensitive)
+    ? [displayPath]
+    : [displayPath, baseName];
+
+  for (const candidate of candidates) {
+    const suffix = matchKnownTargetWithSuffix(rest, candidate, caseInsensitive);
+    if (suffix === undefined) {
+      continue;
+    }
+    const matchedOperand = rest.slice(0, candidate.length);
+    const { dirPrefix, fileName } = splitDisplayPath(matchedOperand);
+    return {
+      verb,
+      dirPrefix,
+      fileName,
+      fullPath: detail.path,
+      displayPath: matchedOperand,
+      suffix,
+    };
   }
-  const { dirPrefix, fileName } = splitDisplayPath(operand);
-  return {
-    verb,
-    dirPrefix,
-    fileName,
-    fullPath: detail.path,
-    displayPath: operand,
-    suffix,
-  };
+
+  return undefined;
 }
 
 export function splitDisplayPath(displayPath: string): {
@@ -173,33 +180,71 @@ function upgradeBasenameActivityText(
   pathDetails: Array<AppServerThreadActivityEntry["details"][number] & { path: string }>,
   directoryPaths: string[] | undefined,
 ): string | undefined {
-  if (pathDetails.length !== 1) {
+  const detail = findSingleFilePathDetail(pathDetails);
+  if (!detail) {
     return undefined;
   }
-  const detail = pathDetails[0]!;
-  if (
-    (detail.kind !== "read" && detail.kind !== "write")
-    || /^https?:\/\//iu.test(detail.path)
-  ) {
+  const verbMatch = FILE_ACTION_VERB_PATTERN.exec(text);
+  if (!verbMatch) {
     return undefined;
   }
-  const match = FILE_ACTION_BASENAME_PATTERN.exec(text);
-  if (!match) {
+  const verb = verbMatch[1]!;
+  const rest = text.slice(verbMatch[0].length);
+  if (rest.startsWith("`")) {
     return undefined;
   }
-  const verb = match[1]!;
-  const candidateName = match[2]!;
-  const suffix = match[3] ?? "";
   const baseName = pathBaseName(detail.path);
+  if (!baseName) {
+    return undefined;
+  }
   const caseInsensitive = isWindowsFilesystemPath(detail.path);
-  if (!samePathText(candidateName, baseName, caseInsensitive)) {
+  const suffix = matchKnownTargetWithSuffix(rest, baseName, caseInsensitive);
+  if (suffix === undefined) {
     return undefined;
   }
   const displayPath = formatPathRelativeToDirectories(detail.path, directoryPaths);
-  if (!displayPath || displayPath === "." || samePathText(displayPath, candidateName, caseInsensitive)) {
+  if (!displayPath || displayPath === "." || samePathText(displayPath, baseName, caseInsensitive)) {
     return undefined;
   }
   return `${verb} ${displayPath}${suffix}`;
+}
+
+function findSingleFilePathDetail(
+  details: AppServerThreadActivityEntry["details"],
+): (AppServerThreadActivityEntry["details"][number] & { path: string }) | undefined {
+  let matched: (AppServerThreadActivityEntry["details"][number] & { path: string }) | undefined;
+  for (const detail of details) {
+    if (typeof detail.path !== "string" || detail.path.length === 0) {
+      continue;
+    }
+    if (
+      (detail.kind !== "read" && detail.kind !== "write")
+      || /^https?:\/\//iu.test(detail.path)
+    ) {
+      return undefined;
+    }
+    if (!matched) {
+      matched = detail as typeof detail & { path: string };
+    } else if (matched.path !== detail.path) {
+      return undefined;
+    }
+  }
+  return matched;
+}
+
+function matchKnownTargetWithSuffix(
+  rest: string,
+  target: string,
+  caseInsensitive: boolean,
+): string | undefined {
+  if (!target || rest.length < target.length) {
+    return undefined;
+  }
+  if (!samePathText(rest.slice(0, target.length), target, caseInsensitive)) {
+    return undefined;
+  }
+  const suffix = rest.slice(target.length);
+  return TRAILING_PAREN_SUFFIXES_PATTERN.test(suffix) ? suffix : undefined;
 }
 
 function pathBaseName(value: string): string {

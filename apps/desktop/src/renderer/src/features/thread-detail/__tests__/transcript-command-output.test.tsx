@@ -266,8 +266,8 @@ describe("TranscriptCommandOutput", () => {
     expect(copyText).toHaveBeenCalledWith(command);
   });
 
-  it("shows short outputs up to 19 lines in full without truncating", () => {
-    const output = Array.from({ length: 15 }, (_, index) => `line ${index + 1}`).join("\n");
+  it("shows short outputs up to 19 lines (even with a trailing newline) in full without truncating", () => {
+    const output = `${Array.from({ length: 19 }, (_, index) => `line ${index + 1}`).join("\n")}\n`;
 
     render(
       <TranscriptCommandOutput
@@ -284,10 +284,36 @@ describe("TranscriptCommandOutput", () => {
       />
     );
 
+    expect(screen.getByText("19 lines")).toBeInTheDocument();
     expect(screen.getAllByText((_, element) =>
-      element?.textContent?.includes("line 15") ?? false
+      element?.textContent?.includes("line 19") ?? false
     ).length).toBeGreaterThan(0);
     expect(screen.queryByRole("button", { name: /Show .* more line/ })).not.toBeInTheDocument();
+  });
+
+  it("keeps search tools with a directory path as Tool cards instead of misclassifying them as file reads", () => {
+    render(
+      <TranscriptCommandOutput
+        directoryPaths={["/repo"]}
+        detail={{
+          id: "search-with-path",
+          kind: "read",
+          label: 'Searched "foo"',
+          path: "/repo/src",
+          status: "completed",
+          command: {
+            source: "tool",
+            rawCommand: "grep",
+            displayCommand: 'grep(pattern="foo", path="/repo/src")',
+            output: "src/app.ts:12:foo",
+          },
+        }}
+      />,
+    );
+
+    expect(screen.getByText("Tool")).toBeInTheDocument();
+    expect(screen.getByText('grep(pattern="foo", path="/repo/src")')).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy invocation" })).toBeInTheDocument();
   });
 
   it("truncates long output and expands on demand", () => {

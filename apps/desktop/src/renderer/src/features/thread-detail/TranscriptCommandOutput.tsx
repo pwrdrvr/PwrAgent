@@ -1,4 +1,5 @@
 import { Fragment, useMemo, useRef, useState, type CSSProperties } from "react";
+import { classifyExplorationLabel } from "@pwragent/shared/command-action-labels";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import {
   type AppServerSkillSummary,
@@ -20,7 +21,7 @@ import {
 import { splitDisplayPath } from "./activity-path-display";
 import {
   ansiStyleToCss,
-  parseAnsiLines,
+  buildAnsiOutputPreview,
   stripAnsiAndSanitizeOutput,
   type AnsiLine,
 } from "./ansi-output";
@@ -519,31 +520,38 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
   const cardRef = useRef<HTMLDivElement>(null);
   useTranscriptScrollportHeight(cardRef);
   const command = props.detail.command;
-  const output = useMemo(
-    () => stripAnsiAndSanitizeOutput(command?.output),
-    [command?.output],
+  const rawOutput = command?.output;
+  // The collapsed preview decides whether there is anything to toggle and
+  // stays O(1)-bounded on line-truncated outputs. Asking only the expanded
+  // preview hid "Show less" as soon as the output was opened.
+  const collapsedPreview = useMemo(
+    () =>
+      buildAnsiOutputPreview(rawOutput, {
+        isExpanded: false,
+        previewLineLimit: PREVIEW_LINE_LIMIT,
+        minOmittedLines: MIN_OMITTED_LINES,
+        previewCharLimit: PREVIEW_CHARACTER_LIMIT,
+      }),
+    [rawOutput],
   );
-  const ansiLines = useMemo(
-    () => parseAnsiLines(command?.output),
-    [command?.output],
+  const expandedPreview = useMemo(
+    () =>
+      isExpanded
+        ? buildAnsiOutputPreview(rawOutput, {
+            isExpanded: true,
+            previewLineLimit: PREVIEW_LINE_LIMIT,
+            minOmittedLines: MIN_OMITTED_LINES,
+            previewCharLimit: PREVIEW_CHARACTER_LIMIT,
+          })
+        : undefined,
+    [isExpanded, rawOutput],
   );
   if (!command) {
     return null;
   }
 
-  // The collapsed preview decides whether there is anything to toggle. Asking
-  // the expanded one hid "Show less" as soon as the output was opened.
-  const collapsedPreview = buildOutputPreview(output, false);
-  const activePreview = isExpanded
-    ? {
-        isTruncated: false,
-        summary: "",
-        omittedNote: undefined,
-        visibleLineCount: ansiLines.length,
-        charLimit: undefined,
-        text: output,
-      }
-    : collapsedPreview;
+  const activePreview = expandedPreview ?? collapsedPreview;
+  const hasOutput = Boolean(rawOutput);
   const statusText = formatCommandStatus(props.detail);
   const statusTone = commandStatusTone(props.detail);
   const source =
@@ -561,16 +569,13 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
     : undefined;
 
   const commandLineCount = countLines(fullCommand);
-  const outputLineCount = output ? countLines(output) : 0;
-  const shownOutputLineCount = activePreview.text ? countLines(activePreview.text) : 0;
-  const shownAnsiLines = activePreview.isTruncated
-    ? sliceAnsiLines(ansiLines, activePreview.visibleLineCount, activePreview.charLimit)
-    : ansiLines;
-  const renderedOutput = output ? (
+  const outputLineCount = collapsedPreview.totalLineCount;
+  const shownOutputLineCount = activePreview.shownLineCount;
+  const renderedOutput = hasOutput ? (
     <pre>
       <code>
         <AnsiLinesView
-          lines={shownAnsiLines}
+          lines={activePreview.lines}
           omittedNote={activePreview.omittedNote}
         />
       </code>
@@ -623,12 +628,12 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
                 {isExpanded ? "Show less" : collapsedPreview.summary}
               </button>
             ) : null}
-            {output ? (
+            {hasOutput ? (
               <button
                 type="button"
                 className="button button--ghost transcript-command__copy"
                 onClick={() => {
-                  void copyText(output);
+                  void copyText(stripAnsiAndSanitizeOutput(rawOutput));
                 }}
               >
                 Copy output
@@ -719,12 +724,12 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
               {isExpanded ? "Show less" : collapsedPreview.summary}
             </button>
           ) : null}
-          {output ? (
+          {hasOutput ? (
             <button
               type="button"
               className="button button--ghost transcript-command__copy"
               onClick={() => {
-                void copyText(output);
+                void copyText(stripAnsiAndSanitizeOutput(rawOutput));
               }}
             >
               Copy output
@@ -776,51 +781,13 @@ function AnsiLinesView(props: {
   );
 }
 
-function sliceAnsiLines(
-  lines: AnsiLine[],
-  visibleLineCount?: number,
-  charLimit?: number,
-): AnsiLine[] {
-  const limitedByLines =
-    typeof visibleLineCount === "number" ? lines.slice(0, visibleLineCount) : lines;
-  if (typeof charLimit !== "number") {
-    return limitedByLines;
-  }
-
-  let remaining = charLimit;
-  const result: AnsiLine[] = [];
-  for (let lineIndex = 0; lineIndex < limitedByLines.length; lineIndex += 1) {
-    if (lineIndex > 0) {
-      if (remaining <= 0) {
-        break;
-      }
-      remaining -= 1;
-    }
-    const line = limitedByLines[lineIndex]!;
-    const slicedLine: AnsiLine = [];
-    for (const segment of line) {
-      if (remaining <= 0) {
-        break;
-      }
-      if (segment.text.length <= remaining) {
-        slicedLine.push(segment);
-        remaining -= segment.text.length;
-      } else {
-        slicedLine.push({
-          ...segment,
-          text: segment.text.slice(0, remaining),
-        });
-        remaining = 0;
-        break;
-      }
-    }
-    result.push(slicedLine);
-    if (remaining <= 0) {
-      break;
-    }
-  }
-  return result;
-}
+const FILE_READ_TOOL_NAMES = new Set([
+  "read_file",
+  "list_dir",
+  "view_file",
+  "read",
+  "ls",
+]);
 
 function isFileReadDetail(
   detail: AppServerThreadActivityDetail,
@@ -830,8 +797,24 @@ function isFileReadDetail(
   if (!command || detail.kind !== "read" || !detail.path || source === "agent") {
     return false;
   }
+  const exploration = classifyExplorationLabel(detail.label);
+  const isFileOrDirLabel =
+    exploration === "file"
+    || exploration === "list"
+    || /^(?:File|Dir)\s/i.test(detail.label.trim());
+  if (!isFileOrDirLabel) {
+    return false;
+  }
   if (source === "tool") {
-    return true;
+    if (!command.rawCommand) {
+      return true;
+    }
+    const normalizedRaw = command.rawCommand.trim().toLowerCase();
+    return (
+      FILE_READ_TOOL_NAMES.has(normalizedRaw)
+      || command.rawCommand.trim() === detail.path.trim()
+      || command.rawCommand.trim() === detail.label.trim()
+    );
   }
   // Legacy persisted ACP read_file replays omitted `source: "tool"`, leaving
   // `rawCommand` unset and `displayCommand` identical to the read label.
@@ -868,46 +851,6 @@ function isAgentCommand(rawCommand: string | undefined): boolean {
     rawCommand === "sendInput" ||
     rawCommand === "resumeAgent" ||
     rawCommand === "closeAgent";
-}
-
-function buildOutputPreview(
-  output: string,
-  isExpanded: boolean,
-): {
-  charLimit?: number;
-  isTruncated: boolean;
-  omittedNote?: string;
-  summary: string;
-  text: string;
-  visibleLineCount?: number;
-} {
-  const lines = output.split("\n");
-  const lineLimited =
-    !isExpanded && lines.length >= PREVIEW_LINE_LIMIT + MIN_OMITTED_LINES;
-  const characterLimited = !isExpanded && output.length > PREVIEW_CHARACTER_LIMIT;
-  if (!lineLimited && !characterLimited) {
-    return { isTruncated: false, summary: "", text: output };
-  }
-
-  const visibleText = lineLimited
-    ? lines.slice(0, PREVIEW_LINE_LIMIT).join("\n")
-    : output.slice(0, PREVIEW_CHARACTER_LIMIT);
-  const omittedLines = lineLimited ? lines.length - PREVIEW_LINE_LIMIT : 0;
-  const omittedChars = characterLimited ? output.length - visibleText.length : 0;
-  const summary = lineLimited
-    ? `Show ${omittedLines.toLocaleString()} more line${omittedLines === 1 ? "" : "s"}`
-    : `Show ${omittedChars.toLocaleString()} more character${omittedChars === 1 ? "" : "s"}`;
-  const omittedNote = `... ${lineLimited
-    ? `${omittedLines.toLocaleString()} line${omittedLines === 1 ? "" : "s"} omitted`
-    : `${omittedChars.toLocaleString()} character${omittedChars === 1 ? "" : "s"} omitted`}`;
-  return {
-    charLimit: lineLimited ? undefined : PREVIEW_CHARACTER_LIMIT,
-    isTruncated: true,
-    omittedNote,
-    summary,
-    text: `${visibleText}\n${omittedNote}`,
-    visibleLineCount: lineLimited ? PREVIEW_LINE_LIMIT : undefined,
-  };
 }
 
 type CommandStatusTone = "success" | "failed" | "running" | "neutral";
