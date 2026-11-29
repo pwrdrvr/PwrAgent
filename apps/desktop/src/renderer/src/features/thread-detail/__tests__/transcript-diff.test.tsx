@@ -185,4 +185,17 @@ describe("TranscriptDiff", () => {
     expect(getThreadFileDiff).toHaveBeenNthCalledWith(1, { ref: refs[0] });
     expect(getThreadFileDiff).toHaveBeenNthCalledWith(2, { ref: refs[1] });
   });
+
+  it("relativizes the diff header path against directoryPaths while preserving full path title", () => {
+    const { container } = render(
+      <TranscriptDiff
+        detail={DETAIL}
+        directoryPaths={["/repo"]}
+      />,
+    );
+
+    const pathEl = container.querySelector(".transcript-diff__path");
+    expect(pathEl).toHaveTextContent("src/example.ts");
+    expect(pathEl).toHaveAttribute("title", "/repo/src/example.ts");
+  });
 });

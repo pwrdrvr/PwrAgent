@@ -557,7 +557,7 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
   const source =
     command.source ??
     (isAgentCommand(command.rawCommand) ? "agent" : "shell");
-  const fileRead = isFileReadDetail(props.detail, source);
+  const fileCard = isFileToolDetail(props.detail, source);
   const sourceLabel =
     source === "agent" ? "Agent" : source === "tool" ? "Tool" : "Shell";
   const fullCommand =
@@ -584,7 +584,7 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
     <p>No output captured.</p>
   );
 
-  if (fileRead && props.detail.path) {
+  if (fileCard && props.detail.path) {
     const displayPath = formatPathRelativeToDirectories(
       props.detail.path,
       props.directoryPaths,
@@ -817,12 +817,26 @@ const FILE_READ_TOOL_NAMES = new Set([
   "ls",
 ]);
 
-function isFileReadDetail(
+function isFileToolDetail(
   detail: AppServerThreadActivityDetail,
   source: "shell" | "agent" | "tool",
 ): boolean {
   const command = detail.command;
-  if (!command || detail.kind !== "read" || !detail.path || source === "agent") {
+  if (!command || !detail.path || source === "agent") {
+    return false;
+  }
+  // Failed file-write tool calls (e.g. ACP edit_file mismatch) carry the
+  // activity label as `displayCommand` with no raw command; render them in the
+  // compact file card so the relativized path and error appear without a
+  // redundant basename "Invocation" pane.
+  if (detail.kind === "write") {
+    return (
+      source === "tool"
+      && !command.rawCommand
+      && command.displayCommand.trim() === detail.label.trim()
+    );
+  }
+  if (detail.kind !== "read") {
     return false;
   }
   const exploration = classifyExplorationLabel(detail.label);

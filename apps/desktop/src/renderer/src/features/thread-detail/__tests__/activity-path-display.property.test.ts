@@ -17,6 +17,7 @@ import {
   splitDisplayPath,
   splitDisplayPathForFlexElision,
 } from "../activity-path-display";
+import { resolveSingleDirectDetail } from "../TranscriptActivity";
 
 const segment = fc.stringMatching(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,12}$/u);
 
@@ -528,5 +529,90 @@ describe("formatActivityText", () => {
     expect(extreme.dirPrefix.endsWith("/")).toBe(true);
     expect(extreme.fileName.endsWith(".test.tsx")).toBe(true);
     expect(hasLoneSurrogate(extreme.fileName)).toBe(false);
+  });
+
+  it("flattens single-detail fileDiff and command entries symmetrically whenever summary and detail labels match", () => {
+    const segArb = fc.stringMatching(/^[a-zA-Z0-9_-]{1,8}$/);
+    const extArb = fc.constantFrom(".ts", ".tsx", ".json", ".md");
+    const verbArb = fc.constantFrom("Edited", "Created", "Updated", "Deleted");
+    const statusArb = fc.constantFrom("completed" as const, "failed" as const, "in_progress" as const);
+
+    fc.assert(
+      fc.property(
+        fc.array(segArb, { minLength: 1, maxLength: 3 }),
+        segArb,
+        extArb,
+        verbArb,
+        statusArb,
+        fc.constantFrom("fileDiff" as const, "command" as const, "both" as const, "none" as const),
+        fc.constantFrom("same-basename" as const, "summary-full-detail-base" as const, "different-summary" as const),
+        fc.boolean(),
+        (dirs, stem, ext, verb, status, payloadKind, labelMode, hasMarkdownOrUrl) => {
+          const root = "/work/repo";
+          const fileName = `${stem}${ext}`;
+          const relPath = `${dirs.join("/")}/${fileName}`;
+          const absPath = `${root}/${relPath}`;
+          const detailLabel = `${verb} ${fileName}`;
+          const summary =
+            labelMode === "same-basename"
+              ? detailLabel
+              : labelMode === "summary-full-detail-base"
+                ? `${verb} ${absPath}`
+                : "Edited 1 file, +1, -0";
+
+          const detail = {
+            id: "d1",
+            kind: "write" as const,
+            label: detailLabel,
+            path: absPath,
+            status,
+            ...(payloadKind === "fileDiff" || payloadKind === "both"
+              ? {
+                  fileDiff: {
+                    kind: "update" as const,
+                    additions: 1,
+                    removals: 0,
+                    diff: "@@ -1,1 +1,2 @@\n a\n+b",
+                  },
+                }
+              : {}),
+            ...(payloadKind === "command" || payloadKind === "both"
+              ? {
+                  command: {
+                    displayCommand: detailLabel,
+                    source: "tool" as const,
+                    output: "target content not found",
+                  },
+                }
+              : {}),
+            ...(hasMarkdownOrUrl ? { markdown: "extra note" } : {}),
+          };
+
+          const entry = {
+            type: "activity" as const,
+            id: "entry-1",
+            summary,
+            status,
+            details: [detail],
+          };
+
+          const direct = resolveSingleDirectDetail(entry, [root]);
+          const shouldFlatten =
+            payloadKind !== "none"
+            && !hasMarkdownOrUrl
+            && labelMode !== "different-summary";
+          expect(direct).toBe(shouldFlatten ? detail : undefined);
+
+          // Multi-detail entries must never flatten into a single direct detail.
+          const multiEntry = {
+            ...entry,
+            summary: detailLabel,
+            details: [detail, { ...detail, id: "d2" }],
+          };
+          expect(resolveSingleDirectDetail(multiEntry, [root])).toBeUndefined();
+        },
+      ),
+      { numRuns: 100 },
+    );
   });
 });

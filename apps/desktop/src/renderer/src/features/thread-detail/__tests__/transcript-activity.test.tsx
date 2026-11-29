@@ -640,4 +640,153 @@ describe("TranscriptActivity", () => {
     const dirEl = longContainer.querySelector(".transcript-activity__path-dir");
     expect(dirEl?.textContent).toContain("…");
   });
+
+  it("expands a single-file edit diff in one click without double-nesting or duplicating raw paths", () => {
+    const worktreeRoot = "/Users/fixture/.pwragent/worktrees/mx19ycnv/PwrAgnt";
+    const filePath = `${worktreeRoot}/apps/desktop/src/shared/ipc.ts`;
+    const diffText = [
+      "--- a/apps/desktop/src/shared/ipc.ts",
+      "+++ b/apps/desktop/src/shared/ipc.ts",
+      "@@ -202,2 +202,3 @@",
+      " export const ANTIGRAVITY_SETUP_CHANNEL = \"antigravity:setup\";",
+      "+export const GROK_SETUP_CHANNEL = \"grok:setup\";",
+    ].join("\n");
+
+    const { container } = render(
+      <TranscriptActivity
+        directoryPaths={[worktreeRoot]}
+        entry={{
+          type: "activity",
+          id: "edit-success-1",
+          summary: "Edited ipc.ts",
+          status: "completed",
+          details: [
+            {
+              id: "edit-success-1:detail",
+              kind: "write",
+              label: "Edited ipc.ts",
+              path: filePath,
+              status: "completed",
+              fileDiff: {
+                kind: "update",
+                additions: 1,
+                removals: 0,
+                diff: diffText,
+              },
+            },
+          ],
+        }}
+      />,
+    );
+
+    // Diff stats are visible on the outer header even before expanding.
+    const header = container.querySelector(".transcript-activity__header");
+    expect(header?.querySelector(".transcript-activity__detail-stats")).toHaveTextContent("-0+1");
+
+    const toggle = screen.getByRole("button", { name: "Edited apps/desktop/src/shared/ipc.ts" });
+    fireEvent.click(toggle);
+
+    // One click opens the diff directly: no nested detail list or duplicate toggle.
+    expect(container.querySelector(".transcript-activity__details")).toBeNull();
+    expect(container.querySelector(".transcript-activity__detail-toggle")).toBeNull();
+    expect(screen.getByRole("table", { name: "Edited ipc.ts diff" })).toBeInTheDocument();
+    expect(screen.getByText(/GROK_SETUP_CHANNEL/)).toBeInTheDocument();
+    // Compact diff does not repeat the raw worktree path or a second set of diff stats.
+    expect(container.querySelector(".transcript-diff__path")).toBeNull();
+    expect(container.querySelector(".transcript-diff__toolbar")).toBeNull();
+  });
+
+  it("renders a failed single-file edit with the compact file card instead of a redundant basename invocation", () => {
+    const worktreeRoot = "/Users/fixture/.pwragent/worktrees/mx19ycnv/PwrAgnt";
+    const filePath = `${worktreeRoot}/apps/desktop/src/shared/ipc.ts`;
+
+    const { container } = render(
+      <TranscriptActivity
+        directoryPaths={[worktreeRoot]}
+        entry={{
+          type: "activity",
+          id: "edit-failed-1",
+          summary: "Edited ipc.ts",
+          status: "failed",
+          details: [
+            {
+              id: "edit-failed-1:detail",
+              kind: "write",
+              label: "Edited ipc.ts",
+              path: filePath,
+              status: "failed",
+              command: {
+                displayCommand: "Edited ipc.ts",
+                source: "tool",
+                output: "target content not found in the file",
+              },
+            },
+          ],
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Edited apps/desktop/src/shared/ipc.ts" }));
+
+    expect(container.querySelector(".transcript-activity__details")).toBeNull();
+    expect(container.querySelector(".transcript-command--file")).not.toBeNull();
+    expect(container.querySelector(".transcript-command__file-path")).toHaveTextContent(
+      "apps/desktop/src/shared/ipc.ts",
+    );
+    expect(screen.queryByLabelText("Invocation")).not.toBeInTheDocument();
+    expect(screen.getByText("Failed")).toBeInTheDocument();
+    expect(screen.getByText("target content not found in the file")).toBeInTheDocument();
+  });
+
+  it("keeps multi-file edit groups two-level while rendering compact diffs inside each file row", () => {
+    const worktreeRoot = "/Users/fixture/.pwragent/worktrees/mx19ycnv/PwrAgnt";
+    const { container } = render(
+      <TranscriptActivity
+        directoryPaths={[worktreeRoot]}
+        entry={{
+          type: "activity",
+          id: "edit-group-2",
+          summary: "Edited 2 files",
+          status: "completed",
+          details: [
+            {
+              id: "edit-a",
+              kind: "write",
+              label: "Edited ipc.ts",
+              path: `${worktreeRoot}/apps/desktop/src/shared/ipc.ts`,
+              status: "completed",
+              fileDiff: {
+                kind: "update",
+                additions: 1,
+                removals: 0,
+                diff: "@@ -1,1 +1,2 @@\n a\n+b",
+              },
+            },
+            {
+              id: "edit-b",
+              kind: "write",
+              label: "Edited app.ts",
+              path: `${worktreeRoot}/apps/desktop/src/main/app.ts`,
+              status: "completed",
+              fileDiff: {
+                kind: "update",
+                additions: 2,
+                removals: 1,
+                diff: "@@ -1,1 +1,2 @@\n-c\n+d\n+e",
+              },
+            },
+          ],
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Edited 2 files" }));
+    const firstFileToggle = screen.getByRole("button", { name: "Edited apps/desktop/src/shared/ipc.ts" });
+    expect(screen.queryByRole("table")).not.toBeInTheDocument();
+
+    fireEvent.click(firstFileToggle);
+    expect(screen.getByRole("table", { name: "Edited ipc.ts diff" })).toBeInTheDocument();
+    expect(container.querySelector(".transcript-diff__path")).toBeNull();
+    expect(container.querySelector(".transcript-diff__toolbar")).toBeNull();
+  });
 });

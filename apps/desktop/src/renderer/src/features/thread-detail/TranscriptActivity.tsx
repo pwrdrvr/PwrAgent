@@ -62,13 +62,17 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
   const entry = details.entry;
   const hasDetails = Boolean(entry.detailsRef)
     || (entry.details.length > 0 && !hasOnlyRepeatedLabel(entry));
-  const directDetail = singleDirectDetail(entry);
   const images = entry.details.flatMap((detail) => detail.images ?? []);
   const activityCopyText = buildActivityCopyText(entry);
   const displaySummary = formatActivityText(
     entry.summary,
     entry.details,
     props.directoryPaths,
+  );
+  const directDetail = resolveSingleDirectDetail(
+    entry,
+    props.directoryPaths,
+    displaySummary,
   );
   const summaryPathParts = parseActivityPathLabel(
     displaySummary,
@@ -183,6 +187,30 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
               />
             </button>
             <span className="transcript-activity__header-actions">
+              {directDetail?.fileDiff && !entry.detailsRef ? (
+                <span className="transcript-activity__detail-stats" aria-label="File diff summary">
+                  <span className="transcript-activity__detail-stat transcript-activity__detail-stat--removed">
+                    -{directDetail.fileDiff.removals.toLocaleString()}
+                  </span>
+                  <span className="transcript-activity__detail-stat transcript-activity__detail-stat--added">
+                    +{directDetail.fileDiff.additions.toLocaleString()}
+                  </span>
+                </span>
+              ) : null}
+              {directDetail?.fileDiff
+                && !directDetail.command
+                && !entry.detailsRef
+                && directDetail.status
+                && directDetail.status !== "completed" ? (
+                <span
+                  className={[
+                    "transcript-activity__detail-status",
+                    `transcript-activity__detail-status--${directDetail.status}`
+                  ].join(" ")}
+                >
+                  {formatActivityDetailStatus(directDetail.status)}
+                </span>
+              ) : null}
               <TranscriptCopyButton
                 className="transcript-copy-button--activity"
                 copiedLabel="Copied activity"
@@ -319,15 +347,24 @@ function renderActivityDetails(params: {
   if (hasDetails && directDetail && isExpanded) {
     return (
       <div id={detailsId} className="transcript-activity__detail-body">
-        <TranscriptCommandOutput
-          applications={props.applications}
-          desktopApi={props.desktopApi}
-          detail={directDetail}
-          directoryPaths={props.directoryPaths}
-          fileViewerContext={props.fileViewerContext}
-          skills={props.skills}
-          threadLinkSource={props.threadLinkSource}
-        />
+        {directDetail.fileDiff ? (
+          <TranscriptDiff
+            compact
+            detail={directDetail}
+            directoryPaths={props.directoryPaths}
+          />
+        ) : null}
+        {directDetail.command ? (
+          <TranscriptCommandOutput
+            applications={props.applications}
+            desktopApi={props.desktopApi}
+            detail={directDetail}
+            directoryPaths={props.directoryPaths}
+            fileViewerContext={props.fileViewerContext}
+            skills={props.skills}
+            threadLinkSource={props.threadLinkSource}
+          />
+        ) : null}
       </div>
     );
   }
@@ -507,7 +544,13 @@ function TranscriptActivityDetailRow(props: {
       )}
       {hasNestedDetails && isDetailExpanded ? (
         <div id={nestedId} className="transcript-activity__detail-body">
-          {detail.fileDiff ? <TranscriptDiff detail={detail} /> : null}
+          {detail.fileDiff ? (
+            <TranscriptDiff
+              compact
+              detail={detail}
+              directoryPaths={props.directoryPaths}
+            />
+          ) : null}
           {detail.command ? (
             <TranscriptCommandOutput
               applications={props.applications}
@@ -635,20 +678,34 @@ function hasOnlyRepeatedLabel(entry: AppServerThreadActivityEntry): boolean {
     && (!detail.status || isPathOnlyEdit);
 }
 
-function singleDirectDetail(
+export function resolveSingleDirectDetail(
   entry: AppServerThreadActivityEntry,
+  directoryPaths?: string[],
+  displaySummary?: string,
 ): AppServerThreadActivityEntry["details"][number] | undefined {
   const detail = entry.details.length === 1 ? entry.details[0] : undefined;
   if (
-    !detail?.command ||
-    detail.fileDiff ||
-    detail.markdown ||
-    detail.url ||
-    detail.label.trim().toLowerCase() !== entry.summary.trim().toLowerCase()
+    !detail
+    || (!detail.command && !detail.fileDiff)
+    || detail.markdown
+    || detail.url
   ) {
     return undefined;
   }
-  return detail;
+  const normalizedSummary = entry.summary.trim().toLowerCase();
+  const normalizedDetailLabel = detail.label.trim().toLowerCase();
+  if (normalizedDetailLabel === normalizedSummary) {
+    return detail;
+  }
+  const formattedSummary = (
+    displaySummary ?? formatActivityText(entry.summary, entry.details, directoryPaths)
+  ).trim().toLowerCase();
+  const formattedDetailLabel = formatActivityText(
+    detail.label,
+    [detail],
+    directoryPaths,
+  ).trim().toLowerCase();
+  return formattedDetailLabel === formattedSummary ? detail : undefined;
 }
 
 function buildActivityCopyText(entry: AppServerThreadActivityEntry): string {

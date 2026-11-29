@@ -41147,6 +41147,11 @@ div.composer-error-row__toggle {
   gap: 8px;
 }
 
+.transcript-activity__header-actions .transcript-activity__detail-stats,
+.transcript-activity__header-actions .transcript-activity__detail-status {
+  margin-left: 0;
+}
+
 .transcript-activity:hover .transcript-copy-button--activity,
 .transcript-activity:focus-within .transcript-copy-button--activity,
 .transcript-copy-button--activity[data-copied="true"] {
@@ -41988,6 +41993,10 @@ div.composer-error-row__toggle {
   flex-direction: column;
   overflow-x: auto;
   border-top: 1px solid var(--border-subtle);
+}
+
+.transcript-diff__rows:first-child {
+  border-top: 0;
 }
 
 .transcript-diff__row,

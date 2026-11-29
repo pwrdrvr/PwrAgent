@@ -1,11 +1,13 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { AppServerThreadActivityDetail } from "@pwragent/shared/contracts/normalized-app-server";
+import { formatPathRelativeToDirectories } from "@pwragent/shared/path-display";
 import { parseUnifiedDiff } from "../../../../shared/unified-diff";
 import { useDesktopApi } from "../../lib/desktop-api";
 import { useTranscriptScrollportHeight } from "./transcript-scroll-fit";
 
 type TranscriptDiffProps = {
   detail: AppServerThreadActivityDetail;
+  directoryPaths?: string[];
   /**
    * When the parent already shows the file path and additions/removals
    * stats (e.g. the LiveWorkRail's expanded file row), pass `true` to
@@ -109,12 +111,16 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
     return null;
   }
 
+  const displayPath = props.detail.path
+    ? formatPathRelativeToDirectories(props.detail.path, props.directoryPaths)
+    : undefined;
+
   if (omittedReason) {
     return (
       <div className="transcript-diff transcript-diff--omitted">
-        {props.detail.path && !props.compact ? (
+        {displayPath && !props.compact ? (
           <p className="transcript-diff__path" title={props.detail.path}>
-            {props.detail.path}
+            {displayPath}
           </p>
         ) : null}
         <p className="transcript-diff__omitted">{omittedReason}</p>
@@ -125,9 +131,9 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
   if (fetchedDiff.loading && fetchedDiff.refKey === diffRefKey) {
     return (
       <div className="transcript-diff transcript-diff--omitted">
-        {props.detail.path && !props.compact ? (
+        {displayPath && !props.compact ? (
           <p className="transcript-diff__path" title={props.detail.path}>
-            {props.detail.path}
+            {displayPath}
           </p>
         ) : null}
         <p className="transcript-diff__omitted">Loading diff...</p>
@@ -141,9 +147,9 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
 
   return (
     <div className={`transcript-diff${props.compact ? " transcript-diff--compact" : ""}`}>
-      {props.detail.path && !props.compact ? (
+      {displayPath && !props.compact ? (
         <p className="transcript-diff__path" title={props.detail.path}>
-          {props.detail.path}
+          {displayPath}
         </p>
       ) : null}
 
