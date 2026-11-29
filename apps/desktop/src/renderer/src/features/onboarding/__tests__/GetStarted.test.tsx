@@ -288,8 +288,112 @@ describe("Get started", () => {
     }));
     // The install answers before the page checks every agent again.
     await waitFor(() => expect(discover.mock.calls.at(-1)?.[0]).toEqual({ discoveryIntent: "setup-user-action" }));
+    // And refreshes Codex's live model catalog so the new version's models are usable.
+    await waitFor(() => expect(desktopApi.listBackends).toHaveBeenCalledWith({
+      includeUnavailable: true,
+      refreshModels: "codex",
+      discoveryIntent: "setup-user-action",
+    }));
     // PwrAgent's own build stays opt-in: the install never turns it on.
     expect(settings.writeConfig).not.toHaveBeenCalled();
+  });
+
+  it("waits for an overlapping discovery refresh before probing Codex models after install", async () => {
+    const installPromise = Promise.withResolvers<{ snapshot: DesktopSettingsSnapshot }>();
+    const focusRefresh = Promise.withResolvers<{ snapshot: DesktopSettingsSnapshot }>();
+    const postInstallRefresh = Promise.withResolvers<{ snapshot: DesktopSettingsSnapshot }>();
+    const order: string[] = [];
+    let focusHandler: (() => void) | undefined;
+    let plainRefreshCalls = 0;
+    const refreshCodexDiscovery = vi.fn((request?: { installOpenAiCodex?: boolean }) => {
+      if (request?.installOpenAiCodex) {
+        order.push("install-start");
+        return installPromise.promise;
+      }
+      plainRefreshCalls += 1;
+      if (plainRefreshCalls === 1) {
+        return Promise.resolve({ snapshot: snapshot(false) });
+      }
+      if (plainRefreshCalls === 2) {
+        order.push("focus-refresh-start");
+        return focusRefresh.promise;
+      }
+      order.push("post-install-refresh-start");
+      return postInstallRefresh.promise;
+    });
+    const listBackends = vi.fn(async (request?: { refreshModels?: unknown }) => {
+      if (request?.refreshModels === "codex") {
+        order.push("probe-codex-models");
+      }
+      return { fetchedAt: 1, backends: [] };
+    });
+    const desktopApi = api({
+      authenticated: false,
+      refreshCodexDiscovery,
+      listBackends,
+      onWindowFocus: vi.fn((cb: () => void) => {
+        focusHandler = cb;
+        return () => undefined;
+      }),
+    });
+    renderGetStarted({ desktopApi, settings: settingsState(false) });
+    const codex = agentRow("Codex");
+    await waitFor(() => expect(within(codex).getByRole("button", { name: "Install Codex" })).toBeInTheDocument());
+
+    // User clicks Install Codex; while it downloads, returning focus starts a refresh.
+    fireEvent.click(within(codex).getByRole("button", { name: "Install Codex" }));
+    await waitFor(() => expect(order).toContain("install-start"));
+    act(() => { focusHandler?.(); });
+    await waitFor(() => expect(order).toContain("focus-refresh-start"));
+
+    // The install finishes while the focus refresh is still in flight.
+    await act(async () => {
+      installPromise.resolve({ snapshot: snapshot(true) });
+    });
+
+    // Must NOT probe Codex models while the overlapping refresh is still unsettled.
+    expect(order).not.toContain("probe-codex-models");
+
+    await act(async () => {
+      focusRefresh.resolve({ snapshot: snapshot(false) });
+    });
+    await waitFor(() => expect(order).toContain("post-install-refresh-start"));
+    expect(order).not.toContain("probe-codex-models");
+
+    await act(async () => {
+      postInstallRefresh.resolve({ snapshot: snapshot(true) });
+    });
+    await waitFor(() => expect(order).toContain("probe-codex-models"));
+  });
+
+  it("refreshes Codex's model catalog once user-initiated ChatGPT sign-in succeeds", async () => {
+    const checkCodexAuthProfileStatus = vi.fn()
+      .mockResolvedValueOnce({ profile: "", authenticated: false, detail: "Not logged in" })
+      .mockResolvedValueOnce({ profile: "", authenticated: true, email: "sam@example.com", planType: "plus" });
+    const desktopApi = api({
+      authenticated: false,
+      startCodexAuthProfileLogin: vi.fn(async () => ({
+        profile: "",
+        codexHome: "/Users/me/.codex",
+        started: false,
+        authenticated: true,
+      })),
+      checkCodexAuthProfileStatus,
+    });
+    renderGetStarted({ desktopApi });
+    const codex = agentRow("Codex");
+    await waitFor(() => expect(within(codex).getByText("Needs sign-in")).toBeInTheDocument());
+    expect(desktopApi.listBackends).not.toHaveBeenCalledWith(
+      expect.objectContaining({ refreshModels: "codex" }),
+    );
+
+    fireEvent.click(within(codex).getByRole("button", { name: "Sign in with ChatGPT" }));
+    await waitFor(() => expect(within(codex).getByText("Ready")).toBeInTheDocument());
+    await waitFor(() => expect(desktopApi.listBackends).toHaveBeenCalledWith({
+      includeUnavailable: true,
+      refreshModels: "codex",
+      discoveryIntent: "setup-user-action",
+    }));
   });
 
   it("signs in to this computer's Codex only on a click, and can cancel and try again", async () => {

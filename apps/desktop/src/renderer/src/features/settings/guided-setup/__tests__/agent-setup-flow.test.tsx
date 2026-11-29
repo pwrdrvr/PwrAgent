@@ -1,9 +1,13 @@
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AcpAgentSettingsEntry } from "@pwragent/shared/contracts/backend";
+import type {
+  AcpAgentSettingsEntry,
+  BackendSummary,
+} from "@pwragent/shared/contracts/backend";
 import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../../lib/desktop-api";
+import { codexSetupStatus } from "../../harness-setup-status";
 import type { DesktopSettingsState } from "../../useDesktopSettings";
 import { AgentSetupFlow } from "../AgentSetupFlow";
 
@@ -50,6 +54,48 @@ function settings(): DesktopSettingsState {
   } as unknown as DesktopSettingsState;
 }
 
+function signedInCodexSettings(): DesktopSettingsState {
+  const state = settings();
+  state.snapshot!.models.codex.discovery = {
+    selectedCommand: "/opt/homebrew/bin/codex",
+    candidates: [{
+      command: "/opt/homebrew/bin/codex",
+      source: "path",
+      executable: true,
+      selected: true,
+      version: "0.159.0",
+    }],
+  } as DesktopSettingsSnapshot["models"]["codex"]["discovery"];
+  state.snapshot!.models.codex.profiles = {
+    profileRoot: "/Users/me/.codex/profiles",
+    effectiveCodexHome: "/Users/me/.codex",
+    profiles: [{
+      name: "",
+      displayName: "System default",
+      codexHome: "/Users/me/.codex",
+      source: "default",
+      exists: true,
+      selected: true,
+      hasAuthFile: true,
+      hasConfigFile: true,
+      accountEmail: "dev@example.com",
+    }],
+  } as DesktopSettingsSnapshot["models"]["codex"]["profiles"];
+  return state;
+}
+
+function codexBackend(overrides: Partial<BackendSummary> = {}): BackendSummary {
+  return {
+    kind: "codex",
+    label: "Codex",
+    available: true,
+    methods: [],
+    capabilities: {},
+    executionModes: [],
+    ...overrides,
+  } as BackendSummary;
+}
+
 function entry(
   registryId: string,
   overrides: Partial<AcpAgentSettingsEntry> = {},
@@ -77,7 +123,9 @@ function fakeApi() {
       entries: [],
     })),
     refreshCodexDiscovery: vi.fn(async () => undefined),
-    listBackends: vi.fn(async () => ({ backends: [] })),
+    listBackends: vi.fn(async (): Promise<{ backends: BackendSummary[] }> => ({
+      backends: [],
+    })),
     checkCodexAuthProfileStatus: vi.fn(async () => ({ authenticated: false })),
     startCodexAuthProfileLogin: vi.fn(async () => ({ authenticated: false })),
     copyText: vi.fn(async () => undefined),
@@ -110,6 +158,183 @@ function escapeRegExp(text: string): string {
 }
 
 describe("guided agent setup", () => {
+  it.each([true, false])(
+    "matches codexSetupStatus in review when found and signed-in Codex is unavailable (%s)",
+    async (unavailable) => {
+      const api = fakeApi();
+      const state = signedInCodexSettings();
+      const backend = codexBackend(
+        unavailable
+          ? { available: false, unavailableReason: "Codex app-server exited." }
+          : { available: true },
+      );
+      const expected = codexSetupStatus({
+        codex: state.snapshot!.models.codex,
+        backend,
+      });
+      await act(async () => {
+        render(
+          <AgentSetupFlow
+            settings={state}
+            desktopApi={api as unknown as DesktopApi}
+            initialAcpEntries={[]}
+            initialBackends={[backend]}
+            onClose={() => undefined}
+          />,
+        );
+      });
+      const dialog = screen.getByRole("dialog", { name: "Set up an agent" });
+      const next = () => fireEvent.click(within(dialog).getByRole("button", { name: /Continue/ }));
+      next();
+      next();
+      expect(
+        within(dialog).getByText(expected.ready ? "1 agent ready" : "No agents ready yet"),
+      ).toBeVisible();
+      const codexRow = within(dialog).getByText("Codex CLI", { selector: "dt" }).closest("div");
+      expect(codexRow).not.toBeNull();
+      expect(within(codexRow!).getByText(expected.reviewLabel)).toBeVisible();
+      if (unavailable) {
+        expect(within(codexRow!).queryByText("Ready")).toBeNull();
+      }
+      // Uses the cached backends passed in; starts no new backend read.
+      expect(api.listBackends).not.toHaveBeenCalled();
+    },
+  );
+
+  it("reads updated Codex backend health from the refresh listBackends call", async () => {
+    const api = fakeApi();
+    const state = signedInCodexSettings();
+    const unavailableCodex = codexBackend({
+      available: false,
+      unavailableReason: "Codex app-server exited.",
+    });
+    api.listBackends.mockResolvedValue({ backends: [unavailableCodex] });
+    await act(async () => {
+      render(
+        <AgentSetupFlow
+          settings={state}
+          desktopApi={api as unknown as DesktopApi}
+          initialAcpEntries={[]}
+          initialBackends={[codexBackend({ available: true })]}
+          onClose={() => undefined}
+        />,
+      );
+    });
+    const dialog = screen.getByRole("dialog", { name: "Set up an agent" });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Refresh after install" }));
+    });
+    expect(api.listBackends).toHaveBeenCalledTimes(1);
+    const next = () => fireEvent.click(within(dialog).getByRole("button", { name: /Continue/ }));
+    next();
+    next();
+    expect(within(dialog).getByText("No agents ready yet")).toBeVisible();
+    const codexRow = within(dialog).getByText("Codex CLI", { selector: "dt" }).closest("div");
+    expect(codexRow).not.toBeNull();
+    expect(within(codexRow!).getByText("Check failed")).toBeVisible();
+    expect(within(codexRow!).queryByText("Ready")).toBeNull();
+  });
+
+  it("waits for refreshCodexDiscovery to settle before reading Codex backend health", async () => {
+    const api = fakeApi();
+    const state = signedInCodexSettings();
+    let codexDiscoveryInFlight = false;
+    let settleCodexDiscovery!: () => void;
+    api.refreshCodexDiscovery.mockImplementation(() => {
+      codexDiscoveryInFlight = true;
+      return new Promise((resolve) => {
+        settleCodexDiscovery = () => {
+          codexDiscoveryInFlight = false;
+          resolve(undefined);
+        };
+      });
+    });
+    api.listBackends.mockImplementation(async () => ({
+      backends: [codexBackend({
+        available: false,
+        unavailableReason: "Codex app-server exited.",
+        ...(codexDiscoveryInFlight ? { discoveryPending: true } : {}),
+      })],
+    }));
+    await act(async () => {
+      render(
+        <AgentSetupFlow
+          settings={state}
+          desktopApi={api as unknown as DesktopApi}
+          initialAcpEntries={[]}
+          initialBackends={[codexBackend({ available: true })]}
+          onClose={() => undefined}
+        />,
+      );
+    });
+    const dialog = screen.getByRole("dialog", { name: "Set up an agent" });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Refresh after install" }));
+    });
+    expect(api.refreshCodexDiscovery).toHaveBeenCalledTimes(1);
+    expect(api.listBackends).not.toHaveBeenCalled();
+
+    await act(async () => {
+      settleCodexDiscovery();
+    });
+    expect(api.listBackends).toHaveBeenCalledTimes(1);
+    const next = () => fireEvent.click(within(dialog).getByRole("button", { name: /Continue/ }));
+    next();
+    next();
+    expect(within(dialog).getByText("No agents ready yet")).toBeVisible();
+    const codexRow = within(dialog).getByText("Codex CLI", { selector: "dt" }).closest("div");
+    expect(codexRow).not.toBeNull();
+    expect(within(codexRow!).getByText("Check failed")).toBeVisible();
+    expect(within(codexRow!).queryByText("Ready")).toBeNull();
+  });
+
+  it("updates review when cached backends settle after mount", async () => {
+    const api = fakeApi();
+    const state = signedInCodexSettings();
+    const pendingBackends = [codexBackend({
+      available: false,
+      discoveryPending: true,
+      unavailableReason: "Codex app-server exited.",
+    })];
+    const settledBackends = [codexBackend({
+      available: false,
+      unavailableReason: "Codex app-server exited.",
+    })];
+    let rerenderFlow!: ReturnType<typeof render>["rerender"];
+    await act(async () => {
+      ({ rerender: rerenderFlow } = render(
+        <AgentSetupFlow
+          settings={state}
+          desktopApi={api as unknown as DesktopApi}
+          initialAcpEntries={[]}
+          initialBackends={pendingBackends}
+          onClose={() => undefined}
+        />,
+      ));
+    });
+    await act(async () => {
+      rerenderFlow(
+        <AgentSetupFlow
+          settings={state}
+          desktopApi={api as unknown as DesktopApi}
+          initialAcpEntries={[]}
+          initialBackends={settledBackends}
+          onClose={() => undefined}
+        />,
+      );
+    });
+    const dialog = screen.getByRole("dialog", { name: "Set up an agent" });
+    const next = () => fireEvent.click(within(dialog).getByRole("button", { name: /Continue/ }));
+    next();
+    next();
+    expect(within(dialog).getByText("No agents ready yet")).toBeVisible();
+    const codexRow = within(dialog).getByText("Codex CLI", { selector: "dt" }).closest("div");
+    expect(codexRow).not.toBeNull();
+    expect(within(codexRow!).getByText("Check failed")).toBeVisible();
+    expect(within(codexRow!).queryByText("Ready")).toBeNull();
+    expect(api.listBackends).not.toHaveBeenCalled();
+  });
+
   it.each([true, false])("only counts installed Gemini as ready when its account is usable (%s)", async (blocked) => {
     const dialog = await renderFlow(fakeApi(), [
       entry("gemini", {
@@ -158,6 +383,103 @@ describe("guided agent setup", () => {
       fireEvent.click(within(dialog).getByRole("button", { name: "Log in" }));
     });
     expect(state.refresh).toHaveBeenCalledTimes(1);
+    expect(api.listBackends).toHaveBeenCalledWith({
+      includeUnavailable: true,
+      refreshModels: "codex",
+      discoveryIntent: "setup-user-action",
+    });
+  });
+
+  it("offers one-click Codex install when missing and refreshes Codex models after install", async () => {
+    const api = fakeApi();
+    const state = settings();
+    await act(async () => {
+      render(
+        <AgentSetupFlow
+          settings={state}
+          desktopApi={api as unknown as DesktopApi}
+          initialAcpEntries={[]}
+          initialBackends={[]}
+          onClose={() => undefined}
+        />,
+      );
+    });
+    const dialog = screen.getByRole("dialog", { name: "Set up an agent" });
+    const installButton = within(dialog).getByRole("button", { name: "Install Codex" });
+    expect(api.refreshCodexDiscovery).not.toHaveBeenCalled();
+    expect(api.listBackends).not.toHaveBeenCalled();
+
+    await act(async () => {
+      fireEvent.click(installButton);
+    });
+    expect(api.refreshCodexDiscovery).toHaveBeenCalledWith({
+      discoveryIntent: "setup-user-action",
+      installOpenAiCodex: true,
+    });
+    expect(state.refresh).toHaveBeenCalledTimes(1);
+    expect(api.listBackends).toHaveBeenCalledWith({
+      includeUnavailable: true,
+      refreshModels: "codex",
+      discoveryIntent: "setup-user-action",
+    });
+  });
+
+  it("offers one-click Install latest Codex when an outdated Codex is found", async () => {
+    const api = fakeApi();
+    const state = signedInCodexSettings();
+    state.snapshot!.models.codex.versionAdvisory = {
+      version: "0.150.0",
+      minimumVersion: "0.159.0",
+      command: "/opt/homebrew/bin/codex",
+      installer: "homebrew",
+    };
+    await act(async () => {
+      render(
+        <AgentSetupFlow
+          settings={state}
+          desktopApi={api as unknown as DesktopApi}
+          initialAcpEntries={[]}
+          initialBackends={[codexBackend({ available: true })]}
+          onClose={() => undefined}
+        />,
+      );
+    });
+    const dialog = screen.getByRole("dialog", { name: "Set up an agent" });
+    expect(within(dialog).getByText(/Codex 0\.150\.0 is too old for the newest models/)).toBeVisible();
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Install latest Codex" }));
+    });
+    expect(api.refreshCodexDiscovery).toHaveBeenCalledWith({
+      discoveryIntent: "setup-user-action",
+      installOpenAiCodex: true,
+    });
+  });
+
+  it("shows a completed heading rather than the install prompt while ready progress lingers", async () => {
+    const api = {
+      ...fakeApi(),
+      readManagedRuntimeProgress: vi.fn(async () => [{
+        runtime: "openai-codex" as const,
+        phase: "ready" as const,
+        tag: "rust-v0.165.0",
+        updatedAt: Date.now(),
+      }]),
+    };
+    const state = signedInCodexSettings();
+    await act(async () => {
+      render(
+        <AgentSetupFlow
+          settings={state}
+          desktopApi={api as unknown as DesktopApi}
+          initialAcpEntries={[]}
+          initialBackends={[codexBackend({ available: true })]}
+          onClose={() => undefined}
+        />,
+      );
+    });
+    const dialog = screen.getByRole("dialog", { name: "Set up an agent" });
+    expect(within(dialog).getByText("Codex CLI installed:")).toBeVisible();
+    expect(within(dialog).queryByText("Install Codex CLI with one click:")).toBeNull();
   });
 
   // Found on disk is not the same as able to start a thread: an agent that
@@ -241,5 +563,110 @@ describe("guided agent setup", () => {
     expect(api.refreshCodexDiscovery).toHaveBeenCalledWith({
       discoveryIntent: "setup-user-action",
     });
+  });
+
+  it("does not clobber fresher local Codex health when parent re-renders with unchanged stale initialBackends", async () => {
+    const api = fakeApi();
+    const state = signedInCodexSettings();
+    const unavailable = codexBackend({
+      available: false,
+      unavailableReason: "codex app-server exited",
+    });
+    api.listBackends.mockResolvedValue({ backends: [unavailable] });
+
+    const { rerender } = render(
+      <AgentSetupFlow
+        settings={state}
+        desktopApi={api as unknown as DesktopApi}
+        initialBackends={[codexBackend({ available: true })]}
+        onClose={() => undefined}
+      />,
+    );
+    const dialog = screen.getByRole("dialog", { name: "Set up an agent" });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Refresh after install" }));
+    });
+    // Parent re-renders with a new array reference carrying the same stale
+    // pre-refresh summary before its own backend-summaries hook settles.
+    rerender(
+      <AgentSetupFlow
+        settings={state}
+        desktopApi={api as unknown as DesktopApi}
+        initialBackends={[codexBackend({ available: true })]}
+        onClose={() => undefined}
+      />,
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: /Continue/ }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /Continue/ }));
+
+    const expected = codexSetupStatus({
+      codex: state.snapshot!.models.codex,
+      backend: unavailable,
+    });
+    const codexLabel = within(dialog).getByText("Codex CLI", { selector: "dt" });
+    expect(codexLabel.nextElementSibling).toHaveTextContent(expected.reviewLabel);
+    expect(codexLabel.nextElementSibling).not.toHaveTextContent("Ready");
+  });
+
+  it("ignores a late older listBackends response that settles after a newer one", async () => {
+    const api = fakeApi();
+    const state = signedInCodexSettings();
+    const firstRead = Promise.withResolvers<{ backends: BackendSummary[]; fetchedAt: number }>();
+    const secondRead = Promise.withResolvers<{ backends: BackendSummary[]; fetchedAt: number }>();
+    let listCall = 0;
+    api.listBackends.mockImplementation(() => {
+      listCall += 1;
+      return listCall === 1 ? firstRead.promise : secondRead.promise;
+    });
+    const unavailable = codexBackend({
+      available: false,
+      unavailableReason: "codex app-server exited",
+    });
+
+    const claudeSignedOut = {
+      kind: "claude",
+      label: "Claude Code",
+      available: true,
+      methods: [],
+      capabilities: {},
+      executionModes: [],
+      claude: {
+        executable: "/usr/local/bin/claude",
+        source: "system",
+        authStatus: "signed-out",
+      },
+    } as unknown as BackendSummary;
+
+    render(
+      <AgentSetupFlow
+        settings={state}
+        desktopApi={api as unknown as DesktopApi}
+        initialBackends={[codexBackend({ available: true }), claudeSignedOut]}
+        onClose={() => undefined}
+      />,
+    );
+    const dialog = screen.getByRole("dialog", { name: "Set up an agent" });
+    // Trigger Refresh #1 (its listBackends stays in flight), then switch to
+    // Claude sign-in and trigger a newer Check status readBackends (#2).
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Refresh after install" }));
+    });
+    fireEvent.click(within(dialog).getByRole("tab", { name: /^Claude Code/ }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /Continue/ }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Check status" }));
+    expect(api.listBackends).toHaveBeenCalledTimes(2);
+
+    // Newer read (#2) settles first with unavailable Codex; older read (#1)
+    // settles late with stale available Codex.
+    await act(async () => {
+      secondRead.resolve({ backends: [unavailable, claudeSignedOut], fetchedAt: 200 });
+    });
+    await act(async () => {
+      firstRead.resolve({ backends: [codexBackend({ available: true }), claudeSignedOut], fetchedAt: 100 });
+    });
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /Continue/ }));
+    const codexLabel = within(dialog).getByText("Codex CLI", { selector: "dt" });
+    expect(codexLabel.nextElementSibling).not.toHaveTextContent("Ready");
   });
 });

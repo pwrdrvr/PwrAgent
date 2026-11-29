@@ -673,6 +673,7 @@ export function useGetStartedAgents(params: {
   const [error, setError] = useState<string>();
   const [optimisticEnabled, setOptimisticEnabled] = useState<Partial<Record<AcpAgentId, boolean>>>({});
   const [codexSignIn, setCodexSignIn] = useState<CodexSignInState>({ kind: "unknown" });
+  const signInInitiatedRef = useRef(false);
   const refreshingRef = useRef(false);
   const apiRef = useRef(desktopApi);
   apiRef.current = desktopApi;
@@ -699,72 +700,87 @@ export function useGetStartedAgents(params: {
         : keep(current)
           ? current
           : { kind: "signed-out", detail: result.detail });
+      if (result.authenticated && signInInitiatedRef.current) {
+        signInInitiatedRef.current = false;
+        // Refresh Codex's live model catalog once the user finishes signing in
+        // so the newly authenticated account's models are immediately usable.
+        await api.listBackends?.({
+          includeUnavailable: true,
+          refreshModels: "codex",
+          discoveryIntent: "setup-user-action",
+        }).catch(() => undefined);
+        window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+      }
     } catch (caught) {
       setCodexSignIn({ kind: "error", detail: caught instanceof Error ? caught.message : String(caught) });
     }
   }, []);
 
   const refreshAgainRef = useRef(false);
+  const refreshPromiseRef = useRef<Promise<void> | undefined>(undefined);
   const refresh = useCallback(async (): Promise<void> => {
     if (refreshingRef.current) {
       // A check asked for mid-flight may follow something the running one
-      // started too early to see, such as a sign-in that just finished.
+      // started too early to see, such as an install or sign-in that just
+      // finished. Queue a follow-up pass and wait until the whole cycle settles.
       refreshAgainRef.current = true;
+      await refreshPromiseRef.current;
       return;
     }
     refreshingRef.current = true;
     setRefreshing(true);
-    setError(undefined);
-    const api = apiRef.current;
-    try {
-      const [codexResult, acpResult, backendsResult] = await Promise.allSettled([
-        api?.refreshCodexDiscovery?.({ discoveryIntent: "setup-user-action" }),
-        api?.listAcpAgents?.({
-          discoveryIntent: "setup-user-action",
-          refresh: true,
-          probeCapabilities: false,
-        }),
-        // Claude Code's row comes from this summary, and the summary only
-        // knows the CLI once Claude discovery has run. PwrAgent ships the
-        // CLI, so a summary read before that would call it not installed.
-        api?.listBackends?.({
-          includeUnavailable: true,
-          refreshModels: "claude",
-          discoveryIntent: "setup-user-action",
-        }),
-      ]);
-      const backendsValue = backendsResult.status === "fulfilled" ? backendsResult.value : undefined;
-      setBackends((current) => backendsValue?.backends ?? current ?? []);
-      const currentSettings = settingsRef.current;
-      if (codexResult.status === "fulfilled" && codexResult.value && currentSettings.applySnapshot) {
-        currentSettings.applySnapshot(codexResult.value.snapshot);
-      } else {
-        await currentSettings.refresh();
-      }
-      const errors: string[] = [];
-      if (codexResult.status === "rejected") errors.push(String(codexResult.reason));
-      if (acpResult.status === "fulfilled") {
-        setAcpEntries(acpResult.value?.entries ?? []);
-        if (acpResult.value?.error) errors.push(acpResult.value.error);
-      } else {
-        setAcpEntries((current) => current ?? []);
-        errors.push(String(acpResult.reason));
-      }
-      if (errors.length > 0) setError(errors.join(" "));
-      window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
-      await checkCodexSignIn();
-    } finally {
-      refreshingRef.current = false;
-      if (refreshAgainRef.current) {
-        refreshAgainRef.current = false;
-        void refreshRef.current();
-      } else {
+    const run = (async (): Promise<void> => {
+      try {
+        do {
+          refreshAgainRef.current = false;
+          setError(undefined);
+          const api = apiRef.current;
+          const [codexResult, acpResult, backendsResult] = await Promise.allSettled([
+            api?.refreshCodexDiscovery?.({ discoveryIntent: "setup-user-action" }),
+            api?.listAcpAgents?.({
+              discoveryIntent: "setup-user-action",
+              refresh: true,
+              probeCapabilities: false,
+            }),
+            // Claude Code's row comes from this summary, and the summary only
+            // knows the CLI once Claude discovery has run. PwrAgent ships the
+            // CLI, so a summary read before that would call it not installed.
+            api?.listBackends?.({
+              includeUnavailable: true,
+              refreshModels: "claude",
+              discoveryIntent: "setup-user-action",
+            }),
+          ]);
+          const backendsValue = backendsResult.status === "fulfilled" ? backendsResult.value : undefined;
+          setBackends((current) => backendsValue?.backends ?? current ?? []);
+          const currentSettings = settingsRef.current;
+          if (codexResult.status === "fulfilled" && codexResult.value && currentSettings.applySnapshot) {
+            currentSettings.applySnapshot(codexResult.value.snapshot);
+          } else {
+            await currentSettings.refresh();
+          }
+          const errors: string[] = [];
+          if (codexResult.status === "rejected") errors.push(String(codexResult.reason));
+          if (acpResult.status === "fulfilled") {
+            setAcpEntries(acpResult.value?.entries ?? []);
+            if (acpResult.value?.error) errors.push(acpResult.value.error);
+          } else {
+            setAcpEntries((current) => current ?? []);
+            errors.push(String(acpResult.reason));
+          }
+          if (errors.length > 0) setError(errors.join(" "));
+          window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+          await checkCodexSignIn();
+        } while (refreshAgainRef.current);
+      } finally {
+        refreshingRef.current = false;
+        refreshPromiseRef.current = undefined;
         setRefreshing(false);
       }
-    }
+    })();
+    refreshPromiseRef.current = run;
+    await run;
   }, [checkCodexSignIn]);
-  const refreshRef = useRef(refresh);
-  refreshRef.current = refresh;
 
   const initialRefreshStarted = useRef(false);
   useEffect(() => {
@@ -795,6 +811,7 @@ export function useGetStartedAgents(params: {
     const api = apiRef.current;
     if (!api?.startCodexAuthProfileLogin) return;
     setupStepOpenedRef.current = true;
+    signInInitiatedRef.current = true;
     setCodexSignIn({ kind: "starting" });
     try {
       // First run: this computer's own login, the empty profile `~/.codex/`.
@@ -805,11 +822,13 @@ export function useGetStartedAgents(params: {
       }
       setCodexSignIn({ kind: "waiting", url: result.loginUrl });
     } catch (caught) {
+      signInInitiatedRef.current = false;
       setCodexSignIn({ kind: "error", detail: caught instanceof Error ? caught.message : String(caught) });
     }
   }, [checkCodexSignIn]);
 
   const cancelCodexSignIn = useCallback((): void => {
+    signInInitiatedRef.current = false;
     setCodexSignIn({ kind: "signed-out", detail: "Sign-in didn't finish. Nothing changed.", cancelled: true });
   }, []);
 
@@ -898,7 +917,18 @@ function useCodexInstall(params: {
   const install = useOpenAiCodexInstall({
     desktopApi,
     discoveryIntent: "setup-user-action",
-    onInstalled: refresh,
+    onInstalled: async () => {
+      await refresh();
+      // The install selected a new Codex binary and invalidated main's cached
+      // summary; refresh Codex's live model catalog so the new version's
+      // models and capabilities are immediately usable.
+      await desktopApi?.listBackends?.({
+        includeUnavailable: true,
+        refreshModels: "codex",
+        discoveryIntent: "setup-user-action",
+      }).catch(() => undefined);
+      window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+    },
   });
   return { offer, ...install };
 }

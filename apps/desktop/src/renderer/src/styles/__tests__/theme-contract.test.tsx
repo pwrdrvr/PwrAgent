@@ -739,7 +739,7 @@ describe("Tangerine Terminal theme contract", () => {
       expect(expression).toMatch(/^[\d\s+\-*/().]+$/);
       return Number(new Function(`return (${expression});`)());
     };
-    const insetOf = (selector: string) => px(/\bbottom:\s*([^;]+);/.exec(extractRuleBody(css, selector))![1]!);
+    const insetOf = (selector: string) => px(/(?<!-)bottom:\s*([^;]+);/.exec(extractRuleBody(css, selector))![1]!);
     const divider = extractRuleBody(css, ".directory-row__thread-divider");
     const height = Number(/\bmin-height:\s*(\d+)px;/.exec(divider)?.[1]);
     // A bottom-stuck box ends `end pad + inset` above the lane's visible edge.
@@ -768,10 +768,11 @@ describe("Tangerine Terminal theme contract", () => {
       "sidebar-lane-inset",
       "sidebar-masthead-pull",
       // Directory divider geometry. Its sticky inset comes from the project
-      // row. The thread list shares its gap and margin with the flow marker.
+      // row. The thread list shares its gap and margins with the flow marker.
       "directory-row-header-height",
       "directory-thread-row-gap",
       "directory-thread-divider-margin",
+      "directory-thread-divider-margin-bottom",
       // The Directories lane's end pad — defined on `.directory-list`.
       "directory-list-end-pad",
       // Pane resize seams — defined on the two resize handles, not `:root`.

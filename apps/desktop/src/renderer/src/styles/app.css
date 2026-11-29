@@ -12022,6 +12022,7 @@ button.stack-display__thread,
 .directory-row__threads {
   --directory-thread-row-gap: 2px;
   --directory-thread-divider-margin: 4px;
+  --directory-thread-divider-margin-bottom: 2px;
   row-gap: var(--directory-thread-row-gap);
   /* Mirror the 8px left inset on the right so the sticky directory
      header (which spans the full `.directory-row` width) covers a
@@ -12290,6 +12291,7 @@ button.stack-display__thread,
      is a section label, not a card. (The bottom stays at the base 2px:
      with the list gap it totals 4.) */
   margin-top: var(--directory-thread-divider-margin);
+  margin-bottom: var(--directory-thread-divider-margin-bottom);
   /* WCAG 2.5.8: the band is a real button, and its 11px label alone made
      it 13px tall — under the 24px minimum, with only 23px of safe
      clickable space between the rows above and below it. `align-items:
@@ -12342,6 +12344,41 @@ button.stack-display__thread,
 
 .directory-row__threads--snoozed.directory-row__threads--settled .directory-row__thread-divider[data-section="snoozed"] {
   bottom: calc(24px - var(--directory-list-end-pad, 0px));
+}
+
+/* Snoozed and Settled have no `.directory-row__pin-drop-boundary` above them,
+   so the list's 2px row-gap already sits ahead of them: 2px top margin keeps
+   the seam after a thread row at the same 4px as Unpinned's. */
+.directory-row__threads-slot[data-divider-section="snoozed"],
+.directory-row__threads-slot[data-divider-section="settled"] {
+  --directory-thread-divider-margin: 2px;
+}
+
+/* When an earlier section is folded and nothing renders between adjacent
+   dividers, meet the preceding 24px box flush in normal flow too so stacked
+   dividers hold the same 24px pitch whether scrolling in flow or stacked at
+   the bottom edge. Each button draws its focus ring inside its 24px box
+   (`outline-offset: -2px`), and the origin marker's negative start margin
+   keeps `origin.top` aligned with normal-flow top for sticky-state checks. */
+.directory-row__threads-slot[data-divider-section="unpinned"]
+  + .directory-row__threads-slot[data-divider-section="snoozed"],
+.directory-row__threads-slot[data-divider-section="unpinned"]
+  + .directory-row__threads-slot[data-divider-section="settled"],
+.directory-row__threads-slot[data-divider-section="snoozed"]
+  + .directory-row__threads-slot[data-divider-section="settled"] {
+  --directory-thread-divider-margin: 0px;
+}
+
+.directory-row__threads-slot[data-divider-section="unpinned"]
+  + .directory-row__threads-slot[data-divider-section="snoozed"]
+  > .directory-row__thread-divider-origin,
+.directory-row__threads-slot[data-divider-section="unpinned"]
+  + .directory-row__threads-slot[data-divider-section="settled"]
+  > .directory-row__thread-divider-origin,
+.directory-row__threads-slot[data-divider-section="snoozed"]
+  + .directory-row__threads-slot[data-divider-section="settled"]
+  > .directory-row__thread-divider-origin {
+  margin-block-start: calc(-1 * (var(--directory-thread-row-gap) + var(--directory-thread-divider-margin-bottom)));
 }
 
 /* Focus scrolling must clear every stacked bottom band. */
