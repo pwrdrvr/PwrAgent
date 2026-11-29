@@ -57926,6 +57926,7 @@ button.stepped-bar__tick:focus-visible {
    reduced-motion behavior; see the media query below. */
 
 .pending-spinner {
+  display: inline-block;
   flex: 0 0 auto;
   width: 14px;
   height: 14px;
