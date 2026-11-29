@@ -126,9 +126,10 @@ import {
 } from "../shared/native-voice";
 import { USAGE_ACTIVITY_ANALYZE_CHANNEL } from "../shared/ipc";
 import {
-  FACTORY_ADMISSION_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL, FACTORY_PROJECT_READ_CHANNEL,
-  FACTORY_PROJECTS_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
+  FACTORY_ADMISSION_CHANNEL, FACTORY_AUTOPILOT_CHANNEL, FACTORY_LANDING_CHANNEL, FACTORY_OPEN_THREAD_CHANNEL,
+  FACTORY_PROJECT_READ_CHANNEL, FACTORY_PROJECTS_CHANNEL, USAGE_ACTIVITY_READ_CHANNEL,
 } from "../shared/ipc";
+import type { FactoryAutopilotCommand } from "@pwragent/shared/factory-autopilot";
 import type { FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import { THREAD_FAMILY_PRICING_READ_CHANNEL } from "../shared/ipc";
 import {
@@ -2815,6 +2816,8 @@ const desktopApi = Object.freeze({
     await ipcRenderer.invoke(FACTORY_LANDING_CHANNEL, request),
   factoryAdmission: async (request: unknown): Promise<unknown> =>
     await ipcRenderer.invoke(FACTORY_ADMISSION_CHANNEL, request),
+  factoryAutopilot: async (request: FactoryAutopilotCommand): Promise<unknown> =>
+    await ipcRenderer.invoke(FACTORY_AUTOPILOT_CHANNEL, request),
   readFactoryProject: async (request: FactoryProjectReadRequest): Promise<FactoryProjectProjection> =>
     await ipcRenderer.invoke(FACTORY_PROJECT_READ_CHANNEL, request),
   listFactoryProjects: (): Promise<FactoryProjectOption[]> => ipcRenderer.invoke(FACTORY_PROJECTS_CHANNEL),

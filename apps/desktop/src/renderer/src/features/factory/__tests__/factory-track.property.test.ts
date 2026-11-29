@@ -85,13 +85,13 @@ describe("factoryTrack", () => {
     }));
   });
 
-  it("shows Checks done only for passing checks at the current revision, and Land only for a merge", () => {
+  it("shows Verify done only for passing checks at the current revision, and Land only for a merge", () => {
     fc.assert(fc.property(board, (input) => {
       for (const row of rowsOf(input)) {
         const track = factoryTrack(row);
         const merged = row.pr?.lifecycle === "merged" && row.pr.firstParty;
         expect(track.Land === "done").toBe(merged);
-        if (track.Checks === "done" && !merged) {
+        if (track.Verify === "done" && !merged) {
           if (row.evidence) {
             // Read evidence passed, or, with no required checks selected, GitHub's rollup passed at the same head.
             expect(row.evidence.ci === "passed"
@@ -144,13 +144,15 @@ it("blocks Review for a published branch whose local review failed while its PR'
   };
   const [row] = rowsOf([[], [], [local, linked]]);
   expect(row).toMatchObject({ lane: "Needs you", reason: "Local review evidence needs attention" });
-  expect(factoryTrack(row!)).toEqual({ Publish: "done", Checks: "done", Review: "blocked", Land: "waiting" });
+  expect(factoryTrack(row!)).toEqual({
+    Triage: "done", Spec: "done", Build: "done", Verify: "done", Review: "blocked", Land: "waiting",
+  });
 });
 
-it("keeps a green PR's Checks done after it is opened with no required checks selected", () => {
+it("keeps a green PR's Verify done after it is opened with no required checks selected", () => {
   // The shrunk counterexample: GitHub's rollup passed at the head, but with no
   // required checks the read evidence is inconclusive, and opening the row
-  // took the passing Checks stage away.
+  // took the passing Verify stage away.
   const pr: FactoryProjectPullRequest = {
     number: 5, title: "Green", url: "https://github.com/northwind-labs/Aster/pull/5", lifecycle: "open", draft: false, firstParty: true,
     revision: { headOid: HEAD, baseOid: BASE }, activity: { checks: "passed" },
@@ -161,14 +163,14 @@ it("keeps a green PR's Checks done after it is opened with no required checks se
   };
   const [row] = rowsOf([[pr], [[5, evidence]], undefined]);
   expect(rollupPassedAtHead(row!.pr, evidence)).toBe(true);
-  expect(factoryTrack(row!).Checks).toBe("done");
+  expect(factoryTrack(row!).Verify).toBe("done");
   // A rollup for an earlier head says nothing about this one.
   const [moved] = rowsOf([[{ ...pr, revision: { headOid: OLDER, baseOid: BASE } }], [[5, evidence]], undefined]);
-  expect(factoryTrack(moved!).Checks).toBe("waiting");
+  expect(factoryTrack(moved!).Verify).toBe("waiting");
   const requiredEvidence: FactoryEvidenceSnapshot = {
     ...evidence, receipts: [{ kind: "test", source: "github", name: "build", status: "inconclusive", required: true }],
   };
   const [uncertain] = rowsOf([[pr], [[5, requiredEvidence]], undefined]);
   expect(rollupPassedAtHead(uncertain!.pr, requiredEvidence)).toBe(false);
-  expect(factoryTrack(uncertain!).Checks).toBe("waiting");
+  expect(factoryTrack(uncertain!).Verify).toBe("waiting");
 });

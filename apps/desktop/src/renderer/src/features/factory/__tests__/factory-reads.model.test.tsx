@@ -89,14 +89,14 @@ async function replay(commands: Command[]) {
         const track = factoryTrack(shown);
         const label = `${step}: ${cmd.kind} #${shown.pr!.number}, GitHub last said ${latest.checks}`;
         if (latest.checks === "failed") {
-          expect({ label, lane: shown.lane, checks: track.Checks }).toEqual({ label, lane: "Needs you", checks: "blocked" });
+          expect({ label, lane: shown.lane, checks: track.Verify }).toEqual({ label, lane: "Needs you", checks: "blocked" });
         } else {
-          expect({ label, checks: track.Checks === "blocked" && shown.evidence?.revisionState === "current" })
+          expect({ label, checks: track.Verify === "blocked" && shown.evidence?.revisionState === "current" })
             .toEqual({ label, checks: false });
         }
-        if (latest.checks !== "passed") expect({ label, done: track.Checks === "done" }).toEqual({ label, done: false });
+        if (latest.checks !== "passed") expect({ label, done: track.Verify === "done" }).toEqual({ label, done: false });
         if (latest.checks === "passed" && shown.evidence?.revisionState !== "head_changed") {
-          expect({ label, checks: track.Checks }).toEqual({ label, checks: "done" });
+          expect({ label, checks: track.Verify }).toEqual({ label, checks: "done" });
         }
       }
     }

@@ -5,6 +5,7 @@ import type {
   SettleDirectoryUnpinnedResponse,
 } from "@pwragent/shared/contracts/thread-settle";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
+import type { FactoryAutopilotCommand } from "@pwragent/shared/factory-autopilot";
 import type { FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import type { AgentPreset, ManageAgentPresetsRequest } from "@pwragent/shared/contracts/agent-presets";
 import type { ClaudeGatewayRequest, ClaudeGatewayResponse } from "@pwragent/shared/contracts/claude-gateway";
@@ -1550,6 +1551,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   openResourceCheckoutThread?: (thread: ResourceThreadRef) => Promise<void>;
   listFactoryProjects?: () => Promise<FactoryProjectOption[]>;
   readFactoryProject?: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
+  factoryAutopilot?: (request: FactoryAutopilotCommand) => Promise<unknown>;
   openFactoryThread?: (reference: string) => Promise<void>;
   readResourceCheckouts?: () => Promise<ResourceCheckoutsSnapshot>;
   /** Marker event; re-read with `readResourceCheckouts`. */

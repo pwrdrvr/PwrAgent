@@ -1,0 +1,992 @@
+import {
+  FactoryAutopilotEngine,
+  type FactoryAutopilotGuardState,
+  type FactoryAutopilotStore,
+  type FactoryAutopilotTransitionResult,
+} from "@pwragent/owner-core/factory-autopilot-engine";
+import { collectIntakeItems } from "@pwragent/owner-core/factory-autopilot-triage";
+import { validateVerificationArtifacts } from "@pwragent/owner-core/factory-autopilot-execution";
+import { defaultFactoryPolicy, parseFactoryPolicy, type ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import type {
+  FactoryAutopilotCommand,
+  FactoryAutopilotProjectSnapshot,
+  FactoryAutopilotSyncPrInput,
+  FactoryPolicy,
+  FactoryReviewComment,
+  FactoryRun,
+} from "@pwragent/shared/factory-autopilot";
+import { isGitObjectId } from "@pwragent/shared/git-object-id";
+import { runGitCommand } from "../app-server/git-executable";
+import type { PrStatusTransition } from "../pr-status/pr-transitions";
+import { createFactoryAutopilotStorage } from "../storage/factory-admission-storage";
+import { registeredFactoryProject } from "./factory-local-authority";
+
+const DEFAULT_BRANCH_CANDIDATES = [
+  "refs/remotes/origin/HEAD",
+  "refs/remotes/origin/main",
+  "refs/remotes/origin/master",
+  "refs/heads/main",
+  "refs/heads/master",
+] as const;
+
+const POLICY_PATH = ".pwragent/factory.toml" as const;
+
+async function git(cwd: string, args: string[], maxBuffer = 65_536, trim = true): Promise<string | undefined> {
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key)));
+  const result = await runGitCommand(cwd, args, {
+    env: { ...env, GIT_NO_LAZY_FETCH: "1", GIT_OPTIONAL_LOCKS: "0", GIT_NO_REPLACE_OBJECTS: "1" },
+    timeout: 3_000,
+    maxBuffer,
+  }).catch(() => undefined);
+  return trim ? result?.stdout.trim() : result?.stdout;
+}
+
+export interface DefaultBranchPolicyReader {
+  readDefaultBranchPolicy(projectDir: string): Promise<ParsedFactoryPolicy>;
+}
+
+/**
+ * Reads `.pwragent/factory.toml` strictly from the repository's default branch
+ * tip commit via `git show <oid>:.pwragent/factory.toml`. Never reads the
+ * working tree or a pull request branch, so a PR cannot weaken its own policy.
+ */
+export function createGitDefaultBranchPolicyReader(): DefaultBranchPolicyReader {
+  const cache = new Map<string, { oid: string; ref: string; result: ParsedFactoryPolicy }>();
+
+  return {
+    async readDefaultBranchPolicy(projectDir: string): Promise<ParsedFactoryPolicy> {
+      const resolved = await resolveDefaultBranchTip(projectDir);
+      if (!resolved) {
+        return {
+          policy: defaultFactoryPolicy({
+            ref: "refs/remotes/origin/main",
+            commitOid: "0000000000000000000000000000000000000000",
+            found: false,
+          }),
+          warnings: [],
+        };
+      }
+      const cached = cache.get(projectDir);
+      if (cached && cached.oid === resolved.oid && cached.ref === resolved.ref) {
+        return cached.result;
+      }
+      const rawToml = await git(projectDir, ["show", `${resolved.oid}:${POLICY_PATH}`], 131_072, false);
+      const result: ParsedFactoryPolicy = rawToml === undefined
+        ? {
+          policy: defaultFactoryPolicy({
+            ref: resolved.ref,
+            commitOid: resolved.oid,
+            found: false,
+          }),
+          warnings: [],
+        }
+        : parseFactoryPolicy(rawToml, {
+          ref: resolved.ref,
+          commitOid: resolved.oid,
+          found: true,
+        });
+      cache.set(projectDir, { oid: resolved.oid, ref: resolved.ref, result });
+      return result;
+    },
+  };
+}
+
+async function resolveDefaultBranchTip(projectDir: string): Promise<{ ref: string; oid: string } | undefined> {
+  for (const candidate of DEFAULT_BRANCH_CANDIDATES) {
+    let ref: string = candidate;
+    if (candidate === "refs/remotes/origin/HEAD") {
+      const target = await git(projectDir, ["symbolic-ref", "--quiet", candidate]);
+      if (!target) continue;
+      ref = target;
+    }
+    const oid = await git(projectDir, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
+    if (oid && isGitObjectId(oid)) {
+      return { ref, oid: oid.toLowerCase() };
+    }
+  }
+  return undefined;
+}
+
+export interface FactoryAutopilotGuardLookup {
+  projectKey: string;
+  repository?: string;
+  prUrl?: string;
+  threadId?: string;
+}
+
+export interface FactoryAutopilotRuntimeOptions {
+  store?: FactoryAutopilotStore;
+  leaseHeld(): boolean;
+  resolveProjectDir?: (projectKey: string) => Promise<string | undefined>;
+  policyReader?: DefaultBranchPolicyReader;
+  readGuards?: (
+    lookup: FactoryAutopilotGuardLookup,
+  ) => Promise<Partial<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>>
+    | Partial<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>;
+  onTransition?: (result: FactoryAutopilotTransitionResult) => void | Promise<void>;
+  onError?: (message: string, details?: Record<string, unknown>) => void;
+  now?: () => number;
+}
+
+export interface FactoryAutopilotRuntime {
+  command(rawRequest: unknown): Promise<unknown>;
+  observePrStatusTransition(event: PrStatusTransition): void;
+  readPolicy(projectKey: string): Promise<ParsedFactoryPolicy>;
+  engine: FactoryAutopilotEngine;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("Invalid Factory Autopilot request.");
+  }
+  return value as Record<string, unknown>;
+}
+
+function requireText(value: unknown, field: string, maxLen = 512): string {
+  if (typeof value !== "string" || value.trim().length === 0 || value.length > maxLen) {
+    throw new Error(`Invalid Factory Autopilot ${field}.`);
+  }
+  return value.trim();
+}
+
+function optionalText(value: unknown, maxLen = 512): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed.length <= maxLen ? trimmed : undefined;
+}
+
+function optionalOid(value: unknown): string | undefined {
+  const raw = optionalText(value, 64)?.toLowerCase();
+  return raw && isGitObjectId(raw) ? raw : undefined;
+}
+
+function parseSyncPrInput(raw: unknown): FactoryAutopilotSyncPrInput {
+  const item = asRecord(raw);
+  const prNumber = item.prNumber;
+  if (typeof prNumber !== "number" || !Number.isSafeInteger(prNumber) || prNumber <= 0) {
+    throw new Error("Invalid pull request number.");
+  }
+  const title = optionalText(item.title, 512) ?? `Pull request #${prNumber}`;
+  const url = requireText(item.url, "url", 1024);
+  const lifecycle = item.lifecycle === "open" || item.lifecycle === "closed" || item.lifecycle === "merged"
+    ? item.lifecycle : undefined;
+  const checksState = item.checksState === "passed" || item.checksState === "failed"
+    || item.checksState === "pending" || item.checksState === "absent" || item.checksState === "conflict"
+    ? item.checksState : undefined;
+  const reviewDecision = item.reviewDecision === "approved" || item.reviewDecision === "changes_requested"
+    || item.reviewDecision === "review_required"
+    ? item.reviewDecision : undefined;
+  const changedFiles = Array.isArray(item.changedFiles)
+    ? item.changedFiles.filter((file): file is string => typeof file === "string" && file.length <= 512).slice(0, 500)
+    : undefined;
+  return {
+    prNumber,
+    title,
+    url,
+    headOid: optionalOid(item.headOid),
+    baseOid: optionalOid(item.baseOid),
+    draft: typeof item.draft === "boolean" ? item.draft : undefined,
+    firstParty: typeof item.firstParty === "boolean" ? item.firstParty : undefined,
+    lifecycle,
+    changedFiles,
+    checksState,
+    reviewDecision,
+  };
+}
+
+function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
+  const input = asRecord(rawRequest);
+  const action = requireText(input.action, "action", 64);
+  const projectKey = requireText(input.projectKey, "projectKey", 4096);
+  if (!projectKey.startsWith("directory:")) {
+    throw new Error("Select a registered Factory project.");
+  }
+  switch (action) {
+    case "snapshot":
+      return { action: "snapshot", projectKey, repository: optionalText(input.repository, 256) };
+    case "sync_inventory": {
+      const repository = requireText(input.repository, "repository", 256);
+      const repositoryId = requireText(input.repositoryId, "repositoryId", 256);
+      if (!Array.isArray(input.pullRequests) || input.pullRequests.length > 200) {
+        throw new Error("Invalid pull request inventory.");
+      }
+      return {
+        action: "sync_inventory",
+        projectKey,
+        repository,
+        repositoryId,
+        pullRequests: input.pullRequests.map(parseSyncPrInput),
+      };
+    }
+    case "attach_pr": {
+      const repository = requireText(input.repository, "repository", 256);
+      const repositoryId = requireText(input.repositoryId, "repositoryId", 256);
+      const pr = parseSyncPrInput(input);
+      return { action: "attach_pr", projectKey, repository, repositoryId, ...pr };
+    }
+    case "pause":
+      return {
+        action: "pause",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        reason: optionalText(input.reason, 512),
+      };
+    case "resume":
+      return { action: "resume", projectKey, runId: requireText(input.runId, "runId", 128) };
+    case "take_over":
+      return {
+        action: "take_over",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        actor: optionalText(input.actor, 128),
+      };
+    case "record_human_approval": {
+      const commitOid = optionalOid(input.commitOid);
+      if (!commitOid) throw new Error("Approval requires a valid commit SHA.");
+      return {
+        action: "record_human_approval",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        actor: requireText(input.actor, "actor", 128),
+        commitOid,
+        directedRun: typeof input.directedRun === "boolean" ? input.directedRun : undefined,
+      };
+    }
+    case "record_observe_outcome": {
+      if (typeof input.agreed !== "boolean") {
+        throw new Error("Observe outcome requires an agreed boolean.");
+      }
+      return {
+        action: "record_observe_outcome",
+        projectKey,
+        entryId: requireText(input.entryId, "entryId", 128),
+        personAction: requireText(input.personAction, "personAction", 256),
+        agreed: input.agreed,
+        reverted: typeof input.reverted === "boolean" ? input.reverted : undefined,
+      };
+    }
+    case "review_completed": {
+      const headOid = optionalOid(input.headOid);
+      if (!headOid) throw new Error("Review completion requires a valid head SHA.");
+      if (!Array.isArray(input.findings) || input.findings.length > 200) {
+        throw new Error("Invalid review findings list.");
+      }
+      const findings = input.findings.map((rawFinding) => {
+        const finding = asRecord(rawFinding);
+        const severity: "blocker" | "important" | "nit" = finding.severity === "blocker"
+          || finding.severity === "important"
+          || finding.severity === "nit"
+          ? finding.severity
+          : "important";
+        return {
+          key: optionalText(finding.key, 256),
+          path: optionalText(finding.path, 512),
+          line: typeof finding.line === "number" && Number.isInteger(finding.line) && finding.line >= 0 ? finding.line : undefined,
+          severity,
+          summary: requireText(finding.summary, "finding summary", 512),
+        };
+      });
+      return {
+        action: "review_completed",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        headOid,
+        reviewId: requireText(input.reviewId, "reviewId", 128),
+        findings,
+        threadRef: optionalText(input.threadRef, 1024),
+        spendUsd: typeof input.spendUsd === "number" && Number.isFinite(input.spendUsd) && input.spendUsd >= 0 ? input.spendUsd : undefined,
+      };
+    }
+    case "steward_pushed": {
+      const headOid = optionalOid(input.headOid);
+      if (!headOid) throw new Error("Steward push requires a valid head SHA.");
+      return {
+        action: "steward_pushed",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        previousHeadOid: optionalOid(input.previousHeadOid),
+        headOid,
+        summary: requireText(input.summary, "summary", 512),
+        undoNote: optionalText(input.undoNote, 512),
+        threadRef: optionalText(input.threadRef, 1024),
+        spendUsd: typeof input.spendUsd === "number" && Number.isFinite(input.spendUsd) && input.spendUsd >= 0 ? input.spendUsd : undefined,
+      };
+    }
+    case "observe_review_comments": {
+      const headOid = optionalOid(input.headOid);
+      if (!headOid) throw new Error("Review comments require a valid head SHA.");
+      if (!Array.isArray(input.comments) || input.comments.length > 100) {
+        throw new Error("Invalid review comments list.");
+      }
+      const comments: FactoryReviewComment[] = input.comments.map((rawComment) => {
+        const comment = asRecord(rawComment);
+        return {
+          id: requireText(comment.id, "comment id", 128),
+          author: requireText(comment.author, "comment author", 128),
+          authorKind: comment.authorKind === "bot" ? "bot" : "human",
+          body: requireText(comment.body, "comment body", 2048),
+          path: optionalText(comment.path, 512),
+          line: typeof comment.line === "number" && Number.isInteger(comment.line) && comment.line >= 0 ? comment.line : undefined,
+          commitOid: optionalOid(comment.commitOid),
+          url: optionalText(comment.url, 1024),
+          createdAt: typeof comment.createdAt === "number" && Number.isFinite(comment.createdAt) ? comment.createdAt : Date.now(),
+        };
+      });
+      return {
+        action: "observe_review_comments",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        headOid,
+        comments,
+      };
+    }
+    case "assess_risk": {
+      const commitOid = optionalOid(input.commitOid);
+      if (!commitOid) throw new Error("Risk assessment requires a valid commit SHA.");
+      const band = input.band === "low" || input.band === "medium" || input.band === "high"
+        ? input.band
+        : undefined;
+      const changedFiles = Array.isArray(input.changedFiles)
+        ? input.changedFiles.filter((file): file is string => typeof file === "string" && file.length <= 512).slice(0, 500)
+        : undefined;
+      const sensitiveMatches = Array.isArray(input.sensitiveMatches)
+        ? input.sensitiveMatches.flatMap((raw) => {
+          const item = asRecord(raw);
+          const path = optionalText(item.path, 512);
+          const kind = optionalText(item.kind, 64);
+          return path && kind ? [{ path, kind }] : [];
+        }).slice(0, 100)
+        : undefined;
+      return {
+        action: "assess_risk",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        commitOid,
+        changedFiles,
+        band,
+        score: typeof input.score === "number" && Number.isFinite(input.score) ? input.score : undefined,
+        jevMissing: typeof input.jevMissing === "boolean" ? input.jevMissing : undefined,
+        sensitiveMatches,
+      };
+    }
+    case "ingest_intake": {
+      const repository = requireText(input.repository, "repository", 256);
+      const parseStringArray = (val: unknown) =>
+        Array.isArray(val) ? val.filter((v): v is string => typeof v === "string" && v.length <= 128).slice(0, 50) : [];
+      const linearIssues = Array.isArray(input.linearIssues)
+        ? input.linearIssues.slice(0, 100).map((raw) => {
+          const item = asRecord(raw);
+          return {
+            id: requireText(item.id, "linear issue id", 128),
+            referenceLabel: requireText(item.referenceLabel, "referenceLabel", 64),
+            title: requireText(item.title, "title", 512),
+            body: typeof item.body === "string" ? item.body.slice(0, 8192) : "",
+            labels: parseStringArray(item.labels),
+            teamKey: optionalText(item.teamKey, 64),
+            url: optionalText(item.url, 1024),
+          };
+        })
+        : undefined;
+      const githubIssues = Array.isArray(input.githubIssues)
+        ? input.githubIssues.slice(0, 100).map((raw) => {
+          const item = asRecord(raw);
+          const number = item.number;
+          if (typeof number !== "number" || !Number.isSafeInteger(number) || number <= 0) {
+            throw new Error("Invalid GitHub issue number.");
+          }
+          return {
+            id: requireText(item.id, "github issue id", 128),
+            referenceLabel: requireText(item.referenceLabel, "referenceLabel", 64),
+            title: requireText(item.title, "title", 512),
+            body: typeof item.body === "string" ? item.body.slice(0, 8192) : "",
+            labels: parseStringArray(item.labels),
+            repositoryId: requireText(item.repositoryId, "repositoryId", 256),
+            number,
+            url: optionalText(item.url, 1024),
+          };
+        })
+        : undefined;
+      const redMainRuns = Array.isArray(input.redMainRuns)
+        ? input.redMainRuns.slice(0, 50).map((raw) => {
+          const item = asRecord(raw);
+          return {
+            repository: optionalText(item.repository, 256) ?? repository,
+            workflowName: requireText(item.workflowName, "workflowName", 256),
+            runId: requireText(item.runId, "runId", 128),
+            title: optionalText(item.title, 512),
+            url: optionalText(item.url, 1024),
+          };
+        })
+        : undefined;
+      return { action: "ingest_intake", projectKey, repository, linearIssues, githubIssues, redMainRuns };
+    }
+    case "triage_completed": {
+      const rawRes = asRecord(input.result);
+      const route = rawRes.route === "agent-ready" || rawRes.route === "needs-human" || rawRes.route === "unclear" || rawRes.route === "duplicate"
+        ? rawRes.route : "unclear";
+      const rawRoute = rawRes.rawRoute === "agent-ready" || rawRes.rawRoute === "needs-human" || rawRes.rawRoute === "unclear" || rawRes.rawRoute === "duplicate"
+        ? rawRes.rawRoute : route;
+      const kind = rawRes.kind === "question" || rawRes.kind === "bug" || rawRes.kind === "feature" || rawRes.kind === "chore"
+        ? rawRes.kind : "bug";
+      const sensitive = rawRes.sensitive === "auth" || rawRes.sensitive === "permissions" || rawRes.sensitive === "payments"
+        || rawRes.sensitive === "pii" || rawRes.sensitive === "migration" || rawRes.sensitive === "infra" || rawRes.sensitive === "secrets"
+        ? rawRes.sensitive : "none";
+      return {
+        action: "triage_completed",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        result: {
+          route,
+          rawRoute,
+          kind,
+          sensitive,
+          specNeeded: typeof rawRes.specNeeded === "number" && Number.isFinite(rawRes.specNeeded) ? rawRes.specNeeded : 0.5,
+          duplicateOf: optionalText(rawRes.duplicateOf, 128) ?? "none",
+          answerOnly: typeof rawRes.answerOnly === "number" && Number.isFinite(rawRes.answerOnly) ? rawRes.answerOnly : undefined,
+          overriddenBySensitive: Boolean(rawRes.overriddenBySensitive),
+          probabilities: rawRes.probabilities && typeof rawRes.probabilities === "object" && !Array.isArray(rawRes.probabilities)
+            ? rawRes.probabilities as Record<string, Record<string, number>>
+            : {},
+          candidates: Array.isArray(rawRes.candidates)
+            ? rawRes.candidates.filter((c): c is string => typeof c === "string").slice(0, 20)
+            : [],
+          triagedAt: typeof rawRes.triagedAt === "number" ? rawRes.triagedAt : Date.now(),
+          labelWritten: optionalText(rawRes.labelWritten, 64),
+        },
+      };
+    }
+    case "spec_drafted":
+      return {
+        action: "spec_drafted",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        specPrUrl: optionalText(input.specPrUrl, 1024),
+        openQuestions: typeof input.openQuestions === "number" && Number.isInteger(input.openQuestions) && input.openQuestions >= 0
+          ? input.openQuestions
+          : undefined,
+        threadRef: optionalText(input.threadRef, 1024),
+      };
+    case "spec_approved":
+      return {
+        action: "spec_approved",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        actor: requireText(input.actor, "actor", 128),
+      };
+    case "verifier_completed": {
+      const headOid = optionalOid(input.headOid);
+      if (!headOid) throw new Error("Verifier completion requires a valid head SHA.");
+      if (typeof input.passed !== "boolean") throw new Error("Verifier completion requires a passed boolean.");
+      const artifacts = Array.isArray(input.artifacts)
+        ? input.artifacts.slice(0, 50).map((raw) => {
+          const item = asRecord(raw);
+          const kind: "command" | "screenshot" | "video" | "log" = item.kind === "screenshot"
+            || item.kind === "video" || item.kind === "log"
+            ? item.kind
+            : "command";
+          return {
+            kind,
+            label: requireText(item.label, "artifact label", 256),
+            reference: optionalText(item.reference, 1024),
+          };
+        })
+        : [];
+      return {
+        action: "verifier_completed",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        headOid,
+        passed: input.passed,
+        artifacts,
+        detail: requireText(input.detail, "detail", 1024),
+        threadRef: optionalText(input.threadRef, 1024),
+        spendUsd: typeof input.spendUsd === "number" && Number.isFinite(input.spendUsd) && input.spendUsd >= 0 ? input.spendUsd : undefined,
+      };
+    }
+    case "post_merge_completed":
+      return {
+        action: "post_merge_completed",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        mergeCommitOid: optionalOid(input.mergeCommitOid),
+        requesterNotified: typeof input.requesterNotified === "boolean" ? input.requesterNotified : undefined,
+        requesterNotice: optionalText(input.requesterNotice, 1024),
+        changelogAppended: typeof input.changelogAppended === "boolean" ? input.changelogAppended : undefined,
+        changelogEntry: optionalText(input.changelogEntry, 512),
+      };
+    case "main_revert_detected": {
+      const revertCommitOid = optionalOid(input.revertCommitOid);
+      if (!revertCommitOid) throw new Error("Revert detection requires a valid commit SHA.");
+      return {
+        action: "main_revert_detected",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        revertCommitOid,
+        revertSubject: requireText(input.revertSubject, "revertSubject", 512),
+        revertBody: optionalText(input.revertBody, 4096),
+        evalCaseId: optionalText(input.evalCaseId, 128),
+        evalCohortPath: optionalText(input.evalCohortPath, 1024),
+      };
+    }
+    default:
+      throw new Error(`Unsupported Factory Autopilot action: ${action}`);
+  }
+}
+
+function mapCheckState(state: string | undefined): "passed" | "failed" | "pending" | "absent" | "conflict" | undefined {
+  switch (state) {
+    case "passing":
+    case "passed":
+      return "passed";
+    case "failing":
+    case "failed":
+      return "failed";
+    case "pending":
+    case "running":
+      return "pending";
+    default:
+      return undefined;
+  }
+}
+
+function mapReviewDecision(decision: string | undefined): "approved" | "changes_requested" | "review_required" | undefined {
+  switch (decision) {
+    case "approved":
+      return "approved";
+    case "changes_requested":
+      return "changes_requested";
+    case "review_required":
+      return "review_required";
+    default:
+      return undefined;
+  }
+}
+
+export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOptions): FactoryAutopilotRuntime {
+  const store = options.store ?? createFactoryAutopilotStorage();
+  const now = options.now ?? Date.now;
+  const engine = new FactoryAutopilotEngine(store, { now });
+  const resolveProjectDir = options.resolveProjectDir ?? registeredFactoryProject;
+  const policyReader = options.policyReader ?? createGitDefaultBranchPolicyReader();
+  const knownProjects = new Map<string, { repository?: string }>();
+
+  async function readPolicy(projectKey: string): Promise<ParsedFactoryPolicy> {
+    const projectDir = await resolveProjectDir(projectKey);
+    if (!projectDir) {
+      throw new Error("Select a registered first-party Factory project.");
+    }
+    return await policyReader.readDefaultBranchPolicy(projectDir);
+  }
+
+  function requireLease(): void {
+    if (!options.leaseHeld()) {
+      throw new Error("Factory Autopilot requires the active owner lease.");
+    }
+  }
+
+  async function buildSnapshot(projectKey: string, repository?: string): Promise<FactoryAutopilotProjectSnapshot> {
+    const { policy, warnings } = await readPolicy(projectKey);
+    knownProjects.set(projectKey, { repository: repository ?? knownProjects.get(projectKey)?.repository });
+    return engine.readProjectSnapshot({
+      projectKey,
+      repository: repository ?? knownProjects.get(projectKey)?.repository,
+      policy,
+      policyWarnings: warnings,
+    });
+  }
+
+  async function readGuardsForContext(lookup: FactoryAutopilotGuardLookup) {
+    if (!options.readGuards) return undefined;
+    return await options.readGuards(lookup);
+  }
+
+  function extractRunThreadId(run: FactoryRun | undefined): string | undefined {
+    const ref = run?.threads.builder ?? run?.threads.steward;
+    if (!ref) return undefined;
+    return parseThreadUrl(ref)?.threadId;
+  }
+
+  async function command(rawRequest: unknown): Promise<unknown> {
+    const parsed = parseCommand(rawRequest);
+    const existingRun = "runId" in parsed && parsed.runId
+      ? engine.readRun(parsed.projectKey, parsed.runId)
+      : undefined;
+    const guards = await readGuardsForContext({
+      projectKey: parsed.projectKey,
+      repository: existingRun?.repository ?? ("repository" in parsed ? parsed.repository : undefined),
+      prUrl: existingRun?.prUrl ?? ("url" in parsed ? parsed.url : undefined),
+      threadId: extractRunThreadId(existingRun),
+    });
+
+    switch (parsed.action) {
+      case "snapshot":
+        return await buildSnapshot(parsed.projectKey, parsed.repository);
+
+      case "sync_inventory": {
+        requireLease();
+        const { policy, warnings } = await readPolicy(parsed.projectKey);
+        knownProjects.set(parsed.projectKey, { repository: parsed.repository });
+        for (const pr of parsed.pullRequests) {
+          if (pr.firstParty === false) continue;
+          const existingPrRun = engine.listRuns(parsed.projectKey, 200).find((r) => r.prNumber === pr.prNumber);
+          const prGuards = await readGuardsForContext({
+            projectKey: parsed.projectKey,
+            repository: parsed.repository,
+            prUrl: pr.url,
+            threadId: extractRunThreadId(existingPrRun),
+          });
+          const transition = engine.attachOrUpdateManualPr({
+            projectKey: parsed.projectKey,
+            repository: parsed.repository,
+            repositoryId: parsed.repositoryId,
+            policy,
+            ...pr,
+            guards: prGuards,
+          });
+          if (transition.changed) await options.onTransition?.(transition);
+        }
+        return engine.readProjectSnapshot({
+          projectKey: parsed.projectKey,
+          repository: parsed.repository,
+          policy,
+          policyWarnings: warnings,
+        });
+      }
+
+      case "attach_pr": {
+        requireLease();
+        const { policy } = await readPolicy(parsed.projectKey);
+        knownProjects.set(parsed.projectKey, { repository: parsed.repository });
+        const transition = engine.attachOrUpdateManualPr({
+          projectKey: parsed.projectKey,
+          repository: parsed.repository,
+          repositoryId: parsed.repositoryId,
+          policy,
+          prNumber: parsed.prNumber,
+          title: parsed.title,
+          url: parsed.url,
+          headOid: parsed.headOid,
+          baseOid: parsed.baseOid,
+          draft: parsed.draft,
+          firstParty: parsed.firstParty,
+          lifecycle: parsed.lifecycle,
+          changedFiles: parsed.changedFiles,
+          checksState: parsed.checksState,
+          reviewDecision: parsed.reviewDecision,
+          guards,
+        });
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "pause": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "pause",
+          reason: parsed.reason,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "resume": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "resume",
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "take_over": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "take_over",
+          actor: parsed.actor,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "record_human_approval": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "approval_recorded",
+          approval: {
+            actor: parsed.actor,
+            actorKind: "human",
+            commitOid: parsed.commitOid,
+            directedRun: parsed.directedRun,
+            approvedAt: now(),
+            source: "operator",
+          },
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "record_observe_outcome": {
+        requireLease();
+        const entry = engine.resolveObserveOutcome(parsed.projectKey, parsed.entryId, {
+          personAction: parsed.personAction,
+          agreed: parsed.agreed,
+          reverted: parsed.reverted,
+        });
+        if (!entry) throw new Error("Observe ledger entry was not found.");
+        return entry;
+      }
+
+      case "review_completed": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "review_completed",
+          headOid: parsed.headOid,
+          reviewId: parsed.reviewId,
+          findings: parsed.findings,
+          threadRef: parsed.threadRef,
+          spendUsd: parsed.spendUsd,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "steward_pushed": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "steward_pushed",
+          previousHeadOid: parsed.previousHeadOid,
+          headOid: parsed.headOid,
+          summary: parsed.summary,
+          undoNote: parsed.undoNote,
+          threadRef: parsed.threadRef,
+          spendUsd: parsed.spendUsd,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "observe_review_comments": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "review_comments_observed",
+          headOid: parsed.headOid,
+          comments: parsed.comments,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "assess_risk": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "risk_assessed",
+          commitOid: parsed.commitOid,
+          changedFiles: parsed.changedFiles,
+          band: parsed.band,
+          score: parsed.score,
+          jevMissing: parsed.jevMissing,
+          sensitiveMatches: parsed.sensitiveMatches,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "ingest_intake": {
+        requireLease();
+        const { policy, warnings } = await readPolicy(parsed.projectKey);
+        knownProjects.set(parsed.projectKey, { repository: parsed.repository });
+        const items = collectIntakeItems({
+          policy,
+          repository: parsed.repository,
+          linearIssues: parsed.linearIssues?.map((issue) => ({ ...issue, provider: "linear" as const })),
+          githubIssues: parsed.githubIssues?.map((issue) => ({ ...issue, provider: "github" as const })),
+          redMainRuns: parsed.redMainRuns,
+        });
+        for (const item of items) {
+          engine.startIssueRun({
+            projectKey: parsed.projectKey,
+            repository: parsed.repository,
+            source: item.source,
+            title: item.title,
+            policy,
+          });
+        }
+        return engine.readProjectSnapshot({
+          projectKey: parsed.projectKey,
+          repository: parsed.repository,
+          policy,
+          policyWarnings: warnings,
+        });
+      }
+
+      case "triage_completed": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "triage_completed",
+          result: parsed.result,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "spec_drafted": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "spec_drafted",
+          specPrUrl: parsed.specPrUrl,
+          openQuestions: parsed.openQuestions,
+          threadRef: parsed.threadRef,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "spec_approved": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "spec_approved",
+          actor: parsed.actor,
+          actorKind: "human",
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "verifier_completed": {
+        requireLease();
+        const existing = engine.readRun(parsed.projectKey, parsed.runId);
+        if (!existing) throw new Error(`Factory run ${parsed.runId} was not found.`);
+        const validated = validateVerificationArtifacts({
+          changedFiles: existing.changedFiles,
+          policy: existing.policy,
+          artifacts: parsed.artifacts,
+          passed: parsed.passed,
+          detail: parsed.detail,
+        });
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "verifier_completed",
+          headOid: parsed.headOid,
+          passed: validated.passed,
+          artifacts: parsed.artifacts,
+          detail: validated.detail,
+          threadRef: parsed.threadRef,
+          spendUsd: parsed.spendUsd,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "post_merge_completed": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "post_merge_completed",
+          mergeCommitOid: parsed.mergeCommitOid,
+          requesterNotified: parsed.requesterNotified,
+          requesterNotice: parsed.requesterNotice,
+          changelogAppended: parsed.changelogAppended,
+          changelogEntry: parsed.changelogEntry,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "main_revert_detected": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "main_revert_detected",
+          revertCommitOid: parsed.revertCommitOid,
+          revertSubject: parsed.revertSubject,
+          revertBody: parsed.revertBody,
+          evalCaseId: parsed.evalCaseId,
+          evalCohortPath: parsed.evalCohortPath,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+    }
+  }
+
+  function observePrStatusTransition(event: PrStatusTransition): void {
+    if (!options.leaseHeld()) return;
+    const pr = event.pr;
+    const prNumber = pr.number;
+    if (!prNumber) return;
+    const lifecycle = pr.lifecycleState === "merged" ? "merged" : pr.lifecycleState === "closed" ? "closed" : "open";
+    const checksState = mapCheckState(pr.checkState);
+    const reviewDecision = mapReviewDecision(pr.reviewState);
+    const queuedInMergeQueue = event.changed.mergeQueueState?.to === "queued" || pr.mergeQueue?.state === "queued";
+
+    // Discover matching runs directly from SQLite so live PR events work immediately
+    // after desktop or Outpost restart even before any project command has run.
+    const candidateRuns: FactoryRun[] = store.listRunsByPrNumber
+      ? store.listRunsByPrNumber(prNumber, 50)
+      : [...knownProjects.keys()].flatMap((projectKey) =>
+        store.listRuns(projectKey, 100).filter((run) => run.prNumber === prNumber));
+
+    if (candidateRuns.length === 0) return;
+
+    void (async () => {
+      for (const run of candidateRuns) {
+        if (run.prNumber !== prNumber) continue;
+        if (run.prUrl && event.url && run.prUrl.toLowerCase() !== event.url.toLowerCase()) continue;
+        knownProjects.set(run.projectKey, { repository: run.repository });
+        try {
+          const runGuards = await readGuardsForContext({
+            projectKey: run.projectKey,
+            repository: run.repository,
+            prUrl: event.url || run.prUrl,
+            threadId: extractRunThreadId(run),
+          });
+          const transition = engine.applyEvent(run.projectKey, run.id, {
+            kind: "pr_observed",
+            prNumber,
+            prUrl: event.url || run.prUrl || "",
+            title: event.title || pr.title || run.title,
+            headOid: event.headSha || pr.headSha || run.headOid,
+            baseOid: pr.baseSha || run.baseOid,
+            lifecycle,
+            checksState,
+            reviewDecision,
+            queuedInMergeQueue,
+            at: now(),
+          }, runGuards);
+          if (transition.changed) {
+            await options.onTransition?.(transition);
+          }
+        } catch (error) {
+          options.onError?.("Factory Autopilot failed to observe PR status transition", {
+            projectKey: run.projectKey,
+            runId: run.id,
+            prNumber,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    })().catch((error) => {
+      options.onError?.("Factory Autopilot PR status observer failed", {
+        prNumber,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+  }
+
+  return { command, observePrStatusTransition, readPolicy, engine };
+}
+
+export type { FactoryPolicy };
