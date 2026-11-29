@@ -4715,7 +4715,7 @@ function DesktopAppShell(props: {
             )}
             inert={layerView !== undefined}
             directoryDisclosure={navigation.directoryDisclosure}
-            pendingLaunchpadCreations={navigation.pendingLaunchpadCreations}
+            pendingLaunchpadCreations={navigation.sidebarLaunchpadCreations}
             pendingThreadStartRows={navigation.pendingThreadStartRows}
             subthreadLaunchpadDrafts={navigation.subthreadLaunchpadDrafts}
             onSelectPendingLaunchpad={(entry) => {

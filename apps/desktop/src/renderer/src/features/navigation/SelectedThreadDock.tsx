@@ -124,8 +124,9 @@ function unreservedStickyExtent(element: Element, listTop: number, reserve: numb
 }
 
 function threadRows(region: HTMLElement, threadKey: string): HTMLElement[] {
+  const key = CSS.escape(threadKey);
   return [...region.querySelectorAll<HTMLElement>(
-    `.thread-row-shell[data-thread-key="${CSS.escape(threadKey)}"] > .thread-row`,
+    `.thread-row-shell:is([data-thread-key="${key}"], [data-starting-thread-key="${key}"]) > .thread-row`,
   )];
 }
 
@@ -330,7 +331,8 @@ function observeDockLayout(
           changed = true;
         }
       } else if (record.target !== region) {
-        if (record.attributeName === "data-thread-key" || record.attributeName === "data-directory-key") {
+        if (record.attributeName === "data-thread-key" || record.attributeName === "data-starting-thread-key"
+          || record.attributeName === "data-directory-key") {
           forgetTargets();
         } else if (record.attributeName === "class" && record.target instanceof Element
           && (elements.dragging || record.target.matches(DRAGGING))) {
@@ -464,7 +466,7 @@ function observeDockLayout(
     subtree: true,
     characterData: true,
     attributes: true,
-    attributeFilter: ["aria-expanded", "class", "data-directory-key", "data-thread-key", "style"],
+    attributeFilter: ["aria-expanded", "class", "data-directory-key", "data-thread-key", "data-starting-thread-key", "style"],
   });
   mutation?.observe(document.documentElement, { attributes: true, attributeFilter: ["data-density"] });
   document.fonts?.addEventListener("loadingdone", schedule);

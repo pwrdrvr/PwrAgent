@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import { createRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
@@ -139,6 +139,23 @@ describe("SelectedThreadDock", () => {
   it("shows nothing while the open thread's row is in view", () => {
     renderDock(mountList(250));
     expect(dock()).toBeNull();
+  });
+
+  it("uses the selected starting row as its visible and scroll-to target", async () => {
+    const region = mountList(250);
+    const row = region.querySelector<HTMLElement>("[data-row='open']")!;
+    row.parentElement!.removeAttribute("data-thread-key");
+    const view = renderDock(region);
+    expect(dock()).not.toBeNull();
+    row.parentElement!.setAttribute("data-starting-thread-key", "open");
+    await waitFor(() => expect(dock()).toBeNull());
+
+    place(row, 900, 60);
+    view.rerender(dockElement(region, "open", {}));
+    act(() => dock()?.click());
+    expect(scrollIntoView).toHaveBeenCalled();
+    expect(revealHidden).not.toHaveBeenCalled();
+    expect(row.querySelector("button")).toBe(document.activeElement);
   });
 
   it("docks at the list's top edge, above the stuck project header, when the row left upward", () => {
