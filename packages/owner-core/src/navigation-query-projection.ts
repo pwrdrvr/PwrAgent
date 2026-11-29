@@ -125,7 +125,11 @@ type ScopedTrayProjection = {
   counts: ChildCounts;
   descriptor: NavigationDirectoryRow;
   dependencyKeys?: string[];
+  detachedSettled: ReadonlySet<NavigationThreadSummary>;
+  settledChildCounts: ReadonlyMap<string, number>;
 };
+const EMPTY_DETACHED_SETTLED: ReadonlySet<NavigationThreadSummary> = new Set();
+const EMPTY_SETTLED_CHILD_COUNTS: ReadonlyMap<string, number> = new Map();
 type TrayProjection = {
   childrenByParent: ReadonlyMap<string, NavigationThreadSummary[]>;
   directories: WeakMap<NavigationDirectorySummary, ScopedTrayProjection>;
@@ -725,6 +729,26 @@ function directorySettleSections(
   };
 }
 
+/** Collect detached settled children and per-parent counts in one pass over a project. */
+function collectDetachedSettled(
+  members: readonly NavigationThreadSummary[],
+  parentOf: (thread: NavigationThreadSummary) => NavigationIdentity | undefined,
+  sections: DirectorySettleSections,
+): { detachedSettled: ReadonlySet<NavigationThreadSummary>; settledChildCounts: ReadonlyMap<string, number> } {
+  const detachedSettled = new Set<NavigationThreadSummary>();
+  const settledChildCounts = new Map<string, number>();
+  for (const member of members) {
+    if (!isOrdinaryThread(member) || !sections.detached(member)) continue;
+    detachedSettled.add(member);
+    const key = identityKey(parentOf(member)!);
+    settledChildCounts.set(key, (settledChildCounts.get(key) ?? 0) + 1);
+  }
+  return {
+    detachedSettled: detachedSettled.size ? detachedSettled : EMPTY_DETACHED_SETTLED,
+    settledChildCounts: settledChildCounts.size ? settledChildCounts : EMPTY_SETTLED_CHILD_COUNTS,
+  };
+}
+
 /** The directory parent, except for a thread settled apart from its tray. */
 function directorySettleParentResolver(
   members: readonly NavigationThreadSummary[],
@@ -1232,7 +1256,8 @@ function buildDirectoryRows(params: {
       }
     }
     const pinnedRootCount = rootThreads.filter((thread) => thread.pinnedRank).length;
-    const sections = directorySettleSections(memberThreads, parentOf);
+    const hasSettledMember = memberThreads.some((thread) => thread.settledAt !== undefined);
+    const sections = hasSettledMember ? directorySettleSections(memberThreads, parentOf) : undefined;
     // Count the complete unpinned forest once, without loading child pages.
     // A child's own pin does not move it out of its root's section.
     const pending = rootThreads.filter((thread) => !thread.pinnedRank);
@@ -1246,17 +1271,17 @@ function buildDirectoryRows(params: {
       visited.add(key);
       if (isOrdinaryThread(thread)) {
         unpinnedThreadCount += 1;
-        if (sections.inSettled(thread)) settledUnpinnedThreadCount += 1;
+        if (sections?.inSettled(thread)) settledUnpinnedThreadCount += 1;
       }
       pending.push(...children.get(key) ?? []);
     }
     // Settled draws each settled thread whose parent stays out as its own row,
     // including a sub-thread settled from a pinned tray.
-    const ordinaryMembers = memberThreads.filter(isOrdinaryThread);
-    const settledRootCount = ordinaryMembers.filter((thread) =>
-      sections.inSettled(thread) && !sections.displayParent(thread)).length;
-    const settledThreadCount = ordinaryMembers.filter(sections.inSettled).length;
-    const settledUnpinnedRootCount = rootThreads.filter(isSettledDirectoryRoot).length;
+    const ordinaryMembers = sections ? memberThreads.filter(isOrdinaryThread) : [];
+    const settledRootCount = sections ? ordinaryMembers.filter((thread) =>
+      sections.inSettled(thread) && !sections.displayParent(thread)).length : 0;
+    const settledThreadCount = sections ? ordinaryMembers.filter(sections.inSettled).length : 0;
+    const settledUnpinnedRootCount = sections ? rootThreads.filter(isSettledDirectoryRoot).length : 0;
     const gitStatus = projectDirectoryGitStatus(directory.gitStatus);
     // A checkout reads its own remotes; a placeholder carries the peer's.
     const repositoryKey = directory.gitStatus?.originRepository ?? directory.repositoryKey;
@@ -1607,6 +1632,10 @@ function selectQueryThreads(params: {
   checkoutProjects: ProjectionIndex["checkoutProjects"];
   workspaceProjects: ProjectionIndex["workspaceProjects"];
   trayMembers?: ReadonlySet<NavigationThreadSummary>;
+  detachedSettled?: ReadonlySet<NavigationThreadSummary>;
+  directoryMembers?: readonly NavigationThreadSummary[];
+  directoryParentOf?: (thread: NavigationThreadSummary) => NavigationIdentity | undefined;
+  directorySettle?: DirectorySettleSections;
   childrenByParent?: TrayProjection["childrenByParent"];
   onWork?: NavigationProjectionWork;
   /** A split lens's root resolver, shared with the page's collection size. */
@@ -1622,10 +1651,11 @@ function selectQueryThreads(params: {
       ? params.childrenByParent.get(key) ?? [] : params.index.threads;
     params.onWork?.("tray-candidates", candidates.length);
     // A tray outside Settled leaves out each child settled apart from it.
-    const sections = members && query.settled === "exclude"
-      ? directorySettleSections([...members], directoryParentResolver([...members], params.parentCandidates)) : undefined;
+    // Reuse the cached per-directory detached set when available so opening T
+    // trays in an M-thread project stays O(M + T) instead of O(T * M).
+    const detached = members && query.settled === "exclude" ? params.detachedSettled : undefined;
     const children = candidates.filter((thread) => (!members || members.has(thread))
-      && !sections?.detached(thread)
+      && !detached?.has(thread)
       && (params.childrenByParent !== undefined || (isOrdinaryThread(thread)
         && childParentKey(thread, params.parentCandidates) === key)));
     return sortSubthreadSummaries(parent ?? {}, children);
@@ -1699,9 +1729,9 @@ function selectQueryThreads(params: {
     const directory = findDirectory(params.index, query.directoryKey);
     if (!directory) return [];
     const disclosedParents = new Set(query.disclosedParentThreadKeys ?? []);
-    const members = directoryMemberThreads(directory, params.threadsByLegacyKey);
-    const parentOf = directoryParentResolver(members, params.parentCandidates);
-    const sections = query.settled === undefined ? undefined : directorySettleSections(members, parentOf);
+    const members = params.directoryMembers ?? directoryMemberThreads(directory, params.threadsByLegacyKey);
+    const parentOf = params.directoryParentOf ?? directoryParentResolver(members, params.parentCandidates);
+    const sections = query.settled === undefined ? undefined : (params.directorySettle ?? directorySettleSections(members, parentOf));
     return members
       .filter((thread) => {
         if (sections && sections.inSettled(thread) !== (query.settled === "only")) return false;
@@ -1897,9 +1927,16 @@ function scopedTrayProjection(trays: TrayProjection, directory: NavigationDirect
   const existing = trays.directories.get(directory);
   if (existing) return existing;
   const { threadsByLegacyKey, parentCandidates } = prepared;
-  const members = new Set(directoryMemberThreads(directory, threadsByLegacyKey));
+  const memberList = directoryMemberThreads(directory, threadsByLegacyKey);
+  const members = new Set(memberList);
   const counts = buildChildCounts(members, prepared, onWork);
   const [descriptor] = buildDirectoryRows({ snapshot: { ...index, directories: [directory] }, threadsByLegacyKey, parentCandidates });
+  const { detachedSettled, settledChildCounts } = descriptor?.settledRootCount
+    ? (() => {
+      const parentOf = directoryParentResolver(memberList, parentCandidates);
+      return collectDetachedSettled(memberList, parentOf, directorySettleSections(memberList, parentOf));
+    })()
+    : { detachedSettled: EMPTY_DETACHED_SETTLED, settledChildCounts: EMPTY_SETTLED_CHILD_COUNTS };
   const keys = new Set<string>();
   for (const thread of members) {
     keys.add(metadataThreadKey(thread));
@@ -1908,10 +1945,10 @@ function scopedTrayProjection(trays: TrayProjection, directory: NavigationDirect
   const dependencyKeys = keys.size <= NAVIGATION_METADATA_DEPENDENCY_MAX_KEYS ? [...keys].sort() : undefined;
   if (dependencyKeys) Object.freeze(dependencyKeys);
   freezeSnapshot(descriptor);
-  const result = { members, counts, descriptor: descriptor!, dependencyKeys };
+  const result = { members, counts, descriptor: descriptor!, dependencyKeys, detachedSettled, settledChildCounts };
   // A thread can be a member of several projects. Charge each cached
   // membership and its dependency key to the scope that retains it.
-  let bytes = 512 + 128 * directory.threadKeys.length;
+  let bytes = 512 + 128 * (directory.threadKeys.length + detachedSettled.size + settledChildCounts.size);
   if (trays.bytes + bytes <= budget) for (const key of directory.threadKeys) bytes += 2 * key.length;
   if (trays.bytes + bytes <= budget) {
     trays.directories.set(directory, result);
@@ -2274,6 +2311,21 @@ export function projectNavigationQuery(params: {
   const previousOrder = query.kind === "lens" && (query.lens === "inbox" || query.lens === "recents")
     && previousSources && previousSources.lensOrder === snapshot?.lensOrder && threadsByIdentity.size === params.index.threads.length
     ? previousSources.orderedEntries : undefined;
+  const directoryMembers = query.kind === "directory" || (query.kind === "exact" && query.ancestryScope === "directory")
+    ? directoryMemberThreads(scopedDirectory, threadsByLegacyKey)
+    : undefined;
+  const directoryParentOf = directoryMembers ? directoryParentResolver(directoryMembers, parentCandidates) : undefined;
+  const directorySettle = directoryMembers && directoryParentOf
+    && ((query.kind === "directory" && query.settled !== undefined) || (query.kind === "exact" && query.ancestryScope === "directory"))
+    ? directorySettleSections(directoryMembers, directoryParentOf) : undefined;
+  const uncachedSettled = query.kind === "children" && query.settled === "exclude" && !scopedTray && scopedMembers
+    ? (() => {
+      const memberList = [...scopedMembers];
+      onWork?.("children", memberList.length);
+      const parentOf = directoryParentResolver(memberList, parentCandidates);
+      return collectDetachedSettled(memberList, parentOf, directorySettleSections(memberList, parentOf));
+    })()
+    : undefined;
   const selectedThreads = previousOrder ? previousOrder.map(({ row }) => threadsByIdentity.get(identityKey(row.ref))!) : selectQueryThreads({
     query,
     index: params.index,
@@ -2284,6 +2336,10 @@ export function projectNavigationQuery(params: {
     workspaceProjects,
     lensRootOf,
     trayMembers: scopedMembers,
+    detachedSettled: scopedTray?.detachedSettled ?? uncachedSettled?.detachedSettled,
+    directoryMembers,
+    directoryParentOf,
+    directorySettle,
     childrenByParent: trays?.childrenByParent,
     onWork,
   });
@@ -2329,23 +2385,15 @@ export function projectNavigationQuery(params: {
   // can regroup them. Preserve the actual relationship in row metadata for actions.
   const attentionMemberKeys = query.kind === "lens" && query.lens === "attention"
     ? new Set(selectedThreads.map(threadKey)) : undefined;
-  const directoryMembers = query.kind === "directory" || (query.kind === "exact" && query.ancestryScope === "directory")
-    ? directoryMemberThreads(scopedDirectory, threadsByLegacyKey)
-    : undefined;
-  const directoryParentOf = directoryMembers ? directoryParentResolver(directoryMembers, parentCandidates) : undefined;
   // A query that splits out Settled draws a thread settled apart from its
   // tray as its own row, and tells its parent how many children left.
-  const settleMembers = (query.kind === "directory" && query.settled !== undefined)
-    || (query.kind === "exact" && query.ancestryScope === "directory") ? directoryMembers
-    : query.kind === "children" && query.settled === "exclude" && scopedMembers ? [...scopedMembers] : undefined;
-  const settleParentOf = settleMembers && (directoryParentOf ?? directoryParentResolver(settleMembers, parentCandidates));
-  const settleSections = settleMembers && settleParentOf ? directorySettleSections(settleMembers, settleParentOf) : undefined;
-  const settledChildCounts = new Map<string, number>();
-  for (const member of settleSections ? settleMembers! : []) {
-    if (!isOrdinaryThread(member) || !settleSections!.detached(member)) continue;
-    const key = identityKey(settleParentOf!(member)!);
-    settledChildCounts.set(key, (settledChildCounts.get(key) ?? 0) + 1);
-  }
+  // Scoped tray queries reuse the cached per-directory counts in O(1).
+  const settleSections = directorySettle;
+  const settledChildCounts: ReadonlyMap<string, number> = query.kind === "children" && query.settled === "exclude"
+    ? scopedTray?.settledChildCounts ?? uncachedSettled?.settledChildCounts ?? EMPTY_SETTLED_CHILD_COUNTS
+    : directorySettle && directoryMembers && directoryParentOf
+      ? collectDetachedSettled(directoryMembers, directoryParentOf, directorySettle).settledChildCounts
+      : EMPTY_SETTLED_CHILD_COUNTS;
   const homeProjects = query.kind === "group-members"
     ? buildHomeProjects(params.index.directories, threadsByLegacyKey) : undefined;
   // Exact metadata batches can contain only some mounted siblings. Keep the

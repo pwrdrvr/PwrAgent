@@ -8,9 +8,11 @@ import type {
   NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
 import {
+  createNavigationQuerySnapshot,
   listNavigationDirectoryUnpinnedRoots,
   navigationThreadDescendantsResolver,
   projectNavigationQuery,
+  type NavigationQueryIndex,
 } from "../navigation-query-projection";
 
 /**
@@ -87,7 +89,7 @@ function request(query: NavigationQuery): NavigationQueryRequest {
   return { protocol: 2, consumer: "main-sidebar", pageSize: 100, query };
 }
 
-function entries(snapshot: NavigationSnapshot, query: NavigationQuery): NavigationQueryEntry[] {
+function entries(snapshot: NavigationQueryIndex, query: NavigationQuery): NavigationQueryEntry[] {
   return projectNavigationQuery({ index: snapshot, request: request(query) }).entries;
 }
 
@@ -112,7 +114,7 @@ const SECTIONS = {
  * every tray opened, recursively. Returns each drawn thread's section and
  * parent, and each row's tray count.
  */
-function draw(snapshot: NavigationSnapshot, trayQuery: { settled?: "exclude" }) {
+function draw(snapshot: NavigationQueryIndex, trayQuery: { settled?: "exclude" }) {
   const drawn: Array<{ thread: string; section: keyof typeof SECTIONS; parent?: string }> = [];
   const trayCounts = new Map<string, number>();
   const projectedRows = new Map<string, NavigationQueryEntry["row"]>();
@@ -155,6 +157,9 @@ describe("Settled sections in a project", () => {
       for (const [i, node] of nodes.entries()) {
         if (node.parent >= 0 && inSettled(node.parent)) expect(displayParent(i)).toBe(id(node.parent));
       }
+      // Cached per-directory tray projections must match uncertified projection exactly.
+      expect(draw(createNavigationQuerySnapshot(snapshot), { settled: "exclude" }))
+        .toEqual({ drawn, trayCounts, projectedRows });
     }));
   });
 

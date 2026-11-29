@@ -107,6 +107,78 @@ it("shares a project scan across two trays and refreshes their counts once on th
   expect(candidateVisits).toBe(6);
 });
 
+it("shares settled tray exclusions across open trays and invalidates them on row updates", async () => {
+  // 16 groups x 4 threads = 64 threads in one project:
+  // group g has root (4g), mid (4g+1 -> 4g), leaf (4g+2 -> 4g+1), sib (4g+3 -> 4g).
+  const groups = 16;
+  const projects = Array.from({ length: groups * 4 }, () => 0);
+  const parents = Array.from({ length: groups * 4 }, (_, index) => {
+    const offset = index % 4;
+    if (offset === 0) return -1;
+    if (offset === 2) return index - 1;
+    return index - offset;
+  });
+  const base = inventory(projects, parents);
+  // Settle a grandchild (leaf-0), a child (sib-1), and a root (root-2).
+  const rawThreads = base.threads.map((thread, index) => (
+    index === 2 || index === 7 || index === 8 ? { ...thread, settledAt: 100 + index } : thread
+  ));
+  const raw: NavigationQueryIndex = { ...base, threads: rawThreads, observedAt: 1 };
+  let scopedVisits = 0;
+  let index = createNavigationQuerySnapshot(raw, (stage, rows) => {
+    if (stage === "children") scopedVisits += rows;
+  });
+  const store = new NavigationQueryStore();
+  const trayParents = Array.from({ length: groups }, (_, g) => [`thread-${4 * g}`, `thread-${4 * g + 1}`]).flat();
+  const readSettledExcluded = (parent: string) => store.readPage({
+    incremental: true,
+    scopeKey: "viewer",
+    loadIndex: async () => index,
+    request: {
+      protocol: 2,
+      consumer: "main-sidebar",
+      inventory: "viewer",
+      query: { kind: "children", parent: { backend: "codex", threadId: parent }, directoryKey: "directory:/project-0", settled: "exclude" },
+    },
+  });
+
+  scopedVisits = 0;
+  const initialPages = await Promise.all(trayParents.map((parent) => readSettledExcluded(parent)));
+  // 32 open trays share one O(M) project scan instead of rescanning M per tray.
+  expect(scopedVisits).toBe(rawThreads.length);
+  for (const [i, parent] of trayParents.entries()) {
+    const query = { kind: "children" as const, parent: { backend: "codex" as const, threadId: parent },
+      directoryKey: "directory:/project-0", settled: "exclude" as const };
+    const oracle = project(raw, query);
+    expect(initialPages[i]!.entries).toEqual(oracle.entries);
+  }
+  expect(initialPages[0]!.entries.map(({ row }) => [row.id, row.settledChildCount])).toEqual([["thread-1", 1], ["thread-3", undefined]]);
+  expect(initialPages[1]!.entries.map(({ row }) => row.id)).toEqual([]);
+  expect(initialPages[2]!.entries.map(({ row }) => row.id)).toEqual(["thread-5"]);
+
+  // Settle sib-0 (index 3) and unsettle leaf-0 (index 2); verify cache invalidation and single rescan.
+  const settledSib0 = { ...rawThreads[3]!, settledAt: 200 };
+  const { settledAt: _cleared, ...unsettledLeaf0 } = rawThreads[2]!;
+  const previousSnapshot = index;
+  index = replaceNavigationQueryRows(index, new Map([[2, unsettledLeaf0], [3, settledSib0]]), new Set(), 2, new Map());
+  const rawSuccessor: NavigationQueryIndex = {
+    ...raw,
+    threads: rawThreads.map((thread, i) => i === 2 ? unsettledLeaf0 : i === 3 ? settledSib0 : thread),
+    observedAt: 2,
+  };
+  const nextPages = await Promise.all(trayParents.map((parent) => readSettledExcluded(parent)));
+  expect(scopedVisits).toBe(rawThreads.length * 2);
+  for (const [i, parent] of trayParents.entries()) {
+    const query = { kind: "children" as const, parent: { backend: "codex" as const, threadId: parent },
+      directoryKey: "directory:/project-0", settled: "exclude" as const };
+    expect(nextPages[i]!.entries).toEqual(project(rawSuccessor, query).entries);
+    // The prior immutable observation still matches the original state.
+    expect(project(previousSnapshot, query).entries).toEqual(project(raw, query).entries);
+  }
+  expect(nextPages[0]!.entries.map(({ row }) => [row.id, row.settledChildCount])).toEqual([["thread-1", undefined]]);
+  expect(nextPages[1]!.entries.map(({ row }) => row.id)).toEqual(["thread-2"]);
+});
+
 it("pages scoped children independently from the global group", async () => {
   const index = inventory([0, 0, 1, 0, 1], [-1, 0, 0, 0, 0]);
   const store = new NavigationQueryStore();
