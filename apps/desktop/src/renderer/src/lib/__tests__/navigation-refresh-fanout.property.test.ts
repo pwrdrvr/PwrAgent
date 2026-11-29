@@ -833,3 +833,122 @@ it("refreshes a partial unscoped children tray on parent events when only inline
     expect(read).toHaveBeenCalledTimes(1);
   } finally { queries.dispose(); }
 });
+
+it("keeps loadingMore active across an overtaken loadMore replacement read and executes loadMore -> restart -> loadMore in order", async () => {
+  const pending: Array<{ sent: NavigationQueryRequest; resolve: (p: NavigationQueryPage) => void }> = [];
+  const req: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", pageSize: 1, query: { kind: "lens", lens: "inbox" } };
+  const makePage = (revision: string, complete = false, rowId = `row-${revision}`): NavigationQueryPage => ({
+    ...page(req, revision), complete, ...(complete ? {} : { nextCursor: `cursor-${revision}` }),
+    entries: [{ ...page(req, revision).entries[0]!, orderKey: rowId,
+      row: { ...page(req, revision).entries[0]!.row, id: rowId, ref: { backend: "codex", threadId: rowId } } }],
+  });
+  const read = vi.fn((sent: NavigationQueryRequest) => new Promise<NavigationQueryPage>((resolve) => {
+    pending.push({ sent, resolve });
+  }));
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  try {
+    queries.setDemand(new Map([["lens", req]]));
+    await until(() => pending.length === 1);
+    pending.shift()!.resolve(makePage("r0", false));
+    await until(() => idle(queries));
+
+    // 1. Invalidation overtakes an in-flight loadMore; replacement read must keep loadingMore true.
+    const overtaken = queries.loadMore("lens");
+    await until(() => pending.length === 1);
+    const firstLm = pending.shift()!;
+    queries.invalidate("lens");
+    firstLm.resolve(makePage("r0", false, "row-stale"));
+    await until(() => pending.length === 1);
+    expect(queries.getSnapshot().resources.get("lens")?.loadingMore).toBe(true);
+    pending.shift()!.resolve({ ...makePage("r1", false, "row-fresh"),
+      entries: Array.from({ length: 101 }, (_, i) => ({
+        ...page(req, "r1").entries[0]!, orderKey: String(i),
+        row: { ...page(req, "r1").entries[0]!.row, id: `row-fresh-${i}`, ref: { backend: "codex", threadId: `row-fresh-${i}` } },
+      })) });
+    await overtaken;
+    expect(queries.getSnapshot().resources.get("lens")?.loadingMore).toBeFalsy();
+
+    // 2. loadMore -> restart -> loadMore executes all three in FIFO order without dropping restart.
+    const p1 = queries.loadMore("lens");
+    await until(() => pending.length === 1);
+    const r1 = pending.shift()!;
+    const p2 = queries.restart("lens");
+    const p3 = queries.loadMore("lens");
+    r1.resolve(makePage("r1", true, "row-child-2"));
+    await until(() => pending.length === 1);
+    const r2 = pending.shift()!;
+    expect(r2.sent.readReason).toBe("rebaseline");
+    expect(queries.getSnapshot().resources.get("lens")?.loadingMore).toBe(true);
+    r2.resolve(makePage("r2", false, "row-restarted"));
+    await until(() => pending.length === 1);
+    const r3 = pending.shift()!;
+    expect(r3.sent.cursor).toBeDefined();
+    expect(queries.getSnapshot().resources.get("lens")?.loadingMore).toBe(true);
+    r3.resolve(makePage("r2", true, "row-restarted-2"));
+    await Promise.all([p1, p2, p3]);
+    expect(queries.getSnapshot().resources.get("lens")?.loadingMore).toBeFalsy();
+  } finally {
+    queries.dispose();
+    pending.splice(0).forEach((item) => item.resolve(makePage("end", true)));
+  }
+});
+
+it("indexes childRowDependencies for O(1) lookup across partial trays without linear array scans", async () => {
+  const directoryKey = "directory:/big";
+  const trays = 8;
+  const childrenPerTray = 32;
+  const read = vi.fn(async (sent: NavigationQueryRequest): Promise<NavigationQueryPage> => {
+    if (sent.query.kind === "directory-index") {
+      return { ...page(sent, "0"), entries: [], directories: [{ key: directoryKey, kind: "directory", label: "Big",
+        counts: { total: trays * (childrenPerTray + 1), active: 0, unread: 0, review: 0 },
+        pinnedRootCount: 0, unpinnedRootCount: trays, launchpadPresent: false }] };
+    }
+    if (sent.query.kind !== "children") throw new Error("Expected children query.");
+    const parentId = sent.query.parent.threadId;
+    return {
+      ...page(sent, "0"),
+      complete: false,
+      nextCursor: "next",
+      childRowDependencies: {
+        version: 1,
+        threadKeys: Array.from({ length: childrenPerTray }, (_, c) => JSON.stringify([null, "codex", `${parentId}-child-${c}`])),
+        prKeys: [],
+        prKeysComplete: true,
+        workingStatePaths: Array.from({ length: childrenPerTray }, (_, c) => `/wt/${parentId}/${c}`),
+      },
+    };
+  });
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  try {
+    queries.setDemand(new Map<string, NavigationQueryRequest>([
+      ["directory-index", { protocol: 2, consumer: "main-sidebar", inventory: "viewer", query: { kind: "directory-index" } }],
+      ...Array.from({ length: trays }, (_, t): [string, NavigationQueryRequest] => [
+        `tray-${t}`,
+        { protocol: 2, consumer: "main-sidebar", inventory: "viewer", pageSize: 10,
+          query: { kind: "children", directoryKey, parent: { backend: "codex", threadId: `parent-${t}` } } },
+      ]),
+    ]));
+    await until(() => idle(queries));
+    read.mockClear();
+    let linearVisits = 0;
+    const origIncludes = Array.prototype.includes;
+    const spy = vi.spyOn(Array.prototype, "includes").mockImplementation(function (this: readonly unknown[], value: unknown, from?: number) {
+      if (this.length >= childrenPerTray) linearVisits += this.length;
+      return origIncludes.call(this, value, from);
+    });
+    try {
+      for (let e = 0; e < 20; e++) {
+        queries.invalidate(undefined, undefined, { backend: "codex",
+          navigationDirectoryScope: { version: 1, directoryKeys: [directoryKey] },
+          notification: { method: "thread/status/changed", params: { threadId: `unrelated-${e}` } } } as AgentEvent);
+        queries.invalidate(undefined, undefined, { backend: "codex",
+          navigationDirectoryScope: { version: 1, directoryKeys: [directoryKey] },
+          notification: { method: "navigation/threadGitWorkingState/updated",
+            params: { worktreePath: `/wt/unrelated/${e}`, gitWorkingState: null, fetchedAt: 1 } } } as AgentEvent);
+      }
+    } finally { spy.mockRestore(); }
+    await queries.refresh(undefined, undefined, true);
+    expect(read.mock.calls.filter(([sent]) => sent.query.kind === "children")).toHaveLength(0);
+    expect(linearVisits).toBe(0);
+  } finally { queries.dispose(); }
+});
