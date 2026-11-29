@@ -2356,6 +2356,25 @@ describe("AcpBackendAdapter", () => {
       expect(
         events
           .filter(
+            (event) => event.notification.method === "item/reasoning/textDelta",
+          )
+          .map((event) =>
+            event.notification.method === "item/reasoning/textDelta"
+              ? event.notification.params
+              : undefined,
+          ),
+      ).toEqual([
+        {
+          threadId: session.sessionId,
+          turnId: "turn-1",
+          itemId: "reasoning:turn-1:0",
+          contentIndex: 0,
+          delta: "I should inspect the build setup.",
+        },
+      ]);
+      expect(
+        events
+          .filter(
             (event) => event.notification.method === "item/agentMessage/delta",
           )
           .map((event) =>
@@ -2368,13 +2387,6 @@ describe("AcpBackendAdapter", () => {
           threadId: session.sessionId,
           turnId: "turn-1",
           itemId: "assistant:turn-1:0",
-          delta: "I should inspect the build setup.",
-          phase: "commentary",
-        },
-        {
-          threadId: session.sessionId,
-          turnId: "turn-1",
-          itemId: "assistant:turn-1:1",
           delta: "The build setup is straightforward.",
           phase: "final",
         },
@@ -2390,13 +2402,13 @@ describe("AcpBackendAdapter", () => {
           text: "Inspect this",
         }),
         expect.objectContaining({
-          id: "assistant:turn-1:0",
-          role: "assistant",
-          phase: "commentary",
-          text: "I should inspect the build setup.",
+          type: "reasoning",
+          id: "reasoning:turn-1:0",
+          status: "completed",
+          content: ["I should inspect the build setup."],
         }),
         expect.objectContaining({
-          id: "assistant:turn-1:1",
+          id: "assistant:turn-1:0",
           role: "assistant",
           phase: "final",
           text: "The build setup is straightforward.",
@@ -2559,9 +2571,15 @@ describe("AcpBackendAdapter", () => {
       events.filter(
         (event) =>
           event.notification.method === "item/completed"
-          && (event.notification.params as { item?: { type?: string } }).item?.type !== "agentMessage",
+          && (event.notification.params as { item?: { type?: string } }).item?.type !== "agentMessage"
+          && (event.notification.params as { item?: { type?: string } }).item?.type !== "reasoning",
       ),
     ).toHaveLength(1);
+    expect(
+      events.filter(
+        (event) => event.notification.method === "item/reasoning/textDelta",
+      ).length,
+    ).toBeGreaterThan(0);
     expect(client.readReplay(session.sessionId).messages).toEqual([
       expect.objectContaining({
         role: "user",
@@ -3634,26 +3652,20 @@ describe("AcpBackendAdapter", () => {
       expect(
         events
           .filter(
-            (event) => event.notification.method === "item/agentMessage/delta",
+            (event) => event.notification.method === "item/reasoning/textDelta",
           )
           .map((event) =>
-            event.notification.method === "item/agentMessage/delta"
+            event.notification.method === "item/reasoning/textDelta"
               ? event.notification.params.itemId
               : undefined,
           ),
-      ).toEqual(["assistant:turn-1:0", "assistant:turn-1:1"]);
+      ).toEqual(["reasoning:turn-1:0", "reasoning:turn-1:1"]);
     });
     expect(
-      events
-        .filter(
-          (event) => event.notification.method === "item/agentMessage/delta",
-        )
-        .map((event) =>
-          event.notification.method === "item/agentMessage/delta"
-            ? event.notification.params.phase
-            : undefined,
-        ),
-    ).toEqual(["commentary", "commentary"]);
+      events.filter(
+        (event) => event.notification.method === "item/agentMessage/delta",
+      ),
+    ).toEqual([]);
 
     await adapter.close();
   });

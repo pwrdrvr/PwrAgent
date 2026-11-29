@@ -155,6 +155,76 @@ test("keeps focus on the first of two replayed work disclosures after an append"
   await expect(first).toBeFocused();
 });
 
+test("renders collapsible bounded ACP reasoning blocks alongside split interject responses", async ({ page }) => {
+  await open(page);
+  await page.evaluate(() => {
+    const turn = { id: "turn-grok-1", status: "completed" as const, startedAt: 1_000, completedAt: 10_000, durationMs: 9_000 };
+    const longReasoning = Array.from(
+      { length: 24 },
+      (_, index) => `Step ${index + 1}: Inspecting build progress toast rows and spinner glyphs in the screenshot.`,
+    ).join("\n\n");
+    window.transcriptLayout.renderEntries([
+      { type: "message", id: "user:1", role: "user", text: "What's in this image?", turn, createdAt: 1_000 },
+      {
+        type: "reasoning",
+        id: "reasoning:turn-grok-1:0",
+        status: "completed",
+        createdAt: 1_100,
+        completedAt: 3_500,
+        durationMs: 2_400,
+        summary: [],
+        content: [longReasoning],
+        turn,
+      },
+      { type: "message", id: "user:1:steer", role: "user", text: "Does it have any spinners in it?", turn, createdAt: 2_000 },
+      {
+        type: "message",
+        id: "assistant:turn-grok-1:0",
+        role: "assistant",
+        phase: "final",
+        text: "A dark toast panel with two in-progress builds, including fragments like “hecks run with and”.",
+        turn,
+        createdAt: 3_600,
+      },
+      {
+        type: "reasoning",
+        id: "reasoning:turn-grok-1:1",
+        status: "completed",
+        createdAt: 6_000,
+        completedAt: 7_200,
+        durationMs: 1_200,
+        summary: [],
+        content: ["Checking whether the image contains any spinners."],
+        turn,
+      },
+      {
+        type: "message",
+        id: "assistant:turn-grok-1:1",
+        role: "assistant",
+        phase: "final",
+        text: "Yes. Each of the two build rows has a small orange circular spinner on the left.",
+        turn,
+        createdAt: 7_300,
+      },
+    ], { height: 640 });
+  });
+
+  const assistantBubbles = page.locator("article.transcript-message--assistant");
+  await expect(assistantBubbles).toHaveCount(2);
+  await expect(assistantBubbles.nth(0)).toContainText("hecks run with and");
+  await expect(assistantBubbles.nth(1)).toContainText("orange circular spinner");
+  const toggles = page.locator(".transcript-reasoning__toggle");
+  await expect(toggles).toHaveCount(2);
+  await toggles.first().click();
+
+  const body = page.locator(".transcript-reasoning__body").first();
+  await expect(body).toBeVisible();
+  const box = await body.boundingBox();
+  expect(box?.height ?? 0).toBeLessThanOrEqual(282);
+  const scrollable = await body.evaluate((element) => element.scrollHeight > element.clientHeight);
+  expect(scrollable).toBe(true);
+});
+
 const modelRuns = Number(process.env.PWRAGENT_TRANSCRIPT_LAYOUT_RUNS ?? 0);
 if (modelRuns > 0) {
   test("keeps the reading position through generated background updates", async ({ page }) => {

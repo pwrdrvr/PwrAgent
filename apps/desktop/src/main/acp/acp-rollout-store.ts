@@ -11,11 +11,13 @@ import {
   AcpSessionReplayNormalizer,
   type AcpReplayKit,
   acpSessionReplayNormalizerOptions,
+  isAcpResponseCompletedUpdateKind,
   isAcpSessionMetadataUpdateKind,
   isAcpUsageUpdateKind,
   isAcpUserBoilerplateMessage,
   isGrokTransientUpdateKind,
   readAcpContentText,
+  readAcpStreamStartMs,
   readAcpTopicTitle,
 } from "./acp-session-normalizer.js";
 
@@ -265,7 +267,7 @@ export class AcpRolloutStore {
     const record: AcpRolloutRecord = {
       type: "update",
       receivedAt: params.receivedAt,
-      update: params.update,
+      update: sanitizePersistedUpdate(params.update),
     };
     const line = `${JSON.stringify(record)}\n`;
     const lineBytes = BigInt(Buffer.byteLength(line, "utf8"));
@@ -453,6 +455,16 @@ function shouldPersistUpdate(update: Record<string, unknown>): boolean {
   return kind !== "unknown";
 }
 
+function sanitizePersistedUpdate(
+  update: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!isAcpResponseCompletedUpdateKind(readKind(update)) || !("signature" in update)) {
+    return update;
+  }
+  const { signature: _signature, ...rest } = update;
+  return rest;
+}
+
 function streamingChunkKey(
   params: AcpRolloutStoreAppendParams,
 ): string | undefined {
@@ -468,7 +480,8 @@ function streamingChunkKey(
     readString(params.update, "message_id") ??
     readString(params.update, "id") ??
     "default";
-  return `${params.backendId}:${params.sessionId}:${kind}:${id}`;
+  const streamStartMs = readAcpStreamStartMs(params.update);
+  return `${params.backendId}:${params.sessionId}:${kind}:${id}:${streamStartMs ?? "default"}`;
 }
 
 function updateDuplicateKey(

@@ -30,6 +30,27 @@ describe("Codex PRD 02 transcript item renderers", () => {
     expect(screen.getByText("Checking pending-request-response.ts mappings.")).toBeTruthy();
   });
 
+  it("shows the latest thought line as a live ephemeral preview while thinking is in progress", () => {
+    render(
+      <TranscriptReasoning
+        entry={{
+          type: "reasoning",
+          id: "reason-acp-live-1",
+          status: "in_progress",
+          summary: [],
+          content: [
+            "Preparing a concise comparison of keel designs.\n\nChecking catamaran hulls and daggerboards.",
+          ],
+        }}
+      />,
+    );
+
+    const toggle = screen.getByRole("button", { name: /Thinking…/i });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(toggle.textContent).toContain("Checking catamaran hulls and daggerboards.");
+    expect(toggle.textContent).not.toContain("Preparing a concise comparison");
+  });
+
   it("renders TranscriptGuardianReview override button and invokes approveGuardianDeniedAction", async () => {
     const approveGuardianDeniedAction = vi.fn().mockResolvedValue({ approved: true });
     const approvalEvent = {

@@ -18,9 +18,31 @@ function formatReasoningHeading(entry: AppServerThreadReasoningEntry): string {
   return "Thought";
 }
 
+function extractPreviewSource(
+  parts: readonly string[],
+  preferLatest: boolean,
+): string | undefined {
+  const nonEmptyParts = parts
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (nonEmptyParts.length === 0) {
+    return undefined;
+  }
+  if (!preferLatest) {
+    return nonEmptyParts[0];
+  }
+  const lastPart = nonEmptyParts[nonEmptyParts.length - 1]!;
+  const nonEmptyLines = lastPart
+    .split(/\r?\n+/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  return nonEmptyLines[nonEmptyLines.length - 1] ?? lastPart;
+}
+
 function summarizeReasoningPreview(entry: AppServerThreadReasoningEntry): string | undefined {
-  const firstSummary = entry.summary.find((part) => part.trim().length > 0)?.trim();
-  const source = firstSummary ?? entry.content.find((part) => part.trim().length > 0)?.trim();
+  const preferLatest = entry.status === "in_progress";
+  const summarySource = extractPreviewSource(entry.summary, preferLatest);
+  const source = summarySource ?? extractPreviewSource(entry.content, preferLatest);
   if (!source) {
     return undefined;
   }

@@ -595,10 +595,16 @@ describe("AcpAgentClient", () => {
     const replay = client.readReplay(session.sessionId);
     expect(replay.messages.map((message) => ({ role: message.role, text: message.text }))).toEqual([
       { role: "user", text: "Write a 60-line poem about ocean waves." },
-      { role: "assistant", text: "Planning the poem..." },
       { role: "user", text: "Stop and reply ONLY with PINEAPPLE." },
       { role: "assistant", text: "PINEAPPLE" },
     ]);
+    expect(replay.entries).toContainEqual(
+      expect.objectContaining({
+        type: "reasoning",
+        status: "completed",
+        content: ["Planning the poem..."],
+      }),
+    );
 
     // Rollout history reproduces the steered user message on a fresh client.
     await client.dispose();
@@ -614,10 +620,16 @@ describe("AcpAgentClient", () => {
     );
     expect(restoredReplay.messages.map((message) => ({ role: message.role, text: message.text }))).toEqual([
       { role: "user", text: "Write a 60-line poem about ocean waves." },
-      { role: "assistant", text: "Planning the poem..." },
       { role: "user", text: "Stop and reply ONLY with PINEAPPLE." },
       { role: "assistant", text: "PINEAPPLE" },
     ]);
+    expect(restoredReplay.entries).toContainEqual(
+      expect.objectContaining({
+        type: "reasoning",
+        status: "completed",
+        content: ["Planning the poem..."],
+      }),
+    );
     await restoredClient.dispose();
   });
 
@@ -954,12 +966,19 @@ describe("AcpAgentClient", () => {
       thoughtTokens: 154,
       totalTokens: 45_074,
     });
-    expect(client.readReplay(session.sessionId).messages.map((m) => ({ role: m.role, text: m.text }))).toEqual([
+    const replay = client.readReplay(session.sessionId);
+    expect(replay.messages.map((m) => ({ role: m.role, text: m.text }))).toEqual([
       { role: "user", text: "Inspect CPU resource checkouts." },
-      { role: "assistant", text: "Checking resource checkout files..." },
       { role: "user", text: "Check what is asking for 16 CPUs too." },
       { role: "assistant", text: "MANGO" },
     ]);
+    expect(replay.entries).toContainEqual(
+      expect.objectContaining({
+        type: "reasoning",
+        status: "completed",
+        content: ["Checking resource checkout files..."],
+      }),
+    );
     await client.dispose();
   });
 
@@ -5485,7 +5504,6 @@ describe("AcpAgentClient", () => {
         { sessionUpdate: "memory_flush_started" },
         { sessionUpdate: "future_provider_metadata" },
         { sessionUpdate: "tool_call_delta_chunk" },
-        { sessionUpdate: "response_completed" },
         { sessionUpdate: "last_turn_summary" },
         {
           sessionUpdate: "tool_call",
@@ -5600,20 +5618,22 @@ describe("AcpAgentClient", () => {
       ]) {
         transport.emitSessionUpdate(session.sessionId, update);
       }
-      const visibleThoughts = backendId === "acp:gemini" || backendId === "acp:kimi";
       const expected = [
-        ...(visibleThoughts ? [
-          ["assistant:turn-1:0", "Before."],
-          ["assistant:turn-1:1", "Considering."],
-          ["assistant:turn-1:2", "After."],
-        ] : [["assistant:turn-1:0", "Before.After."]]),
+        ["assistant:turn-1:0", "Before.After."],
         ["provider-1", "Explicit continuation."],
         ["provider-2", "New message."],
       ];
       expect([...liveMessages]).toEqual(expected);
-      expect(client.readReplay(session.sessionId).messages
+      const replay = client.readReplay(session.sessionId);
+      expect(replay.messages
         .filter((message) => message.role === "assistant")
         .map(({ id, text }) => [id, text])).toEqual(expected);
+      expect(replay.entries).toContainEqual(
+        expect.objectContaining({
+          type: "reasoning",
+          content: ["Considering."],
+        }),
+      );
       promptResponse.resolve({});
       await client.dispose();
     },

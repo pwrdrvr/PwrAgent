@@ -73,10 +73,11 @@ const defaultTranscript = {
 };
 let transcript = defaultTranscript;
 let threadId: string | undefined;
+let panelHeight = 240;
 
 function draw() {
   flushSync(() => root.render(
-    <section className="transcript-panel" style={{ display: "flex", width: 800, height: 240 }}>
+    <section className="transcript-panel" style={{ display: "flex", width: 800, height: panelHeight }}>
       <TranscriptList {...transcript} threadId={threadId} parentThreadBackend="codex"
         onOpenImage={() => undefined} onLoadOlder={async () => undefined} />
     </section>,
@@ -96,9 +97,22 @@ const fixtureEntries = {
 const transcriptLayout = {
   reset(identified = true, contents: keyof typeof fixtureEntries = "gallery") {
     flushSync(() => root.render(null));
+    panelHeight = 240;
     threadId = identified ? "codex:fixture" : undefined;
     const entries = fixtureEntries[contents];
     transcript = { ...defaultTranscript, entries, prependAnchorId: entries[0]!.id };
+    draw();
+  },
+  renderEntries(entries: AppServerThreadEntry[], options: { height?: number; activeTurnId?: string } = {}) {
+    flushSync(() => root.render(null));
+    panelHeight = options.height ?? 560;
+    threadId = "acp:grok:fixture";
+    transcript = {
+      ...defaultTranscript,
+      entries,
+      pendingStatusText: options.activeTurnId ? "Thinking…" : "",
+      prependAnchorId: entries[0]?.id ?? "start",
+    };
     draw();
   },
   appendReply() {
