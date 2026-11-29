@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { appStyleRules } from "./css-style-rules";
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const cssPath = path.resolve(testDir, "../app.css");
@@ -654,6 +655,59 @@ describe("Tangerine Terminal theme contract", () => {
     // partly behind it without this.
     const dividerHeight = Number(/\bmin-height:\s*(\d+)px;/.exec(divider)?.[1]);
     expect(list).toMatch(new RegExp(`\\bscroll-padding-bottom:\\s*${dividerHeight}px;`));
+  });
+
+  it("keys every sibling combinator to a class, id, or attribute", () => {
+    // Chromium indexes `+` and `~` rules by the left compound's class, id,
+    // or attribute. A left side with none (`* + *`, `li + li`,
+    // `strong + span`) goes into one universal set, which Chromium applies
+    // to every insertion anywhere in the app: each sibling after the new
+    // node is restyled, with its matching descendants. A thread inserted at
+    // the top of a 425-row Unpinned list restyled 8,648 elements this way
+    // (2,648 at 125 rows), and as many again on removal; with every such
+    // rule rewritten it restyles 26 at any size. `:where(:not(:first-child))`
+    // keeps a rule's specificity and needs no sibling combinator. A
+    // subsequent-sibling rule onto `*` costs the same for the rows after
+    // its left element, so none is allowed either.
+    const topLevelSplit = (selectorList: string): string[] => {
+      const parts: string[] = [];
+      let depth = 0;
+      let current = "";
+      for (const char of selectorList) {
+        if (char === "(") depth += 1;
+        if (char === ")") depth -= 1;
+        if (char === "," && depth === 0) {
+          parts.push(current.trim());
+          current = "";
+        } else current += char;
+      }
+      parts.push(current.trim());
+      return parts;
+    };
+    // A compound's own keys, outside any functional pseudo-class argument.
+    const isKeyed = (compound: string): boolean =>
+      /[.#[]/.test(compound.replace(/:[\w-]+\((?:[^()]|\([^()]*\))*\)/g, "").replace(/::?[\w-]+/g, ""));
+    const offenders = appStyleRules
+      .flatMap((rule) => topLevelSplit(rule.selectors.join(", ")))
+      .filter((selector) => {
+        // Combinators at the top level only: `:has(+ x)` and `:is(a + b)` are not split.
+        const tokens: string[] = [];
+        let depth = 0;
+        let current = "";
+        for (const char of selector) {
+          if (char === "(") depth += 1;
+          if (char === ")") depth -= 1;
+          if (depth === 0 && (char === "+" || char === "~" || char === ">" || /\s/.test(char))) {
+            if (current) tokens.push(current);
+            current = "";
+            if (char !== " " && !/\s/.test(char)) tokens.push(char);
+          } else current += char;
+        }
+        if (current) tokens.push(current);
+        return tokens.some((token, index) => (token === "+" || token === "~")
+          && (!isKeyed(tokens[index - 1] ?? "") || (token === "~" && tokens[index + 1] === "*")));
+      });
+    expect(offenders).toEqual([]);
   });
 
   it("stacks Unpinned flush on Settled at the lane's bottom edge", () => {

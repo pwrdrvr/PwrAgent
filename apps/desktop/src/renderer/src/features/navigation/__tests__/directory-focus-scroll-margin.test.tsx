@@ -96,15 +96,21 @@ function expectControlsClearTheStack(list: HTMLElement) {
     // Oracle: a divider earlier in the list sticks under the header above this row.
     const pastDivider = dividers.some((divider) =>
       Boolean(divider.compareDocumentPosition(control) & Node.DOCUMENT_POSITION_FOLLOWING));
+    const pinned = control.closest(".thread-row-shell")?.getAttribute("data-thread-pin-state") === "pinned";
+    const stack = HEADER + (pastDivider ? dividerHeight : 0) + RING_REACH;
+    const margin = scrollMarginTop(control) ?? 0;
     return {
       row: control.closest(".thread-row-shell")?.textContent?.match(/thread \d+/)?.[0],
       control: control.className,
-      margin: scrollMarginTop(control),
-      stack: HEADER + (pastDivider ? dividerHeight : 0) + RING_REACH,
+      // Pins and rows past a divider clear exactly their stack. Other rows
+      // above a divider may clear one band more (the rule is per list, not
+      // per row, so an insertion never restyles the rows after it), never less.
+      clears: pinned || pastDivider ? margin === stack : margin >= stack && margin <= stack + dividerHeight,
+      margin,
+      stack,
     };
   });
-  expect(seen.map(({ row, control, margin }) => ({ row, control, margin })))
-    .toEqual(seen.map(({ row, control, stack }) => ({ row, control, margin: stack })));
+  expect(seen.filter((entry) => !entry.clears)).toEqual([]);
 }
 
 it("clears the header above pins and the header plus Unpinned past it", () => {

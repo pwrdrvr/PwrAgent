@@ -4205,7 +4205,7 @@ textarea,
   padding-left: var(--list-gutter);
 }
 
-.document-window__markdown .transcript-message__list li + li {
+.document-window__markdown .transcript-message__list li:where(:not(:first-child)) {
   margin-top: 8px;
 }
 
@@ -11984,8 +11984,19 @@ button.stack-display__thread,
     + var(--directory-focus-stuck-divider, 0px) + 5px);
 }
 
-.directory-row__threads-slot:has(> .directory-row__thread-divider) ~ * {
+/* A list with a divider adds the divider's band, and its pinned rows, all
+   above any divider, take it back off. Rows above a divider that are not
+   pins (a selected row kept above a folded Unpinned, a pin's tray, the
+   unpinned rows of a project with Settled and no pins) clear one band more
+   than they need. Do not reach for `.divider-slot ~ *` instead: a subsequent
+   sibling rule makes Chromium restyle every row after the slot whenever a
+   row is inserted beside it, a whole-list restyle per new thread. */
+.directory-row__threads:has(> .directory-row__threads-slot > .directory-row__thread-divider) {
   --directory-focus-stuck-divider: 24px;
+}
+
+.directory-row__threads > [data-thread-pin-state="pinned"] {
+  --directory-focus-stuck-divider: 0px;
 }
 
 .sidebar__scroll-region.has-selected-thread-dock-top .directory-row__threads {
@@ -17603,7 +17614,7 @@ button.stack-display__thread,
   flex: 1;
 }
 
-.agent-preset-row__header strong + span {
+.agent-preset-row__header > div > .settings-pathrow__chip {
   margin-inline-start: 8px;
 }
 
@@ -21285,7 +21296,7 @@ button.stack-display__thread,
   min-width: 560px;
 }
 
-.codex-provider-models__table tbody tr + tr {
+.codex-provider-models__table tbody tr:where(:not(:first-child)) {
   border-top: 1px solid var(--border-subtle);
 }
 
@@ -30836,7 +30847,7 @@ button.stack-display__thread,
   line-height: 17px;
 }
 
-.thread-todo-card__prompt .thread-markdown > * + * {
+.thread-todo-card__prompt .thread-markdown > :where(:not(:first-child)) {
   margin-top: 6px;
 }
 
@@ -33382,11 +33393,11 @@ a.transcript-message__messaging-origin:focus-visible {
   margin: 0;
 }
 
-.thread-markdown > * + * {
+.thread-markdown > :where(:not(:first-child)) {
   margin-top: 10px;
 }
 
-.thread-header__summary > * + * {
+.thread-header__summary > :where(:not(:first-child)) {
   margin-top: 8px;
 }
 
@@ -33536,7 +33547,7 @@ a.transcript-message__messaging-origin:focus-visible {
   margin: 0;
 }
 
-.transcript-message__text-block > * + * {
+.transcript-message__text-block > :where(:not(:first-child)) {
   margin-top: 10px;
 }
 
@@ -33606,7 +33617,7 @@ ol.transcript-message__list > li::marker {
   font-variant-numeric: tabular-nums;
 }
 
-.transcript-message__list li + li {
+.transcript-message__list li:where(:not(:first-child)) {
   margin-top: 4px;
 }
 
@@ -33696,7 +33707,7 @@ ol.transcript-message__list > li::marker {
   color: var(--text-muted);
 }
 
-.thread-markdown section[data-footnotes] li + li {
+.thread-markdown section[data-footnotes] li:where(:not(:first-child)) {
   margin-top: 6px;
 }
 
@@ -33704,7 +33715,7 @@ ol.transcript-message__list > li::marker {
   margin: 0;
 }
 
-.thread-markdown section[data-footnotes] li > p + p {
+.thread-markdown section[data-footnotes] li > p:where(:not(:first-child)) {
   margin-top: 6px;
 }
 
@@ -39672,7 +39683,7 @@ div.composer-error-row__toggle {
   margin: 0;
 }
 
-.transcript-review__body > * + * {
+.transcript-review__body > :where(:not(:first-child)) {
   margin-top: 8px;
 }
 
@@ -39915,7 +39926,7 @@ div.composer-error-row__toggle {
   margin: 0;
 }
 
-.transcript-review__finding-body > * + * {
+.transcript-review__finding-body > :where(:not(:first-child)) {
   margin-top: 8px;
 }
 
@@ -48231,13 +48242,14 @@ button.details-row {
 /* Paragraph-break spacing: any two adjacent top-level blocks get a gap so a
  * markdown paragraph separator reads as a blank line. Enumerating every
  * adjacent-sibling pair (the original p+p, p+pre, … list) silently skipped
- * headings, blockquotes, and like-block runs (pre+pre, ul+ul). The :is() pair
- * covers every block transition uniformly; listing the element names (rather
- * than `*`) keeps specificity at (0,1,2) so it still wins over the per-element
- * `pre`/`ul`/`ol`/`blockquote` margin rules below regardless of source order. */
+ * headings, blockquotes, and like-block runs (pre+pre, ul+ul). Every
+ * top-level block but the first gets it; the doubled :is() keeps specificity
+ * at (0,1,2) so it still wins over the per-element `pre`/`ul`/`ol`/`blockquote`
+ * margin rules below regardless of source order. No `+` combinator: one whose
+ * left side is a bare element makes Chromium restyle a parent's subtree on
+ * every insertion anywhere in the app (theme-contract checks this). */
 .composer-tiptap-input__editor
-  > :is(p, pre, ul, ol, blockquote, h1, h2, h3, h4, h5, h6)
-  + :is(p, pre, ul, ol, blockquote, h1, h2, h3, h4, h5, h6) {
+  > :is(p, pre, ul, ol, blockquote, h1, h2, h3, h4, h5, h6):is(p, pre, ul, ol, blockquote, h1, h2, h3, h4, h5, h6):where(:not(:first-child)) {
   margin-top: 0.85em;
 }
 
@@ -53969,7 +53981,7 @@ button.composer__subthread-source-parent:hover {
   stroke: none;
 }
 
-.model-settings__pill-bolt svg + svg {
+.model-settings__pill-bolt svg:where(:not(:first-child)) {
   margin-left: -5px;
 }
 
@@ -54484,7 +54496,7 @@ button.stepped-bar__tick:focus-visible {
   stroke: none;
 }
 
-.model-settings__speed-option svg + svg {
+.model-settings__speed-option svg:where(:not(:first-child)) {
   margin-left: -5px;
 }
 
@@ -54850,7 +54862,7 @@ button.stepped-bar__tick:focus-visible {
   margin: 0;
 }
 
-.access-picker__description p + p {
+.access-picker__description p:where(:not(:first-child)) {
   margin-top: 4px;
 }
 
@@ -60931,7 +60943,7 @@ button.stepped-bar__tick:focus-visible {
 .federation-status-control { position: relative; padding: 0; }
 .federation-connections { margin: 10px 0; overflow-wrap: anywhere; }
 .federation-connections ul { margin: 6px 0; padding-left: 18px; max-height: 240px; overflow-y: auto; }
-.federation-connections li + li { margin-top: 10px; }
+.federation-connections li:where(:not(:first-child)) { margin-top: 10px; }
 .federation-connections p { margin: 4px 0; }
 .federation-connections--collapsible summary { cursor: pointer; }
 .federation-connections--collapsible summary span { color: var(--text-secondary); }
@@ -64698,7 +64710,7 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   padding: 9px 12px;
 }
 
-.thread-maintenance__receipt li + li {
+.thread-maintenance__receipt li:where(:not(:first-child)) {
   border-top: 1px solid var(--border-subtle);
 }
 
