@@ -337,7 +337,10 @@ import {
 } from "./CodexSkillProfileControl";
 import { useModalDialog } from "../../lib/useModalDialog";
 import { AgentPresetDialog } from "./AgentPresetDialog";
-import { useViewportTooltip } from "../../lib/useViewportTooltip";
+import {
+  portalViewportTop,
+  useViewportTooltip,
+} from "../../lib/useViewportTooltip";
 import {
   findSkillTrigger,
   hydrateSkillLabelsWithMarkdown,
@@ -2737,7 +2740,10 @@ function ComposerThreadOptionsMenu(props: {
   );
 }
 
-type LaunchpadBranchOption = {
+/** Search row, eyebrow and three rows: below this the panel is not usable. */
+const BRANCH_PICKER_MIN_HEIGHT = 180;
+
+export type LaunchpadBranchOption = {
   name: string;
   /** Last commit time on the branch tip, in unix seconds. */
   lastCommitAt?: number;
@@ -2770,7 +2776,7 @@ type LaunchpadBranchOption = {
  * `role="listbox"` of `role="option"` rows — so existing tests and e2e specs
  * keep targeting it the same way.
  */
-function BranchPicker(props: {
+export function BranchPicker(props: {
   ariaLabel: string;
   className?: string;
   disabled?: boolean;
@@ -2839,7 +2845,32 @@ function BranchPicker(props: {
   // it cannot extend beneath the thread sidebar; dialog uses fall back to the
   // viewport gutters. Runs before paint so there's no visible jump, and
   // re-clamps on resize while open.
-  const menuStyle = useComposerPopoverClamp(open, menuRef);
+  const clampStyle = useComposerPopoverClamp(open, menuRef);
+  // The panel opens upward with a fixed height. The composer chip sits near
+  // the window's bottom edge, but the handoff dialog's field sits mid-window,
+  // where 420px can run past the top. Cap the box by the room above the
+  // trigger, measured on open and on resize, never per keystroke, so the box
+  // still holds while the operator filters.
+  const [roomAbove, setRoomAbove] = useState<number>();
+  useLayoutEffect(() => {
+    if (!open) {
+      setRoomAbove(undefined);
+      return;
+    }
+    const measure = (): void => {
+      const top = ref.current?.getBoundingClientRect().top;
+      if (top !== undefined) {
+        setRoomAbove(
+          Math.max(BRANCH_PICKER_MIN_HEIGHT, Math.floor(top - portalViewportTop() - 20)),
+        );
+      }
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [open, ref]);
+  const menuStyle =
+    roomAbove === undefined ? clampStyle : { ...clampStyle, maxHeight: roomAbove };
 
   const nowMs = Date.now();
   const selectedOption =
@@ -3039,7 +3070,7 @@ function BranchPicker(props: {
   );
 }
 
-function ReviewBranchPicker(props: {
+export function ReviewBranchPicker(props: {
   ariaLabel: string;
   onChange: (value: string) => void;
   options: LaunchpadBranchOption[];
