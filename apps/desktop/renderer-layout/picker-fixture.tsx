@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import "../src/renderer/src/styles/app.css";
 import {
@@ -38,6 +39,7 @@ function Fixture() {
   const [branch, setBranch] = useState("main");
   const [reviewBase, setReviewBase] = useState("main");
   const [dialogBranch, setDialogBranch] = useState("main");
+  const [highBranch, setHighBranch] = useState("main");
   const [reactionsOpen, setReactionsOpen] = useState(false);
   const reactionAnchor = useRef<HTMLButtonElement>(null);
   return (
@@ -62,6 +64,17 @@ function Fixture() {
           options={options}
           value={dialogBranch}
           onChange={setDialogBranch}
+        />
+      </div>
+      {/* A dialog field only 300px below the window top: less room above it
+          than the panel's 420px, as in a short window's handoff dialog. */}
+      <div data-fixture="dialog-high" style={{ position: "absolute", top: 300, left: 900, width: 380 }}>
+        <BranchPicker
+          ariaLabel="Leave checkout on (high)"
+          className="branch-picker--dialog"
+          options={options}
+          value={highBranch}
+          onChange={setHighBranch}
         />
       </div>
       <div data-fixture="review" style={{ position: "relative", width: 480 }}>
@@ -89,5 +102,7 @@ function Fixture() {
 }
 
 document.documentElement.dataset.theme = "dark";
-createRoot(document.getElementById("root")!).render(<Fixture />);
+// Committed synchronously, so the ready flag never precedes the pickers.
+const root = createRoot(document.getElementById("root")!);
+flushSync(() => root.render(<Fixture />));
 document.body.dataset.fixtureReady = "true";

@@ -13,7 +13,9 @@ import fc from "fast-check";
  *
  * The oracle: after any sequence of queries (matching some rows, one row, or
  * none), the panel's box and the search field's box equal the ones measured
- * when the picker opened.
+ * when the picker opened, and the panel lies inside the viewport. A fixed box
+ * is no use if a field mid-window pushes its top, and the search field with
+ * it, off the screen.
  */
 
 type Box = { x: number; y: number; width: number; height: number };
@@ -36,6 +38,12 @@ const pickers: Picker[] = [
     open: (page) => page.locator('[data-fixture="dialog"] .composer-dropdown__button').click(),
     panel: '[data-fixture="dialog"] .branch-picker__menu',
     search: '[data-fixture="dialog"] .branch-picker__search-input',
+  },
+  {
+    name: "dialog branch field with little room above",
+    open: (page) => page.locator('[data-fixture="dialog-high"] .composer-dropdown__button').click(),
+    panel: '[data-fixture="dialog-high"] .branch-picker__menu',
+    search: '[data-fixture="dialog-high"] .branch-picker__search-input',
   },
   {
     name: "review base-branch picker",
@@ -100,7 +108,8 @@ for (const picker of pickers) {
 
     // The reported case first: a full list, then one long name.
     const opened = await reopen(page, picker);
-    expect(opened.panel.height, "the panel opened with rows to filter").toBeGreaterThan(200);
+    expect(opened.panel.height, "the panel opened with rows to filter").toBeGreaterThan(170);
+    expect(opened.panel.y, "the panel's top is on screen").toBeGreaterThanOrEqual(0);
     await fillSearch(page, picker, "test/transcript-scroll-detach-base");
     expect(await box(page, picker.panel)).toEqual(opened.panel);
     expect(await box(page, picker.search)).toEqual(opened.search);

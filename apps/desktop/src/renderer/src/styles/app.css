@@ -61457,8 +61457,9 @@ details.launchpad-pending__output > summary .launchpad-pending__command-label {
 
 /* No fixed cap: `placePanel` measures what the viewport actually allows and
    sets the panel's `height` inline, so the list takes whatever is left
-   after the search row and the action row, at any filter. `min-height: 0` is what lets it
-   shrink inside the flex column rather than overflowing the panel. */
+   after the search row and the action row, at any filter. `min-height: 0`
+   is what lets it shrink inside the flex column rather than overflowing
+   the panel. */
 .messaging-surface-picker__list {
   flex: 1 1 0;
   min-height: 0;
