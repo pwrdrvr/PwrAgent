@@ -244,7 +244,9 @@ export function navigationQueryFixture(
         linkedDirectories: thread.linkedDirectories, inbox: thread.inbox, prs: thread.prs, gitBranch: thread.gitBranch,
         prsTruncated: thread.prsTruncated, prCount: thread.prCount,
         gitWorkingState: thread.gitWorkingState, gitWorkingStateFetchedAt: thread.gitWorkingStateFetchedAt,
-        federation: thread.federation, pinnedRank: thread.pinnedRank, parentThreadId: thread.parentThreadId,
+        federation: thread.federation, pinnedRank: thread.pinnedRank,
+        ...(thread.settledAt !== undefined ? { settledAt: thread.settledAt } : {}),
+        parentThreadId: thread.parentThreadId,
         ...(thread.agent ? { agent: {
           name: thread.agent.name,
           instructionLineCount: thread.agent.instructionLineCount,

@@ -109,3 +109,33 @@ it("returns an unsettled sub-thread to the tray it left", () => {
   const { order } = renderProject({ settled: 0, tray: { settle: [] } });
   expect(order()).toEqual(["thread 1", "[unpinned]", "thread 2", "›thread 3", "››thread 4", "thread 5"]);
 });
+
+it("revealing a settled thread opens Settled without opening Unpinned", () => {
+  const fixture = buildLargeDirectoryFixture({
+    pinnedThreadsPerDirectory: 1,
+    unpinnedThreadsPerDirectory: 3,
+    directoryThreadsCollapsed: true,
+  });
+  const settledThread = fixture.threads[fixture.threads.length - 1]!;
+  settledThread.settledAt = 1_500;
+  const onSetDirectorySettledCollapsed = vi.fn(async () => undefined);
+  const onSetDirectoryThreadsCollapsed = vi.fn(async () => undefined);
+  render(
+    <DirectoriesList
+      directories={fixture.directories.map((directory) => ({ ...directory, settledCollapsed: true }))}
+      selectedItemKey={buildThreadIdentityKey(settledThread.source, settledThread.id)}
+      revealSelectedThreadRequest={1}
+      threads={fixture.threads}
+      onOpenLaunchpad={async () => undefined}
+      onOpenThreadContextMenu={() => undefined}
+      onReorderThreadPins={async () => undefined}
+      onSelectThread={() => undefined}
+      onSetDirectoryThreadsCollapsed={onSetDirectoryThreadsCollapsed}
+      onSetDirectorySettledCollapsed={onSetDirectorySettledCollapsed}
+      onSetSubthreadsCollapsed={async () => undefined}
+      onUpdateSubthreadOrder={async () => undefined}
+    />,
+  );
+  expect(onSetDirectorySettledCollapsed).toHaveBeenCalledWith(expect.objectContaining({ key: fixture.directories[0]!.key }), false);
+  expect(onSetDirectoryThreadsCollapsed).not.toHaveBeenCalled();
+});

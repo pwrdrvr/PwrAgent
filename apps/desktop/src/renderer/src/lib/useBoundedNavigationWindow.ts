@@ -239,14 +239,16 @@ export function useBoundedNavigationWindow(params: Demand & {
     if (selectedRoot.row.pinnedRank) return;
     const selection = navigationIdentityKey(params.selectedRef);
     const rootKey = navigationIdentityKey(selectedRoot.row.ref);
+    const settled = selectedRoot.row.settledAt !== undefined;
     for (const directoryKey of selectedDirectoryKeys ?? []) {
-      const id = `${selectedRoot.row.pinnedRank ? "directory-pins" : "directory"}:${directoryKey}`;
+      const id = `${settled ? "directory-settled" : "directory"}:${directoryKey}`;
       const resource = state.resources.get(id);
       const query = resource?.state.request.query;
       const page = resource?.state.page;
       if (!page || resource?.loading || resource?.state.error || page.coverage.state !== "complete"
-        || query?.kind !== "directory" || (query.roots === "pinned" && !selectedRoot.row.pinnedRank)) continue;
-      const checked = JSON.stringify([selection, rootKey, query.roots]);
+        || query?.kind !== "directory" || query.roots === "pinned"
+        || (query.settled === "only") !== settled) continue;
+      const checked = JSON.stringify([selection, rootKey, query.roots, query.settled ?? null]);
       if (selectedRangeCheckedRef.current.get(id) === checked) continue;
       selectedRangeCheckedRef.current.set(id, checked);
       // Seek only within the selected section; the other section retains its page.
