@@ -13,6 +13,52 @@ says when to read this document. Relative links were updated for this location.
 > were removed from `docs/assets/screenshots/`; the spec below still exists
 > for reference and ad-hoc capture.
 
+### README WebP captures
+
+`star-map.webp` (Star Map, Orbit layout, with a chat card and its terminal)
+and `backends.webp` (new thread with the agent menu open) come from the two
+`webp` tests in `e2e/readme-screenshots.inspect.spec.ts`. pwragent.ai uses
+the same two frames. Capture them from the release being advertised: check
+out its tag in a worktree, `pnpm install`, then
+
+```bash
+pnpm --filter @pwragent/desktop build
+PWRAGENT_SCREENSHOT_CAPTURE=1 pnpm --filter @pwragent/desktop exec \
+  playwright test -c playwright.inspect.config.ts \
+  e2e/readme-screenshots.inspect.spec.ts -g "webp" --headed
+```
+
+Each test captures the window without its shadow (`capture-window.swift
+--no-shadow`, 2880x1800 on Retina) to a temp PNG, then writes the WebP
+with `cwebp -q 82 -m 6 -resize 1600 0`, so it needs `cwebp` on `PATH`
+(`brew install webp`). The output is 1600x1000.
+
+The data is invented, in `e2e/fixtures/showcase-screenshots.ts`: the Riley
+Chen persona, replayed Codex threads over real Git checkouts under the fixed
+home `/tmp/pwragent-showcase-home`, a `.zshrc` whose prompt is only the
+directory name, one in-process federated machine (`riley-workstation`,
+announced through `startInProcessFederationGateway`'s
+`announceInstanceLabel`, with a fixed `instanceId` so its Orbit position is
+the same every run), a fake signed-in Claude Code CLI that reports a
+current catalog, and fake ACP agent CLIs (Antigravity, Gemini, Grok, Kimi,
+Qwen) that answer their discovery probes. They go first on `PATH` and in
+`PWRAGENT_E2E_ACP_DISCOVERY_ROOT`, and `config.toml` turns them on, so the
+Agents frame does not depend on what the capturing Mac has installed. No
+agent runs. Builds differ in which ACP agents they offer: v1.5.1 lists all
+five, `main` at the time of writing leaves Qwen out.
+
+Before publishing, OCR every WebP and read the result:
+
+```bash
+dwebp docs/assets/screenshots/star-map.webp -o /tmp/star-map.png
+tesseract /tmp/star-map.png - | grep -n -i -E '@|token|\.ts\.net|/Users/'
+```
+
+Tesseract reads icons (traffic lights, toggles, status dots) as `@`, so
+check each hit against the frame.
+
+### Legacy PNG and GIF captures
+
 The PNGs and animated GIF under `docs/assets/screenshots/` are produced by an inspect-style Playwright
 spec that drives five known UI surfaces and shells out to Swift for
 native macOS window capture (with stoplights, drop shadow, and retina
@@ -220,13 +266,14 @@ Pieces, all under `apps/desktop/`:
 
 | File | What it does |
 |---|---|
-| `e2e/readme-screenshots.inspect.spec.ts` | Five tests, one per surface. Gated behind `PWRAGENT_SCREENSHOT_CAPTURE=1`. |
+| `e2e/readme-screenshots.inspect.spec.ts` | Five legacy PNG/GIF tests, one per surface, and the two `webp` tests for `star-map.webp` and `backends.webp`. Gated behind `PWRAGENT_SCREENSHOT_CAPTURE=1`. |
+| `e2e/fixtures/showcase-screenshots.ts` | Invented data for the `webp` tests: Git checkouts and shell profile under a fixed fake HOME, the local replay fixture and Codex catalog, the federated machine's threads, and a fake signed-in Claude Code CLI. |
 | `e2e/docs-site-screenshots.inspect.spec.ts` | Tests producing PNGs for `docs.pwragent.ai` (Settings panels + per-provider Messaging panels + Recents hero + composer features + first-run onboarding wizard + live work rail). Gated behind `PWRAGENT_DOCS_SITE_SCREENSHOT_CAPTURE=1`. Output lands in the **sibling docs repo's** `assets/screenshots/` (default `~/github/docs.pwragent.ai/`, override with `PWRAGENT_DOCS_SITE_REPO`). |
 | `e2e/fixtures/readme-recents-hero/replay.fixture.json` | Hand-crafted populated thread list for the hero shot. Edit by hand to retune. |
 | `e2e/fixtures/readme-state-seeding.ts` | Direct sqlite/config seeders for messaging bindings, activity log entries, pairing tokens, and Telegram-enabled config. |
 | `e2e/fixtures/capture-window-placement.ts` | Shared `bringToFront` for both capture specs. Resolves the target window once (optionally by title substring, case-insensitively, matching `capture-window.swift --title=`), centers it on a Retina display so `screencapture` renders at 2x, then raises it and makes it the active app (`app.focus({ steal: true })`), waiting until focus holds for 2s so an app that takes focus back does so before the capture, not during it. `captureWhileFocused` wraps each capture: when `capture-window.swift` refuses an inactive window (exit 7), or a 1x capture (exit 6) while the run has a Retina display, it raises the window and captures again, up to 3 tries. Displays are probed on the first `bringToFront` of a run only. Exports the pure selection rule (`pickCaptureDisplay`, `centeredIn`, `overflowsWorkArea`) and the focus waits (`waitForSteadyFocus`, `captureWhileFocused`) so they can be tested. |
 | `e2e/fixtures/docs-site-state-seeding.ts` | All-providers-enabled `config.toml` seeder so the per-platform Settings → Messaging captures can scroll directly to each platform's section without driving the Enabled toggle in the UI. It also saves a Slack agent name (`PwrAgent - riley`), so the Slack capture shows Connect past its Name step instead of the suggestion built from the OS username of whoever runs it. |
-| `scripts/capture-window.swift` | Resolves the Electron window's CGWindowID and runs `screencapture -l <wid>`. Stages to a temp file and refuses (exit 6) to overwrite the destination with a sub-Retina capture, or with one it cannot decode to verify. Replaces atomically via `replaceItemAt`. Also refuses (exit 7) when the window's app is not the active app before or after the capture, since an inactive window comes out with grey traffic lights and a smaller shadow. Optional `--title=<substring>` for multi-window apps, `--pid=<owner-pid>` to match only that process's windows, `--allow-low-dpi` to bypass the scale check; an unrecognized argument is an error (exit 2), not a silent no-op. |
+| `scripts/capture-window.swift` | Resolves the Electron window's CGWindowID and runs `screencapture -l <wid>`. Stages to a temp file and refuses (exit 6) to overwrite the destination with a sub-Retina capture, or with one it cannot decode to verify. Replaces atomically via `replaceItemAt`. Also refuses (exit 7) when the window's app is not the active app before or after the capture, since an inactive window comes out with grey traffic lights and a smaller shadow. Optional `--title=<substring>` for multi-window apps, `--pid=<owner-pid>` to match only that process's windows, `--allow-low-dpi` to bypass the scale check, `--no-shadow` to capture the window alone (`screencapture -o`); an unrecognized argument is an error (exit 2), not a silent no-op. |
 | `scripts/filter-noise-screenshots.mjs` | Post-capture cleanup. Iterates modified PNGs in the current repo (default: under `docs/assets/screenshots/` only) or another repo (via `--root <path>`, used by `screenshot:docs-site` against the sibling docs repo). Decodes HEAD and working-tree to TIFF via `sips`, SHA-256 compares. Identical → `git restore --source=HEAD --worktree`. Visually different → kept for review. Net-new PNGs (untracked) are left alone. |
 | `scripts/render-indicator-overlay.swift` | Paints a numbered step-indicator pill onto a single PNG via Core Graphics + Core Text. |
 | `scripts/stitch-demo-gif.ts` | Reusable GIF stitcher. Annotates each frame via the indicator-overlay Swift helper, then encodes via two-pass ffmpeg `palettegen`/`paletteuse`. CLI: `--output`, `--frame-duration-ms`, `--no-indicator`, `--indicator-position top|bottom`. |

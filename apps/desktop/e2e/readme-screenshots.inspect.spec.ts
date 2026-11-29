@@ -1,15 +1,35 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, test, type ElectronApplication } from "./fixtures/electron-test";
+import { expect, test, type ElectronApplication, type Locator, type Page } from "./fixtures/electron-test";
 import {
   bringToFront,
   captureOwnerPidArg,
   captureWhileFocused,
 } from "./fixtures/capture-window-placement";
 import { launchElectronApp } from "./fixtures/electron-app";
+import {
+  startInProcessFederationGateway,
+  type InProcessFederationGateway,
+} from "./fixtures/federation-gateway";
 import { resolveScreenshotAppearance } from "./fixtures/screenshot-appearance";
+import {
+  createShowcaseRepos,
+  resetShowcaseHomeRoot,
+  SHOWCASE_CHAT_THREAD,
+  SHOWCASE_PERSONA,
+  SHOWCASE_TERMINAL_COMMANDS,
+  showcaseRemoteDirectories,
+  showcaseRemoteThreads,
+  writeShowcaseAcpAgents,
+  writeShowcaseClaudeCli,
+  writeShowcaseConfig,
+  writeShowcaseReplayFixture,
+  writeShowcaseShellProfile,
+} from "./fixtures/showcase-screenshots";
+import { focusStarMapWindow, openStarMapWindow } from "./fixtures/star-map-window";
 
 // Resolved once per spec module from PWRAGENT_SCREENSHOT_THEME /
 // PWRAGENT_SCREENSHOT_DENSITY env vars (both optional). Defaults match
@@ -100,13 +120,17 @@ test.skip(
 async function captureNative(
   electronApp: ElectronApplication,
   outputBasename: string,
-  options?: { titleSubstring?: string },
+  options?: { titleSubstring?: string; outputDir?: string; noShadow?: boolean },
 ): Promise<void> {
-  mkdirSync(screenshotDir, { recursive: true });
-  const outputPath = path.join(screenshotDir, outputBasename);
+  const outputDir = options?.outputDir ?? screenshotDir;
+  mkdirSync(outputDir, { recursive: true });
+  const outputPath = path.join(outputDir, outputBasename);
   const args = ["Electron", outputPath, await captureOwnerPidArg(electronApp)];
   if (options?.titleSubstring) {
     args.push(`--title=${options.titleSubstring}`);
+  }
+  if (options?.noShadow) {
+    args.push("--no-shadow");
   }
   // The Swift script refuses a sub-Retina capture and tells the operator to
   // "Pass --allow-low-dpi" — which is only actionable if something here can
@@ -709,3 +733,301 @@ test("bound-thread — thread row + detail with messenger chip", async () => {
     await app.close();
   }
 });
+
+// ──────── pwragent.ai / README WebP captures ────────
+//
+// `star-map.webp` and `backends.webp` in docs/assets/screenshots (also used
+// on pwragent.ai). Both run on invented showcase data from
+// `fixtures/showcase-screenshots.ts`: replayed Codex threads over real Git
+// checkouts under a fixed fake HOME, one in-process federated machine, and a
+// fake signed-in Claude Code CLI. No real agent runs. Each test captures the
+// native window to a temp PNG, then encodes it with
+// `cwebp -q 82 -m 6 -resize 1600 0`, so the WebP is 1600x1000.
+//
+// Run just these two with:
+//   PWRAGENT_SCREENSHOT_CAPTURE=1 pnpm --filter @pwragent/desktop exec \
+//     playwright test -c playwright.inspect.config.ts \
+//     e2e/readme-screenshots.inspect.spec.ts -g "webp" --headed
+//
+// The Agents capture lists the AI providers this Mac has installed, plus
+// the fake Claude; everything else is fixed. OCR-check every WebP before
+// publishing it (see apps/desktop/docs/screenshots.md).
+
+const STAR_MAP_WINDOW_TITLE = "Federation Star Map";
+const SHOWCASE_GATEWAY_INSTANCE_ID = "e2e_gateway_riley0ws";
+
+function encodeReadmeWebp(pngPath: string, webpBasename: string): void {
+  mkdirSync(screenshotDir, { recursive: true });
+  execFileSync(
+    "cwebp",
+    [
+      "-quiet",
+      "-q", "82",
+      "-m", "6",
+      "-resize", "1600", "0",
+      pngPath,
+      "-o", path.join(screenshotDir, webpBasename),
+    ],
+    { stdio: "inherit" },
+  );
+}
+
+/** Capture a window to a temp PNG and publish it as a README WebP. */
+async function captureReadmeWebp(
+  electronApp: ElectronApplication,
+  webpBasename: string,
+  options?: { titleSubstring?: string },
+): Promise<void> {
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), "pwragent-readme-webp-"));
+  try {
+    const pngBasename = webpBasename.replace(/\.webp$/, ".png");
+    // No shadow: the window alone is 2880x1800, which encodes to exactly
+    // 1600x1000.
+    await captureNative(electronApp, pngBasename, {
+      ...options,
+      outputDir: tempDir,
+      noShadow: true,
+    });
+    encodeReadmeWebp(path.join(tempDir, pngBasename), webpBasename);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+async function launchShowcaseApp() {
+  const homeRoot = resetShowcaseHomeRoot();
+  const repos = createShowcaseRepos(homeRoot);
+  writeShowcaseShellProfile(homeRoot);
+  writeShowcaseConfig({
+    homeRoot,
+    instanceLabel: SHOWCASE_PERSONA.localMachine,
+    // Later builds leave ACP agents off until they are turned on.
+    extraToml: ["antigravity", "gemini", "grok", "kimi", "qwen"]
+      .map((agent) => `[acp_agents.${agent}]\nenabled = true\n`)
+      .join("\n"),
+  });
+  const claude = writeShowcaseClaudeCli(homeRoot);
+  const acp = writeShowcaseAcpAgents(homeRoot);
+  const fixturePath = writeShowcaseReplayFixture({ homeRoot, repos });
+  return await launchElectronApp({
+    fixturePath,
+    homeRoot,
+    windowSize: WINDOW_SIZE,
+    appearance: SCREENSHOT_APPEARANCE,
+    secretStorage: "memory",
+    env: {
+      PATH: [claude.binDir, acp.binDir, path.dirname(process.execPath), process.env.PATH]
+        .filter(Boolean)
+        .join(path.delimiter),
+      CLAUDE_CONFIG_DIR: claude.configDir,
+      // Later builds confine E2E ACP discovery to this root's .local/bin.
+      PWRAGENT_E2E_ACP_DISCOVERY_ROOT: acp.root,
+      // The fixture HOME holds a .zshrc whose prompt is the directory name
+      // only, so the terminal shows no user, host, or path.
+      SHELL: "/bin/zsh",
+    },
+  });
+}
+
+async function enrollFederationGateway(
+  window: Page,
+  gateway: InProcessFederationGateway,
+): Promise<void> {
+  await window.getByRole("button", { name: "Open settings" }).click();
+  await window
+    .getByRole("navigation", { name: "Settings sections" })
+    .getByRole("button", { name: "Federation", exact: true })
+    .click();
+  await window.getByLabel("Import invite").fill(gateway.invite);
+  await window.getByRole("button", { name: "Import invite" }).click();
+  await gateway.waitForConnection(30_000);
+  await expect(
+    window
+      .getByRole("region", { name: "Connection" })
+      .getByText("Connected", { exact: true }),
+  ).toBeVisible({ timeout: 30_000 });
+  await window.getByRole("button", { name: "Exit Settings" }).click();
+}
+
+/**
+ * Set the chat card's access to Auto. v1.5.x puts access in the Thread
+ * settings menu; later builds give the card its own Access picker, a
+ * stepped level bar.
+ */
+async function chooseChatCardAutoAccess(map: Page, chat: Locator): Promise<void> {
+  const settingsMenu = chat.getByRole("button", { name: /^Thread settings:/ });
+  if ((await settingsMenu.count()) > 0) {
+    await settingsMenu.click();
+    await map.getByRole("menuitem", { name: /^Access/ }).click();
+    await map.getByRole("menuitemradio", { name: "Auto", exact: true }).click();
+    await expect(chat.getByRole("button", { name: /^Thread settings: Auto/ })).toBeVisible();
+    return;
+  }
+  await chat.getByRole("button", { name: /^Access:/ }).click();
+  const level = map.getByRole("slider", { name: "Access level" });
+  await level.focus();
+  await level.press("ArrowRight");
+  await expect(chat.getByRole("button", { name: /^Access: Auto/ })).toBeVisible();
+  await map.keyboard.press("Escape");
+}
+
+/** Center of an element's box, in the map window's CSS pixels. */
+async function centerOf(page: Page, selector: string, hasText: string) {
+  const box = await page.locator(selector, { hasText }).first().boundingBox();
+  if (!box) throw new Error(`No box for ${selector} "${hasText}"`);
+  return { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+}
+
+test("star-map webp — Orbit layout with a chat card and its terminal", async () => {
+  test.setTimeout(240_000);
+
+  const gateway = await startInProcessFederationGateway({
+    instanceId: SHOWCASE_GATEWAY_INSTANCE_ID,
+    instanceLabel: SHOWCASE_PERSONA.remoteMachine,
+    announceInstanceLabel: true,
+    threads: showcaseRemoteThreads(),
+    directories: showcaseRemoteDirectories(),
+  });
+  let app: Awaited<ReturnType<typeof launchShowcaseApp>> | undefined;
+  try {
+    app = await launchShowcaseApp();
+    await enrollFederationGateway(app.window, gateway);
+
+    const map = await openStarMapWindow(app, { viaPreload: true });
+    await app.electronApp.evaluate(({ BrowserWindow }, title) => {
+      const win = BrowserWindow.getAllWindows().find(
+        (candidate) => candidate.getTitle().includes(title),
+      );
+      if (!win) throw new Error("Expected the Star Map window");
+      win.setSize(1440, 900);
+    }, STAR_MAP_WINDOW_TITLE);
+    await focusStarMapWindow(app, map);
+    await holdMotionStill(map);
+
+    const starMap = map.getByRole("region", { name: "Star Map", exact: true });
+    // Orbit is the default layout; both machines' cards must be laid out.
+    await expect(
+      starMap.getByRole("button", { name: `Open thread: ${SHOWCASE_CHAT_THREAD.title}` }),
+    ).toBeVisible({ timeout: 30_000 });
+    await expect(
+      starMap.getByRole("button", { name: "Open thread: Cache thumbnails at the edge" }),
+    ).toBeAttached({ timeout: 30_000 });
+    await expect(
+      map.locator(".star-map-instance", { hasText: SHOWCASE_PERSONA.remoteMachine }),
+    ).toBeAttached();
+
+    // Zoom to 75% (Control+wheel is the pinch gesture), then pan so this
+    // machine sits top right and the federated one below it.
+    await map.mouse.move(720, 450);
+    await map.keyboard.down("Control");
+    await map.mouse.wheel(0, 60);
+    await map.keyboard.up("Control");
+    await map.waitForTimeout(600);
+    const local = await centerOf(map, ".star-map-instance", SHOWCASE_PERSONA.localMachine);
+    await map.mouse.wheel(local.x - 1010, local.y - 175);
+    await map.waitForTimeout(600);
+
+    // Open the thread as a floating chat card and park it top left.
+    await starMap
+      .getByRole("button", { name: `Open thread: ${SHOWCASE_CHAT_THREAD.title}` })
+      .click();
+    const chat = map.getByRole("region", { name: `Chat: ${SHOWCASE_CHAT_THREAD.title}` });
+    await expect(chat).toBeVisible();
+    await expect(chat.getByText("Auto-fix PR started")).toBeVisible();
+    const header = await chat.locator(".star-map-chat-card__header, header").first().boundingBox();
+    if (!header) throw new Error("Chat card header has no box");
+    await map.mouse.move(header.x + 60, header.y + header.height / 2);
+    await map.mouse.down();
+    await map.mouse.move(150 + 60, 92 + header.height / 2, { steps: 12 });
+    await map.mouse.up();
+
+    // Auto access, as the thread ran.
+    await chooseChatCardAutoAccess(map, chat);
+
+    // The chat card's integrated terminal, in the thread's checkout.
+    await chat
+      .getByRole("button", { name: `Open terminal for ${SHOWCASE_CHAT_THREAD.title}` })
+      .click();
+    const terminal = map.locator(".star-map-terminal-card");
+    await expect(terminal.locator(".xterm-rows")).toContainText("storefront $", { timeout: 30_000 });
+    await terminal.locator(".integrated-terminal__viewport").click();
+    for (const command of SHOWCASE_TERMINAL_COMMANDS) {
+      await map.keyboard.type(command);
+      await map.keyboard.press("Enter");
+      await map.waitForTimeout(500);
+    }
+    await expect(terminal.locator(".xterm-rows")).toContainText("Expose cart readiness");
+    await expect(terminal.locator(".xterm-rows")).toContainText("package.json");
+    await map.waitForTimeout(800);
+
+    await bringToFront(app.electronApp, STAR_MAP_WINDOW_TITLE);
+    await captureReadmeWebp(app.electronApp, "star-map.webp", {
+      titleSubstring: STAR_MAP_WINDOW_TITLE,
+    });
+  } finally {
+    await app?.close();
+    await gateway.close();
+  }
+});
+
+test("backends webp — new thread with the agent menu open", async () => {
+  test.setTimeout(180_000);
+
+  const app = await launchShowcaseApp();
+  try {
+    await holdMotionStill(app.window);
+    // Wait for provider discovery: the fake Claude CLI reports its catalog.
+    await expect
+      .poll(
+        async () =>
+          await app.window.evaluate(async () => {
+            const api = (window as unknown as {
+              pwragent: {
+                listBackends?: (request: object) => Promise<{
+                  backends: { kind: string; available?: boolean; launchpadOptions?: { models?: { label: string }[] } }[];
+                  providerRefresh?: { state: string };
+                }>;
+              };
+            }).pwragent;
+            const response = await api.listBackends?.({});
+            const claude = response?.backends.find((backend) => backend.kind === "claude");
+            return response?.providerRefresh?.state === "ready"
+              && claude?.available === true
+              && claude.launchpadOptions?.models?.some((model) => model.label.includes("Opus 5.5")) === true;
+          }),
+        { message: "provider discovery did not report Claude with its catalog", timeout: 60_000 },
+      )
+      .toBe(true);
+
+    await app.window
+      .getByRole("button", { name: new RegExp(SHOWCASE_CHAT_THREAD.title) })
+      .first()
+      .click();
+    await app.window.getByRole("button", { name: "New thread", exact: true }).first().click();
+    const picker = app.window.getByRole("button", { name: /^Model settings:/ });
+    await expect(picker).toBeVisible();
+    await picker.click();
+    const menu = app.window.locator(".model-settings__menu, [role=menu], [role=dialog]").last();
+    await expect(menu.getByText("Claude", { exact: true })).toBeVisible();
+    await expect(menu.getByText("Antigravity", { exact: true })).toBeVisible();
+    await menu.getByText("OpenAI", { exact: true }).click();
+    await menu.getByText("GPT-6.2-Astra", { exact: true }).click();
+    await expect(picker).toHaveAccessibleName(/GPT-6\.2-Astra/);
+    if (!(await menu.isVisible())) await picker.click();
+    await expect(menu.getByText("GPT-6.2-Sol", { exact: true })).toBeVisible();
+    await app.window.waitForTimeout(400);
+
+    await bringToFront(app.electronApp);
+    await captureReadmeWebp(app.electronApp, "backends.webp");
+  } finally {
+    await app.close();
+  }
+});
+
+/**
+ * Park animations and the caret, as the docs-site captures do, so a
+ * capture does not catch a scanner mid-sweep.
+ */
+async function holdMotionStill(page: Page): Promise<void> {
+  await page.emulateMedia({ reducedMotion: "reduce" });
+}

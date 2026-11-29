@@ -102,6 +102,15 @@ export type GatewayThreadSeed = {
     /** Padding per entry; entryCount * bytesPerEntry is the notional size. */
     bytesPerEntry: number;
   };
+  /**
+   * Navigation-only state the owner reports for the thread: open pull
+   * requests, unpushed commits, a pending question, an Agent. Each one puts
+   * the thread in a Star Map attention category, which is what the
+   * README Star Map capture uses to fill the toolbar counts.
+   */
+  navigation?: Partial<
+    Pick<NavigationThreadSummary, "agent" | "gitWorkingState" | "prs">
+  > & { needsInput?: boolean };
 };
 
 /** Entries the fake backend serves per requested turn. */
@@ -259,6 +268,19 @@ export async function startInProcessFederationGateway(params: {
   /** The providers this owner can start. Defaults to OpenAI and Kimi Code. */
   backendKinds?: readonly AppServerBackendKind[];
   holdLaunchpadSetup?: boolean;
+  /**
+   * Announce `instanceLabel` to each desktop that connects, through the
+   * peer-directory page a production gateway sends. Without it the desktop
+   * names this machine "Gateway". Opt-in, so specs that read that default
+   * keep it.
+   */
+  announceInstanceLabel?: boolean;
+  /**
+   * A fixed instance id instead of a random one. The Star Map places a
+   * body by a hash of its instance id, so a capture that frames the map
+   * needs the same id on every run.
+   */
+  instanceId?: string;
 }): Promise<InProcessFederationGateway> {
   const stateRoot = await mkdtemp(
     path.join(os.tmpdir(), "pwragent-e2e-federation-gateway-"),
@@ -267,7 +289,8 @@ export async function startInProcessFederationGateway(params: {
   const store = new FederationStore(stateDb);
   const identity = generateFederationIdentityKeyPair();
   const noiseStatic = generateNoiseStaticKeyPair();
-  const gatewayInstanceId = `e2e_gateway_${randomBytes(4).toString("hex")}`;
+  const gatewayInstanceId =
+    params.instanceId ?? `e2e_gateway_${randomBytes(4).toString("hex")}`;
   const instanceLabel = params.instanceLabel ?? "E2E Gateway";
   const directories = params.directories ?? [];
   const threads = [...params.threads];
@@ -376,6 +399,7 @@ export async function startInProcessFederationGateway(params: {
     threads: threadSummaries().map((thread) => ({
       ...thread,
       inbox: { inInbox: true },
+      ...threads.find((seed) => seed.id === thread.id)?.navigation,
     })),
     inboxThreadKeys: threads.map(
       (thread) => buildThreadIdentityKey(thread.source ?? "codex", thread.id),
@@ -720,6 +744,30 @@ export async function startInProcessFederationGateway(params: {
           sendEnvelope: connection.sendEnvelope,
         });
         ptyService?.notifyPeerConnected(connection.peerId);
+        if (params.announceInstanceLabel) {
+          router.sendToPeer(connection.peerId, {
+            id: `federation-peer-directory:${randomBytes(8).toString("hex")}`,
+            kind: "notification",
+            method: "federation.peerDirectoryPage",
+            params: {
+              generation: randomBytes(8).toString("hex"),
+              index: 0,
+              total: 1,
+              entries: [{
+                id: gatewayInstanceId,
+                label: instanceLabel,
+                role: "gateway",
+                status: "connected",
+                capabilities: [...connection.capabilities],
+                protocolVersion: FEDERATION_PROTOCOL_VERSION,
+              }],
+            },
+            protocolVersion: FEDERATION_PROTOCOL_VERSION,
+            sourceInstanceId: gatewayInstanceId,
+            targetInstanceId: connection.peerId,
+            createdAt: Date.now(),
+          });
+        }
         connectionCount += 1;
         for (const resolve of connectionWaiters.splice(0)) {
           resolve();

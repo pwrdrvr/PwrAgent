@@ -44,7 +44,8 @@ import Foundation
 //     updated and routes through ScreenCaptureKit internally.
 //   * `screencapture` includes the window shadow by default. Pass `-o`
 //     to drop it; we omit `-o` here so the README shots get the polished
-//     macOS framing.
+//     macOS framing. `--no-shadow` passes `-o`, for frames that must be
+//     exactly the window's size (the 1600x1000 README WebPs).
 //   * `screencapture -l` renders at the backing scale of the display the
 //     window is on, with no way to ask for 2x. So the capture lands in a
 //     temp file, gets its scale verified, and only then replaces the
@@ -72,7 +73,8 @@ let args = CommandLine.arguments
 
 let usage =
   "usage: capture-window.swift <owner-name-substring> <output-path> "
-  + "[--title=<title-substring>] [--pid=<owner-pid>] [--allow-low-dpi]\n"
+  + "[--title=<title-substring>] [--pid=<owner-pid>] [--allow-low-dpi] "
+  + "[--no-shadow]\n"
 
 guard args.count >= 3 else {
   FileHandle.standardError.write(Data(usage.utf8))
@@ -85,6 +87,7 @@ let outputPath = args[2]
 var titleSubstring: String? = nil
 var ownerPIDFilter: pid_t? = nil
 var allowLowResolution = false
+var dropShadow = false
 for raw in args.dropFirst(3) {
   if raw.hasPrefix("--title=") {
     titleSubstring = String(raw.dropFirst("--title=".count))
@@ -98,6 +101,8 @@ for raw in args.dropFirst(3) {
     ownerPIDFilter = pid
   } else if raw == "--allow-low-dpi" {
     allowLowResolution = true
+  } else if raw == "--no-shadow" {
+    dropShadow = true
   } else {
     // Reject rather than ignore. The exit-6 message tells the operator to
     // "Pass --allow-low-dpi"; silently dropping a near miss like
@@ -216,11 +221,12 @@ let process = Process()
 process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
 // `-l <wid>`: capture the window with the given CGWindowID.
 // `-x`: silence the camera-shutter sound (we run this in tests).
-// No `-o`: keep the window shadow.
+// No `-o` unless `--no-shadow`: keep the window shadow.
 // `-t png`: be explicit about the format even though .png is default.
 process.arguments = [
   "-l", String(windowNumber),
   "-x",
+] + (dropShadow ? ["-o"] : []) + [
   "-t", "png",
   stagingPath,
 ]
