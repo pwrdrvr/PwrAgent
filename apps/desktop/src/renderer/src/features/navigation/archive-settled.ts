@@ -53,6 +53,12 @@ export type ArchiveSettledSelection = {
    * before their settled parent so no sub-thread is ungrouped back to Unpinned).
    */
   archiveOrder: NavigationThreadSummary[];
+  /**
+   * Prerequisite descendant keys per settled root key. In sequential archive
+   * mode, if any prerequisite fails to archive, the dependent root is skipped
+   * so no surviving sub-thread is ungrouped back to Unpinned.
+   */
+  prerequisiteKeysByThreadKey: ReadonlyMap<string, readonly string[]>;
   /** Total threads that will be archived (matched roots + unique tray descendants). */
   totalCount: number;
   /** Unique sub-threads included from settled trays. */
@@ -62,9 +68,15 @@ export type ArchiveSettledSelection = {
 };
 
 function isBusyForArchive(
-  thread: Pick<NavigationThreadSummary, "threadStatus" | "hasActiveSubAgent" | "hasBackgroundTasks" | "queuedTurns">,
+  thread: Pick<NavigationThreadSummary, "threadStatus" | "hasActiveSubAgent" | "hasBackgroundTasks" | "queuedTurns"> & {
+    queueCount?: number;
+  },
 ): boolean {
-  return isNavigationThreadRunning(thread) || (thread.queuedTurns?.length ?? 0) > 0;
+  return (
+    isNavigationThreadRunning(thread)
+    || (thread.queuedTurns?.length ?? 0) > 0
+    || (thread.queueCount ?? 0) > 0
+  );
 }
 
 /**
@@ -116,6 +128,7 @@ export function selectArchiveSettledCandidates(params: {
   const seenArchiveKeys = new Set<string>();
   const matchedRoots: ArchiveSettledMatchedRoot[] = [];
   const archiveOrder: NavigationThreadSummary[] = [];
+  const prerequisiteKeysByThreadKey = new Map<string, string[]>();
 
   for (const root of eligibleRoots) {
     const rootKey = threadSummaryIdentityKey(root);
@@ -141,30 +154,44 @@ export function selectArchiveSettledCandidates(params: {
       continue;
     }
 
-    let addedDescendants = 0;
+    const addedDescendantKeys: string[] = [];
     for (const descendant of trayDescendants) {
       const descKey = threadSummaryIdentityKey(descendant);
       if (seenArchiveKeys.has(descKey)) continue;
       seenArchiveKeys.add(descKey);
       archiveOrder.push(descendant);
-      addedDescendants += 1;
+      addedDescendantKeys.push(descKey);
     }
 
     if (!seenArchiveKeys.has(rootKey)) {
       seenArchiveKeys.add(rootKey);
       archiveOrder.push(root);
-      matchedRoots.push({ root, descendantCount: addedDescendants });
+      matchedRoots.push({ root, descendantCount: addedDescendantKeys.length });
+      if (addedDescendantKeys.length > 0) {
+        prerequisiteKeysByThreadKey.set(rootKey, addedDescendantKeys);
+      }
     }
   }
 
   return {
     matchedRoots,
     archiveOrder,
+    prerequisiteKeysByThreadKey,
     totalCount: archiveOrder.length,
     descendantCount: archiveOrder.length - matchedRoots.length,
     skippedCount,
   };
 }
+
+const SYNTHETIC_QUEUED_TURN = [
+  {
+    queueEntryId: "owner-reported-queued-turn",
+    origin: "manual" as const,
+    displayText: "",
+    createdAt: 0,
+    position: 0,
+  },
+];
 
 function archiveMemberToSummary(
   member: NavigationArchiveMember,
@@ -172,7 +199,39 @@ function archiveMemberToSummary(
 ): NavigationThreadSummary {
   const key = threadSummaryIdentityKey(member);
   const existing = loadedByKey.get(key);
-  if (existing) return existing;
+  const mergedFederation = member.federation
+    ? {
+        ...existing?.federation,
+        ...member.federation,
+        ...(member.federation.peerStatus !== undefined || existing?.federation?.peerStatus !== undefined
+          ? { peerStatus: member.federation.peerStatus ?? existing?.federation?.peerStatus }
+          : {}),
+        ...(member.federation.capabilities !== undefined || existing?.federation?.capabilities !== undefined
+          ? { capabilities: member.federation.capabilities ?? existing?.federation?.capabilities }
+          : {}),
+      }
+    : existing?.federation;
+  const queuedTurns = existing?.queuedTurns?.length
+    ? existing.queuedTurns
+    : member.hasQueuedTurns
+      ? SYNTHETIC_QUEUED_TURN
+      : undefined;
+
+  if (existing) {
+    return {
+      ...existing,
+      ...(member.threadStatus !== undefined ? { threadStatus: member.threadStatus } : {}),
+      ...(member.hasActiveSubAgent !== undefined ? { hasActiveSubAgent: member.hasActiveSubAgent } : {}),
+      ...(member.hasBackgroundTasks !== undefined ? { hasBackgroundTasks: member.hasBackgroundTasks } : {}),
+      ...(queuedTurns ? { queuedTurns } : {}),
+      ...(member.archivedAt !== undefined ? { archivedAt: member.archivedAt } : {}),
+      ...(member.codexNativeSubAgent !== undefined ? { codexNativeSubAgent: member.codexNativeSubAgent } : {}),
+      ...(member.parentThreadId !== undefined ? { parentThreadId: member.parentThreadId } : {}),
+      ...(member.parentThreadBackend !== undefined ? { parentThreadBackend: member.parentThreadBackend } : {}),
+      ...(member.parentThreadInstanceId !== undefined ? { parentThreadInstanceId: member.parentThreadInstanceId } : {}),
+      ...(mergedFederation ? { federation: mergedFederation } : {}),
+    };
+  }
   return {
     id: member.id,
     source: member.source,
@@ -183,8 +242,17 @@ function archiveMemberToSummary(
     updatedAt: 0,
     inbox: { inInbox: false, reason: "new-thread" },
     linkedDirectories: member.linkedDirectories ?? [],
-    ...(member.gitBranch ? { gitBranch: member.gitBranch } : {}),
-    ...(member.federation ? { federation: member.federation } : {}),
+    ...(member.gitBranch !== undefined ? { gitBranch: member.gitBranch } : {}),
+    ...(member.threadStatus !== undefined ? { threadStatus: member.threadStatus } : {}),
+    ...(member.hasActiveSubAgent !== undefined ? { hasActiveSubAgent: member.hasActiveSubAgent } : {}),
+    ...(member.hasBackgroundTasks !== undefined ? { hasBackgroundTasks: member.hasBackgroundTasks } : {}),
+    ...(queuedTurns ? { queuedTurns } : {}),
+    ...(member.archivedAt !== undefined ? { archivedAt: member.archivedAt } : {}),
+    ...(member.codexNativeSubAgent !== undefined ? { codexNativeSubAgent: member.codexNativeSubAgent } : {}),
+    ...(member.parentThreadId !== undefined ? { parentThreadId: member.parentThreadId } : {}),
+    ...(member.parentThreadBackend !== undefined ? { parentThreadBackend: member.parentThreadBackend } : {}),
+    ...(member.parentThreadInstanceId !== undefined ? { parentThreadInstanceId: member.parentThreadInstanceId } : {}),
+    ...(mergedFederation ? { federation: mergedFederation } : {}),
   };
 }
 
@@ -269,8 +337,8 @@ export async function discoverArchiveSettledPlan(params: {
           {
             protocol: 2,
             consumer: "main-sidebar",
-            inventory: "owner",
-            query: { kind: "directory", directoryKey, settled: "only" },
+            inventory: windowTarget?.scope === "remote" ? "owner" : "viewer",
+            query: { kind: "directory", directoryKey, roots: "unpinned", settled: "only" },
             pageSize: 100,
             ...(windowTarget ? { federationTarget: windowTarget } : {}),
             ...(cursor ? { cursor } : {}),
@@ -295,14 +363,25 @@ export async function discoverArchiveSettledPlan(params: {
         generation = page.generation;
         epoch = page.ownerEpoch;
         for (const entry of page.entries) {
+          if (discovered.length >= ARCHIVE_SETTLED_MAX_ROOTS) {
+            throw new Error(
+              `This project has more than ${ARCHIVE_SETTLED_MAX_ROOTS.toLocaleString()} settled threads. Use Thread maintenance to archive older threads in batches.`,
+            );
+          }
           discovered.push(entry.row);
           if (entry.row.ordinaryChildCount > 0 || (entry.row.viewerChildCount ?? 0) > 0) {
             rootsWithOwnerChildren.add(threadSummaryIdentityKey(entry.row));
           }
-          if (discovered.length >= ARCHIVE_SETTLED_MAX_ROOTS) break;
         }
-        if (discovered.length >= ARCHIVE_SETTLED_MAX_ROOTS) break;
         cursor = page.nextCursor;
+        if (!cursor && !page.complete) {
+          throw new Error("Settled thread list is incomplete. No threads were archived.");
+        }
+        if (cursor && discovered.length >= ARCHIVE_SETTLED_MAX_ROOTS) {
+          throw new Error(
+            `This project has more than ${ARCHIVE_SETTLED_MAX_ROOTS.toLocaleString()} settled threads. Use Thread maintenance to archive older threads in batches.`,
+          );
+        }
         if (cursor && (seenCursors.has(cursor) || page.entries.length === 0)) {
           throw new Error("Settled thread cursor did not advance.");
         }

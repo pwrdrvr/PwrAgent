@@ -133,7 +133,10 @@ type ArchiveSettledDialogProps = {
   loadedThreads: readonly NavigationThreadSummary[];
   canArchive: (thread: NavigationThreadSummary) => boolean;
   /** Runs the existing PwrAgent archive on the confirmed descendant-first list. */
-  archive: (threads: NavigationThreadSummary[]) => Promise<number>;
+  archive: (
+    threads: NavigationThreadSummary[],
+    prerequisiteKeysByThreadKey: ReadonlyMap<string, readonly string[]>,
+  ) => Promise<number>;
   onClose: () => void;
   returnFocus?: RefObject<HTMLElement | null>;
   now?: number;
@@ -213,7 +216,7 @@ export function ArchiveSettledDialog(props: ArchiveSettledDialogProps) {
   const confirm = (): void => {
     if (!plan || plan.archiveOrder.length === 0 || busy) return;
     setState({ kind: "archiving", plan });
-    archive(plan.archiveOrder).then(
+    archive(plan.archiveOrder, plan.prerequisiteKeysByThreadKey).then(
       (archived) => {
         if (archived >= plan.archiveOrder.length) {
           onClose();
@@ -267,11 +270,13 @@ export function ArchiveSettledDialog(props: ArchiveSettledDialogProps) {
               ? option.minAgeMs !== undefined
                 ? `Finding settled threads ${option.label}…`
                 : "Finding settled threads…"
-              : totalCount > 0
-                ? `${ageDescription}Archiving moves these threads out of the sidebar and archives them with their provider.`
-                : option.minAgeMs !== undefined
-                  ? `No settled threads in ${directory.label} are ${option.label}.`
-                  : `No settled threads to archive in ${directory.label}.`}
+              : state.kind === "failed" && !plan
+                ? "Could not read settled threads. No threads were archived."
+                : totalCount > 0
+                  ? `${ageDescription}Archiving moves these threads out of the sidebar and archives them with their provider.`
+                  : option.minAgeMs !== undefined
+                    ? `No settled threads in ${directory.label} are ${option.label}.`
+                    : `No settled threads to archive in ${directory.label}.`}
           {plan && plan.descendantCount > 0
             ? ` Includes ${formatSubthreads(plan.descendantCount)} inside settled trays.`
             : ""}
@@ -342,7 +347,11 @@ export type SidebarArchiveSettledState = {
     option: ArchiveSettledAgeOption;
   } | undefined;
   openerRef: RefObject<HTMLElement | null>;
-  openMenu: (directory: ArchiveSettledDirectory, requestedPosition: AnchoredMenuRequest) => void;
+  openMenu: (
+    directory: ArchiveSettledDirectory,
+    requestedPosition: AnchoredMenuRequest,
+    options?: { toggle?: boolean },
+  ) => void;
   closeMenu: () => void;
   selectOption: (option: ArchiveSettledAgeOption) => void;
   closeDialog: () => void;
@@ -353,7 +362,15 @@ export function useSidebarArchiveSettled(onBeforeOpen: () => void): SidebarArchi
   const [menu, setMenu] = useState<SidebarArchiveSettledState["menu"]>();
   const [dialog, setDialog] = useState<SidebarArchiveSettledState["dialog"]>();
 
-  const openMenu = (directory: ArchiveSettledDirectory, requestedPosition: AnchoredMenuRequest): void => {
+  const openMenu = (
+    directory: ArchiveSettledDirectory,
+    requestedPosition: AnchoredMenuRequest,
+    options?: { toggle?: boolean },
+  ): void => {
+    if (options?.toggle && menu?.directory.key === directory.key) {
+      setMenu(undefined);
+      return;
+    }
     onBeforeOpen();
     openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setMenu({ directory: { key: directory.key, label: directory.label }, requestedPosition });
@@ -381,7 +398,10 @@ export function SidebarArchiveSettledOverlays(props: {
   controller: SidebarArchiveSettledState;
   loadedThreads: readonly NavigationThreadSummary[];
   canArchive: (thread: NavigationThreadSummary) => boolean;
-  archive: (threads: NavigationThreadSummary[]) => Promise<number>;
+  archive: (
+    threads: NavigationThreadSummary[],
+    prerequisiteKeysByThreadKey: ReadonlyMap<string, readonly string[]>,
+  ) => Promise<number>;
 }) {
   const { controller, loadedThreads, canArchive, archive } = props;
   return (

@@ -106,7 +106,14 @@ describe("Archive Settled menu and confirmation dialog", () => {
     fireEvent.keyDown(menu, { key: "Escape" });
     expect(screen.queryByRole("menu")).toBeNull();
 
-    // Reopen and choose "Older than 7 days…".
+    // Reopen, toggle closed by clicking the trigger again, then reopen and choose "Older than 7 days…".
+    fireEvent.click(trigger);
+    expect(screen.getByRole("menu", { name: "Archive settled threads in Project 1" })).toBeInTheDocument();
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(trigger);
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+
     fireEvent.click(trigger);
     fireEvent.click(screen.getByRole("menuitem", { name: "Older than 7 days…" }));
 
@@ -170,6 +177,66 @@ describe("Archive Settled menu and confirmation dialog", () => {
       expect(within(dialog).getByText("No settled threads in Project 1 are older than 30 days.")).toBeInTheDocument();
     });
     expect(within(dialog).queryByRole("button", { name: /^Archive / })).toBeNull();
+  });
+
+  it("shows discovery failure without false empty-list summary text when paged discovery fails", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(BASE_NOW);
+
+    const fixture = buildLargeDirectoryFixture({
+      pinnedThreadsPerDirectory: 1,
+      unpinnedThreadsPerDirectory: 2,
+      directoryThreadsCollapsed: false,
+    });
+    fixture.threads[2]!.settledAt = BASE_NOW - 10 * DAY_MS;
+
+    const windowWithApi = window as Window & { pwragent?: unknown };
+    const previousDesktopApi = windowWithApi.pwragent;
+    windowWithApi.pwragent = {
+      getNavigationQueryPage: vi.fn(async () => ({
+        protocol: 2 as const,
+        generation: "g1",
+        ownerEpoch: "e1",
+        countsRevision: "r1",
+        complete: false,
+        coverage: { state: "degraded" as const },
+        entries: [],
+      })),
+      releaseNavigationQuery: vi.fn(async () => undefined),
+    };
+
+    try {
+      render(
+        <Sidebar
+          backends={[CODEX_BACKEND]}
+          browseMode="directories"
+          directories={fixture.directories}
+          loading={false}
+          selectedItemKey={buildThreadIdentityKey(fixture.threads[0]!.source, fixture.threads[0]!.id)}
+          snoozeClockNow={BASE_NOW}
+          threads={fixture.threads}
+          onArchiveThread={async () => undefined}
+          onBrowseModeChange={() => undefined}
+          onCreateThread={async () => undefined}
+          onOpenLaunchpad={async () => undefined}
+          onSelectThread={() => undefined}
+          onSetDirectorySettledCollapsed={async () => undefined}
+        />,
+      );
+
+      fireEvent.click(screen.getByRole("button", { name: "Archive Settled in Project 1" }));
+      fireEvent.click(screen.getByRole("menuitem", { name: "Older than 7 days…" }));
+
+      const dialog = await screen.findByRole("dialog");
+      await vi.waitFor(() => {
+        expect(within(dialog).getByRole("alert")).toHaveTextContent(/provider did not list its threads/i);
+      });
+      expect(within(dialog).getByText("Could not read settled threads. No threads were archived.")).toBeInTheDocument();
+      expect(within(dialog).queryByText(/No settled threads in Project 1/i)).toBeNull();
+      expect(within(dialog).queryByRole("button", { name: /^Archive / })).toBeNull();
+    } finally {
+      windowWithApi.pwragent = previousDesktopApi;
+    }
   });
 });
 

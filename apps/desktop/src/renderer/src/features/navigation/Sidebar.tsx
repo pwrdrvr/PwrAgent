@@ -153,11 +153,12 @@ import {
 import { AutomationsButton } from "../chrome/AutomationsButton";
 import { NewThreadButton } from "../chrome/NewThreadButton";
 import { SidebarShowMore } from "./SidebarShowMore";
-import type {
-  ArchivedThreadRef,
-  ArchiveThreadOptions,
-  BrowseMode,
-  ThreadWorkspaceMode,
+import {
+  runSequentialArchiveBatch,
+  type ArchivedThreadRef,
+  type ArchiveThreadOptions,
+  type BrowseMode,
+  type ThreadWorkspaceMode,
 } from "../../lib/useThreadNavigation";
 import {
   formatRuntimeGitRef,
@@ -2508,16 +2509,13 @@ function SidebarContent(props: SidebarProps) {
       archived = await props.onArchiveThreads(threads, archiveOptions);
       archivedCount = archived.length;
     } else if (options?.sequential) {
-      archived = [];
-      for (const thread of threads) {
-        const result = await (archiveOptions ? onArchiveThread(thread, archiveOptions) : onArchiveThread(thread));
-        if (result) {
-          archived.push(...result);
-          archivedCount += result.length;
-        } else {
-          archivedCount += 1;
-        }
-      }
+      const batch = await runSequentialArchiveBatch(
+        threads,
+        archiveOptions?.prerequisiteKeysByThreadKey,
+        (thread) => (archiveOptions ? onArchiveThread(thread, archiveOptions) : onArchiveThread(thread)),
+      );
+      archived = batch.archived;
+      archivedCount = batch.archivedCount;
     } else {
       const results = await Promise.all(threads.map((thread) =>
         archiveOptions ? onArchiveThread(thread, archiveOptions) : onArchiveThread(thread)));
@@ -5932,9 +5930,13 @@ function SidebarContent(props: SidebarProps) {
           controller={archiveSettled}
           loadedThreads={navigationThreads}
           canArchive={(thread) => canArchiveThread(thread) && threadCanRouteRemoteCapability(thread, "turn_control")}
-          archive={(threads) =>
+          archive={(threads, prerequisiteKeysByThreadKey) =>
             revealHoverStableSnapshot(() =>
-              archiveThreads(threads, { includeSubthreads: false, sequential: true }),
+              archiveThreads(threads, {
+                includeSubthreads: false,
+                sequential: true,
+                prerequisiteKeysByThreadKey,
+              }),
             )
           }
         />

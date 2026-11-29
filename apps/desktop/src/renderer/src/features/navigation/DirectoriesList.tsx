@@ -277,10 +277,11 @@ type DirectoriesListProps = {
     directory: NavigationDirectorySummary,
     collapsed: boolean,
   ) => Promise<void>;
-  /** Opens the "Archive Settled ▸" menu anchored to the Settled section header. */
+  /** Opens (or toggles) the "Archive Settled ▸" menu anchored to the Settled section header. */
   onOpenArchiveSettledMenu?: (
     directory: NavigationDirectorySummary,
     position: AnchoredMenuRequest,
+    options?: { toggle?: boolean },
   ) => void;
   /** Directory key whose Archive Settled menu is currently open, if any. */
   openArchiveSettledMenuDirectoryKey?: string;
@@ -2014,13 +2015,17 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                 onClick={(event) => {
                   event.stopPropagation();
                   const rect = event.currentTarget.getBoundingClientRect();
-                  openArchiveSettledMenu(directory, {
-                    x: rect.right,
-                    y: rect.bottom + 4,
-                    anchorTop: rect.top,
-                    anchorLeft: rect.left,
-                    anchorRight: rect.right,
-                  });
+                  openArchiveSettledMenu(
+                    directory,
+                    {
+                      x: rect.right,
+                      y: rect.bottom + 4,
+                      anchorTop: rect.top,
+                      anchorLeft: rect.left,
+                      anchorRight: rect.right,
+                    },
+                    { toggle: true },
+                  );
                 }}
               >
                 <span>Archive Settled</span>

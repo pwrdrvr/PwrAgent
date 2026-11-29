@@ -190,12 +190,93 @@ export type ArchiveThreadOptions = {
    */
   sequential?: boolean;
   /**
+   * Prerequisite thread identity keys per dependent thread identity key.
+   * In `sequential` mode, if a prerequisite fails to archive (or is itself
+   * skipped), the dependent thread is skipped so a settled parent is never
+   * archived while a surviving descendant would be ungrouped back to Unpinned.
+   */
+  prerequisiteKeysByThreadKey?: ReadonlyMap<string, readonly string[]>;
+  /**
    * The thread to open when the open thread is archived: the sidebar passes
    * the row after it as the operator sees the list. Without it, selection
    * falls back to the first loaded thread.
    */
   nextSelectionKey?: string;
 };
+
+function buildSequentialArchivePrerequisites(
+  threads: readonly NavigationThreadSummary[],
+  explicit?: ReadonlyMap<string, readonly string[]>,
+): Map<string, Set<string>> {
+  const byKey = new Map(threads.map((thread) => [threadSummaryIdentityKey(thread), thread]));
+  const prerequisites = new Map<string, Set<string>>();
+  const add = (dependentKey: string, prerequisiteKey: string): void => {
+    if (dependentKey === prerequisiteKey) return;
+    let set = prerequisites.get(dependentKey);
+    if (!set) {
+      set = new Set();
+      prerequisites.set(dependentKey, set);
+    }
+    set.add(prerequisiteKey);
+  };
+  for (const thread of threads) {
+    const key = threadSummaryIdentityKey(thread);
+    const parentKey = resolveThreadParentKey(thread, byKey);
+    if (parentKey) add(parentKey, key);
+  }
+  if (explicit) {
+    for (const [dependentKey, prereqKeys] of explicit) {
+      for (const prereqKey of prereqKeys) add(dependentKey, prereqKey);
+    }
+  }
+  return prerequisites;
+}
+
+/**
+ * Archives `threads` sequentially in array order, skipping any thread whose
+ * prerequisite descendant failed to archive or was skipped.
+ */
+export async function runSequentialArchiveBatch(
+  threads: readonly NavigationThreadSummary[],
+  explicitPrerequisites: ReadonlyMap<string, readonly string[]> | undefined,
+  archiveOne: (thread: NavigationThreadSummary) => Promise<ArchivedThreadRef[] | void>,
+): Promise<{ archived: ArchivedThreadRef[]; archivedCount: number }> {
+  const prerequisites = buildSequentialArchivePrerequisites(threads, explicitPrerequisites);
+  const failedOrSkipped = new Set<string>();
+  const archived: ArchivedThreadRef[] = [];
+  let archivedCount = 0;
+
+  for (const thread of threads) {
+    const key = threadSummaryIdentityKey(thread);
+    const required = prerequisites.get(key);
+    let blocked = false;
+    if (required) {
+      for (const prerequisiteKey of required) {
+        if (failedOrSkipped.has(prerequisiteKey)) {
+          blocked = true;
+          break;
+        }
+      }
+    }
+    if (blocked) {
+      failedOrSkipped.add(key);
+      continue;
+    }
+    const result = await archiveOne(thread);
+    if (result) {
+      if (result.length > 0) {
+        archived.push(...result);
+        archivedCount += result.length;
+      } else {
+        failedOrSkipped.add(key);
+      }
+    } else {
+      archivedCount += 1;
+    }
+  }
+
+  return { archived, archivedCount };
+}
 
 /** A thread `archiveThread` archived, for an Undo that restores it. */
 export type ArchivedThreadRef = {
@@ -9736,10 +9817,12 @@ export function useThreadNavigation(
     let results: ArchivedThreadRef[][];
     try {
       if (options?.sequential) {
-        results = [];
-        for (const thread of threads) {
-          results.push(await archiveThread(thread, options, collectRefresh));
-        }
+        const batch = await runSequentialArchiveBatch(
+          threads,
+          options.prerequisiteKeysByThreadKey,
+          (thread) => archiveThread(thread, options, collectRefresh),
+        );
+        results = [batch.archived];
       } else {
         results = await Promise.all(threads.map((thread) => archiveThread(thread, options, collectRefresh)));
       }
