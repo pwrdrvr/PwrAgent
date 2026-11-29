@@ -11,14 +11,13 @@ import {
   type MarkdownFileViewerContext,
 } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { copyText } from "../../lib/copy-text";
 import {
   resolveThreadHref,
   useThreadLinks,
   type ResolvedThreadLink,
   type ThreadLinkSource,
 } from "../../lib/thread-links";
-import { splitDisplayPath } from "./activity-path-display";
+import { splitDisplayPathForFlexElision } from "./activity-path-display";
 import {
   ansiStyleToCss,
   buildAnsiOutputPreview,
@@ -27,6 +26,7 @@ import {
 } from "./ansi-output";
 import { ThreadChip } from "./ThreadChip";
 import { ThreadMarkdown } from "./ThreadMarkdown";
+import { TranscriptCopyButton } from "./TranscriptCopyButton";
 import { TranscriptSubAgentCall } from "./TranscriptSubAgentCall";
 import { useTranscriptScrollportHeight } from "./transcript-scroll-fit";
 
@@ -589,20 +589,14 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
       props.detail.path,
       props.directoryPaths,
     );
-    const splitPath = splitDisplayPath(displayPath);
     return (
       <div className="transcript-command transcript-command--file" ref={cardRef}>
         <div className="transcript-command__pane-head transcript-command__pane-head--file">
-          <span className="transcript-command__file-path" title={props.detail.path}>
-            {splitPath.dirPrefix ? (
-              <span className="transcript-command__file-dir">
-                {splitPath.dirPrefix}
-              </span>
-            ) : null}
-            <span className="transcript-command__file-name">
-              {splitPath.fileName}
-            </span>
-          </span>
+          <FlexElidedPath
+            className="transcript-command__file-path"
+            displayPath={displayPath}
+            title={props.detail.path}
+          />
           {outputLineCount > 1 ? (
             <span className="transcript-command__pane-count">
               {formatLineCount(outputLineCount)}
@@ -629,15 +623,13 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
               </button>
             ) : null}
             {hasOutput ? (
-              <button
-                type="button"
-                className="button button--ghost transcript-command__copy"
-                onClick={() => {
-                  void copyText(stripAnsiAndSanitizeOutput(rawOutput));
-                }}
-              >
-                Copy output
-              </button>
+              <TranscriptCopyButton
+                className="transcript-copy-button--command"
+                copiedLabel="Copied output"
+                desktopApi={props.desktopApi}
+                label="Copy output"
+                text={() => stripAnsiAndSanitizeOutput(rawOutput)}
+              />
             ) : null}
           </span>
         </div>
@@ -659,10 +651,12 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
       <div className="transcript-command__meta">
         <span className="transcript-command__meta-left">
           <span className="transcript-command__source">{sourceLabel}</span>
-          {command.cwd ? (
-            <span className="transcript-command__cwd" title={command.cwd}>
-              {displayCwd}
-            </span>
+          {command.cwd && displayCwd ? (
+            <FlexElidedPath
+              className="transcript-command__cwd"
+              displayPath={displayCwd}
+              title={command.cwd}
+            />
           ) : null}
         </span>
         {statusText ? (
@@ -683,15 +677,13 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
           </span>
         ) : null}
         <span className="transcript-command__actions">
-          <button
-            type="button"
-            className="button button--ghost transcript-command__copy"
-            onClick={() => {
-              void copyText(fullCommand);
-            }}
-          >
-            {source === "tool" ? "Copy invocation" : "Copy command"}
-          </button>
+          <TranscriptCopyButton
+            className="transcript-copy-button--command"
+            copiedLabel={source === "tool" ? "Copied invocation" : "Copied command"}
+            desktopApi={props.desktopApi}
+            label={source === "tool" ? "Copy invocation" : "Copy command"}
+            text={fullCommand}
+          />
         </span>
       </div>
       <pre
@@ -725,15 +717,13 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
             </button>
           ) : null}
           {hasOutput ? (
-            <button
-              type="button"
-              className="button button--ghost transcript-command__copy"
-              onClick={() => {
-                void copyText(stripAnsiAndSanitizeOutput(rawOutput));
-              }}
-            >
-              Copy output
-            </button>
+            <TranscriptCopyButton
+              className="transcript-copy-button--command"
+              copiedLabel="Copied output"
+              desktopApi={props.desktopApi}
+              label="Copy output"
+              text={() => stripAnsiAndSanitizeOutput(rawOutput)}
+            />
           ) : null}
         </span>
       </div>
@@ -747,6 +737,44 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
         {renderedOutput}
       </div>
     </div>
+  );
+}
+
+function FlexElidedPath(props: {
+  className: string;
+  displayPath: string;
+  title: string;
+}) {
+  const parts = splitDisplayPathForFlexElision(props.displayPath);
+  const hasHead = Boolean(parts.headDir || parts.headName);
+  const hasTail = Boolean(parts.tailSep || parts.tailName);
+  return (
+    <span
+      className={`transcript-path-elide ${props.className}`}
+      dir="ltr"
+      title={props.title}
+    >
+      {hasHead ? (
+        <span className="transcript-path-elide__head">
+          {parts.headDir ? (
+            <span className="transcript-path-elide__dir">{parts.headDir}</span>
+          ) : null}
+          {parts.headName ? (
+            <span className="transcript-path-elide__name">{parts.headName}</span>
+          ) : null}
+        </span>
+      ) : null}
+      {hasTail ? (
+        <span className="transcript-path-elide__tail">
+          {parts.tailSep ? (
+            <span className="transcript-path-elide__dir">{parts.tailSep}</span>
+          ) : null}
+          {parts.tailName ? (
+            <span className="transcript-path-elide__name">{parts.tailName}</span>
+          ) : null}
+        </span>
+      ) : null}
+    </span>
   );
 }
 

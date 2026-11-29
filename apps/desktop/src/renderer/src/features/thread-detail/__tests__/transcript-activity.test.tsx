@@ -581,4 +581,63 @@ describe("TranscriptActivity", () => {
       expect(screen.getByText("watch thread pull request")).toBeInTheDocument();
     });
   });
+
+  it("isolates RTL path segments, inserts slash wrap breaks, and inner-elides extreme filenames with full title", () => {
+    const rtlPath = "/repo/مشاريع/تقرير/ملف_2026.md";
+    const { container: rtlContainer } = render(
+      <TranscriptActivity
+        directoryPaths={["/repo"]}
+        entry={{
+          type: "activity",
+          id: "rtl-read",
+          summary: "Read ملف_2026.md (lines 1-14)",
+          details: [{
+            id: "rtl-read:detail",
+            kind: "read",
+            label: "Read ملف_2026.md (lines 1-14)",
+            path: rtlPath,
+          }],
+        }}
+      />,
+    );
+
+    const rtlPathEl = rtlContainer.querySelector(".transcript-activity__path");
+    expect(rtlPathEl).toHaveAttribute("dir", "ltr");
+    expect(rtlContainer.querySelector(".transcript-activity__suffix")).toHaveAttribute("dir", "ltr");
+    expect(rtlContainer.querySelectorAll(".transcript-activity__path bdi").length).toBeGreaterThanOrEqual(3);
+    // Arabic stem is isolated inside <bdi> while its ASCII `.md` extension stays LTR on the right.
+    const rtlNameEl = rtlContainer.querySelector(".transcript-activity__path-name");
+    expect(rtlNameEl?.querySelector("bdi")?.textContent).toBe("ملف_2026");
+    expect(rtlNameEl?.querySelector("span[dir='ltr']")?.textContent).toBe(".md");
+    expect(rtlContainer.querySelectorAll(".transcript-activity__path-dir wbr").length).toBeGreaterThanOrEqual(2);
+
+    const longName =
+      "super_long_enterprise_billing_reconciliation_service_handler_2026_11_28_final_v2.test.tsx";
+    const extremePath =
+      `/repo/packages/enterprise-platform/src/modules/billing/reconciliation/adapters/${longName}`;
+    const { container: longContainer } = render(
+      <TranscriptActivity
+        directoryPaths={["/repo"]}
+        entry={{
+          type: "activity",
+          id: "long-read",
+          summary: `Read ${longName}`,
+          details: [{
+            id: "long-read:detail",
+            kind: "read",
+            label: `Read ${longName}`,
+            path: extremePath,
+          }],
+        }}
+      />,
+    );
+
+    const labelEl = longContainer.querySelector(".transcript-activity__label");
+    expect(labelEl).toHaveAttribute("title", extremePath);
+    const nameEl = longContainer.querySelector(".transcript-activity__path-name");
+    expect(nameEl?.textContent).toContain("…");
+    expect(nameEl?.textContent?.endsWith(".test.tsx")).toBe(true);
+    const dirEl = longContainer.querySelector(".transcript-activity__path-dir");
+    expect(dirEl?.textContent).toContain("…");
+  });
 });

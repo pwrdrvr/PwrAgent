@@ -1,6 +1,7 @@
 import "@testing-library/jest-dom/vitest";
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { cssRuleBody } from "../../../styles/__tests__/css-rule-body";
 import { TranscriptCommandOutput } from "../TranscriptCommandOutput";
 import { buildLiveToolDetails } from "../live-transcript-activity";
 
@@ -247,7 +248,7 @@ describe("TranscriptCommandOutput", () => {
     expect(screen.queryByText("tool call update")).not.toBeInTheDocument();
   });
 
-  it("copies the leading indentation and escaped final space of an ACP script", () => {
+  it("copies the leading indentation and escaped final space of an ACP script", async () => {
     const copyText = vi.fn(async () => undefined);
     (window as Window & { pwragent?: unknown }).pwragent = { copyText };
     const command = "\techo start\necho end\\ ";
@@ -261,8 +262,12 @@ describe("TranscriptCommandOutput", () => {
     if (!detail) throw new Error("Expected one live command detail");
 
     render(<TranscriptCommandOutput detail={detail} />);
-    fireEvent.click(screen.getByRole("button", { name: "Copy invocation" }));
+    const copyButton = screen.getByRole("button", { name: "Copy invocation" });
+    fireEvent.click(copyButton);
 
+    await waitFor(() => {
+      expect(copyButton).toHaveAttribute("data-copied", "true");
+    });
     expect(copyText).toHaveBeenCalledWith(command);
   });
 
@@ -359,7 +364,7 @@ describe("TranscriptCommandOutput", () => {
       .toHaveAttribute("aria-expanded", "false");
   });
 
-  it("renders file reads as compact file cards without Shell or Command chrome", () => {
+  it("renders file reads as compact file cards without Shell or Command chrome", async () => {
     const copyText = vi.fn(async () => undefined);
     (window as Window & { pwragent?: unknown }).pwragent = { copyText };
 
@@ -390,7 +395,11 @@ describe("TranscriptCommandOutput", () => {
     );
     expect(screen.getByText(/"@pwragent\/shared"/)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Copy output" }));
+    const copyButton = screen.getByRole("button", { name: "Copy output" });
+    fireEvent.click(copyButton);
+    await waitFor(() => {
+      expect(copyButton).toHaveAttribute("data-copied", "true");
+    });
     expect(copyText).toHaveBeenCalledWith('{\n  "name": "@pwragent/shared"\n}');
   });
 
@@ -419,7 +428,7 @@ describe("TranscriptCommandOutput", () => {
     );
   });
 
-  it("renders ANSI SGR colors with theme tokens, displays non-zero exit codes, and copies plain text", () => {
+  it("renders ANSI SGR colors with theme tokens, displays non-zero exit codes, and copies plain text", async () => {
     const copyText = vi.fn(async () => undefined);
     (window as Window & { pwragent?: unknown }).pwragent = { copyText };
 
@@ -448,7 +457,11 @@ describe("TranscriptCommandOutput", () => {
     expect(styled?.style.fontWeight).toBe("600");
     expect(container.textContent).not.toContain("\uFFFD");
 
-    fireEvent.click(screen.getByRole("button", { name: "Copy output" }));
+    const copyButton = screen.getByRole("button", { name: "Copy output" });
+    fireEvent.click(copyButton);
+    await waitFor(() => {
+      expect(copyButton).toHaveAttribute("data-copied", "true");
+    });
     expect(copyText).toHaveBeenCalledWith("FAIL src/app.test.ts");
   });
 
@@ -560,7 +573,7 @@ describe("TranscriptCommandOutput", () => {
     expect(screen.queryByRole("button", { name: "Copy output" })).not.toBeInTheDocument();
   });
 
-  it("copies command text and full output", () => {
+  it("copies command text and full output", async () => {
     const copyText = vi.fn(async () => undefined);
     Object.defineProperty(window, "pwragent", {
       configurable: true,
@@ -584,14 +597,20 @@ describe("TranscriptCommandOutput", () => {
       />
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Copy command" }));
-    fireEvent.click(screen.getByRole("button", { name: "Copy output" }));
+    const copyCommand = screen.getByRole("button", { name: "Copy command" });
+    const copyOutput = screen.getByRole("button", { name: "Copy output" });
+    fireEvent.click(copyCommand);
+    fireEvent.click(copyOutput);
 
+    await waitFor(() => {
+      expect(copyCommand).toHaveAttribute("data-copied", "true");
+      expect(copyOutput).toHaveAttribute("data-copied", "true");
+    });
     expect(copyText).toHaveBeenNthCalledWith(1, "npm view dive");
     expect(copyText).toHaveBeenNthCalledWith(2, "line 1\nline 2");
   });
 
-  it("replaces disallowed control characters without removing tabs or newlines", () => {
+  it("replaces disallowed control characters without removing tabs or newlines", async () => {
     const copyText = vi.fn(async () => undefined);
     Object.defineProperty(window, "pwragent", {
       configurable: true,
@@ -615,12 +634,16 @@ describe("TranscriptCommandOutput", () => {
       />
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Copy output" }));
+    const copyButton = screen.getByRole("button", { name: "Copy output" });
+    fireEvent.click(copyButton);
 
+    await waitFor(() => {
+      expect(copyButton).toHaveAttribute("data-copied", "true");
+    });
     expect(copyText).toHaveBeenCalledWith("keep\tthis\nreplace\uFFFD\uFFFD\uFFFDthese");
   });
 
-  it("shortens the displayed cwd without changing executable command text", () => {
+  it("shortens the displayed cwd without changing executable command text", async () => {
     const copyText = vi.fn(async () => undefined);
     Object.defineProperty(window, "pwragent", {
       configurable: true,
@@ -646,10 +669,107 @@ describe("TranscriptCommandOutput", () => {
       />,
     );
 
-    expect(screen.getByText(".")).toHaveAttribute("title", "/repo/worktree");
+    expect(screen.getByTitle("/repo/worktree")).toHaveTextContent(".");
     expect(screen.getByText(`$ ${command}`)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: "Copy command" }));
+    const copyButton = screen.getByRole("button", { name: "Copy command" });
+    fireEvent.click(copyButton);
+    await waitFor(() => {
+      expect(copyButton).toHaveAttribute("data-copied", "true");
+    });
     expect(copyText).toHaveBeenCalledWith(command);
+  });
+
+  it("uses compact hover-revealed TranscriptCopyButton icons with copied feedback across file and shell cards", async () => {
+    const copyText = vi.fn(async () => undefined);
+    render(
+      <TranscriptCommandOutput
+        desktopApi={{ copyText }}
+        directoryPaths={["/repo"]}
+        detail={{
+          id: "cmd-compact-copy",
+          kind: "command",
+          label: "pnpm test",
+          status: "completed",
+          command: {
+            cwd: "/repo/apps/desktop/src/renderer/src/features/thread-detail",
+            displayCommand: "pnpm test",
+            output: "\u001b[32mPASS\u001b[0m",
+          },
+        }}
+      />,
+    );
+
+    const copyCommand = screen.getByRole("button", { name: "Copy command" });
+    const copyOutput = screen.getByRole("button", { name: "Copy output" });
+    expect(copyCommand).toHaveClass("transcript-copy-button", "transcript-copy-button--command");
+    expect(copyOutput).toHaveClass("transcript-copy-button", "transcript-copy-button--command");
+    // Icon-only affordances: no verbose text pills cluttering the pane headers.
+    expect(copyCommand.textContent).toBe("");
+    expect(copyOutput.textContent).toBe("");
+
+    fireEvent.click(copyOutput);
+    await waitFor(() => {
+      expect(copyOutput).toHaveAttribute("data-copied", "true");
+      expect(copyOutput).toHaveAttribute("aria-label", "Copied output");
+    });
+    expect(copyText).toHaveBeenCalledWith("PASS");
+  });
+
+  it("splits long file-read paths and cwds into lossless LTR flex middle-elision spans", () => {
+    const longPath =
+      "/repo/apps/desktop/src/renderer/src/features/thread-detail/顧客請求書照合処理の統合テストケース検証スクリプト_2026.test.tsx";
+    const { container } = render(
+      <TranscriptCommandOutput
+        directoryPaths={["/repo"]}
+        detail={{
+          id: "read-long-cjk",
+          kind: "read",
+          label: "Read file",
+          path: longPath,
+          status: "completed",
+          command: {
+            source: "tool",
+            rawCommand: "read_file",
+            displayCommand: longPath,
+            output: "export const ok = true;",
+          },
+        }}
+      />,
+    );
+
+    const pathEl = container.querySelector<HTMLElement>(".transcript-command__file-path");
+    expect(pathEl).toHaveClass("transcript-path-elide");
+    expect(pathEl).toHaveAttribute("dir", "ltr");
+    expect(pathEl).toHaveAttribute("title", longPath);
+    expect(pathEl?.textContent).toBe(
+      "apps/desktop/src/renderer/src/features/thread-detail/顧客請求書照合処理の統合テストケース検証スクリプト_2026.test.tsx",
+    );
+    expect(pathEl?.querySelector(".transcript-path-elide__head .transcript-path-elide__dir")?.textContent).toBe(
+      "apps/desktop/src/renderer/src/features/thread-detail/",
+    );
+    expect(pathEl?.querySelector(".transcript-path-elide__head .transcript-path-elide__name")?.textContent).toBeTruthy();
+    expect(pathEl?.querySelector(".transcript-path-elide__tail .transcript-path-elide__name")?.textContent?.endsWith(".test.tsx")).toBe(true);
+  });
+
+  it("pins CSS contracts for hover-revealed copy buttons, flex path elision, non-wrapping counts, and bidi isolation", () => {
+    expect(cssRuleBody(".transcript-copy-button")).toMatch(/opacity:\s*0;/);
+    expect(cssRuleBody(".transcript-copy-button--command")).toMatch(/width:\s*24px;/);
+    expect(cssRuleBody(".transcript-copy-button--command")).toMatch(/height:\s*24px;/);
+
+    expect(cssRuleBody(".transcript-path-elide")).toMatch(/direction:\s*ltr;/);
+    expect(cssRuleBody(".transcript-path-elide")).toMatch(/unicode-bidi:\s*isolate;/);
+    expect(cssRuleBody(".transcript-path-elide__head")).toMatch(/flex:\s*0 1 auto;/);
+    const tail = cssRuleBody(".transcript-path-elide__tail");
+    expect(tail).toMatch(/flex:\s*0 0 auto;/);
+    expect(tail).toMatch(/max-width:\s*100%;/);
+    expect(tail).toMatch(/text-overflow:\s*ellipsis;/);
+
+    expect(cssRuleBody(".transcript-command__pane-count")).toMatch(/white-space:\s*nowrap;/);
+    expect(cssRuleBody(".transcript-command__pane-label")).toMatch(/white-space:\s*nowrap;/);
+    expect(cssRuleBody(".transcript-command__status")).toMatch(/white-space:\s*nowrap;/);
+
+    expect(cssRuleBody(".transcript-activity__path")).toMatch(/unicode-bidi:\s*isolate;/);
+    expect(cssRuleBody(".transcript-activity__suffix")).toMatch(/unicode-bidi:\s*isolate;/);
   });
 });

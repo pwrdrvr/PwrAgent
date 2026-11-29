@@ -1,4 +1,4 @@
-import { memo, useId, useState } from "react";
+import { Fragment, memo, useId, useState } from "react";
 import { useTranscriptActivityDetails } from "../../lib/useTranscriptActivityDetails";
 import { transcriptImageUnavailableReason } from "@pwragent/shared/transcript-image-sources";
 import type {
@@ -15,6 +15,8 @@ import type { DesktopApi } from "../../lib/desktop-api";
 import type { ThreadLinkSource } from "../../lib/thread-links";
 import { formatBrowserUrlDisplay } from "@pwragent/shared/codex-browser-use";
 import {
+  containsRtlOrBidi,
+  elideActivityDisplayPath,
   formatActivityText,
   parseActivityPathLabel,
   type ActivityPathLabelParts,
@@ -532,20 +534,76 @@ function ActivityLabelText(props: {
     return <span className={props.className}>{props.text}</span>;
   }
   const { verb, dirPrefix, fileName, fullPath, suffix } = props.parts;
+  const display = elideActivityDisplayPath(dirPrefix, fileName);
+  const isolateSegments = containsRtlOrBidi(display.dirPrefix) || containsRtlOrBidi(display.fileName);
   return (
     <span className={props.className} title={fullPath}>
       <span className="transcript-activity__verb">{verb}</span>
       {" "}
-      <span className="transcript-activity__path">
-        {dirPrefix ? (
-          <span className="transcript-activity__path-dir">{dirPrefix}</span>
+      <span className="transcript-activity__path" dir="ltr">
+        {display.dirPrefix ? (
+          <span className="transcript-activity__path-dir">
+            {renderPathSegmentsWithBreaks(display.dirPrefix, isolateSegments)}
+          </span>
         ) : null}
-        <span className="transcript-activity__path-name">{fileName}</span>
+        <span className="transcript-activity__path-name">
+          {isolateSegments ? renderBidiSafeFileName(display.fileName) : display.fileName}
+        </span>
       </span>
       {suffix ? (
-        <span className="transcript-activity__suffix">{suffix}</span>
+        <span className="transcript-activity__suffix" dir="ltr">
+          {suffix}
+        </span>
       ) : null}
     </span>
+  );
+}
+
+/**
+ * Splits a directory prefix on `/` and `\` to insert `<wbr />` break
+ * opportunities right after separators (preventing ugly mid-filename wraps on
+ * narrow panes) and wraps individual segments in `<bdi>` when RTL/bidi text is
+ * present so mixed-direction paths keep their logical directory order.
+ */
+function renderPathSegmentsWithBreaks(dirPrefix: string, isolateSegments: boolean) {
+  const parts = dirPrefix.split(/([\\/])/);
+  return parts.map((part, index) => {
+    if (!part) {
+      return null;
+    }
+    if (part === "/" || part === "\\") {
+      return (
+        <Fragment key={index}>
+          {part}
+          <wbr />
+        </Fragment>
+      );
+    }
+    return isolateSegments ? (
+      <bdi key={index}>{part}</bdi>
+    ) : (
+      <Fragment key={index}>{part}</Fragment>
+    );
+  });
+}
+
+/**
+ * Isolates an RTL filename stem separately from its ASCII extension (e.g.
+ * `تقرير_مالي_2026` + `.md`) inside a `dir="ltr"` path so the Arabic/Hebrew
+ * stem reads naturally RTL without flipping `.md` to the left edge.
+ */
+function renderBidiSafeFileName(fileName: string) {
+  const extMatch = /(?<=[^.])((?:\.[a-zA-Z0-9_-]{1,8}){1,2}[\\/]?)$/.exec(fileName);
+  if (!extMatch) {
+    return <bdi>{fileName}</bdi>;
+  }
+  const stem = fileName.slice(0, extMatch.index);
+  const ext = extMatch[1]!;
+  return (
+    <>
+      <bdi>{stem}</bdi>
+      <span dir="ltr">{ext}</span>
+    </>
   );
 }
 

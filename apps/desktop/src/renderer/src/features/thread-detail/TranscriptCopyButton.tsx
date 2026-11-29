@@ -13,15 +13,19 @@ type TranscriptCopyButtonProps = {
   // only rendered on click.
   html?: () => string;
   label: string;
-  text: string;
+  // Accepts a lazy getter so large command outputs only strip/sanitize on click.
+  text: string | (() => string);
 };
 
 export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
   const [copied, setCopied] = useState(false);
+  const mountedRef = useRef(true);
   const resetTimerRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       if (resetTimerRef.current) {
         window.clearTimeout(resetTimerRef.current);
       }
@@ -37,11 +41,17 @@ export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
     event.stopPropagation();
     void copyWithOptionalHtml(props)
       .then(() => {
+        if (!mountedRef.current) {
+          return;
+        }
         if (resetTimerRef.current) {
           window.clearTimeout(resetTimerRef.current);
         }
         setCopied(true);
         resetTimerRef.current = window.setTimeout(() => {
+          if (!mountedRef.current) {
+            return;
+          }
           setCopied(false);
           resetTimerRef.current = undefined;
         }, 1400);
@@ -89,6 +99,7 @@ export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
 async function copyWithOptionalHtml(
   props: Pick<TranscriptCopyButtonProps, "desktopApi" | "html" | "text">,
 ): Promise<void> {
+  const text = typeof props.text === "function" ? props.text() : props.text;
   if (props.html) {
     let html: string | undefined;
     try {
@@ -97,10 +108,10 @@ async function copyWithOptionalHtml(
       // Fall back to the plain-text copy path below.
     }
     if (html !== undefined) {
-      await copyTextWithHtml(props.text, html, props.desktopApi);
+      await copyTextWithHtml(text, html, props.desktopApi);
       return;
     }
   }
 
-  await copyText(props.text, props.desktopApi);
+  await copyText(text, props.desktopApi);
 }
