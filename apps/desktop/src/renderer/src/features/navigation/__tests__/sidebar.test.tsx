@@ -4687,7 +4687,7 @@ describe("Sidebar", () => {
       expect(review).toHaveAttribute("data-zero", "true");
     });
 
-    it("re-pins the scanner to the shared animation epoch when the count leaves zero", () => {
+    it("re-pins the scanner to the shared animation epoch when the count leaves zero", async () => {
       // Every thinking scanner in the app is pinned to one document-timeline
       // origin on mount (ThinkingScanner.tsx, PR #1187) so no two sweeping
       // bars are ever visibly out of phase. The zero state must therefore be
@@ -4729,6 +4729,7 @@ describe("Sidebar", () => {
         });
 
         const view = render(<Sidebar {...sidebarProps([idle])} />);
+        await Promise.resolve();
 
         const zeroTab = screen.getByRole("tab", { name: /^Attention,/ });
         expect(
@@ -4739,6 +4740,7 @@ describe("Sidebar", () => {
 
         // 0 -> 1: the scanner must MOUNT here, which is what runs the sync ref.
         view.rerender(<Sidebar {...sidebarProps([busy])} />);
+        await Promise.resolve();
 
         const liveTab = screen.getByRole("tab", { name: /^Attention,/ });
         expect(liveTab.querySelector(".thinking-scanner")).not.toBeNull();
