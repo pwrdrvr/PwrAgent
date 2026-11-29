@@ -500,6 +500,7 @@ export class AcpSessionReplayNormalizer {
   private currentTurnStartedAt?: number;
   private activeAssistantMessageId?: string;
   private activeReasoningId?: string;
+  private activeReasoningEntry?: AppServerThreadReasoningEntry;
   private currentResponseReasoningId?: string;
   private activeReasoningChunkBoundary = false;
   private activeStreamStartMs?: number;
@@ -901,6 +902,7 @@ export class AcpSessionReplayNormalizer {
     this.currentTurnStartedAt = undefined;
     this.activeAssistantMessageId = undefined;
     this.activeReasoningId = undefined;
+    this.activeReasoningEntry = undefined;
     this.currentResponseReasoningId = undefined;
     this.activeReasoningChunkBoundary = false;
     this.activeStreamStartMs = undefined;
@@ -1805,7 +1807,12 @@ export class AcpSessionReplayNormalizer {
     this.activeReasoningId = id;
 
     const existingIndex = this.typedEntryIndexes.get(`reasoning:${id}`);
-    const existing = existingIndex === undefined ? undefined : this.entries[existingIndex];
+    const existing =
+      this.activeReasoningEntry?.id === id
+        ? this.activeReasoningEntry
+        : existingIndex === undefined
+          ? undefined
+          : this.entries[existingIndex];
     if (existing?.type === "reasoning" && existingIndex !== undefined) {
       const reopened = existing.status === "completed";
       const content = [...existing.content];
@@ -1831,6 +1838,7 @@ export class AcpSessionReplayNormalizer {
         content,
       };
       this.entries[existingIndex] = updated;
+      this.activeReasoningEntry = updated;
       this.lastAppliedReasoningDelta = {
         itemId: id,
         contentIndex,
@@ -1862,6 +1870,7 @@ export class AcpSessionReplayNormalizer {
     } else {
       this.appendEntry(created);
     }
+    this.activeReasoningEntry = created;
     this.lastAppliedReasoningDelta = {
       itemId: id,
       contentIndex: 0,
@@ -1929,7 +1938,9 @@ export class AcpSessionReplayNormalizer {
     options: { keepResponseReasoning: boolean },
   ): void {
     const id = this.activeReasoningId;
+    const cached = this.activeReasoningEntry;
     this.activeReasoningId = undefined;
+    this.activeReasoningEntry = undefined;
     if (!options.keepResponseReasoning) {
       this.currentResponseReasoningId = undefined;
       this.activeReasoningChunkBoundary = false;
@@ -1940,7 +1951,12 @@ export class AcpSessionReplayNormalizer {
       return;
     }
     const index = this.typedEntryIndexes.get(`reasoning:${id}`);
-    const existing = index === undefined ? undefined : this.entries[index];
+    const existing =
+      cached?.id === id
+        ? cached
+        : index === undefined
+          ? undefined
+          : this.entries[index];
     if (existing?.type !== "reasoning" || index === undefined) {
       return;
     }
@@ -2935,6 +2951,9 @@ export class AcpSessionReplayNormalizer {
             : {}),
         },
       };
+      if (this.activeReasoningEntry?.id === entry.id) {
+        this.activeReasoningEntry = undefined;
+      }
     }
   }
 }
