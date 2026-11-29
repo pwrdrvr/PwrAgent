@@ -14,6 +14,7 @@ import {
   elideMiddleByColumns,
   formatActivityText,
   parseActivityPathLabel,
+  splitBidiSafeFileName,
   splitDisplayPath,
   splitDisplayPathForFlexElision,
 } from "../activity-path-display";
@@ -614,5 +615,21 @@ describe("formatActivityText", () => {
       ),
       { numRuns: 100 },
     );
+  });
+
+  it("splits bidi-safe filenames and trailing-slash directories without flipping slashes", () => {
+    expect(splitBidiSafeFileName("ملف_2026.md")).toEqual({ stem: "ملف_2026", ltrSuffix: ".md" });
+    expect(splitBidiSafeFileName("تقرير/")).toEqual({ stem: "تقرير", ltrSuffix: "/" });
+    expect(splitBidiSafeFileName("تقرير\\")).toEqual({ stem: "تقرير", ltrSuffix: "\\" });
+    expect(splitBidiSafeFileName("تقرير")).toEqual({ stem: "تقرير", ltrSuffix: "" });
+
+    // Non-ASCII workspace path embedded inside a delimiter-heavy command label still matches NFD/NFC.
+    const rootNfc = "/Users/caf\u00e9/project";
+    const fileNfc = `${rootNfc}/src/app.ts`;
+    const fileNfd = `/Users/cafe\u0301/project/src/app.ts`;
+    const noisyCommand = `${"{\"k\":\"v\"} ".repeat(60)}${fileNfd} --flag`;
+    expect(
+      formatActivityText(noisyCommand, [{ id: "d", kind: "read", label: "Read app.ts", path: fileNfc }], [rootNfc]),
+    ).toBe(`${"{\"k\":\"v\"} ".repeat(60)}src/app.ts --flag`);
   });
 });

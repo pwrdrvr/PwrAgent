@@ -691,7 +691,8 @@ describe("TranscriptActivity", () => {
     expect(container.querySelector(".transcript-activity__detail-toggle")).toBeNull();
     expect(screen.getByRole("table", { name: "Edited ipc.ts diff" })).toBeInTheDocument();
     expect(screen.getByText(/GROK_SETUP_CHANNEL/)).toBeInTheDocument();
-    // Compact diff does not repeat the raw worktree path or a second set of diff stats.
+    // Main-transcript diff hides redundant header/stats without collapsing fixed line-number gutters.
+    expect(container.querySelector(".transcript-diff")).not.toHaveClass("transcript-diff--compact");
     expect(container.querySelector(".transcript-diff__path")).toBeNull();
     expect(container.querySelector(".transcript-diff__toolbar")).toBeNull();
   });
@@ -786,7 +787,31 @@ describe("TranscriptActivity", () => {
 
     fireEvent.click(firstFileToggle);
     expect(screen.getByRole("table", { name: "Edited ipc.ts diff" })).toBeInTheDocument();
+    expect(container.querySelector(".transcript-diff")).not.toHaveClass("transcript-diff--compact");
     expect(container.querySelector(".transcript-diff__path")).toBeNull();
     expect(container.querySelector(".transcript-diff__toolbar")).toBeNull();
+  });
+
+  it("keeps trailing slashes outside <bdi> on RTL directory labels without extensions", () => {
+    const { container } = render(
+      <TranscriptActivity
+        directoryPaths={["/repo"]}
+        entry={{
+          type: "activity",
+          id: "rtl-dir",
+          summary: "Listed /external/مشاريع/تقرير/",
+          details: [{
+            id: "rtl-dir:detail",
+            kind: "read",
+            label: "Listed /external/مشاريع/تقرير/",
+            path: "/external/مشاريع/تقرير/",
+          }],
+        }}
+      />,
+    );
+
+    const nameEl = container.querySelector(".transcript-activity__path-name");
+    expect(nameEl?.querySelector("bdi")?.textContent).toBe("تقرير");
+    expect(nameEl?.querySelector("span[dir='ltr']")?.textContent).toBe("/");
   });
 });

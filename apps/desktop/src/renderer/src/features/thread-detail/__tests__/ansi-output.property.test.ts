@@ -277,4 +277,73 @@ describe("ansi-output", () => {
       { numRuns: 80 },
     );
   });
+
+  it("does not emit a phantom blank line or undercount remaining lines when maxChars cuts at a line start", () => {
+    for (const raw of [
+      "abcd\nefgh\nijkl\nmnop",
+      "\u001b[32mabcd\u001b[0m\n\u001b[31mefgh\u001b[0m\nijkl\nmnop",
+    ]) {
+      // Exact line-boundary exhaustion (`4 + 1 === 5`): line 2 cannot fit any char.
+      const exactBoundary = buildAnsiOutputPreview(raw, {
+        isExpanded: false,
+        previewLineLimit: 2,
+        minOmittedLines: 2,
+        previewCharLimit: 5,
+      });
+      expect(exactBoundary.isTruncated).toBe(true);
+      expect(exactBoundary.lines).toHaveLength(1);
+      expect(exactBoundary.lines[0]?.map((s) => s.text).join("")).toBe("abcd");
+      expect(exactBoundary.omittedNote).toContain("3 more lines");
+    }
+
+    for (const raw of [
+      "abcd\n𠮷efgh\nijkl\nmnop",
+      "\u001b[32mabcd\u001b[0m\n\u001b[31m𠮷efgh\u001b[0m\nijkl\nmnop",
+    ]) {
+      // Remaining budget is 1 UTF-16 code unit before a 2-code-unit surrogate pair.
+      const subGrapheme = buildAnsiOutputPreview(raw, {
+        isExpanded: false,
+        previewLineLimit: 2,
+        minOmittedLines: 2,
+        previewCharLimit: 6,
+      });
+      expect(subGrapheme.isTruncated).toBe(true);
+      expect(subGrapheme.lines).toHaveLength(1);
+      expect(subGrapheme.lines[0]?.map((s) => s.text).join("")).toBe("abcd");
+      expect(subGrapheme.omittedNote).toContain("3 more lines");
+
+      // Non-line-limited char truncation also rolls back the opening newline.
+      const charOnly = buildAnsiOutputPreview("abcd\n𠮷efgh", {
+        isExpanded: false,
+        previewLineLimit: 16,
+        minOmittedLines: 4,
+        previewCharLimit: 6,
+      });
+      expect(charOnly.isTruncated).toBe(true);
+      expect(charOnly.lines).toHaveLength(1);
+      expect(charOnly.omittedNote).toBe("... 7 characters omitted");
+    }
+
+    // Property: truncating non-empty multi-line outputs under maxChars never ends in a phantom empty line.
+    const nonEmptyLine = fc.constantFrom("abcd", "𠮷xy", "日本語", "e\u0301z", "hello");
+    fc.assert(
+      fc.property(
+        fc.array(nonEmptyLine, { minLength: 2, maxLength: 6 }),
+        fc.integer({ min: 4, max: 20 }),
+        fc.boolean(),
+        (linesInput, maxChars, withAnsi) => {
+          const raw = withAnsi
+            ? linesInput.map((line) => `\u001b[32m${line}\u001b[0m`).join("\n")
+            : linesInput.join("\n");
+          const parsed = parseAnsiLines(raw, { maxChars });
+          expect(parsed.length).toBeGreaterThanOrEqual(1);
+          if (parsed.length > 1) {
+            const lastText = parsed[parsed.length - 1]!.map((seg) => seg.text).join("");
+            expect(lastText.length).toBeGreaterThan(0);
+          }
+        },
+      ),
+      { numRuns: 80 },
+    );
+  });
 });

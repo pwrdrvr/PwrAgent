@@ -9,10 +9,14 @@ type TranscriptDiffProps = {
   detail: AppServerThreadActivityDetail;
   directoryPaths?: string[];
   /**
-   * When the parent already shows the file path and additions/removals
-   * stats (e.g. the LiveWorkRail's expanded file row), pass `true` to
-   * hide the redundant `transcript-diff__path` + stats in the diff
-   * header.
+   * When the parent already shows the file path and additions/removals stats,
+   * hide the redundant `transcript-diff__path` + stats header while keeping the
+   * main-transcript diff's fixed line-number columns aligned.
+   */
+  hideHeader?: boolean;
+  /**
+   * Narrow-rail mode (LiveWorkRail / EditsPanel): hides the redundant header
+   * and shrinks line-number gutters to `max-content` for narrow panes.
    */
   compact?: boolean;
 };
@@ -111,6 +115,7 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
     return null;
   }
 
+  const hideHeader = Boolean(props.hideHeader || props.compact);
   const displayPath = props.detail.path
     ? formatPathRelativeToDirectories(props.detail.path, props.directoryPaths)
     : undefined;
@@ -118,7 +123,7 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
   if (omittedReason) {
     return (
       <div className="transcript-diff transcript-diff--omitted">
-        {displayPath && !props.compact ? (
+        {displayPath && !hideHeader ? (
           <p className="transcript-diff__path" title={props.detail.path}>
             {displayPath}
           </p>
@@ -131,7 +136,7 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
   if (fetchedDiff.loading && fetchedDiff.refKey === diffRefKey) {
     return (
       <div className="transcript-diff transcript-diff--omitted">
-        {displayPath && !props.compact ? (
+        {displayPath && !hideHeader ? (
           <p className="transcript-diff__path" title={props.detail.path}>
             {displayPath}
           </p>
@@ -147,13 +152,13 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
 
   return (
     <div className={`transcript-diff${props.compact ? " transcript-diff--compact" : ""}`}>
-      {displayPath && !props.compact ? (
+      {displayPath && !hideHeader ? (
         <p className="transcript-diff__path" title={props.detail.path}>
           {displayPath}
         </p>
       ) : null}
 
-      {!props.compact ? (
+      {!hideHeader ? (
         <div className="transcript-diff__toolbar">
           <div className="transcript-diff__stats" aria-label="Diff summary">
             <span className="transcript-diff__stat transcript-diff__stat--removed">

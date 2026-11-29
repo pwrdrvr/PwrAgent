@@ -374,8 +374,17 @@ function parseAnsiLinesDetailed(
       if (maxChars !== undefined && emittedChars + segmentText.length > maxChars) {
         const remaining = maxChars - emittedChars;
         segmentText = remaining > 0 ? graphemePrefix(segmentText, remaining) : "";
-        appendSegment(lines[lines.length - 1]!, segmentText, frozenStyle);
-        emittedChars += segmentText.length;
+        const currentLine = lines[lines.length - 1]!;
+        if (segmentText.length > 0) {
+          appendSegment(currentLine, segmentText, frozenStyle);
+          emittedChars += segmentText.length;
+        } else if (currentLine.length === 0 && lines.length > 1) {
+          // A newly opened non-empty line could not fit even its first grapheme
+          // cluster; pop the phantom blank line and roll back its opening newline
+          // so remaining-line and omitted-char counts stay exact.
+          lines.pop();
+          emittedChars = Math.max(0, emittedChars - 1);
+        }
         truncatedByChars = true;
         return;
       }
@@ -472,8 +481,14 @@ function parsePlainTextLinesDetailed(
     if (maxChars !== undefined && emittedChars + text.length > maxChars) {
       const remaining = maxChars - emittedChars;
       text = remaining > 0 ? graphemePrefix(text, remaining) : "";
-      lines.push(text ? [{ text }] : []);
-      emittedChars += text.length;
+      if (text.length > 0 || lines.length === 0) {
+        lines.push(text ? [{ text }] : []);
+        emittedChars += text.length;
+      } else {
+        // Roll back the opening newline of this unfittable line so we do not
+        // emit a phantom blank line or undercount omitted lines.
+        emittedChars = Math.max(0, emittedChars - 1);
+      }
       return {
         lines,
         emittedChars,

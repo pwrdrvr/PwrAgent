@@ -752,6 +752,38 @@ describe("TranscriptCommandOutput", () => {
     expect(pathEl?.querySelector(".transcript-path-elide__tail .transcript-path-elide__name")?.textContent?.endsWith(".test.tsx")).toBe(true);
   });
 
+  it("isolates RTL directory segments and keeps extensions LTR inside FlexElidedPath headers", () => {
+    const rtlPath = "/repo/مشاريع/تقرير/ملف_2026.md";
+    const { container } = render(
+      <TranscriptCommandOutput
+        directoryPaths={["/repo"]}
+        detail={{
+          id: "read-rtl",
+          kind: "read",
+          label: "Read ملف_2026.md",
+          path: rtlPath,
+          status: "completed",
+          command: {
+            source: "tool",
+            rawCommand: "read_file",
+            displayCommand: rtlPath,
+            output: "# تقرير",
+          },
+        }}
+      />,
+    );
+
+    const pathEl = container.querySelector<HTMLElement>(".transcript-command__file-path");
+    expect(pathEl).toHaveAttribute("dir", "ltr");
+    const headDirBdis = Array.from(
+      pathEl?.querySelectorAll(".transcript-path-elide__head .transcript-path-elide__dir bdi") ?? [],
+    ).map((el) => el.textContent);
+    expect(headDirBdis).toEqual(["مشاريع", "تقرير"]);
+    const tailName = pathEl?.querySelector(".transcript-path-elide__tail .transcript-path-elide__name");
+    expect(tailName?.querySelector("bdi")?.textContent).toBe("ملف_2026");
+    expect(tailName?.querySelector("span[dir='ltr']")?.textContent).toBe(".md");
+  });
+
   it("pins CSS contracts for hover-revealed copy buttons, flex path elision, non-wrapping counts, and bidi isolation", () => {
     expect(cssRuleBody(".transcript-copy-button")).toMatch(/opacity:\s*0;/);
     expect(cssRuleBody(".transcript-copy-button--command")).toMatch(/width:\s*24px;/);

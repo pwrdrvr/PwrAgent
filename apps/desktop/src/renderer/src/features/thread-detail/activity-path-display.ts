@@ -3,7 +3,7 @@ import {
   formatPathRelativeToDirectories,
   isWindowsFilesystemPath,
 } from "@pwragent/shared/path-display";
-import { splitGraphemes } from "@pwragent/shared/text-graphemes";
+import { iterateGraphemes, splitGraphemes } from "@pwragent/shared/text-graphemes";
 
 export type ActivityPathLabelParts = {
   verb: string;
@@ -122,13 +122,19 @@ export function formatActivityText(
   }
   const paths = [...candidateMap.values()]
     .sort((left, right) => right.matchPath.length - left.matchPath.length)
-    .map((entry) => ({
-      ...entry,
-      hasNonAscii: hasNonAscii(entry.matchPath),
-      targetClusters: hasNonAscii(entry.matchPath) || entry.windows
-        ? splitGraphemes(entry.matchPath)
-        : undefined,
-    }));
+    .map((entry) => {
+      const entryHasNonAscii = hasNonAscii(entry.matchPath);
+      const targetNormalizedClusters = entryHasNonAscii || entry.windows
+        ? splitGraphemes(entry.matchPath).map((cluster) =>
+            normalizePathCluster(cluster, entry.windows),
+          )
+        : undefined;
+      return {
+        ...entry,
+        hasNonAscii: entryHasNonAscii,
+        targetNormalizedClusters,
+      };
+    });
   const windowsMatchText = windowsText ?? text;
   const textHasNonAscii = hasNonAscii(text);
   let displayText = "";
@@ -146,7 +152,7 @@ export function formatActivityText(
           path.matchPath,
           path.windows,
           textHasNonAscii || path.hasNonAscii,
-          path.targetClusters,
+          path.targetNormalizedClusters,
         );
         if (len > 0 && isPathTextBoundary(text[cursor + len], "after")) {
           matchedPath = path;
@@ -429,6 +435,32 @@ export function containsRtlOrBidi(value: string): boolean {
   return RTL_OR_BIDI_PATTERN.test(value);
 }
 
+/**
+ * Splits a filename (or trailing-slash directory leaf) into its stem and any
+ * trailing ASCII extension and/or path separator(s) so RTL stems can be
+ * isolated inside `<bdi>` while keeping `.md` or `/` anchored on the right.
+ */
+export function splitBidiSafeFileName(fileName: string): {
+  stem: string;
+  ltrSuffix: string;
+} {
+  const extMatch = /(?<=[^.])((?:\.[a-zA-Z0-9_-]{1,8}){1,2}[\\/]*)$/.exec(fileName);
+  if (extMatch) {
+    return {
+      stem: fileName.slice(0, extMatch.index),
+      ltrSuffix: extMatch[1]!,
+    };
+  }
+  const trailingSepMatch = /^(.+?)([\\/]+)$/.exec(fileName);
+  if (trailingSepMatch) {
+    return {
+      stem: trailingSepMatch[1]!,
+      ltrSuffix: trailingSepMatch[2]!,
+    };
+  }
+  return { stem: fileName, ltrSuffix: "" };
+}
+
 function elideDirectoryPrefixByColumns(dirPrefix: string, maxColumns: number): string {
   if (displayTextColumns(dirPrefix) <= maxColumns) {
     return dirPrefix;
@@ -568,7 +600,7 @@ function matchPathPrefixAt(
   target: string,
   caseInsensitive: boolean,
   unicodeAware: boolean,
-  precomputedTargetClusters?: string[],
+  precomputedTargetNormalizedClusters?: string[],
 ): number {
   if (!target) {
     return -1;
@@ -588,26 +620,51 @@ function matchPathPrefixAt(
     return target.length;
   }
 
-  const targetClusters = precomputedTargetClusters ?? splitGraphemes(target);
-  // Bound the slice scanned so embedded path matching stays linear in `text`
-  // even on very long non-ASCII command labels: an NFD cluster expands at most
-  // a few code units relative to NFC.
-  const maxWindow = Math.min(text.length - offset, target.length * 4 + 16);
-  const textClusters = splitGraphemes(text.slice(offset, offset + maxWindow));
-  if (textClusters.length < targetClusters.length) {
+  const targetNormalizedClusters = precomputedTargetNormalizedClusters
+    ?? splitGraphemes(target).map((cluster) =>
+      normalizePathCluster(cluster, caseInsensitive),
+    );
+  const firstTarget = targetNormalizedClusters[0];
+  if (!firstTarget) {
     return -1;
   }
 
+  // O(1) fast-reject before slicing or invoking `Intl.Segmenter`: when the
+  // target begins with a single ASCII code unit and `text` at `offset` (plus
+  // its immediate successor, if any) is pure ASCII, cluster 0 in `text` is
+  // guaranteed to be `text[offset]` verbatim with no combining marks.
+  if (firstTarget.length === 1 && firstTarget.charCodeAt(0) < 0x80) {
+    const textCode = text.charCodeAt(offset);
+    if (
+      textCode < 0x80
+      && (offset + 1 >= text.length || text.charCodeAt(offset + 1) < 0x80)
+    ) {
+      const normalizedTextCode =
+        caseInsensitive && textCode >= 0x41 && textCode <= 0x5a
+          ? textCode + 0x20
+          : textCode;
+      if (normalizedTextCode !== firstTarget.charCodeAt(0)) {
+        return -1;
+      }
+    }
+  }
+
+  // Bound the slice scanned and iterate `Intl.Segmenter` lazily so mismatches
+  // stop at cluster 0 instead of materializing the full lookahead window.
+  const maxWindow = Math.min(text.length - offset, target.length * 4 + 16);
+  let index = 0;
   let consumedUtf16 = 0;
-  for (let index = 0; index < targetClusters.length; index += 1) {
-    const left = normalizePathCluster(textClusters[index]!, caseInsensitive);
-    const right = normalizePathCluster(targetClusters[index]!, caseInsensitive);
-    if (left !== right) {
+  for (const cluster of iterateGraphemes(text.slice(offset, offset + maxWindow))) {
+    if (normalizePathCluster(cluster, caseInsensitive) !== targetNormalizedClusters[index]) {
       return -1;
     }
-    consumedUtf16 += textClusters[index]!.length;
+    consumedUtf16 += cluster.length;
+    index += 1;
+    if (index === targetNormalizedClusters.length) {
+      return consumedUtf16;
+    }
   }
-  return consumedUtf16;
+  return -1;
 }
 
 function normalizePathCluster(cluster: string, caseInsensitive: boolean): string {

@@ -17,7 +17,11 @@ import {
   type ResolvedThreadLink,
   type ThreadLinkSource,
 } from "../../lib/thread-links";
-import { splitDisplayPathForFlexElision } from "./activity-path-display";
+import {
+  containsRtlOrBidi,
+  splitBidiSafeFileName,
+  splitDisplayPathForFlexElision,
+} from "./activity-path-display";
 import {
   ansiStyleToCss,
   buildAnsiOutputPreview,
@@ -748,6 +752,7 @@ function FlexElidedPath(props: {
   const parts = splitDisplayPathForFlexElision(props.displayPath);
   const hasHead = Boolean(parts.headDir || parts.headName);
   const hasTail = Boolean(parts.tailSep || parts.tailName);
+  const isolateRtl = containsRtlOrBidi(props.displayPath);
   return (
     <span
       className={`transcript-path-elide ${props.className}`}
@@ -757,10 +762,18 @@ function FlexElidedPath(props: {
       {hasHead ? (
         <span className="transcript-path-elide__head">
           {parts.headDir ? (
-            <span className="transcript-path-elide__dir">{parts.headDir}</span>
+            <span className="transcript-path-elide__dir">
+              {isolateRtl ? renderIsolatedPathSegments(parts.headDir) : parts.headDir}
+            </span>
           ) : null}
           {parts.headName ? (
-            <span className="transcript-path-elide__name">{parts.headName}</span>
+            <span className="transcript-path-elide__name">
+              {isolateRtl && containsRtlOrBidi(parts.headName) ? (
+                <bdi>{parts.headName}</bdi>
+              ) : (
+                parts.headName
+              )}
+            </span>
           ) : null}
         </span>
       ) : null}
@@ -770,11 +783,40 @@ function FlexElidedPath(props: {
             <span className="transcript-path-elide__dir">{parts.tailSep}</span>
           ) : null}
           {parts.tailName ? (
-            <span className="transcript-path-elide__name">{parts.tailName}</span>
+            <span className="transcript-path-elide__name">
+              {isolateRtl && containsRtlOrBidi(parts.tailName)
+                ? renderIsolatedFileName(parts.tailName)
+                : parts.tailName}
+            </span>
           ) : null}
         </span>
       ) : null}
     </span>
+  );
+}
+
+function renderIsolatedPathSegments(text: string) {
+  return text.split(/([\\/])/).map((part, index) => {
+    if (!part) {
+      return null;
+    }
+    if (part === "/" || part === "\\") {
+      return <Fragment key={index}>{part}</Fragment>;
+    }
+    return <bdi key={index}>{part}</bdi>;
+  });
+}
+
+function renderIsolatedFileName(fileName: string) {
+  const { stem, ltrSuffix } = splitBidiSafeFileName(fileName);
+  if (!ltrSuffix) {
+    return <bdi>{stem}</bdi>;
+  }
+  return (
+    <>
+      <bdi>{stem}</bdi>
+      <span dir="ltr">{ltrSuffix}</span>
+    </>
   );
 }
 

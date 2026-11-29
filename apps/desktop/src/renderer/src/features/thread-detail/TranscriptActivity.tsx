@@ -19,6 +19,7 @@ import {
   elideActivityDisplayPath,
   formatActivityText,
   parseActivityPathLabel,
+  splitBidiSafeFileName,
   type ActivityPathLabelParts,
 } from "./activity-path-display";
 import { buildBrowserUsePresentation } from "./codex-browser-completion";
@@ -349,7 +350,7 @@ function renderActivityDetails(params: {
       <div id={detailsId} className="transcript-activity__detail-body">
         {directDetail.fileDiff ? (
           <TranscriptDiff
-            compact
+            hideHeader
             detail={directDetail}
             directoryPaths={props.directoryPaths}
           />
@@ -546,7 +547,7 @@ function TranscriptActivityDetailRow(props: {
         <div id={nestedId} className="transcript-activity__detail-body">
           {detail.fileDiff ? (
             <TranscriptDiff
-              compact
+              hideHeader
               detail={detail}
               directoryPaths={props.directoryPaths}
             />
@@ -636,16 +637,14 @@ function renderPathSegmentsWithBreaks(dirPrefix: string, isolateSegments: boolea
  * stem reads naturally RTL without flipping `.md` to the left edge.
  */
 function renderBidiSafeFileName(fileName: string) {
-  const extMatch = /(?<=[^.])((?:\.[a-zA-Z0-9_-]{1,8}){1,2}[\\/]?)$/.exec(fileName);
-  if (!extMatch) {
-    return <bdi>{fileName}</bdi>;
+  const { stem, ltrSuffix } = splitBidiSafeFileName(fileName);
+  if (!ltrSuffix) {
+    return <bdi>{stem}</bdi>;
   }
-  const stem = fileName.slice(0, extMatch.index);
-  const ext = extMatch[1]!;
   return (
     <>
       <bdi>{stem}</bdi>
-      <span dir="ltr">{ext}</span>
+      <span dir="ltr">{ltrSuffix}</span>
     </>
   );
 }
