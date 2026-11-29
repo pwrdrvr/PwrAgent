@@ -1009,7 +1009,7 @@ const scheduleThreadPrAutoDispatch = vi.fn(async () => ({
 const beginThreadPrAutoDispatch = vi.fn(async () => ({
   status: "disabled" as const,
 }));
-const restoreThreadPrAutoDispatchAfterBusy = vi.fn(async () => undefined);
+const refundThreadPrAutoDispatch = vi.fn(async () => undefined);
 const renewThreadPrAutoDispatchLease = vi.fn(async () => false);
 const finishThreadPrAutoDispatch = vi.fn(async () => undefined);
 const cancelThreadPrAutoDispatch = vi.fn(async () => false);
@@ -1208,9 +1208,10 @@ vi.mock("../storage/desktop-overlay-store", () => ({
     getPrAutoDispatchBudgetStatus,
     peekPrAutoDispatchBudgetStatus: (...args: Parameters<typeof getPrAutoDispatchBudgetStatus>) => getPrAutoDispatchBudgetStatus(...args),
     resumePrAutoDispatchBudget,
+    hasDispatchedPrAutoFixFingerprint: async () => false,
     scheduleThreadPrAutoDispatch,
     beginThreadPrAutoDispatch,
-    restoreThreadPrAutoDispatchAfterBusy,
+    refundThreadPrAutoDispatch,
     renewThreadPrAutoDispatchLease,
     finishThreadPrAutoDispatch,
     cancelThreadPrAutoDispatch,
@@ -1801,7 +1802,7 @@ describe("app server ipc", () => {
     resumePrAutoDispatchBudget.mockClear();
     scheduleThreadPrAutoDispatch.mockClear();
     beginThreadPrAutoDispatch.mockClear();
-    restoreThreadPrAutoDispatchAfterBusy.mockClear();
+    refundThreadPrAutoDispatch.mockClear();
     renewThreadPrAutoDispatchLease.mockClear();
     finishThreadPrAutoDispatch.mockClear();
     cancelThreadPrAutoDispatch.mockClear();

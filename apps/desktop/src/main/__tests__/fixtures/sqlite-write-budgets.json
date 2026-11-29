@@ -1138,6 +1138,7 @@
     "rowsChanged": 0,
     "statements": 0
   },
+  "pr-auto-dispatch-admission-hands-off": {"commits": 3, "note": "Hands-off admission: 3 commits and 61.8 KB WAL for begin, reserve, and atomic deferral plus refund (~1.48 MB/day at one rejection/hour).", "observedWalBytes": 61800, "rowsChanged": 8, "statements": 8},
   "pr-auto-dispatch-rejected-submission": {"commits": 3, "note": "Rejected submission: 3 commits/~61.8 KB WAL (~1.48 MB/day at one rejection/hour); the attempt refund shares the existing completion commit; no automatic retry of the same failed fingerprint", "observedWalBytes": 61800, "rowsChanged": 9, "statements": 9},
   "pr-merge-queue-removal-wake": {"commits": 3, "note": "one merge watch woken by a queue removal, then nine more polls of the removed PR: observe, claim and finish once, 0 commits per later poll; ~0.3 MB/day at 10 removals/day", "observedWalBytes": 28840, "rowsChanged": 3, "statements": 3},
   "pr-reference-identity-upgrade": {

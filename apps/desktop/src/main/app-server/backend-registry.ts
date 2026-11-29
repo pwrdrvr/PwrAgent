@@ -224,7 +224,7 @@ import {
   toTranscriptImageProtocolUrl,
 } from "../transcript-images";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
-import { isGoalActivationEntry, ThreadGoalControl, type ThreadGoalGate } from "./thread-goal-control";
+import { isGoalActivationEntry, ThreadGoalControl, type ThreadGoalAdmissionGuard, type ThreadGoalGate } from "./thread-goal-control";
 import type { ThreadGoalRequest, ThreadGoalState } from "@pwragent/shared/contracts/thread-goal";
 import { AcpSessionTransferBusyError, type AcpMcpRegistrationSource, type AcpMcpServerRegistration } from "../acp/acp-client";
 import {
@@ -10649,6 +10649,7 @@ export class DesktopBackendRegistry {
   private async admitThreadAttachments<T>(
     params: ThreadAssetOwner & { input: AppServerTurnInputItem[] },
     admit: (input: AppServerTurnInputItem[], onAdmission: () => void) => Promise<T>,
+    guard?: ThreadGoalAdmissionGuard<T>,
   ): Promise<T> {
     const key = buildThreadIdentityKey(params.backend, params.threadId);
     const { submission } = await this.threadAttachmentAdmissionLocks.run(key, async () => {
@@ -10656,12 +10657,14 @@ export class DesktopBackendRegistry {
       let onAdmission!: () => void;
       const admitted = new Promise<void>((resolve) => { onAdmission = resolve; });
       let submission!: Promise<T>;
-      await this.withGoalGate(params, "message", async () => {
+      const canSubmit = await this.withGoalGate(params, "message", async () => {
         submission = admit(input, onAdmission);
         // A rejected admission also releases the next sender's reservation.
         void submission.then(onAdmission, onAdmission);
         await admitted;
-      });
+        return true;
+      }, guard && { canAdmit: guard.canAdmit, refused: false });
+      if (!canSubmit && guard) return { submission: Promise.resolve(guard.refused) };
       return { submission };
     });
     return await submission;
@@ -10676,10 +10679,11 @@ export class DesktopBackendRegistry {
     identity: { backend: AppServerBackendKind; threadId: string },
     gate: ThreadGoalGate,
     commit: () => Promise<T>,
+    guard?: ThreadGoalAdmissionGuard<T>,
   ): Promise<T> {
     return identity.backend === "codex"
-      ? await this.threadGoals.withGate(identity.threadId, gate, commit)
-      : await commit();
+      ? await this.threadGoals.withGate(identity.threadId, gate, commit, guard)
+      : guard && !await guard.canAdmit() ? guard.refused : await commit();
   }
 
   async pauseGoalsAfterTurnControlRevocation(): Promise<void> {
@@ -11868,10 +11872,14 @@ export class DesktopBackendRegistry {
     ) {
       return { status: "busy" };
     }
+    const passesAdmission = async () => await canAdmit?.() !== false && !isArchived();
+    const guard = canAdmit && entry.backend === "codex" && entry.messageOrigin?.prAutomation?.kind === "auto-fix"
+      ? { canAdmit: passesAdmission, refused: { status: "busy" } as const }
+      : undefined;
     try {
       return await this.admitThreadAttachments(entry, async (input, onAdmission): Promise<JoinedSubmissionResult> => {
         // Attachment preparation can yield to a new stack or archive observation.
-        if (await canAdmit?.() === false || isArchived()) return { status: "busy" };
+        if (!guard && !await passesAdmission()) return { status: "busy" };
         return join
           ? this.threadTurnQueue.submitSteer({ ...entry, input, origin }, { onAdmission })
           : this.threadTurnQueue.submitIfIdle({
@@ -11882,7 +11890,7 @@ export class DesktopBackendRegistry {
             onAdmission,
             ...(handoff ? { bypassWaitingQueue: true, ignoreDispatchSuspensionCount: 1 } : {}),
           });
-      });
+      }, guard);
     } catch (error) {
       // Turn preparation yields after the queue's idle check. If a backend
       // notification claimed the thread meanwhile, preserve the busy result
