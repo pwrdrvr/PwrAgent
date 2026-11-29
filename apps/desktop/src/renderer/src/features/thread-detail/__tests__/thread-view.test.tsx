@@ -3912,11 +3912,13 @@ describe("ThreadView", () => {
     const composerTextbox = screen.getByRole("textbox", { name: "New thread" });
     const composer = composerTextbox.closest(".composer");
     expect(composer).not.toBeNull();
-    expect(
-      await within(composer as HTMLElement).findByText(
-        "ACP agent authentication required",
-      ),
-    ).toHaveClass("composer__meta--error");
+    const reason = await within(composer as HTMLElement).findByText(
+      "ACP agent authentication required",
+    );
+    expect(reason.closest(".composer__band")).not.toBeNull();
+    expect(reason.closest(".composer__queued--unavailable")).toHaveClass(
+      "composer__queued--failed",
+    );
     expect(composerTextbox).toHaveAttribute(
       "contenteditable",
       "true",

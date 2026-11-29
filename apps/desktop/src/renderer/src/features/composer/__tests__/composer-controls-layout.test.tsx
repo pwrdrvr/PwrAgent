@@ -570,4 +570,65 @@ describe("composer controls layout", () => {
       expect(accessTrigger).toBeEnabled();
     }
   });
+
+  it("places unavailable notices and queued Agent changes in .composer__band above .composer__box with nothing below", async () => {
+    const setThreadAgent = vi.fn(async () => ({ backend: "codex" as const, threadId: environmentThread.id }));
+    const unavailableReason = "Codex profile not logged in. Please check your settings.";
+    const { container } = render(
+      <Composer
+        backends={[{ ...backendSummary(), available: false }]}
+        desktopApi={{ setThreadAgent }}
+        disabled
+        onSetExecutionMode={async () => undefined}
+        skills={[]}
+        thread={{
+          ...environmentThread,
+          agentChange: { enabled: true },
+        }}
+        unavailableReason={unavailableReason}
+      />,
+    );
+
+    const band = container.querySelector(".composer__band");
+    const box = container.querySelector(".composer__box");
+    expect(band).not.toBeNull();
+    expect(box).not.toBeNull();
+    expect(band!.compareDocumentPosition(box!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    const unavailableRow = within(band as HTMLElement).getByText(unavailableReason).closest(".composer__queued--unavailable");
+    expect(unavailableRow).not.toBeNull();
+    expect(unavailableRow).toHaveClass("composer__queued--failed");
+    expect(within(unavailableRow as HTMLElement).getByText("Backend unavailable")).toBeInTheDocument();
+    expect(within(unavailableRow as HTMLElement).getByText("You can keep drafting, but send is unavailable.")).toBeInTheDocument();
+
+    const agentStatus = within(band as HTMLElement).getByText(/Agent promotion queued until the current turn finishes/);
+    expect(agentStatus).toHaveAttribute("role", "status");
+    const agentRow = agentStatus.closest(".composer__queued--permissions");
+    expect(agentRow).not.toBeNull();
+    fireEvent.click(within(agentRow as HTMLElement).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => {
+      expect(setThreadAgent).toHaveBeenCalledWith({
+        backend: "codex",
+        federationTarget: undefined,
+        threadId: environmentThread.id,
+        agent: null,
+      });
+    });
+
+    // Still zero visible siblings below `.composer__box`.
+    const trailingContent: Element[] = [];
+    let sibling = box?.nextElementSibling ?? null;
+    while (sibling) {
+      const isEmptyPendingFieldset =
+        sibling.tagName === "FIELDSET"
+        && sibling.classList.contains("composer__pending-controls")
+        && sibling.childElementCount === 0
+        && (sibling.textContent ?? "").trim() === "";
+      if (!isEmptyPendingFieldset) {
+        trailingContent.push(sibling);
+      }
+      sibling = sibling.nextElementSibling;
+    }
+    expect(trailingContent).toEqual([]);
+  });
 });
