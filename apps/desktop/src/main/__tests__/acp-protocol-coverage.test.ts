@@ -1094,6 +1094,7 @@ describe("PR #4753 review finding regressions", () => {
       stdout,
       stderr,
       kill(): boolean {
+        child.exitCode = 0;
         emitter.emit("close", 0, null);
         return true;
       },
