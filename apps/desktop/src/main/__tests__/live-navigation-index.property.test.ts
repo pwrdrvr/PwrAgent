@@ -7,6 +7,7 @@ import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import { appendViewerNavigationPins } from "../app-server/navigation-viewer-pins";
 import { buildDirectorySummaries } from "@pwragent/shared/directory-navigation";
 import { buildTierPinRanks } from "@pwragent/shared/thread-pins";
+import { NAVIGATION_LIVE_INDEX_RECONCILED_METHOD } from "@pwragent/shared/navigation-query-events";
 import { expandNavigationRemoteOwner, navigationQueryPageBudgetBytes } from "@pwragent/shared/navigation-remote-owner";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
@@ -282,6 +283,54 @@ it("advances the observation when input request membership changes and returns d
 it("matches the full SQLite join after a pinned child disappears and returns across reconnect", async () => {
   await compareSequence(["pin", "parent", "status", "seen", "archive", "reconnect", "archive"].map((kind, i) =>
     ({ kind, id: "b", on: i !== 6 })), true);
+});
+
+it("does not publish another sidebar invalidation after a delayed replay leaves its snapshot unchanged", async () => {
+  let reply = Promise.withResolvers<void>();
+  const f = fixture(undefined, true, async () => {
+    await reply.promise;
+    return f.providers.get("a");
+  });
+  const store = new NavigationQueryStore();
+  const read = vi.fn((request: NavigationQueryRequest) => store.readPage({
+    scopeKey: "sidebar", request, incremental: true, loadIndex: () => f.live.read(),
+  }));
+  const window = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  let replacement: Promise<void> | undefined;
+  f.notified.mockImplementation(() => {
+    window.invalidate(undefined, undefined, { backend: "codex", notification: {
+      method: "navigation/invalidated", params: { sourceMethod: NAVIGATION_LIVE_INDEX_RECONCILED_METHOD },
+    } });
+    replacement = window.refresh(undefined, undefined, true);
+  });
+  try {
+    const initial = await f.live.read();
+    window.setDemand(new Map(["a", "b"].map((id) => [id, { protocol: 2, consumer: "main-sidebar",
+      query: { kind: "children", parent: { backend: "codex", threadId: id } },
+    }])));
+    await window.refresh();
+    read.mockClear();
+    f.emit({ method: "thread/started", params: { threadId: "a" } });
+    expect(await f.live.read()).toBe(initial);
+    reply.resolve();
+    const settled = () => new Promise<void>((resolve) => setImmediate(resolve));
+    await settled();
+    await replacement;
+    expect(f.live.isCurrent(initial)).toBe(true);
+    expect(read).not.toHaveBeenCalled();
+    expect(f.notified).not.toHaveBeenCalled();
+
+    f.providers.get("a")!.title = "New title";
+    reply = Promise.withResolvers<void>();
+    f.emit({ method: "thread/started", params: { threadId: "a" } });
+    expect(await f.live.read()).toBe(initial);
+    reply.resolve();
+    await settled();
+    await replacement;
+    expect(f.notified).toHaveBeenCalledOnce();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect((await f.live.read()).threads.find(({ id }) => id === "a")?.title).toBe("New title");
+  } finally { reply.resolve(); window.dispose(); f.close(); }
 });
 
 it.each(["provider rejection", "scope closure"] as const)("releases the raw cold seed on %s before joining again", async (outcome) => {

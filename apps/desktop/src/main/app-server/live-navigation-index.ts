@@ -544,7 +544,9 @@ export class LiveNavigationIndex {
       this.reportRetention();
     }
     if (index && !this.gaps.size && !this.visibilityChanged) visibility?.(index, this.lifecycleEdit);
-    if (prior && this.reconciling) this.source.notify();
+    // A delayed point observation can settle without changing any rows.
+    // A discovery gap still needs to announce that verification finished.
+    if (prior && this.reconciling && (gaps.length || index !== prior)) this.source.notify();
     this.directoryReconciliation = false;
   }
 
