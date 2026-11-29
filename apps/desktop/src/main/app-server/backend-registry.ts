@@ -15437,7 +15437,7 @@ export class DesktopBackendRegistry {
   async setThreadExecutionMode(
     params: SetThreadExecutionModeRequest
   ): Promise<SetThreadExecutionModeResponse> {
-    const locks = params.backend === "acp:antigravity"
+    const locks = params.backend === "acp:antigravity" || params.backend === "acp:grok"
       ? this.acpSessionPromptLocks : this.executionModeSelectionLocks;
     return await locks.run(
       executionModeQueueKey(params.backend, params.threadId),
@@ -15633,49 +15633,52 @@ export class DesktopBackendRegistry {
     }
 
     if (params.backend === "acp:grok") {
-      return await this.acpSessionPromptLocks.run(queueKey, async () => {
-        const applied = await this.readAppliedExecutionMode(params.backend, params.threadId);
-        const currentQueue = this.queuedExecutionModes.get(queueKey);
-        if (this.threadHasActiveTurn(params.threadId, params.backend)) {
-          if (params.executionMode === applied) {
-            if (currentQueue) {
-              await this.cancelThreadExecutionModeQueue({
-                backend: params.backend,
-                threadId: params.threadId,
-              });
-            }
-            return { backend: params.backend, threadId: params.threadId, executionMode: applied };
-          }
-          if (currentQueue?.mode === params.executionMode) {
-            return { backend: params.backend, threadId: params.threadId, executionMode: currentQueue.mode };
-          }
-          const queued = await this.queueThreadExecutionMode(params);
-          return { backend: params.backend, threadId: params.threadId, executionMode: queued.queuedExecutionMode };
-        }
-        if (params.executionMode === applied) {
-          if (currentQueue) {
-            await this.cancelThreadExecutionModeQueue({
-              backend: params.backend,
-              threadId: params.threadId,
-            });
-          }
-          return { backend: params.backend, threadId: params.threadId, executionMode: applied };
-        }
-        const matchingQueue = currentQueue?.mode === params.executionMode ? currentQueue : undefined;
-        const result = await this.applyThreadExecutionMode(
-          params,
-          matchingQueue ? { fromQueue: true, queueId: matchingQueue.queueId } : undefined,
-        );
-        if (matchingQueue) {
-          this.queuedExecutionModes.delete(queueKey);
-        } else if (currentQueue) {
-          await this.cancelThreadExecutionModeQueue({
-            backend: params.backend,
-            threadId: params.threadId,
+      // Caller (`setThreadExecutionMode`) already holds `acpSessionPromptLocks`
+      // for `queueKey`, serializing with `startAcpTurn` and `flushQueuedExecutionModeIfPresent`.
+      if (existingQueue?.mode === params.executionMode) {
+        // Delete before emitting `queueCleared` so synchronous listeners never
+        // observe a stale queue entry; restore on failure so a failed downgrade
+        // remains held.
+        this.queuedExecutionModes.delete(queueKey);
+        try {
+          return await this.applyThreadExecutionMode(params, {
+            fromQueue: true,
+            queueId: existingQueue.queueId,
           });
+        } catch (error) {
+          if (!this.queuedExecutionModes.has(queueKey)) {
+            this.queuedExecutionModes.set(queueKey, existingQueue);
+          }
+          throw error;
         }
-        return result;
-      });
+      }
+      const result = await this.applyThreadExecutionMode(params);
+      if (existingQueue) {
+        this.queuedExecutionModes.delete(queueKey);
+        await this.appendPermissionTransition({
+          backend: params.backend,
+          threadId: params.threadId,
+          transition: {
+            id: randomUUID(),
+            fromExecutionMode: currentApplied,
+            toExecutionMode: existingQueue.mode,
+            status: "cancelled",
+            occurredAt: Date.now(),
+            queueId: existingQueue.queueId,
+          },
+        });
+        await this.emit({
+          backend: params.backend,
+          notification: {
+            method: "thread/executionMode/queueCleared",
+            params: {
+              threadId: params.threadId,
+              reason: "cancelled",
+            },
+          },
+        });
+      }
+      return result;
     }
 
     return await this.applyThreadExecutionMode(params);

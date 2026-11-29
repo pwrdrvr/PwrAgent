@@ -36,11 +36,12 @@ export function registerGrokSetupIpc(options: {
         progress,
         signal: lifecycle.signal,
       });
-      progress.ready(runtime.version);
-      // The install and its SHA-512/version checks have already succeeded. Probe
-      // the new binary so models and ACP capabilities are immediately available;
-      // a later discovery error never rolls back the active verified runtime.
+      // Probe the new binary before broadcasting `progress.ready` so every
+      // window's `listAcpAgents({ refresh: false })` sees the updated
+      // `activeCommand` and capabilities immediately; a discovery error never
+      // rolls back the active verified runtime.
       await options.refresh(true, runtime.command).catch(() => undefined);
+      progress.ready(runtime.version);
       return { ok: true, runtime: { status: "installed", runtime } };
     } catch {
       const error = "Could not finish setting up Grok Build. Try again or install it manually.";

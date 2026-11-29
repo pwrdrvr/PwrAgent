@@ -1874,8 +1874,13 @@ export class AcpAgentClient {
     const storedDigest = stored?.agentInstructionsDigest;
     metadata = {
       ...captured,
-      ...(this.options.antigravityFullAccess !== undefined && stored
-        ? { executionMode: acpSessionExecutionMode(stored), antigravityFullAccessConfirmed: stored.antigravityFullAccessConfirmed }
+      ...((this.options.antigravityFullAccess !== undefined || this.options.processExecutionMode !== undefined) && stored
+        ? {
+            executionMode: acpSessionExecutionMode(stored),
+            ...(this.options.antigravityFullAccess !== undefined
+              ? { antigravityFullAccessConfirmed: stored.antigravityFullAccessConfirmed }
+              : {}),
+          }
         : {}),
       ...(stored?.antigravityWorkspaceContextDelivered && protocolSessionIdForMetadata(stored) === protocolSessionIdForMetadata(metadata)
         ? { antigravityWorkspaceContextDelivered: true }

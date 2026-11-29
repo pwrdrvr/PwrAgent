@@ -386,36 +386,181 @@ async function installRelease(
     }
     options.signal?.throwIfAborted();
 
-    const displaced = await placeReleaseDirectory(stagedReleaseDir, targetDir);
-    try {
-      await markVersionInUse(targetDir);
-      await writeActiveRecord(root, {
-        schemaVersion: ACTIVE_RECORD_SCHEMA_VERSION,
-        version: release.version,
-        releaseDir,
-        sha512: release.sha512,
-        installedAt: now(),
-      });
-    } catch (error) {
-      if (displaced) {
-        await rm(targetDir, { recursive: true, force: true }).catch(() => undefined);
-        await rename(displaced, targetDir).catch(() => undefined);
+    const isAlive = options.isProcessAlive ?? isProcessIdAlive;
+    return await withGrokActivationLock(root, isAlive, options.signal, async () => {
+      options.signal?.throwIfAborted();
+      const latestActive = await readActiveGrokRuntime(root, platform);
+      if (latestActive && compareGrokVersions(latestActive.version, release.version) > 0) {
+        // Another process published a newer release while this download ran.
+        // Keep the newer active runtime instead of silently downgrading.
+        await markVersionInUse(path.dirname(path.dirname(latestActive.command))).catch(() => undefined);
+        markedRuntimeCommands.set(root, latestActive.command);
+        return latestActive;
       }
-      throw error;
-    }
-    if (displaced) {
-      await rm(displaced, { recursive: true, force: true }).catch(() => undefined);
-    }
 
-    markedRuntimeCommands.set(root, targetCommand);
-    await pruneOldVersions(versionsDir, releaseDir, previous, options.isProcessAlive ?? isProcessIdAlive).catch(
-      () => undefined,
-    );
-    return { command: targetCommand, version: release.version };
+      const intactSameDigest = await isVerifiedReleaseDirIntact(
+        targetDir,
+        targetCommand,
+        platform,
+        probe,
+        release.version,
+      );
+      if (intactSameDigest) {
+        // Reusing an intact same-digest directory avoids renaming a running
+        // binary (which fails with EPERM/EBUSY on Windows) and preserves every
+        // sibling process's `.pwragent-use-*` marker.
+        await markVersionInUse(targetDir);
+        await writeActiveRecord(root, {
+          schemaVersion: ACTIVE_RECORD_SCHEMA_VERSION,
+          version: release.version,
+          releaseDir,
+          sha512: release.sha512,
+          installedAt: now(),
+        });
+      } else {
+        const displaced = await placeReleaseDirectory(stagedReleaseDir, targetDir);
+        try {
+          if (displaced) {
+            await preserveLiveUseMarkers(displaced, targetDir, isAlive);
+          }
+          await markVersionInUse(targetDir);
+          await writeActiveRecord(root, {
+            schemaVersion: ACTIVE_RECORD_SCHEMA_VERSION,
+            version: release.version,
+            releaseDir,
+            sha512: release.sha512,
+            installedAt: now(),
+          });
+        } catch (error) {
+          if (displaced) {
+            await rm(targetDir, { recursive: true, force: true }).catch(() => undefined);
+            await rename(displaced, targetDir).catch(() => undefined);
+          }
+          throw error;
+        }
+        if (displaced) {
+          await rm(displaced, { recursive: true, force: true }).catch(() => undefined);
+        }
+      }
+
+      markedRuntimeCommands.set(root, targetCommand);
+      await pruneOldVersions(versionsDir, releaseDir, latestActive ?? previous, isAlive).catch(
+        () => undefined,
+      );
+      return { command: targetCommand, version: release.version };
+    });
   } finally {
     await rm(staging, { recursive: true, force: true }).catch(() => {
       log.warn("Could not clean up a Grok Build installation staging directory");
     });
+  }
+}
+
+const ACTIVATION_LOCK_NAME = ".activate.lock";
+const ACTIVATION_LOCK_STALE_MS = 30_000;
+const ACTIVATION_LOCK_WAIT_MS = 10_000;
+const ACTIVATION_LOCK_POLL_MS = 25;
+
+async function withGrokActivationLock<T>(
+  root: string,
+  isAlive: (pid: number) => boolean,
+  signal: AbortSignal | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const lockDir = path.join(root, ACTIVATION_LOCK_NAME);
+  const ownerFile = path.join(lockDir, "owner.json");
+  const deadline = Date.now() + ACTIVATION_LOCK_WAIT_MS;
+  while (true) {
+    signal?.throwIfAborted();
+    try {
+      await mkdir(lockDir, { mode: 0o700 });
+      await writeFile(
+        ownerFile,
+        JSON.stringify({ pid: process.pid, createdAt: Date.now() }),
+        { encoding: "utf8", mode: 0o600 },
+      ).catch(() => undefined);
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+        throw error;
+      }
+      const stale = await isActivationLockStale(lockDir, ownerFile, isAlive);
+      if (stale) {
+        await rm(lockDir, { recursive: true, force: true }).catch(() => undefined);
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error("Timed out waiting for another Grok Build installation to finish.", { cause: error });
+      }
+      await new Promise<void>((resolve) => setTimeout(resolve, ACTIVATION_LOCK_POLL_MS));
+    }
+  }
+  try {
+    return await fn();
+  } finally {
+    await rm(lockDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+}
+
+async function isActivationLockStale(
+  lockDir: string,
+  ownerFile: string,
+  isAlive: (pid: number) => boolean,
+): Promise<boolean> {
+  try {
+    const raw = JSON.parse(await readFile(ownerFile, "utf8")) as { pid?: unknown; createdAt?: unknown };
+    if (typeof raw.pid === "number" && Number.isInteger(raw.pid) && raw.pid > 0) {
+      if (!isAlive(raw.pid)) return true;
+      if (typeof raw.createdAt === "number" && Date.now() - raw.createdAt > ACTIVATION_LOCK_STALE_MS) {
+        return true;
+      }
+      return false;
+    }
+  } catch {
+    // Owner file may not have been written yet; fall back to directory age.
+  }
+  try {
+    const info = await lstat(lockDir);
+    return Date.now() - info.mtimeMs > ACTIVATION_LOCK_STALE_MS;
+  } catch {
+    return true;
+  }
+}
+
+async function isVerifiedReleaseDirIntact(
+  targetDir: string,
+  targetCommand: string,
+  platform: NodeJS.Platform,
+  probe: (command: string) => Promise<string>,
+  expectedVersion: string,
+): Promise<boolean> {
+  try {
+    const [dirInfo, binInfo] = await Promise.all([lstat(targetDir), lstat(targetCommand)]);
+    const executableOk = platform === "win32" || (binInfo.mode & 0o100) !== 0;
+    if (!dirInfo.isDirectory() || !binInfo.isFile() || !executableOk) {
+      return false;
+    }
+    const probed = parseGrokVersionOutput(await probe(targetCommand));
+    return probed === expectedVersion;
+  } catch {
+    return false;
+  }
+}
+
+async function preserveLiveUseMarkers(
+  sourceDir: string,
+  targetDir: string,
+  isAlive: (pid: number) => boolean,
+): Promise<void> {
+  const files = await readdir(sourceDir).catch(() => []);
+  for (const file of files) {
+    const match = USE_MARKER_PATTERN.exec(file);
+    if (!match) continue;
+    const pid = Number(match[1]);
+    if (!Number.isInteger(pid) || pid <= 0 || !isAlive(pid)) continue;
+    await writeFile(path.join(targetDir, file), `${pid}\n`, { encoding: "utf8", mode: 0o600 }).catch(
+      () => undefined,
+    );
   }
 }
 

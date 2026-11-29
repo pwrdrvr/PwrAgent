@@ -2134,7 +2134,9 @@ export class AcpBackendAdapter {
     }
     // Remove routing before yielding to process shutdown, so a new session
     // cannot acquire a client whose transport is being closed.
-    if (this.acpClients.get(backend) === owner) this.acpClients.delete(backend);
+    for (const [slot, entry] of this.acpClients) {
+      if (entry === owner) this.acpClients.delete(slot);
+    }
     this.retainedAcpClients.get(backend)?.delete(owner);
     for (const [key, value] of this.environmentClients) {
       if (value.entry === owner) this.environmentClients.delete(key);
@@ -2156,7 +2158,7 @@ export class AcpBackendAdapter {
     if (session.requiresAgentSessionRebind) throw new Error("The original ACP session identity is unavailable.");
     const key = JSON.stringify([backend, sessionId]);
     const previous = this.environmentClients.get(key);
-    const agent = withAntigravityAccess(await this.resolveInstalledAgent(backend), session.executionMode);
+    const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), session.executionMode);
     if (!agent.launchDescriptor) throw new Error(`ACP backend ${backend} has no launch descriptor`);
     const configuredAgent = {
       ...agent,

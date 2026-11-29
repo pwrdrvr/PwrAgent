@@ -191,6 +191,7 @@ async function exercise(
 
   const accessUpdates: unknown[] = [];
   const queuedNotifications: unknown[] = [];
+  const queueClearedSnapshotSizes: number[] = [];
   const unsubscribe = registry.onEvent((event) => {
     if (event.notification.method === "turn/started") {
       currentTurnId = event.notification.params.turnId ?? undefined;
@@ -202,6 +203,10 @@ async function exercise(
     }
     if (event.notification.method === "thread/executionMode/queued") {
       queuedNotifications.push(event.notification.params);
+    }
+    if (event.notification.method === "thread/executionMode/queueCleared") {
+      // Listeners reading the snapshot synchronously on queueCleared must never see a stale queue entry.
+      queueClearedSnapshotSizes.push(Object.keys(registry.getQueuedExecutionModesSnapshot()).length);
     }
   });
 
@@ -477,6 +482,7 @@ async function exercise(
     expect([...workers]).toEqual([initial]);
     const model: Model = { applied: initial, active: false, acceptedSteers: 0 };
     await fc.asyncModelRun(() => ({ model, real }), commands);
+    expect(queueClearedSnapshotSizes.every((size) => size === 0)).toBe(true);
   } finally {
     unsubscribe();
     active?.reply();
@@ -601,6 +607,163 @@ describe("Grok multi-slot access and steering model", () => {
       ).rejects.toThrow("The Grok process does not match the new thread's access.");
     } finally {
       await client.dispose();
+    }
+  });
+
+  it("preserves stored Grok executionMode in ensureSession when given stale metadata", async () => {
+    const { AcpAgentClient } = await import("../acp/acp-client");
+    const sessionId = "grok-stale-meta";
+    const store = createAcpSessionStoreMock([
+      {
+        backendId: backend,
+        sessionId,
+        cwd: nonRepositoryCwd,
+        title: "Stale meta",
+        executionMode: "auto",
+        status: "idle",
+        createdAt: 1,
+        updatedAt: 2,
+      },
+    ]);
+    const transport = new FakeAcpAgentTransport({
+      initialize: {
+        protocolVersion: 1,
+        agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } },
+      },
+      "session/load": { sessionId },
+    });
+    const client = new AcpAgentClient({
+      backendId: backend,
+      processExecutionMode: "auto",
+      store,
+      transport,
+    });
+    try {
+      await client.initialize();
+      await client.ensureSession({
+        backendId: backend,
+        sessionId,
+        cwd: nonRepositoryCwd,
+        title: "Stale meta",
+        executionMode: "default",
+        status: "idle",
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      expect(store.getSession(backend, sessionId)?.executionMode).toBe("auto");
+    } finally {
+      await client.dispose();
+    }
+  });
+
+  it("restores archived auto and full-access Grok worktree sessions with matching process access", async () => {
+    for (const archivedMode of ["auto", "full-access"] as const) {
+      const sessionId = `grok-archived-${archivedMode}`;
+      const sessions = createAcpSessionStoreMock([
+        {
+          backendId: backend,
+          sessionId,
+          cwd: nonRepositoryCwd,
+          title: `Archived ${archivedMode}`,
+          executionMode: archivedMode,
+          status: "idle",
+          archivedAt: 100,
+          hasConversationHistory: true,
+          createdAt: 1,
+          updatedAt: 100,
+        },
+      ]);
+      const base = createKimiAgentRecord(backend);
+      const agents = createAcpAgentStoreMock([]);
+      agents.upsertInstalledAgent({
+        ...base,
+        registryId: "grok",
+        name: "Grok Build",
+        version: "1.0.92",
+        launchDescriptor: { ...base.launchDescriptor!, registryId: "grok", command: "grok", args: ["agent", "stdio"] },
+        runtimeCapabilities: { schemaVersion: 1, status: "discovered", agentCapabilities: { loadSession: true } },
+      });
+      const spawnedSlots: GrokAccess[] = [];
+      const registry = createDesktopBackendRegistry({
+        codexClient: new MockBackendClient({ threads: [] }),
+        overlayStore: createOverlayStoreMock(),
+        acpAgentStore: agents,
+        acpSessionStore: sessions,
+        createAcpTransport: (agent) => {
+          spawnedSlots.push(grokExecutionModeFromArgs(agent.launchDescriptor?.args ?? []));
+          return new FakeAcpAgentTransport({
+            initialize: {
+              protocolVersion: 1,
+              agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } },
+            },
+            "session/load": { sessionId },
+            "session/prompt": { stopReason: "end_turn" },
+          });
+        },
+      });
+      try {
+        const adapter = registry.constructionPorts().acpBackend;
+        await adapter.restoreWorktreeSession(backend, sessionId);
+        expect(spawnedSlots).toEqual([archivedMode]);
+        sessions.upsertSession({
+          ...sessions.getSession(backend, sessionId)!,
+          archivedAt: undefined,
+        });
+        await expect(
+          registry.startTurn({
+            backend,
+            threadId: sessionId,
+            input: [{ type: "text", text: "Resume after archive" }],
+          }),
+        ).resolves.toMatchObject({ backend, threadId: sessionId });
+      } finally {
+        await registry.close();
+      }
+    }
+  });
+
+  it("evicts non-default multi-slot Grok clients from acpClients during archive fallback disposal", async () => {
+    const sessionId = "grok-archive-fallback-auto";
+    const sessions = createAcpSessionStoreMock([]);
+    const base = createKimiAgentRecord(backend);
+    const agents = createAcpAgentStoreMock([]);
+    agents.upsertInstalledAgent({
+      ...base,
+      registryId: "grok",
+      name: "Grok Build",
+      version: "1.0.92",
+      launchDescriptor: { ...base.launchDescriptor!, registryId: "grok", command: "grok", args: ["agent", "stdio"] },
+      runtimeCapabilities: { schemaVersion: 1, status: "discovered", agentCapabilities: { loadSession: true } },
+    });
+    let transportsCreated = 0;
+    const registry = createDesktopBackendRegistry({
+      codexClient: new MockBackendClient({ threads: [] }),
+      overlayStore: createOverlayStoreMock(),
+      acpAgentStore: agents,
+      acpSessionStore: sessions,
+      createAcpTransport: () => {
+        transportsCreated += 1;
+        return new FakeAcpAgentTransport({
+          // Deliberately omit sessionCapabilities.close so prepareWorktreeArchive takes the disposal fallback.
+          initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+          "session/new": { sessionId },
+        });
+      },
+    });
+    try {
+      await registry.startThread({ backend, cwd: nonRepositoryCwd, executionMode: "auto" });
+      const adapter = registry.constructionPorts().acpBackend;
+      const firstClient = await adapter.getClient(backend, "auto");
+      sessions.upsertSession({
+        ...sessions.getSession(backend, sessionId)!,
+        archivedAt: Date.now(),
+      });
+      await adapter.prepareWorktreeArchive(backend, sessionId);
+      const nextClient = await adapter.getClient(backend, "auto");
+      expect(nextClient).not.toBe(firstClient);
+      expect(transportsCreated).toBe(2);
+    } finally {
+      await registry.close();
     }
   });
 

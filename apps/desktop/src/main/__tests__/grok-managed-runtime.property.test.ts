@@ -154,6 +154,91 @@ describe("Managed Grok runtime lifecycle invariants", () => {
     expect(existsSync(r1.command)).toBe(true);
   });
 
+  it("preserves sibling use markers and keeps an intact same-digest directory in place on reinstall", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "grok-mbt-reinstall-"));
+    tempDirs.push(root);
+    const work = mkdtempSync(path.join(os.tmpdir(), "grok-mbt-reinstall-work-"));
+    tempDirs.push(work);
+    const platform = "darwin" as const;
+    const arch = "arm64";
+    const platformPackage = grokPlatformPackage(platform, arch)!;
+
+    const v1 = await buildNpmTarball(work, "1.0.92");
+    const livePids = new Set<number>([process.pid, 999_991]);
+    const isProcessAlive = (pid: number) => livePids.has(pid);
+
+    const first = await installManagedGrokRuntime({
+      rootDir: root,
+      platform,
+      arch,
+      fetch: mockNpmFetch({ platformPackage, version: "1.0.92", tgz: v1.tgz, integrity: `sha512-${v1.sha512}` }),
+      probeVersion: async () => "grok 1.0.92",
+      isProcessAlive,
+    });
+    const releaseDir = path.dirname(path.dirname(first.command));
+    const siblingMarker = path.join(releaseDir, ".pwragent-use-999991");
+    await writeFile(siblingMarker, "999991\n", "utf8");
+    const { statSync } = await import("node:fs");
+    const dirInodeBefore = statSync(releaseDir).ino;
+
+    const reinstalled = await installManagedGrokRuntime({
+      rootDir: root,
+      platform,
+      arch,
+      fetch: mockNpmFetch({ platformPackage, version: "1.0.92", tgz: v1.tgz, integrity: `sha512-${v1.sha512}` }),
+      probeVersion: async () => "grok 1.0.92",
+      isProcessAlive,
+    });
+    expect(reinstalled).toEqual(first);
+    expect(statSync(releaseDir).ino).toBe(dirInodeBefore);
+    expect(existsSync(siblingMarker)).toBe(true);
+  });
+
+  it("keeps a newer version published concurrently by another process instead of downgrading active.json", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "grok-mbt-race-"));
+    tempDirs.push(root);
+    const work = mkdtempSync(path.join(os.tmpdir(), "grok-mbt-race-work-"));
+    tempDirs.push(work);
+    const platform = "darwin" as const;
+    const arch = "arm64";
+    const platformPackage = grokPlatformPackage(platform, arch)!;
+
+    const v91 = await buildNpmTarball(work, "1.0.91");
+    const v92 = await buildNpmTarball(work, "1.0.92");
+
+    // Process A starts installing 1.0.91. Before it reaches activation, Process B
+    // finishes activating 1.0.92 in the same root directory.
+    const resultA = await installManagedGrokRuntime({
+      rootDir: root,
+      platform,
+      arch,
+      fetch: mockNpmFetch({ platformPackage, version: "1.0.91", tgz: v91.tgz, integrity: `sha512-${v91.sha512}` }),
+      probeVersion: async () => {
+        // Simulate Process B activating 1.0.92 while Process A is still probing 1.0.91.
+        const versionDir = path.join(root, "versions", `1.0.92-${Buffer.from(v92.sha512, "base64").toString("hex").slice(0, 16)}`);
+        const binDir = path.join(versionDir, "bin");
+        await mkdir(binDir, { recursive: true });
+        await writeFile(path.join(binDir, "grok"), "#!/bin/sh\necho grok 1.0.92\n", { mode: 0o755 });
+        await writeFile(
+          path.join(root, "active.json"),
+          JSON.stringify({
+            schemaVersion: 1,
+            version: "1.0.92",
+            releaseDir: path.basename(versionDir),
+            sha512: Buffer.from(v92.sha512, "base64").toString("hex"),
+            installedAt: Date.now(),
+          }),
+          "utf8",
+        );
+        return "grok 1.0.91";
+      },
+    });
+
+    expect(resultA.version).toBe("1.0.92");
+    const status = await readManagedGrokStatus({ rootDir: root, platform, arch });
+    expect(status).toMatchObject({ status: "installed", runtime: { version: "1.0.92" } });
+  });
+
   it("extracts uncompressed fallback binaries if SpaceXAI omits .br", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "grok-mbt-plain-"));
     tempDirs.push(root);

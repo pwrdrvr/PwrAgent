@@ -67,29 +67,42 @@ export function GrokSetup(props: {
     return () => { current = false; };
   }, [request]);
 
+  const onChangedRef = useRef(props.onChanged);
+  onChangedRef.current = props.onChanged;
+  const ownInstallRef = useRef(false);
+
   // An install another surface started (the startup notice, another window)
-  // finished: refresh the managed runtime status shown here.
+  // finished: refresh both the managed runtime status and the Settings entry
+  // so `activeCommand` updates without showing "not in use".
   const installedAt = progress?.phase === "ready" ? progress.updatedAt : undefined;
   useEffect(() => {
     if (installedAt === undefined) return;
     let current = true;
+    const triggeredElsewhere = !ownInstallRef.current;
     void request?.({ action: "read" }).then((result) => {
-      if (current && result.ok && result.runtime) setRuntime(result.runtime);
+      if (!current) return;
+      if (result.ok && result.runtime) setRuntime(result.runtime);
+      if (triggeredElsewhere) onChangedRef.current();
     }).catch(() => undefined);
     return () => { current = false; };
   }, [installedAt, request]);
 
   async function install() {
+    ownInstallRef.current = true;
     setInstalling(true);
     setRuntimeError(undefined);
-    const result = await send({ action: "install" });
-    setInstalling(false);
-    if (!result.ok) {
-      setRuntimeError(result.message);
-      return;
+    try {
+      const result = await send({ action: "install" });
+      setInstalling(false);
+      if (!result.ok) {
+        setRuntimeError(result.message);
+        return;
+      }
+      setRuntime(result.runtime);
+      props.onChanged();
+    } finally {
+      ownInstallRef.current = false;
     }
-    setRuntime(result.runtime);
-    props.onChanged();
   }
 
   if (!request) return props.children;

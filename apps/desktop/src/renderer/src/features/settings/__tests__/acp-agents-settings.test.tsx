@@ -975,6 +975,70 @@ describe("AcpAgentsSettings", () => {
     ).not.toBeInTheDocument();
   });
 
+  it("refreshes the Grok Settings entry when another surface completes a managed Grok update", async () => {
+    const oldCommand = "/home/user/.pwragent/agents/grok/versions/1.0.91-0123456789abcdef/bin/grok";
+    const newCommand = "/home/user/.pwragent/agents/grok/versions/1.0.92-0123456789abcdef/bin/grok";
+    let currentCommand = oldCommand;
+    let currentVersion = "1.0.91";
+    let emitProgress: ((event: { runtime: "grok"; phase: "ready"; version: string; updatedAt: number }) => void) | undefined;
+    const listAcpAgents = vi.fn(async () => ({
+      fetchedAt: 1_000,
+      entries: [
+        {
+          ...grokEntry({ activeCommand: currentCommand }),
+          version: currentVersion,
+          pwrAgentManagedRuntime: true,
+        },
+      ],
+    }));
+    const grokSetup = vi.fn(async (req: { action: string }) => {
+      if (req.action === "read") {
+        return {
+          ok: true as const,
+          runtime: {
+            status: "installed" as const,
+            runtime: { command: currentCommand, version: currentVersion },
+          },
+        };
+      }
+      return {
+        ok: true as const,
+        runtime: {
+          status: "installed" as const,
+          runtime: { command: currentCommand, version: currentVersion },
+        },
+        release: { latestVersion: "1.0.92", checkedAt: 1_000 },
+      };
+    });
+
+    const desktopApi = {
+      listAcpAgents,
+      grokSetup,
+      readManagedRuntimeProgress: vi.fn(async () => []),
+      onManagedRuntimeProgress: vi.fn((listener: (event: unknown) => void) => {
+        emitProgress = listener as typeof emitProgress;
+        return () => undefined;
+      }),
+    } as unknown as DesktopApi;
+
+    render(<AcpAgentsSettings desktopApi={desktopApi} />);
+    await waitFor(() => {
+      expect(screen.getByText(/1\.0\.91/)).toBeInTheDocument();
+    });
+    const listCallsBefore = listAcpAgents.mock.calls.length;
+
+    currentCommand = newCommand;
+    currentVersion = "1.0.92";
+    await act(async () => {
+      emitProgress?.({ runtime: "grok", phase: "ready", version: "1.0.92", updatedAt: Date.now() });
+    });
+
+    await waitFor(() => {
+      expect(listAcpAgents.mock.calls.length).toBeGreaterThan(listCallsBefore);
+    });
+    expect(screen.queryByText(/another Grok Build install is active/i)).not.toBeInTheDocument();
+  });
+
   it("renders Gemini CLI last even though the catalog lists it first", async () => {
     const listAcpAgents = vi.fn(async () => ({
       fetchedAt: 1_000,
