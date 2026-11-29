@@ -2235,20 +2235,8 @@ export function registerSettingsIpcHandlers(
         || before?.version !== after.version;
       const installedCodex =
         request.installOpenAiCodex === true && after.command !== undefined;
-      const registry = getDesktopBackendRegistry();
-      let recoveredFromUnavailable = false;
-      if (!selectionChanged && !installedCodex && after.command !== undefined) {
-        const current = await registry
-          .listBackends({ includeUnavailable: true })
-          .catch(() => undefined);
-        const codexSummary = current?.backends.find(
-          (backend) => backend.kind === "codex",
-        );
-        recoveredFromUnavailable =
-          codexSummary !== undefined && !codexSummary.available;
-      }
-      if (selectionChanged || installedCodex || recoveredFromUnavailable) {
-        await registry.invalidateProviderRuntimeSelections({
+      if (selectionChanged || installedCodex) {
+        await getDesktopBackendRegistry().invalidateProviderRuntimeSelections({
           acp: false,
           codex: true,
         });

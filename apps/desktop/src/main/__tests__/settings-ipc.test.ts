@@ -3491,7 +3491,24 @@ describe("settings ipc", () => {
       });
     });
 
-    it("invalidates Codex runtime when discovery recovers from a cached unavailable backend", async () => {
+    it("invalidates Codex runtime when discovery detects a newer version at the same path", async () => {
+      const { channel } = await setupCodexDiscoveryHandler({
+        before: { command: "/opt/homebrew/bin/codex", version: "0.150.0" },
+        after: { command: "/opt/homebrew/bin/codex", version: "0.165.0" },
+      });
+
+      await handlers.get(channel)?.({}, {
+        discoveryIntent: "setup-user-action",
+      });
+
+      expect(invalidateProviderRuntimeSelectionsMock).toHaveBeenCalledTimes(1);
+      expect(invalidateProviderRuntimeSelectionsMock).toHaveBeenCalledWith({
+        acp: false,
+        codex: true,
+      });
+    });
+
+    it("does not clear a cached unavailable Codex summary when the binary and version are unchanged", async () => {
       const { channel } = await setupCodexDiscoveryHandler({
         before: { command: "/opt/homebrew/bin/codex", version: "0.165.0" },
         after: { command: "/opt/homebrew/bin/codex", version: "0.165.0" },
@@ -3509,11 +3526,7 @@ describe("settings ipc", () => {
         discoveryIntent: "setup-user-action",
       });
 
-      expect(invalidateProviderRuntimeSelectionsMock).toHaveBeenCalledTimes(1);
-      expect(invalidateProviderRuntimeSelectionsMock).toHaveBeenCalledWith({
-        acp: false,
-        codex: true,
-      });
+      expect(invalidateProviderRuntimeSelectionsMock).not.toHaveBeenCalled();
     });
 
     it("does not disturb a healthy unchanged Codex runtime on refresh", async () => {

@@ -179,6 +179,11 @@ export function CodexSetupChecklist(props: {
                 onRetry={openAiInstalling ? undefined : () => void openAiInstall.install()}
               />
             ) : null}
+            {openAiInstall?.error && openAiInstall.progress?.phase !== "failed" ? (
+              <p className="settings-row__error" role="status">
+                {openAiInstall.error}
+              </p>
+            ) : null}
             <div className="settings-inline-actions">
               {canOneClickInstallCodex ? (
                 <button

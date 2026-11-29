@@ -390,6 +390,7 @@ export function ModelsSettings(props: {
       setBackends(response.backends);
       setCatalogError(undefined);
       if (refreshModels) {
+        window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
         await props.onRefresh();
       }
       return undefined;
@@ -501,10 +502,17 @@ export function ModelsSettings(props: {
       : undefined;
   const editDefaults = (): void => props.onFocusChange?.(undefined);
 
+  const checklistShowsOpenAiInstall =
+    (props.focus === "codex" || props.focus === "codex-skill-profiles")
+    && codexStatus.action === "install"
+    && !envForced
+    && props.desktopApi?.refreshCodexDiscovery !== undefined;
+
   const codexSection = (
       <SettingsSection eyebrow="Models" title="Codex">
         <div className="settings-fields">
-          {openAiCodexInstall.progress || openAiCodexInstall.error ? (
+          {(openAiCodexInstall.progress || openAiCodexInstall.error)
+            && !checklistShowsOpenAiInstall ? (
             <SettingsField
               label="OpenAI Codex"
               sub="PwrAgent installs OpenAI's Codex release and keeps it up to date."
@@ -891,8 +899,10 @@ export function ModelsSettings(props: {
             saveCodexPath("");
           }}
           onSignedIn={async () => {
-            await props.onRefresh();
-            await readCatalog("codex", { discovered: true, reportsFailure: true });
+            const failure = await readCatalog("codex", { discovered: true });
+            if (failure !== undefined) {
+              await props.onRefresh();
+            }
           }}
         />
         <ProviderDefaultsStrip

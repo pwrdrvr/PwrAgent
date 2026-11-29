@@ -455,6 +455,33 @@ describe("guided agent setup", () => {
     });
   });
 
+  it("shows a completed heading rather than the install prompt while ready progress lingers", async () => {
+    const api = {
+      ...fakeApi(),
+      readManagedRuntimeProgress: vi.fn(async () => [{
+        runtime: "openai-codex" as const,
+        phase: "ready" as const,
+        tag: "rust-v0.165.0",
+        updatedAt: Date.now(),
+      }]),
+    };
+    const state = signedInCodexSettings();
+    await act(async () => {
+      render(
+        <AgentSetupFlow
+          settings={state}
+          desktopApi={api as unknown as DesktopApi}
+          initialAcpEntries={[]}
+          initialBackends={[codexBackend({ available: true })]}
+          onClose={() => undefined}
+        />,
+      );
+    });
+    const dialog = screen.getByRole("dialog", { name: "Set up an agent" });
+    expect(within(dialog).getByText("Codex CLI installed:")).toBeVisible();
+    expect(within(dialog).queryByText("Install Codex CLI with one click:")).toBeNull();
+  });
+
   // Found on disk is not the same as able to start a thread: an agent that
   // has never answered a check is reported as such, not as Ready.
   it("does not count an installed agent that has never answered as ready", async () => {

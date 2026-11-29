@@ -706,18 +706,28 @@ export function AgentChooseStep(props: {
           <div className="guided-setup__prereq-install">
             {showOneClickCodexInstall ? (
               <>
-                <strong>
-                  {codexOffer?.reason === "outdated"
-                    ? `Update Codex CLI (v${codexOffer.version} found):`
-                    : "Install Codex CLI with one click:"}
-                </strong>
-                <p className="guided-setup__prereq-install-note">
-                  {codexOffer?.reason === "outdated"
-                    ? `Codex ${codexOffer.version} is too old for the newest models, which need Codex ${codexOffer.minimumVersion} or later. PwrAgent can install OpenAI’s latest Codex and keep it up to date.`
-                    : codexOffer?.reason === "broken"
-                      ? "The Codex on this computer didn’t start. PwrAgent can install OpenAI’s Codex for you and keep it up to date."
-                      : "PwrAgent downloads OpenAI’s official Codex release under its own folder and keeps it up to date."}
-                </p>
+                {codexOffer ? (
+                  <>
+                    <strong>
+                      {codexOffer.reason === "outdated"
+                        ? `Update Codex CLI (v${codexOffer.version} found):`
+                        : "Install Codex CLI with one click:"}
+                    </strong>
+                    <p className="guided-setup__prereq-install-note">
+                      {codexOffer.reason === "outdated"
+                        ? `Codex ${codexOffer.version} is too old for the newest models, which need Codex ${codexOffer.minimumVersion} or later. PwrAgent can install OpenAI’s latest Codex and keep it up to date.`
+                        : codexOffer.reason === "broken"
+                          ? "The Codex on this computer didn’t start. PwrAgent can install OpenAI’s Codex for you and keep it up to date."
+                          : "PwrAgent downloads OpenAI’s official Codex release under its own folder and keeps it up to date."}
+                    </p>
+                  </>
+                ) : (
+                  <strong>
+                    {codexInstall.progress?.phase === "ready"
+                      ? "Codex CLI installed:"
+                      : "Codex CLI install:"}
+                  </strong>
+                )}
                 {codexInstall.progress ? (
                   <ManagedRuntimeProgressStrip
                     progress={codexInstall.progress}
