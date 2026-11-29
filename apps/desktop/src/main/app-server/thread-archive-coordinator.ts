@@ -1011,7 +1011,11 @@ export class ThreadArchiveCoordinator {
       if (isAcpBackendId(root.source)) {
         const backend = root.source;
         await run(async (threadId) => {
-          this.context.providers.acp.deleteStoredSession(backend, threadId);
+          if (typeof this.context.providers.acp.deleteSession === "function") {
+            await this.context.providers.acp.deleteSession(backend, threadId);
+          } else {
+            this.context.providers.acp.deleteStoredSession(backend, threadId);
+          }
           await this.context.emit({ backend, notification: { method: "thread/deleted", params: { threadId } } });
         });
       } else if (root.source === "claude") {

@@ -1317,7 +1317,11 @@ export type AppServerThreadReplayPagination = {
 
 export type AppServerThreadReplay = {
   /** Latest context occupancy; separate from billed token totals. */
-  contextWindow?: { usedTokens: number; modelContextWindow: number };
+  contextWindow?: {
+    usedTokens: number;
+    modelContextWindow: number;
+    cost?: { amount: number; currency: string };
+  };
   entries: AppServerThreadEntry[];
   messages: AppServerThreadMessage[];
   /** Native Codex nickname when a replay belongs to a delegated sub-agent. */
@@ -2924,6 +2928,14 @@ export type AppServerNotification =
       };
     }
   | {
+      method: "mcpServer/elicitation/complete";
+      params: {
+        threadId: string;
+        elicitationId: string;
+        requestId?: string;
+      };
+    }
+  | {
       method: "thread/questionnaireActivity/updated";
       params: {
         threadId: string;
@@ -2959,6 +2971,8 @@ export type AppServerNotification =
         turnId?: string;
         usedTokens: number;
         modelContextWindow: number;
+        /** Optional provider-reported cumulative session cost (e.g. ACP `usage_update.cost`). */
+        cost?: { amount: number; currency: string };
         /** Ordinary live model calls omit this. Session readings may be cached. */
         source?: "compaction" | "session";
       };

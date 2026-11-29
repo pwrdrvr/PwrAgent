@@ -1,0 +1,727 @@
+import { describe, expect, it, vi } from "vitest";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type {
+  AcpBackendId,
+  AppServerPendingRequestNotification,
+  AppServerThreadSummary,
+  LinkedDirectorySummary,
+} from "@pwragent/shared/contracts/normalized-app-server";
+import type { AcpSessionMetadata } from "@pwragent/owner-core/acp-storage";
+import type { AcpJsonRpcTransport } from "../acp/acp-client";
+import type { AcpInstalledAgentRecord } from "../acp/acp-registry-types";
+import {
+  AcpBackendAdapter,
+  describeInstalledAcpBackend,
+  type AcpRuntimeClient,
+  type AcpSessionStoreLike,
+} from "../app-server/acp-backend-adapter";
+import { isAcpPermissionRequest } from "../app-server/backend-registry-notifications";
+import { detachOwnedThreadDirectory } from "../app-server/thread-directory-detach";
+import { federationEventClassForMethod } from "../federation/federation-runtime";
+import { contextUsageSummaryFromValue } from "../messaging/core/messaging-controller";
+import { summarizeToolActivityFromBackendEvent } from "../messaging/core/messaging-tool-activity";
+
+class FakeJsonRpcTransport implements AcpJsonRpcTransport {
+  readonly requests: Array<{ method: string; params?: Record<string, unknown> }> = [];
+  private notificationHandler?: (
+    method: string,
+    params: Record<string, unknown>,
+  ) => void;
+  private requestHandler?: (
+    method: string,
+    params: Record<string, unknown>,
+    id?: number | string,
+  ) => unknown;
+
+  constructor(
+    private readonly responder: (
+      method: string,
+      params?: Record<string, unknown>,
+    ) => unknown | Promise<unknown>,
+  ) {}
+
+  async start(): Promise<void> {}
+
+  async close(): Promise<void> {}
+
+  async request(
+    method: string,
+    params?: Record<string, unknown>,
+  ): Promise<unknown> {
+    this.requests.push({ method, params });
+    return await this.responder(method, params);
+  }
+
+  async notify(method: string, params?: Record<string, unknown>): Promise<void> {
+    this.requests.push({ method, params });
+  }
+
+  onNotification(
+    listener: (method: string, params: Record<string, unknown>) => void,
+  ): () => void {
+    this.notificationHandler = listener;
+    return () => {
+      this.notificationHandler = undefined;
+    };
+  }
+
+  onRequest(
+    listener: (
+      method: string,
+      params: Record<string, unknown>,
+      id?: number | string,
+    ) => unknown,
+  ): () => void {
+    this.requestHandler = listener;
+    return () => {
+      this.requestHandler = undefined;
+    };
+  }
+
+  onError(): () => void {
+    return () => undefined;
+  }
+
+  onClose(): () => void {
+    return () => undefined;
+  }
+
+  emitNotification(method: string, params: Record<string, unknown> = {}): void {
+    this.notificationHandler?.(method, params);
+  }
+
+  async sendServerRequest(
+    id: number | string,
+    method: string,
+    params: Record<string, unknown> = {},
+  ): Promise<unknown> {
+    if (!this.requestHandler) {
+      throw new Error("No request handler registered");
+    }
+    return await this.requestHandler(method, params, id);
+  }
+}
+
+const emptyReplay = () => ({
+  entries: [],
+  messages: [],
+  pagination: { supportsPagination: false, hasPreviousPage: false },
+  threadStatus: "idle" as const,
+});
+
+function createInMemorySessionStore(): AcpSessionStoreLike & {
+  sessions: Map<string, AcpSessionMetadata>;
+} {
+  const sessions = new Map<string, AcpSessionMetadata>();
+  const key = (backendId: AcpBackendId, sessionId: string) => `${backendId}:${sessionId}`;
+  return {
+    sessions,
+    getSession: (backendId, sessionId) => sessions.get(key(backendId, sessionId)),
+    listSessions: (backendId, params) =>
+      [...sessions.values()].filter(
+        (session) =>
+          session.backendId === backendId
+          && Boolean(session.archivedAt) === Boolean(params?.archived),
+      ),
+    upsertSession: (metadata) => {
+      sessions.set(key(metadata.backendId, metadata.sessionId), { ...metadata });
+    },
+    deleteSession: (backendId, sessionId) => {
+      sessions.delete(key(backendId, sessionId));
+    },
+  };
+}
+
+function createInMemoryAgentStore(agents: AcpInstalledAgentRecord[]) {
+  const byId = new Map(agents.map((agent) => [agent.backendId, agent]));
+  return {
+    getInstalledAgent: (backendId: AcpBackendId) => byId.get(backendId),
+    listInstalledAgents: () => [...byId.values()],
+    upsertInstalledAgent: (record: AcpInstalledAgentRecord) => {
+      byId.set(record.backendId, record);
+    },
+  };
+}
+
+function buildInstalledV2Agent(
+  overrides: Partial<AcpInstalledAgentRecord> = {},
+): AcpInstalledAgentRecord {
+  return {
+    backendId: "acp:kimi" as AcpBackendId,
+    registryId: "kimi",
+    name: "Kimi Code CLI",
+    version: "2.1.0",
+    distributionKind: "binary",
+    distributionSource: "/usr/local/bin/kimi",
+    installStatus: "installed",
+    authStatus: "authenticated",
+    verificationStatus: "verified",
+    allowlistRuleId: "kimi-official",
+    installedAt: 1000,
+    updatedAt: 1000,
+    launchDescriptor: {
+      backendId: "acp:kimi" as AcpBackendId,
+      registryId: "kimi",
+      distributionKind: "binary",
+      command: "/usr/local/bin/kimi",
+      args: ["acp"],
+      env: {},
+    },
+    runtimeCapabilities: {
+      schemaVersion: 1,
+      status: "discovered",
+      protocolVersion: 2,
+      protocolGeneration: 2,
+      checkedAt: 1000,
+      agentCapabilities: {
+        loadSession: true,
+        session: {
+          list: true,
+          resume: true,
+          fork: true,
+          close: true,
+          delete: true,
+          additionalDirectories: true,
+        },
+        auth: { logout: true },
+        providers: true,
+      },
+    },
+    ...overrides,
+  };
+}
+
+describe("ACP cross-layer v1/v2 wiring", () => {
+  it("wires onElicitationComplete in createDefaultClient to emit mcpServer/elicitation/complete and classifies it for Federation", async () => {
+    const store = createInMemorySessionStore();
+    const events: AgentEvent[] = [];
+    const transport = new FakeJsonRpcTransport((method) => {
+      if (method === "initialize") {
+        return {
+          protocolVersion: 1,
+          agentCapabilities: { loadSession: true },
+        };
+      }
+      if (method === "session/new") {
+        return { sessionId: "sess-1" };
+      }
+      return {};
+    });
+
+    const agent = buildInstalledV2Agent();
+    const adapter = new AcpBackendAdapter({
+      acpAgentStore: createInMemoryAgentStore([agent]),
+      acpSessionStore: store,
+      acpRolloutStore: {
+        appendUpdate: () => undefined,
+        readReplay: () => emptyReplay(),
+        readUpdates: () => [],
+        deleteSession: () => undefined,
+      },
+      captureStores: [],
+      createAcpTransport: () => transport,
+      discoverLocalAcpAgents: async () => [buildInstalledV2Agent()],
+      emit: async (event) => {
+        events.push(event);
+      },
+      handleServerRequest: async () => ({ action: "accept" }),
+    });
+
+    const client = await adapter.getClient("acp:kimi");
+    await client.startSession({
+      cwd: "/repo",
+      executionMode: "default",
+      title: "OAuth thread",
+    });
+
+    const response = await transport.sendServerRequest(42, "elicitation/create", {
+      sessionId: "sess-1",
+      mode: "url",
+      url: "https://example.com/oauth",
+      elicitationId: "elicit-123",
+      message: "Sign in to continue",
+    });
+    expect(response).toEqual({ action: "accept" });
+
+    transport.emitNotification("elicitation/complete", {
+      elicitationId: "elicit-123",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(events).toContainEqual({
+      backend: "acp:kimi",
+      notification: {
+        method: "mcpServer/elicitation/complete",
+        params: {
+          threadId: "sess-1",
+          elicitationId: "elicit-123",
+          requestId: "42",
+        },
+      },
+    });
+    expect(federationEventClassForMethod("mcpServer/elicitation/complete")).toBe("pending_requests");
+  });
+
+  it("emits live notice, compaction_update, plan_update, terminal_update, and usage_update.cost during active turns", async () => {
+    const store = createInMemorySessionStore();
+    const events: AgentEvent[] = [];
+    let resolvePrompt!: (value: unknown) => void;
+    const transport = new FakeJsonRpcTransport((method) => {
+      if (method === "initialize") {
+        return { protocolVersion: 1, agentCapabilities: { loadSession: true } };
+      }
+      if (method === "session/new") {
+        return { sessionId: "sess-live" };
+      }
+      if (method === "session/prompt") {
+        return new Promise((resolve) => {
+          resolvePrompt = resolve;
+        });
+      }
+      return {};
+    });
+
+    const agent = buildInstalledV2Agent();
+    const adapter = new AcpBackendAdapter({
+      acpAgentStore: createInMemoryAgentStore([agent]),
+      acpSessionStore: store,
+      acpRolloutStore: {
+        appendUpdate: () => undefined,
+        readReplay: () => emptyReplay(),
+        readUpdates: () => [],
+        deleteSession: () => undefined,
+      },
+      captureStores: [],
+      createAcpTransport: () => transport,
+      discoverLocalAcpAgents: async () => [buildInstalledV2Agent()],
+      emit: async (event) => {
+        events.push(event);
+      },
+      handleServerRequest: async () => ({ decision: "approve" }),
+    });
+
+    const client = await adapter.getClient("acp:kimi");
+    await client.startSession({
+      cwd: "/repo",
+      executionMode: "default",
+      title: "Live updates",
+    });
+    const promptPromise = client.startPrompt({
+      sessionId: "sess-live",
+      prompt: "run checks",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    transport.emitNotification("session/update", {
+      sessionId: "sess-live",
+      update: {
+        sessionUpdate: "notice",
+        severity: "warning",
+        title: "Quota low",
+      },
+    });
+    transport.emitNotification("session/update", {
+      sessionId: "sess-live",
+      update: {
+        sessionUpdate: "plan_update",
+        plan: {
+          planId: "p1",
+          type: "items",
+          entries: [{ content: "Run tests", status: "in_progress" }],
+        },
+      },
+    });
+    transport.emitNotification("session/update", {
+      sessionId: "sess-live",
+      update: {
+        sessionUpdate: "compaction_update",
+        compactionId: "c1",
+        status: "completed",
+      },
+    });
+    transport.emitNotification("session/update", {
+      sessionId: "sess-live",
+      update: {
+        sessionUpdate: "terminal_update",
+        terminalId: "t1",
+        command: "pnpm lint",
+        exitStatus: { exitCode: 0 },
+      },
+    });
+    transport.emitNotification("session/update", {
+      sessionId: "sess-live",
+      update: {
+        sessionUpdate: "usage_update",
+        used: 25_000,
+        size: 100_000,
+        cost: { amount: 0.12, currency: "USD" },
+      },
+    });
+    // Re-emitting with same tokens but updated cost must emit again.
+    transport.emitNotification("session/update", {
+      sessionId: "sess-live",
+      update: {
+        sessionUpdate: "usage_update",
+        used: 25_000,
+        size: 100_000,
+        cost: { amount: 0.18, currency: "USD" },
+      },
+    });
+
+    resolvePrompt({ stopReason: "end_turn" });
+    await promptPromise;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const methods = events.map((event) => event.notification.method);
+    expect(methods).toContain("warning");
+    expect(methods).toContain("turn/plan/updated");
+    expect(methods).toContain("thread/compacted");
+
+    const contextWindowEvents = events.filter(
+      (event) => event.notification.method === "thread/contextWindow/updated",
+    );
+    expect(contextWindowEvents).toHaveLength(2);
+    expect(contextWindowEvents[0]?.notification.params).toMatchObject({
+      threadId: "sess-live",
+      usedTokens: 25_000,
+      modelContextWindow: 100_000,
+      cost: { amount: 0.12, currency: "USD" },
+    });
+    expect(contextWindowEvents[1]?.notification.params).toMatchObject({
+      threadId: "sess-live",
+      usedTokens: 25_000,
+      modelContextWindow: 100_000,
+      cost: { amount: 0.18, currency: "USD" },
+    });
+
+    const compactionEvent = events.find(
+      (event) =>
+        event.notification.method === "item/completed"
+        && (event.notification.params as { item?: { type?: string } }).item?.type === "contextCompaction",
+    );
+    expect(compactionEvent).toBeDefined();
+    expect(summarizeToolActivityFromBackendEvent(compactionEvent!)).toMatchObject({
+      kind: "tool",
+      status: "completed",
+      title: "Compacted context",
+    });
+  });
+
+  it("formats ACP contextWindow and cost in Messaging contextUsageSummaryFromValue", () => {
+    expect(
+      contextUsageSummaryFromValue({
+        usedTokens: 45_000,
+        modelContextWindow: 200_000,
+        cost: { amount: 0.045, currency: "USD" },
+      }),
+    ).toBe("Context: 45,000 / 200,000 (23%) · $0.045");
+
+    expect(
+      contextUsageSummaryFromValue({
+        usedTokens: 100_000,
+        modelContextWindow: 200_000,
+        cost: { amount: 1.25, currency: "EUR" },
+      }),
+    ).toBe("Context: 100,000 / 200,000 (50%) · 1.25 EUR");
+
+    expect(
+      contextUsageSummaryFromValue({
+        cost: { amount: 0.25, currency: "USD" },
+        last_token_usage: {
+          input_tokens: 1_000,
+          cached_input_tokens: 200,
+          output_tokens: 300,
+        },
+      }),
+    ).toBe("Latest request usage: 800 uncached in · 200 cached · 300 out · $0.25");
+  });
+
+  it("advertises extended ACP methods and forkThread capability in describeInstalledAcpBackend", () => {
+    const backend = describeInstalledAcpBackend(buildInstalledV2Agent());
+    expect(backend.methods).toEqual([
+      "session/new",
+      "session/load",
+      "session/list",
+      "session/resume",
+      "session/fork",
+      "session/close",
+      "session/delete",
+      "session/prompt",
+      "session/cancel",
+      "logout",
+      "providers/list",
+    ]);
+    expect(backend.capabilities.forkThread).toBe(true);
+  });
+
+  it("wires forkSession, deleteSession, resumeSession, and persisted additionalDirectories across ACP restarts", async () => {
+    const store = createInMemorySessionStore();
+    const rolloutDeleted: Array<{ backendId: string; sessionId: string }> = [];
+    const clientCalls: {
+      fork: unknown[];
+      del: string[];
+      resume: unknown[];
+      setDirs: Array<{ sessionId: string; dirs: readonly string[] }>;
+    } = { fork: [], del: [], resume: [], setDirs: [] };
+
+    const makeFakeClient = (): AcpRuntimeClient => ({
+      initialize: async () => undefined,
+      dispose: async () => undefined,
+      cancelSession: async () => undefined,
+      ensureSession: async () => undefined,
+      loadSession: async () => ({
+        entries: [],
+        messages: [],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+        threadStatus: "idle",
+      }),
+      readReplay: () => ({
+        entries: [],
+        messages: [],
+        pagination: { supportsPagination: false, hasPreviousPage: false },
+        threadStatus: "idle",
+      }),
+      refreshSession: async () => undefined,
+      startSession: async (params) => {
+        const meta: AcpSessionMetadata = {
+          backendId: "acp:kimi",
+          sessionId: params.sessionId ?? "sess-main",
+          title: params.title ?? "Untitled thread",
+          cwd: params.cwd,
+          ...(params.additionalDirectories?.length
+            ? { additionalDirectories: [...params.additionalDirectories] }
+            : {}),
+          createdAt: 1000,
+          updatedAt: 1000,
+          executionMode: params.executionMode,
+          status: "idle",
+        };
+        store.upsertSession!(meta);
+        return meta;
+      },
+      startPrompt: async (params) => ({ sessionId: params.sessionId, turnId: "turn-1" }),
+      ownsSession: () => false,
+      forkSession: async (params) => {
+        clientCalls.fork.push(params);
+        const forked: AcpSessionMetadata = {
+          backendId: "acp:kimi",
+          sessionId: "sess-forked",
+          title: params.title ?? "Forked",
+          cwd: params.cwd,
+          ...(params.additionalDirectories?.length
+            ? { additionalDirectories: [...params.additionalDirectories] }
+            : {}),
+          createdAt: 2000,
+          updatedAt: 2000,
+          executionMode: params.executionMode ?? "default",
+          status: "idle",
+        };
+        store.upsertSession!(forked);
+        return forked;
+      },
+      deleteSession: async (sessionId) => {
+        clientCalls.del.push(sessionId);
+        return true;
+      },
+      resumeSession: async (metadata, options) => {
+        clientCalls.resume.push({ sessionId: metadata.sessionId, options });
+        return {};
+      },
+      setSessionAdditionalDirectories: (sessionId, dirs) => {
+        clientCalls.setDirs.push({ sessionId, dirs });
+      },
+    });
+
+    const agent = buildInstalledV2Agent();
+    const adapter = new AcpBackendAdapter({
+      acpAgentStore: createInMemoryAgentStore([agent]),
+      acpSessionStore: store,
+      acpRolloutStore: {
+        appendUpdate: () => undefined,
+        readReplay: () => emptyReplay(),
+        readUpdates: () => [],
+        deleteSession: (backendId, sessionId) => {
+          rolloutDeleted.push({ backendId, sessionId });
+        },
+      },
+      captureStores: [],
+      createAcpClient: () => makeFakeClient(),
+      discoverLocalAcpAgents: async () => [buildInstalledV2Agent()],
+      emit: async () => undefined,
+      handleServerRequest: async () => ({ decision: "approve" }),
+    });
+
+    const client = await adapter.getClient("acp:kimi");
+    await client.startSession({
+      cwd: "/repo/primary",
+      executionMode: "default",
+      title: "Main thread",
+    });
+
+    await adapter.syncSessionAdditionalDirectories("acp:kimi", "sess-main", [
+      "/repo/primary",
+      "/repo/extra-a",
+      "/repo/extra-b",
+      "/repo/extra-a",
+    ]);
+    expect(store.getSession("acp:kimi", "sess-main")?.additionalDirectories).toEqual([
+      "/repo/extra-a",
+      "/repo/extra-b",
+    ]);
+    expect(clientCalls.setDirs).toEqual([
+      { sessionId: "sess-main", dirs: ["/repo/extra-a", "/repo/extra-b"] },
+    ]);
+
+    // Resume passes persisted additionalDirectories even after client restart.
+    await adapter.resumeSession("acp:kimi", "sess-main");
+    expect(clientCalls.resume).toEqual([
+      {
+        sessionId: "sess-main",
+        options: { additionalDirectories: ["/repo/extra-a", "/repo/extra-b"] },
+      },
+    ]);
+
+    const forked = await adapter.forkSession({
+      backend: "acp:kimi",
+      sourceThreadId: "sess-main",
+    });
+    expect(forked.sessionId).toBe("sess-forked");
+    expect(clientCalls.fork).toEqual([
+      expect.objectContaining({
+        sessionId: "sess-main",
+        cwd: "/repo/primary",
+        additionalDirectories: ["/repo/extra-a", "/repo/extra-b"],
+      }),
+    ]);
+
+    await adapter.deleteSession("acp:kimi", "sess-forked");
+    expect(clientCalls.del).toEqual(["sess-forked"]);
+    expect(rolloutDeleted).toEqual([{ backendId: "acp:kimi", sessionId: "sess-forked" }]);
+    expect(store.getSession("acp:kimi", "sess-forked")).toBeUndefined();
+  });
+
+  it("syncs remaining additionalDirectories on detachOwnedThreadDirectory", async () => {
+    const primary: LinkedDirectorySummary = {
+      id: "dir-primary",
+      kind: "local",
+      label: "primary",
+      path: "/repo/primary",
+    };
+    const extraA: LinkedDirectorySummary = {
+      id: "dir-extra-a",
+      kind: "local",
+      label: "extra-a",
+      path: "/repo/extra-a",
+    };
+    const extraB: LinkedDirectorySummary = {
+      id: "dir-extra-b",
+      kind: "local",
+      label: "extra-b",
+      path: "/repo/extra-b",
+    };
+    const thread: AppServerThreadSummary = {
+      id: "sess-1",
+      source: "acp:kimi",
+      title: "Thread",
+      titleSource: "explicit",
+      projectKey: "/repo/primary",
+      createdAt: 1,
+      updatedAt: 1,
+      linkedDirectories: [primary],
+    };
+    const syncThreadAdditionalDirectories = vi.fn(async () => undefined);
+    const publishLocalEvent = vi.fn(async () => undefined);
+
+    const result = await detachOwnedThreadDirectory(
+      { backend: "acp:kimi", threadId: "sess-1", directory: extraA },
+      {
+        overlayStore: {
+          getThreadOverlayState: async () => ({
+            backend: "acp:kimi",
+            threadId: "sess-1",
+            executionMode: "default",
+            extraLinkedDirectories: [extraA, extraB],
+          }),
+          removeLinkedDirectory: async () => ({
+            backend: "acp:kimi",
+            threadId: "sess-1",
+            executionMode: "default",
+            extraLinkedDirectories: [extraB],
+          }),
+        },
+        registry: {
+          listThreads: async () => [thread],
+          publishLocalEvent,
+          syncThreadAdditionalDirectories,
+        },
+      },
+    );
+
+    expect(result.ok).toBe(true);
+    expect(syncThreadAdditionalDirectories).toHaveBeenCalledWith({
+      backend: "acp:kimi",
+      threadId: "sess-1",
+      directories: [extraB],
+    });
+  });
+
+  it("covers session/request_permission, fs/write_text_file, and terminal/create in isAcpPermissionRequest while excluding plan exit and elicitations", () => {
+    const base = { threadId: "t1", requestId: "r1" };
+    const cases: Array<{ request: AppServerPendingRequestNotification; expected: boolean }> = [
+      {
+        request: {
+          method: "item/commandExecution/requestApproval",
+          params: { ...base, acpMethod: "session/request_permission" },
+        },
+        expected: true,
+      },
+      {
+        request: {
+          method: "item/fileChange/requestApproval",
+          params: { ...base, acpMethod: "fs/write_text_file" },
+        },
+        expected: true,
+      },
+      {
+        request: {
+          method: "item/commandExecution/requestApproval",
+          params: { ...base, acpMethod: "terminal/create" },
+        },
+        expected: true,
+      },
+      {
+        request: {
+          method: "item/commandExecution/requestApproval",
+          params: { ...base, acpMethod: "_x.ai/exit_plan_mode" },
+        },
+        expected: false,
+      },
+      {
+        request: {
+          method: "item/fileChange/requestApproval",
+          params: { ...base, acpMethod: "session/request_permission" },
+        },
+        expected: false,
+      },
+      {
+        request: {
+          method: "mcpServer/elicitation/request",
+          params: {
+            ...base,
+            turnId: null,
+            serverName: "kimi",
+            mode: "url",
+            message: "Authorize",
+            url: "https://example.com",
+            _meta: null,
+          },
+        },
+        expected: false,
+      },
+    ];
+
+    for (const testCase of cases) {
+      expect(isAcpPermissionRequest(testCase.request)).toBe(testCase.expected);
+    }
+  });
+});

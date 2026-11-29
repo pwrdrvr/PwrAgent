@@ -197,7 +197,8 @@ export interface MessagingStorage<Records extends MessagingStorageRecords> {
   findActivePendingIntentsForRequest(params: {
     backend: Records["binding"]["backend"];
     threadId: Records["binding"]["threadId"];
-    requestId: string;
+    requestId?: string;
+    elicitationId?: string;
     now?: number;
   }): Promise<Records["pendingIntent"][]>;
 

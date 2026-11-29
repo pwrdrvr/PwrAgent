@@ -14452,6 +14452,71 @@ describe("useThreadSessionState", () => {
     }
   });
 
+  it("clears a pending URL elicitation when mcpServer/elicitation/complete arrives and preserves cost on contextWindow updates", async () => {
+    let emit!: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0];
+    const empty = readThreadResponse({ entries: [], hasPreviousPage: false });
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => { emit = listener; return () => undefined; },
+      readThread: vi.fn().mockResolvedValue(empty),
+    };
+    const { result } = renderHook(() => useThreadSessionState({
+      desktopApi,
+      thread: {
+        ...buildThread({ id: "thread-acp-1", updatedAt: 1_000 }),
+        source: "acp:kimi",
+      },
+    }));
+    await waitForThreadHydration(result);
+
+    act(() => emit({
+      backend: "acp:kimi",
+      notification: {
+        method: "mcpServer/elicitation/request",
+        params: {
+          threadId: "thread-acp-1",
+          turnId: "turn-1",
+          requestId: "req-99",
+          serverName: "kimi",
+          mode: "url",
+          message: "Complete OAuth",
+          url: "https://example.com/oauth",
+          elicitationId: "elicit-oauth-1",
+          _meta: null,
+        },
+      },
+    }));
+    expect(result.current.pendingMcpInteraction?.url?.elicitationId).toBe("elicit-oauth-1");
+
+    act(() => emit({
+      backend: "acp:kimi",
+      notification: {
+        method: "mcpServer/elicitation/complete",
+        params: {
+          threadId: "thread-acp-1",
+          elicitationId: "elicit-oauth-1",
+        },
+      },
+    }));
+    expect(result.current.pendingMcpInteraction).toBeUndefined();
+
+    act(() => emit({
+      backend: "acp:kimi",
+      notification: {
+        method: "thread/contextWindow/updated",
+        params: {
+          threadId: "thread-acp-1",
+          usedTokens: 40_000,
+          modelContextWindow: 200_000,
+          cost: { amount: 0.045, currency: "USD" },
+        },
+      },
+    }));
+    expect(result.current.contextWindow?.cost).toEqual({
+      amount: 0.045,
+      currency: "USD",
+    });
+  });
+
   it("updates and clears pending MCP interactions", async () => {
     const agentEventListeners = new Set<
       Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0]

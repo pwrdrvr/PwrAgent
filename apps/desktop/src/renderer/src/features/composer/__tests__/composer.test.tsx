@@ -6952,6 +6952,43 @@ describe("Composer", () => {
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
   });
 
+  it("renders reported session cost in the context usage card when present", () => {
+    const thread: NavigationThreadSummary = {
+      id: "thread-acp-cost",
+      title: "ACP cost usage",
+      titleSource: "explicit",
+      source: "acp:kimi",
+      executionMode: "default",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+
+    render(
+      <Composer
+        backends={[backendSummary("codex")]}
+        contextWindow={{
+          totalTokens: 40_000,
+          modelContextWindow: 200_000,
+          remainingTokens: 160_000,
+          usedPercent: 20,
+          remainingPercent: 80,
+          cost: { amount: 0.045, currency: "USD" },
+        }}
+        disabled={false}
+        skills={[]}
+        thread={thread}
+      />,
+    );
+
+    const moon = screen.getByRole("img", { name: /Context window/ });
+    fireEvent.mouseEnter(moon);
+
+    const card = screen.getByRole("tooltip");
+    expect(within(card).getByText("Session total")).toBeInTheDocument();
+    expect(within(card).getByText("Cost")).toBeInTheDocument();
+    expect(within(card).getByText("$0.045")).toBeInTheDocument();
+  });
+
   it("live-updates the open context usage card as token usage changes", () => {
     const thread: NavigationThreadSummary = {
       id: "thread-1",

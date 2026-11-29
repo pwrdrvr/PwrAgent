@@ -3,6 +3,7 @@ import {
   acpContextWindowFill,
   acpContextWindowNotification,
   AcpLiveToolUpdateResolver,
+  acpLiveUpdateNotifications,
   AcpModelRetryTracker,
   acpToolUpdateNotifications,
   acpTurnCompletedUsageNotification,
@@ -1097,5 +1098,329 @@ describe("AcpModelRetryTracker", () => {
     observe(tracker, retry(1));
     tracker.clearTurn({ backendId: "acp:grok", threadId: "session-1", turnId: "turn-1" });
     expect(observe(tracker, { sessionUpdate: "tool_call", toolCallId: "t-1" })).toBeUndefined();
+  });
+});
+
+describe("acpLiveUpdateNotifications", () => {
+  it("translates ACP notice updates into warning notifications with activity-only for info", () => {
+    expect(
+      acpLiveUpdateNotifications({
+        threadId: "session-1",
+        turnId: "turn-1",
+        update: {
+          sessionUpdate: "notice",
+          severity: "info",
+          title: "Indexing workspace",
+          description: "Scanning 12 files",
+        },
+      }),
+    ).toEqual([
+      {
+        method: "warning",
+        params: {
+          threadId: "session-1",
+          message: "Indexing workspace: Scanning 12 files",
+          presentation: "activity-only",
+        },
+      },
+    ]);
+
+    expect(
+      acpLiveUpdateNotifications({
+        threadId: "session-1",
+        turnId: "turn-1",
+        update: {
+          sessionUpdate: "notice",
+          severity: "warning",
+          title: "Rate limit approaching",
+        },
+      }),
+    ).toEqual([
+      {
+        method: "warning",
+        params: {
+          threadId: "session-1",
+          message: "Rate limit approaching",
+        },
+      },
+    ]);
+  });
+
+  it("translates ACP compaction_update lifecycle into contextCompaction items and thread/compacted", () => {
+    expect(
+      acpLiveUpdateNotifications({
+        threadId: "session-1",
+        turnId: "turn-1",
+        update: {
+          sessionUpdate: "compaction_update",
+          compactionId: "cmp-1",
+          status: "in_progress",
+        },
+      }),
+    ).toEqual([
+      {
+        method: "item/started",
+        params: {
+          threadId: "session-1",
+          turnId: "turn-1",
+          item: {
+            id: "acp-compaction:session-1:cmp-1",
+            type: "contextCompaction",
+            status: "in_progress",
+            title: "Compacting context",
+          },
+        },
+      },
+    ]);
+
+    expect(
+      acpLiveUpdateNotifications({
+        threadId: "session-1",
+        turnId: "turn-1",
+        update: {
+          sessionUpdate: "compaction_update",
+          compactionId: "cmp-1",
+          status: "completed",
+          summary: [{ type: "text", text: "Summarized prior turns" }],
+        },
+      }),
+    ).toEqual([
+      {
+        method: "item/completed",
+        params: {
+          threadId: "session-1",
+          turnId: "turn-1",
+          item: {
+            id: "acp-compaction:session-1:cmp-1",
+            type: "contextCompaction",
+            status: "completed",
+            title: "Compacted context",
+            summary: "Summarized prior turns",
+          },
+        },
+      },
+      {
+        method: "thread/compacted",
+        params: {
+          threadId: "session-1",
+          itemId: "acp-compaction:session-1:cmp-1",
+        },
+      },
+    ]);
+
+    expect(
+      acpLiveUpdateNotifications({
+        threadId: "session-1",
+        turnId: "turn-1",
+        update: {
+          sessionUpdate: "compaction_update",
+          compactionId: "cmp-2",
+          status: "failed",
+          error: "context too short",
+        },
+      }),
+    ).toEqual([
+      {
+        method: "item/completed",
+        params: {
+          threadId: "session-1",
+          turnId: "turn-1",
+          item: {
+            id: "acp-compaction:session-1:cmp-2",
+            type: "contextCompaction",
+            status: "failed",
+            title: "Context compaction failed",
+            error: "context too short",
+          },
+        },
+      },
+    ]);
+  });
+
+  it("translates ACP plan_update items, markdown, and file variants into turn/plan/updated", () => {
+    expect(
+      acpLiveUpdateNotifications({
+        threadId: "session-1",
+        turnId: "turn-1",
+        update: {
+          sessionUpdate: "plan_update",
+          plan: {
+            planId: "plan-1",
+            type: "items",
+            entries: [
+              { content: "Inspect tests", status: "completed" },
+              { content: "Wire adapter", status: "in_progress" },
+              { content: "Verify lint", status: "queued" },
+            ],
+          },
+        },
+      }),
+    ).toEqual([
+      {
+        method: "turn/plan/updated",
+        params: {
+          threadId: "session-1",
+          turnId: "turn-1",
+          plan: {
+            steps: [
+              { step: "Inspect tests", status: "completed" },
+              { step: "Wire adapter", status: "in_progress" },
+              { step: "Verify lint", status: "pending" },
+            ],
+          },
+        },
+      },
+    ]);
+
+    expect(
+      acpLiveUpdateNotifications({
+        threadId: "session-1",
+        turnId: "turn-1",
+        update: {
+          sessionUpdate: "plan_update",
+          plan: {
+            planId: "plan-2",
+            type: "markdown",
+            content: "1. Build\n2. Ship",
+          },
+        },
+      }),
+    ).toEqual([
+      {
+        method: "turn/plan/updated",
+        params: {
+          threadId: "session-1",
+          turnId: "turn-1",
+          plan: {
+            explanation: "1. Build\n2. Ship",
+            steps: [],
+          },
+        },
+      },
+    ]);
+
+    expect(
+      acpLiveUpdateNotifications({
+        threadId: "session-1",
+        update: {
+          sessionUpdate: "plan_update",
+          plan: {
+            planId: "plan-3",
+            type: "file",
+            uri: "file:///repo/PLAN.md",
+          },
+        },
+      }),
+    ).toEqual([]);
+  });
+
+  it("translates ACP terminal_update start and sparse completion using resolver metadata", () => {
+    const resolver = new AcpLiveToolUpdateResolver();
+    const startUpdate = resolver.resolveTerminalUpdate({
+      backendId: "acp:kimi",
+      threadId: "session-1",
+      turnId: "turn-1",
+      update: {
+        sessionUpdate: "terminal_update",
+        terminalId: "term-1",
+        command: "pnpm test",
+        cwd: "/repo",
+      },
+    });
+    expect(
+      acpLiveUpdateNotifications({
+        threadId: "session-1",
+        turnId: "turn-1",
+        update: startUpdate,
+      }),
+    ).toEqual([
+      {
+        method: "item/started",
+        params: {
+          threadId: "session-1",
+          turnId: "turn-1",
+          item: {
+            id: "acp-terminal:session-1:term-1",
+            type: "commandExecution",
+            toolName: "terminal",
+            status: "in_progress",
+            command: "pnpm test",
+            commandSource: "shell",
+            cwd: "/repo",
+          },
+        },
+      },
+    ]);
+
+    const doneUpdate = resolver.resolveTerminalUpdate({
+      backendId: "acp:kimi",
+      threadId: "session-1",
+      turnId: "turn-1",
+      update: {
+        sessionUpdate: "terminal_update",
+        terminalId: "term-1",
+        output: { data: Buffer.from("all green\n", "utf8").toString("base64") },
+        exitStatus: { exitCode: 0 },
+      },
+    });
+    expect(
+      acpLiveUpdateNotifications({
+        threadId: "session-1",
+        turnId: "turn-1",
+        update: doneUpdate,
+      }),
+    ).toEqual([
+      {
+        method: "item/completed",
+        params: {
+          threadId: "session-1",
+          turnId: "turn-1",
+          item: {
+            id: "acp-terminal:session-1:term-1",
+            type: "commandExecution",
+            toolName: "terminal",
+            status: "completed",
+            command: "pnpm test",
+            commandSource: "shell",
+            cwd: "/repo",
+            data: { output: "all green\n" },
+            exitCode: 0,
+          },
+        },
+      },
+    ]);
+  });
+
+  it("propagates usage_update.cost through readAcpContextTokens and acpContextWindowNotification", () => {
+    const reported = readAcpContextTokens({
+      sessionUpdate: "usage_update",
+      used: 40_000,
+      size: 200_000,
+      cost: { amount: 0.045, currency: "USD" },
+    });
+    expect(reported).toEqual({
+      usedTokens: 40_000,
+      modelContextWindow: 200_000,
+      cost: { amount: 0.045, currency: "USD" },
+    });
+    const fill = acpContextWindowFill(reported?.usedTokens, reported?.modelContextWindow);
+    expect(fill).toEqual({ usedTokens: 40_000, modelContextWindow: 200_000 });
+    expect(
+      acpContextWindowNotification({
+        threadId: "session-1",
+        turnId: "turn-1",
+        fill: fill!,
+        cost: reported?.cost,
+      }),
+    ).toEqual({
+      method: "thread/contextWindow/updated",
+      params: {
+        threadId: "session-1",
+        turnId: "turn-1",
+        usedTokens: 40_000,
+        modelContextWindow: 200_000,
+        cost: { amount: 0.045, currency: "USD" },
+      },
+    });
   });
 });

@@ -144,6 +144,7 @@ export type ThreadViewportState = {
 
 export type ThreadContextWindowState = {
   cachedInputTokens?: number;
+  cost?: { amount: number; currency: string };
   cumulativeCachedInputTokens?: number;
   cumulativeInputTokens?: number;
   cumulativeOutputTokens?: number;
@@ -3737,13 +3738,30 @@ function contextWindowFill(
   };
 }
 
+function readContextWindowCost(
+  value: unknown,
+): { amount: number; currency: string } | undefined {
+  const record = readRecord(value);
+  if (!record) return undefined;
+  const amount = record.amount;
+  const currency = typeof record.currency === "string" ? record.currency.trim() : "";
+  if (typeof amount !== "number" || !Number.isFinite(amount) || amount < 0 || !currency) {
+    return undefined;
+  }
+  return { amount, currency };
+}
+
 function readContextWindowFill(reading: unknown): ThreadContextWindowState | undefined {
   const record = readRecord(reading);
   if (!record) return undefined;
   const { usedTokens, modelContextWindow } = record;
   if (typeof usedTokens !== "number" || !Number.isFinite(usedTokens) || usedTokens < 0
     || typeof modelContextWindow !== "number" || !Number.isFinite(modelContextWindow) || modelContextWindow <= 0) return undefined;
-  return contextWindowFill(usedTokens, modelContextWindow);
+  const cost = readContextWindowCost(record.cost);
+  return {
+    ...contextWindowFill(usedTokens, modelContextWindow),
+    ...(cost ? { cost } : {}),
+  };
 }
 
 function normalizeThreadContextWindowState(
@@ -7583,7 +7601,8 @@ export function useThreadSessionState(params: {
         || isApprovalRequestNotification(event.notification)
         || isRequestUserInputNotification(event.notification)
         || isMcpElicitationNotification(event.notification)
-        || event.notification.method === "serverRequest/resolved") {
+        || event.notification.method === "serverRequest/resolved"
+        || event.notification.method === "mcpServer/elicitation/complete") {
         const previous = liveLifecycleVersionsRef.current.get(targetThreadKey);
         liveLifecycleVersionsRef.current.set(targetThreadKey, {
           revision: (previous?.revision ?? 0) + 1,
@@ -8230,6 +8249,27 @@ export function useThreadSessionState(params: {
             expectOwnUpdate: true,
             interacted: retainTranscript || withRootTurn.interacted,
             lastTouchedAt: nextLastTouchedAt,
+          };
+        }
+
+        if (event.notification.method === "mcpServer/elicitation/complete") {
+          const { elicitationId, requestId } = event.notification.params;
+          const pendingMcpResolved = Boolean(
+            current.pendingMcpInteraction
+            && (
+              current.pendingMcpInteraction.url?.elicitationId === elicitationId
+              || (requestId !== undefined && current.pendingMcpInteraction.requestId === requestId)
+            ),
+          );
+          if (!pendingMcpResolved) {
+            return current;
+          }
+          const hasActiveTurnAfterResolve = Boolean(current.activeTurnId);
+          return {
+            ...current,
+            lastTouchedAt: nextLastTouchedAt,
+            pendingMcpInteraction: undefined,
+            pendingStatusText: hasActiveTurnAfterResolve ? "Thinking" : undefined,
           };
         }
 
@@ -9194,7 +9234,14 @@ export function useThreadSessionState(params: {
 
           return {
             ...current,
-            ...(contextWindow ? { contextWindow } : {}),
+            ...(contextWindow
+              ? {
+                  contextWindow:
+                    !contextWindow.cost && current.contextWindow?.cost
+                      ? { ...contextWindow, cost: current.contextWindow.cost }
+                      : contextWindow,
+                }
+              : {}),
             expectOwnUpdate:
               usageEntry && !holdUsageUntilTurnCompletes
                 ? true

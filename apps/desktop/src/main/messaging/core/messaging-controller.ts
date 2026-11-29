@@ -3122,7 +3122,11 @@ export class MessagingController {
     if (typeof params.threadId !== "string") {
       return;
     }
-    const summary = contextUsageSummaryFromValue(params.tokenUsage);
+    const summary = contextUsageSummaryFromValue(
+      event.notification.method === "thread/contextWindow/updated"
+        ? event.notification.params
+        : params.tokenUsage,
+    );
     if (!summary) {
       return;
     }
@@ -4897,15 +4901,35 @@ export class MessagingController {
 
 export { isMessagingInteractivePendingRequest };
 
-function contextUsageSummaryFromValue(value: unknown): string | undefined {
+export function contextUsageSummaryFromValue(value: unknown): string | undefined {
   const explicitSummary = findStringField(value, "summary");
   if (explicitSummary) {
     return explicitSummary;
   }
 
+  const costLabel = formatReportedUsageCost(value);
   const usage = findTokenUsageRecord(value);
   if (!usage) {
-    return undefined;
+    const root = asPlainRecord(value);
+    const usedTokens = root ? readNumberField(root, "usedTokens", "used_tokens") : undefined;
+    const modelContextWindow = root
+      ? readNumberField(root, "modelContextWindow", "model_context_window")
+      : undefined;
+    if (
+      usedTokens !== undefined
+      && usedTokens >= 0
+      && modelContextWindow !== undefined
+      && modelContextWindow > 0
+    ) {
+      const percent = Math.round(
+        Math.max(0, Math.min(100, (usedTokens / modelContextWindow) * 100)),
+      );
+      return [
+        `Context: ${formatContextUsageNumber(usedTokens)} / ${formatContextUsageNumber(modelContextWindow)} (${percent}%)`,
+        ...(costLabel ? [costLabel] : []),
+      ].join(" · ");
+    }
+    return costLabel ? `Session cost: ${costLabel}` : undefined;
   }
 
   const cachedInputTokens = Math.max(
@@ -4935,7 +4959,31 @@ function contextUsageSummaryFromValue(value: unknown): string | undefined {
     `Latest request usage: ${formatContextUsageNumber(uncachedInputTokens)} uncached in`,
     `${formatContextUsageNumber(cachedInputTokens)} cached`,
     outputLabel,
+    ...(costLabel ? [costLabel] : []),
   ].join(" · ");
+}
+
+function formatReportedUsageCost(value: unknown): string | undefined {
+  const root = asPlainRecord(value);
+  const cost = asPlainRecord(root?.cost);
+  if (!cost) {
+    return undefined;
+  }
+  const amount = readNumberField(cost, "amount");
+  const currency = typeof cost.currency === "string" ? cost.currency.trim() : "";
+  if (amount === undefined || amount < 0 || !currency) {
+    return undefined;
+  }
+  const formattedAmount =
+    amount >= 0.1
+      ? amount.toFixed(2)
+      : (() => {
+          const precise = amount.toFixed(3);
+          return precise.endsWith("0") ? amount.toFixed(2) : precise;
+        })();
+  return currency.toUpperCase() === "USD"
+    ? `$${formattedAmount}`
+    : `${formattedAmount} ${currency}`;
 }
 
 function findTokenUsageRecord(value: unknown): Record<string, unknown> | undefined {

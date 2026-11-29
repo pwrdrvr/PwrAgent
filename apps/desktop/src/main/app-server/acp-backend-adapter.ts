@@ -94,6 +94,7 @@ import {
   AcpModelRetryTracker,
   acpContextWindowFill,
   acpContextWindowNotification,
+  acpLiveUpdateNotifications,
   acpToolUpdateNotifications,
   acpUsageNotification,
   readAcpContextTokens,
@@ -117,8 +118,13 @@ import { acpWorkspaceHistory, mergeAcpSyntheticHistory, prependAcpWorkspaceHisto
 import type { AcpInstalledAgentRecord, AcpRegistrySnapshot } from "../acp/acp-registry-types";
 import {
   acpRuntimeSupportsHttpMcp,
+  acpRuntimeSupportsLogout,
+  acpRuntimeSupportsProviders,
+  acpRuntimeSupportsSessionDelete,
+  acpRuntimeSupportsSessionFork,
   acpRuntimeSupportsSessionHistoryReplay,
   acpRuntimeSupportsSessionLoad,
+  acpRuntimeSupportsSessionResume,
 } from "../acp/acp-runtime-capabilities";
 import {
   acpSessionExecutionMode,
@@ -308,7 +314,10 @@ export type AcpRuntimeClient = Pick<
       | "closeIdleSessions"
       | "closeSessionForArchive"
       | "closeSessionForTransfer"
+      | "deleteSession"
+      | "forkSession"
       | "retireManagedReviewSession"
+      | "resumeSession"
       | "didSessionLoadReplayHistory"
       | "disconnected"
       | "hasActiveOperations"
@@ -322,6 +331,7 @@ export type AcpRuntimeClient = Pick<
       | "sendControlPrompt"
       | "sessionSupportsManagedReviewLedger"
       | "setRuntimeOption"
+      | "setSessionAdditionalDirectories"
       | "steerSession"
       | "supportsArchivedSessionRestore"
       | "supportsJobMonitorControl"
@@ -689,12 +699,42 @@ function hashString(value: string): string {
   return hash.toString(16);
 }
 
+function normalizeSessionAdditionalDirectories(
+  directories: readonly string[],
+  primaryCwd?: string,
+): string[] {
+  const normalizedPrimary = primaryCwd?.trim() ? path.resolve(primaryCwd.trim()) : undefined;
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const dir of directories) {
+    const trimmed = dir.trim();
+    if (!trimmed) {
+      continue;
+    }
+    const resolved = path.resolve(trimmed);
+    const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    const primaryKey = normalizedPrimary
+      ? (process.platform === "win32" ? normalizedPrimary.toLowerCase() : normalizedPrimary)
+      : undefined;
+    if (key === primaryKey || seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    result.push(trimmed);
+  }
+  return result;
+}
+
 export function buildAcpCapabilities(
   agentCapabilities?: AcpAgentCapabilities,
+  runtimeCapabilities?: BackendAcpRuntimeCapabilities,
 ): BackendCapabilities {
   return {
     listThreads: true,
     createThread: true,
+    ...(acpRuntimeSupportsSessionFork(runtimeCapabilities)
+      ? { forkThread: true }
+      : {}),
     resumeThread: true,
     archiveThread: true,
     restoreThread: true,
@@ -763,10 +803,35 @@ export function describeInstalledAcpBackend(
       ...(acpRuntimeSupportsSessionLoad(runtimeCapabilities)
         ? ["session/load"]
         : []),
+      ...(runtimeCapabilities?.agentCapabilities?.session?.list === true
+        ? ["session/list"]
+        : []),
+      ...(acpRuntimeSupportsSessionResume(runtimeCapabilities)
+        || runtimeCapabilities?.protocolGeneration === 2
+        ? ["session/resume"]
+        : []),
+      ...(acpRuntimeSupportsSessionFork(runtimeCapabilities)
+        ? ["session/fork"]
+        : []),
+      ...(runtimeCapabilities?.agentCapabilities?.session?.close === true
+        ? ["session/close"]
+        : []),
+      ...(acpRuntimeSupportsSessionDelete(runtimeCapabilities)
+        ? ["session/delete"]
+        : []),
       "session/prompt",
       "session/cancel",
+      ...(acpRuntimeSupportsLogout(runtimeCapabilities)
+        ? ["logout"]
+        : []),
+      ...(acpRuntimeSupportsProviders(runtimeCapabilities)
+        ? ["providers/list"]
+        : []),
     ],
-    capabilities: buildAcpCapabilities(effectiveAcpAgentCapabilities(agent)),
+    capabilities: buildAcpCapabilities(
+      effectiveAcpAgentCapabilities(agent),
+      runtimeCapabilities,
+    ),
     executionModes: buildAcpExecutionModes(agent, available, unavailableReason),
     launchpadOptions: buildAcpLaunchpadOptions(
       runtimeCapabilities,
@@ -1558,7 +1623,14 @@ export class AcpBackendAdapter {
   // count on every streamed update, so this keeps one emit per change.
   private readonly liveContextWindows = new Map<
     string,
-    { usedTokens: unknown; modelContextWindow: unknown; turnId?: string; source?: "compaction" | "session" }
+    {
+      usedTokens: unknown;
+      modelContextWindow: unknown;
+      costAmount?: number;
+      costCurrency?: string;
+      turnId?: string;
+      source?: "compaction" | "session";
+    }
   >();
   private localAcpAgentsRevision = 0;
   private localAcpAgentsPromise?: Promise<AcpInstalledAgentRecord[]>;
@@ -2031,6 +2103,154 @@ export class AcpBackendAdapter {
     if (usesMultiSlotAccess(backendId)) {
       this.multiSlotSessionOwners.delete(multiSlotOwnerKey(backendId, sessionId));
     }
+  }
+
+  /**
+   * Delete a session remotely via `session/delete` (or Grok's vendor delete)
+   * when supported, then permanently delete PwrAgent's local session and
+   * rollout records.
+   */
+  async deleteSession(backendId: AcpBackendId, sessionId: string): Promise<void> {
+    if (!this.acpSessionStore?.deleteSession || !this.acpRolloutStore?.deleteSession) {
+      throw new Error("This ACP provider does not support permanent PwrAgent history deletion.");
+    }
+    const runtimeCapabilities = this.getInstalledAgent(backendId)?.runtimeCapabilities;
+    const ownerEntry = this.findSessionOwner(backendId, sessionId);
+    const shouldAttemptRemoteDelete =
+      Boolean(ownerEntry?.client.deleteSession)
+      || acpRuntimeSupportsSessionDelete(runtimeCapabilities)
+      || backendId === "acp:grok";
+    if (shouldAttemptRemoteDelete && !this.closed) {
+      try {
+        const client = ownerEntry
+          ? await ownerEntry.promise
+          : await this.getClientForSession(backendId, sessionId);
+        await client.deleteSession?.(sessionId);
+      } catch (error) {
+        acpBackendAdapterLog.warn("acp_remote_session_delete_failed", {
+          backend: backendId,
+          sessionId,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    this.deleteStoredSession(backendId, sessionId);
+  }
+
+  /**
+   * Fork an existing ACP session via `session/fork` when advertised by the
+   * agent, carrying over primary and additional workspace directories.
+   */
+  async forkSession(params: {
+    backend: AcpBackendId;
+    sourceThreadId: string;
+    cwd?: string;
+    additionalDirectories?: string[];
+    title?: string;
+    executionMode?: ThreadExecutionMode;
+  }): Promise<AcpSessionMetadata> {
+    const source = this.getSession(params.backend, params.sourceThreadId);
+    if (!source) {
+      throw new Error(`ACP session not found: ${params.sourceThreadId}`);
+    }
+    const executionMode = params.executionMode ?? source.executionMode;
+    const client = await this.getClientForSession(params.backend, params.sourceThreadId);
+    if (!client.forkSession) {
+      throw new Error("Selected ACP backend does not support session/fork.");
+    }
+    const additionalDirectories = normalizeSessionAdditionalDirectories(
+      params.additionalDirectories ?? source.additionalDirectories ?? [],
+      params.cwd ?? source.cwd,
+    );
+    const forked = await client.forkSession({
+      sessionId: params.sourceThreadId,
+      ...(params.cwd ? { cwd: params.cwd } : source.cwd ? { cwd: source.cwd } : {}),
+      ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
+      ...(params.title ? { title: params.title } : {}),
+      executionMode,
+    });
+    if (usesMultiSlotAccess(params.backend)) {
+      const ownerEntry = this.findSessionOwner(params.backend, params.sourceThreadId);
+      if (ownerEntry) {
+        this.multiSlotSessionOwners.set(
+          multiSlotOwnerKey(params.backend, forked.sessionId),
+          ownerEntry,
+        );
+      }
+    }
+    return forked;
+  }
+
+  /**
+   * Resume an existing ACP session on its client, preferring `session/resume`
+   * when advertised (to avoid full transcript replay) and falling back to
+   * `ensureSession` / `session/load`.
+   */
+  async resumeSession(
+    backend: AcpBackendId,
+    sessionId: string,
+    options?: Parameters<NonNullable<AcpRuntimeClient["resumeSession"]>>[1],
+  ): Promise<void> {
+    const session = this.getSession(backend, sessionId);
+    if (!session) {
+      throw new Error(`ACP session not found: ${sessionId}`);
+    }
+    const client = await this.getClientForSession(backend, sessionId);
+    const runtimeCapabilities = this.getInstalledAgent(backend)?.runtimeCapabilities;
+    const additionalDirectories = session.additionalDirectories;
+    const mergedOptions = {
+      ...(additionalDirectories?.length ? { additionalDirectories } : {}),
+      ...options,
+    };
+    const prefersResume =
+      acpRuntimeSupportsSessionResume(runtimeCapabilities)
+      || runtimeCapabilities?.protocolGeneration === 2;
+    if (
+      prefersResume
+      && client.resumeSession
+      && client.ownsSession?.(sessionId) !== true
+    ) {
+      await client.resumeSession(session, mergedOptions);
+      return;
+    }
+    await client.ensureSession(session, mergedOptions);
+  }
+
+  /**
+   * Persist attached secondary directories on `AcpSessionMetadata` (so they
+   * survive ACP client restarts) and immediately propagate them to any active
+   * ACP client owning the session.
+   */
+  async syncSessionAdditionalDirectories(
+    backend: AcpBackendId,
+    sessionId: string,
+    additionalDirectories: readonly string[],
+  ): Promise<void> {
+    const session = this.getSession(backend, sessionId);
+    if (!session) {
+      return;
+    }
+    const normalized = normalizeSessionAdditionalDirectories(
+      additionalDirectories,
+      session.cwd,
+    );
+    const existing = session.additionalDirectories ?? [];
+    const unchanged =
+      existing.length === normalized.length
+      && existing.every((dir, index) => dir === normalized[index]);
+    if (!unchanged) {
+      const { additionalDirectories: _previous, ...rest } = session;
+      this.upsertSession({
+        ...rest,
+        ...(normalized.length > 0 ? { additionalDirectories: normalized } : {}),
+      });
+    }
+    const ownerEntry = this.findSessionOwner(backend, sessionId) ?? this.acpClients.get(backend);
+    if (!ownerEntry || ownerEntry.client.disconnected || ownerEntry.disposePromise) {
+      return;
+    }
+    const client = await ownerEntry.promise.catch(() => undefined);
+    client?.setSessionAdditionalDirectories?.(sessionId, normalized);
   }
 
   upsertSession(session: AcpSessionMetadata): void {
@@ -3430,6 +3650,8 @@ export class AcpBackendAdapter {
       && previous.source === params.source
       && previous.turnId === params.turnId
       && previous.usedTokens === reported.usedTokens
+      && previous.costAmount === reported.cost?.amount
+      && previous.costCurrency === reported.cost?.currency
       && (
         reported.modelContextWindow === undefined
         || previous.modelContextWindow === reported.modelContextWindow
@@ -3445,6 +3667,8 @@ export class AcpBackendAdapter {
     this.liveContextWindows.set(key, {
       usedTokens: reported.usedTokens,
       modelContextWindow,
+      costAmount: reported.cost?.amount,
+      costCurrency: reported.cost?.currency,
       turnId: params.turnId,
       source: params.source,
     });
@@ -3457,6 +3681,7 @@ export class AcpBackendAdapter {
       ...(params.turnId ? { turnId: params.turnId } : {}),
       source: params.source,
       fill,
+      ...(reported.cost ? { cost: reported.cost } : {}),
     });
   }
 
@@ -3839,6 +4064,29 @@ export class AcpBackendAdapter {
       onTurnStarted: ({ sessionId, turnId }) => {
         this.notifyAcpSessionTurnStarted(agent.backendId, sessionId, turnId, client);
       },
+      onElicitationComplete: ({ elicitationId, sessionId, requestId }) => {
+        if (!sessionId) {
+          return;
+        }
+        void this.emit({
+          backend: agent.backendId,
+          notification: {
+            method: "mcpServer/elicitation/complete",
+            params: {
+              threadId: sessionId,
+              elicitationId,
+              ...(requestId ? { requestId } : {}),
+            },
+          },
+        }).catch((error: unknown) => {
+          acpBackendAdapterLog.warn("acp_elicitation_complete_emit_failed", {
+            backend: agent.backendId,
+            elicitationId,
+            threadId: sessionId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        });
+      },
       supportsTurnSteering: effectiveAcpAgentCapabilities(agent).steerTurn,
       rolloutStore: this.acpRolloutStore,
       store: this.acpSessionStore as AcpSessionStorage,
@@ -3972,6 +4220,22 @@ export class AcpBackendAdapter {
         const toolNotifications = resolvedToolUpdate
           ? buildToolNotifications(resolvedToolUpdate)
           : [];
+        const liveSessionUpdateNotifications = fromSessionLoad
+          ? []
+          : acpLiveUpdateNotifications({
+              threadId: sessionId,
+              turnId,
+              update: this.liveToolUpdateResolver.resolveTerminalUpdate({
+                backendId: agent.backendId,
+                threadId: sessionId,
+                turnId,
+                update,
+              }),
+            }).filter((notification) =>
+              notification.method === "item/started" || notification.method === "item/completed"
+                ? this.shouldEmitLiveToolNotification(agent.backendId, notification)
+                : true,
+            );
         const deferredTerminalToolNotifications =
           promptSettledTurnFinished && turnId
             ? this.liveToolUpdateResolver
@@ -4138,6 +4402,7 @@ export class AcpBackendAdapter {
         }
         for (const notification of [
           ...toolNotifications,
+          ...liveSessionUpdateNotifications,
           ...deferredTerminalToolNotifications,
         ]) {
           await this.emit({

@@ -534,7 +534,11 @@ export type AcpAgentClientOptions = {
   /** Optional MCP-over-ACP bridge for `mcp/{connect,message,disconnect}`. */
   mcpBridge?: AcpMcpBridge;
   /** Invoked when an agent sends `elicitation/complete` (or a dialect equivalent). */
-  onElicitationComplete?: (event: { elicitationId: string; sessionId?: string }) => void;
+  onElicitationComplete?: (event: {
+    elicitationId: string;
+    sessionId?: string;
+    requestId?: string;
+  }) => void;
   /** Invoked when an agent sends `$/cancel_request`. */
   onRequestCancelled?: (event: { requestId: JsonRpcId }) => void;
 };
@@ -624,7 +628,7 @@ export class AcpAgentClient {
   private readonly sessionAdditionalDirectories = new Map<string, string[]>();
   private readonly openUrlElicitations = new Map<
     string,
-    { sessionId?: string; completedAt?: number }
+    { sessionId?: string; requestId?: string; completedAt?: number }
   >();
   private readonly v2PromptWaiters = new Map<
     string,
@@ -926,7 +930,9 @@ export class AcpAgentClient {
       const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
       const cwd = params.cwd ?? sourceMetadata?.cwd ?? process.cwd();
       const additionalDirectories =
-        params.additionalDirectories ?? this.sessionAdditionalDirectories.get(params.sessionId);
+        params.additionalDirectories
+        ?? this.sessionAdditionalDirectories.get(params.sessionId)
+        ?? sourceMetadata?.additionalDirectories;
       const mcpRegistration = await this.buildMcpServers({
         cwd,
       });
@@ -963,6 +969,9 @@ export class AcpAgentClient {
         title: params.title ?? sourceMetadata?.title ?? "Untitled thread",
         titleSource: params.title ? "explicit" : sourceMetadata?.titleSource ?? "fallback",
         cwd,
+        ...(additionalDirectories?.length
+          ? { additionalDirectories: [...additionalDirectories] }
+          : {}),
         createdAt: now,
         updatedAt: now,
         executionMode: params.executionMode ?? sourceMetadata?.executionMode ?? "default",
@@ -2045,6 +2054,9 @@ export class AcpAgentClient {
         ? { promptPlaceholderTitle: true as const }
         : {}),
       cwd,
+      ...(params.additionalDirectories?.length
+        ? { additionalDirectories: [...params.additionalDirectories] }
+        : {}),
       createdAt: params.createdAt ?? now,
       updatedAt: now,
       executionMode: params.executionMode,
@@ -2314,6 +2326,9 @@ export class AcpAgentClient {
       ...(stored?.antigravityWorkspaceContextDelivered && protocolSessionIdForMetadata(stored) === protocolSessionIdForMetadata(metadata)
         ? { antigravityWorkspaceContextDelivered: true }
         : {}),
+      ...(metadata.additionalDirectories === undefined && stored?.additionalDirectories?.length
+        ? { additionalDirectories: [...stored.additionalDirectories] }
+        : {}),
       ...(storedDigest ? { agentInstructionsDigest: storedDigest } : {}),
     };
     if (this.idleClosedSessions.has(metadata.sessionId)) {
@@ -2333,11 +2348,15 @@ export class AcpAgentClient {
       }
       return;
     }
-    if (this.supportsSessionLoad() && this.isSessionLoaded(metadata)) {
+    const canReloadOrResume =
+      this.supportsSessionLoad()
+      || this.supportsSessionResume()
+      || this.protocolGeneration === ACP_PROTOCOL_VERSION_V2;
+    if (canReloadOrResume && this.isSessionLoaded(metadata)) {
       return;
     }
     this.options.store.upsertSession(metadata);
-    if (!this.supportsSessionLoad()) {
+    if (!canReloadOrResume) {
       return;
     }
     if (options.suppressTranscriptReplay === true) {
@@ -3547,6 +3566,42 @@ export class AcpAgentClient {
     return permissionOutcomeFromResponse(response, permissionOptions);
   }
 
+  /**
+   * Synchronize attached additional workspace directories for a live session
+   * so in-memory FS/terminal containment and subsequent reload/fork calls see
+   * the updated directory list immediately.
+   */
+  setSessionAdditionalDirectories(
+    sessionId: string,
+    additionalDirectories: readonly string[],
+  ): void {
+    const normalized = [...new Set(
+      additionalDirectories
+        .map((dir) => dir.trim())
+        .filter((dir) => dir.length > 0),
+    )];
+    if (normalized.length > 0) {
+      this.sessionAdditionalDirectories.set(sessionId, normalized);
+    } else {
+      this.sessionAdditionalDirectories.delete(sessionId);
+    }
+    const existingHandler = this.sessionFsHandlers.get(sessionId);
+    if (existingHandler) {
+      const metadata = this.options.store.getSession(this.options.backendId, sessionId);
+      const executionMode = metadata ? acpSessionExecutionMode(metadata) : "default";
+      const protocolSessionId = this.protocolSessionIdFor(sessionId);
+      const cwd = metadata?.cwd ?? this.loadedSessionCwds.get(protocolSessionId);
+      const workspaceRoots = [cwd, ...normalized].filter(
+        (dir): dir is string => typeof dir === "string" && dir.trim().length > 0,
+      );
+      existingHandler.configure({
+        executionMode,
+        approvalPolicy: metadata?.approvalPolicy,
+        workspaceRoots,
+      });
+    }
+  }
+
   private resolveSessionWorkspaceContext(protocolSessionId: string | undefined): {
     sessionId: string;
     executionMode: ThreadExecutionMode;
@@ -3569,7 +3624,10 @@ export class AcpAgentClient {
     const cwd =
       metadata?.cwd
       ?? (protocolSessionId ? this.loadedSessionCwds.get(protocolSessionId) : undefined);
-    const extraDirs = this.sessionAdditionalDirectories.get(appSessionId) ?? [];
+    const extraDirs =
+      this.sessionAdditionalDirectories.get(appSessionId)
+      ?? metadata?.additionalDirectories
+      ?? [];
     const workspaceRoots = [cwd, ...extraDirs].filter(
       (dir): dir is string => typeof dir === "string" && dir.trim().length > 0,
     );
@@ -3892,6 +3950,7 @@ export class AcpAgentClient {
       this.options.onElicitationComplete?.({
         elicitationId,
         ...(existing.sessionId ? { sessionId: existing.sessionId } : {}),
+        ...(existing.requestId ? { requestId: existing.requestId } : {}),
       });
       return;
     }
@@ -3901,7 +3960,7 @@ export class AcpAgentClient {
 
   private trackUrlElicitation(
     elicitationId: string,
-    entry: { sessionId?: string; completedAt?: number },
+    entry: { sessionId?: string; requestId?: string; completedAt?: number },
   ): void {
     if (this.openUrlElicitations.size >= ACP_MAX_OPEN_URL_ELICITATIONS) {
       const oldest = this.openUrlElicitations.keys().next().value;
@@ -4001,9 +4060,10 @@ export class AcpAgentClient {
       return { action: "cancel" };
     }
     const { elicitationId } = parsed.data;
+    const requestId = String(id);
     const earlyComplete = this.openUrlElicitations.get(elicitationId)?.completedAt !== undefined;
     if (!earlyComplete) {
-      this.trackUrlElicitation(elicitationId, { sessionId });
+      this.trackUrlElicitation(elicitationId, { sessionId, requestId });
     }
     const turnId = this.activeTurns.get(sessionId)?.turnId;
     const rawResponse = acpElicitationResponse(await this.askOperator(sessionId, {
@@ -4011,7 +4071,7 @@ export class AcpAgentClient {
       params: {
         threadId: sessionId,
         turnId: turnId ?? null,
-        requestId: String(id),
+        requestId,
         serverName: this.approvalRequesterName,
         mode: "url",
         message: parsed.data.message.trim(),
@@ -4029,7 +4089,7 @@ export class AcpAgentClient {
       this.openUrlElicitations.delete(elicitationId);
     } else if (earlyComplete) {
       this.openUrlElicitations.delete(elicitationId);
-      this.options.onElicitationComplete?.({ elicitationId, sessionId });
+      this.options.onElicitationComplete?.({ elicitationId, sessionId, requestId });
     }
     return response;
   }
@@ -4443,9 +4503,13 @@ export class AcpAgentClient {
     };
     const mcpServerWireConfigs = toAcpMcpServerWireConfigs(mcpRegistration.servers);
     const additionalDirectories =
-      options.additionalDirectories ?? this.sessionAdditionalDirectories.get(metadata.sessionId);
+      options.additionalDirectories
+      ?? this.sessionAdditionalDirectories.get(metadata.sessionId)
+      ?? metadata.additionalDirectories;
     if (additionalDirectories?.length) {
       this.sessionAdditionalDirectories.set(metadata.sessionId, [...additionalDirectories]);
+    } else {
+      this.sessionAdditionalDirectories.delete(metadata.sessionId);
     }
     const baseSessionParams: Record<string, unknown> = {
       cwd,
