@@ -1679,7 +1679,7 @@ describe("PrAutoDispatchCoordinator with Forge Automation hands-off rules", () =
     await runCountdown();
 
     expect(harness.submitTurnIfIdle).toHaveBeenCalledTimes(queueCalls);
-    expect(harness.pendingUpdates.at(-1)).toBeNull();
+    expect(harness.pendingUpdates).toEqual([expect.objectContaining({ prNumber: unlabeled.number }), null]);
     expect(await store.getThreadPrAutoDispatchPending({ backend: "codex", threadId: "thread-1" }))
       .toBeUndefined();
     expect(harness.onActivity).toHaveBeenCalledWith(expect.objectContaining({

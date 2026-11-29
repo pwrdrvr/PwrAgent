@@ -587,13 +587,12 @@ export class PrAutoDispatchCoordinator {
     // stack evidence after attachment preparation, independently of the
     // pre-claim read.
     if (!currentAdmissionPr()) {
-      await this.restoreAfterBusy(identity, fingerprint, this.now());
-      this.clearTimer(this.threadKey(identity));
       if (admissionHandsOff) {
-        // Hands-off is no hold to wait out: drop the repair, as dispatch does.
-        await this.cancelForProject(identity, record.pending, this.now(), `Cancelled: ${admissionHandsOff}`);
+        await this.cancelForProject(identity, record.pending, this.now(), `Cancelled: ${admissionHandsOff}`, "dispatching");
         return;
       }
+      await this.restoreAfterBusy(identity, fingerprint, this.now());
+      this.clearTimer(this.threadKey(identity));
       activity("The PR observation changed before repair admission", "warning");
       return;
     }
@@ -658,11 +657,11 @@ export class PrAutoDispatchCoordinator {
     }
 
     if (submission.status === "busy") {
+      if (admissionHandsOff) {
+        await this.cancelForProject(identity, record.pending, this.now(), `Cancelled: ${admissionHandsOff}`, "dispatching");
+        return;
+      }
       if (await this.restoreAfterBusy(identity, fingerprint, this.now())) {
-        if (admissionHandsOff) {
-          await this.cancelForProject(identity, record.pending, this.now(), `Cancelled: ${admissionHandsOff}`);
-          return;
-        }
         if (admissionHold) this.clearTimer(this.threadKey(identity));
         activity(admissionHold ?? "Thread busy: repair refunded, retrying in 30 seconds", "warning", { delta: 1 });
       }
@@ -690,17 +689,17 @@ export class PrAutoDispatchCoordinator {
     fingerprint: string,
     now: number,
   ): Promise<boolean> {
-    const pending = await this.options.store.restoreThreadPrAutoDispatchAfterBusy({
+    const result = await this.options.store.refundThreadPrAutoDispatch({
       ...identity,
       budgetConfig: this.budgetConfig(),
       fingerprint,
       ownerId: this.ownerId,
-      scheduledAt: now + PR_AUTO_DISPATCH_DELAY_MS,
+      next: { status: "pending", scheduledAt: now + PR_AUTO_DISPATCH_DELAY_MS },
       now,
     });
-    if (!pending) return false;
-    await this.notifyPending(identity, pending);
-    this.arm(identity, pending);
+    if (result?.status !== "pending") return false;
+    await this.notifyPending(identity, result.pending);
+    this.arm(identity, result.pending);
     return true;
   }
 
@@ -801,14 +800,26 @@ export class PrAutoDispatchCoordinator {
     pending: Pick<ThreadPrAutoDispatchPending, "fingerprint" | "prKey">,
     now: number,
     message = "Cancelled: off in this project's Forge Automation",
+    claimStatus: "pending" | "dispatching" = "pending",
   ): Promise<boolean> {
-    const cancelled = await this.options.store.cancelThreadPrAutoDispatch({
-      ...identity,
-      fingerprint: pending.fingerprint,
-      now,
-      status: "deferred",
-    });
-    this.clearTimer(this.threadKey(identity));
+    // An admission rejection owns a lease. Refunding and deferring it must
+    // be one transition so neither another owner nor Send Now can reclaim it.
+    const cancelled = claimStatus === "dispatching"
+      ? (await this.options.store.refundThreadPrAutoDispatch({
+          ...identity,
+          budgetConfig: this.budgetConfig(),
+          fingerprint: pending.fingerprint,
+          ownerId: this.ownerId,
+          now,
+          next: { status: "deferred" },
+        }))?.status === "deferred"
+      : await this.options.store.cancelThreadPrAutoDispatch({
+          ...identity,
+          fingerprint: pending.fingerprint,
+          now,
+          status: "deferred",
+        });
+    if (cancelled || claimStatus === "pending") this.clearTimer(this.threadKey(identity));
     if (!cancelled) return false;
     this.options.onActivity?.({
       category: "repair",

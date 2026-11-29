@@ -45,6 +45,10 @@ export type PrAutoDispatchBudgetCompletionResult = {
   pausedNow: boolean;
 };
 
+export type PrAutoDispatchRefundResult =
+  | { status: "pending"; pending: ThreadPrAutoDispatchPending }
+  | { status: "deferred" };
+
 export type PrStatusWatchClaim = {
   attemptCount: number;
   watch: ThreadPullRequestWatchSummary;
@@ -124,15 +128,15 @@ export interface PrAutoDispatchStorage {
     ownerId: string;
     threadId: string;
   }): Promise<boolean>;
-  restoreThreadPrAutoDispatchAfterBusy(params: {
+  refundThreadPrAutoDispatch(params: {
     backend: AppServerBackendKind;
     budgetConfig: PrAutoDispatchBudgetConfig;
     threadId: string;
     fingerprint: string;
     ownerId: string;
-    scheduledAt: number;
+    next: { status: "pending"; scheduledAt: number } | { status: "deferred" };
     now: number;
-  }): Promise<ThreadPrAutoDispatchPending | undefined>;
+  }): Promise<PrAutoDispatchRefundResult | undefined>;
   renewThreadPrAutoDispatchLease(params: {
     backend: AppServerBackendKind;
     threadId: string;
