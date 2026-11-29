@@ -1119,8 +1119,16 @@ export function mergeActivityDetails(
   next: AppServerThreadActivityDetail[]
 ): AppServerThreadActivityDetail[] {
   const merged = [...current];
+  // Index existing details once when merging batches so multi-file patch updates
+  // run in O(|current| + |next|) instead of O(|current| * |next|).
+  const indexById =
+    next.length > 1 && merged.length > 0
+      ? new Map<string, number>(merged.map((entry, index) => [entry.id, index]))
+      : undefined;
   for (const detail of next) {
-    const existingIndex = merged.findIndex((entry) => entry.id === detail.id);
+    const existingIndex = indexById
+      ? (indexById.get(detail.id) ?? -1)
+      : merged.findIndex((entry) => entry.id === detail.id);
     if (existingIndex >= 0) {
       const existing = merged[existingIndex];
       // The path can arrive after a generic tool start. The edit now owns the
@@ -1150,6 +1158,9 @@ export function mergeActivityDetails(
         ...(fileDiff ? { fileDiff } : {}),
       };
     } else {
+      if (indexById) {
+        indexById.set(detail.id, merged.length);
+      }
       merged.push(detail);
     }
   }
@@ -1387,12 +1398,13 @@ export function buildFileChangePatchDetails(
 
 export function buildFileChangePatchEntry(params: {
   changes: Array<{ path?: string; kind?: unknown; diff?: string }>;
+  details?: AppServerThreadActivityDetail[];
   id: string;
   createdAt?: number;
   rendererSequence?: number;
   turn?: AppServerThreadTurnMetadata;
 }): AppServerThreadActivityEntry | undefined {
-  const details = buildFileChangePatchDetails(params.changes, params.id);
+  const details = params.details ?? buildFileChangePatchDetails(params.changes, params.id);
   if (details.length === 0) {
     return undefined;
   }

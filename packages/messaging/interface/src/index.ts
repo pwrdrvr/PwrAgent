@@ -1433,6 +1433,11 @@ export type MessagingApprovalIntent = MessagingBaseSurfaceIntent & {
   kind: "approval";
   /** Text replies must exactly match an action's per-card fallback, never a synonym. */
   textResponseKey?: string;
+  /** Guardian denial override payload when approving a Codex auto-review denial. */
+  guardianOverride?: {
+    reviewId: string;
+    event: Record<string, unknown>;
+  };
   title: string;
   body: string;
   context?: PendingRequestApprovalContext;

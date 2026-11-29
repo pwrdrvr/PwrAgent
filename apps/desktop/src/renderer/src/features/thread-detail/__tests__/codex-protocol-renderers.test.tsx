@@ -69,6 +69,40 @@ describe("Codex PRD 02 transcript item renderers", () => {
     expect(screen.getByText("Approved for retry")).toBeTruthy();
   });
 
+  it("forwards remote federationTarget from mounted threadLinkSource on Guardian override", async () => {
+    const approveGuardianDeniedAction = vi.fn().mockResolvedValue({ approved: true });
+    const approvalEvent = {
+      id: "rev-remote-1",
+      turn_id: "turn-2",
+      status: "denied",
+      action: { type: "command", source: "shell", command: "npm publish" },
+    };
+
+    render(
+      <TranscriptGuardianReview
+        desktopApi={{ approveGuardianDeniedAction }}
+        threadLinkSource={{ backend: "codex", instanceId: "remote-owner-9" }}
+        review={{
+          reviewId: "rev-remote-1",
+          threadId: "thread-remote",
+          status: "denied",
+          actionSummary: "npm publish",
+          approvalEvent,
+        }}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Approve & retry" }));
+    await waitFor(() => {
+      expect(approveGuardianDeniedAction).toHaveBeenCalledWith({
+        backend: "codex",
+        federationTarget: { scope: "remote", instanceId: "remote-owner-9" },
+        threadId: "thread-remote",
+        event: approvalEvent,
+      });
+    });
+  });
+
   it("renders TranscriptActivity imageGeneration metadata, transparent badge, and savedPath", () => {
     render(
       <TranscriptActivity

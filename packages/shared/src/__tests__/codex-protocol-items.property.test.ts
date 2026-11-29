@@ -190,4 +190,65 @@ describe("codex-protocol-items properties", () => {
       ),
     );
   });
+
+  it("ignores non-finite or excessive reasoning indices, late deltas after completion, and preserves identity on no-op deltas", () => {
+    const started = applyCodexReasoningDelta(
+      undefined,
+      {
+        method: "item/reasoning/summaryTextDelta",
+        params: { itemId: "rsn-guard", summaryIndex: 0, delta: "Initial plan" },
+      },
+      { now: 1000 },
+    );
+
+    // Non-finite or huge indices must not OOM or attach a "NaN" array property.
+    const nanDelta = applyCodexReasoningDelta(
+      started,
+      {
+        method: "item/reasoning/summaryTextDelta",
+        params: { itemId: "rsn-guard", summaryIndex: Number.NaN, delta: "bad" },
+      },
+      { now: 1001 },
+    );
+    expect(nanDelta).toBe(started);
+    expect("NaN" in nanDelta.summary).toBe(false);
+
+    const hugeDelta = applyCodexReasoningDelta(
+      started,
+      {
+        method: "item/reasoning/textDelta",
+        params: { itemId: "rsn-guard", contentIndex: 1_000_000, delta: "huge" },
+      },
+      { now: 1002 },
+    );
+    expect(hugeDelta).toBe(started);
+    expect(hugeDelta.content).toHaveLength(0);
+
+    // No-op empty delta on an existing index preserves object identity.
+    const emptyDelta = applyCodexReasoningDelta(
+      started,
+      {
+        method: "item/reasoning/summaryTextDelta",
+        params: { itemId: "rsn-guard", summaryIndex: 0, delta: "" },
+      },
+      { now: 1003 },
+    );
+    expect(emptyDelta).toBe(started);
+
+    // Late delta arriving after item completion must not mutate finalized reasoning text.
+    const completed = buildCodexReasoningEntry(
+      { id: "rsn-guard", summary: ["Final plan"], content: ["Final detail"] },
+      { createdAt: 1000, completedAt: 1500, status: "completed", existing: started },
+    )!;
+    const lateDelta = applyCodexReasoningDelta(
+      completed,
+      {
+        method: "item/reasoning/summaryTextDelta",
+        params: { itemId: "rsn-guard", summaryIndex: 0, delta: " stale tail" },
+      },
+      { now: 1600 },
+    );
+    expect(lateDelta).toBe(completed);
+    expect(lateDelta.summary).toEqual(["Final plan"]);
+  });
 });

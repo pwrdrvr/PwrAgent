@@ -1605,6 +1605,14 @@ export function registerAgentIpcHandlers(): void {
       _event,
       request: ApproveGuardianDeniedActionRequest,
     ): Promise<ApproveGuardianDeniedActionResponse> => {
+      if (
+        request.federationTarget
+        && isRemoteFederationTarget(request.federationTarget)
+      ) {
+        return await getDesktopFederationRuntime()
+          .remoteBackend(request.federationTarget)
+          .approveGuardianDeniedAction(stripFederationTarget(request));
+      }
       return await registry.approveGuardianDeniedAction(request);
     },
   );

@@ -28,7 +28,10 @@ import {
   formatToolActivityLine,
   type MessagingToolActivity,
 } from "./messaging-tool-activity.js";
-export { buildApprovalIntent } from "./messaging-approval-renderer.js";
+export {
+  buildApprovalIntent,
+  buildGuardianOverrideApprovalIntent,
+} from "./messaging-approval-renderer.js";
 
 export function buildActivityIntent(params: {
   activity: MessagingActivityIntent["activity"];

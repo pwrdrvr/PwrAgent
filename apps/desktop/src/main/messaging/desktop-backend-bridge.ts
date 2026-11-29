@@ -34,6 +34,8 @@ import type {
   StartThreadRequest,
   StartThreadResponse,
   StartReviewRequest,
+  ApproveGuardianDeniedActionRequest,
+  ApproveGuardianDeniedActionResponse,
   SubmitServerRequestRequest,
   SubmitServerRequestResponse,
   UpdateDirectoryLaunchpadRequest,
@@ -1364,6 +1366,18 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
       );
     }
     return await this.registry.submitServerRequest(request);
+  }
+
+  async approveGuardianDeniedAction(
+    request: ApproveGuardianDeniedActionRequest,
+  ): Promise<ApproveGuardianDeniedActionResponse> {
+    const remote = this.remoteBackend(request.federationTarget);
+    if (remote) {
+      return await remote.approveGuardianDeniedAction(
+        stripFederationTarget(request),
+      );
+    }
+    return await this.registry.approveGuardianDeniedAction(request);
   }
 
   onEvent(listener: (event: AgentEvent) => void | Promise<void>): () => void {

@@ -10,6 +10,7 @@ import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
   ThreadIncomingWorkSummary,
   AppServerBackendKind,
+  AppServerThreadGuardianReviewDetail,
   AppServerThreadMessageOrigin,
   ThreadIdentifier,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -38,6 +39,7 @@ export interface MessagingBackendEventHost {
   readonly reconcileQueuedAgentMessagingOrigin: (params: { backend: AppServerBackendKind; threadId: ThreadIdentifier; update: NonNullable<ReturnType<typeof turnQueueUpdateForBackendEvent>>; }) => Promise<void>;
   readonly rememberContextUsageSummary: (event: AgentEvent) => void;
   readonly handleBackendRequestResolved: (event: AgentEvent) => Promise<void>;
+  readonly handleBackendGuardianReview: (event: AgentEvent, review: AppServerThreadGuardianReviewDetail) => Promise<void>;
   readonly handleExecutionModeQueued: (backend: AppServerBackendKind, params: NonNullable<ReturnType<typeof readExecutionModeQueuedParams>>) => Promise<void>;
   readonly refreshStatusSurfacesForThread: (backend: AppServerBackendKind, threadId: ThreadIdentifier, reason: string, federationTarget?: FederationTarget) => Promise<void>;
   readonly handleExecutionModeQueueCleared: (backend: AppServerBackendKind, params: { threadId: ThreadIdentifier; reason: "applied" | "cancelled"; }) => Promise<void>;

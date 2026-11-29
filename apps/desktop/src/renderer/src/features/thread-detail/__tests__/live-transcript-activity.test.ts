@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { AppServerThreadActivityDetail } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   appendCommandOutputDelta,
   buildFileChangePatchDetails,
@@ -1306,4 +1307,40 @@ it("builds live details for Codex imageGeneration, sleep, Guardian review, and f
   });
   expect(patchEntry?.summary).toContain("Changed 1 file");
   expect(patchEntry?.summary).toContain("+1, -0");
+});
+
+it("merges multi-file patch details in linear time without quadratic id scans", () => {
+  const count = 160;
+  let idReads = 0;
+  const current = Array.from({ length: count }, (_, index) => {
+    const id = `file-${index}`;
+    const detail = {
+      kind: "write" as const,
+      label: `Modified f-${index}.ts`,
+      path: `src/f-${index}.ts`,
+      status: "in_progress" as const,
+    };
+    Object.defineProperty(detail, "id", {
+      enumerable: true,
+      get() {
+        idReads += 1;
+        return id;
+      },
+    });
+    return detail as AppServerThreadActivityDetail;
+  });
+  const incoming = Array.from({ length: count }, (_, index) => ({
+    id: `file-${count - 1 - index}`,
+    kind: "write" as const,
+    label: `Modified f-${count - 1 - index}.ts`,
+    path: `src/f-${count - 1 - index}.ts`,
+    status: "completed" as const,
+  }));
+
+  const merged = mergeActivityDetails(current, incoming);
+  expect(merged).toHaveLength(count);
+  expect(merged.every((detail) => detail.status === "completed")).toBe(true);
+  // Pre-fix nested findIndex performed ~count*(count+1)/2 (~12,880) id reads;
+  // indexed merge reads each existing id once while building the lookup table.
+  expect(idReads).toBeLessThanOrEqual(count * 3);
 });

@@ -29,6 +29,8 @@ import type {
   StartTurnResponse,
   SteerTurnRequest,
   SteerTurnResponse,
+  ApproveGuardianDeniedActionRequest,
+  ApproveGuardianDeniedActionResponse,
   SubmitServerRequestRequest,
   SubmitServerRequestResponse,
   UpdateDirectoryLaunchpadRequest,
@@ -361,6 +363,9 @@ export type MessagingBackendBridge = {
   submitServerRequest?(
     request: SubmitServerRequestRequest,
   ): Promise<SubmitServerRequestResponse>;
+  approveGuardianDeniedAction?(
+    request: ApproveGuardianDeniedActionRequest,
+  ): Promise<ApproveGuardianDeniedActionResponse>;
 };
 
 export class MessagingFederatedThreadTargetError extends Error {

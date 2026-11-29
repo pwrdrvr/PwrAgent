@@ -4352,11 +4352,17 @@ function upsertLiveActivityEntry(
 
   const flushed = flushPendingAssistantToOptimistic(current);
   const incomingIds = new Set(params.details.map((detail) => detail.id));
-  const matchingIndex = flushed.optimisticEntries.findIndex(
-    (entry): entry is AppServerThreadActivityEntry =>
-      entry.type === "activity" &&
-      entry.details.some((detail) => incomingIds.has(detail.id))
-  );
+  let matchingIndex = -1;
+  for (let index = flushed.optimisticEntries.length - 1; index >= 0; index -= 1) {
+    const entry = flushed.optimisticEntries[index];
+    if (
+      entry?.type === "activity"
+      && entry.details.some((detail) => incomingIds.has(detail.id))
+    ) {
+      matchingIndex = index;
+      break;
+    }
+  }
 
   if (matchingIndex !== -1) {
     const optimisticEntries = [...flushed.optimisticEntries];
@@ -4368,6 +4374,32 @@ function upsertLiveActivityEntry(
       interacted: true,
       lastTouchedAt: params.now,
       optimisticEntries,
+    };
+  }
+
+  // If the matching detail already settled into the replayed transcript (for
+  // example a Guardian denial overridden after turn completion), update that
+  // entry under its original id so mergeTranscriptEntries replaces it in place.
+  const replayEntries = flushed.response?.replay.entries ?? NO_RESPONSE_ENTRIES;
+  let replayedMatch: AppServerThreadActivityEntry | undefined;
+  for (let index = replayEntries.length - 1; index >= 0; index -= 1) {
+    const entry = replayEntries[index];
+    if (
+      entry?.type === "activity"
+      && entry.details.some((detail) => incomingIds.has(detail.id))
+    ) {
+      replayedMatch = entry;
+      break;
+    }
+  }
+  if (replayedMatch) {
+    const updated = updateActivityEntry(replayedMatch, params.details, params.turn);
+    return {
+      ...flushed,
+      expectOwnUpdate: true,
+      interacted: true,
+      lastTouchedAt: params.now,
+      optimisticEntries: [...flushed.optimisticEntries, updated],
     };
   }
 
@@ -4510,10 +4542,14 @@ function upsertLiveFileChangePatchEntry(
   }
 
   const flushed = flushPendingAssistantToOptimistic(current);
-  const matchingIndex = flushed.optimisticEntries.findIndex(
-    (entry): entry is AppServerThreadActivityEntry =>
-      entry.type === "activity" && entry.id === params.entryId
-  );
+  let matchingIndex = -1;
+  for (let index = flushed.optimisticEntries.length - 1; index >= 0; index -= 1) {
+    const entry = flushed.optimisticEntries[index];
+    if (entry?.type === "activity" && entry.id === params.entryId) {
+      matchingIndex = index;
+      break;
+    }
+  }
 
   if (matchingIndex !== -1) {
     const optimisticEntries = [...flushed.optimisticEntries];
@@ -4547,6 +4583,7 @@ function upsertLiveFileChangePatchEntry(
 
   const entry = buildFileChangePatchEntry({
     changes: params.changes,
+    details: incomingDetails,
     id: params.entryId,
     createdAt: params.now,
     rendererSequence: flushed.nextLiveEntrySequence,
@@ -4579,16 +4616,28 @@ function upsertLiveReasoningEntry(
   },
 ): ThreadSessionEntry {
   const flushed = flushPendingAssistantToOptimistic(current);
-  const matchingIndex = flushed.optimisticEntries.findIndex(
-    (entry): entry is AppServerThreadReasoningEntry =>
-      entry.type === "reasoning" && entry.id === params.itemId,
-  );
-  const existing = matchingIndex !== -1
-    ? (flushed.optimisticEntries[matchingIndex] as AppServerThreadReasoningEntry)
-    : flushed.response?.replay.entries.find(
-        (entry): entry is AppServerThreadReasoningEntry =>
-          entry.type === "reasoning" && entry.id === params.itemId,
-      );
+  let matchingIndex = -1;
+  for (let index = flushed.optimisticEntries.length - 1; index >= 0; index -= 1) {
+    const entry = flushed.optimisticEntries[index];
+    if (entry?.type === "reasoning" && entry.id === params.itemId) {
+      matchingIndex = index;
+      break;
+    }
+  }
+  let existing: AppServerThreadReasoningEntry | undefined =
+    matchingIndex !== -1
+      ? (flushed.optimisticEntries[matchingIndex] as AppServerThreadReasoningEntry)
+      : undefined;
+  if (!existing && flushed.response?.replay.entries) {
+    const replayEntries = flushed.response.replay.entries;
+    for (let index = replayEntries.length - 1; index >= 0; index -= 1) {
+      const entry = replayEntries[index];
+      if (entry?.type === "reasoning" && entry.id === params.itemId) {
+        existing = entry;
+        break;
+      }
+    }
+  }
 
   const nextEntry = params.delta
     ? applyCodexReasoningDelta(existing, params.delta, {
@@ -4605,7 +4654,7 @@ function upsertLiveReasoningEntry(
         })
       : undefined;
 
-  if (!nextEntry) {
+  if (!nextEntry || (nextEntry === existing && !params.completed)) {
     return current;
   }
 
@@ -4658,11 +4707,17 @@ function appendLiveCommandOutputDelta(
     now: number;
   }
 ): ThreadSessionEntry {
-  const matchingIndex = current.optimisticEntries.findIndex(
-    (entry): entry is AppServerThreadActivityEntry =>
-      entry.type === "activity" &&
-      entry.details.some((detail) => detail.id === params.itemId)
-  );
+  let matchingIndex = -1;
+  for (let index = current.optimisticEntries.length - 1; index >= 0; index -= 1) {
+    const entry = current.optimisticEntries[index];
+    if (
+      entry?.type === "activity"
+      && entry.details.some((detail) => detail.id === params.itemId)
+    ) {
+      matchingIndex = index;
+      break;
+    }
+  }
   if (matchingIndex === -1) {
     return current;
   }
@@ -7542,7 +7597,10 @@ export function useThreadSessionState(params: {
               optimisticEntries: transitioned.optimisticEntries.flatMap((entry) => {
                 const turn = entry.turn;
                 if (!turn || turn.id !== event.relatedReviewTurnId) return [entry];
-                if (entry.type === "activity" && entry.status === "in_progress") {
+                if (
+                  (entry.type === "activity" || entry.type === "reasoning")
+                  && entry.status === "in_progress"
+                ) {
                   return [settleTurnActivity(entry, { ...turn, status: "interrupted" })];
                 }
                 return isLiveOptimisticEntry(entry) ? [] : [entry];
@@ -8034,6 +8092,9 @@ export function useThreadSessionState(params: {
         }
 
         if (event.notification.method === "item/fileChange/patchUpdated") {
+          if (!retainTranscript) {
+            return current;
+          }
           const notifParams = event.notification.params;
           const changes = Array.isArray(notifParams.changes) ? notifParams.changes : [];
           if (changes.length === 0) {

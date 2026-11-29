@@ -5,10 +5,14 @@ import {
   type PendingRequestAction,
 } from "@pwragent/shared/pending-request-response";
 import { isSecretFieldLabel, isSecretFieldName } from "@pwragent/shared/secret-field-names";
-import { mcpElicitationPurpose } from "@pwragent/shared/mcp-elicitation-purpose";
+import {
+  mcpElicitationPurpose,
+  normalizeMcpElicitationMode,
+} from "@pwragent/shared/mcp-elicitation-purpose";
 import {
   type AppServerMcpElicitationRequestNotification,
   type AppServerPendingRequestNotification,
+  type AppServerThreadGuardianReviewDetail,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   MessagingApprovalDecision,
@@ -97,6 +101,93 @@ export function buildApprovalIntent(params: {
   }
   return intent;
 
+}
+
+export function buildGuardianOverrideApprovalIntent(params: {
+  capabilityProfile?: MessagingCapabilityProfile;
+  createdAt: number;
+  id: string;
+  review: AppServerThreadGuardianReviewDetail & {
+    approvalEvent: Record<string, unknown>;
+  };
+}): MessagingApprovalIntent {
+  // Require a per-card response key for text replies so casual chat messages
+  // cannot accidentally override a Guardian denial.
+  const textResponseKey = createHash("sha256")
+    .update(params.id)
+    .digest("hex")
+    .slice(0, 12);
+  const rawDecisions: MessagingApprovalIntent["decisions"] = [
+    {
+      id: "approval:guardian-approve",
+      label: "Approve & retry",
+      decision: "accept",
+      style: "primary",
+      fallbackText: `approve ${textResponseKey}`,
+    },
+    {
+      id: "approval:guardian-dismiss",
+      label: "Dismiss",
+      decision: "decline",
+      style: "secondary",
+      fallbackText: `dismiss ${textResponseKey}`,
+    },
+  ];
+  const decisions = applyActionCapabilityLimits(rawDecisions, params.capabilityProfile);
+  const replyInstruction = approvalReplyInstruction(decisions, textResponseKey);
+  const riskMeta = [
+    params.review.riskLevel ? `Risk: ${params.review.riskLevel}` : undefined,
+    params.review.userAuthorization
+      ? `Authorization: ${params.review.userAuthorization}`
+      : undefined,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const actionBlock = markdownCodeBlock(redactCommandText(params.review.actionSummary));
+
+  const intent: MessagingApprovalIntent = {
+    id: params.id,
+    kind: "approval",
+    textResponseKey,
+    guardianOverride: {
+      reviewId: params.review.reviewId,
+      event: params.review.approvalEvent,
+    },
+    createdAt: params.createdAt,
+    title: "Auto review: Denied",
+    body: [
+      actionBlock,
+      riskMeta || undefined,
+      params.review.rationale ? redactSecretStringValue(params.review.rationale) : undefined,
+      replyInstruction.body,
+    ]
+      .filter((part): part is string => Boolean(part))
+      .join("\n\n"),
+    fallbackText: replyInstruction.fallbackText,
+    decisions,
+  };
+  const text = params.capabilityProfile?.text;
+  const proposalLength = measureMessageText(
+    `${intent.title}\n\n${intent.body}`,
+    text?.encoding === "utf8-bytes" ? "bytes" : "chars",
+  );
+  if (
+    text
+    && !text.supportsApprovalContinuation
+    && proposalLength > (text.maxApprovalLength ?? text.maxLength)
+  ) {
+    intent.decisions = intent.decisions.filter((decision) => decision.decision !== "accept");
+    const refusal = approvalReplyInstruction(intent.decisions, textResponseKey);
+    intent.body = [
+      "The complete Guardian denial exceeds this messaging surface's limit. Review and approve it in PwrAgent desktop, or dismiss it here.",
+      riskMeta || undefined,
+      refusal.body,
+    ]
+      .filter(Boolean)
+      .join("\n\n");
+    intent.fallbackText = refusal.fallbackText;
+  }
+  return intent;
 }
 
 function titleForRequest(request: AppServerPendingRequestNotification): string {
@@ -267,7 +358,7 @@ function mcpElicitationContext(
   if (!isMcpElicitationRequest(request)) {
     return undefined;
   }
-  if (request.params.mode === "url") {
+  if (normalizeMcpElicitationMode(request.params.mode) === "url") {
     // Never the address itself: chat history keeps its one-time query
     // state, and link previews fetch the page before anyone consents.
     const host = urlHost(request.params.url);
@@ -326,11 +417,17 @@ const MCP_PARAM_VALUE_LIMIT = 300;
 function mcpElicitationCanAcceptWithoutFormInput(
   request: AppServerMcpElicitationRequestNotification,
 ): boolean {
-  if (request.params.mode === "url") {
+  if (normalizeMcpElicitationMode(request.params.mode) === "url") {
     // Consent belongs where the full address is visible; see above.
     return false;
   }
   const schema = request.params.requestedSchema;
+  const isComputerUsePrompt =
+    request.params.serverName === "cua_repl"
+    && objectField(request.params._meta)?.connector_id === "computer-use";
+  if (schema === undefined && isComputerUsePrompt) {
+    return true;
+  }
   if (
     !schema
     || typeof schema !== "object"

@@ -304,6 +304,19 @@ export type CodexReasoningDeltaNotification =
       };
     };
 
+const MAX_REASONING_PARTS = 256;
+
+function normalizeReasoningPartIndex(rawIndex: number): number | undefined {
+  if (!Number.isFinite(rawIndex)) {
+    return undefined;
+  }
+  const index = Math.floor(rawIndex);
+  if (index < 0 || index >= MAX_REASONING_PARTS) {
+    return undefined;
+  }
+  return index;
+}
+
 /**
  * Pure reducer applying Codex `item/reasoning/*` streaming delta notifications
  * onto an `AppServerThreadReasoningEntry`.
@@ -316,6 +329,11 @@ export function applyCodexReasoningDelta(
     turn?: AppServerThreadTurnMetadata;
   },
 ): AppServerThreadReasoningEntry {
+  // Finalized reasoning entries must not be mutated by late or replayed deltas.
+  if (existing?.status === "completed") {
+    return existing;
+  }
+
   const base: AppServerThreadReasoningEntry = existing ?? {
     type: "reasoning",
     id: notification.params.itemId,
@@ -327,7 +345,13 @@ export function applyCodexReasoningDelta(
   };
 
   if (notification.method === "item/reasoning/summaryPartAdded") {
-    const index = Math.max(0, Math.floor(notification.params.summaryIndex));
+    const index = normalizeReasoningPartIndex(notification.params.summaryIndex);
+    if (index === undefined) {
+      return existing ?? base;
+    }
+    if (existing && index < existing.summary.length) {
+      return existing;
+    }
     const summary = [...base.summary];
     while (summary.length <= index) {
       summary.push("");
@@ -341,7 +365,13 @@ export function applyCodexReasoningDelta(
   }
 
   if (notification.method === "item/reasoning/summaryTextDelta") {
-    const index = Math.max(0, Math.floor(notification.params.summaryIndex));
+    const index = normalizeReasoningPartIndex(notification.params.summaryIndex);
+    if (index === undefined) {
+      return existing ?? base;
+    }
+    if (existing && notification.params.delta.length === 0 && index < existing.summary.length) {
+      return existing;
+    }
     const summary = [...base.summary];
     while (summary.length <= index) {
       summary.push("");
@@ -355,7 +385,13 @@ export function applyCodexReasoningDelta(
     };
   }
 
-  const index = Math.max(0, Math.floor(notification.params.contentIndex));
+  const index = normalizeReasoningPartIndex(notification.params.contentIndex);
+  if (index === undefined) {
+    return existing ?? base;
+  }
+  if (existing && notification.params.delta.length === 0 && index < existing.content.length) {
+    return existing;
+  }
   const content = [...base.content];
   while (content.length <= index) {
     content.push("");

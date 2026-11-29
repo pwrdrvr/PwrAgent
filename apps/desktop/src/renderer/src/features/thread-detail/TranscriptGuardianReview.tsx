@@ -1,6 +1,8 @@
 import { useState } from "react";
+import { isRemoteFederationTarget } from "@pwragent/shared/contracts/federation";
 import type { AppServerThreadGuardianReviewDetail } from "@pwragent/shared/contracts/normalized-app-server";
 import type { DesktopApi } from "../../lib/desktop-api";
+import { readRendererFederationTarget } from "../../lib/federation-window";
 import type { ThreadLinkSource } from "../../lib/thread-links";
 
 type TranscriptGuardianReviewProps = {
@@ -26,11 +28,15 @@ export function TranscriptGuardianReview(props: TranscriptGuardianReviewProps) {
     setStatus("approving");
     setErrorMessage(undefined);
     try {
+      const windowTarget = readRendererFederationTarget();
+      const federationTarget = threadLinkSource?.instanceId
+        ? { scope: "remote" as const, instanceId: threadLinkSource.instanceId }
+        : windowTarget && isRemoteFederationTarget(windowTarget)
+          ? windowTarget
+          : undefined;
       const result = await desktopApi.approveGuardianDeniedAction({
-        backend: "codex",
-        ...(threadLinkSource?.instanceId
-          ? { federationTarget: { scope: "remote" as const, instanceId: threadLinkSource.instanceId } }
-          : {}),
+        backend: threadLinkSource?.backend ?? "codex",
+        ...(federationTarget ? { federationTarget } : {}),
         threadId: review.threadId,
         event: review.approvalEvent,
       });

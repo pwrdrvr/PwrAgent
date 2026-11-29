@@ -48,6 +48,7 @@ import { isAgentToolAdvertisedLocally, localAgentToolAllowlist, localAgentToolRe
 import { beginUpdateBlockingWork, holdUpdateBlockingWork } from "../app-update-admission";
 import { buildPwrAgentMessagingPdfToolRouter } from "../agent-tools/pwragent-messaging-agent-tools";
 import { requestShowThread, ownerNotifications as getDesktopNotificationService, getOwnerHostServices } from "../owner-host";
+import { buildGuardianOverrideApprovedNotification } from "@pwragent/owner-core/codex-app-server/auto-review";
 import { ThreadCreationLifecycle, type PreparedThreadCreation, type ThreadCreationPreparation } from "@pwragent/owner-core/thread-creation-lifecycle";
 import { buildTurnStartEvent, buildTurnStartFailureEvent, ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
 import { ThreadInterruptionLifecycle } from "@pwragent/owner-core/thread-interruption-lifecycle";
@@ -17687,10 +17688,23 @@ export class DesktopBackendRegistry {
     return this.codexRuntimeSupervisor.terminateBackgroundTerminal(request);
   }
 
-  approveGuardianDeniedAction(
+  async approveGuardianDeniedAction(
     request: ApproveGuardianDeniedActionRequest,
   ): Promise<ApproveGuardianDeniedActionResponse> {
-    return this.codexRuntimeSupervisor.approveGuardianDeniedAction(request);
+    const result = await this.codexRuntimeSupervisor.approveGuardianDeniedAction(request);
+    if (result.approved) {
+      const notification = buildGuardianOverrideApprovedNotification({
+        threadId: request.threadId,
+        event: request.event,
+      });
+      if (notification) {
+        await this.emitEvent({
+          backend: request.backend,
+          notification,
+        });
+      }
+    }
+    return result;
   }
 
   listCodexHooks(request?: ListCodexHooksRequest): Promise<ListCodexHooksResponse> {

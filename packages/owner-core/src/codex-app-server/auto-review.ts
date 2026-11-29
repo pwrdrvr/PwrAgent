@@ -194,3 +194,119 @@ export function normalizeAutoReviewNotification(
     },
   };
 }
+
+function summarizeWireGuardianAction(action: unknown): string {
+  if (!action || typeof action !== "object" || Array.isArray(action)) {
+    return "Action";
+  }
+  const record = action as Record<string, unknown>;
+  const kind = typeof record.type === "string" ? record.type : "";
+  switch (kind) {
+    case "command":
+      return typeof record.command === "string" && record.command.trim()
+        ? record.command.trim()
+        : "Shell command";
+    case "execve": {
+      const argv = Array.isArray(record.argv)
+        ? record.argv.filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
+        : [];
+      if (argv.length > 0) return argv.join(" ");
+      return typeof record.program === "string" && record.program.trim()
+        ? record.program.trim()
+        : "Program";
+    }
+    case "apply_patch": {
+      const files = Array.isArray(record.files)
+        ? record.files.filter((entry): entry is string => typeof entry === "string" && entry.length > 0)
+        : [];
+      return files.length === 1 ? `Apply patch to ${files[0]}` : `Apply patch to ${files.length} files`;
+    }
+    case "network_access": {
+      const target = typeof record.target === "string" && record.target.trim()
+        ? record.target.trim()
+        : typeof record.host === "string" && record.host.trim()
+          ? record.host.trim()
+          : undefined;
+      return target ? `Network access to ${target}` : "Network access";
+    }
+    case "mcp_tool_call": {
+      if (typeof record.tool_title === "string" && record.tool_title.trim()) {
+        return record.tool_title.trim();
+      }
+      const server = typeof record.connector_name === "string" && record.connector_name.trim()
+        ? record.connector_name.trim()
+        : typeof record.server === "string" && record.server.trim()
+          ? record.server.trim()
+          : "mcp";
+      const toolName = typeof record.tool_name === "string" && record.tool_name.trim()
+        ? record.tool_name.trim()
+        : "tool";
+      return `${server}/${toolName}`;
+    }
+    default:
+      return "Action";
+  }
+}
+
+/**
+ * Emit a normalized `autoApprovalReview` completion after an operator approves
+ * a Guardian-denied action via `thread/approveGuardianDeniedAction`, so local
+ * windows, federated viewers, and messaging surfaces reconcile immediately.
+ */
+export function buildGuardianOverrideApprovedNotification(params: {
+  threadId: string;
+  event: Record<string, unknown>;
+}): AppServerNotification | undefined {
+  const reviewId = typeof params.event.id === "string" ? params.event.id.trim() : "";
+  if (!reviewId || !params.threadId.trim()) {
+    return undefined;
+  }
+  const turnId = typeof params.event.turn_id === "string" && params.event.turn_id.trim()
+    ? params.event.turn_id.trim()
+    : undefined;
+  const riskLevel = typeof params.event.risk_level === "string" && params.event.risk_level.trim()
+    ? params.event.risk_level.trim()
+    : undefined;
+  const userAuthorization = typeof params.event.user_authorization === "string"
+    && params.event.user_authorization.trim()
+    ? params.event.user_authorization.trim()
+    : undefined;
+  const rationale = typeof params.event.rationale === "string" && params.event.rationale.trim()
+    ? params.event.rationale.trim()
+    : undefined;
+  const actionSummary = summarizeWireGuardianAction(params.event.action);
+  const detail = [
+    actionSummary,
+    riskLevel ? `Risk: ${riskLevel}` : undefined,
+    userAuthorization ? `Authorization: ${userAuthorization}` : undefined,
+    rationale,
+  ].filter(Boolean).join("\n\n");
+  const guardianReview: AppServerThreadGuardianReviewDetail = {
+    reviewId,
+    threadId: params.threadId,
+    ...(turnId ? { turnId } : {}),
+    status: "approved",
+    actionSummary,
+    ...(riskLevel ? { riskLevel } : {}),
+    ...(userAuthorization ? { userAuthorization } : {}),
+    ...(rationale ? { rationale } : {}),
+    decisionSource: "user",
+  };
+  return {
+    method: "item/completed",
+    params: {
+      threadId: params.threadId,
+      ...(turnId ? { turnId } : {}),
+      item: {
+        id: `auto-review-${reviewId}`,
+        type: "autoApprovalReview",
+        text: "Auto review: Approved",
+        data: {
+          detail,
+          guardianReview,
+          status: "completed",
+        },
+      },
+    },
+  };
+}
