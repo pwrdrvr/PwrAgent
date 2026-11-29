@@ -2035,7 +2035,7 @@ body,
   display: flow-root;
 }
 
-/* Every window's own edge, on the one platform that draws us none.
+/* Every window's own edge, on the two platforms whose own edge we lose.
 
    Electron gives a frameless Linux window an `OpaqueFrameView`: no border, no
    rounded corners, and no drop shadow on X11. Electron 43 made
@@ -2062,14 +2062,39 @@ body,
    dark surfaces, and they need the edge just as much. On Wayland Electron
    does give frameless windows a GTK drop shadow, which is what really
    separates a GNOME window from the one behind it; on X11 this hairline is
-   all there is. */
-:root[data-platform="linux"]:not([data-window-frame="maximized"]) #root::after {
+   all there is.
+
+   Windows does draw an edge: DWM gives every window a 1px border and, on
+   Windows 11, a drop shadow. But with "Show accent color on title bars and
+   window borders" off — the default — that border is a dark grey, and the
+   shadow is all but gone against a dark desktop, so one of our dark windows
+   over another reads as one surface. bb, Orca, and T3 Code leave Windows to
+   DWM; we paint the same hairline there (the win32 rule below adjusts its
+   geometry). `data-fullscreen` drops it too: a fullscreen window is flush with
+   the screen just as a maximized one is.
+
+   macOS is left alone: the window server draws its own outline and shadow,
+   and its corner radius changes by window style and OS release, so a painted
+   line would have to guess at the curve it sits inside. */
+:root:is([data-platform="linux"], [data-platform="win32"]):not([data-window-frame="maximized"]):not([data-fullscreen="true"]) #root::after {
   content: "";
   position: fixed;
   inset: 0;
   z-index: 10001;
   border: 1px solid var(--border-strong);
   pointer-events: none;
+}
+
+/* Windows 11 rounds every restored window to an 8px radius and draws DWM's
+   own 1px border along the window's outermost pixels, where it can cover a
+   frameless window's client edge. So the hairline sits one pixel in, beside
+   that border rather than possibly under it, with the 7px radius that keeps
+   it concentric with the 8px corner. Windows 10
+   keeps square corners; there the rounding leaves a few corner pixels outside
+   the line, which still reads as the window's edge. */
+:root[data-platform="win32"] #root::after {
+  inset: 1px;
+  border-radius: 7px;
 }
 
 body {

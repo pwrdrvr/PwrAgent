@@ -4,9 +4,10 @@ import { WINDOW_FRAME_SYNC_CHANNEL, type WindowFrameState } from "../../shared/i
 /**
  * Mirror the window's maximize state into its renderer.
  *
- * Two Linux surfaces draw from it and neither can ask the DOM: the painted
+ * Two surfaces draw from it and neither can ask the DOM: the painted Linux
  * caption button picks its glyph from it, and the window hairline — the edge
- * Electron gives a frameless Linux window none of — has to disappear once the
+ * app.css paints on Linux and Windows, where the OS edge is missing or too
+ * faint to tell one dark window from another — has to disappear once the
  * frame is flush with the screen.
  *
  * The glyph follows the WINDOW, not the last button press. A `maximize()` the
@@ -16,9 +17,8 @@ import { WINDOW_FRAME_SYNC_CHANNEL, type WindowFrameState } from "../../shared/i
  *
  * Attached to EVERY window kind (`installWindowFrameSync` in index.ts), not
  * only the shell window that paints a strip: the hairline is painted by every
- * window on Linux, including the auxiliary ones that keep the native frame,
- * and a window whose state never arrives would keep its hairline while
- * maximized.
+ * window, including the auxiliary ones, and a window whose state never
+ * arrives would keep its hairline while maximized.
  */
 export function attachWindowFrameSync(window: BrowserWindow): void {
   if (typeof window.on !== "function") {
@@ -57,21 +57,37 @@ export function attachWindowFrameSync(window: BrowserWindow): void {
 export type WindowCreatingApp = Pick<App, "on">;
 
 /**
- * Push maximize state to every window's renderer, on the one platform that
- * draws from it.
+ * The platforms whose windows paint their own edge hairline (`#root::after`
+ * in app.css) and so need to know when the window is maximized.
+ *
+ * - **Linux** gives a frameless window no edge at all, and the auxiliary
+ *   windows' GTK border vanishes against our own dark surfaces.
+ * - **Windows** draws a 1px DWM border, but with "Show accent color on title
+ *   bars and window borders" off (the default) it is a dark grey that
+ *   disappears where one of our dark windows overlaps another.
+ *
+ * macOS is absent: its windows get a native outline and a drop shadow.
+ */
+export const WINDOW_EDGE_PLATFORMS: ReadonlySet<NodeJS.Platform> = new Set([
+  "linux",
+  "win32",
+]);
+
+/**
+ * Push maximize state to every window's renderer, on the platforms that draw
+ * from it.
  *
  * Hooked on `browser-window-created` rather than called from each creator: the
- * hairline in `app.css` is painted by every window on Linux — the frameless
- * shell window AND the auxiliary ones that keep the native frame, whose GTK
- * border vanishes against our own dark surfaces — so a window that never
- * reported would keep its hairline while maximized. There are a dozen window
- * creators in this directory; there is one of these.
+ * hairline in `app.css` is painted by every window — the shell window AND the
+ * auxiliary ones — so a window that never reported would keep its hairline
+ * while maximized. There are a dozen window creators in this directory; there
+ * is one of these.
  */
 export function installWindowFrameSync(
   app: WindowCreatingApp,
   platform: NodeJS.Platform = process.platform,
 ): void {
-  if (platform !== "linux") return;
+  if (!WINDOW_EDGE_PLATFORMS.has(platform)) return;
 
   app.on("browser-window-created", (_event, window) => {
     attachWindowFrameSync(window);

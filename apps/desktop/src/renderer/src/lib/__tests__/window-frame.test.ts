@@ -115,19 +115,27 @@ describe("window frame state", () => {
     expect(api.unsubscribe).toHaveBeenCalledTimes(1);
   });
 
-  it("does nothing off Linux", () => {
-    // macOS and Windows paint no hairline and draw no caption glyph from
-    // this, so the subscription would be a per-window IPC listener feeding a
-    // rule that cannot match. The attribute must stay absent, because the
-    // hairline selector is `:not([data-window-frame="maximized"])` — a
-    // "restored" stamp on macOS would be a match waiting for a platform typo.
-    for (const platform of ["darwin", "win32"]) {
-      stubDesktopApi();
-      startWindowFrameSync(platform);
+  it("follows the window on Windows, which paints the hairline too", () => {
+    const api = stubDesktopApi();
+    startWindowFrameSync("win32");
 
-      expect(document.documentElement.dataset.windowFrame).toBeUndefined();
-      __resetWindowFrameForTests();
-    }
+    expect(api.subscribe).toHaveBeenCalledTimes(1);
+    expect(document.documentElement.dataset.windowFrame).toBe("restored");
+    api.emit(true);
+    expect(document.documentElement.dataset.windowFrame).toBe("maximized");
+  });
+
+  it("does nothing on macOS", () => {
+    // macOS paints no hairline and draws no caption glyph from this, so the
+    // subscription would be a per-window IPC listener feeding a rule that
+    // cannot match. The attribute must stay absent, because the hairline
+    // selector is `:not([data-window-frame="maximized"])` — a "restored"
+    // stamp on macOS would be a match waiting for a platform typo.
+    const api = stubDesktopApi();
+    startWindowFrameSync("darwin");
+
+    expect(api.subscribe).not.toHaveBeenCalled();
+    expect(document.documentElement.dataset.windowFrame).toBeUndefined();
   });
 
   it("does nothing with no bridge at all", () => {
