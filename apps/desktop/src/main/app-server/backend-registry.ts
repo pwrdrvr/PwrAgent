@@ -7151,8 +7151,16 @@ export class DesktopBackendRegistry {
       await this.threadWorkspaceService.assertAcpSessionCanRebindForWorkspace(params.backend, sessionForTurn);
       sessionForTurn = await this.threadWorkspaceService.rebindAcpSessionForWorkspace(client, sessionForTurn);
     } else {
+      if (overlay?.extraLinkedDirectories?.length) {
+        await this.syncThreadAdditionalDirectories({
+          backend: params.backend,
+          threadId: sessionForTurn.sessionId,
+          directories: overlay.extraLinkedDirectories,
+        });
+        sessionForTurn = this.acpBackend.getSession(params.backend, sessionForTurn.sessionId) ?? sessionForTurn;
+      }
       try {
-        await client.ensureSession(sessionForTurn);
+        await this.acpBackend.resumeSession(params.backend, sessionForTurn.sessionId);
       } catch (error) {
         if (!isAcpSessionMissingForProjectError(error)) {
           throw error;
@@ -10288,14 +10296,32 @@ export class DesktopBackendRegistry {
     return this.threadWorkspaceService.exportThreadForHandoff(threadId);
   }
 
+  async syncThreadAdditionalDirectories(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    directories: readonly LinkedDirectorySummary[];
+  }): Promise<void> {
+    if (!isAcpBackendId(params.backend)) {
+      return;
+    }
+    const paths = params.directories
+      .map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)
+      .filter((dir): dir is string => typeof dir === "string" && dir.trim().length > 0);
+    await this.acpBackend.syncSessionAdditionalDirectories(
+      params.backend,
+      params.threadId,
+      paths,
+    );
+  }
+
   async forkThread(
     request: BackendRegistryForkThreadRequest,
   ): Promise<ForkThreadResponse> {
     this.assertNotBootstrap("forkThread");
     this.assertThreadOwnership();
     const backend = request.backend ?? "codex";
-    if (backend !== "codex" && backend !== "claude") {
-      throw new Error("Thread forking is supported by the Codex and Claude backends.");
+    if (backend !== "codex" && backend !== "claude" && !isAcpBackendId(backend)) {
+      throw new Error("Thread forking is supported by the Codex, Claude, and ACP backends.");
     }
 
     return await this.withPendingThreadStart(
@@ -10307,7 +10333,7 @@ export class DesktopBackendRegistry {
 
   private async forkThreadPrepared(
     request: BackendRegistryForkThreadRequest,
-    backend: "codex" | "claude",
+    backend: AppServerBackendKind,
     pending?: PendingThreadStartReporter,
   ): Promise<ForkThreadResponse> {
     const executionMode = request.executionMode ?? "default";
@@ -10368,6 +10394,20 @@ export class DesktopBackendRegistry {
     let agentToolsMcpRegistration: AgentToolMcpRegistration | undefined;
     let forkedCodexEnvironmentRuntime: CodexThreadEnvironmentRuntime | undefined;
     let codexEnvironmentStartupFailure: CodexEnvironmentStartupFailure | undefined;
+    const normalizedForkPrimaryCwd = cwd?.trim()
+      ? (process.platform === "win32" ? path.resolve(cwd.trim()).toLowerCase() : path.resolve(cwd.trim()))
+      : undefined;
+    const inheritedAcpExtraLinkedDirectories = isAcpBackendId(backend)
+      ? (sourceOverlay?.extraLinkedDirectories ?? []).filter((directory) => {
+          const candidatePath = (linkedDirectoryWorktreePath(directory) ?? directory.path)?.trim();
+          if (!candidatePath) {
+            return false;
+          }
+          const resolved = path.resolve(candidatePath);
+          const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+          return key !== normalizedForkPrimaryCwd;
+        })
+      : [];
     if (backend === "claude") {
       // Claude copies the history and forks its session at the first message.
       try {
@@ -10380,6 +10420,27 @@ export class DesktopBackendRegistry {
             linkedDirectories.map(normalizeLinkedDirectoryKind),
           ),
         }));
+      } catch (error) {
+        await preparedWorkspace.rollback?.();
+        request.onPreparedWorkspaceRollback?.(undefined);
+        throw error;
+      }
+    } else if (isAcpBackendId(backend)) {
+      try {
+        const sourceExtraDirs = inheritedAcpExtraLinkedDirectories
+          .map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)
+          .filter((dir): dir is string => typeof dir === "string" && dir.trim().length > 0);
+        const forked = await this.withArchiveWorkspaceWrite(
+          [cwd ?? "", ...linkedDirectories.map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)],
+          async () => await this.acpBackend.forkSession({
+            backend,
+            sourceThreadId: request.sourceThreadId,
+            ...(cwd ? { cwd } : {}),
+            ...(sourceExtraDirs.length > 0 ? { additionalDirectories: sourceExtraDirs } : {}),
+            executionMode,
+          }),
+        );
+        result = { threadId: forked.sessionId };
       } catch (error) {
         await preparedWorkspace.rollback?.();
         request.onPreparedWorkspaceRollback?.(undefined);
@@ -10488,7 +10549,7 @@ export class DesktopBackendRegistry {
         throw error;
       }
     }
-    if (backend === "claude") await pending?.land(result.threadId, codexEnvironmentStartupFailure);
+    if (backend === "claude" || isAcpBackendId(backend)) await pending?.land(result.threadId, codexEnvironmentStartupFailure);
     let gitBranch: string | undefined;
     try {
       const forkedAt = Date.now();
@@ -10507,7 +10568,7 @@ export class DesktopBackendRegistry {
           ? { codexEnvironmentRuntime: forkedCodexEnvironmentRuntime }
           : {}),
         linkedDirectories: dedupeLinkedDirectoriesByNormalizedIdentity(
-          linkedDirectories.map(normalizeLinkedDirectoryKind),
+          [...linkedDirectories, ...inheritedAcpExtraLinkedDirectories].map(normalizeLinkedDirectoryKind),
         ),
         gitBranch,
       });
@@ -10531,6 +10592,13 @@ export class DesktopBackendRegistry {
           threadId: result.threadId,
           directory: linkedDirectory,
           gitBranch,
+        });
+      }
+      for (const extraDirectory of inheritedAcpExtraLinkedDirectories) {
+        await this.overlayStore.addLinkedDirectory({
+          backend,
+          threadId: result.threadId,
+          directory: normalizeLinkedDirectoryKind(extraDirectory),
         });
       }
 
@@ -21702,11 +21770,15 @@ export class DesktopBackendRegistry {
         runtimeCapabilities,
       });
       if (
-        runtimeControlsExecutionMode
-          ? runtimeRequiresFullAccess
-          : session?.executionMode === "full-access"
+        session?.approvalPolicy !== "deny-all"
+        && (
+          runtimeControlsExecutionMode
+            ? runtimeRequiresFullAccess
+            : session?.executionMode === "full-access"
+        )
       ) {
         backendRegistryLog.info("auto-approving ACP permission request", {
+          acpMethod: request.params.acpMethod,
           backend,
           executionMode: session?.executionMode ?? "default",
           requestId: request.params.requestId,
@@ -25044,8 +25116,60 @@ export class DesktopBackendRegistry {
     });
   }
 
-  private observeTurnRequestResolution(delivery: TurnEventDelivery): void | false {
+  private async observeTurnRequestResolution(delivery: TurnEventDelivery): Promise<void | false> {
     const { event } = delivery;
+    if (event.notification.method === "mcpServer/elicitation/complete") {
+      const { threadId, elicitationId, requestId } = event.notification.params;
+      const resolvedPending: Array<{ requestId: string; turnId?: string }> = [];
+      for (const [key, pending] of this.pendingServerRequests) {
+        if (
+          pending.backend !== event.backend
+          || pending.notification.method !== "mcpServer/elicitation/request"
+          || pending.notification.params.threadId !== threadId
+          || pending.notification.params.mode !== "url"
+        ) {
+          continue;
+        }
+        const matchesElicitation =
+          pending.notification.params.elicitationId === elicitationId
+          || (requestId !== undefined && pending.notification.params.requestId === requestId);
+        if (!matchesElicitation) {
+          continue;
+        }
+        this.pendingServerRequests.delete(key);
+        try {
+          getDesktopNotificationService().clearAttentionKey(key);
+        } catch (error) {
+          backendRegistryLog.warn("native notification cleanup failed", {
+            backend: event.backend,
+            error: error instanceof Error ? error.message : String(error),
+            requestId: pending.notification.params.requestId,
+            threadId,
+          });
+        }
+        pending.resolve({ action: "accept" });
+        resolvedPending.push({
+          requestId: pending.notification.params.requestId,
+          ...(typeof pending.notification.params.turnId === "string"
+            ? { turnId: pending.notification.params.turnId }
+            : {}),
+        });
+      }
+      for (const resolved of resolvedPending) {
+        await this.emit({
+          backend: event.backend,
+          notification: {
+            method: "serverRequest/resolved",
+            params: {
+              threadId,
+              ...(resolved.turnId ? { turnId: resolved.turnId } : {}),
+              requestId: resolved.requestId,
+            },
+          },
+        });
+      }
+      return;
+    }
     if (event.notification.method === "serverRequest/resolved") {
       const key = buildPendingRequestKey({
         backend: event.backend,

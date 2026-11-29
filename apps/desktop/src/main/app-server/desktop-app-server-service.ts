@@ -9615,11 +9615,16 @@ class DesktopAppServerService {
       }
 
       const directory = linkedDirectoryForRegistration(registered);
-      await getDesktopBackendRegistry().withArchiveWorkspaceWrite([directory.worktreePath ?? directory.path], async () => await this.getOverlayStore().addLinkedDirectory({
+      const updatedOverlay = await getDesktopBackendRegistry().withArchiveWorkspaceWrite([directory.worktreePath ?? directory.path], async () => await this.getOverlayStore().addLinkedDirectory({
         backend,
         threadId: request.threadId,
         directory,
       }));
+      await getDesktopBackendRegistry().syncThreadAdditionalDirectories?.({
+        backend,
+        threadId: request.threadId,
+        directories: updatedOverlay?.extraLinkedDirectories ?? [directory],
+      });
 
       await getDesktopBackendRegistry().publishLocalEvent({
         backend,

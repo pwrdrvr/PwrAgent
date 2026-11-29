@@ -18763,13 +18763,15 @@ function ContextWindowUsageCard({
           ) : null}
         </div>
       ) : null}
-      {typeof contextWindow.cumulativeTotalTokens === "number" ? (
+      {typeof contextWindow.cumulativeTotalTokens === "number" || contextWindow.cost ? (
         <div className="context-usage-card__section">
           <span className="context-usage-card__section-title">Session total</span>
-          <ContextUsageRow
-            label="Tokens"
-            value={formatCompactNumber(contextWindow.cumulativeTotalTokens)}
-          />
+          {typeof contextWindow.cumulativeTotalTokens === "number" ? (
+            <ContextUsageRow
+              label="Tokens"
+              value={formatCompactNumber(contextWindow.cumulativeTotalTokens)}
+            />
+          ) : null}
           {typeof contextWindow.cumulativeCachedInputTokens === "number" ? (
             <ContextUsageCacheMeter
               cachedTokens={contextWindow.cumulativeCachedInputTokens}
@@ -18788,6 +18790,12 @@ function ContextWindowUsageCard({
               value={formatCompactNumber(contextWindow.cumulativeReasoningOutputTokens)}
             />
           ) : null}
+          {contextWindow.cost ? (
+            <ContextUsageRow
+              label="Cost"
+              value={formatContextUsageCost(contextWindow.cost)}
+            />
+          ) : null}
         </div>
       ) : null}
       {opensUsage ? (
@@ -18797,6 +18805,19 @@ function ContextWindowUsageCard({
       ) : null}
     </>
   );
+}
+
+function formatContextUsageCost(cost: { amount: number; currency: string }): string {
+  const formattedAmount =
+    cost.amount >= 0.1
+      ? cost.amount.toFixed(2)
+      : (() => {
+          const precise = cost.amount.toFixed(3);
+          return precise.endsWith("0") ? cost.amount.toFixed(2) : precise;
+        })();
+  return cost.currency.toUpperCase() === "USD"
+    ? `$${formattedAmount}`
+    : `${formattedAmount} ${cost.currency}`;
 }
 
 function ContextUsageRow({ label, value }: { label: string; value: string }) {

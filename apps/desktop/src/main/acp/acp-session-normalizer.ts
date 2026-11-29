@@ -66,6 +66,7 @@ import { normalizedThreadToReplay, normalizedToolCallToReplayDetail } from "./no
 import {
   parseAcpCompactionUpdate,
   parseAcpNoticeUpdate,
+  parseAcpUsageUpdateCost,
   parseAcpV2PlanUpdate,
   parseAcpV2StateUpdate,
   parseAcpV2TerminalUpdate,
@@ -496,6 +497,8 @@ export class AcpSessionReplayNormalizer {
   private lastUserMessageIndex?: number;
   private lastAssistantMessageIndex?: number;
   private status: AppServerThreadStatus = "idle";
+  private latestContextWindow?: AppServerThreadReplay["contextWindow"];
+  private latestReportedCost?: NonNullable<AppServerThreadReplay["contextWindow"]>["cost"];
   private currentTurnId?: string;
   private currentTurnStartedAt?: number;
   private activeAssistantMessageId?: string;
@@ -916,6 +919,7 @@ export class AcpSessionReplayNormalizer {
     this.streamedCompactionIds.clear();
     this.v2TerminalBuffers.clear();
     this.subAgents.clear();
+    this.latestContextWindow = undefined;
     this.status = "idle";
     return this.replay();
   }
@@ -998,8 +1002,35 @@ export class AcpSessionReplayNormalizer {
       // Session title/timestamp metadata. The title is consumed by
       // readAcpTopicTitle on the acp-client side.
     } else if (isAcpUsageUpdateKind(kind)) {
-      // Context-window fill. The backend adapter turns it into the thread's
-      // context usage; it has no place in the transcript.
+      // Context-window fill and cumulative session cost. Not a transcript
+      // entry, but preserved on `replay().contextWindow` so thread reloads
+      // retain the latest reading and reported cost.
+      const cost = parseAcpUsageUpdateCost(update.update);
+      if (cost) {
+        this.latestReportedCost = cost;
+      }
+      const usedTokens = readNumber(update.update, "used");
+      const modelContextWindow = readNumber(update.update, "size");
+      if (
+        usedTokens !== undefined
+        && Number.isFinite(usedTokens)
+        && usedTokens >= 0
+        && modelContextWindow !== undefined
+        && Number.isFinite(modelContextWindow)
+        && modelContextWindow > 0
+      ) {
+        const effectiveCost = cost ?? this.latestReportedCost;
+        this.latestContextWindow = {
+          usedTokens,
+          modelContextWindow,
+          ...(effectiveCost ? { cost: effectiveCost } : {}),
+        };
+      } else if (cost && this.latestContextWindow) {
+        this.latestContextWindow = {
+          ...this.latestContextWindow,
+          cost,
+        };
+      }
     } else if (isAcpRetryStateUpdateKind(kind)) {
       // Not a message boundary: the assistant bubble stays open, as it does
       // for an unrecognized kind.
@@ -1010,11 +1041,23 @@ export class AcpSessionReplayNormalizer {
     } else if (
       kind === "auto_compact_started" || kind === "auto_compact_completed"
     ) {
+      if (kind === "auto_compact_completed") {
+        this.latestContextWindow = undefined;
+      }
       this.removeCurrentAgentWaitingActivity();
       this.upsertCompactionActivity(update, kind, createdAt);
     } else if (
       kind === "compaction_update" || kind === "compaction_summary_chunk"
     ) {
+      const parsedCompaction = kind === "compaction_update"
+        ? parseAcpCompactionUpdate(update.update)
+        : undefined;
+      if (
+        parsedCompaction?.kind === "compaction_update"
+        && parsedCompaction.status === "completed"
+      ) {
+        this.latestContextWindow = undefined;
+      }
       this.removeCurrentAgentWaitingActivity();
       this.upsertStandardCompactionActivity(update, createdAt);
     } else if (kind === "notice") {
@@ -1161,6 +1204,7 @@ export class AcpSessionReplayNormalizer {
         hasPreviousPage: false,
       },
       threadStatus: this.status,
+      ...(this.latestContextWindow ? { contextWindow: this.latestContextWindow } : {}),
     };
   }
 

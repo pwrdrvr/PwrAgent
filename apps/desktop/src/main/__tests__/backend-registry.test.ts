@@ -9314,6 +9314,76 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
+  it("persists inherited extraLinkedDirectories on the forked ACP thread overlay", async () => {
+    const primaryDir = expectedDir("/fixture/acp-primary");
+    const extraDir = expectedDir("/fixture/acp-extra");
+    const overlayStore = createOverlayStoreMock();
+    const { registry, acpBackendId } = createKimiAcpRegistry({
+      overlayStore,
+      sessionId: "acp-parent",
+    });
+    await overlayStore.addLinkedDirectory({
+      backend: acpBackendId,
+      threadId: "acp-parent",
+      directory: { id: "dir-extra", kind: "local", label: "acp-extra", path: extraDir },
+    });
+    await overlayStore.addLinkedDirectory({
+      backend: acpBackendId,
+      threadId: "acp-parent",
+      directory: { id: "dir-primary-dup", kind: "local", label: "acp-primary", path: primaryDir },
+    });
+    const forkSession = vi.fn(async (params: {
+      backend: AcpBackendId;
+      sourceThreadId: string;
+      cwd?: string;
+      additionalDirectories?: string[];
+    }) => ({
+      backendId: params.backend,
+      sessionId: "acp-forked",
+      title: "Forked ACP",
+      cwd: params.cwd,
+      ...(params.additionalDirectories?.length
+        ? { additionalDirectories: [...params.additionalDirectories] }
+        : {}),
+      createdAt: 2000,
+      updatedAt: 2000,
+      executionMode: "default" as const,
+      status: "idle" as const,
+    }));
+    (
+      registry as unknown as {
+        acpBackend: { forkSession: typeof forkSession };
+      }
+    ).acpBackend.forkSession = forkSession;
+
+    const response = await registry.forkThread({
+      backend: acpBackendId,
+      sourceThreadId: "acp-parent",
+      directoryKind: "directory",
+      directoryPath: primaryDir,
+      workMode: "local",
+    });
+
+    expect(response.threadId).toBe("acp-forked");
+    expect(forkSession).toHaveBeenCalledWith(
+      expect.objectContaining({
+        backend: acpBackendId,
+        sourceThreadId: "acp-parent",
+        cwd: primaryDir,
+        additionalDirectories: [extraDir],
+      }),
+    );
+    const forkedOverlay = await overlayStore.getThreadOverlayState({
+      backend: acpBackendId,
+      threadId: "acp-forked",
+    });
+    expect(forkedOverlay?.extraLinkedDirectories.map((dir) => dir.path)).toEqual([
+      primaryDir,
+      extraDir,
+    ]);
+    await registry.close();
+  });
+
   it("forks a Claude thread through the shared workspace path", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-claude-fork-"));
     const sessions = new ClaudeSessionStore(path.join(root, "sessions"));

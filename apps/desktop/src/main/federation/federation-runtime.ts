@@ -991,6 +991,7 @@ export function federationEventClassForMethod(
   if (
     method === "item/tool/requestUserInput"
     || method === "mcpServer/elicitation/request"
+    || method === "mcpServer/elicitation/complete"
     || method === "applyPatchApproval"
     || method === "execCommandApproval"
     || method === "serverRequest/resolved"
@@ -9166,11 +9167,16 @@ function localBackendOperations(
           };
         }
         const directory = linkedDirectoryForRegistration(registered);
-        await getDesktopBackendRegistry().withArchiveWorkspaceWrite([directory.worktreePath ?? directory.path], async () => await getDesktopOverlayStore().addLinkedDirectory({
+        const updatedOverlay = await getDesktopBackendRegistry().withArchiveWorkspaceWrite([directory.worktreePath ?? directory.path], async () => await getDesktopOverlayStore().addLinkedDirectory({
           backend,
           threadId: request.threadId,
           directory,
         }));
+        await getDesktopBackendRegistry().syncThreadAdditionalDirectories?.({
+          backend,
+          threadId: request.threadId,
+          directories: updatedOverlay?.extraLinkedDirectories ?? [directory],
+        });
         await getDesktopBackendRegistry().publishLocalEvent({
           backend,
           notification: {

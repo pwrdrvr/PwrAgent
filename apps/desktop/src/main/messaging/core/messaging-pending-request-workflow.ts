@@ -97,10 +97,17 @@ export class MessagingPendingRequestWorkflow {
         continue;
       }
       intent.bindingId = binding.id;
+      const elicitationId =
+        request.method === "mcpServer/elicitation/request"
+        && typeof request.params.elicitationId === "string"
+        && request.params.elicitationId.trim()
+          ? request.params.elicitationId.trim()
+          : undefined;
       intent.requestContext = {
         backend,
         method: request.method,
         requestId: request.params.requestId,
+        ...(elicitationId ? { elicitationId } : {}),
         threadId: request.params.threadId,
         turnId: request.params.turnId ?? undefined,
       };
@@ -941,18 +948,32 @@ export class MessagingPendingRequestWorkflow {
   }
 
   async handleBackendRequestResolved(event: AgentEvent): Promise<void> {
-    if (event.notification.method !== "serverRequest/resolved") {
+    const notification = event.notification;
+    if (
+      notification.method !== "serverRequest/resolved"
+      && notification.method !== "mcpServer/elicitation/complete"
+    ) {
       return;
     }
 
+    const isElicitationComplete =
+      notification.method === "mcpServer/elicitation/complete";
+    const elicitationId =
+      isElicitationComplete && typeof notification.params.elicitationId === "string"
+        ? notification.params.elicitationId
+        : undefined;
     const pendingIntents =
       await this.context.store.findActivePendingIntentsForRequest({
         backend: event.backend,
-        threadId: event.notification.params.threadId,
-        requestId: event.notification.params.requestId,
+        threadId: notification.params.threadId,
+        ...(typeof notification.params.requestId === "string" && notification.params.requestId
+          ? { requestId: notification.params.requestId }
+          : {}),
+        ...(elicitationId ? { elicitationId } : {}),
         now: this.context.now(),
       });
 
+    const responseLabel = isElicitationComplete ? "Completed" : "Resolved";
     for (const pendingIntent of pendingIntents.filter((intent) =>
       this.context.host().isChannelInScope(intent.channel),
     )) {
@@ -965,7 +986,7 @@ export class MessagingPendingRequestWorkflow {
       ) {
         continue;
       }
-      await this.retireApprovalIntent(pendingIntent, undefined, "Resolved");
+      await this.retireApprovalIntent(pendingIntent, undefined, responseLabel);
       await this.context.store.deletePendingIntent(pendingIntent.id);
       await this.resumeBindingForPendingIntent(
         pendingIntent,

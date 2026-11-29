@@ -145,6 +145,7 @@ export type ThreadViewportState = {
 
 export type ThreadContextWindowState = {
   cachedInputTokens?: number;
+  cost?: { amount: number; currency: string };
   cumulativeCachedInputTokens?: number;
   cumulativeInputTokens?: number;
   cumulativeOutputTokens?: number;
@@ -3745,13 +3746,30 @@ function contextWindowFill(
   };
 }
 
+function readContextWindowCost(
+  value: unknown,
+): { amount: number; currency: string } | undefined {
+  const record = readRecord(value);
+  if (!record) return undefined;
+  const amount = record.amount;
+  const currency = typeof record.currency === "string" ? record.currency.trim() : "";
+  if (typeof amount !== "number" || !Number.isFinite(amount) || amount < 0 || !currency) {
+    return undefined;
+  }
+  return { amount, currency };
+}
+
 function readContextWindowFill(reading: unknown): ThreadContextWindowState | undefined {
   const record = readRecord(reading);
   if (!record) return undefined;
   const { usedTokens, modelContextWindow } = record;
   if (typeof usedTokens !== "number" || !Number.isFinite(usedTokens) || usedTokens < 0
     || typeof modelContextWindow !== "number" || !Number.isFinite(modelContextWindow) || modelContextWindow <= 0) return undefined;
-  return contextWindowFill(usedTokens, modelContextWindow);
+  const cost = readContextWindowCost(record.cost);
+  return {
+    ...contextWindowFill(usedTokens, modelContextWindow),
+    ...(cost ? { cost } : {}),
+  };
 }
 
 function normalizeThreadContextWindowState(
@@ -7508,15 +7526,21 @@ export function useThreadSessionState(params: {
           // cached the owner's newer reading while a racing event took
           // precedence on screen. Live readings still win during this read.
           const replayContextWindow = readContextWindowFill(response.replay.contextWindow);
+          const mergedReplayContextWindow =
+            replayContextWindow && !replayContextWindow.cost && currentAfterStaleThinking.contextWindow?.cost
+              ? { ...replayContextWindow, cost: currentAfterStaleThinking.contextWindow.cost }
+              : replayContextWindow;
           const snapshotContextWindow =
             liveContextWindowVersion === liveContextWindowVersionsRef.current.get(targetThreadKey)
             && (!currentAfterStaleThinking.contextWindow
               || (response.backend === "claude" && (!fetchedResponse.unchanged || recoveringStream))
               || (recoveringStream
-                && replayContextWindow !== undefined
-                && (replayContextWindow.totalTokens !== currentAfterStaleThinking.contextWindow.totalTokens
-                  || replayContextWindow.modelContextWindow !== currentAfterStaleThinking.contextWindow.modelContextWindow)))
-              ? replayContextWindow
+                && mergedReplayContextWindow !== undefined
+                && (mergedReplayContextWindow.totalTokens !== currentAfterStaleThinking.contextWindow.totalTokens
+                  || mergedReplayContextWindow.modelContextWindow !== currentAfterStaleThinking.contextWindow.modelContextWindow
+                  || mergedReplayContextWindow.cost?.amount !== currentAfterStaleThinking.contextWindow.cost?.amount
+                  || mergedReplayContextWindow.cost?.currency !== currentAfterStaleThinking.contextWindow.cost?.currency)))
+              ? mergedReplayContextWindow
               : undefined;
           // A live phase received during the read is newer. On stream
           // recovery, an older owner that omits this field clears the cache.
@@ -8260,7 +8284,8 @@ export function useThreadSessionState(params: {
         || isApprovalRequestNotification(event.notification)
         || isRequestUserInputNotification(event.notification)
         || isMcpElicitationNotification(event.notification)
-        || event.notification.method === "serverRequest/resolved") {
+        || event.notification.method === "serverRequest/resolved"
+        || event.notification.method === "mcpServer/elicitation/complete") {
         const previous = liveLifecycleVersionsRef.current.get(targetThreadKey);
         liveLifecycleVersionsRef.current.set(targetThreadKey, {
           revision: (previous?.revision ?? 0) + 1,
@@ -9091,6 +9116,27 @@ export function useThreadSessionState(params: {
           };
         }
 
+        if (event.notification.method === "mcpServer/elicitation/complete") {
+          const { elicitationId, requestId } = event.notification.params;
+          const pendingMcpResolved = Boolean(
+            current.pendingMcpInteraction
+            && (
+              current.pendingMcpInteraction.url?.elicitationId === elicitationId
+              || (requestId !== undefined && current.pendingMcpInteraction.requestId === requestId)
+            ),
+          );
+          if (!pendingMcpResolved) {
+            return current;
+          }
+          const hasActiveTurnAfterResolve = Boolean(current.activeTurnId);
+          return {
+            ...current,
+            lastTouchedAt: nextLastTouchedAt,
+            pendingMcpInteraction: undefined,
+            pendingStatusText: hasActiveTurnAfterResolve ? "Thinking" : undefined,
+          };
+        }
+
         if (
           event.notification.method === "serverRequest/resolved" &&
           "requestId" in event.notification.params
@@ -9909,7 +9955,10 @@ export function useThreadSessionState(params: {
           if (!liveContextWindow || (event.notification.params.source === "session" && current.contextWindow)) return current;
           return {
             ...current,
-            contextWindow: liveContextWindow,
+            contextWindow:
+              !liveContextWindow.cost && current.contextWindow?.cost
+                ? { ...liveContextWindow, cost: current.contextWindow.cost }
+                : liveContextWindow,
             lastTouchedAt: nextLastTouchedAt,
           };
         }
@@ -10052,7 +10101,14 @@ export function useThreadSessionState(params: {
 
           return {
             ...current,
-            ...(contextWindow ? { contextWindow } : {}),
+            ...(contextWindow
+              ? {
+                  contextWindow:
+                    !contextWindow.cost && current.contextWindow?.cost
+                      ? { ...contextWindow, cost: current.contextWindow.cost }
+                      : contextWindow,
+                }
+              : {}),
             expectOwnUpdate:
               usageEntry && !holdUsageUntilTurnCompletes
                 ? true

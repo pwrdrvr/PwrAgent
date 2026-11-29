@@ -1009,6 +1009,7 @@ export type MessagingBaseSurfaceIntent = {
     backend: AppServerBackendKind;
     method: string;
     requestId: string;
+    elicitationId?: string;
     threadId: ThreadIdentifier;
     turnId?: string;
   };

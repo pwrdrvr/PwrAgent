@@ -164,9 +164,18 @@ export function fileChangeApprovalContextKey(params: {
 export function isAcpPermissionRequest(
   request: AppServerPendingRequestNotification,
 ): boolean {
+  if (
+    request.method === "item/commandExecution/requestApproval"
+    && (
+      request.params.acpMethod === "session/request_permission"
+      || request.params.acpMethod === "terminal/create"
+    )
+  ) {
+    return true;
+  }
   return (
-    request.method === "item/commandExecution/requestApproval" &&
-    request.params.acpMethod === "session/request_permission"
+    request.method === "item/fileChange/requestApproval"
+    && request.params.acpMethod === "fs/write_text_file"
   );
 }
 
