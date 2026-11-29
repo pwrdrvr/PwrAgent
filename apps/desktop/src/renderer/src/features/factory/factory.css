@@ -753,6 +753,21 @@
   background: var(--success-text);
 }
 
+@media (max-width: 620px) {
+  .factory-titlebar-spend {
+    display: none;
+  }
+
+  .factory-titlebar-status {
+    gap: 6px;
+    margin-inline-end: 4px;
+  }
+
+  .factory-mode-pill {
+    padding: 0 8px;
+  }
+}
+
 /* Active role chip in Agents working rows */
 .factory-role-chip {
   display: inline-flex;
