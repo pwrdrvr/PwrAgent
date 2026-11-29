@@ -8726,6 +8726,11 @@ export class CodexAppServerClient {
         this.subscribedThreads.delete(helperThreadId);
         this.keptSubAgentThreads.delete(helperThreadId);
         this.noteThreadUnloaded(helperThreadId);
+        this.silentWatchdog = stepCodexSilentWatchdog(this.silentWatchdog, {
+          kind: "turn-ended",
+          threadId: helperThreadId,
+          now: this.now(),
+        });
       } else if (helperThreadId && this.subscribedThreads.has(helperThreadId)) {
         this.subscribedThreads.set(helperThreadId, this.now());
       }
@@ -12411,12 +12416,20 @@ export class CodexAppServerClient {
       if (!turnId || (resultThreadId && resultThreadId !== threadId)) {
         throw new Error("Factory builder turn identity is unknown.");
       }
-      this.silentWatchdog = stepCodexSilentWatchdog(this.silentWatchdog, {
-        kind: "turn-accepted",
-        threadId,
-        turnId,
-        now: this.now(),
-      });
+      const turn = asRecord(asRecord(result)?.turn);
+      const terminalStatus = pickString(turn ?? {}, ["status"]);
+      if (
+        terminalStatus !== "completed"
+        && terminalStatus !== "failed"
+        && terminalStatus !== "interrupted"
+      ) {
+        this.silentWatchdog = stepCodexSilentWatchdog(this.silentWatchdog, {
+          kind: "turn-accepted",
+          threadId,
+          turnId,
+          now: this.now(),
+        });
+      }
       return { threadId, turnId };
     });
   }

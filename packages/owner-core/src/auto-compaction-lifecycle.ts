@@ -105,6 +105,12 @@ export type AutoCompactionState = {
   lastFill?: number;
   /** Timestamp of the last completed non-compaction turn, for idle pre-expiry compaction. */
   lastActivityAt?: number;
+  /**
+   * Compaction turn id whose trailing `turn-ended` must not re-arm idle compaction
+   * after the episode already settled to `armed` via `compaction-observed` or lowered fill.
+   * `"*"` matches an unnamed running compaction turn until the next turn start or end.
+   */
+  ignoreTurnEndId?: string;
   triggerTokens?: number;
   rearmTokens?: number;
   /** False when the rule says to wait for the turn instead of steering. */
@@ -219,14 +225,20 @@ export const INITIAL_AUTO_COMPACTION_STATE: AutoCompactionState = { phase: "arme
 /** A new episode: keeps the last reading and threshold, forgets the rest. */
 function armed(
   state: AutoCompactionState,
-  options: { clearActivity?: boolean } = {},
+  options: { clearActivity?: boolean; ignoreTurnEndId?: string; clearIgnoreTurnEnd?: boolean } = {},
 ): AutoCompactionState {
+  const ignoreTurnEndId = options.ignoreTurnEndId !== undefined
+    ? options.ignoreTurnEndId
+    : options.clearIgnoreTurnEnd
+      ? undefined
+      : state.ignoreTurnEndId;
   return {
     phase: "armed",
     ...(state.lastFill !== undefined ? { lastFill: state.lastFill } : {}),
     ...(!options.clearActivity && state.lastActivityAt !== undefined
       ? { lastActivityAt: state.lastActivityAt }
       : {}),
+    ...(ignoreTurnEndId !== undefined ? { ignoreTurnEndId } : {}),
     ...(state.triggerTokens !== undefined ? { triggerTokens: state.triggerTokens } : {}),
     ...(state.rearmTokens !== undefined ? { rearmTokens: state.rearmTokens } : {}),
     ...(state.allowSteer !== undefined ? { allowSteer: state.allowSteer } : {}),
@@ -234,7 +246,7 @@ function armed(
 }
 
 function held(state: AutoCompactionState, reason: AutoCompactionHeldReason): AutoCompactionState {
-  return { ...armed(state, { clearActivity: true }), phase: "held", heldReason: reason };
+  return { ...armed(state, { clearActivity: true, clearIgnoreTurnEnd: true }), phase: "held", heldReason: reason };
 }
 
 /**
@@ -249,6 +261,7 @@ function dispatch(state: AutoCompactionState, context: AutoCompactionContext): A
     ...state,
     phase: "due",
     lastActivityAt: undefined,
+    ignoreTurnEndId: undefined,
     reason: undefined,
     via: undefined,
     turnId: undefined,
@@ -298,7 +311,13 @@ function dispatch(state: AutoCompactionState, context: AutoCompactionContext): A
 
 /** The fill came down, or the provider reported a compaction. */
 function completed(state: AutoCompactionState, context: AutoCompactionContext): AutoCompactionStep {
-  const done = armed(state, { clearActivity: true });
+  const ignoreTurnEndId = !state.turnEnded
+    ? (state.turnId ?? (context.turnRunning ? (context.turnId ?? "*") : undefined))
+    : undefined;
+  const done = armed(state, {
+    clearActivity: true,
+    ...(ignoreTurnEndId !== undefined ? { ignoreTurnEndId } : { clearIgnoreTurnEnd: true }),
+  });
   if (state.via !== "steer") return { state: done };
   if (state.turnEnded && state.turnEndOutcome !== undefined && state.turnEndOutcome !== "completed") {
     return { state: done };
@@ -310,7 +329,7 @@ function completed(state: AutoCompactionState, context: AutoCompactionContext): 
   // turn carries the work on, so nothing is sent.
   return state.turnEnded
     ? { state: done }
-    : { state: { ...done, phase: "resume" } };
+    : { state: { ...armed(state, { clearActivity: true, clearIgnoreTurnEnd: true }), phase: "resume" } };
 }
 
 /**
@@ -379,6 +398,7 @@ export function stepAutoCompaction(
             phase: "armed",
             lastFill: input.usedTokens,
             ...(state.lastActivityAt !== undefined ? { lastActivityAt: state.lastActivityAt } : {}),
+            ...(state.ignoreTurnEndId !== undefined ? { ignoreTurnEndId: state.ignoreTurnEndId } : {}),
           },
         };
       }
@@ -426,7 +446,7 @@ export function stepAutoCompaction(
     case "turn-started":
       if (state.phase === "resume") {
         // The next turn started without us and carries on the work.
-        return { state: armed(state, { clearActivity: true }) };
+        return { state: armed(state, { clearActivity: true, clearIgnoreTurnEnd: true }) };
       }
       if (state.phase === "verifying") {
         return { state: { ...state, sawNextTurn: true, lastActivityAt: undefined } };
@@ -439,9 +459,10 @@ export function stepAutoCompaction(
         // The compaction turn, before its request was answered with an id.
         return { state: { ...state, turnId: input.turnId, turnEnded: false } };
       }
-      if (state.lastActivityAt !== undefined && state.phase === "armed") {
-        // A new turn makes the thread active; clear the previous idle anchor.
-        return { state: armed(state, { clearActivity: true }) };
+      if (state.phase === "armed" && (state.lastActivityAt !== undefined || state.ignoreTurnEndId !== undefined)) {
+        // A new turn makes the thread active; clear the previous idle anchor
+        // and any prior compaction turn-end suppression.
+        return { state: armed(state, { clearActivity: true, clearIgnoreTurnEnd: true }) };
       }
       return { state };
 
@@ -452,6 +473,16 @@ export function stepAutoCompaction(
         : undefined;
       switch (state.phase) {
         case "armed":
+          if (state.ignoreTurnEndId !== undefined) {
+            const matchesIgnored = state.ignoreTurnEndId === "*"
+              || input.turnId === undefined
+              || input.turnId === state.ignoreTurnEndId;
+            const cleared = armed(state, { clearActivity: matchesIgnored, clearIgnoreTurnEnd: true });
+            if (matchesIgnored) return { state: cleared };
+            return activityTimestamp !== undefined
+              ? { state: { ...cleared, lastActivityAt: activityTimestamp } }
+              : { state: cleared };
+          }
           return activityTimestamp !== undefined
             ? { state: { ...state, lastActivityAt: activityTimestamp } }
             : { state };
@@ -462,8 +493,8 @@ export function stepAutoCompaction(
           );
         case "resume":
           return outcome === "completed"
-            ? { state: armed(state, { clearActivity: true }), command: { kind: "start-continuation" } }
-            : { state: armed(state, { clearActivity: true }) };
+            ? { state: armed(state, { clearActivity: true, clearIgnoreTurnEnd: true }), command: { kind: "start-continuation" } }
+            : { state: armed(state, { clearActivity: true, clearIgnoreTurnEnd: true }) };
         case "steering":
         case "starting":
         case "compacting": {
@@ -511,7 +542,7 @@ export function stepAutoCompaction(
       const triggerTokens = input.policy!.minTokens;
       return {
         state: {
-          ...armed(state),
+          ...armed(state, { clearIgnoreTurnEnd: true }),
           phase: "starting",
           reason: "idle-cache-expiry",
           via: "start",
@@ -537,9 +568,17 @@ export function stepAutoCompaction(
         case "armed":
         case "due":
         case "verifying":
-        case "held":
-          // The provider compacted on its own; disarm idle compaction until new activity.
-          return { state: armed(state, { clearActivity: true }) };
+        case "held": {
+          // The provider compacted on its own; disarm idle compaction until new
+          // activity, and suppress the current turn's own turn-ended if still running.
+          const ignoreTurnEndId = input.context.turnRunning ? (input.context.turnId ?? "*") : undefined;
+          return {
+            state: armed(state, {
+              clearActivity: true,
+              ...(ignoreTurnEndId !== undefined ? { ignoreTurnEndId } : { clearIgnoreTurnEnd: true }),
+            }),
+          };
+        }
         default:
           return { state };
       }
@@ -578,10 +617,18 @@ export function stepAutoCompaction(
     case "dispatch-refused": {
       if (state.phase !== "steering" && state.phase !== "starting") return { state };
       // The context came down anyway, by the provider's own compaction.
-      if (state.evidence) return { state: armed(state, { clearActivity: true }) };
+      if (state.evidence) {
+        const ignoreTurnEndId = input.context.turnRunning ? (input.context.turnId ?? "*") : undefined;
+        return {
+          state: armed(state, {
+            clearActivity: true,
+            ...(ignoreTurnEndId !== undefined ? { ignoreTurnEndId } : { clearIgnoreTurnEnd: true }),
+          }),
+        };
+      }
       if (state.reason === "idle-cache-expiry") {
         // Consume the idle window without retrying or holding threshold compaction.
-        return { state: armed(state, { clearActivity: true }) };
+        return { state: armed(state, { clearActivity: true, clearIgnoreTurnEnd: true }) };
       }
       const refusals = (state.refusals ?? 0) + 1;
       if (refusals >= AUTO_COMPACTION_MAX_REFUSALS) {
@@ -596,7 +643,15 @@ export function stepAutoCompaction(
 
     case "dispatch-deferred":
       if (state.phase !== "steering" && state.phase !== "starting") return { state };
-      if (state.evidence) return { state: armed(state, { clearActivity: true }) };
+      if (state.evidence) {
+        const ignoreTurnEndId = !state.turnEnded ? state.turnId : undefined;
+        return {
+          state: armed(state, {
+            clearActivity: true,
+            ...(ignoreTurnEndId !== undefined ? { ignoreTurnEndId } : { clearIgnoreTurnEnd: true }),
+          }),
+        };
+      }
       if (state.reason === "idle-cache-expiry") {
         // If another turn started while our idle compaction was in flight,
         // drop the stale idle anchor. Otherwise stay armed with `lastActivityAt`

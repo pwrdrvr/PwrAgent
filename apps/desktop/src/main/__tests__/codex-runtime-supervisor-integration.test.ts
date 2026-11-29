@@ -113,7 +113,11 @@ describe("DesktopBackendRegistry", () => {
       settings: CodexAppServerRecycleSettings;
       isQuiescent: () => boolean;
     }) => ({ kind: "not-running" as const }));
-    Object.assign(codexClient, { maybeRecycleIdleAppServer: recycle });
+    const checkHealth = vi.fn(async (_settings?: CodexAppServerRecycleSettings) => {});
+    Object.assign(codexClient, {
+      maybeRecycleIdleAppServer: recycle,
+      checkAppServerHealth: checkHealth,
+    });
     let settings: CodexAppServerRecycleSettings = {
       ...DEFAULT_CODEX_APP_SERVER_RECYCLE_SETTINGS,
       idleMs: 60_000,
@@ -132,6 +136,10 @@ describe("DesktopBackendRegistry", () => {
     registryModules(registry).turnState.registerTurn("codex:thread-1:turn-1");
     await registryModules(registry).codexRuntimeSupervisor.checkCodexAppServerRecycle();
     expect(recycle).toHaveBeenCalledOnce();
+    // Health check always runs (even when recycle returns not-running/healthy) so
+    // draining generations and secondary custom-provider runtimes are still inspected.
+    expect(checkHealth).toHaveBeenCalledTimes(1);
+    expect(checkHealth).toHaveBeenCalledWith(settings);
     const { settings: passed, isQuiescent } = recycle.mock.calls[0]![0];
     expect(passed).toEqual(settings);
     expect(isQuiescent()).toBe(false);

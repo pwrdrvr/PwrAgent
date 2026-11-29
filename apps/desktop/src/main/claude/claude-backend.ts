@@ -820,8 +820,8 @@ export class ClaudeBackend {
    * Returns undefined when auth has not been identified yet.
    */
   promptCacheTier(): "subscription" | "api" | undefined {
-    if (this.installation.authMethod === "claude-account" || this.planLimits.snapshot("claude")?.plan) {
-      return "subscription";
+    if (this.installation.authStatus === "sign-in-required" || this.authObservation.expired) {
+      return undefined;
     }
     if (
       this.installation.authMethod === "api-key"
@@ -829,6 +829,12 @@ export class ClaudeBackend {
       || this.installation.authMethod === "external"
     ) {
       return "api";
+    }
+    if (this.installation.authMethod === "claude-account") {
+      return "subscription";
+    }
+    if (this.planLimits.snapshot("claude")?.plan) {
+      return "subscription";
     }
     return undefined;
   }

@@ -1218,4 +1218,64 @@ describe("ACP registry cache fallback and shared /compact dispatch", () => {
       monitor.dispose();
     }
   });
+
+  // Counterexample (review P1): Claude emits thread/compacted before /compact's own turn/completed;
+  // completing the compaction turn must not re-arm another idle timer on the untouched thread.
+  it("does not re-arm idle compaction when Claude emits thread/compacted before the compaction turn ends", async () => {
+    let now = 0;
+    const scheduled = new Map<number, { fireAt: number; callback: () => void }>();
+    let nextTimerId = 1;
+    const world = fakeRegistry({
+      backend: "claude",
+      model: "claude-sonnet-5-5",
+      canSteer: false,
+    });
+    const rules: readonly DesktopAutoCompactionRule[] = [
+      { provider: "claude", model: "*", enabled: true, idleBeforeCacheExpiry: true },
+    ];
+    const monitor = createRegistryAutoCompactionMonitor({
+      registry: { ...world.registry, resolveAutoCompactionPromptCacheTier: () => "api" },
+      resolveSavedRules: () => rules,
+      log: { info: vi.fn(), warn: vi.fn() },
+      now: () => now,
+      setTimer: (callback, ms) => {
+        const id = nextTimerId++;
+        scheduled.set(id, { fireAt: now + ms, callback });
+        return id;
+      },
+      clearTimer: (timer) => {
+        scheduled.delete(timer as number);
+      },
+    });
+    monitor.start();
+    try {
+      world.turnStarted("turn-1");
+      world.fill(100_000, 200_000);
+      world.turnCompleted("turn-1");
+      await monitor.idle();
+
+      // Fire the scheduled 3-minute warm pre-expiry timer.
+      expect(scheduled.size).toBe(1);
+      const [[id, firstTimer]] = [...scheduled.entries()];
+      scheduled.delete(id);
+      now = firstTimer.fireAt;
+      firstTimer.callback();
+      await monitor.idle();
+      expect(world.registry.startAutoCompaction).toHaveBeenCalledTimes(1);
+
+      // Claude's /compact turn emits thread/compacted before turn/completed without updating fill.
+      now += 2_000;
+      world.emit({ method: "thread/compacted", params: { threadId: "t1" } } as AgentEvent["notification"]);
+      await monitor.idle();
+      now += 1_000;
+      world.turnCompleted("compact-1");
+      await monitor.idle();
+
+      // Must NOT re-arm lastActivityAt or schedule a second idle compaction timer.
+      expect(monitor.stateFor("claude", "t1")?.lastActivityAt).toBeUndefined();
+      expect(scheduled.size).toBe(0);
+    } finally {
+      monitor.dispose();
+    }
+  });
 });

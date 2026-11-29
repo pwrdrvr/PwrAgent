@@ -93,6 +93,11 @@ export function fakeGeneration(
     readAppServerProcessSample: vi.fn(async () => (
       state.initialized && !state.closed ? state.sample : undefined
     )),
+    maybeRecycleIdleAppServer: vi.fn(async () => {
+      if (!state.initialized || state.closed) return { kind: "not-running" as const };
+      if (running.size > 0) return { kind: "busy" as const, blocker: "running-turn" };
+      return { kind: "healthy" as const, sample: state.sample };
+    }),
     inspectAppServerSilentWatchdog: vi.fn(() => (
       state.initialized && !state.closed && !state.retired
         ? state.watchdogDecision

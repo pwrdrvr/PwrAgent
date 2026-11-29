@@ -570,12 +570,12 @@ export function createCodexAppServerGenerationPool(
       return;
     }
 
-    // Own-RSS ceiling drain: throttle OS process sampling on periodic ticks to
-    // the recycle cadence and skip descendant process-table scans + pre-minUptime
-    // subprocesses so steady-state overhead stays bounded.
+    // Own-RSS ceiling drain: throttle OS process sampling to the recycle cadence
+    // (including when invoked with an explicit settings override right after
+    // `maybeRecycleIdleAppServer`) and skip descendant process-table scans +
+    // pre-minUptime subprocesses so steady-state overhead stays bounded.
     const sampleIntervalMs = codexAppServerRecycleCheckIntervalMs(settings);
-    const shouldSampleRss = settingsOverride !== undefined
-      || generation.id !== rssSampleGenerationId
+    const shouldSampleRss = generation.id !== rssSampleGenerationId
       || now() - lastRssSampleAt >= sampleIntervalMs;
     if (!shouldSampleRss) return;
     rssSampleGenerationId = generation.id;
@@ -716,6 +716,16 @@ export function createCodexAppServerGenerationPool(
         };
       };
       if (method === "close") return (...args: unknown[]) => closeAll(args);
+      if (method === "maybeRecycleIdleAppServer") return async (...args: unknown[]) => {
+        const generation = current;
+        const outcome = await invoke(generation.client, method, args);
+        const kind = record(outcome)?.kind;
+        if (kind === "healthy" || kind === "recycled") {
+          rssSampleGenerationId = generation.id;
+          lastRssSampleAt = now();
+        }
+        return outcome;
+      };
       if (route === "all") return (...args: unknown[]) => {
         if (CURRENT_ONLY_ALL.has(method)) return invoke(current.client, method, args);
         const results = serving().map((generation) => invoke(generation.client, method, args));

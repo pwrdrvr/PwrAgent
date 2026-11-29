@@ -764,4 +764,62 @@ describe("Codex app server generation model", () => {
     expect(fixture.gen(1).state.retired).toBe(true);
     expect(fixture.pool.readAppServerGenerationStatus().draining).toEqual([]);
   });
+
+  // Counterexample (review P2): passing explicit settingsOverride still respects the 5m RSS throttle,
+  // and a healthy maybeRecycleIdleAppServer check suppresses redundant immediate RSS resampling while
+  // still retiring a silently hung draining generation.
+  it("shares the RSS throttle between maybeRecycleIdleAppServer and checkAppServerHealth(settings) without skipping draining watchdogs", async () => {
+    let now = 0;
+    const settings = { ...DEFAULT_CODEX_APP_SERVER_RECYCLE_SETTINGS };
+    const fixture = poolFixture({
+      resolveRecycleSettings: () => settings,
+      now: () => now,
+    });
+    const { threadId } = await fixture.pool.startThread({});
+    await fixture.pool.startTurn({ threadId, input: [] });
+
+    // Drain generation 1 onto generation 2 via own-RSS.
+    fixture.gen(1).state.sample = {
+      pid: 1001,
+      startedAt: 0,
+      sampledAt: 60 * 60_000,
+      uptimeMs: 60 * 60_000,
+      ownRssBytes: DEFAULT_CODEX_APP_SERVER_MAX_OWN_RSS_BYTES,
+    };
+    await fixture.pool.checkAppServerHealth(settings);
+    expect(fixture.pool.readAppServerGenerationStatus().current).toBe(2);
+
+    // Generation 2 is idle & healthy; maybeRecycleIdleAppServer samples it once.
+    fixture.gen(2).state.sample = {
+      pid: 1002,
+      startedAt: 0,
+      sampledAt: 60 * 60_000,
+      uptimeMs: 60 * 60_000,
+      ownRssBytes: 256 * 1024 * 1024,
+    };
+    expect(await fixture.pool.maybeRecycleIdleAppServer({ settings, isQuiescent: () => true }))
+      .toMatchObject({ kind: "healthy" });
+
+    // Draining generation 1 silently hangs while generation 2 is healthy.
+    fixture.gen(1).state.watchdogDecision = {
+      kind: "silent-hang",
+      silentMs: 120_000,
+      hungTurns: [{ threadId, turnId: "g1-turn-2", silentMs: 120_000 }],
+    };
+
+    // Immediate checkAppServerHealth(settings) must retire draining gen 1 AND skip redundant RSS sample on gen 2.
+    await fixture.pool.checkAppServerHealth(settings);
+    expect(fixture.gen(1).state.retired).toBe(true);
+    expect(fixture.gen(2).raw.readAppServerProcessSample).toHaveBeenCalledTimes(0);
+
+    // Calling checkAppServerHealth(settings) again inside the 5m window still respects the throttle.
+    now = 4 * 60_000;
+    await fixture.pool.checkAppServerHealth(settings);
+    expect(fixture.gen(2).raw.readAppServerProcessSample).toHaveBeenCalledTimes(0);
+
+    // After 5m, checkAppServerHealth(settings) samples gen 2 again.
+    now = 5 * 60_000;
+    await fixture.pool.checkAppServerHealth(settings);
+    expect(fixture.gen(2).raw.readAppServerProcessSample).toHaveBeenCalledTimes(1);
+  });
 });
