@@ -2,9 +2,23 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { AppServerThreadActivityEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import {
+  clusterBoundaries,
+  hasLoneSurrogate,
+} from "../../../../../../../../packages/shared/src/__tests__/display-text-arbitraries";
+import {
+  ACTIVITY_MAX_FILENAME_COLUMNS,
+  ACTIVITY_MAX_PATH_COLUMNS,
+  FLEX_FILE_TAIL_MAX_COLUMNS,
+  displayTextColumns,
+  elideActivityDisplayPath,
+  elideMiddleByColumns,
   formatActivityText,
   parseActivityPathLabel,
+  splitBidiSafeFileName,
+  splitDisplayPath,
+  splitDisplayPathForFlexElision,
 } from "../activity-path-display";
+import { resolveSingleDirectDetail } from "../TranscriptActivity";
 
 const segment = fc.stringMatching(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,12}$/u);
 
@@ -305,5 +319,317 @@ describe("formatActivityText", () => {
       ),
       { numRuns: 100 },
     );
+  });
+
+  it("handles NFC/NFD mismatches, Windows case-insensitive embedded paths, trailing slashes, and CJK brackets", () => {
+    // Shrunk MBT counterexample: label in NFD while root/path are NFC.
+    const nfcRoot = "/Users/café/repo";
+    const nfcPath = `${nfcRoot}/packages/café.ts`;
+    const nfdLabel = "Read cafe\u0301.ts (lines 1-10)";
+    const formattedNfd = formatActivityText(
+      nfdLabel,
+      [{ id: "d-nfd", kind: "read", label: nfdLabel, path: nfcPath }],
+      [nfcRoot],
+    );
+    expect(formattedNfd).toBe("Read packages/café.ts (lines 1-10)");
+
+    // Embedded Windows path with lowercase drive letter against mixed-case root.
+    expect(
+      formatActivityText(
+        "File c:/work/repo/src/main.ts",
+        detailFor("C:\\Work\\Repo\\src\\main.ts"),
+        ["C:\\Work\\Repo"],
+      ),
+    ).toBe("File src\\main.ts");
+
+    // Directory path with trailing separator preserves parent directory split.
+    expect(splitDisplayPath("/repo/packages/shared/")).toEqual({
+      dirPrefix: "/repo/packages/",
+      fileName: "shared/",
+    });
+    expect(splitDisplayPath("C:\\repo\\packages\\shared\\")).toEqual({
+      dirPrefix: "C:\\repo\\packages\\",
+      fileName: "shared\\",
+    });
+    expect(splitDisplayPath("/")).toEqual({ dirPrefix: "", fileName: "/" });
+
+    // Path wrapped in CJK brackets relativizes cleanly.
+    expect(
+      formatActivityText(
+        "読み込み「/repo/src/日本語.ts」",
+        detailFor("/repo/src/日本語.ts", "読み込み「/repo/src/日本語.ts」"),
+        ["/repo"],
+      ),
+    ).toBe("読み込み「src/日本語.ts」");
+  });
+
+  it("property: relativizes and parses paths across NFC/NFD normalization mismatches", () => {
+    const unicodeSeg = fc.constantFrom(
+      "packages",
+      "café",
+      "cafe\u0301",
+      "über",
+      "u\u0308ber",
+      "ガイド",
+      "カ\u3099イド",
+      "한글",
+      "한글",
+      "مشاريع",
+      "פרויקט",
+    );
+    const unicodeFile = fc.constantFrom(
+      "café.ts",
+      "cafe\u0301.ts",
+      "顧客請求書.test.tsx",
+      "تقرير_مالي.md",
+      "𠮷野家.json",
+    );
+
+    fc.assert(
+      fc.property(
+        fc.array(unicodeSeg, { minLength: 1, maxLength: 3 }),
+        fc.array(unicodeSeg, { minLength: 1, maxLength: 2 }),
+        unicodeFile,
+        fc.constantFrom("NFC" as const, "NFD" as const),
+        fc.constantFrom("NFC" as const, "NFD" as const),
+        fc.constantFrom("NFC" as const, "NFD" as const),
+        (workspace, relDirs, fileName, rootForm, pathForm, labelForm) => {
+          const root = `/${workspace.join("/")}`.normalize(rootForm);
+          const rel = `${relDirs.join("/")}/${fileName}`;
+          const fullPath = `/${workspace.join("/")}/${rel}`.normalize(pathForm);
+          const label = `Read ${fileName.normalize(labelForm)} (lines 1-10)`;
+          const detail = [{ id: "d1", kind: "read" as const, label, path: fullPath }];
+
+          const formatted = formatActivityText(label, detail, [root]);
+          expect(formatted.normalize("NFC")).toBe(`Read ${rel} (lines 1-10)`.normalize("NFC"));
+
+          const parsed = parseActivityPathLabel(formatted, detail, [root]);
+          expect(parsed).toBeDefined();
+          expect(parsed!.fileName.normalize("NFC")).toBe(fileName.normalize("NFC"));
+          expect(parsed!.suffix).toBe(" (lines 1-10)");
+        },
+      ),
+      { numRuns: 60 },
+    );
+  });
+
+  it("property: flex path split is lossless, grapheme-safe, and column-bounded on CJK/emoji/long filenames", () => {
+    const piece = fc.constantFrom(
+      "apps",
+      "packages",
+      "thread-detail",
+      "café",
+      "cafe\u0301",
+      "日本語",
+      "顧客請求書照合処理テスト",
+      "تقرير_مالي_2026",
+      "𠮷野家",
+      "👨\u200d👩\u200d👧\u200d👦",
+      "🇺🇸",
+      "super_long_enterprise_billing_reconciliation_handler_2026_v2",
+    );
+    const ext = fc.constantFrom("", ".ts", ".test.tsx", ".json", ".d.ts", "/");
+
+    fc.assert(
+      fc.property(
+        fc.array(piece, { minLength: 0, maxLength: 5 }),
+        piece,
+        ext,
+        fc.constantFrom("/", "\\"),
+        (dirs, stem, suffix, sep) => {
+          const displayPath = dirs.length > 0
+            ? `${dirs.join(sep)}${sep}${stem}${suffix}`
+            : `${stem}${suffix}`;
+          const parts = splitDisplayPathForFlexElision(displayPath);
+          const rebuilt = `${parts.headDir}${parts.headName}${parts.tailSep}${parts.tailName}`;
+
+          expect(rebuilt).toBe(displayPath);
+          expect(parts.tailName.length).toBeGreaterThan(0);
+
+          const boundaries = clusterBoundaries(displayPath);
+          let offset = 0;
+          for (const part of [parts.headDir, parts.headName, parts.tailSep, parts.tailName]) {
+            expect(hasLoneSurrogate(part)).toBe(false);
+            offset += part.length;
+            expect(boundaries.has(offset)).toBe(true);
+          }
+
+          if (parts.headName.length > 0) {
+            expect(displayTextColumns(parts.tailName)).toBeLessThanOrEqual(
+              FLEX_FILE_TAIL_MAX_COLUMNS,
+            );
+          }
+        },
+      ),
+      { numRuns: 80 },
+    );
+  });
+
+  it("property: column middle-elision and activity path elision stay within bounds without tearing clusters", () => {
+    const token = fc.constantFrom(
+      "reconcile",
+      "e\u0301",
+      "顧客請求書",
+      "한글파일",
+      "تقرير",
+      "𠮷",
+      "🚀",
+      "👨\u200d👩\u200d👧\u200d👦",
+      "🇺🇸",
+    );
+
+    fc.assert(
+      fc.property(
+        fc.array(token, { minLength: 1, maxLength: 18 }),
+        fc.constantFrom("", ".test.tsx", ".json"),
+        fc.integer({ min: 6, max: 40 }),
+        (tokens, ext, maxCols) => {
+          const source = `${tokens.join("_")}${ext}`;
+          const elided = elideMiddleByColumns(source, maxCols, { preferExtension: true });
+
+          expect(hasLoneSurrogate(elided)).toBe(false);
+          expect(displayTextColumns(elided)).toBeLessThanOrEqual(maxCols);
+
+          if (displayTextColumns(source) <= maxCols) {
+            expect(elided).toBe(source);
+          } else {
+            const cut = elided.indexOf("…");
+            expect(cut).toBeGreaterThanOrEqual(0);
+            const head = elided.slice(0, cut);
+            const tail = elided.slice(cut + 1);
+            const boundaries = clusterBoundaries(source);
+            expect(source.startsWith(head)).toBe(true);
+            expect(source.endsWith(tail)).toBe(true);
+            expect(boundaries.has(head.length)).toBe(true);
+            expect(boundaries.has(source.length - tail.length)).toBe(true);
+          }
+        },
+      ),
+      { numRuns: 80 },
+    );
+
+    // Ordinary workspace path stays untouched; extreme nested CJK path elides cleanly.
+    const ordinary = elideActivityDisplayPath(
+      "apps/desktop/src/renderer/src/lib/",
+      "useThreadSessionState.ts",
+    );
+    expect(ordinary).toEqual({
+      dirPrefix: "apps/desktop/src/renderer/src/lib/",
+      fileName: "useThreadSessionState.ts",
+      elided: false,
+    });
+
+    const extreme = elideActivityDisplayPath(
+      "packages/enterprise-platform/src/modules/billing/reconciliation/adapters/v2/",
+      "顧客請求書照合処理の統合テストケース検証スクリプト_2026年度版_最終確認用.test.tsx",
+    );
+    expect(extreme.elided).toBe(true);
+    expect(displayTextColumns(extreme.fileName)).toBeLessThanOrEqual(ACTIVITY_MAX_FILENAME_COLUMNS);
+    expect(displayTextColumns(extreme.dirPrefix) + displayTextColumns(extreme.fileName))
+      .toBeLessThanOrEqual(ACTIVITY_MAX_PATH_COLUMNS);
+    expect(extreme.dirPrefix.endsWith("/")).toBe(true);
+    expect(extreme.fileName.endsWith(".test.tsx")).toBe(true);
+    expect(hasLoneSurrogate(extreme.fileName)).toBe(false);
+  });
+
+  it("flattens single-detail fileDiff and command entries symmetrically whenever summary and detail labels match", () => {
+    const segArb = fc.stringMatching(/^[a-zA-Z0-9_-]{1,8}$/);
+    const extArb = fc.constantFrom(".ts", ".tsx", ".json", ".md");
+    const verbArb = fc.constantFrom("Edited", "Created", "Updated", "Deleted");
+    const statusArb = fc.constantFrom("completed" as const, "failed" as const, "in_progress" as const);
+
+    fc.assert(
+      fc.property(
+        fc.array(segArb, { minLength: 1, maxLength: 3 }),
+        segArb,
+        extArb,
+        verbArb,
+        statusArb,
+        fc.constantFrom("fileDiff" as const, "command" as const, "both" as const, "none" as const),
+        fc.constantFrom("same-basename" as const, "summary-full-detail-base" as const, "different-summary" as const),
+        fc.boolean(),
+        (dirs, stem, ext, verb, status, payloadKind, labelMode, hasMarkdownOrUrl) => {
+          const root = "/work/repo";
+          const fileName = `${stem}${ext}`;
+          const relPath = `${dirs.join("/")}/${fileName}`;
+          const absPath = `${root}/${relPath}`;
+          const detailLabel = `${verb} ${fileName}`;
+          const summary =
+            labelMode === "same-basename"
+              ? detailLabel
+              : labelMode === "summary-full-detail-base"
+                ? `${verb} ${absPath}`
+                : "Edited 1 file, +1, -0";
+
+          const detail = {
+            id: "d1",
+            kind: "write" as const,
+            label: detailLabel,
+            path: absPath,
+            status,
+            ...(payloadKind === "fileDiff" || payloadKind === "both"
+              ? {
+                  fileDiff: {
+                    kind: "update" as const,
+                    additions: 1,
+                    removals: 0,
+                    diff: "@@ -1,1 +1,2 @@\n a\n+b",
+                  },
+                }
+              : {}),
+            ...(payloadKind === "command" || payloadKind === "both"
+              ? {
+                  command: {
+                    displayCommand: detailLabel,
+                    source: "tool" as const,
+                    output: "target content not found",
+                  },
+                }
+              : {}),
+            ...(hasMarkdownOrUrl ? { markdown: "extra note" } : {}),
+          };
+
+          const entry = {
+            type: "activity" as const,
+            id: "entry-1",
+            summary,
+            status,
+            details: [detail],
+          };
+
+          const direct = resolveSingleDirectDetail(entry, [root]);
+          const shouldFlatten =
+            payloadKind !== "none"
+            && !hasMarkdownOrUrl
+            && labelMode !== "different-summary";
+          expect(direct).toBe(shouldFlatten ? detail : undefined);
+
+          // Multi-detail entries must never flatten into a single direct detail.
+          const multiEntry = {
+            ...entry,
+            summary: detailLabel,
+            details: [detail, { ...detail, id: "d2" }],
+          };
+          expect(resolveSingleDirectDetail(multiEntry, [root])).toBeUndefined();
+        },
+      ),
+      { numRuns: 100 },
+    );
+  });
+
+  it("splits bidi-safe filenames and trailing-slash directories without flipping slashes", () => {
+    expect(splitBidiSafeFileName("ملف_2026.md")).toEqual({ stem: "ملف_2026", ltrSuffix: ".md" });
+    expect(splitBidiSafeFileName("تقرير/")).toEqual({ stem: "تقرير", ltrSuffix: "/" });
+    expect(splitBidiSafeFileName("تقرير\\")).toEqual({ stem: "تقرير", ltrSuffix: "\\" });
+    expect(splitBidiSafeFileName("تقرير")).toEqual({ stem: "تقرير", ltrSuffix: "" });
+
+    // Non-ASCII workspace path embedded inside a delimiter-heavy command label still matches NFD/NFC.
+    const rootNfc = "/Users/caf\u00e9/project";
+    const fileNfc = `${rootNfc}/src/app.ts`;
+    const fileNfd = `/Users/cafe\u0301/project/src/app.ts`;
+    const noisyCommand = `${"{\"k\":\"v\"} ".repeat(60)}${fileNfd} --flag`;
+    expect(
+      formatActivityText(noisyCommand, [{ id: "d", kind: "read", label: "Read app.ts", path: fileNfc }], [rootNfc]),
+    ).toBe(`${"{\"k\":\"v\"} ".repeat(60)}src/app.ts --flag`);
   });
 });

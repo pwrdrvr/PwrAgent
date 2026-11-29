@@ -1,6 +1,8 @@
 type NormalizedDirectoryPath = {
   caseInsensitive: boolean;
+  isRootSlash: boolean;
   normalized: string;
+  segments: string[];
   separator: "/" | "\\";
 };
 
@@ -42,34 +44,58 @@ export function formatPathRelativeToDirectories(
 
   const normalizedValue = normalizePath(trimmed);
   const valueIsWindowsPath = isWindowsFilesystemPath(trimmed);
+  const valueSegments = splitNormalizedPathSegments(normalizedValue);
   const roots = [...(directoryPaths ?? [])]
-    .map((root): NormalizedDirectoryPath => ({
-      caseInsensitive: valueIsWindowsPath || isWindowsFilesystemPath(root),
-      normalized: normalizePath(root),
-      separator: isWindowsFilesystemPath(root) ? "\\" : "/",
-    }))
+    .map((root): NormalizedDirectoryPath => {
+      const normalized = normalizePath(root);
+      return {
+        caseInsensitive: valueIsWindowsPath || isWindowsFilesystemPath(root),
+        isRootSlash: normalized === "/",
+        normalized,
+        segments: splitNormalizedPathSegments(normalized),
+        separator: isWindowsFilesystemPath(root) ? "\\" : "/",
+      };
+    })
     .filter((root) => Boolean(root.normalized))
-    .sort((left, right) => right.normalized.length - left.normalized.length);
+    .sort((left, right) => {
+      if (right.segments.length !== left.segments.length) {
+        return right.segments.length - left.segments.length;
+      }
+      return right.normalized.length - left.normalized.length;
+    });
 
   for (const root of roots) {
-    const comparisonValue = root.caseInsensitive
-      ? normalizedValue.toLowerCase()
-      : normalizedValue;
-    const comparisonRoot = root.caseInsensitive
-      ? root.normalized.toLowerCase()
-      : root.normalized;
-    if (comparisonValue === comparisonRoot) {
-      return ".";
+    if (root.isRootSlash) {
+      if (normalizedValue === "/") {
+        return ".";
+      }
+      if (normalizedValue.startsWith("/")) {
+        return formatSeparators(normalizedValue.slice(1) || ".", root.separator);
+      }
+      continue;
     }
-    const isContained = comparisonRoot === "/"
-      ? comparisonValue.startsWith("/")
-      : comparisonValue.startsWith(`${comparisonRoot}/`);
-    if (isContained) {
-      const relativeStart = comparisonRoot === "/" ? 1 : root.normalized.length + 1;
-      return formatSeparators(
-        normalizedValue.slice(relativeStart) || ".",
-        root.separator,
-      );
+
+    if (valueSegments.length < root.segments.length) {
+      continue;
+    }
+
+    let matches = true;
+    for (let index = 0; index < root.segments.length; index += 1) {
+      if (
+        normalizePathSegmentForComparison(valueSegments[index]!, root.caseInsensitive)
+        !== normalizePathSegmentForComparison(root.segments[index]!, root.caseInsensitive)
+      ) {
+        matches = false;
+        break;
+      }
+    }
+
+    if (matches) {
+      if (valueSegments.length === root.segments.length) {
+        return ".";
+      }
+      const relativeSegments = valueSegments.slice(root.segments.length);
+      return formatSeparators(relativeSegments.join("/") || ".", root.separator);
     }
   }
 
@@ -222,4 +248,30 @@ function normalizePath(value: string): string {
   const trimmed = value.trim();
   const normalized = isWindowsFilesystemPath(trimmed) ? trimmed.replace(/\\/g, "/") : trimmed;
   return normalized.length > 1 ? normalized.replace(/\/+$/, "") : normalized;
+}
+
+function splitNormalizedPathSegments(normalized: string): string[] {
+  if (!normalized || normalized === "/") {
+    return [];
+  }
+  // Preserve leading `//` for UNC / extended Windows roots (`//server/share`, `//?/C:`)
+  // as an explicit marker so UNC paths never collide with ordinary POSIX paths.
+  if (normalized.startsWith("//")) {
+    return ["//", ...normalized.slice(2).split("/")];
+  }
+  if (normalized.startsWith("/")) {
+    return ["/", ...normalized.slice(1).split("/")];
+  }
+  return normalized.split("/");
+}
+
+function normalizePathSegmentForComparison(
+  segment: string,
+  caseInsensitive: boolean,
+): string {
+  // Normalize to NFC before and after case folding so macOS NFD paths match
+  // NFC roots and length-changing Unicode case folds (e.g. U+0130 `İ` ↔ `i\u0307`)
+  // compare equal without corrupting UTF-16 slice offsets.
+  const nfc = segment.normalize("NFC");
+  return caseInsensitive ? nfc.toLowerCase().normalize("NFC") : nfc;
 }
