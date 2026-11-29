@@ -9,15 +9,10 @@ const css = readFileSync(path.resolve(testDir, "../app.css"), "utf8");
 const HAIRLINE_SELECTOR =
   ':root:is([data-platform="linux"], [data-platform="win32"], [data-platform="darwin"]):not([data-window-frame="maximized"]):not([data-fullscreen="true"]) #root::after';
 
-const WIN32_GEOMETRY_SELECTOR = ':root[data-platform="win32"] #root::after';
-const MACOS_GEOMETRY_SELECTOR = ':root[data-platform="darwin"] #root::after';
+const WIN32_GEOMETRY_SELECTOR = ':root[data-platform="win32"]';
+const MACOS_GEOMETRY_SELECTOR = ':root[data-platform="darwin"]';
 const MACOS_SMALL_CORNER_SELECTOR =
-  ':root[data-platform="darwin"][data-macos-corner="small"] #root::after';
-const GEOMETRY_SELECTORS = [
-  WIN32_GEOMETRY_SELECTOR,
-  MACOS_GEOMETRY_SELECTOR,
-  MACOS_SMALL_CORNER_SELECTOR,
-];
+  ':root[data-platform="darwin"][data-macos-corner="small"]';
 
 /** Where a rule's own declaration block sits in app.css. */
 function ruleRange(selector: string): { start: number; end: number } {
@@ -55,7 +50,7 @@ describe("window edge hairline", () => {
     const body = hairlineBody();
 
     expect(body).toContain("position: fixed;");
-    expect(body).toContain("inset: 0;");
+    expect(body).toContain("inset: var(--window-edge-inset, 0);");
     expect(body).toContain("border: 1px solid var(--border-strong);");
     // A frameless window is still resizable — `FramelessView::
     // ResizingBorderHitTest` uses an inside-bounds resize border with 16px
@@ -110,9 +105,7 @@ describe("window edge hairline", () => {
     // stays green however the stylesheet is rewritten.
     const declared = [
       ...css.matchAll(/\n(:root[^\n{]*\[data-platform="(?:linux|win32|darwin)"\][^\n{]*::after)\s*\{/g),
-    ]
-      .map((match) => match[1])
-      .filter((selector) => !GEOMETRY_SELECTORS.includes(selector));
+    ].map((match) => match[1]);
 
     expect(declared, "app.css should declare exactly one painted edge").toEqual([
       HAIRLINE_SELECTOR,
@@ -121,14 +114,34 @@ describe("window edge hairline", () => {
     expect(declared[0]).not.toContain(".app-shell");
   });
 
+  it("takes its geometry from properties no other rule can out-rank", () => {
+    // The shared selector's `:is()` and two `:not()`s give it specificity
+    // (1,4,1). A per-platform `:root[data-platform=…] #root::after` rule is
+    // only (1,2,1), so an `inset` there loses to this rule's own `inset`
+    // whatever the source order — which is how the Windows 1px inset first
+    // shipped dead. Geometry therefore travels as custom properties, and no
+    // other `#root::after` rule may declare it.
+    const body = hairlineBody();
+    expect(body).toContain("inset: var(--window-edge-inset, 0);");
+    expect(body).toContain("border-radius: var(--window-edge-radius, 0);");
+
+    const { start, end } = hairlineRange();
+    const rivals = [...css.matchAll(/\n([^\n{]*#root::after)\s*\{([^}]*)\}/g)]
+      .filter((match) => (match.index ?? 0) < start || (match.index ?? 0) >= end)
+      .filter((match) => /\b(inset|border-radius)\s*:/.test(match[2] ?? ""))
+      .map((match) => match[1]);
+    expect(rivals).toEqual([]);
+  });
+
   it("stays square-cornered on Linux", () => {
     // There is no rounded-corner option for a frameless window: Electron
     // handles `roundedCorners` inside `#if BUILDFLAG(IS_WIN)`, and the only
     // way to round one is `transparent: true`, which Electron documents as
     // giving up resizing. A `border-radius` here would round the hairline
     // while the window itself stayed square, leaving the corner pixels
-    // outside the line.
-    expect(hairlineBody()).not.toContain("border-radius");
+    // outside the line. Linux sets no geometry property, so the shared
+    // rule's fallbacks (inset 0, radius 0) apply.
+    expect(css).not.toMatch(/:root\[data-platform="linux"\][^{]*\{[^}]*--window-edge-/);
   });
 
   it("follows the Windows 11 corner, one pixel inside DWM's border", () => {
@@ -137,8 +150,8 @@ describe("window edge hairline", () => {
     // every corner and could sit under that border, so on Windows the line
     // moves one pixel in, with the radius that stays concentric with 8px.
     const body = ruleBody(WIN32_GEOMETRY_SELECTOR);
-    expect(body).toContain("inset: 1px;");
-    expect(body).toContain("border-radius: 7px;");
+    expect(body).toContain("--window-edge-inset: 1px;");
+    expect(body).toContain("--window-edge-radius: 7px;");
   });
 
   it("follows the macOS window corner for the running release", () => {
@@ -146,18 +159,12 @@ describe("window edge hairline", () => {
     // the same radius at inset 0. Measured on macOS 27 from a `hiddenInset`
     // window's alpha mask: 16pt. Releases before macOS 26 round at 10pt, and
     // `data-macos-corner` (from the OS version) selects that radius.
-    expect(ruleBody(MACOS_GEOMETRY_SELECTOR)).toContain("border-radius: 16px;");
-    expect(ruleBody(MACOS_SMALL_CORNER_SELECTOR)).toContain(
-      "border-radius: 10px;",
+    expect(ruleBody(MACOS_GEOMETRY_SELECTOR)).toContain(
+      "--window-edge-radius: 16px;",
     );
-    expect(ruleBody(MACOS_GEOMETRY_SELECTOR)).not.toContain("inset:");
-  });
-
-  it("leaves painting to the shared rule", () => {
-    // Geometry only: whether the edge paints at all stays with the shared
-    // rule, so maximize and fullscreen drop it on every platform alike.
-    for (const selector of GEOMETRY_SELECTORS) {
-      expect(ruleBody(selector)).not.toContain("content:");
-    }
+    expect(ruleBody(MACOS_SMALL_CORNER_SELECTOR)).toContain(
+      "--window-edge-radius: 10px;",
+    );
+    expect(ruleBody(MACOS_GEOMETRY_SELECTOR)).not.toContain("--window-edge-inset");
   });
 });

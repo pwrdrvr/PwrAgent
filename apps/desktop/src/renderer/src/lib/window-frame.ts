@@ -5,9 +5,10 @@ import { getDesktopApi } from "./desktop-api";
  *
  * Two surfaces need it and neither can ask the DOM: the painted caption button
  * picks its glyph from it, and the window hairline — the edge app.css paints on
- * every platform — has to disappear once the frame is flush with the screen. The window manager maximizes windows without going through
- * our buttons (a double-click on the drag strip, Super+Up, a tiling keybind),
- * so main pushes the changes (`window-frame-sync.ts`) and this follows them.
+ * every platform — has to disappear once the frame is flush with the screen.
+ * The window manager maximizes windows without going through our buttons (a
+ * double-click on the drag strip, Super+Up, a tiling keybind), so main pushes
+ * the changes (`window-frame-sync.ts`) and this follows them.
  *
  * One subscription per window, started from `main.tsx` beside the platform
  * stamp, because EVERY window kind needs the attribute — including the

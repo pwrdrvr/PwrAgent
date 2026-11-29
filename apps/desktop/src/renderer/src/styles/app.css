@@ -2081,11 +2081,17 @@ body,
    bb, Orca, and T3 Code leave the edge to the OS on Windows and macOS; their
    dark windows merge the same way. The per-platform rules below fit the line
    to each OS's corner. `data-fullscreen` drops it too: a fullscreen window is
-   flush with the screen just as a maximized one is. */
+   flush with the screen just as a maximized one is.
+
+   The geometry arrives as custom properties set on `:root` per platform, not
+   as competing `#root::after` rules: this selector's `:is()` and two `:not()`
+   outrank any plainer per-platform rule, which would lose its `inset`
+   silently. Linux sets neither, so its line stays square at the edge. */
 :root:is([data-platform="linux"], [data-platform="win32"], [data-platform="darwin"]):not([data-window-frame="maximized"]):not([data-fullscreen="true"]) #root::after {
   content: "";
   position: fixed;
-  inset: 0;
+  inset: var(--window-edge-inset, 0);
+  border-radius: var(--window-edge-radius, 0);
   z-index: 10001;
   border: 1px solid var(--border-strong);
   pointer-events: none;
@@ -2095,12 +2101,12 @@ body,
    own 1px border along the window's outermost pixels, where it can cover a
    frameless window's client edge. So the hairline sits one pixel in, beside
    that border rather than possibly under it, with the 7px radius that keeps
-   it concentric with the 8px corner. Windows 10
-   keeps square corners; there the rounding leaves a few corner pixels outside
-   the line, which still reads as the window's edge. */
-:root[data-platform="win32"] #root::after {
-  inset: 1px;
-  border-radius: 7px;
+   it concentric with the 8px corner. Windows 10 keeps square corners; there
+   the rounding leaves a few corner pixels outside the line, which still reads
+   as the window's edge. */
+:root[data-platform="win32"] {
+  --window-edge-inset: 1px;
+  --window-edge-radius: 7px;
 }
 
 /* macOS rounds the window itself and clips our content to that curve, so the
@@ -2109,13 +2115,17 @@ body,
    line keeps its full strength the whole way round (a squircle
    `corner-shape` cut into the curve and was clipped). Releases before
    macOS 26 round at 10pt; `data-macos-corner` comes from the OS version
-   (`lib/window-frame.ts`). */
-:root[data-platform="darwin"] #root::after {
-  border-radius: 16px;
+   (`lib/window-frame.ts`).
+
+   16px is above the desktop's 8px component-radius ceiling on purpose: it is
+   not a component radius but the window corner macOS draws, and a smaller
+   line is clipped off along that curve. */
+:root[data-platform="darwin"] {
+  --window-edge-radius: 16px;
 }
 
-:root[data-platform="darwin"][data-macos-corner="small"] #root::after {
-  border-radius: 10px;
+:root[data-platform="darwin"][data-macos-corner="small"] {
+  --window-edge-radius: 10px;
 }
 
 body {
