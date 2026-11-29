@@ -466,70 +466,66 @@ export class ThreadUsageLedger {
     afterObservedAt?: number;
   }): Promise<{ usedTokens: number; modelContextWindow: number } | undefined> {
     let floorObservedAt = params.afterObservedAt;
-    const latestCompactionAt = await this.context.stores.usage.readLatestThreadCompactionAt?.({
-      backend: params.backend,
-      threadId: params.threadId,
-    });
-    if (latestCompactionAt !== undefined && (floorObservedAt === undefined || latestCompactionAt > floorObservedAt)) {
-      floorObservedAt = latestCompactionAt;
-    }
-    for (const entry of this.pendingLiveThreadUsageLines.values()) {
-      if (entry.backend !== params.backend || entry.line.threadId !== params.threadId) continue;
-      if (!entry.acpCompletion?.compacted) continue;
-      const compactedAt = entry.acpCompletion.completedAt ?? entry.line.createdAt;
-      if (floorObservedAt === undefined || compactedAt > floorObservedAt) {
-        floorObservedAt = compactedAt;
+    let inMemoryBest: { observedAt: number; usedTokens: number; modelContextWindow: number } | undefined;
+
+    // Single pass over pendingLiveThreadUsageLines: track both buffered ACP
+    // compaction boundaries and the newest valid buffered reading.
+    if (this.pendingLiveThreadUsageLines.size > 0) {
+      for (const entry of this.pendingLiveThreadUsageLines.values()) {
+        const { line } = entry;
+        if (entry.backend !== params.backend || line.threadId !== params.threadId) continue;
+        if (entry.acpCompletion?.compacted) {
+          const compactedAt = entry.acpCompletion.completedAt ?? line.createdAt;
+          if (floorObservedAt === undefined || compactedAt > floorObservedAt) {
+            floorObservedAt = compactedAt;
+          }
+          continue;
+        }
+        const usedTokens = entry.acpCompletion?.context?.finalContextTokens ?? line.finalContextTokens;
+        const modelContextWindow = entry.acpCompletion?.context?.modelContextWindow ?? line.modelContextWindow;
+        const observedAt = entry.acpCompletion?.completedAt ?? line.createdAt;
+        const reading = threadContextWindowReading(usedTokens, modelContextWindow);
+        if (!reading) continue;
+        if (!inMemoryBest || observedAt >= inMemoryBest.observedAt) {
+          inMemoryBest = {
+            observedAt,
+            usedTokens: reading.totalTokens,
+            modelContextWindow: reading.modelContextWindow,
+          };
+        }
       }
     }
 
-    if (isAcpBackendId(params.backend)) {
-      let liveAcp: { observedAt: number; usedTokens: number; modelContextWindow: number } | undefined;
+    if (isAcpBackendId(params.backend) && this.acpTurnContexts.size > 0) {
       const prefix = JSON.stringify([params.backend, params.threadId]).slice(0, -1) + ",";
       for (const [key, context] of this.acpTurnContexts) {
         if (!key.startsWith(prefix)) continue;
-        if (floorObservedAt !== undefined && context.firstObservedAt <= floorObservedAt) continue;
         const reading = threadContextWindowReading(context.finalContextTokens, context.modelContextWindow);
         if (!reading) continue;
-        if (!liveAcp || context.firstObservedAt >= liveAcp.observedAt) {
-          liveAcp = {
+        if (!inMemoryBest || context.firstObservedAt >= inMemoryBest.observedAt) {
+          inMemoryBest = {
             observedAt: context.firstObservedAt,
             usedTokens: reading.totalTokens,
             modelContextWindow: reading.modelContextWindow,
           };
         }
       }
-      if (liveAcp) {
-        return {
-          usedTokens: liveAcp.usedTokens,
-          modelContextWindow: liveAcp.modelContextWindow,
-        };
-      }
     }
 
-    let pendingLive: { observedAt: number; usedTokens: number; modelContextWindow: number } | undefined;
-    for (const entry of this.pendingLiveThreadUsageLines.values()) {
-      const { line } = entry;
-      if (entry.backend !== params.backend || line.threadId !== params.threadId) continue;
-      if (entry.acpCompletion?.compacted) continue;
-      const usedTokens = entry.acpCompletion?.context?.finalContextTokens ?? line.finalContextTokens;
-      const modelContextWindow = entry.acpCompletion?.context?.modelContextWindow ?? line.modelContextWindow;
-      const observedAt = entry.acpCompletion?.completedAt ?? line.createdAt;
-      if (floorObservedAt !== undefined && observedAt <= floorObservedAt) continue;
-      const reading = threadContextWindowReading(usedTokens, modelContextWindow);
-      if (!reading) continue;
-      if (!pendingLive || observedAt >= pendingLive.observedAt) {
-        pendingLive = {
-          observedAt,
-          usedTokens: reading.totalTokens,
-          modelContextWindow: reading.modelContextWindow,
+    if (inMemoryBest && (floorObservedAt === undefined || inMemoryBest.observedAt > floorObservedAt)) {
+      const latestCompactionAt = await this.context.stores.usage.readLatestThreadCompactionAt?.({
+        backend: params.backend,
+        threadId: params.threadId,
+      });
+      if (latestCompactionAt === undefined || inMemoryBest.observedAt > latestCompactionAt) {
+        return {
+          usedTokens: inMemoryBest.usedTokens,
+          modelContextWindow: inMemoryBest.modelContextWindow,
         };
       }
-    }
-    if (pendingLive) {
-      return {
-        usedTokens: pendingLive.usedTokens,
-        modelContextWindow: pendingLive.modelContextWindow,
-      };
+      if (floorObservedAt === undefined || latestCompactionAt > floorObservedAt) {
+        floorObservedAt = latestCompactionAt;
+      }
     }
 
     return await this.context.stores.usage.readThreadContextWindow?.({

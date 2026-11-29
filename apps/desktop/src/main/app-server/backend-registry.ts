@@ -6920,7 +6920,7 @@ export class DesktopBackendRegistry {
       );
     }
     const latestRewindAt = overlay?.rewindLog?.reduce(
-      (max, rewind) => (rewind.occurredAt > max ? rewind.occurredAt : max),
+      (max, rewind) => (rewind.undoneAt === undefined && rewind.occurredAt > max ? rewind.occurredAt : max),
       -Infinity,
     );
     const contextWindow = request.includeTurns !== false && request.before === undefined && !transcript.contextWindow
@@ -8798,7 +8798,7 @@ export class DesktopBackendRegistry {
           { before: request.before, limit: request.limit },
         ));
     const latestRewindAt = overlay?.rewindLog?.reduce(
-      (max, rewind) => (rewind.occurredAt > max ? rewind.occurredAt : max),
+      (max, rewind) => (rewind.undoneAt === undefined && rewind.occurredAt > max ? rewind.occurredAt : max),
       -Infinity,
     );
     const contextWindow = request.includeTurns !== false && request.before === undefined && !finalReplay.contextWindow

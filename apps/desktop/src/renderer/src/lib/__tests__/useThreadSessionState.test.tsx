@@ -17786,6 +17786,62 @@ describe("useThreadSessionState", () => {
     expect(result.current.contextWindow?.inputTokens).toBe(90_000);
   });
 
+  it("does not resurrect a pre-compaction contextWindow when a stale readThread resolves after thread/compacted", async () => {
+    let agentEventHandler: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0] | undefined;
+    const pendingReads: Array<(usedTokens?: number) => void> = [];
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (callback) => {
+        agentEventHandler = callback;
+        return () => undefined;
+      },
+      readThread: vi.fn(({ backend, threadId }) => new Promise<AppServerReadThreadResponse>((resolve) => {
+        pendingReads.push((usedTokens) => {
+          resolve({
+            backend: backend ?? "codex",
+            fetchedAt: Date.now(),
+            threadId,
+            replay: {
+              entries: [],
+              messages: [],
+              ...(usedTokens !== undefined
+                ? { contextWindow: { usedTokens, modelContextWindow: 200_000 } }
+                : {}),
+              pagination: { supportsPagination: false, hasPreviousPage: false },
+            },
+          });
+        });
+      })),
+    };
+
+    const { result } = renderHook(() =>
+      useThreadSessionState({
+        desktopApi,
+        thread: buildThread({ id: "thread-1", updatedAt: 1_000 }),
+      })
+    );
+
+    await waitFor(() => {
+      expect(pendingReads).toHaveLength(1);
+    });
+
+    // Compaction arrives while the initial pre-compaction readThread is still in flight.
+    act(() => {
+      agentEventHandler?.({
+        backend: "codex",
+        notification: {
+          method: "thread/compacted",
+          params: { threadId: "thread-1", turnId: "turn-1" },
+        },
+      });
+    });
+
+    // The stale pre-compaction read resolves after thread/compacted and must not restore 180k.
+    await act(async () => {
+      pendingReads.shift()?.(180_000);
+    });
+    expect(result.current.contextWindow).toBeUndefined();
+  });
+
   it("stores a fill-only context window without recording turn usage", async () => {
     // ACP usage_update (Kimi Code 2.0.0) reports only how full the window is.
     // It must light the same indicator Codex uses, and must not become a

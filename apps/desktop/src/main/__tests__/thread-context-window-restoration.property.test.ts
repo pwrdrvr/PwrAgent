@@ -385,6 +385,105 @@ it("uses in-memory ACP and buffered live ledger context windows while respecting
   }
 });
 
+it("restores the context window after an undone rewind and keeps cold reads at constant indexed SQLite queries across 50/100/200 turns", async () => {
+  const db = openInMemoryStateDb();
+  try {
+    const store = new SqliteOverlayStore(db);
+    const threadId = "acp-undo-rewind-thread";
+
+    await store.upsertThreadUsageLine({
+      line: usageLine("acp:antigravity", threadId, 1, {
+        createdAt: baseTimestamp + 1_000,
+        finalContextTokens: 250_000,
+        modelContextWindow: 1_048_576,
+      }),
+    });
+    await store.appendThreadRewind({
+      backend: "acp:antigravity",
+      threadId,
+      rewind: { id: "rewind-1", occurredAt: baseTimestamp + 2_000, undoable: true },
+    });
+
+    const { registry } = createKimiAcpRegistry({
+      acpBackendId: "acp:antigravity",
+      sessionId: threadId,
+      sessions: [{
+        backendId: "acp:antigravity",
+        sessionId: threadId,
+        title: "Undo rewind thread",
+        createdAt: baseTimestamp,
+        updatedAt: baseTimestamp,
+        executionMode: "default",
+        status: "idle",
+      }],
+      overlayStore: store as unknown as Parameters<typeof createKimiAcpRegistry>[0] extends { overlayStore?: infer T } ? T : never,
+      codexClient: createCodexClient(threadId),
+    });
+
+    const whileRewound = await registry.readThread({
+      backend: "acp:antigravity",
+      threadId,
+      display: { resource: "transcript" },
+    });
+    expect(whileRewound.replay.contextWindow).toBeUndefined();
+
+    // Undoing the rewind restores the thread's context window reading.
+    await store.markThreadRewindUndone({
+      backend: "acp:antigravity",
+      threadId,
+      rewindId: "rewind-1",
+      undoneAt: baseTimestamp + 3_000,
+    });
+    const afterUndo = await registry.readThread({
+      backend: "acp:antigravity",
+      threadId,
+      display: { resource: "transcript" },
+    });
+    expect(afterUndo.replay.contextWindow).toEqual({
+      usedTokens: 250_000,
+      modelContextWindow: 1_048_576,
+    });
+
+    // Scaling probe: verify constant O(1) indexed SQLite reads across n = 50, 100, 200 turns.
+    const ledger = (registry as unknown as {
+      threadUsageLedger: {
+        readLatestThreadContextWindow: (params: {
+          backend: AppServerBackendKind;
+          threadId: string;
+        }) => Promise<{ usedTokens: number; modelContextWindow: number } | undefined>;
+      };
+    }).threadUsageLedger;
+    const codexThreadId = "codex-scaling-thread";
+    let inserted = 0;
+    for (const targetCount of [50, 100, 200]) {
+      while (inserted < targetCount) {
+        inserted += 1;
+        await store.upsertThreadUsageLine({
+          line: usageLine("codex", codexThreadId, inserted, {
+            createdAt: baseTimestamp + inserted * 1_000,
+            finalContextTokens: 10_000 + inserted,
+            modelContextWindow: 400_000,
+          }),
+        });
+      }
+      const compactionSpy = vi.spyOn(store, "readLatestThreadCompactionAt");
+      const reading = await ledger.readLatestThreadContextWindow({
+        backend: "codex",
+        threadId: codexThreadId,
+      });
+      expect(reading).toEqual({
+        usedTokens: 10_000 + targetCount,
+        modelContextWindow: 400_000,
+      });
+      // Must query thread_compactions at most once (no duplicate ledger + store query).
+      expect(compactionSpy).toHaveBeenCalledTimes(1);
+      compactionSpy.mockRestore();
+    }
+  } finally {
+    db.close();
+  }
+});
+
 it("matches the latest valid context reading observed strictly after any compaction or rewind", async () => {
   type TimelineEvent =
     | { kind: "turn"; usedTokens?: number; modelContextWindow?: number }

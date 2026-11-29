@@ -7535,7 +7535,10 @@ export function useThreadSessionState(params: {
       const liveTokenUsageContextWindow = event.notification.method === "thread/tokenUsage/updated"
         ? normalizeThreadContextWindowState(event.notification.params.tokenUsage)
         : undefined;
-      if (retainTranscript && (liveContextWindow || liveTokenUsageContextWindow)) {
+      const liveContextWindowInvalidated =
+        event.notification.method === "thread/compacted"
+        || event.notification.method === "thread/rewound";
+      if (retainTranscript && (liveContextWindow || liveTokenUsageContextWindow || liveContextWindowInvalidated)) {
         const previous = liveContextWindowVersionsRef.current.get(targetThreadKey) ?? 0;
         liveContextWindowVersionsRef.current.set(targetThreadKey, previous + 1);
       }
