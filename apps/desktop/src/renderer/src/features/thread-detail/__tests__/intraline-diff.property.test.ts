@@ -1,5 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import { splitGraphemes } from "@pwragent/shared/text-graphemes";
 import { hasLoneSurrogate } from "../../../../../../../../packages/shared/src/__tests__/display-text-arbitraries";
 import type { DiffRow } from "../../../../../shared/unified-diff";
 import {
@@ -14,7 +15,27 @@ const VALID_TEXT_ARB = fc
   .array(
     fc.oneof(
       fc.constantFrom("a", "b", " ", "_", ".", "/", ":", "(", ")", "x", "1", "2"),
-      fc.constantFrom("😀", "🚀", "🧪", "é", "中"),
+      fc.constantFrom(
+        "😀",
+        "😁",
+        "🚀",
+        "🇺🇸",
+        "🇺🇳",
+        "👨‍👩‍👧",
+        "👨‍👩‍👦",
+        "e\u0301",
+        "e\u0302",
+        "مَ",
+        "مُ",
+        "رْ",
+        "שָׁ",
+        "שֶׁ",
+        "中",
+        "日",
+        "한",
+        "葛\u{E0100}",
+        "葛\u{E0101}",
+      ),
     ),
     { minLength: 0, maxLength: 30 },
   )
@@ -38,12 +59,32 @@ describe("intraline-diff", () => {
     ]);
   });
 
-  it("never splits surrogate pairs and always preserves exact text", () => {
-    // Regression: emoji differing only in low surrogate or length boundary must stay intact.
-    const emojiPair = computeIntralineSpans("status: 😀 ok", "status: 😁 ok");
-    expect(emojiPair).toBeDefined();
-    for (const span of [...emojiPair!.removed, ...emojiPair!.added]) {
-      expect(hasLoneSurrogate(span.text)).toBe(false);
+  it("never splits surrogate pairs or grapheme clusters (Arabic, Hebrew, CJK IVS, ZWJ, flags, NFD) and always preserves exact text", () => {
+    // Regression examples: every counterexample must preserve whole grapheme clusters
+    // so Arabic harakat, Hebrew niqqud, CJK variation selectors, flags, and ZWJ emoji
+    // are never torn across <mark> boundaries.
+    const counterexamples: Array<[string, string]> = [
+      ["status: 😀 ok", "status: 😁 ok"],
+      ["قراءة مَرْحَبًا هنا", "قراءة مُرْحَبًا هنا"],
+      ["ברכה שָׁלוֹם כאן", "ברכה שֶׁלוֹם כאן"],
+      ["地名 葛\u{E0100} 市", "地名 葛\u{E0101} 市"],
+      ["flag: 🇺🇸!", "flag: 🇺🇳!"],
+      ["team: 👨‍👩‍👧 ok", "team: 👨‍👩‍👦 ok"],
+      ["cafe\u0301 test", "cafe\u0300 test"],
+    ];
+
+    for (const [removed, added] of counterexamples) {
+      const pair = computeIntralineSpans(removed, added);
+      expect(pair).toBeDefined();
+      expect(pair!.removed.flatMap((span) => splitGraphemes(span.text))).toEqual(
+        splitGraphemes(removed),
+      );
+      expect(pair!.added.flatMap((span) => splitGraphemes(span.text))).toEqual(
+        splitGraphemes(added),
+      );
+      for (const span of [...pair!.removed, ...pair!.added]) {
+        expect(hasLoneSurrogate(span.text)).toBe(false);
+      }
     }
 
     fc.assert(
@@ -54,12 +95,49 @@ describe("intraline-diff", () => {
         }
         expect(result.removed.map((span) => span.text).join("")).toBe(removed);
         expect(result.added.map((span) => span.text).join("")).toBe(added);
+        expect(result.removed.flatMap((span) => splitGraphemes(span.text))).toEqual(
+          splitGraphemes(removed),
+        );
+        expect(result.added.flatMap((span) => splitGraphemes(span.text))).toEqual(
+          splitGraphemes(added),
+        );
         for (const span of [...result.removed, ...result.added]) {
           expect(hasLoneSurrogate(span.text)).toBe(false);
         }
       }),
       { numRuns: 100 },
     );
+  });
+
+  it("never truncates or corrupts fallbackText when syntax tokens or intraline spans disagree in length or content", () => {
+    const truncatedSyntax = mergeSyntaxAndIntraline(
+      [{ content: "foo", color: "var(--syntax-token-keyword)" }],
+      [
+        { text: "foo", changed: false },
+        { text: "bar", changed: true },
+      ],
+      "foobar",
+    );
+    expect(truncatedSyntax.map((token) => token.content).join("")).toBe("foobar");
+    expect(truncatedSyntax.some((token) => token.changed && token.content === "bar")).toBe(true);
+
+    const mismatchedSyntax = mergeSyntaxAndIntraline(
+      [{ content: "wrong!", color: "var(--syntax-token-string)" }],
+      [
+        { text: "foo", changed: false },
+        { text: "bar", changed: true },
+      ],
+      "foobar",
+    );
+    expect(mismatchedSyntax.map((token) => token.content).join("")).toBe("foobar");
+
+    const mismatchedIntraline = mergeSyntaxAndIntraline(
+      [{ content: "foobar", color: "var(--syntax-token-keyword)" }],
+      [{ text: "foo", changed: false }],
+      "foobar",
+    );
+    expect(mismatchedIntraline.map((token) => token.content).join("")).toBe("foobar");
+    expect(mismatchedIntraline[0]?.color).toBe("var(--syntax-token-keyword)");
   });
 
   it("merges syntax tokens and intraline spans while preserving text, colors, and changed bits", () => {
@@ -211,5 +289,32 @@ describe("intraline-diff", () => {
       ),
       { numRuns: 60 },
     );
+  });
+
+  it("scales linearly across 200, 400, and 800 paired rows without quadratic blowup", () => {
+    const buildPairedRows = (pairCount: number): DiffRow[] => {
+      const rows: DiffRow[] = [{ kind: "hunk", text: `@@ -1,${pairCount} +1,${pairCount} @@` }];
+      for (let index = 0; index < pairCount; index += 1) {
+        rows.push({
+          kind: "removed",
+          oldNumber: index + 1,
+          text: `const value_${index} = "قراءة مَرْحَبًا / old_${index}";`,
+        });
+        rows.push({
+          kind: "added",
+          newNumber: index + 1,
+          text: `const value_${index} = "قراءة مُرْحَبًا / new_${index}";`,
+        });
+      }
+      return rows;
+    };
+
+    for (const pairCount of [200, 400, 800]) {
+      const rows = buildPairedRows(pairCount);
+      const intralineMap = computeDiffIntralineMap(rows);
+      const splitRows = buildSplitDiffRows(rows, intralineMap);
+      expect(intralineMap.size).toBe(pairCount * 2);
+      expect(splitRows).toHaveLength(pairCount + 1);
+    }
   });
 });

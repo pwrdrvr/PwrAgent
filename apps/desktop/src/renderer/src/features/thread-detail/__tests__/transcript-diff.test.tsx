@@ -311,4 +311,66 @@ describe("TranscriptDiff", () => {
       expect(rightSpan?.style.color).toBe("var(--syntax-token-comment)");
     });
   });
+
+  it("resets streaming mount state when a mounted diff switches file languages", async () => {
+    const tsDiff = [
+      "--- a/src/first-lang.ts",
+      "+++ b/src/first-lang.ts",
+      "@@ -1,1 +1,2 @@",
+      " const firstLangMarker = 1;",
+      "+const firstLangAdded = 2;",
+    ].join("\n");
+    const pyDiff = [
+      "--- a/scripts/second-lang.py",
+      "+++ b/scripts/second-lang.py",
+      "@@ -1,1 +1,2 @@",
+      " def second_lang_marker():",
+      "+    return 'switched-language-cached'",
+    ].join("\n");
+    const expectedPyNewCode = "def second_lang_marker():\n    return 'switched-language-cached'";
+
+    const { rerender } = render(
+      <TranscriptDiff
+        detail={{
+          id: "detail-switch",
+          kind: "write",
+          label: "Update first-lang.ts",
+          path: "/repo/src/first-lang.ts",
+          fileDiff: {
+            kind: "update",
+            additions: 1,
+            removals: 0,
+            diff: tsDiff,
+          },
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(
+        getCachedSyntaxHighlight("const firstLangMarker = 1;\nconst firstLangAdded = 2;", "typescript"),
+      ).toBeDefined();
+    });
+
+    rerender(
+      <TranscriptDiff
+        detail={{
+          id: "detail-switch",
+          kind: "write",
+          label: "Update second-lang.py",
+          path: "/repo/scripts/second-lang.py",
+          fileDiff: {
+            kind: "update",
+            additions: 1,
+            removals: 0,
+            diff: pyDiff,
+          },
+        }}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(getCachedSyntaxHighlight(expectedPyNewCode, "python")).toBeDefined();
+    });
+  });
 });

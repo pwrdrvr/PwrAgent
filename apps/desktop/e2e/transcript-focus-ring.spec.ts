@@ -64,17 +64,17 @@ async function createTranscriptFixture(): Promise<{
                 type: "message",
                 id: "message-1",
                 role: "assistant",
-                text: "Transcript body for the focus ring check.",
+                text: "Transcript body for the focus ring check with `test/inline-code-focus-check` inline.",
               },
             ],
             messages: [
               {
                 id: "message-1",
                 role: "assistant",
-                text: "Transcript body for the focus ring check.",
+                text: "Transcript body for the focus ring check with `test/inline-code-focus-check` inline.",
               },
             ],
-            lastAssistantMessage: "Transcript body for the focus ring check.",
+            lastAssistantMessage: "Transcript body for the focus ring check with `test/inline-code-focus-check` inline.",
             pagination: { supportsPagination: false, hasPreviousPage: false },
           },
         },
@@ -98,7 +98,7 @@ test("keystroke after clicking the transcript draws no outline, Tab draws the ri
     // events fall to the open-thread overlay button), so target the
     // button by its accessible name.
     await window.getByRole("button", { name: "Focus ring thread", exact: true }).click();
-    const body = window.getByText("Transcript body for the focus ring check.");
+    const body = window.getByText("Transcript body for the focus ring check with");
     await expect(body).toBeVisible();
 
     // Click focuses the tabIndex=0 scroller; the next keystroke promotes
@@ -160,6 +160,51 @@ test("keystroke after clicking the transcript draws no outline, Tab draws the ri
       outlineStyle: "solid",
       outlineWidth: "2px",
     });
+
+    // Clicking inline code copies it without leaving focus or any protruding
+    // outer outline; Tabbing to it shows an inset indicator with no outer outline.
+    const inlineCode = window.locator(".transcript-copy-button--inline").first();
+    await expect(inlineCode).toBeVisible();
+    await inlineCode.click();
+    await window.keyboard.press("ArrowDown");
+    const clickedInlineState = await inlineCode.evaluate((element) => {
+      const style = getComputedStyle(element);
+      return {
+        focused: element === document.activeElement,
+        outlineStyle: style.outlineStyle,
+        boxShadow: style.boxShadow,
+      };
+    });
+    expect(clickedInlineState).toEqual({
+      focused: false,
+      outlineStyle: "none",
+      boxShadow: "none",
+    });
+
+    await window.evaluate(() => {
+      const inline = document.querySelector(".transcript-copy-button--inline");
+      const sentinel = document.createElement("button");
+      sentinel.type = "button";
+      sentinel.className = "e2e-inline-tab-sentinel";
+      sentinel.textContent = "sentinel";
+      inline?.before(sentinel);
+      sentinel.focus();
+    });
+    await window.keyboard.press("Tab");
+    const tabbedInlineState = await inlineCode.evaluate((element) => {
+      const style = getComputedStyle(element);
+      document.querySelector(".e2e-inline-tab-sentinel")?.remove();
+      return {
+        focused: element === document.activeElement,
+        focusOrigin: element.getAttribute("data-focus-origin"),
+        outlineStyle: style.outlineStyle,
+        boxShadow: style.boxShadow,
+      };
+    });
+    expect(tabbedInlineState.focused).toBe(true);
+    expect(tabbedInlineState.focusOrigin).toBe("keyboard");
+    expect(tabbedInlineState.outlineStyle).toBe("none");
+    expect(tabbedInlineState.boxShadow).not.toBe("none");
   } finally {
     await app.close();
     await fixture.cleanup();

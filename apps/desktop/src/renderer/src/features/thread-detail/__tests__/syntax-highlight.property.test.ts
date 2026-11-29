@@ -7,11 +7,13 @@ import {
   ensureSyntaxLanguage,
   formatCodeLanguageLabel,
   getCachedSyntaxHighlight,
+  getSyntaxHighlightCacheStats,
   highlightCodeAsync,
   highlightCodeSync,
   inferSyntaxLanguageFromPath,
   isHighlightableCode,
   normalizeSyntaxLanguage,
+  streamHighlightDebounceMs,
   type SupportedSyntaxLanguage,
 } from "../syntax-highlight";
 
@@ -74,6 +76,31 @@ describe("syntax-highlight", () => {
     expect(getCachedSyntaxHighlight(ephemeral, "typescript")).toBeUndefined();
   });
 
+  it("scales streaming debounce monotonically by block size and enforces bounded LRU cache limits", async () => {
+    expect(streamHighlightDebounceMs(500)).toBeLessThanOrEqual(streamHighlightDebounceMs(4_000));
+    expect(streamHighlightDebounceMs(4_000)).toBeLessThan(streamHighlightDebounceMs(12_000));
+    expect(streamHighlightDebounceMs(12_000)).toBeLessThan(streamHighlightDebounceMs(32_000));
+
+    await ensureSyntaxLanguage("typescript");
+    // Insert > maxEntries distinct blocks and verify both entry-count and char budgets hold.
+    const { maxEntries, maxChars } = getSyntaxHighlightCacheStats();
+    for (let index = 0; index < maxEntries + 24; index += 1) {
+      highlightCodeSync(`const lruProbe_${index} = ${index};`, "typescript");
+    }
+    const stats = getSyntaxHighlightCacheStats();
+    expect(stats.entries).toBeLessThanOrEqual(maxEntries);
+    expect(stats.chars).toBeLessThanOrEqual(maxChars);
+    expect(stats.chars).toBeGreaterThan(0);
+    // Oldest entry must have been evicted while newest remains cached.
+    expect(getCachedSyntaxHighlight("const lruProbe_0 = 0;", "typescript")).toBeUndefined();
+    expect(
+      getCachedSyntaxHighlight(
+        `const lruProbe_${maxEntries + 23} = ${maxEntries + 23};`,
+        "typescript",
+      ),
+    ).toBeDefined();
+  });
+
   it("enforces character, line-count, and single-line-length safety caps", () => {
     expect(isHighlightableCode("")).toBe(false);
     expect(isHighlightableCode("const x = 1;")).toBe(true);
@@ -115,6 +142,55 @@ describe("syntax-highlight", () => {
 
     // Subsequent sync calls hit the bounded LRU cache immediately.
     expect(highlightCodeSync(sample, "typescript")).toBe(lines);
+  });
+
+  it("preserves Arabic, Hebrew, CJK, combining marks, ZWJ emoji, and flags verbatim", async () => {
+    const unicodeSnippets: Array<{ lang: SupportedSyntaxLanguage; code: string }> = [
+      {
+        lang: "typescript",
+        code: [
+          'const arabic = "مَرْحَبًا بِكُمْ — ملف/تجربة.ts";',
+          'const hebrew = "שָׁלוֹם עוֹלָם (בדיקה)";',
+          'const cjk = "日本語テスト / 中文注释 / 한국어 / 葛\u{E0100}";',
+          'const emoji = "👨‍👩‍👧‍👦 🇺🇸 café cafe\u0301";',
+        ].join("\n"),
+      },
+      {
+        lang: "json",
+        code: '{\n  "مرحبا": "שָׁלוֹם",\n  "日本語": "한국어 🇺🇸"\n}',
+      },
+      {
+        lang: "python",
+        code: '# تعليق عربي / הערה בעברית / 日本語コメント\nname = "مَرْحَبًا"',
+      },
+    ];
+
+    for (const { lang, code } of unicodeSnippets) {
+      const lines = await highlightCodeAsync(code, lang);
+      expect(lines).toBeDefined();
+      const reconstructed = lines!
+        .map((line) => line.map((token) => token.content).join(""))
+        .join("\n");
+      expect(reconstructed).toBe(code);
+    }
+  });
+
+  it("handles CRLF and bare CR input without miscounting line lengths or dropping text", async () => {
+    await ensureSyntaxLanguage("typescript");
+    const crlf = "const a = 1;\r\nconst b = 2;";
+    const crlfLines = highlightCodeSync(crlf, "typescript");
+    expect(crlfLines).toBeDefined();
+    expect(crlfLines).toHaveLength(2);
+    expect(
+      crlfLines!.map((line) => line.map((token) => token.content).join("")).join("\n"),
+    ).toBe("const a = 1;\nconst b = 2;");
+
+    // Over-long line separated only by CRLF still enforces MAX_SYNTAX_HIGHLIGHT_LINES.
+    const crlfOverLineCap = Array.from(
+      { length: MAX_SYNTAX_HIGHLIGHT_LINES + 1 },
+      () => "x",
+    ).join("\r\n");
+    expect(isHighlightableCode(crlfOverLineCap)).toBe(false);
   });
 
   it("preserves exact text and emits only CSS-var colors across arbitrary snippets", async () => {

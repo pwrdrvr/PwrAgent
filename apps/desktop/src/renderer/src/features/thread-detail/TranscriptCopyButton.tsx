@@ -20,6 +20,7 @@ type TranscriptCopyButtonProps = {
 export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
   const [copied, setCopied] = useState(false);
   const mountedRef = useRef(true);
+  const pointerDownRef = useRef(false);
   const resetTimerRef = useRef<number | undefined>(undefined);
 
   useEffect(() => {
@@ -61,6 +62,23 @@ export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
       });
   };
 
+  const handlePointerDown = (event: { currentTarget: HTMLElement }): void => {
+    pointerDownRef.current = true;
+    event.currentTarget.dataset.focusOrigin = "pointer";
+  };
+
+  const handleFocus = (event: { currentTarget: HTMLElement }): void => {
+    event.currentTarget.dataset.focusOrigin = pointerDownRef.current
+      ? "pointer"
+      : "keyboard";
+    pointerDownRef.current = false;
+  };
+
+  const handleBlur = (event: { currentTarget: HTMLElement }): void => {
+    delete event.currentTarget.dataset.focusOrigin;
+    pointerDownRef.current = false;
+  };
+
   if (props.as === "span") {
     return (
       <span
@@ -70,7 +88,19 @@ export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
         data-copied={copied ? "true" : undefined}
         aria-label={label}
         title={label}
-        onClick={activate}
+        onPointerDown={handlePointerDown}
+        onFocus={handleFocus}
+        onBlur={handleBlur}
+        onClick={(event) => {
+          const selection = window.getSelection();
+          if (selection && !selection.isCollapsed) {
+            return;
+          }
+          activate(event);
+          if (event.detail > 0) {
+            event.currentTarget.blur();
+          }
+        }}
         onKeyDown={(event) => {
           if (event.key === "Enter" || event.key === " ") {
             activate(event);
@@ -89,6 +119,9 @@ export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
       data-copied={copied ? "true" : undefined}
       aria-label={label}
       title={label}
+      onPointerDown={handlePointerDown}
+      onFocus={handleFocus}
+      onBlur={handleBlur}
       onClick={activate}
     >
       {props.children}
