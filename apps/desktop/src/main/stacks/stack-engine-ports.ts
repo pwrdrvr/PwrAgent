@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { lstat, open, realpath, rename, unlink } from "node:fs/promises";
-import { isAbsolute, join, relative } from "node:path";
+import { join, relative } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
@@ -43,9 +43,9 @@ async function exists(filename: string): Promise<boolean> {
   });
 }
 
-async function runStackGit(cwd: string, args: string[], input?: string, env?: NodeJS.ProcessEnv) {
+async function stackGitResult(run: () => ReturnType<typeof runGitCommand>) {
   try {
-    return { ...(await runGitCommand(cwd, args, { input, env })), exitCode: 0 };
+    return { ...(await run()), exitCode: 0 };
   } catch (error) {
     const failure = error as { code?: unknown; stdout?: string; stderr?: string };
     if (typeof failure.code !== "number") throw error;
@@ -54,41 +54,59 @@ async function runStackGit(cwd: string, args: string[], input?: string, env?: No
 }
 
 export const stackGitRunner: GitRunner = {
-  run: (cwd, args, opts) => runStackGit(cwd, args, opts?.stdin),
+  run: (cwd, args, opts) => stackGitResult(() => runGitCommand(cwd, args, { input: opts?.stdin })),
 };
 
+async function readRecoveryWorktree(cwd: string) {
+  const root = await realpath(cwd);
+  const [directory, marker] = await Promise.all([
+    lstat(root, { bigint: true }),
+    lstat(join(root, ".git"), { bigint: true }),
+  ]);
+  // An ordinary edit can change a directory's timestamps. A Git pointer
+  // file's timestamp also witnesses edits that leave its inode in place.
+  const identity = [directory.dev, directory.ino, marker.dev, marker.ino, marker.isDirectory() ? "" : marker.ctimeNs].join(":");
+  return { root, identity };
+}
+
 /** Run recovery Git against the same repository as the journal and lock. */
-export function stackRecoveryGitRunner(commonDir: string): GitRunner {
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (/^GIT_(?:DIR|COMMON_DIR|WORK_TREE|INDEX_FILE|IMPLICIT_WORK_TREE)$/i.test(key)) delete env[key];
-  }
-  const boundEnv = { ...env, GIT_COMMON_DIR: commonDir };
-  return {
-    async run(cwd, args, opts) {
-      if (cwd === commonDir) {
-        // Bind the repository at launch. A wrapper can change -C between
-        // commands, even after a successful rev-parse under the lock.
-        return await runStackGit(commonDir, [`--git-dir=${commonDir}`, ...args], opts?.stdin, boundEnv);
+export function stackRecoveryGitRunner(commonDir: string): GitRunner & {
+  output: (cwd: string, args: string[], env?: NodeJS.ProcessEnv) => Promise<string>;
+} {
+  const worktrees = new Map<string, ReturnType<typeof readRecoveryWorktree>>();
+
+  const run = async (cwd: string, args: string[], source = process.env, input?: string) => {
+    const env = { ...source };
+    for (const key of Object.keys(env)) {
+      if (/^GIT_(?:DIR|COMMON_DIR|WORK_TREE|INDEX_FILE|IMPLICIT_WORK_TREE)$/i.test(key)) delete env[key];
+    }
+    if (cwd === commonDir) {
+      // An absolute Git directory pins shared refs even if a wrapper changes
+      // -C. Leave checkout hooks free to discover other repositories.
+      return await runGitCommand(commonDir, [`--git-dir=${commonDir}`, ...args], { input, env });
+    }
+
+    let observed = worktrees.get(cwd);
+    if (!observed) {
+      observed = readRecoveryWorktree(cwd);
+      worktrees.set(cwd, observed);
+    }
+    const { root, identity } = await observed;
+    const replaysFiles = args[0] === "read-tree" && !args.includes("--dry-run");
+    const beforeSpawn = replaysFiles ? async () => {
+      const current = await readRecoveryWorktree(cwd).catch(() => undefined);
+      if (!current || relative(root, current.root) !== "" || current.identity !== identity) {
+        throw new StackCatalogError("stale_plan", `The recovery worktree at ${cwd} changed before replay.`);
       }
-      const root = await realpath(cwd);
-      const { stdout } = await runGitCommand(root, [
-        "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir",
-      ], { env });
-      const fields = (process.platform === "win32" ? stdout.replace(/\r\n/g, "\n") : stdout).replace(/\n$/, "").split("\n");
-      const [observedRoot, gitDir, observedCommon] = fields;
-      const changed = () => new StackCatalogError("stale_plan", `Cannot verify the recovery worktree at ${cwd} in ${commonDir}.`);
-      if (fields.length !== 3 || !observedRoot || !gitDir || !observedCommon || !fields.every(isAbsolute)) throw changed();
-      const [physicalRoot, physicalGitDir, physicalCommon] = await Promise.all([
-        realpath(observedRoot), realpath(gitDir), realpath(observedCommon),
-      ]);
-      if (relative(root, physicalRoot) !== "" || relative(commonDir, physicalCommon) !== "") throw changed();
-      // Keep the individual worktree's HEAD and index, with its shared
-      // refs pinned to the locked clone for the actual command as well.
-      return await runStackGit(commonDir, [
-        "-C", root, `--git-dir=${physicalGitDir}`, `--work-tree=${root}`, ...args,
-      ], opts?.stdin, boundEnv);
-    },
+    } : undefined;
+    // Git must still resolve the checkout's own marker at execution. A
+    // replacement directory without a marker cannot inherit the old index.
+    const worktreeArgs = ["-C", root, "--git-dir=.git", ...(replaysFiles ? ["--work-tree=."] : []), ...args];
+    return await runGitCommand(commonDir, worktreeArgs, { input, env, beforeSpawn });
+  };
+  return {
+    run: (cwd, args, opts) => stackGitResult(() => run(cwd, args, undefined, opts?.stdin)),
+    output: async (cwd, args, env) => (await run(cwd, args, env)).stdout,
   };
 }
 

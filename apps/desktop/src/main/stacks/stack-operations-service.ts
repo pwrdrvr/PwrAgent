@@ -534,7 +534,7 @@ export class StackOperationsService {
       || state.worktree.branch !== move.branch || state.worktree.tip !== move.next)) {
       throw new StackOperationError("stale_plan", "The reserved worktree no longer matches the stack operation.");
     }
-    const runGit = (cwd: string, args: string[]) => git.output(args, undefined, cwd);
+    const { output: runGit } = stackRecoveryGitRunner(clone.commonDir);
     const inspectAccepted = async (accepted: Extract<StackProvisioning, { stage: "accepted" }>) => {
       const { child, worktree, codex } = accepted;
       if (child.backend !== backend || !child.threadId) return "unverified";

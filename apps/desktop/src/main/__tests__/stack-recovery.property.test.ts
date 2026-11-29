@@ -6,7 +6,7 @@ import fc from "fast-check";
 import { StackEngine } from "@pwragent/owner-core/stacks/engine/index";
 import { expect, inject, it, onTestFinished, vi } from "vitest";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
-import { runGitCommand } from "../app-server/git-executable";
+import * as gitExecutable from "../app-server/git-executable";
 import { bundledGitDirectory, bundledGitExecutable, configureBundledGit } from "../bundled-git";
 import { setManagedGitSelectionResolver } from "../git-command";
 import * as managedGitRuntime from "../managed-git-runtime";
@@ -96,7 +96,7 @@ it.skipIf(process.platform === "win32")("re-probes journal candidates while prun
   await mkdir(subdirectory);
   const directories = [repos[0]!, subdirectory, alias, moved, topic];
   const commons = await Promise.all(directories.map(async (cwd) => {
-    const result = await runGitCommand(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).catch(() => undefined);
+    const result = await gitExecutable.runGitCommand(cwd, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).catch(() => undefined);
     return result && await realpath(result.stdout.trim());
   }));
   expect(commons).toEqual([path.join(repos[0]!, ".git"), path.join(repos[1]!, ".git"),
@@ -292,10 +292,14 @@ it.skipIf(process.platform === "win32").each([
   },
 );
 
-it("finishes a committed restack in the linked worktree discovered from a nested directory", async () => {
+const restackCases = process.platform === "win32"
+  ? ["nested directory"] as const
+  : ["nested directory", "line break", "replaced checkout", "copied Git marker"] as const;
+
+it.each(restackCases)("recovers a committed restack with $0", async (scenario) => {
   const sandbox = await sandboxWithPackagedGit();
   const primary = path.join(sandbox, "primary");
-  const linked = path.join(sandbox, "linked");
+  const linked = path.join(sandbox, scenario === "line break" ? "linked\nworktree" : "linked");
   await init(primary);
   const commonDir = path.join(primary, ".git");
   const base = (await runIsolatedGit(primary, ["rev-parse", "HEAD"])).stdout.trim();
@@ -329,7 +333,51 @@ it("finishes a committed restack in the linked worktree discovered from a nested
   const nested = path.join(linked, "nested");
   await mkdir(nested);
 
-  expect(await new StackOperationsService().resumeInterrupted([nested], registry)).toEqual([]);
+  if (scenario === "replaced checkout" || scenario === "copied Git marker") {
+    const moved = path.join(sandbox, "moved");
+    if (scenario === "replaced checkout") {
+      // Swap the directory inside the wrapper, after the host's spawn guard.
+      const wrapper = path.join(sandbox, "replace-at-read-tree");
+      const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+      await writeFile(wrapper, [
+        "#!/bin/sh",
+        "for arg do",
+        `  if [ "$arg" = read-tree ]; then`,
+        `    mv ${quote(linked)} ${quote(moved)} && mkdir ${quote(linked)} || exit 1`,
+        "    break",
+        "  fi",
+        "done",
+        `exec ${quote(bundledGitExecutable())} "$@"`,
+        "",
+      ].join("\n"), { mode: 0o700 });
+      process.env.PWRAGENT_GIT_PATH = wrapper;
+    } else {
+      // A copied marker is still valid Git syntax. The spawn guard must
+      // compare the checkout's identity before asking Git to use it.
+      const original = gitExecutable.runGitCommand;
+      const command = vi.spyOn(gitExecutable, "runGitCommand").mockImplementation(async (cwd, args, options) => {
+        if (args.includes("read-tree")) {
+          await rename(linked, moved);
+          await mkdir(linked);
+          await writeFile(path.join(linked, ".git"), await readFile(path.join(moved, ".git")));
+        }
+        return await original(cwd, args, options);
+      });
+      onTestFinished(() => command.mockRestore());
+    }
+    const index = path.resolve(linked, (await runIsolatedGit(linked, ["rev-parse", "--git-path", "index"])).stdout.trim());
+    const originalIndex = await readFile(index);
+    const errors = await new StackOperationsService().resumeInterrupted([primary], registry);
+    expect(await readFile(path.join(moved, "layer.txt"), "utf8")).toBe("layer.txt");
+    await expect(readFile(path.join(linked, "trunk.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(errors).toHaveLength(1);
+    expect(await store.hasJournal(commonDir)).toBe(true);
+    expect(await readFile(index)).toEqual(originalIndex);
+    return;
+  }
+
+  const requested = scenario === "line break" ? primary : nested;
+  expect(await new StackOperationsService().resumeInterrupted([requested], registry)).toEqual([]);
   expect(await store.hasJournal(commonDir)).toBe(false);
   expect(await readFile(path.join(linked, "trunk.txt"), "utf8")).toBe("trunk.txt");
   expect((await runIsolatedGit(linked, ["status", "--porcelain"])).stdout).toBe("");
