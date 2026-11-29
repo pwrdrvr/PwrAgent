@@ -849,6 +849,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
   const revealDirectoryKey = visibleDirectories.find((directory) =>
     props.selectedThreadDirectoryKeys?.includes(directory.key))?.key;
   const setDirectoryThreadsCollapsed = props.onSetDirectoryThreadsCollapsed;
+  const setDirectorySettledCollapsed = props.onSetDirectorySettledCollapsed;
   // Rows this lens is still waiting on. A reveal opens the selected row's
   // directory and re-anchors its root range, which puts reads in flight for
   // pages that were never demanded while it was closed. Those pages land in a
@@ -875,7 +876,8 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       return !pagedNavigation.presentationReady
         || visibleDirectories.some((directory) =>
           Boolean(pagedNavigation.resources.get(`directory:${directory.key}`)?.loading)
-          || Boolean(pagedNavigation.resources.get(`directory-pins:${directory.key}`)?.loading),
+          || Boolean(pagedNavigation.resources.get(`directory-pins:${directory.key}`)?.loading)
+          || Boolean(pagedNavigation.resources.get(`directory-settled:${directory.key}`)?.loading),
         );
     },
     [pagedNavigation, visibleDirectories],
@@ -896,8 +898,10 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
         const key = directorySelectionOrder[index];
         const unpinned = resources.get(`directory:${key}`)?.state;
         const pinned = resources.get(`directory-pins:${key}`)?.state;
+        const settled = resources.get(`directory-settled:${key}`)?.state;
         if ((unpinned && !unpinned.page && !unpinned.error)
-          || (pinned && !pinned.page && !pinned.error)) return "project-pages";
+          || (pinned && !pinned.page && !pinned.error)
+          || (settled && !settled.page && !settled.error)) return "project-pages";
       }
       return undefined;
     },
@@ -1145,6 +1149,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     const entries = [
       ...(props.pagedNavigation?.resources.get(`directory-pins:${directory.key}`)?.state.page?.entries ?? []),
       ...(props.pagedNavigation?.resources.get(`directory:${directory.key}`)?.state.page?.entries ?? []),
+      ...(props.pagedNavigation?.resources.get(`directory-settled:${directory.key}`)?.state.page?.entries ?? []),
     ];
     if (entries.some((entry) => entry.placement.kind === "root" && navigationThreadSelectionKey(entry.row.ref) === threadKey)) {
       return true;
@@ -1252,7 +1257,8 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       // matching directory exists instead of consuming it as a no-op.
       return;
     }
-    const selectedResource = props.pagedNavigation?.resources.get("selected-context");
+    const selectedResource = props.pagedNavigation?.resources.get("selected-viewer-mount")
+      ?? props.pagedNavigation?.resources.get("selected-context");
     const selectedQuery = selectedResource?.state.request.query;
     const selectedPage = selectedResource?.state.page;
     // Selection and directory ranges hydrate independently. Only the exact
@@ -1271,14 +1277,19 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     if (rootEntry.row.pinnedRank !== undefined) return;
 
     // The selected child is rendered with its top-level ancestor. Reveal that
-    // ancestor through the pinned/unpinned disclosure and its owner page.
+    // ancestor through its own section's disclosure and owner page.
     // ThreadRow scrolls the selected child into view after that page arrives.
-    if (matchingDirectory.directoryThreadsCollapsed === true) {
+    const settled = rootEntry.row.settledAt !== undefined;
+    if (settled) {
+      if (matchingDirectory.settledCollapsed !== false) {
+        void setDirectorySettledCollapsed?.(matchingDirectory, false);
+      }
+    } else if (matchingDirectory.directoryThreadsCollapsed === true) {
       void setDirectoryThreadsCollapsed?.(matchingDirectory, false);
     }
 
-    // Reveal the exact ancestor at an explicit owner cursor anchor, including off-page pins.
-    const resourceId = `directory:${matchingDirectory.key}`;
+    // Reveal the exact ancestor at an explicit owner cursor anchor.
+    const resourceId = `${settled ? "directory-settled" : "directory"}:${matchingDirectory.key}`;
     void props.pagedNavigation?.rebaseline(resourceId, { kind: "thread", ref: rootEntry.row.ref });
 
   }, [
@@ -1287,6 +1298,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
     revealSelectedThreadRequest,
     selectedItemKeyForReveal,
     props.pagedNavigation,
+    setDirectorySettledCollapsed,
     setDirectoryThreadsCollapsed,
     threadsByKey,
     visibleDirectories,

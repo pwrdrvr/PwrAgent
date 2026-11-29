@@ -2506,6 +2506,8 @@ export type NavigationRow = {
   primaryGitRepository?: string;
   federation?: NavigationRowFederation;
   pinnedRank?: string;
+  /** Epoch ms when the operator settled this thread; absent when active. */
+  settledAt?: number;
   parentThreadId?: ThreadIdentifier;
   parentThreadBackend?: AppServerBackendKind;
   parentThreadInstanceId?: FederationInstanceId;

@@ -1108,6 +1108,7 @@ function threadSummariesEqual(
     JSON.stringify(left.workspaceHandoff ?? {}) ===
       JSON.stringify(right.workspaceHandoff ?? {}) &&
     left.pinnedRank === right.pinnedRank &&
+    left.settledAt === right.settledAt &&
     left.parentThreadId === right.parentThreadId &&
     left.parentThreadBackend === right.parentThreadBackend &&
     left.parentThreadInstanceId === right.parentThreadInstanceId &&
