@@ -585,19 +585,20 @@
     "statements": 2
   },
   "federated-child-materialization-with-parent-mount": {
-    "commits": 3,
+    "commits": 2,
     "note": "materialize one cross-instance child, mount its companion parent, persist the route, and add a viewer rank because Directory Threads is collapsed while Pins is active",
     "observedWalBytes": 28840,
     "rowsChanged": 3,
     "statements": 3
   },
   "federated-child-mount": {
-    "commits": 2,
+    "commits": 1,
     "note": "persist one cross-instance child mount and its routing target",
-    "observedWalBytes": 24720,
+    "observedWalBytes": 24752,
     "rowsChanged": 2,
     "statements": 2
   },
+  "federated-child-mount-local-parent-order": {"commits": 1, "note": "one atomic commit for remote pin, routing target, and local parent subthreadOrder prepend; at 20 mounts/day and ~37 KiB/commit, ~0.74 MB/day; no idle writes", "observedWalBytes": 37080, "rowsChanged": 3, "statements": 3},
   "federated-navigation-search-projection": {
     "commits": 0,
     "note": "one owner-side bounded navigation search projection",
