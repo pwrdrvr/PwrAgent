@@ -8057,12 +8057,24 @@ async function mountRemoteParentForLocalChild(
       instanceLabel,
     }]);
   } else {
+    const updatedParentOrders: Array<{ backend: AppServerBackendKind; parentThreadId: string }> = [];
     await overlayStore.addRemoteThreadPin({
       ref,
       summary,
       instanceLabel,
       pinnedVia: "companion",
+      localInstanceId,
+      onLocalParentSubthreadOrderUpdated: (parent) => updatedParentOrders.push(parent),
     });
+    for (const parent of updatedParentOrders) {
+      await getDesktopBackendRegistry().publishLocalEvent({
+        backend: parent.backend,
+        notification: {
+          method: "thread/subthreadOrder/updated",
+          params: { parentThreadId: parent.parentThreadId },
+        },
+      });
+    }
   }
 
   const launchpadDirectoryKey =

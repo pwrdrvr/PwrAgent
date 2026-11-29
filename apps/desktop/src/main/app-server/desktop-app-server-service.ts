@@ -8500,10 +8500,8 @@ class DesktopAppServerService {
       return undefined;
     }
     try {
-      if (
-        parentInstanceId
-        === (await getDesktopFederationRuntime().health()).instanceId
-      ) {
+      const localInstanceId = (await getDesktopFederationRuntime().health()).instanceId;
+      if (parentInstanceId === localInstanceId) {
         return undefined;
       }
       const parentRef = buildFederatedThreadRef({
@@ -8542,13 +8540,25 @@ class DesktopAppServerService {
       if (!parentSummary || parentSummary.archivedAt !== undefined) {
         return undefined;
       }
+      const updatedParentOrders: Array<{ backend: AppServerBackendKind; parentThreadId: string }> = [];
       await overlayStore.addRemoteThreadPin({
         ref: parentRef,
         summary: parentSummary,
         instanceLabel:
           parentSummary.federation?.instanceLabel ?? instanceLabel,
         pinnedVia: "companion",
+        localInstanceId,
+        onLocalParentSubthreadOrderUpdated: (parent) => updatedParentOrders.push(parent),
       });
+      for (const parent of updatedParentOrders) {
+        await getDesktopBackendRegistry().publishLocalEvent({
+          backend: parent.backend,
+          notification: {
+            method: "thread/subthreadOrder/updated",
+            params: { parentThreadId: parent.parentThreadId },
+          },
+        });
+      }
       logDebug("addRemoteThreadPin:companion-parent", {
         backend: parentBackend,
         instanceId: parentInstanceId,
