@@ -428,13 +428,38 @@ describe("Antigravity sanitized 56-request turn replay harness", () => {
     }
     expect(totalCachedReplays).toBe(149);
 
-    // 3. Verify single-charge retrieval penalty on both single (req#14) and
-    // parallel (req#45, two searches >250ms apart) retrievals.
+    // 3. Over-cap retrievals (18.4 KB rg and 312.7 KB oxlint) record revealed
+    // bytes without charging a phantom extra parent round-trip, since AGY's own
+    // 10 KB truncation cap would have forced a follow-up query anyway.
     const rgMeta = (await tokenMiserStore.readMetadata(objectIdByGate.get("gate-3-rg-src")!))!;
-    expect(rgMeta.retrievalRequestCachedTokens).toBe(84_770);
+    expect(rgMeta.retrievedCharacters).toBe(7_621);
+    expect(rgMeta.retrievalRequestCachedTokens).toBeUndefined();
     const oxlintMeta = (await tokenMiserStore.readMetadata(objectIdByGate.get("gate-5-oxlint")!))!;
-    expect(oxlintMeta.retrievalRequestCachedTokens).toBe(157_589);
     expect(oxlintMeta.retrievedCharacters).toBe(128);
+    expect(oxlintMeta.retrievalRequestCachedTokens).toBeUndefined();
+
+    // 4. Turn completion flushes all buffered ACP cached replays to SQLite so
+    // a fresh store instance sees all 149 replays persisted immediately.
+    await registry.publishLocalEvent({
+      backend: TURN_FIXTURE.backend,
+      notification: {
+        method: "turn/completed",
+        params: {
+          threadId: TURN_FIXTURE.threadId,
+          turnId: TURN_FIXTURE.turnId,
+          turn: { id: TURN_FIXTURE.turnId, status: "completed", output: [] },
+        },
+      },
+    });
+    const reopenedStore = new TokenMiserStore(path.join(directory, "token-miser-objects"));
+    let persistedReplays = 0;
+    for (const gate of TURN_FIXTURE.gatedCommands) {
+      const persisted = (await reopenedStore.readMetadata(objectIdByGate.get(gate.gateKey)!))!;
+      const expectedReplays = Math.max(0, (totalRequests - gate.completedAtRequest) - 2);
+      expect(persisted.cachedReplayCount).toBe(expectedReplays);
+      persistedReplays += persisted.cachedReplayCount ?? 0;
+    }
+    expect(persistedReplays).toBe(149);
 
     // 4. Verify thread-level Token Miser accounting reflects live cached replays.
     const accountingHelper = internals as unknown as {
@@ -563,11 +588,29 @@ describe("Antigravity sanitized 56-request turn replay harness", () => {
       totalReplays += meta.cachedReplayCount ?? 0;
     }
     expect(totalReplays).toBe(149);
+    // Over-cap retrievals record retrieved characters without phantom round-trip debit.
+    expect((await tokenMiserStore.readMetadata(objectIdByGate.get("gate-5-oxlint")!))?.retrievedCharacters)
+      .toBe(128);
     expect((await tokenMiserStore.readMetadata(objectIdByGate.get("gate-5-oxlint")!))?.retrievalRequestCachedTokens)
-      .toBe(157_589);
+      .toBeUndefined();
+
+    // Terminal turn notification persists buffered ACP replays to SQLite.
+    await registry.publishLocalEvent({
+      backend: TURN_FIXTURE.backend,
+      notification: {
+        method: "turn/completed",
+        params: {
+          threadId: TURN_FIXTURE.threadId,
+          turnId: TURN_FIXTURE.turnId,
+          turn: { id: TURN_FIXTURE.turnId, status: "completed", output: [] },
+        },
+      },
+    });
+    const reopened = new TokenMiserStore(path.join(directory, "token-miser-objects"));
+    expect((await reopened.readMetadata(objectIdByGate.get("gate-2-rg-all")!))?.cachedReplayCount).toBe(42);
   });
 
-  it("property: parallel retrievals in one ACP context snapshot charge retrievalRequestCachedTokens once", async () => {
+  it("property: parallel retrievals on under-cap outputs in one ACP context snapshot charge retrievalRequestCachedTokens once", async () => {
     await fc.assert(
       fc.asyncProperty(
         fc.integer({ min: 1_000, max: 500_000 }),
@@ -580,8 +623,8 @@ describe("Antigravity sanitized 56-request turn replay harness", () => {
             turnId: "turn-prop",
             toolUseId: "tool-prop",
             toolName: "run_command",
-            output: "z".repeat(12_000),
-            baselineCharacters: 12_000,
+            output: "z".repeat(8_000),
+            baselineCharacters: 8_000,
             baselineParentTokenCap: estimateTokenCount(10_240),
             replacementCharacters: 1_200,
             summary: { summary: "Property test gate.", usefulDetails: [] },

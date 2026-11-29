@@ -1486,6 +1486,16 @@ export class TokenMiserStore {
     await this.updateMetadata(objectId, (metadata) => {
       metadata.retrievedCharacters += characters;
       if (kind === "summary") metadata.focusedSummaryCharacters = (metadata.focusedSummaryCharacters ?? 0) + characters;
+      // When the raw output already exceeded the harness's model-visible cap
+      // (e.g. >10 KB on Antigravity or >30 KB on Claude), unfiltered execution
+      // would have blindly truncated it and forced a follow-up query anyway.
+      // Charge only the revealed retrieval tokens rather than a phantom extra
+      // full parent round-trip.
+      const harnessWouldHaveTruncated =
+        estimateTokenCount(metadata.originalCharacters) > metadata.baselineParentTokens;
+      if (harnessWouldHaveTruncated) {
+        return true;
+      }
       const scopeKey = this.turnScopeKey(metadata.threadId, tokenMiserMetadataBackend(metadata));
       const request = this.parentRequestUsage.get(scopeKey);
       if (request) {

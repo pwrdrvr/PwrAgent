@@ -374,6 +374,21 @@ export class ThreadUsageLedger {
     );
     await this.handleThreadCompactionReplayBoundary(event);
     await this.recordToolInvocationAccounting(event);
+    if (
+      event.federationTarget?.scope !== "remote"
+      && supportsTokenMiserLedgerBackend(event.backend)
+      && event.backend !== "codex"
+      && (
+        event.notification.method === "turn/completed"
+        || event.notification.method === "turn/failed"
+        || event.notification.method === "turn/cancelled"
+      )
+    ) {
+      const terminalThreadId = event.notification.params.threadId;
+      await this.runTokenMiserSideEffect("flushThreadReplayUpdates", async () => {
+        await this.host().tokenMiserStore?.flushThread(terminalThreadId);
+      });
+    }
     this.forgetCompletedTurnReplayObservations(event);
   }
 

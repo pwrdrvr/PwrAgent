@@ -993,8 +993,8 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     })).toBe(false);
     expect(standaloneCalls).toBe(1);
 
-    // 4. Retrieval after a 180k-token Antigravity context window charges the full
-    //    extra round-trip (cached + uncached + output) and turns savings negative.
+    // 4. Retrieval on an over-cap (>10 KB) output does NOT charge a phantom
+    //    extra parent round-trip because Antigravity would have truncated it anyway.
     store.recordParentContextTokens({
       backend: "acp:antigravity",
       threadId: "t-helper",
@@ -1004,16 +1004,41 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
       objectId: committed.objectId,
       threadId: "t-helper",
       backend: "acp:antigravity",
-      bytes: committed.originalCharacters,
+      bytes: 512,
     })).toBe(true);
-    const afterRetrieval = (await store.readMetadata(committed.objectId, "t-helper"))!;
-    expect(afterRetrieval).toMatchObject({
+    const afterOverCapRetrieval = (await store.readMetadata(committed.objectId, "t-helper"))!;
+    expect(afterOverCapRetrieval.retrievedCharacters).toBe(512);
+    expect(afterOverCapRetrieval.retrievalRequestCachedTokens).toBeUndefined();
+
+    // 5. Retrieval on an under-cap (<=10 KB) output DOES charge the full
+    //    extra round-trip (cached + uncached + output) and turns savings negative.
+    const underCapGate = await store.store({
+      backend: "acp:antigravity",
+      threadId: "t-helper",
+      turnId: "turn-1",
+      toolUseId: "tu-under-cap",
+      toolName: "run_command",
+      output: "u".repeat(8_000),
+      baselineCharacters: 8_000,
+      baselineParentTokenCap: estimateTokenCount(10_240),
+      replacementCharacters: 1_200,
+      summary: { summary: "Under-cap summary.", usefulDetails: [] },
+      parentModel: "gemini-4-neon",
+    });
+    expect(await store.confirmDirectRetrieval({
+      objectId: underCapGate.objectId,
+      threadId: "t-helper",
+      backend: "acp:antigravity",
+      bytes: 8_000,
+    })).toBe(true);
+    const afterUnderCapRetrieval = (await store.readMetadata(underCapGate.objectId, "t-helper"))!;
+    expect(afterUnderCapRetrieval).toMatchObject({
       retrievalRequestCachedTokens: 180_000,
       retrievalRequestUncachedTokens: 9_000,
       retrievalRequestOutputTokens: 1_000,
     });
     const accounting = buildTokenMiserSubAgentAccounting({
-      entry: { ...afterRetrieval, helperUsage: undefined, parentModel: "gemini-4-neon" },
+      entry: { ...afterUnderCapRetrieval, helperUsage: undefined, parentModel: "gemini-4-neon" },
     });
     expect(accounting).toBeDefined();
     expect(accounting!.savingsMicros).toBeLessThan(0);
