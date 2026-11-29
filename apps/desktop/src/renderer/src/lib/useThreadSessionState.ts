@@ -4377,30 +4377,34 @@ function upsertLiveActivityEntry(
     };
   }
 
-  // If the matching detail already settled into the replayed transcript (for
+  // If a Guardian review already settled into the replayed transcript (for
   // example a Guardian denial overridden after turn completion), update that
   // entry under its original id so mergeTranscriptEntries replaces it in place.
-  const replayEntries = flushed.response?.replay.entries ?? NO_RESPONSE_ENTRIES;
-  let replayedMatch: AppServerThreadActivityEntry | undefined;
-  for (let index = replayEntries.length - 1; index >= 0; index -= 1) {
-    const entry = replayEntries[index];
-    if (
-      entry?.type === "activity"
-      && entry.details.some((detail) => incomingIds.has(detail.id))
-    ) {
-      replayedMatch = entry;
-      break;
+  // Keep this scoped to Guardian review updates so streaming tool items never
+  // scan the replayed transcript or merge into hydrated replay rows.
+  if (params.details.some((detail) => detail.guardianReview !== undefined)) {
+    const replayEntries = flushed.response?.replay.entries ?? NO_RESPONSE_ENTRIES;
+    let replayedMatch: AppServerThreadActivityEntry | undefined;
+    for (let index = replayEntries.length - 1; index >= 0; index -= 1) {
+      const entry = replayEntries[index];
+      if (
+        entry?.type === "activity"
+        && entry.details.some((detail) => incomingIds.has(detail.id))
+      ) {
+        replayedMatch = entry;
+        break;
+      }
     }
-  }
-  if (replayedMatch) {
-    const updated = updateActivityEntry(replayedMatch, params.details, params.turn);
-    return {
-      ...flushed,
-      expectOwnUpdate: true,
-      interacted: true,
-      lastTouchedAt: params.now,
-      optimisticEntries: [...flushed.optimisticEntries, updated],
-    };
+    if (replayedMatch) {
+      const updated = updateActivityEntry(replayedMatch, params.details, params.turn);
+      return {
+        ...flushed,
+        expectOwnUpdate: true,
+        interacted: true,
+        lastTouchedAt: params.now,
+        optimisticEntries: [...flushed.optimisticEntries, updated],
+      };
+    }
   }
 
   const lastOptimisticEntry = flushed.optimisticEntries[flushed.optimisticEntries.length - 1];
