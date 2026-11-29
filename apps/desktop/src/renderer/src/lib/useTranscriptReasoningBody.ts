@@ -73,7 +73,10 @@ export function useTranscriptReasoningBody(params: {
       if (mountedKey.current === key) {
         setState({ key, body: cachedBody });
       }
-      return mergeHydratedReasoningBody(current.current.entry, cachedBody);
+      return mergeHydratedReasoningBody(
+        mountedKey.current === key ? current.current.entry : entry,
+        cachedBody,
+      );
     }
     const inFlight = pendingByKey.current.get(key);
     if (inFlight) {
@@ -84,9 +87,6 @@ export function useTranscriptReasoningBody(params: {
     }
     const token = ++nextToken.current;
     latestTokenByKey.current.set(key, token);
-    if (mountedKey.current === key) {
-      setState({ key, loading: true });
-    }
     const promise = (async () => {
       await Promise.resolve();
       try {
@@ -125,7 +125,10 @@ export function useTranscriptReasoningBody(params: {
         }
         // The base row owns status/timestamps/preview. The targeted read
         // supplies only summary/content bodies.
-        return mergeHydratedReasoningBody(current.current.entry, body);
+        return mergeHydratedReasoningBody(
+          mountedKey.current === key ? current.current.entry : entry,
+          body,
+        );
       } catch (error) {
         if (mountedKey.current === key && latestTokenByKey.current.get(key) === token) {
           setState({
@@ -141,6 +144,9 @@ export function useTranscriptReasoningBody(params: {
       }
     })();
     pendingByKey.current.set(key, { token, promise });
+    if (mountedKey.current === key) {
+      setState({ key, loading: true });
+    }
     return promise;
   }, [key]);
 
@@ -160,7 +166,7 @@ export function useTranscriptReasoningBody(params: {
   );
 
   return {
-    loading: hasDeferredBody ? (activeState.loading ?? (hasPending && !cachedBody)) : undefined,
+    loading: hasDeferredBody ? Boolean(hasPending && !cachedBody) : undefined,
     error: hasDeferredBody && !cachedBody && !hasPending ? activeState.error : undefined,
     entry: resolvedEntry,
     load,

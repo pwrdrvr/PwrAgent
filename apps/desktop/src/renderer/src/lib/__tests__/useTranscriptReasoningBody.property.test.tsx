@@ -221,17 +221,25 @@ async function replayHookCommands(commands: HookCommand[]) {
         expect(latest.entry.summary.length + latest.entry.content.length).toBeGreaterThan(0);
       }
       // 4. At most 1 in-flight request per key (ABA switch back reuses in-flight request),
-      // and while an active request is pending, no stale rejection may set an error.
+      // while an active request is pending no stale rejection may set an error,
+      // and when no request is pending (or body is already cached) loading must be false.
       const activeUnsettledForCurrent = pendingReads.filter(
         (r) => !r.settled && r.request.display?.reasoning?.entryId === `reason-${currentKey}`,
       );
       expect(activeUnsettledForCurrent.length).toBeLessThanOrEqual(1);
-      if (!inlineMode && activeUnsettledForCurrent.length > 0 && latest.entry.bodyDeferred) {
-        expect({ step, loading: latest.loading, error: latest.error }).toEqual({
-          step,
-          loading: true,
-          error: undefined,
-        });
+      if (!inlineMode) {
+        if (activeUnsettledForCurrent.length > 0 && latest.entry.bodyDeferred) {
+          expect({ step, loading: latest.loading, error: latest.error }).toEqual({
+            step,
+            loading: true,
+            error: undefined,
+          });
+        } else {
+          expect({ step, loading: latest.loading }).toEqual({
+            step,
+            loading: false,
+          });
+        }
       }
     }
   } finally {
@@ -261,6 +269,90 @@ describe("useTranscriptReasoningBody concurrent model", () => {
       { kind: "switchEntry", entryKey: "a" },
       { kind: "reject", index: 0 },
     ]));
+
+  it("clears loading when an off-key read settles while switched to inline or collapsed", async () => {
+    // Off-key success: returning to key A must immediately show hydrated content with loading=false.
+    await replayHookCommands([
+      { kind: "expand" },
+      { kind: "switchInline" },
+      { kind: "resolve", index: 0, emptyBody: false },
+      { kind: "switchEntry", entryKey: "a" },
+    ]);
+    // Off-key failure while collapsed: returning to collapsed key A must not stay stuck loading=true.
+    await replayHookCommands([
+      { kind: "expand" },
+      { kind: "collapse" },
+      { kind: "switchEntry", entryKey: "b" },
+      { kind: "reject", index: 0 },
+      { kind: "switchEntry", entryKey: "a" },
+    ]);
+  });
+
+  it("merges resolved reasoning body onto the matching entry when props switch mid-flight", async () => {
+    let resolveRead!: (response: AppServerReadThreadResponse) => void;
+    const readThread = vi.fn(
+      () => new Promise<AppServerReadThreadResponse>((resolve) => {
+        resolveRead = resolve;
+      }),
+    );
+
+    let latest!: HookSnapshot;
+    function Probe(props: { entry: AppServerThreadReasoningEntry; expanded: boolean }) {
+      latest = useTranscriptReasoningBody({
+        entry: props.entry,
+        expanded: props.expanded,
+        desktopApi: { readThread },
+        instanceId: "inst-1",
+      });
+      return null;
+    }
+
+    const view = render(<Probe entry={makeDeferredEntry("a", 1_500)} expanded={false} />);
+    try {
+      let loadPromise!: Promise<AppServerThreadReasoningEntry>;
+      await act(async () => {
+        loadPromise = latest.load();
+        await Promise.resolve();
+      });
+
+      // Switch props to entry B while entry A's load is still in flight.
+      await act(async () => {
+        view.rerender(<Probe entry={makeDeferredEntry("b", 2_500)} expanded={false} />);
+      });
+
+      await act(async () => {
+        resolveRead({
+          backend: "codex",
+          threadId: "thread-1",
+          fetchedAt: 5_000,
+          replay: {
+            entries: [
+              {
+                type: "reasoning",
+                id: "reason-a",
+                createdAt: 1_000,
+                status: "completed",
+                summary: ["Hydrated summary A"],
+                content: ["Hydrated content A"],
+                turn: { id: "turn-a", status: "completed" },
+              },
+            ],
+            messages: [],
+            pagination: { supportsPagination: true, hasPreviousPage: false },
+          },
+        });
+      });
+
+      const resolved = await loadPromise;
+      expect(resolved.id).toBe("reason-a");
+      expect(resolved.turn?.id).toBe("turn-a");
+      expect(resolved.durationMs).toBe(1_500);
+      expect(resolved.summary).toEqual(["Hydrated summary A"]);
+      expect(resolved.content).toEqual(["Hydrated content A"]);
+    } finally {
+      view.unmount();
+    }
+  });
 
   it("preserves metadata, rejects empty bodies, and survives ABA out-of-order races", async () => {
     await fc.assert(

@@ -377,14 +377,27 @@ export function buildCodexReasoningEntry(
   }
   const incomingSummary = readStringArray(item.summary);
   const incomingContent = readStringArray(item.content);
-  const hasIncomingBody = incomingSummary.length > 0 || incomingContent.length > 0;
+  const hasIncomingSummary = incomingSummary.some((part) => /\S/.test(part));
+  const hasIncomingContent = incomingContent.some((part) => /\S/.test(part));
+  const hasIncomingBody = hasInlineReasoningBodyText({
+    summary: incomingSummary,
+    content: incomingContent,
+  });
   const preserveDeferred = Boolean(options.existing?.bodyDeferred && !hasIncomingBody);
-  const summary = incomingSummary.length > 0
-    ? incomingSummary
-    : (options.existing?.summary ?? []);
-  const content = incomingContent.length > 0
-    ? incomingContent
-    : (options.existing?.content ?? []);
+  const summary = preserveDeferred
+    ? (options.existing?.summary ?? [])
+    : hasIncomingSummary
+      ? incomingSummary
+      : (options.existing?.summary.some((part) => /\S/.test(part))
+        ? options.existing.summary
+        : (incomingSummary.length > 0 ? incomingSummary : (options.existing?.summary ?? [])));
+  const content = preserveDeferred
+    ? (options.existing?.content ?? [])
+    : hasIncomingContent
+      ? incomingContent
+      : (options.existing?.content.some((part) => /\S/.test(part))
+        ? options.existing.content
+        : (incomingContent.length > 0 ? incomingContent : (options.existing?.content ?? [])));
   const createdAt = options.existing?.createdAt ?? options.createdAt;
   const completedAt = options.completedAt ?? options.existing?.completedAt;
   const durationMs =
