@@ -30,7 +30,9 @@ export async function admitSteerTurn(
   const replay = await replayFallback();
   if (replay) return replay;
   try {
-    const response = await registry.steerTurn(request);
+    const response = fallbackInputSource
+      ? await registry.steerTurn(request, undefined, fallbackInputSource)
+      : await registry.steerTurn(request);
     return response.disposition
       ? response
       : { ...response, disposition: "steered" };

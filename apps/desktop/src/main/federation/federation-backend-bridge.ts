@@ -15,6 +15,11 @@ import {
   type SettleDirectoryUnpinnedRequest,
   type SettleDirectoryUnpinnedResponse,
 } from "@pwragent/shared/contracts/thread-settle";
+import {
+  readSetThreadSnoozeRequest,
+  type SetThreadSnoozeRequest,
+  type SetThreadSnoozeResponse,
+} from "@pwragent/shared/contracts/thread-snooze";
 import { authenticateMessageOrigin, type ResolvedSourceInstance } from "@pwragent/federation/federation-message-origin";
 import { resolveTurnInputSource, type TurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import {
@@ -845,6 +850,8 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   /** Settle on this owner's threads; absent on owners that predate `thread_settle_snooze`. */
   setThreadSettledV1?(request: Omit<SetThreadSettledRequest, "federationTarget">): Promise<SetThreadSettledResponse>;
   settleDirectoryUnpinnedV1?(request: Omit<SettleDirectoryUnpinnedRequest, "federationTarget">): Promise<SettleDirectoryUnpinnedResponse>;
+  /** Snooze on this owner's threads; absent on owners that predate `thread_settle_snooze`. */
+  setThreadSnoozeV1?(request: Omit<SetThreadSnoozeRequest, "federationTarget">): Promise<SetThreadSnoozeResponse>;
   reorderThreadPins(
     request: ReorderThreadPinsRequest,
   ): Promise<ReorderThreadPinsResponse>;
@@ -1609,6 +1616,13 @@ export function registerFederationBackendHandlers(params: {
       const request = readSettleDirectoryUnpinnedRequest(envelope.params);
       if (!request) throw new Error("Invalid Settle Unpinned request.");
       return await params.backend.settleDirectoryUnpinnedV1!(request);
+    });
+  }
+  if (params.backend.setThreadSnoozeV1) {
+    params.router.registerHandler(FEDERATION_BACKEND_METHODS.setThreadSnoozeV1, async (envelope) => {
+      const request = readSetThreadSnoozeRequest(envelope.params);
+      if (!request) throw new Error("Invalid Snooze request.");
+      return await params.backend.setThreadSnoozeV1!(request);
     });
   }
   if (params.backend.manageThreadDependencies) {
@@ -2841,6 +2855,12 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     request: Omit<SettleDirectoryUnpinnedRequest, "federationTarget">,
   ): Promise<SettleDirectoryUnpinnedResponse> {
     return await this.rpc.request<SettleDirectoryUnpinnedResponse>({ method: FEDERATION_BACKEND_METHODS.settleDirectoryUnpinnedV1, params: request });
+  }
+
+  async setThreadSnoozeV1(
+    request: Omit<SetThreadSnoozeRequest, "federationTarget">,
+  ): Promise<SetThreadSnoozeResponse> {
+    return await this.rpc.request<SetThreadSnoozeResponse>({ method: FEDERATION_BACKEND_METHODS.setThreadSnoozeV1, params: request });
   }
 
   async manageThreadDependencies(request: ManageThreadDependenciesRequest): Promise<ManageThreadDependenciesResponse> {

@@ -305,6 +305,14 @@ function validateRequest(request: NavigationQueryRequest): void {
     && (request.query.settled !== "exclude" || request.query.directoryKey === undefined)) {
     throw new NavigationQueryError("navigation_invalid_request", "Invalid children Settled split.");
   }
+  if (request.query.kind === "directory" && request.query.snoozed !== undefined
+    && !["exclude", "only"].includes(request.query.snoozed)) {
+    throw new NavigationQueryError("navigation_invalid_request", "Invalid directory Snoozed split.");
+  }
+  if (request.query.kind === "children" && request.query.snoozed !== undefined
+    && (request.query.snoozed !== "exclude" || request.query.directoryKey === undefined)) {
+    throw new NavigationQueryError("navigation_invalid_request", "Invalid children Snoozed split.");
+  }
   if (request.query.kind === "lens" && request.query.roots !== undefined
     && !["pinned", "unpinned"].includes(request.query.roots)) {
     throw new NavigationQueryError("navigation_invalid_request", "Invalid lens root split.");
@@ -886,7 +894,11 @@ export class NavigationQueryStore {
       && !previous.overtaken && previous.latestBoundary <= observedAt
       && [...previous.pending].every((id) => delta.rows.has(id))) {
       this.options.onAttentionWork?.("rank", delta.rows.size);
-      const patch = reconcileNavigationAttentionDelta({ order: previous.order, rows: delta.rows, promoteOnTurnEnd, observedAt });
+      const patch = reconcileNavigationAttentionDelta({
+        order: previous.order, rows: delta.rows, promoteOnTurnEnd, observedAt,
+        now: index.evaluatedAt, inputRequestThreadKeys: index.inputRequestThreadKeys,
+        openQuestionThreadKeys: index.openQuestionThreadKeys,
+      });
       let memberBytes = previous.memberBytes;
       let removedBytes = 0;
       const removed = new Map<string, number>();
@@ -929,6 +941,8 @@ export class NavigationQueryStore {
     this.options.onAttentionWork?.("rank", index.threads.length);
     const order = reconcileNavigationAttentionOrder({
       previous: previous?.order, threads: index.threads, complete, promoteOnTurnEnd, observedAt,
+      now: index.evaluatedAt, inputRequestThreadKeys: index.inputRequestThreadKeys,
+      openQuestionThreadKeys: index.openQuestionThreadKeys,
       onListed: (id) => listed.add(id),
     });
     const overtaken = previous && navigationAttentionOrderFollows(previous.order, observedAt);

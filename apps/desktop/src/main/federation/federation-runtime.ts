@@ -434,6 +434,7 @@ import {
   setLocalThreadSettled,
   settleLocalDirectoryUnpinned,
 } from "../app-server/thread-settle-service";
+import { setLocalThreadSnooze } from "../app-server/thread-snooze-service";
 import { setLocalDirectoryPin, reorderLocalDirectoryPins } from "../app-server/local-directory-pins";
 import { linkedDirectoryForRegistration, registerDirectoryFromDisk } from "../app-server/directory-registration-service";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
@@ -922,6 +923,7 @@ const NAVIGATION_EVENT_METHODS = new Set<string>([
   "directory/pin/reordered",
   "directory/threadsCollapsed/updated",
   "directory/settledCollapsed/updated",
+  "directory/snoozedCollapsed/updated",
   "directory/forgeAutomation/updated",
   "navigation/directoryGitStatus/updated",
   "navigation/threadDirectories/updated",
@@ -952,6 +954,7 @@ const NAVIGATION_EVENT_METHODS = new Set<string>([
   "thread/pin/reordered",
   "thread/reactions/updated",
   "thread/settled/updated",
+  "thread/snooze/updated",
   "thread/prAutoDispatch/pendingUpdated",
   "thread/prAutoDispatch/updated",
   "thread/prWatches/updated",
@@ -8398,6 +8401,9 @@ function localBackendOperations(
     },
     async settleDirectoryUnpinnedV1(request) {
       return await settleLocalDirectoryUnpinned(request);
+    },
+    async setThreadSnoozeV1(request) {
+      return await setLocalThreadSnooze(request);
     },
     async setDirectoryPin(request) {
       return await setLocalDirectoryPin(request);

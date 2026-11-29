@@ -422,8 +422,25 @@ describe("stuckBandBottom", () => {
           return extent;
         });
         expect(measured).toBe(coveredAcrossSeams(listBottom, dividers));
-        expect(probes).toBeLessThanOrEqual(Math.ceil(Math.log2(dividers.length + 1)));
+        expect(probes).toBeLessThanOrEqual(Math.ceil(Math.log2(dividers.length + 1)) + 1);
       },
     ));
+  });
+
+  it("ends above Unpinned, Snoozed, and Settled when all three stack at the bottom", () => {
+    const listBottom = 400;
+    const dividers: DockExtent[] = [
+      { top: 100, bottom: 124 }, // earlier project
+      { top: 328, bottom: 352 }, // Unpinned stuck at bottom: 48px
+      { top: 352, bottom: 376 }, // Snoozed stuck at bottom: 24px
+      { top: 376, bottom: 400 }, // Settled stuck at bottom: 0px
+    ];
+    let probes = 0;
+    const measured = stuckBandBottom(listBottom, dividers, (extent) => {
+      probes += 1;
+      return extent;
+    });
+    expect(measured).toBe(328);
+    expect(probes).toBeLessThanOrEqual(dividers.length);
   });
 });

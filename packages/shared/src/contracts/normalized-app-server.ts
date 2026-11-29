@@ -3437,6 +3437,17 @@ export type AppServerNotification =
       };
     }
   | {
+      /** Snooze or early Unsnooze (including operator reply unsnooze). */
+      method: "thread/snooze/updated";
+      params: {
+        threadId: string;
+        /** Absent once the thread is unsnoozed. */
+        snoozedUntil?: number;
+        snoozedAt?: number;
+        threadIds?: string[];
+      };
+    }
+  | {
       method: "thread/pin/reordered";
       params: {
         pinnedRanks: Record<string, string>;
@@ -3568,6 +3579,13 @@ export type AppServerNotification =
     }
   | {
       method: "directory/settledCollapsed/updated";
+      params: {
+        directoryKey: string;
+        collapsed: boolean;
+      };
+    }
+  | {
+      method: "directory/snoozedCollapsed/updated";
       params: {
         directoryKey: string;
         collapsed: boolean;

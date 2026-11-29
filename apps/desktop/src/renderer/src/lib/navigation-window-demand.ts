@@ -51,6 +51,14 @@ export function directorySettledOpen(
   return settledExpandedByKey?.[directory.key] ?? directory.settledCollapsed === false;
 }
 
+/** The Snoozed section starts folded: open only by an explicit choice, here or saved on the viewer. */
+export function directorySnoozedOpen(
+  directory: Pick<NavigationDirectoryRow, "key" | "snoozedCollapsed">,
+  snoozedExpandedByKey?: Readonly<Record<string, boolean>>,
+): boolean {
+  return snoozedExpandedByKey?.[directory.key] ?? directory.snoozedCollapsed === false;
+}
+
 /** Demand is explicit window state; a missing page never implies a missing item. */
 export function buildNavigationWindowDemand(params: {
   browseMode: "attention" | "drafts" | "inbox" | "recents" | "directories";
@@ -63,6 +71,8 @@ export function buildNavigationWindowDemand(params: {
   unpinnedExpandedByKey: Readonly<Record<string, boolean>>;
   /** Window-local Settled folds; absent falls back to the owner's, then folded. */
   settledExpandedByKey?: Readonly<Record<string, boolean>>;
+  /** Window-local Snoozed folds; absent falls back to the viewer's, then folded. */
+  snoozedExpandedByKey?: Readonly<Record<string, boolean>>;
   selectedDirectoryKeys?: readonly string[];
   /** Confirmed owner removals remain hidden while older descriptor pages are retained. */
   removedDirectoryKeys?: readonly string[];
@@ -117,13 +127,33 @@ export function buildNavigationWindowDemand(params: {
       if (selectedDirectory && params.selectedRef && params.selectedContextReady === false
         && params.expandedByKey[directory.key] !== true) continue;
       const showUnpinned = params.unpinnedExpandedByKey[directory.key] ?? !directory.directoryThreadsCollapsed;
-      demand.set(`directory-pins:${directory.key}`, request({ kind: "directory", directoryKey: directory.key, roots: "pinned" }));
-      // Settled roots page on their own, beneath Unpinned. A project with
-      // none asks exactly what it always has, so an owner without Settle,
-      // or a profile that never settles, reads the same pages as before.
+      // Settled and Snoozed roots page on their own. A project with none asks
+      // exactly what it always has, so an owner without Settle/Snooze, or a
+      // profile that never uses them, reads the same pages as before.
       const hasSettled = (directory.settledRootCount ?? 0) > 0;
-      if (showUnpinned) demand.set(`directory:${directory.key}`, request({ kind: "directory", directoryKey: directory.key, roots: "unpinned",
-        ...(hasSettled ? { settled: "exclude" as const } : {}) }));
+      const hasSnoozed = (directory.snoozedRootCount ?? 0) > 0;
+      demand.set(`directory-pins:${directory.key}`, request({
+        kind: "directory",
+        directoryKey: directory.key,
+        roots: "pinned",
+        ...(hasSnoozed ? { snoozed: "exclude" as const } : {}),
+      }));
+      if (showUnpinned) {
+        demand.set(`directory:${directory.key}`, request({
+          kind: "directory",
+          directoryKey: directory.key,
+          roots: "unpinned",
+          ...(hasSettled ? { settled: "exclude" as const } : {}),
+          ...(hasSnoozed ? { snoozed: "exclude" as const } : {}),
+        }));
+      }
+      if (hasSnoozed && directorySnoozedOpen(directory, params.snoozedExpandedByKey)) {
+        demand.set(`directory-snoozed:${directory.key}`, request({
+          kind: "directory",
+          directoryKey: directory.key,
+          snoozed: "only",
+        }));
+      }
       if (hasSettled && directorySettledOpen(directory, params.settledExpandedByKey)) {
         demand.set(`directory-settled:${directory.key}`, request({ kind: "directory", directoryKey: directory.key, roots: "unpinned", settled: "only" }));
       }
@@ -168,16 +198,19 @@ export function buildNavigationWindowDemand(params: {
   }
   const settledDirectoryKeys = new Set(params.directories
     .filter((directory) => (directory.settledRootCount ?? 0) > 0).map((directory) => directory.key));
+  const snoozedDirectoryKeys = new Set(params.directories
+    .filter((directory) => (directory.snoozedRootCount ?? 0) > 0).map((directory) => directory.key));
   for (const parent of params.disclosedParents ?? []) {
     const directoryKey = params.browseMode === "directories"
       ? params.disclosedParentDirectoryKeys?.get(navigationIdentityKey(parent)) : undefined;
     if (directoryKey) {
       // The serving inventory owns this directory's mounted membership. A
       // parent's native owner can have different paths and other projects.
-      // A tray leaves out each child settled apart from it, which Settled
-      // draws; a project with nothing settled asks what it always has.
+      // A tray leaves out each child settled or snoozed apart from it; a
+      // project with neither asks what it always has.
       demand.set(`children:${navigationIdentityKey(parent)}`, request({ kind: "children", parent, directoryKey,
-        ...(settledDirectoryKeys.has(directoryKey) ? { settled: "exclude" as const } : {}) }));
+        ...(settledDirectoryKeys.has(directoryKey) ? { settled: "exclude" as const } : {}),
+        ...(snoozedDirectoryKeys.has(directoryKey) ? { snoozed: "exclude" as const } : {}) }));
       continue;
     }
     demand.set(`children:${navigationIdentityKey(parent)}`, { ...request({ kind: "children", parent }),
@@ -209,23 +242,27 @@ export function visibleDisclosedNavigationParents(params: {
   const candidates = new Map(params.disclosedParents.map((ref) => [navigationIdentityKey(ref), ref]));
   const visible = new Map<string, NavigationIdentity>();
   const pending = [...params.collectionIds].filter((id) => isLensCollectionId(id)
-    || id.startsWith("directory:") || id.startsWith("directory-pins:") || id.startsWith("directory-settled:") || id.startsWith("drafts:"))
+    || id.startsWith("directory:") || id.startsWith("directory-pins:")
+    || id.startsWith("directory-snoozed:") || id.startsWith("directory-settled:") || id.startsWith("drafts:"))
     .map((id) => ({ id, directoryKey: id.startsWith("directory-pins:") ? id.slice("directory-pins:".length)
+      : id.startsWith("directory-snoozed:") ? id.slice("directory-snoozed:".length)
       : id.startsWith("directory-settled:") ? id.slice("directory-settled:".length)
       : id.startsWith("directory:") ? id.slice("directory:".length) : undefined }));
   // Directory presentation admits an exact selected pin outside its page,
-  // and retains an unpinned or settled selected root while its section is
-  // closed. Those roots need child demand even though no collection page
-  // contains them. An open section still owns its visible membership.
+  // and retains an unpinned, snoozed, or settled selected root while its
+  // section is closed. Those roots need child demand even though no collection
+  // page contains them. An open section still owns its visible membership.
   const selected = params.selectionAncestry !== undefined ? params.selectionAncestry
     : params.pages.get("selected-viewer-mount") ?? params.pages.get("selected-context");
   const selectedRoot = selected?.entries.find((entry) => entry.placement.kind === "root");
   if (selectedRoot && selected?.selectionDirectory
     && pending.some(({ id }) => id === `directory-pins:${selected.selectionDirectory!.key}`)
-    && (selectedRoot.row.pinnedRank !== undefined
+    && ((selectedRoot.row.pinnedRank !== undefined && selectedRoot.row.snoozedUntil === undefined)
       || (selectedRoot.row.settledAt !== undefined
         ? !pending.some(({ id }) => id === `directory-settled:${selected.selectionDirectory!.key}`)
-        : !pending.some(({ id }) => id === `directory:${selected.selectionDirectory!.key}`)))) {
+        : selectedRoot.row.snoozedUntil !== undefined
+          ? !pending.some(({ id }) => id === `directory-snoozed:${selected.selectionDirectory!.key}`)
+          : !pending.some(({ id }) => id === `directory:${selected.selectionDirectory!.key}`)))) {
     const key = navigationIdentityKey(selectedRoot.row.ref);
     const parent = candidates.get(key);
     if (parent && selectedRoot.row.ordinaryChildCount > 0) {
@@ -270,7 +307,7 @@ export function addVisibleMountedOwnerDemand(params: {
   for (const [id, request] of params.demand) {
     if (request.federationTarget?.scope === "remote"
       || !(isLensCollectionId(id) || id.startsWith("directory:") || id.startsWith("directory-pins:")
-        || id.startsWith("directory-settled:") || id.startsWith("children:"))) continue;
+        || id.startsWith("directory-snoozed:") || id.startsWith("directory-settled:") || id.startsWith("children:"))) continue;
     for (const { row } of params.pages.get(id)?.entries ?? []) {
       const owner = row.ref.ownerInstanceId;
       // Selected context already reads this identity from its owner.

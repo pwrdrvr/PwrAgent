@@ -51,6 +51,7 @@ export const FEDERATION_BACKEND_METHODS = {
   /** Owners advertising `thread_settle_snooze`. */
   setThreadSettledV1: "backend.setThreadSettledV1",
   settleDirectoryUnpinnedV1: "backend.settleDirectoryUnpinnedV1",
+  setThreadSnoozeV1: "backend.setThreadSnoozeV1",
   reorderThreadPins: "backend.reorderThreadPins",
   setDirectoryPin: "backend.setDirectoryPin",
   reorderDirectoryPins: "backend.reorderDirectoryPins",
@@ -229,6 +230,7 @@ export const FEDERATION_BACKEND_METHOD_CAPABILITIES: Record<
   // Settle files a thread away and marks it read, as Mark Read and Unpin do.
   [FEDERATION_BACKEND_METHODS.setThreadSettledV1]: "thread_navigation",
   [FEDERATION_BACKEND_METHODS.settleDirectoryUnpinnedV1]: "thread_navigation",
+  [FEDERATION_BACKEND_METHODS.setThreadSnoozeV1]: "thread_navigation",
   [FEDERATION_BACKEND_METHODS.reorderThreadPins]: "thread_navigation",
   [FEDERATION_BACKEND_METHODS.setDirectoryPin]: "thread_navigation",
   [FEDERATION_BACKEND_METHODS.reorderDirectoryPins]: "thread_navigation",
@@ -418,6 +420,7 @@ export const FEDERATION_BACKEND_CONTAINED_DECISIONS = {
   [FEDERATION_BACKEND_METHODS.setThreadPin]: "deny",
   [FEDERATION_BACKEND_METHODS.setThreadSettledV1]: "deny",
   [FEDERATION_BACKEND_METHODS.settleDirectoryUnpinnedV1]: "deny",
+  [FEDERATION_BACKEND_METHODS.setThreadSnoozeV1]: "deny",
   [FEDERATION_BACKEND_METHODS.reorderThreadPins]: "deny",
   [FEDERATION_BACKEND_METHODS.setDirectoryPin]: "deny",
   [FEDERATION_BACKEND_METHODS.reorderDirectoryPins]: "deny",

@@ -489,6 +489,8 @@ export const NAVIGATION_SET_THREAD_SETTLED_CHANNEL =
   "navigation:set-thread-settled";
 export const NAVIGATION_SETTLE_DIRECTORY_UNPINNED_CHANNEL =
   "navigation:settle-directory-unpinned";
+export const NAVIGATION_SET_THREAD_SNOOZE_CHANNEL =
+  "navigation:set-thread-snooze";
 export const AGENT_MEMORY_CHANNEL = "agent-memory:access";
 export const AGENT_PRESETS_CHANNEL = "agent-presets:manage";
 export const NAVIGATION_SET_THREAD_AGENT_CHANNEL =

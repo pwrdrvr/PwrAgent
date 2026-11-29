@@ -1277,6 +1277,7 @@ async function buildLocalNavigationQueryIndex(params: {
         ? { state: "degraded", failedProviders: 1 }
         : { state: "complete" };
   return { ...projects, threads: registry.withNavigationSubAgentActivity(threads), inputRequestThreadKeys: registry.getNavigationInputRequestThreadKeys(),
+    evaluatedAt: Date.now(),
     coverage,
   };
 }
@@ -1558,6 +1559,7 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
         seedJoin = { version, joinedAt: now, expiresAt, workspaceRoots, threads: projected.threads, aliases, joined };
       }
       return { ...directories, threads: applySidebarStackRows(registry, backend, threads), coverage,
+        evaluatedAt: Date.now(),
         inputRequestThreadKeys: registry.getNavigationInputRequestThreadKeys() };
     }),
     releaseSeedJoin: () => { seedJoin = undefined; },

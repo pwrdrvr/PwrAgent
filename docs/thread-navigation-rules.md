@@ -229,6 +229,37 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     Without both, a peer's rows offer no Settle and its projects draw no
     Settled section. Requests are new `backend.setThreadSettledV1` and
     `backend.settleDirectoryUnpinnedV1` methods; contained peers are denied.
+- **Snooze** (`snoozedUntil` and `snoozedAt`, epoch ms) is owner-held per-thread
+  metadata alongside `pinnedRank` and `settledAt`. Upgrade writes nothing.
+  - Distinct from **Continue After** and **Waiting for** (which wait on events):
+    Snooze hides a thread until a wall-clock time (`now >= snoozedUntil`).
+  - **Pin kept and restored**: Snooze never clears `pinnedRank`. While snoozed
+    (`now < snoozedUntil`), a pinned thread moves into the project's Snoozed
+    section; on wake (`now >= snoozedUntil`) or explicit Unsnooze, it restores
+    its exact `pinnedRank` slot. Settling a snoozed thread clears its snooze;
+    snoozing a settled thread clears `settledAt`.
+  - **Zero-write wake**: waking writes nothing to SQLite. A thread is awake once
+    `now >= snoozedUntil`, and shows a **Woke** marker while `seenAt < snoozedUntil`
+    (cleared when the operator views the thread or marks it read). One renderer
+    clock (`useSnoozeWakeClock`) schedules at most one timer for the earliest
+    upcoming wake across all projects and threads; no per-thread timers and no
+    periodic database writes.
+  - **Un-snooze**: only an operator reply (desktop or federation interactive
+    reply, not an agent turn, approval, automation, scheduled action, or
+    messaging event) un-snoozes early, along with any snoozed ancestor.
+  - **Attention**: snoozed threads leave Attention except for approvals,
+    questions, and turn failures that occurred during the snooze (`>= snoozedAt`
+    and `> lastSeenAt`).
+  - **Snoozed section**: per project, between **Unpinned** and **Settled**,
+    drawn only when the project has actively snoozed threads, folded by default
+    (viewer setting `snoozedCollapsed`, absent means folded). Uses the Unpinned
+    divider primitive, sticks top and bottom (Unpinned above Snoozed above
+    Settled), and displays the earliest upcoming wake time in its header.
+    Pages as `directory-snoozed:<key>` (`snoozed: "only"`); pins, Unpinned,
+    and child trays ask `snoozed: "exclude"` only when the project has snoozed
+    threads.
+  - **Federation**: shares `thread_settle_snooze` plus `thread_navigation`
+    grant, using `backend.setThreadSnoozeV1` (contained peers denied).
 - Project folders, sub-threads, and pins all use one pointer drag:
   a 4px lift, the tilted held card, the dimmed source, Escape to cancel.
   Never native HTML drag (see `pointer-reorder-drag.ts`).
