@@ -484,6 +484,27 @@ test("status dots dip from one shared timer and leave offscreen dots still", asy
     expect(pulseStarts.every((iterations) => iterations === 1)).toBe(true);
     expect(pulses.animations.some(([, , , infinite]) => infinite)).toBe(false);
 
+    // Start the former CSS loop while the dots are still onscreen so Chromium
+    // commits its compositor opacity animations before moving them offscreen.
+    // Starting an opacity loop on already-offscreen elements lets Chromium cull
+    // compositor promotion and throttle BeginFrame wakes on macOS CI.
+    await app.window.evaluate(() => {
+      const style = document.createElement("style");
+      style.id = "former-blink";
+      style.textContent = `@keyframes former-status-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+        .status-dot--blink { animation: former-status-blink 1.6s ease-in-out infinite; }`;
+      document.head.append(style);
+    });
+    await expect.poll(() => dots.evaluateAll(async (elements) => {
+      const loops = elements.flatMap((element) => element.getAnimations())
+        .filter((animation) => animation instanceof CSSAnimation
+          && animation.animationName === "former-status-blink");
+      await Promise.all(loops.map((animation) => animation.ready));
+      return loops.filter((animation) => animation.playState === "running").length;
+    })).toBe(6);
+    await app.window.evaluate(() => new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+
     // Move both versions of the dots offscreen in the same renderer. The
     // former CSS loop is the positive control for unnecessary frame wakes.
     await app.window.evaluate(() => {
@@ -493,29 +514,24 @@ test("status dots dip from one shared timer and leave offscreen dots still", asy
     });
     await expect.poll(() => dots.evaluateAll((elements) =>
       elements.every((element) => element.getBoundingClientRect().bottom < 0))).toBe(true);
-    // Wait out any dip that started before the move, using the actual animation.
+    await app.window.evaluate(() => new Promise<void>((resolve) =>
+      requestAnimationFrame(() => resolve())));
+    const formerOffscreen = await capture(3);
+
+    // Remove the former CSS loop and wait out any dip that started before the
+    // move, using the actual animations, before measuring the shared timer.
+    await app.window.evaluate(() => document.getElementById("former-blink")!.remove());
+    await expect.poll(() => dots.evaluateAll((elements) =>
+      elements.flatMap((element) => element.getAnimations())
+        .filter((animation) => animation instanceof CSSAnimation
+          && animation.animationName === "former-status-blink").length)).toBe(0);
     await app.window.evaluate(async () => {
       await Promise.all(document.getAnimations()
         .filter((animation) => animation.id === "status-blink")
         .map((animation) => animation.finished));
+      await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
     });
     const pulsesOffscreen = await capture(5);
-    await app.window.evaluate(() => {
-      const style = document.createElement("style");
-      style.textContent = `@keyframes former-status-blink { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
-        .status-dot--blink { animation: former-status-blink 1.6s ease-in-out infinite; }`;
-      document.head.append(style);
-    });
-    // The stylesheet is inserted before the browser starts its animations.
-    // Flush style and wait for the positive control to start before tracing.
-    await expect.poll(() => dots.evaluateAll(async (elements) => {
-      const loops = elements.flatMap((element) => element.getAnimations())
-        .filter((animation) => animation instanceof CSSAnimation
-          && animation.animationName === "former-status-blink");
-      await Promise.all(loops.map((animation) => animation.ready));
-      return loops.filter((animation) => animation.playState === "running").length;
-    })).toBe(6);
-    const formerOffscreen = await capture(3);
 
     console.log(JSON.stringify({ statusPulseFramesPerSecond: {
       still, pulses, formerOffscreen, pulsesOffscreen,
