@@ -1,4 +1,5 @@
 import type {
+  BackendAcpAuthMethod,
   BackendAcpRuntimeCapabilities,
   BackendAcpRuntimeConfigOption,
   BackendAcpRuntimeConfigOptionValue,
@@ -6,6 +7,10 @@ import type {
   BackendAcpRuntimeMode,
   BackendAcpSessionRuntimeState,
 } from "@pwragent/shared/contracts/backend";
+import {
+  isV2InitializeResponse,
+  parseAcpInitializeResponse,
+} from "./acp-protocol-schemas.js";
 
 export function normalizeAcpRuntimeCapabilities(params: {
   value: unknown;
@@ -18,28 +23,59 @@ export function normalizeAcpRuntimeCapabilities(params: {
     return params.initialize;
   }
 
+  const parsedInit = params.source === "initialize" || isV2InitializeResponse(record)
+    ? parseAcpInitializeResponse(record)
+    : undefined;
   const configOptions = readConfigOptions(record.configOptions ?? record.config_options);
   const modes = readModes(record.modes);
   const models = readModels(record.models);
-  const agentCapabilities = readAgentCapabilities(
-    record.agentCapabilities ?? record.agent_capabilities ?? record.capabilities,
-    record.sessionCapabilities ?? record.session_capabilities,
-  );
-  const agentInfo = readAgentInfo(record.agentInfo ?? record.agent_info);
+  const agentCapabilities = parsedInit
+    ? {
+        ...parsedInit.agentCapabilities,
+        raw: asRecord(
+          record.agentCapabilities
+          ?? record.agent_capabilities
+          ?? record.capabilities
+          ?? record.sessionCapabilities
+          ?? record.session_capabilities,
+        ) ?? record,
+      }
+    : readAgentCapabilities(
+        record.agentCapabilities ?? record.agent_capabilities ?? record.capabilities,
+        record.sessionCapabilities ?? record.session_capabilities,
+      );
+  const agentInfo = parsedInit?.agentInfo ?? readAgentInfo(record.agentInfo ?? record.agent_info ?? record.info);
   const protocolVersion =
-    typeof record.protocolVersion === "number"
+    parsedInit?.protocolVersion
+    ?? (typeof record.protocolVersion === "number"
       ? record.protocolVersion
       : typeof record.protocol_version === "number"
         ? record.protocol_version
-      : params.initialize?.protocolVersion;
+        : params.initialize?.protocolVersion);
+  const protocolGeneration =
+    parsedInit?.protocolGeneration ?? params.initialize?.protocolGeneration;
+  const authMethods: BackendAcpAuthMethod[] | undefined = parsedInit?.authMethods.length
+    ? parsedInit.authMethods.map((method) => {
+        const envKeys = method.env ? Object.keys(method.env) : undefined;
+        return {
+          id: method.id,
+          name: method.name,
+          ...(method.description ? { description: method.description } : {}),
+          ...(method.type ? { type: method.type } : {}),
+          ...(method.args ? { args: method.args } : {}),
+          ...(envKeys?.length ? { envKeys } : {}),
+        };
+      })
+    : params.initialize?.authMethods;
 
   const hasRuntimeData =
-    configOptions.length > 0 ||
-    Boolean(modes) ||
-    Boolean(models) ||
-    Boolean(agentCapabilities) ||
-    Boolean(agentInfo) ||
-    typeof protocolVersion === "number";
+    configOptions.length > 0
+    || Boolean(modes)
+    || Boolean(models)
+    || Boolean(agentCapabilities)
+    || Boolean(agentInfo)
+    || Boolean(authMethods?.length)
+    || typeof protocolVersion === "number";
 
   if (!hasRuntimeData && !params.initialize) {
     return undefined;
@@ -52,6 +88,7 @@ export function normalizeAcpRuntimeCapabilities(params: {
     checkedAt: params.now,
     source: params.source,
     ...(typeof protocolVersion === "number" ? { protocolVersion } : {}),
+    ...(protocolGeneration !== undefined ? { protocolGeneration } : {}),
     ...(agentInfo ?? params.initialize?.agentInfo
       ? { agentInfo: { ...params.initialize?.agentInfo, ...agentInfo } }
       : {}),
@@ -60,9 +97,18 @@ export function normalizeAcpRuntimeCapabilities(params: {
           agentCapabilities: {
             ...params.initialize?.agentCapabilities,
             ...agentCapabilities,
+            ...(params.initialize?.agentCapabilities?.session || agentCapabilities?.session
+              ? {
+                  session: {
+                    ...params.initialize?.agentCapabilities?.session,
+                    ...agentCapabilities?.session,
+                  },
+                }
+              : {}),
           },
         }
       : {}),
+    ...(authMethods?.length ? { authMethods } : {}),
     ...(configOptions.length > 0
       ? { configOptions }
       : params.initialize?.configOptions
@@ -150,6 +196,54 @@ export function acpRuntimeSupportsSessionHistoryReplay(
   capabilities: BackendAcpRuntimeCapabilities | undefined,
 ): boolean {
   return capabilities?.agentCapabilities?.sessionHistoryReplay === true;
+}
+
+export function acpRuntimeSupportsSessionResume(
+  capabilities: BackendAcpRuntimeCapabilities | undefined,
+): boolean {
+  return capabilities?.agentCapabilities?.session?.resume === true;
+}
+
+export function acpRuntimeSupportsSessionFork(
+  capabilities: BackendAcpRuntimeCapabilities | undefined,
+): boolean {
+  return capabilities?.agentCapabilities?.session?.fork === true;
+}
+
+export function acpRuntimeSupportsSessionDelete(
+  capabilities: BackendAcpRuntimeCapabilities | undefined,
+): boolean {
+  return capabilities?.agentCapabilities?.session?.delete === true;
+}
+
+export function acpRuntimeSupportsAdditionalDirectories(
+  capabilities: BackendAcpRuntimeCapabilities | undefined,
+): boolean {
+  return capabilities?.agentCapabilities?.session?.additionalDirectories === true;
+}
+
+export function acpRuntimeSupportsAcpMcp(
+  capabilities: BackendAcpRuntimeCapabilities | undefined,
+): boolean {
+  return capabilities?.agentCapabilities?.mcp?.acp === true;
+}
+
+export function acpRuntimeSupportsLogout(
+  capabilities: BackendAcpRuntimeCapabilities | undefined,
+): boolean {
+  return capabilities?.agentCapabilities?.auth?.logout === true;
+}
+
+export function acpRuntimeSupportsAudioPrompt(
+  capabilities: BackendAcpRuntimeCapabilities | undefined,
+): boolean {
+  return capabilities?.agentCapabilities?.prompt?.audio === true;
+}
+
+export function acpRuntimeSupportsProviders(
+  capabilities: BackendAcpRuntimeCapabilities | undefined,
+): boolean {
+  return capabilities?.agentCapabilities?.providers === true;
 }
 
 export function acpSessionRuntimeStateFromUpdate(

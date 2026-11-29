@@ -49,6 +49,41 @@ export const DEFAULT_ACP_AGENT_ALLOWLIST: AcpAgentAllowlistRule[] = [
     registryId: "qwen",
     distributionKinds: ["local"],
   },
+  {
+    id: "registry-opencode",
+    registryId: "opencode",
+    distributionKinds: ["binary", "npx"],
+    allowedPackageNames: ["opencode-ai", "@opencode-ai/cli"],
+    allowedArchiveHosts: ["github.com", "objects.githubusercontent.com"],
+  },
+  {
+    id: "registry-cursor",
+    registryId: "cursor",
+    distributionKinds: ["binary", "npx"],
+    allowedPackageNames: ["@cursor/acp", "cursor-agent"],
+    allowedArchiveHosts: ["github.com", "downloads.cursor.com"],
+  },
+  {
+    id: "registry-github-copilot-cli",
+    registryId: "github-copilot-cli",
+    distributionKinds: ["npx", "binary"],
+    allowedPackageNames: ["@github/copilot", "@github/copilot-cli"],
+    allowedArchiveHosts: ["github.com", "objects.githubusercontent.com"],
+  },
+  {
+    id: "registry-kiro",
+    registryId: "kiro",
+    distributionKinds: ["binary", "npx"],
+    allowedPackageNames: ["@kiro/cli", "kiro-cli"],
+    allowedArchiveHosts: ["github.com", "desktop-release.q.us-east-1.amazonaws.com"],
+  },
+  {
+    id: "registry-hermes",
+    registryId: "hermes",
+    distributionKinds: ["uvx", "binary"],
+    allowedPackageNames: ["hermes-agent"],
+    allowedArchiveHosts: ["github.com", "objects.githubusercontent.com"],
+  },
 ];
 
 export class AcpAgentAllowlist {
@@ -195,8 +230,10 @@ function distributionSourceAllowed(
 ): boolean {
   if (distribution.kind === "npx" || distribution.kind === "uvx") {
     return (
-      !rule.allowedPackageNames ||
-      rule.allowedPackageNames.includes(distribution.packageName)
+      !rule.allowedPackageNames
+      || rule.allowedPackageNames.some((allowed) =>
+        matchesAllowedPackageName(distribution.packageName, allowed),
+      )
     );
   }
 
@@ -213,6 +250,26 @@ function distributionSourceAllowed(
   } catch {
     return false;
   }
+}
+
+/**
+ * Match either an exact package specifier (`@scope/pkg@1.2.3`) or a versionless
+ * package name (`@scope/pkg` matching `@scope/pkg` or `@scope/pkg@1.2.3` /
+ * `pkg==1.2.3`).
+ */
+function matchesAllowedPackageName(packageName: string, allowed: string): boolean {
+  if (packageName === allowed) {
+    return true;
+  }
+  const hasExplicitVersion =
+    allowed.includes("==")
+    || (allowed.startsWith("@")
+      ? allowed.indexOf("@", 1) !== -1
+      : allowed.includes("@"));
+  if (hasExplicitVersion) {
+    return false;
+  }
+  return packageName.startsWith(`${allowed}@`) || packageName.startsWith(`${allowed}==`);
 }
 
 function isGplFamilyLicense(license: string | undefined): boolean {

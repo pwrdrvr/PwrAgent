@@ -1,0 +1,16 @@
+{
+  "entries": [
+    {
+      "scenario": "compaction-and-resume",
+      "provider": "codex",
+      "field": "entryTypes",
+      "reason": "Codex extractThreadEntries does not project contextCompaction items into thread/read activity rows (unlike Claude, ACP v1, and ACP v2)."
+    },
+    {
+      "scenario": "compaction-and-resume",
+      "provider": "codex",
+      "field": "activityStatuses",
+      "reason": "Codex extractThreadEntries does not project contextCompaction items into thread/read activity rows (unlike Claude, ACP v1, and ACP v2)."
+    }
+  ]
+}
