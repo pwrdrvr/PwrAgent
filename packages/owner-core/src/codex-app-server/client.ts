@@ -4573,6 +4573,8 @@ function isActivityItemType(itemType: string | undefined): boolean {
   );
 }
 
+const MAX_COMPACTION_DETAIL_LABEL_CHARS = 4_000;
+
 function extractContextCompactionItemFromReplayItem(
   item: Record<string, unknown>
 ): Record<string, unknown> | undefined {
@@ -4590,6 +4592,11 @@ function extractContextCompactionItemFromReplayItem(
     }
 
     return {
+      ...(pickString(item, ["status"]) ? { status: item.status } : {}),
+      ...(item.error !== undefined ? { error: item.error } : {}),
+      ...(pickString(item, ["summary"]) ? { summary: item.summary } : {}),
+      ...(pickString(item, ["message"]) ? { message: item.message } : {}),
+      ...(pickString(item, ["text"]) ? { text: item.text } : {}),
       ...nestedItem,
       id:
         pickString(nestedItem, ["id", "itemId", "item_id"]) ??
@@ -4600,16 +4607,56 @@ function extractContextCompactionItemFromReplayItem(
   return undefined;
 }
 
+function normalizeContextCompactionStatus(
+  value: string | undefined
+): AppServerThreadActivityStatus {
+  const normalized = value?.trim().replace(/[-_\s]/g, "").toLowerCase();
+  if (normalized === "inprogress" || normalized === "running" || normalized === "started") {
+    return "in_progress";
+  }
+  if (normalized === "failed" || normalized === "error") {
+    return "failed";
+  }
+  if (
+    normalized === "cancelled" ||
+    normalized === "canceled" ||
+    normalized === "interrupted" ||
+    normalized === "aborted"
+  ) {
+    return "cancelled";
+  }
+  return "completed";
+}
+
+function allocateUniqueEntryId(
+  baseId: string,
+  usedEntryIds: Set<string>,
+  nextIdSuffixByBase: Map<string, number>
+): string {
+  if (!usedEntryIds.has(baseId)) {
+    usedEntryIds.add(baseId);
+    return baseId;
+  }
+  let suffix = nextIdSuffixByBase.get(baseId) ?? 2;
+  let candidate = `${baseId}-${suffix}`;
+  while (usedEntryIds.has(candidate)) {
+    suffix += 1;
+    candidate = `${baseId}-${suffix}`;
+  }
+  nextIdSuffixByBase.set(baseId, suffix + 1);
+  usedEntryIds.add(candidate);
+  return candidate;
+}
+
 function summarizeContextCompactionActivity(
   item: Record<string, unknown>,
   createdAt?: number,
   turn?: AppServerThreadTurnMetadata,
-  fallbackIndex = 1
+  fallbackIndex = 1,
+  usedEntryIds?: Set<string>,
+  nextIdSuffixByBase?: Map<string, number>
 ): AppServerThreadActivityEntry {
-  const rawStatus = pickString(item, ["status"])?.trim().toLowerCase();
-  const status: AppServerThreadActivityStatus =
-    normalizeActivityStatus(rawStatus) ??
-    (rawStatus === "canceled" || rawStatus === "interrupted" ? "cancelled" : "completed");
+  const status = normalizeContextCompactionStatus(pickString(item, ["status"]));
   const summary =
     status === "completed"
       ? "Compacted context"
@@ -4619,16 +4666,20 @@ function summarizeContextCompactionActivity(
           ? "Context compaction stopped"
           : "Compacting context";
   const rawId = pickString(item, ["id", "itemId", "item_id"]);
-  const id = rawId
+  const baseId = rawId
     ? `context-compaction-${rawId}`
     : `context-compaction-${turn?.id ? `${turn.id}-` : ""}${fallbackIndex}`;
+  const id =
+    usedEntryIds && nextIdSuffixByBase
+      ? allocateUniqueEntryId(baseId, usedEntryIds, nextIdSuffixByBase)
+      : baseId;
   const errorText =
     status === "failed"
       ? pickString(item, ["error"]) ??
         pickString(asRecord(item.error) ?? {}, ["message", "text"])
       : undefined;
   const detailText = pickString(item, ["summary", "message", "text"]);
-  const label =
+  const rawLabel =
     errorText ??
     detailText ??
     (status === "completed"
@@ -4638,6 +4689,7 @@ function summarizeContextCompactionActivity(
         : status === "cancelled"
           ? "Context compaction stopped"
           : "Summarizing conversation history");
+  const label = truncateActivityText(rawLabel, MAX_COMPACTION_DETAIL_LABEL_CHARS);
   const entryCreatedAt = createdAt ?? timestampFromRecord(item);
 
   return {
@@ -5899,6 +5951,12 @@ function extractThreadEntries(
   }
 
   const entries: AppServerThreadEntry[] = [];
+  const usedEntryIds = new Set<string>();
+  const nextIdSuffixByBase = new Map<string, number>();
+  const pushEntry = (entry: AppServerThreadEntry): void => {
+    usedEntryIds.add(entry.id);
+    entries.push(entry);
+  };
   const nativeReviewTurnIds = collectNativeReviewTurnIds(turns);
 
   for (const turn of turns) {
@@ -5944,7 +6002,7 @@ function extractThreadEntries(
       pendingActivityById.clear();
       pendingActivityCreatedAt = undefined;
       if (activity) {
-        entries.push(activity);
+        pushEntry(activity);
       }
     };
 
@@ -5974,7 +6032,7 @@ function extractThreadEntries(
           (role === "assistant"
             ? phase === "final" ? turnMetadata?.completedAt : undefined
             : isOpeningPrompt ? createdAt : undefined);
-        entries.push({
+        pushEntry({
           type: "message",
           id:
             pickString(item, ["id", "messageId", "message_id", "itemId", "item_id"]) ??
@@ -5998,7 +6056,7 @@ function extractThreadEntries(
         });
         if (reasoningEntry && hasReasoningEntryText(reasoningEntry)) {
           flushActivityItems();
-          entries.push(reasoningEntry);
+          pushEntry(reasoningEntry);
         }
         continue;
       }
@@ -6006,7 +6064,7 @@ function extractThreadEntries(
       const planEntry = extractPlanEntryFromItem(item, itemCreatedAt, turnMetadata);
       if (planEntry) {
         flushActivityItems();
-        entries.push(planEntry);
+        pushEntry(planEntry);
         continue;
       }
 
@@ -6026,7 +6084,7 @@ function extractThreadEntries(
                 })
               )
             : undefined;
-        entries.push(
+        pushEntry(
           assistantReviewText
             ? {
                 ...reviewEntry,
@@ -6049,19 +6107,21 @@ function extractThreadEntries(
       );
       if (tokenUsageActivity) {
         flushActivityItems();
-        entries.push(tokenUsageActivity);
+        pushEntry(tokenUsageActivity);
         continue;
       }
 
       const compactionItem = extractContextCompactionItemFromReplayItem(item);
       if (compactionItem) {
         flushActivityItems();
-        entries.push(
+        pushEntry(
           summarizeContextCompactionActivity(
             compactionItem,
             itemCreatedAt,
             turnMetadata,
-            entries.length + 1
+            turnMetadata?.id ? itemIndex + 1 : entries.length + 1,
+            usedEntryIds,
+            nextIdSuffixByBase
           )
         );
         continue;
@@ -6112,7 +6172,7 @@ function extractThreadEntries(
         })
       : undefined;
     if (blockEntry) {
-      entries.push(blockEntry);
+      pushEntry(blockEntry);
     }
   }
 

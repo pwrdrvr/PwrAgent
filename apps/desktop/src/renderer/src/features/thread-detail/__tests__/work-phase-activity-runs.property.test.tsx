@@ -201,6 +201,20 @@ describe("activities that keep their header", () => {
       summary: "Thread repair succeeded",
       details: [{ id: "d", kind: "read", label: "Removed 2 invalid message ids" }],
     })).toBe(false);
+    // Compaction and provider notice rows keep their header even if their
+    // detail text begins with an exploration verb such as "Read ...".
+    for (const id of [
+      "context-compaction-c-1",
+      "acp-compaction:session-1:cmp-1",
+      "notice:uuid-1",
+    ]) {
+      expect(isRunnableToolActivity({
+        ...base,
+        id,
+        summary: "Compacted context",
+        details: [{ id: `${id}:detail`, kind: "read", label: "Read earlier messages and summarized context" }],
+      })).toBe(false);
+    }
     for (const rawCommand of [
       "pwragent.read_thread",
       "mcp__pwragent__watch_thread_pull_request",

@@ -63,6 +63,11 @@ export function isRunnableToolActivity(
     // call, it would turn into a collapsed header at the second and hide
     // the row being read.
     || entry.id.startsWith("live-tools-")
+    // Compaction and provider notices keep their own header regardless of
+    // summary text so they never collapse into a tool-call run.
+    || entry.id.startsWith("context-compaction-")
+    || entry.id.startsWith("acp-compaction:")
+    || entry.id.startsWith("notice:")
   ) {
     return false;
   }
