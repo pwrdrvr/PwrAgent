@@ -54,13 +54,13 @@ export const DEFAULT_AUTO_COMPACTION_PERCENT = 80;
 export const AUTO_COMPACTION_REARM_RATIO = 0.9;
 
 /**
- * Gemini models: a 512k budget, compacting at 80% (409,600 tokens).
- * Antigravity reports a 1,048,576-token window for Gemini 4 Neon and has no
- * setting for when it compacts; answers degrade well before that.
+ * Gemini models on Antigravity: a 512k budget, compacting at 80% (409,600
+ * tokens). Antigravity reports a 1,048,576-token window for Gemini 4 Neon and
+ * has no setting for when it compacts; answers degrade well before that.
  */
 export const BUILTIN_AUTO_COMPACTION_RULES: readonly DesktopAutoCompactionRule[] = [
   {
-    provider: AUTO_COMPACTION_ALL,
+    provider: "acp:antigravity",
     model: "gemini-*",
     enabled: true,
     contextWindowTokens: 512_000,

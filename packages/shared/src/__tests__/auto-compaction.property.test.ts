@@ -35,24 +35,36 @@ describe("auto-compaction rules", () => {
     })).toBeUndefined();
   });
 
+  it("does not apply the Antigravity built-in default to other providers", () => {
+    for (const backend of ["codex", "claude", "acp:gemini"]) {
+      expect(resolveAutoCompactionThreshold({
+        rules: effectiveAutoCompactionRules(undefined),
+        backend,
+        model: "gemini-4-neon-high",
+        reportedContextWindow: 1_048_576,
+      })).toBeUndefined();
+    }
+  });
+
   it("lets a saved rule with the default's key turn the default off", () => {
-    const rules = effectiveAutoCompactionRules([{ provider: "*", model: "gemini-*", enabled: false }]);
+    const rules = effectiveAutoCompactionRules([{ provider: "acp:antigravity", model: "gemini-*", enabled: false }]);
     expect(rules).toHaveLength(1);
     expect(rules[0]).toMatchObject({ source: "settings", overridesBuiltin: true, enabled: false });
     expect(resolveAutoCompactionThreshold({
-      rules, backend: "acp:gemini", model: "gemini-3-pro", reportedContextWindow: 1_000_000,
+      rules, backend: "acp:antigravity", model: "gemini-3-pro", reportedContextWindow: 1_000_000,
     })).toBeUndefined();
   });
 
   it("prefers a rule for this provider over one for every provider", () => {
     const rules = effectiveAutoCompactionRules([
-      { provider: "acp:antigravity", model: "gemini-*", enabled: true, contextWindowTokens: 300_000 },
+      { provider: "*", model: "gpt-*", enabled: true, contextWindowTokens: 512_000 },
+      { provider: "codex", model: "gpt-*", enabled: true, contextWindowTokens: 300_000 },
     ]);
     expect(resolveAutoCompactionThreshold({
-      rules, backend: "acp:antigravity", model: "gemini-4-neon", reportedContextWindow: 1_048_576,
+      rules, backend: "codex", model: "gpt-5.4", reportedContextWindow: 1_048_576,
     })?.effectiveContextWindow).toBe(300_000);
     expect(resolveAutoCompactionThreshold({
-      rules, backend: "acp:gemini", model: "gemini-4-neon", reportedContextWindow: 1_048_576,
+      rules, backend: "acp:opencode", model: "gpt-5.4", reportedContextWindow: 1_048_576,
     })?.effectiveContextWindow).toBe(512_000);
   });
 
