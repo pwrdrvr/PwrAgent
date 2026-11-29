@@ -80,7 +80,6 @@ export class OperatorRequestService {
     }
     this.requestSignature = "";
     this.openQuestionThreadKeysCache = undefined;
-    this.refreshOpenQuestionThreadKeys();
     this.syncRequests();
     this.unsubscribe = this.registry.onEvent((event) => {
       this.handleEvent(event);
