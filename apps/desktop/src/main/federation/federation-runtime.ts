@@ -1012,6 +1012,12 @@ export function federationEventClassForMethod(
   if (method === "thread/subAgentActivity/updated") {
     return "navigation";
   }
+  // Backend capability refreshes carry only `{ backend }` and let remote
+  // viewers refresh composer/sidebar backend catalogs without invalidating
+  // thread collections.
+  if (method === "backend/acpRuntimeCapabilities/updated") {
+    return "navigation";
+  }
   if (method === NAVIGATION_DIRECTORY_SET_CHANGED_METHOD) {
     return "directory_set";
   }

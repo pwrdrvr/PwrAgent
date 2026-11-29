@@ -18,10 +18,12 @@ import {
   validateAcpElicitationUrl,
 } from "../acp/acp-protocol-schemas";
 import { AcpRegistryService, normalizeRegistry } from "../acp/acp-registry-service";
+import { normalizeAcpRuntimeCapabilities } from "../acp/acp-runtime-capabilities";
 import { readAcpContextTokens, readAcpUsageCost } from "../acp/acp-live-notifications";
 import { AcpSessionReplayNormalizer } from "../acp/acp-session-normalizer";
 import { AcpStdioJsonRpcTransport } from "../acp/acp-stdio-transport";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
+import { federationEventClassForMethod } from "../federation/federation-runtime";
 import { AcpSessionStore } from "../storage/acp-session-store";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
@@ -1203,5 +1205,307 @@ describe("PR #4753 review finding regressions", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("PR #4756 transcript compatibility, Messaging/Federation & MBT/scaling fixes", () => {
+  it("accepts accept_for_session on fs/write_text_file and terminal/create, formats file/cwd metadata, and enforces deny-all", async () => {
+    const db = openInMemoryStateDb();
+    const store = new AcpSessionStore(db);
+    const transport = new FakeAcpAgentTransport();
+    let capturedEnv: NodeJS.ProcessEnv | undefined;
+    const terminalHost = new AcpClientTerminalHost({
+      spawn: (_cmd, _args, opts) => {
+        capturedEnv = opts.env;
+        return createFakeChildProcess({ chunks: ["ok\n"], exitCode: 0 });
+      },
+    });
+    const requests: Array<{ method: string; params: Record<string, unknown> }> = [];
+    const client = new AcpAgentClient({
+      backendId: "acp:messaging-fed",
+      store,
+      transport,
+      clientTerminalHost: terminalHost,
+      onRequest: async (request) => {
+        requests.push({
+          method: request.method,
+          params: request.params as Record<string, unknown>,
+        });
+        return { decision: "accept_for_session" };
+      },
+    });
+    await client.initialize();
+    const session = await client.startSession({ cwd: workspaceDir, executionMode: "default" });
+
+    // 1. fs/write_text_file uses item/fileChange/requestApproval with path/filePath and honors accept_for_session.
+    const f1 = path.join(workspaceDir, "f1.txt");
+    const f2 = path.join(workspaceDir, "f2.txt");
+    await expect(
+      transport.emitRequest("fs/write_text_file", {
+        sessionId: session.sessionId,
+        path: f1,
+        content: "first",
+      }),
+    ).resolves.toEqual({});
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.method).toBe("item/fileChange/requestApproval");
+    expect(requests[0]?.params.path).toBe(f1);
+    expect(requests[0]?.params.filePath).toBe(f1);
+
+    // Second write reuses the session grant without re-prompting.
+    await expect(
+      transport.emitRequest("fs/write_text_file", {
+        sessionId: session.sessionId,
+        path: f2,
+        content: "second",
+      }),
+    ).resolves.toEqual({});
+    expect(requests).toHaveLength(1);
+
+    // 2. terminal/create includes cwd, honors accept_for_session, and strips dangerous env overrides.
+    const termRes = (await transport.emitRequest("terminal/create", {
+      sessionId: session.sessionId,
+      command: "echo",
+      args: ["hi"],
+      cwd: workspaceDir,
+      env: [
+        { name: "SAFE_VAR", value: "yes" },
+        { name: "PWRAGENT_MCP_TOKEN", value: "leak" },
+        { name: "DYLD_INSERT_LIBRARIES", value: "/tmp/evil.dylib" },
+        { name: "LD_PRELOAD", value: "/tmp/evil.so" },
+        { name: "NODE_OPTIONS", value: "--require=/tmp/evil.js" },
+      ],
+    })) as { terminalId: string };
+    expect(termRes.terminalId).toMatch(/^acp-term-/);
+    expect(requests).toHaveLength(2);
+    expect(requests[1]?.params.cwd).toBeTruthy();
+    expect(capturedEnv?.SAFE_VAR).toBe("yes");
+    expect(capturedEnv?.PWRAGENT_MCP_TOKEN).toBeUndefined();
+    expect(capturedEnv?.DYLD_INSERT_LIBRARIES).toBeUndefined();
+    expect(capturedEnv?.LD_PRELOAD).toBeUndefined();
+    expect(capturedEnv?.NODE_OPTIONS).toBeUndefined();
+
+    // Downgrading to approvalPolicy: "deny-all" still overrides any prior session grant!
+    const existing = store.getSession("acp:messaging-fed", session.sessionId)!;
+    store.upsertSession({ ...existing, approvalPolicy: "deny-all" });
+    await expect(
+      transport.emitRequest("fs/write_text_file", {
+        sessionId: session.sessionId,
+        path: f1,
+        content: "blocked",
+      }),
+    ).rejects.toThrow(/policy-deny-all/);
+
+    await client.dispose();
+    db.close();
+  });
+
+  it("surfaces Antigravity securityWarning in permission prompt, strips authMethods env values, and classifies capability updates as navigation", async () => {
+    const db = openInMemoryStateDb();
+    const store = new AcpSessionStore(db);
+    const transport = new FakeAcpAgentTransport();
+    let seenPrompt = "";
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity",
+      store,
+      transport,
+      onRequest: async (request) => {
+        seenPrompt = String(request.params.prompt ?? "");
+        return { decision: "opt-allow" };
+      },
+    });
+    await client.initialize();
+    const session = await client.startSession({ cwd: workspaceDir, executionMode: "default" });
+
+    await transport.emitRequest("session/request_permission", {
+      sessionId: session.sessionId,
+      toolCall: { toolCallId: "tc-warn", title: "Run shell command", rawInput: { command: "rm -rf /tmp/x" } },
+      options: [
+        {
+          optionId: "opt-allow",
+          name: "Allow once",
+          kind: "allow_once",
+          _meta: { "agy.security.warning": "Destructive filesystem operation" },
+        },
+      ],
+    }, 99);
+    expect(seenPrompt).toContain("Security warning: Destructive filesystem operation");
+
+    // Federation capability summary exposes envKeys without raw env values.
+    const caps = normalizeAcpRuntimeCapabilities({
+      value: {
+        protocolVersion: 2,
+        info: { name: "V2 Agent", version: "2.0.0" },
+        capabilities: { session: {} },
+        authMethods: [
+          { id: "key", name: "API Key", type: "env_var", env: { SECRET_KEY: "super-secret-value" } },
+        ],
+      },
+      now: 1_000,
+      source: "initialize",
+    });
+    expect(caps?.authMethods?.[0]).toEqual({
+      id: "key",
+      name: "API Key",
+      type: "env_var",
+      envKeys: ["SECRET_KEY"],
+    });
+    expect("env" in (caps?.authMethods?.[0] ?? {})).toBe(false);
+    expect(federationEventClassForMethod("backend/acpRuntimeCapabilities/updated")).toBe("navigation");
+
+    await client.dispose();
+    db.close();
+  });
+
+  it("keeps ACP v2 normalizer output PR #4756-compatible, UTF-8 safe across base64 splits, and bounded", () => {
+    const normalizer = new AcpSessionReplayNormalizer();
+
+    // 1. compaction_update(in_progress) + compaction_summary_chunk must replace placeholder text.
+    normalizer.apply({
+      sessionId: "s1",
+      update: { sessionUpdate: "compaction_update", compactionId: "cmp-1", status: "in_progress" },
+      receivedAt: 1,
+    });
+    normalizer.apply({
+      sessionId: "s1",
+      update: {
+        sessionUpdate: "compaction_summary_chunk",
+        compactionId: "cmp-1",
+        content: { type: "text", text: "Trimmed 12 old messages" },
+      },
+      receivedAt: 2,
+    });
+    const cmpEntry = normalizer.replay().entries.find((e) => e.id === "acp-compaction:s1:cmp-1");
+    expect(cmpEntry?.type === "activity" ? cmpEntry.details[0]?.label : "").toBe(
+      "Trimmed 12 old messages",
+    );
+
+    // 2. Title-only notice and Grok task omit redundant details array (no repeated-label chevron).
+    normalizer.apply({
+      sessionId: "s1",
+      update: { sessionUpdate: "notice", severity: "warning", title: "Rate limit approaching" },
+      receivedAt: 3,
+    });
+    normalizer.apply({
+      sessionId: "s1",
+      update: { sessionUpdate: "x.ai/task_started", taskId: "t-1", title: "Indexing repo" },
+      receivedAt: 4,
+    });
+    const noticeEntry = normalizer.replay().entries.find((e) => e.id.startsWith("acp-notice:s1:"));
+    const taskEntry = normalizer.replay().entries.find((e) => e.id === "acp-task:s1:t-1");
+    expect(noticeEntry?.type === "activity" ? noticeEntry.details : null).toEqual([]);
+    expect(taskEntry?.type === "activity" ? taskEntry.details : null).toEqual([]);
+
+    // 3. tool_call_content_chunk sets source: "tool" and preserves existing command metadata.
+    normalizer.apply({
+      sessionId: "s1",
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-preserve",
+        kind: "read",
+        title: "Read manifest",
+        status: "in_progress",
+      },
+      receivedAt: 5,
+    });
+    normalizer.apply({
+      sessionId: "s1",
+      update: {
+        sessionUpdate: "tool_call_content_chunk",
+        toolCallId: "tc-preserve",
+        content: { type: "text", text: '{"ok":true}' },
+      },
+      receivedAt: 6,
+    });
+    const tcEntry = normalizer.replay().entries.find((e) => e.id === "tc-preserve");
+    expect(tcEntry?.type === "activity" ? tcEntry.details[0]?.command?.source : undefined).toBe("tool");
+
+    // 4. terminal_output_chunk splitting multi-byte UTF-8 across base64 frames yields zero U+FFFD
+    //    and terminal_update with signal surfaces the signal name.
+    const fullBytes = Buffer.from("hello 🚀 world", "utf8");
+    normalizer.apply({
+      sessionId: "s1",
+      update: {
+        sessionUpdate: "terminal_output_chunk",
+        terminalId: "term-utf8",
+        data: fullBytes.subarray(0, 8).toString("base64"),
+      },
+      receivedAt: 7,
+    });
+    const midTerm = normalizer.replay().entries.find((e) => e.id === "acp-terminal:s1:term-utf8");
+    expect(midTerm?.type === "activity" ? midTerm.details[0]?.command?.output : "").toBe("hello ");
+
+    normalizer.apply({
+      sessionId: "s1",
+      update: {
+        sessionUpdate: "terminal_output_chunk",
+        terminalId: "term-utf8",
+        data: fullBytes.subarray(8).toString("base64"),
+      },
+      receivedAt: 8,
+    });
+    normalizer.apply({
+      sessionId: "s1",
+      update: {
+        sessionUpdate: "terminal_update",
+        terminalId: "term-utf8",
+        exitStatus: { exitCode: null, signal: "SIGKILL" },
+      },
+      receivedAt: 9,
+    });
+    const finalTerm = normalizer.replay().entries.find((e) => e.id === "acp-terminal:s1:term-utf8");
+    expect(finalTerm?.type === "activity" ? finalTerm.status : "").toBe("failed");
+    expect(finalTerm?.type === "activity" ? finalTerm.details[0]?.command?.output : "").toBe(
+      "hello 🚀 world\n[terminated by SIGKILL]",
+    );
+  });
+
+  it("prevents AcpMcpBridge queued pre-handshake sends after disconnect and releaseTerminal deadlocks on dead children", async () => {
+    // 1. AcpMcpBridge MBT counterexample: disconnect during handshake must block queued sends.
+    let postCount = 0;
+    const firstPost = Promise.withResolvers<void>();
+    const bridge = new AcpMcpBridge({
+      resolveEndpoint: () => ({ serverId: "srv", url: "http://127.0.0.1:4100/mcp" }),
+      fetch: async (_url, init) => {
+        if (init.method === "POST") {
+          postCount += 1;
+          if (postCount === 1) await firstPost.promise;
+          return {
+            ok: true,
+            status: 200,
+            headers: { get: () => "mcp-sess-1" },
+            text: async () => JSON.stringify({ jsonrpc: "2.0", id: 1, result: { protocolVersion: "2025-03-26" } }),
+          };
+        }
+        return { ok: true, status: 204, headers: { get: () => null }, text: async () => "" };
+      },
+    });
+    const { connectionId } = bridge.connect({ sessionId: "s1", serverId: "srv" });
+    const p1 = bridge.sendMessage({ connectionId, message: { jsonrpc: "2.0", id: 1, method: "initialize" } });
+    const p2 = bridge.sendMessage({ connectionId, message: { jsonrpc: "2.0", id: 2, method: "tools/list" } });
+    await new Promise((resolve) => setImmediate(resolve));
+    await bridge.disconnect({ connectionId });
+    firstPost.resolve();
+    const [r1, r2] = await Promise.allSettled([p1, p2]);
+    expect(r1.status === "fulfilled" || r1.status === "rejected").toBe(true);
+    expect(r2.status).toBe("rejected");
+    expect(postCount).toBe(1);
+
+    // 2. AcpClientTerminalHost MBT counterexample: releaseTerminal on already-dead pid with open stdio must not hang.
+    const host = new AcpClientTerminalHost({
+      spawn: () => createFakeChildProcess({ autoClose: false }),
+    });
+    const created = await host.createTerminal({
+      sessionId: "s-dead",
+      command: "echo",
+      cwd: workspaceDir,
+      executionMode: "full-access",
+      workspaceRoots: [workspaceDir],
+    });
+    expect(created.outcome).toBe("allowed");
+    if (created.outcome === "allowed") {
+      await host.releaseTerminal({ sessionId: "s-dead", terminalId: created.terminalId });
+    }
+    await host.disposeAll();
   });
 });

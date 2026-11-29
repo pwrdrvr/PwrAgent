@@ -55,14 +55,17 @@ export function normalizeAcpRuntimeCapabilities(params: {
   const protocolGeneration =
     parsedInit?.protocolGeneration ?? params.initialize?.protocolGeneration;
   const authMethods: BackendAcpAuthMethod[] | undefined = parsedInit?.authMethods.length
-    ? parsedInit.authMethods.map((method) => ({
-        id: method.id,
-        name: method.name,
-        ...(method.description ? { description: method.description } : {}),
-        ...(method.type ? { type: method.type } : {}),
-        ...(method.args ? { args: method.args } : {}),
-        ...(method.env ? { env: method.env } : {}),
-      }))
+    ? parsedInit.authMethods.map((method) => {
+        const envKeys = method.env ? Object.keys(method.env) : undefined;
+        return {
+          id: method.id,
+          name: method.name,
+          ...(method.description ? { description: method.description } : {}),
+          ...(method.type ? { type: method.type } : {}),
+          ...(method.args ? { args: method.args } : {}),
+          ...(envKeys?.length ? { envKeys } : {}),
+        };
+      })
     : params.initialize?.authMethods;
 
   const hasRuntimeData =

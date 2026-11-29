@@ -110,6 +110,9 @@ export class AcpMcpBridge {
     }
 
     const execute = async (): Promise<unknown> => {
+      if (!this.connections.has(params.connectionId)) {
+        throw new Error(`MCP-over-ACP connection disconnected: ${params.connectionId}`);
+      }
       const controller = new AbortController();
       connection.activeControllers.add(controller);
       try {
@@ -131,6 +134,9 @@ export class AcpMcpBridge {
           connection.mcpSessionId = sessionHeader;
         }
         const rawBody = await response.text();
+        if (Buffer.byteLength(rawBody, "utf8") > this.maxMessageBytes) {
+          throw new Error("MCP-over-ACP response exceeds maximum byte limit");
+        }
         if (!response.ok) {
           throw new Error(`MCP-over-ACP HTTP ${response.status}: ${rawBody.slice(0, 300)}`);
         }
@@ -180,6 +186,7 @@ export class AcpMcpBridge {
     }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), MCP_DISCONNECT_TIMEOUT_MS);
+    timer.unref?.();
     try {
       await this.fetcher(connection.endpoint.url, {
         method: "DELETE",

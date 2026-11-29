@@ -76,6 +76,66 @@ describe("ACP client hosts and normalizer properties", () => {
     // A second exact-fit chunk overwrites earlier bytes and must mark truncated.
     exactUtf8.append("日本語");
     expect(exactUtf8.readText()).toEqual({ output: "日本語", truncated: true });
+
+    // Multi-byte UTF-8 split mid-character across chunks yields zero U+FFFD when
+    // reading with dropIncompleteTrailingSequence: true, and decodes completely once completed.
+    const splitBuf = new AcpBoundedUtf8Buffer(64);
+    const fullBytes = Buffer.from("hello 🚀 world", "utf8");
+    splitBuf.append(fullBytes.subarray(0, 8));
+    expect(splitBuf.readText({ dropIncompleteTrailingSequence: true })).toEqual({
+      output: "hello ",
+      truncated: false,
+    });
+    splitBuf.append(fullBytes.subarray(8));
+    expect(splitBuf.readText({ dropIncompleteTrailingSequence: true })).toEqual({
+      output: "hello 🚀 world",
+      truncated: false,
+    });
+  });
+
+  it("AcpBoundedUtf8Buffer stays consistent with a reference byte ring across append and trimTo", () => {
+    const pieceArb = fc.constantFrom("a", "hi\n", "é", "日本語", "🚀", "12345678");
+    const opArb = fc.oneof(
+      fc.record({ kind: fc.constant("append" as const), text: pieceArb }),
+      fc.record({ kind: fc.constant("trim" as const), maxBytes: fc.integer({ min: 0, max: 48 }) }),
+    );
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 4, max: 48 }),
+        fc.array(opArb, { minLength: 1, maxLength: 32, size: "max" }),
+        (byteLimit, ops) => {
+          const buf = new AcpBoundedUtf8Buffer(byteLimit);
+          let refBytes: Buffer = Buffer.alloc(0);
+          let refTruncated = false;
+          for (const op of ops) {
+            if (op.kind === "append") {
+              const b = Buffer.from(op.text, "utf8");
+              const prev = buf.byteLength;
+              const delta = buf.append(b);
+              expect(buf.byteLength - prev).toBe(delta);
+              refBytes = Buffer.concat([refBytes, b]);
+              if (refBytes.length > byteLimit) {
+                refBytes = refBytes.subarray(refBytes.length - byteLimit);
+                refTruncated = true;
+              }
+            } else {
+              const prev = buf.byteLength;
+              const dropped = buf.trimTo(op.maxBytes);
+              expect(prev - buf.byteLength).toBe(dropped);
+              if (refBytes.length > op.maxBytes) {
+                refBytes = refBytes.subarray(refBytes.length - op.maxBytes);
+                refTruncated = true;
+              }
+            }
+            expect(buf.byteLength).toBe(refBytes.length);
+            const { output, truncated } = buf.readText();
+            expect(truncated).toBe(refTruncated);
+            expect(output.startsWith("\uFFFD")).toBe(false);
+          }
+        },
+      ),
+      { numRuns: 25 },
+    );
   });
 
   it("resolveCanonicalWorkspacePath blocks traversal and symlink escapes outside workspace roots", () => {

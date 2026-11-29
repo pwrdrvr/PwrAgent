@@ -71,6 +71,19 @@ import {
   parseAcpV2ToolCallContentChunk,
 } from "./acp-protocol-schemas.js";
 import { GROK_ACP_DIALECT, isGrokVendorTaskUpdate } from "./acp-dialects.js";
+import { AcpBoundedUtf8Buffer } from "./acp-client-terminals.js";
+
+const MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES = 256 * 1024;
+const MAX_ACP_NORMALIZER_TOOL_OUTPUT_CHARS = 256 * 1024;
+const MAX_ACP_NORMALIZER_COMPACTION_SUMMARY_CHARS = 64 * 1024;
+
+function appendBoundedTailText(existing: string | undefined, chunk: string, maxChars: number): string {
+  const combined = `${existing ?? ""}${chunk}`;
+  if (combined.length <= maxChars) {
+    return combined;
+  }
+  return combined.slice(combined.length - maxChars);
+}
 
 export type AcpSessionUpdate = {
   sessionId: string;
@@ -408,6 +421,8 @@ export class AcpSessionReplayNormalizer {
   private openRetry?: { id: string; attempts: number };
   /** The automatic compaction whose row is still in progress, if any. */
   private openCompactionId?: string;
+  private readonly streamedCompactionIds = new Set<string>();
+  private readonly v2TerminalBuffers = new Map<string, AcpBoundedUtf8Buffer>();
   private readonly subAgents = new Map<string, AcpSubAgentState>();
   private providerPromptReplay?: {
     prompts: AcpReplayPromptIdentity[];
@@ -790,6 +805,8 @@ export class AcpSessionReplayNormalizer {
     this.invokeSubAgents.clear();
     this.openRetry = undefined;
     this.openCompactionId = undefined;
+    this.streamedCompactionIds.clear();
+    this.v2TerminalBuffers.clear();
     this.subAgents.clear();
     this.status = "idle";
     return this.replay();
@@ -1969,14 +1986,22 @@ export class AcpSessionReplayNormalizer {
     const existingDetail = existing?.type === "activity" ? existing.details[0] : undefined;
 
     if (parsed.kind === "compaction_summary_chunk") {
-      const nextText = `${existingDetail?.label ?? ""}${parsed.text}`;
+      const priorText = this.streamedCompactionIds.has(id) ? existingDetail?.label : undefined;
+      const nextText = appendBoundedTailText(
+        priorText,
+        parsed.text,
+        MAX_ACP_NORMALIZER_COMPACTION_SUMMARY_CHARS,
+      );
+      this.streamedCompactionIds.add(id);
       const status = existing?.type === "activity" ? existing.status : "in_progress";
+      const tone = existing?.type === "activity" ? existing.tone : undefined;
       this.upsertEntry({
         type: "activity",
         id,
         createdAt: existing?.createdAt ?? createdAt,
         summary: status === "completed" ? "Compacted context" : "Compacting context",
         status,
+        ...(tone ? { tone } : {}),
         details: [{ id: `${id}:detail`, kind: "read", label: nextText, status }],
       });
       return;
@@ -2003,10 +2028,16 @@ export class AcpSessionReplayNormalizer {
           : status === "cancelled"
             ? "Context compaction stopped"
             : "Compacting context";
+    if (parsed.summaryText) {
+      this.streamedCompactionIds.add(id);
+    }
+    const existingSummary = this.streamedCompactionIds.has(id) ? existingDetail?.label : undefined;
     const label =
       parsed.error
-      ?? parsed.summaryText
-      ?? existingDetail?.label
+      ?? (parsed.summaryText
+        ? appendBoundedTailText(undefined, parsed.summaryText, MAX_ACP_NORMALIZER_COMPACTION_SUMMARY_CHARS)
+        : undefined)
+      ?? existingSummary
       ?? (status === "completed" ? "Older context was summarized" : "Summarizing conversation history");
     this.upsertEntry({
       type: "activity",
@@ -2026,21 +2057,27 @@ export class AcpSessionReplayNormalizer {
     }
     const id = `acp-notice:${update.sessionId}:${createdAt}:${this.generatedMessageSequence++}`;
     const isWarning = notice.severity === "warning" || notice.severity === "error";
+    const status = notice.severity === "error" ? "failed" : "completed";
+    const hasDistinctDescription = Boolean(
+      notice.description && notice.description.trim() && notice.description.trim() !== notice.title.trim(),
+    );
     this.upsertEntry({
       type: "activity",
       id,
       createdAt,
       summary: notice.title,
-      status: notice.severity === "error" ? "failed" : "completed",
+      status,
       ...(isWarning ? { tone: "warning" as const } : {}),
-      details: [
-        {
-          id: `${id}:detail`,
-          kind: "read",
-          label: notice.description ?? notice.title,
-          status: notice.severity === "error" ? "failed" : "completed",
-        },
-      ],
+      details: hasDistinctDescription
+        ? [
+            {
+              id: `${id}:detail`,
+              kind: "read",
+              label: notice.description!,
+              status,
+            },
+          ]
+        : [],
     });
   }
 
@@ -2052,20 +2089,25 @@ export class AcpSessionReplayNormalizer {
     const id = `acp-task:${update.sessionId}:${task.taskId}`;
     const index = this.typedEntryIndexes.get(`activity:${id}`);
     const existing = index === undefined ? undefined : this.entries[index];
+    const hasDistinctDetail = Boolean(
+      task.detail && task.detail.trim() && task.detail.trim() !== task.title.trim(),
+    );
     this.upsertEntry({
       type: "activity",
       id,
       createdAt: existing?.createdAt ?? createdAt,
       summary: task.title,
       status: task.status,
-      details: [
-        {
-          id: `${id}:detail`,
-          kind: "command",
-          label: task.detail ?? task.title,
-          status: task.status,
-        },
-      ],
+      details: hasDistinctDetail
+        ? [
+            {
+              id: `${id}:detail`,
+              kind: "command",
+              label: task.detail!,
+              status: task.status,
+            },
+          ]
+        : [],
     });
   }
 
@@ -2118,14 +2160,17 @@ export class AcpSessionReplayNormalizer {
       }];
       const first = details[0]!;
       const existingCommand = first.command;
-      const nextOutput = `${existingCommand?.output ?? ""}${chunkText}`;
+      const nextOutput = appendBoundedTailText(
+        existingCommand?.output,
+        chunkText,
+        MAX_ACP_NORMALIZER_TOOL_OUTPUT_CHARS,
+      );
       details[0] = {
         ...first,
         command: {
+          ...(existingCommand ?? {}),
           displayCommand: existingCommand?.displayCommand ?? first.label,
-          ...(existingCommand?.rawCommand ? { rawCommand: existingCommand.rawCommand } : {}),
-          ...(existingCommand?.cwd ? { cwd: existingCommand.cwd } : {}),
-          ...(existingCommand?.exitCode !== undefined ? { exitCode: existingCommand.exitCode } : {}),
+          source: existingCommand?.source ?? "tool",
           output: nextOutput,
         },
       };
@@ -2144,7 +2189,8 @@ export class AcpSessionReplayNormalizer {
         label: "Tool call",
         command: {
           displayCommand: "Tool call",
-          output: chunkText,
+          source: "tool",
+          output: appendBoundedTailText(undefined, chunkText, MAX_ACP_NORMALIZER_TOOL_OUTPUT_CHARS),
         },
         status: "in_progress",
       }],
@@ -2213,8 +2259,16 @@ export class AcpSessionReplayNormalizer {
     const existingCommand = existingDetail?.command;
 
     if (parsed.kind === "terminal_output_chunk") {
-      const decoded = Buffer.from(parsed.dataBase64, "base64").toString("utf8");
-      const output = `${existingCommand?.output ?? ""}${decoded}`;
+      let termBuffer = this.v2TerminalBuffers.get(id);
+      if (!termBuffer) {
+        termBuffer = new AcpBoundedUtf8Buffer(MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES);
+        if (existingCommand?.output) {
+          termBuffer.append(existingCommand.output);
+        }
+        this.v2TerminalBuffers.set(id, termBuffer);
+      }
+      termBuffer.append(Buffer.from(parsed.dataBase64, "base64"));
+      const { output } = termBuffer.readText({ dropIncompleteTrailingSequence: true });
       const status = (existing?.type === "activity" ? existing.status : undefined) ?? "in_progress";
       const label = existingDetail?.label ?? "Terminal";
       this.upsertEntry({
@@ -2228,10 +2282,8 @@ export class AcpSessionReplayNormalizer {
           kind: "command",
           label,
           command: {
+            ...(existingCommand ?? {}),
             displayCommand: existingCommand?.displayCommand ?? label,
-            ...(existingCommand?.rawCommand ? { rawCommand: existingCommand.rawCommand } : {}),
-            ...(existingCommand?.cwd ? { cwd: existingCommand.cwd } : {}),
-            ...(existingCommand?.exitCode !== undefined ? { exitCode: existingCommand.exitCode } : {}),
             output,
           },
           status,
@@ -2249,14 +2301,36 @@ export class AcpSessionReplayNormalizer {
     const cwd = parsed.cwd === undefined
       ? existingCommand?.cwd
       : (parsed.cwd ?? undefined);
-    const output = parsed.outputBase64 === undefined
-      ? existingCommand?.output
-      : parsed.outputBase64 === null
-        ? undefined
-        : Buffer.from(parsed.outputBase64, "base64").toString("utf8");
+    let output: string | undefined;
+    if (parsed.outputBase64 === undefined) {
+      output = existingCommand?.output;
+    } else if (parsed.outputBase64 === null) {
+      this.v2TerminalBuffers.delete(id);
+      output = undefined;
+    } else {
+      let termBuffer = this.v2TerminalBuffers.get(id);
+      if (!termBuffer) {
+        termBuffer = new AcpBoundedUtf8Buffer(MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES);
+        this.v2TerminalBuffers.set(id, termBuffer);
+      }
+      termBuffer.reset(Buffer.from(parsed.outputBase64, "base64"));
+      output = termBuffer.readText().output;
+    }
     const exitCode = parsed.exitCode === undefined
       ? existingCommand?.exitCode
       : (parsed.exitCode ?? undefined);
+    if (parsed.signal && exitCode === undefined) {
+      const signalNote = `[terminated by ${parsed.signal}]`;
+      if (!output) {
+        output = signalNote;
+      } else if (!output.includes(signalNote)) {
+        output = appendBoundedTailText(
+          output,
+          output.endsWith("\n") ? signalNote : `\n${signalNote}`,
+          MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES,
+        );
+      }
+    }
     const existingStatus = existing?.type === "activity" ? existing.status : undefined;
     const status: "in_progress" | "completed" | "failed" | "cancelled" =
       parsed.exitCode !== undefined && parsed.exitCode !== null

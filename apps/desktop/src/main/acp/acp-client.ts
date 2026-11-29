@@ -632,6 +632,8 @@ export class AcpAgentClient {
     string,
     PromiseWithResolvers<Record<string, unknown>>
   >();
+  private readonly sessionFsWriteGrants = new Set<string>();
+  private readonly sessionTerminalGrants = new Set<string>();
   private protocolGeneration: AcpProtocolGeneration = ACP_PROTOCOL_VERSION_V1;
   private authMethods: AcpAuthMethod[] = [];
   private unsubscribe?: () => void;
@@ -1491,6 +1493,8 @@ export class AcpAgentClient {
     this.managedReviewLedgerToolCalls.clear();
     this.jobMonitorCatalogs.clear();
     this.sessionFsHandlers.clear();
+    this.sessionFsWriteGrants.clear();
+    this.sessionTerminalGrants.clear();
     this.sessionAdditionalDirectories.clear();
     this.openUrlElicitations.clear();
     this.rejectPendingV2PromptWaiters(new Error("ACP client disposed before prompt settled"));
@@ -3618,6 +3622,7 @@ export class AcpAgentClient {
     let outcome = await handler.writeTextFile({
       path: parsed.data.path,
       content: parsed.data.content,
+      approved: this.sessionFsWriteGrants.has(ctx.sessionId),
     });
     if (outcome.outcome === "permission-required") {
       if (!this.options.onRequest) {
@@ -3625,19 +3630,24 @@ export class AcpAgentClient {
       }
       const turnId = this.activeTurns.get(ctx.sessionId)?.turnId;
       const response = await this.askOperator(ctx.sessionId, {
-        method: "item/commandExecution/requestApproval",
+        method: "item/fileChange/requestApproval",
         params: {
           threadId: ctx.sessionId,
           ...(turnId ? { turnId } : {}),
           requestId: id == null ? `acp-fs:${this.now()}` : String(id),
           prompt: `${this.approvalRequesterName} wants to write file ${parsed.data.path}`,
           reason: `Write file ${parsed.data.path}`,
+          path: parsed.data.path,
+          filePath: parsed.data.path,
           acpMethod: "fs/write_text_file",
           acpFilePath: parsed.data.path,
         },
       });
       if (!isApprovalGrantedResponse(response)) {
         throw new Error("ACP fs/write_text_file rejected: operator-declined");
+      }
+      if (isSessionScopedApprovalResponse(response)) {
+        this.sessionFsWriteGrants.add(ctx.sessionId);
       }
       outcome = await handler.writeTextFile({
         path: parsed.data.path,
@@ -3677,6 +3687,7 @@ export class AcpAgentClient {
         executionMode: ctx.executionMode,
         approvalPolicy: ctx.approvalPolicy,
         workspaceRoots: ctx.workspaceRoots,
+        approved: this.sessionTerminalGrants.has(ctx.sessionId),
       });
       if (created.outcome === "permission-required") {
         if (!this.options.onRequest) {
@@ -3696,11 +3707,15 @@ export class AcpAgentClient {
             reason: `Run ${displayCommand}`,
             command: displayCommand,
             displayCommand,
+            cwd: created.cwd,
             acpMethod: "terminal/create",
           },
         });
         if (!isApprovalGrantedResponse(response)) {
           throw new Error("ACP terminal/create rejected: operator-declined");
+        }
+        if (isSessionScopedApprovalResponse(response)) {
+          this.sessionTerminalGrants.add(ctx.sessionId);
         }
         created = await this.clientTerminals.createTerminal({
           sessionId: ctx.sessionId,
@@ -3875,6 +3890,8 @@ export class AcpAgentClient {
 
   private async cleanupSessionClientHosts(sessionId: string): Promise<void> {
     this.sessionFsHandlers.delete(sessionId);
+    this.sessionFsWriteGrants.delete(sessionId);
+    this.sessionTerminalGrants.delete(sessionId);
     this.mcpBridge?.stopSessionCalls(sessionId);
     await Promise.all([
       this.clientTerminals.disposeSession(sessionId).catch(() => undefined),
@@ -4040,9 +4057,19 @@ export class AcpAgentClient {
     const activeTurn = this.activeTurns.get(sessionId);
     const acpMcpToolName = mcpInspection?.displayToolName;
     const acpMcpToolDetail = mcpInspection?.displayDetail;
-    const prompt = mcpInspection
+    const basePrompt = mcpInspection
       ? mcpInspection.prompt
       : permissionPrompt(this.approvalRequesterName, title, toolCall);
+    const securityWarnings = [
+      ...new Set(
+        permissionOptions
+          .map((option) => option.securityWarning?.trim())
+          .filter((warning): warning is string => Boolean(warning)),
+      ),
+    ];
+    const prompt = securityWarnings.length > 0
+      ? `${basePrompt}\n\nSecurity warning: ${securityWarnings.join(" ")}`
+      : basePrompt;
     const command = mcpInspection ? undefined : permissionCommand(title, toolCall);
 
     return {
@@ -5453,12 +5480,25 @@ function isApprovalGrantedResponse(response: unknown): boolean {
   }
   const decision = record.decision ?? record.outcome;
   return decision === "accept"
+    || decision === "accept_for_session"
     || decision === "acceptForSession"
+    || decision === "approve"
     || decision === "allow"
     || decision === "allow_once"
     || decision === "allow_always"
     || decision === "approved"
     || decision === "selected";
+}
+
+function isSessionScopedApprovalResponse(response: unknown): boolean {
+  const record = asRecord(response);
+  if (!record) {
+    return false;
+  }
+  const decision = record.decision ?? record.outcome;
+  return decision === "accept_for_session"
+    || decision === "acceptForSession"
+    || decision === "allow_always";
 }
 
 function isAcpAuthError(error: unknown): boolean {

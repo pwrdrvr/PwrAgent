@@ -84,7 +84,8 @@ export type BackendAcpAuthMethod = {
   description?: string;
   type?: string;
   args?: string[];
-  env?: Record<string, string>;
+  /** Environment variable names advertised by this auth method (values omitted for safety). */
+  envKeys?: string[];
 };
 
 export type BackendAcpRuntimeAgentCapabilities = {

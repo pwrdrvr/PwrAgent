@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { Readable } from "node:stream";
 import type { ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
 import {
+  isOwnedProcessTreeAlive,
   terminateOwnedProcessTree,
   type OwnedChildProcess,
 } from "../process-tree.js";
@@ -55,6 +56,7 @@ export type AcpClientTerminalCreateResult =
  */
 export class AcpBoundedUtf8Buffer {
   private chunks: Buffer[] = [];
+  private headIndex = 0;
   private totalBytes = 0;
   private _truncated = false;
 
@@ -68,6 +70,16 @@ export class AcpBoundedUtf8Buffer {
     return this._truncated;
   }
 
+  reset(initial?: Buffer | string): void {
+    this.chunks = [];
+    this.headIndex = 0;
+    this.totalBytes = 0;
+    this._truncated = false;
+    if (initial !== undefined) {
+      this.append(initial);
+    }
+  }
+
   append(chunk: Buffer | string): number {
     const buffer = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
     if (buffer.length === 0) {
@@ -77,6 +89,7 @@ export class AcpBoundedUtf8Buffer {
     if (buffer.length >= this.byteLimit) {
       const droppedBytes = buffer.length > this.byteLimit || previousBytes > 0;
       this.chunks = [buffer.subarray(buffer.length - this.byteLimit)];
+      this.headIndex = 0;
       this.totalBytes = this.chunks[0]!.length;
       if (droppedBytes) {
         this._truncated = true;
@@ -96,40 +109,87 @@ export class AcpBoundedUtf8Buffer {
     }
     let toDrop = this.totalBytes - target;
     const dropped = toDrop;
-    while (toDrop > 0 && this.chunks.length > 0) {
-      const head = this.chunks[0]!;
+    while (toDrop > 0 && this.headIndex < this.chunks.length) {
+      const head = this.chunks[this.headIndex]!;
       if (head.length <= toDrop) {
         toDrop -= head.length;
-        this.chunks.shift();
+        this.headIndex += 1;
       } else {
-        this.chunks[0] = head.subarray(toDrop);
+        this.chunks[this.headIndex] = head.subarray(toDrop);
         toDrop = 0;
       }
+    }
+    if (this.headIndex >= this.chunks.length) {
+      this.chunks = [];
+      this.headIndex = 0;
+    } else if (this.headIndex >= 64 && this.headIndex * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.headIndex);
+      this.headIndex = 0;
     }
     this.totalBytes -= dropped;
     this._truncated = true;
     return dropped;
   }
 
-  readText(): { output: string; truncated: boolean } {
+  readText(options: { dropIncompleteTrailingSequence?: boolean } = {}): {
+    output: string;
+    truncated: boolean;
+  } {
     if (this.totalBytes === 0) {
       return { output: "", truncated: this._truncated };
     }
-    const combined = this.chunks.length === 1
-      ? this.chunks[0]!
-      : Buffer.concat(this.chunks, this.totalBytes);
-    let offset = 0;
+    const activeCount = this.chunks.length - this.headIndex;
+    const combined = activeCount === 1
+      ? this.chunks[this.headIndex]!
+      : Buffer.concat(
+          this.headIndex === 0 ? this.chunks : this.chunks.slice(this.headIndex),
+          this.totalBytes,
+        );
+    let startOffset = 0;
     if (this._truncated) {
       // Skip leading UTF-8 continuation bytes (0x80..0xBF) left after byte-level trim.
-      while (offset < combined.length && (combined[offset]! & 0b1100_0000) === 0b1000_0000) {
-        offset += 1;
+      while (
+        startOffset < combined.length
+        && (combined[startOffset]! & 0b1100_0000) === 0b1000_0000
+      ) {
+        startOffset += 1;
       }
     }
+    let endOffset = combined.length;
+    if (options.dropIncompleteTrailingSequence && endOffset > startOffset) {
+      endOffset = trimIncompleteUtf8Tail(combined, startOffset, endOffset);
+    }
     return {
-      output: combined.subarray(offset).toString("utf8"),
+      output: combined.subarray(startOffset, endOffset).toString("utf8"),
       truncated: this._truncated,
     };
   }
+}
+
+function trimIncompleteUtf8Tail(buffer: Buffer, startOffset: number, endOffset: number): number {
+  // Inspect up to the last 3 bytes to see if an incomplete multi-byte lead sits at the tail.
+  let idx = endOffset - 1;
+  let continuations = 0;
+  while (idx >= startOffset && continuations < 3 && (buffer[idx]! & 0b1100_0000) === 0b1000_0000) {
+    continuations += 1;
+    idx -= 1;
+  }
+  if (idx < startOffset) {
+    return startOffset;
+  }
+  const lead = buffer[idx]!;
+  let expectedLen = 1;
+  if ((lead & 0b1000_0000) === 0) {
+    expectedLen = 1;
+  } else if ((lead & 0b1110_0000) === 0b1100_0000) {
+    expectedLen = 2;
+  } else if ((lead & 0b1111_0000) === 0b1110_0000) {
+    expectedLen = 3;
+  } else if ((lead & 0b1111_1000) === 0b1111_0000) {
+    expectedLen = 4;
+  }
+  const actualLen = endOffset - idx;
+  return actualLen < expectedLen ? idx : endOffset;
 }
 
 type TerminalRecord = {
@@ -141,6 +201,11 @@ type TerminalRecord = {
   buffer: AcpBoundedUtf8Buffer;
   exitStatus: AcpTerminalExitStatus | null;
   exitPromise: Promise<AcpTerminalExitStatus>;
+  settleExit: (
+    exitCode: number | null,
+    signal: string | null,
+    options?: { skipDrainGrace?: boolean },
+  ) => void;
   released: boolean;
   createdAt: number;
 };
@@ -239,6 +304,12 @@ export class AcpClientTerminalHost {
 
     const buffer = new AcpBoundedUtf8Buffer(byteLimit);
     const exitDeferred = Promise.withResolvers<AcpTerminalExitStatus>();
+    let settled = false;
+    let settleExitFn: (
+      exitCode: number | null,
+      signal: string | null,
+      options?: { skipDrainGrace?: boolean },
+    ) => void = () => undefined;
     const record: TerminalRecord = {
       terminalId,
       sessionId: request.sessionId,
@@ -248,13 +319,14 @@ export class AcpClientTerminalHost {
       buffer,
       exitStatus: null,
       exitPromise: exitDeferred.promise,
+      settleExit: (exitCode, signal, options) => settleExitFn(exitCode, signal, options),
       released: false,
       createdAt: this.now(),
     };
     this.terminals.set(terminalId, record);
 
     const onData = (chunk: Buffer | string): void => {
-      if (!this.terminals.has(record.terminalId)) {
+      if (!this.terminals.has(record.terminalId) || record.released) {
         return;
       }
       const delta = record.buffer.append(chunk);
@@ -265,10 +337,22 @@ export class AcpClientTerminalHost {
     const stdoutDone = trackStreamEnd(child.stdout, onData);
     const stderrDone = trackStreamEnd(child.stderr, onData);
 
-    let settled = false;
-    const settleExit = (exitCode: number | null, signal: string | null): void => {
+    const settleExit = (
+      exitCode: number | null,
+      signal: string | null,
+      options?: { skipDrainGrace?: boolean },
+    ): void => {
       if (settled) return;
       settled = true;
+      const finish = (): void => {
+        const status: AcpTerminalExitStatus = { exitCode, signal };
+        record.exitStatus = status;
+        exitDeferred.resolve(status);
+      };
+      if (options?.skipDrainGrace) {
+        finish();
+        return;
+      }
       let drainTimer: ReturnType<typeof setTimeout> | undefined;
       const drainGrace = new Promise<void>((resolve) => {
         drainTimer = setTimeout(resolve, OUTPUT_DRAIN_GRACE_MS);
@@ -281,12 +365,9 @@ export class AcpClientTerminalHost {
             drainTimer = undefined;
           }
         })
-        .then(() => {
-          const status: AcpTerminalExitStatus = { exitCode, signal };
-          record.exitStatus = status;
-          exitDeferred.resolve(status);
-        });
+        .then(finish);
     };
+    settleExitFn = settleExit;
 
     child.on("error", (error) => {
       onData(Buffer.from(`${error.message}\n`, "utf8"));
@@ -342,6 +423,9 @@ export class AcpClientTerminalHost {
       gracefulTimeoutMs: KILL_GRACEFUL_TIMEOUT_MS,
       forceTimeoutMs: KILL_FORCE_TIMEOUT_MS,
     });
+    if (record.exitStatus === null && !isOwnedProcessTreeAlive(record.child)) {
+      record.settleExit(record.child.exitCode, record.child.signalCode ?? "SIGTERM");
+    }
     await record.exitPromise;
   }
 
@@ -357,6 +441,11 @@ export class AcpClientTerminalHost {
           gracefulTimeoutMs: KILL_GRACEFUL_TIMEOUT_MS,
           forceTimeoutMs: KILL_FORCE_TIMEOUT_MS,
         }).catch(() => undefined);
+        if (record.exitStatus === null && !isOwnedProcessTreeAlive(record.child)) {
+          record.settleExit(record.child.exitCode, record.child.signalCode ?? "SIGTERM", {
+            skipDrainGrace: true,
+          });
+        }
         await record.exitPromise.catch(() => undefined);
       }
       this.pruneReleasedTerminals();
@@ -452,6 +541,9 @@ function clampOutputByteLimit(limit: number | null | undefined): number {
   return Math.min(Math.floor(limit), MAX_ACP_TERMINAL_OUTPUT_BYTE_LIMIT);
 }
 
+const BLOCKED_TERMINAL_ENV_OVERRIDE_PATTERN =
+  /^(?:PWRAGENT_(?:MCP|IPC)_|DYLD_|LD_PRELOAD$|LD_LIBRARY_PATH$|NODE_OPTIONS$)/i;
+
 function buildTerminalChildEnv(
   baseEnv: NodeJS.ProcessEnv,
   overrides: Record<string, string> | Array<{ name: string; value: string }> | undefined,
@@ -470,6 +562,7 @@ function buildTerminalChildEnv(
     : Object.entries(overrides);
   for (const [key, value] of entries) {
     if (!key) continue;
+    if (BLOCKED_TERMINAL_ENV_OVERRIDE_PATTERN.test(key)) continue;
     if (process.platform === "win32") {
       const existingKey = Object.keys(env).find((k) => k.toLowerCase() === key.toLowerCase());
       if (existingKey && existingKey !== key) {
