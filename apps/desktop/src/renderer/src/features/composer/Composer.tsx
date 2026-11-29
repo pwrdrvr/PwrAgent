@@ -92,12 +92,13 @@ import {
 } from "./launchpad-composer-scope";
 import {
   QueuedMessageInspector,
-  QueuedThreadReferencePreview,
+  QueuedMessagePreview,
   QueuedRowGrip,
   QueuedRowIconButton,
   QueuedRowPausedLabel,
   QueuedRowPositionLabel,
 } from "./QueuedMessageInspector";
+import { formatQueuedMessagePreviewPlainText } from "./queued-message-preview";
 import {
   planQueuedTurnMove,
   queuedMoveAnchor,
@@ -4948,11 +4949,11 @@ function useComposerController(props: ComposerProps) {
   const queuedReorderRows = useMemo(
     () => queuedTurns.map((queued): QueuedReorderRow => ({
       id: queued.id,
-      title: queued.title ?? formatDraftPreview(queued),
+      title: queued.title ?? formatQueuedMessagePreviewPlainText(formatDraftPreview(queued), threadLinks),
       group: queuedReorderGroup(queued, scheduleNow, ownerCanMoveQueuedTurns),
       ...(queued.paused ? { paused: true } : {}),
     })),
-    [queuedTurns, scheduleNow, ownerCanMoveQueuedTurns],
+    [queuedTurns, scheduleNow, ownerCanMoveQueuedTurns, threadLinks],
   );
   const queuedReorder = useQueuedRowReorder({
     rows: queuedReorderRows,
@@ -14040,7 +14041,7 @@ function useComposerController(props: ComposerProps) {
                     : "Pending steer"}
             </span>
             <span className="composer__queued-text">
-              <QueuedThreadReferencePreview text={formatDraftPreview(pendingSteer)} />
+              <QueuedMessagePreview text={formatDraftPreview(pendingSteer)} />
             </span>
           </div>
           <QueuedImageAttachments
@@ -14213,7 +14214,11 @@ function useComposerController(props: ComposerProps) {
           : undefined;
         const failed = Boolean(queued.errorMessage || queued.manualReleaseRequired);
         const movable = queuedReorder.canMove(queued.id);
-        const queuedTitle = queued.title ?? formatDraftPreview(queued);
+        const queuedRawPreview = formatDraftPreview(queued);
+        const queuedTitle =
+          queuedReorderRows[index]?.title
+          ?? queued.title
+          ?? formatQueuedMessagePreviewPlainText(queuedRawPreview, threadLinks);
 
         return (
           <div
@@ -14502,7 +14507,7 @@ function useComposerController(props: ComposerProps) {
                   queued.title ? "" : "composer__queued-text--raw",
                 ].filter(Boolean).join(" ")}
               >
-                {queued.title ?? <QueuedThreadReferencePreview text={queuedTitle} />}
+                {queued.title ?? <QueuedMessagePreview text={queuedRawPreview} />}
               </span>
             </QueuedMessageInspector>
           </div>

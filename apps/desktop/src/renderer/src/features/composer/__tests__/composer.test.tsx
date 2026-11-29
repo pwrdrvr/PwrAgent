@@ -16147,7 +16147,7 @@ describe("Composer", () => {
       if (status === "failed") {
         await waitFor(() => expect(screen.getByText("Could not queue follow-up")).toBeInTheDocument());
         expect(onShowNotice).not.toHaveBeenCalled();
-        expect(screen.getByLabelText("Pending steer message")).toHaveTextContent("Was `/etc` protected on Linux, I hope?");
+        expect(screen.getByLabelText("Pending steer message")).toHaveTextContent("Was /etc protected on Linux, I hope?");
         expect(startTurn).not.toHaveBeenCalled();
         return;
       }
@@ -16159,7 +16159,7 @@ describe("Composer", () => {
       }));
       expect(steerTurn).toHaveBeenCalledOnce();
       expect(startTurn).not.toHaveBeenCalled();
-      expect(screen.getByLabelText("Queued message")).toHaveTextContent("Was `/etc` protected on Linux, I hope?");
+      expect(screen.getByLabelText("Queued message")).toHaveTextContent("Was /etc protected on Linux, I hope?");
       expect(screen.queryByLabelText("Pending steer message")).not.toBeInTheDocument();
       expect(screen.queryByText("Action failed")).not.toBeInTheDocument();
       expect(screen.getByLabelText("Reply")).toHaveValue("");
