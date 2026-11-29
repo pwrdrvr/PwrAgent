@@ -227,6 +227,19 @@ export type NavigationThreadSummary = AppServerThreadSummary & {
    */
   settledAt?: number;
   /**
+   * Epoch ms until which this thread is hidden in its project's Snoozed
+   * section. Waking requires no write: the thread is awake once
+   * `now >= snoozedUntil`. Keeps `pinnedRank` and restores its pinned slot
+   * when it wakes.
+   */
+  snoozedUntil?: number;
+  /** Epoch ms when the operator snoozed this thread. */
+  snoozedAt?: number;
+  /** Latest recorded `turn/failed` timestamp on this thread, for snooze Attention breakthrough. */
+  lastTurnFailedAt?: number;
+  /** Whether the thread has an open operator question (async or interactive). */
+  hasOpenQuestion?: boolean;
+  /**
    * UI-only sub-thread relationship. The child remains an independent
    * agent thread; this only controls sidebar grouping.
    */
@@ -943,10 +956,41 @@ export function isNavigationThreadRunning(
  * card showed beside the row that narrowed it.
  */
 export function navigationThreadInAttentionScope(
-  thread: Pick<NavigationThreadSummary, "threadStatus" | "hasActiveSubAgent" | "hasBackgroundTasks" | "inbox" | "federation">,
+  thread: Pick<
+    NavigationThreadSummary,
+    "threadStatus" | "hasActiveSubAgent" | "hasBackgroundTasks" | "inbox" | "federation"
+    | "snoozedUntil" | "snoozedAt" | "settledAt" | "lastTurnFailedAt" | "turnFailureLog" | "hasOpenQuestion"
+  >,
   scope: NavigationAttentionScope,
+  options?: { now?: number; needsInput?: boolean; hasOpenQuestion?: boolean },
 ): boolean {
   const running = isNavigationThreadRunning(thread);
+  const snoozed = options?.now !== undefined
+    && thread.snoozedUntil !== undefined
+    && Number.isFinite(thread.snoozedUntil)
+    && options.now < thread.snoozedUntil
+    && thread.settledAt === undefined;
+  if (snoozed) {
+    const latestFailureAt = thread.lastTurnFailedAt
+      ?? thread.turnFailureLog?.reduce((max, entry) => Math.max(max, entry.occurredAt), 0);
+    const failedBreakthrough = latestFailureAt !== undefined && latestFailureAt > 0
+      && latestFailureAt >= (thread.snoozedAt ?? 0) && latestFailureAt > (thread.inbox.lastSeenAt ?? 0);
+    const breaksThrough = options?.needsInput === true
+      || options?.hasOpenQuestion === true
+      || thread.hasOpenQuestion === true
+      || failedBreakthrough;
+    if (!breaksThrough) return false;
+    switch (scope) {
+      case "active":
+        return running;
+      case "active-local":
+        return running && thread.federation?.ref.target.scope !== "remote";
+      case "active-remote":
+        return running && thread.federation?.ref.target.scope === "remote";
+      case "review":
+        return !running;
+    }
+  }
   switch (scope) {
     case "active":
       return running;
@@ -1755,6 +1799,8 @@ export type NavigationDirectorySummary = {
   directoryThreadsCollapsed?: boolean;
   /** The Settled section's fold. Absent means folded. */
   settledCollapsed?: boolean;
+  /** The Snoozed section's fold. Absent means folded. */
+  snoozedCollapsed?: boolean;
   /**
    * The owner's Forge Automation for this project. Absent means the
    * defaults. A peer window's rows carry what the peer stored, and so does a
@@ -2508,6 +2554,14 @@ export type NavigationRow = {
   pinnedRank?: string;
   /** Epoch ms when the operator settled this thread; absent when active. */
   settledAt?: number;
+  /** Epoch ms until which this thread is hidden in Snoozed. */
+  snoozedUntil?: number;
+  /** Epoch ms when the operator snoozed this thread. */
+  snoozedAt?: number;
+  /** Latest recorded `turn/failed` timestamp on this thread. */
+  lastTurnFailedAt?: number;
+  /** Whether the thread has an open operator question. */
+  hasOpenQuestion?: boolean;
   parentThreadId?: ThreadIdentifier;
   parentThreadBackend?: AppServerBackendKind;
   parentThreadInstanceId?: FederationInstanceId;
@@ -2520,6 +2574,12 @@ export type NavigationRow = {
    * query that splits out Settled.
    */
   settledChildCount?: number;
+  /**
+   * Of `ordinaryChildCount`, the children snoozed apart from this row's tray
+   * and drawn in the project's Snoozed section. Sent only on a Directories
+   * query that splits out Snoozed.
+   */
+  snoozedChildCount?: number;
   nativeSubAgentGroupPresent: boolean;
   nativeSubAgentCount?: number;
   subthreadsCollapsed?: boolean;
@@ -2614,11 +2674,29 @@ export type NavigationDirectoryRow = {
   settledUnpinnedRootCount?: number;
   /** The part of `unpinnedThreadCount` that Settled holds. */
   settledUnpinnedThreadCount?: number;
+  /**
+   * Rows at the top of the Snoozed section: each actively snoozed root (pinned
+   * or unpinned) and each sub-thread snoozed while its parent is not. Absent
+   * or zero draws no Snoozed section.
+   */
+  snoozedRootCount?: number;
+  /** Ordinary threads in the Snoozed section, including all descendants. */
+  snoozedThreadCount?: number;
+  /** Actively snoozed pinned roots: the part of `pinnedRootCount` that Snoozed holds. */
+  snoozedPinnedRootCount?: number;
+  /** Actively snoozed unpinned roots: the part of `unpinnedRootCount` that Snoozed holds. */
+  snoozedUnpinnedRootCount?: number;
+  /** The part of `unpinnedThreadCount` that Snoozed holds. */
+  snoozedUnpinnedThreadCount?: number;
+  /** Earliest future wake time (`snoozedUntil`) among actively snoozed threads in this project. */
+  nextSnoozeWakeAt?: number;
   latestUpdatedAt?: number;
   pinnedRank?: string;
   directoryThreadsCollapsed?: boolean;
   /** The Settled section's fold. Absent means folded. */
   settledCollapsed?: boolean;
+  /** The Snoozed section's fold. Absent means folded. */
+  snoozedCollapsed?: boolean;
   /**
    * The owner's Forge Automation. Absent means defaults. A placeholder row
    * carries it only with a `peerProject`, as that peer stored it.
@@ -2719,6 +2797,12 @@ export type NavigationQuery =
        * predates Settle ignores the field and has no settled threads to split.
        */
       settled?: "exclude" | "only";
+      /**
+       * Split threads by Snooze: `exclude` leaves out actively snoozed threads
+       * (and their trays) and `only` lists the Snoozed section. A snoozed
+       * thread keeps its pin and restores its pinned slot when it wakes.
+       */
+      snoozed?: "exclude" | "only";
       /** Parent rows whose children are explicitly disclosed by the viewer. */
       disclosedParentThreadKeys?: string[];
     }
@@ -2732,6 +2816,11 @@ export type NavigationQuery =
        * is not, since the Settled section draws it. Absent lists every child.
        */
       settled?: "exclude";
+      /**
+       * With `directoryKey`: leave out each child snoozed while this parent
+       * is not, since the Snoozed section draws it. Absent lists every child.
+       */
+      snoozed?: "exclude";
     }
   | {
       kind: "group-members";
@@ -2913,6 +3002,8 @@ export type NavigationRemoteOwner = {
   directoryThreadsCollapsed?: Record<string, boolean>;
   /** This viewer's Settled fold for the page's directories, by directory key. */
   settledCollapsed?: Record<string, boolean>;
+  /** This viewer's Snoozed fold for the page's directories, by directory key. */
+  snoozedCollapsed?: Record<string, boolean>;
   /**
    * UTF-8 bytes of the owner's content as it arrived, recorded when rows are
    * filled in. Its presence marks a page whose rows are already filled in.
@@ -3552,7 +3643,7 @@ export type SetDirectoryThreadsCollapsedRequest = {
   directoryKey: string;
   collapsed: boolean;
   /** The section to fold. Absent is Unpinned, the only section an older main process knows. */
-  section?: "settled";
+  section?: "settled" | "snoozed";
   /**
    * Remote-viewer disclosures are viewer-owned display state. The target
    * namespaces the local preference; it is never routed to the owner.
@@ -3563,7 +3654,7 @@ export type SetDirectoryThreadsCollapsedRequest = {
 export type SetDirectoryThreadsCollapsedResponse = {
   directoryKey: string;
   collapsed: boolean;
-  section?: "settled";
+  section?: "settled" | "snoozed";
 };
 
 /**
@@ -3884,6 +3975,8 @@ export type DirectoryOverlayState = {
   directoryThreadsCollapsed?: boolean;
   /** The Settled section's fold. Absent means folded. */
   settledCollapsed?: boolean;
+  /** The Snoozed section's fold. Absent means folded. */
+  snoozedCollapsed?: boolean;
   /**
    * Per-project Forge Automation. Absent means the defaults. Owner-scoped:
    * only the instance that owns the project's threads stores or enforces it.
@@ -3986,6 +4079,9 @@ export type ThreadOverlayState = {
   lastSeenUpdatedAt?: number;
   dismissedAt?: number;
   snoozedUntil?: number;
+  snoozedAt?: number;
+  /** Compact read-only projection of latest `turnFailureLog` timestamp; not persisted directly. */
+  lastTurnFailedAt?: number;
   /**
    * Records a local archive tombstone when Codex reports that the thread's
    * rollout is already missing. Codex can continue returning stale metadata

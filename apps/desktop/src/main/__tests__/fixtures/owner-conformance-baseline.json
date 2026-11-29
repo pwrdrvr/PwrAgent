@@ -131,6 +131,7 @@
     "backend.setThreadPrAutoDispatch",
     "backend.setThreadReaction",
     "backend.setThreadSettledV1",
+    "backend.setThreadSnoozeV1",
     "backend.setThreadTokenMiser",
     "backend.settleDirectoryUnpinnedV1",
     "backend.starMapIntake",

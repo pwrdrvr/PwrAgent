@@ -1,9 +1,16 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from "react";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import {
+  formatSnoozeWakeTime,
+  isThreadSnoozed,
+  isThreadWoken,
+} from "@pwragent/shared/contracts/thread-snooze";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 import { operatorTodoItemKey } from "@pwragent/shared/contracts/operator-requests";
 import {
+  BellIcon,
   BranchIcon,
+  ClockIcon,
   ContinueAfterIcon,
   DraftIcon,
   FolderIcon,
@@ -102,6 +109,8 @@ type ThreadMetaChipsProps = {
    * operator stay live.
    */
   holdWorkProgress?: boolean;
+  /** Single renderer snooze wake clock timestamp, when supplied by the sidebar. */
+  snoozeClockNow?: number;
   thread: NavigationThreadSummary;
 };
 
@@ -193,6 +202,7 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
   hideInstanceChip = false,
   prChips,
   chipVisibility,
+  snoozeClockNow,
   thread,
   waits,
   openWait,
@@ -582,6 +592,34 @@ const ThreadMetaChipsContent = memo(function ThreadMetaChipsContent({
           title="Input needed"
         >
           Input needed
+        </span>
+      ) : null}
+
+      {thread.snoozedUntil !== undefined && isThreadWoken(thread, snoozeClockNow ?? Date.now()) ? (
+        <span
+          aria-label="Woke from snooze"
+          className="thread-row__chip thread-row__chip--woke thread-row__chip--persistent"
+          data-thread-woke="true"
+          title="Woke from snooze"
+        >
+          <span aria-hidden="true" className="thread-row__chip-icon">
+            <BellIcon size={12} />
+          </span>
+          <span className="thread-row__chip-label">Woke</span>
+        </span>
+      ) : thread.snoozedUntil !== undefined && isThreadSnoozed(thread, snoozeClockNow ?? Date.now()) ? (
+        <span
+          aria-label={`Snoozed until ${formatSnoozeWakeTime(thread.snoozedUntil, snoozeClockNow ?? Date.now())}`}
+          className="thread-row__chip thread-row__chip--snoozed thread-row__chip--persistent"
+          data-thread-snoozed="true"
+          title={`Snoozed until ${formatSnoozeWakeTime(thread.snoozedUntil, snoozeClockNow ?? Date.now())}`}
+        >
+          <span aria-hidden="true" className="thread-row__chip-icon">
+            <ClockIcon size={12} />
+          </span>
+          <span className="thread-row__chip-label">
+            {formatSnoozeWakeTime(thread.snoozedUntil, snoozeClockNow ?? Date.now())}
+          </span>
         </span>
       ) : null}
 

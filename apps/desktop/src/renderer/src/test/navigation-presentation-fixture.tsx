@@ -6,6 +6,7 @@ import {
   type NavigationQueryRequest,
   type NavigationThreadSummary,
 } from "@pwragent/shared/contracts/navigation";
+import { isNavigationThreadInAttention, isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import { Sidebar } from "../features/navigation/Sidebar";
 import { DirectoriesList } from "../features/navigation/DirectoriesList";
 import { createAttentionOrderState, reconcileAttentionOrder } from "../features/navigation/attention-order";
@@ -30,16 +31,18 @@ type FixtureProps = {
    * `threads`: an action has changed a row and the next read is still due.
    */
   ownerThreads?: NavigationThreadSummary[];
+  snoozeClockNow?: number;
 };
 
 /** Whole test populations play the owner; the components receive distinct pages and descriptors. */
 function usePresentationOwner(props: FixtureProps) {
   const [limits, setLimits] = useState<Record<string, number>>({});
   const order = useRef(createAttentionOrderState());
+  const now = props.snoozeClockNow ?? Date.now();
   const ownerThreads = (props.ownerThreads ?? props.threads).map((thread) => props.thinkingThreadKeys?.[threadSummaryIdentityKey(thread)]
     ? { ...thread, threadStatus: "active" as const } : thread);
   const attention = reconcileAttentionOrder({ previous: order.current,
-    threads: ownerThreads.filter((thread) => thread.threadStatus === "active" || thread.inbox.inInbox),
+    threads: ownerThreads.filter((thread) => isNavigationThreadInAttention(thread, { now })),
     promoteOnTurnEnd: props.attentionPromoteOnTurnEnd ?? true });
   order.current = attention.state;
   const selectedThreadDirectoryKeys = props.directories.filter((directory) => {
@@ -52,17 +55,18 @@ function usePresentationOwner(props: FixtureProps) {
   const add = (id: string, query: NavigationQueryRequest["query"], threads = ownerThreads) => {
     const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", query,
       pageSize: limits[id] ?? (query.kind === "directory-index" || id === "lens-pins" ? 100 : 10) };
-    let page = navigationQueryFixture(request, { directories: props.directories, threads }, { ownerLensOrder: true });
+    let page = navigationQueryFixture(request, { directories: props.directories, threads }, { ownerLensOrder: true, now });
     if (query.kind === "directory" && selectedThread && !selectedThread.parentThreadId
       && selectedThreadDirectoryKeys.includes(query.directoryKey)
-      && (query.roots === "pinned" ? Boolean(selectedThread.pinnedRank) : !selectedThread.pinnedRank)
-      // Settled pages only settled roots, and Unpinned leaves them out.
+      && (query.roots === "pinned" ? Boolean(selectedThread.pinnedRank) : query.roots === "unpinned" ? !selectedThread.pinnedRank : true)
+      // Settled/Snoozed page only their own roots, and active sections leave them out.
       && (query.settled === undefined || (query.settled === "only") === (selectedThread.settledAt !== undefined))
+      && (query.snoozed === undefined || (query.snoozed === "only") === isThreadSnoozed(selectedThread, now))
       && !page.entries.some((entry) => entry.row.id === selectedThread.id && entry.row.source === selectedThread.source
         && entry.row.ref.ownerInstanceId === (selectedThread.federation?.ref.target.scope === "remote" ? selectedThread.federation.ref.target.instanceId : undefined))) {
       request.anchor = { kind: "thread", ref: { backend: selectedThread.source, threadId: selectedThread.id,
         ownerInstanceId: selectedThread.federation?.ref.target.scope === "remote" ? selectedThread.federation.ref.target.instanceId : undefined } };
-      page = navigationQueryFixture(request, { directories: props.directories, threads });
+      page = navigationQueryFixture(request, { directories: props.directories, threads }, { now });
     }
     if (id === "selected-context") {
       page.selectionDirectory = (index.directories ?? []).find((directory) => selectedThreadDirectoryKeys.includes(directory.key));
@@ -89,12 +93,33 @@ function usePresentationOwner(props: FixtureProps) {
     add("lens", { kind: "lens", lens: mode, ...(props.attentionScope ? { attention: props.attentionScope } : {}) }, attention.threads);
   } else if (mode !== "directories") add("lens", { kind: "lens", lens: mode }, ownerThreads);
   for (const directory of props.directories) {
-    add(`directory-pins:${directory.key}`, { kind: "directory", directoryKey: directory.key, roots: "pinned" });
-    // As the real demand: Settled pages on its own while open; Unpinned then asks for the rest.
+    // As the real demand: Snoozed and Settled page on their own while open;
+    // Pinned and Unpinned exclude snoozed/settled roots.
     const descriptor = index.directories?.find((row) => row.key === directory.key);
     const hasSettled = (descriptor?.settledRootCount ?? 0) > 0;
-    if (!directory.directoryThreadsCollapsed) add(`directory:${directory.key}`, { kind: "directory", directoryKey: directory.key, roots: "unpinned",
-      ...(hasSettled ? { settled: "exclude" as const } : {}) });
+    const hasSnoozed = (descriptor?.snoozedRootCount ?? 0) > 0;
+    add(`directory-pins:${directory.key}`, {
+      kind: "directory",
+      directoryKey: directory.key,
+      roots: "pinned",
+      ...(hasSnoozed ? { snoozed: "exclude" as const } : {}),
+    });
+    if (!directory.directoryThreadsCollapsed) {
+      add(`directory:${directory.key}`, {
+        kind: "directory",
+        directoryKey: directory.key,
+        roots: "unpinned",
+        ...(hasSettled ? { settled: "exclude" as const } : {}),
+        ...(hasSnoozed ? { snoozed: "exclude" as const } : {}),
+      });
+    }
+    if (hasSnoozed && descriptor?.snoozedCollapsed === false) {
+      add(`directory-snoozed:${directory.key}`, {
+        kind: "directory",
+        directoryKey: directory.key,
+        snoozed: "only",
+      });
+    }
     if (hasSettled && descriptor?.settledCollapsed === false) {
       add(`directory-settled:${directory.key}`, { kind: "directory", directoryKey: directory.key, roots: "unpinned", settled: "only" });
     }
@@ -110,10 +135,14 @@ function usePresentationOwner(props: FixtureProps) {
       return membership ? membership.includes(threadSummaryIdentityKey(thread))
         : thread.linkedDirectories.some((linked) => classifyDirectory(linked).key === directory.key);
     }) : undefined;
-    // As the real demand: a tray in a project with settled threads leaves out those settled apart from it.
-    const settled = directory && (index.directories?.find((row) => row.key === directory.key)?.settledRootCount ?? 0) > 0;
+    const descriptor = directory ? index.directories?.find((row) => row.key === directory.key) : undefined;
+    // As the real demand: a tray in a project with settled or snoozed threads leaves out those detached apart from it.
+    const settled = (descriptor?.settledRootCount ?? 0) > 0;
+    const snoozed = (descriptor?.snoozedRootCount ?? 0) > 0;
     add(`children:${navigationIdentityKey(parent)}`, { kind: "children", parent,
-      ...(directory ? { directoryKey: directory.key } : {}), ...(settled ? { settled: "exclude" as const } : {}) });
+      ...(directory ? { directoryKey: directory.key } : {}),
+      ...(settled ? { settled: "exclude" as const } : {}),
+      ...(snoozed ? { snoozed: "exclude" as const } : {}) });
   }
   const directories = (index.directories ?? []).map((descriptor) => ({ ...descriptor,
     launchpad: props.directories.find((directory) => directory.key === descriptor.key)?.launchpad }));

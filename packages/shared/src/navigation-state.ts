@@ -366,6 +366,13 @@ export function materializeNavigationThreads(params: {
       scheduledStart: overlay?.scheduledStart,
       pinnedRank: overlay?.pinnedRank,
       ...(overlay?.settledAt !== undefined ? { settledAt: overlay.settledAt } : {}),
+      ...(overlay?.snoozedUntil !== undefined ? { snoozedUntil: overlay.snoozedUntil } : {}),
+      ...(overlay?.snoozedAt !== undefined ? { snoozedAt: overlay.snoozedAt } : {}),
+      ...(() => {
+        const latestFailureAt = overlay?.lastTurnFailedAt
+          ?? overlay?.turnFailureLog?.reduce((max, entry) => Math.max(max, entry.occurredAt), 0);
+        return latestFailureAt ? { lastTurnFailedAt: latestFailureAt } : {};
+      })(),
       ...parentThread,
       forkSourceThreadId: overlay?.forkSourceThreadId,
       subthreadOrder: overlay?.subthreadOrder,
@@ -744,6 +751,8 @@ export function serializeNavigationSnapshotForHash(params: {
       keepCheckoutAwake: thread.keepCheckoutAwake ?? false,
       pinnedRank: thread.pinnedRank ?? null,
       settledAt: thread.settledAt ?? null,
+      snoozedUntil: thread.snoozedUntil ?? null,
+      snoozedAt: thread.snoozedAt ?? null,
       parentThreadId: thread.parentThreadId ?? null,
       parentThreadBackend: thread.parentThreadBackend ?? null,
       parentThreadInstanceId: thread.parentThreadInstanceId ?? null,
@@ -839,6 +848,7 @@ export function serializeNavigationSnapshotForHash(params: {
       directoryThreadsCollapsed:
         directory.directoryThreadsCollapsed ?? null,
       settledCollapsed: directory.settledCollapsed ?? null,
+      snoozedCollapsed: directory.snoozedCollapsed ?? null,
       // Forge Automation lives in the same overlay; a Save must get past
       // the unchanged-snapshot short-circuit too.
       forgeAutomation: directory.forgeAutomation ?? null,

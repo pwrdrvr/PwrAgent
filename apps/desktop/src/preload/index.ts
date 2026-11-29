@@ -5,6 +5,10 @@ import type {
   SettleDirectoryUnpinnedResponse,
 } from "@pwragent/shared/contracts/thread-settle";
 import type {
+  SetThreadSnoozeRequest,
+  SetThreadSnoozeResponse,
+} from "@pwragent/shared/contracts/thread-snooze";
+import type {
   ResourceCheckoutActionRequest, ResourceCheckoutActionResult, ResourceCheckoutsSnapshot, ResourceCheckoutsChangedEvent, ResourceCheckoutsWindowFocus, ResourceThreadRef,
 } from "@pwragent/shared/contracts/resource-checkouts";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
@@ -1356,6 +1360,7 @@ import {
   NAVIGATION_SET_THREAD_PIN_CHANNEL,
   NAVIGATION_SET_THREAD_SETTLED_CHANNEL,
   NAVIGATION_SETTLE_DIRECTORY_UNPINNED_CHANNEL,
+  NAVIGATION_SET_THREAD_SNOOZE_CHANNEL,
   NAVIGATION_SET_THREAD_REACTION_CHANNEL,
   NAVIGATION_SET_THREAD_LOCK_CHANNEL,
   NAVIGATION_SET_THREAD_CHECKOUT_HIBERNATION_CHANNEL,
@@ -3445,6 +3450,10 @@ const desktopApi = Object.freeze({
     request: SettleDirectoryUnpinnedRequest,
   ): Promise<SettleDirectoryUnpinnedResponse> =>
     await ipcRenderer.invoke(NAVIGATION_SETTLE_DIRECTORY_UNPINNED_CHANNEL, request),
+  setThreadSnooze: async (
+    request: SetThreadSnoozeRequest,
+  ): Promise<SetThreadSnoozeResponse> =>
+    await ipcRenderer.invoke(NAVIGATION_SET_THREAD_SNOOZE_CHANNEL, request),
   accessAgentMemory: async (request: AgentMemoryRequest): Promise<AgentMemoryResult> =>
     await ipcRenderer.invoke(AGENT_MEMORY_CHANNEL, request),
   setThreadAgent: async (

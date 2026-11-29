@@ -440,7 +440,12 @@ import {
   type SettleDirectoryUnpinnedRequest,
   type SettleDirectoryUnpinnedResponse,
 } from "@pwragent/shared/contracts/thread-settle";
+import {
+  type SetThreadSnoozeRequest,
+  type SetThreadSnoozeResponse,
+} from "@pwragent/shared/contracts/thread-snooze";
 import { afterLocalThreadParentChanged, setLocalThreadSettled, settleLocalDirectoryUnpinned } from "./thread-settle-service";
+import { setLocalThreadSnooze } from "./thread-snooze-service";
 import { markLocalThreadSeen } from "../app-server/mark-local-thread-seen";
 import { createThreadReviewStorage, getAppScheduledThreadActionStore, getAppStateMode } from "../storage/desktop-runtime-storage";
 import {
@@ -2158,14 +2163,35 @@ class DesktopAppServerService {
       // The owner's Forge Automation rides on its rows as stored there; only
       // the disclosure is this viewer's own.
       const directoryThreadsCollapsed: Record<string, boolean> = {};
+      const settledCollapsed: Record<string, boolean> = {};
+      const snoozedCollapsed: Record<string, boolean> = {};
       for (const directory of [...(page.directories ?? []), ...(page.selectionDirectory ? [page.selectionDirectory] : [])]) {
-        const collapsed = overlays[directory.key]?.directoryThreadsCollapsed;
-        if (collapsed !== undefined && collapsed !== directory.directoryThreadsCollapsed) {
-          directoryThreadsCollapsed[directory.key] = collapsed;
+        const overlay = overlays[directory.key];
+        if (!overlay) continue;
+        if (overlay.directoryThreadsCollapsed !== undefined && overlay.directoryThreadsCollapsed !== directory.directoryThreadsCollapsed) {
+          directoryThreadsCollapsed[directory.key] = overlay.directoryThreadsCollapsed;
+        }
+        if (overlay.settledCollapsed !== undefined && overlay.settledCollapsed !== directory.settledCollapsed) {
+          settledCollapsed[directory.key] = overlay.settledCollapsed;
+        }
+        if (overlay.snoozedCollapsed !== undefined && overlay.snoozedCollapsed !== directory.snoozedCollapsed) {
+          snoozedCollapsed[directory.key] = overlay.snoozedCollapsed;
         }
       }
-      return Object.keys(directoryThreadsCollapsed).length
-        ? { ...page, remoteOwner: { ...page.remoteOwner!, directoryThreadsCollapsed } } : page;
+      const hasDirectoryThreadsCollapsed = Object.keys(directoryThreadsCollapsed).length > 0;
+      const hasSettledCollapsed = Object.keys(settledCollapsed).length > 0;
+      const hasSnoozedCollapsed = Object.keys(snoozedCollapsed).length > 0;
+      return hasDirectoryThreadsCollapsed || hasSettledCollapsed || hasSnoozedCollapsed
+        ? {
+            ...page,
+            remoteOwner: {
+              ...page.remoteOwner!,
+              ...(hasDirectoryThreadsCollapsed ? { directoryThreadsCollapsed } : {}),
+              ...(hasSettledCollapsed ? { settledCollapsed } : {}),
+              ...(hasSnoozedCollapsed ? { snoozedCollapsed } : {}),
+            },
+          }
+        : page;
     }
     const sidebar = isSidebarDisplayQuery(request);
     return await getDesktopNavigationQueryStore().readPage({
@@ -8207,6 +8233,25 @@ class DesktopAppServerService {
     return response;
   }
 
+  /**
+   * Snooze or unsnooze one thread on its owner. A peer's thread goes to its
+   * owner, which must advertise the Settle/Snooze capability.
+   */
+  async setThreadSnooze(request: SetThreadSnoozeRequest): Promise<SetThreadSnoozeResponse> {
+    if (request.federationTarget && isRemoteFederationTarget(request.federationTarget)) {
+      const { federationTarget, ...remoteRequest } = request;
+      return await remoteSettleOwner(federationTarget).setThreadSnoozeV1(remoteRequest);
+    }
+    const response = await setLocalThreadSnooze(request);
+    logDebug("setThreadSnooze", {
+      backend: response.backend,
+      threadId: response.threadId,
+      snoozedUntil: response.snoozedUntil ?? null,
+      refusal: response.refusal ?? null,
+    });
+    return response;
+  }
+
   /** Settle Unpinned…: preview, then settle the confirmed list, on the project's owner. */
   async settleDirectoryUnpinned(request: SettleDirectoryUnpinnedRequest): Promise<SettleDirectoryUnpinnedResponse> {
     rejectNonUserDirectoryKey(request.directoryKey);
@@ -8924,10 +8969,13 @@ class DesktopAppServerService {
         });
       const collapsed = request.section === "settled"
         ? overlay.settledCollapsed === true
-        : overlay.directoryThreadsCollapsed === true;
+        : request.section === "snoozed"
+          ? overlay.snoozedCollapsed !== false
+          : overlay.directoryThreadsCollapsed === true;
       logDebug("setDirectoryThreadsCollapsed:remote-viewer", {
         instanceId: request.federationTarget.instanceId,
         directoryKey: request.directoryKey,
+        section: request.section ?? "unpinned",
         collapsed,
       });
       return {
@@ -8944,7 +8992,9 @@ class DesktopAppServerService {
     });
     const collapsed = request.section === "settled"
       ? overlay.settledCollapsed === true
-      : overlay.directoryThreadsCollapsed === true;
+      : request.section === "snoozed"
+        ? overlay.snoozedCollapsed !== false
+        : overlay.directoryThreadsCollapsed === true;
 
     logDebug("setDirectoryThreadsCollapsed", {
       directoryKey: request.directoryKey,
@@ -8956,7 +9006,9 @@ class DesktopAppServerService {
       backend: "codex",
       notification: request.section === "settled"
         ? { method: "directory/settledCollapsed/updated", params: { directoryKey: request.directoryKey, collapsed } }
-        : { method: "directory/threadsCollapsed/updated", params: { directoryKey: request.directoryKey, collapsed } },
+        : request.section === "snoozed"
+          ? { method: "directory/snoozedCollapsed/updated", params: { directoryKey: request.directoryKey, collapsed } }
+          : { method: "directory/threadsCollapsed/updated", params: { directoryKey: request.directoryKey, collapsed } },
     });
 
     return {

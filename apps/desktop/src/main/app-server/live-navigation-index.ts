@@ -45,7 +45,12 @@ type RowChange = {
 type RowPatch = {
   rows: Map<number, NavigationThreadSummary>;
   directories: Map<number, NavigationDirectoryActivity>;
-  observation?: { observedAt: number; inputRequestThreadKeys: ReadonlySet<string> };
+  observation?: {
+    observedAt: number;
+    inputRequestThreadKeys: ReadonlySet<string>;
+    openQuestionThreadKeys?: ReadonlySet<string>;
+    evaluatedAt?: number;
+  };
 };
 
 function clearRowPatch(patch: RowPatch): void {
@@ -77,6 +82,7 @@ type Source = {
   projectRows(rows: ProviderRow[], hasProvider: (key: string) => boolean): Promise<NavigationThreadSummary[]>;
   directories(rows: NavigationThreadSummary[]): Promise<Pick<NavigationQueryIndex, "directories" | "directoryCaseAliases" | "worktreeProjectAliases" | "worktreeRepositorySources">>;
   inputKeys(): ReadonlySet<string>;
+  openQuestionKeys?(): ReadonlySet<string>;
   notify(): void;
   retentionChanged?(bytes: number): void;
   failed(error: unknown): void;
@@ -134,6 +140,7 @@ export class LiveNavigationIndex {
   private seedVerification?: AppServerBackendScope | "checkout";
   private visibilityChanged = true;
   private lastDiscovery = 0;
+  private snoozeExpiredAt?: number;
   // The mounted remote cache is one source per host. Concurrent callers can
   // finish an older preparation independently when the source is replaced.
   private readonly viewers = new Map<object, ViewerState>();
@@ -153,6 +160,9 @@ export class LiveNavigationIndex {
         for (const i of changes.directories) bytes += directoryActivityBytes(index.directories[i]!) - directoryActivityBytes(previous.directories[i]!);
         if (index.inputRequestThreadKeys !== previous.inputRequestThreadKeys) {
           bytes += jsonBytes([...(index.inputRequestThreadKeys ?? [])]) - jsonBytes([...(previous.inputRequestThreadKeys ?? [])]);
+        }
+        if (index.openQuestionThreadKeys !== previous.openQuestionThreadKeys) {
+          bytes += jsonBytes([...(index.openQuestionThreadKeys ?? [])]) - jsonBytes([...(previous.openQuestionThreadKeys ?? [])]);
         }
       } else bytes = retainedIndexBytes(index, 0, Infinity);
       this.snapshotBytes.set(index, bytes);
@@ -257,7 +267,9 @@ export class LiveNavigationIndex {
         thread?: { id?: string };
         threadIds?: string[];
       };
-      const ids = n.method === "navigation/threadDirectories/updated" || n.method === "thread/settled/updated"
+      const ids = n.method === "navigation/threadDirectories/updated"
+        || n.method === "thread/settled/updated"
+        || n.method === "thread/snooze/updated"
         ? (params.threadIds?.length ? params.threadIds : [params.threadId])
         : [params.threadId ?? params.thread?.id ?? params.parentThreadId];
       if (!ids?.length || !ids[0]) this.gaps.add("overlay");
@@ -311,9 +323,41 @@ export class LiveNavigationIndex {
     else this.refreshRows(keys);
   }
 
+  private hasExpiredSnoozeIn(index: NavigationQueryIndex | undefined, now: number): boolean {
+    if (!index) return false;
+    const evaluatedAt = index.evaluatedAt ?? 0;
+    for (const row of index.threads) {
+      if (row.snoozedUntil !== undefined && row.snoozedUntil > evaluatedAt && row.snoozedUntil <= now) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private hasExpiredSnooze(now: number): boolean {
+    return this.hasExpiredSnoozeIn(this.snapshot, now);
+  }
+
+  private markExpiredSnoozes(now: number): void {
+    if (!this.snapshot) return;
+    const evaluatedAt = this.snapshot.evaluatedAt ?? 0;
+    let found = false;
+    for (const row of this.snapshot.threads) {
+      if (row.snoozedUntil !== undefined && row.snoozedUntil > evaluatedAt && row.snoozedUntil <= now) {
+        this.mark({ backend: row.source, id: row.id });
+        found = true;
+      }
+    }
+    if (found) this.snoozeExpiredAt = Math.max(this.snoozeExpiredAt ?? 0, now);
+  }
+
   async read(): Promise<NavigationQueryIndex> {
     this.observeVersion();
-    if (this.needsRetry || (this.snapshot && this.source.recheckMs && Date.now() - this.lastDiscovery >= this.source.recheckMs)) {
+    const now = Date.now();
+    if (this.hasExpiredSnooze(now)) {
+      this.markExpiredSnoozes(now);
+    }
+    if (this.needsRetry || (this.snapshot && this.source.recheckMs && now - this.lastDiscovery >= this.source.recheckMs)) {
       this.gaps.add(this.source.backend);
     }
     if (this.snapshot && (this.gaps.size || this.reconciling)) {
@@ -332,7 +376,7 @@ export class LiveNavigationIndex {
 
   isCurrent(index: NavigationQueryIndex): boolean {
     return !this.disposed && !this.pending && !this.reconciling && !this.changes.size && !this.gaps.size
-      && this.version === this.source.version() && this.snapshot === index;
+      && this.version === this.source.version() && this.snapshot === index && !this.hasExpiredSnooze(Date.now());
   }
 
   attachments(ref: NavigationIdentity) {
@@ -377,7 +421,29 @@ export class LiveNavigationIndex {
       if (serveStale) void observation.prepare.catch((error: unknown) => this.source.failed(error));
     }
     if (!state.serveStale) await state.prepare;
-    if (state.page?.owner === owner) return state.page.index;
+    const now = Date.now();
+    if (state.page?.owner === owner) {
+      if (!this.hasExpiredSnoozeIn(state.page.index, now)) return state.page.index;
+      // A mounted remote thread woke without changing the local owner index:
+      // advance `evaluatedAt` on the cached viewer snapshot (zero DB writes).
+      const priorViewer = state.page.index;
+      const wokenViewer = replaceNavigationQueryRows(
+        priorViewer,
+        new Map(),
+        priorViewer.inputRequestThreadKeys ?? new Set(),
+        nextNavigationObservation(),
+        new Map(),
+        now,
+        priorViewer.openQuestionThreadKeys,
+      );
+      state.page = { owner, index: wokenViewer };
+      if (priorViewer !== wokenViewer && priorViewer !== this.snapshot) setNavigationQuerySnapshotTrayBudget(priorViewer, 0);
+      if (this.source.retentionChanged && this.viewers.get(viewer.source) === state) {
+        this.viewerBytes = wokenViewer === owner ? 0 : this.charge(wokenViewer, priorViewer);
+        this.reportRetention();
+      }
+      return wokenViewer;
+    }
     const page = state.page;
     const patch = this.lastPatch;
     let index: NavigationQueryIndex;
@@ -390,8 +456,28 @@ export class LiveNavigationIndex {
         return [pos, { latestUpdatedAt: local.latestUpdatedAt,
           needsAttentionCount: mounted.needsAttentionCount + local.needsAttentionCount - page.owner.directories[pos]!.needsAttentionCount }] as const;
       }));
-      index = replaceNavigationQueryRows(page.index, rows, owner.inputRequestThreadKeys ?? new Set(), owner.observedAt!, counts);
-    } else index = createNavigationQuerySnapshot(state.apply!(owner), undefined, owner);
+      const nextEvaluatedAt = this.hasExpiredSnoozeIn(page.index, now)
+        ? Math.max(now, owner.evaluatedAt ?? 0)
+        : owner.evaluatedAt;
+      index = replaceNavigationQueryRows(
+        page.index,
+        rows,
+        owner.inputRequestThreadKeys ?? new Set(),
+        owner.observedAt!,
+        counts,
+        nextEvaluatedAt,
+        owner.openQuestionThreadKeys,
+      );
+    } else {
+      const applied = state.apply!(owner);
+      index = createNavigationQuerySnapshot(
+        applied.evaluatedAt === undefined || this.hasExpiredSnoozeIn(applied, now)
+          ? { ...applied, evaluatedAt: Math.max(now, applied.evaluatedAt ?? 0) }
+          : applied,
+        undefined,
+        owner,
+      );
+    }
     state.page = { owner, index };
     if (page && page.index !== index && page.index !== this.snapshot) setNavigationQuerySnapshotTrayBudget(page.index, 0);
     if (this.source.retentionChanged && this.viewers.get(viewer.source) === state) {
@@ -441,7 +527,7 @@ export class LiveNavigationIndex {
     // provider and its overlay rows stay mounted.
     if (index && gaps.length === 1 && gaps[0] === "geometry") {
       index = createNavigationQuerySnapshot({ ...index, ...await this.source.directories(index.threads),
-        observedAt, coverage: this.seedCoverage ?? index.coverage }, undefined, undefined, index);
+        observedAt, evaluatedAt: Date.now(), coverage: this.seedCoverage ?? index.coverage }, undefined, undefined, index);
       this.rememberDirectories(index);
     } else if (index && gaps.length && gaps.every((scope) => scope !== "geometry" && scope !== "checkout" && scope !== "saved" && scope !== "overlay" && scope !== this.source.backend)) {
       for (const scope of gaps) {
@@ -570,8 +656,16 @@ export class LiveNavigationIndex {
 
   private publishRowPatch(index: NavigationQueryIndex, patch: RowPatch): NavigationQueryIndex {
     if (!patch.observation) return index;
-    const { observedAt, inputRequestThreadKeys } = patch.observation;
-    const next = replaceNavigationQueryRows(index, patch.rows, inputRequestThreadKeys, observedAt, patch.directories);
+    const { observedAt, inputRequestThreadKeys, openQuestionThreadKeys, evaluatedAt } = patch.observation;
+    const next = replaceNavigationQueryRows(
+      index,
+      patch.rows,
+      inputRequestThreadKeys,
+      observedAt,
+      patch.directories,
+      evaluatedAt,
+      openQuestionThreadKeys,
+    );
     if (index !== next) {
       this.lastPatch = { from: new WeakRef(index), to: next, rows: [...patch.rows.keys()], directories: [...patch.directories.keys()] };
     }
@@ -770,15 +864,36 @@ export class LiveNavigationIndex {
       patch.directories.get(position)!.latestUpdatedAt = latest;
     }
     const inputRequestThreadKeys = this.source.inputKeys();
+    const openQuestionThreadKeys = this.source.openQuestionKeys?.();
+    const expiredAt = this.snoozeExpiredAt;
+    this.snoozeExpiredAt = undefined;
+    const evaluatedAt = expiredAt !== undefined ? Math.max(Date.now(), expiredAt) : undefined;
     if (!geometry && structural.length === 0) {
       const previousKeys = patch.observation?.inputRequestThreadKeys ?? index.inputRequestThreadKeys;
       const inputKeysChanged = !isDeepStrictEqual(inputRequestThreadKeys, new Set(previousKeys));
-      if (changed || inputKeysChanged) {
-        patch.observation = { observedAt, inputRequestThreadKeys };
+      const previousQuestionKeys = patch.observation?.openQuestionThreadKeys ?? index.openQuestionThreadKeys;
+      const questionKeysChanged = openQuestionThreadKeys !== undefined
+        && !isDeepStrictEqual(openQuestionThreadKeys, new Set(previousQuestionKeys));
+      if (changed || inputKeysChanged || questionKeysChanged || evaluatedAt !== undefined) {
+        patch.observation = {
+          observedAt,
+          inputRequestThreadKeys,
+          ...(openQuestionThreadKeys !== undefined
+            ? { openQuestionThreadKeys }
+            : patch.observation?.openQuestionThreadKeys !== undefined
+              ? { openQuestionThreadKeys: patch.observation.openQuestionThreadKeys }
+              : {}),
+          ...(evaluatedAt !== undefined
+            ? { evaluatedAt }
+            : patch.observation?.evaluatedAt !== undefined
+              ? { evaluatedAt: patch.observation.evaluatedAt }
+              : {}),
+        };
       }
-      // Input requests have their own membership and observation boundaries.
-      // A later wave can restore the prior set while advancing its watermark.
-      return inputKeysChanged ? this.publishRowPatch(index, patch) : index;
+      // Input requests and open operator questions have their own membership
+      // and observation boundaries. A later wave can restore the prior set
+      // while advancing its watermark.
+      return inputKeysChanged || questionKeysChanged ? this.publishRowPatch(index, patch) : index;
     }
     const edit = structural[0];
     if (!geometry && structural.length === 1 && edit) {
@@ -788,7 +903,8 @@ export class LiveNavigationIndex {
         let next: NavigationQueryIndex;
         if (isolated) {
           next = replaceNavigationQueryMember(index, edit.member, edit.added ? undefined : this.positions.get(edit.id)!,
-            membership.position === undefined ? undefined : { position: membership.position, row: membership.directory }, inputRequestThreadKeys, observedAt);
+            membership.position === undefined ? undefined : { position: membership.position, row: membership.directory },
+            inputRequestThreadKeys, observedAt, openQuestionThreadKeys);
           const previousBytes = this.snapshotBytes.get(index);
           if (previousBytes !== undefined) {
             const memberBytes = jsonBytes(edit.member) + Number(index.threads.length > Number(!edit.added));
@@ -796,15 +912,20 @@ export class LiveNavigationIndex {
               : jsonBytes(next.directories[membership.position]) - jsonBytes(index.directories[membership.position]);
             const keysBytes = next.inputRequestThreadKeys === index.inputRequestThreadKeys ? 0
               : jsonBytes([...(next.inputRequestThreadKeys ?? [])]) - jsonBytes([...(index.inputRequestThreadKeys ?? [])]);
+            const questionKeysBytes = next.openQuestionThreadKeys === index.openQuestionThreadKeys ? 0
+              : jsonBytes([...(next.openQuestionThreadKeys ?? [])]) - jsonBytes([...(index.openQuestionThreadKeys ?? [])]);
             const observationBytes = jsonBytes(next.observedAt) - jsonBytes(index.observedAt);
-            this.snapshotBytes.set(next, previousBytes + (edit.added ? memberBytes : -memberBytes) + directoryBytes + keysBytes + observationBytes);
+            this.snapshotBytes.set(next, previousBytes + (edit.added ? memberBytes : -memberBytes) + directoryBytes + keysBytes + questionKeysBytes + observationBytes);
           }
         } else {
           const nextDirectories = patch.directories.size || membership.directory ? index.directories.slice() : index.directories;
           for (const [position, activity] of patch.directories) nextDirectories[position] = { ...nextDirectories[position]!, ...activity };
           if (membership.position !== undefined) nextDirectories[membership.position] = membership.directory;
-          next = createNavigationQuerySnapshot({ ...index, threads: [...this.rows.values()], directories: nextDirectories, inputRequestThreadKeys,
-            observedAt }, undefined, undefined, index);
+          next = createNavigationQuerySnapshot({
+            ...index, threads: [...this.rows.values()], directories: nextDirectories, inputRequestThreadKeys,
+            ...(openQuestionThreadKeys !== undefined ? { openQuestionThreadKeys } : {}),
+            observedAt, evaluatedAt: evaluatedAt ?? index.evaluatedAt ?? Date.now(),
+          }, undefined, undefined, index);
         }
         if (edit.added && membership.position !== undefined) this.directoryPositions.set(edit.id, [membership.position]);
         else if (!edit.added) this.directoryPositions.delete(edit.id);
@@ -821,8 +942,11 @@ export class LiveNavigationIndex {
     await this.beginDirectoryReconciliation();
     const threads = [...this.rows.values()];
     const projects = await this.source.directories(threads);
-    const next = createNavigationQuerySnapshot({ ...projects, coverage: index.coverage, threads, inputRequestThreadKeys,
-      observedAt }, undefined, undefined, index);
+    const next = createNavigationQuerySnapshot({
+      ...projects, coverage: index.coverage, threads, inputRequestThreadKeys,
+      ...(openQuestionThreadKeys !== undefined ? { openQuestionThreadKeys } : {}),
+      observedAt, evaluatedAt: evaluatedAt ?? Date.now(),
+    }, undefined, undefined, index);
     this.rememberDirectories(next);
     this.positions = new Map(next.threads.map((row, i) => [key(row), i]));
     return next;

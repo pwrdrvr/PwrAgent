@@ -202,6 +202,7 @@ import { ProjectIndex, type ProjectIndexEntry } from "./ProjectIndex";
 import { projectTurnMarks } from "./project-index";
 import { ForgeAutomationDialog } from "../forge-automation/ForgeAutomationDialog";
 import { SettleUnpinnedDialog } from "./SettleUnpinnedDialog";
+import { SidebarSnoozeCustomDialog, SnoozeMenuCascade } from "./SnoozeCustomTimeDialog";
 import { bulkSettleTargets } from "./bulk-settle";
 import {
   threadSettleOffered,
@@ -211,6 +212,12 @@ import {
   type SettleDirectoryUnpinnedCandidate,
   type SettleDirectoryUnpinnedResponse,
 } from "@pwragent/shared/contracts/thread-settle";
+import {
+  isThreadSnoozed,
+  isThreadWoken,
+  threadSnoozeOffered,
+  type SetThreadSnoozeResponse,
+} from "@pwragent/shared/contracts/thread-snooze";
 import { ResumeForgeAutomationDialog } from "../forge-automation/ResumeForgeAutomationDialog";
 import { usePublishForgeAutomationOpener } from "../forge-automation/thread-hands-off";
 import {
@@ -691,12 +698,24 @@ type SidebarProps = {
     directory: NavigationDirectorySummary,
     collapsed: boolean,
   ) => Promise<void>;
+  onSetDirectorySnoozedCollapsed?: (
+    directory: NavigationDirectorySummary,
+    collapsed: boolean,
+  ) => Promise<void>;
   /** Settle or Unsettle a thread on its owner. Without it no row offers Settle. */
   onSetThreadSettled?: (
     thread: NavigationThreadSummary,
     settled: boolean,
     options?: { keepError?: boolean },
   ) => Promise<SetThreadSettledResponse | undefined>;
+  /** Snooze or unsnooze a thread on its owner. Without it no row offers Snooze. */
+  onSetThreadSnooze?: (
+    thread: NavigationThreadSummary,
+    snoozedUntil: number | null,
+    options?: { keepError?: boolean },
+  ) => Promise<SetThreadSnoozeResponse | undefined>;
+  /** Single renderer snooze wake clock timestamp. */
+  snoozeClockNow?: number;
   /** Settle Unpinned… on a project's owner: candidates, then the confirmed list. */
   onSettleDirectoryUnpinned?: (
     directory: Pick<NavigationDirectorySummary, "key" | "label">,
@@ -950,6 +969,139 @@ export function Sidebar(props: SidebarProps) {
 
 const EMPTY_DIRECTORY_KEYS: readonly string[] = [];
 
+function useSidebarRowHandlers(
+  props: SidebarProps,
+  revealHoverStableSnapshot: <Revealed>(operation: () => Revealed) => Revealed,
+  pinnedThreadsOnTop: boolean,
+  pinnedGroupShown: boolean,
+) {
+  const releasedOpenLaunchpad = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onOpenLaunchpad,
+  );
+  const releasedReorderDirectoryPins = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onReorderDirectoryPins,
+  );
+  const releasedReorderThreadPins = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onReorderThreadPins,
+  );
+  const releasedSetDirectoryPin = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onSetDirectoryPin,
+  );
+  const releasedSetDirectoryThreadsCollapsed = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onSetDirectoryThreadsCollapsed,
+  );
+  const releasedSetDirectorySettledCollapsed = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onSetDirectorySettledCollapsed,
+  );
+  const releasedSetDirectorySnoozedCollapsed = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onSetDirectorySnoozedCollapsed,
+  );
+  const releasedSetSubthreadsCollapsed = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onSetSubthreadsCollapsed,
+  );
+  // Directories and a lens with a Pinned group are the ones whose pin action
+  // moves a row (into or out of the group), so they have to reveal the
+  // result. Elsewhere pins render in place and the freeze must survive the
+  // write. One stable wrapper spanning both, rather than a lens-dependent
+  // identity: a row's `memo` cannot bail out past a handler that changes
+  // when the lens does.
+  //
+  // A pin also opens a closed Pinned group: selection follows the thread
+  // into the group, and a closed group would hide the selected row.
+  function revealPinChange<Result>(operation: () => Result): Result {
+    return lensShowsPinOrder(props.browseMode, pinnedThreadsOnTop)
+      ? revealHoverStableSnapshot(operation)
+      : operation();
+  }
+  const setThreadPin = useStableRowCallback(
+    props.onSetThreadPin
+      ? (thread: NavigationThreadSummary, pinned: boolean): Promise<void> => {
+          if (pinned && pinnedGroupShown && props.pinnedGroupCollapsed) {
+            props.onSetPinnedGroupCollapsed?.(false);
+          }
+          return revealPinChange(() => props.onSetThreadPin!(thread, pinned));
+        }
+      : undefined,
+  );
+  const releasedUpdateSubthreadOrder = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onUpdateSubthreadOrder,
+  );
+  // A drop on a row. The tray the thread lands in opens, so the drop shows
+  // where the thread went rather than making it vanish. A refused drop
+  // closes it again. Resolves the owner's answer, so a drop can follow up.
+  const nestThread = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onSetThreadParent
+      ? (thread: NavigationThreadSummary, parent: NavigationThreadSummary): Promise<boolean | void> => {
+          const setCollapsed = parent.subthreadsCollapsed === true
+            ? props.onSetSubthreadsCollapsed
+            : undefined;
+          void setCollapsed?.(parent, false);
+          return props.onSetThreadParent!(thread, parent.id, parent.source, !parent.federation).then((saved) => {
+            if (saved === false) void setCollapsed?.(parent, true);
+            return saved;
+          });
+        }
+      : undefined,
+  );
+  // The row callbacks this component only forwards. (`onDetachPullRequest`
+  // is absent: the rows get this component's own `detachPullRequests`, which
+  // owns the confirmation dialog and is already stable.) They are stable in the
+  // app today because `App` happens to supply stable references, and that is
+  // not a contract a memoized row should rest on — the row's bail-out must
+  // hold whatever an ancestor does with its own arrows.
+  const forwardedPrefetchPullRequests = useStableRowCallback(
+    props.onPrefetchPullRequests,
+  );
+  const forwardedPrefetchGitWorkingState = useStableRowCallback(
+    props.onPrefetchGitWorkingState,
+  );
+  const forwardedRevealSelectedThreadComplete = useStableRowCallback(
+    props.onRevealSelectedThreadComplete,
+  );
+  const forwardedSetThreadReaction = useStableRowCallback(
+    props.onSetThreadReaction,
+  );
+  const forwardedUnbindMessagingBinding = useStableRowCallback(
+    props.onUnbindMessagingBinding,
+  );
+  // Every member is permanently stable, so the object itself needs no memo —
+  // nothing reads its identity, only the handlers it carries. Each one is
+  // `undefined` exactly when its operation is, because presence is what the
+  // lists read to decide whether to render the affordance at all.
+  const hoverReleasedListHandlers = {
+    openLaunchpad: releasedOpenLaunchpad,
+    reorderDirectoryPins: releasedReorderDirectoryPins,
+    reorderThreadPins: releasedReorderThreadPins,
+    setDirectoryPin: releasedSetDirectoryPin,
+    setDirectoryThreadsCollapsed: releasedSetDirectoryThreadsCollapsed,
+    setDirectorySettledCollapsed: releasedSetDirectorySettledCollapsed,
+    setDirectorySnoozedCollapsed: releasedSetDirectorySnoozedCollapsed,
+    setSubthreadsCollapsed: releasedSetSubthreadsCollapsed,
+    setThreadPin,
+    nestThread,
+    updateSubthreadOrder: releasedUpdateSubthreadOrder,
+  };
+  return {
+    hoverReleasedListHandlers,
+    revealPinChange,
+    forwardedPrefetchPullRequests,
+    forwardedPrefetchGitWorkingState,
+    forwardedRevealSelectedThreadComplete,
+    forwardedSetThreadReaction,
+    forwardedUnbindMessagingBinding,
+  };
+}
+
 const MemoSidebarContent = memo(SidebarContent);
 
 function SidebarContent(props: SidebarProps) {
@@ -1063,6 +1215,8 @@ function SidebarContent(props: SidebarProps) {
   const [projectCheckoutsDirectory, setProjectCheckoutsDirectory] = useState<NavigationDirectorySummary>();
   /** The project whose Settle Unpinned… confirmation is open. */
   const [settleUnpinnedDirectory, setSettleUnpinnedDirectory] = useState<Pick<NavigationDirectorySummary, "key" | "label">>();
+  /** The thread(s) whose custom Snooze time dialog is open. */
+  const [snoozeCustomTargets, setSnoozeCustomTargets] = useState<NavigationThreadSummary[]>();
   /** The project whose Forge Automation dialog is open. */
   const [forgeAutomationDialog, setForgeAutomationDialog] = useState<
     { directory: NavigationDirectorySummary; returnFocus?: RefObject<HTMLElement | null> } | undefined
@@ -1573,117 +1727,20 @@ function SidebarContent(props: SidebarProps) {
    */
   const releaseHoverStableSnapshot = hoverStableSnapshot.release;
   const revealHoverStableSnapshot = hoverStableSnapshot.reveal;
-  const releasedOpenLaunchpad = useRevealListChange(
+  const {
+    hoverReleasedListHandlers,
+    revealPinChange,
+    forwardedPrefetchPullRequests,
+    forwardedPrefetchGitWorkingState,
+    forwardedRevealSelectedThreadComplete,
+    forwardedSetThreadReaction,
+    forwardedUnbindMessagingBinding,
+  } = useSidebarRowHandlers(
+    props,
     revealHoverStableSnapshot,
-    props.onOpenLaunchpad,
+    pinnedThreadsOnTop,
+    pinnedGroupShown,
   );
-  const releasedReorderDirectoryPins = useRevealListChange(
-    revealHoverStableSnapshot,
-    props.onReorderDirectoryPins,
-  );
-  const releasedReorderThreadPins = useRevealListChange(
-    revealHoverStableSnapshot,
-    props.onReorderThreadPins,
-  );
-  const releasedSetDirectoryPin = useRevealListChange(
-    revealHoverStableSnapshot,
-    props.onSetDirectoryPin,
-  );
-  const releasedSetDirectoryThreadsCollapsed = useRevealListChange(
-    revealHoverStableSnapshot,
-    props.onSetDirectoryThreadsCollapsed,
-  );
-  const releasedSetDirectorySettledCollapsed = useRevealListChange(
-    revealHoverStableSnapshot,
-    props.onSetDirectorySettledCollapsed,
-  );
-  const releasedSetSubthreadsCollapsed = useRevealListChange(
-    revealHoverStableSnapshot,
-    props.onSetSubthreadsCollapsed,
-  );
-  // Directories and a lens with a Pinned group are the ones whose pin action
-  // moves a row (into or out of the group), so they have to reveal the
-  // result. Elsewhere pins render in place and the freeze must survive the
-  // write. One stable wrapper spanning both, rather than a lens-dependent
-  // identity: a row's `memo` cannot bail out past a handler that changes
-  // when the lens does.
-  //
-  // A pin also opens a closed Pinned group: selection follows the thread
-  // into the group, and a closed group would hide the selected row.
-  function revealPinChange<Result>(operation: () => Result): Result {
-    return lensShowsPinOrder(props.browseMode, pinnedThreadsOnTop)
-      ? revealHoverStableSnapshot(operation)
-      : operation();
-  }
-  const setThreadPin = useStableRowCallback(
-    props.onSetThreadPin
-      ? (thread: NavigationThreadSummary, pinned: boolean): Promise<void> => {
-          if (pinned && pinnedGroupShown && props.pinnedGroupCollapsed) {
-            props.onSetPinnedGroupCollapsed?.(false);
-          }
-          return revealPinChange(() => props.onSetThreadPin!(thread, pinned));
-        }
-      : undefined,
-  );
-  const releasedUpdateSubthreadOrder = useRevealListChange(
-    revealHoverStableSnapshot,
-    props.onUpdateSubthreadOrder,
-  );
-  // A drop on a row. The tray the thread lands in opens, so the drop shows
-  // where the thread went rather than making it vanish. A refused drop
-  // closes it again. Resolves the owner's answer, so a drop can follow up.
-  const nestThread = useRevealListChange(
-    revealHoverStableSnapshot,
-    props.onSetThreadParent
-      ? (thread: NavigationThreadSummary, parent: NavigationThreadSummary): Promise<boolean | void> => {
-          const setCollapsed = parent.subthreadsCollapsed === true
-            ? props.onSetSubthreadsCollapsed
-            : undefined;
-          void setCollapsed?.(parent, false);
-          return props.onSetThreadParent!(thread, parent.id, parent.source, !parent.federation).then((saved) => {
-            if (saved === false) void setCollapsed?.(parent, true);
-            return saved;
-          });
-        }
-      : undefined,
-  );
-  // The row callbacks this component only forwards. (`onDetachPullRequest`
-  // is absent: the rows get this component's own `detachPullRequests`, which
-  // owns the confirmation dialog and is already stable.) They are stable in the
-  // app today because `App` happens to supply stable references, and that is
-  // not a contract a memoized row should rest on — the row's bail-out must
-  // hold whatever an ancestor does with its own arrows.
-  const forwardedPrefetchPullRequests = useStableRowCallback(
-    props.onPrefetchPullRequests,
-  );
-  const forwardedPrefetchGitWorkingState = useStableRowCallback(
-    props.onPrefetchGitWorkingState,
-  );
-  const forwardedRevealSelectedThreadComplete = useStableRowCallback(
-    props.onRevealSelectedThreadComplete,
-  );
-  const forwardedSetThreadReaction = useStableRowCallback(
-    props.onSetThreadReaction,
-  );
-  const forwardedUnbindMessagingBinding = useStableRowCallback(
-    props.onUnbindMessagingBinding,
-  );
-  // Every member is permanently stable, so the object itself needs no memo —
-  // nothing reads its identity, only the handlers it carries. Each one is
-  // `undefined` exactly when its operation is, because presence is what the
-  // lists read to decide whether to render the affordance at all.
-  const hoverReleasedListHandlers = {
-    openLaunchpad: releasedOpenLaunchpad,
-    reorderDirectoryPins: releasedReorderDirectoryPins,
-    reorderThreadPins: releasedReorderThreadPins,
-    setDirectoryPin: releasedSetDirectoryPin,
-    setDirectoryThreadsCollapsed: releasedSetDirectoryThreadsCollapsed,
-    setDirectorySettledCollapsed: releasedSetDirectorySettledCollapsed,
-    setSubthreadsCollapsed: releasedSetSubthreadsCollapsed,
-    setThreadPin,
-    nestThread,
-    updateSubthreadOrder: releasedUpdateSubthreadOrder,
-  };
   // Counts cover the owner's full population, independently of the visible lens range.
   const ownerCountPage = props.pagedNavigation?.resources.get("directory-index")?.state.page;
   // Coverage reports discovery progress separately. Suppressing the owner's
@@ -2523,11 +2580,6 @@ function SidebarContent(props: SidebarProps) {
     void revealHoverStableSnapshot(() => props.onMarkThreadsSeen?.(threads));
   };
 
-  const settleFromContextMenu = (thread: NavigationThreadSummary): void => {
-    setContextMenu(undefined);
-    void revealHoverStableSnapshot(() => props.onSetThreadSettled?.(thread, thread.settledAt === undefined));
-  };
-
   const removeRemotePinsFromContextMenu = (
     threads: NavigationThreadSummary[],
   ): void => {
@@ -3101,12 +3153,13 @@ function SidebarContent(props: SidebarProps) {
   const threadCanRename = (thread: NavigationThreadSummary): boolean =>
     Boolean(props.onRenameThread)
     && threadSupportsRename(thread, threadBackends(thread), Boolean(federationTarget));
+  const snoozeClockNow = props.snoozeClockNow;
   const threadCanMarkRead = (thread: NavigationThreadSummary): boolean =>
     Boolean(props.onMarkThreadsSeen)
-    && thread.inbox.inInbox
+    && (thread.inbox.inInbox || isThreadWoken(thread, snoozeClockNow ?? Date.now()))
     && threadCanRouteRemoteCapability(thread, "thread_navigation");
-  // Settle is the owner's. A peer that predates it gets no Settle item on
-  // its threads, here or in its own window.
+  // Settle and Snooze are the owner's. A peer that predates them gets neither
+  // item on its threads, here or in its own window.
   const threadCanSettle = (thread: NavigationThreadSummary): boolean =>
     Boolean(props.onSetThreadSettled)
     && threadSettleOffered(thread, federationTarget ? props.federationOwnerSettle === true : undefined);
@@ -3778,18 +3831,6 @@ function SidebarContent(props: SidebarProps) {
       && props.onReorderThreadPins,
   );
   // Settle sits right below the pin items. A settled row offers Unsettle in
-  // its place. Settle files the row's tray with it, so it waits while the
-  // thread or a loaded sub-thread is working or has a queued send, and says
-  // so. The owner checks the whole tray again when asked. A row inside a
-  // settled tray already moves with it, so it offers no Settle of its own.
-  const contextMenuCanSettle = Boolean(
-    contextMenuPinThread && !contextMenuIsBulk && threadCanSettle(contextMenuPinThread)
-      && (contextMenuPinThread.settledAt !== undefined
-        || !hasSettledAncestor(contextMenuPinThread, navigationThreadByKey)),
-  );
-  const contextMenuSettleRefusal = contextMenuCanSettle && contextMenuPinThread!.settledAt === undefined
-    ? threadSettleRefusal(contextMenuPinThread!, loadedDescendants(contextMenuPinThread!, navigationThreadByKey))
-    : undefined;
   const contextMenuHasCreationActions =
     contextMenuCanCreateSubthread || contextMenuCanFork;
   const contextMenuHasManagementActions =
@@ -4490,6 +4531,10 @@ function SidebarContent(props: SidebarProps) {
                 onSetDirectorySettledCollapsed={
                   hoverReleasedListHandlers.setDirectorySettledCollapsed
                 }
+                onSetDirectorySnoozedCollapsed={
+                  hoverReleasedListHandlers.setDirectorySnoozedCollapsed
+                }
+                snoozeClockNow={snoozeClockNow}
                 onOpenDirectoryContextMenu={
                   props.onSetDirectoryPin || props.onMarkDirectoriesSeen || props.onMarkThreadsSeen || props.onArchiveDirectories
                     ? openDirectoryContextMenu
@@ -4536,6 +4581,7 @@ function SidebarContent(props: SidebarProps) {
                   queuedMessageThreadKeys={props.queuedMessageThreadKeys}
                   draftThreadKeys={props.draftThreadKeys}
                   composerSourceThreadKey={props.composerSourceThreadKey}
+                  snoozeClockNow={snoozeClockNow}
                   actionsMenuThreadKey={actionsMenuThreadKey}
                   renamingRow={renamingRow}
                   onRequestRenameThread={requestRenameFromRow}
@@ -4586,6 +4632,50 @@ function SidebarContent(props: SidebarProps) {
         {federationLabel ? null : props.footerStatus}
 
         {(function renderThreadContextMenu() {
+          // Always compute menu presets against live wall-clock time when the
+          // menu renders rather than `snoozeClockNow`, which only ticks on
+          // snooze wake transitions.
+          const menuSnoozeNow = Date.now();
+          const settleFromContextMenu = (thread: NavigationThreadSummary): void => {
+            setContextMenu(undefined);
+            void revealHoverStableSnapshot(() => props.onSetThreadSettled?.(thread, thread.settledAt === undefined));
+          };
+          const contextMenuCanSettle = Boolean(
+            contextMenuPinThread && !contextMenuIsBulk && threadCanSettle(contextMenuPinThread)
+              && (contextMenuPinThread.settledAt !== undefined
+                || !hasSettledAncestor(contextMenuPinThread, navigationThreadByKey)),
+          );
+          const contextMenuSettleRefusal = contextMenuCanSettle && contextMenuPinThread!.settledAt === undefined
+            ? threadSettleRefusal(contextMenuPinThread!, loadedDescendants(contextMenuPinThread!, navigationThreadByKey))
+            : undefined;
+          const threadCanSnooze = (thread: NavigationThreadSummary): boolean =>
+            Boolean(props.onSetThreadSnooze)
+            && threadSnoozeOffered(thread, federationTarget ? props.federationOwnerSettle === true : undefined);
+          const contextMenuCanSnooze = Boolean(
+            contextMenuPinThread && !contextMenuIsBulk && threadCanSnooze(contextMenuPinThread),
+          );
+          const snoozeThreads = (threads: NavigationThreadSummary[], until: number | null): void => {
+            setContextMenu(undefined);
+            let sent = 0;
+            void revealHoverStableSnapshot(async () => {
+              for (const thread of threads) {
+                await props.onSetThreadSnooze?.(thread, until, sent++ ? { keepError: true } : undefined);
+              }
+            });
+          };
+          const openCustomSnoozeDialog = (threads: NavigationThreadSummary[]): void => {
+            setContextMenu(undefined);
+            setSnoozeCustomTargets(threads);
+          };
+          const bulkSnoozableThreads = contextMenuIsBulk
+            ? contextMenuThreads.filter(threadCanSnooze)
+            : [];
+          const bulkSnoozedThreads = bulkSnoozableThreads.filter((thread) =>
+            isThreadSnoozed(thread, menuSnoozeNow),
+          );
+          const contextMenuThreadIsSnoozed = Boolean(
+            contextMenuPinThread && isThreadSnoozed(contextMenuPinThread, menuSnoozeNow),
+          );
           // A selection settles as the single menu does, tray by tray.
           const bulkSettle = contextMenuIsBulk && props.onSetThreadSettled
             ? bulkSettleTargets(contextMenuThreads, navigationThreadByKey, threadCanSettle)
@@ -4667,11 +4757,28 @@ function SidebarContent(props: SidebarProps) {
                         ) : null}
                       </div>
                     ) : null,
-                    // Settle, Unsettle and Archive put threads away, as in
-                    // the single thread's menu.
-                    bulkSettle?.settle.length || bulkSettle?.unsettle.length || bulkSettle?.working
-                      || bulkArchivableThreads.length > 0 ? (
+                    // Snooze, Settle, Unsettle and Archive put threads away,
+                    // as in the single thread's menu.
+                    bulkSnoozableThreads.length > 0 || bulkSettle?.settle.length || bulkSettle?.unsettle.length
+                      || bulkSettle?.working || bulkArchivableThreads.length > 0 ? (
                       <div key="put-away" className="thread-context-menu__section">
+                        {bulkSnoozedThreads.length > 0 ? (
+                          <button
+                            role="menuitem"
+                            type="button"
+                            onClick={() => snoozeThreads(bulkSnoozedThreads, null)}
+                          >
+                            Unsnooze {formatThreadCount(bulkSnoozedThreads.length)}
+                          </button>
+                        ) : null}
+                        {bulkSnoozableThreads.length > 0 ? (
+                          <SnoozeMenuCascade
+                            label={`Snooze ${formatThreadCount(bulkSnoozableThreads.length)}`}
+                            now={menuSnoozeNow}
+                            onSelectPreset={(until) => snoozeThreads(bulkSnoozableThreads, until)}
+                            onSelectCustom={() => openCustomSnoozeDialog(bulkSnoozableThreads)}
+                          />
+                        ) : null}
                         {bulkSettle?.settle.length ? (
                           <button
                             aria-label={bulkSettle.working
@@ -4866,10 +4973,27 @@ function SidebarContent(props: SidebarProps) {
                         ) : null}
                       </div>
                     ) : null,
-                    // Settle and Archive both put a finished thread away, so
-                    // they share a section: Settle first, Archive after it.
-                    contextMenuCanSettle || contextMenuCanArchive ? (
+                    // Snooze, Settle and Archive put a thread away, so they
+                    // share a section: Snooze, Settle, Archive.
+                    contextMenuCanSnooze || contextMenuCanSettle || contextMenuCanArchive ? (
                       <div key="put-away" className="thread-context-menu__section">
+                        {contextMenuCanSnooze && contextMenuThreadIsSnoozed ? (
+                          <button
+                            role="menuitem"
+                            type="button"
+                            onClick={() => snoozeThreads([contextMenuPinThread!], null)}
+                          >
+                            Unsnooze
+                          </button>
+                        ) : null}
+                        {contextMenuCanSnooze ? (
+                          <SnoozeMenuCascade
+                            label="Snooze"
+                            now={menuSnoozeNow}
+                            onSelectPreset={(until) => snoozeThreads([contextMenuPinThread!], until)}
+                            onSelectCustom={() => openCustomSnoozeDialog([contextMenuPinThread!])}
+                          />
+                        ) : null}
                         {!contextMenuCanSettle ? null : contextMenuSettleRefusal ? (
                             <button
                               aria-disabled="true"
@@ -5744,6 +5868,14 @@ function SidebarContent(props: SidebarProps) {
             onClose={() => setSettleUnpinnedDirectory(undefined)}
           />
         ) : null}
+
+        <SidebarSnoozeCustomDialog
+          targets={snoozeCustomTargets}
+          returnFocus={contextMenuOpenerRef}
+          onSetThreadSnooze={props.onSetThreadSnooze}
+          revealChange={revealHoverStableSnapshot}
+          onClose={() => setSnoozeCustomTargets(undefined)}
+        />
 
         {forgeAutomationDialog ? (() => {
           const directory = props.directories.find((candidate) =>

@@ -11,6 +11,11 @@ import { OperatorRequestService } from "./operator-request-service";
 import { createOperatorRequestStorage } from "../storage/desktop-operator-request-storage";
 
 let service: OperatorRequestService | undefined;
+const EMPTY_OPEN_QUESTION_THREAD_KEYS: ReadonlySet<string> = new Set();
+
+export function getLocalOpenQuestionThreadKeys(): ReadonlySet<string> {
+  return service?.getOpenQuestionThreadKeys() ?? EMPTY_OPEN_QUESTION_THREAD_KEYS;
+}
 
 export function createDesktopOperatorRequestService(
   broadcast: ConstructorParameters<typeof OperatorRequestService>[0]["broadcast"],

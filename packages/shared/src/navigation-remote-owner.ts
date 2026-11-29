@@ -49,10 +49,12 @@ export function expandNavigationRemoteOwner(page: NavigationQueryPage): Navigati
   const owner = { ...page.remoteOwner, ownerContentBytes: page.windowPagePatch?.ownerContentBytes ?? navigationQueryPageBudgetBytes(page) };
   const collapsed = owner.directoryThreadsCollapsed;
   const settledCollapsed = owner.settledCollapsed;
-  const disclose = <T extends { key: string; directoryThreadsCollapsed?: boolean; settledCollapsed?: boolean }>(directory: T): T => {
+  const snoozedCollapsed = owner.snoozedCollapsed;
+  const disclose = <T extends { key: string; directoryThreadsCollapsed?: boolean; settledCollapsed?: boolean; snoozedCollapsed?: boolean }>(directory: T): T => {
     let next = directory;
     if (collapsed && Object.hasOwn(collapsed, directory.key)) next = { ...next, directoryThreadsCollapsed: collapsed[directory.key] };
     if (settledCollapsed && Object.hasOwn(settledCollapsed, directory.key)) next = { ...next, settledCollapsed: settledCollapsed[directory.key] };
+    if (snoozedCollapsed && Object.hasOwn(snoozedCollapsed, directory.key)) next = { ...next, snoozedCollapsed: snoozedCollapsed[directory.key] };
     return next;
   };
   return {

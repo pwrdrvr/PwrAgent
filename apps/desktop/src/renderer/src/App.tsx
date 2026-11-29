@@ -4955,7 +4955,10 @@ function DesktopAppShell(props: {
               navigation.setDirectoryThreadsCollapsed
             }
             onSetDirectorySettledCollapsed={navigation.setDirectorySettledCollapsed}
+            onSetDirectorySnoozedCollapsed={navigation.setDirectorySnoozedCollapsed}
             onSetThreadSettled={desktopApi?.setThreadSettled ? navigation.setThreadSettled : undefined}
+            onSetThreadSnooze={desktopApi?.setThreadSnooze ? navigation.setThreadSnooze : undefined}
+            snoozeClockNow={navigation.snoozeClockNow}
             onSettleDirectoryUnpinned={desktopApi?.settleDirectoryUnpinned ? navigation.settleDirectoryUnpinned : undefined}
             federationOwnerSettle={federationOwnerSettle}
             onSetProjectForgeAutomation={

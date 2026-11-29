@@ -9682,6 +9682,27 @@ button.stack-display__thread,
   font-weight: 700;
 }
 
+/* A thread that just woke from Snooze (`seenAt < snoozedUntil`). */
+.thread-row__chip--woke {
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+  font-weight: 700;
+}
+
+/* An actively snoozed thread's wake time readout. */
+.thread-row__chip--snoozed {
+  border: 1px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  font-weight: 600;
+}
+
+.thread-row__chip--snoozed .thread-row__chip-icon {
+  color: var(--text-muted);
+}
+
 .path-copy-target {
   position: relative;
 }
@@ -11214,6 +11235,47 @@ button.stack-display__thread,
   opacity: 0.6;
 }
 
+.snooze-custom-time-dialog h2 {
+  overflow-wrap: anywhere;
+}
+
+.snooze-custom-time-dialog__form {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.snooze-custom-time-dialog__fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.snooze-custom-time-dialog__field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.snooze-custom-time-dialog__input {
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font: inherit;
+  font-variant-numeric: tabular-nums;
+}
+
+.snooze-custom-time-dialog__input:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
 .pr-detach-warning-dialog__actions .button--danger {
   border-color: var(--danger-border);
   background: var(--danger-soft);
@@ -12342,43 +12404,67 @@ button.stack-display__thread,
   background: var(--bg-sidebar);
 }
 
-/* With a Settled section below it, Unpinned stacks on top of Settled at the
-   bottom of the list: each header below the viewport sticks there, in
-   section order, and a later header covers an earlier one at the top. The
-   offset is Settled's stuck box alone, its 24px floor: a stuck box keeps
-   none of its flow margin, so adding Settled's margin-top here opened a
-   4px strip between the two bands where rows showed through. */
+/* With Snoozed and/or Settled sections below it, each header below the
+   viewport sticks in section order: Unpinned above Snoozed above Settled.
+   Each offset is the stuck box(es) below it, 24px per band: a stuck box keeps
+   none of its flow margin, so omitting flow margins prevents gaps where rows
+   show through. */
+.directory-row__threads--snoozed .directory-row__thread-divider[data-section="unpinned"],
 .directory-row__threads--settled .directory-row__thread-divider[data-section="unpinned"] {
   bottom: calc(24px - var(--directory-list-end-pad, 0px));
 }
 
-/* Settled has no `.directory-row__pin-drop-boundary` above it, so the list's
-   2px row-gap already sits ahead of it: 2px top margin keeps the seam after a
-   thread row at the same 4px as Unpinned's. */
+.directory-row__threads--snoozed.directory-row__threads--settled .directory-row__thread-divider[data-section="unpinned"] {
+  bottom: calc(48px - var(--directory-list-end-pad, 0px));
+}
+
+.directory-row__threads--snoozed.directory-row__threads--settled .directory-row__thread-divider[data-section="snoozed"] {
+  bottom: calc(24px - var(--directory-list-end-pad, 0px));
+}
+
+/* Snoozed and Settled have no `.directory-row__pin-drop-boundary` above them,
+   so the list's 2px row-gap already sits ahead of them: 2px top margin keeps
+   the seam after a thread row at the same 4px as Unpinned's. */
+.directory-row__threads-slot[data-divider-section="snoozed"],
 .directory-row__threads-slot[data-divider-section="settled"] {
   --directory-thread-divider-margin: 2px;
 }
 
-/* When Unpinned is folded and nothing renders between the two dividers, meet
-   Unpinned's 24px box flush in normal flow too so the pair holds the same 24px
-   pitch whether scrolling in flow or stacked at the bottom edge. Both buttons
-   draw their focus ring inside their 24px box (`outline-offset: -2px`), and
-   the origin marker's negative start margin keeps `origin.top` aligned with
-   Settled's normal-flow top for sticky-state checks. */
+/* When an earlier section is folded and nothing renders between adjacent
+   dividers, meet the preceding 24px box flush in normal flow too so stacked
+   dividers hold the same 24px pitch whether scrolling in flow or stacked at
+   the bottom edge. Each button draws its focus ring inside its 24px box
+   (`outline-offset: -2px`), and the origin marker's negative start margin
+   keeps `origin.top` aligned with normal-flow top for sticky-state checks. */
 .directory-row__threads-slot[data-divider-section="unpinned"]
+  + .directory-row__threads-slot[data-divider-section="snoozed"],
+.directory-row__threads-slot[data-divider-section="unpinned"]
+  + .directory-row__threads-slot[data-divider-section="settled"],
+.directory-row__threads-slot[data-divider-section="snoozed"]
   + .directory-row__threads-slot[data-divider-section="settled"] {
   --directory-thread-divider-margin: 0px;
 }
 
 .directory-row__threads-slot[data-divider-section="unpinned"]
+  + .directory-row__threads-slot[data-divider-section="snoozed"]
+  > .directory-row__thread-divider-origin,
+.directory-row__threads-slot[data-divider-section="unpinned"]
+  + .directory-row__threads-slot[data-divider-section="settled"]
+  > .directory-row__thread-divider-origin,
+.directory-row__threads-slot[data-divider-section="snoozed"]
   + .directory-row__threads-slot[data-divider-section="settled"]
   > .directory-row__thread-divider-origin {
   margin-block-start: calc(-1 * (var(--directory-thread-row-gap) + var(--directory-thread-divider-margin-bottom)));
 }
 
-/* Focus scrolling must clear both stacked bands, not just one. */
+/* Focus scrolling must clear every stacked bottom band. */
+.directory-list:has(.directory-row__threads--snoozed),
 .directory-list:has(.directory-row__threads--settled) {
   scroll-padding-bottom: 48px;
+}
+
+.directory-list:has(.directory-row__threads--snoozed.directory-row__threads--settled) {
+  scroll-padding-bottom: 72px;
 }
 
 :root:not([data-native-drag-active]) .directory-row__thread-divider:hover:not(:disabled) {
@@ -12430,6 +12516,17 @@ button.stack-display__thread,
 
 .directory-row__thread-divider-count::before {
   content: attr(data-count);
+}
+
+.directory-row__thread-divider-wake {
+  color: currentColor;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.directory-row__thread-divider-wake::before {
+  content: attr(data-wake);
 }
 
 .directory-row__thread-divider-chevron {
@@ -12850,6 +12947,11 @@ button.stack-display__thread,
      shortcut chip doesn't visually drop out of the highlighted
      row. */
   color: var(--accent-bright);
+}
+
+.thread-context-menu__snooze-item,
+.thread-context-menu__snooze-item > span {
+  white-space: nowrap;
 }
 
 /* A count on the right of an item, set like the shortcut chip: Continue

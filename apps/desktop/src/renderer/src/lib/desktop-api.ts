@@ -4,6 +4,10 @@ import type {
   SettleDirectoryUnpinnedRequest,
   SettleDirectoryUnpinnedResponse,
 } from "@pwragent/shared/contracts/thread-settle";
+import type {
+  SetThreadSnoozeRequest,
+  SetThreadSnoozeResponse,
+} from "@pwragent/shared/contracts/thread-snooze";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import type { FactoryAutopilotCommand } from "@pwragent/shared/factory-autopilot";
 import type { FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
@@ -1998,6 +2002,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   settleDirectoryUnpinned?: (
     request: SettleDirectoryUnpinnedRequest,
   ) => Promise<SettleDirectoryUnpinnedResponse>;
+  setThreadSnooze?: (
+    request: SetThreadSnoozeRequest,
+  ) => Promise<SetThreadSnoozeResponse>;
   setThreadPrAutoDispatch?: (
     request: SetThreadPrAutoDispatchRequest,
   ) => Promise<SetThreadPrAutoDispatchResponse>;

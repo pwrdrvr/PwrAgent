@@ -1448,6 +1448,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
             'gitBranch', json_extract(payload, '$.gitBranch'),
             'observedGitBranch', json_extract(payload, '$.observedGitBranch'),
             'snoozedUntil', json_extract(payload, '$.snoozedUntil'),
+            'snoozedAt', json_extract(payload, '$.snoozedAt'),
+            'lastTurnFailedAt', json_extract(payload, '$.turnFailureLog[#-1].occurredAt'),
             'dismissedAt', json_extract(payload, '$.dismissedAt'),
             'lastSeenAt', json_extract(payload, '$.lastSeenAt'),
             'lastSeenUpdatedAt', json_extract(payload, '$.lastSeenUpdatedAt'),
@@ -1971,13 +1973,17 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     const seenAt = params.seenAt ?? Date.now();
     const lastSeenUpdatedAt = params.seenUpdatedAt ?? current?.lastSeenUpdatedAt;
 
-    // Unread is the watermark alone. `lastSeenAt` only dates activity for
-    // archive retention, so re-marking an unchanged watermark refreshes it at
-    // most once per stamp interval.
+    // Unread is the watermark alone. `lastSeenAt` dates activity for archive
+    // retention and also clears a woken thread's "Woke" marker once
+    // `seenAt >= snoozedUntil`, so always advance it when a woken thread is
+    // seen for the first time since waking.
     if (
       !current
       || current.lastSeenUpdatedAt !== lastSeenUpdatedAt
       || !isStampFresh(current.lastSeenAt, seenAt)
+      || (current.snoozedUntil !== undefined
+        && seenAt >= current.snoozedUntil
+        && (current.lastSeenAt ?? 0) < current.snoozedUntil)
     ) {
       this.putThread(threadKey, {
         ...(current ?? {}),
@@ -5694,8 +5700,10 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       archiveTombstonedAt: params.archivedAt,
       archiveRestoredAt: params.restoredAt ?? current.archiveRestoredAt,
       archiveRetentionStartedAt: params.restoredAt === undefined ? current.archiveRetentionStartedAt : undefined,
-      // Archive clears Settle, and a restored thread comes back active.
+      // Archive clears Settle and Snooze, and a restored thread comes back active.
       settledAt: params.archivedAt !== undefined || params.restoredAt !== undefined ? undefined : current.settledAt,
+      snoozedUntil: params.archivedAt !== undefined || params.restoredAt !== undefined ? undefined : current.snoozedUntil,
+      snoozedAt: params.archivedAt !== undefined || params.restoredAt !== undefined ? undefined : current.snoozedAt,
     };
     this.putThread(threadKey, nextState);
     return nextState;
@@ -5806,10 +5814,74 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         ...current,
         settledAt: params.at,
         pinnedRank: undefined,
+        snoozedUntil: undefined,
+        snoozedAt: undefined,
         lastSeenAt: params.at,
         lastSeenUpdatedAt,
       });
       return [{ backend: thread.backend, threadId: thread.threadId, settledAt: params.at, unpinned: Boolean(current.pinnedRank) }];
+    })).immediate();
+  }
+
+  /**
+   * Snooze or unsnooze threads in one commit. Snooze keeps `pinnedRank` intact
+   * so the thread restores its pinned slot when it wakes; it clears `settledAt`
+   * if the thread was settled. Rows already in the asked state are skipped so
+   * repeats make zero commits.
+   */
+  setThreadsSnoozed(params: {
+    threads: readonly { backend: ThreadOverlayState["backend"]; threadId: string }[];
+    snoozedUntil?: number;
+    at: number;
+  }): Array<{
+    backend: ThreadOverlayState["backend"];
+    threadId: string;
+    snoozedUntil?: number;
+    snoozedAt?: number;
+    unsettled: boolean;
+  }> {
+    const snoozing = params.snoozedUntil !== undefined;
+    const changed = params.threads.filter((thread) => {
+      const current = this.getThread(buildThreadIdentityKey(thread.backend, thread.threadId));
+      return snoozing
+        ? current?.snoozedUntil !== params.snoozedUntil || current?.settledAt !== undefined
+        : current?.snoozedUntil !== undefined || current?.snoozedAt !== undefined;
+    });
+    if (!changed.length) return [];
+    return this.stateDb.raw.transaction(() => changed.flatMap((thread) => {
+      const threadKey = buildThreadIdentityKey(thread.backend, thread.threadId);
+      const current = this.getThread(threadKey) ?? {
+        backend: thread.backend,
+        threadId: thread.threadId,
+        executionMode: "default" as const,
+        extraLinkedDirectories: [],
+      };
+      if (snoozing
+        ? current.snoozedUntil === params.snoozedUntil && current.settledAt === undefined
+        : current.snoozedUntil === undefined && current.snoozedAt === undefined) {
+        return [];
+      }
+      if (!snoozing) {
+        this.putThread(threadKey, {
+          ...current,
+          snoozedUntil: undefined,
+          snoozedAt: undefined,
+        });
+        return [{ backend: thread.backend, threadId: thread.threadId, unsettled: false }];
+      }
+      this.putThread(threadKey, {
+        ...current,
+        snoozedUntil: params.snoozedUntil,
+        snoozedAt: params.at,
+        settledAt: undefined,
+      });
+      return [{
+        backend: thread.backend,
+        threadId: thread.threadId,
+        snoozedUntil: params.snoozedUntil,
+        snoozedAt: params.at,
+        unsettled: current.settledAt !== undefined,
+      }];
     })).immediate();
   }
 
@@ -7216,14 +7288,16 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     directoryKey: string;
     collapsed: boolean;
     /** Absent folds Unpinned, as it always has. */
-    section?: "settled";
+    section?: "settled" | "snoozed";
   }): Promise<DirectoryOverlayState> {
     const nextState: DirectoryOverlayState = {
       ...this.getDirectoryOverlay(params.directoryKey),
       directoryKey: params.directoryKey,
       ...(params.section === "settled"
         ? { settledCollapsed: params.collapsed }
-        : { directoryThreadsCollapsed: params.collapsed }),
+        : params.section === "snoozed"
+          ? { snoozedCollapsed: params.collapsed }
+          : { directoryThreadsCollapsed: params.collapsed }),
     };
     this.putDirectoryOverlay(params.directoryKey, nextState);
     return nextState;
@@ -7268,14 +7342,16 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     instanceId: string;
     directoryKey: string;
     collapsed: boolean;
-    section?: "settled";
+    section?: "settled" | "snoozed";
   }): Promise<DirectoryOverlayState> {
     const nextState: RemoteDirectoryOverlayPayload = {
       ...this.readRemoteDirectoryOverlay(params.instanceId, params.directoryKey),
       directoryKey: params.directoryKey,
       ...(params.section === "settled"
         ? { settledCollapsed: params.collapsed }
-        : { directoryThreadsCollapsed: params.collapsed }),
+        : params.section === "snoozed"
+          ? { snoozedCollapsed: params.collapsed }
+          : { directoryThreadsCollapsed: params.collapsed }),
     };
     this.writeRemoteDirectoryOverlay(params.instanceId, nextState);
     return nextState;
@@ -12347,6 +12423,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       queuedNativeMode: _queuedNativeMode,
       queuedExecutionModeAt: _queuedExecutionModeAt,
       prAutoDispatchPending: _prAutoDispatchPending,
+      lastTurnFailedAt: _lastTurnFailedAt,
       // Cards and usage activities are rows in their own tables, never
       // overlay JSON.
       subAgents: _subAgents,
@@ -12905,7 +12982,7 @@ const OWNER_OVERLAY_FIELDS = [
   ["executionModeUpdatedAt", "executionModeUpdatedAt"], ["reasoningEffortsByModel", "reasoningEffortsByModel"],
   ["modelMigrationRevision", "modelMigrationRevision"], ["modelSettingsManuallyUpdatedAt", "modelSettingsManuallyUpdatedAt"],
   ["createdAt", "createdAt"], ["updatedAt", "updatedAt"], ["cwd", "cwd"],
-  ["pinnedRank", "pinnedRank"], ["settledAt", "settledAt"], ["seenAt", "lastSeenAt"], ["seenUpdatedAt", "lastSeenUpdatedAt"],
+  ["pinnedRank", "pinnedRank"], ["settledAt", "settledAt"], ["snoozedUntil", "snoozedUntil"], ["snoozedAt", "snoozedAt"], ["seenAt", "lastSeenAt"], ["seenUpdatedAt", "lastSeenUpdatedAt"],
   ["archivedAt", "archiveTombstonedAt"], ["restoredAt", "archiveRestoredAt"],
   ["archiveRetentionStartedAt", "archiveRetentionStartedAt"],
   ["subthreadOrder", "subthreadOrder"], ["subthreadsCollapsed", "subthreadsCollapsed"],
@@ -14170,6 +14247,7 @@ export type OverlayStoreLike = Pick<
   | "setThreadScheduledStart"
   | "setThreadPin"
   | "setThreadsSettled"
+  | "setThreadsSnoozed"
   | "setThreadParent"
   | "setThreadAgent"
   | "setQueuedThreadAgentChange"

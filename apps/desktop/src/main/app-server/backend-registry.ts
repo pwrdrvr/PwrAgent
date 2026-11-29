@@ -10816,9 +10816,13 @@ export class DesktopBackendRegistry {
       // running turn, or start one when the thread is idle, and share that
       // delivery with whatever waits beside them. An operator's or a
       // messaging app's send keeps its own turn.
-      return isSteerableAgentTraffic(entry.messageOrigin) && delivery !== "new_turn" && !hasTurnSettings
+      const result = await (isSteerableAgentTraffic(entry.messageOrigin) && delivery !== "new_turn" && !hasTurnSettings
         ? this.threadTurnQueue.submitSteer(prepared, { onAdmission })
-        : this.threadTurnQueue.submit(prepared, { onAdmission, queueIndex });
+        : this.threadTurnQueue.submit(prepared, { onAdmission, queueIndex }));
+      if ((turnInputSource === "desktop" || turnInputSource === "federation") && entry.messageOrigin === undefined) {
+        await this.unsnoozeThreadAndAncestorsOnOperatorReply(entry.backend, entry.threadId);
+      }
+      return result;
     });
   }
 
@@ -10881,8 +10885,12 @@ export class DesktopBackendRegistry {
     await this.assertThreadCodexInferenceAvailable(params);
     await this.assertThreadNotLocked(params.backend, params.threadId);
     this.assertThreadNotHandingOff(params.backend, params.threadId);
-    return await this.admitThreadAttachments(params, (input, onAdmission) =>
+    const result = await this.admitThreadAttachments(params, (input, onAdmission) =>
       this.threadTurnQueue.submitSteer({ ...params, input, origin: "manual", turnInputSource }, { onAdmission }));
+    if (turnInputSource === "desktop" || turnInputSource === "federation") {
+      await this.unsnoozeThreadAndAncestorsOnOperatorReply(params.backend, params.threadId);
+    }
+    return result;
   }
 
   async submitHeldTurn(params: {
@@ -12492,6 +12500,50 @@ export class DesktopBackendRegistry {
       }
     } catch (error) {
       backendRegistryLog.warn("unsettling a working thread's tray failed", {
+        backend, threadId, error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
+  /**
+   * Only an operator reply un-snoozes a snoozed thread early. Agent turns,
+   * approvals, questions, automations, and messaging deliveries leave Snooze
+   * intact. Clears active snooze on the thread and any actively snoozed
+   * ancestors in one commit; writes nothing if not actively snoozed.
+   */
+  async unsnoozeThreadAndAncestorsOnOperatorReply(
+    backend: AppServerBackendKind,
+    threadId: string,
+  ): Promise<void> {
+    try {
+      const now = Date.now();
+      const snoozed: Array<{ backend: AppServerBackendKind; threadId: string }> = [];
+      const seen = new Set<string>();
+      let current: { backend: AppServerBackendKind; threadId: string } | undefined = { backend, threadId };
+      while (current && seen.size < 32 && !seen.has(buildThreadIdentityKey(current.backend, current.threadId))) {
+        seen.add(buildThreadIdentityKey(current.backend, current.threadId));
+        const overlay = await this.overlayStore.getThreadOverlayState(current);
+        if (overlay?.snoozedUntil !== undefined && overlay.snoozedUntil > now) {
+          snoozed.push(current);
+        }
+        current = overlay?.parentThreadId && !overlay.parentThreadInstanceId
+          ? { backend: overlay.parentThreadBackend ?? current.backend, threadId: overlay.parentThreadId }
+          : undefined;
+      }
+      if (!snoozed.length) return;
+      const changed = this.overlayStore.setThreadsSnoozed({ threads: snoozed, snoozedUntil: undefined, at: now });
+      for (const changedBackend of new Set(changed.map((thread) => thread.backend))) {
+        const threadIds = changed.filter((thread) => thread.backend === changedBackend).map((thread) => thread.threadId);
+        await this.publishLocalEvent({
+          backend: changedBackend,
+          notification: {
+            method: "thread/snooze/updated",
+            params: { threadId: threadIds[0]!, ...(threadIds.length > 1 ? { threadIds } : {}) },
+          },
+        });
+      }
+    } catch (error) {
+      backendRegistryLog.warn("unsnoozing thread on operator reply failed", {
         backend, threadId, error: error instanceof Error ? error.message : String(error),
       });
     }
@@ -15008,8 +15060,13 @@ export class DesktopBackendRegistry {
   async steerTurn(
     params: SteerTurnRequest,
     messageOrigin?: AppServerThreadMessageOrigin,
+    turnInputSource?: TurnInputSource,
   ): Promise<SteerTurnResponse> {
-    return await this.threadSteering.steerTurn(params, messageOrigin);
+    const result = await this.threadSteering.steerTurn(params, messageOrigin);
+    if ((turnInputSource === "desktop" || turnInputSource === "federation") && messageOrigin === undefined) {
+      await this.unsnoozeThreadAndAncestorsOnOperatorReply(params.backend, params.threadId);
+    }
+    return result;
   }
 
   private readonly threadSteering = new ThreadSteeringLifecycle({

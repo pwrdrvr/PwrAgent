@@ -117,6 +117,8 @@ type ThreadRowProps = {
   agentCommandThreadKeys?: Record<string, boolean>;
   threadPinState?: "pinned" | "unpinned";
   retainedForSelection?: boolean;
+  /** Single renderer snooze wake clock timestamp (passed only when relevant). */
+  snoozeClockNow?: number;
   thread: NavigationPresentedThread;
   /**
    * This row's actions menu is open. The menu renders outside the row, so
@@ -812,6 +814,7 @@ export const ThreadRow = memo(function ThreadRow(props: ThreadRowProps) {
             hasInputRequest={props.inputRequestThreadKeys?.[threadKey] === true}
             queuedMessageState={props.queuedMessageThreadKeys?.[threadKey]}
             hasUnsentDraft={hasUnsentDraft}
+            snoozeClockNow={props.snoozeClockNow}
             // Mid-turn and not open: hold the git and to-do chips until the
             // turn ends or the operator opens the thread. Background tasks
             // left running after the turn do not hold them.
