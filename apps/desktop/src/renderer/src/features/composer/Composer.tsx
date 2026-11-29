@@ -631,6 +631,13 @@ export type ComposerProps = {
   launchpad?: NavigationLaunchpadDraft;
   /** Which machine the launchpad starts its thread on, and how to move it. */
   launchpadMachine?: LaunchpadMachineControl;
+  /**
+   * Title-rail slot for the launchpad machine chip. When provided as an
+   * element, the chip portals beside the backend chip where ThreadHeader
+   * names the machine afterwards; `null` waits for that slot to attach;
+   * `undefined` falls back to the Where panel.
+   */
+  launchpadMachineChipHost?: HTMLSpanElement | null;
   launchpadError?: string;
   launchpadConfigurationError?: string;
   onReloadLaunchpadConfiguration?: () => Promise<void>;
@@ -16408,6 +16415,34 @@ function useComposerController(props: ComposerProps) {
     return branch ? `local checkout on ${branch}` : "local checkout";
   }
 
+  function renderLaunchpadMachineChip(): ReactNode {
+    if (!props.launchpad || !launchpadMachine) return null;
+    return (
+      <LaunchpadMachineChip
+        control={launchpadMachine}
+        disabled={launchpadSubmitting}
+        menuPlacement="below"
+        onRetarget={(instanceId) => {
+          void (async () => {
+            const sourceScopeKey = latestDraftSnapshotRef.current.scopeKey;
+            const plan = await launchpadMachine.planRetarget?.(instanceId);
+            // The peer read can take a while. A draft only follows the
+            // operator if they are still on the launchpad it came from.
+            if (!plan || latestDraftSnapshotRef.current.scopeKey !== sourceScopeKey) {
+              return;
+            }
+            // The draft moves to the picked machine's launchpad.
+            prepareDraftRetarget(
+              plan.directoryKey,
+              instanceId ? { scope: "remote", instanceId } : undefined,
+            );
+            await plan.open();
+          })();
+        }}
+      />
+    );
+  }
+
   function renderLaunchpadWhere(): ReactNode {
     if (!props.launchpad) return null;
     const hasProjectPicker = Boolean(props.onSelectDirectoryFromPicker || props.onPickAndRegisterDirectory);
@@ -16520,30 +16555,9 @@ function useComposerController(props: ComposerProps) {
             </div>
           ) : null}
         </ComposerWhereSection>
-        {launchpadMachine ? (
+        {launchpadMachine && props.launchpadMachineChipHost === undefined ? (
           <ComposerWhereSection label="Machine">
-            <LaunchpadMachineChip
-              control={launchpadMachine}
-              disabled={launchpadSubmitting}
-              menuPlacement="below"
-              onRetarget={(instanceId) => {
-                void (async () => {
-                  const sourceScopeKey = latestDraftSnapshotRef.current.scopeKey;
-                  const plan = await launchpadMachine.planRetarget?.(instanceId);
-                  // The peer read can take a while. A draft only follows the
-                  // operator if they are still on the launchpad it came from.
-                  if (!plan || latestDraftSnapshotRef.current.scopeKey !== sourceScopeKey) {
-                    return;
-                  }
-                  // The draft moves to the picked machine's launchpad.
-                  prepareDraftRetarget(
-                    plan.directoryKey,
-                    instanceId ? { scope: "remote", instanceId } : undefined,
-                  );
-                  await plan.open();
-                })();
-              }}
-            />
+            {renderLaunchpadMachineChip()}
           </ComposerWhereSection>
         ) : null}
         {launchpadCodexEnvironmentOptions.length > 0 ? (
@@ -16801,6 +16815,9 @@ function useComposerController(props: ComposerProps) {
           ) : null}
 
           {renderLaunchpadWhere()}
+          {props.launchpadMachineChipHost
+            ? createPortal(renderLaunchpadMachineChip(), props.launchpadMachineChipHost)
+            : null}
 
           {(props.launchpad || props.thread) && backend?.launchpadOptions?.serviceTiers?.length
             ? renderFoldSlot("details", (
