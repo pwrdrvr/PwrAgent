@@ -288,8 +288,44 @@ describe("Get started", () => {
     }));
     // The install answers before the page checks every agent again.
     await waitFor(() => expect(discover.mock.calls.at(-1)?.[0]).toEqual({ discoveryIntent: "setup-user-action" }));
+    // And refreshes Codex's live model catalog so the new version's models are usable.
+    await waitFor(() => expect(desktopApi.listBackends).toHaveBeenCalledWith({
+      includeUnavailable: true,
+      refreshModels: "codex",
+      discoveryIntent: "setup-user-action",
+    }));
     // PwrAgent's own build stays opt-in: the install never turns it on.
     expect(settings.writeConfig).not.toHaveBeenCalled();
+  });
+
+  it("refreshes Codex's model catalog once user-initiated ChatGPT sign-in succeeds", async () => {
+    const checkCodexAuthProfileStatus = vi.fn()
+      .mockResolvedValueOnce({ profile: "", authenticated: false, detail: "Not logged in" })
+      .mockResolvedValueOnce({ profile: "", authenticated: true, email: "sam@example.com", planType: "plus" });
+    const desktopApi = api({
+      authenticated: false,
+      startCodexAuthProfileLogin: vi.fn(async () => ({
+        profile: "",
+        codexHome: "/Users/me/.codex",
+        started: false,
+        authenticated: true,
+      })),
+      checkCodexAuthProfileStatus,
+    });
+    renderGetStarted({ desktopApi });
+    const codex = agentRow("Codex");
+    await waitFor(() => expect(within(codex).getByText("Needs sign-in")).toBeInTheDocument());
+    expect(desktopApi.listBackends).not.toHaveBeenCalledWith(
+      expect.objectContaining({ refreshModels: "codex" }),
+    );
+
+    fireEvent.click(within(codex).getByRole("button", { name: "Sign in with ChatGPT" }));
+    await waitFor(() => expect(within(codex).getByText("Ready")).toBeInTheDocument());
+    await waitFor(() => expect(desktopApi.listBackends).toHaveBeenCalledWith({
+      includeUnavailable: true,
+      refreshModels: "codex",
+      discoveryIntent: "setup-user-action",
+    }));
   });
 
   it("signs in to this computer's Codex only on a click, and can cancel and try again", async () => {

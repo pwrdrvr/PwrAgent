@@ -673,6 +673,7 @@ export function useGetStartedAgents(params: {
   const [error, setError] = useState<string>();
   const [optimisticEnabled, setOptimisticEnabled] = useState<Partial<Record<AcpAgentId, boolean>>>({});
   const [codexSignIn, setCodexSignIn] = useState<CodexSignInState>({ kind: "unknown" });
+  const signInInitiatedRef = useRef(false);
   const refreshingRef = useRef(false);
   const apiRef = useRef(desktopApi);
   apiRef.current = desktopApi;
@@ -699,6 +700,17 @@ export function useGetStartedAgents(params: {
         : keep(current)
           ? current
           : { kind: "signed-out", detail: result.detail });
+      if (result.authenticated && signInInitiatedRef.current) {
+        signInInitiatedRef.current = false;
+        // Refresh Codex's live model catalog once the user finishes signing in
+        // so the newly authenticated account's models are immediately usable.
+        await api.listBackends?.({
+          includeUnavailable: true,
+          refreshModels: "codex",
+          discoveryIntent: "setup-user-action",
+        }).catch(() => undefined);
+        window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+      }
     } catch (caught) {
       setCodexSignIn({ kind: "error", detail: caught instanceof Error ? caught.message : String(caught) });
     }
@@ -795,6 +807,7 @@ export function useGetStartedAgents(params: {
     const api = apiRef.current;
     if (!api?.startCodexAuthProfileLogin) return;
     setupStepOpenedRef.current = true;
+    signInInitiatedRef.current = true;
     setCodexSignIn({ kind: "starting" });
     try {
       // First run: this computer's own login, the empty profile `~/.codex/`.
@@ -810,6 +823,7 @@ export function useGetStartedAgents(params: {
   }, [checkCodexSignIn]);
 
   const cancelCodexSignIn = useCallback((): void => {
+    signInInitiatedRef.current = false;
     setCodexSignIn({ kind: "signed-out", detail: "Sign-in didn't finish. Nothing changed.", cancelled: true });
   }, []);
 
@@ -898,7 +912,18 @@ function useCodexInstall(params: {
   const install = useOpenAiCodexInstall({
     desktopApi,
     discoveryIntent: "setup-user-action",
-    onInstalled: refresh,
+    onInstalled: async () => {
+      await refresh();
+      // The install selected a new Codex binary and invalidated main's cached
+      // summary; refresh Codex's live model catalog so the new version's
+      // models and capabilities are immediately usable.
+      await desktopApi?.listBackends?.({
+        includeUnavailable: true,
+        refreshModels: "codex",
+        discoveryIntent: "setup-user-action",
+      }).catch(() => undefined);
+      window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+    },
   });
   return { offer, ...install };
 }

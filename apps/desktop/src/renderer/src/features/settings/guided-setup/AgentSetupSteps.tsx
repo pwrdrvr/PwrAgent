@@ -10,14 +10,18 @@ import type {
 import type { DesktopApi } from "../../../lib/desktop-api";
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../../lib/useBackendSummaries";
 import type { ClaudeSignInControls } from "../../notifications/useClaudeSignIn";
+import { findCodexLaunchFailure } from "../../notifications/CodexLaunchNotice";
+import { codexInstallOffer } from "../../onboarding/get-started-agents";
 import { claudeProviderStatus } from "../claude-provider-status";
 import {
   acpSetupStatus,
   claudeSetupStatus,
   codexSetupStatus,
 } from "../harness-setup-status";
+import { ManagedRuntimeProgressStrip } from "../ManagedRuntimeProgress";
 import { SettingsSwitch } from "../SettingsSwitch";
 import type { DesktopSettingsState } from "../useDesktopSettings";
+import { useOpenAiCodexInstall } from "../useOpenAiCodexInstall";
 import {
   CodexLoginRow,
   useCodexProfileLogin,
@@ -564,6 +568,36 @@ export function AgentChooseStep(props: {
   const name = agentTabName(active);
   const description = activeDefinition?.description ?? CLAUDE_DEFINITION.description;
   const mark: SetupMarkId = activeDefinition?.mark ?? "cli";
+  const codexOffer = active === "codex"
+    ? codexInstallOffer({
+        snapshot,
+        discovering: discovery.refreshing,
+        launchFailure: findCodexLaunchFailure(codexDiscovery),
+      })
+    : undefined;
+  const codexInstall = useOpenAiCodexInstall({
+    desktopApi: props.desktopApi,
+    discoveryIntent: "setup-user-action",
+    onInstalled: async () => {
+      await props.settings.refresh();
+      await props.desktopApi?.listBackends?.({
+        includeUnavailable: true,
+        refreshModels: "codex",
+        discoveryIntent: "setup-user-action",
+      }).catch(() => undefined);
+      await discovery.readBackends();
+    },
+  });
+  const codexInstalling = codexInstall.installing
+    || (codexInstall.progress !== undefined
+      && codexInstall.progress.phase !== "ready"
+      && codexInstall.progress.phase !== "failed");
+  const showOneClickCodexInstall =
+    active === "codex"
+    && props.desktopApi?.refreshCodexDiscovery !== undefined
+    && (codexOffer !== undefined
+      || codexInstall.progress !== undefined
+      || codexInstall.error !== undefined);
 
   return (
     <div className="guided-setup__prereqs">
@@ -670,43 +704,120 @@ export function AgentChooseStep(props: {
 
         {activeDefinition ? (
           <div className="guided-setup__prereq-install">
-            <strong>
-              Install or update {activeDefinition.name} on{" "}
-              {agentPlatformLabel(platform)}:
-            </strong>
-            <ul>
-              {activeDefinition.installCommands[platform].map((install) => (
-                <li key={install.command}>
-                  {install.label}: <code>{install.command}</code>
-                  {props.desktopApi?.copyText ? (
+            {showOneClickCodexInstall ? (
+              <>
+                <strong>
+                  {codexOffer?.reason === "outdated"
+                    ? `Update Codex CLI (v${codexOffer.version} found):`
+                    : "Install Codex CLI with one click:"}
+                </strong>
+                <p className="guided-setup__prereq-install-note">
+                  {codexOffer?.reason === "outdated"
+                    ? `Codex ${codexOffer.version} is too old for the newest models, which need Codex ${codexOffer.minimumVersion} or later. PwrAgent can install OpenAI’s latest Codex and keep it up to date.`
+                    : codexOffer?.reason === "broken"
+                      ? "The Codex on this computer didn’t start. PwrAgent can install OpenAI’s Codex for you and keep it up to date."
+                      : "PwrAgent downloads OpenAI’s official Codex release under its own folder and keeps it up to date."}
+                </p>
+                {codexInstall.progress ? (
+                  <ManagedRuntimeProgressStrip
+                    progress={codexInstall.progress}
+                    onRetry={codexInstalling ? undefined : () => void codexInstall.install()}
+                  />
+                ) : null}
+                {codexInstall.error && codexInstall.progress?.phase !== "failed" ? (
+                  <p className="guided-setup__prereq-error" role="status">
+                    {codexInstall.error}
+                  </p>
+                ) : null}
+                {codexOffer ? (
+                  <div className="guided-setup__prereq-actions">
                     <button
                       type="button"
-                      className="guided-setup__btn guided-setup__btn--microlink"
-                      aria-label={`Copy ${install.label} command`}
-                      onClick={() => {
-                        setCopiedCommand(undefined);
-                        void props.desktopApi?.copyText?.(install.command).then(
-                          () => setCopiedCommand(install.command),
-                          () => discovery.setError(
-                            "Could not copy the command. Select and copy it manually.",
-                          ),
-                        );
-                      }}
+                      className="guided-setup__btn guided-setup__btn--primary"
+                      disabled={codexInstalling || discovery.refreshing}
+                      onClick={() => void codexInstall.install()}
                     >
-                      {copiedCommand === install.command ? "Copied" : "Copy"}
+                      {codexInstalling
+                        ? "Installing…"
+                        : codexOffer.reason === "outdated"
+                          ? "Install latest Codex"
+                          : "Install Codex"}
                     </button>
-                  ) : null}
-                </li>
-              ))}
-            </ul>
-            {activeDefinition.platformNotes?.[platform] ? (
-              <p className="guided-setup__prereq-install-note">
-                {activeDefinition.platformNotes[platform]}
-              </p>
-            ) : null}
-            <a href={activeDefinition.docsUrl} target="_blank" rel="noreferrer">
-              Open official setup guide ↗
-            </a>
+                  </div>
+                ) : null}
+                <details className="guided-setup__prereq-paths">
+                  <summary>Or install {activeDefinition.name} yourself in a terminal</summary>
+                  <ul>
+                    {activeDefinition.installCommands[platform].map((install) => (
+                      <li key={install.command}>
+                        {install.label}: <code>{install.command}</code>
+                        {props.desktopApi?.copyText ? (
+                          <button
+                            type="button"
+                            className="guided-setup__btn guided-setup__btn--microlink"
+                            aria-label={`Copy ${install.label} command`}
+                            onClick={() => {
+                              setCopiedCommand(undefined);
+                              void props.desktopApi?.copyText?.(install.command).then(
+                                () => setCopiedCommand(install.command),
+                                () => discovery.setError(
+                                  "Could not copy the command. Select and copy it manually.",
+                                ),
+                              );
+                            }}
+                          >
+                            {copiedCommand === install.command ? "Copied" : "Copy"}
+                          </button>
+                        ) : null}
+                      </li>
+                    ))}
+                  </ul>
+                  <a href={activeDefinition.docsUrl} target="_blank" rel="noreferrer">
+                    Open official setup guide ↗
+                  </a>
+                </details>
+              </>
+            ) : (
+              <>
+                <strong>
+                  Install or update {activeDefinition.name} on{" "}
+                  {agentPlatformLabel(platform)}:
+                </strong>
+                <ul>
+                  {activeDefinition.installCommands[platform].map((install) => (
+                    <li key={install.command}>
+                      {install.label}: <code>{install.command}</code>
+                      {props.desktopApi?.copyText ? (
+                        <button
+                          type="button"
+                          className="guided-setup__btn guided-setup__btn--microlink"
+                          aria-label={`Copy ${install.label} command`}
+                          onClick={() => {
+                            setCopiedCommand(undefined);
+                            void props.desktopApi?.copyText?.(install.command).then(
+                              () => setCopiedCommand(install.command),
+                              () => discovery.setError(
+                                "Could not copy the command. Select and copy it manually.",
+                              ),
+                            );
+                          }}
+                        >
+                          {copiedCommand === install.command ? "Copied" : "Copy"}
+                        </button>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+                {activeDefinition.platformNotes?.[platform] ? (
+                  <p className="guided-setup__prereq-install-note">
+                    {activeDefinition.platformNotes[platform]}
+                  </p>
+                ) : null}
+                <a href={activeDefinition.docsUrl} target="_blank" rel="noreferrer">
+                  Open official setup guide ↗
+                </a>
+              </>
+            )}
           </div>
         ) : (
           <div className="guided-setup__prereq-install">
@@ -789,7 +900,11 @@ export function AgentSignInStep(props: {
         </p>
       </header>
       {props.active === "codex" ? (
-        <CodexSignIn settings={props.settings} desktopApi={props.desktopApi} />
+        <CodexSignIn
+          settings={props.settings}
+          desktopApi={props.desktopApi}
+          discovery={props.discovery}
+        />
       ) : props.active === "claude" ? (
         <ClaudeSignIn
           desktopApi={props.desktopApi}
@@ -808,6 +923,7 @@ export function AgentSignInStep(props: {
 function CodexSignIn(props: {
   settings: DesktopSettingsState;
   desktopApi?: DesktopApi;
+  discovery: AgentDiscovery;
 }) {
   const authProfile = activeCodexAuthProfile(props.settings.snapshot);
   const profileName = authProfile?.name ?? "";
@@ -818,16 +934,29 @@ function CodexSignIn(props: {
       ? { kind: "ok", email: authProfile.accountEmail }
       : { kind: "idle" };
   const login = useCodexProfileLogin(props.desktopApi, profileName, initial);
-  // The review reads the settings snapshot; re-read it once this sign-in
-  // lands so the review does not call a just-signed-in Codex signed out.
+  // The review reads the settings snapshot and backend summary; re-read both
+  // once this sign-in lands so the review and model picker see the account.
   const refreshRef = useRef(props.settings.refresh);
   refreshRef.current = props.settings.refresh;
+  const desktopApiRef = useRef(props.desktopApi);
+  desktopApiRef.current = props.desktopApi;
+  const readBackendsRef = useRef(props.discovery.readBackends);
+  readBackendsRef.current = props.discovery.readBackends;
   // Only a sign-in that lands here: a snapshot that already knew is current.
   const signedIn = login.state.kind === "ok";
   const wasSignedInRef = useRef(signedIn);
   useEffect(() => {
     if (signedIn && !wasSignedInRef.current) {
-      void refreshRef.current().catch(() => undefined);
+      void refreshRef.current()
+        .then(async () => {
+          await desktopApiRef.current?.listBackends?.({
+            includeUnavailable: true,
+            refreshModels: "codex",
+            discoveryIntent: "setup-user-action",
+          }).catch(() => undefined);
+          await readBackendsRef.current().catch(() => undefined);
+        })
+        .catch(() => undefined);
     }
     wasSignedInRef.current = signedIn;
   }, [signedIn]);

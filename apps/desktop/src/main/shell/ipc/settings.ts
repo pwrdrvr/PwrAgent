@@ -89,6 +89,7 @@ import type {
 import {
   DESKTOP_MARKDOWN_RENDERING_DEFAULTS,
   isMessagingRuntimeSecret,
+  isValidatedDiscoveryCandidate,
   resolveDesktopLogsViewerPreferences,
 } from "@pwragent/shared/contracts/settings";
 import { isAcpBackendId } from "@pwragent/shared/contracts/navigation";
@@ -1507,6 +1508,24 @@ function codeSignatureInspector(): CodeSignatureInspector {
   return inspector;
 }
 
+function selectedCodexSelectionFromSnapshot(
+  snapshot: DesktopSettingsSnapshot,
+): { command?: string; version?: string } {
+  const discovery = snapshot.models.codex.discovery;
+  const selected = discovery.candidates.find((candidate) =>
+    (discovery.selectedCommand
+      ? candidate.command === discovery.selectedCommand
+      : candidate.selected)
+    && isValidatedDiscoveryCandidate(candidate),
+  );
+  return selected
+    ? {
+        command: selected.command,
+        ...(selected.version ? { version: selected.version } : {}),
+      }
+    : {};
+}
+
 function applyRuntimeMessagingSnapshot(
   snapshot: DesktopSettingsSnapshot,
 ): DesktopSettingsSnapshot {
@@ -2202,14 +2221,39 @@ export function registerSettingsIpcHandlers(
           "Codex discovery requires a Settings or setup user-action intent.",
         );
       }
-      return {
-        snapshot: applyRuntimeMessagingSnapshot(
-          await getService(service).refreshCodexDiscovery(
-            issueProviderDiscoveryPermit(request.discoveryIntent),
-            { installOpenAiCodex: request.installOpenAiCodex === true },
-          ),
+      const activeService = getService(service);
+      const before = activeService.readSelectedCodexSelection?.();
+      const snapshot = applyRuntimeMessagingSnapshot(
+        await activeService.refreshCodexDiscovery(
+          issueProviderDiscoveryPermit(request.discoveryIntent),
+          { installOpenAiCodex: request.installOpenAiCodex === true },
         ),
-      };
+      );
+      const after = selectedCodexSelectionFromSnapshot(snapshot);
+      const selectionChanged =
+        before?.command !== after.command
+        || before?.version !== after.version;
+      const installedCodex =
+        request.installOpenAiCodex === true && after.command !== undefined;
+      const registry = getDesktopBackendRegistry();
+      let recoveredFromUnavailable = false;
+      if (!selectionChanged && !installedCodex && after.command !== undefined) {
+        const current = await registry
+          .listBackends({ includeUnavailable: true })
+          .catch(() => undefined);
+        const codexSummary = current?.backends.find(
+          (backend) => backend.kind === "codex",
+        );
+        recoveredFromUnavailable =
+          codexSummary !== undefined && !codexSummary.available;
+      }
+      if (selectionChanged || installedCodex || recoveredFromUnavailable) {
+        await registry.invalidateProviderRuntimeSelections({
+          acp: false,
+          codex: true,
+        });
+      }
+      return { snapshot };
     },
   );
 

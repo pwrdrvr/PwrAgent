@@ -3818,6 +3818,19 @@ export class DesktopSettingsService {
   }
 
   /**
+   * The currently selected Codex executable and version, without probing.
+   */
+  readSelectedCodexSelection(): { command?: string; version?: string } {
+    const selected = this.readSelectedCodexCommand();
+    return selected
+      ? {
+          command: selected.command,
+          ...(selected.version ? { version: selected.version } : {}),
+        }
+      : {};
+  }
+
+  /**
    * The currently selected Codex executable, or `undefined` when no discovery
    * has published one yet. Never probes the machine.
    */

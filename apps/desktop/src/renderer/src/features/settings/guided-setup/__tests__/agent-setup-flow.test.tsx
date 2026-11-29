@@ -383,6 +383,76 @@ describe("guided agent setup", () => {
       fireEvent.click(within(dialog).getByRole("button", { name: "Log in" }));
     });
     expect(state.refresh).toHaveBeenCalledTimes(1);
+    expect(api.listBackends).toHaveBeenCalledWith({
+      includeUnavailable: true,
+      refreshModels: "codex",
+      discoveryIntent: "setup-user-action",
+    });
+  });
+
+  it("offers one-click Codex install when missing and refreshes Codex models after install", async () => {
+    const api = fakeApi();
+    const state = settings();
+    await act(async () => {
+      render(
+        <AgentSetupFlow
+          settings={state}
+          desktopApi={api as unknown as DesktopApi}
+          initialAcpEntries={[]}
+          initialBackends={[]}
+          onClose={() => undefined}
+        />,
+      );
+    });
+    const dialog = screen.getByRole("dialog", { name: "Set up an agent" });
+    const installButton = within(dialog).getByRole("button", { name: "Install Codex" });
+    expect(api.refreshCodexDiscovery).not.toHaveBeenCalled();
+    expect(api.listBackends).not.toHaveBeenCalled();
+
+    await act(async () => {
+      fireEvent.click(installButton);
+    });
+    expect(api.refreshCodexDiscovery).toHaveBeenCalledWith({
+      discoveryIntent: "setup-user-action",
+      installOpenAiCodex: true,
+    });
+    expect(state.refresh).toHaveBeenCalledTimes(1);
+    expect(api.listBackends).toHaveBeenCalledWith({
+      includeUnavailable: true,
+      refreshModels: "codex",
+      discoveryIntent: "setup-user-action",
+    });
+  });
+
+  it("offers one-click Install latest Codex when an outdated Codex is found", async () => {
+    const api = fakeApi();
+    const state = signedInCodexSettings();
+    state.snapshot!.models.codex.versionAdvisory = {
+      version: "0.150.0",
+      minimumVersion: "0.159.0",
+      command: "/opt/homebrew/bin/codex",
+      installer: "homebrew",
+    };
+    await act(async () => {
+      render(
+        <AgentSetupFlow
+          settings={state}
+          desktopApi={api as unknown as DesktopApi}
+          initialAcpEntries={[]}
+          initialBackends={[codexBackend({ available: true })]}
+          onClose={() => undefined}
+        />,
+      );
+    });
+    const dialog = screen.getByRole("dialog", { name: "Set up an agent" });
+    expect(within(dialog).getByText(/Codex 0\.150\.0 is too old for the newest models/)).toBeVisible();
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Install latest Codex" }));
+    });
+    expect(api.refreshCodexDiscovery).toHaveBeenCalledWith({
+      discoveryIntent: "setup-user-action",
+      installOpenAiCodex: true,
+    });
   });
 
   // Found on disk is not the same as able to start a thread: an agent that

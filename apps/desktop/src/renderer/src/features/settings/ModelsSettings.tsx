@@ -883,13 +883,17 @@ export function ModelsSettings(props: {
           backend={backends.find((backend) => backend.kind === "codex")}
           desktopApi={props.desktopApi}
           managedProgress={managedCodexProgress}
+          openAiCodexInstall={openAiCodexInstall}
           busy={props.saving === true || catalogBusy}
           onRefreshCodex={() => readCatalog("codex", { reportsFailure: true })}
           onUseAutoDiscovery={envForced ? undefined : () => {
             setCodexPath("");
             saveCodexPath("");
           }}
-          onSignedIn={props.onRefresh}
+          onSignedIn={async () => {
+            await props.onRefresh();
+            await readCatalog("codex", { discovered: true, reportsFailure: true });
+          }}
         />
         <ProviderDefaultsStrip
           backendKind="codex"
