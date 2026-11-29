@@ -4132,6 +4132,10 @@ export class AcpBackendAdapter {
         }
         if (turnId && !fromSessionLoad && reasoningDelta) {
           if (reasoningDelta.reopened) {
+            // Reopen the existing reasoning item in O(1) bytes so prior
+            // content is preserved without resending the full history array on
+            // every mid-response interleaved thought, then stream only the new
+            // delta below.
             await this.emit({
               backend: agent.backendId,
               notification: {
@@ -4142,13 +4146,14 @@ export class AcpBackendAdapter {
                   item: {
                     id: reasoningDelta.entry.id,
                     type: "reasoning",
-                    summary: reasoningDelta.entry.summary,
-                    content: reasoningDelta.entry.content,
+                    summary: [],
+                    content: [],
                   },
                 },
               },
             });
-          } else if (reasoningDelta.delta) {
+          }
+          if (reasoningDelta.delta) {
             await this.emit({
               backend: agent.backendId,
               notification: {

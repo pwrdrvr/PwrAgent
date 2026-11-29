@@ -4634,13 +4634,15 @@ function upsertLiveReasoningEntry(
       break;
     }
   }
-  // Updating an existing reasoning block (such as an interleaved ACP thought
-  // inside an open response) keeps the live assistant message pending so
-  // subsequent text deltas continue appending to the same bubble.
-  const flushed =
-    preFlushMatchIndex !== -1
-      ? current
-      : flushPendingAssistantToOptimistic(current);
+  // Keep an open final assistant bubble pending when a mid-response reasoning
+  // block arrives or updates, so subsequent text deltas continue appending to
+  // the same bubble and the reasoning block orders directly ahead of it (matching
+  // replay). Commentary bubbles still flush before subsequent reasoning items.
+  const keepPendingFinalAssistant =
+    preFlushMatchIndex !== -1 || current.pendingAssistantMessage?.phase === "final";
+  const flushed = keepPendingFinalAssistant
+    ? current
+    : flushPendingAssistantToOptimistic(current);
   let matchingIndex = preFlushMatchIndex;
   if (matchingIndex === -1) {
     for (let index = flushed.optimisticEntries.length - 1; index >= 0; index -= 1) {
@@ -4702,6 +4704,16 @@ function upsertLiveReasoningEntry(
 
   const sequence = readRendererSequence(existing) ?? flushed.nextLiveEntrySequence;
   const sequencedEntry = withRendererSequence(nextEntry, sequence);
+  let nextPendingAssistantMessage = flushed.pendingAssistantMessage;
+  let nextLiveEntrySequence = Math.max(flushed.nextLiveEntrySequence, sequence + 1);
+  if (
+    nextPendingAssistantMessage?.phase === "final"
+    && (readRendererSequence(nextPendingAssistantMessage) ?? -1) <= sequence
+  ) {
+    const bumpedSequence = nextLiveEntrySequence;
+    nextPendingAssistantMessage = withRendererSequence(nextPendingAssistantMessage, bumpedSequence);
+    nextLiveEntrySequence = bumpedSequence + 1;
+  }
 
   if (matchingIndex !== -1) {
     const optimisticEntries = [...flushed.optimisticEntries];
@@ -4711,8 +4723,9 @@ function upsertLiveReasoningEntry(
       expectOwnUpdate: true,
       interacted: true,
       lastTouchedAt: params.now,
-      nextLiveEntrySequence: Math.max(flushed.nextLiveEntrySequence, sequence + 1),
+      nextLiveEntrySequence,
       optimisticEntries,
+      pendingAssistantMessage: nextPendingAssistantMessage,
     };
   }
 
@@ -4721,8 +4734,9 @@ function upsertLiveReasoningEntry(
     expectOwnUpdate: true,
     interacted: true,
     lastTouchedAt: params.now,
-    nextLiveEntrySequence: Math.max(flushed.nextLiveEntrySequence, sequence + 1),
+    nextLiveEntrySequence,
     optimisticEntries: [...flushed.optimisticEntries, sequencedEntry],
+    pendingAssistantMessage: nextPendingAssistantMessage,
   };
 }
 

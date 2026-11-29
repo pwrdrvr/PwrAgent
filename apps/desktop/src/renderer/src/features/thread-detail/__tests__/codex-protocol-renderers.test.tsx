@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { TranscriptActivity } from "../TranscriptActivity";
 import { TranscriptGuardianReview } from "../TranscriptGuardianReview";
-import { TranscriptReasoning } from "../TranscriptReasoning";
+import { TranscriptReasoning, summarizeReasoningPreview } from "../TranscriptReasoning";
 
 describe("Codex PRD 02 transcript item renderers", () => {
   it("renders TranscriptReasoning collapsed by default and expands summary and raw content on click", () => {
@@ -162,5 +162,37 @@ describe("Codex PRD 02 transcript item renderers", () => {
     ).toBeTruthy();
     expect(screen.getByText("Transparent background")).toBeTruthy();
     expect(screen.getByText("/tmp/copper-icon.png")).toBeTruthy();
+  });
+
+  it("extracts bounded live reasoning previews for both multiline and huge newline-free streams", () => {
+    const multiline = Array.from(
+      { length: 200 },
+      (_, index) => `Step ${index + 1}: checking row ${index + 1}`,
+    ).join("\n");
+    expect(
+      summarizeReasoningPreview({
+        status: "in_progress",
+        summary: [],
+        content: [multiline],
+      }),
+    ).toBe("Step 200: checking row 200");
+    const completedPreview = summarizeReasoningPreview({
+      status: "completed",
+      summary: [],
+      content: [multiline],
+    });
+    expect(completedPreview).toBeDefined();
+    expect(completedPreview!.startsWith("Step 1: checking row 1")).toBe(true);
+    expect(completedPreview!.length).toBeLessThanOrEqual(96);
+
+    const hugeSingleLine = `${"prefix ".repeat(1_000)}final spinner verdict reached`;
+    const tailPreview = summarizeReasoningPreview({
+      status: "in_progress",
+      summary: [],
+      content: [hugeSingleLine],
+    });
+    expect(tailPreview).toBeDefined();
+    expect(tailPreview!.length).toBeLessThanOrEqual(96);
+    expect(tailPreview).toContain("prefix");
   });
 });

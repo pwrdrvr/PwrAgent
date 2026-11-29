@@ -928,4 +928,127 @@ describe("ACP reasoning and multi-response boundary properties", () => {
     ).toEqual([`${answerOnePart1}${answerOnePart2}`, answerTwo]);
     expect(loadReplay.entries.filter((entry) => entry.type === "reasoning")).toHaveLength(2);
   });
+
+  // Pinned MBT counterexample (seed -1913556781 / 405418556): a leading
+  // whitespace-only `agent_thought_chunk` followed by text used to be dropped
+  // live but coalesced into the rollout line, causing live vs reload divergence.
+  it("matches live and rollout replay when a leading whitespace-only thought chunk precedes thought text", () => {
+    const { store } = createTempRolloutStore();
+    const normalizer = new AcpSessionReplayNormalizer(
+      acpSessionReplayNormalizerOptions("acp:grok"),
+    );
+    const sessionId = "grok-mbt-ws";
+    const turnId = "turn-1";
+    normalizer.recordUserPrompt({
+      sessionId,
+      turnId,
+      prompt: "Check this",
+      receivedAt: 1_000,
+    });
+    store.appendUpdate({
+      backendId: "acp:grok",
+      sessionId,
+      receivedAt: 1_000,
+      update: {
+        kind: "pwragent_user_prompt",
+        turnId,
+        prompt: "Check this",
+      },
+    });
+    for (const [index, text] of ["   ", "Inspecting layout"].entries()) {
+      const update = {
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text },
+        _meta: { streamStartMs: 1_000 },
+      };
+      normalizer.apply({ sessionId, receivedAt: 1_100 + index * 10, update });
+      store.appendUpdate({
+        backendId: "acp:grok",
+        sessionId,
+        receivedAt: 1_100 + index * 10,
+        update,
+      });
+    }
+    const live = normalizer.recordTurnFinished(turnId, 1_500, "completed");
+    store.appendUpdate({
+      backendId: "acp:grok",
+      sessionId,
+      receivedAt: 1_500,
+      update: { kind: "turn_finished", turnId, status: "completed" },
+    });
+    store.flushAll();
+
+    const reloaded = store.readReplay({
+      backendId: "acp:grok",
+      sessionId,
+    });
+    expect(
+      reloaded?.entries.filter(isReasoningEntry).map((entry) => entry.content),
+    ).toEqual(live.entries.filter(isReasoningEntry).map((entry) => entry.content));
+    expect(live.entries.filter(isReasoningEntry).map((entry) => entry.content)).toEqual([
+      ["Inspecting layout"],
+    ]);
+  });
+
+  // Pinned MBT counterexample (seed 2022284929): consecutive thought chunks
+  // starting with Markdown headings (`**Step**\nDetail`) inserted `\n\n` live
+  // via `appendAcpTranscriptChunk(..., "commentary")` while rollout coalescing
+  // concatenated raw text, causing live vs reload divergence.
+  it("preserves Markdown heading paragraph separation across live and coalesced rollout thought chunks", () => {
+    const { store } = createTempRolloutStore();
+    const normalizer = new AcpSessionReplayNormalizer(
+      acpSessionReplayNormalizerOptions("acp:grok"),
+    );
+    const sessionId = "grok-mbt-md";
+    const turnId = "turn-1";
+    normalizer.recordUserPrompt({
+      sessionId,
+      turnId,
+      prompt: "Check steps",
+      receivedAt: 1_000,
+    });
+    store.appendUpdate({
+      backendId: "acp:grok",
+      sessionId,
+      receivedAt: 1_000,
+      update: {
+        kind: "pwragent_user_prompt",
+        turnId,
+        prompt: "Check steps",
+      },
+    });
+    for (const [index, text] of ["**Step 1**\nFirst detail", "**Step 2**\nSecond detail"].entries()) {
+      const update = {
+        sessionUpdate: "agent_thought_chunk",
+        content: { type: "text", text },
+        _meta: { streamStartMs: 1_000 },
+      };
+      normalizer.apply({ sessionId, receivedAt: 1_100 + index * 10, update });
+      store.appendUpdate({
+        backendId: "acp:grok",
+        sessionId,
+        receivedAt: 1_100 + index * 10,
+        update,
+      });
+    }
+    const live = normalizer.recordTurnFinished(turnId, 1_500, "completed");
+    store.appendUpdate({
+      backendId: "acp:grok",
+      sessionId,
+      receivedAt: 1_500,
+      update: { kind: "turn_finished", turnId, status: "completed" },
+    });
+    store.flushAll();
+
+    const reloaded = store.readReplay({
+      backendId: "acp:grok",
+      sessionId,
+    });
+    expect(
+      reloaded?.entries.filter(isReasoningEntry).map((entry) => entry.content),
+    ).toEqual(live.entries.filter(isReasoningEntry).map((entry) => entry.content));
+    expect(live.entries.filter(isReasoningEntry).map((entry) => entry.content)).toEqual([
+      ["**Step 1**\nFirst detail\n\n**Step 2**\nSecond detail"],
+    ]);
+  });
 });

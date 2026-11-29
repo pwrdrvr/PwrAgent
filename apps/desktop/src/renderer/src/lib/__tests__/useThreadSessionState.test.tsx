@@ -20091,3 +20091,139 @@ it("replaces reordered patchUpdated snapshots cleanly and prevents outputDelta d
   expect(entry.summary).toContain("Changed 1 file");
   expect(entry.summary).toContain("+3, -0");
 });
+
+// Pinned MBT counterexample: when a brand-new mid-response thought arrives
+// after a final ACP assistant bubble has already opened, live ordering must
+// place `[reasoning, assistant]` matching replay and keep subsequent deltas on
+// the same assistant bubble without splitting.
+it("orders mid-response ACP reasoning ahead of an open final assistant bubble without splitting it", async () => {
+  let emit!: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0];
+  const desktopApi: DesktopApi = {
+    onAgentEvent: (listener) => {
+      emit = listener;
+      return () => undefined;
+    },
+    readThread: vi.fn(async () => ({
+      ...readThreadResponse({ entries: [], hasPreviousPage: false }),
+      backend: "acp:grok" as const,
+      threadId: "grok-mid-thought",
+    })),
+  };
+  const { result } = renderHook(() =>
+    useThreadSessionState({
+      desktopApi,
+      thread: {
+        ...buildThread({ id: "grok-mid-thought", updatedAt: 1_000 }),
+        source: "acp:grok",
+      },
+    }),
+  );
+  await waitForThreadHydration(result, "grok-mid-thought");
+
+  act(() => {
+    emit({
+      backend: "acp:grok",
+      notification: {
+        method: "turn/started",
+        params: { threadId: "grok-mid-thought", turn: { id: "turn-1", status: "in_progress" } },
+      },
+    });
+    emit({
+      backend: "acp:grok",
+      notification: {
+        method: "item/agentMessage/delta",
+        params: {
+          threadId: "grok-mid-thought",
+          turnId: "turn-1",
+          itemId: "assistant:turn-1:0",
+          delta: "AppImage or Snap",
+          phase: "final",
+        },
+      },
+    });
+    emit({
+      backend: "acp:grok",
+      notification: {
+        method: "item/reasoning/textDelta",
+        params: {
+          threadId: "grok-mid-thought",
+          turnId: "turn-1",
+          itemId: "reasoning:turn-1:0",
+          contentIndex: 0,
+          delta: "Double-checking Linux packaging wording.",
+        },
+      },
+    });
+    emit({
+      backend: "acp:grok",
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "grok-mid-thought",
+          turnId: "turn-1",
+          item: {
+            id: "reasoning:turn-1:0",
+            type: "reasoning",
+            summary: [],
+            content: ["Double-checking Linux packaging wording."],
+            durationMs: 250,
+          },
+        },
+      },
+    });
+    emit({
+      backend: "acp:grok",
+      notification: {
+        method: "item/agentMessage/delta",
+        params: {
+          threadId: "grok-mid-thought",
+          turnId: "turn-1",
+          itemId: "assistant:turn-1:0",
+          delta: ", we'll look into it.",
+          phase: "final",
+        },
+      },
+    });
+  });
+
+  // While streaming, the assistant bubble remains pending after the reasoning
+  // entry so deltas keep appending into one bubble without splitting.
+  expect(result.current.entries.map((entry) => `${entry.type}:${entry.id}`)).toEqual([
+    "reasoning:reasoning:turn-1:0",
+  ]);
+  expect(result.current.pendingAssistantMessage).toMatchObject({
+    id: "assistant:turn-1:0",
+    text: "AppImage or Snap, we'll look into it.",
+  });
+
+  // Once the assistant message completes, its bumped rendererSequence keeps
+  // `[reasoning, assistant]` ordering matching replay.
+  act(() => {
+    emit({
+      backend: "acp:grok",
+      notification: {
+        method: "item/completed",
+        params: {
+          threadId: "grok-mid-thought",
+          turnId: "turn-1",
+          item: {
+            id: "assistant:turn-1:0",
+            type: "agentMessage",
+            phase: "final",
+            text: "AppImage or Snap, we'll look into it.",
+          },
+        },
+      },
+    });
+  });
+
+  expect(result.current.entries.map((entry) => `${entry.type}:${entry.id}`)).toEqual([
+    "reasoning:reasoning:turn-1:0",
+    "message:assistant:turn-1:0",
+  ]);
+  expect(result.current.entries[1]).toMatchObject({
+    type: "message",
+    role: "assistant",
+    text: "AppImage or Snap, we'll look into it.",
+  });
+});

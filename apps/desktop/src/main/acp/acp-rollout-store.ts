@@ -11,6 +11,7 @@ import {
   AcpSessionReplayNormalizer,
   type AcpReplayKit,
   acpSessionReplayNormalizerOptions,
+  appendAcpTranscriptChunk,
   isAcpResponseCompletedUpdateKind,
   isAcpSessionMetadataUpdateKind,
   isAcpUsageUpdateKind,
@@ -197,7 +198,12 @@ export class AcpRolloutStore {
     const sessionBuffers = this.chunkBuffersBySession.get(sessionKey);
     const existing = sessionBuffers?.get(chunkKey);
     if (existing) {
-      existing.text += text;
+      const kind = readKind(params.update);
+      existing.text = appendAcpTranscriptChunk(
+        existing.text,
+        text,
+        kind === "agent_thought_chunk" ? "commentary" : "final",
+      );
       if (existing.text.length >= CHUNK_FLUSH_TEXT_LENGTH) {
         this.flushChunk(sessionKey, chunkKey);
       }

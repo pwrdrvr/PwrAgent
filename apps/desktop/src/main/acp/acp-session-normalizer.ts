@@ -1842,13 +1842,14 @@ export class AcpSessionReplayNormalizer {
     }
 
     this.activeReasoningChunkBoundary = false;
+    const initialText = text.trimStart();
     const created: AppServerThreadReasoningEntry = this.withCurrentTurn({
       type: "reasoning",
       id,
       createdAt,
       status: "in_progress",
       summary: [],
-      content: [text],
+      content: [initialText],
     });
     const activeAssistantIndex = this.activeAssistantMessageId
       ? this.typedEntryIndexes.get(`message:${this.activeAssistantMessageId}`)
@@ -1864,7 +1865,7 @@ export class AcpSessionReplayNormalizer {
     this.lastAppliedReasoningDelta = {
       itemId: id,
       contentIndex: 0,
-      delta: text,
+      delta: initialText,
       reopened: false,
       entry: created,
     };
@@ -2960,7 +2961,7 @@ function firstIndexAtOrAfter(
   return pos < sorted.length ? sorted[pos] : undefined;
 }
 
-function appendAcpTranscriptChunk(
+export function appendAcpTranscriptChunk(
   existing: string,
   next: string,
   phase: AppServerTranscriptPhase | undefined,
