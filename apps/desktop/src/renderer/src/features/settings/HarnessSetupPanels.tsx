@@ -7,7 +7,7 @@ import type { DesktopSettingsSnapshot } from "@pwragent/shared/contracts/setting
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { ManagedRuntimeProgress } from "../../../../shared/managed-runtime-progress";
 import type { ClaudeSignInControls } from "../notifications/useClaudeSignIn";
-import { grokSignInCommand } from "./acp-agent-copy";
+import { acpSignInCommand } from "./acp-agent-copy";
 import { AGENT_TABS, type AgentTabId } from "./guided-setup/AgentSetupSteps";
 import { useCodexProfileLogin, rowLoginUrl } from "./guided-setup/CodexLoginRow";
 import { useGuidedSetupLauncher } from "./guided-setup/GuidedSetupLauncher";
@@ -428,6 +428,9 @@ export function AcpSetupChecklist(props: {
   const busy = props.busy === true || props.checking === true || enabling;
   const wizardAgent = guidedAgent(registryId);
   const antigravity = registryId === "antigravity";
+  const signInCommand = status.action === "terminal-sign-in"
+    ? acpSignInCommand(registryId, entry?.activeCommand, isWindows(props.desktopApi))
+    : undefined;
   const checkButton = (
     <button type="button" className="button button--primary" disabled={busy} onClick={props.onCheck}>
       {props.checking ? "Checking…" : "Check again"}
@@ -443,7 +446,11 @@ export function AcpSetupChecklist(props: {
       busy={busy}
       checkError={props.checkError}
       onCheck={props.enabled ? props.onCheck : undefined}
-      checkInStep={status.action === "check" || status.action === "terminal-sign-in"}
+      checkInStep={
+        status.action === "check"
+        || status.action === "terminal-sign-in"
+        || status.action === "tui-sign-in"
+      }
       onChange={{ runtime: () => revealSettingsField(acpPathsFieldId(registryId)) }}
       controls={{
         enable: props.onEnable ? (
@@ -495,15 +502,17 @@ export function AcpSetupChecklist(props: {
             </button>
           </div>
         ),
-        account: status.action === "terminal-sign-in" ? (
+        account: status.action === "terminal-sign-in" && signInCommand ? (
           <>
             <SettingsCopyValue
-              value={grokSignInCommand(entry?.activeCommand ?? "grok", isWindows(props.desktopApi))}
+              value={signInCommand}
               desktopApi={props.desktopApi}
               label={`${props.name} sign-in command`}
             />
             <div className="settings-inline-actions">{checkButton}</div>
           </>
+        ) : status.action === "tui-sign-in" ? (
+          <div className="settings-inline-actions">{checkButton}</div>
         ) : status.action === "manage-account" && antigravity ? (
           <div className="settings-inline-actions">
             <button

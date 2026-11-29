@@ -117,10 +117,81 @@ describe("Grok authentication recovery", () => {
   });
 
   it("does not prescribe Grok login for another provider's auth failure", async () => {
-    show(() => entry({ registryId: "qwen", backendId: "acp:qwen", name: "Qwen Code" }));
+    show(() => entry({ registryId: "custom-agent", backendId: "acp:custom-agent" as AcpAgentSettingsEntry["backendId"], name: "Custom Agent" }));
     expect(await screen.findByText(AUTH_ERROR)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Copy Grok sign-in command" }))
       .not.toBeInTheDocument();
+  });
+
+  it("offers Kimi Code's terminal login command on POSIX and PowerShell", async () => {
+    const { copyText } = show(() => entry({
+      registryId: "kimi",
+      backendId: "acp:kimi",
+      name: "Kimi Code",
+      activeCommand: "/Users/test/.kimi-code/bin/kimi",
+      lastDiscoveryError: "json-rpc error (-32000): Authentication required",
+    }));
+    expect(await screen.findByText("Sign-in required")).toHaveClass("settings-card__chip--warn");
+    const account = accountStep();
+    expect(account).toHaveAttribute("aria-current", "step");
+    expect(account).toHaveTextContent(/Moonshot/);
+    expect(account).toHaveTextContent(/separate from PwrAgent/i);
+    fireEvent.click(screen.getByRole("button", { name: "Copy Kimi Code sign-in command" }));
+    await waitFor(() => expect(copyText).toHaveBeenCalledWith(
+      "'/Users/test/.kimi-code/bin/kimi' login",
+    ));
+    expect(screen.getAllByRole("button", { name: "Check again" })).toHaveLength(1);
+    cleanup();
+
+    vi.spyOn(window.navigator, "userAgent", "get").mockReturnValue("Windows NT 10.0");
+    const win = show(() => entry({
+      registryId: "kimi",
+      backendId: "acp:kimi",
+      name: "Kimi Code",
+      activeCommand: "C:\\Users\\Bob's PC\\.kimi-code\\bin\\kimi.exe",
+      lastDiscoveryError: "json-rpc error (-32000): Authentication required",
+    }));
+    fireEvent.click(await screen.findByRole("button", { name: "Copy Kimi Code sign-in command" }));
+    await waitFor(() => expect(win.copyText).toHaveBeenCalledWith(
+      "& 'C:\\Users\\Bob''s PC\\.kimi-code\\bin\\kimi.exe' login",
+    ));
+  });
+
+  it.each([
+    [
+      "Gemini CLI",
+      {
+        registryId: "gemini",
+        backendId: "acp:gemini" as const,
+        name: "Gemini CLI",
+        activeCommand: "/usr/local/bin/gemini",
+        lastDiscoveryError: "json-rpc error (-32000): Gemini API key is missing or not configured.",
+      },
+      /Google/,
+    ],
+    [
+      "Qwen Code",
+      {
+        registryId: "qwen",
+        backendId: "acp:qwen" as const,
+        name: "Qwen Code",
+        activeCommand: "/opt/homebrew/bin/qwen",
+        lastDiscoveryError:
+          'json-rpc error (-32000): Authentication required: Use Qwen Code CLI to authenticate first.: {"authMethods":[]}',
+      },
+      /Alibaba Cloud/,
+    ],
+  ])("%s shows TUI sign-in guidance on the Account step without duplicating raw JSON-RPC errors", async (_label, overrides, accountPattern) => {
+    show(() => entry(overrides));
+    expect(await screen.findByText("Sign-in required")).toHaveClass("settings-card__chip--warn");
+    const account = accountStep();
+    expect(account).toHaveAttribute("aria-current", "step");
+    expect(account).toHaveTextContent(accountPattern);
+    expect(account).toHaveTextContent(/\/auth/);
+    expect(account).toHaveTextContent(/separate from PwrAgent/i);
+    expect(screen.queryByRole("button", { name: /Copy .* sign-in command/i })).not.toBeInTheDocument();
+    expect(screen.queryByText(overrides.lastDiscoveryError)).not.toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Check again" })).toHaveLength(1);
   });
 
   it("clears the sign-in guidance only after a successful recheck", async () => {

@@ -17,7 +17,10 @@ import {
   claudeArb,
   codexArb,
   codexBackendArb,
+  GEMINI_AUTH_ERROR,
+  KIMI_AUTH_ERROR,
   managedArb,
+  QWEN_AUTH_ERROR,
 } from "./harness-setup-arbitraries";
 
 afterEach(cleanup);
@@ -129,26 +132,37 @@ describe("harness Setup checklist", () => {
 
   // States the properties caught offering two Check again buttons.
   describe("examples", () => {
-    const grok = (overrides: Partial<AcpAgentSettingsEntry>): AcpAgentSettingsEntry => ({
-      backendId: "acp:grok",
-      registryId: "grok",
-      name: "Grok",
+    const acp = (
+      registryId: "grok" | "kimi" | "gemini" | "qwen",
+      name: string,
+      activeCommand: string,
+      overrides: Partial<AcpAgentSettingsEntry> = {},
+    ): AcpAgentSettingsEntry => ({
+      backendId: `acp:${registryId}`,
+      registryId,
+      name,
       authors: [],
       distributionKind: "local",
-      distributionSource: "grok --acp",
+      distributionSource: registryId,
       installable: false,
       installed: true,
       installStatus: "installed",
       authStatus: "not-required",
       verificationStatus: "not-applicable",
-      activeCommand: "/usr/bin/grok",
+      activeCommand,
       lastDiscoveredAt: 1_000,
       ...overrides,
     });
 
+    const grok = (overrides: Partial<AcpAgentSettingsEntry>): AcpAgentSettingsEntry =>
+      acp("grok", "Grok", "/usr/bin/grok", { distributionSource: "grok --acp", ...overrides });
+
     it.each([
       ["an installed agent whose check failed", grok({ lastDiscoveryError: "Request timed out" })],
       ["a Grok whose sign-in was refused", grok({ lastDiscoveryError: AUTH_ERROR })],
+      ["a Kimi Code whose sign-in was refused", acp("kimi", "Kimi Code", "/Users/me/.kimi-code/bin/kimi", { lastDiscoveryError: KIMI_AUTH_ERROR })],
+      ["a Gemini CLI whose sign-in was refused", acp("gemini", "Gemini CLI", "/usr/local/bin/gemini", { lastDiscoveryError: GEMINI_AUTH_ERROR })],
+      ["a Qwen Code whose sign-in was refused", acp("qwen", "Qwen Code", "/opt/homebrew/bin/qwen", { lastDiscoveryError: QWEN_AUTH_ERROR })],
     ])("%s has one Check again", (_name, entry) => {
       render(withLauncher(
         <AcpSetupChecklist
@@ -162,6 +176,54 @@ describe("harness Setup checklist", () => {
         />,
       ));
       expect(screen.getAllByRole("button", { name: "Check again" })).toHaveLength(1);
+      expectOneWayForward();
+    });
+
+    it("Kimi Code offers its terminal login command on the Account step", () => {
+      const entry = acp("kimi", "Kimi Code", "/Users/me/.kimi-code/bin/kimi", {
+        lastDiscoveryError: KIMI_AUTH_ERROR,
+      });
+      render(withLauncher(
+        <AcpSetupChecklist
+          entry={entry}
+          registryId={entry.registryId}
+          name={entry.name}
+          enabled
+          desktopApi={desktopApi}
+          onCheck={() => {}}
+          onEnable={async () => {}}
+        />,
+      ));
+      const account = document.querySelector<HTMLElement>('[data-step="account"]');
+      expect(account).toHaveAttribute("aria-current", "step");
+      expect(within(account!).getByRole("button", { name: "Copy Kimi Code sign-in command" })).toBeInTheDocument();
+      expect(account).toHaveTextContent("'/Users/me/.kimi-code/bin/kimi' login");
+      expect(account).toHaveTextContent(/Moonshot/);
+      expect(account).toHaveTextContent(/separate from PwrAgent/i);
+      expectOneWayForward();
+    });
+
+    it.each([
+      ["Gemini CLI", acp("gemini", "Gemini CLI", "/usr/local/bin/gemini", { lastDiscoveryError: GEMINI_AUTH_ERROR }), /Google/],
+      ["Qwen Code", acp("qwen", "Qwen Code", "/opt/homebrew/bin/qwen", { lastDiscoveryError: QWEN_AUTH_ERROR }), /Alibaba Cloud/],
+    ])("%s explains TUI sign-in on the Account step without offering a terminal command", (_label, entry, accountPattern) => {
+      render(withLauncher(
+        <AcpSetupChecklist
+          entry={entry}
+          registryId={entry.registryId}
+          name={entry.name}
+          enabled
+          desktopApi={desktopApi}
+          onCheck={() => {}}
+          onEnable={async () => {}}
+        />,
+      ));
+      const account = document.querySelector<HTMLElement>('[data-step="account"]');
+      expect(account).toHaveAttribute("aria-current", "step");
+      expect(account).toHaveTextContent(accountPattern);
+      expect(account).toHaveTextContent(/\/auth/);
+      expect(account).toHaveTextContent(/separate from PwrAgent/i);
+      expect(screen.queryByRole("button", { name: /Copy .* sign-in command/i })).not.toBeInTheDocument();
       expectOneWayForward();
     });
   });

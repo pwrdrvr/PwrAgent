@@ -29,7 +29,7 @@ import { acpSetupStatus } from "./harness-setup-status";
 import { SettingsPathRow, type SettingsPathRowChip } from "./SettingsPathRow";
 import {
   acpRelativeTime,
-  grokSignInRequired,
+  acpSignInRequired,
   MANAGED_BUILD_TRACK_SUB,
   managedBuildTrackOptions,
 } from "./acp-agent-copy";
@@ -427,7 +427,7 @@ function AcpAgentSection(props: {
 
   const detail =
     entry.lastDiscoveryError ?? entry.lastError ?? entry.unavailableReason;
-  const signInRequired = grokSignInRequired(entry);
+  const signInRequired = acpSignInRequired(entry);
   // Setup above states some diagnostics word for word; this section does not
   // repeat those under Detected paths, and keeps every other one.
   const shownBySetup = new Set(props.underSetup
