@@ -907,11 +907,15 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     tokenMiserServiceValue = tokenMiserService;
     automaticCommandTokenMiser = new AutomaticCommandTokenMiser({
       store: tokenMiserStore,
-      isEnabledForThread: async (backend, threadId) =>
-        ports.resolveAutomaticTokenMiserEnabled(
+      isEnabledForThread: async (backend, threadId) => {
+        if (!ports.resolveTokenMiserEnabledFn()) {
+          return false;
+        }
+        return ports.resolveAutomaticTokenMiserEnabled(
           backend,
           await ports.resolveTokenMiserThreadOverride(backend, threadId),
-        ),
+        );
+      },
       resolveParentModel: (backend, threadId) =>
         ports.resolveTokenMiserParentModel(threadId, backend),
     });
@@ -948,7 +952,10 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         const turnId = context.turnState.activeTurnIdForThread({
           backend: "acp:antigravity",
           threadId,
-        }) ?? "turn";
+        });
+        if (!turnId) {
+          return { decision: "ask" };
+        }
         const prepared = await automaticCommandTokenMiser.prepareCommand({
           backend: "acp:antigravity",
           threadId,
@@ -975,11 +982,15 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   if (!automaticCommandTokenMiser && tokenMiserStore) {
     automaticCommandTokenMiser = new AutomaticCommandTokenMiser({
       store: tokenMiserStore,
-      isEnabledForThread: async (backend, threadId) =>
-        ports.resolveAutomaticTokenMiserEnabled(
+      isEnabledForThread: async (backend, threadId) => {
+        if (!ports.resolveTokenMiserEnabledFn()) {
+          return false;
+        }
+        return ports.resolveAutomaticTokenMiserEnabled(
           backend,
           await ports.resolveTokenMiserThreadOverride(backend, threadId),
-        ),
+        );
+      },
       resolveParentModel: (backend, threadId) =>
         ports.resolveTokenMiserParentModel(threadId, backend),
     });

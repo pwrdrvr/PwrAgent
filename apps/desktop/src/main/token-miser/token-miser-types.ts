@@ -324,17 +324,42 @@ export function utf8ByteLength(text: string): number {
 }
 
 export function takeUtf8Prefix(text: string, maxBytes: number): string {
+  if (maxBytes <= 0 || text.length === 0) {
+    return "";
+  }
+  if (utf8ByteLength(text) <= maxBytes) {
+    return text;
+  }
   let bytes = 0;
-  let end = 0;
-  for (const character of text) {
-    const characterBytes = utf8ByteLength(character);
-    if (bytes + characterBytes > maxBytes) {
+  let i = 0;
+  const len = text.length;
+  while (i < len) {
+    const code = text.charCodeAt(i);
+    let charBytes: number;
+    let step = 1;
+    if (code <= 0x7f) {
+      charBytes = 1;
+    } else if (code <= 0x7ff) {
+      charBytes = 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        charBytes = 4;
+        step = 2;
+      } else {
+        // Lone high surrogate encodes as U+FFFD (3 UTF-8 bytes).
+        charBytes = 3;
+      }
+    } else {
+      charBytes = 3;
+    }
+    if (bytes + charBytes > maxBytes) {
       break;
     }
-    bytes += characterBytes;
-    end += character.length;
+    bytes += charBytes;
+    i += step;
   }
-  return text.slice(0, end);
+  return text.slice(0, i);
 }
 
 export function serializeToolResponse(value: unknown): string {

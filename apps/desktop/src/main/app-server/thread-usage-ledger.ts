@@ -326,6 +326,7 @@ export class ThreadUsageLedger {
       }
       if (supportsTokenMiserLedgerBackend(event.backend)) {
         const gatesChangedPricing = await this.flushPendingTokenMiserLedger({
+          backend: event.backend,
           publishPricing: false,
           threadId: notification.params.threadId,
         });
@@ -3163,7 +3164,10 @@ export class ThreadUsageLedger {
     return complete;
   }
 
-  restoreTokenMiserReplayForThread(threadId: string): Promise<void> {
+  restoreTokenMiserReplayForThread(
+    threadId: string,
+    backend: AppServerBackendKind = "codex",
+  ): Promise<void> {
     const store = this.host().tokenMiserStore;
     if (!store || this.context.lifecycle.closed) return Promise.resolve();
     // Settings or another owner can complete the import. In the degraded
@@ -3171,39 +3175,45 @@ export class ThreadUsageLedger {
     if (!this.tokenMiserStoragePrepared && this.tokenMiserReplayStoragePreparation && store.hasCompletedLegacyImport()) {
       this.markTokenMiserStoragePrepared();
     }
-    if (this.restoredTokenMiserReplayThreads.has(threadId)) return Promise.resolve();
-    const pending = this.tokenMiserReplayRestorations.get(threadId);
+    const scopeKey = backend === "codex" ? threadId : `${backend}:${threadId}`;
+    if (this.restoredTokenMiserReplayThreads.has(scopeKey)) return Promise.resolve();
+    const pending = this.tokenMiserReplayRestorations.get(scopeKey);
     if (pending) return pending;
-    const restore = this.restoreTokenMiserReplayPages(store, threadId).then((complete) => {
+    const restore = this.restoreTokenMiserReplayPages(store, threadId, backend).then((complete) => {
       if (complete) {
-        this.restoredTokenMiserReplayThreads.add(threadId);
-        if (this.tokenMiserStoragePrepared) this.tokenMiserLiveCompactionBoundaries.delete(threadId);
+        this.restoredTokenMiserReplayThreads.add(scopeKey);
+        if (this.tokenMiserStoragePrepared) this.tokenMiserLiveCompactionBoundaries.delete(scopeKey);
       }
-    }).finally(() => { this.tokenMiserReplayRestorations.delete(threadId); });
-    this.tokenMiserReplayRestorations.set(threadId, restore);
+    }).finally(() => { this.tokenMiserReplayRestorations.delete(scopeKey); });
+    this.tokenMiserReplayRestorations.set(scopeKey, restore);
     return restore;
   }
 
-  private async restoreTokenMiserReplayPages(store: TokenMiserStore, threadId: string): Promise<boolean> {
+  private async restoreTokenMiserReplayPages(
+    store: TokenMiserStore,
+    threadId: string,
+    backend: AppServerBackendKind = "codex",
+  ): Promise<boolean> {
     // Live usage can continue from SQLite if legacy files cannot be imported.
     // A stream attempts the import once. Explicit accounting reads can retry.
     await (this.tokenMiserReplayStoragePreparation ??= this.runTokenMiserSideEffect(
       "prepareReplayStorage", () => this.prepareTokenMiserStorage(),
     ));
     const preparedAtStart = this.tokenMiserStoragePrepared;
-    // The request cursor belongs to this Codex session. Only the gate
+    // The request cursor belongs to this session. Only the gate
     // records survive a restart.
+    const scopeKey = backend === "codex" ? threadId : `${backend}:${threadId}`;
     let persistedBoundary: Promise<number> | undefined;
     for (const open of store.listOpenReplayPages(TOKEN_MISER_LEDGER_BATCH_SIZE, threadId)) {
       if (this.context.lifecycle.closed) return false;
       if (open.length > 0) {
         const usage = this.context.stores.usage;
-        const thread = { backend: "codex" as const, threadId };
+        const thread = { backend, threadId };
         persistedBoundary ??= (usage.readLatestThreadCompactionAt
           ? Promise.resolve(usage.readLatestThreadCompactionAt(thread))
           : Promise.resolve(usage.listThreadCompactions?.(thread)).then((compactions) => compactions?.at(-1)?.observedAt))
           .then((observedAt) => observedAt ?? -Infinity);
-        const compactedAt = Math.max(await persistedBoundary, this.tokenMiserLiveCompactionBoundaries.get(threadId) ?? -Infinity);
+        const compactedAt = Math.max(await persistedBoundary, this.tokenMiserLiveCompactionBoundaries.get(scopeKey) ?? -Infinity);
         const objectIds: string[] = [];
         for (const entry of open) {
           if (compactedAt > entry.createdAt) objectIds.push(entry.objectId);
@@ -3320,7 +3330,7 @@ export class ThreadUsageLedger {
       this.logTokenMiserReplaySkip("no-cumulative-input", threadId);
       return;
     }
-    await this.restoreTokenMiserReplayForThread(threadId);
+    await this.restoreTokenMiserReplayForThread(threadId, event.backend);
     // One request boundary per thread, decided here.
     //
     // Each gate used to compare this cumulative high-water mark against its own
@@ -4151,12 +4161,14 @@ export class ThreadUsageLedger {
   }
 
   async flushPendingTokenMiserLedger(params: {
+    backend?: AppServerBackendKind;
     publishPricing?: boolean;
     threadId: string;
   }): Promise<boolean> {
     const metadata = Array.from(this.pendingTokenMiserInterceptions.values())
       .filter((entry) =>
-        entry.threadId === params.threadId,
+        entry.threadId === params.threadId
+        && (params.backend === undefined || tokenMiserMetadataBackend(entry) === params.backend),
       );
     const changed = await this.persistTokenMiserLedgerEntries(metadata, {
       publishPricing: params.publishPricing,

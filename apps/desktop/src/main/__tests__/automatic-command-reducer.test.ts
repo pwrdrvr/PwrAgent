@@ -7,6 +7,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AutomaticCommandTokenMiser,
   buildAutomaticCommandWrapper,
+  buildDeterministicCommandDigest,
+  classifyAutomaticCommandEligibility,
 } from "../token-miser/automatic-command-reducer";
 import {
   estimateTokenCount,
@@ -619,5 +621,157 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     expect(await store.search({ objectId: claudeHandle, threadId: sharedThreadId, backend: "codex", query: "claude" })).toBeUndefined();
     expect(await store.confirmDirectRetrieval({ objectId: codexHandle, threadId: sharedThreadId, backend: "claude", bytes: 10 })).toBe(false);
     expect(await store.confirmDirectRetrieval({ objectId: claudeHandle, threadId: sharedThreadId, backend: "claude", bytes: 10 })).toBe(true);
+  });
+
+  it("captures ANSI-colored failure and summary lines in deterministic digests", () => {
+    const noise = "ok 1 - passing noisy line with padding 0123456789abcdef\n".repeat(120);
+    const ansiFailure = [
+      "\u001b[41m\u001b[1m FAIL \u001b[22m\u001b[49m apps/desktop/src/main/__tests__/foo.test.ts > fails on CJK 日本語",
+      "\u001b[31m✖ expected 42 to equal 43\u001b[39m",
+      "\u001b[31m Test Files \u001b[39m 1 failed (1)",
+    ].join("\n");
+    const digest = buildDeterministicCommandDigest({
+      command: "pnpm vitest run",
+      exitCode: 1,
+      output: `${noise}${ansiFailure}\n${noise}`,
+      handle: "o1",
+      providerCapBytes: 10_240,
+    });
+    expect(digest).toBeDefined();
+    expect(digest!.text).toContain("Errors / failures:");
+    expect(digest!.text).toContain("Summary lines:");
+    expect(digest!.text).toContain("foo.test.ts");
+    expect(digest!.text).not.toContain("\u001b[");
+  });
+
+  it("rejects trailing backslash and unsafe Claude brace-mode mutations", () => {
+    expect(classifyAutomaticCommandEligibility({
+      backend: "claude",
+      command: "echo hello \\",
+      platform: "darwin",
+    })).toEqual({ eligible: false, reason: "trailing_backslash" });
+    expect(classifyAutomaticCommandEligibility({
+      backend: "claude",
+      command: "export PATH=/nonexistent && ls",
+      platform: "darwin",
+    })).toEqual({ eligible: false, reason: "shell_state_unsafe_for_brace" });
+    expect(classifyAutomaticCommandEligibility({
+      backend: "claude",
+      command: "cd /tmp && set -e && false",
+      platform: "darwin",
+    })).toEqual({ eligible: false, reason: "shell_state_unsafe_for_brace" });
+  });
+
+  it.skipIf(process.platform === "win32")("wrapper survives noclobber, shadowed aliases, and CJK/Arabic/emoji output", async () => {
+    const dir = await makeTempDir("tm-noclobber-");
+    const outPath = path.join(dir, "a.out");
+    const donePath = path.join(dir, "a.done");
+    const respPath = path.join(dir, "a.resp");
+    const readyPath = path.join(dir, "a.ready");
+    await Promise.all([outPath, donePath, respPath, readyPath].map((p) => fs.writeFile(p, "")));
+
+    const wrapped = buildAutomaticCommandWrapper({
+      command: "printf '%s\\n' '日本語 العربية 👨‍👩‍👧‍👦 𠮷'",
+      shellMode: "subshell",
+      outPath,
+      donePath,
+      respPath,
+      readyPath,
+      thresholdBytes: 2_000,
+    });
+    const script = [
+      "set -C",
+      "cat() { echo SHADOWED_CAT; }",
+      "wc() { echo SHADOWED_WC; }",
+      "tr() { echo SHADOWED_TR; }",
+      wrapped,
+    ].join("\n");
+    const { stdout } = await execFileAsync("/bin/sh", ["-c", script]);
+    expect(stdout.trim()).toBe("日本語 العربية 👨‍👩‍👧‍👦 𠮷");
+  });
+
+  it.skipIf(process.platform === "win32")("preserves valid UTF-8 without U+FFFD on >1MiB CJK/Arabic/emoji captures, rejects o1/o10 collisions, and races safely with endTurn", async () => {
+    const dir = await makeTempDir("tm-mbt-reg-");
+    const store = new TestTokenMiserStore(dir);
+    const reducer = new AutomaticCommandTokenMiser({
+      store,
+      isEnabledForThread: async () => true,
+      thresholdBytes: 500,
+    });
+    cleanups.push(() => reducer.close());
+
+    store.startTurn("t-utf8", "turn-1", "claude");
+    const prepared = await reducer.prepareCommand({
+      backend: "claude",
+      threadId: "t-utf8",
+      turnId: "turn-1",
+      toolUseId: "tu-huge",
+      toolName: "Bash",
+      command: "node huge-cjk.mjs",
+    });
+    expect(prepared).toBeDefined();
+    const outPath = prepared!.wrappedCommand.match(/'([^']+\.out)'/)![1]!;
+    const donePath = prepared!.wrappedCommand.match(/'([^']+\.done)'/)![1]!;
+    const respPath = prepared!.wrappedCommand.match(/'([^']+\.resp)'/)![1]!;
+    const readyPath = prepared!.wrappedCommand.match(/'([^']+\.ready)'/)![1]!;
+
+    const hugeLine = "日本語العربية👨‍👩‍👧‍👦𠮷\n";
+    const repeats = Math.ceil(1_250_000 / Buffer.byteLength(hugeLine, "utf8"));
+    await fs.writeFile(outPath, hugeLine.repeat(repeats), "utf8");
+    await fs.writeFile(donePath, "0\n", "utf8");
+    const deadline = Date.now() + 5_000;
+    while (Date.now() < deadline) {
+      const st = await fs.stat(readyPath).catch(() => undefined);
+      if (st && st.size > 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    const respText = await fs.readFile(respPath, "utf8");
+    const handle = respText.match(/Output reference: (o\d+) \(/)?.[1];
+    expect(handle).toBeDefined();
+
+    // Prefix collision check: handle "o1" must not confirm against "o10".
+    const prefixCollision = await reducer.prepareCommand({
+      backend: "acp:antigravity",
+      threadId: "t-prefix",
+      turnId: "turn-1",
+      toolUseId: "tu-prefix",
+      toolName: "run_command",
+      command: "echo noisy",
+    });
+    const pOut = prefixCollision!.wrappedCommand.match(/'([^']+\.out)'/)![1]!;
+    const pDone = prefixCollision!.wrappedCommand.match(/'([^']+\.done)'/)![1]!;
+    const pReady = prefixCollision!.wrappedCommand.match(/'([^']+\.ready)'/)![1]!;
+    await fs.writeFile(pOut, "noisy line 0123456789\n".repeat(120), "utf8");
+    await fs.writeFile(pDone, "0\n", "utf8");
+    const pDeadline = Date.now() + 5_000;
+    while (Date.now() < pDeadline) {
+      const st = await fs.stat(pReady).catch(() => undefined);
+      if (st && st.size > 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    expect(await reducer.confirmToolCompletion({
+      backend: "acp:antigravity",
+      threadId: "t-prefix",
+      toolUseId: "tu-prefix",
+      output: `Output reference: ${handle}0 (other handle)`,
+    })).toBe(false);
+
+    // Concurrent confirmToolCompletion + endTurn must still commit the confirmed reduction and remove temp files.
+    const [confirmed] = await Promise.all([
+      reducer.confirmToolCompletion({
+        backend: "claude",
+        threadId: "t-utf8",
+        toolUseId: "tu-huge",
+        output: respText,
+      }),
+      reducer.endTurn("claude", "t-utf8", "turn-1"),
+    ]);
+    expect(confirmed).toBe(true);
+    for (const file of [outPath, donePath, respPath, readyPath]) {
+      await expect(fs.stat(file)).rejects.toThrow();
+    }
+    const storedAll = await store.readAll({ objectId: handle!, threadId: "t-utf8", backend: "claude" });
+    expect(storedAll).toBeDefined();
+    expect(storedAll!.text.includes("\uFFFD")).toBe(false);
   });
 });

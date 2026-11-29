@@ -19149,21 +19149,25 @@ export class DesktopBackendRegistry {
               : {}),
           }, undefined, codexStartDelivery);
           if (
-            backend === "codex"
+            (backend === "codex" || backend === "claude" || backend === "acp:antigravity")
             && (
               notification.method === "turn/completed"
               || notification.method === "turn/failed"
               || notification.method === "turn/cancelled"
             )
           ) {
-            this.tokenMiserDiagnostics?.endTurn(notification.params.threadId);
+            if (backend === "codex") {
+              this.tokenMiserDiagnostics?.endTurn(notification.params.threadId);
+            }
             await this.tokenMiserStore?.flushThread(notification.params.threadId);
-            await this.codexRuntimeSupervisor.handleCodexTurnTerminalForInvalidIdRecovery(
-              notification as Extract<
-                AppServerNotification,
-                { method: "turn/completed" | "turn/failed" | "turn/cancelled" }
-              >,
-            );
+            if (backend === "codex") {
+              await this.codexRuntimeSupervisor.handleCodexTurnTerminalForInvalidIdRecovery(
+                notification as Extract<
+                  AppServerNotification,
+                  { method: "turn/completed" | "turn/failed" | "turn/cancelled" }
+                >,
+              );
+            }
           }
         } finally {
           if (codexStartDelivery) this.context.turnState.endStartDelivery(codexStartDelivery);

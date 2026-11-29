@@ -12,7 +12,6 @@ import {
 } from "./token-miser-types.js";
 import {
   TOKEN_MISER_OUTPUT_ENTRY_BYTES,
-  TOKEN_MISER_OUTPUT_TTL_MS,
 } from "./token-miser-output-cache.js";
 import type { TokenMiserStagedObject, TokenMiserStore } from "./token-miser-store.js";
 
@@ -24,13 +23,18 @@ export type AutomaticCommandEligibility =
 
 const MAX_WRAPPABLE_COMMAND_LENGTH = 32_768;
 const MAX_ACTIVE_SLOTS = 32;
+const DEFAULT_SLOT_TTL_MS = 2 * 60 * 60_000; // 2 hours: never unlink files under live long-running commands
 const DEFAULT_MAX_WAIT_ITERATIONS = 400; // 400 * 25ms = 10s fail-open ceiling
 const DEFAULT_DIGEST_TARGET_BYTES = 2_400;
 const MIN_NET_SAVINGS_BYTES = 256;
+const MAX_REPETITION_PATTERNS = 2_048;
+const MAX_REGEX_LINE_SCAN_CHARS = 512;
 // Keep stored originals comfortably below TokenMiserOutputCache's 4 MiB entry
 // cap (put() budgets ~3 bytes per ASCII char for UTF-8 + UTF-16).
 const MAX_STORED_ORIGINAL_BYTES = Math.floor(TOKEN_MISER_OUTPUT_ENTRY_BYTES / 4);
 
+// eslint-disable-next-line no-control-regex -- intentional ANSI CSI/OSC stripping for colored test/build output
+const ANSI_ESCAPE_PATTERN = /\u001b(?:\[[0-?]*[ -/]*[@-~]|\][^\u0007\u001b]*(?:\u0007|\u001b\\))/gu;
 const INSTRUCTION_FILE_PATTERN = /(?:^|[/\\\s"'`])(?:(?:AGENTS|CLAUDE|SKILL|UI-THEME|pr-style|pull_request_template|[^/\\\s"'`]*style-guide)\.md|action\.ya?ml|(?:\.github[/\\]+(?:PULL_REQUEST_TEMPLATE|ISSUE_TEMPLATE|workflows)|(?:\.github[/\\]+)?workflow-templates)[/\\]+[^\s"'`;&|]+\.(?:md|ya?ml))(?=$|[\s"'`\\;,)}\]])/i;
 const PROTECTED_READ_PATTERN = /\b(?:cat|head|tail|sed|nl|bat|less|more)\b[^;\n|&]*/gi;
 const LITERAL_FILE_READ_PATTERN = /^(?:cat|(?:head|tail)(?:\s+(?:-[nc]\s+\d+|-\d+))?|sed\s+-n\s+(?:'[^']+'|"[^"]+"|\d+(?:,\d+)?p)|nl(?:\s+-(?:[a-z]+(?:\s+\d+)?|[a-z]+\s+[a-z0-9_]+))*|bat(?:\s+--[a-z-]+(?:=\S+)?)*)\s+(?:--\s+)?(?:"[^"\\$`]+"|'[^']+'|[^\s"'\\$`;&|<>*?{}[\]()]+)\s*$/;
@@ -38,6 +42,8 @@ const INTERACTIVE_COMMAND_PATTERN = /^(?:sudo\s+)?(?:vim|nvim|vi|nano|emacs|less
 const SHELL_STATE_ONLY_PATTERN = /^(?:cd|export|unset|alias|unalias|source|\.)(?:\s|$)/;
 const SHELL_STATE_MUTATION_PATTERN = /(?:^|[;&|]\s*)(?:cd|export|unset|alias|unalias|source|\.)\s/;
 const SHELL_EXIT_OR_EXEC_PATTERN = /(?:^|[;&|(\n]\s*)(?:exit|exec)\b/;
+const BRACE_UNSAFE_SHELL_MUTATION_PATTERN = /(?:^|[;&|(\n]\s*)(?:(?:export\s+)?(?:PATH|IFS)=|unset\s+(?:-[fv]\s+)*(?:PATH|IFS)\b|set\s+(?:[^;\n|&]*\s)?(?:-[a-zA-Z]*[eu][a-zA-Z]*|-o\s+(?:errexit|nounset|noclobber)\b))/;
+const TRAILING_BACKSLASH_PATTERN = /(?:^|[^\\])(?:\\\\)*\\$/;
 const BACKGROUND_AMPERSAND_PATTERN = /(?:^|[^&>])&\s*$/;
 const FAILURE_LINE_PATTERN = /(?:^\s*(?:[✗×✖]|not ok\b|FAIL\b|FAILED\b|--- FAIL:|ERROR\b|Traceback\b)|(?:AssertionError|ERR_ASSERTION|TypeError:|ReferenceError:|SyntaxError:|RangeError:|error TS\d+|error\[E\d+\]|expected:|actual:|operator:|failing tests:|panic:))/i;
 const TEST_SUMMARY_LINE_PATTERN = /^(?:#\s*(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b|\s*(?:Test Files|Tests|Start at|Duration|Snapshots|Ran all test suites|PASS|FAIL)\b|ok\s+\d+|not ok\s+\d+)/i;
@@ -59,6 +65,9 @@ export function classifyAutomaticCommandEligibility(params: {
   if (!trimmed || trimmed.length > MAX_WRAPPABLE_COMMAND_LENGTH || trimmed.includes("\0")) {
     return { eligible: false, reason: "invalid_command" };
   }
+  if (TRAILING_BACKSLASH_PATTERN.test(trimmed)) {
+    return { eligible: false, reason: "trailing_backslash" };
+  }
   if (trimmed.includes("pwragent-tm-") || trimmed.includes("pwragent-capture-")) {
     return { eligible: false, reason: "already_wrapped" };
   }
@@ -77,13 +86,17 @@ export function classifyAutomaticCommandEligibility(params: {
   if (params.backend === "claude") {
     // Claude Code's Bash runs in a persistent shell where `cd` / `export`
     // persist across calls. Leave pure shell-state commands untouched, and
-    // run stateful compound commands in a brace group unless they call exit.
+    // run stateful compound commands in a brace group unless they call exit
+    // or mutate shell options/PATH/IFS that the wrapper itself relies on.
     if (SHELL_STATE_ONLY_PATTERN.test(trimmed) && !/[;&|\n]/.test(trimmed)) {
       return { eligible: false, reason: "shell_state_only" };
     }
     if (SHELL_STATE_MUTATION_PATTERN.test(trimmed)) {
       if (SHELL_EXIT_OR_EXEC_PATTERN.test(trimmed)) {
         return { eligible: false, reason: "shell_state_with_exit" };
+      }
+      if (BRACE_UNSAFE_SHELL_MUTATION_PATTERN.test(trimmed)) {
+        return { eligible: false, reason: "shell_state_unsafe_for_brace" };
       }
       return { eligible: true, shellMode: "brace" };
     }
@@ -111,23 +124,23 @@ export function buildAutomaticCommandWrapper(params: {
   const closeGroup = params.shellMode === "brace" ? "}" : ")";
   return [
     `${openGroup}${params.command}`,
-    `${closeGroup} > ${out} 2>&1`,
+    `${closeGroup} >| ${out} 2>&1`,
     "__tm_rc=$?",
-    `__tm_sz=$(wc -c < ${out} 2>/dev/null | tr -d '[:space:]')`,
+    `__tm_sz=$(command wc -c < ${out} 2>/dev/null | command tr -d '[:space:]')`,
     `if [ -n "$__tm_sz" ] && [ "$__tm_sz" -gt ${threshold} ]; then`,
-    `  printf '%s\\n' "$__tm_rc" > ${done}`,
+    `  printf '%s\\n' "$__tm_rc" >| ${done}`,
     "  __tm_i=0",
     `  while [ ! -s ${ready} ] && [ "$__tm_i" -lt ${maxWait} ]; do`,
-    "    sleep 0.025 2>/dev/null || sleep 1",
+    "    command sleep 0.025 2>/dev/null || command sleep 1",
     "    __tm_i=$((__tm_i + 1))",
     "  done",
     `  if [ -s ${resp} ]; then`,
-    `    cat ${resp}`,
+    `    command cat ${resp}`,
     "  else",
-    `    cat ${out}`,
+    `    command cat ${out}`,
     "  fi",
     "else",
-    `  cat ${out}`,
+    `  command cat ${out}`,
     "fi",
     '(exit "$__tm_rc")',
   ].join("\n");
@@ -177,37 +190,55 @@ export function buildDeterministicCommandDigest(params: {
   let totalRepeatedLines = 0;
   let lastNorm = "";
 
+  const cleanLine = (raw: string): string =>
+    raw.includes("\u001b") ? raw.replace(ANSI_ESCAPE_PATTERN, "") : raw;
+
   for (let i = 0; i < rawLines.length; i++) {
-    const line = rawLines[i]!;
+    const raw = rawLines[i]!;
+    const line = cleanLine(raw);
     const trimmed = line.trim();
-    const preview = takeUtf8Prefix(line, 240);
-    const norm = normalizeForRepetition(trimmed);
-    if (norm) {
-      const count = (repeatedPatternCounts.get(norm) ?? 0) + 1;
-      repeatedPatternCounts.set(norm, count);
-      if (count > 1 || norm === lastNorm) {
-        totalRepeatedLines++;
+    const scanPrefix = line.length > MAX_REGEX_LINE_SCAN_CHARS
+      ? sliceUtf16Safe(line, MAX_REGEX_LINE_SCAN_CHARS)
+      : line;
+    let preview: string | undefined;
+    const getPreview = (): string => (preview ??= takeUtf8Prefix(line, 240));
+
+    if (trimmed.length > 0) {
+      const norm = normalizeForRepetition(trimmed);
+      if (norm) {
+        const existing = repeatedPatternCounts.get(norm);
+        if (existing !== undefined) {
+          repeatedPatternCounts.set(norm, existing + 1);
+          totalRepeatedLines++;
+        } else if (norm === lastNorm) {
+          totalRepeatedLines++;
+        } else if (repeatedPatternCounts.size < MAX_REPETITION_PATTERNS) {
+          repeatedPatternCounts.set(norm, 1);
+        }
+        lastNorm = norm;
       }
-      lastNorm = norm;
-    }
 
-    if (head.length < 6 && trimmed.length > 0 && (head.length === 0 || head[head.length - 1] !== preview)) {
-      head.push(preview);
-    }
-
-    if (isDiff && (line.startsWith("diff --git ") || line.startsWith("@@ "))) {
-      if (diffHeaders.length < 24) {
-        diffHeaders.push(preview);
+      if (head.length < 6) {
+        const p = getPreview();
+        if (head.length === 0 || head[head.length - 1] !== p) {
+          head.push(p);
+        }
       }
     }
 
-    if (FAILURE_LINE_PATTERN.test(line)) {
+    if (isDiff && diffHeaders.length < 24 && (line.startsWith("diff --git ") || line.startsWith("@@ "))) {
+      diffHeaders.push(getPreview());
+    }
+
+    if (failures.length < 36 && FAILURE_LINE_PATTERN.test(scanPrefix)) {
       // Include up to 2 preceding non-repetitive context lines when entering a failure block.
       if (failureContextRemaining === 0) {
         for (let back = Math.max(0, i - 2); back < i; back++) {
-          const ctx = takeUtf8Prefix(rawLines[back]!, 240);
+          const prevClean = cleanLine(rawLines[back]!);
+          if (!prevClean.trim()) continue;
+          const ctx = takeUtf8Prefix(prevClean, 240);
           const ctxKey = `${back}:${ctx}`;
-          if (rawLines[back]!.trim() && !seenFailures.has(ctxKey) && failures.length < 36) {
+          if (!seenFailures.has(ctxKey) && failures.length < 36) {
             seenFailures.add(ctxKey);
             failures.push(ctx);
           }
@@ -217,35 +248,44 @@ export function buildDeterministicCommandDigest(params: {
     }
 
     if (failureContextRemaining > 0) {
-      const failKey = `${i}:${preview}`;
-      if (!seenFailures.has(failKey) && failures.length < 36) {
-        seenFailures.add(failKey);
-        failures.push(preview);
+      if (failures.length < 36) {
+        const p = getPreview();
+        const failKey = `${i}:${p}`;
+        if (!seenFailures.has(failKey)) {
+          seenFailures.add(failKey);
+          failures.push(p);
+        }
       }
       failureContextRemaining--;
     }
 
-    if (TEST_SUMMARY_LINE_PATTERN.test(line) && summaries.length < 12) {
-      if (!seenSummaries.has(preview)) {
-        seenSummaries.add(preview);
-        summaries.push(preview);
-      }
-    }
-
-    if (trimmed.length > 0 && (tail.length === 0 || tail[tail.length - 1] !== preview)) {
-      tail.push(preview);
-      if (tail.length > 14) {
-        tail.shift();
+    if (summaries.length < 12 && TEST_SUMMARY_LINE_PATTERN.test(scanPrefix)) {
+      const p = getPreview();
+      if (!seenSummaries.has(p)) {
+        seenSummaries.add(p);
+        summaries.push(p);
       }
     }
   }
 
+  // Collect tail in reverse so we touch at most O(14) lines instead of running
+  // takeUtf8Prefix + Array.shift on every line of a multi-megabyte output.
+  for (let i = rawLines.length - 1; i >= 0 && tail.length < 14; i--) {
+    const line = cleanLine(rawLines[i]!);
+    if (!line.trim()) continue;
+    const p = takeUtf8Prefix(line, 240);
+    if (tail.length === 0 || tail[tail.length - 1] !== p) {
+      tail.push(p);
+    }
+  }
+  tail.reverse();
+
   const commandLabel = takeUtf8Prefix(params.command.replace(/\s+/g, " ").trim(), 160);
   const exitText = params.exitCode !== undefined ? ` exited ${params.exitCode}` : "";
   const noiseNote = totalRepeatedLines >= 20
-    ? ` (${totalRepeatedLines.toLocaleString()} repetitive lines collapsed)`
+    ? ` (${totalRepeatedLines.toLocaleString("en-US")} repetitive lines collapsed)`
     : "";
-  const header = `[Token Miser] ${commandLabel}${exitText} — ${totalLines.toLocaleString()} lines, ${originalBytes.toLocaleString()} bytes${noiseNote}.`;
+  const header = `[Token Miser] ${commandLabel}${exitText} — ${totalLines.toLocaleString("en-US")} lines, ${originalBytes.toLocaleString("en-US")} bytes${noiseNote}.`;
   const footer = `Output reference: ${params.handle} (use read_token_miser_output or search_token_miser_output with objectId "${params.handle}" for exact lines)`;
 
   const sections: string[] = [];
@@ -311,6 +351,7 @@ type ActiveSlot = {
   ttlTimer?: NodeJS.Timeout;
   processing?: Promise<void>;
   processed: boolean;
+  confirming: boolean;
   closed: boolean;
   handle?: string;
   staged?: TokenMiserStagedObject;
@@ -340,7 +381,7 @@ export class AutomaticCommandTokenMiser {
 
   constructor(private readonly options: AutomaticCommandTokenMiserOptions) {
     this.thresholdBytes = options.thresholdBytes ?? TOKEN_MISER_DEFAULT_THRESHOLD_CHARACTERS;
-    this.slotTtlMs = options.slotTtlMs ?? TOKEN_MISER_OUTPUT_TTL_MS;
+    this.slotTtlMs = options.slotTtlMs ?? DEFAULT_SLOT_TTL_MS;
   }
 
   get activeSlotCount(): number {
@@ -447,6 +488,7 @@ export class AutomaticCommandTokenMiser {
       readyPath,
       createdAt: Date.now(),
       processed: false,
+      confirming: false,
       closed: false,
     };
 
@@ -470,7 +512,7 @@ export class AutomaticCommandTokenMiser {
       return;
     }
     const elapsed = Date.now() - slot.createdAt;
-    const delayMs = elapsed < 5_000 ? 25 : elapsed < 30_000 ? 100 : 250;
+    const delayMs = elapsed < 1_000 ? 25 : elapsed < 5_000 ? 50 : elapsed < 20_000 ? 150 : 300;
     slot.pollTimer = setTimeout(() => {
       slot.pollTimer = undefined;
       if (slot.closed || slot.processed || this.closed) {
@@ -488,10 +530,13 @@ export class AutomaticCommandTokenMiser {
     try {
       const doneStat = await stat(slot.donePath);
       if (doneStat.size > 0) {
-        slot.processed = true;
-        slot.processing = this.processCompletedOutput(slot);
-        await slot.processing;
-        return;
+        const doneRaw = await readFile(slot.donePath, "utf8");
+        if (doneRaw.includes("\n")) {
+          slot.processed = true;
+          slot.processing = this.processCompletedOutput(slot, doneRaw);
+          await slot.processing;
+          return;
+        }
       }
     } catch {
       if (slot.closed) return;
@@ -499,9 +544,9 @@ export class AutomaticCommandTokenMiser {
     this.schedulePoll(key, slot);
   }
 
-  private async processCompletedOutput(slot: ActiveSlot): Promise<void> {
+  private async processCompletedOutput(slot: ActiveSlot, doneRaw: string): Promise<void> {
+    let stagedForCleanup: TokenMiserStagedObject | undefined;
     try {
-      const doneRaw = await readFile(slot.donePath, "utf8");
       const parsedExit = Number.parseInt(doneRaw.trim(), 10);
       const exitCode = Number.isInteger(parsedExit) && parsedExit >= 0 && parsedExit <= 255
         ? parsedExit
@@ -510,13 +555,12 @@ export class AutomaticCommandTokenMiser {
       const outStat = await stat(slot.outPath);
       const originalBytes = outStat.size;
       if (originalBytes <= this.thresholdBytes || slot.closed) {
-        await writeReadyPassThrough(slot.readyPath);
+        if (!slot.closed) await writeReadyPassThrough(slot.readyPath);
         return;
       }
 
       const rawText = await readBoundedTextFile(slot.outPath, originalBytes, MAX_STORED_ORIGINAL_BYTES);
       if (slot.closed) {
-        await writeReadyPassThrough(slot.readyPath);
         return;
       }
 
@@ -531,7 +575,7 @@ export class AutomaticCommandTokenMiser {
         providerCapBytes,
       });
       if (!digest || slot.closed) {
-        await writeReadyPassThrough(slot.readyPath);
+        if (!slot.closed) await writeReadyPassThrough(slot.readyPath);
         return;
       }
 
@@ -540,7 +584,6 @@ export class AutomaticCommandTokenMiser {
         slot.threadId,
       ).catch(() => undefined);
       if (slot.closed) {
-        await writeReadyPassThrough(slot.readyPath);
         return;
       }
 
@@ -563,22 +606,35 @@ export class AutomaticCommandTokenMiser {
         ...(parentModel?.model ? { parentModel: parentModel.model } : {}),
         ...(parentModel?.serviceTier ? { parentServiceTier: parentModel.serviceTier } : {}),
       });
+      stagedForCleanup = staged;
       await staged.persist();
 
       if (slot.closed) {
+        stagedForCleanup = undefined;
         await staged.discard().catch(() => undefined);
-        await writeReadyPassThrough(slot.readyPath);
+        return;
+      }
+
+      await writeFile(slot.respPath, `${digest.text}\n`, { encoding: "utf8", mode: 0o600 });
+      if (slot.closed) {
+        stagedForCleanup = undefined;
+        await staged.discard().catch(() => undefined);
         return;
       }
 
       slot.handle = handle;
       slot.staged = staged;
       slot.deliveredText = digest.text;
+      stagedForCleanup = undefined;
 
-      await writeFile(slot.respPath, `${digest.text}\n`, { encoding: "utf8", mode: 0o600 });
       await writeFile(slot.readyPath, "1\n", { encoding: "utf8", mode: 0o600 });
     } catch {
-      await writeReadyPassThrough(slot.readyPath);
+      if (stagedForCleanup) {
+        await stagedForCleanup.discard().catch(() => undefined);
+      }
+      if (!slot.closed) {
+        await writeReadyPassThrough(slot.readyPath);
+      }
     }
   }
 
@@ -596,9 +652,10 @@ export class AutomaticCommandTokenMiser {
   }): Promise<boolean> {
     const key = this.slotKey(params.backend, params.threadId, params.toolUseId);
     const slot = this.slots.get(key);
-    if (!slot) {
+    if (!slot || slot.confirming) {
       return false;
     }
+    slot.confirming = true;
     if (slot.processing) {
       await slot.processing.catch(() => undefined);
     }
@@ -609,7 +666,7 @@ export class AutomaticCommandTokenMiser {
       && staged
       && handle
       && typeof params.output === "string"
-      && params.output.includes(`Output reference: ${handle}`),
+      && params.output.includes(`Output reference: ${handle} (`),
     );
     await this.disposeSlot(key, slot, !confirmed);
     if (confirmed && staged) {
@@ -720,7 +777,8 @@ export class AutomaticCommandTokenMiser {
     for (const entry of this.slots.entries()) {
       const slot = entry[1];
       if (
-        slot.backend === backend
+        !slot.confirming
+        && slot.backend === backend
         && slot.threadId === threadId
         && (turnId === undefined || slot.turnId === turnId)
       ) {
@@ -749,6 +807,9 @@ export class AutomaticCommandTokenMiser {
       clearTimeout(slot.ttlTimer);
       slot.ttlTimer = undefined;
     }
+    if (slot.processing) {
+      await slot.processing.catch(() => undefined);
+    }
     if (discardStaged && slot.staged) {
       const staged = slot.staged;
       slot.staged = undefined;
@@ -763,12 +824,61 @@ function containsProtectedFileRead(command: string): boolean {
     .some((match) => INSTRUCTION_FILE_PATTERN.test(match[0]));
 }
 
+function sliceUtf16Safe(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  let end = maxChars;
+  if (end > 0) {
+    const prev = text.charCodeAt(end - 1);
+    if (prev >= 0xd800 && prev <= 0xdbff) {
+      end -= 1;
+    }
+  }
+  return text.slice(0, end);
+}
+
 function normalizeForRepetition(line: string): string {
   if (!line) return "";
-  return line
-    .replace(/\b[0-9a-f]{8,}\b/gi, "<hex>")
-    .replace(/\b\d+\b/g, "<n>")
-    .slice(0, 120);
+  const bounded = sliceUtf16Safe(line, 240);
+  return sliceUtf16Safe(
+    bounded
+      .replace(/\b[0-9a-f]{8,}\b/gi, "<hex>")
+      .replace(/\b\d+\b/g, "<n>"),
+    120,
+  );
+}
+
+function trimIncompleteTrailingUtf8(buf: Buffer): Buffer {
+  const len = buf.length;
+  if (len === 0) return buf;
+  const minIndex = Math.max(0, len - 4);
+  for (let i = len - 1; i >= minIndex; i--) {
+    const byte = buf[i]!;
+    if ((byte & 0x80) === 0) {
+      return buf;
+    }
+    if ((byte & 0xc0) === 0x80) {
+      continue;
+    }
+    const expected = (byte & 0xe0) === 0xc0
+      ? 2
+      : (byte & 0xf0) === 0xe0
+        ? 3
+        : (byte & 0xf8) === 0xf0
+          ? 4
+          : 1;
+    return i + expected <= len ? buf : buf.subarray(0, i);
+  }
+  // 4+ trailing continuation bytes without a lead byte: drop the partial tail.
+  return buf.subarray(0, minIndex);
+}
+
+function trimLeadingUtf8Continuations(buf: Buffer): Buffer {
+  let start = 0;
+  const limit = Math.min(3, buf.length);
+  while (start < limit && (buf[start]! & 0xc0) === 0x80) {
+    start++;
+  }
+  return start > 0 ? buf.subarray(start) : buf;
 }
 
 function assembleBoundedSections(sections: readonly string[], budgetBytes: number): string {
@@ -799,8 +909,9 @@ async function readBoundedTextFile(
   if (totalBytes <= maxBytes) {
     return await readFile(filePath, "utf8");
   }
-  // Keep head + tail so failure assertions at the end are always preserved
-  // even when a runaway command emits tens of megabytes.
+  // Keep head + tail aligned to UTF-8 code-point boundaries so failure
+  // assertions at the end are preserved without introducing U+FFFD corruption
+  // on CJK, Arabic, or emoji output.
   const handle = await open(filePath, "r");
   try {
     const headBytes = Math.floor(maxBytes * 0.25);
@@ -809,10 +920,12 @@ async function readBoundedTextFile(
     const tailBuf = Buffer.allocUnsafe(tailBytes);
     const headRead = await handle.read(headBuf, 0, headBytes, 0);
     const tailRead = await handle.read(tailBuf, 0, tailBytes, Math.max(0, totalBytes - tailBytes));
-    const headText = headBuf.subarray(0, headRead.bytesRead).toString("utf8");
-    const tailText = tailBuf.subarray(0, tailRead.bytesRead).toString("utf8");
-    const omitted = totalBytes - headRead.bytesRead - tailRead.bytesRead;
-    return `${headText}\n[... ${omitted.toLocaleString()} bytes omitted from in-memory capture ...]\n${tailText}`;
+    const headSlice = trimIncompleteTrailingUtf8(headBuf.subarray(0, headRead.bytesRead));
+    const tailSlice = trimLeadingUtf8Continuations(tailBuf.subarray(0, tailRead.bytesRead));
+    const headText = headSlice.toString("utf8");
+    const tailText = tailSlice.toString("utf8");
+    const omitted = Math.max(0, totalBytes - headSlice.length - tailSlice.length);
+    return `${headText}\n[... ${omitted.toLocaleString("en-US")} bytes omitted from in-memory capture ...]\n${tailText}`;
   } finally {
     await handle.close();
   }

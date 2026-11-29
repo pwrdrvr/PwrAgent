@@ -26,8 +26,12 @@ export async function retrievalSuccess(params: {
     const maxBytes = params.maxResponseCharacters
       ? Math.min(params.maxResponseCharacters, providerCapBytes)
       : providerCapBytes;
+    const suffix = "\n… retrieval truncated";
+    const suffixBytes = utf8ByteLength(suffix);
     const text = utf8ByteLength(params.visibleText) > maxBytes
-      ? `${takeUtf8Prefix(params.visibleText, Math.max(0, maxBytes - 24))}\n… retrieval truncated`
+      ? maxBytes <= suffixBytes
+        ? takeUtf8Prefix(params.visibleText, maxBytes)
+        : `${takeUtf8Prefix(params.visibleText, maxBytes - suffixBytes)}${suffix}`
       : params.visibleText;
     const deliveredBytes = utf8ByteLength(text);
     const confirm = () => {
@@ -94,6 +98,13 @@ export async function retrievalSuccess(params: {
         message: "The bounded Token Miser retrieval could not fit its response budget.",
       });
     }
-    visibleText = `${visibleText.slice(0, nextLength)}\n… retrieval truncated`;
+    let safeLength = nextLength;
+    if (safeLength > 0 && safeLength < visibleText.length) {
+      const prev = visibleText.charCodeAt(safeLength - 1);
+      if (prev >= 0xd800 && prev <= 0xdbff) {
+        safeLength -= 1;
+      }
+    }
+    visibleText = `${visibleText.slice(0, safeLength)}\n… retrieval truncated`;
   }
 }

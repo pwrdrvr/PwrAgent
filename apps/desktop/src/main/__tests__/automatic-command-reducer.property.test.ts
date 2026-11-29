@@ -8,12 +8,28 @@ import {
 } from "../token-miser/automatic-command-reducer";
 import {
   estimateTokenCount,
+  takeUtf8Prefix,
   TOKEN_MISER_ANTIGRAVITY_MODEL_VISIBLE_CAP_BYTES,
   TOKEN_MISER_CLAUDE_ERROR_MODEL_VISIBLE_CAP_BYTES,
   TOKEN_MISER_CLAUDE_MODEL_VISIBLE_CAP_BYTES,
   TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES,
   tokenMiserProviderModelVisibleCapBytes,
+  utf8ByteLength,
 } from "../token-miser/token-miser-types";
+
+function hasLoneSurrogate(text: string): boolean {
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1);
+      if (!(next >= 0xdc00 && next <= 0xdfff)) return true;
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
 
 describe("automatic command Token Miser properties", () => {
   it("always skips Windows, daemons/background commands, source reads, protected instructions, interactive tools, and already-wrapped commands", () => {
@@ -159,6 +175,56 @@ describe("automatic command Token Miser properties", () => {
         },
       ),
       { numRuns: 20 },
+    );
+  });
+
+  it("preserves UTF-8 byte caps and valid surrogate boundaries on CJK, Arabic, RTL, and emoji outputs", () => {
+    const samples = fc.constantFrom(
+      "日本語のテスト失敗: 期待値 42 と実際値 43 が一致しません。",
+      "中文构建错误：无法解析模块 ./组件/按钮.tsx",
+      "한국어 로그 출력: 서버 연결 시간이 초과되었습니다 (3000ms)",
+      "خطأ في الاختبار: القيمة المتوقعة ٤٢ لا تساوي ٤٣",
+      "مَرْحَبًا بِكُمْ فِي اخْتِبَارِ اللُّغَةِ الْعَرَبِيَّةِ",
+      "שגיאה בבדיקה: ערך לא תקין בקובץ src/בדיקה.ts",
+      "👨‍👩‍👧‍👦🚀🔥 𠮷野家 𠀋𡈽",
+      "\u202Ertl-override-text\u202C normal text",
+    );
+
+    fc.assert(
+      fc.property(samples, fc.integer({ min: 0, max: 240 }), (sample, maxBytes) => {
+        const prefix = takeUtf8Prefix(sample, maxBytes);
+        expect(utf8ByteLength(prefix)).toBeLessThanOrEqual(maxBytes);
+        expect(sample.startsWith(prefix)).toBe(true);
+        expect(hasLoneSurrogate(prefix)).toBe(false);
+        expect(prefix.includes("\uFFFD")).toBe(false);
+      }),
+      { numRuns: 40 },
+    );
+
+    fc.assert(
+      fc.property(
+        fc.constantFrom<"codex" | "claude" | "acp:antigravity">("codex", "claude", "acp:antigravity"),
+        samples,
+        fc.integer({ min: 45, max: 160 }),
+        (backend, sample, count) => {
+          const cap = tokenMiserProviderModelVisibleCapBytes(backend);
+          const output = `${sample}\n`.repeat(count);
+          const digest = buildDeterministicCommandDigest({
+            command: `echo ${sample}`,
+            exitCode: 1,
+            output,
+            handle: "o1",
+            providerCapBytes: cap,
+          });
+          if (digest) {
+            expect(utf8ByteLength(digest.text)).toBe(digest.replacementBytes);
+            expect(digest.replacementBytes).toBeLessThan(Math.min(utf8ByteLength(output), cap));
+            expect(hasLoneSurrogate(digest.text)).toBe(false);
+            expect(digest.text.includes("\uFFFD")).toBe(false);
+          }
+        },
+      ),
+      { numRuns: 30 },
     );
   });
 });
