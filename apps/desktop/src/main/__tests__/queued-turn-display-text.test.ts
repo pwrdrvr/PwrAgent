@@ -21,6 +21,16 @@ describe("queuedTurnDisplayText", () => {
     expect(result).toBe(`${"a".repeat(200)}\u2026`);
   });
 
+  it("truncates cleanly before an inline link that straddles maxRaw", () => {
+    const link = "[$s](/Users/huntharo/.pwragent/worktrees/mx26bh0z/PwrAgnt/.agents/skills/very-long-skill-name/SKILL.md)";
+    const text = Array.from({ length: 22 }, () => link).join(" ");
+    const result = clipQueuedDisplayText(text);
+
+    expect(result.endsWith("\u2026")).toBe(true);
+    expect(result.length).toBeLessThanOrEqual(QUEUED_DISPLAY_TEXT_MAX_RAW + 1);
+    expect(result).not.toMatch(/\[[^\]\r\n]*\]\([^)\r\n]*\u2026$/);
+  });
+
   it("scales in O(1) bounded work on pathological bracket-heavy and unclosed-link inputs", () => {
     const maxBudget = QUEUED_DISPLAY_TEXT_MAX_RAW * 3 + 16;
     for (const size of [2_000, 20_000, 200_000]) {

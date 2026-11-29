@@ -6,13 +6,17 @@ type LinkScanWatermarks = {
   noCloseParenUntil: number;
 };
 
+type InlineMarkdownLinkMatch =
+  | { kind: "link"; end: number; labelLength: number }
+  | { kind: "exceeded" };
+
 function findInlineMarkdownLinkEnd(
   text: string,
   start: number,
   limit: number,
   watermarks: LinkScanWatermarks,
   work?: { chars: number },
-): { end: number; labelLength: number } | undefined {
+): InlineMarkdownLinkMatch | undefined {
   if (text[start] !== "[" || start < watermarks.noCloseBracketUntil) {
     return undefined;
   }
@@ -48,7 +52,7 @@ function findInlineMarkdownLinkEnd(
   const labelLength = index - (start + 1);
   let targetIndex = index + 2;
   if (targetIndex < watermarks.noCloseParenUntil) {
-    return undefined;
+    return limit < text.length ? { kind: "exceeded" } : undefined;
   }
   while (targetIndex < limit) {
     if (work) work.chars += 1;
@@ -59,13 +63,16 @@ function findInlineMarkdownLinkEnd(
     }
     if (char === ")") {
       return targetIndex > index + 2
-        ? { end: targetIndex + 1, labelLength }
+        ? { kind: "link", end: targetIndex + 1, labelLength }
         : undefined;
     }
     targetIndex += 1;
   }
   watermarks.noCloseParenUntil = limit;
-  return undefined;
+  // Reached `maxRaw` while still inside an open `](` link destination:
+  // report exceeded so the caller stops cleanly before `[` instead of
+  // slicing the link mid-URL.
+  return limit < text.length ? { kind: "exceeded" } : undefined;
 }
 
 /**
@@ -98,7 +105,8 @@ export function clipQueuedDisplayText(
       const link = findInlineMarkdownLinkEnd(text, index, limit, watermarks, work);
       if (link) {
         if (
-          link.end <= maxRaw
+          link.kind === "link"
+          && link.end <= maxRaw
           && (visible === 0 || visible + link.labelLength <= maxVisible)
         ) {
           index = link.end;

@@ -4949,11 +4949,11 @@ function useComposerController(props: ComposerProps) {
   const queuedReorderRows = useMemo(
     () => queuedTurns.map((queued): QueuedReorderRow => ({
       id: queued.id,
-      title: queued.title ?? formatQueuedMessagePreviewPlainText(formatDraftPreview(queued)),
+      title: queued.title ?? formatQueuedMessagePreviewPlainText(formatDraftPreview(queued), threadLinks),
       group: queuedReorderGroup(queued, scheduleNow, ownerCanMoveQueuedTurns),
       ...(queued.paused ? { paused: true } : {}),
     })),
-    [queuedTurns, scheduleNow, ownerCanMoveQueuedTurns],
+    [queuedTurns, scheduleNow, ownerCanMoveQueuedTurns, threadLinks],
   );
   const queuedReorder = useQueuedRowReorder({
     rows: queuedReorderRows,
@@ -14218,7 +14218,7 @@ function useComposerController(props: ComposerProps) {
         const queuedTitle =
           queuedReorderRows[index]?.title
           ?? queued.title
-          ?? formatQueuedMessagePreviewPlainText(queuedRawPreview);
+          ?? formatQueuedMessagePreviewPlainText(queuedRawPreview, threadLinks);
 
         return (
           <div

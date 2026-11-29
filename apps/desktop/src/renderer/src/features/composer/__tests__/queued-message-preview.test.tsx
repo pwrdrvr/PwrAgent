@@ -128,10 +128,19 @@ describe("queued-message-preview", () => {
   });
 
   it("bounds work on huge local queued messages before Markdown parsing", () => {
-    const huge = `\`\`\`ts\nconst head = 1;\n${"const body = 2;\n".repeat(10_000)}\`\`\``;
+    const huge = [
+      "```ts",
+      "const head = 1;",
+      "const body = 2;\n".repeat(10_000),
+      "```",
+      "",
+      "TRAILING_MARKER_SHOULD_NOT_BE_PARSED",
+    ].join("\n");
     const nodes = parseQueuedMessagePreview(huge);
+    const plain = formatQueuedMessagePreviewPlainText(huge);
     expect(nodes).toEqual([
       { type: "codeBlock", lang: "ts", preview: "const head = 1;", multiline: true },
     ]);
+    expect(plain).not.toContain("TRAILING_MARKER_SHOULD_NOT_BE_PARSED");
   });
 });

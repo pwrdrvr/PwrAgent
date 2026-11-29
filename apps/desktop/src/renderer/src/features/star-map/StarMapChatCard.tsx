@@ -33,7 +33,7 @@ import { formatBackendLabel } from "../../lib/backend-label";
 import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
 import { buildDirectoryReferenceMarkdown } from "../../lib/directory-references";
 import { hashReferenceThreadIdentity } from "../../lib/hash-references";
-import type { ThreadLinkSource } from "../../lib/thread-links";
+import { useThreadLinks, type ThreadLinkSource } from "../../lib/thread-links";
 import { useBackendSummaries } from "../../lib/useBackendSummaries";
 import { useExecutionModeSelection } from "../../lib/useExecutionModeSelection";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
@@ -518,16 +518,17 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
     subscribeQueuedTurns,
     getQueuedTurnVersion,
   );
+  const threadLinks = useThreadLinks();
   const queuedTurns =
     ownedComposerDraftStore?.getQueuedTurns(composerScopeKey) ?? [];
   const queuedReorderRows = useMemo(
     () => queuedTurns.map((queued) => ({
       id: queued.id,
-      title: queued.title ?? formatQueuedMessagePreviewPlainText(queuedTurnPreview(queued)),
+      title: queued.title ?? formatQueuedMessagePreviewPlainText(queuedTurnPreview(queued), threadLinks),
       group: queuedReorderGroup(queued, Date.now(), queuedTurnOwnerCanMove(desktopApi, thread)),
       ...(queued.paused ? { paused: true } : {}),
     })),
-    [queuedTurns, desktopApi, thread],
+    [queuedTurns, desktopApi, thread, threadLinks],
   );
   const queuedReorder = useQueuedRowReorder({
     rows: queuedReorderRows,
@@ -2315,7 +2316,7 @@ export function StarMapChatCard(props: StarMapChatCardProps) {
                       title={
                         queuedReorderRows[index]?.title
                         ?? queued.title
-                        ?? formatQueuedMessagePreviewPlainText(queuedTurnPreview(queued))
+                        ?? formatQueuedMessagePreviewPlainText(queuedTurnPreview(queued), threadLinks)
                       }
                     />
                   ) : (
