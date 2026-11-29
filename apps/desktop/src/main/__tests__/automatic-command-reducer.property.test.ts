@@ -2,6 +2,7 @@ import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
   buildAutomaticCommandWrapper,
+  buildAutomaticHelperInput,
   buildDeterministicCommandDigest,
   classifyAutomaticCommandEligibility,
   type AutomaticCommandBackend,
@@ -225,6 +226,24 @@ describe("automatic command Token Miser properties", () => {
         },
       ),
       { numRuns: 30 },
+    );
+  });
+
+  it("buildAutomaticHelperInput respects byte ceiling, preserves full <=cap output, and never corrupts UTF-8", () => {
+    fc.assert(
+      fc.property(
+        fc.string({ minLength: 0, maxLength: 6_000 }),
+        fc.integer({ min: 512, max: 4_096 }),
+        (output, maxBytes) => {
+          const result = buildAutomaticHelperInput({ output, maxBytes });
+          expect(utf8ByteLength(result)).toBeLessThanOrEqual(maxBytes);
+          expect(result.includes("\uFFFD")).toBe(output.includes("\uFFFD"));
+          if (utf8ByteLength(output) <= maxBytes && !output.includes("\u001b")) {
+            expect(result).toBe(output);
+          }
+        },
+      ),
+      { numRuns: 40 },
     );
   });
 });

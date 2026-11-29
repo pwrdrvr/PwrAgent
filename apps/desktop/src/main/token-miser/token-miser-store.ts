@@ -309,8 +309,7 @@ export class TokenMiserStore {
   private readonly parentContextTokens = new Map<string, {
     threadId: string;
     usedTokens: number;
-    lastChargedAt?: number;
-    lastChargedTokens?: number;
+    charged: boolean;
   }>();
   private readonly outputGenerations = new Map<string, string>();
   private readonly currentTurns = new Map<string, string>();
@@ -1511,19 +1510,11 @@ export class TokenMiserStore {
       } else {
         // Backends without mid-turn per-request usage (such as Antigravity ACP)
         // still report context window fill. Charge a conservative full-round
-        // penalty from the observed context size so extra retrieval round-trips
-        // never appear free.
+        // penalty once per distinct context-window snapshot so extra retrieval
+        // round-trips never appear free and parallel retrievals in the same
+        // model request are never double-charged.
         const context = this.parentContextTokens.get(scopeKey);
-        const now = Date.now();
-        if (
-          context
-          && context.usedTokens > 0
-          && (
-            context.lastChargedAt === undefined
-            || now - context.lastChargedAt >= 250
-            || context.usedTokens !== context.lastChargedTokens
-          )
-        ) {
+        if (context && context.usedTokens > 0 && !context.charged) {
           const cachedTokens = context.usedTokens;
           const uncachedTokens = Math.max(1_000, Math.round(context.usedTokens * 0.05));
           const outputTokens = 1_000;
@@ -1531,8 +1522,7 @@ export class TokenMiserStore {
           metadata.cachedRevealedTokens = (metadata.cachedRevealedTokens ?? 0) + cachedTokens;
           metadata.retrievalRequestUncachedTokens = (metadata.retrievalRequestUncachedTokens ?? 0) + uncachedTokens;
           metadata.retrievalRequestOutputTokens = (metadata.retrievalRequestOutputTokens ?? 0) + outputTokens;
-          context.lastChargedAt = now;
-          context.lastChargedTokens = context.usedTokens;
+          context.charged = true;
         }
       }
       return true;
@@ -1567,13 +1557,16 @@ export class TokenMiserStore {
     usedTokens: number;
   }): void {
     if (!Number.isFinite(params.usedTokens) || params.usedTokens <= 0) return;
+    const rounded = Math.round(params.usedTokens);
     const scopeKey = this.turnScopeKey(params.threadId, params.backend);
     const existing = this.parentContextTokens.get(scopeKey);
+    if (existing && existing.usedTokens === rounded) {
+      return;
+    }
     this.parentContextTokens.set(scopeKey, {
       threadId: params.threadId,
-      usedTokens: Math.round(params.usedTokens),
-      ...(existing?.lastChargedAt !== undefined ? { lastChargedAt: existing.lastChargedAt } : {}),
-      ...(existing?.lastChargedTokens !== undefined ? { lastChargedTokens: existing.lastChargedTokens } : {}),
+      usedTokens: rounded,
+      charged: false,
     });
     if (this.parentContextTokens.size > 1_000) {
       this.parentContextTokens.delete(this.parentContextTokens.keys().next().value!);

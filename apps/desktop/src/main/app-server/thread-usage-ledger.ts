@@ -178,6 +178,7 @@ function supportsTokenMiserLedgerBackend(backend: AppServerBackendKind): boolean
 }
 
 type ReplayGate = Pick<TokenMiserObjectMetadata, "objectId" | "threadId" | "createdAt"
+  | "backend" | "captureBackend"
   | "cachedReplayCount" | "lastParentCumulativeInputTokens" | "parentRequestsObservedAfterGate">;
 
 type TokenMiserLedgerWriteOptions = {
@@ -3342,10 +3343,14 @@ export class ThreadUsageLedger {
   async recordTokenMiserParentModelRequest(
     event: AgentEvent,
   ): Promise<void> {
-    if (
-      !supportsTokenMiserLedgerBackend(event.backend)
-      || event.notification.method !== "thread/tokenUsage/updated"
-    ) {
+    if (!supportsTokenMiserLedgerBackend(event.backend)) {
+      return;
+    }
+    if (isAcpBackendId(event.backend)) {
+      await this.recordAcpContextWindowParentModelRequest(event);
+      return;
+    }
+    if (event.notification.method !== "thread/tokenUsage/updated") {
       return;
     }
     const threadId = event.notification.params.threadId;
@@ -3420,11 +3425,14 @@ export class ThreadUsageLedger {
         ?? this.tokenMiserRequestEpoch,
     });
     const entries = this.activeTokenMiserReplayEntries.get(threadId);
-    if (!entries || entries.size === 0) {
+    const matching = entries
+      ? [...entries.entries()].filter(([, entry]) => (entry.backend ?? entry.captureBackend ?? "codex") === event.backend)
+      : [];
+    if (matching.length === 0) {
       this.logTokenMiserReplaySkip("no-active-gates", threadId);
       return;
     }
-    const observed = [...entries.entries()];
+    const observed = matching;
     const request = {
       cumulativeInputTokens,
       requestEpoch: this.tokenMiserRequestEpochByCursor.get(cursorKey) ?? this.tokenMiserRequestEpoch,
@@ -3444,6 +3452,93 @@ export class ThreadUsageLedger {
       tokenUsage: event.notification.params.tokenUsage,
       updated,
     });
+    if (!updated.some(Boolean)) {
+      return;
+    }
+    await this.publishLiveTokenMiserReplayEntries(
+      updated.filter(
+        (entry): entry is TokenMiserObjectMetadata => entry !== undefined,
+      ),
+    );
+    await this.emitThreadToolAccountingUpdated({
+      backend: event.backend,
+      threadId,
+    });
+  }
+
+  /**
+   * ACP backends (such as Antigravity) report per-turn token totals only at
+   * turn end, but emit live mid-turn `thread/contextWindow/updated` (`usedTokens`)
+   * as each model step grows the active context window. Use monotonic increases
+   * in `usedTokens` as the thread's parent model request boundary for cached
+   * payload replay accounting, and treat sharp (>50%) drops as compaction /
+   * context resets that freeze older gates and rotate the epoch for new ones.
+   */
+  private async recordAcpContextWindowParentModelRequest(
+    event: AgentEvent,
+  ): Promise<void> {
+    if (
+      event.notification.method !== "thread/contextWindow/updated"
+      || event.federationTarget?.scope === "remote"
+    ) {
+      return;
+    }
+    const { source, threadId, usedTokens } = event.notification.params;
+    if (
+      source
+      || typeof threadId !== "string"
+      || !threadId
+      || typeof usedTokens !== "number"
+      || !Number.isFinite(usedTokens)
+      || usedTokens <= 0
+    ) {
+      return;
+    }
+    const host = this.host();
+    if (!host.tokenMiserStore) {
+      this.logTokenMiserReplaySkip("no-store", threadId);
+      return;
+    }
+    await this.restoreTokenMiserReplayForThread(threadId, event.backend);
+    const roundedTokens = Math.round(usedTokens);
+    const cursorKey = [event.backend, threadId].join(":");
+    const priorCursor = this.liveTokenMiserRequestCursor.get(cursorKey);
+    if (priorCursor !== undefined && roundedTokens <= priorCursor) {
+      if (roundedTokens * 2 < priorCursor) {
+        await this.stopTokenMiserReplayTrackingAtBoundary({
+          backend: event.backend,
+          observedAt: Date.now(),
+          threadId,
+        });
+        this.liveTokenMiserRequestCursor.set(cursorKey, roundedTokens);
+        this.tokenMiserRequestEpochByCursor.set(cursorKey, randomUUID());
+        this.logTokenMiserReplaySkip("acp-context-reset", threadId);
+        return;
+      }
+      this.logTokenMiserReplaySkip("no-advance", threadId);
+      return;
+    }
+    this.liveTokenMiserRequestCursor.set(cursorKey, roundedTokens);
+    const entries = this.activeTokenMiserReplayEntries.get(threadId);
+    const observed = entries
+      ? [...entries.entries()].filter(([, entry]) => (entry.backend ?? entry.captureBackend ?? "codex") === event.backend)
+      : [];
+    if (observed.length === 0) {
+      this.logTokenMiserReplaySkip("no-active-gates", threadId);
+      return;
+    }
+    const request = {
+      cumulativeInputTokens: roundedTokens,
+      requestEpoch: this.tokenMiserRequestEpochByCursor.get(cursorKey) ?? this.tokenMiserRequestEpoch,
+    };
+    const pages = [];
+    for (let start = 0; start < observed.length; start += TOKEN_MISER_LEDGER_BATCH_SIZE) {
+      const ids = observed.slice(start, start + TOKEN_MISER_LEDGER_BATCH_SIZE).map(([id]) => id);
+      pages.push(host.tokenMiserStore.recordParentModelRequests(request, ids, isDevelopment
+        ? (index, before) => { observed[start + index] = [ids[index]!, before]; }
+        : undefined));
+    }
+    const updated = (await Promise.all(pages)).flat();
     if (!updated.some(Boolean)) {
       return;
     }
@@ -3742,30 +3837,38 @@ export class ThreadUsageLedger {
     observedAt: number;
     threadId: string;
   }): Promise<void> {
-    if (params.backend !== "codex" || !this.host().tokenMiserStore) {
+    if (!supportsTokenMiserLedgerBackend(params.backend) || !this.host().tokenMiserStore) {
       return;
     }
-    const needsRestore = !this.restoredTokenMiserReplayThreads.has(params.threadId);
+    const scopeKey = params.backend === "codex"
+      ? params.threadId
+      : `${params.backend}:${params.threadId}`;
+    const needsRestore = !this.restoredTokenMiserReplayThreads.has(scopeKey);
     // Retain the observed boundary while legacy gates may still be imported.
     // The marker write can fail even after the SQLite gates were restored.
     if (needsRestore || !this.tokenMiserStoragePrepared) {
-      const previous = this.tokenMiserLiveCompactionBoundaries.get(params.threadId) ?? -Infinity;
-      this.tokenMiserLiveCompactionBoundaries.set(params.threadId, Math.max(previous, params.observedAt));
+      const previous = this.tokenMiserLiveCompactionBoundaries.get(scopeKey) ?? -Infinity;
+      this.tokenMiserLiveCompactionBoundaries.set(scopeKey, Math.max(previous, params.observedAt));
     }
     const entries = this.activeTokenMiserReplayEntries.get(params.threadId) ?? [];
     const stopped = await Promise.all(
-      [...entries].filter(([, entry]) => entry.createdAt <= params.observedAt).map(([objectId]) =>
-        this.host().tokenMiserStore!.stopReplayTracking({ objectId, stoppedAt: params.observedAt })
-      ),
+      [...entries]
+        .filter(([, entry]) => (
+          (entry.backend ?? entry.captureBackend ?? "codex") === params.backend
+          && entry.createdAt <= params.observedAt
+        ))
+        .map(([objectId]) =>
+          this.host().tokenMiserStore!.stopReplayTracking({ objectId, stoppedAt: params.observedAt })
+        ),
     );
     // A restore already in flight will see this boundary on its next
     // continuation. A cold thread can apply it without pricing its history.
-    if (needsRestore && !this.tokenMiserReplayRestorations.has(params.threadId)) {
+    if (needsRestore && !this.tokenMiserReplayRestorations.has(scopeKey)) {
       await this.runTokenMiserSideEffect("restoreReplayAtCompaction", () =>
-        this.restoreTokenMiserReplayForThread(params.threadId));
+        this.restoreTokenMiserReplayForThread(params.threadId, params.backend));
     }
     if (stopped.some(Boolean)) {
-      await this.emitThreadToolAccountingUpdated({ backend: "codex", threadId: params.threadId });
+      await this.emitThreadToolAccountingUpdated({ backend: params.backend, threadId: params.threadId });
     }
   }
 

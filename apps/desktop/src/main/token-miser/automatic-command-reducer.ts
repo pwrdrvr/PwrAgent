@@ -13,7 +13,10 @@ import {
 import {
   TOKEN_MISER_OUTPUT_ENTRY_BYTES,
 } from "./token-miser-output-cache.js";
-import type { BoundedCommandHelper } from "./bounded-command-helper.js";
+import {
+  AUTOMATIC_HELPER_INPUT_MAX_BYTES,
+  type BoundedCommandHelper,
+} from "./bounded-command-helper.js";
 import type { TokenMiserStagedObject, TokenMiserStore } from "./token-miser-store.js";
 import { getMainLogger } from "../log.js";
 
@@ -31,8 +34,9 @@ export const AUTOMATIC_INSPECTION_PASS_THROUGH_CAP_BYTES = 10_240;
 const MAX_WRAPPABLE_COMMAND_LENGTH = 32_768;
 const MAX_ACTIVE_SLOTS = 32;
 const DEFAULT_SLOT_TTL_MS = 2 * 60 * 60_000; // 2 hours: never unlink files under live long-running commands
-const DEFAULT_MAX_WAIT_ITERATIONS = 560; // 560 * 25ms = 14s fail-open ceiling (covers 3s decision + 6s helper)
+const DEFAULT_MAX_WAIT_ITERATIONS = 640; // 640 * 25ms = 16s fail-open ceiling (covers 3s decision + 10s helper)
 const DEFAULT_DIGEST_TARGET_BYTES = 2_400;
+const OVER_CAP_DIGEST_TARGET_BYTES = 3_200;
 const MIN_NET_SAVINGS_BYTES = 1_536;
 const MIN_REDUCTION_RATIO = 0.4;
 const MAX_REPETITION_PATTERNS = 2_048;
@@ -682,6 +686,11 @@ export class AutomaticCommandTokenMiser {
         });
       }
       if (helper?.evaluateAutomatic && !slot.closed) {
+        const helperInput = buildAutomaticHelperInput({
+          output: rawText,
+          digestDetail: baseDigest.detail,
+          maxBytes: AUTOMATIC_HELPER_INPUT_MAX_BYTES,
+        });
         const decision = await helper.evaluateAutomatic(
           {
             command: slot.originalCommand,
@@ -692,6 +701,7 @@ export class AutomaticCommandTokenMiser {
             zeroTests: baseDigest.zeroTests,
             sample: baseDigest.sample,
             detail: baseDigest.detail,
+            helperInput,
             providerCapBytes,
           },
           slot.abortController.signal,
@@ -761,6 +771,9 @@ export class AutomaticCommandTokenMiser {
             originalBytes,
             handle,
             providerCapBytes,
+            maxDigestBytes: originalBytes > providerCapBytes
+              ? OVER_CAP_DIGEST_TARGET_BYTES
+              : undefined,
             prefixNote,
           });
           if (enrichedDigest) {
@@ -1306,6 +1319,39 @@ async function readBoundedTextFile(
   } finally {
     await handle.close();
   }
+}
+
+export function buildAutomaticHelperInput(params: {
+  output: string;
+  digestDetail?: string;
+  maxBytes?: number;
+}): string {
+  const maxBytes = Math.max(512, Math.floor(params.maxBytes ?? AUTOMATIC_HELPER_INPUT_MAX_BYTES));
+  const cleaned = params.output.includes("\u001b")
+    ? params.output.replace(ANSI_ESCAPE_PATTERN, "")
+    : params.output;
+  const cleanedBuf = Buffer.from(cleaned, "utf8");
+  if (cleanedBuf.length <= maxBytes) {
+    return cleaned;
+  }
+  const detailHeader = params.digestDetail?.trim()
+    ? `Extracted diagnostics:\n${takeUtf8Prefix(params.digestDetail.trim(), Math.min(4_096, Math.floor(maxBytes / 6)))}\n\nRaw output excerpt:\n`
+    : "";
+  const detailBytes = Buffer.byteLength(detailHeader, "utf8");
+  const separatorReserve = 96;
+  const remaining = Math.max(256, maxBytes - detailBytes - separatorReserve);
+  const headBudget = Math.floor(remaining * 0.55);
+  const tailBudget = Math.max(128, remaining - headBudget);
+  const headSlice = trimIncompleteTrailingUtf8(cleanedBuf.subarray(0, headBudget));
+  const tailSlice = trimLeadingUtf8Continuations(
+    cleanedBuf.subarray(Math.max(headSlice.length, cleanedBuf.length - tailBudget)),
+  );
+  const omitted = Math.max(0, cleanedBuf.length - headSlice.length - tailSlice.length);
+  const marker = `\n[... ${omitted.toLocaleString("en-US")} bytes omitted from middle ...]\n`;
+  return takeUtf8Prefix(
+    `${detailHeader}${headSlice.toString("utf8")}${marker}${tailSlice.toString("utf8")}`,
+    maxBytes,
+  );
 }
 
 async function writeReadyPassThrough(readyPath: string): Promise<void> {

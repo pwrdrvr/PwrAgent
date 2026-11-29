@@ -1,0 +1,536 @@
+import { spawn } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import fc from "fast-check";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type { ThreadToolAccounting } from "@pwragent/shared/contracts/normalized-app-server";
+import type { BackendClient } from "../app-server/backend-registry-types";
+import { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
+import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
+import { StateDb } from "../state/state-db";
+import {
+  AutomaticCommandTokenMiser,
+} from "../token-miser/automatic-command-reducer";
+import {
+  AUTOMATIC_HELPER_INPUT_MAX_BYTES,
+  boundedCommandHelper,
+} from "../token-miser/bounded-command-helper";
+import { estimateTokenCount, utf8ByteLength } from "../token-miser/token-miser-types";
+import { openInMemoryStateDb } from "./sqlite-test-utils";
+import { TestTokenMiserStore as TokenMiserStore } from "./token-miser-test-store";
+
+type TurnFixture = {
+  schemaVersion: number;
+  sourceDescription: string;
+  backend: "acp:antigravity";
+  model: string;
+  modelContextWindow: number;
+  threadId: string;
+  turnId: string;
+  providerCapBytes: number;
+  requests: Array<{
+    requestNumber: number;
+    stepIndex: number;
+    inputTokens: number;
+    cacheReadTokens: number;
+    outputTokens: number;
+    contextUsedTokens: number;
+    toolCount: number;
+  }>;
+  gatedCommands: Array<{
+    gateKey: string;
+    stepIndex: number;
+    launchedAtRequest: number;
+    completedAtRequest: number;
+    command: string;
+    exitCode: number;
+    originalBytes: number;
+    jevScores: { miss: number; summary: number; noise: number };
+    sampleKind: string;
+  }>;
+  retrievals: Array<{
+    stepIndex: number;
+    requestNumber: number;
+    contextUsedTokens: number;
+    gateKey: string;
+    toolName: string;
+    retrievedBytes: number;
+    query: string | null;
+  }>;
+};
+
+const FIXTURE_PATH = path.join(
+  __dirname,
+  "fixtures",
+  "antigravity-token-miser-turn.json",
+);
+const RAW_FIXTURE_TEXT = readFileSync(FIXTURE_PATH, "utf8");
+const TURN_FIXTURE = JSON.parse(RAW_FIXTURE_TEXT) as TurnFixture;
+
+function buildSyntheticOutput(params: {
+  gateKey: string;
+  sampleKind: string;
+  targetBytes: number;
+}): { text: string; overCapSentinel: string; tailSentinel: string } {
+  const overCapSentinel = `OVER_CAP_FINDING_${params.gateKey}_LINE_PAST_10KB`;
+  const tailSentinel = `TAIL_SUMMARY_${params.gateKey}_FINAL_LINE`;
+  const prefix = params.sampleKind === "vitest-failure"
+    ? "FAIL apps/desktop/src/renderer/src/features/thread-detail/__tests__/transcript-list.test.tsx\nAssertionError: expected scrollTop 240 to equal 200\n"
+    : params.sampleKind === "oxlint-warnings"
+      ? "warning[eslint/no-unused-vars]: unused binding in src/main/example.ts:14\n"
+      : params.sampleKind === "ripgrep-scroll-matches"
+        ? "apps/desktop/src/renderer/src/features/thread-detail/TranscriptList.tsx:42: const isGluedToBottomRef = useRef(true);\n"
+        : "Running 15 tests using 4 workers\n  ✓ renderer-layout/transcript.spec.ts:18 keeps reading anchor pinned\n";
+  const fillerLine = params.sampleKind === "oxlint-warnings"
+    ? "  help: prefix unused variables with an underscore or remove the binding in the module\n"
+    : "apps/desktop/src/renderer/src/features/thread-detail/TranscriptList.tsx:188: // scroll anchor check line\n";
+  const parts: string[] = [prefix];
+  let byteCount = utf8ByteLength(prefix);
+  const sentinelLine = `apps/desktop/src/renderer/src/features/thread-detail/TranscriptList.tsx:412: ${overCapSentinel}\n`;
+  const tailLine = `Summary: ${tailSentinel}\n`;
+  const reservedTail = utf8ByteLength(tailLine);
+  let insertedSentinel = false;
+
+  while (byteCount + utf8ByteLength(fillerLine) + reservedTail < params.targetBytes) {
+    if (!insertedSentinel && byteCount >= 11_000) {
+      parts.push(sentinelLine);
+      byteCount += utf8ByteLength(sentinelLine);
+      insertedSentinel = true;
+      continue;
+    }
+    parts.push(fillerLine);
+    byteCount += utf8ByteLength(fillerLine);
+  }
+  if (!insertedSentinel) {
+    parts.push(sentinelLine);
+    byteCount += utf8ByteLength(sentinelLine);
+  }
+  const remaining = params.targetBytes - byteCount - reservedTail;
+  if (remaining > 1) {
+    parts.push(`${"x".repeat(remaining - 1)}\n`);
+  }
+  parts.push(tailLine);
+  return { text: parts.join(""), overCapSentinel, tailSentinel };
+}
+
+function runShellAsync(command: string): Promise<{ stdout: string; exitCode: number }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("/bin/sh", ["-c", command], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
+    child.stderr.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      resolve({ stdout: stdout + stderr, exitCode: code ?? 0 });
+    });
+  });
+}
+
+describe("Antigravity sanitized 56-request turn replay harness", () => {
+  let directory: string;
+  let registry: DesktopBackendRegistry;
+  let stateDb: StateDb;
+  let store: SqliteOverlayStore;
+  let tokenMiserStore: TokenMiserStore;
+  let reducer: AutomaticCommandTokenMiser;
+
+  beforeEach(() => {
+    directory = mkdtempSync(path.join(os.tmpdir(), "pwragent-ag-turn-harness-"));
+    stateDb = openInMemoryStateDb();
+    store = new SqliteOverlayStore(stateDb);
+    tokenMiserStore = new TokenMiserStore(path.join(directory, "token-miser-objects"));
+    registry = createDesktopBackendRegistry({
+      codexClient: {
+        close: async () => {},
+        getInitializeResult: async () => ({ methods: [] }),
+        listThreads: async () => [],
+        onNotification: () => () => {},
+        onPendingRequest: () => () => {},
+      } as never,
+      overlayStore: store,
+    });
+    (registry as unknown as { tokenMiserStore?: TokenMiserStore }).tokenMiserStore = tokenMiserStore;
+  });
+
+  afterEach(async () => {
+    await reducer?.close().catch(() => {});
+    await registry.close().catch(() => {});
+    stateDb.close();
+    rmSync(directory, { recursive: true, force: true });
+    vi.restoreAllMocks();
+  });
+
+  it("keeps the committed transcript fixture free of secrets, API keys, and local user paths", () => {
+    const forbiddenPatterns = [
+      /\/Users\//,
+      /\bsk-[a-zA-Z0-9_-]{8,}\b/,
+      /\bgh[pousr]_[a-zA-Z0-9_]{8,}\b/,
+      /\bgithub_pat_/,
+      /\bAIza[0-9A-Za-z_-]{10,}\b/,
+      /\bxox[baprs]-/,
+      /\bAKIA[0-9A-Z]{16}\b/,
+      /\bBearer\s+[A-Za-z0-9._-]{8,}\b/,
+      /-----BEGIN\s+[A-Z ]*PRIVATE KEY/,
+    ];
+    for (const pattern of forbiddenPatterns) {
+      expect(RAW_FIXTURE_TEXT).not.toMatch(pattern);
+    }
+    expect(TURN_FIXTURE.requests).toHaveLength(56);
+    expect(TURN_FIXTURE.gatedCommands).toHaveLength(6);
+    expect(TURN_FIXTURE.retrievals).toHaveLength(3);
+  });
+
+  it("replays the 56-request turn with over-cap 48 KB summarization, live ACP context replays, single-charge parallel retrievals, and compaction freeze", async () => {
+    const internals = registryModules(registry).threadUsageLedger;
+    const helperCalls: Array<{ gateKey?: string; prompt: string; system: string; promptBytes: number }> = [];
+    const jevQueue = [...TURN_FIXTURE.gatedCommands];
+    let activeGateKey: string | undefined;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      const next = jevQueue.shift();
+      const scores = next?.jevScores ?? { miss: 0.05, summary: 0.4, noise: 0.7 };
+      return Response.json({
+        model: "jev-1.14.0",
+        answers: {
+          miss: { noul: scores.miss },
+          summary: { noul: scores.summary },
+          noise: { probabilities: { clear: 1 - scores.noise, noisy: scores.noise } },
+        },
+      });
+    });
+
+    const mockClaudeHelper = {
+      generateStructuredObject: vi.fn<NonNullable<BackendClient["generateStructuredObject"]>>(
+        async (request) => {
+          helperCalls.push({
+            gateKey: activeGateKey,
+            prompt: request.prompt,
+            system: request.system ?? "",
+            promptBytes: utf8ByteLength(request.prompt),
+          });
+          return {
+            status: "ok",
+            model: "claude-haiku-4-5",
+            object: {
+              disposition: "summarize",
+              summary: `Synthesized ${activeGateKey ?? "command"} findings across full output so no follow-up chunking is needed.`,
+            },
+            tokenUsage: {
+              inputTokens: Math.min(12_000, estimateTokenCount(utf8ByteLength(request.prompt))),
+              outputTokens: 60,
+              totalTokens: Math.min(12_000, estimateTokenCount(utf8ByteLength(request.prompt))) + 60,
+            },
+          };
+        },
+      ),
+    };
+
+    const helper = boundedCommandHelper(
+      {
+        resolveTokenMiserGate: () => "jev",
+        resolveTokenMiserSummarizer: () => "configured",
+        resolveDecisionModelSettings: () => ({
+          model: "jev",
+          local: { model: "clef-test", endpoint: "http://localhost:8040" },
+          jev: { model: "jev-latest" },
+        }),
+        resolveDecisionApiKey: async () => "synthetic-fixture-key",
+        resolveHelperModelSettings: () => ({
+          helpers: {
+            token_miser_capture_antigravity: {
+              backend: "claude",
+              model: "haiku",
+            },
+          },
+        }),
+      },
+      {},
+      undefined,
+      {
+        origin: "acp:antigravity",
+        threadId: TURN_FIXTURE.threadId,
+        claude: mockClaudeHelper,
+      },
+    )!;
+
+    const sentinelsByGate = new Map<string, { overCapSentinel: string; tailSentinel: string }>();
+    const objectIdByGate = new Map<string, string>();
+    const storedByToolUseId = new Map<string, string>();
+
+    reducer = new AutomaticCommandTokenMiser({
+      store: tokenMiserStore,
+      isEnabledForThread: async () => true,
+      resolveParentModel: async () => ({ model: TURN_FIXTURE.model }),
+      resolveHelper: () => helper,
+      onInterceptionStored: async (entry) => {
+        storedByToolUseId.set(entry.toolUseId, entry.objectId);
+        internals.rememberActiveTokenMiserReplayEntry(entry);
+        await internals.publishLiveTokenMiserLedgerEntryInOrder(entry);
+      },
+    });
+    const gatesByCompletionReq = new Map<number, TurnFixture["gatedCommands"]>();
+    for (const gate of TURN_FIXTURE.gatedCommands) {
+      const bucket = gatesByCompletionReq.get(gate.completedAtRequest) ?? [];
+      bucket.push(gate);
+      gatesByCompletionReq.set(gate.completedAtRequest, bucket);
+    }
+    const retrievalsByReq = new Map<number, TurnFixture["retrievals"]>();
+    for (const retrieval of TURN_FIXTURE.retrievals) {
+      const bucket = retrievalsByReq.get(retrieval.requestNumber) ?? [];
+      bucket.push(retrieval);
+      retrievalsByReq.set(retrieval.requestNumber, bucket);
+    }
+
+    const emitContextWindow = async (usedTokens: number, turnId = TURN_FIXTURE.turnId) => {
+      const event: AgentEvent = {
+        backend: TURN_FIXTURE.backend,
+        notification: {
+          method: "thread/contextWindow/updated",
+          params: {
+            threadId: TURN_FIXTURE.threadId,
+            turnId,
+            usedTokens,
+            modelContextWindow: TURN_FIXTURE.modelContextWindow,
+          },
+        },
+      };
+      await registry.publishLocalEvent(event);
+    };
+
+    for (const req of TURN_FIXTURE.requests) {
+      await emitContextWindow(req.contextUsedTokens);
+
+      // Replay any retrievals invoked in this request.
+      const reqRetrievals = retrievalsByReq.get(req.requestNumber) ?? [];
+      for (let i = 0; i < reqRetrievals.length; i++) {
+        const ret = reqRetrievals[i]!;
+        const objectId = objectIdByGate.get(ret.gateKey)!;
+        // Space parallel retrievals in req#45 by >250ms to prove single-charge
+        // relies on context snapshot identity, not a fragile wall-clock timer.
+        if (i > 0) {
+          await new Promise((resolve) => setTimeout(resolve, 270));
+        }
+        const recorded = await tokenMiserStore.confirmDirectRetrieval({
+          objectId,
+          threadId: TURN_FIXTURE.threadId,
+          backend: TURN_FIXTURE.backend,
+          bytes: ret.retrievedBytes,
+          kind: "source",
+        });
+        expect(recorded).toBe(true);
+      }
+
+      // Replay any gated commands completing during this request.
+      for (const gate of gatesByCompletionReq.get(req.requestNumber) ?? []) {
+        activeGateKey = gate.gateKey;
+        const synthetic = buildSyntheticOutput({
+          gateKey: gate.gateKey,
+          sampleKind: gate.sampleKind,
+          targetBytes: gate.originalBytes,
+        });
+        sentinelsByGate.set(gate.gateKey, {
+          overCapSentinel: synthetic.overCapSentinel,
+          tailSentinel: synthetic.tailSentinel,
+        });
+        const payloadPath = path.join(directory, `${gate.gateKey}.txt`);
+        writeFileSync(payloadPath, synthetic.text, "utf8");
+        // Wrap a benign command that prints the exact byte-sized sanitized payload
+        // with the exact exit code; use a non-inspection wrapper so every command
+        // exercises the full automatic shell wrapper + helper pipeline.
+        const emitterCmd = `sh -c 'cat "$1"; exit "$2"' -- '${payloadPath}' ${gate.exitCode}`;
+        const toolUseId = `tool-${gate.gateKey}`;
+        const prepared = await reducer.prepareCommand({
+          backend: TURN_FIXTURE.backend,
+          threadId: TURN_FIXTURE.threadId,
+          turnId: TURN_FIXTURE.turnId,
+          toolUseId,
+          toolName: "run_command",
+          command: emitterCmd,
+        });
+        expect(prepared).toBeDefined();
+        const ran = await runShellAsync(prepared!.wrappedCommand);
+        expect(ran.exitCode).toBe(gate.exitCode);
+        expect(ran.stdout).toContain(`Synthesized ${gate.gateKey} findings`);
+        const confirmed = await reducer.confirmToolCompletion({
+          backend: TURN_FIXTURE.backend,
+          threadId: TURN_FIXTURE.threadId,
+          toolUseId,
+          output: ran.stdout,
+        });
+        expect(confirmed).toBe(true);
+        const storedObjectId = storedByToolUseId.get(toolUseId);
+        expect(storedObjectId).toBeDefined();
+        const storedMeta = await tokenMiserStore.readMetadata(storedObjectId!);
+        expect(storedMeta?.disposition).toBe("summarized");
+        objectIdByGate.set(gate.gateKey, storedObjectId!);
+      }
+    }
+
+    // Antigravity emits one turn-end per-turn tokenUsage sum (~6M tokens).
+    // That must NOT corrupt the ACP context-window cursor.
+    await registry.publishLocalEvent({
+      backend: TURN_FIXTURE.backend,
+      notification: {
+        method: "thread/tokenUsage/updated",
+        params: {
+          threadId: TURN_FIXTURE.threadId,
+          turnId: TURN_FIXTURE.turnId,
+          tokenUsage: {
+            total: {
+              inputTokens: 6_198_491,
+              cachedInputTokens: 5_968_774,
+              outputTokens: 62_943,
+              totalTokens: 6_261_434,
+            },
+          },
+        },
+      },
+    });
+
+    // 1. All 6 >10 KB commands invoked the cheap helper summarizer even though
+    // every real Jev summary score in the turn was < 0.70 (0.28..0.65).
+    expect(helperCalls).toHaveLength(6);
+    for (const gate of TURN_FIXTURE.gatedCommands) {
+      const call = helperCalls.find((c) => c.gateKey === gate.gateKey)!;
+      const sentinels = sentinelsByGate.get(gate.gateKey)!;
+      expect(call).toBeDefined();
+      expect(call.system).toContain("exceeds the parent agent's truncation cap");
+      if (gate.originalBytes <= AUTOMATIC_HELPER_INPUT_MAX_BYTES) {
+        // Commands <= 48 KB deliver 100% of raw output including text past AGY's 10 KB cap.
+        expect(call.prompt).toContain(sentinels.overCapSentinel);
+        expect(call.prompt).toContain(sentinels.tailSentinel);
+      } else {
+        // 312 KB oxlint output is bounded <= 48 KB + signals and keeps diagnostics + tail.
+        expect(call.promptBytes).toBeLessThanOrEqual(AUTOMATIC_HELPER_INPUT_MAX_BYTES + 1_024);
+        expect(call.prompt).toContain("bytes omitted from middle");
+        expect(call.prompt).toContain(sentinels.tailSentinel);
+      }
+    }
+
+    // 2. Verify live ACP context-window replay counts match the exact oracle
+    // and baselineParentTokens remains honestly capped at AGY's 10,240-byte cap.
+    const totalRequests = TURN_FIXTURE.requests.length;
+    let totalCachedReplays = 0;
+    for (const gate of TURN_FIXTURE.gatedCommands) {
+      const objectId = objectIdByGate.get(gate.gateKey)!;
+      const meta = (await tokenMiserStore.readMetadata(objectId))!;
+      const expectedReplays = Math.max(0, (totalRequests - gate.completedAtRequest) - 2);
+      expect(meta.baselineParentTokens).toBe(estimateTokenCount(TURN_FIXTURE.providerCapBytes));
+      expect(meta.cachedReplayCount).toBe(expectedReplays);
+      expect(meta.cachedBaselineTokens).toBe(expectedReplays * meta.baselineParentTokens);
+      totalCachedReplays += meta.cachedReplayCount ?? 0;
+    }
+    expect(totalCachedReplays).toBe(149);
+
+    // 3. Verify single-charge retrieval penalty on both single (req#14) and
+    // parallel (req#45, two searches >250ms apart) retrievals.
+    const rgMeta = (await tokenMiserStore.readMetadata(objectIdByGate.get("gate-3-rg-src")!))!;
+    expect(rgMeta.retrievalRequestCachedTokens).toBe(84_770);
+    const oxlintMeta = (await tokenMiserStore.readMetadata(objectIdByGate.get("gate-5-oxlint")!))!;
+    expect(oxlintMeta.retrievalRequestCachedTokens).toBe(157_589);
+    expect(oxlintMeta.retrievedCharacters).toBe(128);
+
+    // 4. Verify thread-level Token Miser accounting reflects live cached replays.
+    const accountingHelper = internals as unknown as {
+      withTokenMiserAccounting(params: {
+        backend: "acp:antigravity";
+        threadId: string;
+        accounting: ThreadToolAccounting;
+      }): Promise<ThreadToolAccounting>;
+    };
+    const accounting = (await accountingHelper.withTokenMiserAccounting({
+      backend: TURN_FIXTURE.backend,
+      threadId: TURN_FIXTURE.threadId,
+      accounting: await store.readThreadToolAccounting({
+        backend: TURN_FIXTURE.backend,
+        threadId: TURN_FIXTURE.threadId,
+      }),
+    })).tokenMiser!;
+    expect(accounting.cachedReplayCount).toBe(149);
+    expect(accounting.cachedBaselineTokens).toBeGreaterThan(300_000);
+
+    // 5. Turn 2 continues monotonically above 168,534 (proving turn-end 6M sum
+    // did not poison the cursor), then compacts sharply (172,000 -> 35,000),
+    // freezing pre-compaction gates while allowing a new post-compaction gate
+    // to accrue replays cleanly.
+    await emitContextWindow(172_000, "turn-2");
+    const afterTurn2Step = (await tokenMiserStore.readMetadata(objectIdByGate.get("gate-6-repeat10")!))!;
+    expect(afterTurn2Step.cachedReplayCount).toBe(7);
+
+    // Compaction drop (>50% drop in context fill).
+    await emitContextWindow(35_000, "turn-2");
+    const frozenMeta = (await tokenMiserStore.readMetadata(objectIdByGate.get("gate-6-repeat10")!))!;
+    expect(frozenMeta.replayTrackingStoppedAt).toEqual(expect.any(Number));
+
+    // Create a post-compaction gate and advance 3 requests.
+    const postCompactionGate = await tokenMiserStore.store({
+      backend: TURN_FIXTURE.backend,
+      threadId: TURN_FIXTURE.threadId,
+      turnId: "turn-2",
+      toolUseId: "tool-post-compaction",
+      toolName: "run_command",
+      output: "p".repeat(14_000),
+      baselineCharacters: 14_000,
+      baselineParentTokenCap: estimateTokenCount(TURN_FIXTURE.providerCapBytes),
+      replacementCharacters: 1_200,
+      summary: { summary: "Post-compaction summary.", usefulDetails: [] },
+      parentModel: TURN_FIXTURE.model,
+    });
+    internals.rememberActiveTokenMiserReplayEntry(postCompactionGate);
+    await emitContextWindow(40_000, "turn-2");
+    await emitContextWindow(45_000, "turn-2");
+    await emitContextWindow(50_000, "turn-2");
+
+    // Pre-compaction gate stayed frozen at 7 replays; post-compaction gate accrued 1 replay.
+    expect((await tokenMiserStore.readMetadata(objectIdByGate.get("gate-6-repeat10")!))?.cachedReplayCount).toBe(7);
+    expect((await tokenMiserStore.readMetadata(postCompactionGate.objectId))?.cachedReplayCount).toBe(1);
+  });
+
+  it("property: parallel retrievals in one ACP context snapshot charge retrievalRequestCachedTokens once", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 1_000, max: 500_000 }),
+        fc.integer({ min: 1, max: 6 }),
+        async (usedTokens, retrievalCount) => {
+          const threadId = `prop-thread-${usedTokens}-${retrievalCount}`;
+          const gate = await tokenMiserStore.store({
+            backend: "acp:antigravity",
+            threadId,
+            turnId: "turn-prop",
+            toolUseId: "tool-prop",
+            toolName: "run_command",
+            output: "z".repeat(12_000),
+            baselineCharacters: 12_000,
+            baselineParentTokenCap: estimateTokenCount(10_240),
+            replacementCharacters: 1_200,
+            summary: { summary: "Property test gate.", usefulDetails: [] },
+          });
+          tokenMiserStore.recordParentContextTokens({
+            backend: "acp:antigravity",
+            threadId,
+            usedTokens,
+          });
+          for (let i = 0; i < retrievalCount; i++) {
+            await tokenMiserStore.confirmDirectRetrieval({
+              objectId: gate.objectId,
+              threadId,
+              backend: "acp:antigravity",
+              bytes: 120,
+              kind: "source",
+            });
+          }
+          const meta = (await tokenMiserStore.readMetadata(gate.objectId))!;
+          expect(meta.retrievalRequestCachedTokens).toBe(usedTokens);
+          expect(meta.retrievedCharacters).toBe(120 * retrievalCount);
+        },
+      ),
+      { numRuns: 5 },
+    );
+  });
+});

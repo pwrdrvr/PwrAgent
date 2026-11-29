@@ -279,5 +279,58 @@ it("evaluateAutomatic supports Stage 1 and Stage 2 pass_through, summarize with 
       new AbortController().signal,
     );
     expect(directHelper).toMatchObject({ action: "pass_through", summary: "Short diagnostic output." });
+
+    // 5. Over providerCapBytes: even when Stage 1 returns summary < 0.7, route to the
+    // configured summarizer with up to 48 KB helperInput and block raw pass_through.
+    fetch.mockResolvedValueOnce(Response.json({
+      answers: [
+        { type: "predicate", name: "miss", probability: 0.1 },
+        { type: "predicate", name: "summary", probability: 0.35 },
+        { type: "score", name: "noise", score: 0.4 },
+      ],
+    }));
+    const fullOverCapOutput = `${"a".repeat(15_000)}\nMARKER_AT_15KB\n${"b".repeat(15_000)}\nMARKER_AT_30KB`;
+    const richSummary = "Over-cap summary: " + "detail ".repeat(140);
+    f.claude.generateStructuredObject.mockResolvedValueOnce({
+      status: "ok",
+      model: "claude-haiku-4-5",
+      object: { disposition: "summarize", summary: richSummary },
+      tokenUsage: { inputTokens: 8_000, outputTokens: 180, totalTokens: 8_180 },
+    });
+    const overCapDecision = await helper.evaluateAutomatic!(
+      {
+        ...evidence,
+        bytes: Buffer.byteLength(fullOverCapOutput),
+        providerCapBytes: 10_240,
+        helperInput: fullOverCapOutput,
+      },
+      new AbortController().signal,
+    );
+    expect(overCapDecision?.action).toBe("summarize");
+    expect(Buffer.byteLength(overCapDecision?.summary ?? "")).toBeGreaterThan(700);
+    const lastHelperRequest = f.claude.generateStructuredObject.mock.calls.at(-1)![0];
+    expect(lastHelperRequest.prompt).toContain("MARKER_AT_15KB");
+    expect(lastHelperRequest.prompt).toContain("MARKER_AT_30KB");
+
+    // 6. Over providerCapBytes: if helper still answers pass_through, fall back to digest
+    // instead of letting the harness blindly chop the raw output.
+    fetch.mockResolvedValueOnce(Response.json({
+      answers: [
+        { type: "predicate", name: "miss", probability: 0.05 },
+        { type: "predicate", name: "summary", probability: 0.4 },
+        { type: "score", name: "noise", score: 0.3 },
+      ],
+    }));
+    f.claude.generateStructuredObject.mockResolvedValueOnce({
+      status: "ok",
+      model: "claude-haiku-4-5",
+      object: { disposition: "pass_through", summary: "Keep raw." },
+      tokenUsage: { inputTokens: 4_000, outputTokens: 20, totalTokens: 4_020 },
+    });
+    const blockedPass = await helper.evaluateAutomatic!(
+      { ...evidence, bytes: 18_000, providerCapBytes: 10_240, helperInput: "x".repeat(18_000) },
+      new AbortController().signal,
+    );
+    expect(blockedPass?.action).toBe("digest");
   } finally { fetch.mockRestore(); }
 });
