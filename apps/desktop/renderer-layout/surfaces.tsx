@@ -21,8 +21,29 @@ import { measureLayout } from "./layout-oracles";
 declare global {
   interface Window {
     checkRendererLayout(scenario: LayoutScenario): Promise<ReturnType<typeof measureLayout>>;
+    checkDirectorySectionDividers(options: {
+      theme: "light" | "dark";
+      density: LayoutScenario["density"];
+      unpinnedCollapsed: boolean;
+    }): Promise<DirectorySectionDividerMetrics>;
   }
 }
+
+export type DirectorySectionDividerMetrics = {
+  stuckPitch: number;
+  stuckGap: number;
+  flowPitch: number;
+  flowGap: number;
+  minSweepPitch: number;
+  maxSweepPitch: number;
+  unpinnedStuckAtTop: boolean;
+  settledStuckAtTop: boolean;
+  unpinnedOriginFlowError: number;
+  settledOriginFlowError: number;
+  pinnedToUnpinnedGap: number;
+  unpinnedToRowGap: number | null;
+  rowToSettledGap: number | null;
+};
 
 const now = 1_795_700_000_000;
 const repository = "github.com/example/project";
@@ -132,6 +153,134 @@ window.checkRendererLayout = async (scenario) => {
   document.body.getBoundingClientRect();
   await document.fonts.ready;
   return measureLayout();
+};
+
+window.checkDirectorySectionDividers = async ({ theme, density, unpinnedCollapsed }) => {
+  const html = document.documentElement;
+  html.dataset.platform = "linux";
+  html.dataset.theme = theme;
+  html.dataset.density = density;
+
+  const path = "/projects/example/project";
+  const makeThread = (index: number, overrides: Partial<NavigationThreadSummary>): NavigationThreadSummary => ({
+    id: `divider-thread-${index}`,
+    title: `Thread ${index + 1}`,
+    titleSource: "explicit",
+    source: "codex",
+    threadStatus: "idle",
+    createdAt: now - index * 60_000,
+    updatedAt: now - index * 30_000,
+    inbox: { inInbox: false },
+    linkedDirectories: [{ id: "directory", label: "Example", path, kind: "local" }],
+    gitBranch: "main",
+    primaryGitRepository: repository,
+    ...overrides,
+  });
+  const pinned = Array.from({ length: 10 }, (_, index) =>
+    makeThread(index, { title: `Pinned thread ${index + 1}`, pinnedRank: String(index + 1) }),
+  );
+  const unpinned = Array.from({ length: 3 }, (_, index) =>
+    makeThread(10 + index, { title: `Unpinned thread ${index + 1}` }),
+  );
+  const settled = Array.from({ length: 2 }, (_, index) =>
+    makeThread(20 + index, { title: `Settled thread ${index + 1}`, settledAt: now - (index + 1) * 86_400_000 }),
+  );
+  const threads = [...pinned, ...unpinned, ...settled];
+  const keys = threads.map(threadSummaryIdentityKey);
+  const directory: NavigationDirectorySummary = {
+    key: `directory:${path}`,
+    kind: "directory",
+    label: "Example",
+    path,
+    threadKeys: keys,
+    needsAttentionCount: 0,
+    latestUpdatedAt: now,
+    directoryThreadsCollapsed: unpinnedCollapsed,
+    settledCollapsed: true,
+  };
+  const shellStyle = { "--sidebar-width": "320px", height: "380px" } as CSSProperties;
+
+  flushSync(() => root.render(
+    <div className="app-shell" key={caseId++} style={shellStyle}>
+      <div data-surface="sidebar" style={{ display: "contents" }}>
+        <ThreadRowDensityContext.Provider value={density}>
+          <FixtureSidebar
+            backends={[]}
+            browseMode="directories"
+            directories={[directory]}
+            threads={threads}
+            loading={false}
+            selectedItemKey={keys[0]}
+            onBrowseModeChange={noop}
+            onCreateThread={noopAsync}
+            onOpenLaunchpad={noopAsync}
+            onSelectThread={noop}
+            onReorderThreadPins={noopAsync}
+            onSetDirectoryThreadsCollapsed={noopAsync}
+            onSetDirectorySettledCollapsed={noopAsync}
+          />
+        </ThreadRowDensityContext.Provider>
+      </div>
+    </div>,
+  ));
+  document.body.getBoundingClientRect();
+  await document.fonts.ready;
+
+  const lane = document.querySelector<HTMLElement>(".directory-list")!;
+  const unpinnedDivider = lane.querySelector<HTMLElement>('.directory-row__thread-divider[data-section="unpinned"]')!;
+  const settledDivider = lane.querySelector<HTMLElement>('.directory-row__thread-divider[data-section="settled"]')!;
+  const unpinnedOrigin = unpinnedDivider.previousElementSibling as HTMLElement;
+  const settledOrigin = settledDivider.previousElementSibling as HTMLElement;
+
+  const measurePair = () => {
+    const u = unpinnedDivider.getBoundingClientRect();
+    const s = settledDivider.getBoundingClientRect();
+    return {
+      pitch: s.top - u.top,
+      gap: s.top - u.bottom,
+      unpinnedStuck: u.top < unpinnedOrigin.getBoundingClientRect().top - 1,
+      settledStuck: s.top < settledOrigin.getBoundingClientRect().top - 1,
+      unpinnedOriginError: Math.abs(u.top - unpinnedOrigin.getBoundingClientRect().top),
+      settledOriginError: Math.abs(s.top - settledOrigin.getBoundingClientRect().top),
+    };
+  };
+
+  lane.scrollTop = 0;
+  const atTop = measurePair();
+  const maxScroll = Math.max(0, lane.scrollHeight - lane.clientHeight);
+  let minSweepPitch = atTop.pitch;
+  let maxSweepPitch = atTop.pitch;
+  const steps = 24;
+  for (let step = 1; step <= steps; step++) {
+    lane.scrollTop = Math.round((maxScroll * step) / steps);
+    const sample = measurePair();
+    minSweepPitch = Math.min(minSweepPitch, sample.pitch);
+    maxSweepPitch = Math.max(maxSweepPitch, sample.pitch);
+  }
+  lane.scrollTop = maxScroll;
+  const atBottom = measurePair();
+
+  const pinnedRows = [...lane.querySelectorAll<HTMLElement>('[data-thread-pin-state="pinned"]')];
+  const unpinnedRows = [...lane.querySelectorAll<HTMLElement>('[data-thread-pin-state="unpinned"]')];
+  const lastPinned = pinnedRows.at(-1)!;
+  const uBox = unpinnedDivider.getBoundingClientRect();
+  const sBox = settledDivider.getBoundingClientRect();
+
+  return {
+    stuckPitch: atTop.pitch,
+    stuckGap: atTop.gap,
+    flowPitch: atBottom.pitch,
+    flowGap: atBottom.gap,
+    minSweepPitch,
+    maxSweepPitch,
+    unpinnedStuckAtTop: atTop.unpinnedStuck,
+    settledStuckAtTop: atTop.settledStuck,
+    unpinnedOriginFlowError: atBottom.unpinnedOriginError,
+    settledOriginFlowError: atBottom.settledOriginError,
+    pinnedToUnpinnedGap: uBox.top - lastPinned.getBoundingClientRect().bottom,
+    unpinnedToRowGap: unpinnedRows.length > 0 ? unpinnedRows[0]!.getBoundingClientRect().top - uBox.bottom : null,
+    rowToSettledGap: unpinnedRows.length > 0 ? sBox.top - unpinnedRows.at(-1)!.getBoundingClientRect().bottom : null,
+  };
 };
 
 function buildNavigation(scenario: LayoutScenario) {
