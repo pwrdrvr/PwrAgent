@@ -116,6 +116,11 @@ type FederationAgentThreadStore = RemoteThreadTargetStore & {
     instanceLabel: string;
     pinnedVia?: "child";
     summary?: NavigationThreadSummary;
+    localInstanceId?: string;
+    onLocalParentSubthreadOrderUpdated?: (parent: {
+      backend: PwrAgentFederationContext["backend"];
+      parentThreadId: string;
+    }) => void;
   }) => Promise<unknown>;
   appendLaunchedThread?: (params: {
     backend: PwrAgentFederationContext["backend"];
@@ -147,6 +152,10 @@ export function createFederationAgentToolsHandler(
       instanceId: string;
       backend: CreateInstanceThreadResult["backend"];
       threadId: string;
+      updatedParentOrders?: Array<{
+        backend: PwrAgentFederationContext["backend"];
+        parentThreadId: string;
+      }>;
     }) => Promise<void> | void;
     onLaunchedThreadRecorded?: (params: {
       backend: PwrAgentFederationContext["backend"];
@@ -610,6 +619,10 @@ async function createInstanceThread(
     instanceId: string;
     backend: CreateInstanceThreadResult["backend"];
     threadId: string;
+    updatedParentOrders?: Array<{
+      backend: PwrAgentFederationContext["backend"];
+      parentThreadId: string;
+    }>;
   }) => Promise<void> | void) | undefined,
   onLaunchedThreadRecorded: ((params: {
     backend: PwrAgentFederationContext["backend"];
@@ -1372,6 +1385,10 @@ async function mountRemoteChildAtGroupingRoot(
     instanceId: string;
     backend: CreateInstanceThreadResult["backend"];
     threadId: string;
+    updatedParentOrders?: Array<{
+      backend: PwrAgentFederationContext["backend"];
+      parentThreadId: string;
+    }>;
   }) => Promise<void> | void) | undefined,
   params: {
     childBackend: CreateInstanceThreadResult["backend"];
@@ -1397,7 +1414,16 @@ async function mountRemoteChildAtGroupingRoot(
     title: params.title,
   };
   if (params.parent.instanceId === params.localInstanceId) {
-    const mounted = await rememberRemoteChildPin(targetStore, pinParams);
+    const updatedParentOrders: Array<{
+      backend: PwrAgentFederationContext["backend"];
+      parentThreadId: string;
+    }> = [];
+    const mounted = await rememberRemoteChildPin(
+      targetStore,
+      pinParams,
+      params.localInstanceId,
+      (parent) => updatedParentOrders.push(parent),
+    );
     if (!mounted) {
       return "none";
     }
@@ -1406,6 +1432,7 @@ async function mountRemoteChildAtGroupingRoot(
         instanceId: params.childInstanceId,
         backend: params.childBackend,
         threadId: params.childThreadId,
+        ...(updatedParentOrders.length ? { updatedParentOrders } : {}),
       });
     } catch (error) {
       log.warn("failed to announce remotely created child mount", {
@@ -1472,6 +1499,11 @@ function buildRemoteChildSummary(
 async function rememberRemoteChildPin(
   targetStore: FederationAgentThreadStore | undefined,
   params: RemoteChildPinParams,
+  localInstanceId?: string,
+  onLocalParentSubthreadOrderUpdated?: (parent: {
+    backend: PwrAgentFederationContext["backend"];
+    parentThreadId: string;
+  }) => void,
 ): Promise<boolean> {
   if (!targetStore?.addRemoteThreadPin) {
     return false;
@@ -1482,6 +1514,8 @@ async function rememberRemoteChildPin(
       instanceLabel: params.instanceLabel,
       pinnedVia: "child",
       summary: buildRemoteChildSummary(params),
+      ...(localInstanceId ? { localInstanceId } : {}),
+      ...(onLocalParentSubthreadOrderUpdated ? { onLocalParentSubthreadOrderUpdated } : {}),
     });
     return true;
   } catch (error) {
