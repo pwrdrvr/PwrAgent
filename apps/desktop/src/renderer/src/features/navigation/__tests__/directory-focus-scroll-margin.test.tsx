@@ -126,6 +126,16 @@ it("clears the stack while Unpinned is folded and Settled open", () => {
   expectControlsClearTheStack(renderProject({ pinned: 1, settledCollapsed: false, directoryThreadsCollapsed: true }));
 });
 
+it("leaves the section dividers out of the row margin", () => {
+  // A divider stuck under the header is already in view. With the row
+  // margin, Chromium read it as hidden and scrolled the list 29px when it
+  // took focus, with the divider staying put.
+  const list = renderProject({ pinned: 2, settledCollapsed: false });
+  const dividers = [...list.querySelectorAll<HTMLElement>(".directory-row__thread-divider")];
+  expect(dividers.map((divider) => divider.dataset.section)).toEqual(["unpinned", "settled"]);
+  expect(dividers.map((divider) => scrollMarginTop(divider))).toEqual([undefined, undefined]);
+});
+
 it("adds the selected thread's top dock to the stack", () => {
   // The dock floats over the lane's top and the header and dividers stick
   // below it, so the margin carries the dock's reserve too.

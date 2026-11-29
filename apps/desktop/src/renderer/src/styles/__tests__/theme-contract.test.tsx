@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { appStyleRules } from "./css-style-rules";
+import { appStyleRules, parseStyleRules } from "./css-style-rules";
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const cssPath = path.resolve(testDir, "../app.css");
@@ -669,44 +669,49 @@ describe("Tangerine Terminal theme contract", () => {
     // keeps a rule's specificity and needs no sibling combinator. A
     // subsequent-sibling rule onto `*` costs the same for the rows after
     // its left element, so none is allowed either.
-    const topLevelSplit = (selectorList: string): string[] => {
+    // Splits at `split` characters outside parentheses, attribute brackets,
+    // and quotes, so `:is(a, b)`, `[aria-label~="x"]`, and `[title="a + b"]`
+    // stay whole.
+    const splitTopLevel = (text: string, split: (char: string) => boolean): string[] => {
       const parts: string[] = [];
       let depth = 0;
+      let quote: string | undefined;
       let current = "";
-      for (const char of selectorList) {
-        if (char === "(") depth += 1;
-        if (char === ")") depth -= 1;
-        if (char === "," && depth === 0) {
-          parts.push(current.trim());
+      for (const char of text) {
+        if (quote) {
+          if (char === quote) quote = undefined;
+        } else if (char === "\"" || char === "'") quote = char;
+        else if (char === "(" || char === "[") depth += 1;
+        else if (char === ")" || char === "]") depth -= 1;
+        else if (depth === 0 && split(char)) {
+          if (current.trim()) parts.push(current.trim());
+          if (!/[\s,]/.test(char)) parts.push(char);
           current = "";
-        } else current += char;
+          continue;
+        }
+        current += char;
       }
-      parts.push(current.trim());
+      if (current.trim()) parts.push(current.trim());
       return parts;
     };
     // A compound's own keys, outside any functional pseudo-class argument.
     const isKeyed = (compound: string): boolean =>
       /[.#[]/.test(compound.replace(/:[\w-]+\((?:[^()]|\([^()]*\))*\)/g, "").replace(/::?[\w-]+/g, ""));
-    const offenders = appStyleRules
-      .flatMap((rule) => topLevelSplit(rule.selectors.join(", ")))
+    // Every stylesheet the renderer ships of its own: app.css and the math
+    // styles loaded with KaTeX.
+    const mathCss = readFileSync(path.resolve(testDir, "../markdown-math.css"), "utf8");
+    const offenders = [...appStyleRules, ...parseStyleRules(mathCss)]
+      .flatMap((rule) => splitTopLevel(rule.selectors.join(", "), (char) => char === ","))
       .filter((selector) => {
         // Combinators at the top level only: `:has(+ x)` and `:is(a + b)` are not split.
-        const tokens: string[] = [];
-        let depth = 0;
-        let current = "";
-        for (const char of selector) {
-          if (char === "(") depth += 1;
-          if (char === ")") depth -= 1;
-          if (depth === 0 && (char === "+" || char === "~" || char === ">" || /\s/.test(char))) {
-            if (current) tokens.push(current);
-            current = "";
-            if (char !== " " && !/\s/.test(char)) tokens.push(char);
-          } else current += char;
-        }
-        if (current) tokens.push(current);
+        const tokens = splitTopLevel(selector, (char) => char === "+" || char === "~" || char === ">" || /\s/.test(char));
         return tokens.some((token, index) => (token === "+" || token === "~")
           && (!isKeyed(tokens[index - 1] ?? "") || (token === "~" && tokens[index + 1] === "*")));
       });
+    // The tokenizer still finds an unkeyed pair through attribute values and nesting.
+    expect(["li + li", "[title=\"a + b\"] li + li", "a[aria-label~=\"x\"] ~ *", ".x + *"].map((selector) =>
+      splitTopLevel(selector, (char) => char === "+" || char === "~" || char === ">" || /\s/.test(char))))
+      .toEqual([["li", "+", "li"], ["[title=\"a + b\"]", "li", "+", "li"], ["a[aria-label~=\"x\"]", "~", "*"], [".x", "+", "*"]]);
     expect(offenders).toEqual([]);
   });
 

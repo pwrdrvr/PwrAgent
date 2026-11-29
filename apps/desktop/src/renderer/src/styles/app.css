@@ -11978,8 +11978,10 @@ button.stack-display__thread,
    control clears the stack above it, plus the focus ring's 5px reach
    (the house `:where(:focus-visible)` margin). Only focus scrolling reads
    this: the reveal helpers scroll the row itself and measure the bands.
-   The bottom edge is the list's `scroll-padding-bottom`. */
-.directory-row__threads :is(button, a[href], [tabindex]:not([tabindex="-1"])) {
+   The bottom edge is the list's `scroll-padding-bottom`. The section
+   dividers are left out: one stuck under the header already shows, and
+   this margin would read it as hidden and scroll the list 29px on focus. */
+.directory-row__threads :is(button, a[href], [tabindex]:not([tabindex="-1"])):not(.directory-row__thread-divider) {
   scroll-margin-top: calc(var(--directory-focus-stuck-dock, 0px) + var(--directory-row-header-height)
     + var(--directory-focus-stuck-divider, 0px) + 5px);
 }
@@ -48242,14 +48244,16 @@ button.details-row {
 /* Paragraph-break spacing: any two adjacent top-level blocks get a gap so a
  * markdown paragraph separator reads as a blank line. Enumerating every
  * adjacent-sibling pair (the original p+p, p+pre, … list) silently skipped
- * headings, blockquotes, and like-block runs (pre+pre, ul+ul). Every
- * top-level block but the first gets it; the doubled :is() keeps specificity
- * at (0,1,2) so it still wins over the per-element `pre`/`ul`/`ol`/`blockquote`
- * margin rules below regardless of source order. No `+` combinator: one whose
- * left side is a bare element makes Chromium restyle a parent's subtree on
- * every insertion anywhere in the app (theme-contract checks this). */
+ * headings, blockquotes, and like-block runs (pre+pre, ul+ul). A block gets
+ * it when a block comes before it: not the first child, and not right after
+ * the two other top-level children, a horizontal rule or ProseMirror's gap
+ * cursor. The doubled :is() keeps specificity at (0,1,2) so it still wins over
+ * the per-element `pre`/`ul`/`ol`/`blockquote` margin rules below regardless
+ * of source order. No `block + block`: a `+` whose left side is a bare
+ * element makes Chromium restyle the siblings after every insertion anywhere
+ * in the app (theme-contract checks this), so the exclusions are class-keyed. */
 .composer-tiptap-input__editor
-  > :is(p, pre, ul, ol, blockquote, h1, h2, h3, h4, h5, h6):is(p, pre, ul, ol, blockquote, h1, h2, h3, h4, h5, h6):where(:not(:first-child)) {
+  > :is(p, pre, ul, ol, blockquote, h1, h2, h3, h4, h5, h6):is(p, pre, ul, ol, blockquote, h1, h2, h3, h4, h5, h6):where(:not(:first-child, .ProseMirror-gapcursor + *, .composer-tiptap-input__hr + *)) {
   margin-top: 0.85em;
 }
 
