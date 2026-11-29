@@ -235,6 +235,106 @@ describe("guided agent setup", () => {
     expect(within(codexRow!).queryByText("Ready")).toBeNull();
   });
 
+  it("waits for refreshCodexDiscovery to settle before reading Codex backend health", async () => {
+    const api = fakeApi();
+    const state = signedInCodexSettings();
+    let codexDiscoveryInFlight = false;
+    let settleCodexDiscovery!: () => void;
+    api.refreshCodexDiscovery.mockImplementation(() => {
+      codexDiscoveryInFlight = true;
+      return new Promise((resolve) => {
+        settleCodexDiscovery = () => {
+          codexDiscoveryInFlight = false;
+          resolve(undefined);
+        };
+      });
+    });
+    api.listBackends.mockImplementation(async () => ({
+      backends: [codexBackend({
+        available: false,
+        unavailableReason: "Codex app-server exited.",
+        ...(codexDiscoveryInFlight ? { discoveryPending: true } : {}),
+      })],
+    }));
+    await act(async () => {
+      render(
+        <AgentSetupFlow
+          settings={state}
+          desktopApi={api as unknown as DesktopApi}
+          initialAcpEntries={[]}
+          initialBackends={[codexBackend({ available: true })]}
+          onClose={() => undefined}
+        />,
+      );
+    });
+    const dialog = screen.getByRole("dialog", { name: "Set up an agent" });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Refresh after install" }));
+    });
+    expect(api.refreshCodexDiscovery).toHaveBeenCalledTimes(1);
+    expect(api.listBackends).not.toHaveBeenCalled();
+
+    await act(async () => {
+      settleCodexDiscovery();
+    });
+    expect(api.listBackends).toHaveBeenCalledTimes(1);
+    const next = () => fireEvent.click(within(dialog).getByRole("button", { name: /Continue/ }));
+    next();
+    next();
+    expect(within(dialog).getByText("No agents ready yet")).toBeVisible();
+    const codexRow = within(dialog).getByText("Codex CLI", { selector: "dt" }).closest("div");
+    expect(codexRow).not.toBeNull();
+    expect(within(codexRow!).getByText("Check failed")).toBeVisible();
+    expect(within(codexRow!).queryByText("Ready")).toBeNull();
+  });
+
+  it("updates review when cached backends settle after mount", async () => {
+    const api = fakeApi();
+    const state = signedInCodexSettings();
+    const pendingBackends = [codexBackend({
+      available: false,
+      discoveryPending: true,
+      unavailableReason: "Codex app-server exited.",
+    })];
+    const settledBackends = [codexBackend({
+      available: false,
+      unavailableReason: "Codex app-server exited.",
+    })];
+    let rerenderFlow!: ReturnType<typeof render>["rerender"];
+    await act(async () => {
+      ({ rerender: rerenderFlow } = render(
+        <AgentSetupFlow
+          settings={state}
+          desktopApi={api as unknown as DesktopApi}
+          initialAcpEntries={[]}
+          initialBackends={pendingBackends}
+          onClose={() => undefined}
+        />,
+      ));
+    });
+    await act(async () => {
+      rerenderFlow(
+        <AgentSetupFlow
+          settings={state}
+          desktopApi={api as unknown as DesktopApi}
+          initialAcpEntries={[]}
+          initialBackends={settledBackends}
+          onClose={() => undefined}
+        />,
+      );
+    });
+    const dialog = screen.getByRole("dialog", { name: "Set up an agent" });
+    const next = () => fireEvent.click(within(dialog).getByRole("button", { name: /Continue/ }));
+    next();
+    next();
+    expect(within(dialog).getByText("No agents ready yet")).toBeVisible();
+    const codexRow = within(dialog).getByText("Codex CLI", { selector: "dt" }).closest("div");
+    expect(codexRow).not.toBeNull();
+    expect(within(codexRow!).getByText("Check failed")).toBeVisible();
+    expect(within(codexRow!).queryByText("Ready")).toBeNull();
+    expect(api.listBackends).not.toHaveBeenCalled();
+  });
+
   it.each([true, false])("only counts installed Gemini as ready when its account is usable (%s)", async (blocked) => {
     const dialog = await renderFlow(fakeApi(), [
       entry("gemini", {

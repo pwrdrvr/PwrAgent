@@ -402,13 +402,20 @@ export function useAgentDiscovery(params: {
   initialAcpEntries?: readonly AcpAgentSettingsEntry[];
   initialBackends?: readonly BackendSummary[];
 }) {
-  const { desktopApi, settings } = params;
+  const { desktopApi, initialBackends, settings } = params;
   const [acpEntries, setAcpEntries] = useState<AcpAgentSettingsEntry[]>(
     () => [...(params.initialAcpEntries ?? [])],
   );
   const [backends, setBackends] = useState<readonly BackendSummary[]>(
-    () => params.initialBackends ?? [],
+    () => initialBackends ?? [],
   );
+  // Stay in sync with Settings' cached backend summaries when they load,
+  // settle, or update while guided setup is open.
+  useEffect(() => {
+    if (initialBackends) {
+      setBackends(initialBackends);
+    }
+  }, [initialBackends]);
   const claude = backends.find((backend) => backend.kind === "claude")?.claude;
   const codexBackend = backends.find((backend) => backend.kind === "codex");
   const [refreshing, setRefreshing] = useState(false);
@@ -440,7 +447,7 @@ export function useAgentDiscovery(params: {
     setRefreshing(true);
     setError(undefined);
     try {
-      const results = await Promise.allSettled([
+      const discoveryResults = await Promise.allSettled([
         desktopApi?.refreshCodexDiscovery?.({
           discoveryIntent: "setup-user-action",
         }),
@@ -449,9 +456,11 @@ export function useAgentDiscovery(params: {
           refresh: true,
           probeCapabilities: false,
         }),
-        readBackends(),
       ]);
-      const codexResult = results[0];
+      // Read cached backends after discovery settles so main does not stamp
+      // `discoveryPending` onto Codex or return pre-discovery state.
+      const [backendResult] = await Promise.allSettled([readBackends()]);
+      const codexResult = discoveryResults[0];
       if (
         codexResult?.status === "fulfilled"
         && codexResult.value
@@ -461,13 +470,13 @@ export function useAgentDiscovery(params: {
       } else {
         await settings.refresh();
       }
-      const acpResult = results[1];
+      const acpResult = discoveryResults[1];
       if (acpResult?.status === "fulfilled" && acpResult.value) {
         setAcpEntries(acpResult.value.entries);
         window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
         if (acpResult.value.error) setError(acpResult.value.error);
       }
-      const failures = results.flatMap((result) =>
+      const failures = [...discoveryResults, backendResult].flatMap((result) =>
         result.status === "rejected" ? [String(result.reason)] : [],
       );
       if (failures.length > 0) setError(failures.join("; "));
