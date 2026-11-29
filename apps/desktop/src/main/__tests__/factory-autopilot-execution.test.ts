@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { FactoryAutopilotEngine } from "@pwragent/owner-core/factory-autopilot-engine";
 import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
 import { StateDb } from "@pwragent/sqlite-storage/state-db";
 import { createFactoryAutopilotExecution } from "../factory/factory-autopilot-execution";
@@ -51,13 +52,16 @@ describe("Factory Autopilot Slice 5 execution (Spec gate, Builder admission, fre
     const headA = "1".repeat(40);
     const baseOid = "9".repeat(40);
 
+    const specUrl = buildThreadUrl({ threadId: "spec-thread-1", backend: "codex" });
+    const builderUrl = buildThreadUrl({ threadId: "builder-thread-1", backend: "codex" });
+    const verifierUrl = buildThreadUrl({ threadId: "verifier-thread-1", backend: "codex" });
     const startSpecThread = vi.fn(async (_input: { run: unknown; brief: string }) => ({
       threadId: "spec-thread-1",
-      threadRef: "thread/spec-thread-1",
+      threadRef: specUrl,
     }));
     const admitWorktreeBuilder = vi.fn(async (_input: { run: unknown; brief: string }) => ({
       threadId: "builder-thread-1",
-      threadRef: "thread/builder-thread-1",
+      threadRef: builderUrl,
       worktreePath: "/example/worktrees/builder-1",
       approvalId: "adm-1",
     }));
@@ -70,7 +74,7 @@ describe("Factory Autopilot Slice 5 execution (Spec gate, Builder admission, fre
       brief: string;
     }) => ({
       threadId: "verifier-thread-1",
-      threadRef: "thread/verifier-thread-1",
+      threadRef: verifierUrl,
     }));
     const onError = vi.fn();
 
@@ -117,7 +121,7 @@ describe("Factory Autopilot Slice 5 execution (Spec gate, Builder admission, fre
       runId: started.run.id,
       specPrUrl: "https://github.com/northwind-labs/Aster/pull/500",
       openQuestions: 1,
-      threadRef: "thread/spec-thread-1",
+      threadRef: specUrl,
     });
     expect(drafted.run.status).toBe("needs_you");
     expect(drafted.run.blockerKind).toBe("spec_approval");
@@ -143,10 +147,12 @@ describe("Factory Autopilot Slice 5 execution (Spec gate, Builder admission, fre
     expect(approved.run.spec.approvedBy).toBe("harold");
     expect(admitWorktreeBuilder).toHaveBeenCalledTimes(1);
     expect(admitWorktreeBuilder.mock.calls[0]?.[0]?.brief).toContain("https://github.com/northwind-labs/Aster/pull/500");
-    // Spec and Builder threadRefs are persisted on the run so the drawer can open them.
+    // Spec and Builder threadRefs use canonical pwragent://thread/<id>?backend=codex links so Open Thread buttons render.
     const boundAfterBuild = engine.readRun(projectKey, started.run.id);
-    expect(boundAfterBuild?.threads.spec).toBe("thread/spec-thread-1");
-    expect(boundAfterBuild?.threads.builder).toBe("thread/builder-thread-1");
+    expect(boundAfterBuild?.threads.spec).toBe(specUrl);
+    expect(boundAfterBuild?.threads.builder).toBe(builderUrl);
+    expect(parseThreadUrl(boundAfterBuild?.threads.spec ?? "")).toEqual({ threadId: "spec-thread-1", backend: "codex" });
+    expect(parseThreadUrl(boundAfterBuild?.threads.builder ?? "")).toEqual({ threadId: "builder-thread-1", backend: "codex" });
 
     // 5. Builder opens a PR modifying a renderer UI path -> Verifier starts in fresh context.
     const prSeen = engine.applyEvent(projectKey, started.run.id, {
@@ -248,5 +254,43 @@ describe("Factory Autopilot Slice 5 execution (Spec gate, Builder admission, fre
     expect(startFreshVerifierThread).not.toHaveBeenCalled();
     const ledger = engine.readProjectSnapshot({ projectKey, policy, policyWarnings: [] }).observeEntries;
     expect(ledger.some((entry) => entry.dedupKey === "spec:start")).toBe(true);
+  });
+
+  it("Finding 9: rolls run out of active into Needs you when Spec, Builder, or Verifier dispatch fails or returns undefined", async () => {
+    const { engine, policy, nextTick } = await setupEngine("enforce");
+    const projectKey = "directory:/example/aster";
+
+    const execution = createFactoryAutopilotExecution(engine, {
+      startSpecThread: vi.fn(async () => undefined),
+      admitWorktreeBuilder: vi.fn(async () => {
+        throw new Error("Worktree creation failed");
+      }),
+      startFreshVerifierThread: vi.fn(async () => undefined),
+      now: nextTick,
+    });
+
+    const started = engine.startIssueRun({
+      projectKey,
+      repository: "northwind-labs/Aster",
+      source: { kind: "issue", workItem: { provider: "linear", id: "lin-fail" }, referenceLabel: "PWR-599" },
+      title: "Dispatch rollback test",
+      policy,
+    });
+    const triaged = engine.applyEvent(projectKey, started.run.id, {
+      kind: "triage_completed",
+      result: {
+        route: "agent-ready", rawRoute: "agent-ready", kind: "feature", sensitive: "none",
+        specNeeded: 0.9, duplicateOf: "none", overriddenBySensitive: false, probabilities: {}, candidates: [], triagedAt: nextTick(),
+      },
+      at: nextTick(),
+    });
+    expect(triaged.run.status).toBe("active");
+    await execution.handleTransition(triaged);
+
+    const afterSpecFail = engine.readRun(projectKey, started.run.id);
+    expect(afterSpecFail?.status).toBe("needs_you");
+    expect(afterSpecFail?.activeRole).toBeUndefined();
+    expect(afterSpecFail?.blockerKind).toBe("dispatch_failed");
+    expect(engine.readProjectSnapshot({ projectKey, policy, policyWarnings: [] }).activeRunCount).toBe(0);
   });
 });

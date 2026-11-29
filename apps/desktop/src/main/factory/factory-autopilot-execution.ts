@@ -10,6 +10,7 @@ import {
   needsUiVerification,
   validateVerificationArtifacts,
 } from "@pwragent/owner-core/factory-autopilot-execution";
+import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryRun, FactoryVerificationEvidence } from "@pwragent/shared/factory-autopilot";
 
 export interface FactoryAutopilotExecutionPorts {
@@ -75,7 +76,7 @@ export interface FactoryAutopilotExecution {
 
 function extractThreadId(threadRef: string | undefined): string | undefined {
   if (!threadRef) return undefined;
-  return threadRef.split("thread/")[1]?.split("?")[0];
+  return parseThreadUrl(threadRef)?.threadId ?? threadRef.split("thread/")[1]?.split("?")[0];
 }
 
 /**
@@ -92,6 +93,23 @@ export function createFactoryAutopilotExecution(
   const startedBuilders = new Set<string>();
   const startedVerifiers = new Set<string>();
 
+  function recordDispatchFailure(run: FactoryRun, role: "Spec" | "Builder" | "Verifier", reason: string): void {
+    try {
+      engine.applyEvent(run.projectKey, run.id, {
+        kind: "dispatch_failed",
+        role,
+        reason,
+        at: now(),
+      });
+    } catch (error) {
+      ports.onError?.("Factory Autopilot failed to record dispatch failure", {
+        runId: run.id,
+        role,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   async function executeEffect(run: FactoryRun, effect: FactoryAutopilotSideEffect): Promise<void> {
     if (run.policy.autopilot.mode !== "enforce") return;
 
@@ -100,7 +118,12 @@ export function createFactoryAutopilotExecution(
       startedSpecs.add(run.id);
       try {
         const started = await ports.startSpecThread({ run, brief: buildSpecThreadBrief(run) });
-        if (started?.threadRef) {
+        if (!started) {
+          startedSpecs.delete(run.id);
+          recordDispatchFailure(run, "Spec", "Spec thread could not be started for this project.");
+          return;
+        }
+        if (started.threadRef) {
           engine.applyEvent(run.projectKey, run.id, {
             kind: "thread_bound",
             role: "spec",
@@ -110,9 +133,11 @@ export function createFactoryAutopilotExecution(
         }
       } catch (error) {
         startedSpecs.delete(run.id);
+        const reason = error instanceof Error ? error.message : String(error);
+        recordDispatchFailure(run, "Spec", reason);
         ports.onError?.("Factory Autopilot failed to start Spec thread", {
           runId: run.id,
-          error: error instanceof Error ? error.message : String(error),
+          error: reason,
         });
       }
       return;
@@ -123,7 +148,12 @@ export function createFactoryAutopilotExecution(
       startedBuilders.add(run.id);
       try {
         const started = await ports.admitWorktreeBuilder({ run, brief: buildBuilderBrief(run) });
-        if (started?.threadRef) {
+        if (!started) {
+          startedBuilders.delete(run.id);
+          recordDispatchFailure(run, "Builder", "Worktree Builder could not be admitted.");
+          return;
+        }
+        if (started.threadRef) {
           engine.applyEvent(run.projectKey, run.id, {
             kind: "thread_bound",
             role: "builder",
@@ -133,9 +163,11 @@ export function createFactoryAutopilotExecution(
         }
       } catch (error) {
         startedBuilders.delete(run.id);
+        const reason = error instanceof Error ? error.message : String(error);
+        recordDispatchFailure(run, "Builder", reason);
         ports.onError?.("Factory Autopilot failed to admit worktree Builder", {
           runId: run.id,
-          error: error instanceof Error ? error.message : String(error),
+          error: reason,
         });
       }
       return;
@@ -161,11 +193,16 @@ export function createFactoryAutopilotExecution(
           requiresUiProof,
           brief,
         });
+        if (!started) {
+          startedVerifiers.delete(verifyKey);
+          recordDispatchFailure(run, "Verifier", "Fresh-context Verifier thread could not be started.");
+          return;
+        }
         const builderThreadId = extractThreadId(run.threads.builder);
-        if (started && builderThreadId && started.threadId === builderThreadId) {
+        if (builderThreadId && started.threadId === builderThreadId) {
           throw new Error("Verifier thread must start from fresh context distinct from Builder thread.");
         }
-        if (started?.threadRef) {
+        if (started.threadRef) {
           engine.applyEvent(run.projectKey, run.id, {
             kind: "thread_bound",
             role: "verifier",
@@ -175,10 +212,12 @@ export function createFactoryAutopilotExecution(
         }
       } catch (error) {
         startedVerifiers.delete(verifyKey);
+        const reason = error instanceof Error ? error.message : String(error);
+        recordDispatchFailure(run, "Verifier", reason);
         ports.onError?.("Factory Autopilot failed to start fresh-context Verifier", {
           runId: run.id,
           headOid: effect.headOid,
-          error: error instanceof Error ? error.message : String(error),
+          error: reason,
         });
       }
     }

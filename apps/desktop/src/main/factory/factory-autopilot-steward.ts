@@ -10,6 +10,7 @@ import {
   type FactoryReviewFindingInput,
   type ManagedReviewRoundScope,
 } from "@pwragent/owner-core/factory-autopilot-review";
+import type { AppServerReviewFinding } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { FactoryReviewComment, FactoryRun } from "@pwragent/shared/factory-autopilot";
 
@@ -37,6 +38,9 @@ export interface FactoryAutopilotStewardPorts {
     undoNote: string;
   }): Promise<void>;
 
+  /** Called when an ingested review produces a state transition (e.g. advancing to Land). */
+  onTransition?: (result: FactoryAutopilotTransitionResult) => void | Promise<void>;
+
   /** Optional logger for non-fatal dispatch failures. */
   onError?: (message: string, details?: Record<string, unknown>) => void;
   now?: () => number;
@@ -45,6 +49,20 @@ export interface FactoryAutopilotStewardPorts {
 export interface FactoryAutopilotSteward {
   handleTransition(transition: FactoryAutopilotTransitionResult): Promise<void>;
   ingestThreadReview(projectKey: string, runId: string, review: ThreadReview, headOid: string, threadRef?: string): Promise<FactoryAutopilotTransitionResult>;
+  ingestManagedReviewFindings(input: {
+    projectKey: string;
+    runId: string;
+    reviewId: string;
+    headOid: string;
+    findings: readonly AppServerReviewFinding[];
+    threadRef?: string;
+    spendUsd?: number;
+  }): Promise<FactoryAutopilotTransitionResult>;
+  recordReviewFailure(input: {
+    projectKey: string;
+    runId: string;
+    reason: string;
+  }): Promise<FactoryAutopilotTransitionResult>;
   recordStewardPush(input: {
     projectKey: string;
     runId: string;
@@ -71,6 +89,23 @@ export function createFactoryAutopilotSteward(
   const startedFixes = new Set<string>();
   const postedUndoNotes = new Set<string>();
 
+  function recordDispatchFailure(run: FactoryRun, role: "Reviewer" | "Steward", reason: string): void {
+    try {
+      engine.applyEvent(run.projectKey, run.id, {
+        kind: "dispatch_failed",
+        role,
+        reason,
+        at: now(),
+      });
+    } catch (error) {
+      ports.onError?.("Factory Autopilot failed to record Steward/Reviewer dispatch failure", {
+        runId: run.id,
+        role,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   async function executeEffect(run: FactoryRun, effect: FactoryAutopilotSideEffect): Promise<void> {
     // Hard safety guard: observe and off modes NEVER execute side effects.
     if (run.policy.autopilot.mode !== "enforce") return;
@@ -83,7 +118,12 @@ export function createFactoryAutopilotSteward(
       const scope = buildManagedReviewScope(run, effect.headOid, effect.round);
       try {
         const started = await ports.startPinnedReview({ run, scope });
-        if (started?.threadRef) {
+        if (!started) {
+          startedReviews.delete(dedupKey);
+          recordDispatchFailure(run, "Reviewer", "Pinned managed review could not be started (missing base commit or workspace).");
+          return;
+        }
+        if (started.threadRef) {
           engine.applyEvent(run.projectKey, run.id, {
             kind: "thread_bound",
             role: "reviewer",
@@ -93,11 +133,13 @@ export function createFactoryAutopilotSteward(
         }
       } catch (error) {
         startedReviews.delete(dedupKey);
+        const reason = error instanceof Error ? error.message : String(error);
+        recordDispatchFailure(run, "Reviewer", reason);
         ports.onError?.("Factory Autopilot failed to start pinned managed review", {
           runId: run.id,
           headOid: effect.headOid,
           round: effect.round,
-          error: error instanceof Error ? error.message : String(error),
+          error: reason,
         });
       }
       return;
@@ -125,7 +167,12 @@ export function createFactoryAutopilotSteward(
           findings: effect.findings,
           comments: effect.comments,
         });
-        if (started?.threadRef) {
+        if (!started) {
+          startedFixes.delete(dedupKey);
+          recordDispatchFailure(run, "Steward", "Steward auto-fix turn could not be started (thread busy or unavailable).");
+          return;
+        }
+        if (started.threadRef) {
           engine.applyEvent(run.projectKey, run.id, {
             kind: "thread_bound",
             role: "steward",
@@ -135,11 +182,13 @@ export function createFactoryAutopilotSteward(
         }
       } catch (error) {
         startedFixes.delete(dedupKey);
+        const reason = error instanceof Error ? error.message : String(error);
+        recordDispatchFailure(run, "Steward", reason);
         ports.onError?.("Factory Autopilot failed to dispatch Steward auto-fix", {
           runId: run.id,
           headOid: effect.headOid,
           round: effect.round,
-          error: error instanceof Error ? error.message : String(error),
+          error: reason,
         });
       }
     }
@@ -178,7 +227,58 @@ export function createFactoryAutopilotSteward(
       threadRef,
       at: now(),
     });
-    if (transition.changed) await handleTransition(transition);
+    if (transition.changed) {
+      await handleTransition(transition);
+      await ports.onTransition?.(transition);
+    }
+    return transition;
+  }
+
+  async function ingestManagedReviewFindings(input: {
+    projectKey: string;
+    runId: string;
+    reviewId: string;
+    headOid: string;
+    findings: readonly AppServerReviewFinding[];
+    threadRef?: string;
+    spendUsd?: number;
+  }): Promise<FactoryAutopilotTransitionResult> {
+    const mapped: FactoryReviewFindingInput[] = input.findings.map((finding) => ({
+      path: finding.code_location?.absolute_file_path,
+      line: finding.code_location?.line_range?.start,
+      severity: mapFindingPriority(finding.priority),
+      summary: finding.title || finding.body.slice(0, 160),
+    }));
+    const transition = engine.applyEvent(input.projectKey, input.runId, {
+      kind: "review_completed",
+      headOid: input.headOid,
+      reviewId: input.reviewId,
+      findings: mapped,
+      threadRef: input.threadRef,
+      spendUsd: input.spendUsd,
+      at: now(),
+    });
+    if (transition.changed) {
+      await handleTransition(transition);
+      await ports.onTransition?.(transition);
+    }
+    return transition;
+  }
+
+  async function recordReviewFailure(input: {
+    projectKey: string;
+    runId: string;
+    reason: string;
+  }): Promise<FactoryAutopilotTransitionResult> {
+    const transition = engine.applyEvent(input.projectKey, input.runId, {
+      kind: "dispatch_failed",
+      role: "Reviewer",
+      reason: input.reason,
+      at: now(),
+    });
+    if (transition.changed) {
+      await ports.onTransition?.(transition);
+    }
     return transition;
   }
 
@@ -230,6 +330,8 @@ export function createFactoryAutopilotSteward(
   return {
     handleTransition,
     ingestThreadReview,
+    ingestManagedReviewFindings,
+    recordReviewFailure,
     recordStewardPush,
   };
 }

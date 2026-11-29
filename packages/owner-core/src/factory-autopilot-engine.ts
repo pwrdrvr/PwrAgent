@@ -52,6 +52,7 @@ export interface FactoryAutopilotStore {
   readRun(projectKey: string, runId: string): FactoryRun | undefined;
   readRunBySource(projectKey: string, sourceKey: string): FactoryRun | undefined;
   listRuns(projectKey: string, limit?: number): FactoryRun[];
+  listRunsByPrNumber?(prNumber: number, limit?: number): FactoryRun[];
   saveRunAndObserveEntries(
     previousRevision: number | undefined,
     nextRun: FactoryRun,
@@ -194,6 +195,12 @@ export type FactoryRunEvent =
   | {
     kind: "enqueue_failed";
     headOid: string;
+    reason: string;
+    at: number;
+  }
+  | {
+    kind: "dispatch_failed";
+    role: "Spec" | "Builder" | "Verifier" | "Reviewer" | "Steward";
     reason: string;
     at: number;
   }
@@ -631,6 +638,33 @@ export function reduceFactoryRun(
       return finalize(current, next, effects, observeEntries, event.at);
     }
 
+    case "dispatch_failed": {
+      if (next.status === "completed" || next.status === "cancelled" || next.status === "taken_over" || next.status === "paused") {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      next.status = "needs_you";
+      next.activeRole = undefined;
+      next.activeSummary = undefined;
+      next.blockerKind = event.role === "Verifier"
+        ? "verifier_failed"
+        : event.role === "Reviewer" || event.role === "Steward"
+          ? "review_blocked"
+          : "dispatch_failed";
+      next.blockerReason = `${event.role} could not start: ${event.reason}`;
+      pushStep({
+        id: `dispatch_failed:${event.role.toLowerCase()}:${event.at}`,
+        stage: next.stage,
+        kind: event.role === "Verifier" ? "verifier_failed" : "cap_hit",
+        status: "gate",
+        title: `${event.role} dispatch failed`,
+        detail: event.reason,
+        evidenceRef: next.headOid,
+        startedAt: event.at,
+        completedAt: event.at,
+      });
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
     case "triage_completed": {
       if (isStopped() || next.stage !== "triage") return { run: current, changed: false, effects: [], observeEntries: [] };
       const triage = event.result;
@@ -753,11 +787,13 @@ export function reduceFactoryRun(
         completedAt: event.at,
       });
       next.stage = "build";
-      if (mode === "enforce" && checkCapsBeforeAction(event.at)) {
-        next.status = "active";
-        next.activeRole = "Builder";
-        next.activeSummary = "Starting worktree builder";
-        effects.push({ kind: "start_builder", runId: next.id });
+      if (mode === "enforce") {
+        if (checkCapsBeforeAction(event.at)) {
+          next.status = "active";
+          next.activeRole = "Builder";
+          next.activeSummary = "Starting worktree builder";
+          effects.push({ kind: "start_builder", runId: next.id });
+        }
       } else {
         next.status = "waiting";
         recordObserve("start_builder", "builder:after_spec", "Start builder thread", "Spec approved by operator", event.at);
@@ -790,18 +826,19 @@ export function reduceFactoryRun(
       }
 
       if (headChanged && event.headOid) {
-        // An approval never outlives its commit, and prior head checks/review/merge-queue state no longer apply.
+        // An approval never outlives its commit, and prior head risk assessment, checks, review,
+        // and merge-queue state no longer apply: force strict unassessed seat policy until re-assessed.
         next.queuedInMergeQueue = event.queuedInMergeQueue === true;
         if (next.seats) {
           next.seats = evaluateSeats({
             policy: next.policy,
             commitOid: event.headOid,
             changedFiles: next.changedFiles,
-            band: next.seats.band,
-            score: next.seats.score,
-            jevMissing: next.seats.jevMissing,
-            sensitiveMatches: next.seats.sensitiveMatches,
-            approvals: next.seats.approvals,
+            band: undefined,
+            score: undefined,
+            jevMissing: true,
+            sensitiveMatches: undefined,
+            approvals: [],
           });
         }
         next.verification = undefined;
@@ -821,6 +858,7 @@ export function reduceFactoryRun(
 
       if (event.lifecycle === "merged") {
         const alreadyReverted = Boolean(next.postMerge?.revertCommitOid);
+        const operatorStopped = next.status === "paused" || next.status === "taken_over";
         next.stage = "land";
         if (!alreadyReverted) {
           next.status = "completed";
@@ -847,7 +885,7 @@ export function reduceFactoryRun(
           evidenceRef: next.postMerge.mergeCommitOid ?? next.headOid,
         });
         const postMergeDone = Boolean(next.postMerge.requesterNotifiedAt || next.postMerge.changelogAppendedAt);
-        if (!postMergeDone && !alreadyReverted) {
+        if (!postMergeDone && !alreadyReverted && !operatorStopped) {
           if (mode === "enforce") {
             effects.push({
               kind: "run_post_merge",
@@ -1060,22 +1098,24 @@ export function reduceFactoryRun(
           return finalize(current, next, effects, observeEntries, event.at);
         }
         const pendingComments = next.review.pendingComments ?? [];
-        if (mode === "enforce" && checkCapsBeforeAction(event.at)) {
+        if (mode === "enforce") {
           next.stage = "review";
-          next.status = "active";
-          next.activeRole = "Steward";
-          next.blockerKind = undefined;
-          next.blockerReason = undefined;
-          next.activeSummary = `Auto-fixing round ${nextRound} of ${next.review.maxRounds}`;
-          effects.push({
-            kind: "start_auto_fix",
-            runId: next.id,
-            headOid: event.headOid,
-            round: nextRound,
-            findingKeys: newFindings.map((f) => f.key),
-            findings: newFindings,
-            comments: pendingComments,
-          });
+          if (checkCapsBeforeAction(event.at)) {
+            next.status = "active";
+            next.activeRole = "Steward";
+            next.blockerKind = undefined;
+            next.blockerReason = undefined;
+            next.activeSummary = `Auto-fixing round ${nextRound} of ${next.review.maxRounds}`;
+            effects.push({
+              kind: "start_auto_fix",
+              runId: next.id,
+              headOid: event.headOid,
+              round: nextRound,
+              findingKeys: newFindings.map((f) => f.key),
+              findings: newFindings,
+              comments: pendingComments,
+            });
+          }
         } else {
           next.stage = "review";
           next.status = "needs_you";
@@ -1096,21 +1136,23 @@ export function reduceFactoryRun(
           next.activeRole = undefined;
           next.blockerKind = "round_cap";
           next.blockerReason = `Round cap: ${next.review.maxRounds} rounds reached with ${remainingComments.length} pending comment${remainingComments.length === 1 ? "" : "s"}`;
-        } else if (mode === "enforce" && checkCapsBeforeAction(event.at)) {
-          next.status = "active";
-          next.activeRole = "Steward";
-          next.blockerKind = undefined;
-          next.blockerReason = undefined;
-          next.activeSummary = `Answering ${remainingComments.length} pending comment${remainingComments.length === 1 ? "" : "s"}`;
-          effects.push({
-            kind: "start_auto_fix",
-            runId: next.id,
-            headOid: event.headOid,
-            round: Math.max(1, next.review.round),
-            findingKeys: [],
-            findings: [],
-            comments: remainingComments,
-          });
+        } else if (mode === "enforce") {
+          if (checkCapsBeforeAction(event.at)) {
+            next.status = "active";
+            next.activeRole = "Steward";
+            next.blockerKind = undefined;
+            next.blockerReason = undefined;
+            next.activeSummary = `Answering ${remainingComments.length} pending comment${remainingComments.length === 1 ? "" : "s"}`;
+            effects.push({
+              kind: "start_auto_fix",
+              runId: next.id,
+              headOid: event.headOid,
+              round: Math.max(1, next.review.round),
+              findingKeys: [],
+              findings: [],
+              comments: remainingComments,
+            });
+          }
         } else if (mode === "observe") {
           next.status = "waiting";
           next.activeRole = undefined;
@@ -1175,23 +1217,25 @@ export function reduceFactoryRun(
         return finalize(current, next, effects, observeEntries, event.at);
       }
 
-      if (mode === "enforce" && checkCapsBeforeAction(event.at)) {
-        const nextRound = Math.max(1, next.review.round);
+      if (mode === "enforce") {
         next.stage = "review";
-        next.status = "active";
-        next.activeRole = "Steward";
-        next.blockerKind = undefined;
-        next.blockerReason = undefined;
-        next.activeSummary = `Answering ${commentSummary}`;
-        effects.push({
-          kind: "start_auto_fix",
-          runId: next.id,
-          headOid: event.headOid,
-          round: nextRound,
-          findingKeys: [],
-          findings: [],
-          comments: allPending,
-        });
+        if (checkCapsBeforeAction(event.at)) {
+          const nextRound = Math.max(1, next.review.round);
+          next.status = "active";
+          next.activeRole = "Steward";
+          next.blockerKind = undefined;
+          next.blockerReason = undefined;
+          next.activeSummary = `Answering ${commentSummary}`;
+          effects.push({
+            kind: "start_auto_fix",
+            runId: next.id,
+            headOid: event.headOid,
+            round: nextRound,
+            findingKeys: [],
+            findings: [],
+            comments: allPending,
+          });
+        }
       } else if (mode === "observe") {
         recordObserve(
           "start_review",
@@ -1232,22 +1276,23 @@ export function reduceFactoryRun(
       next.review = {
         ...next.review,
         settled: false,
+        openBlockers: 0,
         pendingComments: [],
         addressedCommentIds: [...addressed],
         stewardPushes: next.review.stewardPushes + 1,
       };
       next.verification = undefined;
-      // An agent push clears earlier commit approvals.
+      // An agent push invalidates prior risk assessment and clears earlier commit approvals.
       if (next.seats) {
         next.seats = evaluateSeats({
           policy: next.policy,
           commitOid: event.headOid,
           changedFiles: next.changedFiles,
-          band: next.seats.band,
-          score: next.seats.score,
-          jevMissing: next.seats.jevMissing,
-          sensitiveMatches: next.seats.sensitiveMatches,
-          approvals: next.seats.approvals,
+          band: undefined,
+          score: undefined,
+          jevMissing: true,
+          sensitiveMatches: undefined,
+          approvals: [],
         });
       }
       next.stage = "verify";
@@ -1477,19 +1522,21 @@ function evaluateReadyTransitions(
       return;
     }
     if (verifierRequired && run.verification?.verifierPassed !== true) {
-      if (mode === "enforce" && checkCapsBeforeAction(at)) {
-        run.status = "active";
-        run.activeRole = "Verifier";
-        run.blockerKind = undefined;
-        run.blockerReason = undefined;
-        run.activeSummary = `Running ${run.policy.verify.commands.join(", ")}`;
-        effects.push({
-          kind: "start_verifier",
-          runId: run.id,
-          headOid: head,
-          commands: [...run.policy.verify.commands],
-          uiPaths: [...run.policy.verify.uiPaths],
-        });
+      if (mode === "enforce") {
+        if (checkCapsBeforeAction(at)) {
+          run.status = "active";
+          run.activeRole = "Verifier";
+          run.blockerKind = undefined;
+          run.blockerReason = undefined;
+          run.activeSummary = `Running ${run.policy.verify.commands.join(", ")}`;
+          effects.push({
+            kind: "start_verifier",
+            runId: run.id,
+            headOid: head,
+            commands: [...run.policy.verify.commands],
+            uiPaths: [...run.policy.verify.uiPaths],
+          });
+        }
       } else {
         run.status = "waiting";
         run.activeRole = undefined;
@@ -1532,6 +1579,14 @@ function evaluateReadyTransitions(
     const pendingCommentCount = run.review.pendingComments?.length ?? 0;
     if (run.review.settled && run.review.lastReviewedHeadOid === head && run.review.openBlockers === 0 && pendingCommentCount === 0) {
       run.stage = "land";
+    } else if (
+      run.review.lastReviewedHeadOid === head
+      || (run.status === "active" && run.activeRole === "Steward")
+      || run.review.openBlockers > 0
+      || pendingCommentCount > 0
+    ) {
+      // Do not clobber an active Steward or start a duplicate review on the same unfixed head.
+      return;
     } else if (run.review.round < run.review.maxRounds) {
       const nextRound = run.review.round + 1;
       const diffScope = nextRound === 1 ? "full_diff" : run.policy.review.laterRounds;
@@ -1572,6 +1627,21 @@ function evaluateReadyTransitions(
         run.blockerReason = undefined;
         run.activeSummary = "Waiting for review";
       }
+      return;
+    } else {
+      // All review rounds were already spent on earlier heads; escalate to Needs you instead of stalling.
+      run.review.roundCapHit = true;
+      run.status = "needs_you";
+      run.activeRole = undefined;
+      run.blockerKind = "round_cap";
+      run.blockerReason = `Round cap: ${run.review.maxRounds} rounds already used; review commit ${head.slice(0, 7)} manually`;
+      recordObserve(
+        "stop_round_cap",
+        `round_cap:${head}:exhausted`,
+        `Stop at round ${run.review.maxRounds}`,
+        run.blockerReason,
+        at,
+      );
       return;
     }
   }

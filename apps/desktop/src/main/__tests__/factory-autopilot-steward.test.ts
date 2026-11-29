@@ -268,4 +268,61 @@ describe("createFactoryAutopilotSteward (Slice 2 review & steward chain)", () =>
     expect(dispatchStewardFix).not.toHaveBeenCalled();
     expect(postUndoNote).not.toHaveBeenCalled();
   });
+
+  it("Findings 6 & 9: ingestManagedReviewFindings forwards onTransition, and failed/skipped Reviewer or Steward dispatches roll out of active", async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), "pwragent-steward-fail-"));
+    const db = StateDb.open(path.join(dir, "state.db"));
+    cleanups.push(async () => {
+      db.close();
+      await rm(dir, { recursive: true, force: true });
+    });
+
+    let clock = 1_790_000_000_000;
+    const store = new SqliteFactoryAutopilotStore(db);
+    const engine = new FactoryAutopilotEngine(store, { now: () => ++clock });
+    const projectKey = "directory:/example/aster";
+    const policy = makePolicy("enforce");
+
+    // 1. startPinnedReview returning undefined rolls run out of active into needs_you (frees concurrency slot).
+    const onTransition = vi.fn();
+    const steward = createFactoryAutopilotSteward(engine, {
+      startPinnedReview: vi.fn(async () => undefined),
+      dispatchStewardFix: vi.fn(async () => undefined),
+      onTransition,
+      now: () => ++clock,
+    });
+    const pr = engine.attachOrUpdateManualPr({
+      projectKey,
+      repository: "northwind-labs/Aster",
+      repositoryId: "repo-A",
+      prNumber: 414,
+      title: "Skipped review dispatch",
+      url: "https://github.com/northwind-labs/Aster/pull/414",
+      policy,
+      headOid: HEAD_1,
+      baseOid: BASE_OID,
+      checksState: "passed",
+    });
+    expect(pr.run.status).toBe("active");
+    await steward.handleTransition(pr);
+
+    const afterSkip = engine.readRun(projectKey, pr.run.id);
+    expect(afterSkip?.status).toBe("needs_you");
+    expect(afterSkip?.activeRole).toBeUndefined();
+    expect(afterSkip?.blockerKind).toBe("review_blocked");
+    expect(engine.readProjectSnapshot({ projectKey, policy, policyWarnings: [] }).activeRunCount).toBe(0);
+
+    // 2. ingestManagedReviewFindings with 0 findings settles review -> Land and forwards onTransition!
+    const ingested = await steward.ingestManagedReviewFindings({
+      projectKey,
+      runId: pr.run.id,
+      reviewId: "turn-review-1",
+      headOid: HEAD_1,
+      findings: [],
+      threadRef: "pwragent://thread/rev-1?backend=codex",
+    });
+    expect(ingested.run.stage).toBe("land");
+    expect(ingested.run.review.settled).toBe(true);
+    expect(onTransition).toHaveBeenCalledTimes(1);
+  });
 });

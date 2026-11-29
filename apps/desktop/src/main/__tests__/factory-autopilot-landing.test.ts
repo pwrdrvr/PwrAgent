@@ -7,7 +7,11 @@ import { defaultFactoryPolicy } from "@pwragent/owner-core/factory-policy";
 import { SqliteFactoryAutopilotStore } from "@pwragent/sqlite-storage/factory-autopilot-store";
 import type { FactoryPolicy } from "@pwragent/shared/factory-autopilot";
 import type { FactoryChangeSummary, FactoryEvidenceSnapshot } from "@pwragent/shared/factory-projection";
-import { createFactoryAutopilotLanding, type FactoryAutopilotLandingPorts } from "../factory/factory-autopilot-landing";
+import {
+  createFactoryAutopilotLanding,
+  enqueueAutopilotPullRequest,
+  type FactoryAutopilotLandingPorts,
+} from "../factory/factory-autopilot-landing";
 import { StateDb } from "../state/state-db";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -263,5 +267,68 @@ describe("createFactoryAutopilotLanding (Slice 3 seats & automatic enqueue)", ()
     expect(afterRejection?.status).toBe("needs_you");
     expect(afterRejection?.blockerKind).toBe("enqueue_failed");
     expect(afterRejection?.blockerReason).toContain("Branch protection requires review");
+  });
+
+  it("Finding 3: enqueueAutopilotPullRequest requires protected merge queue, exact headOid match, and confirmedQueue admission", async () => {
+    const mergePullRequest = vi.fn(async () => ({ queued: true as const, summary: "GitHub admitted #700 to the protected merge queue" }));
+    const makeGatePayload = (overrides: Record<string, unknown> = {}) => ({
+      data: {
+        repository: {
+          pullRequest: {
+            id: "PR_node_700",
+            state: "OPEN",
+            headRefOid: HEAD_1,
+            baseRefName: "main",
+            isMergeQueueEnabled: true,
+            mergeQueueEntry: null,
+            queueEvents: { nodes: [] },
+            commits: { nodes: [{ commit: { statusCheckRollup: { state: "SUCCESS" } } }] },
+            ...overrides,
+          },
+        },
+      },
+    });
+
+    // 1. Refuses repo without protected merge queue (never falls back to direct squash merge).
+    const noQueue = await enqueueAutopilotPullRequest({
+      run: { repository: "northwind-labs/Aster", prUrl: "https://github.com/northwind-labs/Aster/pull/700" },
+      prNumber: 700,
+      headOid: HEAD_1,
+      githubEnabled: () => true,
+      github: vi.fn(async () => makeGatePayload({ isMergeQueueEnabled: false })),
+      fetcher: { mergePullRequest },
+    });
+    expect(noQueue.status).toBe("blocked");
+    expect(noQueue.reason).toContain("merge queue");
+    expect(mergePullRequest).not.toHaveBeenCalled();
+
+    // 2. Refuses when live PR head moved away from approved headOid.
+    const movedHead = await enqueueAutopilotPullRequest({
+      run: { repository: "northwind-labs/Aster", prUrl: "https://github.com/northwind-labs/Aster/pull/700" },
+      prNumber: 700,
+      headOid: HEAD_1,
+      githubEnabled: () => true,
+      github: vi.fn(async () => makeGatePayload({ headRefOid: HEAD_2 })),
+      fetcher: { mergePullRequest },
+    });
+    expect(movedHead.status).toBe("blocked");
+    expect(movedHead.reason).toContain("head changed");
+    expect(mergePullRequest).not.toHaveBeenCalled();
+
+    // 3. Uses confirmedQueue when merge queue is enabled and head matches exact headOid.
+    const githubRead = vi.fn(async () => makeGatePayload());
+    const queued = await enqueueAutopilotPullRequest({
+      run: { repository: "northwind-labs/Aster", prUrl: "https://github.com/northwind-labs/Aster/pull/700" },
+      prNumber: 700,
+      headOid: HEAD_1,
+      githubEnabled: () => true,
+      github: githubRead,
+      fetcher: { mergePullRequest },
+    });
+    expect(queued.status).toBe("queued");
+    expect(mergePullRequest).toHaveBeenCalledTimes(1);
+    const callArg = (mergePullRequest.mock.calls[0] as unknown as [{ confirmedQueue?: unknown; method?: string }])[0];
+    expect(callArg.confirmedQueue).toBeDefined();
+    expect(callArg.method).toBe("merge");
   });
 });

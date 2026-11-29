@@ -9,6 +9,7 @@ import {
 } from "@pwragent/shared/factory-landing-risk";
 import type { FactoryRun } from "@pwragent/shared/factory-autopilot";
 import type { FactoryChangeSummary, FactoryEvidenceSnapshot } from "@pwragent/shared/factory-projection";
+import { isMergeQueueActive } from "@pwragent/shared/pr-merge-queue";
 import {
   findHandsOffMatch,
   projectAllowsForgePolling,
@@ -16,6 +17,12 @@ import {
 } from "@pwragent/shared/project-forge-automation";
 import { getProjectForgeAutomationIndex } from "../app-server/project-forge-automation-index";
 import { assertMergeNotHeld } from "../app-server/thread-dependency-merge-hold";
+import type { ForgeCiClient } from "../pr-status/forge-ci-client";
+import {
+  GITHUB_MERGE_QUEUE_GATE_QUERY,
+  parseGithubMergeQueueGate,
+} from "../pr-status/github-merge-queue";
+import type { GithubPrFetcher } from "../pr-status/github-pr-fetcher";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { createThreadDependencyStorage } from "../storage/desktop-runtime-storage";
 
@@ -65,6 +72,100 @@ export function evaluateProjectAutopilotGuards(
   }
 
   return { handsOff, mergeHeld, forgeAutomationPaused };
+}
+
+/**
+ * Admits a pull request strictly into GitHub's protected merge queue for one
+ * exact commit SHA (`expectedHeadOid`). Refuses repositories without a merge
+ * queue and refuses any PR whose head moved since approval.
+ */
+export async function enqueueAutopilotPullRequest(input: {
+  run: Pick<FactoryRun, "repository" | "prUrl">;
+  prNumber: number;
+  headOid: string;
+  githubEnabled: () => boolean;
+  github: ForgeCiClient["requestGithub"];
+  fetcher: Pick<GithubPrFetcher, "mergePullRequest">;
+  now?: () => number;
+}): Promise<{ status: "queued" | "blocked" | "already_queued"; reason?: string }> {
+  if (!input.githubEnabled()) {
+    return { status: "blocked", reason: "GitHub reads are disabled." };
+  }
+  const [owner = "", repo = ""] = input.run.repository.split("/");
+  if (!owner || !repo) {
+    return { status: "blocked", reason: `Invalid GitHub repository "${input.run.repository}".` };
+  }
+  const targetRepo = { provider: "github" as const, host: "github.com", owner, repo };
+  const readLiveGate = async (signal?: AbortSignal) => {
+    const response = await input.github(
+      targetRepo,
+      {
+        path: "",
+        graphql: true,
+        body: {
+          query: GITHUB_MERGE_QUEUE_GATE_QUERY,
+          variables: { owner, repo, number: input.prNumber },
+        },
+      },
+      signal,
+    ) as { data?: unknown };
+    return parseGithubMergeQueueGate(response?.data);
+  };
+
+  const initialGate = await readLiveGate();
+  if (!initialGate.open) {
+    return { status: "blocked", reason: `Pull request #${input.prNumber} is no longer open.` };
+  }
+  if (!initialGate.required) {
+    return {
+      status: "blocked",
+      reason: `Base branch ${initialGate.baseRef ?? "target"} does not require a protected GitHub merge queue.`,
+    };
+  }
+  if (!initialGate.headSha || initialGate.headSha.toLowerCase() !== input.headOid.toLowerCase()) {
+    return {
+      status: "blocked",
+      reason: `Pull request head changed before enqueue (expected ${input.headOid.slice(0, 7)}, observed ${initialGate.headSha?.slice(0, 7) ?? "unknown"}).`,
+    };
+  }
+  if (isMergeQueueActive(initialGate.status)) {
+    return { status: "already_queued" };
+  }
+
+  const prUrl = input.run.prUrl || `https://github.com/${owner}/${repo}/pull/${input.prNumber}`;
+  const now = input.now ?? Date.now;
+  const result = await input.fetcher.mergePullRequest({
+    pullRequest: prUrl,
+    method: "merge",
+    deadlineAt: now() + 30_000,
+    confirmedQueue: {
+      stackRead: input.github,
+      refresh: async (signal) => {
+        const freshGate = await readLiveGate(signal);
+        if (!freshGate.open) {
+          throw new Error(`Pull request #${input.prNumber} is no longer open.`);
+        }
+        if (!freshGate.required) {
+          throw new Error(`Base branch ${freshGate.baseRef ?? "target"} does not require a protected GitHub merge queue.`);
+        }
+        if (!freshGate.headSha || freshGate.headSha.toLowerCase() !== input.headOid.toLowerCase()) {
+          throw new Error(`Pull request head changed during merge-queue preflight (expected ${input.headOid.slice(0, 7)}).`);
+        }
+        return {
+          gate: freshGate,
+          beforeEnqueue: () => {},
+        };
+      },
+    },
+  });
+
+  if (result.queued) {
+    return { status: "queued" };
+  }
+  return {
+    status: "blocked",
+    reason: result.summary || "Pull request was not admitted to a protected GitHub merge queue.",
+  };
 }
 
 export interface FactoryAutopilotLandingPorts {

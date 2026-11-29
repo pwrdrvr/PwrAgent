@@ -21,6 +21,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_factory_autopilot_runs_source
   ON factory_autopilot_runs(project_key, source_key);
 CREATE INDEX IF NOT EXISTS idx_factory_autopilot_runs_project
   ON factory_autopilot_runs(project_key, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_factory_autopilot_runs_pr
+  ON factory_autopilot_runs(pr_number, updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS factory_autopilot_observe_ledger (
   entry_id TEXT PRIMARY KEY NOT NULL,
@@ -66,6 +68,16 @@ export class SqliteFactoryAutopilotStore implements FactoryAutopilotStore {
       ORDER BY updated_at DESC, created_at DESC
       LIMIT ?
     `).all(projectKey, limit) as Array<{ run_json: string }>;
+    return rows.map((row) => JSON.parse(row.run_json) as FactoryRun);
+  }
+
+  listRunsByPrNumber(prNumber: number, limit = 50): FactoryRun[] {
+    const rows = this.state.raw.prepare(`
+      SELECT run_json FROM factory_autopilot_runs
+      WHERE pr_number = ?
+      ORDER BY updated_at DESC, created_at DESC
+      LIMIT ?
+    `).all(prNumber, limit) as Array<{ run_json: string }>;
     return rows.map((row) => JSON.parse(row.run_json) as FactoryRun);
   }
 

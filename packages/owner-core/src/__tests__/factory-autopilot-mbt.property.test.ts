@@ -38,6 +38,14 @@ class InMemoryFactoryAutopilotStore implements FactoryAutopilotStore {
       .map((run) => structuredClone(run));
   }
 
+  listRunsByPrNumber(prNumber: number, limit = 50): FactoryRun[] {
+    return [...this.runs.values()]
+      .filter((run) => run.prNumber === prNumber)
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .slice(0, limit)
+      .map((run) => structuredClone(run));
+  }
+
   saveRunAndObserveEntries(
     previousRevision: number | undefined,
     nextRun: FactoryRun,
@@ -655,5 +663,188 @@ describe("FactoryAutopilotEngine wide model-based bug hunt", () => {
         { kind: "review_completed", headIdx: 0, reviewId: "r1", blockers: 0, spendUsd: 0 },
       ],
     });
+  });
+
+  // Review findings 1, 2, 7, 8 regression tests:
+  it("Finding 1: spend and concurrency cap pauses are never overwritten by else branches in enforce mode", () => {
+    const base = makePolicy("enforce", true);
+    const cappedPolicy: FactoryPolicy = {
+      ...base,
+      autopilot: { ...base.autopilot, dailySpendUsd: 5, maxConcurrentRuns: 1 },
+    };
+
+    // (a) spec_approved at spend cap stays needs_you/spend_cap.
+    const storeA = new InMemoryFactoryAutopilotStore();
+    let clock = Date.UTC(2026, 10, 28, 12, 0, 0);
+    const engA = new FactoryAutopilotEngine(storeA, { now: () => ++clock });
+    // Burn $5 spend on an existing PR run so daily cap is reached.
+    const spender = engA.attachOrUpdateManualPr({
+      projectKey: PROJECT_KEY, repository: REPOSITORY, repositoryId: REPO_ID,
+      prNumber: 901, title: "Spender", url: "https://github.com/org/repo/pull/901",
+      policy: cappedPolicy, headOid: HEADS[0], baseOid: BASE_OID, checksState: "passed",
+    });
+    engA.applyEvent(PROJECT_KEY, spender.run.id, {
+      kind: "verifier_completed", headOid: HEADS[0], passed: true,
+      artifacts: [], detail: "ok", spendUsd: 5, at: ++clock,
+    });
+
+    const specRun = engA.startIssueRun({
+      projectKey: PROJECT_KEY, repository: REPOSITORY,
+      source: { kind: "issue", workItem: { provider: "linear", id: "PWR-CAP" }, referenceLabel: "PWR-CAP" },
+      title: "Cap test", policy: cappedPolicy,
+    });
+    engA.applyEvent(PROJECT_KEY, specRun.run.id, {
+      kind: "triage_completed",
+      result: {
+        route: "agent-ready", rawRoute: "agent-ready", kind: "feature", sensitive: "none",
+        specNeeded: 0.9, duplicateOf: "none", overriddenBySensitive: false, probabilities: {}, candidates: [], triagedAt: ++clock,
+      },
+      at: ++clock,
+    });
+    const specApproved = engA.applyEvent(PROJECT_KEY, specRun.run.id, {
+      kind: "spec_approved", actor: "alice", actorKind: "human", at: ++clock,
+    });
+    expect(specApproved.run.status).toBe("needs_you");
+    expect(specApproved.run.blockerKind).toBe("spend_cap");
+
+    // (b) verify with verify.commands at spend cap stays needs_you/spend_cap.
+    const prVerify = engA.attachOrUpdateManualPr({
+      projectKey: PROJECT_KEY, repository: REPOSITORY, repositoryId: REPO_ID,
+      prNumber: 902, title: "Verify cap", url: "https://github.com/org/repo/pull/902",
+      policy: cappedPolicy, headOid: HEADS[0], baseOid: BASE_OID, checksState: "passed",
+    });
+    expect(prVerify.run.status).toBe("needs_you");
+    expect(prVerify.run.blockerKind).toBe("spend_cap");
+
+    // (c) review_completed with blockers and review_comments_observed at spend cap stay needs_you/spend_cap.
+    const noVerifyPolicy: FactoryPolicy = { ...cappedPolicy, verify: { commands: [], uiPaths: [] } };
+    const prRev = engA.attachOrUpdateManualPr({
+      projectKey: PROJECT_KEY, repository: REPOSITORY, repositoryId: REPO_ID,
+      prNumber: 903, title: "Review cap", url: "https://github.com/org/repo/pull/903",
+      policy: noVerifyPolicy, headOid: HEADS[0], baseOid: BASE_OID, checksState: "passed",
+    });
+    const revBlocker = engA.applyEvent(PROJECT_KEY, prRev.run.id, {
+      kind: "review_completed", headOid: HEADS[0], reviewId: "rev-cap-1",
+      findings: [{ path: "src/a.ts", line: 10, severity: "blocker", summary: "Fix bug" }],
+      at: ++clock,
+    });
+    expect(revBlocker.run.status).toBe("needs_you");
+    expect(revBlocker.run.blockerKind).toBe("spend_cap");
+
+    const revComment = engA.applyEvent(PROJECT_KEY, prRev.run.id, {
+      kind: "review_comments_observed", headOid: HEADS[0],
+      comments: [{ id: "c-cap", author: "bob", authorKind: "human", body: "Please update", createdAt: ++clock }],
+      at: ++clock,
+    });
+    expect(revComment.run.status).toBe("needs_you");
+    expect(revComment.run.blockerKind).toBe("spend_cap");
+  });
+
+  it("Finding 2: new head commits reset prior low-risk assessment and require fresh seat evaluation", () => {
+    const store = new InMemoryFactoryAutopilotStore();
+    let clock = Date.UTC(2026, 10, 28, 12, 0, 0);
+    const engine = new FactoryAutopilotEngine(store, { now: () => ++clock });
+    const policy = makePolicy("enforce", false);
+
+    const pr = engine.attachOrUpdateManualPr({
+      projectKey: PROJECT_KEY, repository: REPOSITORY, repositoryId: REPO_ID,
+      prNumber: 910, title: "Seat reset on head push", url: "https://github.com/org/repo/pull/910",
+      policy, headOid: HEADS[0], baseOid: BASE_OID, checksState: "passed",
+    });
+    // Assess commit A as low risk (0 seats).
+    engine.applyEvent(PROJECT_KEY, pr.run.id, {
+      kind: "risk_assessed", commitOid: HEADS[0], changedFiles: ["src/util.ts"],
+      band: "low", score: 0.8, jevMissing: false, at: ++clock,
+    });
+
+    // Push new commit B via pr_observed -> MUST invalidate low-risk band & force strict unassessed seat policy.
+    const moved = engine.applyEvent(PROJECT_KEY, pr.run.id, {
+      kind: "pr_observed", prNumber: 910, prUrl: "https://github.com/org/repo/pull/910",
+      headOid: HEADS[1], baseOid: BASE_OID, checksState: "passed",
+      changedFiles: ["src/auth/oauth.ts"], at: ++clock,
+    });
+    expect(moved.run.seats?.commitOid).toBe(HEADS[1]);
+    expect(moved.run.seats?.band).toBeUndefined();
+    expect(moved.run.seats?.jevMissing).toBe(true);
+    expect(moved.run.seats?.requiredSeats).toBe(2);
+    expect(moved.run.seats?.satisfied).toBe(false);
+
+    // Settling review on commit B MUST NOT enqueue without fresh risk_assessed + human seats.
+    const settled = engine.applyEvent(PROJECT_KEY, pr.run.id, {
+      kind: "review_completed", headOid: HEADS[1], reviewId: "rev-b", findings: [], at: ++clock,
+    });
+    expect(settled.effects.some((e) => e.kind === "enqueue")).toBe(false);
+    expect(settled.run.status).toBe("needs_you");
+    expect(settled.run.blockerKind).toBe("seats_needed");
+  });
+
+  it("Finding 7: same-head polls never clobber active Steward and exhausted review rounds escalate to round_cap", () => {
+    const store = new InMemoryFactoryAutopilotStore();
+    let clock = Date.UTC(2026, 10, 28, 12, 0, 0);
+    const engine = new FactoryAutopilotEngine(store, { now: () => ++clock });
+    const policy: FactoryPolicy = { ...makePolicy("enforce", false), review: { maxRounds: 2, laterRounds: "new_diff" } };
+
+    const pr = engine.attachOrUpdateManualPr({
+      projectKey: PROJECT_KEY, repository: REPOSITORY, repositoryId: REPO_ID,
+      prNumber: 920, title: "Steward & round cap", url: "https://github.com/org/repo/pull/920",
+      policy, headOid: HEADS[0], baseOid: BASE_OID, checksState: "passed",
+    });
+    // Round 1 finds a blocker -> Steward becomes active.
+    const r1 = engine.applyEvent(PROJECT_KEY, pr.run.id, {
+      kind: "review_completed", headOid: HEADS[0], reviewId: "r1",
+      findings: [{ path: "src/a.ts", line: 10, severity: "blocker", summary: "Fix bug" }], at: ++clock,
+    });
+    expect(r1.run.status).toBe("active");
+    expect(r1.run.activeRole).toBe("Steward");
+
+    // Same-head PR poll arrives while Steward is working -> MUST NOT clobber Steward or emit start_review!
+    const poll = engine.applyEvent(PROJECT_KEY, pr.run.id, {
+      kind: "pr_observed", prNumber: 920, prUrl: "https://github.com/org/repo/pull/920",
+      headOid: HEADS[0], baseOid: BASE_OID, checksState: "passed", at: ++clock,
+    });
+    expect(poll.run.activeRole).toBe("Steward");
+    expect(poll.effects.some((e) => e.kind === "start_review")).toBe(false);
+
+    // Steward pushes HEADS[1] -> Round 2 settles cleanly (round === maxRounds === 2, roundCapHit === false).
+    engine.applyEvent(PROJECT_KEY, pr.run.id, {
+      kind: "steward_pushed", previousHeadOid: HEADS[0], headOid: HEADS[1], summary: "Fixed", at: ++clock,
+    });
+    engine.applyEvent(PROJECT_KEY, pr.run.id, {
+      kind: "pr_observed", prNumber: 920, prUrl: "https://github.com/org/repo/pull/920",
+      headOid: HEADS[1], baseOid: BASE_OID, checksState: "passed", at: ++clock,
+    });
+    engine.applyEvent(PROJECT_KEY, pr.run.id, {
+      kind: "review_completed", headOid: HEADS[1], reviewId: "r2", findings: [], at: ++clock,
+    });
+
+    // Now a 3rd commit HEADS[2] is pushed and checks pass -> round === maxRounds MUST escalate to round_cap, not stall!
+    const afterPush3 = engine.applyEvent(PROJECT_KEY, pr.run.id, {
+      kind: "pr_observed", prNumber: 920, prUrl: "https://github.com/org/repo/pull/920",
+      headOid: HEADS[2], baseOid: BASE_OID, checksState: "passed", at: ++clock,
+    });
+    expect(afterPush3.run.status).toBe("needs_you");
+    expect(afterPush3.run.blockerKind).toBe("round_cap");
+    expect(afterPush3.run.review.roundCapHit).toBe(true);
+  });
+
+  it("Finding 8: pr_observed merge never emits run_post_merge on paused or taken-over runs", () => {
+    for (const stopEvent of ["pause", "take_over"] as const) {
+      const store = new InMemoryFactoryAutopilotStore();
+      let clock = Date.UTC(2026, 10, 28, 12, 0, 0);
+      const engine = new FactoryAutopilotEngine(store, { now: () => ++clock });
+      const policy = makePolicy("enforce", false);
+      const pr = engine.attachOrUpdateManualPr({
+        projectKey: PROJECT_KEY, repository: REPOSITORY, repositoryId: REPO_ID,
+        prNumber: 930, title: "Manual merge after stop", url: "https://github.com/org/repo/pull/930",
+        policy, headOid: HEADS[0], baseOid: BASE_OID, checksState: "passed",
+      });
+      engine.applyEvent(PROJECT_KEY, pr.run.id, { kind: stopEvent, at: ++clock });
+      const merged = engine.applyEvent(PROJECT_KEY, pr.run.id, {
+        kind: "pr_observed", prNumber: 930, prUrl: "https://github.com/org/repo/pull/930",
+        headOid: HEADS[0], baseOid: BASE_OID, mergeCommitOid: MERGE_OID, lifecycle: "merged", at: ++clock,
+      });
+      expect(merged.run.status).toBe("completed");
+      expect(merged.effects.some((e) => e.kind === "run_post_merge")).toBe(false);
+    }
   });
 });

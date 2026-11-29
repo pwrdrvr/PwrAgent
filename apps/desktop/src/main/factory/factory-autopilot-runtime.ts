@@ -7,12 +7,14 @@ import {
 import { collectIntakeItems } from "@pwragent/owner-core/factory-autopilot-triage";
 import { validateVerificationArtifacts } from "@pwragent/owner-core/factory-autopilot-execution";
 import { defaultFactoryPolicy, parseFactoryPolicy, type ParsedFactoryPolicy } from "@pwragent/owner-core/factory-policy";
+import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type {
   FactoryAutopilotCommand,
   FactoryAutopilotProjectSnapshot,
   FactoryAutopilotSyncPrInput,
   FactoryPolicy,
   FactoryReviewComment,
+  FactoryRun,
 } from "@pwragent/shared/factory-autopilot";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { runGitCommand } from "../app-server/git-executable";
@@ -106,13 +108,24 @@ async function resolveDefaultBranchTip(projectDir: string): Promise<{ ref: strin
   return undefined;
 }
 
+export interface FactoryAutopilotGuardLookup {
+  projectKey: string;
+  repository?: string;
+  prUrl?: string;
+  threadId?: string;
+}
+
 export interface FactoryAutopilotRuntimeOptions {
   store?: FactoryAutopilotStore;
   leaseHeld(): boolean;
   resolveProjectDir?: (projectKey: string) => Promise<string | undefined>;
   policyReader?: DefaultBranchPolicyReader;
-  readGuards?: (projectKey: string) => Promise<Partial<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>>;
+  readGuards?: (
+    lookup: FactoryAutopilotGuardLookup,
+  ) => Promise<Partial<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>>
+    | Partial<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>;
   onTransition?: (result: FactoryAutopilotTransitionResult) => void | Promise<void>;
+  onError?: (message: string, details?: Record<string, unknown>) => void;
   now?: () => number;
 }
 
@@ -584,9 +597,28 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     });
   }
 
+  async function readGuardsForContext(lookup: FactoryAutopilotGuardLookup) {
+    if (!options.readGuards) return undefined;
+    return await options.readGuards(lookup);
+  }
+
+  function extractRunThreadId(run: FactoryRun | undefined): string | undefined {
+    const ref = run?.threads.builder ?? run?.threads.steward;
+    if (!ref) return undefined;
+    return parseThreadUrl(ref)?.threadId;
+  }
+
   async function command(rawRequest: unknown): Promise<unknown> {
     const parsed = parseCommand(rawRequest);
-    const guards = options.readGuards ? await options.readGuards(parsed.projectKey) : undefined;
+    const existingRun = "runId" in parsed && parsed.runId
+      ? engine.readRun(parsed.projectKey, parsed.runId)
+      : undefined;
+    const guards = await readGuardsForContext({
+      projectKey: parsed.projectKey,
+      repository: existingRun?.repository ?? ("repository" in parsed ? parsed.repository : undefined),
+      prUrl: existingRun?.prUrl ?? ("url" in parsed ? parsed.url : undefined),
+      threadId: extractRunThreadId(existingRun),
+    });
 
     switch (parsed.action) {
       case "snapshot":
@@ -598,13 +630,20 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         knownProjects.set(parsed.projectKey, { repository: parsed.repository });
         for (const pr of parsed.pullRequests) {
           if (pr.firstParty === false) continue;
+          const existingPrRun = engine.listRuns(parsed.projectKey, 200).find((r) => r.prNumber === pr.prNumber);
+          const prGuards = await readGuardsForContext({
+            projectKey: parsed.projectKey,
+            repository: parsed.repository,
+            prUrl: pr.url,
+            threadId: extractRunThreadId(existingPrRun),
+          });
           const transition = engine.attachOrUpdateManualPr({
             projectKey: parsed.projectKey,
             repository: parsed.repository,
             repositoryId: parsed.repositoryId,
             policy,
             ...pr,
-            guards,
+            guards: prGuards,
           });
           if (transition.changed) await options.onTransition?.(transition);
         }
@@ -892,27 +931,59 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     const checksState = mapCheckState(pr.checkState);
     const reviewDecision = mapReviewDecision(pr.reviewState);
     const queuedInMergeQueue = event.changed.mergeQueueState?.to === "queued" || pr.mergeQueue?.state === "queued";
-    for (const [projectKey] of knownProjects) {
-      const runs = store.listRuns(projectKey, 100);
-      for (const run of runs) {
+
+    // Discover matching runs directly from SQLite so live PR events work immediately
+    // after desktop or Outpost restart even before any project command has run.
+    const candidateRuns: FactoryRun[] = store.listRunsByPrNumber
+      ? store.listRunsByPrNumber(prNumber, 50)
+      : [...knownProjects.keys()].flatMap((projectKey) =>
+        store.listRuns(projectKey, 100).filter((run) => run.prNumber === prNumber));
+
+    if (candidateRuns.length === 0) return;
+
+    void (async () => {
+      for (const run of candidateRuns) {
         if (run.prNumber !== prNumber) continue;
         if (run.prUrl && event.url && run.prUrl.toLowerCase() !== event.url.toLowerCase()) continue;
-        const transition = engine.applyEvent(projectKey, run.id, {
-          kind: "pr_observed",
-          prNumber,
-          prUrl: event.url || run.prUrl || "",
-          title: event.title || pr.title || run.title,
-          headOid: event.headSha || pr.headSha || run.headOid,
-          baseOid: pr.baseSha || run.baseOid,
-          lifecycle,
-          checksState,
-          reviewDecision,
-          queuedInMergeQueue,
-          at: now(),
-        });
-        if (transition.changed) void Promise.resolve(options.onTransition?.(transition));
+        knownProjects.set(run.projectKey, { repository: run.repository });
+        try {
+          const runGuards = await readGuardsForContext({
+            projectKey: run.projectKey,
+            repository: run.repository,
+            prUrl: event.url || run.prUrl,
+            threadId: extractRunThreadId(run),
+          });
+          const transition = engine.applyEvent(run.projectKey, run.id, {
+            kind: "pr_observed",
+            prNumber,
+            prUrl: event.url || run.prUrl || "",
+            title: event.title || pr.title || run.title,
+            headOid: event.headSha || pr.headSha || run.headOid,
+            baseOid: pr.baseSha || run.baseOid,
+            lifecycle,
+            checksState,
+            reviewDecision,
+            queuedInMergeQueue,
+            at: now(),
+          }, runGuards);
+          if (transition.changed) {
+            await options.onTransition?.(transition);
+          }
+        } catch (error) {
+          options.onError?.("Factory Autopilot failed to observe PR status transition", {
+            projectKey: run.projectKey,
+            runId: run.id,
+            prNumber,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
       }
-    }
+    })().catch((error) => {
+      options.onError?.("Factory Autopilot PR status observer failed", {
+        prNumber,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
   }
 
   return { command, observePrStatusTransition, readPolicy, engine };

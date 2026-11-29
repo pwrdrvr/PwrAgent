@@ -1,8 +1,13 @@
 import { factoryAdmissionSubject } from "@pwragent/owner-core/factory-admission";
+import { buildThreadUrl, parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import { createFactoryOperatorCommands, lazyFactoryCommand } from "./factory/factory-operator-commands";
 import { createOwnerFactoryAutopilot } from "./factory/factory-autopilot-runtime";
 import { createFactoryAutopilotExecution } from "./factory/factory-autopilot-execution";
-import { createFactoryAutopilotLanding, evaluateProjectAutopilotGuards } from "./factory/factory-autopilot-landing";
+import {
+  createFactoryAutopilotLanding,
+  enqueueAutopilotPullRequest,
+  evaluateProjectAutopilotGuards,
+} from "./factory/factory-autopilot-landing";
 import {
   appendProjectChangelogFile,
   createFactoryAutopilotPostMerge,
@@ -614,15 +619,17 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   let factoryAutopilotLandingRef: ReturnType<typeof createFactoryAutopilotLanding> | undefined;
   let factoryAutopilotExecutionRef: ReturnType<typeof createFactoryAutopilotExecution> | undefined;
   let factoryAutopilotPostMergeRef: ReturnType<typeof createFactoryAutopilotPostMerge> | undefined;
+  const dispatchAutopilotTransition = async (transition: Parameters<NonNullable<typeof factoryAutopilotExecutionRef>["handleTransition"]>[0]) => {
+    await factoryAutopilotExecutionRef?.handleTransition(transition);
+    await factoryAutopilotStewardRef?.handleTransition(transition);
+    await factoryAutopilotLandingRef?.handleTransition(transition);
+    await factoryAutopilotPostMergeRef?.handleTransition(transition);
+  };
   const factoryAutopilot = factoryOperator ? createOwnerFactoryAutopilot({
     leaseHeld: () => federationLease.snapshot().leaseHeld,
-    readGuards: async (projectKey) => evaluateProjectAutopilotGuards({ projectKey }),
-    onTransition: async (transition) => {
-      await factoryAutopilotExecutionRef?.handleTransition(transition);
-      await factoryAutopilotStewardRef?.handleTransition(transition);
-      await factoryAutopilotLandingRef?.handleTransition(transition);
-      await factoryAutopilotPostMergeRef?.handleTransition(transition);
-    },
+    readGuards: async (lookup) => evaluateProjectAutopilotGuards(lookup),
+    onTransition: dispatchAutopilotTransition,
+    onError: (message, details) => mainLog.warn(message, details),
   }) : undefined;
   if (factoryAutopilot) {
     factoryAutopilotPostMergeRef = createFactoryAutopilotPostMerge(factoryAutopilot.engine, {
@@ -680,7 +687,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           origin: "automation",
           messageOrigin: { kind: "automation" },
         });
-        return { threadId: started.threadId, threadRef: `thread/${started.threadId}` };
+        return { threadId: started.threadId, threadRef: buildThreadUrl({ threadId: started.threadId, backend: "codex" }) };
       },
       admitWorktreeBuilder: async ({ run, brief }) => {
         const projectDir = run.projectKey.startsWith("directory:")
@@ -728,7 +735,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         }
         return {
           threadId: started.threadId,
-          threadRef: `thread/${started.threadId}`,
+          threadRef: buildThreadUrl({ threadId: started.threadId, backend: "codex" }),
           worktreePath,
           approvalId,
         };
@@ -752,8 +759,9 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           origin: "automation",
           messageOrigin: { kind: "automation" },
         });
-        return { threadId: started.threadId, threadRef: `thread/${started.threadId}` };
+        return { threadId: started.threadId, threadRef: buildThreadUrl({ threadId: started.threadId, backend: "codex" }) };
       },
+      onTransition: dispatchAutopilotTransition,
       onError: (message, details) => mainLog.warn(message, details),
     });
     factoryAutopilotLandingRef = createFactoryAutopilotLanding(factoryAutopilot.engine, {
@@ -761,21 +769,17 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         projectKey: run.projectKey,
         repository: run.repository,
         prUrl: run.prUrl,
-        threadId: run.threads.builder?.split("thread/")[1]?.split("?")[0],
+        threadId: parseThreadUrl(run.threads.builder ?? run.threads.steward ?? "")?.threadId,
       }),
-      enqueuePullRequest: async ({ run, prNumber }) => {
-        if (!settings.isForgeEnabled("github")) {
-          return { status: "blocked", reason: "GitHub reads are disabled." };
-        }
-        const prUrl = run.prUrl || `https://github.com/${run.repository}/pull/${prNumber}`;
-        const fetcher = new GithubPrFetcher();
-        await fetcher.mergePullRequest({
-          pullRequest: prUrl,
-          method: "squash",
-          deadlineAt: Date.now() + 30_000,
-        });
-        return { status: "queued" };
-      },
+      enqueuePullRequest: async ({ run, prNumber, headOid }) =>
+        await enqueueAutopilotPullRequest({
+          run,
+          prNumber,
+          headOid,
+          githubEnabled: () => settings.isForgeEnabled("github"),
+          github: (...args) => service.getForgeCiClient().requestGithub(...args),
+          fetcher: new GithubPrFetcher(),
+        }),
       onError: (message, details) => mainLog.warn(message, details),
     });
     factoryAutopilotStewardRef = createFactoryAutopilotSteward(factoryAutopilot.engine, {
@@ -786,7 +790,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           : "";
         if (!projectDir) return undefined;
         let hostThreadRef = run.threads.builder ?? run.threads.steward ?? run.threads.reviewer;
-        let threadId = hostThreadRef?.split("thread/")[1]?.split("?")[0];
+        let threadId = hostThreadRef ? parseThreadUrl(hostThreadRef)?.threadId : undefined;
         if (!threadId) {
           const started = await registry.startThread({
             backend: "codex",
@@ -795,19 +799,77 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
             workMode: "local",
           });
           threadId = started.threadId;
-          hostThreadRef = `thread/${started.threadId}`;
+          hostThreadRef = buildThreadUrl({ threadId: started.threadId, backend: "codex" });
         }
+        const hostThreadId = threadId;
+        const baseBranch = run.policy.source.ref
+          .replace(/^refs\/remotes\/origin\//, "")
+          .replace(/^refs\/heads\//, "")
+          || "main";
         const reviewId = `autopilot:${run.id}:${scope.headCommitOid.slice(0, 7)}:r${scope.round}`;
-        const response = await registry.startPinnedManagedBranchReview(threadId, {
+        const response = await registry.startPinnedManagedBranchReview(hostThreadId, {
           id: reviewId,
           context: {
             workspacePath: projectDir,
-            baseBranch: "main",
+            baseBranch,
             baseCommit: scope.baseCommitOid,
             headCommit: scope.headCommitOid,
           },
           beforeTurn: async () => {},
-          observe: (_reviewerThreadId, _turnId, _result) => {},
+          observe: (reviewerThreadId, turnId, result) => {
+            if (!result) return;
+            const reviewerRef = reviewerThreadId
+              ? buildThreadUrl({ threadId: reviewerThreadId, backend: "codex" })
+              : hostThreadRef;
+            void (async () => {
+              if (result === "failed" || result === "cancelled") {
+                await factoryAutopilotStewardRef?.recordReviewFailure({
+                  projectKey: run.projectKey,
+                  runId: run.id,
+                  reason: `Pinned managed review ${result}.`,
+                });
+                return;
+              }
+              if (result === "inconclusive") {
+                await factoryAutopilotStewardRef?.recordReviewFailure({
+                  projectKey: run.projectKey,
+                  runId: run.id,
+                  reason: "Pinned managed review returned an inconclusive verdict.",
+                });
+                return;
+              }
+              const overlay = await getDesktopOverlayStore().getThreadOverlayState({
+                backend: "codex",
+                threadId: hostThreadId,
+              });
+              const entry = overlay?.managedReviewEntries?.find((item) => item.id === `managed-review:${turnId}:result`);
+              const rawFindings = entry?.output?.findings ?? [];
+              const findings = result === "findings" && rawFindings.length === 0
+                ? [{
+                    title: "Managed review reported findings",
+                    body: entry?.output?.overall_explanation || "Inspect the review thread for details.",
+                    confidence_score: 1,
+                    priority: 1,
+                    code_location: { absolute_file_path: "", line_range: { start: 0, end: 0 } },
+                  }]
+                : rawFindings;
+              await factoryAutopilotStewardRef?.ingestManagedReviewFindings({
+                projectKey: run.projectKey,
+                runId: run.id,
+                reviewId: turnId || reviewId,
+                headOid: scope.headCommitOid,
+                findings,
+                threadRef: reviewerRef,
+              });
+            })().catch((error) => {
+              mainLog.warn("Factory Autopilot failed to ingest pinned managed review verdict", {
+                runId: run.id,
+                turnId,
+                result,
+                error: error instanceof Error ? error.message : String(error),
+              });
+            });
+          },
         });
         return { reviewId: response.turnId || reviewId, threadRef: hostThreadRef };
       },
@@ -816,7 +878,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           ? run.projectKey.slice("directory:".length)
           : "";
         let targetRef = run.threads.steward ?? run.threads.builder;
-        let threadId = targetRef?.split("thread/")[1]?.split("?")[0];
+        let threadId = targetRef ? parseThreadUrl(targetRef)?.threadId : undefined;
         if (!threadId) {
           if (!projectDir) return undefined;
           const started = await registry.startThread({
@@ -827,7 +889,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
             requiredWorkMode: "worktree",
           });
           threadId = started.threadId;
-          targetRef = `thread/${started.threadId}`;
+          targetRef = buildThreadUrl({ threadId: started.threadId, backend: "codex" });
         }
         const submitted = await registry.submitTurnIfIdle({
           backend: "codex",
@@ -840,6 +902,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           ? { threadRef: targetRef, turnId: submitted.turnId }
           : undefined;
       },
+      onTransition: dispatchAutopilotTransition,
       onError: (message, details) => mainLog.warn(message, details),
     });
     service.onPrStatusTransition((event) => factoryAutopilot.observePrStatusTransition(event));
