@@ -301,13 +301,18 @@ it.each(restackCases)("recovers a committed restack with $0", async (scenario) =
   const primary = path.join(sandbox, "primary");
   const linked = path.join(sandbox, scenario === "line break" ? "linked\nworktree" : "linked");
   await init(primary);
+  // Replay creates a commit in a separate Git process. Give the fixture
+  // its own identity and forbid Git from deriving it from the machine.
+  await runIsolatedGit(primary, ["config", "--local", "user.useConfigOnly", "true"]);
+  await runIsolatedGit(primary, ["config", "--local", "user.name", "Fixture"]);
+  await runIsolatedGit(primary, ["config", "--local", "user.email", "fixture@example.invalid"]);
   const commonDir = path.join(primary, ".git");
   const base = (await runIsolatedGit(primary, ["rev-parse", "HEAD"])).stdout.trim();
   await runIsolatedGit(primary, ["worktree", "add", "--quiet", linked, "fixture-layer"]);
   const commitFile = async (cwd: string, file: string) => {
     await writeFile(path.join(cwd, file), file);
     await runIsolatedGit(cwd, ["add", file]);
-    await runIsolatedGit(cwd, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", file]);
+    await runIsolatedGit(cwd, ["commit", "-m", file]);
   };
   await commitFile(linked, "layer.txt");
   await commitFile(primary, "trunk.txt");
