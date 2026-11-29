@@ -49158,6 +49158,19 @@ button.details-row {
   color: var(--status-error);
 }
 
+.composer__queued--unavailable {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.composer__queued--unavailable.composer__queued--failed {
+  border-color: var(--danger-border);
+  background: color-mix(in srgb, var(--danger-soft) 40%, var(--bg-panel-elevated));
+}
+
+.composer__queued--unavailable.composer__queued--failed .composer__queued-label {
+  color: var(--danger-text);
+}
+
 /* A paused row is in the band but out of line. A dashed edge marks it rather
    than a new color: the band already spends danger on held rows and the
    accent on scheduled ones. */
@@ -49229,6 +49242,20 @@ button.details-row {
   line-height: 1.35;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.composer__queued-text--wrap {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.composer__queued-note {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 .composer__queued-error {
