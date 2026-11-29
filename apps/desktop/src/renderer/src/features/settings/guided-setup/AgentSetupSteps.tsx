@@ -406,9 +406,11 @@ export function useAgentDiscovery(params: {
   const [acpEntries, setAcpEntries] = useState<AcpAgentSettingsEntry[]>(
     () => [...(params.initialAcpEntries ?? [])],
   );
-  const [claude, setClaude] = useState<ClaudeInstallation | undefined>(
-    () => params.initialBackends?.find((backend) => backend.kind === "claude")?.claude,
+  const [backends, setBackends] = useState<readonly BackendSummary[]>(
+    () => params.initialBackends ?? [],
   );
+  const claude = backends.find((backend) => backend.kind === "claude")?.claude;
+  const codexBackend = backends.find((backend) => backend.kind === "codex");
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string>();
   const cachedReadStarted = useRef(false);
@@ -429,9 +431,7 @@ export function useAgentDiscovery(params: {
   const readBackends = useCallback(async (): Promise<void> => {
     if (!desktopApi?.listBackends) return;
     const result = await desktopApi.listBackends({ includeUnavailable: true });
-    setClaude(
-      result.backends.find((backend) => backend.kind === "claude")?.claude,
-    );
+    setBackends(result.backends);
     window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
   }, [desktopApi]);
 
@@ -480,6 +480,7 @@ export function useAgentDiscovery(params: {
     acpEntries,
     setAcpEntries,
     claude,
+    codexBackend,
     readBackends,
     refresh,
     refreshing,
@@ -1030,7 +1031,10 @@ export function AgentReviewStep(props: {
   const rows = AGENT_TABS.map((id) => {
     const status = id === "codex"
       ? snapshot
-        ? codexSetupStatus({ codex: snapshot.models.codex })
+        ? codexSetupStatus({
+            codex: snapshot.models.codex,
+            backend: props.discovery.codexBackend,
+          })
         : undefined
       : id === "claude"
         ? claudeSetupStatus(props.discovery.claude)
