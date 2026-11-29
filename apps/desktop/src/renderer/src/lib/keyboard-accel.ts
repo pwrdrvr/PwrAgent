@@ -109,6 +109,14 @@ export function matchLayoutChord(
 }
 
 /**
+ * Whether a keydown presses Toggle Terminal (⌃` by default). It fires in a
+ * field too: focus is usually in the composer, or in the terminal itself.
+ */
+export function matchTerminalChord(event: KeyboardEvent): boolean {
+  return keydownMatchesAction(event, "layout.toggle_terminal", isEditableTarget(event));
+}
+
+/**
  * Classify a keydown as a history-navigation chord, or `null`. The defaults
  * are ⌘[ / ⌘] (the universal browser binding) and Alt+← / Alt+→ (the
  * Windows/Linux browser convention).

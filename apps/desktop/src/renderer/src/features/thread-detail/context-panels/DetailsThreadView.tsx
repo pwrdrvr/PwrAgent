@@ -9,10 +9,12 @@ import type {
 import { Select } from "../../../components/Select";
 import { EditorIcon, PlayIcon, ServerIcon, SettingsIcon, TerminalIcon } from "../../../icons";
 import type { DesktopApi } from "../../../lib/desktop-api";
+import { ariaKeyShortcutsFor, chordLabelFor, useKeybindings } from "../../../lib/keybindings-store";
 import type { NavigationDirectoryView } from "../../../lib/navigation-loaded-rows";
 import { readRendererFederationTarget } from "../../../lib/federation-window";
 import { ipcErrorMessage } from "../../../lib/open-path-failure";
 import {
+  getPrimaryWorkspaceRepository,
   getThreadWorkspace,
   isThreadWorkspaceHandoffEligible,
   isWorkspaceHandoffAvailable,
@@ -128,7 +130,9 @@ export function DetailsThreadView(props: DetailsThreadViewProps) {
           ) || !isWorkspaceHandoffAvailable(controls?.workspaceHandoffAvailability, direction),
           onRequest: requestHandoff,
         } : undefined}
-        autoFix={controls?.autoFix ? (
+        // Offered wherever the composer offers it: a thread in a Git
+        // repository, with or without a PR yet.
+        autoFix={controls?.autoFix && getPrimaryWorkspaceRepository(thread) ? (
           <DetailsAutoFixButton
             thread={thread}
             desktopApi={props.desktopApi}
@@ -177,6 +181,7 @@ function pickApplication(
 function DetailsLocationSection(props: DetailsThreadViewProps) {
   const { thread, controls } = props;
   const [openError, setOpenError] = useState<string>();
+  const keybindings = useKeybindings();
   const workspacePath = controls?.workspaceActionsBlocked
     ? undefined
     : getThreadWorkspace(thread)?.sourcePath;
@@ -206,6 +211,8 @@ function DetailsLocationSection(props: DetailsThreadViewProps) {
   const terminal = controls?.integratedTerminal;
   // A peer's thread shows only what works there.
   const showTerminal = terminal && !terminal.disabledReason;
+  const terminalShortcut = chordLabelFor(keybindings, "layout.toggle_terminal");
+  const terminalShortcutAria = ariaKeyShortcutsFor(keybindings, "layout.toggle_terminal");
   const peer = controls?.peer;
   if (!controls) return null;
   const otherApplications: DetailsRowMenuEntry[] = openableApplications
@@ -248,15 +255,20 @@ function DetailsLocationSection(props: DetailsThreadViewProps) {
               type="button"
               className="details-row__action"
               aria-pressed={terminal.open}
+              aria-keyshortcuts={terminalShortcutAria}
               onClick={terminal.onToggle}
             >
               <TerminalIcon size={14} aria-hidden="true" className="details-row__icon" />
               <span className="details-row__title">
                 {peer ? `Terminal on ${controls.machineLabel}` : "Terminal"}
               </span>
-              <span className="details-row__meta">
-                {terminal.open ? "open" : terminal.running ? "running" : ""}
-              </span>
+              {terminal.open || terminal.running ? (
+                <span className="details-row__meta">{terminal.open ? "open" : "running"}</span>
+              ) : null}
+              {/* Drawn as the sidebar's menus draw a row's chord. */}
+              {terminalShortcut ? (
+                <span className="details-row__shortcut" aria-hidden="true">{terminalShortcut}</span>
+              ) : null}
             </button>
           </li>
         ) : null}

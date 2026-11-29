@@ -37,6 +37,11 @@ export type DetailsJobsInput = {
   subAgents: readonly JobsSubAgent[];
   /** The owner's projection of live sub-agents, on every navigation row. */
   activeSubAgents?: readonly ThreadActiveSubAgent[];
+  /**
+   * Automation runs started and not yet ended, from the thread's automation
+   * summary. An owner that predates the count reports none.
+   */
+  runningAutomationRuns?: number;
 };
 
 export type DetailsJobsSectionId = "commands" | "subagents" | "scheduled";
@@ -44,6 +49,7 @@ export type DetailsJobsSectionId = "commands" | "subagents" | "scheduled";
 export type DetailsJobsSummary = {
   runningCommands: number;
   runningSubAgents: number;
+  runningAutomationRuns: number;
   /** The Jobs segment's count, and what lights the spine's running dot. */
   running: number;
   /** Sections with something running first; otherwise the drawn order. */
@@ -60,17 +66,22 @@ export function summarizeDetailsJobs(input: DetailsJobsInput): DetailsJobsSummar
   for (const subAgent of input.activeSubAgents ?? []) byAttempt.set(attemptKey(subAgent), subAgent);
   for (const subAgent of input.subAgents) byAttempt.set(attemptKey(subAgent), subAgent);
   const runningSubAgents = [...byAttempt.values()].filter(isRunningSubAgent).length;
+  // A count from a peer is data: anything but a positive whole number is none.
+  const runningAutomationRuns = Number.isSafeInteger(input.runningAutomationRuns)
+    && input.runningAutomationRuns! > 0
+    ? input.runningAutomationRuns!
+    : 0;
   const running: Record<DetailsJobsSectionId, number> = {
     commands: runningCommands,
     subagents: runningSubAgents,
-    // Automations report no live run to the thread summary.
-    scheduled: 0,
+    scheduled: runningAutomationRuns,
   };
   const drawn: DetailsJobsSectionId[] = ["commands", "subagents", "scheduled"];
   return {
     runningCommands,
     runningSubAgents,
-    running: runningCommands + runningSubAgents,
+    runningAutomationRuns,
+    running: runningCommands + runningSubAgents + runningAutomationRuns,
     order: [
       ...drawn.filter((section) => running[section] > 0),
       ...drawn.filter((section) => running[section] === 0),

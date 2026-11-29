@@ -269,6 +269,14 @@ function AutomationSummary(props: {
               .join(" · ")}
           </p>
         ) : null}
+        {props.automation.lastRunStatus === "running" ? (
+          // What the Details tab's Jobs count is counting.
+          <p className="automation-row__meta automation-row__meta--running">
+            {props.automation.lastRunAt
+              ? `Running · started ${formatAutomationRelative(props.automation.lastRunAt)}`
+              : "Running"}
+          </p>
+        ) : null}
         {cost ? <p className="automation-row__meta">{cost}</p> : null}
         {props.automation.pendingRunCount || props.automation.coalescedWindowCount ? (
           <p className="automation-row__meta">

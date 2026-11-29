@@ -69,6 +69,31 @@ describe("serializeNavigationSnapshotForHash", () => {
 
     expect(changed).not.toBe(baseline);
   });
+
+  // The Details tab's Jobs count reads it; an unchanged hash would keep a
+  // run that started or ended off the renderer's rows.
+  it("changes when an automation run starts", () => {
+    const automationSummary = {
+      totalCount: 1,
+      enabledCount: 1,
+      pausedCount: 0,
+      pendingRunCount: 0,
+      coalescedWindowCount: 0,
+      skippedSinceLastCompletedCount: 0,
+      automations: [],
+    };
+    const thread = navigationThread({ automationSummary: { ...automationSummary, runningRunCount: 0 } });
+    const baseline = serializeNavigationSnapshotForHash({
+      backend: "codex",
+      threads: [thread],
+    });
+    const changed = serializeNavigationSnapshotForHash({
+      backend: "codex",
+      threads: [{ ...thread, automationSummary: { ...automationSummary, runningRunCount: 1 } }],
+    });
+
+    expect(changed).not.toBe(baseline);
+  });
 });
 
 describe("materializeNavigationThreads", () => {

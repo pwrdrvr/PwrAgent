@@ -1186,6 +1186,11 @@ export type AutomationThreadSummary = {
   nextRunAt?: number;
   lastRunAt?: number;
   pendingRunCount: number;
+  /**
+   * Runs started and not yet ended, across the thread's automations. Absent
+   * from an owner that predates it, which reads as none running.
+   */
+  runningRunCount?: number;
   coalescedWindowCount: number;
   skippedSinceLastCompletedCount: number;
   automations: AutomationListItemSummary[];

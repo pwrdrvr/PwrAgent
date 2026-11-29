@@ -14,6 +14,7 @@ import {
   EditsIcon,
   FolderIcon,
   FolderPlusIcon,
+  PullRequestIcon,
   WorktreeIcon,
 } from "../../../icons";
 import type { DesktopApi } from "../../../lib/desktop-api";
@@ -74,7 +75,11 @@ type DetailsFoldersSectionProps = {
   onShowChanges?: () => void;
   /** Opens the PRs segment. */
   onShowPullRequests?: () => void;
-  /** The primary folder's Auto-fix control, beside its PR. */
+  /**
+   * The primary folder's Auto-fix control: beside its first PR, or on a row
+   * of its own before the thread has one, since Auto-fix set then covers the
+   * PR the thread opens.
+   */
   autoFix?: ReactNode;
   onPortaledInteractionChange?: (open: boolean) => void;
   /** Tracked projects, which Attach folder offers before the disk picker. */
@@ -428,6 +433,15 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
               {index === 0 && gitTarget === primaryDirectory ? props.autoFix : null}
             </li>
           ))}
+          {targetPrs.length === 0 && gitTarget && gitTarget === primaryDirectory && props.autoFix ? (
+            <li className="details-row details-row--pr" data-details-row="no-pr">
+              <PullRequestIcon size={14} aria-hidden="true" className="details-row__icon" />
+              <span className="details-row__text">
+                <span className="details-row__title details-row__muted">No pull request yet</span>
+              </span>
+              {props.autoFix}
+            </li>
+          ) : null}
         </ul>
       ) : null}
       {attachedDirectories.length > 0 ? (

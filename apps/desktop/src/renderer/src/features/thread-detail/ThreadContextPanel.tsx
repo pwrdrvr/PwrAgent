@@ -404,12 +404,14 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
   const terminalCount = props.backgroundTerminals?.terminals?.length ?? 0;
   const subAgents = props.thread?.subAgents;
   const activeSubAgents = props.thread?.activeSubAgents;
+  const runningAutomationRuns = props.thread?.automationSummary?.runningRunCount;
   const jobsSummary = useMemo(() => summarizeDetailsJobs({
     terminalCount,
     runs: actionRuns,
     subAgents: subAgents ?? [],
     activeSubAgents,
-  }), [actionRuns, activeSubAgents, subAgents, terminalCount]);
+    runningAutomationRuns,
+  }), [actionRuns, activeSubAgents, runningAutomationRuns, subAgents, terminalCount]);
   const pendingWakes = useThreadPendingWakes(props.thread, props.desktopApi, { includeEnded: open && activeTab === "waiting" });
   const pendingWakeCount = pendingWakes.state.status === "ready"
     ? pendingWakes.state.wakes.filter(isThreadPendingWakeLive).length

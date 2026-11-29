@@ -41,7 +41,8 @@ export type KeybindingActionId =
   | "navigation.lens_directories"
   | "layout.toggle_sidebar"
   | "layout.toggle_context_rail"
-  | "layout.toggle_project_index";
+  | "layout.toggle_project_index"
+  | "layout.toggle_terminal";
 
 /**
  * Where an action's chord is listened for.
@@ -284,6 +285,17 @@ export const KEYBINDING_ACTIONS: readonly KeybindingActionDefinition[] = [
     scope: "global",
     firesInTextFields: false,
     defaults: { mac: ["CmdOrCtrl+Shift+B"], other: ["CmdOrCtrl+Shift+B"] },
+  },
+  {
+    id: "layout.toggle_terminal",
+    group: "layout",
+    label: "Toggle Terminal",
+    scopeLabel: "The open thread's integrated terminal",
+    scope: "global",
+    // Focus is usually in the composer, or in the terminal itself.
+    firesInTextFields: true,
+    // ⌘` switches windows on macOS, so the Mac chord is ⌃`.
+    defaults: { mac: ["Ctrl+`"], other: ["CmdOrCtrl+`"] },
   },
 ];
 

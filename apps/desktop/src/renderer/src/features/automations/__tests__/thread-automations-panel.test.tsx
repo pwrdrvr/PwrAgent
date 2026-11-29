@@ -81,6 +81,25 @@ describe("ThreadAutomationsPanel", () => {
     expect(screen.getByText("$0.48 today")).toBeInTheDocument();
   });
 
+  // The Details tab counts a running run in Jobs; the card says which one.
+  it("says when an automation's run is running, and not after it ends", async () => {
+    const running = { ...inboundAutomation, lastRunStatus: "running" as const, lastRunAt: Date.now() - 120_000 };
+    const view = render(
+      <ThreadAutomationsPanel desktopApi={desktopApiFor(running)} thread={thread} />,
+    );
+    expect(await screen.findByText(/^Running · started/)).toBeInTheDocument();
+    view.unmount();
+
+    render(
+      <ThreadAutomationsPanel
+        desktopApi={desktopApiFor({ ...running, lastRunStatus: "completed" })}
+        thread={thread}
+      />,
+    );
+    await screen.findByText("Search Bots");
+    expect(screen.queryByText(/^Running/)).not.toBeInTheDocument();
+  });
+
   it("does not claim a next run or a backlog policy for an inbound automation", async () => {
     render(
       <ThreadAutomationsPanel

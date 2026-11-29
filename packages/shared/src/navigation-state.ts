@@ -802,6 +802,7 @@ export function serializeNavigationSnapshotForHash(params: {
             nextRunAt: thread.automationSummary.nextRunAt ?? null,
             lastRunAt: thread.automationSummary.lastRunAt ?? null,
             pendingRunCount: thread.automationSummary.pendingRunCount,
+            runningRunCount: thread.automationSummary.runningRunCount ?? 0,
             coalescedWindowCount: thread.automationSummary.coalescedWindowCount,
             skippedSinceLastCompletedCount:
               thread.automationSummary.skippedSinceLastCompletedCount,

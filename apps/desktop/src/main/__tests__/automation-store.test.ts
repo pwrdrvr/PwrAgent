@@ -348,6 +348,11 @@ describe("AutomationStore", () => {
       startedAt: 10_200,
       now: 10_200,
     });
+    // The thread's summary is what the Details tab's Jobs count reads.
+    expect(store.buildThreadSummaries()["codex:thread-1"]).toMatchObject({
+      pendingRunCount: 0,
+      runningRunCount: 1,
+    });
     store.markRunTerminal({
       runId: "run-1",
       status: "completed",
@@ -373,6 +378,7 @@ describe("AutomationStore", () => {
       nextRunAt: 10_000,
       lastRunAt: 12_000,
       pendingRunCount: 0,
+      runningRunCount: 0,
     });
   });
 

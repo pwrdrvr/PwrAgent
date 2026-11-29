@@ -1,4 +1,10 @@
 import { TerminalIcon } from "../../icons/TerminalIcon";
+import {
+  ariaKeyShortcutsFor,
+  chordLabelFor,
+  useKeybindings,
+  withChordHint,
+} from "../../lib/keybindings-store";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 
 export type ComposerTerminalToggleProps = {
@@ -11,6 +17,7 @@ export type ComposerTerminalToggleProps = {
 
 export function ComposerTerminalToggle(props: ComposerTerminalToggleProps) {
   const tooltip = useViewportTooltip({ className: "viewport-tooltip" });
+  const keybindings = useKeybindings();
   const collapsedRunning = Boolean(props.running) && !props.open;
   const label = props.disabledReason
     ?? (props.open
@@ -18,6 +25,9 @@ export function ComposerTerminalToggle(props: ComposerTerminalToggleProps) {
       : collapsedRunning
         ? "Show running integrated terminal"
         : "Open integrated terminal");
+  const tooltipText = props.disabledReason
+    ? label
+    : withChordHint(label, chordLabelFor(keybindings, "layout.toggle_terminal"));
 
   return (
     <>
@@ -29,6 +39,9 @@ export function ComposerTerminalToggle(props: ComposerTerminalToggleProps) {
           props.disabledReason ? " is-disabled" : ""
         }`}
         aria-label={label}
+        aria-keyshortcuts={props.disabledReason
+          ? undefined
+          : ariaKeyShortcutsFor(keybindings, "layout.toggle_terminal")}
         aria-pressed={props.open}
         // Keep unavailable remote terminals focusable so the tooltip explains why.
         aria-disabled={props.disabledReason ? true : undefined}
@@ -36,9 +49,9 @@ export function ComposerTerminalToggle(props: ComposerTerminalToggleProps) {
           tooltip.hide();
           if (!props.disabledReason) props.onToggle();
         }}
-        onMouseEnter={(event) => tooltip.show(event.currentTarget, label)}
+        onMouseEnter={(event) => tooltip.show(event.currentTarget, tooltipText)}
         onMouseLeave={tooltip.hide}
-        onFocus={(event) => tooltip.show(event.currentTarget, label)}
+        onFocus={(event) => tooltip.show(event.currentTarget, tooltipText)}
         onBlur={tooltip.hide}
       >
         <TerminalIcon size={14} />

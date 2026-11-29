@@ -164,6 +164,42 @@ describe("DetailsFoldersSection", () => {
     );
   });
 
+  describe("Auto-fix", () => {
+    const repoThread: NavigationThreadSummary = {
+      id: "thread-1", title: "Thread", titleSource: "explicit", source: "codex",
+      projectKey: "/fixture/Repo", gitBranch: "feature",
+      primaryGitRepository: "https://github.com/acme/repo",
+      linkedDirectories: [{ id: "/fixture/Repo", kind: "local", label: "Repo", path: "/fixture/Repo" }],
+      inbox: { inInbox: false },
+    };
+    const pr = {
+      provider: "github" as const, org: "acme", repo: "repo", number: 7, title: "Fix it",
+      url: "https://github.com/acme/repo/pull/7", state: "passing" as const,
+    };
+    const view = (thread: NavigationThreadSummary) => <DetailsFoldersSection
+      thread={thread}
+      autoFix={<button type="button">Auto-fix off</button>}
+      hideTooltip={() => undefined} showTooltip={() => undefined}
+    />;
+
+    // The composer lets Auto-fix be set before the thread opens a PR; the
+    // rail offered it only on a PR row, so it could not.
+    it("is offered on a row of its own before the thread has a PR", () => {
+      render(view(repoThread));
+      const git = screen.getByRole("list", { name: "Git for Repo" });
+      const row = within(git).getByText("No pull request yet").closest("li")!;
+      expect(within(row).getByRole("button", { name: "Auto-fix off" })).toBeInTheDocument();
+    });
+
+    it("sits beside the first PR once there is one, and only there", () => {
+      render(view({ ...repoThread, prs: [pr, { ...pr, number: 8, url: "https://github.com/acme/repo/pull/8" }] }));
+      expect(screen.queryByText("No pull request yet")).not.toBeInTheDocument();
+      const buttons = screen.getAllByRole("button", { name: "Auto-fix off" });
+      expect(buttons).toHaveLength(1);
+      expect(buttons[0]!.closest("li")).toHaveTextContent("Fix it");
+    });
+  });
+
   describe("Attach folder", () => {
     const tracked = [
       { key: "widgets", kind: "directory" as const, label: "Widgets", path: "/fixture/Widgets" },

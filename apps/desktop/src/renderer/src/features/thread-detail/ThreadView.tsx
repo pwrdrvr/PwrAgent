@@ -19,6 +19,7 @@ import { ThreadServices } from "../federation/ThreadServices";
 import type { BackgroundTerminalsViewProps } from "./BackgroundTerminalsView";
 import type { AgentCommandsStatus } from "../../lib/useThreadSessionState";
 import { useEventCallback } from "../../lib/useEventCallback";
+import { useTerminalChordHotkey } from "../chrome/useTerminalChordHotkey";
 import { useIncrementalMarkdownRenderer } from "../../lib/markdown-rendering-options";
 import { useDismissedOperatorQuestions } from "../operator-requests/useDismissedOperatorQuestions";
 import type { NavigationDirectoryView as NavigationDirectorySummary } from "../../lib/navigation-loaded-rows";
@@ -3157,6 +3158,9 @@ export function ThreadView(props: ThreadViewProps) {
     selectedThreadTerminalDisabledReason,
     toggleSelectedThreadTerminal,
   ]);
+  useTerminalChordHotkey(
+    integratedTerminal && !integratedTerminal.disabledReason ? toggleSelectedThreadTerminal : undefined,
+  );
   // What only one mode's composer receives. Everything both modes receive is
   // written once on the `<Composer>` below, so the two cannot drift apart.
   const composerModeProps: Partial<ComponentProps<typeof Composer>> =

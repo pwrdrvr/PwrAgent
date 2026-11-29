@@ -1217,6 +1217,7 @@ export class AutomationStore implements AutomationStorage {
         enabledCount: 0,
         pausedCount: 0,
         pendingRunCount: 0,
+        runningRunCount: 0,
         coalescedWindowCount: 0,
         skippedSinceLastCompletedCount: 0,
         automations: [],
@@ -1245,6 +1246,7 @@ export class AutomationStore implements AutomationStorage {
       current.nextRunAt = minDefined(current.nextRunAt, automation.nextRunAt);
       current.lastRunAt = maxDefined(current.lastRunAt, automation.lastRunAt);
       current.pendingRunCount += runCounts.pending;
+      current.runningRunCount = (current.runningRunCount ?? 0) + runCounts.running;
       current.coalescedWindowCount += runCounts.coalescedWindows;
       current.skippedSinceLastCompletedCount += runCounts.skippedSinceLastCompleted;
       current.automations.push(item);
@@ -1726,6 +1728,7 @@ export class AutomationStore implements AutomationStorage {
 
   private countRunsForAutomation(automationId: string): {
     pending: number;
+    running: number;
     coalescedWindows: number;
     skippedSinceLastCompleted: number;
   } {
@@ -1737,6 +1740,7 @@ export class AutomationStore implements AutomationStorage {
       ?.completedAt;
     return {
       pending: pendingRuns.length,
+      running: runs.filter((run) => run.status === "running").length,
       coalescedWindows: pendingRuns.reduce(
         (total, run) => total + Math.max(0, run.scheduledWindows.length - 1),
         0,

@@ -215,6 +215,19 @@ describe("eventMatchesAction", () => {
     const archive = keyEvent({ key: "Backspace", code: "Backspace", metaKey: true, shiftKey: true });
     expect(eventMatchesAction(archive, "threads.archive", mac, "darwin", true)).toBe(true);
   });
+
+  // Toggle Terminal fires from the composer and from inside the terminal,
+  // on ⌃` on a Mac (⌘` switches windows) and Ctrl+` elsewhere.
+  it("toggles the terminal on Control+Backquote, in a field too", () => {
+    const controlBackquote = keyEvent({ key: "`", code: "Backquote", ctrlKey: true });
+    const commandBackquote = keyEvent({ key: "`", code: "Backquote", metaKey: true });
+    expect(eventMatchesAction(controlBackquote, "layout.toggle_terminal", mac, "darwin", true)).toBe(true);
+    expect(eventMatchesAction(commandBackquote, "layout.toggle_terminal", mac, "darwin", true)).toBe(false);
+    const windows = resolveKeybindings({}, "win32");
+    expect(eventMatchesAction(controlBackquote, "layout.toggle_terminal", windows, "win32", true)).toBe(true);
+    expect(formatChordLabel(mac.get("layout.toggle_terminal")![0]!, "darwin")).toBe("⌃`");
+    expect(formatChordLabel(windows.get("layout.toggle_terminal")![0]!, "win32")).toBe("Ctrl+`");
+  });
 });
 
 describe("isTextEditingChord", () => {
