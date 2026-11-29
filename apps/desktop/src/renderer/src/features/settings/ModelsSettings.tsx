@@ -41,7 +41,10 @@ import {
   formatExecutionModeLabel,
 } from "../../lib/execution-mode";
 import { useNavigationSettingsPreview, isNavigationPreviewCancelled } from "../../lib/navigation-settings-preview";
-import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
+import {
+  BACKEND_SUMMARIES_REFRESH_EVENT,
+  createBackendSummariesRefreshEvent,
+} from "../../lib/useBackendSummaries";
 import { useModalDialog } from "../../lib/useModalDialog";
 import {
   SettingsContextStrip,
@@ -304,6 +307,7 @@ export function ModelsSettings(props: {
       : undefined;
   const onRefreshRef = useRef(props.onRefresh);
   onRefreshRef.current = props.onRefresh;
+  const suppressSelfRefreshRef = useRef(false);
   useEffect(() => {
     // A background check finished an install; the snapshot still names the
     // old build. Keyed on the event, not the callback, so it cannot loop.
@@ -390,7 +394,17 @@ export function ModelsSettings(props: {
       setBackends(response.backends);
       setCatalogError(undefined);
       if (refreshModels) {
-        window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+        // Notify shell/composer listeners without re-triggering this screen's
+        // own cache-read listener (we already applied `response.backends`) or
+        // the unrelated ACP catalog.
+        suppressSelfRefreshRef.current = true;
+        try {
+          window.dispatchEvent(
+            createBackendSummariesRefreshEvent({ provider: refreshModels }),
+          );
+        } finally {
+          suppressSelfRefreshRef.current = false;
+        }
         await props.onRefresh();
       }
       return undefined;
@@ -462,6 +476,9 @@ export function ModelsSettings(props: {
 
   useEffect(() => {
     const refresh = (): void => {
+      if (suppressSelfRefreshRef.current) {
+        return;
+      }
       void refreshCatalog();
     };
     window.addEventListener(BACKEND_SUMMARIES_REFRESH_EVENT, refresh);

@@ -21,6 +21,35 @@ const PENDING_SUMMARIES: BackendSummaryData = { backends: [], loaded: false };
 export const BACKEND_SUMMARIES_REFRESH_EVENT =
   "pwragent:backend-summaries-refresh";
 
+export type BackendSummariesRefreshDetail = {
+  /** Present when only one provider's summary changed so unrelated catalogs can skip re-reading. */
+  provider?: "codex";
+};
+
+export function createBackendSummariesRefreshEvent(
+  detail?: BackendSummariesRefreshDetail,
+): Event {
+  return detail
+    ? new CustomEvent<BackendSummariesRefreshDetail>(
+        BACKEND_SUMMARIES_REFRESH_EVENT,
+        { detail },
+      )
+    : new Event(BACKEND_SUMMARIES_REFRESH_EVENT);
+}
+
+export function readBackendSummariesRefreshDetail(
+  event: Event,
+): BackendSummariesRefreshDetail | undefined {
+  if (
+    !(event instanceof CustomEvent)
+    || typeof event.detail !== "object"
+    || event.detail === null
+  ) {
+    return undefined;
+  }
+  return event.detail as BackendSummariesRefreshDetail;
+}
+
 export function useBackendSummaries(
   desktopApi?: DesktopApi,
   options: {

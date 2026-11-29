@@ -158,6 +158,10 @@ describe("Settings Codex one-click install and sign-in refresh", () => {
         backends: [{ kind: "codex", available: true } as BackendSummary],
         fetchedAt: 1,
       }));
+      const listAcpAgents = vi.fn(async () => ({
+        entries: [],
+        fetchedAt: 1,
+      }));
       const refreshCodexDiscovery = vi.fn(async () => ({
         snapshot: codexSnapshot(true),
       }));
@@ -167,6 +171,7 @@ describe("Settings Codex one-click install and sign-in refresh", () => {
           desktopApi: {
             refreshCodexDiscovery,
             listBackends,
+            listAcpAgents,
             readManagedRuntimeProgress: vi.fn(async () => []),
             onManagedRuntimeProgress: vi.fn(() => () => undefined),
           },
@@ -174,12 +179,15 @@ describe("Settings Codex one-click install and sign-in refresh", () => {
       });
 
       refreshEvents.length = 0;
+      listBackends.mockClear();
+      listAcpAgents.mockClear();
       await act(async () => {
         fireEvent.click(screen.getByRole("button", { name: "Install Codex" }));
       });
-      expect(listBackends).toHaveBeenCalledWith(
+      expect(listBackends).toHaveBeenCalledExactlyOnceWith(
         expect.objectContaining({ refreshModels: "codex" }),
       );
+      expect(listAcpAgents).not.toHaveBeenCalled();
       expect(refreshEvents).toHaveLength(1);
     } finally {
       window.removeEventListener(BACKEND_SUMMARIES_REFRESH_EVENT, onRefreshEvent);
