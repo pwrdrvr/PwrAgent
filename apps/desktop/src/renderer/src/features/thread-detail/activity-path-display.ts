@@ -4,15 +4,32 @@ import {
   isWindowsFilesystemPath,
 } from "@pwragent/shared/path-display";
 
+export type ActivityPathLabelParts = {
+  verb: string;
+  dirPrefix: string;
+  fileName: string;
+  fullPath: string;
+  displayPath: string;
+  suffix: string;
+};
+
+const FILE_ACTION_BASENAME_PATTERN =
+  /^(Read|Reading|Listed|Listing|Edited|Editing|Wrote|Writing|Created|Creating|Deleted|Deleting|Updated|Updating|Update|Create|Delete|Add|Added)\s+([^/\s\\`]+?)(\s+\([^)]+\))?$/;
+
+const STRUCTURED_FILE_ACTION_PATTERN =
+  /^(Read|Reading|Listed|Listing|Edited|Editing|Wrote|Writing|Created|Creating|Deleted|Deleting|Updated|Updating|Update|Create|Delete|Add|Added|File|Dir)\s+(.+?)(?:(\s+\([^)]+\)))?$/;
+
 /**
- * Rewrite absolute paths inside an activity label to directory-relative form.
+ * Rewrite paths inside an activity label to directory-relative form, and
+ * upgrade basename-only file/dir labels (`Read package.json`) using the
+ * detail's canonical `path` so distinct files with identical basenames remain
+ * distinguishable in the transcript.
  *
- * Backends disagree on how much of a path belongs in a tool label: Codex sends
- * a basename, while ACP agents forward the agent's own title verbatim, which
- * for Grok is the absolute path the model passed to the tool and for
- * Antigravity can omit the leading `/` on POSIX paths. The entry's details
- * carry the canonical path in `detail.path`, so the matching spans in the
- * label can be located directly instead of guessed at.
+ * Backends disagree on how much of a path belongs in a tool label: Codex,
+ * Claude, and normalized ACP file reads send a basename, while raw ACP titles
+ * can send the absolute path or omit the leading `/` on POSIX paths. The
+ * entry's details carry the canonical path in `detail.path`, so matching spans
+ * can be located directly instead of guessed at.
  */
 export function formatActivityText(
   text: string,
@@ -28,6 +45,12 @@ export function formatActivityText(
   if (pathDetails.length === 0) {
     return text;
   }
+
+  const upgradedBasename = upgradeBasenameActivityText(text, pathDetails, directoryPaths);
+  if (upgradedBasename !== undefined) {
+    return upgradedBasename;
+  }
+
   const candidateMap = new Map<string, { matchPath: string; displayPath: string; windows: boolean }>();
   let windowsText: string | undefined;
   for (const detail of pathDetails) {
@@ -76,6 +99,117 @@ export function formatActivityText(
   }
 
   return displayText;
+}
+
+/**
+ * Splits a single-file/dir activity label into verb, muted directory prefix,
+ * emphasized filename, and optional range/duration suffix so the transcript
+ * highlights the target name while preserving full workspace-relative context.
+ */
+export function parseActivityPathLabel(
+  formattedText: string,
+  details: AppServerThreadActivityEntry["details"],
+  directoryPaths: string[] | undefined,
+): ActivityPathLabelParts | undefined {
+  const pathDetails = details.filter(
+    (detail): detail is typeof detail & { path: string } =>
+      typeof detail.path === "string"
+      && detail.path.length > 0
+      && (detail.kind === "read" || detail.kind === "write")
+      && !/^https?:\/\//iu.test(detail.path),
+  );
+  if (pathDetails.length !== 1) {
+    return undefined;
+  }
+  const detail = pathDetails[0]!;
+  const match = STRUCTURED_FILE_ACTION_PATTERN.exec(formattedText);
+  if (!match) {
+    return undefined;
+  }
+  const verb = match[1]!;
+  const operand = match[2]!;
+  const suffix = match[3] ?? "";
+  // Preserve backtick-quoted provider labels verbatim without altering markup.
+  if (operand.startsWith("`") || operand.endsWith("`")) {
+    return undefined;
+  }
+  const displayPath = formatPathRelativeToDirectories(detail.path, directoryPaths);
+  const baseName = pathBaseName(detail.path);
+  const caseInsensitive = isWindowsFilesystemPath(detail.path);
+  const matchesDisplayPath = samePathText(operand, displayPath, caseInsensitive);
+  const matchesBaseName = samePathText(operand, baseName, caseInsensitive);
+  if (!matchesDisplayPath && !matchesBaseName) {
+    return undefined;
+  }
+  const { dirPrefix, fileName } = splitDisplayPath(operand);
+  return {
+    verb,
+    dirPrefix,
+    fileName,
+    fullPath: detail.path,
+    displayPath: operand,
+    suffix,
+  };
+}
+
+export function splitDisplayPath(displayPath: string): {
+  dirPrefix: string;
+  fileName: string;
+} {
+  const lastForward = displayPath.lastIndexOf("/");
+  const lastBackward = displayPath.lastIndexOf("\\");
+  const separatorIndex = Math.max(lastForward, lastBackward);
+  if (separatorIndex < 0 || separatorIndex === displayPath.length - 1) {
+    return { dirPrefix: "", fileName: displayPath };
+  }
+  return {
+    dirPrefix: displayPath.slice(0, separatorIndex + 1),
+    fileName: displayPath.slice(separatorIndex + 1),
+  };
+}
+
+function upgradeBasenameActivityText(
+  text: string,
+  pathDetails: Array<AppServerThreadActivityEntry["details"][number] & { path: string }>,
+  directoryPaths: string[] | undefined,
+): string | undefined {
+  if (pathDetails.length !== 1) {
+    return undefined;
+  }
+  const detail = pathDetails[0]!;
+  if (
+    (detail.kind !== "read" && detail.kind !== "write")
+    || /^https?:\/\//iu.test(detail.path)
+  ) {
+    return undefined;
+  }
+  const match = FILE_ACTION_BASENAME_PATTERN.exec(text);
+  if (!match) {
+    return undefined;
+  }
+  const verb = match[1]!;
+  const candidateName = match[2]!;
+  const suffix = match[3] ?? "";
+  const baseName = pathBaseName(detail.path);
+  const caseInsensitive = isWindowsFilesystemPath(detail.path);
+  if (!samePathText(candidateName, baseName, caseInsensitive)) {
+    return undefined;
+  }
+  const displayPath = formatPathRelativeToDirectories(detail.path, directoryPaths);
+  if (!displayPath || displayPath === "." || samePathText(displayPath, candidateName, caseInsensitive)) {
+    return undefined;
+  }
+  return `${verb} ${displayPath}${suffix}`;
+}
+
+function pathBaseName(value: string): string {
+  return value.split(/[\\/]/u).filter(Boolean).at(-1) ?? value;
+}
+
+function samePathText(left: string, right: string, caseInsensitive: boolean): boolean {
+  return caseInsensitive
+    ? left.toLowerCase() === right.toLowerCase()
+    : left === right;
 }
 
 function hasPathTextBoundaries(

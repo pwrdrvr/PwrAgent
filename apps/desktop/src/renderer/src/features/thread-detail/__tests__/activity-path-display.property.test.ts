@@ -135,4 +135,58 @@ describe("formatActivityText", () => {
       { numRuns: 300 },
     );
   });
+
+  it("disambiguates basename-only read labels using their workspace-relative paths", () => {
+    const root = "/Users/dev/.pwragent/worktrees/mx13r630/PwrAgnt";
+    const ownerCore = `${root}/packages/owner-core/package.json`;
+    const shared = `${root}/packages/shared/package.json`;
+    const desktop = `${root}/apps/desktop/package.json`;
+
+    expect(
+      formatActivityText("Read package.json", detailFor(ownerCore, "Read package.json"), [root]),
+    ).toBe("Read packages/owner-core/package.json");
+    expect(
+      formatActivityText(
+        "Read package.json (lines 1-14)",
+        detailFor(shared, "Read package.json (lines 1-14)"),
+        [root],
+      ),
+    ).toBe("Read packages/shared/package.json (lines 1-14)");
+    expect(
+      formatActivityText("Read package.json", detailFor(desktop, "Read package.json"), [root]),
+    ).toBe("Read apps/desktop/package.json");
+  });
+
+  it("property: distinct workspace files with the same basename always format to distinct relative paths", () => {
+    const dirSegment = fc.stringMatching(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,10}$/u);
+    const scenario = fc.record({
+      workspace: fc.array(dirSegment, { minLength: 1, maxLength: 3 }),
+      dirA: fc.array(dirSegment, { minLength: 1, maxLength: 3 }),
+      dirB: fc.array(dirSegment, { minLength: 1, maxLength: 3 }),
+      fileName: fc.constantFrom("package.json", "index.ts", "README.md", "tsconfig.json"),
+      verb: fc.constantFrom("Read", "Listed", "Edited", "Wrote"),
+      rangeSuffix: fc.constantFrom("", " (lines 1-14)", " (from line 50)"),
+    });
+
+    fc.assert(
+      fc.property(scenario, ({ workspace, dirA, dirB, fileName, verb, rangeSuffix }) => {
+        const relDirA = dirA.join("/");
+        const relDirB = dirB.join("/");
+        fc.pre(relDirA !== relDirB);
+        const root = `/${workspace.join("/")}`;
+        const pathA = `${root}/${relDirA}/${fileName}`;
+        const pathB = `${root}/${relDirB}/${fileName}`;
+        const label = `${verb} ${fileName}${rangeSuffix}`;
+        const kind = verb === "Edited" || verb === "Wrote" ? "write" : "read";
+
+        const outA = formatActivityText(label, [{ id: "a", kind, label, path: pathA }], [root]);
+        const outB = formatActivityText(label, [{ id: "b", kind, label, path: pathB }], [root]);
+
+        expect(outA).toBe(`${verb} ${relDirA}/${fileName}${rangeSuffix}`);
+        expect(outB).toBe(`${verb} ${relDirB}/${fileName}${rangeSuffix}`);
+        expect(outA).not.toBe(outB);
+      }),
+      { numRuns: 100 },
+    );
+  });
 });

@@ -266,8 +266,32 @@ describe("TranscriptCommandOutput", () => {
     expect(copyText).toHaveBeenCalledWith(command);
   });
 
-  it("truncates long output and expands on demand", () => {
+  it("shows short outputs up to 19 lines in full without truncating", () => {
     const output = Array.from({ length: 15 }, (_, index) => `line ${index + 1}`).join("\n");
+
+    render(
+      <TranscriptCommandOutput
+        detail={{
+          id: "cmd-short",
+          kind: "command",
+          label: "npm view dive",
+          status: "completed",
+          command: {
+            displayCommand: "npm view dive",
+            output,
+          },
+        }}
+      />
+    );
+
+    expect(screen.getAllByText((_, element) =>
+      element?.textContent?.includes("line 15") ?? false
+    ).length).toBeGreaterThan(0);
+    expect(screen.queryByRole("button", { name: /Show .* more line/ })).not.toBeInTheDocument();
+  });
+
+  it("truncates long output and expands on demand", () => {
+    const output = Array.from({ length: 24 }, (_, index) => `line ${index + 1}`).join("\n");
 
     render(
       <TranscriptCommandOutput
@@ -285,28 +309,121 @@ describe("TranscriptCommandOutput", () => {
     );
 
     expect(screen.getAllByText((_, element) =>
-      element?.textContent?.includes("line 12") ?? false
+      element?.textContent?.includes("line 16") ?? false
     ).length).toBeGreaterThan(0);
-    expect(screen.queryByText("line 15")).not.toBeInTheDocument();
+    expect(screen.queryByText("line 24")).not.toBeInTheDocument();
     expect(screen.getAllByText((_, element) =>
-      element?.textContent?.includes("... 3 lines omitted") ?? false
+      element?.textContent?.includes("... 8 lines omitted") ?? false
     ).length).toBeGreaterThan(0);
 
-    fireEvent.click(screen.getByRole("button", { name: "Show 3 more lines" }));
+    fireEvent.click(screen.getByRole("button", { name: "Show 8 more lines" }));
 
     expect(screen.getAllByText((_, element) =>
-      element?.textContent?.includes("line 15") ?? false
+      element?.textContent?.includes("line 24") ?? false
     ).length).toBeGreaterThan(0);
-    expect(screen.queryByText("... 3 lines omitted")).not.toBeInTheDocument();
+    expect(screen.queryByText("... 8 lines omitted")).not.toBeInTheDocument();
 
     // Opened output can be closed again: the toggle used to vanish with the
     // truncation it had just lifted.
     const showLess = screen.getByRole("button", { name: "Show less" });
     expect(showLess).toHaveAttribute("aria-expanded", "true");
     fireEvent.click(showLess);
-    expect(screen.queryByText("line 15")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Show 3 more lines" }))
+    expect(screen.queryByText("line 24")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show 8 more lines" }))
       .toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("renders file reads as compact file cards without Shell or Command chrome", () => {
+    const copyText = vi.fn(async () => undefined);
+    (window as Window & { pwragent?: unknown }).pwragent = { copyText };
+
+    render(
+      <TranscriptCommandOutput
+        directoryPaths={["/repo"]}
+        detail={{
+          id: "read-pkg",
+          kind: "read",
+          label: "Read package.json",
+          path: "/repo/packages/shared/package.json",
+          status: "completed",
+          command: {
+            source: "tool",
+            rawCommand: "read_file",
+            displayCommand: "/repo/packages/shared/package.json",
+            output: '{\n  "name": "@pwragent/shared"\n}',
+          },
+        }}
+      />,
+    );
+
+    expect(screen.queryByText("Shell")).not.toBeInTheDocument();
+    expect(screen.queryByText("Command")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Copy command" })).not.toBeInTheDocument();
+    expect(screen.getByTitle("/repo/packages/shared/package.json")).toHaveTextContent(
+      "packages/shared/package.json",
+    );
+    expect(screen.getByText(/"@pwragent\/shared"/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy output" }));
+    expect(copyText).toHaveBeenCalledWith('{\n  "name": "@pwragent/shared"\n}');
+  });
+
+  it("renders legacy ACP file-read replays without source as file cards instead of Shell", () => {
+    render(
+      <TranscriptCommandOutput
+        directoryPaths={["/repo"]}
+        detail={{
+          id: "read-legacy",
+          kind: "read",
+          label: "Read package.json",
+          path: "/repo/packages/owner-core/package.json",
+          status: "completed",
+          command: {
+            displayCommand: "Read package.json",
+            output: '{\n  "name": "@pwragent/owner-core"\n}',
+          },
+        }}
+      />,
+    );
+
+    expect(screen.queryByText("Shell")).not.toBeInTheDocument();
+    expect(screen.queryByText("$ Read package.json")).not.toBeInTheDocument();
+    expect(screen.getByTitle("/repo/packages/owner-core/package.json")).toHaveTextContent(
+      "packages/owner-core/package.json",
+    );
+  });
+
+  it("renders ANSI SGR colors with theme tokens, displays non-zero exit codes, and copies plain text", () => {
+    const copyText = vi.fn(async () => undefined);
+    (window as Window & { pwragent?: unknown }).pwragent = { copyText };
+
+    const { container } = render(
+      <TranscriptCommandOutput
+        detail={{
+          id: "cmd-ansi",
+          kind: "command",
+          label: "pnpm test",
+          status: "failed",
+          command: {
+            displayCommand: "pnpm test",
+            rawCommand: "pnpm test",
+            exitCode: 1,
+            durationMs: 420,
+            output: "\u001b[1;31mFAIL\u001b[0m src/app.test.ts",
+          },
+        }}
+      />,
+    );
+
+    expect(screen.getByText("Failed · exit 1 · ran for 420ms")).toBeInTheDocument();
+    const styled = container.querySelector<HTMLElement>(".transcript-command__output code span");
+    expect(styled?.textContent).toBe("FAIL");
+    expect(styled?.style.color).toBe("var(--terminal-ansi-red)");
+    expect(styled?.style.fontWeight).toBe("600");
+    expect(container.textContent).not.toContain("\uFFFD");
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy output" }));
+    expect(copyText).toHaveBeenCalledWith("FAIL src/app.test.ts");
   });
 
   it("heads each pane with its length and keeps both panes keyboard-scrollable", () => {

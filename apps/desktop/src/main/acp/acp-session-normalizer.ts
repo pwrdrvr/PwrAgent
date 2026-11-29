@@ -2971,9 +2971,21 @@ function toolActivity(
         command:
           displayCommand || output !== undefined || exitCode !== undefined
             ? {
-                displayCommand: kitShell?.command?.displayCommand ?? displayCommand ?? label,
-                rawCommand: kitShell?.command?.rawCommand ?? rawCommand ?? mcpToolName,
-                ...(invocation && !rawCommand ? { source: "tool" as const } : {}),
+                displayCommand:
+                  kitShell?.command?.displayCommand
+                  ?? displayCommand
+                  ?? (fileRead ? fileRead.path : label),
+                rawCommand:
+                  kitShell?.command?.rawCommand
+                  ?? rawCommand
+                  ?? mcpToolName
+                  ?? (fileRead
+                    ? (fileRead.action === "listFiles" ? "list_dir" : "read_file")
+                    : undefined),
+                ...(!(kitShell?.command?.rawCommand ?? rawCommand)
+                  && (invocation || fileRead || mcpToolName)
+                  ? { source: "tool" as const }
+                  : {}),
                 output,
                 exitCode,
               }

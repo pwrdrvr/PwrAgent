@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type CSSProperties } from "react";
+import { Fragment, useMemo, useRef, useState, type CSSProperties } from "react";
 import { isAppServerBackendKind } from "@pwragent/shared/contracts/navigation";
 import {
   type AppServerSkillSummary,
@@ -17,6 +17,13 @@ import {
   type ResolvedThreadLink,
   type ThreadLinkSource,
 } from "../../lib/thread-links";
+import { splitDisplayPath } from "./activity-path-display";
+import {
+  ansiStyleToCss,
+  parseAnsiLines,
+  stripAnsiAndSanitizeOutput,
+  type AnsiLine,
+} from "./ansi-output";
 import { ThreadChip } from "./ThreadChip";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 import { TranscriptSubAgentCall } from "./TranscriptSubAgentCall";
@@ -35,7 +42,8 @@ type TranscriptCommandOutputProps = {
   threadLinkSource?: ThreadLinkSource;
 };
 
-const PREVIEW_LINE_LIMIT = 12;
+const PREVIEW_LINE_LIMIT = 16;
+const MIN_OMITTED_LINES = 4;
 const PREVIEW_CHARACTER_LIMIT = 3_000;
 const PANE_MIN_LINES = 6;
 
@@ -511,7 +519,14 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
   const cardRef = useRef<HTMLDivElement>(null);
   useTranscriptScrollportHeight(cardRef);
   const command = props.detail.command;
-  const output = useMemo(() => sanitizeCommandOutput(command?.output), [command?.output]);
+  const output = useMemo(
+    () => stripAnsiAndSanitizeOutput(command?.output),
+    [command?.output],
+  );
+  const ansiLines = useMemo(
+    () => parseAnsiLines(command?.output),
+    [command?.output],
+  );
   if (!command) {
     return null;
   }
@@ -519,11 +534,22 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
   // The collapsed preview decides whether there is anything to toggle. Asking
   // the expanded one hid "Show less" as soon as the output was opened.
   const collapsedPreview = buildOutputPreview(output, false);
-  const shownOutput = isExpanded ? output : collapsedPreview.text;
+  const activePreview = isExpanded
+    ? {
+        isTruncated: false,
+        summary: "",
+        omittedNote: undefined,
+        visibleLineCount: ansiLines.length,
+        charLimit: undefined,
+        text: output,
+      }
+    : collapsedPreview;
   const statusText = formatCommandStatus(props.detail);
+  const statusTone = commandStatusTone(props.detail);
   const source =
     command.source ??
     (isAgentCommand(command.rawCommand) ? "agent" : "shell");
+  const fileRead = isFileReadDetail(props.detail, source);
   const sourceLabel =
     source === "agent" ? "Agent" : source === "tool" ? "Tool" : "Shell";
   const fullCommand =
@@ -536,21 +562,112 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
 
   const commandLineCount = countLines(fullCommand);
   const outputLineCount = output ? countLines(output) : 0;
-  const shownOutputLineCount = shownOutput ? countLines(shownOutput) : 0;
+  const shownOutputLineCount = activePreview.text ? countLines(activePreview.text) : 0;
+  const shownAnsiLines = activePreview.isTruncated
+    ? sliceAnsiLines(ansiLines, activePreview.visibleLineCount, activePreview.charLimit)
+    : ansiLines;
+  const renderedOutput = output ? (
+    <pre>
+      <code>
+        <AnsiLinesView
+          lines={shownAnsiLines}
+          omittedNote={activePreview.omittedNote}
+        />
+      </code>
+    </pre>
+  ) : (
+    <p>No output captured.</p>
+  );
+
+  if (fileRead && props.detail.path) {
+    const displayPath = formatPathRelativeToDirectories(
+      props.detail.path,
+      props.directoryPaths,
+    );
+    const splitPath = splitDisplayPath(displayPath);
+    return (
+      <div className="transcript-command transcript-command--file" ref={cardRef}>
+        <div className="transcript-command__pane-head transcript-command__pane-head--file">
+          <span className="transcript-command__file-path" title={props.detail.path}>
+            {splitPath.dirPrefix ? (
+              <span className="transcript-command__file-dir">
+                {splitPath.dirPrefix}
+              </span>
+            ) : null}
+            <span className="transcript-command__file-name">
+              {splitPath.fileName}
+            </span>
+          </span>
+          {outputLineCount > 1 ? (
+            <span className="transcript-command__pane-count">
+              {formatLineCount(outputLineCount)}
+            </span>
+          ) : null}
+          {statusText && statusTone !== "success" ? (
+            <span
+              className={`transcript-command__status transcript-command__status--${statusTone}`}
+            >
+              {statusText}
+            </span>
+          ) : null}
+          <span className="transcript-command__actions">
+            {collapsedPreview.isTruncated ? (
+              <button
+                type="button"
+                className="button button--ghost transcript-command__toggle"
+                aria-expanded={isExpanded}
+                onClick={() => {
+                  setIsExpanded((current) => !current);
+                }}
+              >
+                {isExpanded ? "Show less" : collapsedPreview.summary}
+              </button>
+            ) : null}
+            {output ? (
+              <button
+                type="button"
+                className="button button--ghost transcript-command__copy"
+                onClick={() => {
+                  void copyText(output);
+                }}
+              >
+                Copy output
+              </button>
+            ) : null}
+          </span>
+        </div>
+        <div
+          className="transcript-command__output"
+          aria-label={`${props.detail.label} output`}
+          role="group"
+          style={paneLineStyle(shownOutputLineCount)}
+          tabIndex={0}
+        >
+          {renderedOutput}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="transcript-command" ref={cardRef}>
       <div className="transcript-command__meta">
-        <span className="transcript-command__source">{sourceLabel}</span>
+        <span className="transcript-command__meta-left">
+          <span className="transcript-command__source">{sourceLabel}</span>
+          {command.cwd ? (
+            <span className="transcript-command__cwd" title={command.cwd}>
+              {displayCwd}
+            </span>
+          ) : null}
+        </span>
         {statusText ? (
-          <span className="transcript-command__status">{statusText}</span>
+          <span
+            className={`transcript-command__status transcript-command__status--${statusTone}`}
+          >
+            {statusText}
+          </span>
         ) : null}
       </div>
-      {command.cwd ? (
-        <p className="transcript-command__cwd" title={command.cwd}>
-          {displayCwd}
-        </p>
-      ) : null}
       <div className="transcript-command__pane-head">
         <span className="transcript-command__pane-label">
           {source === "tool" ? "Invocation" : "Command"}
@@ -622,10 +739,103 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
         style={paneLineStyle(shownOutputLineCount)}
         tabIndex={0}
       >
-        {shownOutput ? <pre><code>{shownOutput}</code></pre> : <p>No output captured.</p>}
+        {renderedOutput}
       </div>
     </div>
   );
+}
+
+function AnsiLinesView(props: {
+  lines: AnsiLine[];
+  omittedNote?: string;
+}) {
+  return (
+    <>
+      {props.lines.map((line, lineIndex) => (
+        <Fragment key={lineIndex}>
+          {lineIndex > 0 ? "\n" : null}
+          {line.map((segment, segmentIndex) => {
+            const css = ansiStyleToCss(segment.style);
+            return css ? (
+              <span key={segmentIndex} style={css}>
+                {segment.text}
+              </span>
+            ) : (
+              <Fragment key={segmentIndex}>{segment.text}</Fragment>
+            );
+          })}
+        </Fragment>
+      ))}
+      {props.omittedNote ? (
+        <>
+          {"\n"}
+          <span className="transcript-command__omitted">{props.omittedNote}</span>
+        </>
+      ) : null}
+    </>
+  );
+}
+
+function sliceAnsiLines(
+  lines: AnsiLine[],
+  visibleLineCount?: number,
+  charLimit?: number,
+): AnsiLine[] {
+  const limitedByLines =
+    typeof visibleLineCount === "number" ? lines.slice(0, visibleLineCount) : lines;
+  if (typeof charLimit !== "number") {
+    return limitedByLines;
+  }
+
+  let remaining = charLimit;
+  const result: AnsiLine[] = [];
+  for (let lineIndex = 0; lineIndex < limitedByLines.length; lineIndex += 1) {
+    if (lineIndex > 0) {
+      if (remaining <= 0) {
+        break;
+      }
+      remaining -= 1;
+    }
+    const line = limitedByLines[lineIndex]!;
+    const slicedLine: AnsiLine = [];
+    for (const segment of line) {
+      if (remaining <= 0) {
+        break;
+      }
+      if (segment.text.length <= remaining) {
+        slicedLine.push(segment);
+        remaining -= segment.text.length;
+      } else {
+        slicedLine.push({
+          ...segment,
+          text: segment.text.slice(0, remaining),
+        });
+        remaining = 0;
+        break;
+      }
+    }
+    result.push(slicedLine);
+    if (remaining <= 0) {
+      break;
+    }
+  }
+  return result;
+}
+
+function isFileReadDetail(
+  detail: AppServerThreadActivityDetail,
+  source: "shell" | "agent" | "tool",
+): boolean {
+  const command = detail.command;
+  if (!command || detail.kind !== "read" || !detail.path || source === "agent") {
+    return false;
+  }
+  if (source === "tool") {
+    return true;
+  }
+  // Legacy persisted ACP read_file replays omitted `source: "tool"`, leaving
+  // `rawCommand` unset and `displayCommand` identical to the read label.
+  return !command.rawCommand && command.displayCommand.trim() === detail.label.trim();
 }
 
 /** Lines of text, where a final newline ends the last line and starts none. */
@@ -660,38 +870,25 @@ function isAgentCommand(rawCommand: string | undefined): boolean {
     rawCommand === "closeAgent";
 }
 
-function sanitizeCommandOutput(value: string | undefined): string {
-  const normalizedNewlines = (value ?? "")
-    .replace(/\r\n/g, "\n")
-    .replace(/\r/g, "\n");
-  let sanitized = "";
-  for (const character of normalizedNewlines) {
-    const codePoint = character.codePointAt(0) ?? 0;
-    const isDisallowedControl =
-      codePoint <= 0x08
-      || codePoint === 0x0b
-      || codePoint === 0x0c
-      || (codePoint >= 0x0e && codePoint <= 0x1f)
-      || codePoint === 0x7f;
-    sanitized += isDisallowedControl ? "\uFFFD" : character;
-  }
-  return sanitized;
-}
-
 function buildOutputPreview(
   output: string,
   isExpanded: boolean,
-): { isTruncated: boolean; summary: string; text: string } {
-  if (isExpanded || output.length <= PREVIEW_CHARACTER_LIMIT) {
-    const lines = output.split("\n");
-    if (isExpanded || lines.length <= PREVIEW_LINE_LIMIT) {
-      return { isTruncated: false, summary: "", text: output };
-    }
+): {
+  charLimit?: number;
+  isTruncated: boolean;
+  omittedNote?: string;
+  summary: string;
+  text: string;
+  visibleLineCount?: number;
+} {
+  const lines = output.split("\n");
+  const lineLimited =
+    !isExpanded && lines.length >= PREVIEW_LINE_LIMIT + MIN_OMITTED_LINES;
+  const characterLimited = !isExpanded && output.length > PREVIEW_CHARACTER_LIMIT;
+  if (!lineLimited && !characterLimited) {
+    return { isTruncated: false, summary: "", text: output };
   }
 
-  const lines = output.split("\n");
-  const lineLimited = lines.length > PREVIEW_LINE_LIMIT;
-  const characterLimited = output.length > PREVIEW_CHARACTER_LIMIT;
   const visibleText = lineLimited
     ? lines.slice(0, PREVIEW_LINE_LIMIT).join("\n")
     : output.slice(0, PREVIEW_CHARACTER_LIMIT);
@@ -700,25 +897,53 @@ function buildOutputPreview(
   const summary = lineLimited
     ? `Show ${omittedLines.toLocaleString()} more line${omittedLines === 1 ? "" : "s"}`
     : `Show ${omittedChars.toLocaleString()} more character${omittedChars === 1 ? "" : "s"}`;
+  const omittedNote = `... ${lineLimited
+    ? `${omittedLines.toLocaleString()} line${omittedLines === 1 ? "" : "s"} omitted`
+    : `${omittedChars.toLocaleString()} character${omittedChars === 1 ? "" : "s"} omitted`}`;
   return {
+    charLimit: lineLimited ? undefined : PREVIEW_CHARACTER_LIMIT,
     isTruncated: true,
+    omittedNote,
     summary,
-    text: `${visibleText}\n... ${lineLimited
-      ? `${omittedLines.toLocaleString()} line${omittedLines === 1 ? "" : "s"} omitted`
-      : `${omittedChars.toLocaleString()} character${omittedChars === 1 ? "" : "s"} omitted`}`,
+    text: `${visibleText}\n${omittedNote}`,
+    visibleLineCount: lineLimited ? PREVIEW_LINE_LIMIT : undefined,
   };
+}
+
+type CommandStatusTone = "success" | "failed" | "running" | "neutral";
+
+function commandStatusTone(detail: AppServerThreadActivityDetail): CommandStatusTone {
+  const exitCode = detail.command?.exitCode;
+  const nonZeroExit = typeof exitCode === "number" && exitCode !== 0;
+  if (detail.status === "completed") {
+    return nonZeroExit ? "failed" : "success";
+  }
+  if (detail.status === "failed") {
+    return "failed";
+  }
+  if (detail.status === "in_progress") {
+    return "running";
+  }
+  return "neutral";
 }
 
 function formatCommandStatus(detail: AppServerThreadActivityDetail): string | undefined {
   const parts: string[] = [];
+  const exitCode = detail.command?.exitCode;
+  const nonZeroExit = typeof exitCode === "number" && exitCode !== 0;
+
   if (detail.status === "completed") {
-    parts.push(detail.command?.exitCode && detail.command.exitCode !== 0 ? "Failed" : "Success");
+    parts.push(nonZeroExit ? "Failed" : "Success");
   } else if (detail.status === "failed") {
     parts.push("Failed");
   } else if (detail.status === "in_progress") {
     parts.push("Running");
   } else if (detail.status === "cancelled") {
     parts.push("Cancelled");
+  }
+
+  if (nonZeroExit) {
+    parts.push(`exit ${exitCode}`);
   }
 
   if (typeof detail.command?.durationMs === "number") {
