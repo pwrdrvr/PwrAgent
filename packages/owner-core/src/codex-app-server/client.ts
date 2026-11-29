@@ -10905,8 +10905,11 @@ export class CodexAppServerClient {
             const directoryKey = projectKey ? path.resolve(projectKey) : "";
             let pending = directories.get(directoryKey);
             if (!pending) {
-              await background?.checkpoint();
-              pending = this.threadDirectoryEnricher(projectKey, caller);
+              // Publish the scan-local observation before yielding so
+              // concurrent rows cannot start their own checkout reads.
+              pending = background
+                ? background.checkpoint().then(() => this.threadDirectoryEnricher(projectKey, caller))
+                : this.threadDirectoryEnricher(projectKey, caller);
               directories.set(directoryKey, pending);
             }
             enrichment = await pending;

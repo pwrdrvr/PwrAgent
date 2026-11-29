@@ -55,15 +55,14 @@ import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
 import { listThreadTodosForAvailableOwners } from "../thread-todos/thread-todo-owners";
 
 /**
- * This owner's threads, as the cached provider listing has them. The same
- * listing backs the sidebar, so this is usually a cache hit: no navigation
- * index, overlay projection, PR, Git or messaging work for a card filter.
+ * To-dos need complete owner membership and titles. Share the sidebar's
+ * provider listing without waiting for another caller's checkout scan.
  */
 export async function listLocalTodoOwnerThreads() {
   return await getDesktopBackendRegistry().listThreads({
     callerReason: "thread-todo-owners",
-    // The sidebar index lists with directories, so this shares its cache entry.
-    enrichDirectories: true,
+    enrichDirectories: false,
+    skipPendingDirectoryEnrichment: true,
   });
 }
 
