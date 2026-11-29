@@ -7,9 +7,17 @@ const testDir = path.dirname(fileURLToPath(import.meta.url));
 const css = readFileSync(path.resolve(testDir, "../app.css"), "utf8");
 
 const HAIRLINE_SELECTOR =
-  ':root:is([data-platform="linux"], [data-platform="win32"]):not([data-window-frame="maximized"]):not([data-fullscreen="true"]) #root::after';
+  ':root:is([data-platform="linux"], [data-platform="win32"], [data-platform="darwin"]):not([data-window-frame="maximized"]):not([data-fullscreen="true"]) #root::after';
 
 const WIN32_GEOMETRY_SELECTOR = ':root[data-platform="win32"] #root::after';
+const MACOS_GEOMETRY_SELECTOR = ':root[data-platform="darwin"] #root::after';
+const MACOS_SMALL_CORNER_SELECTOR =
+  ':root[data-platform="darwin"][data-macos-corner="small"] #root::after';
+const GEOMETRY_SELECTORS = [
+  WIN32_GEOMETRY_SELECTOR,
+  MACOS_GEOMETRY_SELECTOR,
+  MACOS_SMALL_CORNER_SELECTOR,
+];
 
 /** Where a rule's own declaration block sits in app.css. */
 function ruleRange(selector: string): { start: number; end: number } {
@@ -27,20 +35,20 @@ function hairlineBody(): string {
   return css.slice(start, end);
 }
 
-function win32GeometryBody(): string {
-  const { start, end } = ruleRange(WIN32_GEOMETRY_SELECTOR);
+function ruleBody(selector: string): string {
+  const { start, end } = ruleRange(selector);
   return css.slice(start, end);
 }
 
 /**
- * The window's own edge on Linux, where Electron draws none (a frameless
+ * The window's own edge on every platform. Linux draws none (a frameless
  * window there gets an `OpaqueFrameView` with no border, no rounded corners,
- * and no drop shadow on X11), and on Windows, where DWM's default dark-grey
- * border vanishes between two of our dark windows.
+ * and no drop shadow on X11); DWM's default dark-grey border on Windows and
+ * the macOS window server's dark outline and shadow both vanish where one of
+ * our near-black windows overlaps another.
  *
- * None of this is checkable from macOS, and the renderer suite never runs with
- * `data-platform="linux"` or `"win32"`, so these assertions read the
- * stylesheet.
+ * The renderer suite never runs with a `data-platform` stamped, so these
+ * assertions read the stylesheet.
  */
 describe("window edge hairline", () => {
   it("paints a hairline that costs no layout and swallows no clicks", () => {
@@ -86,14 +94,10 @@ describe("window edge hairline", () => {
     expect(HAIRLINE_SELECTOR).toContain(':not([data-fullscreen="true"])');
   });
 
-  it("paints on Linux and Windows and leaves macOS to the window server", () => {
+  it("paints on Linux, Windows, and macOS", () => {
     expect(HAIRLINE_SELECTOR).toContain('[data-platform="linux"]');
     expect(HAIRLINE_SELECTOR).toContain('[data-platform="win32"]');
-    const edgeRules = [...css.matchAll(/\n([^\n{]*#root::after)\s*\{/g)]
-      .map((match) => match[1]);
-    for (const selector of edgeRules) {
-      expect(selector).not.toContain("darwin");
-    }
+    expect(HAIRLINE_SELECTOR).toContain('[data-platform="darwin"]');
   });
 
   it("gives the edge to every window, not only the one painting a strip", () => {
@@ -105,10 +109,10 @@ describe("window edge hairline", () => {
     // constant — contains "#root::after" compares a literal to itself and
     // stays green however the stylesheet is rewritten.
     const declared = [
-      ...css.matchAll(/\n(:root[^\n{]*\[data-platform="(?:linux|win32)"\][^\n{]*::after)\s*\{/g),
+      ...css.matchAll(/\n(:root[^\n{]*\[data-platform="(?:linux|win32|darwin)"\][^\n{]*::after)\s*\{/g),
     ]
       .map((match) => match[1])
-      .filter((selector) => selector !== WIN32_GEOMETRY_SELECTOR);
+      .filter((selector) => !GEOMETRY_SELECTORS.includes(selector));
 
     expect(declared, "app.css should declare exactly one painted edge").toEqual([
       HAIRLINE_SELECTOR,
@@ -132,11 +136,28 @@ describe("window edge hairline", () => {
     // the outermost pixels. A square line at inset 0 would be clipped at
     // every corner and could sit under that border, so on Windows the line
     // moves one pixel in, with the radius that stays concentric with 8px.
-    const body = win32GeometryBody();
+    const body = ruleBody(WIN32_GEOMETRY_SELECTOR);
     expect(body).toContain("inset: 1px;");
     expect(body).toContain("border-radius: 7px;");
+  });
+
+  it("follows the macOS window corner for the running release", () => {
+    // macOS clips our content to the window's own corner, so the line takes
+    // the same radius at inset 0. Measured on macOS 27 from a `hiddenInset`
+    // window's alpha mask: 16pt. Releases before macOS 26 round at 10pt, and
+    // `data-macos-corner` (from the OS version) selects that radius.
+    expect(ruleBody(MACOS_GEOMETRY_SELECTOR)).toContain("border-radius: 16px;");
+    expect(ruleBody(MACOS_SMALL_CORNER_SELECTOR)).toContain(
+      "border-radius: 10px;",
+    );
+    expect(ruleBody(MACOS_GEOMETRY_SELECTOR)).not.toContain("inset:");
+  });
+
+  it("leaves painting to the shared rule", () => {
     // Geometry only: whether the edge paints at all stays with the shared
-    // rule, so maximize and fullscreen drop it on Windows as on Linux.
-    expect(body).not.toContain("content:");
+    // rule, so maximize and fullscreen drop it on every platform alike.
+    for (const selector of GEOMETRY_SELECTORS) {
+      expect(ruleBody(selector)).not.toContain("content:");
+    }
   });
 });

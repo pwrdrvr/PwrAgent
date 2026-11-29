@@ -71,12 +71,12 @@ if (desktopApi?.platform) {
   document.documentElement.dataset.platform = desktopApi.platform;
 }
 
-// Linux gives a frameless window no edge of its own, and Windows gives one too
-// faint to tell two of our dark windows apart, so app.css paints one — and has
-// to know when the window is maximized and there is no edge left to draw.
-// Every window kind starts this, the same way every one of them stamps the
-// platform above: the auxiliary windows paint no strip of ours but get the
-// same hairline. No-ops on macOS.
+// No platform gives our dark windows an edge that survives one window over
+// another — Linux draws none, and the Windows and macOS outlines vanish against
+// our near-black surfaces — so app.css paints one, and has to know when the
+// window is maximized and there is no edge left to draw. Every window kind
+// starts this, the same way every one of them stamps the platform above: the
+// auxiliary windows paint no strip of ours but get the same hairline.
 startWindowFrameSync(desktopApi?.platform);
 const unsubscribeAppearance = desktopApi?.onAppearanceChanged?.(
   (appearance) => {

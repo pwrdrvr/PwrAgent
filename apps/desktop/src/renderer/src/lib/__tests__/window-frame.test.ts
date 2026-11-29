@@ -2,13 +2,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   __resetWindowFrameForTests,
   isWindowMaximized,
+  macosWindowCorner,
   startWindowFrameSync,
   subscribeWindowFrame,
 } from "../window-frame";
 
 type Listener = (maximized: boolean) => void;
 
-function stubDesktopApi(): {
+function stubDesktopApi(systemVersion?: string): {
   emit: Listener;
   subscribe: ReturnType<typeof vi.fn>;
   unsubscribe: ReturnType<typeof vi.fn>;
@@ -26,6 +27,7 @@ function stubDesktopApi(): {
     configurable: true,
     value: {
       platform: "linux",
+      systemVersion,
       onWindowFrameState: subscribe,
     },
   });
@@ -125,14 +127,37 @@ describe("window frame state", () => {
     expect(document.documentElement.dataset.windowFrame).toBe("maximized");
   });
 
-  it("does nothing on macOS", () => {
-    // macOS paints no hairline and draws no caption glyph from this, so the
-    // subscription would be a per-window IPC listener feeding a rule that
-    // cannot match. The attribute must stay absent, because the hairline
-    // selector is `:not([data-window-frame="maximized"])` — a "restored"
-    // stamp on macOS would be a match waiting for a platform typo.
-    const api = stubDesktopApi();
+  it("follows the window on macOS and stamps its corner size", () => {
+    // Zoom on an auxiliary window fills the screen, so the edge has to drop
+    // there as it does for a maximize.
+    const api = stubDesktopApi("27.2.1");
     startWindowFrameSync("darwin");
+
+    expect(api.subscribe).toHaveBeenCalledTimes(1);
+    expect(document.documentElement.dataset.windowFrame).toBe("restored");
+    expect(document.documentElement.dataset.macosCorner).toBe("large");
+  });
+
+  it("stamps the small corner before macOS 26", () => {
+    stubDesktopApi("15.6");
+    startWindowFrameSync("darwin");
+
+    expect(document.documentElement.dataset.macosCorner).toBe("small");
+  });
+
+  it("stamps no corner size off macOS", () => {
+    stubDesktopApi("10.0.26100");
+    startWindowFrameSync("win32");
+
+    expect(document.documentElement.dataset.macosCorner).toBeUndefined();
+  });
+
+  it("does nothing on a platform that paints no edge", () => {
+    // The attribute must stay absent, because the hairline selector is
+    // `:not([data-window-frame="maximized"])` — a stray "restored" stamp is a
+    // match waiting for a platform typo.
+    const api = stubDesktopApi();
+    startWindowFrameSync("freebsd");
 
     expect(api.subscribe).not.toHaveBeenCalled();
     expect(document.documentElement.dataset.windowFrame).toBeUndefined();
@@ -147,5 +172,21 @@ describe("window frame state", () => {
     expect(() => startWindowFrameSync(undefined)).not.toThrow();
 
     expect(document.documentElement.dataset.windowFrame).toBeUndefined();
+  });
+});
+
+describe("macOS window corner", () => {
+  it("is large from macOS 26 on and small before it", () => {
+    expect(macosWindowCorner("26.0")).toBe("large");
+    expect(macosWindowCorner("27.2.1")).toBe("large");
+    expect(macosWindowCorner("25.9")).toBe("small");
+    expect(macosWindowCorner("15.6.1")).toBe("small");
+    expect(macosWindowCorner("12.0")).toBe("small");
+  });
+
+  it("assumes the current release when the version is unreadable", () => {
+    expect(macosWindowCorner(undefined)).toBe("large");
+    expect(macosWindowCorner("")).toBe("large");
+    expect(macosWindowCorner("unknown")).toBe("large");
   });
 });

@@ -2035,7 +2035,8 @@ body,
   display: flow-root;
 }
 
-/* Every window's own edge, on the two platforms whose own edge we lose.
+/* Every window's own edge, on every platform: none gives one of our dark
+   windows an edge that survives against another.
 
    Electron gives a frameless Linux window an `OpaqueFrameView`: no border, no
    rounded corners, and no drop shadow on X11. Electron 43 made
@@ -2068,15 +2069,20 @@ body,
    Windows 11, a drop shadow. But with "Show accent color on title bars and
    window borders" off — the default — that border is a dark grey, and the
    shadow is all but gone against a dark desktop, so one of our dark windows
-   over another reads as one surface. bb, Orca, and T3 Code leave Windows to
-   DWM; we paint the same hairline there (the win32 rule below adjusts its
-   geometry). `data-fullscreen` drops it too: a fullscreen window is flush with
-   the screen just as a maximized one is.
+   over another reads as one surface.
 
-   macOS is left alone: the window server draws its own outline and shadow,
-   and its corner radius changes by window style and OS release, so a painted
-   line would have to guess at the curve it sits inside. */
-:root:is([data-platform="linux"], [data-platform="win32"]):not([data-window-frame="maximized"]):not([data-fullscreen="true"]) #root::after {
+   macOS is the same story. A `hiddenInset` window's own edge pixels are just
+   its content (captured without the shadow, they are pure black), and the
+   window server's outline and drop shadow are both dark: there is nothing
+   for them to darken against our near-black surfaces, so the window behind
+   shows no seam at all. Electron offers no border colour for the native
+   frame, so the hairline is the edge there too.
+
+   bb, Orca, and T3 Code leave the edge to the OS on Windows and macOS; their
+   dark windows merge the same way. The per-platform rules below fit the line
+   to each OS's corner. `data-fullscreen` drops it too: a fullscreen window is
+   flush with the screen just as a maximized one is. */
+:root:is([data-platform="linux"], [data-platform="win32"], [data-platform="darwin"]):not([data-window-frame="maximized"]):not([data-fullscreen="true"]) #root::after {
   content: "";
   position: fixed;
   inset: 0;
@@ -2095,6 +2101,21 @@ body,
 :root[data-platform="win32"] #root::after {
   inset: 1px;
   border-radius: 7px;
+}
+
+/* macOS rounds the window itself and clips our content to that curve, so the
+   hairline takes the same radius at inset 0: measured on macOS 27 from a
+   `hiddenInset` window's alpha mask, the corner is a 16pt circle, and a 16px
+   line keeps its full strength the whole way round (a squircle
+   `corner-shape` cut into the curve and was clipped). Releases before
+   macOS 26 round at 10pt; `data-macos-corner` comes from the OS version
+   (`lib/window-frame.ts`). */
+:root[data-platform="darwin"] #root::after {
+  border-radius: 16px;
+}
+
+:root[data-platform="darwin"][data-macos-corner="small"] #root::after {
+  border-radius: 10px;
 }
 
 body {

@@ -4299,6 +4299,10 @@ const desktopApi = Object.freeze({
     ipcRenderer.send(APP_MENU_POPUP_CHANNEL, request);
   },
   platform: process.platform,
+  systemVersion:
+    typeof process.getSystemVersion === "function"
+      ? process.getSystemVersion()
+      : undefined,
   versions: {
     chrome: process.versions.chrome,
     electron: process.versions.electron,

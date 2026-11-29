@@ -6,9 +6,9 @@ import { WINDOW_FRAME_SYNC_CHANNEL, type WindowFrameState } from "../../shared/i
  *
  * Two surfaces draw from it and neither can ask the DOM: the painted Linux
  * caption button picks its glyph from it, and the window hairline — the edge
- * app.css paints on Linux and Windows, where the OS edge is missing or too
- * faint to tell one dark window from another — has to disappear once the
- * frame is flush with the screen.
+ * app.css paints because no OS gives one dark window an edge that survives
+ * against another — has to disappear once the frame is flush with the
+ * screen.
  *
  * The glyph follows the WINDOW, not the last button press. A `maximize()` the
  * window manager declines fires nothing, and a maximize from somewhere else
@@ -65,12 +65,17 @@ export type WindowCreatingApp = Pick<App, "on">;
  * - **Windows** draws a 1px DWM border, but with "Show accent color on title
  *   bars and window borders" off (the default) it is a dark grey that
  *   disappears where one of our dark windows overlaps another.
- *
- * macOS is absent: its windows get a native outline and a drop shadow.
+ * - **macOS** draws a drop shadow and a faint outline with it, and a
+ *   `hiddenInset` window's own edge pixels are just its content (a capture
+ *   without the shadow shows pure black there). A dark shadow has nothing to
+ *   darken against our near-black surfaces, so the window behind shows no
+ *   seam. Zoom (the green button on the auxiliary windows) fills the screen,
+ *   so the edge drops there as it does for a maximize.
  */
 export const WINDOW_EDGE_PLATFORMS: ReadonlySet<NodeJS.Platform> = new Set([
   "linux",
   "win32",
+  "darwin",
 ]);
 
 /**

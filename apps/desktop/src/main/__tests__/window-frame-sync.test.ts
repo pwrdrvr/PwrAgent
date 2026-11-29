@@ -147,12 +147,22 @@ describe("window frame sync", () => {
       );
     });
 
-    it("subscribes nothing on macOS", () => {
-      // macOS floats its stoplights and draws its own window outline, so
-      // nothing there reads this: the subscription would be a per-window IPC
-      // send feeding a CSS rule that cannot match.
+    it("subscribes every window on macOS, which paints the hairline too", () => {
+      // The window server's outline and shadow are dark and vanish against
+      // our near-black surfaces; Zoom fills the screen, so the edge has to
+      // drop there.
       const app = appStub();
       installWindowFrameSync(app, "darwin");
+
+      expect(app.on).toHaveBeenCalledWith(
+        "browser-window-created",
+        expect.any(Function),
+      );
+    });
+
+    it("subscribes nothing on a platform that paints no edge", () => {
+      const app = appStub();
+      installWindowFrameSync(app, "freebsd");
 
       expect(app.on).not.toHaveBeenCalled();
     });
