@@ -1048,4 +1048,83 @@ describe("ACP registry cache fallback and shared /compact dispatch", () => {
     });
     refusedMonitor.dispose();
   });
+
+  it("schedules Claude prompt-cache-aware idle compaction 2m before expiry for subscription (58m) and API (3m), and skips if the clock jumped past expiry", async () => {
+    const MINUTE = 60_000;
+    const claudeRule: DesktopAutoCompactionRule = {
+      provider: "claude",
+      model: "*",
+      enabled: true,
+      idleBeforeCacheExpiry: true,
+    };
+
+    const runScenario = async (tier: "subscription" | "api", wakeOffsetMs?: number) => {
+      let now = 10_000;
+      const scheduled = new Map<number, { fireAt: number; callback: () => void }>();
+      let nextTimerId = 1;
+      const world = fakeRegistry({
+        backend: "claude",
+        model: "claude-sonnet-5-5",
+        canSteer: false,
+      });
+      const registry: AutoCompactionRegistry = {
+        ...world.registry,
+        resolveAutoCompactionPromptCacheTier: () => tier,
+      };
+      const monitor = createRegistryAutoCompactionMonitor({
+        registry,
+        resolveSavedRules: () => [claudeRule],
+        log: { info: vi.fn(), warn: vi.fn() },
+        now: () => now,
+        setTimer: (callback, ms) => {
+          const id = nextTimerId++;
+          scheduled.set(id, { fireAt: now + ms, callback });
+          return id;
+        },
+        clearTimer: (timer) => {
+          scheduled.delete(timer as number);
+        },
+      });
+      monitor.start();
+      try {
+        world.turnStarted("turn-1");
+        world.fill(110_000, 200_000);
+        world.turnCompleted("turn-1");
+        await monitor.idle();
+
+        expect(world.registry.startAutoCompaction).not.toHaveBeenCalled();
+        expect(scheduled.size).toBe(1);
+        const [timerId, pending] = [...scheduled.entries()][0]!;
+        const expectedDelay = tier === "subscription" ? 58 * MINUTE : 3 * MINUTE;
+        expect(pending.fireAt).toBe(10_000 + expectedDelay);
+
+        now = wakeOffsetMs !== undefined ? 10_000 + wakeOffsetMs : pending.fireAt;
+        scheduled.delete(timerId);
+        pending.callback();
+        await monitor.idle();
+        return {
+          startCalls: world.registry.startAutoCompaction.mock.calls.length,
+          state: monitor.stateFor("claude", "thread-1"),
+        };
+      } finally {
+        monitor.dispose();
+      }
+    };
+
+    // Subscription: fires at 58m while warm.
+    const sub = await runScenario("subscription");
+    expect(sub.startCalls).toBe(1);
+    expect(sub.state).toMatchObject({ phase: "compacting", reason: "idle-cache-expiry" });
+
+    // API: fires at 3m while warm.
+    const api = await runScenario("api");
+    expect(api.startCalls).toBe(1);
+    expect(api.state).toMatchObject({ phase: "compacting", reason: "idle-cache-expiry" });
+
+    // Sleep past 60m expiry: timer wakes up late, cache is already cold -> skip compaction.
+    const slept = await runScenario("subscription", 65 * MINUTE);
+    expect(slept.startCalls).toBe(0);
+    expect(slept.state).toMatchObject({ phase: "armed" });
+    expect(slept.state?.lastActivityAt).toBeUndefined();
+  });
 });

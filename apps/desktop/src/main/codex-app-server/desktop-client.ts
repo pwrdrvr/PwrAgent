@@ -9,7 +9,12 @@ import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import { CODEX_SIGN_IN_REQUIRED, codexAuthState } from "../codex-auth-state";
 import { getMainLogger } from "../log";
 import { enrichThreadDirectory } from "../app-server/thread-directory-enricher";
-import { collectDescendants, countOpenFileDescriptors, readProcessTable } from "../process-descendants";
+import {
+  collectDescendants,
+  countOpenFileDescriptors,
+  readProcessRssBytes,
+  readProcessTable,
+} from "../process-descendants";
 import { StdioJsonRpcTransport, type StdioJsonRpcTransportOptions } from "./stdio-transport";
 import { createOutpostCodexMessageRewriter } from "../headless/outpost-codex-sandbox";
 import { createOutpostAgentToolMessageRewriter } from "../headless/outpost-agent-tools";
@@ -77,13 +82,15 @@ export class CodexAppServerClient extends OwnerCodexAppServerClient {
       ),
       enrichThreadDirectory,
       sampleAppServerProcessTree: async (process) => {
-        const [table, openFdCount] = await Promise.all([
+        const [table, openFdCount, ownRssBytes] = await Promise.all([
           readProcessTable().catch(() => undefined),
           countOpenFileDescriptors(process.pid),
+          readProcessRssBytes(process.pid),
         ]);
         return {
           ...(table ? { childProcessCount: collectDescendants(table, process.pid).length } : {}),
           ...(openFdCount !== undefined ? { openFdCount } : {}),
+          ...(ownRssBytes !== undefined ? { ownRssBytes } : {}),
         };
       },
       invalidResponseMessageIdRecovery: {

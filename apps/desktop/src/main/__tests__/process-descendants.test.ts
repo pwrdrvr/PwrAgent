@@ -3,7 +3,10 @@ import readline from "node:readline";
 import { describe, expect, it, vi } from "vitest";
 import {
   collectDescendants,
+  parseLinuxProcStatusRssBytes,
   parseProcessTable,
+  parsePsRssBytes,
+  readProcessRssBytes,
   readProcessTable,
   reapSurvivingDescendants,
   type ProcessTableEntry,
@@ -118,4 +121,22 @@ describe("process table helpers", () => {
       }
     },
   );
+
+  it("parses Linux /proc/<pid>/status VmRSS and ps rss output into bytes", () => {
+    expect(parseLinuxProcStatusRssBytes([
+      "Name:\tcodex",
+      "VmPeak:\t2048000 kB",
+      "VmRSS:\t1572864 kB",
+      "Threads:\t12",
+    ].join("\n"))).toBe(1_572_864 * 1024);
+    expect(parseLinuxProcStatusRssBytes("Name:\tcodex\n")).toBeUndefined();
+    expect(parsePsRssBytes("  524288 \n")).toBe(524_288 * 1024);
+    expect(parsePsRssBytes("not-a-number")).toBeUndefined();
+  });
+
+  it.skipIf(process.platform === "win32")("reads live own RSS bytes for the current process", async () => {
+    const rss = await readProcessRssBytes(process.pid);
+    expect(rss).toBeTypeOf("number");
+    expect(rss!).toBeGreaterThan(0);
+  });
 });

@@ -340,14 +340,20 @@ export class CodexRuntimeSupervisor {
     if (this.context.lifecycle.closed || this.host().shutdownRequested || this.codexAppServerRecycleCheck) return;
     const settings = this.resolveCodexAppServerRecycleSettingsFn();
     const recycle = this.context.providers.codex.maybeRecycleIdleAppServer?.bind(this.context.providers.codex);
-    if (!settings.enabled || !recycle) return;
+    const checkHealth = this.context.providers.codex.checkAppServerHealth?.bind(this.context.providers.codex);
+    if (!settings.enabled || (!recycle && !checkHealth)) return;
     const check = (async () => {
-      await recycle({
-        settings,
-        isQuiescent: () => !this.context.lifecycle.closed
-          && !this.host().shutdownRequested
-          && !this.hasCodexWorkBlockingRecycle(),
-      });
+      if (recycle) {
+        await recycle({
+          settings,
+          isQuiescent: () => !this.context.lifecycle.closed
+            && !this.host().shutdownRequested
+            && !this.hasCodexWorkBlockingRecycle(),
+        });
+      }
+      if (checkHealth && !this.context.lifecycle.closed && !this.host().shutdownRequested) {
+        await checkHealth(settings);
+      }
     })().catch((error) => {
       backendRegistryLog.warn("Codex app server recycle check failed", {
         error: error instanceof Error ? error.message : String(error),

@@ -3,6 +3,8 @@ import type {
   AppServerNotification,
   AppServerPendingRequestNotification,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import type { CodexAppServerProcessSample } from "../../codex-app-server/app-server-recycle-policy";
+import type { CodexSilentWatchdogDecision } from "@pwragent/owner-core/codex-app-server/app-server-silent-watchdog";
 import type { CodexAppServerClient } from "../../codex-app-server/desktop-client";
 import type { CodexExecutableIdentity } from "../../codex-app-server/executable-identity";
 import {
@@ -37,7 +39,16 @@ export function fakeGeneration(
   const loaded = new Set<string>();
   const calls: Array<{ method: string; threadId?: string }> = [];
   const released: string[] = [];
-  const state = { initialized: false, closed: false, retired: false, retireAttempts: 0, closes: 0 };
+  const state = {
+    initialized: false,
+    closed: false,
+    retired: false,
+    retireAttempts: 0,
+    closes: 0,
+    sample: undefined as CodexAppServerProcessSample | undefined,
+    watchdogDecision: { kind: "healthy" } as CodexSilentWatchdogDecision,
+    hungRetirements: 0,
+  };
   let threadCounter = 0;
   const call = (method: string, threadId?: string) => {
     if (state.retired) throw new Error(`generation ${id} was asked to ${method} after it retired`);
@@ -78,6 +89,34 @@ export function fakeGeneration(
       state.retired = true;
       state.closed = true;
       return { kind: "retired" as const };
+    }),
+    readAppServerProcessSample: vi.fn(async () => (
+      state.initialized && !state.closed ? state.sample : undefined
+    )),
+    inspectAppServerSilentWatchdog: vi.fn(() => (
+      state.initialized && !state.closed && !state.retired
+        ? state.watchdogDecision
+        : { kind: "healthy" as const }
+    )),
+    retireHungAppServer: vi.fn(async (params: { timeoutMs: number; markRetired?: boolean }) => {
+      if (!state.initialized || state.closed || state.retired || state.watchdogDecision.kind !== "silent-hang") {
+        return { kind: "healthy" as const };
+      }
+      state.hungRetirements += 1;
+      if (params.markRetired) state.retired = true;
+      state.closed = true;
+      state.initialized = false;
+      const hungTurns = [...running];
+      running.clear();
+      for (const [threadId, turnId] of hungTurns) {
+        for (const listener of notifications) {
+          listener({
+            method: "turn/failed",
+            params: { threadId, turn: { id: turnId, status: "failed" } },
+          } as unknown as AppServerNotification);
+        }
+      }
+      return { kind: "retired" as const, hungTurns: hungTurns.length };
     }),
     close: vi.fn(async () => {
       state.closes += 1;

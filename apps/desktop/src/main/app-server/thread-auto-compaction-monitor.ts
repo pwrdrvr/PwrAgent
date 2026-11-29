@@ -2,8 +2,11 @@ import { readCodexContextWindow } from "@pwragent/shared/thread-context-window";
 import {
   effectiveAutoCompactionRules,
   resolveAutoCompactionThreshold,
+  resolveIdleAutoCompactionPolicy,
   type AutoCompactionThreshold,
+  type ClaudePromptCacheTier,
   type DesktopAutoCompactionRule,
+  type IdleAutoCompactionPolicy,
 } from "@pwragent/shared/auto-compaction";
 import type { AgentEvent, SteerTurnResponse } from "@pwragent/shared/contracts/agent";
 import { isAcpBackendId } from "@pwragent/shared/contracts/navigation";
@@ -15,6 +18,7 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   INITIAL_AUTO_COMPACTION_STATE,
+  evaluateIdleCompactionWindow,
   isAutoCompactionInFlight,
   stepAutoCompaction,
   type AutoCompactionCommand,
@@ -50,6 +54,10 @@ export type ThreadAutoCompactionHost = {
   /** Saved rules; the monitor merges the built-in defaults. */
   resolveSavedRules(): readonly DesktopAutoCompactionRule[];
   resolveThreadModel(params: { backend: AppServerBackendKind; threadId: string }): Promise<string | undefined>;
+  resolvePromptCacheTier?(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): ClaudePromptCacheTier | undefined | Promise<ClaudePromptCacheTier | undefined>;
   /** The running turn's id, or undefined when the thread is idle. */
   activeTurnId(params: { backend: AppServerBackendKind; threadId: string }): string | undefined;
   support(params: { backend: AppServerBackendKind; threadId: string }):
@@ -81,11 +89,15 @@ type ThreadEntry = {
   threadId: string;
   state: AutoCompactionState;
   threshold?: AutoCompactionThreshold;
+  idlePolicy?: IdleAutoCompactionPolicy;
+  lastModel?: string;
   /** Remembered from the last support lookup so hot-path events avoid async support I/O. */
   reportsFillOnNextTurn?: boolean;
   /** Serializes this thread's inputs across awaits. */
   chain: Promise<void>;
   settleTimer?: unknown;
+  idleTimer?: unknown;
+  idleScheduledAt?: number;
   startReadiness?: Promise<void>;
   lastFill?: ContextFill;
   published?: string;
@@ -148,7 +160,10 @@ export class ThreadAutoCompactionMonitor {
   dispose(): void {
     this.unsubscribe?.();
     this.unsubscribe = undefined;
-    for (const entry of this.threads.values()) this.clearSettleTimer(entry);
+    for (const entry of this.threads.values()) {
+      this.clearSettleTimer(entry);
+      this.clearIdleTimer(entry);
+    }
     this.threads.clear();
   }
 
@@ -213,15 +228,24 @@ export class ThreadAutoCompactionMonitor {
           : notification.method === "turn/failed"
             ? "failed"
             : "cancelled";
-        this.enqueueKnown(event.backend, threadId, async (entry) => this.apply(entry, {
-          kind: "turn-ended",
-          ...(turnId ? { turnId } : {}),
-          outcome,
-          context: await this.context(entry, {
-            ended: true,
-            includeSupport: entry.state.phase === "due",
-          }),
-        }));
+        const work = async (entry: ThreadEntry) => {
+          if (outcome === "completed") await this.refreshIdlePolicy(entry);
+          await this.apply(entry, {
+            kind: "turn-ended",
+            ...(turnId ? { turnId } : {}),
+            outcome,
+            now: this.now(),
+            context: await this.context(entry, {
+              ended: true,
+              includeSupport: entry.state.phase === "due",
+            }),
+          });
+        };
+        if (outcome === "completed" && this.hasIdleCompactionRules()) {
+          this.enqueue(event.backend, threadId, work);
+        } else {
+          this.enqueueKnown(event.backend, threadId, work);
+        }
         return;
       }
       case "thread/compacted":
@@ -276,6 +300,15 @@ export class ThreadAutoCompactionMonitor {
     if (this.threads.has(this.key(backend, threadId))) this.enqueue(backend, threadId, work);
   }
 
+  private now(): number {
+    return (this.host.now ?? Date.now)();
+  }
+
+  private hasIdleCompactionRules(): boolean {
+    return effectiveAutoCompactionRules(this.host.resolveSavedRules())
+      .some((rule) => rule.enabled && rule.idleBeforeCacheExpiry === true);
+  }
+
   private resolveRules() {
     const saved = this.host.resolveSavedRules();
     const key = JSON.stringify(saved);
@@ -289,11 +322,34 @@ export class ThreadAutoCompactionMonitor {
           // would be dropped and the next fill would send a second `/compact`.
           if (isAutoCompactionInFlight(entry.state.phase)) continue;
           this.clearSettleTimer(entry);
+          this.clearIdleTimer(entry);
+          entry.idlePolicy = undefined;
           entry.state = INITIAL_AUTO_COMPACTION_STATE;
         }
       }
     }
     return effectiveAutoCompactionRules(saved);
+  }
+
+  private async refreshIdlePolicy(
+    entry: ThreadEntry,
+    options: { rules?: ReturnType<ThreadAutoCompactionMonitor["resolveRules"]>; model?: string } = {},
+  ): Promise<IdleAutoCompactionPolicy | undefined> {
+    const rules = options.rules ?? this.resolveRules();
+    if (!rules.some((rule) => rule.enabled && rule.idleBeforeCacheExpiry === true)) {
+      entry.idlePolicy = undefined;
+      return undefined;
+    }
+    const model = options.model ?? entry.lastModel ?? await this.host.resolveThreadModel(entry);
+    if (model) entry.lastModel = model;
+    const promptCacheTier = await this.host.resolvePromptCacheTier?.(entry);
+    entry.idlePolicy = resolveIdleAutoCompactionPolicy({
+      rules,
+      backend: entry.backend,
+      model,
+      promptCacheTier,
+    });
+    return entry.idlePolicy;
   }
 
   /**
@@ -341,12 +397,14 @@ export class ThreadAutoCompactionMonitor {
     entry.lastFill = fill;
     const rules = this.resolveRules();
     const model = fill.model ?? await this.host.resolveThreadModel(entry);
+    if (model) entry.lastModel = model;
     entry.threshold = resolveAutoCompactionThreshold({
       rules,
       backend: entry.backend,
       model,
       reportedContextWindow: fill.reportedContextWindow,
     });
+    await this.refreshIdlePolicy(entry, { rules, model });
     const canDispatchOnFill =
       !entry.startReadiness
       && entry.threshold !== undefined
@@ -381,6 +439,7 @@ export class ThreadAutoCompactionMonitor {
     const step = stepAutoCompaction(entry.state, input);
     entry.state = step.state;
     this.syncSettleTimer(entry);
+    this.syncIdleTimer(entry);
     await this.publishState(entry);
     if (step.command) await this.run(entry, step.command);
   }
@@ -421,7 +480,10 @@ export class ThreadAutoCompactionMonitor {
       }
       case "start-compact": {
         this.host.log.info("auto-compaction starting /compact", {
-          ...identity, usedTokens: command.usedTokens, triggerTokens: command.triggerTokens,
+          ...identity,
+          usedTokens: command.usedTokens,
+          triggerTokens: command.triggerTokens,
+          ...(command.reason ? { reason: command.reason } : {}),
         });
         let result: CompactStartResult | undefined;
         try {
@@ -470,9 +532,84 @@ export class ThreadAutoCompactionMonitor {
       this.enqueueKnown(entry.backend, entry.threadId, async (current) => {
         if (current.startReadiness !== ready) return;
         current.startReadiness = undefined;
-        if (current.state.phase === "due" && current.lastFill) await this.onFill(current, current.lastFill);
+        if (current.state.phase === "due" && current.lastFill) {
+          await this.onFill(current, current.lastFill);
+          return;
+        }
+        if (current.state.phase === "armed" && current.state.lastActivityAt !== undefined) {
+          await this.refreshIdlePolicy(current);
+          const window = evaluateIdleCompactionWindow({
+            lastActivityAt: current.state.lastActivityAt,
+            usedTokens: current.state.lastFill,
+            now: this.now(),
+            policy: current.idlePolicy,
+          });
+          if (window.kind === "due" || window.kind === "expired") {
+            await this.apply(current, {
+              kind: "idle-tick",
+              now: this.now(),
+              policy: current.idlePolicy,
+              context: await this.context(current, { includeSupport: window.kind === "due" }),
+            });
+          } else {
+            this.syncIdleTimer(current);
+          }
+        }
       });
     });
+  }
+
+  private syncIdleTimer(entry: ThreadEntry): void {
+    if (entry.state.phase !== "armed" || entry.startReadiness) {
+      this.clearIdleTimer(entry);
+      return;
+    }
+    const window = evaluateIdleCompactionWindow({
+      lastActivityAt: entry.state.lastActivityAt,
+      usedTokens: entry.state.lastFill,
+      now: this.now(),
+      policy: entry.idlePolicy,
+    });
+    if (window.kind !== "wait" && window.kind !== "due") {
+      this.clearIdleTimer(entry);
+      return;
+    }
+    const delayMs = window.kind === "wait" ? Math.max(0, window.delayMs) : 0;
+    if (entry.idleTimer !== undefined && entry.idleScheduledAt === window.compactAt) return;
+    this.clearIdleTimer(entry);
+    const setTimer = this.host.setTimer ?? ((callback: () => void, ms: number) => {
+      const timer = setTimeout(callback, ms);
+      timer.unref?.();
+      return timer;
+    });
+    entry.idleScheduledAt = window.compactAt;
+    entry.idleTimer = setTimer(() => {
+      entry.idleTimer = undefined;
+      entry.idleScheduledAt = undefined;
+      this.enqueueKnown(entry.backend, entry.threadId, async (current) => {
+        const policy = await this.refreshIdlePolicy(current);
+        const now = this.now();
+        const currentWindow = evaluateIdleCompactionWindow({
+          lastActivityAt: current.state.lastActivityAt,
+          usedTokens: current.state.lastFill,
+          now,
+          policy,
+        });
+        await this.apply(current, {
+          kind: "idle-tick",
+          now,
+          policy,
+          context: await this.context(current, { includeSupport: currentWindow.kind === "due" }),
+        });
+      });
+    }, delayMs);
+  }
+
+  private clearIdleTimer(entry: ThreadEntry): void {
+    if (entry.idleTimer === undefined) return;
+    (this.host.clearTimer ?? ((timer: unknown) => clearTimeout(timer as ReturnType<typeof setTimeout>)))(entry.idleTimer);
+    entry.idleTimer = undefined;
+    entry.idleScheduledAt = undefined;
   }
 
   private syncSettleTimer(entry: ThreadEntry): void {
@@ -558,6 +695,10 @@ export type AutoCompactionRegistry = {
     | Pick<AutoCompactionContext, "canSteer" | "canStart" | "reportsFillOnNextTurn">
     | Promise<Pick<AutoCompactionContext, "canSteer" | "canStart" | "reportsFillOnNextTurn">>;
   resolveAutoCompactionModel(params: { backend: AppServerBackendKind; threadId: string }): Promise<string | undefined>;
+  resolveAutoCompactionPromptCacheTier?(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): ClaudePromptCacheTier | undefined | Promise<ClaudePromptCacheTier | undefined>;
   startAutoCompaction(params: {
     backend: AppServerBackendKind;
     threadId: string;
@@ -593,12 +734,18 @@ export function createRegistryAutoCompactionMonitor(params: {
   registry: AutoCompactionRegistry;
   resolveSavedRules: () => readonly DesktopAutoCompactionRule[];
   log: ThreadAutoCompactionHost["log"];
+  now?: ThreadAutoCompactionHost["now"];
+  setTimer?: ThreadAutoCompactionHost["setTimer"];
+  clearTimer?: ThreadAutoCompactionHost["clearTimer"];
 }): ThreadAutoCompactionMonitor {
   const { registry } = params;
   return new ThreadAutoCompactionMonitor({
     onEvent: (listener) => registry.onEvent(listener),
     resolveSavedRules: params.resolveSavedRules,
     resolveThreadModel: (identity) => registry.resolveAutoCompactionModel(identity),
+    ...(registry.resolveAutoCompactionPromptCacheTier
+      ? { resolvePromptCacheTier: (identity) => registry.resolveAutoCompactionPromptCacheTier!(identity) }
+      : {}),
     activeTurnId: (identity) => registry.getActiveTurnForThread(identity)?.turnId,
     support: (identity) => registry.autoCompactionSupport(identity),
     steerCompact: async ({ turnId, requestId, ...identity }) => {
@@ -619,5 +766,8 @@ export function createRegistryAutoCompactionMonitor(params: {
     },
     publish: (event) => registry.publishLocalEvent(event),
     log: params.log,
+    ...(params.now ? { now: params.now } : {}),
+    ...(params.setTimer ? { setTimer: params.setTimer } : {}),
+    ...(params.clearTimer ? { clearTimer: params.clearTimer } : {}),
   });
 }

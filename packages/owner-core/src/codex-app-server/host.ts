@@ -77,6 +77,7 @@ export type CodexClientHost = {
   sampleAppServerProcessTree: (process: CodexAppServerProcessInfo) => Promise<{
     childProcessCount?: number;
     openFdCount?: number;
+    ownRssBytes?: number;
   }>;
   /** Only desktop supplies its narrowly authorized repair at its original path. */
   invalidResponseMessageIdRecovery?: {

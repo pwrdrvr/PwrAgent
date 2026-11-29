@@ -471,6 +471,7 @@ export type BackendClient = {
    * which restart at an idle boundary instead.
    */
   rolloverAppServer?(params: { selection: number }): Promise<CodexAppServerRolloverOutcome>;
+  checkAppServerHealth?(settingsOverride?: CodexAppServerRecycleSettings): Promise<void>;
   maybeRecycleIdleAppServer?(params: {
     settings: CodexAppServerRecycleSettings;
     isQuiescent: () => boolean;

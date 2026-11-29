@@ -32,6 +32,8 @@
  * accepts, and it never has two requests open at once.
  */
 
+import type { IdleAutoCompactionPolicy } from "@pwragent/shared/auto-compaction";
+
 export type AutoCompactionPhase =
   | "armed"
   | "due"
@@ -44,15 +46,71 @@ export type AutoCompactionPhase =
 
 export type AutoCompactionHeldReason = "no-shrink" | "refused" | "unsupported";
 export type AutoCompactionTurnEndOutcome = "completed" | "failed" | "cancelled";
+export type AutoCompactionReason = "threshold" | "idle-cache-expiry";
+export type IdleCompactionPolicy = IdleAutoCompactionPolicy;
+
+export type IdleCompactionWindow =
+  | { kind: "disabled" }
+  | { kind: "too-small" }
+  | { kind: "wait"; compactAt: number; expiresAt: number; delayMs: number }
+  | { kind: "due"; compactAt: number; expiresAt: number; remainingWarmMs: number }
+  | { kind: "expired"; expiresAt: number };
+
+/**
+ * Evaluates where `now` falls in a thread's prompt-cache TTL window.
+ *
+ * Compaction is only due inside the warm lead window `[expiresAt - leadMs, expiresAt)`.
+ * Before that window, the thread stays idle without disturbing active prompt-cache reuse.
+ * At or after `expiresAt`, the cache is already cold so idle compaction must not fire.
+ */
+export function evaluateIdleCompactionWindow(params: {
+  lastActivityAt: number | undefined;
+  usedTokens: number | undefined;
+  now: number;
+  policy: IdleCompactionPolicy | undefined;
+}): IdleCompactionWindow {
+  const { lastActivityAt, usedTokens, now, policy } = params;
+  if (
+    !policy
+    || lastActivityAt === undefined
+    || !Number.isFinite(lastActivityAt)
+    || !Number.isFinite(now)
+    || !Number.isFinite(policy.cacheTtlMs)
+    || policy.cacheTtlMs <= 0
+    || !Number.isFinite(policy.leadMs)
+    || policy.leadMs <= 0
+    || policy.leadMs >= policy.cacheTtlMs
+    || !Number.isFinite(policy.minTokens)
+    || policy.minTokens < 0
+  ) {
+    return { kind: "disabled" };
+  }
+  if (usedTokens === undefined || !Number.isFinite(usedTokens) || usedTokens < policy.minTokens) {
+    return { kind: "too-small" };
+  }
+  const expiresAt = lastActivityAt + policy.cacheTtlMs;
+  const compactAt = expiresAt - policy.leadMs;
+  if (now < compactAt) {
+    return { kind: "wait", compactAt, expiresAt, delayMs: compactAt - now };
+  }
+  if (now >= expiresAt) {
+    return { kind: "expired", expiresAt };
+  }
+  return { kind: "due", compactAt, expiresAt, remainingWarmMs: expiresAt - now };
+}
 
 export type AutoCompactionState = {
   phase: AutoCompactionPhase;
   /** The last fill reported, in tokens. */
   lastFill?: number;
+  /** Timestamp of the last completed non-compaction turn, for idle pre-expiry compaction. */
+  lastActivityAt?: number;
   triggerTokens?: number;
   rearmTokens?: number;
   /** False when the rule says to wait for the turn instead of steering. */
   allowSteer?: boolean;
+  /** Why the active compaction episode was triggered. */
+  reason?: AutoCompactionReason;
   /** How the open or accepted request was made. */
   via?: "steer" | "start";
   /** This episode used its steer: accepted, refused, or found ineffective. */
@@ -122,6 +180,14 @@ export type AutoCompactionInput =
       turnId?: string;
       /** Defaults to `completed` when omitted. */
       outcome?: AutoCompactionTurnEndOutcome;
+      /** Wall-clock timestamp for arming prompt-cache-aware idle compaction. */
+      now?: number;
+      context: AutoCompactionContext;
+    }
+  | {
+      kind: "idle-tick";
+      now: number;
+      policy?: IdleCompactionPolicy;
       context: AutoCompactionContext;
     }
   | { kind: "compaction-observed"; context: AutoCompactionContext }
@@ -138,7 +204,7 @@ export type AutoCompactionInput =
 
 export type AutoCompactionCommand =
   | { kind: "steer-compact"; turnId: string; usedTokens: number; triggerTokens: number }
-  | { kind: "start-compact"; usedTokens: number; triggerTokens: number }
+  | { kind: "start-compact"; usedTokens: number; triggerTokens: number; reason?: AutoCompactionReason }
   | { kind: "start-continuation" };
 
 export type AutoCompactionStep = {
@@ -151,10 +217,16 @@ export const AUTO_COMPACTION_MAX_REFUSALS = 3;
 export const INITIAL_AUTO_COMPACTION_STATE: AutoCompactionState = { phase: "armed" };
 
 /** A new episode: keeps the last reading and threshold, forgets the rest. */
-function armed(state: AutoCompactionState): AutoCompactionState {
+function armed(
+  state: AutoCompactionState,
+  options: { clearActivity?: boolean } = {},
+): AutoCompactionState {
   return {
     phase: "armed",
     ...(state.lastFill !== undefined ? { lastFill: state.lastFill } : {}),
+    ...(!options.clearActivity && state.lastActivityAt !== undefined
+      ? { lastActivityAt: state.lastActivityAt }
+      : {}),
     ...(state.triggerTokens !== undefined ? { triggerTokens: state.triggerTokens } : {}),
     ...(state.rearmTokens !== undefined ? { rearmTokens: state.rearmTokens } : {}),
     ...(state.allowSteer !== undefined ? { allowSteer: state.allowSteer } : {}),
@@ -162,7 +234,7 @@ function armed(state: AutoCompactionState): AutoCompactionState {
 }
 
 function held(state: AutoCompactionState, reason: AutoCompactionHeldReason): AutoCompactionState {
-  return { ...armed(state), phase: "held", heldReason: reason };
+  return { ...armed(state, { clearActivity: true }), phase: "held", heldReason: reason };
 }
 
 /**
@@ -176,6 +248,8 @@ function dispatch(state: AutoCompactionState, context: AutoCompactionContext): A
   const due: AutoCompactionState = {
     ...state,
     phase: "due",
+    lastActivityAt: undefined,
+    reason: undefined,
     via: undefined,
     turnId: undefined,
     turnEnded: undefined,
@@ -193,6 +267,7 @@ function dispatch(state: AutoCompactionState, context: AutoCompactionContext): A
         state: {
           ...due,
           phase: "steering",
+          reason: "threshold",
           via: "steer",
           turnId: context.turnId,
           turnEnded: false,
@@ -210,25 +285,32 @@ function dispatch(state: AutoCompactionState, context: AutoCompactionContext): A
   if (context.canStart === "unsupported") return { state: held(state, "unsupported") };
   if (context.canStart === "blocked") return { state: due };
   return {
-    state: { ...due, phase: "starting", via: "start", dispatchedAtTokens: usedTokens },
+    state: {
+      ...due,
+      phase: "starting",
+      reason: "threshold",
+      via: "start",
+      dispatchedAtTokens: usedTokens,
+    },
     command: { kind: "start-compact", usedTokens, triggerTokens },
   };
 }
 
 /** The fill came down, or the provider reported a compaction. */
 function completed(state: AutoCompactionState, context: AutoCompactionContext): AutoCompactionStep {
-  if (state.via !== "steer") return { state: armed(state) };
+  const done = armed(state, { clearActivity: true });
+  if (state.via !== "steer") return { state: done };
   if (state.turnEnded && state.turnEndOutcome !== undefined && state.turnEndOutcome !== "completed") {
-    return { state: armed(state) };
+    return { state: done };
   }
   if (!context.turnRunning) {
-    return { state: armed(state), command: { kind: "start-continuation" } };
+    return { state: done, command: { kind: "start-continuation" } };
   }
   // Still in the steered turn: continue when it ends. In a later turn, that
   // turn carries the work on, so nothing is sent.
   return state.turnEnded
-    ? { state: armed(state) }
-    : { state: { ...armed(state), phase: "resume" } };
+    ? { state: done }
+    : { state: { ...done, phase: "resume" } };
 }
 
 /**
@@ -240,8 +322,9 @@ function finishDeferredCompaction(
   context: AutoCompactionContext,
 ): AutoCompactionStep {
   const next: AutoCompactionState = {
-    ...armed(state),
+    ...armed(state, { clearActivity: true }),
     phase: "verifying",
+    ...(state.reason ? { reason: state.reason } : {}),
     ...(state.via ? { via: state.via } : {}),
     ...(state.dispatchedAtTokens !== undefined ? { dispatchedAtTokens: state.dispatchedAtTokens } : {}),
     ...(context.turnRunning ? { sawNextTurn: true } : {}),
@@ -273,12 +356,26 @@ export function stepAutoCompaction(
     case "fill": {
       const threshold = input.threshold;
       if (!threshold) {
-        // No enabled rule. An open request keeps its tracking so its answer is
-        // still recorded; anything else rests.
+        // No enabled threshold rule. An open request keeps its tracking so its
+        // answer is still recorded; idle cache-expiry compactions settle on
+        // drop; anything else rests while keeping the idle activity anchor.
         if (state.phase === "steering" || state.phase === "starting") {
           return { state: { ...state, lastFill: input.usedTokens } };
         }
-        return { state: { phase: "armed", lastFill: input.usedTokens } };
+        if (state.phase === "compacting" && state.reason === "idle-cache-expiry") {
+          const next = { ...state, lastFill: input.usedTokens };
+          if (state.dispatchedAtTokens !== undefined && input.usedTokens < state.dispatchedAtTokens) {
+            return completed(next, input.context);
+          }
+          return next.turnEnded ? { state: armed(next, { clearActivity: true }) } : { state: next };
+        }
+        return {
+          state: {
+            phase: "armed",
+            lastFill: input.usedTokens,
+            ...(state.lastActivityAt !== undefined ? { lastActivityAt: state.lastActivityAt } : {}),
+          },
+        };
       }
       const next: AutoCompactionState = {
         ...state,
@@ -293,15 +390,25 @@ export function stepAutoCompaction(
         case "due":
           return below ? { state: armed(next) } : dispatch(next, input.context);
         case "steering":
-        case "starting":
-          return { state: below ? { ...next, evidence: true } : next };
+        case "starting": {
+          const shrunk = state.reason === "idle-cache-expiry"
+            ? state.dispatchedAtTokens !== undefined && input.usedTokens < state.dispatchedAtTokens
+            : below;
+          return { state: shrunk ? { ...next, evidence: true } : next };
+        }
         case "resume":
           return { state: next };
         case "compacting":
+          if (state.reason === "idle-cache-expiry") {
+            if (state.dispatchedAtTokens !== undefined && input.usedTokens < state.dispatchedAtTokens) {
+              return completed(next, input.context);
+            }
+            return next.turnEnded ? { state: armed(next, { clearActivity: true }) } : { state: next };
+          }
           if (below) return completed(next, input.context);
           return next.turnEnded ? retryOrHold(next, input.context) : { state: next };
         case "verifying":
-          if (below) return { state: armed(next) };
+          if (below) return { state: armed(next, { clearActivity: true }) };
           return state.sawNextTurn || input.context.turnRunning
             ? { state: held(next, "no-shrink") }
             : { state: next };
@@ -314,10 +421,10 @@ export function stepAutoCompaction(
     case "turn-started":
       if (state.phase === "resume") {
         // The next turn started without us and carries on the work.
-        return { state: armed(state) };
+        return { state: armed(state, { clearActivity: true }) };
       }
       if (state.phase === "verifying") {
-        return { state: { ...state, sawNextTurn: true } };
+        return { state: { ...state, sawNextTurn: true, lastActivityAt: undefined } };
       }
       if (
         (state.phase === "starting" || state.phase === "compacting")
@@ -327,17 +434,31 @@ export function stepAutoCompaction(
         // The compaction turn, before its request was answered with an id.
         return { state: { ...state, turnId: input.turnId, turnEnded: false } };
       }
+      if (state.lastActivityAt !== undefined && state.phase === "armed") {
+        // A new turn makes the thread active; clear the previous idle anchor.
+        return { state: armed(state, { clearActivity: true }) };
+      }
       return { state };
 
     case "turn-ended": {
       const outcome = input.outcome ?? "completed";
+      const activityTimestamp = outcome === "completed" && input.now !== undefined && Number.isFinite(input.now)
+        ? input.now
+        : undefined;
       switch (state.phase) {
+        case "armed":
+          return activityTimestamp !== undefined
+            ? { state: { ...state, lastActivityAt: activityTimestamp } }
+            : { state };
         case "due":
-          return dispatch(state, input.context);
+          return dispatch(
+            activityTimestamp !== undefined ? { ...state, lastActivityAt: activityTimestamp } : state,
+            input.context,
+          );
         case "resume":
           return outcome === "completed"
-            ? { state: armed(state), command: { kind: "start-continuation" } }
-            : { state: armed(state) };
+            ? { state: armed(state, { clearActivity: true }), command: { kind: "start-continuation" } }
+            : { state: armed(state, { clearActivity: true }) };
         case "steering":
         case "starting":
         case "compacting": {
@@ -347,7 +468,7 @@ export function stepAutoCompaction(
           if (!sameTurn) return { state };
           if (state.phase === "compacting") {
             if (outcome !== "completed") {
-              return { state: armed(state) };
+              return { state: armed(state, { clearActivity: true }) };
             }
             if (input.context.reportsFillOnNextTurn) {
               return finishDeferredCompaction(state, input.context);
@@ -360,6 +481,46 @@ export function stepAutoCompaction(
       }
     }
 
+    case "idle-tick": {
+      if (state.phase !== "armed") return { state };
+      if (input.context.turnRunning) {
+        return state.lastActivityAt !== undefined
+          ? { state: armed(state, { clearActivity: true }) }
+          : { state };
+      }
+      const window = evaluateIdleCompactionWindow({
+        lastActivityAt: state.lastActivityAt,
+        usedTokens: state.lastFill,
+        now: input.now,
+        policy: input.policy,
+      });
+      if (window.kind === "expired") {
+        return { state: armed(state, { clearActivity: true }) };
+      }
+      if (window.kind !== "due") return { state };
+      if (input.context.canStart === "unsupported") {
+        return { state: armed(state, { clearActivity: true }) };
+      }
+      if (input.context.canStart === "blocked") return { state };
+      const usedTokens = state.lastFill ?? 0;
+      const triggerTokens = input.policy!.minTokens;
+      return {
+        state: {
+          ...armed(state),
+          phase: "starting",
+          reason: "idle-cache-expiry",
+          via: "start",
+          dispatchedAtTokens: usedTokens,
+        },
+        command: {
+          kind: "start-compact",
+          usedTokens,
+          triggerTokens,
+          reason: "idle-cache-expiry",
+        },
+      };
+    }
+
     case "compaction-observed":
       switch (state.phase) {
         case "compacting":
@@ -367,12 +528,13 @@ export function stepAutoCompaction(
         case "steering":
         case "starting":
           // Evidence can arrive before the request's answer, which settles it.
-          return { state: { ...state, evidence: true } };
+          return { state: { ...state, evidence: true, lastActivityAt: undefined } };
+        case "armed":
         case "due":
         case "verifying":
         case "held":
-          // The provider compacted on its own.
-          return { state: armed(state) };
+          // The provider compacted on its own; disarm idle compaction until new activity.
+          return { state: armed(state, { clearActivity: true }) };
         default:
           return { state };
       }
@@ -388,6 +550,7 @@ export function stepAutoCompaction(
       const accepted: AutoCompactionState = {
         ...state,
         phase: "compacting",
+        lastActivityAt: undefined,
         ...(state.via === "steer" ? { steerUsed: true } : { startUsed: true }),
         ...(input.turnId !== undefined ? { turnId: input.turnId } : {}),
         turnEnded,
@@ -398,7 +561,7 @@ export function stepAutoCompaction(
       if (state.evidence) return completed(accepted, input.context);
       if (accepted.turnEnded) {
         if (accepted.turnEndOutcome !== undefined && accepted.turnEndOutcome !== "completed") {
-          return { state: armed(accepted) };
+          return { state: armed(accepted, { clearActivity: true }) };
         }
         if (accepted.turnEndOutcome === "completed" && input.context.reportsFillOnNextTurn) {
           return finishDeferredCompaction(accepted, input.context);
@@ -410,7 +573,11 @@ export function stepAutoCompaction(
     case "dispatch-refused": {
       if (state.phase !== "steering" && state.phase !== "starting") return { state };
       // The context came down anyway, by the provider's own compaction.
-      if (state.evidence) return { state: armed(state) };
+      if (state.evidence) return { state: armed(state, { clearActivity: true }) };
+      if (state.reason === "idle-cache-expiry") {
+        // Consume the idle window without retrying or holding threshold compaction.
+        return { state: armed(state, { clearActivity: true }) };
+      }
       const refusals = (state.refusals ?? 0) + 1;
       if (refusals >= AUTO_COMPACTION_MAX_REFUSALS) {
         return { state: held({ ...state, refusals }, "refused") };
@@ -424,7 +591,12 @@ export function stepAutoCompaction(
 
     case "dispatch-deferred":
       if (state.phase !== "steering" && state.phase !== "starting") return { state };
-      if (state.evidence) return { state: armed(state) };
+      if (state.evidence) return { state: armed(state, { clearActivity: true }) };
+      if (state.reason === "idle-cache-expiry") {
+        // Stay armed with `lastActivityAt` intact so the next idle tick can
+        // retry if the gate opens while the prompt cache is still warm.
+        return { state: armed(state) };
+      }
       return {
         state: {
           ...state,
@@ -439,6 +611,9 @@ export function stepAutoCompaction(
 
     case "settle-timeout":
       if (state.phase !== "compacting" || !state.turnEnded) return { state };
+      if (state.reason === "idle-cache-expiry") {
+        return { state: armed(state, { clearActivity: true }) };
+      }
       return (state.lastFill ?? 0) < (state.triggerTokens ?? 0)
         ? completed(state, input.context)
         : retryOrHold(state, input.context);

@@ -14822,6 +14822,14 @@ export class DesktopBackendRegistry {
     return overlay?.model ?? this.getCachedThreadSummary(params)?.model;
   }
 
+  /** Prompt-cache TTL tier for idle pre-expiry compaction, when known. */
+  resolveAutoCompactionPromptCacheTier(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): "subscription" | "api" | undefined {
+    return params.backend === "claude" ? this.claudeBackend.promptCacheTier?.() : undefined;
+  }
+
   /**
    * Steers an owner-requested compaction into a running turn, formatting the
    * thread's advertised or cached ACP compact command when applicable.

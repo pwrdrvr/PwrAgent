@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fc from "fast-check";
 import type { CodexExecutableIdentity } from "../codex-app-server/executable-identity";
+import {
+  DEFAULT_CODEX_APP_SERVER_MAX_OWN_RSS_BYTES,
+  DEFAULT_CODEX_APP_SERVER_RECYCLE_SETTINGS,
+} from "../codex-app-server/app-server-recycle-policy";
 import { poolFixture, settle } from "./helpers/codex-generation-pool-fixture";
 
 describe("Codex app server generations", () => {
@@ -602,5 +606,102 @@ describe("Codex app server generation model", () => {
       expect(fixture.pool.readAppServerGenerationStatus().draining).toEqual([]);
       // No retired process was asked to do anything afterwards (the fake throws).
     }), { numRuns: 150 });
+  });
+
+  it("drains a generation whose own RSS crosses 1.5 GiB without interrupting active turns", async () => {
+    const settings = { ...DEFAULT_CODEX_APP_SERVER_RECYCLE_SETTINGS };
+    const fixture = poolFixture({ resolveRecycleSettings: () => settings });
+    const { threadId: activeThread } = await fixture.pool.startThread({});
+    await fixture.pool.startTurn({ threadId: activeThread, input: [] });
+
+    // Cross the 1.5 GiB own-RSS ceiling after minUptimeMs.
+    fixture.gen(1).state.sample = {
+      pid: 1001,
+      startedAt: 0,
+      sampledAt: 60 * 60_000,
+      uptimeMs: 60 * 60_000,
+      ownRssBytes: DEFAULT_CODEX_APP_SERVER_MAX_OWN_RSS_BYTES + 1024,
+    };
+
+    await fixture.pool.checkAppServerHealth();
+
+    expect(fixture.generations).toHaveLength(2);
+    expect(fixture.pool.readAppServerGenerationStatus()).toEqual(expect.objectContaining({
+      current: 2,
+      lastRollover: expect.objectContaining({ generation: 2, reason: "own-rss" }),
+    }));
+    // The active turn stays uninterrupted on generation 1 while new work routes to generation 2.
+    expect(fixture.gen(1).state.retired).toBe(false);
+    const { threadId: freshThread } = await fixture.pool.startThread({});
+    expect(freshThread).toBe("g2-thread-1");
+    await fixture.pool.steerTurn({ threadId: activeThread, input: [], expectedTurnId: "g1-turn-2" } as never);
+    expect(fixture.gen(1).calls.filter((call) => call.method === "steerTurn")).toHaveLength(1);
+
+    // Once the active turn completes, generation 1 retires and reclaims its RSS.
+    fixture.gen(1).completeTurn(activeThread);
+    await settle();
+    expect(fixture.gen(1).state.retired).toBe(true);
+    expect(fixture.pool.readAppServerGenerationStatus().draining).toEqual([]);
+  });
+
+  it("rolls over and retires a silently hung generation while failing its wedged turn", async () => {
+    const settings = { ...DEFAULT_CODEX_APP_SERVER_RECYCLE_SETTINGS };
+    const fixture = poolFixture({ resolveRecycleSettings: () => settings });
+    const { threadId } = await fixture.pool.startThread({});
+    await fixture.pool.startTurn({ threadId, input: [] });
+
+    // Watchdog reports active progress first: must NOT roll over or interrupt.
+    fixture.gen(1).state.watchdogDecision = { kind: "blocked", reason: "active-progress" };
+    await fixture.pool.checkAppServerHealth();
+    expect(fixture.generations).toHaveLength(1);
+    expect(fixture.gen(1).state.retired).toBe(false);
+
+    // Watchdog reports a 120s accepted-turn silent hang: roll over and retire the wedged process.
+    fixture.gen(1).state.watchdogDecision = {
+      kind: "silent-hang",
+      silentMs: 120_000,
+      hungTurns: [{ threadId, turnId: "g1-turn-2", silentMs: 120_000 }],
+    };
+    await fixture.pool.checkAppServerHealth();
+
+    expect(fixture.generations).toHaveLength(2);
+    expect(fixture.pool.readAppServerGenerationStatus()).toEqual(expect.objectContaining({
+      current: 2,
+      lastRollover: expect.objectContaining({ generation: 2, reason: "silent-hang" }),
+      draining: [],
+    }));
+    expect(fixture.gen(1).state.retired).toBe(true);
+    expect(fixture.gen(1).state.hungRetirements).toBe(1);
+    expect(fixture.delivered.some((event) => event.method === "turn/failed" && event.threadId === threadId)).toBe(true);
+  });
+
+  it("retires a draining generation if its remaining accepted turn silently hangs", async () => {
+    const settings = { ...DEFAULT_CODEX_APP_SERVER_RECYCLE_SETTINGS };
+    const fixture = poolFixture({ resolveRecycleSettings: () => settings });
+    const { threadId } = await fixture.pool.startThread({});
+    await fixture.pool.startTurn({ threadId, input: [] });
+
+    // Trigger an own-RSS drain first; generation 1 enters draining.
+    fixture.gen(1).state.sample = {
+      pid: 1001,
+      startedAt: 0,
+      sampledAt: 60 * 60_000,
+      uptimeMs: 60 * 60_000,
+      ownRssBytes: DEFAULT_CODEX_APP_SERVER_MAX_OWN_RSS_BYTES,
+    };
+    await fixture.pool.checkAppServerHealth();
+    expect(fixture.pool.readAppServerGenerationStatus().current).toBe(2);
+    expect(fixture.gen(1).state.retired).toBe(false);
+
+    // Now generation 1's accepted turn silently wedges for 120s -> retired cleanly.
+    fixture.gen(1).state.watchdogDecision = {
+      kind: "silent-hang",
+      silentMs: 120_000,
+      hungTurns: [{ threadId, turnId: "g1-turn-2", silentMs: 120_000 }],
+    };
+    await fixture.pool.checkAppServerHealth();
+
+    expect(fixture.gen(1).state.retired).toBe(true);
+    expect(fixture.pool.readAppServerGenerationStatus().draining).toEqual([]);
   });
 });

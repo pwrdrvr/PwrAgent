@@ -77,4 +77,40 @@ describe("desktop config auto-compaction rules", () => {
       { provider: "claude", model: "claude-sonnet-5-5", enabled: true },
     ]);
   });
+
+  it("round-trips opt-in prompt-cache-aware idle compaction settings", () => {
+    const written = saveRules("", [
+      {
+        provider: "claude",
+        model: "*",
+        enabled: true,
+        idleBeforeCacheExpiry: true,
+        idleCacheTtlMinutes: 60,
+        idleLeadMinutes: 2,
+        idleMinTokens: 50_000,
+      },
+    ]);
+    expect(written).toBe([
+      "[[models.auto_compaction]]",
+      "provider = \"claude\"",
+      "model = \"*\"",
+      "enabled = true",
+      "idle_before_cache_expiry = true",
+      "idle_cache_ttl_minutes = 60",
+      "idle_lead_minutes = 2",
+      "idle_min_tokens = 50000",
+      "",
+    ].join("\n"));
+    expect(parseDesktopSettingsToml(written, "test.toml").models?.autoCompaction).toEqual([
+      {
+        provider: "claude",
+        model: "*",
+        enabled: true,
+        idleBeforeCacheExpiry: true,
+        idleCacheTtlMinutes: 60,
+        idleLeadMinutes: 2,
+        idleMinTokens: 50_000,
+      },
+    ]);
+  });
 });

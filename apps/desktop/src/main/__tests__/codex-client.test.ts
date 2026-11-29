@@ -18032,6 +18032,8 @@ describe("CodexAppServerClient", () => {
       maxUptimeMs: 8 * 60 * MINUTE,
       maxChildProcesses: 64,
       maxOpenFds: 1_024,
+      maxOwnRssBytes: Math.round(1.5 * 1024 * 1024 * 1024),
+      turnSilentWatchdogMs: 120_000,
       minUptimeMs: 30 * MINUTE,
     };
     const quiescent = () => true;
@@ -18369,6 +18371,73 @@ describe("CodexAppServerClient", () => {
         .toEqual({ kind: "not-running" });
       expect(await client.readAppServerProcessSample()).toBeUndefined();
       expect(MockTransport.instances.at(-1)!.connectCount).toBe(0);
+      await client.close();
+    });
+
+    it("recycles an idle server that exceeded its own-RSS ceiling and records ownRssBytes", async () => {
+      const ownRssBytes = settings.maxOwnRssBytes + 4096;
+      const { client, transport, advance } = await recycleFixture(2, {
+        sampleAppServerProcessTree: async () => ({ childProcessCount: 2, ownRssBytes }),
+      });
+      advance(45 * MINUTE);
+
+      const outcome = await client.maybeRecycleIdleAppServer({ settings, isQuiescent: quiescent });
+      expect(outcome).toEqual({
+        kind: "recycled",
+        record: expect.objectContaining({ reasons: ["own-rss"], ownRssBytes }),
+      });
+      expect(transport.closeCount).toBe(1);
+      await client.close();
+    });
+
+    it("detects a 120s silent hang after turn/start acceptance and retires cleanly without hurting progressing turns", async () => {
+      const { client, transport, advance } = await recycleFixture(2);
+      const failed: Array<{ threadId?: string; turnId?: string }> = [];
+      client.onNotification((event) => {
+        if (event.method === "turn/failed") {
+          const params = event.params as { threadId?: string; turnId?: string };
+          failed.push({ threadId: params.threadId, turnId: params.turnId });
+        }
+      });
+
+      const started = await client.startTurn({ threadId: "thread-2", input: [] });
+      advance(119_999);
+      expect(client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 })).toEqual({
+        kind: "blocked",
+        reason: "process-active",
+      });
+
+      advance(1);
+      expect(client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 })).toEqual({
+        kind: "silent-hang",
+        silentMs: 120_000,
+        hungTurns: [{ threadId: started.threadId, turnId: started.turnId, silentMs: 120_000 }],
+      });
+
+      const retired = await client.retireHungAppServer({ timeoutMs: 120_000 });
+      expect(retired).toEqual({ kind: "retired", hungTurns: 1 });
+      expect(transport.closeCount).toBe(1);
+      expect(failed).toEqual([{ threadId: started.threadId, turnId: started.turnId }]);
+      await client.close();
+    });
+
+    it("never marks an accepted turn silently hung once post-acceptance progress arrives", async () => {
+      const { client, transport, advance } = await recycleFixture(2);
+      const started = await client.startTurn({ threadId: "thread-2", input: [] });
+      transport.emitInbound({
+        method: "item/started",
+        params: {
+          threadId: started.threadId,
+          turnId: started.turnId,
+          item: { id: "cmd-1", type: "commandExecution" },
+        },
+      });
+      await vi.waitFor(() => expect(
+        client.inspectAppServerSilentWatchdog({ timeoutMs: 120_000 }),
+      ).toEqual({ kind: "blocked", reason: "active-progress" }));
+      advance(10 * MINUTE);
+      expect(await client.retireHungAppServer({ timeoutMs: 120_000 })).toEqual({ kind: "healthy" });
+      expect(transport.closeCount).toBe(0);
       await client.close();
     });
   });

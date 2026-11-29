@@ -814,6 +814,25 @@ export class ClaudeBackend {
     try { await discovery.promise; } finally { if (this.discovery === discovery) this.discovery = undefined; }
   }
 
+  /**
+   * Prompt-cache TTL tier for the active Claude sign-in: subscription accounts
+   * keep prompt caches warm for 1h; API/gateway billing keeps them warm for 5m.
+   * Returns undefined when auth has not been identified yet.
+   */
+  promptCacheTier(): "subscription" | "api" | undefined {
+    if (this.installation.authMethod === "claude-account" || this.planLimits.snapshot("claude")?.plan) {
+      return "subscription";
+    }
+    if (
+      this.installation.authMethod === "api-key"
+      || this.installation.authMethod === "gateway"
+      || this.installation.authMethod === "external"
+    ) {
+      return "api";
+    }
+    return undefined;
+  }
+
   summary(): BackendSummary {
     const available = this.available();
     return {
