@@ -4626,13 +4626,31 @@ function upsertLiveReasoningEntry(
     delta?: CodexReasoningDeltaNotification;
   },
 ): ThreadSessionEntry {
-  const flushed = flushPendingAssistantToOptimistic(current);
-  let matchingIndex = -1;
-  for (let index = flushed.optimisticEntries.length - 1; index >= 0; index -= 1) {
-    const entry = flushed.optimisticEntries[index];
+  let preFlushMatchIndex = -1;
+  for (let index = current.optimisticEntries.length - 1; index >= 0; index -= 1) {
+    const entry = current.optimisticEntries[index];
     if (entry?.type === "reasoning" && entry.id === params.itemId) {
-      matchingIndex = index;
+      preFlushMatchIndex = index;
       break;
+    }
+  }
+  // Keep an open final assistant bubble pending when a mid-response reasoning
+  // block arrives or updates, so subsequent text deltas continue appending to
+  // the same bubble and the reasoning block orders directly ahead of it (matching
+  // replay). Commentary bubbles still flush before subsequent reasoning items.
+  const keepPendingFinalAssistant =
+    preFlushMatchIndex !== -1 || current.pendingAssistantMessage?.phase === "final";
+  const flushed = keepPendingFinalAssistant
+    ? current
+    : flushPendingAssistantToOptimistic(current);
+  let matchingIndex = preFlushMatchIndex;
+  if (matchingIndex === -1) {
+    for (let index = flushed.optimisticEntries.length - 1; index >= 0; index -= 1) {
+      const entry = flushed.optimisticEntries[index];
+      if (entry?.type === "reasoning" && entry.id === params.itemId) {
+        matchingIndex = index;
+        break;
+      }
     }
   }
   let existing: AppServerThreadReasoningEntry | undefined =
@@ -4686,6 +4704,16 @@ function upsertLiveReasoningEntry(
 
   const sequence = readRendererSequence(existing) ?? flushed.nextLiveEntrySequence;
   const sequencedEntry = withRendererSequence(nextEntry, sequence);
+  let nextPendingAssistantMessage = flushed.pendingAssistantMessage;
+  let nextLiveEntrySequence = Math.max(flushed.nextLiveEntrySequence, sequence + 1);
+  if (
+    nextPendingAssistantMessage?.phase === "final"
+    && (readRendererSequence(nextPendingAssistantMessage) ?? -1) <= sequence
+  ) {
+    const bumpedSequence = nextLiveEntrySequence;
+    nextPendingAssistantMessage = withRendererSequence(nextPendingAssistantMessage, bumpedSequence);
+    nextLiveEntrySequence = bumpedSequence + 1;
+  }
 
   if (matchingIndex !== -1) {
     const optimisticEntries = [...flushed.optimisticEntries];
@@ -4695,8 +4723,9 @@ function upsertLiveReasoningEntry(
       expectOwnUpdate: true,
       interacted: true,
       lastTouchedAt: params.now,
-      nextLiveEntrySequence: Math.max(flushed.nextLiveEntrySequence, sequence + 1),
+      nextLiveEntrySequence,
       optimisticEntries,
+      pendingAssistantMessage: nextPendingAssistantMessage,
     };
   }
 
@@ -4705,8 +4734,9 @@ function upsertLiveReasoningEntry(
     expectOwnUpdate: true,
     interacted: true,
     lastTouchedAt: params.now,
-    nextLiveEntrySequence: Math.max(flushed.nextLiveEntrySequence, sequence + 1),
+    nextLiveEntrySequence,
     optimisticEntries: [...flushed.optimisticEntries, sequencedEntry],
+    pendingAssistantMessage: nextPendingAssistantMessage,
   };
 }
 
@@ -7979,7 +8009,27 @@ export function useThreadSessionState(params: {
           const { itemId, delta } = event.notification.params;
           const isSamePendingMessage = current.pendingAssistantMessage?.id === itemId;
           const browserDraft = current.browserCompletionDrafts?.get(itemId);
-          const previousMessage = isSamePendingMessage ? current.pendingAssistantMessage : browserDraft;
+          let resumedOptimisticIndex = -1;
+          if (!isSamePendingMessage && !browserDraft && !current.pendingAssistantMessage) {
+            for (let index = current.optimisticEntries.length - 1; index >= 0; index -= 1) {
+              const entry = current.optimisticEntries[index];
+              if (entry?.type === "message" && entry.role === "assistant" && entry.id === itemId) {
+                resumedOptimisticIndex = index;
+                break;
+              }
+            }
+          }
+          const resumedOptimisticMessage =
+            resumedOptimisticIndex !== -1
+              ? (current.optimisticEntries[resumedOptimisticIndex] as AppServerThreadMessageEntry)
+              : undefined;
+          const previousMessage = isSamePendingMessage
+            ? current.pendingAssistantMessage
+            : browserDraft ?? resumedOptimisticMessage;
+          const nextOptimisticEntries =
+            resumedOptimisticIndex !== -1
+              ? current.optimisticEntries.filter((_, index) => index !== resumedOptimisticIndex)
+              : current.optimisticEntries;
           const turn = buildTurnMetadata({
             fallbackId: event.notification.params.turnId ?? previousMessage?.turn?.id ?? current.activeTurnId,
             fallbackStartedAt: current.activeTurnStartedAt,
@@ -8034,6 +8084,7 @@ export function useThreadSessionState(params: {
             interacted: true,
             lastTouchedAt: nextLastTouchedAt,
             nextLiveEntrySequence: nextEntrySequence,
+            optimisticEntries: nextOptimisticEntries,
             pendingAssistantMessage: bufferBrowserCompletion ? undefined : nextMessage,
             browserCompletionDrafts,
             response: flushedResponse,

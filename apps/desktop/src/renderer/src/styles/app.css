@@ -65711,12 +65711,16 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   font-size: 11.5px;
 }
 
-/* Codex reasoning / thinking disclosure */
+/* Reasoning / thinking disclosure (Codex, Claude, ACP) */
 .transcript-reasoning {
   display: flex;
   flex-direction: column;
   gap: 6px;
   margin: 4px 0;
+}
+
+.transcript-reasoning[data-status="in_progress"] .transcript-reasoning__label {
+  color: var(--text-secondary);
 }
 
 .transcript-reasoning__header {
@@ -65791,6 +65795,8 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   display: flex;
   flex-direction: column;
   gap: 8px;
+  max-height: 280px;
+  overflow-y: auto;
   margin-left: 6px;
   padding: 8px 12px;
   border-left: 2px solid var(--border-strong);

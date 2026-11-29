@@ -18,9 +18,104 @@ function formatReasoningHeading(entry: AppServerThreadReasoningEntry): string {
   return "Thought";
 }
 
-function summarizeReasoningPreview(entry: AppServerThreadReasoningEntry): string | undefined {
-  const firstSummary = entry.summary.find((part) => part.trim().length > 0)?.trim();
-  const source = firstSummary ?? entry.content.find((part) => part.trim().length > 0)?.trim();
+const PREVIEW_MAX_LENGTH = 96;
+const PREVIEW_SCAN_LIMIT = 256;
+const MAX_TRAILING_LINE_SCAN = 1024;
+
+function isWhitespaceCode(code: number): boolean {
+  return (
+    code === 32
+    || code === 9
+    || code === 10
+    || code === 13
+    || code === 11
+    || code === 12
+    || code === 160
+  );
+}
+
+function extractLeadingPreviewSlice(part: string): string | undefined {
+  let start = 0;
+  while (start < part.length && isWhitespaceCode(part.charCodeAt(start))) {
+    start += 1;
+  }
+  if (start >= part.length) {
+    return undefined;
+  }
+  return part.slice(start, start + PREVIEW_SCAN_LIMIT);
+}
+
+function extractTrailingLinePreviewSlice(part: string): string | undefined {
+  // Scan backward from the end with a strict character bound so streaming
+  // preview extraction stays O(1) per chunk even on huge newline-free blocks.
+  let end = part.length;
+  while (end > 0 && isWhitespaceCode(part.charCodeAt(end - 1))) {
+    end -= 1;
+  }
+  if (end === 0) {
+    return undefined;
+  }
+  const scanFloor = Math.max(0, end - MAX_TRAILING_LINE_SCAN);
+  let lineStart = end;
+  let hitLineBreak = false;
+  while (lineStart > scanFloor) {
+    const code = part.charCodeAt(lineStart - 1);
+    if (code === 10 || code === 13) {
+      hitLineBreak = true;
+      break;
+    }
+    lineStart -= 1;
+  }
+  if (!hitLineBreak && scanFloor > 0) {
+    // Line exceeded MAX_TRAILING_LINE_SCAN without a newline: show its tail.
+    const tailFloor = Math.max(scanFloor, end - PREVIEW_SCAN_LIMIT);
+    let tailStart = tailFloor;
+    while (tailStart < end && !isWhitespaceCode(part.charCodeAt(tailStart))) {
+      tailStart += 1;
+    }
+    while (tailStart < end && isWhitespaceCode(part.charCodeAt(tailStart))) {
+      tailStart += 1;
+    }
+    return part.slice(tailStart < end ? tailStart : tailFloor, end);
+  }
+  while (lineStart < end && isWhitespaceCode(part.charCodeAt(lineStart))) {
+    lineStart += 1;
+  }
+  if (lineStart >= end) {
+    return undefined;
+  }
+  const boundedEnd = Math.min(end, lineStart + PREVIEW_SCAN_LIMIT);
+  return part.slice(lineStart, boundedEnd);
+}
+
+function extractPreviewSource(
+  parts: readonly string[],
+  preferLatest: boolean,
+): string | undefined {
+  if (!preferLatest) {
+    for (let index = 0; index < parts.length; index += 1) {
+      const slice = extractLeadingPreviewSlice(parts[index]!);
+      if (slice !== undefined) {
+        return slice;
+      }
+    }
+    return undefined;
+  }
+  for (let index = parts.length - 1; index >= 0; index -= 1) {
+    const slice = extractTrailingLinePreviewSlice(parts[index]!);
+    if (slice !== undefined) {
+      return slice;
+    }
+  }
+  return undefined;
+}
+
+export function summarizeReasoningPreview(
+  entry: Pick<AppServerThreadReasoningEntry, "status" | "summary" | "content">,
+): string | undefined {
+  const preferLatest = entry.status === "in_progress";
+  const summarySource = extractPreviewSource(entry.summary, preferLatest);
+  const source = summarySource ?? extractPreviewSource(entry.content, preferLatest);
   if (!source) {
     return undefined;
   }
@@ -28,7 +123,9 @@ function summarizeReasoningPreview(entry: AppServerThreadReasoningEntry): string
   if (!singleLine) {
     return undefined;
   }
-  return singleLine.length > 96 ? `${singleLine.slice(0, 95).trimEnd()}…` : singleLine;
+  return singleLine.length > PREVIEW_MAX_LENGTH
+    ? `${singleLine.slice(0, PREVIEW_MAX_LENGTH - 1).trimEnd()}…`
+    : singleLine;
 }
 
 export const TranscriptReasoning = memo(function TranscriptReasoning({
@@ -46,8 +143,10 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
 
   const heading = formatReasoningHeading(entry);
   const preview = !expanded ? summarizeReasoningPreview(entry) : undefined;
-  const summaryParts = entry.summary.filter((part) => part.trim().length > 0);
-  const contentParts = entry.content.filter((part) => part.trim().length > 0);
+  const summaryParts =
+    expanded && hasText ? entry.summary.filter((part) => /\S/.test(part)) : [];
+  const contentParts =
+    expanded && hasText ? entry.content.filter((part) => /\S/.test(part)) : [];
 
   return (
     <aside

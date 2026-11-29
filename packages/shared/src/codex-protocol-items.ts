@@ -222,8 +222,8 @@ export function hasReasoningEntryText(
   entry: Pick<AppServerThreadReasoningEntry, "summary" | "content">,
 ): boolean {
   return (
-    entry.summary.some((part) => part.trim().length > 0)
-    || entry.content.some((part) => part.trim().length > 0)
+    entry.summary.some((part) => /\S/.test(part))
+    || entry.content.some((part) => /\S/.test(part))
   );
 }
 

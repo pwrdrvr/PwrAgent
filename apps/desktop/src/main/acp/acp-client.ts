@@ -20,6 +20,7 @@ import type {
   AppServerMcpElicitationSchema,
   AppServerPendingRequestNotification,
   AppServerThreadMessageEntry,
+  AppServerThreadReasoningEntry,
   AppServerThreadReplay,
   AppServerThreadMessagePart,
   ThreadExecutionMode,
@@ -44,6 +45,7 @@ import {
   readAcpUpdateTimestamp,
   loadAcpReplayKit,
   type AcpReplayKit,
+  type AcpSessionReasoningDelta,
   type AcpSessionReplayNormalizerOptions,
   type AcpSessionUpdate,
   type AcpReplayPromptIdentity,
@@ -404,6 +406,7 @@ type AcpCompactPromptUsage = {
 
 type AcpActiveTurn = {
   assistantText: string;
+  lastAssistantMessageItemId?: string;
   hasAssistantImage?: boolean;
   /** The agent compacted its history while this prompt ran. */
   compacted?: boolean;
@@ -454,6 +457,8 @@ type AcpHydratedSessionHistory = {
 type AcpSessionUpdateEvent = {
   assistantMessageItemId?: string;
   completedAssistantMessage?: AppServerThreadMessageEntry;
+  completedReasoning?: AppServerThreadReasoningEntry;
+  reasoningDelta?: AcpSessionReasoningDelta;
   fromSessionLoad?: boolean;
   contextUsageSource?: "compaction" | "session";
   completedAcpCompactionRequest?: true;
@@ -488,6 +493,7 @@ export type AcpAgentClientOptions = {
   onSessionUpdate?: (event: AcpSessionUpdateEvent) => Promise<void> | void;
   onPromptError?: (event: {
     completedAssistantMessage?: AppServerThreadMessageEntry;
+    completedReasoning?: AppServerThreadReasoningEntry;
     sessionId: string;
     turnId: string;
     error: unknown;
@@ -1677,6 +1683,7 @@ export class AcpAgentClient {
         const messageId = `user:${activeTurn.turnId}:steer:${params.interjectionId}`;
         const normalizer = this.normalizerFor(params.sessionId);
         const previousActiveAssistantId = normalizer.readActiveAssistantMessageId();
+        const previousActiveReasoningId = normalizer.readActiveReasoningId();
         const replay = normalizer.recordSteeredUserPrompt({
           sessionId: params.sessionId,
           messageId,
@@ -1687,6 +1694,9 @@ export class AcpAgentClient {
         });
         const completedAssistantMessage = previousActiveAssistantId
           ? normalizer.readMessageEntry(previousActiveAssistantId)
+          : undefined;
+        const completedReasoning = previousActiveReasoningId
+          ? normalizer.readReasoningEntry(previousActiveReasoningId)
           : undefined;
         const update: Record<string, unknown> = {
           kind: "pwragent_steered_user_prompt",
@@ -1711,6 +1721,7 @@ export class AcpAgentClient {
           replay,
           turnId: activeTurn.turnId,
           ...(completedAssistantMessage ? { completedAssistantMessage } : {}),
+          ...(completedReasoning ? { completedReasoning } : {}),
         });
       } else {
         const lightweightAttachments = persistableAttachmentParts(params.parts);
@@ -1793,6 +1804,7 @@ export class AcpAgentClient {
       const receivedAt = this.now();
       const normalizer = this.normalizerFor(params.sessionId);
       const previousActiveAssistantId = normalizer.readActiveAssistantMessageId();
+      const previousActiveReasoningId = normalizer.readActiveReasoningId();
       const replay = normalizer.recordSteeredUserPrompt({
         sessionId: params.sessionId,
         messageId,
@@ -1803,6 +1815,9 @@ export class AcpAgentClient {
       });
       const completedAssistantMessage = previousActiveAssistantId
         ? normalizer.readMessageEntry(previousActiveAssistantId)
+        : undefined;
+      const completedReasoning = previousActiveReasoningId
+        ? normalizer.readReasoningEntry(previousActiveReasoningId)
         : undefined;
       const update: Record<string, unknown> = {
         kind: "pwragent_steered_user_prompt",
@@ -1824,6 +1839,7 @@ export class AcpAgentClient {
       }
       void this.notifySessionUpdate({
         ...(completedAssistantMessage ? { completedAssistantMessage } : {}),
+        ...(completedReasoning ? { completedReasoning } : {}),
         sessionId: params.sessionId,
         replay,
         turnId: activeTurn.turnId,
@@ -2598,6 +2614,9 @@ export class AcpAgentClient {
           ...(finished.completedAssistantMessage
             ? { completedAssistantMessage: finished.completedAssistantMessage }
             : {}),
+          ...(finished.completedReasoning
+            ? { completedReasoning: finished.completedReasoning }
+            : {}),
           sessionId,
           ...(clearAgentInstructionsDigest && compactUsage ? { completedAcpCompactionRequest: true } : {}),
           replay: finished.replay,
@@ -2653,6 +2672,9 @@ export class AcpAgentClient {
           this.options.onPromptError?.({
             ...(finished.completedAssistantMessage
               ? { completedAssistantMessage: finished.completedAssistantMessage }
+              : {}),
+            ...(finished.completedReasoning
+              ? { completedReasoning: finished.completedReasoning }
               : {}),
             sessionId,
             turnId: activeTurn.turnId,
@@ -3348,6 +3370,9 @@ export class AcpAgentClient {
     const previousActiveAssistantId = activeTurn
       ? normalizer.readActiveAssistantMessageId()
       : undefined;
+    const previousActiveReasoningId = activeTurn
+      ? normalizer.readActiveReasoningId()
+      : undefined;
     const loadReplayTimestamp =
       fromSessionLoad && readAcpUpdateTimestamp(update) === undefined
         ? loadState?.lastTimestampedTranscriptAt
@@ -3363,17 +3388,25 @@ export class AcpAgentClient {
           || v2State?.state === "idle")
         && activeTurn !== undefined,
     } satisfies AcpSessionUpdate);
-    const shouldTrackAssistantTextUpdate =
-      updateKind === "agent_message_chunk" ||
-      (updateKind === "agent_thought_chunk"
-        && this.normalizerOptions.surfaceThoughtsAsMessages === true);
+    const reasoningDelta =
+      activeTurn && !fromSessionLoad
+        ? normalizer.consumeLastReasoningDelta()
+        : undefined;
+    const shouldTrackAssistantTextUpdate = updateKind === "agent_message_chunk";
     const text = readUpdateText(update);
     const currentActiveAssistantId = activeTurn
       ? normalizer.readActiveAssistantMessageId()
       : undefined;
+    const currentActiveReasoningId = activeTurn
+      ? normalizer.readActiveReasoningId()
+      : undefined;
     const completedAssistantMessage =
       previousActiveAssistantId && previousActiveAssistantId !== currentActiveAssistantId
         ? normalizer.readMessageEntry(previousActiveAssistantId)
+        : undefined;
+    const completedReasoning =
+      previousActiveReasoningId && previousActiveReasoningId !== currentActiveReasoningId
+        ? normalizer.readReasoningEntry(previousActiveReasoningId)
         : undefined;
     // Replay owns message boundaries, including metadata, late tool progress,
     // explicit IDs, and phase changes. A second live-only tracker can split a
@@ -3384,7 +3417,17 @@ export class AcpAgentClient {
         : undefined;
     if (activeTurn && updateKind === "agent_message_chunk") {
       if (assistantMessageItemId && text) {
+        if (
+          activeTurn.lastAssistantMessageItemId
+          && activeTurn.lastAssistantMessageItemId !== assistantMessageItemId
+          && activeTurn.assistantText.trim().length > 0
+          && !/\s$/.test(activeTurn.assistantText)
+          && !/^\s/.test(text)
+        ) {
+          activeTurn.assistantText += "\n\n";
+        }
         activeTurn.assistantText += text;
+        activeTurn.lastAssistantMessageItemId = assistantMessageItemId;
       }
       if (!activeTurn.hasAssistantImage && extractAcpContentImageParts(update.content).length > 0) {
         activeTurn.hasAssistantImage = true;
@@ -3403,6 +3446,8 @@ export class AcpAgentClient {
     const event: AcpSessionUpdateEvent = {
       assistantMessageItemId,
       ...(completedAssistantMessage ? { completedAssistantMessage } : {}),
+      ...(completedReasoning ? { completedReasoning } : {}),
+      ...(reasoningDelta ? { reasoningDelta } : {}),
       ...(fromSessionLoad ? { fromSessionLoad: true } : {}),
       sessionId,
       replay,
@@ -4969,6 +5014,7 @@ export class AcpAgentClient {
   ): {
     assistantText: string;
     completedAssistantMessage?: AppServerThreadMessageEntry;
+    completedReasoning?: AppServerThreadReasoningEntry;
     replay: AppServerThreadReplay;
     turnId?: string;
   } {
@@ -4980,6 +5026,7 @@ export class AcpAgentClient {
     this.touchSession(sessionId);
     const normalizer = this.normalizerFor(sessionId);
     const previousActiveAssistantId = normalizer.readActiveAssistantMessageId();
+    const previousActiveReasoningId = normalizer.readActiveReasoningId();
     const replay = normalizer.recordTurnFinished(
       activeTurn?.turnId,
       completedAt,
@@ -4987,6 +5034,9 @@ export class AcpAgentClient {
     );
     const completedAssistantMessage = previousActiveAssistantId
       ? normalizer.readMessageEntry(previousActiveAssistantId)
+      : undefined;
+    const completedReasoning = previousActiveReasoningId
+      ? normalizer.readReasoningEntry(previousActiveReasoningId)
       : undefined;
     // Use the existing idle write so remembering one accepted context block
     // or clearing delivered instructions after `/compact` does not introduce
@@ -5000,6 +5050,7 @@ export class AcpAgentClient {
     return {
       assistantText: activeTurn?.assistantText ?? "",
       ...(completedAssistantMessage ? { completedAssistantMessage } : {}),
+      ...(completedReasoning ? { completedReasoning } : {}),
       replay,
       turnId: activeTurn?.turnId,
     };

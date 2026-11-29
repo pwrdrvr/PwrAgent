@@ -130,9 +130,9 @@ import {
   AcpSessionReplayNormalizer,
   acpSessionReplayNormalizerOptions,
   inferAcpReplayTurns,
+  isAcpResponseCompletedUpdateKind,
   loadAcpReplayKit,
   readAcpContentText,
-  shouldSurfaceAcpThoughtsAsMessages,
   type AcpReplayKit,
 } from "../acp/acp-session-normalizer";
 import { AcpStdioJsonRpcTransport } from "../acp/acp-stdio-transport";
@@ -3856,9 +3856,11 @@ export class AcpBackendAdapter {
       onSessionUpdate: async ({
         assistantMessageItemId,
         completedAssistantMessage,
+        completedReasoning,
         completedAcpCompactionRequest,
         contextUsageSource,
         fromSessionLoad,
+        reasoningDelta,
         sessionId,
         replay,
         title,
@@ -4061,6 +4063,27 @@ export class AcpBackendAdapter {
             });
           }
         }
+        if (turnId && !fromSessionLoad && completedReasoning) {
+          await this.emit({
+            backend: agent.backendId,
+            notification: {
+              method: "item/completed",
+              params: {
+                threadId: sessionId,
+                turnId,
+                item: {
+                  id: completedReasoning.id,
+                  type: "reasoning",
+                  summary: completedReasoning.summary,
+                  content: completedReasoning.content,
+                  ...(completedReasoning.durationMs !== undefined
+                    ? { durationMs: completedReasoning.durationMs }
+                    : {}),
+                },
+              },
+            },
+          });
+        }
         if (turnId && !fromSessionLoad && completedAssistantMessage) {
           const completedImages = completedAssistantMessage.parts?.filter(
             (part): part is AppServerThreadImagePart => part.type === "image",
@@ -4069,7 +4092,10 @@ export class AcpBackendAdapter {
             const completedPhase = acpCompletedAssistantMessagePhase(
               completedAssistantMessage.phase,
               (promptSettledTurnFinished && update.stopReason !== "cancelled")
-                || updateKind === "pwragent_steered_user_prompt",
+                || updateKind === "pwragent_steered_user_prompt"
+                || isAcpResponseCompletedUpdateKind(updateKind)
+                || updateKind === "agent_thought_chunk"
+                || updateKind === "agent_message_chunk",
             );
             await this.emit({
               backend: agent.backendId,
@@ -4104,12 +4130,46 @@ export class AcpBackendAdapter {
             }),
           });
         }
-        if (
-          turnId &&
-          (updateKind === "agent_message_chunk" ||
-            (updateKind === "agent_thought_chunk" &&
-              shouldSurfaceAcpThoughtsAsMessages(agent.backendId)))
-        ) {
+        if (turnId && !fromSessionLoad && reasoningDelta) {
+          if (reasoningDelta.reopened) {
+            // Reopen the existing reasoning item in O(1) bytes so prior
+            // content is preserved without resending the full history array on
+            // every mid-response interleaved thought, then stream only the new
+            // delta below.
+            await this.emit({
+              backend: agent.backendId,
+              notification: {
+                method: "item/started",
+                params: {
+                  threadId: sessionId,
+                  turnId,
+                  item: {
+                    id: reasoningDelta.entry.id,
+                    type: "reasoning",
+                    summary: [],
+                    content: [],
+                  },
+                },
+              },
+            });
+          }
+          if (reasoningDelta.delta) {
+            await this.emit({
+              backend: agent.backendId,
+              notification: {
+                method: "item/reasoning/textDelta",
+                params: {
+                  threadId: sessionId,
+                  turnId,
+                  itemId: reasoningDelta.itemId,
+                  contentIndex: reasoningDelta.contentIndex,
+                  delta: reasoningDelta.delta,
+                },
+              },
+            });
+          }
+        }
+        if (turnId && updateKind === "agent_message_chunk") {
           const delta = agentMessageDelta ?? readAcpUpdateText(update);
           // The client deliberately leaves the item ID unset when a provider
           // sends a whitespace-only chunk after a tool boundary. Do not revive
@@ -4118,8 +4178,6 @@ export class AcpBackendAdapter {
           // the same artifact. Preserve whitespace only when it continues an
           // already-active assistant item.
           if (delta && (assistantMessageItemId || delta.trim())) {
-            const phase =
-              updateKind === "agent_thought_chunk" ? "commentary" : "final";
             await this.emit({
               backend: agent.backendId,
               notification: {
@@ -4130,7 +4188,7 @@ export class AcpBackendAdapter {
                   itemId:
                     assistantMessageItemId ?? `assistant:${turnId ?? sessionId}`,
                   delta,
-                  phase,
+                  phase: "final",
                 },
               },
             });
@@ -4236,7 +4294,28 @@ export class AcpBackendAdapter {
         // that running turn. Live lifecycle is owned by turn/started and the
         // prompt-settled terminal events, not transcript replay snapshots.
       },
-      onPromptError: async ({ completedAssistantMessage, sessionId, turnId, error, usage }) => {
+      onPromptError: async ({ completedAssistantMessage, completedReasoning, sessionId, turnId, error, usage }) => {
+        if (completedReasoning) {
+          await this.emit({
+            backend: agent.backendId,
+            notification: {
+              method: "item/completed",
+              params: {
+                threadId: sessionId,
+                turnId,
+                item: {
+                  id: completedReasoning.id,
+                  type: "reasoning",
+                  summary: completedReasoning.summary,
+                  content: completedReasoning.content,
+                  ...(completedReasoning.durationMs !== undefined
+                    ? { durationMs: completedReasoning.durationMs }
+                    : {}),
+                },
+              },
+            },
+          }).catch(() => undefined);
+        }
         if (completedAssistantMessage) {
           const completedImages = completedAssistantMessage.parts?.filter(
             (part): part is AppServerThreadImagePart => part.type === "image",

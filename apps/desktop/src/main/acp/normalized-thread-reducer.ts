@@ -30,10 +30,26 @@ import {
   type NormalizedToolCallUpdate,
 } from "@pwrdrvr/agent-core";
 
+export type ReducedNormalizedReasoningEntry = {
+  type: "reasoning";
+  id: string;
+  summary: string[];
+  content: string[];
+  status?: "in_progress" | "completed";
+};
+
+export type ReducedNormalizedThreadEntry =
+  | NormalizedThreadEntry
+  | ReducedNormalizedReasoningEntry;
+
+export type ReducedNormalizedThread = Omit<NormalizedThread, "entries"> & {
+  entries: ReducedNormalizedThreadEntry[];
+};
+
 export function reduceNormalizedThread(
   events: readonly NormalizedThreadEvent[],
   threadId = "thread",
-): NormalizedThread {
+): ReducedNormalizedThread {
   const reducer = new NormalizedThreadReducer(threadId);
   for (const event of events) {
     reducer.apply(event);
@@ -43,11 +59,13 @@ export function reduceNormalizedThread(
 
 class NormalizedThreadReducer {
   private readonly base: NormalizedThread;
-  private readonly entries: NormalizedThreadEntry[] = [];
+  private readonly entries: ReducedNormalizedThreadEntry[] = [];
   private status: NormalizedThreadActivity = "idle";
 
   /** itemId → index in `entries` of the open assistant message entry. */
   private readonly messageEntryByItem = new Map<string, number>();
+  /** itemId → index in `entries` of the reasoning entry. */
+  private readonly reasoningEntryByItem = new Map<string, number>();
   /** toolCall id → index in `entries` of the activity entry holding it. */
   private readonly activityByTool = new Map<string, number>();
 
@@ -61,30 +79,33 @@ class NormalizedThreadReducer {
         this.status = "active";
         break;
       case "agent_message_delta":
-        this.appendAssistantDelta("final", event.itemId, event.delta);
+        this.completeOpenReasoning();
+        this.appendAssistantDelta(event.itemId, event.delta);
         break;
       case "reasoning_delta":
-        // Reasoning is surfaced as assistant text when the agent's quirk says
-        // so; the kit already gates this (it only emits reasoning_delta when
-        // surfaceThoughts is true), so treat it like an assistant delta.
-        this.appendAssistantDelta("reasoning", event.itemId, event.delta);
+        this.appendReasoningDelta(event.itemId, event.delta);
         break;
       case "agent_message":
+        this.completeOpenReasoning();
         this.setAssistantMessage(event.message);
         break;
       case "tool_call":
+        this.completeOpenReasoning();
         this.upsertToolCall(event.toolCall);
         break;
       case "tool_call_update":
         this.mergeToolCallUpdate(event.toolCall);
         break;
       case "plan_update":
+        this.completeOpenReasoning();
         this.upsertPlan(event.plan);
         break;
       case "turn_completed":
+        this.completeOpenReasoning();
         this.status = "idle";
         break;
       case "error":
+        this.completeOpenReasoning();
         this.status = "idle";
         break;
       // Not part of the transcript view:
@@ -97,7 +118,7 @@ class NormalizedThreadReducer {
     }
   }
 
-  thread(): NormalizedThread {
+  thread(): ReducedNormalizedThread {
     const messages = this.entries
       .filter((e): e is NormalizedMessageEntry => e.type === "message")
       .map(({ type: _t, turn: _turn, ...message }) => message satisfies NormalizedMessage);
@@ -116,11 +137,10 @@ class NormalizedThreadReducer {
   }
 
   private appendAssistantDelta(
-    phase: "final" | "reasoning",
     itemId: string,
     delta: string,
   ): void {
-    const messageKey = `${phase}:${itemId}`;
+    const messageKey = `final:${itemId}`;
     const existingIndex = this.messageEntryByItem.get(messageKey);
     if (existingIndex !== undefined) {
       const entry = this.entries[existingIndex] as NormalizedMessageEntry;
@@ -137,6 +157,38 @@ class NormalizedThreadReducer {
     this.entries.push(entry);
   }
 
+  private appendReasoningDelta(itemId: string, delta: string): void {
+    const existingIndex = this.reasoningEntryByItem.get(itemId);
+    if (existingIndex !== undefined) {
+      const entry = this.entries[existingIndex] as ReducedNormalizedReasoningEntry;
+      const lastIndex = Math.max(0, entry.content.length - 1);
+      entry.content[lastIndex] = `${entry.content[lastIndex] ?? ""}${delta}`;
+      entry.status = "in_progress";
+      return;
+    }
+    if (!delta.trim()) {
+      return;
+    }
+    const entry: ReducedNormalizedReasoningEntry = {
+      type: "reasoning",
+      id: itemId,
+      summary: [],
+      content: [delta.trimStart()],
+      status: "in_progress",
+    };
+    this.reasoningEntryByItem.set(itemId, this.entries.length);
+    this.entries.push(entry);
+  }
+
+  private completeOpenReasoning(): void {
+    for (const index of this.reasoningEntryByItem.values()) {
+      const entry = this.entries[index];
+      if (entry?.type === "reasoning" && entry.status === "in_progress") {
+        entry.status = "completed";
+      }
+    }
+  }
+
   private setAssistantMessage(message: NormalizedMessage): void {
     const messageKey = `final:${message.id}`;
     const existingIndex = this.messageEntryByItem.get(messageKey);
@@ -147,10 +199,10 @@ class NormalizedThreadReducer {
       // separate, so preserve the streamed final entry.
       return;
     }
-    const reasoningIndex = this.messageEntryByItem.get(`reasoning:${message.id}`);
+    const reasoningIndex = this.reasoningEntryByItem.get(message.id);
     if (reasoningIndex !== undefined) {
-      const reasoningEntry = this.entries[reasoningIndex] as NormalizedMessageEntry;
-      if (reasoningEntry.text === message.text) {
+      const reasoningEntry = this.entries[reasoningIndex] as ReducedNormalizedReasoningEntry;
+      if (reasoningEntry.content.join("") === message.text) {
         return;
       }
     }

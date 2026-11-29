@@ -590,12 +590,14 @@ describe("AcpSessionReplayNormalizer", () => {
       },
     });
 
-    expect(replay.messages).toEqual([
+    expect(replay.messages).toEqual([]);
+    expect(replay.entries).toEqual([
       expect.objectContaining({
-        role: "assistant",
-        text:
+        type: "reasoning",
+        content: [
           "I found the thread creation path.\n\n" +
-          "**Refining Button Logic**\nI am checking the disabled state.",
+            "**Refining Button Logic**\nI am checking the disabled state.",
+        ],
       }),
     ]);
   });
@@ -2038,7 +2040,7 @@ describe("AcpSessionReplayNormalizer", () => {
     ]);
   });
 
-  it("ignores transient Grok interaction updates without splitting text", () => {
+  it("ignores transient Grok interaction updates without splitting text, while splitting on response_completed", () => {
     const normalizer = new AcpSessionReplayNormalizer();
 
     normalizer.apply({
@@ -2050,7 +2052,6 @@ describe("AcpSessionReplayNormalizer", () => {
       "tool_call_delta_chunk",
       "pending_interaction",
       "interaction_resolved",
-      "response_completed",
     ]) {
       normalizer.apply({
         sessionId: "session-1",
@@ -2058,17 +2059,32 @@ describe("AcpSessionReplayNormalizer", () => {
         update: { sessionUpdate },
       });
     }
-    const replay = normalizer.apply({
+    normalizer.apply({
       sessionId: "session-1",
       receivedAt: 1002,
-      update: { sessionUpdate: "agent_message_chunk", content: "after" },
+      update: { sessionUpdate: "agent_message_chunk", content: "after." },
+    });
+    normalizer.apply({
+      sessionId: "session-1",
+      receivedAt: 1003,
+      update: { sessionUpdate: "response_completed" },
+    });
+    const replay = normalizer.apply({
+      sessionId: "session-1",
+      receivedAt: 1004,
+      update: { sessionUpdate: "agent_message_chunk", content: "Second response." },
     });
 
     expect(replay.entries).toEqual([
       expect.objectContaining({
         type: "message",
         role: "assistant",
-        text: "Before after",
+        text: "Before after.",
+      }),
+      expect.objectContaining({
+        type: "message",
+        role: "assistant",
+        text: "Second response.",
       }),
     ]);
   });
@@ -2898,7 +2914,7 @@ describe("AcpSessionReplayNormalizer", () => {
     ).toBe(false);
   });
 
-  it("records thought chunks as assistant response messages", () => {
+  it("records thought chunks as reasoning entries without polluting assistant prose messages", () => {
     const normalizer = new AcpSessionReplayNormalizer();
 
     const replay = normalizer.apply({
@@ -2912,13 +2928,14 @@ describe("AcpSessionReplayNormalizer", () => {
 
     expect(replay.entries).toEqual([
       expect.objectContaining({
-        type: "message",
-        id: "assistant:session-1:0",
-        role: "assistant",
-        text: "Inspecting project files.",
+        type: "reasoning",
+        id: "reasoning:session-1:0",
+        status: "in_progress",
+        content: ["Inspecting project files."],
       }),
     ]);
-    expect(replay.lastAssistantMessage).toBe("Inspecting project files.");
+    expect(replay.messages).toEqual([]);
+    expect(replay.lastAssistantMessage).toBeUndefined();
   });
 
   it("can hide thought chunks when the backend also sends user-visible messages", () => {
@@ -3181,8 +3198,9 @@ describe("AcpSessionReplayNormalizer", () => {
         },
       }),
       expect.objectContaining({
-        type: "message",
-        phase: "commentary",
+        type: "reasoning",
+        status: "completed",
+        content: ["I will search first."],
         turn: expect.objectContaining({
           id: "turn-1",
           status: "completed",
@@ -3240,13 +3258,17 @@ describe("AcpSessionReplayNormalizer", () => {
 
     expect(
       replay.entries.map((entry) =>
-        entry.type === "message" ? `${entry.id}:${entry.text}` : entry.type
+        entry.type === "message"
+          ? `${entry.id}:${entry.text}`
+          : entry.type === "reasoning"
+            ? `${entry.id}:${entry.content.join("")}`
+            : entry.type
       ),
     ).toEqual([
       "user:turn-1:does it build?",
-      "assistant:turn-1:0:I will inspect package scripts.",
+      "reasoning:turn-1:0:I will inspect package scripts.",
       "activity",
-      "assistant:turn-1:1:The build script is available.",
+      "reasoning:turn-1:1:The build script is available.",
     ]);
   });
 

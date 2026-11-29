@@ -9,6 +9,7 @@ import {
   type AppServerThreadMessageEntry,
   type AppServerThreadMessagePart,
   type AppServerThreadPlanEntry,
+  type AppServerThreadReasoningEntry,
   type AppServerThreadReplay,
   type AppServerThreadStatus,
   type AppServerThreadTurnStatus,
@@ -133,8 +134,11 @@ export async function loadAcpReplayKit(): Promise<AcpReplayKit> {
   return await import("@pwrdrvr/agent-acp");
 }
 
-export function shouldSurfaceAcpThoughtsAsMessages(backendId: string): boolean {
-  return backendId !== "acp:qwen" && backendId !== "acp:grok";
+export function shouldSurfaceAcpThoughtsAsMessages(_backendId: string): boolean {
+  // ACP `agent_thought_chunk` updates now normalize into collapsible
+  // `type: "reasoning"` entries across all ACP backends rather than
+  // masquerading as assistant prose bubbles or being dropped.
+  return false;
 }
 
 /** How to normalize the updates of the agent behind an ACP backend. */
@@ -143,11 +147,81 @@ export function acpSessionReplayNormalizerOptions(
   cwd?: string,
 ): AcpSessionReplayNormalizerOptions {
   return {
-    surfaceThoughtsAsMessages: shouldSurfaceAcpThoughtsAsMessages(backendId),
     wholeFileDiffContent: acpDiffContentIsWholeFile(backendId),
     antigravity: backendId === "acp:antigravity",
     ...(cwd ? { cwd } : {}),
   };
+}
+
+/**
+ * Grok emits `response_completed` at the end of each model call inside a
+ * `session/prompt` turn (including between an original prompt and a queued
+ * `_x.ai/interject` answer). It is a response boundary, not a transcript entry.
+ */
+export function isAcpResponseCompletedUpdateKind(
+  kind: string | undefined,
+): boolean {
+  return kind === "response_completed";
+}
+
+export function readAcpStreamStartMs(
+  update: Record<string, unknown>,
+): number | undefined {
+  const meta = asRecord(update._meta);
+  const raw = meta?.streamStartMs ?? meta?.stream_start_ms;
+  return typeof raw === "number" && Number.isFinite(raw) ? raw : undefined;
+}
+
+export function isAcpInterjectionUpdate(
+  update: Record<string, unknown>,
+): boolean {
+  return asRecord(update._meta)?.interjection === true;
+}
+
+const GROK_INTERJECTION_WRAPPER_PATTERN =
+  /^The user sent a message while you were working:\s*<user_query>\r?\n([\s\S]*?)\r?\n<\/user_query>(?:\s*If the user is asking for a response[\s\S]*)?$/;
+
+function readContentDisplayText(content: unknown): string | undefined {
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const block of content) {
+      const displayText = readContentDisplayText(block);
+      if (displayText) {
+        parts.push(displayText);
+      }
+    }
+    return parts.length > 0 ? parts.join("\n") : undefined;
+  }
+  const record = asRecord(content);
+  if (!record) {
+    return undefined;
+  }
+  const meta = asRecord(record._meta);
+  const displayText = meta?.displayText;
+  return typeof displayText === "string" && displayText.length > 0
+    ? displayText
+    : undefined;
+}
+
+export function readAcpUserDisplayText(
+  update: Record<string, unknown>,
+): string | undefined {
+  const explicitDisplayText = readContentDisplayText(update.content);
+  if (explicitDisplayText !== undefined) {
+    return explicitDisplayText;
+  }
+  const rawText =
+    readContentText(update, "content") ?? readString(update, "text");
+  if (rawText === undefined) {
+    return undefined;
+  }
+  if (isAcpInterjectionUpdate(update)) {
+    const match = GROK_INTERJECTION_WRAPPER_PATTERN.exec(rawText);
+    if (match?.[1] !== undefined) {
+      return match[1];
+    }
+  }
+  return rawText;
 }
 
 export function isGrokTransientUpdateKind(kind: string | undefined): boolean {
@@ -155,7 +229,6 @@ export function isGrokTransientUpdateKind(kind: string | undefined): boolean {
     kind === "tool_call_delta_chunk"
     || kind === "pending_interaction"
     || kind === "interaction_resolved"
-    || kind === "response_completed"
     // Grok publishes this after its canonical `turn_completed` update as
     // session metadata. It is not a second lifecycle event or transcript item.
     || kind === "last_turn_summary"
@@ -282,8 +355,25 @@ export function inferAcpReplayTurns(
       if (!entry || entry.turn) {
         continue;
       }
+      const settledReasoning =
+        entry.type === "reasoning"
+        && entry.status === "in_progress"
+        && status !== "in_progress"
+          ? {
+              status: "completed" as const,
+              ...(completedAt !== undefined
+                ? {
+                    completedAt,
+                    ...(entry.createdAt !== undefined
+                      ? { durationMs: Math.max(0, completedAt - entry.createdAt) }
+                      : {}),
+                  }
+                : {}),
+            }
+          : {};
       entries[index] = {
         ...entry,
+        ...settledReasoning,
         turn: {
           id: active.id,
           status,
@@ -385,6 +475,14 @@ function isSettledTurnStatus(
   return Boolean(status && status !== "in_progress");
 }
 
+export type AcpSessionReasoningDelta = {
+  itemId: string;
+  contentIndex: number;
+  delta: string;
+  reopened: boolean;
+  entry: AppServerThreadReasoningEntry;
+};
+
 export class AcpSessionReplayNormalizer {
   private readonly kitPlanNormalizer?: AcpSessionNormalizer;
   private entries: AppServerThreadEntry[] = [];
@@ -401,8 +499,14 @@ export class AcpSessionReplayNormalizer {
   private currentTurnId?: string;
   private currentTurnStartedAt?: number;
   private activeAssistantMessageId?: string;
-  private activeAssistantMessagePhase?: AppServerTranscriptPhase;
+  private activeReasoningId?: string;
+  private activeReasoningEntry?: AppServerThreadReasoningEntry;
+  private currentResponseReasoningId?: string;
+  private activeReasoningChunkBoundary = false;
+  private activeStreamStartMs?: number;
+  private lastAppliedReasoningDelta?: AcpSessionReasoningDelta;
   private assistantMessageSequence = 0;
+  private reasoningSequence = 0;
   private generatedMessageSequence = 0;
   private readonly knownToolCallIds = new Set<string>();
   /**
@@ -625,11 +729,11 @@ export class AcpSessionReplayNormalizer {
     this.settleOpenRetry("completed");
     this.settleOpenCompaction("cancelled");
     this.removeCurrentAgentWaitingActivity();
+    this.endActiveModelResponse(createdAt);
     this.currentTurnId = params.turnId;
     this.currentTurnStartedAt = createdAt;
-    this.activeAssistantMessageId = undefined;
-    this.activeAssistantMessagePhase = undefined;
     this.assistantMessageSequence = 0;
+    this.reasoningSequence = 0;
     this.knownToolCallIds.clear();
     // A call's identity matters only while its updates arrive. Keeping every
     // call's for the whole session would grow without bound.
@@ -670,7 +774,7 @@ export class AcpSessionReplayNormalizer {
     if (activeTurnId) {
       this.removeAgentWaitingActivity(activeTurnId);
     }
-    this.endActiveAssistantMessage();
+    this.endActiveModelResponse(createdAt);
     this.upsertMessage({
       id: params.messageId,
       role: "user",
@@ -701,8 +805,7 @@ export class AcpSessionReplayNormalizer {
       this.currentTurnId = undefined;
       this.currentTurnStartedAt = undefined;
     }
-    this.activeAssistantMessageId = undefined;
-    this.activeAssistantMessagePhase = undefined;
+    this.endActiveModelResponse(completedAt);
     this.knownToolCallIds.clear();
     this.status = "idle";
     return this.replay();
@@ -723,8 +826,7 @@ export class AcpSessionReplayNormalizer {
       this.currentTurnId = undefined;
       this.currentTurnStartedAt = undefined;
     }
-    this.activeAssistantMessageId = undefined;
-    this.activeAssistantMessagePhase = undefined;
+    this.endActiveModelResponse(createdAt);
     this.knownToolCallIds.clear();
     this.status = "idle";
     this.upsertActivity({
@@ -799,8 +901,14 @@ export class AcpSessionReplayNormalizer {
     this.currentTurnId = undefined;
     this.currentTurnStartedAt = undefined;
     this.activeAssistantMessageId = undefined;
-    this.activeAssistantMessagePhase = undefined;
+    this.activeReasoningId = undefined;
+    this.activeReasoningEntry = undefined;
+    this.currentResponseReasoningId = undefined;
+    this.activeReasoningChunkBoundary = false;
+    this.activeStreamStartMs = undefined;
+    this.lastAppliedReasoningDelta = undefined;
     this.assistantMessageSequence = 0;
+    this.reasoningSequence = 0;
     this.knownToolCallIds.clear();
     this.invokeSubAgents.clear();
     this.openRetry = undefined;
@@ -813,20 +921,13 @@ export class AcpSessionReplayNormalizer {
   }
 
   apply(update: AcpSessionUpdate): AppServerThreadReplay {
+    this.lastAppliedReasoningDelta = undefined;
     const kind = readKind(update.update);
     const createdAt =
       readAcpUpdateTimestamp(update.update) ?? update.receivedAt ?? Date.now();
     if (this.openRetry && isAcpModelProgressUpdate(kind, update.update)) {
-      // Any output after a retry means the model answered. This runs before
-      // the hidden-thought return below: Grok's thoughts are not shown, but
-      // they are usually the first sign that a retry succeeded.
+      // Any output after a retry means the model answered.
       this.settleOpenRetry("completed");
-    }
-    if (
-      kind === "agent_thought_chunk" &&
-      this.options.surfaceThoughtsAsMessages === false
-    ) {
-      return this.replay();
     }
     const isAssistantTextUpdate =
       kind === "agent_message_chunk" || kind === "agent_thought_chunk";
@@ -844,8 +945,22 @@ export class AcpSessionReplayNormalizer {
       this.agentMemoryChunk = undefined;
     }
     if (isAssistantTextUpdate) {
-      // Consecutive ACP text chunks form one live bubble, but text after a tool
-      // call should become a new bubble instead of overwriting earlier text.
+      // A change in `params._meta.streamStartMs` marks a new model call within
+      // the same turn (for example, Grok answering a queued `_x.ai/interject`
+      // after finishing call #1). Split both assistant bubbles and reasoning
+      // blocks at that boundary while keeping mid-response thoughts intact.
+      const streamStartMs = readAcpStreamStartMs(update.update);
+      if (
+        streamStartMs !== undefined
+        && this.activeStreamStartMs !== undefined
+        && streamStartMs !== this.activeStreamStartMs
+      ) {
+        this.endActiveModelResponse(createdAt);
+      }
+      if (streamStartMs !== undefined) {
+        this.activeStreamStartMs = streamStartMs;
+      }
+
       const text =
         readContentText(update.update, "content") ??
         readString(update.update, "text") ??
@@ -854,15 +969,12 @@ export class AcpSessionReplayNormalizer {
         this.removeAgentWaitingActivity(this.currentTurnId);
       }
       if (kind === "agent_message_chunk") {
-        this.resetAssistantMessageIfPhaseChanged("final");
         this.applyAgentMessageChunk(update, createdAt);
       } else {
-        this.resetAssistantMessageIfPhaseChanged("commentary");
         this.applyAgentThoughtChunk(update, createdAt);
       }
     } else if (kind === "user_message_chunk") {
-      this.activeAssistantMessageId = undefined;
-      this.activeAssistantMessagePhase = undefined;
+      this.endActiveModelResponse(createdAt);
       if (!this.providerPromptReplay) this.knownToolCallIds.clear();
       this.applyUserMessageChunk(update, createdAt);
     } else if (kind === "available_commands_update") {
@@ -873,6 +985,11 @@ export class AcpSessionReplayNormalizer {
       kind === "model_changed"
     ) {
       // Runtime configuration changes belong in ACP session metadata.
+    } else if (isAcpResponseCompletedUpdateKind(kind)) {
+      // End-of-model-call boundary (e.g. Grok `_x.ai/session_notification`
+      // `response_completed`): close the current assistant bubble and reasoning
+      // block so a subsequent model call in the same turn starts fresh bubbles.
+      this.endActiveModelResponse(createdAt);
     } else if (isGrokTransientUpdateKind(kind)) {
       // Grok emits these transient xAI extension updates in addition to the
       // canonical ACP tool calls and permission requests. They are transport
@@ -911,7 +1028,7 @@ export class AcpSessionReplayNormalizer {
     } else if (kind === "tool_call_content_chunk") {
       this.applyV2ToolCallContentChunk(update, createdAt);
     } else if (kind === "plan_update" || kind === "plan_removed") {
-      this.endActiveAssistantMessage();
+      this.endActiveModelResponse(createdAt);
       this.removeCurrentAgentWaitingActivity();
       this.applyV2PlanUpdate(update, createdAt);
     } else if (kind === "terminal_update" || kind === "terminal_output_chunk") {
@@ -959,21 +1076,21 @@ export class AcpSessionReplayNormalizer {
       // it for kinds we failed to classify, and not recognizing a kind says
       // nothing about whether the assistant finished speaking.
       if (kind === "plan") {
-        this.endActiveAssistantMessage();
+        this.endActiveModelResponse(createdAt);
         this.removeCurrentAgentWaitingActivity();
         this.upsertPlan(update, createdAt);
       } else if (kind === "tool_call" || kind === "tool_call_update") {
         if (!updatesKnownToolCall) {
-          this.endActiveAssistantMessage();
+          this.endActiveModelResponse(createdAt);
         }
         this.removeCurrentAgentWaitingActivity();
         this.upsertToolActivity(update, kind, createdAt, toolCallId);
       } else if (kind === "file" || kind === "terminal") {
-        this.endActiveAssistantMessage();
+        this.endActiveModelResponse(createdAt);
         this.removeCurrentAgentWaitingActivity();
         this.upsertToolActivity(update, kind, createdAt, toolCallId);
       } else if (kind === "turn_started") {
-        this.endActiveAssistantMessage();
+        this.endActiveModelResponse(createdAt);
         this.knownToolCallIds.clear();
         this.status = "active";
       } else if (kind === "pwragent_turn_failed") {
@@ -1059,6 +1176,7 @@ export class AcpSessionReplayNormalizer {
     if (!hasText && imageParts.length === 0) {
       return;
     }
+    this.completeActiveReasoning(createdAt, { keepResponseReasoning: true });
     const id = this.assistantMessageIdForChunk(update);
     this.appendMessageChunk({
       id,
@@ -1094,10 +1212,9 @@ export class AcpSessionReplayNormalizer {
     // The Agent instruction block PwrAgent puts ahead of a prompt is removed
     // the same way: the operator did not type it.
     // An agent may echo the block in several chunks.
+    const rawUserText = readAcpUserDisplayText(update.update) ?? "";
     const stripped = stripAcpAgentInstructionChunk(stripManagedReviewContextBlock(
-      readContentText(update.update, "content") ??
-        readString(update.update, "text") ??
-        "",
+      rawUserText,
     ), this.insideAgentInstructionBlock);
     this.insideAgentInstructionBlock = stripped.insideBlock;
     const memory = stripAgentMemoryChunk(stripped.text, this.agentMemoryChunk, true);
@@ -1180,11 +1297,14 @@ export class AcpSessionReplayNormalizer {
   }
 
   private appendUserTextBody(update: AcpSessionUpdate, createdAt: number, text: string): void {
+    const isInterjection = isAcpInterjectionUpdate(update.update);
     if (this.providerPromptReplay) {
       if (this.foldConsecutiveUserTextChunk(update, createdAt, text)) return;
       if (this.applyProviderPromptIdentity(update, createdAt, text)) return;
-      this.knownToolCallIds.clear();
-      if (this.currentTurnId) this.recordTurnFinished(this.currentTurnId, createdAt);
+      if (!isInterjection) {
+        this.knownToolCallIds.clear();
+        if (this.currentTurnId) this.recordTurnFinished(this.currentTurnId, createdAt);
+      }
     }
     const lastEntry = this.entries[this.entries.length - 1];
     const lastUserMessage = this.lastUserMessageIndex === undefined
@@ -1598,12 +1718,15 @@ export class AcpSessionReplayNormalizer {
     const replay = this.providerPromptReplay;
     const timestamped = readAcpUpdateTimestamp(update.update) !== undefined;
     if (!replay || (!timestamped && !this.options.workspaceSessionId)) return false;
+    const isInterjection = isAcpInterjectionUpdate(update.update);
     const textDigest = acpReplayPromptTextDigest(text);
     // The same host timestamps both streams. Allow for dispatch/receipt and
     // timestamp rounding, and consume each matching occurrence in wire order.
     const timestampSlopMs = 1_000;
     while (timestamped && replay.nextIndex < replay.prompts.length
-      && replay.prompts[replay.nextIndex]!.receivedAt < createdAt - timestampSlopMs) {
+      && replay.prompts[replay.nextIndex]!.receivedAt < createdAt - timestampSlopMs
+      && !(replay.prompts[replay.nextIndex]!.steerMessageId
+        && replay.prompts[replay.nextIndex]!.turnId === this.currentTurnId)) {
       replay.nextIndex += 1;
     }
     let matchIndex = -1;
@@ -1611,8 +1734,16 @@ export class AcpSessionReplayNormalizer {
       const prompt = replay.prompts[index]!;
       if (timestamped && prompt.receivedAt > createdAt + timestampSlopMs) break;
       if (prompt.steerMessageId && prompt.turnId !== this.currentTurnId) continue;
+      // Grok queues `_x.ai/interject` when sent but replays it with the
+      // consumption timestamp after model call #1 finishes, which can be many
+      // seconds later. Match active-turn queued steers by digest without the
+      // 1s timestamp cap.
+      const ignoreTimestampWindow =
+        isInterjection
+        && Boolean(prompt.steerMessageId)
+        && prompt.turnId === this.currentTurnId;
       const distance = Math.abs(prompt.receivedAt - createdAt);
-      if ((timestamped && distance > timestampSlopMs) || prompt.textDigest !== textDigest) continue;
+      if ((timestamped && !ignoreTimestampWindow && distance > timestampSlopMs) || prompt.textDigest !== textDigest) continue;
       // Consume matching occurrences in wire order. Choosing the smallest
       // timestamp delta instead can jump from an earlier turn to a later turn
       // with identical text when session/load stamps chunks with reload time.
@@ -1648,24 +1779,105 @@ export class AcpSessionReplayNormalizer {
   }
 
   private applyAgentThoughtChunk(update: AcpSessionUpdate, createdAt: number): void {
-    if (this.options.surfaceThoughtsAsMessages === false) {
-      return;
-    }
     const text =
       readContentText(update.update, "content") ??
       readString(update.update, "text") ??
       "";
-    if (!text || (!this.activeAssistantMessageId && !text.trim())) {
+    const explicitId =
+      readString(update.update, "messageId") ??
+      readString(update.update, "message_id");
+    const scopedExplicitId = explicitId
+      ? this.providerMessageId(`reasoning:${explicitId}`)
+      : undefined;
+    const targetId = scopedExplicitId ?? this.currentResponseReasoningId;
+    if (!text || (!targetId && !text.trim())) {
       return;
     }
-    const id = this.assistantMessageIdForChunk(update);
-    this.appendMessageChunk({
+
+    let id = targetId;
+    if (!id) {
+      id = this.providerMessageId(
+        `reasoning:${this.currentTurnId ?? update.sessionId}:${this.reasoningSequence++}`,
+      );
+    } else if (scopedExplicitId && scopedExplicitId !== this.currentResponseReasoningId) {
+      this.completeActiveReasoning(createdAt, { keepResponseReasoning: false });
+      id = scopedExplicitId;
+    }
+    this.currentResponseReasoningId = id;
+    this.activeReasoningId = id;
+
+    const existingIndex = this.typedEntryIndexes.get(`reasoning:${id}`);
+    const existing =
+      this.activeReasoningEntry?.id === id
+        ? this.activeReasoningEntry
+        : existingIndex === undefined
+          ? undefined
+          : this.entries[existingIndex];
+    if (existing?.type === "reasoning" && existingIndex !== undefined) {
+      const reopened = existing.status === "completed";
+      const content = [...existing.content];
+      let contentIndex: number;
+      let delta: string;
+      if (this.activeReasoningChunkBoundary && text.trim().length > 0 && content.length > 0) {
+        this.activeReasoningChunkBoundary = false;
+        delta = text.trimStart();
+        contentIndex = content.length;
+        content.push(delta);
+      } else {
+        contentIndex = Math.max(0, content.length - 1);
+        const previousPart = content[contentIndex] ?? "";
+        const nextPart = appendAcpTranscriptChunk(previousPart, text, "commentary");
+        delta = nextPart.slice(previousPart.length);
+        content[contentIndex] = nextPart;
+      }
+      const updated: AppServerThreadReasoningEntry = {
+        ...existing,
+        status: "in_progress",
+        completedAt: undefined,
+        durationMs: undefined,
+        content,
+      };
+      this.entries[existingIndex] = updated;
+      this.activeReasoningEntry = updated;
+      this.lastAppliedReasoningDelta = {
+        itemId: id,
+        contentIndex,
+        delta,
+        reopened,
+        entry: updated,
+      };
+      return;
+    }
+
+    this.activeReasoningChunkBoundary = false;
+    const initialText = text.trimStart();
+    const created: AppServerThreadReasoningEntry = this.withCurrentTurn({
+      type: "reasoning",
       id,
-      phase: "commentary",
-      role: "assistant",
-      text,
       createdAt,
+      status: "in_progress",
+      summary: [],
+      content: [initialText],
     });
+    const activeAssistantIndex = this.activeAssistantMessageId
+      ? this.typedEntryIndexes.get(`message:${this.activeAssistantMessageId}`)
+      : undefined;
+    if (activeAssistantIndex !== undefined) {
+      // A mid-response thought that begins after assistant text already opened
+      // belongs to that same response without splitting or trailing the answer.
+      this.entries.splice(activeAssistantIndex, 0, created);
+      this.rebuildEntryIndexes();
+    } else {
+      this.appendEntry(created);
+    }
+    this.activeReasoningEntry = created;
+    this.lastAppliedReasoningDelta = {
+      itemId: id,
+      contentIndex: 0,
+      delta: initialText,
+      reopened: false,
+      entry: created,
+    };
   }
 
   /** The live delta stream must use the same message identity as replay. */
@@ -1673,11 +1885,30 @@ export class AcpSessionReplayNormalizer {
     return this.activeAssistantMessageId;
   }
 
+  /** Read the currently streaming reasoning entry ID, if any. */
+  readActiveReasoningId(): string | undefined {
+    return this.activeReasoningId;
+  }
+
+  /** Read the reasoning delta applied by the most recent `apply()` call. */
+  consumeLastReasoningDelta(): AcpSessionReasoningDelta | undefined {
+    const delta = this.lastAppliedReasoningDelta;
+    this.lastAppliedReasoningDelta = undefined;
+    return delta;
+  }
+
   /** Read a message entry by its replay id so live completions match replay. */
   readMessageEntry(id: string): AppServerThreadMessageEntry | undefined {
     const entryIndex = this.typedEntryIndexes.get(`message:${id}`);
     const entry = entryIndex === undefined ? undefined : this.entries[entryIndex];
     return entry?.type === "message" ? entry : undefined;
+  }
+
+  /** Read a reasoning entry by its replay id so live completions match replay. */
+  readReasoningEntry(id: string): AppServerThreadReasoningEntry | undefined {
+    const entryIndex = this.typedEntryIndexes.get(`reasoning:${id}`);
+    const entry = entryIndex === undefined ? undefined : this.entries[entryIndex];
+    return entry?.type === "reasoning" ? entry : undefined;
   }
 
   private assistantMessageIdForChunk(update: AcpSessionUpdate): string {
@@ -1702,6 +1933,59 @@ export class AcpSessionReplayNormalizer {
       : id;
   }
 
+  private completeActiveReasoning(
+    completedAt: number,
+    options: { keepResponseReasoning: boolean },
+  ): void {
+    const id = this.activeReasoningId;
+    const cached = this.activeReasoningEntry;
+    this.activeReasoningId = undefined;
+    this.activeReasoningEntry = undefined;
+    if (!options.keepResponseReasoning) {
+      this.currentResponseReasoningId = undefined;
+      this.activeReasoningChunkBoundary = false;
+    } else if (this.currentResponseReasoningId) {
+      this.activeReasoningChunkBoundary = true;
+    }
+    if (!id) {
+      return;
+    }
+    const index = this.typedEntryIndexes.get(`reasoning:${id}`);
+    const existing =
+      cached?.id === id
+        ? cached
+        : index === undefined
+          ? undefined
+          : this.entries[index];
+    if (existing?.type !== "reasoning" || index === undefined) {
+      return;
+    }
+    if (existing.status === "completed") {
+      return;
+    }
+    const durationMs =
+      typeof existing.createdAt === "number" && completedAt >= existing.createdAt
+        ? completedAt - existing.createdAt
+        : existing.durationMs;
+    this.entries[index] = {
+      ...existing,
+      status: "completed",
+      completedAt,
+      ...(durationMs !== undefined ? { durationMs } : {}),
+    };
+  }
+
+  /**
+   * Close both the open assistant message bubble and reasoning block at a true
+   * model-response or tool/turn boundary (`response_completed`, `streamStartMs`
+   * change, tool call, plan, user message, or turn end).
+   */
+  private endActiveModelResponse(completedAt: number): void {
+    this.completeActiveReasoning(completedAt, { keepResponseReasoning: false });
+    this.endActiveAssistantMessage();
+    this.activeStreamStartMs = undefined;
+  }
+
   /**
    * Close the assistant bubble currently being streamed, so the next text
    * chunk starts a new message entry instead of appending to this one. Call
@@ -1709,17 +1993,6 @@ export class AcpSessionReplayNormalizer {
    */
   private endActiveAssistantMessage(): void {
     this.activeAssistantMessageId = undefined;
-    this.activeAssistantMessagePhase = undefined;
-  }
-
-  private resetAssistantMessageIfPhaseChanged(
-    phase: AppServerTranscriptPhase
-  ): void {
-    if (this.activeAssistantMessagePhase === phase) {
-      return;
-    }
-    this.activeAssistantMessageId = undefined;
-    this.activeAssistantMessagePhase = phase;
   }
 
   private upsertPlan(update: AcpSessionUpdate, createdAt: number): void {
@@ -2653,8 +2926,19 @@ export class AcpSessionReplayNormalizer {
         continue;
       }
       const startedAt = entry.turn.startedAt ?? this.currentTurnStartedAt;
+      const settledReasoning =
+        entry.type === "reasoning" && entry.status === "in_progress"
+          ? {
+              status: "completed" as const,
+              completedAt,
+              ...(typeof entry.createdAt === "number" && completedAt >= entry.createdAt
+                ? { durationMs: completedAt - entry.createdAt }
+                : {}),
+            }
+          : {};
       this.entries[index] = {
         ...entry,
+        ...settledReasoning,
         turn: {
           ...entry.turn,
           status,
@@ -2667,6 +2951,9 @@ export class AcpSessionReplayNormalizer {
             : {}),
         },
       };
+      if (this.activeReasoningEntry?.id === entry.id) {
+        this.activeReasoningEntry = undefined;
+      }
     }
   }
 }
@@ -2693,7 +2980,7 @@ function firstIndexAtOrAfter(
   return pos < sorted.length ? sorted[pos] : undefined;
 }
 
-function appendAcpTranscriptChunk(
+export function appendAcpTranscriptChunk(
   existing: string,
   next: string,
   phase: AppServerTranscriptPhase | undefined,
