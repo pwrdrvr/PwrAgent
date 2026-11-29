@@ -64,17 +64,17 @@ async function createTranscriptFixture(): Promise<{
                 type: "message",
                 id: "message-1",
                 role: "assistant",
-                text: "Transcript body for the focus ring check with `test/inline-code-focus-check` inline.",
+                text: "Transcript body for the focus ring check.\n\nInline token: `test/inline-code-focus-check`.",
               },
             ],
             messages: [
               {
                 id: "message-1",
                 role: "assistant",
-                text: "Transcript body for the focus ring check with `test/inline-code-focus-check` inline.",
+                text: "Transcript body for the focus ring check.\n\nInline token: `test/inline-code-focus-check`.",
               },
             ],
-            lastAssistantMessage: "Transcript body for the focus ring check with `test/inline-code-focus-check` inline.",
+            lastAssistantMessage: "Transcript body for the focus ring check.\n\nInline token: `test/inline-code-focus-check`.",
             pagination: { supportsPagination: false, hasPreviousPage: false },
           },
         },
@@ -98,7 +98,12 @@ test("keystroke after clicking the transcript draws no outline, Tab draws the ri
     // events fall to the open-thread overlay button), so target the
     // button by its accessible name.
     await window.getByRole("button", { name: "Focus ring thread", exact: true }).click();
-    const body = window.getByText("Transcript body for the focus ring check with");
+    // Target the plain-prose paragraph (separate from the inline-code paragraph)
+    // so the click center never lands on the inline-code copy control on narrower
+    // CI viewports (where clicking inline code stops propagation and blurs).
+    const body = window.getByText("Transcript body for the focus ring check.", {
+      exact: true,
+    });
     await expect(body).toBeVisible();
 
     // Click focuses the tabIndex=0 scroller; the next keystroke promotes
