@@ -1063,7 +1063,7 @@ describe("DesktopBackendRegistry", () => {
       id, title: id, titleSource: "explicit", linkedDirectories: [], source: "codex",
       createdAt: index, updatedAt: index,
     }));
-    for (const id of ["before", "archive-a", "archive-b", "archive-c", "after"]) {
+    for (const id of ["after", "archive-c", "archive-b", "archive-a", "before"]) {
       await overlayStore.setThreadParent({ backend: "codex", threadId: id, parentThreadId: "root" });
     }
     await overlayStore.setThreadParent({ backend: "codex", threadId: "survivor", parentThreadId: "archive-a" });
@@ -1145,7 +1145,7 @@ describe("DesktopBackendRegistry", () => {
       try {
         for (const threadId of restoredIds) await registry.restoreThread({ backend, threadId });
         await overlayStore.setThreadParent({ backend, threadId: ancestor, parentThreadId: "root", parentThreadBackend: "codex" });
-        for (const threadId of ["before", "nested", "after"]) {
+        for (const threadId of ["after", "nested", "before"]) {
           await overlayStore.setThreadParent({ backend: "codex", threadId, parentThreadId: ancestor, parentThreadBackend: backend });
         }
         await overlayStore.setThreadParent({ backend, threadId: survivor, parentThreadId: "nested", parentThreadBackend: "codex" });

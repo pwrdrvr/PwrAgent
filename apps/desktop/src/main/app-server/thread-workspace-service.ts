@@ -82,7 +82,6 @@ import {
   isAcpBackendId,
   isAppServerBackendKind,
 } from "@pwragent/shared/contracts/navigation";
-import { insertSubthreadIdAfter } from "@pwragent/shared/subthreads";
 import {
   ACP_LIVE_HANDOFF_UNSUPPORTED_ERROR,
   acpSessionHasConversationHistory,
@@ -2802,25 +2801,6 @@ export class ThreadWorkspaceService {
         inheritedSettings.codexEnvironmentRuntime = started.codexEnvironmentRuntime;
         codexEnvironmentStartupFailure = started.codexEnvironmentStartupFailure;
         autoPinFailure = started.autoPinFailure;
-      }
-      if (groupedParentThreadId && this.context.stores.threads.updateSubthreadOrder) {
-        const parentOverlay = await this.context.stores.threads.getThreadOverlayState({
-          backend: groupedParentBackend ?? backend,
-          threadId: groupedParentThreadId,
-        });
-        // The source owns this tray, so it never appears in its own order —
-        // `insertSubthreadIdAfter` prepends, putting the newest child directly
-        // under the thread that created it.
-        const nextOrder = insertSubthreadIdAfter(
-          parentOverlay?.subthreadOrder ?? [],
-          sourceThreadId,
-          threadId,
-        );
-        await this.context.stores.threads.updateSubthreadOrder({
-          backend: groupedParentBackend ?? backend,
-          parentThreadId: groupedParentThreadId,
-          threadIds: nextOrder,
-        });
       }
       await this.host().renameThread({ backend, threadId, name: title }).catch(
         (error) => {

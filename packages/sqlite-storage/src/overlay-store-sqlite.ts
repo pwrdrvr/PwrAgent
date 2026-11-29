@@ -6801,12 +6801,14 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       this.putThread(threadKey, nextState);
       // A move leaves no stale rank behind in the group the thread left.
       const previousParentId = current.parentThreadId?.trim();
-      if (previousParentId && !current.parentThreadInstanceId) {
-        const previousKey = buildThreadIdentityKey(current.parentThreadBackend ?? params.backend, previousParentId);
-        const nextKey = parentThreadId && !parentThreadInstanceId
-          ? buildThreadIdentityKey(parentThreadBackend!, parentThreadId)
-          : undefined;
-        const previous = previousKey === nextKey ? undefined : this.getThread(previousKey);
+      const previousKey = previousParentId && !current.parentThreadInstanceId
+        ? buildThreadIdentityKey(current.parentThreadBackend ?? params.backend, previousParentId)
+        : undefined;
+      const nextKey = parentThreadId && !parentThreadInstanceId
+        ? buildThreadIdentityKey(parentThreadBackend!, parentThreadId)
+        : undefined;
+      if (previousKey && previousKey !== nextKey) {
+        const previous = this.getThread(previousKey);
         if (previous?.subthreadOrder?.includes(params.threadId)) {
           this.putThread(previousKey, {
             ...previous,
@@ -6814,19 +6816,20 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           });
         }
       }
-      if (parentThreadId && !parentThreadInstanceId) {
-        const parentKey = buildThreadIdentityKey(parentThreadBackend!, parentThreadId);
-        const parent = this.getThread(parentKey) ?? {
+      if (nextKey && previousKey !== nextKey) {
+        const parent = this.getThread(nextKey) ?? {
           backend: parentThreadBackend!,
-          threadId: parentThreadId,
+          threadId: parentThreadId!,
           executionMode: "default" as const,
           extraLinkedDirectories: [],
         };
-        // Linking a child again keeps the place it already has.
+        // Linking a child again keeps the place it already has. A newly linked
+        // child lands at the top of the parent's child list, matching newest-first
+        // creation order and starting-row placement.
         if (!parent.subthreadOrder?.includes(params.threadId)) {
-          this.putThread(parentKey, {
+          this.putThread(nextKey, {
             ...parent,
-            subthreadOrder: [...(parent.subthreadOrder ?? []), params.threadId],
+            subthreadOrder: [params.threadId, ...(parent.subthreadOrder ?? [])],
           });
         }
       }
