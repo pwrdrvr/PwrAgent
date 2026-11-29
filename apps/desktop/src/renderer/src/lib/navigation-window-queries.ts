@@ -294,7 +294,12 @@ export class NavigationWindowQueries {
   private readonly recentPinPublications = new Set<string>();
   private readonly readWaiters = new Map<Resource, (admitted: boolean) => void>();
   private readonly pendingWindowRefreshes = new Map<string, Promise<void>>();
-  private readonly activeExplicitPaging = new Map<string, Promise<void>>();
+  private readonly activeExplicitPaging = new Map<string, {
+    run: Promise<void>;
+    kind: "loadMore" | "restart";
+    resource: Resource;
+    resumeKey: string;
+  }>();
   private snapshot: NavigationWindowQueriesState = { resources: new Map() };
 
   private nextLogical = 0;
@@ -583,6 +588,19 @@ export class NavigationWindowQueries {
       : undefined;
   }
 
+  private carryChildRowDependencies(target: RetainableState, prior: OwnerPageProof | undefined): void {
+    const page = target.state.page;
+    if (!page || (page.complete && (page.rangeStart ?? 0) === 0)) return;
+    if (!prior?.childRowDependencies || target.ownerProof?.childRowDependencies) return;
+    target.ownerProof = {
+      ...target.ownerProof,
+      childRowDependencies: prior.childRowDependencies,
+      childRowBytes: prior.childRowBytes,
+      gitBytes: target.ownerProof?.gitBytes ?? 0,
+      bytes: (target.ownerProof?.bytes ?? 0) + prior.childRowBytes,
+    };
+  }
+
   private trimRetained(activeBytes: number, incomingOwnerBytes = 0): number {
     let bytes = activeBytes + [...this.retained.values()].reduce((total, entry) => total + entry.bytes, 0);
     for (const [key, entry] of this.retained) {
@@ -621,6 +639,10 @@ export class NavigationWindowQueries {
     for (const [id, resource] of this.resources) {
       const entry = admitted.get(id);
       if (!entry || entry.requestKey !== resource.requestKey) {
+        const paging = this.activeExplicitPaging.get(id);
+        if (paging && (!entry || navigationResumeQueryKey(entry.request) !== paging.resumeKey)) {
+          this.activeExplicitPaging.delete(id);
+        }
         this.finishResume(resource);
         if (resource.value.state.page) {
           const key = this.retainedKey(id, resource.requestKey);
@@ -681,6 +703,7 @@ export class NavigationWindowQueries {
   setVisible(visible: boolean): void {
     if (this.disposed || this.visible === visible) return;
     this.pendingWindowRefreshes.clear();
+    if (!visible) this.activeExplicitPaging.clear();
     this.visible = visible;
     let budget: ResumeBudget | undefined;
     for (const resource of this.resources.values()) {
@@ -1174,11 +1197,16 @@ export class NavigationWindowQueries {
       const dependencies = this.metadataDependencies(page);
       if (dependencies && event.federationTarget?.scope !== "remote"
         && method === "navigation/remoteThreadPins/changed" && params.rowChanges && params.instanceId) {
-        return params.rowChanges.some((ref) => this.hasThreadDependency(dependencies, navigationIdentityKey(ref)));
+        return params.rowChanges.some((ref) =>
+          (request.query.kind === "children" && navigationIdentitiesEqual(request.query.parent, ref))
+          || this.hasThreadDependency(dependencies, navigationIdentityKey(ref)));
       }
       if (dependencies && !navigationInvalidationMayChangeMembership(method) && typeof params.threadId === "string") {
         const ref = { backend: event.backend, threadId: params.threadId,
           ownerInstanceId: event.federationTarget?.scope === "remote" ? event.federationTarget.instanceId : undefined };
+        if (request.query.kind === "children" && navigationIdentitiesEqual(request.query.parent, ref)) {
+          return seen ? "parent-or-row" : true;
+        }
         return this.hasThreadDependency(dependencies, navigationIdentityKey(ref)) && (seen ? "thread-dependency" : true);
       }
     }
@@ -1298,12 +1326,18 @@ export class NavigationWindowQueries {
     return this.read(resource, false, anchor);
   }
 
-  private runExplicitPaging(id: string, task: (resource: Resource, targetResumeKey: string) => Promise<void>): Promise<void> {
-    const existing = this.activeExplicitPaging.get(id);
-    if (existing) return existing;
+  private runExplicitPaging(
+    id: string,
+    kind: "loadMore" | "restart",
+    task: (resource: Resource, targetResumeKey: string, isActive: () => boolean) => Promise<void>,
+  ): Promise<void> {
     const initial = this.resources.get(id);
     if (!initial || !this.isCurrent(initial)) return Promise.resolve();
     const targetResumeKey = this.resumeKey(initial);
+    const existing = this.activeExplicitPaging.get(id);
+    if (existing && existing.kind === kind && existing.resumeKey === targetResumeKey) return existing.run;
+    const entry = { run: Promise.resolve(), kind, resource: initial, resumeKey: targetResumeKey };
+    const isActive = () => this.activeExplicitPaging.get(id) === entry;
     const setLoadingMore = (loadingMore: boolean) => {
       const current = this.resources.get(id);
       if (!current || this.resumeKey(current) !== targetResumeKey) return;
@@ -1311,35 +1345,46 @@ export class NavigationWindowQueries {
       current.value = { ...current.value, loadingMore };
       this.publish();
     };
+    const priorRun = existing?.run;
+    this.activeExplicitPaging.set(id, entry);
     setLoadingMore(true);
-    let run!: Promise<void>;
-    run = (async () => {
+    const run = (async () => {
       try {
+        if (priorRun) await priorRun;
+        if (!isActive()) return;
         let resource = this.resources.get(id);
         // A refresh can begin between the button's render and its click, or a
         // demand update can replace the same collection while that refresh settles.
-        while (resource && this.resumeKey(resource) === targetResumeKey && resource.pending) {
+        while (isActive() && resource && this.resumeKey(resource) === targetResumeKey && resource.pending) {
+          entry.resource = resource;
           await resource.pending;
+          if (!isActive()) return;
           resource = this.resources.get(id);
-          if (resource && this.resumeKey(resource) === targetResumeKey && !resource.value.loadingMore) {
-            resource.value = { ...resource.value, loadingMore: true };
-            this.publish();
+          if (resource && this.resumeKey(resource) === targetResumeKey) {
+            entry.resource = resource;
+            if (!resource.value.loadingMore) {
+              resource.value = { ...resource.value, loadingMore: true };
+              this.publish();
+            }
           }
         }
-        if (!resource || !this.isCurrent(resource) || this.resumeKey(resource) !== targetResumeKey) return;
-        await task(resource, targetResumeKey);
+        if (!isActive() || !resource || !this.isCurrent(resource) || this.resumeKey(resource) !== targetResumeKey) return;
+        entry.resource = resource;
+        await task(resource, targetResumeKey, isActive);
       } finally {
-        if (this.activeExplicitPaging.get(id) === run) this.activeExplicitPaging.delete(id);
-        setLoadingMore(false);
+        if (isActive()) {
+          this.activeExplicitPaging.delete(id);
+          setLoadingMore(false);
+        }
       }
     })();
-    this.activeExplicitPaging.set(id, run);
+    entry.run = run;
     return run;
   }
 
   /** The operator's explicit return to the start of a list, discarding its anchor and loaded range. */
   async restart(id: string): Promise<void> {
-    return this.runExplicitPaging(id, async (resource) => {
+    return this.runExplicitPaging(id, "restart", async (resource) => {
       resource.anchor = undefined;
       resource.membershipUncertain = true;
       resource.value = { ...resource.value, state: { ...resource.value.state, rebaselineRequired: false, stale: true } };
@@ -1348,8 +1393,9 @@ export class NavigationWindowQueries {
   }
 
   async loadMore(id: string): Promise<void> {
-    return this.runExplicitPaging(id, async (resource, targetResumeKey) => {
+    return this.runExplicitPaging(id, "loadMore", async (resource, targetResumeKey, isActive) => {
       await this.read(resource, true);
+      if (!isActive()) return;
       const current = this.resources.get(id);
       if (current && this.isCurrent(current) && this.resumeKey(current) === targetResumeKey
         && current.value.state.page && !current.value.state.error && current.expandedRows) {
@@ -1730,14 +1776,10 @@ export class NavigationWindowQueries {
         const priorState = resource.value.state;
         // applyNavigationPage validated the retained query, epoch, revision
         // and range. Transfer only a proof still admitted for those rows.
-        if (page.rangeUnchanged && priorState.page) {
+        if ((page.rangeUnchanged || cursor) && priorState.page) {
           const prior = this.ownerPageProofs.get(priorState.page);
-          if (prior?.childRowDependencies && !next.ownerProof?.childRowDependencies) {
-            next.ownerProof = { ...next.ownerProof, childRowDependencies: prior.childRowDependencies,
-              childRowBytes: prior.childRowBytes, gitBytes: next.ownerProof?.gitBytes ?? 0,
-              bytes: (next.ownerProof?.bytes ?? 0) + prior.childRowBytes };
-          }
-          if (prior?.directoryGitProof && !next.ownerProof?.directoryGitProof) {
+          this.carryChildRowDependencies(next, prior);
+          if (page.rangeUnchanged && prior?.directoryGitProof && !next.ownerProof?.directoryGitProof) {
             next.ownerProof = { ...next.ownerProof, directoryGitProof: prior.directoryGitProof,
               childRowBytes: next.ownerProof?.childRowBytes ?? 0, gitBytes: prior.gitBytes,
               bytes: (next.ownerProof?.bytes ?? 0) + prior.gitBytes };
@@ -1772,6 +1814,7 @@ export class NavigationWindowQueries {
             const continuationPage = await readPage({ ...started.request, cursor: nextCursor, pageSize: cursorPageSize(before) }, restoringDisplayed, next);
             if (!this.isCurrent(resource) || resource.value.state.pendingSequence !== started.pendingSequence) return;
             const extended = this.retainableState(applyNavigationPage({ state: next.state, sequence: started.pendingSequence, page: continuationPage, cursor: nextCursor }));
+            this.carryChildRowDependencies(extended, next.ownerProof);
             if (loadedRows(extended.state.page) <= before) throw new Error("Navigation range refresh did not advance.");
             assertRetained(extended.state);
             next = extended;
@@ -1821,8 +1864,12 @@ export class NavigationWindowQueries {
             if (explicitLoadMore && !resource.value.state.error) this.sessionExpandedQueries.add(queryKey);
             void this.read(resource, false);
           } else {
+            const activePaging = this.activeExplicitPaging.get(resource.value.id);
+            const clearLoadingMore = (explicitLoadMore || fromStart)
+              && activePaging?.resource === resource
+              && activePaging.kind === (fromStart ? "restart" : "loadMore");
             resource.value = { ...resource.value, loading: false,
-              ...(explicitLoadMore || fromStart ? { loadingMore: false } : {}) };
+              ...(clearLoadingMore ? { loadingMore: false } : {}) };
             this.publish();
           }
         }
