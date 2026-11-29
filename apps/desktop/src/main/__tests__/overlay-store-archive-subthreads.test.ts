@@ -52,11 +52,11 @@ describe("archiving nested subthreads", () => {
 
   it.each<AppServerBackendKind>(["codex", "claude", "acp:kimi"])(
     "preserves the rendered tray order across an archived %s child", async (backend) => {
-      await link("before", "root");
-      await link("parent", "root", backend);
       await link("after", "root");
-      await link("child-b", "parent", "claude");
+      await link("parent", "root", backend);
+      await link("before", "root");
       await link("child-a", "parent");
+      await link("child-b", "parent", "claude");
       await link("deeper", "child-b");
       expect(await tray()).toEqual(["before", "parent", "child-b", "deeper", "child-a", "after"]);
       await archive("parent");
@@ -70,9 +70,9 @@ describe("archiving nested subthreads", () => {
 
   it.each([["parent", "nested"], ["nested", "parent"]])(
     "keeps deeper survivors visible when archive order is %s then %s", async (first, second) => {
-      await link("before", "root");
-      await link("parent", "root");
       await link("after", "root");
+      await link("parent", "root");
+      await link("before", "root");
       await link("nested", "parent");
       await link("survivor", "nested");
       for (const id of [first, second]) await archive(id);
@@ -81,10 +81,10 @@ describe("archiving nested subthreads", () => {
   );
 
   it("retains the nearest ancestor so deeper flattened rows do not jump past siblings", async () => {
-    await link("branch", "root");
     await link("after", "root");
-    await link("parent", "branch");
+    await link("branch", "root");
     await link("sibling", "branch");
+    await link("parent", "branch");
     await link("survivor", "parent");
     await archive("parent");
     expect(await tray()).toEqual(["branch", "survivor", "sibling", "after"]);
@@ -128,9 +128,9 @@ describe("archiving nested subthreads", () => {
   });
 
   it("recovers under the first live ancestor when an older archive left nested links behind", async () => {
-    await link("before", "root");
-    await link("old-archive", "root");
     await link("after", "root");
+    await link("old-archive", "root");
+    await link("before", "root");
     await link("parent", "old-archive");
     await link("survivor", "parent");
     await store.observeArchivedThreads([{ backend: "codex", threadId: "old-archive" }], 500);
@@ -150,8 +150,8 @@ describe("archiving nested subthreads", () => {
 
   it("rolls back every relationship and rank if promotion fails", async () => {
     await link("parent", "root");
-    await link("child-a", "parent");
     await link("child-b", "parent");
+    await link("child-a", "parent");
     db.raw.exec(`CREATE TRIGGER fail_child_promotion BEFORE INSERT ON threads
       WHEN NEW.thread_id = 'codex:child-b' BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;`);
     await expect(archive("parent")).rejects.toThrow("fixture failure");
