@@ -3,7 +3,7 @@ import os from "node:os";
 import fc from "fast-check";
 import legacyOwnerBoot from "./fixtures/legacy-owner-boot.json";
 import { recordOwnerCalls, recordCall, assertOwnerHooksBeforeWork } from "./helpers/owner-startup-recording";
-import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import { resolve } from "node:path";
 import { EventEmitter } from "node:events";
@@ -875,7 +875,7 @@ async function flushMicrotasks(): Promise<void> {
   }
 }
 
-describe("bootstrapApp", () => {
+describe("bootstrapApp", async () => {
   it.each(["active-profile", "bootstrap"] as const)("the production main entry installs its host before owner access (%s)", async (mode) => {
     if (mode === "bootstrap") resolveProfileBootDecisionMock.mockReturnValue({ kind: "no-profile-configured" });
     const host = await import("../owner-host");
@@ -1357,20 +1357,16 @@ describe("bootstrapApp", () => {
     vi.unstubAllGlobals();
   }
 
-  // The first import of the entry module transforms and loads its real
-  // graph: about 220 source files, most through the @pwragent/shared barrel,
-  // plus native addons. Every import after `vi.resetModules()` reuses that
-  // work. With a cold transform cache under CPU pressure, the first load took
-  // up to 5 s and was billed to whichever test ran first. Pay it here, as setup.
-  beforeAll(async () => {
-    resetBootstrapHarness();
-    try {
-      await import("../shell/index");
-      await flushMicrotasks();
-    } finally {
-      restoreBootstrapHarness();
-    }
-  });
+  // Await the cold Vite module graph during collection, before Vitest starts
+  // timing hooks or tests. Per-test resets retain the transforms but evaluate
+  // the entry again with each test's startup mocks.
+  resetBootstrapHarness();
+  try {
+    await import("../shell/index");
+    await flushMicrotasks();
+  } finally {
+    restoreBootstrapHarness();
+  }
 
   beforeEach(resetBootstrapHarness);
 
