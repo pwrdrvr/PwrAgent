@@ -1389,7 +1389,11 @@ export function TranscriptList(props: TranscriptListProps) {
             threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
           />
         ) : item.entry.type === "reasoning" ? (
-          <TranscriptReasoning entry={item.entry} />
+          <TranscriptReasoning
+            desktopApi={props.desktopApi}
+            entry={item.entry}
+            instanceId={props.threadLinkSource?.instanceId}
+          />
         ) : item.entry.type === "review" ? (
           <TranscriptReview
             applications={props.applications}

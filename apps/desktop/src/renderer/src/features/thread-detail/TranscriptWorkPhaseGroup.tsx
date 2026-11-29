@@ -221,7 +221,12 @@ function renderEntry(params: {
       threadLinkSource={params.threadLinkSource}
     />
   ) : entry.type === "reasoning" ? (
-    <TranscriptReasoning key={entry.id} entry={entry} />
+    <TranscriptReasoning
+      key={entry.id}
+      desktopApi={params.desktopApi}
+      entry={entry}
+      instanceId={params.threadLinkSource?.instanceId}
+    />
   ) : entry.type === "review" ? (
     <TranscriptReview
       key={entry.id}

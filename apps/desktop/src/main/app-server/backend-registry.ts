@@ -255,6 +255,7 @@ import {
   type AppServerThreadAutoCompactionStatus,
   type AppServerThreadImagePart,
   type AppServerThreadMessageOrigin,
+  type AppServerThreadReasoningEntry,
   type AppServerThreadReviewEntry,
   type AppServerThreadReplay,
   type AppServerRenamedTitleSource,
@@ -8383,6 +8384,55 @@ export class DesktopBackendRegistry {
       return {
         backend, threadId: request.threadId, fetchedAt: Date.now(),
         replay: { entries: [{ ...entry, usageLine: undefined }], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } },
+      };
+    }
+    if (request.display.resource === "reasoning") {
+      this.assertNotBootstrap("readThread");
+      const reasoning = request.display.reasoning;
+      const entryId = reasoning?.entryId?.trim();
+      if (!entryId) throw new Error("Invalid reasoning detail request.");
+      let found: AppServerThreadReasoningEntry | undefined;
+      if (backend === "codex" && reasoning?.turnId) {
+        const turnReplay = await this.readThreadTurnReplay({
+          backend,
+          threadId: request.threadId,
+          turnId: reasoning.turnId,
+        }).catch(() => undefined);
+        found = turnReplay?.entries.find(
+          (entry): entry is AppServerThreadReasoningEntry =>
+            entry.type === "reasoning" && entry.id === entryId,
+        );
+      }
+      if (!found) {
+        const fullThread = await this.readThreadData({
+          ...request,
+          backend,
+          before: undefined,
+          display: undefined,
+          includeAccounting: false,
+          limit: undefined,
+          viewOnly: true,
+        });
+        found = fullThread.replay.entries.find(
+          (entry): entry is AppServerThreadReasoningEntry =>
+            entry.type === "reasoning" && entry.id === entryId,
+        );
+      }
+      if (!found) {
+        throw new Error("Reasoning details are no longer available. Reload the thread.");
+      }
+      const hydrated: AppServerThreadReasoningEntry = { ...found };
+      delete hydrated.bodyDeferred;
+      delete hydrated.bodyRef;
+      return {
+        backend,
+        threadId: request.threadId,
+        fetchedAt: Date.now(),
+        replay: {
+          entries: [hydrated],
+          messages: [],
+          pagination: { supportsPagination: true, hasPreviousPage: false },
+        },
       };
     }
     if (request.display.resource === "accounting") {

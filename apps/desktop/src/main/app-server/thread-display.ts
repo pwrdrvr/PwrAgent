@@ -1,4 +1,8 @@
 import { createHash } from "node:crypto";
+import {
+  hasInlineReasoningBodyText,
+  summarizeReasoningPreview,
+} from "@pwragent/shared/codex-protocol-items";
 import { aggregateToolAccounting } from "@pwragent/shared/thread-tool-display";
 import {
   anchorTurnUsageEntries,
@@ -274,6 +278,36 @@ export function projectThreadDisplay(
         };
       }
       return projected;
+    }
+    if (entry.type === "reasoning") {
+      // Settled reasoning blocks start collapsed in the transcript. When the
+      // viewer opts into deferred reasoning bodies, ship only metadata plus a
+      // bounded 1-line preview and hydrate summary/content on demand.
+      const isSettled =
+        entry.status !== "in_progress"
+        && entry.turn?.status !== "in_progress"
+        && (!thread?.activeTurnId || entry.turn?.id !== thread.activeTurnId);
+      if (demand.deferReasoningBodies && isSettled && hasInlineReasoningBodyText(entry)) {
+        const preview = summarizeReasoningPreview(entry);
+        const revision = createHash("sha256")
+          .update(JSON.stringify([entry.summary, entry.content]))
+          .digest("hex");
+        return {
+          ...entry,
+          summary: [],
+          content: [],
+          ...(preview ? { preview } : {}),
+          bodyDeferred: true,
+          bodyRef: {
+            backend: response.backend,
+            threadId: response.threadId,
+            ...(entry.turn?.id ? { turnId: entry.turn.id } : {}),
+            entryId: entry.id,
+            revision,
+          },
+        };
+      }
+      return entry;
     }
     if (entry.type !== "message") return entry;
     // The renderer synthesizes a text part when parts are absent. Providers

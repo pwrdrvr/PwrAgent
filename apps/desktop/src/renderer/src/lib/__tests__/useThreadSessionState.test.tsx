@@ -647,7 +647,7 @@ describe("useThreadSessionState", () => {
 
     await waitForThreadHydration(result);
     expect(readThread).toHaveBeenCalledWith({
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true },
       backend: "codex",
       limit: DEFAULT_INITIAL_THREAD_HISTORY_TURN_LIMIT,
       threadId: "thread-1",
@@ -742,7 +742,7 @@ describe("useThreadSessionState", () => {
     });
 
     expect(readThread).toHaveBeenNthCalledWith(2, {
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true },
       backend: "codex",
       before: "older-page",
       limit: THREAD_HISTORY_PAGE_LIMIT,
@@ -767,7 +767,7 @@ describe("useThreadSessionState", () => {
     });
 
     expect(readThread).toHaveBeenLastCalledWith({
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true },
       backend: "codex",
       limit: DEFAULT_INITIAL_THREAD_HISTORY_TURN_LIMIT,
       threadId: "thread-1",
@@ -3492,7 +3492,7 @@ describe("useThreadSessionState", () => {
     await waitForThreadHydration(result);
     expect(readThread).toHaveBeenCalledTimes(1);
     expect(readThread).toHaveBeenLastCalledWith({
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true },
       backend: "codex",
       threadId: "thread-1",
     });
@@ -3503,7 +3503,7 @@ describe("useThreadSessionState", () => {
       expect(readThread).toHaveBeenCalledTimes(2);
     });
     expect(readThread).toHaveBeenLastCalledWith({
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true },
       backend: "codex",
       limit: DEFAULT_INITIAL_THREAD_HISTORY_TURN_LIMIT,
       threadId: "thread-1",
@@ -9311,7 +9311,7 @@ describe("useThreadSessionState", () => {
 
     await waitFor(() => {
       expect(readThread).toHaveBeenCalledWith({
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true },
         backend: "codex",
         threadId: "thread-1",
       });
@@ -9719,7 +9719,7 @@ describe("useThreadSessionState", () => {
 
     expect(readThread).toHaveBeenCalledTimes(1);
     expect(readThread).toHaveBeenNthCalledWith(1, {
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true },
       backend: "codex",
       threadId: "thread-1",
     });
@@ -9736,7 +9736,7 @@ describe("useThreadSessionState", () => {
     });
 
     expect(readThread).toHaveBeenNthCalledWith(2, {
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true },
       backend: "codex",
       threadId: "thread-2",
     });
@@ -9748,7 +9748,7 @@ describe("useThreadSessionState", () => {
     });
 
     expect(readThread).toHaveBeenNthCalledWith(3, {
-      display: { resource: "transcript" },
+      display: { resource: "transcript", deferReasoningBodies: true },
       backend: "codex",
       threadId: "thread-1",
     });
