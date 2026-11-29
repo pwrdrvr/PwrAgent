@@ -4573,6 +4573,92 @@ function isActivityItemType(itemType: string | undefined): boolean {
   );
 }
 
+function extractContextCompactionItemFromReplayItem(
+  item: Record<string, unknown>
+): Record<string, unknown> | undefined {
+  if (normalizeItemType(pickString(item, ["type"])) === "contextcompaction") {
+    return item;
+  }
+
+  for (const key of ["payload", "item", "responseItem", "response_item"]) {
+    const nestedItem = asRecord(item[key]);
+    if (
+      !nestedItem ||
+      normalizeItemType(pickString(nestedItem, ["type"])) !== "contextcompaction"
+    ) {
+      continue;
+    }
+
+    return {
+      ...nestedItem,
+      id:
+        pickString(nestedItem, ["id", "itemId", "item_id"]) ??
+        pickString(item, ["id", "itemId", "item_id"]),
+    };
+  }
+
+  return undefined;
+}
+
+function summarizeContextCompactionActivity(
+  item: Record<string, unknown>,
+  createdAt?: number,
+  turn?: AppServerThreadTurnMetadata,
+  fallbackIndex = 1
+): AppServerThreadActivityEntry {
+  const rawStatus = pickString(item, ["status"])?.trim().toLowerCase();
+  const status: AppServerThreadActivityStatus =
+    normalizeActivityStatus(rawStatus) ??
+    (rawStatus === "canceled" || rawStatus === "interrupted" ? "cancelled" : "completed");
+  const summary =
+    status === "completed"
+      ? "Compacted context"
+      : status === "failed"
+        ? "Context compaction failed"
+        : status === "cancelled"
+          ? "Context compaction stopped"
+          : "Compacting context";
+  const rawId = pickString(item, ["id", "itemId", "item_id"]);
+  const id = rawId
+    ? `context-compaction-${rawId}`
+    : `context-compaction-${turn?.id ? `${turn.id}-` : ""}${fallbackIndex}`;
+  const errorText =
+    status === "failed"
+      ? pickString(item, ["error"]) ??
+        pickString(asRecord(item.error) ?? {}, ["message", "text"])
+      : undefined;
+  const detailText = pickString(item, ["summary", "message", "text"]);
+  const label =
+    errorText ??
+    detailText ??
+    (status === "completed"
+      ? "Older context was summarized"
+      : status === "failed"
+        ? "Context compaction failed"
+        : status === "cancelled"
+          ? "Context compaction stopped"
+          : "Summarizing conversation history");
+  const entryCreatedAt = createdAt ?? timestampFromRecord(item);
+
+  return {
+    type: "activity",
+    id,
+    summary,
+    ...(entryCreatedAt !== undefined ? { createdAt: entryCreatedAt } : {}),
+    status,
+    ...(status === "failed" ? { tone: "warning" as const } : {}),
+    details: [
+      {
+        id: `${id}:detail`,
+        kind: "read",
+        label,
+        status,
+      },
+    ],
+    ...(turn ? { turn } : {}),
+  };
+}
+
 function extractActivityItemFromReplayItem(
   item: Record<string, unknown>
 ): Record<string, unknown> | undefined {
@@ -5964,6 +6050,20 @@ function extractThreadEntries(
       if (tokenUsageActivity) {
         flushActivityItems();
         entries.push(tokenUsageActivity);
+        continue;
+      }
+
+      const compactionItem = extractContextCompactionItemFromReplayItem(item);
+      if (compactionItem) {
+        flushActivityItems();
+        entries.push(
+          summarizeContextCompactionActivity(
+            compactionItem,
+            itemCreatedAt,
+            turnMetadata,
+            entries.length + 1
+          )
+        );
         continue;
       }
 
