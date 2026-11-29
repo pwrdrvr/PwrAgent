@@ -1,5 +1,6 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { splitGraphemes } from "@pwragent/shared/text-graphemes";
 import { hasLoneSurrogate } from "../../../../../../../../packages/shared/src/__tests__/display-text-arbitraries";
 import type { DiffRow } from "../../../../../shared/unified-diff";
 import {
@@ -14,7 +15,27 @@ const VALID_TEXT_ARB = fc
   .array(
     fc.oneof(
       fc.constantFrom("a", "b", " ", "_", ".", "/", ":", "(", ")", "x", "1", "2"),
-      fc.constantFrom("😀", "🚀", "🧪", "é", "中"),
+      fc.constantFrom(
+        "😀",
+        "😁",
+        "🚀",
+        "🇺🇸",
+        "🇺🇳",
+        "👨‍👩‍👧",
+        "👨‍👩‍👦",
+        "e\u0301",
+        "e\u0302",
+        "مَ",
+        "مُ",
+        "رْ",
+        "שָׁ",
+        "שֶׁ",
+        "中",
+        "日",
+        "한",
+        "葛\u{E0100}",
+        "葛\u{E0101}",
+      ),
     ),
     { minLength: 0, maxLength: 30 },
   )
@@ -38,12 +59,32 @@ describe("intraline-diff", () => {
     ]);
   });
 
-  it("never splits surrogate pairs and always preserves exact text", () => {
-    // Regression: emoji differing only in low surrogate or length boundary must stay intact.
-    const emojiPair = computeIntralineSpans("status: 😀 ok", "status: 😁 ok");
-    expect(emojiPair).toBeDefined();
-    for (const span of [...emojiPair!.removed, ...emojiPair!.added]) {
-      expect(hasLoneSurrogate(span.text)).toBe(false);
+  it("never splits surrogate pairs or grapheme clusters (Arabic, Hebrew, CJK IVS, ZWJ, flags, NFD) and always preserves exact text", () => {
+    // Regression examples: every counterexample must preserve whole grapheme clusters
+    // so Arabic harakat, Hebrew niqqud, CJK variation selectors, flags, and ZWJ emoji
+    // are never torn across <mark> boundaries.
+    const counterexamples: Array<[string, string]> = [
+      ["status: 😀 ok", "status: 😁 ok"],
+      ["قراءة مَرْحَبًا هنا", "قراءة مُرْحَبًا هنا"],
+      ["ברכה שָׁלוֹם כאן", "ברכה שֶׁלוֹם כאן"],
+      ["地名 葛\u{E0100} 市", "地名 葛\u{E0101} 市"],
+      ["flag: 🇺🇸!", "flag: 🇺🇳!"],
+      ["team: 👨‍👩‍👧 ok", "team: 👨‍👩‍👦 ok"],
+      ["cafe\u0301 test", "cafe\u0300 test"],
+    ];
+
+    for (const [removed, added] of counterexamples) {
+      const pair = computeIntralineSpans(removed, added);
+      expect(pair).toBeDefined();
+      expect(pair!.removed.flatMap((span) => splitGraphemes(span.text))).toEqual(
+        splitGraphemes(removed),
+      );
+      expect(pair!.added.flatMap((span) => splitGraphemes(span.text))).toEqual(
+        splitGraphemes(added),
+      );
+      for (const span of [...pair!.removed, ...pair!.added]) {
+        expect(hasLoneSurrogate(span.text)).toBe(false);
+      }
     }
 
     fc.assert(
@@ -54,12 +95,49 @@ describe("intraline-diff", () => {
         }
         expect(result.removed.map((span) => span.text).join("")).toBe(removed);
         expect(result.added.map((span) => span.text).join("")).toBe(added);
+        expect(result.removed.flatMap((span) => splitGraphemes(span.text))).toEqual(
+          splitGraphemes(removed),
+        );
+        expect(result.added.flatMap((span) => splitGraphemes(span.text))).toEqual(
+          splitGraphemes(added),
+        );
         for (const span of [...result.removed, ...result.added]) {
           expect(hasLoneSurrogate(span.text)).toBe(false);
         }
       }),
       { numRuns: 100 },
     );
+  });
+
+  it("never truncates or corrupts fallbackText when syntax tokens or intraline spans disagree in length or content", () => {
+    const truncatedSyntax = mergeSyntaxAndIntraline(
+      [{ content: "foo", color: "var(--syntax-token-keyword)" }],
+      [
+        { text: "foo", changed: false },
+        { text: "bar", changed: true },
+      ],
+      "foobar",
+    );
+    expect(truncatedSyntax.map((token) => token.content).join("")).toBe("foobar");
+    expect(truncatedSyntax.some((token) => token.changed && token.content === "bar")).toBe(true);
+
+    const mismatchedSyntax = mergeSyntaxAndIntraline(
+      [{ content: "wrong!", color: "var(--syntax-token-string)" }],
+      [
+        { text: "foo", changed: false },
+        { text: "bar", changed: true },
+      ],
+      "foobar",
+    );
+    expect(mismatchedSyntax.map((token) => token.content).join("")).toBe("foobar");
+
+    const mismatchedIntraline = mergeSyntaxAndIntraline(
+      [{ content: "foobar", color: "var(--syntax-token-keyword)" }],
+      [{ text: "foo", changed: false }],
+      "foobar",
+    );
+    expect(mismatchedIntraline.map((token) => token.content).join("")).toBe("foobar");
+    expect(mismatchedIntraline[0]?.color).toBe("var(--syntax-token-keyword)");
   });
 
   it("merges syntax tokens and intraline spans while preserving text, colors, and changed bits", () => {
@@ -211,5 +289,90 @@ describe("intraline-diff", () => {
       ),
       { numRuns: 60 },
     );
+  });
+
+  it("scales linearly in deterministic work across 200, 400, and 800 interleaved and contiguous rows", () => {
+    const buildInterleavedRows = (pairCount: number): DiffRow[] => {
+      const rows: DiffRow[] = [{ kind: "hunk", text: `@@ -1,${pairCount} +1,${pairCount} @@` }];
+      for (let index = 0; index < pairCount; index += 1) {
+        rows.push({
+          kind: "removed",
+          oldNumber: index + 1,
+          text: `const value_${String(index).padStart(4, "0")} = "قراءة مَرْحَبًا / old_${String(index).padStart(4, "0")}";`,
+        });
+        rows.push({
+          kind: "added",
+          newNumber: index + 1,
+          text: `const value_${String(index).padStart(4, "0")} = "قراءة مُرْحَبًا / new_${String(index).padStart(4, "0")}";`,
+        });
+      }
+      return rows;
+    };
+
+    const buildContiguousBlockRows = (pairCount: number): DiffRow[] => {
+      const rows: DiffRow[] = [{ kind: "hunk", text: `@@ -1,${pairCount} +1,${pairCount} @@` }];
+      for (let index = 0; index < pairCount; index += 1) {
+        rows.push({
+          kind: "removed",
+          oldNumber: index + 1,
+          text: `const block_${String(index).padStart(4, "0")} = "ברכה שָׁלוֹם / old_${String(index).padStart(4, "0")}";`,
+        });
+      }
+      for (let index = 0; index < pairCount; index += 1) {
+        rows.push({
+          kind: "added",
+          newNumber: index + 1,
+          text: `const block_${String(index).padStart(4, "0")} = "ברכה שֶׁלוֹם / new_${String(index).padStart(4, "0")}";`,
+        });
+      }
+      return rows;
+    };
+
+    const measureWork = (rows: readonly DiffRow[]) => {
+      let segmentCalls = 0;
+      let segmentedChars = 0;
+      const originalSegment = Intl.Segmenter.prototype.segment;
+      const spy = vi.spyOn(Intl.Segmenter.prototype, "segment").mockImplementation(function (
+        this: Intl.Segmenter,
+        input: string,
+      ) {
+        segmentCalls += 1;
+        segmentedChars += input.length;
+        return originalSegment.call(this, input);
+      });
+      try {
+        const intralineMap = computeDiffIntralineMap(rows);
+        const splitRows = buildSplitDiffRows(rows, intralineMap);
+        return {
+          segmentCalls,
+          segmentedChars,
+          intralineSize: intralineMap.size,
+          splitRowCount: splitRows.length,
+        };
+      } finally {
+        spy.mockRestore();
+      }
+    };
+
+    for (const buildRows of [buildInterleavedRows, buildContiguousBlockRows]) {
+      const m200 = measureWork(buildRows(200));
+      const m400 = measureWork(buildRows(400));
+      const m800 = measureWork(buildRows(800));
+
+      expect(m200.intralineSize).toBe(400);
+      expect(m400.intralineSize).toBe(800);
+      expect(m800.intralineSize).toBe(1600);
+      expect(m200.splitRowCount).toBe(201);
+      expect(m400.splitRowCount).toBe(401);
+      expect(m800.splitRowCount).toBe(801);
+
+      // Exact O(N) work scaling: doubling N doubles grapheme segmentation calls
+      // and scanned characters rather than growing quadratically (4x / 16x).
+      expect(m200.segmentCalls).toBe(400);
+      expect(m400.segmentCalls).toBe(m200.segmentCalls * 2);
+      expect(m800.segmentCalls).toBe(m200.segmentCalls * 4);
+      expect(m400.segmentedChars).toBe(m200.segmentedChars * 2);
+      expect(m800.segmentedChars).toBe(m200.segmentedChars * 4);
+    }
   });
 });

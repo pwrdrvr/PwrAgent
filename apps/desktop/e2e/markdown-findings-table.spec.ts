@@ -102,6 +102,7 @@ test("renders a wide assistant markdown findings table without crushing the colu
     expect(proseHandle).not.toBeNull();
     const dimensions = await tableScroll.evaluate((node, prose) => {
       const tableNode = node.querySelector("table");
+      const contentNode = node.closest(".transcript-list__content");
       const headerKinds = Array.from(node.querySelectorAll("thead th")).map((th) =>
         th.getAttribute("data-col-kind")
       );
@@ -111,6 +112,7 @@ test("renders a wide assistant markdown findings table without crushing the colu
       return {
         clientWidth: node.clientWidth,
         scrollWidth: node.scrollWidth,
+        contentWidth: contentNode?.getBoundingClientRect().width ?? 0,
         assistantWidth: node.closest(".transcript-message")?.getBoundingClientRect().width ?? 0,
         tableWidth: tableNode?.getBoundingClientRect().width ?? 0,
         fileCellWidth: fileCell?.getBoundingClientRect().width ?? 0,
@@ -121,22 +123,13 @@ test("renders a wide assistant markdown findings table without crushing the colu
       };
     }, proseHandle);
 
-    // The breakout is the feature: a wide table escapes the column every
-    // other assistant message sits in. Measured against that column rather
-    // than a pixel constant, because the constant encoded one runner's window
-    // size — 880 passed on macOS and reported 566 on the 1024px-wide Windows
-    // runner, where the breakout was working exactly as designed.
-    //
-    // 1.15 is below the narrowest ratio the stylesheet can produce and above
-    // 1. A plain message is `min(100%, 760px)` capped at `max-width: 84%`; a
-    // wide one is the full 100%. So the ratio is 1/0.84 = 1.19 on any
-    // container under 904px and grows from there as 760px stops binding.
-    // A handle resolved before the evaluate can be detached by a re-render,
-    // and a detached node's rect is all zeros — which would turn the ratio
-    // below into `assistantWidth > 0` and pass against the very layout this
-    // spec exists to reject.
-    expect(dimensions.proseWidth).toBeGreaterThan(0);
-    expect(dimensions.assistantWidth).toBeGreaterThan(dimensions.proseWidth * 1.15);
+    // Assistant replies (both prose and wide-table cards) span 100% of the
+    // centered transcript content column (`--chat-column-max`). Check that
+    // both fill the column cleanly without shrinking below the content width
+    // (a detached handle would report 0).
+    expect(dimensions.contentWidth).toBeGreaterThan(0);
+    expect(dimensions.proseWidth).toBeGreaterThanOrEqual(dimensions.contentWidth - 2);
+    expect(dimensions.assistantWidth).toBeGreaterThanOrEqual(dimensions.contentWidth - 2);
     // Content-aware profile for the canonical review-findings header
     expect(dimensions.headerKinds).toEqual(["tag", "tag", "label", "prose", "prose"]);
     // File column is profiled as `label` and should host the full filename

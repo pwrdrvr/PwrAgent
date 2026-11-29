@@ -2579,6 +2579,23 @@ describe("Tangerine Terminal theme contract", () => {
     const inlineCodeRule = extractRuleBody(css, ".transcript-message__code");
     expect(inlineCodeRule).toContain("overflow-wrap: anywhere;");
     expect(inlineCodeRule).toContain("max-width: 100%;");
+    expect(inlineCodeRule).toContain("direction: ltr;");
+    expect(inlineCodeRule).toContain("unicode-bidi: isolate;");
+
+    const codeblockRule = extractRuleBody(css, ".transcript-codeblock");
+    expect(codeblockRule).toContain("direction: ltr;");
+    expect(codeblockRule).toContain("unicode-bidi: isolate;");
+
+    const diffRule = extractRuleBody(css, ".transcript-diff");
+    expect(diffRule).toContain("direction: ltr;");
+    expect(diffRule).toContain("unicode-bidi: isolate;");
+
+    const diffPathRule = extractRuleBody(css, ".transcript-diff__path");
+    expect(diffPathRule).toContain("direction: ltr;");
+    expect(diffPathRule).toContain("unicode-bidi: isolate;");
+
+    const intralineRule = extractRuleBody(css, ".transcript-diff__intraline");
+    expect(intralineRule).toContain("padding: 0;");
   });
 
   it("overlays the inline code copy affordance on hover and keyboard focus", () => {
@@ -2608,11 +2625,18 @@ describe("Tangerine Terminal theme contract", () => {
     );
 
     expect(css).toMatch(
-      /\.transcript-copy-button--inline:hover::before,\s*\.transcript-copy-button--inline:focus-visible::before,[\s\S]*?\{[\s\S]*?opacity:\s*1;[\s\S]*?\}/,
+      /\.transcript-copy-button--inline:focus-visible,\s*\.transcript-copy-button--inline:focus-visible:not\(\[data-focus-origin="pointer"\]\)\s*\{[\s\S]*?outline:\s*none;[\s\S]*?\}/,
     );
     expect(css).toMatch(
-      /\.transcript-copy-button--inline:hover::after,\s*\.transcript-copy-button--inline:focus-visible::after,[\s\S]*?\{[\s\S]*?border-color:\s*var\(--accent-border\);[\s\S]*?opacity:\s*1;[\s\S]*?\}/,
+      /\.transcript-copy-button--inline:hover::before,\s*\.transcript-copy-button--inline:focus-visible:not\(\[data-focus-origin="pointer"\]\)::before,[\s\S]*?\{[\s\S]*?opacity:\s*1;[\s\S]*?\}/,
     );
+    expect(css).toMatch(
+      /\.transcript-copy-button--inline:hover::after,\s*\.transcript-copy-button--inline:focus-visible:not\(\[data-focus-origin="pointer"\]\)::after,[\s\S]*?\{[\s\S]*?border-color:\s*var\(--accent-border\);[\s\S]*?opacity:\s*1;[\s\S]*?\}/,
+    );
+
+    const assistantRule = extractRuleBody(css, ".transcript-message--assistant");
+    expect(assistantRule).toContain("width: 100%;");
+    expect(assistantRule).toContain("max-width: 100%;");
   });
 
   it("wraps fenced code blocks the same way the composer does", () => {

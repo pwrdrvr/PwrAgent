@@ -32907,7 +32907,8 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
 }
 
 .transcript-message--assistant {
-  max-width: 92%;
+  width: 100%;
+  max-width: 100%;
   padding: 4px 0;
   border-color: transparent;
   border-radius: 0;
@@ -33412,15 +33413,19 @@ a.transcript-message__messaging-origin:focus-visible {
     center / contain no-repeat;
 }
 
+.transcript-copy-button:focus {
+  outline: none;
+}
+
 .transcript-copy-button:hover,
-.transcript-copy-button:focus-visible,
+.transcript-copy-button:focus-visible:not([data-focus-origin="pointer"]),
 .transcript-copy-button[data-copied="true"] {
   border-color: var(--accent-border);
   color: var(--accent-bright);
   background: var(--accent-soft);
 }
 
-.transcript-copy-button:focus-visible {
+.transcript-copy-button:focus-visible:not([data-focus-origin="pointer"]) {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
   opacity: 1;
@@ -33881,6 +33886,8 @@ ul.transcript-message__list > li::marker {
   border: 1px solid transparent;
   border-radius: 4px;
   background: color-mix(in srgb, var(--text-primary) 7%, transparent);
+  direction: ltr;
+  unicode-bidi: isolate;
   font-size: 0.875em;
   font-family: var(--font-mono);
   line-height: 1.45;
@@ -33899,7 +33906,7 @@ ul.transcript-message__list > li::marker {
   height: auto;
   padding: 0;
   border: 0;
-  border-radius: 6px;
+  border-radius: 4px;
   color: inherit;
   background: transparent;
   opacity: 1;
@@ -33939,22 +33946,37 @@ ul.transcript-message__list > li::marker {
 }
 
 .transcript-copy-button--inline:hover,
-.transcript-copy-button--inline:focus-visible,
+.transcript-copy-button--inline:focus-visible:not([data-focus-origin="pointer"]),
 .transcript-copy-button--inline[data-copied="true"] {
+  z-index: 2;
   border-color: transparent;
   color: inherit;
   background: transparent;
 }
 
+/* Inline code spans wrap tightly across adjacent prose lines, so a protruding
+   `outline-offset` ring gets covered by the next line's inline code chip and
+   pointer clicks should never leave a sticky outline. Suppress the outer
+   outline completely and use a zero-overflow inset border only on keyboard Tab
+   focus so WCAG 2.4.7 remains satisfied without colliding across lines. */
+.transcript-copy-button--inline:focus-visible,
+.transcript-copy-button--inline:focus-visible:not([data-focus-origin="pointer"]) {
+  outline: none;
+}
+
+.transcript-copy-button--inline:focus-visible:not([data-focus-origin="pointer"]) {
+  box-shadow: inset 0 0 0 1px var(--focus-ring);
+}
+
 .transcript-copy-button--inline:hover::before,
-.transcript-copy-button--inline:focus-visible::before,
+.transcript-copy-button--inline:focus-visible:not([data-focus-origin="pointer"])::before,
 .transcript-copy-button--inline[data-copied="true"]::before {
   background: var(--accent-bright);
   opacity: 1;
 }
 
 .transcript-copy-button--inline:hover::after,
-.transcript-copy-button--inline:focus-visible::after,
+.transcript-copy-button--inline:focus-visible:not([data-focus-origin="pointer"])::after,
 .transcript-copy-button--inline[data-copied="true"]::after {
   border-color: var(--accent-border);
   opacity: 1;
@@ -34035,6 +34057,8 @@ ul.transcript-message__list > li::marker {
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   background: var(--bg-panel);
+  direction: ltr;
+  unicode-bidi: isolate;
 }
 
 .transcript-codeblock__header {
@@ -42192,6 +42216,8 @@ div.composer-error-row__toggle {
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   background: var(--bg-panel-elevated);
+  direction: ltr;
+  unicode-bidi: isolate;
 }
 
 .transcript-diff__path,
@@ -42206,6 +42232,8 @@ div.composer-error-row__toggle {
   margin: 0;
   padding: 8px 12px 2px;
   color: var(--text-muted);
+  direction: ltr;
+  unicode-bidi: isolate;
   font-size: 12px;
   line-height: 1.4;
   word-break: break-word;
@@ -42419,8 +42447,8 @@ div.composer-error-row__toggle {
 
 .transcript-diff__intraline {
   color: inherit;
-  border-radius: 3px;
-  padding: 0 1px;
+  border-radius: 2px;
+  padding: 0;
 }
 
 .transcript-diff__intraline--added {
