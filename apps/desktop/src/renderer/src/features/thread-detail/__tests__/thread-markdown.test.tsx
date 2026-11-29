@@ -3299,4 +3299,52 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
     expect(skillChip).toHaveAttribute("dir", "ltr");
     expect(dirChip).toHaveAttribute("dir", "ltr");
   });
+
+  it("resolves enclosing blockquote, list, and table containers to RTL when starting with skill or directory chips", () => {
+    const skillPath = "/Users/fixture-user/.agents/skills/release/SKILL.md";
+    const markdown = [
+      `> [$release](${skillPath}) نفّذ خطوات الإطلاق.`,
+      "",
+      `- [@PwrAgnt](~/pwrdrvr/PwrAgnt) راجع تغييرات المستودع`,
+      "",
+      "| المعرّف | الوصف |",
+      "| --- | --- |",
+      `| [$release](${skillPath}) إطلاق | جاهز |`,
+    ].join("\n");
+
+    const { container } = render(
+      <ThreadMarkdown
+        skills={[
+          {
+            name: "release",
+            description: "Release PwrAgent",
+            path: skillPath,
+            enabled: true,
+          },
+        ]}
+        text={markdown}
+      />,
+    );
+
+    expect(container.querySelector("blockquote.transcript-message__blockquote"))
+      .toHaveAttribute("dir", "rtl");
+    expect(container.querySelector("ul.transcript-message__list"))
+      .toHaveAttribute("dir", "rtl");
+    expect(container.querySelector(".thread-markdown__table-wrap"))
+      .toHaveAttribute("dir", "rtl");
+  });
+
+  it("resolves a tight list item with a leading fenced code block to RTL while keeping the code block LTR", () => {
+    const markdown = [
+      "- ```ts",
+      "  const x = 1;",
+      "  ```",
+      "  مرحبا بالعالم",
+    ].join("\n");
+
+    const { container } = render(<ThreadMarkdown text={markdown} />);
+    expect(container.querySelector("ul.transcript-message__list")).toHaveAttribute("dir", "rtl");
+    expect(container.querySelector("ul.transcript-message__list > li")).toHaveAttribute("dir", "rtl");
+    expect(container.querySelector(".transcript-codeblock")).toHaveAttribute("dir", "ltr");
+  });
 });

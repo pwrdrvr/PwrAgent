@@ -141,6 +141,9 @@ for (const theme of THEMES) {
       const rtlItemInLtrList = ltrList.querySelectorAll<HTMLElement>("li")[1]!;
       const rtlList = lists[1]!;
       const ltrItemInRtlList = rtlList.querySelectorAll<HTMLElement>("li")[1]!;
+      const codeLeadList = lists[2]!;
+      const codeLeadItem = codeLeadList.querySelector<HTMLElement>("li")!;
+      const codeLeadBlock = codeLeadItem.querySelector<HTMLElement>(".transcript-codeblock")!;
 
       return {
         sentenceDir: getComputedStyle(paragraphs[0]!).direction,
@@ -158,6 +161,9 @@ for (const theme of THEMES) {
         rtlListDir: getComputedStyle(rtlList).direction,
         ltrItemDir: getComputedStyle(ltrItemInRtlList).direction,
         ltrItemMarginLeft: Number.parseFloat(getComputedStyle(ltrItemInRtlList).marginLeft),
+        codeLeadListDir: getComputedStyle(codeLeadList).direction,
+        codeLeadItemDir: getComputedStyle(codeLeadItem).direction,
+        codeLeadBlockDir: getComputedStyle(codeLeadBlock).direction,
       };
     });
 
@@ -177,6 +183,9 @@ for (const theme of THEMES) {
       rtlListDir: "rtl",
       ltrItemDir: "ltr",
       ltrItemMarginLeft: 20,
+      codeLeadListDir: "rtl",
+      codeLeadItemDir: "rtl",
+      codeLeadBlockDir: "ltr",
     });
 
     // 4. CJK stays LTR with left quote bar and left list padding.
@@ -353,6 +362,30 @@ for (const theme of THEMES) {
       ulPaddingRight: 20,
       preDir: "ltr",
       preBidi: "isolate",
+    });
+
+    const composerMentionMetrics = await page
+      .locator('[data-section="composer-mentions"]')
+      .evaluate((section) => {
+        const editor = section.querySelector<HTMLElement>(".composer-tiptap-input__editor")!;
+        const p = editor.querySelector<HTMLElement>(":scope > p")!;
+        const mentionChip = p.querySelector<HTMLElement>(".composer-tiptap-input__mention")!;
+        const bq = editor.querySelector<HTMLElement>("blockquote")!;
+        return {
+          mentionLeadPDir: getComputedStyle(p).direction,
+          mentionChipDir: getComputedStyle(mentionChip).direction,
+          mentionChipDirAttr: mentionChip.getAttribute("dir"),
+          mentionBqDir: getComputedStyle(bq).direction,
+          mentionBqBorderRight: getComputedStyle(bq).borderRightWidth,
+        };
+      });
+
+    expect(composerMentionMetrics).toEqual({
+      mentionLeadPDir: "rtl",
+      mentionChipDir: "ltr",
+      mentionChipDirAttr: "ltr",
+      mentionBqDir: "rtl",
+      mentionBqBorderRight: "2px",
     });
 
     // 8. No unexpected horizontal overflow on the fixture shell.

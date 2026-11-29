@@ -65,6 +65,7 @@ const BLOCK_DIRECTION_CHILD_TAGS = new Set([
   "li",
   "ol",
   "p",
+  "pre",
   "table",
   "td",
   "th",
@@ -109,12 +110,72 @@ function hasSkippedClass(properties: Record<string, unknown> | undefined): boole
   return false;
 }
 
+function isLocalChipHref(href: string): boolean {
+  const trimmed = href.trim();
+  if (!trimmed) {
+    return false;
+  }
+  return (
+    /^file:\/\//i.test(trimmed)
+    || trimmed.startsWith("/")
+    || trimmed.startsWith("~/")
+    || /^[a-z]:(?:[\\/]|%5c)/i.test(trimmed)
+    || trimmed.startsWith("\\\\")
+    || /^%5c%5c/i.test(trimmed)
+  );
+}
+
+function isSkillMarkdownHref(href: string): boolean {
+  const cleaned = href
+    .trim()
+    .replace(/[?#].*$/, "")
+    .replace(/:\d+(?::\d+)?$/, "");
+  return /(?:^|[\\/]|%5c)SKILL\.md$/i.test(cleaned);
+}
+
+function firstNonWhitespaceHastChar(node: HastLikeNode, maxNodes = 8): string | undefined {
+  let remaining = maxNodes;
+  const stack: HastLikeNode[] = [node];
+  while (stack.length > 0 && remaining > 0) {
+    const current = stack.pop()!;
+    remaining -= 1;
+    if (current.type === "text" && typeof current.value === "string") {
+      const trimmed = current.value.trimStart();
+      if (trimmed.length > 0) {
+        return trimmed[0];
+      }
+      continue;
+    }
+    if (Array.isArray(current.children)) {
+      for (let index = current.children.length - 1; index >= 0; index -= 1) {
+        stack.push(current.children[index]!);
+      }
+    }
+  }
+  return undefined;
+}
+
+function isSkippedLocalChipAnchor(node: HastLikeNode): boolean {
+  const href = typeof node.properties?.href === "string" ? node.properties.href : "";
+  if (!isLocalChipHref(href)) {
+    return false;
+  }
+  if (isSkillMarkdownHref(href)) {
+    return true;
+  }
+  const firstChar = firstNonWhitespaceHastChar(node);
+  return firstChar === "$" || firstChar === "@";
+}
+
 function isSkippedHastElement(node: HastLikeNode): boolean {
   if (node.type !== "element") {
     return false;
   }
   const tagName = node.tagName?.toLowerCase();
   if (tagName && SKIPPED_DIRECTION_TAGS.has(tagName)) {
+    return true;
+  }
+  if (tagName === "a" && isSkippedLocalChipAnchor(node)) {
     return true;
   }
   const explicitDir = node.properties?.dir;

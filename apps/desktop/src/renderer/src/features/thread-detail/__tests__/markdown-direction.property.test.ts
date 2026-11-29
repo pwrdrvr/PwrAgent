@@ -223,6 +223,93 @@ describe("markdown-direction properties", () => {
         ],
       }),
     ).toBe(true);
+    expect(
+      hasBlockDirectionChild({
+        type: "element",
+        tagName: "li",
+        children: [
+          {
+            type: "element",
+            tagName: "pre",
+            children: [
+              {
+                type: "element",
+                tagName: "code",
+                children: [{ type: "text", value: "const x = 1;" }],
+              },
+            ],
+          },
+          { type: "text", value: "\nمرحبا بالعالم" },
+        ],
+      }),
+    ).toBe(true);
+  });
+
+  it("skips local skill and directory chip anchors while keeping normal external and file links directional", () => {
+    const chipAnchorArb = fc.constantFrom(
+      { href: "/Users/example/.agents/skills/release/SKILL.md", text: "$release" },
+      { href: "file:///Users/example/.agents/skills/release/SKILL.md", text: "Open Release Skill" },
+      { href: "/Users/example/custom-skill.md", text: "$custom" },
+      { href: "~/pwrdrvr/PwrAgnt", text: "@PwrAgnt" },
+      { href: "/Users/example/pwrdrvr/PwrAgnt", text: "@PwrAgnt" },
+      { href: "C:%5Cwork%5CPwrAgnt", text: "@PwrAgnt" },
+    );
+    fc.assert(
+      fc.property(
+        chipAnchorArb,
+        neutralPrefixArb,
+        rtlCharArb,
+        (chip, prefix, rtlChar) => {
+          const blockquote = {
+            type: "element",
+            tagName: "blockquote",
+            children: [
+              {
+                type: "element",
+                tagName: "p",
+                children: [
+                  {
+                    type: "element",
+                    tagName: "a",
+                    properties: { href: chip.href },
+                    children: [{ type: "text", value: chip.text }],
+                  },
+                  { type: "text", value: ` ${prefix}${rtlChar}` },
+                ],
+              },
+            ],
+          };
+          expect(resolveMarkdownContainerDirection(blockquote, null)).toBe("rtl");
+        },
+      ),
+    );
+
+    // Non-chip external and regular local file links remain directional.
+    for (const nonChip of [
+      { href: "https://github.com/pwrdrvr/PwrAgent", text: "@pwrdrvr" },
+      { href: "/Users/example/src/main.ts", text: "main.ts" },
+    ]) {
+      const blockquote = {
+        type: "element",
+        tagName: "blockquote",
+        children: [
+          {
+            type: "element",
+            tagName: "p",
+            children: [
+              {
+                type: "element",
+                tagName: "a",
+                properties: { href: nonChip.href },
+                children: [{ type: "text", value: nonChip.text }],
+              },
+              { type: "text", value: " مرحبا" },
+            ],
+          },
+        ],
+      };
+      expect(resolveMarkdownContainerDirection(blockquote, null)).toBe("ltr");
+    }
   });
 
   it("matches Chromium UAX #9 strong RTL punctuation/digits and LTR Roman numerals", () => {

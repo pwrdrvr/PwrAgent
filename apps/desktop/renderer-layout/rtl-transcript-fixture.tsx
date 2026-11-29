@@ -60,6 +60,13 @@ const mixedArabicCodeMarkdown = [
   "",
   "- عنصر عربي أول",
   "- English item inside an Arabic list",
+  "",
+  "فقرة فاصلة قبل القائمة البرمجية.",
+  "",
+  "- ```ts",
+  "  const x = 1;",
+  "  ```",
+  "  مرحبا بالعالم بعد الكود",
 ].join("\n");
 
 const cjkMarkdown = [
@@ -108,6 +115,64 @@ const composerInitialValue = [
   "const direction = \"ltr\";",
   "```",
 ].join("\n");
+
+const composerMentionValue = " نفّذ خطوات الإطلاق.\n\n>  اقتباس يبدأ بمهارة";
+const composerMentionDocument = {
+  type: "doc",
+  content: [
+    {
+      type: "paragraph",
+      content: [
+        {
+          type: "mention",
+          attrs: {
+            id: "rtl-fixture-skill-p",
+            name: "release",
+            path: "/Users/example/.agents/skills/release/SKILL.md",
+            description: "Release skill",
+          },
+        },
+        { type: "text", text: " نفّذ خطوات الإطلاق." },
+      ],
+    },
+    {
+      type: "blockquote",
+      content: [
+        {
+          type: "paragraph",
+          content: [
+            {
+              type: "mention",
+              attrs: {
+                id: "rtl-fixture-skill-bq",
+                name: "release",
+                path: "/Users/example/.agents/skills/release/SKILL.md",
+                description: "Release skill",
+              },
+            },
+            { type: "text", text: " اقتباس يبدأ بمهارة" },
+          ],
+        },
+      ],
+    },
+  ],
+};
+const composerMentionTokens = [
+  {
+    id: "rtl-fixture-skill-p",
+    index: 0,
+    name: "release",
+    path: "/Users/example/.agents/skills/release/SKILL.md",
+    description: "Release skill",
+  },
+  {
+    id: "rtl-fixture-skill-bq",
+    index: composerMentionValue.indexOf(" اقتباس"),
+    name: "release",
+    path: "/Users/example/.agents/skills/release/SKILL.md",
+    description: "Release skill",
+  },
+];
 
 const desktopApi = {
   copyText: async () => undefined,
@@ -187,6 +252,19 @@ function renderFixture(theme: RtlFixtureTheme): void {
             placeholder="Ask anything"
             skillTokens={[]}
             value={composerInitialValue}
+          />
+        </section>
+
+        <section data-section="composer-mentions">
+          <ComposerTiptapInput
+            editorDocument={composerMentionDocument}
+            id="rtl-composer-mentions"
+            label="Reply with mentions"
+            markdownConversion={true}
+            onChange={() => undefined}
+            placeholder="Ask anything"
+            skillTokens={composerMentionTokens}
+            value={composerMentionValue}
           />
         </section>
       </div>,
