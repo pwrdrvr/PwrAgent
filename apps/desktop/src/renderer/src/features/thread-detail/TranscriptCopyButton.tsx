@@ -8,6 +8,7 @@ type TranscriptCopyButtonProps = {
   className?: string;
   copiedLabel?: string;
   desktopApi?: Pick<DesktopApi, "copyText" | "copyRichText">;
+  dir?: "ltr" | "rtl" | "auto";
   // When provided, the copy also carries a text/html clipboard flavor so
   // rich-text targets paste formatted content. Lazy so per-message HTML is
   // only rendered on click.
@@ -117,6 +118,7 @@ export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
         tabIndex={0}
         className={["transcript-copy-button", props.className].filter(Boolean).join(" ")}
         data-copied={copied ? "true" : undefined}
+        dir={props.dir}
         aria-label={label}
         title={label}
         onPointerDown={handlePointerDown}
@@ -150,6 +152,7 @@ export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
       type="button"
       className={["transcript-copy-button", props.className].filter(Boolean).join(" ")}
       data-copied={copied ? "true" : undefined}
+      dir={props.dir}
       aria-label={label}
       title={label}
       onPointerDown={handlePointerDown}

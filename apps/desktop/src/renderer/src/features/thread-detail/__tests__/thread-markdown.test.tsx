@@ -3129,4 +3129,222 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
     expect(getCachedSyntaxHighlight(`${prefix2}\n`, "typescript")).toBeUndefined();
     expect(getCachedSyntaxHighlight(`${finalCode}\n`, "typescript")).toBeUndefined();
   });
+
+  it("applies RTL/auto block directionality to Arabic and Hebrew prose while keeping code LTR-isolated", () => {
+    const markdown = [
+      "# عنوان رئيسي",
+      "",
+      "## כותרת משנית",
+      "",
+      "استخدم الأمر `pnpm lint:oxlint` للتحقق من القواعد.[^1]",
+      "",
+      "`npm test` يفشل عند تشغيل الاختبار.",
+      "",
+      "> هذا اقتباس عربي طويل",
+      ">",
+      "> مع فقرة ثانية",
+      "",
+      "- عنصر أول",
+      "- عنصر ثاني",
+      "",
+      "1. שלב ראשון",
+      "2. שלב שני",
+      "",
+      "- [x] مهمة مكتملة",
+      "- [ ] مهمة قيد التنفيذ",
+      "",
+      "| المعرّف | الحالة | الوصف |",
+      "| --- | --- | --- |",
+      "| 1 | جاهز | نص عربي مع `code()` |",
+      "",
+      "| Script | Sample |",
+      "| --- | --- |",
+      "| Arabic | مرحبا بالعالم |",
+      "| Hebrew | שלום עולם |",
+      "| CJK | 日本語のテキスト |",
+      "",
+      "```ts",
+      "const value = 42;",
+      "```",
+      "",
+      "[^1]: نص الحاشية العربية.",
+    ].join("\n");
+
+    const { container } = render(<ThreadMarkdown text={markdown} />);
+
+    expect(container.querySelector("h1")).toHaveAttribute("dir", "auto");
+    expect(container.querySelector("h2")).toHaveAttribute("dir", "auto");
+
+    const paragraphs = Array.from(container.querySelectorAll("p.transcript-message__paragraph"));
+    expect(paragraphs.length).toBeGreaterThanOrEqual(4);
+    for (const paragraph of paragraphs) {
+      expect(paragraph).toHaveAttribute("dir", "auto");
+    }
+
+    const blockquote = container.querySelector("blockquote.transcript-message__blockquote");
+    expect(blockquote).toHaveAttribute("dir", "rtl");
+
+    const lists = Array.from(container.querySelectorAll("ul.transcript-message__list"));
+    expect(lists).toHaveLength(2);
+    expect(lists[0]).toHaveAttribute("dir", "rtl");
+    expect(lists[1]).toHaveAttribute("dir", "rtl");
+
+    const orderedLists = Array.from(container.querySelectorAll("ol.transcript-message__list"));
+    expect(orderedLists.length).toBeGreaterThanOrEqual(2);
+    expect(orderedLists[0]).toHaveAttribute("dir", "rtl");
+    // Footnotes <ol> and its loose <li><p>...</p></li> also resolve to RTL.
+    const footnoteList = container.querySelector("section[data-footnotes] ol");
+    expect(footnoteList).toHaveAttribute("dir", "rtl");
+    expect(container.querySelector("section[data-footnotes] li")).toHaveAttribute("dir", "rtl");
+
+    // Tight list items keep dir="auto".
+    expect(lists[0]?.querySelector("li")).toHaveAttribute("dir", "auto");
+
+    // Inline code wrappers and <code> elements stay isolated LTR so leading code
+    // spans never hijack an RTL paragraph's base direction.
+    const inlineCodeWrappers = Array.from(
+      container.querySelectorAll(".transcript-message__inline-code"),
+    );
+    expect(inlineCodeWrappers.length).toBeGreaterThanOrEqual(3);
+    for (const wrapper of inlineCodeWrappers) {
+      expect(wrapper).toHaveAttribute("dir", "ltr");
+      expect(wrapper.querySelector("code.transcript-message__code")).toHaveAttribute("dir", "ltr");
+    }
+
+    // Pure Arabic table resolves its wrapper to RTL; English-header multi-script
+    // table keeps its wrapper LTR while every <th>/<td> uses dir="auto".
+    const tableWraps = Array.from(container.querySelectorAll(".thread-markdown__table-wrap"));
+    expect(tableWraps).toHaveLength(2);
+    expect(tableWraps[0]).toHaveAttribute("dir", "rtl");
+    expect(tableWraps[1]).toHaveAttribute("dir", "ltr");
+
+    for (const cell of container.querySelectorAll("th.thread-markdown__th, td.thread-markdown__td")) {
+      expect(cell).toHaveAttribute("dir", "auto");
+    }
+  });
+
+  it("re-syncs RTL table scroll edges when streaming direction changes and skips getComputedStyle on explicit-dir scrolls", () => {
+    let scrollLeft = 0;
+    const neutralTable = [
+      "| 1 | 2 | 3 |",
+      "| --- | --- | --- |",
+      "| 10 | 20 | 30 |",
+    ].join("\n");
+    const arabicTable = [
+      "| 1 | 2 | 3 |",
+      "| --- | --- | --- |",
+      "| 10 | 20 | مرحبا |",
+    ].join("\n");
+
+    const { container, rerender } = render(<ThreadMarkdown text={neutralTable} />);
+    const wrap = container.querySelector<HTMLDivElement>(".thread-markdown__table-wrap")!;
+    const scroller = container.querySelector<HTMLDivElement>(".thread-markdown__table-scroll")!;
+    expect(wrap).toHaveAttribute("dir", "auto");
+
+    Object.defineProperties(scroller, {
+      clientWidth: { configurable: true, get: () => 300 },
+      scrollWidth: { configurable: true, get: () => 640 },
+      scrollLeft: { configurable: true, get: () => scrollLeft },
+    });
+
+    // Establish initial overflow edges while the table is still direction-neutral.
+    fireEvent.scroll(scroller);
+    expect(wrap).not.toHaveAttribute("data-scroll-left");
+    expect(wrap).toHaveAttribute("data-scroll-right", "true");
+
+    // When Arabic text arrives mid-stream, dir flips to "rtl" and horizontal
+    // edges must re-sync immediately without waiting for a scroll/resize event.
+    rerender(<ThreadMarkdown text={arabicTable} />);
+    expect(wrap).toHaveAttribute("dir", "rtl");
+    expect(wrap).toHaveAttribute("data-scroll-left", "true");
+    expect(wrap).not.toHaveAttribute("data-scroll-right");
+
+    // Subsequent scrolls on an explicit dir="rtl" table must not invoke getComputedStyle.
+    const getComputedStyleSpy = vi.spyOn(window, "getComputedStyle");
+    try {
+      for (let step = 1; step <= 8; step += 1) {
+        scrollLeft = -step * 20;
+        fireEvent.scroll(scroller);
+      }
+      expect(getComputedStyleSpy).not.toHaveBeenCalled();
+      expect(wrap).toHaveAttribute("data-scroll-right", "true");
+    } finally {
+      getComputedStyleSpy.mockRestore();
+    }
+  });
+
+  it("isolates skill chips and directory chips as LTR inside RTL sentences", () => {
+    const skillPath = "/Users/fixture-user/.agents/skills/release/SKILL.md";
+    const { container } = render(
+      <ThreadMarkdown
+        skills={[
+          {
+            name: "release",
+            description: "Release PwrAgent",
+            path: skillPath,
+            enabled: true,
+          },
+        ]}
+        text={[
+          `[$release](${skillPath}) نفّذ خطوات الإطلاق في`,
+          "[@PwrAgnt](/Users/fixture-user/pwrdrvr/PwrAgnt).",
+        ].join(" ")}
+      />,
+    );
+
+    const paragraph = container.querySelector("p.transcript-message__paragraph");
+    const skillChip = container.querySelector("[data-skill-chip]");
+    const dirChip = container.querySelector(".directory-chip");
+    expect(paragraph).toHaveAttribute("dir", "auto");
+    expect(skillChip).toHaveAttribute("dir", "ltr");
+    expect(dirChip).toHaveAttribute("dir", "ltr");
+  });
+
+  it("resolves enclosing blockquote, list, and table containers to RTL when starting with skill or directory chips", () => {
+    const skillPath = "/Users/fixture-user/.agents/skills/release/SKILL.md";
+    const markdown = [
+      `> [$release](${skillPath}) نفّذ خطوات الإطلاق.`,
+      "",
+      `- [@PwrAgnt](~/pwrdrvr/PwrAgnt) راجع تغييرات المستودع`,
+      "",
+      "| المعرّف | الوصف |",
+      "| --- | --- |",
+      `| [$release](${skillPath}) إطلاق | جاهز |`,
+    ].join("\n");
+
+    const { container } = render(
+      <ThreadMarkdown
+        skills={[
+          {
+            name: "release",
+            description: "Release PwrAgent",
+            path: skillPath,
+            enabled: true,
+          },
+        ]}
+        text={markdown}
+      />,
+    );
+
+    expect(container.querySelector("blockquote.transcript-message__blockquote"))
+      .toHaveAttribute("dir", "rtl");
+    expect(container.querySelector("ul.transcript-message__list"))
+      .toHaveAttribute("dir", "rtl");
+    expect(container.querySelector(".thread-markdown__table-wrap"))
+      .toHaveAttribute("dir", "rtl");
+  });
+
+  it("resolves a tight list item with a leading fenced code block to RTL while keeping the code block LTR", () => {
+    const markdown = [
+      "- ```ts",
+      "  const x = 1;",
+      "  ```",
+      "  مرحبا بالعالم",
+    ].join("\n");
+
+    const { container } = render(<ThreadMarkdown text={markdown} />);
+    expect(container.querySelector("ul.transcript-message__list")).toHaveAttribute("dir", "rtl");
+    expect(container.querySelector("ul.transcript-message__list > li")).toHaveAttribute("dir", "rtl");
+    expect(container.querySelector(".transcript-codeblock")).toHaveAttribute("dir", "ltr");
+  });
 });

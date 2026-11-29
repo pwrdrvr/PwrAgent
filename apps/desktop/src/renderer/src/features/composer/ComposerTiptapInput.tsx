@@ -237,6 +237,7 @@ const SkillMention = Mention.extend({
         "span",
         {
           class: "chip thread-chip composer-tiptap-input__mention",
+          dir: "ltr",
           "data-type": "mention",
           "data-mention-kind": "thread",
           "data-composer-skill-token-id": String(node.attrs.id ?? ""),
@@ -300,6 +301,7 @@ const SkillMention = Mention.extend({
             "composer-pr-chip",
             "composer-tiptap-input__mention",
           ].join(" "),
+          dir: "ltr",
           "data-type": "mention",
           "data-mention-kind": "pull-request",
           "data-composer-skill-token-id": String(node.attrs.id ?? ""),
@@ -331,6 +333,7 @@ const SkillMention = Mention.extend({
         typeof node.attrs.description === "string" ? node.attrs.description : "";
       return ["span", {
         class: "chip chip--instance composer-tiptap-input__mention",
+        dir: "ltr",
         "data-type": "mention",
         "data-mention-kind": "instance",
         "data-composer-skill-token-id": String(node.attrs.id ?? ""),
@@ -362,6 +365,7 @@ const SkillMention = Mention.extend({
           class: isFile
             ? "chip file-chip composer-tiptap-input__mention"
             : "chip directory-chip composer-tiptap-input__mention",
+          dir: "ltr",
           "data-type": "mention",
           "data-mention-kind": isFile ? "file" : "directory",
           "data-composer-skill-token-id": String(node.attrs.id ?? ""),
@@ -381,6 +385,7 @@ const SkillMention = Mention.extend({
       "span",
       {
         class: "chip skill-chip composer-tiptap-input__mention",
+        dir: "ltr",
         "data-type": "mention",
         "data-composer-skill-token-id": String(node.attrs.id ?? ""),
         "data-id": String(node.attrs.id ?? ""),
@@ -441,8 +446,12 @@ const SkillMention = Mention.extend({
 const MarkdownStarterKit = StarterKit.configure({
   // The class lets the block-gap rule in app.css skip the block after a rule
   // with a class-keyed sibling selector (see `.composer-tiptap-input__editor`).
+  code: { HTMLAttributes: { dir: "ltr" } },
+  codeBlock: { HTMLAttributes: { dir: "ltr" } },
+  heading: { HTMLAttributes: { dir: "auto" } },
   horizontalRule: { HTMLAttributes: { class: "composer-tiptap-input__hr" } },
   link: false,
+  paragraph: { HTMLAttributes: { dir: "auto" } },
   underline: false,
   undoRedo: {
     depth: 500,
@@ -453,12 +462,14 @@ const MarkdownStarterKit = StarterKit.configure({
 const PlainTextStarterKit = StarterKit.configure({
   blockquote: false,
   bulletList: false,
+  code: { HTMLAttributes: { dir: "ltr" } },
   codeBlock: false,
   heading: false,
   horizontalRule: false,
   link: false,
   listItem: false,
   orderedList: false,
+  paragraph: { HTMLAttributes: { dir: "auto" } },
   underline: false,
   undoRedo: {
     depth: 500,

@@ -113,8 +113,9 @@ describe("to-do prompt Markdown", () => {
       files: [], items: [], types: clipboard.html ? ["text/plain", "text/html"] : ["text/plain"],
       getData: (type: string) => type === "text/html" ? clipboard.html : type === "text/plain" ? clipboard.text : "",
     } });
-    await waitFor(() => expect(textbox.innerHTML).toContain("<h2>Goal</h2>"));
-    expect(textbox.querySelector("blockquote h2")?.textContent).toBe("Goal");
+    await waitFor(() =>
+      expect(textbox.querySelector("blockquote h2")?.textContent).toBe("Goal"),
+    );
     expect(textbox.querySelector("blockquote strong")?.textContent).toBe("heap usage");
     expect(textbox.querySelector("blockquote pre code")?.textContent).toContain("printf '<fixture>'");
     expect(textbox.querySelector("blockquote blockquote")?.textContent).toContain("Keep the original evidence.");
