@@ -54,6 +54,7 @@ import type {
   SubthreadLaunchpadDraft,
 } from "../../lib/useThreadNavigation";
 import type { PendingSidebarRow } from "./StartingThreadRow";
+import { resolveContextMenuWorktreeState } from "./context-menu-worktree";
 import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ThreadMaintenanceLauncherContext } from "../maintenance/thread-maintenance-launcher";
 import type {
@@ -3456,11 +3457,15 @@ function SidebarContent(props: SidebarProps) {
       cancelled = true;
     };
   }, [contextMenuThread, contextMenuThreadKey, readThreadWorktreeAvailability]);
-  const checkingWorktreeAvailability = Boolean(readThreadWorktreeAvailability
-    && worktreeAvailability?.key !== contextMenuThreadKey);
-  const canCreateContextMenuWorktree = readThreadWorktreeAvailability
-    ? worktreeAvailability?.key === contextMenuThreadKey && worktreeAvailability?.available === true
-    : contextMenuCanCreateWorktree;
+  const {
+    checking: checkingWorktreeAvailability,
+    canCreateWorktree: canCreateContextMenuWorktree,
+  } = resolveContextMenuWorktreeState({
+    hasAsyncCheck: Boolean(readThreadWorktreeAvailability),
+    contextMenuThreadKey,
+    resolvedAvailability: worktreeAvailability,
+    localCanCreateWorktree: contextMenuCanCreateWorktree,
+  });
   const contextMenuHasWorkspace =
     contextMenuHasLocalWorkspace || contextMenuHasWorktreeWorkspace;
   const contextMenuBranchName = contextMenu?.thread.gitBranch;
@@ -3598,6 +3603,7 @@ function SidebarContent(props: SidebarProps) {
     directory: subthreadProject,
     open:
       subthreadWorktreeFlyout
+      && !checkingWorktreeAvailability
       && subthreadFlyoutShownKey !== undefined
       && subthreadFlyoutShownKey === contextMenuThreadKey,
     targets: contextMenuParentInstanceId
@@ -3661,9 +3667,11 @@ function SidebarContent(props: SidebarProps) {
                 // passed this menu's capability gate, so it can host the child.
                 availability: contextMenuParentMachine?.availability ?? "available",
                 parent: true,
-                ...(subthreadWorktreeFlyout && contextMenuParentBranch
-                  ? { baseBranch: contextMenuParentBranch }
-                  : {}),
+                ...(subthreadWorktreeFlyout && checkingWorktreeAvailability
+                  ? { blocked: FEDERATION_PROJECT_STATE_LABEL.checking, pending: true }
+                  : subthreadWorktreeFlyout && contextMenuParentBranch
+                    ? { baseBranch: contextMenuParentBranch }
+                    : {}),
               }]
             : []),
           {
@@ -3672,9 +3680,11 @@ function SidebarContent(props: SidebarProps) {
             parent: !contextMenuParentInstanceId,
             ...(contextMenuParentInstanceId
               ? subthreadWorktreeChoice(SUBTHREAD_THIS_MACHINE, localMachineLabel)
-              : subthreadWorktreeFlyout && contextMenuParentBranch
-                ? { baseBranch: contextMenuParentBranch }
-                : {}),
+              : subthreadWorktreeFlyout && checkingWorktreeAvailability
+                ? { blocked: FEDERATION_PROJECT_STATE_LABEL.checking, pending: true }
+                : subthreadWorktreeFlyout && contextMenuParentBranch
+                  ? { baseBranch: contextMenuParentBranch }
+                  : {}),
           },
           // Connected machines in the order every machine picker uses, so
           // a row sits where it does in "New chat on".

@@ -3197,7 +3197,7 @@ describe("Sidebar", () => {
     );
 
     fireEvent.contextMenu(screen.getByRole("button", { name: "Local checkout cleanup" }));
-    const row = screen.getByRole("menuitem", { name: "Sub-thread in New Workspace" });
+    const row = screen.getByRole("menuitem", { name: "Sub-thread in New Worktree" });
     expect(row).toHaveAttribute("aria-disabled", "true");
     fireEvent.click(row);
     expect(onCreateSubthread).not.toHaveBeenCalled();
@@ -3237,7 +3237,7 @@ describe("Sidebar", () => {
     );
 
     fireEvent.contextMenu(screen.getByRole("button", { name: "Local checkout cleanup" }));
-    const row = screen.getByRole("menuitem", { name: "Sub-thread in New Workspace" });
+    const row = screen.getByRole("menuitem", { name: "Sub-thread in New Worktree" });
     expect(row).toHaveAttribute("aria-disabled", "true");
     // Only the row's click waits on the check, so the arrows still stop on it.
     for (let step = 0; step < 20 && document.activeElement !== row; step += 1) {
@@ -3369,13 +3369,64 @@ describe("Sidebar", () => {
       />,
     );
     fireEvent.contextMenu(screen.getByRole("button", { name: "Local checkout cleanup" }));
-    expect(screen.queryByRole("menuitem", { name: /New Worktree/ })).toBeNull();
-    expect(screen.getByRole("menuitem", { name: "Sub-thread in New Workspace" })).toBeDisabled();
+    expect(screen.queryByRole("menuitem", { name: /New Workspace/ })).toBeNull();
+    expect(screen.getByRole("menuitem", { name: "Sub-thread in New Worktree" })).toBeDisabled();
     await act(async () => { resolveAvailability(available); });
     expect(screen.getByRole("menuitem", {
       name: available ? "Sub-thread in New Worktree" : "Sub-thread in New Workspace",
     })).toBeEnabled();
     expect(readThreadWorktreeAvailability).toHaveBeenCalledWith(localThread);
+  });
+
+  it("keeps Sub-thread in New Worktree label while checking availability on a worktree thread", async () => {
+    let resolveAvailability!: (available: boolean) => void;
+    const readThreadWorktreeAvailability = vi.fn(async (thread: NavigationThreadSummary) => ({
+      thread, available: await new Promise<boolean>((resolve) => { resolveAvailability = resolve; }),
+    }));
+    const worktreeThread: NavigationThreadSummary = {
+      ...localThread,
+      id: "thread-worktree-menu",
+      title: "Worktree kebab label check",
+      linkedDirectories: [
+        {
+          id: "worktree-pwragent",
+          label: "PwrAgnt",
+          path: "/Users/fixture-user/pwrdrvr/PwrAgent",
+          worktreePath: "/Users/fixture-user/.pwragent/worktrees/abc/PwrAgnt",
+          kind: "worktree",
+        },
+      ],
+    };
+    render(
+      <Sidebar
+        backends={backends}
+        browseMode="inbox"
+        directories={directories}
+        inboxThreads={[worktreeThread]}
+        loading={false}
+        threads={[worktreeThread]}
+        localMachineLabel="Harbor Mac"
+        newThreadFederationTargets={[
+          { availability: "available", instanceId: "studio-work", label: "Studio Mac / work" },
+        ]}
+        readThreadWorktreeAvailability={readThreadWorktreeAvailability}
+        readSubthreadWorktreeBase={async () => ({ available: true as const, baseBranch: "main" })}
+        onBrowseModeChange={() => undefined}
+        onCreateThread={async () => undefined}
+        onCreateSubthread={async () => undefined}
+        onOpenLaunchpad={async () => undefined}
+        onSelectThread={() => undefined}
+      />,
+    );
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Worktree kebab label check" }));
+    expect(screen.getByRole("menuitem", { name: "Sub-thread in Same Worktree" })).toBeEnabled();
+    expect(screen.queryByRole("menuitem", { name: /New Workspace/ })).toBeNull();
+    const row = screen.getByRole("menuitem", { name: "Sub-thread in New Worktree" });
+    expect(row).toHaveAttribute("aria-disabled", "true");
+
+    await act(async () => { resolveAvailability(true); });
+    expect(screen.getByRole("menuitem", { name: "Sub-thread in New Worktree" }))
+      .not.toHaveAttribute("aria-disabled", "true");
   });
 
   it.each([undefined, { currentBranch: "main", worktreeCreationAvailable: false }])(
