@@ -8391,6 +8391,12 @@ export class DesktopBackendRegistry {
       const reasoning = request.display.reasoning;
       const entryId = reasoning?.entryId?.trim();
       if (!entryId) throw new Error("Invalid reasoning detail request.");
+      const matchesReasoningTarget = (
+        entry: AppServerThreadReplay["entries"][number],
+      ): entry is AppServerThreadReasoningEntry =>
+        entry.type === "reasoning"
+        && entry.id === entryId
+        && (!reasoning?.turnId || entry.turn?.id === reasoning.turnId);
       let found: AppServerThreadReasoningEntry | undefined;
       if (backend === "codex" && reasoning?.turnId) {
         const turnReplay = await this.readThreadTurnReplay({
@@ -8398,10 +8404,7 @@ export class DesktopBackendRegistry {
           threadId: request.threadId,
           turnId: reasoning.turnId,
         }).catch(() => undefined);
-        found = turnReplay?.entries.find(
-          (entry): entry is AppServerThreadReasoningEntry =>
-            entry.type === "reasoning" && entry.id === entryId,
-        );
+        found = turnReplay?.entries.find(matchesReasoningTarget);
       }
       if (!found) {
         const fullThread = await this.readThreadData({
@@ -8410,13 +8413,11 @@ export class DesktopBackendRegistry {
           before: undefined,
           display: undefined,
           includeAccounting: false,
+          includeTurns: true,
           limit: undefined,
           viewOnly: true,
         });
-        found = fullThread.replay.entries.find(
-          (entry): entry is AppServerThreadReasoningEntry =>
-            entry.type === "reasoning" && entry.id === entryId,
-        );
+        found = fullThread.replay.entries.find(matchesReasoningTarget);
       }
       if (!found) {
         throw new Error("Reasoning details are no longer available. Reload the thread.");

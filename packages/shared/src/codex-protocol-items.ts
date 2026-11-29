@@ -377,6 +377,8 @@ export function buildCodexReasoningEntry(
   }
   const incomingSummary = readStringArray(item.summary);
   const incomingContent = readStringArray(item.content);
+  const hasIncomingBody = incomingSummary.length > 0 || incomingContent.length > 0;
+  const preserveDeferred = Boolean(options.existing?.bodyDeferred && !hasIncomingBody);
   const summary = incomingSummary.length > 0
     ? incomingSummary
     : (options.existing?.summary ?? []);
@@ -400,6 +402,13 @@ export function buildCodexReasoningEntry(
     ...(options.status ? { status: options.status } : {}),
     summary,
     content,
+    ...(preserveDeferred && options.existing?.preview !== undefined
+      ? { preview: options.existing.preview }
+      : {}),
+    ...(preserveDeferred ? { bodyDeferred: true } : {}),
+    ...(preserveDeferred && options.existing?.bodyRef
+      ? { bodyRef: options.existing.bodyRef }
+      : {}),
     ...(options.turn ?? options.existing?.turn
       ? { turn: options.turn ?? options.existing?.turn }
       : {}),
@@ -459,8 +468,8 @@ export function applyCodexReasoningDelta(
     turn?: AppServerThreadTurnMetadata;
   },
 ): AppServerThreadReasoningEntry {
-  // Finalized reasoning entries must not be mutated by late or replayed deltas.
-  if (existing?.status === "completed") {
+  // Finalized or deferred reasoning entries must not be mutated by late or replayed deltas.
+  if (existing?.status === "completed" || existing?.bodyDeferred) {
     return existing;
   }
 

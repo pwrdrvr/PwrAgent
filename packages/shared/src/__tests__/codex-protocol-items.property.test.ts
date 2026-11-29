@@ -251,4 +251,86 @@ describe("codex-protocol-items properties", () => {
     expect(lateDelta).toBe(completed);
     expect(lateDelta.summary).toEqual(["Final plan"]);
   });
+
+  it("preserves deferred reasoning metadata on late deltas and empty item/completed echoes", () => {
+    const nonEmptyLineArb = fc.stringMatching(/^[A-Za-z0-9 .,:/_-]{1,32}$/);
+    const deferredEntryArb: fc.Arbitrary<AppServerThreadReasoningEntry> = fc.record({
+      type: fc.constant("reasoning" as const),
+      id: fc.constant("reason-deferred"),
+      createdAt: fc.constant(1_000),
+      status: fc.constantFrom("completed" as const, undefined),
+      summary: fc.constant([] as string[]),
+      content: fc.constant([] as string[]),
+      preview: fc.constant("Checking diff before editing"),
+      bodyDeferred: fc.constant(true as const),
+      bodyRef: fc.constant({
+        backend: "codex" as const,
+        threadId: "thread-1",
+        turnId: "turn-1",
+        entryId: "reason-deferred",
+        revision: "rev-1",
+      }),
+      turn: fc.constant({ id: "turn-1", status: "completed" as const }),
+    });
+    const deltaArb: fc.Arbitrary<CodexReasoningDeltaNotification> = fc.oneof(
+      fc.record({
+        method: fc.constant("item/reasoning/summaryPartAdded" as const),
+        params: fc.record({
+          itemId: fc.constant("reason-deferred"),
+          summaryIndex: fc.integer({ min: 0, max: 3 }),
+        }),
+      }),
+      fc.record({
+        method: fc.constant("item/reasoning/summaryTextDelta" as const),
+        params: fc.record({
+          itemId: fc.constant("reason-deferred"),
+          summaryIndex: fc.integer({ min: 0, max: 3 }),
+          delta: nonEmptyLineArb,
+        }),
+      }),
+      fc.record({
+        method: fc.constant("item/reasoning/textDelta" as const),
+        params: fc.record({
+          itemId: fc.constant("reason-deferred"),
+          contentIndex: fc.integer({ min: 0, max: 3 }),
+          delta: nonEmptyLineArb,
+        }),
+      }),
+    );
+
+    fc.assert(
+      fc.property(
+        deferredEntryArb,
+        deltaArb,
+        fc.array(nonEmptyLineArb, { minLength: 0, maxLength: 2, size: "max" }),
+        (deferred, delta, incomingSummary) => {
+          // Late delta onto any deferred entry (even when status is omitted) is a no-op.
+          expect(applyCodexReasoningDelta(deferred, delta, { now: 2_000 })).toBe(deferred);
+
+          // Empty item/completed echo must preserve deferred metadata so text is not lost.
+          const afterEmptyComplete = buildCodexReasoningEntry(
+            { id: deferred.id, summary: [], content: [] },
+            { completedAt: 2_000, status: "completed", existing: deferred },
+          );
+          expect(afterEmptyComplete).toBeDefined();
+          expect(afterEmptyComplete?.bodyDeferred).toBe(true);
+          expect(afterEmptyComplete?.bodyRef).toEqual(deferred.bodyRef);
+          expect(afterEmptyComplete?.preview).toBe(deferred.preview);
+          expect(hasReasoningEntryText(afterEmptyComplete!)).toBe(true);
+
+          // Non-empty item/completed replaces deferred body cleanly and clears deferral flags.
+          if (incomingSummary.length > 0) {
+            const afterFullComplete = buildCodexReasoningEntry(
+              { id: deferred.id, summary: incomingSummary, content: [] },
+              { completedAt: 2_000, status: "completed", existing: deferred },
+            );
+            expect(afterFullComplete?.summary).toEqual(incomingSummary);
+            expect(afterFullComplete?.bodyDeferred).toBeUndefined();
+            expect(afterFullComplete?.bodyRef).toBeUndefined();
+          }
+        },
+      ),
+      { numRuns: 50 },
+    );
+  });
 });

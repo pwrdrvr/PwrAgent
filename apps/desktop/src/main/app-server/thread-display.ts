@@ -158,6 +158,27 @@ export async function readThreadSubAgentPanel(params: {
   return { subAgents, subAgentCounts, subAgentLens: selectedLens, revisionSource };
 }
 
+/** Stream-hashes reasoning arrays without allocating a full-body JSON string copy. */
+function hashReasoningBody(summary: readonly string[], content: readonly string[]): string {
+  const hash = createHash("sha256");
+  hash.update(String(summary.length));
+  for (const part of summary) {
+    hash.update("\0");
+    hash.update(String(part.length));
+    hash.update(":");
+    hash.update(part);
+  }
+  hash.update("\0|\0");
+  hash.update(String(content.length));
+  for (const part of content) {
+    hash.update("\0");
+    hash.update(String(part.length));
+    hash.update(":");
+    hash.update(part);
+  }
+  return hash.digest("hex");
+}
+
 /** One owner projection for local IPC and federation; no provider data is needed on the viewer. */
 export function projectThreadDisplay(
   response: AppServerReadThreadResponse,
@@ -289,9 +310,7 @@ export function projectThreadDisplay(
         && (!thread?.activeTurnId || entry.turn?.id !== thread.activeTurnId);
       if (demand.deferReasoningBodies && isSettled && hasInlineReasoningBodyText(entry)) {
         const preview = summarizeReasoningPreview(entry);
-        const revision = createHash("sha256")
-          .update(JSON.stringify([entry.summary, entry.content]))
-          .digest("hex");
+        const revision = hashReasoningBody(entry.summary, entry.content);
         return {
           ...entry,
           summary: [],

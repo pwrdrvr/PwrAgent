@@ -1,18 +1,38 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { hasInlineReasoningBodyText } from "@pwragent/shared/codex-protocol-items";
 import type { AppServerThreadReasoningEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type { DesktopApi } from "./desktop-api";
 
+type HydratedReasoningBody = {
+  summary: string[];
+  content: string[];
+};
+
 type ReasoningBodyState = {
   key?: string;
-  entry?: AppServerThreadReasoningEntry;
+  body?: HydratedReasoningBody;
   loading?: boolean;
   error?: string;
 };
 
+function mergeHydratedReasoningBody(
+  entry: AppServerThreadReasoningEntry,
+  body: HydratedReasoningBody,
+): AppServerThreadReasoningEntry {
+  const merged: AppServerThreadReasoningEntry = {
+    ...entry,
+    summary: body.summary,
+    content: body.content,
+  };
+  delete merged.bodyDeferred;
+  delete merged.bodyRef;
+  return merged;
+}
+
 /**
  * A collapsed deferred reasoning row owns no body read. Expanding it fetches
  * its full `summary` and `content` arrays once per `(instanceId, bodyRef)` and
- * caches the hydrated entry across re-renders and collapse/re-expand cycles.
+ * caches the hydrated body across re-renders and collapse/re-expand cycles.
  */
 export function useTranscriptReasoningBody(params: {
   entry: AppServerThreadReasoningEntry;
@@ -22,14 +42,19 @@ export function useTranscriptReasoningBody(params: {
 }) {
   const ref = params.entry.bodyDeferred ? params.entry.bodyRef : undefined;
   const hasDeferredBody = Boolean(ref);
-  const key = JSON.stringify([params.instanceId, ref]);
+  const key = hasDeferredBody ? JSON.stringify([params.instanceId, ref]) : "";
   const current = useRef(params);
   current.current = params;
   const [state, setState] = useState<ReasoningBodyState>({ key });
-  const pending = useRef<{ key: string; promise: Promise<AppServerThreadReasoningEntry> } | undefined>(undefined);
-  const loaded = useRef<{ key: string; entry: AppServerThreadReasoningEntry } | undefined>(undefined);
+  const nextToken = useRef(0);
+  const pendingByKey = useRef(
+    new Map<string, { token: number; promise: Promise<AppServerThreadReasoningEntry> }>(),
+  );
+  const loadedByKey = useRef(new Map<string, HydratedReasoningBody>());
+  const latestTokenByKey = useRef(new Map<string, number>());
   const mountedKey = useRef<string | undefined>(key);
   mountedKey.current = key;
+
   useEffect(() => {
     mountedKey.current = key;
     return () => {
@@ -40,16 +65,28 @@ export function useTranscriptReasoningBody(params: {
   const load = useCallback(async (): Promise<AppServerThreadReasoningEntry> => {
     const { entry, desktopApi, instanceId } = current.current;
     const bodyRef = entry.bodyDeferred ? entry.bodyRef : undefined;
-    if (!bodyRef) {
+    if (!bodyRef || !key) {
       return entry;
     }
-    if (loaded.current?.key === key) {
-      return loaded.current.entry;
+    const cachedBody = loadedByKey.current.get(key);
+    if (cachedBody) {
+      if (mountedKey.current === key) {
+        setState({ key, body: cachedBody });
+      }
+      return mergeHydratedReasoningBody(current.current.entry, cachedBody);
     }
-    if (pending.current?.key === key) {
-      return pending.current.promise;
+    const inFlight = pendingByKey.current.get(key);
+    if (inFlight) {
+      if (mountedKey.current === key) {
+        setState({ key, loading: true });
+      }
+      return inFlight.promise;
     }
-    setState({ key, loading: true });
+    const token = ++nextToken.current;
+    latestTokenByKey.current.set(key, token);
+    if (mountedKey.current === key) {
+      setState({ key, loading: true });
+    }
     const promise = (async () => {
       await Promise.resolve();
       try {
@@ -71,27 +108,26 @@ export function useTranscriptReasoningBody(params: {
         });
         const full = response.replay.entries.find(
           (item): item is AppServerThreadReasoningEntry =>
-            item.type === "reasoning" && item.id === entry.id,
+            item.type === "reasoning"
+            && item.id === bodyRef.entryId
+            && (!bodyRef.turnId || !item.turn?.id || item.turn.id === bodyRef.turnId),
         );
-        if (!full || full.bodyDeferred) {
+        if (!full || full.bodyDeferred || !hasInlineReasoningBodyText(full)) {
           throw new Error("Reasoning details are no longer available. Reload the thread.");
         }
-        // The base row owns presentation status/timestamps. The targeted read
-        // supplies only the full reasoning body arrays.
-        const resolved: AppServerThreadReasoningEntry = {
-          ...entry,
+        const body: HydratedReasoningBody = {
           summary: full.summary,
           content: full.content,
-          bodyDeferred: undefined,
-          bodyRef: undefined,
         };
-        if (mountedKey.current === key) {
-          loaded.current = { key, entry: resolved };
-          setState({ key, entry: resolved });
+        loadedByKey.current.set(key, body);
+        if (mountedKey.current === key && latestTokenByKey.current.get(key) === token) {
+          setState({ key, body });
         }
-        return resolved;
+        // The base row owns status/timestamps/preview. The targeted read
+        // supplies only summary/content bodies.
+        return mergeHydratedReasoningBody(current.current.entry, body);
       } catch (error) {
-        if (mountedKey.current === key) {
+        if (mountedKey.current === key && latestTokenByKey.current.get(key) === token) {
           setState({
             key,
             error: error instanceof Error ? error.message : String(error),
@@ -99,12 +135,12 @@ export function useTranscriptReasoningBody(params: {
         }
         throw error;
       } finally {
-        if (pending.current?.key === key) {
-          pending.current = undefined;
+        if (pendingByKey.current.get(key)?.token === token) {
+          pendingByKey.current.delete(key);
         }
       }
     })();
-    pending.current = { key, promise };
+    pendingByKey.current.set(key, { token, promise });
     return promise;
   }, [key]);
 
@@ -114,11 +150,19 @@ export function useTranscriptReasoningBody(params: {
     }
   }, [params.expanded, hasDeferredBody, load]);
 
-  const activeState: ReasoningBodyState = state.key === key ? state : {};
+  const activeState: ReasoningBodyState =
+    hasDeferredBody && state.key === key ? state : {};
+  const cachedBody = hasDeferredBody ? (activeState.body ?? loadedByKey.current.get(key)) : undefined;
+  const hasPending = hasDeferredBody && pendingByKey.current.has(key);
+  const resolvedEntry = useMemo(
+    () => (cachedBody ? mergeHydratedReasoningBody(params.entry, cachedBody) : params.entry),
+    [cachedBody, params.entry],
+  );
+
   return {
-    loading: activeState.loading,
-    error: activeState.error,
-    entry: activeState.entry ?? params.entry,
+    loading: hasDeferredBody ? (activeState.loading ?? (hasPending && !cachedBody)) : undefined,
+    error: hasDeferredBody && !cachedBody && !hasPending ? activeState.error : undefined,
+    entry: resolvedEntry,
     load,
   };
 }

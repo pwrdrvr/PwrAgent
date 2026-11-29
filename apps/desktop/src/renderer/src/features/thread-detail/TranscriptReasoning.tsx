@@ -86,11 +86,7 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
 
       {expanded && hasText ? (
         <div id={bodyId} className="transcript-reasoning__body">
-          {reasoningBody.loading ? (
-            <p className="transcript-reasoning__status" role="status">
-              Loading thought…
-            </p>
-          ) : reasoningBody.error ? (
+          {reasoningBody.error ? (
             <div className="transcript-reasoning__status" role="alert">
               <span>{reasoningBody.error}</span>
               <button
@@ -103,6 +99,14 @@ export const TranscriptReasoning = memo(function TranscriptReasoning({
                 Retry
               </button>
             </div>
+          ) : reasoningBody.loading || Boolean(entry.bodyDeferred && entry.bodyRef) ? (
+            <p className="transcript-reasoning__status" role="status">
+              Loading thought…
+            </p>
+          ) : entry.bodyDeferred ? (
+            <p className="transcript-reasoning__status" role="status">
+              Reasoning details are unavailable.
+            </p>
           ) : (
             <>
               {summaryParts.length > 0 ? (
