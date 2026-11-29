@@ -551,7 +551,7 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
   }
 
   const activePreview = expandedPreview ?? collapsedPreview;
-  const hasOutput = Boolean(rawOutput);
+  const hasOutput = collapsedPreview.totalLineCount > 0;
   const statusText = formatCommandStatus(props.detail);
   const statusTone = commandStatusTone(props.detail);
   const source =

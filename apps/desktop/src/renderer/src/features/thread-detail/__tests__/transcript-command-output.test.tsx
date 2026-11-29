@@ -540,6 +540,26 @@ describe("TranscriptCommandOutput", () => {
     expect(screen.getByText("No output captured.")).toBeInTheDocument();
   });
 
+  it("treats escape-only ANSI output as empty and hides the Copy output button", () => {
+    render(
+      <TranscriptCommandOutput
+        detail={{
+          id: "cmd-escape-only",
+          kind: "command",
+          label: "tput civis",
+          status: "completed",
+          command: {
+            displayCommand: "tput civis",
+            output: "\u001b[?25l\u001b[?25h\u001b[0m",
+          },
+        }}
+      />,
+    );
+
+    expect(screen.getByText("No output captured.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Copy output" })).not.toBeInTheDocument();
+  });
+
   it("copies command text and full output", () => {
     const copyText = vi.fn(async () => undefined);
     Object.defineProperty(window, "pwragent", {

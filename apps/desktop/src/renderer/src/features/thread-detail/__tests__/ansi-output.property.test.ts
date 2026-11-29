@@ -143,6 +143,8 @@ describe("ansi-output", () => {
               1,
             );
             expect(countRawOutputLines(raw)).toBe(expectedLineCount);
+          } else {
+            expect(countRawOutputLines(raw)).toBe(0);
           }
         },
       ),
