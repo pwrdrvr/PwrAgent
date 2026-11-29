@@ -19,9 +19,12 @@ export type StickyHeaderState = {
   offsetY: number;
 };
 
+export type TableHorizontalDirection = "ltr" | "rtl";
+
 export type PinnedColumnMetrics = {
   clientWidth: number;
   desiredPinned: boolean;
+  direction?: TableHorizontalDirection;
   eligible: boolean;
   firstColumnWidth: number;
   scrollLeft: number;
@@ -53,6 +56,7 @@ const PINNED_COLUMN_SOFT_FLOOR_PX = 240;
 
 export function computeHorizontalScrollEdges(metrics: {
   clientWidth: number;
+  direction?: TableHorizontalDirection;
   scrollLeft: number;
   scrollWidth: number;
 }): HorizontalScrollEdges {
@@ -66,6 +70,16 @@ export function computeHorizontalScrollEdges(metrics: {
   const maxScrollLeft = Math.max(0, metrics.scrollWidth - metrics.clientWidth);
   if (maxScrollLeft <= SCROLL_EDGE_TOLERANCE_PX) {
     return { left: false, right: false };
+  }
+  if (metrics.direction === "rtl") {
+    // Chromium follows CSSOM View for RTL scrollers: `scrollLeft` starts at 0
+    // on the inline-start (right) edge and decreases to `-maxScrollLeft` as
+    // the user scrolls toward the left.
+    const scrolledFromStart = -metrics.scrollLeft;
+    return {
+      left: scrolledFromStart < maxScrollLeft - SCROLL_EDGE_TOLERANCE_PX,
+      right: scrolledFromStart > SCROLL_EDGE_TOLERANCE_PX,
+    };
   }
   return {
     left: metrics.scrollLeft > SCROLL_EDGE_TOLERANCE_PX,
@@ -175,10 +189,13 @@ export function computePinnedFirstColumnState(
     return { active: false, pinnedWidthPx: 0, scrolledUnder: false };
   }
 
+  const scrolledFromStart = metrics.direction === "rtl"
+    ? -metrics.scrollLeft
+    : metrics.scrollLeft;
   return {
     active: true,
     pinnedWidthPx: Math.round(metrics.firstColumnWidth),
-    scrolledUnder: metrics.scrollLeft > SCROLL_EDGE_TOLERANCE_PX,
+    scrolledUnder: scrolledFromStart > SCROLL_EDGE_TOLERANCE_PX,
   };
 }
 

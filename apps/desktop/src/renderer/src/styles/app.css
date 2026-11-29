@@ -4271,12 +4271,13 @@ textarea,
 }
 
 .document-window__markdown .transcript-message__list {
-  padding-left: 22px;
+  --list-gutter: 22px;
+  padding-inline-start: var(--list-gutter);
 }
 
 .document-window__markdown ol.transcript-message__list {
   --list-gutter: 22px;
-  padding-left: var(--list-gutter);
+  padding-inline-start: var(--list-gutter);
 }
 
 .document-window__markdown .transcript-message__list li:where(:not(:first-child)) {
@@ -33856,14 +33857,23 @@ a.transcript-message__messaging-origin:focus-visible {
 }
 
 .transcript-message__list {
+  --list-gutter: 20px;
   margin: 0;
-  padding-left: 20px;
+  padding-inline-start: var(--list-gutter);
   overflow-wrap: anywhere;
 }
 
 ol.transcript-message__list {
   --list-gutter: 20px;
-  padding-left: var(--list-gutter);
+  padding-inline-start: var(--list-gutter);
+}
+
+.transcript-message__list:dir(ltr) > li:dir(rtl) {
+  margin-right: var(--list-gutter, 20px);
+}
+
+.transcript-message__list:dir(rtl) > li:dir(ltr) {
+  margin-left: var(--list-gutter, 20px);
 }
 
 ol.transcript-message__list > li::marker {
@@ -33880,7 +33890,8 @@ ul.transcript-message__list > li::marker {
 }
 
 .thread-markdown ul.transcript-message__list.contains-task-list {
-  padding-left: 22px;
+  --list-gutter: 22px;
+  padding-inline-start: 22px;
 }
 
 .thread-markdown ol.transcript-message__list.contains-task-list {
@@ -33901,7 +33912,9 @@ ul.transcript-message__list > li::marker {
   display: inline-block;
   width: 14px;
   height: 14px;
-  margin: 0 4px 0 -22px;
+  margin-block: 0;
+  margin-inline-start: -22px;
+  margin-inline-end: 4px;
   padding: 0;
   border: 1.5px solid var(--text-muted);
   border-radius: 4px;
@@ -34004,7 +34017,7 @@ ul.transcript-message__list > li::marker {
 }
 
 .thread-markdown a[data-footnote-backref] {
-  margin-left: 4px;
+  margin-inline-start: 4px;
   color: var(--text-muted);
   font-family: var(--font-mono);
   font-size: 0.9em;
@@ -34021,9 +34034,13 @@ ul.transcript-message__list > li::marker {
   margin: 0;
   min-height: 28px;
   max-height: 31em;
-  padding: 6px 38px 6px 14px;
-  border-left: 2px solid var(--border-strong);
-  border-radius: 0 6px 6px 0;
+  padding-block: 6px;
+  padding-inline: 14px 38px;
+  border-inline-start: 2px solid var(--border-strong);
+  border-start-start-radius: 0;
+  border-start-end-radius: 6px;
+  border-end-end-radius: 6px;
+  border-end-start-radius: 0;
   background: color-mix(in srgb, var(--text-primary) 3%, transparent);
   color: var(--text-secondary);
   overflow-x: hidden;
@@ -34056,6 +34073,8 @@ ul.transcript-message__list > li::marker {
   position: relative;
   display: inline-block;
   max-width: 100%;
+  direction: ltr;
+  unicode-bidi: isolate;
   vertical-align: baseline;
 }
 
@@ -34072,7 +34091,7 @@ ul.transcript-message__list > li::marker {
 
 .transcript-copy-button--inline::before {
   position: absolute;
-  right: 6px;
+  inset-inline-end: 6px;
   top: 50%;
   z-index: 2;
   width: 11px;
@@ -34089,7 +34108,7 @@ ul.transcript-message__list > li::marker {
   content: "";
   position: absolute;
   top: 50%;
-  right: 0;
+  inset-inline-end: 0;
   z-index: 1;
   width: 22px;
   height: 22px;
@@ -34155,14 +34174,14 @@ ul.transcript-message__list > li::marker {
 .transcript-copy-button--section {
   position: absolute;
   top: 8px;
-  right: 8px;
+  inset-inline-end: 8px;
   z-index: 1;
   background: color-mix(in srgb, var(--bg-app) 92%, transparent);
 }
 
 .transcript-message__blockquote .transcript-copy-button--section {
   top: 0;
-  right: 0;
+  inset-inline-end: 0;
 }
 
 @media (hover: none) {
@@ -34375,7 +34394,7 @@ ul.transcript-message__list > li::marker {
 
 .thread-markdown__file-chip-icon {
   display: inline-block;
-  margin-right: 5px;
+  margin-inline-end: 5px;
   vertical-align: -1px;
 }
 
@@ -34388,7 +34407,7 @@ ul.transcript-message__list > li::marker {
 /* A Markdown link to a previewable file carries the same glyph. */
 .thread-markdown__file-link-icon {
   display: inline-block;
-  margin-right: 4px;
+  margin-inline-end: 4px;
   vertical-align: -1px;
 }
 
@@ -34398,7 +34417,7 @@ ul.transcript-message__list > li::marker {
   justify-content: center;
   width: 18px;
   height: 18px;
-  margin-left: 4px;
+  margin-inline-start: 4px;
   padding: 0;
   border: 1px solid var(--border-subtle);
   border-radius: 5px;
@@ -34423,7 +34442,7 @@ ul.transcript-message__list > li::marker {
 .transcript-copy-button.thread-markdown__file-copy {
   width: 18px;
   height: 18px;
-  margin-left: 4px;
+  margin-inline-start: 4px;
   border-radius: 5px;
   background: var(--bg-panel-hover);
   opacity: 1;
@@ -34487,9 +34506,10 @@ ul.transcript-message__list > li::marker {
   opacity: 1;
 }
 
-/* When column 0 is pinned, the pinned column's own right separator and depth
-   shadow signal scrolled-under content, so hide the outer left fade. */
-.thread-markdown__table-wrap[data-pinned-col-active="true"]::before {
+/* When column 0 is pinned, the pinned column's own separator and depth
+   shadow signal scrolled-under content, so hide the outer start-edge fade. */
+.thread-markdown__table-wrap:not(:dir(rtl))[data-pinned-col-active="true"]::before,
+.thread-markdown__table-wrap:dir(rtl)[data-pinned-col-active="true"]::after {
   opacity: 0;
 }
 
@@ -34500,7 +34520,7 @@ ul.transcript-message__list > li::marker {
 .thread-markdown__table-actions {
   position: absolute;
   top: 6px;
-  right: 6px;
+  inset-inline-end: 6px;
   z-index: 6;
   display: inline-flex;
   align-items: center;
@@ -34640,7 +34660,7 @@ ul.transcript-message__list > li::marker {
 .thread-markdown__table-wrap[data-pinned-col-active="true"]
   .thread-markdown__td:first-child {
   position: sticky;
-  left: 0;
+  inset-inline-start: 0;
 }
 
 .thread-markdown__table-wrap[data-pinned-col-active="true"]
@@ -34680,12 +34700,32 @@ ul.transcript-message__list > li::marker {
     0 6px 12px -6px color-mix(in srgb, var(--shadow-base) 26%, transparent);
 }
 
+.thread-markdown__table-wrap:dir(rtl)[data-pinned-col-active="true"][data-pinned-col-scrolled="true"]
+  .thread-markdown__td:first-child,
+.thread-markdown__table-wrap:dir(rtl)[data-pinned-col-active="true"][data-pinned-col-scrolled="true"]
+  .thread-markdown__th:first-child {
+  box-shadow:
+    -1px 0 0 var(--border-strong),
+    -8px 0 14px -8px color-mix(in srgb, var(--shadow-base) 30%, transparent);
+}
+
+.thread-markdown__table-wrap:dir(rtl)[data-sticky-header="true"][data-pinned-col-active="true"][data-pinned-col-scrolled="true"]
+  .thread-markdown__th:first-child,
+.thread-markdown__table-wrap--native-sticky:dir(rtl)[data-pinned-col-active="true"][data-pinned-col-scrolled="true"]
+  .thread-markdown__th:first-child {
+  box-shadow:
+    -1px 0 0 var(--border-strong),
+    0 1px 0 var(--border-strong),
+    -8px 0 14px -8px color-mix(in srgb, var(--shadow-base) 30%, transparent),
+    0 6px 12px -6px color-mix(in srgb, var(--shadow-base) 26%, transparent);
+}
+
 .thread-markdown__th,
 .thread-markdown__td {
   padding: 10px 12px;
   border-bottom: 1px solid var(--border-subtle);
   border-left: 1px solid var(--border-subtle);
-  text-align: left;
+  text-align: start;
   vertical-align: top;
   overflow-wrap: break-word;
   text-wrap: pretty;
@@ -34694,6 +34734,17 @@ ul.transcript-message__list > li::marker {
 .thread-markdown__th:first-child,
 .thread-markdown__td:first-child {
   border-left: 0;
+}
+
+.thread-markdown__table:dir(rtl) .thread-markdown__th,
+.thread-markdown__table:dir(rtl) .thread-markdown__td {
+  border-left: 0;
+  border-right: 1px solid var(--border-subtle);
+}
+
+.thread-markdown__table:dir(rtl) .thread-markdown__th:first-child,
+.thread-markdown__table:dir(rtl) .thread-markdown__td:first-child {
+  border-right: 0;
 }
 
 .thread-markdown__tr:last-child .thread-markdown__td {
@@ -48981,6 +49032,8 @@ button.details-row {
   border-radius: 6px;
   background: var(--surface-overlay-faint);
   color: var(--text-primary);
+  direction: ltr;
+  unicode-bidi: isolate;
   font-family: var(--font-mono);
   font-size: 0.94em;
   line-height: 1.45;
@@ -49000,6 +49053,8 @@ button.details-row {
   border: 1px solid var(--border-subtle);
   border-radius: 6px;
   background: var(--bg-panel-elevated);
+  direction: ltr;
+  unicode-bidi: isolate;
   font-family: var(--font-mono);
   font-size: 0.92em;
   overflow-wrap: anywhere;
@@ -49007,15 +49062,21 @@ button.details-row {
 
 .composer-tiptap-input__editor blockquote {
   margin: 0;
-  padding-left: 10px;
-  border-left: 2px solid var(--border-strong);
+  padding-inline-start: 10px;
+  border-inline-start: 2px solid var(--border-strong);
   color: var(--text-secondary);
 }
 
 .composer-tiptap-input__editor ul,
 .composer-tiptap-input__editor ol {
   margin: 0;
-  padding-left: 20px;
+  padding-inline-start: 20px;
+}
+
+.composer-tiptap-input__editor blockquote:has(> p:first-child:dir(rtl)),
+.composer-tiptap-input__editor ul:has(> li:first-child > p:first-child:dir(rtl)),
+.composer-tiptap-input__editor ol:has(> li:first-child > p:first-child:dir(rtl)) {
+  direction: rtl;
 }
 
 /* The reply placeholder rotates through usage tips (composer-tips.ts). The
@@ -49076,6 +49137,8 @@ button.details-row {
   gap: 0.35em;
   margin: 0 3px;
   padding: 0 0.5em;
+  direction: ltr;
+  unicode-bidi: isolate;
   font-size: inherit;
   line-height: normal;
   vertical-align: baseline;

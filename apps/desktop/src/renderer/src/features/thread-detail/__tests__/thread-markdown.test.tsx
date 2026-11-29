@@ -3129,4 +3129,97 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
     expect(getCachedSyntaxHighlight(`${prefix2}\n`, "typescript")).toBeUndefined();
     expect(getCachedSyntaxHighlight(`${finalCode}\n`, "typescript")).toBeUndefined();
   });
+
+  it("applies RTL/auto block directionality to Arabic and Hebrew prose while keeping code LTR-isolated", () => {
+    const markdown = [
+      "# عنوان رئيسي",
+      "",
+      "## כותרת משנית",
+      "",
+      "استخدم الأمر `pnpm lint:oxlint` للتحقق من القواعد.[^1]",
+      "",
+      "`npm test` يفشل عند تشغيل الاختبار.",
+      "",
+      "> هذا اقتباس عربي طويل",
+      ">",
+      "> مع فقرة ثانية",
+      "",
+      "- عنصر أول",
+      "- عنصر ثاني",
+      "",
+      "1. שלב ראשון",
+      "2. שלב שני",
+      "",
+      "- [x] مهمة مكتملة",
+      "- [ ] مهمة قيد التنفيذ",
+      "",
+      "| المعرّف | الحالة | الوصف |",
+      "| --- | --- | --- |",
+      "| 1 | جاهز | نص عربي مع `code()` |",
+      "",
+      "| Script | Sample |",
+      "| --- | --- |",
+      "| Arabic | مرحبا بالعالم |",
+      "| Hebrew | שלום עולם |",
+      "| CJK | 日本語のテキスト |",
+      "",
+      "```ts",
+      "const value = 42;",
+      "```",
+      "",
+      "[^1]: نص الحاشية العربية.",
+    ].join("\n");
+
+    const { container } = render(<ThreadMarkdown text={markdown} />);
+
+    expect(container.querySelector("h1")).toHaveAttribute("dir", "auto");
+    expect(container.querySelector("h2")).toHaveAttribute("dir", "auto");
+
+    const paragraphs = Array.from(container.querySelectorAll("p.transcript-message__paragraph"));
+    expect(paragraphs.length).toBeGreaterThanOrEqual(4);
+    for (const paragraph of paragraphs) {
+      expect(paragraph).toHaveAttribute("dir", "auto");
+    }
+
+    const blockquote = container.querySelector("blockquote.transcript-message__blockquote");
+    expect(blockquote).toHaveAttribute("dir", "rtl");
+
+    const lists = Array.from(container.querySelectorAll("ul.transcript-message__list"));
+    expect(lists).toHaveLength(2);
+    expect(lists[0]).toHaveAttribute("dir", "rtl");
+    expect(lists[1]).toHaveAttribute("dir", "rtl");
+
+    const orderedLists = Array.from(container.querySelectorAll("ol.transcript-message__list"));
+    expect(orderedLists.length).toBeGreaterThanOrEqual(2);
+    expect(orderedLists[0]).toHaveAttribute("dir", "rtl");
+    // Footnotes <ol> and its loose <li><p>...</p></li> also resolve to RTL.
+    const footnoteList = container.querySelector("section[data-footnotes] ol");
+    expect(footnoteList).toHaveAttribute("dir", "rtl");
+    expect(container.querySelector("section[data-footnotes] li")).toHaveAttribute("dir", "rtl");
+
+    // Tight list items keep dir="auto".
+    expect(lists[0]?.querySelector("li")).toHaveAttribute("dir", "auto");
+
+    // Inline code wrappers and <code> elements stay isolated LTR so leading code
+    // spans never hijack an RTL paragraph's base direction.
+    const inlineCodeWrappers = Array.from(
+      container.querySelectorAll(".transcript-message__inline-code"),
+    );
+    expect(inlineCodeWrappers.length).toBeGreaterThanOrEqual(3);
+    for (const wrapper of inlineCodeWrappers) {
+      expect(wrapper).toHaveAttribute("dir", "ltr");
+      expect(wrapper.querySelector("code.transcript-message__code")).toHaveAttribute("dir", "ltr");
+    }
+
+    // Pure Arabic table resolves its wrapper to RTL; English-header multi-script
+    // table keeps its wrapper LTR while every <th>/<td> uses dir="auto".
+    const tableWraps = Array.from(container.querySelectorAll(".thread-markdown__table-wrap"));
+    expect(tableWraps).toHaveLength(2);
+    expect(tableWraps[0]).toHaveAttribute("dir", "rtl");
+    expect(tableWraps[1]).toHaveAttribute("dir", "ltr");
+
+    for (const cell of container.querySelectorAll("th.thread-markdown__th, td.thread-markdown__td")) {
+      expect(cell).toHaveAttribute("dir", "auto");
+    }
+  });
 });

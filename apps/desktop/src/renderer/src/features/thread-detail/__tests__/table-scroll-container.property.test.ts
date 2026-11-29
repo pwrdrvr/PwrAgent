@@ -173,6 +173,95 @@ describe("computeHorizontalScrollEdges properties", () => {
       }),
     ).toEqual({ left: false, right: false });
   });
+
+  it("tracks RTL scroll edges and pinned first column state monotonically across negative scrollLeft", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 260, max: 1_400 }),
+        fc.integer({ min: 10, max: 1_600 }),
+        fc.integer({ min: 60, max: 140 }),
+        fc.double({ min: 0, max: 1, noNaN: true }),
+        fc.double({ min: 0, max: 1, noNaN: true }),
+        (clientWidth, overflow, firstColumnWidth, fracA, fracB) => {
+          const scrollWidth = clientWidth + overflow;
+          const lowFromStart = Math.min(fracA, fracB) * overflow;
+          const highFromStart = Math.max(fracA, fracB) * overflow;
+
+          // At RTL start (scrollLeft = 0, right edge), more content lies to the left.
+          expect(
+            computeHorizontalScrollEdges({
+              clientWidth,
+              direction: "rtl",
+              scrollLeft: 0,
+              scrollWidth,
+            }),
+          ).toEqual({ left: true, right: false });
+
+          // At RTL end (scrollLeft = -overflow, left edge), content lies to the right.
+          expect(
+            computeHorizontalScrollEdges({
+              clientWidth,
+              direction: "rtl",
+              scrollLeft: -overflow,
+              scrollWidth,
+            }),
+          ).toEqual({ left: false, right: true });
+
+          // Rubber-band overscroll past the right start (+20) or left end (-(overflow+20)).
+          expect(
+            computeHorizontalScrollEdges({
+              clientWidth,
+              direction: "rtl",
+              scrollLeft: 20,
+              scrollWidth,
+            }),
+          ).toEqual({ left: true, right: false });
+          expect(
+            computeHorizontalScrollEdges({
+              clientWidth,
+              direction: "rtl",
+              scrollLeft: -(overflow + 20),
+              scrollWidth,
+            }),
+          ).toEqual({ left: false, right: true });
+
+          const lowEdges = computeHorizontalScrollEdges({
+            clientWidth,
+            direction: "rtl",
+            scrollLeft: -lowFromStart,
+            scrollWidth,
+          });
+          const highEdges = computeHorizontalScrollEdges({
+            clientWidth,
+            direction: "rtl",
+            scrollLeft: -highFromStart,
+            scrollWidth,
+          });
+          if (lowEdges.right) {
+            expect(highEdges.right).toBe(true);
+          }
+          if (!lowEdges.left) {
+            expect(highEdges.left).toBe(false);
+          }
+
+          const pinned = computePinnedFirstColumnState({
+            clientWidth,
+            desiredPinned: true,
+            direction: "rtl",
+            eligible: true,
+            firstColumnWidth,
+            scrollLeft: -highFromStart,
+            scrollWidth,
+          });
+          expect(pinned.active).toBe(true);
+          expect(pinned.scrolledUnder).toBe(highFromStart > 1);
+          if (pinned.scrolledUnder) {
+            expect(highEdges.right).toBe(true);
+          }
+        },
+      ),
+    );
+  });
 });
 
 describe("computeStickyHeaderState properties and stateful scroll model", () => {

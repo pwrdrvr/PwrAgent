@@ -440,8 +440,12 @@ const SkillMention = Mention.extend({
 const MarkdownStarterKit = StarterKit.configure({
   // The class lets the block-gap rule in app.css skip the block after a rule
   // with a class-keyed sibling selector (see `.composer-tiptap-input__editor`).
+  code: { HTMLAttributes: { dir: "ltr" } },
+  codeBlock: { HTMLAttributes: { dir: "ltr" } },
+  heading: { HTMLAttributes: { dir: "auto" } },
   horizontalRule: { HTMLAttributes: { class: "composer-tiptap-input__hr" } },
   link: false,
+  paragraph: { HTMLAttributes: { dir: "auto" } },
   underline: false,
   undoRedo: {
     depth: 500,
@@ -452,12 +456,14 @@ const MarkdownStarterKit = StarterKit.configure({
 const PlainTextStarterKit = StarterKit.configure({
   blockquote: false,
   bulletList: false,
+  code: { HTMLAttributes: { dir: "ltr" } },
   codeBlock: false,
   heading: false,
   horizontalRule: false,
   link: false,
   listItem: false,
   orderedList: false,
+  paragraph: { HTMLAttributes: { dir: "auto" } },
   underline: false,
   undoRedo: {
     depth: 500,

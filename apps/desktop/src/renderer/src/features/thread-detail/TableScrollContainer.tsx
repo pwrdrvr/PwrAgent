@@ -78,8 +78,12 @@ function flushTableEdgeUpdates(tables: Iterable<ObservedTable>): void {
     const clientWidth = table.scroller.clientWidth;
     const scrollLeft = table.scroller.scrollLeft;
     const scrollWidth = table.scroller.scrollWidth;
+    const direction = window.getComputedStyle(table.scroller).direction === "rtl"
+      ? "rtl"
+      : "ltr";
     const edges = computeHorizontalScrollEdges({
       clientWidth,
+      direction,
       scrollLeft,
       scrollWidth,
     });
@@ -92,6 +96,7 @@ function flushTableEdgeUpdates(tables: Iterable<ObservedTable>): void {
     const eligiblePinState = computePinnedFirstColumnState({
       clientWidth,
       desiredPinned: true,
+      direction,
       eligible: table.canPin,
       firstColumnWidth,
       scrollLeft,
@@ -447,6 +452,7 @@ export function TableScrollContainer(props: {
   ariaLabel?: string;
   children: ReactNode;
   className?: string;
+  dir?: "ltr" | "rtl" | "auto";
   onExpand?: (context: TableExpandContext) => void;
   onPinnedFirstColumnChange?: (pinned: boolean) => void;
   pinRecommendation?: PinFirstColumnRecommendation;
@@ -569,6 +575,7 @@ export function TableScrollContainer(props: {
         .filter(Boolean)
         .join(" ")}
       data-sticky-mode={stickyMode}
+      dir={props.dir}
     >
       <div
         ref={scrollRef}

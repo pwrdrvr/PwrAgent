@@ -2662,3 +2662,37 @@ it("does not re-serialize an unchanged draft when the token array is rebuilt", a
   }
   expect(props.onChange).not.toHaveBeenCalled();
 });
+
+it("applies dir=\"auto\" to prose paragraphs and headings while keeping code LTR in both composer modes", async () => {
+  const markdownView = render(
+    <ComposerTiptapInput
+      id="reply-md"
+      label="Reply"
+      markdownConversion={true}
+      onChange={vi.fn()}
+      placeholder="Ask anything"
+      skillTokens={[]}
+      value={"# عنوان\n\nاستخدم `pnpm test` للتحقق.\n\n```ts\nconst x = 1;\n```"}
+    />,
+  );
+  const mdEditor = await screen.findByRole("textbox", { name: "Reply" });
+  expect(mdEditor.querySelector("h1")).toHaveAttribute("dir", "auto");
+  expect(mdEditor.querySelector("p")).toHaveAttribute("dir", "auto");
+  expect(mdEditor.querySelector("p code")).toHaveAttribute("dir", "ltr");
+  expect(mdEditor.querySelector("pre")).toHaveAttribute("dir", "ltr");
+  markdownView.unmount();
+
+  render(
+    <ComposerTiptapInput
+      id="reply-plain"
+      label="Reply"
+      markdownConversion={false}
+      onChange={vi.fn()}
+      placeholder="Ask anything"
+      skillTokens={[]}
+      value={"שלום עולם"}
+    />,
+  );
+  const plainEditor = await screen.findByRole("textbox", { name: "Reply" });
+  expect(plainEditor.querySelector("p")).toHaveAttribute("dir", "auto");
+});
