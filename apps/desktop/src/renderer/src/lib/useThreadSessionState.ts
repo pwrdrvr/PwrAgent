@@ -85,6 +85,7 @@ import {
 } from "../features/thread-detail/mcp-elicitation";
 import {
   appendCommandOutputDelta,
+  appendCommandOutputDeltas,
   buildFileChangeOutputEntry,
   buildFileChangePatchDetails,
   buildFileChangePatchEntry,
@@ -235,6 +236,13 @@ type ThreadSessionEntry = ThreadActiveTurnState & ThreadPendingInteractionState 
   recentlyCompletedTurnUsage?: RecentlyCompletedTurnUsage;
   optimisticEntries: AppServerThreadEntry[];
   pendingAssistantMessage?: AppServerThreadMessageEntry;
+  // Streaming deltas for active command output, file-change output, and
+  // reasoning stay decoupled from `optimisticEntries` (matching
+  // `pendingAssistantMessage`) so high-frequency chunks never re-trigger
+  // `pruneOptimisticEntries` or `mergeTranscriptEntries` across historical rows.
+  pendingCommandOutputs?: ReadonlyMap<string, string>;
+  pendingFileChangeEntries?: ReadonlyMap<string, AppServerThreadActivityEntry>;
+  pendingReasoningEntries?: ReadonlyMap<string, AppServerThreadReasoningEntry>;
   // A browser marker stays outside the transcript until its item completes
   // or a later delta establishes that it is ordinary commentary.
   browserCompletionDrafts?: ReadonlyMap<string, AppServerThreadMessageEntry>;
@@ -4657,7 +4665,11 @@ function upsertLiveReasoningEntry(
     matchingIndex !== -1
       ? (flushed.optimisticEntries[matchingIndex] as AppServerThreadReasoningEntry)
       : undefined;
-  if (!existing && flushed.response?.replay.entries) {
+  if (
+    !existing
+    && flushed.response?.replay.entries
+    && getReplayActivityIndex(flushed.response.replay.entries).entryIds.has(params.itemId)
+  ) {
     const replayEntries = flushed.response.replay.entries;
     for (let index = replayEntries.length - 1; index >= 0; index -= 1) {
       const entry = replayEntries[index];
@@ -4778,6 +4790,454 @@ function appendLiveCommandOutputDelta(
     interacted: true,
     lastTouchedAt: params.now,
     optimisticEntries,
+  };
+}
+
+type BufferedReasoningDeltaOp =
+  | { kind: "summaryPartAdded"; summaryIndex: number }
+  | { kind: "summaryTextDelta"; summaryIndex: number; chunks: string[] }
+  | { kind: "textDelta"; contentIndex: number; chunks: string[] };
+
+type BufferedFileChangeDelta = {
+  deltas: string[];
+  now: number;
+  turn?: AppServerThreadTurnMetadata;
+};
+
+type BufferedReasoningDeltaBatch = {
+  now: number;
+  ops: BufferedReasoningDeltaOp[];
+  turn?: AppServerThreadTurnMetadata;
+};
+
+type PendingThreadStreamingDeltas = {
+  commandOutputs?: Map<string, string[]>;
+  fileChangeOutputs?: Map<string, BufferedFileChangeDelta>;
+  lastTouchedAt: number;
+  reasoningDeltas?: Map<string, BufferedReasoningDeltaBatch>;
+};
+
+function appendBufferedCommandOutput(
+  buffer: PendingThreadStreamingDeltas,
+  itemId: string,
+  delta: string,
+  now: number
+): void {
+  buffer.commandOutputs ??= new Map();
+  let chunks = buffer.commandOutputs.get(itemId);
+  if (!chunks) {
+    chunks = [];
+    buffer.commandOutputs.set(itemId, chunks);
+  }
+  chunks.push(delta);
+  buffer.lastTouchedAt = Math.max(buffer.lastTouchedAt, now);
+}
+
+function appendBufferedFileChangeDelta(
+  buffer: PendingThreadStreamingDeltas,
+  entryId: string,
+  delta: string,
+  turn: AppServerThreadTurnMetadata | undefined,
+  now: number
+): void {
+  buffer.fileChangeOutputs ??= new Map();
+  const existing = buffer.fileChangeOutputs.get(entryId);
+  if (existing) {
+    existing.deltas.push(delta);
+    existing.now = Math.max(existing.now, now);
+    if (!existing.turn && turn) {
+      existing.turn = turn;
+    }
+  } else {
+    buffer.fileChangeOutputs.set(entryId, {
+      deltas: [delta],
+      now,
+      ...(turn ? { turn } : {}),
+    });
+  }
+  buffer.lastTouchedAt = Math.max(buffer.lastTouchedAt, now);
+}
+
+function appendBufferedReasoningDelta(
+  buffer: PendingThreadStreamingDeltas,
+  itemId: string,
+  notification: CodexReasoningDeltaNotification,
+  turn: AppServerThreadTurnMetadata | undefined,
+  now: number
+): void {
+  buffer.reasoningDeltas ??= new Map();
+  let batch = buffer.reasoningDeltas.get(itemId);
+  if (!batch) {
+    batch = {
+      now,
+      ops: [],
+      ...(turn ? { turn } : {}),
+    };
+    buffer.reasoningDeltas.set(itemId, batch);
+  } else {
+    batch.now = Math.max(batch.now, now);
+    if (!batch.turn && turn) {
+      batch.turn = turn;
+    }
+  }
+
+  const lastOp = batch.ops[batch.ops.length - 1];
+  if (notification.method === "item/reasoning/summaryPartAdded") {
+    batch.ops.push({
+      kind: "summaryPartAdded",
+      summaryIndex: notification.params.summaryIndex,
+    });
+  } else if (notification.method === "item/reasoning/summaryTextDelta") {
+    if (
+      lastOp?.kind === "summaryTextDelta"
+      && lastOp.summaryIndex === notification.params.summaryIndex
+    ) {
+      lastOp.chunks.push(notification.params.delta);
+    } else {
+      batch.ops.push({
+        kind: "summaryTextDelta",
+        summaryIndex: notification.params.summaryIndex,
+        chunks: [notification.params.delta],
+      });
+    }
+  } else if (
+    lastOp?.kind === "textDelta"
+    && lastOp.contentIndex === notification.params.contentIndex
+  ) {
+    lastOp.chunks.push(notification.params.delta);
+  } else {
+    batch.ops.push({
+      kind: "textDelta",
+      contentIndex: notification.params.contentIndex,
+      chunks: [notification.params.delta],
+    });
+  }
+  buffer.lastTouchedAt = Math.max(buffer.lastTouchedAt, now);
+}
+
+function hasPendingStreamingOverlays(session: ThreadSessionEntry): boolean {
+  return Boolean(
+    session.pendingCommandOutputs?.size
+    || session.pendingFileChangeEntries?.size
+    || session.pendingReasoningEntries?.size
+  );
+}
+
+function foldPendingStreamingToOptimistic(
+  current: ThreadSessionEntry
+): ThreadSessionEntry {
+  if (!hasPendingStreamingOverlays(current)) {
+    return current;
+  }
+
+  let optimisticEntries: AppServerThreadEntry[] | undefined;
+  const ensureOptimisticEntries = () => {
+    if (!optimisticEntries) {
+      optimisticEntries = [...current.optimisticEntries];
+    }
+    return optimisticEntries;
+  };
+
+  if (current.pendingCommandOutputs && current.pendingCommandOutputs.size > 0) {
+    const remainingOutputs = new Map(current.pendingCommandOutputs);
+    for (
+      let index = current.optimisticEntries.length - 1;
+      index >= 0 && remainingOutputs.size > 0;
+      index -= 1
+    ) {
+      const entry = (optimisticEntries ?? current.optimisticEntries)[index];
+      if (entry?.type !== "activity") {
+        continue;
+      }
+      let matchedDeltas: Map<string, string> | undefined;
+      for (const detail of entry.details) {
+        const delta = remainingOutputs.get(detail.id);
+        if (delta !== undefined) {
+          matchedDeltas ??= new Map();
+          matchedDeltas.set(detail.id, delta);
+          remainingOutputs.delete(detail.id);
+        }
+      }
+      if (matchedDeltas) {
+        ensureOptimisticEntries()[index] = appendCommandOutputDeltas(
+          entry,
+          matchedDeltas
+        );
+      }
+    }
+  }
+
+  if (current.pendingFileChangeEntries && current.pendingFileChangeEntries.size > 0) {
+    const remainingFileChanges = new Map(current.pendingFileChangeEntries);
+    for (
+      let index = current.optimisticEntries.length - 1;
+      index >= 0 && remainingFileChanges.size > 0;
+      index -= 1
+    ) {
+      const entry = (optimisticEntries ?? current.optimisticEntries)[index];
+      if (entry?.type !== "activity") {
+        continue;
+      }
+      const pendingEntry = remainingFileChanges.get(entry.id);
+      if (pendingEntry) {
+        ensureOptimisticEntries()[index] = pendingEntry;
+        remainingFileChanges.delete(entry.id);
+      }
+    }
+  }
+
+  if (current.pendingReasoningEntries && current.pendingReasoningEntries.size > 0) {
+    const remainingReasoning = new Map(current.pendingReasoningEntries);
+    for (
+      let index = current.optimisticEntries.length - 1;
+      index >= 0 && remainingReasoning.size > 0;
+      index -= 1
+    ) {
+      const entry = (optimisticEntries ?? current.optimisticEntries)[index];
+      if (entry?.type !== "reasoning") {
+        continue;
+      }
+      const pendingEntry = remainingReasoning.get(entry.id);
+      if (pendingEntry) {
+        ensureOptimisticEntries()[index] = pendingEntry;
+        remainingReasoning.delete(entry.id);
+      }
+    }
+  }
+
+  return {
+    ...current,
+    ...(optimisticEntries ? { optimisticEntries } : {}),
+    pendingCommandOutputs: undefined,
+    pendingFileChangeEntries: undefined,
+    pendingReasoningEntries: undefined,
+  };
+}
+
+function applyBufferedStreamingDeltas(
+  current: ThreadSessionEntry,
+  buffer: PendingThreadStreamingDeltas
+): ThreadSessionEntry {
+  let next = current;
+  let mutated = false;
+  let nextPendingCommandOutputs = current.pendingCommandOutputs;
+  let nextPendingFileChangeEntries = current.pendingFileChangeEntries;
+  let nextPendingReasoningEntries = current.pendingReasoningEntries;
+
+  if (buffer.commandOutputs && buffer.commandOutputs.size > 0) {
+    let commandMap: Map<string, string> | undefined;
+    for (const [itemId, chunks] of buffer.commandOutputs) {
+      if (chunks.length === 0) {
+        continue;
+      }
+      let found = false;
+      for (let index = next.optimisticEntries.length - 1; index >= 0; index -= 1) {
+        const entry = next.optimisticEntries[index];
+        if (
+          entry?.type === "activity"
+          && entry.details.some((detail) => detail.id === itemId)
+        ) {
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        continue;
+      }
+      const joined = chunks.length === 1 ? chunks[0]! : chunks.join("");
+      if (!joined) {
+        continue;
+      }
+      commandMap ??= new Map(nextPendingCommandOutputs);
+      commandMap.set(itemId, `${commandMap.get(itemId) ?? ""}${joined}`);
+      mutated = true;
+    }
+    if (commandMap) {
+      nextPendingCommandOutputs = commandMap;
+    }
+  }
+
+  if (buffer.fileChangeOutputs && buffer.fileChangeOutputs.size > 0) {
+    let fileChangeMap: Map<string, AppServerThreadActivityEntry> | undefined;
+    for (const [entryId, batch] of buffer.fileChangeOutputs) {
+      const joinedDelta =
+        batch.deltas.length === 1 ? batch.deltas[0]! : batch.deltas.join("");
+      if (!joinedDelta) {
+        continue;
+      }
+      let matchingIndex = -1;
+      for (let index = next.optimisticEntries.length - 1; index >= 0; index -= 1) {
+        const entry = next.optimisticEntries[index];
+        if (entry?.type === "activity" && entry.id === entryId) {
+          matchingIndex = index;
+          break;
+        }
+      }
+      if (matchingIndex !== -1) {
+        const baseEntry =
+          next.optimisticEntries[matchingIndex] as AppServerThreadActivityEntry;
+        // Structured `item/fileChange/patchUpdated` snapshots supersede text-parsed
+        // `outputDelta` rows on the same entry; keep structured diffs and +/- counts intact.
+        if (baseEntry.details.some((detail) => detail.fileDiff !== undefined)) {
+          continue;
+        }
+        const incomingDetails = parseFileChangeOutput(joinedDelta, entryId);
+        if (incomingDetails.length === 0) {
+          continue;
+        }
+        const existing =
+          (fileChangeMap ?? nextPendingFileChangeEntries)?.get(entryId) ?? baseEntry;
+        const mergedDetails = mergeActivityDetails(existing.details, incomingDetails);
+        const updatedEntry: AppServerThreadActivityEntry = {
+          ...existing,
+          summary: formatChangedFileSummary({
+            count: mergedDetails.length,
+            prefix: "Changed",
+            additions: 0,
+            removals: 0,
+          }),
+          details: mergedDetails,
+          ...(existing.turn ?? batch.turn ? { turn: existing.turn ?? batch.turn } : {}),
+        };
+        fileChangeMap ??= new Map(nextPendingFileChangeEntries);
+        fileChangeMap.set(entryId, updatedEntry);
+        mutated = true;
+      } else {
+        const created = upsertLiveFileChangeEntry(next, {
+          delta: joinedDelta,
+          entryId,
+          now: batch.now,
+          turn: batch.turn,
+        });
+        if (created !== next) {
+          next = created;
+          mutated = true;
+        }
+      }
+    }
+    if (fileChangeMap) {
+      nextPendingFileChangeEntries = fileChangeMap;
+    }
+  }
+
+  if (buffer.reasoningDeltas && buffer.reasoningDeltas.size > 0) {
+    let reasoningMap: Map<string, AppServerThreadReasoningEntry> | undefined;
+    for (const [itemId, batch] of buffer.reasoningDeltas) {
+      if (batch.ops.length === 0) {
+        continue;
+      }
+      let matchingIndex = -1;
+      for (let index = next.optimisticEntries.length - 1; index >= 0; index -= 1) {
+        const entry = next.optimisticEntries[index];
+        if (entry?.type === "reasoning" && entry.id === itemId) {
+          matchingIndex = index;
+          break;
+        }
+      }
+      let existing: AppServerThreadReasoningEntry | undefined =
+        (reasoningMap ?? nextPendingReasoningEntries)?.get(itemId)
+        ?? (matchingIndex !== -1
+          ? (next.optimisticEntries[matchingIndex] as AppServerThreadReasoningEntry)
+          : undefined);
+      if (
+        !existing
+        && next.response?.replay.entries
+        && getReplayActivityIndex(next.response.replay.entries).entryIds.has(itemId)
+      ) {
+        const replayEntries = next.response.replay.entries;
+        for (let index = replayEntries.length - 1; index >= 0; index -= 1) {
+          const entry = replayEntries[index];
+          if (entry?.type === "reasoning" && entry.id === itemId) {
+            existing = entry;
+            break;
+          }
+        }
+      }
+
+      let updated = existing;
+      for (const op of batch.ops) {
+        const notification: CodexReasoningDeltaNotification =
+          op.kind === "summaryPartAdded"
+            ? {
+                method: "item/reasoning/summaryPartAdded",
+                params: { itemId, summaryIndex: op.summaryIndex },
+              }
+            : op.kind === "summaryTextDelta"
+              ? {
+                  method: "item/reasoning/summaryTextDelta",
+                  params: {
+                    itemId,
+                    summaryIndex: op.summaryIndex,
+                    delta: op.chunks.length === 1 ? op.chunks[0]! : op.chunks.join(""),
+                  },
+                }
+              : {
+                  method: "item/reasoning/textDelta",
+                  params: {
+                    itemId,
+                    contentIndex: op.contentIndex,
+                    delta: op.chunks.length === 1 ? op.chunks[0]! : op.chunks.join(""),
+                  },
+                };
+        updated = applyCodexReasoningDelta(updated, notification, {
+          now: batch.now,
+          turn: batch.turn,
+        });
+      }
+      if (!updated || updated === existing) {
+        continue;
+      }
+
+      if (matchingIndex !== -1) {
+        const sequence =
+          readRendererSequence(existing)
+          ?? readRendererSequence(next.optimisticEntries[matchingIndex]);
+        const sequencedEntry =
+          typeof sequence === "number"
+            ? withRendererSequence(updated, sequence)
+            : updated;
+        reasoningMap ??= new Map(nextPendingReasoningEntries);
+        reasoningMap.set(itemId, sequencedEntry);
+        mutated = true;
+      } else {
+        const flushed = flushPendingAssistantToOptimistic(next);
+        const sequence =
+          readRendererSequence(existing) ?? flushed.nextLiveEntrySequence;
+        const sequencedEntry = withRendererSequence(updated, sequence);
+        next = {
+          ...flushed,
+          expectOwnUpdate: true,
+          interacted: true,
+          lastTouchedAt: batch.now,
+          nextLiveEntrySequence: Math.max(flushed.nextLiveEntrySequence, sequence + 1),
+          optimisticEntries: [...flushed.optimisticEntries, sequencedEntry],
+        };
+        mutated = true;
+      }
+    }
+    if (reasoningMap) {
+      nextPendingReasoningEntries = reasoningMap;
+    }
+  }
+
+  if (!mutated) {
+    return current;
+  }
+
+  return {
+    ...next,
+    expectOwnUpdate: true,
+    interacted: true,
+    lastTouchedAt: Math.max(next.lastTouchedAt, buffer.lastTouchedAt),
+    ...(nextPendingCommandOutputs !== next.pendingCommandOutputs
+      ? { pendingCommandOutputs: nextPendingCommandOutputs }
+      : {}),
+    ...(nextPendingFileChangeEntries !== next.pendingFileChangeEntries
+      ? { pendingFileChangeEntries: nextPendingFileChangeEntries }
+      : {}),
+    ...(nextPendingReasoningEntries !== next.pendingReasoningEntries
+      ? { pendingReasoningEntries: nextPendingReasoningEntries }
+      : {}),
   };
 }
 
@@ -6372,6 +6832,44 @@ export function useThreadSessionState(params: {
   // Keep owner baselines separate from optimistic/live state so an unchanged
   // recovery read cannot reuse a locally cleared approval. Share entry objects.
   const conditionalReadsRef = useRef(new Map<string, AppServerReadThreadResponse>());
+  // Coalesce high-frequency command output, file-change output, and reasoning
+  // delta chunks per thread until the next animation frame or structural boundary.
+  const pendingStreamingDeltasRef = useRef(
+    new Map<string, PendingThreadStreamingDeltas>()
+  );
+  const pendingDeltaFlushHandleRef = useRef<
+    | { kind: "raf"; id: number }
+    | { kind: "timeout"; id: ReturnType<typeof setTimeout> }
+    | undefined
+  >(undefined);
+
+  const cancelPendingDeltaFlush = useCallback(() => {
+    const handle = pendingDeltaFlushHandleRef.current;
+    if (!handle) {
+      return;
+    }
+    pendingDeltaFlushHandleRef.current = undefined;
+    if (handle.kind === "raf") {
+      globalThis.cancelAnimationFrame?.(handle.id);
+    } else {
+      clearTimeout(handle.id);
+    }
+  }, []);
+
+  const takeBufferedStreamingDeltas = useCallback(
+    (key: string): PendingThreadStreamingDeltas | undefined => {
+      const buffered = pendingStreamingDeltasRef.current.get(key);
+      if (!buffered) {
+        return undefined;
+      }
+      pendingStreamingDeltasRef.current.delete(key);
+      if (pendingStreamingDeltasRef.current.size === 0) {
+        cancelPendingDeltaFlush();
+      }
+      return buffered;
+    },
+    [cancelPendingDeltaFlush]
+  );
 
   const discardSessionData = useCallback((key: string) => {
     if (key !== selectedThreadKeyRef.current) openedTranscriptsRef.current.delete(key);
@@ -6382,10 +6880,14 @@ export function useThreadSessionState(params: {
     liveItemVersionsRef.current.delete(key);
     conditionalReadsRef.current.delete(key);
     streamRecoveryVersionsRef.current.delete(key);
+    pendingStreamingDeltasRef.current.delete(key);
+    if (pendingStreamingDeltasRef.current.size === 0) {
+      cancelPendingDeltaFlush();
+    }
     delete loadedHistoryIndexesRef.current[key];
     delete retainedLiveEntriesRef.current[key];
     delete reconciledLaunchpadMessageIdsRef.current[key];
-  }, []);
+  }, [cancelPendingDeltaFlush]);
   const [sessionCache] = useState(() => new ThreadSessionCache<ThreadSessionEntry>(discardSessionData));
   const selectedSession = useSyncExternalStore(sessionCache.subscribe, () => sessionCache.get(threadKey));
   const {
@@ -6447,6 +6949,57 @@ export function useThreadSessionState(params: {
     },
     [discardSessionData, sessionCache],
   );
+
+  const flushAllPendingStreamingDeltas = useCallback(() => {
+    if (pendingStreamingDeltasRef.current.size === 0) {
+      return;
+    }
+    const pendingEntries = [...pendingStreamingDeltasRef.current.entries()];
+    pendingStreamingDeltasRef.current.clear();
+    for (const [pendingThreadKey, buffer] of pendingEntries) {
+      updateSession(pendingThreadKey, (current) =>
+        applyBufferedStreamingDeltas(current, buffer)
+      );
+    }
+  }, [updateSession]);
+
+  const schedulePendingDeltaFlush = useCallback(() => {
+    if (pendingDeltaFlushHandleRef.current !== undefined) {
+      return;
+    }
+    const runFlush = () => {
+      pendingDeltaFlushHandleRef.current = undefined;
+      flushAllPendingStreamingDeltas();
+    };
+    if (typeof globalThis.requestAnimationFrame === "function") {
+      const id = globalThis.requestAnimationFrame(runFlush);
+      pendingDeltaFlushHandleRef.current = { kind: "raf", id };
+    } else {
+      const id = setTimeout(runFlush, 16);
+      pendingDeltaFlushHandleRef.current = { kind: "timeout", id };
+    }
+  }, [flushAllPendingStreamingDeltas]);
+
+  useEffect(() => {
+    const pendingDeltas = pendingStreamingDeltasRef.current;
+    return () => {
+      cancelPendingDeltaFlush();
+      pendingDeltas.clear();
+    };
+  }, [cancelPendingDeltaFlush]);
+
+  useEffect(() => {
+    if (!threadKey) {
+      return;
+    }
+    const buffered = takeBufferedStreamingDeltas(threadKey);
+    if (!buffered) {
+      return;
+    }
+    updateSession(threadKey, (current) =>
+      applyBufferedStreamingDeltas(current, buffered)
+    );
+  }, [takeBufferedStreamingDeltas, threadKey, updateSession]);
 
   const logStaleThinkingState = useCallback(
     (params: {
@@ -6609,13 +7162,19 @@ export function useThreadSessionState(params: {
           delete loadedHistoryIndexesRef.current[targetThreadKey];
         }
 
-        updateSession(targetThreadKey, (current) => {
+        updateSession(targetThreadKey, (rawCurrent) => {
           // A read can capture active state before turn/completed and arrive
           // after it. Keep its transcript, but let the newer live lifecycle
           // own activity and pending interactions (also for a racing start).
           // A compatible active status alone has no turn ID or interaction,
           // so the snapshot must still be allowed to supply those fields.
-          if (!isCurrentHydration(hydrationsRef.current.get(targetThreadKey), attempt)) return current;
+          if (!isCurrentHydration(hydrationsRef.current.get(targetThreadKey), attempt)) return rawCurrent;
+          const bufferedDeltas = takeBufferedStreamingDeltas(targetThreadKey);
+          const current = foldPendingStreamingToOptimistic(
+            bufferedDeltas
+              ? applyBufferedStreamingDeltas(rawCurrent, bufferedDeltas)
+              : rawCurrent,
+          );
           const lifecycleChangedDuringRead = hydrationLifecycleChanged(
             attempt,
             liveLifecycleVersionsRef.current.get(targetThreadKey),
@@ -6997,6 +7556,7 @@ export function useThreadSessionState(params: {
       params.readReason,
       logStaleThinkingState,
       suspended,
+      takeBufferedStreamingDeltas,
       updateSession,
     ]
   );
@@ -7380,6 +7940,7 @@ export function useThreadSessionState(params: {
 
         return [
           setTimeout(() => {
+            takeBufferedStreamingDeltas(sessionThreadKey);
             updateSession(sessionThreadKey, (current) => {
               if (backgroundThinkingRecheckAt(current) !== recheckAt) {
                 return current;
@@ -7404,6 +7965,9 @@ export function useThreadSessionState(params: {
                   (entry) => !isLiveOptimisticEntry(entry)
                 ),
                 pendingAssistantMessage: undefined,
+                pendingCommandOutputs: undefined,
+                pendingFileChangeEntries: undefined,
+                pendingReasoningEntries: undefined,
                 browserCompletionDrafts: undefined,
                 pendingStatusText: undefined,
                 safetyBuffering: undefined,
@@ -7420,7 +7984,7 @@ export function useThreadSessionState(params: {
         clearTimeout(timer);
       }
     };
-  }, [staleThinkingRechecks, threadKey, updateSession]);
+  }, [staleThinkingRechecks, takeBufferedStreamingDeltas, threadKey, updateSession]);
 
   useEffect(() => {
     if (!desktopApi?.onAgentEvent) {
@@ -7634,9 +8198,152 @@ export function useThreadSessionState(params: {
         conditionalReadsRef.current.delete(targetThreadKey);
       }
 
+      const getOrCreatePendingDeltaBuffer = (now: number): PendingThreadStreamingDeltas => {
+        let buffer = pendingStreamingDeltasRef.current.get(targetThreadKey);
+        if (!buffer) {
+          buffer = { lastTouchedAt: now };
+          pendingStreamingDeltasRef.current.set(targetThreadKey, buffer);
+        }
+        return buffer;
+      };
+      const retainedForDelta = sessionCache.get(targetThreadKey);
+      const canBufferDelta = !retainedForDelta?.transientMessage && !event.relatedReviewTurnId;
+      if (canBufferDelta && event.notification.method === "item/commandExecution/outputDelta") {
+        const notifParams = event.notification.params as Record<string, unknown>;
+        const delta = typeof notifParams.delta === "string" ? notifParams.delta : "";
+        const itemId =
+          typeof notifParams.itemId === "string"
+            ? notifParams.itemId
+            : typeof notifParams.item_id === "string"
+              ? notifParams.item_id
+              : undefined;
+        if (!delta || !itemId) {
+          return;
+        }
+        const now = Date.now();
+        appendBufferedCommandOutput(getOrCreatePendingDeltaBuffer(now), itemId, delta, now);
+        schedulePendingDeltaFlush();
+        return;
+      }
+
+      if (
+        canBufferDelta
+        && !isApprovalRequestNotification(event.notification)
+        && (
+          event.notification.method === "item/reasoning/summaryPartAdded"
+          || event.notification.method === "item/reasoning/summaryTextDelta"
+          || event.notification.method === "item/reasoning/textDelta"
+        )
+      ) {
+        if (!retainTranscript) {
+          return;
+        }
+        const itemId = event.notification.params.itemId?.trim();
+        if (!itemId) {
+          return;
+        }
+        const now = Date.now();
+        const turn = buildTurnMetadata({
+          fallbackId:
+            typeof event.notification.params.turnId === "string"
+              ? event.notification.params.turnId
+              : retainedForDelta?.activeTurnId,
+          fallbackStartedAt: retainedForDelta?.activeTurnStartedAt,
+          fallbackStatus: "in_progress",
+        });
+        appendBufferedReasoningDelta(
+          getOrCreatePendingDeltaBuffer(now),
+          itemId,
+          event.notification,
+          turn,
+          now
+        );
+        schedulePendingDeltaFlush();
+        return;
+      }
+
+      if (canBufferDelta && event.notification.method === "item/fileChange/outputDelta") {
+        const notifParams = event.notification.params as Record<string, unknown>;
+        const delta = typeof notifParams.delta === "string" ? notifParams.delta : "";
+        if (!delta) {
+          return;
+        }
+        const itemId =
+          typeof notifParams.itemId === "string"
+            ? notifParams.itemId
+            : typeof notifParams.item_id === "string"
+              ? notifParams.item_id
+              : undefined;
+        const turn = buildTurnMetadata({
+          fallbackId:
+            typeof notifParams.turnId === "string"
+              ? notifParams.turnId
+              : retainedForDelta?.activeTurnId,
+          fallbackStartedAt: retainedForDelta?.activeTurnStartedAt,
+          fallbackStatus: "in_progress",
+        });
+        const entryId = `live-file-change-${
+          itemId ?? turn?.id ?? notificationThreadId
+        }`;
+        let existingEntry: AppServerThreadActivityEntry | undefined;
+        if (retainedForDelta) {
+          for (
+            let index = retainedForDelta.optimisticEntries.length - 1;
+            index >= 0;
+            index -= 1
+          ) {
+            const candidate = retainedForDelta.optimisticEntries[index];
+            if (candidate?.type === "activity" && candidate.id === entryId) {
+              existingEntry = candidate;
+              break;
+            }
+          }
+        }
+        if (existingEntry?.details.some((detail) => detail.fileDiff !== undefined)) {
+          return;
+        }
+        const alreadyBuffered = Boolean(
+          pendingStreamingDeltasRef.current.get(targetThreadKey)?.fileChangeOutputs?.has(entryId)
+        );
+        if (
+          existingEntry
+          || alreadyBuffered
+          || parseFileChangeOutput(delta, entryId).length === 0
+        ) {
+          const now = Date.now();
+          appendBufferedFileChangeDelta(
+            getOrCreatePendingDeltaBuffer(now),
+            entryId,
+            delta,
+            turn,
+            now
+          );
+          schedulePendingDeltaFlush();
+          return;
+        }
+      }
+
+      const isPassiveMetadataNotification =
+        event.notification.method === "thread/tokenUsage/updated"
+        || event.notification.method === "thread/contextWindow/updated"
+        || event.notification.method === "thread/pricing/updated"
+        || event.notification.method === "turn/safetyBuffering/updated";
+      const bufferedDeltas = isPassiveMetadataNotification
+        ? undefined
+        : takeBufferedStreamingDeltas(targetThreadKey);
+      const shouldFoldStreamingOverlays =
+        !isPassiveMetadataNotification
+        && event.notification.method !== "item/agentMessage/delta";
+
       let retainedPrefix: ReturnType<typeof retainSettledTranscriptPrefix>;
       let retainedPrefixSource: ThreadSessionEntry | undefined;
-      updateSession(targetThreadKey, (session) => {
+      updateSession(targetThreadKey, (rawSession) => {
+        const withBuffered = bufferedDeltas
+          ? applyBufferedStreamingDeltas(rawSession, bufferedDeltas)
+          : rawSession;
+        const session = shouldFoldStreamingOverlays
+          ? foldPendingStreamingToOptimistic(withBuffered)
+          : withBuffered;
         const transitioned = transitionSafetyBuffering(
           transitionTransientMessagesAtBoundary(session, event.notification),
           event.notification,
@@ -9274,6 +9981,9 @@ export function useThreadSessionState(params: {
     });
   }, [
     desktopApi,
+    schedulePendingDeltaFlush,
+    sessionCache,
+    takeBufferedStreamingDeltas,
     thread,
     threadKey,
     updateSession,
@@ -9454,7 +10164,11 @@ export function useThreadSessionState(params: {
         parts,
         createdAt,
       };
-      updateSession(threadKey, (current) => {
+      const bufferedDeltas = takeBufferedStreamingDeltas(threadKey);
+      updateSession(threadKey, (rawCurrent) => {
+        const current = bufferedDeltas
+          ? applyBufferedStreamingDeltas(rawCurrent, bufferedDeltas)
+          : rawCurrent;
         // The send takes its place in the observed live order, so rows of an
         // earlier turn that are still live stay above it once it is promoted.
         const optimisticEntry = withRendererSequence(
@@ -9499,7 +10213,7 @@ export function useThreadSessionState(params: {
       });
       return id;
     },
-    [thread, threadKey, updateSession]
+    [takeBufferedStreamingDeltas, thread, threadKey, updateSession]
   );
 
   const removeOptimisticMessage = useCallback(
@@ -10103,7 +10817,7 @@ export function useThreadSessionState(params: {
     desktopApi, thread, entries: reviewPresentation.tailEntries, response: selectedSession?.response, suspended,
     onResolved: retainTailUsage,
   });
-  const entries = useMemo(
+  const baseEntries = useMemo(
     () =>
       combineTranscriptEntries(
         selectedSession?.loadedHistory,
@@ -10120,6 +10834,122 @@ export function useThreadSessionState(params: {
       tailDisplayEntries,
     ]
   );
+
+  // Locate live optimistic entries in `baseEntries` by object identity once per
+  // structural change so streaming delta overlays patch only the active row(s)
+  // without reading properties on unchanged historical entries.
+  const liveOverlayIndex = useMemo(() => {
+    if (visibleOptimisticEntries.length === 0 || baseEntries.length === 0) {
+      return undefined;
+    }
+    const optimisticRefs = new Set<AppServerThreadEntry>(visibleOptimisticEntries);
+    let targetCount = 0;
+    for (const entry of visibleOptimisticEntries) {
+      if (entry.type === "activity" || entry.type === "reasoning") {
+        targetCount += 1;
+      }
+    }
+    if (targetCount === 0) {
+      return undefined;
+    }
+    const entryIndexById = new Map<string, number>();
+    const activityIndexByDetailId = new Map<string, number>();
+    let remaining = targetCount;
+    for (let index = baseEntries.length - 1; index >= 0 && remaining > 0; index -= 1) {
+      const entry = baseEntries[index]!;
+      if (!optimisticRefs.has(entry)) {
+        continue;
+      }
+      if (entry.type === "activity") {
+        if (!entryIndexById.has(entry.id)) {
+          entryIndexById.set(entry.id, index);
+          remaining -= 1;
+        }
+        for (const detail of entry.details) {
+          activityIndexByDetailId.set(detail.id, index);
+        }
+      } else if (entry.type === "reasoning") {
+        if (!entryIndexById.has(entry.id)) {
+          entryIndexById.set(entry.id, index);
+          remaining -= 1;
+        }
+      }
+    }
+    return { entryIndexById, activityIndexByDetailId };
+  }, [baseEntries, visibleOptimisticEntries]);
+
+  const entries = useMemo(() => {
+    const pendingCommandOutputs = selectedSession?.pendingCommandOutputs;
+    const pendingFileChangeEntries = selectedSession?.pendingFileChangeEntries;
+    const pendingReasoningEntries = selectedSession?.pendingReasoningEntries;
+    if (
+      (!pendingCommandOutputs || pendingCommandOutputs.size === 0)
+      && (!pendingFileChangeEntries || pendingFileChangeEntries.size === 0)
+      && (!pendingReasoningEntries || pendingReasoningEntries.size === 0)
+    ) {
+      return baseEntries;
+    }
+    if (!liveOverlayIndex) {
+      return baseEntries;
+    }
+    let patched: AppServerThreadEntry[] | undefined;
+    const ensurePatched = () => {
+      if (!patched) {
+        patched = baseEntries.slice();
+      }
+      return patched;
+    };
+    if (pendingCommandOutputs && pendingCommandOutputs.size > 0) {
+      const outputsByEntryIndex = new Map<number, Map<string, string>>();
+      for (const [itemId, delta] of pendingCommandOutputs) {
+        const entryIndex = liveOverlayIndex.activityIndexByDetailId.get(itemId);
+        if (entryIndex === undefined) {
+          continue;
+        }
+        let bucket = outputsByEntryIndex.get(entryIndex);
+        if (!bucket) {
+          bucket = new Map();
+          outputsByEntryIndex.set(entryIndex, bucket);
+        }
+        bucket.set(itemId, delta);
+      }
+      for (const [entryIndex, itemDeltas] of outputsByEntryIndex) {
+        const existing = (patched ?? baseEntries)[entryIndex];
+        if (existing?.type !== "activity") {
+          continue;
+        }
+        const updated = appendCommandOutputDeltas(existing, itemDeltas);
+        if (updated !== existing) {
+          ensurePatched()[entryIndex] = updated;
+        }
+      }
+    }
+    if (pendingFileChangeEntries && pendingFileChangeEntries.size > 0) {
+      for (const [entryId, pendingEntry] of pendingFileChangeEntries) {
+        const entryIndex = liveOverlayIndex.entryIndexById.get(entryId);
+        if (entryIndex === undefined) {
+          continue;
+        }
+        ensurePatched()[entryIndex] = pendingEntry;
+      }
+    }
+    if (pendingReasoningEntries && pendingReasoningEntries.size > 0) {
+      for (const [itemId, pendingEntry] of pendingReasoningEntries) {
+        const entryIndex = liveOverlayIndex.entryIndexById.get(itemId);
+        if (entryIndex === undefined) {
+          continue;
+        }
+        ensurePatched()[entryIndex] = pendingEntry;
+      }
+    }
+    return patched ?? baseEntries;
+  }, [
+    baseEntries,
+    liveOverlayIndex,
+    selectedSession?.pendingCommandOutputs,
+    selectedSession?.pendingFileChangeEntries,
+    selectedSession?.pendingReasoningEntries,
+  ]);
 
   const messages = useMemo(
     () =>
