@@ -125,7 +125,7 @@ describe("Git layout observation", () => {
         expect(await inspectMaintenanceWorkspace(cwd, options())).toEqual({ workspace: {
           kind: path.resolve(admin) === path.resolve(common) ? "inPlace" : "clean",
         } });
-        const metadata = boundary.mock.calls.filter(([, args]) => args[0] === "rev-parse" && !args.includes("HEAD"));
+        const metadata = boundary.mock.calls.filter(([, args]) => args[0] === "rev-parse");
         expect(metadata).toHaveLength(1);
       } finally {
         boundary.mockRestore();

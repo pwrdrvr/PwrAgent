@@ -210,8 +210,9 @@ it("holds candidate Git starts constant as tracked files and unrelated refs grow
     });
     measuredGit.mockClear();
     expect(await h.run()).toMatchObject({ status: "missing", candidate: { state: "clean", headOid, baseOid: h.revision.baseOid } });
-    expect(measuredGit).toHaveBeenCalledTimes(22);
-    expect(measuredGit.mock.calls.filter(([, args]) => args[0] === "check-ref-format")).toHaveLength(4);
+    expect(measuredGit).toHaveBeenCalledTimes(9);
+    expect(measuredGit.mock.calls.filter(([, args]) => args[0] === "check-ref-format")).toHaveLength(0);
+    expect(measuredGit.mock.calls.filter(([, args]) => args[0] === "remote")).toHaveLength(0);
     expect(measuredGit.mock.calls.filter(([, args]) => args[0] === "config")).toHaveLength(2);
     expect(measuredGit.mock.calls.filter(([, args]) => args.includes("status"))).toHaveLength(1);
     expect(measuredGit.mock.calls.filter(([, args]) => args[0] === "ls-files")).toHaveLength(1);
