@@ -91,7 +91,6 @@ import type { ForgePrToolArgs } from "../pr-status/forge-pr-tool-contract";
 import type { MaintenanceDiscoveryProgress } from "./unreferenced-worktrees";
 import { PlanLimitStore, planLimitKey } from "./plan-limit-store";
 import { buildPendingTurnId, isPendingTurnId } from "@pwragent/shared/turn-placeholder";
-import { findAcpPermissionModeConfigOption } from "@pwragent/shared/acp-permission-mode";
 import { defaultModelOption } from "@pwragent/shared/model-defaults";
 import { lowerThreadExecutionMode } from "@pwragent/shared/thread-execution-mode";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
@@ -356,8 +355,6 @@ import {
   type ReleaseQueuedTurnResponse,
   type CheckThreadBranchDriftRequest,
   type CheckThreadBranchDriftResponse,
-  type ConfigureGrokWorkflowBudgetRequest,
-  type ConfigureGrokWorkflowBudgetResponse,
   type ControlActiveTurnRequest,
   type ControlActiveTurnResponse,
   type ControlActiveTurnErrorCode,
@@ -1100,6 +1097,16 @@ type IdleSubmission = {
 type JoinedSubmissionResult =
   | ThreadTurnQueueImmediateSubmissionResult
   | Extract<ThreadTurnQueueSubmissionResult, { status: "queued" }>;
+
+function executionModePrivilegeRank(mode: ThreadExecutionMode | undefined): number {
+  if (mode === "full-access") {
+    return 2;
+  }
+  if (mode === "auto") {
+    return 1;
+  }
+  return 0;
+}
 
 export class DesktopBackendRegistry {
   /** Immediate admissions only. This authority is never restored from a receipt. */
@@ -3450,7 +3457,7 @@ export class DesktopBackendRegistry {
     overlay?: ThreadOverlayState;
   }): Promise<ThreadExecutionMode> {
     const { backend, threadId, turnId, overlay } = params;
-    if (backend === "acp:antigravity") {
+    if (backend === "acp:antigravity" || backend === "acp:grok") {
       return this.acpBackend.getSession(backend, threadId)?.executionMode ?? "default";
     }
     return (
@@ -4476,7 +4483,7 @@ export class DesktopBackendRegistry {
       const projected = this.withObservedThreadName({
         ...thread,
         ...(thread.source === "codex" ? projectOverlayThreadTitle(thread, overlay) : {}),
-        executionMode: thread.source === "acp:antigravity" ? thread.executionMode
+        executionMode: thread.source === "acp:antigravity" || thread.source === "acp:grok" ? thread.executionMode
           : thread.source === "claude" ? thread.executionMode ?? overlay?.executionMode : overlay?.executionMode ?? thread.executionMode,
         model: overlay?.model ?? thread.model,
         reasoningEffort: overlay?.reasoningEffort ?? thread.reasoningEffort,
@@ -4929,7 +4936,7 @@ export class DesktopBackendRegistry {
       thread: this.withObservedThreadName({
         ...thread,
         ...(ref.backend === "codex" ? projectOverlayThreadTitle(thread, overlay) : {}),
-        executionMode: ref.backend === "acp:antigravity" ? thread.executionMode
+        executionMode: ref.backend === "acp:antigravity" || ref.backend === "acp:grok" ? thread.executionMode
           : ref.backend === "claude" ? thread.executionMode ?? overlay?.executionMode : overlay?.executionMode ?? thread.executionMode,
         model: overlay?.model ?? thread.model,
         reasoningEffort: overlay?.reasoningEffort ?? thread.reasoningEffort,
@@ -6675,7 +6682,7 @@ export class DesktopBackendRegistry {
               backend: backendId,
               threadId: thread.id,
             });
-        const executionMode = backendId === "acp:antigravity"
+        const executionMode = backendId === "acp:antigravity" || backendId === "acp:grok"
           ? thread.executionMode
           : this.latestAppliedExecutionModeFromOverlay(overlay) ?? thread.executionMode;
         const cwd = resolveThreadWorkspaceCwd(
@@ -6944,8 +6951,8 @@ export class DesktopBackendRegistry {
     executionMode: ThreadExecutionMode;
     managedReviewLedgerAvailable?: boolean;
   }> {
-    if (params.executionMode === "auto") {
-      throw new Error("Auto access is supported only by Codex.");
+    if (params.executionMode === "auto" && params.backend !== "acp:grok") {
+      throw new Error("Auto access is supported only by Codex and Grok Build.");
     }
     const client = await this.acpBackend.getClient(params.backend, params.executionMode);
     const initialExecutionMode = this.usesSlashControlledAcpExecutionModes(
@@ -7010,9 +7017,13 @@ export class DesktopBackendRegistry {
     requested: ThreadExecutionMode,
   ): ThreadExecutionMode {
     // A slash command, not the native mode, set this session's access, and
-    // Antigravity's access is the process its client runs, as permission
+    // Antigravity/Grok access is the process its client runs, as permission
     // requests also treat it.
-    if (backend === "acp:antigravity" || this.usesSlashControlledAcpExecutionModes(backend)) {
+    if (
+      backend === "acp:antigravity"
+      || backend === "acp:grok"
+      || this.usesSlashControlledAcpExecutionModes(backend)
+    ) {
       return requested;
     }
     const session = this.acpBackend.getSession(backend, sessionId);
@@ -7047,6 +7058,19 @@ export class DesktopBackendRegistry {
             if (reservedStart?.executionMode && reservedStart.executionMode !== "full-access") {
               throw new Error("Antigravity cannot apply a lower access mode for one turn. Switch the thread to Default Access first.");
             }
+          }
+        } else if (params.backend === "acp:grok") {
+          await this.flushQueuedExecutionModeLocked(params.threadId, params.backend, reservedStart !== undefined);
+          const applied = this.acpBackend.getSession(params.backend, params.threadId)?.executionMode;
+          const queuedMode = this.queuedExecutionModes.get(key)?.mode;
+          if (queuedMode && executionModePrivilegeRank(queuedMode) < executionModePrivilegeRank(applied)) {
+            throw new Error("Grok Build must finish switching to a lower access mode before starting another turn.");
+          }
+          if (
+            reservedStart?.executionMode
+            && executionModePrivilegeRank(reservedStart.executionMode) < executionModePrivilegeRank(applied)
+          ) {
+            throw new Error("Grok Build cannot apply a lower access mode for one turn. Switch the thread's access mode first.");
           }
         }
         return await this.startAcpTurnLocked(params);
@@ -15224,32 +15248,6 @@ export class DesktopBackendRegistry {
     return { updatedAt: Date.now() };
   }
 
-  async configureGrokWorkflowBudget(
-    request: ConfigureGrokWorkflowBudgetRequest,
-  ): Promise<ConfigureGrokWorkflowBudgetResponse> {
-    const policy = await this.acpSessionPromptLocks.run(
-      executionModeQueueKey(request.backend, request.threadId),
-      async () => {
-        this.assertIdleAcpThreadMutation({
-          backend: request.backend,
-          threadId: request.threadId,
-          action: "changing workflow budgets",
-        });
-        return await this.acpBackend.configureWorkflowBudget({
-          backend: request.backend,
-          sessionId: request.threadId,
-          defaultAgentBudget: request.defaultAgentBudget,
-          maxAgentBudget: request.maxAgentBudget,
-        });
-      },
-    );
-    return {
-      backend: request.backend,
-      threadId: request.threadId,
-      policy,
-    };
-  }
-
   private async submitSteerTurn(
     params: SteerTurnRequest,
     messageOrigin?: AppServerThreadMessageOrigin,
@@ -15345,17 +15343,8 @@ export class DesktopBackendRegistry {
             backend: acpBackend,
             content: promptPayload.promptContent,
             interjectionId: params.requestId,
-            ...(acpBackend === "acp:antigravity"
-              ? {
-                  prompt: promptPayload.prompt,
-                  ...(promptPayload.parts.length > 0 ? { parts: promptPayload.parts } : {}),
-                }
-              : promptPayload.parts.some((part) => part.type !== "text")
-                ? {
-                    prompt: promptPayload.prompt,
-                    parts: promptPayload.parts,
-                  }
-                : {}),
+            prompt: promptPayload.prompt,
+            ...(promptPayload.parts.length > 0 ? { parts: promptPayload.parts } : {}),
             sessionId: params.threadId,
             text,
           });
@@ -15448,7 +15437,7 @@ export class DesktopBackendRegistry {
   async setThreadExecutionMode(
     params: SetThreadExecutionModeRequest
   ): Promise<SetThreadExecutionModeResponse> {
-    const locks = params.backend === "acp:antigravity"
+    const locks = params.backend === "acp:antigravity" || params.backend === "acp:grok"
       ? this.acpSessionPromptLocks : this.executionModeSelectionLocks;
     return await locks.run(
       executionModeQueueKey(params.backend, params.threadId),
@@ -15467,12 +15456,16 @@ export class DesktopBackendRegistry {
       return params;
     }
     if (params.backend !== "codex") {
-      if (params.executionMode === "auto") {
-        throw new Error("Auto access is supported only by Codex.");
+      if (params.executionMode === "auto" && params.backend !== "acp:grok") {
+        throw new Error("Auto access is supported only by Codex and Grok Build.");
       }
       if (
         isAcpBackendId(params.backend) &&
-        (params.backend === "acp:antigravity" || this.usesSlashControlledAcpExecutionModes(params.backend))
+        (
+          params.backend === "acp:antigravity"
+          || params.backend === "acp:grok"
+          || this.usesSlashControlledAcpExecutionModes(params.backend)
+        )
       ) {
         return await this.setQueuedAcpExecutionMode({
           ...params,
@@ -15600,7 +15593,8 @@ export class DesktopBackendRegistry {
     );
     const hasActiveTurn = this.threadHasActiveTurn(params.threadId, params.backend);
     const queueKey = executionModeQueueKey(params.backend, params.threadId);
-    const hasQueue = this.queuedExecutionModes.has(queueKey);
+    const existingQueue = this.queuedExecutionModes.get(queueKey);
+    const hasQueue = existingQueue !== undefined;
 
     if (hasQueue && params.executionMode === currentApplied) {
       await this.cancelThreadExecutionModeQueue({
@@ -15623,12 +15617,68 @@ export class DesktopBackendRegistry {
     }
 
     if (hasActiveTurn && params.executionMode !== currentApplied) {
+      if (existingQueue?.mode === params.executionMode) {
+        return {
+          backend: params.backend,
+          threadId: params.threadId,
+          executionMode: existingQueue.mode,
+        };
+      }
       const queued = await this.queueThreadExecutionMode(params);
       return {
         backend: params.backend,
         threadId: params.threadId,
         executionMode: queued.queuedExecutionMode,
       };
+    }
+
+    if (params.backend === "acp:grok") {
+      // Caller (`setThreadExecutionMode`) already holds `acpSessionPromptLocks`
+      // for `queueKey`, serializing with `startAcpTurn` and `flushQueuedExecutionModeIfPresent`.
+      if (existingQueue?.mode === params.executionMode) {
+        // Delete before emitting `queueCleared` so synchronous listeners never
+        // observe a stale queue entry; restore on failure so a failed downgrade
+        // remains held.
+        this.queuedExecutionModes.delete(queueKey);
+        try {
+          return await this.applyThreadExecutionMode(params, {
+            fromQueue: true,
+            queueId: existingQueue.queueId,
+          });
+        } catch (error) {
+          if (!this.queuedExecutionModes.has(queueKey)) {
+            this.queuedExecutionModes.set(queueKey, existingQueue);
+          }
+          throw error;
+        }
+      }
+      const result = await this.applyThreadExecutionMode(params);
+      if (existingQueue) {
+        this.queuedExecutionModes.delete(queueKey);
+        await this.appendPermissionTransition({
+          backend: params.backend,
+          threadId: params.threadId,
+          transition: {
+            id: randomUUID(),
+            fromExecutionMode: currentApplied,
+            toExecutionMode: existingQueue.mode,
+            status: "cancelled",
+            occurredAt: Date.now(),
+            queueId: existingQueue.queueId,
+          },
+        });
+        await this.emit({
+          backend: params.backend,
+          notification: {
+            method: "thread/executionMode/queueCleared",
+            params: {
+              threadId: params.threadId,
+              reason: "cancelled",
+            },
+          },
+        });
+      }
+      return result;
     }
 
     return await this.applyThreadExecutionMode(params);
@@ -15948,7 +15998,7 @@ export class DesktopBackendRegistry {
   private usesKimiSlashExecutionModes(
     backend: AppServerBackendKind,
   ): backend is AcpBackendId {
-    if (!isAcpBackendId(backend)) {
+    if (!isAcpBackendId(backend) || backend === "acp:antigravity" || backend === "acp:grok") {
       return false;
     }
     const agent = this.acpBackend.getInstalledAgent(backend);
@@ -15965,44 +16015,25 @@ export class DesktopBackendRegistry {
     return !acpAdvertisesRuntimeModeSelector(agent.runtimeCapabilities);
   }
 
-  private usesGrokSlashExecutionModes(
-    backend: AppServerBackendKind,
-  ): backend is AcpBackendId {
-    if (!isAcpBackendId(backend)) {
-      return false;
-    }
-    const agent = this.acpBackend.getInstalledAgent(backend);
-    // A native permission selector can include Grok's Auto reviewer. Once
-    // advertised, it owns permission state; /always-approve cannot represent
-    // Auto and must not overwrite it during launch or mode changes.
-    return agent?.registryId === "grok"
-      && (findAcpPermissionModeConfigOption(agent.runtimeCapabilities)?.values.length ?? 0) < 2;
-  }
-
   /**
    * Umbrella for ACP backends whose Default/Full Access toggle is driven by
    * a slash command sent over `session/prompt` (rather than a first-class
-   * protocol method or a relaunch). Kimi uses `/yolo`; Grok uses
-   * `/always-approve on|off`. Both share the same orchestration: queue
-   * during active turns, flush at turn-end, write per-thread audit log,
-   * emit `thread/executionMode/updated` on the bus. The per-agent slash
-   * command text + response handling lives in the apply*ControlPrompt
-   * helpers.
+   * protocol method or a multi-slot relaunch). Kimi uses `/yolo`.
    */
   private usesSlashControlledAcpExecutionModes(
     backend: AppServerBackendKind,
   ): backend is AcpBackendId {
-    return (
-      this.usesKimiSlashExecutionModes(backend) ||
-      this.usesGrokSlashExecutionModes(backend)
-    );
+    return this.usesKimiSlashExecutionModes(backend);
   }
 
   private backendUsesQueuedExecutionModes(
     backend: AppServerBackendKind,
   ): boolean {
     return (
-      backend === "codex" || backend === "acp:antigravity" || this.usesSlashControlledAcpExecutionModes(backend)
+      backend === "codex"
+      || backend === "acp:antigravity"
+      || backend === "acp:grok"
+      || this.usesSlashControlledAcpExecutionModes(backend)
     );
   }
 
@@ -16011,7 +16042,9 @@ export class DesktopBackendRegistry {
     threadId: string,
   ): Promise<ThreadExecutionMode> {
     if (backend === "claude") return this.claudeBackend.executionMode(threadId);
-    if (backend === "acp:antigravity") return this.acpBackend.getSession(backend, threadId)?.executionMode ?? "default";
+    if (backend === "acp:antigravity" || backend === "acp:grok") {
+      return this.acpBackend.getSession(backend, threadId)?.executionMode ?? "default";
+    }
     if (backend === "codex") {
       const overlay = await this.overlayStore.getThreadOverlayState({
         backend,
@@ -16199,12 +16232,16 @@ export class DesktopBackendRegistry {
     },
   ): Promise<SetThreadExecutionModeResponse> {
     if (params.backend !== "codex") {
-      if (params.executionMode === "auto") {
-        throw new Error("Auto access is supported only by Codex.");
+      if (params.executionMode === "auto" && params.backend !== "acp:grok") {
+        throw new Error("Auto access is supported only by Codex and Grok Build.");
       }
       if (
         isAcpBackendId(params.backend) &&
-        (params.backend === "acp:antigravity" || this.usesSlashControlledAcpExecutionModes(params.backend))
+        (
+          params.backend === "acp:antigravity"
+          || params.backend === "acp:grok"
+          || this.usesSlashControlledAcpExecutionModes(params.backend)
+        )
       ) {
         return await this.applyAcpThreadExecutionMode(
           {
@@ -16366,6 +16403,21 @@ export class DesktopBackendRegistry {
         fromQueue: options?.fromQueue,
         queueId: options?.queueId,
       });
+    } else if (params.backend === "acp:grok") {
+      await this.acpBackend.moveGrokSession(params.threadId, params.executionMode);
+      const updatedSession = this.acpBackend.getSession(params.backend, params.threadId);
+      if (updatedSession?.acpRuntime) {
+        await this.emit({
+          backend: params.backend,
+          notification: {
+            method: "thread/acpRuntime/updated",
+            params: {
+              threadId: params.threadId,
+              acpRuntime: updatedSession.acpRuntime,
+            },
+          },
+        });
+      }
     } else {
       await this.applyAcpAccessControlPrompt(params, previousApplied);
       const updatedAt = Date.now();
@@ -16399,14 +16451,6 @@ export class DesktopBackendRegistry {
         fromExecutionMode: previousApplied,
         toExecutionMode: params.executionMode,
       });
-    } else if (registryId === "grok") {
-      await this.applyGrokAcpExecutionModeControlPrompt({
-        backend: params.backend,
-        client,
-        sessionId: params.threadId,
-        fromExecutionMode: previousApplied,
-        toExecutionMode: params.executionMode,
-      });
     } else {
       throw new Error(
         `Unsupported slash-controlled ACP registry: ${registryId ?? "<unknown>"}`,
@@ -16422,10 +16466,11 @@ export class DesktopBackendRegistry {
   ): Promise<SetThreadExecutionModeResponse> {
     const updatedAt = Date.now();
     const handleProjectionError = (error: unknown) => {
-      if (params.backend !== "acp:antigravity") throw error;
+      if (params.backend !== "acp:antigravity" && params.backend !== "acp:grok") throw error;
       // The route and applied mode are already committed in session storage.
       // Publish them even if a secondary overlay write fails.
-      backendRegistryLog.warn("Could not persist the Antigravity access overlay", {
+      backendRegistryLog.warn("Could not persist the ACP access overlay", {
+        backend: params.backend,
         threadId: params.threadId,
         error: error instanceof Error ? error.message : String(error),
       });
@@ -16518,49 +16563,6 @@ export class DesktopBackendRegistry {
         `Kimi ACP /yolo did not confirm ${target}; observed ${observed}`,
       );
     }
-  }
-
-  /**
-   * Grok exposes Default/Full Access via `/always-approve on` and
-   * `/always-approve off` (per the `availableCommands` advertised in its
-   * `initialize` response — name "always-approve", hint "on|off"). Unlike
-   * Kimi's `/yolo`, Grok's slash command returns no `agent_message_chunk`
-   * — the only success signal is a clean `end_turn` `session/prompt`
-   * response, and `/session-info` does NOT reflect the toggled state
-   * (verified by probe). So we trust `sendControlPrompt` resolving
-   * without a JSON-RPC error as success; the only failure modes we can
-   * detect are transport errors and a non-end_turn stopReason, both of
-   * which surface as thrown exceptions from the client.
-   */
-  private async applyGrokAcpExecutionModeControlPrompt(params: {
-    backend: AcpBackendId;
-    client: AcpRuntimeClient;
-    sessionId: string;
-    fromExecutionMode: ThreadExecutionMode;
-    toExecutionMode: ThreadExecutionMode;
-  }): Promise<void> {
-    if (!this.usesGrokSlashExecutionModes(params.backend)) {
-      return;
-    }
-    if (params.fromExecutionMode === params.toExecutionMode) {
-      return;
-    }
-    const client = params.client;
-    if (!client.sendControlPrompt) {
-      throw new Error("Grok ACP execution mode updates require control prompts");
-    }
-    const command =
-      params.toExecutionMode === "full-access"
-        ? "/always-approve on"
-        : "/always-approve off";
-    await this.acpSessionPromptLocks.run(
-      executionModeQueueKey(params.backend, params.sessionId),
-      async () =>
-        await client.sendControlPrompt!({
-          sessionId: params.sessionId,
-          prompt: command,
-        }),
-    );
   }
 
   /** Sequence-fenced provider evidence is owned by the activity reducer. */
@@ -16825,7 +16827,7 @@ export class DesktopBackendRegistry {
     threadId: string,
     backend: AppServerBackendKind = "codex",
   ): Promise<void> {
-    if (backend === "acp:antigravity") {
+    if (backend === "acp:antigravity" || backend === "acp:grok") {
       await this.acpSessionPromptLocks.run(
         executionModeQueueKey(backend, threadId),
         () => this.flushQueuedExecutionModeLocked(threadId, backend),
@@ -16849,7 +16851,12 @@ export class DesktopBackendRegistry {
 
     const queue = this.queuedExecutionModes.get(queueKey);
     if (!queue) return;
-    if (backend === "acp:antigravity" && this.threadHasActiveTurn(threadId, backend, ownsStartReservation)) return;
+    if (
+      (backend === "acp:antigravity" || backend === "acp:grok")
+      && this.threadHasActiveTurn(threadId, backend, ownsStartReservation)
+    ) {
+      return;
+    }
     // Atomic claim: in JS's single-threaded event loop, `Map.delete`
     // returning true gives this caller exclusive ownership of the
     // apply. Concurrent flushes (one from the emit-listener turn-end
@@ -16912,9 +16919,9 @@ export class DesktopBackendRegistry {
       }
       // A downgrade holds the next prompt until it succeeds or the operator
       // cancels it. A failed transfer cannot authorize another privileged turn.
-      const downgrade = queue.backend === "acp:antigravity"
-        && queue.mode === "default"
-        && this.acpBackend.getSession(queue.backend, threadId)?.executionMode === "full-access";
+      const downgrade = (queue.backend === "acp:antigravity" || queue.backend === "acp:grok")
+        && executionModePrivilegeRank(queue.mode)
+          < executionModePrivilegeRank(this.acpBackend.getSession(queue.backend, threadId)?.executionMode);
       if (attempts >= MAX_QUEUE_FLUSH_ATTEMPTS && !downgrade) {
         backendRegistryLog.error(
           "auto-cancelling queued execution mode change after repeated failures",
@@ -24663,7 +24670,7 @@ export class DesktopBackendRegistry {
         notification.params.threadId,
       );
     } else if (isAcpBackendId(event.backend)) {
-      if (event.backend === "acp:antigravity") {
+      if (event.backend === "acp:antigravity" || event.backend === "acp:grok") {
         // The prompt admission lock may still be held by a failed dispatch.
         void this.flushQueuedExecutionModeIfPresent(notification.params.threadId, event.backend);
       } else if (this.usesSlashControlledAcpExecutionModes(event.backend)) {
@@ -24802,7 +24809,7 @@ export class DesktopBackendRegistry {
           });
         }
         if (isAcpBackendId(event.backend)) {
-          if (event.backend === "acp:antigravity") {
+          if (event.backend === "acp:antigravity" || event.backend === "acp:grok") {
             void this.flushQueuedExecutionModeIfPresent(event.notification.params.threadId, event.backend);
           } else if (this.usesSlashControlledAcpExecutionModes(event.backend)) {
             await this.flushQueuedExecutionModeIfPresent(

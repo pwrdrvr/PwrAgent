@@ -244,8 +244,6 @@ import type {
   ReleaseQueuedTurnResponse,
   CancelThreadExecutionModeQueueRequest,
   CancelThreadExecutionModeQueueResponse,
-  ConfigureGrokWorkflowBudgetRequest,
-  ConfigureGrokWorkflowBudgetResponse,
   EnsureDirectoryLaunchpadRequest,
   EnsureDirectoryLaunchpadResponse,
   ForkThreadRequest,
@@ -885,7 +883,6 @@ import type {
   ImageUploadNormalizationLogRequest,
 } from "../shared/image-normalization";
 import type { HotCpuFinalCaptureFailedEvent, HotCpuPostCapEvent, HotCpuProfileCapturedEvent, HotCpuRearmableCapture, RearmHotCpuProfileRequest } from "../shared/hot-cpu-profile";
-import type { ManagedGrokSignatureRejectedEvent } from "../shared/managed-grok-signature";
 import type { ManagedRuntimeProgress } from "../shared/managed-runtime-progress";
 import type { CodexUserUpdateState } from "../shared/codex-user-update";
 import type {
@@ -979,7 +976,6 @@ import {
   AGENT_CHECK_THREAD_BRANCH_DRIFT_CHANNEL,
   AGENT_COMPACT_THREAD_CHANNEL,
   AGENT_CONTROL_THREAD_GOAL_CHANNEL,
-  AGENT_CONFIGURE_GROK_WORKFLOW_BUDGET_CHANNEL,
   AGENT_LIST_THREAD_MCP_SERVERS_CHANNEL,
   AGENT_RELOAD_CODEX_MCP_CONFIG_CHANNEL,
   CODEX_MCP_SERVERS_LIST_CHANNEL,
@@ -1025,6 +1021,7 @@ import {
   AGENT_UPDATE_THREAD_EXPECTED_BRANCH_CHANNEL,
   ACP_AGENTS_LIST_CHANNEL,
   ANTIGRAVITY_SETUP_CHANNEL,
+  GROK_SETUP_CHANNEL,
   ACP_AGENT_UPDATE_ACKNOWLEDGE_CHANNEL,
   PROVIDER_CATALOG_REFRESH_CANCEL_CHANNEL,
   PROVIDER_CATALOG_REFRESH_EVENT_CHANNEL,
@@ -1100,7 +1097,6 @@ import {
   THREAD_MAINTENANCE_SCAN_PROGRESS_EVENT_CHANNEL,
   WINDOW_OPEN_THREAD_MAINTENANCE_CHANNEL,
   GITHUB_PR_SAML_ENFORCEMENT_EVENT_CHANNEL,
-  MANAGED_GROK_SIGNATURE_REJECTED_EVENT_CHANNEL,
   MANAGED_RUNTIME_PROGRESS_EVENT_CHANNEL,
   MANAGED_RUNTIME_PROGRESS_READ_CHANNEL,
   CODEX_USER_UPDATE_EVENT_CHANNEL,
@@ -2376,6 +2372,9 @@ const desktopApi = Object.freeze({
   antigravitySetup: (request: import("../shared/antigravity-setup").AntigravitySetupRequest):
     Promise<import("../shared/antigravity-setup").AntigravitySetupResult> =>
     ipcRenderer.invoke(ANTIGRAVITY_SETUP_CHANNEL, request),
+  grokSetup: (request: import("../shared/grok-setup").GrokSetupRequest):
+    Promise<import("../shared/grok-setup").GrokSetupResult> =>
+    ipcRenderer.invoke(GROK_SETUP_CHANNEL, request),
   startProviderCatalogRefresh: async (): Promise<ProviderCatalogRefreshState> =>
     await ipcRenderer.invoke(PROVIDER_CATALOG_REFRESH_START_CHANNEL),
   cancelProviderCatalogRefresh: async (
@@ -3180,13 +3179,6 @@ const desktopApi = Object.freeze({
   signInClaude: async (): Promise<void> => await ipcRenderer.invoke(AGENT_SIGN_IN_CLAUDE_CHANNEL),
   claudeGateway: async (request: ClaudeGatewayRequest): Promise<ClaudeGatewayResponse> =>
     await ipcRenderer.invoke(AGENT_CLAUDE_GATEWAY_CHANNEL, request),
-  configureGrokWorkflowBudget: async (
-    request: ConfigureGrokWorkflowBudgetRequest,
-  ): Promise<ConfigureGrokWorkflowBudgetResponse> =>
-    await ipcRenderer.invoke(
-      AGENT_CONFIGURE_GROK_WORKFLOW_BUDGET_CHANNEL,
-      request,
-    ),
   setThreadExecutionMode: async (
     request: SetThreadExecutionModeRequest
   ): Promise<SetThreadExecutionModeResponse> =>
@@ -4044,18 +4036,6 @@ const desktopApi = Object.freeze({
     ipcRenderer.on(GITHUB_PR_SAML_ENFORCEMENT_EVENT_CHANNEL, listener);
     return () => {
       ipcRenderer.off(GITHUB_PR_SAML_ENFORCEMENT_EVENT_CHANNEL, listener);
-    };
-  },
-  onManagedGrokSignatureRejected: (
-    callback: (event: ManagedGrokSignatureRejectedEvent) => void,
-  ): (() => void) => {
-    const listener = (
-      _event: Electron.IpcRendererEvent,
-      payload: ManagedGrokSignatureRejectedEvent,
-    ) => callback(payload);
-    ipcRenderer.on(MANAGED_GROK_SIGNATURE_REJECTED_EVENT_CHANNEL, listener);
-    return () => {
-      ipcRenderer.off(MANAGED_GROK_SIGNATURE_REJECTED_EVENT_CHANNEL, listener);
     };
   },
   onManagedRuntimeProgress: (

@@ -3816,13 +3816,15 @@ export class SubAgentMonitorService {
       backend: params.context.backend,
       threadId: params.context.threadId,
     });
-    const executionMode =
+    const rawExecutionMode =
       (params.context.backend === "codex"
         ? this.context.turnState.executionMode(
             { threadId: params.context.threadId, turnId: params.context.turnId },
           )
         : undefined) ??
-      (params.context.backend === "acp:antigravity" ? undefined : sourceOverlay?.executionMode) ??
+      (params.context.backend === "acp:antigravity" || params.context.backend === "acp:grok"
+        ? undefined
+        : sourceOverlay?.executionMode) ??
       (params.context.backend === "codex"
         ? await this.host().resolveCodexThreadExecutionModeForActiveTurn(
             params.context.threadId,
@@ -3833,6 +3835,12 @@ export class SubAgentMonitorService {
               params.context.threadId,
             )?.executionMode ?? "default"
           : "default");
+    const executionMode =
+      rawExecutionMode === "auto"
+      && params.monitorBackend !== "codex"
+      && params.monitorBackend !== "acp:grok"
+        ? "default"
+        : rawExecutionMode;
     const modeSettings = executionModeSettings(executionMode);
     const cwd =
       params.cwd?.trim() ||

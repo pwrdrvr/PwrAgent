@@ -518,7 +518,7 @@ describe("ACP image storage and session/load replay integration", () => {
       const transport = new FakeAcpAgentTransport({
         initialize: {
           protocolVersion: 1,
-          agentInfo: { name: "grok", version: "1.0.45-pwragent.2" },
+          agentInfo: { name: "grok", version: "1.0.92" },
           agentCapabilities: { loadSession: true },
         },
       });
@@ -536,7 +536,7 @@ describe("ACP image storage and session/load replay integration", () => {
             holdPrompt = resolve;
           });
         }
-        if (method === "_x.ai/session/steer") {
+        if (method === "_x.ai/interject") {
           history.push({
             text: "Use this layout",
             annotation: "[Local image: grok-steer.png]",
@@ -552,7 +552,7 @@ describe("ACP image storage and session/load replay integration", () => {
             holdPrompt?.({ stopReason: "end_turn" });
             holdPrompt = undefined;
           }, 0);
-          return { delivery: "currentTurn" };
+          return { status: "queued" };
         }
         if (method === "session/load") {
           for (const turn of history) {
@@ -584,6 +584,7 @@ describe("ACP image storage and session/load replay integration", () => {
     const turnDone = Promise.withResolvers<void>();
     const client1 = new AcpAgentClient({
       backendId: "acp:grok",
+      supportsTurnSteering: true,
       store: sessionStore,
       rolloutStore,
       transport: makeTransport(),
@@ -1087,7 +1088,7 @@ describe("ACP image storage and session/load replay integration", () => {
     const transport = new FakeAcpAgentTransport({
       initialize: {
         protocolVersion: 1,
-        agentInfo: { name: "grok", version: "1.0.45-pwragent.2" },
+        agentInfo: { name: "grok", version: "1.0.92" },
         agentCapabilities: { loadSession: true },
       },
     });
@@ -1105,8 +1106,8 @@ describe("ACP image storage and session/load replay integration", () => {
           holdPrompt = resolve;
         });
       }
-      if (method === "_x.ai/session/steer") {
-        return { delivery: "currentTurn" };
+      if (method === "_x.ai/interject") {
+        return { status: "queued" };
       }
       return await baseRequest(method, params, timeoutMs);
     };
@@ -1114,6 +1115,7 @@ describe("ACP image storage and session/load replay integration", () => {
     const turnDone = Promise.withResolvers<void>();
     const client = new AcpAgentClient({
       backendId: "acp:grok",
+      supportsTurnSteering: true,
       store: sessionStore,
       rolloutStore,
       transport,

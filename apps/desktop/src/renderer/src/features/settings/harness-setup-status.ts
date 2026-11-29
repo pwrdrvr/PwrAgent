@@ -316,9 +316,8 @@ export function claudeSetupStatus(
    ---------------------------------------------------------------- */
 
 function acpOrigin(entry: AcpAgentSettingsEntry): string | undefined {
-  if (entry.pwrAgentManagedRuntime) return "PwrAgent build";
+  if (entry.pwrAgentManagedRuntime) return "PwrAgent install";
   const active = entry.instances?.find((instance) => instance.command === entry.activeCommand);
-  if (active?.pwrAgentBuild) return "PwrAgent build";
   if (active?.source === "override") return "your path";
   if (active?.source === "path") return "on PATH";
   if (active?.source === "fallback") return "install folder";

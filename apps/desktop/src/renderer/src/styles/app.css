@@ -53505,54 +53505,6 @@ button.composer__subthread-source-parent:hover {
   white-space: nowrap;
 }
 
-.workflow-budget-dialog__fields {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-  margin-top: 14px;
-}
-
-.workflow-budget-dialog__fields label {
-  display: grid;
-  gap: 6px;
-  padding: 10px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--bg-panel);
-  color: var(--text-primary);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.workflow-budget-dialog__fields input {
-  width: 100%;
-  padding: 6px 8px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--bg-input);
-  color: var(--text-primary);
-  font: inherit;
-}
-
-.workflow-budget-dialog__fields input:focus-visible {
-  border-color: var(--accent-border);
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 1px;
-}
-
-.workflow-budget-dialog__fields small {
-  color: var(--text-muted);
-  font-size: 11px;
-  font-weight: 400;
-  line-height: 1.35;
-}
-
-@media (max-width: 620px) {
-  .workflow-budget-dialog__fields {
-    grid-template-columns: 1fr;
-  }
-}
-
 .workspace-handoff-dialog__summary {
   display: grid;
   gap: 8px;

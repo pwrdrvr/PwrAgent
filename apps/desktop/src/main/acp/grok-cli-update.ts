@@ -2,7 +2,7 @@ import { execFile as execFileCallback } from "node:child_process";
 import { promisify } from "node:util";
 import type { AcpAgentUpdateStatus } from "@pwragent/shared/contracts/backend";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env.js";
-import { isPwrAgentSuppliedGrokCommand } from "./grok-build-channel.js";
+import { isManagedGrokCommand } from "./grok-managed-runtime.js";
 import type { AcpInstalledAgentRecord } from "./acp-registry-types.js";
 
 const execFile = promisify(execFileCallback);
@@ -49,7 +49,7 @@ export function isPwrAgentOwnedGrokRuntime(
   if (record.launchDescriptor?.env?.GROK_INSTALLER === "pwragent") {
     return true;
   }
-  return isPwrAgentSuppliedGrokCommand(
+  return isManagedGrokCommand(
     record.activeCommand ?? record.launchDescriptor?.command,
   );
 }

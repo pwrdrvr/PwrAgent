@@ -1149,14 +1149,6 @@ type RewindConfirmState = {
   turnId?: string;
 };
 
-type WorkflowBudgetDialogState = {
-  busy: boolean;
-  defaultAgentBudget: string;
-  error?: string;
-  loading: boolean;
-  maxAgentBudget: string;
-};
-
 type PendingTranscriptTurnTarget = {
   threadKey: string;
   turnId: string;
@@ -1373,8 +1365,6 @@ export function ThreadView(props: ThreadViewProps) {
   const onLaunchpadConnectionsDockChange =
     props.onLaunchpadConnectionsDockChange ?? noop;
   const onToggleSidebar = props.onToggleSidebar ?? noop;
-  const [workflowBudgetDialog, setWorkflowBudgetDialog] =
-    useState<WorkflowBudgetDialogState>();
   // Transcript element the in-thread find bar (⌘F) searches + highlights.
   const transcriptPanelRef = useRef<HTMLElement>(null);
 
@@ -1402,7 +1392,6 @@ export function ThreadView(props: ThreadViewProps) {
     setSetupFailureContinuing(false);
     setSetupFailureContinueError(undefined);
     setRewindConfirm(undefined);
-    setWorkflowBudgetDialog(undefined);
   });
   useEffect(resetThreadViewState, [
     resetThreadViewState,
@@ -1593,12 +1582,6 @@ export function ThreadView(props: ThreadViewProps) {
   const [branchDriftBusy, setBranchDriftBusy] = useState(false);
   // Escape answers as each dialog's close button does, which its own request
   // in flight disables.
-  const workflowBudgetDialogRef = useModalDialog({
-    open: workflowBudgetDialog !== undefined,
-    onClose: () => {
-      if (!workflowBudgetDialog?.busy) setWorkflowBudgetDialog(undefined);
-    },
-  });
   const branchDriftDialogRef = useModalDialog({
     open: Boolean(branchDriftDialog && selectedThread),
     onClose: () => {
@@ -1661,106 +1644,6 @@ export function ThreadView(props: ThreadViewProps) {
       }
     }
   };
-  const workflowBudgetDesktopApi = props.desktopApi;
-  const onShowWorkflowBudgetNotice = props.onShowNotice;
-  const openWorkflowBudgetDialog = useCallback(async (): Promise<void> => {
-    if (!selectedThread || selectedThread.source !== "acp:grok") {
-      return;
-    }
-    const configureWorkflowBudget = workflowBudgetDesktopApi?.configureGrokWorkflowBudget;
-    if (!configureWorkflowBudget) {
-      setWorkflowBudgetDialog({
-        busy: false,
-        defaultAgentBudget: "",
-        error: "This PwrAgent build does not expose Grok workflow budgets.",
-        loading: false,
-        maxAgentBudget: "",
-      });
-      return;
-    }
-    setWorkflowBudgetDialog({
-      busy: false,
-      defaultAgentBudget: "",
-      loading: true,
-      maxAgentBudget: "",
-    });
-    try {
-      const response = await configureWorkflowBudget({
-        backend: "acp:grok",
-        threadId: selectedThread.id,
-      });
-      setWorkflowBudgetDialog({
-        busy: false,
-        defaultAgentBudget: String(response.policy.defaultAgentBudget),
-        loading: false,
-        maxAgentBudget: String(response.policy.maxAgentBudget),
-      });
-    } catch (error) {
-      setWorkflowBudgetDialog({
-        busy: false,
-        defaultAgentBudget: "",
-        error: error instanceof Error ? error.message : String(error),
-        loading: false,
-        maxAgentBudget: "",
-      });
-    }
-  }, [workflowBudgetDesktopApi, selectedThread]);
-  const saveWorkflowBudget = useCallback(async (): Promise<void> => {
-    if (!selectedThread || selectedThread.source !== "acp:grok" || !workflowBudgetDialog) {
-      return;
-    }
-    const defaultAgentBudget = Number(workflowBudgetDialog.defaultAgentBudget);
-    const maxAgentBudget = Number(workflowBudgetDialog.maxAgentBudget);
-    const validInteger = (value: number): boolean =>
-      Number.isInteger(value) && value >= 1 && value <= 1024;
-    if (!validInteger(defaultAgentBudget) || !validInteger(maxAgentBudget)) {
-      setWorkflowBudgetDialog((current) => current
-        ? { ...current, error: "Budgets must be whole numbers from 1 to 1024." }
-        : current);
-      return;
-    }
-    if (defaultAgentBudget > maxAgentBudget) {
-      setWorkflowBudgetDialog((current) => current
-        ? { ...current, error: "The default cannot exceed the enforced maximum." }
-        : current);
-      return;
-    }
-    const configureWorkflowBudget = workflowBudgetDesktopApi?.configureGrokWorkflowBudget;
-    if (!configureWorkflowBudget) {
-      return;
-    }
-    setWorkflowBudgetDialog((current) => current
-      ? { ...current, busy: true, error: undefined }
-      : current);
-    try {
-      await configureWorkflowBudget({
-        backend: "acp:grok",
-        threadId: selectedThread.id,
-        defaultAgentBudget,
-        maxAgentBudget,
-      });
-      setWorkflowBudgetDialog(undefined);
-      onShowWorkflowBudgetNotice?.({
-        id: `grok-workflow-budget:${selectedThread.id}`,
-        message: `New workflows default to ${defaultAgentBudget} child-agent calls, with an enforced maximum of ${maxAgentBudget}.`,
-        title: "Workflow budgets updated",
-        tone: "success",
-      });
-    } catch (error) {
-      setWorkflowBudgetDialog((current) => current
-        ? {
-            ...current,
-            busy: false,
-            error: error instanceof Error ? error.message : String(error),
-          }
-        : current);
-    }
-  }, [
-    onShowWorkflowBudgetNotice,
-    workflowBudgetDesktopApi,
-    selectedThread,
-    workflowBudgetDialog,
-  ]);
   const [mcpInventoryRequest, setMcpInventoryRequest] =
     useState<McpInventoryPanelRequest>();
   const mcpInventoryRequestSequence = useRef(0);
@@ -3399,7 +3282,6 @@ export function ThreadView(props: ThreadViewProps) {
     contextRailPinned,
     onToggleSidebar,
     onContextRailPinnedChange,
-    openWorkflowBudgetDialog,
     integratedTerminal,
     rewind: threadRewindSupport ? {
       disabledReason: rewindDisabledReason
@@ -3920,118 +3802,6 @@ export function ThreadView(props: ThreadViewProps) {
 
         {composerView ? imageLightbox : null}
 
-        {threadView && workflowBudgetDialog ? (
-          <div className="workspace-handoff-modal">
-            <div
-              ref={workflowBudgetDialogRef}
-              aria-labelledby="grok-workflow-budget-title"
-              aria-modal="true"
-              className="workspace-handoff-dialog rewind-dialog"
-              role="dialog"
-            >
-              <div className="workspace-handoff-dialog__header">
-                <h2 id="grok-workflow-budget-title">Grok workflow budgets</h2>
-                <button
-                  aria-label="Close workflow budget dialog"
-                  className="workspace-handoff-dialog__close"
-                  disabled={workflowBudgetDialog.busy}
-                  type="button"
-                  onClick={() => setWorkflowBudgetDialog(undefined)}
-                >
-                  x
-                </button>
-              </div>
-              <p>
-                These limits apply to child-agent calls in model-launched workflows for
-                this resident Grok session.
-              </p>
-              {workflowBudgetDialog.loading ? (
-                <p role="status">Loading workflow budgets...</p>
-              ) : (
-                <div className="workflow-budget-dialog__fields">
-                  <label>
-                    <span>Default when omitted</span>
-                    <input
-                      disabled={workflowBudgetDialog.busy}
-                      max={1024}
-                      min={1}
-                      step={1}
-                      type="number"
-                      value={workflowBudgetDialog.defaultAgentBudget}
-                      onChange={(event) => setWorkflowBudgetDialog((current) =>
-                        current
-                          ? {
-                              ...current,
-                              defaultAgentBudget: event.target.value,
-                              error: undefined,
-                            }
-                          : current)}
-                    />
-                    <small>
-                      Used only when a workflow does not pass its own agent_budget.
-                    </small>
-                  </label>
-                  <label>
-                    <span>Enforced maximum</span>
-                    <input
-                      disabled={workflowBudgetDialog.busy}
-                      max={1024}
-                      min={1}
-                      step={1}
-                      type="number"
-                      value={workflowBudgetDialog.maxAgentBudget}
-                      onChange={(event) => setWorkflowBudgetDialog((current) =>
-                        current
-                          ? {
-                              ...current,
-                              error: undefined,
-                              maxAgentBudget: event.target.value,
-                            }
-                          : current)}
-                    />
-                    <small>
-                      Explicit workflow budgets above this value are rejected, not clamped.
-                    </small>
-                  </label>
-                </div>
-              )}
-              <p>
-                Valid range: 1-1024. The policy is session-only and resets when the
-                Grok process restarts; existing workflow runs keep their admitted budget.
-              </p>
-              {workflowBudgetDialog.error ? (
-                <p className="rewind-dialog__error" role="alert">
-                  {workflowBudgetDialog.error}
-                </p>
-              ) : null}
-              <div className="rewind-dialog__actions">
-                <button
-                  disabled={workflowBudgetDialog.busy}
-                  type="button"
-                  onClick={() => setWorkflowBudgetDialog(undefined)}
-                >
-                  Cancel
-                </button>
-                <button
-                  className="button--primary"
-                  disabled={
-                    workflowBudgetDialog.busy
-                    || workflowBudgetDialog.loading
-                    || !workflowBudgetDialog.defaultAgentBudget
-                    || !workflowBudgetDialog.maxAgentBudget
-                  }
-                  type="button"
-                  onClick={() => {
-                    void saveWorkflowBudget();
-                  }}
-                >
-                  {workflowBudgetDialog.busy ? "Saving..." : "Save budgets"}
-                </button>
-              </div>
-            </div>
-          </div>
-        ) : null}
-
         {threadView && branchDriftDialog && selectedThread ? (
           <div className="workspace-handoff-modal">
             <div
@@ -4241,7 +4011,6 @@ function renderThreadViewHeader({
   onToggleSidebar,
   onContextRailPinnedChange,
   rewind,
-  openWorkflowBudgetDialog,
   integratedTerminal,
 }: {
   props: ThreadViewProps;
@@ -4254,7 +4023,6 @@ function renderThreadViewHeader({
   onToggleSidebar: () => void;
   onContextRailPinnedChange: (pinned: boolean) => void;
   rewind: ComponentProps<typeof ThreadHeader>["rewind"];
-  openWorkflowBudgetDialog: () => Promise<void>;
   integratedTerminal: ComposerTerminalToggleProps | undefined;
 }) {
   const headerChrome = {
@@ -4369,19 +4137,6 @@ function renderThreadViewHeader({
       titleRename={props.titleRename}
       rewind={rewind}
       integratedTerminal={integratedTerminal}
-      workflowBudget={
-        selectedThread?.source === "acp:grok"
-        && selectedThread.federation?.ref.target.scope !== "remote"
-          ? {
-              disabledReason: props.threadBusy
-                ? "Wait for the active Grok turn to finish before changing budgets"
-                : undefined,
-              onOpen: () => {
-                void openWorkflowBudgetDialog();
-              },
-            }
-          : undefined
-      }
     />
   );
 }

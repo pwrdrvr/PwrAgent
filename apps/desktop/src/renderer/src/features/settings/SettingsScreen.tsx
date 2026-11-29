@@ -1881,16 +1881,6 @@ function SettingsSectionBody(props: {
           >,
         });
       }}
-      onManagedGrokBuildsChange={async (managedBuilds) => {
-        return await props.settings.writeConfig({
-          acpAgents: { grok: { managedBuilds } },
-        });
-      }}
-      onManagedGrokBuildChannelChange={async (managedBuildChannel) => {
-        return await props.settings.writeConfig({
-          acpAgents: { grok: { managedBuildChannel } },
-        });
-      }}
     />
   );
 }

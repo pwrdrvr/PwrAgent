@@ -1120,10 +1120,18 @@ export class ManagedReviewService {
           ?.runtimeCapabilities,
         requireCallerMode: params.agentAntigravityAccess !== undefined,
       });
-      const inheritedExecutionMode =
-        (inheritsParentSession && params.backend !== "acp:antigravity" ? params.overlay?.executionMode : undefined)
+      const rawInheritedExecutionMode =
+        (inheritsParentSession
+          && params.backend !== "acp:antigravity"
+          && params.backend !== "acp:grok"
+          ? params.overlay?.executionMode
+          : undefined)
         ?? parentSession?.executionMode
         ?? "default";
+      const inheritedExecutionMode =
+        rawInheritedExecutionMode === "auto" && params.backend !== "acp:grok"
+          ? "default"
+          : rawInheritedExecutionMode;
       const agentCanInheritFullAccess = params.agentAntigravityAccess?.fullAccess
         && parentSession?.antigravityFullAccessConfirmed === true && inheritedExecutionMode === "full-access";
       const executionMode = params.agentAntigravityAccess && !agentCanInheritFullAccess

@@ -9,7 +9,6 @@ import { paintsAppTitleBar } from "../../lib/window-chrome";
 import { useThreadLinkHoverSource } from "../../lib/thread-links";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { HistoryIcon } from "../../icons/HistoryIcon";
-import { SubAgentsIcon } from "../../icons/SubAgentsIcon";
 import { FederationStatusControl } from "../federation-activity/FederationStatusControl";
 import { PanelToggleButtons } from "../chrome/PanelToggleButtons";
 import {
@@ -109,10 +108,6 @@ type ThreadHeaderProps = {
     disabledReason?: string;
     onOpen: () => void;
   };
-  workflowBudget?: {
-    disabledReason?: string;
-    onOpen: () => void;
-  };
   /**
    * Rename the thread in place from its title: double-click it, or the Rename
    * shortcut while the sidebar is hidden. The app owns `active`, so the
@@ -168,7 +163,6 @@ export function ThreadHeader(props: ThreadHeaderProps) {
     threadId: props.thread.id,
   });
   const rewindTooltip = useViewportTooltip({ className: "viewport-tooltip" });
-  const workflowBudgetTooltip = useViewportTooltip({ className: "viewport-tooltip" });
 
   return (
     <header className="thread-header">
@@ -312,41 +306,6 @@ export function ThreadHeader(props: ThreadHeaderProps) {
             </button>
           ) : null}
           {rewindTooltip.tooltipNode}
-          {props.workflowBudget ? (
-            <button
-              aria-disabled={props.workflowBudget.disabledReason ? true : undefined}
-              aria-label={
-                props.workflowBudget.disabledReason ?? "Configure Grok workflow budgets"
-              }
-              className={`thread-header__rewind-toggle${
-                props.workflowBudget.disabledReason ? " is-disabled" : ""
-              }`}
-              type="button"
-              onBlur={workflowBudgetTooltip.hide}
-              onClick={() => {
-                workflowBudgetTooltip.hide();
-                if (!props.workflowBudget?.disabledReason) {
-                  props.workflowBudget?.onOpen();
-                }
-              }}
-              onFocus={(event) =>
-                workflowBudgetTooltip.show(
-                  event.currentTarget,
-                  props.workflowBudget?.disabledReason ?? "Configure workflow budgets",
-                )
-              }
-              onMouseEnter={(event) =>
-                workflowBudgetTooltip.show(
-                  event.currentTarget,
-                  props.workflowBudget?.disabledReason ?? "Configure workflow budgets",
-                )
-              }
-              onMouseLeave={workflowBudgetTooltip.hide}
-            >
-              <SubAgentsIcon size={14} />
-            </button>
-          ) : null}
-          {workflowBudgetTooltip.tooltipNode}
           {/* Thread-scoped, so it stays here on every platform, beside the
               rail toggle where the header has one. */}
           {props.integratedTerminal ? (
