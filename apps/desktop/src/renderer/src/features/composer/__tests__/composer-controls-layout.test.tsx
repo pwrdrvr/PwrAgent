@@ -493,4 +493,81 @@ describe("composer controls layout", () => {
     fireEvent.click(within(setup).getByRole("button", { name: "Thread options" }));
     expect(within(screen.getByRole("menu", { name: "Thread options" })).queryByRole("menuitem", { name: "Run Work" })).toBeNull();
   });
+
+  it.each([
+    {
+      name: "switching access mode to Auto",
+      props: { updatingExecutionMode: "auto" as const },
+      forbiddenText: /Switching to /i,
+      expectAccessDisabled: true,
+    },
+    {
+      name: "switching access mode to Full Access",
+      props: { updatingExecutionMode: "full-access" as const },
+      forbiddenText: /Switching to /i,
+      expectAccessDisabled: true,
+    },
+    {
+      name: "loading skills",
+      props: { skillLoading: true },
+      forbiddenText: /Loading skills/i,
+      expectAccessDisabled: false,
+    },
+    {
+      name: "waiting for pending user input",
+      props: { pendingUserInputActive: true },
+      forbiddenText: /Waiting for input before this turn can continue/i,
+      expectAccessDisabled: false,
+    },
+    {
+      name: "all transient states active together",
+      props: {
+        updatingExecutionMode: "full-access" as const,
+        skillLoading: true,
+        pendingUserInputActive: true,
+      },
+      forbiddenText: /Switching to |Loading skills|Waiting for input before this turn can continue/i,
+      expectAccessDisabled: true,
+    },
+  ])("renders nothing below .composer__box while $name", ({ props: stateProps, forbiddenText, expectAccessDisabled }) => {
+    const { container } = render(
+      <Composer
+        backends={[backendSummary()]}
+        disabled={false}
+        onSetExecutionMode={async () => undefined}
+        skills={[]}
+        thread={environmentThread}
+        {...stateProps}
+      />,
+    );
+
+    const box = container.querySelector(".composer__box");
+    expect(box).not.toBeNull();
+
+    // Any visible sibling after `.composer__box` pushes the composer and its
+    // toolbar upward (CLS). Only an empty `display: contents` fieldset (for
+    // the portaled workspace-handoff dialog) may follow the box here.
+    const trailingContent: Element[] = [];
+    let sibling = box?.nextElementSibling ?? null;
+    while (sibling) {
+      const isEmptyPendingFieldset =
+        sibling.tagName === "FIELDSET"
+        && sibling.classList.contains("composer__pending-controls")
+        && sibling.childElementCount === 0
+        && (sibling.textContent ?? "").trim() === "";
+      if (!isEmptyPendingFieldset) {
+        trailingContent.push(sibling);
+      }
+      sibling = sibling.nextElementSibling;
+    }
+    expect(trailingContent).toEqual([]);
+    expect(screen.queryByText(forbiddenText)).toBeNull();
+
+    const accessTrigger = screen.getByRole("button", { name: /^Access:/ });
+    if (expectAccessDisabled) {
+      expect(accessTrigger).toBeDisabled();
+    } else {
+      expect(accessTrigger).toBeEnabled();
+    }
+  });
 });

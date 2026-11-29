@@ -18055,23 +18055,11 @@ function useComposerController(props: ComposerProps) {
             {formatAgentChangeStatus(props.thread.agentChange)}
           </p>
         ) : null}
-        {!props.skillError && props.skillLoading ? (
-          <p className="composer__meta">Loading skills…</p>
-        ) : null}
-        {props.updatingExecutionMode ? (
-          <p className="composer__meta">
-            Switching to {formatExecutionModeLabel(props.updatingExecutionMode)}…
-          </p>
-        ) : null}
         {props.disabled && backend?.available === false && !backend.discoveryPending ? (
           <p className="composer__meta">
             {props.launchpad
               ? "This backend is unavailable right now. Your draft stays here until send is available again."
               : "This thread's backend is unavailable right now. You can keep drafting, but send is unavailable."}
-          </p>
-        ) : !props.pendingRequestActive && props.pendingUserInputActive ? (
-          <p className="composer__meta">
-            Waiting for input before this turn can continue.
           </p>
         ) : null}
         </form>
