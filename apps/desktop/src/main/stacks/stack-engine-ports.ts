@@ -92,17 +92,25 @@ export function stackRecoveryGitRunner(commonDir: string): GitRunner & {
       worktrees.set(cwd, observed);
     }
     const { root, identity } = await observed;
-    const replaysFiles = args[0] === "read-tree" && !args.includes("--dry-run");
-    const beforeSpawn = replaysFiles ? async () => {
+    if (args[0] !== "read-tree" || args.includes("--dry-run")) {
+      return await runGitCommand(commonDir, ["-C", root, "--git-dir=.git", ...args], { input, env });
+    }
+
+    const requireSameWorktree = async () => {
       const current = await readRecoveryWorktree(cwd).catch(() => undefined);
       if (!current || relative(root, current.root) !== "" || current.identity !== identity) {
-        throw new StackCatalogError("stale_plan", `The recovery worktree at ${cwd} changed before replay.`);
+        throw new StackCatalogError("stale_plan", `The recovery worktree at ${cwd} changed during replay.`);
       }
-    } : undefined;
-    // Git must still resolve the checkout's own marker at execution. A
-    // replacement directory without a marker cannot inherit the old index.
-    const worktreeArgs = ["-C", root, "--git-dir=.git", ...(replaysFiles ? ["--work-tree=."] : []), ...args];
-    return await runGitCommand(commonDir, worktreeArgs, { input, env, beforeSpawn });
+    };
+    // Anchor both of Git's relative paths to the directory the OS enters at
+    // launch. A wrapper can run after the guard and before Git interprets -C.
+    const result = await runGitCommand(root, ["--git-dir=.git", "--work-tree=.", ...args], {
+      input, env, useProcessCwd: true, beforeSpawn: requireSameWorktree,
+    });
+    // A move can leave the replay in the original checkout. Keep the journal
+    // until that checkout is available at the recorded path for verification.
+    await requireSameWorktree();
+    return result;
   };
   return {
     run: (cwd, args, opts) => stackGitResult(() => run(cwd, args, undefined, opts?.stdin)),

@@ -1,5 +1,5 @@
 import { renameSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import fc from "fast-check";
@@ -294,7 +294,7 @@ it.skipIf(process.platform === "win32").each([
 
 const restackCases = process.platform === "win32"
   ? ["nested directory"] as const
-  : ["nested directory", "line break", "replaced checkout", "copied Git marker"] as const;
+  : ["nested directory", "line break", "replaced checkout", "copied Git marker", "late copied Git marker"] as const;
 
 it.each(restackCases)("recovers a committed restack with $0", async (scenario) => {
   const sandbox = await sandboxWithPackagedGit();
@@ -333,9 +333,9 @@ it.each(restackCases)("recovers a committed restack with $0", async (scenario) =
   const nested = path.join(linked, "nested");
   await mkdir(nested);
 
-  if (scenario === "replaced checkout" || scenario === "copied Git marker") {
+  if (scenario === "replaced checkout" || scenario === "copied Git marker" || scenario === "late copied Git marker") {
     const moved = path.join(sandbox, "moved");
-    if (scenario === "replaced checkout") {
+    if (scenario !== "copied Git marker") {
       // Swap the directory inside the wrapper, after the host's spawn guard.
       const wrapper = path.join(sandbox, "replace-at-read-tree");
       const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
@@ -344,6 +344,9 @@ it.each(restackCases)("recovers a committed restack with $0", async (scenario) =
         "for arg do",
         `  if [ "$arg" = read-tree ]; then`,
         `    mv ${quote(linked)} ${quote(moved)} && mkdir ${quote(linked)} || exit 1`,
+        ...(scenario === "late copied Git marker" ? [
+          `    cp ${quote(path.join(moved, ".git"))} ${quote(path.join(linked, ".git"))} || exit 1`,
+        ] : []),
         "    break",
         "  fi",
         "done",
@@ -355,8 +358,10 @@ it.each(restackCases)("recovers a committed restack with $0", async (scenario) =
       // A copied marker is still valid Git syntax. The spawn guard must
       // compare the checkout's identity before asking Git to use it.
       const original = gitExecutable.runGitCommand;
+      let replaced = false;
       const command = vi.spyOn(gitExecutable, "runGitCommand").mockImplementation(async (cwd, args, options) => {
-        if (args.includes("read-tree")) {
+        if (args.includes("read-tree") && !replaced) {
+          replaced = true;
           await rename(linked, moved);
           await mkdir(linked);
           await writeFile(path.join(linked, ".git"), await readFile(path.join(moved, ".git")));
@@ -369,10 +374,25 @@ it.each(restackCases)("recovers a committed restack with $0", async (scenario) =
     const originalIndex = await readFile(index);
     const errors = await new StackOperationsService().resumeInterrupted([primary], registry);
     expect(await readFile(path.join(moved, "layer.txt"), "utf8")).toBe("layer.txt");
-    await expect(readFile(path.join(linked, "trunk.txt"))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await readdir(linked)).toEqual(scenario === "replaced checkout" ? [] : [".git"]);
     expect(errors).toHaveLength(1);
     expect(await store.hasJournal(commonDir)).toBe(true);
-    expect(await readFile(index)).toEqual(originalIndex);
+    const movedTrunk = await readFile(path.join(moved, "trunk.txt"), "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    const indexRemained = (await readFile(index)).equals(originalIndex);
+    if (scenario === "copied Git marker") expect(indexRemained).toBe(true);
+    expect(movedTrunk).toBe(indexRemained ? undefined : "trunk.txt");
+
+    // A late move may finish the replay in the original checkout. Its
+    // journal is still needed to reconcile after the checkout is restored.
+    await rename(linked, path.join(sandbox, "replacement"));
+    await rename(moved, linked);
+    process.env.PWRAGENT_GIT_PATH = bundledGitExecutable();
+    expect(await new StackOperationsService().resumeInterrupted([primary], registry)).toEqual([]);
+    expect(await store.hasJournal(commonDir)).toBe(false);
+    expect(await readFile(path.join(linked, "trunk.txt"), "utf8")).toBe("trunk.txt");
     return;
   }
 

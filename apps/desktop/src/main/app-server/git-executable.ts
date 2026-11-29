@@ -32,6 +32,8 @@ export async function runGitCommand(
     maxBuffer?: number;
     signal?: AbortSignal;
     input?: string;
+    /** Bind relative Git paths to the working directory chosen when the child starts. */
+    useProcessCwd?: boolean;
     beforeSpawn?: (executable: string, env: NodeJS.ProcessEnv) => void | Promise<void>;
     purpose?: GitSubprocessPurpose;
     stackCheckoutSource?: StackCheckoutSource;
@@ -47,14 +49,15 @@ export async function runGitCommand(
   const admission = options.beforeSpawn?.(git, env);
   if (admission) await admission;
   options.signal?.throwIfAborted();
-  const gitArgs = ["-C", cwd, ...args];
+  const gitArgs = options.useProcessCwd ? args : ["-C", cwd, ...args];
+  const childCwd = options.useProcessCwd ? cwd : os.tmpdir();
   const windowsJobLaunch =
     process.platform === "win32" && options.ownProcessTree
       ? wrapCommandInWindowsJob({
           args: gitArgs,
           command: git,
           env,
-          cwd: os.tmpdir(),
+          cwd: childCwd,
           keepDrainEvidenceOnStop: true,
           compiledLauncher: options.purpose && COMPILED_WINDOWS_JOB_PURPOSES.has(options.purpose)
             ? windowsJobLauncherPath() : undefined,
@@ -72,6 +75,7 @@ export async function runGitCommand(
     if (options.ownProcessTree) {
       const result = await runOwnedGitProcess({
         launch,
+        cwd: childCwd,
         windowsJob: windowsJobLaunch,
         input: options.input,
         maxBuffer: options.maxBuffer ?? 1024 * 1024 * 10,
@@ -84,7 +88,7 @@ export async function runGitCommand(
     const execution = execFile(launch.command, launch.args, {
       encoding: "utf8",
       env: launch.env,
-      cwd: os.tmpdir(),
+      cwd: childCwd,
       windowsHide: true,
       timeout: options.timeout ?? 120_000,
       maxBuffer: options.maxBuffer ?? 1024 * 1024 * 10,
@@ -118,6 +122,7 @@ export async function runGitCommand(
  */
 async function runOwnedGitProcess(params: {
   launch: { command: string; args: string[]; env: NodeJS.ProcessEnv };
+  cwd: string;
   windowsJob?: ReturnType<typeof wrapCommandInWindowsJob>;
   input?: string;
   maxBuffer: number;
@@ -128,7 +133,7 @@ async function runOwnedGitProcess(params: {
   const cmd = [launch.command, ...launch.args].join(" ");
   const child = spawn(launch.command, launch.args, {
     env: launch.env,
-    cwd: os.tmpdir(),
+    cwd: params.cwd,
     windowsHide: true,
     detached: process.platform !== "win32",
     stdio: ["pipe", "pipe", "pipe"],
