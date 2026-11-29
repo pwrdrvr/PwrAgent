@@ -94,7 +94,11 @@ type AcpStdioConnection = {
   line: AcpLineStdioTransport;
   rpc: JsonRpcConnection;
   ready: Promise<void>;
-  inFlightIdsByMethod: Map<string, JsonRpcId[]>;
+  captureOutboundRequestId: <T>(
+    method: string,
+    onId: (id: JsonRpcId) => void,
+    invoke: () => T,
+  ) => T;
 };
 
 export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
@@ -131,26 +135,18 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
     });
     const preservePromptHandoffs = options.launchDescriptor.backendId === "acp:antigravity";
     let responseBarrier: Promise<void> | undefined;
-    const inFlightIdsByMethod = new Map<string, JsonRpcId[]>();
-    const trackFrameId = (event: JsonRpcObserverEvent): void => {
-      const id = event.envelope.id;
-      if (id == null) return;
-      if (event.direction === "outbound" && typeof event.envelope.method === "string") {
-        const queue = inFlightIdsByMethod.get(event.envelope.method) ?? [];
-        queue.push(id);
-        inFlightIdsByMethod.set(event.envelope.method, queue);
-      } else if (
-        event.direction === "inbound"
-        && (Object.hasOwn(event.envelope, "result") || Object.hasOwn(event.envelope, "error"))
-      ) {
-        for (const [methodName, queue] of inFlightIdsByMethod) {
-          const index = queue.indexOf(id);
-          if (index !== -1) {
-            queue.splice(index, 1);
-            if (queue.length === 0) inFlightIdsByMethod.delete(methodName);
-            break;
-          }
-        }
+    let activeOutboundCapture: { method: string; onId: (id: JsonRpcId) => void } | undefined;
+    const captureOutboundRequestId = <T>(
+      method: string,
+      onId: (id: JsonRpcId) => void,
+      invoke: () => T,
+    ): T => {
+      const previous = activeOutboundCapture;
+      activeOutboundCapture = { method, onId };
+      try {
+        return invoke();
+      } finally {
+        activeOutboundCapture = previous;
       }
     };
     // A response from an asynchronous agent request belongs to the child
@@ -160,7 +156,16 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
       options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
       {
         onMessage: async (event) => {
-          trackFrameId(event);
+          if (
+            activeOutboundCapture
+            && event.direction === "outbound"
+            && event.envelope.id != null
+            && event.envelope.method === activeOutboundCapture.method
+          ) {
+            const capture = activeOutboundCapture;
+            activeOutboundCapture = undefined;
+            capture.onId(event.envelope.id);
+          }
           if (!preservePromptHandoffs || event.direction !== "inbound") {
             return await line.observe(event);
           }
@@ -210,7 +215,7 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
       line,
       rpc,
       ready: Promise.resolve().then(() => rpc.connect()),
-      inFlightIdsByMethod,
+      captureOutboundRequestId,
     };
   }
 
@@ -243,24 +248,26 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
     params?: Record<string, unknown>,
     timeoutMs?: number,
   ): Promise<unknown> {
-    const { line, rpc, inFlightIdsByMethod } = await this.connectToChild();
+    const { line, rpc, captureOutboundRequestId } = await this.connectToChild();
     line.assertOpen();
+    let requestId: JsonRpcId | undefined;
     try {
-      return await rpc.request(method, params, timeoutMs);
+      const pending = captureOutboundRequestId(
+        method,
+        (id) => {
+          requestId = id;
+        },
+        () => rpc.request(method, params, timeoutMs),
+      );
+      return await pending;
     } catch (error) {
       if (
         !line.stopped
+        && requestId !== undefined
         && error instanceof Error
         && error.message.startsWith("json-rpc timeout:")
       ) {
-        const queue = inFlightIdsByMethod.get(method);
-        const requestId = queue?.shift();
-        if (queue && queue.length === 0) {
-          inFlightIdsByMethod.delete(method);
-        }
-        if (requestId !== undefined) {
-          void line.notify("$/cancel_request", { requestId }).catch(() => undefined);
-        }
+        void line.notify("$/cancel_request", { requestId }).catch(() => undefined);
       }
       throw error;
     }

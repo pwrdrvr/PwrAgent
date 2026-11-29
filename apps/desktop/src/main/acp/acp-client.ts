@@ -3330,7 +3330,9 @@ export class AcpAgentClient {
       update,
       receivedAt: loadReplayTimestamp ?? receivedAt,
       deferTurnCompletion:
-        (updateKind === "turn_finished" || updateKind === "turn_completed")
+        (updateKind === "turn_finished"
+          || updateKind === "turn_completed"
+          || v2State?.state === "idle")
         && activeTurn !== undefined,
     } satisfies AcpSessionUpdate);
     const shouldTrackAssistantTextUpdate =
@@ -3523,9 +3525,14 @@ export class AcpAgentClient {
     approvalPolicy?: "default" | "deny-all";
     workspaceRoots: string[];
   } {
-    const appSessionId = protocolSessionId
-      ? this.appSessionIdFor(protocolSessionId)
-      : [...this.agentSessionIdsByAppSessionId.keys()][0];
+    let appSessionId: string | undefined;
+    if (protocolSessionId) {
+      appSessionId = this.appSessionIdFor(protocolSessionId);
+    } else if (this.agentSessionIdsByAppSessionId.size === 1) {
+      appSessionId = [...this.agentSessionIdsByAppSessionId.keys()][0];
+    } else if (this.agentSessionIdsByAppSessionId.size > 1) {
+      throw new Error("ACP client request omitted sessionId while multiple sessions are active");
+    }
     if (!appSessionId) {
       throw new Error("ACP client request has no active session context");
     }
@@ -3560,6 +3567,12 @@ export class AcpAgentClient {
         workspaceRoots,
       });
       this.sessionFsHandlers.set(sessionId, handler);
+    } else {
+      handler.configure({
+        executionMode,
+        approvalPolicy,
+        workspaceRoots,
+      });
     }
     return handler;
   }
@@ -4834,6 +4847,10 @@ export class AcpAgentClient {
       let v2Waiter: PromiseWithResolvers<Record<string, unknown>> | undefined;
       if (this.protocolGeneration === ACP_PROTOCOL_VERSION_V2) {
         v2Waiter = Promise.withResolvers<Record<string, unknown>>();
+        // Prevent unhandledRejection if disconnect, dispose(), or an error
+        // state_update rejects v2Waiter before `await v2Waiter.promise` runs
+        // (or if `session/prompt` rejects or returns `stopReason` directly).
+        v2Waiter.promise.catch(() => undefined);
         this.v2PromptWaiters.set(params.sessionId, v2Waiter);
       }
       let result: unknown;
@@ -4860,16 +4877,17 @@ export class AcpAgentClient {
         if (v2Waiter) {
           const resultRecord = asRecord(result);
           if (typeof resultRecord?.stopReason === "string") {
-            this.v2PromptWaiters.delete(params.sessionId);
+            if (this.v2PromptWaiters.get(params.sessionId) === v2Waiter) {
+              this.v2PromptWaiters.delete(params.sessionId);
+            }
           } else {
             result = await v2Waiter.promise;
           }
         }
-      } catch (error) {
+      } finally {
         if (v2Waiter && this.v2PromptWaiters.get(params.sessionId) === v2Waiter) {
           this.v2PromptWaiters.delete(params.sessionId);
         }
-        throw error;
       }
       // Terminal validation decides whether to save this candidate receipt.
       if ((sendInstructions || sendOrientation) && activeTurn && !activeTurn.compacted) {

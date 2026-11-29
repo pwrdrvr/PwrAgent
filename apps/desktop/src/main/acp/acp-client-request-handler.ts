@@ -151,11 +151,31 @@ export class AcpClientRequestHandler {
   private readonly maxReadBytes: number;
   private readonly maxWriteBytes: number;
   private readonly maxChangedPaths: number;
+  private executionMode: ThreadExecutionMode;
+  private approvalPolicy: "default" | "deny-all" | undefined;
+  private workspaceRoots: string[];
 
-  constructor(private readonly options: AcpClientRequestHandlerOptions) {
+  constructor(options: AcpClientRequestHandlerOptions) {
+    this.executionMode = options.executionMode;
+    this.approvalPolicy = options.approvalPolicy;
+    this.workspaceRoots = [...options.workspaceRoots];
     this.maxReadBytes = options.maxReadBytes ?? DEFAULT_ACP_FS_MAX_READ_BYTES;
     this.maxWriteBytes = options.maxWriteBytes ?? DEFAULT_ACP_FS_MAX_WRITE_BYTES;
     this.maxChangedPaths = options.maxChangedPaths ?? DEFAULT_ACP_FS_MAX_CHANGED_PATHS;
+  }
+
+  /**
+   * Update mutable per-session policy and workspace roots while preserving
+   * accumulated `changedPaths` tracking.
+   */
+  configure(policy: {
+    executionMode: ThreadExecutionMode;
+    approvalPolicy?: "default" | "deny-all";
+    workspaceRoots: readonly string[];
+  }): void {
+    this.executionMode = policy.executionMode;
+    this.approvalPolicy = policy.approvalPolicy;
+    this.workspaceRoots = [...policy.workspaceRoots];
   }
 
   get changedPathCount(): number {
@@ -171,10 +191,10 @@ export class AcpClientRequestHandler {
     line?: number | null;
     limit?: number | null;
   }): Promise<AcpClientRequestResult> {
-    if (this.options.approvalPolicy === "deny-all") {
+    if (this.approvalPolicy === "deny-all") {
       return { outcome: "denied", reason: "policy-deny-all" };
     }
-    const resolved = resolveCanonicalWorkspacePath(request.path, this.options.workspaceRoots);
+    const resolved = resolveCanonicalWorkspacePath(request.path, this.workspaceRoots);
     if (!resolved.allowed) {
       return { outcome: "denied", reason: resolved.reason };
     }
@@ -238,10 +258,10 @@ export class AcpClientRequestHandler {
     content: string;
     approved?: boolean;
   }): Promise<AcpClientRequestResult> {
-    if (this.options.approvalPolicy === "deny-all") {
+    if (this.approvalPolicy === "deny-all") {
       return { outcome: "denied", reason: "policy-deny-all" };
     }
-    const resolved = resolveCanonicalWorkspacePath(request.path, this.options.workspaceRoots);
+    const resolved = resolveCanonicalWorkspacePath(request.path, this.workspaceRoots);
     if (!resolved.allowed) {
       return { outcome: "denied", reason: resolved.reason };
     }
@@ -254,7 +274,7 @@ export class AcpClientRequestHandler {
     ) {
       return { outcome: "denied", reason: "changed-path-limit-exceeded" };
     }
-    if (this.options.executionMode !== "full-access" && request.approved !== true) {
+    if (this.executionMode !== "full-access" && request.approved !== true) {
       return { outcome: "permission-required", reason: "write-requires-approval" };
     }
 
@@ -264,7 +284,7 @@ export class AcpClientRequestHandler {
     // cannot redirect the actual write outside workspace roots.
     const verified = resolveCanonicalWorkspacePath(
       resolved.canonicalPath,
-      this.options.workspaceRoots,
+      this.workspaceRoots,
     );
     if (!verified.allowed) {
       return { outcome: "denied", reason: verified.reason };
@@ -279,10 +299,10 @@ export class AcpClientRequestHandler {
     command: string;
     approved?: boolean;
   }): Promise<AcpClientRequestResult> {
-    if (this.options.approvalPolicy === "deny-all") {
+    if (this.approvalPolicy === "deny-all") {
       return { outcome: "denied", reason: "policy-deny-all" };
     }
-    const resolved = resolveCanonicalWorkspacePath(request.cwd, this.options.workspaceRoots);
+    const resolved = resolveCanonicalWorkspacePath(request.cwd, this.workspaceRoots);
     if (!resolved.allowed) {
       return {
         outcome: "denied",
@@ -291,7 +311,7 @@ export class AcpClientRequestHandler {
           : resolved.reason,
       };
     }
-    if (this.options.executionMode !== "full-access" && request.approved !== true) {
+    if (this.executionMode !== "full-access" && request.approved !== true) {
       return {
         outcome: "permission-required",
         reason: "terminal-requires-approval",

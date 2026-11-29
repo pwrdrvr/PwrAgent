@@ -64,6 +64,20 @@ describe("ACP client hosts and normalizer properties", () => {
     );
   });
 
+  it("AcpBoundedUtf8Buffer does not mark exact-fit single chunks as truncated", () => {
+    const exactUtf8 = new AcpBoundedUtf8Buffer(9);
+    exactUtf8.append("日本語");
+    expect(exactUtf8.readText()).toEqual({ output: "日本語", truncated: false });
+
+    const exactAscii = new AcpBoundedUtf8Buffer(16);
+    exactAscii.append("line-1234567890\n");
+    expect(exactAscii.readText()).toEqual({ output: "line-1234567890\n", truncated: false });
+
+    // A second exact-fit chunk overwrites earlier bytes and must mark truncated.
+    exactUtf8.append("日本語");
+    expect(exactUtf8.readText()).toEqual({ output: "日本語", truncated: true });
+  });
+
   it("resolveCanonicalWorkspacePath blocks traversal and symlink escapes outside workspace roots", () => {
     const safeSegment = fc.stringMatching(/^[a-z0-9_-]{1,8}$/);
     fc.assert(

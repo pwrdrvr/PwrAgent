@@ -32,6 +32,7 @@ export type AcpTerminalOutputSnapshot = {
 export type AcpClientTerminalChildProcess = OwnedChildProcess & {
   stdout: Readable | null;
   stderr: Readable | null;
+  on(event: "exit", listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown;
 };
 
 export type AcpClientTerminalSpawn = (
@@ -74,9 +75,12 @@ export class AcpBoundedUtf8Buffer {
     }
     const previousBytes = this.totalBytes;
     if (buffer.length >= this.byteLimit) {
+      const droppedBytes = buffer.length > this.byteLimit || previousBytes > 0;
       this.chunks = [buffer.subarray(buffer.length - this.byteLimit)];
       this.totalBytes = this.chunks[0]!.length;
-      this._truncated = true;
+      if (droppedBytes) {
+        this._truncated = true;
+      }
       return this.totalBytes - previousBytes;
     }
     this.chunks.push(buffer);
@@ -250,6 +254,9 @@ export class AcpClientTerminalHost {
     this.terminals.set(terminalId, record);
 
     const onData = (chunk: Buffer | string): void => {
+      if (!this.terminals.has(record.terminalId)) {
+        return;
+      }
       const delta = record.buffer.append(chunk);
       this.globalRetainedBytes = Math.max(0, this.globalRetainedBytes + delta);
       this.enforceGlobalOutputBudget(record.terminalId);
@@ -262,17 +269,31 @@ export class AcpClientTerminalHost {
     const settleExit = (exitCode: number | null, signal: string | null): void => {
       if (settled) return;
       settled = true;
-      const drainGrace = new Promise<void>((resolve) => setTimeout(resolve, OUTPUT_DRAIN_GRACE_MS));
-      void Promise.race([Promise.all([stdoutDone, stderrDone]), drainGrace]).then(() => {
-        const status: AcpTerminalExitStatus = { exitCode, signal };
-        record.exitStatus = status;
-        exitDeferred.resolve(status);
+      let drainTimer: ReturnType<typeof setTimeout> | undefined;
+      const drainGrace = new Promise<void>((resolve) => {
+        drainTimer = setTimeout(resolve, OUTPUT_DRAIN_GRACE_MS);
+        drainTimer.unref?.();
       });
+      void Promise.race([Promise.all([stdoutDone, stderrDone]), drainGrace])
+        .finally(() => {
+          if (drainTimer !== undefined) {
+            clearTimeout(drainTimer);
+            drainTimer = undefined;
+          }
+        })
+        .then(() => {
+          const status: AcpTerminalExitStatus = { exitCode, signal };
+          record.exitStatus = status;
+          exitDeferred.resolve(status);
+        });
     };
 
     child.on("error", (error) => {
       onData(Buffer.from(`${error.message}\n`, "utf8"));
       settleExit(1, null);
+    });
+    child.on("exit", (code, signal) => {
+      settleExit(code, signal);
     });
     child.on("close", () => {
       settleExit(child.exitCode, child.signalCode);
@@ -353,8 +374,9 @@ export class AcpClientTerminalHost {
           forceTimeoutMs: KILL_FORCE_TIMEOUT_MS,
         }).catch(() => undefined);
       }
-      this.globalRetainedBytes = Math.max(0, this.globalRetainedBytes - record.buffer.byteLength);
-      this.terminals.delete(record.terminalId);
+      if (this.terminals.delete(record.terminalId)) {
+        this.globalRetainedBytes = Math.max(0, this.globalRetainedBytes - record.buffer.byteLength);
+      }
     }));
   }
 
@@ -394,8 +416,9 @@ export class AcpClientTerminalHost {
     while (released.length > this.maxRetainedTerminals) {
       const oldest = released.shift();
       if (!oldest) break;
-      this.globalRetainedBytes = Math.max(0, this.globalRetainedBytes - oldest.buffer.byteLength);
-      this.terminals.delete(oldest.terminalId);
+      if (this.terminals.delete(oldest.terminalId)) {
+        this.globalRetainedBytes = Math.max(0, this.globalRetainedBytes - oldest.buffer.byteLength);
+      }
     }
   }
 

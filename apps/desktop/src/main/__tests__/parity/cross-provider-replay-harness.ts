@@ -35,6 +35,7 @@ export type ThreadReplayGrammarViolation = {
 
 export type CanonicalParityProjection = {
   threadStatus: AppServerThreadReplay["threadStatus"];
+  turnStatuses: AppServerThreadTurnStatus[];
   messages: Array<{ role: "user" | "assistant"; text: string }>;
   lastUserMessage?: string;
   lastAssistantMessage?: string;
@@ -222,9 +223,13 @@ export function checkThreadReplayGrammar(
 export function canonicalizeReplayForParity(
   replay: AppServerThreadReplay,
 ): CanonicalParityProjection {
+  const turnStatusById = new Map<string, AppServerThreadTurnStatus>();
   const activityStatuses: string[] = [];
   const planSteps: Array<{ step: string; status: string }> = [];
   for (const entry of replay.entries) {
+    if (entry.turn?.status) {
+      turnStatusById.set(entry.turn.id, entry.turn.status);
+    }
     if (entry.type === "activity") {
       activityStatuses.push(entry.status ?? "completed");
     } else if (entry.type === "plan") {
@@ -235,6 +240,7 @@ export function canonicalizeReplayForParity(
   }
   return {
     threadStatus: replay.threadStatus,
+    turnStatuses: [...turnStatusById.values()],
     messages: replay.messages.map((message) => ({
       role: message.role,
       text: message.text.trim(),

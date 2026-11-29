@@ -14,6 +14,7 @@ import { AcpMcpBridge } from "../acp/acp-mcp-bridge";
 import {
   isV2InitializeResponse,
   parseAcpInitializeResponse,
+  shouldFallbackToV1Initialize,
   validateAcpElicitationUrl,
 } from "../acp/acp-protocol-schemas";
 import { AcpRegistryService, normalizeRegistry } from "../acp/acp-registry-service";
@@ -45,7 +46,12 @@ function createFakeChildProcess(options: {
   exitCode?: number | null;
   signalCode?: NodeJS.Signals | null;
   autoClose?: boolean;
-} = {}): AcpClientTerminalChildProcess & { finish: (code?: number | null, signal?: NodeJS.Signals | null) => void } {
+} = {}): AcpClientTerminalChildProcess & {
+  stdout: PassThrough;
+  stderr: PassThrough;
+  emit: EventEmitter["emit"];
+  finish: (code?: number | null, signal?: NodeJS.Signals | null) => void;
+} {
   const emitter = new EventEmitter();
   const stdout = new PassThrough();
   const stderr = new PassThrough();
@@ -745,5 +751,456 @@ describe("ACP MCP-over-ACP bridge, core RPCs, URL elicitation, dialects & allowl
     expect(evaluated.find((a) => a.id === "opencode")?.installable).toBe(true);
     expect(evaluated.find((a) => a.id === "github-copilot-cli")?.installable).toBe(true);
     expect(evaluated.find((a) => a.id === "codex-acp")?.unavailableReason).toBe("banned");
+  });
+});
+
+describe("PR #4753 review finding regressions", () => {
+  it("refreshes cached FS handler executionMode, approvalPolicy, and workspaceRoots per call while preserving changedPaths", async () => {
+    const db = openInMemoryStateDb();
+    const store = new AcpSessionStore(db);
+    const extraDir = path.join(tempDir, "extra-root");
+    mkdirSync(extraDir, { recursive: true });
+    writeFileSync(path.join(workspaceDir, "hello.txt"), "initial", "utf8");
+    writeFileSync(path.join(extraDir, "extra.txt"), "extra-body", "utf8");
+
+    const transport = new FakeAcpAgentTransport();
+    const client = new AcpAgentClient({
+      backendId: "acp:test-fs-policy",
+      store,
+      transport,
+    });
+    await client.initialize();
+
+    const started = await client.startSession({
+      cwd: workspaceDir,
+      executionMode: "full-access",
+    });
+    const sessionId = started.sessionId;
+
+    // First call caches the session handler in full-access mode.
+    const readRes = await transport.emitRequest("fs/read_text_file", {
+      sessionId,
+      path: path.join(workspaceDir, "hello.txt"),
+    });
+    expect(readRes).toEqual({ content: "initial" });
+
+    // Writing in full-access works without approval and records changedPaths.
+    await transport.emitRequest("fs/write_text_file", {
+      sessionId,
+      path: path.join(workspaceDir, "first.txt"),
+      content: "one",
+    });
+
+    // Downgrade session to default (requires approval) without recreating client.
+    const existing = store.getSession("acp:test-fs-policy", sessionId)!;
+    store.upsertSession({
+      ...existing,
+      executionMode: "default",
+      approvalPolicy: undefined,
+    });
+    await expect(
+      transport.emitRequest("fs/write_text_file", {
+        sessionId,
+        path: path.join(workspaceDir, "second.txt"),
+        content: "two",
+      }),
+    ).rejects.toThrow(/write-requires-approval/);
+
+    // Downgrade session to deny-all; even reads must now be denied.
+    store.upsertSession({
+      ...existing,
+      executionMode: "default",
+      approvalPolicy: "deny-all",
+    });
+    await expect(
+      transport.emitRequest("fs/read_text_file", {
+        sessionId,
+        path: path.join(workspaceDir, "hello.txt"),
+      }),
+    ).rejects.toThrow(/policy-deny-all/);
+
+    // Verify configure() updates workspaceRoots while preserving changedPaths.
+    const handler = new AcpClientRequestHandler({
+      executionMode: "full-access",
+      workspaceRoots: [workspaceDir],
+      maxChangedPaths: 1,
+    });
+    expect((await handler.writeTextFile({ path: path.join(workspaceDir, "a.txt"), content: "a" })).outcome).toBe("allowed");
+    handler.configure({
+      executionMode: "full-access",
+      approvalPolicy: "default",
+      workspaceRoots: [workspaceDir, extraDir],
+    });
+    expect((await handler.readTextFile({ path: path.join(extraDir, "extra.txt") })).outcome).toBe("allowed");
+    expect(handler.changedPathCount).toBe(1);
+    expect((await handler.writeTextFile({ path: path.join(extraDir, "b.txt"), content: "b" })).outcome).toBe("denied");
+
+    await client.dispose();
+    db.close();
+  });
+
+  it("extracts JsonRpcConnection error codes from plain Error messages for v1 initialize fallback", async () => {
+    expect(
+      shouldFallbackToV1Initialize(
+        new Error('json-rpc error (-32602): invalid params: unknown field `capabilities`'),
+      ),
+    ).toBe(true);
+    expect(
+      shouldFallbackToV1Initialize(
+        new Error("json-rpc error (-32002): unsupported version"),
+      ),
+    ).toBe(true);
+    expect(
+      shouldFallbackToV1Initialize(
+        new Error("json-rpc error (-32603): internal server error"),
+      ),
+    ).toBe(false);
+
+    const db = openInMemoryStateDb();
+    const store = new AcpSessionStore(db);
+    const transport = new FakeAcpAgentTransport();
+    const origRequest = transport.request.bind(transport);
+    let initAttempts = 0;
+    vi.spyOn(transport, "request").mockImplementation(async (method, params, timeoutMs) => {
+      if (method === "initialize") {
+        initAttempts += 1;
+        if (params?.protocolVersion === 2) {
+          throw new Error('json-rpc error (-32602): invalid params: unknown field `capabilities`');
+        }
+        return {
+          protocolVersion: 1,
+          agentInfo: { name: "Strict v1 Agent", version: "1.0.0" },
+          agentCapabilities: { loadSession: true },
+        };
+      }
+      return await origRequest(method, params, timeoutMs);
+    });
+
+    const client = new AcpAgentClient({
+      backendId: "acp:strict-v1",
+      store,
+      transport,
+    });
+    await client.initialize();
+    expect(initAttempts).toBe(2);
+    expect(client.getProtocolGeneration()).toBe(1);
+    await client.dispose();
+    db.close();
+  });
+
+  it("attaches rejection handling to v2PromptWaiters and defers live v2 state_update idle completion", async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const db = openInMemoryStateDb();
+      const store = new AcpSessionStore(db);
+      const transport = new FakeAcpAgentTransport({
+        initialize: {
+          protocolVersion: 2,
+          info: { name: "V2 Early Error Agent", version: "2.0.0" },
+          capabilities: { session: {} },
+        },
+      });
+      const promptDeferred = Promise.withResolvers<Record<string, unknown>>();
+      const origRequest = transport.request.bind(transport);
+      vi.spyOn(transport, "request").mockImplementation(async (method, params, timeoutMs) => {
+        if (method === "session/prompt") {
+          return await promptDeferred.promise;
+        }
+        return await origRequest(method, params, timeoutMs);
+      });
+
+      const client = new AcpAgentClient({
+        backendId: "acp:v2-early-error",
+        store,
+        transport,
+      });
+      await client.initialize();
+      const started = await client.startSession({ cwd: workspaceDir, executionMode: "default" });
+      const sessionId = started.sessionId;
+
+      const promptPromise = client.prompt({
+        sessionId,
+        prompt: "Trigger early state_update error",
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      // Emit an idle error state_update BEFORE session/prompt resolves!
+      transport.emitSessionUpdate(sessionId, {
+        sessionUpdate: "state_update",
+        state: "idle",
+        error: { message: "upstream rate limit" },
+      });
+
+      // Flush microtasks so an unattached rejection would surface immediately.
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).toEqual([]);
+
+      // Normalizer must have deferred completion while activeTurn is still running.
+      const midRead = client.readReplay(sessionId);
+      expect(midRead.threadStatus).toBe("active");
+      expect(midRead.entries.filter((e) => e.id.startsWith("turn-failed:"))).toHaveLength(0);
+
+      // Now let session/prompt return its v2 ack so sendPrompt awaits v2Waiter and settles once.
+      promptDeferred.resolve({});
+      await expect(promptPromise).rejects.toThrow(/upstream rate limit/);
+
+      expect(unhandled).toEqual([]);
+      const finalRead = client.readReplay(sessionId);
+      expect(finalRead.threadStatus).toBe("idle");
+      expect(finalRead.entries.filter((e) => e.id.startsWith("turn-failed:"))).toHaveLength(1);
+      expect(finalRead.entries.find((e) => e.type === "message" && e.role === "user")?.turn?.status).toBe("failed");
+
+      await client.dispose();
+      db.close();
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+
+  it("rejects fs/* requests omitting sessionId when multiple sessions are active on one client", async () => {
+    const db = openInMemoryStateDb();
+    const store = new AcpSessionStore(db);
+    const ws1 = path.join(tempDir, "ws1");
+    const ws2 = path.join(tempDir, "ws2");
+    mkdirSync(ws1, { recursive: true });
+    mkdirSync(ws2, { recursive: true });
+    writeFileSync(path.join(ws1, "one.txt"), "from-ws1", "utf8");
+    writeFileSync(path.join(ws2, "two.txt"), "from-ws2", "utf8");
+
+    const transport = new FakeAcpAgentTransport();
+    const origRequest = transport.request.bind(transport);
+    let sessionSeq = 0;
+    vi.spyOn(transport, "request").mockImplementation(async (method, params, timeoutMs) => {
+      if (method === "session/new") {
+        return { sessionId: `multi-sess-${++sessionSeq}` };
+      }
+      return await origRequest(method, params, timeoutMs);
+    });
+    const client = new AcpAgentClient({
+      backendId: "acp:multi-session-fs",
+      store,
+      transport,
+    });
+    await client.initialize();
+
+    await client.startSession({ cwd: ws1, executionMode: "full-access" });
+    // Single session active: omitted sessionId resolves to that lone session.
+    const singleRes = await transport.emitRequest("fs/read_text_file", {
+      path: path.join(ws1, "one.txt"),
+    });
+    expect(singleRes).toEqual({ content: "from-ws1" });
+
+    // Start second distinct session: omitted sessionId must now be rejected.
+    const second = await client.startSession({ cwd: ws2, executionMode: "default" });
+    await expect(
+      transport.emitRequest("fs/read_text_file", {
+        path: path.join(ws1, "one.txt"),
+      }),
+    ).rejects.toThrow(/omitted sessionId while multiple sessions are active/);
+
+    // Explicit sessionId still resolves cleanly against the right workspace.
+    const explicitRes = await transport.emitRequest("fs/read_text_file", {
+      sessionId: second.sessionId,
+      path: path.join(ws2, "two.txt"),
+    });
+    expect(explicitRes).toEqual({ content: "from-ws2" });
+
+    await client.dispose();
+    db.close();
+  });
+
+  it("accepts JSON null for optional fields in initialize responses and does not infer v2 logout from authMethods", () => {
+    const parsedV2WithNulls = parseAcpInitializeResponse({
+      protocolVersion: 2,
+      info: { name: "Rust V2 Agent", title: null, version: "2.1.0" },
+      capabilities: {
+        session: { fork: {} },
+        auth: { logout: false },
+      },
+      agentInfo: null,
+      agentCapabilities: null,
+      authMethods: [
+        {
+          id: "api-key",
+          name: "API Key",
+          description: null,
+          type: null,
+          args: null,
+          env: null,
+          _meta: null,
+        },
+      ],
+      _meta: null,
+    });
+    expect(parsedV2WithNulls).toBeDefined();
+    expect(parsedV2WithNulls?.protocolGeneration).toBe(2);
+    expect(parsedV2WithNulls?.agentInfo).toEqual({ name: "Rust V2 Agent", version: "2.1.0" });
+    expect(parsedV2WithNulls?.authMethods).toHaveLength(1);
+    expect(parsedV2WithNulls?.authMethods[0]?.id).toBe("api-key");
+    // auth.logout must NOT be inferred from authMethods presence alone.
+    expect(parsedV2WithNulls?.agentCapabilities.auth?.logout).toBeUndefined();
+
+    // Explicit capabilities.auth.logout: {} advertises logout support.
+    const parsedV2WithLogout = parseAcpInitializeResponse({
+      protocolVersion: 2,
+      info: { name: "Rust V2 Agent", version: "2.1.0" },
+      capabilities: {
+        auth: { logout: {} },
+      },
+      authMethods: null,
+    });
+    expect(parsedV2WithLogout?.protocolGeneration).toBe(2);
+    expect(parsedV2WithLogout?.agentCapabilities.auth?.logout).toBe(true);
+  });
+
+  it("cancels the exact timed-out request ID on concurrent same-method calls and ignores prior non-timeout errors", async () => {
+    const sentFrames: Array<Record<string, unknown>> = [];
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let buffer = "";
+    stdin.on("data", (chunk: Buffer) => {
+      buffer += chunk.toString("utf8");
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const frame = JSON.parse(line) as Record<string, unknown>;
+        sentFrames.push(frame);
+        // Reject the very first request with a JSON-RPC error to verify it does
+        // not desynchronize subsequent cancellations.
+        if (frame.id === "rpc-1") {
+          stdout.write(
+            `${JSON.stringify({
+              jsonrpc: "2.0",
+              id: frame.id,
+              error: { code: -32602, message: "bad params" },
+            })}\n`,
+          );
+        }
+      }
+    });
+
+    const emitter = new EventEmitter();
+    const child = Object.assign(emitter, {
+      pid: 99_999_998,
+      exitCode: null as number | null,
+      signalCode: null as NodeJS.Signals | null,
+      stdin,
+      stdout,
+      stderr,
+      kill(): boolean {
+        emitter.emit("close", 0, null);
+        return true;
+      },
+    });
+
+    const transport = new AcpStdioJsonRpcTransport({
+      launchDescriptor: {
+        backendId: "acp:cancel-test",
+        registryId: "cancel-test",
+        distributionKind: "binary",
+        command: "fake-acp",
+        args: [],
+        env: {},
+      },
+      spawn: () => child,
+    });
+
+    // 1. Non-timeout JSON-RPC error on rpc-1
+    await expect(transport.request("session/prompt", { seq: 1 }, 5_000)).rejects.toThrow(
+      /bad params/,
+    );
+
+    // 2. Two concurrent same-method requests: rpc-2 (long timeout) and rpc-3 (short timeout)
+    const slowPromise = transport.request("session/prompt", { seq: 2 }, 5_000);
+    const fastPromise = transport.request("session/prompt", { seq: 3 }, 120);
+
+    await expect(fastPromise).rejects.toThrow(/json-rpc timeout/);
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    const cancelFrames = sentFrames.filter((f) => f.method === "$/cancel_request");
+    expect(cancelFrames).toHaveLength(1);
+    expect((cancelFrames[0]?.params as Record<string, unknown> | undefined)?.requestId).toBe(
+      "rpc-3",
+    );
+
+    // Now resolve rpc-2 cleanly to prove it was NOT cancelled.
+    stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id: "rpc-2", result: { ok: true } })}\n`);
+    await expect(slowPromise).resolves.toEqual({ ok: true });
+
+    await transport.close();
+  });
+
+  it("settles terminal exit on child exit even with open inherited stdio and ignores late chunks after disposal", async () => {
+    vi.useFakeTimers();
+    try {
+      let capturedChild: ReturnType<typeof createFakeChildProcess> | undefined;
+      const host = new AcpClientTerminalHost({
+        spawn: () => {
+          capturedChild = createFakeChildProcess({ autoClose: false });
+          return capturedChild;
+        },
+        maxGlobalRetainedBytes: 64,
+      });
+
+      const created = await host.createTerminal({
+        sessionId: "sess-inherited",
+        command: "sh",
+        args: ["-c", "sleep 10 &"],
+        cwd: workspaceDir,
+        executionMode: "full-access",
+        workspaceRoots: [workspaceDir],
+      });
+      expect(created.outcome).toBe("allowed");
+      if (created.outcome !== "allowed") return;
+
+      // Simulate main process exiting while a grandchild keeps stdout/stderr open
+      // (so "exit" fires, "close" does NOT fire, and streams stay open).
+      capturedChild!.stdout!.write("parent-out\n");
+      capturedChild!.exitCode = 0;
+      capturedChild!.emit("exit", 0, null);
+
+      const waitPromise = host.waitForExit({
+        sessionId: "sess-inherited",
+        terminalId: created.terminalId,
+      });
+      // Advance past OUTPUT_DRAIN_GRACE_MS (1000ms) -> must settle without hanging!
+      await vi.advanceTimersByTimeAsync(1_050);
+      await expect(waitPromise).resolves.toEqual({ exitCode: 0, signal: null });
+
+      // Dispose session, then emit a huge late chunk on the still-open stdout;
+      // globalRetainedBytes must NOT leak or cause subsequent terminals to get trimmed!
+      const leakedChild = capturedChild!;
+      await host.disposeSession("sess-inherited");
+      leakedChild.stdout!.write("X".repeat(128));
+
+      const created2 = await host.createTerminal({
+        sessionId: "sess-fresh",
+        command: "echo",
+        cwd: workspaceDir,
+        executionMode: "full-access",
+        workspaceRoots: [workspaceDir],
+      });
+      expect(created2.outcome).toBe("allowed");
+      if (created2.outcome !== "allowed") return;
+      capturedChild!.stdout!.write("fresh-output");
+      expect(
+        host.readOutput({ sessionId: "sess-fresh", terminalId: created2.terminalId }).output,
+      ).toBe("fresh-output");
+
+      // Closing stdout/stderr immediately clears the drain timer without leaking a 1s timer.
+      capturedChild!.finish(0, null);
+      await host.waitForExit({ sessionId: "sess-fresh", terminalId: created2.terminalId });
+      expect(vi.getTimerCount()).toBe(0);
+
+      await host.disposeAll();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

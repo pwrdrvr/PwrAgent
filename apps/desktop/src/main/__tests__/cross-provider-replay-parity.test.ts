@@ -38,6 +38,7 @@ type KnownDifferencesFile = {
 
 const COMPARED_FIELDS: readonly (keyof CanonicalParityProjection)[] = [
   "threadStatus",
+  "turnStatuses",
   "messages",
   "lastUserMessage",
   "lastAssistantMessage",
@@ -79,6 +80,13 @@ describe("cross-provider recorded NDJSON replay parity harness", () => {
       // Use Claude as the reference baseline for fields where Codex has a documented gap,
       // and check every provider against it so Codex/Claude/ACP v1/ACP v2 stay locked in sync.
       const baseline = projections.get("claude")!;
+      if (scenario === "interrupted-turn") {
+        expect(baseline.turnStatuses, "interrupted-turn baseline turnStatuses").toEqual([
+          "interrupted",
+        ]);
+      } else {
+        expect(baseline.turnStatuses, `${scenario} baseline turnStatuses`).toEqual(["completed"]);
+      }
       for (const provider of PROVIDERS) {
         const current = projections.get(provider)!;
         for (const field of COMPARED_FIELDS) {

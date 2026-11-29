@@ -347,12 +347,12 @@ function parseEnvMapOrList(
 }
 
 function parseOptionalMeta(record: Record<string, unknown>): Record<string, unknown> | undefined | null {
-  if (record._meta === undefined) return undefined;
+  if (record._meta == null) return undefined;
   return asRecord(record._meta) ?? null;
 }
 
 function parseOptionalMin1String(value: unknown): string | undefined | null {
-  if (value === undefined) return undefined;
+  if (value == null) return undefined;
   return isMin1String(value) ? value : null;
 }
 
@@ -364,39 +364,39 @@ function parseOptionalPositiveIntOrNull(value: unknown): number | null | undefin
 function parseAgentInfo(value: unknown): AcpRawAgentInfo | undefined {
   const record = asRecord(value);
   if (!record) return undefined;
-  if (record.name !== undefined && typeof record.name !== "string") return undefined;
-  if (record.title !== undefined && typeof record.title !== "string") return undefined;
-  if (record.version !== undefined && typeof record.version !== "string") return undefined;
+  if (record.name != null && typeof record.name !== "string") return undefined;
+  if (record.title != null && typeof record.title !== "string") return undefined;
+  if (record.version != null && typeof record.version !== "string") return undefined;
   return {
-    ...(record.name !== undefined ? { name: record.name } : {}),
-    ...(record.title !== undefined ? { title: record.title } : {}),
-    ...(record.version !== undefined ? { version: record.version } : {}),
+    ...(typeof record.name === "string" ? { name: record.name } : {}),
+    ...(typeof record.title === "string" ? { title: record.title } : {}),
+    ...(typeof record.version === "string" ? { version: record.version } : {}),
   };
 }
 
 function parseAuthMethod(value: unknown): AcpRawAuthMethod | undefined {
   const record = asRecord(value);
   if (!record) return undefined;
-  if (record.id !== undefined && !isMin1String(record.id)) return undefined;
-  if (record.methodId !== undefined && !isMin1String(record.methodId)) return undefined;
-  if (record.name !== undefined && typeof record.name !== "string") return undefined;
-  if (record.description !== undefined && typeof record.description !== "string") return undefined;
-  if (record.type !== undefined && typeof record.type !== "string") return undefined;
-  if (record.args !== undefined && !isStringArray(record.args)) return undefined;
+  if (record.id != null && !isMin1String(record.id)) return undefined;
+  if (record.methodId != null && !isMin1String(record.methodId)) return undefined;
+  if (record.name != null && typeof record.name !== "string") return undefined;
+  if (record.description != null && typeof record.description !== "string") return undefined;
+  if (record.type != null && typeof record.type !== "string") return undefined;
+  if (record.args != null && !isStringArray(record.args)) return undefined;
   let env: Record<string, string> | AcpRawEnvVariable[] | undefined;
-  if (record.env !== undefined) {
+  if (record.env != null) {
     env = parseEnvMapOrList(record.env);
     if (!env) return undefined;
   }
   const meta = parseOptionalMeta(record);
   if (meta === null) return undefined;
   return {
-    ...(record.id !== undefined ? { id: record.id } : {}),
-    ...(record.methodId !== undefined ? { methodId: record.methodId } : {}),
-    ...(record.name !== undefined ? { name: record.name } : {}),
-    ...(record.description !== undefined ? { description: record.description } : {}),
-    ...(record.type !== undefined ? { type: record.type } : {}),
-    ...(record.args !== undefined ? { args: record.args } : {}),
+    ...(typeof record.id === "string" ? { id: record.id } : {}),
+    ...(typeof record.methodId === "string" ? { methodId: record.methodId } : {}),
+    ...(typeof record.name === "string" ? { name: record.name } : {}),
+    ...(typeof record.description === "string" ? { description: record.description } : {}),
+    ...(typeof record.type === "string" ? { type: record.type } : {}),
+    ...(Array.isArray(record.args) ? { args: record.args } : {}),
     ...(env !== undefined ? { env } : {}),
     ...(meta !== undefined ? { _meta: meta } : {}),
   };
@@ -417,41 +417,56 @@ export const AcpInitializeResponseSchema: AcpSchema<AcpRawInitializeResponse> = 
   (value) => {
     const record = asRecord(value);
     if (!record) return undefined;
-    if (record.protocolVersion !== undefined && typeof record.protocolVersion !== "number") return undefined;
-    if (record.protocol_version !== undefined && typeof record.protocol_version !== "number") return undefined;
-    const info = record.info !== undefined ? parseAgentInfo(record.info) : undefined;
-    if (record.info !== undefined && !info) return undefined;
-    const capabilities = record.capabilities !== undefined ? asRecord(record.capabilities) : undefined;
-    if (record.capabilities !== undefined && !capabilities) return undefined;
-    const agentInfo = record.agentInfo !== undefined ? parseAgentInfo(record.agentInfo) : undefined;
-    if (record.agentInfo !== undefined && !agentInfo) return undefined;
-    const agentInfoSnake = record.agent_info !== undefined ? parseAgentInfo(record.agent_info) : undefined;
-    if (record.agent_info !== undefined && !agentInfoSnake) return undefined;
-    const agentCapabilities = record.agentCapabilities !== undefined ? asRecord(record.agentCapabilities) : undefined;
-    if (record.agentCapabilities !== undefined && !agentCapabilities) return undefined;
+    if (record.protocolVersion != null && typeof record.protocolVersion !== "number") return undefined;
+    if (record.protocol_version != null && typeof record.protocol_version !== "number") return undefined;
+    const info = record.info != null ? parseAgentInfo(record.info) : undefined;
+    if (record.info != null && !info) return undefined;
+    const capabilities = record.capabilities != null ? asRecord(record.capabilities) : undefined;
+    if (record.capabilities != null && !capabilities) return undefined;
+    const agentInfo = record.agentInfo != null ? parseAgentInfo(record.agentInfo) : undefined;
+    if (record.agentInfo != null && !agentInfo) return undefined;
+    const agentInfoSnake = record.agent_info != null ? parseAgentInfo(record.agent_info) : undefined;
+    if (record.agent_info != null && !agentInfoSnake) return undefined;
+    const agentCapabilities = record.agentCapabilities != null ? asRecord(record.agentCapabilities) : undefined;
+    if (record.agentCapabilities != null && !agentCapabilities) return undefined;
     const agentCapabilitiesSnake =
-      record.agent_capabilities !== undefined ? asRecord(record.agent_capabilities) : undefined;
-    if (record.agent_capabilities !== undefined && !agentCapabilitiesSnake) return undefined;
-    const authMethods = record.authMethods !== undefined ? parseAuthMethodArray(record.authMethods) : undefined;
-    if (record.authMethods !== undefined && !authMethods) return undefined;
-    const authMethodsSnake = record.auth_methods !== undefined ? parseAuthMethodArray(record.auth_methods) : undefined;
-    if (record.auth_methods !== undefined && !authMethodsSnake) return undefined;
+      record.agent_capabilities != null ? asRecord(record.agent_capabilities) : undefined;
+    if (record.agent_capabilities != null && !agentCapabilitiesSnake) return undefined;
+    const authMethods = record.authMethods != null ? parseAuthMethodArray(record.authMethods) : undefined;
+    if (record.authMethods != null && !authMethods) return undefined;
+    const authMethodsSnake = record.auth_methods != null ? parseAuthMethodArray(record.auth_methods) : undefined;
+    if (record.auth_methods != null && !authMethodsSnake) return undefined;
     const meta = parseOptionalMeta(record);
     if (meta === null) return undefined;
-    return {
-      ...record,
-      ...(record.protocolVersion !== undefined ? { protocolVersion: record.protocolVersion } : {}),
-      ...(record.protocol_version !== undefined ? { protocol_version: record.protocol_version } : {}),
-      ...(info !== undefined ? { info } : {}),
-      ...(capabilities !== undefined ? { capabilities } : {}),
-      ...(agentInfo !== undefined ? { agentInfo } : {}),
-      ...(agentInfoSnake !== undefined ? { agent_info: agentInfoSnake } : {}),
-      ...(agentCapabilities !== undefined ? { agentCapabilities } : {}),
-      ...(agentCapabilitiesSnake !== undefined ? { agent_capabilities: agentCapabilitiesSnake } : {}),
-      ...(authMethods !== undefined ? { authMethods } : {}),
-      ...(authMethodsSnake !== undefined ? { auth_methods: authMethodsSnake } : {}),
-      ...(meta !== undefined ? { _meta: meta } : {}),
+    const normalized: AcpRawInitializeResponse = { ...record };
+    const setOrClear = <K extends keyof AcpRawInitializeResponse>(
+      key: K,
+      parsedValue: AcpRawInitializeResponse[K],
+    ): void => {
+      if (parsedValue !== undefined) {
+        normalized[key] = parsedValue;
+      } else if (normalized[key] === null) {
+        delete normalized[key];
+      }
     };
+    setOrClear(
+      "protocolVersion",
+      typeof record.protocolVersion === "number" ? record.protocolVersion : undefined,
+    );
+    setOrClear(
+      "protocol_version",
+      typeof record.protocol_version === "number" ? record.protocol_version : undefined,
+    );
+    setOrClear("info", info);
+    setOrClear("capabilities", capabilities);
+    setOrClear("agentInfo", agentInfo);
+    setOrClear("agent_info", agentInfoSnake);
+    setOrClear("agentCapabilities", agentCapabilities);
+    setOrClear("agent_capabilities", agentCapabilitiesSnake);
+    setOrClear("authMethods", authMethods);
+    setOrClear("auth_methods", authMethodsSnake);
+    setOrClear("_meta", meta);
+    return normalized;
   },
   "AcpInitializeResponse",
 );
@@ -827,12 +842,23 @@ export function isV2InitializeResponse(value: unknown): boolean {
 export function shouldFallbackToV1Initialize(error: unknown): boolean {
   if (!error) return false;
   const record = asRecord(error);
-  const code = typeof record?.code === "number" ? record.code : undefined;
   const message = error instanceof Error
     ? error.message
     : typeof record?.message === "string"
       ? record.message
       : String(error);
+  let code = typeof record?.code === "number" ? record.code : undefined;
+  if (code === undefined) {
+    // JsonRpcConnection formats errors as `json-rpc error (<code>): <message>`
+    // without attaching a `.code` property onto the Error instance.
+    const match = /json-rpc error \((-?\d+)\):/i.exec(message);
+    if (match) {
+      const parsedCode = Number.parseInt(match[1]!, 10);
+      if (Number.isFinite(parsedCode)) {
+        code = parsedCode;
+      }
+    }
+  }
   if (code === -32602 || code === -32002) {
     return /protocol\s*version|unsupported\s*version|invalid\s*params|unknown\s*field|capabilities|info/i.test(message);
   }
@@ -867,7 +893,7 @@ export function parseAcpInitializeResponse(value: unknown): AcpParsedInitializeR
 
   const authMethods = normalizeAuthMethods(data.authMethods ?? data.auth_methods);
   const agentCapabilities = isV2
-    ? normalizeV2AgentCapabilities(asRecord(data.capabilities), authMethods)
+    ? normalizeV2AgentCapabilities(asRecord(data.capabilities))
     : normalizeV1AgentCapabilities(
         asRecord(data.agentCapabilities ?? data.agent_capabilities ?? data.capabilities),
         asRecord(raw.sessionCapabilities ?? raw.session_capabilities),
@@ -1194,7 +1220,6 @@ function normalizeV1AgentCapabilities(
 
 function normalizeV2AgentCapabilities(
   record: Record<string, unknown> | undefined,
-  authMethods: readonly AcpAuthMethod[],
 ): AcpParsedAgentCapabilities {
   if (!record) {
     return {};
@@ -1233,7 +1258,7 @@ function normalizeV2AgentCapabilities(
   }
 
   const authRecord = asRecord(record.auth);
-  const logout = isPresenceCap(authRecord?.logout) || authMethods.length > 0 ? true : undefined;
+  const logout = isPresenceCap(authRecord?.logout) ? true : undefined;
   const providers = isPresenceCap(record.providers) ? true : undefined;
   const meta = asRecord(record._meta);
 
