@@ -786,8 +786,8 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     expect(isInspectionCommand("OXLINT_THREADS=4 pnpm lint:oxlint")).toBe(false);
     expect(isInspectionCommand("node /tmp/repro-race.mjs")).toBe(false);
 
-    // 4 KB default threshold and 40% / 1,536 B minimum savings floor.
-    expect(AUTOMATIC_TOKEN_MISER_DEFAULT_THRESHOLD_BYTES).toBe(4_096);
+    // 5 KB default threshold and 40% / 1,536 B minimum savings floor.
+    expect(AUTOMATIC_TOKEN_MISER_DEFAULT_THRESHOLD_BYTES).toBe(5_000);
     expect(buildDeterministicCommandDigest({
       command: "node repro.mjs",
       exitCode: 0,
@@ -854,9 +854,34 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     }
     const respHugeText = await fs.readFile(respHuge, "utf8");
     expect(respHugeText).toContain("Output reference: o");
+
+    // Claude accounting cap is 30 KB, but inspection pass-through is decoupled at 10 KB:
+    // a 15 KB `git diff` on Claude MUST still be reviewed rather than blindly skipped.
+    store.startTurn("t-cap", "turn-2", "claude");
+    const claudeMid = await reducer.prepareCommand({
+      backend: "claude",
+      threadId: "t-cap",
+      turnId: "turn-2",
+      toolUseId: "tu-diff-claude-15k",
+      toolName: "Bash",
+      command: "git diff",
+    });
+    const outMid = claudeMid!.wrappedCommand.match(/'([^']+\.out)'/)![1]!;
+    const doneMid = claudeMid!.wrappedCommand.match(/'([^']+\.done)'/)![1]!;
+    const respMid = claudeMid!.wrappedCommand.match(/'([^']+\.resp)'/)![1]!;
+    const readyMid = claudeMid!.wrappedCommand.match(/'([^']+\.ready)'/)![1]!;
+    await fs.writeFile(outMid, `${"+line of claude diff code 0123456789abcdef\n".repeat(360)}`, "utf8"); // ~15.5 KB (< 30 KB Claude cap, > 10 KB inspection cap)
+    await fs.writeFile(doneMid, "0\n", "utf8");
+    const midDeadline = Date.now() + 5_000;
+    while (Date.now() < midDeadline) {
+      const st = await fs.stat(readyMid).catch(() => undefined);
+      if (st && st.size > 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 15));
+    }
+    expect(await fs.readFile(respMid, "utf8")).toContain("Output reference: o");
   });
 
-  it.skipIf(process.platform === "win32")("wires decision pass_through and helper summarization with Gate Compute helperUsage and discard billing", async () => {
+  it.skipIf(process.platform === "win32")("wires helper pass_through accounting and summarization with Gate Compute helperUsage and discard billing", async () => {
     const dir = await makeTempDir("tm-helper-wire-");
     const store = new TestTokenMiserStore(dir);
     let standaloneCalls = 0;
@@ -870,7 +895,16 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
         enrich: async () => undefined,
         evaluateAutomatic: async () => {
           if (mode === "pass_through") {
-            return { action: "pass_through", scores: { miss: 0, summary: 0.1, noise: 0.2 } };
+            return {
+              action: "pass_through",
+              summary: "Coherent diff/code output needed verbatim.",
+              scores: { miss: 0, summary: 0.8, noise: 0.3 },
+              helperUsage: {
+                model: "gpt-6-luna",
+                tokenUsage: { inputTokens: 900, outputTokens: 30, totalTokens: 930 },
+              },
+              recordStandaloneUsage: async () => { standaloneCalls += 1; },
+            };
           }
           return {
             action: "summarize",
@@ -890,7 +924,7 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     store.startTurn("t-helper", "turn-1", "acp:antigravity");
     const noisyOutput = `${"ok - passing noisy output padding 0123456789abcdef\n".repeat(250)}FAIL transcript.spec.ts timeout\n`;
 
-    // 1. Decision model says clear/pass_through -> original passes through untouched.
+    // 1. Helper LLM says pass_through -> original passes through untouched, AND a passed_through gate records helperUsage.
     const p1 = await reducer.prepareCommand({
       backend: "acp:antigravity", threadId: "t-helper", turnId: "turn-1",
       toolUseId: "tu-pass", toolName: "run_command", command: "pnpm test",
@@ -904,7 +938,16 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
       await new Promise((resolve) => setTimeout(resolve, 15));
     }
     expect((await fs.readFile(p1Ready, "utf8")).trim()).toBe("pass");
-    expect(await store.listMetadata("t-helper")).toHaveLength(0);
+    expect(await reducer.confirmToolCompletion({
+      backend: "acp:antigravity", threadId: "t-helper", toolUseId: "tu-pass", output: noisyOutput,
+    })).toBe(true);
+    expect(standaloneCalls).toBe(0);
+    const afterPass = await store.listMetadata("t-helper");
+    expect(afterPass).toHaveLength(1);
+    expect(afterPass[0]).toMatchObject({
+      disposition: "passed_through",
+      helperUsage: { model: "gpt-6-luna" },
+    });
 
     // 2. Decision model says summarize -> prepends Summary, attaches helperUsage, does NOT double-bill standalone usage.
     mode = "summarize";
@@ -928,8 +971,9 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     })).toBe(true);
     expect(standaloneCalls).toBe(0);
     const meta = await store.listMetadata("t-helper");
-    expect(meta).toHaveLength(1);
-    expect(meta[0]!.helperUsage).toMatchObject({ model: "gpt-6-luna" });
+    expect(meta).toHaveLength(2);
+    const committed = meta.find((entry) => entry.disposition === "summarized")!;
+    expect(committed.helperUsage).toMatchObject({ model: "gpt-6-luna" });
 
     // 3. If a summarized command is rejected/unconfirmed, standalone usage IS recorded so spent helper compute is never lost.
     const p3 = await reducer.prepareCommand({
@@ -951,7 +995,6 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
 
     // 4. Retrieval after a 180k-token Antigravity context window charges the full
     //    extra round-trip (cached + uncached + output) and turns savings negative.
-    const committed = meta[0]!;
     store.recordParentContextTokens({
       backend: "acp:antigravity",
       threadId: "t-helper",

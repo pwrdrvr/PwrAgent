@@ -186,13 +186,13 @@ it("binds consent to the selected gate and model through both stages", async () 
   } finally { fetch.mockRestore(); }
 });
 
-it("evaluateAutomatic passes through low-noise clear output under cap and returns helperUsage without double-billing", async () => {
+it("evaluateAutomatic supports Stage 1 and Stage 2 pass_through, summarize with helperUsage, and 5 KB helper-only review", async () => {
   const f = fixture("openai", true);
   const onUsage = vi.fn(async () => undefined);
   const helper = boundedCommandHelper(f.settings, {}, onUsage, f.route)!;
   const fetch = vi.spyOn(globalThis, "fetch");
   try {
-    // Low noise & no summary needed under provider cap -> pass_through, summarizer skipped.
+    // 1. Stage 1 decision model: low noise & no summary needed under cap -> pass_through, summarizer skipped.
     fetch.mockResolvedValueOnce(Response.json({
       answers: [
         { type: "predicate", name: "miss", probability: 0.05 },
@@ -207,7 +207,35 @@ it("evaluateAutomatic passes through low-noise clear output under cap and return
     expect(passDecision).toMatchObject({ action: "pass_through" });
     expect(f.claude.generateStructuredObject).not.toHaveBeenCalled();
 
-    // Noisy & summary needed -> calls helper, returns helperUsage, defers onUsage to caller fallback.
+    // 2. Stage 2 helper LLM can itself choose pass_through (retaining v1 judgment) and return helperUsage.
+    fetch.mockResolvedValueOnce(Response.json({
+      answers: [
+        { type: "predicate", name: "miss", probability: 0.0 },
+        { type: "predicate", name: "summary", probability: 0.85 },
+        { type: "score", name: "noise", score: 0.6 },
+      ],
+    }));
+    f.claude.generateStructuredObject.mockResolvedValueOnce({
+      status: "ok",
+      model: "claude-haiku-4-5",
+      object: { disposition: "pass_through", summary: "Coherent diff lines needed verbatim." },
+      tokenUsage: { inputTokens: 600, outputTokens: 25, totalTokens: 625 },
+    });
+    const helperPassDecision = await helper.evaluateAutomatic!(
+      { ...evidence, bytes: 15_000, providerCapBytes: 30_000 },
+      new AbortController().signal,
+    );
+    expect(helperPassDecision).toMatchObject({
+      action: "pass_through",
+      summary: "Coherent diff lines needed verbatim.",
+      helperUsage: {
+        model: "claude-haiku-4-5",
+        tokenUsage: { inputTokens: 600, outputTokens: 25, totalTokens: 625 },
+      },
+    });
+    expect(onUsage).not.toHaveBeenCalled();
+
+    // 3. Stage 2 helper LLM chooses summarize -> returns Summary + helperUsage, defers onUsage to caller fallback.
     fetch.mockResolvedValueOnce(Response.json({
       answers: [
         { type: "predicate", name: "miss", probability: 0.0 },
@@ -218,7 +246,7 @@ it("evaluateAutomatic passes through low-noise clear output under cap and return
     f.claude.generateStructuredObject.mockResolvedValueOnce({
       status: "ok",
       model: "claude-haiku-4-5",
-      object: { summary: "3 tests failed in parser.test.ts." },
+      object: { disposition: "summarize", summary: "3 tests failed in parser.test.ts." },
       tokenUsage: { inputTokens: 800, outputTokens: 40, totalTokens: 840 },
     });
     const sumDecision = await helper.evaluateAutomatic!(
@@ -236,5 +264,20 @@ it("evaluateAutomatic passes through low-noise clear output under cap and return
     expect(onUsage).not.toHaveBeenCalled();
     await sumDecision?.recordStandaloneUsage?.();
     expect(onUsage).toHaveBeenCalledOnce();
+
+    // 4. With no decision model (gate="none"), helper reviews 5.5 KB outputs directly without waiting for 8 KB.
+    const noGate = fixture("none", true);
+    const noGateHelper = boundedCommandHelper(noGate.settings, {}, undefined, noGate.route)!;
+    noGate.claude.generateStructuredObject.mockResolvedValueOnce({
+      status: "ok",
+      model: "claude-haiku-4-5",
+      object: { disposition: "pass_through", summary: "Short diagnostic output." },
+      tokenUsage: { inputTokens: 500, outputTokens: 20, totalTokens: 520 },
+    });
+    const directHelper = await noGateHelper.evaluateAutomatic!(
+      { ...evidence, bytes: 5_500, providerCapBytes: 30_000 },
+      new AbortController().signal,
+    );
+    expect(directHelper).toMatchObject({ action: "pass_through", summary: "Short diagnostic output." });
   } finally { fetch.mockRestore(); }
 });

@@ -489,7 +489,7 @@ export function TokenMiserV2Settings(props: {
                     <Line warn>Nothing is summarized until the decision model above is ready.</Line>
                   ) : null}
                   <Line>
-                    Reads up to 2 KB of the output and writes a summary of at most 640 bytes, in its own turn, not in the
+                    Reads up to 2 KB of the output and either passes coherent output through unchanged or writes a summary of at most 640 bytes, in its own turn, not in the
                     thread. If a thread type’s model can’t run, that thread type gets the digest only.
                   </Line>
                   {summarizer.value === "helper" ? (

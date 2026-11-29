@@ -22,7 +22,8 @@ export type AutomaticCommandEligibility =
   | { eligible: true; shellMode: "subshell" | "brace" }
   | { eligible: false; reason: string };
 
-export const AUTOMATIC_TOKEN_MISER_DEFAULT_THRESHOLD_BYTES = 4_096;
+export const AUTOMATIC_TOKEN_MISER_DEFAULT_THRESHOLD_BYTES = 5_000;
+export const AUTOMATIC_INSPECTION_PASS_THROUGH_CAP_BYTES = 10_240;
 
 const MAX_WRAPPABLE_COMMAND_LENGTH = 32_768;
 const MAX_ACTIVE_SLOTS = 32;
@@ -423,6 +424,7 @@ type ActiveSlot = {
   handle?: string;
   staged?: TokenMiserStagedObject;
   deliveredText?: string;
+  passThrough?: boolean;
   abortController: AbortController;
   recordStandaloneHelperUsage?: () => Promise<void>;
 };
@@ -636,7 +638,8 @@ export class AutomaticCommandTokenMiser {
       }
 
       const providerCapBytes = tokenMiserProviderModelVisibleCapBytes(slot.backend, { exitCode });
-      if (isInspectionCommand(slot.originalCommand) && originalBytes <= providerCapBytes) {
+      const inspectionPassCapBytes = Math.min(providerCapBytes, AUTOMATIC_INSPECTION_PASS_THROUGH_CAP_BYTES);
+      if (isInspectionCommand(slot.originalCommand) && originalBytes <= inspectionPassCapBytes) {
         if (!slot.closed) await writeReadyPassThrough(slot.readyPath);
         return;
       }
@@ -687,8 +690,53 @@ export class AutomaticCommandTokenMiser {
           return;
         }
         if (decision?.action === "pass_through") {
-          await decision.recordStandaloneUsage?.().catch(() => undefined);
+          helperUsage = decision.helperUsage;
+          unbilledHelperUsage = decision.recordStandaloneUsage;
+          // Unblock the waiting shell immediately so the original output flows
+          // through without waiting for ledger/parent-model metadata lookup.
           await writeReadyPassThrough(slot.readyPath);
+          const parentModel = await this.options.resolveParentModel?.(
+            slot.backend,
+            slot.threadId,
+          ).catch(() => undefined);
+          if (slot.closed) {
+            await unbilledHelperUsage?.().catch(() => undefined);
+            unbilledHelperUsage = undefined;
+            return;
+          }
+          const visibleCharacters = Math.min(originalBytes, providerCapBytes);
+          const passSummary = decision.summary?.trim()
+            || "Passed through unchanged after model evaluation.";
+          const stagedPass = await this.options.store.stage({
+            backend: slot.backend,
+            threadId: slot.threadId,
+            turnId: slot.turnId,
+            toolUseId: slot.toolUseId,
+            toolName: slot.toolName,
+            output: "",
+            baselineCharacters: originalBytes,
+            baselineParentTokenCap: estimateTokenCount(providerCapBytes),
+            replacementCharacters: visibleCharacters,
+            summary: { summary: passSummary, usefulDetails: [] },
+            disposition: "passed_through",
+            ...(helperUsage ? { helperUsage } : {}),
+            ...(parentModel?.model ? { parentModel: parentModel.model } : {}),
+            ...(parentModel?.serviceTier ? { parentServiceTier: parentModel.serviceTier } : {}),
+          });
+          stagedForCleanup = stagedPass;
+          await stagedPass.persist();
+          if (slot.closed) {
+            stagedForCleanup = undefined;
+            await stagedPass.discard().catch(() => undefined);
+            await unbilledHelperUsage?.().catch(() => undefined);
+            unbilledHelperUsage = undefined;
+            return;
+          }
+          slot.staged = stagedPass;
+          slot.passThrough = true;
+          slot.recordStandaloneHelperUsage = unbilledHelperUsage;
+          unbilledHelperUsage = undefined;
+          stagedForCleanup = undefined;
           return;
         }
         helperUsage = decision?.helperUsage;
@@ -807,9 +855,14 @@ export class AutomaticCommandTokenMiser {
     const confirmed = Boolean(
       !params.rejected
       && staged
-      && handle
-      && typeof params.output === "string"
-      && params.output.includes(`Output reference: ${handle} (`),
+      && (
+        slot.passThrough === true
+        || (
+          handle
+          && typeof params.output === "string"
+          && params.output.includes(`Output reference: ${handle} (`)
+        )
+      ),
     );
     const standaloneUsage = slot.recordStandaloneHelperUsage;
     slot.recordStandaloneHelperUsage = undefined;
@@ -892,7 +945,36 @@ export class AutomaticCommandTokenMiser {
         controller.signal,
       ).catch(() => undefined);
       if (decision?.action === "pass_through") {
-        await decision.recordStandaloneUsage?.().catch(() => undefined);
+        const parentModel = await this.options.resolveParentModel?.(
+          params.backend,
+          params.threadId,
+        ).catch(() => undefined);
+        try {
+          const visibleCharacters = Math.min(originalBytes, providerCapBytes);
+          const stagedPass = await this.options.store.stage({
+            backend: params.backend,
+            threadId: params.threadId,
+            turnId: params.turnId,
+            toolUseId: params.toolUseId,
+            toolName: params.toolName,
+            output: "",
+            baselineCharacters: originalBytes,
+            baselineParentTokenCap: estimateTokenCount(providerCapBytes),
+            replacementCharacters: visibleCharacters,
+            summary: {
+              summary: decision.summary?.trim() || "Passed through unchanged after model evaluation.",
+              usefulDetails: [],
+            },
+            disposition: "passed_through",
+            ...(decision.helperUsage ? { helperUsage: decision.helperUsage } : {}),
+            ...(parentModel?.model ? { parentModel: parentModel.model } : {}),
+            ...(parentModel?.serviceTier ? { parentServiceTier: parentModel.serviceTier } : {}),
+          });
+          await stagedPass.commit();
+          await this.options.onInterceptionStored?.(stagedPass.metadata);
+        } catch {
+          await decision.recordStandaloneUsage?.().catch(() => undefined);
+        }
         return undefined;
       }
       helperUsage = decision?.helperUsage;
