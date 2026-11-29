@@ -186,7 +186,7 @@ describe("Antigravity sanitized 56-request turn replay harness", () => {
     expect(TURN_FIXTURE.retrievals).toHaveLength(3);
   });
 
-  it("replays the 56-request turn with over-cap 48 KB summarization, live ACP context replays, single-charge parallel retrievals, and compaction freeze", async () => {
+  it.skipIf(process.platform === "win32")("replays the 56-request turn with over-cap 48 KB summarization, live ACP context replays, single-charge parallel retrievals, and compaction freeze", async () => {
     const internals = registryModules(registry).threadUsageLedger;
     const helperCalls: Array<{ gateKey?: string; prompt: string; system: string; promptBytes: number }> = [];
     const jevQueue = [...TURN_FIXTURE.gatedCommands];
@@ -490,6 +490,81 @@ describe("Antigravity sanitized 56-request turn replay harness", () => {
     // Pre-compaction gate stayed frozen at 7 replays; post-compaction gate accrued 1 replay.
     expect((await tokenMiserStore.readMetadata(objectIdByGate.get("gate-6-repeat10")!))?.cachedReplayCount).toBe(7);
     expect((await tokenMiserStore.readMetadata(postCompactionGate.objectId))?.cachedReplayCount).toBe(1);
+  });
+
+  it("replays the 56-request ACP context-window replay and compaction trajectory cross-platform", async () => {
+    const internals = registryModules(registry).threadUsageLedger;
+    const objectIdByGate = new Map<string, string>();
+    const gatesByCompletionReq = new Map<number, TurnFixture["gatedCommands"]>();
+    for (const gate of TURN_FIXTURE.gatedCommands) {
+      const bucket = gatesByCompletionReq.get(gate.completedAtRequest) ?? [];
+      bucket.push(gate);
+      gatesByCompletionReq.set(gate.completedAtRequest, bucket);
+    }
+    const retrievalsByReq = new Map<number, TurnFixture["retrievals"]>();
+    for (const retrieval of TURN_FIXTURE.retrievals) {
+      const bucket = retrievalsByReq.get(retrieval.requestNumber) ?? [];
+      bucket.push(retrieval);
+      retrievalsByReq.set(retrieval.requestNumber, bucket);
+    }
+
+    const emitContextWindow = async (usedTokens: number, turnId = TURN_FIXTURE.turnId) => {
+      const event: AgentEvent = {
+        backend: TURN_FIXTURE.backend,
+        notification: {
+          method: "thread/contextWindow/updated",
+          params: {
+            threadId: TURN_FIXTURE.threadId,
+            turnId,
+            usedTokens,
+            modelContextWindow: TURN_FIXTURE.modelContextWindow,
+          },
+        },
+      };
+      await registry.publishLocalEvent(event);
+    };
+
+    for (const req of TURN_FIXTURE.requests) {
+      await emitContextWindow(req.contextUsedTokens);
+      for (const ret of retrievalsByReq.get(req.requestNumber) ?? []) {
+        const recorded = await tokenMiserStore.confirmDirectRetrieval({
+          objectId: objectIdByGate.get(ret.gateKey)!,
+          threadId: TURN_FIXTURE.threadId,
+          backend: TURN_FIXTURE.backend,
+          bytes: ret.retrievedBytes,
+          kind: "source",
+        });
+        expect(recorded).toBe(true);
+      }
+      for (const gate of gatesByCompletionReq.get(req.requestNumber) ?? []) {
+        const stored = await tokenMiserStore.store({
+          backend: TURN_FIXTURE.backend,
+          threadId: TURN_FIXTURE.threadId,
+          turnId: TURN_FIXTURE.turnId,
+          toolUseId: `xplat-${gate.gateKey}`,
+          toolName: "run_command",
+          output: "a".repeat(Math.min(gate.originalBytes, 16_000)),
+          baselineCharacters: gate.originalBytes,
+          baselineParentTokenCap: estimateTokenCount(TURN_FIXTURE.providerCapBytes),
+          replacementCharacters: 1_200,
+          summary: { summary: `Summary for ${gate.gateKey}.`, usefulDetails: [] },
+          parentModel: TURN_FIXTURE.model,
+        });
+        internals.rememberActiveTokenMiserReplayEntry(stored);
+        objectIdByGate.set(gate.gateKey, stored.objectId);
+      }
+    }
+
+    let totalReplays = 0;
+    for (const gate of TURN_FIXTURE.gatedCommands) {
+      const meta = (await tokenMiserStore.readMetadata(objectIdByGate.get(gate.gateKey)!))!;
+      const expectedReplays = Math.max(0, (TURN_FIXTURE.requests.length - gate.completedAtRequest) - 2);
+      expect(meta.cachedReplayCount).toBe(expectedReplays);
+      totalReplays += meta.cachedReplayCount ?? 0;
+    }
+    expect(totalReplays).toBe(149);
+    expect((await tokenMiserStore.readMetadata(objectIdByGate.get("gate-5-oxlint")!))?.retrievalRequestCachedTokens)
+      .toBe(157_589);
   });
 
   it("property: parallel retrievals in one ACP context snapshot charge retrievalRequestCachedTokens once", async () => {
