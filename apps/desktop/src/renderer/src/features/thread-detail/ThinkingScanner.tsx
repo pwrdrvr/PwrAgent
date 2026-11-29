@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { createSharedEpochAnimation } from "../../lib/shared-animation-epoch";
 
 type ThinkingScannerProps = {
@@ -13,7 +14,7 @@ const thinkingScannerEpoch = createSharedEpochAnimation({
   respectsCalmMotion: () => true,
 });
 
-export function ThinkingScanner(props: ThinkingScannerProps = {}) {
+export const ThinkingScanner = memo(function ThinkingScanner(props: ThinkingScannerProps = {}) {
   return (
     <div
       aria-hidden="true"
@@ -26,4 +27,4 @@ export function ThinkingScanner(props: ThinkingScannerProps = {}) {
       />
     </div>
   );
-}
+});

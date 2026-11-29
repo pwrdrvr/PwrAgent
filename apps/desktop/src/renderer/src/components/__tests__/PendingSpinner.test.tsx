@@ -92,13 +92,31 @@ describe("PendingSpinner", () => {
     }
   });
 
-  it("pins spinners to one document-timeline epoch with no runtime clock", () => {
-    const animations = [
-      { animationName: "pending-spinner-spin", startTime: 975 },
-      { animationName: "pending-spinner-spin", startTime: 2275 },
-    ];
+  it("declares inline-block display so rings stay transformable and GPU-composited in non-flex parents", () => {
+    expect(cssRuleBodies(".pending-spinner").join("")).toMatch(/display:\s*inline-block;/);
+  });
+
+  it("pins spinners to one document-timeline epoch in a read-before-write batch with no runtime clock", async () => {
+    const ops: string[] = [];
+    const makeAnim = (initial: number) => {
+      let value: number | null = initial;
+      return {
+        animationName: "pending-spinner-spin",
+        get startTime() {
+          return value;
+        },
+        set startTime(next: number | null) {
+          ops.push("write");
+          value = next;
+        },
+      };
+    };
+    const animations = [makeAnim(975), makeAnim(2275)];
     let animationIndex = 0;
-    const getAnimations = vi.fn(() => [animations[animationIndex++]]);
+    const getAnimations = vi.fn(() => {
+      ops.push("read");
+      return [animations[animationIndex++]];
+    });
     Object.defineProperty(HTMLElement.prototype, "getAnimations", {
       configurable: true,
       value: getAnimations,
@@ -112,15 +130,45 @@ describe("PendingSpinner", () => {
         <PendingSpinner pairing="standalone" standaloneReason="Only signal on a bare button." />
       </>,
     );
+    await Promise.resolve();
 
     expect(document.querySelectorAll(".pending-spinner")).toHaveLength(2);
     expect(getAnimations).toHaveBeenCalledTimes(2);
+    expect(ops).toEqual(["read", "read", "write", "write"]);
     expect(animations.map((animation) => animation.startTime)).toEqual([0, 0]);
     expect(requestAnimationFrameSpy).not.toHaveBeenCalled();
     expect(setTimeoutSpy).not.toHaveBeenCalled();
   });
 
-  it.each([false, true])("re-pins a restarted CSS animation (initial start dispatched: %s)", (initialStartDispatched) => {
+  it("does not re-query animations across repeated parent re-renders", async () => {
+    const animation = { animationName: "pending-spinner-spin", startTime: 975 };
+    const getAnimations = vi.fn(() => [animation]);
+    Object.defineProperty(HTMLElement.prototype, "getAnimations", {
+      configurable: true,
+      value: getAnimations,
+    });
+
+    function Parent({ tick }: { tick: number }) {
+      return (
+        <div data-tick={tick}>
+          <PendingSpinner pairing="paired" size="sm" />
+        </div>
+      );
+    }
+
+    const { rerender } = render(<Parent tick={0} />);
+    await Promise.resolve();
+    expect(animation.startTime).toBe(0);
+    expect(getAnimations).toHaveBeenCalledTimes(1);
+
+    for (let tick = 1; tick <= 25; tick++) {
+      rerender(<Parent tick={tick} />);
+    }
+    await Promise.resolve();
+    expect(getAnimations).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([false, true])("re-pins a restarted CSS animation (initial start dispatched: %s)", async (initialStartDispatched) => {
     let animation: { animationName: string; startTime: number | null } = {
       animationName: "pending-spinner-spin",
       startTime: 975,
@@ -132,6 +180,7 @@ describe("PendingSpinner", () => {
     });
     const { container } = render(<PendingSpinner pairing="paired" size="sm" />);
     const ring = container.querySelector(".pending-spinner")!;
+    await Promise.resolve();
     expect(animation.startTime).toBe(0);
 
     const eventName = "AnimationEvent" in window ? "animationstart" : "webkitAnimationStart";
@@ -140,6 +189,7 @@ describe("PendingSpinner", () => {
     }));
     if (initialStartDispatched) {
       startAnimation();
+      await Promise.resolve();
     }
     expect(getAnimations).toHaveBeenCalledTimes(1);
 
@@ -147,6 +197,7 @@ describe("PendingSpinner", () => {
     animation.startTime = null;
     animation = { animationName: "pending-spinner-spin", startTime: 900 };
     startAnimation();
+    await Promise.resolve();
 
     expect(animation.startTime).toBe(0);
     expect(getAnimations).toHaveBeenCalledTimes(2);
@@ -155,6 +206,7 @@ describe("PendingSpinner", () => {
     for (let iteration = 0; iteration < 10; iteration++) {
       fireEvent(ring, new Event(iterationEventName, { bubbles: true }));
     }
+    await Promise.resolve();
     expect(getAnimations).toHaveBeenCalledTimes(2);
   });
 
@@ -180,6 +232,7 @@ describe("PendingSpinner", () => {
         <PendingSpinner pairing="standalone" standaloneReason="Only signal on a bare button." />
       </>,
     );
+    await Promise.resolve();
 
     expect(pairedAnimation.startTime).toBe(975);
     expect(standaloneAnimation.startTime).toBe(0);
@@ -190,25 +243,37 @@ describe("PendingSpinner", () => {
     expect(standaloneAnimation.startTime).toBe(0);
   });
 
-  it("re-pins a paired ring when prefers-reduced-motion turns back off", () => {
+  it("skips work when prefers-reduced-motion turns on, and re-pins paired rings when it turns back off", async () => {
     let animation: { animationName: string; startTime: number | null } | null = null;
     const listeners: (() => void)[] = [];
+    const mediaQuery = {
+      matches: true,
+      addEventListener: (_event: string, listener: () => void) => listeners.push(listener),
+    };
+    const getAnimations = vi.fn(() => (animation ? [animation] : []));
     Object.defineProperty(window, "matchMedia", {
       configurable: true,
-      value: vi.fn(() => ({
-        matches: true,
-        addEventListener: (_event: string, listener: () => void) => listeners.push(listener),
-      })),
+      value: vi.fn(() => mediaQuery),
     });
     Object.defineProperty(HTMLElement.prototype, "getAnimations", {
       configurable: true,
-      value: vi.fn(() => (animation ? [animation] : [])),
+      value: getAnimations,
     });
 
     render(<PendingSpinner pairing="paired" size="sm" />);
+    await Promise.resolve();
     expect(listeners).toHaveLength(1);
+    const readsAfterMount = getAnimations.mock.calls.length;
+
+    // Turning Reduce Motion ON cancels animations; no repin scan is needed.
+    mediaQuery.matches = true;
+    for (const listener of listeners) {
+      listener();
+    }
+    expect(getAnimations).toHaveBeenCalledTimes(readsAfterMount);
 
     // Turning Reduce Motion off builds a new animation on the moment of the flip.
+    mediaQuery.matches = false;
     animation = { animationName: "pending-spinner-spin", startTime: 1285 };
     for (const listener of listeners) {
       listener();
@@ -216,7 +281,7 @@ describe("PendingSpinner", () => {
     expect(animation.startTime).toBe(0);
   });
 
-  it("pins a paired ring immediately if its pairing changes to standalone under Calm motion", () => {
+  it("pins a paired ring immediately if its pairing changes to standalone under Calm motion", async () => {
     const animation = { animationName: "pending-spinner-spin", startTime: 975 };
     Object.defineProperty(HTMLElement.prototype, "getAnimations", {
       configurable: true,
@@ -225,6 +290,7 @@ describe("PendingSpinner", () => {
     document.documentElement.dataset.motion = "calm";
 
     const { rerender } = render(<PendingSpinner pairing="paired" size="sm" />);
+    await Promise.resolve();
     expect(animation.startTime).toBe(975);
 
     rerender(
@@ -234,10 +300,11 @@ describe("PendingSpinner", () => {
         standaloneReason="Label collapsed while busy."
       />,
     );
+    await Promise.resolve();
     expect(animation.startTime).toBe(0);
   });
 
-  it("ignores unrelated animations and transitions on the spinner element", () => {
+  it("ignores unrelated animations and transitions on the spinner element", async () => {
     const spin = { animationName: "pending-spinner-spin", startTime: 975 };
     const rest = { animationName: "calm-motion-spinner-rest", startTime: 975 };
     const transition = { transitionProperty: "border-color", startTime: 975 };
@@ -247,6 +314,7 @@ describe("PendingSpinner", () => {
     });
 
     render(<PendingSpinner pairing="paired" size="sm" />);
+    await Promise.resolve();
     expect(spin.startTime).toBe(0);
     expect(rest.startTime).toBe(975);
     expect(transition.startTime).toBe(975);

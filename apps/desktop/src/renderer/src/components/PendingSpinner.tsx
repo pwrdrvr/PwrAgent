@@ -1,3 +1,4 @@
+import { memo } from "react";
 import { createSharedEpochAnimation } from "../lib/shared-animation-epoch";
 
 /**
@@ -67,7 +68,7 @@ export type PendingSpinnerProps = PendingSpinnerSize & (
     }
 );
 
-export function PendingSpinner(props: PendingSpinnerProps) {
+export const PendingSpinner = memo(function PendingSpinner(props: PendingSpinnerProps) {
   const className = [
     "pending-spinner",
     props.size ? `pending-spinner--${props.size}` : "",
@@ -83,4 +84,4 @@ export function PendingSpinner(props: PendingSpinnerProps) {
       ref={props.pairing === "paired" ? syncPairedPendingSpinner : syncStandalonePendingSpinner}
     />
   );
-}
+});
