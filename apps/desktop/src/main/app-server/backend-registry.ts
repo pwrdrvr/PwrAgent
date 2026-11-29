@@ -23600,17 +23600,9 @@ export class DesktopBackendRegistry {
         identity,
         observationSequence: displayMetadataObservationSequence,
         source: "provider-list",
-        // Only a listing that actually filtered by archival proves anything
-        // about it, and the row itself proves less than it looks like it does:
-        // an active Codex listing merges cached archived metadata into its
-        // rows, and `mergeThreadSummaries` returns the archived row wholesale
-        // when its titleSource outranks the active one. That cache refreshes on
-        // a 60s interval, so for up to a minute after an unarchive an *active*
-        // listing can hand back a row still carrying `archivedAt` -- which
-        // would overwrite the `thread/unarchived` notification at a newer
-        // sequence and withhold a live thread. `archivedAt` is also a
-        // normalized epoch that can legitimately be 0, so presence is not even
-        // a safe test for it. Record the query's own filter or nothing.
+        // Only the query's archive filter establishes membership. If Codex
+        // still lists an identity on both sides of a restore, its active row
+        // can inherit `archivedAt` from the archived display metadata.
         ...(listedArchived === undefined ? {} : { archived: listedArchived }),
         title: thread.title,
         ...(thread.titleSource ? { titleSource: thread.titleSource } : {}),
