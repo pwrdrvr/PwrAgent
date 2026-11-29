@@ -23,13 +23,13 @@ const STATUS_MAX_AGE_MS = 60_000;
 const FILE_LIMIT = 100;
 const REPOSITORY_CACHE_LIMIT = 32;
 
-const ROW = "number title state isDraft headRepository { id } headRefOid baseRefOid baseRef { target { oid } }";
+const ROW = "number createdAt title state isDraft headRepository { id } headRefOid baseRefOid baseRef { target { oid } }";
 // Read with the list so every row has a lane before it is opened.
 const ACTIVITY = `author { login } updatedAt additions deletions changedFiles reviewDecision
         commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }`;
 const PROJECT_QUERY = `query FactoryProject($owner: String!, $name: String!, $limit: Int!) {
   repository(owner: $owner, name: $name) {
-    id nameWithOwner
+    id nameWithOwner createdAt
     pullRequests(first: $limit, states: [OPEN], orderBy: {field: CREATED_AT, direction: DESC}) {
       nodes { ${ROW} ${ACTIVITY} }
       pageInfo { hasNextPage }
@@ -39,7 +39,7 @@ const PROJECT_QUERY = `query FactoryProject($owner: String!, $name: String!, $li
 
 const SELECTION_QUERY = PROJECT_QUERY.replace(
   "$limit: Int!", "$limit: Int!, $number: Int!",
-).replace("id nameWithOwner", `id nameWithOwner
+).replace("id nameWithOwner createdAt", `id nameWithOwner createdAt
     selected: pullRequest(number: $number) {
       ${ROW}
       headRefName baseRefName mergeCommit { oid }
@@ -65,7 +65,7 @@ const SELECTION_QUERY = PROJECT_QUERY.replace(
 
 type RecordValue = Record<string, unknown>;
 type ProjectResolver = (key: string) => Promise<{ path: string; origin?: GitHubRepoRef } | undefined>;
-type CachedStatus = { pr: Pick<PrSummary, "headSha" | "baseSha" | "checkState" | "lifecycleState" | "reviewState" | "title" | "checksAllSkipped">; fetchedAt: number };
+type CachedStatus = { pr: Pick<PrSummary, "headSha" | "baseSha" | "checkState" | "lifecycleState" | "reviewState" | "title" | "checksAllSkipped" | "createdAt">; fetchedAt: number };
 
 interface FactoryEvidencePorts {
   resolveProject: ProjectResolver;
@@ -332,8 +332,13 @@ type Repository = FactoryProjectProjection["repository"] & { id: string };
 type Selection = NonNullable<FactoryProjectReadRequest["selection"]>;
 type InventoryRow = ReturnType<typeof readInventoryRow>;
 
+function githubTimestamp(value: unknown): number | undefined {
+  const time = typeof value === "string" ? Date.parse(value) : Number.NaN;
+  return Number.isFinite(time) ? time : undefined;
+}
+
 function readInventoryRow(node: RecordValue, repository: Repository) {
-  return { pr: inventoryRow(node, repository), head: oid(node.headRefOid) };
+  return { pr: inventoryRow(node, repository), head: oid(node.headRefOid), createdAt: githubTimestamp(node.createdAt) };
 }
 
 const noChecks = { checks: [], checkContextsComplete: false, checksTruncated: false, checkRollup: undefined };
@@ -352,10 +357,23 @@ function readDetail(node: RecordValue, repository: Repository, selection: Select
   };
 }
 
-type Detail = { value: ReturnType<typeof readDetail> | null; observedAt: number; listed?: InventoryRow };
-type Inventory = { repository: Repository; rows: InventoryRow[]; truncated: boolean; observedAt: number };
+type Detail = {
+  value: ReturnType<typeof readDetail> | null;
+  observedAt: number;
+  sampledAt: number;
+  listed?: InventoryRow;
+};
+type Inventory = {
+  repository: Repository;
+  rows: InventoryRow[];
+  truncated: boolean;
+  observedAt: number;
+  sampledAt: number;
+  createdAt?: number;
+};
 type Observation = { inventory: Inventory; detail?: Detail };
-type RepositoryCache = { inventory: Inventory; order: number; details: Map<number, Detail & { order: number }> };
+type CachedDetail = Detail & { order: number; checksInvalidated?: true };
+type RepositoryCache = { inventory: Inventory; order: number; details: Map<number, CachedDetail> };
 
 function putBounded<K, V>(map: Map<K, V>, key: K, value: V, capacity: number) {
   map.delete(key);
@@ -375,8 +393,8 @@ export class FactoryForgeCache {
     return entry;
   }
 
-  fetch(key: string, selection: Selection | undefined, load: () => Promise<Observation>): Promise<RepositoryCache> {
-    const requestKey = JSON.stringify([key, selection?.repositoryId, selection?.number]);
+  fetch(key: string, selection: Selection | undefined, guarded: boolean, load: () => Promise<Observation>): Promise<RepositoryCache> {
+    const requestKey = JSON.stringify([key, selection?.repositoryId, selection?.number, guarded]);
     const pending = this.pending.get(requestKey);
     if (pending) return pending;
     const order = ++this.order;
@@ -384,11 +402,20 @@ export class FactoryForgeCache {
       const current = this.repositories.get(key);
       const sameRepository = current?.inventory.repository.id === inventory.repository.id;
       if (current && !sameRepository && current.order > order) return current;
-      const details = current && sameRepository ? current.details : new Map<number, Detail & { order: number }>();
+      const details = current && sameRepository ? current.details : new Map<number, CachedDetail>();
       const entry = current && sameRepository && current.order > order
         ? { ...current, details } : { inventory, order, details };
+      // Latch changes as pages arrive, even when nobody has the drawer open.
+      for (const row of entry.inventory.rows) {
+        const cached = details.get(row.pr.number);
+        if (cached && entry.order > cached.order) invalidateChecks(cached, row.head, row.pr.activity?.checks);
+      }
       if (selection && detail && (entry.details.get(selection.number)?.order ?? 0) <= order) {
-        putBounded(entry.details, selection.number, { ...detail, order }, FACTORY_PROJECT_PAGE_LIMIT);
+        const cached: CachedDetail = { ...detail, order };
+        const listed = entry.order > order && entry.inventory.rows.find(({ pr }) => pr.number === selection.number);
+        // A newer page can have observed a rerun while this detail was in flight.
+        if (listed && listed.head && listed.head === cached.value?.row.head) cached.checksInvalidated = true;
+        putBounded(entry.details, selection.number, cached, FACTORY_PROJECT_PAGE_LIMIT);
       }
       putBounded(this.repositories, key, entry, REPOSITORY_CACHE_LIMIT);
       return entry;
@@ -405,6 +432,7 @@ function repositoryError(): never {
 async function observeGithub(
   ports: FactoryEvidencePorts, remote: GitHubRepoRef, selection: Selection | undefined, now: () => number,
 ): Promise<Observation> {
+  const sampledAt = now();
   const response = record(await ports.github({ ...remote, provider: "github" }, {
     path: "", graphql: true,
     allowMissingSelectedPullRequest: selection !== undefined,
@@ -431,12 +459,12 @@ async function observeGithub(
   const rows = page.nodes.slice(0, FACTORY_PROJECT_PAGE_LIMIT).map((node) => readInventoryRow(record(node), repository));
   return {
     inventory: {
-      repository, observedAt,
+      repository, observedAt, sampledAt, createdAt: githubTimestamp(data.createdAt),
       rows,
       truncated: morePullRequests !== false || page.nodes.length > FACTORY_PROJECT_PAGE_LIMIT,
     },
     detail: selection ? {
-      observedAt,
+      observedAt, sampledAt,
       value: data.selected === null ? null : readDetail(record(data.selected), repository, selection),
       listed: rows.find(({ pr }) => pr.number === selection.number),
     } : undefined,
@@ -447,52 +475,78 @@ function statusKey(repository: Repository, number: number) {
   return buildPullRequestStatusKey({ provider: HOST, org: repository.owner, repo: repository.name, number });
 }
 
+/** The slug can outlive a repository. A status must fit the verified repository's lifetime. */
+function scopedStatus(inventory: Inventory, row: InventoryRow | undefined, status: CachedStatus | undefined) {
+  if (!status || inventory.createdAt === undefined || status.fetchedAt < inventory.createdAt) return undefined;
+  const prCreatedAt = status.pr.createdAt;
+  if (prCreatedAt !== undefined && (prCreatedAt < inventory.createdAt
+    || (row?.createdAt !== undefined && prCreatedAt !== row.createdAt))) return undefined;
+  if (row?.createdAt !== undefined && status.fetchedAt < row.createdAt) return undefined;
+  return status;
+}
+
+function currentStatus(status: CachedStatus | undefined, sampledAt: number) {
+  // A merge for this PR is irreversible. Other facts are ordered by their samples.
+  return status?.pr.lifecycleState && (status.pr.lifecycleState === "merged" || status.fetchedAt > sampledAt)
+    ? status : undefined;
+}
+
 function matchesRevision(expected: InventoryRow | undefined, known: CachedStatus | undefined, detail: Detail) {
-  const status = known?.pr.lifecycleState ? known.pr : undefined;
-  const head = oid(status?.headSha);
-  const base = oid(status?.baseSha);
-  const listedBase = expected?.pr.revision?.baseOid;
-  if (!detail.value) return expected?.head === detail.listed?.head && listedBase === detail.listed?.pr.revision?.baseOid;
+  const head = oid(known?.pr.headSha) ?? expected?.head;
+  const base = expected?.pr.revision?.baseOid;
+  if (!detail.value) return expected?.head === detail.listed?.head && base === detail.listed?.pr.revision?.baseOid;
   const { row } = detail.value;
   return (!head || head === row.head)
-    && (!expected?.head || (expected.head === row.head && expected.pr.firstParty === row.pr.firstParty))
+    && (!expected?.head || expected.pr.firstParty === row.pr.firstParty)
     && (!base || !row.pr.firstParty || base === row.pr.revision?.baseOid)
-    && (!listedBase || !row.pr.firstParty || listedBase === row.pr.revision?.baseOid)
-    && (!status?.lifecycleState || status.lifecycleState === row.pr.lifecycle);
+    && (!known?.pr.lifecycleState || known.pr.lifecycleState === row.pr.lifecycle);
 }
 
 const OWNER_CHECKS = {
   passing: "passed", failing: "failed", pending: "pending", unknown: undefined,
 } as const;
 
-function canonicalizeRow({ pr, head }: InventoryRow, status: CachedStatus | undefined, observedAt: number): FactoryProjectPullRequest {
-  if (!status?.pr.lifecycleState) return pr;
+function canonicalizeRow({ pr, head }: InventoryRow, status: CachedStatus | undefined): FactoryProjectPullRequest {
+  if (!status) return pr;
   const observed = status.pr;
-  const liveHead = oid(observed.headSha);
-  const liveBase = oid(observed.baseSha);
-  const headMoved = !!liveHead && liveHead !== head;
-  const baseMoved = !!liveBase && !!pr.revision && liveBase !== pr.revision.baseOid;
+  const statusHead = oid(observed.headSha);
+  const headMoved = !!statusHead && statusHead !== head;
   const activity = pr.activity;
-  const superseded = (headMoved || baseMoved) && status.fetchedAt < observedAt;
-  const checks = superseded ? undefined : observed.checkState && liveHead
+  const checks = observed.checkState && statusHead
     ? observed.checksAllSkipped ? undefined : OWNER_CHECKS[observed.checkState]
     : headMoved ? undefined : activity?.checks;
-  const revision = !pr.firstParty ? undefined
-    : liveHead && liveBase && liveHead.length === liveBase.length ? { headOid: liveHead, baseOid: liveBase }
-      : headMoved ? null : pr.revision;
+  // The registry stores GitHub's recorded baseRefOid. Factory compares against
+  // the live baseRef target, which can advance independently of that value.
+  const base = pr.revision?.baseOid;
+  const revision = !pr.firstParty ? undefined : !headMoved ? pr.revision
+    : statusHead && base && statusHead.length === base.length ? { headOid: statusHead, baseOid: base } : null;
   return {
     ...pr, revision, title: observed.title ?? pr.title,
     lifecycle: observed.lifecycleState ?? pr.lifecycle,
     draft: observed.reviewState ? observed.reviewState === "draft" : pr.draft,
-    activity: { ...activity, checks, ...(headMoved || baseMoved ? { size: undefined, review: undefined } : {}) },
+    activity: { ...activity, checks, ...(headMoved ? { size: undefined, review: undefined } : {}) },
   };
 }
 
-function detailChecks(value: NonNullable<Detail["value"]>, pr: FactoryProjectPullRequest, cache: FactoryReceiptProjection | undefined) {
-  if (cache?.status === "conflict" || pr.activity?.checks === value.row.pr.activity?.checks) return value.checks;
-  // Keep the newer aggregate, but withdraw context receipts from the superseded rollup.
+function invalidateChecks(detail: CachedDetail, head: string | undefined, checks: FactoryPullRequestActivity["checks"]) {
+  const original = detail.value?.row;
+  if (original && head && head === original.head && checks !== original.pr.activity?.checks) detail.checksInvalidated = true;
+}
+
+function detailChecks(detail: CachedDetail, pr: FactoryProjectPullRequest, cache: FactoryReceiptProjection | undefined) {
+  const value = detail.value!;
+  if (!detail.checksInvalidated && (cache?.status === "conflict" || pr.activity?.checks === value.row.pr.activity?.checks)) {
+    return value.checks;
+  }
+  // Keep the latest aggregate while withholding the superseded contexts.
   const rollup = pr.activity?.checks === "failed" ? "FAILURE" : pr.activity?.checks === "pending" ? "PENDING" : undefined;
   return { ...noChecks, checkRollup: rollup };
+}
+
+function registryStatus(
+  inventory: Inventory, row: InventoryRow | undefined, sampledAt: number, status: CachedStatus | undefined,
+) {
+  return currentStatus(scopedStatus(inventory, row, status), sampledAt);
 }
 
 export async function collectFactoryProject(value: unknown, ports: FactoryEvidencePorts): Promise<FactoryProjectProjection> {
@@ -511,56 +565,92 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
   };
 
   const key = repositoryKey({ ...remote, provider: "github" });
-  const readStatuses = ({ repository, rows }: Inventory) => {
-    const numbers = new Set(rows.slice(0, limit).map(({ pr }) => pr.number));
+  const readStatuses = ({ inventory, details }: RepositoryCache) => {
+    const numbers = new Set(inventory.rows.slice(0, limit).map(({ pr }) => pr.number));
+    for (const number of details.keys()) numbers.add(number);
     if (selection) numbers.add(selection.number);
-    return ports.cachedStatuses([...numbers].map((number) => statusKey(repository, number)));
+    return ports.cachedStatuses([...numbers].map((number) => statusKey(inventory.repository, number)));
   };
   let entry = ports.forgeCache.get(key);
   if (selection && entry && entry.inventory.repository.id !== selection.repositoryId) repositoryError();
   let statuses: Awaited<ReturnType<FactoryEvidencePorts["cachedStatuses"]>> | undefined;
   let detail = selection && entry?.details.get(selection.number);
+  let retry: { inventory: Inventory; listed?: InventoryRow; status: CachedStatus; sampledAt: number } | undefined;
   if (selection && detail && entry && !refresh) {
     const { inventory } = entry;
-    statuses = await readStatuses(inventory);
+    statuses = await readStatuses(entry);
     const listed = inventory.rows.find(({ pr }) => pr.number === selection.number);
-    const status = statuses.get(statusKey(inventory.repository, selection.number));
-    // Retry a mismatched detail only after a newer observation identifies a
-    // different revision. A lagging provider response can also be cached.
+    const sampledAt = listed ? inventory.sampledAt : detail.sampledAt;
+    const status = registryStatus(inventory, listed ?? detail.value?.row, sampledAt, statuses.get(statusKey(inventory.repository, selection.number)));
     if (!matchesRevision(listed, status, detail)
-      && (entry.order > detail.order || (status?.fetchedAt ?? 0) > detail.observedAt)) detail = undefined;
+      && (entry.order > detail.order || (status?.fetchedAt ?? 0) > detail.observedAt)) {
+      if (status) retry = { inventory, listed, status, sampledAt };
+      detail = undefined;
+    }
   }
   if (refresh || !entry || (selection && !detail)) {
-    entry = await ports.forgeCache.fetch(key, selection, () => observeGithub(ports, remote, selection, now));
+    entry = await ports.forgeCache.fetch(key, selection, !!retry, async () => {
+      const next = await observeGithub(ports, remote, selection, now);
+      // A cache-miss read for an already known revision can lag behind that
+      // observation. Keep the requested subject and cache the unsuccessful read.
+      if (retry && next.detail && !matchesRevision(retry.listed, retry.status, next.detail)) {
+        return { inventory: retry.inventory, detail: { ...next.detail, sampledAt: retry.sampledAt } };
+      }
+      return next;
+    });
     detail = selection && entry.details.get(selection.number);
     statuses = undefined;
   }
   const { inventory } = entry;
   const { repository, rows, observedAt } = inventory;
   if (selection && selection.repositoryId !== repository.id) repositoryError();
+  const canonical = statuses ?? await readStatuses(entry);
+  const statusFor = (number: number) => canonical.get(statusKey(repository, number));
+  const terminalPullRequestNumbers: number[] = [];
   const page = rows.slice(0, limit);
-  const canonical = statuses ?? await readStatuses(inventory);
+  const pullRequests = page.map((row) => {
+    const number = row.pr.number;
+    const status = registryStatus(inventory, row, inventory.sampledAt, statusFor(number));
+    const pr = canonicalizeRow(row, status);
+    const cached = entry.details.get(number);
+    if (cached && status && status.fetchedAt > cached.sampledAt) {
+      invalidateChecks(cached, oid(status.pr.headSha), pr.activity?.checks);
+    }
+    if (pr.lifecycle !== "open") terminalPullRequestNumbers.push(number);
+    return pr;
+  }).filter((pr) => pr.lifecycle === "open");
+  const listedNumbers = new Set(page.map(({ pr }) => pr.number));
+  for (const [number, cached] of entry.details) {
+    const row = cached.value?.row;
+    if (listedNumbers.has(number) || !row) continue;
+    const status = registryStatus(inventory, row, cached.sampledAt, statusFor(number));
+    if (status?.pr.lifecycleState === "merged" || status?.pr.lifecycleState === "closed") terminalPullRequestNumbers.push(number);
+    if (status && status.fetchedAt > cached.sampledAt) {
+      invalidateChecks(cached, oid(status.pr.headSha), canonicalizeRow(row, status).activity?.checks);
+    }
+  }
   const result: FactoryProjectProjection = {
     projectKey, repository, authority: { source: "local_owner_github", observedAt },
-    inventory: "observed",
-    pullRequests: page.map((row) => canonicalizeRow(row, canonical.get(statusKey(repository, row.pr.number)), observedAt))
-      .filter((pr) => pr.lifecycle === "open"),
-    truncated: inventory.truncated || rows.length > limit, candidate,
+    inventory: "observed", pullRequests, truncated: inventory.truncated || rows.length > limit, candidate,
+    ...(terminalPullRequestNumbers.length ? { terminalPullRequestNumbers } : {}),
   };
   if (!selection || !detail) return result;
   const listed = rows.find(({ pr }) => pr.number === selection.number);
-  const status = canonical.get(statusKey(repository, selection.number));
-  if (!matchesRevision(listed, status, detail)) return { ...result, selected: { kind: "revision_changed" } };
+  const status = scopedStatus(inventory, listed ?? detail.value?.row, statusFor(selection.number));
+  const current = currentStatus(status, listed ? inventory.sampledAt : detail.sampledAt);
+  if (!matchesRevision(listed, current, detail)) return { ...result, selected: { kind: "revision_changed" } };
   if (!detail.value) return { ...result, selected: { kind: "absent" } };
 
   const node = detail.value;
   const currentActivity = listed && entry.order > detail.order ? listed.pr.activity : node.row.pr.activity;
-  const pullRequest = canonicalizeRow({ ...node.row, pr: { ...node.row.pr, activity: currentActivity } }, status, detail.observedAt);
+  const pullRequest = canonicalizeRow({ ...node.row, pr: { ...node.row.pr, activity: currentActivity } }, current);
   const revision = pullRequest.revision ?? undefined;
-  const cache = revision ? cacheReceipt(status, revision, now(), node.checks.checkRollup) : undefined;
+  const comparableRollup = !detail.checksInvalidated && status && status.fetchedAt >= detail.sampledAt
+    ? node.checks.checkRollup : undefined;
+  const cache = revision ? cacheReceipt(status, revision, now(), comparableRollup) : undefined;
   const evidence = deriveFactoryEvidence({
     repositoryId: repository.id, pullRequest, revision, expected: selection.expected,
-    ...detailChecks(node, pullRequest, cache), requiredChecks: selection.requiredChecks ?? [], cache,
+    ...detailChecks(detail, pullRequest, cache), requiredChecks: selection.requiredChecks ?? [], cache,
     ...(currentActivity?.review === node.row.pr.activity?.review ? node.reviews : noReviews),
     mergeCommitOid: node.mergeCommitOid,
     assessment: selection.assessment,

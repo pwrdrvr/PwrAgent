@@ -15,7 +15,8 @@ export function FactoryObservationTime({ label, value }: { label: string; value:
     : minutes < 1_440 ? relative.format(-Math.floor(minutes / 60), "hour") : relative.format(-Math.floor(minutes / 1_440), "day");
   return (
     <span className="factory-context">
-      {label} <time dateTime={date.toISOString()} title={date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}>{age}</time>
+      {label} <time dateTime={date.toISOString()} tabIndex={0} className="tooltip-target"
+        data-tooltip={date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" })}>{age}</time>
     </span>
   );
 }

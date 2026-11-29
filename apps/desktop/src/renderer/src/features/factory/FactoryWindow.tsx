@@ -327,6 +327,7 @@ function FactoryBoard(props: {
             }}
             onRefresh={(checks) => {
               if (prNumber !== undefined) void readPr(prNumber, false, { checks, refresh: checks === undefined });
+              else if (trackedPr) void readPr(trackedPr.number, true, { repositoryId: trackedPr.repositoryId, refresh: true });
               else if (board?.branch) void readScope(board.scope, board.branch.request);
             }} />
         ) : null}

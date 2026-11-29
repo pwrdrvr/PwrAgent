@@ -87,7 +87,7 @@ export function FactoryDecisionDrawer(props: {
             <a className="button button--secondary" href={row.pr.url} target="_blank" rel="noreferrer">Open on GitHub</a>
           ) : null}
           <button className="button button--secondary" type="button" onClick={() => props.onRefresh()}
-            disabled={props.busy || (!!row.pr && !props.online)}>
+            disabled={props.busy || ((!!row.pr || props.trackedNumber !== undefined) && !props.online)}>
             {row.pr && !evidence ? "Read evidence" : "Refresh evidence"}
           </button>
           {props.canCompare || props.trackedNumber !== undefined ? (

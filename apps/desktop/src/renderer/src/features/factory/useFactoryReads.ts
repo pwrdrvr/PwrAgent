@@ -97,7 +97,8 @@ function withInventory(previous: BoardRead, inventory: FactoryProjectProjection)
   if (branch && linked) {
     const retainLink = linkedRow
       ? linkedRow.firstParty && linked.lifecycle === linkedRow.lifecycle
-      : inventory.truncated || linked.lifecycle !== "open";
+      : (inventory.truncated || linked.lifecycle !== "open")
+        && !inventory.terminalPullRequestNumbers?.includes(linked.number);
     if (!retainLink || (linkedRow && moved(linkedRow))) {
       branch = withoutPublication(branch);
     } else if (supersedesRevision(linkedRow?.revision, branch.linked?.revision)) {

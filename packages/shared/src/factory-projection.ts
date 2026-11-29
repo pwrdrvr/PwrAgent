@@ -138,6 +138,8 @@ export interface FactoryProjectProjection {
   /** Bounded newest-open-PR snapshot. One row never triggers another read. */
   inventory: "observed" | "unobserved";
   pullRequests: FactoryProjectPullRequest[];
+  /** Confirmed terminal PRs are omitted from the open page, even when it is truncated. */
+  terminalPullRequestNumbers?: number[];
   truncated: boolean;
   selected?: { kind: "observed"; evidence: FactoryEvidenceSnapshot; change?: FactoryChangeSummary; observedAt?: number }
     | { kind: "absent" | "revision_changed" };

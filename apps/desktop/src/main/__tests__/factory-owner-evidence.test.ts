@@ -61,7 +61,7 @@ function forgeFixture({
   truncated = false, reviewsTruncated = false, selected = true, headRepositoryId = repositoryId, suites = [], suitesTruncated = false,
 }: ForgeFixtureOptions = {}) {
   return { data: { repository: {
-    id: repositoryId, nameWithOwner: "pwrdrvr/Synthetic",
+    id: repositoryId, nameWithOwner: "pwrdrvr/Synthetic", createdAt: new Date(1).toISOString(),
     pullRequests: {
       nodes: Array.from({ length: Math.min(history, limit) }, (_, index) => pull(index + 1)),
       pageInfo: { hasNextPage: history > limit },
@@ -357,7 +357,7 @@ it("reads unattached project PRs and a selected revision through the Outpost ope
       expect(first.selected).toBeUndefined();
       const second = await read(select);
       const evidence = readEvidence(second);
-      expect(evidence).toMatchObject({ revision: { headOid, baseOid }, ci: "conflict", review: "inconclusive", candidate: { kind: "none" } });
+      expect(evidence).toMatchObject({ revision: { headOid, baseOid }, ci: "passed", review: "inconclusive", candidate: { kind: "none" } });
       expect(evidence.assessment?.evidence).toContainEqual(expect.objectContaining({ observation: expect.stringContaining("build") }));
       expect(factoryEvidenceProblem(evidence.assessment)).toBeUndefined();
       expect(validateOpenAIDecisionInput(FACTORY_PR_DEFINITION.inputSchema, evidence.assessment).ok).toBe(true);
@@ -591,7 +591,7 @@ it("distinguishes current contradictory receipts from an expired cache observati
   const ports = collector(forgeFixture({ reviews: [review("APPROVED"), review("CHANGES_REQUESTED")] }));
   const pr = { headSha: headOid, baseSha: baseOid, checkState: "failing" as const };
   const conflicting = readEvidence(await collectFactoryProject(request, {
-    ...ports, cachedStatuses: statusForSelected(pr, 99_999),
+    ...ports, cachedStatuses: statusForSelected(pr, 100_000),
   }));
   expect(conflicting).toMatchObject({ ci: "conflict", review: "conflict" });
   expect(conflicting.receipts).toContainEqual(expect.objectContaining({ source: "owner_pr_status", status: "conflict" }));
@@ -707,7 +707,7 @@ it("treats live ERROR and FAILURE as conflicting with a fresh passing cache for 
   for (const checkRollup of ["FAILURE", "ERROR"]) {
     const evidence = readEvidence(await collectFactoryProject(request, {
       ...collector(forgeFixture({ checkRollup })),
-      cachedStatuses: statusForSelected({ headSha: headOid, baseSha: baseOid, checkState: "passing" }, 99_999),
+      cachedStatuses: statusForSelected({ headSha: headOid, baseSha: baseOid, checkState: "passing" }, 100_000),
     }));
     expect(evidence.ci).toBe("conflict");
   }
