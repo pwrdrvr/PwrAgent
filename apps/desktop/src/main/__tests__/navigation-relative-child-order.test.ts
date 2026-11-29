@@ -47,7 +47,9 @@ it("inserts relative to the current owner order and preserves every unloaded sib
       await store.setThreadParent({ backend: "codex", threadId, parentThreadId: "root" });
     }
     const request = { backend: "codex" as const, parentThreadId: "root", insertAfter: { threadId: "new", sourceThreadId: "child-50" } };
-    const expected = [...siblings.slice(0, 51), "new", ...siblings.slice(51)];
+    const newestFirst = [...siblings].reverse();
+    const anchorIndex = newestFirst.indexOf("child-50");
+    const expected = [...newestFirst.slice(0, anchorIndex + 1), "new", ...newestFirst.slice(anchorIndex + 1)];
     const { writes } = await measureSqliteWrites(async () => {
       expect(await store.updateSubthreadOrder(request)).toEqual(expected);
     });
@@ -100,9 +102,9 @@ it("moves a child that runs on another provider than its parent", async () => {
   const db = openInMemoryStateDb();
   const store = new SqliteOverlayStore(db);
   try {
-    await store.setThreadParent({ backend: "codex", threadId: "gondola", parentThreadId: "root" });
-    await store.setThreadParent({ backend: "codex", threadId: "steam", parentThreadId: "root" });
     await store.setThreadParent({ backend: "claude", threadId: "design", parentThreadId: "root", parentThreadBackend: "codex" });
+    await store.setThreadParent({ backend: "codex", threadId: "steam", parentThreadId: "root" });
+    await store.setThreadParent({ backend: "codex", threadId: "gondola", parentThreadId: "root" });
     const children = [
       { backend: "codex" as const, id: "gondola", createdAt: 3 },
       { backend: "codex" as const, id: "steam", createdAt: 2 },

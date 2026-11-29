@@ -35,11 +35,22 @@ export type CompatibleDynamicToolSpec =
   | DynamicToolSpec
   | LegacyDynamicToolSpec;
 
+export type GranularApprovalPolicy = {
+  granular: {
+    sandbox_approval: boolean;
+    rules: boolean;
+    skill_approval: boolean;
+    request_permissions: boolean;
+    mcp_elicitations: boolean;
+  };
+};
+
 export type CompatibleApprovalPolicy =
   | "untrusted"
   | "on-failure"
   | "on-request"
-  | "never";
+  | "never"
+  | GranularApprovalPolicy;
 
 /**
  * These experimental App Server contracts changed independently between the
@@ -136,11 +147,43 @@ export function serializeCompatibleDynamicTools(
   });
 }
 
+export function isGranularApprovalPolicy(value: unknown): value is GranularApprovalPolicy {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const granular = (value as Record<string, unknown>).granular;
+  if (!granular || typeof granular !== "object" || Array.isArray(granular)) {
+    return false;
+  }
+  const record = granular as Record<string, unknown>;
+  return (
+    typeof record.sandbox_approval === "boolean"
+    && typeof record.rules === "boolean"
+    && typeof record.skill_approval === "boolean"
+    && typeof record.request_permissions === "boolean"
+    && typeof record.mcp_elicitations === "boolean"
+  );
+}
+
 export function normalizeCompatibleApprovalPolicy(
-  value: string | undefined,
+  value: string | GranularApprovalPolicy | undefined,
   compatibility: CodexProtocolCompatibility,
 ): CompatibleApprovalPolicy | undefined {
-  const normalized = value?.trim();
+  if (isGranularApprovalPolicy(value)) {
+    return {
+      granular: {
+        sandbox_approval: value.granular.sandbox_approval,
+        rules: value.granular.rules,
+        skill_approval: value.granular.skill_approval,
+        request_permissions: value.granular.request_permissions,
+        mcp_elicitations: value.granular.mcp_elicitations,
+      },
+    };
+  }
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const normalized = value.trim();
   if (normalized === "on-failure") {
     // New App Servers no longer accept on-failure. Preserve the old value for
     // old servers and choose the safer interactive policy for modern servers.

@@ -1241,6 +1241,7 @@ export class MessagingController {
       reconcileQueuedAgentMessagingOrigin: (...args) => this.reconcileQueuedAgentMessagingOrigin(...args),
       rememberContextUsageSummary: (...args) => this.rememberContextUsageSummary(...args),
       handleBackendRequestResolved: (...args) => this.pendingRequests.handleBackendRequestResolved(...args),
+      handleBackendGuardianReview: (...args) => this.pendingRequests.handleBackendGuardianReview(...args),
       handleExecutionModeQueued: (...args) => this.handleExecutionModeQueued(...args),
       refreshStatusSurfacesForThread: (...args) => this.bindingService.refreshStatusSurfacesForThread(...args),
       handleExecutionModeQueueCleared: (...args) => this.handleExecutionModeQueueCleared(...args),

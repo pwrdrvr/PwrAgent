@@ -15,6 +15,7 @@ import type {
   AppServerTurnInputItem,
   AppServerBackendKind,
   AppServerPendingRequestNotification,
+  AppServerThreadGuardianReviewDetail,
   AppServerToolRequestUserInputNotification,
   ThreadIdentifier,
 } from "@pwragent/shared/contracts/normalized-app-server";
@@ -22,7 +23,7 @@ import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type { MessagingBindingRecord, MessagingActiveTurnSummary, MessagingApprovalDecision, MessagingDeliveryResult, MessagingInboundCallbackEvent, MessagingInboundTextEvent, MessagingPendingIntentRecord, MessagingQuestionnaireAnswer, MessagingQuestionnaireIntent, MessagingSurfaceAction, MessagingSurfaceIntent } from "@pwragent/messaging-interface";
 import { messagingMultiAnswerWithCustom, messagingQuestionnaireAnswerComplete, normalizeMessagingQuestionnaireIntent, toggleMessagingQuestionnaireOption } from "@pwragent/messaging-interface";
 import type { MessagingThreadAdmissionState } from "./messaging-adapter.js";
-import { buildApprovalIntent, buildAsyncQuestionnaireIntent, buildConfirmationIntent, buildErrorIntent, buildQuestionnaireIntent } from "./messaging-renderer.js";
+import { buildApprovalIntent, buildAsyncQuestionnaireIntent, buildConfirmationIntent, buildErrorIntent, buildGuardianOverrideApprovalIntent, buildQuestionnaireIntent } from "./messaging-renderer.js";
 import { buildMessagingAuditContext } from "./messaging-audit.js";
 import { threadKeyForBinding } from "./messaging-turn-admission.js";
 import { questionnaireAnswerValue, approvalBodyWithResponse } from "./messaging-pending-request-helpers";
@@ -759,24 +760,184 @@ export class MessagingPendingRequestWorkflow {
     const requestContext = intent.requestContext;
     const action = intent.decisions.find((candidate) => candidate.id === actionId);
     const decision = action?.decision;
-    if (!requestContext || !action || !this.context.backend.submitServerRequest) {
+    if (!requestContext || !action) {
       return decision;
     }
     const binding = intent.bindingId
       ? await this.context.store.getBinding(intent.bindingId)
       : undefined;
+    const federationTarget = binding
+      ? federationTargetForBinding(binding)
+      : undefined;
+
+    if (intent.guardianOverride) {
+      if (decision !== "accept") {
+        return decision;
+      }
+      if (!this.context.backend.approveGuardianDeniedAction) {
+        throw new Error("Guardian override is not available on this backend bridge.");
+      }
+      const result = await this.context.backend.approveGuardianDeniedAction({
+        backend: requestContext.backend,
+        ...(federationTarget ? { federationTarget } : {}),
+        threadId: requestContext.threadId,
+        event: intent.guardianOverride.event,
+      });
+      if (!result.approved) {
+        throw new Error("This Codex runtime does not support Guardian override.");
+      }
+      return decision;
+    }
+
+    if (!this.context.backend.submitServerRequest) {
+      return decision;
+    }
 
     await this.context.backend.submitServerRequest({
       backend: requestContext.backend,
-      federationTarget: binding
-        ? federationTargetForBinding(binding)
-        : undefined,
+      federationTarget,
       threadId: requestContext.threadId,
       turnId: requestContext.turnId,
       requestId: requestContext.requestId,
       response: action.response ?? { decision },
     });
     return decision;
+  }
+
+  async handleBackendGuardianReview(
+    event: AgentEvent,
+    review: AppServerThreadGuardianReviewDetail,
+  ): Promise<void> {
+    const requestId = `guardian-review:${review.reviewId}`;
+    if (review.status === "approved") {
+      const pendingIntents =
+        await this.context.store.findActivePendingIntentsForRequest({
+          backend: event.backend,
+          threadId: review.threadId,
+          requestId,
+          now: this.context.now(),
+        });
+      for (const pendingIntent of pendingIntents.filter((intent) =>
+        this.context.host().isChannelInScope(intent.channel),
+      )) {
+        const binding = pendingIntent.bindingId
+          ? await this.context.store.getBinding(pendingIntent.bindingId)
+          : undefined;
+        if (
+          binding
+          && !bindingMatchesFederationTarget(binding, event.federationTarget)
+        ) {
+          continue;
+        }
+        await this.retireApprovalIntent(pendingIntent, undefined, "Approved for retry");
+        await this.context.store.deletePendingIntent(pendingIntent.id);
+      }
+      return;
+    }
+
+    if (review.status !== "denied" || !review.approvalEvent) {
+      return;
+    }
+    const approvalEvent = review.approvalEvent;
+    const key = JSON.stringify([
+      event.backend,
+      review.threadId,
+      requestId,
+      event.federationTarget?.scope === "remote" ? event.federationTarget.instanceId : undefined,
+    ]);
+    const existing = this.pendingRequestPresentations.get(key);
+    if (existing) {
+      await existing;
+      return;
+    }
+    const presentation = (async () => {
+      const persistentBindings = this.context.host().filterBindingsForChannel(
+        await this.context.store.findActiveBindingsForThread({
+          backend: event.backend,
+          threadId: review.threadId,
+        }),
+      ).filter((binding) =>
+        bindingMatchesFederationTarget(binding, event.federationTarget),
+      );
+      const bindings = this.context.host().bindingsForAgentTurn(
+        event.backend,
+        review.threadId,
+        review.turnId,
+        persistentBindings,
+      );
+      const existingIntents = await this.context.store.findActivePendingIntentsForRequest({
+        backend: event.backend,
+        threadId: review.threadId,
+        requestId,
+        now: this.context.now(),
+      });
+      for (const binding of bindings) {
+        if (existingIntents.some((intent) => intent.bindingId === binding.id)) {
+          continue;
+        }
+        const intent = buildGuardianOverrideApprovalIntent({
+          capabilityProfile: this.context.capabilityProfile,
+          createdAt: this.context.now(),
+          id: this.context.host().newIntentId("guardian-approval"),
+          review: {
+            ...review,
+            approvalEvent,
+          },
+        });
+        intent.bindingId = binding.id;
+        intent.requestContext = {
+          backend: event.backend,
+          method: "thread/approveGuardianDeniedAction",
+          requestId,
+          threadId: review.threadId,
+          ...(review.turnId ? { turnId: review.turnId } : {}),
+        };
+        intent.audit = buildMessagingAuditContext({
+          action: "pending_request.presented",
+          actor: {
+            platformUserId: binding.authorizedActorIds[0] ?? "unknown",
+          },
+          backend: event.backend,
+          bindingId: binding.id,
+          channel: binding.channel,
+          now: this.context.now(),
+          threadId: review.threadId,
+        });
+        const pendingIntent = await this.context.host().storePendingIntent(intent, binding);
+        await this.context.host().flushPendingTurnProseBeforeElicitation(
+          binding,
+          review.turnId,
+        );
+        const delivery = await this.context.host().deliver(
+          intent,
+          binding,
+          undefined,
+          undefined,
+          {
+            identity: {
+              kind: "approval",
+              backend: event.backend,
+              bindingId: binding.id,
+              pendingIntentId: pendingIntent.id,
+              threadId: review.threadId,
+              ...(review.turnId ? { turnId: review.turnId } : {}),
+            },
+          },
+        );
+        if (delivery.surface) {
+          await this.context.store.upsertPendingIntent({
+            ...pendingIntent,
+            surface: delivery.surface,
+          });
+        }
+      }
+    })();
+    this.pendingRequestPresentations.set(key, presentation);
+    try {
+      await presentation;
+    } finally {
+      this.pendingRequestPresentations.delete(key);
+    }
   }
 
   async handleBackendRequestResolved(event: AgentEvent): Promise<void> {

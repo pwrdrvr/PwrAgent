@@ -2349,6 +2349,32 @@ function projectionMetadataDependencies(params: {
     ...(ownerSidebar ? { workingStatePaths: [...workingStatePaths].sort() } : {}) });
 }
 
+function childRowMetadataDependencies(params: {
+  index: NavigationQueryIndex;
+  request: NavigationQueryRequest;
+  selectedThreads: readonly NavigationThreadSummary[];
+}): NavigationMetadataDependencies | undefined {
+  const { index, request, selectedThreads } = params;
+  if (request.query.kind !== "children" || request.consumer !== "main-sidebar"
+    || index.coverage?.state !== "complete" || !selectedThreads.length) return undefined;
+  const viewer = request.inventory === "viewer";
+  const threadKeys = [...new Set(selectedThreads.map(metadataThreadKey))].sort();
+  const prKeys = new Set<string>();
+  const workingStatePaths = new Set<string>();
+  const prKeysComplete = selectedThreads.every((thread) => !thread.federation && (viewer || !thread.prs?.length));
+  if (viewer && prKeysComplete) {
+    for (const thread of selectedThreads) for (const pr of thread.prs ?? []) prKeys.add(buildPullRequestStatusKey(pr));
+  }
+  for (const thread of selectedThreads) {
+    if (viewer && thread.federation) continue;
+    const path = navigationWorkingStatePath(thread);
+    if (path) workingStatePaths.add(path);
+  }
+  return readNavigationMetadataDependencies({ version: 1, threadKeys, prKeys: [...prKeys].sort(),
+    ...(prKeysComplete ? { prKeysComplete: true } : {}),
+    workingStatePaths: [...workingStatePaths].sort() });
+}
+
 function collectionDirectoryGitProof(params: {
   selected: readonly NavigationThreadSummary[];
   descriptors: readonly NavigationDirectorySummary[];
@@ -2524,7 +2550,10 @@ export function projectNavigationQuery(params: {
   includeDirectoryGitProof?: boolean;
   entrySources?: NavigationEntrySources;
   previousSources?: NavigationEntrySources;
-}): NavigationQueryMaterialization & { directoryGitProof?: NavigationDirectoryGitProof } {
+}): NavigationQueryMaterialization & {
+  directoryGitProof?: NavigationDirectoryGitProof;
+  childRowDependencies?: NavigationMetadataDependencies;
+} {
   const query = params.request.query;
   const threadLink = isThreadLinkNavigationQuery(params.request);
   const inventory = params.request.inventory ?? "owner";
@@ -2766,9 +2795,12 @@ export function projectNavigationQuery(params: {
     : undefined;
   const metadataDependencies = threadLink ? undefined : projectionMetadataDependencies({ index: params.index, request: params.request,
     selectedThreads, countsThreads, descriptor, threadsByLegacyKey, scopedTray });
+  const childRowDependencies = threadLink ? undefined : childRowMetadataDependencies({ index: params.index, request: params.request,
+    selectedThreads });
   return {
     coverage: params.index.coverage ?? { state: "complete" },
     ...(metadataDependencies ? { metadataDependencies } : {}),
+    ...(childRowDependencies ? { childRowDependencies } : {}),
     ...(directoryGitProof ? { directoryGitProof } : {}),
     // Both pages count every owner thread, so both can say which providers
     // the owner uses. Provider chips hide while that is a single provider.

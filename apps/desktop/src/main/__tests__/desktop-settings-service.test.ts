@@ -8,7 +8,7 @@ import { detectUsageSpendAlerts } from "../app-server/usage-spend-alerts";
 import { DesktopSettingsService } from "../settings/desktop-settings-service";
 import * as gitDiscovery from "../settings/git-discovery";
 import { suggestedSlackAppName } from "../messaging/messaging-settings-domain";
-import { managedGrokBuildsEnabledForRuntime, readDesktopSettingsConfig, retireLegacyDesktopSettings } from "../settings/desktop-config";
+import { readDesktopSettingsConfig, retireLegacyDesktopSettings } from "../settings/desktop-config";
 import {
   MemoryDesktopSecretStore,
   type DesktopSecretStore,
@@ -4759,55 +4759,32 @@ describe("DesktopSettingsService", () => {
     expect(snapshot.acpAgents.gemini.enabled).toBe(true);
   });
 
-  it("defaults managed Grok builds on and round-trips the opt-out", async () => {
+  it("retires legacy Grok fork managed-build keys after the 1.6 series", () => {
     const root = createTempRoot();
     const configPath = path.join(root, "config.toml");
-    const service = new DesktopSettingsService({
+    fs.writeFileSync(
       configPath,
-      env: {},
-      secretStore: new MemoryDesktopSecretStore(),
-    });
+      [
+        "[acp_agents.grok]",
+        "enabled = true",
+        "managed_builds = false",
+        'managed_build_channel = "prerelease"',
+        "",
+      ].join("\n"),
+      "utf8",
+    );
 
-    expect((await service.readSettingsProjection()).acpAgents.grok.managedBuilds).toBe(true);
-
-    const packagedDefault = new DesktopSettingsService({
-      configPath: path.join(root, "packaged-config.toml"),
-      defaultManagedGrokBuilds: false,
-      env: {},
-      secretStore: new MemoryDesktopSecretStore(),
-    });
-    expect(
-      (await packagedDefault.readSettingsProjection()).acpAgents.grok.managedBuilds,
-    ).toBe(false);
-
-    await service.writeConfigPatchTargeted({
-      acpAgents: { grok: { managedBuilds: false } },
-    });
-
-    const tomlOnDisk = fs.readFileSync(configPath, "utf8");
-    expect(tomlOnDisk).toContain("[acp_agents.grok]");
-    expect(tomlOnDisk).toContain("managed_builds = false");
-    expect((await service.readSettingsProjection()).acpAgents.grok.managedBuilds).toBe(false);
-  });
-
-  it("suppresses managed Grok builds only for unpackaged E2E runtimes", () => {
-    const config = {
-      acpAgents: { grok: { managedBuilds: true } },
-    } as Parameters<typeof managedGrokBuildsEnabledForRuntime>[0];
-    const e2eEnv = { PWRAGENT_E2E: "1" };
-
-    expect(managedGrokBuildsEnabledForRuntime(config, {
-      env: e2eEnv,
-      isPackaged: false,
-    })).toBe(false);
-    expect(managedGrokBuildsEnabledForRuntime(config, {
-      env: e2eEnv,
-      isPackaged: true,
-    })).toBe(true);
-    expect(managedGrokBuildsEnabledForRuntime(config, {
-      env: {},
-      isPackaged: false,
-    })).toBe(true);
+    expect(retireLegacyDesktopSettings(configPath, "1.6.9").changed).toBe(false);
+    const retired = retireLegacyDesktopSettings(configPath, "1.7.0");
+    expect(retired.changed).toBe(true);
+    expect(retired.retired).toEqual(expect.arrayContaining([
+      "acp_agents.grok.managed_builds",
+      "acp_agents.grok.managed_build_channel",
+    ]));
+    const after = fs.readFileSync(configPath, "utf8");
+    expect(after).toContain("enabled = true");
+    expect(after).not.toContain("managed_builds");
+    expect(after).not.toContain("managed_build_channel");
   });
 
   it("sets CODEX_HOME for the selected Codex auth profile", () => {
@@ -4903,7 +4880,6 @@ describe("DesktopSettingsService", () => {
         })),
       },
       configPath,
-      defaultManagedGrokBuilds: true,
       ensureManagedCodexRuntime,
       env: {},
       resolveActiveManagedGrokCommand,
@@ -4943,7 +4919,6 @@ describe("DesktopSettingsService", () => {
     );
     const service = new DesktopSettingsService({
       configPath,
-      defaultManagedGrokBuilds: true,
       env: {},
       secretStore: new MemoryDesktopSecretStore(),
     });
@@ -4977,7 +4952,6 @@ describe("DesktopSettingsService", () => {
     );
     const service = new DesktopSettingsService({
       configPath,
-      defaultManagedGrokBuilds: true,
       env: {},
       resolveActiveManagedGrokCommand,
       secretStore: new MemoryDesktopSecretStore(),
@@ -5012,7 +4986,6 @@ describe("DesktopSettingsService", () => {
     );
     const service = new DesktopSettingsService({
       configPath,
-      defaultManagedGrokBuilds: true,
       env: {},
       resolveActiveManagedGrokCommand,
       secretStore: new MemoryDesktopSecretStore(),

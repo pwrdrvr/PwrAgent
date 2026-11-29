@@ -791,34 +791,6 @@ describe("ThreadView", () => {
     expect(document.activeElement).toBe(rewind);
   });
 
-  it("keeps the loaded Grok workflow budget dialog keyboard-contained and restores its opener", async () => {
-    const response = {
-      backend: "acp:grok" as const,
-      threadId: "acp:grok-thread",
-      policy: { defaultAgentBudget: 128, maxAgentBudget: 1024 },
-    };
-    let completeRead!: () => void;
-    const configureGrokWorkflowBudget = vi.fn(() => new Promise<typeof response>((resolve) => {
-      completeRead = () => resolve(response);
-    }));
-    renderGrokDialogThread({ configureGrokWorkflowBudget });
-    const budgets = screen.getByRole("button", { name: "Configure Grok workflow budgets" });
-    act(() => {
-      budgets.focus();
-      budgets.click();
-    });
-    const budgetDialog = screen.getByRole("dialog", { name: "Grok workflow budgets" });
-    expect(within(budgetDialog).getByRole("status")).toHaveTextContent("Loading workflow budgets...");
-    expect(configureGrokWorkflowBudget).toHaveBeenCalledWith({ backend: "acp:grok", threadId: response.threadId });
-    await act(async () => { completeRead(); });
-    expect(within(budgetDialog).getByRole("spinbutton", { name: /Default when omitted/ })).toHaveValue(128);
-    expect(budgetDialog.contains(document.activeElement)).toBe(true);
-    expect(tabEscapes(budgetDialog)).toEqual({ forward: [], backward: [] });
-    pressEscape();
-    expect(budgetDialog).not.toBeInTheDocument();
-    expect(document.activeElement).toBe(budgets);
-  });
-
   it("mounts the last turn's prompt before opening the header rewind on it", async () => {
     const entries: AppServerThreadEntry[] = [
       ...rewindTranscript,
@@ -1222,68 +1194,6 @@ describe("ThreadView", () => {
       .not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Rewind to before the last prompt" }))
       .not.toBeInTheDocument();
-  });
-
-  it("reads and updates distinct Grok workflow default and maximum budgets", async () => {
-    const configureGrokWorkflowBudget = vi
-      .fn()
-      .mockResolvedValueOnce({
-        backend: "acp:grok",
-        threadId: "grok-thread",
-        policy: { defaultAgentBudget: 128, maxAgentBudget: 1024 },
-      })
-      .mockResolvedValueOnce({
-        backend: "acp:grok",
-        threadId: "grok-thread",
-        policy: { defaultAgentBudget: 64, maxAgentBudget: 256 },
-      });
-    render(
-      <ThreadView
-        addOptimisticUserMessage={(_text) => "optimistic-1"}
-        backends={[]}
-        clearPendingRequest={() => undefined}
-        composerDisabled={false}
-        desktopApi={{ configureGrokWorkflowBudget }}
-        loading={false}
-        loadingMore={false}
-        messageCount={0}
-        onLoadOlder={async () => undefined}
-        removeOptimisticMessage={(_id) => undefined}
-        selectedThread={{
-          id: "grok-thread",
-          title: "Breakfast",
-          titleSource: "explicit",
-          source: "acp:grok",
-          executionMode: "default",
-          linkedDirectories: [],
-          inbox: { inInbox: true },
-        }}
-        skills={[]}
-        transcriptEntries={[]}
-      />,
-    );
-
-    fireEvent.click(
-      screen.getByRole("button", { name: "Configure Grok workflow budgets" }),
-    );
-    const defaultInput = await screen.findByRole("spinbutton", {
-      name: /Default when omitted/,
-    });
-    const maximumInput = screen.getByRole("spinbutton", {
-      name: /Enforced maximum/,
-    });
-    fireEvent.change(defaultInput, { target: { value: "64" } });
-    fireEvent.change(maximumInput, { target: { value: "256" } });
-    fireEvent.click(screen.getByRole("button", { name: "Save budgets" }));
-
-    await waitFor(() => {
-      expect(configureGrokWorkflowBudget).toHaveBeenLastCalledWith({
-        backend: "acp:grok",
-        threadId: "grok-thread",
-        defaultAgentBudget: 64,
-        maxAgentBudget: 256,
-      });
-    });
   });
 
   it("shows draggable empty thread chrome with messaging status", async () => {
@@ -3912,11 +3822,13 @@ describe("ThreadView", () => {
     const composerTextbox = screen.getByRole("textbox", { name: "New thread" });
     const composer = composerTextbox.closest(".composer");
     expect(composer).not.toBeNull();
-    expect(
-      await within(composer as HTMLElement).findByText(
-        "ACP agent authentication required",
-      ),
-    ).toHaveClass("composer__meta--error");
+    const reason = await within(composer as HTMLElement).findByText(
+      "ACP agent authentication required",
+    );
+    expect(reason.closest(".composer__band")).not.toBeNull();
+    expect(reason.closest(".composer__queued--unavailable")).toHaveClass(
+      "composer__queued--failed",
+    );
     expect(composerTextbox).toHaveAttribute(
       "contenteditable",
       "true",
@@ -5733,7 +5645,13 @@ describe("ThreadView", () => {
     expect(screen.getByText("Update useThreadSessionState.ts")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Update useThreadSessionState.ts/i }));
 
-    expect(screen.getByText("function messageMatchesOptimisticEntry(")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        (_, element) =>
+          element?.tagName === "CODE"
+          && element.textContent === "function messageMatchesOptimisticEntry(",
+      ),
+    ).toBeInTheDocument();
     expect(screen.queryByText("ignored.ts")).not.toBeInTheDocument();
 
     rerender(
@@ -5941,7 +5859,13 @@ describe("ThreadView", () => {
       screen.getByRole("button", { name: /Update useThreadSessionState.ts/i }),
     );
 
-    expect(screen.getByText("function messageMatchesOptimisticEntry(")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        (_, element) =>
+          element?.tagName === "CODE"
+          && element.textContent === "function messageMatchesOptimisticEntry(",
+      ),
+    ).toBeInTheDocument();
     expect(getThreadFileDiff).not.toHaveBeenCalled();
     expect(
       screen.getByRole("complementary", { name: /Edited 1 file, \+1, -2/ }),

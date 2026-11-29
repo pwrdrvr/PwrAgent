@@ -1989,7 +1989,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
         {rootResource?.state.rebaselineRequired ? (
           <SidebarShowMore kind="reload" label="Reload this directory" onClick={() => void props.pagedNavigation?.restart(rootResourceId)} />
         ) : rootResource?.state.page?.nextCursor ? (
-          <SidebarShowMore busy={rootResource.loading} label="Load more threads" onClick={() => void props.pagedNavigation?.loadMore(rootResourceId)} />
+          <SidebarShowMore busy={Boolean(rootResource.loadingMore)} label="Load more threads" onClick={() => void props.pagedNavigation?.loadMore(rootResourceId)} />
         ) : null}
       </>
     );
@@ -2373,12 +2373,12 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                       <div role="listitem">
                         {pinResource.loading && !pinResource.state.page ? <p className="sidebar-empty">Loading pinned threads…</p> : null}
                         {(pinResource.state.page?.rangeStart ?? 0) > 0 && !pinResource.state.rebaselineRequired ? (
-                          <SidebarShowMore kind="reload" busy={pinResource.loading} label="Show pinned threads from beginning" onClick={() => void props.pagedNavigation?.restart(pinResourceId)} />
+                          <SidebarShowMore kind="reload" busy={Boolean(pinResource.loadingMore)} label="Show pinned threads from beginning" onClick={() => void props.pagedNavigation?.restart(pinResourceId)} />
                         ) : null}
                         {pinResource.state.rebaselineRequired ? (
                           <SidebarShowMore kind="reload" label="Reload pinned threads" onClick={() => void props.pagedNavigation?.restart(pinResourceId)} />
                         ) : pinResource.state.page?.nextCursor ? (
-                          <SidebarShowMore busy={pinResource.loading} label="Load more pinned threads" onClick={() => void props.pagedNavigation?.loadMore(pinResourceId)} />
+                          <SidebarShowMore busy={Boolean(pinResource.loadingMore)} label="Load more pinned threads" onClick={() => void props.pagedNavigation?.loadMore(pinResourceId)} />
                         ) : null}
                       </div>
                     ) : null}
@@ -2408,7 +2408,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                             {snoozedResource.state.rebaselineRequired ? (
                               <SidebarShowMore kind="reload" label="Reload snoozed threads" onClick={() => void props.pagedNavigation?.restart(snoozedResourceId)} />
                             ) : (
-                              <SidebarShowMore busy={snoozedResource.loading} label="Load more snoozed threads" onClick={() => void props.pagedNavigation?.loadMore(snoozedResourceId)} />
+                              <SidebarShowMore busy={Boolean(snoozedResource.loadingMore)} label="Load more snoozed threads" onClick={() => void props.pagedNavigation?.loadMore(snoozedResourceId)} />
                             )}
                           </div>
                         ) : null}
@@ -2425,7 +2425,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
                             {settledResource.state.rebaselineRequired ? (
                               <SidebarShowMore kind="reload" label="Reload settled threads" onClick={() => void props.pagedNavigation?.restart(settledResourceId)} />
                             ) : (
-                              <SidebarShowMore busy={settledResource.loading} label="Load more settled threads" onClick={() => void props.pagedNavigation?.loadMore(settledResourceId)} />
+                              <SidebarShowMore busy={Boolean(settledResource.loadingMore)} label="Load more settled threads" onClick={() => void props.pagedNavigation?.loadMore(settledResourceId)} />
                             )}
                           </div>
                         ) : null}

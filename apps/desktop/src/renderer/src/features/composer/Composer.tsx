@@ -337,7 +337,10 @@ import {
 } from "./CodexSkillProfileControl";
 import { useModalDialog } from "../../lib/useModalDialog";
 import { AgentPresetDialog } from "./AgentPresetDialog";
-import { useViewportTooltip } from "../../lib/useViewportTooltip";
+import {
+  portalViewportTop,
+  useViewportTooltip,
+} from "../../lib/useViewportTooltip";
 import {
   findSkillTrigger,
   hydrateSkillLabelsWithMarkdown,
@@ -2737,7 +2740,10 @@ function ComposerThreadOptionsMenu(props: {
   );
 }
 
-type LaunchpadBranchOption = {
+/** Search row, eyebrow and three rows: below this the panel is not usable. */
+const BRANCH_PICKER_MIN_HEIGHT = 180;
+
+export type LaunchpadBranchOption = {
   name: string;
   /** Last commit time on the branch tip, in unix seconds. */
   lastCommitAt?: number;
@@ -2770,7 +2776,7 @@ type LaunchpadBranchOption = {
  * `role="listbox"` of `role="option"` rows — so existing tests and e2e specs
  * keep targeting it the same way.
  */
-function BranchPicker(props: {
+export function BranchPicker(props: {
   ariaLabel: string;
   className?: string;
   disabled?: boolean;
@@ -2839,7 +2845,32 @@ function BranchPicker(props: {
   // it cannot extend beneath the thread sidebar; dialog uses fall back to the
   // viewport gutters. Runs before paint so there's no visible jump, and
   // re-clamps on resize while open.
-  const menuStyle = useComposerPopoverClamp(open, menuRef);
+  const clampStyle = useComposerPopoverClamp(open, menuRef);
+  // The panel opens upward with a fixed height. The composer chip sits near
+  // the window's bottom edge, but the handoff dialog's field sits mid-window,
+  // where 420px can run past the top. Cap the box by the room above the
+  // trigger, measured on open and on resize, never per keystroke, so the box
+  // still holds while the operator filters.
+  const [roomAbove, setRoomAbove] = useState<number>();
+  useLayoutEffect(() => {
+    if (!open) {
+      setRoomAbove(undefined);
+      return;
+    }
+    const measure = (): void => {
+      const top = ref.current?.getBoundingClientRect().top;
+      if (top !== undefined) {
+        setRoomAbove(
+          Math.max(BRANCH_PICKER_MIN_HEIGHT, Math.floor(top - portalViewportTop() - 20)),
+        );
+      }
+    };
+    measure();
+    window.addEventListener("resize", measure);
+    return () => window.removeEventListener("resize", measure);
+  }, [open, ref]);
+  const menuStyle =
+    roomAbove === undefined ? clampStyle : { ...clampStyle, maxHeight: roomAbove };
 
   const nowMs = Date.now();
   const selectedOption =
@@ -3039,7 +3070,7 @@ function BranchPicker(props: {
   );
 }
 
-function ReviewBranchPicker(props: {
+export function ReviewBranchPicker(props: {
   ariaLabel: string;
   onChange: (value: string) => void;
   options: LaunchpadBranchOption[];
@@ -13920,6 +13951,13 @@ function useComposerController(props: ComposerProps) {
       <ThreadHandoffComposerBand
         threadKey={props.thread ? threadSummaryIdentityKey(props.thread) : undefined}
       />
+      <ComposerUnavailableRow
+        backendUnavailable={Boolean(
+          props.disabled && backend?.available === false && !backend.discoveryPending,
+        )}
+        launchpad={Boolean(props.launchpad)}
+        unavailableReason={props.unavailableReason}
+      />
       {/* Topmost in the band after that: ambient agent work the operator did not just
           launch. Env action rows sit below it, nearer the input, because they
           carry the Stop the operator is most likely to reach for. */}
@@ -14072,6 +14110,15 @@ function useComposerController(props: ComposerProps) {
           </div>
         </div>
       ) : null}
+
+      <ComposerQueuedAgentRow
+        agentChange={props.thread?.agentChange}
+        canCancel={Boolean(props.desktopApi?.setThreadAgent)}
+        cancelling={agentThreadSaving}
+        onCancel={() => {
+          void changeAgentThread(Boolean(props.thread?.agent));
+        }}
+      />
 
       {prAutoDispatchPending ? (
         <div
@@ -18044,36 +18091,6 @@ function useComposerController(props: ComposerProps) {
         <fieldset className="composer__pending-controls" disabled={preparingSend}>
         {renderComposerWorkspaceHandoff()}
         </fieldset>
-
-        {props.unavailableReason ? (
-         <p className="composer__meta composer__meta--error">
-           {props.unavailableReason}
-         </p>
-        ) : null}
-        {props.thread?.agentChange && !props.thread.agentChange.error ? (
-          <p className="composer__meta" role="status">
-            {formatAgentChangeStatus(props.thread.agentChange)}
-          </p>
-        ) : null}
-        {!props.skillError && props.skillLoading ? (
-          <p className="composer__meta">Loading skills…</p>
-        ) : null}
-        {props.updatingExecutionMode ? (
-          <p className="composer__meta">
-            Switching to {formatExecutionModeLabel(props.updatingExecutionMode)}…
-          </p>
-        ) : null}
-        {props.disabled && backend?.available === false && !backend.discoveryPending ? (
-          <p className="composer__meta">
-            {props.launchpad
-              ? "This backend is unavailable right now. Your draft stays here until send is available again."
-              : "This thread's backend is unavailable right now. You can keep drafting, but send is unavailable."}
-          </p>
-        ) : !props.pendingRequestActive && props.pendingUserInputActive ? (
-          <p className="composer__meta">
-            Waiting for input before this turn can continue.
-          </p>
-        ) : null}
         </form>
         {fullAccessRiskDialog}
         {renderComposerImageLightbox()}
@@ -18102,6 +18119,108 @@ function formatQueuedPermissionLabel(
 
 function ComposerView({ render }: { render: () => ReactNode }) {
   return render();
+}
+
+/**
+ * Band row explaining why sending is currently blocked (backend unavailable,
+ * auth required, or offline remote machine) without pushing `.composer__box`
+ * upward from below.
+ */
+function ComposerUnavailableRow({
+  backendUnavailable,
+  launchpad,
+  unavailableReason,
+}: {
+  backendUnavailable: boolean;
+  launchpad: boolean;
+  unavailableReason: string | undefined;
+}): ReactNode {
+  if (!unavailableReason && !backendUnavailable) return null;
+  const label = backendUnavailable ? "Backend unavailable" : "Unavailable";
+  const draftingNote = unavailableReason
+    ? launchpad
+      ? "Your draft stays here until send is available again."
+      : "You can keep drafting, but send is unavailable."
+    : launchpad
+      ? "This backend is unavailable right now. Your draft stays here until send is available again."
+      : "This thread's backend is unavailable right now. You can keep drafting, but send is unavailable.";
+
+  return (
+    <div
+      className={[
+        "composer__queued",
+        "composer__queued--unavailable",
+        unavailableReason ? "composer__queued--failed" : "",
+      ].filter(Boolean).join(" ")}
+      aria-label={label}
+    >
+      <div className="composer__queued-copy">
+        <span className="composer__queued-label">{label}</span>
+        {unavailableReason ? (
+          <span className="composer__queued-text composer__queued-text--wrap">
+            {unavailableReason}
+          </span>
+        ) : null}
+        {backendUnavailable ? (
+          <span
+            className={
+              unavailableReason
+                ? "composer__queued-note"
+                : "composer__queued-text composer__queued-text--wrap"
+            }
+          >
+            {draftingNote}
+          </span>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Band row for an Agent promotion/removal queued behind an active turn,
+ * paired with `Permissions queued` above `.composer__box`.
+ */
+function ComposerQueuedAgentRow({
+  agentChange,
+  canCancel,
+  cancelling,
+  onCancel,
+}: {
+  agentChange: NavigationThreadSummary["agentChange"];
+  canCancel: boolean;
+  cancelling: boolean;
+  onCancel: () => void;
+}): ReactNode {
+  if (!agentChange || agentChange.error) return null;
+  return (
+    <div
+      className="composer__queued composer__queued--permissions"
+      aria-label="Queued Agent change"
+    >
+      <div className="composer__queued-copy">
+        <span className="composer__queued-label">Agent queued</span>
+        <span
+          className="composer__queued-text composer__queued-text--wrap"
+          role="status"
+        >
+          {formatAgentChangeStatus(agentChange)}
+        </span>
+      </div>
+      {canCancel ? (
+        <div className="composer__queued-actions">
+          <button
+            className="composer__secondary-action"
+            disabled={cancelling}
+            type="button"
+            onClick={onCancel}
+          >
+            Cancel
+          </button>
+        </div>
+      ) : null}
+    </div>
+  );
 }
 
 /**

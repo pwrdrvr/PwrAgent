@@ -4,6 +4,7 @@ import type {
   PrAutoDispatchScheduleResult,
   PrAutoDispatchBudgetReservationResult,
   PrAutoDispatchBudgetCompletionResult,
+  PrAutoDispatchRefundResult,
   PrStatusWatchClaim,
   PrStatusWatchThreadRef,
   PrStatusWatchAdvanceResult,
@@ -6872,12 +6873,14 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       this.putThread(threadKey, nextState);
       // A move leaves no stale rank behind in the group the thread left.
       const previousParentId = current.parentThreadId?.trim();
-      if (previousParentId && !current.parentThreadInstanceId) {
-        const previousKey = buildThreadIdentityKey(current.parentThreadBackend ?? params.backend, previousParentId);
-        const nextKey = parentThreadId && !parentThreadInstanceId
-          ? buildThreadIdentityKey(parentThreadBackend!, parentThreadId)
-          : undefined;
-        const previous = previousKey === nextKey ? undefined : this.getThread(previousKey);
+      const previousKey = previousParentId && !current.parentThreadInstanceId
+        ? buildThreadIdentityKey(current.parentThreadBackend ?? params.backend, previousParentId)
+        : undefined;
+      const nextKey = parentThreadId && !parentThreadInstanceId
+        ? buildThreadIdentityKey(parentThreadBackend!, parentThreadId)
+        : undefined;
+      if (previousKey && previousKey !== nextKey) {
+        const previous = this.getThread(previousKey);
         if (previous?.subthreadOrder?.includes(params.threadId)) {
           this.putThread(previousKey, {
             ...previous,
@@ -6885,19 +6888,20 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
           });
         }
       }
-      if (parentThreadId && !parentThreadInstanceId) {
-        const parentKey = buildThreadIdentityKey(parentThreadBackend!, parentThreadId);
-        const parent = this.getThread(parentKey) ?? {
+      if (nextKey && previousKey !== nextKey) {
+        const parent = this.getThread(nextKey) ?? {
           backend: parentThreadBackend!,
-          threadId: parentThreadId,
+          threadId: parentThreadId!,
           executionMode: "default" as const,
           extraLinkedDirectories: [],
         };
-        // Linking a child again keeps the place it already has.
+        // Linking a child again keeps the place it already has. A newly linked
+        // child lands at the top of the parent's child list, matching newest-first
+        // creation order and starting-row placement.
         if (!parent.subthreadOrder?.includes(params.threadId)) {
-          this.putThread(parentKey, {
+          this.putThread(nextKey, {
             ...parent,
-            subthreadOrder: [...(parent.subthreadOrder ?? []), params.threadId],
+            subthreadOrder: [params.threadId, ...(parent.subthreadOrder ?? [])],
           });
         }
       }
@@ -8657,6 +8661,13 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return reset();
   }
 
+  async hasDispatchedPrAutoFixFingerprint(params: { prKey: string; fingerprint: string }): Promise<boolean> {
+    return this.stateDb.raw.prepare(
+      `SELECT 1 FROM pr_auto_dispatch_claims
+       WHERE pr_key = ? AND fingerprint = ? AND status = 'dispatched'`,
+    ).get(params.prKey, params.fingerprint) !== undefined;
+  }
+
   async scheduleThreadPrAutoDispatch(params: {
     backend: ThreadOverlayState["backend"];
     threadId: string;
@@ -9151,16 +9162,16 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return reject.immediate();
   }
 
-  async restoreThreadPrAutoDispatchAfterBusy(params: {
+  async refundThreadPrAutoDispatch(params: {
     backend: ThreadOverlayState["backend"];
     budgetConfig: PrAutoDispatchBudgetConfig;
     threadId: string;
     fingerprint: string;
     ownerId: string;
-    scheduledAt: number;
+    next: { status: "pending"; scheduledAt: number } | { status: "deferred" };
     now: number;
-  }): Promise<ThreadPrAutoDispatchPending | undefined> {
-    const restore = this.stateDb.raw.transaction(() => {
+  }): Promise<PrAutoDispatchRefundResult | undefined> {
+    const refund = this.stateDb.raw.transaction((): PrAutoDispatchRefundResult | undefined => {
       const claim = this.stateDb.raw
         .prepare(
           `SELECT pr_key, status, payload
@@ -9183,7 +9194,9 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       }
       const thread = this.getThread(buildThreadIdentityKey(params.backend, params.threadId));
       const retired = thread?.prAutoDispatchEnabled !== true || this.isThreadArchivedForPrAutomation(params);
-      const pending = { ...record.pending, scheduledAt: params.scheduledAt };
+      const pending = params.next.status === "pending"
+        ? { ...record.pending, scheduledAt: params.next.scheduledAt }
+        : record.pending;
       const pendingRecord = clearPrAutoDispatchLease({ ...record, pending });
       this.stateDb.raw
         .prepare(
@@ -9193,8 +9206,8 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
              AND status = 'dispatching'`,
         )
         .run(
-          retired ? "cancelled" : "pending",
-          params.scheduledAt,
+          retired ? "cancelled" : params.next.status,
+          pending.scheduledAt,
           params.now,
           JSON.stringify(pendingRecord),
           params.backend,
@@ -9220,9 +9233,10 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         now: params.now,
         threadId: params.threadId,
       });
-      return retired ? undefined : pending;
+      if (retired) return { status: "cancelled" };
+      return params.next.status === "pending" ? { status: "pending", pending } : { status: "deferred" };
     });
-    return restore.immediate();
+    return refund.immediate();
   }
 
   async renewThreadPrAutoDispatchLease(params: {
@@ -14274,6 +14288,7 @@ export type OverlayStoreLike = Pick<
   | "getPrAutoDispatchCandidateWinner"
   | "listPrAutoDispatchCandidates"
   | "resetThreadPrAutoDispatchForOperator"
+  | "hasDispatchedPrAutoFixFingerprint"
   | "scheduleThreadPrAutoDispatch"
   | "beginThreadPrAutoDispatch"
   | "getPrAutoDispatchBudgetStatus"
@@ -14281,7 +14296,7 @@ export type OverlayStoreLike = Pick<
   | "resumePrAutoDispatchBudget"
   | "reserveThreadPrAutoDispatchBudget"
   | "rejectThreadPrAutoDispatchForBudget"
-  | "restoreThreadPrAutoDispatchAfterBusy"
+  | "refundThreadPrAutoDispatch"
   | "renewThreadPrAutoDispatchLease"
   | "finishThreadPrAutoDispatch"
   | "cancelThreadPrAutoDispatch"

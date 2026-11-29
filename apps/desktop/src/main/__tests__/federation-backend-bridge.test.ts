@@ -4567,6 +4567,11 @@ describe("federation backend bridge", () => {
         threadId: "thread-1",
         requestId: "approval-1",
       })),
+      approveGuardianDeniedAction: vi.fn(async () => ({
+        backend: "codex" as const,
+        threadId: "thread-1",
+        approved: true,
+      })),
       runCodexEnvironmentAction: vi.fn(async () => ({
         backend: "codex" as const,
         threadId: "thread-1",
@@ -5045,6 +5050,11 @@ describe("federation backend bridge", () => {
         updateThreadExpectedBranch: vi.fn(),
         retainThreadBranchDrift: vi.fn(),
         submitServerRequest: vi.fn(),
+        approveGuardianDeniedAction: vi.fn(async () => ({
+          backend: "codex" as const,
+          threadId: "thread-1",
+          approved: true,
+        })),
         runCodexEnvironmentAction: vi.fn(),
         listBackgroundTerminals: vi.fn(async () => ({ supported: true, terminals: [] })),
         terminateBackgroundTerminal: vi.fn(async () => ({ terminated: true })),

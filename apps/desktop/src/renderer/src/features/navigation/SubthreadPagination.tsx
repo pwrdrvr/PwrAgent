@@ -39,7 +39,7 @@ export function SubthreadPagination(props: {
         />
       ) : resource.state.page?.nextCursor ? (
         <SidebarShowMore
-          busy={resource.loading}
+          busy={Boolean(resource.loadingMore)}
           label={resource.id.endsWith(":viewer") ? "Load more sub-threads on this machine" : "Load more sub-threads"}
           onClick={() => void props.pagedNavigation?.loadMore(resource.id)}
         />

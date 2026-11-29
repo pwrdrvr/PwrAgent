@@ -6234,12 +6234,12 @@ describe("DesktopBackendRegistry", () => {
         event.notification.method === "thread/pin/added"
         || event.notification.method === "thread/subthreadsCollapsed/updated"),
     ).toEqual([]);
-    await expect(
-      overlayStore.getThreadOverlayState({
-        backend: "codex",
-        threadId: "thread-remote-parent",
-      }),
-    ).resolves.toBeUndefined();
+    const remoteParentOverlay = await overlayStore.getThreadOverlayState({
+      backend: "codex",
+      threadId: "thread-remote-parent",
+    });
+    expect(remoteParentOverlay?.pinnedRank).toBeUndefined();
+    expect(remoteParentOverlay?.subthreadsCollapsed).toBeUndefined();
     await expect(
       overlayStore.getThreadOverlayState({
         backend: "codex",
@@ -12115,6 +12115,8 @@ command = "pnpm dev"
     expect(steerSession).toHaveBeenCalledWith({
       sessionId: "grok-session-1",
       text: "Add blueberries",
+      prompt: "Add blueberries",
+      parts: [{ type: "text", text: "Add blueberries" }],
       content: [{ type: "text", text: "Add blueberries" }],
       interjectionId: "grok-steer-1",
     });
@@ -12607,60 +12609,6 @@ command = "pnpm dev"
       mode: "conversation-and-files",
     })).rejects.toThrow("cannot restore files");
     expect(rewindSession).not.toHaveBeenCalled();
-
-    await registry.close();
-  });
-
-  it("serializes Grok workflow-budget changes with ACP prompt starts", async () => {
-    const backend = "acp:grok" as const;
-    const sessions: AcpSessionMetadata[] = [{
-      backendId: backend,
-      sessionId: "grok-session-budget-lock",
-      title: "Breakfast poem",
-      createdAt: 1000,
-      updatedAt: 2000,
-      executionMode: "default",
-      status: "idle",
-    }];
-    const budgetDeferred = createDeferred<{
-      defaultAgentBudget: number;
-      maxAgentBudget: number;
-    }>();
-    const installedAgent = {
-      ...createKimiAgentRecord(backend),
-      registryId: "grok",
-      name: "Grok Build",
-    };
-    const configureWorkflowBudget = vi.fn(
-      async () => await budgetDeferred.promise,
-    );
-    const { registry, startPrompt } = createKimiAcpRegistry({
-      acpBackendId: backend,
-      installedAgent,
-      sessions,
-      configureWorkflowBudget,
-    });
-
-    const configure = registry.configureGrokWorkflowBudget({
-      backend,
-      threadId: "grok-session-budget-lock",
-      defaultAgentBudget: 4,
-      maxAgentBudget: 8,
-    });
-    await waitForCondition(() => configureWorkflowBudget.mock.calls.length === 1);
-    const start = registry.startTurn({
-      backend,
-      threadId: "grok-session-budget-lock",
-      input: [{ type: "text", text: "Write another poem" }],
-    });
-    await flushAsync();
-    expect(startPrompt).not.toHaveBeenCalled();
-
-    budgetDeferred.resolve({ defaultAgentBudget: 4, maxAgentBudget: 8 });
-    await expect(configure).resolves.toMatchObject({
-      policy: { defaultAgentBudget: 4, maxAgentBudget: 8 },
-    });
-    await expect(start).resolves.toMatchObject({ turnId: "turn-1" });
 
     await registry.close();
   });

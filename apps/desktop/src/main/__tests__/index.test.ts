@@ -934,11 +934,9 @@ describe("bootstrapApp", () => {
     const pendingWakes = await import("../app-server/navigation-detail-service");
     const advisorySpy = vi.spyOn(advisory, "setBundledGitLfsAdvisory");
     const projectorSpy = vi.spyOn(pendingWakes, "setNavigationDetailPendingWakesProjector");
-    const signature = await import("../acp/grok-managed-runtime");
     const progress = await import("../managed-runtime-progress");
     const preview = await import("../messaging/inbound-preview-bus");
     const federation = await import("../federation/federation-runtime");
-    const signatureSpy = vi.spyOn(signature, "setManagedGrokSignatureRejectionReporter");
     const progressSpy = vi.spyOn(progress, "subscribeManagedRuntimeProgress");
     const previewSpy = vi.spyOn(preview, "setInboundPreviewSink");
     startupProfilerInstance.start.mockResolvedValue();
@@ -967,7 +965,6 @@ describe("bootstrapApp", () => {
       ...recordOwnerCalls(getDesktopConfigStore, "config", /^subscribe$/),
       ...recordCall("setBundledGitLfsAdvisory", advisorySpy),
       ...recordCall("setNavigationDetailPendingWakesProjector", projectorSpy),
-      ...recordCall("setManagedGrokSignatureRejectionReporter", signatureSpy),
       ...recordCall("subscribeManagedRuntimeProgress", progressSpy),
       ...recordCall("setFederationMessagingPlatformStatusReader", federation.setFederationMessagingPlatformStatusReader),
       ...recordCall("setInboundPreviewSink", previewSpy),
@@ -988,7 +985,7 @@ describe("bootstrapApp", () => {
     const legacy = legacyOwnerBoot.events.map((name) => name.replace(/getDesktopBackendRegistry\(\)/g, "registry")
       .replace(/getDesktopFederationRuntime\(\)/g, "federation"));
     const isHandler = (name: string) => /^(registry|federation)\.set/.test(name)
-      || ["setBundledGitLfsAdvisory", "setNavigationDetailPendingWakesProjector", "setManagedGrokSignatureRejectionReporter",
+      || ["setBundledGitLfsAdvisory", "setNavigationDetailPendingWakesProjector",
         "setFederationMessagingPlatformStatusReader", "setInboundPreviewSink"].includes(name);
     const legacyHandlers = legacy.filter(isHandler);
     // Include the owner handlers added after the boot recording.
@@ -1037,7 +1034,6 @@ describe("bootstrapApp", () => {
       .toThrow(/setMessagingArchiveCleaner/);
     advisorySpy.mockRestore();
     projectorSpy.mockRestore();
-    signatureSpy.mockRestore();
     progressSpy.mockRestore();
     previewSpy.mockRestore();
   });

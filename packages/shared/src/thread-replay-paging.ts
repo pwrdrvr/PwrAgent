@@ -503,5 +503,15 @@ function compactOversizedEntry(entry: AppServerThreadEntry): AppServerThreadEntr
         ...(entry.status ? { status: entry.status } : {}),
         ...(entry.turn ? { turn: entry.turn } : {}),
       };
+    case "reasoning":
+      return {
+        type: "reasoning",
+        id: entry.id,
+        summary: [FEDERATION_OMITTED_ENTRY_TEXT],
+        content: [],
+        ...(entry.createdAt ? { createdAt: entry.createdAt } : {}),
+        ...(entry.status ? { status: entry.status } : {}),
+        ...(entry.turn ? { turn: entry.turn } : {}),
+      };
   }
 }

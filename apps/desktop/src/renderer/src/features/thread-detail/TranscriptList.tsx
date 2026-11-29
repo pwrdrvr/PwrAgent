@@ -94,6 +94,7 @@ import { TranscriptActivity } from "./TranscriptActivity";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 import { TranscriptMessage } from "./TranscriptMessage";
 import { TranscriptPlan } from "./TranscriptPlan";
+import { TranscriptReasoning } from "./TranscriptReasoning";
 import { TranscriptReview } from "./TranscriptReview";
 import { TranscriptWorkPhaseGroup } from "./TranscriptWorkPhaseGroup";
 import { createTranscriptReadingAnchor } from "./transcript-reading-anchor";
@@ -160,7 +161,7 @@ type TranscriptListProps = {
     | "readMarkdownFile"
     | "onAgentEvent"
     | "readThread"
-  >;
+  > & Partial<Pick<DesktopApi, "approveGuardianDeniedAction">>;
   directoryPaths?: string[];
   entries: AppServerThreadEntry[];
   error?: string;
@@ -491,7 +492,8 @@ function pendingRequestActionPresentation(action: PendingRequestAction): {
     return { label: action.label };
   }
 
-  const responseDecision = asRecord(action.response.decision);
+  const responseDecision =
+    "decision" in action.response ? asRecord(action.response.decision) : undefined;
   const amendment = asRecord(
     responseDecision?.acceptWithExecpolicyAmendment
     ?? responseDecision?.accept_with_execpolicy_amendment,
@@ -604,6 +606,12 @@ function approvalContextMarkdown(
   }
   if (context.displayGrantRoot) {
     lines.push(`Write root: ${context.displayGrantRoot}`);
+  }
+  if (context.macosPermissions?.length) {
+    lines.push("macOS permissions:");
+    for (const permission of context.macosPermissions) {
+      lines.push(`- ${permission.label}: ${permission.access}`);
+    }
   }
 
   return lines.join("\n");
@@ -1368,6 +1376,8 @@ export function TranscriptList(props: TranscriptListProps) {
             fileViewerContext={props.fileViewerContext}
             threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
           />
+        ) : item.entry.type === "reasoning" ? (
+          <TranscriptReasoning entry={item.entry} />
         ) : item.entry.type === "review" ? (
           <TranscriptReview
             applications={props.applications}

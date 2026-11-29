@@ -159,8 +159,6 @@ export const THREAD_MAINTENANCE_RUN_CHANGED_EVENT_CHANNEL =
 export const WINDOW_OPEN_THREAD_MAINTENANCE_CHANNEL = "window:open-thread-maintenance";
 export const GITHUB_PR_SAML_ENFORCEMENT_EVENT_CHANNEL =
   "app-server:github-pr-saml-enforcement";
-export const MANAGED_GROK_SIGNATURE_REJECTED_EVENT_CHANNEL =
-  "acp:managed-grok-signature-rejected";
 export const MANAGED_RUNTIME_PROGRESS_EVENT_CHANNEL =
   "managed-runtime:progress-event";
 export const MANAGED_RUNTIME_PROGRESS_READ_CHANNEL =
@@ -202,6 +200,7 @@ export const THREAD_MIGRATION_RETRY_CHANNEL = "thread-migration:retry";
 export const BACKEND_LIST_CHANNEL = "backend:list";
 export const ACP_AGENTS_LIST_CHANNEL = "acp-agents:list";
 export const ANTIGRAVITY_SETUP_CHANNEL = "antigravity:setup";
+export const GROK_SETUP_CHANNEL = "grok:setup";
 export const ACP_AGENT_UPDATE_ACKNOWLEDGE_CHANNEL =
   "acp-agents:acknowledge-update";
 export const PROVIDER_CATALOG_REFRESH_START_CHANNEL =
@@ -332,8 +331,6 @@ export const AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL =
   "agent:continue-claude-thread-in-new-session";
 export const AGENT_SIGN_IN_CLAUDE_CHANNEL = "agent:sign-in-claude";
 export const AGENT_CLAUDE_GATEWAY_CHANNEL = "agent:claude-gateway";
-export const AGENT_CONFIGURE_GROK_WORKFLOW_BUDGET_CHANNEL =
-  "agent:configure-grok-workflow-budget";
 export const AGENT_SET_THREAD_EXECUTION_MODE_CHANNEL = "agent:set-thread-execution-mode";
 export const AGENT_QUEUE_THREAD_EXECUTION_MODE_CHANNEL =
   "agent:queue-thread-execution-mode";
@@ -366,6 +363,8 @@ export const AGENT_RUN_CODEX_ENVIRONMENT_ACTION_CHANNEL =
   "agent:run-codex-environment-action";
 export const AGENT_LIST_BACKGROUND_TERMINALS_CHANNEL = "agent:list-background-terminals";
 export const AGENT_TERMINATE_BACKGROUND_TERMINAL_CHANNEL = "agent:terminate-background-terminal";
+export const AGENT_APPROVE_GUARDIAN_DENIED_ACTION_CHANNEL = "agent:approve-guardian-denied-action";
+export const AGENT_LIST_CODEX_HOOKS_CHANNEL = "agent:list-codex-hooks";
 export const AGENT_STOP_CODEX_ENVIRONMENT_ACTION_CHANNEL =
   "agent:stop-codex-environment-action";
 export const AGENT_SET_CODEX_THREAD_ENVIRONMENT_CHANNEL =

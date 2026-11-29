@@ -317,14 +317,76 @@ describe("AcpAgentClient", () => {
     }
   });
 
-  it("sends Grok steering and workflow-budget extension payloads", async () => {
+  it("sends Grok _x.ai/interject steering payloads and initialize clientType metadata", async () => {
     const transport = new FakeAcpAgentTransport({
       "session/new": { sessionId: "grok-session" },
-      "_x.ai/session/steer": {
-        result: { status: "queued", delivery: "currentTurn" },
+      "_x.ai/interject": {
+        result: { status: "queued" },
       },
-      "_x.ai/session/workflow_budget": {
-        result: { defaultAgentBudget: 64, maxAgentBudget: 256 },
+    });
+    const client = new AcpAgentClient({
+      backendId: "acp:grok",
+      supportsTurnSteering: true,
+      store,
+      transport,
+    });
+    await client.initialize();
+    const initRequest = transport.requests.find((request) => request.method === "initialize");
+    expect(initRequest?.params).toMatchObject({
+      _meta: { clientType: "extension" },
+    });
+
+    const session = await client.startSession({
+      executionMode: "default",
+      mcpServers: "none",
+    });
+
+    // Text-only interject omits `content`.
+    await expect(client.steerSession({
+      sessionId: session.sessionId,
+      text: "Add berries",
+      content: [{ type: "text", text: "Add berries" }],
+      interjectionId: "steer-1",
+    })).resolves.toEqual({ delivery: "currentTurn" });
+
+    // Interject with images sends only image blocks in `content`.
+    await expect(client.steerSession({
+      sessionId: session.sessionId,
+      text: "Use this layout",
+      content: [
+        { type: "text", text: "Use this layout" },
+        { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
+      ],
+      interjectionId: "steer-2",
+    })).resolves.toEqual({ delivery: "currentTurn" });
+
+    expect(transport.requests.slice(-2)).toEqual([
+      {
+        method: "_x.ai/interject",
+        params: {
+          sessionId: "grok-session",
+          text: "Add berries",
+        },
+        timeoutMs: 20_000,
+      },
+      {
+        method: "_x.ai/interject",
+        params: {
+          sessionId: "grok-session",
+          text: "Use this layout",
+          content: [{ type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" }],
+        },
+        timeoutMs: 20_000,
+      },
+    ]);
+    await client.dispose();
+  });
+
+  it("rejects Grok _x.ai/interject when the agent does not queue it", async () => {
+    const transport = new FakeAcpAgentTransport({
+      "session/new": { sessionId: "grok-session" },
+      "_x.ai/interject": {
+        result: { status: "ignored" },
       },
     });
     const client = new AcpAgentClient({
@@ -341,37 +403,11 @@ describe("AcpAgentClient", () => {
 
     await expect(client.steerSession({
       sessionId: session.sessionId,
-      text: "Add berries",
-      content: [{ type: "text", text: "Add berries" }],
-      interjectionId: "steer-1",
-    })).resolves.toEqual({ delivery: "currentTurn" });
-    await expect(client.configureWorkflowBudget({
-      sessionId: session.sessionId,
-      defaultAgentBudget: 64,
-      maxAgentBudget: 256,
-    })).resolves.toEqual({ defaultAgentBudget: 64, maxAgentBudget: 256 });
-
-    expect(transport.requests.slice(-2)).toEqual([
-      {
-        method: "_x.ai/session/steer",
-        params: {
-          sessionId: "grok-session",
-          text: "Add berries",
-          interjectionId: "steer-1",
-          content: [{ type: "text", text: "Add berries" }],
-        },
-        timeoutMs: 20_000,
-      },
-      {
-        method: "_x.ai/session/workflow_budget",
-        params: {
-          sessionId: "grok-session",
-          defaultAgentBudget: 64,
-          maxAgentBudget: 256,
-        },
-        timeoutMs: 20_000,
-      },
-    ]);
+      text: "Too late",
+      content: [{ type: "text", text: "Too late" }],
+      interjectionId: "steer-rejected",
+    })).rejects.toThrow("Grok did not queue the interjection");
+    await client.dispose();
   });
 
   it("separates Antigravity's in-flight generation, compaction request, and continuation context reports", async () => {
@@ -1285,21 +1321,46 @@ describe("AcpAgentClient", () => {
       "session/prompt",
     ]);
     expect(transport.requests[0]?.params).toEqual({
-      protocolVersion: 1,
+      protocolVersion: 2,
       clientCapabilities: {
         auth: {
           terminal: false,
         },
         elicitation: {
           form: {},
+          url: {},
         },
         fs: {
-          readTextFile: false,
-          writeTextFile: false,
+          readTextFile: true,
+          writeTextFile: true,
         },
-        terminal: false,
+        terminal: true,
+        session: {
+          compaction: {},
+          notices: {},
+        },
       },
       clientInfo: {
+        name: "pwragent",
+        title: "PwrAgent",
+        version: "0.0.0",
+      },
+      capabilities: {
+        elicitation: {
+          form: {},
+          url: {},
+        },
+        fs: {
+          readTextFile: {},
+          writeTextFile: {},
+        },
+        terminal: {},
+        session: {
+          compaction: {},
+          notices: {},
+        },
+      },
+      info: {
         name: "pwragent",
         title: "PwrAgent",
         version: "0.0.0",

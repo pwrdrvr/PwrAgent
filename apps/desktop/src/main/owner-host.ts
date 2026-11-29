@@ -1,6 +1,5 @@
 import type { OwnerRuntimePolicy } from "./owner-runtime-policy";
 import type { ManagedRuntimeProgress } from "../shared/managed-runtime-progress";
-import type { ManagedGrokSignatureRejectedEvent } from "../shared/managed-grok-signature";
 import type { StorageMaintenanceHost } from "./storage-maintenance-host";
 import type { BootstrapAppearance } from "./settings/appearance-bootstrap";
 import type { SettingsSecretEncryption } from "@pwragent/owner-core/settings-secret-storage";
@@ -34,7 +33,6 @@ export interface RendererEventSink {
   environmentSetupProgress(event: CodexEnvironmentSetupProgressEvent): void;
   inboundPreview(message: InboundPreviewMessage): void;
   managedRuntimeProgress(event: ManagedRuntimeProgress): void;
-  managedGrokSignatureRejected(event: ManagedGrokSignatureRejectedEvent): void;
 }
 
 export interface HostImage {

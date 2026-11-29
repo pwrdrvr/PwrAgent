@@ -180,7 +180,6 @@ import type {
   CodexProtocolCaptureStatus,
 } from "../../../shared/codex-protocol-capture";
 import type { HotCpuFinalCaptureFailedEvent, HotCpuPostCapEvent, HotCpuProfileCapturedEvent, HotCpuRearmableCapture, RearmHotCpuProfileRequest } from "../../../shared/hot-cpu-profile";
-import type { ManagedGrokSignatureRejectedEvent } from "../../../shared/managed-grok-signature";
 import type { ManagedRuntimeProgress } from "../../../shared/managed-runtime-progress";
 import type { CodexUserUpdateState } from "../../../shared/codex-user-update";
 import type {
@@ -233,8 +232,6 @@ import type {
   CompactThreadResponse,
   ForkThreadRequest,
   ForkThreadResponse,
-  ConfigureGrokWorkflowBudgetRequest,
-  ConfigureGrokWorkflowBudgetResponse,
   EnsureDirectoryLaunchpadRequest,
   EnsureDirectoryLaunchpadResponse,
   InterruptTurnRequest,
@@ -329,6 +326,10 @@ import type {
   SubmitThreadReplyRequest,
   SubmitThreadReplyResponse,
   StartTurnResponse,
+  ApproveGuardianDeniedActionRequest,
+  ApproveGuardianDeniedActionResponse,
+  ListCodexHooksRequest,
+  ListCodexHooksResponse,
   SubmitServerRequestRequest,
   SubmitServerRequestResponse,
   TrustCodexProjectRequest,
@@ -1617,9 +1618,6 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   signInClaude?: () => Promise<void>;
   /** Claude Code's interactive LLM gateway sign-in on this machine. */
   claudeGateway?: (request: ClaudeGatewayRequest) => Promise<ClaudeGatewayResponse>;
-  configureGrokWorkflowBudget?: (
-    request: ConfigureGrokWorkflowBudgetRequest,
-  ) => Promise<ConfigureGrokWorkflowBudgetResponse>;
   setThreadExecutionMode?: (
     request: SetThreadExecutionModeRequest
   ) => Promise<SetThreadExecutionModeResponse>;
@@ -1658,6 +1656,12 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   ) => Promise<RunCodexEnvironmentActionResponse>;
   listBackgroundTerminals?: (request: ListBackgroundTerminalsRequest) => Promise<ListBackgroundTerminalsResponse>;
   terminateBackgroundTerminal?: (request: TerminateBackgroundTerminalRequest) => Promise<TerminateBackgroundTerminalResponse>;
+  approveGuardianDeniedAction?: (
+    request: ApproveGuardianDeniedActionRequest,
+  ) => Promise<ApproveGuardianDeniedActionResponse>;
+  listCodexHooks?: (
+    request?: ListCodexHooksRequest,
+  ) => Promise<ListCodexHooksResponse>;
   stopCodexEnvironmentAction?: (
     request: StopCodexEnvironmentActionRequest,
   ) => Promise<StopCodexEnvironmentActionResponse>;
@@ -1728,6 +1732,9 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   antigravitySetup?: (
     request: import("../../../shared/antigravity-setup").AntigravitySetupRequest,
   ) => Promise<import("../../../shared/antigravity-setup").AntigravitySetupResult>;
+  grokSetup?: (
+    request: import("../../../shared/grok-setup").GrokSetupRequest,
+  ) => Promise<import("../../../shared/grok-setup").GrokSetupResult>;
   /** Start the Settings all-provider catalog refresh, or join the one running. */
   startProviderCatalogRefresh?: () => Promise<ProviderCatalogRefreshState>;
   cancelProviderCatalogRefresh?: (
@@ -2274,10 +2281,7 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   onBundledGitLfsAdvisory?: (
     callback: (event: BundledGitLfsAdvisoryEvent) => void,
   ) => () => void;
-  onManagedGrokSignatureRejected?: (
-    callback: (event: ManagedGrokSignatureRejectedEvent) => void,
-  ) => () => void;
-  /** Progress of a PwrAgent-managed Codex or Grok download, as it happens. */
+  /** Progress of a PwrAgent-managed Codex, Antigravity, or Grok download, as it happens. */
   onManagedRuntimeProgress?: (
     callback: (event: ManagedRuntimeProgress) => void,
   ) => () => void;
@@ -2502,6 +2506,12 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
     callback: (maximized: boolean) => void,
   ) => () => void;
   platform?: string;
+  /**
+   * `process.getSystemVersion()`, e.g. "27.2.1" on macOS. The window edge
+   * hairline reads its major version to follow the OS window corner, which
+   * macOS 26 enlarged. See `lib/window-frame.ts`.
+   */
+  systemVersion?: string;
   versions?: {
     chrome?: string;
     electron?: string;

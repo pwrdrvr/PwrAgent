@@ -135,7 +135,6 @@
   "features/notifications/codex-stream-notice.ts",
   "features/notifications/github-pr-authentication-notice.ts",
   "features/notifications/github-pr-saml-notice.ts",
-  "features/notifications/managed-grok-signature-notice.ts",
   "features/notifications/navigation-read-error-notice.ts",
   "features/notifications/pr-auto-dispatch-budget-notice.ts",
   "features/notifications/project-reveal-notice.ts",

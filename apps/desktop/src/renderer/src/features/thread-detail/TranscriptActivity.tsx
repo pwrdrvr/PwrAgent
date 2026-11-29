@@ -37,14 +37,19 @@ import {
 } from "./TranscriptCommandOutput";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
 import { TranscriptDiff } from "./TranscriptDiff";
+import { TranscriptGuardianReview } from "./TranscriptGuardianReview";
 import { TranscriptImage } from "./TranscriptImage";
 
 type TranscriptActivityProps = {
   applications?: DesktopApplicationsSnapshot;
   desktopApi?: Pick<
     DesktopApi,
-    "copyText" | "openApplication" | "openMarkdownFileViewer" | "readMarkdownFile" | "readThread"
-  >;
+    | "copyText"
+    | "openApplication"
+    | "openMarkdownFileViewer"
+    | "readMarkdownFile"
+    | "readThread"
+  > & Partial<Pick<DesktopApi, "approveGuardianDeniedAction">>;
   directoryPaths?: string[];
   entry: AppServerThreadActivityEntry;
   expanded?: boolean;
@@ -80,8 +85,22 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
     entry.details,
     props.directoryPaths,
   );
+  const deniedGuardianReviews = entry.details
+    .map((detail) => detail.guardianReview)
+    .filter(
+      (review): review is NonNullable<AppServerThreadActivityDetail["guardianReview"]> =>
+        review?.status === "denied",
+    );
+  const imageGenerationDetails = entry.details.filter(
+    (detail): detail is AppServerThreadActivityDetail & {
+      imageGeneration: NonNullable<AppServerThreadActivityDetail["imageGeneration"]>;
+    } => Boolean(detail.imageGeneration),
+  );
+  const hasTransparentImageBackground = imageGenerationDetails.some(
+    (detail) => detail.imageGeneration.transparentBackground === true,
+  );
   const className =
-    entry.tone === "warning"
+    entry.tone === "warning" || deniedGuardianReviews.length > 0
       ? "transcript-activity transcript-activity--warning"
       : "transcript-activity";
 
@@ -261,7 +280,16 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
         )}
       </header>
 
-      {renderActivityImages(images, props.onOpenImage)}
+      {deniedGuardianReviews.map((review) => (
+        <TranscriptGuardianReview
+          key={review.reviewId}
+          desktopApi={props.desktopApi}
+          review={review}
+          threadLinkSource={props.threadLinkSource}
+        />
+      ))}
+      {renderActivityImages(images, props.onOpenImage, hasTransparentImageBackground)}
+      {renderImageGenerationMetadata(imageGenerationDetails)}
       {renderActivityDetails({
         details,
         detailsId,
@@ -275,9 +303,66 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
   );
 });
 
+function renderImageGenerationMetadata(
+  details: Array<
+    AppServerThreadActivityDetail & {
+      imageGeneration: NonNullable<AppServerThreadActivityDetail["imageGeneration"]>;
+    }
+  >,
+) {
+  if (details.length === 0) return null;
+  const rows = details.filter((detail) => {
+    const meta = detail.imageGeneration;
+    return Boolean(
+      meta.revisedPrompt
+      || meta.savedPath
+      || meta.transparentBackground
+      || meta.failureMessage
+      || (detail.status === "in_progress" && !(detail.images && detail.images.length > 0)),
+    );
+  });
+  if (rows.length === 0) return null;
+
+  return (
+    <div className="transcript-image-generation">
+      {rows.map((detail) => {
+        const meta = detail.imageGeneration;
+        return (
+          <div key={detail.id} className="transcript-image-generation__item">
+            {meta.revisedPrompt ? (
+              <p className="transcript-image-generation__prompt">{meta.revisedPrompt}</p>
+            ) : null}
+            <div className="transcript-image-generation__meta">
+              {detail.status === "in_progress" && !(detail.images && detail.images.length > 0) ? (
+                <span className="transcript-image-generation__badge">
+                  {meta.status === "partial_image" ? "Rendering preview…" : "Generating image…"}
+                </span>
+              ) : null}
+              {meta.transparentBackground ? (
+                <span className="transcript-image-generation__badge">
+                  Transparent background
+                </span>
+              ) : null}
+              {meta.savedPath ? (
+                <code className="transcript-image-generation__path">{meta.savedPath}</code>
+              ) : null}
+            </div>
+            {meta.failureMessage ? (
+              <p className="transcript-image-generation__error" role="alert">
+                {meta.failureMessage}
+              </p>
+            ) : null}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function renderActivityImages(
   images: AppServerThreadImagePart[],
   onOpenImage: TranscriptActivityProps["onOpenImage"],
+  transparentBackground = false,
 ) {
   if (images.length === 0) return null;
   return (
@@ -294,7 +379,11 @@ function renderActivityImages(
         <button
           key={`${index}:${image.url.slice(0, 80)}`}
           type="button"
-          className="transcript-activity__image-button"
+          className={
+            transparentBackground
+              ? "transcript-activity__image-button transcript-activity__image-button--transparent"
+              : "transcript-activity__image-button"
+          }
           aria-label={`Expand tool result image ${index + 1}`}
           onClick={() => {
             onOpenImage?.(image);
@@ -669,6 +758,8 @@ function hasOnlyRepeatedLabel(entry: AppServerThreadActivityEntry): boolean {
     && (detail.status === undefined || detail.status === "completed");
   return !hasCommandDetails
     && !detail.browserUse
+    && !detail.guardianReview
+    && !detail.imageGeneration
     && !detail.fileDiff
     && !detail.markdown
     && !detail.url
@@ -708,9 +799,20 @@ export function resolveSingleDirectDetail(
 }
 
 function buildActivityCopyText(entry: AppServerThreadActivityEntry): string {
-  return [entry.summary, ...entry.details.map((detail) => detail.label)]
-    .filter((text) => text.trim().length > 0)
-    .join("\n");
+  const lines = [entry.summary];
+  for (const detail of entry.details) {
+    lines.push(detail.label);
+    if (detail.imageGeneration?.revisedPrompt) {
+      lines.push(detail.imageGeneration.revisedPrompt);
+    }
+    if (detail.imageGeneration?.savedPath) {
+      lines.push(detail.imageGeneration.savedPath);
+    }
+    if (detail.imageGeneration?.failureMessage) {
+      lines.push(detail.imageGeneration.failureMessage);
+    }
+  }
+  return lines.filter((text) => text.trim().length > 0).join("\n");
 }
 
 function formatActivityDetailStatus(

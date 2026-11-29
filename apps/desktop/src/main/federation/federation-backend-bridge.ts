@@ -219,6 +219,8 @@ import type {
   StopCodexEnvironmentActionResponse,
   SubmitServerRequestRequest,
   SubmitServerRequestResponse,
+  ApproveGuardianDeniedActionRequest,
+  ApproveGuardianDeniedActionResponse,
   TrustCodexProjectRequest,
   TrustCodexProjectResponse,
   UpdateThreadExpectedBranchRequest,
@@ -1031,6 +1033,9 @@ export type FederationBackendOperations = NavigationBackendOperations & {
   submitServerRequest(
     request: SubmitServerRequestRequest,
   ): Promise<SubmitServerRequestResponse>;
+  approveGuardianDeniedAction(
+    request: ApproveGuardianDeniedActionRequest,
+  ): Promise<ApproveGuardianDeniedActionResponse>;
   runCodexEnvironmentAction(
     request: RunCodexEnvironmentActionRequest,
   ): Promise<RunCodexEnvironmentActionResponse>;
@@ -2146,6 +2151,13 @@ export function registerFederationBackendHandlers(params: {
     async (envelope) =>
       await params.backend.submitServerRequest(
         envelope.params as SubmitServerRequestRequest,
+      ),
+  );
+  params.router.registerHandler(
+    FEDERATION_BACKEND_METHODS.approveGuardianDeniedAction,
+    async (envelope) =>
+      await params.backend.approveGuardianDeniedAction(
+        envelope.params as ApproveGuardianDeniedActionRequest,
       ),
   );
   params.router.registerHandler(
@@ -3635,6 +3647,15 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   ): Promise<SubmitServerRequestResponse> {
     return await this.rpc.request<SubmitServerRequestResponse>({
       method: FEDERATION_BACKEND_METHODS.submitServerRequest,
+      params: request,
+    });
+  }
+
+  async approveGuardianDeniedAction(
+    request: ApproveGuardianDeniedActionRequest,
+  ): Promise<ApproveGuardianDeniedActionResponse> {
+    return await this.rpc.request<ApproveGuardianDeniedActionResponse>({
+      method: FEDERATION_BACKEND_METHODS.approveGuardianDeniedAction,
       params: request,
     });
   }

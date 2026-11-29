@@ -56,10 +56,10 @@ beforeEach(() => {
 afterEach(() => db.close());
 
 it("moves a Claude sub-thread under a Codex parent", async () => {
-  await mocks.store!.setThreadParent({ backend: "codex", threadId: "gondola", parentThreadId: "root" });
-  await mocks.store!.setThreadParent({ backend: "claude", threadId: "design", parentThreadId: "root", parentThreadBackend: "codex" });
   // A legacy cross-provider link: only the parent id, resolved by unique id.
   await writeLegacyParentLink(mocks.store!, "claude", "legacy", "root");
+  await mocks.store!.setThreadParent({ backend: "claude", threadId: "design", parentThreadId: "root", parentThreadBackend: "codex" });
+  await mocks.store!.setThreadParent({ backend: "codex", threadId: "gondola", parentThreadId: "root" });
   mocks.readProvider.mockResolvedValue({ threads: [
     summary("codex", "root"),
     summary("codex", "gondola", { parentThreadId: "root", createdAt: 3 }),
@@ -130,8 +130,8 @@ it("refuses a move while a provider with a child in the group is incompletely li
 });
 
 it("places a new Claude child below its Codex source before the owner lists it", async () => {
-  await mocks.store!.setThreadParent({ backend: "codex", threadId: "gondola", parentThreadId: "root" });
   await mocks.store!.setThreadParent({ backend: "codex", threadId: "steam", parentThreadId: "root" });
+  await mocks.store!.setThreadParent({ backend: "codex", threadId: "gondola", parentThreadId: "root" });
   await mocks.store!.setThreadParent({ backend: "claude", threadId: "fresh", parentThreadId: "root", parentThreadBackend: "codex" });
   mocks.readProvider.mockResolvedValue({ coverage: { state: "complete" }, threads: [
     summary("codex", "root"),
@@ -186,8 +186,8 @@ function peers(live: NavigationThreadSummary[] = []): PeerChildSource {
 }
 
 it("moves a peer's sub-thread among this machine's children of a local parent", async () => {
-  await mocks.store!.setThreadParent({ backend: "codex", threadId: "gondola", parentThreadId: "root" });
   await mocks.store!.setThreadParent({ backend: "codex", threadId: "steam", parentThreadId: "root" });
+  await mocks.store!.setThreadParent({ backend: "codex", threadId: "gondola", parentThreadId: "root" });
   await pinPeerChild("windows-e2e");
   // Another parent's peer child and one linked to a different machine stay out.
   await pinPeerChild("elsewhere", { parentThreadId: "other" });
@@ -248,8 +248,8 @@ it("trusts the peer over a stale pin snapshot that still names this parent", asy
 });
 
 it("places a peer's fresh sub-thread below its source once its pin is written", async () => {
-  await mocks.store!.setThreadParent({ backend: "codex", threadId: "gondola", parentThreadId: "root" });
   await mocks.store!.setThreadParent({ backend: "codex", threadId: "steam", parentThreadId: "root" });
+  await mocks.store!.setThreadParent({ backend: "codex", threadId: "gondola", parentThreadId: "root" });
   mocks.readProvider.mockResolvedValue({ coverage: { state: "complete" }, threads: [
     summary("codex", "root"),
     summary("codex", "gondola", { parentThreadId: "root", createdAt: 2 }),

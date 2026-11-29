@@ -135,16 +135,36 @@ describe("window frame sync", () => {
       });
     });
 
-    it("subscribes nothing anywhere else", () => {
-      // macOS floats its stoplights and Windows fills a controls overlay, so
-      // nothing there reads this: the subscription would be a per-window IPC
-      // send feeding a CSS rule that cannot match.
-      for (const platform of ["darwin", "win32"] as const) {
-        const app = appStub();
-        installWindowFrameSync(app, platform);
+    it("subscribes every window on Windows, which paints the hairline too", () => {
+      // DWM's default border is too faint to tell two of our dark windows
+      // apart, so Windows windows paint the edge and must drop it maximized.
+      const app = appStub();
+      installWindowFrameSync(app, "win32");
 
-        expect(app.on).not.toHaveBeenCalled();
-      }
+      expect(app.on).toHaveBeenCalledWith(
+        "browser-window-created",
+        expect.any(Function),
+      );
+    });
+
+    it("subscribes every window on macOS, which paints the hairline too", () => {
+      // The window server's outline and shadow are dark and vanish against
+      // our near-black surfaces; Zoom fills the screen, so the edge has to
+      // drop there.
+      const app = appStub();
+      installWindowFrameSync(app, "darwin");
+
+      expect(app.on).toHaveBeenCalledWith(
+        "browser-window-created",
+        expect.any(Function),
+      );
+    });
+
+    it("subscribes nothing on a platform that paints no edge", () => {
+      const app = appStub();
+      installWindowFrameSync(app, "freebsd");
+
+      expect(app.on).not.toHaveBeenCalled();
     });
   });
 });

@@ -242,6 +242,31 @@ export function toThreadReadEntrySummary(
           : {}),
       };
     }
+    case "reasoning": {
+      let truncated = false;
+      const summary = entry.summary.map((part) => {
+        const result = truncateThreadInspectionTextWithFlag(part, maxCharsPerEntry);
+        if (result.truncated) truncated = true;
+        return result.value;
+      });
+      const content = entry.content.map((part) => {
+        const result = truncateThreadInspectionTextWithFlag(part, maxCharsPerEntry);
+        if (result.truncated) truncated = true;
+        return result.value;
+      });
+      return {
+        type: "reasoning",
+        id: entry.id,
+        ...(entry.createdAt !== undefined ? { createdAt: entry.createdAt } : {}),
+        ...(entry.completedAt !== undefined ? { completedAt: entry.completedAt } : {}),
+        ...(entry.durationMs !== undefined ? { durationMs: entry.durationMs } : {}),
+        ...(entry.status ? { status: entry.status } : {}),
+        summary,
+        content,
+        ...(entry.turn ? { turn: entry.turn } : {}),
+        ...(truncated ? { truncated: true } : {}),
+      };
+    }
   }
 }
 

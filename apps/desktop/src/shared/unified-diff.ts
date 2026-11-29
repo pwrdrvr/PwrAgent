@@ -21,7 +21,7 @@ type DiffHunkHeaderRow = {
   text: string;
 };
 
-type DiffRow = DiffHunkHeaderRow | DiffLineRow;
+export type DiffRow = DiffHunkHeaderRow | DiffLineRow;
 
 export function parseUnifiedDiff(patch: string): DiffRow[] {
   const lines = patch.replace(/\r\n?/g, "\n").split("\n");

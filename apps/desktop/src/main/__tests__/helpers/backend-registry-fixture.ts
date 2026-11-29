@@ -26,6 +26,7 @@ import { buildPrependPinRank } from "@pwragent/shared/thread-pins";
 import { resolveHelperModel, type HelperModelId } from "@pwragent/shared/helper-models";
 import type {
   AcpBackendId,
+  AppServerApprovalPolicy,
   AppServerBackendKind,
   AppServerNotification,
   AppServerAvailableCommandSummary,
@@ -1106,13 +1107,43 @@ export function createOverlayStoreMock(params?: {
         executionMode: "default" as const,
         extraLinkedDirectories: [],
       };
+      const previousKey = current.parentThreadId && !current.parentThreadInstanceId
+        ? `${current.parentThreadBackend ?? backend}:${current.parentThreadId}`
+        : undefined;
+      const nextParentBackend = parentThreadId ? (parentThreadBackend ?? backend) : undefined;
+      const nextKey = parentThreadId && !parentThreadInstanceId
+        ? `${nextParentBackend!}:${parentThreadId}`
+        : undefined;
       const next = {
         ...current,
-        parentThreadId,
-        parentThreadBackend,
-      parentThreadInstanceId,
+        parentThreadId: parentThreadId || undefined,
+        parentThreadBackend: nextParentBackend,
+        parentThreadInstanceId: parentThreadId ? parentThreadInstanceId : undefined,
       } as ThreadOverlayState;
       overlays.set(key, next);
+      if (previousKey && previousKey !== nextKey) {
+        const previousParent = overlays.get(previousKey);
+        if (previousParent?.subthreadOrder?.includes(threadId)) {
+          overlays.set(previousKey, {
+            ...previousParent,
+            subthreadOrder: previousParent.subthreadOrder.filter((id) => id !== threadId),
+          });
+        }
+      }
+      if (nextKey && previousKey !== nextKey) {
+        const parent = overlays.get(nextKey) ?? {
+          backend: nextParentBackend!,
+          threadId: parentThreadId!,
+          executionMode: "default" as const,
+          extraLinkedDirectories: [],
+        };
+        if (!parent.subthreadOrder?.includes(threadId)) {
+          overlays.set(nextKey, {
+            ...parent,
+            subthreadOrder: [threadId, ...(parent.subthreadOrder ?? [])],
+          });
+        }
+      }
       return next;
     },
     setThreadLock: async ({
@@ -1838,7 +1869,7 @@ export class MockBackendClient {
     dynamicTools?: unknown;
     ephemeral?: boolean;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;
@@ -1854,7 +1885,7 @@ export class MockBackendClient {
     path?: string;
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     fastMode?: boolean;
@@ -1870,7 +1901,7 @@ export class MockBackendClient {
     input: AppServerTurnInputItem[];
     executionMode?: "default" | "auto" | "full-access";
     cwd?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     serviceTier?: string;
@@ -1947,7 +1978,7 @@ export class MockBackendClient {
     threadId: string;
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;
@@ -2305,7 +2336,7 @@ export class MockBackendClient {
     dynamicTools?: unknown;
     ephemeral?: boolean;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;
@@ -2325,7 +2356,7 @@ export class MockBackendClient {
     path?: string;
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     fastMode?: boolean;
@@ -2345,7 +2376,7 @@ export class MockBackendClient {
     input: AppServerTurnInputItem[];
     executionMode?: "default" | "auto" | "full-access";
     cwd?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     model?: string;
     collaborationMode?: unknown;
@@ -2448,7 +2479,7 @@ export class MockBackendClient {
     threadId: string;
     cwd?: string;
     model?: string;
-    approvalPolicy?: string;
+    approvalPolicy?: AppServerApprovalPolicy;
     sandbox?: string;
     serviceTier?: string;
     reasoningEffort?: string;

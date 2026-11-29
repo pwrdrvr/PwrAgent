@@ -6,7 +6,7 @@ import type { DiscoverAcpAgentInstancesOptions } from "./acp-instance-discovery"
 /** Keep both Settings and owner discovery inside the E2E fixture's bin tree. */
 export function resolveE2eAcpDiscoveryOptions(isPackaged: boolean | undefined): Pick<
   DiscoverAcpAgentInstancesOptions,
-  "env" | "pathProbeRootDir" | "listExecutables" | "fallbackRootDir" | "bundledGrokCommand"
+  "env" | "pathProbeRootDir" | "listExecutables" | "fallbackRootDir" | "useManagedGrok"
 > | undefined {
   if (isPackaged !== false || process.env.PWRAGENT_E2E !== "1") return undefined;
   const root = process.env[E2E_ACP_DISCOVERY_ROOT_ENV];
@@ -19,7 +19,7 @@ export function resolveE2eAcpDiscoveryOptions(isPackaged: boolean | undefined): 
     pathProbeRootDir: path.join(root, ".local", "bin"),
     ...(process.platform === "win32" ? { listExecutables: listWindowsFixtureExecutables } : {}),
     fallbackRootDir: root,
-    bundledGrokCommand: null,
+    useManagedGrok: false,
   };
 }
 

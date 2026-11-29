@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
+import type { AppServerThreadActivityDetail } from "@pwragent/shared/contracts/normalized-app-server";
 import {
   appendCommandOutputDelta,
+  buildFileChangePatchDetails,
+  buildFileChangePatchEntry,
   buildLiveToolDetails,
   buildTaskMonitorUsageActivityEntry,
   buildTokenUsageActivityEntry,
@@ -1213,4 +1216,149 @@ it("extracts and preserves Codex Browser Use metadata across live MCP tool updat
   }, undefined, "item/completed");
   expect(summarizeLiveActivity([...runningSummary, ...failedProbe])).toBe("Used 2 tools");
   expect(summarizeLiveActivity([...runningSummary, ...failedProbe, ...completed])).toBe("Check pricing page");
+});
+
+it("builds live details for Codex imageGeneration, sleep, Guardian review, and fileChange patch updates", () => {
+  const imageDetails = buildLiveToolDetails({
+    type: "imageGeneration",
+    id: "img-live-1",
+    status: "completed",
+    revisedPrompt: "Minimal copper terminal icon",
+    savedPath: "/tmp/icon.png",
+    transparentBackground: true,
+    result: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB",
+  }, undefined, "item/completed");
+  expect(imageDetails).toHaveLength(1);
+  expect(imageDetails[0]).toMatchObject({
+    id: "img-live-1",
+    label: "Generated image",
+    status: "completed",
+    path: "/tmp/icon.png",
+    imageGeneration: {
+      status: "completed",
+      revisedPrompt: "Minimal copper terminal icon",
+      savedPath: "/tmp/icon.png",
+      transparentBackground: true,
+    },
+  });
+  expect(imageDetails[0]?.images?.[0]?.url).toMatch(/^data:image\/png;base64,/);
+
+  const sleepDetails = buildLiveToolDetails({
+    type: "sleep",
+    id: "sleep-live-1",
+    durationMs: 2_500,
+  }, undefined, "item/started");
+  expect(sleepDetails).toEqual([
+    {
+      id: "sleep-live-1",
+      kind: "command",
+      label: "Sleeping for 2.5s",
+      status: "in_progress",
+    },
+  ]);
+
+  const guardianDetails = buildLiveToolDetails({
+    type: "autoApprovalReview",
+    id: "auto-review-rev-1",
+    text: "Auto review: Denied",
+    data: {
+      detail: "rm -rf /tmp/foo",
+      status: "failed",
+      guardianReview: {
+        reviewId: "rev-1",
+        threadId: "thread-1",
+        status: "denied",
+        actionSummary: "rm -rf /tmp/foo",
+        approvalEvent: { id: "rev-1", status: "denied" },
+      },
+    },
+  }, undefined, "item/completed");
+  expect(guardianDetails[0]?.guardianReview).toMatchObject({
+    reviewId: "rev-1",
+    status: "denied",
+    actionSummary: "rm -rf /tmp/foo",
+  });
+
+  const patchDetails = buildFileChangePatchDetails(
+    [
+      {
+        path: "src/app.ts",
+        kind: { type: "update" },
+        diff: "@@ -1,2 +1,3 @@\n const a = 1;\n-const b = 2;\n+const b = 3;\n+const c = 4;",
+      },
+    ],
+    "live-file-change-1",
+  );
+  expect(patchDetails).toHaveLength(1);
+  expect(patchDetails[0]).toMatchObject({
+    kind: "write",
+    label: "Modified app.ts",
+    path: "src/app.ts",
+    fileDiff: {
+      kind: "update",
+      additions: 2,
+      removals: 1,
+    },
+  });
+
+  const patchEntry = buildFileChangePatchEntry({
+    id: "live-file-change-1",
+    changes: [{ path: "src/new.ts", kind: "add", diff: "+export const ok = true;\n" }],
+  });
+  expect(patchEntry?.summary).toContain("Changed 1 file");
+  expect(patchEntry?.summary).toContain("+1, -0");
+
+  // Patch detail IDs are keyed by normalized file path (not array index) and deduplicate repeated paths.
+  const firstOrder = buildFileChangePatchDetails(
+    [
+      { path: "src/a.ts", kind: "update", diff: "+a\n" },
+      { path: "src/b.ts", kind: "update", diff: "+b\n" },
+      { path: "src\\b.ts", kind: "update", diff: "+b1\n+b2\n" },
+    ],
+    "live-file-change-2",
+  );
+  const reordered = buildFileChangePatchDetails(
+    [{ path: "src/b.ts", kind: "update", diff: "+b1\n+b2\n" }],
+    "live-file-change-2",
+  );
+  expect(firstOrder).toHaveLength(2);
+  expect(firstOrder[1]?.id).toBe("live-file-change-2-patch-src/b.ts");
+  expect(firstOrder[1]?.fileDiff?.additions).toBe(2);
+  expect(reordered[0]?.id).toBe(firstOrder[1]?.id);
+});
+
+it("merges multi-file patch details in linear time without quadratic id scans", () => {
+  const count = 160;
+  let idReads = 0;
+  const current = Array.from({ length: count }, (_, index) => {
+    const id = `file-${index}`;
+    const detail = {
+      kind: "write" as const,
+      label: `Modified f-${index}.ts`,
+      path: `src/f-${index}.ts`,
+      status: "in_progress" as const,
+    };
+    Object.defineProperty(detail, "id", {
+      enumerable: true,
+      get() {
+        idReads += 1;
+        return id;
+      },
+    });
+    return detail as AppServerThreadActivityDetail;
+  });
+  const incoming = Array.from({ length: count }, (_, index) => ({
+    id: `file-${count - 1 - index}`,
+    kind: "write" as const,
+    label: `Modified f-${count - 1 - index}.ts`,
+    path: `src/f-${count - 1 - index}.ts`,
+    status: "completed" as const,
+  }));
+
+  const merged = mergeActivityDetails(current, incoming);
+  expect(merged).toHaveLength(count);
+  expect(merged.every((detail) => detail.status === "completed")).toBe(true);
+  // Pre-fix nested findIndex performed ~count*(count+1)/2 (~12,880) id reads;
+  // indexed merge reads each existing id once while building the lookup table.
+  expect(idReads).toBeLessThanOrEqual(count * 3);
 });

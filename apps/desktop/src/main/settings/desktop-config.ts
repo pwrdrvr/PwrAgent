@@ -449,8 +449,6 @@ export type DesktopSettingsConfig = {
     grok?: {
       cliPath?: string;
       enabled?: boolean;
-      managedBuilds?: boolean;
-      managedBuildChannel?: DesktopUpdateChannel;
     };
     kimi?: {
       cliPath?: string;
@@ -646,36 +644,6 @@ export function acpAgentEnabledFor(
   return agents?.[registryId]?.enabled !== false;
 }
 
-/** Whether PwrAgent should download and prefer its verified Grok fork build. */
-export function managedGrokBuildsEnabledFor(
-  config: DesktopSettingsConfig,
-  defaultEnabled = true,
-): boolean {
-  return config.acpAgents?.grok?.managedBuilds ?? defaultEnabled;
-}
-
-/**
- * Apply runtime-only guards to the managed Grok preference. Replay-backed E2E
- * launches use an unpackaged Electron build but must remain offline and honor
- * their fake CLI fixtures. Packaged builds ignore the E2E-only environment
- * marker, matching the other dev-only escape hatches.
- */
-export function managedGrokBuildsEnabledForRuntime(
-  config: DesktopSettingsConfig,
-  options: {
-    env?: NodeJS.ProcessEnv;
-    isPackaged: boolean;
-  },
-): boolean {
-  if (
-    !options.isPackaged
-    && (options.env ?? process.env).PWRAGENT_E2E === "1"
-  ) {
-    return false;
-  }
-  return managedGrokBuildsEnabledFor(config, !options.isPackaged);
-}
-
 /**
  * Apply a settings patch to the on-disk config by editing only the keys named
  * in the patch. Sections, comments, blank lines, and unknown keys outside the
@@ -736,7 +704,7 @@ export function applyDesktopSettingsPatch(
  * instead of depending on someone remembering it.
  */
 export type LegacySettingRetirement = Readonly<{
-  legacy: readonly [table: string, key: string];
+  legacy: readonly [string, string, ...string[]];
   /** Where the value lives now. Undefined when nothing replaces it. */
   current?: readonly string[];
   /** The last `major.minor` series that keeps the legacy key. */
@@ -749,10 +717,15 @@ const LEGACY_CODEX_TOOL_DISCOVERY_LAST_VERSION = "1.5.2";
 const LEGACY_CAPTURE_HELPER = ["experimental", "token_miser_bounded_helper"] as const;
 const LEGACY_CAPTURE_HELPER_LAST_VERSION = "1.5.2";
 const LEGACY_CAPTURE_HELPER_SHAPE = "excerpt-selector";
+const LEGACY_GROK_MANAGED_BUILDS = ["acp_agents", "grok", "managed_builds"] as const;
+const LEGACY_GROK_MANAGED_BUILD_CHANNEL = ["acp_agents", "grok", "managed_build_channel"] as const;
 export const LEGACY_SETTINGS_RETIREMENTS: readonly LegacySettingRetirement[] = [
   // The retired selector never authorized either broader inference policy. Both default off.
   { legacy: LEGACY_CAPTURE_HELPER, keptThroughSeries: "1.6" },
   { legacy: LEGACY_CODEX_TOOL_DISCOVERY, keptThroughSeries: "1.6" },
+  // PwrAgent retired its custom Grok Build fork in favor of SpaceXAI's official release.
+  { legacy: LEGACY_GROK_MANAGED_BUILDS, keptThroughSeries: "1.6" },
+  { legacy: LEGACY_GROK_MANAGED_BUILD_CHANNEL, keptThroughSeries: "1.6" },
   { ...LEGACY_EXPERIMENTAL_MARKDOWN_KEYS.incrementalRendering, keptThroughSeries: "1.5" },
   { ...LEGACY_EXPERIMENTAL_MARKDOWN_KEYS.mathRendering, keptThroughSeries: "1.5" },
   {
@@ -803,7 +776,9 @@ export function retireLegacyDesktopSettings(
   const edits: TomlEdit[] = [];
   const retired: string[] = [];
   for (const { legacy, current, migrate } of due) {
-    const legacyValue = tables[legacy[0]]?.[legacy[1]];
+    const legacyTable = legacy.slice(0, -1).join(".");
+    const legacyKey = legacy[legacy.length - 1];
+    const legacyValue = tables[legacyTable]?.[legacyKey];
     if (legacyValue === undefined) continue;
     if (current) {
       const currentValue = tables[current.slice(0, -1).join(".")]?.[current[current.length - 1]];
@@ -822,7 +797,7 @@ export function retireLegacyDesktopSettings(
     edits.push({
       op: "delete",
       path: legacy,
-      marker: `${LEGACY_SETTINGS_MARKER} key=${legacy[1]} `,
+      marker: `${LEGACY_SETTINGS_MARKER} key=${legacyKey} `,
     });
     retired.push(legacy.join("."));
   }
@@ -2407,10 +2382,6 @@ export function desktopSettingsPatchToEdits(
       if (!agent) continue;
       set(["acp_agents", registryId, "cli_path"], agent.cliPath);
       set(["acp_agents", registryId, "enabled"], agent.enabled);
-      if (registryId === "grok") {
-        set(["acp_agents", "grok", "managed_builds"], patch.acpAgents.grok?.managedBuilds);
-        set(["acp_agents", "grok", "managed_build_channel"], patch.acpAgents.grok?.managedBuildChannel);
-      }
     }
   }
 
@@ -3116,10 +3087,6 @@ function normalizeDesktopConfig(
       grok: {
         cliPath: readString(acpAgentsGrok?.cli_path),
         enabled: readBoolean(acpAgentsGrok?.enabled),
-        managedBuilds: readBoolean(acpAgentsGrok?.managed_builds),
-        managedBuildChannel: readUpdateChannel(
-          acpAgentsGrok?.managed_build_channel,
-        ),
       },
       kimi: {
         cliPath: readString(acpAgentsKimi?.cli_path),

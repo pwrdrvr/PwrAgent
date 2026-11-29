@@ -20,12 +20,17 @@ import { openInMemoryStateDb } from "./sqlite-test-utils";
 
 type ProviderCase = {
   expectedArgs: string[];
+  expectedLaunchArgs?: string[];
   registryId: "gemini" | "grok" | "kimi" | "qwen";
 };
 
 const PROVIDERS: ProviderCase[] = [
   { registryId: "gemini", expectedArgs: ["--acp", "--skip-trust"] },
-  { registryId: "grok", expectedArgs: ["agent", "stdio"] },
+  {
+    registryId: "grok",
+    expectedArgs: ["agent", "stdio"],
+    expectedLaunchArgs: ["--permission-mode", "default", "agent", "stdio"],
+  },
   { registryId: "kimi", expectedArgs: ["acp"] },
   { registryId: "qwen", expectedArgs: ["--acp"] },
 ];
@@ -51,7 +56,7 @@ afterEach(() => {
 describeExecutableAcp("ACP runtime path overrides", () => {
   it.each(PROVIDERS)(
     "launches the $registryId absolute override after startup with a stale cached default",
-    async ({ expectedArgs, registryId }) => {
+    async ({ expectedArgs, expectedLaunchArgs, registryId }) => {
       const tempDir = makeTempDir(`pwragent-${registryId}-override-`);
       const fixture = createExecutableAcpProviderFixture({
         rootDir: tempDir,
@@ -157,7 +162,7 @@ describeExecutableAcp("ACP runtime path overrides", () => {
 
         expect(acpLaunchMarkers(fixture)).toEqual([
           expect.objectContaining({
-            argv: expectedArgs,
+            argv: expectedLaunchArgs ?? expectedArgs,
             executable: fixture.overrideCommand,
             id: `${registryId}-override`,
             version: "0.2.0-override",
@@ -254,13 +259,13 @@ describeExecutableAcp("ACP runtime path overrides", () => {
       });
       expect(acpLaunchMarkers(first)).toEqual([
         expect.objectContaining({
-          argv: ["agent", "stdio"],
+          argv: ["--permission-mode", "default", "agent", "stdio"],
           executable: first.overrideCommand,
         }),
       ]);
       expect(acpLaunchMarkers(second)).toEqual([
         expect.objectContaining({
-          argv: ["agent", "stdio"],
+          argv: ["--permission-mode", "default", "agent", "stdio"],
           executable: second.overrideCommand,
         }),
       ]);
@@ -314,7 +319,6 @@ async function discoverSingleProvider(params: {
   const records = await discoverLocalAcpAgentRecords({
     enabledRegistryIds: [params.registryId],
     env: params.env,
-    bundledGrokCommand: null,
     fallbackRootDir: params.rootDir,
     listExecutables: fixtureListExecutables(params.rootDir),
     ...(params.overridePath

@@ -35,6 +35,10 @@ import {
   type AppServerThreadTurnMetadata,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
+  buildCodexImageGenerationDetail,
+  buildCodexSleepDetail,
+} from "@pwragent/shared/codex-protocol-items";
+import {
   extractCodexBrowserUseDetail,
   formatCodexBrowserUseDetailLabel,
   isCodexBrowserBatchAuxiliaryTool,
@@ -706,11 +710,13 @@ export function buildLiveToolDetails(
   const itemType = readString(item, "type")?.replace(/[-_\s]/g, "").toLowerCase();
   if (itemType === "autoapprovalreview") {
     const data = item.data as Record<string, unknown> | undefined;
+    const guardianReview = readRecord(data?.guardianReview) as AppServerThreadActivityDetail["guardianReview"] | undefined;
     return [{
       id: readString(item, "id") ?? "auto-review",
       kind: "command",
       label: readString(item, "text") ?? "Auto review",
       markdown: data && readString(data, "detail"),
+      ...(guardianReview ? { guardianReview } : {}),
       status: normalizeItemStatus(data?.status),
     }];
   }
@@ -721,6 +727,14 @@ export function buildLiveToolDetails(
   if (itemType === "subagentactivity") {
     const report = readSubAgentActivity(item);
     return report ? [buildSubAgentActivityDetail(report)] : [];
+  }
+
+  if (itemType === "imagegeneration") {
+    return [buildCodexImageGenerationDetail(item, { notificationMethod })];
+  }
+
+  if (itemType === "sleep") {
+    return [buildCodexSleepDetail(item, { notificationMethod })];
   }
 
   if (itemType === "commandexecution" && item.acpFileEdit === true) {
@@ -1105,8 +1119,16 @@ export function mergeActivityDetails(
   next: AppServerThreadActivityDetail[]
 ): AppServerThreadActivityDetail[] {
   const merged = [...current];
+  // Index existing details once when merging batches so multi-file patch updates
+  // run in O(|current| + |next|) instead of O(|current| * |next|).
+  const indexById =
+    next.length > 1 && merged.length > 0
+      ? new Map<string, number>(merged.map((entry, index) => [entry.id, index]))
+      : undefined;
   for (const detail of next) {
-    const existingIndex = merged.findIndex((entry) => entry.id === detail.id);
+    const existingIndex = indexById
+      ? (indexById.get(detail.id) ?? -1)
+      : merged.findIndex((entry) => entry.id === detail.id);
     if (existingIndex >= 0) {
       const existing = merged[existingIndex];
       // The path can arrive after a generic tool start. The edit now owns the
@@ -1117,6 +1139,9 @@ export function mergeActivityDetails(
       }
       const command = mergeCommandDetail(existing?.command, detail.command);
       const browserUse = detail.browserUse ?? existing?.browserUse;
+      const guardianReview = detail.guardianReview ?? existing?.guardianReview;
+      const imageGeneration = detail.imageGeneration ?? existing?.imageGeneration;
+      const fileDiff = detail.fileDiff ?? existing?.fileDiff;
       merged[existingIndex] = {
         ...existing,
         ...detail,
@@ -1128,8 +1153,14 @@ export function mergeActivityDetails(
         label: preferSpecificActivityDetailLabel(existing?.label, detail.label),
         ...(command ? { command } : {}),
         ...(browserUse ? { browserUse } : {}),
+        ...(guardianReview ? { guardianReview } : {}),
+        ...(imageGeneration ? { imageGeneration } : {}),
+        ...(fileDiff ? { fileDiff } : {}),
       };
     } else {
+      if (indexById) {
+        indexById.set(detail.id, merged.length);
+      }
       merged.push(detail);
     }
   }
@@ -1294,6 +1325,114 @@ export function buildFileChangeOutputEntry(params: {
       prefix: "Changed",
       additions: 0,
       removals: 0,
+    }),
+    details,
+    ...(params.turn ? { turn: params.turn } : {}),
+    ...(typeof params.rendererSequence === "number"
+      ? { [RENDERER_SEQUENCE_KEY]: params.rendererSequence }
+      : {}),
+  };
+}
+
+function normalizePatchChangeKind(kind: unknown): "add" | "delete" | "update" {
+  if (typeof kind === "string") {
+    const lower = kind.trim().toLowerCase();
+    if (lower === "add" || lower === "added" || lower === "create") return "add";
+    if (lower === "delete" || lower === "deleted" || lower === "remove") return "delete";
+    return "update";
+  }
+  const record = readRecord(kind);
+  const typeValue = typeof record?.type === "string" ? record.type.trim().toLowerCase() : "";
+  if (typeValue === "add" || typeValue === "create") return "add";
+  if (typeValue === "delete" || typeValue === "remove") return "delete";
+  return "update";
+}
+
+function countDiffChanges(diff: string): { additions: number; removals: number } {
+  let additions = 0;
+  let removals = 0;
+  for (const line of diff.replace(/\r\n?/g, "\n").split("\n")) {
+    if (line.startsWith("+") && !line.startsWith("+++")) {
+      additions += 1;
+    } else if (line.startsWith("-") && !line.startsWith("---")) {
+      removals += 1;
+    }
+  }
+  return { additions, removals };
+}
+
+export function buildFileChangePatchDetails(
+  changes: Array<{ path?: string; kind?: unknown; diff?: string }>,
+  entryId: string,
+): AppServerThreadActivityDetail[] {
+  const details: AppServerThreadActivityDetail[] = [];
+  const indexById = new Map<string, number>();
+  for (const change of changes) {
+    const filePath = typeof change.path === "string" ? change.path.trim() : "";
+    if (!filePath) {
+      continue;
+    }
+    const normalizedPath = filePath.replace(/\\/g, "/");
+    const detailId = `${entryId}-patch-${normalizedPath}`;
+    const kind = normalizePatchChangeKind(change.kind);
+    const labelKind =
+      kind === "add" ? "Added" : kind === "delete" ? "Deleted" : "Modified";
+    const diffText = typeof change.diff === "string" ? change.diff : "";
+    const counts = diffText ? countDiffChanges(diffText) : { additions: 0, removals: 0 };
+    const detail: AppServerThreadActivityDetail = {
+      id: detailId,
+      kind: "write",
+      label: `${labelKind} ${getBasename(filePath)}`,
+      path: filePath,
+      ...(diffText
+        ? {
+            fileDiff: {
+              kind,
+              diff: diffText,
+              additions: counts.additions,
+              removals: counts.removals,
+            },
+          }
+        : {}),
+    };
+    const existingIndex = indexById.get(detailId);
+    if (existingIndex !== undefined) {
+      details[existingIndex] = detail;
+    } else {
+      indexById.set(detailId, details.length);
+      details.push(detail);
+    }
+  }
+  return details;
+}
+
+export function buildFileChangePatchEntry(params: {
+  changes: Array<{ path?: string; kind?: unknown; diff?: string }>;
+  details?: AppServerThreadActivityDetail[];
+  id: string;
+  createdAt?: number;
+  rendererSequence?: number;
+  turn?: AppServerThreadTurnMetadata;
+}): AppServerThreadActivityEntry | undefined {
+  const details = params.details ?? buildFileChangePatchDetails(params.changes, params.id);
+  if (details.length === 0) {
+    return undefined;
+  }
+  let additions = 0;
+  let removals = 0;
+  for (const detail of details) {
+    additions += detail.fileDiff?.additions ?? 0;
+    removals += detail.fileDiff?.removals ?? 0;
+  }
+  return {
+    type: "activity",
+    id: params.id,
+    createdAt: params.createdAt ?? Date.now(),
+    summary: formatChangedFileSummary({
+      count: details.length,
+      prefix: "Changed",
+      additions,
+      removals,
     }),
     details,
     ...(params.turn ? { turn: params.turn } : {}),

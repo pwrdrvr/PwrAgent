@@ -2946,6 +2946,9 @@ export type NavigationQueryPage = {
   /** Complete projection dependencies, before pagination. Omitted when
    * coverage or the bounded metadata budget cannot establish an exclusion. */
   metadataDependencies?: NavigationMetadataDependencies;
+  /** Complete row/count dependencies for a partial `children` page, independent
+   * of project-wide `selectionDirectory` count dependencies. */
+  childRowDependencies?: NavigationMetadataDependencies;
   /** Local IPC only. On a reference, the remainder belongs to this page. */
   windowProjectProof?: { token: string; remainder?: Omit<NavigationMetadataDependencies, "threadKeys"> };
   /** Peer owners of rows and parents in the complete viewer inventory.

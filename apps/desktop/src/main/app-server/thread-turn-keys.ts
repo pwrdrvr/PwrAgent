@@ -57,6 +57,9 @@ export function turnInputAttachmentCacheKey(item: AppServerTurnInputItem): strin
   if (item.type === "file") {
     return `${item.type}:${item.name}:${item.data}`;
   }
+  if (item.type === "skill") {
+    return `${item.type}:${item.name}:${item.path}`;
+  }
   return `${item.type}:${item.text}`;
 }
 

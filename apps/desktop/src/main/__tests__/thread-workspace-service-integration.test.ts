@@ -1180,7 +1180,7 @@ describe("DesktopBackendRegistry", () => {
 
     if (expectedMode === undefined) {
       expect(response).toMatchObject({ success: false });
-      expect(JSON.stringify(response)).toContain("Auto access is supported only by Codex.");
+      expect(JSON.stringify(response)).toContain("Auto access is supported only by Codex and Grok Build.");
       expect(acpClient.startSession).not.toHaveBeenCalled();
       await registry.close();
       return;
