@@ -185,7 +185,10 @@ import { usePendingComposerInsert } from "./features/composer/usePendingComposer
 import { useRecoverableState, useRecoverableComposerDraftStore } from "./lib/RendererRecoveryState";
 import { readBootstrapLayoutPreferences } from "./lib/layout-preferences";
 import { useAppearance, type AppearanceController } from "./lib/useAppearance";
-import { useBackendSummaries } from "./lib/useBackendSummaries";
+import {
+  BACKEND_SUMMARIES_REFRESH_EVENT,
+  useBackendSummaries,
+} from "./lib/useBackendSummaries";
 import { useSidebarOwnerBackends } from "./lib/useSidebarOwnerBackends";
 import { useDesktopApi, type DesktopApi } from "./lib/desktop-api";
 import { remoteApplicationInstanceIdFor, useDesktopApplications } from "./lib/useDesktopApplications";
@@ -320,7 +323,6 @@ import {
   RestartGateNotice,
 } from "./features/notifications/RestartGateNotice";
 import { buildGithubPrSamlEnforcementNotice } from "./features/notifications/github-pr-saml-notice";
-import { buildManagedGrokSignatureRejectedNotice } from "./features/notifications/managed-grok-signature-notice";
 import { buildBundledGitLfsNotice } from "./features/notifications/bundled-git-lfs-notice";
 import { resolveProjectRevealNotice } from "./features/notifications/project-reveal-notice";
 import {
@@ -1042,6 +1044,9 @@ function DesktopAppShell(props: {
     const openAntigravitySettings = useCallback(() => {
       openSettingsSection("models", "antigravity");
     }, [openSettingsSection]);
+    const openGrokSettings = useCallback(() => {
+      openSettingsSection("models", "grok");
+    }, [openSettingsSection]);
     const continueClaudeThreadInNewSession = useCallback((threadId: string, failureNoticeId: string) => {
       const noticeId = `claude-new-session:${threadId}`;
       void (async () => {
@@ -1118,25 +1123,6 @@ function DesktopAppShell(props: {
         setBundledGitLfsAdvisory(event);
       });
     }, [desktopApi]);
-
-    // A rejected Grok download has no screen of its own: whatever triggered the
-    // discovery may already be closed, so the notice is raised here and stays
-    // until the operator dismisses it.
-    useEffect(() => {
-      return desktopApi?.onManagedGrokSignatureRejected?.((event) => {
-        showAppNotice(
-          buildManagedGrokSignatureRejectedNotice({
-            event,
-            onDismiss: () => {
-              dispatchAppNotice({
-                type: "dismiss-prefix",
-                prefix: "managed-grok-signature:",
-              });
-            },
-          }),
-        );
-      });
-    }, [desktopApi, showAppNotice]);
 
     useEffect(() => {
       let cancelled = false;
@@ -1728,6 +1714,7 @@ function DesktopAppShell(props: {
       agentUpdateNotices: {
         desktopApi,
         onGrokNoticeChanged: syncGrokCliUpdateNotice,
+        onOpenGrokSettings: openGrokSettings,
         onAntigravityNoticeChanged: syncAntigravityUpdateNotice,
         onOpenAntigravitySettings: openAntigravitySettings,
       },
@@ -4968,7 +4955,10 @@ function DesktopAppShell(props: {
               navigation.setDirectoryThreadsCollapsed
             }
             onSetDirectorySettledCollapsed={navigation.setDirectorySettledCollapsed}
+            onSetDirectorySnoozedCollapsed={navigation.setDirectorySnoozedCollapsed}
             onSetThreadSettled={desktopApi?.setThreadSettled ? navigation.setThreadSettled : undefined}
+            onSetThreadSnooze={desktopApi?.setThreadSnooze ? navigation.setThreadSnooze : undefined}
+            snoozeClockNow={navigation.snoozeClockNow}
             onSettleDirectoryUnpinned={desktopApi?.settleDirectoryUnpinned ? navigation.settleDirectoryUnpinned : undefined}
             federationOwnerSettle={federationOwnerSettle}
             onSetProjectForgeAutomation={
@@ -5253,7 +5243,10 @@ function DesktopAppShell(props: {
                       connect: true,
                     });
                     await settings.refresh();
+                  } else if (onboardingOpen === "replay") {
+                    await settings.refresh();
                   }
+                  window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
                   setOnboardingOpen(null);
                 }}
                 onDismiss={(persistCompleted) => {

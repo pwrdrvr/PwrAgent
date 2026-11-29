@@ -3,7 +3,7 @@ import { FederatedOperatorRequestService } from "../federation/federation-operat
 import { projectOperatorItemKey } from "@pwragent/shared/contracts/operator-requests";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type {
   AppServerBackendKind,
@@ -341,6 +341,25 @@ describe("OperatorRequestService", () => {
     expect(registry.listenerCount()).toBe(1);
     service.stop();
     expect(registry.listenerCount()).toBe(0);
+  });
+
+  it("defers reading open question thread keys until requested and caches them", () => {
+    const { registry, service, store } = createService();
+    const listSpy = vi.spyOn(store, "listOpenQuestions");
+    service.start();
+    expect(listSpy).not.toHaveBeenCalled();
+
+    expect([...service.getOpenQuestionThreadKeys()]).toEqual([]);
+    expect([...service.getOpenQuestionThreadKeys()]).toEqual([]);
+    expect(listSpy).toHaveBeenCalledTimes(1);
+
+    registry.emit(askedEvent("thread-a", "msg-1"));
+    expect([...service.getOpenQuestionThreadKeys()]).toEqual(["codex:thread-a"]);
+    expect(listSpy).toHaveBeenCalledTimes(2);
+
+    service.dismissQuestion({ backend: "codex", threadId: "thread-a", messageId: "msg-1" });
+    expect([...service.getOpenQuestionThreadKeys()]).toEqual([]);
+    expect(listSpy).toHaveBeenCalledTimes(3);
   });
 });
 

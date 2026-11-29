@@ -1,0 +1,14 @@
+{"provider":"codex","seq":1,"ts":1700000030000,"frame":{"method":"thread/read","threadId":"codex-interrupted","result":{"thread":{"id":"codex-interrupted","status":{"type":"idle"},"turns":[{"id":"turn-1","status":"interrupted","items":[{"id":"u-1","type":"userMessage","content":[{"type":"text","text":"Run the long migration"}]},{"id":"a-1","type":"agentMessage","text":"Starting migration..."}]}]}}}}
+{"provider":"claude","seq":2,"ts":1700000030000,"frame":{"type":"message","id":"claude-u-1","role":"user","text":"Run the long migration","createdAt":1700000030000,"turn":{"id":"turn-1","status":"in_progress"}}}
+{"provider":"claude","seq":3,"ts":1700000031000,"frame":{"type":"message","id":"claude-a-1","role":"assistant","text":"Starting migration...","createdAt":1700000031000,"turn":{"id":"turn-1","status":"in_progress"}}}
+{"provider":"claude","seq":4,"ts":1700000032000,"frame":{"type":"pwragent_turn_end","turnId":"turn-1","status":"interrupted","createdAt":1700000032000}}
+{"provider":"claude","seq":5,"ts":1700000032000,"frame":{"kind":"thread_status","status":"idle"}}
+{"provider":"acp-v1","seq":6,"ts":1700000030000,"frame":{"kind":"pwragent_user_prompt","turnId":"turn-1","prompt":"Run the long migration"}}
+{"provider":"acp-v1","seq":7,"ts":1700000030050,"frame":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Run the long migration"}}}
+{"provider":"acp-v1","seq":8,"ts":1700000031000,"frame":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Starting migration..."}}}
+{"provider":"acp-v1","seq":9,"ts":1700000032000,"frame":{"kind":"turn_finished","stopReason":"cancelled"}}
+{"provider":"acp-v2","seq":10,"ts":1700000030000,"frame":{"kind":"pwragent_user_prompt","turnId":"turn-1","prompt":"Run the long migration"}}
+{"provider":"acp-v2","seq":11,"ts":1700000030050,"frame":{"sessionUpdate":"state_update","state":"running"}}
+{"provider":"acp-v2","seq":12,"ts":1700000030500,"frame":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Run the long migration"}}}
+{"provider":"acp-v2","seq":13,"ts":1700000031000,"frame":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Starting migration..."}}}
+{"provider":"acp-v2","seq":14,"ts":1700000032000,"frame":{"sessionUpdate":"state_update","state":"idle","stopReason":"cancelled"}}

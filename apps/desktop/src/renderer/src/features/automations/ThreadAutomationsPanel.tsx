@@ -644,6 +644,20 @@ function AutomationRunRolloutEntry(props: { entry: AppServerThreadEntry }) {
     );
   }
 
+  if (entry.type === "reasoning") {
+    const reasoningText = [...entry.summary, ...entry.content]
+      .filter((part) => part.trim().length > 0)
+      .join("\n\n");
+    return (
+      <li className="automation-run-history__rollout-entry">
+        <p className="automation-run-history__rollout-heading">
+          reasoning{entry.status ? ` - ${entry.status}` : ""}
+        </p>
+        {reasoningText ? <pre>{reasoningText}</pre> : null}
+      </li>
+    );
+  }
+
   return (
     <li className="automation-run-history__rollout-entry">
       <p className="automation-run-history__rollout-heading">

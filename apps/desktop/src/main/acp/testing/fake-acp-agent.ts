@@ -111,6 +111,12 @@ export class FakeAcpAgentTransport implements AcpJsonRpcTransport {
     }
   }
 
+  emitNotification(method: string, params: Record<string, unknown>): void {
+    for (const listener of this.listeners) {
+      listener(method, params);
+    }
+  }
+
   async emitRequest(
     method: string,
     params: Record<string, unknown>,

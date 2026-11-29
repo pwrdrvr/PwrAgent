@@ -115,6 +115,7 @@ function createHarness(options: {
   stackHold?: () => string | undefined;
   allowsEventKind?: (kind: ThreadPrAutoDispatchEventKind) => boolean;
   handsOff?: (pr: PrSummary) => string | undefined;
+  beforeAdmission?: () => void;
 } = {}) {
   let busy = options.busy ?? false;
   let gate = options.gate ?? true;
@@ -128,11 +129,15 @@ function createHarness(options: {
   const pendingUpdates: Array<ThreadPrAutoDispatchPending | null> = [];
   const budgetStatuses: PrAutoDispatchBudgetStatus[] = [];
   const onActivity = vi.fn();
-  const submitTurnIfIdle = vi.fn(async (_request: {
+  const submitTurnIfIdle = vi.fn(async (request: {
     input: AppServerTurnInputItem[];
-  }) => busy
-    ? { status: "busy" as const }
-    : { status: "started" as const, turnId: "turn-auto-1" });
+    canAdmit?: () => Promise<boolean>;
+  }) => {
+    if (busy) return { status: "busy" as const };
+    options.beforeAdmission?.();
+    if (await request.canAdmit?.() === false) return { status: "busy" as const };
+    return { status: "started" as const, turnId: "turn-auto-1" };
+  });
   const coordinator = new PrAutoDispatchCoordinator({
     store: options.targetStore ?? store,
     onActivity,
@@ -218,6 +223,109 @@ it("records duplicate held incidents without SQLite writes, then reads the curre
   await observe(harness.coordinator, passing);
   await runCountdown();
   expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
+});
+
+it("skips stack work when a completed fingerprint is redelivered after restart", async () => {
+  const dbPath = await useFileStateDb();
+  const stackHold = vi.fn<() => string | undefined>().mockReturnValue(undefined);
+  const beforeRestart = createHarness({ stackHold });
+  expect(await observe(beforeRestart.coordinator)).toMatchObject([{ status: "scheduled" }]);
+  await runCountdown();
+  expect(beforeRestart.submitTurnIfIdle).toHaveBeenCalledTimes(1);
+  beforeRestart.coordinator.close();
+
+  const reopenedDb = StateDb.open(dbPath);
+  extraDbs.push(reopenedDb);
+  const afterRestart = createHarness({ stackHold, targetStore: new SqliteOverlayStore(reopenedDb) });
+  stackHold.mockClear().mockReturnValue("Held by a new stack operation");
+  expect(await observe(afterRestart.coordinator)).toMatchObject([{ status: "duplicate" }]);
+  expect(stackHold).not.toHaveBeenCalled();
+  await runCountdown();
+  expect(afterRestart.submitTurnIfIdle).not.toHaveBeenCalled();
+  await afterRestart.coordinator.resetForOperator({ backend: "codex", threadId: "thread-1" });
+  expect(await observe(afterRestart.coordinator)).toMatchObject([{ status: "stack-held" }]);
+  expect(stackHold).toHaveBeenCalledTimes(1);
+});
+
+it("reads the stack at claim and queue admission and refunds a hold that arrives between them", async () => {
+  let held = false;
+  const stackHold = vi.fn(() => held ? "Held by a new stack operation" : undefined);
+  const harness = createHarness({
+    stackHold,
+    beforeAdmission: () => { held = true; },
+  });
+  expect(await observe(harness.coordinator)).toMatchObject([{ status: "scheduled" }]);
+  stackHold.mockClear();
+  await runCountdown();
+  expect(stackHold.mock.results.map(({ value }) => value)).toEqual([undefined, "Held by a new stack operation"]);
+  const identity = { backend: "codex", threadId: "thread-1" } as const;
+  expect(await store.getThreadPrAutoDispatchAttemptCount({
+    ...identity, prKey: buildPullRequestStatusKey(pr()),
+  })).toBe(0);
+  expect(await store.getThreadPrAutoDispatchPending(identity)).toBeDefined();
+  expect(harness.onActivity).toHaveBeenCalledWith(expect.objectContaining({
+    message: "Held by a new stack operation",
+  }));
+});
+
+it("rejects a changed PR head while the queue admission reads the stack", async () => {
+  let duringAdmission = false;
+  let changedHead: (() => void) | undefined;
+  const harness = createHarness({
+    beforeAdmission: () => { duringAdmission = true; },
+    stackHold: () => {
+      if (duringAdmission) changedHead?.();
+      return undefined;
+    },
+  });
+  changedHead = () => harness.setCurrentPr(pr({ headSha: "b".repeat(40) }));
+  expect(await observe(harness.coordinator)).toMatchObject([{ status: "scheduled" }]);
+  await runCountdown();
+  expect(harness.onActivity).not.toHaveBeenCalledWith(expect.objectContaining({
+    message: expect.stringContaining("Repair started"),
+  }));
+  expect(await store.getThreadPrAutoDispatchAttemptCount({
+    backend: "codex", threadId: "thread-1", prKey: buildPullRequestStatusKey(pr()),
+  })).toBe(0);
+});
+
+it.each([
+  { field: "branch", change: { baseRefName: "new-parent" } },
+  { field: "tip", change: { baseSha: "c".repeat(40) } },
+])("refunds a change to the PR base $field during admission and checks it on retry", async ({ change }) => {
+  const original = pr({ baseRefName: "old-parent", baseSha: "b".repeat(40) });
+  const retargeted = { ...original, ...change };
+  let readingAdmission = false;
+  let replaceObservation: (() => void) | undefined;
+  let newParentHeld = true;
+  const harness = createHarness({
+    currentPr: original,
+    beforeAdmission: () => { readingAdmission = true; },
+    stackHold: () => {
+      if (readingAdmission && replaceObservation) {
+        replaceObservation();
+        replaceObservation = undefined;
+        return undefined;
+      }
+      return readingAdmission && newParentHeld ? "Held by the new parent" : undefined;
+    },
+  });
+  replaceObservation = () => harness.setCurrentPr(retargeted);
+  const identity = { backend: "codex", threadId: "thread-1" } as const;
+  const [scheduled] = await observe(harness.coordinator, original);
+  expect(scheduled?.status).toBe("scheduled");
+  const request = { ...identity, fingerprint: scheduled!.fingerprint! };
+  await harness.coordinator.sendPendingNow(request);
+  expect(await store.getThreadPrAutoDispatchAttemptCount({
+    ...identity, prKey: buildPullRequestStatusKey(original),
+  })).toBe(0);
+  expect(await harness.coordinator.sendPendingNow(request)).toBe(true);
+  expect(harness.submitTurnIfIdle).toHaveBeenCalledTimes(1);
+  newParentHeld = false;
+  expect(await harness.coordinator.sendPendingNow(request)).toBe(true);
+  expect(await store.getThreadPrAutoDispatchAttemptCount({
+    ...identity, prKey: buildPullRequestStatusKey(original),
+  })).toBe(1);
 });
 
 async function observe(
@@ -1595,24 +1703,29 @@ describe("PrAutoDispatchCoordinator with Forge Automation hands-off rules", () =
     expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
   });
 
-  it("cancels, rather than parks, a repair whose PR turns hands-off at turn admission", async () => {
+  it.each([
+    { stage: "after reservation", read: 3, queueCalls: 0 },
+    { stage: "during queue preparation", read: 4, queueCalls: 1 },
+  ])("cancels a repair whose PR turns hands-off $stage", async ({ read, queueCalls }) => {
     const unlabeled = upstream([]);
     // Unlabeled at scheduling and at dispatch; labeled by admission.
     let reads = 0;
     const harness = createHarness({
       currentPr: unlabeled,
-      handsOff: () => (++reads >= 3 ? "hands-off, labeled takeover:in-progress" : undefined),
+      handsOff: () => (++reads >= read ? "hands-off, labeled takeover:in-progress" : undefined),
     });
     expect((await observe(harness.coordinator, unlabeled))[0]?.status).toBe("scheduled");
     await runCountdown();
 
-    expect(harness.submitTurnIfIdle).not.toHaveBeenCalled();
-    expect(harness.pendingUpdates.at(-1)).toBeNull();
+    expect(harness.submitTurnIfIdle).toHaveBeenCalledTimes(queueCalls);
+    expect(harness.pendingUpdates).toEqual([expect.objectContaining({ prNumber: unlabeled.number }), null]);
     expect(await store.getThreadPrAutoDispatchPending({ backend: "codex", threadId: "thread-1" }))
       .toBeUndefined();
     expect(harness.onActivity).toHaveBeenCalledWith(expect.objectContaining({
       message: "Cancelled: hands-off, labeled takeover:in-progress",
     }));
+    expect(harness.onActivity.mock.calls.flatMap(([event]) => event.budget === "repair" ? [event.delta] : []))
+      .toEqual([-1, 1]);
   });
 
   it("leaves every PR into a repository alone with a repository rule, labels read or not", async () => {

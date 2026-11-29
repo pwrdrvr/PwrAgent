@@ -27,7 +27,10 @@ const stateDbs: Array<ReturnType<typeof openInMemoryStateDb>> = [];
 const disposeDesktopBackendRegistryMock = vi.fn(async () => undefined);
 const listThreadsMock = vi.fn(async () => [] as unknown[]);
 const refreshCodexAfterAuthenticationMock = vi.fn(async () => undefined);
-const listBackendsMock = vi.fn(async () => ({ backends: [], fetchedAt: 1 }));
+const listBackendsMock = vi.fn(async (): Promise<{
+  backends: Array<Record<string, unknown>>;
+  fetchedAt: number;
+}> => ({ backends: [], fetchedAt: 1 }));
 const invalidateAcpBackendDiscoveryMock = vi.fn();
 const invalidateProviderRuntimeSelectionsMock = vi.fn();
 const refreshManagedAntigravityCatalogMock = vi.fn();
@@ -2116,32 +2119,18 @@ describe("settings ipc", () => {
     }
   });
 
-  it("reports the managed Grok channel and the pin holding it back", async () => {
+  it("marks a managed Grok runtime as PwrAgent-managed even without GROK_INSTALLER stamped", async () => {
     const tempRoot = fs.mkdtempSync(
       path.join(os.tmpdir(), "pwragent-settings-ipc-"),
     );
     tempRoots.push(tempRoot);
     vi.stubEnv("PWRAGENT_HOME", tempRoot);
-    const managedRoot = path.join(tempRoot, "agents", "grok");
-    fs.mkdirSync(managedRoot, { recursive: true });
-    fs.writeFileSync(
-      path.join(managedRoot, "managed-release.json"),
-      JSON.stringify({
-        asset: "pwragent-grok-1.0.5-pwragent.1-macos-universal.tar.gz",
-        checkedAt: 5_000,
-        installedAt: 4_000,
-        repository: "pwrdrvr/grok-build",
-        schemaVersion: 1,
-        sha256: "a".repeat(64),
-        tag: "pwragent-v1.0.5-pwragent.1",
-      }),
-    );
-    // The operator pinned an older managed version with a manual path, so the
-    // newest verified build is installed and never runs.
-    const pinnedCommand = path.join(
-      managedRoot,
+    const managedCommand = path.join(
+      tempRoot,
+      "agents",
+      "grok",
       "versions",
-      "pwragent-v1.0.4-pwragent.2",
+      "1.0.92-0123456789abcdef",
       "grok",
     );
 
@@ -2151,16 +2140,6 @@ describe("settings ipc", () => {
     const { AcpAgentStore } = await import("../storage/acp-agent-store");
     const { registerSettingsIpcHandlers } = await import("../shell/ipc/settings");
     const { ACP_AGENTS_LIST_CHANNEL } = await import("../../shared/ipc");
-    // The pin has to be a real configured override, because that is the cause
-    // `pinnedBehind` reports. A bare tag mismatch is not enough.
-    // The path has to be escaped, not interpolated raw. A Windows path is
-    // `C:\Users\...`, and the config parser rejects `\U` as an unknown escape,
-    // drops the key, and leaves the override unset. The parser reads basic
-    // strings only, so a literal string is not an option here.
-    fs.writeFileSync(
-      path.join(tempRoot, "config.toml"),
-      `[acp_agents.grok]\ncli_path = ${JSON.stringify(pinnedCommand)}\n`,
-    );
     const service = new DesktopSettingsService({
       configPath: path.join(tempRoot, "config.toml"),
       env: {},
@@ -2174,7 +2153,7 @@ describe("settings ipc", () => {
         backendId: "acp:grok",
         registryId: "grok",
         name: "Grok",
-        version: "1.0.4-pwragent.2",
+        version: "1.0.92",
         distributionKind: "local",
         distributionSource: "grok agent stdio",
         installStatus: "installed",
@@ -2183,20 +2162,17 @@ describe("settings ipc", () => {
         allowlistRuleId: "local-grok-cli",
         installedAt: 1234,
         updatedAt: 1234,
-        activeCommand: pinnedCommand,
+        activeCommand: managedCommand,
         instances: [
-          { command: pinnedCommand, version: "1.0.4-pwragent.2", source: "override" },
-          { command: "/Users/me/.grok/bin/grok", version: "1.0.5", source: "path" },
+          { command: managedCommand, version: "1.0.92", source: "fallback" },
+          { command: "/Users/me/.grok/bin/grok", version: "1.0.90", source: "path" },
         ],
         launchDescriptor: {
           backendId: "acp:grok",
           registryId: "grok",
           distributionKind: "local",
-          command: pinnedCommand,
+          command: managedCommand,
           args: ["agent", "stdio"],
-          // Deliberately unstamped: discovery only stamps the command the
-          // current release check resolved, which a pinned older version is
-          // not. Provenance still has to come out right.
           env: { NO_COLOR: "1" },
         },
       });
@@ -2211,222 +2187,7 @@ describe("settings ipc", () => {
       );
 
       expect(grok).toMatchObject({ pwrAgentManagedRuntime: true });
-      expect(grok?.managedBuild).toMatchObject({
-        repository: "pwrdrvr/grok-build",
-        installedTag: "pwragent-v1.0.5-pwragent.1",
-        activeTag: "pwragent-v1.0.4-pwragent.2",
-        checkedAt: 5_000,
-        pinnedBehind: true,
-      });
-      expect(grok?.instances).toMatchObject([
-        { pwrAgentBuild: true, pwrAgentBuildTag: "pwragent-v1.0.4-pwragent.2" },
-        { command: "/Users/me/.grok/bin/grok" },
-      ]);
-      expect(grok?.instances?.[1]?.pwrAgentBuild).toBeUndefined();
-    } finally {
-      disposeAppState();
-    }
-  });
-
-  it("does not report a pin, or a channel, that the config does not have", async () => {
-    const tempRoot = fs.mkdtempSync(
-      path.join(os.tmpdir(), "pwragent-settings-ipc-"),
-    );
-    tempRoots.push(tempRoot);
-    vi.stubEnv("PWRAGENT_HOME", tempRoot);
-    const managedRoot = path.join(tempRoot, "agents", "grok");
-    fs.mkdirSync(managedRoot, { recursive: true });
-    fs.writeFileSync(
-      path.join(managedRoot, "managed-release.json"),
-      JSON.stringify({
-        asset: "pwragent-grok-1.0.5-pwragent.1-macos-universal.tar.gz",
-        checkedAt: 5_000,
-        installedAt: 4_000,
-        repository: "pwrdrvr/grok-build",
-        schemaVersion: 1,
-        sha256: "a".repeat(64),
-        tag: "pwragent-v1.0.5-pwragent.1",
-      }),
-    );
-    const olderCommand = path.join(
-      managedRoot,
-      "versions",
-      "pwragent-v1.0.4-pwragent.2",
-      "grok",
-    );
-    // The managed root is machine-wide, so a sibling instance can install a
-    // newer tag while this record still names the older one. That is a tag
-    // mismatch with no override behind it, and the durable notice it would
-    // feed tells the operator to clear a manual path that does not exist.
-    fs.writeFileSync(
-      path.join(tempRoot, "config.toml"),
-      "[acp_agents.grok]\nmanaged_builds = false\n",
-    );
-
-    const { initializeAppState, disposeAppState, getAppStateDb } = await import(
-      "../state/app-state"
-    );
-    const { AcpAgentStore } = await import("../storage/acp-agent-store");
-    const { registerSettingsIpcHandlers } = await import("../shell/ipc/settings");
-    const { ACP_AGENTS_LIST_CHANNEL } = await import("../../shared/ipc");
-    const service = new DesktopSettingsService({
-      configPath: path.join(tempRoot, "config.toml"),
-      env: {},
-      secretStore: new MemoryDesktopSecretStore(),
-      now: () => 20,
-    });
-
-    initializeAppState("bootstrap");
-    try {
-      new AcpAgentStore(getAppStateDb()).upsertInstalledAgent({
-        backendId: "acp:grok",
-        registryId: "grok",
-        name: "Grok",
-        version: "1.0.4-pwragent.2",
-        distributionKind: "local",
-        distributionSource: "grok agent stdio",
-        installStatus: "installed",
-        authStatus: "not-required",
-        verificationStatus: "not-applicable",
-        allowlistRuleId: "local-grok-cli",
-        installedAt: 1234,
-        updatedAt: 1234,
-        activeCommand: olderCommand,
-        instances: [
-          { command: olderCommand, version: "1.0.4-pwragent.2", source: "fallback" },
-        ],
-        launchDescriptor: {
-          backendId: "acp:grok",
-          registryId: "grok",
-          distributionKind: "local",
-          command: olderCommand,
-          args: ["agent", "stdio"],
-          env: { NO_COLOR: "1" },
-        },
-      });
-      registerSettingsIpcHandlers(service);
-
-      const response = (await handlers.get(ACP_AGENTS_LIST_CHANNEL)?.(
-        {},
-        { refresh: false },
-      )) as { entries?: AcpAgentSettingsEntry[] } | undefined;
-      const grok = response?.entries?.find(
-        (entry) => entry.registryId === "grok",
-      );
-
-      // Managed builds are off, so the pane must not report a channel at all
-      // — no installed tag, no "Check for updates" for a channel the operator
-      // disabled.
-      expect(grok?.managedBuild).toBeUndefined();
-      // Provenance survives the channel being off: the binary is still ours,
-      // so the vendor updater still must not claim it.
-      expect(grok).toMatchObject({ pwrAgentManagedRuntime: true });
-      expect(grok?.instances?.[0]).toMatchObject({
-        pwrAgentBuild: true,
-        pwrAgentBuildTag: "pwragent-v1.0.4-pwragent.2",
-      });
-    } finally {
-      disposeAppState();
-    }
-  });
-
-  it("reports the track the operator picked and what each track resolved to", async () => {
-    const tempRoot = fs.mkdtempSync(
-      path.join(os.tmpdir(), "pwragent-settings-ipc-"),
-    );
-    tempRoots.push(tempRoot);
-    vi.stubEnv("PWRAGENT_HOME", tempRoot);
-    const managedRoot = path.join(tempRoot, "agents", "grok");
-    fs.mkdirSync(managedRoot, { recursive: true });
-    // The state the Prerelease track exists for: a build is published for
-    // testing and the promoted one is a version behind it.
-    fs.writeFileSync(
-      path.join(managedRoot, "managed-release.json"),
-      JSON.stringify({
-        asset: "pwragent-grok-1.0.5-pwragent.1-macos-universal.tar.gz",
-        channel: "prerelease",
-        checkedAt: 5_000,
-        installedAt: 4_000,
-        latestTag: "pwragent-v1.0.4-pwragent.2",
-        prereleaseTag: "pwragent-v1.0.5-pwragent.1",
-        repository: "pwrdrvr/grok-build",
-        schemaVersion: 1,
-        sha256: "a".repeat(64),
-        tag: "pwragent-v1.0.5-pwragent.1",
-      }),
-    );
-    fs.writeFileSync(
-      path.join(tempRoot, "config.toml"),
-      "[acp_agents.grok]\nmanaged_build_channel = \"prerelease\"\n",
-    );
-    const activeCommand = path.join(
-      managedRoot,
-      "versions",
-      "pwragent-v1.0.5-pwragent.1",
-      "grok",
-    );
-
-    const { initializeAppState, disposeAppState, getAppStateDb } = await import(
-      "../state/app-state"
-    );
-    const { AcpAgentStore } = await import("../storage/acp-agent-store");
-    const { registerSettingsIpcHandlers } = await import("../shell/ipc/settings");
-    const { ACP_AGENTS_LIST_CHANNEL } = await import("../../shared/ipc");
-    const service = new DesktopSettingsService({
-      configPath: path.join(tempRoot, "config.toml"),
-      env: {},
-      secretStore: new MemoryDesktopSecretStore(),
-      now: () => 20,
-    });
-
-    initializeAppState("bootstrap");
-    try {
-      new AcpAgentStore(getAppStateDb()).upsertInstalledAgent({
-        backendId: "acp:grok",
-        registryId: "grok",
-        name: "Grok",
-        version: "1.0.5-pwragent.1",
-        distributionKind: "local",
-        distributionSource: "grok agent stdio",
-        installStatus: "installed",
-        authStatus: "not-required",
-        verificationStatus: "not-applicable",
-        allowlistRuleId: "local-grok-cli",
-        installedAt: 1234,
-        updatedAt: 1234,
-        activeCommand,
-        instances: [
-          { command: activeCommand, version: "1.0.5-pwragent.1", source: "fallback" },
-        ],
-        launchDescriptor: {
-          backendId: "acp:grok",
-          registryId: "grok",
-          distributionKind: "local",
-          command: activeCommand,
-          args: ["agent", "stdio"],
-          env: { NO_COLOR: "1" },
-        },
-      });
-      registerSettingsIpcHandlers(service);
-
-      const response = (await handlers.get(ACP_AGENTS_LIST_CHANNEL)?.(
-        {},
-        { refresh: false },
-      )) as { entries?: AcpAgentSettingsEntry[] } | undefined;
-      const grok = response?.entries?.find(
-        (entry) => entry.registryId === "grok",
-      );
-
-      expect(grok?.managedBuild).toMatchObject({
-        channel: "prerelease",
-        latestTag: "pwragent-v1.0.4-pwragent.2",
-        prereleaseTag: "pwragent-v1.0.5-pwragent.1",
-        installedTag: "pwragent-v1.0.5-pwragent.1",
-        activeTag: "pwragent-v1.0.5-pwragent.1",
-      });
-      // Following a build published for testing is not being held back by a
-      // pin. Nothing here needs a person.
-      expect(grok?.managedBuild?.pinnedBehind).toBeUndefined();
+      expect(grok?.update).toBeUndefined();
     } finally {
       disposeAppState();
     }
@@ -2533,12 +2294,7 @@ describe("settings ipc", () => {
       ).toHaveBeenCalledWith(
         expect.objectContaining({
           enabledRegistryIds: ["gemini", "grok", "kimi", "qwen", "antigravity"],
-          managedGrok: {
-            channel: "latest",
-            enabled: true,
-            checkMode: "once-per-process",
-            requirePlatformSignature: false,
-          },
+          useManagedGrok: true,
           preferences: {
             grok: { overridePath: "/opt/pwragent/bin/grok" },
             qwen: { overridePath: "/opt/pwragent/bin/qwen" },
@@ -2554,51 +2310,6 @@ describe("settings ipc", () => {
     // Dynamic `import()` of the main app-state graph + IPC discovery round-trip
     // runs right at the 5s default under CI load; give it headroom so the slow
     // setup doesn't flake the suite.
-  }, 20_000);
-
-  it("passes the configured managed Grok track to local discovery", async () => {
-    // The whole feature is this value reaching `ensureManagedGrokRuntime`.
-    // Every other test on this path would pass with the chain unwired,
-    // because an unwired chain produces the default.
-    const tempRoot = fs.mkdtempSync(
-      path.join(os.tmpdir(), "pwragent-settings-ipc-"),
-    );
-    tempRoots.push(tempRoot);
-    vi.stubEnv("PWRAGENT_HOME", tempRoot);
-    fs.writeFileSync(
-      path.join(tempRoot, "config.toml"),
-      "[acp_agents.grok]\nmanaged_build_channel = \"prerelease\"\n",
-    );
-    const { initializeAppState, disposeAppState } = await import(
-      "../state/app-state"
-    );
-    const { registerSettingsIpcHandlers } = await import("../shell/ipc/settings");
-    const { ACP_AGENTS_LIST_CHANNEL } = await import("../../shared/ipc");
-    const service = new DesktopSettingsService({
-      configPath: path.join(tempRoot, "config.toml"),
-      env: {},
-      secretStore: new MemoryDesktopSecretStore(),
-      now: () => 20,
-    });
-
-    initializeAppState();
-    try {
-      registerSettingsIpcHandlers(service);
-      await handlers.get(ACP_AGENTS_LIST_CHANNEL)?.(
-        {},
-        { refresh: true, discoveryIntent: "settings-user-action" },
-      );
-
-      expect(
-        localAcpDiscoveryMock.discoverLocalAcpAgentRecords,
-      ).toHaveBeenCalledWith(
-        expect.objectContaining({
-          managedGrok: expect.objectContaining({ channel: "prerelease" }),
-        }),
-      );
-    } finally {
-      disposeAppState();
-    }
   }, 20_000);
 
   it("skips local discovery and runtime probes for disabled ACP agents", async () => {
@@ -3418,6 +3129,129 @@ describe("settings ipc", () => {
       await new Promise((resolve) => setImmediate(resolve));
       expect(listThreadsMock).toHaveBeenCalledTimes(2);
       expect(listBackendsMock).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe("refreshCodexDiscovery runtime invalidation", () => {
+    async function setupCodexDiscoveryHandler(params: {
+      before?: { command?: string; version?: string };
+      after?: { command: string; version: string };
+    }) {
+      const tempRoot = fs.mkdtempSync(
+        path.join(os.tmpdir(), "pwragent-codex-refresh-ipc-"),
+      );
+      tempRoots.push(tempRoot);
+      const service = new DesktopSettingsService({
+        configPath: path.join(tempRoot, "config.toml"),
+        env: {},
+        secretStore: new MemoryDesktopSecretStore(),
+      });
+      const base = await service.readSettingsProjection();
+      vi.spyOn(service, "readSelectedCodexSelection").mockReturnValue(
+        params.before ?? {},
+      );
+      vi.spyOn(service, "refreshCodexDiscovery").mockResolvedValue({
+        ...base,
+        models: {
+          ...base.models,
+          codex: {
+            ...base.models.codex,
+            discovery: params.after
+              ? {
+                  selectedCommand: params.after.command,
+                  candidates: [{
+                    command: params.after.command,
+                    source: "path",
+                    executable: true,
+                    selected: true,
+                    version: params.after.version,
+                  }],
+                }
+              : { candidates: [] },
+          },
+        },
+      });
+      const { registerSettingsIpcHandlers } = await import("../shell/ipc/settings");
+      const { SETTINGS_REFRESH_CODEX_DISCOVERY_CHANNEL } = await import("../../shared/ipc");
+      registerSettingsIpcHandlers(service);
+      invalidateProviderRuntimeSelectionsMock.mockClear();
+      return { channel: SETTINGS_REFRESH_CODEX_DISCOVERY_CHANNEL };
+    }
+
+    it("invalidates Codex runtime when installOpenAiCodex or discovery selects a new binary or version", async () => {
+      const { channel } = await setupCodexDiscoveryHandler({
+        before: { command: "/opt/homebrew/bin/codex", version: "0.150.0" },
+        after: {
+          command: "/Users/me/.pwragent/runtimes/openai-codex/0.165.0/bin/codex",
+          version: "0.165.0",
+        },
+      });
+
+      await handlers.get(channel)?.({}, {
+        discoveryIntent: "setup-user-action",
+        installOpenAiCodex: true,
+      });
+
+      expect(invalidateProviderRuntimeSelectionsMock).toHaveBeenCalledTimes(1);
+      expect(invalidateProviderRuntimeSelectionsMock).toHaveBeenCalledWith({
+        acp: false,
+        codex: true,
+      });
+    });
+
+    it("invalidates Codex runtime when discovery detects a newer version at the same path", async () => {
+      const { channel } = await setupCodexDiscoveryHandler({
+        before: { command: "/opt/homebrew/bin/codex", version: "0.150.0" },
+        after: { command: "/opt/homebrew/bin/codex", version: "0.165.0" },
+      });
+
+      await handlers.get(channel)?.({}, {
+        discoveryIntent: "setup-user-action",
+      });
+
+      expect(invalidateProviderRuntimeSelectionsMock).toHaveBeenCalledTimes(1);
+      expect(invalidateProviderRuntimeSelectionsMock).toHaveBeenCalledWith({
+        acp: false,
+        codex: true,
+      });
+    });
+
+    it("does not clear a cached unavailable Codex summary when the binary and version are unchanged", async () => {
+      const { channel } = await setupCodexDiscoveryHandler({
+        before: { command: "/opt/homebrew/bin/codex", version: "0.165.0" },
+        after: { command: "/opt/homebrew/bin/codex", version: "0.165.0" },
+      });
+      listBackendsMock.mockResolvedValueOnce({
+        backends: [{
+          kind: "codex",
+          available: false,
+          unavailableReason: "Codex app-server exited.",
+        }],
+        fetchedAt: 1,
+      });
+
+      await handlers.get(channel)?.({}, {
+        discoveryIntent: "setup-user-action",
+      });
+
+      expect(invalidateProviderRuntimeSelectionsMock).not.toHaveBeenCalled();
+    });
+
+    it("does not disturb a healthy unchanged Codex runtime on refresh", async () => {
+      const { channel } = await setupCodexDiscoveryHandler({
+        before: { command: "/opt/homebrew/bin/codex", version: "0.165.0" },
+        after: { command: "/opt/homebrew/bin/codex", version: "0.165.0" },
+      });
+      listBackendsMock.mockResolvedValueOnce({
+        backends: [{ kind: "codex", available: true }],
+        fetchedAt: 1,
+      });
+
+      await handlers.get(channel)?.({}, {
+        discoveryIntent: "setup-user-action",
+      });
+
+      expect(invalidateProviderRuntimeSelectionsMock).not.toHaveBeenCalled();
     });
   });
 });

@@ -29,6 +29,10 @@ export type OwnerThreadMetadata = {
   pinnedRank?: string;
   /** Settled by the operator. Never held with `pinnedRank`; any turn start clears it. */
   settledAt?: number;
+  /** Hidden until this epoch ms by Snooze. Keeps `pinnedRank`; wakes with no write. */
+  snoozedUntil?: number;
+  /** Epoch ms when the operator snoozed this thread. */
+  snoozedAt?: number;
   seenAt?: number;
   /** The displayed update acknowledged by the reader, not the read's time. */
   seenUpdatedAt?: number;
@@ -81,7 +85,7 @@ export interface ImmediateOwnerThreadRegistry {
 }
 
 export const OWNER_THREAD_METADATA_FIELDS = [
-  "title", "createdAt", "updatedAt", "cwd", "pinnedRank", "settledAt", "seenAt", "seenUpdatedAt",
+  "title", "createdAt", "updatedAt", "cwd", "pinnedRank", "settledAt", "snoozedUntil", "snoozedAt", "seenAt", "seenUpdatedAt",
   "executionMode", "model", "reasoningEffort", "serviceTier", "fastMode",
   "executionModeUpdatedAt", "reasoningEffortsByModel", "modelMigrationRevision", "modelSettingsManuallyUpdatedAt",
   "archived", "archivedAt", "restoredAt", "archiveRetentionStartedAt", "parent", "subthreadOrder", "subthreadsCollapsed", "messagingFileTools", "nativeMembershipRetired", "stackLead",

@@ -1,4 +1,5 @@
-import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { isNavigationThreadInAttention } from "@pwragent/shared/contracts/thread-snooze";
 
 type Member = {
   active: boolean;
@@ -107,15 +108,22 @@ export function navigationAttentionIdentity(thread: NavigationThreadSummary): st
   ]);
 }
 
-/** A live turn, an owned worker, or background tasks that outlived the turn. */
-function isLive(thread: NavigationThreadSummary): boolean {
-  return thread.threadStatus === "active"
-    || thread.hasActiveSubAgent === true
-    || thread.hasBackgroundTasks === true;
-}
+type AttentionEligibilityContext = {
+  now?: number;
+  inputRequestThreadKeys?: ReadonlySet<string>;
+  openQuestionThreadKeys?: ReadonlySet<string>;
+};
 
-function eligibleForRank(thread: NavigationThreadSummary): boolean {
-  return !thread.codexNativeSubAgent && (isLive(thread) || thread.inbox.inInbox);
+function eligibleForRank(thread: NavigationThreadSummary, context?: AttentionEligibilityContext): boolean {
+  const localKey = !thread.federation ? buildThreadIdentityKey(thread.source, thread.id) : undefined;
+  const needsInput = localKey !== undefined && (context?.inputRequestThreadKeys?.has(localKey) ?? false);
+  const hasOpenQuestion = thread.hasOpenQuestion === true
+    || (localKey !== undefined && (context?.openQuestionThreadKeys?.has(localKey) ?? false));
+  return isNavigationThreadInAttention(thread, {
+    now: context?.now ?? Date.now(),
+    needsInput,
+    hasOpenQuestion,
+  });
 }
 
 function compareRankInputs(left: NavigationThreadSummary, right: NavigationThreadSummary): number {
@@ -151,13 +159,21 @@ export function reconcileNavigationAttentionDelta(params: {
   rows: ReadonlyMap<string, NavigationAttentionRowEdit>;
   promoteOnTurnEnd: boolean;
   observedAt: number;
+  now?: number;
+  inputRequestThreadKeys?: ReadonlySet<string>;
+  openQuestionThreadKeys?: ReadonlySet<string>;
 }): { members: Map<string, Member | undefined>; nextRank: number } {
   let nextRank = params.order.nextRank;
   const members = new Map<string, Member | undefined>();
+  const context: AttentionEligibilityContext = {
+    now: params.now,
+    inputRequestThreadKeys: params.inputRequestThreadKeys,
+    openQuestionThreadKeys: params.openQuestionThreadKeys,
+  };
   for (const [key, { row: thread }] of [...params.rows].sort(([, left], [, right]) =>
     compareRankInputs(left.row, right.row) || left.position - right.position)) {
     const previous = params.order.members.get(key);
-    const member = eligibleForRank(thread)
+    const member = eligibleForRank(thread, context)
       ? listedMember(thread, previous, params.promoteOnTurnEnd, nextRank, params.observedAt)
       : !thread.codexNativeSubAgent && previous?.awaitingBaseline && previous.active ? previous : undefined;
     if (member?.rank === nextRank) nextRank++;
@@ -189,9 +205,17 @@ export function reconcileNavigationAttentionOrder(params: {
   promoteOnTurnEnd: boolean;
   complete?: boolean;
   observedAt?: number;
+  now?: number;
+  inputRequestThreadKeys?: ReadonlySet<string>;
+  openQuestionThreadKeys?: ReadonlySet<string>;
   onListed?: (key: string) => void;
 }): NavigationAttentionOrder {
   const { observedAt } = params;
+  const context: AttentionEligibilityContext = {
+    now: params.now,
+    inputRequestThreadKeys: params.inputRequestThreadKeys,
+    openQuestionThreadKeys: params.openQuestionThreadKeys,
+  };
   const follows = (at: number | undefined): boolean => observedAt !== undefined && at !== undefined && at > observedAt;
   const members = params.complete === false ? new Map(params.previous?.members) : new Map<string, Member>();
   // Newly accepted turns can precede provider list visibility. Their owner
@@ -212,12 +236,12 @@ export function reconcileNavigationAttentionOrder(params: {
   for (const thread of params.threads) {
     const key = navigationAttentionIdentity(thread);
     const previous = params.previous?.members.get(key);
-    if (decides(key) && (thread.codexNativeSubAgent || (!isLive(thread) && !thread.inbox.inInbox
-      && (!previous?.awaitingBaseline || !previous.active)))) members.delete(key);
+    if (decides(key) && (!eligibleForRank(thread, context)
+      && (!previous?.awaitingBaseline || !previous.active || thread.codexNativeSubAgent !== undefined))) members.delete(key);
   }
   let nextRank = params.previous?.nextRank ?? 1;
   const eligible = params.threads
-    .filter((thread) => eligibleForRank(thread) && decides(navigationAttentionIdentity(thread)))
+    .filter((thread) => eligibleForRank(thread, context) && decides(navigationAttentionIdentity(thread)))
     .sort(compareRankInputs);
   for (const thread of eligible) {
     const key = navigationAttentionIdentity(thread);

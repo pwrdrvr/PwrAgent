@@ -16,7 +16,11 @@ import {
 } from "@pwragent/shared/contracts/mcp-connections";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { isSecretFieldLabel, isSecretFieldName } from "@pwragent/shared/secret-field-names";
-import { mcpElicitationPurpose, type McpElicitationPurpose } from "@pwragent/shared/mcp-elicitation-purpose";
+import {
+  mcpElicitationPurpose,
+  normalizeMcpElicitationMode,
+  type McpElicitationPurpose,
+} from "@pwragent/shared/mcp-elicitation-purpose";
 import {
   type AppServerMcpElicitationRequestNotification,
   type AppServerMcpElicitationResponse,
@@ -117,6 +121,13 @@ export type PendingMcpUrl = {
   blockedReason?: string;
 };
 
+export type PendingMcpComputerUseMetadata = {
+  appId?: string;
+  appName?: string;
+  riskLevel?: "low" | "high";
+  warning?: string;
+};
+
 export type PendingMcpInteractionState = {
   method: "mcpServer/elicitation/request";
   requestId: string;
@@ -128,6 +139,8 @@ export type PendingMcpInteractionState = {
   /** See `mcpElicitationPurpose` in `@pwragent/shared`. */
   purpose: McpElicitationPurpose;
   _meta: Record<string, unknown> | null;
+  /** Extracted metadata for Codex `cua_repl` (`connector_id === "computer-use"`) prompts. */
+  computerUse?: PendingMcpComputerUseMetadata;
   form: {
     empty: boolean;
     fields: PendingMcpField[];
@@ -218,34 +231,41 @@ export function createMcpElicitationState(
   const threadId = trimString(request.params.threadId);
   const serverName = trimString(request.params.serverName);
   const message = trimString(request.params.message);
-  if (!requestId || !threadId || !serverName || !message) {
+  const mode = normalizeMcpElicitationMode(request.params.mode);
+  if (!requestId || !threadId || !serverName || !message || !mode) {
     return undefined;
   }
 
-  if (request.params.mode === "url") {
+  if (mode === "url") {
     const url = trimString(request.params.url);
     if (!url) {
       return undefined;
     }
 
-    return baseState(request, {
+    return baseState(request, mode, {
       form: null,
       url: readElicitationUrl(url, trimString(request.params.elicitationId)),
     });
   }
 
-  const schema = request.params.requestedSchema;
-  if (!schema || schema.type !== "object") {
+  const meta = asRecord(request.params._meta) ?? null;
+  const isComputerUsePrompt =
+    serverName === "cua_repl" && meta?.connector_id === "computer-use";
+  const schema = asRecord(request.params.requestedSchema);
+  if (
+    (!schema || schema.type !== "object")
+    && !(request.params.requestedSchema === undefined && isComputerUsePrompt)
+  ) {
     return undefined;
   }
 
-  const required = new Set(Array.isArray(schema.required) ? schema.required : []);
-  const properties = asRecord(schema.properties) ?? {};
+  const required = new Set(Array.isArray(schema?.required) ? schema.required : []);
+  const properties = asRecord(schema?.properties) ?? {};
   const fields = Object.entries(properties).map(([key, value]) =>
     buildField(key, asRecord(value) ?? {}, required.has(key))
   );
 
-  const state = baseState(request, {
+  const state = baseState(request, mode, {
     form: {
       empty: fields.length === 0,
       fields,
@@ -449,10 +469,43 @@ function isCommitIdField(value: string, key = ""): boolean {
   return (COMMIT_WORD.test(key) || COMMIT_CAMEL_WORD.test(key)) && isGitObjectId(value.trim());
 }
 
+function readComputerUseMetadata(
+  serverName: string,
+  meta: Record<string, unknown> | null,
+): PendingMcpComputerUseMetadata | undefined {
+  if (serverName !== "cua_repl" || meta?.connector_id !== "computer-use") {
+    return undefined;
+  }
+  const toolParams = asRecord(meta.tool_params);
+  const appId = trimString(toolParams?.app) || undefined;
+  const displayEntries = Array.isArray(meta.tool_params_display) ? meta.tool_params_display : [];
+  let appName: string | undefined;
+  for (const entry of displayEntries) {
+    const record = asRecord(entry);
+    if (record?.name === "app") {
+      appName = trimString(record.value) || undefined;
+      break;
+    }
+  }
+  const riskLevel = meta.riskLevel === "low" || meta.riskLevel === "high"
+    ? meta.riskLevel
+    : undefined;
+  const warning = trimString(meta.subtitle) || undefined;
+  return {
+    ...(appId ? { appId } : {}),
+    ...(appName ? { appName } : {}),
+    ...(riskLevel ? { riskLevel } : {}),
+    ...(warning ? { warning } : {}),
+  };
+}
+
 function baseState(
   request: AppServerMcpElicitationRequestNotification,
+  mode: "form" | "url",
   modeState: Pick<PendingMcpInteractionState, "form" | "url">
 ): PendingMcpInteractionState {
+  const meta = asRecord(request.params._meta);
+  const computerUse = readComputerUseMetadata(request.params.serverName, meta);
   return {
     method: request.method,
     requestId: request.params.requestId,
@@ -460,9 +513,10 @@ function baseState(
     turnId: request.params.turnId,
     serverName: request.params.serverName,
     message: request.params.message.trim(),
-    mode: request.params.mode,
-    purpose: mcpElicitationPurpose(request.params),
-    _meta: asRecord(request.params._meta),
+    mode,
+    purpose: mcpElicitationPurpose({ ...request.params, mode }),
+    _meta: meta,
+    ...(computerUse ? { computerUse } : {}),
     ...modeState,
   };
 }

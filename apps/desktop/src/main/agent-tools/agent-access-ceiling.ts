@@ -3,7 +3,10 @@ import {
   threadExecutionModeExceeds,
   threadExecutionModeForRawPermissions,
 } from "@pwragent/shared/thread-execution-mode";
-import { type ThreadExecutionMode } from "@pwragent/shared/contracts/normalized-app-server";
+import {
+  type AppServerApprovalPolicy,
+  type ThreadExecutionMode,
+} from "@pwragent/shared/contracts/normalized-app-server";
 
 const EXECUTION_MODE_LABELS: Record<ThreadExecutionMode, string> = {
   default: "Default Access",
@@ -13,7 +16,7 @@ const EXECUTION_MODE_LABELS: Record<ThreadExecutionMode, string> = {
 
 export type AgentAccessRequest = {
   executionMode?: string;
-  approvalPolicy?: string;
+  approvalPolicy?: AppServerApprovalPolicy;
   sandbox?: string;
 };
 
@@ -68,7 +71,9 @@ export function checkAgentAccessRequest(
     )
   ) {
     const requested = [
-      ...(approvalPolicy !== undefined ? [`approvalPolicy="${approvalPolicy}"`] : []),
+      ...(approvalPolicy !== undefined
+        ? [`approvalPolicy="${typeof approvalPolicy === "string" ? approvalPolicy : JSON.stringify(approvalPolicy)}"`]
+        : []),
       ...(sandbox !== undefined ? [`sandbox="${sandbox}"`] : []),
     ].join(" with ");
     return escalationRefusal(requested, callerMode, ceiling);

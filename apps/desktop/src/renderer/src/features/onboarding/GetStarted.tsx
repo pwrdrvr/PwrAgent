@@ -21,7 +21,10 @@ import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
 import { useModalDialog } from "../../lib/useModalDialog";
 import type { ClaudeSignInControls } from "../notifications/useClaudeSignIn";
 import { findCodexLaunchFailure } from "../notifications/CodexLaunchNotice";
-import { ManagedRuntimeProgressStrip } from "../settings/ManagedRuntimeProgress";
+import {
+  ManagedRuntimeProgressStrip,
+  useManagedRuntimeProgress,
+} from "../settings/ManagedRuntimeProgress";
 import { useOpenAiCodexInstall } from "../settings/useOpenAiCodexInstall";
 import type { DesktopSettingsState } from "../settings/useDesktopSettings";
 import type { ManagedRuntimeProgress } from "../../../../shared/managed-runtime-progress";
@@ -618,11 +621,21 @@ export type AgentsModel = {
   /** The command that signs in the Claude Code CLI PwrAgent found. */
   claudeLoginCommand: string;
   codexInstall: CodexInstallModel;
+  grokInstall?: GrokInstallModel;
 };
 
 /** PwrAgent installing OpenAI’s Codex from this page. */
 type CodexInstallModel = {
   offer?: CodexInstallOffer;
+  installing: boolean;
+  error?: string;
+  progress?: ManagedRuntimeProgress;
+  install: () => Promise<void>;
+};
+
+/** PwrAgent installing SpaceXAI’s official Grok Build from this page. */
+type GrokInstallModel = {
+  supported: boolean;
   installing: boolean;
   error?: string;
   progress?: ManagedRuntimeProgress;
@@ -673,6 +686,7 @@ export function useGetStartedAgents(params: {
   const [error, setError] = useState<string>();
   const [optimisticEnabled, setOptimisticEnabled] = useState<Partial<Record<AcpAgentId, boolean>>>({});
   const [codexSignIn, setCodexSignIn] = useState<CodexSignInState>({ kind: "unknown" });
+  const signInInitiatedRef = useRef(false);
   const refreshingRef = useRef(false);
   const apiRef = useRef(desktopApi);
   apiRef.current = desktopApi;
@@ -699,72 +713,87 @@ export function useGetStartedAgents(params: {
         : keep(current)
           ? current
           : { kind: "signed-out", detail: result.detail });
+      if (result.authenticated && signInInitiatedRef.current) {
+        signInInitiatedRef.current = false;
+        // Refresh Codex's live model catalog once the user finishes signing in
+        // so the newly authenticated account's models are immediately usable.
+        await api.listBackends?.({
+          includeUnavailable: true,
+          refreshModels: "codex",
+          discoveryIntent: "setup-user-action",
+        }).catch(() => undefined);
+        window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+      }
     } catch (caught) {
       setCodexSignIn({ kind: "error", detail: caught instanceof Error ? caught.message : String(caught) });
     }
   }, []);
 
   const refreshAgainRef = useRef(false);
+  const refreshPromiseRef = useRef<Promise<void> | undefined>(undefined);
   const refresh = useCallback(async (): Promise<void> => {
     if (refreshingRef.current) {
       // A check asked for mid-flight may follow something the running one
-      // started too early to see, such as a sign-in that just finished.
+      // started too early to see, such as an install or sign-in that just
+      // finished. Queue a follow-up pass and wait until the whole cycle settles.
       refreshAgainRef.current = true;
+      await refreshPromiseRef.current;
       return;
     }
     refreshingRef.current = true;
     setRefreshing(true);
-    setError(undefined);
-    const api = apiRef.current;
-    try {
-      const [codexResult, acpResult, backendsResult] = await Promise.allSettled([
-        api?.refreshCodexDiscovery?.({ discoveryIntent: "setup-user-action" }),
-        api?.listAcpAgents?.({
-          discoveryIntent: "setup-user-action",
-          refresh: true,
-          probeCapabilities: false,
-        }),
-        // Claude Code's row comes from this summary, and the summary only
-        // knows the CLI once Claude discovery has run. PwrAgent ships the
-        // CLI, so a summary read before that would call it not installed.
-        api?.listBackends?.({
-          includeUnavailable: true,
-          refreshModels: "claude",
-          discoveryIntent: "setup-user-action",
-        }),
-      ]);
-      const backendsValue = backendsResult.status === "fulfilled" ? backendsResult.value : undefined;
-      setBackends((current) => backendsValue?.backends ?? current ?? []);
-      const currentSettings = settingsRef.current;
-      if (codexResult.status === "fulfilled" && codexResult.value && currentSettings.applySnapshot) {
-        currentSettings.applySnapshot(codexResult.value.snapshot);
-      } else {
-        await currentSettings.refresh();
-      }
-      const errors: string[] = [];
-      if (codexResult.status === "rejected") errors.push(String(codexResult.reason));
-      if (acpResult.status === "fulfilled") {
-        setAcpEntries(acpResult.value?.entries ?? []);
-        if (acpResult.value?.error) errors.push(acpResult.value.error);
-      } else {
-        setAcpEntries((current) => current ?? []);
-        errors.push(String(acpResult.reason));
-      }
-      if (errors.length > 0) setError(errors.join(" "));
-      window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
-      await checkCodexSignIn();
-    } finally {
-      refreshingRef.current = false;
-      if (refreshAgainRef.current) {
-        refreshAgainRef.current = false;
-        void refreshRef.current();
-      } else {
+    const run = (async (): Promise<void> => {
+      try {
+        do {
+          refreshAgainRef.current = false;
+          setError(undefined);
+          const api = apiRef.current;
+          const [codexResult, acpResult, backendsResult] = await Promise.allSettled([
+            api?.refreshCodexDiscovery?.({ discoveryIntent: "setup-user-action" }),
+            api?.listAcpAgents?.({
+              discoveryIntent: "setup-user-action",
+              refresh: true,
+              probeCapabilities: false,
+            }),
+            // Claude Code's row comes from this summary, and the summary only
+            // knows the CLI once Claude discovery has run. PwrAgent ships the
+            // CLI, so a summary read before that would call it not installed.
+            api?.listBackends?.({
+              includeUnavailable: true,
+              refreshModels: "claude",
+              discoveryIntent: "setup-user-action",
+            }),
+          ]);
+          const backendsValue = backendsResult.status === "fulfilled" ? backendsResult.value : undefined;
+          setBackends((current) => backendsValue?.backends ?? current ?? []);
+          const currentSettings = settingsRef.current;
+          if (codexResult.status === "fulfilled" && codexResult.value && currentSettings.applySnapshot) {
+            currentSettings.applySnapshot(codexResult.value.snapshot);
+          } else {
+            await currentSettings.refresh();
+          }
+          const errors: string[] = [];
+          if (codexResult.status === "rejected") errors.push(String(codexResult.reason));
+          if (acpResult.status === "fulfilled") {
+            setAcpEntries(acpResult.value?.entries ?? []);
+            if (acpResult.value?.error) errors.push(acpResult.value.error);
+          } else {
+            setAcpEntries((current) => current ?? []);
+            errors.push(String(acpResult.reason));
+          }
+          if (errors.length > 0) setError(errors.join(" "));
+          window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+          await checkCodexSignIn();
+        } while (refreshAgainRef.current);
+      } finally {
+        refreshingRef.current = false;
+        refreshPromiseRef.current = undefined;
         setRefreshing(false);
       }
-    }
+    })();
+    refreshPromiseRef.current = run;
+    await run;
   }, [checkCodexSignIn]);
-  const refreshRef = useRef(refresh);
-  refreshRef.current = refresh;
 
   const initialRefreshStarted = useRef(false);
   useEffect(() => {
@@ -795,6 +824,7 @@ export function useGetStartedAgents(params: {
     const api = apiRef.current;
     if (!api?.startCodexAuthProfileLogin) return;
     setupStepOpenedRef.current = true;
+    signInInitiatedRef.current = true;
     setCodexSignIn({ kind: "starting" });
     try {
       // First run: this computer's own login, the empty profile `~/.codex/`.
@@ -805,11 +835,13 @@ export function useGetStartedAgents(params: {
       }
       setCodexSignIn({ kind: "waiting", url: result.loginUrl });
     } catch (caught) {
+      signInInitiatedRef.current = false;
       setCodexSignIn({ kind: "error", detail: caught instanceof Error ? caught.message : String(caught) });
     }
   }, [checkCodexSignIn]);
 
   const cancelCodexSignIn = useCallback((): void => {
+    signInInitiatedRef.current = false;
     setCodexSignIn({ kind: "signed-out", detail: "Sign-in didn't finish. Nothing changed.", cancelled: true });
   }, []);
 
@@ -828,6 +860,10 @@ export function useGetStartedAgents(params: {
   const codexInstall = useCodexInstall({
     snapshot,
     discovering: codexDiscovering,
+    desktopApi,
+    refresh,
+  });
+  const grokInstall = useGrokInstall({
     desktopApi,
     refresh,
   });
@@ -873,6 +909,7 @@ export function useGetStartedAgents(params: {
     claudeLoginCommand: backends?.find((backend) => backend.kind === "claude")?.claude?.loginCommand
       ?? CLAUDE_SIGN_IN_COMMAND,
     codexInstall,
+    grokInstall,
   };
 }
 
@@ -898,9 +935,69 @@ function useCodexInstall(params: {
   const install = useOpenAiCodexInstall({
     desktopApi,
     discoveryIntent: "setup-user-action",
-    onInstalled: refresh,
+    onInstalled: async () => {
+      await refresh();
+      // The install selected a new Codex binary and invalidated main's cached
+      // summary; refresh Codex's live model catalog so the new version's
+      // models and capabilities are immediately usable.
+      await desktopApi?.listBackends?.({
+        includeUnavailable: true,
+        refreshModels: "codex",
+        discoveryIntent: "setup-user-action",
+      }).catch(() => undefined);
+      window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+    },
   });
   return { offer, ...install };
+}
+
+/**
+ * Install SpaceXAI's official Grok Build for a user with no working Grok CLI.
+ */
+function useGrokInstall(params: {
+  desktopApi?: DesktopApi;
+  refresh: () => Promise<void>;
+}): GrokInstallModel {
+  const { desktopApi, refresh } = params;
+  const request = desktopApi?.grokSetup;
+  const [supported, setSupported] = useState(false);
+  const [installing, setInstalling] = useState(false);
+  const [error, setError] = useState<string>();
+  const progress = useManagedRuntimeProgress(desktopApi, "grok", { installing });
+
+  useEffect(() => {
+    if (!request) {
+      setSupported(false);
+      return;
+    }
+    let current = true;
+    void request({ action: "read" }).then((result) => {
+      if (!current) return;
+      setSupported(result.ok && result.runtime?.status !== "unsupported");
+    }).catch(() => {
+      if (current) setSupported(false);
+    });
+    return () => { current = false; };
+  }, [request]);
+
+  const install = useCallback(async (): Promise<void> => {
+    if (!request) return;
+    setInstalling(true);
+    setError(undefined);
+    const result = await request({ action: "install" }).catch(() => ({
+      ok: false as const,
+      message: "Could not finish setting up Grok Build. Try again or install it manually.",
+    }));
+    setInstalling(false);
+    if (!result.ok) {
+      setError(result.message);
+      return;
+    }
+    window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+    await refresh();
+  }, [refresh, request]);
+
+  return { supported, installing, error, progress, install };
 }
 
 export function AgentList(props: {
@@ -990,6 +1087,11 @@ function AgentRowView(props: {
   const codexProgress = definition.id === "codex" ? codexInstall.progress : undefined;
   const codexInstalling = codexInstall.installing
     || (codexProgress !== undefined && codexProgress.phase !== "ready" && codexProgress.phase !== "failed");
+  const grokInstall = definition.id === "grok" ? props.agents.grokInstall : undefined;
+  const grokInstallOffer = definition.id === "grok" && state.kind === "not-installed" && grokInstall?.supported === true;
+  const grokProgress = grokInstall?.progress;
+  const grokInstalling = grokInstall?.installing === true
+    || (grokProgress !== undefined && grokProgress.phase !== "ready" && grokProgress.phase !== "failed");
 
   const copy = (value: string): void => {
     setCopied(undefined);
@@ -1035,6 +1137,17 @@ function AgentRowView(props: {
         onClick={() => void props.agents.codexInstall.install()}
       >
         {codexInstalling ? "Installing…" : "Install Codex"}
+      </button>
+    );
+  } else if (action === "install" && grokInstallOffer && grokInstall) {
+    actionNode = (
+      <button
+        type="button"
+        className="get-started__btn get-started__btn--primary"
+        disabled={grokInstalling}
+        onClick={() => void grokInstall.install()}
+      >
+        {grokInstalling ? "Installing…" : "Install Grok Build"}
       </button>
     );
   } else if (action === "install") {
@@ -1121,9 +1234,14 @@ function AgentRowView(props: {
       ? "PwrAgent can install OpenAI’s Codex for you and keep it up to date."
       : codexInstallOffer?.reason === "broken" && state.kind === "not-installed"
         ? "The Codex on this computer doesn't start. PwrAgent can install OpenAI’s Codex for you."
-        : "detail" in state ? state.detail : undefined;
+        : grokInstallOffer
+          ? "PwrAgent can install SpaceXAI’s Grok Build for you and keep it up to date."
+          : "detail" in state ? state.detail : undefined;
   const showCodexInstallPanel = definition.id === "codex"
     && (codexInstallOffer !== undefined || codexProgress !== undefined || codexInstall.error !== undefined);
+  const showGrokInstallPanel = definition.id === "grok"
+    && grokInstall !== undefined
+    && (grokInstallOffer || grokProgress !== undefined || grokInstall.error !== undefined);
 
   return (
     <li className={`get-started__agent is-${state.kind}`} data-agent={definition.id}>
@@ -1140,6 +1258,18 @@ function AgentRowView(props: {
         <CodexInstallPanel
           install={codexInstall}
           installing={codexInstalling}
+          manualOpen={expanded}
+          manualPanelId={panelId}
+          onToggleManual={state.kind === "not-installed" ? () => {
+            if (!expanded) props.agents.noteSetupStep();
+            setExpanded(!expanded);
+          } : undefined}
+        />
+      ) : null}
+      {showGrokInstallPanel && grokInstall ? (
+        <GrokInstallPanel
+          install={grokInstall}
+          installing={grokInstalling}
           manualOpen={expanded}
           manualPanelId={panelId}
           onToggleManual={state.kind === "not-installed" ? () => {
@@ -1231,6 +1361,40 @@ function CodexInstallPanel(props: {
         <p className="get-started__error" role="status">{install.error}</p>
       ) : null}
       {props.onToggleManual && offer?.reason !== "outdated" ? (
+        <button
+          type="button"
+          className="get-started__btn get-started__btn--link"
+          aria-expanded={props.manualOpen}
+          aria-controls={props.manualPanelId}
+          onClick={props.onToggleManual}
+        >
+          {props.manualOpen ? "Hide install commands" : "Install it yourself instead"}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+function GrokInstallPanel(props: {
+  install: GrokInstallModel;
+  installing: boolean;
+  manualOpen: boolean;
+  manualPanelId: string;
+  onToggleManual?: () => void;
+}) {
+  const { install } = props;
+  return (
+    <div className="get-started__agent-panel">
+      {install.progress ? (
+        <ManagedRuntimeProgressStrip
+          progress={install.progress}
+          onRetry={props.installing ? undefined : () => void install.install()}
+        />
+      ) : null}
+      {install.error && install.progress?.phase !== "failed" ? (
+        <p className="get-started__error" role="status">{install.error}</p>
+      ) : null}
+      {props.onToggleManual ? (
         <button
           type="button"
           className="get-started__btn get-started__btn--link"

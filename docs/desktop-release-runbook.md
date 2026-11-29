@@ -26,17 +26,9 @@ is `apps/desktop/release-stage-arm64/`; universal remains `release-stage/`.
 CI prepares both before the protected signing job and signs/notarizes each.
 The Dock plug-in, Electron, SQLite, node-pty, canvas and ripgrep use the target
 architecture. Universal keeps both canvas platform packages; arm64 omits Intel.
-
-Stage Grok with `stage-grok-bundle.mjs --platform macos-aarch64` before preparing
-arm64. If the pinned release's asset list includes the corresponding
-`-macos-aarch64.tar.gz`, staging requires its SHA256SUMS entry, downloads and
-verifies it. An absent asset uses that same pinned release's universal asset.
-A present asset with a missing/bad checksum fails. API, download, checksum or
-architecture failures do not trigger fallback. No runtime version floats to latest: a newly
-published Grok release becomes available by updating `grok-bundle.json`'s pin.
-This fallback intentionally leaves universal Grok inside an arm64 app until
-upstream supplies the smaller signed artifact. Managed Grok updates remain
-universal for now; this change only selects the runtime bundled in the app.
+Grok Build is no longer bundled in desktop installers; operators install or
+update SpaceXAI's official release on demand through PwrAgent's managed Grok
+installer.
 
 After both package commands, run:
 

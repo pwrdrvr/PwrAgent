@@ -57,6 +57,82 @@ it("refunds rejected repair submissions within the existing SQLite commit bounda
   }
 });
 
+it("refunds a hands-off repair without exposing it to another owner", async () => {
+  vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+  const temp = createTempStateDb("pr-hands-off-refund-");
+  const db = StateDb.open(temp.dbPath);
+  const otherDb = StateDb.open(temp.dbPath);
+  const store = new SqliteOverlayStore(db);
+  const otherStore = new SqliteOverlayStore(otherDb);
+  const identity = { backend: "codex", threadId: "fixture" } as const;
+  const budget = { capacity: 1, refillPerMinute: 0, pauseWhenEmpty: true };
+  const now = 1_000;
+  const pr: PrSummary = {
+    provider: "github.com", org: "example", repo: "project", number: 1,
+    url: "https://github.com/example/project/pull/1", state: "failing",
+    lifecycleState: "open", mergeState: "mergeable", checkState: "failing",
+    headSha: "a".repeat(40),
+  };
+  const submitOther = vi.fn(async () => ({ status: "started" as const, turnId: "other-turn" }));
+  const common = { getCurrentPr: () => pr, getBudgetConfig: () => budget, now: () => now };
+  const other = new PrAutoDispatchCoordinator({
+    ...common, store: otherStore, registry: { submitTurnIfIdle: submitOther },
+  });
+  let handsOff = false;
+  let afterScheduling = false;
+  const publications: Array<string | null> = [];
+  const owner = new PrAutoDispatchCoordinator({
+    ...common,
+    store,
+    handsOff: () => handsOff ? "hands-off by project policy" : undefined,
+    registry: { submitTurnIfIdle: async ({ canAdmit }) => {
+      handsOff = true;
+      expect(await canAdmit?.()).toBe(false);
+      return { status: "busy" };
+    } },
+    onPendingChanged: async ({ pending }) => {
+      publications.push(pending?.fingerprint ?? null);
+      // A second owner can still have the old forge label observation.
+      if (afterScheduling && pending) {
+        await other.sendPendingNow({ ...identity, fingerprint: pending.fingerprint });
+      }
+    },
+  });
+  const observe = () => owner.handleStatusSnapshot({
+    pr, threadKeys: ["codex:fixture"], observedAt: now, backgroundPollingEnabled: true,
+  });
+  try {
+    await store.setThreadPrAutoDispatchEnabled({ ...identity, enabled: true });
+    const [scheduled] = await observe();
+    expect(scheduled?.status).toBe("scheduled");
+    const fingerprint = scheduled!.fingerprint!;
+    afterScheduling = true;
+    const { writes } = await measureSqliteWrites(() => owner.sendPendingNow({ ...identity, fingerprint }));
+    expect(submitOther).not.toHaveBeenCalled();
+    expect(publications).toEqual([fingerprint, null]);
+    expect(await other.sendPendingNow({ ...identity, fingerprint })).toBe(false);
+    expect(await store.getThreadPrAutoDispatchAttemptCount({
+      ...identity, prKey: "github.com/example/project#1",
+    })).toBe(0);
+    expect(await store.peekPrAutoDispatchBudgetStatus({ config: budget, now }))
+      .toMatchObject({ availableTokens: 1, paused: false });
+    expectSqliteWriteBudget({
+      scenario: "pr-auto-dispatch-admission-hands-off",
+      writes,
+      note: "Hands-off admission: 3 commits and 61.8 KB WAL for begin, reserve, and atomic deferral plus refund (~1.48 MB/day at one rejection/hour).",
+    });
+    afterScheduling = false;
+    handsOff = false;
+    expect(await observe()).toMatchObject([{ status: "scheduled", fingerprint }]);
+  } finally {
+    owner.close();
+    other.close();
+    otherDb.close();
+    db.close();
+    removeTempStateDbDir(temp.tempDir);
+  }
+});
+
 it("keeps repeated observations and diagnostic reads free of SQLite writes", async () => {
   vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
   const temp = createTempStateDb("pr-activity-budget-");

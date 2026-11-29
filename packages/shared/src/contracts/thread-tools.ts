@@ -951,6 +951,18 @@ export type ThreadReadEntrySummary =
       displayText?: string;
       turn?: AppServerThreadTurnMetadata;
       truncated?: boolean;
+    }
+  | {
+      type: "reasoning";
+      id: string;
+      createdAt?: number;
+      completedAt?: number;
+      durationMs?: number;
+      status?: AppServerThreadActivityStatus;
+      summary: string[];
+      content: string[];
+      turn?: AppServerThreadTurnMetadata;
+      truncated?: boolean;
     };
 
 export type ThreadReadResult = {

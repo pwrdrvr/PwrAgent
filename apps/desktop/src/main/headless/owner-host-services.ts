@@ -37,7 +37,7 @@ export function createHeadlessOwnerHostServices(options: {
         await rename(file, path.join(trash, `${randomUUID()}-${path.basename(file)}`));
       },
     },
-    renderer: { subscribers: () => [], agentEvent: () => {}, environmentSetupProgress: () => {}, inboundPreview: () => {}, managedRuntimeProgress: () => {}, managedGrokSignatureRejected: () => {} },
+    renderer: { subscribers: () => [], agentEvent: () => {}, environmentSetupProgress: () => {}, inboundPreview: () => {}, managedRuntimeProgress: () => {} },
     threads: { showThread: () => {}, openMaintenance: () => false, openThread: async () => unavailable() },
     appearance: { broadcast: () => {}, syncDock: () => {} },
     notifications: { notifyAttention: () => {}, notifyTerminal: () => {}, notifyApproval: () => {}, clearAttentionKey: () => {} },

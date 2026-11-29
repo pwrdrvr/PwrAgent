@@ -69,7 +69,7 @@ const operation = fc.record({
   // claim: begin, reserve, then finish or restore by the same owner. The
   // single steps cover interleavings across owners and expired leases.
   kind: fc.constantFrom("schedule", "schedule", "dispatch", "dispatch", "dispatch", "begin", "reserve",
-    "finish", "restore", "reject", "cancel", "resolve", "recover", "resume"),
+    "finish", "restore", "defer", "reject", "cancel", "resolve", "recover", "resume"),
   slot: fc.integer({ min: 0, max: EVENTS.length - 1 }),
   // One coordinator does nearly all the work; a second owner's steps are
   // the rarer cross-instance interleaving.
@@ -137,8 +137,10 @@ async function runWrite(store: SqliteOverlayStore, op: Operation, now: number): 
     case "reserve": return await store.reserveThreadPrAutoDispatchBudget({ ...claim, config: budget });
     case "finish": return await store.finishThreadPrAutoDispatch({ ...claim, budgetConfig: budget,
       status: op.success ? "dispatched" : "failed", refundBudgetReservation: !op.success });
-    case "restore": return await store.restoreThreadPrAutoDispatchAfterBusy({ ...claim,
-      budgetConfig: budget, scheduledAt: now });
+    case "restore": return await store.refundThreadPrAutoDispatch({ ...claim,
+      budgetConfig: budget, next: { status: "pending", scheduledAt: now } });
+    case "defer": return await store.refundThreadPrAutoDispatch({ ...claim,
+      budgetConfig: budget, next: { status: "deferred" } });
     case "reject": return await store.rejectThreadPrAutoDispatchForBudget(claim);
     case "cancel": return await store.cancelThreadPrAutoDispatch(claim);
     case "resolve": return await store.resolveThreadPrAutoDispatchIncident({ ...THREAD,
@@ -167,8 +169,8 @@ type Model = {
   /** Repairs started since the count last legitimately reset. */
   startedThisEpoch: number;
   reserved: Set<string>;
-  /** Claims mid-dispatch, by fingerprint, with their lease expiry. */
-  dispatching: Map<string, number>;
+  /** Claims mid-dispatch, by fingerprint, with their lease owner and expiry. */
+  dispatching: Map<string, { ownerId: string; expiresAt: number }>;
   netSpent: number;
   /** The budget as the promise defines it: refill to the cap, -1, +1. */
   tokens: number;
@@ -210,16 +212,20 @@ function observeWrite(model: Model, op: Operation, result: unknown, now: number)
     if (model.activeKinds.size === 0) model.startedThisEpoch = 0;
   }
   if (op.kind === "begin" && status === "ready") {
-    model.dispatching.set(fingerprint, now + PR_AUTO_DISPATCH_LEASE_MS);
+    model.dispatching.set(fingerprint, { ownerId: op.ownerId, expiresAt: now + PR_AUTO_DISPATCH_LEASE_MS });
   }
+  if (op.kind === "defer") {
+    const ownsClaim = model.dispatching.get(fingerprint)?.ownerId === op.ownerId;
+    expect(result).toEqual(ownsClaim ? { status: "deferred" } : undefined);
+  }
+  const settled = (op.kind === "finish" || op.kind === "restore" || op.kind === "defer") && result !== undefined;
   const ended = op.kind === "reject" ? result === true
-    : (op.kind === "finish" || op.kind === "restore") && result !== undefined;
+    : settled;
   if (ended) model.dispatching.delete(fingerprint);
   if (op.kind === "reserve" && status === "reserved") {
     model.reserved.add(fingerprint);
     moveTokens(model, now, -1);
   }
-  const settled = (op.kind === "finish" || op.kind === "restore") && result !== undefined;
   if (op.kind === "finish" && result !== undefined && op.success) {
     model.startedThisEpoch += 1;
     model.reserved.delete(fingerprint);
@@ -230,7 +236,7 @@ function observeWrite(model: Model, op: Operation, result: unknown, now: number)
     // A claim whose lease expired mid-dispatch goes back to pending, and its
     // reservation, if it made one, is refunded once.
     let recovered = 0;
-    for (const [claim, expiresAt] of [...model.dispatching]) {
+    for (const [claim, { expiresAt }] of [...model.dispatching]) {
       if (expiresAt > now) continue;
       model.dispatching.delete(claim);
       recovered += 1;
@@ -255,6 +261,16 @@ const step = (partial: Partial<Operation> & Pick<Operation, "kind">): Operation 
  *    a fourth repair arrives before any refill: the reservation must refuse.
  */
 const STORE_EXAMPLES: Array<[Operation[]]> = [
+  [[
+    step({ kind: "schedule" }),
+    step({ kind: "begin" }),
+    step({ kind: "reserve" }),
+    step({ kind: "defer", ownerId: "second" }),
+    step({ kind: "defer" }),
+    step({ kind: "defer" }),
+    step({ kind: "schedule" }),
+    step({ kind: "dispatch" }),
+  ]],
   [[
     step({ kind: "schedule" }),
     step({ kind: "dispatch" }),

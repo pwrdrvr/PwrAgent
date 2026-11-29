@@ -14,18 +14,23 @@ async function expectMessageDocked(params: {
   await expect
     .poll(async () =>
       await params.message.evaluate((messageElement, side) => {
-        const listElement = messageElement.closest(".transcript-list__items");
-        if (!listElement) {
-          throw new Error("Expected transcript message inside transcript list");
+        const contentElement = messageElement.closest(".transcript-list__content");
+        if (!contentElement) {
+          throw new Error("Expected transcript message inside transcript content column");
         }
 
-        const listRect = listElement.getBoundingClientRect();
+        const contentRect = contentElement.getBoundingClientRect();
         const messageRect = messageElement.getBoundingClientRect();
 
-        const leftGap = Math.round(messageRect.left - listRect.left);
-        const rightGap = Math.round(listRect.right - messageRect.right);
+        const leftGap = Math.round(messageRect.left - contentRect.left);
+        const rightGap = Math.round(contentRect.right - messageRect.right);
 
-        return side === "left" ? leftGap < rightGap : rightGap < leftGap;
+        if (side === "left") {
+          // Assistant replies span 100% of the centered transcript column,
+          // starting flush at the column's left edge.
+          return Math.abs(leftGap) <= 2 && Math.abs(rightGap) <= 2;
+        }
+        return rightGap < leftGap;
       }, params.side)
     )
     .toBe(true);

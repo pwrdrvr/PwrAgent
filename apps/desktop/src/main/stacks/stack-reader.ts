@@ -131,6 +131,16 @@ async function git(
 }
 
 type Checkout = { cwd: string; root: string; commonDir: string };
+function soleCommonDir(candidates: readonly string[] | undefined): string | undefined {
+  if (!candidates?.length) return undefined;
+  const [first] = candidates;
+  return candidates.every((candidate) => candidate === first) ? first : undefined;
+}
+
+function distinctCheckoutClones(checkouts: readonly (Checkout | undefined)[]): Checkout[] {
+  return [...new Map(checkouts.flatMap((checkout) => checkout ? [[checkout.commonDir, checkout] as const] : [])).values()];
+}
+
 type CheckoutLookup = Checkout | "unavailable" | undefined;
 type InventoryCheckoutResult = { cwd: string; checkout: CheckoutLookup; corroborated: boolean };
 type Clone = Checkout & { catalog: CatalogRead };
@@ -423,8 +433,66 @@ export class StackReadObservation {
   async checkoutsByClone(directories: readonly string[], lookup = (cwd: string) => this.checkout(cwd)): Promise<Checkout[]> {
     const checkouts = await Promise.all([...new Set(directories)].map(lookup));
     this.demand.signal?.throwIfAborted();
-    const clones = new Map(checkouts.flatMap((entry) => entry ? [[entry.commonDir, entry] as const] : []));
-    return [...clones.values()];
+    return distinctCheckoutClones(checkouts);
+  }
+
+  async recoveryCheckouts(directories: readonly string[], journal: string): Promise<Checkout[]> {
+    const version = this.hints.recoveryGroupingVersion();
+    const candidates = await this.hints.markerCandidates(directories, journal);
+    if (!version || candidates.length < 2) return await this.checkoutsByClone(candidates);
+    const groups = new Map<string, string[]>();
+    for (const cwd of candidates) {
+      const commonDir = soleCommonDir(await this.hints.possibleCommonDirs(cwd));
+      // Uncertain and enclosing repositories can still contain a different
+      // journal. They need their own result from the selected executable.
+      if (commonDir === undefined) continue;
+      const group = groups.get(commonDir);
+      if (group) group.push(cwd);
+      else groups.set(commonDir, [cwd]);
+    }
+    const direct = new Set(candidates);
+    const siblings = new Map<string, { commonDir: string; paths: string[] }>();
+    for (const [commonDir, paths] of groups) {
+      if (paths.length < 2) continue;
+      // The ordinary scan gives recovery the last successful checkout.
+      siblings.set(paths.pop()!, { commonDir, paths });
+      for (const cwd of paths) direct.delete(cwd);
+    }
+    if (!siblings.size) return await this.checkoutsByClone(candidates);
+    const observed = new Map<string, Checkout | undefined>();
+    const witnesses = new IterableMapper(direct, async (cwd) => ({ cwd, checkout: await this.checkout(cwd) }), {
+      ...STACK_CHECKOUT_SCAN_LIMITS,
+      // Buffer at most one result per direct path. Sibling recheck backpressure
+      // must not exhaust the slots for independent Git lookups.
+      maxUnread: direct.size + STACK_CHECKOUT_SCAN_LIMITS.concurrency,
+    });
+    async function* readySiblings() {
+      // Only wait for this group's witness. A failed witness makes its
+      // siblings ready even while other Git commands are still running.
+      for await (const { cwd, checkout } of witnesses) {
+        observed.set(cwd, checkout);
+        const group = siblings.get(cwd);
+        if (!group) continue;
+        for (const sibling of group.paths) yield { cwd: sibling, commonDir: group.commonDir, witness: checkout };
+      }
+    }
+    // Check the skipped paths against live geometry after Git witnesses the
+    // representative. Neither filesystem hints nor a prior boot admit it.
+    const recheck = createStackCheckoutHints(this.inventoryDemand, "recovery");
+    const checkouts = new IterableMapper(readySiblings(), async ({ cwd, commonDir, witness }) => {
+      // An alias or nested cwd can retarget before recovery uses it. Only
+      // share a witness whose requested path was itself the physical root.
+      if (witness?.commonDir === commonDir && witness.cwd === witness.root) {
+        if (soleCommonDir(await recheck.possibleCommonDirs(cwd)) === commonDir) return { cwd };
+      }
+      return { cwd, checkout: await this.checkout(cwd) };
+    }, STACK_CHECKOUT_SCAN_LIMITS);
+    for await (const { cwd, checkout } of checkouts) observed.set(cwd, checkout);
+    this.demand.signal?.throwIfAborted();
+    if (version === this.hints.recoveryGroupingVersion()) return distinctCheckoutClones(candidates.map((cwd) => observed.get(cwd)));
+    // The executable or its discovery environment changed while Git ran.
+    // Re-discover from the full inventory under the current selection.
+    return await new StackReadObservation(this.demand, { purpose: "recovery", source: this.source }).checkoutsByClone(directories);
   }
 
   async clones(directories: readonly string[], lookup?: (cwd: string) => Promise<Checkout | undefined>): Promise<Clone[]> {

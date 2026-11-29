@@ -140,7 +140,6 @@ import {
   MANAGED_CODEX_BUILD_CHANNEL_DEFAULT,
   MANAGED_GIT_BUILD_CHANNEL_DEFAULT,
   parseDesktopUpdateChannel,
-  MANAGED_GROK_BUILD_CHANNEL_DEFAULT,
   MAX_PR_AUTO_DISPATCH_BUDGET_CAPACITY,
   MAX_PR_AUTO_DISPATCH_BUDGET_REFILL_PER_MINUTE,
   MAX_REPEATED_LARGE_OUTPUT_CALLS,
@@ -394,7 +393,6 @@ type DesktopSettingsServiceOptions = {
   configPath?: string;
   configStore?: DesktopConfigStore;
   defaultDeveloperMode?: boolean;
-  defaultManagedGrokBuilds?: boolean;
   retainCachedCodexCommand?: (command: string, channel?: DesktopUpdateChannel) => Promise<void>;
   ensureManagedCodexRuntime?: (options: {
     channel: DesktopUpdateChannel;
@@ -464,19 +462,11 @@ type ConfigReadResult = {
 function providerConfigSection(provider: ProviderProjection): {
   cliPath?: string;
   enabled?: boolean;
-  managedBuilds?: boolean;
-  managedBuildChannel?: DesktopUpdateChannel;
 } {
   return {
     enabled: provider.configured.enabled,
     ...(provider.configured.commandOverride
       ? { cliPath: provider.configured.commandOverride }
-      : {}),
-    ...(provider.configured.managedBuilds !== undefined
-      ? { managedBuilds: provider.configured.managedBuilds }
-      : {}),
-    ...(provider.configured.managedBuildChannel !== undefined
-      ? { managedBuildChannel: provider.configured.managedBuildChannel }
       : {}),
   };
 }
@@ -1851,13 +1841,6 @@ export class DesktopSettingsService {
             ACP_AGENTS_GROK_CLI_PATH_ENV,
           ),
           enabled: config.acpAgents?.grok?.enabled ?? true,
-          managedBuilds:
-            config.acpAgents?.grok?.managedBuilds
-            ?? this.options.defaultManagedGrokBuilds
-            ?? true,
-          managedBuildChannel:
-            config.acpAgents?.grok?.managedBuildChannel
-            ?? MANAGED_GROK_BUILD_CHANNEL_DEFAULT,
         },
         kimi: {
           cliPath: this.resolveString(
@@ -2411,10 +2394,13 @@ export class DesktopSettingsService {
   ): DesktopCodexDiscoverySnapshot {
     const codexDiscoveryCommand = this.resolveActiveCodexCommand(config);
     const provider = this.configStore.read("providers").codex;
-    let codexDiscovery = this.codexDiscoveryCoordinator.peek?.(
-      codexDiscoveryCommand,
-    ) ?? codexDiscoveryFromProvider(
-      this.rejectedStartupCachedCommand ? { ...provider, lastKnownGood: undefined } : provider,
+    let codexDiscovery = applyOpenAiCodexFallback(
+      this.codexDiscoveryCoordinator.peek?.(
+        codexDiscoveryCommand,
+      ) ?? codexDiscoveryFromProvider(
+        this.rejectedStartupCachedCommand ? { ...provider, lastKnownGood: undefined } : provider,
+      ),
+      this.openAiCodexRuntime,
     );
     // Startup discovery may find the next launch's executable while this
     // process retains its current one. "Using" must describe that selection.
@@ -3818,6 +3804,19 @@ export class DesktopSettingsService {
   }
 
   /**
+   * The currently selected Codex executable and version, without probing.
+   */
+  readSelectedCodexSelection(): { command?: string; version?: string } {
+    const selected = this.readSelectedCodexCommand();
+    return selected
+      ? {
+          command: selected.command,
+          ...(selected.version ? { version: selected.version } : {}),
+        }
+      : {};
+  }
+
+  /**
    * The currently selected Codex executable, or `undefined` when no discovery
    * has published one yet. Never probes the machine.
    */
@@ -3931,14 +3930,7 @@ export class DesktopSettingsService {
         .value
         .trim() || undefined
       : undefined;
-    const shouldResolveManagedGrok =
-      grokEnabled
-      && !grokOverride
-      && (
-        grok.managedBuilds
-        ?? this.options.defaultManagedGrokBuilds
-        ?? true
-      );
+    const shouldResolveManagedGrok = grokEnabled && !grokOverride;
     const codexCommand = this.resolveActiveCodexCommand({
       models: structuredClone(this.configStore.read("models")),
     });

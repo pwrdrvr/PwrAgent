@@ -797,6 +797,7 @@ describe("agent ipc", () => {
       AGENT_START_THREAD_CHANNEL,
       AGENT_STEER_TURN_CHANNEL,
       AGENT_STOP_SUB_AGENT_CHANNEL,
+      AGENT_LIST_CODEX_HOOKS_CHANNEL,
       AGENT_SUBMIT_SERVER_REQUEST_CHANNEL,
       AGENT_TRUST_CODEX_PROJECT_CHANNEL,
       AGENT_UPDATE_THREAD_EXPECTED_BRANCH_CHANNEL,
@@ -982,6 +983,12 @@ describe("agent ipc", () => {
       requestId: "approval-1",
       response: { decision: "approve" },
     });
+    await expect(
+      handlers.get(AGENT_LIST_CODEX_HOOKS_CHANNEL)?.({}, {
+        federationTarget,
+        cwds: ["/remote/repo"],
+      }),
+    ).rejects.toThrow("Listing Codex hooks over Federation is not supported yet.");
     await handlers.get(AGENT_MATERIALIZE_DIRECTORY_LAUNCHPAD_CHANNEL)?.({}, {
       directoryKey: "directory:/repo/app",
       federationTarget,

@@ -10,6 +10,11 @@ import { ThreadTurnQueueDispatchCancelled, type ThreadTurnQueueReleaseResult } f
 
 export type ThreadGoalGate = "message" | "lock" | "stop" | "hibernate" | "drift" | "turn-control";
 
+export type ThreadGoalAdmissionGuard<T> = {
+  canAdmit: () => boolean | Promise<boolean>;
+  refused: T;
+};
+
 const ACTIVATION_PREFIX = "codex-goal:";
 
 export function isGoalActivationEntry(entryId?: string): boolean {
@@ -246,13 +251,16 @@ export class ThreadGoalControl {
   }
 
   /** Keep the confirmed pause and the gate's commit in the same owner critical section. */
-  async withGate<T>(threadId: string, gate: ThreadGoalGate, commit: () => Promise<T>): Promise<T> {
+  async withGate<T>(
+    threadId: string, gate: ThreadGoalGate, commit: () => Promise<T>, guard?: ThreadGoalAdmissionGuard<T>,
+  ): Promise<T> {
     const current = this.controls.get(threadId);
     // A message can claim a FIFO slot before a provider acknowledges a start.
     // It cannot let active continuation jump that slot, so wait only when a
     // pause is needed or an activation RPC already crossed the wire.
-    if (gate === "message" && current?.goal?.status !== "active" && !current?.arming) return await commit();
+    if (!guard && gate === "message" && current?.goal?.status !== "active" && !current?.arming) return await commit();
     return await this.locks.run(threadId, async () => {
+      if (guard && !await guard.canAdmit()) return guard.refused;
       const control = gate === "lock" ? this.get(threadId) : this.controls.get(threadId);
       if (gate === "lock" && control && control.goal === undefined) await this.refresh(threadId, control);
       if (control?.goal?.status === "active") {
@@ -265,6 +273,19 @@ export class ThreadGoalControl {
         }
         control.pausedForMessage = gate === "message";
         await this.publish(threadId, control);
+        if (guard) {
+          // The provider's pause can yield to new evidence. Only this
+          // admission's pause may be reversed if the final check refuses it.
+          let allowed = false;
+          try {
+            allowed = await guard.canAdmit();
+          } finally {
+            if (!allowed && control.pausedForMessage && !this.ports.hasWaitingMessages(threadId)) {
+              await this.activate(threadId, control);
+            }
+          }
+          if (!allowed) return guard.refused;
+        }
       } else if (control && gate !== "message" && (control.activation || control.pausedForMessage)) {
         if (control.activation) {
           this.ports.cancel(control.activation.entryId);

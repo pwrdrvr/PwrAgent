@@ -376,17 +376,39 @@ export class MessagingCallbackHandlers {
         ) {
           return;
         }
-        if (await this.retireApprovalCallbackIfBackendIdle(pendingIntent, event)) {
+        const approvalBinding = pendingIntent.bindingId
+          ? await this.context.store.getBinding(pendingIntent.bindingId)
+          : undefined;
+        if (
+          approvalBinding
+          && federationTargetForBinding(approvalBinding)
+          && !(await this.context.host().requireRemoteScopeForBinding(
+            event,
+            approvalBinding,
+            "approval:respond:remote-instance",
+          ))
+        ) {
+          return;
+        }
+        if (
+          !pendingIntent.intent.guardianOverride
+          && (await this.retireApprovalCallbackIfBackendIdle(pendingIntent, event))
+        ) {
           return;
         }
         const decision = await this.context.host().submitApprovalAction(
           pendingIntent.intent,
           action.id,
         );
+        const responseLabel = pendingIntent.intent.guardianOverride
+          ? decision === "accept"
+            ? "Approved for retry"
+            : "Dismissed"
+          : approvalResponseLabel(decision);
         await this.context.host().retireApprovalIntent(
           pendingIntent,
           event,
-          approvalResponseLabel(decision),
+          responseLabel,
         );
         await this.context.store.deletePendingIntent(pendingIntent.id);
         await this.context.host().resumeBindingForPendingIntent(

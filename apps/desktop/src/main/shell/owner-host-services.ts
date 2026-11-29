@@ -2,7 +2,6 @@ import { forkOwnerWorker } from "../node-worker-process";
 import { tagSecretEncryption } from "../settings/secret-encryption-envelope";
 import { broadcastInboundPreview } from "./ipc/messaging-status";
 import { broadcastManagedRuntimeProgress } from "./managed-runtime-progress-broadcast";
-import { broadcastManagedGrokSignatureRejection } from "./managed-grok-signature-broadcast";
 import { broadcastAgentEvent, broadcastCodexEnvironmentSetupProgress } from "./ipc/agent-ipc";
 import { createOpenThreadInUi } from "./native-voice/open-thread-in-ui";
 import { getDesktopFederationRuntime } from "../federation/federation-runtime";
@@ -49,7 +48,7 @@ export function createDesktopOwnerHostServices(): OwnerHostServices {
       trashItem: (path) => shell.trashItem(path),
     },
     images: { createFromBuffer: async (buffer) => nativeImage.createFromBuffer(buffer) },
-    renderer: { subscribers: subscribersForChannel, agentEvent: (event) => broadcastAgentEvent(event), environmentSetupProgress: (event) => broadcastCodexEnvironmentSetupProgress(event), inboundPreview: (message) => broadcastInboundPreview(message), managedRuntimeProgress: (event) => broadcastManagedRuntimeProgress(event), managedGrokSignatureRejected: (event) => broadcastManagedGrokSignatureRejection(event) },
+    renderer: { subscribers: subscribersForChannel, agentEvent: (event) => broadcastAgentEvent(event), environmentSetupProgress: (event) => broadcastCodexEnvironmentSetupProgress(event), inboundPreview: (message) => broadcastInboundPreview(message), managedRuntimeProgress: (event) => broadcastManagedRuntimeProgress(event) },
     appearance: { broadcast: broadcastAppearanceChange, syncDock: syncThemedDockIcon },
     threads: { showThread: requestShowThread, openMaintenance: requestOpenThreadMaintenance, openThread: createOpenThreadInUi({ localInstanceId: async () => (await getDesktopFederationRuntime().health()).instanceId }) },
     notifications: {

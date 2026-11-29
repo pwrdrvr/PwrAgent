@@ -189,10 +189,11 @@ export const FEDERATION_CAPABILITIES = [
    */
   "agent_notifications",
   /**
-   * The owner holds Settle on its threads (`settledAt`, its projects'
-   * Settled sections) and answers `backend.setThreadSettledV1` and
-   * `backend.settleDirectoryUnpinnedV1`. A viewer offers no Settle on an
-   * older owner's threads. Snooze will join it under the same name.
+   * The owner holds Settle and Snooze on its threads (`settledAt`,
+   * `snoozedUntil`, `snoozedAt`, and its projects' Settled/Snoozed sections)
+   * and answers `backend.setThreadSettledV1`, `backend.settleDirectoryUnpinnedV1`,
+   * and `backend.setThreadSnoozeV1`. A viewer offers neither Settle nor Snooze
+   * on an older owner's threads.
    */
   "thread_settle_snooze",
 ] as const;

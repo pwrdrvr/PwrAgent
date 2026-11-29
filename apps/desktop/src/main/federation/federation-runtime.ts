@@ -407,6 +407,8 @@ import {
   type SteerTurnRequest,
   type StartTurnResponse,
   type SubmitServerRequestRequest,
+  type ApproveGuardianDeniedActionRequest,
+  type ApproveGuardianDeniedActionResponse,
   type StopCodexEnvironmentActionRequest,
   type DismissFailedSubAgentsRequest,
   type StopSubAgentRequest,
@@ -434,6 +436,7 @@ import {
   setLocalThreadSettled,
   settleLocalDirectoryUnpinned,
 } from "../app-server/thread-settle-service";
+import { setLocalThreadSnooze } from "../app-server/thread-snooze-service";
 import { setLocalDirectoryPin, reorderLocalDirectoryPins } from "../app-server/local-directory-pins";
 import { linkedDirectoryForRegistration, registerDirectoryFromDisk } from "../app-server/directory-registration-service";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
@@ -922,6 +925,7 @@ const NAVIGATION_EVENT_METHODS = new Set<string>([
   "directory/pin/reordered",
   "directory/threadsCollapsed/updated",
   "directory/settledCollapsed/updated",
+  "directory/snoozedCollapsed/updated",
   "directory/forgeAutomation/updated",
   "navigation/directoryGitStatus/updated",
   "navigation/threadDirectories/updated",
@@ -952,6 +956,7 @@ const NAVIGATION_EVENT_METHODS = new Set<string>([
   "thread/pin/reordered",
   "thread/reactions/updated",
   "thread/settled/updated",
+  "thread/snooze/updated",
   "thread/prAutoDispatch/pendingUpdated",
   "thread/prAutoDispatch/updated",
   "thread/prWatches/updated",
@@ -1012,6 +1017,12 @@ export function federationEventClassForMethod(
   if (method === "thread/subAgentActivity/updated") {
     return "navigation";
   }
+  // Backend capability refreshes carry only `{ backend }` and let remote
+  // viewers refresh composer/sidebar backend catalogs without invalidating
+  // thread collections.
+  if (method === "backend/acpRuntimeCapabilities/updated") {
+    return "navigation";
+  }
   if (method === NAVIGATION_DIRECTORY_SET_CHANGED_METHOD) {
     return "directory_set";
   }
@@ -1067,8 +1078,9 @@ export function navigationInvalidationForLocalEvent(event: AgentEvent): AgentEve
         ...(event.notification.method === "navigation/threadGitWorkingState/updated"
           ? { worktreePath: identity(params.worktreePath) } : {}),
         threadId: identity(params.threadId ?? thread?.id ?? action?.threadId),
-        // One Settle commit can change many threads; each moves a page anchor.
-        ...(event.notification.method === "thread/settled/updated" && Array.isArray(params.threadIds)
+        // One Settle or Snooze commit can change many threads; each moves a page anchor.
+        ...((event.notification.method === "thread/settled/updated"
+          || event.notification.method === "thread/snooze/updated") && Array.isArray(params.threadIds)
           ? { threadIds: params.threadIds.slice(0, SETTLE_DIRECTORY_UNPINNED_MAX_THREADS).map(identity).filter(Boolean) } : {}),
         ...(event.notification.method === "navigation/directoryGitStatus/updated"
           || event.notification.method === "directory/forgeAutomation/updated"
@@ -1248,6 +1260,26 @@ function equalFederationThreadSelections(
   return federationThreadSelectionKey(left) === federationThreadSelectionKey(right);
 }
 
+const threadSelectionKeySets = new WeakMap<
+  readonly { backend: AppServerBackendKind; threadId: string }[],
+  ReadonlySet<string>
+>();
+
+function threadSelectionKeySet(
+  threads: readonly { backend: AppServerBackendKind; threadId: string }[],
+): ReadonlySet<string> {
+  let keySet = threadSelectionKeySets.get(threads);
+  if (!keySet) {
+    const next = new Set<string>();
+    for (const thread of threads) {
+      next.add(buildThreadIdentityKey(thread.backend, thread.threadId));
+    }
+    threadSelectionKeySets.set(threads, next);
+    keySet = next;
+  }
+  return keySet;
+}
+
 export function eventMatchesThreadSelection(
   event: AgentEvent,
   eventClass: FederationEventClass,
@@ -1261,9 +1293,9 @@ export function eventMatchesThreadSelection(
   // name their visible owner separately, so its sparse subscribers receive
   // both the incident and model-progress recovery before the terminal event.
   const noticeOwner = event.errorNoticeContext;
-  if (noticeOwner && selection.threads.some((thread) =>
-    thread.backend === noticeOwner.backend
-    && thread.threadId === noticeOwner.threadId)) {
+  if (noticeOwner && threadSelectionKeySet(selection.threads).has(
+    buildThreadIdentityKey(noticeOwner.backend, noticeOwner.threadId),
+  )) {
     return true;
   }
   const params = event.notification.params as Record<string, unknown> | undefined;
@@ -1295,9 +1327,7 @@ export function eventMatchesThreadSelection(
       ? scheduledAction.backend
       : event.backend;
   const key = buildThreadIdentityKey(actionBackend, threadId);
-  return selection.threads.some((thread) =>
-    buildThreadIdentityKey(thread.backend, thread.threadId) === key
-  );
+  return threadSelectionKeySet(selection.threads).has(key);
 }
 
 function eventClassAllowedByCapabilities(
@@ -8399,6 +8429,9 @@ function localBackendOperations(
     async settleDirectoryUnpinnedV1(request) {
       return await settleLocalDirectoryUnpinned(request);
     },
+    async setThreadSnoozeV1(request) {
+      return await setLocalThreadSnooze(request);
+    },
     async setDirectoryPin(request) {
       return await setLocalDirectoryPin(request);
     },
@@ -9004,6 +9037,11 @@ function localBackendOperations(
       request: SubmitServerRequestRequest,
     ): Promise<SubmitServerRequestResponse> {
       return await getDesktopBackendRegistry().submitServerRequest(request);
+    },
+    async approveGuardianDeniedAction(
+      request: ApproveGuardianDeniedActionRequest,
+    ): Promise<ApproveGuardianDeniedActionResponse> {
+      return await getDesktopBackendRegistry().approveGuardianDeniedAction(request);
     },
     async runCodexEnvironmentAction(
       request: RunCodexEnvironmentActionRequest,

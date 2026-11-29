@@ -37,6 +37,10 @@ import {
   type AcpTokenUsage,
   type AcpUsageEnvelope,
 } from "./acp-usage.js";
+import {
+  parseAcpUsageUpdateCost,
+  type AcpUsageCost,
+} from "./acp-protocol-schemas.js";
 
 /**
  * Turns an ACP provider's model retries into the stream-notice signals Codex
@@ -431,11 +435,25 @@ export function acpUsageNotification(params: {
  *    Values seen before the first model call of a session omit the system
  *    prompt and tools, then match the request once a call completes.
  */
+export function readAcpUsageCost(
+  update: Record<string, unknown>,
+): AcpUsageCost | undefined {
+  if (!isAcpUsageUpdateKind(readKind(update))) {
+    return undefined;
+  }
+  return parseAcpUsageUpdateCost(update);
+}
+
 export function readAcpContextTokens(
   update: Record<string, unknown>,
-): { usedTokens: unknown; modelContextWindow?: unknown } | undefined {
+): { usedTokens: unknown; modelContextWindow?: unknown; cost?: AcpUsageCost } | undefined {
   if (isAcpUsageUpdateKind(readKind(update))) {
-    return { usedTokens: update.used, modelContextWindow: update.size };
+    const cost = parseAcpUsageUpdateCost(update);
+    return {
+      usedTokens: update.used,
+      modelContextWindow: update.size,
+      ...(cost ? { cost } : {}),
+    };
   }
   const usedTokens = readRecord(update._meta)?.totalTokens;
   return usedTokens !== undefined ? { usedTokens } : undefined;
