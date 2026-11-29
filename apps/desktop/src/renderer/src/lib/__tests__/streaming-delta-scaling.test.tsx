@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { TranscriptList } from "../../features/thread-detail/TranscriptList";
 import { buildTranscriptRenderItems } from "../../features/thread-detail/transcript-render-items";
 import type { DesktopApi } from "../desktop-api";
+import { segmentedTranscriptDisplay } from "../segmented-transcript";
 import { useThreadSessionState } from "../useThreadSessionState";
 
 const renderItemsMetrics = vi.hoisted(() => ({
@@ -1054,6 +1055,367 @@ describe("streaming delta coalescing and N x M scaling bounds", () => {
     );
     expect(cmdEntry?.details.find((detail) => detail.id === "cmd-b")?.command?.output).toBe(
       "from-background\n",
+    );
+    unmount();
+  });
+
+  it("preserves SegmentedArray display segments and avoids materializing loadedHistory pages during streaming delta frames", async () => {
+    const { flushNextFrame } = createControlledAnimationFrames();
+    let emit!: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0];
+    let olderPageIdReads = 0;
+    const olderPageEntries = buildProxiedHistory(40, () => {
+      olderPageIdReads += 1;
+    });
+    const tailHistoryEntries: AppServerThreadEntry[] = [
+      {
+        type: "message",
+        id: "tail-user-1",
+        role: "user",
+        text: "Latest prompt",
+        createdAt: 5_000,
+        turn: { id: "turn-tail-1", status: "completed" },
+      },
+      {
+        type: "message",
+        id: "tail-assistant-1",
+        role: "assistant",
+        phase: "final",
+        text: "Latest answer",
+        createdAt: 5_010,
+        turn: { id: "turn-tail-1", status: "completed" },
+      },
+    ];
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => {
+        emit = listener;
+        return () => undefined;
+      },
+      readThread: async ({ backend, threadId, before }) => ({
+        backend: backend ?? "codex",
+        threadId,
+        fetchedAt: 5_000,
+        replay: before === "cursor-older"
+          ? {
+              entries: olderPageEntries,
+              messages: [],
+              pagination: { supportsPagination: true, hasPreviousPage: false },
+            }
+          : {
+              entries: tailHistoryEntries,
+              messages: [],
+              pagination: {
+                supportsPagination: true,
+                hasPreviousPage: true,
+                previousCursor: "cursor-older",
+              },
+            },
+      }),
+    };
+    const thread = buildThread("thread-segmented-streaming");
+    const { result, unmount } = renderHook(() =>
+      useThreadSessionState({ desktopApi, thread }),
+    );
+    await waitFor(() => expect(result.current.response).toBeDefined());
+
+    // Populate loadedHistory via loadOlder() so combineTranscriptEntries returns a SegmentedArray.
+    await act(async () => {
+      await result.current.loadOlder();
+    });
+    expect(segmentedTranscriptDisplay(result.current.entries)).toBeDefined();
+
+    act(() => {
+      emit({
+        backend: "codex",
+        notification: {
+          method: "turn/started",
+          params: { threadId: thread.id, turn: { id: "turn-live", status: "inProgress" } },
+        },
+      });
+      emit({
+        backend: "codex",
+        notification: {
+          method: "item/started",
+          params: {
+            threadId: thread.id,
+            turnId: "turn-live",
+            item: { id: "cmd-seg", type: "commandExecution", command: "pnpm test", status: "inProgress" },
+          },
+        },
+      });
+      emit({
+        backend: "codex",
+        notification: {
+          method: "item/started",
+          params: {
+            threadId: thread.id,
+            turnId: "turn-live",
+            item: { id: "reason-seg", type: "reasoning", summary: [], content: [] },
+          },
+        },
+      });
+      emit({
+        backend: "codex",
+        notification: {
+          method: "item/fileChange/outputDelta",
+          params: {
+            threadId: thread.id,
+            turnId: "turn-live",
+            itemId: "fc-seg",
+            delta: "M src/initial.ts\n",
+          },
+        },
+      });
+    });
+
+    olderPageIdReads = 0;
+
+    for (let frame = 0; frame < 6; frame += 1) {
+      act(() => {
+        emit({
+          backend: "codex",
+          notification: {
+            method: "item/commandExecution/outputDelta",
+            params: { threadId: thread.id, turnId: "turn-live", itemId: "cmd-seg", delta: `c${frame}\n` },
+          },
+        });
+        emit({
+          backend: "codex",
+          notification: {
+            method: "item/reasoning/summaryTextDelta",
+            params: { threadId: thread.id, turnId: "turn-live", itemId: "reason-seg", summaryIndex: 0, delta: `r${frame} ` },
+          },
+        });
+        emit({
+          backend: "codex",
+          notification: {
+            method: "item/fileChange/outputDelta",
+            params: { threadId: thread.id, turnId: "turn-live", itemId: "fc-seg", delta: `M src/f${frame}.ts\n` },
+          },
+        });
+      });
+      flushNextFrame();
+      const segments = segmentedTranscriptDisplay(result.current.entries);
+      expect(segments).toBeDefined();
+      expect(olderPageIdReads).toBe(0);
+    }
+
+    const segments = segmentedTranscriptDisplay(result.current.entries);
+    expect(segments).toBeDefined();
+    const cmdEntry = segments?.tail.find(
+      (entry): entry is AppServerThreadActivityEntry =>
+        entry.type === "activity" && entry.details.some((detail) => detail.id === "cmd-seg"),
+    );
+    const reasonEntry = segments?.tail.find(
+      (entry): entry is AppServerThreadReasoningEntry =>
+        entry.type === "reasoning" && entry.id === "reason-seg",
+    );
+    const fcEntry = segments?.tail.find(
+      (entry): entry is AppServerThreadActivityEntry =>
+        entry.type === "activity" && entry.id === "live-file-change-fc-seg",
+    );
+    expect(cmdEntry?.details.find((detail) => detail.id === "cmd-seg")?.command?.output).toBe(
+      "c0\nc1\nc2\nc3\nc4\nc5\n",
+    );
+    expect(reasonEntry?.summary).toEqual(["r0 r1 r2 r3 r4 r5 "]);
+    expect(fcEntry?.details.some((detail) => detail.path === "src/f5.ts")).toBe(true);
+    expect(olderPageIdReads).toBe(0);
+    unmount();
+  });
+
+  it("ignores command and file-change output deltas for unopened background threads without scheduling frames or leaking sessions", async () => {
+    const { frames, flushNextFrame } = createControlledAnimationFrames();
+    let emit!: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0];
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => {
+        emit = listener;
+        return () => undefined;
+      },
+      readThread: async ({ backend, threadId }) => ({
+        backend: backend ?? "codex",
+        threadId,
+        fetchedAt: 1_000,
+        replay: {
+          entries: [],
+          messages: [],
+          pagination: { supportsPagination: false, hasPreviousPage: false },
+        },
+      }),
+    };
+    const activeThread = buildThread("thread-active");
+    const unopenedThread = buildThread("thread-unopened");
+    const { result, rerender, unmount } = renderHook(
+      ({ active }: { active: NavigationThreadSummary }) =>
+        useThreadSessionState({ desktopApi, thread: active }),
+      { initialProps: { active: activeThread } },
+    );
+    await waitFor(() => expect(result.current.response?.threadId).toBe("thread-active"));
+
+    act(() => {
+      emit({
+        backend: "codex",
+        notification: {
+          method: "item/commandExecution/outputDelta",
+          params: {
+            threadId: unopenedThread.id,
+            turnId: "turn-bg",
+            itemId: "cmd-bg",
+            delta: "ignored output\n",
+          },
+        },
+      });
+      // Non-matching header followed by a valid change line must not buffer or
+      // leak a retained session into sessionCache for an unopened thread.
+      emit({
+        backend: "codex",
+        notification: {
+          method: "item/fileChange/outputDelta",
+          params: {
+            threadId: unopenedThread.id,
+            turnId: "turn-bg",
+            itemId: "fc-bg",
+            delta: "Success. Updated the following files:\n",
+          },
+        },
+      });
+      emit({
+        backend: "codex",
+        notification: {
+          method: "item/fileChange/outputDelta",
+          params: {
+            threadId: unopenedThread.id,
+            turnId: "turn-bg",
+            itemId: "fc-bg",
+            delta: "M src/should-not-leak.ts\n",
+          },
+        },
+      });
+    });
+
+    expect(frames.size).toBe(0);
+    flushNextFrame();
+
+    rerender({ active: unopenedThread });
+    await waitFor(() => expect(result.current.response?.threadId).toBe("thread-unopened"));
+    expect(result.current.entries).toEqual([]);
+    unmount();
+  });
+
+  it("preserves buffered streaming deltas when a superseded background stale-thinking timer aborts", async () => {
+    const { flushNextFrame } = createControlledAnimationFrames();
+    const realSetTimeout = globalThis.setTimeout;
+    const capturedRecheckTimers: Array<() => void> = [];
+    vi.spyOn(globalThis, "setTimeout").mockImplementation(((
+      callback: Parameters<typeof setTimeout>[0],
+      delay?: number,
+      ...args: unknown[]
+    ) => {
+      if (typeof callback === "function" && typeof delay === "number" && delay >= 1_000) {
+        capturedRecheckTimers.push(callback as () => void);
+      }
+      return realSetTimeout(callback, delay, ...args);
+    }) as typeof setTimeout);
+
+    let emit!: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0];
+    const desktopApi: DesktopApi = {
+      onAgentEvent: (listener) => {
+        emit = listener;
+        return () => undefined;
+      },
+      readThread: async ({ backend, threadId }) => ({
+        backend: backend ?? "codex",
+        threadId,
+        fetchedAt: 1_000,
+        replay: {
+          entries: [],
+          messages: [],
+          pagination: { supportsPagination: false, hasPreviousPage: false },
+        },
+      }),
+    };
+    const threadA = buildThread("thread-stale-a");
+    const threadB = buildThread("thread-stale-b");
+    const { result, rerender, unmount } = renderHook(
+      ({ active }: { active: NavigationThreadSummary }) =>
+        useThreadSessionState({ desktopApi, thread: active }),
+      { initialProps: { active: threadA } },
+    );
+    await waitFor(() => expect(result.current.response?.threadId).toBe("thread-stale-a"));
+
+    // Open thread B and start a live command, then return to thread A.
+    rerender({ active: threadB });
+    await waitFor(() => expect(result.current.response?.threadId).toBe("thread-stale-b"));
+    act(() => {
+      emit({
+        backend: "codex",
+        notification: {
+          method: "turn/started",
+          params: { threadId: threadB.id, turn: { id: "turn-b", status: "inProgress" } },
+        },
+      });
+      emit({
+        backend: "codex",
+        notification: {
+          method: "item/started",
+          params: {
+            threadId: threadB.id,
+            turnId: "turn-b",
+            item: { id: "cmd-b", type: "commandExecution", command: "pnpm test", status: "inProgress" },
+          },
+        },
+      });
+    });
+
+    rerender({ active: threadA });
+    // Trigger an idle status on background thread B so the stale-thinking timer is armed.
+    act(() => {
+      emit({
+        backend: "codex",
+        notification: {
+          method: "thread/status/changed",
+          params: { threadId: threadB.id, status: { type: "idle" } },
+        },
+      });
+    });
+    expect(capturedRecheckTimers.length).toBeGreaterThanOrEqual(1);
+    const staleTimerCallback = capturedRecheckTimers.at(-1)!;
+
+    // Thread B resumes activity (invalidating the recheck deadline) and buffers a delta.
+    act(() => {
+      emit({
+        backend: "codex",
+        notification: {
+          method: "thread/status/changed",
+          params: { threadId: threadB.id, status: { type: "active" } },
+        },
+      });
+      emit({
+        backend: "codex",
+        notification: {
+          method: "item/commandExecution/outputDelta",
+          params: {
+            threadId: threadB.id,
+            turnId: "turn-b",
+            itemId: "cmd-b",
+            delta: "must-not-be-dropped\n",
+          },
+        },
+      });
+    });
+
+    // Simulate the superseded stale-thinking timer firing before effect cleanup.
+    act(() => {
+      staleTimerCallback();
+    });
+    flushNextFrame();
+
+    // Selecting thread B must still contain the buffered command output.
+    rerender({ active: threadB });
+    const cmdEntry = result.current.entries.find(
+      (entry): entry is AppServerThreadActivityEntry =>
+        entry.type === "activity" && entry.details.some((detail) => detail.id === "cmd-b"),
+    );
+    expect(cmdEntry?.details.find((detail) => detail.id === "cmd-b")?.command?.output).toBe(
+      "must-not-be-dropped\n",
     );
     unmount();
   });

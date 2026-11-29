@@ -7940,11 +7940,11 @@ export function useThreadSessionState(params: {
 
         return [
           setTimeout(() => {
-            takeBufferedStreamingDeltas(sessionThreadKey);
             updateSession(sessionThreadKey, (current) => {
               if (backgroundThinkingRecheckAt(current) !== recheckAt) {
                 return current;
               }
+              takeBufferedStreamingDeltas(sessionThreadKey);
 
               // Unfocused threads do not have a NavigationThreadSummary to
               // feed through loadLatest(). Once the backend has remained idle
@@ -8209,6 +8209,9 @@ export function useThreadSessionState(params: {
       const retainedForDelta = sessionCache.get(targetThreadKey);
       const canBufferDelta = !retainedForDelta?.transientMessage && !event.relatedReviewTurnId;
       if (canBufferDelta && event.notification.method === "item/commandExecution/outputDelta") {
+        if (!retainTranscript) {
+          return;
+        }
         const notifParams = event.notification.params as Record<string, unknown>;
         const delta = typeof notifParams.delta === "string" ? notifParams.delta : "";
         const itemId =
@@ -8263,6 +8266,9 @@ export function useThreadSessionState(params: {
       }
 
       if (canBufferDelta && event.notification.method === "item/fileChange/outputDelta") {
+        if (!retainTranscript) {
+          return;
+        }
         const notifParams = event.notification.params as Record<string, unknown>;
         const delta = typeof notifParams.delta === "string" ? notifParams.delta : "";
         if (!delta) {
@@ -10817,29 +10823,12 @@ export function useThreadSessionState(params: {
     desktopApi, thread, entries: reviewPresentation.tailEntries, response: selectedSession?.response, suspended,
     onResolved: retainTailUsage,
   });
-  const baseEntries = useMemo(
-    () =>
-      combineTranscriptEntries(
-        selectedSession?.loadedHistory,
-        selectedHistoryIndex,
-        tailDisplayEntries,
-        reviewPresentation,
-        selectedRetainedLiveEntries,
-      ),
-    [
-      reviewPresentation,
-      selectedHistoryIndex,
-      selectedSession?.loadedHistory,
-      selectedRetainedLiveEntries,
-      tailDisplayEntries,
-    ]
-  );
-
-  // Locate live optimistic entries in `baseEntries` by object identity once per
-  // structural change so streaming delta overlays patch only the active row(s)
-  // without reading properties on unchanged historical entries.
+  // Locate live optimistic entries in the bounded warm `tailDisplayEntries` by
+  // object identity once per structural change so streaming delta overlays patch
+  // only the active tail row(s) before `combineTranscriptEntries`, keeping
+  // `loadedHistory` lazy (unmaterialized) and preserving `displaySegments`.
   const liveOverlayIndex = useMemo(() => {
-    if (visibleOptimisticEntries.length === 0 || baseEntries.length === 0) {
+    if (visibleOptimisticEntries.length === 0 || tailDisplayEntries.length === 0) {
       return undefined;
     }
     const optimisticRefs = new Set<AppServerThreadEntry>(visibleOptimisticEntries);
@@ -10855,8 +10844,8 @@ export function useThreadSessionState(params: {
     const entryIndexById = new Map<string, number>();
     const activityIndexByDetailId = new Map<string, number>();
     let remaining = targetCount;
-    for (let index = baseEntries.length - 1; index >= 0 && remaining > 0; index -= 1) {
-      const entry = baseEntries[index]!;
+    for (let index = tailDisplayEntries.length - 1; index >= 0 && remaining > 0; index -= 1) {
+      const entry = tailDisplayEntries[index]!;
       if (!optimisticRefs.has(entry)) {
         continue;
       }
@@ -10876,9 +10865,9 @@ export function useThreadSessionState(params: {
       }
     }
     return { entryIndexById, activityIndexByDetailId };
-  }, [baseEntries, visibleOptimisticEntries]);
+  }, [tailDisplayEntries, visibleOptimisticEntries]);
 
-  const entries = useMemo(() => {
+  const overlaidTailDisplayEntries = useMemo(() => {
     const pendingCommandOutputs = selectedSession?.pendingCommandOutputs;
     const pendingFileChangeEntries = selectedSession?.pendingFileChangeEntries;
     const pendingReasoningEntries = selectedSession?.pendingReasoningEntries;
@@ -10887,15 +10876,15 @@ export function useThreadSessionState(params: {
       && (!pendingFileChangeEntries || pendingFileChangeEntries.size === 0)
       && (!pendingReasoningEntries || pendingReasoningEntries.size === 0)
     ) {
-      return baseEntries;
+      return tailDisplayEntries;
     }
     if (!liveOverlayIndex) {
-      return baseEntries;
+      return tailDisplayEntries;
     }
     let patched: AppServerThreadEntry[] | undefined;
     const ensurePatched = () => {
       if (!patched) {
-        patched = baseEntries.slice();
+        patched = tailDisplayEntries.slice();
       }
       return patched;
     };
@@ -10914,7 +10903,7 @@ export function useThreadSessionState(params: {
         bucket.set(itemId, delta);
       }
       for (const [entryIndex, itemDeltas] of outputsByEntryIndex) {
-        const existing = (patched ?? baseEntries)[entryIndex];
+        const existing = (patched ?? tailDisplayEntries)[entryIndex];
         if (existing?.type !== "activity") {
           continue;
         }
@@ -10942,14 +10931,32 @@ export function useThreadSessionState(params: {
         ensurePatched()[entryIndex] = pendingEntry;
       }
     }
-    return patched ?? baseEntries;
+    return patched ?? tailDisplayEntries;
   }, [
-    baseEntries,
     liveOverlayIndex,
     selectedSession?.pendingCommandOutputs,
     selectedSession?.pendingFileChangeEntries,
     selectedSession?.pendingReasoningEntries,
+    tailDisplayEntries,
   ]);
+
+  const entries = useMemo(
+    () =>
+      combineTranscriptEntries(
+        selectedSession?.loadedHistory,
+        selectedHistoryIndex,
+        overlaidTailDisplayEntries,
+        reviewPresentation,
+        selectedRetainedLiveEntries,
+      ),
+    [
+      overlaidTailDisplayEntries,
+      reviewPresentation,
+      selectedHistoryIndex,
+      selectedSession?.loadedHistory,
+      selectedRetainedLiveEntries,
+    ]
+  );
 
   const messages = useMemo(
     () =>
