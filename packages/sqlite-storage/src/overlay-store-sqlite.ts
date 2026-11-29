@@ -29,6 +29,7 @@ import { patchOwnerThreadMetadata, type OwnerThreadIdentity, type OwnerThreadMet
 import { claimAgentReviewBudget, preserveAgentReviewBudgetForRepair, rearmAgentReviewBudget, type AgentReviewAdmission, type AgentReviewBudget, type AgentReviewRefusal, type OperatorReviewInput } from "@pwragent/owner-core/agent-review-admission";
 import { buildLegacyEncodedThreadIdentityKey, pullRequestAttachmentIntent } from "@pwragent/shared/contracts/navigation";
 import { mergeCausalMessagingContext } from "@pwragent/shared/messaging-causal-context";
+import { threadContextWindowReading } from "@pwragent/shared/thread-context-window";
 import {
   parseUsageLimitObservation,
   validateUsageActivityWindow,
@@ -4372,6 +4373,59 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
        ORDER BY observed_at DESC LIMIT 1`,
     ).get(params.backend, params.threadId) as { observed_at: number } | undefined;
     return row?.observed_at;
+  }
+
+  /**
+   * Latest persisted context-window fill for a single thread, using the
+   * navigation context index. Returns undefined when a compaction, unsettled
+   * ACP compaction, or caller-supplied rewind occurred at or after that turn.
+   */
+  async readThreadContextWindow(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    afterObservedAt?: number;
+  }): Promise<{ usedTokens: number; modelContextWindow: number } | undefined> {
+    const row = prepareSqliteRead(this.stateDb.raw, `
+      SELECT final_context_tokens AS usedTokens,
+             model_context_window AS modelContextWindow,
+             observed_at AS observedAt
+      FROM thread_usage_turns
+      WHERE backend = ? AND thread_id = ?
+        AND final_context_tokens >= 0 AND model_context_window > 0
+      ORDER BY observed_at DESC, rowid DESC
+      LIMIT 1
+    `).get(params.backend, params.threadId) as {
+      usedTokens: number;
+      modelContextWindow: number;
+      observedAt: number;
+    } | undefined;
+    if (!row) return undefined;
+    const reading = threadContextWindowReading(row.usedTokens, row.modelContextWindow);
+    if (!reading) return undefined;
+    if (params.afterObservedAt !== undefined && row.observedAt <= params.afterObservedAt) {
+      return undefined;
+    }
+    const latestCompactionAt = await this.readLatestThreadCompactionAt(params);
+    if (latestCompactionAt !== undefined && latestCompactionAt >= row.observedAt) {
+      return undefined;
+    }
+    if (isAcpBackendId(params.backend)) {
+      const pendingAcpCompaction = prepareSqliteRead(this.stateDb.raw, `
+        SELECT observed_at AS observedAt
+        FROM thread_usage_turns
+        WHERE backend = ? AND thread_id = ?
+          AND parent_thread_id IS NULL AND acp_compaction_before_tokens > 0
+        ORDER BY completed_at DESC, observed_at DESC
+        LIMIT 1
+      `).get(params.backend, params.threadId) as { observedAt: number } | undefined;
+      if (pendingAcpCompaction && pendingAcpCompaction.observedAt >= row.observedAt) {
+        return undefined;
+      }
+    }
+    return {
+      usedTokens: reading.totalTokens,
+      modelContextWindow: reading.modelContextWindow,
+    };
   }
 
   /**

@@ -16,6 +16,7 @@ import {
   totalTokenMiserGateAccountings,
 } from "@pwragent/shared/token-miser-savings-summary";
 import { isTokenMiserSubAgent } from "@pwragent/shared/subagent-kind";
+import { threadContextWindowReading } from "@pwragent/shared/thread-context-window";
 import { readUuidV7Timestamp } from "@pwragent/shared/uuid-v7";
 import {
   buildMonitorJobHeuristicPrompt,
@@ -452,6 +453,85 @@ export class ThreadUsageLedger {
     return context || compacted
       ? { backend, threadId, turnId, completedAt, context, ...(compacted ? { compacted: true } : {}) }
       : undefined;
+  }
+
+  /**
+   * Latest context-window fill for a thread across in-flight live observations
+   * and persisted `thread_usage_turns`, excluding readings at or before
+   * `afterObservedAt` or any recorded or buffered compaction.
+   */
+  async readLatestThreadContextWindow(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    afterObservedAt?: number;
+  }): Promise<{ usedTokens: number; modelContextWindow: number } | undefined> {
+    let floorObservedAt = params.afterObservedAt;
+    let inMemoryBest: { observedAt: number; usedTokens: number; modelContextWindow: number } | undefined;
+
+    // Single pass over pendingLiveThreadUsageLines: track both buffered ACP
+    // compaction boundaries and the newest valid buffered reading.
+    if (this.pendingLiveThreadUsageLines.size > 0) {
+      for (const entry of this.pendingLiveThreadUsageLines.values()) {
+        const { line } = entry;
+        if (entry.backend !== params.backend || line.threadId !== params.threadId) continue;
+        if (entry.acpCompletion?.compacted) {
+          const compactedAt = entry.acpCompletion.completedAt ?? line.createdAt;
+          if (floorObservedAt === undefined || compactedAt > floorObservedAt) {
+            floorObservedAt = compactedAt;
+          }
+          continue;
+        }
+        const usedTokens = entry.acpCompletion?.context?.finalContextTokens ?? line.finalContextTokens;
+        const modelContextWindow = entry.acpCompletion?.context?.modelContextWindow ?? line.modelContextWindow;
+        const observedAt = entry.acpCompletion?.completedAt ?? line.createdAt;
+        const reading = threadContextWindowReading(usedTokens, modelContextWindow);
+        if (!reading) continue;
+        if (!inMemoryBest || observedAt >= inMemoryBest.observedAt) {
+          inMemoryBest = {
+            observedAt,
+            usedTokens: reading.totalTokens,
+            modelContextWindow: reading.modelContextWindow,
+          };
+        }
+      }
+    }
+
+    if (isAcpBackendId(params.backend) && this.acpTurnContexts.size > 0) {
+      const prefix = JSON.stringify([params.backend, params.threadId]).slice(0, -1) + ",";
+      for (const [key, context] of this.acpTurnContexts) {
+        if (!key.startsWith(prefix)) continue;
+        const reading = threadContextWindowReading(context.finalContextTokens, context.modelContextWindow);
+        if (!reading) continue;
+        if (!inMemoryBest || context.firstObservedAt >= inMemoryBest.observedAt) {
+          inMemoryBest = {
+            observedAt: context.firstObservedAt,
+            usedTokens: reading.totalTokens,
+            modelContextWindow: reading.modelContextWindow,
+          };
+        }
+      }
+    }
+
+    if (inMemoryBest && (floorObservedAt === undefined || inMemoryBest.observedAt > floorObservedAt)) {
+      const latestCompactionAt = await this.context.stores.usage.readLatestThreadCompactionAt?.({
+        backend: params.backend,
+        threadId: params.threadId,
+      });
+      if (latestCompactionAt === undefined || inMemoryBest.observedAt > latestCompactionAt) {
+        return {
+          usedTokens: inMemoryBest.usedTokens,
+          modelContextWindow: inMemoryBest.modelContextWindow,
+        };
+      }
+      if (floorObservedAt === undefined || latestCompactionAt > floorObservedAt) {
+        floorObservedAt = latestCompactionAt;
+      }
+    }
+
+    return await this.context.stores.usage.readThreadContextWindow?.({
+      ...params,
+      ...(floorObservedAt !== undefined ? { afterObservedAt: floorObservedAt } : {}),
+    });
   }
 
   private readonly liveThreadUsageBaselines = new Map<
