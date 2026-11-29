@@ -249,7 +249,14 @@ export class LiveNavigationIndex {
       }
       this.viewerEpoch++;
     } else {
-      const params = n.params as { threadId?: string; parentThreadId?: string; thread?: { id?: string }; threadIds?: string[] };
+      const params = n.params as {
+        threadId?: string;
+        parentThreadId?: string;
+        parentThreadBackend?: AppServerBackendKind;
+        parentThreadInstanceId?: string;
+        thread?: { id?: string };
+        threadIds?: string[];
+      };
       const ids = n.method === "navigation/threadDirectories/updated" || n.method === "thread/settled/updated"
         ? (params.threadIds?.length ? params.threadIds : [params.threadId])
         : [params.threadId ?? params.thread?.id ?? params.parentThreadId];
@@ -273,6 +280,17 @@ export class LiveNavigationIndex {
           || n.method === "turn/completed" || n.method === "turn/failed" || n.method === "turn/cancelled",
           workers: n.method === "thread/subAgents/updated", directoriesChanged: n.method === "navigation/threadDirectories/updated",
           discovered, removed: n.method === "thread/archived" || n.method === "thread/deleted" });
+      }
+      // `setThreadParent` also prepends the child into the local parent's
+      // `subthreadOrder`; mark the parent row too so its updated order is
+      // projected even before a versioned SQLite scan or across providers.
+      if (
+        n.method === "thread/parent/set"
+        && typeof params.parentThreadId === "string"
+        && params.parentThreadId
+        && !params.parentThreadInstanceId
+      ) {
+        this.mark({ backend: params.parentThreadBackend ?? event.backend, id: params.parentThreadId });
       }
     }
     this.schedule();
