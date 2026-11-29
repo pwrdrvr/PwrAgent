@@ -1,0 +1,147 @@
+name: Replay selected macOS unit lane 1 bootstrap collection
+
+on:
+  push:
+    branches: [experiment/bootstrap-import-selected-lane-one]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  macos-install-deps:
+    name: Setup macOS Dependencies
+    # Free GitHub-hosted Apple Silicon (standard size). Every Mac job uses
+    # macos-26: actool 26 compiles build/icon.icon and needs a macOS 26 host.
+    # configure-nodejs keys the store on runner.os + runner.arch, so this
+    # primes the cache the unit and E2E lanes restore. Do not use
+    # macos-26-intel or a paid larger size.
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        timeout-minutes: 10
+        with:
+          sparse-checkout: |
+            **/package.json
+            .pnpmfile.cjs
+            patches/**
+            pnpm-lock.yaml
+            pnpm-workspace.yaml
+            scripts/linux-sandbox.mjs
+            apps/desktop/scripts/ensure-electron-runtime.mjs
+            apps/desktop/scripts/electron-runtime-cache.mjs
+          sparse-checkout-cone-mode: false
+
+      # Only populate the dependency cache on a miss. The parallel consumers
+      # restore it after this job (including cache saves) succeeds.
+      - name: Install Node.js and dependencies
+        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        timeout-minutes: 10
+        with:
+          node-version: "^24.22.1"
+          cache-electron: "true"
+          lookup-only: "true"
+
+  lane-one:
+    name: macOS selected unit tests (lane 1 of 4)
+    runs-on: macos-26
+    needs: macos-install-deps
+    timeout-minutes: 15
+    steps:
+      # Nothing on a CI runner searches the index, but a fresh VM runs 14-19
+      # Spotlight workers at about 20% CPU for the whole lane, on 3 cores.
+      # Turning indexing off halved the median load during the unit run
+      # (16-20 to 7) in run 41734854288; peak load and lane time did not
+      # change. Nothing in the suite uses Spotlight, so a failure here must
+      # not stop the tests.
+      - name: Turn off Spotlight indexing
+        continue-on-error: true
+        timeout-minutes: 2
+        run: sudo mdutil -a -i off
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6
+        with:
+          persist-credentials: false
+
+      - name: Install Node.js and dependencies
+        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        timeout-minutes: 10
+        with:
+          node-version: "^24.22.1"
+          cache-electron: "true"
+
+      # electron-builder compiles build/icon.icon with actool 26. The macos-26
+      # host supplies the matching AssetCatalogAgent runtime; this action
+      # verifies the selected Xcode still has actool 26+. Only the test step
+      # sets DEVELOPER_DIR, so native setup keeps the image toolchain and SDK.
+      - name: Select an Xcode with actool 26
+        id: xcode
+        uses: ./.github/actions/select-xcode-for-actool
+
+      - name: Record runner hardware
+        run: |
+          mkdir -p .local/ci
+          node --input-type=module <<'JS' | tee .local/ci/runner.json
+          import os from "node:os";
+          console.log(JSON.stringify({
+            model: os.cpus()[0]?.model ?? "unknown",
+            workers: os.availableParallelism(),
+            release: os.release(),
+            node: process.version,
+          }));
+          JS
+
+      - name: Download original merge build's test plan
+        uses: actions/download-artifact@v8
+        with:
+          name: pr-test-impact-plan
+          path: .local/ci/pr-test-impact
+          run-id: 46294294145
+          github-token: ${{ github.token }}
+
+      - name: Test (unit)
+        env:
+          DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
+          PWRAGENT_REQUIRE_ACTOOL: "1"
+          PWRAGENT_CI_TEST_REPORT: ${{ github.workspace }}/.local/ci/retry/unit-first.json
+          PWRAGENT_NATIVE_ORACLE_PROFILE: ${{ github.workspace }}/.local/ci/native-relay-profile.jsonl
+        run: pnpm exec node scripts/ci/run-pr-test-impact.mjs unit macos 1
+
+      - name: Verify first attempt and bootstrap inventory
+        run: |
+          set -o pipefail
+          node scripts/ci/run-retry-failures.mjs unit-verify
+          node --input-type=module <<'JS' | tee -a "$GITHUB_STEP_SUMMARY"
+          import assert from "node:assert/strict";
+          import { createHash } from "node:crypto";
+          import { readFileSync } from "node:fs";
+          import path from "node:path";
+          const report = JSON.parse(readFileSync(".local/ci/retry/unit-first.json", "utf8"));
+          assert.equal(report.suites.length, 145);
+          assert.equal(report.completion.reportedTests, 2032);
+          const file = "apps/desktop/src/main/__tests__/index.test.ts";
+          const suite = report.suites.find((item) => path.relative(process.cwd(), item.file) === file);
+          assert.ok(suite, "Lane 1 must include the desktop bootstrap spec");
+          assert.equal(suite.errors, 0);
+          assert.equal(suite.tests.length, 110);
+          assert.ok(suite.tests.every((test) => test.state === "passed" && test.started && test.completed));
+          const entries = suite.tests
+            .map(({ name, state, mode }) => [file, name, state, mode])
+            .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
+          const digest = createHash("sha256").update(JSON.stringify(entries)).digest("hex");
+          assert.equal(digest, "8cbd8c71cd6a8bd33243bd5247f5ca496aaace77a826af52bb7971e555f1d146");
+          console.log(`Bootstrap: ${entries.length} passed, inventory SHA-256 ${digest}`);
+          JS
+
+      - name: Upload lane results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-selected-unit-lane-1
+          path: .local/ci/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 7
