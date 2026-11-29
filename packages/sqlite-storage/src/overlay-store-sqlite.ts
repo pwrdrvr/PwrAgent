@@ -5819,64 +5819,158 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     instanceLabel: string;
     addedAt?: number;
     pinnedVia?: RemoteThreadPin["pinnedVia"];
+    /**
+     * This machine's federation instance ID. When supplied and the mounted
+     * thread names a live local parent on this machine, a newly mounted or
+     * reparented remote child is prepended into that local parent's
+     * `subthreadOrder` in the same transaction. Re-mounting an already-live
+     * pin under the same local parent leaves its existing rank untouched.
+     */
+    localInstanceId?: string;
+    /** Invoked after commit for each local parent whose `subthreadOrder` changed. */
+    onLocalParentSubthreadOrderUpdated?: (parent: {
+      backend: ThreadOverlayState["backend"];
+      parentThreadId: string;
+    }) => void;
   }): Promise<RemoteThreadPin> {
     const instanceId = remotePinInstanceId(params.ref);
     const addedAt = params.addedAt ?? Date.now();
+    const summary = params.summary ? stripFederationStamp(params.summary) : undefined;
     const payload = JSON.stringify({
       instanceLabel: params.instanceLabel,
-      summary: params.summary ? stripFederationStamp(params.summary) : undefined,
+      summary,
       pinnedVia: params.pinnedVia,
     });
-    this.stateDb.raw
-      .prepare(
-        `INSERT INTO remote_thread_pins(
-           instance_id,
-           backend,
-           thread_id,
-           added_at,
-           payload
-         ) VALUES (?, ?, ?, ?, ?)
-         ON CONFLICT(instance_id, backend, thread_id) DO UPDATE SET
-           payload = excluded.payload,
-           -- Pinning is unambiguous intent that this row should be live.
-           -- Leaving a tombstone in place would swallow the click: the pin
-           -- succeeds in the db and never appears in the list. Restoring on
-           -- reconnect is best-effort, so the invariant has to hold here too
-           -- rather than depend on that hook having run.
-           revoked_at = NULL`,
-      )
-      .run(instanceId, params.ref.backend, params.ref.threadId, addedAt, payload);
-    await this.rememberRemoteThreadTarget({
-      instanceId,
-      instanceLabel: params.instanceLabel,
-      backend: params.ref.backend,
-      threadId: params.ref.threadId,
-      observedAt: addedAt,
-    });
-    const row = this.stateDb.raw
-      .prepare(
-        `SELECT added_at FROM remote_thread_pins
-         WHERE instance_id = ? AND backend = ? AND thread_id = ?`,
-      )
-      .get(instanceId, params.ref.backend, params.ref.threadId) as
-        | { added_at: number }
-        | undefined;
-    return {
-      ref: params.ref,
-      addedAt: row?.added_at ?? addedAt,
-      instanceLabel: params.instanceLabel,
-      ...(params.summary ? { summary: stripFederationStamp(params.summary) } : {}),
-      ...(params.pinnedVia ? { pinnedVia: params.pinnedVia } : {}),
-    };
+    const updatedParents: Array<{ backend: ThreadOverlayState["backend"]; parentThreadId: string }> = [];
+    const pin = this.stateDb.raw.transaction(() => {
+      const localInstanceId = params.localInstanceId?.trim() || undefined;
+      const existingRow = localInstanceId && instanceId !== localInstanceId
+        ? (this.stateDb.raw
+            .prepare(
+              `SELECT payload, revoked_at FROM remote_thread_pins
+               WHERE instance_id = ? AND backend = ? AND thread_id = ?`,
+            )
+            .get(instanceId, params.ref.backend, params.ref.threadId) as
+            | { payload: string; revoked_at: number | null }
+            | undefined)
+        : undefined;
+      this.stateDb.raw
+        .prepare(
+          `INSERT INTO remote_thread_pins(
+             instance_id,
+             backend,
+             thread_id,
+             added_at,
+             payload
+           ) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(instance_id, backend, thread_id) DO UPDATE SET
+             payload = excluded.payload,
+             -- Pinning is unambiguous intent that this row should be live.
+             -- Leaving a tombstone in place would swallow the click: the pin
+             -- succeeds in the db and never appears in the list. Restoring on
+             -- reconnect is best-effort, so the invariant has to hold here too
+             -- rather than depend on that hook having run.
+             revoked_at = NULL`,
+        )
+        .run(instanceId, params.ref.backend, params.ref.threadId, addedAt, payload);
+      this.upsertRemoteThreadTarget({
+        instanceId,
+        instanceLabel: params.instanceLabel,
+        backend: params.ref.backend,
+        threadId: params.ref.threadId,
+        observedAt: addedAt,
+      });
+      if (localInstanceId && instanceId !== localInstanceId) {
+        const resolveLocalParent = (
+          candidate: Pick<
+            NavigationThreadSummary,
+            "archivedAt" | "codexNativeSubAgent" | "parentThreadBackend" | "parentThreadId" | "parentThreadInstanceId" | "source"
+          > | undefined,
+        ) => {
+          const parentThreadId = candidate?.parentThreadId?.trim();
+          if (
+            !parentThreadId
+            || candidate?.parentThreadInstanceId !== localInstanceId
+            || candidate.archivedAt !== undefined
+            || candidate.codexNativeSubAgent !== undefined
+          ) {
+            return undefined;
+          }
+          const backend = candidate.parentThreadBackend ?? candidate.source;
+          return { backend, parentThreadId, key: buildThreadIdentityKey(backend, parentThreadId) };
+        };
+        let previousSummary: NavigationThreadSummary | undefined;
+        if (existingRow && existingRow.revoked_at === null) {
+          try {
+            previousSummary = (JSON.parse(existingRow.payload) as { summary?: NavigationThreadSummary }).summary;
+          } catch {
+            // Malformed legacy payload cannot supply a previous parent.
+          }
+        }
+        const previousParent = resolveLocalParent(previousSummary);
+        const nextParent = resolveLocalParent(summary);
+        if (previousParent && previousParent.key !== nextParent?.key) {
+          const previous = this.getThread(previousParent.key);
+          if (previous?.subthreadOrder?.includes(params.ref.threadId)) {
+            this.putThread(previousParent.key, {
+              ...previous,
+              subthreadOrder: previous.subthreadOrder.filter((id) => id !== params.ref.threadId),
+            });
+            updatedParents.push({ backend: previousParent.backend, parentThreadId: previousParent.parentThreadId });
+          }
+        }
+        if (nextParent && nextParent.key !== previousParent?.key) {
+          const parent = this.getThread(nextParent.key);
+          if (parent?.archiveTombstonedAt === undefined) {
+            const currentOrder = parent?.subthreadOrder ?? [];
+            if (currentOrder[0] !== params.ref.threadId) {
+              const nextOrder = [
+                params.ref.threadId,
+                ...currentOrder.filter((id) => id !== params.ref.threadId),
+              ];
+              this.putThread(nextParent.key, {
+                ...(parent ?? {
+                  backend: nextParent.backend,
+                  threadId: nextParent.parentThreadId,
+                  executionMode: "default" as const,
+                  extraLinkedDirectories: [],
+                }),
+                subthreadOrder: nextOrder,
+              });
+              updatedParents.push({ backend: nextParent.backend, parentThreadId: nextParent.parentThreadId });
+            }
+          }
+        }
+      }
+      const row = this.stateDb.raw
+        .prepare(
+          `SELECT added_at FROM remote_thread_pins
+           WHERE instance_id = ? AND backend = ? AND thread_id = ?`,
+        )
+        .get(instanceId, params.ref.backend, params.ref.threadId) as
+          | { added_at: number }
+          | undefined;
+      return {
+        ref: params.ref,
+        addedAt: row?.added_at ?? addedAt,
+        instanceLabel: params.instanceLabel,
+        ...(summary ? { summary } : {}),
+        ...(params.pinnedVia ? { pinnedVia: params.pinnedVia } : {}),
+      };
+    })();
+    for (const parent of updatedParents) {
+      params.onLocalParentSubthreadOrderUpdated?.(parent);
+    }
+    return pin;
   }
 
-  async rememberRemoteThreadTarget(params: {
+  private upsertRemoteThreadTarget(params: {
     instanceId: RemoteThreadTarget["instanceId"];
     instanceLabel: string;
     backend: RemoteThreadTarget["backend"];
     threadId: string;
     observedAt?: number;
-  }): Promise<RemoteThreadTarget> {
+  }): { instanceId: string; backend: RemoteThreadTarget["backend"]; threadId: string } {
     const instanceId = params.instanceId.trim();
     const instanceLabel = params.instanceLabel.trim() || instanceId;
     const threadId = params.threadId.trim();
@@ -5906,6 +6000,17 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         observedAt,
         observedAt,
       );
+    return { instanceId, backend: params.backend, threadId };
+  }
+
+  async rememberRemoteThreadTarget(params: {
+    instanceId: RemoteThreadTarget["instanceId"];
+    instanceLabel: string;
+    backend: RemoteThreadTarget["backend"];
+    threadId: string;
+    observedAt?: number;
+  }): Promise<RemoteThreadTarget> {
+    const { instanceId, backend, threadId } = this.upsertRemoteThreadTarget(params);
     const row = this.stateDb.raw
       .prepare(
         `SELECT instance_id, backend, thread_id, instance_label,
@@ -5913,7 +6018,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
          FROM remote_thread_targets
          WHERE instance_id = ? AND backend = ? AND thread_id = ?`,
       )
-      .get(instanceId, params.backend, threadId) as RemoteThreadTargetRow;
+      .get(instanceId, backend, threadId) as RemoteThreadTargetRow;
     return remoteThreadTargetFromRow(row);
   }
 

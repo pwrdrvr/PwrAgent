@@ -8592,12 +8592,30 @@ function localBackendOperations(
       if (!isRemoteFederationTarget(target)) {
         throw new Error("A federated child mount must target a remote instance.");
       }
+      let localInstanceId: string | undefined;
+      try {
+        localInstanceId = getDesktopFederationRuntime().localFederationInstanceId();
+      } catch {
+        // Without a federation identity no remote child can match a local parent.
+      }
+      const updatedParentOrders: Array<{ backend: AppServerBackendKind; parentThreadId: string }> = [];
       await getDesktopOverlayStore().addRemoteThreadPin({
         ref: request.ref,
         summary: request.summary,
         instanceLabel: request.instanceLabel,
         pinnedVia: "child",
+        localInstanceId,
+        onLocalParentSubthreadOrderUpdated: (parent) => updatedParentOrders.push(parent),
       });
+      for (const parent of updatedParentOrders) {
+        await getDesktopBackendRegistry().publishLocalEvent({
+          backend: parent.backend,
+          notification: {
+            method: "thread/subthreadOrder/updated",
+            params: { parentThreadId: parent.parentThreadId },
+          },
+        });
+      }
       await getDesktopBackendRegistry().publishLocalEvent({
         backend: request.ref.backend,
         notification: {

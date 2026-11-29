@@ -8406,12 +8406,30 @@ class DesktopAppServerService {
       request.instanceLabel
       ?? request.summary?.federation?.instanceLabel
       ?? instanceId;
+    let localInstanceId: string | undefined;
+    try {
+      localInstanceId = getDesktopFederationRuntime().localFederationInstanceId();
+    } catch {
+      // Without a federation identity no remote child can match a local parent.
+    }
+    const updatedParentOrders: Array<{ backend: AppServerBackendKind; parentThreadId: string }> = [];
     const pin = await this.getOverlayStore().addRemoteThreadPin({
       ref: request.ref,
       summary: request.summary,
       instanceLabel,
       pinnedVia: "explicit",
+      localInstanceId,
+      onLocalParentSubthreadOrderUpdated: (parent) => updatedParentOrders.push(parent),
     });
+    for (const parent of updatedParentOrders) {
+      await getDesktopBackendRegistry().publishLocalEvent({
+        backend: parent.backend,
+        notification: {
+          method: "thread/subthreadOrder/updated",
+          params: { parentThreadId: parent.parentThreadId },
+        },
+      });
+    }
     const companionParentRef = await this.pinCompanionParent(
       request,
       instanceId,
