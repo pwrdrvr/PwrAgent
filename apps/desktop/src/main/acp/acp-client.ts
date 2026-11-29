@@ -412,8 +412,8 @@ type AcpSessionUpdateEvent = {
 };
 
 export class AcpSessionTransferBusyError extends Error {
-  constructor(readonly ready: Promise<void>) {
-    super("Wait for Antigravity's active work to finish before moving the session.");
+  constructor(readonly ready: Promise<void>, label = "Antigravity") {
+    super(`Wait for ${label}'s active work to finish before moving the session.`);
   }
 }
 
@@ -710,13 +710,13 @@ export class AcpAgentClient {
   }
 
   async closeSessionForTransfer(sessionId: string): Promise<void> {
+    const label = this.options.backendId === "acp:grok" ? "Grok" : "Antigravity";
     if (this.sessionTransferBusy(sessionId)) {
       const waiter = this.transferWaiters.get(sessionId) ?? Promise.withResolvers<void>();
       this.transferWaiters.set(sessionId, waiter);
-      throw new AcpSessionTransferBusyError(waiter.promise);
+      throw new AcpSessionTransferBusyError(waiter.promise, label);
     }
     if (!await this.closeOwnedSession(sessionId, true)) {
-      const label = this.options.backendId === "acp:grok" ? "Grok" : "Antigravity";
       throw new Error(`This ${label} runtime cannot close the session for transfer.`);
     }
     this.normalizers.delete(sessionId);
@@ -1515,6 +1515,10 @@ export class AcpAgentClient {
     if (this.options.antigravityFullAccess !== undefined
       && this.options.antigravityFullAccess !== (params.executionMode === "full-access")) {
       throw new Error("The Antigravity process does not match the new thread's access.");
+    }
+    if (this.options.processExecutionMode !== undefined
+      && this.options.processExecutionMode !== (params.executionMode ?? "default")) {
+      throw new Error("The Grok process does not match the new thread's access.");
     }
     const handoff = params.workspaceHandoff;
     const rolloutStore = this.options.rolloutStore;

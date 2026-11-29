@@ -249,6 +249,9 @@ function invalidateAcpRefreshCacheAfterWrite(
   if (patch.acpAgents?.antigravity !== undefined) {
     antigravityDiscoveryRevision += 1;
   }
+  if (patch.acpAgents?.grok !== undefined) {
+    grokDiscoveryRevision += 1;
+  }
   // A config write only invalidates normalized provider state. It is never
   // authority to launch discovery or rebuild a provider harness; the Settings
   // or setup action that initiated the write requests a permitted probe
@@ -271,6 +274,7 @@ type InFlightAcpRefresh = {
   registryIds: ReadonlySet<string>;
   promise: Promise<ListAcpAgentSettingsResponse>;
   antigravityRevision: number;
+  grokRevision: number;
 };
 
 // One per key of the settings contract's `acpAgents`, which Settings and
@@ -288,6 +292,7 @@ const LOCAL_ACP_REGISTRY_IDS = Object.keys(LOCAL_ACP_AGENTS) as Array<
 >;
 const inFlightAcpRefreshes = new Set<InFlightAcpRefresh>();
 let antigravityDiscoveryRevision = 0;
+let grokDiscoveryRevision = 0;
 let disposeAntigravitySetup: (() => void) | undefined;
 let disposeGrokSetup: (() => void) | undefined;
 const recentAcpRefreshes = new Set<
@@ -381,6 +386,7 @@ async function refreshGrokSetup(
   settingsService: DesktopSettingsService,
   probeCapabilities: boolean,
 ): Promise<void> {
+  grokDiscoveryRevision += 1;
   const registryIds = ["grok"];
   invalidateRecentAcpRefreshes(new Set(registryIds));
   const registry = getDesktopBackendRegistry();
@@ -429,9 +435,11 @@ async function listAcpAgentSettings(
   const probeCapabilities = request.probeCapabilities !== false;
   const registryIds = acpRefreshRegistryIds(request);
   const antigravityRevision = antigravityDiscoveryRevision;
+  const grokRevision = grokDiscoveryRevision;
   const compatible = [...inFlightAcpRefreshes].filter(
     (active) => active.probeCapabilities === probeCapabilities
-      && (!active.registryIds.has("antigravity") || active.antigravityRevision === antigravityRevision),
+      && (!active.registryIds.has("antigravity") || active.antigravityRevision === antigravityRevision)
+      && (!active.registryIds.has("grok") || active.grokRevision === grokRevision),
   );
   const superset = compatible.find((active) =>
     setContainsAll(active.registryIds, registryIds),
@@ -496,6 +504,7 @@ async function listAcpAgentSettings(
     registryIds,
     promise: run,
     antigravityRevision,
+    grokRevision,
   };
   inFlightAcpRefreshes.add(active);
   // A cancelled pass skips the probes it has not finished. Nothing may join
@@ -507,7 +516,8 @@ async function listAcpAgentSettings(
   try {
     const response = await run;
     if (!progress?.signal.aborted
-      && (!registryIds.has("antigravity") || antigravityRevision === antigravityDiscoveryRevision)) {
+      && (!registryIds.has("antigravity") || antigravityRevision === antigravityDiscoveryRevision)
+      && (!registryIds.has("grok") || grokRevision === grokDiscoveryRevision)) {
       recentAcpRefreshes.add({
         ...active,
         completedAt: Date.now(),
@@ -765,12 +775,20 @@ async function listInstalledAndLocalAcpAgents(
   },
 ): Promise<AcpInstalledAgentRecord[]> {
   const antigravityRevision = antigravityDiscoveryRevision;
+  const grokRevision = grokDiscoveryRevision;
   const readProviders = options?.readProviders ?? (() => getDesktopSettingsService().readProvidersConfig());
   const superseded = (record: AcpInstalledAgentRecord) => {
-    if (record.registryId !== "antigravity") return false;
-    if (antigravityRevision !== antigravityDiscoveryRevision) return true;
-    const fingerprint = providerProjectionForRegistryId(readProviders(), record.registryId)?.dependencyFingerprint;
-    return record.configDependencyFingerprint !== fingerprint;
+    if (record.registryId === "antigravity") {
+      if (antigravityRevision !== antigravityDiscoveryRevision) return true;
+      const fingerprint = providerProjectionForRegistryId(readProviders(), record.registryId)?.dependencyFingerprint;
+      return record.configDependencyFingerprint !== fingerprint;
+    }
+    if (record.registryId === "grok") {
+      if (grokRevision !== grokDiscoveryRevision) return true;
+      const fingerprint = providerProjectionForRegistryId(readProviders(), record.registryId)?.dependencyFingerprint;
+      return record.configDependencyFingerprint !== fingerprint;
+    }
+    return false;
   };
   const installed = store.listInstalledAgents();
   let discovered: AcpInstalledAgentRecord[] = [];
@@ -869,7 +887,7 @@ async function listInstalledAndLocalAcpAgents(
           && current.version !== record.version;
         const runtimeChanged = runtimeVersionChanged
           || (current !== undefined
-            && (record.registryId === "gemini" || record.registryId === "antigravity")
+            && (record.registryId === "gemini" || record.registryId === "antigravity" || record.registryId === "grok")
             && acpAgentLaunchIdentity(current) !== acpAgentLaunchIdentity(record));
         const pwrAgentOwnedGrok = isPwrAgentOwnedGrokRuntime(record);
         const nextRecord = {

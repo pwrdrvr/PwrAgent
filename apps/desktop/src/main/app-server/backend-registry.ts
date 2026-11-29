@@ -15593,7 +15593,8 @@ export class DesktopBackendRegistry {
     );
     const hasActiveTurn = this.threadHasActiveTurn(params.threadId, params.backend);
     const queueKey = executionModeQueueKey(params.backend, params.threadId);
-    const hasQueue = this.queuedExecutionModes.has(queueKey);
+    const existingQueue = this.queuedExecutionModes.get(queueKey);
+    const hasQueue = existingQueue !== undefined;
 
     if (hasQueue && params.executionMode === currentApplied) {
       await this.cancelThreadExecutionModeQueue({
@@ -15616,6 +15617,13 @@ export class DesktopBackendRegistry {
     }
 
     if (hasActiveTurn && params.executionMode !== currentApplied) {
+      if (existingQueue?.mode === params.executionMode) {
+        return {
+          backend: params.backend,
+          threadId: params.threadId,
+          executionMode: existingQueue.mode,
+        };
+      }
       const queued = await this.queueThreadExecutionMode(params);
       return {
         backend: params.backend,
@@ -15624,21 +15632,53 @@ export class DesktopBackendRegistry {
       };
     }
 
-    const result = await this.applyThreadExecutionMode(params);
-    if (params.backend === "acp:grok" && hasQueue) {
-      this.queuedExecutionModes.delete(queueKey);
-      await this.emit({
-        backend: params.backend,
-        notification: {
-          method: "thread/executionMode/queueCleared",
-          params: {
+    if (params.backend === "acp:grok") {
+      return await this.acpSessionPromptLocks.run(queueKey, async () => {
+        const applied = await this.readAppliedExecutionMode(params.backend, params.threadId);
+        const currentQueue = this.queuedExecutionModes.get(queueKey);
+        if (this.threadHasActiveTurn(params.threadId, params.backend)) {
+          if (params.executionMode === applied) {
+            if (currentQueue) {
+              await this.cancelThreadExecutionModeQueue({
+                backend: params.backend,
+                threadId: params.threadId,
+              });
+            }
+            return { backend: params.backend, threadId: params.threadId, executionMode: applied };
+          }
+          if (currentQueue?.mode === params.executionMode) {
+            return { backend: params.backend, threadId: params.threadId, executionMode: currentQueue.mode };
+          }
+          const queued = await this.queueThreadExecutionMode(params);
+          return { backend: params.backend, threadId: params.threadId, executionMode: queued.queuedExecutionMode };
+        }
+        if (params.executionMode === applied) {
+          if (currentQueue) {
+            await this.cancelThreadExecutionModeQueue({
+              backend: params.backend,
+              threadId: params.threadId,
+            });
+          }
+          return { backend: params.backend, threadId: params.threadId, executionMode: applied };
+        }
+        const matchingQueue = currentQueue?.mode === params.executionMode ? currentQueue : undefined;
+        const result = await this.applyThreadExecutionMode(
+          params,
+          matchingQueue ? { fromQueue: true, queueId: matchingQueue.queueId } : undefined,
+        );
+        if (matchingQueue) {
+          this.queuedExecutionModes.delete(queueKey);
+        } else if (currentQueue) {
+          await this.cancelThreadExecutionModeQueue({
+            backend: params.backend,
             threadId: params.threadId,
-            reason: "applied",
-          },
-        },
+          });
+        }
+        return result;
       });
     }
-    return result;
+
+    return await this.applyThreadExecutionMode(params);
   }
 
   private resolveAntigravityAcpModeOption(

@@ -40,6 +40,14 @@ export type GrokRuntimeView =
       updateAvailable: boolean;
     };
 
+function sameCommandPath(left: string, right: string): boolean {
+  if (left === right) return true;
+  const looksWindows = /^[a-zA-Z]:[\\/]/.test(left) || /^[a-zA-Z]:[\\/]/.test(right)
+    || left.includes("\\") || right.includes("\\");
+  if (!looksWindows) return false;
+  return left.replace(/\//g, "\\").toLowerCase() === right.replace(/\//g, "\\").toLowerCase();
+}
+
 export function grokRuntimeView(params: {
   runtime?: GrokRuntimeStatus;
   release?: GrokReleaseStatus;
@@ -63,7 +71,7 @@ export function grokRuntimeView(params: {
     ? "disabled" as const
     : !entry?.activeCommand
       ? "unknown" as const
-      : entry.activeCommand === command ? undefined : "other-install" as const;
+      : sameCommandPath(entry.activeCommand, command) ? undefined : "other-install" as const;
   return {
     kind: "installed",
     version,

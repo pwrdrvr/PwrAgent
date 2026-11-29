@@ -198,7 +198,10 @@ export async function readManagedGrokStatus(
   const platform = options?.platform ?? process.platform;
   const runtime = await readActiveGrokRuntime(root, platform);
   if (runtime) {
-    markedRuntimeCommands.set(root, runtime.command);
+    if (markedRuntimeCommands.get(root) !== runtime.command) {
+      await markVersionInUse(path.dirname(path.dirname(runtime.command))).catch(() => undefined);
+      markedRuntimeCommands.set(root, runtime.command);
+    }
     return { status: "installed", runtime };
   }
   markedRuntimeCommands.delete(root);
@@ -630,10 +633,12 @@ async function extractAndDecompressBinary(
   targetReleaseDir: string,
   platform: NodeJS.Platform,
 ): Promise<string> {
-  const compressedEntry = `package/bin/${grokExecutableName(platform)}.br`;
+  const exeName = grokExecutableName(platform);
+  const compressedEntry = `package/bin/${exeName}.br`;
+  const plainEntry = `package/bin/${exeName}`;
   const unpackDir = `${targetReleaseDir}.unpack`;
   await mkdir(unpackDir, { recursive: true, mode: 0o700 });
-  let matched = false;
+  let matchedEntry: "compressed" | "plain" | undefined;
   try {
     await extract({
       file: archivePath,
@@ -642,48 +647,61 @@ async function extractAndDecompressBinary(
       preserveOwner: false,
       filter: (entryPath, stat) => {
         const normalized = entryPath.replace(/\\/g, "/").replace(/^\.\//, "");
-        if (normalized !== compressedEntry) {
+        if (normalized !== compressedEntry && normalized !== plainEntry) {
           return false;
         }
         const type = "type" in stat ? stat.type : undefined;
         if (type && type !== "File") {
           return false;
         }
-        matched = true;
+        if (normalized === compressedEntry) {
+          matchedEntry = "compressed";
+        } else if (matchedEntry !== "compressed") {
+          matchedEntry = "plain";
+        }
         return true;
       },
     });
-    if (!matched) {
+    if (!matchedEntry) {
       throw new Error(`Grok Build archive did not contain ${compressedEntry}.`);
     }
-    const compressedPath = path.join(unpackDir, "package", "bin", `${grokExecutableName(platform)}.br`);
+    const extractedName = matchedEntry === "compressed" ? `${exeName}.br` : exeName;
+    const extractedPath = path.join(unpackDir, "package", "bin", extractedName);
     const canonicalUnpack = await realpath(unpackDir);
-    const canonicalCompressed = await realpath(compressedPath);
-    if (!canonicalCompressed.startsWith(`${canonicalUnpack}${path.sep}`)) {
+    const canonicalExtracted = await realpath(extractedPath);
+    if (!canonicalExtracted.startsWith(`${canonicalUnpack}${path.sep}`)) {
       throw new Error("Grok Build archive entry escaped its staging directory.");
     }
 
     const binDir = path.join(targetReleaseDir, "bin");
     await mkdir(binDir, { recursive: true, mode: 0o755 });
-    const binaryPath = path.join(binDir, grokExecutableName(platform));
+    const binaryPath = path.join(binDir, exeName);
 
-    let decompressedBytes = 0;
+    let extractedBytes = 0;
     const sizeLimiter = new Transform({
       transform(chunk: Buffer, _encoding, callback) {
-        decompressedBytes += chunk.length;
-        if (decompressedBytes > MAX_DECOMPRESSED_BYTES) {
+        extractedBytes += chunk.length;
+        if (extractedBytes > MAX_DECOMPRESSED_BYTES) {
           callback(new Error("Decompressed Grok Build binary exceeded its size limit."));
           return;
         }
         callback(null, chunk);
       },
     });
-    await pipeline(
-      createReadStream(canonicalCompressed),
-      createBrotliDecompress(),
-      sizeLimiter,
-      createWriteStream(binaryPath, { mode: 0o755 }),
-    );
+    if (matchedEntry === "compressed") {
+      await pipeline(
+        createReadStream(canonicalExtracted),
+        createBrotliDecompress(),
+        sizeLimiter,
+        createWriteStream(binaryPath, { mode: 0o755 }),
+      );
+    } else {
+      await pipeline(
+        createReadStream(canonicalExtracted),
+        sizeLimiter,
+        createWriteStream(binaryPath, { mode: 0o755 }),
+      );
+    }
     if (platform !== "win32") {
       await chmod(binaryPath, 0o755);
     }
