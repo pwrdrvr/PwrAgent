@@ -1587,14 +1587,17 @@ function SidebarContent(props: SidebarProps) {
   const directoryIndexLoadingMore = Boolean(directoryIndexResource?.loadingMore);
   const listPagerKey = listResources
     .filter((resource) => !isNavigationPeerUnavailable(resource.state.error))
-    .map((resource) =>
-      resource.state.rebaselineRequired
-        ? `${resource.id}\u0000reload`
-        : resource.state.page?.nextCursor
-          ? `${resource.id}\u0000more\u0000${resource.loadingMore ? 1 : 0}`
-          : "",
-    )
-    .filter(Boolean)
+    .flatMap((resource) => {
+      if (resource.state.rebaselineRequired) return [`${resource.id}\u0000reload\u00000`];
+      const entries: string[] = [];
+      if ((resource.state.page?.rangeStart ?? 0) > 0) {
+        entries.push(`${resource.id}\u0000start\u0000${resource.loadingMore ? 1 : 0}`);
+      }
+      if (resource.state.page?.nextCursor) {
+        entries.push(`${resource.id}\u0000more\u0000${resource.loadingMore ? 1 : 0}`);
+      }
+      return entries;
+    })
     .join("\u0001");
   // The lens's own continuation, handed to the list beside `startActions` so
   // it sits right under the last row, inside the scrolling lane. It used to
@@ -1618,14 +1621,22 @@ function SidebarContent(props: SidebarProps) {
       const [id, kind, busy] = entry.split("\u0000");
       return kind === "reload" ? (
         <SidebarShowMore
-          key={id}
+          key={`${id}:reload`}
           kind="reload"
           label="Reload this lens"
           onClick={() => void pagedNavigationRef.current?.restart(id!)}
         />
+      ) : kind === "start" ? (
+        <SidebarShowMore
+          key={`${id}:start`}
+          kind="reload"
+          busy={busy === "1"}
+          label="Show threads from beginning"
+          onClick={() => void pagedNavigationRef.current?.restart(id!)}
+        />
       ) : (
         <SidebarShowMore
-          key={id}
+          key={`${id}:more`}
           busy={busy === "1"}
           label="Load more threads"
           onClick={() => void pagedNavigationRef.current?.loadMore(id!)}
