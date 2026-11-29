@@ -1214,6 +1214,42 @@ export function appendCommandOutputDelta(
   };
 }
 
+export function appendCommandOutputDeltas(
+  entry: AppServerThreadActivityEntry,
+  deltasByItemId: ReadonlyMap<string, string>
+): AppServerThreadActivityEntry {
+  if (deltasByItemId.size === 0) {
+    return entry;
+  }
+
+  let changed = false;
+  const details = entry.details.map((detail) => {
+    const delta = deltasByItemId.get(detail.id);
+    if (!delta) {
+      return detail;
+    }
+
+    changed = true;
+    return {
+      ...detail,
+      command: {
+        displayCommand: detail.command?.displayCommand ?? detail.label,
+        ...detail.command,
+        output: `${detail.command?.output ?? ""}${delta}`,
+      },
+    };
+  });
+
+  if (!changed) {
+    return entry;
+  }
+
+  return {
+    ...entry,
+    details,
+  };
+}
+
 export function buildLiveActivityEntry(params: {
   id: string;
   createdAt?: number;
