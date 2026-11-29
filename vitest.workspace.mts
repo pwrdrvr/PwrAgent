@@ -304,6 +304,9 @@ export default defineConfig({
             "apps/desktop/src/test-setup/outbound-fetch-guard.ts",
             // Serves each new on-disk StateDb from a migrated copy.
             "apps/desktop/src/test-setup/state-db-template.ts",
+            // Routes `windowsJobLauncherPath()` to the run-owned compiled
+            // Windows Job launcher fixture when selected by the shard.
+            "apps/desktop/src/test-setup/windows-job-launcher-fixture.ts",
           ],
           // Inline @pwrdrvr/codex-discovery so vitest transforms it. Without
           // this, the kit's bundled `import { spawn } from "child_process"`
