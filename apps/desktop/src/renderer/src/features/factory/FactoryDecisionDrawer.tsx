@@ -74,6 +74,7 @@ export function FactoryDecisionDrawer(props: {
           run={run}
           busy={Boolean(props.autopilotBusy)}
           onApproveSpec={props.onApproveSpec && run.stage === "spec" && !run.spec.approved
+            && run.status !== "paused" && run.status !== "taken_over"
             ? () => props.onApproveSpec!(run.id)
             : undefined}
           onOpenThread={open}
@@ -87,6 +88,7 @@ export function FactoryDecisionDrawer(props: {
           run={run}
           busy={Boolean(props.autopilotBusy)}
           onApprove={props.onApproveCommit && run.headOid === run.seats.commitOid && !run.seats.satisfied
+            && run.status !== "taken_over"
             ? () => props.onApproveCommit!(run.id, run.seats!.commitOid)
             : undefined}
         />
@@ -148,7 +150,17 @@ export function FactoryDecisionDrawer(props: {
             </button>
           ) : null}
         </div>
-        {row.pr ? <p>Landing unavailable. Independent review clearance and exact integration evidence are required.</p> : null}
+        {row.pr ? (
+          <p>
+            {run?.postMerge?.revertCommitOid
+              ? `Merged PR was reverted on main (${run.postMerge.revertCommitOid.slice(0, 7)}).`
+              : row.pr.lifecycle === "merged"
+                ? "Merged into the target branch."
+                : run?.queuedInMergeQueue
+                  ? "Queued in GitHub's protected merge queue."
+                  : "Landing unavailable. Independent review clearance and exact integration evidence are required."}
+          </p>
+        ) : null}
       </section>
 
       <section className="factory-drawer-section" aria-label="Owner evidence">

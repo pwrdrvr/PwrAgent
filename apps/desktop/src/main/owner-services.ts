@@ -780,14 +780,23 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     });
     factoryAutopilotStewardRef = createFactoryAutopilotSteward(factoryAutopilot.engine, {
       startPinnedReview: async ({ run, scope }) => {
-        const builderThreadRef = run.threads.builder ?? run.threads.steward;
-        if (!builderThreadRef || !scope.baseCommitOid) return undefined;
-        const threadId = builderThreadRef.split("thread/")[1]?.split("?")[0];
-        if (!threadId) return undefined;
+        if (!scope.baseCommitOid) return undefined;
         const projectDir = run.projectKey.startsWith("directory:")
           ? run.projectKey.slice("directory:".length)
           : "";
         if (!projectDir) return undefined;
+        let hostThreadRef = run.threads.builder ?? run.threads.steward ?? run.threads.reviewer;
+        let threadId = hostThreadRef?.split("thread/")[1]?.split("?")[0];
+        if (!threadId) {
+          const started = await registry.startThread({
+            backend: "codex",
+            cwd: projectDir,
+            directoryKey: run.projectKey,
+            workMode: "local",
+          });
+          threadId = started.threadId;
+          hostThreadRef = `thread/${started.threadId}`;
+        }
         const reviewId = `autopilot:${run.id}:${scope.headCommitOid.slice(0, 7)}:r${scope.round}`;
         const response = await registry.startPinnedManagedBranchReview(threadId, {
           id: reviewId,
@@ -800,13 +809,26 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           beforeTurn: async () => {},
           observe: (_reviewerThreadId, _turnId, _result) => {},
         });
-        return { reviewId: response.turnId || reviewId, threadRef: builderThreadRef };
+        return { reviewId: response.turnId || reviewId, threadRef: hostThreadRef };
       },
       dispatchStewardFix: async ({ run, prompt }) => {
-        const targetRef = run.threads.steward ?? run.threads.builder;
-        if (!targetRef) return undefined;
-        const threadId = targetRef.split("thread/")[1]?.split("?")[0];
-        if (!threadId) return undefined;
+        const projectDir = run.projectKey.startsWith("directory:")
+          ? run.projectKey.slice("directory:".length)
+          : "";
+        let targetRef = run.threads.steward ?? run.threads.builder;
+        let threadId = targetRef?.split("thread/")[1]?.split("?")[0];
+        if (!threadId) {
+          if (!projectDir) return undefined;
+          const started = await registry.startThread({
+            backend: "codex",
+            cwd: projectDir,
+            directoryKey: run.projectKey,
+            workMode: "worktree",
+            requiredWorkMode: "worktree",
+          });
+          threadId = started.threadId;
+          targetRef = `thread/${started.threadId}`;
+        }
         const submitted = await registry.submitTurnIfIdle({
           backend: "codex",
           threadId,

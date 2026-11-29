@@ -221,5 +221,47 @@ describe("createFactoryAutopilotLanding (Slice 3 seats & automatic enqueue)", ()
     expect(blockedByGuard.run.status).toBe("needs_you");
     expect(blockedByGuard.run.blockerKind).toBe("hands_off");
     expect(enqueuePullRequest).toHaveBeenCalledTimes(1);
+
+    // 4. If GitHub rejects or throws during enqueue, queuedInMergeQueue is rolled back and run enters Needs you!
+    guards = { handsOff: false, mergeHeld: false, forgeAutomationPaused: false };
+    enqueuePullRequest.mockResolvedValueOnce({ status: "blocked", reason: "Branch protection requires review" });
+    const rejectedPr = engine.attachOrUpdateManualPr({
+      projectKey,
+      repository: "northwind-labs/Aster",
+      repositoryId: "repo-A",
+      prNumber: 504,
+      title: "Branch protection rejection",
+      url: "https://github.com/northwind-labs/Aster/pull/504",
+      policy,
+      headOid: HEAD_1,
+      baseOid: BASE_OID,
+      draft: false,
+      firstParty: true,
+      lifecycle: "open",
+      checksState: "passed",
+    });
+    engine.applyEvent(projectKey, rejectedPr.run.id, {
+      kind: "review_completed",
+      headOid: HEAD_1,
+      reviewId: "rev-504",
+      findings: [],
+      at: ++clock,
+    });
+    await landing.assessPullRequestRisk({
+      projectKey,
+      runId: rejectedPr.run.id,
+      commitOid: HEAD_1,
+      change: lowChange,
+      evidence: makeEvidence(504, HEAD_1),
+      jevOverrides: {
+        alignment: { points: 1 },
+        errorDetection: { points: 1 },
+      },
+    });
+    const afterRejection = engine.readRun(projectKey, rejectedPr.run.id);
+    expect(afterRejection?.queuedInMergeQueue).toBe(false);
+    expect(afterRejection?.status).toBe("needs_you");
+    expect(afterRejection?.blockerKind).toBe("enqueue_failed");
+    expect(afterRejection?.blockerReason).toContain("Branch protection requires review");
   });
 });

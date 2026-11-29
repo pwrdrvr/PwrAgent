@@ -143,6 +143,10 @@ describe("Factory Autopilot Slice 5 execution (Spec gate, Builder admission, fre
     expect(approved.run.spec.approvedBy).toBe("harold");
     expect(admitWorktreeBuilder).toHaveBeenCalledTimes(1);
     expect(admitWorktreeBuilder.mock.calls[0]?.[0]?.brief).toContain("https://github.com/northwind-labs/Aster/pull/500");
+    // Spec and Builder threadRefs are persisted on the run so the drawer can open them.
+    const boundAfterBuild = engine.readRun(projectKey, started.run.id);
+    expect(boundAfterBuild?.threads.spec).toBe("thread/spec-thread-1");
+    expect(boundAfterBuild?.threads.builder).toBe("thread/builder-thread-1");
 
     // 5. Builder opens a PR modifying a renderer UI path -> Verifier starts in fresh context.
     const prSeen = engine.applyEvent(projectKey, started.run.id, {

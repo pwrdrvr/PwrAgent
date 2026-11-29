@@ -186,6 +186,18 @@ export type FactoryRunEvent =
     at: number;
   }
   | {
+    kind: "thread_bound";
+    role: "spec" | "builder" | "verifier" | "reviewer" | "steward";
+    threadRef: string;
+    at: number;
+  }
+  | {
+    kind: "enqueue_failed";
+    headOid: string;
+    reason: string;
+    at: number;
+  }
+  | {
     kind: "post_merge_completed";
     mergeCommitOid?: string;
     requesterNotified?: boolean;
@@ -472,6 +484,8 @@ export function reduceFactoryRun(
       }
       next.status = "paused";
       next.activeRole = undefined;
+      next.blockerKind = undefined;
+      next.blockerReason = undefined;
       next.activeSummary = event.reason ?? "Paused by operator";
       pushStep({
         id: `paused:${event.at}`,
@@ -504,7 +518,61 @@ export function reduceFactoryRun(
         startedAt: event.at,
         completedAt: event.at,
       });
-      evaluateReadyTransitions(next, guards, effects, recordObserve, checkCapsBeforeAction, pushStep, event.at);
+      // Re-evaluate unresolved gates across ALL stages (including post-merge revert, triage, spec, build).
+      if (next.postMerge?.revertCommitOid) {
+        next.stage = "land";
+        next.status = "needs_you";
+        next.activeRole = undefined;
+        next.blockerKind = "reverted";
+        next.blockerReason = `Reverted on main (${next.postMerge.revertCommitOid.slice(0, 7)}): ${next.postMerge.revertSubject ?? "Revert detected"}`;
+      } else if (next.stage === "triage" && next.triage?.route === "needs-human") {
+        next.status = "needs_you";
+        next.activeRole = undefined;
+        next.blockerKind = "triage_human";
+        next.blockerReason = next.triage.overriddenBySensitive
+          ? `Sensitive area: ${next.triage.sensitive}`
+          : "Triage route: needs-human";
+      } else if (next.stage === "spec" && next.spec.required && !next.spec.approved) {
+        const hasDraft = Boolean(
+          next.spec.specPrUrl
+          || next.spec.threadRef
+          || next.steps.some((step) => step.kind === "spec_drafted"),
+        );
+        if (hasDraft) {
+          next.status = "needs_you";
+          next.activeRole = undefined;
+          next.blockerKind = "spec_approval";
+          next.blockerReason = next.spec.openQuestions
+            ? `Approve the spec, ${next.spec.openQuestions} open ${next.spec.openQuestions === 1 ? "question" : "questions"}`
+            : "Approve the spec";
+        } else if (mode === "enforce" && checkCapsBeforeAction(event.at)) {
+          next.status = "active";
+          next.activeRole = "Spec";
+          next.activeSummary = "Drafting specification";
+          effects.push({ kind: "start_spec", runId: next.id });
+        }
+      } else if (next.stage === "build" && !next.prNumber) {
+        if (mode === "enforce" && checkCapsBeforeAction(event.at)) {
+          next.status = "active";
+          next.activeRole = "Builder";
+          next.activeSummary = "Starting worktree builder";
+          effects.push({ kind: "start_builder", runId: next.id });
+        }
+      } else if (next.prLifecycle === "open" && !next.prDraft && next.prFirstParty !== false) {
+        if (next.verification?.headOid === next.headOid && (next.verification?.checksState === "failed" || next.verification?.checksState === "conflict")) {
+          next.status = "needs_you";
+          next.activeRole = undefined;
+          next.blockerKind = "checks_failed";
+          next.blockerReason = next.verification.checksState === "conflict" ? "Checks conflict" : "Checks failed";
+        } else if (next.verification?.headOid === next.headOid && next.verification?.verifierPassed === false) {
+          next.status = "needs_you";
+          next.activeRole = undefined;
+          next.blockerKind = "verifier_failed";
+          next.blockerReason = "Verification failed at current head";
+        } else if (!next.queuedInMergeQueue) {
+          evaluateReadyTransitions(next, guards, effects, recordObserve, checkCapsBeforeAction, pushStep, event.at);
+        }
+      }
       return finalize(current, next, effects, observeEntries, event.at);
     }
 
@@ -514,6 +582,8 @@ export function reduceFactoryRun(
       }
       next.status = "taken_over";
       next.activeRole = undefined;
+      next.blockerKind = undefined;
+      next.blockerReason = undefined;
       next.activeSummary = event.actor ? `Taken over by ${event.actor}` : "Taken over by operator";
       pushStep({
         id: `takeover:${event.at}`,
@@ -528,8 +598,41 @@ export function reduceFactoryRun(
       return finalize(current, next, effects, observeEntries, event.at);
     }
 
+    case "thread_bound": {
+      if (!event.threadRef.trim() || next.threads[event.role] === event.threadRef) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      next.threads = { ...next.threads, [event.role]: event.threadRef };
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
+    case "enqueue_failed": {
+      if (!next.headOid || event.headOid !== next.headOid) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      next.queuedInMergeQueue = false;
+      next.stage = "land";
+      next.status = "needs_you";
+      next.activeRole = undefined;
+      next.blockerKind = "enqueue_failed";
+      next.blockerReason = event.reason;
+      next.activeSummary = undefined;
+      pushStep({
+        id: `enqueue_failed:${event.headOid}`,
+        stage: "land",
+        kind: "enqueued",
+        status: "gate",
+        title: `Could not enqueue #${next.prNumber ?? next.referenceLabel}`,
+        detail: event.reason,
+        evidenceRef: event.headOid,
+        startedAt: event.at,
+        completedAt: event.at,
+      });
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
     case "triage_completed": {
-      if (isStopped()) return { run: current, changed: false, effects: [], observeEntries: [] };
+      if (isStopped() || next.stage !== "triage") return { run: current, changed: false, effects: [], observeEntries: [] };
       const triage = event.result;
       next.triage = triage;
       const sensitiveForced = next.policy.triage.sensitiveForcesHuman && triage.sensitive !== "none";
@@ -561,6 +664,8 @@ export function reduceFactoryRun(
         return finalize(current, next, effects, observeEntries, event.at);
       }
       const needsSpec = triage.specNeeded >= next.policy.triage.specNeededThreshold;
+      next.blockerKind = undefined;
+      next.blockerReason = undefined;
       next.spec = { required: needsSpec, approved: !needsSpec };
       if (needsSpec) {
         next.stage = "spec";
@@ -661,6 +766,10 @@ export function reduceFactoryRun(
     }
 
     case "pr_observed": {
+      // A merged PR cannot un-merge: ignore stale open/closed polls that arrive after merge.
+      if (next.prLifecycle === "merged" && event.lifecycle && event.lifecycle !== "merged") {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
       const headChanged = Boolean(event.headOid && next.headOid && event.headOid !== next.headOid);
       next.prNumber = event.prNumber;
       next.prUrl = event.prUrl;
@@ -681,7 +790,8 @@ export function reduceFactoryRun(
       }
 
       if (headChanged && event.headOid) {
-        // An approval never outlives its commit, and prior head checks/review settle no longer apply.
+        // An approval never outlives its commit, and prior head checks/review/merge-queue state no longer apply.
+        next.queuedInMergeQueue = event.queuedInMergeQueue === true;
         if (next.seats) {
           next.seats = evaluateSeats({
             policy: next.policy,
@@ -702,6 +812,10 @@ export function reduceFactoryRun(
         };
         if (next.stage === "land" || next.stage === "review") {
           next.stage = "verify";
+        }
+        if (!isStopped()) {
+          next.blockerKind = undefined;
+          next.blockerReason = undefined;
         }
       }
 
@@ -756,6 +870,7 @@ export function reduceFactoryRun(
 
       if (event.lifecycle === "closed") {
         next.status = "cancelled";
+        next.queuedInMergeQueue = false;
         next.activeRole = undefined;
         next.blockerKind = undefined;
         next.blockerReason = undefined;
@@ -767,10 +882,14 @@ export function reduceFactoryRun(
       }
 
       if (next.prFirstParty === false || next.prDraft) {
+        if (next.prDraft) next.stage = "build";
+        else if (next.stage === "land") next.stage = "verify";
         next.status = "waiting";
+        next.queuedInMergeQueue = false;
         next.activeRole = undefined;
         next.blockerKind = undefined;
-        next.blockerReason = next.prFirstParty === false
+        next.blockerReason = undefined;
+        next.activeSummary = next.prFirstParty === false
           ? "Head is outside the selected repository"
           : "Draft pull request";
         return finalize(current, next, effects, observeEntries, event.at);
@@ -798,6 +917,8 @@ export function reduceFactoryRun(
       }
 
       if (event.checksState === "failed" || event.checksState === "conflict") {
+        next.stage = "verify";
+        next.queuedInMergeQueue = false;
         next.status = "needs_you";
         next.activeRole = undefined;
         next.blockerKind = "checks_failed";
@@ -806,6 +927,8 @@ export function reduceFactoryRun(
       }
 
       if (event.reviewDecision === "changes_requested") {
+        next.stage = "review";
+        next.queuedInMergeQueue = false;
         next.status = "needs_you";
         next.activeRole = undefined;
         next.blockerKind = "review_blocked";
@@ -828,7 +951,7 @@ export function reduceFactoryRun(
     }
 
     case "verifier_completed": {
-      if (isStopped() || !next.headOid || event.headOid !== next.headOid) {
+      if (isStopped() || next.prLifecycle !== "open" || !next.headOid || event.headOid !== next.headOid) {
         return { run: current, changed: false, effects: [], observeEntries: [] };
       }
       if (event.threadRef) next.threads.verifier = event.threadRef;
@@ -868,7 +991,7 @@ export function reduceFactoryRun(
     }
 
     case "review_completed": {
-      if (isStopped() || !next.headOid || event.headOid !== next.headOid) {
+      if (isStopped() || next.prLifecycle !== "open" || !next.headOid || event.headOid !== next.headOid) {
         return { run: current, changed: false, effects: [], observeEntries: [] };
       }
       if (event.threadRef) next.threads.reviewer = event.threadRef;
@@ -941,6 +1064,8 @@ export function reduceFactoryRun(
           next.stage = "review";
           next.status = "active";
           next.activeRole = "Steward";
+          next.blockerKind = undefined;
+          next.blockerReason = undefined;
           next.activeSummary = `Auto-fixing round ${nextRound} of ${next.review.maxRounds}`;
           effects.push({
             kind: "start_auto_fix",
@@ -961,7 +1086,47 @@ export function reduceFactoryRun(
         return finalize(current, next, effects, observeEntries, event.at);
       }
 
-      // Review settled with zero open blockers -> advance to Land!
+      // Review cannot advance to Land while review comments are still pending.
+      const remainingComments = next.review.pendingComments ?? [];
+      if (remainingComments.length > 0) {
+        next.stage = "review";
+        if (next.review.round >= next.review.maxRounds) {
+          next.review.roundCapHit = true;
+          next.status = "needs_you";
+          next.activeRole = undefined;
+          next.blockerKind = "round_cap";
+          next.blockerReason = `Round cap: ${next.review.maxRounds} rounds reached with ${remainingComments.length} pending comment${remainingComments.length === 1 ? "" : "s"}`;
+        } else if (mode === "enforce" && checkCapsBeforeAction(event.at)) {
+          next.status = "active";
+          next.activeRole = "Steward";
+          next.blockerKind = undefined;
+          next.blockerReason = undefined;
+          next.activeSummary = `Answering ${remainingComments.length} pending comment${remainingComments.length === 1 ? "" : "s"}`;
+          effects.push({
+            kind: "start_auto_fix",
+            runId: next.id,
+            headOid: event.headOid,
+            round: Math.max(1, next.review.round),
+            findingKeys: [],
+            findings: [],
+            comments: remainingComments,
+          });
+        } else if (mode === "observe") {
+          next.status = "waiting";
+          next.activeRole = undefined;
+          next.blockerKind = undefined;
+          next.blockerReason = undefined;
+          next.activeSummary = `Would answer ${remainingComments.length} pending comment${remainingComments.length === 1 ? "" : "s"}`;
+        } else {
+          next.status = "needs_you";
+          next.activeRole = undefined;
+          next.blockerKind = "review_blocked";
+          next.blockerReason = `${remainingComments.length} pending review comment${remainingComments.length === 1 ? "" : "s"}`;
+        }
+        return finalize(current, next, effects, observeEntries, event.at);
+      }
+
+      // Review settled with zero open blockers and zero pending comments -> advance to Land!
       next.stage = "land";
       next.blockerKind = undefined;
       next.blockerReason = undefined;
@@ -970,7 +1135,7 @@ export function reduceFactoryRun(
     }
 
     case "review_comments_observed": {
-      if (isStopped() || !next.headOid || event.headOid !== next.headOid) {
+      if (isStopped() || next.prLifecycle !== "open" || !next.headOid || event.headOid !== next.headOid) {
         return { run: current, changed: false, effects: [], observeEntries: [] };
       }
       const addressed = new Set(next.review.addressedCommentIds ?? []);
@@ -1015,8 +1180,9 @@ export function reduceFactoryRun(
         next.stage = "review";
         next.status = "active";
         next.activeRole = "Steward";
+        next.blockerKind = undefined;
+        next.blockerReason = undefined;
         next.activeSummary = `Answering ${commentSummary}`;
-        next.review.addressedCommentIds = [...addressed, ...freshComments.map((comment) => comment.id)];
         effects.push({
           kind: "start_auto_fix",
           runId: next.id,
@@ -1037,6 +1203,8 @@ export function reduceFactoryRun(
         next.stage = "review";
         next.status = "waiting";
         next.activeRole = undefined;
+        next.blockerKind = undefined;
+        next.blockerReason = undefined;
         next.activeSummary = `Would answer ${commentSummary}`;
       } else {
         next.stage = "review";
@@ -1049,7 +1217,7 @@ export function reduceFactoryRun(
     }
 
     case "steward_pushed": {
-      if (isStopped()) return { run: current, changed: false, effects: [], observeEntries: [] };
+      if (isStopped() || next.prLifecycle !== "open") return { run: current, changed: false, effects: [], observeEntries: [] };
       if (event.threadRef) next.threads.steward = event.threadRef;
       if (event.spendUsd) next.spendUsd = roundUsd(next.spendUsd + event.spendUsd);
       const undoNote = event.undoNote?.trim() || buildStewardUndoNote(event.headOid, next.prNumber);
@@ -1058,6 +1226,9 @@ export function reduceFactoryRun(
         addressed.add(comment.id);
       }
       next.headOid = event.headOid;
+      next.queuedInMergeQueue = false;
+      next.blockerKind = undefined;
+      next.blockerReason = undefined;
       next.review = {
         ...next.review,
         settled: false,
@@ -1103,7 +1274,7 @@ export function reduceFactoryRun(
     }
 
     case "risk_assessed": {
-      if (!next.headOid || event.commitOid !== next.headOid) {
+      if (next.prLifecycle !== "open" || !next.headOid || event.commitOid !== next.headOid) {
         return { run: current, changed: false, effects: [], observeEntries: [] };
       }
       if (event.changedFiles !== undefined) {
@@ -1146,7 +1317,7 @@ export function reduceFactoryRun(
     }
 
     case "approval_recorded": {
-      if (!next.headOid || event.approval.commitOid !== next.headOid) {
+      if (next.prLifecycle !== "open" || !next.headOid || event.approval.commitOid !== next.headOid) {
         return { run: current, changed: false, effects: [], observeEntries: [] };
       }
       const existing = next.seats?.approvals ?? [];
@@ -1298,10 +1469,19 @@ function evaluateReadyTransitions(
   const verifierDone = !verifierRequired || (run.verification?.headOid === head && run.verification.verifierPassed === true);
 
   if (run.stage === "verify") {
+    if (verifierRequired && run.verification?.headOid === head && run.verification.verifierPassed === false) {
+      run.status = "needs_you";
+      run.activeRole = undefined;
+      run.blockerKind = "verifier_failed";
+      run.blockerReason = run.blockerReason || "Verification failed at current head";
+      return;
+    }
     if (verifierRequired && run.verification?.verifierPassed !== true) {
       if (mode === "enforce" && checkCapsBeforeAction(at)) {
         run.status = "active";
         run.activeRole = "Verifier";
+        run.blockerKind = undefined;
+        run.blockerReason = undefined;
         run.activeSummary = `Running ${run.policy.verify.commands.join(", ")}`;
         effects.push({
           kind: "start_verifier",
@@ -1313,6 +1493,8 @@ function evaluateReadyTransitions(
       } else {
         run.status = "waiting";
         run.activeRole = undefined;
+        run.blockerKind = undefined;
+        run.blockerReason = undefined;
         run.activeSummary = checksPending ? "Checks in progress" : "Waiting for verification";
       }
       return;
@@ -1321,6 +1503,8 @@ function evaluateReadyTransitions(
     if (!checksPassed) {
       run.status = "waiting";
       run.activeRole = undefined;
+      run.blockerKind = undefined;
+      run.blockerReason = undefined;
       run.activeSummary = checksPending ? "Checks in progress" : "Waiting for checks at current head";
       return;
     }
@@ -1334,15 +1518,19 @@ function evaluateReadyTransitions(
       run.stage = "verify";
       run.status = "waiting";
       run.activeRole = undefined;
+      run.blockerKind = undefined;
+      run.blockerReason = undefined;
       return;
     }
     if (run.review.roundCapHit) {
       run.status = "needs_you";
       run.activeRole = undefined;
       run.blockerKind = "round_cap";
+      run.blockerReason = run.blockerReason || `Round cap: ${run.review.maxRounds} rounds reached`;
       return;
     }
-    if (run.review.settled && run.review.lastReviewedHeadOid === head && run.review.openBlockers === 0) {
+    const pendingCommentCount = run.review.pendingComments?.length ?? 0;
+    if (run.review.settled && run.review.lastReviewedHeadOid === head && run.review.openBlockers === 0 && pendingCommentCount === 0) {
       run.stage = "land";
     } else if (run.review.round < run.review.maxRounds) {
       const nextRound = run.review.round + 1;
@@ -1351,6 +1539,8 @@ function evaluateReadyTransitions(
         if (checkCapsBeforeAction(at)) {
           run.status = "active";
           run.activeRole = "Reviewer";
+          run.blockerKind = undefined;
+          run.blockerReason = undefined;
           run.activeSummary = `Round ${nextRound} of ${run.review.maxRounds}${diffScope === "new_diff" ? ", new diff only" : ""}`;
           effects.push({
             kind: "start_review",
@@ -1365,6 +1555,8 @@ function evaluateReadyTransitions(
       } else if (mode === "observe") {
         run.status = "waiting";
         run.activeRole = undefined;
+        run.blockerKind = undefined;
+        run.blockerReason = undefined;
         run.activeSummary = `Would start review round ${nextRound} of ${run.review.maxRounds}`;
         recordObserve(
           "start_review",
@@ -1376,6 +1568,8 @@ function evaluateReadyTransitions(
       } else {
         run.status = "waiting";
         run.activeRole = undefined;
+        run.blockerKind = undefined;
+        run.blockerReason = undefined;
         run.activeSummary = "Waiting for review";
       }
       return;
@@ -1383,7 +1577,21 @@ function evaluateReadyTransitions(
   }
 
   if (run.stage === "land") {
-    if (!checksPassed || !run.review.settled || run.review.lastReviewedHeadOid !== head || run.review.openBlockers > 0) {
+    const pendingCommentCount = run.review.pendingComments?.length ?? 0;
+    if (!checksPassed || !verifierDone) {
+      run.stage = "verify";
+      run.status = "waiting";
+      run.activeRole = undefined;
+      run.blockerKind = undefined;
+      run.blockerReason = undefined;
+      return;
+    }
+    if (!run.review.settled || run.review.lastReviewedHeadOid !== head || run.review.openBlockers > 0 || pendingCommentCount > 0) {
+      run.stage = "review";
+      run.status = "waiting";
+      run.activeRole = undefined;
+      run.blockerKind = undefined;
+      run.blockerReason = undefined;
       return;
     }
     const seats = run.seats?.commitOid === head
@@ -1511,6 +1719,25 @@ function roundUsd(value: number): number {
   return Math.round(value * 10_000) / 10_000;
 }
 
+function computeSpendSince(runs: readonly FactoryRun[], sinceMs: number): number {
+  let total = 0;
+  for (const run of runs) {
+    let stepTotalAll = 0;
+    let stepTotalSince = 0;
+    for (const step of run.steps) {
+      if (!step.spendUsd || step.spendUsd <= 0) continue;
+      stepTotalAll += step.spendUsd;
+      const stamp = step.completedAt ?? step.startedAt;
+      if (stamp >= sinceMs) {
+        stepTotalSince += step.spendUsd;
+      }
+    }
+    const unattributed = Math.max(0, run.spendUsd - stepTotalAll);
+    total += stepTotalSince + (run.createdAt >= sinceMs ? unattributed : 0);
+  }
+  return roundUsd(total);
+}
+
 const OBSERVE_STEP_LABELS: ReadonlyArray<{ step: FactoryObserveStepKind; label: string }> = [
   { step: "triage_route", label: "Triage route" },
   { step: "start_builder", label: "Start builder" },
@@ -1596,15 +1823,11 @@ export class FactoryAutopilotEngine {
     const windowDays = input.windowDays ?? 9;
     const runs = this.store.listRuns(input.projectKey, 100);
     const startOfDay = startOfUtcDayMs(now);
-    const todaySpendUsd = roundUsd(runs
-      .filter((run) => run.updatedAt >= startOfDay)
-      .reduce((sum, run) => sum + run.spendUsd, 0));
+    const todaySpendUsd = computeSpendSince(runs, startOfDay);
     const activeRunCount = runs.filter((run) => run.status === "active").length;
     const sinceMs = now - windowDays * 24 * 60 * 60 * 1000;
     const observeEntries = this.store.listObserveEntries(input.projectKey, sinceMs, 200);
-    const windowSpendUsd = roundUsd(runs
-      .filter((run) => run.updatedAt >= sinceMs)
-      .reduce((sum, run) => sum + run.spendUsd, 0));
+    const windowSpendUsd = computeSpendSince(runs, sinceMs);
     const observeSummary = summarizeObserveLedger(observeEntries, {
       windowDays,
       spendUsd: windowSpendUsd,
@@ -1648,7 +1871,8 @@ export class FactoryAutopilotEngine {
   }): FactoryAutopilotTransitionResult {
     const now = this.now();
     const sourceKey = `pr:${input.repositoryId}:${input.prNumber}`;
-    const existing = this.store.readRunBySource(input.projectKey, sourceKey);
+    const existing = this.store.readRunBySource(input.projectKey, sourceKey)
+      ?? this.store.listRuns(input.projectKey, 200).find((run) => run.prNumber === input.prNumber);
     const guards = this.computeGuards(input.projectKey, input.guards);
 
     if (!existing) {
@@ -1699,6 +1923,7 @@ export class FactoryAutopilotEngine {
       title: input.title,
       headOid: input.headOid,
       baseOid: input.baseOid,
+      mergeCommitOid: input.mergeCommitOid,
       draft: input.draft,
       firstParty: input.firstParty,
       lifecycle: input.lifecycle,
@@ -1759,9 +1984,7 @@ export class FactoryAutopilotEngine {
     const now = this.now();
     const startOfDay = startOfUtcDayMs(now);
     const runs = this.store.listRuns(projectKey, 100);
-    const todaySpendUsd = roundUsd(runs
-      .filter((run) => run.updatedAt >= startOfDay)
-      .reduce((sum, run) => sum + run.spendUsd, 0));
+    const todaySpendUsd = computeSpendSince(runs, startOfDay);
     const activeRunCount = runs.filter((run) => run.status === "active").length;
     return {
       todaySpendUsd,

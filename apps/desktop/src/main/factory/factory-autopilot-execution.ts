@@ -99,7 +99,15 @@ export function createFactoryAutopilotExecution(
       if (startedSpecs.has(run.id)) return;
       startedSpecs.add(run.id);
       try {
-        await ports.startSpecThread({ run, brief: buildSpecThreadBrief(run) });
+        const started = await ports.startSpecThread({ run, brief: buildSpecThreadBrief(run) });
+        if (started?.threadRef) {
+          engine.applyEvent(run.projectKey, run.id, {
+            kind: "thread_bound",
+            role: "spec",
+            threadRef: started.threadRef,
+            at: now(),
+          });
+        }
       } catch (error) {
         startedSpecs.delete(run.id);
         ports.onError?.("Factory Autopilot failed to start Spec thread", {
@@ -114,7 +122,15 @@ export function createFactoryAutopilotExecution(
       if (startedBuilders.has(run.id)) return;
       startedBuilders.add(run.id);
       try {
-        await ports.admitWorktreeBuilder({ run, brief: buildBuilderBrief(run) });
+        const started = await ports.admitWorktreeBuilder({ run, brief: buildBuilderBrief(run) });
+        if (started?.threadRef) {
+          engine.applyEvent(run.projectKey, run.id, {
+            kind: "thread_bound",
+            role: "builder",
+            threadRef: started.threadRef,
+            at: now(),
+          });
+        }
       } catch (error) {
         startedBuilders.delete(run.id);
         ports.onError?.("Factory Autopilot failed to admit worktree Builder", {
@@ -148,6 +164,14 @@ export function createFactoryAutopilotExecution(
         const builderThreadId = extractThreadId(run.threads.builder);
         if (started && builderThreadId && started.threadId === builderThreadId) {
           throw new Error("Verifier thread must start from fresh context distinct from Builder thread.");
+        }
+        if (started?.threadRef) {
+          engine.applyEvent(run.projectKey, run.id, {
+            kind: "thread_bound",
+            role: "verifier",
+            threadRef: started.threadRef,
+            at: now(),
+          });
         }
       } catch (error) {
         startedVerifiers.delete(verifyKey);

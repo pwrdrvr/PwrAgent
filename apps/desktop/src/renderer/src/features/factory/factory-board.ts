@@ -129,8 +129,20 @@ export function runStatus(run: FactoryRun): FactoryStatus {
   };
 }
 
-function mergePrAndRunStatus(base: FactoryStatus, run: FactoryRun | undefined): FactoryStatus {
+function mergePrAndRunStatus(
+  base: FactoryStatus,
+  pr: FactoryProjectPullRequest,
+  run: FactoryRun | undefined,
+): FactoryStatus {
   if (!run) return base;
+  // A merged PR that was later reverted on main must surface in Needs you.
+  if (pr.lifecycle === "merged" && pr.firstParty && (run.blockerKind === "reverted" || (run.postMerge?.revertCommitOid && run.status === "needs_you"))) {
+    return runStatus(run);
+  }
+  // Draft, fork, closed, or non-reverted merged PRs stay in Waiting.
+  if (!pr.firstParty || pr.lifecycle !== "open" || pr.draft) {
+    return base;
+  }
   if (run.status === "paused" || run.status === "taken_over") {
     return base.lane === "Needs you"
       ? base
@@ -171,12 +183,10 @@ export function factoryRows(
   runs: readonly FactoryRun[] = [],
 ): FactoryRow[] {
   const runsByPr = new Map<number, FactoryRun>();
-  const nonPrRuns: FactoryRun[] = [];
+  const attachedRunIds = new Set<string>();
   for (const run of runs) {
-    if (run.prNumber !== undefined) {
-      if (!runsByPr.has(run.prNumber)) runsByPr.set(run.prNumber, run);
-    } else {
-      nonPrRuns.push(run);
+    if (run.prNumber !== undefined && !runsByPr.has(run.prNumber)) {
+      runsByPr.set(run.prNumber, run);
     }
   }
 
@@ -190,7 +200,8 @@ export function factoryRows(
     if (pr.number === published?.number) return [];
     const observed = evidence.get(pr.number);
     const attachedRun = runsByPr.get(pr.number);
-    const status = mergePrAndRunStatus(prStatus(pr, observed), attachedRun);
+    if (attachedRun) attachedRunIds.add(attachedRun.id);
+    const status = mergePrAndRunStatus(prStatus(pr, observed), pr, attachedRun);
     return [{
       key: `github:${project?.repository.id}:${pr.number}`,
       title: pr.title || `Pull request #${pr.number}`,
@@ -202,13 +213,26 @@ export function factoryRows(
     }];
   });
 
-  for (const run of nonPrRuns) {
+  const attachedLocalRun = published ? runsByPr.get(published.number) : undefined;
+  if (attachedLocalRun) attachedRunIds.add(attachedLocalRun.id);
+
+  // Surface every non-PR run (issues, red_main) PLUS any unattached PR run that
+  // still needs attention, is actively working, or was reverted after merge.
+  for (const run of runs) {
+    if (attachedRunIds.has(run.id)) continue;
+    const isOrphanedPrRun = run.prNumber !== undefined;
+    const mustSurfaceOrphan = run.status === "needs_you"
+      || run.status === "active"
+      || Boolean(run.postMerge?.revertCommitOid);
+    if (isOrphanedPrRun && !mustSurfaceOrphan) continue;
     const status = runStatus(run);
-    const sourceKind = run.source.kind === "red_main"
-      ? "Red main"
-      : run.source.kind === "issue"
-        ? trackingLabel(run.source.workItem)
-        : "Run";
+    const sourceKind = isOrphanedPrRun
+      ? (run.postMerge?.revertCommitOid ? "Reverted on main" : "Pull request")
+      : run.source.kind === "red_main"
+        ? "Red main"
+        : run.source.kind === "issue"
+          ? trackingLabel(run.source.workItem)
+          : "Run";
     rows.push({
       key: `run:${run.id}`,
       title: run.title,
@@ -220,8 +244,7 @@ export function factoryRows(
 
   if (!local) return rows;
   const localStatus = branchStatus(local);
-  const attachedLocalRun = published ? runsByPr.get(published.number) : undefined;
-  let status = published ? mergePrAndRunStatus(prStatus(published, linked), attachedLocalRun) : localStatus;
+  let status = published ? mergePrAndRunStatus(prStatus(published, linked), published, attachedLocalRun) : localStatus;
   const publishedActive = !published || (published.firstParty && published.lifecycle === "open" && !published.draft);
   if (publishedActive && localStatus.lane === "Needs you" && status.lane !== "Needs you") {
     status = localStatus;
@@ -276,7 +299,15 @@ const STAGE_KEY_TO_LABEL: Record<FactoryRun["stage"], FactoryStage> = {
 export function factoryTrack(row: FactoryRow): FactoryTrack {
   const { pr, branch, evidence, run } = row;
   if (pr?.lifecycle === "merged" && pr.firstParty) {
-    return { Triage: "done", Spec: "done", Build: "done", Verify: "done", Review: "done", Land: "done" };
+    const reverted = row.lane === "Needs you" || run?.blockerKind === "reverted";
+    return {
+      Triage: "done",
+      Spec: "done",
+      Build: "done",
+      Verify: "done",
+      Review: "done",
+      Land: reverted ? "blocked" : "done",
+    };
   }
 
   if (!pr && !branch && run) {

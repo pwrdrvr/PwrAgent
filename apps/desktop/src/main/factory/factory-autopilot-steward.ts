@@ -82,7 +82,15 @@ export function createFactoryAutopilotSteward(
       startedReviews.add(dedupKey);
       const scope = buildManagedReviewScope(run, effect.headOid, effect.round);
       try {
-        await ports.startPinnedReview({ run, scope });
+        const started = await ports.startPinnedReview({ run, scope });
+        if (started?.threadRef) {
+          engine.applyEvent(run.projectKey, run.id, {
+            kind: "thread_bound",
+            role: "reviewer",
+            threadRef: started.threadRef,
+            at: now(),
+          });
+        }
       } catch (error) {
         startedReviews.delete(dedupKey);
         ports.onError?.("Factory Autopilot failed to start pinned managed review", {
@@ -109,7 +117,7 @@ export function createFactoryAutopilotSteward(
         comments: effect.comments,
       });
       try {
-        await ports.dispatchStewardFix({
+        const started = await ports.dispatchStewardFix({
           run,
           headOid: effect.headOid,
           round: effect.round,
@@ -117,6 +125,14 @@ export function createFactoryAutopilotSteward(
           findings: effect.findings,
           comments: effect.comments,
         });
+        if (started?.threadRef) {
+          engine.applyEvent(run.projectKey, run.id, {
+            kind: "thread_bound",
+            role: "steward",
+            threadRef: started.threadRef,
+            at: now(),
+          });
+        }
       } catch (error) {
         startedFixes.delete(dedupKey);
         ports.onError?.("Factory Autopilot failed to dispatch Steward auto-fix", {

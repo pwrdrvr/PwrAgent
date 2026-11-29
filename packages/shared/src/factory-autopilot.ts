@@ -271,6 +271,7 @@ export type FactoryRunBlockerKind =
   | "forge_paused"
   | "head_moved"
   | "verifier_failed"
+  | "enqueue_failed"
   | "reverted";
 
 export interface FactoryPostMergeState {

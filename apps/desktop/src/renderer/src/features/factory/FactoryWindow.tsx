@@ -221,6 +221,9 @@ function FactoryBoard(props: {
   const [autopilotSnapshot, setAutopilotSnapshot] = useState<FactoryAutopilotProjectSnapshot>();
   const [autopilotBusy, setAutopilotBusy] = useState(false);
   const [autopilotError, setAutopilotError] = useState<string>();
+  const [autopilotRefreshNonce, setAutopilotRefreshNonce] = useState(0);
+  const activeProjectKeyRef = useRef(projectKey);
+  activeProjectKeyRef.current = projectKey;
   const project = props.projects.find((candidate) => candidate.key === projectKey);
   const scope = useMemo(() => project?.origin ? { projectKey: project.key, repository: project.origin.repository } : undefined, [project]);
   const label = props.projects.find((candidate) => candidate.key === reads.board?.scope.projectKey)?.label;
@@ -238,43 +241,49 @@ function FactoryBoard(props: {
   const { autopilot, onAutopilotSnapshot } = props;
   const projectOriginRepo = project?.origin ? `${project.origin.owner}/${project.origin.repository}` : undefined;
 
-  useEffect(() => {
-    onAutopilotSnapshot(autopilotSnapshot);
-  }, [autopilotSnapshot, onAutopilotSnapshot]);
+  const matchedAutopilotSnapshot = autopilotSnapshot && projectKey && autopilotSnapshot.projectKey === projectKey
+    ? autopilotSnapshot
+    : undefined;
 
-  // Load read-only Autopilot policy & runs when a project is selected.
+  useEffect(() => {
+    onAutopilotSnapshot(matchedAutopilotSnapshot);
+  }, [matchedAutopilotSnapshot, onAutopilotSnapshot]);
+
+  // Load read-only Autopilot policy & runs when a project is selected or refreshed.
   useEffect(() => {
     if (!autopilot || !projectKey) {
       setAutopilotSnapshot(undefined);
       return;
     }
     let active = true;
+    const requestedKey = projectKey;
     void autopilot({
       action: "snapshot",
-      projectKey,
+      projectKey: requestedKey,
       repository: projectOriginRepo,
     }).then(
       (result) => {
-        if (!active) return;
+        if (!active || activeProjectKeyRef.current !== requestedKey) return;
         setAutopilotSnapshot(result as FactoryAutopilotProjectSnapshot);
         setAutopilotError(undefined);
       },
       () => {
-        if (!active) return;
+        if (!active || activeProjectKeyRef.current !== requestedKey) return;
         setAutopilotSnapshot(undefined);
       },
     );
     return () => { active = false; };
-  }, [autopilot, projectKey, projectOriginRepo]);
+  }, [autopilot, projectKey, projectOriginRepo, autopilotRefreshNonce]);
 
   // Attach/update runs for PRs already read in board inventory (zero extra GitHub GraphQL queries).
   const inventory = board?.inventory;
   useEffect(() => {
     if (!autopilot || !inventory || !inventory.repository.id || !projectKey || inventory.projectKey !== projectKey) return;
-    const syncKey = `${inventory.projectKey}:${inventory.repository.id}:${inventory.authority.observedAt}:${inventory.pullRequests.length}`;
+    const syncKey = `${inventory.projectKey}:${inventory.repository.id}:${inventory.authority.observedAt}:${inventory.pullRequests.length}:${autopilotRefreshNonce}`;
     if (syncedInventoryAt.current === syncKey) return;
     syncedInventoryAt.current = syncKey;
     let active = true;
+    const requestedKey = projectKey;
     const pullRequests: FactoryAutopilotSyncPrInput[] = inventory.pullRequests
       .filter((pr) => pr.firstParty)
       .map((pr) => ({
@@ -291,22 +300,25 @@ function FactoryBoard(props: {
       }));
     void autopilot({
       action: "sync_inventory",
-      projectKey,
+      projectKey: requestedKey,
       repository: `${inventory.repository.owner}/${inventory.repository.name}`,
       repositoryId: inventory.repository.id,
       pullRequests,
     }).then(
       (result) => {
-        if (!active) return;
+        if (!active || activeProjectKeyRef.current !== requestedKey) return;
         setAutopilotSnapshot(result as FactoryAutopilotProjectSnapshot);
         setAutopilotError(undefined);
       },
       () => {
-        // Non-fatal if profile does not hold lease or autopilot unavailable.
+        // Allow retry on next refresh if the profile was handing off lease or transiently failed.
+        if (syncedInventoryAt.current === syncKey) {
+          syncedInventoryAt.current = undefined;
+        }
       },
     );
     return () => { active = false; };
-  }, [autopilot, inventory, projectKey]);
+  }, [autopilot, inventory, projectKey, autopilotRefreshNonce]);
 
   useEffect(() => {
     // Offline, wait: the read starts when the network returns, as a choice would.
@@ -382,20 +394,27 @@ function FactoryBoard(props: {
 
   const runAutopilotAction = useCallback(async (cmd: FactoryAutopilotCommand) => {
     if (!autopilot || !projectKey) return;
+    const requestedKey = projectKey;
     setAutopilotBusy(true);
     setAutopilotError(undefined);
     try {
       await autopilot(cmd);
       const next = await autopilot({
         action: "snapshot",
-        projectKey,
+        projectKey: requestedKey,
         repository: projectOriginRepo,
       });
-      setAutopilotSnapshot(next as FactoryAutopilotProjectSnapshot);
+      if (activeProjectKeyRef.current === requestedKey) {
+        setAutopilotSnapshot(next as FactoryAutopilotProjectSnapshot);
+      }
     } catch (err) {
-      setAutopilotError(err instanceof Error ? err.message : "Could not update Autopilot run.");
+      if (activeProjectKeyRef.current === requestedKey) {
+        setAutopilotError(err instanceof Error ? err.message : "Could not update Autopilot run.");
+      }
     } finally {
-      setAutopilotBusy(false);
+      if (activeProjectKeyRef.current === requestedKey) {
+        setAutopilotBusy(false);
+      }
     }
   }, [autopilot, projectKey, projectOriginRepo]);
 
@@ -410,6 +429,8 @@ function FactoryBoard(props: {
             adding={props.adding}
             onSelect={selectProject}
             onRefresh={() => {
+              syncedInventoryAt.current = undefined;
+              setAutopilotRefreshNonce((n) => n + 1);
               if (scope) void readScope(scope, undefined, true);
             }} />
         </div>
@@ -435,8 +456,22 @@ function FactoryBoard(props: {
       {autopilotError ? <p className="factory-banner" role="alert">{autopilotError}</p> : null}
       {pending ? <p className="factory-banner" role="status">Reading Factory evidence…</p> : null}
 
-      {props.showPolicy && autopilotSnapshot ? (
-        <FactoryPolicyPanel snapshot={autopilotSnapshot} onBack={() => props.onTogglePolicy(false)} />
+      {props.showPolicy ? (
+        matchedAutopilotSnapshot ? (
+          <FactoryPolicyPanel snapshot={matchedAutopilotSnapshot} onBack={() => props.onTogglePolicy(false)} />
+        ) : (
+          <section className="factory-policy-panel" aria-label="Policy and observe ledger">
+            <div className="factory-policy-header">
+              <div>
+                <h2>Autopilot policy &amp; observe ledger</h2>
+                <p className="factory-context">Loading project policy…</p>
+              </div>
+              <button className="button button--secondary" type="button" onClick={() => props.onTogglePolicy(false)}>
+                Back to board
+              </button>
+            </div>
+          </section>
+        )
       ) : (
         <div className="factory-workspace">
           <section className="factory-queue" aria-label="Outcomes" tabIndex={-1} ref={queueRef} onKeyDown={moveRowFocus}>
@@ -520,6 +555,9 @@ function FactoryBoard(props: {
 
   function selectProject(next: FactoryProjectOption) {
     setProjectKey(next.key);
+    setAutopilotSnapshot(undefined);
+    setAutopilotError(undefined);
+    syncedInventoryAt.current = undefined;
     setRecents(recordFactoryRecent(next.key));
     setSelection(undefined);
     setFilter("All");

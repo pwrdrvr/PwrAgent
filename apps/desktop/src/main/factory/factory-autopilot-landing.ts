@@ -122,7 +122,20 @@ export function createFactoryAutopilotLanding(
 
       if (ports.readGuards) {
         const guards = await ports.readGuards(run);
-        if (guards.forgeAutomationPaused || guards.handsOff || guards.mergeHeld) continue;
+        if (guards.forgeAutomationPaused || guards.handsOff || guards.mergeHeld) {
+          const reason = guards.forgeAutomationPaused
+            ? "Forge Automation is paused for this project"
+            : guards.handsOff
+              ? "Hands-off rule prevents automatic enqueue"
+              : "Active merge hold prevents enqueue";
+          engine.applyEvent(run.projectKey, run.id, {
+            kind: "enqueue_failed",
+            headOid: effect.headOid,
+            reason,
+            at: now(),
+          }, guards);
+          continue;
+        }
       }
 
       const key = `${run.id}:${effect.headOid}`;
@@ -138,18 +151,32 @@ export function createFactoryAutopilotLanding(
         });
         if (result.status === "blocked") {
           enqueuedHeads.delete(key);
+          const reason = result.reason || "GitHub merge queue rejected automatic enqueue";
+          engine.applyEvent(run.projectKey, run.id, {
+            kind: "enqueue_failed",
+            headOid: effect.headOid,
+            reason,
+            at: now(),
+          });
           ports.onError?.("Factory Autopilot enqueue blocked by forge", {
             runId: run.id,
             prNumber: effect.prNumber,
-            reason: result.reason,
+            reason,
           });
         }
       } catch (error) {
         enqueuedHeads.delete(key);
+        const reason = error instanceof Error ? error.message : String(error);
+        engine.applyEvent(run.projectKey, run.id, {
+          kind: "enqueue_failed",
+          headOid: effect.headOid,
+          reason,
+          at: now(),
+        });
         ports.onError?.("Factory Autopilot enqueue failed", {
           runId: run.id,
           prNumber: effect.prNumber,
-          error: error instanceof Error ? error.message : String(error),
+          error: reason,
         });
       }
     }
