@@ -2411,10 +2411,13 @@ export class DesktopSettingsService {
   ): DesktopCodexDiscoverySnapshot {
     const codexDiscoveryCommand = this.resolveActiveCodexCommand(config);
     const provider = this.configStore.read("providers").codex;
-    let codexDiscovery = this.codexDiscoveryCoordinator.peek?.(
-      codexDiscoveryCommand,
-    ) ?? codexDiscoveryFromProvider(
-      this.rejectedStartupCachedCommand ? { ...provider, lastKnownGood: undefined } : provider,
+    let codexDiscovery = applyOpenAiCodexFallback(
+      this.codexDiscoveryCoordinator.peek?.(
+        codexDiscoveryCommand,
+      ) ?? codexDiscoveryFromProvider(
+        this.rejectedStartupCachedCommand ? { ...provider, lastKnownGood: undefined } : provider,
+      ),
+      this.openAiCodexRuntime,
     );
     // Startup discovery may find the next launch's executable while this
     // process retains its current one. "Using" must describe that selection.
@@ -3815,6 +3818,19 @@ export class DesktopSettingsService {
     throw new Error(
       "Codex discovery has not selected an executable. Select Check again under Setup in Settings → Codex.",
     );
+  }
+
+  /**
+   * The currently selected Codex executable and version, without probing.
+   */
+  readSelectedCodexSelection(): { command?: string; version?: string } {
+    const selected = this.readSelectedCodexCommand();
+    return selected
+      ? {
+          command: selected.command,
+          ...(selected.version ? { version: selected.version } : {}),
+        }
+      : {};
   }
 
   /**

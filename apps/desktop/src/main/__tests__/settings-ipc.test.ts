@@ -27,7 +27,10 @@ const stateDbs: Array<ReturnType<typeof openInMemoryStateDb>> = [];
 const disposeDesktopBackendRegistryMock = vi.fn(async () => undefined);
 const listThreadsMock = vi.fn(async () => [] as unknown[]);
 const refreshCodexAfterAuthenticationMock = vi.fn(async () => undefined);
-const listBackendsMock = vi.fn(async () => ({ backends: [], fetchedAt: 1 }));
+const listBackendsMock = vi.fn(async (): Promise<{
+  backends: Array<Record<string, unknown>>;
+  fetchedAt: number;
+}> => ({ backends: [], fetchedAt: 1 }));
 const invalidateAcpBackendDiscoveryMock = vi.fn();
 const invalidateProviderRuntimeSelectionsMock = vi.fn();
 const refreshManagedAntigravityCatalogMock = vi.fn();
@@ -3418,6 +3421,129 @@ describe("settings ipc", () => {
       await new Promise((resolve) => setImmediate(resolve));
       expect(listThreadsMock).toHaveBeenCalledTimes(2);
       expect(listBackendsMock).toHaveBeenCalledTimes(2);
+    });
+  });
+
+  describe("refreshCodexDiscovery runtime invalidation", () => {
+    async function setupCodexDiscoveryHandler(params: {
+      before?: { command?: string; version?: string };
+      after?: { command: string; version: string };
+    }) {
+      const tempRoot = fs.mkdtempSync(
+        path.join(os.tmpdir(), "pwragent-codex-refresh-ipc-"),
+      );
+      tempRoots.push(tempRoot);
+      const service = new DesktopSettingsService({
+        configPath: path.join(tempRoot, "config.toml"),
+        env: {},
+        secretStore: new MemoryDesktopSecretStore(),
+      });
+      const base = await service.readSettingsProjection();
+      vi.spyOn(service, "readSelectedCodexSelection").mockReturnValue(
+        params.before ?? {},
+      );
+      vi.spyOn(service, "refreshCodexDiscovery").mockResolvedValue({
+        ...base,
+        models: {
+          ...base.models,
+          codex: {
+            ...base.models.codex,
+            discovery: params.after
+              ? {
+                  selectedCommand: params.after.command,
+                  candidates: [{
+                    command: params.after.command,
+                    source: "path",
+                    executable: true,
+                    selected: true,
+                    version: params.after.version,
+                  }],
+                }
+              : { candidates: [] },
+          },
+        },
+      });
+      const { registerSettingsIpcHandlers } = await import("../shell/ipc/settings");
+      const { SETTINGS_REFRESH_CODEX_DISCOVERY_CHANNEL } = await import("../../shared/ipc");
+      registerSettingsIpcHandlers(service);
+      invalidateProviderRuntimeSelectionsMock.mockClear();
+      return { channel: SETTINGS_REFRESH_CODEX_DISCOVERY_CHANNEL };
+    }
+
+    it("invalidates Codex runtime when installOpenAiCodex or discovery selects a new binary or version", async () => {
+      const { channel } = await setupCodexDiscoveryHandler({
+        before: { command: "/opt/homebrew/bin/codex", version: "0.150.0" },
+        after: {
+          command: "/Users/me/.pwragent/runtimes/openai-codex/0.165.0/bin/codex",
+          version: "0.165.0",
+        },
+      });
+
+      await handlers.get(channel)?.({}, {
+        discoveryIntent: "setup-user-action",
+        installOpenAiCodex: true,
+      });
+
+      expect(invalidateProviderRuntimeSelectionsMock).toHaveBeenCalledTimes(1);
+      expect(invalidateProviderRuntimeSelectionsMock).toHaveBeenCalledWith({
+        acp: false,
+        codex: true,
+      });
+    });
+
+    it("invalidates Codex runtime when discovery detects a newer version at the same path", async () => {
+      const { channel } = await setupCodexDiscoveryHandler({
+        before: { command: "/opt/homebrew/bin/codex", version: "0.150.0" },
+        after: { command: "/opt/homebrew/bin/codex", version: "0.165.0" },
+      });
+
+      await handlers.get(channel)?.({}, {
+        discoveryIntent: "setup-user-action",
+      });
+
+      expect(invalidateProviderRuntimeSelectionsMock).toHaveBeenCalledTimes(1);
+      expect(invalidateProviderRuntimeSelectionsMock).toHaveBeenCalledWith({
+        acp: false,
+        codex: true,
+      });
+    });
+
+    it("does not clear a cached unavailable Codex summary when the binary and version are unchanged", async () => {
+      const { channel } = await setupCodexDiscoveryHandler({
+        before: { command: "/opt/homebrew/bin/codex", version: "0.165.0" },
+        after: { command: "/opt/homebrew/bin/codex", version: "0.165.0" },
+      });
+      listBackendsMock.mockResolvedValueOnce({
+        backends: [{
+          kind: "codex",
+          available: false,
+          unavailableReason: "Codex app-server exited.",
+        }],
+        fetchedAt: 1,
+      });
+
+      await handlers.get(channel)?.({}, {
+        discoveryIntent: "setup-user-action",
+      });
+
+      expect(invalidateProviderRuntimeSelectionsMock).not.toHaveBeenCalled();
+    });
+
+    it("does not disturb a healthy unchanged Codex runtime on refresh", async () => {
+      const { channel } = await setupCodexDiscoveryHandler({
+        before: { command: "/opt/homebrew/bin/codex", version: "0.165.0" },
+        after: { command: "/opt/homebrew/bin/codex", version: "0.165.0" },
+      });
+      listBackendsMock.mockResolvedValueOnce({
+        backends: [{ kind: "codex", available: true }],
+        fetchedAt: 1,
+      });
+
+      await handlers.get(channel)?.({}, {
+        discoveryIntent: "setup-user-action",
+      });
+
+      expect(invalidateProviderRuntimeSelectionsMock).not.toHaveBeenCalled();
     });
   });
 });

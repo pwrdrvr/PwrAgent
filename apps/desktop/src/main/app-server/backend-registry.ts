@@ -20162,6 +20162,7 @@ export class DesktopBackendRegistry {
   ): Promise<BackendSummary> {
     assertProviderDiscoveryPermit(permit);
     const previousSummary = this.readCodexBackendSummary();
+    const hadVerifiedHealthySummary = this.codexBackendSummary?.available === true;
     const backendGeneration = this.codexBackendGeneration;
     const providerRevision = this.codexModelProviderRevision;
     const accountRevision = this.codexAccountRevision;
@@ -20215,7 +20216,10 @@ export class DesktopBackendRegistry {
           ? defaultModelsResult.reason.message
           : String(defaultModelsResult.reason)
         : "";
-    if (previousSummary.available && (!available || modelRefreshError)) {
+    if (
+      previousSummary.available
+      && ((hadVerifiedHealthySummary && !available) || (available && modelRefreshError))
+    ) {
       // A force refresh can fail because a healthy binary was temporarily
       // unavailable or model listing failed. Keep the current/durable summary
       // and reject so Settings surfaces the attempt without caching a sticky
@@ -20297,6 +20301,14 @@ export class DesktopBackendRegistry {
       unavailableReason: available ? undefined : unavailableReason || "Codex unavailable",
     };
     this.codexBackendSummary = summary;
+    if (previousSummary.available && !available) {
+      // First handshake on a newly selected or startup `lastKnownGood` binary
+      // failed. We cached `available: false` above so cached reads (Settings,
+      // Guided Setup Review) never report a broken runtime as Ready, and we
+      // still reject so startup refresh marks itself degraded and Settings
+      // surfaces the failure.
+      throw new Error(unavailableReason || "Codex unavailable");
+    }
     if (discoveredRateLimits?.length) {
       // Readings that landed during discovery (rolling updates, a quota
       // refresh) may be newer than this read; the store orders them.

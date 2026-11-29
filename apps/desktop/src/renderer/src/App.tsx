@@ -185,7 +185,10 @@ import { usePendingComposerInsert } from "./features/composer/usePendingComposer
 import { useRecoverableState, useRecoverableComposerDraftStore } from "./lib/RendererRecoveryState";
 import { readBootstrapLayoutPreferences } from "./lib/layout-preferences";
 import { useAppearance, type AppearanceController } from "./lib/useAppearance";
-import { useBackendSummaries } from "./lib/useBackendSummaries";
+import {
+  BACKEND_SUMMARIES_REFRESH_EVENT,
+  useBackendSummaries,
+} from "./lib/useBackendSummaries";
 import { useSidebarOwnerBackends } from "./lib/useSidebarOwnerBackends";
 import { useDesktopApi, type DesktopApi } from "./lib/desktop-api";
 import { remoteApplicationInstanceIdFor, useDesktopApplications } from "./lib/useDesktopApplications";
@@ -5253,7 +5256,10 @@ function DesktopAppShell(props: {
                       connect: true,
                     });
                     await settings.refresh();
+                  } else if (onboardingOpen === "replay") {
+                    await settings.refresh();
                   }
+                  window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
                   setOnboardingOpen(null);
                 }}
                 onDismiss={(persistCompleted) => {
