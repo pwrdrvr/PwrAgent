@@ -415,7 +415,10 @@ export function MessagingSurfacePicker(props: {
             top: position.top,
             left: position.left,
             width: position.width,
-            maxHeight: position.maxHeight,
+            // `height`, not `maxHeight`: a flipped panel is pinned by its
+            // bottom edge, so a panel that shrank to its filtered rows moved
+            // the search field on every keystroke. The list fills the rest.
+            height: position.maxHeight,
             // A flipped panel is pinned by its BOTTOM edge to the gap above the
             // trigger, so it grows upward as rows are added. `placePanel`
             // decided this from the rect it measured — recomputing it here

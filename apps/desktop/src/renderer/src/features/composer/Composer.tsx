@@ -2737,7 +2737,7 @@ function ComposerThreadOptionsMenu(props: {
   );
 }
 
-type LaunchpadBranchOption = {
+export type LaunchpadBranchOption = {
   name: string;
   /** Last commit time on the branch tip, in unix seconds. */
   lastCommitAt?: number;
@@ -2770,7 +2770,7 @@ type LaunchpadBranchOption = {
  * `role="listbox"` of `role="option"` rows — so existing tests and e2e specs
  * keep targeting it the same way.
  */
-function BranchPicker(props: {
+export function BranchPicker(props: {
   ariaLabel: string;
   className?: string;
   disabled?: boolean;
@@ -3039,7 +3039,7 @@ function BranchPicker(props: {
   );
 }
 
-function ReviewBranchPicker(props: {
+export function ReviewBranchPicker(props: {
   ariaLabel: string;
   onChange: (value: string) => void;
   options: LaunchpadBranchOption[];

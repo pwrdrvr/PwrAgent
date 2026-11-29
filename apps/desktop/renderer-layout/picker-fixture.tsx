@@ -1,0 +1,93 @@
+import { useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import "../src/renderer/src/styles/app.css";
+import {
+  BranchPicker,
+  ReviewBranchPicker,
+  type LaunchpadBranchOption,
+} from "../src/renderer/src/features/composer/Composer";
+import { ReactionPicker } from "../src/renderer/src/features/navigation/ReactionPicker";
+
+// Real branch names in the shapes that resized the panel: one long enough to
+// set its width, short ones that do not, and remote-tracking twins.
+const now = Math.floor(Date.now() / 1000);
+const names = [
+  "main",
+  "feat/grok-official-acp-managed-sessions-and-auth",
+  "origin/feat/grok-official-acp-managed-sessions-and-auth",
+  "feat/acp-protocol-coverage-and-replay",
+  "origin/feat/acp-protocol-coverage-and-replay",
+  "fix/sync-pending-spinners",
+  "origin/fix/sync-pending-spinners",
+  "feat/sidebar-snooze",
+  "origin/feat/sidebar-snooze",
+  "feat/automatic-token-miser-per-command",
+  "test/transcript-scroll-detach-base",
+  "docs/x",
+  "wip",
+];
+const options: LaunchpadBranchOption[] = names.map((name, index) => ({
+  name,
+  lastCommitAt: now - index * 3_600,
+  current: name === "main",
+  isDefault: name === "main",
+  inUse: index % 2 === 1,
+}));
+
+function Fixture() {
+  const [branch, setBranch] = useState("main");
+  const [reviewBase, setReviewBase] = useState("main");
+  const [dialogBranch, setDialogBranch] = useState("main");
+  const [reactionsOpen, setReactionsOpen] = useState(false);
+  const reactionAnchor = useRef<HTMLButtonElement>(null);
+  return (
+    // Every picker opens upward from a row 1100px down a 1600px viewport, as
+    // the composer's do; the reaction anchor sits near the bottom edge so its
+    // picker has to open above it, the placement that moved as it shrank.
+    <div style={{ display: "flex", gap: 20, alignItems: "flex-start", padding: "1100px 20px 0", minHeight: 1600, boxSizing: "border-box", background: "var(--bg-app)" }}>
+      {/* The composer variant: right-anchored, opening upward from the chip. */}
+      <div data-fixture="composer" style={{ position: "relative", display: "flex", justifyContent: "flex-end", width: 480 }}>
+        <BranchPicker
+          ariaLabel="Base branch"
+          options={options}
+          projectLabel="PwrAgnt"
+          value={branch}
+          onChange={setBranch}
+        />
+      </div>
+      <div data-fixture="dialog" style={{ position: "relative", width: 380 }}>
+        <BranchPicker
+          ariaLabel="Leave current checkout on"
+          className="branch-picker--dialog"
+          options={options}
+          value={dialogBranch}
+          onChange={setDialogBranch}
+        />
+      </div>
+      <div data-fixture="review" style={{ position: "relative", width: 480 }}>
+        <ReviewBranchPicker
+          ariaLabel="Review base branch"
+          options={options}
+          value={reviewBase}
+          onChange={setReviewBase}
+        />
+      </div>
+      <div data-fixture="reaction" style={{ marginTop: 360 }}>
+        <button ref={reactionAnchor} type="button" onClick={() => setReactionsOpen(true)}>
+          Add reaction
+        </button>
+        <ReactionPicker
+          anchorRef={reactionAnchor}
+          current={[]}
+          open={reactionsOpen}
+          onDismiss={() => setReactionsOpen(false)}
+          onSelect={() => undefined}
+        />
+      </div>
+    </div>
+  );
+}
+
+document.documentElement.dataset.theme = "dark";
+createRoot(document.getElementById("root")!).render(<Fixture />);
+document.body.dataset.fixtureReady = "true";

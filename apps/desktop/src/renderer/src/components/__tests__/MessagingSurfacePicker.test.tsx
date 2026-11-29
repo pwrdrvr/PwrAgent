@@ -135,7 +135,7 @@ describe("MessagingSurfacePicker", () => {
     // in flow. (`position: fixed` itself comes from app.css, which jsdom does
     // not load, so the inline placement is what is observable here.)
     expect(panel.style.width).not.toBe("");
-    expect(panel.style.maxHeight).not.toBe("");
+    expect(panel.style.height).not.toBe("");
     expect(trigger).toHaveAttribute("aria-expanded", "true");
 
     // The trigger stays put and closes what it opened.
