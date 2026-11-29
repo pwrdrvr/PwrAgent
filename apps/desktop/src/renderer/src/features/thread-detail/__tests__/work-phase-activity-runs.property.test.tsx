@@ -7,6 +7,7 @@ import type {
   AppServerThreadEntry,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { TranscriptWorkPhaseGroup } from "../TranscriptWorkPhaseGroup";
+import { formatActivityText } from "../activity-path-display";
 import {
   buildWorkPhaseDisplayItems,
   isRunnableToolActivity,
@@ -136,7 +137,8 @@ describe("work group activity runs", () => {
             ...container.querySelectorAll(".transcript-activity__detail-label"),
           ].map((element) => element.textContent);
           const expectedLabels = activities.flatMap((entry) =>
-            entry.details.map((detail) => detail.label));
+            entry.details.map((detail) =>
+              formatActivityText(detail.label, [detail], undefined)));
           // In transcript order, each exactly once.
           expect(rowLabels).toEqual(expectedLabels);
         } finally {

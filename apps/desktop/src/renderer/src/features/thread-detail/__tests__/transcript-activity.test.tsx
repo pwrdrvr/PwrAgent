@@ -219,8 +219,12 @@ describe("TranscriptActivity", () => {
 
     fireEvent.click(toggle);
 
-    expect(screen.getByText(label)).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "Copy invocation" })).toBeInTheDocument();
+    expect(screen.getByTitle(absolutePath)).toHaveTextContent(
+      "apps/desktop/src/main/acp/acp-runtime-capabilities.ts",
+    );
+    expect(screen.getByText("Read 80 lines")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Copy output" })).toBeInTheDocument();
+    expect(screen.queryByText("Shell")).not.toBeInTheDocument();
   });
 
   it("relativizes a slash-stripped worktree path in both the header and expanded detail", () => {
@@ -228,7 +232,7 @@ describe("TranscriptActivity", () => {
     const absolutePath = `${worktreeRoot}/docs/local-cpu-checkout.md`;
     const slashlessLabel = `File ${absolutePath.slice(1)}`;
 
-    render(
+    const { container } = render(
       <TranscriptActivity
         directoryPaths={[
           "/Users/fixture-user/pwrdrvr/PwrAgnt",
@@ -255,7 +259,15 @@ describe("TranscriptActivity", () => {
 
     fireEvent.click(toggle);
 
-    expect(screen.getAllByText("File docs/local-cpu-checkout.md")).toHaveLength(2);
+    const labels = [
+      ...container.querySelectorAll(
+        ".transcript-activity__label, .transcript-activity__detail-label",
+      ),
+    ].map((element) => element.textContent);
+    expect(labels).toEqual([
+      "File docs/local-cpu-checkout.md",
+      "File docs/local-cpu-checkout.md",
+    ]);
   });
 
   it("formats nested detail labels while keeping outside paths absolute", () => {

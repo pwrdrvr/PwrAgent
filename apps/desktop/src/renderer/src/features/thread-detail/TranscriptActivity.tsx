@@ -14,7 +14,11 @@ import type {
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { ThreadLinkSource } from "../../lib/thread-links";
 import { formatBrowserUrlDisplay } from "@pwragent/shared/codex-browser-use";
-import { formatActivityText } from "./activity-path-display";
+import {
+  formatActivityText,
+  parseActivityPathLabel,
+  type ActivityPathLabelParts,
+} from "./activity-path-display";
 import { buildBrowserUsePresentation } from "./codex-browser-completion";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 import {
@@ -61,6 +65,11 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
   const activityCopyText = buildActivityCopyText(entry);
   const displaySummary = formatActivityText(
     entry.summary,
+    entry.details,
+    props.directoryPaths,
+  );
+  const summaryPathParts = parseActivityPathLabel(
+    displaySummary,
     entry.details,
     props.directoryPaths,
   );
@@ -165,7 +174,11 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
               onClick={toggleExpanded}
             >
               <span className="transcript-activity__chevron" aria-hidden="true" />
-              <span className="transcript-activity__label">{displaySummary}</span>
+              <ActivityLabelText
+                className="transcript-activity__label"
+                parts={summaryPathParts}
+                text={displaySummary}
+              />
             </button>
             <span className="transcript-activity__header-actions">
               <TranscriptCopyButton
@@ -189,7 +202,11 @@ export const TranscriptActivity = memo(function TranscriptActivity(props: Transc
           </>
         ) : (
           <>
-            <span className="transcript-activity__label">{displaySummary}</span>
+            <ActivityLabelText
+              className="transcript-activity__label"
+              parts={summaryPathParts}
+              text={displaySummary}
+            />
             <span className="transcript-activity__header-actions">
               <TranscriptCopyButton
                 className="transcript-copy-button--activity"
@@ -392,6 +409,11 @@ function TranscriptActivityDetailRow(props: {
     [detail],
     props.directoryPaths,
   );
+  const detailPathParts = parseActivityPathLabel(
+    displayLabel,
+    [detail],
+    props.directoryPaths,
+  );
   const markdownContent =
     markdown && !hasNestedDetails ? (
       <ThreadMarkdown
@@ -415,7 +437,11 @@ function TranscriptActivityDetailRow(props: {
       {displayLabel}
     </a>
   ) : (
-    <span className="transcript-activity__detail-label">{displayLabel}</span>
+    <ActivityLabelText
+      className="transcript-activity__detail-label"
+      parts={detailPathParts}
+      text={displayLabel}
+    />
   );
 
   return (
@@ -494,6 +520,32 @@ function TranscriptActivityDetailRow(props: {
         </div>
       ) : null}
     </li>
+  );
+}
+
+function ActivityLabelText(props: {
+  className: string;
+  parts: ActivityPathLabelParts | undefined;
+  text: string;
+}) {
+  if (!props.parts) {
+    return <span className={props.className}>{props.text}</span>;
+  }
+  const { verb, dirPrefix, fileName, fullPath, suffix } = props.parts;
+  return (
+    <span className={props.className} title={fullPath}>
+      <span className="transcript-activity__verb">{verb}</span>
+      {" "}
+      <span className="transcript-activity__path">
+        {dirPrefix ? (
+          <span className="transcript-activity__path-dir">{dirPrefix}</span>
+        ) : null}
+        <span className="transcript-activity__path-name">{fileName}</span>
+      </span>
+      {suffix ? (
+        <span className="transcript-activity__suffix">{suffix}</span>
+      ) : null}
+    </span>
   );
 }
 

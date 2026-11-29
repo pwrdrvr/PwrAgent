@@ -266,7 +266,8 @@ describe("buildTranscriptRenderItems", () => {
         type: "workPhaseGroup",
         activeStartedAt: 1_000,
         id: "work:turn-1:active",
-        collapsible: false,
+        collapsible: true,
+        defaultExpanded: true,
         entries: [activity],
         label: "Working for 1m 01s",
       },
@@ -298,7 +299,8 @@ describe("buildTranscriptRenderItems", () => {
         type: "workPhaseGroup",
         activeStartedAt: 1_000,
         id: "work:turn-1:active",
-        collapsible: false,
+        collapsible: true,
+        defaultExpanded: true,
         entries: [activity],
         label: "Working for 1m 01s",
       },
@@ -348,7 +350,8 @@ describe("buildTranscriptRenderItems", () => {
         type: "workPhaseGroup",
         activeStartedAt: 1_000,
         id: "work:turn-2:active",
-        collapsible: false,
+        collapsible: true,
+        defaultExpanded: true,
         entries: [activeActivity],
         label: "Working for 1m 01s",
       },
@@ -751,11 +754,73 @@ describe("buildTranscriptRenderItems", () => {
         type: "workPhaseGroup",
         activeStartedAt: 1_000,
         id: "work:turn-1:active",
-        collapsible: false,
+        collapsible: true,
+        defaultExpanded: true,
         entries: [secondActivity],
         label: "Working for 1m 01s",
       },
     ]);
+  });
+
+  it("folds runs of 2+ concrete work entries before an interim message during an active turn", () => {
+    const turn = {
+      id: "turn-1",
+      status: "in_progress" as const,
+      startedAt: 1_000,
+    };
+    const readA: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "read-1",
+      summary: "Read factory-ipc.ts",
+      details: [{ id: "d1", kind: "read", label: "Read factory-ipc.ts", path: "/repo/factory-ipc.ts" }],
+      turn,
+    };
+    const readB: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "read-2",
+      summary: "Read FactoryWindow.tsx",
+      details: [{ id: "d2", kind: "read", label: "Read FactoryWindow.tsx", path: "/repo/FactoryWindow.tsx" }],
+      turn,
+    };
+    const interim = reply("m1", "Examining IPC definitions.", turn, "final");
+    const readC: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "read-3",
+      summary: "Read package.json",
+      details: [{ id: "d3", kind: "read", label: "Read package.json", path: "/repo/packages/shared/package.json" }],
+      turn,
+    };
+    const readD: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "read-4",
+      summary: "Read package.json",
+      details: [{ id: "d4", kind: "read", label: "Read package.json", path: "/repo/packages/owner-core/package.json" }],
+      turn,
+    };
+
+    const items = buildTranscriptRenderItems({
+      entries: [readA, readB, interim, readC, readD],
+      backend: "acp:antigravity",
+      activeTurnId: "turn-1",
+      now: 120_000,
+    });
+
+    expect(items).toHaveLength(3);
+    expect(items[0]).toMatchObject({
+      type: "workPhaseGroup",
+      collapsible: true,
+      entries: [readA, readB],
+    });
+    expect(items[0]?.type === "workPhaseGroup" ? items[0].defaultExpanded : undefined).toBeUndefined();
+    expect(items[1]).toEqual({ type: "entry", entry: interim });
+    expect(items[2]).toMatchObject({
+      type: "workPhaseGroup",
+      activeStartedAt: 1_000,
+      id: "work:turn-1:active",
+      collapsible: true,
+      defaultExpanded: true,
+      entries: [readC, readD],
+    });
   });
 
   it("keeps the active work group when the turn's total follows it", () => {
@@ -796,7 +861,8 @@ describe("buildTranscriptRenderItems", () => {
         type: "workPhaseGroup",
         activeStartedAt: 1_000,
         id: "work:turn-1:active",
-        collapsible: false,
+        collapsible: true,
+        defaultExpanded: true,
         entries: [activity],
         label: "Working for 1m 01s",
       },

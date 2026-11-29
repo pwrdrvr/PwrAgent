@@ -6,6 +6,10 @@ import type {
   AppServerThreadPlanEntry,
   AppServerThreadTurnMetadata,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import {
+  classifyExplorationLabel,
+  formatExplorationSummary,
+} from "@pwragent/shared/command-action-labels";
 import { turnUsageEntryTurnId } from "@pwragent/shared/thread-usage-display";
 import { formatElapsedMs } from "../../lib/format-duration";
 import { projectCodexBrowserUseEntries } from "./codex-browser-completion";
@@ -205,6 +209,37 @@ type RenderGroup = {
   label: string;
 };
 
+const renderGroupCache = new WeakMap<AppServerThreadEntry, RenderGroup>();
+
+/**
+ * Reuses the previous `RenderGroup` (and its `entries` array reference) when
+ * its membership and metadata are unchanged so streaming token deltas on an
+ * active turn do not invalidate `React.memo(TranscriptWorkPhaseGroup)` across
+ * earlier interim or completed work groups.
+ */
+function reuseStableRenderGroup(candidate: RenderGroup): RenderGroup {
+  const firstEntry = candidate.entries[0];
+  if (!firstEntry) {
+    return candidate;
+  }
+  const cached = renderGroupCache.get(firstEntry);
+  if (
+    cached
+    && cached.id === candidate.id
+    && cached.label === candidate.label
+    && cached.collapsible === candidate.collapsible
+    && cached.defaultExpanded === candidate.defaultExpanded
+    && cached.activeStartedAt === candidate.activeStartedAt
+    && cached.activeVerb === candidate.activeVerb
+    && cached.entries.length === candidate.entries.length
+    && cached.entries.every((entry, index) => entry === candidate.entries[index])
+  ) {
+    return cached;
+  }
+  renderGroupCache.set(firstEntry, candidate);
+  return candidate;
+}
+
 function collectReviewTurnIds(entries: AppServerThreadEntry[]): Set<string> {
   const turnIds = new Set<string>();
   for (const entry of entries) {
@@ -239,14 +274,9 @@ function buildActiveWorkGroups(
   const startedAt = activeTurnStartedAt(entries, activeTurnId, fallbackStartedAt);
   const elapsedMs =
     typeof startedAt === "number" ? Math.max(now - startedAt, 0) : undefined;
-  if (
-    typeof elapsedMs !== "number" ||
-    elapsedMs <= ACTIVE_WORK_GROUP_THRESHOLD_MS
-  ) {
-    return [];
-  }
 
   const activeEntries: AppServerThreadEntry[] = [];
+  let tailStartIndex = entries.length;
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index];
     // The turn's total sits after its last entry; the work above it is
@@ -270,22 +300,157 @@ function buildActiveWorkGroups(
       break;
     }
     activeEntries.push(entry);
+    tailStartIndex = index;
   }
   activeEntries.reverse();
 
-  if (!hasConcreteWork(activeEntries)) {
-    return [];
+  const groups: RenderGroup[] = [];
+  const groupIds = new Set<string>();
+
+  // Fold earlier contiguous runs of 2+ concrete work entries before an interim
+  // assistant message, user steer, or pinned entry so a long turn does not
+  // leave an ungrouped wall of tool calls above the live work below.
+  let currentRun: AppServerThreadEntry[] = [];
+  const flushInterimRun = (): void => {
+    if (currentRun.length >= 2 && hasConcreteWork(currentRun)) {
+      const firstEntryId = currentRun[0]?.id ?? groups.length.toString();
+      const baseId = `work:${activeTurnId}:${firstEntryId}:interim`;
+      const id = groupIds.has(baseId) ? `${baseId}:${groups.length}` : baseId;
+      groupIds.add(id);
+      groups.push(reuseStableRenderGroup({
+        collapsible: true,
+        entries: currentRun,
+        id,
+        label: summarizeActiveWorkLabel(currentRun, "Previous work"),
+      }));
+    }
+    currentRun = [];
+  };
+
+  for (let index = 0; index < tailStartIndex; index += 1) {
+    const entry = entries[index]!;
+    if (isStandaloneOverlayActivity(entry)) {
+      continue;
+    }
+    if (
+      !staysInView(entry, alwaysVisibleEntryIds)
+      && entry.turn?.id === activeTurnId
+      && isConcreteWorkEntry(entry)
+    ) {
+      currentRun.push(entry);
+      continue;
+    }
+    flushInterimRun();
+  }
+  flushInterimRun();
+
+  if (hasConcreteWork(activeEntries)) {
+    const pastThreshold =
+      typeof elapsedMs === "number"
+      && elapsedMs > ACTIVE_WORK_GROUP_THRESHOLD_MS;
+    if (pastThreshold) {
+      groups.push(reuseStableRenderGroup({
+        activeStartedAt: startedAt,
+        collapsible: true,
+        defaultExpanded: true,
+        entries: activeEntries,
+        id: `work:${activeTurnId}:active`,
+        label: `Working for ${formatElapsedMs(elapsedMs)}`,
+      }));
+    } else if (activeEntries.length >= 2) {
+      groups.push(reuseStableRenderGroup({
+        collapsible: true,
+        defaultExpanded: true,
+        entries: activeEntries,
+        id: `work:${activeTurnId}:active`,
+        label: summarizeActiveWorkLabel(activeEntries, "Working"),
+      }));
+    }
   }
 
-  return [
-    {
-      activeStartedAt: startedAt,
-      collapsible: false,
-      entries: activeEntries,
-      id: `work:${activeTurnId}:active`,
-      label: `Working for ${formatElapsedMs(elapsedMs)}`,
-    },
-  ];
+  return groups;
+}
+
+function summarizeActiveWorkLabel(
+  entries: AppServerThreadEntry[],
+  fallback: "Working" | "Previous work",
+): string {
+  const readFiles = new Set<string>();
+  const editedFiles = new Set<string>();
+  let searches = 0;
+  let lists = 0;
+  let readItems = 0;
+  let commands = 0;
+  let otherTools = 0;
+  let countedEntries = 0;
+
+  for (const entry of entries) {
+    if (entry.type === "plan") {
+      countedEntries += 1;
+      otherTools += 1;
+      continue;
+    }
+    if (
+      entry.type !== "activity"
+      || (entry.tone === "warning"
+        && entry.status !== "failed"
+        && entry.summary.startsWith("Warning: Under-development features enabled:"))
+    ) {
+      continue;
+    }
+    countedEntries += 1;
+    if (entry.details.length === 0) {
+      otherTools += 1;
+      continue;
+    }
+    for (const detail of entry.details) {
+      if (detail.kind === "read") {
+        const exploration = classifyExplorationLabel(detail.label);
+        if (exploration === "file") {
+          readFiles.add(detail.path ?? detail.label);
+        } else if (exploration === "search" || /^Find\b/i.test(detail.label.trim())) {
+          searches += 1;
+        } else if (exploration === "list") {
+          lists += 1;
+        } else {
+          readItems += 1;
+        }
+      } else if (detail.kind === "write") {
+        editedFiles.add(detail.path ?? detail.id);
+      } else if (detail.kind === "command") {
+        commands += 1;
+      } else {
+        otherTools += 1;
+      }
+    }
+  }
+
+  const parts: string[] = [];
+  const exploration = formatExplorationSummary({
+    files: readFiles.size,
+    searches,
+    lists,
+    items: readItems,
+  });
+  if (exploration) {
+    parts.push(exploration);
+  }
+  if (editedFiles.size > 0) {
+    parts.push(`Edited ${editedFiles.size} ${editedFiles.size === 1 ? "file" : "files"}`);
+  }
+  if (commands > 0) {
+    parts.push(`Ran ${commands} ${commands === 1 ? "command" : "commands"}`);
+  }
+  if (otherTools > 0 && parts.length > 0) {
+    parts.push(`${otherTools} ${otherTools === 1 ? "update" : "updates"}`);
+  }
+  if (parts.length > 0) {
+    return parts.join(" · ");
+  }
+
+  return countedEntries >= 2
+    ? `${fallback} · ${countedEntries} tool updates`
+    : fallback;
 }
 
 function buildCompletedGroups(
@@ -337,7 +502,7 @@ function buildCompletedGroups(
     const repeatedWorkTurn = hasWork && completedWorkTurnIds.has(currentTurnId);
     const id = groupIds.has(baseId) ? `${baseId}:${groups.length}` : baseId;
     groupIds.add(id);
-    groups.push({
+    groups.push(reuseStableRenderGroup({
       // Same id the finished turn will produce, so a group opened mid-review
       // stays open when the review completes.
       ...(liveReview
@@ -361,7 +526,7 @@ function buildCompletedGroups(
                 reviewTurnIds?.has(currentTurnId) ? "Reviewed" : "Worked",
               )
           : previousMessagesLabel(currentEntries.filter(isAssistantMessage).length),
-    });
+    }));
     if (hasWork) {
       completedWorkTurnIds.add(currentTurnId);
     }

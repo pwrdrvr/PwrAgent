@@ -33029,7 +33029,8 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   color: var(--text-secondary);
   background: transparent;
   font: inherit;
-  font-size: 13px;
+  font-size: calc(var(--transcript-text-size) - 1px);
+  font-weight: 500;
   /* The toggle is a <button>, whose UA default centers a summary long
      enough to wrap. Wrapped lines start at the text column instead. */
   text-align: start;
@@ -39079,6 +39080,7 @@ div.composer-error-row__toggle {
 
 .transcript-activity--warning .transcript-activity__label {
   color: var(--accent-bright);
+  font-weight: 600;
 }
 
 .transcript-browser-use:not([data-browser-standalone="true"]) {
@@ -41105,10 +41107,34 @@ div.composer-error-row__toggle {
 
 .transcript-activity__label {
   min-width: 0;
-  font-size: 13px;
-  font-weight: 600;
+  font-size: calc(var(--transcript-text-size) - 1px);
+  font-weight: 400;
+  line-height: 1.45;
   color: var(--text-secondary);
   overflow-wrap: anywhere;
+}
+
+.transcript-activity__verb {
+  color: var(--text-muted);
+  font-weight: 400;
+}
+
+.transcript-activity__path {
+  font-family: var(--font-mono);
+  font-size: 0.92em;
+}
+
+.transcript-activity__path-dir {
+  color: var(--text-muted);
+}
+
+.transcript-activity__path-name {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.transcript-activity__suffix {
+  color: var(--text-muted);
 }
 
 .transcript-activity__header-actions {
@@ -41196,8 +41222,9 @@ div.composer-error-row__toggle {
   display: flex;
   flex-direction: column;
   gap: 8px;
-  color: var(--text-primary);
-  font-size: var(--transcript-text-size);
+  color: var(--text-secondary);
+  font-size: calc(var(--transcript-text-size) - 1px);
+  font-weight: 400;
   line-height: 1.45;
 }
 
@@ -41234,7 +41261,7 @@ div.composer-error-row__toggle {
 .transcript-activity__detail-label {
   min-width: 0;
   overflow-wrap: anywhere;
-  color: var(--text-primary);
+  color: var(--text-secondary);
 }
 
 .transcript-activity__detail-markdown {
@@ -41339,29 +41366,61 @@ div.composer-error-row__toggle {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px 12px;
-  padding: 8px 12px;
+  gap: 6px 12px;
+  padding: 6px 12px;
   color: var(--text-secondary);
-  font-size: 12px;
+  font-size: 11px;
+}
+
+.transcript-command__meta-left {
+  display: inline-flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.transcript-command__source {
+  flex: 0 0 auto;
+  color: var(--text-secondary);
+  font-weight: 600;
 }
 
 .transcript-command__source,
 .transcript-command__status,
 .transcript-command__cwd,
+.transcript-command__file-path,
 .transcript-command__pane-count,
 .transcript-command__block code,
 .transcript-command__output code {
   font-family: var(--font-mono);
 }
 
-.transcript-command__cwd {
+.transcript-command__status {
   flex: 0 0 auto;
-  margin: 0;
-  padding: 0 12px 8px;
   color: var(--text-muted);
-  font-size: 12px;
+}
+
+.transcript-command__status--success {
+  color: var(--success-text);
+}
+
+.transcript-command__status--failed {
+  color: var(--danger-text);
+}
+
+.transcript-command__status--running {
+  color: var(--info-text);
+}
+
+.transcript-command__cwd {
+  min-width: 0;
+  color: var(--text-muted);
+  font-size: 11px;
   line-height: 1.4;
-  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* One row above each pane: what the pane holds, how long it is, and the
@@ -41372,13 +41431,45 @@ div.composer-error-row__toggle {
   flex: 0 0 auto;
   align-items: center;
   gap: 8px;
-  min-height: 32px;
+  min-height: 30px;
   padding: 0 6px 0 12px;
   border-top: 1px solid var(--border-subtle);
 }
 
 .transcript-command__pane-head--output {
   background: var(--bg-panel);
+}
+
+.transcript-command__pane-head--file {
+  border-top: 0;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-panel-elevated);
+}
+
+.transcript-command__file-path {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+.transcript-command__file-dir {
+  color: var(--text-muted);
+}
+
+.transcript-command__file-name {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.transcript-command__omitted {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
+.transcript-command--file .transcript-command__output {
+  padding-top: 8px;
 }
 
 .transcript-command__pane-label {

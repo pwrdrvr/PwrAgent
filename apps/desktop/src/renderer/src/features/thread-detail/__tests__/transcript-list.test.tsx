@@ -175,7 +175,7 @@ describe("TranscriptList", () => {
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Edited 1 file · 2 edits" }));
-    const patchToggles = screen.getAllByRole("button", { name: "Edited rules.md" });
+    const patchToggles = screen.getAllByRole("button", { name: "Edited /work/rules.md" });
     expect(patchToggles).toHaveLength(2);
     fireEvent.click(patchToggles[0]!);
     fireEvent.click(patchToggles[1]!);
@@ -184,7 +184,7 @@ describe("TranscriptList", () => {
   });
 
   it("does not offer an edit expansion that only repeats its heading", () => {
-    render(
+    const { container } = render(
       <TranscriptList
         entries={[{
           type: "activity", id: "edit-without-patch", summary: "Edited rules.md",
@@ -200,8 +200,10 @@ describe("TranscriptList", () => {
         onLoadOlder={async () => undefined}
       />,
     );
-    expect(screen.getByText("Edited rules.md")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Edited rules.md" })).not.toBeInTheDocument();
+    expect(container.querySelector(".transcript-activity__label")).toHaveTextContent(
+      "Edited /work/rules.md",
+    );
+    expect(screen.queryByRole("button", { name: "Edited /work/rules.md" })).not.toBeInTheDocument();
   });
 
   it.each([false, true])("copies the full error with history present: %s", async (hasHistory) => {
@@ -3632,12 +3634,15 @@ Implementation notes remain in a readable bubble.`;
 
     fireEvent.click(toggle);
 
-    expect(screen.getByText("Update useThreadSessionState.ts")).toBeInTheDocument();
+    const detailToggle = screen.getByRole("button", {
+      name: /Update \/repo\/apps\/desktop\/src\/renderer\/src\/lib\/useThreadSessionState\.ts/i,
+    });
+    expect(detailToggle).toBeInTheDocument();
     expect(screen.getAllByText("-2")[0]).toBeInTheDocument();
     expect(screen.getAllByText("+1")[0]).toBeInTheDocument();
     expect(screen.queryByText("function messageMatchesOptimisticEntry(")).not.toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("button", { name: /Update useThreadSessionState.ts/i }));
+    fireEvent.click(detailToggle);
 
     expect(screen.getByText("function messageMatchesOptimisticEntry(")).toBeInTheDocument();
   });
@@ -3720,6 +3725,8 @@ Implementation notes remain in a readable bubble.`;
         onLoadOlder={async () => undefined}
       />
     );
+
+    fireEvent.click(screen.getByRole("button", { name: "Edited 1 file · Ran 1 command" }));
 
     const transcriptText = document.body.textContent ?? "";
     const firstActivityIndex = transcriptText.indexOf("Used 2 tools");
@@ -4443,8 +4450,11 @@ Implementation notes remain in a readable bubble.`;
 
     fireEvent.click(screen.getByRole("button", { name: /Edited 1 file/i }));
 
-    expect(screen.getByText("Update TranscriptList.tsx")).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /Update TranscriptList.tsx/i }));
+    const detailToggle = screen.getByRole("button", {
+      name: /Update \/repo\/apps\/desktop\/src\/renderer\/src\/features\/thread-detail\/TranscriptList\.tsx/i,
+    });
+    expect(detailToggle).toBeInTheDocument();
+    fireEvent.click(detailToggle);
 
     expect(screen.getByText("const b = 2;")).toBeInTheDocument();
     expect(screen.getByText("const c = 3;")).toBeInTheDocument();
