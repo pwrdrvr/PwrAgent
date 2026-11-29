@@ -206,6 +206,8 @@ describe("activities that keep their header", () => {
     for (const id of [
       "context-compaction-c-1",
       "acp-compaction:session-1:cmp-1",
+      "acp-compact:session-1:1700000000000",
+      "acp-notice:session-1:1700000000000:1",
       "notice:uuid-1",
     ]) {
       expect(isRunnableToolActivity({

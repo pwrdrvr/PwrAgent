@@ -67,6 +67,8 @@ export function isRunnableToolActivity(
     // summary text so they never collapse into a tool-call run.
     || entry.id.startsWith("context-compaction-")
     || entry.id.startsWith("acp-compaction:")
+    || entry.id.startsWith("acp-compact:")
+    || entry.id.startsWith("acp-notice:")
     || entry.id.startsWith("notice:")
   ) {
     return false;

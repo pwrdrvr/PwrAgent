@@ -4575,6 +4575,17 @@ function isActivityItemType(itemType: string | undefined): boolean {
 
 const MAX_COMPACTION_DETAIL_LABEL_CHARS = 4_000;
 
+function readContextCompactionErrorText(record: Record<string, unknown>): string | undefined {
+  return (
+    pickString(record, ["error"]) ??
+    pickString(asRecord(record.error) ?? {}, ["message", "text"])
+  );
+}
+
+function readContextCompactionDetailText(record: Record<string, unknown>): string | undefined {
+  return pickString(record, ["summary", "message", "text"]);
+}
+
 function extractContextCompactionItemFromReplayItem(
   item: Record<string, unknown>
 ): Record<string, unknown> | undefined {
@@ -4591,16 +4602,27 @@ function extractContextCompactionItemFromReplayItem(
       continue;
     }
 
+    const id =
+      pickString(nestedItem, ["id", "itemId", "item_id"]) ??
+      pickString(item, ["id", "itemId", "item_id"]);
+    const status =
+      pickString(nestedItem, ["status"]) ??
+      pickString(item, ["status"]);
+    const error =
+      readContextCompactionErrorText(nestedItem) ??
+      readContextCompactionErrorText(item);
+    const detailText =
+      readContextCompactionDetailText(nestedItem) ??
+      readContextCompactionDetailText(item);
+    const createdAt = timestampFromRecord(nestedItem);
+
     return {
-      ...(pickString(item, ["status"]) ? { status: item.status } : {}),
-      ...(item.error !== undefined ? { error: item.error } : {}),
-      ...(pickString(item, ["summary"]) ? { summary: item.summary } : {}),
-      ...(pickString(item, ["message"]) ? { message: item.message } : {}),
-      ...(pickString(item, ["text"]) ? { text: item.text } : {}),
-      ...nestedItem,
-      id:
-        pickString(nestedItem, ["id", "itemId", "item_id"]) ??
-        pickString(item, ["id", "itemId", "item_id"]),
+      type: nestedItem.type,
+      ...(id ? { id } : {}),
+      ...(status ? { status } : {}),
+      ...(error ? { error } : {}),
+      ...(detailText ? { summary: detailText } : {}),
+      ...(createdAt !== undefined ? { createdAt } : {}),
     };
   }
 
@@ -4673,12 +4695,8 @@ function summarizeContextCompactionActivity(
     usedEntryIds && nextIdSuffixByBase
       ? allocateUniqueEntryId(baseId, usedEntryIds, nextIdSuffixByBase)
       : baseId;
-  const errorText =
-    status === "failed"
-      ? pickString(item, ["error"]) ??
-        pickString(asRecord(item.error) ?? {}, ["message", "text"])
-      : undefined;
-  const detailText = pickString(item, ["summary", "message", "text"]);
+  const errorText = status === "failed" ? readContextCompactionErrorText(item) : undefined;
+  const detailText = readContextCompactionDetailText(item);
   const rawLabel =
     errorText ??
     detailText ??

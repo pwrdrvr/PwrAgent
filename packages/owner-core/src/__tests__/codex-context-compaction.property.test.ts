@@ -127,11 +127,19 @@ function expectedSummary(status: AppServerThreadActivityStatus): string {
   return "Compacting context";
 }
 
+function expectedDefaultLabel(status: AppServerThreadActivityStatus): string {
+  if (status === "completed") return "Older context was summarized";
+  if (status === "failed") return "Context compaction failed";
+  if (status === "cancelled") return "Context compaction stopped";
+  return "Summarizing conversation history";
+}
+
 function materializeTurns(turns: readonly TurnSpec[]): {
   rawTurns: Record<string, unknown>[];
   expectedCompactionsByTurn: Array<Array<{
     status: AppServerThreadActivityStatus;
     expectedCreatedAt: number | undefined;
+    expectedLabel: string;
   }>>;
   crossBoundaryCalls: Array<{ turnId: string; callId: string }>;
 } {
@@ -140,6 +148,7 @@ function materializeTurns(turns: readonly TurnSpec[]): {
   const expectedCompactionsByTurn: Array<Array<{
     status: AppServerThreadActivityStatus;
     expectedCreatedAt: number | undefined;
+    expectedLabel: string;
   }>> = [];
   const crossBoundaryCalls: Array<{ turnId: string; callId: string }> = [];
 
@@ -148,6 +157,7 @@ function materializeTurns(turns: readonly TurnSpec[]): {
     const turnCompactions: Array<{
       status: AppServerThreadActivityStatus;
       expectedCreatedAt: number | undefined;
+      expectedLabel: string;
     }> = [];
     let pendingDelayedOutput: Record<string, unknown> | undefined;
 
@@ -260,8 +270,17 @@ function materializeTurns(turns: readonly TurnSpec[]): {
                   : undefined;
         }
 
+        const expectedLabel =
+          spec.detailMode === "short"
+            ? `Summary ${seq}`
+            : spec.detailMode === "huge"
+              ? `${"x".repeat(MAX_EXPECTED_DETAIL_CHARS - 3)}...`
+              : spec.detailMode === "error-object" && status === "failed"
+                ? `Error ${seq}`
+                : expectedDefaultLabel(status);
+
         rawItems.push(itemRecord);
-        turnCompactions.push({ status, expectedCreatedAt });
+        turnCompactions.push({ status, expectedCreatedAt, expectedLabel });
 
         if (pendingDelayedOutput) {
           rawItems.push(pendingDelayedOutput);
@@ -321,6 +340,7 @@ function verifyReplayInvariants(turns: readonly TurnSpec[]): void {
     expect(actual.details).toHaveLength(1);
     expect(actual.details[0]!.kind).toBe("read");
     expect(actual.details[0]!.status).toBe(expected.status);
+    expect(actual.details[0]!.label).toBe(expected.expectedLabel);
     expect(actual.details[0]!.label.length).toBeLessThanOrEqual(MAX_EXPECTED_DETAIL_CHARS);
   }
 
@@ -522,6 +542,76 @@ describe("Codex contextCompaction replay properties and scaling", () => {
     ]);
   });
 
+  // Pinned counterexample: null/empty inner fields must not clobber outer wrapper status/error,
+  // and inner detail text under another key (e.g. text) must beat outer summary.
+  it("resolves wrapped compaction fields inner-before-outer without null clobbering or key inversion", () => {
+    const replay = extractThreadReplayFromReadResult({
+      thread: {
+        id: "codex-wrapped-precedence",
+        turns: [
+          {
+            id: "turn-1",
+            status: "failed",
+            items: [
+              {
+                type: "response_item",
+                id: "outer-null-fallback",
+                status: "failed",
+                error: { message: "Outer failure reason" },
+                payload: {
+                  type: "contextCompaction",
+                  status: null,
+                  error: null,
+                },
+              },
+              {
+                type: "response_item",
+                id: "outer-empty-fallback",
+                status: "in-progress",
+                summary: "Outer summary",
+                payload: {
+                  type: "contextCompaction",
+                  status: "   ",
+                  text: "Inner text wins",
+                },
+              },
+            ],
+          },
+        ],
+      },
+    });
+
+    const compactions = replay.entries.filter(isCompactionActivity);
+    expect(compactions).toHaveLength(2);
+    expect(compactions[0]).toMatchObject({
+      id: "context-compaction-outer-null-fallback",
+      status: "failed",
+      tone: "warning",
+      summary: "Context compaction failed",
+      details: [
+        {
+          id: "context-compaction-outer-null-fallback:detail",
+          kind: "read",
+          label: "Outer failure reason",
+          status: "failed",
+        },
+      ],
+    });
+    expect(compactions[1]).toMatchObject({
+      id: "context-compaction-outer-empty-fallback",
+      status: "in_progress",
+      summary: "Compacting context",
+      details: [
+        {
+          id: "context-compaction-outer-empty-fallback:detail",
+          kind: "read",
+          label: "Inner text wins",
+          status: "in_progress",
+        },
+      ],
+    });
+  });
+
   it("preserves replay grammar, order, isolation, pagination, and turn-local determinism", () => {
     fc.assert(
       fc.property(turnsArb, verifyReplayInvariants),
@@ -530,75 +620,102 @@ describe("Codex contextCompaction replay properties and scaling", () => {
   });
 
   it("scales linearly across duplicate compaction IDs, multi-turn interleaving, and paging", () => {
-    // 1. Adversarial duplicate-ID disambiguation: O(n), never O(n^2).
+    // 1. Adversarial duplicate-ID disambiguation: measure actual Set.has collision probes (O(n), never O(n^2)).
     const measureDuplicateIds = (count: number) => {
-      let propertyReads = 0;
-      const items = Array.from({ length: count }, () =>
-        new Proxy(
-          { type: "contextCompaction", id: "shared-id", status: "completed" },
-          {
-            get(target, key, receiver) {
-              propertyReads += 1;
-              return Reflect.get(target, key, receiver);
-            },
-          },
-        ),
-      );
-      const replay = extractThreadReplayFromReadResult({
-        thread: { id: "scaling", turns: [{ id: "turn-1", status: "completed", items }] },
+      let setHasProbes = 0;
+      const originalHas = Set.prototype.has;
+      const spy = vi.spyOn(Set.prototype, "has").mockImplementation(function (this: Set<unknown>, value) {
+        if (typeof value === "string" && value.startsWith("context-compaction-shared-id")) {
+          setHasProbes += 1;
+        }
+        return originalHas.call(this, value);
       });
-      return { replay, propertyReads };
+      const items = Array.from({ length: count }, () => ({
+        type: "contextCompaction",
+        id: "shared-id",
+        status: "completed",
+      }));
+      try {
+        const replay = extractThreadReplayFromReadResult({
+          thread: { id: "scaling", turns: [{ id: "turn-1", status: "completed", items }] },
+        });
+        return { replay, setHasProbes };
+      } finally {
+        spy.mockRestore();
+      }
     };
 
     const s1 = measureDuplicateIds(128);
     const s2 = measureDuplicateIds(256);
     const s4 = measureDuplicateIds(512);
     expect(new Set(s4.replay.entries.map((entry) => entry.id)).size).toBe(512);
-    expect(s2.propertyReads).toBeLessThanOrEqual(s1.propertyReads * 2.2);
-    expect(s4.propertyReads).toBeLessThanOrEqual(s1.propertyReads * 4.2);
+    expect(s1.setHasProbes).toBeGreaterThan(0);
+    expect(s2.setHasProbes).toBeLessThanOrEqual(s1.setHasProbes * 2.2);
+    expect(s4.setHasProbes).toBeLessThanOrEqual(s1.setHasProbes * 4.2);
 
-    // 2. Joint scaling across turns x interleaved commands/compactions + paging traversal.
+    // 2. Joint scaling across turns x interleaved commands/compactions + multi-page traversal.
     const measureInterleaved = (turnCount: number, cyclesPerTurn: number) => {
-      let findSteps = 0;
-      const originalFind = Array.prototype.find;
-      const spy = vi.spyOn(Array.prototype, "find").mockImplementation(function (this: unknown[], predicate, thisArg) {
-        return originalFind.call(this, (value, index, array) => {
-          findSteps += 1;
-          return predicate.call(thisArg, value, index, array);
+      let extractionReads = 0;
+      const wrapItem = (record: Record<string, unknown>) =>
+        new Proxy(record, {
+          get(target, key, receiver) {
+            extractionReads += 1;
+            return Reflect.get(target, key, receiver);
+          },
         });
-      });
       const turns = Array.from({ length: turnCount }, (_, t) => ({
         id: `turn-${t}`,
         status: "completed",
         items: Array.from({ length: cyclesPerTurn }, (_, c) => [
-          { type: "commandExecution", id: `cmd-${t}-${c}`, command: `echo ${t}-${c}`, status: "completed" },
-          { type: "contextCompaction", id: `cmp-${t}-${c}`, status: "completed" },
+          wrapItem({
+            type: "commandExecution",
+            id: `cmd-${t}-${c}`,
+            command: `echo ${t}-${c}`,
+            status: "completed",
+          }),
+          wrapItem({
+            type: "contextCompaction",
+            id: `cmp-${t}-${c}`,
+            status: "completed",
+          }),
         ]).flat(),
       }));
-      try {
-        const replay = extractThreadReplayFromReadResult({
-          thread: { id: "scaling-turns", turns },
-        });
-        let pageCount = 0;
-        let collectedCount = 0;
-        let before: string | undefined;
-        while (pageCount < replay.entries.length + 2) {
-          pageCount += 1;
-          const page = pageThreadReplay(replay, { limit: 16, before });
-          collectedCount += page.entries.length;
-          if (!page.pagination.hasPreviousPage || !page.pagination.previousCursor) break;
-          before = page.pagination.previousCursor;
-        }
-        return { replay, findSteps, collectedCount, pageCount };
-      } finally {
-        spy.mockRestore();
+      const replay = extractThreadReplayFromReadResult({
+        thread: { id: "scaling-turns", turns },
+      });
+      let pagingEntryReads = 0;
+      const instrumentedEntries = new Proxy(replay.entries, {
+        get(target, prop, receiver) {
+          if (typeof prop === "string" && /^\d+$/.test(prop)) {
+            pagingEntryReads += 1;
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      const instrumentedReplay = { ...replay, entries: instrumentedEntries };
+      let pageCount = 0;
+      let collectedCount = 0;
+      let before: string | undefined;
+      while (pageCount < turnCount + 2) {
+        pageCount += 1;
+        // limit: 2 turns per page forces multi-page cursor resolution across turns.
+        const page = pageThreadReplay(instrumentedReplay, { limit: 2, before });
+        collectedCount += page.entries.length;
+        if (!page.pagination.hasPreviousPage || !page.pagination.previousCursor) break;
+        before = page.pagination.previousCursor;
       }
+      return { replay, extractionReads, pagingEntryReads, collectedCount, pageCount };
     };
 
     const m1 = measureInterleaved(8, 16);
     const m2 = measureInterleaved(16, 32);
+    expect(m1.pageCount).toBe(4);
+    expect(m2.pageCount).toBe(8);
     expect(m1.collectedCount).toBe(8 * 16 * 2);
     expect(m2.collectedCount).toBe(16 * 32 * 2);
-    expect(m2.findSteps).toBeLessThanOrEqual(m1.findSteps * 4.5 + 16);
+    expect(m1.extractionReads).toBeGreaterThan(0);
+    expect(m1.pagingEntryReads).toBeGreaterThan(0);
+    expect(m2.extractionReads).toBeLessThanOrEqual(m1.extractionReads * 4.2);
+    expect(m2.pagingEntryReads).toBeLessThanOrEqual(m1.pagingEntryReads * 4.2);
   });
 });
