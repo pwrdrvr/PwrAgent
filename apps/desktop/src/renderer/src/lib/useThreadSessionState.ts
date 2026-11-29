@@ -7217,7 +7217,11 @@ export function useThreadSessionState(params: {
         const previousResponse = conditionalReadsRef.current.get(targetThreadKey);
         const federationTarget = targetThread.federation?.ref.target ?? readRendererFederationTarget();
         const fetchedResponse = await readThread({
-          display: { resource: "transcript", ...(federationTarget?.scope === "remote" ? { deferActivityDetails: true } : {}) },
+          display: {
+            resource: "transcript",
+            deferReasoningBodies: true,
+            ...(federationTarget?.scope === "remote" ? { deferActivityDetails: true } : {}),
+          },
           backend: targetThread.source,
           ...(initialHistoryLimit !== undefined
             ? { limit: initialHistoryLimit }
@@ -10174,7 +10178,11 @@ export function useThreadSessionState(params: {
     try {
       const federationTarget = thread.federation?.ref.target ?? readRendererFederationTarget();
       const fetchedOlderResponse = await desktopApi.readThread({
-        display: { resource: "transcript", ...(federationTarget?.scope === "remote" ? { deferActivityDetails: true } : {}) },
+        display: {
+          resource: "transcript",
+          deferReasoningBodies: true,
+          ...(federationTarget?.scope === "remote" ? { deferActivityDetails: true } : {}),
+        },
         backend: thread.source,
         federationTarget,
         threadId: thread.id,

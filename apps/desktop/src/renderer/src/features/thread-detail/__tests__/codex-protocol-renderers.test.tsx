@@ -195,4 +195,148 @@ describe("Codex PRD 02 transcript item renderers", () => {
     expect(tailPreview!.length).toBeLessThanOrEqual(96);
     expect(tailPreview).toContain("prefix");
   });
+
+  it("hydrates deferred reasoning bodies once on expand over local or Federation readThread and supports retry", async () => {
+    let resolveFirstRead!: (value: unknown) => void;
+    const readThread = vi.fn()
+      .mockImplementationOnce(
+        () => new Promise((resolve) => {
+          resolveFirstRead = resolve;
+        }),
+      );
+    const entry = {
+      type: "reasoning" as const,
+      id: "reasoning:turn-1:0",
+      status: "completed" as const,
+      durationMs: 3_100,
+      summary: [],
+      content: [],
+      preview: "Inspecting spinner alignment across build rows.",
+      bodyDeferred: true,
+      bodyRef: {
+        backend: "acp:grok" as const,
+        threadId: "thread-grok-1",
+        turnId: "turn-1",
+        entryId: "reasoning:turn-1:0",
+        revision: "rev-1",
+      },
+    };
+
+    render(
+      <TranscriptReasoning
+        desktopApi={{ readThread } as never}
+        entry={entry}
+        instanceId="peer-outpost-1"
+      />,
+    );
+
+    // Collapsed initially: preview renders and zero IPC/Federation reads run.
+    const toggle = screen.getByRole("button", { name: /Thought for 3s/i });
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByText("Inspecting spinner alignment across build rows.")).toBeTruthy();
+    expect(readThread).not.toHaveBeenCalled();
+
+    // Expanding triggers exactly one targeted reasoning read with remote federationTarget.
+    fireEvent.click(toggle);
+    expect(screen.getByText("Loading thought…")).toBeTruthy();
+    await waitFor(() => {
+      expect(readThread).toHaveBeenCalledTimes(1);
+    });
+    expect(readThread).toHaveBeenCalledWith({
+      backend: "acp:grok",
+      threadId: "thread-grok-1",
+      federationTarget: { scope: "remote", instanceId: "peer-outpost-1" },
+      display: {
+        resource: "reasoning",
+        reasoning: {
+          turnId: "turn-1",
+          entryId: "reasoning:turn-1:0",
+        },
+      },
+      viewOnly: true,
+    });
+
+    resolveFirstRead({
+      backend: "acp:grok",
+      threadId: "thread-grok-1",
+      fetchedAt: 2_000,
+      replay: {
+        entries: [
+          {
+            type: "reasoning",
+            id: "reasoning:turn-1:0",
+            status: "completed",
+            durationMs: 3_100,
+            summary: ["Checked both build toast rows."],
+            content: ["Full hydrated reasoning body for spinner verification."],
+          },
+        ],
+        messages: [],
+        pagination: { supportsPagination: true, hasPreviousPage: false },
+      },
+    });
+
+    await waitFor(() => {
+      expect(screen.getByText("Full hydrated reasoning body for spinner verification.")).toBeTruthy();
+    });
+    expect(screen.getByText("Checked both build toast rows.")).toBeTruthy();
+
+    // Collapsing and re-expanding reuses the cached body with zero extra reads.
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    expect(screen.getByText("Full hydrated reasoning body for spinner verification.")).toBeTruthy();
+    expect(readThread).toHaveBeenCalledTimes(1);
+
+    // Error + Retry path on a separate deferred reasoning block.
+    const failingReadThread = vi.fn()
+      .mockRejectedValueOnce(new Error("Peer offline"))
+      .mockResolvedValueOnce({
+        backend: "codex",
+        threadId: "thread-codex-1",
+        fetchedAt: 3_000,
+        replay: {
+          entries: [
+            {
+              type: "reasoning",
+              id: "reason-retry-1",
+              status: "completed",
+              summary: [],
+              content: ["Recovered reasoning content after retry."],
+            },
+          ],
+          messages: [],
+          pagination: { supportsPagination: true, hasPreviousPage: false },
+        },
+      });
+    render(
+      <TranscriptReasoning
+        desktopApi={{ readThread: failingReadThread } as never}
+        entry={{
+          type: "reasoning",
+          id: "reason-retry-1",
+          status: "completed",
+          summary: [],
+          content: [],
+          preview: "Retrying reasoning fetch.",
+          bodyDeferred: true,
+          bodyRef: {
+            backend: "codex",
+            threadId: "thread-codex-1",
+            turnId: "turn-9",
+            entryId: "reason-retry-1",
+            revision: "rev-retry",
+          },
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Retrying reasoning fetch/i }));
+    await waitFor(() => {
+      expect(screen.getByText("Peer offline")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => {
+      expect(screen.getByText("Recovered reasoning content after retry.")).toBeTruthy();
+    });
+    expect(failingReadThread).toHaveBeenCalledTimes(2);
+  });
 });

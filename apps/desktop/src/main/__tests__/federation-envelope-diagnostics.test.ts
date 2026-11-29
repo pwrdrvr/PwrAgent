@@ -85,6 +85,54 @@ describe("federation envelope diagnostics", () => {
     } } });
     expect(fields).toMatchObject({ deferredActivityCount: 1, messageTextBytes: 14, activityDetailsBytes: 2 });
   });
+
+  it("identifies deferred reasoning reads and targeted reasoning hydration without logging payload text", () => {
+    const diagnostics = new FederationEnvelopeDiagnostics();
+    diagnostics.observe({
+      ...request,
+      id: "req-transcript",
+      method: "backend.readThread",
+      params: {
+        threadId: "thread-reason",
+        display: { resource: "transcript", deferReasoningBodies: true },
+      },
+    });
+    expect(diagnostics.describe({ ...response, requestId: "req-transcript" })).toMatchObject({
+      displayResource: "transcript",
+      deferredReasoningBodies: "true",
+    });
+
+    diagnostics.observe({
+      ...request,
+      id: "req-hydrate",
+      method: "backend.readThread",
+      params: {
+        threadId: "thread-reason",
+        display: { resource: "reasoning", reasoning: { turnId: "turn-1", entryId: "private-entry-id" } },
+      },
+    });
+    const hydrateFields = diagnostics.describe({ ...response, requestId: "req-hydrate" });
+    expect(hydrateFields).toMatchObject({ displayResource: "reasoning" });
+    expect(JSON.stringify(hydrateFields)).not.toContain("private-entry-id");
+
+    const largeFields = describeLargeThreadReadResult({
+      ...response,
+      result: {
+        replay: {
+          messages: [],
+          entries: [
+            { type: "reasoning", summary: [], content: [], bodyDeferred: true, preview: "private preview" },
+            { type: "reasoning", summary: ["inline"], content: ["body"] },
+          ],
+        },
+      },
+    });
+    expect(largeFields).toMatchObject({
+      deferredReasoningCount: 1,
+      reasoningBodyBytes: 4 + Buffer.byteLength(JSON.stringify(["inline"])) + Buffer.byteLength(JSON.stringify(["body"])),
+    });
+    expect(JSON.stringify(largeFields)).not.toContain("private");
+  });
   it("correlates search query fingerprints without logging query text", () => {
     const diagnostics = new FederationEnvelopeDiagnostics();
     const search = { ...request, method: "backend.searchNavigationThreads", params: { query: "private search phrase" } };
