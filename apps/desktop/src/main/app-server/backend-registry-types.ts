@@ -1379,6 +1379,7 @@ export type BackendRegistryOverlayStoreLike = OverlayStoreLike & Partial<Pick<Ow
     | "readProjectCheckoutGroups"
     | "listThreadCompactions"
     | "readLatestThreadCompactionAt"
+    | "readThreadContextWindow"
     | "recordThreadCompaction"
     | "readTokenMiserGatePricingLines"
     | "readTokenMiserLegacyReplayCounts"

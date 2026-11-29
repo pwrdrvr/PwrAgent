@@ -6835,11 +6835,16 @@ export function useThreadSessionState(params: {
           // Recovery can use a revalidated page: an earlier read may have
           // cached the owner's newer reading while a racing event took
           // precedence on screen. Live readings still win during this read.
+          const replayContextWindow = readContextWindowFill(response.replay.contextWindow);
           const snapshotContextWindow =
             liveContextWindowVersion === liveContextWindowVersionsRef.current.get(targetThreadKey)
             && (!currentAfterStaleThinking.contextWindow
-              || (response.backend === "claude" && (!fetchedResponse.unchanged || recoveringStream)))
-              ? readContextWindowFill(response.replay.contextWindow)
+              || (response.backend === "claude" && (!fetchedResponse.unchanged || recoveringStream))
+              || (recoveringStream
+                && replayContextWindow !== undefined
+                && (replayContextWindow.totalTokens !== currentAfterStaleThinking.contextWindow.totalTokens
+                  || replayContextWindow.modelContextWindow !== currentAfterStaleThinking.contextWindow.modelContextWindow)))
+              ? replayContextWindow
               : undefined;
           // A live phase received during the read is newer. On stream
           // recovery, an older owner that omits this field clears the cache.

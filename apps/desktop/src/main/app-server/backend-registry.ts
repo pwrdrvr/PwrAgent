@@ -6919,6 +6919,19 @@ export class DesktopBackendRegistry {
         source, transcript, undefined, following ? [following, ...timings] : timings, request,
       );
     }
+    const latestRewindAt = overlay?.rewindLog?.reduce(
+      (max, rewind) => (rewind.occurredAt > max ? rewind.occurredAt : max),
+      -Infinity,
+    );
+    const contextWindow = request.includeTurns !== false && request.before === undefined && !transcript.contextWindow
+      ? await this.threadUsageLedger.readLatestThreadContextWindow({
+          backend,
+          threadId: request.threadId,
+          ...(latestRewindAt !== undefined && Number.isFinite(latestRewindAt)
+            ? { afterObservedAt: latestRewindAt }
+            : {}),
+        })
+      : undefined;
     return {
       backend,
       fetchedAt: Date.now(),
@@ -6935,7 +6948,7 @@ export class DesktopBackendRegistry {
       ...(replayWithReviewMetadata.threadStatus
         ? { threadStatus: replayWithReviewMetadata.threadStatus }
         : {}),
-      replay: transcript,
+      replay: contextWindow ? { ...transcript, contextWindow } : transcript,
     };
   }
 
@@ -8772,6 +8785,32 @@ export class DesktopBackendRegistry {
       tokenMiserOverride,
     );
 
+    const finalReplay = request.includeTurns === false
+      ? replayWithReviewMetadata
+      : anchorReplayTurnUsage(this.correspondenceStore.appendToReplay(
+          { backend, threadId: request.threadId },
+          replayWithReviewMetadata,
+          undefined,
+          // Without the ledger, the replay's own turns and the store's
+          // remembered timings still place correspondence.
+          pricing?.lines.flatMap((line) => line.scope === "turn" && line.turnId
+            ? [{ id: line.turnId, startedAt: line.startedAt, completedAt: line.completedAt }] : []),
+          { before: request.before, limit: request.limit },
+        ));
+    const latestRewindAt = overlay?.rewindLog?.reduce(
+      (max, rewind) => (rewind.occurredAt > max ? rewind.occurredAt : max),
+      -Infinity,
+    );
+    const contextWindow = request.includeTurns !== false && request.before === undefined && !finalReplay.contextWindow
+      ? await this.threadUsageLedger.readLatestThreadContextWindow({
+          backend,
+          threadId: request.threadId,
+          ...(latestRewindAt !== undefined && Number.isFinite(latestRewindAt)
+            ? { afterObservedAt: latestRewindAt }
+            : {}),
+        })
+      : undefined;
+
     return {
       backend,
       fetchedAt: Date.now(),
@@ -8787,18 +8826,7 @@ export class DesktopBackendRegistry {
       ...(replayWithReviewMetadata.threadStatus
         ? { threadStatus: replayWithReviewMetadata.threadStatus }
         : {}),
-      replay: request.includeTurns === false
-        ? replayWithReviewMetadata
-        : anchorReplayTurnUsage(this.correspondenceStore.appendToReplay(
-            { backend, threadId: request.threadId },
-            replayWithReviewMetadata,
-            undefined,
-            // Without the ledger, the replay's own turns and the store's
-            // remembered timings still place correspondence.
-            pricing?.lines.flatMap((line) => line.scope === "turn" && line.turnId
-              ? [{ id: line.turnId, startedAt: line.startedAt, completedAt: line.completedAt }] : []),
-            { before: request.before, limit: request.limit },
-          )),
+      replay: contextWindow ? { ...finalReplay, contextWindow } : finalReplay,
     };
   }
 
