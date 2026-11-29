@@ -20161,7 +20161,7 @@ export class DesktopBackendRegistry {
     observer?: CodexDiscoveryObserver,
   ): Promise<BackendSummary> {
     assertProviderDiscoveryPermit(permit);
-    const previousSummary = this.readCodexBackendSummary();
+    const hadVerifiedHealthySummary = this.codexBackendSummary?.available === true;
     const backendGeneration = this.codexBackendGeneration;
     const providerRevision = this.codexModelProviderRevision;
     const accountRevision = this.codexAccountRevision;
@@ -20215,11 +20215,14 @@ export class DesktopBackendRegistry {
           ? defaultModelsResult.reason.message
           : String(defaultModelsResult.reason)
         : "";
-    if (previousSummary.available && (!available || modelRefreshError)) {
-      // A force refresh can fail because a healthy binary was temporarily
-      // unavailable or model listing failed. Keep the current/durable summary
-      // and reject so Settings surfaces the attempt without caching a sticky
-      // unavailable backend or empty model catalog.
+    if (hadVerifiedHealthySummary && (!available || modelRefreshError)) {
+      // A force refresh can fail because an already-verified healthy binary
+      // was temporarily unavailable or model listing failed. Keep that
+      // verified summary and reject so Settings surfaces the attempt without
+      // caching a sticky unavailable backend or empty model catalog. A
+      // synthetic pre-probe `lastKnownGood` fallback is not a verified
+      // handshake: if the first probe fails, cache the failure so setup and
+      // review never report a broken runtime as Ready.
       throw new Error(
         unavailableReason || modelRefreshError || "Codex unavailable",
       );

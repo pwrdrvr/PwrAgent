@@ -233,4 +233,69 @@ describe("Settings Codex one-click install and sign-in refresh", () => {
     expect(await screen.findByText(/Model catalog failed after sign-in/)).toBeVisible();
     await waitFor(() => expect(onRefresh).toHaveBeenCalledTimes(1));
   });
+
+  it("keeps a newer sign-in catalog failure when an earlier cache read resolves late", async () => {
+    const staleCacheRead = Promise.withResolvers<{ backends: BackendSummary[]; fetchedAt: number }>();
+    let cacheReadCount = 0;
+    const listBackends = vi.fn((request?: { refreshModels?: unknown }) => {
+      if (request?.refreshModels === "codex") {
+        return Promise.reject(new Error("Model catalog failed after sign-in"));
+      }
+      cacheReadCount += 1;
+      if (cacheReadCount === 1) {
+        return Promise.resolve({ backends: [] as BackendSummary[], fetchedAt: 1 });
+      }
+      return staleCacheRead.promise;
+    });
+    const loginStatus = Promise.withResolvers<{
+      profile: string;
+      codexHome: string;
+      authenticated: boolean;
+      status: "authenticated";
+      email: string;
+    }>();
+    await act(async () => {
+      renderCodexSettings({
+        installed: true,
+        desktopApi: {
+          listBackends,
+          startCodexAuthProfileLogin: vi.fn(async () => ({
+            profile: "",
+            codexHome: "/Users/me/.codex",
+            started: false,
+            authenticated: true,
+          })),
+          checkCodexAuthProfileStatus: vi.fn(() => loginStatus.promise),
+          readManagedRuntimeProgress: vi.fn(async () => []),
+          onManagedRuntimeProgress: vi.fn(() => () => undefined),
+        },
+      });
+    });
+
+    // User clicks Sign in; while sign-in is settling, an external refresh
+    // event starts a slow cache-only read.
+    fireEvent.click(screen.getByRole("button", { name: "Sign in with browser" }));
+    await act(async () => {
+      window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+    });
+    expect(cacheReadCount).toBe(2);
+
+    // Sign-in completes and its live Codex catalog refresh fails.
+    await act(async () => {
+      loginStatus.resolve({
+        profile: "",
+        codexHome: "/Users/me/.codex",
+        authenticated: true,
+        status: "authenticated",
+        email: "dev@example.com",
+      });
+    });
+    expect(await screen.findByText(/Model catalog failed after sign-in/)).toBeVisible();
+
+    // The earlier cache read settles late; it must not clear the newer failure.
+    await act(async () => {
+      staleCacheRead.resolve({ backends: [], fetchedAt: 2 });
+    });
+    expect(screen.getByText(/Model catalog failed after sign-in/)).toBeVisible();
+  });
 });

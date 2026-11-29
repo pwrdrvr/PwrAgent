@@ -413,12 +413,26 @@ export function useAgentDiscovery(params: {
   const [backends, setBackends] = useState<readonly BackendSummary[]>(
     () => initialBackends ?? [],
   );
-  // Stay in sync with Settings' cached backend summaries when they load,
-  // settle, or update while guided setup is open.
+  const lastInitialBackendsJsonRef = useRef<string | undefined>(
+    initialBackends ? JSON.stringify(initialBackends) : undefined,
+  );
+  const backendsRequestIdRef = useRef(0);
+  const appliedBackendsRequestIdRef = useRef(0);
+  const appliedBackendsFetchedAtRef = useRef<number | undefined>(undefined);
+  // Stay in sync with Settings' cached backend summaries when their content
+  // actually changes while guided setup is open, without clobbering fresher
+  // local reads on parent re-renders that recreate the same stale array.
   useEffect(() => {
-    if (initialBackends) {
-      setBackends(initialBackends);
+    if (!initialBackends) {
+      return;
     }
+    const nextJson = JSON.stringify(initialBackends);
+    if (nextJson === lastInitialBackendsJsonRef.current) {
+      return;
+    }
+    lastInitialBackendsJsonRef.current = nextJson;
+    appliedBackendsRequestIdRef.current = ++backendsRequestIdRef.current;
+    setBackends(initialBackends);
   }, [initialBackends]);
   const claude = backends.find((backend) => backend.kind === "claude")?.claude;
   const codexBackend = backends.find((backend) => backend.kind === "codex");
@@ -441,7 +455,22 @@ export function useAgentDiscovery(params: {
 
   const readBackends = useCallback(async (): Promise<void> => {
     if (!desktopApi?.listBackends) return;
+    const requestId = ++backendsRequestIdRef.current;
     const result = await desktopApi.listBackends({ includeUnavailable: true });
+    if (
+      requestId < appliedBackendsRequestIdRef.current
+      || (
+        typeof result.fetchedAt === "number"
+        && appliedBackendsFetchedAtRef.current !== undefined
+        && result.fetchedAt < appliedBackendsFetchedAtRef.current
+      )
+    ) {
+      return;
+    }
+    appliedBackendsRequestIdRef.current = requestId;
+    if (typeof result.fetchedAt === "number") {
+      appliedBackendsFetchedAtRef.current = result.fetchedAt;
+    }
     setBackends(result.backends);
     window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
   }, [desktopApi]);

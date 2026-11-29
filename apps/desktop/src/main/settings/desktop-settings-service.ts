@@ -2411,10 +2411,13 @@ export class DesktopSettingsService {
   ): DesktopCodexDiscoverySnapshot {
     const codexDiscoveryCommand = this.resolveActiveCodexCommand(config);
     const provider = this.configStore.read("providers").codex;
-    let codexDiscovery = this.codexDiscoveryCoordinator.peek?.(
-      codexDiscoveryCommand,
-    ) ?? codexDiscoveryFromProvider(
-      this.rejectedStartupCachedCommand ? { ...provider, lastKnownGood: undefined } : provider,
+    let codexDiscovery = applyOpenAiCodexFallback(
+      this.codexDiscoveryCoordinator.peek?.(
+        codexDiscoveryCommand,
+      ) ?? codexDiscoveryFromProvider(
+        this.rejectedStartupCachedCommand ? { ...provider, lastKnownGood: undefined } : provider,
+      ),
+      this.openAiCodexRuntime,
     );
     // Startup discovery may find the next launch's executable while this
     // process retains its current one. "Using" must describe that selection.

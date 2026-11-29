@@ -308,6 +308,10 @@ export function ModelsSettings(props: {
   const onRefreshRef = useRef(props.onRefresh);
   onRefreshRef.current = props.onRefresh;
   const suppressSelfRefreshRef = useRef(false);
+  const catalogInFlightCountRef = useRef(0);
+  const catalogRequestIdRef = useRef(0);
+  const appliedCatalogRequestIdRef = useRef(0);
+  const appliedCatalogFetchedAtRef = useRef<number | undefined>(undefined);
   useEffect(() => {
     // A background check finished an install; the snapshot still names the
     // old build. Keyed on the event, not the callback, so it cannot loop.
@@ -365,13 +369,18 @@ export function ModelsSettings(props: {
     refreshModels: "codex" | false,
     options: { reportsFailure?: boolean; discovered?: boolean } = {},
   ): Promise<string | undefined> => {
+    const requestId = ++catalogRequestIdRef.current;
     const fail = (message: string): string => {
-      setCatalogError(options.reportsFailure ? undefined : message);
+      if (requestId >= appliedCatalogRequestIdRef.current) {
+        appliedCatalogRequestIdRef.current = requestId;
+        setCatalogError(options.reportsFailure ? undefined : message);
+      }
       return message;
     };
     if (!props.desktopApi?.listBackends) {
       return fail("Provider model discovery is unavailable in this build.");
     }
+    catalogInFlightCountRef.current += 1;
     setRefreshingCatalog(true);
     try {
       if (refreshModels && !options.discovered) {
@@ -391,6 +400,20 @@ export function ModelsSettings(props: {
             }
           : {}),
       });
+      if (
+        requestId < appliedCatalogRequestIdRef.current
+        || (
+          typeof response.fetchedAt === "number"
+          && appliedCatalogFetchedAtRef.current !== undefined
+          && response.fetchedAt < appliedCatalogFetchedAtRef.current
+        )
+      ) {
+        return undefined;
+      }
+      appliedCatalogRequestIdRef.current = requestId;
+      if (typeof response.fetchedAt === "number") {
+        appliedCatalogFetchedAtRef.current = response.fetchedAt;
+      }
       setBackends(response.backends);
       setCatalogError(undefined);
       if (refreshModels) {
@@ -411,7 +434,11 @@ export function ModelsSettings(props: {
     } catch (error) {
       return fail(error instanceof Error ? error.message : String(error));
     } finally {
-      setRefreshingCatalog(false);
+      catalogInFlightCountRef.current = Math.max(
+        0,
+        catalogInFlightCountRef.current - 1,
+      );
+      setRefreshingCatalog(catalogInFlightCountRef.current > 0);
     }
   };
 

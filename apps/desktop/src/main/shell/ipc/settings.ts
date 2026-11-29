@@ -2230,12 +2230,14 @@ export function registerSettingsIpcHandlers(
         ),
       );
       const after = selectedCodexSelectionFromSnapshot(snapshot);
+      const discoveryErroredWithoutSelection =
+        Boolean(snapshot.models.codex.discovery.error)
+        && after.command === undefined;
       const selectionChanged =
-        before?.command !== after.command
-        || before?.version !== after.version;
-      const installedCodex =
-        request.installOpenAiCodex === true && after.command !== undefined;
-      if (selectionChanged || installedCodex) {
+        !discoveryErroredWithoutSelection
+        && (before?.command !== after.command
+          || before?.version !== after.version);
+      if (selectionChanged) {
         await getDesktopBackendRegistry().invalidateProviderRuntimeSelections({
           acp: false,
           codex: true,

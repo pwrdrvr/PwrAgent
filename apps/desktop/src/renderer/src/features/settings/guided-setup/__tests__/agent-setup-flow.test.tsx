@@ -564,4 +564,109 @@ describe("guided agent setup", () => {
       discoveryIntent: "setup-user-action",
     });
   });
+
+  it("does not clobber fresher local Codex health when parent re-renders with unchanged stale initialBackends", async () => {
+    const api = fakeApi();
+    const state = signedInCodexSettings();
+    const unavailable = codexBackend({
+      available: false,
+      unavailableReason: "codex app-server exited",
+    });
+    api.listBackends.mockResolvedValue({ backends: [unavailable] });
+
+    const { rerender } = render(
+      <AgentSetupFlow
+        settings={state}
+        desktopApi={api as unknown as DesktopApi}
+        initialBackends={[codexBackend({ available: true })]}
+        onClose={() => undefined}
+      />,
+    );
+    const dialog = screen.getByRole("dialog", { name: "Set up an agent" });
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Refresh after install" }));
+    });
+    // Parent re-renders with a new array reference carrying the same stale
+    // pre-refresh summary before its own backend-summaries hook settles.
+    rerender(
+      <AgentSetupFlow
+        settings={state}
+        desktopApi={api as unknown as DesktopApi}
+        initialBackends={[codexBackend({ available: true })]}
+        onClose={() => undefined}
+      />,
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: /Continue/ }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /Continue/ }));
+
+    const expected = codexSetupStatus({
+      codex: state.snapshot!.models.codex,
+      backend: unavailable,
+    });
+    const codexLabel = within(dialog).getByText("Codex CLI", { selector: "dt" });
+    expect(codexLabel.nextElementSibling).toHaveTextContent(expected.reviewLabel);
+    expect(codexLabel.nextElementSibling).not.toHaveTextContent("Ready");
+  });
+
+  it("ignores a late older listBackends response that settles after a newer one", async () => {
+    const api = fakeApi();
+    const state = signedInCodexSettings();
+    const firstRead = Promise.withResolvers<{ backends: BackendSummary[]; fetchedAt: number }>();
+    const secondRead = Promise.withResolvers<{ backends: BackendSummary[]; fetchedAt: number }>();
+    let listCall = 0;
+    api.listBackends.mockImplementation(() => {
+      listCall += 1;
+      return listCall === 1 ? firstRead.promise : secondRead.promise;
+    });
+    const unavailable = codexBackend({
+      available: false,
+      unavailableReason: "codex app-server exited",
+    });
+
+    const claudeSignedOut = {
+      kind: "claude",
+      label: "Claude Code",
+      available: true,
+      methods: [],
+      capabilities: {},
+      executionModes: [],
+      claude: {
+        executable: "/usr/local/bin/claude",
+        source: "system",
+        authStatus: "signed-out",
+      },
+    } as unknown as BackendSummary;
+
+    render(
+      <AgentSetupFlow
+        settings={state}
+        desktopApi={api as unknown as DesktopApi}
+        initialBackends={[codexBackend({ available: true }), claudeSignedOut]}
+        onClose={() => undefined}
+      />,
+    );
+    const dialog = screen.getByRole("dialog", { name: "Set up an agent" });
+    // Trigger Refresh #1 (its listBackends stays in flight), then switch to
+    // Claude sign-in and trigger a newer Check status readBackends (#2).
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Refresh after install" }));
+    });
+    fireEvent.click(within(dialog).getByRole("tab", { name: /^Claude Code/ }));
+    fireEvent.click(within(dialog).getByRole("button", { name: /Continue/ }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Check status" }));
+    expect(api.listBackends).toHaveBeenCalledTimes(2);
+
+    // Newer read (#2) settles first with unavailable Codex; older read (#1)
+    // settles late with stale available Codex.
+    await act(async () => {
+      secondRead.resolve({ backends: [unavailable, claudeSignedOut], fetchedAt: 200 });
+    });
+    await act(async () => {
+      firstRead.resolve({ backends: [codexBackend({ available: true }), claudeSignedOut], fetchedAt: 100 });
+    });
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /Continue/ }));
+    const codexLabel = within(dialog).getByText("Codex CLI", { selector: "dt" });
+    expect(codexLabel.nextElementSibling).not.toHaveTextContent("Ready");
+  });
 });
