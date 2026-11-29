@@ -8206,7 +8206,7 @@ function localBackendOperations(
       return markLocalNavigationDirectorySeen(request);
     },
     async removeNavigationDirectory(request) {
-      return removeLocalNavigationDirectory(request);
+      return removeLocalNavigationDirectory(request, (member) => this.archiveThread(member));
     },
     async getNavigationLaunchpadConfig(request, rpcOptions) {
       return withFederationNavigationConsumer(rpcOptions, (consumerId, scopeKey) =>
