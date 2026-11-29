@@ -5,6 +5,7 @@ import {
   type AppServerPendingRequestNotification,
   type ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { PWRAGENT_THREAD_TODO_OPERATION_NAMES } from "@pwragent/shared/contracts/thread-todos";
 import { FORGE_PR_TOOL_OPERATIONS, FORGE_PR_WRITE_OPERATIONS } from "../pr-status/forge-pr-tool-contract";
 import { FORGE_READ_OPERATIONS } from "../pr-status/forge-tool-contract";
 import { formatConversationGrantLabel } from "../acp/acp-mcp-permission";
@@ -23,6 +24,14 @@ export const CLAUDE_MCP_GATEWAY_TOOL = `mcp__${PWRAGENT_TOOL_NAMESPACE}__call_mc
  * request and issue reads, and every write, merging included.
  */
 export const CLAUDE_FORGE_TOOLS: readonly string[] = [...FORGE_READ_OPERATIONS, ...FORGE_PR_TOOL_OPERATIONS]
+  .map(claudePwragentToolName);
+
+/**
+ * PwrAgent's current-thread to-do tools, as Claude names them.
+ * Each is strictly scoped to the calling thread by tool call context and
+ * never executes external actions without the operator.
+ */
+export const CLAUDE_THREAD_TODO_TOOLS: readonly string[] = PWRAGENT_THREAD_TODO_OPERATION_NAMES
   .map(claudePwragentToolName);
 
 /** The forge tools that change the forge, as Claude names them, to their operations. */
@@ -60,7 +69,11 @@ function claudePwragentToolName(operation: string): string {
  */
 export function claudeAllowedTools(mcpServers: Options["mcpServers"]): string[] {
   return mcpServers && Object.hasOwn(mcpServers, PWRAGENT_TOOL_NAMESPACE)
-    ? [CLAUDE_MCP_GATEWAY_TOOL, ...CLAUDE_FORGE_TOOLS]
+    ? [
+        CLAUDE_MCP_GATEWAY_TOOL,
+        ...CLAUDE_FORGE_TOOLS,
+        ...CLAUDE_THREAD_TODO_TOOLS,
+      ]
     : [];
 }
 

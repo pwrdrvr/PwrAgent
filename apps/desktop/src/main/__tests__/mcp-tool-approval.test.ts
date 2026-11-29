@@ -94,7 +94,7 @@ const OWN_TOOLS = [
   { name: "list_ci_runs", annotations: { readOnlyHint: true } },
   { name: "call_mcp_tool", annotations: { readOnlyHint: false } },
   { name: "update_review_item", annotations: { readOnlyHint: false } },
-  { name: "add_todo", annotations: { readOnlyHint: false } },
+  { name: "mutate_thread", annotations: { readOnlyHint: false } },
 ] as const;
 
 function federationRoundTrip(
@@ -233,7 +233,7 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
       expect(secondOutcome).toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
       expect(asked).toHaveLength(1);
 
-      // Different wrapped tool (add_todo) MUST still ask!
+      // Different wrapped tool (mutate_thread) MUST still ask!
       pickConversationGrant = false;
       await transport.emitRequest("session/request_permission", {
         sessionId: session.sessionId,
@@ -241,7 +241,7 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
           toolCallId: "tc-3",
           kind: "other",
           name: "mcp_pwragent_call_pwragent_tool",
-          rawInput: { toolName: "add_todo", arguments: { title: "Follow up" } },
+          rawInput: { toolName: "mutate_thread", arguments: { threadId: "t2", archived: true } },
         },
         options: [
           { optionId: "allow", name: "Allow", kind: "allow_once" },
@@ -249,7 +249,7 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
         ],
       }, 3);
       expect(asked).toHaveLength(2);
-      expect(asked[1]!.params.acpMcpToolName).toBe("add_todo");
+      expect(asked[1]!.params.acpMcpToolName).toBe("mutate_thread");
 
       // Same tool name on a different server (`mcp_linear_update_review_item`) MUST still ask!
       await transport.emitRequest("session/request_permission", {
@@ -503,7 +503,7 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
         "Cancel turn",
       ]);
 
-      // Repeating update_review_item auto-approves; calling add_todo still asks.
+      // Repeating update_review_item auto-approves; calling mutate_thread still asks.
       await transport.emitRequest("session/request_permission", {
         sessionId: session.sessionId,
         toolCall: {
@@ -527,7 +527,7 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
           kind: "other",
           title: "use_tool",
           _meta: { "x.ai/tool": { name: "use_tool" } },
-          rawInput: { variant: "UseTool", tool_name: "pwragent__add_todo", tool_input: { title: "Next" } },
+          rawInput: { variant: "UseTool", tool_name: "pwragent__mutate_thread", tool_input: { threadId: "t2", archived: true } },
         },
         options: [
           { optionId: "allow", name: "Allow", kind: "allow_once" },
@@ -535,7 +535,7 @@ describe("MCP tool approval unwrapping and conversation grant scoping", () => {
         ],
       }, 4);
       expect(asked).toHaveLength(2);
-      expect(asked[1]!.params.acpMcpToolName).toBe("add_todo");
+      expect(asked[1]!.params.acpMcpToolName).toBe("mutate_thread");
     } finally {
       await client.dispose();
     }

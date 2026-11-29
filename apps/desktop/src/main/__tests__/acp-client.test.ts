@@ -2412,10 +2412,11 @@ describe("AcpAgentClient", () => {
       { name: "merge_pull_request", annotations: { readOnlyHint: false, destructiveHint: true } },
       { name: "call_mcp_tool", annotations: { readOnlyHint: false } },
       { name: "add_todo", annotations: { readOnlyHint: false } },
+      { name: "mutate_thread", annotations: { readOnlyHint: false } },
       { name: "purge_cache", annotations: { readOnlyHint: true, destructiveHint: true } },
     ];
-    // Model: the gateway and forge cards decide these calls, or they only read.
-    const decidedByPwrAgent = new Set(["list_ci_runs", "merge_pull_request", "call_mcp_tool"]);
+    // Model: the gateway, forge, and current-thread to-do tools are decided by PwrAgent, or they only read.
+    const decidedByPwrAgent = new Set(["list_ci_runs", "merge_pull_request", "call_mcp_tool", "add_todo"]);
     const reportedNames = [
       ...ownTools.map((tool) => `mcp_pwragent_${tool.name}`),
       "mcp_pwragent_unlisted",
@@ -2480,8 +2481,8 @@ describe("AcpAgentClient", () => {
             continue;
           }
           expect(asked).toHaveLength(askedBefore + 1);
-          const expectedGrantLabel = call.name === "mcp_pwragent_add_todo"
-            ? "Allow add_todo for this conversation"
+          const expectedGrantLabel = call.name === "mcp_pwragent_mutate_thread"
+            ? "Allow mutate_thread for this conversation"
             : call.name === "mcp_pwragent_purge_cache"
               ? "Allow purge_cache for this conversation"
               : call.name === "mcp_pwragent_unlisted"
