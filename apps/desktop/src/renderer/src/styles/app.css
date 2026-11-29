@@ -11972,6 +11972,26 @@ button.stack-display__thread,
   padding-right: 8px;
 }
 
+/* Tab to a row control scrolled out above the lane and Chromium stops it
+   at the lane's top edge, under the stuck project header and, past a
+   section divider, under that divider stuck below the header. Each
+   control clears the stack above it, plus the focus ring's 5px reach
+   (the house `:where(:focus-visible)` margin). Only focus scrolling reads
+   this: the reveal helpers scroll the row itself and measure the bands.
+   The bottom edge is the list's `scroll-padding-bottom`. */
+.directory-row__threads :is(button, a[href], [tabindex]:not([tabindex="-1"])) {
+  scroll-margin-top: calc(var(--directory-focus-stuck-dock, 0px) + var(--directory-row-header-height)
+    + var(--directory-focus-stuck-divider, 0px) + 5px);
+}
+
+.directory-row__threads-slot:has(> .directory-row__thread-divider) ~ * {
+  --directory-focus-stuck-divider: 24px;
+}
+
+.sidebar__scroll-region.has-selected-thread-dock-top .directory-row__threads {
+  --directory-focus-stuck-dock: var(--selected-thread-dock-reserve, 0px);
+}
+
 /* The Pinned group of Updated and Created. It borrows a project's header
    primitives (`.directory-row__header` is sticky over the rows,
    `.directory-row__summary` is the disclosure button) so the group reads as
