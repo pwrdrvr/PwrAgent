@@ -26,6 +26,7 @@ for (const theme of THEMES) {
       const codeblock = section.querySelector<HTMLElement>(".transcript-codeblock")!;
 
       const bqRect = bq.getBoundingClientRect();
+      const bqInnerLeft = bqRect.left + bq.clientLeft;
       const bqCopyRect = bqCopy.getBoundingClientRect();
       const taskUlRect = taskUl.getBoundingClientRect();
       const checkboxRect = taskCheckbox.getBoundingClientRect();
@@ -38,7 +39,10 @@ for (const theme of THEMES) {
         bqBorderLeft: getComputedStyle(bq).borderLeftWidth,
         bqPaddingRight: getComputedStyle(bq).paddingRight,
         bqPaddingLeft: getComputedStyle(bq).paddingLeft,
-        bqCopyAtVisualLeft: bqCopyRect.left <= bqRect.left + 8 && bqCopyRect.right < bqRect.right - 20,
+        bqCopyAtVisualLeft:
+          bqCopyRect.left >= bqInnerLeft - 1
+          && bqCopyRect.left <= bqInnerLeft + 8
+          && bqCopyRect.right < bqRect.right - 20,
         ulDir: getComputedStyle(ul).direction,
         ulPaddingRight: Number.parseFloat(getComputedStyle(ul).paddingRight),
         ulPaddingLeft: Number.parseFloat(getComputedStyle(ul).paddingLeft),
@@ -88,6 +92,7 @@ for (const theme of THEMES) {
       const footnoteLi = section.querySelector<HTMLElement>("section[data-footnotes] li")!;
 
       const bqRect = bq.getBoundingClientRect();
+      const bqInnerLeft = bqRect.left + bq.clientLeft;
       const bqCopyRect = bqCopy.getBoundingClientRect();
       const taskUlRect = taskUl.getBoundingClientRect();
       const checkboxRect = checkbox.getBoundingClientRect();
@@ -97,7 +102,10 @@ for (const theme of THEMES) {
         pDir: getComputedStyle(p).direction,
         bqDir: getComputedStyle(bq).direction,
         bqBorderRight: getComputedStyle(bq).borderRightWidth,
-        bqCopyAtVisualLeft: bqCopyRect.left <= bqRect.left + 8,
+        bqCopyAtVisualLeft:
+          bqCopyRect.left >= bqInnerLeft - 1
+          && bqCopyRect.left <= bqInnerLeft + 8
+          && bqCopyRect.right < bqRect.right - 20,
         checkboxInRightGutter:
           checkboxRect.right <= taskUlRect.right + 1
           && checkboxRect.left >= taskUlRect.right - 26,
