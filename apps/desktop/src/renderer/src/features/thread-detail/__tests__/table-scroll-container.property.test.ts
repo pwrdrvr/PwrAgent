@@ -519,10 +519,11 @@ describe("computePinnedFirstColumnState properties and stateful pin model", () =
     );
   });
 
-  it("maintains coherent 2D pin + horizontal-edge + sticky-header invariants across arbitrary user interaction sequences", () => {
+  it("maintains coherent 2D pin + horizontal-edge + sticky-header invariants across arbitrary LTR/RTL user interaction sequences", () => {
     type Table2DWorld = {
       clientWidth: number;
       desiredPinned: boolean;
+      direction: "ltr" | "rtl";
       eligible: boolean;
       firstColumnWidth: number;
       headerHeight: number;
@@ -537,12 +538,14 @@ describe("computePinnedFirstColumnState properties and stateful pin model", () =
     const verify = (world: Table2DWorld): void => {
       const edges = computeHorizontalScrollEdges({
         clientWidth: world.clientWidth,
+        direction: world.direction,
         scrollLeft: world.scrollLeft,
         scrollWidth: world.scrollWidth,
       });
       const pinned = computePinnedFirstColumnState({
         clientWidth: world.clientWidth,
         desiredPinned: world.desiredPinned,
+        direction: world.direction,
         eligible: world.eligible,
         firstColumnWidth: world.firstColumnWidth,
         scrollLeft: world.scrollLeft,
@@ -564,7 +567,11 @@ describe("computePinnedFirstColumnState properties and stateful pin model", () =
       }
       if (pinned.scrolledUnder) {
         expect(pinned.active).toBe(true);
-        expect(edges.left).toBe(true);
+        if (world.direction === "rtl") {
+          expect(edges.right).toBe(true);
+        } else {
+          expect(edges.left).toBe(true);
+        }
       }
       if (pinned.active) {
         expect(world.clientWidth - world.firstColumnWidth).toBeGreaterThanOrEqual(120);
@@ -581,7 +588,7 @@ describe("computePinnedFirstColumnState properties and stateful pin model", () =
     type Cmd = fc.Command<Table2DWorld, Table2DWorld>;
     const commandArb = fc.commands<Table2DWorld, Table2DWorld>(
       [
-        fc.integer({ min: -80, max: 1_800 }).map(
+        fc.integer({ min: -1_800, max: 1_800 }).map(
           (nextLeft): Cmd => ({
             check: () => true,
             run: (model) => {
@@ -609,6 +616,17 @@ describe("computePinnedFirstColumnState properties and stateful pin model", () =
               verify(model);
             },
             toString: () => "togglePin()",
+          }),
+        ),
+        fc.constant(null).map(
+          (): Cmd => ({
+            check: () => true,
+            run: (model) => {
+              model.direction = model.direction === "ltr" ? "rtl" : "ltr";
+              model.scrollLeft = 0;
+              verify(model);
+            },
+            toString: () => "flipDirection()",
           }),
         ),
         fc.integer({ min: 180, max: 1_500 }).map(
@@ -639,14 +657,16 @@ describe("computePinnedFirstColumnState properties and stateful pin model", () =
       fc.property(
         fc.boolean(),
         fc.boolean(),
+        fc.constantFrom<"ltr" | "rtl">("ltr", "rtl"),
         fc.integer({ min: 260, max: 1_200 }),
         fc.integer({ min: 260, max: 2_000 }),
         fc.integer({ min: 90, max: 320 }),
         commandArb,
-        (desiredPinned, eligible, clientWidth, scrollWidth, firstColumnWidth, commands) => {
+        (desiredPinned, eligible, direction, clientWidth, scrollWidth, firstColumnWidth, commands) => {
           const world: Table2DWorld = {
             clientWidth,
             desiredPinned,
+            direction,
             eligible,
             firstColumnWidth,
             headerHeight: 40,

@@ -3222,4 +3222,81 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
       expect(cell).toHaveAttribute("dir", "auto");
     }
   });
+
+  it("re-syncs RTL table scroll edges when streaming direction changes and skips getComputedStyle on explicit-dir scrolls", () => {
+    let scrollLeft = 0;
+    const neutralTable = [
+      "| 1 | 2 | 3 |",
+      "| --- | --- | --- |",
+      "| 10 | 20 | 30 |",
+    ].join("\n");
+    const arabicTable = [
+      "| 1 | 2 | 3 |",
+      "| --- | --- | --- |",
+      "| 10 | 20 | مرحبا |",
+    ].join("\n");
+
+    const { container, rerender } = render(<ThreadMarkdown text={neutralTable} />);
+    const wrap = container.querySelector<HTMLDivElement>(".thread-markdown__table-wrap")!;
+    const scroller = container.querySelector<HTMLDivElement>(".thread-markdown__table-scroll")!;
+    expect(wrap).toHaveAttribute("dir", "auto");
+
+    Object.defineProperties(scroller, {
+      clientWidth: { configurable: true, get: () => 300 },
+      scrollWidth: { configurable: true, get: () => 640 },
+      scrollLeft: { configurable: true, get: () => scrollLeft },
+    });
+
+    // Establish initial overflow edges while the table is still direction-neutral.
+    fireEvent.scroll(scroller);
+    expect(wrap).not.toHaveAttribute("data-scroll-left");
+    expect(wrap).toHaveAttribute("data-scroll-right", "true");
+
+    // When Arabic text arrives mid-stream, dir flips to "rtl" and horizontal
+    // edges must re-sync immediately without waiting for a scroll/resize event.
+    rerender(<ThreadMarkdown text={arabicTable} />);
+    expect(wrap).toHaveAttribute("dir", "rtl");
+    expect(wrap).toHaveAttribute("data-scroll-left", "true");
+    expect(wrap).not.toHaveAttribute("data-scroll-right");
+
+    // Subsequent scrolls on an explicit dir="rtl" table must not invoke getComputedStyle.
+    const getComputedStyleSpy = vi.spyOn(window, "getComputedStyle");
+    try {
+      for (let step = 1; step <= 8; step += 1) {
+        scrollLeft = -step * 20;
+        fireEvent.scroll(scroller);
+      }
+      expect(getComputedStyleSpy).not.toHaveBeenCalled();
+      expect(wrap).toHaveAttribute("data-scroll-right", "true");
+    } finally {
+      getComputedStyleSpy.mockRestore();
+    }
+  });
+
+  it("isolates skill chips and directory chips as LTR inside RTL sentences", () => {
+    const skillPath = "/Users/fixture-user/.agents/skills/release/SKILL.md";
+    const { container } = render(
+      <ThreadMarkdown
+        skills={[
+          {
+            name: "release",
+            description: "Release PwrAgent",
+            path: skillPath,
+            enabled: true,
+          },
+        ]}
+        text={[
+          `[$release](${skillPath}) نفّذ خطوات الإطلاق في`,
+          "[@PwrAgnt](/Users/fixture-user/pwrdrvr/PwrAgnt).",
+        ].join(" ")}
+      />,
+    );
+
+    const paragraph = container.querySelector("p.transcript-message__paragraph");
+    const skillChip = container.querySelector("[data-skill-chip]");
+    const dirChip = container.querySelector(".directory-chip");
+    expect(paragraph).toHaveAttribute("dir", "auto");
+    expect(skillChip).toHaveAttribute("dir", "ltr");
+    expect(dirChip).toHaveAttribute("dir", "ltr");
+  });
 });

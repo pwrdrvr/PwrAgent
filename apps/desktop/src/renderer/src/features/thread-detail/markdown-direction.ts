@@ -11,19 +11,29 @@ type HastLikeNode = {
   value?: string;
 };
 
-// Strong RTL characters (UAX #9 BiDi classes R and AL): RLM (U+200F), ALM
-// (U+061C), and letters (\p{L}) in RTL scripts (Hebrew, Arabic, Syriac,
-// Thaana, NKo, Samaritan, Mandaic, presentation forms, and supplementary RTL
-// blocks). Constraining script ranges to `\p{L}` automatically excludes
-// combining marks (harakat/niqqud, BiDi class NSM) and Arabic-Indic / Extended
-// Arabic-Indic digits (BiDi classes AN / EN), matching HTML's `dir="auto"`.
+// Strong RTL characters matching UAX #9 BiDi classes R and AL (verified
+// against Chromium's ICU BiDi table across U+0590..U+08FF, U+FB1D..U+FDFF,
+// and U+FE70..U+FEFC): RLM (U+200F), ALM (U+061C), and RTL blocks excluding
+// combining marks (`\p{M}`, NSM), Arabic-Indic / Extended Arabic-Indic digits
+// (AN/EN), neutral punctuation (CS/ET/ON), and noncharacter/unassigned gaps.
 const STRONG_RTL_CHAR_RE =
-  /[\u200f\u061c]|(?=\p{L})[\u05d0-\u05ff\u0620-\u08ff\ufb1d-\ufdff\ufe70-\ufefc\u{10800}-\u{10fff}\u{1e800}-\u{1efff}]/u;
+  /[\u200f\u061c]|(?!\p{M})(?:[\u0590-\u05ff\u0608\u060b\u060d\u0610-\u065f\u066d-\u06dc\u06df-\u06e8\u06ea-\u06ef\u06fa-\u07f5\u07fa-\u088f\u0892-\u08e1\u08e3-\u08ff\ufb1d-\ufb28\ufb2a-\ufbc2\ufbd3-\ufd3d\ufd50-\ufd8f\ufd92-\ufdc7\ufdf0-\ufdfc\ufe70-\ufefc\u{10800}-\u{10fff}\u{1e800}-\u{1efff}])/u;
 
 // Any strong directional character: LRM (U+200E), RLM (U+200F), ALM (U+061C),
-// or any Unicode letter (`\p{L}`). Neutrals, digits, combining marks,
-// punctuation, and emoji are skipped until the first strong character.
-const FIRST_STRONG_CHAR_RE = /[\u200e\u200f\u061c]|\p{L}/u;
+// Unicode letters & letter-numbers (`\p{L}`, `\p{Nl}` such as Roman numerals),
+// or strong RTL punctuation/digits matched by `STRONG_RTL_CHAR_RE`.
+const FIRST_STRONG_CHAR_RE =
+  /[\u200e\u200f\u061c]|[\p{L}\p{Nl}]|(?!\p{M})(?:[\u0590-\u05ff\u0608\u060b\u060d\u0610-\u065f\u066d-\u06dc\u06df-\u06e8\u06ea-\u06ef\u06fa-\u07f5\u07fa-\u088f\u0892-\u08e1\u08e3-\u08ff\ufb1d-\ufb28\ufb2a-\ufbc2\ufbd3-\ufd3d\ufd50-\ufd8f\ufd92-\ufdc7\ufdf0-\ufdfc\ufe70-\ufefc\u{10800}-\u{10fff}\u{1e800}-\u{1efff}])/u;
+
+// Cap per-call container scans so streaming large neutral/numeric-only tables,
+// lists, or blockquotes stays strictly O(1) per chunk (O(N) across a stream)
+// instead of rescanning O(N) nodes on every chunk (O(N^2)).
+export const MAX_DIRECTION_SCAN_NODES = 64;
+export const MAX_DIRECTION_SCAN_CHARS = 512;
+
+// Memoize completed HAST subtrees within a render pass so nested containers
+// (e.g. blockquote > ul > li) never re-walk the same subtree O(depth * N).
+const hastDirectionCache = new WeakMap<object, ResolvedTextDirection | null>();
 
 // Elements whose text must not determine an enclosing prose block's base
 // direction (code spans/blocks, raw markup, math, icons, and explicit isolates).
@@ -61,6 +71,12 @@ const BLOCK_DIRECTION_CHILD_TAGS = new Set([
   "ul",
 ]);
 
+type ScanBudget = {
+  exhausted: boolean;
+  remainingChars: number;
+  remainingNodes: number;
+};
+
 /**
  * Implements the UAX #9 P2/P3 first-strong-character rule used by HTML's
  * `dir="auto"`, returning `"rtl"` or `"ltr"` for the first strong directional
@@ -93,51 +109,107 @@ function hasSkippedClass(properties: Record<string, unknown> | undefined): boole
   return false;
 }
 
+function isSkippedHastElement(node: HastLikeNode): boolean {
+  if (node.type !== "element") {
+    return false;
+  }
+  const tagName = node.tagName?.toLowerCase();
+  if (tagName && SKIPPED_DIRECTION_TAGS.has(tagName)) {
+    return true;
+  }
+  const explicitDir = node.properties?.dir;
+  if (explicitDir === "ltr" || explicitDir === "rtl" || explicitDir === "auto") {
+    return true;
+  }
+  return hasSkippedClass(node.properties);
+}
+
 function inferDirectionFromHast(
   node: HastLikeNode | undefined,
   isRoot: boolean,
+  budget: ScanBudget,
 ): ResolvedTextDirection | undefined {
   if (!node) {
     return undefined;
   }
-  if (node.type === "text" && typeof node.value === "string") {
-    return inferFirstStrongDirection(node.value);
-  }
-  if (!isRoot && node.type === "element") {
-    const tagName = node.tagName?.toLowerCase();
-    if (tagName && SKIPPED_DIRECTION_TAGS.has(tagName)) {
-      return undefined;
-    }
-    const explicitDir = node.properties?.dir;
-    if (explicitDir === "ltr" || explicitDir === "rtl" || explicitDir === "auto") {
-      return undefined;
-    }
-    if (hasSkippedClass(node.properties)) {
-      return undefined;
-    }
-  }
-  if (!Array.isArray(node.children)) {
+  if (budget.remainingNodes <= 0 || budget.remainingChars <= 0) {
+    budget.exhausted = true;
     return undefined;
   }
+  budget.remainingNodes -= 1;
+
+  if (!isRoot && isSkippedHastElement(node)) {
+    return undefined;
+  }
+  if (hastDirectionCache.has(node)) {
+    return hastDirectionCache.get(node) ?? undefined;
+  }
+
+  if (node.type === "text" && typeof node.value === "string") {
+    const slice = node.value.length > budget.remainingChars
+      ? node.value.slice(0, budget.remainingChars)
+      : node.value;
+    if (node.value.length > budget.remainingChars) {
+      budget.exhausted = true;
+    }
+    budget.remainingChars -= slice.length;
+    const found = inferFirstStrongDirection(slice);
+    if (found || !budget.exhausted) {
+      hastDirectionCache.set(node, found ?? null);
+    }
+    return found;
+  }
+  if (!Array.isArray(node.children)) {
+    hastDirectionCache.set(node, null);
+    return undefined;
+  }
+  const exhaustedBefore = budget.exhausted;
   for (const child of node.children) {
-    const found = inferDirectionFromHast(child, false);
+    const found = inferDirectionFromHast(child, false, budget);
     if (found) {
+      hastDirectionCache.set(node, found);
       return found;
     }
+    if (budget.exhausted) {
+      return undefined;
+    }
+  }
+  if (!exhaustedBefore && !budget.exhausted) {
+    hastDirectionCache.set(node, null);
   }
   return undefined;
 }
 
 function inferDirectionFromReactChildren(
   children: ReactNode,
+  budget: ScanBudget,
 ): ResolvedTextDirection | undefined {
   let found: ResolvedTextDirection | undefined;
   Children.forEach(children, (child) => {
-    if (found || child === null || child === undefined || typeof child === "boolean") {
+    if (
+      found
+      || budget.exhausted
+      || child === null
+      || child === undefined
+      || typeof child === "boolean"
+    ) {
       return;
     }
+    if (budget.remainingNodes <= 0 || budget.remainingChars <= 0) {
+      budget.exhausted = true;
+      return;
+    }
+    budget.remainingNodes -= 1;
     if (typeof child === "string" || typeof child === "number") {
-      found = inferFirstStrongDirection(String(child));
+      const text = String(child);
+      const slice = text.length > budget.remainingChars
+        ? text.slice(0, budget.remainingChars)
+        : text;
+      if (text.length > budget.remainingChars) {
+        budget.exhausted = true;
+      }
+      budget.remainingChars -= slice.length;
+      found = inferFirstStrongDirection(slice);
       return;
     }
     if (isValidElement<{ children?: ReactNode; dir?: unknown }>(child)) {
@@ -151,7 +223,7 @@ function inferDirectionFromReactChildren(
       ) {
         return;
       }
-      found = inferDirectionFromReactChildren(child.props.children);
+      found = inferDirectionFromReactChildren(child.props.children, budget);
     }
   });
   return found;
@@ -184,15 +256,20 @@ export function hasBlockDirectionChild(node: unknown): boolean {
  * `<ul>`, `<ol>`, loose `<li>`, `<table>`) whose prose sits inside child
  * `dir="auto"` elements. Returns `"rtl"` or `"ltr"` from the first strong
  * non-code prose character, falling back to `"auto"` when only neutral
- * characters are present.
+ * characters are present within the scan budget.
  */
 export function resolveMarkdownContainerDirection(
   node: unknown,
   children: ReactNode,
 ): MarkdownDirection {
+  const budget: ScanBudget = {
+    exhausted: false,
+    remainingChars: MAX_DIRECTION_SCAN_CHARS,
+    remainingNodes: MAX_DIRECTION_SCAN_NODES,
+  };
   const hast = node as HastLikeNode | undefined;
   if (hast && typeof hast === "object") {
-    return inferDirectionFromHast(hast, true) ?? "auto";
+    return inferDirectionFromHast(hast, true, budget) ?? "auto";
   }
-  return inferDirectionFromReactChildren(children) ?? "auto";
+  return inferDirectionFromReactChildren(children, budget) ?? "auto";
 }

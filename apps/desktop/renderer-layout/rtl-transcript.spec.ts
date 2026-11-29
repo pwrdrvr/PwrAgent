@@ -314,7 +314,9 @@ for (const theme of THEMES) {
       const h1 = editor.querySelector<HTMLElement>("h1")!;
       const paragraphs = Array.from(editor.querySelectorAll<HTMLElement>(":scope > p"));
       const inlineCode = editor.querySelector<HTMLElement>("p code")!;
-      const bq = editor.querySelector<HTMLElement>("blockquote")!;
+      const blockquotes = Array.from(editor.querySelectorAll<HTMLElement>("blockquote"));
+      const bq = blockquotes[0]!;
+      const headingBq = blockquotes[1]!;
       const ul = editor.querySelector<HTMLElement>("ul")!;
       const pre = editor.querySelector<HTMLElement>("pre")!;
 
@@ -327,6 +329,8 @@ for (const theme of THEMES) {
         inlineCodeBidi: getComputedStyle(inlineCode).unicodeBidi,
         bqDir: getComputedStyle(bq).direction,
         bqBorderRight: getComputedStyle(bq).borderRightWidth,
+        headingBqDir: getComputedStyle(headingBq).direction,
+        headingBqBorderRight: getComputedStyle(headingBq).borderRightWidth,
         ulDir: getComputedStyle(ul).direction,
         ulPaddingRight: Number.parseFloat(getComputedStyle(ul).paddingRight),
         preDir: getComputedStyle(pre).direction,
@@ -343,6 +347,8 @@ for (const theme of THEMES) {
       inlineCodeBidi: "isolate",
       bqDir: "rtl",
       bqBorderRight: "2px",
+      headingBqDir: "rtl",
+      headingBqBorderRight: "2px",
       ulDir: "rtl",
       ulPaddingRight: 20,
       preDir: "ltr",

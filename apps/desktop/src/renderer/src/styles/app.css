@@ -49073,7 +49073,7 @@ button.details-row {
   padding-inline-start: 20px;
 }
 
-.composer-tiptap-input__editor blockquote:has(> p:first-child:dir(rtl)),
+.composer-tiptap-input__editor blockquote:has(> :is(p, h1, h2, h3, h4, h5, h6):first-child:dir(rtl)),
 .composer-tiptap-input__editor ul:has(> li:first-child > p:first-child:dir(rtl)),
 .composer-tiptap-input__editor ol:has(> li:first-child > p:first-child:dir(rtl)) {
   direction: rtl;

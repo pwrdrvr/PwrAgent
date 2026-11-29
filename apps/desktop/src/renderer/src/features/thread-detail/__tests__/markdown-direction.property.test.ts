@@ -1,6 +1,7 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
+  MAX_DIRECTION_SCAN_NODES,
   hasBlockDirectionChild,
   inferFirstStrongDirection,
   resolveMarkdownContainerDirection,
@@ -51,6 +52,16 @@ const RTL_LETTERS = [
   "ע",
   "ܒ",
   "ހ",
+  "؟", // Arabic question mark (AL)
+  "؛", // Arabic semicolon (AL)
+  "־", // Hebrew maqaf (R)
+  "׳", // Hebrew geresh (R)
+  "״", // Hebrew gershayim (R)
+  "׃", // Hebrew sof pasuq (R)
+  "؋", // Afghani sign (AL)
+  "٭", // Arabic five-pointed star (AL)
+  "۔", // Arabic full stop (AL)
+  "\u07c0", // NKo digit zero (R)
 ] as const;
 
 const LTR_LETTERS = [
@@ -66,6 +77,7 @@ const LTR_LETTERS = [
   "한",
   "अ",
   "ก",
+  "Ⅳ", // Roman numeral four (Nl, strong L)
 ] as const;
 
 const neutralPrefixArb = fc.string({
@@ -211,5 +223,103 @@ describe("markdown-direction properties", () => {
         ],
       }),
     ).toBe(true);
+  });
+
+  it("matches Chromium UAX #9 strong RTL punctuation/digits and LTR Roman numerals", () => {
+    for (const rtlStrong of ["؟", "؛", "־", "׳", "״", "׃", "؋", "٭", "۔", "\u07c0"]) {
+      expect(inferFirstStrongDirection(`${rtlStrong} English`)).toBe("rtl");
+    }
+    expect(inferFirstStrongDirection("Ⅳ مرحبا")).toBe("ltr");
+  });
+
+  it("keeps skipped explicit-dir children isolated from root cache lookups", () => {
+    const innerRtl = {
+      type: "element",
+      tagName: "blockquote",
+      properties: { dir: "auto" },
+      children: [{ type: "text", value: "اقتباس داخلي" }],
+    };
+    const outerLtr = {
+      type: "element",
+      tagName: "blockquote",
+      children: [innerRtl, { type: "text", value: "Outer English" }],
+    };
+    // Visiting innerRtl as a skipped child of outerLtr must not poison innerRtl's own root lookup.
+    expect(resolveMarkdownContainerDirection(outerLtr, null)).toBe("ltr");
+    expect(resolveMarkdownContainerDirection(innerRtl, null)).toBe("rtl");
+  });
+
+  it("bounds streaming neutral table scans to O(1) per chunk and memoizes nested containers", () => {
+    const measureStreamingTableVisits = (rows: number): number => {
+      let cellVisits = 0;
+      for (let currentRows = 1; currentRows <= rows; currentRows += 1) {
+        const tbody = {
+          type: "element",
+          tagName: "tbody",
+          children: Array.from({ length: currentRows }, (_, rowIndex) => ({
+            type: "element",
+            tagName: "tr",
+            children: Array.from({ length: 5 }, (_, colIndex) => ({
+              type: "element",
+              tagName: "td",
+              get children() {
+                cellVisits += 1;
+                return [{ type: "text", value: `${rowIndex}.${colIndex}` }];
+              },
+            })),
+          })),
+        };
+        const table = { type: "element", tagName: "table", children: [tbody] };
+        expect(resolveMarkdownContainerDirection(table, null)).toBe("auto");
+      }
+      return cellVisits;
+    };
+
+    const visits50 = measureStreamingTableVisits(50);
+    const visits200 = measureStreamingTableVisits(200);
+    // Unbounded streaming rescans scale 16x from 50 to 200 rows; bounded scans stay strictly linear (~4x).
+    expect(visits200 / visits50).toBeLessThan(5);
+    expect(visits200).toBeLessThan(200 * MAX_DIRECTION_SCAN_NODES);
+
+    // Nested neutral containers reuse cached child directions rather than re-walking O(depth * N).
+    let leafReads = 0;
+    const innerList = {
+      type: "element",
+      tagName: "ul",
+      children: Array.from({ length: 8 }, (_, index) => ({
+        type: "element",
+        tagName: "li",
+        get children() {
+          leafReads += 1;
+          return [{ type: "text", value: `${index}` }];
+        },
+      })),
+    };
+    const chain: Array<{ type: string; tagName: string; children: unknown[] }> = [innerList];
+    for (let depth = 1; depth < 12; depth += 1) {
+      chain.push({ type: "element", tagName: "blockquote", children: [chain[chain.length - 1]] });
+    }
+    for (let index = chain.length - 1; index >= 0; index -= 1) {
+      expect(resolveMarkdownContainerDirection(chain[index], null)).toBe("auto");
+    }
+    // Each leaf's `children` getter is read at most twice (Array.isArray + iteration) on its single walk.
+    expect(leafReads).toBeLessThanOrEqual(8 * 2);
+
+    // Pathological skipped sibling runs are also capped by MAX_DIRECTION_SCAN_NODES.
+    let skippedReads = 0;
+    const manySkippedSiblings = {
+      type: "element",
+      tagName: "blockquote",
+      children: Array.from({ length: 400 }, () => ({
+        type: "element",
+        get tagName() {
+          skippedReads += 1;
+          return "code";
+        },
+        children: [{ type: "text", value: "const x = 1;" }],
+      })),
+    };
+    expect(resolveMarkdownContainerDirection(manySkippedSiblings, null)).toBe("auto");
+    expect(skippedReads).toBeLessThanOrEqual(MAX_DIRECTION_SCAN_NODES);
   });
 });

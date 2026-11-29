@@ -623,6 +623,7 @@ function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: strin
       <span
         className="chip directory-chip tooltip-target"
         data-tooltip={tildifyPath(localTarget.path)}
+        dir="ltr"
         tabIndex={0}
       >
         <FolderIcon size={13} aria-hidden="true" />

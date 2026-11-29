@@ -78,9 +78,16 @@ function flushTableEdgeUpdates(tables: Iterable<ObservedTable>): void {
     const clientWidth = table.scroller.clientWidth;
     const scrollLeft = table.scroller.scrollLeft;
     const scrollWidth = table.scroller.scrollWidth;
-    const direction = window.getComputedStyle(table.scroller).direction === "rtl"
+    // Avoid `getComputedStyle` on every scroll/resize frame when the wrapper
+    // already carries an explicit resolved direction (`"ltr"` or `"rtl"`).
+    const explicitDir = table.wrap.dir;
+    const direction = explicitDir === "rtl"
       ? "rtl"
-      : "ltr";
+      : explicitDir === "ltr"
+        ? "ltr"
+        : window.getComputedStyle(table.scroller).direction === "rtl"
+          ? "rtl"
+          : "ltr";
     const edges = computeHorizontalScrollEdges({
       clientWidth,
       direction,
@@ -526,7 +533,7 @@ export function TableScrollContainer(props: {
     observed.canPin = canPin;
     observed.desiredPinned = desiredPinned;
     flushTableEdgeUpdates([observed]);
-  }, [canPin, desiredPinned]);
+  }, [canPin, desiredPinned, props.dir]);
 
   useEffect(() => {
     const wrap = wrapRef.current;
