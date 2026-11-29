@@ -41,7 +41,7 @@ import type { ForgePrToolArgs, ForgePrToolOperation } from "../pr-status/forge-p
 import { ForgeReadError, type ForgeReadArgs, type ForgeReadOperation, type ForgeRepository } from "../pr-status/forge-tool-contract";
 import { readForgeRepositoryRemotes, type GitHubRepoRef } from "../pr-status/git-remote";
 import { readFactoryOrigin } from "../factory/factory-branch-evidence";
-import { collectFactoryProject } from "../factory/factory-evidence-collector";
+import { collectFactoryProject, FactoryForgeCache } from "../factory/factory-evidence-collector";
 import { createInventoryRemoteConfigReader } from "../pr-status/git-remote-inventory";
 import { prGitSubprocessCaller, type StackCheckoutSource } from "../diagnostics/git-subprocess-diagnostics";
 import { getDesktopStackReader, StackReadObservation, stackMemberships, type StackReader, type StackThreadActivity } from "../stacks/stack-reader";
@@ -1290,6 +1290,7 @@ const FACTORY_ORIGIN_TTL_MS = 30_000;
 class DesktopAppServerService {
   /** Origins by project path. Factory re-lists projects on every focus of its window. */
   private readonly factoryOrigins = new Map<string, { at: number; origin: Promise<FactoryOrigin | undefined> }>();
+  private readonly factoryForgeCache = new FactoryForgeCache();
   private readonly pendingWakesCache = new ThreadPendingWakesCache(async (thread, options) =>
     await buildThreadPendingWakes(this.pendingWakeReaders(), thread, {
       ...options,
@@ -3913,15 +3914,28 @@ class DesktopAppServerService {
     return persisted;
   }
 
+  private async readFactoryCachedPrStatuses(prKeys: readonly string[]) {
+    const keys = prKeys.map((key) => this.prRepositoryAliases.canonicalizeKey(key));
+    const persisted = !this.prStatusRegistryLoaded && keys.length
+      ? await this.getOverlayStore().readPrStatusCache(keys) : undefined;
+    return new Map(prKeys.map((key, index) => {
+      const current = this.getCachedPrStatus(key);
+      const canonical = this.prRepositoryAliases.canonicalizeKey(key);
+      const stored = !this.prStatusRegistryLoaded && canonical === keys[index] ? persisted?.[canonical] : undefined;
+      return [key, stored && !(current && isStalePrStatus(current, stored.pr, stored.fetchedAt)) ? stored : current];
+    }));
+  }
+
   readFactoryProject(request: unknown) {
     let reviews: ReturnType<typeof createThreadReviewStorage> | undefined;
     return collectFactoryProject(request, {
+      forgeCache: this.factoryForgeCache,
       resolveProject: async (directoryKey) => {
         const project = await this.getOverlayStore().getDirectoryLaunchpad({ directoryKey });
         if (!project?.registeredAt || !project.directoryPath || project.federationTarget?.scope === "remote") return undefined;
         return { path: project.directoryPath, origin: await readFactoryOrigin(project.directoryPath) };
       },
-      cachedStatus: (key) => this.readFactoryCachedPrStatus(key),
+      cachedStatuses: (keys) => this.readFactoryCachedPrStatuses(keys),
       readReview: (id) => (reviews ??= createThreadReviewStorage()).get(id),
       github: (...args) => this.getForgeCiClient().requestGithub(...args),
     });

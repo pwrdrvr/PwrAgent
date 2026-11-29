@@ -4,6 +4,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { FactoryBranchProjection, FactoryProjectProjection, FactoryProjectReadRequest } from "@pwragent/shared/factory-projection";
 import { factoryWorkItemKey, type FactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import { chooseSelectOption } from "../../../test/select";
+import { DataTooltipLayer } from "../../../lib/DataTooltipLayer";
 import { FactoryWindow } from "../FactoryWindow";
 
 const projectKey = "directory:/example/aster";
@@ -454,6 +455,8 @@ it.each([
 });
 
 it("displays inventory, PR evidence and local branch times from their own observations", async () => {
+  vi.spyOn(Date, "now").mockReturnValue(observedAt + 6 * 60_000);
+  render(<DataTooltipLayer />);
   const { read } = depot(2);
   await load();
   await confirmPublication(read);
@@ -466,12 +469,60 @@ it("displays inventory, PR evidence and local branch times from their own observ
   });
   await click(prRow(2));
   await click(prRow(1));
-  expect(screen.getByText(/Pull request inventory observed/).querySelector("time"))
-    .toHaveAttribute("datetime", new Date(observedAt + 120_000).toISOString());
+  for (const [label, offset] of [
+    [/Pull request inventory observed/, 2], [/GitHub evidence observed/, 0], [/Local branch observed/, 1],
+  ] as const) {
+    const time = screen.getByText(label).querySelector("time");
+    expect(time).toHaveAttribute("datetime", new Date(observedAt + offset * 60_000).toISOString());
+    expect(time).toHaveAttribute("tabindex", "0");
+    expect(time).toHaveAttribute("data-tooltip", expect.any(String));
+    expect(time).toHaveTextContent(new Intl.RelativeTimeFormat(undefined, { style: "short" }).format(offset - 6, "minute"));
+  }
+  const time = screen.getByText(/GitHub evidence observed/).querySelector("time")!;
+  const matches = time.matches.bind(time);
+  vi.spyOn(time, "matches").mockImplementation((selector) => selector === ":focus-visible" || matches(selector));
+  act(() => time.focus());
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(time.dataset.tooltip!);
+  expect(time).toHaveAccessibleDescription(time.dataset.tooltip!);
+});
+
+it("passes refresh only from refresh controls and shows the selected observation age", async () => {
+  vi.spyOn(Date, "now").mockReturnValue(observedAt + 6 * 60_000);
+  const { read } = depot(2);
+  await load();
+  expect(read.mock.lastCall?.[0].refresh).toBeUndefined();
+  const result = selectionResponse(1);
+  if (result.selected?.kind !== "observed") throw new Error("Expected selection fixture");
+  read.mockResolvedValueOnce({
+    ...result,
+    authority: { source: "local_owner_github", observedAt: observedAt + 2 * 60_000 },
+    selected: { ...result.selected, observedAt },
+  });
+  await click(prRow(1));
+  expect(read.mock.lastCall?.[0].refresh).toBeUndefined();
   expect(screen.getByText(/GitHub evidence observed/).querySelector("time"))
     .toHaveAttribute("datetime", new Date(observedAt).toISOString());
-  expect(screen.getByText(/Local branch observed/).querySelector("time"))
-    .toHaveAttribute("datetime", new Date(observedAt + 60_000).toISOString());
+  await act(async () => { fireEvent.focus(window); });
+  expect(read.mock.lastCall?.[0]).toMatchObject({ projectKey, repository: repo.name });
+  expect(read.mock.lastCall?.[0].refresh).toBeUndefined();
+  await click(screen.getByRole("button", { name: "Refresh evidence" }));
+  expect(read.mock.lastCall?.[0]).toMatchObject({ refresh: true, selection: { number: 1 } });
+  await load();
+  expect(read.mock.lastCall?.[0].refresh).toBe(true);
+});
+
+it("withdraws a linked open PR when a truncated inventory confirms it ended", async () => {
+  const { read } = depot(2);
+  await load();
+  await confirmPublication(read);
+  const inventory = {
+    ...list(2), pullRequests: list(2).pullRequests.slice(1), truncated: true,
+    terminalPullRequestNumbers: [1],
+  };
+  read.mockResolvedValueOnce(inventory);
+  await load();
+  expect(screen.queryByRole("button", { name: /^Improve cache 1/ })).toBeNull();
+  expect(screen.getByRole("button", { name: /^fix\/focus/ })).toBeVisible();
 });
 
 it("compares an explicitly tracked off-page PR in one selected read through the local row", async () => {
@@ -487,15 +538,22 @@ it("compares an explicitly tracked off-page PR in one selected read through the 
   read.mockResolvedValueOnce(branchResponse(candidate));
   await click(screen.getByRole("button", { name: "Read branch evidence" }));
   await click(screen.getByRole("button", { name: /^fix\/focus/ }));
+  const mismatch = selectionResponse(2, { ...candidate, publication: "revision_changed" }, { headOid, baseOid: nextBase });
+  if (mismatch.selected?.kind !== "observed") throw new Error("Missing selected evidence.");
+  mismatch.selected.evidence.pullRequest = list(42).pullRequests[41]!;
+  read.mockResolvedValueOnce({ ...mismatch, pullRequests: list(25).pullRequests, truncated: true });
+  await click(screen.getByRole("button", { name: "Compare tracked PR #42" }));
+  expect(read.mock.lastCall?.[0].refresh).toBeUndefined();
   const response = selectionResponse(2, { ...candidate, publication: "confirmed", stage: "published" });
   if (response.selected?.kind !== "observed") throw new Error("Missing selected evidence.");
   response.selected.evidence.pullRequest = list(42).pullRequests[41]!;
   read.mockResolvedValueOnce({ ...response, pullRequests: list(25).pullRequests, truncated: true });
-  await click(screen.getByRole("button", { name: "Compare tracked PR #42" }));
+  await click(screen.getByRole("button", { name: "Refresh evidence" }));
+  expect(read.mock.lastCall?.[0].refresh).toBe(true);
 
   expect(prRow(42)).toHaveAttribute("data-row-key", candidate.outcomeId);
-  expect(read.mock.calls.map(([args]) => args.selection?.number)).toEqual([undefined, undefined, 42]);
-  expect(read.mock.lastCall?.[0].selection).toMatchObject({ repositoryId: repo.id, number: 42, expected: undefined });
+  expect(read.mock.calls.map(([args]) => args.selection?.number)).toEqual([undefined, undefined, 42, 42]);
+  expect(read.mock.lastCall?.[0].selection).toMatchObject({ repositoryId: repo.id, number: 42, expected: { headOid, baseOid: nextBase } });
 });
 
 it("re-lists registered projects when the window regains focus without reading GitHub", async () => {

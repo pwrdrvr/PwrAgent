@@ -206,7 +206,8 @@ function evidenceChecks(evidence: FactoryEvidenceSnapshot, rollupPassed: boolean
  */
 export function rollupPassedAtHead(pr: FactoryProjectPullRequest | undefined, evidence: FactoryEvidenceSnapshot): boolean {
   const head = evidence.revision?.headOid;
-  return pr?.activity?.checks === "passed" && !!head && pr.revision?.headOid === head;
+  return pr?.activity?.checks === "passed" && !!head && pr.revision?.headOid === head
+    && !evidence.receipts.some((receipt) => receipt.required);
 }
 
 function evidenceReview(evidence: FactoryEvidenceSnapshot): FactoryStageState {

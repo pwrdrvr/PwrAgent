@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type {
   FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest,
   FactoryEvidenceSnapshot,
@@ -163,7 +163,7 @@ function FactoryBoard(props: {
       .find(Boolean)?.key);
   const [filter, setFilter] = useState<Filter>("All");
   const project = props.projects.find((candidate) => candidate.key === projectKey);
-  const scope = project?.origin ? { projectKey: project.key, repository: project.origin.repository } : undefined;
+  const scope = useMemo(() => project?.origin ? { projectKey: project.key, repository: project.origin.repository } : undefined, [project]);
   const label = props.projects.find((candidate) => candidate.key === reads.board?.scope.projectKey)?.label;
   const board = label === undefined ? undefined : reads.board;
   const [online, setOnline] = useState(() => navigator.onLine);
@@ -196,6 +196,12 @@ function FactoryBoard(props: {
       window.removeEventListener("offline", change);
     };
   }, []);
+  useEffect(() => {
+    if (!scope || !online || !board?.inventory || board.scope.projectKey !== scope.projectKey) return;
+    const reread = () => { void readScope(scope); };
+    window.addEventListener("focus", reread);
+    return () => window.removeEventListener("focus", reread);
+  }, [board, online, readScope, scope]);
   const evidence = new Map<number, FactoryEvidenceSnapshot>();
   for (const [number, info] of board?.details ?? []) {
     if (info.evidence) evidence.set(number, info.evidence);
@@ -247,7 +253,7 @@ function FactoryBoard(props: {
             adding={props.adding}
             onSelect={selectProject}
             onRefresh={() => {
-              if (scope) void readScope(scope);
+              if (scope) void readScope(scope, undefined, true);
             }} />
         </div>
         {board?.inventory ? (
@@ -316,11 +322,12 @@ function FactoryBoard(props: {
             drawerRef={drawerRef} titleRef={titleRef} onClose={close}
             openThread={props.openThread}
             onCompare={() => {
-              if (trackedPr) void readPr(trackedPr.number, true, undefined, trackedPr.repositoryId);
+              if (trackedPr) void readPr(trackedPr.number, true, { repositoryId: trackedPr.repositoryId });
               else if (prNumber !== undefined) void readPr(prNumber, true);
             }}
             onRefresh={(checks) => {
-              if (prNumber !== undefined) void readPr(prNumber, false, checks);
+              if (prNumber !== undefined) void readPr(prNumber, false, { checks, refresh: checks === undefined });
+              else if (trackedPr) void readPr(trackedPr.number, true, { repositoryId: trackedPr.repositoryId, refresh: true });
               else if (board?.branch) void readScope(board.scope, board.branch.request);
             }} />
         ) : null}

@@ -7682,16 +7682,20 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     }).immediate();
   }
 
-  async readPrStatusCache(prKey?: string): Promise<Record<string, PrStatusCacheEntry>> {
+  async readPrStatusCache(prKey?: string | readonly string[]): Promise<Record<string, PrStatusCacheEntry>> {
+    if (typeof prKey === "object" && prKey.length === 0) return {};
     const rows = (prKey === undefined
       ? this.stateDb.raw.prepare(
         `SELECT pr_key, provider, fetched_at, payload
          FROM pr_status_cache`,
       ).all()
-      : this.stateDb.raw.prepare(
+      : typeof prKey === "string" ? this.stateDb.raw.prepare(
         `SELECT pr_key, provider, fetched_at, payload
          FROM pr_status_cache WHERE pr_key = ?`,
-      ).all(prKey)) as Array<{
+      ).all(prKey) : this.stateDb.raw.prepare(
+        `SELECT pr_key, provider, fetched_at, payload
+         FROM pr_status_cache WHERE pr_key IN (SELECT value FROM json_each(?))`,
+      ).all(JSON.stringify(prKey))) as Array<{
         pr_key: string;
         provider: string | null;
         fetched_at: number;
