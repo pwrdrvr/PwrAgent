@@ -18,8 +18,11 @@ says when to read this document. Relative links were updated for this location.
 `star-map.webp` (Star Map, Orbit layout, with a chat card and its terminal)
 and `backends.webp` (new thread with the agent menu open) come from the two
 `webp` tests in `e2e/readme-screenshots.inspect.spec.ts`. pwragent.ai uses
-the same two frames. Capture them from the release being advertised: check
-out its tag in a worktree, `pnpm install`, then
+the same two frames. Capture them from the release being advertised. A
+release tag older than these tests does not contain them, so check out the
+tag in a worktree, cherry-pick the commit that added the tests and
+`e2e/fixtures/showcase-screenshots.ts` onto it (without committing), run
+`pnpm install`, then
 
 ```bash
 pnpm --filter @pwragent/desktop build
@@ -70,6 +73,9 @@ Re-capture all five with:
 ```bash
 pnpm --filter @pwragent/desktop screenshot:readme
 ```
+
+That script skips the two `webp` tests (`--grep-invert webp`), so it never
+rewrites the release WebPs from the current checkout.
 
 For the **docs-site** screenshots (the `docs.pwragent.ai` site —
 Settings → Applications / Worktrees / Models panels, Settings →

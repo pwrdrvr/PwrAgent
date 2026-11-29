@@ -758,18 +758,25 @@ const SHOWCASE_GATEWAY_INSTANCE_ID = "e2e_gateway_riley0ws";
 
 function encodeReadmeWebp(pngPath: string, webpBasename: string): void {
   mkdirSync(screenshotDir, { recursive: true });
-  execFileSync(
-    "cwebp",
-    [
-      "-quiet",
-      "-q", "82",
-      "-m", "6",
-      "-resize", "1600", "0",
-      pngPath,
-      "-o", path.join(screenshotDir, webpBasename),
-    ],
-    { stdio: "inherit" },
-  );
+  try {
+    execFileSync(
+      "cwebp",
+      [
+        "-quiet",
+        "-q", "82",
+        "-m", "6",
+        "-resize", "1600", "0",
+        pngPath,
+        "-o", path.join(screenshotDir, webpBasename),
+      ],
+      { stdio: "inherit" },
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new Error("cwebp was not found on PATH; install it with `brew install webp`.", { cause: error });
+    }
+    throw error;
+  }
 }
 
 /** Capture a window to a temp PNG and publish it as a README WebP. */
@@ -858,8 +865,9 @@ async function chooseChatCardAutoAccess(map: Page, chat: Locator): Promise<void>
   const settingsMenu = chat.getByRole("button", { name: /^Thread settings:/ });
   if ((await settingsMenu.count()) > 0) {
     await settingsMenu.click();
-    await map.getByRole("menuitem", { name: /^Access/ }).click();
-    await map.getByRole("menuitemradio", { name: "Auto", exact: true }).click();
+    // v1.5.x anchors this menu inside the card, so it is scoped to it.
+    await chat.getByRole("menuitem", { name: /^Access/ }).click();
+    await chat.getByRole("menuitemradio", { name: "Auto", exact: true }).click();
     await expect(chat.getByRole("button", { name: /^Thread settings: Auto/ })).toBeVisible();
     return;
   }
@@ -965,8 +973,11 @@ test("star-map webp — Orbit layout with a chat card and its terminal", async (
       titleSubstring: STAR_MAP_WINDOW_TITLE,
     });
   } finally {
-    await app?.close();
-    await gateway.close();
+    try {
+      await app?.close();
+    } finally {
+      await gateway.close();
+    }
   }
 });
 
@@ -1000,7 +1011,7 @@ test("backends webp — new thread with the agent menu open", async () => {
       .toBe(true);
 
     await app.window
-      .getByRole("button", { name: new RegExp(SHOWCASE_CHAT_THREAD.title) })
+      .getByRole("button", { name: SHOWCASE_CHAT_THREAD.title, exact: true })
       .first()
       .click();
     await app.window.getByRole("button", { name: "New thread", exact: true }).first().click();
@@ -1025,8 +1036,9 @@ test("backends webp — new thread with the agent menu open", async () => {
 });
 
 /**
- * Park animations and the caret, as the docs-site captures do, so a
- * capture does not catch a scanner mid-sweep.
+ * Park animations, as the docs-site captures do, so a capture does not
+ * catch a scanner mid-sweep. Unlike those captures, the caret stays: the
+ * Star Map frame shows the terminal's cursor on purpose.
  */
 async function holdMotionStill(page: Page): Promise<void> {
   await page.emulateMedia({ reducedMotion: "reduce" });
