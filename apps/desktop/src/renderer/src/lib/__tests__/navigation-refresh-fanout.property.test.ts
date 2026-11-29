@@ -573,3 +573,71 @@ it.each(["legacy notice", "failed read", "stream gap", "reopen"])("recovers a pe
     expect(queries.getSnapshot().resources.get("group-0")?.state).toMatchObject({ page: { countsRevision: "recovered" }, stale: false });
   } finally { finish(); queries.dispose(); }
 });
+
+it("excludes cross-project row events from a partial scoped tray even without childRowDependencies", async () => {
+  const directoryKey = "directory:/project-a";
+  const otherKey = "directory:/project-b";
+  const trayRequest: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", inventory: "viewer", pageSize: 10,
+    query: { kind: "children", directoryKey, parent: { backend: "codex", threadId: "parent-0" } } };
+  const read = vi.fn(async (sent: NavigationQueryRequest) => ({ ...page(sent), complete: false, nextCursor: "next" }));
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  try {
+    queries.setDemand(new Map([["tray", trayRequest]]));
+    await until(() => idle(queries));
+    read.mockClear();
+    queries.invalidate(undefined, undefined, { backend: "codex",
+      navigationDirectoryScope: { version: 1, directoryKeys: [otherKey] },
+      notification: { method: "thread/status/changed", params: { threadId: "other-thread" } } } as AgentEvent);
+    await queries.refresh(undefined, undefined, true);
+    expect(read).not.toHaveBeenCalled();
+  } finally { queries.dispose(); }
+});
+
+it("tracks loadingMore only for explicit loadMore/restart calls and never for background refreshes", async () => {
+  const replies: Array<(value: NavigationQueryPage) => void> = [];
+  const trayRequest: NavigationQueryRequest = { ...request(0), pageSize: 1 };
+  const partialPage = (revision: string, complete = false): NavigationQueryPage => ({
+    ...page(trayRequest, revision), complete, ...(complete ? {} : { nextCursor: `cursor-${revision}` }),
+  });
+  const read = vi.fn((_sent: NavigationQueryRequest) => new Promise<NavigationQueryPage>((resolve) => replies.push(resolve)));
+  const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+  try {
+    queries.setDemand(new Map([["tray", trayRequest]]));
+    await until(() => replies.length === 1);
+    expect(queries.getSnapshot().resources.get("tray")?.loading).toBe(true);
+    expect(queries.getSnapshot().resources.get("tray")?.loadingMore).toBeFalsy();
+    replies.shift()!(partialPage("0"));
+    await until(() => idle(queries));
+
+    // Background refresh sets loading, never loadingMore.
+    queries.invalidate("tray");
+    const bgRefresh = queries.refresh(undefined, undefined, true);
+    await until(() => replies.length === 1);
+    expect(queries.getSnapshot().resources.get("tray")?.loading).toBe(true);
+    expect(queries.getSnapshot().resources.get("tray")?.loadingMore).toBeFalsy();
+
+    // Clicking Load more while a background refresh is in flight immediately
+    // sets loadingMore and deduplicates a second click.
+    const firstClick = queries.loadMore("tray");
+    const secondClick = queries.loadMore("tray");
+    expect(queries.getSnapshot().resources.get("tray")?.loadingMore).toBe(true);
+    replies.shift()!(partialPage("1"));
+    await until(() => replies.length === 1);
+    expect(queries.getSnapshot().resources.get("tray")?.loadingMore).toBe(true);
+    replies.shift()!({ ...partialPage("1", true), entries: [{ ...page(trayRequest, "1").entries[0]!, orderKey: "1",
+      row: { ...page(trayRequest, "1").entries[0]!.row, id: "parent-0-child-2",
+        ref: { backend: "codex", threadId: "parent-0-child-2" } } }] });
+    await Promise.all([bgRefresh, firstClick, secondClick]);
+    expect(read).toHaveBeenCalledTimes(3);
+    expect(queries.getSnapshot().resources.get("tray")?.loading).toBe(false);
+    expect(queries.getSnapshot().resources.get("tray")?.loadingMore).toBeFalsy();
+
+    // Restart also marks loadingMore while in flight.
+    const restarting = queries.restart("tray");
+    await until(() => replies.length === 1);
+    expect(queries.getSnapshot().resources.get("tray")?.loadingMore).toBe(true);
+    replies.shift()!(partialPage("2"));
+    await restarting;
+    expect(queries.getSnapshot().resources.get("tray")?.loadingMore).toBeFalsy();
+  } finally { queries.dispose(); replies.splice(0).forEach((resolve) => resolve(partialPage("end", true))); }
+});

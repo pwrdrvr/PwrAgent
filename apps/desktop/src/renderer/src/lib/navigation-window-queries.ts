@@ -72,6 +72,8 @@ export type NavigationWindowResource = {
   id: string;
   state: NavigationPageState;
   loading: boolean;
+  /** Explicit operator continuation (`loadMore`) or restart (`restart`) is in flight. */
+  loadingMore?: boolean;
   /** Cached membership awaiting a fresh owner read; existing row metadata wins. */
   restoredFromCache?: boolean;
   /** Latest publication extends a previously accepted immutable owner generation. */
@@ -96,13 +98,15 @@ function activityDirectoryIndex(state: NavigationPageState | undefined,
   return { request: state.request, keys };
 }
 
-/** A complete tray can use its own membership for activity and seen notices. Its embedded
- * descriptor is redundant when the window already refreshes that project
- * through its directory index. Partial trays still need off-page counts. */
+/** A tray with complete child membership (either a complete page or an owner
+ * child-row proof) can use its own membership for activity and seen notices.
+ * Its embedded descriptor is redundant when the window already refreshes that
+ * project through its directory index. */
 function indexCoversTrayActivity(index: ActivityDirectoryIndex | undefined, request: NavigationQueryRequest,
-  page: NavigationQueryPage | undefined): boolean {
+  page: NavigationQueryPage | undefined, hasCompleteChildMembership = false): boolean {
   return Boolean(index && request.query.kind === "children" && request.query.directoryKey !== undefined
-    && page?.complete && (page.rangeStart ?? 0) === 0 && page.coverage.state === "complete"
+    && ((page?.complete && (page.rangeStart ?? 0) === 0) || hasCompleteChildMembership)
+    && page?.coverage.state === "complete"
     && federationTargetsEqual(index.request.federationTarget, request.federationTarget)
     && (index.request.inventory ?? "owner") === (request.inventory ?? "owner")
     && (index.request.backend ?? "all") === (request.backend ?? "all")
@@ -198,8 +202,10 @@ type Resource = {
 type ResumeBudget = { reads: number; until?: number };
 type OwnerPageProof = {
   dependencies?: NavigationMetadataDependencies;
+  childRowDependencies?: NavigationMetadataDependencies;
   viewerRowOwners?: readonly string[];
   directoryGitProof?: NavigationQueryPage["directoryGitProof"];
+  childRowBytes: number;
   gitBytes: number;
   bytes: number;
 };
@@ -288,6 +294,7 @@ export class NavigationWindowQueries {
   private readonly recentPinPublications = new Set<string>();
   private readonly readWaiters = new Map<Resource, (admitted: boolean) => void>();
   private readonly pendingWindowRefreshes = new Map<string, Promise<void>>();
+  private readonly activeExplicitPaging = new Map<string, Promise<void>>();
   private snapshot: NavigationWindowQueriesState = { resources: new Map() };
 
   private nextLogical = 0;
@@ -515,28 +522,33 @@ export class NavigationWindowQueries {
     if (!page) return { state };
     const remote = state.request.federationTarget?.scope === "remote";
     const metadataDependencies = remote && page.metadataDependencies?.workingStatePaths ? page.metadataDependencies : undefined;
+    const rawChildRowDependencies = page.childRowDependencies;
     const viewerRowOwners = !remote && state.request.inventory === "viewer" ? page.viewerRowOwners : undefined;
     const gitProof = page.directoryGitProof;
-    if (!metadataDependencies && !viewerRowOwners && !gitProof) return { state };
+    if (!metadataDependencies && !rawChildRowDependencies && !viewerRowOwners && !gitProof) return { state };
     const rows = { ...page };
     if (gitProof) delete rows.directoryGitProof;
     if (metadataDependencies) delete rows.metadataDependencies;
+    if (rawChildRowDependencies) delete rows.childRowDependencies;
     if (viewerRowOwners) delete rows.viewerRowOwners;
     // Removing a JSON field saves its name, value, and one separating comma.
     const encoder = new TextEncoder();
     const gitBytes = gitProof ? encoder.encode(JSON.stringify({ directoryGitProof: gitProof })).byteLength - 1 : 0;
+    const childRowBytes = rawChildRowDependencies
+      ? encoder.encode(JSON.stringify({ childRowDependencies: rawChildRowDependencies })).byteLength - 1 : 0;
     const ownerBytes = metadataDependencies || viewerRowOwners
       ? encoder.encode(JSON.stringify({ metadataDependencies, viewerRowOwners })).byteLength - 1 : 0;
-    const proofBytes = ownerBytes + gitBytes;
+    const proofBytes = ownerBytes + childRowBytes + gitBytes;
     const rowBytes = this.pageBytes(page) - proofBytes;
     if (rows.remoteOwner?.ownerContentBytes !== undefined) {
       rows.remoteOwner = { ...rows.remoteOwner, ownerContentBytes: rowBytes };
     }
     this.pageSizes.set(rows, rowBytes);
     const dependencies = metadataDependencies && readNavigationMetadataDependencies(metadataDependencies);
+    const childRowDependencies = rawChildRowDependencies && readNavigationMetadataDependencies(rawChildRowDependencies);
     const directoryGitProof = gitProof ? readDirectoryGitProof(gitProof) : undefined;
-    return { state: { ...state, page: rows }, ...(dependencies || viewerRowOwners || directoryGitProof
-      ? { ownerProof: { dependencies, viewerRowOwners, directoryGitProof, gitBytes, bytes: proofBytes } } : {}) };
+    return { state: { ...state, page: rows }, ...(dependencies || childRowDependencies || viewerRowOwners || directoryGitProof
+      ? { ownerProof: { dependencies, childRowDependencies, viewerRowOwners, directoryGitProof, childRowBytes, gitBytes, bytes: proofBytes } } : {}) };
   }
 
   private deleteOwnerProof(page: NavigationQueryPage | undefined): void {
@@ -565,8 +577,9 @@ export class NavigationWindowQueries {
   }
 
   private withoutGitProof(proof: OwnerPageProof): OwnerPageProof | undefined {
-    return proof.dependencies || proof.viewerRowOwners
-      ? { dependencies: proof.dependencies, viewerRowOwners: proof.viewerRowOwners, gitBytes: 0, bytes: proof.bytes - proof.gitBytes }
+    return proof.dependencies || proof.childRowDependencies || proof.viewerRowOwners
+      ? { dependencies: proof.dependencies, childRowDependencies: proof.childRowDependencies,
+        viewerRowOwners: proof.viewerRowOwners, childRowBytes: proof.childRowBytes, gitBytes: 0, bytes: proof.bytes - proof.gitBytes }
       : undefined;
   }
 
@@ -673,7 +686,7 @@ export class NavigationWindowQueries {
     for (const resource of this.resources.values()) {
       if (!visible) {
         this.release(resource);
-        resource.value = { ...resource.value, loading: false };
+        resource.value = { ...resource.value, loading: false, loadingMore: false };
       } else {
         // Replace the lifetime rather than revive a released token or pending read.
         const next: Resource = { ...resource, token: `${this.prefix}:${++this.nextResource}`,
@@ -977,7 +990,9 @@ export class NavigationWindowQueries {
     const target = request.federationTarget;
     const ownerId = target?.scope === "remote" ? target.instanceId : undefined;
     const page = candidate?.state.page;
-    const ownerPaths = page?.coverage.state === "complete" ? candidate?.ownerProof?.dependencies?.workingStatePaths : undefined;
+    const ownerPaths = page?.coverage.state === "complete"
+      ? candidate?.ownerProof?.dependencies?.workingStatePaths ?? candidate?.ownerProof?.childRowDependencies?.workingStatePaths
+      : undefined;
     if (evidence === "match-only") {
       // A known checkout match already fences this generation. An incomplete
       // page without a match can still resolve the notice on a later page.
@@ -1087,12 +1102,14 @@ export class NavigationWindowQueries {
       // local pin-summary publication refreshes this delegated projection.
       if (!resolvesPeer && gitRevisions && !resource.pending && !resource.value.state.stale) return false;
     }
+    const childRows = request.query.kind === "children" && page ? this.ownerPageProofs.get(page)?.childRowDependencies : undefined;
+    const completeChildSet = Boolean((page?.complete && (page.rangeStart ?? 0) === 0) || childRows);
     if (method === "pullRequest/status/updated") {
       // Directory counts and descriptors contain no PR status, even while a
       // read is in flight. An attachment change is a separate event.
       if (request.query.kind === "directory-index") return false;
       if (resource.membershipUncertain || resource.prAttachmentsUncertain || page?.coverage.state !== "complete") return true;
-      const dependencies = this.ownerPageProofs.get(page)?.dependencies ?? this.metadataDependencies(page);
+      const dependencies = this.ownerPageProofs.get(page)?.dependencies ?? this.metadataDependencies(page) ?? childRows;
       const key = event.notification.method === "pullRequest/status/updated"
         && typeof event.notification.params.prKey === "string" ? event.notification.params.prKey : undefined;
       if (dependencies?.prKeysComplete) {
@@ -1117,9 +1134,10 @@ export class NavigationWindowQueries {
         return revision !== undefined && revision !== gitRevisions.repository && revision !== gitRevisions.descriptor;
       }
     }
+    const trayCoveredByIndex = indexCoversTrayActivity(activityIndex, request, page, Boolean(childRows));
     const scopedActivity = method === "turn/started" && directoryScope !== undefined && request.query.kind === "children"
       && federationTargetsEqual(request.federationTarget, event.federationTarget)
-      && !indexCoversTrayActivity(activityIndex, request, page);
+      && !trayCoveredByIndex;
     if ((seen || scopedActivity) && !resource.membershipUncertain && page?.coverage.state === "complete"
       && typeof params?.threadId === "string") {
       const dependencies = this.ownerPageProofs.get(page)?.dependencies ?? this.metadataDependencies(page);
@@ -1135,13 +1153,13 @@ export class NavigationWindowQueries {
       // A complete tray proves its own rows. Its descriptor counts the whole
       // project even when the owner could not include the dependency proof.
       if (request.query.kind === "children" && request.query.directoryKey && page.selectionDirectory) {
-        if (seen && !indexCoversTrayActivity(activityIndex, request, page)) return "selection-directory";
+        if (seen && !trayCoveredByIndex) return "selection-directory";
         if (scopedActivity && directoryScope.includes(request.query.directoryKey)) return true;
       }
     }
     if (request.federationTarget?.scope === "remote" && federationTargetsEqual(request.federationTarget, event.federationTarget)) {
       if (!resource.membershipUncertain && page?.coverage.state === "complete" && workingState) {
-        const dependencies = this.ownerPageProofs.get(page)?.dependencies ?? this.metadataDependencies(page);
+        const dependencies = this.ownerPageProofs.get(page)?.dependencies ?? this.metadataDependencies(page) ?? childRows;
         if (typeof params?.worktreePath === "string" && dependencies?.workingStatePaths) {
           return dependencies.workingStatePaths.includes(params.worktreePath);
         }
@@ -1152,7 +1170,7 @@ export class NavigationWindowQueries {
         && (request.query.kind === "exact" || request.query.kind === "children")) return "selection-directory";
     }
     if (request.inventory === "viewer" && request.federationTarget?.scope !== "remote" && !resource.membershipUncertain
-      && page?.coverage.state === "complete" && request.query.kind !== "children") {
+      && page?.coverage.state === "complete" && (request.query.kind !== "children" || !completeChildSet)) {
       const dependencies = this.metadataDependencies(page);
       if (dependencies && event.federationTarget?.scope !== "remote"
         && method === "navigation/remoteThreadPins/changed" && params.rowChanges && params.instanceId) {
@@ -1164,7 +1182,9 @@ export class NavigationWindowQueries {
         return this.hasThreadDependency(dependencies, navigationIdentityKey(ref)) && (seen ? "thread-dependency" : true);
       }
     }
-    if (request.query.kind === "directory" && directoryScope && !resource.membershipUncertain
+    const directoryScopedKey = request.query.kind === "directory" ? request.query.directoryKey
+      : request.query.kind === "children" && !completeChildSet ? request.query.directoryKey : undefined;
+    if (directoryScopedKey && directoryScope && !resource.membershipUncertain
       && (!request.backend || request.backend === "all")
       && !navigationInvalidationMayChangeMembership(method)
       && method !== "navigation/directoryGitStatus/updated"
@@ -1175,13 +1195,21 @@ export class NavigationWindowQueries {
       // membership-only v1 scopes from earlier peers do not cover.
       // Loaded roots and linked paths cannot supply a negative membership proof.
       // A pending membership read retains its broad fence until accepted.
-      return directoryScope.includes(request.query.directoryKey) && (seen ? "directory-scope" : true);
+      if (request.query.kind === "children" && typeof params?.threadId === "string"
+        && navigationIdentitiesEqual(request.query.parent, { backend: event.backend, threadId: params.threadId, ownerInstanceId: sourceOwner })) {
+        return seen ? "parent-or-row" : true;
+      }
+      return directoryScope.includes(directoryScopedKey) && (seen ? "directory-scope" : true);
+    }
+    if (workingState && typeof params?.worktreePath === "string" && !resource.membershipUncertain && page?.coverage.state === "complete"
+      && federationTargetsEqual(request.federationTarget, event.federationTarget) && childRows?.workingStatePaths) {
+      return childRows.workingStatePaths.includes(params.worktreePath);
     }
     if (workingState && typeof params?.worktreePath === "string" && !resource.membershipUncertain && page
       && federationTargetsEqual(request.federationTarget, event.federationTarget)
       && this.excludesWorkingStatePaths(request, page, sourceOwner, params.worktreePath)) return false;
     if (request.query.kind === "children" && !resource.membershipUncertain
-      && page?.complete && (page.rangeStart ?? 0) === 0 && page.coverage.state === "complete"
+      && completeChildSet && page?.coverage.state === "complete"
       && (!navigationInvalidationMayChangeMembership(method)
         || method === "thread/pin/added" || method === "thread/pin/removed"
         || (method === "navigation/remoteThreadPins/changed" && Array.isArray(params.rowChanges)))) {
@@ -1191,6 +1219,17 @@ export class NavigationWindowQueries {
       // A pending membership refresh may discover rows absent from its baseline;
       // their subsequent events must fence that read and request a replacement.
       // Unknown membership events still discover newly created/reparented children.
+      const hasChild = (ref: NavigationIdentity): boolean => {
+        if (page.complete && (page.rangeStart ?? 0) === 0) {
+          return page.entries.some(({ row }) => navigationIdentitiesEqual(row.ref, ref));
+        }
+        if (!childRows) return true;
+        if (request.federationTarget?.scope === "remote") {
+          if (ref.ownerInstanceId !== request.federationTarget.instanceId) return false;
+          return this.hasThreadDependency(childRows, navigationIdentityKey({ ...ref, ownerInstanceId: undefined }));
+        }
+        return this.hasThreadDependency(childRows, navigationIdentityKey(ref));
+      };
       const ownerInstanceId = event.federationTarget?.scope === "remote" ? event.federationTarget.instanceId
         : method === "navigation/remoteThreadPins/changed" ? params.instanceId : undefined;
       if (method === "navigation/remoteThreadPins/changed" && params.rowChanges && params.instanceId
@@ -1198,16 +1237,17 @@ export class NavigationWindowQueries {
         // The cache compared complete published populations, including
         // placement. Ordinary pin mutations and new members carry no proof.
         const parent = request.query.parent;
-        return params.rowChanges.some((ref) => navigationIdentitiesEqual(parent, ref)
-          || page.entries.some(({ row }) => navigationIdentitiesEqual(row.ref, ref)));
+        return params.rowChanges.some((ref) => navigationIdentitiesEqual(parent, ref) || hasChild(ref));
       }
       if (typeof params?.threadId === "string") {
         const ref = { backend: event.backend, threadId: params.threadId, ownerInstanceId };
-        const matches = navigationIdentitiesEqual(request.query.parent, ref)
-          || page.entries.some(({ row }) => navigationIdentitiesEqual(row.ref, ref));
+        const matches = navigationIdentitiesEqual(request.query.parent, ref) || hasChild(ref);
         return matches && (seen ? "parent-or-row" : true);
       }
       if (method === "navigation/threadGitWorkingState/updated" && typeof params?.worktreePath === "string") {
+        if (childRows?.workingStatePaths && federationTargetsEqual(request.federationTarget, event.federationTarget)) {
+          return childRows.workingStatePaths.includes(params.worktreePath);
+        }
         return !this.excludesWorkingStatePaths(request, page, ownerInstanceId, params.worktreePath);
       }
     }
@@ -1258,41 +1298,70 @@ export class NavigationWindowQueries {
     return this.read(resource, false, anchor);
   }
 
+  private runExplicitPaging(id: string, task: (resource: Resource, targetResumeKey: string) => Promise<void>): Promise<void> {
+    const existing = this.activeExplicitPaging.get(id);
+    if (existing) return existing;
+    const initial = this.resources.get(id);
+    if (!initial || !this.isCurrent(initial)) return Promise.resolve();
+    const targetResumeKey = this.resumeKey(initial);
+    const setLoadingMore = (loadingMore: boolean) => {
+      const current = this.resources.get(id);
+      if (!current || this.resumeKey(current) !== targetResumeKey) return;
+      if (Boolean(current.value.loadingMore) === loadingMore) return;
+      current.value = { ...current.value, loadingMore };
+      this.publish();
+    };
+    setLoadingMore(true);
+    let run!: Promise<void>;
+    run = (async () => {
+      try {
+        let resource = this.resources.get(id);
+        // A refresh can begin between the button's render and its click, or a
+        // demand update can replace the same collection while that refresh settles.
+        while (resource && this.resumeKey(resource) === targetResumeKey && resource.pending) {
+          await resource.pending;
+          resource = this.resources.get(id);
+          if (resource && this.resumeKey(resource) === targetResumeKey && !resource.value.loadingMore) {
+            resource.value = { ...resource.value, loadingMore: true };
+            this.publish();
+          }
+        }
+        if (!resource || !this.isCurrent(resource) || this.resumeKey(resource) !== targetResumeKey) return;
+        await task(resource, targetResumeKey);
+      } finally {
+        if (this.activeExplicitPaging.get(id) === run) this.activeExplicitPaging.delete(id);
+        setLoadingMore(false);
+      }
+    })();
+    this.activeExplicitPaging.set(id, run);
+    return run;
+  }
+
   /** The operator's explicit return to the start of a list, discarding its anchor and loaded range. */
   async restart(id: string): Promise<void> {
-    const resource = this.resources.get(id);
-    if (!resource) return;
-    while (this.isCurrent(resource) && resource.pending) await resource.pending;
-    if (!this.isCurrent(resource)) return;
-    resource.anchor = undefined;
-    resource.membershipUncertain = true;
-    resource.value = { ...resource.value, state: { ...resource.value.state, rebaselineRequired: false, stale: true } };
-    return this.read(resource, false, undefined, true);
+    return this.runExplicitPaging(id, async (resource) => {
+      resource.anchor = undefined;
+      resource.membershipUncertain = true;
+      resource.value = { ...resource.value, state: { ...resource.value.state, rebaselineRequired: false, stale: true } };
+      await this.read(resource, false, undefined, true);
+    });
   }
 
   async loadMore(id: string): Promise<void> {
-    let resource = this.resources.get(id);
-    if (!resource) return;
-    const targetResumeKey = this.resumeKey(resource);
-    // A refresh can begin between the button's render and its click, or a
-    // demand update can replace the same collection while that refresh settles.
-    while (resource && this.resumeKey(resource) === targetResumeKey && resource.pending) {
-      await resource.pending;
-      resource = this.resources.get(id);
-    }
-    if (!resource || !this.isCurrent(resource) || this.resumeKey(resource) !== targetResumeKey) return;
-    await this.read(resource, true);
-    const current = this.resources.get(id);
-    if (current && this.isCurrent(current) && this.resumeKey(current) === targetResumeKey
-      && current.value.state.page && !current.value.state.error && current.expandedRows) {
-      const key = this.resumeKey(current);
-      this.sessionExpandedQueries.add(key);
-      // Asking for more never lowers the saved depth, even when a restore
-      // stopped short of it and this click shows fewer rows.
-      const rows = Math.max(current.expandedRows, this.resume.loadedRowsByQuery?.[key] ?? 0);
-      this.resume.loadedRowsByQuery = { ...this.resume.loadedRowsByQuery, [key]: rows };
-      this.resume.onLoadMore?.(key, rows);
-    }
+    return this.runExplicitPaging(id, async (resource, targetResumeKey) => {
+      await this.read(resource, true);
+      const current = this.resources.get(id);
+      if (current && this.isCurrent(current) && this.resumeKey(current) === targetResumeKey
+        && current.value.state.page && !current.value.state.error && current.expandedRows) {
+        const key = this.resumeKey(current);
+        this.sessionExpandedQueries.add(key);
+        // Asking for more never lowers the saved depth, even when a restore
+        // stopped short of it and this click shows fewer rows.
+        const rows = Math.max(current.expandedRows, this.resume.loadedRowsByQuery?.[key] ?? 0);
+        this.resume.loadedRowsByQuery = { ...this.resume.loadedRowsByQuery, [key]: rows };
+        this.resume.onLoadMore?.(key, rows);
+      }
+    });
   }
 
   private isCurrent(resource: Resource): boolean {
@@ -1661,10 +1730,18 @@ export class NavigationWindowQueries {
         const priorState = resource.value.state;
         // applyNavigationPage validated the retained query, epoch, revision
         // and range. Transfer only a proof still admitted for those rows.
-        if (page.rangeUnchanged && priorState.page && !next.ownerProof?.directoryGitProof) {
+        if (page.rangeUnchanged && priorState.page) {
           const prior = this.ownerPageProofs.get(priorState.page);
-          if (prior?.directoryGitProof) next.ownerProof = { ...next.ownerProof, directoryGitProof: prior.directoryGitProof,
-            gitBytes: prior.gitBytes, bytes: (next.ownerProof?.bytes ?? 0) + prior.gitBytes };
+          if (prior?.childRowDependencies && !next.ownerProof?.childRowDependencies) {
+            next.ownerProof = { ...next.ownerProof, childRowDependencies: prior.childRowDependencies,
+              childRowBytes: prior.childRowBytes, gitBytes: next.ownerProof?.gitBytes ?? 0,
+              bytes: (next.ownerProof?.bytes ?? 0) + prior.childRowBytes };
+          }
+          if (prior?.directoryGitProof && !next.ownerProof?.directoryGitProof) {
+            next.ownerProof = { ...next.ownerProof, directoryGitProof: prior.directoryGitProof,
+              childRowBytes: next.ownerProof?.childRowBytes ?? 0, gitBytes: prior.gitBytes,
+              bytes: (next.ownerProof?.bytes ?? 0) + prior.gitBytes };
+          }
         }
         assertRetained(next.state);
         // A complete-baseline acknowledgment reuses the previous page.
@@ -1744,7 +1821,8 @@ export class NavigationWindowQueries {
             if (explicitLoadMore && !resource.value.state.error) this.sessionExpandedQueries.add(queryKey);
             void this.read(resource, false);
           } else {
-            resource.value = { ...resource.value, loading: false };
+            resource.value = { ...resource.value, loading: false,
+              ...(explicitLoadMore || fromStart ? { loadingMore: false } : {}) };
             this.publish();
           }
         }
@@ -1759,6 +1837,7 @@ export class NavigationWindowQueries {
     navigationListingDiagnostics.record({ ...this.diagnostic, phase: "dispose" });
     this.disposed = true;
     this.pendingWindowRefreshes.clear();
+    this.activeExplicitPaging.clear();
     for (const resource of this.resources.values()) this.release(resource);
     this.resources.clear();
     this.activePageBytes = 0;

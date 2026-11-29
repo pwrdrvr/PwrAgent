@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
+import fc from "fast-check";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
-import type { NavigationQueryPage, NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { buildPullRequestStatusKey, type NavigationQueryPage, type NavigationQueryRequest, type NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import { createNavigationQuerySnapshot, type NavigationQueryIndex } from "@pwragent/owner-core/navigation-query-projection";
 import { NavigationWindowQueries } from "../../renderer/src/lib/navigation-window-queries";
 import { NavigationQueryStore } from "../app-server/navigation-query-store";
@@ -344,4 +345,153 @@ it("withdraws collapsed trays from the admission queue before handing off a slot
     expect(f.wire).toHaveLength(5);
     expect(f.queries.getSnapshot().resources.get("tray-8")!.state.page?.entries[0]?.row.id).toBe(f.rows[17]!.id);
   } finally { replies.resolve(); f.queries.dispose(); }
+});
+
+it("isolates partial sub-thread trays from unrelated same-project and cross-project row events", async () => {
+  // Rule: with directory-index covering the project, a partial children tray
+  // refreshes for row-only events if and only if the event affects its parent
+  // or one of its children (on-page or off-page), even in projects > 512 rows.
+  const otherDirectoryKey = "directory:/fixture/other";
+  const pr = (number: number) => ({ provider: "github.com", org: "fixture", repo: "work", number,
+    state: "passing" as const, url: `https://github.com/fixture/work/pull/${number}` });
+
+  async function runScenario(params: {
+    largeProject: boolean;
+    eventKind: "status" | "backgroundTasks" | "turnStarted" | "turnCompleted" | "workingState" | "prStatus" | "seen";
+    target: "parent" | "onPageChild" | "offPageChild" | "sameProjectSibling" | "otherProjectThread";
+  }) {
+    const store = new NavigationQueryStore();
+    const totalInProject = params.largeProject ? 520 : 32;
+    const rows = Array.from({ length: totalInProject }, (_, i): NavigationThreadSummary => ({
+      ...thread(i),
+      createdAt: 1_000 - i,
+      updatedAt: 1_000 - i,
+      linkedDirectories: [{ id: `wt-${i}`, kind: "local", path: "/fixture/project", worktreePath: `/fixture/wt/${i}`, label: "Project" }],
+    }));
+    const parent = rows[0]!;
+    // 14 children -> pageSize 10 leaves 4 off-page children (complete: false, nextCursor set).
+    for (let i = 1; i <= 14; i++) {
+      rows[i] = { ...rows[i]!, parentThreadId: parent.id, parentThreadBackend: "codex",
+        prs: i === 2 ? [pr(101)] : i === 12 ? [pr(102)] : undefined };
+    }
+    const sameProjectSibling = rows[20]!;
+    rows[20] = { ...sameProjectSibling, prs: [pr(201)] };
+    const otherThread: NavigationThreadSummary = {
+      id: "00000000-0000-7000-8000-999999999999", source: "codex", title: "Other Project Thread",
+      titleSource: "explicit", createdAt: 500, updatedAt: 500, threadStatus: "idle", inbox: { inInbox: false },
+      prs: [pr(301)],
+      linkedDirectories: [{ id: "other", kind: "local", path: "/fixture/other", worktreePath: "/fixture/wt/other", label: "Other" }],
+    };
+    const allRows = () => [...rows, otherThread];
+    const buildIndex = () => createNavigationQuerySnapshot({
+      coverage: { state: "complete" },
+      threads: allRows(),
+      directories: [
+        { key: directoryKey, kind: "directory", label: "Project", path: "/fixture/project",
+          threadKeys: rows.map((row) => `codex:${row.id}`), needsAttentionCount: 0 },
+        { key: otherDirectoryKey, kind: "directory", label: "Other", path: "/fixture/other",
+          threadKeys: [`codex:${otherThread.id}`], needsAttentionCount: 0 },
+      ],
+    });
+    let index = buildIndex();
+    const trayRequest: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", inventory: "viewer", pageSize: 10,
+      query: { kind: "children", directoryKey, parent: { backend: "codex", threadId: parent.id } } };
+    const indexRequest: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar", inventory: "viewer",
+      query: { kind: "directory-index" } };
+    const read = vi.fn(async (request: NavigationQueryRequest) =>
+      store.readPage({ request, incremental: true, scopeKey: "viewer", loadIndex: async () => index }));
+    const queries = new NavigationWindowQueries({ getNavigationQueryPage: read });
+    const settle = async () => {
+      for (let step = 0; step < 300; step++) {
+        if ([...queries.getSnapshot().resources.values()].every((resource) => !resource.loading)) return;
+        await Promise.resolve();
+      }
+      throw new Error("Timed out waiting for navigation queries to settle.");
+    };
+    try {
+      queries.setDemand(new Map([["directory-index", indexRequest], ["tray", trayRequest]]));
+      await settle();
+      const initialTray = queries.getSnapshot().resources.get("tray")!.state.page!;
+      expect(initialTray.complete).toBe(false);
+      expect(initialTray.nextCursor).toBeDefined();
+      read.mockClear();
+
+      const targetRow = params.target === "parent" ? rows[0]!
+        : params.target === "onPageChild" ? rows[2]!
+        : params.target === "offPageChild" ? rows[12]!
+        : params.target === "sameProjectSibling" ? rows[20]!
+        : otherThread;
+      const targetScope = params.target === "otherProjectThread" ? [otherDirectoryKey] : [directoryKey];
+      // Mutate the target row so oracle comparison checks refreshed state too.
+      const mutate = (row: NavigationThreadSummary): NavigationThreadSummary => {
+        if (params.eventKind === "status" || params.eventKind === "turnStarted") return { ...row, threadStatus: "active" };
+        if (params.eventKind === "turnCompleted") return { ...row, threadStatus: "idle", updatedAt: row.updatedAt! + 1 };
+        if (params.eventKind === "seen") return { ...row, inbox: { inInbox: true } };
+        if (params.eventKind === "prStatus" && row.prs?.length) {
+          return { ...row, prs: row.prs.map((attached) => ({ ...attached, state: "pending" })) };
+        }
+        return { ...row, updatedAt: (row.updatedAt ?? 0) + 1 };
+      };
+      if (params.target === "otherProjectThread") Object.assign(otherThread, mutate(otherThread));
+      else {
+        const idx = rows.indexOf(targetRow);
+        rows[idx] = mutate(targetRow);
+      }
+      index = buildIndex();
+
+      const prNumber = params.target === "onPageChild" ? 101 : params.target === "offPageChild" ? 102
+        : params.target === "sameProjectSibling" ? 201 : params.target === "otherProjectThread" ? 301 : 999;
+      const event: AgentEvent = params.eventKind === "workingState"
+        ? { backend: "codex", navigationDirectoryScope: { version: 1, directoryKeys: targetScope },
+          notification: { method: "navigation/threadGitWorkingState/updated",
+            params: { worktreePath: targetRow.linkedDirectories[0]!.worktreePath!, gitWorkingState: null, fetchedAt: 1 } } }
+        : params.eventKind === "prStatus"
+        ? { backend: "codex", notification: { method: "pullRequest/status/updated",
+          params: { prKey: buildPullRequestStatusKey(pr(prNumber)), pr: { ...pr(prNumber), state: "pending" } } } }
+        : { backend: "codex", navigationDirectoryScope: { version: 1, directoryKeys: targetScope },
+          notification: {
+            method: params.eventKind === "status" ? "thread/status/changed"
+              : params.eventKind === "backgroundTasks" ? "thread/backgroundTasks/updated"
+              : params.eventKind === "turnStarted" ? "turn/started"
+              : params.eventKind === "turnCompleted" ? "turn/completed"
+              : "navigation/thread/seen",
+            params: { threadId: targetRow.id },
+          } } as AgentEvent;
+
+      queries.invalidate(undefined, undefined, event);
+      await queries.refresh(undefined, undefined, true);
+
+      const trayReads = read.mock.calls.filter(([sent]) => sent.query.kind === "children").length;
+      const isTrayMember = params.target === "onPageChild" || params.target === "offPageChild";
+      const expectedTrayRead = params.eventKind === "prStatus" ? isTrayMember
+        : params.eventKind === "workingState" ? isTrayMember
+        // Small projects (<= 512) retain project-wide `seen` dependency proofs on trays.
+        : params.eventKind === "seen" && !params.largeProject && params.target === "sameProjectSibling" ? true
+        : isTrayMember || params.target === "parent";
+      expect(trayReads).toBe(expectedTrayRead ? 1 : 0);
+
+      // Oracle check: the tray's entries and counts match the owner.
+      if (expectedTrayRead) {
+        const oracle = await store.readPage({ request: trayRequest, scopeKey: "oracle", loadIndex: async () => index });
+        const actual = queries.getSnapshot().resources.get("tray")!.state.page!;
+        expect(actual.counts).toEqual(oracle.counts);
+        expect(actual.entries).toEqual(oracle.entries);
+      }
+    } finally { queries.dispose(); }
+  }
+
+  // Named counterexample matching PwrAgnt (> 512 threads, unrelated active sibling).
+  await runScenario({ largeProject: true, eventKind: "status", target: "sameProjectSibling" });
+  await runScenario({ largeProject: true, eventKind: "workingState", target: "sameProjectSibling" });
+  await runScenario({ largeProject: true, eventKind: "turnStarted", target: "sameProjectSibling" });
+  await runScenario({ largeProject: true, eventKind: "seen", target: "sameProjectSibling" });
+  await runScenario({ largeProject: true, eventKind: "prStatus", target: "sameProjectSibling" });
+  await runScenario({ largeProject: true, eventKind: "status", target: "offPageChild" });
+
+  await fc.assert(fc.asyncProperty(
+    fc.boolean(),
+    fc.constantFrom("status", "backgroundTasks", "turnStarted", "turnCompleted", "workingState", "prStatus", "seen") as fc.Arbitrary<"status" | "backgroundTasks" | "turnStarted" | "turnCompleted" | "workingState" | "prStatus" | "seen">,
+    fc.constantFrom("parent", "onPageChild", "offPageChild", "sameProjectSibling", "otherProjectThread") as fc.Arbitrary<"parent" | "onPageChild" | "offPageChild" | "sameProjectSibling" | "otherProjectThread">,
+    (largeProject, eventKind, target) => runScenario({ largeProject, eventKind, target }),
+  ), { numRuns: 20 });
 });

@@ -68,6 +68,7 @@ type NavigationQueryGeneration = {
   materialization: NavigationQueryMaterialization;
   viewerRowOwners?: readonly string[];
   directoryGitProof?: NavigationQueryPage["directoryGitProof"];
+  childRowDependencies?: NavigationQueryPage["childRowDependencies"];
   retainedBytes: number;
   scopeKey: string;
   attentionViewId?: string;
@@ -159,6 +160,11 @@ function withPullRequestPositions(generation: NavigationQueryGeneration, rows: P
     retainedBytes -= serializedBytes({ directoryGitProof }) - 1;
     directoryGitProof = undefined;
   }
+  let childRowDependencies = generation.childRowDependencies;
+  if (childRowDependencies && retainedBytes > NAVIGATION_QUERY_MAX_RETAINED_BYTES) {
+    retainedBytes -= serializedBytes({ childRowDependencies }) - 1;
+    childRowDependencies = undefined;
+  }
   let viewerRowOwners = generation.viewerRowOwners;
   if (viewerRowOwners && retainedBytes > NAVIGATION_QUERY_MAX_RETAINED_BYTES) {
     // A later cursor page can discover PRs. Drop the optional field before
@@ -167,7 +173,7 @@ function withPullRequestPositions(generation: NavigationQueryGeneration, rows: P
     retainedBytes -= serializedBytes({ viewerRowOwners }) - 1;
     viewerRowOwners = undefined;
   }
-  return { ...generation, directoryGitProof, viewerRowOwners, pullRequests: observations, retainedBytes };
+  return { ...generation, directoryGitProof, childRowDependencies, viewerRowOwners, pullRequests: observations, retainedBytes };
 }
 
 type NavigationQueryCursor = {
@@ -397,8 +403,10 @@ const projectThreadKeyDigests = new WeakMap<readonly string[], string>();
 /** Stream canonical fields, substituting digests for ordered rows and a shared project basis.
  * Admission always counts the full serialized payload. */
 export function fingerprintNavigationMaterialization(materialization: NavigationQueryMaterialization, viewerRowOwners?: readonly string[],
-  directoryGitProof?: NavigationQueryPage["directoryGitProof"], entryDigest?: { hash: string; bytes: number; length?: number }): {
+  directoryGitProof?: NavigationQueryPage["directoryGitProof"], entryDigest?: { hash: string; bytes: number; length?: number },
+  childRowDependencies?: NavigationQueryPage["childRowDependencies"]): {
   revision: string; retainedBytes: number; viewerRowOwners?: readonly string[]; directoryGitProof?: NavigationQueryPage["directoryGitProof"];
+  childRowDependencies?: NavigationQueryPage["childRowDependencies"];
 } {
   const hash = createHash("sha256");
   let retainedBytes = 0;
@@ -452,10 +460,13 @@ export function fingerprintNavigationMaterialization(materialization: Navigation
     return proof;
   };
   viewerRowOwners = admit("viewerRowOwners", viewerRowOwners);
+  childRowDependencies = admit("childRowDependencies", childRowDependencies);
   directoryGitProof = admit("directoryGitProof", directoryGitProof);
   append("}");
   return { revision: hash.digest("base64url"), retainedBytes,
-    ...(viewerRowOwners ? { viewerRowOwners } : {}), ...(directoryGitProof ? { directoryGitProof } : {}) };
+    ...(viewerRowOwners ? { viewerRowOwners } : {}),
+    ...(childRowDependencies ? { childRowDependencies } : {}),
+    ...(directoryGitProof ? { directoryGitProof } : {}) };
 }
 
 // A local caller owns its page. Retained entries can back several generations,
@@ -623,8 +634,8 @@ export class NavigationQueryStore {
           deferPullRequests, previous: priorAttention?.attentionRows && changed ? { rows: priorAttention.attentionRows, changed } : undefined,
           onMembership: onWork && ((rows) => onWork("membership", rows)),
         }) : undefined;
-        const { directoryGitProof: gitProof, ...materialization } = attention
-          ? { ...attention.materialization, directoryGitProof: attention.directoryGitProof }
+        const { directoryGitProof: gitProof, childRowDependencies: childRowsProof, ...materialization } = attention
+          ? { ...attention.materialization, directoryGitProof: attention.directoryGitProof, childRowDependencies: undefined }
           : projectNavigationQuery({
             index, request: params.request, attentionOrder, includeDirectoryGitProof: true, deferPullRequests,
             entrySources: sources, previousSources: previous?.acceleration?.sources,
@@ -633,8 +644,8 @@ export class NavigationQueryStore {
           ? navigationQuerySnapshotRowOwners(index) : undefined;
         const digest = sources && materialization.entries.length ? fingerprintEntries(materialization.entries, previous) : undefined;
         const acceleration = sources?.geometry && digest ? { sources, tree: digest.tree } : undefined;
-        const { revision, retainedBytes, viewerRowOwners, directoryGitProof } = fingerprintNavigationMaterialization(
-          materialization, owners, gitProof, attention?.rows.digest ?? digest);
+        const { revision, retainedBytes, viewerRowOwners, childRowDependencies, directoryGitProof } = fingerprintNavigationMaterialization(
+          materialization, owners, gitProof, attention?.rows.digest ?? digest, childRowsProof);
         if (current?.completeRevision === revision && !materialization.pullRequestPositions && !attention?.rows.hasDeferred) {
           generation = current;
           if (generation.projectionRequest !== projectionRequest) generation.acceleration = undefined;
@@ -659,6 +670,7 @@ export class NavigationQueryStore {
             lastAccessedAt: now,
             materialization,
             viewerRowOwners,
+            childRowDependencies,
             directoryGitProof,
             retainedBytes,
             scopeKey: params.scopeKey,
@@ -1089,6 +1101,7 @@ export class NavigationQueryStore {
     // A range acknowledgment can pass here again after its cursor was built.
     // Price the required rows once, then spend only spare bytes on proofs.
     delete page.viewerRowOwners;
+    delete page.childRowDependencies;
     delete page.directoryGitProof;
     const metadata = generation.materialization.metadataDependencies;
     if (metadata?.workingStatePaths) delete page.metadataDependencies;
@@ -1101,13 +1114,17 @@ export class NavigationQueryStore {
       bytes += size;
       return true;
     };
-    const { viewerRowOwners, directoryGitProof } = generation;
+    const { viewerRowOwners, childRowDependencies, directoryGitProof } = generation;
     if (viewerRowOwners && fits(serializedBytes({ viewerRowOwners }) - 1)) page.viewerRowOwners = viewerRowOwners;
     if (metadata?.workingStatePaths) {
       const keyBytes = sharedNavigationThreadKeyBytes(metadata.threadKeys);
       const metadataBytes = keyBytes === undefined ? serializedBytes({ metadataDependencies: metadata }) - 1
         : serializedBytes({ metadataDependencies: { ...metadata, threadKeys: [] } }) + keyBytes - 3;
       if (fits(metadataBytes)) page.metadataDependencies = metadata;
+    }
+    if (!page.unchanged && !page.rangeUnchanged && (!page.complete || (page.rangeStart ?? 0) > 0)
+      && childRowDependencies && fits(serializedBytes({ childRowDependencies }) - 1)) {
+      page.childRowDependencies = childRowDependencies;
     }
     // An acknowledgment already names the exact revision of the prior rows
     // and proofs. Keep potentially multi-directory metadata off idle replies.
@@ -1153,6 +1170,16 @@ export class NavigationQueryStore {
         if (!candidate.directoryGitProof) continue;
         const freed = serializedBytes({ directoryGitProof: candidate.directoryGitProof }) - 1;
         candidate.directoryGitProof = undefined;
+        candidate.retainedBytes -= freed;
+        if (candidate !== generation) retainedBytes -= freed;
+        if (retainedBytes + generation.retainedBytes <= NAVIGATION_QUERY_MAX_RETAINED_BYTES) break;
+      }
+    }
+    if (retainedBytes + generation.retainedBytes > NAVIGATION_QUERY_MAX_RETAINED_BYTES) {
+      for (const candidate of [...evictable, generation]) {
+        if (!candidate.childRowDependencies) continue;
+        const freed = serializedBytes({ childRowDependencies: candidate.childRowDependencies }) - 1;
+        candidate.childRowDependencies = undefined;
         candidate.retainedBytes -= freed;
         if (candidate !== generation) retainedBytes -= freed;
         if (retainedBytes + generation.retainedBytes <= NAVIGATION_QUERY_MAX_RETAINED_BYTES) break;

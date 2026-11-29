@@ -1429,14 +1429,14 @@ function SidebarContent(props: SidebarProps) {
     void pagedNavigationRef.current?.loadMore("directory-index");
   });
   const directoryIndexHasNextCursor = Boolean(directoryIndexResource?.state.page?.nextCursor);
-  const directoryIndexLoading = Boolean(directoryIndexResource?.loading);
+  const directoryIndexLoadingMore = Boolean(directoryIndexResource?.loadingMore);
   const listPagerKey = listResources
     .filter((resource) => !isNavigationPeerUnavailable(resource.state.error))
     .map((resource) =>
       resource.state.rebaselineRequired
         ? `${resource.id}\u0000reload`
         : resource.state.page?.nextCursor
-          ? `${resource.id}\u0000more\u0000${resource.loading ? 1 : 0}`
+          ? `${resource.id}\u0000more\u0000${resource.loadingMore ? 1 : 0}`
           : "",
     )
     .filter(Boolean)
@@ -1450,14 +1450,9 @@ function SidebarContent(props: SidebarProps) {
   // control, and a long one parked it under the scroller like a status line.
   const lensPager = useMemo(() => {
     if (props.browseMode === "directories") {
-      // `loadMore` has no reentrancy guard of its own — it awaits any
-      // pending read and then unconditionally starts another — so the
-      // in-flight guard is the only thing standing between a double
-      // click and two page advances. This was the one load-more control
-      // without it.
       return directoryIndexHasNextCursor ? (
         <SidebarShowMore
-          busy={directoryIndexLoading}
+          busy={directoryIndexLoadingMore}
           label="Load more directories"
           onClick={handleLoadMoreDirectories}
         />
@@ -1485,7 +1480,7 @@ function SidebarContent(props: SidebarProps) {
   }, [
     props.browseMode,
     directoryIndexHasNextCursor,
-    directoryIndexLoading,
+    directoryIndexLoadingMore,
     handleLoadMoreDirectories,
     listPagerKey,
   ]);
