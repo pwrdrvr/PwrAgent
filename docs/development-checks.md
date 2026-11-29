@@ -36,6 +36,15 @@ Read this before source edits, dependency installation, test execution, lint/too
   for setup, checks and cleanup. The
   [old Sandboxer procedure](../.agents/skills/sandboxer-verification/SKILL.md)
   is preserved as a historical reference.
+- Before claiming a GitHub Actions CI speedup or attributing a CI timing
+  regression to code, read
+  [GitHub Actions CI Benchmarking and Runner Variance](gha-ci-benchmarking.md)
+  and use the
+  [GHA CI benchmarking skill](../.agents/skills/gha-ci-benchmarking/SKILL.md)
+  to record runner hardware metadata, run paired same-runner A/B comparisons
+  in both execution orders, verify SKU-independent work counters and test
+  inventory parity, and keep throwaway benchmark workflows on separate
+  experiment branches.
 
 ### Codex sandbox codesign failure
 
