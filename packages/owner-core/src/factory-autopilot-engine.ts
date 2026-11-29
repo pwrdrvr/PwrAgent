@@ -1,0 +1,1480 @@
+import { randomUUID } from "node:crypto";
+import {
+  type FactoryApprovalRecord,
+  type FactoryAutopilotProjectSnapshot,
+  type FactoryObserveEntry,
+  type FactoryObserveStepKind,
+  type FactoryObserveSummary,
+  type FactoryObserveSummaryRow,
+  type FactoryPolicy,
+  type FactoryRiskBand,
+  type FactoryRun,
+  type FactoryRunSource,
+  type FactoryRunStep,
+  type FactoryTriageResult,
+  type FactoryVerificationEvidence,
+} from "@pwragent/shared/factory-autopilot";
+import { evaluateSeats } from "./factory-policy";
+
+export type FactoryAutopilotSideEffect =
+  | { kind: "start_spec"; runId: string }
+  | { kind: "start_builder"; runId: string }
+  | { kind: "start_verifier"; runId: string; headOid: string; commands: string[]; uiPaths: string[] }
+  | { kind: "start_review"; runId: string; headOid: string; round: number; diffScope: "full_diff" | "new_diff" }
+  | { kind: "start_auto_fix"; runId: string; headOid: string; round: number; findingKeys: string[] }
+  | { kind: "enqueue"; runId: string; prNumber: number; headOid: string; baseOid?: string };
+
+export interface FactoryAutopilotStore {
+  readRun(projectKey: string, runId: string): FactoryRun | undefined;
+  readRunBySource(projectKey: string, sourceKey: string): FactoryRun | undefined;
+  listRuns(projectKey: string, limit?: number): FactoryRun[];
+  saveRunAndObserveEntries(
+    previousRevision: number | undefined,
+    nextRun: FactoryRun,
+    newObserveEntries: readonly FactoryObserveEntry[],
+  ): void;
+  listObserveEntries(projectKey: string, sinceMs: number, limit?: number): FactoryObserveEntry[];
+  resolveObserveEntry(
+    projectKey: string,
+    entryId: string,
+    outcome: { personAction: string; agreed: boolean; reverted?: boolean; resolvedAt: number },
+  ): FactoryObserveEntry | undefined;
+}
+
+export interface FactoryAutopilotGuardState {
+  todaySpendUsd: number;
+  activeRunCount: number;
+  handsOff?: boolean;
+  mergeHeld?: boolean;
+  forgeAutomationPaused?: boolean;
+}
+
+export interface FactoryAutopilotTransitionResult {
+  run: FactoryRun;
+  changed: boolean;
+  effects: FactoryAutopilotSideEffect[];
+  observeEntries: FactoryObserveEntry[];
+}
+
+export type FactoryRunEvent =
+  | {
+    kind: "agent_claimed_done";
+    stage: FactoryRun["stage"];
+    message?: string;
+  }
+  | {
+    kind: "triage_completed";
+    result: FactoryTriageResult;
+    at: number;
+  }
+  | {
+    kind: "spec_drafted";
+    specPrUrl?: string;
+    openQuestions?: number;
+    threadRef?: string;
+    at: number;
+  }
+  | {
+    kind: "spec_approved";
+    actor: string;
+    actorKind: "human" | "agent";
+    at: number;
+  }
+  | {
+    kind: "pr_observed";
+    prNumber: number;
+    prUrl: string;
+    title?: string;
+    headOid?: string;
+    baseOid?: string;
+    draft?: boolean;
+    firstParty?: boolean;
+    lifecycle?: "open" | "closed" | "merged";
+    changedFiles?: string[];
+    checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
+    reviewDecision?: "approved" | "changes_requested" | "review_required";
+    queuedInMergeQueue?: boolean;
+    at: number;
+  }
+  | {
+    kind: "verifier_completed";
+    headOid: string;
+    passed: boolean;
+    artifacts: FactoryVerificationEvidence["artifacts"];
+    detail: string;
+    threadRef?: string;
+    spendUsd?: number;
+    at: number;
+  }
+  | {
+    kind: "review_completed";
+    headOid: string;
+    reviewId: string;
+    findings: Array<{ key: string; severity: "blocker" | "important" | "nit"; summary: string }>;
+    threadRef?: string;
+    spendUsd?: number;
+    at: number;
+  }
+  | {
+    kind: "steward_pushed";
+    previousHeadOid?: string;
+    headOid: string;
+    summary: string;
+    undoNote: string;
+    threadRef?: string;
+    spendUsd?: number;
+    at: number;
+  }
+  | {
+    kind: "risk_assessed";
+    commitOid: string;
+    band?: FactoryRiskBand;
+    score?: number;
+    jevMissing?: boolean;
+    sensitiveMatches?: Array<{ path: string; kind: string }>;
+    at: number;
+  }
+  | {
+    kind: "approval_recorded";
+    approval: FactoryApprovalRecord;
+    at: number;
+  }
+  | {
+    kind: "pause";
+    reason?: string;
+    at: number;
+  }
+  | {
+    kind: "resume";
+    at: number;
+  }
+  | {
+    kind: "take_over";
+    actor?: string;
+    at: number;
+  };
+
+const MAX_TIMELINE_STEPS = 64;
+
+export function factoryRunSourceKey(source: FactoryRunSource): string {
+  switch (source.kind) {
+    case "manual_pr":
+      return `pr:${source.repositoryId}:${source.prNumber}`;
+    case "issue":
+      return `issue:${source.workItem.provider}:${source.referenceLabel}`;
+    case "red_main":
+      return `red_main:${source.repository}:${source.workflowName}:${source.runId ?? "latest"}`;
+  }
+}
+
+export function createManualPrRun(input: {
+  id?: string;
+  projectKey: string;
+  repository: string;
+  repositoryId: string;
+  prNumber: number;
+  title: string;
+  url: string;
+  policy: FactoryPolicy;
+  headOid?: string;
+  baseOid?: string;
+  draft?: boolean;
+  firstParty?: boolean;
+  lifecycle?: "open" | "closed" | "merged";
+  changedFiles?: string[];
+  checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
+  reviewDecision?: "approved" | "changes_requested" | "review_required";
+  now: number;
+}): FactoryRun {
+  const source: FactoryRunSource = {
+    kind: "manual_pr",
+    repository: input.repository,
+    repositoryId: input.repositoryId,
+    prNumber: input.prNumber,
+    url: input.url,
+  };
+  const run: FactoryRun = {
+    id: input.id ?? randomUUID(),
+    projectKey: input.projectKey,
+    repository: input.repository,
+    sourceKey: factoryRunSourceKey(source),
+    source,
+    title: input.title || `Pull request #${input.prNumber}`,
+    referenceLabel: `#${input.prNumber}`,
+    policy: structuredClone(input.policy),
+    stage: input.headOid && !input.draft ? "verify" : "build",
+    status: "waiting",
+    prNumber: input.prNumber,
+    prUrl: input.url,
+    prDraft: input.draft ?? false,
+    prFirstParty: input.firstParty ?? true,
+    prLifecycle: input.lifecycle ?? "open",
+    headOid: input.headOid,
+    baseOid: input.baseOid,
+    changedFiles: [...(input.changedFiles ?? [])],
+    spec: { required: false, approved: true },
+    review: {
+      round: 0,
+      maxRounds: input.policy.review.maxRounds,
+      postedFindingKeys: [],
+      settled: false,
+      openBlockers: 0,
+      roundCapHit: false,
+      stewardPushes: 0,
+    },
+    threads: {},
+    steps: [{
+      id: `attached:${input.prNumber}`,
+      stage: "build",
+      kind: "attached_pr",
+      status: "done",
+      title: `Attached PR #${input.prNumber}`,
+      detail: input.headOid
+        ? `Opened by hand · head ${input.headOid.slice(0, 7)}`
+        : "Opened by hand",
+      startedAt: input.now,
+      completedAt: input.now,
+      evidenceRef: input.headOid,
+    }],
+    spendUsd: 0,
+    revision: 1,
+    createdAt: input.now,
+    updatedAt: input.now,
+  };
+  return run;
+}
+
+export function createIssueRun(input: {
+  id?: string;
+  projectKey: string;
+  repository: string;
+  source: Extract<FactoryRunSource, { kind: "issue" | "red_main" }>;
+  title: string;
+  policy: FactoryPolicy;
+  now: number;
+}): FactoryRun {
+  const referenceLabel = input.source.kind === "issue"
+    ? input.source.referenceLabel
+    : `main · ${input.source.workflowName}`;
+  return {
+    id: input.id ?? randomUUID(),
+    projectKey: input.projectKey,
+    repository: input.repository,
+    sourceKey: factoryRunSourceKey(input.source),
+    source: input.source,
+    title: input.title,
+    referenceLabel,
+    policy: structuredClone(input.policy),
+    stage: "triage",
+    status: "waiting",
+    changedFiles: [],
+    spec: { required: false, approved: false },
+    review: {
+      round: 0,
+      maxRounds: input.policy.review.maxRounds,
+      postedFindingKeys: [],
+      settled: false,
+      openBlockers: 0,
+      roundCapHit: false,
+      stewardPushes: 0,
+    },
+    threads: {},
+    steps: [],
+    spendUsd: 0,
+    revision: 1,
+    createdAt: input.now,
+    updatedAt: input.now,
+  };
+}
+
+/**
+ * Pure, deterministic state transition for a Factory Autopilot run.
+ *
+ * Enforces every structural invariant:
+ * - A step never advances without its evidence (`agent_claimed_done` is a no-op).
+ * - Observe mode and Off mode NEVER emit side-effect actions.
+ * - Seats are NEVER filled by an agent approval.
+ * - An approval NEVER outlives its commit.
+ * - Review rounds NEVER exceed `policy.review.maxRounds` (max 3), and findings
+ *   already posted are NEVER posted a second time.
+ * - Spend and concurrency caps pause the run in `Needs you`.
+ */
+export function reduceFactoryRun(
+  current: FactoryRun,
+  event: FactoryRunEvent,
+  guards: FactoryAutopilotGuardState,
+): FactoryAutopilotTransitionResult {
+  // Rule 1: An agent claiming "done" NEVER advances a stage or mutates state.
+  if (event.kind === "agent_claimed_done") {
+    return { run: current, changed: false, effects: [], observeEntries: [] };
+  }
+
+  const next: FactoryRun = structuredClone(current);
+  const effects: FactoryAutopilotSideEffect[] = [];
+  const observeEntries: FactoryObserveEntry[] = [];
+  const mode = next.policy.autopilot.mode;
+
+  const isStopped = () => next.status === "paused" || next.status === "taken_over"
+    || next.status === "completed" || next.status === "cancelled";
+
+  const pushStep = (step: FactoryRunStep) => {
+    const existingIndex = next.steps.findIndex((entry) => entry.id === step.id);
+    if (existingIndex >= 0) {
+      const prev = next.steps[existingIndex]!;
+      if (
+        prev.stage === step.stage
+        && prev.kind === step.kind
+        && prev.status === step.status
+        && prev.title === step.title
+        && prev.detail === step.detail
+        && prev.undoNote === step.undoNote
+        && prev.wouldHave === step.wouldHave
+        && prev.evidenceRef === step.evidenceRef
+        && prev.threadRef === step.threadRef
+      ) {
+        return;
+      }
+      next.steps[existingIndex] = step;
+    } else {
+      next.steps.push(step);
+      if (next.steps.length > MAX_TIMELINE_STEPS) {
+        next.steps.splice(0, next.steps.length - MAX_TIMELINE_STEPS);
+      }
+    }
+  };
+
+  const recordObserve = (
+    step: FactoryObserveStepKind,
+    dedupKey: string,
+    wouldHaveAction: string,
+    wouldHaveDetail: string,
+    at: number,
+  ) => {
+    if (mode !== "observe") return;
+    const seen = next.recordedObserveKeys ?? [];
+    if (seen.includes(dedupKey)) return;
+    next.recordedObserveKeys = [...seen, dedupKey].slice(-MAX_TIMELINE_STEPS);
+    observeEntries.push({
+      id: `${next.id}:${dedupKey}`,
+      projectKey: next.projectKey,
+      runId: next.id,
+      step,
+      dedupKey,
+      commitOid: next.headOid,
+      prNumber: next.prNumber,
+      wouldHaveAction,
+      wouldHaveDetail,
+      createdAt: at,
+    });
+  };
+
+  const checkCapsBeforeAction = (at: number): boolean => {
+    if (guards.todaySpendUsd >= next.policy.autopilot.dailySpendUsd) {
+      next.status = "needs_you";
+      next.activeRole = undefined;
+      next.blockerKind = "spend_cap";
+      next.blockerReason = `Daily spend cap reached ($${guards.todaySpendUsd.toFixed(2)} of $${next.policy.autopilot.dailySpendUsd.toFixed(2)})`;
+      pushStep({
+        id: `cap:spend:${next.headOid ?? next.stage}`,
+        stage: next.stage,
+        kind: "cap_hit",
+        status: "gate",
+        title: "Paused at daily spend cap",
+        detail: next.blockerReason,
+        startedAt: at,
+        completedAt: at,
+      });
+      return false;
+    }
+    const alreadyActive = current.status === "active";
+    if (!alreadyActive && guards.activeRunCount >= next.policy.autopilot.maxConcurrentRuns) {
+      next.status = "needs_you";
+      next.activeRole = undefined;
+      next.blockerKind = "concurrency_cap";
+      next.blockerReason = `Concurrency cap reached (${guards.activeRunCount} of ${next.policy.autopilot.maxConcurrentRuns} active runs)`;
+      pushStep({
+        id: `cap:concurrency:${next.headOid ?? next.stage}`,
+        stage: next.stage,
+        kind: "cap_hit",
+        status: "gate",
+        title: "Paused at concurrency cap",
+        detail: next.blockerReason,
+        startedAt: at,
+        completedAt: at,
+      });
+      return false;
+    }
+    return true;
+  };
+
+  switch (event.kind) {
+    case "pause": {
+      if (next.status === "completed" || next.status === "cancelled" || next.status === "paused") {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      next.status = "paused";
+      next.activeRole = undefined;
+      next.activeSummary = event.reason ?? "Paused by operator";
+      pushStep({
+        id: `paused:${event.at}`,
+        stage: next.stage,
+        kind: "paused",
+        status: "waiting",
+        title: "Run paused",
+        detail: event.reason ?? "Operator paused autopilot for this run",
+        startedAt: event.at,
+        completedAt: event.at,
+      });
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
+    case "resume": {
+      if (next.status !== "paused") {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      next.status = "waiting";
+      next.blockerKind = undefined;
+      next.blockerReason = undefined;
+      next.activeSummary = "Resumed by operator";
+      pushStep({
+        id: `resumed:${event.at}`,
+        stage: next.stage,
+        kind: "resumed",
+        status: "done",
+        title: "Run resumed",
+        detail: "Autopilot resumed observing evidence",
+        startedAt: event.at,
+        completedAt: event.at,
+      });
+      evaluateReadyTransitions(next, guards, effects, recordObserve, checkCapsBeforeAction, pushStep, event.at);
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
+    case "take_over": {
+      if (next.status === "taken_over" || next.status === "completed" || next.status === "cancelled") {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      next.status = "taken_over";
+      next.activeRole = undefined;
+      next.activeSummary = event.actor ? `Taken over by ${event.actor}` : "Taken over by operator";
+      pushStep({
+        id: `takeover:${event.at}`,
+        stage: next.stage,
+        kind: "taken_over",
+        status: "done",
+        title: "Taken over by operator",
+        detail: "Autopilot stopped acting on this run; threads remain open for manual steering",
+        startedAt: event.at,
+        completedAt: event.at,
+      });
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
+    case "triage_completed": {
+      if (isStopped()) return { run: current, changed: false, effects: [], observeEntries: [] };
+      const triage = event.result;
+      next.triage = triage;
+      const sensitiveForced = next.policy.triage.sensitiveForcesHuman && triage.sensitive !== "none";
+      const effectiveRoute = sensitiveForced ? "needs-human" : triage.route;
+      next.triage = { ...triage, route: effectiveRoute, overriddenBySensitive: sensitiveForced };
+      const detail = `${triage.kind} · ${triage.sensitive === "none" ? "no sensitive area" : `sensitive: ${triage.sensitive}`} · spec_needed ${triage.specNeeded.toFixed(2)}`;
+      recordObserve("triage_route", `triage:${effectiveRoute}`, `Route as ${effectiveRoute}`, detail, event.at);
+      pushStep({
+        id: "triage",
+        stage: "triage",
+        kind: "triaged",
+        status: effectiveRoute === "agent-ready" ? "done" : "gate",
+        title: `Triaged: ${effectiveRoute}`,
+        detail,
+        wouldHave: mode === "observe" ? `Would apply label ${effectiveRoute}` : undefined,
+        startedAt: event.at,
+        completedAt: event.at,
+      });
+      if (effectiveRoute !== "agent-ready" || triage.kind === "question") {
+        next.stage = "triage";
+        next.status = effectiveRoute === "needs-human" ? "needs_you" : "waiting";
+        next.activeRole = undefined;
+        next.blockerKind = effectiveRoute === "needs-human" ? "triage_human" : undefined;
+        next.blockerReason = sensitiveForced
+          ? `Sensitive area: ${triage.sensitive}`
+          : effectiveRoute === "duplicate"
+            ? `Duplicate of ${triage.duplicateOf}`
+            : `Triage route: ${effectiveRoute}`;
+        return finalize(current, next, effects, observeEntries, event.at);
+      }
+      const needsSpec = triage.specNeeded >= next.policy.triage.specNeededThreshold;
+      next.spec = { required: needsSpec, approved: !needsSpec };
+      if (needsSpec) {
+        next.stage = "spec";
+        if (mode === "enforce" && checkCapsBeforeAction(event.at)) {
+          next.status = "active";
+          next.activeRole = "Spec";
+          next.activeSummary = "Drafting specification";
+          effects.push({ kind: "start_spec", runId: next.id });
+        } else if (mode === "observe") {
+          next.status = "waiting";
+          recordObserve("start_builder", "spec:start", "Start spec thread", `spec_needed ${triage.specNeeded.toFixed(2)} >= ${next.policy.triage.specNeededThreshold.toFixed(2)}`, event.at);
+        }
+      } else {
+        pushStep({
+          id: "spec:skipped",
+          stage: "spec",
+          kind: "spec_skipped",
+          status: "done",
+          title: "Spec skipped",
+          detail: `Below the ${next.policy.triage.specNeededThreshold.toFixed(2)} threshold`,
+          startedAt: event.at,
+          completedAt: event.at,
+        });
+        next.stage = "build";
+        if (mode === "enforce" && checkCapsBeforeAction(event.at)) {
+          next.status = "active";
+          next.activeRole = "Builder";
+          next.activeSummary = "Starting worktree builder";
+          effects.push({ kind: "start_builder", runId: next.id });
+        } else if (mode === "observe") {
+          next.status = "waiting";
+          recordObserve("start_builder", "builder:start", "Start builder thread", "Issue triaged agent-ready", event.at);
+        }
+      }
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
+    case "spec_drafted": {
+      if (isStopped() || next.stage !== "spec") return { run: current, changed: false, effects: [], observeEntries: [] };
+      next.spec = {
+        ...next.spec,
+        required: true,
+        approved: false,
+        specPrUrl: event.specPrUrl,
+        openQuestions: event.openQuestions,
+        threadRef: event.threadRef,
+      };
+      if (event.threadRef) next.threads.spec = event.threadRef;
+      next.status = "needs_you";
+      next.activeRole = undefined;
+      next.blockerKind = "spec_approval";
+      next.blockerReason = event.openQuestions
+        ? `Approve the spec, ${event.openQuestions} open ${event.openQuestions === 1 ? "question" : "questions"}`
+        : "Approve the spec";
+      pushStep({
+        id: "spec:drafted",
+        stage: "spec",
+        kind: "spec_drafted",
+        status: "gate",
+        title: "Spec ready for approval",
+        detail: next.blockerReason,
+        threadRef: event.threadRef,
+        startedAt: event.at,
+        completedAt: event.at,
+      });
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
+    case "spec_approved": {
+      // Only a human can approve a spec gate.
+      if (isStopped() || next.stage !== "spec" || event.actorKind !== "human") {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      next.spec = { ...next.spec, approved: true, approvedBy: event.actor, approvedAt: event.at };
+      next.blockerKind = undefined;
+      next.blockerReason = undefined;
+      pushStep({
+        id: "spec:approved",
+        stage: "spec",
+        kind: "spec_approved",
+        status: "done",
+        title: `Spec approved by ${event.actor}`,
+        detail: "Moving to Build",
+        startedAt: event.at,
+        completedAt: event.at,
+      });
+      next.stage = "build";
+      if (mode === "enforce" && checkCapsBeforeAction(event.at)) {
+        next.status = "active";
+        next.activeRole = "Builder";
+        next.activeSummary = "Starting worktree builder";
+        effects.push({ kind: "start_builder", runId: next.id });
+      } else {
+        next.status = "waiting";
+        recordObserve("start_builder", "builder:after_spec", "Start builder thread", "Spec approved by operator", event.at);
+      }
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
+    case "pr_observed": {
+      const headChanged = Boolean(event.headOid && next.headOid && event.headOid !== next.headOid);
+      next.prNumber = event.prNumber;
+      next.prUrl = event.prUrl;
+      if (event.title) next.title = event.title;
+      next.referenceLabel = `#${event.prNumber}`;
+      if (event.draft !== undefined) next.prDraft = event.draft;
+      if (event.firstParty !== undefined) next.prFirstParty = event.firstParty;
+      if (event.lifecycle !== undefined) next.prLifecycle = event.lifecycle;
+      if (event.baseOid !== undefined) next.baseOid = event.baseOid;
+      if (event.changedFiles !== undefined) next.changedFiles = [...event.changedFiles];
+      if (event.queuedInMergeQueue !== undefined) next.queuedInMergeQueue = event.queuedInMergeQueue;
+
+      if (event.headOid) {
+        next.headOid = event.headOid;
+      }
+
+      if (headChanged && event.headOid) {
+        // An approval never outlives its commit, and prior head checks/review settle no longer apply.
+        if (next.seats) {
+          next.seats = evaluateSeats({
+            policy: next.policy,
+            commitOid: event.headOid,
+            changedFiles: next.changedFiles,
+            band: next.seats.band,
+            score: next.seats.score,
+            jevMissing: next.seats.jevMissing,
+            sensitiveMatches: next.seats.sensitiveMatches,
+            approvals: next.seats.approvals,
+          });
+        }
+        next.verification = undefined;
+        next.review = {
+          ...next.review,
+          settled: false,
+          openBlockers: 0,
+        };
+        if (next.stage === "land" || next.stage === "review") {
+          next.stage = "verify";
+        }
+      }
+
+      if (event.lifecycle === "merged") {
+        next.stage = "land";
+        next.status = "completed";
+        next.activeRole = undefined;
+        next.blockerKind = undefined;
+        next.blockerReason = undefined;
+        pushStep({
+          id: `merged:${event.prNumber}`,
+          stage: "land",
+          kind: "merged",
+          status: "done",
+          title: `Merged #${event.prNumber}`,
+          detail: "Pull request merged into target branch",
+          startedAt: event.at,
+          completedAt: event.at,
+          evidenceRef: next.headOid,
+        });
+        return finalize(current, next, effects, observeEntries, event.at);
+      }
+
+      if (event.lifecycle === "closed") {
+        next.status = "cancelled";
+        next.activeRole = undefined;
+        next.blockerKind = undefined;
+        next.blockerReason = undefined;
+        return finalize(current, next, effects, observeEntries, event.at);
+      }
+
+      if (isStopped()) {
+        return finalize(current, next, effects, observeEntries, event.at);
+      }
+
+      if (next.prFirstParty === false || next.prDraft) {
+        next.status = "waiting";
+        next.activeRole = undefined;
+        next.blockerKind = undefined;
+        next.blockerReason = next.prFirstParty === false
+          ? "Head is outside the selected repository"
+          : "Draft pull request";
+        return finalize(current, next, effects, observeEntries, event.at);
+      }
+
+      // Advance Build -> Verify only with a concrete PR head commit OID.
+      if (next.stage === "build" && next.headOid) {
+        next.stage = "verify";
+      }
+
+      if (next.headOid && event.checksState) {
+        const sameHead = next.verification?.headOid === next.headOid;
+        const previousArtifacts = sameHead ? next.verification!.artifacts : [];
+        const previousVerifierPassed = sameHead ? next.verification!.verifierPassed : undefined;
+        const verifiedAt = sameHead && next.verification!.checksState === event.checksState
+          ? next.verification!.verifiedAt
+          : event.at;
+        next.verification = {
+          headOid: next.headOid,
+          checksState: event.checksState,
+          verifierPassed: previousVerifierPassed,
+          artifacts: previousArtifacts,
+          verifiedAt,
+        };
+      }
+
+      if (event.checksState === "failed" || event.checksState === "conflict") {
+        next.status = "needs_you";
+        next.activeRole = undefined;
+        next.blockerKind = "checks_failed";
+        next.blockerReason = event.checksState === "conflict" ? "Checks conflict" : "Checks failed";
+        return finalize(current, next, effects, observeEntries, event.at);
+      }
+
+      if (event.reviewDecision === "changes_requested") {
+        next.status = "needs_you";
+        next.activeRole = undefined;
+        next.blockerKind = "review_blocked";
+        next.blockerReason = "Changes requested on GitHub";
+        return finalize(current, next, effects, observeEntries, event.at);
+      }
+
+      if (next.queuedInMergeQueue) {
+        next.stage = "land";
+        next.status = "waiting";
+        next.activeRole = undefined;
+        next.blockerKind = undefined;
+        next.blockerReason = undefined;
+        next.activeSummary = "In the merge queue";
+        return finalize(current, next, effects, observeEntries, event.at);
+      }
+
+      evaluateReadyTransitions(next, guards, effects, recordObserve, checkCapsBeforeAction, pushStep, event.at);
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
+    case "verifier_completed": {
+      if (isStopped() || !next.headOid || event.headOid !== next.headOid) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      if (event.threadRef) next.threads.verifier = event.threadRef;
+      if (event.spendUsd) next.spendUsd = roundUsd(next.spendUsd + event.spendUsd);
+      const checksState = next.verification?.headOid === event.headOid
+        ? next.verification.checksState
+        : "absent";
+      next.verification = {
+        headOid: event.headOid,
+        checksState,
+        verifierPassed: event.passed,
+        artifacts: event.artifacts,
+        verifiedAt: event.at,
+      };
+      pushStep({
+        id: `verify:${event.headOid}`,
+        stage: "verify",
+        kind: event.passed ? "verifier_passed" : "verifier_failed",
+        status: event.passed ? "done" : "gate",
+        title: event.passed ? "Verification passed" : "Verification failed",
+        detail: event.detail,
+        threadRef: event.threadRef,
+        evidenceRef: event.headOid,
+        spendUsd: event.spendUsd,
+        startedAt: event.at,
+        completedAt: event.at,
+      });
+      if (!event.passed) {
+        next.status = "needs_you";
+        next.activeRole = undefined;
+        next.blockerKind = "verifier_failed";
+        next.blockerReason = event.detail;
+        return finalize(current, next, effects, observeEntries, event.at);
+      }
+      evaluateReadyTransitions(next, guards, effects, recordObserve, checkCapsBeforeAction, pushStep, event.at);
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
+    case "review_completed": {
+      if (isStopped() || !next.headOid || event.headOid !== next.headOid) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      if (event.threadRef) next.threads.reviewer = event.threadRef;
+      if (event.spendUsd) next.spendUsd = roundUsd(next.spendUsd + event.spendUsd);
+      if (next.review.lastReviewId === event.reviewId) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+
+      const nextRound = Math.min(next.review.maxRounds, next.review.round + 1);
+      const postedSet = new Set(next.review.postedFindingKeys);
+      const newFindings = event.findings.filter((finding) => !postedSet.has(finding.key));
+      for (const finding of newFindings) postedSet.add(finding.key);
+      const openBlockers = newFindings.filter((f) => f.severity === "blocker" || f.severity === "important").length;
+
+      next.review = {
+        ...next.review,
+        round: nextRound,
+        lastReviewedHeadOid: event.headOid,
+        lastReviewId: event.reviewId,
+        postedFindingKeys: [...postedSet],
+        openBlockers,
+        settled: openBlockers === 0,
+        roundCapHit: openBlockers > 0 && nextRound >= next.review.maxRounds,
+      };
+
+      pushStep({
+        id: `review:${event.reviewId}`,
+        stage: "review",
+        kind: openBlockers === 0 ? "review_settled" : "review_round",
+        status: openBlockers === 0 ? "done" : next.review.roundCapHit ? "gate" : "done",
+        title: openBlockers === 0
+          ? `Review round ${nextRound} settled`
+          : `Review round ${nextRound} of ${next.review.maxRounds}: ${openBlockers} finding${openBlockers === 1 ? "" : "s"}`,
+        detail: openBlockers === 0
+          ? "No open blockers at current head"
+          : newFindings.map((f) => f.summary).slice(0, 3).join(" · "),
+        threadRef: event.threadRef,
+        evidenceRef: event.headOid,
+        spendUsd: event.spendUsd,
+        startedAt: event.at,
+        completedAt: event.at,
+      });
+
+      if (openBlockers > 0) {
+        if (next.review.roundCapHit) {
+          next.stage = "review";
+          next.status = "needs_you";
+          next.activeRole = undefined;
+          next.blockerKind = "round_cap";
+          next.blockerReason = `Round cap: ${next.review.maxRounds} rounds, ${openBlockers} finding${openBlockers === 1 ? "" : "s"} still open`;
+          recordObserve(
+            "stop_round_cap",
+            `round_cap:${event.headOid}:${nextRound}`,
+            `Stop at round ${next.review.maxRounds}`,
+            next.blockerReason,
+            event.at,
+          );
+          return finalize(current, next, effects, observeEntries, event.at);
+        }
+        if (mode === "enforce" && checkCapsBeforeAction(event.at)) {
+          next.stage = "review";
+          next.status = "active";
+          next.activeRole = "Steward";
+          next.activeSummary = `Auto-fixing round ${nextRound} of ${next.review.maxRounds}`;
+          effects.push({
+            kind: "start_auto_fix",
+            runId: next.id,
+            headOid: event.headOid,
+            round: nextRound,
+            findingKeys: newFindings.map((f) => f.key),
+          });
+        } else {
+          next.stage = "review";
+          next.status = "needs_you";
+          next.activeRole = undefined;
+          next.blockerKind = "review_blocked";
+          next.blockerReason = `${openBlockers} review finding${openBlockers === 1 ? "" : "s"}`;
+        }
+        return finalize(current, next, effects, observeEntries, event.at);
+      }
+
+      // Review settled with zero open blockers -> advance to Land!
+      next.stage = "land";
+      next.blockerKind = undefined;
+      next.blockerReason = undefined;
+      evaluateReadyTransitions(next, guards, effects, recordObserve, checkCapsBeforeAction, pushStep, event.at);
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
+    case "steward_pushed": {
+      if (isStopped()) return { run: current, changed: false, effects: [], observeEntries: [] };
+      if (event.threadRef) next.threads.steward = event.threadRef;
+      if (event.spendUsd) next.spendUsd = roundUsd(next.spendUsd + event.spendUsd);
+      next.headOid = event.headOid;
+      next.review = {
+        ...next.review,
+        settled: false,
+        stewardPushes: next.review.stewardPushes + 1,
+      };
+      next.verification = undefined;
+      // An agent push clears earlier commit approvals.
+      if (next.seats) {
+        next.seats = evaluateSeats({
+          policy: next.policy,
+          commitOid: event.headOid,
+          changedFiles: next.changedFiles,
+          band: next.seats.band,
+          score: next.seats.score,
+          jevMissing: next.seats.jevMissing,
+          sensitiveMatches: next.seats.sensitiveMatches,
+          approvals: next.seats.approvals,
+        });
+      }
+      next.stage = "verify";
+      next.status = "waiting";
+      next.activeRole = undefined;
+      next.activeSummary = "Waiting for checks on steward push";
+      next.blockerKind = undefined;
+      next.blockerReason = undefined;
+      pushStep({
+        id: `steward:${event.headOid}`,
+        stage: "review",
+        kind: "steward_push",
+        status: "done",
+        title: `Steward pushed ${event.headOid.slice(0, 7)}`,
+        detail: event.summary,
+        undoNote: event.undoNote,
+        threadRef: event.threadRef,
+        evidenceRef: event.headOid,
+        spendUsd: event.spendUsd,
+        startedAt: event.at,
+        completedAt: event.at,
+      });
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
+    case "risk_assessed": {
+      if (!next.headOid || event.commitOid !== next.headOid) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      const existingApprovals = next.seats?.approvals ?? [];
+      next.seats = evaluateSeats({
+        policy: next.policy,
+        commitOid: event.commitOid,
+        changedFiles: next.changedFiles,
+        band: event.band,
+        score: event.score,
+        jevMissing: event.jevMissing,
+        sensitiveMatches: event.sensitiveMatches,
+        approvals: existingApprovals,
+      });
+      recordObserve(
+        "seats",
+        `seats:${event.commitOid}:${next.seats.requiredSeats}`,
+        `${next.seats.requiredSeats} ${next.seats.requiredSeats === 1 ? "seat" : "seats"} (${next.seats.band ?? "strict"})`,
+        next.seats.reasons.join(" "),
+        event.at,
+      );
+      pushStep({
+        id: `seats:${event.commitOid}`,
+        stage: "land",
+        kind: "seats_evaluated",
+        status: next.seats.satisfied ? "done" : "gate",
+        title: `Seats: ${next.seats.filledSeats} of ${next.seats.requiredSeats} required`,
+        detail: next.seats.reasons.join(" "),
+        wouldHave: mode === "observe" ? `Policy requires ${next.seats.requiredSeats} human seat${next.seats.requiredSeats === 1 ? "" : "s"}` : undefined,
+        evidenceRef: event.commitOid,
+        startedAt: event.at,
+        completedAt: event.at,
+      });
+      if (!isStopped()) {
+        evaluateReadyTransitions(next, guards, effects, recordObserve, checkCapsBeforeAction, pushStep, event.at);
+      }
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
+    case "approval_recorded": {
+      if (!next.headOid || event.approval.commitOid !== next.headOid) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      const existing = next.seats?.approvals ?? [];
+      const duplicate = existing.some((a) =>
+        a.actor.toLowerCase() === event.approval.actor.toLowerCase()
+        && a.actorKind === event.approval.actorKind
+        && a.commitOid === event.approval.commitOid);
+      if (duplicate) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      next.seats = evaluateSeats({
+        policy: next.policy,
+        commitOid: next.headOid,
+        changedFiles: next.changedFiles,
+        band: next.seats?.band,
+        score: next.seats?.score,
+        jevMissing: next.seats?.jevMissing ?? (next.seats?.band === undefined),
+        sensitiveMatches: next.seats?.sensitiveMatches,
+        approvals: [...existing, event.approval],
+      });
+      if (!isStopped()) {
+        evaluateReadyTransitions(next, guards, effects, recordObserve, checkCapsBeforeAction, pushStep, event.at);
+      }
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+  }
+}
+
+function evaluateReadyTransitions(
+  run: FactoryRun,
+  guards: FactoryAutopilotGuardState,
+  effects: FactoryAutopilotSideEffect[],
+  recordObserve: (
+    step: FactoryObserveStepKind,
+    dedupKey: string,
+    wouldHaveAction: string,
+    wouldHaveDetail: string,
+    at: number,
+  ) => void,
+  checkCapsBeforeAction: (at: number) => boolean,
+  pushStep: (step: FactoryRunStep) => void,
+  at: number,
+): void {
+  const mode = run.policy.autopilot.mode;
+  const head = run.headOid;
+  if (!head || !run.prNumber || run.prDraft || run.prFirstParty === false || run.prLifecycle !== "open") {
+    return;
+  }
+
+  const checksPassed = run.verification?.headOid === head && run.verification.checksState === "passed";
+  const checksPending = run.verification?.headOid === head && run.verification.checksState === "pending";
+  const verifierRequired = run.policy.verify.commands.length > 0;
+  const verifierDone = !verifierRequired || (run.verification?.headOid === head && run.verification.verifierPassed === true);
+
+  if (run.stage === "verify") {
+    if (verifierRequired && run.verification?.verifierPassed !== true) {
+      if (mode === "enforce" && checkCapsBeforeAction(at)) {
+        run.status = "active";
+        run.activeRole = "Verifier";
+        run.activeSummary = `Running ${run.policy.verify.commands.join(", ")}`;
+        effects.push({
+          kind: "start_verifier",
+          runId: run.id,
+          headOid: head,
+          commands: [...run.policy.verify.commands],
+          uiPaths: [...run.policy.verify.uiPaths],
+        });
+      } else {
+        run.status = "waiting";
+        run.activeRole = undefined;
+        run.activeSummary = checksPending ? "Checks in progress" : "Waiting for verification";
+      }
+      return;
+    }
+
+    if (!checksPassed) {
+      run.status = "waiting";
+      run.activeRole = undefined;
+      run.activeSummary = checksPending ? "Checks in progress" : "Waiting for checks at current head";
+      return;
+    }
+
+    // Checks passed + verifier passed -> move to Review!
+    run.stage = "review";
+  }
+
+  if (run.stage === "review") {
+    if (!checksPassed || !verifierDone) {
+      run.stage = "verify";
+      run.status = "waiting";
+      run.activeRole = undefined;
+      return;
+    }
+    if (run.review.roundCapHit) {
+      run.status = "needs_you";
+      run.activeRole = undefined;
+      run.blockerKind = "round_cap";
+      return;
+    }
+    if (run.review.settled && run.review.lastReviewedHeadOid === head && run.review.openBlockers === 0) {
+      run.stage = "land";
+    } else if (run.review.round < run.review.maxRounds) {
+      const nextRound = run.review.round + 1;
+      const diffScope = nextRound === 1 ? "full_diff" : run.policy.review.laterRounds;
+      if (mode === "enforce") {
+        if (checkCapsBeforeAction(at)) {
+          run.status = "active";
+          run.activeRole = "Reviewer";
+          run.activeSummary = `Round ${nextRound} of ${run.review.maxRounds}${diffScope === "new_diff" ? ", new diff only" : ""}`;
+          effects.push({
+            kind: "start_review",
+            runId: run.id,
+            headOid: head,
+            round: nextRound,
+            diffScope,
+          });
+        }
+      } else if (mode === "observe") {
+        run.status = "waiting";
+        run.activeRole = undefined;
+        run.activeSummary = `Would start review round ${nextRound} of ${run.review.maxRounds}`;
+        recordObserve(
+          "start_review",
+          `review:${head}:r${nextRound}`,
+          `Start review round ${nextRound}`,
+          `Checks passed at ${head.slice(0, 7)}`,
+          at,
+        );
+      } else {
+        run.status = "waiting";
+        run.activeRole = undefined;
+        run.activeSummary = "Waiting for review";
+      }
+      return;
+    }
+  }
+
+  if (run.stage === "land") {
+    if (!checksPassed || !run.review.settled || run.review.lastReviewedHeadOid !== head || run.review.openBlockers > 0) {
+      return;
+    }
+    const seats = run.seats?.commitOid === head
+      ? run.seats
+      : evaluateSeats({
+        policy: run.policy,
+        commitOid: head,
+        changedFiles: run.changedFiles,
+        jevMissing: true,
+        approvals: [],
+      });
+    run.seats = seats;
+
+    if (!seats.satisfied) {
+      run.status = "needs_you";
+      run.activeRole = undefined;
+      run.blockerKind = "seats_needed";
+      const remaining = seats.requiredSeats - seats.filledSeats;
+      run.blockerReason = `Approve: ${remaining} more ${remaining === 1 ? "person" : "people"} required (${seats.filledSeats}/${seats.requiredSeats})`;
+      return;
+    }
+
+    if (guards.forgeAutomationPaused) {
+      run.status = "needs_you";
+      run.activeRole = undefined;
+      run.blockerKind = "forge_paused";
+      run.blockerReason = "Forge Automation is paused for this project";
+      return;
+    }
+    if (guards.handsOff) {
+      run.status = "needs_you";
+      run.activeRole = undefined;
+      run.blockerKind = "hands_off";
+      run.blockerReason = "Hands-off rule prevents automatic enqueue";
+      return;
+    }
+    if (guards.mergeHeld) {
+      run.status = "needs_you";
+      run.activeRole = undefined;
+      run.blockerKind = "merge_hold";
+      run.blockerReason = "Active merge hold prevents enqueue";
+      return;
+    }
+
+    if (mode === "enforce") {
+      if (checkCapsBeforeAction(at)) {
+        run.status = "waiting";
+        run.activeRole = undefined;
+        run.blockerKind = undefined;
+        run.blockerReason = undefined;
+        run.queuedInMergeQueue = true;
+        run.activeSummary = `Enqueued into merge queue (${seats.requiredSeats} ${seats.requiredSeats === 1 ? "person" : "people"} required)`;
+        pushStep({
+          id: `enqueue:${head}`,
+          stage: "land",
+          kind: "enqueued",
+          status: "done",
+          title: `Enqueued #${run.prNumber} into merge queue`,
+          detail: `Head ${head.slice(0, 7)} · ${seats.filledSeats}/${seats.requiredSeats} human seats satisfied`,
+          undoNote: `Undo: dequeue #${run.prNumber} from GitHub merge queue`,
+          evidenceRef: head,
+          startedAt: at,
+          completedAt: at,
+        });
+        effects.push({
+          kind: "enqueue",
+          runId: run.id,
+          prNumber: run.prNumber,
+          headOid: head,
+          baseOid: run.baseOid,
+        });
+      }
+    } else if (mode === "observe") {
+      run.status = "waiting";
+      run.activeRole = undefined;
+      run.blockerKind = undefined;
+      run.blockerReason = undefined;
+      run.activeSummary = `Would enqueue (${seats.band ?? "strict"} · ${seats.requiredSeats} seats)`;
+      recordObserve(
+        "enqueue",
+        `enqueue:${head}`,
+        `Enqueue #${run.prNumber}`,
+        `Head ${head.slice(0, 7)} · ${seats.requiredSeats} human seats satisfied`,
+        at,
+      );
+      pushStep({
+        id: `observe:enqueue:${head}`,
+        stage: "land",
+        kind: "observe_would",
+        status: "waiting",
+        title: `Observe: would enqueue #${run.prNumber}`,
+        detail: `Head ${head.slice(0, 7)} · ${seats.requiredSeats} human seats satisfied`,
+        wouldHave: "Enqueue into GitHub merge queue",
+        evidenceRef: head,
+        startedAt: at,
+      });
+    } else {
+      run.status = "waiting";
+      run.activeRole = undefined;
+      run.activeSummary = "Ready to enqueue";
+    }
+  }
+}
+
+function finalize(
+  before: FactoryRun,
+  after: FactoryRun,
+  effects: FactoryAutopilotSideEffect[],
+  observeEntries: FactoryObserveEntry[],
+  at: number,
+): FactoryAutopilotTransitionResult {
+  const beforeComparable = { ...before, revision: 0, updatedAt: 0 };
+  const afterComparable = { ...after, revision: 0, updatedAt: 0 };
+  const changed = JSON.stringify(beforeComparable) !== JSON.stringify(afterComparable)
+    || observeEntries.length > 0;
+  if (!changed) {
+    return { run: before, changed: false, effects: [], observeEntries: [] };
+  }
+  after.revision = before.revision + 1;
+  after.updatedAt = at;
+  return { run: after, changed: true, effects, observeEntries };
+}
+
+function roundUsd(value: number): number {
+  return Math.round(value * 10_000) / 10_000;
+}
+
+const OBSERVE_STEP_LABELS: ReadonlyArray<{ step: FactoryObserveStepKind; label: string }> = [
+  { step: "triage_route", label: "Triage route" },
+  { step: "start_builder", label: "Start builder" },
+  { step: "start_review", label: "Start review" },
+  { step: "stop_round_cap", label: "Stop at round 3" },
+  { step: "seats", label: "Seats" },
+  { step: "enqueue", label: "Enqueue" },
+];
+
+export function summarizeObserveLedger(
+  entries: readonly FactoryObserveEntry[],
+  options: { windowDays: number; spendUsd: number; dailyCapUsd: number },
+): FactoryObserveSummary {
+  const byStep = new Map<FactoryObserveStepKind, FactoryObserveEntry[]>();
+  for (const entry of entries) {
+    const list = byStep.get(entry.step) ?? [];
+    list.push(entry);
+    byStep.set(entry.step, list);
+  }
+  const rows: FactoryObserveSummaryRow[] = OBSERVE_STEP_LABELS.map(({ step, label }) => {
+    const group = byStep.get(step) ?? [];
+    const resolved = group.filter((entry) => entry.agreed !== undefined);
+    const agreed = resolved.filter((entry) => entry.agreed === true);
+    const disagreed = resolved.length - agreed.length;
+    return {
+      step,
+      label,
+      wouldHaveCount: group.length,
+      wouldHaveSummary: group.length === 0 ? "0" : `${group.length}`,
+      personDidSummary: resolved.length === 0
+        ? (group.length === 0 ? "—" : "Awaiting comparison")
+        : disagreed === 0
+          ? `Agreed on ${agreed.length}`
+          : `Kept ${agreed.length}, changed ${disagreed}`,
+      agreedPercent: resolved.length === 0 ? null : Math.round((agreed.length / resolved.length) * 100),
+      resolvedCount: resolved.length,
+    };
+  });
+  const enqueueEntries = byStep.get("enqueue") ?? [];
+  const mergedCount = enqueueEntries.filter((e) => e.resolvedAt !== undefined).length;
+  const revertedCount = entries.filter((e) => e.reverted === true).length;
+  return {
+    windowDays: options.windowDays,
+    rows,
+    mergedCount,
+    revertedCount,
+    spendUsd: roundUsd(options.spendUsd),
+    capUsd: roundUsd(options.dailyCapUsd * options.windowDays),
+  };
+}
+
+/**
+ * Stateful durable coordinator over `FactoryAutopilotStore` and `reduceFactoryRun`.
+ * Runs identically in Desktop main and Headless Outpost.
+ */
+export class FactoryAutopilotEngine {
+  private readonly now: () => number;
+
+  constructor(
+    private readonly store: FactoryAutopilotStore,
+    options?: { now?: () => number },
+  ) {
+    this.now = options?.now ?? Date.now;
+  }
+
+  readProjectSnapshot(input: {
+    projectKey: string;
+    repository?: string;
+    policy: FactoryPolicy;
+    policyWarnings: string[];
+    windowDays?: number;
+  }): FactoryAutopilotProjectSnapshot {
+    const now = this.now();
+    const windowDays = input.windowDays ?? 9;
+    const runs = this.store.listRuns(input.projectKey, 100);
+    const startOfDay = startOfUtcDayMs(now);
+    const todaySpendUsd = roundUsd(runs
+      .filter((run) => run.updatedAt >= startOfDay)
+      .reduce((sum, run) => sum + run.spendUsd, 0));
+    const activeRunCount = runs.filter((run) => run.status === "active").length;
+    const sinceMs = now - windowDays * 24 * 60 * 60 * 1000;
+    const observeEntries = this.store.listObserveEntries(input.projectKey, sinceMs, 200);
+    const windowSpendUsd = roundUsd(runs
+      .filter((run) => run.updatedAt >= sinceMs)
+      .reduce((sum, run) => sum + run.spendUsd, 0));
+    const observeSummary = summarizeObserveLedger(observeEntries, {
+      windowDays,
+      spendUsd: windowSpendUsd,
+      dailyCapUsd: input.policy.autopilot.dailySpendUsd,
+    });
+    return {
+      projectKey: input.projectKey,
+      repository: input.repository,
+      policy: input.policy,
+      policyWarnings: input.policyWarnings,
+      todaySpendUsd,
+      dailySpendCapUsd: input.policy.autopilot.dailySpendUsd,
+      activeRunCount,
+      maxConcurrentRuns: input.policy.autopilot.maxConcurrentRuns,
+      runs,
+      observeSummary,
+      observeEntries: observeEntries.slice(0, 50),
+      observedAt: now,
+    };
+  }
+
+  attachOrUpdateManualPr(input: {
+    projectKey: string;
+    repository: string;
+    repositoryId: string;
+    prNumber: number;
+    title: string;
+    url: string;
+    policy: FactoryPolicy;
+    headOid?: string;
+    baseOid?: string;
+    draft?: boolean;
+    firstParty?: boolean;
+    lifecycle?: "open" | "closed" | "merged";
+    changedFiles?: string[];
+    checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
+    reviewDecision?: "approved" | "changes_requested" | "review_required";
+    queuedInMergeQueue?: boolean;
+    guards?: Partial<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>;
+  }): FactoryAutopilotTransitionResult {
+    const now = this.now();
+    const sourceKey = `pr:${input.repositoryId}:${input.prNumber}`;
+    const existing = this.store.readRunBySource(input.projectKey, sourceKey);
+    const guards = this.computeGuards(input.projectKey, input.guards);
+
+    if (!existing) {
+      const created = createManualPrRun({
+        projectKey: input.projectKey,
+        repository: input.repository,
+        repositoryId: input.repositoryId,
+        prNumber: input.prNumber,
+        title: input.title,
+        url: input.url,
+        policy: input.policy,
+        headOid: input.headOid,
+        baseOid: input.baseOid,
+        draft: input.draft,
+        firstParty: input.firstParty,
+        lifecycle: input.lifecycle,
+        changedFiles: input.changedFiles,
+        checksState: input.checksState,
+        reviewDecision: input.reviewDecision,
+        now,
+      });
+      const reduced = reduceFactoryRun(created, {
+        kind: "pr_observed",
+        prNumber: input.prNumber,
+        prUrl: input.url,
+        title: input.title,
+        headOid: input.headOid,
+        baseOid: input.baseOid,
+        draft: input.draft,
+        firstParty: input.firstParty,
+        lifecycle: input.lifecycle,
+        changedFiles: input.changedFiles,
+        checksState: input.checksState,
+        reviewDecision: input.reviewDecision,
+        queuedInMergeQueue: input.queuedInMergeQueue,
+        at: now,
+      }, guards);
+      const toPersist = { ...reduced.run, revision: 1 };
+      this.store.saveRunAndObserveEntries(undefined, toPersist, reduced.observeEntries);
+      return { run: toPersist, changed: true, effects: reduced.effects, observeEntries: reduced.observeEntries };
+    }
+
+    return this.applyEvent(existing.projectKey, existing.id, {
+      kind: "pr_observed",
+      prNumber: input.prNumber,
+      prUrl: input.url,
+      title: input.title,
+      headOid: input.headOid,
+      baseOid: input.baseOid,
+      draft: input.draft,
+      firstParty: input.firstParty,
+      lifecycle: input.lifecycle,
+      changedFiles: input.changedFiles,
+      checksState: input.checksState,
+      reviewDecision: input.reviewDecision,
+      queuedInMergeQueue: input.queuedInMergeQueue,
+      at: now,
+    }, input.guards);
+  }
+
+  startIssueRun(input: {
+    projectKey: string;
+    repository: string;
+    source: Extract<FactoryRunSource, { kind: "issue" | "red_main" }>;
+    title: string;
+    policy: FactoryPolicy;
+  }): { run: FactoryRun; created: boolean } {
+    const sourceKey = factoryRunSourceKey(input.source);
+    const existing = this.store.readRunBySource(input.projectKey, sourceKey);
+    if (existing) return { run: existing, created: false };
+    const created = createIssueRun({ ...input, now: this.now() });
+    this.store.saveRunAndObserveEntries(undefined, created, []);
+    return { run: created, created: true };
+  }
+
+  applyEvent(
+    projectKey: string,
+    runId: string,
+    event: FactoryRunEvent,
+    extraGuards?: Partial<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>,
+  ): FactoryAutopilotTransitionResult {
+    const existing = this.store.readRun(projectKey, runId);
+    if (!existing) throw new Error(`Factory run ${runId} was not found.`);
+    const guards = this.computeGuards(projectKey, extraGuards);
+    const result = reduceFactoryRun(existing, event, guards);
+    if (result.changed) {
+      this.store.saveRunAndObserveEntries(existing.revision, result.run, result.observeEntries);
+    }
+    return result;
+  }
+
+  resolveObserveOutcome(
+    projectKey: string,
+    entryId: string,
+    outcome: { personAction: string; agreed: boolean; reverted?: boolean },
+  ): FactoryObserveEntry | undefined {
+    return this.store.resolveObserveEntry(projectKey, entryId, {
+      ...outcome,
+      resolvedAt: this.now(),
+    });
+  }
+
+  private computeGuards(
+    projectKey: string,
+    extra?: Partial<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>,
+  ): FactoryAutopilotGuardState {
+    const now = this.now();
+    const startOfDay = startOfUtcDayMs(now);
+    const runs = this.store.listRuns(projectKey, 100);
+    const todaySpendUsd = roundUsd(runs
+      .filter((run) => run.updatedAt >= startOfDay)
+      .reduce((sum, run) => sum + run.spendUsd, 0));
+    const activeRunCount = runs.filter((run) => run.status === "active").length;
+    return {
+      todaySpendUsd,
+      activeRunCount,
+      handsOff: extra?.handsOff,
+      mergeHeld: extra?.mergeHeld,
+      forgeAutomationPaused: extra?.forgeAutomationPaused,
+    };
+  }
+}
+
+function startOfUtcDayMs(nowMs: number): number {
+  const date = new Date(nowMs);
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
+}

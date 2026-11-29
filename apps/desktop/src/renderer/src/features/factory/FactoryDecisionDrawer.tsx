@@ -1,7 +1,9 @@
 import { useState, type RefObject } from "react";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import type { FactoryRun, FactoryRunStep } from "@pwragent/shared/factory-autopilot";
 import type { FactoryChangeSummary, FactoryEvidenceSnapshot, FactoryReceiptProjection } from "@pwragent/shared/factory-projection";
 import type { FactoryWorkItem } from "@pwragent/shared/factory-work-item";
+import { formatRelativeTime } from "../navigation/thread-time";
 import { FactoryObservationTime } from "./FactoryObservationTime";
 import { FactoryTrackView } from "./FactoryTrackView";
 import {
@@ -20,6 +22,7 @@ export function FactoryDecisionDrawer(props: {
   observedAt?: number;
   trackedNumber?: number;
   busy: boolean;
+  autopilotBusy?: boolean;
   online: boolean;
   canCompare: boolean;
   drawerRef: RefObject<HTMLElement | null>;
@@ -27,16 +30,23 @@ export function FactoryDecisionDrawer(props: {
   onClose: () => void;
   onRefresh: (checks?: string[]) => void;
   onCompare: () => void;
+  onPauseRun?: (runId: string) => void;
+  onResumeRun?: (runId: string) => void;
+  onTakeOverRun?: (runId: string) => void;
   openThread: (reference: string) => Promise<void>;
 }) {
   const { row, evidence, expected } = props;
+  const run = row.run;
   const [navigationError, setNavigationError] = useState("");
   const revision = evidence?.revision ?? (row.branch
     ? { headOid: row.branch.headOid, baseOid: row.branch.baseOid }
-    : undefined);
+    : run?.headOid ? { headOid: run.headOid, baseOid: run.baseOid ?? "" } : undefined);
   const stale = evidence && revisionNotice(evidence.revisionState);
   const moved = !!row.compared || (!!evidence && evidence.revisionState !== "current")
     || (!!expected && !!revision && (expected.headOid !== revision.headOid || expected.baseOid !== revision.baseOid));
+  const activeThreadRef = run?.threads.steward ?? run?.threads.reviewer ?? run?.threads.verifier
+    ?? run?.threads.builder ?? run?.threads.spec;
+
   return (
     <aside className="factory-drawer" id="factory-drawer" aria-labelledby="factory-outcome-title" ref={props.drawerRef}>
       <div className="factory-drawer-top">
@@ -54,6 +64,19 @@ export function FactoryDecisionDrawer(props: {
           : props.unavailable === "revision_changed" ? "Evidence for the current revision is unavailable."
             : "GitHub did not confirm this selection."}</p>
       ) : null}
+
+      {run ? (
+        <RunTimelineSection
+          run={run}
+          busy={Boolean(props.autopilotBusy)}
+          activeThreadRef={activeThreadRef}
+          onPause={props.onPauseRun ? () => props.onPauseRun!(run.id) : undefined}
+          onResume={props.onResumeRun ? () => props.onResumeRun!(run.id) : undefined}
+          onTakeOver={props.onTakeOverRun ? () => props.onTakeOverRun!(run.id) : undefined}
+          onOpenThread={open}
+        />
+      ) : null}
+
       {revision || row.compared || evidence?.mergeCommitOid ? (
         // Open when a revision moved: then the object IDs are the story.
         <details className="factory-revisions-fold" open={moved}>
@@ -61,7 +84,7 @@ export function FactoryDecisionDrawer(props: {
           {revision ? (
             <dl className="factory-revisions">
               <Revision label={row.pr ? "PR head" : "Local head"} value={revision.headOid} />
-              <Revision label={row.pr ? "Target base" : "Local base"} value={revision.baseOid} />
+              <Revision label={row.pr ? "Target base" : "Local base"} value={revision.baseOid || undefined} />
               {expected && expected.headOid !== revision.headOid ? <Revision label="Earlier head" value={expected.headOid} /> : null}
               {expected && expected.baseOid !== revision.baseOid ? <Revision label="Earlier base" value={expected.baseOid} /> : null}
             </dl>
@@ -131,6 +154,92 @@ export function FactoryDecisionDrawer(props: {
     setNavigationError("");
     void props.openThread(reference).catch(() => setNavigationError("Could not open the evidence thread."));
   }
+}
+
+function RunTimelineSection(props: {
+  run: FactoryRun;
+  busy: boolean;
+  activeThreadRef?: string;
+  onPause?: () => void;
+  onResume?: () => void;
+  onTakeOver?: () => void;
+  onOpenThread: (reference: string) => void;
+}) {
+  const { run } = props;
+  const canControl = run.status !== "taken_over" && run.status !== "completed" && run.status !== "cancelled";
+  const canPause = canControl && run.status !== "paused";
+  const canResume = run.status === "paused";
+  const threadTarget = props.activeThreadRef ? parseThreadUrl(props.activeThreadRef) : undefined;
+  const canOpenThread = Boolean(threadTarget?.backend && !threadTarget.instanceId && !threadTarget.profile);
+
+  return (
+    <section className="factory-drawer-section" aria-label="Run timeline">
+      <div className="factory-timeline-header">
+        <h3>Run timeline</h3>
+        <span className="factory-context">
+          Mode: <code>{run.policy.autopilot.mode}</code>
+          {run.spendUsd > 0 ? ` · $${run.spendUsd.toFixed(2)}` : ""}
+        </span>
+      </div>
+      {canControl || canResume || canOpenThread ? (
+        <div className="factory-actions factory-run-controls">
+          {canPause && props.onPause ? (
+            <button className="button button--secondary" type="button" onClick={props.onPause} disabled={props.busy}>
+              Pause run
+            </button>
+          ) : null}
+          {canResume && props.onResume ? (
+            <button className="button button--secondary" type="button" onClick={props.onResume} disabled={props.busy}>
+              Resume run
+            </button>
+          ) : null}
+          {canControl && props.onTakeOver ? (
+            <button className="button button--secondary" type="button" onClick={props.onTakeOver} disabled={props.busy}>
+              Take over
+            </button>
+          ) : null}
+          {canOpenThread && props.activeThreadRef ? (
+            <button className="button button--secondary" type="button" onClick={() => props.onOpenThread(props.activeThreadRef!)}>
+              Open {run.activeRole ? `${run.activeRole.toLowerCase()} ` : ""}thread
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      <ol className="factory-timeline">
+        {run.steps.map((step) => (
+          <TimelineStep key={step.id} step={step} onOpenThread={props.onOpenThread} />
+        ))}
+      </ol>
+    </section>
+  );
+}
+
+function TimelineStep({ step, onOpenThread }: { step: FactoryRunStep; onOpenThread: (reference: string) => void }) {
+  const threadTarget = step.threadRef ? parseThreadUrl(step.threadRef) : undefined;
+  const canOpen = Boolean(threadTarget?.backend && !threadTarget.instanceId && !threadTarget.profile);
+  return (
+    <li className="factory-timeline-step" data-status={step.status}>
+      <span className="factory-timeline-dot" aria-hidden="true" />
+      <div className="factory-timeline-body">
+        <div className="factory-receipt-line">
+          <strong>{step.title}</strong>
+          <span className="factory-context">{formatRelativeTime(step.completedAt ?? step.startedAt)}</span>
+        </div>
+        <p className="factory-timeline-detail">{step.detail}</p>
+        {step.wouldHave ? (
+          <p className="factory-timeline-observe">Observe · {step.wouldHave}</p>
+        ) : null}
+        {step.undoNote ? (
+          <p className="factory-timeline-undo">Undo · <code>{step.undoNote}</code></p>
+        ) : null}
+        {canOpen && step.threadRef ? (
+          <button className="button button--secondary" type="button" onClick={() => onOpenThread(step.threadRef!)}>
+            Open thread
+          </button>
+        ) : null}
+      </div>
+    </li>
+  );
 }
 
 const BAND_LABEL: Record<RiskBand, string> = { low: "Low", medium: "Medium", high: "High" };

@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import type {
+  FactoryAutopilotCommand,
+  FactoryAutopilotMode,
+  FactoryAutopilotProjectSnapshot,
+  FactoryAutopilotSyncPrInput,
+} from "@pwragent/shared/factory-autopilot";
+import type {
   FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest,
   FactoryEvidenceSnapshot,
 } from "@pwragent/shared/factory-projection";
@@ -10,12 +16,19 @@ import { BrandLockup } from "../chrome/BrandLockup";
 import { FactoryDecisionDrawer } from "./FactoryDecisionDrawer";
 import { formatFullTimestamp, formatRelativeTime } from "../navigation/thread-time";
 import { FactoryObservationTime } from "./FactoryObservationTime";
+import { FactoryPolicyPanel } from "./FactoryPolicyPanel";
 import { FactoryBranchForm, FactoryProjectBar, type AddProjectState } from "./FactoryProjectForm";
 import { FactoryTrackView } from "./FactoryTrackView";
 import { readFactoryRecents, recordFactoryRecent } from "./factory-recents";
 import { FACTORY_LANES, factoryRows, factoryTrack, type FactoryLane, type FactoryRow } from "./factory-board";
 import { useFactoryReads } from "./useFactoryReads";
 import "./factory.css";
+
+const MODE_LABELS: Record<FactoryAutopilotMode, string> = {
+  off: "Off",
+  observe: "Observe",
+  enforce: "Enforce",
+};
 
 export function FactoryWindow() {
   const api = useDesktopApi();
@@ -24,6 +37,9 @@ export function FactoryWindow() {
   const [listError, setListError] = useState(false);
   const [retry, setRetry] = useState(0);
   const [listing, setListing] = useState(true);
+  const [titlebarSnapshot, setTitlebarSnapshot] = useState<FactoryAutopilotProjectSnapshot>();
+  const [showPolicy, setShowPolicy] = useState(false);
+
   useEffect(() => {
     let active = true;
     if (list) void list().then(
@@ -62,19 +78,55 @@ export function FactoryWindow() {
     refreshProjects();
   });
 
+  const mode = titlebarSnapshot?.policy.autopilot.mode;
+
   return (
     <main className="document-window factory-window" aria-label="Factory">
       <header className="activity-titlebar">
         <BrandLockup variant="activity-titlebar" />
         <div className="activity-titlebar__breadcrumb">
           <span className="activity-titlebar__eyebrow">Factory</span>
+          {showPolicy ? (
+            <>
+              <span aria-hidden="true" className="activity-titlebar__separator">›</span>
+              <span className="activity-titlebar__current">Policy &amp; observe</span>
+            </>
+          ) : null}
         </div>
+        <div className="activity-titlebar__spacer" />
+        {titlebarSnapshot && mode ? (
+          <div className="factory-titlebar-status">
+            <span className="factory-titlebar-spend">
+              Today ${titlebarSnapshot.todaySpendUsd.toFixed(2)} of ${titlebarSnapshot.dailySpendCapUsd.toFixed(0)}
+            </span>
+            <button
+              type="button"
+              className="factory-mode-pill"
+              data-mode={mode}
+              aria-pressed={showPolicy}
+              onClick={() => setShowPolicy((value) => !value)}
+            >
+              <span className="factory-mode-dot" aria-hidden="true" />
+              Autopilot · {MODE_LABELS[mode]}
+            </button>
+          </div>
+        ) : null}
       </header>
       {!list || !api?.readFactoryProject || !api.openFactoryThread ? (
         <p className="factory-initial" role="status">Factory is unavailable in this window.</p>
       ) : projects?.length ? (
-        <FactoryBoard projects={projects} read={api.readFactoryProject} openThread={api.openFactoryThread}
-          listError={listError} adding={adding} added={added} />
+        <FactoryBoard
+          projects={projects}
+          read={api.readFactoryProject}
+          autopilot={api.factoryAutopilot}
+          openThread={api.openFactoryThread}
+          listError={listError}
+          adding={adding}
+          added={added}
+          showPolicy={showPolicy}
+          onTogglePolicy={setShowPolicy}
+          onAutopilotSnapshot={setTitlebarSnapshot}
+        />
       ) : projects || listError ? (
         <FirstRun listError={listError} listing={listing} adding={adding} onRetry={refreshProjects} />
       ) : (
@@ -119,8 +171,8 @@ function FirstRun(props: { listError: boolean; listing: boolean; adding?: AddPro
       {props.listError ? <p role="alert">Could not load registered projects.</p> : null}
       <ol className="factory-steps">
         <li><span><strong>Add a project.</strong> Choose a Git checkout whose origin is on GitHub.</span></li>
-        <li><span><strong>Factory reads its open pull requests.</strong> Checks and reviews sort each one into Needs you, Now, Next or Paused.</span></li>
-        <li><span><strong>Open a row</strong> to see what blocks it, its landing risk and the evidence at its current head.</span></li>
+        <li><span><strong>Factory reads its open pull requests.</strong> Checks, reviews, and Autopilot sort each one into Needs you, Agents working, Waiting or Intake.</span></li>
+        <li><span><strong>Open a row</strong> to see its run timeline, what blocks it, its landing risk and the evidence at its current head.</span></li>
       </ol>
       <div className="factory-actions">
         {props.adding ? (
@@ -147,11 +199,15 @@ type Selection = { key: string; number?: number; repositoryId?: string };
 function FactoryBoard(props: {
   projects: FactoryProjectOption[];
   read: (request: FactoryProjectReadRequest) => Promise<FactoryProjectProjection>;
+  autopilot?: (request: FactoryAutopilotCommand) => Promise<unknown>;
   openThread: (reference: string) => Promise<void>;
   listError: boolean;
   adding?: AddProjectState;
   /** A project the operator just added, to select once it is listed. */
   added?: string;
+  showPolicy: boolean;
+  onTogglePolicy: (show: boolean) => void;
+  onAutopilotSnapshot: (snapshot: FactoryAutopilotProjectSnapshot | undefined) => void;
 }) {
   const reads = useFactoryReads(props.read);
   const { error, pending, readPr, readScope } = reads;
@@ -162,6 +218,9 @@ function FactoryBoard(props: {
       .map(([key]) => props.projects.find((project) => project.key === key && project.origin))
       .find(Boolean)?.key);
   const [filter, setFilter] = useState<Filter>("All");
+  const [autopilotSnapshot, setAutopilotSnapshot] = useState<FactoryAutopilotProjectSnapshot>();
+  const [autopilotBusy, setAutopilotBusy] = useState(false);
+  const [autopilotError, setAutopilotError] = useState<string>();
   const project = props.projects.find((candidate) => candidate.key === projectKey);
   const scope = useMemo(() => project?.origin ? { projectKey: project.key, repository: project.origin.repository } : undefined, [project]);
   const label = props.projects.find((candidate) => candidate.key === reads.board?.scope.projectKey)?.label;
@@ -174,6 +233,81 @@ function FactoryBoard(props: {
   const restore = useRef<Selection | undefined>(undefined);
   const attempted = useRef<Selection | undefined>(undefined);
   const opened = useRef(false);
+  const syncedInventoryAt = useRef<string | undefined>(undefined);
+
+  const { autopilot, onAutopilotSnapshot } = props;
+  const projectOriginRepo = project?.origin ? `${project.origin.owner}/${project.origin.repository}` : undefined;
+
+  useEffect(() => {
+    onAutopilotSnapshot(autopilotSnapshot);
+  }, [autopilotSnapshot, onAutopilotSnapshot]);
+
+  // Load read-only Autopilot policy & runs when a project is selected.
+  useEffect(() => {
+    if (!autopilot || !projectKey) {
+      setAutopilotSnapshot(undefined);
+      return;
+    }
+    let active = true;
+    void autopilot({
+      action: "snapshot",
+      projectKey,
+      repository: projectOriginRepo,
+    }).then(
+      (result) => {
+        if (!active) return;
+        setAutopilotSnapshot(result as FactoryAutopilotProjectSnapshot);
+        setAutopilotError(undefined);
+      },
+      () => {
+        if (!active) return;
+        setAutopilotSnapshot(undefined);
+      },
+    );
+    return () => { active = false; };
+  }, [autopilot, projectKey, projectOriginRepo]);
+
+  // Attach/update runs for PRs already read in board inventory (zero extra GitHub GraphQL queries).
+  const inventory = board?.inventory;
+  useEffect(() => {
+    if (!autopilot || !inventory || !inventory.repository.id || !projectKey || inventory.projectKey !== projectKey) return;
+    const syncKey = `${inventory.projectKey}:${inventory.repository.id}:${inventory.authority.observedAt}:${inventory.pullRequests.length}`;
+    if (syncedInventoryAt.current === syncKey) return;
+    syncedInventoryAt.current = syncKey;
+    let active = true;
+    const pullRequests: FactoryAutopilotSyncPrInput[] = inventory.pullRequests
+      .filter((pr) => pr.firstParty)
+      .map((pr) => ({
+        prNumber: pr.number,
+        title: pr.title,
+        url: pr.url,
+        headOid: pr.revision?.headOid,
+        baseOid: pr.revision?.baseOid,
+        draft: pr.draft,
+        firstParty: pr.firstParty,
+        lifecycle: pr.lifecycle,
+        checksState: pr.activity?.checks,
+        reviewDecision: pr.activity?.review,
+      }));
+    void autopilot({
+      action: "sync_inventory",
+      projectKey,
+      repository: `${inventory.repository.owner}/${inventory.repository.name}`,
+      repositoryId: inventory.repository.id,
+      pullRequests,
+    }).then(
+      (result) => {
+        if (!active) return;
+        setAutopilotSnapshot(result as FactoryAutopilotProjectSnapshot);
+        setAutopilotError(undefined);
+      },
+      () => {
+        // Non-fatal if profile does not hold lease or autopilot unavailable.
+      },
+    );
+    return () => { active = false; };
+  }, [autopilot, inventory, projectKey]);
+
   useEffect(() => {
     // Offline, wait: the read starts when the network returns, as a choice would.
     if (opened.current || !scope || !online) return;
@@ -202,11 +336,15 @@ function FactoryBoard(props: {
     window.addEventListener("focus", reread);
     return () => window.removeEventListener("focus", reread);
   }, [board, online, readScope, scope]);
+
+  const runsForProject = autopilotSnapshot && projectKey && autopilotSnapshot.projectKey === projectKey
+    ? autopilotSnapshot.runs
+    : [];
   const evidence = new Map<number, FactoryEvidenceSnapshot>();
   for (const [number, info] of board?.details ?? []) {
     if (info.evidence) evidence.set(number, info.evidence);
   }
-  const rows = factoryRows(board?.inventory, board?.branch, evidence);
+  const rows = factoryRows(board?.inventory, board?.branch, evidence, runsForProject);
   const repositoryId = board?.inventory?.repository.id;
   const requestedNumber = selection?.repositoryId === repositoryId ? selection?.number : undefined;
   const selected = selection && rows.find((row) => row.key === selection.key
@@ -226,7 +364,7 @@ function FactoryBoard(props: {
     ? workItem : undefined;
   const trackedDetail = trackedPr && trackedPr.repositoryId === repositoryId
     ? board?.details.get(trackedPr.number) : undefined;
-  const open = Boolean(selected);
+  const open = Boolean(selected) && !props.showPolicy;
   useDismissableLayer({ open, onDismiss: close, surfaceRef: drawerRef });
   useLayoutEffect(() => {
     if (open) {
@@ -241,6 +379,25 @@ function FactoryBoard(props: {
       || (number !== undefined && item.dataset.prNumber === String(number)));
     (target ?? queueRef.current)?.focus();
   }, [open, selection]);
+
+  const runAutopilotAction = useCallback(async (cmd: FactoryAutopilotCommand) => {
+    if (!autopilot || !projectKey) return;
+    setAutopilotBusy(true);
+    setAutopilotError(undefined);
+    try {
+      await autopilot(cmd);
+      const next = await autopilot({
+        action: "snapshot",
+        projectKey,
+        repository: projectOriginRepo,
+      });
+      setAutopilotSnapshot(next as FactoryAutopilotProjectSnapshot);
+    } catch (err) {
+      setAutopilotError(err instanceof Error ? err.message : "Could not update Autopilot run.");
+    } finally {
+      setAutopilotBusy(false);
+    }
+  }, [autopilot, projectKey, projectOriginRepo]);
 
   return (
     <div className="factory-screen" data-drawer={open}>
@@ -260,7 +417,7 @@ function FactoryBoard(props: {
           <FactoryObservationTime label="Pull request inventory observed" value={board.inventory.authority.observedAt} />
         ) : null}
       </header>
-      {scope ? (
+      {scope && !props.showPolicy ? (
         <details className="factory-scope">
           <summary>Read a local branch</summary>
           <FactoryBranchForm scope={scope} busy={pending}
@@ -275,63 +432,72 @@ function FactoryBoard(props: {
       {props.listError ? <p className="factory-banner" role="alert">Could not load registered projects.</p> : null}
       {!online ? <p className="factory-banner">Network offline. Local branch evidence is still available.</p> : null}
       {error ? <p className="factory-banner" role="alert">{error}{board ? " Showing last confirmed evidence." : ""}</p> : null}
+      {autopilotError ? <p className="factory-banner" role="alert">{autopilotError}</p> : null}
       {pending ? <p className="factory-banner" role="status">Reading Factory evidence…</p> : null}
-      <div className="factory-workspace">
-        <section className="factory-queue" aria-label="Outcomes" tabIndex={-1} ref={queueRef} onKeyDown={moveRowFocus}>
-          {board?.inventory?.truncated ? <p className="factory-queue-note">Showing the newest {board.inventory.pullRequests.length} open pull requests.</p> : null}
-          {board?.branch && !board.inventory ? <p className="factory-queue-note">Local evidence · pull requests have yet to be read.</p> : null}
-          {board && !rows.length ? (
-            <div className="factory-empty">
-              <h2>No open pull requests</h2>
-              <p>Open a pull request on {board.repository.owner}/{board.repository.name} and refresh, or read a local branch.</p>
-              <dl className="factory-teach">
-                <div><dt>Needs you</dt><dd>Failed checks, requested changes and moved heads</dd></div>
-                <div><dt>Now</dt><dd>Checks running</dd></div>
-                <div><dt>Next</dt><dd>Waiting for clearance before landing</dd></div>
-                <div><dt>Paused</dt><dd>Drafts, closed pull requests and heads from forks</dd></div>
-              </dl>
-            </div>
-          ) : rows.length ? (
-            <>
-              <div className="factory-filters" role="group" aria-label="Show lanes">
-                {FILTERS.map((name) => {
-                  const count = name === "All" ? rows.length : rows.filter((row) => row.lane === name).length;
-                  return (
-                    <button key={name} type="button" className="factory-filter" aria-pressed={filter === name}
-                      data-hot={name === "Needs you" && count > 0} onClick={() => setFilter(name)}>
-                      {name} <span className="factory-filter-count">{count}</span>
-                    </button>
-                  );
-                })}
+
+      {props.showPolicy && autopilotSnapshot ? (
+        <FactoryPolicyPanel snapshot={autopilotSnapshot} onBack={() => props.onTogglePolicy(false)} />
+      ) : (
+        <div className="factory-workspace">
+          <section className="factory-queue" aria-label="Outcomes" tabIndex={-1} ref={queueRef} onKeyDown={moveRowFocus}>
+            {board?.inventory?.truncated ? <p className="factory-queue-note">Showing the newest {board.inventory.pullRequests.length} open pull requests.</p> : null}
+            {board?.branch && !board.inventory ? <p className="factory-queue-note">Local evidence · pull requests have yet to be read.</p> : null}
+            {board && !rows.length ? (
+              <div className="factory-empty">
+                <h2>No open pull requests</h2>
+                <p>Open a pull request on {board.repository.owner}/{board.repository.name} and refresh, or read a local branch.</p>
+                <dl className="factory-teach">
+                  <div><dt>Needs you</dt><dd>Decisions, failed checks, requested changes and approval gates</dd></div>
+                  <div><dt>Agents working</dt><dd>Active builders, verifiers, reviewers and running checks</dd></div>
+                  <div><dt>Waiting</dt><dd>Queued for clearance, paused runs, drafts and merge queue</dd></div>
+                  <div><dt>Intake</dt><dd>Issues and alerts waiting for triage</dd></div>
+                </dl>
               </div>
-              {FACTORY_LANES.filter((lane) => filter === "All" || lane === filter).map((lane) => (
-                <FactoryLaneView key={lane} lane={lane} rows={rows.filter((row) => row.lane === lane)}
-                  selectedKey={selected?.key} onSelect={select} />
-              ))}
-            </>
+            ) : rows.length ? (
+              <>
+                <div className="factory-filters" role="group" aria-label="Show lanes">
+                  {FILTERS.map((name) => {
+                    const count = name === "All" ? rows.length : rows.filter((row) => row.lane === name).length;
+                    return (
+                      <button key={name} type="button" className="factory-filter" aria-pressed={filter === name}
+                        data-hot={name === "Needs you" && count > 0} onClick={() => setFilter(name)}>
+                        {name} <span className="factory-filter-count">{count}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+                {FACTORY_LANES.filter((lane) => filter === "All" || lane === filter).map((lane) => (
+                  <FactoryLaneView key={lane} lane={lane} rows={rows.filter((row) => row.lane === lane)}
+                    selectedKey={selected?.key} onSelect={select} />
+                ))}
+              </>
+            ) : null}
+          </section>
+          {selected ? (
+            <FactoryDecisionDrawer key={selection?.key} row={selected}
+              evidence={detail?.evidence ?? (selected.branch ? board?.branch?.linked : undefined)} expected={detail?.expected}
+              change={detail?.change}
+              checks={detail?.checks} unavailable={detail?.unavailable ?? trackedDetail?.unavailable}
+              observedAt={detail?.observedAt}
+              trackedNumber={trackedPr?.number}
+              busy={pending} autopilotBusy={autopilotBusy} online={online} canCompare={!!board?.branch && !!selected.pr && !selected.branch}
+              drawerRef={drawerRef} titleRef={titleRef} onClose={close}
+              openThread={props.openThread}
+              onPauseRun={props.autopilot && projectKey ? (runId) => void runAutopilotAction({ action: "pause", projectKey, runId }) : undefined}
+              onResumeRun={props.autopilot && projectKey ? (runId) => void runAutopilotAction({ action: "resume", projectKey, runId }) : undefined}
+              onTakeOverRun={props.autopilot && projectKey ? (runId) => void runAutopilotAction({ action: "take_over", projectKey, runId }) : undefined}
+              onCompare={() => {
+                if (trackedPr) void readPr(trackedPr.number, true, { repositoryId: trackedPr.repositoryId });
+                else if (prNumber !== undefined) void readPr(prNumber, true);
+              }}
+              onRefresh={(checks) => {
+                if (prNumber !== undefined) void readPr(prNumber, false, { checks, refresh: checks === undefined });
+                else if (trackedPr) void readPr(trackedPr.number, true, { repositoryId: trackedPr.repositoryId, refresh: true });
+                else if (board?.branch) void readScope(board.scope, board.branch.request);
+              }} />
           ) : null}
-        </section>
-        {selected ? (
-          <FactoryDecisionDrawer key={selection?.key} row={selected}
-            evidence={detail?.evidence ?? (selected.branch ? board?.branch?.linked : undefined)} expected={detail?.expected}
-            change={detail?.change}
-            checks={detail?.checks} unavailable={detail?.unavailable ?? trackedDetail?.unavailable}
-            observedAt={detail?.observedAt}
-            trackedNumber={trackedPr?.number}
-            busy={pending} online={online} canCompare={!!board?.branch && !!selected.pr && !selected.branch}
-            drawerRef={drawerRef} titleRef={titleRef} onClose={close}
-            openThread={props.openThread}
-            onCompare={() => {
-              if (trackedPr) void readPr(trackedPr.number, true, { repositoryId: trackedPr.repositoryId });
-              else if (prNumber !== undefined) void readPr(prNumber, true);
-            }}
-            onRefresh={(checks) => {
-              if (prNumber !== undefined) void readPr(prNumber, false, { checks, refresh: checks === undefined });
-              else if (trackedPr) void readPr(trackedPr.number, true, { repositoryId: trackedPr.repositoryId, refresh: true });
-              else if (board?.branch) void readScope(board.scope, board.branch.request);
-            }} />
-        ) : null}
-      </div>
+        </div>
+      )}
     </div>
   );
 
@@ -340,6 +506,7 @@ function FactoryBoard(props: {
     setRecents(recordFactoryRecent(next.key));
     setSelection(undefined);
     setFilter("All");
+    props.onTogglePolicy(false);
     if (next.origin && navigator.onLine) {
       opened.current = true;
       void readScope({ projectKey: next.key, repository: next.origin.repository });
@@ -379,6 +546,12 @@ function FactoryLaneView(props: { lane: FactoryLane; rows: FactoryRow[]; selecte
               <RowActivity row={row} />
               <span className="factory-row-status">
                 <FactoryTrackView track={factoryTrack(row)} />{" "}
+                {row.role ? (
+                  <span className="factory-role-chip">
+                    <span className="factory-role-dot" aria-hidden="true" />
+                    {row.role}
+                  </span>
+                ) : null}
                 <span className="factory-row-reason">{row.reason}</span>
               </span>
             </button>

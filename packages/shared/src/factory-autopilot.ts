@@ -1,0 +1,483 @@
+import type { FactoryWorkItem } from "./factory-work-item";
+
+export const FACTORY_AUTOPILOT_LANES = ["Needs you", "Agents working", "Waiting", "Intake"] as const;
+export type FactoryAutopilotLane = (typeof FACTORY_AUTOPILOT_LANES)[number];
+
+export const FACTORY_AUTOPILOT_STAGE_LABELS = ["Triage", "Spec", "Build", "Verify", "Review", "Land"] as const;
+export type FactoryAutopilotStageLabel = (typeof FACTORY_AUTOPILOT_STAGE_LABELS)[number];
+
+export const FACTORY_AUTOPILOT_STAGES = ["triage", "spec", "build", "verify", "review", "land"] as const;
+export type FactoryAutopilotStage = (typeof FACTORY_AUTOPILOT_STAGES)[number];
+
+export type FactoryAutopilotStageState = "done" | "active" | "blocked" | "waiting";
+export type FactoryAutopilotTrack = Record<FactoryAutopilotStageLabel, FactoryAutopilotStageState>;
+
+export type FactoryAutopilotMode = "off" | "observe" | "enforce";
+
+export type FactoryRiskBand = "low" | "medium" | "high";
+
+export type FactorySeatCount = 0 | 1 | 2;
+
+export const FACTORY_MANDATORY_ALWAYS_HUMAN_PATHS = [
+  "AGENTS.md",
+  "**/AGENTS.md",
+  "CLAUDE.md",
+  "**/CLAUDE.md",
+  ".agents/skills/**",
+  ".github/workflows/**",
+  ".pwragent/factory.toml",
+] as const;
+
+export interface FactoryPolicySource {
+  ref: string;
+  commitOid: string;
+  path: ".pwragent/factory.toml";
+  found: boolean;
+  rawToml?: string;
+}
+
+export interface FactoryPolicy {
+  source: FactoryPolicySource;
+  autopilot: {
+    mode: FactoryAutopilotMode;
+    dailySpendUsd: number;
+    maxConcurrentRuns: number;
+  };
+  intake: {
+    linearTeam?: string;
+    label: string;
+    redMain: boolean;
+  };
+  triage: {
+    specNeededThreshold: number;
+    sensitiveForcesHuman: boolean;
+  };
+  verify: {
+    commands: string[];
+    uiPaths: string[];
+  };
+  review: {
+    maxRounds: number;
+    laterRounds: "new_diff" | "full_diff";
+  };
+  seats: {
+    byBand: Record<FactoryRiskBand, FactorySeatCount>;
+    alwaysHuman: string[];
+    agentApprovalCounts: false;
+  };
+}
+
+export type FactoryRunRole =
+  | "Intake"
+  | "Triage"
+  | "Spec"
+  | "Builder"
+  | "Verifier"
+  | "Reviewer"
+  | "Steward"
+  | "Policy"
+  | "Land"
+  | "Monitor";
+
+export type FactoryRunStatus =
+  | "active"
+  | "needs_you"
+  | "waiting"
+  | "paused"
+  | "taken_over"
+  | "completed"
+  | "cancelled";
+
+export type FactoryRunSource =
+  | {
+    kind: "manual_pr";
+    repository: string;
+    repositoryId: string;
+    prNumber: number;
+    url: string;
+  }
+  | {
+    kind: "issue";
+    workItem: FactoryWorkItem;
+    referenceLabel: string;
+    url?: string;
+  }
+  | {
+    kind: "red_main";
+    repository: string;
+    workflowName: string;
+    runId?: string;
+    url?: string;
+  };
+
+export type FactoryRunStepKind =
+  | "attached_pr"
+  | "triaged"
+  | "spec_skipped"
+  | "spec_drafted"
+  | "spec_approved"
+  | "builder_started"
+  | "builder_opened_pr"
+  | "verifier_started"
+  | "verifier_passed"
+  | "verifier_failed"
+  | "review_started"
+  | "review_round"
+  | "review_settled"
+  | "steward_push"
+  | "seats_evaluated"
+  | "enqueued"
+  | "merged"
+  | "post_merge"
+  | "paused"
+  | "resumed"
+  | "taken_over"
+  | "cap_hit"
+  | "observe_would";
+
+export type FactoryRunStepStatus = "done" | "running" | "waiting" | "gate";
+
+export interface FactoryRunStep {
+  id: string;
+  stage: FactoryAutopilotStage;
+  kind: FactoryRunStepKind;
+  status: FactoryRunStepStatus;
+  title: string;
+  detail: string;
+  undoNote?: string;
+  wouldHave?: string;
+  startedAt: number;
+  completedAt?: number;
+  evidenceRef?: string;
+  threadRef?: string;
+  spendUsd?: number;
+}
+
+export type FactoryTriageRoute = "agent-ready" | "needs-human" | "unclear" | "duplicate";
+export type FactoryTriageKind = "question" | "bug" | "feature" | "chore";
+export type FactoryTriageSensitiveArea =
+  | "none"
+  | "auth"
+  | "permissions"
+  | "payments"
+  | "pii"
+  | "migration"
+  | "infra"
+  | "secrets";
+
+export interface FactoryTriageResult {
+  route: FactoryTriageRoute;
+  rawRoute: FactoryTriageRoute;
+  kind: FactoryTriageKind;
+  sensitive: FactoryTriageSensitiveArea;
+  specNeeded: number;
+  duplicateOf: string;
+  answerOnly?: number;
+  overriddenBySensitive: boolean;
+  probabilities: Record<string, Record<string, number>>;
+  candidates: string[];
+  triagedAt: number;
+  labelWritten?: string;
+}
+
+export interface FactoryApprovalRecord {
+  actor: string;
+  actorKind: "human" | "agent";
+  commitOid: string;
+  directedRun?: boolean;
+  approvedAt: number;
+  source: "github" | "operator";
+}
+
+export interface FactorySeatEvaluation {
+  commitOid: string;
+  requiredSeats: FactorySeatCount;
+  band?: FactoryRiskBand;
+  score?: number;
+  jevMissing?: boolean;
+  alwaysHumanMatches: string[];
+  sensitiveMatches: Array<{ path: string; kind: string }>;
+  approvals: FactoryApprovalRecord[];
+  filledSeats: number;
+  satisfied: boolean;
+  reasons: string[];
+}
+
+export interface FactoryReviewState {
+  round: number;
+  maxRounds: number;
+  lastReviewedHeadOid?: string;
+  lastReviewId?: string;
+  postedFindingKeys: string[];
+  settled: boolean;
+  openBlockers: number;
+  roundCapHit: boolean;
+  stewardPushes: number;
+}
+
+export interface FactoryVerificationEvidence {
+  headOid: string;
+  checksState: "passed" | "failed" | "pending" | "absent" | "conflict";
+  verifierPassed?: boolean;
+  artifacts: Array<{ kind: "command" | "screenshot" | "video" | "log"; label: string; reference?: string }>;
+  verifiedAt: number;
+}
+
+export interface FactorySpecState {
+  required: boolean;
+  approved: boolean;
+  approvedBy?: string;
+  approvedAt?: number;
+  specPrUrl?: string;
+  openQuestions?: number;
+  threadRef?: string;
+}
+
+export interface FactoryRunThreads {
+  spec?: string;
+  builder?: string;
+  verifier?: string;
+  reviewer?: string;
+  steward?: string;
+}
+
+export type FactoryRunBlockerKind =
+  | "checks_failed"
+  | "review_blocked"
+  | "round_cap"
+  | "seats_needed"
+  | "spec_approval"
+  | "triage_human"
+  | "spend_cap"
+  | "concurrency_cap"
+  | "merge_hold"
+  | "hands_off"
+  | "forge_paused"
+  | "head_moved"
+  | "verifier_failed"
+  | "reverted";
+
+export interface FactoryRun {
+  id: string;
+  projectKey: string;
+  repository: string;
+  sourceKey: string;
+  source: FactoryRunSource;
+  title: string;
+  referenceLabel: string;
+  /** Policy frozen from the default branch when the run started. */
+  policy: FactoryPolicy;
+  stage: FactoryAutopilotStage;
+  status: FactoryRunStatus;
+  activeRole?: FactoryRunRole;
+  activeSummary?: string;
+  blockerKind?: FactoryRunBlockerKind;
+  blockerReason?: string;
+  prNumber?: number;
+  prUrl?: string;
+  prDraft?: boolean;
+  prFirstParty?: boolean;
+  prLifecycle?: "open" | "closed" | "merged";
+  headOid?: string;
+  baseOid?: string;
+  changedFiles: string[];
+  queuedInMergeQueue?: boolean;
+  triage?: FactoryTriageResult;
+  spec: FactorySpecState;
+  verification?: FactoryVerificationEvidence;
+  review: FactoryReviewState;
+  seats?: FactorySeatEvaluation;
+  threads: FactoryRunThreads;
+  steps: FactoryRunStep[];
+  recordedObserveKeys?: string[];
+  spendUsd: number;
+  revision: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export type FactoryObserveStepKind =
+  | "triage_route"
+  | "start_builder"
+  | "start_review"
+  | "stop_round_cap"
+  | "seats"
+  | "enqueue";
+
+export interface FactoryObserveEntry {
+  id: string;
+  projectKey: string;
+  runId: string;
+  step: FactoryObserveStepKind;
+  dedupKey: string;
+  commitOid?: string;
+  prNumber?: number;
+  wouldHaveAction: string;
+  wouldHaveDetail: string;
+  personAction?: string;
+  agreed?: boolean;
+  reverted?: boolean;
+  createdAt: number;
+  resolvedAt?: number;
+}
+
+export interface FactoryObserveSummaryRow {
+  step: FactoryObserveStepKind;
+  label: string;
+  wouldHaveCount: number;
+  wouldHaveSummary: string;
+  personDidSummary: string;
+  agreedPercent: number | null;
+  resolvedCount: number;
+}
+
+export interface FactoryObserveSummary {
+  windowDays: number;
+  rows: FactoryObserveSummaryRow[];
+  mergedCount: number;
+  revertedCount: number;
+  spendUsd: number;
+  capUsd: number;
+}
+
+export interface FactoryAutopilotProjectSnapshot {
+  projectKey: string;
+  repository?: string;
+  policy: FactoryPolicy;
+  policyWarnings: string[];
+  todaySpendUsd: number;
+  dailySpendCapUsd: number;
+  activeRunCount: number;
+  maxConcurrentRuns: number;
+  runs: FactoryRun[];
+  observeSummary: FactoryObserveSummary;
+  observeEntries: FactoryObserveEntry[];
+  observedAt: number;
+}
+
+export interface FactoryAutopilotSyncPrInput {
+  prNumber: number;
+  title: string;
+  url: string;
+  headOid?: string;
+  baseOid?: string;
+  draft?: boolean;
+  firstParty?: boolean;
+  lifecycle?: "open" | "closed" | "merged";
+  changedFiles?: string[];
+  checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
+  reviewDecision?: "approved" | "changes_requested" | "review_required";
+}
+
+export type FactoryAutopilotCommand =
+  | { action: "snapshot"; projectKey: string; repository?: string }
+  | {
+    action: "sync_inventory";
+    projectKey: string;
+    repository: string;
+    repositoryId: string;
+    pullRequests: FactoryAutopilotSyncPrInput[];
+  }
+  | {
+    action: "attach_pr";
+    projectKey: string;
+    repository: string;
+    repositoryId: string;
+    prNumber: number;
+    title: string;
+    url: string;
+    headOid?: string;
+    baseOid?: string;
+    draft?: boolean;
+    firstParty?: boolean;
+    lifecycle?: "open" | "closed" | "merged";
+    changedFiles?: string[];
+    checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
+    reviewDecision?: "approved" | "changes_requested" | "review_required";
+  }
+  | { action: "pause"; projectKey: string; runId: string; reason?: string }
+  | { action: "resume"; projectKey: string; runId: string }
+  | { action: "take_over"; projectKey: string; runId: string; actor?: string }
+  | {
+    action: "record_human_approval";
+    projectKey: string;
+    runId: string;
+    actor: string;
+    commitOid: string;
+    directedRun?: boolean;
+  }
+  | {
+    action: "record_observe_outcome";
+    projectKey: string;
+    entryId: string;
+    personAction: string;
+    agreed: boolean;
+    reverted?: boolean;
+  };
+
+/**
+ * Matches a repository-relative POSIX path against a simple glob pattern
+ * supporting `*`, `?`, and `**` segments without backtracking regexes.
+ */
+export function matchesFactoryGlob(rawPath: string, rawPattern: string): boolean {
+  const pathSegments = normalizeRepoPath(rawPath).split("/").filter(Boolean);
+  const patternSegments = normalizeRepoPath(rawPattern).split("/").filter(Boolean);
+  if (pathSegments.length === 0 || patternSegments.length === 0) return false;
+  return matchSegments(pathSegments, 0, patternSegments, 0);
+}
+
+function normalizeRepoPath(input: string): string {
+  return input.replaceAll("\\", "/").replace(/^\.\//, "").replace(/^\/+/, "");
+}
+
+function matchSegments(
+  path: readonly string[],
+  pi: number,
+  pattern: readonly string[],
+  qi: number,
+): boolean {
+  let pIndex = pi;
+  let qIndex = qi;
+  while (pIndex < path.length && qIndex < pattern.length) {
+    const seg = pattern[qIndex]!;
+    if (seg === "**") {
+      // Collapse consecutive ** segments.
+      while (qIndex + 1 < pattern.length && pattern[qIndex + 1] === "**") qIndex += 1;
+      if (qIndex === pattern.length - 1) return true;
+      for (let skip = pIndex; skip <= path.length; skip += 1) {
+        if (matchSegments(path, skip, pattern, qIndex + 1)) return true;
+      }
+      return false;
+    }
+    if (!matchSegment(path[pIndex]!, seg)) return false;
+    pIndex += 1;
+    qIndex += 1;
+  }
+  while (qIndex < pattern.length && pattern[qIndex] === "**") qIndex += 1;
+  return pIndex === path.length && qIndex === pattern.length;
+}
+
+function matchSegment(value: string, pattern: string): boolean {
+  let vi = 0;
+  let pi = 0;
+  let starIndex = -1;
+  let matchIndex = 0;
+  while (vi < value.length) {
+    if (pi < pattern.length && (pattern[pi] === "?" || pattern[pi] === value[vi])) {
+      vi += 1;
+      pi += 1;
+    } else if (pi < pattern.length && pattern[pi] === "*") {
+      starIndex = pi;
+      matchIndex = vi;
+      pi += 1;
+    } else if (starIndex !== -1) {
+      pi = starIndex + 1;
+      matchIndex += 1;
+      vi = matchIndex;
+    } else {
+      return false;
+    }
+  }
+  while (pi < pattern.length && pattern[pi] === "*") pi += 1;
+  return pi === pattern.length;
+}

@@ -1419,7 +1419,11 @@ export function bootstrapApp(): void {
     // window's renderer when the window manager maximizes it.
     wireWindowControlsBridge();
     installWindowFrameSync(app);
-    registerAppServerIpcHandlers(ownerServices.factoryAdmission, ownerServices.factoryLanding);
+    registerAppServerIpcHandlers(
+      ownerServices.factoryAdmission,
+      ownerServices.factoryLanding,
+      ownerServices.factoryAutopilot ? (request) => ownerServices.factoryAutopilot!.command(request) : false,
+    );
     if (bootMode === "active-profile") {
       // Projects checked on Get started, handed over by the bootstrap
       // profile. Registered once, like adding each folder by hand. Every

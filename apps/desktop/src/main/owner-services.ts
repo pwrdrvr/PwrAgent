@@ -1,4 +1,5 @@
 import { createFactoryOperatorCommands, lazyFactoryCommand } from "./factory/factory-operator-commands";
+import { createOwnerFactoryAutopilot } from "./factory/factory-autopilot-runtime";
 import { createOwnerFactoryBranchReview } from "./factory/factory-branch-review-runtime";
 import { createOwnerFactoryAdmission } from "./factory/factory-admission-runtime";
 import path from "node:path";
@@ -599,6 +600,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     readPrStatus: async (key) => (await service.readFactoryCachedPrStatus(key))?.pr,
   }) : undefined;
   if (factoryCommands) service.onPrStatusTransition(factoryCommands.observeStandingPr);
+  const factoryAutopilot = factoryOperator ? createOwnerFactoryAutopilot({
+    leaseHeld: () => federationLease.snapshot().leaseHeld,
+  }) : undefined;
+  if (factoryAutopilot) service.onPrStatusTransition((event) => factoryAutopilot.observePrStatusTransition(event));
   const researchEnabled = () => getDesktopSettingsService().resolveResearchEnabled?.() === true;
   const readReadyDecisionProviders = async () =>
     readyDecisionProviders(await readDecisionProvidersReadiness(getDesktopSettingsService()));
@@ -994,6 +999,7 @@ wireOwnerRendererEvents();
     factoryPublication: factoryCommands?.factoryPublication,
     factoryLanding: factoryCommands?.factoryLanding,
     factoryStanding: factoryCommands?.factoryStanding,
+    factoryAutopilot,
     prewarm: prewarmInitialThreadList,
     onConfigPatchWritten: async (patch: DesktopSettingsConfigPatch, previousProviderDefaults?: Record<string, DesktopProviderModelDefaults>) => {
       if (previousProviderDefaults) {

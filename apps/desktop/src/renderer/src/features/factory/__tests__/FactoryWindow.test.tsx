@@ -334,7 +334,7 @@ it.each([false, true])("uses updated draft metadata for cached PR evidence with 
   read.mockResolvedValueOnce(inventory);
   await load();
 
-  expect(within(screen.getByRole("region", { name: "Paused" })).getByRole("button", {
+  expect(within(screen.getByRole("region", { name: "Waiting" })).getByRole("button", {
     name: /Improve cache 1.*Draft pull request/,
   })).toBeVisible();
   expect(prRow(1)).toHaveAttribute("data-row-key", linked ? branch.outcomeId : "github:repo-A:1");
@@ -647,16 +647,16 @@ it("sorts unopened rows by what GitHub reported with the list and filters the la
   expect(failing).toHaveTextContent("Checks failed on GitHub");
   expect(failing).toHaveTextContent("octo");
   expect(failing).toHaveTextContent("+12 −3");
-  expect(failing).toHaveAccessibleName(/Checks needs you/);
-  expect(within(screen.getByRole("region", { name: "Now" })).getByRole("button", { name: /^Improve cache 2\b/ })).toHaveTextContent("Checks in progress");
+  expect(failing).toHaveAccessibleName(/Verify needs you/);
+  expect(within(screen.getByRole("region", { name: "Agents working" })).getByRole("button", { name: /^Improve cache 2\b/ })).toHaveTextContent("Checks in progress");
   expect(prRow(3)).toHaveTextContent("Open to read evidence");
 
   const filters = within(screen.getByRole("group", { name: "Show lanes" }));
   expect(filters.getByRole("button", { name: "All 3" })).toHaveAttribute("aria-pressed", "true");
   await click(filters.getByRole("button", { name: "Needs you 1" }));
   expect(screen.getByRole("region", { name: "Needs you" })).toBeVisible();
-  expect(screen.queryByRole("region", { name: "Now" })).toBeNull();
-  expect(screen.queryByRole("region", { name: "Next" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "Agents working" })).toBeNull();
+  expect(screen.queryByRole("region", { name: "Waiting" })).toBeNull();
 });
 
 it("scores landing risk from the selected PR's changed files and checks", async () => {
@@ -709,4 +709,147 @@ it("waits for the network before reading the project it reopens on", async () =>
   await act(async () => {});
   expect(read).toHaveBeenCalledOnce();
   expect(prRow(1)).toBeVisible();
+});
+
+it("displays Autopilot mode pill, spend readout, Policy & Observe Ledger panel, and drawer run timeline controls", async () => {
+  const model = list(1);
+  const baseSnapshot = {
+    projectKey,
+    repository: "northwind-labs/Aster",
+    policy: {
+      source: {
+        ref: "refs/remotes/origin/main",
+        commitOid: headOid,
+        path: ".pwragent/factory.toml",
+        found: true,
+        rawToml: "[autopilot]\nmode = \"observe\"\n",
+      },
+      autopilot: { mode: "observe", dailySpendUsd: 30, maxConcurrentRuns: 3 },
+      intake: { label: "factory", redMain: true },
+      triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
+      verify: { commands: [], uiPaths: [] },
+      review: { maxRounds: 3, laterRounds: "new_diff" },
+      seats: {
+        byBand: { low: 0, medium: 1, high: 2 },
+        alwaysHuman: ["AGENTS.md", ".pwragent/factory.toml"],
+        agentApprovalCounts: false,
+      },
+    },
+    policyWarnings: [],
+    todaySpendUsd: 4.2,
+    dailySpendCapUsd: 30,
+    activeRunCount: 0,
+    maxConcurrentRuns: 3,
+    runs: [
+      {
+        id: "run-412",
+        projectKey,
+        repository: "northwind-labs/Aster",
+        sourceKey: "pr:repo-A:1",
+        source: {
+          kind: "manual_pr",
+          repository: "northwind-labs/Aster",
+          repositoryId: "repo-A",
+          prNumber: 1,
+          url: "https://github.com/northwind-labs/Aster/pull/1",
+        },
+        title: "Improve cache 1",
+        referenceLabel: "#1",
+        policy: {
+          source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml", found: true },
+          autopilot: { mode: "observe", dailySpendUsd: 30, maxConcurrentRuns: 3 },
+          intake: { label: "factory", redMain: true },
+          triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
+          verify: { commands: [], uiPaths: [] },
+          review: { maxRounds: 3, laterRounds: "new_diff" },
+          seats: { byBand: { low: 0, medium: 1, high: 2 }, alwaysHuman: ["AGENTS.md"], agentApprovalCounts: false },
+        },
+        stage: "review",
+        status: "waiting",
+        prNumber: 1,
+        prUrl: "https://github.com/northwind-labs/Aster/pull/1",
+        headOid,
+        baseOid,
+        changedFiles: [],
+        spec: { required: false, approved: true },
+        review: { round: 0, maxRounds: 3, postedFindingKeys: [], settled: false, openBlockers: 0, roundCapHit: false, stewardPushes: 0 },
+        threads: {},
+        steps: [
+          {
+            id: "attached",
+            stage: "build",
+            kind: "attached_pr",
+            status: "done",
+            title: "Attached to PR #1",
+            detail: "Manual pull request observed by Autopilot",
+            undoNote: "git revert aaaaaaa",
+            wouldHave: "Start managed review round 1",
+            startedAt: observedAt,
+            completedAt: observedAt,
+          },
+        ],
+        spendUsd: 0.45,
+        revision: 1,
+        createdAt: observedAt,
+        updatedAt: observedAt,
+      },
+    ],
+    observeSummary: {
+      windowDays: 9,
+      rows: [
+        {
+          step: "start_review",
+          label: "Managed review",
+          wouldHaveCount: 4,
+          wouldHaveSummary: "4 reviews",
+          personDidSummary: "4 ran",
+          agreedPercent: 100,
+          resolvedCount: 4,
+        },
+      ],
+      mergedCount: 2,
+      revertedCount: 0,
+      spendUsd: 4.2,
+      capUsd: 270,
+    },
+    observeEntries: [],
+    observedAt,
+  };
+  let currentStatus: "waiting" | "paused" | "taken_over" = "waiting";
+  const autopilot = vi.fn(async (cmd: { action: string }) => {
+    if (cmd.action === "pause") currentStatus = "paused";
+    if (cmd.action === "take_over") currentStatus = "taken_over";
+    return {
+      ...baseSnapshot,
+      runs: [{ ...baseSnapshot.runs[0]!, status: currentStatus }],
+    };
+  });
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    readFactoryProject: vi.fn(async () => model),
+    factoryAutopilot: autopilot,
+    openFactoryThread: vi.fn(),
+  });
+
+  render(<FactoryWindow />);
+  await load();
+
+  expect(await screen.findByText("Today $4.20 of $30")).toBeVisible();
+  const modePill = screen.getByRole("button", { name: /Autopilot · Observe/ });
+  expect(modePill).toBeVisible();
+
+  // Open row to see Run timeline, undo note, observe note, and Pause/Take over controls.
+  await click(prRow(1));
+  const drawer = within(screen.getByRole("complementary"));
+  expect(drawer.getByRole("heading", { name: "Run timeline" })).toBeVisible();
+  expect(drawer.getByText(/git revert aaaaaaa/)).toBeVisible();
+  expect(drawer.getByText(/Start managed review round 1/)).toBeVisible();
+  await click(drawer.getByRole("button", { name: "Pause run" }));
+  expect(autopilot).toHaveBeenCalledWith(expect.objectContaining({ action: "pause", runId: "run-412" }));
+
+  // Toggle Policy & Observe Ledger panel via mode pill.
+  await click(modePill);
+  expect(screen.getByRole("heading", { name: "Autopilot policy & observe ledger" })).toBeVisible();
+  expect(screen.getByText("Managed review")).toBeVisible();
+  expect(screen.getByText("100%")).toBeVisible();
 });
