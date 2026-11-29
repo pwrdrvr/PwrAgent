@@ -10,6 +10,13 @@ import { gitSubprocessDiagnostics, type GitSubprocessPurpose, type StackCheckout
 
 const execFile = promisify(execFileCallback);
 
+const COMPILED_WINDOWS_JOB_PURPOSES = new Set<GitSubprocessPurpose>([
+  "stack-checkout",
+  "stack-status",
+  "worktree-archive",
+  "worktree-restore",
+]);
+
 export async function resolveGitExecutable(env: NodeJS.ProcessEnv = process.env): Promise<string> {
   return await resolveRuntimeGitExecutable(env);
 }
@@ -47,7 +54,7 @@ export async function runGitCommand(
           env,
           cwd: os.tmpdir(),
           keepDrainEvidenceOnStop: true,
-          compiledLauncher: options.purpose === "stack-checkout" || options.purpose === "stack-status"
+          compiledLauncher: options.purpose && COMPILED_WINDOWS_JOB_PURPOSES.has(options.purpose)
             ? windowsJobLauncherPath() : undefined,
         })
       : undefined;

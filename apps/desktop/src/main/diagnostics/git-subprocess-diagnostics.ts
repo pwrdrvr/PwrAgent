@@ -4,7 +4,8 @@ import { createHmac, randomBytes } from "node:crypto";
 export type GitSubprocessPurpose =
   | "unspecified" | "directory-enrichment" | "directory-status"
   | "working-state" | "pr-remotes" | "pr-discovery" | "pr-local-head"
-  | "pr-review-coverage" | "review-working-tree" | "stack-checkout" | "stack-status";
+  | "pr-review-coverage" | "review-working-tree" | "stack-checkout" | "stack-status"
+  | "worktree-archive" | "worktree-restore";
 
 export type StackCheckoutSource =
   | "recovery" | "sidebar" | "owner-navigation" | "selected-detail" | "selected-stack"

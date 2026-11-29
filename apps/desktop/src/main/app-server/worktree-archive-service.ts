@@ -9,6 +9,7 @@ import type {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadMaintenanceRunStage } from "@pwragent/shared/thread-maintenance";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
+import type { GitSubprocessPurpose } from "../diagnostics/git-subprocess-diagnostics";
 import { runGitCommand } from "./git-executable";
 import { withWorktreeTerminalsClosed } from "../terminal/worktree-terminals";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
@@ -181,6 +182,7 @@ async function runGit(
   options: {
     env?: NodeJS.ProcessEnv;
     ownProcessTree?: boolean;
+    purpose?: GitSubprocessPurpose;
     beforeSpawn?: () => void;
   } = {},
 ): Promise<GitResult> {
@@ -647,7 +649,7 @@ export class WorktreeArchiveService {
             args,
             // Git for Windows can hand work to another git.exe after the launcher
             // exits. Await the entire owned process tree.
-            { ownProcessTree: true, beforeSpawn: () => {
+            { ownProcessTree: true, purpose: "worktree-archive", beforeSpawn: () => {
               assertRemoval?.();
               if (park && dependencyParking) {
                 // Parking runs before Git can validate the worktree itself.
@@ -759,14 +761,23 @@ export class WorktreeArchiveService {
       addArgs: sourceBranch
         ? [worktreePath, sourceBranch]
         : ["--detach", worktreePath, sourceHead ?? restoreCommit],
-      git: (args) => this.runGit(repositoryPath, args, { ownProcessTree: params.restoreSourceCheckout }),
+      git: (args) => this.runGit(repositoryPath, args, {
+        ownProcessTree: params.restoreSourceCheckout,
+        purpose: "worktree-restore",
+      }),
     });
     if (sourceHead && sourceHead !== restoreCommit) {
       // Populate the saved file tree, then return the index to the original
       // HEAD. Dirty and non-ignored untracked files remain working-tree edits;
       // the source branch and its unpublished commits are never advanced.
-      await this.runGit(worktreePath, ["read-tree", "--reset", "-u", restoreCommit], { ownProcessTree: true });
-      await this.runGit(worktreePath, ["read-tree", sourceHead], { ownProcessTree: true });
+      await this.runGit(worktreePath, ["read-tree", "--reset", "-u", restoreCommit], {
+        ownProcessTree: true,
+        purpose: "worktree-restore",
+      });
+      await this.runGit(worktreePath, ["read-tree", sourceHead], {
+        ownProcessTree: true,
+        purpose: "worktree-restore",
+      });
     }
 
     const restoredAt = params.now ?? Date.now();
@@ -1019,6 +1030,7 @@ export class WorktreeArchiveService {
     options: {
       env?: NodeJS.ProcessEnv;
       ownProcessTree?: boolean;
+      purpose?: GitSubprocessPurpose;
       beforeSpawn?: () => void;
     } = {},
   ): Promise<GitResult> {
@@ -1028,6 +1040,7 @@ export class WorktreeArchiveService {
         ...options.env,
       },
       ownProcessTree: options.ownProcessTree,
+      purpose: options.purpose,
       beforeSpawn: options.beforeSpawn,
     });
   }

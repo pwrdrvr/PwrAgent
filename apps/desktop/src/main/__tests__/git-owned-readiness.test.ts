@@ -5,6 +5,7 @@ import { expect, it, vi } from "vitest";
 import { runGitCommand } from "../app-server/git-executable";
 import { collectProcessTreeIds } from "../process-tree";
 import { startWindowsJobReadyPoll, windowsJobCleanupVerified, wrapCommandInWindowsJob } from "../windows-job-wrapper";
+import { windowsJobLauncherPath } from "../windows-job-launcher-path";
 
 vi.mock("node:child_process", async (importOriginal) => ({
   ...await importOriginal<typeof import("node:child_process")>(), spawn: vi.fn(),
@@ -16,6 +17,9 @@ vi.mock("../git-runtime", () => ({
 vi.mock("../bundled-git-lfs-advisory", () => ({ noteBundledGitCommand: vi.fn() }));
 vi.mock("../process-tree", () => ({
   collectProcessTreeIds: vi.fn(() => []), isProcessIdAlive: vi.fn(() => false), terminateOwnedProcessTree: vi.fn(),
+}));
+vi.mock("../windows-job-launcher-path", () => ({
+  windowsJobLauncherPath: vi.fn(() => "C:\\fixture\\pwragent-windows-job.exe"),
 }));
 vi.mock("../windows-job-wrapper", () => ({
   wrapCommandInWindowsJob: vi.fn(() => ({
@@ -91,6 +95,67 @@ it("cancels owned Windows Git through Job drain without taking a process snapsho
     expect(child.kill).not.toHaveBeenCalled();
   } finally {
     vi.useRealTimers();
+    Object.defineProperty(process, "platform", originalPlatform);
+    vi.clearAllMocks();
+  }
+});
+
+it.each([
+  ["stack-checkout", true],
+  ["stack-status", true],
+  ["worktree-archive", true],
+  ["worktree-restore", true],
+  ["working-state", false],
+  [undefined, false],
+] as const)("routes owned Windows Git purpose %s to compiled launcher=%s with drain evidence", async (purpose, usesCompiled) => {
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...originalPlatform, value: "win32" });
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(),
+  });
+  vi.mocked(spawn).mockReturnValue(child as unknown as ChildProcess);
+  vi.mocked(startWindowsJobReadyPoll).mockReturnValue({ cancel: vi.fn() });
+  vi.mocked(windowsJobLauncherPath).mockReturnValue("C:\\fixture\\pwragent-windows-job.exe");
+  try {
+    const running = runGitCommand("/fixture/checkout", ["worktree", "remove", "--force", "/fixture/wt"], {
+      ownProcessTree: true,
+      purpose,
+    });
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce());
+    expect(wrapCommandInWindowsJob).toHaveBeenCalledWith(expect.objectContaining({
+      keepDrainEvidenceOnStop: true,
+      compiledLauncher: usesCompiled ? "C:\\fixture\\pwragent-windows-job.exe" : undefined,
+    }));
+    child.emit("close", 0, null);
+    await expect(running).resolves.toEqual({ stdout: "", stderr: "" });
+  } finally {
+    Object.defineProperty(process, "platform", originalPlatform);
+    vi.clearAllMocks();
+  }
+});
+
+it("falls back to PowerShell when the compiled launcher is unavailable for worktree-archive", async () => {
+  const originalPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  Object.defineProperty(process, "platform", { ...originalPlatform, value: "win32" });
+  const child = Object.assign(new EventEmitter(), {
+    stdout: new PassThrough(), stderr: new PassThrough(), stdin: new PassThrough(),
+  });
+  vi.mocked(spawn).mockReturnValue(child as unknown as ChildProcess);
+  vi.mocked(startWindowsJobReadyPoll).mockReturnValue({ cancel: vi.fn() });
+  vi.mocked(windowsJobLauncherPath).mockReturnValue(undefined);
+  try {
+    const running = runGitCommand("/fixture/checkout", ["worktree", "remove", "--force", "/fixture/wt"], {
+      ownProcessTree: true,
+      purpose: "worktree-archive",
+    });
+    await vi.waitFor(() => expect(spawn).toHaveBeenCalledOnce());
+    expect(wrapCommandInWindowsJob).toHaveBeenCalledWith(expect.objectContaining({
+      keepDrainEvidenceOnStop: true,
+      compiledLauncher: undefined,
+    }));
+    child.emit("close", 0, null);
+    await expect(running).resolves.toEqual({ stdout: "", stderr: "" });
+  } finally {
     Object.defineProperty(process, "platform", originalPlatform);
     vi.clearAllMocks();
   }

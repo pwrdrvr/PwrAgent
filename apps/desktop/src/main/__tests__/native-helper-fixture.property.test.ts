@@ -46,6 +46,14 @@ describe("native helper fixture ownership", () => {
     expect(nativeHelperConsumers([navigation], "darwin")).toEqual([]);
   });
 
+  it("prepares only the compiled Job launcher for standalone Windows archive and hibernation reruns", () => {
+    const archive = path.resolve("apps/desktop/src/main/__tests__/archive-worktree-restart.test.ts");
+    const hibernation = path.resolve("apps/desktop/src/main/__tests__/checkout-hibernation.test.ts");
+    expect(nativeHelperConsumers([archive], "win32")).toEqual(["windowsGitJobLauncher"]);
+    expect(nativeHelperConsumers([hibernation], "win32")).toEqual(["windowsGitJobLauncher"]);
+    expect(nativeHelperConsumers([archive, hibernation], "darwin")).toEqual([]);
+  });
+
   it.each([
     ["windowsGitJobLauncher", "src/main/__tests__/windows-git-job-launcher.test.ts"],
     ["windowsPipeProbe", "scripts/windows-pipe-observation.test.mjs"],
