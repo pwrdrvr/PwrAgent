@@ -3310,12 +3310,15 @@ describe("color theme contract", () => {
     const alias = value.match(/^var\(--([a-z0-9-]+)\)$/)?.[1];
     if (alias) return paint(theme, theme[alias], background);
     const overlay = value.match(
-      /^color-mix\(in srgb, (?<base>var\(--[a-z0-9-]+\)|#[0-9a-f]{6}) (?<pct>[\d.]+)%, transparent\)$/,
+      /^color-mix\(in srgb, (?<base>var\(--[a-z0-9-]+\)|#[0-9a-f]{6}) (?<pct>[\d.]+)%, (?<target>transparent|var\(--[a-z0-9-]+\)|#[0-9a-f]{6})\)$/,
     )?.groups;
     if (overlay) {
+      const targetColor = overlay.target === "transparent"
+        ? background
+        : paint(theme, overlay.target, background);
       return composite(
-        paint(theme, overlay.base, background),
-        background,
+        paint(theme, overlay.base, targetColor),
+        targetColor,
         Number(overlay.pct) / 100,
       );
     }
@@ -4025,5 +4028,82 @@ describe("color theme contract", () => {
       "terminal-ansi-red": "#dc322f",
       "terminal-ansi-blue": "#268bd2",
     });
+  });
+
+  it("keeps diff rows, intraline marks, codeblock focus rings, and diff toggles accessible across all themes", () => {
+    const root = extractRootTokens(css);
+    const allThemes = {
+      "tangerine-dark": root,
+      "tangerine-light": {
+        ...root,
+        ...extractTokensForSelector(css, ':root[data-theme="light"]'),
+      },
+      ...themes,
+    };
+
+    const readBackground = (selector: string): string => {
+      const rule = extractRuleBody(css, selector);
+      const match = rule.match(/background:\s*([^;]+);/);
+      expect(match?.[1], `background in ${selector}`).toBeDefined();
+      return match![1].trim();
+    };
+
+    const rowAddedBgExpr = readBackground(
+      ".transcript-diff__row--added,\n.transcript-diff__split-cell--added",
+    );
+    const rowRemovedBgExpr = readBackground(
+      ".transcript-diff__row--removed,\n.transcript-diff__split-cell--removed",
+    );
+    const intralineAddedBgExpr = readBackground(".transcript-diff__intraline--added");
+    const intralineRemovedBgExpr = readBackground(".transcript-diff__intraline--removed");
+
+    const fgTokens = [
+      "text-primary",
+      "text-secondary",
+      "text-muted",
+      "syntax-foreground",
+      "syntax-token-comment",
+      "syntax-token-keyword",
+      "syntax-token-string",
+      "syntax-token-function",
+      "syntax-token-constant",
+      "syntax-token-parameter",
+      "syntax-token-string-expression",
+      "syntax-token-punctuation",
+      "syntax-token-link",
+      "success-text",
+      "danger-text",
+    ];
+
+    for (const [themeName, theme] of Object.entries(allThemes)) {
+      const panel = paint(theme, theme["bg-panel"], "#000000");
+      const surfaces: Array<[string, string]> = [
+        ["row-added", paint(theme, rowAddedBgExpr, panel)],
+        ["row-removed", paint(theme, rowRemovedBgExpr, panel)],
+        ["intraline-added", paint(theme, intralineAddedBgExpr, paint(theme, rowAddedBgExpr, panel))],
+        ["intraline-removed", paint(theme, intralineRemovedBgExpr, paint(theme, rowRemovedBgExpr, panel))],
+      ];
+      for (const [surfaceName, bg] of surfaces) {
+        for (const fgToken of fgTokens) {
+          const fg = paint(theme, `var(--${fgToken})`, bg);
+          expect(
+            contrastRatio(fg, bg),
+            `${themeName}: ${fgToken} on ${surfaceName}`,
+          ).toBeGreaterThanOrEqual(4.5);
+        }
+      }
+    }
+
+    // Code block pre focus ring stays inside the overflow:hidden frame.
+    expect(extractRuleBody(css, ".transcript-codeblock .transcript-message__pre:focus-visible"))
+      .toContain("outline-offset: -2px;");
+
+    // Code block header chrome is non-selectable during cross-message native copies.
+    expect(extractRuleBody(css, ".transcript-codeblock__header"))
+      .toContain("user-select: none;");
+
+    // Diff Unified/Split toggles meet the 24px WCAG 2.2 target-size floor.
+    expect(extractRuleBody(css, ".transcript-diff__mode-button"))
+      .toMatch(/min-height:\s*24px;/);
   });
 });

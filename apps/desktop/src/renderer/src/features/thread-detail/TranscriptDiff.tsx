@@ -63,18 +63,20 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
 
   // Separate old-side (context + removed) and new-side (context + added) code
   // streams so multi-line strings/comments highlight accurately across edits.
+  const effectiveViewMode: DiffViewMode = props.compact ? "unified" : viewMode;
   const syntaxLanguage = useMemo(
     () => inferSyntaxLanguageFromPath(props.detail.path),
     [props.detail.path],
   );
-  const { oldCode, newCode, oldRowMap, newRowMap } = useMemo(
+  const { oldCode, newCode, oldRowMap, newRowMap, hasRemoved } = useMemo(
     () => buildSideHighlightInputs(rows),
     [rows],
   );
-  const oldSyntaxLines = useSyntaxHighlight(oldCode, syntaxLanguage);
+  const needOldHighlight = oldCode !== newCode && (hasRemoved || effectiveViewMode === "split");
+  const oldSyntaxLines = useSyntaxHighlight(needOldHighlight ? oldCode : "", syntaxLanguage);
   const newSyntaxLines = useSyntaxHighlight(newCode, syntaxLanguage);
+  const resolvedOldSyntaxLines = oldCode === newCode ? newSyntaxLines : oldSyntaxLines;
 
-  const effectiveViewMode: DiffViewMode = props.compact ? "unified" : viewMode;
   const splitRows = useMemo(
     () => (effectiveViewMode === "split" ? buildSplitDiffRows(rows, intralineMap) : []),
     [effectiveViewMode, intralineMap, rows],
@@ -187,10 +189,10 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
     return null;
   }
 
-  const syntaxLineForRow = (rowIndex: number, kind: DiffRow["kind"]): SyntaxLine | undefined => {
-    if (kind === "removed") {
+  const syntaxLineForRow = (rowIndex: number, side: "old" | "new"): SyntaxLine | undefined => {
+    if (side === "old") {
       const mapped = oldRowMap.get(rowIndex);
-      return mapped !== undefined ? oldSyntaxLines?.[mapped] : undefined;
+      return mapped !== undefined ? resolvedOldSyntaxLines?.[mapped] : undefined;
     }
     const mapped = newRowMap.get(rowIndex);
     return mapped !== undefined ? newSyntaxLines?.[mapped] : undefined;
@@ -280,7 +282,7 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
                     cell={splitRow.left}
                     syntaxLine={
                       splitRow.left.sourceIndex !== undefined && splitRow.left.kind !== "empty"
-                        ? syntaxLineForRow(splitRow.left.sourceIndex, splitRow.left.kind)
+                        ? syntaxLineForRow(splitRow.left.sourceIndex, "old")
                         : undefined
                     }
                   />
@@ -288,7 +290,7 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
                     cell={splitRow.right}
                     syntaxLine={
                       splitRow.right.sourceIndex !== undefined && splitRow.right.kind !== "empty"
-                        ? syntaxLineForRow(splitRow.right.sourceIndex, splitRow.right.kind)
+                        ? syntaxLineForRow(splitRow.right.sourceIndex, "new")
                         : undefined
                     }
                   />
@@ -306,7 +308,7 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
 
               const oldNumber = row.kind === "added" ? undefined : row.oldNumber;
               const newNumber = row.kind === "removed" ? undefined : row.newNumber;
-              const syntaxLine = syntaxLineForRow(index, row.kind);
+              const syntaxLine = syntaxLineForRow(index, row.kind === "removed" ? "old" : "new");
               const intraline = intralineMap.get(index);
 
               return (
@@ -399,11 +401,13 @@ function buildSideHighlightInputs(rows: readonly DiffRow[]): {
   newCode: string;
   oldRowMap: Map<number, number>;
   newRowMap: Map<number, number>;
+  hasRemoved: boolean;
 } {
   const oldLines: string[] = [];
   const newLines: string[] = [];
   const oldRowMap = new Map<number, number>();
   const newRowMap = new Map<number, number>();
+  let hasRemoved = false;
 
   for (let index = 0; index < rows.length; index += 1) {
     const row = rows[index]!;
@@ -411,6 +415,7 @@ function buildSideHighlightInputs(rows: readonly DiffRow[]): {
       continue;
     }
     if (row.kind === "removed") {
+      hasRemoved = true;
       oldRowMap.set(index, oldLines.length);
       oldLines.push(row.text);
     } else if (row.kind === "added") {
@@ -429,6 +434,7 @@ function buildSideHighlightInputs(rows: readonly DiffRow[]): {
     newCode: newLines.join("\n"),
     oldRowMap,
     newRowMap,
+    hasRemoved,
   };
 }
 

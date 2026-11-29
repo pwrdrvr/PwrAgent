@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { HighlighterCore, LanguageRegistration } from "@shikijs/core";
 
 export type SyntaxToken = {
@@ -13,10 +13,15 @@ export type SyntaxLine = SyntaxToken[];
 export const MAX_SYNTAX_HIGHLIGHT_CHARS = 64_000;
 export const MAX_SYNTAX_HIGHLIGHT_LINES = 1_500;
 export const MAX_SYNTAX_HIGHLIGHT_LINE_LENGTH = 2_000;
-const SYNC_HIGHLIGHT_CHAR_LIMIT = 12_000;
+const RAF_HIGHLIGHT_CHAR_LIMIT = 12_000;
+const STREAM_HIGHLIGHT_DEBOUNCE_MS = 120;
 
 const MAX_CACHE_ENTRIES = 256;
 const MAX_CACHE_CHARS = 2_000_000;
+
+function ownLookup<T>(record: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
+}
 
 const SHIKI_THEME_NAME = "pwragent-css-vars";
 const DEFAULT_FOREGROUND_VAR = "var(--syntax-foreground)";
@@ -260,7 +265,7 @@ export function normalizeSyntaxLanguage(
   if (Object.prototype.hasOwnProperty.call(GRAMMAR_LOADERS, token)) {
     return token as SupportedSyntaxLanguage;
   }
-  return LANGUAGE_ALIASES[token];
+  return ownLookup(LANGUAGE_ALIASES, token);
 }
 
 export function formatCodeLanguageLabel(raw: string | undefined): string | undefined {
@@ -269,7 +274,7 @@ export function formatCodeLanguageLabel(raw: string | undefined): string | undef
   }
   const normalized = normalizeSyntaxLanguage(raw);
   if (normalized) {
-    return DISPLAY_LABELS[normalized] ?? normalized;
+    return ownLookup(DISPLAY_LABELS, normalized) ?? normalized;
   }
   const cleaned = raw.trim().toLowerCase().replace(/^language-/, "").split(/[\s{:]/, 1)[0];
   if (!cleaned || cleaned === "text" || cleaned === "plaintext" || cleaned === "plain") {
@@ -288,15 +293,16 @@ export function inferSyntaxLanguageFromPath(
   if (!baseName) {
     return undefined;
   }
-  if (FILE_NAME_LANGUAGES[baseName]) {
-    return FILE_NAME_LANGUAGES[baseName];
+  const byName = ownLookup(FILE_NAME_LANGUAGES, baseName);
+  if (byName) {
+    return byName;
   }
   const dotIndex = baseName.lastIndexOf(".");
   if (dotIndex <= 0 || dotIndex === baseName.length - 1) {
     return undefined;
   }
   const ext = baseName.slice(dotIndex + 1);
-  return EXTENSION_LANGUAGES[ext];
+  return ownLookup(EXTENSION_LANGUAGES, ext);
 }
 
 export function isHighlightableCode(code: string): boolean {
@@ -450,6 +456,7 @@ export async function ensureSyntaxLanguage(
 export function highlightCodeSync(
   code: string,
   language: SupportedSyntaxLanguage,
+  options?: { cache?: boolean },
 ): SyntaxLine[] | undefined {
   if (!isHighlightableCode(code)) {
     return undefined;
@@ -497,7 +504,9 @@ export function highlightCodeSync(
       }
       return tokens;
     });
-    putCachedLines(language, code, lines);
+    if (options?.cache !== false) {
+      putCachedLines(language, code, lines);
+    }
     return lines;
   } catch {
     return undefined;
@@ -507,6 +516,7 @@ export function highlightCodeSync(
 export async function highlightCodeAsync(
   code: string,
   language: SupportedSyntaxLanguage,
+  options?: { cache?: boolean },
 ): Promise<SyntaxLine[] | undefined> {
   if (!isHighlightableCode(code)) {
     return undefined;
@@ -519,20 +529,36 @@ export async function highlightCodeAsync(
   if (!ready) {
     return undefined;
   }
-  return highlightCodeSync(code, language);
+  return highlightCodeSync(code, language, options);
+}
+
+export function getCachedSyntaxHighlight(
+  code: string,
+  language: SupportedSyntaxLanguage,
+): SyntaxLine[] | undefined {
+  return getCachedLines(language, code);
 }
 
 /**
  * Returns syntax-highlighted lines for `(code, language)` once the language
- * grammar is loaded. Returns cached/fast results synchronously on render to
- * avoid flicker, and schedules larger or cold-grammar blocks asynchronously so
- * streaming and scrolling stay responsive.
+ * grammar is loaded. Cache hits resolve synchronously on render to avoid
+ * flicker; uncached blocks highlight asynchronously so streaming deltas never
+ * block frames with O(N^2) re-tokenization or evict settled entries from the
+ * shared LRU cache.
  */
 export function useSyntaxHighlight(
   code: string,
   language: SupportedSyntaxLanguage | undefined,
 ): SyntaxLine[] | undefined {
   const canHighlight = Boolean(language && isHighlightableCode(code));
+  const firstNonEmptyCodeRef = useRef<string | undefined>(code || undefined);
+  if (firstNonEmptyCodeRef.current === undefined && code) {
+    firstNonEmptyCodeRef.current = code;
+  }
+  const mutatedDuringMount = Boolean(
+    firstNonEmptyCodeRef.current !== undefined && code !== firstNonEmptyCodeRef.current,
+  );
+
   const syncLines = useMemo(() => {
     if (!canHighlight || !language) {
       return undefined;
@@ -541,11 +567,18 @@ export function useSyntaxHighlight(
     if (cached) {
       return cached;
     }
-    if (code.length <= SYNC_HIGHLIGHT_CHAR_LIMIT && loadedLanguages.has(language)) {
+    // Only highlight synchronously on initial mount of a settled small block
+    // whose grammar is already warm; streaming updates defer to the debounced
+    // effect below so deltas never block frames or thrash the shared cache.
+    if (
+      !mutatedDuringMount
+      && code.length <= RAF_HIGHLIGHT_CHAR_LIMIT
+      && loadedLanguages.has(language)
+    ) {
       return highlightCodeSync(code, language);
     }
     return undefined;
-  }, [canHighlight, code, language]);
+  }, [canHighlight, code, language, mutatedDuringMount]);
 
   const [asyncResult, setAsyncResult] = useState<{
     code: string;
@@ -560,17 +593,22 @@ export function useSyntaxHighlight(
 
     let cancelled = false;
     let rafId: number | undefined;
+    let timerId: ReturnType<typeof setTimeout> | undefined;
 
     const run = () => {
-      void highlightCodeAsync(code, language).then((lines) => {
+      void highlightCodeAsync(code, language, {
+        cache: !mutatedDuringMount,
+      }).then((lines) => {
         if (!cancelled && lines) {
           setAsyncResult({ code, language, lines });
         }
       });
     };
 
-    if (
-      code.length > SYNC_HIGHLIGHT_CHAR_LIMIT
+    if (mutatedDuringMount) {
+      timerId = setTimeout(run, STREAM_HIGHLIGHT_DEBOUNCE_MS);
+    } else if (
+      code.length > RAF_HIGHLIGHT_CHAR_LIMIT
       && typeof window !== "undefined"
       && typeof window.requestAnimationFrame === "function"
     ) {
@@ -581,11 +619,14 @@ export function useSyntaxHighlight(
 
     return () => {
       cancelled = true;
+      if (timerId !== undefined) {
+        clearTimeout(timerId);
+      }
       if (rafId !== undefined && typeof window !== "undefined") {
         window.cancelAnimationFrame(rafId);
       }
     };
-  }, [canHighlight, code, language, syncLines]);
+  }, [canHighlight, code, language, mutatedDuringMount, syncLines]);
 
   if (!canHighlight || !language) {
     return undefined;

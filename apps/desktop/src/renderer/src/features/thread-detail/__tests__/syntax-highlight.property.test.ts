@@ -6,6 +6,7 @@ import {
   MAX_SYNTAX_HIGHLIGHT_LINES,
   ensureSyntaxLanguage,
   formatCodeLanguageLabel,
+  getCachedSyntaxHighlight,
   highlightCodeAsync,
   highlightCodeSync,
   inferSyntaxLanguageFromPath,
@@ -52,6 +53,25 @@ describe("syntax-highlight", () => {
     expect(inferSyntaxLanguageFromPath("/repo/README.md")).toBe("markdown");
     expect(inferSyntaxLanguageFromPath("/repo/no-extension")).toBeUndefined();
     expect(inferSyntaxLanguageFromPath(undefined)).toBeUndefined();
+  });
+
+  it("guards language and path lookup tables against Object.prototype keys", () => {
+    for (const protoKey of ["constructor", "toString", "valueOf", "hasOwnProperty", "__proto__"]) {
+      expect(normalizeSyntaxLanguage(`language-${protoKey}`)).toBeUndefined();
+      expect(normalizeSyntaxLanguage(protoKey)).toBeUndefined();
+      expect(inferSyntaxLanguageFromPath(`/repo/${protoKey}`)).toBeUndefined();
+      expect(inferSyntaxLanguageFromPath(`/repo/file.${protoKey}`)).toBeUndefined();
+      const label = formatCodeLanguageLabel(`language-${protoKey}`);
+      expect(typeof label === "string" || label === undefined).toBe(true);
+    }
+  });
+
+  it("supports non-caching tokenization so streaming deltas never evict settled cache entries", async () => {
+    await ensureSyntaxLanguage("typescript");
+    const ephemeral = "const streamingChunk_unique_987654321 = 1;";
+    const tokens = highlightCodeSync(ephemeral, "typescript", { cache: false });
+    expect(tokens).toBeDefined();
+    expect(getCachedSyntaxHighlight(ephemeral, "typescript")).toBeUndefined();
   });
 
   it("enforces character, line-count, and single-line-length safety caps", () => {
