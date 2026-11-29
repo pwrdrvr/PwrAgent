@@ -44,7 +44,9 @@ export type FactoryAutopilotSideEffect =
     findings: Array<{ key: string; path?: string; line?: number; severity: "blocker" | "important" | "nit"; summary: string }>;
     comments: FactoryReviewComment[];
   }
-  | { kind: "enqueue"; runId: string; prNumber: number; headOid: string; baseOid?: string };
+  | { kind: "enqueue"; runId: string; prNumber: number; headOid: string; baseOid?: string }
+  | { kind: "run_post_merge"; runId: string; prNumber: number; mergeCommitOid?: string }
+  | { kind: "record_revert_eval"; runId: string; revertCommitOid: string; revertSubject: string; revertBody?: string };
 
 export interface FactoryAutopilotStore {
   readRun(projectKey: string, runId: string): FactoryRun | undefined;
@@ -109,6 +111,7 @@ export type FactoryRunEvent =
     title?: string;
     headOid?: string;
     baseOid?: string;
+    mergeCommitOid?: string;
     draft?: boolean;
     firstParty?: boolean;
     lifecycle?: "open" | "closed" | "merged";
@@ -180,6 +183,24 @@ export type FactoryRunEvent =
   | {
     kind: "take_over";
     actor?: string;
+    at: number;
+  }
+  | {
+    kind: "post_merge_completed";
+    mergeCommitOid?: string;
+    requesterNotified?: boolean;
+    requesterNotice?: string;
+    changelogAppended?: boolean;
+    changelogEntry?: string;
+    at: number;
+  }
+  | {
+    kind: "main_revert_detected";
+    revertCommitOid: string;
+    revertSubject: string;
+    revertBody?: string;
+    evalCaseId?: string;
+    evalCohortPath?: string;
     at: number;
   };
 
@@ -685,22 +706,51 @@ export function reduceFactoryRun(
       }
 
       if (event.lifecycle === "merged") {
+        const alreadyReverted = Boolean(next.postMerge?.revertCommitOid);
         next.stage = "land";
-        next.status = "completed";
-        next.activeRole = undefined;
-        next.blockerKind = undefined;
-        next.blockerReason = undefined;
+        if (!alreadyReverted) {
+          next.status = "completed";
+          next.activeRole = undefined;
+          next.blockerKind = undefined;
+          next.blockerReason = undefined;
+        }
+        next.postMerge = {
+          ...next.postMerge,
+          mergedAt: next.postMerge?.mergedAt ?? event.at,
+          mergeCommitOid: event.mergeCommitOid ?? next.postMerge?.mergeCommitOid,
+        };
         pushStep({
           id: `merged:${event.prNumber}`,
           stage: "land",
           kind: "merged",
           status: "done",
           title: `Merged #${event.prNumber}`,
-          detail: "Pull request merged into target branch",
+          detail: next.postMerge.mergeCommitOid
+            ? `Pull request merged into target branch (${next.postMerge.mergeCommitOid.slice(0, 7)})`
+            : "Pull request merged into target branch",
           startedAt: event.at,
           completedAt: event.at,
-          evidenceRef: next.headOid,
+          evidenceRef: next.postMerge.mergeCommitOid ?? next.headOid,
         });
+        const postMergeDone = Boolean(next.postMerge.requesterNotifiedAt || next.postMerge.changelogAppendedAt);
+        if (!postMergeDone && !alreadyReverted) {
+          if (mode === "enforce") {
+            effects.push({
+              kind: "run_post_merge",
+              runId: next.id,
+              prNumber: event.prNumber,
+              mergeCommitOid: next.postMerge.mergeCommitOid,
+            });
+          } else if (mode === "observe") {
+            recordObserve(
+              "post_merge",
+              `post_merge:${event.prNumber}`,
+              `Notify requester & append changelog for #${event.prNumber}`,
+              `Merged ${next.referenceLabel}`,
+              event.at,
+            );
+          }
+        }
         return finalize(current, next, effects, observeEntries, event.at);
       }
 
@@ -1122,6 +1172,102 @@ export function reduceFactoryRun(
       }
       return finalize(current, next, effects, observeEntries, event.at);
     }
+
+    case "post_merge_completed": {
+      if (next.prLifecycle !== "merged" && !next.postMerge) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      const existingPost = next.postMerge ?? { mergedAt: event.at };
+      next.postMerge = {
+        ...existingPost,
+        mergeCommitOid: event.mergeCommitOid ?? existingPost.mergeCommitOid,
+        requesterNotifiedAt: event.requesterNotified
+          ? (existingPost.requesterNotifiedAt ?? event.at)
+          : existingPost.requesterNotifiedAt,
+        requesterNotice: event.requesterNotice ?? existingPost.requesterNotice,
+        changelogAppendedAt: event.changelogAppended
+          ? (existingPost.changelogAppendedAt ?? event.at)
+          : existingPost.changelogAppendedAt,
+        changelogEntry: event.changelogEntry ?? existingPost.changelogEntry,
+      };
+      const parts: string[] = [];
+      if (next.postMerge.requesterNotifiedAt) parts.push("Requester notified");
+      if (next.postMerge.changelogAppendedAt) parts.push("Changelog updated");
+      pushStep({
+        id: `post_merge:${next.prNumber ?? next.id}`,
+        stage: "land",
+        kind: "post_merge",
+        status: "done",
+        title: "Post-merge follow-up complete",
+        detail: parts.length > 0 ? parts.join(" · ") : "Post-merge follow-up recorded",
+        undoNote: next.postMerge.changelogAppendedAt
+          ? "Undo: remove the appended line from CHANGELOG.md"
+          : undefined,
+        evidenceRef: next.postMerge.mergeCommitOid ?? next.headOid,
+        startedAt: event.at,
+        completedAt: event.at,
+      });
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
+    case "main_revert_detected": {
+      if (next.prLifecycle !== "merged" && !next.postMerge) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      const existingPost = next.postMerge ?? { mergedAt: event.at };
+      const sameRevert = existingPost.revertCommitOid === event.revertCommitOid;
+      const evalUpdated = (event.evalCaseId && event.evalCaseId !== existingPost.evalCaseId)
+        || (event.evalCohortPath && event.evalCohortPath !== existingPost.evalCohortPath);
+      if (sameRevert && !evalUpdated) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      next.postMerge = {
+        ...existingPost,
+        revertDetectedAt: existingPost.revertDetectedAt ?? event.at,
+        revertCommitOid: event.revertCommitOid,
+        revertSubject: event.revertSubject,
+        evalCaseId: event.evalCaseId ?? existingPost.evalCaseId,
+        evalCohortPath: event.evalCohortPath ?? existingPost.evalCohortPath,
+      };
+      next.stage = "land";
+      next.status = "needs_you";
+      next.activeRole = undefined;
+      next.blockerKind = "reverted";
+      next.blockerReason = `Reverted on main (${event.revertCommitOid.slice(0, 7)}): ${event.revertSubject}`;
+      pushStep({
+        id: `reverted:${event.revertCommitOid}`,
+        stage: "land",
+        kind: "reverted",
+        status: "gate",
+        title: `Reverted on main (${event.revertCommitOid.slice(0, 7)})`,
+        detail: next.postMerge.evalCaseId
+          ? `${event.revertSubject} · Captured review eval case ${next.postMerge.evalCaseId}`
+          : event.revertSubject,
+        evidenceRef: event.revertCommitOid,
+        startedAt: event.at,
+        completedAt: event.at,
+      });
+      if (!sameRevert) {
+        if (mode === "enforce") {
+          effects.push({
+            kind: "record_revert_eval",
+            runId: next.id,
+            revertCommitOid: event.revertCommitOid,
+            revertSubject: event.revertSubject,
+            revertBody: event.revertBody,
+          });
+        } else if (mode === "observe") {
+          recordObserve(
+            "post_merge",
+            `revert_eval:${event.revertCommitOid}`,
+            `Capture revert eval case for #${next.prNumber ?? next.referenceLabel}`,
+            event.revertSubject,
+            event.at,
+          );
+        }
+      }
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
   }
 }
 
@@ -1372,6 +1518,7 @@ const OBSERVE_STEP_LABELS: ReadonlyArray<{ step: FactoryObserveStepKind; label: 
   { step: "stop_round_cap", label: "Stop at round 3" },
   { step: "seats", label: "Seats" },
   { step: "enqueue", label: "Enqueue" },
+  { step: "post_merge", label: "After merge" },
 ];
 
 export function summarizeObserveLedger(
@@ -1434,6 +1581,10 @@ export class FactoryAutopilotEngine {
     return this.store.readRun(projectKey, runId);
   }
 
+  listRuns(projectKey: string, limit?: number): FactoryRun[] {
+    return this.store.listRuns(projectKey, limit);
+  }
+
   readProjectSnapshot(input: {
     projectKey: string;
     repository?: string;
@@ -1485,6 +1636,7 @@ export class FactoryAutopilotEngine {
     policy: FactoryPolicy;
     headOid?: string;
     baseOid?: string;
+    mergeCommitOid?: string;
     draft?: boolean;
     firstParty?: boolean;
     lifecycle?: "open" | "closed" | "merged";
@@ -1525,6 +1677,7 @@ export class FactoryAutopilotEngine {
         title: input.title,
         headOid: input.headOid,
         baseOid: input.baseOid,
+        mergeCommitOid: input.mergeCommitOid,
         draft: input.draft,
         firstParty: input.firstParty,
         lifecycle: input.lifecycle,

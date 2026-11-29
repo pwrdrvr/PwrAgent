@@ -92,6 +92,8 @@ export function FactoryDecisionDrawer(props: {
         />
       ) : null}
 
+      {run?.postMerge ? <PostMergeSection run={run} /> : null}
+
       {run ? (
         <RunTimelineSection
           run={run}
@@ -358,6 +360,50 @@ function ApprovalGateSection(props: {
           </button>
         </div>
       ) : null}
+    </section>
+  );
+}
+
+function PostMergeSection({ run }: { run: FactoryRun }) {
+  const postMerge = run.postMerge;
+  if (!postMerge) return null;
+  return (
+    <section className="factory-drawer-section" aria-label="After merge">
+      <div className="factory-timeline-header">
+        <h3>After merge</h3>
+        <span className="factory-context">
+          {postMerge.revertCommitOid
+            ? `Reverted (${postMerge.revertCommitOid.slice(0, 7)})`
+            : postMerge.mergeCommitOid
+              ? `Merged (${postMerge.mergeCommitOid.slice(0, 7)})`
+              : "Merged"}
+        </span>
+      </div>
+      <dl className="factory-revisions">
+        <div>
+          <dt>Requester</dt>
+          <dd>{postMerge.requesterNotifiedAt ? "Notified" : "Pending"}</dd>
+        </div>
+        <div>
+          <dt>Changelog</dt>
+          <dd>{postMerge.changelogAppendedAt ? (postMerge.changelogEntry ?? "Updated") : "Not updated"}</dd>
+        </div>
+        {postMerge.revertCommitOid ? (
+          <div>
+            <dt>Revert on main</dt>
+            <dd>
+              <code>{postMerge.revertCommitOid.slice(0, 7)}</code>
+              {postMerge.revertSubject ? ` — ${postMerge.revertSubject}` : ""}
+            </dd>
+          </div>
+        ) : null}
+        {postMerge.evalCaseId ? (
+          <div>
+            <dt>Review eval case</dt>
+            <dd><code>{postMerge.evalCaseId}</code></dd>
+          </div>
+        ) : null}
+      </dl>
     </section>
   );
 }

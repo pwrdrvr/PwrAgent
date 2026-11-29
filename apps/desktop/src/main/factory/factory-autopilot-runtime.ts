@@ -492,6 +492,31 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
         spendUsd: typeof input.spendUsd === "number" && Number.isFinite(input.spendUsd) && input.spendUsd >= 0 ? input.spendUsd : undefined,
       };
     }
+    case "post_merge_completed":
+      return {
+        action: "post_merge_completed",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        mergeCommitOid: optionalOid(input.mergeCommitOid),
+        requesterNotified: typeof input.requesterNotified === "boolean" ? input.requesterNotified : undefined,
+        requesterNotice: optionalText(input.requesterNotice, 1024),
+        changelogAppended: typeof input.changelogAppended === "boolean" ? input.changelogAppended : undefined,
+        changelogEntry: optionalText(input.changelogEntry, 512),
+      };
+    case "main_revert_detected": {
+      const revertCommitOid = optionalOid(input.revertCommitOid);
+      if (!revertCommitOid) throw new Error("Revert detection requires a valid commit SHA.");
+      return {
+        action: "main_revert_detected",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        revertCommitOid,
+        revertSubject: requireText(input.revertSubject, "revertSubject", 512),
+        revertBody: optionalText(input.revertBody, 4096),
+        evalCaseId: optionalText(input.evalCaseId, 128),
+        evalCohortPath: optionalText(input.evalCohortPath, 1024),
+      };
+    }
     default:
       throw new Error(`Unsupported Factory Autopilot action: ${action}`);
   }
@@ -820,6 +845,36 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
           detail: validated.detail,
           threadRef: parsed.threadRef,
           spendUsd: parsed.spendUsd,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "post_merge_completed": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "post_merge_completed",
+          mergeCommitOid: parsed.mergeCommitOid,
+          requesterNotified: parsed.requesterNotified,
+          requesterNotice: parsed.requesterNotice,
+          changelogAppended: parsed.changelogAppended,
+          changelogEntry: parsed.changelogEntry,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "main_revert_detected": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "main_revert_detected",
+          revertCommitOid: parsed.revertCommitOid,
+          revertSubject: parsed.revertSubject,
+          revertBody: parsed.revertBody,
+          evalCaseId: parsed.evalCaseId,
+          evalCohortPath: parsed.evalCohortPath,
           at: now(),
         }, guards);
         if (transition.changed) await options.onTransition?.(transition);

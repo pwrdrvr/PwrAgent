@@ -3,6 +3,11 @@ import { createFactoryOperatorCommands, lazyFactoryCommand } from "./factory/fac
 import { createOwnerFactoryAutopilot } from "./factory/factory-autopilot-runtime";
 import { createFactoryAutopilotExecution } from "./factory/factory-autopilot-execution";
 import { createFactoryAutopilotLanding, evaluateProjectAutopilotGuards } from "./factory/factory-autopilot-landing";
+import {
+  appendProjectChangelogFile,
+  createFactoryAutopilotPostMerge,
+  writeRevertEvalCaseToCohortFile,
+} from "./factory/factory-autopilot-post-merge";
 import { createFactoryAutopilotSteward } from "./factory/factory-autopilot-steward";
 import { localFactoryOwner } from "./factory/factory-local-authority";
 import { createOwnerFactoryBranchReview } from "./factory/factory-branch-review-runtime";
@@ -608,6 +613,7 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   let factoryAutopilotStewardRef: ReturnType<typeof createFactoryAutopilotSteward> | undefined;
   let factoryAutopilotLandingRef: ReturnType<typeof createFactoryAutopilotLanding> | undefined;
   let factoryAutopilotExecutionRef: ReturnType<typeof createFactoryAutopilotExecution> | undefined;
+  let factoryAutopilotPostMergeRef: ReturnType<typeof createFactoryAutopilotPostMerge> | undefined;
   const factoryAutopilot = factoryOperator ? createOwnerFactoryAutopilot({
     leaseHeld: () => federationLease.snapshot().leaseHeld,
     readGuards: async (projectKey) => evaluateProjectAutopilotGuards({ projectKey }),
@@ -615,9 +621,46 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       await factoryAutopilotExecutionRef?.handleTransition(transition);
       await factoryAutopilotStewardRef?.handleTransition(transition);
       await factoryAutopilotLandingRef?.handleTransition(transition);
+      await factoryAutopilotPostMergeRef?.handleTransition(transition);
     },
   }) : undefined;
   if (factoryAutopilot) {
+    factoryAutopilotPostMergeRef = createFactoryAutopilotPostMerge(factoryAutopilot.engine, {
+      notifyRequester: async ({ run, message }) => {
+        mainLog.info("Factory Autopilot merged PR notification", {
+          runId: run.id,
+          prNumber: run.prNumber,
+          message,
+        });
+        return true;
+      },
+      appendChangelog: async ({ run, entry, prNumber }) => {
+        const projectDir = run.projectKey.startsWith("directory:")
+          ? run.projectKey.slice("directory:".length)
+          : "";
+        if (!projectDir) return false;
+        return await appendProjectChangelogFile(path.join(projectDir, "CHANGELOG.md"), entry, prNumber);
+      },
+      recordRevertEvalCase: async ({ run, evalCase }) => {
+        const projectDir = run.projectKey.startsWith("directory:")
+          ? run.projectKey.slice("directory:".length)
+          : "";
+        if (!projectDir) return { evalCaseId: evalCase.id };
+        const cohortPath = path.join(projectDir, "evals", "managed-review", "cohorts", "factory-reverts.json");
+        const result = await writeRevertEvalCaseToCohortFile(cohortPath, evalCase, run.repository);
+        return { evalCaseId: result.evalCaseId, cohortPath: result.cohortPath };
+      },
+      notifyRevert: async ({ run, revert, evalCaseId }) => {
+        mainLog.warn("Factory Autopilot detected revert on main", {
+          runId: run.id,
+          prNumber: run.prNumber,
+          revertCommitOid: revert.oid,
+          revertSubject: revert.subject,
+          evalCaseId,
+        });
+      },
+      onError: (message, details) => mainLog.warn(message, details),
+    });
     factoryAutopilotExecutionRef = createFactoryAutopilotExecution(factoryAutopilot.engine, {
       startSpecThread: async ({ run, brief }) => {
         const projectDir = run.projectKey.startsWith("directory:")

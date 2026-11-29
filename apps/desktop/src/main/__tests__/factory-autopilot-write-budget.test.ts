@@ -430,3 +430,87 @@ it("keeps Factory Autopilot Slice 5 spec gate and verification writes bounded", 
     writes,
   });
 });
+
+it("keeps Factory Autopilot Slice 6 post-merge and revert watch writes bounded", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-autopilot-postmerge-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const store = new SqliteFactoryAutopilotStore(db);
+  let clock = 1_790_000_000_000;
+  const engine = new FactoryAutopilotEngine(store, { now: () => ++clock });
+  const basePolicy = defaultFactoryPolicy({
+    ref: "refs/remotes/origin/main",
+    commitOid: "a".repeat(40),
+    found: true,
+  });
+  const policy = { ...basePolicy, autopilot: { ...basePolicy.autopilot, mode: "enforce" as const } };
+  const projectKey = "directory:/example/aster";
+  const head1 = "1".repeat(40);
+  const merge1 = "5".repeat(40);
+  const revert1 = "6".repeat(40);
+
+  const attached = engine.attachOrUpdateManualPr({
+    projectKey,
+    repository: "northwind-labs/Aster",
+    repositoryId: "repo-A",
+    prNumber: 620,
+    title: "Post-merge write budget",
+    url: "https://github.com/northwind-labs/Aster/pull/620",
+    policy,
+    headOid: head1,
+    checksState: "passed",
+  });
+
+  const { writes } = await measureSqliteWrites(() => {
+    // 1. PR merged: 1 commit.
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "pr_observed",
+      prNumber: 620,
+      prUrl: "https://github.com/northwind-labs/Aster/pull/620",
+      headOid: head1,
+      mergeCommitOid: merge1,
+      lifecycle: "merged",
+      at: ++clock,
+    });
+    // 2. Post-merge follow-up complete: 1 commit.
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "post_merge_completed",
+      mergeCommitOid: merge1,
+      requesterNotified: true,
+      requesterNotice: "Merged #620",
+      changelogAppended: true,
+      changelogEntry: "- Post-merge write budget (#620)",
+      at: ++clock,
+    });
+    // 3. Revert detected on main: 1 commit; duplicate detection writes 0 commits.
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "main_revert_detected",
+      revertCommitOid: revert1,
+      revertSubject: 'Revert "Post-merge write budget" (#620)',
+      evalCaseId: "pr620-revert-6666666",
+      at: ++clock,
+    });
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "main_revert_detected",
+      revertCommitOid: revert1,
+      revertSubject: 'Revert "Post-merge write budget" (#620)',
+      evalCaseId: "pr620-revert-6666666",
+      at: ++clock,
+    });
+  });
+
+  expect(writes.commits).toBe(3);
+  expectSqliteWriteBudget({
+    scenario: "factory-autopilot-post-merge",
+    note: "One commit each for PR merge, post-merge follow-up completion, and main revert detection; zero commits for repeated revert observations.",
+    writes,
+  });
+});

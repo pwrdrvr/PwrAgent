@@ -129,6 +129,7 @@ export type FactoryRunStepKind =
   | "enqueued"
   | "merged"
   | "post_merge"
+  | "reverted"
   | "paused"
   | "resumed"
   | "taken_over"
@@ -272,6 +273,20 @@ export type FactoryRunBlockerKind =
   | "verifier_failed"
   | "reverted";
 
+export interface FactoryPostMergeState {
+  mergedAt: number;
+  mergeCommitOid?: string;
+  requesterNotifiedAt?: number;
+  requesterNotice?: string;
+  changelogAppendedAt?: number;
+  changelogEntry?: string;
+  revertDetectedAt?: number;
+  revertCommitOid?: string;
+  revertSubject?: string;
+  evalCaseId?: string;
+  evalCohortPath?: string;
+}
+
 export interface FactoryRun {
   id: string;
   projectKey: string;
@@ -302,6 +317,7 @@ export interface FactoryRun {
   verification?: FactoryVerificationEvidence;
   review: FactoryReviewState;
   seats?: FactorySeatEvaluation;
+  postMerge?: FactoryPostMergeState;
   threads: FactoryRunThreads;
   steps: FactoryRunStep[];
   recordedObserveKeys?: string[];
@@ -317,7 +333,8 @@ export type FactoryObserveStepKind =
   | "start_review"
   | "stop_round_cap"
   | "seats"
-  | "enqueue";
+  | "enqueue"
+  | "post_merge";
 
 export interface FactoryObserveEntry {
   id: string;
@@ -529,6 +546,26 @@ export type FactoryAutopilotCommand =
     detail: string;
     threadRef?: string;
     spendUsd?: number;
+  }
+  | {
+    action: "post_merge_completed";
+    projectKey: string;
+    runId: string;
+    mergeCommitOid?: string;
+    requesterNotified?: boolean;
+    requesterNotice?: string;
+    changelogAppended?: boolean;
+    changelogEntry?: string;
+  }
+  | {
+    action: "main_revert_detected";
+    projectKey: string;
+    runId: string;
+    revertCommitOid: string;
+    revertSubject: string;
+    revertBody?: string;
+    evalCaseId?: string;
+    evalCohortPath?: string;
   };
 
 /**

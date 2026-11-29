@@ -18,6 +18,13 @@ import {
   validateVerificationArtifacts,
 } from "../factory-autopilot-execution";
 import {
+  appendChangelogEntryIdempotently,
+  buildManagedReviewRevertEvalCase,
+  detectRevertCommitOnMain,
+  formatChangelogEntry,
+  upsertRevertEvalCohort,
+} from "../factory-autopilot-post-merge";
+import {
   buildJevTriageRequest,
   collectIntakeItems,
   findDuplicateCandidates,
@@ -945,5 +952,107 @@ describe("FactoryAutopilotEngine model properties", () => {
         }
       },
     ), { numRuns: 30 });
+  });
+
+  it("Slice 6 property: changelog append is idempotent and revert watch moves merged runs to Needs you with eval export only in enforce mode", () => {
+    fc.assert(fc.property(
+      fc.constantFrom<"observe" | "enforce">("observe", "enforce"),
+      fc.integer({ min: 10, max: 9999 }),
+      fc.integer({ min: 1, max: 5 }),
+      fc.boolean(),
+      (mode, prNumber, repeatCount, matchByOid) => {
+        const policy = makePolicy(mode);
+        const mergeCommitOid = "5".repeat(40);
+        const revertCommitOid = "6".repeat(40);
+        const prTitle = `Ship widget ${prNumber}`;
+        let run = createManualPrRun({
+          id: `run-pm-${prNumber}`,
+          projectKey: "directory:/repo",
+          repository: "org/repo",
+          repositoryId: "R_1",
+          prNumber,
+          title: prTitle,
+          url: `https://github.com/org/repo/pull/${prNumber}`,
+          policy,
+          headOid: HEAD_A,
+          baseOid: BASE_OID,
+          checksState: "passed",
+          now: 1000,
+        });
+
+        // PR merges -> run_post_merge emitted only in enforce mode.
+        const merged = reduceFactoryRun(run, {
+          kind: "pr_observed",
+          prNumber,
+          prUrl: `https://github.com/org/repo/pull/${prNumber}`,
+          headOid: HEAD_A,
+          baseOid: BASE_OID,
+          mergeCommitOid,
+          lifecycle: "merged",
+          at: 1001,
+        }, BASE_GUARDS);
+        run = merged.run;
+        expect(run.status).toBe("completed");
+        expect(merged.effects.some((e) => e.kind === "run_post_merge")).toBe(mode === "enforce");
+        if (mode === "observe") {
+          expect(merged.effects).toEqual([]);
+          expect(merged.observeEntries.some((entry) => entry.step === "post_merge")).toBe(true);
+        }
+
+        // Idempotent changelog append across repeated calls.
+        const entry = formatChangelogEntry(run);
+        let changelog = "# Changelog\n\n## Unreleased\n\n- Existing item (#1)\n";
+        for (let i = 0; i < repeatCount; i += 1) {
+          const res = appendChangelogEntryIdempotently(changelog, entry, prNumber);
+          expect(res.changed).toBe(i === 0);
+          changelog = res.content;
+        }
+        const occurrences = changelog.match(new RegExp(`#${prNumber}(?![0-9])`, "g")) ?? [];
+        expect(occurrences).toHaveLength(1);
+
+        // Unrelated commit must never false-match revert detection.
+        const unrelated = detectRevertCommitOnMain({
+          oid: "7".repeat(40),
+          subject: `chore: unrelated change (#${prNumber + 1})`,
+          body: "Nothing reverted here",
+        }, run);
+        expect(unrelated.matched).toBe(false);
+
+        // Matching revert commit is detected by merge OID or Revert subject.
+        const revertCommit = matchByOid
+          ? { oid: revertCommitOid, subject: "Revert broken change", body: `This reverts commit ${mergeCommitOid}.` }
+          : { oid: revertCommitOid, subject: `Revert "${prTitle}" (#${prNumber})`, body: "" };
+        expect(detectRevertCommitOnMain(revertCommit, run).matched).toBe(true);
+
+        // Revert moves merged run back to Needs you with blockerKind="reverted".
+        const reverted = reduceFactoryRun(run, {
+          kind: "main_revert_detected",
+          revertCommitOid: revertCommit.oid,
+          revertSubject: revertCommit.subject,
+          revertBody: revertCommit.body,
+          at: 1002,
+        }, BASE_GUARDS);
+        expect(reverted.run.status).toBe("needs_you");
+        expect(reverted.run.blockerKind).toBe("reverted");
+        expect(reverted.effects.some((e) => e.kind === "record_revert_eval")).toBe(mode === "enforce");
+        if (mode === "observe") {
+          expect(reverted.effects).toEqual([]);
+        }
+
+        // Eval cohort upsert is idempotent.
+        const evalCase = buildManagedReviewRevertEvalCase(reverted.run, revertCommit);
+        const firstUpsert = upsertRevertEvalCohort(undefined, evalCase, "org/repo", "2026-11-28T00:00:00Z");
+        expect(firstUpsert.changed).toBe(true);
+        expect(firstUpsert.cohort.caseCount).toBe(1);
+        const secondUpsert = upsertRevertEvalCohort(
+          JSON.stringify(firstUpsert.cohort),
+          evalCase,
+          "org/repo",
+          "2026-11-28T00:01:00Z",
+        );
+        expect(secondUpsert.changed).toBe(false);
+        expect(secondUpsert.cohort.caseCount).toBe(1);
+      },
+    ), { numRuns: 35 });
   });
 });
