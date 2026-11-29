@@ -3378,11 +3378,18 @@ describe("Sidebar", () => {
     expect(readThreadWorktreeAvailability).toHaveBeenCalledWith(localThread);
   });
 
-  it("keeps Sub-thread in New Worktree label while checking availability on a worktree thread", async () => {
-    let resolveAvailability!: (available: boolean) => void;
-    const readThreadWorktreeAvailability = vi.fn(async (thread: NavigationThreadSummary) => ({
-      thread, available: await new Promise<boolean>((resolve) => { resolveAvailability = resolve; }),
+  it("keeps Sub-thread in New Worktree label and holds worktree flyout checks while availability is pending", async () => {
+    let resolveAvailability!: (availability: { available: boolean; thread: NavigationThreadSummary }) => void;
+    const readThreadWorktreeAvailability = vi.fn(
+      () => new Promise<{ available: boolean; thread: NavigationThreadSummary }>((resolve) => {
+        resolveAvailability = resolve;
+      }),
+    );
+    const readSubthreadWorktreeBase = vi.fn(async () => ({
+      available: true as const,
+      baseBranch: "main",
     }));
+    const onCreateSubthread = vi.fn(async () => undefined);
     const worktreeThread: NavigationThreadSummary = {
       ...localThread,
       id: "thread-worktree-menu",
@@ -3397,36 +3404,121 @@ describe("Sidebar", () => {
         },
       ],
     };
+    const remoteWorktreeThread: NavigationThreadSummary = {
+      ...worktreeThread,
+      id: "thread-remote-worktree-menu",
+      title: "Remote worktree kebab label check",
+      federation: {
+        ref: {
+          backend: "codex",
+          target: { scope: "remote", instanceId: "studio-work" },
+          threadId: "thread-remote-worktree-menu",
+        },
+        instanceLabel: "Studio Mac / work",
+        peerStatus: "connected",
+        capabilities: ["environment_actions", "launchpad_metadata", "thread_navigation", "turn_control"],
+      },
+    };
     render(
       <Sidebar
         backends={backends}
         browseMode="inbox"
         directories={directories}
-        inboxThreads={[worktreeThread]}
+        inboxThreads={[worktreeThread, remoteWorktreeThread]}
         loading={false}
-        threads={[worktreeThread]}
+        threads={[worktreeThread, remoteWorktreeThread]}
         localMachineLabel="Harbor Mac"
         newThreadFederationTargets={[
           { availability: "available", instanceId: "studio-work", label: "Studio Mac / work" },
         ]}
         readThreadWorktreeAvailability={readThreadWorktreeAvailability}
-        readSubthreadWorktreeBase={async () => ({ available: true as const, baseBranch: "main" })}
+        readSubthreadWorktreeBase={readSubthreadWorktreeBase}
         onBrowseModeChange={() => undefined}
         onCreateThread={async () => undefined}
-        onCreateSubthread={async () => undefined}
+        onCreateSubthread={onCreateSubthread}
         onOpenLaunchpad={async () => undefined}
         onSelectThread={() => undefined}
       />,
     );
+
+    // Local worktree parent: label stays "New Worktree", flyout defers peer checks
+    // and disables the parent row until owner worktree availability resolves.
     fireEvent.contextMenu(screen.getByRole("button", { name: "Worktree kebab label check" }));
     expect(screen.getByRole("menuitem", { name: "Sub-thread in Same Worktree" })).toBeEnabled();
     expect(screen.queryByRole("menuitem", { name: /New Workspace/ })).toBeNull();
     const row = screen.getByRole("menuitem", { name: "Sub-thread in New Worktree" });
     expect(row).toHaveAttribute("aria-disabled", "true");
 
-    await act(async () => { resolveAvailability(true); });
+    fireEvent.mouseEnter(row.parentElement!);
+    const flyout = screen.getByRole("menu", { name: "New worktree on" });
+    expect(readSubthreadWorktreeBase).not.toHaveBeenCalled();
+    const pendingMachines = within(flyout).getAllByRole("menuitem");
+    expect(pendingMachines.map((item) => item.textContent)).toEqual([
+      "Harbor MacChecking…",
+      "Studio Mac / workChecking…",
+    ]);
+    expect(pendingMachines[0]).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(pendingMachines[0]!);
+    expect(onCreateSubthread).not.toHaveBeenCalled();
+
+    await act(async () => { resolveAvailability({ available: true, thread: worktreeThread }); });
     expect(screen.getByRole("menuitem", { name: "Sub-thread in New Worktree" }))
       .not.toHaveAttribute("aria-disabled", "true");
+    expect(readSubthreadWorktreeBase).toHaveBeenCalledTimes(1);
+    const resolvedMachines = within(flyout).getAllByRole("menuitem");
+    expect(resolvedMachines.map((item) => item.textContent)).toEqual([
+      "Harbor Macfrom codex/thread-centric-uiParent",
+      "Studio Mac / workfrom main",
+    ]);
+    expect(resolvedMachines[0]).not.toHaveAttribute("aria-disabled", "true");
+    await act(async () => { fireEvent.click(resolvedMachines[0]!); });
+    expect(onCreateSubthread).toHaveBeenLastCalledWith(
+      worktreeThread,
+      "new-worktree",
+      { baseBranch: "codex/thread-centric-ui" },
+    );
+
+    // Remote worktree parent: parent machine row also waits on the owner check,
+    // and peer lookup waits for the owner's thread detail (primaryGitRepository).
+    readSubthreadWorktreeBase.mockClear();
+    onCreateSubthread.mockClear();
+    fireEvent.contextMenu(screen.getByRole("button", { name: "Remote worktree kebab label check" }));
+    const remoteRow = screen.getByRole("menuitem", { name: "Sub-thread in New Worktree" });
+    expect(remoteRow).toHaveAttribute("aria-disabled", "true");
+
+    fireEvent.mouseEnter(remoteRow.parentElement!);
+    const remoteFlyout = screen.getByRole("menu", { name: "New worktree on" });
+    expect(readSubthreadWorktreeBase).not.toHaveBeenCalled();
+    const pendingRemoteMachines = within(remoteFlyout).getAllByRole("menuitem");
+    expect(pendingRemoteMachines.map((item) => item.textContent)).toEqual([
+      "Studio Mac / workChecking…",
+      "Harbor MacChecking…",
+    ]);
+    expect(pendingRemoteMachines[0]).toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(pendingRemoteMachines[0]!);
+    expect(onCreateSubthread).not.toHaveBeenCalled();
+
+    const repositoryKey = "github.com/fixture/project";
+    await act(async () => {
+      resolveAvailability({
+        available: true,
+        thread: { ...remoteWorktreeThread, primaryGitRepository: repositoryKey },
+      });
+    });
+    expect(readSubthreadWorktreeBase).toHaveBeenCalledTimes(1);
+    expect(readSubthreadWorktreeBase).toHaveBeenCalledWith(
+      undefined,
+      expect.objectContaining({ repositoryKey }),
+      "codex/thread-centric-ui",
+    );
+    const resolvedRemoteMachines = within(remoteFlyout).getAllByRole("menuitem");
+    expect(resolvedRemoteMachines[0]).not.toHaveAttribute("aria-disabled", "true");
+    await act(async () => { fireEvent.click(resolvedRemoteMachines[0]!); });
+    expect(onCreateSubthread).toHaveBeenLastCalledWith(
+      remoteWorktreeThread,
+      "new-worktree",
+      { instanceId: "studio-work", baseBranch: "codex/thread-centric-ui" },
+    );
   });
 
   it.each([undefined, { currentBranch: "main", worktreeCreationAvailable: false }])(
