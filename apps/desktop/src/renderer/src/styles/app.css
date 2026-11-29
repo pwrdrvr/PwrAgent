@@ -11331,6 +11331,63 @@ button.stack-display__thread,
   cursor: progress;
 }
 
+/* Commit & push (`CommitPushDialog`): the merge dialog's frame, wide enough
+   for a commit body at 72 columns of the mono field. */
+.commit-push-dialog {
+  width: min(520px, 100%);
+}
+
+.commit-push-dialog__label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.commit-push-dialog__label-row .pr-merge-dialog__running {
+  margin-right: 0;
+}
+
+.commit-push-dialog__redraft {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--accent-bright);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+}
+
+.commit-push-dialog__redraft:hover:not(:disabled) {
+  text-decoration: underline;
+}
+
+.commit-push-dialog__redraft:focus-visible {
+  border-radius: 3px;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.commit-push-dialog__redraft:disabled {
+  cursor: not-allowed;
+  opacity: 0.52;
+}
+
+.commit-push-dialog__message {
+  min-height: 120px;
+}
+
+.commit-push-dialog__hint {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.commit-push-dialog .commit-push-dialog__error {
+  color: var(--danger-text);
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 /* Share worktree storage: the neutral confirm frame of the detach warning.
    Nothing here is destructive, so the confirm takes the accent, not danger. */
 .worktree-storage-modal {
@@ -19570,6 +19627,13 @@ button.stack-display__thread,
 /* A Select (components/Select.tsx) wearing the chip draws its chevron as an
    element, so the pill drops its painted one and the right padding that
    made room for it. */
+/* `Select` draws its own chevron; the field's painted one would double it
+   (Merge Pull Request…, Commit & push). */
+.select-trigger.settings-select {
+  padding-right: 10px;
+  background-image: none;
+}
+
 .select-trigger.settings-select--chip {
   max-width: min(100%, 320px);
   padding: 0 10px;
@@ -48351,8 +48415,23 @@ button.pricing-token-miser__folded:focus-visible {
 }
 
 .details-row:has(> .details-row__action):hover,
+.details-row:has(> .branch-picker--custom-trigger > .details-row__action:not(:disabled)):hover,
 button.details-row:hover:not(:disabled) {
   background: var(--bg-panel-hover);
+}
+
+/* The branch row is the BranchPicker's trigger: the picker's wrapper takes
+   the row's free width so the chevron sits at its right edge. */
+.details-row > .branch-picker--custom-trigger {
+  flex: 1 1 auto;
+}
+
+.branch-picker--custom-trigger > .details-row__action {
+  width: 100%;
+}
+
+.branch-picker--custom-trigger > .details-row__action:disabled {
+  cursor: progress;
 }
 
 .details-row__action:focus-visible,
@@ -52979,6 +53058,26 @@ button.composer__subthread-source-parent:hover {
   left: 0;
   width: 100%;
   max-width: 100%;
+}
+
+/* Portal variant: drawn on <body> and placed against the trigger, for a host
+   that clips (the Details rail's branch row). */
+.branch-picker__menu--portal {
+  position: fixed;
+  right: auto;
+  bottom: auto;
+  z-index: 150;
+  /* Still a fixed box: the width `BranchPicker` places it with, and the
+     panel's height, which placement caps inline to the room it opens into. */
+  width: 320px;
+  max-width: calc(100vw - 16px);
+  height: 420px;
+}
+
+.branch-picker--custom-trigger {
+  position: relative;
+  display: block;
+  min-width: 0;
 }
 
 .review-branch-picker {

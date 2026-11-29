@@ -26,6 +26,7 @@ export const HELPER_MODEL_IDS = [
   "usage_analysis",
   "federation_instance_names",
   "queued_message_titles",
+  "commit_messages",
 ] as const;
 
 export type HelperModelId = (typeof HELPER_MODEL_IDS)[number];
@@ -103,6 +104,12 @@ export const HELPER_MODEL_DEFINITIONS: readonly HelperModelDefinition[] = [
   {
     id: "queued_message_titles",
     label: "Queued message titles",
+    defaultReasoningEffort: "low",
+    backends: ["codex"],
+  },
+  {
+    id: "commit_messages",
+    label: "Commit messages",
     defaultReasoningEffort: "low",
     backends: ["codex"],
   },

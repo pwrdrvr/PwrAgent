@@ -1,0 +1,198 @@
+import "@testing-library/jest-dom/vitest";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import type {
+  ReadThreadCommitPushPlanResponse,
+} from "@pwragent/shared/contracts/thread-git-actions";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { NavigationDirectoryView } from "../../../../lib/navigation-loaded-rows";
+import { DetailsFoldersSection } from "../DetailsFoldersSection";
+
+afterEach(cleanup);
+
+const checkout = {
+  id: "/fixture/worktrees/topic", kind: "worktree" as const, label: "Project",
+  path: "/fixture/Project", worktreePath: "/fixture/worktrees/topic",
+};
+const clean = {
+  dirtyFiles: 0, dirtyAdditions: 0, dirtyDeletions: 0, untrackedFiles: 0, unpushedCommits: 0,
+};
+const thread: NavigationThreadSummary = {
+  id: "t1", title: "Thread", titleSource: "explicit", source: "codex",
+  projectKey: checkout.worktreePath, linkedDirectories: [checkout], gitBranch: "topic/x",
+  gitWorkingState: clean, inbox: { inInbox: false },
+};
+const tracked = [{
+  key: "project", label: "Project", path: "/fixture/Project",
+  gitStatus: {
+    currentBranch: "main",
+    defaultBranch: "main",
+    branchDetails: [
+      { name: "main", inUse: true, lastCommitAt: 3 },
+      { name: "topic/x", inUse: true, lastCommitAt: 2 },
+      { name: "topic/y", lastCommitAt: 1 },
+    ],
+    baseBranches: ["origin/main"],
+  },
+}] as unknown as NavigationDirectoryView[];
+
+function section(props: Partial<Parameters<typeof DetailsFoldersSection>[0]> = {}) {
+  return <DetailsFoldersSection
+    thread={thread} trackedDirectories={tracked}
+    hideTooltip={() => undefined} showTooltip={() => undefined}
+    {...props}
+  />;
+}
+
+function openBranchPicker(): HTMLElement {
+  fireEvent.click(screen.getByRole("button", { name: "Branch: topic/x" }));
+  return screen.getByRole("listbox", { name: "Branch options" });
+}
+
+describe("Details › Folders & git branch row", () => {
+  it("lists the repository's local branches and switches the thread's checkout", async () => {
+    const switchThreadBranch = vi.fn(async () => ({ ok: true as const, branch: "topic/y", switched: true }));
+    const refreshThreadGitWorkingState = vi.fn(async () => ({ scheduled: true }));
+    const onRefreshNavigation = vi.fn(async () => undefined);
+    render(section({ desktopApi: { switchThreadBranch, refreshThreadGitWorkingState }, onRefreshNavigation }));
+
+    const list = openBranchPicker();
+    // Local branches only: a remote-tracking base is not something to switch to.
+    expect(within(list).getAllByRole("option").map((option) => option.getAttribute("aria-label")))
+      .toEqual(["topic/x", "main", "topic/y"]);
+    expect(within(list).queryByRole("option", { name: "origin/main" })).toBeNull();
+    // The menu is portaled out of the rail, which clips.
+    expect(list.closest(".branch-picker__menu--portal")?.parentElement).toBe(document.body);
+
+    fireEvent.click(within(list).getByRole("option", { name: "topic/y" }));
+    await waitFor(() => expect(onRefreshNavigation).toHaveBeenCalledOnce());
+    expect(switchThreadBranch).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "t1", branch: "topic/y" });
+    expect(refreshThreadGitWorkingState).toHaveBeenCalledWith(expect.objectContaining({ threadId: "t1", trigger: "user" }));
+  });
+
+  it("shows the owner's refusal and leaves the branch as it was", async () => {
+    const message = "This checkout has uncommitted changes. Commit, stash or discard them, then switch.";
+    const switchThreadBranch = vi.fn(async () => ({ ok: false as const, reason: "dirty" as const, message }));
+    const onRefreshNavigation = vi.fn(async () => undefined);
+    render(section({
+      desktopApi: { switchThreadBranch },
+      onRefreshNavigation,
+      thread: { ...thread, gitWorkingState: { ...clean, dirtyFiles: 1 } },
+    }));
+    const list = openBranchPicker();
+    expect(screen.getByText("Commit or stash this checkout's changes before switching")).toBeVisible();
+    fireEvent.click(within(list).getByRole("option", { name: "main" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
+    expect(screen.getByRole("button", { name: "Branch: topic/x" })).toBeEnabled();
+    expect(onRefreshNavigation).not.toHaveBeenCalled();
+  });
+
+  it("keeps a federated thread's branch read-only", () => {
+    render(section({
+      desktopApi: { switchThreadBranch: vi.fn() },
+      thread: { ...thread, federation: { ref: { backend: "codex", threadId: "t1", target: { scope: "remote", instanceId: "peer" } } } } as NavigationThreadSummary,
+    }));
+    expect(screen.queryByRole("button", { name: "Branch: topic/x" })).toBeNull();
+    expect(screen.getByText("topic/x")).toBeVisible();
+  });
+});
+
+const plan = (overrides: Partial<Extract<ReadThreadCommitPushPlanResponse, { ok: true }>> = {}) => ({
+  ok: true as const,
+  branch: "topic/x",
+  defaultBranch: "main",
+  upstream: { remote: "origin", branch: "main" },
+  remotes: [
+    { name: "origin", url: "git@example.invalid:o/r.git", unpushedCommits: 2 },
+    { name: "fork", unpushedCommits: 3 },
+  ],
+  defaultRemote: "origin",
+  changedFiles: 2,
+  ...overrides,
+});
+
+function commitApi(response = plan(), draft = "feat: draft") {
+  return {
+    readThreadCommitPushPlan: vi.fn(async () => response),
+    draftThreadCommitMessage: vi.fn(async () => ({ ok: true as const, message: draft })),
+    commitAndPushThread: vi.fn(async () => ({ ok: true as const, branch: "topic/x", remote: "fork", commit: "abc1234" })),
+    refreshThreadGitWorkingState: vi.fn(async () => ({ scheduled: true })),
+  };
+}
+
+describe("Details › Folders & git Commit & push", () => {
+  it("is absent when there is nothing to commit or push", () => {
+    render(section({ desktopApi: commitApi() }));
+    expect(screen.queryByRole("button", { name: /Commit & push|^Push/ })).toBeNull();
+  });
+
+  it("commits the edited draft and pushes to the remote the operator picks", async () => {
+    const api = commitApi();
+    const onRefreshNavigation = vi.fn(async () => undefined);
+    render(section({
+      desktopApi: api,
+      onRefreshNavigation,
+      thread: { ...thread, gitWorkingState: { ...clean, dirtyFiles: 1, untrackedFiles: 1, unpushedCommits: 2 } },
+    }));
+    const row = screen.getByRole("button", { name: /Commit & push/ });
+    expect(row).toHaveTextContent("2 changed");
+    fireEvent.click(row);
+
+    const dialog = await screen.findByRole("dialog", { name: "Commit & push" });
+    const message = await within(dialog).findByDisplayValue("feat: draft");
+    expect(api.draftThreadCommitMessage).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "t1" });
+    fireEvent.change(message, { target: { value: "feat: edited" } });
+
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "Push to" }));
+    fireEvent.click(screen.getByRole("option", { name: /fork\/topic\/x/ }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Commit & push" }));
+
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(api.commitAndPushThread).toHaveBeenCalledExactlyOnceWith({
+      backend: "codex", threadId: "t1", message: "feat: edited", remote: "fork",
+    });
+    expect(screen.getByRole("status")).toHaveTextContent("Committed abc1234 and pushed to fork/topic/x.");
+    await waitFor(() => expect(onRefreshNavigation).toHaveBeenCalledOnce());
+  });
+
+  it("does not replace a message typed before the draft arrives", async () => {
+    let resolveDraft: (value: { ok: true; message: string }) => void = () => undefined;
+    const api = {
+      ...commitApi(),
+      draftThreadCommitMessage: vi.fn(() => new Promise<{ ok: true; message: string }>((resolve) => { resolveDraft = resolve; })),
+    };
+    render(section({ desktopApi: api, thread: { ...thread, gitWorkingState: { ...clean, dirtyFiles: 1 } } }));
+    fireEvent.click(screen.getByRole("button", { name: /Commit & push/ }));
+    const dialog = await screen.findByRole("dialog", { name: "Commit & push" });
+    const message = await within(dialog).findByLabelText("Commit message");
+    fireEvent.change(message, { target: { value: "fix: mine" } });
+    resolveDraft({ ok: true, message: "feat: late draft" });
+    await waitFor(() => expect(within(dialog).queryByText("Drafting…")).toBeNull());
+    expect(message).toHaveValue("fix: mine");
+  });
+
+  it("offers no push without a remote", async () => {
+    const api = commitApi(plan({ remotes: [], defaultRemote: undefined, upstream: undefined }));
+    render(section({ desktopApi: api, thread: { ...thread, gitWorkingState: { ...clean, dirtyFiles: 1 } } }));
+    fireEvent.click(screen.getByRole("button", { name: /Commit & push/ }));
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByText(/no remote to push to/)).toBeVisible();
+    expect(within(dialog).queryByRole("button", { name: "Commit & push" })).toBeNull();
+    expect(within(dialog).getByRole("button", { name: "Close" })).toBeVisible();
+    expect(api.draftThreadCommitMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("warns before pushing straight to the default branch", async () => {
+    const api = commitApi(plan({ branch: "main", changedFiles: 0, upstream: { remote: "origin", branch: "main" } }));
+    render(section({
+      desktopApi: api,
+      thread: { ...thread, gitBranch: "main", gitWorkingState: { ...clean, unpushedCommits: 2 } },
+    }));
+    fireEvent.click(screen.getByRole("button", { name: /^Push/ }));
+    const dialog = await screen.findByRole("dialog", { name: "Push" });
+    expect(await within(dialog).findByText(/main is the default branch/)).toBeVisible();
+    expect(within(dialog).getByRole("button", { name: "Push" })).toBeVisible();
+    expect(within(dialog).queryByLabelText("Commit message")).toBeNull();
+    expect(api.draftThreadCommitMessage).not.toHaveBeenCalled();
+  });
+});

@@ -23,6 +23,7 @@ const FIXED_BOX_PANELS: ReadonlyArray<readonly [string, string]> = [
   [".reference-picker__pop", "Add reference picker"],
   [".branch-picker__menu", "composer branch picker"],
   [".branch-picker--dialog .branch-picker__menu", "handoff dialog branch field"],
+  [".branch-picker__menu--portal", "Details rail branch row"],
   [".review-branch-picker__menu", "review base-branch picker"],
   [".reaction-picker", "message reaction picker"],
 ];
