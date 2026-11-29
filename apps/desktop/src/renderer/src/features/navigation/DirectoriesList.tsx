@@ -1257,7 +1257,8 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       // matching directory exists instead of consuming it as a no-op.
       return;
     }
-    const selectedResource = props.pagedNavigation?.resources.get("selected-context");
+    const selectedResource = props.pagedNavigation?.resources.get("selected-viewer-mount")
+      ?? props.pagedNavigation?.resources.get("selected-context");
     const selectedQuery = selectedResource?.state.request.query;
     const selectedPage = selectedResource?.state.page;
     // Selection and directory ranges hydrate independently. Only the exact

@@ -1,7 +1,11 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
+import { buildThreadIdentityKey, type NavigationQueryPage, type NavigationQueryRequest, type NavigationRow } from "@pwragent/shared/contracts/navigation";
+import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
+import { DirectoriesList as RawDirectoriesList } from "../DirectoriesList";
+import { createNavigationPageState, navigationThreadSelectionKey } from "../../../lib/navigation-query-state";
+import type { NavigationWindowResource } from "../../../lib/navigation-window-queries";
 import { FixtureDirectoriesList as DirectoriesList } from "../../../test/navigation-presentation-fixture";
 import { buildLargeDirectoryFixture } from "./fixtures/directory-performance";
 
@@ -138,4 +142,67 @@ it("revealing a settled thread opens Settled without opening Unpinned", () => {
   );
   expect(onSetDirectorySettledCollapsed).toHaveBeenCalledWith(expect.objectContaining({ key: fixture.directories[0]!.key }), false);
   expect(onSetDirectoryThreadsCollapsed).not.toHaveBeenCalled();
+});
+
+it("prefers selected-viewer-mount over selected-context so revealing a locally pinned remote thread never opens Settled", () => {
+  const fixture = buildLargeDirectoryFixture({
+    pinnedThreadsPerDirectory: 1,
+    unpinnedThreadsPerDirectory: 2,
+    directoryThreadsCollapsed: true,
+  });
+  const directory = { ...fixture.directories[0]!, settledCollapsed: true, settledRootCount: 1, settledThreadCount: 1 };
+  const ref = { backend: "codex" as const, threadId: "remote-pinned", ownerInstanceId: "peer-1" };
+  const federatedRef = buildFederatedThreadRef({ backend: "codex", instanceId: "peer-1", threadId: "remote-pinned" });
+  const selectedKey = navigationThreadSelectionKey(ref);
+  const ownerRow: NavigationRow = {
+    ref, rowRevision: "owner", id: ref.threadId, source: "codex", title: "Remote pinned", titleSource: "explicit",
+    linkedDirectories: [], inbox: { inInbox: false }, ordinaryChildCount: 0, nativeSubAgentGroupPresent: false,
+    queueCount: 0, queueState: "unknown", settledAt: 1_500,
+    federation: { ref: federatedRef, instanceLabel: "Peer 1" },
+  };
+  const viewerRow: NavigationRow = { ...ownerRow, rowRevision: "viewer", pinnedRank: "1024" };
+  const makePage = (row: NavigationRow): NavigationQueryPage => ({
+    protocol: 2, queryKey: "exact", generation: "g", ownerEpoch: "o", countsRevision: "c",
+    coverage: { state: "complete" }, counts: { total: 1, active: 0, unread: 0, review: 0 }, complete: true,
+    entries: [{ row, placement: { kind: "root" }, orderKey: "0" }],
+  });
+  const exactRequest = (inventory: "owner" | "viewer"): NavigationQueryRequest => ({
+    protocol: 2, consumer: "main-sidebar", inventory, pageSize: 100,
+    query: { kind: "exact", identities: [ref], includeAncestry: true, ancestryScope: "directory" },
+  });
+  const resources = new Map<string, NavigationWindowResource>([
+    ["selected-context", { id: "selected-context", loading: false,
+      state: { ...createNavigationPageState(exactRequest("owner")), page: makePage(ownerRow), stale: false } }],
+    ["selected-viewer-mount", { id: "selected-viewer-mount", loading: false,
+      state: { ...createNavigationPageState(exactRequest("viewer")), page: makePage(viewerRow), stale: false } }],
+  ]);
+  const rebaseline = vi.fn(async () => undefined);
+  const onSetDirectorySettledCollapsed = vi.fn(async () => undefined);
+  const onSetDirectoryThreadsCollapsed = vi.fn(async () => undefined);
+  render(
+    <RawDirectoriesList
+      directories={[directory]}
+      pagedNavigation={{
+        resources, presentationReady: true, directories: [], selectedDirectoryKeys: [directory.key], connected: true,
+        selectionAncestry: makePage(viewerRow),
+        invalidate: () => undefined, refresh: async () => undefined, loadMore: async () => undefined,
+        rebaseline, restart: async () => undefined, setVisibleAnchor: () => undefined,
+      }}
+      selectedItemKey={selectedKey}
+      selectedThreadDirectoryKeys={[directory.key]}
+      revealSelectedThreadRequest={1}
+      threads={[viewerRow]}
+      onOpenLaunchpad={async () => undefined}
+      onOpenThreadContextMenu={() => undefined}
+      onReorderThreadPins={async () => undefined}
+      onSelectThread={() => undefined}
+      onSetDirectoryThreadsCollapsed={onSetDirectoryThreadsCollapsed}
+      onSetDirectorySettledCollapsed={onSetDirectorySettledCollapsed}
+      onSetSubthreadsCollapsed={async () => undefined}
+      onUpdateSubthreadOrder={async () => undefined}
+    />,
+  );
+  expect(onSetDirectorySettledCollapsed).not.toHaveBeenCalled();
+  expect(onSetDirectoryThreadsCollapsed).not.toHaveBeenCalled();
+  expect(rebaseline).not.toHaveBeenCalled();
 });
