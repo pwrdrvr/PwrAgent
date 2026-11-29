@@ -42,14 +42,18 @@ permits that exact unverified source, and Settings surfaces that state.
 
 ## Trust Boundary
 
-PwrAgent currently advertises ACP client filesystem and terminal capabilities
-as unsupported and handles only `session/request_permission` on the reverse
-request path. Default Access and Full Access affect that permission flow, but
-they do not turn an external ACP process into a PwrAgent-sandboxed process.
-PwrAgent cannot mediate filesystem, terminal, network, or subprocess behavior
-that an external agent performs internally. Treat installed ACP agents as
-third-party local executables with their own credential and operating-system
-access.
+PwrAgent advertises workspace-contained ACP client filesystem (`fs/read_text_file`,
+`fs/write_text_file`) and bounded client terminal (`terminal/*`) capabilities
+for active threads (and disables them during scratch capability discovery),
+alongside `session/request_permission`, `elicitation/create` (`form` and `url`),
+and optional loopback MCP-over-ACP tunneling (`mcp/{connect,message,disconnect}`).
+Client FS and terminal requests enforce canonical `realpathSync.native` workspace
+containment, byte/path bounds, and operator approval outside Full Access.
+Default Access and Full Access affect those mediated flows, but they do not turn
+an external ACP process into a PwrAgent-sandboxed process. PwrAgent cannot
+mediate filesystem, terminal, network, or subprocess behavior that an external
+agent performs internally. Treat installed ACP agents as third-party local
+executables with their own credential and operating-system access.
 
 ## Runtime State
 

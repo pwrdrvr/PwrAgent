@@ -94,6 +94,7 @@ type AcpStdioConnection = {
   line: AcpLineStdioTransport;
   rpc: JsonRpcConnection;
   ready: Promise<void>;
+  inFlightIdsByMethod: Map<string, JsonRpcId[]>;
 };
 
 export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
@@ -130,13 +131,36 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
     });
     const preservePromptHandoffs = options.launchDescriptor.backendId === "acp:antigravity";
     let responseBarrier: Promise<void> | undefined;
+    const inFlightIdsByMethod = new Map<string, JsonRpcId[]>();
+    const trackFrameId = (event: JsonRpcObserverEvent): void => {
+      const id = event.envelope.id;
+      if (id == null) return;
+      if (event.direction === "outbound" && typeof event.envelope.method === "string") {
+        const queue = inFlightIdsByMethod.get(event.envelope.method) ?? [];
+        queue.push(id);
+        inFlightIdsByMethod.set(event.envelope.method, queue);
+      } else if (
+        event.direction === "inbound"
+        && (Object.hasOwn(event.envelope, "result") || Object.hasOwn(event.envelope, "error"))
+      ) {
+        for (const [methodName, queue] of inFlightIdsByMethod) {
+          const index = queue.indexOf(id);
+          if (index !== -1) {
+            queue.splice(index, 1);
+            if (queue.length === 0) inFlightIdsByMethod.delete(methodName);
+            break;
+          }
+        }
+      }
+    };
     // A response from an asynchronous agent request belongs to the child
     // that sent it, even if a replacement child has already connected.
     const rpc = new JsonRpcConnection(
       line,
       options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
-      (options.observer || preservePromptHandoffs) ? {
+      {
         onMessage: async (event) => {
+          trackFrameId(event);
           if (!preservePromptHandoffs || event.direction !== "inbound") {
             return await line.observe(event);
           }
@@ -162,7 +186,7 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
             });
           }
         },
-      } : undefined,
+      },
       {
         logContext: { backend: options.launchDescriptor.backendId },
         logger: getMainLogger("pwragent:json-rpc"),
@@ -182,7 +206,12 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
       }
       return await this.requestHandler(method, asRecord(params) ?? {}, id);
     });
-    return { line, rpc, ready: Promise.resolve().then(() => rpc.connect()) };
+    return {
+      line,
+      rpc,
+      ready: Promise.resolve().then(() => rpc.connect()),
+      inFlightIdsByMethod,
+    };
   }
 
   private async connectToChild(): Promise<AcpStdioConnection> {
@@ -214,9 +243,27 @@ export class AcpStdioJsonRpcTransport implements AcpJsonRpcTransport {
     params?: Record<string, unknown>,
     timeoutMs?: number,
   ): Promise<unknown> {
-    const { line, rpc } = await this.connectToChild();
+    const { line, rpc, inFlightIdsByMethod } = await this.connectToChild();
     line.assertOpen();
-    return await rpc.request(method, params, timeoutMs);
+    try {
+      return await rpc.request(method, params, timeoutMs);
+    } catch (error) {
+      if (
+        !line.stopped
+        && error instanceof Error
+        && error.message.startsWith("json-rpc timeout:")
+      ) {
+        const queue = inFlightIdsByMethod.get(method);
+        const requestId = queue?.shift();
+        if (queue && queue.length === 0) {
+          inFlightIdsByMethod.delete(method);
+        }
+        if (requestId !== undefined) {
+          void line.notify("$/cancel_request", { requestId }).catch(() => undefined);
+        }
+      }
+      throw error;
+    }
   }
 
   async notify(method: string, params?: Record<string, unknown>): Promise<void> {

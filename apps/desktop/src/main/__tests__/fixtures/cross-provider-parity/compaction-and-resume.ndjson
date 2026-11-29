@@ -1,0 +1,17 @@
+{"provider":"codex","seq":1,"ts":1700000020000,"frame":{"method":"thread/read","threadId":"codex-compaction","result":{"thread":{"id":"codex-compaction","status":{"type":"idle"},"turns":[{"id":"turn-1","status":"completed","items":[{"id":"u-1","type":"userMessage","content":[{"type":"text","text":"Compact and continue"}]},{"id":"c-1","type":"contextCompaction","status":"completed"},{"id":"a-1","type":"agentMessage","text":"Compaction complete."}]}]}}}}
+{"provider":"claude","seq":2,"ts":1700000020000,"frame":{"type":"message","id":"claude-u-1","role":"user","text":"Compact and continue","createdAt":1700000020000,"turn":{"id":"turn-1","status":"in_progress"}}}
+{"provider":"claude","seq":3,"ts":1700000021000,"frame":{"type":"activity","id":"claude-c-1","summary":"Compacted context","status":"completed","createdAt":1700000021000,"turn":{"id":"turn-1","status":"in_progress"},"details":[{"id":"claude-c-1:detail","kind":"read","label":"Older context was summarized","status":"completed"}]}}
+{"provider":"claude","seq":4,"ts":1700000022000,"frame":{"type":"message","id":"claude-a-1","role":"assistant","text":"Compaction complete.","createdAt":1700000022000,"turn":{"id":"turn-1","status":"in_progress"}}}
+{"provider":"claude","seq":5,"ts":1700000023000,"frame":{"type":"pwragent_turn_end","turnId":"turn-1","status":"completed","createdAt":1700000023000}}
+{"provider":"claude","seq":6,"ts":1700000023000,"frame":{"kind":"thread_status","status":"idle"}}
+{"provider":"acp-v1","seq":7,"ts":1700000020000,"frame":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Compact and continue"}}}
+{"provider":"acp-v1","seq":8,"ts":1700000021000,"frame":{"sessionUpdate":"compaction_update","compactionId":"cmp-1","status":"in_progress"}}
+{"provider":"acp-v1","seq":9,"ts":1700000021200,"frame":{"sessionUpdate":"compaction_summary_chunk","compactionId":"cmp-1","content":{"type":"text","text":"Older context was summarized"}}}
+{"provider":"acp-v1","seq":10,"ts":1700000021500,"frame":{"sessionUpdate":"compaction_update","compactionId":"cmp-1","status":"completed"}}
+{"provider":"acp-v1","seq":11,"ts":1700000022000,"frame":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Compaction complete."}}}
+{"provider":"acp-v1","seq":12,"ts":1700000023000,"frame":{"kind":"turn_finished","stopReason":"end_turn"}}
+{"provider":"acp-v2","seq":13,"ts":1700000020000,"frame":{"sessionUpdate":"state_update","state":"running"}}
+{"provider":"acp-v2","seq":14,"ts":1700000020500,"frame":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Compact and continue"}}}
+{"provider":"acp-v2","seq":15,"ts":1700000021000,"frame":{"sessionUpdate":"compaction_update","compactionId":"cmp-v2","status":"completed","summary":[{"type":"text","text":"Older context was summarized"}]}}
+{"provider":"acp-v2","seq":16,"ts":1700000022000,"frame":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Compaction complete."}}}
+{"provider":"acp-v2","seq":17,"ts":1700000023000,"frame":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}

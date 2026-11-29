@@ -78,12 +78,26 @@ export type BackendAcpRuntimeModelState = {
   availableModels: BackendAcpRuntimeModel[];
 };
 
+export type BackendAcpAuthMethod = {
+  id: string;
+  name: string;
+  description?: string;
+  type?: string;
+  args?: string[];
+  env?: Record<string, string>;
+};
+
 export type BackendAcpRuntimeAgentCapabilities = {
   loadSession?: boolean;
   sessionHistoryReplay?: boolean;
   session?: {
+    list?: boolean;
+    resume?: boolean;
     close?: boolean;
+    delete?: boolean;
+    fork?: boolean;
     cancel?: boolean;
+    additionalDirectories?: boolean;
   };
   prompt?: {
     image?: boolean;
@@ -93,7 +107,13 @@ export type BackendAcpRuntimeAgentCapabilities = {
   mcp?: {
     http?: boolean;
     sse?: boolean;
+    acp?: boolean;
+    stdio?: boolean;
   };
+  auth?: {
+    logout?: boolean;
+  };
+  providers?: boolean;
   raw?: unknown;
 };
 
@@ -104,12 +124,14 @@ export type BackendAcpRuntimeCapabilities = {
   checkedAt?: number;
   source?: "initialize" | "session-new" | "session-load" | "local-probe";
   protocolVersion?: number;
+  protocolGeneration?: 1 | 2;
   agentInfo?: {
     name?: string;
     title?: string;
     version?: string;
   };
   agentCapabilities?: BackendAcpRuntimeAgentCapabilities;
+  authMethods?: BackendAcpAuthMethod[];
   configOptions?: BackendAcpRuntimeConfigOption[];
   modes?: BackendAcpRuntimeModeState;
   models?: BackendAcpRuntimeModelState;

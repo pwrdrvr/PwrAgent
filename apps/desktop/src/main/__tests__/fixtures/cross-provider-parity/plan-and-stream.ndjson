@@ -1,0 +1,15 @@
+{"provider":"codex","seq":1,"ts":1700000010000,"frame":{"method":"thread/read","threadId":"codex-plan","result":{"thread":{"id":"codex-plan","status":{"type":"idle"},"turns":[{"id":"turn-1","status":"completed","items":[{"id":"u-1","type":"userMessage","content":[{"type":"text","text":"Plan the rollout"}]},{"id":"p-1","type":"plan","plan":[{"step":"Audit tests","status":"completed"},{"step":"Ship release","status":"pending"}]},{"id":"a-1","type":"agentMessage","text":"Plan ready."}]}]}}}}
+{"provider":"claude","seq":2,"ts":1700000010000,"frame":{"type":"message","id":"claude-u-1","role":"user","text":"Plan the rollout","createdAt":1700000010000,"turn":{"id":"turn-1","status":"in_progress"}}}
+{"provider":"claude","seq":3,"ts":1700000011000,"frame":{"type":"plan","id":"claude-p-1","createdAt":1700000011000,"turn":{"id":"turn-1","status":"in_progress"},"steps":[{"step":"Audit tests","status":"completed"},{"step":"Ship release","status":"pending"}]}}
+{"provider":"claude","seq":4,"ts":1700000012000,"frame":{"type":"message","id":"claude-a-1","role":"assistant","text":"Plan ready.","createdAt":1700000012000,"turn":{"id":"turn-1","status":"in_progress"}}}
+{"provider":"claude","seq":5,"ts":1700000013000,"frame":{"type":"pwragent_turn_end","turnId":"turn-1","status":"completed","createdAt":1700000013000}}
+{"provider":"claude","seq":6,"ts":1700000013000,"frame":{"kind":"thread_status","status":"idle"}}
+{"provider":"acp-v1","seq":7,"ts":1700000010000,"frame":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Plan the rollout"}}}
+{"provider":"acp-v1","seq":8,"ts":1700000011000,"frame":{"sessionUpdate":"plan","steps":[{"step":"Audit tests","status":"completed"},{"step":"Ship release","status":"pending"}]}}
+{"provider":"acp-v1","seq":9,"ts":1700000012000,"frame":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Plan ready."}}}
+{"provider":"acp-v1","seq":10,"ts":1700000013000,"frame":{"kind":"turn_finished","stopReason":"end_turn"}}
+{"provider":"acp-v2","seq":11,"ts":1700000010000,"frame":{"sessionUpdate":"state_update","state":"running"}}
+{"provider":"acp-v2","seq":12,"ts":1700000010500,"frame":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Plan the rollout"}}}
+{"provider":"acp-v2","seq":13,"ts":1700000011000,"frame":{"sessionUpdate":"plan_update","plan":{"type":"items","planId":"main-plan","entries":[{"content":"Audit tests","status":"completed"},{"content":"Ship release","status":"pending"}]}}}
+{"provider":"acp-v2","seq":14,"ts":1700000012000,"frame":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Plan ready."}}}
+{"provider":"acp-v2","seq":15,"ts":1700000013000,"frame":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}

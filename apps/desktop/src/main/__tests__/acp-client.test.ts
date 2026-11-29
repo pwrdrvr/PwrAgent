@@ -1285,21 +1285,46 @@ describe("AcpAgentClient", () => {
       "session/prompt",
     ]);
     expect(transport.requests[0]?.params).toEqual({
-      protocolVersion: 1,
+      protocolVersion: 2,
       clientCapabilities: {
         auth: {
           terminal: false,
         },
         elicitation: {
           form: {},
+          url: {},
         },
         fs: {
-          readTextFile: false,
-          writeTextFile: false,
+          readTextFile: true,
+          writeTextFile: true,
         },
-        terminal: false,
+        terminal: true,
+        session: {
+          compaction: {},
+          notices: {},
+        },
       },
       clientInfo: {
+        name: "pwragent",
+        title: "PwrAgent",
+        version: "0.0.0",
+      },
+      capabilities: {
+        elicitation: {
+          form: {},
+          url: {},
+        },
+        fs: {
+          readTextFile: {},
+          writeTextFile: {},
+        },
+        terminal: {},
+        session: {
+          compaction: {},
+          notices: {},
+        },
+      },
+      info: {
         name: "pwragent",
         title: "PwrAgent",
         version: "0.0.0",

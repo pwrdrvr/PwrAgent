@@ -1,0 +1,19 @@
+{"provider":"codex","seq":1,"ts":1700000001000,"frame":{"method":"thread/read","threadId":"codex-turn-tools","result":{"thread":{"id":"codex-turn-tools","status":{"type":"idle"},"turns":[{"id":"turn-1","status":"completed","items":[{"id":"u-1","type":"userMessage","content":[{"type":"text","text":"Check the package manifest"}]},{"id":"cmd-1","type":"commandExecution","command":"cat package.json","status":"completed","aggregatedOutput":"{\"name\":\"demo\"}"},{"id":"a-1","type":"agentMessage","text":"The package is named demo."}]}]}}}}
+{"provider":"claude","seq":2,"ts":1700000001000,"frame":{"type":"message","id":"claude-u-1","role":"user","text":"Check the package manifest","createdAt":1700000001000,"turn":{"id":"turn-1","status":"in_progress"}}}
+{"provider":"claude","seq":3,"ts":1700000002000,"frame":{"type":"activity","id":"claude-cmd-1","summary":"cat package.json","status":"completed","createdAt":1700000002000,"turn":{"id":"turn-1","status":"in_progress"},"details":[{"id":"claude-cmd-1:detail","kind":"command","label":"cat package.json","command":{"displayCommand":"cat package.json","rawCommand":"cat package.json","output":"{\"name\":\"demo\"}"},"status":"completed"}]}}
+{"provider":"claude","seq":4,"ts":1700000003000,"frame":{"type":"message","id":"claude-a-1","role":"assistant","text":"The package is named demo.","createdAt":1700000003000,"turn":{"id":"turn-1","status":"in_progress"}}}
+{"provider":"claude","seq":5,"ts":1700000004000,"frame":{"type":"pwragent_turn_end","turnId":"turn-1","status":"completed","createdAt":1700000004000}}
+{"provider":"claude","seq":6,"ts":1700000004000,"frame":{"kind":"thread_status","status":"idle"}}
+{"provider":"acp-v1","seq":7,"ts":1700000001000,"frame":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Check the package manifest"}}}
+{"provider":"acp-v1","seq":8,"ts":1700000002000,"frame":{"sessionUpdate":"tool_call","toolCallId":"tc-1","kind":"execute","title":"cat package.json","status":"in_progress","rawInput":{"command":"cat package.json"}}}
+{"provider":"acp-v1","seq":9,"ts":1700000002500,"frame":{"sessionUpdate":"tool_call_update","toolCallId":"tc-1","status":"completed","rawOutput":{"output":"{\"name\":\"demo\"}"}}}
+{"provider":"acp-v1","seq":10,"ts":1700000003000,"frame":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"The package is named "}}}
+{"provider":"acp-v1","seq":11,"ts":1700000003500,"frame":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"demo."}}}
+{"provider":"acp-v1","seq":12,"ts":1700000004000,"frame":{"kind":"turn_finished","stopReason":"end_turn"}}
+{"provider":"acp-v2","seq":13,"ts":1700000001000,"frame":{"sessionUpdate":"state_update","state":"running"}}
+{"provider":"acp-v2","seq":14,"ts":1700000001100,"frame":{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Check the package manifest"}}}
+{"provider":"acp-v2","seq":15,"ts":1700000002000,"frame":{"sessionUpdate":"tool_call","toolCallId":"tc-v2-1","kind":"execute","title":"cat package.json","status":"in_progress"}}
+{"provider":"acp-v2","seq":16,"ts":1700000002200,"frame":{"sessionUpdate":"tool_call_content_chunk","toolCallId":"tc-v2-1","content":{"type":"text","text":"{\"name\":\"demo\"}"}}}
+{"provider":"acp-v2","seq":17,"ts":1700000002500,"frame":{"sessionUpdate":"tool_call_update","toolCallId":"tc-v2-1","status":"completed"}}
+{"provider":"acp-v2","seq":18,"ts":1700000003000,"frame":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"The package is named demo."}}}
+{"provider":"acp-v2","seq":19,"ts":1700000004000,"frame":{"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}}
