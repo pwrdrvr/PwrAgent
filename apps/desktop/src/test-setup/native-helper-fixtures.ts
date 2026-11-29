@@ -24,7 +24,7 @@ const consumers = {
     "checkout-hibernation.test.ts",
     "factory-publication.test.ts",
     "git-command-contract.test.ts",
-    "git-head-branch-environment.property.test.ts",
+    "git-runtime.test.ts",
     "git-working-state-service.test.ts",
     "git-workspace-handoff-service.test.ts",
     "maintenance-workspace-git.property.test.ts",

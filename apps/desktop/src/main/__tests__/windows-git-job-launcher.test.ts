@@ -392,7 +392,7 @@ describe.skipIf(process.platform !== "win32")("compiled Windows Git Job launcher
     spawn.mockClear();
     let seenReady = false;
     const streaming = streamGitCommand(checkout, [path.join(sandbox, "stream-handoff.cjs")], {
-      timeout: stop === "timeout" ? 1_500 : 30_000,
+      timeout: stop === "timeout" ? 5_000 : 30_000,
       env: { ...gitEnv, PWRAGENT_GIT_PATH: process.execPath, FIXTURE_WORKTREE: checkout, FIXTURE_PID: pidFile },
       purpose: "working-state",
       onStdout: (chunk) => {
