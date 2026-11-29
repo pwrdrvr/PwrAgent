@@ -1,4 +1,5 @@
 import "@testing-library/jest-dom/vitest";
+import axe from "axe-core";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -50,7 +51,7 @@ describe("LaunchpadMachineChip", () => {
     expect(menu.style.right).toBe(`${window.innerWidth - 900}px`);
   });
 
-  it("names a thread's machine by its short label", () => {
+  it("names a thread's machine by its short label", async () => {
     render(
       <FixedMachineChip
         machine={{ label: "Studio Mac / default", shortLabel: "Studio", instanceId: "studio", remote: true }}
@@ -60,6 +61,12 @@ describe("LaunchpadMachineChip", () => {
     expect(chip).toHaveTextContent("Studio");
     expect(chip).toHaveAttribute("title", "Studio Mac / default");
     expect(chip).toHaveAttribute("data-remote", "true");
+    const results = await axe.run(chip, {
+      runOnly: ["aria-prohibited-attr", "aria-allowed-role"],
+    });
+    expect(results.violations).toEqual([]);
+    expect(results.incomplete).toEqual([]);
+    expect(screen.getByRole("group", { name: "Runs on Studio" })).toBe(chip);
   });
 
   it("names this machine and stays neutral while the launchpad is local", () => {

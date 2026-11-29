@@ -14035,6 +14035,7 @@ function useComposerController(props: ComposerProps) {
       {pendingSteer ? (
         <div
           className="composer__queued composer__queued--steer"
+          role="group"
           aria-label="Pending steer message"
         >
           <div className="composer__queued-copy">
@@ -14094,6 +14095,7 @@ function useComposerController(props: ComposerProps) {
       {queuedPermissionLabel ? (
         <div
           className="composer__queued composer__queued--permissions"
+          role="group"
           aria-label="Queued permissions change"
         >
           <div className="composer__queued-copy">
@@ -14131,6 +14133,7 @@ function useComposerController(props: ComposerProps) {
       {prAutoDispatchPending ? (
         <div
           className="composer__queued composer__queued--scheduled"
+          role="group"
           aria-label="Scheduled PR auto-fix"
         >
           <div className="composer__queued-copy">
@@ -14248,6 +14251,7 @@ function useComposerController(props: ComposerProps) {
             data-queued-reorder-id={queued.id}
             onKeyDown={(event) => queuedReorder.onKeyDown(event, queued.id)}
             onPointerDown={(event) => queuedReorder.onPointerDown(event, queued.id)}
+            role="group"
             aria-label={
               queued.paused && queued.holdReason
                 ? index === 0
@@ -14554,6 +14558,7 @@ function useComposerController(props: ComposerProps) {
       hasVisibleAttachments ? (
         <div
           className="composer__attachments"
+          role="group"
           aria-label={
             visibleFileAttachments.length > 0 || pdfPreviewReferences.length > 0
               ? "Attachments"
@@ -16753,7 +16758,7 @@ function useComposerController(props: ComposerProps) {
             // A thread's pill never names its provider, and without a model
             // list the pill (if any) holds only effort, so the provider
             // stays as a plain fact.
-            <span className="composer__fixed-value" aria-label="Provider">
+            <span className="composer__fixed-value">
               {formatOwnerProviderLabel(props.thread.source, props.thread.model, props.backends)}
             </span>
           ) : null}
@@ -17092,7 +17097,7 @@ function useComposerController(props: ComposerProps) {
    */
   function renderComposerDirectoryReferences(): ReactNode {
     return referencedDirectories.length > 0 ? (
-      <div className="composer__directory-references" aria-label="Referenced folders">
+      <div className="composer__directory-references" role="group" aria-label="Referenced folders">
         {referencedDirectories.map((directory) => (
           <span
             key={directory.key}
@@ -17138,6 +17143,7 @@ function useComposerController(props: ComposerProps) {
         data-folded-tiers={hasSetup ? composerRowFold.foldedTierCount : undefined}
         data-overflowing={hasSetup && composerRowFold.overflows ? "" : undefined}
         ref={hasSetup ? composerRowFold.rowRef : undefined}
+        role={hasSetup ? "group" : undefined}
         aria-label={
           props.launchpad
             ? "New thread settings"
@@ -17148,7 +17154,7 @@ function useComposerController(props: ComposerProps) {
       >
         {renderComposerToolbar()}
         {hasApplicationActions ? (
-          <div className="composer__application-actions" aria-label="Composer tools" data-composer-row-group="">
+          <div className="composer__application-actions" role="group" aria-label="Composer tools" data-composer-row-group="">
             <fieldset
               className="composer__pending-controls composer__pending-controls--dim"
               disabled={preparingSend}
@@ -18174,6 +18180,7 @@ function ComposerUnavailableRow({
         "composer__queued--unavailable",
         unavailableReason ? "composer__queued--failed" : "",
       ].filter(Boolean).join(" ")}
+      role="group"
       aria-label={label}
     >
       <div className="composer__queued-copy">
@@ -18218,6 +18225,7 @@ function ComposerQueuedAgentRow({
   return (
     <div
       className="composer__queued composer__queued--permissions"
+      role="group"
       aria-label="Queued Agent change"
     >
       <div className="composer__queued-copy">

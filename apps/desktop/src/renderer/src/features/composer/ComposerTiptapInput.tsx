@@ -309,6 +309,7 @@ const SkillMention = Mention.extend({
           ...(path ? { "data-skill-path": path } : {}),
           ...(node.attrs.description ? { "data-skill-description": node.attrs.description } : {}),
           tabindex: "0",
+          role: "group",
           "aria-label": `Pull request ${label}`,
         },
         ["span", { class: "pr-chip__dot", "aria-hidden": "true" }],
