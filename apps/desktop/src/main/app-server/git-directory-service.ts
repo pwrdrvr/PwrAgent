@@ -1431,10 +1431,10 @@ export class GitDirectoryService {
   // Stack callers hold the clone's worktree mutation lock and the operation
   // journal lock across reservation, checkout creation and provider admission.
   async reserveStackWorktree(params: {
-    cwd: string; commonDir: string; backend: AppServerBackendKind; branch: string; tip: string;
+    cwd: string; commonDir: string; backend: AppServerBackendKind; branch: string; tip: string; runGit?: GitCommandRunner;
   }): Promise<StackWorktreeReservation> {
-    const { cwd, commonDir, backend, branch, tip } = params;
-    const [primary] = await readWorktreeEntries({ repoRoot: cwd, runGit: this.runGitCommand, gitEnv: this.gitEnv });
+    const { cwd, commonDir, backend, branch, tip, runGit = this.runGitCommand } = params;
+    const [primary] = await readWorktreeEntries({ repoRoot: cwd, runGit, gitEnv: this.gitEnv });
     const repoRoot = primary?.path;
     if (!repoRoot) throw new Error("Cannot locate the primary checkout for the stack worktree.");
     const allocated = await computeWorktreePath({
@@ -1454,10 +1454,11 @@ export class GitDirectoryService {
   }
 
   async prepareStackWorktree(cwd: string, reservation: StackWorktreeReservation, options: {
-    create: boolean; ownerThreadId?: string; onAddFailed?: () => Promise<void>;
+    create: boolean; ownerThreadId?: string; onAddFailed?: () => Promise<void>; runGit?: GitCommandRunner;
   }): Promise<Required<Pick<PreparedLaunchpadWorkspace, "cwd" | "repositoryPath" | "workMode">>> {
     const { path: checkout, commonDir, branch, tip, directory } = reservation;
-    const git = (at: string, args: string[]) => this.runGitCommand(at, args, this.gitEnv);
+    const runGit = options.runGit ?? this.runGitCommand;
+    const git = (at: string, args: string[]) => runGit(at, args, this.gitEnv);
     const verifyClone = async (at: string) => path.relative(commonDir,
       await realpath((await git(at, ["rev-parse", "--path-format=absolute", "--git-common-dir"])).trim())) === "";
     const refused = () => new Error(`Cannot verify the reserved stack worktree at ${checkout}. Its files were kept.`);
@@ -1468,10 +1469,11 @@ export class GitDirectoryService {
     };
     if (!path.isAbsolute(checkout) || !await directoryMatches() || !await verifyClone(cwd)) throw refused();
 
-    const readEntries = () => readWorktreeEntries({ repoRoot: cwd, runGit: this.runGitCommand, gitEnv: this.gitEnv });
+    const readEntries = () => readWorktreeEntries({ repoRoot: cwd, runGit, gitEnv: this.gitEnv });
     let entries = await readEntries();
     const repoRoot = entries[0]?.path;
     if (!repoRoot || path.relative(repoRoot, checkout) === "") throw refused();
+    const repositoryGit = (args: string[]) => git(options.runGit ? cwd : repoRoot, args);
     const branchRef = `refs/heads/${branch}`;
     if ((await git(cwd, ["rev-parse", "--verify", branchRef])).trim() !== tip) throw refused();
     const pointer = path.join(checkout, ".git");
@@ -1482,7 +1484,7 @@ export class GitDirectoryService {
       // Never detach another checkout or force-remove a partial checkout. Git
       // can finish the add before the host sees its result (e.g. a checkout hook).
       try {
-        await addManagedWorktree({ repoRoot, worktreePath: checkout, addArgs: ["--", checkout, branch], git: (args) => git(repoRoot, args) });
+        await addManagedWorktree({ repoRoot, worktreePath: checkout, addArgs: ["--", checkout, branch], git: repositoryGit });
       } catch (error) {
         // A failing post-checkout hook can leave a valid-looking checkout.
         if (await statIfPresent(pointer)) await options.onAddFailed?.();
@@ -1503,7 +1505,7 @@ export class GitDirectoryService {
     if (!await matchesStackWorktreeOwner(ownerFile, options.ownerThreadId)) throw refused();
     // A crash can leave Git's checkout in place before the managed add locks
     // it against pruning on removal of an external drive.
-    if (options.create && !added) await lockExternallyAddedWorktree({ repoRoot, worktreePath: checkout, git: (args) => git(repoRoot, args) });
+    if (options.create && !added) await lockExternallyAddedWorktree({ repoRoot, worktreePath: checkout, git: repositoryGit });
     return { cwd: toForwardSlashes(checkout), repositoryPath: toForwardSlashes(repoRoot), workMode: "worktree" };
   }
 

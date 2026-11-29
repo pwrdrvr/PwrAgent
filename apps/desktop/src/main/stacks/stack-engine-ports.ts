@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, open, rename, unlink } from "node:fs/promises";
-import { join } from "node:path";
+import { lstat, open, realpath, rename, unlink } from "node:fs/promises";
+import { isAbsolute, join, relative } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import {
@@ -43,17 +43,54 @@ async function exists(filename: string): Promise<boolean> {
   });
 }
 
+async function runStackGit(cwd: string, args: string[], input?: string, env?: NodeJS.ProcessEnv) {
+  try {
+    return { ...(await runGitCommand(cwd, args, { input, env })), exitCode: 0 };
+  } catch (error) {
+    const failure = error as { code?: unknown; stdout?: string; stderr?: string };
+    if (typeof failure.code !== "number") throw error;
+    return { stdout: failure.stdout ?? "", stderr: failure.stderr ?? "", exitCode: failure.code };
+  }
+}
+
 export const stackGitRunner: GitRunner = {
-  async run(cwd, args, opts) {
-    try {
-      return { ...(await runGitCommand(cwd, args, { input: opts?.stdin })), exitCode: 0 };
-    } catch (error) {
-      const failure = error as { code?: unknown; stdout?: string; stderr?: string };
-      if (typeof failure.code !== "number") throw error;
-      return { stdout: failure.stdout ?? "", stderr: failure.stderr ?? "", exitCode: failure.code };
-    }
-  },
+  run: (cwd, args, opts) => runStackGit(cwd, args, opts?.stdin),
 };
+
+/** Run recovery Git against the same repository as the journal and lock. */
+export function stackRecoveryGitRunner(commonDir: string): GitRunner {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (/^GIT_(?:DIR|COMMON_DIR|WORK_TREE|INDEX_FILE|IMPLICIT_WORK_TREE)$/i.test(key)) delete env[key];
+  }
+  const boundEnv = { ...env, GIT_COMMON_DIR: commonDir };
+  return {
+    async run(cwd, args, opts) {
+      if (cwd === commonDir) {
+        // Bind the repository at launch. A wrapper can change -C between
+        // commands, even after a successful rev-parse under the lock.
+        return await runStackGit(commonDir, [`--git-dir=${commonDir}`, ...args], opts?.stdin, boundEnv);
+      }
+      const root = await realpath(cwd);
+      const { stdout } = await runGitCommand(root, [
+        "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir",
+      ], { env });
+      const fields = (process.platform === "win32" ? stdout.replace(/\r\n/g, "\n") : stdout).replace(/\n$/, "").split("\n");
+      const [observedRoot, gitDir, observedCommon] = fields;
+      const changed = () => new StackCatalogError("stale_plan", `Cannot verify the recovery worktree at ${cwd} in ${commonDir}.`);
+      if (fields.length !== 3 || !observedRoot || !gitDir || !observedCommon || !fields.every(isAbsolute)) throw changed();
+      const [physicalRoot, physicalGitDir, physicalCommon] = await Promise.all([
+        realpath(observedRoot), realpath(gitDir), realpath(observedCommon),
+      ]);
+      if (relative(root, physicalRoot) !== "" || relative(commonDir, physicalCommon) !== "") throw changed();
+      // Keep the individual worktree's HEAD and index, with its shared
+      // refs pinned to the locked clone for the actual command as well.
+      return await runStackGit(commonDir, [
+        "-C", root, `--git-dir=${physicalGitDir}`, `--work-tree=${root}`, ...args,
+      ], opts?.stdin, boundEnv);
+    },
+  };
+}
 
 export class StackCatalogError extends Error {
   constructor(readonly code: "gh_stack_busy" | "stale_plan", message: string) {

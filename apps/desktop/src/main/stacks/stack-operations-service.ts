@@ -12,7 +12,7 @@ import { stackLayerBinding, type StackSummary } from "@pwragent/shared/stacks/st
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { readForgeRepositoryRemotes } from "../pr-status/git-remote";
 import { getDesktopOverlayStore } from "../storage/desktop-overlay-store";
-import { GhStackCatalogStore, STACK_OPERATION_JOURNAL, stackGitRunner, type RuntimeJournal, type StackProvisioning } from "./stack-engine-ports";
+import { GhStackCatalogStore, STACK_OPERATION_JOURNAL, stackGitRunner, stackRecoveryGitRunner, type RuntimeJournal, type StackProvisioning } from "./stack-engine-ports";
 import { PR_METADATA_PRIORITY } from "../pr-status/pr-metadata-process";
 import { readStackClones, StackReadObservation } from "./stack-reader";
 import { applyStackLayerEdits, captureStackLayerEdits } from "../app-server/git-workspace-handoff-service";
@@ -308,11 +308,11 @@ export class StackOperationsService {
           const notification: StackNotification = { opId, actor, kind: operation.kind, operation,
             participants: owners, steps: plan.steps, moves: plan.moves };
           const carried = { branch: branch.branch, tip: previous };
-          const receipt = await this.runJournalled(clone, registry, store, engine, git, {
+          const receipt = await this.runJournalled(clone, registry, store, git, {
             beforeTransaction: async () => { await request.readGate(); signal?.throwIfAborted(); },
             prepareReceipt: (receipt) => prepareStackPublishReceipt(git, receipt, carried),
           }, notification, (journal) => engine.apply(plan, opId, Date.now(), journal));
-          await this.completeUnderWorktreeLock(clone, registry, store, git, notification);
+          await this.completeUnderWorktreeLock(clone, registry, store, notification);
           head = receipt.moves.find((move) => move.branch === branch.branch)?.next ?? tip;
         }
 
@@ -401,11 +401,11 @@ export class StackOperationsService {
       exclusive: (fn) => registry.withStackWorktreeMutation(clone.commonDir, fn),
       requestWork: (actor, owner, prompt, key, signal) => registry.requestStackLayerWork(actor, owner, prompt, key, signal),
       interrupt: (thread, opId) => registry.interruptStackLayer(thread, opId),
-      complete: (_receipt, notification) => this.complete(clone, registry, store, git, notification),
-      abandon: (actor, opId) => this.abandonProvisioning(clone, registry, store, git, actor, opId),
-      apply: (plan, id, now, hooks, notification) => this.runJournalled(clone, registry, store, engine, git, hooks, notification,
+      complete: (_receipt, notification) => this.complete(clone, registry, store, notification),
+      abandon: (actor, opId) => this.abandonProvisioning(clone, registry, store, actor, opId),
+      apply: (plan, id, now, hooks, notification) => this.runJournalled(clone, registry, store, git, hooks, notification,
         (journal) => engine.apply(plan, id, now, journal)),
-      undo: (id, hooks, notification) => this.runJournalled(clone, registry, store, engine, git, hooks, notification,
+      undo: (id, hooks, notification) => this.runJournalled(clone, registry, store, git, hooks, notification,
         (journal) => engine.undo(id, journal)),
       receipt: async (id) => {
         if (!/^[a-z0-9-]{1,80}$/.test(id)) throw new StackOperationError("invalid_arguments", "Use the operation ID returned by apply_stack_operation.");
@@ -417,13 +417,13 @@ export class StackOperationsService {
   }
 
   private complete(clone: { cwd: string; commonDir: string }, registry: DesktopBackendRegistry, store: GhStackCatalogStore,
-    git: StackGit, notification: StackNotification): Promise<StackThreadRef | undefined> {
+    notification: StackNotification): Promise<StackThreadRef | undefined> {
     const abandoning = this.abandoning.get(clone.commonDir);
-    if (abandoning) return abandoning.then(() => this.complete(clone, registry, store, git, notification));
+    if (abandoning) return abandoning.then(() => this.complete(clone, registry, store, notification));
     const active = this.finishing.get(clone.commonDir);
     if (active) return active;
     const work = registry.withStackWorktreeMutation(clone.commonDir, () =>
-      this.completeUnderWorktreeLock(clone, registry, store, git, notification))
+      this.completeUnderWorktreeLock(clone, registry, store, notification))
       .finally(() => { this.finishing.delete(clone.commonDir); });
     this.finishing.set(clone.commonDir, work);
     return work;
@@ -432,10 +432,11 @@ export class StackOperationsService {
   // A publish keeps the worktree lock through its remote lease. The normal
   // coordinator acquires that lock for the completion phase separately.
   private async completeUnderWorktreeLock(clone: { cwd: string; commonDir: string }, registry: DesktopBackendRegistry,
-    store: GhStackCatalogStore, git: StackGit, notification: StackNotification): Promise<StackThreadRef | undefined> {
+    store: GhStackCatalogStore, notification: StackNotification): Promise<StackThreadRef | undefined> {
     let child: StackThreadRef | undefined;
     let found = false;
     await store.recover(clone.commonDir, async (entry) => {
+      const git = new StackGit(stackRecoveryGitRunner(clone.commonDir), clone.commonDir);
       if (!entry.committed || entry.notification.opId !== notification.opId) {
         throw new StackOperationError("gh_stack_busy", "Another stack operation owns this journal.");
       }
@@ -454,7 +455,7 @@ export class StackOperationsService {
   }
 
   private async abandonProvisioning(clone: { commonDir: string }, registry: DesktopBackendRegistry,
-    store: GhStackCatalogStore, git: StackGit, actor: StackThreadRef, opId: string): Promise<boolean> {
+    store: GhStackCatalogStore, actor: StackThreadRef, opId: string): Promise<boolean> {
     if (this.finishing.has(clone.commonDir) || this.abandoning.has(clone.commonDir)) {
       throw new StackOperationError("gh_stack_busy", "Stack completion is already running.");
     }
@@ -463,6 +464,7 @@ export class StackOperationsService {
       const { notification, receipt } = entry;
       if (!entry.committed || notification.kind !== "add_branch" || !notification.options?.newThread
         || notification.opId !== opId || notification.actor.backend !== actor.backend || notification.actor.threadId !== actor.threadId) return "retain";
+      const git = new StackGit(stackRecoveryGitRunner(clone.commonDir), clone.commonDir);
       if (!registry.hasStackNotice(actor, opId)) {
         notification.provisioningAbandoned = true;
         await store.markJournalCommitted(clone.commonDir, entry, notification);
@@ -532,10 +534,11 @@ export class StackOperationsService {
       || state.worktree.branch !== move.branch || state.worktree.tip !== move.next)) {
       throw new StackOperationError("stale_plan", "The reserved worktree no longer matches the stack operation.");
     }
+    const runGit = (cwd: string, args: string[]) => git.output(args, undefined, cwd);
     const inspectAccepted = async (accepted: Extract<StackProvisioning, { stage: "accepted" }>) => {
       const { child, worktree, codex } = accepted;
       if (child.backend !== backend || !child.threadId) return "unverified";
-      await registry.prepareStackWorktree(clone.cwd, worktree, { create: false, ownerThreadId: backend === "codex" ? child.threadId : undefined });
+      await registry.prepareStackWorktree(git.cwd, worktree, { create: false, ownerThreadId: backend === "codex" ? child.threadId : undefined, runGit });
       if (await assertOwner(child)) return "present";
       if (backend !== "codex") return "unverified";
       // A live owner may still have the child in an older App Server
@@ -550,7 +553,7 @@ export class StackOperationsService {
       if (observed === "missing" && !(await storage.getThreadMetadata(state.child))?.parent) {
         // A previously registered child (including a marker installed before
         // the parent write) cannot be replaced by this operation.
-        await registry.prepareStackWorktree(clone.cwd, state.worktree, { create: false });
+        await registry.prepareStackWorktree(git.cwd, state.worktree, { create: false, runGit });
         const reserved = { stage: "reserved" as const, worktree: state.worktree, lead: parent };
         await checkpoint(reserved);
         state = reserved;
@@ -570,12 +573,12 @@ export class StackOperationsService {
           stackWorktree: {
             prepare: async () => {
               if (!reservation) {
-                reservation = await registry.reserveStackWorktree({ ...clone, backend, branch: move.branch, tip });
+                reservation = await registry.reserveStackWorktree({ cwd: git.cwd, commonDir: clone.commonDir, backend, branch: move.branch, tip, runGit });
                 await checkpoint({ stage: "reserved", worktree: reservation, lead: parent });
               }
               const worktree = reservation;
-              const workspace = await registry.prepareStackWorktree(clone.cwd, worktree, {
-                create: true,
+              const workspace = await registry.prepareStackWorktree(git.cwd, worktree, {
+                create: true, runGit,
                 onAddFailed: () => checkpoint({ stage: "checkout_failed", worktree, lead: parent }),
               });
               await assertOwner();
@@ -584,7 +587,7 @@ export class StackOperationsService {
             },
             admit: async (submit) => {
               if (!reservation) throw new Error("The stack worktree was not prepared.");
-              await registry.prepareStackWorktree(clone.cwd, reservation, { create: false });
+              await registry.prepareStackWorktree(git.cwd, reservation, { create: false, runGit });
               await assertOwner();
               await checkpoint({ stage: "admitting", worktree: reservation, lead: parent });
               const worktree = reservation;
@@ -721,7 +724,6 @@ export class StackOperationsService {
     clone: { cwd: string; commonDir: string },
     registry: DesktopBackendRegistry,
     store: GhStackCatalogStore,
-    engine: StackEngine,
     git: StackGit,
     hooks: ApplyHooks,
     notification: StackNotification,
@@ -762,10 +764,13 @@ export class StackOperationsService {
         let recovered: StackReceipt | undefined;
         await store.recover(clone.commonDir, async (entry) => {
           if (entry.notification.opId !== notification.opId) throw error;
+          const runner = stackRecoveryGitRunner(clone.commonDir);
+          const recoveryGit = new StackGit(runner, clone.commonDir);
+          const engine = new StackEngine(runner, store, clone.commonDir, clone.commonDir);
           const finish = async (outcome: "committed" | "aborted", receipt: StackReceipt) => {
-            if (outcome === "aborted") return await this.releaseCarry(git, notification);
+            if (outcome === "aborted") return await this.releaseCarry(recoveryGit, notification);
             if (!entry.committed) await store.markJournalCommitted(clone.commonDir, entry, notification);
-            await this.notify(clone.commonDir, registry, git, receipt, notification);
+            await this.notify(clone.commonDir, registry, recoveryGit, receipt, notification);
             if (notification.kind === "undo") await registry.publishStackCompletion(notification.actor, notification.opId, notification.kind);
             recovered = receipt;
           };
@@ -779,11 +784,9 @@ export class StackOperationsService {
     }
   }
 
-  private async recoverClone(clone: { cwd: string; commonDir: string }, registry: DesktopBackendRegistry, actor?: StackThreadRef, opId?: string): Promise<void> {
+  private async recoverClone(clone: { root: string; commonDir: string }, registry: DesktopBackendRegistry, actor?: StackThreadRef, opId?: string): Promise<void> {
     const store = new GhStackCatalogStore();
     if (!await store.hasJournal(clone.commonDir)) return;
-    const git = new StackGit(stackGitRunner, clone.cwd);
-    const engine = new StackEngine(stackGitRunner, store, clone.cwd, clone.commonDir);
     let pending: StackNotification | undefined;
     await registry.withStackWorktreeMutation(clone.commonDir, () => store.recover(clone.commonDir, async (entry) => {
       const release: Array<() => void> = [];
@@ -791,6 +794,9 @@ export class StackOperationsService {
         const { receipt, direction, notification } = entry;
         if (opId && (notification.opId !== opId || notification.actor.backend !== actor?.backend
           || notification.actor.threadId !== actor.threadId)) return "retain";
+        const runner = stackRecoveryGitRunner(clone.commonDir);
+        const git = new StackGit(runner, clone.commonDir);
+        const engine = new StackEngine(runner, store, clone.commonDir, clone.commonDir);
         if (entry.committed) {
           await this.notify(clone.commonDir, registry, git, receipt, notification);
           if (notification.kind === "undo") {
@@ -822,7 +828,7 @@ export class StackOperationsService {
         for (const unlock of release.reverse()) unlock();
       }
     }));
-    if (pending) await this.complete(clone, registry, store, git, pending);
+    if (pending) await this.complete({ commonDir: clone.commonDir, cwd: clone.root }, registry, store, pending);
   }
 
   private async participants(git: StackGit, moves: readonly RefMove[], catalog: GhStackCatalog, registry: DesktopBackendRegistry,
