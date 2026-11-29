@@ -291,7 +291,10 @@ export class MessagingController {
   private readonly queuedTurnActions = new Set<Promise<void>>();
   private readonly interactionMapper: MessagingInteractionMapper;
   private readonly turns: MessagingTurns;
-  private readonly contextUsageSummariesByThreadKey = new Map<string, string>();
+  private readonly contextUsageSummariesByThreadKey = new Map<
+    string,
+    ThreadContextUsageCacheEntry
+  >();
   private readonly typingActivityLastSignaledAt = new Map<string, number>();
   private readonly preparingTurnActivity = new Map<string, {
     attempts: Set<symbol>;
@@ -3122,15 +3125,15 @@ export class MessagingController {
     if (typeof params.threadId !== "string") {
       return;
     }
-    const summary = contextUsageSummaryFromValue(
+    const incoming = extractContextUsageParts(
       event.notification.method === "thread/contextWindow/updated"
         ? event.notification.params
         : params.tokenUsage,
     );
-    if (!summary) {
+    if (!incoming) {
       return;
     }
-    this.contextUsageSummariesByThreadKey.set(
+    const threadKey =
       event.federationTarget?.scope === "remote"
         ? federatedThreadIdentityKey(
             buildFederatedThreadRef({
@@ -3139,17 +3142,27 @@ export class MessagingController {
               threadId: params.threadId,
             }),
           )
-        : buildThreadIdentityKey(event.backend, params.threadId),
-      summary,
-    );
+        : buildThreadIdentityKey(event.backend, params.threadId);
+    const previous = this.contextUsageSummariesByThreadKey.get(threadKey);
+    const merged: ThreadContextUsageCacheEntry = incoming.explicitSummary
+      ? { explicitSummary: incoming.explicitSummary }
+      : {
+          contextWindowLabel:
+            incoming.contextWindowLabel ?? previous?.contextWindowLabel,
+          tokenUsageLabel:
+            incoming.tokenUsageLabel ?? previous?.tokenUsageLabel,
+          costLabel: incoming.costLabel ?? previous?.costLabel,
+        };
+    this.contextUsageSummariesByThreadKey.set(threadKey, merged);
   }
 
   private contextUsageSummaryForBinding(
     binding: MessagingBindingRecord,
   ): string | undefined {
-    return this.contextUsageSummariesByThreadKey.get(
+    const cached = this.contextUsageSummariesByThreadKey.get(
       this.threadKeyForBinding(binding),
     );
+    return cached ? formatContextUsageSummary(cached) : undefined;
   }
 
   private async deliverInvalidStatusSelection(
@@ -4901,66 +4914,102 @@ export class MessagingController {
 
 export { isMessagingInteractivePendingRequest };
 
-export function contextUsageSummaryFromValue(value: unknown): string | undefined {
+type ThreadContextUsageCacheEntry = {
+  explicitSummary?: string;
+  contextWindowLabel?: string;
+  tokenUsageLabel?: string;
+  costLabel?: string;
+};
+
+function extractContextUsageParts(
+  value: unknown,
+): ThreadContextUsageCacheEntry | undefined {
   const explicitSummary = findStringField(value, "summary");
   if (explicitSummary) {
-    return explicitSummary;
+    return { explicitSummary };
   }
 
   const costLabel = formatReportedUsageCost(value);
-  const usage = findTokenUsageRecord(value);
-  if (!usage) {
-    const root = asPlainRecord(value);
-    const usedTokens = root ? readNumberField(root, "usedTokens", "used_tokens") : undefined;
-    const modelContextWindow = root
-      ? readNumberField(root, "modelContextWindow", "model_context_window")
+  const root = asPlainRecord(value);
+  const usedTokens = root ? readNumberField(root, "usedTokens", "used_tokens") : undefined;
+  const modelContextWindow = root
+    ? readNumberField(root, "modelContextWindow", "model_context_window")
+    : undefined;
+  const contextWindowLabel =
+    usedTokens !== undefined
+    && usedTokens >= 0
+    && modelContextWindow !== undefined
+    && modelContextWindow > 0
+      ? `Context: ${formatContextUsageNumber(usedTokens)} / ${formatContextUsageNumber(modelContextWindow)} (${Math.round(
+          Math.max(0, Math.min(100, (usedTokens / modelContextWindow) * 100)),
+        )}%)`
       : undefined;
-    if (
-      usedTokens !== undefined
-      && usedTokens >= 0
-      && modelContextWindow !== undefined
-      && modelContextWindow > 0
-    ) {
-      const percent = Math.round(
-        Math.max(0, Math.min(100, (usedTokens / modelContextWindow) * 100)),
-      );
-      return [
-        `Context: ${formatContextUsageNumber(usedTokens)} / ${formatContextUsageNumber(modelContextWindow)} (${percent}%)`,
-        ...(costLabel ? [costLabel] : []),
-      ].join(" · ");
-    }
-    return costLabel ? `Session cost: ${costLabel}` : undefined;
+
+  const usage = findTokenUsageRecord(value);
+  let tokenUsageLabel: string | undefined;
+  if (usage) {
+    const cachedInputTokens = Math.max(
+      0,
+      readNumberField(usage, "cachedInputTokens", "cached_input_tokens") ?? 0,
+    );
+    const inputTokens = Math.max(
+      0,
+      readNumberField(usage, "inputTokens", "input_tokens") ?? 0,
+    );
+    const uncachedInputTokens = Math.max(0, inputTokens - cachedInputTokens);
+    const outputTokens = Math.max(
+      0,
+      readNumberField(usage, "outputTokens", "output_tokens") ?? 0,
+    );
+    const reasoningOutputTokens = Math.max(
+      0,
+      readNumberField(usage, "reasoningOutputTokens", "reasoning_output_tokens") ?? 0,
+    );
+    const outputLabel = reasoningOutputTokens > 0
+      ? `${formatContextUsageNumber(outputTokens)} out (${formatContextUsageNumber(
+          reasoningOutputTokens,
+        )} reasoning)`
+      : `${formatContextUsageNumber(outputTokens)} out`;
+    tokenUsageLabel = [
+      `Latest request usage: ${formatContextUsageNumber(uncachedInputTokens)} uncached in`,
+      `${formatContextUsageNumber(cachedInputTokens)} cached`,
+      outputLabel,
+    ].join(" · ");
   }
 
-  const cachedInputTokens = Math.max(
-    0,
-    readNumberField(usage, "cachedInputTokens", "cached_input_tokens") ?? 0,
-  );
-  const inputTokens = Math.max(
-    0,
-    readNumberField(usage, "inputTokens", "input_tokens") ?? 0,
-  );
-  const uncachedInputTokens = Math.max(0, inputTokens - cachedInputTokens);
-  const outputTokens = Math.max(
-    0,
-    readNumberField(usage, "outputTokens", "output_tokens") ?? 0,
-  );
-  const reasoningOutputTokens = Math.max(
-    0,
-    readNumberField(usage, "reasoningOutputTokens", "reasoning_output_tokens") ?? 0,
-  );
-  const outputLabel = reasoningOutputTokens > 0
-    ? `${formatContextUsageNumber(outputTokens)} out (${formatContextUsageNumber(
-        reasoningOutputTokens,
-      )} reasoning)`
-    : `${formatContextUsageNumber(outputTokens)} out`;
+  if (!contextWindowLabel && !tokenUsageLabel && !costLabel) {
+    return undefined;
+  }
+  return {
+    ...(contextWindowLabel ? { contextWindowLabel } : {}),
+    ...(tokenUsageLabel ? { tokenUsageLabel } : {}),
+    ...(costLabel ? { costLabel } : {}),
+  };
+}
 
-  return [
-    `Latest request usage: ${formatContextUsageNumber(uncachedInputTokens)} uncached in`,
-    `${formatContextUsageNumber(cachedInputTokens)} cached`,
-    outputLabel,
-    ...(costLabel ? [costLabel] : []),
-  ].join(" · ");
+function formatContextUsageSummary(
+  entry: ThreadContextUsageCacheEntry,
+): string | undefined {
+  if (entry.explicitSummary) {
+    return entry.explicitSummary;
+  }
+  const segments = [
+    ...(entry.contextWindowLabel ? [entry.contextWindowLabel] : []),
+    ...(entry.tokenUsageLabel ? [entry.tokenUsageLabel] : []),
+    ...(entry.costLabel ? [entry.costLabel] : []),
+  ];
+  if (segments.length === 0) {
+    return undefined;
+  }
+  if (!entry.contextWindowLabel && !entry.tokenUsageLabel && entry.costLabel) {
+    return `Session cost: ${entry.costLabel}`;
+  }
+  return segments.join(" · ");
+}
+
+export function contextUsageSummaryFromValue(value: unknown): string | undefined {
+  const parts = extractContextUsageParts(value);
+  return parts ? formatContextUsageSummary(parts) : undefined;
 }
 
 function formatReportedUsageCost(value: unknown): string | undefined {

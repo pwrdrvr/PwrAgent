@@ -7,7 +7,8 @@ import type {
   LinkedDirectorySummary,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { AcpSessionMetadata } from "@pwragent/owner-core/acp-storage";
-import type { AcpJsonRpcTransport } from "../acp/acp-client";
+import { AcpAgentClient, type AcpJsonRpcTransport } from "../acp/acp-client";
+import { AcpSessionReplayNormalizer } from "../acp/acp-session-normalizer";
 import type { AcpInstalledAgentRecord } from "../acp/acp-registry-types";
 import {
   AcpBackendAdapter,
@@ -111,6 +112,8 @@ const emptyReplay = () => ({
 
 function createInMemorySessionStore(): AcpSessionStoreLike & {
   sessions: Map<string, AcpSessionMetadata>;
+  upsertSession: (metadata: AcpSessionMetadata) => void;
+  deleteSession: (backendId: AcpBackendId, sessionId: string) => void;
 } {
   const sessions = new Map<string, AcpSessionMetadata>();
   const key = (backendId: AcpBackendId, sessionId: string) => `${backendId}:${sessionId}`;
@@ -437,8 +440,8 @@ describe("ACP cross-layer v1/v2 wiring", () => {
   });
 
   it("advertises extended ACP methods and forkThread capability in describeInstalledAcpBackend", () => {
-    const backend = describeInstalledAcpBackend(buildInstalledV2Agent());
-    expect(backend.methods).toEqual([
+    const v2Backend = describeInstalledAcpBackend(buildInstalledV2Agent());
+    expect(v2Backend.methods).toEqual([
       "session/new",
       "session/load",
       "session/list",
@@ -448,10 +451,346 @@ describe("ACP cross-layer v1/v2 wiring", () => {
       "session/delete",
       "session/prompt",
       "session/cancel",
-      "logout",
+      "auth/logout",
       "providers/list",
     ]);
-    expect(backend.capabilities.forkThread).toBe(true);
+    expect(v2Backend.capabilities.forkThread).toBe(true);
+
+    const v1Backend = describeInstalledAcpBackend(
+      buildInstalledV2Agent({
+        runtimeCapabilities: {
+          schemaVersion: 1,
+          status: "discovered",
+          protocolVersion: 1,
+          protocolGeneration: 1,
+          checkedAt: 1000,
+          agentCapabilities: {
+            loadSession: true,
+            auth: { logout: true },
+            providers: true,
+          },
+        },
+      }),
+    );
+    expect(v1Backend.methods).toContain("logout");
+    expect(v1Backend.methods).not.toContain("auth/logout");
+    expect(v1Backend.methods).not.toContain("providers/list");
+  });
+
+  it("resumes resume-only v1 and loadSession:false v2 agents via session/resume", async () => {
+    for (const scenario of [
+      {
+        label: "v1 resume-only",
+        initResult: {
+          protocolVersion: 1,
+          agentCapabilities: {
+            loadSession: false,
+            sessionCapabilities: { resume: {} },
+          },
+        },
+      },
+      {
+        label: "v2 loadSession false",
+        initResult: {
+          protocolVersion: 2,
+          info: { name: "kimi", version: "2.1.0" },
+          capabilities: {},
+        },
+      },
+    ]) {
+      const store = createInMemorySessionStore();
+      const transport = new FakeJsonRpcTransport((method) => {
+        if (method === "initialize") {
+          return scenario.initResult;
+        }
+        return {};
+      });
+      const client = new AcpAgentClient({
+        backendId: "acp:kimi",
+        store,
+        transport,
+      });
+      await client.initialize();
+      const session: AcpSessionMetadata = {
+        backendId: "acp:kimi",
+        sessionId: `sess-${scenario.label}`,
+        title: scenario.label,
+        cwd: "/repo",
+        createdAt: 1000,
+        updatedAt: 1000,
+        executionMode: "default",
+        status: "idle",
+      };
+      store.upsertSession!(session);
+
+      await client.resumeSession(session);
+      expect(
+        transport.requests.filter((request) => request.method === "session/resume"),
+        scenario.label,
+      ).toHaveLength(1);
+      expect(
+        transport.requests.filter((request) => request.method === "session/load"),
+        scenario.label,
+      ).toHaveLength(0);
+    }
+  });
+
+  it("routes AcpBackendAdapter.resumeSession through ensureSessionOperation with rebound IDs and local history hydration", async () => {
+    const store = createInMemorySessionStore();
+    const events: AgentEvent[] = [];
+    let resumeUpdatesSent = false;
+    const transport = new FakeJsonRpcTransport((method) => {
+      if (method === "initialize") {
+        return {
+          protocolVersion: 2,
+          info: { name: "kimi", version: "2.1.0" },
+          capabilities: {},
+        };
+      }
+      if (method === "session/resume") {
+        resumeUpdatesSent = true;
+        transport.emitNotification("session/update", {
+          sessionId: "remote-agent-session-99",
+          update: {
+            sessionUpdate: "session_info_update",
+            title: "Resumed rebound session",
+          },
+        });
+        return {};
+      }
+      return {};
+    });
+
+    const reboundSession: AcpSessionMetadata = {
+      backendId: "acp:kimi",
+      sessionId: "app-session-1",
+      agentSessionId: "remote-agent-session-99",
+      title: "Untitled thread",
+      titleSource: "fallback",
+      cwd: "/repo",
+      createdAt: 1000,
+      updatedAt: 1000,
+      executionMode: "default",
+      status: "idle",
+    };
+    store.upsertSession!(reboundSession);
+
+    const agent = buildInstalledV2Agent();
+    const adapter = new AcpBackendAdapter({
+      acpAgentStore: createInMemoryAgentStore([agent]),
+      acpSessionStore: store,
+      acpRolloutStore: {
+        appendUpdate: () => undefined,
+        readReplay: () => emptyReplay(),
+        readUpdates: () => [
+          {
+            type: "update" as const,
+            receivedAt: 1000,
+            update: {
+              kind: "user_message_chunk",
+              content: { type: "text", text: "Prior prompt before restart" },
+            },
+          },
+          {
+            type: "update" as const,
+            receivedAt: 1100,
+            update: {
+              kind: "agent_message_chunk",
+              content: { type: "text", text: "Prior answer before restart" },
+            },
+          },
+        ],
+        deleteSession: () => undefined,
+      },
+      captureStores: [],
+      createAcpTransport: () => transport,
+      discoverLocalAcpAgents: async () => [buildInstalledV2Agent()],
+      emit: async (event) => {
+        events.push(event);
+      },
+      handleServerRequest: async () => ({ decision: "approve" }),
+    });
+
+    await adapter.resumeSession("acp:kimi", "app-session-1");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    expect(resumeUpdatesSent).toBe(true);
+    const client = await adapter.getClient("acp:kimi");
+    expect(client.ownsSession?.("app-session-1")).toBe(true);
+    // Updates arriving during session/resume resolved to the app sessionId.
+    expect(events).toContainEqual({
+      backend: "acp:kimi",
+      notification: {
+        method: "thread/name/updated",
+        params: {
+          threadId: "app-session-1",
+          threadName: "Resumed rebound session",
+          titleSource: "derived",
+        },
+      },
+    });
+    // Local rollout history survived session/resume without provider replay.
+    const replay = client.readReplay("app-session-1");
+    expect(replay.messages.map((message) => message.text)).toEqual([
+      "Prior prompt before restart",
+      "Prior answer before restart",
+    ]);
+
+    // A second resumeSession before starting a prompt must not re-send session/resume.
+    await adapter.resumeSession("acp:kimi", "app-session-1");
+    expect(
+      transport.requests.filter((request) => request.method === "session/resume"),
+    ).toHaveLength(1);
+  });
+
+  it("deduplicates thread/compacted while still emitting updated compaction_update summary and error fields", async () => {
+    const store = createInMemorySessionStore();
+    const events: AgentEvent[] = [];
+    let resolvePrompt!: (value: unknown) => void;
+    const transport = new FakeJsonRpcTransport((method) => {
+      if (method === "initialize") {
+        return { protocolVersion: 2, agentCapabilities: { loadSession: true } };
+      }
+      if (method === "session/new") {
+        return { sessionId: "sess-compact" };
+      }
+      if (method === "session/prompt") {
+        return new Promise((resolve) => {
+          resolvePrompt = resolve;
+        });
+      }
+      return {};
+    });
+
+    const adapter = new AcpBackendAdapter({
+      acpAgentStore: createInMemoryAgentStore([buildInstalledV2Agent()]),
+      acpSessionStore: store,
+      acpRolloutStore: {
+        appendUpdate: () => undefined,
+        readReplay: () => emptyReplay(),
+        readUpdates: () => [],
+        deleteSession: () => undefined,
+      },
+      captureStores: [],
+      createAcpTransport: () => transport,
+      discoverLocalAcpAgents: async () => [buildInstalledV2Agent()],
+      emit: async (event) => {
+        events.push(event);
+      },
+      handleServerRequest: async () => ({ decision: "approve" }),
+    });
+
+    const client = await adapter.getClient("acp:kimi");
+    await client.startSession({
+      cwd: "/repo",
+      executionMode: "default",
+      title: "Compaction dedup",
+    });
+    const promptPromise = client.startPrompt({
+      sessionId: "sess-compact",
+      prompt: "compact",
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    transport.emitNotification("session/update", {
+      sessionId: "sess-compact",
+      update: {
+        sessionUpdate: "compaction_update",
+        compactionId: "cmp-1",
+        status: "completed",
+      },
+    });
+    transport.emitNotification("session/update", {
+      sessionId: "sess-compact",
+      update: {
+        sessionUpdate: "compaction_update",
+        compactionId: "cmp-1",
+        status: "completed",
+        summary: "Condensed 42 turns",
+      },
+    });
+
+    resolvePrompt({ stopReason: "end_turn" });
+    await promptPromise;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const compactedEvents = events.filter(
+      (event) => event.notification.method === "thread/compacted",
+    );
+    expect(compactedEvents).toHaveLength(1);
+
+    const compactionItems = events.filter(
+      (event) =>
+        event.notification.method === "item/completed"
+        && (event.notification.params as { item?: { type?: string } }).item?.type === "contextCompaction",
+    );
+    expect(compactionItems).toHaveLength(2);
+    const secondCompactionParams = compactionItems[1]?.notification.params as
+      | { item?: { summary?: string } }
+      | undefined;
+    expect(secondCompactionParams?.item?.summary).toBe("Condensed 42 turns");
+  });
+
+  it("populates replay().contextWindow with reported cost in AcpSessionReplayNormalizer and preserves it across costless updates", () => {
+    const normalizer = new AcpSessionReplayNormalizer();
+    normalizer.apply({
+      sessionId: "sess-1",
+      receivedAt: 1000,
+      update: {
+        sessionUpdate: "usage_update",
+        used: 40_000,
+        size: 200_000,
+        cost: { amount: 0.045, currency: "USD" },
+      },
+    });
+    expect(normalizer.replay().contextWindow).toEqual({
+      usedTokens: 40_000,
+      modelContextWindow: 200_000,
+      cost: { amount: 0.045, currency: "USD" },
+    });
+
+    // Subsequent costless usage_update updates tokens while preserving reported cost.
+    normalizer.apply({
+      sessionId: "sess-1",
+      receivedAt: 2000,
+      update: {
+        sessionUpdate: "usage_update",
+        used: 55_000,
+        size: 200_000,
+      },
+    });
+    expect(normalizer.replay().contextWindow).toEqual({
+      usedTokens: 55_000,
+      modelContextWindow: 200_000,
+      cost: { amount: 0.045, currency: "USD" },
+    });
+
+    // Completed compaction clears stale context fill but keeps reported cost for the next reading.
+    normalizer.apply({
+      sessionId: "sess-1",
+      receivedAt: 3000,
+      update: {
+        sessionUpdate: "compaction_update",
+        compactionId: "cmp-1",
+        status: "completed",
+      },
+    });
+    expect(normalizer.replay().contextWindow).toBeUndefined();
+
+    normalizer.apply({
+      sessionId: "sess-1",
+      receivedAt: 4000,
+      update: {
+        sessionUpdate: "usage_update",
+        used: 12_000,
+        size: 200_000,
+      },
+    });
+    expect(normalizer.replay().contextWindow).toEqual({
+      usedTokens: 12_000,
+      modelContextWindow: 200_000,
+      cost: { amount: 0.045, currency: "USD" },
+    });
   });
 
   it("wires forkSession, deleteSession, resumeSession, and persisted additionalDirectories across ACP restarts", async () => {

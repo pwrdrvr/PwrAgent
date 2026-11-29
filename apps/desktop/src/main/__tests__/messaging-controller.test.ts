@@ -23294,6 +23294,46 @@ describe("MessagingController", () => {
     await harness.controller.handleInboundEvent(buildCommandEvent("/status"));
     const statusText = readDeliveredStatusText(harness.delivered.at(-1));
     expect(statusText).toContain("Context: 40,000 / 200,000 (20%) · $0.045");
+
+    // Subsequent tokenUsage-only update must not erase ACP context fill or reported cost.
+    await harness.controller.handleBackendEvent({
+      backend: "acp:kimi",
+      notification: {
+        method: "thread/tokenUsage/updated",
+        params: {
+          threadId: "acp-thread-1",
+          tokenUsage: {
+            last: {
+              inputTokens: 5_000,
+              cachedInputTokens: 1_000,
+              outputTokens: 500,
+            },
+          },
+        },
+      },
+    });
+    await harness.controller.handleInboundEvent(buildCommandEvent("/status"));
+    const statusAfterTokenUsage = readDeliveredStatusText(harness.delivered.at(-1));
+    expect(statusAfterTokenUsage).toContain("Context: 40,000 / 200,000 (20%)");
+    expect(statusAfterTokenUsage).toContain("Latest request usage: 4,000 uncached in · 1,000 cached · 500 out");
+    expect(statusAfterTokenUsage).toContain("$0.045");
+
+    // Subsequent costless contextWindow update updates context fill while preserving cost.
+    await harness.controller.handleBackendEvent({
+      backend: "acp:kimi",
+      notification: {
+        method: "thread/contextWindow/updated",
+        params: {
+          threadId: "acp-thread-1",
+          usedTokens: 60_000,
+          modelContextWindow: 200_000,
+        },
+      },
+    });
+    await harness.controller.handleInboundEvent(buildCommandEvent("/status"));
+    const statusAfterCostlessFill = readDeliveredStatusText(harness.delivered.at(-1));
+    expect(statusAfterCostlessFill).toContain("Context: 60,000 / 200,000 (30%)");
+    expect(statusAfterCostlessFill).toContain("$0.045");
   });
 
   it.skipIf(!process.env.PWRDISK_APPROVAL_TEST_BINARY)("round trips PwrDisk deletion through fake messaging", async () => {

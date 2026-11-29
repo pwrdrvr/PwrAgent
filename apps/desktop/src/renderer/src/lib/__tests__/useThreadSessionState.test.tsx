@@ -14515,6 +14515,87 @@ describe("useThreadSessionState", () => {
       amount: 0.045,
       currency: "USD",
     });
+
+    // Follow-up tokenUsage update without cost must preserve reported session cost.
+    act(() => emit({
+      backend: "acp:kimi",
+      notification: {
+        method: "thread/tokenUsage/updated",
+        params: {
+          threadId: "thread-acp-1",
+          tokenUsage: {
+            modelContextWindow: 200_000,
+            last: {
+              inputTokens: 42_000,
+              cachedInputTokens: 2_000,
+              outputTokens: 3_000,
+              reasoningOutputTokens: 0,
+              totalTokens: 45_000,
+            },
+            total: {
+              inputTokens: 42_000,
+              cachedInputTokens: 2_000,
+              outputTokens: 3_000,
+              reasoningOutputTokens: 0,
+              totalTokens: 45_000,
+            },
+          },
+        },
+      },
+    }));
+    expect(result.current.contextWindow?.totalTokens).toBe(45_000);
+    expect(result.current.contextWindow?.cost).toEqual({
+      amount: 0.045,
+      currency: "USD",
+    });
+
+    // Follow-up costless contextWindow update must update tokens and still preserve cost.
+    act(() => emit({
+      backend: "acp:kimi",
+      notification: {
+        method: "thread/contextWindow/updated",
+        params: {
+          threadId: "thread-acp-1",
+          usedTokens: 60_000,
+          modelContextWindow: 200_000,
+        },
+      },
+    }));
+    expect(result.current.contextWindow?.totalTokens).toBe(60_000);
+    expect(result.current.contextWindow?.cost).toEqual({
+      amount: 0.045,
+      currency: "USD",
+    });
+  });
+
+  it("hydrates reported session cost from replay.contextWindow on thread read", async () => {
+    const response = readThreadResponse({
+      entries: [],
+      hasPreviousPage: false,
+    });
+    response.replay.contextWindow = {
+      usedTokens: 32_000,
+      modelContextWindow: 200_000,
+      cost: { amount: 0.08, currency: "USD" },
+    };
+    const desktopApi: DesktopApi = {
+      onAgentEvent: () => () => undefined,
+      readThread: vi.fn().mockResolvedValue(response),
+    };
+    const { result } = renderHook(() => useThreadSessionState({
+      desktopApi,
+      thread: {
+        ...buildThread({ id: "thread-acp-replay-cost", updatedAt: 1_000 }),
+        source: "acp:kimi",
+      },
+    }));
+    await waitForThreadHydration(result);
+
+    expect(result.current.contextWindow).toMatchObject({
+      totalTokens: 32_000,
+      modelContextWindow: 200_000,
+      cost: { amount: 0.08, currency: "USD" },
+    });
   });
 
   it("updates and clears pending MCP interactions", async () => {

@@ -10394,6 +10394,20 @@ export class DesktopBackendRegistry {
     let agentToolsMcpRegistration: AgentToolMcpRegistration | undefined;
     let forkedCodexEnvironmentRuntime: CodexThreadEnvironmentRuntime | undefined;
     let codexEnvironmentStartupFailure: CodexEnvironmentStartupFailure | undefined;
+    const normalizedForkPrimaryCwd = cwd?.trim()
+      ? (process.platform === "win32" ? path.resolve(cwd.trim()).toLowerCase() : path.resolve(cwd.trim()))
+      : undefined;
+    const inheritedAcpExtraLinkedDirectories = isAcpBackendId(backend)
+      ? (sourceOverlay?.extraLinkedDirectories ?? []).filter((directory) => {
+          const candidatePath = (linkedDirectoryWorktreePath(directory) ?? directory.path)?.trim();
+          if (!candidatePath) {
+            return false;
+          }
+          const resolved = path.resolve(candidatePath);
+          const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+          return key !== normalizedForkPrimaryCwd;
+        })
+      : [];
     if (backend === "claude") {
       // Claude copies the history and forks its session at the first message.
       try {
@@ -10413,7 +10427,7 @@ export class DesktopBackendRegistry {
       }
     } else if (isAcpBackendId(backend)) {
       try {
-        const sourceExtraDirs = (sourceOverlay?.extraLinkedDirectories ?? [])
+        const sourceExtraDirs = inheritedAcpExtraLinkedDirectories
           .map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)
           .filter((dir): dir is string => typeof dir === "string" && dir.trim().length > 0);
         const forked = await this.withArchiveWorkspaceWrite(
@@ -10554,7 +10568,7 @@ export class DesktopBackendRegistry {
           ? { codexEnvironmentRuntime: forkedCodexEnvironmentRuntime }
           : {}),
         linkedDirectories: dedupeLinkedDirectoriesByNormalizedIdentity(
-          linkedDirectories.map(normalizeLinkedDirectoryKind),
+          [...linkedDirectories, ...inheritedAcpExtraLinkedDirectories].map(normalizeLinkedDirectoryKind),
         ),
         gitBranch,
       });
@@ -10578,6 +10592,13 @@ export class DesktopBackendRegistry {
           threadId: result.threadId,
           directory: linkedDirectory,
           gitBranch,
+        });
+      }
+      for (const extraDirectory of inheritedAcpExtraLinkedDirectories) {
+        await this.overlayStore.addLinkedDirectory({
+          backend,
+          threadId: result.threadId,
+          directory: normalizeLinkedDirectoryKind(extraDirectory),
         });
       }
 

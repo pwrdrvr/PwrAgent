@@ -661,6 +661,9 @@ function liveToolNotificationFingerprint(
     outputHash: hashString(output),
     outputLength: output.length,
     title: item.title,
+    summary: readNonEmptyString(item, "summary"),
+    error: readNonEmptyString(item, "error"),
+    exitCode: typeof item.exitCode === "number" ? item.exitCode : undefined,
     path: item.path,
     fileDiff: fileDiff && { ...fileDiff, diff: diff && hashString(diff), diffLength: diff?.length },
     ...(images?.length ? { images } : {}),
@@ -822,9 +825,10 @@ export function describeInstalledAcpBackend(
       "session/prompt",
       "session/cancel",
       ...(acpRuntimeSupportsLogout(runtimeCapabilities)
-        ? ["logout"]
+        ? [runtimeCapabilities?.protocolGeneration === 2 ? "auth/logout" : "logout"]
         : []),
-      ...(acpRuntimeSupportsProviders(runtimeCapabilities)
+      ...(runtimeCapabilities?.protocolGeneration === 2
+        && acpRuntimeSupportsProviders(runtimeCapabilities)
         ? ["providers/list"]
         : []),
     ],
@@ -1583,6 +1587,7 @@ export class AcpBackendAdapter {
   private readonly liveToolUpdateResolver = new AcpLiveToolUpdateResolver();
   private readonly modelRetryTracker = new AcpModelRetryTracker();
   private readonly liveNotificationFingerprints = new Map<string, string>();
+  private readonly emittedCompactedItemKeys = new Set<string>();
   /** Each agent's account; its limits live in `planLimits`, keyed by backend. */
   private readonly providerStatuses = new Map<AcpBackendId, Pick<AcpProviderStatus, "account">>();
   private readonly planLimits: PlanLimitStore;
@@ -3961,6 +3966,33 @@ export class AcpBackendAdapter {
     return true;
   }
 
+  private shouldEmitLiveCompactedNotification(
+    backend: AcpBackendId,
+    notification: AppServerNotification,
+  ): boolean {
+    if (notification.method !== "thread/compacted") {
+      return true;
+    }
+    const params = asPlainRecord(notification.params);
+    const threadId = readNonEmptyString(params, "threadId");
+    const itemId = readNonEmptyString(params, "itemId");
+    if (!threadId || !itemId) {
+      return true;
+    }
+    const key = `${backend}:${threadId}:${itemId}`;
+    if (this.emittedCompactedItemKeys.has(key)) {
+      return false;
+    }
+    if (this.emittedCompactedItemKeys.size >= 2_000) {
+      const oldest = this.emittedCompactedItemKeys.values().next().value;
+      if (oldest !== undefined) {
+        this.emittedCompactedItemKeys.delete(oldest);
+      }
+    }
+    this.emittedCompactedItemKeys.add(key);
+    return true;
+  }
+
   private clearLiveToolNotificationFingerprints(params: {
     backend: AcpBackendId;
     threadId: string;
@@ -4234,7 +4266,9 @@ export class AcpBackendAdapter {
             }).filter((notification) =>
               notification.method === "item/started" || notification.method === "item/completed"
                 ? this.shouldEmitLiveToolNotification(agent.backendId, notification)
-                : true,
+                : notification.method === "thread/compacted"
+                  ? this.shouldEmitLiveCompactedNotification(agent.backendId, notification)
+                  : true,
             );
         const deferredTerminalToolNotifications =
           promptSettledTurnFinished && turnId

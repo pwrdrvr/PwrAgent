@@ -901,10 +901,14 @@ export class AcpAgentClient {
     options: Omit<AcpSessionLoadOptions, "preferResume"> = {},
   ): Promise<unknown> {
     return await this.withOperation(async () => {
-      return await this.loadSessionFromAgent(metadata, {
-        ...options,
-        preferResume: true,
-      });
+      return await this.ensureSessionOperation(
+        metadata,
+        {
+          ...options,
+          preferResume: true,
+        },
+        { forceLoad: true },
+      );
     });
   }
 
@@ -1382,6 +1386,10 @@ export class AcpAgentClient {
           antigravityModeSelection: options.antigravityModeSelection,
           antigravityModeExplicit: options.antigravityModeExplicit,
           suppressTranscriptReplay,
+          ...(options.preferResume ? { preferResume: true } : {}),
+          ...(options.additionalDirectories
+            ? { additionalDirectories: options.additionalDirectories }
+            : {}),
         });
         if (this.idleClosedSessions.get(sessionId) === idleClosed) {
           this.idleClosedSessions.delete(sessionId);
@@ -2298,10 +2306,19 @@ export class AcpAgentClient {
     );
   }
 
+  private canReloadOrResumeSession(): boolean {
+    return (
+      this.supportsSessionLoad()
+      || this.supportsSessionResume()
+      || this.protocolGeneration === ACP_PROTOCOL_VERSION_V2
+    );
+  }
+
   private async ensureSessionOperation(
     metadata: AcpSessionMetadata,
     options: AcpSessionLoadOptions,
-  ): Promise<void> {
+    control: { forceLoad?: boolean } = {},
+  ): Promise<unknown> {
     this.rememberSessionIds(metadata);
     // A turn usually follows; keep an idle close from racing it.
     this.touchSession(metadata.sessionId);
@@ -2348,30 +2365,26 @@ export class AcpAgentClient {
       }
       return;
     }
-    const canReloadOrResume =
-      this.supportsSessionLoad()
-      || this.supportsSessionResume()
-      || this.protocolGeneration === ACP_PROTOCOL_VERSION_V2;
-    if (canReloadOrResume && this.isSessionLoaded(metadata)) {
-      return;
+    const canReloadOrResume = this.canReloadOrResumeSession();
+    if (!control.forceLoad && canReloadOrResume && this.isSessionLoaded(metadata)) {
+      return undefined;
     }
     this.options.store.upsertSession(metadata);
     if (!canReloadOrResume) {
-      return;
+      return undefined;
     }
     if (options.suppressTranscriptReplay === true) {
-      await this.loadSessionFromAgent(metadata, options);
-      return;
+      return await this.loadSessionFromAgent(metadata, options);
     }
-    await this.loadWithReplayOverlay(metadata, async (hydratedMetadata) => {
-      await this.loadSessionFromAgent(hydratedMetadata, options);
+    return await this.loadWithReplayOverlay(metadata, async (hydratedMetadata) => {
+      return await this.loadSessionFromAgent(hydratedMetadata, options);
     });
   }
 
-  private async loadWithReplayOverlay(
+  private async loadWithReplayOverlay<T>(
     metadata: AcpSessionMetadata,
-    runLoad: (hydratedMetadata: AcpSessionMetadata) => Promise<void>,
-  ): Promise<void> {
+    runLoad: (hydratedMetadata: AcpSessionMetadata) => Promise<T>,
+  ): Promise<T> {
     const localHistory = this.hydrateSessionFromHistory(metadata);
     const fallbackNormalizer = this.normalizers.get(metadata.sessionId);
     const hydratedMetadata =
@@ -2398,8 +2411,9 @@ export class AcpAgentClient {
       providerNormalizer.beginProviderPromptReplay(replayPrompts);
     }
     let loadSucceeded = false;
+    let loadResult!: T;
     try {
-      await runLoad(hydratedMetadata);
+      loadResult = await runLoad(hydratedMetadata);
       loadSucceeded = true;
     } catch (error) {
       if (useFreshProviderNormalizer && fallbackNormalizer) {
@@ -2427,6 +2441,7 @@ export class AcpAgentClient {
     if (!providerReplayedUsableHistory && fallbackNormalizer) {
       this.normalizers.set(metadata.sessionId, fallbackNormalizer);
     }
+    return loadResult;
   }
 
   /** Acknowledge dispatch after preflight. Completion still arrives through turn events. */
@@ -4475,7 +4490,7 @@ export class AcpAgentClient {
     metadata: AcpSessionMetadata,
     options: AcpSessionLoadOptions = {},
   ): Promise<unknown> {
-    if (!this.supportsSessionLoad()) {
+    if (!this.canReloadOrResumeSession()) {
       return undefined;
     }
     const cwd = metadata.cwd ?? process.cwd();
@@ -4527,11 +4542,14 @@ export class AcpAgentClient {
           ...baseSessionParams,
           ...(options.preferResume ? {} : { replayFrom: { type: "start" } }),
         });
-      } else if (options.preferResume && this.supportsSessionResume()) {
+      } else if (
+        this.supportsSessionResume()
+        && (options.preferResume || !this.supportsSessionLoad())
+      ) {
         try {
           result = await this.options.transport.request("session/resume", baseSessionParams);
         } catch (resumeError) {
-          if (isAcpAuthError(resumeError)) {
+          if (isAcpAuthError(resumeError) || !this.supportsSessionLoad()) {
             throw resumeError;
           }
           acpClientLog.info("ACP session/resume failed; falling back to session/load", {
@@ -4541,8 +4559,10 @@ export class AcpAgentClient {
           });
           result = await this.options.transport.request("session/load", baseSessionParams);
         }
-      } else {
+      } else if (this.supportsSessionLoad()) {
         result = await this.options.transport.request("session/load", baseSessionParams);
+      } else {
+        return undefined;
       }
       if (mode) {
         try {

@@ -6854,15 +6854,21 @@ export function useThreadSessionState(params: {
           // cached the owner's newer reading while a racing event took
           // precedence on screen. Live readings still win during this read.
           const replayContextWindow = readContextWindowFill(response.replay.contextWindow);
+          const mergedReplayContextWindow =
+            replayContextWindow && !replayContextWindow.cost && currentAfterStaleThinking.contextWindow?.cost
+              ? { ...replayContextWindow, cost: currentAfterStaleThinking.contextWindow.cost }
+              : replayContextWindow;
           const snapshotContextWindow =
             liveContextWindowVersion === liveContextWindowVersionsRef.current.get(targetThreadKey)
             && (!currentAfterStaleThinking.contextWindow
               || (response.backend === "claude" && (!fetchedResponse.unchanged || recoveringStream))
               || (recoveringStream
-                && replayContextWindow !== undefined
-                && (replayContextWindow.totalTokens !== currentAfterStaleThinking.contextWindow.totalTokens
-                  || replayContextWindow.modelContextWindow !== currentAfterStaleThinking.contextWindow.modelContextWindow)))
-              ? replayContextWindow
+                && mergedReplayContextWindow !== undefined
+                && (mergedReplayContextWindow.totalTokens !== currentAfterStaleThinking.contextWindow.totalTokens
+                  || mergedReplayContextWindow.modelContextWindow !== currentAfterStaleThinking.contextWindow.modelContextWindow
+                  || mergedReplayContextWindow.cost?.amount !== currentAfterStaleThinking.contextWindow.cost?.amount
+                  || mergedReplayContextWindow.cost?.currency !== currentAfterStaleThinking.contextWindow.cost?.currency)))
+              ? mergedReplayContextWindow
               : undefined;
           // A live phase received during the read is newer. On stream
           // recovery, an older owner that omits this field clears the cache.
@@ -9091,7 +9097,10 @@ export function useThreadSessionState(params: {
           if (!liveContextWindow || (event.notification.params.source === "session" && current.contextWindow)) return current;
           return {
             ...current,
-            contextWindow: liveContextWindow,
+            contextWindow:
+              !liveContextWindow.cost && current.contextWindow?.cost
+                ? { ...liveContextWindow, cost: current.contextWindow.cost }
+                : liveContextWindow,
             lastTouchedAt: nextLastTouchedAt,
           };
         }
