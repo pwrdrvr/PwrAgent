@@ -3302,24 +3302,39 @@ export class ThreadUsageLedger {
         }
       }
     }
-    const latest = typeof this.context.stores.usage.readLatestThreadUsageModel === "function"
-      ? await this.context.stores.usage.readLatestThreadUsageModel({
-          backend,
-          threadId,
-        })
-      : undefined;
+    if (typeof this.context.stores.usage.readLatestThreadUsageModel !== "function") {
+      if (isAcpBackendId(backend)) {
+        const runtime = this.context.providers.acp.getSession(backend, threadId)?.acpRuntime;
+        const sessionModel = runtime?.currentModelId?.trim();
+        if (sessionModel) {
+          return {
+            model: sessionModel,
+            ...(runtime?.reasoningEffort ? { reasoningEffort: runtime.reasoningEffort } : {}),
+          };
+        }
+      }
+      return undefined;
+    }
+    if (!isAcpBackendId(backend)) {
+      return this.context.stores.usage.readLatestThreadUsageModel({
+        backend,
+        threadId,
+      });
+    }
+    const latest = await this.context.stores.usage.readLatestThreadUsageModel({
+      backend,
+      threadId,
+    });
     if (latest?.model) {
       return latest;
     }
-    if (isAcpBackendId(backend)) {
-      const runtime = this.context.providers.acp.getSession(backend, threadId)?.acpRuntime;
-      const sessionModel = runtime?.currentModelId?.trim();
-      if (sessionModel) {
-        return {
-          model: sessionModel,
-          ...(runtime?.reasoningEffort ? { reasoningEffort: runtime.reasoningEffort } : {}),
-        };
-      }
+    const runtime = this.context.providers.acp.getSession(backend, threadId)?.acpRuntime;
+    const sessionModel = runtime?.currentModelId?.trim();
+    if (sessionModel) {
+      return {
+        model: sessionModel,
+        ...(runtime?.reasoningEffort ? { reasoningEffort: runtime.reasoningEffort } : {}),
+      };
     }
     return latest;
   }
