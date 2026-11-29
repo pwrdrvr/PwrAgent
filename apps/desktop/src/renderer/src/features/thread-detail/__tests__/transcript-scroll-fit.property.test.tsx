@@ -1,8 +1,10 @@
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  detachTranscriptBottomGlue,
   disclosureScrollCorrection,
   installDisclosureAnchor,
+  registerTranscriptBottomGlueDetacher,
 } from "../transcript-scroll-fit";
 
 /**
@@ -117,6 +119,69 @@ describe("disclosure scroll anchor", () => {
         fc.double({ min: -0.99, max: 0.99, noNaN: true }),
         (before, drift) => {
           expect(disclosureScrollCorrection(before, before + drift)).toBe(0);
+        },
+      ),
+    );
+  });
+});
+
+describe("transcript bottom-glue detacher registry", () => {
+  afterEach(() => {
+    document.body.replaceChildren();
+  });
+
+  it("detaches the owning scroller from any descendant, the scroller itself, or an enclosing panel", () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: 0, max: 6 }),
+        fc.constantFrom("panel", "scroller", "descendant"),
+        (depth, kind) => {
+          const panel = document.createElement("section");
+          const scroller = document.createElement("div");
+          scroller.className = "transcript-list__items";
+          panel.append(scroller);
+          let cursor: HTMLElement = scroller;
+          for (let index = 0; index < depth; index += 1) {
+            const child = document.createElement("div");
+            cursor.append(child);
+            cursor = child;
+          }
+          const sibling = document.createElement("div");
+          document.body.append(panel, sibling);
+
+          const detach = vi.fn();
+          const unregister = registerTranscriptBottomGlueDetacher(scroller, detach);
+
+          const target = kind === "panel"
+            ? panel
+            : kind === "scroller"
+              ? scroller
+              : cursor;
+          detachTranscriptBottomGlue(target);
+          expect(detach).toHaveBeenCalledTimes(1);
+
+          // Unrelated elements outside the transcript never trigger the detacher.
+          detachTranscriptBottomGlue(sibling);
+          detachTranscriptBottomGlue(null);
+          expect(detach).toHaveBeenCalledTimes(1);
+
+          // A newer registration survives cleanup of an older one.
+          const replacement = vi.fn();
+          const unregisterReplacement = registerTranscriptBottomGlueDetacher(
+            scroller,
+            replacement,
+          );
+          unregister();
+          detachTranscriptBottomGlue(target);
+          expect(detach).toHaveBeenCalledTimes(1);
+          expect(replacement).toHaveBeenCalledTimes(1);
+
+          unregisterReplacement();
+          detachTranscriptBottomGlue(target);
+          expect(replacement).toHaveBeenCalledTimes(1);
+
+          panel.remove();
+          sibling.remove();
         },
       ),
     );

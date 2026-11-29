@@ -164,3 +164,49 @@ export function installDisclosureAnchor(
     scroller.removeEventListener("click", onClick);
   };
 }
+
+const bottomGlueDetachers = new WeakMap<HTMLElement, () => void>();
+let registeredBottomGlueDetacherCount = 0;
+
+/**
+ * Registers the callback that releases bottom-follow (and cancels any pending
+ * bottom-follow frame) for a mounted transcript scroller.
+ */
+export function registerTranscriptBottomGlueDetacher(
+  scroller: HTMLElement,
+  detach: () => void,
+): () => void {
+  const isNewScroller = !bottomGlueDetachers.has(scroller);
+  bottomGlueDetachers.set(scroller, detach);
+  if (isNewScroller) {
+    registeredBottomGlueDetacherCount += 1;
+  }
+  return () => {
+    if (bottomGlueDetachers.get(scroller) === detach) {
+      bottomGlueDetachers.delete(scroller);
+      registeredBottomGlueDetacherCount = Math.max(
+        0,
+        registeredBottomGlueDetacherCount - 1,
+      );
+    }
+  };
+}
+
+/**
+ * Releases bottom-follow on the transcript scroller associated with `target`
+ * before a programmatic scroll (`scrollIntoView`). Accepts either an element
+ * inside `.transcript-list__items` or an ancestor such as `.transcript-panel`.
+ * Safe to call outside a transcript.
+ */
+export function detachTranscriptBottomGlue(
+  target: Element | null | undefined,
+): void {
+  if (!target || registeredBottomGlueDetacherCount === 0) {
+    return;
+  }
+  const scroller = target.closest<HTMLElement>(TRANSCRIPT_SCROLLER_SELECTOR)
+    ?? target.querySelector<HTMLElement>(TRANSCRIPT_SCROLLER_SELECTOR);
+  if (scroller) {
+    bottomGlueDetachers.get(scroller)?.();
+  }
+}

@@ -8,6 +8,7 @@ import {
   type RefObject,
 } from "react";
 import { CloseIcon, SearchIcon } from "../../icons";
+import { detachTranscriptBottomGlue } from "./transcript-scroll-fit";
 
 const HIGHLIGHT_ALL = "thread-find";
 const HIGHLIGHT_ACTIVE = "thread-find-active";
@@ -254,7 +255,10 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
       active.startContainer instanceof Element
         ? active.startContainer
         : active.startContainer.parentElement;
-    anchor?.scrollIntoView({ block: "center", behavior: "smooth" });
+    if (anchor) {
+      detachTranscriptBottomGlue(anchor);
+      anchor.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
   }, [matches, activeIndex]);
 
   // Drop highlights when the bar unmounts (closed).
@@ -392,7 +396,13 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
         stop();
         return;
       }
-      resolveTarget()?.scrollIntoView({ block: "center", behavior: "auto" });
+      const target = resolveTarget();
+      if (target) {
+        if (frame === 0) {
+          detachTranscriptBottomGlue(target);
+        }
+        target.scrollIntoView({ block: "center", behavior: "auto" });
+      }
       frame += 1;
       rafId = requestAnimationFrame(tick);
     };

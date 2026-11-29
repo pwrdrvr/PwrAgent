@@ -115,6 +115,7 @@ import {
   isSafeMarkdownFragmentUrl,
   orderedListGutter,
 } from "./markdown-anchors";
+import { detachTranscriptBottomGlue } from "./transcript-scroll-fit";
 
 type ThreadMarkdownProps = {
   applications?: DesktopApplicationsSnapshot;
@@ -1190,6 +1191,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
         typeof window !== "undefined"
         && typeof window.matchMedia === "function"
         && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      detachTranscriptBottomGlue(target);
       target.scrollIntoView?.({
         behavior: prefersReducedMotion ? "auto" : "smooth",
         block: "center",

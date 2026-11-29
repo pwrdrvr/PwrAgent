@@ -1,8 +1,10 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useRef, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import { ThreadFindBar } from "../ThreadFindBar";
+import { TranscriptList } from "../TranscriptList";
 
 // jsdom ships neither the CSS Custom Highlight API (which the find bar uses to
 // paint matches without touching the React-rendered transcript) nor
@@ -199,6 +201,150 @@ describe("ThreadFindBar scrolling", () => {
     // only happens to carry `this` today.)
     const scrolled = scrollIntoView.mock.contexts.at(-1) as Element | undefined;
     expect(scrolled?.textContent).toBe("gamma");
+  });
+
+  it("detaches TranscriptList bottom-glue before scrolling to a match while content grows", () => {
+    let scrollHeight = 720;
+    const clientHeight = 240;
+    const entries: AppServerThreadEntry[] = [
+      { type: "message", id: "older", role: "assistant", text: "Earlier alpha needle" },
+      { type: "message", id: "latest", role: "assistant", text: "Latest streaming reply" },
+    ];
+    const onViewportChange = vi.fn();
+
+    function GluedHarness(): ReactElement {
+      const panelRef = useRef<HTMLElement>(null);
+      return (
+        <div>
+          <ThreadFindBar
+            containerRef={panelRef}
+            refreshKey={entries}
+            onClose={() => undefined}
+          />
+          <section ref={panelRef}>
+            <TranscriptList
+              entries={entries}
+              loading={false}
+              loadingMore={false}
+              threadId="thread-find-glue"
+              onLoadOlder={async () => undefined}
+              onViewportChange={onViewportChange}
+            />
+          </section>
+        </div>
+      );
+    }
+
+    const view = render(<GluedHarness />);
+    const list = screen.getByRole("list");
+    Object.defineProperty(list, "scrollHeight", { configurable: true, get: () => scrollHeight });
+    Object.defineProperty(list, "clientHeight", { configurable: true, get: () => clientHeight });
+    list.scrollTop = 480;
+    fireEvent.scroll(list);
+
+    scrollIntoView.mockImplementation(() => {
+      // Streaming output or a lazy image grows scrollHeight in the same frame
+      // that scrollIntoView moves scrollTop up to the match.
+      scrollHeight = 840;
+      list.scrollTop = 64;
+      fireEvent.scroll(list);
+    });
+
+    typeQuery("alpha needle");
+
+    expect(list.scrollTop).toBe(64);
+    view.unmount();
+    expect(onViewportChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ scrollTop: 64, isGluedToBottom: false }),
+    );
+  });
+
+  it("detaches TranscriptList bottom-glue before seeded deep-link landing frames scroll", () => {
+    let scrollHeight = 720;
+    const clientHeight = 240;
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 1;
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      const id = nextFrameId++;
+      frames.set(id, callback);
+      return id;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+      frames.delete(id);
+    });
+    try {
+      const entries: AppServerThreadEntry[] = [
+        {
+          type: "message",
+          id: "older",
+          role: "assistant",
+          text: "Deep link target match",
+          turn: { id: "turn-1", status: "completed" },
+        },
+        {
+          type: "message",
+          id: "latest",
+          role: "assistant",
+          text: "Latest streaming reply",
+          turn: { id: "turn-2", status: "completed" },
+        },
+      ];
+      const onViewportChange = vi.fn();
+
+      function SeededGluedHarness(): ReactElement {
+        const panelRef = useRef<HTMLElement>(null);
+        return (
+          <div>
+            <ThreadFindBar
+              containerRef={panelRef}
+              initialQuery="Deep link target match"
+              turnId="turn-1"
+              refreshKey={entries}
+              onClose={() => undefined}
+            />
+            <section ref={panelRef}>
+              <TranscriptList
+                entries={entries}
+                loading={false}
+                loadingMore={false}
+                threadId="thread-find-seed-glue"
+                onLoadOlder={async () => undefined}
+                onViewportChange={onViewportChange}
+              />
+            </section>
+          </div>
+        );
+      }
+
+      const view = render(<SeededGluedHarness />);
+      const list = screen.getByRole("list");
+      Object.defineProperty(list, "scrollHeight", { configurable: true, get: () => scrollHeight });
+      Object.defineProperty(list, "clientHeight", { configurable: true, get: () => clientHeight });
+      list.scrollTop = 480;
+      fireEvent.scroll(list);
+
+      scrollIntoView.mockImplementation(() => {
+        scrollHeight = 860;
+        list.scrollTop = 48;
+        fireEvent.scroll(list);
+      });
+
+      const pending = [...frames.entries()];
+      frames.clear();
+      act(() => {
+        for (const [, callback] of pending) {
+          callback(0);
+        }
+      });
+
+      expect(list.scrollTop).toBe(48);
+      view.unmount();
+      expect(onViewportChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({ scrollTop: 48, isGluedToBottom: false }),
+      );
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });
 
