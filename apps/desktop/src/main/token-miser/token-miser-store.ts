@@ -13,6 +13,8 @@ import {
   TOKEN_MISER_ESTIMATED_BYTES_PER_TOKEN,
   TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES,
   estimateTokenCount,
+  tokenMiserMetadataBackend,
+  tokenMiserProviderModelVisibleCapBytes,
   utf8ByteLength,
   type TokenMiserHelperUsage,
   type TokenMiserCodeModeObservation,
@@ -20,6 +22,7 @@ import {
   type TokenMiserObjectMetadata,
   type TokenMiserSummary,
 } from "./token-miser-types.js";
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 
 const OUTPUT_HANDLE = /^o[1-9][0-9]*$/u;
 const OBSERVATION_DIRECTORY = "code-mode-observations";
@@ -244,6 +247,7 @@ export type TokenMiserStoreOptions = {
 export type TokenMiserStoreParams = {
   handle?: string;
   objectId?: string;
+  backend?: AppServerBackendKind;
   threadId: string;
   turnId: string;
   toolUseId: string;
@@ -378,6 +382,9 @@ export class TokenMiserStore {
     if (await this.readMetadata(objectId, params.threadId)) throw new Error("Token Miser object id already exists.");
     const originalCharacters =
       params.baselineCharacters ?? utf8ByteLength(params.output);
+    const providerCapBytes = tokenMiserProviderModelVisibleCapBytes(
+      params.backend ?? "codex",
+    );
     const metadata: TokenMiserObjectMetadata = {
       version: 1,
       objectId,
@@ -385,11 +392,14 @@ export class TokenMiserStore {
       turnId: params.turnId,
       toolUseId: params.toolUseId,
       toolName: params.toolName,
+      ...(params.backend && params.backend !== "codex"
+        ? { backend: params.backend }
+        : {}),
       createdAt: params.now ?? Date.now(),
       originalCharacters,
       baselineParentTokens: Math.min(
         estimateTokenCount(
-          Math.min(originalCharacters, TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES),
+          Math.min(originalCharacters, providerCapBytes),
         ),
         normalizePositiveInteger(
           params.baselineParentTokenCap,
@@ -916,11 +926,18 @@ export class TokenMiserStore {
   }
 
   private withPendingAccounting(entry: TokenMiserObjectMetadata): TokenMiserObjectMetadata {
-    if (!entry.captureBackend) return mergeReplayUpdate(entry, this.replayUpdates.get(entry.objectId));
+    const providerCapTokens = estimateTokenCount(
+      tokenMiserProviderModelVisibleCapBytes(tokenMiserMetadataBackend(entry)),
+    );
+    if (!entry.captureBackend) {
+      const merged = mergeReplayUpdate(entry, this.replayUpdates.get(entry.objectId));
+      const capped = Math.min(merged.baselineParentTokens, providerCapTokens);
+      return capped === merged.baselineParentTokens
+        ? merged
+        : { ...merged, baselineParentTokens: capped };
+    }
     const pending = this.captureReads.get(entry.threadId)?.get(entry.objectId);
-    const baselineParentTokens = entry.captureBackend === "codex"
-      ? Math.min(entry.baselineParentTokens, estimateTokenCount(TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES))
-      : entry.baselineParentTokens;
+    const baselineParentTokens = Math.min(entry.baselineParentTokens, providerCapTokens);
     if (!pending?.bytes && baselineParentTokens === entry.baselineParentTokens) return entry;
     return { ...entry, baselineParentTokens, retrievedCharacters: entry.retrievedCharacters + (pending?.bytes ?? 0) };
   }
@@ -940,9 +957,8 @@ export class TokenMiserStore {
       }
       return;
     }
-    const baselineBytes = caller.backend === "codex"
-      ? Math.min(originalBytes, TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES, maxVisibleBytes ?? Infinity)
-      : originalBytes;
+    const providerCapBytes = tokenMiserProviderModelVisibleCapBytes(caller.backend);
+    const baselineBytes = Math.min(originalBytes, providerCapBytes, maxVisibleBytes ?? Infinity);
     const baselineParentTokens = estimateTokenCount(baselineBytes);
     // The file and the summary stay with the live capture. Only byte counts persist.
     this.storage.writeMetadata({
@@ -1394,6 +1410,28 @@ export class TokenMiserStore {
     return output === undefined ? undefined : { metadata, output };
   }
 
+  async confirmDirectRetrieval(params: {
+    objectId: string;
+    threadId: string;
+    bytes: number;
+    kind?: "summary" | "source";
+  }): Promise<boolean> {
+    if (params.bytes <= 0 || await this.isArchived(params.threadId)) {
+      return false;
+    }
+    const resolvedId = this.outputs.resolveId(params.objectId);
+    const metadata = await this.readMetadata(resolvedId, params.threadId);
+    if (
+      !metadata
+      || metadata.threadId !== params.threadId
+      || metadata.disposition === "passed_through"
+    ) {
+      return false;
+    }
+    await this.recordRetrieval(resolvedId, params.bytes, params.kind);
+    return true;
+  }
+
   private async recordRetrieval(objectId: string, characters: number, kind?: "summary" | "source"): Promise<void> {
     if (characters <= 0) {
       return;
@@ -1672,7 +1710,7 @@ function safeTokenUsage(value: unknown, depth = 0): unknown {
 function safeMetadata(value: TokenMiserObjectMetadata): TokenMiserObjectMetadata {
   const result = {} as TokenMiserObjectMetadata;
   // Deliberate allowlist: legacy JSON and helper objects may have extra content.
-  const keys = ["version", "objectId", "threadId", "turnId", "toolUseId", "toolName", "createdAt", "originalCharacters", "baselineParentTokens", "replacementCharacters", "retrievedCharacters", "focusedSummaryCharacters", "replayTrackingVersion", "parentRequestsObservedAfterGate", "lastParentCumulativeInputTokens", "cachedReplayCount", "cachedBaselineTokens", "cachedRevealedTokens", "retrievalRequestCachedTokens", "replayTrackingStoppedAt", "parentRequestEpoch", "disposition", "groupId", "parentModel", "parentServiceTier"] as const;
+  const keys = ["version", "objectId", "threadId", "turnId", "toolUseId", "toolName", "backend", "captureBackend", "createdAt", "originalCharacters", "baselineParentTokens", "replacementCharacters", "retrievedCharacters", "focusedSummaryCharacters", "replayTrackingVersion", "parentRequestsObservedAfterGate", "lastParentCumulativeInputTokens", "cachedReplayCount", "cachedBaselineTokens", "cachedRevealedTokens", "retrievalRequestCachedTokens", "replayTrackingStoppedAt", "parentRequestEpoch", "disposition", "groupId", "parentModel", "parentServiceTier"] as const;
   for (const key of keys) {
     Object.assign(result, { [key]: value[key] });
   }

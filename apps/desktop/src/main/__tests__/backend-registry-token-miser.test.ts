@@ -488,6 +488,21 @@ describe("DesktopBackendRegistry Token Miser ledger", () => {
       priceStatus: "priced",
     })]);
     const demand = { ...target, includeAccounting: true, viewOnly: true };
+    // Opt-in command capture alone has zero automatic coverage and must never
+    // report tokenMiserEnabled: true when automatic Token Miser is off.
+    const localCaptureOnly = await registry.readThread(demand);
+    const peerCaptureOnly = await readThreadForPeer(registry, demand);
+    const expectedDisabled = {
+      tokenMiserEnabled: false,
+      pricing: explorer.pricing,
+      toolAccounting: { tokenMiser: explorer.toolAccounting?.tokenMiser },
+    };
+    expect({ local: localCaptureOnly, peer: peerCaptureOnly }).toMatchObject({
+      local: expectedDisabled,
+      peer: expectedDisabled,
+    });
+    // Once automatic Token Miser is enabled, non-Windows threads report true.
+    Object.assign(registry, { resolveTokenMiserEnabledFn: () => true });
     const local = await registry.readThread(demand);
     const peer = await readThreadForPeer(registry, demand);
     const expected = {

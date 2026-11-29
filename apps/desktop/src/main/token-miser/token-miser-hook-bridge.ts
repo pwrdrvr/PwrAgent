@@ -89,6 +89,13 @@ type PendingReduction = {
   discardPromise?: Promise<void>;
 };
 
+export type AntigravityPreToolUseHookOutput = {
+  decision: "ask";
+  overwrite?: {
+    CommandLine: string;
+  };
+};
+
 export class TokenMiserHookBridge {
   private server?: ReturnType<typeof createServer>;
   private descriptor?: TokenMiserBridgeDescriptor;
@@ -107,6 +114,9 @@ export class TokenMiserHookBridge {
     private readonly options: {
       stateDir: string;
       service: TokenMiserService;
+      handleAntigravityPreToolUse?: (
+        payload: unknown,
+      ) => Promise<AntigravityPreToolUseHookOutput>;
       codeModeAcceptanceTimeoutMs?: number;
       instanceId?: string;
       activationNonce?: string;
@@ -259,6 +269,10 @@ export class TokenMiserHookBridge {
       await this.handleReductionAcceptance(request, response);
       return;
     }
+    if (request.url === "/v1/antigravity/pre-tool-use") {
+      await this.handleAntigravityPreToolUseRequest(request, response);
+      return;
+    }
     if (request.url !== "/v1/post-tool-use") {
       sendJson(response, 404, { error: "not_found" });
       return;
@@ -393,6 +407,24 @@ export class TokenMiserHookBridge {
     } catch (error) {
       const status = error instanceof RequestTooLargeError ? 413 : 500;
       sendJson(response, status, { error: "token_miser_unavailable" });
+    }
+  }
+
+  private async handleAntigravityPreToolUseRequest(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    try {
+      const body = await readBody(request);
+      const payload: unknown = JSON.parse(body);
+      const hookOutput = this.options.handleAntigravityPreToolUse
+        ? await this.options.handleAntigravityPreToolUse(payload)
+            .catch((): AntigravityPreToolUseHookOutput => ({ decision: "ask" }))
+        : { decision: "ask" as const };
+      sendJson(response, 200, { hookOutput });
+    } catch (error) {
+      const status = error instanceof RequestTooLargeError ? 413 : 200;
+      sendJson(response, status, { hookOutput: { decision: "ask" } });
     }
   }
 
@@ -652,7 +684,7 @@ function sendJson(
   status: number,
   body: {
     accepted?: boolean;
-    hookOutput?: TokenMiserHookOutput | null;
+    hookOutput?: TokenMiserHookOutput | AntigravityPreToolUseHookOutput | null;
     replacement?: TokenMiserCodeModeReductionOutput["replacement"];
     response_id?: string;
     error?: string;

@@ -5,7 +5,7 @@ import type { PricingDecision, PricingHistoryPage } from "@pwragent/shared/threa
 import type { ThreadUsageLineRecord } from "@pwragent/shared/token-usage-pricing";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
-import { estimateTokenCount } from "../token-miser/token-miser-types";
+import { estimateTokenCount, tokenMiserMetadataBackend } from "../token-miser/token-miser-types";
 import { indexTokenMiserCachedReplays } from "./token-miser-ledger-index";
 import { buildTaskMonitorUsageTotals, priceBoundedCommandDelivery, resolveTokenMiserGateAccounting } from "./thread-usage-math";
 import type { PricingAccountingReader } from "../state/overlay-store-sqlite";
@@ -151,7 +151,7 @@ export class TokenMiserPricingPage {
     for (const [id, row] of changed) {
       const previous = this.rows.get(id);
       if (previous) this.update(previous, false);
-      if (!row || (row.entry.captureBackend ?? "codex") !== this.backend) continue;
+      if (!row || tokenMiserMetadataBackend(row.entry) !== this.backend) continue;
       const { entry } = row;
       if (entry.captureBackend) {
         const cost = priceBoundedCommandDelivery(entry, reader.parent(entry.turnId));
@@ -170,8 +170,13 @@ export class TokenMiserPricingPage {
           model: entry.helperUsage.model, serviceTier: entry.helperUsage.serviceTier, tokenUsage: entry.helperUsage.tokenUsage,
         }) : undefined,
       });
-      const decision = { decisionSource: entry.helperUsage ? "helper" as const
-        : entry.disposition === "passed_through" ? "policy" as const : undefined, disposition: entry.disposition };
+      const deterministic = entry.disposition === "passed_through"
+        || entry.backend === "claude"
+        || entry.backend === "acp:antigravity";
+      const decision = {
+        decisionSource: entry.helperUsage ? "helper" as const : deterministic ? "policy" as const : undefined,
+        disposition: entry.disposition,
+      };
       const terms = totalTokenMiserGateAccountings([tokenMiserAccounting]);
       const digest = createHash("sha256").update(JSON.stringify([id, entry.turnId, decision, row.createdAt, row.rowid, terms])).digest();
       this.update({ ...row, decision, terms, digest }, true);

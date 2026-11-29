@@ -1,15 +1,60 @@
+import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import { agentToolFailure, agentToolSuccess } from "./agent-tool-definition";
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
+import {
+  takeUtf8Prefix,
+  tokenMiserProviderModelVisibleCapBytes,
+  utf8ByteLength,
+} from "../token-miser/token-miser-types";
 
 export async function retrievalSuccess(params: {
   store: TokenMiserStore;
-  context: { threadId: string };
+  context: {
+    backend?: AppServerBackendKind;
+    threadId: string;
+    signal?: AbortSignal;
+    responseFlushed?: Promise<void>;
+  };
   objectId: string;
   maxResponseCharacters?: number;
   structuredContent: Record<string, unknown>;
   visibleText: string;
   kind?: "summary" | "source";
 }) {
+  if (params.context.backend && params.context.backend !== "codex") {
+    const providerCapBytes = tokenMiserProviderModelVisibleCapBytes(params.context.backend);
+    const maxBytes = params.maxResponseCharacters
+      ? Math.min(params.maxResponseCharacters, providerCapBytes)
+      : providerCapBytes;
+    const text = utf8ByteLength(params.visibleText) > maxBytes
+      ? `${takeUtf8Prefix(params.visibleText, Math.max(0, maxBytes - 24))}\n… retrieval truncated`
+      : params.visibleText;
+    const deliveredBytes = utf8ByteLength(text);
+    const confirm = () => {
+      if (params.context.signal?.aborted) return;
+      void params.store.confirmDirectRetrieval({
+        objectId: params.objectId,
+        threadId: params.context.threadId,
+        bytes: deliveredBytes,
+        kind: params.kind,
+      }).catch(() => undefined);
+    };
+    if (params.context.responseFlushed) {
+      void params.context.responseFlushed.then(confirm).catch(() => undefined);
+    } else {
+      confirm();
+    }
+    return agentToolSuccess(
+      {
+        content: [{ type: "text", text }],
+        structuredContent: params.structuredContent,
+      },
+      {
+        contentItems: [{ type: "inputText", text }],
+        mcpContentItems: [{ type: "text", text }],
+      },
+    );
+  }
   let visibleText = params.visibleText;
   while (true) {
     const delivery = await params.store.prepareRetrievalDelivery({

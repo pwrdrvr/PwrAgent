@@ -11,9 +11,36 @@ export const TOKEN_MISER_CODE_MODE_MAX_RESPONSE_BYTES = 64 * 1024;
 export const TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES =
   TOKEN_MISER_MODEL_VISIBLE_CAP_TOKENS
   * TOKEN_MISER_ESTIMATED_BYTES_PER_TOKEN;
+/** Antigravity `run_command` truncates tool output at 10 KiB before model delivery. */
+export const TOKEN_MISER_ANTIGRAVITY_MODEL_VISIBLE_CAP_BYTES = 10_240;
+/** Claude Code `Bash` inline output cap (`BASH_MAX_OUTPUT_LENGTH` default). */
+export const TOKEN_MISER_CLAUDE_MODEL_VISIBLE_CAP_BYTES = 30_000;
+/** Claude Code `Bash` error-result cap observed on nonzero exits. */
+export const TOKEN_MISER_CLAUDE_ERROR_MODEL_VISIBLE_CAP_BYTES = 10_000;
 export const TOKEN_MISER_HELPER_INPUT_CAP_BYTES =
   TOKEN_MISER_HELPER_INPUT_CAP_TOKENS
   * TOKEN_MISER_ESTIMATED_BYTES_PER_TOKEN;
+
+export function tokenMiserProviderModelVisibleCapBytes(
+  backend: AppServerBackendKind,
+  options?: { exitCode?: number },
+): number {
+  if (backend === "acp:antigravity") {
+    return TOKEN_MISER_ANTIGRAVITY_MODEL_VISIBLE_CAP_BYTES;
+  }
+  if (backend === "claude") {
+    return options?.exitCode !== undefined && options.exitCode !== 0
+      ? TOKEN_MISER_CLAUDE_ERROR_MODEL_VISIBLE_CAP_BYTES
+      : TOKEN_MISER_CLAUDE_MODEL_VISIBLE_CAP_BYTES;
+  }
+  return TOKEN_MISER_MODEL_VISIBLE_CAP_BYTES;
+}
+
+export function tokenMiserMetadataBackend(
+  entry: Pick<TokenMiserObjectMetadata, "backend" | "captureBackend">,
+): AppServerBackendKind {
+  return entry.backend ?? entry.captureBackend ?? "codex";
+}
 const TOKEN_MISER_CODE_MODE_PAYLOAD_KEYS = new Set([
   "version",
   "thread_id",
@@ -126,6 +153,8 @@ export type TokenMiserObjectMetadata = {
   turnId: string;
   toolUseId: string;
   toolName: string;
+  /** Owning backend for automatic reductions. Omitted on historical Codex records. */
+  backend?: AppServerBackendKind;
   /** Native bounded capture metadata. These records have no reducer gate or cached replay. */
   captureBackend?: AppServerBackendKind;
   createdAt: number;

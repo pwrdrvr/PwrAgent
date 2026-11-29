@@ -11,7 +11,6 @@ import type { DesktopApi } from "../../lib/desktop-api";
 import {
   SettingsPanelHead,
   SettingsSection,
-  SettingsSectionGroup,
   SettingsSectionStack,
   ToggleField,
 } from "./SettingsLayout";
@@ -147,6 +146,19 @@ export function ExperimentalSettings(props: {
         </div>
       </SettingsSection>
 
+      <TokenMiserLegacySettings
+        desktopApi={props.desktopApi}
+        saving={props.saving}
+        snapshot={props.snapshot}
+        legacy={tokenMiserLegacy}
+        usage={tokenMiserUsage}
+        onTokenMiserEnabledChange={props.onTokenMiserEnabledChange}
+        onTokenMiserDefaultEnabledChange={props.onTokenMiserDefaultEnabledChange}
+        onTokenMiserFocusedSummariesEnabledChange={props.onTokenMiserFocusedSummariesEnabledChange}
+        onTokenMiserDiagnosticsEnabledChange={props.onTokenMiserDiagnosticsEnabledChange}
+        onTokenMiserPollingReviewsEnabledChange={props.onTokenMiserPollingReviewsEnabledChange}
+      />
+
       <TokenMiserV2Settings
         saving={props.saving}
         snapshot={props.snapshot}
@@ -177,29 +189,6 @@ export function ExperimentalSettings(props: {
           />
         </div>
       </SettingsSection>
-
-      <SettingsSectionGroup
-        groupId="experimental-discontinued"
-        eyebrow="Deprecated"
-        title="Soon to be removed"
-        description="Replaced by newer features and planned for removal. These keep working until then."
-        chip={tokenMiserLegacy.enabled ? "Legacy on" : "All off"}
-        chipKind={tokenMiserLegacy.enabled ? "warn" : "default"}
-        defaultCollapsed={!tokenMiserLegacy.enabled}
-        aria-label="Soon to be removed experimental settings"
-      >
-        <TokenMiserLegacySettings
-          desktopApi={props.desktopApi}
-          saving={props.saving}
-          snapshot={props.snapshot}
-          legacy={tokenMiserLegacy}
-          usage={tokenMiserUsage}
-          onTokenMiserEnabledChange={props.onTokenMiserEnabledChange}
-          onTokenMiserFocusedSummariesEnabledChange={props.onTokenMiserFocusedSummariesEnabledChange}
-          onTokenMiserDiagnosticsEnabledChange={props.onTokenMiserDiagnosticsEnabledChange}
-          onTokenMiserPollingReviewsEnabledChange={props.onTokenMiserPollingReviewsEnabledChange}
-        />
-      </SettingsSectionGroup>
     </SettingsSectionStack>
   );
 }

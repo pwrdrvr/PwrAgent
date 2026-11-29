@@ -1,4 +1,6 @@
 {
+  "token-miser-auto-command-confirm": {"commits": 1, "note": "One confirmed automatic non-Codex command reduction (warm handle block; ~1.65 MB/day at 100 reduced commands/day; zero writes on skipped, small, or rejected commands).", "observedWalBytes": 16480, "rowsChanged": 1, "statements": 1},
+  "token-miser-direct-retrieval": {"commits": 1, "note": "One confirmed non-Codex MCP retrieval (~0.82 MB/day at 100 retrievals/day).", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},
   "factory-merge-hold-index-retirement": {"commits": 2, "note": "One existing commit per cancelled hold. The partial index retires each entry in that commit.", "observedWalBytes": 24720, "rowsChanged": 2, "statements": 2},
   "factory-standing-openai-usage-flush": {"commits": 1, "note": "One measured Decisions usage batch flush after a billed OpenAI standing assessment.", "observedWalBytes": 78280, "rowsChanged": 3, "statements": 3},
   "factory-standing-rejected-assessment": {"commits": 2, "note": "One durable model reservation and rejection, with zero writes or provider reads on replay.", "observedWalBytes": 20600, "rowsChanged": 2, "statements": 2},
