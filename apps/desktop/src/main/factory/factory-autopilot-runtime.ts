@@ -327,6 +327,35 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
         comments,
       };
     }
+    case "assess_risk": {
+      const commitOid = optionalOid(input.commitOid);
+      if (!commitOid) throw new Error("Risk assessment requires a valid commit SHA.");
+      const band = input.band === "low" || input.band === "medium" || input.band === "high"
+        ? input.band
+        : undefined;
+      const changedFiles = Array.isArray(input.changedFiles)
+        ? input.changedFiles.filter((file): file is string => typeof file === "string" && file.length <= 512).slice(0, 500)
+        : undefined;
+      const sensitiveMatches = Array.isArray(input.sensitiveMatches)
+        ? input.sensitiveMatches.flatMap((raw) => {
+          const item = asRecord(raw);
+          const path = optionalText(item.path, 512);
+          const kind = optionalText(item.kind, 64);
+          return path && kind ? [{ path, kind }] : [];
+        }).slice(0, 100)
+        : undefined;
+      return {
+        action: "assess_risk",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+        commitOid,
+        changedFiles,
+        band,
+        score: typeof input.score === "number" && Number.isFinite(input.score) ? input.score : undefined,
+        jevMissing: typeof input.jevMissing === "boolean" ? input.jevMissing : undefined,
+        sensitiveMatches,
+      };
+    }
     default:
       throw new Error(`Unsupported Factory Autopilot action: ${action}`);
   }
@@ -550,6 +579,22 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
           kind: "review_comments_observed",
           headOid: parsed.headOid,
           comments: parsed.comments,
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return transition.run;
+      }
+
+      case "assess_risk": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "risk_assessed",
+          commitOid: parsed.commitOid,
+          changedFiles: parsed.changedFiles,
+          band: parsed.band,
+          score: parsed.score,
+          jevMissing: parsed.jevMissing,
+          sensitiveMatches: parsed.sensitiveMatches,
           at: now(),
         }, guards);
         if (transition.changed) await options.onTransition?.(transition);

@@ -176,3 +176,83 @@ it("keeps Factory Autopilot Slice 2 review and steward chain writes bounded with
     writes,
   });
 });
+
+it("keeps Factory Autopilot Slice 3 seat assessment and enqueue writes bounded", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-autopilot-seats-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const store = new SqliteFactoryAutopilotStore(db);
+  let clock = 1_790_000_000_000;
+  const engine = new FactoryAutopilotEngine(store, { now: () => ++clock });
+  const basePolicy = defaultFactoryPolicy({
+    ref: "refs/remotes/origin/main",
+    commitOid: "a".repeat(40),
+    found: true,
+  });
+  const policy = { ...basePolicy, autopilot: { ...basePolicy.autopilot, mode: "enforce" as const } };
+  const projectKey = "directory:/example/aster";
+  const head1 = "1".repeat(40);
+  const baseOid = "9".repeat(40);
+
+  const attached = engine.attachOrUpdateManualPr({
+    projectKey,
+    repository: "northwind-labs/Aster",
+    repositoryId: "repo-A",
+    prNumber: 421,
+    title: "Seat enqueue budget",
+    url: "https://github.com/northwind-labs/Aster/pull/421",
+    policy,
+    headOid: head1,
+    baseOid,
+    draft: false,
+    firstParty: true,
+    lifecycle: "open",
+    checksState: "passed",
+  });
+  engine.applyEvent(projectKey, attached.run.id, {
+    kind: "review_completed",
+    headOid: head1,
+    reviewId: "rev-clean",
+    findings: [],
+    at: ++clock,
+  });
+
+  const { writes } = await measureSqliteWrites(() => {
+    // 1. Risk assessment (medium -> 1 human seat needed): 1 commit.
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "risk_assessed",
+      commitOid: head1,
+      changedFiles: ["packages/shared/src/cache.ts"],
+      band: "medium",
+      score: 1.7,
+      jevMissing: false,
+      at: ++clock,
+    });
+    // 2. Human approval fills seat & enqueues: 1 commit; duplicate approval writes nothing.
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "approval_recorded",
+      approval: { actor: "alice", actorKind: "human", commitOid: head1, approvedAt: ++clock, source: "github" },
+      at: ++clock,
+    });
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "approval_recorded",
+      approval: { actor: "alice", actorKind: "human", commitOid: head1, approvedAt: ++clock, source: "github" },
+      at: ++clock,
+    });
+  });
+
+  expect(writes.commits).toBe(2);
+  expectSqliteWriteBudget({
+    scenario: "factory-autopilot-seats-enqueue",
+    note: "One commit for seat evaluation and one commit for human approval + enqueue transition; zero commits for duplicate approvals.",
+    writes,
+  });
+});

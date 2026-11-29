@@ -618,4 +618,67 @@ describe("FactoryAutopilotEngine model properties", () => {
       },
     ), { numRuns: 30 });
   });
+
+  it("Slice 3 property: enqueue requires enforce mode, clear guards, settled review, and satisfied seats without always_human bypass", () => {
+    const guardArb = fc.record({
+      handsOff: fc.boolean(),
+      mergeHeld: fc.boolean(),
+      forgeAutomationPaused: fc.boolean(),
+    });
+    const alwaysHumanPathArb = fc.constantFrom(...FACTORY_MANDATORY_ALWAYS_HUMAN_PATHS, "src/util.ts");
+    fc.assert(fc.property(
+      fc.constantFrom<"observe" | "enforce">("observe", "enforce"),
+      guardArb,
+      alwaysHumanPathArb,
+      (mode, guardFlags, changedPath) => {
+        const policy = makePolicy(mode);
+        let run = createManualPrRun({
+          id: "run-enqueue-prop",
+          projectKey: "directory:/repo",
+          repository: "org/repo",
+          repositoryId: "R_1",
+          prNumber: 200,
+          title: "Enqueue guard check",
+          url: "https://github.com/org/repo/pull/200",
+          policy,
+          headOid: HEAD_A,
+          baseOid: BASE_OID,
+          changedFiles: [changedPath],
+          checksState: "passed",
+          now: 1000,
+        });
+        // Settle review with 0 blockers.
+        run = reduceFactoryRun(run, {
+          kind: "review_completed",
+          headOid: HEAD_A,
+          reviewId: "rev-clean",
+          findings: [],
+          at: 1001,
+        }, { ...BASE_GUARDS, ...guardFlags }).run;
+
+        const assessed = reduceFactoryRun(run, {
+          kind: "risk_assessed",
+          commitOid: HEAD_A,
+          changedFiles: [changedPath],
+          band: "low",
+          score: 1.0,
+          jevMissing: false,
+          at: 1002,
+        }, { ...BASE_GUARDS, ...guardFlags });
+
+        const isAlwaysHuman = changedPath !== "src/util.ts";
+        const anyGuardBlocked = guardFlags.handsOff || guardFlags.mergeHeld || guardFlags.forgeAutomationPaused;
+        const enqueued = assessed.effects.some((effect) => effect.kind === "enqueue");
+
+        if (mode !== "enforce" || isAlwaysHuman || anyGuardBlocked) {
+          expect(enqueued).toBe(false);
+        } else {
+          expect(enqueued).toBe(true);
+        }
+        if (isAlwaysHuman) {
+          expect(assessed.run.seats?.requiredSeats).toBeGreaterThanOrEqual(1);
+        }
+      },
+    ), { numRuns: 50 });
+  });
 });

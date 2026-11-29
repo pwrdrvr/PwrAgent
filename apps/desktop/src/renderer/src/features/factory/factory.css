@@ -975,3 +975,35 @@
   padding-top: 8px;
   border-top: 1px solid var(--border-subtle);
 }
+
+/* Slice 3 approval seat pills */
+.factory-seats-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.factory-seat-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding-inline: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--bg-app);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.factory-seat-pill[data-state="satisfied"] {
+  border-color: var(--success-border);
+  color: var(--success-text);
+}
+
+.factory-seat-pill[data-state="open"] {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}

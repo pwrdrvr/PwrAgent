@@ -1,5 +1,6 @@
 import { createFactoryOperatorCommands, lazyFactoryCommand } from "./factory/factory-operator-commands";
 import { createOwnerFactoryAutopilot } from "./factory/factory-autopilot-runtime";
+import { createFactoryAutopilotLanding, evaluateProjectAutopilotGuards } from "./factory/factory-autopilot-landing";
 import { createFactoryAutopilotSteward } from "./factory/factory-autopilot-steward";
 import { createOwnerFactoryBranchReview } from "./factory/factory-branch-review-runtime";
 import { createOwnerFactoryAdmission } from "./factory/factory-admission-runtime";
@@ -42,7 +43,7 @@ import { initializeDesktopConfigStore } from "./settings/config-store/desktop-co
 import { initializeDesktopSettingsService } from "./settings/desktop-settings-singleton";
 import { initializeDesktopBackendRegistry } from "./app-server/backend-registry";
 import { getDesktopAppServerService, initializeDesktopAppServerService, startAppServerOwnerNavigation } from "./app-server/desktop-app-server-service";
-import { setGithubThreadMergeObserver } from "./pr-status/github-pr-fetcher";
+import { GithubPrFetcher, setGithubThreadMergeObserver } from "./pr-status/github-pr-fetcher";
 import { createGitHubRepositoryParentLookup } from "./pr-status/github-repository-parent";
 import { initializeDesktopFederationRuntime } from "./federation/federation-runtime";
 import { initializeDesktopMessagingRuntime } from "./messaging/messaging-runtime";
@@ -602,13 +603,38 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
   }) : undefined;
   if (factoryCommands) service.onPrStatusTransition(factoryCommands.observeStandingPr);
   let factoryAutopilotStewardRef: ReturnType<typeof createFactoryAutopilotSteward> | undefined;
+  let factoryAutopilotLandingRef: ReturnType<typeof createFactoryAutopilotLanding> | undefined;
   const factoryAutopilot = factoryOperator ? createOwnerFactoryAutopilot({
     leaseHeld: () => federationLease.snapshot().leaseHeld,
+    readGuards: async (projectKey) => evaluateProjectAutopilotGuards({ projectKey }),
     onTransition: async (transition) => {
       await factoryAutopilotStewardRef?.handleTransition(transition);
+      await factoryAutopilotLandingRef?.handleTransition(transition);
     },
   }) : undefined;
   if (factoryAutopilot) {
+    factoryAutopilotLandingRef = createFactoryAutopilotLanding(factoryAutopilot.engine, {
+      readGuards: (run) => evaluateProjectAutopilotGuards({
+        projectKey: run.projectKey,
+        repository: run.repository,
+        prUrl: run.prUrl,
+        threadId: run.threads.builder?.split("thread/")[1]?.split("?")[0],
+      }),
+      enqueuePullRequest: async ({ run, prNumber }) => {
+        if (!settings.isForgeEnabled("github")) {
+          return { status: "blocked", reason: "GitHub reads are disabled." };
+        }
+        const prUrl = run.prUrl || `https://github.com/${run.repository}/pull/${prNumber}`;
+        const fetcher = new GithubPrFetcher();
+        await fetcher.mergePullRequest({
+          pullRequest: prUrl,
+          method: "squash",
+          deadlineAt: Date.now() + 30_000,
+        });
+        return { status: "queued" };
+      },
+      onError: (message, details) => mainLog.warn(message, details),
+    });
     factoryAutopilotStewardRef = createFactoryAutopilotSteward(factoryAutopilot.engine, {
       startPinnedReview: async ({ run, scope }) => {
         const builderThreadRef = run.threads.builder ?? run.threads.steward;

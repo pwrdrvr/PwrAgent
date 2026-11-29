@@ -156,6 +156,7 @@ export type FactoryRunEvent =
   | {
     kind: "risk_assessed";
     commitOid: string;
+    changedFiles?: string[];
     band?: FactoryRiskBand;
     score?: number;
     jevMissing?: boolean;
@@ -1044,6 +1045,9 @@ export function reduceFactoryRun(
       if (!next.headOid || event.commitOid !== next.headOid) {
         return { run: current, changed: false, effects: [], observeEntries: [] };
       }
+      if (event.changedFiles !== undefined) {
+        next.changedFiles = [...event.changedFiles];
+      }
       const existingApprovals = next.seats?.approvals ?? [];
       next.seats = evaluateSeats({
         policy: next.policy,
@@ -1413,6 +1417,10 @@ export class FactoryAutopilotEngine {
     options?: { now?: () => number },
   ) {
     this.now = options?.now ?? Date.now;
+  }
+
+  readRun(projectKey: string, runId: string): FactoryRun | undefined {
+    return this.store.readRun(projectKey, runId);
   }
 
   readProjectSnapshot(input: {

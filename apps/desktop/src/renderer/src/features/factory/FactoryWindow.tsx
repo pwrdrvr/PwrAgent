@@ -486,6 +486,15 @@ function FactoryBoard(props: {
               onPauseRun={props.autopilot && projectKey ? (runId) => void runAutopilotAction({ action: "pause", projectKey, runId }) : undefined}
               onResumeRun={props.autopilot && projectKey ? (runId) => void runAutopilotAction({ action: "resume", projectKey, runId }) : undefined}
               onTakeOverRun={props.autopilot && projectKey ? (runId) => void runAutopilotAction({ action: "take_over", projectKey, runId }) : undefined}
+              onApproveCommit={props.autopilot && projectKey
+                ? (runId, commitOid) => void runAutopilotAction({
+                  action: "record_human_approval",
+                  projectKey,
+                  runId,
+                  actor: "operator",
+                  commitOid,
+                })
+                : undefined}
               onCompare={() => {
                 if (trackedPr) void readPr(trackedPr.number, true, { repositoryId: trackedPr.repositoryId });
                 else if (prNumber !== undefined) void readPr(prNumber, true);

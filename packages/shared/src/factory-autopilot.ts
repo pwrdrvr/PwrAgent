@@ -456,6 +456,17 @@ export type FactoryAutopilotCommand =
     runId: string;
     headOid: string;
     comments: FactoryReviewComment[];
+  }
+  | {
+    action: "assess_risk";
+    projectKey: string;
+    runId: string;
+    commitOid: string;
+    changedFiles?: string[];
+    band?: FactoryRiskBand;
+    score?: number;
+    jevMissing?: boolean;
+    sensitiveMatches?: Array<{ path: string; kind: string }>;
   };
 
 /**

@@ -33,6 +33,7 @@ export function FactoryDecisionDrawer(props: {
   onPauseRun?: (runId: string) => void;
   onResumeRun?: (runId: string) => void;
   onTakeOverRun?: (runId: string) => void;
+  onApproveCommit?: (runId: string, commitOid: string) => void;
   openThread: (reference: string) => Promise<void>;
 }) {
   const { row, evidence, expected } = props;
@@ -63,6 +64,16 @@ export function FactoryDecisionDrawer(props: {
           ? "The selected PR does not match the local branch and target."
           : props.unavailable === "revision_changed" ? "Evidence for the current revision is unavailable."
             : "GitHub did not confirm this selection."}</p>
+      ) : null}
+
+      {run?.seats ? (
+        <ApprovalGateSection
+          run={run}
+          busy={Boolean(props.autopilotBusy)}
+          onApprove={props.onApproveCommit && run.headOid === run.seats.commitOid && !run.seats.satisfied
+            ? () => props.onApproveCommit!(run.id, run.seats!.commitOid)
+            : undefined}
+        />
       ) : null}
 
       {run ? (
@@ -154,6 +165,65 @@ export function FactoryDecisionDrawer(props: {
     setNavigationError("");
     void props.openThread(reference).catch(() => setNavigationError("Could not open the evidence thread."));
   }
+}
+
+function ApprovalGateSection(props: {
+  run: FactoryRun;
+  busy: boolean;
+  onApprove?: () => void;
+}) {
+  const seats = props.run.seats;
+  if (!seats) return null;
+  const shortSha = seats.commitOid.slice(0, 7);
+  const humanApprovals = seats.approvals.filter((a) => a.actorKind === "human" && a.commitOid === seats.commitOid);
+  const agentApprovals = seats.approvals.filter((a) => a.actorKind === "agent" && a.commitOid === seats.commitOid);
+
+  return (
+    <section className="factory-drawer-section" aria-label="Approval seats">
+      <div className="factory-timeline-header">
+        <h3>Approval seats</h3>
+        <span className="factory-context">
+          <code>{seats.filledSeats}/{seats.requiredSeats}</code> human seats · commit <code>{shortSha}</code>
+        </span>
+      </div>
+      <div className="factory-seats-row">
+        {seats.requiredSeats === 0 ? (
+          <span className="factory-seat-pill" data-state="satisfied">
+            0 human seats required · eligible to enqueue
+          </span>
+        ) : (
+          Array.from({ length: seats.requiredSeats }, (_, index) => {
+            const filled = humanApprovals[index];
+            return (
+              <span key={index} className="factory-seat-pill" data-state={filled ? "satisfied" : "open"}>
+                {filled ? `✓ ${filled.actor}` : `Seat ${index + 1} · Open`}
+              </span>
+            );
+          })
+        )}
+      </div>
+      {seats.reasons.length ? (
+        <p className="factory-timeline-detail">{seats.reasons.join(" ")}</p>
+      ) : null}
+      {seats.alwaysHumanMatches.length ? (
+        <p className="factory-context">
+          Always-human paths: <code>{seats.alwaysHumanMatches.join(", ")}</code>
+        </p>
+      ) : null}
+      <p className="factory-context">
+        Agent approvals never fill a seat
+        {agentApprovals.length ? ` (${agentApprovals.length} agent approval${agentApprovals.length === 1 ? "" : "s"} ignored)` : ""}.
+        Approval covers commit <code>{shortSha}</code> only; any push clears it.
+      </p>
+      {props.onApprove ? (
+        <div className="factory-actions">
+          <button className="button button--primary" type="button" onClick={props.onApprove} disabled={props.busy}>
+            Record human approval for {shortSha}
+          </button>
+        </div>
+      ) : null}
+    </section>
+  );
 }
 
 function RunTimelineSection(props: {
