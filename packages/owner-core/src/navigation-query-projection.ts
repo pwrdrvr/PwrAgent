@@ -1080,6 +1080,7 @@ function projectNavigationRow(params: {
         }
       : {}),
     ...(thread.pinnedRank ? { pinnedRank: thread.pinnedRank } : {}),
+    ...(thread.settledAt !== undefined ? { settledAt: thread.settledAt } : {}),
     ...(thread.parentThreadId ? { parentThreadId: thread.parentThreadId } : {}),
     ...(thread.parentThreadBackend
       ? { parentThreadBackend: thread.parentThreadBackend }

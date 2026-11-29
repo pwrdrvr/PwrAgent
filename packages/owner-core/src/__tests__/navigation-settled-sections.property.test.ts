@@ -115,10 +115,12 @@ const SECTIONS = {
 function draw(snapshot: NavigationSnapshot, trayQuery: { settled?: "exclude" }) {
   const drawn: Array<{ thread: string; section: keyof typeof SECTIONS; parent?: string }> = [];
   const trayCounts = new Map<string, number>();
+  const projectedRows = new Map<string, NavigationQueryEntry["row"]>();
   const visit = (section: keyof typeof SECTIONS, entry: NavigationQueryEntry, parent?: string) => {
     const thread = entry.row.id;
     drawn.push({ thread, section, ...(parent ? { parent } : {}) });
     trayCounts.set(thread, entry.row.ordinaryChildCount - (entry.row.settledChildCount ?? 0));
+    projectedRows.set(thread, entry.row);
     for (const child of entries(snapshot, { kind: "children", parent: { backend: "codex", threadId: thread },
       directoryKey: "directory:/repo", ...trayQuery })) visit(section, child, thread);
   };
@@ -127,19 +129,23 @@ function draw(snapshot: NavigationSnapshot, trayQuery: { settled?: "exclude" }) 
       if (entry.placement.kind === "root") visit(section, entry);
     }
   }
-  return { drawn, trayCounts };
+  return { drawn, trayCounts, projectedRows };
 }
 
 describe("Settled sections in a project", () => {
   it("draws each thread once, in its section, under the parent that section shows", () => {
     fc.assert(fc.property(forests, (nodes) => {
-      const snapshot = index(buildThreads(nodes, true));
+      const threads = buildThreads(nodes, true);
+      const snapshot = index(threads);
       const { inSettled, section, displayParent } = model(nodes);
-      const { drawn, trayCounts } = draw(snapshot, { settled: "exclude" });
+      const { drawn, trayCounts, projectedRows } = draw(snapshot, { settled: "exclude" });
       expect(drawn.map((row) => row.thread).sort()).toEqual(nodes.map((_, i) => id(i)).sort());
       for (const row of drawn) {
         expect({ thread: row.thread, section: row.section, parent: row.parent })
           .toEqual({ thread: row.thread, section: section(at(row.thread)), parent: displayParent(at(row.thread)) });
+        // Every projected row must preserve `settledAt` so the renderer's
+        // live-summary presentation and menus agree with the owner's section.
+        expect(projectedRows.get(row.thread)?.settledAt).toBe(threads[at(row.thread)]!.settledAt);
       }
       // A row's disclosure counts exactly the children drawn in its tray.
       for (const row of drawn) {
@@ -150,6 +156,34 @@ describe("Settled sections in a project", () => {
         if (node.parent >= 0 && inSettled(node.parent)) expect(displayParent(i)).toBe(id(node.parent));
       }
     }));
+  });
+
+  it("projects settledAt and advances rowRevision on settled root and ancestry rows", () => {
+    // Shrunk counterexample: a settled parent with a child in Settled had
+    // settledAt stripped by projectNavigationRow, so the renderer filtered out
+    // every row under an expanded Settled divider.
+    const nodes: NodeSpec[] = [
+      { parent: -1, root: true, pinned: false, settled: true },
+      { parent: 0, root: false, pinned: false, settled: false },
+    ];
+    const settledThreads = buildThreads(nodes, true);
+    const unsettledThreads = buildThreads(nodes, false);
+    const settledPage = entries(index(settledThreads), SECTIONS.settled);
+    expect(settledPage).toHaveLength(1);
+    expect(settledPage[0]!.row.settledAt).toBe(settledThreads[0]!.settledAt);
+    const unsettledPage = entries(index(unsettledThreads), SECTIONS.unpinned);
+    expect(unsettledPage[0]!.row.settledAt).toBeUndefined();
+    expect(settledPage[0]!.row.rowRevision).not.toBe(unsettledPage[0]!.row.rowRevision);
+    const ancestry = entries(index(settledThreads), {
+      kind: "exact",
+      identities: [{ backend: "codex", threadId: "t1" }],
+      includeAncestry: true,
+      ancestryScope: "directory",
+    });
+    expect(ancestry.map((entry) => ({ id: entry.row.id, settledAt: entry.row.settledAt }))).toEqual([
+      { id: "t0", settledAt: settledThreads[0]!.settledAt },
+      { id: "t1", settledAt: undefined },
+    ]);
   });
 
   it("counts the Settled section and its share of Unpinned on the project row", () => {

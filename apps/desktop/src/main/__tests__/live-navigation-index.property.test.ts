@@ -990,3 +990,16 @@ it("patches local rows and counts underneath mounted peer pins", async () => {
     expect(projections).toBe(1);
   } finally { f.close(); }
 });
+
+it("refreshes every thread named in a batched thread/settled/updated event", async () => {
+  const f = fixture();
+  try {
+    await f.live.read();
+    f.overlays.set("a", { settledAt: 1_000 });
+    f.overlays.set("b", { settledAt: 1_000 });
+    f.emit({ method: "thread/settled/updated", params: { threadId: "a", threadIds: ["a", "b"], settledAt: 1_000 } });
+    const after = await f.live.read();
+    expect(after.threads.find((row) => row.id === "a")?.settledAt).toBe(1_000);
+    expect(after.threads.find((row) => row.id === "b")?.settledAt).toBe(1_000);
+  } finally { f.close(); }
+});

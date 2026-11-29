@@ -250,7 +250,8 @@ export class LiveNavigationIndex {
       this.viewerEpoch++;
     } else {
       const params = n.params as { threadId?: string; parentThreadId?: string; thread?: { id?: string }; threadIds?: string[] };
-      const ids = n.method === "navigation/threadDirectories/updated" ? params.threadIds
+      const ids = n.method === "navigation/threadDirectories/updated" || n.method === "thread/settled/updated"
+        ? (params.threadIds?.length ? params.threadIds : [params.threadId])
         : [params.threadId ?? params.thread?.id ?? params.parentThreadId];
       if (!ids?.length || !ids[0]) this.gaps.add("overlay");
       else for (const id of ids) {
