@@ -968,6 +968,139 @@ export function Sidebar(props: SidebarProps) {
 
 const EMPTY_DIRECTORY_KEYS: readonly string[] = [];
 
+function useSidebarRowHandlers(
+  props: SidebarProps,
+  revealHoverStableSnapshot: <Revealed>(operation: () => Revealed) => Revealed,
+  pinnedThreadsOnTop: boolean,
+  pinnedGroupShown: boolean,
+) {
+  const releasedOpenLaunchpad = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onOpenLaunchpad,
+  );
+  const releasedReorderDirectoryPins = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onReorderDirectoryPins,
+  );
+  const releasedReorderThreadPins = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onReorderThreadPins,
+  );
+  const releasedSetDirectoryPin = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onSetDirectoryPin,
+  );
+  const releasedSetDirectoryThreadsCollapsed = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onSetDirectoryThreadsCollapsed,
+  );
+  const releasedSetDirectorySettledCollapsed = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onSetDirectorySettledCollapsed,
+  );
+  const releasedSetDirectorySnoozedCollapsed = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onSetDirectorySnoozedCollapsed,
+  );
+  const releasedSetSubthreadsCollapsed = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onSetSubthreadsCollapsed,
+  );
+  // Directories and a lens with a Pinned group are the ones whose pin action
+  // moves a row (into or out of the group), so they have to reveal the
+  // result. Elsewhere pins render in place and the freeze must survive the
+  // write. One stable wrapper spanning both, rather than a lens-dependent
+  // identity: a row's `memo` cannot bail out past a handler that changes
+  // when the lens does.
+  //
+  // A pin also opens a closed Pinned group: selection follows the thread
+  // into the group, and a closed group would hide the selected row.
+  function revealPinChange<Result>(operation: () => Result): Result {
+    return lensShowsPinOrder(props.browseMode, pinnedThreadsOnTop)
+      ? revealHoverStableSnapshot(operation)
+      : operation();
+  }
+  const setThreadPin = useStableRowCallback(
+    props.onSetThreadPin
+      ? (thread: NavigationThreadSummary, pinned: boolean): Promise<void> => {
+          if (pinned && pinnedGroupShown && props.pinnedGroupCollapsed) {
+            props.onSetPinnedGroupCollapsed?.(false);
+          }
+          return revealPinChange(() => props.onSetThreadPin!(thread, pinned));
+        }
+      : undefined,
+  );
+  const releasedUpdateSubthreadOrder = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onUpdateSubthreadOrder,
+  );
+  // A drop on a row. The tray the thread lands in opens, so the drop shows
+  // where the thread went rather than making it vanish. A refused drop
+  // closes it again. Resolves the owner's answer, so a drop can follow up.
+  const nestThread = useRevealListChange(
+    revealHoverStableSnapshot,
+    props.onSetThreadParent
+      ? (thread: NavigationThreadSummary, parent: NavigationThreadSummary): Promise<boolean | void> => {
+          const setCollapsed = parent.subthreadsCollapsed === true
+            ? props.onSetSubthreadsCollapsed
+            : undefined;
+          void setCollapsed?.(parent, false);
+          return props.onSetThreadParent!(thread, parent.id, parent.source, !parent.federation).then((saved) => {
+            if (saved === false) void setCollapsed?.(parent, true);
+            return saved;
+          });
+        }
+      : undefined,
+  );
+  // The row callbacks this component only forwards. (`onDetachPullRequest`
+  // is absent: the rows get this component's own `detachPullRequests`, which
+  // owns the confirmation dialog and is already stable.) They are stable in the
+  // app today because `App` happens to supply stable references, and that is
+  // not a contract a memoized row should rest on — the row's bail-out must
+  // hold whatever an ancestor does with its own arrows.
+  const forwardedPrefetchPullRequests = useStableRowCallback(
+    props.onPrefetchPullRequests,
+  );
+  const forwardedPrefetchGitWorkingState = useStableRowCallback(
+    props.onPrefetchGitWorkingState,
+  );
+  const forwardedRevealSelectedThreadComplete = useStableRowCallback(
+    props.onRevealSelectedThreadComplete,
+  );
+  const forwardedSetThreadReaction = useStableRowCallback(
+    props.onSetThreadReaction,
+  );
+  const forwardedUnbindMessagingBinding = useStableRowCallback(
+    props.onUnbindMessagingBinding,
+  );
+  // Every member is permanently stable, so the object itself needs no memo —
+  // nothing reads its identity, only the handlers it carries. Each one is
+  // `undefined` exactly when its operation is, because presence is what the
+  // lists read to decide whether to render the affordance at all.
+  const hoverReleasedListHandlers = {
+    openLaunchpad: releasedOpenLaunchpad,
+    reorderDirectoryPins: releasedReorderDirectoryPins,
+    reorderThreadPins: releasedReorderThreadPins,
+    setDirectoryPin: releasedSetDirectoryPin,
+    setDirectoryThreadsCollapsed: releasedSetDirectoryThreadsCollapsed,
+    setDirectorySettledCollapsed: releasedSetDirectorySettledCollapsed,
+    setDirectorySnoozedCollapsed: releasedSetDirectorySnoozedCollapsed,
+    setSubthreadsCollapsed: releasedSetSubthreadsCollapsed,
+    setThreadPin,
+    nestThread,
+    updateSubthreadOrder: releasedUpdateSubthreadOrder,
+  };
+  return {
+    hoverReleasedListHandlers,
+    revealPinChange,
+    forwardedPrefetchPullRequests,
+    forwardedPrefetchGitWorkingState,
+    forwardedRevealSelectedThreadComplete,
+    forwardedSetThreadReaction,
+    forwardedUnbindMessagingBinding,
+  };
+}
+
 const MemoSidebarContent = memo(SidebarContent);
 
 function SidebarContent(props: SidebarProps) {
@@ -1593,122 +1726,20 @@ function SidebarContent(props: SidebarProps) {
    */
   const releaseHoverStableSnapshot = hoverStableSnapshot.release;
   const revealHoverStableSnapshot = hoverStableSnapshot.reveal;
-  const releasedOpenLaunchpad = useRevealListChange(
+  const {
+    hoverReleasedListHandlers,
+    revealPinChange,
+    forwardedPrefetchPullRequests,
+    forwardedPrefetchGitWorkingState,
+    forwardedRevealSelectedThreadComplete,
+    forwardedSetThreadReaction,
+    forwardedUnbindMessagingBinding,
+  } = useSidebarRowHandlers(
+    props,
     revealHoverStableSnapshot,
-    props.onOpenLaunchpad,
+    pinnedThreadsOnTop,
+    pinnedGroupShown,
   );
-  const releasedReorderDirectoryPins = useRevealListChange(
-    revealHoverStableSnapshot,
-    props.onReorderDirectoryPins,
-  );
-  const releasedReorderThreadPins = useRevealListChange(
-    revealHoverStableSnapshot,
-    props.onReorderThreadPins,
-  );
-  const releasedSetDirectoryPin = useRevealListChange(
-    revealHoverStableSnapshot,
-    props.onSetDirectoryPin,
-  );
-  const releasedSetDirectoryThreadsCollapsed = useRevealListChange(
-    revealHoverStableSnapshot,
-    props.onSetDirectoryThreadsCollapsed,
-  );
-  const releasedSetDirectorySettledCollapsed = useRevealListChange(
-    revealHoverStableSnapshot,
-    props.onSetDirectorySettledCollapsed,
-  );
-  const releasedSetDirectorySnoozedCollapsed = useRevealListChange(
-    revealHoverStableSnapshot,
-    props.onSetDirectorySnoozedCollapsed,
-  );
-  const releasedSetSubthreadsCollapsed = useRevealListChange(
-    revealHoverStableSnapshot,
-    props.onSetSubthreadsCollapsed,
-  );
-  // Directories and a lens with a Pinned group are the ones whose pin action
-  // moves a row (into or out of the group), so they have to reveal the
-  // result. Elsewhere pins render in place and the freeze must survive the
-  // write. One stable wrapper spanning both, rather than a lens-dependent
-  // identity: a row's `memo` cannot bail out past a handler that changes
-  // when the lens does.
-  //
-  // A pin also opens a closed Pinned group: selection follows the thread
-  // into the group, and a closed group would hide the selected row.
-  function revealPinChange<Result>(operation: () => Result): Result {
-    return lensShowsPinOrder(props.browseMode, pinnedThreadsOnTop)
-      ? revealHoverStableSnapshot(operation)
-      : operation();
-  }
-  const setThreadPin = useStableRowCallback(
-    props.onSetThreadPin
-      ? (thread: NavigationThreadSummary, pinned: boolean): Promise<void> => {
-          if (pinned && pinnedGroupShown && props.pinnedGroupCollapsed) {
-            props.onSetPinnedGroupCollapsed?.(false);
-          }
-          return revealPinChange(() => props.onSetThreadPin!(thread, pinned));
-        }
-      : undefined,
-  );
-  const releasedUpdateSubthreadOrder = useRevealListChange(
-    revealHoverStableSnapshot,
-    props.onUpdateSubthreadOrder,
-  );
-  // A drop on a row. The tray the thread lands in opens, so the drop shows
-  // where the thread went rather than making it vanish. A refused drop
-  // closes it again. Resolves the owner's answer, so a drop can follow up.
-  const nestThread = useRevealListChange(
-    revealHoverStableSnapshot,
-    props.onSetThreadParent
-      ? (thread: NavigationThreadSummary, parent: NavigationThreadSummary): Promise<boolean | void> => {
-          const setCollapsed = parent.subthreadsCollapsed === true
-            ? props.onSetSubthreadsCollapsed
-            : undefined;
-          void setCollapsed?.(parent, false);
-          return props.onSetThreadParent!(thread, parent.id, parent.source, !parent.federation).then((saved) => {
-            if (saved === false) void setCollapsed?.(parent, true);
-            return saved;
-          });
-        }
-      : undefined,
-  );
-  // The row callbacks this component only forwards. (`onDetachPullRequest`
-  // is absent: the rows get this component's own `detachPullRequests`, which
-  // owns the confirmation dialog and is already stable.) They are stable in the
-  // app today because `App` happens to supply stable references, and that is
-  // not a contract a memoized row should rest on — the row's bail-out must
-  // hold whatever an ancestor does with its own arrows.
-  const forwardedPrefetchPullRequests = useStableRowCallback(
-    props.onPrefetchPullRequests,
-  );
-  const forwardedPrefetchGitWorkingState = useStableRowCallback(
-    props.onPrefetchGitWorkingState,
-  );
-  const forwardedRevealSelectedThreadComplete = useStableRowCallback(
-    props.onRevealSelectedThreadComplete,
-  );
-  const forwardedSetThreadReaction = useStableRowCallback(
-    props.onSetThreadReaction,
-  );
-  const forwardedUnbindMessagingBinding = useStableRowCallback(
-    props.onUnbindMessagingBinding,
-  );
-  // Every member is permanently stable, so the object itself needs no memo —
-  // nothing reads its identity, only the handlers it carries. Each one is
-  // `undefined` exactly when its operation is, because presence is what the
-  // lists read to decide whether to render the affordance at all.
-  const hoverReleasedListHandlers = {
-    openLaunchpad: releasedOpenLaunchpad,
-    reorderDirectoryPins: releasedReorderDirectoryPins,
-    reorderThreadPins: releasedReorderThreadPins,
-    setDirectoryPin: releasedSetDirectoryPin,
-    setDirectoryThreadsCollapsed: releasedSetDirectoryThreadsCollapsed,
-    setDirectorySettledCollapsed: releasedSetDirectorySettledCollapsed,
-    setDirectorySnoozedCollapsed: releasedSetDirectorySnoozedCollapsed,
-    setSubthreadsCollapsed: releasedSetSubthreadsCollapsed,
-    setThreadPin,
-    nestThread,
-    updateSubthreadOrder: releasedUpdateSubthreadOrder,
-  };
   // Counts cover the owner's full population, independently of the visible lens range.
   const ownerCountPage = props.pagedNavigation?.resources.get("directory-index")?.state.page;
   // Coverage reports discovery progress separately. Suppressing the owner's
