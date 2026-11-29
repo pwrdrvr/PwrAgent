@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { createHmac, randomBytes } from "node:crypto";
 
 export type GitSubprocessPurpose =
-  | "unspecified" | "directory-enrichment" | "directory-status"
+  | "unspecified" | "directory-enrichment" | "directory-status" | "branch-probe"
   | "working-state" | "pr-remotes" | "pr-discovery" | "pr-local-head"
   | "pr-review-coverage" | "review-working-tree" | "stack-checkout" | "stack-status"
   | "worktree-archive" | "worktree-restore";
