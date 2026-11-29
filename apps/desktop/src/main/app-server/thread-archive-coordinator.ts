@@ -376,7 +376,10 @@ export class ThreadArchiveCoordinator {
     this.drainArchiveCleanupOverflow();
     this.dispatchReleasedArchiveCleanups(this.archiveWorktreeReferences.readyIntents());
     // A drained queue ends its batch; the next batch reads the fleet afresh.
-    if (!this.archiveCleanupQueue.pendingKeys().length && !this.archiveCleanupOverflow.size) this.cleanupInventory.clearBatch();
+    if (this.isArchiveCleanupIdle()) {
+      this.cleanupInventory.clearBatch();
+      this.purgeArchiveDependencyTrash();
+    }
   }, () => {
     if (this.context.lifecycle.closed) return;
     // The physical queue also paces audits, hourly repair and recovery. Only
@@ -2014,7 +2017,11 @@ export class ThreadArchiveCoordinator {
   }
 
   async resumeArchiveCleanupsAtStartup(): Promise<void> {
-    if (this.context.lifecycle.closed || this.archiveCleanupResumeStarted || !this.archiveCleanupCheckpointStore) return;
+    if (this.context.lifecycle.closed || this.archiveCleanupResumeStarted) return;
+    if (!this.archiveCleanupCheckpointStore) {
+      this.purgeArchiveDependencyTrash();
+      return;
+    }
     this.archiveCleanupResumeStarted = true;
     const recovered = this.archiveCleanupCheckpointStore.recover(this.host().runtimeInstanceId, this.host().resolveLiveProfileRuntimeInstanceIdsFn);
     const candidates = [...new Map(recovered.map((intent) => [buildThreadIdentityKey(intent.backend, intent.threadId), intent])).values()]
@@ -2041,7 +2048,19 @@ export class ThreadArchiveCoordinator {
     // Recovery claims every saved intent before dispatch. Retire completed
     // claims once the batch drains, even when none retained a reference row;
     // otherwise a crash before clean quit replays those terminal outcomes.
-    if (!this.context.lifecycle.closed) this.tryCheckpointArchiveCleanupsForQuit("recovery-drain");
+    if (!this.context.lifecycle.closed) {
+      this.tryCheckpointArchiveCleanupsForQuit("recovery-drain");
+      this.purgeArchiveDependencyTrash();
+    }
+  }
+
+  private isArchiveCleanupIdle(): boolean {
+    return !this.archiveCleanupQueue.pendingKeys().length && !this.archiveCleanupOverflow.size;
+  }
+
+  private purgeArchiveDependencyTrash(): void {
+    void this.host().worktreeArchiveService.dependencyTrash?.purgeWhenIdle(() =>
+      !this.context.lifecycle.closed && this.isArchiveCleanupIdle());
   }
 
   private async observeArchiveCleanupCompletion(completion: Promise<ArchiveThreadResponse>, params: {
@@ -3842,7 +3861,10 @@ export class ThreadArchiveCoordinator {
               maxSnapshotBytes: params.snapshotLimitBytes ?? this.reviewedSnapshotLimitFor(params.backend, params.thread.id),
               ...(params.approvedLockReason !== undefined ? { approvedLockReason: params.approvedLockReason } : {}),
               beforeRemove: usesRemovalAdmission ? () => admitRemoval(admission) : undefined,
-              ...(usesRemovalAdmission ? { onCheckoutVerified: (checkout: CheckoutIdentity) => { expectedCheckout ??= checkout; } } : {}),
+              ...(usesRemovalAdmission ? {
+                deferIgnoredDependencies: true,
+                onCheckoutVerified: (checkout: CheckoutIdentity) => { expectedCheckout ??= checkout; },
+              } : {}),
               ...(expectedCheckout ? { expectedCheckout } : {}),
             });
             break;

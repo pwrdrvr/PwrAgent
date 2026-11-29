@@ -19,7 +19,7 @@ import {
   vi,
 } from "vitest";
 import { applyNavigationLaunchpadDefaultsPatch, buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
-import { claimAgentReviewBudget, rearmAgentReviewBudget, type AgentReviewAdmission, type AgentReviewBudget, type OperatorReviewInput } from "@pwragent/owner-core/agent-review-admission";
+import { claimAgentReviewBudget, preserveAgentReviewBudgetForRepair, rearmAgentReviewBudget, type AgentReviewAdmission, type AgentReviewBudget, type OperatorReviewInput } from "@pwragent/owner-core/agent-review-admission";
 import { buildFederatedThreadRef } from "@pwragent/shared/contracts/federation";
 import { buildNavigationSnapshot } from "@pwragent/shared/navigation-state";
 import { buildPrependPinRank } from "@pwragent/shared/thread-pins";
@@ -586,6 +586,11 @@ export function createOverlayStoreMock(params?: {
       const key = buildThreadIdentityKey(backend, threadId);
       const next = rearmAgentReviewBudget(reviewBudgets.get(key), input);
       if (next) reviewBudgets.set(key, next);
+    },
+    preserveAgentReviewBudgetForRepair: ({ backend, threadId }: Pick<AgentReviewAdmission, "backend" | "threadId">, turnId: string) => {
+      const key = buildThreadIdentityKey(backend, threadId);
+      const previous = preserveAgentReviewBudgetForRepair(reviewBudgets.get(key), turnId);
+      if (previous) reviewBudgets.set(key, previous);
     },
     listAllActivePrStatusWatches: async (): Promise<ThreadPullRequestWatchSummary[]> => [],
     listActiveThreadPrStatusWatches: async (_params: {

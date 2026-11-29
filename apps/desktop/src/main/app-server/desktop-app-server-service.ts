@@ -96,6 +96,7 @@ import {
   type ThreadPendingWakesResponse,
 } from "@pwragent/shared/contracts/thread-pending-wakes";
 import { findRemoteHomeDirectoryIndex } from "@pwragent/shared/federation-project-match";
+import type { FactoryProjectOption } from "@pwragent/shared/factory-projection";
 import {
   buildThreadPendingWakes,
   stopThreadPendingWake,
@@ -1282,7 +1283,13 @@ function isStalePrStatus(current: PrStatusRegistryEntry, pr: PrSummary, fetchedA
 /** Bounded sample of PR keys carried by the stale-observation debug line. */
 const STALE_PR_OBSERVATION_LOG_SAMPLE = 5;
 
+type FactoryOrigin = Awaited<ReturnType<typeof readFactoryOrigin>>;
+/** How long a project's origin is reused when Factory re-lists projects on focus. */
+const FACTORY_ORIGIN_TTL_MS = 30_000;
+
 class DesktopAppServerService {
+  /** Origins by project path. Factory re-lists projects on every focus of its window. */
+  private readonly factoryOrigins = new Map<string, { at: number; origin: Promise<FactoryOrigin | undefined> }>();
   private readonly pendingWakesCache = new ThreadPendingWakesCache(async (thread, options) =>
     await buildThreadPendingWakes(this.pendingWakeReaders(), thread, {
       ...options,
@@ -3920,14 +3927,32 @@ class DesktopAppServerService {
     });
   }
 
-  async listFactoryProjects() {
-    const projects = await this.getOverlayStore().listDirectoryLaunchpads();
-    return projects.flatMap((project) =>
+  async listFactoryProjects(): Promise<FactoryProjectOption[]> {
+    const projects = (await this.getOverlayStore().listDirectoryLaunchpads()).flatMap((project) =>
       project.directoryKind === "directory" && project.registeredAt !== undefined
         && project.directoryPath && project.federationTarget?.scope !== "remote"
         ? [{ key: project.directoryKey, label: project.directoryLabel, path: project.directoryPath }]
         : [],
     );
+    // The operator picks a project, not a repository name: origin names it.
+    // One `git remote get-url` per registered project, reused briefly, because
+    // the list is read again whenever the Factory window regains focus. A read
+    // still checks origin itself.
+    const now = Date.now();
+    for (const [path, cached] of this.factoryOrigins) {
+      if (now - cached.at >= FACTORY_ORIGIN_TTL_MS) this.factoryOrigins.delete(path);
+    }
+    return await Promise.all(projects.map(async (project) => {
+      let cached = this.factoryOrigins.get(project.path);
+      if (!cached) {
+        cached = { at: now, origin: readFactoryOrigin(project.path).catch(() => undefined) };
+        this.factoryOrigins.set(project.path, cached);
+      }
+      const origin = await cached.origin;
+      return origin?.host === "github.com" && !origin.owner.includes("/")
+        ? { ...project, origin: { owner: origin.owner, repository: origin.repo } }
+        : project;
+    }));
   }
 
   getForgeCiClient(): ForgeCiClient {

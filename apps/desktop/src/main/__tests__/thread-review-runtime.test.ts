@@ -174,7 +174,7 @@ describe("review tracking runtime eligibility", () => {
       id: review.id, itemId, status: "deferred", note: "Later.", todoId: closed.id,
     })).toThrow("That to-do card is closed.");
     expect(getThreadReviewService().get(review.id)?.items[0]?.status).toBe("open");
-    const deferred = handler.reviews!.update(THREAD, {
+    const { review: deferred } = handler.reviews!.update(THREAD, {
       id: review.id, itemId, status: "deferred", note: "Needs a design pass.", todoId: todo.id,
     });
     expect(deferred.items[0]).toMatchObject({

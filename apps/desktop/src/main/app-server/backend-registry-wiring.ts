@@ -91,6 +91,7 @@ import { GitWorkingStateService } from "./git-working-state-service";
 import { resolveWorktreeRepositoryDirectory } from "./thread-directory-enricher";
 import { GitWorkspaceHandoffService } from "./git-workspace-handoff-service";
 import { WorktreeArchiveService } from "./worktree-archive-service";
+import { ArchiveDependencyTrash } from "./archive-dependency-trash";
 import { WorktreeRecoveryService } from "./worktree-recovery-service";
 import { userHomeWorktreesRoot } from "../settings/desktop-config";
 import { WORKTREE_FOLDER_MARKER } from "../settings/worktree-folder-check";
@@ -979,7 +980,12 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     });
   const worktreeArchiveService =
     options?.worktreeArchiveService ??
-    new WorktreeArchiveService({ gitEnv: codexEnv });
+    new WorktreeArchiveService({
+      gitEnv: codexEnv,
+      dependencyTrash: process.platform === "darwin"
+        ? new ArchiveDependencyTrash(resolveActiveProfilePath("state/archive-dependency-trash"))
+        : undefined,
+    });
   const worktreeRecoveryService =
     options?.worktreeRecoveryService ??
     new WorktreeRecoveryService({ gitEnv: codexEnv });
@@ -1576,6 +1582,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         readAgentReviewBudget: (...args) => overlayStore.readAgentReviewBudget(...args),
         claimAgentReview: (...args) => overlayStore.claimAgentReview(...args),
         rearmAgentReviews: (...args) => overlayStore.rearmAgentReviews(...args),
+        preserveAgentReviewBudgetForRepair: (...args) => overlayStore.preserveAgentReviewBudgetForRepair(...args),
       },
       archive: {
         setThreadArchiveTombstone: (...args) => overlayStore.setThreadArchiveTombstone(...args),

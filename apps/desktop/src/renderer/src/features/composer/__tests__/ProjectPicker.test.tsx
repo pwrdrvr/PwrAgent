@@ -138,6 +138,33 @@ describe("ProjectPicker", () => {
     expect(rows[0]).toHaveTextContent("PwrAgent");
   });
 
+  it.each([
+    ["listing directories", [dirA, dirB], ""],
+    ["showing no matches", [dirA, dirB], "zzz"],
+  ])("gives the listbox only options and presentational wrappers while %s", (_case, directories, query) => {
+    render(
+      <ProjectPicker
+        directories={directories}
+        onSelect={() => undefined}
+        onPickFromDisk={() => undefined}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /choose a project/i }));
+    if (query) fireEvent.change(screen.getByPlaceholderText("Find a directory"), { target: { value: query } });
+    const list = screen.getByRole("listbox", { name: /tracked directories/i });
+    // axe's aria-required-children / -parent and listitem rules: a listbox
+    // owns options, and an <li> between them must not claim to be a list item.
+    for (const child of Array.from(list.children)) {
+      expect(["presentation", "none", "option"]).toContain(child.getAttribute("role"));
+    }
+    for (const option of within(list).queryAllByRole("option")) {
+      for (let node = option.parentElement; node && node !== list; node = node.parentElement) {
+        expect(["presentation", "none"]).toContain(node.getAttribute("role"));
+      }
+    }
+  });
+
   it("filters by query against label or path", () => {
     render(
       <ProjectPicker

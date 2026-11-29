@@ -1,6 +1,6 @@
 import type {
   FactoryBranchProjection, FactoryEvidenceSnapshot, FactoryProjectProjection,
-  FactoryProjectPullRequest, FactoryReceiptStatus,
+  FactoryProjectPullRequest, FactoryPullRequestActivity, FactoryReceiptProjection, FactoryReceiptStatus,
 } from "@pwragent/shared/factory-projection";
 import type { FactoryWorkItem } from "@pwragent/shared/factory-work-item";
 
@@ -33,7 +33,7 @@ export function prStatus(pr: FactoryProjectPullRequest, evidence?: FactoryEviden
   if (!pr.firstParty) return { lane: "Paused", reason: "Head is outside the selected repository" };
   if (pr.lifecycle !== "open") return { lane: "Paused", reason: pr.lifecycle === "merged" ? "Merged on GitHub" : "Closed on GitHub" };
   if (pr.draft) return { lane: "Paused", reason: "Draft pull request" };
-  if (!evidence) return { lane: "Next", reason: "Open to read evidence" };
+  if (!evidence) return activityStatus(pr.activity);
   if (evidence.ci === "conflict" || evidence.review === "conflict") return { lane: "Needs you", reason: "Evidence conflicts" };
   if (evidence.ci === "failed") return { lane: "Needs you", reason: "Checks failed" };
   if (evidence.review === "blocked") return { lane: "Needs you", reason: "Review reported blockers" };
@@ -41,6 +41,19 @@ export function prStatus(pr: FactoryProjectPullRequest, evidence?: FactoryEviden
   if (evidence.review === "stale_head") return { lane: "Needs you", reason: "Review refers to an earlier head" };
   if (evidence.ci === "pending") return { lane: "Now", reason: "Checks in progress" };
   return { lane: "Next", reason: "Landing evidence incomplete" };
+}
+
+/**
+ * An unopened row's lane, from what GitHub reported with the list. A failure
+ * or a change request needs the operator. Nothing here is clearance, so a row
+ * never reaches past Next on these signals.
+ */
+function activityStatus(activity?: FactoryPullRequestActivity): FactoryStatus {
+  if (activity?.checks === "failed") return { lane: "Needs you", reason: "Checks failed on GitHub" };
+  if (activity?.review === "changes_requested") return { lane: "Needs you", reason: "Changes requested on GitHub" };
+  if (activity?.checks === "pending") return { lane: "Now", reason: "Checks in progress" };
+  if (activity?.checks === "passed") return { lane: "Next", reason: "Checks passed on GitHub. Open to read clearance" };
+  return { lane: "Next", reason: "Open to read evidence" };
 }
 
 function branchStatus({ branch, compared }: FactoryBranchRow): FactoryStatus {
@@ -83,6 +96,8 @@ export type FactoryRow = FactoryStatus & {
   branch?: FactoryBranchProjection;
   compared?: FactoryRevision;
   pr?: FactoryProjectPullRequest;
+  /** Evidence read for this row's PR, when it was opened. */
+  evidence?: FactoryEvidenceSnapshot;
   title: string;
   context: string;
 };
@@ -106,6 +121,7 @@ export function factoryRows(
       title: pr.title || `Pull request #${pr.number}`,
       context: `#${pr.number} · Pull request`,
       pr,
+      ...(observed ? { evidence: observed } : {}),
       ...prStatus(pr, observed),
     }];
   });
@@ -122,6 +138,7 @@ export function factoryRows(
     branch: local.branch,
     compared: local.compared,
     pr: published,
+    ...(linked ? { evidence: linked } : {}),
     ...status,
   }, ...rows];
 }
@@ -136,4 +153,75 @@ export const RECEIPT_STATUS: Record<FactoryReceiptStatus, string> = {
   pending: "Pending",
   failed: "Failed",
   conflict: "Conflicting",
+};
+
+export const FACTORY_STAGES = ["Publish", "Checks", "Review", "Land"] as const;
+export type FactoryStage = (typeof FACTORY_STAGES)[number];
+export type FactoryStageState = "done" | "active" | "blocked" | "waiting";
+export type FactoryTrack = Record<FactoryStage, FactoryStageState>;
+
+/**
+ * Where a row stands on its way to main. Each stage reads its own
+ * observation, so a stage is blocked exactly when the row's lane rules found
+ * a problem there. Review is never done: Factory has no clearance to show.
+ */
+export function factoryTrack(row: FactoryRow): FactoryTrack {
+  const { pr, branch, evidence } = row;
+  if (pr?.lifecycle === "merged" && pr.firstParty) return { Publish: "done", Checks: "done", Review: "done", Land: "done" };
+  const unpublished = branch && (branch.publication === "mismatch" || branch.publication === "revision_changed");
+  // Local review receipts count once the branch's head and base resolve, as in its lane.
+  const localReview = !!branch?.headOid && !!branch.baseOid && branch.receipts.some(attention);
+  if (!pr || pr.lifecycle !== "open" || pr.draft || !pr.firstParty) {
+    const local = branch && !pr;
+    return {
+      Publish: unpublished ? "blocked" : pr?.draft || (local && branch.headOid && branch.baseOid) ? "active" : "waiting",
+      Checks: "waiting",
+      Review: local && localReview ? "blocked" : "waiting",
+      Land: "waiting",
+    };
+  }
+  return {
+    Publish: unpublished ? "blocked" : "done",
+    Checks: evidence ? evidenceChecks(evidence, rollupPassedAtHead(pr, evidence)) : activityChecks(pr.activity),
+    Review: localReview ? "blocked"
+      : evidence ? evidenceReview(evidence) : pr.activity?.review === "changes_requested" ? "blocked" : "waiting",
+    Land: "waiting",
+  };
+}
+
+function attention(receipt: FactoryReceiptProjection): boolean {
+  return ["failed", "conflict", "stale_head", "stale_base"].includes(receipt.status);
+}
+
+function evidenceChecks(evidence: FactoryEvidenceSnapshot, rollupPassed: boolean): FactoryStageState {
+  if (evidence.ci === "failed" || evidence.ci === "conflict" || evidence.revisionState !== "current") return "blocked";
+  if (evidence.ci === "pending") return "active";
+  return evidence.ci === "passed" || (evidence.ci === "inconclusive" && rollupPassed) ? "done" : "waiting";
+}
+
+/**
+ * GitHub's check rollup passed for the very head the evidence read. With no
+ * required checks selected, read evidence stays inconclusive even then, and
+ * opening a green PR must not take its passing checks away.
+ */
+export function rollupPassedAtHead(pr: FactoryProjectPullRequest | undefined, evidence: FactoryEvidenceSnapshot): boolean {
+  const head = evidence.revision?.headOid;
+  return pr?.activity?.checks === "passed" && !!head && pr.revision?.headOid === head;
+}
+
+function evidenceReview(evidence: FactoryEvidenceSnapshot): FactoryStageState {
+  return evidence.review === "blocked" || evidence.review === "conflict" || evidence.review === "stale_head" ? "blocked" : "waiting";
+}
+
+function activityChecks(activity?: FactoryPullRequestActivity): FactoryStageState {
+  switch (activity?.checks) {
+    case "passed": return "done";
+    case "failed": return "blocked";
+    case "pending": return "active";
+    default: return "waiting";
+  }
+}
+
+export const STAGE_STATE: Record<FactoryStageState, string> = {
+  done: "done", active: "in progress", blocked: "needs you", waiting: "not started",
 };

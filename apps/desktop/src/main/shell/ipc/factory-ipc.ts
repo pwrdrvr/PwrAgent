@@ -1,16 +1,14 @@
 import type { FactoryAdmission } from "@pwragent/owner-core/factory-admission";
-import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
+import { ipcMain, type IpcMainInvokeEvent } from "electron";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryProjectOption, FactoryProjectProjection } from "@pwragent/shared/factory-projection";
 import {
   FACTORY_ADMISSION_CHANNEL,
   FACTORY_LANDING_CHANNEL,
   FACTORY_OPEN_THREAD_CHANNEL,
-  FACTORY_OPEN_WINDOW_CHANNEL,
   FACTORY_PROJECT_READ_CHANNEL,
   FACTORY_PROJECTS_CHANNEL,
 } from "../../../shared/ipc";
-import { showFactoryWindow } from "../factory-window";
 import { primaryMainWindowWebContents } from "../primary-main-window";
 import { federationTargetForChannelSubscriber, isFactoryWindowWebContents, isLocalMainWindowWebContents } from "../window-channels";
 import { requestShowThread } from "../window-show-thread";
@@ -20,7 +18,6 @@ const channels = [
   FACTORY_LANDING_CHANNEL,
   FACTORY_PROJECT_READ_CHANNEL,
   FACTORY_PROJECTS_CHANNEL,
-  FACTORY_OPEN_WINDOW_CHANNEL,
   FACTORY_OPEN_THREAD_CHANNEL,
 ];
 
@@ -64,12 +61,6 @@ export function registerFactoryIpcHandlers(owner: {
   ipcMain.handle(FACTORY_PROJECTS_CHANNEL, (event) => {
     requireFactoryWindow(event);
     return owner.listFactoryProjects();
-  });
-  ipcMain.handle(FACTORY_OPEN_WINDOW_CHANNEL, (event) => {
-    if (!isTopFrame(event) || !isLocalMainWindowWebContents(event.sender)) {
-      throw new Error("Open Factory from the local main window.");
-    }
-    showFactoryWindow({ sourceWindow: BrowserWindow.fromWebContents(event.sender) ?? undefined });
   });
   ipcMain.handle(FACTORY_OPEN_THREAD_CHANNEL, (event, reference: unknown) => {
     requireFactoryWindow(event);

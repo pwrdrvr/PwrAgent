@@ -43,7 +43,7 @@ try {
         testOnly: unit.testOnly,
         harness: harnessReferences(root),
       };
-      plan = await planImpact(files, { unit, e2e: e2eInputs });
+      plan = await planImpact(files, { unit: (changes) => unit(changes, diff), e2e: e2eInputs });
       if (process.env.LINUX_E2E_SHADOW === "true" && plan.unit.mode === "selected" && plan.e2e.mode === "full") {
         try {
           linuxE2eShadow = await planLinuxE2eShadow({

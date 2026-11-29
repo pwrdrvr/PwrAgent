@@ -14,7 +14,7 @@ const captureDir = process.env.PWRAGENT_FACTORY_CAPTURE_DIR;
 const before = process.env.PWRAGENT_FACTORY_CAPTURE_BASELINE === "1";
 
 for (const theme of (captureDir ? ["dark", "light"] : ["dark"]) as ("dark" | "light")[]) {
-  test(`opens Factory from the profile menu and follows owner evidence (${theme})`, async () => {
+  test(`opens Factory from View and follows owner evidence (${theme})`, async () => {
     let seed: Awaited<ReturnType<typeof seedFactoryBoard>>;
     const app = await launchElectronApp({
       fixturePath,
@@ -27,11 +27,6 @@ for (const theme of (captureDir ? ["dark", "light"] : ["dark"]) as ("dark" | "li
     try {
       const { worktree, head, base } = seed!;
       const factory = await openFactoryBoard(app);
-      if (!before) {
-        const refresh = factory.getByRole("button", { name: "Refresh projects", exact: true });
-        await refresh.click();
-        await expect(refresh).toBeEnabled();
-      }
       await factory.getByText("Read a local branch", { exact: true }).click();
       await factory.getByRole("combobox", { name: "Tracking record", exact: true }).click();
       await factory.getByRole("option", { name: "Linear issue", exact: true }).click();
@@ -42,7 +37,7 @@ for (const theme of (captureDir ? ["dark", "light"] : ["dark"]) as ("dark" | "li
       const row = queue.getByRole("button", { name: /^fix\/keyboard-focus\b/ });
       await expect(row).toBeVisible();
       await expect(row).toHaveAttribute("data-row-key", `linear:${issue}`);
-      await expect(factory.getByText(`Aster · ${before ? "pwrdrvr" : repositoryOwner}/${factoryRepositoryName}`, { exact: true })).toBeVisible();
+      await expect(factory.getByText(`${before ? "pwrdrvr" : repositoryOwner}/${factoryRepositoryName}`, { exact: true })).toBeVisible();
       const suffix = `${theme}-${before ? "before" : "after"}.png`;
       if (captureDir) {
         await mkdir(captureDir, { recursive: true });
@@ -53,6 +48,11 @@ for (const theme of (captureDir ? ["dark", "light"] : ["dark"]) as ("dark" | "li
       await row.press("Enter");
       const drawer = factory.getByRole("complementary");
       await expect(drawer.getByRole("heading", { name: branch, exact: true })).toBeFocused();
+      if (!before) {
+        // Nothing moved, so the object IDs start folded under Revisions.
+        await expect(drawer.getByText(head, { exact: true })).toBeHidden();
+        await drawer.locator("summary", { hasText: "Revisions" }).click();
+      }
       await expect(drawer.getByText(head, { exact: true })).toBeVisible();
       await expect(drawer.getByText(base, { exact: true })).toBeVisible();
       await expect(drawer.getByText(reviewId, { exact: true })).toBeVisible();
@@ -80,7 +80,6 @@ for (const theme of (captureDir ? ["dark", "light"] : ["dark"]) as ("dark" | "li
         BrowserWindow.getAllWindows().find((window) => window.webContents.getURL().endsWith("#factory"))?.setSize(1100, 800);
       });
       await factory.keyboard.press("Escape");
-      const scope = factory.getByText("Project and evidence source", { exact: true });
       const branchForm = factory.getByText("Read a local branch", { exact: true });
       const alternateRecords: Array<{ label: string; item: FactoryWorkItem; filename: string }> = [
         { label: "GitHub issue", item: { provider: "github", kind: "issue", repositoryId: "R_aster_fixture", number: 42 }, filename: "github-issue" },
@@ -88,7 +87,6 @@ for (const theme of (captureDir ? ["dark", "light"] : ["dark"]) as ("dark" | "li
         { label: "Jira issue", item: { provider: "jira", siteId: "aster-cloud", id: "10042" }, filename: "jira-issue" },
       ];
       for (const { label, item, filename } of alternateRecords) {
-        if (!await scope.evaluate((summary) => summary.closest("details")?.open)) await scope.click();
         if (!await branchForm.evaluate((summary) => summary.closest("details")?.open)) await branchForm.click();
         await factory.getByRole("combobox", { name: "Tracking record", exact: true }).click();
         await factory.getByRole("option", { name: label, exact: true }).click();
