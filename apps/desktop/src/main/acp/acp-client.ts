@@ -24,7 +24,7 @@ import type {
   AppServerThreadMessagePart,
   ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import type { AcpThreadRewindPoint, GrokWorkflowBudgetPolicy } from "@pwragent/shared/contracts/agent";
+import type { AcpThreadRewindPoint } from "@pwragent/shared/contracts/agent";
 import type {
   BackendAcpRuntimeCapabilities,
   BackendAcpRuntimeConfigOption,
@@ -97,10 +97,7 @@ import {
 import { AcpClientRequestHandler } from "./acp-client-request-handler.js";
 import { AcpClientTerminalHost } from "./acp-client-terminals.js";
 import type { AcpMcpBridge } from "./acp-mcp-bridge.js";
-import {
-  isAntigravitySteerableVersion,
-  isPwrAgentGrokBuildVersion,
-} from "./acp-agent-capabilities.js";
+import { isAntigravitySteerableVersion } from "./acp-agent-capabilities.js";
 import {
   normalizeGrokBillingStatus,
   type AcpProviderStatus,
@@ -468,8 +465,8 @@ type AcpSessionUpdateEvent = {
 };
 
 export class AcpSessionTransferBusyError extends Error {
-  constructor(readonly ready: Promise<void>) {
-    super("Wait for Antigravity's active work to finish before moving the session.");
+  constructor(readonly ready: Promise<void>, label = "Antigravity") {
+    super(`Wait for ${label}'s active work to finish before moving the session.`);
   }
 }
 
@@ -477,9 +474,10 @@ export type AcpAgentClientOptions = {
   backendId: AcpBackendId;
   agentDisplayName?: string;
   antigravityFullAccess?: boolean;
+  /** Process-level execution mode enforced by launch flags (e.g. Grok multi-slot). */
+  processExecutionMode?: ThreadExecutionMode;
   assertSessionOwner?: (sessionId: string) => void;
   initialRuntimeCapabilities?: BackendAcpRuntimeCapabilities;
-  /** Bound to the launched build; vendor Grok does not implement the extension. */
   supportsTurnSteering?: boolean;
   rolloutStore?: AcpRolloutStoreLike;
   store: AcpSessionStoreLike;
@@ -749,6 +747,16 @@ export class AcpAgentClient {
       sessionCompaction: true,
       sessionNotices: true,
       ...this.options.clientCapabilities,
+      // Grok's generic client silently denies Auto classifier refusals;
+      // "extension" prompts the user without writing persistent command grants.
+      ...(this.options.backendId === "acp:grok" || this.options.clientCapabilities?.requestMeta
+        ? {
+            requestMeta: {
+              ...(this.options.backendId === "acp:grok" ? { clientType: "extension" } : {}),
+              ...this.options.clientCapabilities?.requestMeta,
+            },
+          }
+        : {}),
     };
     const result = await this.requestInitializeWithFallback(clientCapOptions);
     const parsedInit = parseAcpInitializeResponse(result);
@@ -1114,13 +1122,14 @@ export class AcpAgentClient {
   }
 
   async closeSessionForTransfer(sessionId: string): Promise<void> {
+    const label = this.options.backendId === "acp:grok" ? "Grok" : "Antigravity";
     if (this.sessionTransferBusy(sessionId)) {
       const waiter = this.transferWaiters.get(sessionId) ?? Promise.withResolvers<void>();
       this.transferWaiters.set(sessionId, waiter);
-      throw new AcpSessionTransferBusyError(waiter.promise);
+      throw new AcpSessionTransferBusyError(waiter.promise, label);
     }
     if (!await this.closeOwnedSession(sessionId, true)) {
-      throw new Error("This Antigravity runtime cannot close the session for transfer.");
+      throw new Error(`This ${label} runtime cannot close the session for transfer.`);
     }
     this.normalizers.delete(sessionId);
   }
@@ -1442,8 +1451,7 @@ export class AcpAgentClient {
       return this.options.supportsTurnSteering === true;
     }
     return this.options.backendId === "acp:grok"
-      && (this.options.supportsTurnSteering === true
-        || isPwrAgentGrokBuildVersion(this.runtimeCapabilities?.agentInfo?.version));
+      && this.options.supportsTurnSteering === true;
   }
 
   // Count the whole public operation, including setup before the transport
@@ -1644,48 +1652,92 @@ export class AcpAgentClient {
       const reload = this.reloadBeforeRequest(params.sessionId);
       if (reload) await reload;
       const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
+      const imageBlocks = params.content.filter(
+        (block): block is Extract<AcpPromptContentBlock, { type: "image" }> =>
+          block.type === "image",
+      );
       const response = asRecord(await this.options.transport.request(
-        "_x.ai/session/steer",
+        "_x.ai/interject",
         {
           sessionId: protocolSessionId,
           text: params.text,
-          interjectionId: params.interjectionId,
-          content: params.content,
+          ...(imageBlocks.length > 0 ? { content: imageBlocks } : {}),
         },
         ACP_REWIND_REQUEST_TIMEOUT_MS,
       ));
       const result = asRecord(response?.result) ?? response;
-      const delivery = readStringValue(result, "delivery");
-      if (delivery !== "currentTurn" && delivery !== "nextTurn") {
-        throw new Error("Grok steering response did not identify its delivery turn");
+      const status = readStringValue(result, "status");
+      if (status !== "queued") {
+        throw new Error("Grok did not queue the interjection");
       }
-      const lightweightAttachments = persistableAttachmentParts(params.parts);
-      if (lightweightAttachments?.length) {
-        const receivedAt = this.now();
-        const turnId =
-          this.activeTurns.get(params.sessionId)?.turnId ?? `steer:${params.interjectionId}`;
-        const displayPrompt = params.prompt ?? params.text;
+      const receivedAt = this.now();
+      const activeTurn = this.activeTurns.get(params.sessionId);
+      const displayPrompt = params.prompt ?? params.text;
+      if (activeTurn) {
+        const messageId = `user:${activeTurn.turnId}:steer:${params.interjectionId}`;
+        const normalizer = this.normalizerFor(params.sessionId);
+        const previousActiveAssistantId = normalizer.readActiveAssistantMessageId();
+        const replay = normalizer.recordSteeredUserPrompt({
+          sessionId: params.sessionId,
+          messageId,
+          prompt: displayPrompt,
+          ...(params.parts?.length ? { parts: params.parts } : {}),
+          turnId: activeTurn.turnId,
+          receivedAt,
+        });
+        const completedAssistantMessage = previousActiveAssistantId
+          ? normalizer.readMessageEntry(previousActiveAssistantId)
+          : undefined;
+        const update: Record<string, unknown> = {
+          kind: "pwragent_steered_user_prompt",
+          messageId,
+          prompt: displayPrompt,
+          ...(params.parts?.length ? { parts: params.parts } : {}),
+          turnId: activeTurn.turnId,
+          createdAt: receivedAt,
+        };
         try {
-          this.options.rolloutStore?.appendUpdate({
-            backendId: this.options.backendId,
-            sessionId: params.sessionId,
-            receivedAt,
-            update: {
-              kind: "pwragent_prompt_attachments",
-              turnId,
-              textDigest: acpReplayPromptTextDigest(displayPrompt),
-              attachmentParts: lightweightAttachments,
-            },
-          });
+          this.appendHistoryUpdate(params.sessionId, receivedAt, update);
         } catch (error) {
-          acpClientLog.warn("Could not persist accepted Grok steering attachments", {
+          acpClientLog.warn("Could not persist accepted Grok steering message", {
             sessionId: params.sessionId,
-            turnId,
+            turnId: activeTurn.turnId,
             error: error instanceof Error ? error.message : String(error),
           });
         }
+        this.notifySessionUpdate({
+          sessionId: params.sessionId,
+          update,
+          replay,
+          turnId: activeTurn.turnId,
+          ...(completedAssistantMessage ? { completedAssistantMessage } : {}),
+        });
+      } else {
+        const lightweightAttachments = persistableAttachmentParts(params.parts);
+        if (lightweightAttachments?.length) {
+          const turnId = `steer:${params.interjectionId}`;
+          try {
+            this.options.rolloutStore?.appendUpdate({
+              backendId: this.options.backendId,
+              sessionId: params.sessionId,
+              receivedAt,
+              update: {
+                kind: "pwragent_prompt_attachments",
+                turnId,
+                textDigest: acpReplayPromptTextDigest(displayPrompt),
+                attachmentParts: lightweightAttachments,
+              },
+            });
+          } catch (error) {
+            acpClientLog.warn("Could not persist accepted Grok steering attachments", {
+              sessionId: params.sessionId,
+              turnId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+          }
+        }
       }
-      return { delivery };
+      return { delivery: "currentTurn" };
     });
   }
 
@@ -1847,43 +1899,6 @@ export class AcpAgentClient {
     return { delivery: "currentTurn" };
   }
 
-  async configureWorkflowBudget(params: {
-    sessionId: string;
-    defaultAgentBudget?: number;
-    maxAgentBudget?: number;
-  }): Promise<GrokWorkflowBudgetPolicy> {
-    return await this.withOperation(async () => {
-      const reload = this.reloadBeforeRequest(params.sessionId);
-      if (reload) await reload;
-      const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
-      const response = asRecord(await this.options.transport.request(
-        "_x.ai/session/workflow_budget",
-        {
-          sessionId: protocolSessionId,
-          ...(params.defaultAgentBudget !== undefined
-            ? { defaultAgentBudget: params.defaultAgentBudget }
-            : {}),
-          ...(params.maxAgentBudget !== undefined
-            ? { maxAgentBudget: params.maxAgentBudget }
-            : {}),
-        },
-        ACP_REWIND_REQUEST_TIMEOUT_MS,
-      ));
-      const result = asRecord(response?.result) ?? response;
-      const defaultAgentBudget = readFiniteNumber(result, "defaultAgentBudget");
-      const maxAgentBudget = readFiniteNumber(result, "maxAgentBudget");
-      if (
-        defaultAgentBudget === undefined
-        || maxAgentBudget === undefined
-        || !Number.isInteger(defaultAgentBudget)
-        || !Number.isInteger(maxAgentBudget)
-      ) {
-        throw new Error("Grok workflow-budget response was invalid");
-      }
-      return { defaultAgentBudget, maxAgentBudget };
-    });
-  }
-
   async startSession(params: {
     sessionId?: string;
     cwd?: string;
@@ -1923,6 +1938,10 @@ export class AcpAgentClient {
     if (this.options.antigravityFullAccess !== undefined
       && this.options.antigravityFullAccess !== (params.executionMode === "full-access")) {
       throw new Error("The Antigravity process does not match the new thread's access.");
+    }
+    if (this.options.processExecutionMode !== undefined
+      && this.options.processExecutionMode !== (params.executionMode ?? "default")) {
+      throw new Error("The Grok process does not match the new thread's access.");
     }
     const handoff = params.workspaceHandoff;
     const rolloutStore = this.options.rolloutStore;
@@ -2284,8 +2303,13 @@ export class AcpAgentClient {
     const storedDigest = stored?.agentInstructionsDigest;
     metadata = {
       ...captured,
-      ...(this.options.antigravityFullAccess !== undefined && stored
-        ? { executionMode: acpSessionExecutionMode(stored), antigravityFullAccessConfirmed: stored.antigravityFullAccessConfirmed }
+      ...((this.options.antigravityFullAccess !== undefined || this.options.processExecutionMode !== undefined) && stored
+        ? {
+            executionMode: acpSessionExecutionMode(stored),
+            ...(this.options.antigravityFullAccess !== undefined
+              ? { antigravityFullAccessConfirmed: stored.antigravityFullAccessConfirmed }
+              : {}),
+          }
         : {}),
       ...(stored?.antigravityWorkspaceContextDelivered && protocolSessionIdForMetadata(stored) === protocolSessionIdForMetadata(metadata)
         ? { antigravityWorkspaceContextDelivered: true }
@@ -5083,9 +5107,11 @@ export class AcpAgentClient {
     receivedAt: number,
     update: Record<string, unknown>,
   ): void {
-    const verifiedReplay = this.sessionLoadReplays.get(
-      this.protocolSessionIdFor(sessionId),
-    );
+    const metadata = this.options.store.getSession(this.options.backendId, sessionId);
+    const protocolSessionId = metadata
+      ? protocolSessionIdForMetadata(metadata)
+      : this.agentSessionIdsByAppSessionId.get(sessionId) ?? sessionId;
+    const verifiedReplay = this.sessionLoadReplays.get(protocolSessionId);
     // Keep a durable fallback until this exact session has successfully
     // replayed timestamped provider history. An advertised capability alone
     // cannot prove that session/load returned usable transcript history, and
@@ -5250,11 +5276,21 @@ export class AcpAgentClient {
 
   private assertPromptAccess(sessionId: string): void {
     const fullAccess = this.options.antigravityFullAccess;
-    if (fullAccess === undefined) return;
-    this.options.assertSessionOwner?.(sessionId);
-    const session = this.options.store.getSession(this.options.backendId, sessionId);
-    if (!session || fullAccess !== (acpSessionExecutionMode(session) === "full-access")) {
-      throw new Error("The Antigravity process does not match the thread's applied access. Try again.");
+    if (fullAccess !== undefined) {
+      this.options.assertSessionOwner?.(sessionId);
+      const session = this.options.store.getSession(this.options.backendId, sessionId);
+      if (!session || fullAccess !== (acpSessionExecutionMode(session) === "full-access")) {
+        throw new Error("The Antigravity process does not match the thread's applied access. Try again.");
+      }
+      return;
+    }
+    const processMode = this.options.processExecutionMode;
+    if (processMode !== undefined) {
+      this.options.assertSessionOwner?.(sessionId);
+      const session = this.options.store.getSession(this.options.backendId, sessionId);
+      if (!session || acpSessionExecutionMode(session) !== processMode) {
+        throw new Error("The Grok process does not match the thread's applied access. Try again.");
+      }
     }
   }
 

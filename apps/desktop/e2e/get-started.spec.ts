@@ -562,7 +562,14 @@ test.describe("Get started", () => {
       for (const [id, command] of expected) {
         const row = agentRow(app, id);
         await expect(row).toContainText("Not installed");
-        await row.getByRole("button", { name: "Install", exact: true }).click();
+        if (id === "grok") {
+          await expect(
+            row.getByRole("button", { name: "Install Grok Build", exact: true }),
+          ).toBeVisible();
+          await row.getByRole("button", { name: "Install it yourself instead", exact: true }).click();
+        } else {
+          await row.getByRole("button", { name: "Install", exact: true }).click();
+        }
         await expect(row.getByText(command).first()).toBeVisible();
         await expect(row.getByRole("link", { name: "Official setup guide" })).toBeVisible();
       }

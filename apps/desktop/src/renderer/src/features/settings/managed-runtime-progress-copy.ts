@@ -51,7 +51,7 @@ const RUNTIME_NAMES: Record<ManagedRuntimeId, string> = {
   antigravity: "Google Antigravity",
   codex: "pwrdrvr/codex",
   "openai-codex": "OpenAI Codex",
-  grok: "pwrdrvr/grok-build",
+  grok: "SpaceXAI Grok Build",
   git: "PwrDrvr Git",
 };
 
@@ -156,7 +156,9 @@ export function managedRuntimeProgressCopy(
           ? "Checking Google’s release manifest…"
           : progress.runtime === "openai-codex"
             ? "Asking npm for OpenAI’s latest Codex release…"
-            : `Asking GitHub for the latest ${runtimeName} release…`,
+            : progress.runtime === "grok"
+              ? "Asking npm for SpaceXAI’s latest Grok Build release…"
+              : `Asking GitHub for the latest ${runtimeName} release…`,
       };
     case "downloading": {
       const { receivedBytes, totalBytes } = progress;
@@ -179,11 +181,13 @@ export function managedRuntimeProgressCopy(
         eyebrow: "Verifying",
         message: progress.runtime === "antigravity"
           ? "Checking the archive against Google’s published SHA-512…"
-          : progress.runtime === "git"
-            ? "Checking the archive against its published SHA-256…"
-            : progress.runtime === "openai-codex"
-              ? "Checking the archive against OpenAI’s published SHA-256…"
-              : "Checking the SHA-256 and the signature…",
+          : progress.runtime === "grok"
+            ? "Checking the archive against npm’s published SHA-512…"
+            : progress.runtime === "git"
+              ? "Checking the archive against its published SHA-256…"
+              : progress.runtime === "openai-codex"
+                ? "Checking the archive against OpenAI’s published SHA-256…"
+                : "Checking the SHA-256 and the signature…",
       };
     case "unpacking":
       return {
@@ -203,7 +207,9 @@ export function managedRuntimeProgressCopy(
           ? "Checking ACP startup and activating the verified release…"
           : progress.runtime === "openai-codex"
             ? "Starting the new Codex to confirm its version…"
-            : "Moving the verified build into place…",
+            : progress.runtime === "grok"
+              ? "Starting the new Grok Build to confirm its version…"
+              : "Moving the verified build into place…",
       };
     case "ready":
       if (progress.runtime === "git") {

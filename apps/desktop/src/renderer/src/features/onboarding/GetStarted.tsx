@@ -21,7 +21,10 @@ import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
 import { useModalDialog } from "../../lib/useModalDialog";
 import type { ClaudeSignInControls } from "../notifications/useClaudeSignIn";
 import { findCodexLaunchFailure } from "../notifications/CodexLaunchNotice";
-import { ManagedRuntimeProgressStrip } from "../settings/ManagedRuntimeProgress";
+import {
+  ManagedRuntimeProgressStrip,
+  useManagedRuntimeProgress,
+} from "../settings/ManagedRuntimeProgress";
 import { useOpenAiCodexInstall } from "../settings/useOpenAiCodexInstall";
 import type { DesktopSettingsState } from "../settings/useDesktopSettings";
 import type { ManagedRuntimeProgress } from "../../../../shared/managed-runtime-progress";
@@ -618,11 +621,21 @@ export type AgentsModel = {
   /** The command that signs in the Claude Code CLI PwrAgent found. */
   claudeLoginCommand: string;
   codexInstall: CodexInstallModel;
+  grokInstall?: GrokInstallModel;
 };
 
 /** PwrAgent installing OpenAI’s Codex from this page. */
 type CodexInstallModel = {
   offer?: CodexInstallOffer;
+  installing: boolean;
+  error?: string;
+  progress?: ManagedRuntimeProgress;
+  install: () => Promise<void>;
+};
+
+/** PwrAgent installing SpaceXAI’s official Grok Build from this page. */
+type GrokInstallModel = {
+  supported: boolean;
   installing: boolean;
   error?: string;
   progress?: ManagedRuntimeProgress;
@@ -850,6 +863,10 @@ export function useGetStartedAgents(params: {
     desktopApi,
     refresh,
   });
+  const grokInstall = useGrokInstall({
+    desktopApi,
+    refresh,
+  });
   const rows = useMemo((): AgentRow[] => AGENTS.map((definition) => {
     let state: GetStartedAgentState;
     if (definition.id === "codex") {
@@ -892,6 +909,7 @@ export function useGetStartedAgents(params: {
     claudeLoginCommand: backends?.find((backend) => backend.kind === "claude")?.claude?.loginCommand
       ?? CLAUDE_SIGN_IN_COMMAND,
     codexInstall,
+    grokInstall,
   };
 }
 
@@ -931,6 +949,55 @@ function useCodexInstall(params: {
     },
   });
   return { offer, ...install };
+}
+
+/**
+ * Install SpaceXAI's official Grok Build for a user with no working Grok CLI.
+ */
+function useGrokInstall(params: {
+  desktopApi?: DesktopApi;
+  refresh: () => Promise<void>;
+}): GrokInstallModel {
+  const { desktopApi, refresh } = params;
+  const request = desktopApi?.grokSetup;
+  const [supported, setSupported] = useState(false);
+  const [installing, setInstalling] = useState(false);
+  const [error, setError] = useState<string>();
+  const progress = useManagedRuntimeProgress(desktopApi, "grok", { installing });
+
+  useEffect(() => {
+    if (!request) {
+      setSupported(false);
+      return;
+    }
+    let current = true;
+    void request({ action: "read" }).then((result) => {
+      if (!current) return;
+      setSupported(result.ok && result.runtime?.status !== "unsupported");
+    }).catch(() => {
+      if (current) setSupported(false);
+    });
+    return () => { current = false; };
+  }, [request]);
+
+  const install = useCallback(async (): Promise<void> => {
+    if (!request) return;
+    setInstalling(true);
+    setError(undefined);
+    const result = await request({ action: "install" }).catch(() => ({
+      ok: false as const,
+      message: "Could not finish setting up Grok Build. Try again or install it manually.",
+    }));
+    setInstalling(false);
+    if (!result.ok) {
+      setError(result.message);
+      return;
+    }
+    window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+    await refresh();
+  }, [refresh, request]);
+
+  return { supported, installing, error, progress, install };
 }
 
 export function AgentList(props: {
@@ -1020,6 +1087,11 @@ function AgentRowView(props: {
   const codexProgress = definition.id === "codex" ? codexInstall.progress : undefined;
   const codexInstalling = codexInstall.installing
     || (codexProgress !== undefined && codexProgress.phase !== "ready" && codexProgress.phase !== "failed");
+  const grokInstall = definition.id === "grok" ? props.agents.grokInstall : undefined;
+  const grokInstallOffer = definition.id === "grok" && state.kind === "not-installed" && grokInstall?.supported === true;
+  const grokProgress = grokInstall?.progress;
+  const grokInstalling = grokInstall?.installing === true
+    || (grokProgress !== undefined && grokProgress.phase !== "ready" && grokProgress.phase !== "failed");
 
   const copy = (value: string): void => {
     setCopied(undefined);
@@ -1065,6 +1137,17 @@ function AgentRowView(props: {
         onClick={() => void props.agents.codexInstall.install()}
       >
         {codexInstalling ? "Installing…" : "Install Codex"}
+      </button>
+    );
+  } else if (action === "install" && grokInstallOffer && grokInstall) {
+    actionNode = (
+      <button
+        type="button"
+        className="get-started__btn get-started__btn--primary"
+        disabled={grokInstalling}
+        onClick={() => void grokInstall.install()}
+      >
+        {grokInstalling ? "Installing…" : "Install Grok Build"}
       </button>
     );
   } else if (action === "install") {
@@ -1151,9 +1234,14 @@ function AgentRowView(props: {
       ? "PwrAgent can install OpenAI’s Codex for you and keep it up to date."
       : codexInstallOffer?.reason === "broken" && state.kind === "not-installed"
         ? "The Codex on this computer doesn't start. PwrAgent can install OpenAI’s Codex for you."
-        : "detail" in state ? state.detail : undefined;
+        : grokInstallOffer
+          ? "PwrAgent can install SpaceXAI’s Grok Build for you and keep it up to date."
+          : "detail" in state ? state.detail : undefined;
   const showCodexInstallPanel = definition.id === "codex"
     && (codexInstallOffer !== undefined || codexProgress !== undefined || codexInstall.error !== undefined);
+  const showGrokInstallPanel = definition.id === "grok"
+    && grokInstall !== undefined
+    && (grokInstallOffer || grokProgress !== undefined || grokInstall.error !== undefined);
 
   return (
     <li className={`get-started__agent is-${state.kind}`} data-agent={definition.id}>
@@ -1170,6 +1258,18 @@ function AgentRowView(props: {
         <CodexInstallPanel
           install={codexInstall}
           installing={codexInstalling}
+          manualOpen={expanded}
+          manualPanelId={panelId}
+          onToggleManual={state.kind === "not-installed" ? () => {
+            if (!expanded) props.agents.noteSetupStep();
+            setExpanded(!expanded);
+          } : undefined}
+        />
+      ) : null}
+      {showGrokInstallPanel && grokInstall ? (
+        <GrokInstallPanel
+          install={grokInstall}
+          installing={grokInstalling}
           manualOpen={expanded}
           manualPanelId={panelId}
           onToggleManual={state.kind === "not-installed" ? () => {
@@ -1261,6 +1361,40 @@ function CodexInstallPanel(props: {
         <p className="get-started__error" role="status">{install.error}</p>
       ) : null}
       {props.onToggleManual && offer?.reason !== "outdated" ? (
+        <button
+          type="button"
+          className="get-started__btn get-started__btn--link"
+          aria-expanded={props.manualOpen}
+          aria-controls={props.manualPanelId}
+          onClick={props.onToggleManual}
+        >
+          {props.manualOpen ? "Hide install commands" : "Install it yourself instead"}
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+function GrokInstallPanel(props: {
+  install: GrokInstallModel;
+  installing: boolean;
+  manualOpen: boolean;
+  manualPanelId: string;
+  onToggleManual?: () => void;
+}) {
+  const { install } = props;
+  return (
+    <div className="get-started__agent-panel">
+      {install.progress ? (
+        <ManagedRuntimeProgressStrip
+          progress={install.progress}
+          onRetry={props.installing ? undefined : () => void install.install()}
+        />
+      ) : null}
+      {install.error && install.progress?.phase !== "failed" ? (
+        <p className="get-started__error" role="status">{install.error}</p>
+      ) : null}
+      {props.onToggleManual ? (
         <button
           type="button"
           className="get-started__btn get-started__btn--link"

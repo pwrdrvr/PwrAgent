@@ -8649,7 +8649,10 @@ button.stack-display__thread,
   z-index: 50;
   flex-direction: column;
   width: 316px;
-  max-height: min(404px, calc(100vh - 16px));
+  /* A fixed height: placement reads the measured box to choose above or
+     below the anchor, so a panel that shrank as search hid the category tabs
+     and filtered the grid jumped toward the anchor on every keystroke. */
+  height: min(378px, calc(100vh - 16px));
   overflow: hidden;
   border: 1px solid var(--border-strong);
   border-radius: 8px;
@@ -8771,11 +8774,10 @@ button.stack-display__thread,
 
 .reaction-picker__body {
   display: flex;
-  flex: 1 1 auto;
+  flex: 1 1 0;
   flex-direction: column;
   gap: 10px;
   min-height: 112px;
-  max-height: 268px;
   padding: 8px;
   overflow-y: auto;
   overscroll-behavior: contain;
@@ -49158,6 +49160,19 @@ button.details-row {
   color: var(--status-error);
 }
 
+.composer__queued--unavailable {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.composer__queued--unavailable.composer__queued--failed {
+  border-color: var(--danger-border);
+  background: color-mix(in srgb, var(--danger-soft) 40%, var(--bg-panel-elevated));
+}
+
+.composer__queued--unavailable.composer__queued--failed .composer__queued-label {
+  color: var(--danger-text);
+}
+
 /* A paused row is in the band but out of line. A dashed edge marks it rather
    than a new color: the band already spends danger on held rows and the
    accent on scheduled ones. */
@@ -49229,6 +49244,20 @@ button.details-row {
   line-height: 1.35;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.composer__queued-text--wrap {
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.composer__queued-note {
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
 }
 
 .composer__queued-error {
@@ -52598,9 +52627,15 @@ button.composer__subthread-source-parent:hover {
      `useComposerPopoverClamp` keeps it inside the settings row. */
   right: 0;
   left: auto;
-  min-width: max(100%, 360px);
-  max-width: min(440px, calc(100vw - 32px));
-  max-height: min(440px, calc(100dvh - 128px));
+  /* A fixed box, like `.project-picker__pop` and `.reference-picker__pop`.
+     Sized from its results, the panel narrowed to the longest surviving
+     branch name and, anchored by its bottom edge, dropped the search field
+     toward the trigger on every keystroke. Only `__list` scrolls. */
+  width: 440px;
+  max-width: calc(100vw - 32px);
+  height: 420px;
+  max-height: calc(100dvh - 128px);
+  overflow: hidden;
 }
 
 /* Dialog variant: the picker stands in for a form field (the handoff dialog's
@@ -52631,7 +52666,7 @@ button.composer__subthread-source-parent:hover {
 .branch-picker--dialog .branch-picker__menu {
   right: auto;
   left: 0;
-  min-width: 100%;
+  width: 100%;
   max-width: 100%;
 }
 
@@ -52653,9 +52688,13 @@ button.composer__subthread-source-parent:hover {
   min-width: min(100%, 420px);
   width: min(640px, calc(100vw - 32px));
   max-width: calc(100vw - 32px);
+  height: min(420px, calc(100dvh - 128px));
 }
 
 .branch-picker__list {
+  /* The fixed panel's only growing child: a short filtered list leaves its
+     empty space at the bottom instead of resizing the panel. */
+  flex: 1 1 0;
   display: flex;
   flex-direction: column;
 }
@@ -53503,54 +53542,6 @@ button.composer__subthread-source-parent:hover {
   font-size: 12px;
   font-weight: 600;
   white-space: nowrap;
-}
-
-.workflow-budget-dialog__fields {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-  margin-top: 14px;
-}
-
-.workflow-budget-dialog__fields label {
-  display: grid;
-  gap: 6px;
-  padding: 10px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--bg-panel);
-  color: var(--text-primary);
-  font-size: 12px;
-  font-weight: 600;
-}
-
-.workflow-budget-dialog__fields input {
-  width: 100%;
-  padding: 6px 8px;
-  border: 1px solid var(--border-subtle);
-  border-radius: 6px;
-  background: var(--bg-input);
-  color: var(--text-primary);
-  font: inherit;
-}
-
-.workflow-budget-dialog__fields input:focus-visible {
-  border-color: var(--accent-border);
-  outline: 2px solid var(--focus-ring);
-  outline-offset: 1px;
-}
-
-.workflow-budget-dialog__fields small {
-  color: var(--text-muted);
-  font-size: 11px;
-  font-weight: 400;
-  line-height: 1.35;
-}
-
-@media (max-width: 620px) {
-  .workflow-budget-dialog__fields {
-    grid-template-columns: 1fr;
-  }
 }
 
 .workspace-handoff-dialog__summary {
@@ -57926,6 +57917,7 @@ button.stepped-bar__tick:focus-visible {
    reduced-motion behavior; see the media query below. */
 
 .pending-spinner {
+  display: inline-block;
   flex: 0 0 auto;
   width: 14px;
   height: 14px;
@@ -61744,10 +61736,12 @@ details.launchpad-pending__output > summary .launchpad-pending__command-label {
 }
 
 /* No fixed cap: `placePanel` measures what the viewport actually allows and
-   sets the panel's `max-height` inline, so the list takes whatever is left
-   after the search row and the action row. `min-height: 0` is what lets it
-   shrink inside the flex column rather than overflowing the panel. */
+   sets the panel's `height` inline, so the list takes whatever is left
+   after the search row and the action row, at any filter. `min-height: 0`
+   is what lets it shrink inside the flex column rather than overflowing
+   the panel. */
 .messaging-surface-picker__list {
+  flex: 1 1 0;
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;

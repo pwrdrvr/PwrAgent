@@ -830,25 +830,6 @@ export type UndoThreadRewindResponse = {
   updatedAt: number;
 };
 
-export type GrokWorkflowBudgetPolicy = {
-  defaultAgentBudget: number;
-  maxAgentBudget: number;
-};
-
-export type ConfigureGrokWorkflowBudgetRequest = {
-  backend: "acp:grok";
-  federationTarget?: FederationTarget;
-  threadId: ThreadIdentifier;
-  defaultAgentBudget?: number;
-  maxAgentBudget?: number;
-};
-
-export type ConfigureGrokWorkflowBudgetResponse = {
-  backend: "acp:grok";
-  threadId: ThreadIdentifier;
-  policy: GrokWorkflowBudgetPolicy;
-};
-
 export type SetThreadExecutionModeRequest = {
   backend: AppServerBackendKind;
   federationTarget?: FederationTarget;

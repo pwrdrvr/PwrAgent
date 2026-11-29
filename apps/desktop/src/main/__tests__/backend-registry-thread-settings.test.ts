@@ -714,10 +714,11 @@ describe("DesktopBackendRegistry", () => {
     await registry.close();
   });
 
-  it.each(["kimi", "grok"])("uses the native %s permission selector without legacy slash commands", async (registryId) => {
+  it("uses the native kimi permission selector without legacy slash commands", async () => {
+    const registryId = "kimi";
     const sessions: AcpSessionMetadata[] = [];
     const acpBackendId = `acp:${registryId}` as AcpBackendId;
-    const optionId = registryId === "grok" ? "permission_mode" : "approval-mode";
+    const optionId = "approval-mode";
     const sendControlPrompt = vi.fn(async () => ({ text: "" }));
     const acpClient = {
       initialize: vi.fn(async () => undefined),
@@ -750,7 +751,7 @@ describe("DesktopBackendRegistry", () => {
       setRuntimeOption: vi.fn(
         async (): Promise<BackendAcpSessionRuntimeState> => ({
           configValues: { [optionId]: "yolo" },
-          currentModeId: registryId === "grok" ? "default" : "yolo",
+          currentModeId: "yolo",
           updatedAt: 2000,
         }),
       ),
@@ -857,7 +858,7 @@ describe("DesktopBackendRegistry", () => {
 
     acpClient.setRuntimeOption.mockResolvedValueOnce({
       configValues: { [optionId]: "auto" },
-      currentModeId: registryId === "grok" ? "default" : "auto",
+      currentModeId: "auto",
       updatedAt: 3000,
     });
     await registry.setAcpSessionRuntimeOption({
@@ -868,7 +869,7 @@ describe("DesktopBackendRegistry", () => {
       value: "auto",
     });
     expect(sendControlPrompt).not.toHaveBeenCalled();
-    expect(sessions[0]?.acpRuntime?.currentModeId).toBe(registryId === "grok" ? "default" : "auto");
+    expect(sessions[0]?.acpRuntime?.currentModeId).toBe("auto");
     expect(sessions[0]?.acpRuntime?.configValues?.[optionId]).toBe("auto");
     await expect(
       overlayStore.getThreadOverlayState({
@@ -963,13 +964,13 @@ describe("DesktopBackendRegistry", () => {
   it.each([
     { sessionPermission: "auto", recorded: "default" },
     { sessionPermission: "yolo", recorded: "full-access" },
-  ] as const)("records $recorded when a Grok Full Access start applies $sessionPermission", async ({ sessionPermission, recorded }) => {
-    const backend = "acp:grok" as AcpBackendId;
+  ] as const)("records $recorded when a Kimi Full Access start applies $sessionPermission", async ({ sessionPermission, recorded }) => {
+    const backend = "acp:kimi" as AcpBackendId;
     const runtimeCapabilities: BackendAcpRuntimeCapabilities = {
       schemaVersion: 1,
       status: "discovered",
       configOptions: [{
-        id: "permission_mode",
+        id: "approval-mode",
         label: "Permissions",
         category: "mode",
         type: "select",
@@ -985,11 +986,7 @@ describe("DesktopBackendRegistry", () => {
     const { registry, acpClient } = createKimiAcpRegistry({
       acpBackendId: backend,
       sessions,
-      installedAgent: {
-        ...createKimiAgentRecord(backend, runtimeCapabilities),
-        registryId: "grok",
-        name: "Grok",
-      },
+      installedAgent: createKimiAgentRecord(backend, runtimeCapabilities),
     });
     // The client records the permission the session applied: `auto` when
     // the new session's own reply lists no `yolo`.
@@ -997,7 +994,7 @@ describe("DesktopBackendRegistry", () => {
       const session = sessions.find((candidate) => candidate.sessionId === params.sessionId)!;
       session.acpRuntime = {
         ...session.acpRuntime,
-        configValues: { ...session.acpRuntime?.configValues, permission_mode: sessionPermission },
+        configValues: { ...session.acpRuntime?.configValues, "approval-mode": sessionPermission },
         updatedAt: 1001,
       };
       return session.acpRuntime;
@@ -1006,28 +1003,27 @@ describe("DesktopBackendRegistry", () => {
       backend,
       cwd: "/repo/project",
       executionMode: "full-access",
-      acpRuntime: { configValues: { permission_mode: "yolo" }, updatedAt: 1000 },
+      acpRuntime: { configValues: { "approval-mode": "yolo" }, updatedAt: 1000 },
     });
     expect(response.executionMode).toBe(recorded);
     expect(sessions[0]?.executionMode).toBe(recorded);
     await registry.close();
   });
 
-  it.each([false, true])("runs Grok slash permission controls with planning modes advertised=%s", async (planningModes) => {
-    // Regression test for the Grok-ACP Full Access bug: creating a Grok
-    // thread with executionMode="full-access" must persist that mode to
-    // session metadata AND surface it via listThreads, so the chip and
-    // composer dropdown both read "Full Access" right after thread
-    // creation. The slash command itself is fire-and-forget — Grok
-    // returns no text confirmation, unlike Kimi's /yolo — so we trust a
-    // clean resolve from sendControlPrompt.
+  it.each([false, true])("runs Grok multi-slot permission controls with planning modes advertised=%s", async (planningModes) => {
+    // Creating a Grok thread with executionMode="full-access" launches the
+    // dedicated --always-approve slot, persists "full-access" to session
+    // metadata, surfaces it via listThreads, and switches back to "default"
+    // via session/close + session/load without legacy slash control prompts.
     const sessions: AcpSessionMetadata[] = [];
     const acpBackendId = "acp:grok" as AcpBackendId;
-    const sendControlPrompt = vi
-      .fn(async () => ({ text: "" }));
-    const acpClient = {
+    const sendControlPrompt = vi.fn(async () => ({ text: "" }));
+    const createdSlots: Array<{ args: string[]; mode?: string }> = [];
+    const makeSlotClient = (slotMode: "default" | "auto" | "full-access") => ({
       initialize: vi.fn(async () => undefined),
       dispose: vi.fn(),
+      supportsSessionLoad: () => true,
+      closeSessionForTransfer: vi.fn(async () => undefined),
       startSession: vi.fn(async (params: {
         cwd?: string;
         executionMode: "default" | "auto" | "full-access";
@@ -1039,11 +1035,7 @@ describe("DesktopBackendRegistry", () => {
           cwd: params.cwd,
           createdAt: 1000,
           updatedAt: 1000,
-          // Slash-controlled backends start the agent in "default" and
-          // immediately flip via the slash command — so the seed mode
-          // here is whatever startAcpSession passes, NOT the
-          // user-requested target.
-          executionMode: params.executionMode,
+          executionMode: slotMode,
           ...(planningModes ? { acpRuntime: { currentModeId: "plan", updatedAt: 1000 } } : {}),
           status: "idle",
         };
@@ -1057,12 +1049,18 @@ describe("DesktopBackendRegistry", () => {
       })),
       sendControlPrompt,
       ensureSession: vi.fn(async () => undefined),
-      loadSession: vi.fn(async (): Promise<AppServerThreadReplay> => ({
-        entries: [],
-        messages: [],
-        pagination: { supportsPagination: false, hasPreviousPage: false },
-        threadStatus: "idle",
-      })),
+      loadSession: vi.fn(async (metadata: AcpSessionMetadata): Promise<AppServerThreadReplay> => {
+        const existing = sessions.find((candidate) => candidate.sessionId === metadata.sessionId);
+        if (existing) {
+          existing.executionMode = slotMode;
+        }
+        return {
+          entries: [],
+          messages: [],
+          pagination: { supportsPagination: false, hasPreviousPage: false },
+          threadStatus: "idle",
+        };
+      }),
       refreshSession: vi.fn(async () => undefined),
       cancelSession: vi.fn(),
       readReplay: vi.fn((): AppServerThreadReplay => ({
@@ -1071,7 +1069,7 @@ describe("DesktopBackendRegistry", () => {
         pagination: { supportsPagination: false, hasPreviousPage: false },
         threadStatus: "idle",
       })),
-    };
+    });
     const overlayStore = createOverlayStoreMock();
     const registry = createDesktopBackendRegistry({
       codexClient: new MockBackendClient({ threads: [] }),
@@ -1081,7 +1079,7 @@ describe("DesktopBackendRegistry", () => {
           backendId: acpBackendId,
           registryId: "grok",
           name: "Grok",
-          version: "0.2.3",
+          version: "1.0.92",
           ...(planningModes ? {
             runtimeCapabilities: {
               schemaVersion: 1 as const,
@@ -1111,7 +1109,16 @@ describe("DesktopBackendRegistry", () => {
         },
       ]),
       acpSessionStore: createAcpSessionStoreMock(sessions),
-      createAcpClient: () => acpClient,
+      createAcpClient: (agent) => {
+        const args = [...(agent.launchDescriptor?.args ?? [])];
+        const mode = args.includes("--always-approve")
+          ? "full-access"
+          : args.includes("auto")
+            ? "auto"
+            : "default";
+        createdSlots.push({ args, mode });
+        return makeSlotClient(mode);
+      },
     });
 
     const backends = await registry.listBackends({ includeUnavailable: true });
@@ -1119,6 +1126,7 @@ describe("DesktopBackendRegistry", () => {
       .toMatchObject({
         executionModes: [
           { mode: "default", available: true },
+          { mode: "auto", available: true },
           { mode: "full-access", available: true },
         ],
       });
@@ -1134,24 +1142,15 @@ describe("DesktopBackendRegistry", () => {
       executionMode: "full-access",
     });
 
-    expect(sendControlPrompt).toHaveBeenCalledWith({
-      sessionId: "grok-session-1",
-      prompt: "/always-approve on",
+    expect(sendControlPrompt).not.toHaveBeenCalled();
+    expect(createdSlots).toContainEqual({
+      args: ["agent", "--always-approve", "stdio"],
+      mode: "full-access",
     });
     expect(sessions[0]?.executionMode).toBe("full-access");
-    await expect(
-      overlayStore.getThreadOverlayState({
-        backend: acpBackendId,
-        threadId: "grok-session-1",
-      }),
-    ).resolves.toMatchObject({
-      executionMode: "full-access",
-    });
 
-    // This is the assertion the user-reported bug fails on: listThreads
-    // must surface the just-applied "full-access" mode so the renderer
-    // chip + composer dropdown both reflect the user's choice the moment
-    // the thread opens.
+    // listThreads must surface the just-applied "full-access" mode so the
+    // renderer chip + composer dropdown both reflect the user's choice.
     const threads = await registry.listThreads({ backend: acpBackendId });
     const thread = threads.find(
       (candidate) => candidate.id === "grok-session-1",
@@ -1168,10 +1167,6 @@ describe("DesktopBackendRegistry", () => {
         value: "default",
       });
       expect(sessions[0]?.executionMode).toBe("full-access");
-      await expect(overlayStore.getThreadOverlayState({
-        backend: acpBackendId,
-        threadId: "grok-session-1",
-      })).resolves.toMatchObject({ executionMode: "full-access" });
     }
 
     const permissionEvents: AgentEvent[] = [];
@@ -1201,7 +1196,6 @@ describe("DesktopBackendRegistry", () => {
     ).resolves.toEqual({ decision: "approve" });
     expect(permissionEvents).toEqual([]);
 
-    sendControlPrompt.mockClear();
     await expect(
       registry.setThreadExecutionMode({
         backend: acpBackendId,
@@ -1213,9 +1207,10 @@ describe("DesktopBackendRegistry", () => {
       threadId: "grok-session-1",
       executionMode: "default",
     });
-    expect(sendControlPrompt).toHaveBeenCalledWith({
-      sessionId: "grok-session-1",
-      prompt: "/always-approve off",
+    expect(sendControlPrompt).not.toHaveBeenCalled();
+    expect(createdSlots).toContainEqual({
+      args: ["--permission-mode", "default", "agent", "stdio"],
+      mode: "default",
     });
     expect(sessions[0]?.executionMode).toBe("default");
     await expect(

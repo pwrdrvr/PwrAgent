@@ -85,6 +85,7 @@ export type AcpInitializeClientOptions = {
   sessionCompaction?: boolean;
   sessionNotices?: boolean;
   meta?: Record<string, unknown>;
+  requestMeta?: Record<string, unknown>;
 };
 
 export type AcpUsageCost = {
@@ -795,6 +796,7 @@ export function buildAcpInitializeParams(
       protocolVersion: ACP_PROTOCOL_VERSION_V1,
       clientCapabilities,
       clientInfo: info,
+      ...(options.requestMeta ? { _meta: options.requestMeta } : {}),
     };
   }
 
@@ -820,6 +822,7 @@ export function buildAcpInitializeParams(
     clientInfo: info,
     capabilities: v2Capabilities,
     info,
+    ...(options.requestMeta ? { _meta: options.requestMeta } : {}),
   };
 }
 
