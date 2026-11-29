@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { AppServerThreadFileDiffRef } from "@pwragent/shared/contracts/normalized-app-server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TranscriptDiff } from "../TranscriptDiff";
@@ -121,8 +121,14 @@ describe("TranscriptDiff", () => {
     );
 
     expect(screen.getByText("Loading diff...")).toBeInTheDocument();
-    await screen.findByText(/beta\/index/);
-    expect(screen.getByText("const keep3 = 3;")).toBeInTheDocument();
+    await screen.findByText(
+      (_, element) => element?.tagName === "CODE" && /beta\/index/.test(element.textContent ?? ""),
+    );
+    expect(
+      screen.getByText(
+        (_, element) => element?.tagName === "CODE" && element.textContent === "const keep3 = 3;",
+      ),
+    ).toBeInTheDocument();
     expect(getThreadFileDiff).toHaveBeenCalledWith({ ref: diffRef });
   });
 
@@ -197,5 +203,44 @@ describe("TranscriptDiff", () => {
     const pathEl = container.querySelector(".transcript-diff__path");
     expect(pathEl).toHaveTextContent("src/example.ts");
     expect(pathEl).toHaveAttribute("title", "/repo/src/example.ts");
+  });
+
+  it("supports Unified and Split view modes, intraline marks, and syntax highlighting", async () => {
+    const { container } = render(<TranscriptDiff detail={DETAIL} />);
+
+    // Intraline emphasis highlights the changed segments on paired removed/added edits.
+    const marks = Array.from(container.querySelectorAll("mark.transcript-diff__intraline")).map(
+      (node) => node.textContent,
+    );
+    expect(marks).toContain("/index");
+    expect(marks).toContain("before");
+    expect(marks).toContain("after");
+
+    // Syntax highlighting resolves lazily for .ts files using CSS-var tokens.
+    await waitFor(() => {
+      const styledToken = container.querySelector<HTMLSpanElement>(
+        ".transcript-diff__text span[style]",
+      );
+      expect(styledToken).not.toBeNull();
+      expect(styledToken!.style.color).toMatch(/^var\(--syntax-/);
+    });
+
+    // Switching to Split view renders paired side-by-side rows.
+    const splitButton = screen.getByRole("button", { name: "Split" });
+    const unifiedButton = screen.getByRole("button", { name: "Unified" });
+    expect(unifiedButton).toHaveAttribute("aria-pressed", "true");
+    expect(splitButton).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.click(splitButton);
+    expect(splitButton).toHaveAttribute("aria-pressed", "true");
+    expect(unifiedButton).toHaveAttribute("aria-pressed", "false");
+    expect(container.querySelectorAll(".transcript-diff__split-row").length).toBeGreaterThan(0);
+    expect(container.querySelector(".transcript-diff__split-cell--removed")).not.toBeNull();
+    expect(container.querySelector(".transcript-diff__split-cell--added")).not.toBeNull();
+  });
+
+  it("hides the Unified/Split mode switch in compact narrow-rail mode", () => {
+    render(<TranscriptDiff detail={DETAIL} compact />);
+    expect(screen.queryByRole("group", { name: "Diff view mode" })).not.toBeInTheDocument();
   });
 });

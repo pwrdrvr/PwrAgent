@@ -2992,4 +2992,50 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
       vi.unstubAllGlobals();
     }
   });
+
+  it("renders a syntax-highlighted code block header with language label, wrap toggle, and copy", async () => {
+    const copyText = vi.fn(async () => undefined);
+    const code = [
+      "export function add(a: number, b: number): number {",
+      "  return a + b;",
+      "}",
+    ].join("\n");
+
+    const { container } = render(
+      <ThreadMarkdown
+        desktopApi={{ copyText }}
+        text={`\`\`\`ts\n${code}\n\`\`\``}
+      />,
+    );
+
+    const codeblock = container.querySelector<HTMLDivElement>(".transcript-codeblock");
+    expect(codeblock).not.toBeNull();
+    expect(codeblock).toHaveAttribute("data-language", "typescript");
+    expect(codeblock).toHaveAttribute("data-wrap", "true");
+    expect(container.querySelector(".transcript-codeblock__lang")).toHaveTextContent("typescript");
+
+    const wrapButton = screen.getByRole("button", { name: "Disable line wrap" });
+    expect(wrapButton).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(wrapButton);
+    expect(codeblock).toHaveAttribute("data-wrap", "false");
+    expect(screen.getByRole("button", { name: "Wrap lines" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+
+    await waitFor(() => {
+      const styledToken = container.querySelector<HTMLSpanElement>(
+        ".transcript-message__pre code span[style]",
+      );
+      expect(styledToken).not.toBeNull();
+      expect(styledToken!.style.color).toMatch(/^var\(--syntax-/);
+    });
+
+    expect(container.querySelector(".transcript-message__pre code")?.textContent).toBe(`${code}\n`);
+
+    fireEvent.click(screen.getByRole("button", { name: "Copy code" }));
+    await waitFor(() => {
+      expect(copyText).toHaveBeenCalledWith(`${code}\n`);
+    });
+  });
 });

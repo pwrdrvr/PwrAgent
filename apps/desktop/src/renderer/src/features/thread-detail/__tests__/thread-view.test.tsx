@@ -5733,7 +5733,13 @@ describe("ThreadView", () => {
     expect(screen.getByText("Update useThreadSessionState.ts")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Update useThreadSessionState.ts/i }));
 
-    expect(screen.getByText("function messageMatchesOptimisticEntry(")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        (_, element) =>
+          element?.tagName === "CODE"
+          && element.textContent === "function messageMatchesOptimisticEntry(",
+      ),
+    ).toBeInTheDocument();
     expect(screen.queryByText("ignored.ts")).not.toBeInTheDocument();
 
     rerender(
@@ -5941,7 +5947,13 @@ describe("ThreadView", () => {
       screen.getByRole("button", { name: /Update useThreadSessionState.ts/i }),
     );
 
-    expect(screen.getByText("function messageMatchesOptimisticEntry(")).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        (_, element) =>
+          element?.tagName === "CODE"
+          && element.textContent === "function messageMatchesOptimisticEntry(",
+      ),
+    ).toBeInTheDocument();
     expect(getThreadFileDiff).not.toHaveBeenCalled();
     expect(
       screen.getByRole("complementary", { name: /Edited 1 file, \+1, -2/ }),

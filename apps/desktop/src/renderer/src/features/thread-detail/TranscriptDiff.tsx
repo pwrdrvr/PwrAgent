@@ -1,9 +1,24 @@
-import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react";
 import type { AppServerThreadActivityDetail } from "@pwragent/shared/contracts/normalized-app-server";
 import { formatPathRelativeToDirectories } from "@pwragent/shared/path-display";
-import { parseUnifiedDiff } from "../../../../shared/unified-diff";
+import { parseUnifiedDiff, type DiffRow } from "../../../../shared/unified-diff";
 import { useDesktopApi } from "../../lib/desktop-api";
+import {
+  buildSplitDiffRows,
+  computeDiffIntralineMap,
+  mergeSyntaxAndIntraline,
+  type IntralineSpan,
+  type SplitDiffCell,
+} from "./intraline-diff";
+import { syntaxTokenStyle } from "./TranscriptCodeBlock";
+import {
+  inferSyntaxLanguageFromPath,
+  useSyntaxHighlight,
+  type SyntaxLine,
+} from "./syntax-highlight";
 import { useTranscriptScrollportHeight } from "./transcript-scroll-fit";
+
+type DiffViewMode = "unified" | "split";
 
 type TranscriptDiffProps = {
   detail: AppServerThreadActivityDetail;
@@ -22,6 +37,7 @@ type TranscriptDiffProps = {
 };
 
 export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiffProps) {
+  const [viewMode, setViewMode] = useState<DiffViewMode>("unified");
   const [fetchedDiff, setFetchedDiff] = useState<{
     refKey?: string;
     diff?: string;
@@ -43,6 +59,26 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
   const diffText = shouldFetchDiff ? fetchedDiff.diff ?? "" : inlineDiffText;
   const omittedReason = diff?.omittedReason ?? fetchedDiff.omittedReason;
   const rows = useMemo(() => parseUnifiedDiff(diffText), [diffText]);
+  const intralineMap = useMemo(() => computeDiffIntralineMap(rows), [rows]);
+
+  // Separate old-side (context + removed) and new-side (context + added) code
+  // streams so multi-line strings/comments highlight accurately across edits.
+  const syntaxLanguage = useMemo(
+    () => inferSyntaxLanguageFromPath(props.detail.path),
+    [props.detail.path],
+  );
+  const { oldCode, newCode, oldRowMap, newRowMap } = useMemo(
+    () => buildSideHighlightInputs(rows),
+    [rows],
+  );
+  const oldSyntaxLines = useSyntaxHighlight(oldCode, syntaxLanguage);
+  const newSyntaxLines = useSyntaxHighlight(newCode, syntaxLanguage);
+
+  const effectiveViewMode: DiffViewMode = props.compact ? "unified" : viewMode;
+  const splitRows = useMemo(
+    () => (effectiveViewMode === "split" ? buildSplitDiffRows(rows, intralineMap) : []),
+    [effectiveViewMode, intralineMap, rows],
+  );
 
   useEffect(() => {
     if (diffRefs.length === 0 || !shouldFetchDiff) {
@@ -116,6 +152,7 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
   }
 
   const hideHeader = Boolean(props.hideHeader || props.compact);
+  const showModeToggle = !props.compact;
   const displayPath = props.detail.path
     ? formatPathRelativeToDirectories(props.detail.path, props.directoryPaths)
     : undefined;
@@ -150,24 +187,69 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
     return null;
   }
 
+  const syntaxLineForRow = (rowIndex: number, kind: DiffRow["kind"]): SyntaxLine | undefined => {
+    if (kind === "removed") {
+      const mapped = oldRowMap.get(rowIndex);
+      return mapped !== undefined ? oldSyntaxLines?.[mapped] : undefined;
+    }
+    const mapped = newRowMap.get(rowIndex);
+    return mapped !== undefined ? newSyntaxLines?.[mapped] : undefined;
+  };
+
   return (
-    <div className={`transcript-diff${props.compact ? " transcript-diff--compact" : ""}`}>
+    <div
+      className={[
+        "transcript-diff",
+        props.compact ? "transcript-diff--compact" : undefined,
+        effectiveViewMode === "split" ? "transcript-diff--split" : undefined,
+      ]
+        .filter(Boolean)
+        .join(" ")}
+    >
       {displayPath && !hideHeader ? (
         <p className="transcript-diff__path" title={props.detail.path}>
           {displayPath}
         </p>
       ) : null}
 
-      {!hideHeader ? (
-        <div className="transcript-diff__toolbar">
-          <div className="transcript-diff__stats" aria-label="Diff summary">
-            <span className="transcript-diff__stat transcript-diff__stat--removed">
-              -{diff.removals}
-            </span>
-            <span className="transcript-diff__stat transcript-diff__stat--added">
-              +{diff.additions}
-            </span>
-          </div>
+      {!hideHeader || showModeToggle ? (
+        <div
+          className={
+            hideHeader
+              ? "transcript-diff__mode-bar"
+              : "transcript-diff__toolbar"
+          }
+        >
+          {!hideHeader ? (
+            <div className="transcript-diff__stats" aria-label="Diff summary">
+              <span className="transcript-diff__stat transcript-diff__stat--removed">
+                -{diff.removals}
+              </span>
+              <span className="transcript-diff__stat transcript-diff__stat--added">
+                +{diff.additions}
+              </span>
+            </div>
+          ) : null}
+          {showModeToggle ? (
+            <div className="transcript-diff__mode-switch" role="group" aria-label="Diff view mode">
+              <button
+                type="button"
+                className="transcript-diff__mode-button"
+                aria-pressed={effectiveViewMode === "unified"}
+                onClick={() => setViewMode("unified")}
+              >
+                Unified
+              </button>
+              <button
+                type="button"
+                className="transcript-diff__mode-button"
+                aria-pressed={effectiveViewMode === "split"}
+                onClick={() => setViewMode("split")}
+              >
+                Split
+              </button>
+            </div>
+          ) : null}
         </div>
       ) : null}
 
@@ -178,41 +260,177 @@ export const TranscriptDiff = memo(function TranscriptDiff(props: TranscriptDiff
         aria-label={`${props.detail.label} diff`}
         tabIndex={0}
       >
-        {rows.map((row, index) => {
-          if (row.kind === "hunk") {
-            return (
-              <div key={`hunk-${index}`} className="transcript-diff__hunk" role="row">
-                {row.text}
-              </div>
-            );
-          }
+        {effectiveViewMode === "split"
+          ? splitRows.map((splitRow, index) => {
+              if (splitRow.kind === "hunk") {
+                return (
+                  <div key={`hunk-${index}`} className="transcript-diff__hunk" role="row">
+                    {splitRow.text}
+                  </div>
+                );
+              }
 
-          const oldNumber = row.kind === "added" ? undefined : row.oldNumber;
-          const newNumber = row.kind === "removed" ? undefined : row.newNumber;
+              return (
+                <div
+                  key={`split-${splitRow.left.lineNumber ?? "na"}-${splitRow.right.lineNumber ?? "na"}-${index}`}
+                  className="transcript-diff__split-row"
+                  role="row"
+                >
+                  <SplitDiffPaneCell
+                    cell={splitRow.left}
+                    syntaxLine={
+                      splitRow.left.sourceIndex !== undefined && splitRow.left.kind !== "empty"
+                        ? syntaxLineForRow(splitRow.left.sourceIndex, splitRow.left.kind)
+                        : undefined
+                    }
+                  />
+                  <SplitDiffPaneCell
+                    cell={splitRow.right}
+                    syntaxLine={
+                      splitRow.right.sourceIndex !== undefined && splitRow.right.kind !== "empty"
+                        ? syntaxLineForRow(splitRow.right.sourceIndex, splitRow.right.kind)
+                        : undefined
+                    }
+                  />
+                </div>
+              );
+            })
+          : rows.map((row, index) => {
+              if (row.kind === "hunk") {
+                return (
+                  <div key={`hunk-${index}`} className="transcript-diff__hunk" role="row">
+                    {row.text}
+                  </div>
+                );
+              }
 
-          return (
-            <div
-              key={`${row.kind}-${oldNumber ?? "na"}-${newNumber ?? "na"}-${index}`}
-              className={`transcript-diff__row transcript-diff__row--${row.kind}`}
-              role="row"
-            >
-              <span className="transcript-diff__line-number">
-                {formatLineNumber(oldNumber)}
-              </span>
-              <span className="transcript-diff__line-number">
-                {formatLineNumber(newNumber)}
-              </span>
-              <span className="transcript-diff__symbol" aria-hidden="true">
-                {row.kind === "added" ? "+" : row.kind === "removed" ? "-" : " "}
-              </span>
-              <code className="transcript-diff__text">{row.text || " "}</code>
-            </div>
-          );
-        })}
+              const oldNumber = row.kind === "added" ? undefined : row.oldNumber;
+              const newNumber = row.kind === "removed" ? undefined : row.newNumber;
+              const syntaxLine = syntaxLineForRow(index, row.kind);
+              const intraline = intralineMap.get(index);
+
+              return (
+                <div
+                  key={`${row.kind}-${oldNumber ?? "na"}-${newNumber ?? "na"}-${index}`}
+                  className={`transcript-diff__row transcript-diff__row--${row.kind}`}
+                  role="row"
+                >
+                  <span className="transcript-diff__line-number">
+                    {formatLineNumber(oldNumber)}
+                  </span>
+                  <span className="transcript-diff__line-number">
+                    {formatLineNumber(newNumber)}
+                  </span>
+                  <span className="transcript-diff__symbol" aria-hidden="true">
+                    {row.kind === "added" ? "+" : row.kind === "removed" ? "-" : " "}
+                  </span>
+                  <code className="transcript-diff__text">
+                    {renderDiffCode(row.text, row.kind, syntaxLine, intraline)}
+                  </code>
+                </div>
+              );
+            })}
       </div>
     </div>
   );
 });
+
+function SplitDiffPaneCell(props: {
+  cell: SplitDiffCell;
+  syntaxLine?: SyntaxLine;
+}) {
+  const { cell, syntaxLine } = props;
+  return (
+    <div className={`transcript-diff__split-cell transcript-diff__split-cell--${cell.kind}`}>
+      <span className="transcript-diff__line-number">
+        {formatLineNumber(cell.lineNumber)}
+      </span>
+      <span className="transcript-diff__symbol" aria-hidden="true">
+        {cell.kind === "added" ? "+" : cell.kind === "removed" ? "-" : " "}
+      </span>
+      <code className="transcript-diff__text">
+        {cell.kind === "empty"
+          ? " "
+          : renderDiffCode(cell.text, cell.kind, syntaxLine, cell.intraline)}
+      </code>
+    </div>
+  );
+}
+
+function renderDiffCode(
+  text: string,
+  kind: "added" | "removed" | "context",
+  syntaxLine: SyntaxLine | undefined,
+  intraline: readonly IntralineSpan[] | undefined,
+) {
+  if (!text) {
+    return " ";
+  }
+  if (!syntaxLine && !intraline) {
+    return text;
+  }
+  const tokens = mergeSyntaxAndIntraline(syntaxLine, intraline, text);
+  return tokens.map((token, index) => {
+    const style = syntaxTokenStyle(token);
+    if (token.changed) {
+      return (
+        <mark
+          key={index}
+          className={`transcript-diff__intraline transcript-diff__intraline--${kind}`}
+          style={style}
+        >
+          {token.content}
+        </mark>
+      );
+    }
+    if (!style) {
+      return <Fragment key={index}>{token.content}</Fragment>;
+    }
+    return (
+      <span key={index} style={style}>
+        {token.content}
+      </span>
+    );
+  });
+}
+
+function buildSideHighlightInputs(rows: readonly DiffRow[]): {
+  oldCode: string;
+  newCode: string;
+  oldRowMap: Map<number, number>;
+  newRowMap: Map<number, number>;
+} {
+  const oldLines: string[] = [];
+  const newLines: string[] = [];
+  const oldRowMap = new Map<number, number>();
+  const newRowMap = new Map<number, number>();
+
+  for (let index = 0; index < rows.length; index += 1) {
+    const row = rows[index]!;
+    if (row.kind === "hunk") {
+      continue;
+    }
+    if (row.kind === "removed") {
+      oldRowMap.set(index, oldLines.length);
+      oldLines.push(row.text);
+    } else if (row.kind === "added") {
+      newRowMap.set(index, newLines.length);
+      newLines.push(row.text);
+    } else {
+      oldRowMap.set(index, oldLines.length);
+      oldLines.push(row.text);
+      newRowMap.set(index, newLines.length);
+      newLines.push(row.text);
+    }
+  }
+
+  return {
+    oldCode: oldLines.join("\n"),
+    newCode: newLines.join("\n"),
+    oldRowMap,
+    newRowMap,
+  };
+}
 
 function formatLineNumber(value: number | undefined): string {
   if (typeof value !== "number") {
