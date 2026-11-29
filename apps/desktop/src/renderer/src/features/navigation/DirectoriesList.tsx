@@ -1829,7 +1829,7 @@ export const DirectoriesList = memo(function DirectoriesList(props: DirectoriesL
       const openSectionMenu = !settled && props.onOpenDirectoryContextMenu && isPinnableDirectoryKind(directory)
         ? props.onOpenDirectoryContextMenu : undefined;
       return (
-        <div className="directory-row__threads-slot" role="listitem">
+        <div className="directory-row__threads-slot" data-divider-section={section} role="listitem">
           <span className="directory-row__thread-divider-origin" aria-hidden="true" />
           <button
             type="button"
