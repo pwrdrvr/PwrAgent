@@ -179,8 +179,16 @@ describe("TranscriptList", () => {
     expect(patchToggles).toHaveLength(2);
     fireEvent.click(patchToggles[0]!);
     fireEvent.click(patchToggles[1]!);
-    expect(screen.getByText(/draft rule/)).toBeInTheDocument();
-    expect(screen.getByText(/final rule/)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        (_, element) => element?.tagName === "CODE" && /draft rule/.test(element.textContent ?? ""),
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        (_, element) => element?.tagName === "CODE" && /final rule/.test(element.textContent ?? ""),
+      ),
+    ).toBeInTheDocument();
   });
 
   it("does not offer an edit expansion that only repeats its heading", () => {
@@ -6489,7 +6497,12 @@ Implementation notes remain in a readable bubble.`;
     expect(screen.getByRole("group", { name: "Pending approval" })).toBeInTheDocument();
     expect(screen.getByText(/File: \/Users\/fixture-user\/fixtureuser_rocks\.txt/)).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /Hide diff/ })).toBeInTheDocument();
-    expect(screen.getByText(/new dumb sentence/)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        (_, element) =>
+          element?.tagName === "CODE" && /new dumb sentence/.test(element.textContent ?? ""),
+      ),
+    ).toBeInTheDocument();
   });
 
   it("does not render an empty diff disclosure for a placeholder file add", () => {

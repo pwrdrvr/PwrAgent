@@ -94,6 +94,7 @@ import {
   normalizeExtractedTableMarkdown,
   parsePinFirstColumnRecommendation,
 } from "./table-sticky-model";
+import { TranscriptCodeBlock } from "./TranscriptCodeBlock";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
 import { MermaidDiagram } from "./MermaidDiagram";
 import { useMarkdownFileSource } from "./useMarkdownFileSource";
@@ -164,38 +165,31 @@ const MarkdownPre: NonNullable<Components["pre"]> = (preProps) => {
   const desktopApi = useContext(MarkdownCodeApiContext);
   const copyText = extractTextContent(preProps.children);
   const codeNode = preProps.node?.children[0];
-  if (codeNode?.type === "element"
+  const classNames = codeNode?.type === "element"
     && codeNode.tagName === "code"
     && Array.isArray(codeNode.properties.className)
-    && codeNode.properties.className.includes("language-mermaid")) {
+    ? codeNode.properties.className.filter((item): item is string => typeof item === "string")
+    : [];
+  if (classNames.includes("language-mermaid")) {
     return <MermaidDiagram source={copyText} desktopApi={desktopApi} />;
   }
 
+  const languageClassName = classNames.find((name) => name.startsWith("language-"));
+
   return (
-    <div className="transcript-message__pre-wrap">
-      {copyText ? (
-        <TranscriptCopyButton
-          className="transcript-copy-button--section"
-          copiedLabel="Copied code"
-          desktopApi={desktopApi}
-          label="Copy code"
-          text={copyText}
-        />
-      ) : null}
-      <pre
-        className="transcript-message__pre"
-        aria-label="Code block"
-        tabIndex={0}
-      >
-        {/* Tells the nested `code` renderer it is block, not inline. A
-            fence with no language produces a `<code>` with no
-            `language-` class, so the class alone cannot tell them
-            apart — and block code must never become a thread chip. */}
-        <CodeBlockContext.Provider value={true}>
-          {preProps.children}
-        </CodeBlockContext.Provider>
-      </pre>
-    </div>
+    <TranscriptCodeBlock
+      code={copyText}
+      desktopApi={desktopApi}
+      languageClassName={languageClassName}
+    >
+      {/* Tells the nested `code` renderer it is block, not inline. A
+          fence with no language produces a `<code>` with no
+          `language-` class, so the class alone cannot tell them
+          apart — and block code must never become a thread chip. */}
+      <CodeBlockContext.Provider value={true}>
+        {preProps.children}
+      </CodeBlockContext.Provider>
+    </TranscriptCodeBlock>
   );
 };
 

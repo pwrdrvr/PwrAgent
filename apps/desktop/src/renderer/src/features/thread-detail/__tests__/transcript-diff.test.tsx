@@ -1,7 +1,8 @@
 import "@testing-library/jest-dom/vitest";
-import { render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import type { AppServerThreadFileDiffRef } from "@pwragent/shared/contracts/normalized-app-server";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { getCachedSyntaxHighlight } from "../syntax-highlight";
 import { TranscriptDiff } from "../TranscriptDiff";
 
 const MULTI_HUNK_DIFF = [
@@ -121,8 +122,14 @@ describe("TranscriptDiff", () => {
     );
 
     expect(screen.getByText("Loading diff...")).toBeInTheDocument();
-    await screen.findByText(/beta\/index/);
-    expect(screen.getByText("const keep3 = 3;")).toBeInTheDocument();
+    await screen.findByText(
+      (_, element) => element?.tagName === "CODE" && /beta\/index/.test(element.textContent ?? ""),
+    );
+    expect(
+      screen.getByText(
+        (_, element) => element?.tagName === "CODE" && element.textContent === "const keep3 = 3;",
+      ),
+    ).toBeInTheDocument();
     expect(getThreadFileDiff).toHaveBeenCalledWith({ ref: diffRef });
   });
 
@@ -197,5 +204,111 @@ describe("TranscriptDiff", () => {
     const pathEl = container.querySelector(".transcript-diff__path");
     expect(pathEl).toHaveTextContent("src/example.ts");
     expect(pathEl).toHaveAttribute("title", "/repo/src/example.ts");
+  });
+
+  it("supports Unified and Split view modes, intraline marks, and syntax highlighting", async () => {
+    const { container } = render(<TranscriptDiff detail={DETAIL} />);
+
+    // Intraline emphasis highlights the changed segments on paired removed/added edits.
+    const marks = Array.from(container.querySelectorAll("mark.transcript-diff__intraline")).map(
+      (node) => node.textContent,
+    );
+    expect(marks).toContain("/index");
+    expect(marks).toContain("before");
+    expect(marks).toContain("after");
+
+    // Syntax highlighting resolves lazily for .ts files using CSS-var tokens.
+    await waitFor(() => {
+      const styledToken = container.querySelector<HTMLSpanElement>(
+        ".transcript-diff__text span[style]",
+      );
+      expect(styledToken).not.toBeNull();
+      expect(styledToken!.style.color).toMatch(/^var\(--syntax-/);
+    });
+
+    // Switching to Split view renders paired side-by-side rows.
+    const splitButton = screen.getByRole("button", { name: "Split" });
+    const unifiedButton = screen.getByRole("button", { name: "Unified" });
+    expect(unifiedButton).toHaveAttribute("aria-pressed", "true");
+    expect(splitButton).toHaveAttribute("aria-pressed", "false");
+
+    fireEvent.click(splitButton);
+    expect(splitButton).toHaveAttribute("aria-pressed", "true");
+    expect(unifiedButton).toHaveAttribute("aria-pressed", "false");
+    expect(container.querySelectorAll(".transcript-diff__split-row").length).toBeGreaterThan(0);
+    expect(container.querySelector(".transcript-diff__split-cell--removed")).not.toBeNull();
+    expect(container.querySelector(".transcript-diff__split-cell--added")).not.toBeNull();
+  });
+
+  it("hides the Unified/Split mode switch in compact narrow-rail mode", () => {
+    render(<TranscriptDiff detail={DETAIL} compact />);
+    expect(screen.queryByRole("group", { name: "Diff view mode" })).not.toBeInTheDocument();
+  });
+
+  it("uses old-side syntax tokens for split-diff left context lines and skips unused old-side work in unified additions-only diffs", async () => {
+    const commentDiff = [
+      "--- a/src/multiline-ctx.ts",
+      "+++ b/src/multiline-ctx.ts",
+      "@@ -1,3 +1,4 @@",
+      " const beforeComment = 1;",
+      "+/* open multiline comment",
+      " const insideAfterAdd = 2;",
+      " const stillInside = 3;",
+    ].join("\n");
+
+    const { container } = render(
+      <TranscriptDiff
+        detail={{
+          id: "detail-multiline",
+          kind: "write",
+          label: "Update multiline-ctx.ts",
+          path: "/repo/src/multiline-ctx.ts",
+          fileDiff: {
+            kind: "update",
+            additions: 1,
+            removals: 0,
+            diff: commentDiff,
+          },
+        }}
+      />,
+    );
+
+    const oldSideOnly = [
+      "const beforeComment = 1;",
+      "const insideAfterAdd = 2;",
+      "const stillInside = 3;",
+    ].join("\n");
+    const newSideOnly = [
+      "const beforeComment = 1;",
+      "/* open multiline comment",
+      "const insideAfterAdd = 2;",
+      "const stillInside = 3;",
+    ].join("\n");
+
+    // Unified mode on an additions-only diff highlights newCode and skips oldCode.
+    await waitFor(() => {
+      expect(getCachedSyntaxHighlight(newSideOnly, "typescript")).toBeDefined();
+    });
+    expect(getCachedSyntaxHighlight(oldSideOnly, "typescript")).toBeUndefined();
+
+    // Switching to Split mode highlights oldCode so left-pane context lines use
+    // old-side tokens (keyword, not comment) while right-pane context lines are commented.
+    fireEvent.click(screen.getByRole("button", { name: "Split" }));
+
+    await waitFor(() => {
+      expect(getCachedSyntaxHighlight(oldSideOnly, "typescript")).toBeDefined();
+      const splitRows = Array.from(container.querySelectorAll(".transcript-diff__split-row"));
+      const targetRow = splitRows.find((row) =>
+        row.textContent?.includes("const insideAfterAdd = 2;"),
+      );
+      expect(targetRow).toBeDefined();
+      const [leftCell, rightCell] = Array.from(
+        targetRow!.querySelectorAll(".transcript-diff__split-cell"),
+      );
+      const leftSpan = leftCell!.querySelector<HTMLSpanElement>(".transcript-diff__text span[style]");
+      const rightSpan = rightCell!.querySelector<HTMLSpanElement>(".transcript-diff__text span[style]");
+      expect(leftSpan?.style.color).not.toBe("var(--syntax-token-comment)");
+      expect(rightSpan?.style.color).toBe("var(--syntax-token-comment)");
+    });
   });
 });
