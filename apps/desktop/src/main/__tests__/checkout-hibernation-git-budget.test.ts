@@ -62,18 +62,38 @@ describe("checkout hibernation Git read budgets and real-Git oracles", () => {
     }
   });
 
-  it("inspectRegisterableWorktree agrees with git worktree list on separate git-dir and broken admin entries", async () => {
+  it("inspectRegisterableWorktree agrees with git worktree list on forged admin dirs, separate git-dir, and broken admin entries", async () => {
     const { root, repo } = await createRepo();
     const linked = path.join(root, "linked");
     await rawGit(repo, ["worktree", "add", "--detach", linked]);
 
-    // Separate --git-dir outside <common>/worktrees is NOT a registered linked worktree.
+    // Forged admin directory outside <common>/worktrees with valid commondir,
+    // HEAD, and gitdir backlink: rev-parse succeeds with gitDirectory !== commonDirectory,
+    // so only the O(1) <common>/worktrees parent check rejects it like git worktree list.
+    const forgedCheckout = path.join(root, "forged-checkout");
+    const forgedAdmin = path.join(root, "forged-admin");
+    await mkdir(forgedCheckout);
+    await mkdir(forgedAdmin);
+    const repoCommon = await rawGit(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]);
+    const headOid = await rawGit(repo, ["rev-parse", "HEAD"]);
+    await writeFile(path.join(forgedCheckout, ".git"), `gitdir: ${forgedAdmin}\n`);
+    await writeFile(path.join(forgedAdmin, "HEAD"), `${headOid}\n`);
+    await writeFile(path.join(forgedAdmin, "commondir"), `${repoCommon}\n`);
+    await writeFile(path.join(forgedAdmin, "gitdir"), `${path.join(forgedCheckout, ".git")}\n`);
+    const forgedProbe = (await rawGit(forgedCheckout, [
+      "rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir",
+    ])).split(/\r?\n/);
+    expect(await realpath(forgedProbe[1]!)).not.toBe(await realpath(forgedProbe[2]!));
+    expect(await rawGit(repo, ["worktree", "list", "--porcelain"])).not.toContain(forgedCheckout);
+    await expect(inspectRegisterableWorktree(forgedCheckout)).rejects.toThrow("Git does not list this linked checkout.");
+
+    // Separate --git-dir is a primary checkout (gitDirectory === commonDirectory).
     const separate = path.join(root, "separate");
     const separateGitDir = path.join(root, "separate-git");
     await mkdir(separate);
     await rawGit(separate, ["init", "--template=", "--separate-git-dir", separateGitDir]);
     await writeFile(path.join(separateGitDir, "gitdir"), `${path.join(separate, ".git")}\n`);
-    await expect(inspectRegisterableWorktree(separate)).rejects.toThrow();
+    await expect(inspectRegisterableWorktree(separate)).rejects.toThrow("Main checkouts cannot be registered for worktree cleanup.");
 
     // Missing HEAD in the worktree admin directory breaks registration.
     const adminDir = await rawGit(linked, ["rev-parse", "--absolute-git-dir"]);
@@ -183,6 +203,26 @@ describe("checkout hibernation Git read budgets and real-Git oracles", () => {
     expect(calls.filter(([cmd]) => cmd === "rev-parse")).toHaveLength(3);
     expect(calls.filter(([cmd]) => cmd === "symbolic-ref")).toHaveLength(0);
     expect(calls.filter((args) => args.some((a) => a.endsWith("^{tree}") && args[0] === "rev-parse" && args.length === 2))).toHaveLength(0);
+
+    // Detached HEAD must hit the same combined rev-parse fast path without fallback spawns.
+    const wtDetached = path.join(root, "wt-detached-hibernate");
+    await rawGit(repo, ["worktree", "add", "--detach", wtDetached]);
+    await writeFile(path.join(wtDetached, "detached.txt"), "unsaved\n");
+    spy.mockClear();
+    const detachedSnapshot = await service.hibernate({
+      backend: "codex",
+      threadId: "t-detached-budget",
+      worktreePath: wtDetached,
+      repositoryPath: repo,
+      capSnapshotBytes: 10 * 1024 * 1024,
+      beforeRemove: async () => () => {},
+    });
+    expect(detachedSnapshot.state).toBe("hibernated");
+    expect(detachedSnapshot.sourceBranch).toBeUndefined();
+    const detachedCalls = spy.mock.calls.map(([, args]) => args);
+    expect(detachedCalls.filter(([cmd]) => cmd === "rev-parse")).toHaveLength(3);
+    expect(detachedCalls.filter(([cmd]) => cmd === "symbolic-ref")).toHaveLength(0);
+    expect(detachedCalls.filter((args) => args.some((a) => a.endsWith("^{tree}") && args[0] === "rev-parse" && args.length === 2))).toHaveLength(0);
 
     // Check 6 still catches a working-tree change between snapshot and removal.
     const wtDrift = path.join(root, "wt-drift");

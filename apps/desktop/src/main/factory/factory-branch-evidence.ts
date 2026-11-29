@@ -55,14 +55,21 @@ function conditionalIncludeMayAffectCheckout(key: string, paths: readonly string
     pattern = `${home}/${pattern.slice(2)}`;
   }
   const anchored = pattern.startsWith("/") || /^[A-Za-z]:\//.test(pattern);
-  if (!anchored) return true;
+  if (!anchored || pattern.includes("/../") || pattern.endsWith("/..")) return true;
   const wildcard = pattern.search(/[*?[\]]/);
-  const prefix = (wildcard === -1 ? pattern : pattern.slice(0, wildcard)).replace(/\/+$/, "");
+  const rawPrefix = wildcard === -1 ? pattern : pattern.slice(0, wildcard);
+  const midSegmentWildcard = wildcard !== -1 && !rawPrefix.endsWith("/");
+  const prefix = rawPrefix.replace(/\/+$/, "");
   if (!prefix) return true;
   const normPrefix = caseInsensitive ? prefix.toLowerCase() : prefix;
   for (const rawPath of paths) {
     const candidate = (caseInsensitive ? rawPath.toLowerCase() : rawPath).replaceAll("\\", "/");
-    if (candidate === normPrefix || candidate.startsWith(`${normPrefix}/`) || normPrefix.startsWith(`${candidate}/`)) {
+    if (
+      candidate === normPrefix
+      || candidate.startsWith(`${normPrefix}/`)
+      || normPrefix.startsWith(`${candidate}/`)
+      || (midSegmentWildcard && (candidate.startsWith(normPrefix) || normPrefix.startsWith(candidate)))
+    ) {
       return true;
     }
   }

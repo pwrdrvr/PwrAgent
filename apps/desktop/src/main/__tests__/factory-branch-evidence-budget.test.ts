@@ -137,10 +137,16 @@ describe("factory branch evidence Git read budgets and oracles", () => {
   it("fails closed when extensions.worktreeConfig gives the linked worktree a different origin", async () => {
     const f = await createRepoFixture();
     await rawGit(f.project, ["config", "extensions.worktreeConfig", "true"]);
-    await rawGit(f.project, ["config", "--unset-all", "remote.origin.url"]);
-    await rawGit(f.project, ["config", "--worktree", "remote.origin.url", `https://github.com/${f.repository}.git`]);
-    await rawGit(f.worktree, ["config", "--worktree", "remote.origin.url", "https://github.com/other/fork.git"]);
+    // Keep the single local remote.origin.url intact so only hasWorktreeConfig
+    // disables origin sharing when worktree-local config rewrites origin.
+    await rawGit(f.worktree, [
+      "config", "--worktree",
+      "url.https://github.com/other/fork.git.insteadOf",
+      `https://github.com/${f.repository}.git`,
+    ]);
 
+    expect(await rawGit(f.project, ["remote", "get-url", "--", "origin"])).toBe(`https://github.com/${f.repository}.git`);
+    expect(await rawGit(f.worktree, ["remote", "get-url", "--", "origin"])).toBe("https://github.com/other/fork.git");
     const candidate = await readFactoryCleanCandidate(
       f.project,
       f.repository,
@@ -172,36 +178,50 @@ describe("factory branch evidence Git read budgets and oracles", () => {
     expect(await readFactoryIntegrationTarget(f.project, "refs/remotes/origin/main", `github.com/${f.repository}`)).toBeUndefined();
   });
 
-  it("matches git remote get-url when includeIf overrides the worktree origin", async () => {
+  it("matches git remote get-url when includeIf onbranch or mid-segment gitdir wildcard overrides the worktree origin", async () => {
     const f = await createRepoFixture({ repository: "example/synthetic" });
     const home = path.join(f.root, "home");
     await mkdir(home);
     vi.stubEnv("HOME", home);
     vi.stubEnv("USERPROFILE", home);
-    const projectConfig = path.join(f.root, "project-origin.gitconfig");
     const worktreeConfig = path.join(f.root, "worktree-origin.gitconfig");
-    await writeFile(projectConfig, `[remote "origin"]\n\turl = https://github.com/${f.repository}.git\n`);
+    // Global includeIf precedes local config in `git remote get-url`, while the
+    // single local remote.origin.url stays intact so only hasRelevantConditionalIncludes
+    // can disable shareWorktreeOrigin.
     await writeFile(worktreeConfig, "[remote \"origin\"]\n\turl = https://github.com/other/fork.git\n");
-    const globalConfig = [
-      `[includeIf "onbranch:main"]`,
-      `\tpath = ${projectConfig.replaceAll("\\", "/")}`,
-      `[includeIf "onbranch:${f.branch}"]`,
-      `\tpath = ${worktreeConfig.replaceAll("\\", "/")}`,
-      "",
-    ].join("\n");
-    await writeFile(path.join(home, ".gitconfig"), globalConfig);
-    await rawGit(f.project, ["config", "--unset-all", "remote.origin.url"]);
 
     try {
+      // 1. onbranch:<worktree-branch> matches only the worktree, not project (on main).
+      await writeFile(path.join(home, ".gitconfig"), [
+        `[includeIf "onbranch:${f.branch}"]`,
+        `\tpath = ${worktreeConfig.replaceAll("\\", "/")}`,
+        "",
+      ].join("\n"));
       expect(await rawGit(f.project, ["remote", "get-url", "--", "origin"])).toBe(`https://github.com/${f.repository}.git`);
       expect(await rawGit(f.worktree, ["remote", "get-url", "--", "origin"])).toBe("https://github.com/other/fork.git");
-      const candidate = await readFactoryCleanCandidate(
+      expect(await readFactoryCleanCandidate(
         f.project,
         f.repository,
         { branch: f.branch, baseRef: "refs/remotes/origin/main" },
         f.worktree,
-      );
-      expect(candidate).toEqual({ state: "unverified" });
+      )).toEqual({ state: "unverified" });
+
+      // 2. Mid-segment wildcard in gitdir: pattern (pro*/.git/worktrees/) matches only the worktree.
+      const projectDir = f.project.replaceAll("\\", "/");
+      const midWildcardPattern = `${path.dirname(projectDir).replaceAll("\\", "/")}/${path.basename(projectDir).slice(0, 3)}*/.git/worktrees/`;
+      await writeFile(path.join(home, ".gitconfig"), [
+        `[includeIf "gitdir:${midWildcardPattern}"]`,
+        `\tpath = ${worktreeConfig.replaceAll("\\", "/")}`,
+        "",
+      ].join("\n"));
+      expect(await rawGit(f.project, ["remote", "get-url", "--", "origin"])).toBe(`https://github.com/${f.repository}.git`);
+      expect(await rawGit(f.worktree, ["remote", "get-url", "--", "origin"])).toBe("https://github.com/other/fork.git");
+      expect(await readFactoryCleanCandidate(
+        f.project,
+        f.repository,
+        { branch: f.branch, baseRef: "refs/remotes/origin/main" },
+        f.worktree,
+      )).toEqual({ state: "unverified" });
     } finally {
       vi.unstubAllEnvs();
     }
