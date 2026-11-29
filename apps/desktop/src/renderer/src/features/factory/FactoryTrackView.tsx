@@ -1,6 +1,6 @@
 import { FACTORY_STAGES, STAGE_STATE, type FactoryTrack } from "./factory-board";
 
-/** Publish › Checks › Review › Land, each marked by its own observation. */
+/** Triage › Spec › Build › Verify › Review › Land, each marked by its own observation. */
 export function FactoryTrackView({ track }: { track: FactoryTrack }) {
   return (
     <span className="factory-track">

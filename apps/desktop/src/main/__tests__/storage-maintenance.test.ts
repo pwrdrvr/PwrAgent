@@ -263,6 +263,7 @@ it("budgets archive lifecycle, daily bookkeeping and row-sliced deletion separat
     // The publication and landing schema adds seven measured VACUUM frames.
     // The standing grant/job tables and indexes add eight measured VACUUM frames.
     // The active merge-hold lookup adds one root page.
+    // The Factory Autopilot runs and observe-ledger tables, primary keys and five indexes add nine measured VACUUM frames.
     const budgetPath = new URL("./fixtures/storage-maintenance-page-budgets.json", import.meta.url);
     if (process.env.UPDATE_SQLITE_WRITE_BUDGETS) writeFileSync(budgetPath, JSON.stringify(measured, null, 2) + "\n");
     expect(measured).toEqual(JSON.parse(readFileSync(budgetPath, "utf8")));

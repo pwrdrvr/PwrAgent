@@ -1,7 +1,9 @@
 import { useState, type RefObject } from "react";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
+import type { FactoryRun, FactoryRunStep } from "@pwragent/shared/factory-autopilot";
 import type { FactoryChangeSummary, FactoryEvidenceSnapshot, FactoryReceiptProjection } from "@pwragent/shared/factory-projection";
 import type { FactoryWorkItem } from "@pwragent/shared/factory-work-item";
+import { formatRelativeTime } from "../navigation/thread-time";
 import { FactoryObservationTime } from "./FactoryObservationTime";
 import { FactoryTrackView } from "./FactoryTrackView";
 import {
@@ -20,6 +22,7 @@ export function FactoryDecisionDrawer(props: {
   observedAt?: number;
   trackedNumber?: number;
   busy: boolean;
+  autopilotBusy?: boolean;
   online: boolean;
   canCompare: boolean;
   drawerRef: RefObject<HTMLElement | null>;
@@ -27,16 +30,25 @@ export function FactoryDecisionDrawer(props: {
   onClose: () => void;
   onRefresh: (checks?: string[]) => void;
   onCompare: () => void;
+  onPauseRun?: (runId: string) => void;
+  onResumeRun?: (runId: string) => void;
+  onTakeOverRun?: (runId: string) => void;
+  onApproveCommit?: (runId: string, commitOid: string) => void;
+  onApproveSpec?: (runId: string) => void;
   openThread: (reference: string) => Promise<void>;
 }) {
   const { row, evidence, expected } = props;
+  const run = row.run;
   const [navigationError, setNavigationError] = useState("");
   const revision = evidence?.revision ?? (row.branch
     ? { headOid: row.branch.headOid, baseOid: row.branch.baseOid }
-    : undefined);
+    : run?.headOid ? { headOid: run.headOid, baseOid: run.baseOid ?? "" } : undefined);
   const stale = evidence && revisionNotice(evidence.revisionState);
   const moved = !!row.compared || (!!evidence && evidence.revisionState !== "current")
     || (!!expected && !!revision && (expected.headOid !== revision.headOid || expected.baseOid !== revision.baseOid));
+  const activeThreadRef = run?.threads.steward ?? run?.threads.reviewer ?? run?.threads.verifier
+    ?? run?.threads.builder ?? run?.threads.spec;
+
   return (
     <aside className="factory-drawer" id="factory-drawer" aria-labelledby="factory-outcome-title" ref={props.drawerRef}>
       <div className="factory-drawer-top">
@@ -54,6 +66,48 @@ export function FactoryDecisionDrawer(props: {
           : props.unavailable === "revision_changed" ? "Evidence for the current revision is unavailable."
             : "GitHub did not confirm this selection."}</p>
       ) : null}
+
+      {run?.triage ? <TriageSummarySection run={run} /> : null}
+
+      {run?.spec.required ? (
+        <SpecGateSection
+          run={run}
+          busy={Boolean(props.autopilotBusy)}
+          onApproveSpec={props.onApproveSpec && run.stage === "spec" && !run.spec.approved
+            && run.status !== "paused" && run.status !== "taken_over"
+            ? () => props.onApproveSpec!(run.id)
+            : undefined}
+          onOpenThread={open}
+        />
+      ) : null}
+
+      {run?.verification?.artifacts.length ? <VerificationArtifactsSection run={run} /> : null}
+
+      {run?.seats ? (
+        <ApprovalGateSection
+          run={run}
+          busy={Boolean(props.autopilotBusy)}
+          onApprove={props.onApproveCommit && run.headOid === run.seats.commitOid && !run.seats.satisfied
+            && run.status !== "taken_over"
+            ? () => props.onApproveCommit!(run.id, run.seats!.commitOid)
+            : undefined}
+        />
+      ) : null}
+
+      {run?.postMerge ? <PostMergeSection run={run} /> : null}
+
+      {run ? (
+        <RunTimelineSection
+          run={run}
+          busy={Boolean(props.autopilotBusy)}
+          activeThreadRef={activeThreadRef}
+          onPause={props.onPauseRun ? () => props.onPauseRun!(run.id) : undefined}
+          onResume={props.onResumeRun ? () => props.onResumeRun!(run.id) : undefined}
+          onTakeOver={props.onTakeOverRun ? () => props.onTakeOverRun!(run.id) : undefined}
+          onOpenThread={open}
+        />
+      ) : null}
+
       {revision || row.compared || evidence?.mergeCommitOid ? (
         // Open when a revision moved: then the object IDs are the story.
         <details className="factory-revisions-fold" open={moved}>
@@ -61,7 +115,7 @@ export function FactoryDecisionDrawer(props: {
           {revision ? (
             <dl className="factory-revisions">
               <Revision label={row.pr ? "PR head" : "Local head"} value={revision.headOid} />
-              <Revision label={row.pr ? "Target base" : "Local base"} value={revision.baseOid} />
+              <Revision label={row.pr ? "Target base" : "Local base"} value={revision.baseOid || undefined} />
               {expected && expected.headOid !== revision.headOid ? <Revision label="Earlier head" value={expected.headOid} /> : null}
               {expected && expected.baseOid !== revision.baseOid ? <Revision label="Earlier base" value={expected.baseOid} /> : null}
             </dl>
@@ -96,7 +150,17 @@ export function FactoryDecisionDrawer(props: {
             </button>
           ) : null}
         </div>
-        {row.pr ? <p>Landing unavailable. Independent review clearance and exact integration evidence are required.</p> : null}
+        {row.pr ? (
+          <p>
+            {run?.postMerge?.revertCommitOid
+              ? `Merged PR was reverted on main (${run.postMerge.revertCommitOid.slice(0, 7)}).`
+              : row.pr.lifecycle === "merged"
+                ? "Merged into the target branch."
+                : run?.queuedInMergeQueue
+                  ? "Queued in GitHub's protected merge queue."
+                  : "Landing unavailable. Independent review clearance and exact integration evidence are required."}
+          </p>
+        ) : null}
       </section>
 
       <section className="factory-drawer-section" aria-label="Owner evidence">
@@ -131,6 +195,321 @@ export function FactoryDecisionDrawer(props: {
     setNavigationError("");
     void props.openThread(reference).catch(() => setNavigationError("Could not open the evidence thread."));
   }
+}
+
+function TriageSummarySection({ run }: { run: FactoryRun }) {
+  const triage = run.triage;
+  if (!triage) return null;
+  const probEntries = Object.entries(triage.probabilities);
+  return (
+    <section className="factory-drawer-section" aria-label="Triage">
+      <div className="factory-timeline-header">
+        <h3>Jev triage</h3>
+        <span className="factory-context">
+          Route: <code>{triage.route}</code>
+          {triage.overriddenBySensitive ? ` (overrode ${triage.rawRoute})` : ""}
+        </span>
+      </div>
+      <dl className="factory-revisions">
+        <div><dt>Kind</dt><dd><code>{triage.kind}</code></dd></div>
+        <div><dt>Sensitive</dt><dd><code>{triage.sensitive}</code></dd></div>
+        <div>
+          <dt>Spec needed</dt>
+          <dd>
+            <code>{triage.specNeeded.toFixed(2)}</code> (threshold {run.policy.triage.specNeededThreshold.toFixed(2)})
+          </dd>
+        </div>
+        {triage.duplicateOf !== "none" ? (
+          <div><dt>Duplicate of</dt><dd><code>{triage.duplicateOf}</code></dd></div>
+        ) : null}
+        {triage.labelWritten ? (
+          <div><dt>Label written</dt><dd><code>{triage.labelWritten}</code></dd></div>
+        ) : null}
+      </dl>
+      {probEntries.length > 0 ? (
+        <details className="factory-revisions-fold">
+          <summary>Logged probabilities</summary>
+          <dl className="factory-revisions">
+            {probEntries.map(([question, dist]) => (
+              <div key={question}>
+                <dt>{question}</dt>
+                <dd>
+                  <code>
+                    {Object.entries(dist)
+                      .sort(([, a], [, b]) => b - a)
+                      .slice(0, 4)
+                      .map(([opt, prob]) => `${opt}=${prob.toFixed(2)}`)
+                      .join(" ")}
+                  </code>
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </details>
+      ) : null}
+    </section>
+  );
+}
+
+function SpecGateSection(props: {
+  run: FactoryRun;
+  busy: boolean;
+  onApproveSpec?: () => void;
+  onOpenThread: (reference: string) => void;
+}) {
+  const { spec } = props.run;
+  const threadTarget = spec.threadRef ? parseThreadUrl(spec.threadRef) : undefined;
+  const canOpen = Boolean(threadTarget?.backend && !threadTarget.instanceId && !threadTarget.profile);
+  return (
+    <section className="factory-drawer-section" aria-label="Specification gate">
+      <div className="factory-timeline-header">
+        <h3>Specification gate</h3>
+        <span className="factory-context">
+          {spec.approved ? `Approved by ${spec.approvedBy ?? "operator"}` : "Waiting for human approval"}
+        </span>
+      </div>
+      {spec.openQuestions ? (
+        <p className="factory-timeline-detail">
+          {spec.openQuestions} open {spec.openQuestions === 1 ? "question" : "questions"} in the draft spec.
+        </p>
+      ) : null}
+      <div className="factory-actions">
+        {props.onApproveSpec ? (
+          <button className="button button--primary" type="button" onClick={props.onApproveSpec} disabled={props.busy}>
+            Approve spec &amp; start builder
+          </button>
+        ) : null}
+        {spec.specPrUrl && spec.specPrUrl.startsWith("https://github.com/") ? (
+          <a className="button button--secondary" href={spec.specPrUrl} target="_blank" rel="noreferrer">
+            View spec PR
+          </a>
+        ) : null}
+        {canOpen && spec.threadRef ? (
+          <button className="button button--secondary" type="button" onClick={() => props.onOpenThread(spec.threadRef!)}>
+            Open spec thread
+          </button>
+        ) : null}
+      </div>
+    </section>
+  );
+}
+
+function VerificationArtifactsSection({ run }: { run: FactoryRun }) {
+  const verification = run.verification;
+  if (!verification?.artifacts.length) return null;
+  return (
+    <section className="factory-drawer-section" aria-label="Verification artifacts">
+      <div className="factory-timeline-header">
+        <h3>Verification artifacts</h3>
+        <span className="factory-context">
+          Head <code>{verification.headOid.slice(0, 7)}</code> · {verification.verifierPassed ? "Passed" : "Recorded"}
+        </span>
+      </div>
+      <ul className="factory-sensitive">
+        {verification.artifacts.map((artifact, index) => (
+          <li key={`${artifact.kind}:${artifact.label}:${index}`}>
+            [{artifact.kind}] {artifact.label}
+            {artifact.reference ? ` · ${artifact.reference}` : ""}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+function ApprovalGateSection(props: {
+  run: FactoryRun;
+  busy: boolean;
+  onApprove?: () => void;
+}) {
+  const seats = props.run.seats;
+  if (!seats) return null;
+  const shortSha = seats.commitOid.slice(0, 7);
+  const humanApprovals = seats.approvals.filter((a) => a.actorKind === "human" && a.commitOid === seats.commitOid);
+  const agentApprovals = seats.approvals.filter((a) => a.actorKind === "agent" && a.commitOid === seats.commitOid);
+
+  return (
+    <section className="factory-drawer-section" aria-label="Approval seats">
+      <div className="factory-timeline-header">
+        <h3>Approval seats</h3>
+        <span className="factory-context">
+          <code>{seats.filledSeats}/{seats.requiredSeats}</code> human seats · commit <code>{shortSha}</code>
+        </span>
+      </div>
+      <div className="factory-seats-row">
+        {seats.requiredSeats === 0 ? (
+          <span className="factory-seat-pill" data-state="satisfied">
+            0 human seats required · eligible to enqueue
+          </span>
+        ) : (
+          Array.from({ length: seats.requiredSeats }, (_, index) => {
+            const filled = humanApprovals[index];
+            return (
+              <span key={index} className="factory-seat-pill" data-state={filled ? "satisfied" : "open"}>
+                {filled ? `✓ ${filled.actor}` : `Seat ${index + 1} · Open`}
+              </span>
+            );
+          })
+        )}
+      </div>
+      {seats.reasons.length ? (
+        <p className="factory-timeline-detail">{seats.reasons.join(" ")}</p>
+      ) : null}
+      {seats.alwaysHumanMatches.length ? (
+        <p className="factory-context">
+          Always-human paths: <code>{seats.alwaysHumanMatches.join(", ")}</code>
+        </p>
+      ) : null}
+      <p className="factory-context">
+        Agent approvals never fill a seat
+        {agentApprovals.length ? ` (${agentApprovals.length} agent approval${agentApprovals.length === 1 ? "" : "s"} ignored)` : ""}.
+        Approval covers commit <code>{shortSha}</code> only; any push clears it.
+      </p>
+      {props.onApprove ? (
+        <div className="factory-actions">
+          <button className="button button--primary" type="button" onClick={props.onApprove} disabled={props.busy}>
+            Record human approval for {shortSha}
+          </button>
+        </div>
+      ) : null}
+    </section>
+  );
+}
+
+function PostMergeSection({ run }: { run: FactoryRun }) {
+  const postMerge = run.postMerge;
+  if (!postMerge) return null;
+  return (
+    <section className="factory-drawer-section" aria-label="After merge">
+      <div className="factory-timeline-header">
+        <h3>After merge</h3>
+        <span className="factory-context">
+          {postMerge.revertCommitOid
+            ? `Reverted (${postMerge.revertCommitOid.slice(0, 7)})`
+            : postMerge.mergeCommitOid
+              ? `Merged (${postMerge.mergeCommitOid.slice(0, 7)})`
+              : "Merged"}
+        </span>
+      </div>
+      <dl className="factory-revisions">
+        <div>
+          <dt>Requester</dt>
+          <dd>{postMerge.requesterNotifiedAt ? "Notified" : "Pending"}</dd>
+        </div>
+        <div>
+          <dt>Changelog</dt>
+          <dd>{postMerge.changelogAppendedAt ? (postMerge.changelogEntry ?? "Updated") : "Not updated"}</dd>
+        </div>
+        {postMerge.revertCommitOid ? (
+          <div>
+            <dt>Revert on main</dt>
+            <dd>
+              <code>{postMerge.revertCommitOid.slice(0, 7)}</code>
+              {postMerge.revertSubject ? ` — ${postMerge.revertSubject}` : ""}
+            </dd>
+          </div>
+        ) : null}
+        {postMerge.evalCaseId ? (
+          <div>
+            <dt>Review eval case</dt>
+            <dd><code>{postMerge.evalCaseId}</code></dd>
+          </div>
+        ) : null}
+      </dl>
+    </section>
+  );
+}
+
+function RunTimelineSection(props: {
+  run: FactoryRun;
+  busy: boolean;
+  activeThreadRef?: string;
+  onPause?: () => void;
+  onResume?: () => void;
+  onTakeOver?: () => void;
+  onOpenThread: (reference: string) => void;
+}) {
+  const { run } = props;
+  const canControl = run.status !== "taken_over" && run.status !== "completed" && run.status !== "cancelled";
+  const canPause = canControl && run.status !== "paused";
+  const canResume = run.status === "paused";
+  const threadTarget = props.activeThreadRef ? parseThreadUrl(props.activeThreadRef) : undefined;
+  const canOpenThread = Boolean(threadTarget?.backend && !threadTarget.instanceId && !threadTarget.profile);
+
+  return (
+    <section className="factory-drawer-section" aria-label="Run timeline">
+      <div className="factory-timeline-header">
+        <h3>Run timeline</h3>
+        <span className="factory-context">
+          Mode: <code>{run.policy.autopilot.mode}</code>
+          {run.review.round > 0
+            ? ` · Review ${run.review.round}/${run.review.maxRounds}${run.review.lastReviewDiffScope === "new_diff" ? " (new diff)" : ""}`
+            : ""}
+          {(run.review.pendingComments?.length ?? 0) > 0
+            ? ` · ${run.review.pendingComments!.length} comment${run.review.pendingComments!.length === 1 ? "" : "s"}`
+            : ""}
+          {run.spendUsd > 0 ? ` · $${run.spendUsd.toFixed(2)}` : ""}
+        </span>
+      </div>
+      {canControl || canResume || canOpenThread ? (
+        <div className="factory-actions factory-run-controls">
+          {canPause && props.onPause ? (
+            <button className="button button--secondary" type="button" onClick={props.onPause} disabled={props.busy}>
+              Pause run
+            </button>
+          ) : null}
+          {canResume && props.onResume ? (
+            <button className="button button--secondary" type="button" onClick={props.onResume} disabled={props.busy}>
+              Resume run
+            </button>
+          ) : null}
+          {canControl && props.onTakeOver ? (
+            <button className="button button--secondary" type="button" onClick={props.onTakeOver} disabled={props.busy}>
+              Take over
+            </button>
+          ) : null}
+          {canOpenThread && props.activeThreadRef ? (
+            <button className="button button--secondary" type="button" onClick={() => props.onOpenThread(props.activeThreadRef!)}>
+              Open {run.activeRole ? `${run.activeRole.toLowerCase()} ` : ""}thread
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+      <ol className="factory-timeline">
+        {run.steps.map((step) => (
+          <TimelineStep key={step.id} step={step} onOpenThread={props.onOpenThread} />
+        ))}
+      </ol>
+    </section>
+  );
+}
+
+function TimelineStep({ step, onOpenThread }: { step: FactoryRunStep; onOpenThread: (reference: string) => void }) {
+  const threadTarget = step.threadRef ? parseThreadUrl(step.threadRef) : undefined;
+  const canOpen = Boolean(threadTarget?.backend && !threadTarget.instanceId && !threadTarget.profile);
+  return (
+    <li className="factory-timeline-step" data-status={step.status}>
+      <span className="factory-timeline-dot" aria-hidden="true" />
+      <div className="factory-timeline-body">
+        <div className="factory-receipt-line">
+          <strong>{step.title}</strong>
+          <span className="factory-context">{formatRelativeTime(step.completedAt ?? step.startedAt)}</span>
+        </div>
+        <p className="factory-timeline-detail">{step.detail}</p>
+        {step.wouldHave ? (
+          <p className="factory-timeline-observe">Observe · {step.wouldHave}</p>
+        ) : null}
+        {step.undoNote ? (
+          <p className="factory-timeline-undo">Undo · <code>{step.undoNote}</code></p>
+        ) : null}
+        {canOpen && step.threadRef ? (
+          <button className="button button--secondary" type="button" onClick={() => onOpenThread(step.threadRef!)}>
+            Open thread
+          </button>
+        ) : null}
+      </div>
+    </li>
+  );
 }
 
 const BAND_LABEL: Record<RiskBand, string> = { low: "Low", medium: "Medium", high: "High" };
