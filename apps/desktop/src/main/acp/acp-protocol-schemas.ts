@@ -1,10 +1,16 @@
-import { z } from "zod";
-
 export const ACP_PROTOCOL_VERSION_V1 = 1;
 export const ACP_PROTOCOL_VERSION_V2 = 2;
 
 export const MAX_ACP_ELICITATION_URL_BYTES = 8 * 1024;
 export const MAX_ACP_TERMINAL_CHUNK_BASE64_BYTES = 16 * 1024 * 1024;
+
+export type AcpSchemaResult<T> =
+  | { success: true; data: T }
+  | { success: false; error: string };
+
+export interface AcpSchema<T> {
+  safeParse(value: unknown): AcpSchemaResult<T>;
+}
 
 export type AcpProtocolGeneration = 1 | 2;
 
@@ -178,135 +184,556 @@ export type AcpProviderInfo = {
   _meta?: Record<string, unknown>;
 };
 
-const envVariableSchema = z.looseObject({
-  name: z.string().min(1),
-  value: z.string(),
-});
+type AcpRawEnvVariable = {
+  name: string;
+  value: string;
+};
 
-const authMethodSchema = z.looseObject({
-  id: z.string().min(1).optional(),
-  methodId: z.string().min(1).optional(),
-  name: z.string().optional(),
-  description: z.string().optional(),
-  type: z.string().optional(),
-  args: z.array(z.string()).optional(),
-  env: z.union([z.record(z.string(), z.string()), z.array(envVariableSchema)]).optional(),
-  _meta: z.record(z.string(), z.unknown()).optional(),
-});
+type AcpRawAuthMethod = {
+  id?: string;
+  methodId?: string;
+  name?: string;
+  description?: string;
+  type?: string;
+  args?: string[];
+  env?: Record<string, string> | AcpRawEnvVariable[];
+  _meta?: Record<string, unknown>;
+};
 
-const agentInfoSchema = z.looseObject({
-  name: z.string().optional(),
-  title: z.string().optional(),
-  version: z.string().optional(),
-});
+type AcpRawAgentInfo = {
+  name?: string;
+  title?: string;
+  version?: string;
+};
 
-export const AcpInitializeResponseSchema = z.looseObject({
-  protocolVersion: z.number().optional(),
-  protocol_version: z.number().optional(),
-  // v2 shape
-  info: agentInfoSchema.optional(),
-  capabilities: z.looseObject({}).optional(),
-  // v1 shape
-  agentInfo: agentInfoSchema.optional(),
-  agent_info: agentInfoSchema.optional(),
-  agentCapabilities: z.looseObject({}).optional(),
-  agent_capabilities: z.looseObject({}).optional(),
-  authMethods: z.array(authMethodSchema).optional(),
-  auth_methods: z.array(authMethodSchema).optional(),
-  _meta: z.record(z.string(), z.unknown()).optional(),
-});
+export type AcpRawInitializeResponse = Record<string, unknown> & {
+  protocolVersion?: number;
+  protocol_version?: number;
+  info?: AcpRawAgentInfo;
+  capabilities?: Record<string, unknown>;
+  agentInfo?: AcpRawAgentInfo;
+  agent_info?: AcpRawAgentInfo;
+  agentCapabilities?: Record<string, unknown>;
+  agent_capabilities?: Record<string, unknown>;
+  authMethods?: AcpRawAuthMethod[];
+  auth_methods?: AcpRawAuthMethod[];
+  _meta?: Record<string, unknown>;
+};
 
-export const AcpSessionUpdateEnvelopeSchema = z.looseObject({
-  sessionId: z.string().min(1),
-  update: z.looseObject({}),
-  _meta: z.record(z.string(), z.unknown()).optional(),
-});
+export type AcpSessionUpdateEnvelope = Record<string, unknown> & {
+  sessionId: string;
+  update: Record<string, unknown>;
+  _meta?: Record<string, unknown>;
+};
 
-export const AcpFsReadTextFileParamsSchema = z.looseObject({
-  sessionId: z.string().min(1).optional(),
-  path: z.string().min(1),
-  line: z.number().int().min(1).nullable().optional(),
-  limit: z.number().int().min(1).nullable().optional(),
-});
+export type AcpFsReadTextFileParams = Record<string, unknown> & {
+  sessionId?: string;
+  path: string;
+  line?: number | null;
+  limit?: number | null;
+};
 
-export const AcpFsWriteTextFileParamsSchema = z.looseObject({
-  sessionId: z.string().min(1).optional(),
-  path: z.string().min(1),
-  content: z.string(),
-});
+export type AcpFsWriteTextFileParams = Record<string, unknown> & {
+  sessionId?: string;
+  path: string;
+  content: string;
+};
 
-export const AcpTerminalCreateParamsSchema = z.looseObject({
-  sessionId: z.string().min(1),
-  command: z.string().min(1),
-  args: z.array(z.string()).optional(),
-  cwd: z.string().nullable().optional(),
-  env: z.union([z.array(envVariableSchema), z.record(z.string(), z.string())]).optional(),
-  outputByteLimit: z.number().int().positive().nullable().optional(),
-});
+export type AcpTerminalCreateParams = Record<string, unknown> & {
+  sessionId: string;
+  command: string;
+  args?: string[];
+  cwd?: string | null;
+  env?: AcpRawEnvVariable[] | Record<string, string>;
+  outputByteLimit?: number | null;
+};
 
-export const AcpTerminalIdParamsSchema = z.looseObject({
-  sessionId: z.string().min(1),
-  terminalId: z.string().min(1),
-});
+export type AcpTerminalIdParams = Record<string, unknown> & {
+  sessionId: string;
+  terminalId: string;
+};
 
-export const AcpElicitationUrlParamsSchema = z.looseObject({
-  sessionId: z.string().min(1),
-  mode: z.literal("url"),
-  message: z.string().min(1),
-  url: z.string().min(1),
-  elicitationId: z.string().min(1),
-  _meta: z.record(z.string(), z.unknown()).optional(),
-});
+export type AcpElicitationUrlParams = Record<string, unknown> & {
+  sessionId: string;
+  mode: "url";
+  message: string;
+  url: string;
+  elicitationId: string;
+  _meta?: Record<string, unknown>;
+};
 
-export const AcpElicitationCompleteParamsSchema = z.looseObject({
-  elicitationId: z.string().min(1),
-  _meta: z.record(z.string(), z.unknown()).optional(),
-});
+export type AcpElicitationCompleteParams = Record<string, unknown> & {
+  elicitationId: string;
+  _meta?: Record<string, unknown>;
+};
 
-export const AcpCancelRequestParamsSchema = z.looseObject({
-  requestId: z.union([z.string().min(1), z.number().int()]),
-  _meta: z.record(z.string(), z.unknown()).optional(),
-});
+export type AcpCancelRequestParams = Record<string, unknown> & {
+  requestId: string | number;
+  _meta?: Record<string, unknown>;
+};
 
-export const AcpMcpConnectParamsSchema = z.looseObject({
-  sessionId: z.string().min(1).optional(),
-  serverId: z.string().min(1),
-  _meta: z.record(z.string(), z.unknown()).optional(),
-});
+export type AcpMcpConnectParams = Record<string, unknown> & {
+  sessionId?: string;
+  serverId: string;
+  _meta?: Record<string, unknown>;
+};
 
-export const AcpMcpMessageParamsSchema = z.looseObject({
-  sessionId: z.string().min(1).optional(),
-  connectionId: z.string().min(1),
-  message: z.looseObject({}),
-  _meta: z.record(z.string(), z.unknown()).optional(),
-});
+export type AcpMcpMessageParams = Record<string, unknown> & {
+  sessionId?: string;
+  connectionId: string;
+  message: Record<string, unknown>;
+  _meta?: Record<string, unknown>;
+};
 
-export const AcpMcpDisconnectParamsSchema = z.looseObject({
-  sessionId: z.string().min(1).optional(),
-  connectionId: z.string().min(1),
-  _meta: z.record(z.string(), z.unknown()).optional(),
-});
+export type AcpMcpDisconnectParams = Record<string, unknown> & {
+  sessionId?: string;
+  connectionId: string;
+  _meta?: Record<string, unknown>;
+};
 
-const acpProviderInfoSchema = z.looseObject({
-  providerId: z.string().min(1),
-  supported: z.array(z.string()).default([]),
-  required: z.boolean().default(false),
-  current: z.looseObject({
-    apiType: z.string().min(1),
-    baseUrl: z.string().min(1),
-  }).nullable().optional(),
-  _meta: z.record(z.string(), z.unknown()).optional(),
-});
+export type AcpProvidersListResponse = Record<string, unknown> & {
+  providers: AcpProviderInfo[];
+  _meta?: Record<string, unknown>;
+};
 
-export const AcpProvidersListResponseSchema = z.looseObject({
-  providers: z.array(acpProviderInfoSchema),
-  _meta: z.record(z.string(), z.unknown()).optional(),
-});
+function makeSchema<T>(parse: (value: unknown) => T | undefined, label: string): AcpSchema<T> {
+  return {
+    safeParse(value: unknown): AcpSchemaResult<T> {
+      const data = parse(value);
+      return data !== undefined
+        ? { success: true, data }
+        : { success: false, error: `Invalid ${label}` };
+    },
+  };
+}
 
-const usageCostSchema = z.looseObject({
-  amount: z.number().finite().nonnegative(),
-  currency: z.string().min(1),
-});
+function isMin1String(value: unknown): value is string {
+  return typeof value === "string" && value.length >= 1;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function isStringRecord(value: unknown): value is Record<string, string> {
+  const record = asRecord(value);
+  return record !== undefined && Object.values(record).every((item) => typeof item === "string");
+}
+
+function parseEnvVariable(value: unknown): AcpRawEnvVariable | undefined {
+  const record = asRecord(value);
+  if (!record || !isMin1String(record.name) || typeof record.value !== "string") {
+    return undefined;
+  }
+  return { name: record.name, value: record.value };
+}
+
+function parseEnvMapOrList(
+  value: unknown,
+): Record<string, string> | AcpRawEnvVariable[] | undefined {
+  if (Array.isArray(value)) {
+    const parsed: AcpRawEnvVariable[] = [];
+    for (const item of value) {
+      const envVar = parseEnvVariable(item);
+      if (!envVar) return undefined;
+      parsed.push(envVar);
+    }
+    return parsed;
+  }
+  if (isStringRecord(value)) {
+    return value;
+  }
+  return undefined;
+}
+
+function parseOptionalMeta(record: Record<string, unknown>): Record<string, unknown> | undefined | null {
+  if (record._meta === undefined) return undefined;
+  return asRecord(record._meta) ?? null;
+}
+
+function parseOptionalMin1String(value: unknown): string | undefined | null {
+  if (value === undefined) return undefined;
+  return isMin1String(value) ? value : null;
+}
+
+function parseOptionalPositiveIntOrNull(value: unknown): number | null | undefined | false {
+  if (value === undefined || value === null) return value;
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 ? value : false;
+}
+
+function parseAgentInfo(value: unknown): AcpRawAgentInfo | undefined {
+  const record = asRecord(value);
+  if (!record) return undefined;
+  if (record.name !== undefined && typeof record.name !== "string") return undefined;
+  if (record.title !== undefined && typeof record.title !== "string") return undefined;
+  if (record.version !== undefined && typeof record.version !== "string") return undefined;
+  return {
+    ...(record.name !== undefined ? { name: record.name } : {}),
+    ...(record.title !== undefined ? { title: record.title } : {}),
+    ...(record.version !== undefined ? { version: record.version } : {}),
+  };
+}
+
+function parseAuthMethod(value: unknown): AcpRawAuthMethod | undefined {
+  const record = asRecord(value);
+  if (!record) return undefined;
+  if (record.id !== undefined && !isMin1String(record.id)) return undefined;
+  if (record.methodId !== undefined && !isMin1String(record.methodId)) return undefined;
+  if (record.name !== undefined && typeof record.name !== "string") return undefined;
+  if (record.description !== undefined && typeof record.description !== "string") return undefined;
+  if (record.type !== undefined && typeof record.type !== "string") return undefined;
+  if (record.args !== undefined && !isStringArray(record.args)) return undefined;
+  let env: Record<string, string> | AcpRawEnvVariable[] | undefined;
+  if (record.env !== undefined) {
+    env = parseEnvMapOrList(record.env);
+    if (!env) return undefined;
+  }
+  const meta = parseOptionalMeta(record);
+  if (meta === null) return undefined;
+  return {
+    ...(record.id !== undefined ? { id: record.id } : {}),
+    ...(record.methodId !== undefined ? { methodId: record.methodId } : {}),
+    ...(record.name !== undefined ? { name: record.name } : {}),
+    ...(record.description !== undefined ? { description: record.description } : {}),
+    ...(record.type !== undefined ? { type: record.type } : {}),
+    ...(record.args !== undefined ? { args: record.args } : {}),
+    ...(env !== undefined ? { env } : {}),
+    ...(meta !== undefined ? { _meta: meta } : {}),
+  };
+}
+
+function parseAuthMethodArray(value: unknown): AcpRawAuthMethod[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const parsed: AcpRawAuthMethod[] = [];
+  for (const item of value) {
+    const method = parseAuthMethod(item);
+    if (!method) return undefined;
+    parsed.push(method);
+  }
+  return parsed;
+}
+
+export const AcpInitializeResponseSchema: AcpSchema<AcpRawInitializeResponse> = makeSchema(
+  (value) => {
+    const record = asRecord(value);
+    if (!record) return undefined;
+    if (record.protocolVersion !== undefined && typeof record.protocolVersion !== "number") return undefined;
+    if (record.protocol_version !== undefined && typeof record.protocol_version !== "number") return undefined;
+    const info = record.info !== undefined ? parseAgentInfo(record.info) : undefined;
+    if (record.info !== undefined && !info) return undefined;
+    const capabilities = record.capabilities !== undefined ? asRecord(record.capabilities) : undefined;
+    if (record.capabilities !== undefined && !capabilities) return undefined;
+    const agentInfo = record.agentInfo !== undefined ? parseAgentInfo(record.agentInfo) : undefined;
+    if (record.agentInfo !== undefined && !agentInfo) return undefined;
+    const agentInfoSnake = record.agent_info !== undefined ? parseAgentInfo(record.agent_info) : undefined;
+    if (record.agent_info !== undefined && !agentInfoSnake) return undefined;
+    const agentCapabilities = record.agentCapabilities !== undefined ? asRecord(record.agentCapabilities) : undefined;
+    if (record.agentCapabilities !== undefined && !agentCapabilities) return undefined;
+    const agentCapabilitiesSnake =
+      record.agent_capabilities !== undefined ? asRecord(record.agent_capabilities) : undefined;
+    if (record.agent_capabilities !== undefined && !agentCapabilitiesSnake) return undefined;
+    const authMethods = record.authMethods !== undefined ? parseAuthMethodArray(record.authMethods) : undefined;
+    if (record.authMethods !== undefined && !authMethods) return undefined;
+    const authMethodsSnake = record.auth_methods !== undefined ? parseAuthMethodArray(record.auth_methods) : undefined;
+    if (record.auth_methods !== undefined && !authMethodsSnake) return undefined;
+    const meta = parseOptionalMeta(record);
+    if (meta === null) return undefined;
+    return {
+      ...record,
+      ...(record.protocolVersion !== undefined ? { protocolVersion: record.protocolVersion } : {}),
+      ...(record.protocol_version !== undefined ? { protocol_version: record.protocol_version } : {}),
+      ...(info !== undefined ? { info } : {}),
+      ...(capabilities !== undefined ? { capabilities } : {}),
+      ...(agentInfo !== undefined ? { agentInfo } : {}),
+      ...(agentInfoSnake !== undefined ? { agent_info: agentInfoSnake } : {}),
+      ...(agentCapabilities !== undefined ? { agentCapabilities } : {}),
+      ...(agentCapabilitiesSnake !== undefined ? { agent_capabilities: agentCapabilitiesSnake } : {}),
+      ...(authMethods !== undefined ? { authMethods } : {}),
+      ...(authMethodsSnake !== undefined ? { auth_methods: authMethodsSnake } : {}),
+      ...(meta !== undefined ? { _meta: meta } : {}),
+    };
+  },
+  "AcpInitializeResponse",
+);
+
+export const AcpSessionUpdateEnvelopeSchema: AcpSchema<AcpSessionUpdateEnvelope> = makeSchema(
+  (value) => {
+    const record = asRecord(value);
+    if (!record || !isMin1String(record.sessionId)) return undefined;
+    const update = asRecord(record.update);
+    if (!update) return undefined;
+    const meta = parseOptionalMeta(record);
+    if (meta === null) return undefined;
+    return {
+      ...record,
+      sessionId: record.sessionId,
+      update,
+      ...(meta !== undefined ? { _meta: meta } : {}),
+    };
+  },
+  "AcpSessionUpdateEnvelope",
+);
+
+export const AcpFsReadTextFileParamsSchema: AcpSchema<AcpFsReadTextFileParams> = makeSchema(
+  (value) => {
+    const record = asRecord(value);
+    if (!record || !isMin1String(record.path)) return undefined;
+    const sessionId = parseOptionalMin1String(record.sessionId);
+    if (sessionId === null) return undefined;
+    const line = parseOptionalPositiveIntOrNull(record.line);
+    if (line === false) return undefined;
+    const limit = parseOptionalPositiveIntOrNull(record.limit);
+    if (limit === false) return undefined;
+    return {
+      ...record,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      path: record.path,
+      ...(line !== undefined ? { line } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+    };
+  },
+  "AcpFsReadTextFileParams",
+);
+
+export const AcpFsWriteTextFileParamsSchema: AcpSchema<AcpFsWriteTextFileParams> = makeSchema(
+  (value) => {
+    const record = asRecord(value);
+    if (!record || !isMin1String(record.path) || typeof record.content !== "string") return undefined;
+    const sessionId = parseOptionalMin1String(record.sessionId);
+    if (sessionId === null) return undefined;
+    return {
+      ...record,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      path: record.path,
+      content: record.content,
+    };
+  },
+  "AcpFsWriteTextFileParams",
+);
+
+export const AcpTerminalCreateParamsSchema: AcpSchema<AcpTerminalCreateParams> = makeSchema(
+  (value) => {
+    const record = asRecord(value);
+    if (!record || !isMin1String(record.sessionId) || !isMin1String(record.command)) return undefined;
+    if (record.args !== undefined && !isStringArray(record.args)) return undefined;
+    if (record.cwd !== undefined && record.cwd !== null && typeof record.cwd !== "string") return undefined;
+    let env: AcpRawEnvVariable[] | Record<string, string> | undefined;
+    if (record.env !== undefined) {
+      env = parseEnvMapOrList(record.env);
+      if (!env) return undefined;
+    }
+    const outputByteLimit = parseOptionalPositiveIntOrNull(record.outputByteLimit);
+    if (outputByteLimit === false) return undefined;
+    return {
+      ...record,
+      sessionId: record.sessionId,
+      command: record.command,
+      ...(record.args !== undefined ? { args: record.args } : {}),
+      ...(record.cwd !== undefined ? { cwd: record.cwd } : {}),
+      ...(env !== undefined ? { env } : {}),
+      ...(outputByteLimit !== undefined ? { outputByteLimit } : {}),
+    };
+  },
+  "AcpTerminalCreateParams",
+);
+
+export const AcpTerminalIdParamsSchema: AcpSchema<AcpTerminalIdParams> = makeSchema(
+  (value) => {
+    const record = asRecord(value);
+    if (!record || !isMin1String(record.sessionId) || !isMin1String(record.terminalId)) return undefined;
+    return {
+      ...record,
+      sessionId: record.sessionId,
+      terminalId: record.terminalId,
+    };
+  },
+  "AcpTerminalIdParams",
+);
+
+export const AcpElicitationUrlParamsSchema: AcpSchema<AcpElicitationUrlParams> = makeSchema(
+  (value) => {
+    const record = asRecord(value);
+    if (
+      !record
+      || !isMin1String(record.sessionId)
+      || record.mode !== "url"
+      || !isMin1String(record.message)
+      || !isMin1String(record.url)
+      || !isMin1String(record.elicitationId)
+    ) {
+      return undefined;
+    }
+    const meta = parseOptionalMeta(record);
+    if (meta === null) return undefined;
+    return {
+      ...record,
+      sessionId: record.sessionId,
+      mode: "url",
+      message: record.message,
+      url: record.url,
+      elicitationId: record.elicitationId,
+      ...(meta !== undefined ? { _meta: meta } : {}),
+    };
+  },
+  "AcpElicitationUrlParams",
+);
+
+export const AcpElicitationCompleteParamsSchema: AcpSchema<AcpElicitationCompleteParams> = makeSchema(
+  (value) => {
+    const record = asRecord(value);
+    if (!record || !isMin1String(record.elicitationId)) return undefined;
+    const meta = parseOptionalMeta(record);
+    if (meta === null) return undefined;
+    return {
+      ...record,
+      elicitationId: record.elicitationId,
+      ...(meta !== undefined ? { _meta: meta } : {}),
+    };
+  },
+  "AcpElicitationCompleteParams",
+);
+
+export const AcpCancelRequestParamsSchema: AcpSchema<AcpCancelRequestParams> = makeSchema(
+  (value) => {
+    const record = asRecord(value);
+    if (!record) return undefined;
+    const requestId = record.requestId;
+    const validRequestId = isMin1String(requestId)
+      || (typeof requestId === "number" && Number.isInteger(requestId));
+    if (!validRequestId) return undefined;
+    const meta = parseOptionalMeta(record);
+    if (meta === null) return undefined;
+    return {
+      ...record,
+      requestId,
+      ...(meta !== undefined ? { _meta: meta } : {}),
+    };
+  },
+  "AcpCancelRequestParams",
+);
+
+export const AcpMcpConnectParamsSchema: AcpSchema<AcpMcpConnectParams> = makeSchema(
+  (value) => {
+    const record = asRecord(value);
+    if (!record || !isMin1String(record.serverId)) return undefined;
+    const sessionId = parseOptionalMin1String(record.sessionId);
+    if (sessionId === null) return undefined;
+    const meta = parseOptionalMeta(record);
+    if (meta === null) return undefined;
+    return {
+      ...record,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      serverId: record.serverId,
+      ...(meta !== undefined ? { _meta: meta } : {}),
+    };
+  },
+  "AcpMcpConnectParams",
+);
+
+export const AcpMcpMessageParamsSchema: AcpSchema<AcpMcpMessageParams> = makeSchema(
+  (value) => {
+    const record = asRecord(value);
+    if (!record || !isMin1String(record.connectionId)) return undefined;
+    const sessionId = parseOptionalMin1String(record.sessionId);
+    if (sessionId === null) return undefined;
+    const message = asRecord(record.message);
+    if (!message) return undefined;
+    const meta = parseOptionalMeta(record);
+    if (meta === null) return undefined;
+    return {
+      ...record,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      connectionId: record.connectionId,
+      message,
+      ...(meta !== undefined ? { _meta: meta } : {}),
+    };
+  },
+  "AcpMcpMessageParams",
+);
+
+export const AcpMcpDisconnectParamsSchema: AcpSchema<AcpMcpDisconnectParams> = makeSchema(
+  (value) => {
+    const record = asRecord(value);
+    if (!record || !isMin1String(record.connectionId)) return undefined;
+    const sessionId = parseOptionalMin1String(record.sessionId);
+    if (sessionId === null) return undefined;
+    const meta = parseOptionalMeta(record);
+    if (meta === null) return undefined;
+    return {
+      ...record,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      connectionId: record.connectionId,
+      ...(meta !== undefined ? { _meta: meta } : {}),
+    };
+  },
+  "AcpMcpDisconnectParams",
+);
+
+function parseAcpProviderInfo(value: unknown): AcpProviderInfo | undefined {
+  const record = asRecord(value);
+  if (!record || !isMin1String(record.providerId)) return undefined;
+  const supported = record.supported === undefined ? [] : isStringArray(record.supported) ? record.supported : undefined;
+  if (!supported) return undefined;
+  const required = record.required === undefined ? false : typeof record.required === "boolean" ? record.required : undefined;
+  if (required === undefined) return undefined;
+  let current: AcpProviderInfo["current"];
+  if (record.current === null) {
+    current = null;
+  } else if (record.current !== undefined) {
+    const currentRecord = asRecord(record.current);
+    if (!currentRecord || !isMin1String(currentRecord.apiType) || !isMin1String(currentRecord.baseUrl)) {
+      return undefined;
+    }
+    current = { apiType: currentRecord.apiType, baseUrl: currentRecord.baseUrl };
+  }
+  const meta = parseOptionalMeta(record);
+  if (meta === null) return undefined;
+  return {
+    providerId: record.providerId,
+    supported,
+    required,
+    ...(record.current !== undefined ? { current } : {}),
+    ...(meta !== undefined ? { _meta: meta } : {}),
+  };
+}
+
+export const AcpProvidersListResponseSchema: AcpSchema<AcpProvidersListResponse> = makeSchema(
+  (value) => {
+    const record = asRecord(value);
+    if (!record || !Array.isArray(record.providers)) return undefined;
+    const providers: AcpProviderInfo[] = [];
+    for (const item of record.providers) {
+      const provider = parseAcpProviderInfo(item);
+      if (!provider) return undefined;
+      providers.push(provider);
+    }
+    const meta = parseOptionalMeta(record);
+    if (meta === null) return undefined;
+    return {
+      ...record,
+      providers,
+      ...(meta !== undefined ? { _meta: meta } : {}),
+    };
+  },
+  "AcpProvidersListResponse",
+);
+
+const usageCostSchema: AcpSchema<AcpUsageCost> = makeSchema(
+  (value) => {
+    const record = asRecord(value);
+    if (
+      !record
+      || typeof record.amount !== "number"
+      || !Number.isFinite(record.amount)
+      || record.amount < 0
+      || !isMin1String(record.currency)
+    ) {
+      return undefined;
+    }
+    return { amount: record.amount, currency: record.currency };
+  },
+  "AcpUsageCost",
+);
 
 /**
  * Build a dual-generation (v2-negotiating with v1 fallback) or pure-v1
@@ -664,7 +1091,7 @@ export function validateAcpElicitationUrl(rawUrl: string): string | undefined {
 }
 
 function normalizeAuthMethods(
-  methods: z.infer<typeof authMethodSchema>[] | undefined,
+  methods: AcpRawAuthMethod[] | undefined,
 ): AcpAuthMethod[] {
   if (!Array.isArray(methods)) {
     return [];
