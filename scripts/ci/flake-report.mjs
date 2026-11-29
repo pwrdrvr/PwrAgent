@@ -28,6 +28,19 @@ function relativeFile(file, workspace) {
     ? normalized.slice(root.length + 1) : normalized;
 }
 
+function e2eFileStats(tests) {
+  const stats = new Map();
+  for (const { file, durationMs, outcome } of tests) {
+    if (typeof file !== "string" || !Number.isFinite(durationMs) || durationMs < 0) return undefined;
+    const entry = stats.get(file) ?? { file, tests: 0, skipped: 0, durationMs: 0 };
+    entry.tests++;
+    if (outcome === "skipped") entry.skipped++;
+    else entry.durationMs += durationMs;
+    stats.set(file, entry);
+  }
+  return [...stats.values()];
+}
+
 export function createSlice({ kind, platform, lane, sample = 1, workspace, first, retries, jobStatus, firstOutcome, retryOutcome }) {
   const slice = { kind, platform, lane: Number(lane), sample: Number(sample) };
   const firstTests = kind === "unit"
@@ -46,14 +59,17 @@ export function createSlice({ kind, platform, lane, sample = 1, workspace, first
       if (state === (kind === "unit" ? "passed" : "expected")) retry = "recovered";
       else if (state === (kind === "unit" ? "failed" : "unexpected")) retry = "failed";
     }
-    return { id: test.id, name: test.name, ...(kind === "unit" ? { project: test.project, file: test.file } : {}), retry };
+    return { id: test.id, name: test.name, retry,
+      ...(kind === "unit" ? { project: test.project, file: test.file } : {}),
+      ...(kind === "e2e" && platform === "linux" ? { file: test.file } : {}) };
   });
+  const files = kind === "e2e" && platform === "linux" && first ? e2eFileStats(firstTests) : undefined;
   return {
     ...slice, key: keyOf(slice), jobStatus, firstOutcome, retryOutcome,
     first: { available: !!first, complete: first?.complete === true, status: first?.reason ?? first?.status ?? null,
       tests: first ? firstTests.length : null, errors: first ? (kind === "unit" ? first.unhandledErrors + (first.suites ?? []).reduce((n, suite) => n + (suite.errors ?? 0), 0) : first.errors) : null,
       ...(kind === "unit" && first?.completion ? { completion: first.completion } : {}) },
-    failures,
+    failures, ...(files ? { files } : {}),
   };
 }
 

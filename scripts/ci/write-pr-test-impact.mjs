@@ -4,6 +4,7 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { performance } from "node:perf_hooks";
 import { getPrDiff, getPushDiff, harnessReferences, listAffectedE2eFiles, listE2eFiles, planImpact, playwrightListPath, scheduleImpact, wholeSuiteReason } from "./pr-test-impact.mjs";
 import { withVitestImpact } from "./pr-test-impact-vitest.mjs";
+import { planLinuxE2eShadow } from "./pr-test-impact-linux-e2e-shadow.mjs";
 
 const directory = ".local/ci/pr-test-impact";
 const read = (file) => JSON.parse(readFileSync(file, "utf8"));
@@ -26,6 +27,8 @@ try {
 }
 let plan;
 let plannerError;
+let linuxE2eShadow;
+let shadowError;
 try {
   const files = diff.mergeFiles ?? [];
   const fallback = diff.fallback ?? wholeSuiteReason(files);
@@ -34,15 +37,22 @@ try {
   } else {
     await withVitestImpact(root, async (unit) => {
       let inventory;
-      plan = await planImpact(files, {
-        unit: (changes) => unit(changes, diff),
-        e2e: {
-          inventory: () => inventory ??= listE2eFiles(root),
-          affected: () => listAffectedE2eFiles(root, diff.testedBase ?? diff.before),
-          testOnly: unit.testOnly,
-          harness: harnessReferences(root),
-        },
-      });
+      const e2eInputs = {
+        inventory: () => inventory ??= listE2eFiles(root),
+        affected: () => listAffectedE2eFiles(root, diff.testedBase ?? diff.before),
+        testOnly: unit.testOnly,
+        harness: harnessReferences(root),
+      };
+      plan = await planImpact(files, { unit: (changes) => unit(changes, diff), e2e: e2eInputs });
+      if (process.env.LINUX_E2E_SHADOW === "true" && plan.unit.mode === "selected" && plan.e2e.mode === "full") {
+        try {
+          linuxE2eShadow = await planLinuxE2eShadow({
+            root, diff, pullNumber: event.pull_request?.number, ...e2eInputs,
+          });
+        } catch (error) {
+          shadowError = String(error.message ?? error);
+        }
+      }
     });
   }
 } catch (error) {
@@ -64,13 +74,15 @@ for (const [name, suite] of [["linux", e2e], ["native", nativeE2e]]) {
   }
 }
 writeFileSync(`${directory}/plan.json`, `${JSON.stringify({
-  schemaVersion: 4, diff, plan, lanes, plannerError, plannerWallMs: Math.round(performance.now() - started),
+  schemaVersion: 4, diff, plan, lanes, plannerError, linuxE2eShadow, shadowError,
+  plannerWallMs: Math.round(performance.now() - started),
 }, null, 2)}\n`);
 const outputs = {
   unit_mode: plan.unit.mode,
   e2e_mode: e2e.mode,
   e2e_windows_mode: windowsMode,
   e2e_a11y: String(lanes["e2e-linux-a11y"].length > 0),
+  linux_e2e_shadow: String(!!linuxE2eShadow),
   lane_inventory: JSON.stringify(lanes),
   ...Object.fromEntries(Object.entries(lanes).map(([name, values]) => [`${name.replaceAll("-", "_")}_lanes`, JSON.stringify(values)])),
   // Keep the workflow's existing Linux Desktop E2E output name.
@@ -85,6 +97,8 @@ if (process.env.GITHUB_STEP_SUMMARY) {
     "",
     `- Unit tests: ${size(plan.unit)}`,
     `- Linux Desktop E2E: ${size(e2e)}`,
+    ...(linuxE2eShadow ? [`- Linux Desktop E2E shadow: proposes ${linuxE2eShadow.specs.length} specs for ${linuxE2eShadow.boundary}.`] : []),
+    ...(shadowError ? ["- Linux Desktop E2E shadow could not produce a proposal. See the plan artifact."] : []),
     `- Windows Desktop E2E: ${windowsMode === "off" ? "skipped" : windowsMode === "selected" ? size(nativeE2e) : "full"}`,
     `- macOS Desktop E2E: ${allPlatforms ? size(nativeE2e) : "skipped"}`,
     `- Accessibility audit: ${outputs.e2e_a11y === "true" ? "selected; its own job runs it" : "not selected by this plan"}`,
