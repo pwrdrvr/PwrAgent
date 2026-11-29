@@ -193,6 +193,7 @@ import { ImageLightbox } from "./ImageLightbox";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
 import { TranscriptError } from "./TranscriptError";
 import { TranscriptList, transcriptItemBox } from "./TranscriptList";
+import { detachTranscriptBottomGlue } from "./transcript-scroll-fit";
 import { useThreadLaunchedTodos } from "./useThreadLaunchedTodos";
 import { TranscriptMessage } from "./TranscriptMessage";
 import { ThreadRewindConfirm, type ThreadRewindPreview } from "./ThreadRewindConfirm";
@@ -1200,7 +1201,9 @@ function scrollRenderedTranscriptToTurn(
     return false;
   }
 
-  transcriptItemBox(target).scrollIntoView({ block: "center", behavior: "smooth" });
+  const box = transcriptItemBox(target);
+  detachTranscriptBottomGlue(box);
+  box.scrollIntoView({ block: "center", behavior: "smooth" });
   return true;
 }
 

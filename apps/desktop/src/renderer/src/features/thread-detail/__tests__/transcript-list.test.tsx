@@ -5748,6 +5748,95 @@ Implementation notes remain in a readable bubble.`;
     expect(onViewportChange).toHaveBeenLastCalledWith(expect.objectContaining({ isGluedToBottom: true }));
   });
 
+  it("cancels a pending bottom-follow animation frame when bottom-glue is disabled", () => {
+    const frames = new Map<number, FrameRequestCallback>();
+    let nextFrameId = 1;
+    const rafSpy = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+      const id = nextFrameId++;
+      frames.set(id, callback);
+      return id;
+    });
+    const cafSpy = vi.spyOn(window, "cancelAnimationFrame").mockImplementation((id) => {
+      frames.delete(id);
+    });
+    try {
+      scrollHeight = 720;
+      render(
+        <TranscriptList
+          entries={[{ type: "message", id: "tail", role: "assistant", text: "Latest reply" }]}
+          loading={false}
+          loadingMore={false}
+          threadId="cancel-raf"
+          onLoadOlder={async () => undefined}
+        />,
+      );
+      const list = screen.getByRole("list");
+      expect(frames.size).toBeGreaterThan(0);
+
+      fireEvent.wheel(list, { deltaY: -10 });
+
+      expect(cafSpy).toHaveBeenCalled();
+      expect(frames.size).toBe(0);
+    } finally {
+      rafSpy.mockRestore();
+      cafSpy.mockRestore();
+    }
+  });
+
+  it("detaches bottom-glue before markdown fragment links scroll while content grows", () => {
+    scrollHeight = 720;
+    const onViewportChange = vi.fn();
+    const originalScrollIntoView = Object.getOwnPropertyDescriptor(
+      HTMLElement.prototype,
+      "scrollIntoView",
+    );
+    const view = render(
+      <TranscriptList
+        entries={[
+          {
+            type: "message",
+            id: "doc",
+            role: "assistant",
+            text: "## Overview\n\nEarlier text.\n\n[Jump to overview](#overview)",
+          },
+        ]}
+        loading={false}
+        loadingMore={false}
+        threadId="markdown-fragment-glue"
+        onLoadOlder={async () => undefined}
+        onViewportChange={onViewportChange}
+      />,
+    );
+    const list = screen.getByRole("list");
+    list.scrollTop = 480;
+    fireEvent.scroll(list);
+
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      writable: true,
+      value: vi.fn(() => {
+        scrollHeight = 840;
+        list.scrollTop = 40;
+        fireEvent.scroll(list);
+      }),
+    });
+    try {
+      fireEvent.click(screen.getByRole("link", { name: "Jump to overview" }));
+
+      expect(list.scrollTop).toBe(40);
+      view.unmount();
+      expect(onViewportChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({ scrollTop: 40, isGluedToBottom: false }),
+      );
+    } finally {
+      if (originalScrollIntoView) {
+        Object.defineProperty(HTMLElement.prototype, "scrollIntoView", originalScrollIntoView);
+      } else {
+        delete (HTMLElement.prototype as Partial<HTMLElement>).scrollIntoView;
+      }
+    }
+  });
+
   it("keeps the bottom pinned when the transcript viewport shrinks without user scroll", () => {
     const entries = Array.from({ length: 18 }, (_, index) => ({
       type: "message" as const,

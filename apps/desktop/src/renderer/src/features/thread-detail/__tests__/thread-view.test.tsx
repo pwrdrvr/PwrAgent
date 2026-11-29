@@ -1847,6 +1847,92 @@ describe("ThreadView", () => {
     });
   });
 
+  it("detaches transcript bottom-glue when jumping to a turn timestamp while content grows", async () => {
+    let scrollHeight = 720;
+    const clientHeight = 240;
+    const targetTime = 1_800_000_000_000;
+    const entries: AppServerThreadEntry[] = [
+      {
+        type: "message",
+        id: "turn-target-msg",
+        role: "assistant",
+        text: "Earlier turn target",
+        turn: {
+          id: "turn-target",
+          status: "completed",
+          completedAt: targetTime,
+        },
+      },
+      {
+        type: "message",
+        id: "turn-latest-msg",
+        role: "assistant",
+        text: "Latest turn reply",
+        turn: {
+          id: "turn-latest",
+          status: "completed",
+          completedAt: targetTime + 1_000,
+        },
+      },
+    ];
+    const selectedThread = buildTimestampTargetThread(
+      "thread-turn-jump-glue",
+      "Turn timestamp glue target",
+    );
+
+    const { container } = render(
+      <ThreadView
+        activeContextTab="pricing"
+        addOptimisticUserMessage={(_text) => "optimistic-1"}
+        backends={[]}
+        clearPendingRequest={() => undefined}
+        composerDisabled={false}
+        contextRailPinned
+        desktopApi={{}}
+        loading={false}
+        loadingMore={false}
+        messageCount={entries.length}
+        onLoadOlder={async () => undefined}
+        pricing={{
+          lines: [buildTimestampPricingLine({
+            createdAt: targetTime,
+            threadId: selectedThread.id,
+            turnId: "turn-target",
+          })],
+          summaries: [],
+        }}
+        removeOptimisticMessage={(_id) => undefined}
+        selectedThread={selectedThread}
+        skills={[]}
+        threadPricingSummaryEnabled
+        transcriptEntries={entries}
+      />,
+    );
+
+    const list = container.querySelector<HTMLElement>(".transcript-list__items")!;
+    Object.defineProperty(list, "scrollHeight", { configurable: true, get: () => scrollHeight });
+    Object.defineProperty(list, "clientHeight", { configurable: true, get: () => clientHeight });
+    list.scrollTop = 480;
+    fireEvent.scroll(list);
+
+    vi.mocked(Element.prototype.scrollIntoView).mockImplementation(() => {
+      scrollHeight = 860;
+      list.scrollTop = 52;
+      fireEvent.scroll(list);
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /Scroll the transcript to this turn/,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(Element.prototype.scrollIntoView).toHaveBeenCalled();
+    });
+    expect(list.scrollTop).toBe(52);
+  });
+
   it("loads older server pages to reach a pricing timestamp target", async () => {
     const targetTime = 1_800_000_000_000;
     const loadOlder = vi.fn();

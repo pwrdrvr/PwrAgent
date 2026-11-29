@@ -8,6 +8,7 @@ import {
   type RefObject,
 } from "react";
 import { CloseIcon, SearchIcon } from "../../icons";
+import { detachTranscriptBottomGlue } from "./transcript-scroll-fit";
 
 const HIGHLIGHT_ALL = "thread-find";
 const HIGHLIGHT_ACTIVE = "thread-find-active";
@@ -254,7 +255,10 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
       active.startContainer instanceof Element
         ? active.startContainer
         : active.startContainer.parentElement;
-    anchor?.scrollIntoView({ block: "center", behavior: "smooth" });
+    if (anchor) {
+      detachTranscriptBottomGlue(anchor);
+      anchor.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
   }, [matches, activeIndex]);
 
   // Drop highlights when the bar unmounts (closed).
@@ -354,10 +358,14 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
       cachedIsMatch = false;
       return cached;
     };
-    if (!resolveTarget()) {
+    const initialTarget = resolveTarget();
+    if (!initialTarget) {
       return;
     }
     landedSeedRef.current = seed;
+    // Cancel any already-queued bottom-follow frame before the landing loop's
+    // first RAF fires, so TranscriptList cannot snap back ahead of `tick`.
+    detachTranscriptBottomGlue(initialTarget);
     // Hold the match centered across the whole settling window. A heavily
     // paginated thread keeps reflowing in bursts for a couple seconds after the
     // match renders — older pages just prepended, collapsed turn groups and
@@ -392,7 +400,11 @@ export function ThreadFindBar(props: ThreadFindBarProps): ReactElement {
         stop();
         return;
       }
-      resolveTarget()?.scrollIntoView({ block: "center", behavior: "auto" });
+      const target = resolveTarget();
+      if (target) {
+        detachTranscriptBottomGlue(target);
+        target.scrollIntoView({ block: "center", behavior: "auto" });
+      }
       frame += 1;
       rafId = requestAnimationFrame(tick);
     };
