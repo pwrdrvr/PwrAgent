@@ -289,6 +289,45 @@ it("rejects a changed PR head while the queue admission reads the stack", async 
   })).toBe(0);
 });
 
+it.each([
+  { field: "branch", change: { baseRefName: "new-parent" } },
+  { field: "tip", change: { baseSha: "c".repeat(40) } },
+])("refunds a change to the PR base $field during admission and checks it on retry", async ({ change }) => {
+  const original = pr({ baseRefName: "old-parent", baseSha: "b".repeat(40) });
+  const retargeted = { ...original, ...change };
+  let readingAdmission = false;
+  let replaceObservation: (() => void) | undefined;
+  let newParentHeld = true;
+  const harness = createHarness({
+    currentPr: original,
+    beforeAdmission: () => { readingAdmission = true; },
+    stackHold: () => {
+      if (readingAdmission && replaceObservation) {
+        replaceObservation();
+        replaceObservation = undefined;
+        return undefined;
+      }
+      return readingAdmission && newParentHeld ? "Held by the new parent" : undefined;
+    },
+  });
+  replaceObservation = () => harness.setCurrentPr(retargeted);
+  const identity = { backend: "codex", threadId: "thread-1" } as const;
+  const [scheduled] = await observe(harness.coordinator, original);
+  expect(scheduled?.status).toBe("scheduled");
+  const request = { ...identity, fingerprint: scheduled!.fingerprint! };
+  await harness.coordinator.sendPendingNow(request);
+  expect(await store.getThreadPrAutoDispatchAttemptCount({
+    ...identity, prKey: buildPullRequestStatusKey(original),
+  })).toBe(0);
+  expect(await harness.coordinator.sendPendingNow(request)).toBe(true);
+  expect(harness.submitTurnIfIdle).toHaveBeenCalledTimes(1);
+  newParentHeld = false;
+  expect(await harness.coordinator.sendPendingNow(request)).toBe(true);
+  expect(await store.getThreadPrAutoDispatchAttemptCount({
+    ...identity, prKey: buildPullRequestStatusKey(original),
+  })).toBe(1);
+});
+
 async function observe(
   coordinator: PrAutoDispatchCoordinator,
   currentPr = pr(),
@@ -1685,6 +1724,8 @@ describe("PrAutoDispatchCoordinator with Forge Automation hands-off rules", () =
     expect(harness.onActivity).toHaveBeenCalledWith(expect.objectContaining({
       message: "Cancelled: hands-off, labeled takeover:in-progress",
     }));
+    expect(harness.onActivity.mock.calls.flatMap(([event]) => event.budget === "repair" ? [event.delta] : []))
+      .toEqual([-1, 1]);
   });
 
   it("leaves every PR into a repository alone with a repository rule, labels read or not", async () => {

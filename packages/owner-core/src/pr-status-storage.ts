@@ -47,7 +47,7 @@ export type PrAutoDispatchBudgetCompletionResult = {
 
 export type PrAutoDispatchRefundResult =
   | { status: "pending"; pending: ThreadPrAutoDispatchPending }
-  | { status: "deferred" };
+  | { status: "deferred" | "cancelled" };
 
 export type PrStatusWatchClaim = {
   attemptCount: number;

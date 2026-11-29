@@ -600,8 +600,13 @@ export class PrAutoDispatchCoordinator {
     const canAdmit = async () => {
       const latest = currentAdmissionPr();
       if (!latest) return false;
+      const { baseRefName, baseSha } = latest;
       admissionHold = await this.options.stackHold?.(latest);
-      return !admissionHold && Boolean(currentAdmissionPr());
+      if (admissionHold) return false;
+      const current = currentAdmissionPr();
+      // The incident fingerprint survives a retarget. Settlement evidence
+      // still belongs to the base branch and tip that the stack read saw.
+      return Boolean(current && current.baseRefName === baseRefName && current.baseSha === baseSha);
     };
     const stopLeaseHeartbeat = this.startLeaseHeartbeat(identity, fingerprint);
     let submission: Awaited<ReturnType<PrAutoDispatchRegistry["submitTurnIfIdle"]>>;
@@ -804,15 +809,29 @@ export class PrAutoDispatchCoordinator {
   ): Promise<boolean> {
     // An admission rejection owns a lease. Refunding and deferring it must
     // be one transition so neither another owner nor Send Now can reclaim it.
-    const cancelled = claimStatus === "dispatching"
-      ? (await this.options.store.refundThreadPrAutoDispatch({
+    const refund = claimStatus === "dispatching"
+      ? await this.options.store.refundThreadPrAutoDispatch({
           ...identity,
           budgetConfig: this.budgetConfig(),
           fingerprint: pending.fingerprint,
           ownerId: this.ownerId,
           now,
           next: { status: "deferred" },
-        }))?.status === "deferred"
+        })
+      : undefined;
+    if (refund) {
+      this.options.onActivity?.({
+        category: "budget",
+        source: "Auto-fix",
+        threadKeys: [this.threadKey(identity)],
+        prKeys: [pending.prKey],
+        budget: "repair",
+        delta: 1,
+        message: "Repair refunded after a hands-off rule blocked admission",
+      });
+    }
+    const cancelled = claimStatus === "dispatching"
+      ? refund?.status === "deferred"
       : await this.options.store.cancelThreadPrAutoDispatch({
           ...identity,
           fingerprint: pending.fingerprint,

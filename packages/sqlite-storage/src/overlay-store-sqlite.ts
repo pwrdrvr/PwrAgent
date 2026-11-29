@@ -9154,7 +9154,7 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
         now: params.now,
         threadId: params.threadId,
       });
-      if (retired) return undefined;
+      if (retired) return { status: "cancelled" };
       return params.next.status === "pending" ? { status: "pending", pending } : { status: "deferred" };
     });
     return refund.immediate();
