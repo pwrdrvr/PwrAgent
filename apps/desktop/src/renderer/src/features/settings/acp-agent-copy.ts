@@ -21,7 +21,6 @@ function quoteShellExecutable(command: string, windows: boolean): string {
 export type AcpSignInGuidance =
   | {
       kind: "terminal-command";
-      providerAccount: string;
       /** Short state text shown after the Account step title. */
       stepLabel: string;
       /** One sentence telling the operator how to run the command. */
@@ -31,7 +30,6 @@ export type AcpSignInGuidance =
     }
   | {
       kind: "tui";
-      providerAccount: string;
       /** Short state text shown after the Account step title. */
       stepLabel: string;
       /** One sentence explaining how to sign in inside the CLI's own TUI. */
@@ -40,7 +38,7 @@ export type AcpSignInGuidance =
 
 /** Local discovery can mark Grok as not requiring auth even when opening a
  * session returned an authentication rejection. The session is authoritative. */
-export function grokSignInRequired(entry: AcpAgentSettingsEntry): boolean {
+function grokSignInRequired(entry: AcpAgentSettingsEntry): boolean {
   if (entry.registryId !== "grok" || !entry.installed) return false;
   return entry.authStatus === "required"
     || AUTH_REQUIRED_RE.test(acpAuthDiagnostic(entry));
@@ -48,7 +46,7 @@ export function grokSignInRequired(entry: AcpAgentSettingsEntry): boolean {
 
 /** Kimi Code 2.1.0 returns JSON-RPC -32000 "Authentication required" on
  * `session/new` when no provider or Moonshot sign-in is configured. */
-export function kimiSignInRequired(entry: AcpAgentSettingsEntry): boolean {
+function kimiSignInRequired(entry: AcpAgentSettingsEntry): boolean {
   if (entry.registryId !== "kimi" || !entry.installed) return false;
   return entry.authStatus === "required"
     || AUTH_REQUIRED_RE.test(acpAuthDiagnostic(entry));
@@ -58,7 +56,7 @@ export function kimiSignInRequired(entry: AcpAgentSettingsEntry): boolean {
  * JSON-RPC -32000 "Gemini API key is missing or not configured." on
  * `session/new`, or "Authentication required." from `RequestError.authRequired`.
  * Consumer-account refusals stay on their own `unavailableReason` copy. */
-export function geminiSignInRequired(entry: AcpAgentSettingsEntry): boolean {
+function geminiSignInRequired(entry: AcpAgentSettingsEntry): boolean {
   if (entry.registryId !== "gemini" || !entry.installed) return false;
   const detail = acpAuthDiagnostic(entry);
   return entry.authStatus === "required"
@@ -68,7 +66,7 @@ export function geminiSignInRequired(entry: AcpAgentSettingsEntry): boolean {
 
 /** Qwen Code 0.26.1 returns JSON-RPC -32000 "Authentication required: Use Qwen
  * Code CLI to authenticate first." on `session/new` when unauthenticated. */
-export function qwenSignInRequired(entry: AcpAgentSettingsEntry): boolean {
+function qwenSignInRequired(entry: AcpAgentSettingsEntry): boolean {
   if (entry.registryId !== "qwen" || !entry.installed) return false;
   return entry.authStatus === "required"
     || AUTH_REQUIRED_RE.test(acpAuthDiagnostic(entry));
@@ -76,12 +74,12 @@ export function qwenSignInRequired(entry: AcpAgentSettingsEntry): boolean {
 
 /** A command to paste into a POSIX shell or Windows PowerShell. Use the
  * selected executable so a bundled/custom build signs in through that build. */
-export function grokSignInCommand(command: string, windows: boolean): string {
+function grokSignInCommand(command: string, windows: boolean): string {
   return `${quoteShellExecutable(command, windows)} login`;
 }
 
 /** Kimi Code signs in via `kimi login` (device-code flow). */
-export function kimiSignInCommand(command: string, windows: boolean): string {
+function kimiSignInCommand(command: string, windows: boolean): string {
   return `${quoteShellExecutable(command, windows)} login`;
 }
 
@@ -93,7 +91,6 @@ const ACP_SIGN_IN_HANDLERS: Record<
     detect: grokSignInRequired,
     guidance: {
       kind: "terminal-command",
-      providerAccount: "xAI",
       stepLabel: "Sign in from a terminal",
       detail: (name) =>
         `${name} signs in to your xAI account from its own CLI. Run this in a terminal, finish in the browser it opens, then check again. It is separate from PwrAgent.`,
@@ -105,7 +102,6 @@ const ACP_SIGN_IN_HANDLERS: Record<
     detect: kimiSignInRequired,
     guidance: {
       kind: "terminal-command",
-      providerAccount: "Moonshot",
       stepLabel: "Sign in from a terminal",
       detail: (name) =>
         `${name} signs in to your Moonshot account from its own CLI. Run this in a terminal, finish the device-code sign-in, then check again. It is separate from PwrAgent.`,
@@ -117,7 +113,6 @@ const ACP_SIGN_IN_HANDLERS: Record<
     detect: geminiSignInRequired,
     guidance: {
       kind: "tui",
-      providerAccount: "Google",
       stepLabel: "Sign in inside its terminal UI",
       detail: (name) =>
         `${name} signs in to your Google account only inside its own terminal UI — it has no standalone login command. Open ${name} in a terminal, run /auth, then check again. It is separate from PwrAgent.`,
@@ -127,7 +122,6 @@ const ACP_SIGN_IN_HANDLERS: Record<
     detect: qwenSignInRequired,
     guidance: {
       kind: "tui",
-      providerAccount: "Alibaba Cloud",
       stepLabel: "Sign in inside its terminal UI",
       detail: (name) =>
         `${name} signs in to your Alibaba Cloud account only inside its own terminal UI — it has no standalone login command. Open ${name} in a terminal, run /auth, then check again. It is separate from PwrAgent.`,
