@@ -34,6 +34,7 @@ export async function retrievalSuccess(params: {
       if (params.context.signal?.aborted) return;
       void params.store.confirmDirectRetrieval({
         objectId: params.objectId,
+        backend: params.context.backend,
         threadId: params.context.threadId,
         bytes: deliveredBytes,
         kind: params.kind,
@@ -59,6 +60,7 @@ export async function retrievalSuccess(params: {
   while (true) {
     const delivery = await params.store.prepareRetrievalDelivery({
       objectId: params.objectId,
+      backend: params.context.backend,
       threadId: params.context.threadId,
       visibleText,
       kind: params.kind,

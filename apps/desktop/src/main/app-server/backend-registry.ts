@@ -24220,6 +24220,7 @@ export class DesktopBackendRegistry {
       this.tokenMiserStore?.startTurn(
         notification.params.threadId,
         turnIdFromStartedNotification(notification),
+        event.backend,
       );
     }
     // Capture ownership before terminal handling removes the monitor record.

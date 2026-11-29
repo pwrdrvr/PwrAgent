@@ -43,6 +43,7 @@ export function buildTokenMiserToolDefinitions(
         if (!objectId || !query) return invalidArguments("objectId and query are required.");
         const result = await store.search({
           objectId,
+          backend: context.backend,
           threadId: context.threadId,
           query,
           maxResults: readNumber(args.maxResults),
@@ -88,12 +89,18 @@ export function buildTokenMiserToolDefinitions(
             || args.startLine !== undefined || args.endLine !== undefined) {
             return invalidArguments("Supply a nonnegative byteOffset with just objectId.");
           }
-          const page = await store.readBytes({ objectId, threadId: context.threadId, byteOffset: offset });
+          const page = await store.readBytes({
+            objectId,
+            backend: context.backend,
+            threadId: context.threadId,
+            byteOffset: offset,
+          });
           return page ? await retrievalSuccess({ store, context, objectId,
             structuredContent: page, visibleText: JSON.stringify(page) }) : notFound();
         }
         const result = await store.readLines({
           objectId,
+          backend: context.backend,
           threadId: context.threadId,
           startLine: readNumber(args.startLine),
           endLine: readNumber(args.endLine),
@@ -157,6 +164,7 @@ export function buildTokenMiserToolDefinitions(
         }
         const result = await store.readGroupBatch({
           groupId,
+          backend: context.backend,
           threadId: context.threadId,
           operations,
           maxOutputChars: readNumber(args.maxOutputChars),
@@ -197,6 +205,7 @@ export function buildTokenMiserToolDefinitions(
         if (!objectId) return invalidArguments("objectId is required.");
         const result = await store.readAll({
           objectId,
+          backend: context.backend,
           threadId: context.threadId,
         });
         return result

@@ -38,8 +38,6 @@ export const CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS: readonly string[] = [
   "read_token_miser_output",
   "search_token_miser_output",
   "read_all_token_miser_output",
-  "read_token_miser_segment",
-  "summarize_token_miser_output",
 ].map(claudePwragentToolName);
 
 /**

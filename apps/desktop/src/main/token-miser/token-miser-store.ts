@@ -294,10 +294,11 @@ export class TokenMiserStore {
   private handlesRemaining = 0;
   private readonly updateLocks = new Map<string, Promise<void>>();
   private readonly pendingRetrievalDeliveries =
-    new Map<string, { createdAt: number; threadId: string; turnId: string }>();
+    new Map<string, { createdAt: number; backend: AppServerBackendKind; threadId: string; turnId: string }>();
   private readonly replayUpdates = new Map<string, PendingReplayUpdate>();
   private readonly captureReads = new Map<string, Map<string, PendingCaptureReads>>();
   private readonly parentRequestUsage = new Map<string, {
+    threadId: string;
     requestEpoch: string;
     cumulativeInputTokens: number;
     cachedInputTokens?: number;
@@ -305,7 +306,7 @@ export class TokenMiserStore {
   }>();
   private readonly outputGenerations = new Map<string, string>();
   private readonly currentTurns = new Map<string, string>();
-  private readonly outputTurns = new Map<string, { threadId: string; turnId: string }>();
+  private readonly outputTurns = new Map<string, { backend: AppServerBackendKind; threadId: string; turnId: string }>();
   private readonly owners = new Map<string, string>();
 
   constructor(
@@ -313,24 +314,31 @@ export class TokenMiserStore {
     private readonly options: TokenMiserStoreOptions,
   ) {}
 
+  private turnScopeKey(threadId: string, backend: AppServerBackendKind = "codex"): string {
+    return `${backend}:${threadId}`;
+  }
+
   /** Release only this thread's previous originals; duplicate starts are harmless. */
-  startTurn(threadId: string, turnId: string): void {
-    if (this.currentTurns.get(threadId) === turnId) return;
-    this.parentRequestUsage.delete(threadId);
-    this.currentTurns.set(threadId, turnId);
+  startTurn(threadId: string, turnId: string, backend: AppServerBackendKind = "codex"): void {
+    const scopeKey = this.turnScopeKey(threadId, backend);
+    if (this.currentTurns.get(scopeKey) === turnId) return;
+    this.parentRequestUsage.delete(scopeKey);
+    this.currentTurns.set(scopeKey, turnId);
     for (const [id, owner] of this.outputTurns) {
-      if (owner.threadId !== threadId || owner.turnId === turnId) continue;
+      if (owner.backend !== backend || owner.threadId !== threadId || owner.turnId === turnId) continue;
       this.outputs.remove(id);
       this.outputGenerations.delete(id);
       this.outputTurns.delete(id);
     }
     for (const [id, pending] of this.pendingRetrievalDeliveries) {
-      if (pending.threadId === threadId && pending.turnId !== turnId) this.abandonRetrievalDelivery(id);
+      if (pending.backend === backend && pending.threadId === threadId && pending.turnId !== turnId) {
+        this.abandonRetrievalDelivery(id);
+      }
     }
   }
 
-  private isCurrentTurn(threadId: string, turnId: string): boolean {
-    const current = this.currentTurns.get(threadId);
+  private isCurrentTurn(threadId: string, turnId: string, backend: AppServerBackendKind = "codex"): boolean {
+    const current = this.currentTurns.get(this.turnScopeKey(threadId, backend));
     return current === undefined || current === turnId;
   }
 
@@ -429,8 +437,9 @@ export class TokenMiserStore {
         ? { parentServiceTier: params.parentServiceTier }
         : {}),
     };
+    const backend = tokenMiserMetadataBackend(metadata);
     if (this.owners.has(objectId)) throw new Error("Token Miser object id already reserved.");
-    if (!this.isCurrentTurn(params.threadId, params.turnId)) {
+    if (!this.isCurrentTurn(params.threadId, params.turnId, backend)) {
       throw new Error("Token Miser original output expired or unavailable.");
     }
     // Reserve before returning a replacement. The closure retains no raw text.
@@ -446,7 +455,7 @@ export class TokenMiserStore {
     if (!retained) throw new Error("Token Miser temporary output capacity exceeded.");
     this.owners.set(objectId, this.threadKey(params.threadId));
     this.outputGenerations.set(objectId, generation);
-    this.outputTurns.set(objectId, { threadId: params.threadId, turnId: params.turnId });
+    this.outputTurns.set(objectId, { backend, threadId: params.threadId, turnId: params.turnId });
     let persisted = false;
     let committed = false;
     let discarded = false;
@@ -458,7 +467,7 @@ export class TokenMiserStore {
     const persist = async (): Promise<void> => {
       await serialize(async () => {
         if (!await this.isCurrentRetention(metadata.threadId, generation)
-          || !this.isCurrentTurn(metadata.threadId, metadata.turnId)) {
+          || !this.isCurrentTurn(metadata.threadId, metadata.turnId, backend)) {
           this.outputs.remove(objectId);
           throw new Error("Token Miser original output expired or unavailable.");
         }
@@ -480,7 +489,7 @@ export class TokenMiserStore {
             return;
           }
           if (!await this.isCurrentRetention(metadata.threadId, generation)
-            || !this.isCurrentTurn(metadata.threadId, metadata.turnId)) {
+            || !this.isCurrentTurn(metadata.threadId, metadata.turnId, backend)) {
             this.outputs.remove(objectId);
             throw new Error("Token Miser original output expired or unavailable.");
           }
@@ -524,12 +533,13 @@ export class TokenMiserStore {
     memberId?: string;
     groupId?: string;
     threadId: string;
+    backend?: AppServerBackendKind;
   }): Promise<{ text: string; turnId: string; objectId: string; memberId?: string } | undefined> {
     const objectId = params.groupId
       ? await this.groupObjectId(params.threadId, params.groupId)
       : params.objectId;
     if (!objectId) return undefined;
-    const stored = await this.readAuthorizedObject(objectId, params.threadId);
+    const stored = await this.readAuthorizedObject(objectId, params.threadId, params.backend);
     if (!stored) return undefined;
     const memberId = params.groupId ? params.objectId : params.memberId;
     if (memberId) {
@@ -547,9 +557,9 @@ export class TokenMiserStore {
     return { text: stored.output, turnId: stored.metadata.turnId, objectId: this.outputs.publicReference(stored.metadata.objectId) };
   }
 
-  async readBytes(params: { objectId: string; threadId: string; byteOffset: number }) {
+  async readBytes(params: { objectId: string; threadId: string; byteOffset: number; backend?: AppServerBackendKind }) {
     if (!Number.isSafeInteger(params.byteOffset) || params.byteOffset < 0) throw new Error("Invalid byte offset.");
-    const stored = await this.readAuthorizedObject(params.objectId, params.threadId);
+    const stored = await this.readAuthorizedObject(params.objectId, params.threadId, params.backend);
     if (!stored || stored.metadata.groupId) return undefined;
     return this.outputs.bytePage(stored.metadata.objectId, params.byteOffset);
   }
@@ -559,8 +569,9 @@ export class TokenMiserStore {
     threadId: string;
     startLine?: number;
     endLine?: number;
+    backend?: AppServerBackendKind;
   }): Promise<TokenMiserReadResult | undefined> {
-    const stored = await this.readAuthorizedObject(params.objectId, params.threadId);
+    const stored = await this.readAuthorizedObject(params.objectId, params.threadId, params.backend);
     if (!stored || stored.metadata.groupId) {
       return undefined;
     }
@@ -611,8 +622,9 @@ export class TokenMiserStore {
   async readAll(params: {
     objectId: string;
     threadId: string;
+    backend?: AppServerBackendKind;
   }): Promise<TokenMiserReadResult | undefined> {
-    const stored = await this.readAuthorizedObject(params.objectId, params.threadId);
+    const stored = await this.readAuthorizedObject(params.objectId, params.threadId, params.backend);
     if (!stored || stored.metadata.groupId) {
       return undefined;
     }
@@ -632,8 +644,9 @@ export class TokenMiserStore {
     threadId: string;
     query: string;
     maxResults?: number;
+    backend?: AppServerBackendKind;
   }): Promise<{ objectId: string; totalLines: number; matches: TokenMiserSearchMatch[] } | undefined> {
-    const stored = await this.readAuthorizedObject(params.objectId, params.threadId);
+    const stored = await this.readAuthorizedObject(params.objectId, params.threadId, params.backend);
     if (!stored || stored.metadata.groupId) {
       return undefined;
     }
@@ -666,9 +679,10 @@ export class TokenMiserStore {
     threadId: string;
     operations: TokenMiserGroupBatchOperation[];
     maxOutputChars?: number;
+    backend?: AppServerBackendKind;
   }): Promise<TokenMiserGroupBatchResult | undefined> {
     const id = await this.groupObjectId(params.threadId, params.groupId);
-    const stored = id && await this.readAuthorizedObject(id, params.threadId);
+    const stored = id && await this.readAuthorizedObject(id, params.threadId, params.backend);
     if (!stored || !stored.metadata.groupId || !stored.metadata.groupMembers?.length) {
       return undefined;
     }
@@ -703,6 +717,7 @@ export class TokenMiserStore {
     threadId: string;
     visibleText: string;
     kind?: "summary" | "source";
+    backend?: AppServerBackendKind;
   }): Promise<TokenMiserRetrievalDelivery | undefined> {
     const objectId = this.outputs.resolveId(params.objectId);
     const generation = this.outputGenerations.get(objectId);
@@ -711,13 +726,20 @@ export class TokenMiserStore {
     if (
       !metadata
       || metadata.threadId !== params.threadId
+      || (params.backend !== undefined && tokenMiserMetadataBackend(metadata) !== params.backend)
       || metadata.disposition === "passed_through"
       || this.outputs.get(objectId) === undefined
       || this.outputGenerations.get(objectId) !== generation
     ) {
       return undefined;
     }
-    return this.prepareExactDelivery({ ...params, objectId, generation, turnId: metadata.turnId });
+    return this.prepareExactDelivery({
+      ...params,
+      backend: tokenMiserMetadataBackend(metadata),
+      objectId,
+      generation,
+      turnId: metadata.turnId,
+    });
   }
 
   /** Host-issued schemas and bounded command excerpts can pass through Code Mode together.
@@ -730,15 +752,18 @@ export class TokenMiserStore {
     visibleText: string;
     allowJsonString?: boolean;
     capture?: BoundedCommandReceipt;
+    backend?: AppServerBackendKind;
   }): Promise<TokenMiserRetrievalDelivery | undefined> {
-    if (!this.isCurrentTurn(params.threadId, params.turnId) || await this.isArchived(params.threadId)) return undefined;
+    const backend = params.backend ?? "codex";
+    if (!this.isCurrentTurn(params.threadId, params.turnId, backend) || await this.isArchived(params.threadId)) return undefined;
     const generation = await this.readRetentionGeneration(params.threadId);
-    if (!this.isCurrentTurn(params.threadId, params.turnId)) return undefined;
-    return this.prepareExactDelivery({ ...params, generation });
+    if (!this.isCurrentTurn(params.threadId, params.turnId, backend)) return undefined;
+    return this.prepareExactDelivery({ ...params, backend, generation });
   }
 
   private prepareExactDelivery(params: {
     objectId?: string;
+    backend?: AppServerBackendKind;
     threadId: string;
     turnId: string;
     visibleText: string;
@@ -768,7 +793,12 @@ export class TokenMiserStore {
       allowJsonString: params.allowJsonString,
       capture: params.capture,
     }))) return undefined;
-    this.pendingRetrievalDeliveries.set(deliveryId, { createdAt: now, threadId: params.threadId, turnId: params.turnId });
+    this.pendingRetrievalDeliveries.set(deliveryId, {
+      createdAt: now,
+      backend: params.backend ?? "codex",
+      threadId: params.threadId,
+      turnId: params.turnId,
+    });
     return { deliveryId, text: wrappedText };
   }
 
@@ -1257,7 +1287,9 @@ export class TokenMiserStore {
   }
 
   async archiveThread(threadId: string): Promise<void> {
-    this.parentRequestUsage.delete(threadId);
+    for (const [scopeKey, entry] of this.parentRequestUsage) {
+      if (entry.threadId === threadId) this.parentRequestUsage.delete(scopeKey);
+    }
     const key = this.threadKey(threadId);
     this.archivedThreads.add(threadId);
     for (const [objectId, owner] of this.owners) {
@@ -1395,6 +1427,7 @@ export class TokenMiserStore {
   private async readAuthorizedObject(
     reference: string,
     threadId: string,
+    backend?: AppServerBackendKind,
   ): Promise<TokenMiserStoredObject | undefined> {
     const objectId = this.outputs.resolveId(reference);
     if (!await this.isCurrentRetention(threadId, this.outputGenerations.get(objectId))) return undefined;
@@ -1402,6 +1435,7 @@ export class TokenMiserStore {
     if (
       !metadata
       || metadata.threadId !== threadId
+      || (backend !== undefined && tokenMiserMetadataBackend(metadata) !== backend)
       || metadata.disposition === "passed_through"
     ) {
       return undefined;
@@ -1415,6 +1449,7 @@ export class TokenMiserStore {
     threadId: string;
     bytes: number;
     kind?: "summary" | "source";
+    backend?: AppServerBackendKind;
   }): Promise<boolean> {
     if (params.bytes <= 0 || await this.isArchived(params.threadId)) {
       return false;
@@ -1424,6 +1459,7 @@ export class TokenMiserStore {
     if (
       !metadata
       || metadata.threadId !== params.threadId
+      || (params.backend !== undefined && tokenMiserMetadataBackend(metadata) !== params.backend)
       || metadata.disposition === "passed_through"
     ) {
       return false;
@@ -1439,7 +1475,9 @@ export class TokenMiserStore {
     await this.updateMetadata(objectId, (metadata) => {
       metadata.retrievedCharacters += characters;
       if (kind === "summary") metadata.focusedSummaryCharacters = (metadata.focusedSummaryCharacters ?? 0) + characters;
-      const request = this.parentRequestUsage.get(metadata.threadId);
+      const request = this.parentRequestUsage.get(
+        this.turnScopeKey(metadata.threadId, tokenMiserMetadataBackend(metadata)),
+      );
       if (request && !request.charged) {
         // One requesting round can deliver several saved results. Charge its
         // whole cached prompt to the first confirmed delivery, once across
@@ -1459,15 +1497,17 @@ export class TokenMiserStore {
    * Unknown cache usage replaces the old snapshot rather than charging stale
    * usage. No snapshot is reconstructed after restart. */
   recordParentRequestUsage(params: {
+    backend?: AppServerBackendKind;
     threadId: string;
     requestEpoch: string;
     cumulativeInputTokens: number;
     cachedInputTokens?: number;
   }): void {
-    const previous = this.parentRequestUsage.get(params.threadId);
+    const scopeKey = this.turnScopeKey(params.threadId, params.backend);
+    const previous = this.parentRequestUsage.get(scopeKey);
     if (previous?.requestEpoch === params.requestEpoch
       && params.cumulativeInputTokens <= previous.cumulativeInputTokens) return;
-    this.parentRequestUsage.set(params.threadId, { ...params, charged: false });
+    this.parentRequestUsage.set(scopeKey, { ...params, charged: false });
   }
 
   async recordParentModelRequest(params: ParentReplayRequest & {

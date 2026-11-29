@@ -836,7 +836,7 @@ export class ThreadUsageLedger {
     const storedTotals = await this.context.stores.usage.readThreadTokenMiserGateTotals({ backend, threadId });
     if (!supportsTokenMiserLedgerBackend(backend)) return { pricingSubAgents: stored, tokenMiserGateTotals: storedTotals };
     const liveGates = this.listLiveTokenMiserSubAgents(threadId)
-      .filter((card) => card.backend === backend && isTokenMiserSubAgent(card));
+      .filter((card) => (card.backend ?? "codex") === backend && isTokenMiserSubAgent(card));
     const liveGateIds = new Set(liveGates.map((card) => card.monitorId));
     const replaced = stored.filter((card) => liveGateIds.has(card.monitorId) && isTokenMiserSubAgent(card));
     return {
@@ -928,7 +928,7 @@ export class ThreadUsageLedger {
     );
     for (const subAgent of this.liveTokenMiserSubAgents.get(threadId)?.values()
       ?? []) {
-      if (backend && subAgent.backend !== backend) continue;
+      if (backend && (subAgent.backend ?? "codex") !== backend) continue;
       byId.set(subAgent.monitorId, subAgent);
     }
     // Only the usage is live; status, name and task stay the stored card's.
@@ -3343,6 +3343,7 @@ export class ThreadUsageLedger {
         // their own monotonic request histories.
         this.tokenMiserRequestEpochByCursor.set(cursorKey, randomUUID());
         host.tokenMiserStore.recordParentRequestUsage({
+          backend: event.backend,
           threadId,
           cumulativeInputTokens,
           cachedInputTokens: requestUsage?.latestUsage?.cachedInputTokens,
@@ -3358,6 +3359,7 @@ export class ThreadUsageLedger {
     // Compaction stops replay tracking, but the originals stay retrievable
     // until the next turn. Their requesting rounds still need fresh usage.
     host.tokenMiserStore.recordParentRequestUsage({
+      backend: event.backend,
       threadId,
       cumulativeInputTokens,
       cachedInputTokens: requestUsage?.latestUsage?.cachedInputTokens,

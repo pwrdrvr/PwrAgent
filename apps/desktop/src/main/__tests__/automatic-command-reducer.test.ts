@@ -559,4 +559,65 @@ describe.skipIf(process.platform === "win32")("automatic command Token Miser end
     expect(errRes.status).toBe(200);
     expect(await errRes.json()).toEqual({ hookOutput: { decision: "ask" } });
   });
+
+  it("isolates TokenMiserStore active turns and retrievals across backends sharing a thread ID", async () => {
+    const dir = await makeTempDir("tm-cross-backend-");
+    const store = new TestTokenMiserStore(dir);
+    const sharedThreadId = "shared-thread";
+
+    store.startTurn(sharedThreadId, "codex-turn-1", "codex");
+    store.startTurn(sharedThreadId, "ag-turn-1", "acp:antigravity");
+    store.startTurn(sharedThreadId, "claude-turn-1", "claude");
+
+    const codexHandle = store.issueOutputHandle();
+    const agHandle = store.issueOutputHandle();
+    const claudeHandle = store.issueOutputHandle();
+
+    await store.store({
+      handle: codexHandle,
+      backend: "codex",
+      threadId: sharedThreadId,
+      turnId: "codex-turn-1",
+      toolUseId: "c-1",
+      toolName: "exec_command",
+      output: "codex-secret-line",
+      replacementCharacters: 10,
+      summary: { summary: "Codex", usefulDetails: [] },
+    });
+    await store.store({
+      handle: agHandle,
+      backend: "acp:antigravity",
+      threadId: sharedThreadId,
+      turnId: "ag-turn-1",
+      toolUseId: "a-1",
+      toolName: "run_command",
+      output: "antigravity-secret-line",
+      replacementCharacters: 10,
+      summary: { summary: "Antigravity", usefulDetails: [] },
+    });
+    await store.store({
+      handle: claudeHandle,
+      backend: "claude",
+      threadId: sharedThreadId,
+      turnId: "claude-turn-1",
+      toolUseId: "cl-1",
+      toolName: "Bash",
+      output: "claude-secret-line",
+      replacementCharacters: 10,
+      summary: { summary: "Claude", usefulDetails: [] },
+    });
+
+    // Advancing one backend's turn must not evict another backend's originals.
+    store.startTurn(sharedThreadId, "ag-turn-2", "acp:antigravity");
+    expect(await store.readLines({ objectId: agHandle, threadId: sharedThreadId, backend: "acp:antigravity" })).toBeUndefined();
+    expect((await store.readLines({ objectId: codexHandle, threadId: sharedThreadId, backend: "codex" }))?.text).toBe("codex-secret-line");
+    expect((await store.readLines({ objectId: claudeHandle, threadId: sharedThreadId, backend: "claude" }))?.text).toBe("claude-secret-line");
+
+    // Cross-backend retrieval and direct confirmation are rejected even with the same threadId.
+    expect(await store.readLines({ objectId: codexHandle, threadId: sharedThreadId, backend: "acp:antigravity" })).toBeUndefined();
+    expect(await store.readAll({ objectId: codexHandle, threadId: sharedThreadId, backend: "claude" })).toBeUndefined();
+    expect(await store.search({ objectId: claudeHandle, threadId: sharedThreadId, backend: "codex", query: "claude" })).toBeUndefined();
+    expect(await store.confirmDirectRetrieval({ objectId: codexHandle, threadId: sharedThreadId, backend: "claude", bytes: 10 })).toBe(false);
+    expect(await store.confirmDirectRetrieval({ objectId: claudeHandle, threadId: sharedThreadId, backend: "claude", bytes: 10 })).toBe(true);
+  });
 });
