@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { appStyleRules, parseStyleRules } from "./css-style-rules";
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const cssPath = path.resolve(testDir, "../app.css");
@@ -654,6 +655,101 @@ describe("Tangerine Terminal theme contract", () => {
     // partly behind it without this.
     const dividerHeight = Number(/\bmin-height:\s*(\d+)px;/.exec(divider)?.[1]);
     expect(list).toMatch(new RegExp(`\\bscroll-padding-bottom:\\s*${dividerHeight}px;`));
+  });
+
+  it("keys every sibling combinator to a class, id, or attribute", () => {
+    // Chromium indexes `+` and `~` rules by the left compound's class, id,
+    // or attribute. A left side with none (`* + *`, `li + li`,
+    // `strong + span`) goes into one universal set, which Chromium applies
+    // to every insertion anywhere in the app: each sibling after the new
+    // node is restyled, with its matching descendants. A thread inserted at
+    // the top of a 425-row Unpinned list restyled 8,648 elements this way
+    // (2,648 at 125 rows), and as many again on removal; with every such
+    // rule rewritten it restyles 26 at any size. `:where(:not(:first-child))`
+    // keeps a rule's specificity and needs no sibling combinator. A
+    // subsequent-sibling rule onto `*` costs the same for the rows after
+    // its left element, so none is allowed either.
+    // Splits at `split` characters outside parentheses, attribute brackets,
+    // and quotes, so `:is(a, b)`, `[aria-label~="x"]`, and `[title="a + b"]`
+    // stay whole.
+    const splitTopLevel = (text: string, split: (char: string) => boolean): string[] => {
+      const parts: string[] = [];
+      let depth = 0;
+      let quote: string | undefined;
+      let current = "";
+      for (const char of text) {
+        if (quote) {
+          if (char === quote) quote = undefined;
+        } else if (char === "\"" || char === "'") quote = char;
+        else if (char === "(" || char === "[") depth += 1;
+        else if (char === ")" || char === "]") depth -= 1;
+        else if (depth === 0 && split(char)) {
+          if (current.trim()) parts.push(current.trim());
+          if (!/[\s,]/.test(char)) parts.push(char);
+          current = "";
+          continue;
+        }
+        current += char;
+      }
+      if (current.trim()) parts.push(current.trim());
+      return parts;
+    };
+    // A compound's own keys, outside any functional pseudo-class argument.
+    const isKeyed = (compound: string): boolean =>
+      /[.#[]/.test(compound.replace(/:[\w-]+\((?:[^()]|\([^()]*\))*\)/g, "").replace(/::?[\w-]+/g, ""));
+    // Every stylesheet the renderer ships of its own: app.css and the math
+    // styles loaded with KaTeX.
+    const mathCss = readFileSync(path.resolve(testDir, "../markdown-math.css"), "utf8");
+    const offenders = [...appStyleRules, ...parseStyleRules(mathCss)]
+      .flatMap((rule) => splitTopLevel(rule.selectors.join(", "), (char) => char === ","))
+      .filter((selector) => {
+        // Combinators at the top level only: `:has(+ x)` and `:is(a + b)` are not split.
+        const tokens = splitTopLevel(selector, (char) => char === "+" || char === "~" || char === ">" || /\s/.test(char));
+        return tokens.some((token, index) => (token === "+" || token === "~")
+          && (!isKeyed(tokens[index - 1] ?? "") || (token === "~" && tokens[index + 1] === "*")));
+      });
+    // The tokenizer still finds an unkeyed pair through attribute values and nesting.
+    expect(["li + li", "[title=\"a + b\"] li + li", "a[aria-label~=\"x\"] ~ *", ".x + *"].map((selector) =>
+      splitTopLevel(selector, (char) => char === "+" || char === "~" || char === ">" || /\s/.test(char))))
+      .toEqual([["li", "+", "li"], ["[title=\"a + b\"]", "li", "+", "li"], ["a[aria-label~=\"x\"]", "~", "*"], [".x", "+", "*"]]);
+    expect(offenders).toEqual([]);
+  });
+
+  it("stacks Unpinned flush on Settled at the lane's bottom edge", () => {
+    // Oracle: both bands stuck to the bottom form one opaque run from the
+    // lane's edge up. A stuck box keeps none of its flow margin, so an
+    // Unpinned inset that also counted Settled's margin-top opened a 4px
+    // strip between the bands where pinned rows showed through. A headless
+    // Chromium sweep of the real sidebar found it at every scroll position
+    // that sticks both, and found focus scrolling a row behind the pair.
+    const vars: Record<string, number> = {
+      "--directory-list-end-pad": Number(/--directory-list-end-pad:\s*(\d+)px;/
+        .exec(extractRuleBody(css, ".directory-list"))?.[1]),
+      "--directory-thread-divider-margin": Number(/--directory-thread-divider-margin:\s*(\d+)px;/.exec(css)?.[1]),
+    };
+    // Resolves `calc()` over px literals and the custom properties above.
+    const px = (value: string): number => {
+      const expression = value
+        .replace(/var\((--[\w-]+)(?:,\s*[^)]*)?\)/g, (_, name: string) => {
+          expect(vars[name], name).toEqual(expect.any(Number));
+          return String(vars[name]);
+        })
+        .replace(/calc\(/g, "(")
+        .replace(/px/g, "");
+      expect(expression).toMatch(/^[\d\s+\-*/().]+$/);
+      return Number(new Function(`return (${expression});`)());
+    };
+    const insetOf = (selector: string) => px(/\bbottom:\s*([^;]+);/.exec(extractRuleBody(css, selector))![1]!);
+    const divider = extractRuleBody(css, ".directory-row__thread-divider");
+    const height = Number(/\bmin-height:\s*(\d+)px;/.exec(divider)?.[1]);
+    // A bottom-stuck box ends `end pad + inset` above the lane's visible edge.
+    const settledBottom = vars["--directory-list-end-pad"]! + insetOf(".directory-row__thread-divider");
+    const unpinnedBottom = vars["--directory-list-end-pad"]!
+      + insetOf('.directory-row__threads--settled .directory-row__thread-divider[data-section="unpinned"]');
+    expect({ settledBottom, unpinnedBottom }).toEqual({ settledBottom: 0, unpinnedBottom: settledBottom + height });
+    // Focus scrolling clears the pair, not one band.
+    expect(extractRuleBody(css, ".directory-list:has(.directory-row__threads--settled)"))
+      .toMatch(new RegExp(`\\bscroll-padding-bottom:\\s*${height * 2}px;`));
   });
 
   it("does not leave unresolved theme token references in app.css", () => {
