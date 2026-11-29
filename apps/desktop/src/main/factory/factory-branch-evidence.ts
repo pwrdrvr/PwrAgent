@@ -1,4 +1,5 @@
 import { realpath, stat } from "node:fs/promises";
+import os from "node:os";
 import { isAbsolute } from "node:path";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import { buildThreadUrl, isThreadLinkId } from "@pwragent/shared/contracts/thread-link";
@@ -28,14 +29,58 @@ async function git(cwd: string, args: string[], maxBuffer = 32_768, trim = true)
   return trim ? result?.stdout.trim() : result?.stdout;
 }
 
-async function checkout(directory: string) {
+const FACTORY_REMOTE_CONFIG_PATTERN =
+  "^remote\\..*\\.(url|fetch)$|^url\\..*\\.(push)?insteadof$|^extensions\\.worktreeconfig$|^includeif\\.";
+
+type FactoryRemoteConfig = {
+  fetchEntries: Array<{ remote: string; spec: string }>;
+  localRemoteUrls: Map<string, string[]>;
+  hasUrlRewrite: boolean;
+  hasWorktreeConfig: boolean;
+  conditionalIncludeKeys: string[];
+  hasOtherScopeRemoteUrl: Set<string>;
+};
+
+/** True when an `includeIf.<cond>.path` key might match `project` or `worktree`
+ * differently. Anchored `gitdir:` prefixes outside both checkouts cannot match,
+ * and `hasconfig:remote.*.url:` evaluates identically across shared local config. */
+function conditionalIncludeMayAffectCheckout(key: string, paths: readonly string[]): boolean {
+  if (/^includeif\.hasconfig:remote\.\*\.url:/i.test(key)) return false;
+  const gitdir = /^includeif\.(gitdir|gitdir\/i):(.+)\.path$/i.exec(key);
+  if (!gitdir) return true;
+  const caseInsensitive = gitdir[1]!.toLowerCase() === "gitdir/i" || process.platform === "win32" || process.platform === "darwin";
+  let pattern = gitdir[2]!.replaceAll("\\", "/");
+  if (pattern.startsWith("~/")) {
+    const home = os.homedir().replaceAll("\\", "/").replace(/\/+$/, "");
+    pattern = `${home}/${pattern.slice(2)}`;
+  }
+  const anchored = pattern.startsWith("/") || /^[A-Za-z]:\//.test(pattern);
+  if (!anchored) return true;
+  const wildcard = pattern.search(/[*?[\]]/);
+  const prefix = (wildcard === -1 ? pattern : pattern.slice(0, wildcard)).replace(/\/+$/, "");
+  if (!prefix) return true;
+  const normPrefix = caseInsensitive ? prefix.toLowerCase() : prefix;
+  for (const rawPath of paths) {
+    const candidate = (caseInsensitive ? rawPath.toLowerCase() : rawPath).replaceAll("\\", "/");
+    if (candidate === normPrefix || candidate.startsWith(`${normPrefix}/`) || normPrefix.startsWith(`${candidate}/`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function checkout(directory: string, withHead = false) {
   const localPath = await realpath(directory).catch(() => undefined);
   if (!localPath) return;
-  const result = await git(localPath, ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"]);
-  const [root, common] = result?.split(/\r?\n/) ?? [];
+  const args = withHead
+    ? ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir", "--symbolic-full-name", "HEAD"]
+    : ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"];
+  const result = await git(localPath, args);
+  const lines = result?.split(/\r?\n/) ?? [];
+  const [root, common, headRef] = lines.length === (withHead ? 3 : 2) ? lines : [];
   if (!root || !common || await realpath(root).catch(() => undefined) !== localPath) return;
   const realCommon = await realpath(common).catch(() => undefined);
-  return realCommon ? { path: localPath, common: realCommon } : undefined;
+  return realCommon ? { path: localPath, common: realCommon, headRef } : undefined;
 }
 
 async function readGitHubRemote(root: string, name: string) {
@@ -47,11 +92,53 @@ export function readFactoryOrigin(root: string) {
   return readGitHubRemote(root, "origin");
 }
 
+/** Git's check_refname_format(ref, 0) for printable ASCII refs. Non-ASCII
+ * falls back to Git so platform encoding rules stay owned by Git. */
+function isAsciiValidGitRefFormat(ref: string): boolean | undefined {
+  if (!ref || ref.startsWith("/") || ref.endsWith("/") || ref.endsWith(".") || !ref.includes("/")) return false;
+  if (ref.includes("..") || ref.includes("@{") || ref.includes("//")) return false;
+  for (let i = 0; i < ref.length; i++) {
+    const code = ref.charCodeAt(i);
+    if (code >= 0x80) return undefined;
+    if (code <= 0x20 || code === 0x7f || code === 0x7e || code === 0x5e
+      || code === 0x3a || code === 0x3f || code === 0x2a || code === 0x5b || code === 0x5c) {
+      return false;
+    }
+  }
+  for (const component of ref.split("/")) {
+    if (!component || component.startsWith(".") || component.endsWith(".lock")) return false;
+  }
+  return true;
+}
+
+async function assertValidGitRef(root: string, ref: string): Promise<void> {
+  const ascii = isAsciiValidGitRefFormat(ref);
+  if (ascii === true) return;
+  if (ascii === false || await git(root, ["check-ref-format", ref]) === undefined) {
+    throw new Error("Select a valid Factory Git ref.");
+  }
+}
+
+async function readRefs(root: string, refs: string[]) {
+  for (const ref of refs) await assertValidGitRef(root, ref);
+  const unique = [...new Set(refs)];
+  const found = new Map<string, { oid: string; ref: string }>();
+  if (!unique.length) return found;
+  const value = await git(root, [
+    "for-each-ref", `--count=${unique.length}`, "--format=%(refname) %(objecttype) %(objectname) %(symref)", "--", ...unique,
+  ]);
+  for (const line of value?.split(/\r?\n/) ?? []) {
+    if (!line) continue;
+    const [name, type, oid, target] = line.split(" ");
+    if (name && type === "commit" && oid && isGitObjectId(oid)) {
+      found.set(name, { oid, ref: target || name });
+    }
+  }
+  return found;
+}
+
 async function readRef(root: string, ref: string) {
-  if (await git(root, ["check-ref-format", ref]) === undefined) throw new Error("Select a valid Factory Git ref.");
-  const value = await git(root, ["for-each-ref", "--count=1", "--format=%(refname) %(objecttype) %(objectname) %(symref)", "--", ref]);
-  const [name, type, oid, target] = value?.split(" ") ?? [];
-  return name === ref && type === "commit" && oid && isGitObjectId(oid) ? { oid, ref: target || ref } : undefined;
+  return (await readRefs(root, [ref])).get(ref);
 }
 
 function refspecMatch(pattern: string, ref: string): string | undefined {
@@ -65,13 +152,10 @@ function refspecMatch(pattern: string, ref: string): string | undefined {
   return undefined;
 }
 
-function trackingSource(config: string, ref: string) {
+function trackingSource(entries: readonly { remote: string; spec: string }[], ref: string) {
   const negatives = new Map<string, string[]>();
   let match: { remote: string; source: string } | undefined;
-  for (const row of config.split("\0")) {
-    const entry = /^remote\.(.+)\.fetch\n(.+)$/.exec(row);
-    if (!entry) continue;
-    const [, remote, spec] = entry;
+  for (const { remote, spec } of entries) {
     if (spec.startsWith("^")) {
       let patterns = negatives.get(remote);
       if (!patterns) negatives.set(remote, patterns = []);
@@ -94,19 +178,91 @@ function trackingSource(config: string, ref: string) {
   return negatives.get(remote)?.some((pattern) => refspecMatch(pattern, source) !== undefined) ? undefined : match;
 }
 
-export async function readFactoryIntegrationTarget(root: string, ref: string, repository: string) {
-  const tip = await readRef(root, ref);
+async function readFactoryRemoteConfig(root: string): Promise<FactoryRemoteConfig | undefined> {
+  const raw = await git(root, [
+    "config", "--null", "--show-scope", "--includes", "--get-regexp", FACTORY_REMOTE_CONFIG_PATTERN,
+  ], 65_536, false);
+  if (raw === undefined) return undefined;
+  const records = raw.split("\0");
+  if (records.pop() !== "" || records.length % 2 !== 0) return undefined;
+  const fetchEntries: Array<{ remote: string; spec: string }> = [];
+  const localRemoteUrls = new Map<string, string[]>();
+  const hasOtherScopeRemoteUrl = new Set<string>();
+  const conditionalIncludeKeys: string[] = [];
+  let hasUrlRewrite = false;
+  let hasWorktreeConfig = false;
+  for (let i = 0; i < records.length; i += 2) {
+    const scope = records[i]!;
+    const entry = records[i + 1]!;
+    const newline = entry.indexOf("\n");
+    const key = newline < 0 ? entry : entry.slice(0, newline);
+    const value = newline < 0 ? undefined : entry.slice(newline + 1);
+    if (key.startsWith("includeif.")) {
+      conditionalIncludeKeys.push(key);
+      continue;
+    }
+    if (key === "extensions.worktreeconfig") {
+      if (value === undefined || value.trim().toLowerCase() !== "false") hasWorktreeConfig = true;
+      continue;
+    }
+    if (/^url\..*\.(?:push)?insteadof$/.test(key)) {
+      hasUrlRewrite = true;
+      continue;
+    }
+    const fetchMatch = /^remote\.(.+)\.fetch$/.exec(key);
+    if (fetchMatch && value !== undefined) {
+      fetchEntries.push({ remote: fetchMatch[1]!, spec: value });
+      continue;
+    }
+    const urlMatch = /^remote\.(.+)\.url$/.exec(key);
+    if (urlMatch) {
+      const name = urlMatch[1]!;
+      if (scope !== "local" || value === undefined || !value.trim() || /[\r\n]/.test(value)) {
+        hasOtherScopeRemoteUrl.add(name);
+      } else {
+        let urls = localRemoteUrls.get(name);
+        if (!urls) localRemoteUrls.set(name, urls = []);
+        urls.push(value);
+      }
+    }
+  }
+  return { fetchEntries, localRemoteUrls, hasUrlRewrite, hasWorktreeConfig, conditionalIncludeKeys, hasOtherScopeRemoteUrl };
+}
+
+async function readConfiguredGitHubRemote(root: string, name: string, config: FactoryRemoteConfig | undefined) {
+  if (config && !config.hasUrlRewrite && !config.hasOtherScopeRemoteUrl.has(name)) {
+    const urls = config.localRemoteUrls.get(name);
+    if (urls?.length === 1) return resolveGitHubFetchUrl(urls[0]!);
+  }
+  return readGitHubRemote(root, name);
+}
+
+async function resolveIntegrationTarget(
+  root: string,
+  ref: string,
+  tip: { oid: string; ref: string } | undefined,
+  repository: string,
+  config?: FactoryRemoteConfig,
+  cachedRemotes?: Map<string, Awaited<ReturnType<typeof readGitHubRemote>>>,
+) {
   if (!tip) return undefined;
   if (ref.startsWith("refs/heads/") && tip.ref.startsWith("refs/heads/")) {
     return { oid: tip.oid, branch: tip.ref.slice("refs/heads/".length) };
   }
-  const config = await git(root, ["config", "--null", "--get-regexp", "^remote\\..*\\.fetch$"]);
-  const tracking = config && trackingSource(config, tip.ref);
+  const effectiveConfig = config ?? await readFactoryRemoteConfig(root);
+  const tracking = effectiveConfig && trackingSource(effectiveConfig.fetchEntries, tip.ref);
   const branch = tracking && /^refs\/heads\/(.+)$/.exec(tracking.source)?.[1];
   if (!tracking || !branch) return undefined;
-  const remote = await readGitHubRemote(root, tracking.remote);
+  const remote = cachedRemotes?.has(tracking.remote)
+    ? cachedRemotes.get(tracking.remote)
+    : await readConfiguredGitHubRemote(root, tracking.remote, effectiveConfig);
   if (!remote || `${remote.host}/${remote.owner}/${remote.repo}`.toLowerCase() !== repository.toLowerCase()) return undefined;
   return { oid: tip.oid, branch };
+}
+
+export async function readFactoryIntegrationTarget(root: string, ref: string, repository: string) {
+  const tip = await readRef(root, ref);
+  return resolveIntegrationTarget(root, ref, tip, repository);
 }
 
 export type FactoryCleanCandidate =
@@ -117,24 +273,42 @@ export type FactoryCleanCandidate =
 export async function readFactoryCleanCandidate(
   projectPath: string, repository: string, selection: Pick<FactoryBranchSelection, "branch" | "baseRef">, worktreePath: string,
 ): Promise<FactoryCleanCandidate> {
-  const [project, worktree] = await Promise.all([checkout(projectPath), checkout(worktreePath)]);
+  const [project, worktree] = await Promise.all([checkout(projectPath), checkout(worktreePath, true)]);
   if (!project || !worktree || project.common !== worktree.common || project.path === worktree.path) return { state: "unverified" };
   const branchRef = `refs/heads/${selection.branch}`;
   const repositoryKey = `github.com/${repository}`;
-  const sample = async () => {
-    const [projectOrigin, worktreeOrigin, branch, head, base] = await Promise.all([
-      readFactoryOrigin(project.path),
-      readFactoryOrigin(worktree.path),
-      git(worktree.path, ["symbolic-ref", "--quiet", "HEAD"]),
-      readRef(worktree.path, branchRef),
-      readFactoryIntegrationTarget(project.path, selection.baseRef, repositoryKey),
+  const sample = async (observedBranch?: string) => {
+    const [config, refs, branch] = await Promise.all([
+      readFactoryRemoteConfig(project.path),
+      readRefs(project.path, [branchRef, selection.baseRef]),
+      observedBranch !== undefined ? observedBranch : git(worktree.path, ["symbolic-ref", "--quiet", "HEAD"]),
     ]);
+    const checkoutPaths = [project.path, project.common, worktree.path, worktree.common];
+    const hasRelevantConditionalIncludes = Boolean(
+      config?.conditionalIncludeKeys.some((key) => conditionalIncludeMayAffectCheckout(key, checkoutPaths)),
+    );
+    const shareWorktreeOrigin = Boolean(
+      config && !config.hasWorktreeConfig && !hasRelevantConditionalIncludes
+      && !config.hasUrlRewrite && !config.hasOtherScopeRemoteUrl.has("origin")
+      && config.localRemoteUrls.get("origin")?.length === 1,
+    );
+    const [projectOrigin, worktreeOrigin] = shareWorktreeOrigin
+      ? await readConfiguredGitHubRemote(project.path, "origin", config).then((origin) => [origin, origin] as const)
+      : await Promise.all([
+          readConfiguredGitHubRemote(project.path, "origin", config),
+          readFactoryOrigin(worktree.path),
+        ]);
     const originMatches = [projectOrigin, worktreeOrigin].every((remote) =>
       remote && `${remote.host}/${remote.owner}/${remote.repo}`.toLowerCase() === repositoryKey.toLowerCase());
+    const head = refs.get(branchRef);
+    const cachedRemotes = new Map([["origin", projectOrigin]]);
+    const base = originMatches && branch === branchRef && head
+      ? await resolveIntegrationTarget(project.path, selection.baseRef, refs.get(selection.baseRef), repositoryKey, config, cachedRemotes)
+      : undefined;
     return originMatches && branch === branchRef && head && base && head.oid.length === base.oid.length
       ? { headOid: head.oid, baseOid: base.oid, baseBranch: base.branch } : undefined;
   };
-  const before = await sample();
+  const before = await sample(worktree.headRef);
   if (!before) return { state: "unverified" };
   const state = await readWorktreeState(worktree.path);
   if (state !== "clean") return { state };

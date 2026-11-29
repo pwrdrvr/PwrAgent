@@ -197,10 +197,10 @@ it("reads a parked or checked-out issue candidate without a forge call and keeps
       const git = vi.spyOn(gitExecutable, "runGitCommand");
       const unpublished = await read(params);
       const gitCalls = git.mock.calls.map(([, args]) => args);
-      expect(gitCalls).toHaveLength(10);
+      expect(gitCalls).toHaveLength(7);
       expect(gitCalls.filter(([command]) => command === "symbolic-ref")).toEqual([["symbolic-ref", "--quiet", "HEAD"]]);
       expect(gitCalls.every(([command]) =>
-        ["remote", "rev-parse", "check-ref-format", "for-each-ref", "symbolic-ref", "config"].includes(command))).toBe(true);
+        ["remote", "rev-parse", "for-each-ref", "symbolic-ref", "config"].includes(command))).toBe(true);
       await expect(read({ ...params, candidate: { ...candidate, branch: "fixture*ipc" } })).rejects.toThrow();
       expect(unpublished.authority.source).toBe("local_owner_git");
       expect(unpublished.inventory).toBe("unobserved");

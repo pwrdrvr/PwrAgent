@@ -7,6 +7,7 @@ import type {
   AppServerBackendKind,
   WorktreeSnapshotSummary,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import type { ThreadMaintenanceRunStage } from "@pwragent/shared/thread-maintenance";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import type { GitSubprocessPurpose } from "../diagnostics/git-subprocess-diagnostics";
@@ -475,18 +476,60 @@ export class WorktreeArchiveService {
     }
     let commonDirectory: string;
     let gitDirectory: string;
+    let probedHead: string | undefined;
+    let probedHeadTree: string | undefined;
+    let probedBranch: string | undefined;
     try {
-      commonDirectory = await realpath(trimGitOutput((await this.runGit(repositoryAnchor, [
-        "rev-parse", "--path-format=absolute", "--git-common-dir",
-      ])).stdout));
-      gitDirectory = await realpath(trimGitOutput((await this.runGit(worktreePath, [
-        "rev-parse", "--absolute-git-dir",
-      ])).stdout));
-    } catch (error) {
-      // A leftover folder and a checkout that vanished during the probe
-      // have different outcomes. Keep unexpected Git errors for inspection.
-      await requireArchiveGitEntry(worktreePath);
-      throw error;
+      const sameAnchor = repositoryAnchor === worktreePath;
+      const [commonOut, worktreeOut] = sameAnchor
+        ? [undefined, (await this.runGit(worktreePath, [
+            "rev-parse", "--absolute-git-dir", "--path-format=absolute", "--git-common-dir",
+            "HEAD^{commit}", "HEAD^{tree}", "--symbolic-full-name", "HEAD",
+          ])).stdout]
+        : await Promise.all([
+            this.runGit(repositoryAnchor, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).then((r) => r.stdout),
+            this.runGit(worktreePath, [
+              "rev-parse", "--absolute-git-dir",
+              "HEAD^{commit}", "HEAD^{tree}", "--symbolic-full-name", "HEAD",
+            ]).then((r) => r.stdout),
+          ]);
+      const fields = worktreeOut.trimEnd().split(/\r?\n/);
+      const expectedFields = sameAnchor ? 5 : 4;
+      const offset = sameAnchor ? 1 : 0;
+      const rawGitDir = fields[0];
+      const rawCommon = sameAnchor ? fields[1] : trimGitOutput(commonOut!);
+      const maybeHead = fields[offset + 1]?.trim();
+      const maybeHeadTree = fields[offset + 2]?.trim();
+      const maybeHeadRef = fields[offset + 3]?.trim();
+      if (fields.length === expectedFields && rawCommon && rawGitDir
+        && maybeHead && isGitObjectId(maybeHead) && maybeHeadTree && isGitObjectId(maybeHeadTree) && maybeHeadRef) {
+        commonDirectory = await realpath(rawCommon.trim());
+        gitDirectory = await realpath(rawGitDir.trim());
+        probedHead = maybeHead;
+        probedHeadTree = maybeHeadTree;
+        probedBranch = maybeHeadRef.startsWith("refs/heads/") ? maybeHeadRef.slice("refs/heads/".length) : undefined;
+      } else {
+        commonDirectory = await realpath(trimGitOutput((await this.runGit(repositoryAnchor, [
+          "rev-parse", "--path-format=absolute", "--git-common-dir",
+        ])).stdout));
+        gitDirectory = await realpath(trimGitOutput((await this.runGit(worktreePath, [
+          "rev-parse", "--absolute-git-dir",
+        ])).stdout));
+      }
+    } catch {
+      try {
+        commonDirectory = await realpath(trimGitOutput((await this.runGit(repositoryAnchor, [
+          "rev-parse", "--path-format=absolute", "--git-common-dir",
+        ])).stdout));
+        gitDirectory = await realpath(trimGitOutput((await this.runGit(worktreePath, [
+          "rev-parse", "--absolute-git-dir",
+        ])).stdout));
+      } catch (error) {
+        // A leftover folder and a checkout that vanished during the probe
+        // have different outcomes. Keep unexpected Git errors for inspection.
+        await requireArchiveGitEntry(worktreePath);
+        throw error;
+      }
     }
     // Git discovers an enclosing repository when a nested folder lost its
     // own .git entry. A bare repository is itself the Git directory.
@@ -512,22 +555,29 @@ export class WorktreeArchiveService {
     // Git's primary worktree is the common directory with a trailing /.git
     // removed, or the common directory itself for a bare/separate Git dir.
     const repositoryPath = path.basename(commonDirectory) === ".git" ? path.dirname(commonDirectory) : commonDirectory;
-    const head = trimGitOutput((await this.runGit(worktreePath, ["rev-parse", "--verify", "HEAD"])).stdout);
+    let head: string;
     let branch: string | undefined;
-    try {
-      branch = trimGitOutput((await this.runGit(worktreePath, ["symbolic-ref", "--quiet", "HEAD"])).stdout).replace(/^refs\/heads\//, "");
-    } catch (error) {
-      // symbolic-ref exits 1 for a detached HEAD. Other Git failures must keep
-      // the checkout rather than silently changing its saved source identity.
-      if ((error as { code?: number }).code !== 1) throw error;
+    if (probedHead !== undefined) {
+      head = probedHead;
+      branch = probedBranch;
+    } else {
+      head = trimGitOutput((await this.runGit(worktreePath, ["rev-parse", "--verify", "HEAD"])).stdout);
+      try {
+        branch = trimGitOutput((await this.runGit(worktreePath, ["symbolic-ref", "--quiet", "HEAD"])).stdout).replace(/^refs\/heads\//, "");
+      } catch (error) {
+        // symbolic-ref exits 1 for a detached HEAD. Other Git failures must keep
+        // the checkout rather than silently changing its saved source identity.
+        if ((error as { code?: number }).code !== 1) throw error;
+      }
     }
     const worktree: WorktreeInfo = { path: worktreePath, head, branch, detached: !branch };
 
-    const snapshotCommit = await this.createSnapshotCommit({
+    const { commit: snapshotCommit, tree: snapshotTree } = await this.createSnapshotCommit({
       backend: params.backend,
       threadId: params.threadId,
       worktree,
       worktreePath,
+      headTree: probedHeadTree,
       maxSnapshotBytes: params.maxSnapshotBytes,
       capSnapshotBytes: hibernation?.capSnapshotBytes,
     });
@@ -543,7 +593,6 @@ export class WorktreeArchiveService {
       if (hibernation) {
         params.onStage?.("verifying");
         // Check 6: the work about to be removed is exactly what was saved.
-        const snapshotTree = trimGitOutput((await this.runGit(repositoryPath, ["rev-parse", `${snapshotCommit}^{tree}`])).stdout);
         if (await hibernation.verifyTree(worktreePath) !== snapshotTree) throw new SnapshotTreeMismatchError(worktreePath);
         assertRemoval?.();
       }
@@ -574,7 +623,7 @@ export class WorktreeArchiveService {
       // recover from it.
       const intact = await pathExists(worktreePath)
         && await hibernation.verifyTree(worktreePath).then(
-          async (tree) => tree === trimGitOutput((await this.runGit(repositoryPath, ["rev-parse", `${snapshotCommit}^{tree}`])).stdout),
+          (tree) => tree === snapshotTree,
           () => false,
         );
       if (intact) {
@@ -945,7 +994,8 @@ export class WorktreeArchiveService {
     threadId: string;
     worktree: WorktreeInfo;
     worktreePath: string;
-  }): Promise<string> {
+    headTree?: string;
+  }): Promise<{ commit: string; tree: string }> {
     const tempDir = await mkdtemp(path.join(os.tmpdir(), "pwragent-worktree-index-"));
     const indexPath = path.join(tempDir, "index");
 
@@ -959,9 +1009,13 @@ export class WorktreeArchiveService {
       const changed = await this.runGit(params.worktreePath, ["diff", "--name-only", "-z", source, "--", "."], { env });
       const untracked = await this.runGit(params.worktreePath, ["ls-files", "--others", "--exclude-standard", "-z"], { env });
       const files = new Set(`${changed.stdout}${untracked.stdout}`.split("\0").filter(Boolean));
+      const resolveHeadTree = async () => params.headTree
+        ?? trimGitOutput((await this.runGit(params.worktreePath, ["rev-parse", `${params.worktree.head}^{tree}`])).stdout);
       // A clean checkout needs only a recovery pin to its existing HEAD. Do
       // not manufacture an empty-change commit (or a branch) for the archive.
-      if (files.size === 0 && params.worktree.head) return params.worktree.head;
+      if (files.size === 0 && params.worktree.head) {
+        return { commit: params.worktree.head, tree: await resolveHeadTree() };
+      }
       if (files.size > MAX_WORKTREE_SNAPSHOT_FILES) {
         throw new SnapshotLimitExceededError(`Snapshot file limit exceeded (${MAX_WORKTREE_SNAPSHOT_FILES}); the worktree was kept.`);
       }
@@ -988,8 +1042,8 @@ export class WorktreeArchiveService {
       const tree = trimGitOutput(
         (await this.runGit(params.worktreePath, ["write-tree"], { env })).stdout,
       );
-      if (params.worktree.head && tree === trimGitOutput((await this.runGit(params.worktreePath, ["rev-parse", `${params.worktree.head}^{tree}`])).stdout)) {
-        return params.worktree.head;
+      if (params.worktree.head && tree === await resolveHeadTree()) {
+        return { commit: params.worktree.head, tree };
       }
       const message = [
         `${SNAPSHOT_COMMIT_SUBJECT_PREFIX}${params.backend}:${params.threadId}`,
@@ -1010,10 +1064,13 @@ export class WorktreeArchiveService {
         GIT_COMMITTER_EMAIL: process.env.GIT_COMMITTER_EMAIL ?? "pwragent@example.invalid",
       };
 
-      return trimGitOutput(
-        (await this.runGit(params.worktreePath, commitArgs, { env: commitEnv }))
-          .stdout,
-      );
+      return {
+        commit: trimGitOutput(
+          (await this.runGit(params.worktreePath, commitArgs, { env: commitEnv }))
+            .stdout,
+        ),
+        tree,
+      };
     } finally {
       await rm(tempDir, { force: true, recursive: true });
     }
