@@ -448,13 +448,23 @@ export class StackReadObservation {
       representatives.set(commonDir, cwd);
     }
     if (commonDirs.size === representatives.size) return await this.checkoutsByClone(candidates);
+    // Admit independent lookups and one witness per cohort before mapping
+    // siblings. Waiters on a slow witness must not take other clones' slots.
+    const direct = candidates.filter((cwd) => {
+      const commonDir = commonDirs.get(cwd);
+      return !commonDir || representatives.get(commonDir) === cwd;
+    });
+    const observed = new Map(await Promise.all(direct.map(async (cwd) => [cwd, await this.checkout(cwd)] as const)));
     // Check the skipped paths against live geometry after Git witnesses the
     // representative. Neither filesystem hints nor a prior boot admit it.
     const recheck = createStackCheckoutHints(this.inventoryDemand, "recovery");
     const checkouts = await collectConcurrent(candidates, STACK_CHECKOUT_SCAN_LIMITS.concurrency, async (cwd) => {
-      const commonDir = commonDirs.get(cwd);
-      const representative = commonDir && representatives.get(commonDir);
-      if (representative && representative !== cwd && (await this.checkout(representative))?.commonDir === commonDir) {
+      if (observed.has(cwd)) return observed.get(cwd);
+      const commonDir = commonDirs.get(cwd)!;
+      const witness = observed.get(representatives.get(commonDir)!);
+      // An alias or nested cwd can retarget before recovery uses it. Only
+      // share a witness whose requested path was itself the physical root.
+      if (witness?.commonDir === commonDir && witness.cwd === witness.root) {
         const current = await recheck.possibleCommonDirs(cwd);
         if (current?.length === 1 && current[0] === commonDir) return undefined;
       }

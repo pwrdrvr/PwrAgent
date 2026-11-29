@@ -9,8 +9,10 @@ import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { runGitCommand } from "../app-server/git-executable";
 import { bundledGitDirectory, bundledGitExecutable, configureBundledGit } from "../bundled-git";
 import { gitSubprocessDiagnostics } from "../diagnostics/git-subprocess-diagnostics";
+import { STACK_CHECKOUT_SCAN_LIMITS } from "../git-info/stack-checkout-store";
 import { GhStackCatalogStore, STACK_OPERATION_JOURNAL, stackGitRunner } from "../stacks/stack-engine-ports";
 import { StackOperationsService } from "../stacks/stack-operations-service";
+import { StackReadObservation } from "../stacks/stack-reader";
 import { isolateProcessGitEnvironment, runIsolatedGit } from "./helpers/isolated-git";
 
 vi.mock("../native-relay-path", () => ({ nativeRelayPath: () => inject("nativeHelperFixtures").stackEngine!.relay }));
@@ -200,11 +202,14 @@ it.skipIf(process.platform === "win32")("recovers a second journal when a siblin
   }
   const primary = path.join(sandbox, "primary");
   const hidden = path.join(sandbox, "hidden");
-  const aliases = ["first-alias", "second-alias"].map((name) => path.join(sandbox, name));
+  const siblings = ["first", "second"].map((name) => path.join(sandbox, name));
+  const moved = path.join(sandbox, "moved");
   const replacement = path.join(sandbox, "replacement");
   await init(primary);
   await init(hidden);
-  for (const alias of aliases) await symlink(primary, alias, "dir");
+  for (const [index, cwd] of siblings.entries()) {
+    await runIsolatedGit(primary, ["worktree", "add", "-qb", "sibling-" + index, cwd]);
+  }
   await symlink(hidden, replacement, "dir");
   const store = new GhStackCatalogStore();
   const first = path.join(primary, ".git");
@@ -216,14 +221,46 @@ it.skipIf(process.platform === "win32")("recovers a second journal when a siblin
   const git = vi.spyOn(gitSubprocessDiagnostics, "startGit").mockImplementation((cwd, args, purpose, source) => {
     if (source === "recovery" && purpose === "stack-checkout") {
       launches.push(cwd);
-      if (launches.length === 1) renameSync(replacement, aliases.find((alias) => alias !== cwd)!);
+      if (launches.length === 1) {
+        const sibling = siblings.find((candidate) => candidate !== cwd)!;
+        renameSync(sibling, moved);
+        renameSync(replacement, sibling);
+      }
     }
     return start(cwd, args, purpose, source);
   });
   onTestFinished(() => git.mockRestore());
-  expect(await new StackOperationsService().resumeInterrupted(aliases, registry)).toEqual([]);
+  expect(await new StackOperationsService().resumeInterrupted(siblings, registry)).toEqual([]);
   expect(launches).toHaveLength(2);
-  expect(new Set(launches)).toEqual(new Set(aliases));
+  expect(new Set(launches)).toEqual(new Set(siblings));
   expect(await store.hasJournal(first)).toBe(false);
   expect(await store.hasJournal(second)).toBe(false);
+});
+
+it("starts independent recovery discovery while a shared witness is pending", async () => {
+  const observation = new StackReadObservation({}, { purpose: "recovery", source: "recovery" });
+  const paths = Array.from({ length: STACK_CHECKOUT_SCAN_LIMITS.concurrency + 1 }, (_, index) => `sibling-${index}`);
+  const representative = paths.at(-1);
+  const independent = "independent";
+  vi.spyOn(observation.hints, "recoveryGroupingVersion").mockReturnValue("bundled");
+  vi.spyOn(observation.hints, "markerCandidates").mockResolvedValue([...paths, independent]);
+  vi.spyOn(observation.hints, "possibleCommonDirs").mockImplementation(async (cwd) =>
+    [cwd === independent ? "independent-common" : "shared-common"]);
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<undefined>();
+  const checkout = vi.spyOn(observation, "checkout").mockImplementation(async (cwd) => {
+    if (cwd === representative) {
+      entered.resolve();
+      return release.promise;
+    }
+    return undefined;
+  });
+  const recovery = observation.recoveryCheckouts([...paths, independent], STACK_OPERATION_JOURNAL);
+  await entered.promise;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const issued = checkout.mock.calls.map(([cwd]) => cwd);
+  release.resolve(undefined);
+  await recovery;
+  expect(issued).toEqual([representative, independent]);
+  expect(checkout.mock.calls.map(([cwd]) => cwd)).toHaveLength(paths.length + 1);
 });
