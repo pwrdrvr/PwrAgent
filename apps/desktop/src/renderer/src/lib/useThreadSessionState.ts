@@ -4487,8 +4487,13 @@ function upsertLiveFileChangeEntry(
   );
 
   if (matchingIndex !== -1) {
+    const existing = flushed.optimisticEntries[matchingIndex] as AppServerThreadActivityEntry;
+    // Structured `item/fileChange/patchUpdated` snapshots supersede text-parsed
+    // `outputDelta` rows on the same entry; keep structured diffs and +/- counts intact.
+    if (existing.details.some((detail) => detail.fileDiff !== undefined)) {
+      return current;
+    }
     const optimisticEntries = [...flushed.optimisticEntries];
-    const existing = optimisticEntries[matchingIndex] as AppServerThreadActivityEntry;
     const mergedDetails = mergeActivityDetails(existing.details, incomingDetails);
     optimisticEntries[matchingIndex] = {
       ...existing,
@@ -4558,22 +4563,24 @@ function upsertLiveFileChangePatchEntry(
   if (matchingIndex !== -1) {
     const optimisticEntries = [...flushed.optimisticEntries];
     const existing = optimisticEntries[matchingIndex] as AppServerThreadActivityEntry;
-    const mergedDetails = mergeActivityDetails(existing.details, incomingDetails);
+    // `item/fileChange/patchUpdated` carries the authoritative change snapshot
+    // for this item, replacing any prior text-parsed `outputDelta` rows or
+    // removed/reordered files rather than appending duplicates.
     let additions = 0;
     let removals = 0;
-    for (const detail of mergedDetails) {
+    for (const detail of incomingDetails) {
       additions += detail.fileDiff?.additions ?? 0;
       removals += detail.fileDiff?.removals ?? 0;
     }
     optimisticEntries[matchingIndex] = {
       ...existing,
       summary: formatChangedFileSummary({
-        count: mergedDetails.length,
+        count: incomingDetails.length,
         prefix: "Changed",
         additions,
         removals,
       }),
-      details: mergedDetails,
+      details: incomingDetails,
       ...(existing.turn ?? params.turn ? { turn: existing.turn ?? params.turn } : {}),
     };
     return {

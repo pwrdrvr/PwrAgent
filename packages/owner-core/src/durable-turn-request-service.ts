@@ -71,9 +71,11 @@ export class DurableTurnRequestService {
       || request.input.some((item) => !item || typeof item !== "object" || item.type === ("federationBlob" as string))) this.fail("request_invalid");
     const allowed = operation === "steerTurn"
       ? new Set(["backend", "threadId", "input", "expectedTurnId"])
-      : new Set(["backend", "threadId", "input", "executionMode", "approvalPolicy", "sandbox", "model", "collaborationMode", "serviceTier", "reasoningEffort", "fastMode", "acpRuntime", "messageOrigin", "delivery", "boundedStart", "factoryBuilderIsolation"]);
+      : new Set(["backend", "threadId", "input", "executionMode", "approvalPolicy", "sandbox", "model", "collaborationMode", "serviceTier", "reasoningEffort", "reasoningSummary", "fastMode", "clientUserMessageId", "acpRuntime", "messageOrigin", "delivery", "boundedStart", "factoryBuilderIsolation"]);
     if (Object.keys(request).some((key) => !allowed.has(key))
-      || ("delivery" in request && request.delivery !== undefined && request.delivery !== "new_turn")) this.fail("request_invalid");
+      || ("delivery" in request && request.delivery !== undefined && request.delivery !== "new_turn")
+      || ("clientUserMessageId" in request && request.clientUserMessageId !== undefined
+        && (typeof request.clientUserMessageId !== "string" || !request.clientUserMessageId || request.clientUserMessageId.length > 512))) this.fail("request_invalid");
     if (operation === "steerTurn" && (!("expectedTurnId" in request)
       || typeof request.expectedTurnId !== "string" || !request.expectedTurnId
       || request.expectedTurnId.length > 512 || request.input.length === 0)) this.fail("request_invalid");

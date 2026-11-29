@@ -248,13 +248,19 @@ export function createMcpElicitationState(
     });
   }
 
+  const meta = asRecord(request.params._meta) ?? null;
+  const isComputerUsePrompt =
+    serverName === "cua_repl" && meta?.connector_id === "computer-use";
   const schema = asRecord(request.params.requestedSchema);
-  if (!schema || schema.type !== "object") {
+  if (
+    (!schema || schema.type !== "object")
+    && !(request.params.requestedSchema === undefined && isComputerUsePrompt)
+  ) {
     return undefined;
   }
 
-  const required = new Set(Array.isArray(schema.required) ? schema.required : []);
-  const properties = asRecord(schema.properties) ?? {};
+  const required = new Set(Array.isArray(schema?.required) ? schema.required : []);
+  const properties = asRecord(schema?.properties) ?? {};
   const fields = Object.entries(properties).map(([key, value]) =>
     buildField(key, asRecord(value) ?? {}, required.has(key))
   );

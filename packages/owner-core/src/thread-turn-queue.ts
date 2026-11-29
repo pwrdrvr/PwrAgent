@@ -293,7 +293,8 @@ function sameAcceptance(left: ThreadTurnQueueEntry, right: ThreadTurnQueueEntry)
   const fields = [
     "backend", "threadId", "origin", "turnInputSource", "messageOrigin", "delivery", "input",
     "executionMode", "approvalPolicy", "sandbox", "model", "collaborationMode",
-    "serviceTier", "reasoningEffort", "fastMode", "reviewFix", "automationRunId", "automationName",
+    "serviceTier", "reasoningEffort", "reasoningSummary", "fastMode", "clientUserMessageId",
+    "reviewFix", "automationRunId", "automationName",
     "agentMessages", "agentMessageOrigins", "restartContinuation",
   ] as const;
   return isDeepStrictEqual(
@@ -304,7 +305,7 @@ function sameAcceptance(left: ThreadTurnQueueEntry, right: ThreadTurnQueueEntry)
 
 const TURN_SETTING_FIELDS = [
   "executionMode", "approvalPolicy", "sandbox", "model", "collaborationMode",
-  "serviceTier", "reasoningEffort", "fastMode",
+  "serviceTier", "reasoningEffort", "reasoningSummary", "fastMode",
 ] as const;
 
 /**

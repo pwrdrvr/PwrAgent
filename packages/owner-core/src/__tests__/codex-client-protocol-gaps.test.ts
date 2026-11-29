@@ -328,7 +328,7 @@ describe("CodexAppServerClient PRD 02 protocol gaps", () => {
     ).toMatchObject({
       sampleId: "sample-1",
     });
-    await client.cancelThreadSample({ requestId: "sample-req-1" });
+    await client.cancelThreadSample({ threadId: "thread-1", requestId: "sample-req-1" });
 
     expect(requests.map((r) => r.method)).toEqual([
       "initialize",
@@ -340,6 +340,8 @@ describe("CodexAppServerClient PRD 02 protocol gaps", () => {
       "thread/sample",
       "thread/sample/cancel",
     ]);
+    const cancelRequest = requests.find((r) => r.method === "thread/sample/cancel");
+    expect(cancelRequest?.params).toEqual({ requestId: "sample-req-1" });
     await client.close();
   });
 

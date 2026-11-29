@@ -1351,7 +1351,9 @@ export type CodexRetryableTurnStart = {
     collaborationMode?: AppServerCollaborationModeRequest;
     serviceTier?: string;
     reasoningEffort?: string;
+    reasoningSummary?: AppServerReasoningSummary;
     fastMode?: boolean;
+    clientUserMessageId?: string;
     messageOrigin?: AppServerThreadMessageOrigin;
     agentMessageOrigins?: AppServerThreadMessageOrigin[];
     agentMessages?: ThreadTurnQueueEntry["agentMessages"];

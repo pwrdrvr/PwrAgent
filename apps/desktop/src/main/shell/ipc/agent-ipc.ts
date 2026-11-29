@@ -1624,6 +1624,12 @@ export function registerAgentIpcHandlers(): void {
       _event,
       request?: ListCodexHooksRequest,
     ): Promise<ListCodexHooksResponse> => {
+      if (
+        request?.federationTarget
+        && isRemoteFederationTarget(request.federationTarget)
+      ) {
+        throw new Error("Listing Codex hooks over Federation is not supported yet.");
+      }
       return await registry.listCodexHooks(request);
     },
   );

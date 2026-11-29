@@ -597,4 +597,33 @@ describe("MCP elicitation helpers", () => {
     });
     expect(readMcpApprovalPersistence(state!)).toEqual(["session", "always"]);
   });
+
+  it("allows Codex cua_repl computer-use elicitations without requestedSchema as an empty form", () => {
+    const state = createMcpElicitationState(
+      buildRequest({
+        serverName: "cua_repl",
+        message: "Allow Computer Use to control Safari?",
+        mode: "openai/form" as "form",
+        requestedSchema: undefined,
+        _meta: {
+          connector_id: "computer-use",
+          tool_params: { app: "com.apple.Safari" },
+        },
+      }),
+    );
+
+    expect(state).toBeDefined();
+    expect(state?.purpose).toBe("tool-approval");
+    expect(state?.form).toEqual({ empty: true, fields: [] });
+
+    // Non-cua_repl form requests without requestedSchema still return undefined.
+    const genericMissingSchema = createMcpElicitationState(
+      buildRequest({
+        serverName: "github",
+        message: "Provide input",
+        requestedSchema: undefined,
+      }),
+    );
+    expect(genericMissingSchema).toBeUndefined();
+  });
 });

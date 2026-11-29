@@ -1366,18 +1366,21 @@ export function buildFileChangePatchDetails(
   entryId: string,
 ): AppServerThreadActivityDetail[] {
   const details: AppServerThreadActivityDetail[] = [];
-  for (const [index, change] of changes.entries()) {
+  const indexById = new Map<string, number>();
+  for (const change of changes) {
     const filePath = typeof change.path === "string" ? change.path.trim() : "";
     if (!filePath) {
       continue;
     }
+    const normalizedPath = filePath.replace(/\\/g, "/");
+    const detailId = `${entryId}-patch-${normalizedPath}`;
     const kind = normalizePatchChangeKind(change.kind);
     const labelKind =
       kind === "add" ? "Added" : kind === "delete" ? "Deleted" : "Modified";
     const diffText = typeof change.diff === "string" ? change.diff : "";
     const counts = diffText ? countDiffChanges(diffText) : { additions: 0, removals: 0 };
-    details.push({
-      id: `${entryId}-patch-${index + 1}`,
+    const detail: AppServerThreadActivityDetail = {
+      id: detailId,
       kind: "write",
       label: `${labelKind} ${getBasename(filePath)}`,
       path: filePath,
@@ -1391,7 +1394,14 @@ export function buildFileChangePatchDetails(
             },
           }
         : {}),
-    });
+    };
+    const existingIndex = indexById.get(detailId);
+    if (existingIndex !== undefined) {
+      details[existingIndex] = detail;
+    } else {
+      indexById.set(detailId, details.length);
+      details.push(detail);
+    }
   }
   return details;
 }

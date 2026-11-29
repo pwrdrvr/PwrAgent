@@ -11703,12 +11703,14 @@ export class CodexAppServerClient {
     }
   }
 
-  async cancelThreadSample(params: CodexThreadSampleCancelParams): Promise<boolean> {
+  async cancelThreadSample(
+    params: CodexThreadSampleCancelParams & { threadId?: string },
+  ): Promise<boolean> {
     await this.ensureInitialized();
     try {
       await this.connection.request(
         "thread/sample/cancel",
-        params,
+        { requestId: params.requestId },
         this.options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
       );
       return true;

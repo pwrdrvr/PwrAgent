@@ -1307,6 +1307,24 @@ it("builds live details for Codex imageGeneration, sleep, Guardian review, and f
   });
   expect(patchEntry?.summary).toContain("Changed 1 file");
   expect(patchEntry?.summary).toContain("+1, -0");
+
+  // Patch detail IDs are keyed by normalized file path (not array index) and deduplicate repeated paths.
+  const firstOrder = buildFileChangePatchDetails(
+    [
+      { path: "src/a.ts", kind: "update", diff: "+a\n" },
+      { path: "src/b.ts", kind: "update", diff: "+b\n" },
+      { path: "src\\b.ts", kind: "update", diff: "+b1\n+b2\n" },
+    ],
+    "live-file-change-2",
+  );
+  const reordered = buildFileChangePatchDetails(
+    [{ path: "src/b.ts", kind: "update", diff: "+b1\n+b2\n" }],
+    "live-file-change-2",
+  );
+  expect(firstOrder).toHaveLength(2);
+  expect(firstOrder[1]?.id).toBe("live-file-change-2-patch-src/b.ts");
+  expect(firstOrder[1]?.fileDiff?.additions).toBe(2);
+  expect(reordered[0]?.id).toBe(firstOrder[1]?.id);
 });
 
 it("merges multi-file patch details in linear time without quadratic id scans", () => {

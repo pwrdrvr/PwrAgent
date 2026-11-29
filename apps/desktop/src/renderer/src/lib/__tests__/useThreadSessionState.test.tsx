@@ -19813,3 +19813,78 @@ it("promotes a sole pre-tool ACP partial reply on turn/completed to match replay
   });
   expect(rendered.some((item) => item.type === "entry" && item.entry.id === "a1")).toBe(true);
 });
+
+it("replaces reordered patchUpdated snapshots cleanly and prevents outputDelta duplication or summary resets", async () => {
+  let emit!: Parameters<NonNullable<DesktopApi["onAgentEvent"]>>[0];
+  const desktopApi: DesktopApi = {
+    onAgentEvent: (listener) => {
+      emit = listener;
+      return () => undefined;
+    },
+    readThread: vi.fn(async () => readThreadResponse({ entries: [], hasPreviousPage: false })),
+  };
+  const { result } = renderHook(() =>
+    useThreadSessionState({
+      desktopApi,
+      thread: buildThread({ id: "thread-patch", updatedAt: 1_000 }),
+    }),
+  );
+  await waitForThreadHydration(result);
+
+  act(() => {
+    emit({
+      backend: "codex",
+      notification: {
+        method: "item/fileChange/outputDelta",
+        params: { threadId: "thread-patch", turnId: "turn-1", itemId: "fc-1", delta: "M src/a.ts\n" },
+      },
+    });
+    emit({
+      backend: "codex",
+      notification: {
+        method: "item/fileChange/patchUpdated",
+        params: {
+          threadId: "thread-patch",
+          turnId: "turn-1",
+          itemId: "fc-1",
+          changes: [
+            { path: "src/a.ts", kind: { type: "update" }, diff: "@@ -1 +1 @@\n-old\n+new\n" },
+            { path: "src/b.ts", kind: { type: "add" }, diff: "+line1\n+line2\n" },
+          ],
+        },
+      },
+    });
+    // Subsequent snapshot removes src/a.ts and keeps only src/b.ts.
+    emit({
+      backend: "codex",
+      notification: {
+        method: "item/fileChange/patchUpdated",
+        params: {
+          threadId: "thread-patch",
+          turnId: "turn-1",
+          itemId: "fc-1",
+          changes: [
+            { path: "src/b.ts", kind: { type: "add" }, diff: "+line1\n+line2\n+line3\n" },
+          ],
+        },
+      },
+    });
+    // Trailing outputDelta must not duplicate rows or reset +/- counts to 0.
+    emit({
+      backend: "codex",
+      notification: {
+        method: "item/fileChange/outputDelta",
+        params: { threadId: "thread-patch", turnId: "turn-1", itemId: "fc-1", delta: "A src/b.ts\n" },
+      },
+    });
+  });
+
+  const entry = result.current.entries.find((candidate) => candidate.id === "live-file-change-fc-1");
+  expect(entry?.type).toBe("activity");
+  if (entry?.type !== "activity") return;
+  expect(entry.details).toHaveLength(1);
+  expect(entry.details[0]?.path).toBe("src/b.ts");
+  expect(entry.details[0]?.id).toBe("live-file-change-fc-1-patch-src/b.ts");
+  expect(entry.summary).toContain("Changed 1 file");
+  expect(entry.summary).toContain("+3, -0");
+});

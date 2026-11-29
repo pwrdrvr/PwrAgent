@@ -10756,6 +10756,7 @@ export class DesktopBackendRegistry {
       entry.collaborationMode,
       entry.serviceTier,
       entry.reasoningEffort,
+      entry.reasoningSummary,
       entry.fastMode,
     ].some((value) => value !== undefined);
     return await this.admitThreadAttachments(entry, async (input, onAdmission) => {
@@ -13375,7 +13376,9 @@ export class DesktopBackendRegistry {
               collaborationMode: params.collaborationMode,
               serviceTier: params.serviceTier,
               reasoningEffort: params.reasoningEffort,
+              reasoningSummary: params.reasoningSummary,
               fastMode: params.fastMode,
+              clientUserMessageId: params.clientUserMessageId,
               messageOrigin: params.messageOrigin,
               agentMessageOrigins: params.agentMessageOrigins,
               agentMessages: params.agentMessages,
