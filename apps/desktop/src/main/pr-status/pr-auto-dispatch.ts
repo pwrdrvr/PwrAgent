@@ -247,6 +247,13 @@ export class PrAutoDispatchCoordinator {
         continue;
       }
 
+      // A dispatched fingerprint cannot schedule again, even on an operator
+      // refresh. Pending fingerprints still need the gate so a fresh poll can
+      // re-arm a timer parked by a hold, and watches see whether it covers CI.
+      if (await this.options.store.hasDispatchedPrAutoFixFingerprint(event)) {
+        outcomes.push({ threadKey, status: "duplicate", fingerprint: event.fingerprint });
+        continue;
+      }
       const stackHold = await this.options.stackHold?.(params.pr);
       if (stackHold) {
         outcomes.push({ threadKey, status: "stack-held", stackHold });
@@ -569,18 +576,17 @@ export class PrAutoDispatchCoordinator {
 
     let admissionHold: string | undefined;
     let admissionHandsOff: string | undefined;
-    const canAdmit = async () => {
+    const currentAdmissionPr = () => {
       const latest = this.options.getCurrentPr?.(record.pending.prKey);
       const latestEvent = latest && buildPrAutoDispatchEvent(latest, this.kindFilter(identity));
-      if (latest && latestEvent?.fingerprint === fingerprint) {
-        admissionHandsOff = this.options.handsOff?.(identity, latest);
-        admissionHold = admissionHandsOff ?? await this.options.stackHold?.(latest);
-        return !admissionHold;
-      }
-      return false;
+      if (!latest || latestEvent?.fingerprint !== fingerprint) return;
+      admissionHandsOff = this.options.handsOff?.(identity, latest);
+      return admissionHandsOff ? undefined : latest;
     };
-    const lateHold = !await canAdmit();
-    if (lateHold) {
+    // Recheck cheap PR policy after reserving. The queue guard reads live
+    // stack evidence after attachment preparation, independently of the
+    // pre-claim read.
+    if (!currentAdmissionPr()) {
       await this.restoreAfterBusy(identity, fingerprint, this.now());
       this.clearTimer(this.threadKey(identity));
       if (admissionHandsOff) {
@@ -588,10 +594,16 @@ export class PrAutoDispatchCoordinator {
         await this.cancelForProject(identity, record.pending, this.now(), `Cancelled: ${admissionHandsOff}`);
         return;
       }
-      activity(admissionHold ?? "The PR observation changed before repair admission", "warning");
+      activity("The PR observation changed before repair admission", "warning");
       return;
     }
 
+    const canAdmit = async () => {
+      const latest = currentAdmissionPr();
+      if (!latest) return false;
+      admissionHold = await this.options.stackHold?.(latest);
+      return !admissionHold && Boolean(currentAdmissionPr());
+    };
     const stopLeaseHeartbeat = this.startLeaseHeartbeat(identity, fingerprint);
     let submission: Awaited<ReturnType<PrAutoDispatchRegistry["submitTurnIfIdle"]>>;
     try {
@@ -647,6 +659,10 @@ export class PrAutoDispatchCoordinator {
 
     if (submission.status === "busy") {
       if (await this.restoreAfterBusy(identity, fingerprint, this.now())) {
+        if (admissionHandsOff) {
+          await this.cancelForProject(identity, record.pending, this.now(), `Cancelled: ${admissionHandsOff}`);
+          return;
+        }
         if (admissionHold) this.clearTimer(this.threadKey(identity));
         activity(admissionHold ?? "Thread busy: repair refunded, retrying in 30 seconds", "warning", { delta: 1 });
       }
