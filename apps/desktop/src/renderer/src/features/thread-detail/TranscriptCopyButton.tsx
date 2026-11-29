@@ -21,14 +21,26 @@ export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
   const [copied, setCopied] = useState(false);
   const mountedRef = useRef(true);
   const pointerDownRef = useRef(false);
+  const pointerResetTimerRef = useRef<number | undefined>(undefined);
   const resetTimerRef = useRef<number | undefined>(undefined);
+
+  const clearPointerDown = (): void => {
+    pointerDownRef.current = false;
+    if (pointerResetTimerRef.current !== undefined) {
+      window.clearTimeout(pointerResetTimerRef.current);
+      pointerResetTimerRef.current = undefined;
+    }
+  };
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (resetTimerRef.current) {
+      if (resetTimerRef.current !== undefined) {
         window.clearTimeout(resetTimerRef.current);
+      }
+      if (pointerResetTimerRef.current !== undefined) {
+        window.clearTimeout(pointerResetTimerRef.current);
       }
     };
   }, []);
@@ -45,7 +57,7 @@ export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
         if (!mountedRef.current) {
           return;
         }
-        if (resetTimerRef.current) {
+        if (resetTimerRef.current !== undefined) {
           window.clearTimeout(resetTimerRef.current);
         }
         setCopied(true);
@@ -62,21 +74,40 @@ export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
       });
   };
 
-  const handlePointerDown = (event: { currentTarget: HTMLElement }): void => {
+  const handlePointerDown = (event: {
+    button: number;
+    currentTarget: HTMLElement;
+  }): void => {
+    // Ignore non-primary mouse buttons (right/middle click), which do not move
+    // focus and must not clear an existing keyboard ring or taint the next Tab.
+    if (event.button !== 0) {
+      return;
+    }
     pointerDownRef.current = true;
-    event.currentTarget.dataset.focusOrigin = "pointer";
+    if (document.activeElement === event.currentTarget) {
+      event.currentTarget.dataset.focusOrigin = "pointer";
+    }
+    if (pointerResetTimerRef.current !== undefined) {
+      window.clearTimeout(pointerResetTimerRef.current);
+    }
+    // Focus from a primary pointerdown fires synchronously; clear the flag on
+    // the next turn so cancelled touches or drag-offs never stick across Tab.
+    pointerResetTimerRef.current = window.setTimeout(() => {
+      pointerDownRef.current = false;
+      pointerResetTimerRef.current = undefined;
+    }, 0);
   };
 
   const handleFocus = (event: { currentTarget: HTMLElement }): void => {
     event.currentTarget.dataset.focusOrigin = pointerDownRef.current
       ? "pointer"
       : "keyboard";
-    pointerDownRef.current = false;
+    clearPointerDown();
   };
 
   const handleBlur = (event: { currentTarget: HTMLElement }): void => {
     delete event.currentTarget.dataset.focusOrigin;
-    pointerDownRef.current = false;
+    clearPointerDown();
   };
 
   if (props.as === "span") {
@@ -89,6 +120,8 @@ export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
         aria-label={label}
         title={label}
         onPointerDown={handlePointerDown}
+        onPointerUp={clearPointerDown}
+        onPointerCancel={clearPointerDown}
         onFocus={handleFocus}
         onBlur={handleBlur}
         onClick={(event) => {
@@ -120,6 +153,8 @@ export function TranscriptCopyButton(props: TranscriptCopyButtonProps) {
       aria-label={label}
       title={label}
       onPointerDown={handlePointerDown}
+      onPointerUp={clearPointerDown}
+      onPointerCancel={clearPointerDown}
       onFocus={handleFocus}
       onBlur={handleBlur}
       onClick={activate}

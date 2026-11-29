@@ -1671,6 +1671,33 @@ describe("ThreadMarkdown", () => {
     expect(document.activeElement).not.toBe(inlineCopyButton);
   });
 
+  it("preserves keyboard focus origin after right-click or cancelled touch on copy controls", () => {
+    render(
+      <ThreadMarkdown
+        desktopApi={{ copyText: vi.fn(async () => undefined) }}
+        text={"Inspect `test/right-click-focus` carefully."}
+      />,
+    );
+
+    const inlineCopyButton = screen.getByRole("button", { name: "Copy inline code" });
+
+    // Right-clicking an unfocused control must not taint a subsequent Tab focus.
+    fireEvent.pointerDown(inlineCopyButton, { button: 2, pointerType: "mouse" });
+    inlineCopyButton.focus();
+    expect(inlineCopyButton).toHaveAttribute("data-focus-origin", "keyboard");
+
+    // Right-clicking an already keyboard-focused control keeps keyboard focus origin.
+    fireEvent.pointerDown(inlineCopyButton, { button: 2, pointerType: "mouse" });
+    expect(inlineCopyButton).toHaveAttribute("data-focus-origin", "keyboard");
+
+    // A cancelled touch gesture must clear pointer state before the next Tab focus.
+    inlineCopyButton.blur();
+    fireEvent.pointerDown(inlineCopyButton, { button: 0, pointerType: "touch" });
+    fireEvent.pointerCancel(inlineCopyButton, { pointerType: "touch" });
+    inlineCopyButton.focus();
+    expect(inlineCopyButton).toHaveAttribute("data-focus-origin", "keyboard");
+  });
+
   it("renders long fenced code blocks without expand controls", () => {
     const lines = Array.from({ length: 21 }, (_, index) => `line ${index + 1}`);
 

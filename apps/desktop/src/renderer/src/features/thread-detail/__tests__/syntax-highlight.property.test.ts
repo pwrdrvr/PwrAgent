@@ -185,12 +185,36 @@ describe("syntax-highlight", () => {
       crlfLines!.map((line) => line.map((token) => token.content).join("")).join("\n"),
     ).toBe("const a = 1;\nconst b = 2;");
 
-    // Over-long line separated only by CRLF still enforces MAX_SYNTAX_HIGHLIGHT_LINES.
+    // CRLF does not count `\r` toward MAX_SYNTAX_HIGHLIGHT_LINE_LENGTH.
+    const maxLineCrlf = `${"a".repeat(MAX_SYNTAX_HIGHLIGHT_LINE_LENGTH)}\r\nb`;
+    expect(isHighlightableCode(maxLineCrlf)).toBe(true);
+    expect(isHighlightableCode(`${"a".repeat(MAX_SYNTAX_HIGHLIGHT_LINE_LENGTH + 1)}\r\nb`)).toBe(
+      false,
+    );
+
+    // Over-long line counts separated by CRLF or bare CR both enforce MAX_SYNTAX_HIGHLIGHT_LINES.
     const crlfOverLineCap = Array.from(
       { length: MAX_SYNTAX_HIGHLIGHT_LINES + 1 },
       () => "x",
     ).join("\r\n");
     expect(isHighlightableCode(crlfOverLineCap)).toBe(false);
+
+    const bareCrAtLineCap = Array.from(
+      { length: MAX_SYNTAX_HIGHLIGHT_LINES },
+      () => "x",
+    ).join("\r");
+    expect(isHighlightableCode(bareCrAtLineCap)).toBe(true);
+    expect(isHighlightableCode(`${bareCrAtLineCap}\rx`)).toBe(false);
+
+    const bareCr = "const a = 1;\rconst b = 2;";
+    const bareCrLines = highlightCodeSync(bareCr, "typescript");
+    expect(bareCrLines).toBeDefined();
+    expect(
+      bareCrLines!.map((line) => line.map((token) => token.content).join("")).join("\n"),
+    ).toContain("const a = 1;");
+    expect(
+      bareCrLines!.map((line) => line.map((token) => token.content).join("")).join("\n"),
+    ).toContain("const b = 2;");
   });
 
   it("preserves exact text and emits only CSS-var colors across arbitrary snippets", async () => {

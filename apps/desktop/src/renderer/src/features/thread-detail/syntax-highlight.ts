@@ -324,7 +324,17 @@ export function isHighlightableCode(code: string): boolean {
   let lineCount = 1;
   let lineLength = 0;
   for (let index = 0; index < code.length; index += 1) {
-    if (code.charCodeAt(index) === 0x0a) {
+    const ch = code.charCodeAt(index);
+    if (ch === 0x0d) {
+      if (code.charCodeAt(index + 1) === 0x0a) {
+        continue;
+      }
+      lineCount += 1;
+      if (lineCount > MAX_SYNTAX_HIGHLIGHT_LINES) {
+        return false;
+      }
+      lineLength = 0;
+    } else if (ch === 0x0a) {
       lineCount += 1;
       if (lineCount > MAX_SYNTAX_HIGHLIGHT_LINES) {
         return false;

@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { splitGraphemes } from "@pwragent/shared/text-graphemes";
 import { hasLoneSurrogate } from "../../../../../../../../packages/shared/src/__tests__/display-text-arbitraries";
 import type { DiffRow } from "../../../../../shared/unified-diff";
@@ -291,30 +291,88 @@ describe("intraline-diff", () => {
     );
   });
 
-  it("scales linearly across 200, 400, and 800 paired rows without quadratic blowup", () => {
-    const buildPairedRows = (pairCount: number): DiffRow[] => {
+  it("scales linearly in deterministic work across 200, 400, and 800 interleaved and contiguous rows", () => {
+    const buildInterleavedRows = (pairCount: number): DiffRow[] => {
       const rows: DiffRow[] = [{ kind: "hunk", text: `@@ -1,${pairCount} +1,${pairCount} @@` }];
       for (let index = 0; index < pairCount; index += 1) {
         rows.push({
           kind: "removed",
           oldNumber: index + 1,
-          text: `const value_${index} = "قراءة مَرْحَبًا / old_${index}";`,
+          text: `const value_${String(index).padStart(4, "0")} = "قراءة مَرْحَبًا / old_${String(index).padStart(4, "0")}";`,
         });
         rows.push({
           kind: "added",
           newNumber: index + 1,
-          text: `const value_${index} = "قراءة مُرْحَبًا / new_${index}";`,
+          text: `const value_${String(index).padStart(4, "0")} = "قراءة مُرْحَبًا / new_${String(index).padStart(4, "0")}";`,
         });
       }
       return rows;
     };
 
-    for (const pairCount of [200, 400, 800]) {
-      const rows = buildPairedRows(pairCount);
-      const intralineMap = computeDiffIntralineMap(rows);
-      const splitRows = buildSplitDiffRows(rows, intralineMap);
-      expect(intralineMap.size).toBe(pairCount * 2);
-      expect(splitRows).toHaveLength(pairCount + 1);
+    const buildContiguousBlockRows = (pairCount: number): DiffRow[] => {
+      const rows: DiffRow[] = [{ kind: "hunk", text: `@@ -1,${pairCount} +1,${pairCount} @@` }];
+      for (let index = 0; index < pairCount; index += 1) {
+        rows.push({
+          kind: "removed",
+          oldNumber: index + 1,
+          text: `const block_${String(index).padStart(4, "0")} = "ברכה שָׁלוֹם / old_${String(index).padStart(4, "0")}";`,
+        });
+      }
+      for (let index = 0; index < pairCount; index += 1) {
+        rows.push({
+          kind: "added",
+          newNumber: index + 1,
+          text: `const block_${String(index).padStart(4, "0")} = "ברכה שֶׁלוֹם / new_${String(index).padStart(4, "0")}";`,
+        });
+      }
+      return rows;
+    };
+
+    const measureWork = (rows: readonly DiffRow[]) => {
+      let segmentCalls = 0;
+      let segmentedChars = 0;
+      const originalSegment = Intl.Segmenter.prototype.segment;
+      const spy = vi.spyOn(Intl.Segmenter.prototype, "segment").mockImplementation(function (
+        this: Intl.Segmenter,
+        input: string,
+      ) {
+        segmentCalls += 1;
+        segmentedChars += input.length;
+        return originalSegment.call(this, input);
+      });
+      try {
+        const intralineMap = computeDiffIntralineMap(rows);
+        const splitRows = buildSplitDiffRows(rows, intralineMap);
+        return {
+          segmentCalls,
+          segmentedChars,
+          intralineSize: intralineMap.size,
+          splitRowCount: splitRows.length,
+        };
+      } finally {
+        spy.mockRestore();
+      }
+    };
+
+    for (const buildRows of [buildInterleavedRows, buildContiguousBlockRows]) {
+      const m200 = measureWork(buildRows(200));
+      const m400 = measureWork(buildRows(400));
+      const m800 = measureWork(buildRows(800));
+
+      expect(m200.intralineSize).toBe(400);
+      expect(m400.intralineSize).toBe(800);
+      expect(m800.intralineSize).toBe(1600);
+      expect(m200.splitRowCount).toBe(201);
+      expect(m400.splitRowCount).toBe(401);
+      expect(m800.splitRowCount).toBe(801);
+
+      // Exact O(N) work scaling: doubling N doubles grapheme segmentation calls
+      // and scanned characters rather than growing quadratically (4x / 16x).
+      expect(m200.segmentCalls).toBe(400);
+      expect(m400.segmentCalls).toBe(m200.segmentCalls * 2);
+      expect(m800.segmentCalls).toBe(m200.segmentCalls * 4);
+      expect(m400.segmentedChars).toBe(m200.segmentedChars * 2);
+      expect(m800.segmentedChars).toBe(m200.segmentedChars * 4);
     }
   });
 });
