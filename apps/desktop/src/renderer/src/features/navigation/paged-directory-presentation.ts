@@ -182,7 +182,13 @@ export function buildPagedDirectoryPresentation(params: {
   const directorySettledThreadCount = directorySettledRootCount > 0
     ? params.directory.settledThreadCount ?? directorySettledRootCount : 0;
   const directorySnoozedRootCount = params.directory.snoozedRootCount ?? 0;
-  const liveSnoozedCandidates = [...snoozedRoots, ...roots].filter((thread) => isThreadSnoozed(thread, now));
+  const liveSnoozedByKey = new Map<string, NavigationThreadSummary>();
+  for (const thread of [...snoozedRoots, ...roots]) {
+    if (!isThreadSnoozed(thread, now)) continue;
+    const key = threadSummaryIdentityKey(thread);
+    if (!liveSnoozedByKey.has(key)) liveSnoozedByKey.set(key, thread);
+  }
+  const liveSnoozedCandidates = [...liveSnoozedByKey.values()];
   const snoozedPageLoaded = params.resources.has(`directory-snoozed:${params.directory.key}`);
   const directorySnoozedThreadCount = directorySnoozedRootCount > 0
     ? (snoozedPageLoaded && liveSnoozedCandidates.length === 0 && snoozedRoots.length > 0
@@ -208,9 +214,11 @@ export function buildPagedDirectoryPresentation(params: {
     }
   }
   const directoryPinnedThreads = roots.filter((thread) => isPinnedThread(thread) && !isThreadSnoozed(thread, now));
-  // A pinned thread that woke since the last read restores its pinned slot immediately.
+  // A pinned root that woke since the last read restores its pinned slot immediately.
+  // Exclude detached sub-threads (`parentThreadId !== undefined`) so waking
+  // sub-threads return to their parent tray rather than promoting to roots.
   for (const wokePin of snoozedRoots) {
-    if (!isPinnedThread(wokePin) || isThreadSnoozed(wokePin, now)) continue;
+    if (wokePin.parentThreadId !== undefined || !isPinnedThread(wokePin) || isThreadSnoozed(wokePin, now)) continue;
     if (directoryPinnedThreads.some((thread) => threadSummaryIdentityKey(thread) === threadSummaryIdentityKey(wokePin))) continue;
     const before = directoryPinnedThreads.findIndex((thread) => comparePinnedThreads(wokePin, thread) < 0);
     directoryPinnedThreads.splice(before < 0 ? directoryPinnedThreads.length : before, 0, wokePin);
@@ -238,10 +246,18 @@ export function buildPagedDirectoryPresentation(params: {
       && params.directory.unpinnedRootCount
         - (params.directory.settledUnpinnedRootCount ?? directorySettledRootCount)
         - snoozedUnpinnedRootCount <= 0);
-  const wokenUnpinned = snoozedRoots.filter((thread) => !isPinnedThread(thread) && !isSettledThread(thread) && !isThreadSnoozed(thread, now));
+  const unpinnedBase = roots.filter((thread) => !isPinnedThread(thread) && !isSettledThread(thread) && !isThreadSnoozed(thread, now));
+  const unpinnedKeys = new Set(unpinnedBase.map(threadSummaryIdentityKey));
+  const wokenUnpinned = snoozedRoots.filter((thread) =>
+    thread.parentThreadId === undefined
+    && !isPinnedThread(thread)
+    && !isSettledThread(thread)
+    && !isThreadSnoozed(thread, now)
+    && !unpinnedKeys.has(threadSummaryIdentityKey(thread)),
+  );
   const unpinnedThreads = directoryThreadsCollapsed
     ? []
-    : [...roots.filter((thread) => !isPinnedThread(thread) && !isSettledThread(thread) && !isThreadSnoozed(thread, now)), ...wokenUnpinned];
+    : [...unpinnedBase, ...wokenUnpinned];
   const snoozedCollapsed = directorySnoozedThreadCount === 0 || params.directory.snoozedCollapsed !== false;
   const snoozedThreads = snoozedCollapsed ? [] : liveSnoozedCandidates;
   const settledCollapsed = directorySettledRootCount === 0 || params.directory.settledCollapsed !== false;

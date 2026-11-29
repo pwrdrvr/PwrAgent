@@ -166,4 +166,34 @@ describe("Single renderer snooze wake clock", () => {
     expect(fake.activeCount()).toBe(0);
     unmount();
   });
+
+  // Finding #1: clockNow catches up when new snoozes arrive hours later or on visibility resume before wake.
+  it("advances clockNow when wakeTimestamps changes after idle time and on visibility resume before wake", () => {
+    const fake = createFakeTimerHost(1_000);
+    const onWake = vi.fn();
+    const { result, rerender, unmount } = renderHook(
+      ({ wakeTimestamps }: { wakeTimestamps: readonly number[] }) =>
+        useSnoozeWakeClock({ wakeTimestamps, onWake, host: fake.host }),
+      { initialProps: { wakeTimestamps: [] as readonly number[] } },
+    );
+    expect(result.current).toBe(1_000);
+    expect(fake.activeCount()).toBe(0);
+
+    // Two hours pass with no snoozed threads, then a new thread is snoozed for 1 hour ahead.
+    act(() => {
+      fake.advanceTo(7_201_000);
+    });
+    rerender({ wakeTimestamps: [10_801_000] });
+    expect(result.current).toBe(7_201_000);
+    expect(onWake).not.toHaveBeenCalled();
+    expect(fake.activeCount()).toBe(1);
+
+    // Visibility resumes 30 minutes later (still before wake): clockNow advances without firing onWake.
+    act(() => {
+      fake.triggerVisibility(9_001_000);
+    });
+    expect(result.current).toBe(9_001_000);
+    expect(onWake).not.toHaveBeenCalled();
+    unmount();
+  });
 });

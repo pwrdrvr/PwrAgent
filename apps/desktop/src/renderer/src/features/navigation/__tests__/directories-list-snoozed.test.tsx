@@ -183,80 +183,88 @@ describe("Snoozed section in DirectoriesList", () => {
 
 describe("Snooze context menu and custom time dialog in Sidebar", () => {
   it("opens Snooze ▸ presets, triggers snooze, supports Custom time…, and gates remote peers without thread_settle_snooze", async () => {
-    const fixture = buildLargeDirectoryFixture({
-      pinnedThreadsPerDirectory: 1,
-      unpinnedThreadsPerDirectory: 1,
-      directoryThreadsCollapsed: false,
-    });
-    const localThread = fixture.threads[0]!;
-    const remoteUnsupported = fixture.threads[1]!;
-    remoteUnsupported.federation = {
-      ref: {
-        backend: remoteUnsupported.source,
-        threadId: remoteUnsupported.id,
-        target: { scope: "remote", instanceId: "older-peer" },
-      },
-      instanceLabel: "Older Peer",
-      peerStatus: "connected",
-      capabilities: ["thread_navigation"],
-    };
-    const onSetThreadSnooze = vi.fn(async () => ({
-      backend: localThread.source,
-      threadId: localThread.id,
-      snoozedUntil: WAKE_SOON,
-      snoozedAt: BASE_NOW,
-    }));
+    vi.useFakeTimers();
+    vi.setSystemTime(BASE_NOW);
+    try {
+      const fixture = buildLargeDirectoryFixture({
+        pinnedThreadsPerDirectory: 1,
+        unpinnedThreadsPerDirectory: 1,
+        directoryThreadsCollapsed: false,
+      });
+      const localThread = fixture.threads[0]!;
+      const remoteUnsupported = fixture.threads[1]!;
+      remoteUnsupported.federation = {
+        ref: {
+          backend: remoteUnsupported.source,
+          threadId: remoteUnsupported.id,
+          target: { scope: "remote", instanceId: "older-peer" },
+        },
+        instanceLabel: "Older Peer",
+        peerStatus: "connected",
+        capabilities: ["thread_navigation"],
+      };
+      const onSetThreadSnooze = vi.fn(async () => ({
+        backend: localThread.source,
+        threadId: localThread.id,
+        snoozedUntil: WAKE_SOON,
+        snoozedAt: BASE_NOW,
+      }));
 
-    render(
-      <Sidebar
-        backends={[]}
-        browseMode="directories"
-        directories={fixture.directories}
-        loading={false}
-        selectedItemKey={buildThreadIdentityKey(localThread.source, localThread.id)}
-        snoozeClockNow={BASE_NOW}
-        threads={fixture.threads}
-        onBrowseModeChange={() => undefined}
-        onCreateThread={async () => undefined}
-        onOpenLaunchpad={async () => undefined}
-        onSelectThread={() => undefined}
-        onSetThreadSnooze={onSetThreadSnooze}
-      />,
-    );
+      // Pass a stale `snoozeClockNow` (2 hours behind Date.now()) to verify that
+      // menu presets and Custom time… always use live Date.now().
+      render(
+        <Sidebar
+          backends={[]}
+          browseMode="directories"
+          directories={fixture.directories}
+          loading={false}
+          selectedItemKey={buildThreadIdentityKey(localThread.source, localThread.id)}
+          snoozeClockNow={BASE_NOW - 2 * 60 * 60 * 1000}
+          threads={fixture.threads}
+          onBrowseModeChange={() => undefined}
+          onCreateThread={async () => undefined}
+          onOpenLaunchpad={async () => undefined}
+          onSelectThread={() => undefined}
+          onSetThreadSnooze={onSetThreadSnooze}
+        />,
+      );
 
-    // Open row context menu on localThread -> shows Snooze cascade.
-    const localRow = screen.getByRole("button", { name: /thread 1/i });
-    fireEvent.contextMenu(localRow);
-    const snoozeRow = screen.getByRole("menuitem", { name: "Snooze" });
-    fireEvent.click(snoozeRow);
-    expect(screen.getByRole("menuitem", { name: /In 1 hour/i })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: /Tomorrow morning/i })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: /Next week/i })).toBeInTheDocument();
+      // Open row context menu on localThread -> shows Snooze cascade.
+      const localRow = screen.getByRole("button", { name: /thread 1/i });
+      fireEvent.contextMenu(localRow);
+      const snoozeRow = screen.getByRole("menuitem", { name: "Snooze" });
+      fireEvent.click(snoozeRow);
+      expect(screen.getByRole("menuitem", { name: /In 1 hour/i })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: /Tomorrow morning/i })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: /Next week/i })).toBeInTheDocument();
 
-    // Open Custom time… dialog and verify past-time rejection + future submission.
-    fireEvent.click(screen.getByRole("menuitem", { name: "Custom time…" }));
-    expect(screen.getByRole("dialog")).toBeInTheDocument();
-    fireEvent.change(screen.getByLabelText("Wake date"), { target: { value: "2026-05-14" } });
-    fireEvent.change(screen.getByLabelText("Wake time"), { target: { value: "09:00" } });
-    fireEvent.click(screen.getByRole("button", { name: "Snooze" }));
-    expect(screen.getByRole("alert")).toHaveTextContent("Choose a time in the future.");
-    expect(onSetThreadSnooze).not.toHaveBeenCalled();
-
-    fireEvent.change(screen.getByLabelText("Wake date"), { target: { value: "2026-05-16" } });
-    fireEvent.change(screen.getByLabelText("Wake time"), { target: { value: "09:30" } });
-    await act(async () => {
+      // Open Custom time… dialog and verify past-time rejection + future submission against live Date.now().
+      fireEvent.click(screen.getByRole("menuitem", { name: "Custom time…" }));
+      expect(screen.getByRole("dialog")).toBeInTheDocument();
+      fireEvent.change(screen.getByLabelText("Wake date"), { target: { value: "2026-05-14" } });
+      fireEvent.change(screen.getByLabelText("Wake time"), { target: { value: "09:00" } });
       fireEvent.click(screen.getByRole("button", { name: "Snooze" }));
-    });
-    expect(onSetThreadSnooze).toHaveBeenCalledWith(
-      expect.objectContaining({ id: localThread.id }),
-      new Date("2026-05-16T09:30").getTime(),
-      undefined,
-    );
+      expect(screen.getByRole("alert")).toHaveTextContent("Choose a time in the future.");
+      expect(onSetThreadSnooze).not.toHaveBeenCalled();
 
-    // Peer without thread_settle_snooze capability does NOT offer Snooze.
-    expect(THREAD_SNOOZE_FEDERATION_CAPABILITY).toBe("thread_settle_snooze");
-    const remoteRow = screen.getByRole("button", { name: /thread 2/i });
-    fireEvent.contextMenu(remoteRow);
-    expect(screen.queryByRole("menuitem", { name: "Snooze" })).toBeNull();
+      fireEvent.change(screen.getByLabelText("Wake date"), { target: { value: "2026-05-16" } });
+      fireEvent.change(screen.getByLabelText("Wake time"), { target: { value: "09:30" } });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Snooze" }));
+      });
+      expect(onSetThreadSnooze).toHaveBeenCalledWith(
+        expect.objectContaining({ id: localThread.id }),
+        new Date("2026-05-16T09:30").getTime(),
+        undefined,
+      );
+
+      // Peer without thread_settle_snooze capability does NOT offer Snooze.
+      expect(THREAD_SNOOZE_FEDERATION_CAPABILITY).toBe("thread_settle_snooze");
+      const remoteRow = screen.getByRole("button", { name: /thread 2/i });
+      fireEvent.contextMenu(remoteRow);
+      expect(screen.queryByRole("menuitem", { name: "Snooze" })).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

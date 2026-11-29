@@ -4596,7 +4596,10 @@ function SidebarContent(props: SidebarProps) {
         {federationLabel ? null : props.footerStatus}
 
         {(function renderThreadContextMenu() {
-          const menuSnoozeNow = props.snoozeClockNow ?? Date.now();
+          // Always compute menu presets against live wall-clock time when the
+          // menu renders rather than `snoozeClockNow`, which only ticks on
+          // snooze wake transitions.
+          const menuSnoozeNow = Date.now();
           const settleFromContextMenu = (thread: NavigationThreadSummary): void => {
             setContextMenu(undefined);
             void revealHoverStableSnapshot(() => props.onSetThreadSettled?.(thread, thread.settledAt === undefined));
@@ -5832,7 +5835,6 @@ function SidebarContent(props: SidebarProps) {
 
         <SidebarSnoozeCustomDialog
           targets={snoozeCustomTargets}
-          now={snoozeClockNow}
           returnFocus={contextMenuOpenerRef}
           onSetThreadSnooze={props.onSetThreadSnooze}
           revealChange={revealHoverStableSnapshot}

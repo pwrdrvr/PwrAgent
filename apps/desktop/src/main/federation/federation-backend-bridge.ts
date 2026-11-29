@@ -2040,9 +2040,7 @@ export function registerFederationBackendHandlers(params: {
     FEDERATION_BACKEND_METHODS.steerTurn,
     async (envelope) => {
       const request = envelope.params as SteerTurnRequest;
-      const response = request.fallback
-        ? await params.backend.steerTurn(request, "federation")
-        : await params.backend.steerTurn(request);
+      const response = await params.backend.steerTurn(request, "federation");
       turnInputAccepted(envelope.sourceInstanceId, { backend: response.backend, threadId: response.threadId },
         steerInputOutcome(response));
       return response;

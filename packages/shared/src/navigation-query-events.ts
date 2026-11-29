@@ -68,6 +68,9 @@ export function navigationQueryEventRequiresRefresh(method: string, params?: unk
     && "navigationContinuous" in params && params.navigationContinuous === true) return false;
   if (method === "thread/subAgents/updated" && params && typeof params === "object"
     && "navigationChanged" in params && params.navigationChanged === false) return false;
+  if (method === "thread/operatorRequests/changed") {
+    return Boolean(params && typeof params === "object" && (params as { reason?: unknown }).reason === "questions");
+  }
   return ROW_CHANGE_METHODS.has(method) || method.endsWith("/requestApproval");
 }
 
@@ -93,7 +96,7 @@ export function navigationPullRequestKeysMayMatch(left: string, right: string): 
 // discovery coverage even when the new child's identity is not subscribed yet.
 const THREAD_ROW_ONLY_METHODS = new Set([
   NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD,
-  "thread/dependencies/updated", "thread/scheduledAction/updated",
+  "thread/dependencies/updated", "thread/scheduledAction/updated", "thread/operatorRequests/changed",
   "thread/status/changed", "thread/name/updated", "navigation/thread/seen",
   "thread/pullRequests/updated", "pullRequest/status/updated", "thread/reactions/updated", "thread/lock/updated", "thread/agent/updated",
   "thread/modelSettings/updated", "thread/executionMode/updated", "thread/executionMode/queued",

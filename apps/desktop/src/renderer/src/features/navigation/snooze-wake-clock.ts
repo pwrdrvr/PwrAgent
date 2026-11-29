@@ -69,6 +69,15 @@ export function useSnoozeWakeClock(params: {
   );
   const nextWakeAt = schedule?.wakeAt;
 
+  // Keep `clockNow` fresh whenever the tracked snooze set changes (e.g. a new
+  // snooze is added hours after mount) so relative wake labels and wake
+  // scheduling do not lag behind wall-clock time.
+  useEffect(() => {
+    if (params.wakeTimestamps.length === 0) return;
+    const now = host.now();
+    setClockNow((prev) => (now > prev ? now : prev));
+  }, [host, params.wakeTimestamps]);
+
   useEffect(() => {
     if (nextWakeAt === undefined) return;
     const now = host.now();
@@ -87,8 +96,8 @@ export function useSnoozeWakeClock(params: {
     }, delayMs);
     const unsubscribeVisibility = host.subscribeVisibility?.(() => {
       const resumedAt = host.now();
+      setClockNow((prev) => (resumedAt > prev ? resumedAt : prev));
       if (resumedAt >= nextWakeAt) {
-        setClockNow(resumedAt);
         onWakeRef.current?.(resumedAt);
       }
     });

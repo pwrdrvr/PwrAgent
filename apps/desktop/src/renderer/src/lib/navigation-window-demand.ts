@@ -1,4 +1,5 @@
 import { NAVIGATION_QUERY_MAX_PAGE_ROWS } from "@pwragent/shared/contracts/navigation";
+import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import type {
   NavigationAttentionScope,
@@ -152,6 +153,7 @@ export function buildNavigationWindowDemand(params: {
           kind: "directory",
           directoryKey: directory.key,
           snoozed: "only",
+          ...(hasSettled ? { settled: "exclude" as const } : {}),
         }));
       }
       if (hasSettled && directorySettledOpen(directory, params.settledExpandedByKey)) {
@@ -238,6 +240,7 @@ export function visibleDisclosedNavigationParents(params: {
   disclosedParents: readonly NavigationIdentity[];
   selectionAncestry?: import("@pwragent/shared/contracts/navigation").NavigationQueryPage | null;
   directoryKeysByParent?: Map<string, string>;
+  now?: number;
 }): NavigationIdentity[] {
   const candidates = new Map(params.disclosedParents.map((ref) => [navigationIdentityKey(ref), ref]));
   const visible = new Map<string, NavigationIdentity>();
@@ -255,12 +258,16 @@ export function visibleDisclosedNavigationParents(params: {
   const selected = params.selectionAncestry !== undefined ? params.selectionAncestry
     : params.pages.get("selected-viewer-mount") ?? params.pages.get("selected-context");
   const selectedRoot = selected?.entries.find((entry) => entry.placement.kind === "root");
+  const now = params.now ?? Date.now();
+  const selectedRootSnoozed = selectedRoot !== undefined
+    && selectedRoot.row.settledAt === undefined
+    && isThreadSnoozed(selectedRoot.row, now);
   if (selectedRoot && selected?.selectionDirectory
     && pending.some(({ id }) => id === `directory-pins:${selected.selectionDirectory!.key}`)
-    && ((selectedRoot.row.pinnedRank !== undefined && selectedRoot.row.snoozedUntil === undefined)
+    && ((selectedRoot.row.pinnedRank !== undefined && !selectedRootSnoozed)
       || (selectedRoot.row.settledAt !== undefined
         ? !pending.some(({ id }) => id === `directory-settled:${selected.selectionDirectory!.key}`)
-        : selectedRoot.row.snoozedUntil !== undefined
+        : selectedRootSnoozed
           ? !pending.some(({ id }) => id === `directory-snoozed:${selected.selectionDirectory!.key}`)
           : !pending.some(({ id }) => id === `directory:${selected.selectionDirectory!.key}`)))) {
     const key = navigationIdentityKey(selectedRoot.row.ref);

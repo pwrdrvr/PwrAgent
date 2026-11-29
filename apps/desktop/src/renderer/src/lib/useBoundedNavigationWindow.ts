@@ -9,6 +9,7 @@ import type {
   NavigationQueryAnchor,
   NavigationQueryPage,
 } from "@pwragent/shared/contracts/navigation";
+import { isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import type { DesktopApi } from "./desktop-api";
 import { federationTargetsEqual } from "./federated-thread-events";
 import { addVisibleMountedOwnerDemand, buildNavigationWindowDemand, visibleDisclosedNavigationParents } from "./navigation-window-demand";
@@ -235,24 +236,28 @@ export function useBoundedNavigationWindow(params: Demand & {
       if (!state.resources.has(id)) selectedRangeCheckedRef.current.delete(id);
     }
     if (params.browseMode !== "directories" || !params.selectedRef || !selectedRoot) return;
-    // Exact selection supplies an off-page pin for presentation independently.
+    const now = Date.now();
+    const settled = selectedRoot.row.settledAt !== undefined;
+    const snoozed = !settled && isThreadSnoozed(selectedRoot.row, now);
+    // Exact selection supplies an off-page active pin for presentation independently.
     // Seeking its append rank would replace the visible pins with a tail page.
-    if (selectedRoot.row.pinnedRank) return;
+    // A snoozed pinned root lives in `directory-snoozed:<key>`, not pins.
+    if (selectedRoot.row.pinnedRank && !snoozed) return;
     const selection = navigationIdentityKey(params.selectedRef);
     const rootKey = navigationIdentityKey(selectedRoot.row.ref);
-    const settled = selectedRoot.row.settledAt !== undefined;
     for (const directoryKey of selectedDirectoryKeys ?? []) {
-      const id = `${settled ? "directory-settled" : "directory"}:${directoryKey}`;
+      const id = `${settled ? "directory-settled" : snoozed ? "directory-snoozed" : "directory"}:${directoryKey}`;
       const resource = state.resources.get(id);
       const query = resource?.state.request.query;
       const page = resource?.state.page;
       if (!page || resource?.loading || resource?.state.error || page.coverage.state !== "complete"
         || query?.kind !== "directory" || query.roots === "pinned"
-        || (query.settled === "only") !== settled) continue;
-      const checked = JSON.stringify([selection, rootKey, query.roots, query.settled ?? null]);
+        || (query.settled === "only") !== settled
+        || (query.snoozed === "only") !== snoozed) continue;
+      const checked = JSON.stringify([selection, rootKey, query.roots, query.settled ?? null, query.snoozed ?? null]);
       if (selectedRangeCheckedRef.current.get(id) === checked) continue;
       selectedRangeCheckedRef.current.set(id, checked);
-      // Seek only within the selected section; the other section retains its page.
+      // Seek only within the selected section; the other sections retain their pages.
       // Seek only when an exact restored/selected ancestor is outside it.
       if (!page.entries.some((entry) => navigationIdentityKey(entry.row.ref) === rootKey)) {
         void controller.rebaseline(id, { kind: "thread", ref: selectedRoot.row.ref });

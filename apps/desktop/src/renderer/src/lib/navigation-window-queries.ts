@@ -42,7 +42,8 @@ import {
 const OWNER_ROW_CHANGES = new Set([
   "thread/started", "thread/archived", "thread/unarchived", "thread/deleted", "thread/parent/set", "thread/parent/cleared",
   "thread/pin/added", "thread/pin/removed", "thread/pin/reordered", "thread/subthreadsCollapsed/updated", "thread/subthreadOrder/updated",
-  "thread/settled/updated", "thread/status/changed", "thread/subAgents/updated", "thread/name/updated", "thread/modelSettings/updated",
+  "thread/settled/updated", "thread/snooze/updated", "thread/operatorRequests/changed",
+  "thread/status/changed", "thread/subAgents/updated", "thread/name/updated", "thread/modelSettings/updated",
   "thread/backgroundTasks/updated", "thread/turnQueue/updated", "navigation/thread/seen", "federation/peerStatus/changed",
   "turn/started", "turn/completed", "turn/failed", "turn/cancelled", "navigation/directoryGitStatus/updated",
   "navigation/threadDirectories/updated",
@@ -1022,13 +1023,15 @@ export class NavigationWindowQueries {
     const viewerPin = method === "navigation/remoteThreadPins/changed";
     const pinned = viewerPin ? params.pinned : method === "thread/pin/added" ? true
       : method === "thread/pin/removed" ? false : undefined;
-    // Settle moves a row between Settled and the rest the same way. A row in
-    // a page split by Settle is there because of its settle state, so a
-    // change in either direction takes it out: no direction is needed, which
-    // a peer's invalidation does not carry.
+    // Settle and Snooze move a row between their sections and the rest the
+    // same way. A row in a page split by Settle or Snooze is there because of
+    // that state, so a change in either direction takes it out: no direction
+    // is needed, which a peer's invalidation does not carry.
     const settledChange = method === "thread/settled/updated";
+    const snoozedChange = method === "thread/snooze/updated";
     const leaves = pinned !== undefined ? request.query.roots === (pinned ? "unpinned" : "pinned")
-      : settledChange && request.query.settled !== undefined;
+      : (settledChange && request.query.settled !== undefined)
+        || (snoozedChange && request.query.snoozed !== undefined);
     if (!leaves || !params.threadId) return false;
     // Owner pins never change a mounted thread's viewer-owned rank.
     if (!federationTargetsEqual(request.federationTarget, event.federationTarget)
@@ -1036,10 +1039,10 @@ export class NavigationWindowQueries {
     const ref = { backend: event.backend, threadId: params.threadId,
       ownerInstanceId: viewerPin ? params.instanceId
         : event.federationTarget?.scope === "remote" ? event.federationTarget.instanceId : undefined };
-    const settledIds = settledChange && Array.isArray(params.threadIds)
+    const batchedIds = (settledChange || snoozedChange) && Array.isArray(params.threadIds)
       ? params.threadIds.filter((threadId): threadId is string => typeof threadId === "string") : [];
     const moved = viewerPin && params.anchorChanges?.length ? params.anchorChanges
-      : settledIds.length ? settledIds.map((threadId) => ({ ...ref, threadId })) : [ref];
+      : batchedIds.length ? batchedIds.map((threadId) => ({ ...ref, threadId })) : [ref];
     const moves = (ref: NavigationIdentity) => moved.some((changed) => navigationIdentitiesEqual(changed, ref));
     if (!moves(anchor.ref)) return false;
     const entries = page?.entries ?? [];

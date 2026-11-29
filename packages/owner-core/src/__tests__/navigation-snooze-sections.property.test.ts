@@ -316,4 +316,40 @@ describe("Snoozed sections and pin restoration in owner-core projection", () => 
     const attentionIds = entries(snapshot, { kind: "lens", lens: "attention" }).map((entry) => entry.row.id).sort();
     expect(attentionIds).toEqual(["snoozed-approval", "snoozed-failed", "snoozed-question"]);
   });
+
+  // Finding #10: a snoozed parent with a settled child must report settledChildCount even on snoozed-only queries.
+  it("reports settledChildCount on snoozed parents queried with snoozed: only", () => {
+    const parent: NavigationThreadSummary = {
+      id: "snoozed-parent",
+      source: "codex",
+      title: "Snoozed parent",
+      titleSource: "derived",
+      createdAt: 1,
+      updatedAt: 500,
+      threadStatus: "idle",
+      snoozedAt: 100,
+      snoozedUntil: 2_000,
+      linkedDirectories: [{ id: "repo", kind: "local", label: "repo", path: "/repo" }],
+      inbox: { inInbox: false },
+    };
+    const settledChild: NavigationThreadSummary = {
+      id: "settled-child",
+      source: "codex",
+      title: "Settled child",
+      titleSource: "derived",
+      createdAt: 2,
+      updatedAt: 500,
+      threadStatus: "idle",
+      parentThreadId: "snoozed-parent",
+      settledAt: 200,
+      linkedDirectories: [{ id: "repo", kind: "local", label: "repo", path: "/repo" }],
+      inbox: { inInbox: false },
+    };
+    const snapshot = makeSnapshot([parent, settledChild], 1_000);
+    const snoozedOnly = entries(snapshot, { kind: "directory", directoryKey: "directory:/repo", snoozed: "only" });
+    expect(snoozedOnly).toHaveLength(1);
+    expect(snoozedOnly[0]!.row.id).toBe("snoozed-parent");
+    expect(snoozedOnly[0]!.row.ordinaryChildCount).toBe(1);
+    expect(snoozedOnly[0]!.row.settledChildCount).toBe(1);
+  });
 });

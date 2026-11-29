@@ -769,3 +769,64 @@ it("seeks an off-page selected settled root only inside an open Settled section 
     unmount();
   }
 });
+
+it.each([false, true] as const)(
+  "seeks an off-page selected snoozed root (pinned=%s) only inside an open Snoozed section and never rebaselines Unpinned",
+  async (pinned) => {
+    const fixture = api();
+    const futureWake = Date.now() + 60_000;
+    const dir: NavigationDirectoryRow = {
+      ...directory, snoozedRootCount: 30, snoozedThreadCount: 30, snoozedCollapsed: true,
+    };
+    const selectedRef = { backend: "codex" as const, threadId: "snoozed-25" };
+    const makeSnoozed = (index: number): NavigationRow => ({
+      id: `snoozed-${index}`, source: "codex", ref: { backend: "codex", threadId: `snoozed-${index}` },
+      title: `Snoozed ${index}`, titleSource: "explicit", rowRevision: `sn-${index}`, linkedDirectories: [],
+      inbox: { inInbox: false }, ordinaryChildCount: 0, nativeSubAgentGroupPresent: false,
+      queueCount: 0, queueState: "unknown", snoozedAt: 1_000, snoozedUntil: futureWake + index,
+      ...(pinned && index === 25 ? { pinnedRank: "a" } : {}),
+    });
+    const unpinnedRow: NavigationRow = {
+      id: "unpinned-0", source: "codex", ref: { backend: "codex", threadId: "unpinned-0" },
+      title: "Unpinned 0", titleSource: "explicit", rowRevision: "u-0", linkedDirectories: [],
+      inbox: { inInbox: false }, ordinaryChildCount: 0, nativeSubAgentGroupPresent: false,
+      queueCount: 0, queueState: "unknown",
+    };
+    fixture.read.mockImplementation(async (request) => {
+      if (request.query.kind === "directory-index") return page({ directories: [dir] });
+      if (request.query.kind === "exact") {
+        return page({ selectionDirectory: dir, entries: [{ row: makeSnoozed(25), placement: { kind: "root" }, orderKey: "selected" }] });
+      }
+      if (request.query.kind === "directory" && request.query.roots === "pinned") return page({ selectionDirectory: dir });
+      if (request.query.kind === "directory" && request.query.snoozed === "only") {
+        const offset = request.anchor?.kind === "thread" ? Number(request.anchor.ref.threadId.slice("snoozed-".length)) : 0;
+        return page({ selectionDirectory: dir, complete: false, nextCursor: String(offset + 10), ...(offset ? { rangeStart: offset } : {}),
+          entries: Array.from({ length: 10 }, (_, i) => ({ row: makeSnoozed(offset + i), placement: { kind: "root" as const }, orderKey: String(offset + i) })) });
+      }
+      return page({ selectionDirectory: dir, entries: [{ row: unpinnedRow, placement: { kind: "root" }, orderKey: "0" }] });
+    });
+    const { result, rerender, unmount } = renderHook(
+      ({ snoozedOpen }: { snoozedOpen: boolean }) => useBoundedNavigationWindow({
+        ...base, desktopApi: fixture.desktopApi,
+        expandedByKey: { [dir.key]: true },
+        unpinnedExpandedByKey: { [dir.key]: true },
+        snoozedExpandedByKey: { [dir.key]: snoozedOpen },
+        selectedRef, selectedDirectoryKeys: [dir.key],
+      }),
+      { initialProps: { snoozedOpen: false } },
+    );
+    try {
+      await waitFor(() => expect(result.current.presentationReady).toBe(true));
+      const unpinnedReads = () => fixture.read.mock.calls.map(([request]) => request)
+        .filter((request) => request.query.kind === "directory" && request.query.roots === "unpinned" && request.query.snoozed !== "only");
+      expect(unpinnedReads().every((request) => request.anchor === undefined)).toBe(true);
+      expect(fixture.read.mock.calls.some(([request]) => request.query.kind === "directory" && request.query.snoozed === "only")).toBe(false);
+
+      rerender({ snoozedOpen: true });
+      await waitFor(() => expect(result.current.resources.get(`directory-snoozed:${dir.key}`)?.state.page?.entries[0]?.row.id).toBe("snoozed-25"));
+      expect(unpinnedReads().every((request) => request.anchor === undefined)).toBe(true);
+    } finally {
+      unmount();
+    }
+  },
+);

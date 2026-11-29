@@ -367,7 +367,8 @@ function patchDirectoryActivity(source: NavigationDirectorySummary[], changes: R
  * plus checkout and workspace membership that needs its own projection. */
 export function replaceNavigationQueryMember(index: NavigationQueryIndex, member: NavigationThreadSummary,
   removedAt: number | undefined, directory: { position: number; row: NavigationDirectorySummary } | undefined,
-  inputRequestThreadKeys: ReadonlySet<string>, observedAt: number): NavigationQueryIndex {
+  inputRequestThreadKeys: ReadonlySet<string>, observedAt: number,
+  openQuestionThreadKeys?: ReadonlySet<string>): NavigationQueryIndex {
   const previous = snapshots.get(index);
   const projection = previous?.acceleration.projection;
   const threads = index.threads.slice();
@@ -375,21 +376,38 @@ export function replaceNavigationQueryMember(index: NavigationQueryIndex, member
   if (added) threads.push(member);
   else threads.splice(removedAt, 1);
   const directories = directory ? patchSnapshotCollection(index.directories, new Map([[directory.position, directory.row]])) : index.directories;
+  const nextQuestionKeysInput = openQuestionThreadKeys ?? index.openQuestionThreadKeys;
   if (!previous || !projection || !certifiedCollections.has(index.threads) || !certifiedCollections.has(directories)) {
-    return createNavigationQuerySnapshot({ ...index, threads, directories, inputRequestThreadKeys, observedAt }, undefined, undefined, index);
+    return createNavigationQuerySnapshot({
+      ...index, threads, directories, inputRequestThreadKeys,
+      ...(nextQuestionKeysInput !== undefined ? { openQuestionThreadKeys: nextQuestionKeysInput } : {}),
+      observedAt,
+    }, undefined, undefined, index);
   }
   let row = added ? member : index.threads[removedAt]!;
   if (added) {
     row = structuredClone(member);
-    if (!freezeSnapshot(row)) return createNavigationQuerySnapshot({ ...index, threads, directories, inputRequestThreadKeys, observedAt });
+    if (!freezeSnapshot(row)) {
+      return createNavigationQuerySnapshot({
+        ...index, threads, directories, inputRequestThreadKeys,
+        ...(nextQuestionKeysInput !== undefined ? { openQuestionThreadKeys: nextQuestionKeysInput } : {}),
+        observedAt,
+      });
+    }
     certifiedRows.add(row);
     threads[threads.length - 1] = row;
   }
   certifiedCollections.add(Object.freeze(threads));
   const counts = { ...(previous.counts ?? countsForThreads(index.threads, { index })) };
   const sameKeys = isDeepStrictEqual(inputRequestThreadKeys, new Set(index.inputRequestThreadKeys));
-  const next = Object.freeze({ ...index, threads, directories, observedAt,
-    inputRequestThreadKeys: sameKeys ? index.inputRequestThreadKeys : detachSnapshotKeys(inputRequestThreadKeys) });
+  const sameQuestionKeys = openQuestionThreadKeys === undefined
+    || isDeepStrictEqual(openQuestionThreadKeys, new Set(index.openQuestionThreadKeys));
+  const nextQuestionKeys = sameQuestionKeys ? index.openQuestionThreadKeys : detachSnapshotKeys(openQuestionThreadKeys);
+  const next = Object.freeze({
+    ...index, threads, directories, observedAt,
+    inputRequestThreadKeys: sameKeys ? index.inputRequestThreadKeys : detachSnapshotKeys(inputRequestThreadKeys),
+    ...(nextQuestionKeys !== undefined ? { openQuestionThreadKeys: nextQuestionKeys } : {}),
+  });
 
   previous.acceleration.projection = undefined;
   previous.trays = undefined;
@@ -482,15 +500,19 @@ function adjustThreadCounts(
  * directory geometry. Cursor readers can still use every map in the older observation. */
 export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacements: ReadonlyMap<number, NavigationThreadSummary>,
   inputRequestThreadKeys: ReadonlySet<string>, observedAt: number,
-  directoryCounts: ReadonlyMap<number, NavigationDirectoryActivity>, evaluatedAt?: number): NavigationQueryIndex {
+  directoryCounts: ReadonlyMap<number, NavigationDirectoryActivity>, evaluatedAt?: number,
+  openQuestionThreadKeys?: ReadonlySet<string>): NavigationQueryIndex {
   const previous = snapshots.get(index);
   const prepared = previous?.acceleration.projection;
   const sameKeys = isDeepStrictEqual(inputRequestThreadKeys, new Set(index.inputRequestThreadKeys));
+  const sameQuestionKeys = openQuestionThreadKeys === undefined
+    || isDeepStrictEqual(openQuestionThreadKeys, new Set(index.openQuestionThreadKeys));
   const nextEvaluatedAt = evaluatedAt ?? index.evaluatedAt;
   const evaluatedAtAdvanced = nextEvaluatedAt !== undefined && nextEvaluatedAt !== index.evaluatedAt;
-  if (!replacements.size && !directoryCounts.size && sameKeys && !evaluatedAtAdvanced) return index;
+  if (!replacements.size && !directoryCounts.size && sameKeys && sameQuestionKeys && !evaluatedAtAdvanced) return index;
   const detached = patchSnapshotCollection(index.threads, replacements);
   const detachedDirectories = patchDirectoryActivity(index.directories, directoryCounts);
+  const nextQuestionKeysInput = openQuestionThreadKeys ?? index.openQuestionThreadKeys;
   if (!prepared || !previous || !certifiedCollections.has(detached) || !certifiedCollections.has(detachedDirectories)) {
     return createNavigationQuerySnapshot({
       ...index,
@@ -499,6 +521,7 @@ export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacem
       observedAt,
       evaluatedAt: nextEvaluatedAt,
       inputRequestThreadKeys,
+      ...(nextQuestionKeysInput !== undefined ? { openQuestionThreadKeys: nextQuestionKeysInput } : {}),
     });
   }
   // All aliases of the old immutable observation share this handle. Relinquish
@@ -510,11 +533,12 @@ export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacem
   let ownersChanged = false;
   let bytes = previous.bytes;
   let sameLensOrder = !evaluatedAtAdvanced;
-  let attentionRows = sameKeys && !evaluatedAtAdvanced && index.observedAt !== undefined && observedAt > index.observedAt
+  let attentionRows = sameKeys && sameQuestionKeys && !evaluatedAtAdvanced && index.observedAt !== undefined && observedAt > index.observedAt
     ? new Map<string, NavigationAttentionRowEdit>() : undefined;
   const counts = { ...(previous.counts ?? countsForThreads(index.threads, { index })) };
   const nextIndexKeys = sameKeys ? index.inputRequestThreadKeys : detachSnapshotKeys(inputRequestThreadKeys);
-  const nextCountContext = { evaluatedAt: nextEvaluatedAt, inputRequestThreadKeys: nextIndexKeys, openQuestionThreadKeys: index.openQuestionThreadKeys };
+  const nextQuestionKeys = sameQuestionKeys ? index.openQuestionThreadKeys : detachSnapshotKeys(openQuestionThreadKeys);
+  const nextCountContext = { evaluatedAt: nextEvaluatedAt, inputRequestThreadKeys: nextIndexKeys, openQuestionThreadKeys: nextQuestionKeys };
   for (const position of replacements.keys()) {
     const old = index.threads[position]!;
     const row = detached[position]!;
@@ -534,11 +558,15 @@ export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacem
     bytes += adjustThreadCounts(counts, projection, old, -1, index);
     bytes += adjustThreadCounts(counts, projection, row, 1, nextCountContext);
   }
-  const next = Object.freeze({ ...index, threads: detached, directories: detachedDirectories, observedAt,
-    evaluatedAt: nextEvaluatedAt, inputRequestThreadKeys: nextIndexKeys });
+  const next = Object.freeze({
+    ...index, threads: detached, directories: detachedDirectories, observedAt,
+    evaluatedAt: nextEvaluatedAt, inputRequestThreadKeys: nextIndexKeys,
+    ...(nextQuestionKeys !== undefined ? { openQuestionThreadKeys: nextQuestionKeys } : {}),
+  });
   const token = Symbol("navigation-index");
   snapshots.set(next, { ...previous, token, lensOrder: sameLensOrder ? previous.lensOrder : token, sharedThreads: detached, trays: undefined,
-    acceleration: { projection }, bytes, counts: sameKeys && !evaluatedAtAdvanced ? compactThreadCounts(counts) : undefined, rowOwners: ownersChanged ? snapshotRowOwners(next) : previous.rowOwners,
+    acceleration: { projection }, bytes, counts: sameKeys && sameQuestionKeys && !evaluatedAtAdvanced ? compactThreadCounts(counts) : undefined,
+    rowOwners: ownersChanged ? snapshotRowOwners(next) : previous.rowOwners,
     attentionDelta: attentionRows && { from: previous.token, rows: attentionRows } });
   return next;
 }
@@ -2615,7 +2643,7 @@ export function projectNavigationQuery(params: {
     ? collectDetachedSections(directoryMembers, directoryParentOf, directorySections) : undefined;
   const settledChildCounts: ReadonlyMap<string, number> = query.kind === "children" && query.settled === "exclude"
     ? scopedTray?.settledChildCounts ?? uncachedDetached?.settledChildCounts ?? EMPTY_SETTLED_CHILD_COUNTS
-    : directoryDetached && splitDirectorySettled
+    : directoryDetached && (splitDirectorySettled || (query.kind === "directory" && query.snoozed === "only"))
       ? directoryDetached.settledChildCounts
       : EMPTY_SETTLED_CHILD_COUNTS;
   const snoozedChildCounts: ReadonlyMap<string, number> = query.kind === "children" && query.snoozed === "exclude"

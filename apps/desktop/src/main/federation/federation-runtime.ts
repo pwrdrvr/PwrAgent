@@ -1070,8 +1070,9 @@ export function navigationInvalidationForLocalEvent(event: AgentEvent): AgentEve
         ...(event.notification.method === "navigation/threadGitWorkingState/updated"
           ? { worktreePath: identity(params.worktreePath) } : {}),
         threadId: identity(params.threadId ?? thread?.id ?? action?.threadId),
-        // One Settle commit can change many threads; each moves a page anchor.
-        ...(event.notification.method === "thread/settled/updated" && Array.isArray(params.threadIds)
+        // One Settle or Snooze commit can change many threads; each moves a page anchor.
+        ...((event.notification.method === "thread/settled/updated"
+          || event.notification.method === "thread/snooze/updated") && Array.isArray(params.threadIds)
           ? { threadIds: params.threadIds.slice(0, SETTLE_DIRECTORY_UNPINNED_MAX_THREADS).map(identity).filter(Boolean) } : {}),
         ...(event.notification.method === "navigation/directoryGitStatus/updated"
           || event.notification.method === "directory/forgeAutomation/updated"
