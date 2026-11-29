@@ -131,6 +131,12 @@ async function git(
 }
 
 type Checkout = { cwd: string; root: string; commonDir: string };
+function soleCommonDir(candidates: readonly string[] | undefined): string | undefined {
+  if (!candidates?.length) return undefined;
+  const [first] = candidates;
+  return candidates.every((candidate) => candidate === first) ? first : undefined;
+}
+
 function distinctCheckoutClones(checkouts: readonly (Checkout | undefined)[]): Checkout[] {
   return [...new Map(checkouts.flatMap((checkout) => checkout ? [[checkout.commonDir, checkout] as const] : [])).values()];
 }
@@ -436,11 +442,10 @@ export class StackReadObservation {
     if (!version || candidates.length < 2) return await this.checkoutsByClone(candidates);
     const groups = new Map<string, string[]>();
     for (const cwd of candidates) {
-      const possible = await this.hints.possibleCommonDirs(cwd);
+      const commonDir = soleCommonDir(await this.hints.possibleCommonDirs(cwd));
       // Uncertain and enclosing repositories can still contain a different
       // journal. They need their own result from the selected executable.
-      if (possible?.length !== 1) continue;
-      const commonDir = possible[0]!;
+      if (commonDir === undefined) continue;
       const group = groups.get(commonDir);
       if (group) group.push(cwd);
       else groups.set(commonDir, [cwd]);
@@ -455,7 +460,12 @@ export class StackReadObservation {
     }
     if (!siblings.size) return await this.checkoutsByClone(candidates);
     const observed = new Map<string, Checkout | undefined>();
-    const witnesses = new IterableMapper(direct, async (cwd) => ({ cwd, checkout: await this.checkout(cwd) }), STACK_CHECKOUT_SCAN_LIMITS);
+    const witnesses = new IterableMapper(direct, async (cwd) => ({ cwd, checkout: await this.checkout(cwd) }), {
+      ...STACK_CHECKOUT_SCAN_LIMITS,
+      // Buffer at most one result per direct path. Sibling recheck backpressure
+      // must not exhaust the slots for independent Git lookups.
+      maxUnread: direct.size + STACK_CHECKOUT_SCAN_LIMITS.concurrency,
+    });
     async function* readySiblings() {
       // Only wait for this group's witness. A failed witness makes its
       // siblings ready even while other Git commands are still running.
@@ -473,8 +483,7 @@ export class StackReadObservation {
       // An alias or nested cwd can retarget before recovery uses it. Only
       // share a witness whose requested path was itself the physical root.
       if (witness?.commonDir === commonDir && witness.cwd === witness.root) {
-        const current = await recheck.possibleCommonDirs(cwd);
-        if (current?.length === 1 && current[0] === commonDir) return { cwd };
+        if (soleCommonDir(await recheck.possibleCommonDirs(cwd)) === commonDir) return { cwd };
       }
       return { cwd, checkout: await this.checkout(cwd) };
     }, STACK_CHECKOUT_SCAN_LIMITS);

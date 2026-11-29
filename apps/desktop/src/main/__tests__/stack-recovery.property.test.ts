@@ -9,7 +9,7 @@ import type { DesktopBackendRegistry } from "../app-server/backend-registry";
 import { runGitCommand } from "../app-server/git-executable";
 import { bundledGitDirectory, bundledGitExecutable, configureBundledGit } from "../bundled-git";
 import { gitSubprocessDiagnostics } from "../diagnostics/git-subprocess-diagnostics";
-import { STACK_CHECKOUT_SCAN_LIMITS } from "../git-info/stack-checkout-store";
+import * as checkoutStore from "../git-info/stack-checkout-store";
 import { GhStackCatalogStore, STACK_OPERATION_JOURNAL, stackGitRunner } from "../stacks/stack-engine-ports";
 import { StackOperationsService } from "../stacks/stack-operations-service";
 import { StackReadObservation } from "../stacks/stack-reader";
@@ -157,18 +157,25 @@ it.skipIf(process.platform === "win32").each(["wrapper", "common-dir override"] 
   },
 );
 
-it.skipIf(process.platform === "win32").each(["default", "explicit"] as const)(
-  "needs one Git checkout witness for one journal reachable from ordinary %s bundled worktrees",
-  async (selection) => {
+it.skipIf(process.platform === "win32").each([
+  { selection: "default", layout: "sibling" },
+  { selection: "explicit", layout: "sibling" },
+  { selection: "explicit", layout: "in-repo" },
+] as const)(
+  "needs one Git checkout witness for one journal with $selection bundled Git and $layout worktrees",
+  async ({ selection, layout }) => {
     const sandbox = await sandboxWithPackagedGit();
     for (const key of ["HOME", "XDG_CONFIG_HOME", "USERPROFILE"]) vi.stubEnv(key, sandbox);
     vi.stubEnv("GIT_CONFIG_GLOBAL", undefined);
     vi.stubEnv("GIT_CONFIG_NOSYSTEM", undefined);
     if (selection === "default") delete process.env.PWRAGENT_GIT_PATH;
     const primary = path.join(sandbox, "primary");
-    const siblings = ["a", "b", "c"].map((name) => path.join(sandbox, name));
+    const siblings = ["a", "b", "c"].map((name) => layout === "in-repo"
+      ? path.join(primary, ".worktrees", name, "primary")
+      : path.join(sandbox, name));
     await init(primary);
     for (const [index, cwd] of siblings.entries()) {
+      if (layout === "in-repo") await mkdir(path.dirname(cwd), { recursive: true });
       await runIsolatedGit(primary, ["worktree", "add", "-qb", "sibling-" + index, cwd]);
     }
     const commonDir = path.join(primary, ".git");
@@ -201,7 +208,7 @@ it.skipIf(process.platform === "win32")("recovers a second journal when a siblin
     vi.stubEnv(key, key.startsWith("GIT_") ? undefined : sandbox);
   }
   const primary = path.join(sandbox, "primary");
-  const hidden = path.join(sandbox, "hidden");
+  const hidden = path.join(primary, "nested");
   const siblings = ["first", "second"].map((name) => path.join(sandbox, name));
   const moved = path.join(sandbox, "moved");
   const replacement = path.join(sandbox, "replacement");
@@ -239,7 +246,7 @@ it.skipIf(process.platform === "win32")("recovers a second journal when a siblin
 
 it("starts independent recovery discovery while a shared witness is pending", async () => {
   const observation = new StackReadObservation({}, { purpose: "recovery", source: "recovery" });
-  const paths = Array.from({ length: STACK_CHECKOUT_SCAN_LIMITS.concurrency + 1 }, (_, index) => `sibling-${index}`);
+  const paths = Array.from({ length: checkoutStore.STACK_CHECKOUT_SCAN_LIMITS.concurrency + 1 }, (_, index) => `sibling-${index}`);
   const representative = paths.at(-1);
   const independent = "independent";
   vi.spyOn(observation.hints, "recoveryGroupingVersion").mockReturnValue("bundled");
@@ -289,3 +296,50 @@ it("starts a failed cohort's sibling fallback while another witness is pending",
   expect(issued).toContain("b-sibling");
   expect(issued).not.toContain("a-sibling");
 });
+
+it.each([
+  { siblingBatches: 2, independentBatches: 3 },
+  { siblingBatches: 4, independentBatches: 3 },
+  { siblingBatches: 2, independentBatches: 6 },
+])(
+  "drains $independentBatches batches of recovery Git lookups during $siblingBatches batches of sibling rechecks",
+  async ({ siblingBatches, independentBatches }) => {
+    const observation = new StackReadObservation({}, { purpose: "recovery", source: "recovery" });
+    const { concurrency, maxUnread } = checkoutStore.STACK_CHECKOUT_SCAN_LIMITS;
+    const siblings = Array.from({ length: siblingBatches * concurrency }, (_, index) => `sibling-${index}`);
+    const independent = Array.from({ length: independentBatches * maxUnread }, (_, index) => `independent-${index}`);
+    const representative = "representative";
+    const candidates = [...siblings, representative, ...independent];
+    const commonDir = "shared";
+    const recheck = checkoutStore.createStackCheckoutHints({}, "recovery");
+    vi.spyOn(observation.hints, "recoveryGroupingVersion").mockReturnValue("bundled");
+    vi.spyOn(observation.hints, "markerCandidates").mockResolvedValue(candidates);
+    vi.spyOn(observation.hints, "possibleCommonDirs").mockImplementation(async (cwd) =>
+      [cwd.startsWith("independent-") ? cwd : commonDir]);
+    const hints = vi.spyOn(checkoutStore, "createStackCheckoutHints").mockReturnValue(recheck);
+    onTestFinished(() => hints.mockRestore());
+
+    const occupied = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let active = 0;
+    let peak = 0;
+    const probe = vi.spyOn(recheck, "possibleCommonDirs").mockImplementation(async () => {
+      peak = Math.max(peak, ++active);
+      if (active === concurrency) occupied.resolve();
+      await release.promise;
+      active -= 1;
+      return [commonDir];
+    });
+    const checkout = vi.spyOn(observation, "checkout").mockImplementation(async (cwd) =>
+      ({ cwd, root: cwd, commonDir: cwd === representative ? commonDir : cwd }));
+    const recovery = observation.recoveryCheckouts(candidates, STACK_OPERATION_JOURNAL);
+    await occupied.promise;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const issued = checkout.mock.calls.map(([cwd]) => cwd);
+    release.resolve();
+    expect((await recovery).map(({ cwd }) => cwd)).toEqual([representative, ...independent]);
+    expect(issued).toEqual([representative, ...independent]);
+    expect(probe).toHaveBeenCalledTimes(siblings.length);
+    expect(peak).toBe(concurrency);
+  },
+);
