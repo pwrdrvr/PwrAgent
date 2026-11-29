@@ -221,6 +221,16 @@ export class ThreadReviewService {
     identity?: ThreadReviewIdentity,
     todo?: { id: string; title: string },
   ): ThreadReview {
+    return this.updateWithOutcome(input, actor, identity, todo).review;
+  }
+
+  updateWithOutcome(
+    input: UpdateThreadReviewRequest,
+    actor: ThreadReviewResolution["actor"],
+    identity?: ThreadReviewIdentity,
+    todo?: { id: string; title: string },
+    beforeAddressingFinding?: () => void,
+  ): { review: ThreadReview; addressedFinding: boolean } {
     // A finding takes its older names too; a review keeps its own statuses.
     const request = input.itemId
       ? { ...input, status: normalizeThreadReviewItemStatus(input.status) ?? input.status }
@@ -234,8 +244,11 @@ export class ThreadReviewService {
     if (!snapshot || (identity && (snapshot.backend !== identity.backend || snapshot.threadId !== identity.threadId))) {
       throw new ThreadReviewError("not_found", "Review not found on this thread.");
     }
-    if (unchanged(request.itemId ? snapshot.items.find((item) => item.id === request.itemId) : snapshot)) return snapshot;
+    if (unchanged(request.itemId ? snapshot.items.find((item) => item.id === request.itemId) : snapshot)) {
+      return { review: snapshot, addressedFinding: false };
+    }
     let changed = false;
+    let addressedFinding = false;
     const review = this.storage.runExclusive(() => {
       const review = this.get(request.id);
       if (!review || (identity && (review.backend !== identity.backend || review.threadId !== identity.threadId))) {
@@ -282,6 +295,8 @@ export class ThreadReviewService {
         actor, at: now,
       };
       if (item) {
+        addressedFinding = item.status !== "addressed" && request.status === "addressed";
+        if (addressedFinding) beforeAddressingFinding?.();
         item.status = request.status as typeof item.status;
         item.updatedAt = now;
         item.resolution = resolution;
@@ -307,7 +322,7 @@ export class ThreadReviewService {
       this.emit(review);
       this.onUpdated(review);
     }
-    return review;
+    return { review, addressedFinding };
   }
 
   /**

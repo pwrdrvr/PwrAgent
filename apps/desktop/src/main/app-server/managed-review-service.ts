@@ -122,6 +122,7 @@ import {
 
 // The registry's logger name, so moved log lines read as they did.
 const backendRegistryLog = getMainLogger("pwragent:backend-registry");
+const REPAIR_REVIEW_REFUSAL = "PwrAgent does not schedule another review from a review-fix turn or a merge-conflict repair turn. Settle any open findings, report the outcome, and wait for the operator to request another review.";
 
 /** The fields a review card write may change; the rest come from the record. */
 function pinnedBranchVerdict(
@@ -244,6 +245,10 @@ export class ManagedReviewService {
         backend: turn.backend, threadId: turn.threadId, error: String(error),
       });
     }
+  }
+
+  preserveReviewBudgetForRepair(turn: { backend: AppServerBackendKind; threadId: string; turnId: string }, source: TurnInputSource): void {
+    if (isOperatorReviewInput(source)) this.context.stores.reviews.preserveAgentReviewBudgetForRepair(turn, turn.turnId);
   }
 
   turnEventObservers(): Record<"forwarding" | "output" | "terminal" | "boundary" | "metadata", TurnEventObserver> {
@@ -1516,6 +1521,38 @@ export class ManagedReviewService {
     return true;
   }
 
+  cancelAgentReviewAfterFix(turn: { backend: AppServerBackendKind; threadId: string; turnId: string }):
+    { pendingReviewId: string; reason: string } | undefined {
+    // An agent can request a review before its finding update returns. A
+    // review queued separately by the operator still runs after this turn.
+    const pending = this.context.turnState.reviewAdmissionsForThread(turn).find((candidate) =>
+      candidate.invokingTurnId === turn.turnId && candidate.agentRequestKey !== undefined && candidate.status === "scheduled",
+    );
+    if (!pending) return undefined;
+    void this.cancelScheduledReview(pending, REPAIR_REVIEW_REFUSAL).catch((error: unknown) => {
+      backendRegistryLog.warn("Could not publish cancelled agent review", { threadId: turn.threadId, error: String(error) });
+    });
+    return { pendingReviewId: pending.pendingReviewId, reason: REPAIR_REVIEW_REFUSAL };
+  }
+
+  private async cancelScheduledReview(pending: PendingReviewStartRecord, error: string): Promise<void> {
+    this.context.turnState.setReviewAdmission({
+      ...pending, status: "cancelled", error, updatedAt: Date.now(),
+    });
+    await this.context.emit({
+      backend: pending.backend,
+      notification: {
+        method: "thread/reviewStart/updated",
+        params: {
+          threadId: pending.threadId,
+          pendingReviewId: pending.pendingReviewId,
+          status: "cancelled",
+          error,
+        },
+      },
+    });
+  }
+
   private scheduleReviewStart(params: {
     agentRequestKey?: string;
     agentAntigravityAccess?: AgentAntigravityReviewAccess;
@@ -1524,29 +1561,16 @@ export class ManagedReviewService {
     request: StartReviewRequest;
     idempotencyKey?: string;
   }): PendingReviewStartRecord {
-    if (params.idempotencyKey) {
-      const existing = [...this.context.turnState.reviewAdmissions()].find(
-        (candidate) =>
-          candidate.backend === params.request.backend &&
-          candidate.threadId === params.request.threadId &&
-          candidate.idempotencyKey === params.idempotencyKey,
-      );
-      if (existing) {
-        return existing;
-      }
-    }
-    const duplicate = params.idempotencyKey
-      ? undefined
-      : [...this.context.turnState.reviewAdmissions()].find(
-          (candidate) =>
-            candidate.backend === params.request.backend &&
-            candidate.threadId === params.request.threadId &&
-            candidate.invokingTurnId === params.invokingTurnId &&
-            candidate.status === "scheduled",
-        );
-    if (duplicate) {
-      return duplicate;
-    }
+    // Operator reviews must own a separate receipt so a repair can cancel
+    // the agent's request without dropping the operator's request too.
+    const requestedByAgent = params.agentRequestKey !== undefined;
+    const existing = this.context.turnState.reviewAdmissionsForThread(params.request).find((candidate) =>
+      (candidate.agentRequestKey !== undefined) === requestedByAgent
+      && (params.idempotencyKey
+        ? candidate.idempotencyKey === params.idempotencyKey
+        : candidate.invokingTurnId === params.invokingTurnId && candidate.status === "scheduled"),
+    );
+    if (existing) return existing;
 
     const now = Date.now();
     const pending: PendingReviewStartRecord = {
@@ -1624,26 +1648,7 @@ export class ManagedReviewService {
       const current = this.context.turnState.reviewAdmissionsForThread(params).find(admission => admission.pendingReviewId === candidate.pendingReviewId);
       if (current?.status !== "scheduled" || current.invokingTurnId !== params.turnId) continue;
       if (params.method !== "turn/completed") {
-        const error =
-          "The active turn did not complete successfully, so the queued review was cancelled.";
-        this.context.turnState.setReviewAdmission({
-          ...current,
-          status: "cancelled",
-          error,
-          updatedAt: Date.now(),
-        });
-        await this.context.emit({
-          backend: candidate.backend,
-          notification: {
-            method: "thread/reviewStart/updated",
-            params: {
-              threadId: candidate.threadId,
-              pendingReviewId: candidate.pendingReviewId,
-              status: "cancelled",
-              error,
-            },
-          },
-        });
+        await this.cancelScheduledReview(current, "The active turn did not complete successfully, so the queued review was cancelled.");
         continue;
       }
       const starting: PendingReviewStartRecord = {
@@ -2433,8 +2438,8 @@ export class ManagedReviewService {
           return this.agentReviewRefused("review_fix_turn");
         }
         this.observeOperatorReviewInput(turn, this.host().currentTurnInputSource(turn));
-        const previous = this.context.turnState.reviewAdmissions().find(
-          (item) => item.backend === backend && item.threadId === threadId && item.idempotencyKey === idempotencyKey,
+        const previous = this.context.turnState.reviewAdmissionsForThread(turn).find(
+          (item) => item.agentRequestKey !== undefined && item.idempotencyKey === idempotencyKey,
         );
         if (previous) {
           if (previous.agentRequestKey === requestKey && previous.status === "scheduled") {
@@ -2557,10 +2562,7 @@ export class ManagedReviewService {
           `PwrAgent stopped after ${AGENT_REVIEW_LIMIT} agent-requested reviews on this thread. Report the current review and CI status, then wait for the operator. Do not retry or schedule another review.`,
         );
       case "review_fix_turn":
-        return threadOrchestrationFailure(
-          "forbidden",
-          "PwrAgent does not schedule another review from a review-fix turn. Settle the open findings, report each outcome, and wait for the operator to decide whether to review again.",
-        );
+        return threadOrchestrationFailure("forbidden", REPAIR_REVIEW_REFUSAL);
     }
   }
 

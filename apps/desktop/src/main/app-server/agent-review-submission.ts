@@ -14,11 +14,9 @@ export function isOperatorReviewInput(source?: TurnInputSource): boolean {
 }
 
 /**
- * True when a turn was started to settle findings from an existing review:
- * automatic review Auto-fix, a review card's Auto-fix / Fix / Fix now control,
- * or an older Federation viewer sending the canonical review-fix prompt.
- * Review-fix turns must never reset the agent review allowance or schedule
- * another review via `start_review`.
+ * Review-fix turns and merge-conflict repair turns cannot schedule an agent
+ * review. Older Federation viewers can still identify a review fix by the
+ * canonical prompt.
  */
 export function isReviewFixTurnInput(params: {
   reviewFix?: boolean;
@@ -26,6 +24,7 @@ export function isReviewFixTurnInput(params: {
   input?: readonly AppServerTurnInputItem[];
 }): boolean {
   if (params.reviewFix === true || params.messageOrigin?.reviewAutoFix !== undefined) return true;
+  if (params.messageOrigin?.prAutomation?.eventKinds?.includes("merge-conflict")) return true;
   if (!params.input) return false;
   return params.input.some(
     (item) => item.type === "text" && typeof item.text === "string" && isReviewFixPromptText(item.text),

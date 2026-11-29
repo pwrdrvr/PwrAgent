@@ -3,7 +3,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import type { AppServerReviewPullRequestSnapshot, AppServerReviewTarget } from "@pwragent/shared/contracts/normalized-app-server";
+import type {
+  AppServerPendingRequestNotification,
+  AppServerReviewPullRequestSnapshot,
+  AppServerReviewTarget,
+  AppServerThreadMessageOrigin,
+} from "@pwragent/shared/contracts/normalized-app-server";
 import { buildPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
@@ -12,10 +17,12 @@ import { autoFixReviewFindingsPrompt, fixReviewFindingsPrompt, isReviewFixPrompt
 import * as gitExecutable from "../app-server/git-executable";
 import { SqliteOverlayStore } from "../state/overlay-store-sqlite";
 import { StateDb } from "../state/state-db";
+import { SqliteThreadReviewStorage } from "../storage/thread-review-storage-sqlite";
+import { ThreadReviewService } from "../thread-reviews/thread-review-service";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
 import { isolateProcessGitEnvironment } from "./helpers/isolated-git";
-import { createTempStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
+import { createTempStateDb, openInMemoryStateDb, removeTempStateDbDir } from "./sqlite-test-utils";
 import {
   callRegistryMcpTool,
   createDeferred,
@@ -24,8 +31,12 @@ import {
 } from "./helpers/backend-registry-fixture";
 
 const thread = { backend: "codex" as const, threadId: "review-parent" };
+const pullRequest = {
+  provider: "github.com", org: "example", repo: "project", number: 1,
+  url: "https://github.com/example/project/pull/1", prKey: "github.com/example/project#1",
+};
 
-function commit(value: number): AppServerReviewTarget {
+function commit(value: number): Extract<AppServerReviewTarget, { type: "commit" }> {
   return { type: "commit", sha: value.toString(16).padStart(40, "0"), title: null };
 }
 
@@ -35,7 +46,9 @@ async function withReviewOwner<T>(run: (owner: {
   askDetail: (turnId: string, target: AppServerReviewTarget, callId: string, cwd?: string) => Promise<{ accepted: boolean; text: string }>;
   emitStarted: (turnId: string) => Promise<void>;
   complete: (turnId: string) => Promise<void>;
-  start: (source: "automation" | "desktop") => Promise<string>;
+  start: (source: "automation" | "desktop", prAutomation?: AppServerThreadMessageOrigin["prAutomation"]) => Promise<string>;
+  settleFinding: (turnId: string, reviewId: string, itemId: string) => Promise<boolean>;
+  settleFindingResult: (turnId: string, reviewId: string, itemId: string, note?: string) => Promise<{ success: boolean; contentItems: Array<{ text?: string }> }>;
   providerStarts: () => number;
 }) => Promise<T>, options: {
   overlayStore?: ReturnType<typeof createOverlayStoreMock> | SqliteOverlayStore;
@@ -63,6 +76,9 @@ async function withReviewOwner<T>(run: (owner: {
   const registry = createDesktopBackendRegistry({
     codexClient, overlayStore: options.overlayStore ?? createOverlayStoreMock(), threadTitleGenerationService: null,
   });
+  const server = registry as unknown as {
+    handleServerRequest(backend: "codex", request: AppServerPendingRequestNotification): Promise<{ success: boolean; contentItems: Array<{ text?: string }> }>;
+  };
   const emitStarted = async (turnId: string) => await codexClient.emit({
     method: "turn/started",
     params: { threadId: thread.threadId, turnId, turn: { id: turnId } },
@@ -84,6 +100,16 @@ async function withReviewOwner<T>(run: (owner: {
       text,
     };
   };
+  const settleFindingResult = async (turnId: string, id: string, itemId: string, note = "Fixed and committed before settling.") => {
+    const callId = `settle-${itemId}-${note}`;
+    return await server.handleServerRequest(thread.backend, {
+      method: "item/tool/call",
+      params: {
+        threadId: thread.threadId, turnId, requestId: callId, callId, namespace: "pwragent", tool: "update_review_item",
+        arguments: { id, itemId, status: "addressed", note },
+      },
+    });
+  };
   try {
     return await run({
       registry,
@@ -94,18 +120,96 @@ async function withReviewOwner<T>(run: (owner: {
         method: "turn/completed",
         params: { threadId: thread.threadId, turnId, turn: { id: turnId, status: "completed", output: [] } },
       }),
-      start: async (source) => {
-        const { turnId } = await registry.startTurn({
-          ...thread, input: [{ type: "text", text: "Review the current change" }],
-          ...(source === "automation" ? { messageOrigin: { kind: "pwragent" } } : {}),
+      start: async (source, prAutomation) => {
+        const input = [{ type: "text" as const, text: "Review the current change" }];
+        const result = prAutomation ? await registry.submitTurnIfIdle({
+          ...thread, input, origin: "automation",
+          messageOrigin: { kind: "pwragent", prAutomation },
+        }) : await registry.startTurn({
+          ...thread, input, ...(source === "automation" ? { messageOrigin: { kind: "pwragent" } } : {}),
         }, source);
+        if (!("turnId" in result)) throw new Error("The fixture expected a new turn");
+        const { turnId } = result;
         await emitStarted(turnId);
         return turnId;
       },
+      settleFinding: async (turnId, id, itemId) => (await settleFindingResult(turnId, id, itemId)).success,
+      settleFindingResult,
       providerStarts: () => started,
     });
   } finally {
     await registry.close();
+  }
+}
+
+type ReviewRepairStep = "agent" | "operator" | "address";
+type OperatorReviewKey = "absent" | "distinct" | "same-text-as-agent";
+
+async function replayRepairAdmissions(steps: ReviewRepairStep[], key: OperatorReviewKey, terminalReplays: number) {
+  const stateDb = openInMemoryStateDb();
+  try {
+    const reviews = new ThreadReviewService(new SqliteThreadReviewStorage(stateDb));
+    await withReviewOwner(async (owner) => {
+      const finding = installReviewFinding(owner.registry, reviews);
+      const turnId = await owner.start("automation", {
+        kind: "watch", prKey: pullRequest.prKey, prNumber: pullRequest.number, headSha: commit(1).sha, outcome: "success",
+      });
+      const operatorKey = key === "same-text-as-agent" ? JSON.stringify(["agent-review", turnId]) : "operator-review";
+      let addressed = false;
+      let operatorId: string | undefined;
+      for (const [index, step] of steps.entries()) {
+        if (step === "address") {
+          expect(await owner.settleFinding(turnId, finding.id, finding.items[0]!.id)).toBe(true);
+          addressed = true;
+        } else if (step === "agent") {
+          expect(await owner.ask(turnId, commit(2), `agent-${index}`)).toBe(!addressed);
+        } else {
+          const result = await owner.registry.submitReview({
+            ...thread, target: commit(3), ...(key === "absent" ? {} : { idempotencyKey: operatorKey }),
+          });
+          if (result.status !== "scheduled") throw new Error("The operator review should wait for the active turn");
+          operatorId ??= result.pendingReviewId;
+          expect(result.pendingReviewId).toBe(operatorId);
+        }
+      }
+      await owner.complete(turnId);
+      for (let i = 0; i < terminalReplays; i++) await owner.complete(turnId);
+      for (let i = 1; i <= owner.providerStarts(); i++) await owner.complete(`review-${i}`);
+      const receipt = registryModules(owner.registry).turnState.reviewAdmissionsForThread(thread)
+        .find((admission) => admission.pendingReviewId === operatorId);
+      expect({ starts: owner.providerStarts(), status: receipt?.status, target: receipt?.request.target })
+        .toEqual({ starts: 1, status: "started", target: commit(3) });
+    });
+  } finally {
+    stateDb.close();
+  }
+}
+
+function installReviewFinding(registry: DesktopBackendRegistry, reviews: ThreadReviewService) {
+  registry.setPwrAgentThreadTodoHandler({
+    add: vi.fn(), update: vi.fn(), list: vi.fn(), resolve: vi.fn(),
+    reviews: {
+      record: (identity, input) => reviews.record(identity, input),
+      list: (identity, status) => reviews.list({ ...identity, status }),
+      update: (identity, request, context) => reviews.updateWithOutcome(request, "agent", identity, undefined, context?.beforeAddressingFinding),
+    },
+  });
+  return reviews.record(thread, {
+    sourceKey: "review-1", title: "Initial review", items: [{ title: "Correct watch attribution" }],
+    context: { workspacePath: "/repo", pullRequest, headCommit: commit(1).sha },
+  });
+}
+
+function seedUnrelatedReviewAdmissions(registry: DesktopBackendRegistry, count: number) {
+  const { turnState } = registryModules(registry);
+  for (let index = 0; index < count; index++) {
+    const owner = { backend: thread.backend, threadId: `unrelated-${index}` };
+    const receipt = {
+      ...owner, pendingReviewId: `other-review-${index}`, invokingTurnId: `other-turn-${index}`,
+      request: { ...owner, target: commit(index + 1) }, createdAt: index, updatedAt: index,
+    };
+    turnState.setReviewAdmission({ ...receipt, status: "scheduled" });
+    turnState.setReviewAdmission({ ...receipt, status: "cancelled", error: "Superseded" });
   }
 }
 
@@ -139,7 +243,9 @@ describe("agent review submission", () => {
       fc.uniqueArray(fc.integer({ min: 1, max: 100 }), { minLength: 4, maxLength: 7 }),
       async (commits) => await withReviewOwner(async (owner) => {
         for (const [index, value] of commits.entries()) {
-          const turn = await owner.start("automation");
+          const turn = await owner.start("automation", {
+            kind: "watch", prKey: pullRequest.prKey, prNumber: pullRequest.number, headSha: commit(value).sha, outcome: "success",
+          });
           const accepted = await owner.ask(turn, commit(value), `call-${index}`);
           await owner.complete(turn);
           if (accepted) await owner.complete(`review-${owner.providerStarts()}`);
@@ -165,6 +271,143 @@ describe("agent review submission", () => {
       expect(await owner.ask(next, commit(4), "after-operator")).toBe(true);
       await owner.complete(next);
       await owner.complete("review-4");
+    });
+  });
+
+  it.each(["before", "after"] as const)("never launches a repeat review requested %s the CI-success turn addresses a finding", async (order) => {
+    const { dbPath, tempDir } = createTempStateDb("review-fix-watch-");
+    const stateDb = StateDb.open(dbPath);
+    const reviews = new ThreadReviewService(new SqliteThreadReviewStorage(stateDb));
+    try {
+      await withReviewOwner(async (owner) => {
+        const initial = await owner.start("automation");
+        expect(await owner.ask(initial, commit(1), "initial-review")).toBe(true);
+        await owner.complete(initial);
+        await owner.complete("review-1");
+
+        const review = installReviewFinding(owner.registry, reviews);
+        const fix = commit(2);
+        const watch = await owner.start("automation", {
+          kind: "watch", prKey: pullRequest.prKey, prNumber: pullRequest.number, headSha: commit(1).sha, outcome: "success",
+        });
+        if (order === "before") expect(await owner.ask(watch, fix, "review-before-settlement")).toBe(true);
+        const settlement = await owner.settleFindingResult(watch, review.id, review.items[0]!.id);
+        expect(settlement.success).toBe(true);
+        const result = JSON.parse(settlement.contentItems[0]!.text!);
+        if (order === "before") expect(result.cancelledReview).toMatchObject({ pendingReviewId: expect.any(String), reason: expect.stringContaining("review-fix turn") });
+        else expect(result).not.toHaveProperty("cancelledReview");
+        const settled = reviews.list({ ...thread, status: "handled" })[0]!;
+        expect(settled.items[0]?.status).toBe("addressed");
+        expect(reviews.recordFixedThrough(review.id, fix.sha, settled.resolution!.at)?.fixedThroughCommit).toBe(fix.sha);
+        const repeat = await owner.askDetail(watch, fix, "repeat-after-fix");
+        await owner.complete(watch);
+        if (owner.providerStarts() > 1) await owner.complete("review-2");
+        expect({ accepted: repeat.accepted, starts: owner.providerStarts() }).toEqual({ accepted: false, starts: 1 });
+        expect(repeat.text).toContain("does not schedule another review from a review-fix turn");
+
+        const operator = await owner.start("desktop");
+        expect(await owner.ask(operator, fix, "explicit-review-of-fix")).toBe(true);
+        await owner.complete(operator);
+        await owner.complete("review-2");
+        expect(owner.providerStarts()).toBe(2);
+      });
+    } finally {
+      stateDb.close();
+      removeTempStateDbDir(tempDir);
+    }
+  });
+
+  it("preserves an unkeyed operator review queued before the agent addresses the finding", async () => {
+    await replayRepairAdmissions(["agent", "operator", "address"], "absent", 1);
+  });
+
+  it.each([false, true])("restores the spent budget when an operator turn becomes a repair (queued review: %s)", async (queued) => {
+    const { dbPath, tempDir } = createTempStateDb("review-repair-budget-");
+    vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
+    const db = StateDb.open(dbPath);
+    const overlayStore = new SqliteOverlayStore(db);
+    try {
+      await withReviewOwner(async (owner) => {
+        const review = installReviewFinding(owner.registry, new ThreadReviewService(new SqliteThreadReviewStorage(db)));
+        for (const value of [1, 2, 3]) {
+          const automated = await owner.start("automation");
+          expect(await owner.ask(automated, commit(value), `spend-${value}`)).toBe(true);
+          await owner.complete(automated);
+          await owner.complete(`review-${value}`);
+        }
+        const prior = overlayStore.readAgentReviewBudget(thread);
+        const operator = await owner.start("desktop");
+        if (queued) expect(await owner.ask(operator, commit(4), "review-before-repair")).toBe(true);
+        const settlement = await measureSqliteWrites(() => owner.settleFinding(operator, review.id, review.items[0]!.id));
+        expect(settlement.result).toBe(true);
+        await owner.complete(operator);
+        const wake = await owner.start("automation");
+        const accepted = await owner.ask(wake, commit(5), "wake-after-repair");
+        await owner.complete(wake);
+        if (accepted) await owner.complete("review-4");
+        expect(accepted).toBe(false);
+        expect(overlayStore.readAgentReviewBudget(thread)).toEqual(prior);
+        expectSqliteWriteBudget({ scenario: "agent-review-operator-reclassified", writes: settlement.writes,
+          note: "The owner settles the finding and restores the prior review budget together in one commit. At 100 reclassifications/day, about 1.65 MB/day total." });
+      }, { overlayStore });
+    } finally {
+      db.close();
+      removeTempStateDbDir(tempDir);
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([undefined, "Clarified the resolution."])("keeps an operator review after repeating an addressed update (%s)", async (note) => {
+    const db = openInMemoryStateDb();
+    try {
+      await withReviewOwner(async (owner) => {
+        const review = installReviewFinding(owner.registry, new ThreadReviewService(new SqliteThreadReviewStorage(db)));
+        const fix = await owner.start("automation");
+        expect(await owner.settleFinding(fix, review.id, review.items[0]!.id)).toBe(true);
+        await owner.complete(fix);
+        const operator = await owner.start("desktop");
+        expect(await owner.ask(operator, commit(1), "operator-review")).toBe(true);
+        expect((await owner.settleFindingResult(operator, review.id, review.items[0]!.id, note)).success).toBe(true);
+        await owner.complete(operator);
+        if (owner.providerStarts()) await owner.complete("review-1");
+        expect(owner.providerStarts()).toBe(1);
+      });
+    } finally {
+      db.close();
+    }
+  });
+
+  it("separates the operator and agent queues even when their request keys match", async () => {
+    await replayRepairAdmissions(["operator", "agent", "address"], "same-text-as-agent", 1);
+  });
+
+  it("admits reviews without enumerating the receipts from unrelated threads", async () => {
+    await withReviewOwner(async (owner) => {
+      const turnId = await owner.start("automation");
+      seedUnrelatedReviewAdmissions(owner.registry, 8);
+      const allAdmissions = vi.spyOn(registryModules(owner.registry).turnState, "reviewAdmissions");
+      expect(await owner.ask(turnId, commit(1), "review-with-unrelated-history")).toBe(true);
+      await expect(owner.registry.submitReview({
+        ...thread, target: commit(2), idempotencyKey: "operator-with-unrelated-history",
+      })).resolves.toMatchObject({ status: "scheduled" });
+      const globalReads = allAdmissions.mock.calls.length;
+      await owner.complete(turnId);
+      await owner.complete("review-1");
+      await owner.complete("review-2");
+      expect(globalReads).toBe(0);
+    });
+  });
+
+  it.each(["auto-fix", "watch"] as const)("refuses an agent review during a %s merge-conflict repair", async (kind) => {
+    await withReviewOwner(async (owner) => {
+      const repair = await owner.start("automation", {
+        kind, prKey: pullRequest.prKey, prNumber: pullRequest.number, headSha: commit(1).sha,
+        eventKinds: ["merge-conflict"], ...(kind === "watch" ? { outcome: "failure" } : {}),
+      });
+      const requested = await owner.askDetail(repair, commit(2), "review-conflict-repair");
+      await owner.complete(repair);
+      if (requested.accepted) await owner.complete("review-1");
+      expect({ accepted: requested.accepted, starts: owner.providerStarts() }).toEqual({ accepted: false, starts: 0 });
     });
   });
 
@@ -365,7 +608,7 @@ describe("agent review submission", () => {
     vi.stubEnv(SQLITE_WRITE_METRICS_ENV, "1");
     const { dbPath, tempDir } = createTempStateDb("review-fix-loop-");
     const stateDb = StateDb.open(dbPath);
-    const reviewFixRefusal = "PwrAgent does not schedule another review from a review-fix turn.";
+    const reviewFixRefusal = "PwrAgent does not schedule another review from a review-fix turn";
     try {
       await withReviewOwner(async (owner) => {
         // Reproduce PR #4493: agent handoff + PR watch wakes interleaved with
@@ -625,7 +868,7 @@ describe("agent review submission", () => {
       await owner.emitStarted(queuedTurnId);
       const refusedQueued = await owner.askDetail(queuedTurnId, commit(4), "queued-review-fix");
       expect(refusedQueued.accepted).toBe(false);
-      expect(refusedQueued.text).toContain("PwrAgent does not schedule another review from a review-fix turn.");
+      expect(refusedQueued.text).toContain("PwrAgent does not schedule another review from a review-fix turn");
       await owner.complete(queuedTurnId);
 
       // Next automated wake is still refused at 3/3.

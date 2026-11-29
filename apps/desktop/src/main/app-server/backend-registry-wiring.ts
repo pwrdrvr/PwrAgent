@@ -1582,6 +1582,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         readAgentReviewBudget: (...args) => overlayStore.readAgentReviewBudget(...args),
         claimAgentReview: (...args) => overlayStore.claimAgentReview(...args),
         rearmAgentReviews: (...args) => overlayStore.rearmAgentReviews(...args),
+        preserveAgentReviewBudgetForRepair: (...args) => overlayStore.preserveAgentReviewBudgetForRepair(...args),
       },
       archive: {
         setThreadArchiveTombstone: (...args) => overlayStore.setThreadArchiveTombstone(...args),
