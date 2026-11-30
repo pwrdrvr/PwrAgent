@@ -559,7 +559,14 @@ test.describe("Get started", () => {
     try {
       await expect(agentRow(app, "codex")).toContainText("Needs sign-in", { timeout: 20_000 });
       await showMoreAgents(app);
+      const antigravityManaged = process.platform === "darwin" && process.arch === "arm64";
       const expected: Array<[string, RegExp]> = [
+        [
+          "antigravity",
+          process.platform === "win32"
+            ? /antigravity\.google\/cli\/install\.ps1/i
+            : /antigravity\.google\/cli\/install\.sh/i,
+        ],
         ["gemini", /@google\/gemini-cli/i],
         [
           "kimi",
@@ -581,17 +588,17 @@ test.describe("Get started", () => {
             row.getByRole("button", { name: "Install Grok Build", exact: true }),
           ).toBeVisible();
           await row.getByRole("button", { name: "Install it yourself instead", exact: true }).click();
+        } else if (id === "antigravity" && antigravityManaged) {
+          await expect(
+            row.getByRole("button", { name: "Install Antigravity", exact: true }),
+          ).toBeVisible();
+          await row.getByRole("button", { name: "Install it yourself instead", exact: true }).click();
         } else {
           await row.getByRole("button", { name: "Install", exact: true }).click();
         }
         await expect(row.getByText(command).first()).toBeVisible();
         await expect(row.getByRole("link", { name: "Official setup guide" })).toBeVisible();
       }
-      const antigravityRow = agentRow(app, "antigravity");
-      await expect(antigravityRow).toBeVisible();
-      await expect(
-        antigravityRow.getByRole("button", { name: "Install Antigravity", exact: true }),
-      ).toBeVisible();
     } finally {
       await app.close();
     }
