@@ -788,12 +788,14 @@ function refreshSidebarStacks(read: SidebarStackRead, registry: DesktopBackendRe
     && startedEpoch === epoch?.value && version === navigationIndexVersion(registry, overlay, false);
   // Even candidate enumeration and reading attachments belong to the background refresh.
   void new Promise<void>((resolve) => setImmediate(resolve))
-    .then(() => projectNavigationStacks(owner.threads.map((row) => {
-      if (!row.stackMemberships) return row;
-      const { stackMemberships: _members, stackLeadPrKey: _lead, ...unadorned } = row;
-      return unadorned;
-    }), registry, PR_METADATA_PRIORITY.background, AbortSignal.timeout(30_000), "sidebar"))
-    .then(({ projection, prScope }) => {
+    .then(async () => {
+      // Owner input may have changed while the refresh was queued behind the page.
+      if (!isCurrent()) return;
+      const { projection, prScope } = await projectNavigationStacks(owner.threads.map((row) => {
+        if (!row.stackMemberships) return row;
+        const { stackMemberships: _members, stackLeadPrKey: _lead, ...unadorned } = row;
+        return unadorned;
+      }), registry, PR_METADATA_PRIORITY.background, AbortSignal.timeout(30_000), "sidebar");
       if (!isCurrent()) return;
       if (backend === "all" && startedEpoch !== undefined && owner.coverage?.state === "complete" && live.isCurrent(owner)) {
         latestStackProjections.set(registry, {
