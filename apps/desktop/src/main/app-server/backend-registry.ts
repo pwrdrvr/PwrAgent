@@ -1028,6 +1028,7 @@ import type {
   SwitchThreadBranchRequest,
   SwitchThreadBranchResponse,
 } from "@pwragent/shared/contracts/thread-git-actions";
+import { THREAD_GIT_NO_CHECKOUT_MESSAGE } from "@pwragent/shared/contracts/thread-git-actions";
 import {
   buildCommitDraftPrompt,
   COMMIT_MESSAGE_SCHEMA,
@@ -17792,7 +17793,7 @@ export class DesktopBackendRegistry {
     request: ReadThreadCommitPushPlanRequest,
   ): Promise<ReadThreadCommitPushPlanResponse> {
     const cwd = await this.threadWorkspaceService.resolveThreadPrimaryCheckout(request);
-    if (!cwd) return { ok: false, reason: "no_checkout", message: "This thread has no checkout on this machine." };
+    if (!cwd) return { ok: false, reason: "no_checkout", message: THREAD_GIT_NO_CHECKOUT_MESSAGE };
     try {
       return { ok: true, ...await readCommitPushPlan(defaultThreadGitRunner, cwd) };
     } catch (error) {
@@ -17805,7 +17806,7 @@ export class DesktopBackendRegistry {
     request: DraftThreadCommitMessageRequest,
   ): Promise<DraftThreadCommitMessageResponse> {
     const cwd = await this.threadWorkspaceService.resolveThreadPrimaryCheckout(request);
-    if (!cwd) return { ok: false, reason: "no_checkout", message: "This thread has no checkout on this machine." };
+    if (!cwd) return { ok: false, reason: "no_checkout", message: THREAD_GIT_NO_CHECKOUT_MESSAGE };
     const material = await readCommitDraftMaterial(defaultThreadGitRunner, cwd);
     if (!material.stat && material.untracked.length === 0) {
       return { ok: false, reason: "nothing_to_push", message: "There are no changes to describe." };

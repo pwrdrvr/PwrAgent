@@ -116,6 +116,33 @@ describe("Details › Folders & git branch row", () => {
     });
   });
 
+  it("scans the tracked projects once, not once per streamed delta", () => {
+    // Every delta re-renders the rail with a fresh thread; finding the
+    // project whose branches to list scans every tracked project.
+    let rowsRead = 0;
+    const many = [
+      ...Array.from({ length: 49 }, (_, index) => ({ key: `other-${index}`, label: "Other", path: `/fixture/other-${index}` })),
+      ...tracked,
+    ] as unknown as NavigationDirectoryView[];
+    const counted = new Proxy(many, {
+      get(target, property, receiver) {
+        if (typeof property === "string" && /^\d+$/.test(property)) rowsRead += 1;
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    const delta = () => section({
+      desktopApi: { switchThreadBranch: vi.fn() },
+      trackedDirectories: counted,
+      // A delta brings a new thread object; its folders keep their identity.
+      thread: { ...thread },
+    });
+    const view = render(delta());
+    for (let index = 0; index < 20; index += 1) view.rerender(delta());
+    // One scan to resolve the branches and one for Attach folder's list.
+    expect(rowsRead).toBeLessThanOrEqual(2 * many.length);
+    expect(screen.getByRole("button", { name: "Branch: topic/x" })).toBeVisible();
+  });
+
   it("keeps a federated thread's branch read-only", () => {
     render(section({
       desktopApi: { switchThreadBranch: vi.fn() },
@@ -211,6 +238,22 @@ describe("Details › Folders & git Commit & push", () => {
     expect(api.readThreadCommitPushPlan).toHaveBeenCalledExactlyOnceWith(owned);
     expect(api.draftThreadCommitMessage).toHaveBeenCalledExactlyOnceWith(owned);
     expect(api.commitAndPushThread).toHaveBeenCalledExactlyOnceWith({ ...owned, message: "feat: draft", remote: "origin" });
+  });
+
+  it("reads and drafts a peer's checkout once, however often the rail re-renders", async () => {
+    const api = commitApi();
+    const props = () => section({
+      desktopApi: { ...api },
+      thread: { ...peerThread, gitWorkingState: { ...clean, dirtyFiles: 1 } },
+    });
+    const view = render(props());
+    fireEvent.click(screen.getByRole("button", { name: /Commit & push/ }));
+    const dialog = await screen.findByRole("dialog", { name: "Commit & push" });
+    await within(dialog).findByDisplayValue("feat: draft");
+    for (let index = 0; index < 40; index += 1) view.rerender(props());
+    await waitFor(() => expect(within(dialog).queryByText("Drafting…")).toBeNull());
+    expect(api.readThreadCommitPushPlan).toHaveBeenCalledOnce();
+    expect(api.draftThreadCommitMessage).toHaveBeenCalledOnce();
   });
 
   it("offers no Commit & push on an owner that predates it", () => {

@@ -52,6 +52,7 @@ import {
 } from "./thread-git-action-owner";
 
 type LinkedDirectory = NavigationThreadSummary["linkedDirectories"][number];
+type GitNote = { tone: "error" | "status"; text: string };
 
 export type DetailsFoldersHandoff = {
   directions: readonly ThreadWorkspaceHandoffDirection[];
@@ -269,11 +270,18 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
     [commitAndPush, draftMessage, readPlan],
   );
   const turnRunning = isNavigationThreadRunning(props.thread);
-  const [switchingTo, setSwitchingTo] = useState<{ thread: string; branch: string }>();
-  const [gitNote, setGitNote] = useState<{ thread: string; tone: "error" | "status"; text: string }>();
+  // Per thread: the section outlives a thread switch, and a peer's switch can
+  // take minutes, so one thread's switch settling must not end another's.
+  const [switchingTo, setSwitchingTo] = useState<Readonly<Record<string, string>>>({});
+  // Per thread, like switchingTo: one thread's result never replaces or
+  // clears another's.
+  const [gitNotes, setGitNotes] = useState<Readonly<Record<string, GitNote>>>({});
+  const setGitNote = (thread: string, next: GitNote | undefined): void => {
+    setGitNotes(({ [thread]: _previous, ...rest }) => (next ? { ...rest, [thread]: next } : rest));
+  };
   const [commitOpenFor, setCommitOpenFor] = useState<string>();
-  const switching = switchingTo?.thread === threadKey ? switchingTo.branch : undefined;
-  const note = gitNote?.thread === threadKey ? gitNote : undefined;
+  const switching = switchingTo[threadKey];
+  const note = gitNotes[threadKey];
   const refreshAfterGitWrite = async (): Promise<void> => {
     if (gitOwner) {
       void props.desktopApi?.refreshThreadGitWorkingState?.({ ...gitOwner, trigger: "user" })
@@ -284,20 +292,20 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
   const switchBranch = async (next: string): Promise<void> => {
     if (!switchApi || !gitOwner || switching) return;
     const thread = threadKey;
-    setGitNote(undefined);
-    setSwitchingTo({ thread, branch: next });
+    setGitNote(thread, undefined);
+    setSwitchingTo((current) => ({ ...current, [thread]: next }));
     try {
       const result = await switchApi({ ...gitOwner, branch: next });
       if (!result.ok) {
-        setGitNote({ thread, tone: "error", text: result.message });
+        setGitNote(thread, { tone: "error", text: result.message });
         return;
       }
       await refreshAfterGitWrite();
     } catch (error) {
       const details = error instanceof Error && error.message ? ` ${error.message}` : "";
-      setGitNote({ thread, tone: "error", text: `Could not switch branches.${details}` });
+      setGitNote(thread, { tone: "error", text: `Could not switch branches.${details}` });
     } finally {
-      setSwitchingTo(undefined);
+      setSwitchingTo(({ [thread]: _settled, ...rest }) => rest);
     }
   };
 
@@ -418,15 +426,23 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
   const onPrimary = Boolean(gitTarget) && gitTarget === primaryDirectory;
   // Branch names come from the owner's repository: a worktree shares its
   // repository's branches.
-  const branchGitStatus = onPrimary && switchApi
-    ? resolveBranchPickerGitStatus({
-      directory: gitTarget!,
-      remoteOwner: Boolean(gitOwner?.federationTarget),
-      trackedProjectsAreOwners: isFederationViewerWindow(),
-      ownerWorkspaceDirectories: props.ownerWorkspaceDirectories,
-      trackedDirectories: props.trackedDirectories,
-    })
-    : undefined;
+  // Keyed by primitives: every streamed delta brings a fresh thread, and
+  // resolving scans every tracked project.
+  const branchFolderId = onPrimary && switchApi ? gitTarget?.id : undefined;
+  const branchFolderPath = onPrimary && switchApi ? gitTarget?.path : undefined;
+  const remoteGitOwner = Boolean(gitOwner?.federationTarget);
+  const branchGitStatus = useMemo(
+    () => (branchFolderId !== undefined && branchFolderPath !== undefined
+      ? resolveBranchPickerGitStatus({
+        directory: { id: branchFolderId, path: branchFolderPath },
+        remoteOwner: remoteGitOwner,
+        trackedProjectsAreOwners: isFederationViewerWindow(),
+        ownerWorkspaceDirectories: props.ownerWorkspaceDirectories,
+        trackedDirectories: props.trackedDirectories,
+      })
+      : undefined),
+    [branchFolderId, branchFolderPath, props.ownerWorkspaceDirectories, props.trackedDirectories, remoteGitOwner],
+  );
   const branchOptions = useMemo(
     () => buildLocalBranchPickerOptions(branch, branchGitStatus ? { gitStatus: branchGitStatus } : undefined),
     [branch, branchGitStatus],
@@ -543,7 +559,7 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
                 className="details-row__action"
                 aria-haspopup="dialog"
                 onClick={() => {
-                  setGitNote(undefined);
+                  setGitNote(threadKey, undefined);
                   setCommitOpenFor(threadKey);
                 }}
               >
@@ -609,8 +625,7 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
           turnActive={turnRunning}
           onClose={() => setCommitOpenFor(undefined)}
           onDone={(result) => {
-            setGitNote({
-              thread: threadKey,
+            setGitNote(threadKey, {
               tone: "status",
               text: result.commit
                 ? `Committed ${result.commit} and pushed to ${result.remote}/${result.branch}.`

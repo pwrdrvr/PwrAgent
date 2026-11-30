@@ -23,13 +23,19 @@ export type ThreadGitActionTarget = {
  */
 export const THREAD_GIT_ACTIONS_CAPABILITY = "thread_git_actions_v1" satisfies FederationCapability;
 
+/**
+ * The owner's `no_checkout` refusal. A viewer on another machine shows it as
+ * the owner wrote it, so it names the machine by its role, not as "this".
+ */
+export const THREAD_GIT_NO_CHECKOUT_MESSAGE = "This thread has no checkout on the machine that owns it.";
+
 /** Why a thread Git action did not run. */
 export type ThreadGitActionRefusalReason =
   /** A turn is running, starting or queued to dispatch in the thread. */
   | "busy"
   /** The thread is locked, or is moving workspaces. */
   | "locked"
-  /** The thread has no checkout on this machine. */
+  /** The thread has no checkout on the instance that owns it. */
   | "no_checkout"
   /** Uncommitted or untracked changes would be carried onto the new branch. */
   | "dirty"
