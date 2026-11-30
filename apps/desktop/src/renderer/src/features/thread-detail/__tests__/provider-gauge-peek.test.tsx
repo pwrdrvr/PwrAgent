@@ -623,4 +623,27 @@ describe("AI provider gauge peek", () => {
     });
     expect(screen.getByRole("tabpanel", { name: /^Details/ })).toBeInTheDocument();
   });
+
+  it("shows the remote machine indicator in the peek when viewing a remote peer", async () => {
+    mockLayout();
+    render(
+      <ThreadContextPanel
+        activeTab="info"
+        backends={BACKENDS}
+        providerHost={{ remoteLabel: "M4 Mini" }}
+        pinned={false}
+        thread={thread}
+        onActiveTabChange={vi.fn()}
+      />,
+    );
+
+    const card = await openPeek();
+    expect(card.querySelector(".provider-peek__host")).toHaveTextContent("RemoteM4 Mini");
+  });
+
+  it("omits the remote machine indicator in the peek for local providers", async () => {
+    renderPanel();
+    const card = await openPeek();
+    expect(card.querySelector(".provider-peek__host")).toBeNull();
+  });
 });

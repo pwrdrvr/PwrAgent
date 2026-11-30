@@ -179,6 +179,7 @@ export function providerPeekEntries(
  */
 export function useProviderGaugePeek(options: {
   backends: BackendSummary[];
+  remoteLabel?: string;
   desktopApi?: PeekDesktopApi;
   onOpenPanel: () => void;
 }): {
@@ -209,6 +210,7 @@ export function useProviderGaugePeek(options: {
   const content = (): ReactNode => (
     <ProviderGaugePeekCard
       backends={optionsRef.current.backends}
+      remoteLabel={optionsRef.current.remoteLabel}
       desktopApi={optionsRef.current.desktopApi}
       // Only content passed through `update` re-places the card, so one
       // that grew by its pace lines on its own ran off the window's bottom.
@@ -232,7 +234,7 @@ export function useProviderGaugePeek(options: {
   useEffect(() => {
     if (visible) update(content());
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [options.backends, visible, update]);
+  }, [options.backends, options.remoteLabel, visible, update]);
 
   return {
     enter: (target) => {
@@ -257,6 +259,7 @@ export function useProviderGaugePeek(options: {
 
 export function ProviderGaugePeekCard(props: {
   backends: BackendSummary[];
+  remoteLabel?: string;
   desktopApi?: PeekDesktopApi;
   /** The pace lines changed the card's height: place it again. */
   onPaceChange?: () => void;
@@ -301,6 +304,12 @@ export function ProviderGaugePeekCard(props: {
           </button>
         ) : null}
       </div>
+      {props.remoteLabel ? (
+        <div className="provider-peek__host">
+          <span className="provider-status__host-scope is-remote">Remote</span>
+          <span className="provider-peek__host-name">{props.remoteLabel}</span>
+        </div>
+      ) : null}
       {entries.length ? (
         <ul className="provider-peek__list">
           {entries.map(({ backend, caps, credits, scopes }) => (

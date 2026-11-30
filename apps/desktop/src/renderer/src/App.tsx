@@ -178,6 +178,7 @@ import {
   type EditedFilesDock,
   type LaunchpadConnectionsDock,
 } from "./features/thread-detail/context-panels/context-tab";
+import type { ProviderStatusHostContext } from "./features/thread-detail/context-panels/ProviderStatusPanel";
 import { ThreadPlaceholderHeader } from "./features/thread-detail/ThreadPlaceholderHeader";
 import { handoffLaunchpadComposer } from "./features/composer/launchpad-composer-handoff";
 import { hasComposerDraftContent } from "./features/composer/useComposerDraftStore";
@@ -3949,6 +3950,39 @@ function DesktopAppShell(props: {
       offline: owner?.availability === "offline",
     };
   })();
+  const openProviderSettings = useCallback(
+    (focus?: string) => openSettingsSection("models", focus),
+    [openSettingsSection],
+  );
+  const providerHostRemoteLabel = activeFederationTarget
+    ? (federationMachines.find((candidate) => candidate.instanceId === activeFederationTarget.instanceId)?.shortLabel
+      ?? federationMachines.find((candidate) => candidate.instanceId === activeFederationTarget.instanceId)?.label
+      ?? navigation.selectedThread?.federation?.instanceLabel
+      ?? readRendererFederationLabel()
+      ?? activeFederationTarget.instanceId)
+    : undefined;
+  const providerHostLocalLabel = localMachine.shortLabel ?? localMachine.label;
+  const providerHost = useMemo<ProviderStatusHostContext | undefined>(() => {
+    if (!providerHostRemoteLabel) return undefined;
+    return {
+      remoteLabel: providerHostRemoteLabel,
+      ...(!windowFederationTarget
+        ? {
+            local: {
+              label: providerHostLocalLabel,
+              backends: windowBackendSummaries.backends,
+              backendError: windowBackendSummaries.error,
+            },
+          }
+        : {}),
+    };
+  }, [
+    providerHostRemoteLabel,
+    windowFederationTarget,
+    providerHostLocalLabel,
+    windowBackendSummaries.backends,
+    windowBackendSummaries.error,
+  ]);
   const mastheadActions = {
     voiceControl: directorVoiceControl,
     notificationsControl: agentNotices.control,
@@ -4263,6 +4297,8 @@ function DesktopAppShell(props: {
         bindOptimisticUserMessageToTurn: session.bindOptimisticUserMessageToTurn,
         backendError: backendSummaries.error,
         backends: backendSummaries.backends,
+        providerHost,
+        onOpenProviderSettings: openProviderSettings,
         onRequestAntigravityQuota: backendSummaries.requestAntigravityQuota,
         applications,
         codexFastAllowed:

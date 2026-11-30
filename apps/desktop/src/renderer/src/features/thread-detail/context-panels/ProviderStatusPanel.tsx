@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import type { BackendRuntimeBuild, BackendSummary } from "@pwragent/shared/contracts/backend";
 import { usageLimitProviderForBackend } from "@pwragent/shared/contracts/usage-activity";
 import { PopoutIcon } from "../../../icons";
@@ -26,10 +26,23 @@ import {
 import type { LimitAccount } from "../../federation-activity/usage-limits";
 import { ProviderLimitRow, ProviderLimitScopes } from "./ProviderLimitRow";
 
+export type ProviderStatusHostContext = {
+  /** Remote peer's display name when the active view belongs to another machine. */
+  remoteLabel?: string;
+  /** Local machine's provider status, allowing a toggle between the remote peer and this machine. */
+  local?: {
+    label: string;
+    backends: BackendSummary[];
+    backendError?: string;
+  };
+};
+
 type ProviderStatusPanelProps = {
   backends: BackendSummary[];
   backendError?: string;
   desktopApi?: Pick<DesktopApi, "openUsageActivity" | "readUsageActivity">;
+  host?: ProviderStatusHostContext;
+  onOpenProviderSettings?: (focus?: string) => void;
 };
 
 /**
@@ -46,7 +59,20 @@ export const ProviderStatusPanel = memo(function ProviderStatusPanel(props: Prov
   useEffect(() => {
     window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
   }, []);
-  const chartableBackends = props.backends.filter((backend) => backend.available
+  const remoteLabel = props.host?.remoteLabel;
+  const localHost = props.host?.local;
+  const hasRemoteHost = Boolean(remoteLabel);
+  const canToggleLocal = Boolean(hasRemoteHost && localHost);
+  const [hostView, setHostView] = useState<"remote" | "local">("remote");
+  useEffect(() => {
+    setHostView("remote");
+  }, [remoteLabel]);
+  const viewingLocalOverride = canToggleLocal && hostView === "local";
+  const viewingRemote = hasRemoteHost && !viewingLocalOverride;
+  const displayedBackends = viewingLocalOverride ? localHost!.backends : props.backends;
+  const displayedError = viewingLocalOverride ? localHost!.backendError : props.backendError;
+
+  const chartableBackends = displayedBackends.filter((backend) => backend.available
     && usageLimitProviderForBackend(backend.kind) && backend.rateLimits?.some((limit) => limit.usedPercent !== undefined));
   const pace = useLocalUsagePace(
     chartableBackends.length ? props.desktopApi?.readUsageActivity : undefined,
@@ -55,7 +81,7 @@ export const ProviderStatusPanel = memo(function ProviderStatusPanel(props: Prov
   );
   // Reset times are relative to the backends' latest refresh, not each render.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const now = useMemo(() => Date.now(), [props.backends]);
+  const now = useMemo(() => Date.now(), [displayedBackends]);
   const openUsageActivity = props.desktopApi?.openUsageActivity;
 
   return (
@@ -73,11 +99,44 @@ export const ProviderStatusPanel = memo(function ProviderStatusPanel(props: Prov
           </button>
         ) : null}
       </div>
-      {props.backendError ? (
-        <p className="context-empty">{props.backendError}</p>
-      ) : props.backends.length > 0 ? (
+      {hasRemoteHost ? (
+        <div className="provider-status__host-bar">
+          <span className={`provider-status__host-scope${viewingRemote ? " is-remote" : ""}`}>
+            {viewingRemote ? "Remote" : "Local"}
+          </span>
+          {canToggleLocal ? (
+            <div
+              className="automation-segmented automation-segmented--compact provider-status__host-switch"
+              role="group"
+              aria-label="Provider machine"
+            >
+              <button
+                type="button"
+                className={`automation-segmented__button${viewingRemote ? " is-active" : ""}`}
+                aria-pressed={viewingRemote}
+                onClick={() => setHostView("remote")}
+              >
+                {remoteLabel}
+              </button>
+              <button
+                type="button"
+                className={`automation-segmented__button${!viewingRemote ? " is-active" : ""}`}
+                aria-pressed={!viewingRemote}
+                onClick={() => setHostView("local")}
+              >
+                {localHost!.label}
+              </button>
+            </div>
+          ) : (
+            <span className="provider-status__host-name">{remoteLabel}</span>
+          )}
+        </div>
+      ) : null}
+      {displayedError ? (
+        <p className="context-empty">{displayedError}</p>
+      ) : displayedBackends.length > 0 ? (
         <ul className="backend-status-list">
-          {props.backends.map((backend) => (
+          {displayedBackends.map((backend) => (
             <li key={backend.kind} className="backend-status-list__item">
               <div className="backend-status-list__summary">
                 <span
@@ -95,7 +154,13 @@ export const ProviderStatusPanel = memo(function ProviderStatusPanel(props: Prov
                   {backend.available ? "Available" : unavailableLabel(backend)}
                 </span>
               </div>
-              {backend.available ? null : <UnavailableDetail backend={backend} />}
+              {backend.available ? null : (
+                <UnavailableDetail
+                  backend={backend}
+                  remoteLabel={viewingRemote ? remoteLabel : undefined}
+                  onOpenProviderSettings={viewingRemote ? undefined : props.onOpenProviderSettings}
+                />
+              )}
               {backend.available && hasProviderMetadata(backend) ? (
                 <ProviderFacts
                   backend={backend}
@@ -222,9 +287,42 @@ function unavailableLabel(backend: BackendSummary): string {
   return backend.kind === "claude" ? claudeProviderStatus(backend.claude).label : "Unavailable";
 }
 
-function UnavailableDetail({ backend }: { backend: BackendSummary }) {
+function providerSettingsFocus(backend: BackendSummary): string | undefined {
+  if (backend.kind === "claude") return "claude";
+  if (backend.kind === "codex") return "codex";
+  if (backend.acp?.registryId) return backend.acp.registryId;
+  if (backend.kind.startsWith("acp:")) return backend.kind.slice("acp:".length) || undefined;
+  return undefined;
+}
+
+function UnavailableDetail({
+  backend,
+  remoteLabel,
+  onOpenProviderSettings,
+}: {
+  backend: BackendSummary;
+  remoteLabel?: string;
+  onOpenProviderSettings?: (focus?: string) => void;
+}) {
   const detail = backend.unavailableReason?.trim();
-  return detail ? <p className="backend-status-list__reason">{detail}</p> : null;
+  return (
+    <>
+      {detail ? <p className="backend-status-list__reason">{detail}</p> : null}
+      {remoteLabel ? (
+        <p className="backend-status-list__remote-note">
+          Manage in Settings on {remoteLabel}.
+        </p>
+      ) : onOpenProviderSettings ? (
+        <button
+          className="context-panel__section-action backend-status-list__action"
+          onClick={() => onOpenProviderSettings(providerSettingsFocus(backend))}
+          type="button"
+        >
+          Open {backend.label} Settings
+        </button>
+      ) : null}
+    </>
+  );
 }
 
 /**
