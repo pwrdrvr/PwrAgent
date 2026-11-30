@@ -14221,7 +14221,11 @@ command = "pnpm dev"
     }
   });
 
-  it("keeps an ACP form pending when an option and a screenshot share one field", async () => {
+  it.each([
+    { scenario: "an exclusive choice has a screenshot", values: ["Red"], imageQuestion: "color", error: /Submit the screenshots as an Other answer/ },
+    { scenario: "a mixed answer has no screenshots", values: ["Red", "More detail"], imageQuestion: undefined, error: /Choose an option or submit an Other answer/ },
+    { scenario: "a mixed answer has a screenshot on a different question", values: ["Red", "More detail"], imageQuestion: "note", error: /Choose an option or submit an Other answer/ },
+  ])("keeps an ACP form pending when $scenario", async ({ values, imageQuestion, error }) => {
     const backend = "acp:kimi";
     const threadId = "acp-exclusive-other";
     const transport = new FakeAcpAgentTransport({
@@ -14252,28 +14256,34 @@ command = "pnpm dev"
         _meta: { "cognition.ai/allowOther": true },
         requestedSchema: {
           type: "object",
-          properties: { color: { type: "string", oneOf: [{ const: "red", title: "Red" }] } },
+          required: ["note"],
+          properties: {
+            color: { type: "string", oneOf: [{ const: "red", title: "Red" }] },
+            note: { type: "string", title: "Any notes?" },
+          },
         },
       }, 42);
+      void providerReply.catch(() => undefined);
       await waitForCondition(() => registry.getPendingRequestForThread(identity) !== undefined);
-      const submission = {
-        ...identity,
-        requestId: "42",
-        answerImages: [{ questionId: "color", image: { type: "localImage" as const, name: "sample.png", path: sourcePath } }],
-      };
+      const submission = { ...identity, requestId: "42" };
+      const image = { type: "localImage" as const, name: "sample.png", path: sourcePath };
       await expect(registry.submitServerRequest({
         ...submission,
-        response: { answers: { color: { answers: ["Red"] } } },
-      })).rejects.toThrow(/Submit the screenshots as an Other answer/);
+        response: { answers: { color: { answers: values } } },
+        ...(imageQuestion ? { answerImages: [{ questionId: imageQuestion, image }] } : {}),
+      })).rejects.toThrow(error);
       expect(registry.getPendingRequestForThread(identity)?.params.requestId).toBe("42");
 
       await registry.submitServerRequest({
         ...submission,
-        response: { answers: { color: { answers: [] } } },
+        response: { answers: { color: { answers: ["Red"], kind: "text" }, note: { answers: ["Ready"] } } },
+        answerImages: [{ questionId: "color", image }],
       });
-      const reply = await providerReply as { action: string; content: { color: string } };
+      const reply = await providerReply as { action: string; content: { color: string; note: string } };
       expect(reply.action).toBe("accept");
-      const [heading, ownedPath] = reply.content.color.split("\n");
+      expect(reply.content.note).toBe("Ready");
+      const [typed, heading, ownedPath] = reply.content.color.split("\n");
+      expect(typed).toBe("Red");
       expect(heading).toBe("Attached screenshot (open the file to view it):");
       expect(ownedPath).toContain(path.join("state", "thread-assets"));
       await expect(readFile(ownedPath!)).resolves.toEqual(await readFile(sourcePath));

@@ -2,6 +2,7 @@ import type {
   AppServerToolRequestUserInputQuestion,
   AppServerToolRequestUserInputResponse,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { questionnaireAnswerStrings, validateExclusiveQuestionnaireAnswer } from "../questionnaire-answer";
 
 /**
  * Agent questions arrive in two ACP shapes, and both are shown on the
@@ -125,13 +126,20 @@ export function acpElicitationUserInput(params: Record<string, unknown>): AcpEli
       // Entries, not assignment: a `__proto__` key must stay an own property.
       const content: Array<[string, AcpFormContentValue]> = [];
       for (const question of ordered) {
-        const values = answerStrings(ownValue(answers, question.key));
+        const answer = ownValue(answers, question.key);
+        const values = questionnaireAnswerStrings(answer);
         if (values.length === 0) continue;
         if (question.kind === "text") {
           content.push([question.key, values.join("\n")]);
           continue;
         }
         const byLabel = new Map(question.options.map((option) => [option.label, option.value]));
+        if (question.kind === "choice" && question.otherIsValue && !question.otherKey) {
+          validateExclusiveQuestionnaireAnswer(answer, values, (value) => byLabel.has(value));
+          const option = answer?.kind === "text" ? undefined : byLabel.get(values[0]!);
+          content.push([question.key, option ?? values.join("\n")]);
+          continue;
+        }
         const chosen = values.flatMap((value) => {
           const option = byLabel.get(value);
           return option === undefined ? [] : [option];
@@ -140,12 +148,7 @@ export function acpElicitationUserInput(params: Record<string, unknown>): AcpEli
         if (question.kind === "multi") {
           if (chosen.length > 0) content.push([question.key, chosen]);
         } else if (chosen[0] !== undefined) {
-          if (other && question.otherIsValue && !question.otherKey) {
-            throw new Error("Choose an option or submit an Other answer. This question accepts only one.");
-          }
           content.push([question.key, chosen[0]]);
-        } else if (other && question.otherIsValue && !question.otherKey) {
-          content.push([question.key, other]);
         }
         if (other && question.otherKey) content.push([question.otherKey, other]);
       }
@@ -274,7 +277,7 @@ export function grokAskUserQuestionInput(raw: Record<string, unknown>): GrokUser
       const answered: Array<[string, string[]]> = [];
       const annotations: Array<[string, { notes: string }]> = [];
       asked.forEach((question, index) => {
-        const values = answerStrings(ownValue(answers, String(index)));
+        const values = questionnaireAnswerStrings(ownValue(answers, String(index)));
         if (values.length === 0) return;
         const labels = new Set(question.options.map((option) => option.label));
         const chosen = values.filter((value) => labels.has(value));
@@ -298,17 +301,8 @@ export function userInputAnswers(response: unknown): UserInputAnswers | undefine
 }
 
 /** The record's own value at `key`, never one it inherits. */
-function ownValue(record: Record<string, unknown>, key: string): unknown {
+function ownValue<T>(record: Record<string, T>, key: string): T | undefined {
   return Object.hasOwn(record, key) ? record[key] : undefined;
-}
-
-function answerStrings(answer: unknown): string[] {
-  const values = asRecord(answer)?.answers;
-  if (!Array.isArray(values)) return [];
-  return values.flatMap((value) => {
-    const trimmed = typeof value === "string" ? value.trim() : "";
-    return trimmed ? [trimmed] : [];
-  });
 }
 
 function text(value: unknown): string | undefined {

@@ -51,6 +51,8 @@ describe("acpElicitationUserInput", () => {
     expect(() => input.content({
       color: { answers: ["Red", "Attached screenshot (open the file to view it):\n/screens/red.png"] },
     })).toThrow(/Other answer/);
+    expect(input.content({ color: { answers: ["Red"] } })).toEqual({ color: "red" });
+    expect(input.content({ color: { answers: ["Red"], kind: "text" } })).toEqual({ color: "Red" });
   });
 
   it("keeps a screenshot as Other even when an option label matches the generated entry", () => {
@@ -90,12 +92,16 @@ describe("acpElicitationUserInput", () => {
     };
 
     fc.assert(fc.property(
-      fc.boolean(),
+      fc.constantFrom("none", "option", "literal-other"),
       fc.uniqueArray(fc.stringMatching(/^\/screens\/[a-z]{1,8}\.png$/), { minLength: 1, maxLength: 10 }),
-      (pickOption, paths) => {
+      (answer, paths) => {
+        const pickOption = answer === "option";
         for (const field of fields) {
-          const values = field.kind !== "text" && pickOption ? ["Red"] : [];
-          const response = { answers: { [field.key]: { answers: values } } };
+          const literalOther = answer === "literal-other" && field.key === "single";
+          const values = (field.kind !== "text" && pickOption) || literalOther ? ["Red"] : [];
+          const response = {
+            answers: { [field.key]: { answers: values, ...(literalOther ? { kind: "text" } : {}) } },
+          };
           const images = paths.map((path) => ({ questionId: field.key, path }));
           const append = () => appendQuestionnaireAnswerImages(request, response, images);
           if (field.key === "locked" || (field.key === "single" && pickOption)) {
@@ -109,6 +115,7 @@ describe("acpElicitationUserInput", () => {
           for (const path of paths) {
             expect((content[target] as string).split("\n")).toContain(path);
           }
+          if (literalOther) expect(content[target]).toMatch(/^Red\n/);
           if (pickOption && other) {
             expect(content[field.key]).toEqual(field.kind === "multi" ? ["red"] : "red");
           }

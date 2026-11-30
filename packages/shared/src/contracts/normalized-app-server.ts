@@ -2363,6 +2363,8 @@ export type AppServerToolRequestUserInputQuestion = {
  */
 export type AppServerToolRequestUserInputAnswer = {
   answers: string[];
+  /** For an exclusive Other answer, these strings are literal text even if one matches an option label. */
+  kind?: "text";
 };
 
 export type AppServerToolRequestUserInputResponse = {
