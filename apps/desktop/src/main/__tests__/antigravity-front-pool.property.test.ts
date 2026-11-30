@@ -1,7 +1,7 @@
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ANTIGRAVITY_ACP_STRATEGY } from "../acp/acp-local-strategies";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
@@ -37,6 +37,7 @@ type Action =
   | { type: "turn"; thread: number }
   | { type: "access"; thread: number; access: Access }
   | { type: "settle"; thread: number }
+  | { type: "runtime-option"; thread: number; sweepFirst: boolean }
   | { type: "expect-front"; group: Group; live: boolean }
   | { type: "idle" };
 
@@ -45,8 +46,11 @@ const modeValues = [
   { value: "default", name: "Default" },
   { value: "accept-edits", name: "Accept Edits" },
 ];
-const modeOptions = [{
+const runtimeOptions = [{
   type: "select", id: "mode", category: "mode", name: "Mode", currentValue: "default", options: modeValues,
+}, {
+  type: "select", id: "speed", name: "Speed", currentValue: "normal",
+  options: [{ value: "normal", name: "Normal" }, { value: "fast", name: "Fast" }],
 }];
 
 async function exercise(actions: Action[]): Promise<void> {
@@ -94,7 +98,7 @@ async function exercise(actions: Action[]): Promise<void> {
       fronts.push(front);
       return new class extends FakeAcpAgentTransport {
         override async request(method: string, params?: Record<string, unknown>): Promise<unknown> {
-          expect(front.closed).toBe(false);
+          if (front.closed) throw new Error("ACP transport is closed");
           const sessionId = String(params?.sessionId ?? "");
           switch (method) {
             case "initialize":
@@ -102,7 +106,7 @@ async function exercise(actions: Action[]): Promise<void> {
             case "session/new": {
               const created = `session-${++nextSession}`;
               front.loaded.add(created);
-              return { sessionId: created, configOptions: modeOptions };
+              return { sessionId: created, configOptions: runtimeOptions };
             }
             case "session/load":
               // A transfer closes the session on its previous process first.
@@ -110,12 +114,13 @@ async function exercise(actions: Action[]): Promise<void> {
                 if (other !== front) expect(other.loaded.has(sessionId)).toBe(false);
               }
               front.loaded.add(sessionId);
-              return { sessionId, configOptions: modeOptions };
+              return { sessionId, configOptions: runtimeOptions };
             case "session/close":
               expect(front.loaded.delete(sessionId)).toBe(true);
               return {};
             case "session/set_config_option":
-              return { configOptions: modeOptions };
+              expect(front.loaded.has(sessionId)).toBe(true);
+              return { configOptions: runtimeOptions };
             case "session/prompt":
               expect(front.loaded.has(sessionId)).toBe(true);
               this.emitSessionUpdate(sessionId, {
@@ -214,6 +219,38 @@ async function exercise(actions: Action[]): Promise<void> {
         case "expect-front":
           expect(liveFronts().some((front) => front.group === action.group)).toBe(action.live);
           break;
+        case "runtime-option": {
+          const threadId = threadIds[action.thread]!;
+          const front = liveFronts().find((candidate) => candidate.group === groupOf(model.threads[action.thread]!));
+          expect(front?.loaded.size).toBe(0);
+          const scheduler = fc.schedulerFor(action.sweepFirst ? [2, 1] : [1, 2]);
+          const clientSelected = Promise.withResolvers<void>();
+          // Delay delivery to the caller after the real per-session lock releases.
+          const lock = acpBackend["environmentClientLocks"];
+          const run = lock.run.bind(lock);
+          using _handout = vi.spyOn(lock, "run").mockImplementationOnce(async (key, task) => {
+            const selected = await run(key, task);
+            const delivery = scheduler.schedule(Promise.resolve(selected), "client delivery");
+            clientSelected.resolve();
+            return await delivery;
+          });
+          const update = registry.setAcpSessionRuntimeOption({
+            backend, threadId, source: "configOption", optionId: "speed", value: "fast",
+          });
+          void update.catch(() => undefined);
+          await Promise.race([clientSelected.promise, update]);
+          const swept = scheduler.schedule(Promise.resolve(), "idle sweep").then(() => acpBackend.closeIdleSessions({
+            idleMs: 0, isSessionBusy: () => false,
+          }));
+          await scheduler.waitOne();
+          if (action.sweepFirst) await swept;
+          else await update;
+          await scheduler.waitAll();
+          await swept;
+          expect((await update).runtimeState?.configValues?.speed).toBe("fast");
+          if (action.sweepFirst) expect(liveFronts()).toContain(front);
+          break;
+        }
         case "idle": {
           // The first sweep starts the clock for sessions it has not seen.
           for (let pass = 0; pass < 2; pass++) {
@@ -311,6 +348,25 @@ describe("Antigravity process pool", () => {
       { type: "idle" },
       { type: "expect-front", group: "default/node", live: false },
       { type: "turn", thread: 0 },
+    ]);
+  });
+
+  it.each([
+    { order: "before", sweepFirst: true },
+    { order: "after", sweepFirst: false },
+  ])("applies a runtime option when the sweep runs $order the write", async ({ sweepFirst }) => {
+    await exercise([
+      { type: "start", access: "default" },
+      { type: "start", access: "default" },
+      { type: "environment", thread: 0, environment: "node" },
+      { type: "environment", thread: 1, environment: "node" },
+      { type: "turn", thread: 0 },
+      { type: "turn", thread: 1 },
+      // Targeted closes keep the front because each can only judge one route.
+      { type: "settle", thread: 0 },
+      { type: "settle", thread: 1 },
+      { type: "runtime-option", thread: 0, sweepFirst },
+      { type: "idle" },
     ]);
   });
 

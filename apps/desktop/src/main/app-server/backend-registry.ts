@@ -2861,7 +2861,7 @@ export class DesktopBackendRegistry {
           }
           return;
         }
-        // interruptTurn reaches an ACP review through getClientForSession,
+        // interruptTurn reaches an ACP review through acquireClientForSession,
         // which may prepare or launch a client. Cancel it in place instead.
         const review = this.managedReviewService.findReviewForParentTurn({
           backend: turn.backend,
@@ -7354,10 +7354,11 @@ export class DesktopBackendRegistry {
         this.resolvePassSetupVariablesToAgentsFn(),
       ),
     );
-    const client = await this.acpBackend.getClientForSession(
+    using lease = await this.acpBackend.acquireClientForSession(
       params.backend,
       params.threadId,
     );
+    const { client } = lease;
     const session = this.acpBackend.getSession(params.backend, params.threadId);
     if (!session) {
       throw new Error(`ACP session not found: ${params.threadId}`);
@@ -14842,10 +14843,11 @@ export class DesktopBackendRegistry {
     if (!isAcpBackendId(params.backend)) {
       throw new Error(`Backend ${params.backend} is not an ACP backend.`);
     }
-    const client = await this.acpBackend.getClientForSession(
+    using lease = await this.acpBackend.acquireClientForSession(
       params.backend,
       params.threadId,
     );
+    const { client } = lease;
     if (validateActiveTurn) {
       const active = this.getActiveTurnForThread(params);
       if (!active) {
@@ -17022,10 +17024,11 @@ export class DesktopBackendRegistry {
   ): Promise<void> {
     const session = this.acpBackend.getSession(params.backend, params.threadId);
     if (!session) throw new Error(`ACP session not found: ${params.threadId}`);
-    const client = await this.acpBackend.getClientForSession(
+    using lease = await this.acpBackend.acquireClientForSession(
       params.backend,
       params.threadId,
     );
+    const { client } = lease;
     await client.ensureSession?.(session);
     const registryId = this.acpBackend.getInstalledAgent(params.backend)
       ?.registryId;
