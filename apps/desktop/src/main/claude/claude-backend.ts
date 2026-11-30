@@ -1182,6 +1182,12 @@ export class ClaudeBackend {
     }
   }
 
+  /** One listed durable thread, matching `listThreads()` membership without scanning every file. */
+  async readListedThreadSummary(threadId: string): Promise<AppServerThreadSummary | undefined> {
+    const session = await this.store.readListedSession(threadId);
+    return session ? this.threadSummary(session) : undefined;
+  }
+
   private threadDeletionBusy(threadId: string): boolean {
     return this.sessions.has(threadId) || this.starting.has(threadId)
       || this.rewinding.has(threadId) || this.rewindQueries.has(threadId);

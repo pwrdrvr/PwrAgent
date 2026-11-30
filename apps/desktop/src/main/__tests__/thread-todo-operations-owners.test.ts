@@ -1,11 +1,14 @@
 import { describe, expect, it, vi } from "vitest";
-import type { AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
+import type { AppServerBackendKind, AppServerThreadSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
 
 const fixture = vi.hoisted(() => ({
   cards: [] as ThreadTodo[],
   listThreads: vi.fn(async (_params: Record<string, unknown>): Promise<AppServerThreadSummary[]> => []),
+  resolveLocalTodoOwner: vi.fn(async (_params: { backend: AppServerBackendKind; threadId: string }): Promise<AppServerThreadSummary | undefined> => undefined),
   managed: new Set<string>(),
+  readManagedFull: vi.fn(() => fixture.managed),
+  readManagedScoped: vi.fn((keys: readonly string[]) => new Set(keys.filter((key) => fixture.managed.has(key)))),
   loadIndex: vi.fn(),
   raisePlan: vi.fn(async (_registry: unknown, thread: { threadId: string }, plan: { title: string }) => ({
     id: "plan-card", backend: "codex", threadId: thread.threadId, key: "plan", kind: "reminder", status: "open",
@@ -14,10 +17,17 @@ const fixture = vi.hoisted(() => ({
 }));
 
 vi.mock("../app-server/backend-registry", () => ({
-  getDesktopBackendRegistry: () => ({ listThreads: fixture.listThreads, isIncompleteThreadList: () => false }),
+  getDesktopBackendRegistry: () => ({
+    listThreads: fixture.listThreads,
+    isIncompleteThreadList: () => false,
+    resolveLocalTodoOwner: fixture.resolveLocalTodoOwner,
+  }),
 }));
 vi.mock("../storage/desktop-overlay-store", () => ({
-  getDesktopOverlayStore: () => ({ readManagedSubAgentThreadKeys: () => fixture.managed }),
+  getDesktopOverlayStore: () => ({
+    readManagedSubAgentThreadKeys: fixture.readManagedFull,
+    readManagedSubAgentThreadKeysForOwners: fixture.readManagedScoped,
+  }),
 }));
 vi.mock("../app-server/navigation-query-source", () => ({ loadLocalNavigationQueryIndex: fixture.loadIndex }));
 vi.mock("../thread-todos/thread-todo-runtime", () => ({
@@ -34,9 +44,11 @@ vi.mock("../thread-reviews/thread-review-runtime", () => ({ getThreadReviewServi
 
 import { localThreadTodoOperations } from "../thread-todos/thread-todo-operations";
 
-function card(threadId: string, createdAt: number): ThreadTodo {
-  return { id: `card-${threadId}`, backend: "codex", threadId, kind: "reminder", status: "open",
-    title: `Card for ${threadId}`, createdAt, updatedAt: createdAt };
+function card(threadId: string, createdAt: number, overrides: Partial<ThreadTodo> = {}): ThreadTodo {
+  return {
+    id: `card-${threadId}`, backend: "codex", threadId, kind: "reminder", status: "open",
+    title: `Card for ${threadId}`, createdAt, updatedAt: createdAt, ...overrides,
+  };
 }
 
 function thread(id: string, overrides: Partial<AppServerThreadSummary> = {}): AppServerThreadSummary {
@@ -47,6 +59,10 @@ describe("listing To-dos on their owner", () => {
   it("checks cards against the lightweight provider listing without loading the navigation index", async () => {
     fixture.cards = [card("active", 3), card("archived", 2), card("private", 1)];
     fixture.managed = new Set(["codex:private"]);
+    fixture.listThreads.mockClear();
+    fixture.resolveLocalTodoOwner.mockClear();
+    fixture.readManagedFull.mockClear();
+    fixture.readManagedScoped.mockClear();
     fixture.listThreads.mockResolvedValue([
       thread("active", { title: "Active thread" }),
       thread("archived", { archivedAt: 5 }),
@@ -63,14 +79,98 @@ describe("listing To-dos on their owner", () => {
       enrichDirectories: false,
       skipPendingDirectoryEnrichment: true,
     });
+    expect(fixture.readManagedScoped).toHaveBeenCalledExactlyOnceWith(["codex:active", "codex:archived", "codex:private"]);
+    expect(fixture.readManagedFull).not.toHaveBeenCalled();
+    expect(fixture.resolveLocalTodoOwner).not.toHaveBeenCalled();
     expect(fixture.loadIndex).not.toHaveBeenCalled();
+  });
+
+  it("resolves a single-thread open query via targeted owner and managed lookups without scanning inventory", async () => {
+    fixture.cards = [card("active", 3), card("active", 2, { id: "card-active-2" })];
+    fixture.managed = new Set();
+    fixture.listThreads.mockClear();
+    fixture.resolveLocalTodoOwner.mockClear();
+    fixture.readManagedFull.mockClear();
+    fixture.readManagedScoped.mockClear();
+    fixture.resolveLocalTodoOwner.mockResolvedValue(thread("active", { title: "Active thread" }));
+
+    const response = await localThreadTodoOperations.listTodos({
+      status: "open",
+      backend: "codex",
+      threadId: "active",
+    });
+
+    expect(response.todos.map((todo) => [todo.id, todo.threadTitle])).toEqual([
+      ["card-active", "Active thread"],
+      ["card-active-2", "Active thread"],
+    ]);
+    expect(fixture.resolveLocalTodoOwner).toHaveBeenCalledExactlyOnceWith({ backend: "codex", threadId: "active" });
+    expect(fixture.readManagedScoped).toHaveBeenCalledExactlyOnceWith(["codex:active"]);
+    expect(fixture.readManagedFull).not.toHaveBeenCalled();
+    expect(fixture.listThreads).not.toHaveBeenCalled();
+    expect(fixture.loadIndex).not.toHaveBeenCalled();
+  });
+
+  it("excludes archived, federated, missing, and managed sub-agent owners on single-thread queries", async () => {
+    fixture.listThreads.mockClear();
+    fixture.resolveLocalTodoOwner.mockClear();
+    fixture.readManagedFull.mockClear();
+    fixture.readManagedScoped.mockClear();
+
+    // Managed sub-agent: filtered before any provider lookup.
+    fixture.cards = [card("private", 1)];
+    fixture.managed = new Set(["codex:private"]);
+    expect((await localThreadTodoOperations.listTodos({ status: "open", backend: "codex", threadId: "private" })).todos).toEqual([]);
+    expect(fixture.readManagedScoped).toHaveBeenCalledExactlyOnceWith(["codex:private"]);
+    expect(fixture.resolveLocalTodoOwner).not.toHaveBeenCalled();
+    expect(fixture.listThreads).not.toHaveBeenCalled();
+
+    // Archived owner
+    fixture.managed = new Set();
+    fixture.cards = [card("archived", 1)];
+    fixture.resolveLocalTodoOwner.mockResolvedValueOnce(thread("archived", { archivedAt: 10 }));
+    expect((await localThreadTodoOperations.listTodos({ status: "open", backend: "codex", threadId: "archived" })).todos).toEqual([]);
+
+    // Federated owner
+    fixture.cards = [card("peer-thread", 1)];
+    fixture.resolveLocalTodoOwner.mockResolvedValueOnce({
+      ...thread("peer-thread"),
+      federation: { instanceLabel: "Peer" },
+    } as AppServerThreadSummary);
+    expect((await localThreadTodoOperations.listTodos({ status: "open", backend: "codex", threadId: "peer-thread" })).todos).toEqual([]);
+
+    // Missing owner
+    fixture.cards = [card("missing", 1)];
+    fixture.resolveLocalTodoOwner.mockResolvedValueOnce(undefined);
+    expect((await localThreadTodoOperations.listTodos({ status: "open", backend: "codex", threadId: "missing" })).todos).toEqual([]);
+
+    expect(fixture.readManagedFull).not.toHaveBeenCalled();
+    expect(fixture.listThreads).not.toHaveBeenCalled();
+  });
+
+  it("propagates targeted owner lookup failures instead of hiding cards", async () => {
+    fixture.cards = [card("broken", 1)];
+    fixture.managed = new Set();
+    fixture.resolveLocalTodoOwner.mockRejectedValueOnce(new Error("Owner lookup failed"));
+
+    await expect(localThreadTodoOperations.listTodos({
+      status: "open",
+      backend: "codex",
+      threadId: "broken",
+    })).rejects.toThrow("Owner lookup failed");
   });
 
   it("reads no listing when there are no cards", async () => {
     fixture.cards = [];
     fixture.listThreads.mockClear();
+    fixture.resolveLocalTodoOwner.mockClear();
+    fixture.readManagedFull.mockClear();
+    fixture.readManagedScoped.mockClear();
     expect((await localThreadTodoOperations.listTodos({ status: "open" })).todos).toEqual([]);
     expect(fixture.listThreads).not.toHaveBeenCalled();
+    expect(fixture.resolveLocalTodoOwner).not.toHaveBeenCalled();
+    expect(fixture.readManagedFull).not.toHaveBeenCalled();
+    expect(fixture.readManagedScoped).not.toHaveBeenCalled();
   });
 
   it("returns a single thread's completed to-dos even if the thread is archived without scanning owners", async () => {
@@ -82,7 +182,9 @@ describe("listing To-dos on their owner", () => {
       startedThread: { backend: "codex", threadId: "child-1" },
     };
     fixture.cards = [archivedDone];
+    fixture.managed = new Set();
     fixture.listThreads.mockClear();
+    fixture.resolveLocalTodoOwner.mockClear();
     fixture.listThreads.mockResolvedValue([thread("archived", { archivedAt: 5 })]);
 
     const scoped = await localThreadTodoOperations.listTodos({
@@ -92,6 +194,7 @@ describe("listing To-dos on their owner", () => {
     });
     expect(scoped.todos).toEqual([archivedDone]);
     expect(fixture.listThreads).not.toHaveBeenCalled();
+    expect(fixture.resolveLocalTodoOwner).not.toHaveBeenCalled();
 
     // Unscoped completed listing still filters archived threads out of the global panel.
     const globalDone = await localThreadTodoOperations.listTodos({ status: "done" });
