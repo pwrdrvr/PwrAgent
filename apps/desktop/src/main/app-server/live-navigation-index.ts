@@ -94,6 +94,16 @@ type Source = {
   failed(error: unknown): void;
 };
 
+function setsEqual(left: ReadonlySet<string> | undefined, right: ReadonlySet<string> | undefined): boolean {
+  if (left === right) return true;
+  if ((left?.size ?? 0) !== (right?.size ?? 0)) return false;
+  if (!left || !right) return true;
+  for (const value of left) {
+    if (!right.has(value)) return false;
+  }
+  return true;
+}
+
 function jsonBytes(value: unknown): number {
   return value === undefined ? 0 : Buffer.byteLength(JSON.stringify(value));
 }
@@ -901,16 +911,16 @@ export class LiveNavigationIndex {
     const evaluatedAt = expiredAt !== undefined ? Math.max(Date.now(), expiredAt) : undefined;
     if (!geometry && structural.length === 0) {
       const previousKeys = patch.observation?.inputRequestThreadKeys ?? index.inputRequestThreadKeys;
-      const inputKeysChanged = !isDeepStrictEqual(inputRequestThreadKeys, new Set(previousKeys));
+      const inputKeysChanged = !setsEqual(inputRequestThreadKeys, previousKeys);
       const previousApprovalKeys = patch.observation?.approvalRequestThreadKeys ?? index.approvalRequestThreadKeys;
       const approvalKeysChanged = approvalRequestThreadKeys !== undefined
-        && !isDeepStrictEqual(approvalRequestThreadKeys, new Set(previousApprovalKeys));
+        && !setsEqual(approvalRequestThreadKeys, previousApprovalKeys);
       const previousUserInputKeys = patch.observation?.userInputRequestThreadKeys ?? index.userInputRequestThreadKeys;
       const userInputKeysChanged = userInputRequestThreadKeys !== undefined
-        && !isDeepStrictEqual(userInputRequestThreadKeys, new Set(previousUserInputKeys));
+        && !setsEqual(userInputRequestThreadKeys, previousUserInputKeys);
       const previousQuestionKeys = patch.observation?.openQuestionThreadKeys ?? index.openQuestionThreadKeys;
       const questionKeysChanged = openQuestionThreadKeys !== undefined
-        && !isDeepStrictEqual(openQuestionThreadKeys, new Set(previousQuestionKeys));
+        && !setsEqual(openQuestionThreadKeys, previousQuestionKeys);
       if (changed || inputKeysChanged || approvalKeysChanged || userInputKeysChanged || questionKeysChanged || evaluatedAt !== undefined) {
         patch.observation = {
           observedAt,

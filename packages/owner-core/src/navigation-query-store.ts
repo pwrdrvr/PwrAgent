@@ -909,6 +909,8 @@ export class NavigationQueryStore {
       const patch = reconcileNavigationAttentionDelta({
         order: previous.order, rows: delta.rows, promoteOnTurnEnd, observedAt,
         now: index.evaluatedAt, inputRequestThreadKeys: index.inputRequestThreadKeys,
+        approvalRequestThreadKeys: index.approvalRequestThreadKeys,
+        userInputRequestThreadKeys: index.userInputRequestThreadKeys,
         openQuestionThreadKeys: index.openQuestionThreadKeys,
       });
       let memberBytes = previous.memberBytes;
@@ -954,6 +956,8 @@ export class NavigationQueryStore {
     const order = reconcileNavigationAttentionOrder({
       previous: previous?.order, threads: index.threads, complete, promoteOnTurnEnd, observedAt,
       now: index.evaluatedAt, inputRequestThreadKeys: index.inputRequestThreadKeys,
+      approvalRequestThreadKeys: index.approvalRequestThreadKeys,
+      userInputRequestThreadKeys: index.userInputRequestThreadKeys,
       openQuestionThreadKeys: index.openQuestionThreadKeys,
       onListed: (id) => listed.add(id),
     });
