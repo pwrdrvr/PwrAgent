@@ -25,7 +25,7 @@ import { AppIcon } from "../../components/AppIcon";
 import { checkPeerApplicationWorkspace, readPeerApplications } from "../../lib/useDesktopApplications";
 import { useEventCallback } from "../../lib/useEventCallback";
 import type { NavigationContextWindows } from "../../lib/navigation-context-windows";
-import { useAutoCompactionRules } from "../../lib/context-moon-preferences";
+import { useEffectiveAutoCompactionRules } from "../../lib/context-moon-preferences";
 import { getDesktopApi } from "../../lib/desktop-api";
 import {
   POINTER_AIM_SETTLE_MS,
@@ -479,7 +479,7 @@ function SidebarThreadCardContent(props: {
   onDone: () => void;
 }): ReactElement {
   const { thread, threadKey, contextWindows, actions, onDone } = props;
-  const savedRules = useAutoCompactionRules();
+  const effectiveRules = useEffectiveAutoCompactionRules();
   const subscribe = useCallback((notify: () => void) =>
     contextWindows?.subscribe(threadKey, notify) ?? (() => {}), [contextWindows, threadKey]);
   const rawContext = useSyncExternalStore(
@@ -494,7 +494,7 @@ function SidebarThreadCardContent(props: {
     const measured = measureContextWindowBudget({
       usedTokens: rawContext.totalTokens,
       reportedContextWindow: rawContext.modelContextWindow,
-      savedRules,
+      effectiveRules,
       backend: thread.source,
       model: thread.model,
       ownedElsewhere,
@@ -504,7 +504,7 @@ function SidebarThreadCardContent(props: {
       modelContextWindow: measured.effectiveContextWindow,
       ...(measured.budget ? { compactAtPercent: measured.budget.compactAtPercent } : {}),
     };
-  }, [ownedElsewhere, rawContext, savedRules, thread.model, thread.source]);
+  }, [effectiveRules, ownedElsewhere, rawContext, thread.model, thread.source]);
 
   const target = thread.federation?.ref.target;
   const instanceId = target?.scope === "remote" ? target.instanceId : undefined;

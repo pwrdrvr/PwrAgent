@@ -1,5 +1,5 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   effectiveAutoCompactionRules,
   measureContextWindowBudget,
@@ -121,11 +121,13 @@ function replay(scenario: Scenario): void {
     if (!reading) return;
     const ownedElsewhere = ownership !== "local";
 
+    const effectiveRules = effectiveAutoCompactionRules(savedRules);
+
     // Oracle: the owner's auto-compaction monitor threshold (local threads only).
     const monitorThreshold = ownedElsewhere
       ? undefined
       : resolveAutoCompactionThreshold({
-          rules: effectiveAutoCompactionRules(savedRules),
+          rules: effectiveRules,
           backend: scenario.backend,
           model,
           reportedContextWindow: reading.modelContextWindow,
@@ -139,7 +141,7 @@ function replay(scenario: Scenario): void {
     // Surface 1: Composer moon & context budget card.
     const composer = applyContextWindowBudget({
       contextWindow: toSessionState(reading),
-      savedRules,
+      effectiveRules,
       backend: scenario.backend,
       model,
       ownedElsewhere,
@@ -149,7 +151,7 @@ function replay(scenario: Scenario): void {
     const sidebar = measureContextWindowBudget({
       usedTokens: reading.totalTokens,
       reportedContextWindow: reading.modelContextWindow,
-      savedRules,
+      effectiveRules,
       backend: scenario.backend,
       model,
       ownedElsewhere,
@@ -262,5 +264,54 @@ describe("cross-surface context window budget reporting", () => {
     fc.assert(fc.property(scenarioArb, replay), {
       numRuns: Number(process.env.MBT_RUNS ?? 50),
     });
+  });
+
+  it("avoids per-event rule re-normalization across live context-window bursts", () => {
+    const savedRules: DesktopAutoCompactionRule[] = Array.from({ length: 20 }, (_, i) => ({
+      provider: i % 2 === 0 ? "codex" : "claude",
+      model: `model-${i}-*`,
+      enabled: true,
+      contextWindowTokens: 256_000,
+      compactAtPercent: 80,
+    }));
+    const effectiveRules = effectiveAutoCompactionRules(savedRules);
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+    try {
+      for (let i = 0; i < 200; i += 1) {
+        const usedTokens = 100_000 + i * 100;
+        const composer = applyContextWindowBudget({
+          contextWindow: toSessionState({ totalTokens: usedTokens, modelContextWindow: 1_048_576 }),
+          effectiveRules,
+          backend: "acp:antigravity",
+          model: "gemini-4-neon",
+        });
+        const sidebar = measureContextWindowBudget({
+          usedTokens,
+          reportedContextWindow: 1_048_576,
+          effectiveRules,
+          backend: "acp:antigravity",
+          model: "gemini-4-neon",
+        });
+        expect(composer.contextWindow.modelContextWindow).toBe(512_000);
+        expect(sidebar.effectiveContextWindow).toBe(512_000);
+      }
+      // Pre-resolved rules avoid O(E x R) key serialization during event bursts.
+      expect(stringifySpy).toHaveBeenCalledTimes(0);
+
+      // Default (empty savedRules) also avoids key serialization on every update.
+      for (let i = 0; i < 100; i += 1) {
+        const measured = measureContextWindowBudget({
+          usedTokens: 217_300 + i,
+          reportedContextWindow: 1_048_576,
+          savedRules: [],
+          backend: "acp:antigravity",
+          model: "gemini-4-neon",
+        });
+        expect(measured.effectiveContextWindow).toBe(512_000);
+      }
+      expect(stringifySpy).toHaveBeenCalledTimes(0);
+    } finally {
+      stringifySpy.mockRestore();
+    }
   });
 });

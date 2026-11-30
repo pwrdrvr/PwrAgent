@@ -32,8 +32,12 @@ import { automatedWorkStartedLabel, automationRunFailureNotice, incomingWorkText
 import { MessagingBrowseWorkflow } from "./messaging-browse-workflow";
 import { rememberBoundedMap } from "../../bounded-map";
 import {
+  DEFAULT_EFFECTIVE_AUTO_COMPACTION_RULES,
+  effectiveAutoCompactionRules,
   measureContextWindowBudget,
+  sameAutoCompactionRules,
   type DesktopAutoCompactionRule,
+  type EffectiveAutoCompactionRule,
 } from "@pwragent/shared/auto-compaction";
 import { transitionQueueNotice, type QueueNoticeState, type QueueNoticeEvent } from "@pwragent/owner-core/queue-notice-lifecycle";
 import { createHash, randomUUID } from "node:crypto";
@@ -300,6 +304,9 @@ export class MessagingController {
     string,
     ThreadContextUsageCacheEntry
   >();
+  private cachedSavedAutoCompactionRules?: readonly DesktopAutoCompactionRule[];
+  private cachedEffectiveAutoCompactionRules: readonly EffectiveAutoCompactionRule[] =
+    DEFAULT_EFFECTIVE_AUTO_COMPACTION_RULES;
   private readonly typingActivityLastSignaledAt = new Map<string, number>();
   private readonly preparingTurnActivity = new Map<string, {
     attempts: Set<symbol>;
@@ -3161,7 +3168,36 @@ export class MessagingController {
             incoming.tokenUsageLabel ?? previous?.tokenUsageLabel,
           costLabel: incoming.costLabel ?? previous?.costLabel,
         };
-    this.contextUsageSummariesByThreadKey.set(threadKey, merged);
+    if (this.contextUsageSummariesByThreadKey.has(threadKey)) {
+      // Refresh recency so active bound threads are not evicted by bursts of
+      // unrelated local or federated thread updates.
+      this.contextUsageSummariesByThreadKey.delete(threadKey);
+    }
+    rememberBoundedMap(
+      this.contextUsageSummariesByThreadKey,
+      threadKey,
+      merged,
+      MAX_CONTEXT_USAGE_SUMMARY_THREADS,
+    );
+  }
+
+  private resolveEffectiveAutoCompactionRules(): readonly EffectiveAutoCompactionRule[] {
+    const saved = this.options.resolveAutoCompactionRules?.();
+    if (!saved || saved.length === 0) {
+      this.cachedSavedAutoCompactionRules = saved;
+      this.cachedEffectiveAutoCompactionRules = DEFAULT_EFFECTIVE_AUTO_COMPACTION_RULES;
+      return DEFAULT_EFFECTIVE_AUTO_COMPACTION_RULES;
+    }
+    if (
+      saved === this.cachedSavedAutoCompactionRules
+      || sameAutoCompactionRules(saved, this.cachedSavedAutoCompactionRules)
+    ) {
+      this.cachedSavedAutoCompactionRules = saved;
+      return this.cachedEffectiveAutoCompactionRules;
+    }
+    this.cachedSavedAutoCompactionRules = saved;
+    this.cachedEffectiveAutoCompactionRules = effectiveAutoCompactionRules(saved);
+    return this.cachedEffectiveAutoCompactionRules;
   }
 
   private contextUsageSummaryForBinding(
@@ -3176,7 +3212,7 @@ export class MessagingController {
     }
     const ownedElsewhere = federationTargetForBinding(binding)?.scope === "remote";
     return formatContextUsageSummary(cached, {
-      savedRules: this.options.resolveAutoCompactionRules?.(),
+      effectiveRules: this.resolveEffectiveAutoCompactionRules(),
       backend: binding.backend,
       model: model ?? binding.preferences?.model,
       ownedElsewhere,
@@ -4932,6 +4968,8 @@ export class MessagingController {
 
 export { isMessagingInteractivePendingRequest };
 
+export const MAX_CONTEXT_USAGE_SUMMARY_THREADS = 512;
+
 type ThreadContextUsageCacheEntry = {
   explicitSummary?: string;
   contextWindow?: { usedTokens: number; modelContextWindow: number };
@@ -4943,6 +4981,7 @@ type ThreadContextUsageCacheEntry = {
 export function formatMessagingContextWindowLabel(params: {
   usedTokens: number;
   reportedContextWindow: number;
+  effectiveRules?: readonly EffectiveAutoCompactionRule[];
   savedRules?: readonly DesktopAutoCompactionRule[];
   backend?: string;
   model?: string;
@@ -4959,6 +4998,7 @@ export function formatMessagingContextWindowLabel(params: {
   const measured = measureContextWindowBudget({
     usedTokens: params.usedTokens,
     reportedContextWindow: params.reportedContextWindow,
+    effectiveRules: params.effectiveRules,
     savedRules: params.savedRules,
     backend: params.backend,
     model: params.model,
@@ -5034,6 +5074,7 @@ function extractContextUsageParts(
 function formatContextUsageSummary(
   entry: ThreadContextUsageCacheEntry,
   budgetContext?: {
+    effectiveRules?: readonly EffectiveAutoCompactionRule[];
     savedRules?: readonly DesktopAutoCompactionRule[];
     backend?: string;
     model?: string;

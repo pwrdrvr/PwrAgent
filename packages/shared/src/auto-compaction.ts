@@ -109,8 +109,42 @@ export const BUILTIN_AUTO_COMPACTION_RULES: readonly DesktopAutoCompactionRule[]
   },
 ];
 
+/** Default effective rules when no saved rules are configured. */
+export const DEFAULT_EFFECTIVE_AUTO_COMPACTION_RULES: readonly EffectiveAutoCompactionRule[] =
+  BUILTIN_AUTO_COMPACTION_RULES.map((rule) => ({ ...rule, source: "builtin" as const }));
+
 export function autoCompactionRuleKey(rule: Pick<DesktopAutoCompactionRule, "provider" | "model">): string {
   return JSON.stringify([rule.provider, rule.model]);
+}
+
+/** Structural equality for saved rule lists without allocating or serializing. */
+export function sameAutoCompactionRules(
+  left: readonly DesktopAutoCompactionRule[] | undefined,
+  right: readonly DesktopAutoCompactionRule[] | undefined,
+): boolean {
+  if (left === right) return true;
+  const a = left ?? [];
+  const b = right ?? [];
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const l = a[i]!;
+    const r = b[i]!;
+    if (
+      l.provider !== r.provider
+      || l.model !== r.model
+      || l.enabled !== r.enabled
+      || l.contextWindowTokens !== r.contextWindowTokens
+      || l.compactAtPercent !== r.compactAtPercent
+      || l.duringTurn !== r.duringTurn
+      || l.idleBeforeCacheExpiry !== r.idleBeforeCacheExpiry
+      || l.idleCacheTtlMinutes !== r.idleCacheTtlMinutes
+      || l.idleLeadMinutes !== r.idleLeadMinutes
+      || l.idleMinTokens !== r.idleMinTokens
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function readTrimmedString(value: unknown): string | undefined {
@@ -205,9 +239,17 @@ export function normalizeAutoCompactionRules(
 export function effectiveAutoCompactionRules(
   saved: readonly DesktopAutoCompactionRule[] | undefined,
 ): EffectiveAutoCompactionRule[] {
-  const savedByKey = new Map(
-    normalizeAutoCompactionRules(saved).map((rule) => [autoCompactionRuleKey(rule), rule]),
-  );
+  if (!saved || saved.length === 0) {
+    return BUILTIN_AUTO_COMPACTION_RULES.map((rule) => ({ ...rule, source: "builtin" }));
+  }
+  const savedByKey = new Map<string, DesktopAutoCompactionRule>();
+  for (const value of saved) {
+    const rule = normalizeAutoCompactionRule(value);
+    if (!rule) continue;
+    const key = autoCompactionRuleKey(rule);
+    savedByKey.delete(key);
+    savedByKey.set(key, rule);
+  }
   const result: EffectiveAutoCompactionRule[] = [];
   for (const builtin of BUILTIN_AUTO_COMPACTION_RULES) {
     const key = autoCompactionRuleKey(builtin);
@@ -351,7 +393,9 @@ export type MeasuredContextWindow = {
 export function measureContextWindowBudget(params: {
   usedTokens: number;
   reportedContextWindow: number;
-  savedRules: readonly DesktopAutoCompactionRule[] | undefined;
+  /** Pre-resolved rules (avoids re-normalizing on hot event paths). */
+  effectiveRules?: readonly EffectiveAutoCompactionRule[];
+  savedRules?: readonly DesktopAutoCompactionRule[] | undefined;
   backend?: string;
   model?: string;
   ownedElsewhere?: boolean;
@@ -360,7 +404,10 @@ export function measureContextWindowBudget(params: {
   const reported = params.reportedContextWindow;
   const threshold = params.backend && !params.ownedElsewhere
     ? resolveAutoCompactionThreshold({
-        rules: effectiveAutoCompactionRules(params.savedRules),
+        rules: params.effectiveRules
+          ?? (params.savedRules && params.savedRules.length > 0
+            ? effectiveAutoCompactionRules(params.savedRules)
+            : DEFAULT_EFFECTIVE_AUTO_COMPACTION_RULES),
         backend: params.backend,
         model: params.model,
         reportedContextWindow: reported,

@@ -1,12 +1,16 @@
 import fc from "fast-check";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   effectiveAutoCompactionRules,
   normalizeAutoCompactionRule,
   resolveAutoCompactionThreshold,
   type DesktopAutoCompactionRule,
 } from "@pwragent/shared/auto-compaction";
-import { formatMessagingContextWindowLabel } from "../messaging/core/messaging-controller";
+import {
+  formatMessagingContextWindowLabel,
+  MAX_CONTEXT_USAGE_SUMMARY_THREADS,
+  MessagingController,
+} from "../messaging/core/messaging-controller";
 
 const ruleArb: fc.Arbitrary<DesktopAutoCompactionRule> = fc.record({
   provider: fc.constantFrom("*", "acp:antigravity", "codex", "claude", "acp:gemini"),
@@ -70,5 +74,78 @@ describe("messaging context window budget reporting", () => {
         expect(label).toContain(`(${expectedPercent}%)`);
       },
     ), { numRuns: Number(process.env.MBT_RUNS ?? 50) });
+  });
+
+  it("bounds contextUsageSummariesByThreadKey with LRU recency and caches effective rules across refreshes", () => {
+    const makeSavedRules = (): DesktopAutoCompactionRule[] =>
+      Array.from({ length: 15 }, (_, i) => ({
+        provider: "codex",
+        model: `gpt-${i}-*`,
+        enabled: true,
+        contextWindowTokens: 256_000,
+        compactAtPercent: 80,
+      }));
+    const controller = new MessagingController({
+      adapter: {
+        channel: "slack",
+        deliverIntent: async () => ({ status: "delivered", messageId: "m1" }),
+      } as never,
+      authorizedActorIds: [],
+      backend: {} as never,
+      channel: "slack",
+      resolveAutoCompactionRules: () => makeSavedRules(),
+      store: {} as never,
+    });
+    const internal = controller as unknown as {
+      contextUsageSummariesByThreadKey: Map<string, unknown>;
+      rememberContextUsageSummary: (event: unknown) => void;
+      contextUsageSummaryForBinding: (binding: unknown, model?: string) => string | undefined;
+    };
+
+    // Seed an active bound thread first, then stream > MAX_CONTEXT_USAGE_SUMMARY_THREADS
+    // unrelated threads while touching the active thread near the end.
+    internal.rememberContextUsageSummary({
+      backend: "acp:antigravity",
+      notification: {
+        method: "thread/contextWindow/updated",
+        params: { threadId: "hot-thread", usedTokens: 217_300, modelContextWindow: 1_048_576 },
+      },
+    });
+    for (let i = 0; i < MAX_CONTEXT_USAGE_SUMMARY_THREADS + 200; i += 1) {
+      if (i === MAX_CONTEXT_USAGE_SUMMARY_THREADS - 10) {
+        internal.rememberContextUsageSummary({
+          backend: "acp:antigravity",
+          notification: {
+            method: "thread/contextWindow/updated",
+            params: { threadId: "hot-thread", usedTokens: 217_300, modelContextWindow: 1_048_576 },
+          },
+        });
+      }
+      internal.rememberContextUsageSummary({
+        backend: "codex",
+        notification: {
+          method: "thread/contextWindow/updated",
+          params: { threadId: `other-${i}`, usedTokens: 10_000, modelContextWindow: 200_000 },
+        },
+      });
+    }
+
+    expect(internal.contextUsageSummariesByThreadKey.size).toBe(MAX_CONTEXT_USAGE_SUMMARY_THREADS);
+
+    const binding = { backend: "acp:antigravity", threadId: "hot-thread" };
+    // Prime rule cache once, then assert repeated /status reads with cloned identical rule arrays
+    // do zero JSON.stringify re-normalizations.
+    expect(internal.contextUsageSummaryForBinding(binding, "gemini-4-neon"))
+      .toBe("Context: 217,300 / 512,000 (42%)");
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+    try {
+      for (let i = 0; i < 40; i += 1) {
+        expect(internal.contextUsageSummaryForBinding(binding, "gemini-4-neon"))
+          .toBe("Context: 217,300 / 512,000 (42%)");
+      }
+      expect(stringifySpy).toHaveBeenCalledTimes(0);
+    } finally {
+      stringifySpy.mockRestore();
+    }
   });
 });

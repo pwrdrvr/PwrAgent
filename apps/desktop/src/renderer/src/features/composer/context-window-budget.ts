@@ -2,6 +2,7 @@ import {
   measureContextWindowBudget,
   type ContextWindowBudgetSummary,
   type DesktopAutoCompactionRule,
+  type EffectiveAutoCompactionRule,
 } from "@pwragent/shared/auto-compaction";
 import type { ThreadAutoCompactionStatus } from "../../lib/thread-session-transitions";
 import type { ThreadContextWindowState } from "../../lib/useThreadSessionState";
@@ -17,7 +18,8 @@ export type ContextWindowBudget = ContextWindowBudgetSummary;
  */
 export function applyContextWindowBudget(params: {
   contextWindow: ThreadContextWindowState;
-  savedRules: readonly DesktopAutoCompactionRule[] | undefined;
+  effectiveRules?: readonly EffectiveAutoCompactionRule[];
+  savedRules?: readonly DesktopAutoCompactionRule[] | undefined;
   backend?: string;
   model?: string;
   /**
@@ -30,6 +32,7 @@ export function applyContextWindowBudget(params: {
   const measured = measureContextWindowBudget({
     usedTokens: contextWindow.totalTokens,
     reportedContextWindow: contextWindow.modelContextWindow,
+    effectiveRules: params.effectiveRules,
     savedRules: params.savedRules,
     backend: params.backend,
     model: params.model,

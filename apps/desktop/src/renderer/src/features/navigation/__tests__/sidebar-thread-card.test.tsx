@@ -1,3 +1,4 @@
+import { memo } from "react";
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -10,7 +11,10 @@ import {
   beginNativeDragInteraction,
   endNativeDragInteraction,
 } from "../../../lib/native-drag-interaction";
-import { ContextMoonPreferencesProvider } from "../../../lib/context-moon-preferences";
+import {
+  ContextMoonPreferencesProvider,
+  useEffectiveAutoCompactionRules,
+} from "../../../lib/context-moon-preferences";
 import { HOVER_CARD_SWAP_REST_MS } from "../../../lib/hover-card-bridge";
 import { NavigationContextWindows } from "../../../lib/navigation-context-windows";
 import { POINTER_AIM_SETTLE_MS } from "../../../lib/pointer-aim";
@@ -319,6 +323,56 @@ describe("sidebar thread card", () => {
     expect(card()!).toHaveTextContent("Context 217k of 1M");
     expect(card()!).toHaveTextContent("21%");
     expect(card()!.querySelector(".thread-info-card__context-mark")).toBeNull();
+  });
+
+  it("keeps ContextMoonPreferencesProvider stable across structurally identical settings refreshes", () => {
+    let consumerRenders = 0;
+    let latestRuleCount = 0;
+    const Consumer = memo(function Consumer() {
+      const rules = useEffectiveAutoCompactionRules();
+      consumerRenders += 1;
+      latestRuleCount = rules.length;
+      return null;
+    });
+    const stableChild = <Consumer />;
+    const makeSavedRules = () => Array.from({ length: 10 }, (_, i) => ({
+      provider: "codex",
+      model: `gpt-${i}-*`,
+      enabled: true,
+      contextWindowTokens: 256_000,
+      compactAtPercent: 80,
+    }));
+    const { rerender } = render(
+      <ContextMoonPreferencesProvider style="wax" autoCompactionRules={makeSavedRules()}>
+        {stableChild}
+      </ContextMoonPreferencesProvider>,
+    );
+    expect(consumerRenders).toBe(1);
+    expect(latestRuleCount).toBe(11);
+
+    const stringifySpy = vi.spyOn(JSON, "stringify");
+    for (let i = 0; i < 20; i += 1) {
+      rerender(
+        <ContextMoonPreferencesProvider style="wax" autoCompactionRules={makeSavedRules()}>
+          {stableChild}
+        </ContextMoonPreferencesProvider>,
+      );
+    }
+    // Structurally identical cloned snapshots must not re-render consumers or re-normalize rules.
+    expect(consumerRenders).toBe(1);
+    expect(stringifySpy).toHaveBeenCalledTimes(0);
+
+    // An actual rule change propagates immediately.
+    rerender(
+      <ContextMoonPreferencesProvider
+        style="wax"
+        autoCompactionRules={[...makeSavedRules(), { provider: "claude", model: "*", enabled: true }]}
+      >
+        {stableChild}
+      </ContextMoonPreferencesProvider>,
+    );
+    expect(consumerRenders).toBe(2);
+    expect(latestRuleCount).toBe(12);
   });
 
   it("opens at once on keyboard focus, and not on a click's or a script's focus", () => {
