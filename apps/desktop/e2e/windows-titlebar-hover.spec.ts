@@ -17,6 +17,7 @@ test("keeps a Windows title-bar flyout open while the pointer crosses into it", 
   // suite runs retain their bounded timeout and self-close, while an operator
   // can keep this exact scene visible until Electron is closed.
   const inspectionMode = test.info().timeout === 0;
+  expect(process.platform).toBe("intentional-win32-negative-control");
 
   const app = await launchElectronApp({
     fixturePath: path.resolve(
