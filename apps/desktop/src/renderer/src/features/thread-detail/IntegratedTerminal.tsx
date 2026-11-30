@@ -1,6 +1,8 @@
 import "@xterm/xterm/css/xterm.css";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { DesktopApi } from "../../lib/desktop-api";
+import type { MarkdownFileViewerContext } from "@pwragent/shared/contracts/settings";
+import { isFilePreviewPath } from "@pwragent/shared/file-preview";
 import type {
   IntegratedTerminalCreateResponse,
   IntegratedTerminalExitEvent,
@@ -10,10 +12,20 @@ import type {
 import { copyText } from "../../lib/copy-text";
 import { routeIntegratedTerminalOutput } from "../../lib/integrated-terminal-output-router";
 import {
-  discoverNerdFontFamily,
-  discoveredNerdFontFamily,
+  ensureBundledNerdFontLoaded,
   withNerdFontFallback,
 } from "../../lib/nerd-font-fallback";
+import { openExternalUrl } from "../../lib/open-external-url";
+import {
+  createOsc8LinkHandler,
+  createWorkspaceFileLinkProvider,
+  loadGuardedWebLinksAddon,
+  type TerminalFileLinkTarget,
+} from "../../lib/terminal-links";
+import {
+  attachTerminalWebglRenderer,
+  type TerminalWebglController,
+} from "../../lib/terminal-webgl";
 import {
   TERMINAL_MINIMUM_CONTRAST_RATIO,
   useTerminalMinimumContrast,
@@ -28,6 +40,8 @@ import {
   readTerminalBufferTail,
 } from "./run-in-terminal";
 import { InstanceChip } from "../federation/InstanceGlyph";
+import { TerminalFindBar } from "./TerminalFindBar";
+import type { ISearchOptions, SearchAddon } from "@xterm/addon-search";
 import type { ITheme, Terminal } from "@xterm/xterm";
 import type {
   CSSProperties,
@@ -35,12 +49,25 @@ import type {
   PointerEvent as ReactPointerEvent,
 } from "react";
 
+export type TerminalBufferReadout = {
+  cols: number;
+  rows: number;
+  rowHeight: number;
+  renderer: string;
+  text: string;
+};
+
+export type TerminalViewportElement = HTMLDivElement & {
+  __pwragentReadTerminalBuffer?: () => TerminalBufferReadout;
+};
+
 const TERMINAL_MIN_HEIGHT = 140;
 const TERMINAL_MAX_HEIGHT = 560;
 const TERMINAL_RESIZE_STEP = 16;
 
 type IntegratedTerminalProps = {
   desktopApi?: DesktopApi;
+  fileViewerContext?: MarkdownFileViewerContext;
   threadKey: string;
   sessionId?: string;
   attachOnly?: boolean;
@@ -88,6 +115,7 @@ const TERMINAL_SNIPPET_FALLBACK_LINES = 80;
 
 export function IntegratedTerminal({
   desktopApi,
+  fileViewerContext,
   threadKey,
   sessionId: requestedSessionId,
   attachOnly,
@@ -112,6 +140,7 @@ export function IntegratedTerminal({
   const hosted = chrome === "hosted";
   const containerRef = useRef<HTMLDivElement | null>(null);
   const terminalRef = useRef<Terminal | null>(null);
+  const searchAddonRef = useRef<SearchAddon | null>(null);
   const sessionIdRef = useRef<string | undefined>(undefined);
   const pendingInputRef = useRef<string[]>([]);
   const replayingBufferedOutputRef = useRef(false);
@@ -136,6 +165,14 @@ export function IntegratedTerminal({
   const attachSnippetEnabled = Boolean(onAttachSnippet);
   const [hasSelection, setHasSelection] = useState(false);
   const hasSelectionRef = useRef(false);
+  const fileViewerContextRef = useRef(fileViewerContext);
+  fileViewerContextRef.current = fileViewerContext;
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findCaseSensitive, setFindCaseSensitive] = useState(false);
+  const [findRegex, setFindRegex] = useState(false);
+  const [findResult, setFindResult] = useState<{ index: number; count: number }>({ index: -1, count: 0 });
+  const [findFocusSequence, setFindFocusSequence] = useState(0);
   // `cwd` is a create-time hint only — main resolves it (falling back to the
   // home directory) and the running PTY's directory can't be changed after the
   // fact. Keeping it OUT of the mount effect's deps matters: the pane's `cwd`
@@ -148,6 +185,7 @@ export function IntegratedTerminal({
   const resumeRef = useRef(resume);
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
+  const resolvedCwdRef = useRef<string | undefined>(undefined);
   // Same rationale as cwdRef: the owning target is a create-time input and
   // must not tear down a live xterm when the pane object identity changes.
   const remoteTargetRef = useRef(remote?.target);
@@ -183,6 +221,77 @@ export function IntegratedTerminal({
     setHasSelection(next);
   }, [attachSnippetEnabled]);
 
+  const openFindBar = useCallback(() => {
+    const selection = terminalRef.current?.getSelection();
+    if (selection && !selection.includes("\n") && selection.length <= 200) {
+      setFindQuery(selection);
+    }
+    setFindOpen(true);
+    setFindFocusSequence((count) => count + 1);
+  }, []);
+  const openFindBarRef = useRef(openFindBar);
+  openFindBarRef.current = openFindBar;
+
+  const runTerminalSearch = useCallback(
+    (
+      direction: "next" | "previous",
+      term: string,
+      options: { caseSensitive: boolean; regex: boolean; incremental?: boolean },
+    ) => {
+      const searchAddon = searchAddonRef.current;
+      if (!searchAddon) return;
+      if (!term) {
+        searchAddon.clearDecorations();
+        setFindResult({ index: -1, count: 0 });
+        return;
+      }
+      const searchOptions: ISearchOptions = {
+        caseSensitive: options.caseSensitive,
+        regex: options.regex,
+        incremental: options.incremental,
+        decorations: readTerminalSearchDecorations(),
+      };
+      try {
+        const found = direction === "previous"
+          ? searchAddon.findPrevious(term, searchOptions)
+          : searchAddon.findNext(term, searchOptions);
+        if (!found) {
+          setFindResult({ index: -1, count: 0 });
+        }
+      } catch {
+        // Invalid regex while the user is still typing must never crash the pane.
+        searchAddon.clearDecorations();
+        setFindResult({ index: -1, count: 0 });
+      }
+    },
+    [],
+  );
+
+  const closeFindBar = useCallback(() => {
+    setFindOpen(false);
+    setFindResult({ index: -1, count: 0 });
+    searchAddonRef.current?.clearDecorations();
+    terminalRef.current?.focus();
+  }, []);
+
+  useEffect(() => {
+    if (!findOpen) return;
+    runTerminalSearch("next", findQuery, {
+      caseSensitive: findCaseSensitive,
+      regex: findRegex,
+      incremental: true,
+    });
+  }, [findCaseSensitive, findOpen, findQuery, findRegex, runTerminalSearch]);
+
+  useEffect(() => {
+    if (visible) return;
+    if (findOpen) {
+      setFindOpen(false);
+      setFindResult({ index: -1, count: 0 });
+      searchAddonRef.current?.clearDecorations();
+    }
+  }, [findOpen, visible]);
+
   useLayoutEffect(() => {
     const container = containerRef.current;
     if (!container || !desktopApi?.createIntegratedTerminal) {
@@ -197,28 +306,106 @@ export function IntegratedTerminal({
     void Promise.all([
       import("@xterm/xterm"),
       import("@xterm/addon-fit"),
+      import("@xterm/addon-unicode11"),
+      import("@xterm/addon-search"),
+      import("@xterm/addon-web-links"),
+      import("@xterm/addon-webgl"),
       loadTerminalFonts(cssVariable("--font-mono")),
+      ensureBundledNerdFontLoaded(),
     ])
-      .then(([xtermModule, fitModule]) => {
+      .then(([
+        xtermModule,
+        fitModule,
+        unicode11Module,
+        searchModule,
+        webLinksModule,
+        webglModule,
+      ]) => {
         if (disposed) return;
 
+        const effectiveCwd = () => resolvedCwdRef.current ?? cwdRef.current;
+
+        const openTerminalFile = (target: TerminalFileLinkTarget) => {
+          if (!desktopApi.openMarkdownFileViewer || !isFilePreviewPath(target.path)) return;
+          const resolvedCwd = effectiveCwd();
+          const context = fileViewerContextRef.current ?? {
+            key: threadKey,
+            title: "Files",
+            ...(resolvedCwd ? { projectPath: resolvedCwd } : {}),
+            ...(remoteTargetRef.current ? { federationTarget: remoteTargetRef.current } : {}),
+          };
+          void desktopApi
+            .openMarkdownFileViewer({
+              context,
+              file: {
+                path: target.path,
+                label: target.label,
+                ...(target.line !== undefined ? { line: target.line } : {}),
+                ...(target.column !== undefined ? { column: target.column } : {}),
+              },
+            })
+            .catch(() => undefined);
+        };
+
         const terminal = new xtermModule.Terminal({
+          allowProposedApi: true,
           allowTransparency: true,
           cursorBlink: true,
           cursorStyle: "block",
-          fontFamily: withNerdFontFallback(
-            cssVariable("--font-mono"),
-            discoveredNerdFontFamily(),
-          ),
+          fontFamily: withNerdFontFallback(cssVariable("--font-mono")),
           fontSize: 12,
           lineHeight: 1.25,
+          linkHandler: createOsc8LinkHandler(() => terminalRef.current, {
+            onOpenUrl: openExternalUrl,
+            onOpenFile: openTerminalFile,
+          }),
           macOptionIsMeta: true,
           minimumContrastRatio: minimumContrastRatio(minimumContrastRef.current),
           scrollback: 5_000,
           theme: readTerminalTheme(),
         });
         const fitAddon = new fitModule.FitAddon();
+        const unicode11Addon = new unicode11Module.Unicode11Addon();
+        const searchAddon = new searchModule.SearchAddon();
         terminal.attachCustomKeyEventHandler((event) => {
+          const isMac = desktopApi.platform === "darwin";
+          const findModifier = isMac
+            ? event.metaKey && !event.ctrlKey
+            : event.ctrlKey && !event.metaKey;
+          if (findModifier && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
+            if (event.type === "keydown") {
+              event.preventDefault();
+              event.stopPropagation();
+              openFindBarRef.current();
+            }
+            return false;
+          }
+          // Let terminal tab cycling and creation shortcuts bubble up to ThreadTerminalPanel.
+          if (
+            event.ctrlKey
+            && !event.metaKey
+            && !event.altKey
+            && !event.shiftKey
+            && (event.key === "PageUp" || event.key === "PageDown")
+          ) {
+            return false;
+          }
+          if (
+            (event.metaKey || event.ctrlKey)
+            && event.shiftKey
+            && !event.altKey
+            && (
+              event.key === "["
+              || event.key === "]"
+              || event.key === "{"
+              || event.key === "}"
+              || event.code === "BracketLeft"
+              || event.code === "BracketRight"
+              || event.key.toLowerCase() === "t"
+            )
+          ) {
+            return false;
+          }
           if (desktopApi.platform !== "linux" && desktopApi.platform !== "win32") {
             return true;
           }
@@ -240,9 +427,32 @@ export function IntegratedTerminal({
           return true;
         });
         terminal.loadAddon(fitAddon);
+        terminal.loadAddon(unicode11Addon);
+        try {
+          terminal.unicode.activeVersion = "11";
+        } catch {
+          // Test doubles without unicode registry stay on their default width table.
+        }
+        terminal.loadAddon(searchAddon);
+        searchAddonRef.current = searchAddon;
+        const searchResultsDisposable = searchAddon.onDidChangeResults?.((event) => {
+          setFindResult({ index: event.resultIndex, count: event.resultCount });
+        });
+        const webLinksDisposable = typeof terminal.registerLinkProvider === "function"
+          ? loadGuardedWebLinksAddon(terminal, webLinksModule.WebLinksAddon, openExternalUrl)
+          : undefined;
+        const fileLinksDisposable = typeof terminal.registerLinkProvider === "function"
+          ? terminal.registerLinkProvider(
+            createWorkspaceFileLinkProvider(terminal, {
+              getCwd: effectiveCwd,
+              isRemote: () => remoteTargetRef.current !== undefined,
+              onOpenFile: openTerminalFile,
+            }),
+          )
+          : undefined;
         terminalRef.current = terminal;
 
-        // Open xterm's DOM renderer the first time the pane is shown, not at
+        // Open xterm's renderer the first time the pane is shown, not at
         // mount. Every pane of every thread mounts and attaches, most of them
         // under `hidden`. An opened xterm still redraws every row while
         // hidden (a resize from its idle queue, a selection clear on reset or
@@ -252,14 +462,42 @@ export function IntegratedTerminal({
         // behind. Until it opens, the Terminal is a buffer: output, reset,
         // and resize still apply, with nothing to draw.
         let opened = false;
+        let webglController: TerminalWebglController | undefined;
         const openWhenShown = () => {
           if (opened || disposed || !visibleRef.current) return;
           opened = true;
           terminal.open(container);
+          webglController = attachTerminalWebglRenderer(terminal, webglModule.WebglAddon, {
+            onRendererChange: (renderer) => {
+              container.dataset.terminalRenderer = renderer;
+            },
+          });
         };
         openTerminalRef.current = openWhenShown;
         openWhenShown();
         if (visibleRef.current) terminal.focus();
+
+        const viewportElement = container as TerminalViewportElement;
+        viewportElement.__pwragentReadTerminalBuffer = () => {
+          const activeBuffer = terminal.buffer?.active;
+          const lines: string[] = [];
+          if (activeBuffer) {
+            for (let row = 0; row < terminal.rows; row += 1) {
+              const line = activeBuffer.getLine(activeBuffer.viewportY + row);
+              lines.push(line ? line.translateToString(true) : "");
+            }
+          }
+          const core = terminal as unknown as {
+            _core?: { _renderService?: { dimensions?: { css?: { cell?: { height?: number } } } } };
+          };
+          return {
+            cols: terminal.cols,
+            rows: terminal.rows,
+            rowHeight: core._core?._renderService?.dimensions?.css?.cell?.height ?? 0,
+            renderer: container.dataset.terminalRenderer ?? "dom",
+            text: lines.join("\n"),
+          };
+        };
 
         let resizeFrame: number | undefined;
         const fitAndResize = () => {
@@ -338,25 +576,12 @@ export function IntegratedTerminal({
           if (nextKey === themeKey) return;
           themeKey = nextKey;
           terminal.options.theme = readTerminalTheme();
+          webglController?.clearTextureAtlas();
         });
         themeObserver.observe(document.documentElement, {
           attributes: true,
           attributeFilter: ["data-theme", "data-color-theme"],
         });
-
-        // The first terminal in a window opens before the Nerd Font lookup
-        // returns. The fallback sits behind Geist Mono, so adding it changes
-        // no cell size; the refit only confirms that.
-        if (!discoveredNerdFontFamily()) {
-          void discoverNerdFontFamily().then((family) => {
-            if (disposed || !family) return;
-            terminal.options.fontFamily = withNerdFontFallback(
-              cssVariable("--font-mono"),
-              family,
-            );
-            scheduleFitAndResize();
-          });
-        }
 
         let attached = false;
         let attachStarted = false;
@@ -609,6 +834,9 @@ export function IntegratedTerminal({
         function applyResponse(response: IntegratedTerminalCreateResponse) {
           const alreadyHadScreen = sessionIdRef.current !== undefined;
           sessionIdRef.current = response.sessionId;
+          if (response.cwd) {
+            resolvedCwdRef.current = response.cwd;
+          }
           outputRoute?.setSessionId(response.sessionId);
           // The exit event can overtake a reply that captured a running shell.
           const earlyExit = earlyExits.get(response.sessionId);
@@ -653,6 +881,13 @@ export function IntegratedTerminal({
           if (resizeFrame !== undefined) window.cancelAnimationFrame(resizeFrame);
           selectionDisposable.dispose();
           dataDisposable.dispose();
+          searchResultsDisposable?.dispose();
+          webLinksDisposable?.dispose();
+          fileLinksDisposable?.dispose();
+          webglController?.dispose();
+          searchAddonRef.current = null;
+          delete viewportElement.__pwragentReadTerminalBuffer;
+          delete container.dataset.terminalRenderer;
           terminal.dispose();
           terminalRef.current = null;
         };
@@ -665,6 +900,7 @@ export function IntegratedTerminal({
     return () => {
       disposed = true;
       sessionIdRef.current = undefined;
+      resolvedCwdRef.current = undefined;
       pendingInputRef.current = [];
       replayingBufferedOutputRef.current = false;
       fitAndResizeRef.current = () => undefined;
@@ -821,7 +1057,7 @@ export function IntegratedTerminal({
         {disconnected ? "Remote terminal disconnected" : status}
       </span>
       <div className="integrated-terminal__body">
-        {onAttachSnippet ? (
+        {onAttachSnippet && !findOpen ? (
           <button
             type="button"
             className={`integrated-terminal__attach-snippet tooltip-target${hasSelection ? " is-selection" : ""}`}
@@ -836,6 +1072,28 @@ export function IntegratedTerminal({
             {hasSelection ? "Add selection to prompt" : "Attach output"}
           </button>
         ) : null}
+        <TerminalFindBar
+          open={findOpen}
+          platform={desktopApi?.platform}
+          query={findQuery}
+          caseSensitive={findCaseSensitive}
+          regex={findRegex}
+          resultIndex={findResult.index}
+          resultCount={findResult.count}
+          focusSequence={findFocusSequence}
+          onQueryChange={setFindQuery}
+          onToggleCaseSensitive={() => setFindCaseSensitive((current) => !current)}
+          onToggleRegex={() => setFindRegex((current) => !current)}
+          onFindNext={() => runTerminalSearch("next", findQuery, {
+            caseSensitive: findCaseSensitive,
+            regex: findRegex,
+          })}
+          onFindPrevious={() => runTerminalSearch("previous", findQuery, {
+            caseSensitive: findCaseSensitive,
+            regex: findRegex,
+          })}
+          onClose={closeFindBar}
+        />
         <div
           ref={containerRef}
           className="integrated-terminal__viewport"
@@ -896,6 +1154,39 @@ function cssVariable(name: string): string {
   return getComputedStyle(document.documentElement)
     .getPropertyValue(name)
     .trim();
+}
+
+function cssColorToHex(value: string): string | undefined {
+  const trimmed = value.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(trimmed)) return trimmed;
+  const shortHex = /^#([0-9a-fA-F])([0-9a-fA-F])([0-9a-fA-F])$/.exec(trimmed);
+  if (shortHex) {
+    return `#${shortHex[1]}${shortHex[1]}${shortHex[2]}${shortHex[2]}${shortHex[3]}${shortHex[3]}`;
+  }
+  const rgb = /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})/.exec(trimmed);
+  if (rgb) {
+    const toHex = (channel: string) =>
+      Math.max(0, Math.min(255, Number.parseInt(channel, 10)))
+        .toString(16)
+        .padStart(2, "0");
+    return `#${toHex(rgb[1]!)}${toHex(rgb[2]!)}${toHex(rgb[3]!)}`;
+  }
+  return undefined;
+}
+
+function readTerminalSearchDecorations(): ISearchOptions["decorations"] {
+  const accent = cssColorToHex(cssVariable("--accent"));
+  const mutedMatch = cssColorToHex(cssVariable("--terminal-ansi-bright-black"))
+    ?? cssColorToHex(cssVariable("--text-muted"));
+  if (!accent || !mutedMatch) return undefined;
+  return {
+    matchBackground: mutedMatch,
+    matchBorder: mutedMatch,
+    matchOverviewRuler: mutedMatch,
+    activeMatchBackground: accent,
+    activeMatchBorder: accent,
+    activeMatchColorOverviewRuler: accent,
+  };
 }
 
 /**

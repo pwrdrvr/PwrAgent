@@ -12,6 +12,7 @@ import {
   checkNpmDependencyLicenses,
   checkSurfaceCoverage,
   checkThirdPartyLicenseAllowlist,
+  checkVendoredNerdFontSubset,
   evaluateSpdxExpression,
   isPermissive,
   isStructuralToken,
@@ -468,5 +469,12 @@ describe("combined check", () => {
 
   it("defaults omitted surfaces to empty rather than throwing", () => {
     expect(checkThirdPartyLicenseAllowlist()).toEqual([]);
+  });
+
+  it("verifies the vendored terminal symbol font subset only carries allowlisted MIT/Apache-2.0 glyphs", () => {
+    expect(checkVendoredNerdFontSubset()).toEqual([]);
+    const missing = checkVendoredNerdFontSubset(join(tmpdir(), "nonexistent-nerd-font.ttf"));
+    expect(missing).toHaveLength(1);
+    expect(missing[0]).toContain("could not be read");
   });
 });

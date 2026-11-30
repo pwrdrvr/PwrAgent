@@ -1,0 +1,66 @@
+Symbols Nerd Font Mono (MIT AND Apache-2.0 subset of Nerd Fonts v3.5.1)
+Source: https://github.com/ryanoasis/nerd-fonts/releases/tag/v3.5.1
+Bundled at apps/desktop/src/renderer/src/assets/fonts/SymbolsNerdFontMono-Regular.ttf
+and loaded lazily on demand for the integrated terminal symbol fallback stack.
+
+Modification notice (2026-11-30, PwrDrvr LLC):
+Derived from upstream `SymbolsNerdFontMono-Regular.ttf` (NerdFontsSymbolsOnly v3.5.1)
+by subsetting with HarfBuzz `hb-subset` to retain only icon sets under PwrAgent's
+allowlisted MIT and Apache-2.0 licenses. The following non-MIT / non-Apache-2.0
+upstream icon sets were removed from the bundled font file:
+- Codicons (CC BY 4.0)
+- Font Awesome (CC BY 4.0)
+- Font Logos (Unlicense / unlicensed)
+- Pomicons (OFL-1.1 RFN)
+- Weather Icons (OFL-1.1)
+
+Retained icon sets (8,235 glyphs, all MIT or Apache-2.0):
+- Nerd Fonts patching & Symbols Nerd Font Mono packaging (https://github.com/ryanoasis/nerd-fonts, v3.5.1): MIT — Copyright (c) 2014 Ryan L McIntyre
+- Devicons (https://github.com/devicons/devicon, 2.17.0): MIT — Copyright (c) 2015 Konpa
+- extraglyphs (https://github.com/source-foundry/Hack): MIT — Copyright (c) 2018 Source Foundry Authors
+- Font Awesome Extension (https://github.com/AndreLZGava/font-awesome-extension, 0.0.3): MIT — Copyright (c) 2014 AndreLZGava
+- MaterialDesign (https://github.com/Templarian/MaterialDesign-Font, Oct 6, 2022): Apache-2.0 — Copyright (c) Pictogrammers / Austin Andrews (Templarian)
+- Octicons (https://github.com/primer/octicons, 18.3.0): MIT — Copyright (c) GitHub, Inc.
+- Powerline Extra Symbols (https://github.com/ryanoasis/powerline-extra-symbols, 1.200): MIT — Copyright (c) Ryan L McIntyre
+- Powerline Symbols (https://github.com/powerline/powerline, 1.000): MIT — Copyright (c) Kim Silkebaekken
+- Power Symbols IEC (https://github.com/jloughry/Unicode, Feb 2015): MIT — Copyright (c) Joe Loughry
+- Seti-UI and Nerd Fonts original/custom symbols (https://github.com/jesseweed/seti-ui, 0.8.1): MIT — Copyright (c) Jesse Weed
+
+---
+
+The MIT License (MIT)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+---
+
+Apache License, Version 2.0 (covering retained MaterialDesign glyphs)
+http://www.apache.org/licenses/LICENSE-2.0
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.

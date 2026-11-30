@@ -144,16 +144,16 @@ theme, as it draws. It skips powerline and box-drawing glyphs, so prompt
 segments stay seamless. It is off by default because it changes how the
 published Catppuccin and Solarized ANSI colors render.
 
-The terminal's font stack is `--font-mono` plus one installed Nerd Font,
-found with the Local Font Access API (`lib/nerd-font-fallback.ts`). Shell
-prompts draw their icons from Nerd Font private-use codepoints, which no font
-in `--font-mono` carries, and Chromium does not fall back to a system font
-for a private-use glyph on its own. The Nerd Font goes just ahead of the
-generic `monospace`, so Geist Mono still draws every glyph it has and sets
-the cell size. A glyph Geist Mono lacks now comes from the Nerd Font rather
-than the system monospace (Menlo on macOS). The lookup takes about 1.5s, so
-the first terminal in a window opens without it and picks it up when it
-returns. A machine with no Nerd Font keeps `--font-mono` unchanged.
+The terminal's font stack is `--font-mono` plus a lazily bundled MIT / Apache-2.0
+subset of `Symbols Nerd Font Mono` and an explicit cross-platform Nerd Font
+fallback chain (`lib/nerd-font-fallback.ts`). Shell prompts draw their icons from
+Nerd Font private-use codepoints, which no font in `--font-mono` carries, and
+Chromium does not fall back to a system font for a private-use glyph on its own.
+The symbol and Nerd Font fallbacks go just ahead of the generic `monospace`, so
+Geist Mono still draws every glyph it has and sets the cell size, while prompt
+icons and Powerline separators render reliably out of the box with zero
+permission prompts or OS font setup. The bundled font registers on first
+terminal open so windows that never open a terminal pay no startup cost.
 
 | Token | Dark | Light |
 |---|---|---|

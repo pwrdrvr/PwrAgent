@@ -494,6 +494,9 @@ function main() {
     "The renderer build emits Geist Sans and Geist Mono webfont assets from @fontsource/geist-sans and @fontsource/geist-mono. Those packages are listed below under OFL-1.1, and their SIL Open Font License text is included in the License Texts section.",
   );
   lines.push(
+    "The renderer build also emits the unmodified Symbols Nerd Font Mono asset from Nerd Fonts v3.5.1 (loaded lazily when an integrated terminal opens). Its MIT license and upstream icon-set attributions are included in the Bundled terminal symbol font section below.",
+  );
+  lines.push(
     "Codex App Server Rust dependency disclosures are maintained by the Codex distribution; PwrAgent invokes a local Codex App Server and does not vendor those Rust crates into this npm notice.",
   );
   lines.push("");
@@ -539,6 +542,14 @@ function main() {
   for (const file of ["LICENSE.catppuccin", "LICENSE.solarized"]) {
     lines.push(readFileSync(join(colorThemeNotices, file), "utf8").trim(), "");
   }
+  lines.push("Bundled terminal symbol font");
+  lines.push("----------------------------");
+  lines.push("");
+  const nerdFontNotices = join(repoRoot, "apps/desktop/resources/nerd-fonts");
+  lines.push(
+    readFileSync(join(nerdFontNotices, "LICENSE.symbols-nerd-font-mono"), "utf8").trim(),
+    "",
+  );
   lines.push("Dependency Summary");
   lines.push("------------------");
   lines.push("");

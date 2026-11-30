@@ -2221,8 +2221,8 @@ describe("ThreadView", () => {
     );
 
     const toggle = screen.getByRole("button", { name: "Open integrated terminal" });
-    expect(toggle.closest(".thread-header")).not.toBeNull();
-    expect(document.querySelector(".composer")?.querySelector('[aria-label="Open integrated terminal"]')).toBeNull();
+    expect(toggle.closest(".composer__application-actions")).not.toBeNull();
+    expect(document.querySelector(".thread-header")?.querySelector(".composer__terminal-toggle")).toBeNull();
     expect(toggle).not.toHaveAttribute("aria-disabled");
     fireEvent.click(toggle);
 
@@ -2456,8 +2456,8 @@ describe("ThreadView", () => {
     );
 
     const toggle = screen.getByRole("button", { name: "Open integrated terminal" });
-    expect(toggle.closest(".thread-header")).not.toBeNull();
-    expect(document.querySelector(".composer")?.querySelector('[aria-label="Open integrated terminal"]')).toBeNull();
+    expect(toggle.closest(".composer__application-actions")).not.toBeNull();
+    expect(document.querySelector(".thread-header")?.querySelector(".composer__terminal-toggle")).toBeNull();
     expect(toggle).not.toHaveAttribute("aria-disabled");
     fireEvent.click(toggle);
 

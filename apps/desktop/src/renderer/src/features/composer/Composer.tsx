@@ -1,5 +1,9 @@
 import type { CodexSkillProfile } from "@pwragent/shared/contracts/codex-skill-profiles";
 import { useComposerWorkspaceHandoffState } from "./useComposerWorkspaceHandoffState";
+import {
+  ComposerTerminalToggle,
+  type ComposerTerminalToggleProps,
+} from "./ComposerTerminalToggle";
 import { useComposerSendPreparation } from "./useComposerSendPreparation";
 import { useComposerScheduleMenu } from "./useComposerScheduleMenu";
 import {
@@ -519,6 +523,8 @@ export type ComposerProps = {
   bindOptimisticUserMessageToTurn?: (id: string, turnId: string) => void;
   backends?: BackendSummary[];
   applications?: DesktopApplicationsSnapshot;
+  /** Shows and hides this thread's integrated terminal panel. */
+  integratedTerminal?: ComposerTerminalToggleProps;
   codexFastAllowed?: boolean;
   backgroundPrPollingEnabled?: boolean;
   prAutoDispatchAllowed?: boolean;
@@ -16760,7 +16766,8 @@ function useComposerController(props: ComposerProps) {
     // A new thread's environment is in its Where panel, not this group.
     const hasApplicationActions = Boolean(
       (!props.launchpad && (threadCodexEnvironmentPickerOptions.length > 0 || controlRuntime))
-      || (workspaceOpenPath && (editorApplication || terminalApplication)),
+      || (workspaceOpenPath && (editorApplication || terminalApplication))
+      || props.integratedTerminal,
     );
     return (
       <div
@@ -16798,6 +16805,14 @@ function useComposerController(props: ComposerProps) {
                 onOpen={openWorkspaceApplication}
               />
             )) : null}
+            </fieldset>
+            {props.integratedTerminal ? (
+              <ComposerTerminalToggle {...props.integratedTerminal} />
+            ) : null}
+            <fieldset
+              className="composer__pending-controls composer__pending-controls--dim"
+              disabled={preparingSend}
+            >
             {!props.launchpad && (threadCodexEnvironmentPickerOptions.length > 0 || controlRuntime)
               ? renderFoldSlot("run", (
                 <ComposerRunSplit

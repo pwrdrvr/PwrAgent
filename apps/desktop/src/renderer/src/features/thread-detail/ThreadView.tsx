@@ -143,7 +143,7 @@ import { formatOwnerProviderLabel } from "../../lib/thread-provider-label";
 import { resolvePreferredEditor } from "../../lib/preferred-application";
 import { backendDefaultModel } from "@pwragent/shared/model-defaults";
 import { Composer, type ComposerProps, type ComposerReviewSetup } from "../composer/Composer";
-import type { ComposerTerminalToggleProps } from "../composer/ComposerTerminalToggle";
+import { ComposerTerminalToggle } from "../composer/ComposerTerminalToggle";
 import type { EnvironmentSetupRowModel } from "../composer/EnvironmentSetupRow";
 import {
   describeLaunchpadMachineOffline,
@@ -3258,9 +3258,16 @@ export function ThreadView(props: ThreadViewProps) {
       ) : workspaceRecoverySlot}
       {/* Second child in both modes, so React matches it by position when
           the slot itself survives. */}
-      {composerReplacedByRecovery ? null : <Composer
+      {composerReplacedByRecovery ? (
+        <div className="composer__footer">
+          <div className="composer__application-actions" role="group" aria-label="Composer tools">
+            {integratedTerminal ? <ComposerTerminalToggle {...integratedTerminal} /> : null}
+          </div>
+        </div>
+      ) : <Composer
         backends={props.backends}
         applications={props.applications}
+        integratedTerminal={integratedTerminal}
         codexFastAllowed={props.codexFastAllowed}
         desktopApi={props.desktopApi}
         onShowNotice={props.onShowNotice}
@@ -3335,7 +3342,6 @@ export function ThreadView(props: ThreadViewProps) {
     onToggleSidebar,
     onContextRailPinnedChange,
     setLaunchpadMachineSlot,
-    integratedTerminal,
     rewind: threadRewindSupport ? {
       disabledReason: rewindDisabledReason
         ?? (hasRewindableMessages ? undefined : "No prompts to rewind to yet"),
@@ -4077,7 +4083,6 @@ function renderThreadViewHeader({
   onContextRailPinnedChange,
   setLaunchpadMachineSlot,
   rewind,
-  integratedTerminal,
 }: {
   props: ThreadViewProps;
   selectedThread: NavigationThreadSummary | undefined;
@@ -4090,7 +4095,6 @@ function renderThreadViewHeader({
   onContextRailPinnedChange: (pinned: boolean) => void;
   setLaunchpadMachineSlot: (element: HTMLSpanElement | null) => void;
   rewind: ComponentProps<typeof ThreadHeader>["rewind"];
-  integratedTerminal: ComposerTerminalToggleProps | undefined;
 }) {
   const headerChrome = {
     desktopApi: props.desktopApi,
@@ -4204,7 +4208,6 @@ function renderThreadViewHeader({
       onRevealSelectedThreadInList={props.onRevealSelectedThreadInList}
       titleRename={props.titleRename}
       rewind={rewind}
-      integratedTerminal={integratedTerminal}
     />
   );
 }

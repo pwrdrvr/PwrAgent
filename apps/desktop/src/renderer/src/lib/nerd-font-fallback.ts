@@ -1,101 +1,118 @@
 /**
- * Shell prompts (powerlevel10k, starship, oh-my-posh) draw their icons and
- * segment separators from Nerd Font private-use codepoints. The bundled
- * Geist Mono and the rest of `--font-mono` carry none of them, and Chromium
- * does not reach into a system font for a private-use glyph on its own, so a
- * prompt that renders in the operator's own terminal drew tofu boxes here.
+ * Shell prompts (Starship, Powerlevel10k, Oh My Posh) draw their icons and
+ * segment separators from Nerd Font private-use codepoints. Geist Mono and
+ * standard system monospace fonts carry none of them, and Chromium does not
+ * synthesize or fall back to an unnamed font for private-use glyphs.
  *
- * Anyone running such a prompt already has a Nerd Font installed for it, so
- * the terminal finds one with the Local Font Access API and names it in its
- * font stack as a fallback. It goes after the stack's named families, so
- * Geist Mono still draws every glyph it has and sets the cell size; the Nerd
- * Font only supplies what nothing before it can.
+ * Previously this module called `window.queryLocalFonts()` passively on mount,
+ * which silently failed in Electron (no `local-fonts` permission handler and no
+ * user activation), leaving prompts rendered as tofu boxes.
  *
- * `queryLocalFonts()` took 1.5s with 600 faces installed, so it runs once
- * per window, never blocks a terminal from opening, and is shared by every
- * terminal after the first.
+ * Instead, PwrAgent lazily registers the bundled MIT / Apache-2.0 subset of
+ * `Symbols Nerd Font Mono` on first terminal open (zero startup cost when no
+ * terminal is opened, zero permission prompts) and always places it plus an
+ * explicit cross-platform Nerd Font fallback stack after the primary
+ * `--font-mono` families and ahead of the trailing generic `monospace`. Geist
+ * Mono still draws every ASCII/Latin glyph and sets the terminal cell size; the
+ * symbol font only supplies private-use icons and Powerline glyphs.
  */
 
-type LocalFontData = { family: string };
-type LocalFontWindow = Window & {
-  queryLocalFonts?: () => Promise<LocalFontData[]>;
+export const BUNDLED_NERD_FONT_FAMILY = "Symbols Nerd Font Mono";
+
+/**
+ * Explicit cross-platform Nerd Font fallback stack. `Symbols Nerd Font Mono`
+ * leads so the lazily bundled face always resolves even on machines with no
+ * locally installed Nerd Font; common installed mono Nerd Font names follow
+ * across macOS, Linux, and Windows.
+ */
+export const NERD_FONT_FALLBACK_FAMILIES: readonly string[] = [
+  BUNDLED_NERD_FONT_FAMILY,
+  "Symbols Nerd Font",
+  "MesloLGS Nerd Font Mono",
+  "MesloLGS NF",
+  "JetBrainsMono Nerd Font Mono",
+  "JetBrainsMono Nerd Font",
+  "Hack Nerd Font Mono",
+  "Hack Nerd Font",
+  "FiraCode Nerd Font Mono",
+  "CaskaydiaCove Nerd Font Mono",
+];
+
+type FontFaceSetWithAdd = FontFaceSet & {
+  add?: (font: FontFace) => unknown;
 };
 
-let discovery: Promise<string | undefined> | undefined;
-let discovered: string | undefined;
+let bundledFontLoad: Promise<boolean> | undefined;
 
-/** The Nerd Font family to fall back to, once a discovery has finished. */
-export function discoveredNerdFontFamily(): string | undefined {
-  return discovered;
+/**
+ * Lazily loads and registers the bundled `Symbols Nerd Font Mono` webfont into
+ * `document.fonts`. Runs at most once per window and never throws.
+ */
+export function ensureBundledNerdFontLoaded(): Promise<boolean> {
+  bundledFontLoad ??= loadBundledNerdFontFace();
+  return bundledFontLoad;
 }
 
-export function discoverNerdFontFamily(): Promise<string | undefined> {
-  discovery ??= queryNerdFontFamily().then((family) => {
-    discovered = family;
-    return family;
-  });
-  return discovery;
-}
-
-async function queryNerdFontFamily(): Promise<string | undefined> {
-  const target = window as LocalFontWindow;
-  if (typeof target.queryLocalFonts !== "function") return undefined;
+async function loadBundledNerdFontFace(): Promise<boolean> {
+  if (typeof document === "undefined" || typeof FontFace === "undefined") {
+    return false;
+  }
+  const fonts = (document as Document & { fonts?: FontFaceSetWithAdd }).fonts;
+  if (!fonts || typeof fonts.add !== "function") {
+    return false;
+  }
   try {
-    const fonts = await target.queryLocalFonts();
-    return pickNerdFontFamily(fonts.map((font) => font.family));
+    const assetModule = await import(
+      "../assets/fonts/SymbolsNerdFontMono-Regular.ttf?url"
+    );
+    const url = assetModule.default;
+    if (!url) return false;
+    const face = new FontFace(
+      BUNDLED_NERD_FONT_FAMILY,
+      `url("${url}") format("truetype")`,
+      { style: "normal", weight: "100 900" },
+    );
+    const loaded = await face.load();
+    fonts.add(loaded);
+    return true;
   } catch {
-    // Denied, or not a secure context: the terminal keeps its stack.
-    return undefined;
+    return false;
   }
 }
 
 /**
- * Ranked so the cell grid stays even: the symbols-only font made for this
- * job first, then single-width "Mono" variants, then the rest. "Propo"
- * variants draw icons wider than a cell and are never picked. "NF" is the
- * v2 abbreviation powerlevel10k's "MesloLGS NF" still uses; "NFM" is v3's
- * for Mono.
+ * Returns `stack` with an optional preferred Nerd Font and the explicit
+ * cross-platform Nerd Font fallback stack inserted just ahead of a trailing
+ * generic family (`monospace` / `ui-monospace`), deduplicating any family
+ * already named in `stack`.
  */
-const NERD_FONT_RANKS: readonly RegExp[] = [
-  /^Symbols Nerd Font Mono$/,
-  /^Symbols Nerd Font$/,
-  / Nerd Font Mono$/,
-  / NFM$/,
-  / Nerd Font$/,
-  / NF$/,
-];
-
-export function pickNerdFontFamily(
-  families: Iterable<string>,
-): string | undefined {
-  let best: { family: string; rank: number } | undefined;
-  for (const family of new Set(families)) {
-    const rank = NERD_FONT_RANKS.findIndex((pattern) => pattern.test(family));
-    if (rank < 0) continue;
-    if (
-      !best
-      || rank < best.rank
-      || (rank === best.rank && family < best.family)
-    ) {
-      best = { family, rank };
-    }
-  }
-  return best?.family;
-}
-
-/** `stack` with `family` added just ahead of a trailing generic family, so
- *  the generic still comes last. */
 export function withNerdFontFallback(
   stack: string,
-  family: string | undefined,
+  preferredFamily?: string,
 ): string {
-  if (!family) return stack;
-  const quoted = `"${family.replace(/["\\]/g, "")}"`;
   const parts = stack.split(",").map((part) => part.trim()).filter(Boolean);
-  if (parts.some((part) => part.replace(/["']/g, "") === family)) return stack;
+  const existing = new Set(parts.map((part) => stripQuotes(part).toLowerCase()));
+  const candidates = [
+    ...(preferredFamily ? [preferredFamily] : []),
+    ...NERD_FONT_FALLBACK_FAMILIES,
+  ];
+  const additions: string[] = [];
+  for (const family of candidates) {
+    const cleaned = family.replace(/["\\]/g, "").trim();
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (existing.has(key)) continue;
+    existing.add(key);
+    additions.push(`"${cleaned}"`);
+  }
+  if (additions.length === 0) return stack;
   const generic = parts.at(-1);
   if (generic && /^(monospace|ui-monospace)$/.test(generic)) {
-    return [...parts.slice(0, -1), quoted, generic].join(", ");
+    return [...parts.slice(0, -1), ...additions, generic].join(", ");
   }
-  return [...parts, quoted].join(", ");
+  return [...parts, ...additions].join(", ");
+}
+
+function stripQuotes(family: string): string {
+  return family.trim().replace(/^["']|["']$/g, "");
 }

@@ -2,6 +2,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { expect, test, type Page } from "./fixtures/electron-test";
 import { launchElectronApp } from "./fixtures/electron-app";
+import { expectTerminalText } from "./fixtures/terminal-text";
 
 /**
  * Whether this platform can tell an idle prompt from a running command.
@@ -162,9 +163,7 @@ test("keeps running work reachable after cancelling and following a blocker", as
     await app.window.locator(".integrated-terminal__viewport").click();
     await app.window.keyboard.type("echo PWRAGENT_QUIT_BLOCKER_READY; sleep 60");
     await app.window.keyboard.press("Enter");
-    await expect(
-      app.window.locator(".integrated-terminal .xterm-rows"),
-    ).toContainText("PWRAGENT_QUIT_BLOCKER_READY");
+    await expectTerminalText(app.window, "PWRAGENT_QUIT_BLOCKER_READY");
     // Seeing the marker only proves that the shell completed `echo`. On a
     // loaded guest, node-pty can still report the shell as the foreground
     // process for the brief interval before `sleep` takes the terminal. Quit
