@@ -3679,6 +3679,213 @@ Implementation notes remain in a readable bubble.`;
       .toHaveAttribute("aria-expanded", "false");
   });
 
+  it("anchors one active Working-for group at turn start, preserves manual collapse across streaming and revisit, and settles cleanly", () => {
+    vi.useFakeTimers();
+    const startedAt = 1_000_000;
+    const elapsedMs = (20 * 60 + 12) * 1_000;
+    vi.setSystemTime(startedAt + elapsedMs);
+    const activeTurn = {
+      id: "turn-long",
+      status: "in_progress" as const,
+      startedAt,
+    };
+    const userPrompt: AppServerThreadEntry = {
+      type: "message",
+      id: "user:turn-long",
+      role: "user",
+      text: "Refactor the transcript grouping.",
+      turn: activeTurn,
+    };
+    const makeLiveEntries = (extraTool = false): AppServerThreadEntry[] => [
+      userPrompt,
+      {
+        type: "message",
+        id: "commentary-1",
+        role: "assistant",
+        phase: "commentary",
+        text: "Inspecting active-turn grouping rules.",
+        turn: activeTurn,
+      },
+      {
+        type: "activity",
+        id: "live-tools-turn-long-1",
+        summary: "Edited 1 file, +8, -3",
+        status: "completed",
+        details: [
+          {
+            id: "edit-1",
+            kind: "write",
+            label: "Update transcript-render-items.ts",
+            path: "/repo/transcript-render-items.ts",
+            fileDiff: { kind: "update", additions: 8, removals: 3, diff: "@@ -1 +1 @@\n-old\n+new\n" },
+          },
+        ],
+        turn: activeTurn,
+      },
+      ...(extraTool
+        ? [
+            {
+              type: "activity" as const,
+              id: "live-tools-turn-long-2",
+              summary: "Ran pnpm test",
+              status: "completed" as const,
+              details: [
+                {
+                  id: "cmd-2",
+                  kind: "command" as const,
+                  label: "pnpm test",
+                  status: "completed" as const,
+                },
+              ],
+              turn: activeTurn,
+            },
+          ]
+        : []),
+    ];
+    const replayedActiveEntries: AppServerThreadEntry[] = [
+      userPrompt,
+      {
+        type: "message",
+        id: "commentary-1",
+        role: "assistant",
+        phase: "commentary",
+        text: "Inspecting active-turn grouping rules.",
+        turn: activeTurn,
+      },
+      {
+        type: "activity",
+        id: "call_persisted_edit_1",
+        summary: "Edited 1 file, +8, -3",
+        status: "completed",
+        details: [
+          {
+            id: "edit-1",
+            kind: "write",
+            label: "Update transcript-render-items.ts",
+            path: "/repo/transcript-render-items.ts",
+            fileDiff: { kind: "update", additions: 8, removals: 3, diff: "@@ -1 +1 @@\n-old\n+new\n" },
+          },
+        ],
+        turn: activeTurn,
+      },
+      {
+        type: "activity",
+        id: "call_persisted_cmd_2",
+        summary: "Ran pnpm test",
+        status: "completed",
+        details: [
+          {
+            id: "cmd-2",
+            kind: "command",
+            label: "pnpm test",
+            status: "completed",
+          },
+        ],
+        turn: activeTurn,
+      },
+    ];
+
+    let expandedGroupIds: string[] = [];
+    const onExpandedWorkPhaseGroupIdsChange = vi.fn((next: string[]) => {
+      expandedGroupIds = next;
+    });
+    const baseProps = {
+      loading: false,
+      loadingMore: false,
+      threadId: "thread-pwr-275",
+      onExpandedWorkPhaseGroupIdsChange,
+      onLoadOlder: async () => undefined,
+    };
+
+    const view = render(
+      <TranscriptList
+        {...baseProps}
+        activeTurnId={activeTurn.id}
+        activeTurnStartedAt={startedAt}
+        entries={makeLiveEntries(false)}
+        expandedWorkPhaseGroupIds={expandedGroupIds}
+        pendingStatusText="Thinking"
+      />,
+    );
+
+    // Single top-anchored Working-for group immediately beneath the user prompt,
+    // expanded by default, with only the lightweight bottom "Thinking" pulse.
+    const activeToggles = screen.getAllByRole("button", { name: /^Working for 20m 12s/ });
+    expect(activeToggles).toHaveLength(1);
+    expect(activeToggles[0]).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("Inspecting active-turn grouping rules.")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("Thinking");
+    expect(
+      screen.getByText("Refactor the transcript grouping.").compareDocumentPosition(activeToggles[0]!)
+        & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // Operator collapses the active group.
+    fireEvent.click(activeToggles[0]!);
+    view.rerender(
+      <TranscriptList
+        {...baseProps}
+        activeTurnId={activeTurn.id}
+        activeTurnStartedAt={startedAt}
+        entries={makeLiveEntries(true)}
+        expandedWorkPhaseGroupIds={expandedGroupIds}
+        pendingStatusText="Thinking"
+      />,
+    );
+    expect(screen.getByRole("button", { name: "Working for 20m 12s · 2 tool updates" }))
+      .toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("Inspecting active-turn grouping rules.")).not.toBeInTheDocument();
+
+    // Revisit replay replaces live-tools-* IDs with persisted IDs while still active:
+    // still ONE top-anchored group, and manual collapse state stays preserved.
+    view.rerender(
+      <TranscriptList
+        {...baseProps}
+        activeTurnId={activeTurn.id}
+        activeTurnStartedAt={startedAt}
+        entries={replayedActiveEntries}
+        expandedWorkPhaseGroupIds={expandedGroupIds}
+        pendingStatusText="Thinking"
+      />,
+    );
+    expect(screen.getAllByRole("button", { name: /^Working for 20m 12s/ })).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Working for 20m 12s · 2 tool updates" }))
+      .toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByRole("status")).toHaveTextContent("Thinking");
+
+    // Turn settles with final answer: transitions cleanly to folded "Worked for ..."
+    // with the final assistant reply visible below it.
+    const settledTurn = {
+      id: "turn-long",
+      status: "completed" as const,
+      startedAt,
+      completedAt: startedAt + elapsedMs,
+      durationMs: elapsedMs,
+    };
+    const settledEntries: AppServerThreadEntry[] = [
+      ...replayedActiveEntries.map((entry) => ({ ...entry, turn: settledTurn })),
+      {
+        type: "message",
+        id: "final-answer",
+        role: "assistant",
+        phase: "final",
+        text: "Transcript grouping is now unified.",
+        turn: settledTurn,
+      },
+    ];
+    view.rerender(
+      <TranscriptList
+        {...baseProps}
+        entries={settledEntries}
+        expandedWorkPhaseGroupIds={expandedGroupIds}
+      />,
+    );
+    const settledToggle = screen.getByRole("button", { name: "Worked for 20m 12s · 2 tool updates" });
+    expect(settledToggle).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByText("Transcript grouping is now unified.")).toBeVisible();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  });
+
   it("keeps all active commentary messages visible", () => {
     render(
       <TranscriptList
@@ -3867,7 +4074,9 @@ Implementation notes remain in a readable bubble.`;
       />
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Edited 1 file · Ran 1 command" }));
+    expect(
+      screen.getByRole("button", { name: /Working/i }),
+    ).toHaveAttribute("aria-expanded", "true");
 
     const transcriptText = document.body.textContent ?? "";
     const firstActivityIndex = transcriptText.indexOf("Used 2 tools");
