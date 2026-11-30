@@ -72,7 +72,7 @@ export function buildTranscriptRenderItems(params: {
     // than streaming every commentary line the review writes along the way.
     const activeReview = reviewTurnIds.has(activeTurnId)
       ? {
-          startedAt: activeTurnStartedAt(
+          startedAt: resolveActiveTurnStartedAt(
             entries,
             activeTurnId,
             params.activeTurnStartedAt,
@@ -265,18 +265,22 @@ function collectReviewTurnIds(entries: AppServerThreadEntry[]): Set<string> {
   return turnIds;
 }
 
-function activeTurnStartedAt(
-  entries: AppServerThreadEntry[],
+export function resolveActiveTurnStartedAt(
+  entries: readonly AppServerThreadEntry[],
   activeTurnId: string,
   fallbackStartedAt?: number,
 ): number | undefined {
-  const turn = entries.find((entry) => entry.turn?.id === activeTurnId)?.turn;
-  const startedAtCandidates = [fallbackStartedAt, turn?.startedAt].filter(
-    (value): value is number => typeof value === "number"
-  );
-  return startedAtCandidates.length > 0
-    ? Math.min(...startedAtCandidates)
-    : undefined;
+  let earliest = typeof fallbackStartedAt === "number" ? fallbackStartedAt : undefined;
+  for (const entry of entries) {
+    if (entry.turn?.id !== activeTurnId) {
+      continue;
+    }
+    const startedAt = entry.turn.startedAt;
+    if (typeof startedAt === "number" && (earliest === undefined || startedAt < earliest)) {
+      earliest = startedAt;
+    }
+  }
+  return earliest;
 }
 
 function buildActiveWorkGroups(
@@ -287,7 +291,7 @@ function buildActiveWorkGroups(
   alwaysVisibleEntryIds?: ReadonlySet<string>,
   classified?: ClassifiedTurnEntries,
 ): RenderGroup[] {
-  const startedAt = activeTurnStartedAt(entries, activeTurnId, fallbackStartedAt);
+  const startedAt = resolveActiveTurnStartedAt(entries, activeTurnId, fallbackStartedAt);
   const elapsedMs =
     typeof startedAt === "number" ? Math.max(now - startedAt, 0) : undefined;
   const { interimReplies, trailingFileDiffs } =
@@ -362,15 +366,17 @@ function buildActiveWorkGroups(
     } else if (pastThreshold || segmentEntries.length >= 2) {
       // A mid-turn user steer, async question, or rich media/browser card
       // split the active turn into another work segment. Keep it expanded and
-      // collapsible under "More work" without creating a second detached
-      // "Working for" wrapper.
+      // collapsible without creating a second detached "Working for" wrapper;
+      // use "More work" only when an earlier work group was already emitted.
       groups.push(reuseStableRenderGroup({
         active: true,
         collapsible: true,
         defaultExpanded: true,
         entries: segmentEntries,
         id: `work:${activeTurnId}:active:${segmentIndex}`,
-        label: "More work",
+        label: groups.length === 0
+          ? `Working${toolUpdateCountSuffix(segmentEntries) ?? ""}`
+          : "More work",
       }));
     }
   }

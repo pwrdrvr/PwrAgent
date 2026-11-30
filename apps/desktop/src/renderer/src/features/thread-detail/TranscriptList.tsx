@@ -110,6 +110,7 @@ import type { McpApprovalPersistence, PendingMcpInteractionState } from "./mcp-e
 import {
   ACTIVE_WORK_GROUP_THRESHOLD_MS,
   buildTranscriptRenderItems,
+  resolveActiveTurnStartedAt,
   type TranscriptRenderItem,
 } from "./transcript-render-items";
 import { readRendererSequence } from "./live-transcript-activity";
@@ -846,15 +847,14 @@ export function TranscriptList(props: TranscriptListProps) {
       return undefined;
     }
 
-    const activeTurnStartedAtCandidates = [
+    const activeTurnStartedAt = resolveActiveTurnStartedAt(
+      transcriptEntries,
+      props.activeTurnId,
       props.activeTurnStartedAt,
-      transcriptEntries.find((entry) => entry.turn?.id === props.activeTurnId)
-        ?.turn?.startedAt,
-    ].filter((value): value is number => typeof value === "number");
-    if (activeTurnStartedAtCandidates.length === 0) {
+    );
+    if (typeof activeTurnStartedAt !== "number") {
       return undefined;
     }
-    const activeTurnStartedAt = Math.min(...activeTurnStartedAtCandidates);
 
     const firstEligibleAt =
       activeTurnStartedAt + ACTIVE_WORK_GROUP_THRESHOLD_MS + 1;

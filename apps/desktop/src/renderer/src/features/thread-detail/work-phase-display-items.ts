@@ -12,11 +12,22 @@ export type WorkPhaseDisplayItem =
   | { type: "entry"; entry: AppServerThreadEntry }
   | { type: "activityRun"; id: string; entries: AppServerThreadActivityEntry[] };
 
+type ActivityRunDisplayItem = Extract<WorkPhaseDisplayItem, { type: "activityRun" }>;
+
+const activityRunCache = new WeakMap<
+  AppServerThreadActivityEntry,
+  ActivityRunDisplayItem
+>();
+
 /**
  * What an open work group draws. Consecutive one-call tool activities become
  * one run of rows, the way a batched call's activity lists its rows, so a
  * model that makes one tool call per step reads the same as one that batches
  * them. Every other entry keeps its own presentation, header included.
+ *
+ * Unchanged earlier runs reuse their cached item and `entries` array identity
+ * so streaming deltas at the tail of an expanded active work group do not
+ * invalidate `React.memo(TranscriptActivityRun)` across earlier runs.
  */
 export function buildWorkPhaseDisplayItems(
   entries: readonly AppServerThreadEntry[],
@@ -26,7 +37,22 @@ export function buildWorkPhaseDisplayItems(
   const flushRun = (): void => {
     const first = run[0];
     if (first) {
-      items.push({ type: "activityRun", id: `activity-run:${first.id}`, entries: run });
+      const cached = activityRunCache.get(first);
+      if (
+        cached
+        && cached.entries.length === run.length
+        && cached.entries.every((entry, index) => entry === run[index])
+      ) {
+        items.push(cached);
+      } else {
+        const next: ActivityRunDisplayItem = {
+          type: "activityRun",
+          id: `activity-run:${first.id}`,
+          entries: run,
+        };
+        activityRunCache.set(first, next);
+        items.push(next);
+      }
     }
     run = [];
   };

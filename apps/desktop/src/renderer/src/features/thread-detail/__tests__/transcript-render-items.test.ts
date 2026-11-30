@@ -1003,6 +1003,112 @@ describe("buildTranscriptRenderItems", () => {
     }
   });
 
+  it("resolves active turn startedAt from later entries when the user entry omits startedAt", () => {
+    const startedAt = 10_000;
+    const now = startedAt + 95_000;
+    const userWithoutStart: AppServerThreadMessageEntry = {
+      type: "message",
+      id: "u-no-start",
+      role: "user",
+      text: "Run checks.",
+      turn: { id: "turn-no-user-start", status: "in_progress" },
+    };
+    const turnWithStart = {
+      id: "turn-no-user-start",
+      status: "in_progress" as const,
+      startedAt,
+    };
+    const readA = tool("call_read_a", turnWithStart);
+    const readB = tool("call_read_b", turnWithStart);
+
+    const items = buildTranscriptRenderItems({
+      entries: [userWithoutStart, readA, readB],
+      backend: "codex",
+      activeTurnId: "turn-no-user-start",
+      now,
+    });
+
+    expect(items).toEqual([
+      { type: "entry", entry: userWithoutStart },
+      {
+        type: "workPhaseGroup",
+        active: true,
+        activeLabelSuffix: " · 2 tool updates",
+        activeStartedAt: startedAt,
+        id: "work:turn-no-user-start:active",
+        collapsible: true,
+        defaultExpanded: true,
+        entries: [readA, readB],
+        label: "Working for 1m 35s · 2 tool updates",
+      },
+    ]);
+  });
+
+  it("does not emit an orphaned More work label under the threshold after a mid-turn steer", () => {
+    const startedAt = 10_000;
+    const turn = {
+      id: "turn-steered-under-60s",
+      status: "in_progress" as const,
+      startedAt,
+    };
+    const firstTool = tool("call_1", turn);
+    const midSteer = steer("steer-1", "Also check the other path.", turn);
+    const secondTool = tool("call_2", turn);
+    const thirdTool = tool("call_3", turn);
+
+    const underThreshold = buildTranscriptRenderItems({
+      entries: [firstTool, midSteer, secondTool, thirdTool],
+      backend: "codex",
+      activeTurnId: turn.id,
+      now: startedAt + 10_000,
+    });
+
+    expect(underThreshold).toEqual([
+      { type: "entry", entry: firstTool },
+      { type: "entry", entry: midSteer },
+      {
+        type: "workPhaseGroup",
+        active: true,
+        id: `work:${turn.id}:active:1`,
+        collapsible: true,
+        defaultExpanded: true,
+        entries: [secondTool, thirdTool],
+        label: "Working · 2 tool updates",
+      },
+    ]);
+
+    // Crossing the 60s threshold promotes the first segment to "Working for ..."
+    // and switches the second segment to "More work" while keeping its id stable.
+    const pastThreshold = buildTranscriptRenderItems({
+      entries: [firstTool, midSteer, secondTool, thirdTool],
+      backend: "codex",
+      activeTurnId: turn.id,
+      now: startedAt + 75_000,
+    });
+    expect(pastThreshold).toEqual([
+      {
+        type: "workPhaseGroup",
+        active: true,
+        activeStartedAt: startedAt,
+        id: `work:${turn.id}:active`,
+        collapsible: true,
+        defaultExpanded: true,
+        entries: [firstTool],
+        label: "Working for 1m 15s",
+      },
+      { type: "entry", entry: midSteer },
+      {
+        type: "workPhaseGroup",
+        active: true,
+        id: `work:${turn.id}:active:1`,
+        collapsible: true,
+        defaultExpanded: true,
+        entries: [secondTool, thirdTool],
+        label: "More work",
+      },
+    ]);
+  });
+
   it("keeps the feature warning out of completed work between review cards", () => {
     const turn = completedTurn("turn-review", 82_000);
     const startedReview = review("review-start", "Review changes against origin/main", turn);
