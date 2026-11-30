@@ -57,6 +57,70 @@ async function createThreadImageFitFixture(scrollProbe = false): Promise<{
     ? [{ type: "image", url: imageUrl, alt: "Offscreen scroll probe" }]
     : [];
 
+  const bottomImages = [
+    {
+      type: "image",
+      url: smallImageUrl,
+      alt: "Small intrinsic screenshot",
+    },
+    {
+      type: "image",
+      url: tinyImageUrl,
+      alt: "Tiny intrinsic screenshot",
+    },
+  ];
+  const trailingMessage = scrollProbe
+    ? [
+        {
+          type: "message",
+          id: "message-image-fit-3",
+          role: "user",
+          text: "Small pasted image should not be enlarged.",
+          parts: [
+            {
+              type: "text",
+              text: "Small pasted image should not be enlarged.",
+            },
+            ...bottomImages,
+          ],
+        },
+      ]
+    : [];
+  const trailingMessages = scrollProbe
+    ? [
+        {
+          id: "message-image-fit-3",
+          role: "user",
+          text: "Small pasted image should not be enlarged.",
+          parts: [
+            {
+              type: "text",
+              text: "Small pasted image should not be enlarged.",
+            },
+            ...bottomImages,
+          ],
+        },
+      ]
+    : [];
+  // User media groups lift above their own text bubble, so the scroll-probe
+  // fixture places the bottom images in a trailing turn below the 60-paragraph
+  // spacer while keeping "Offscreen scroll probe" above it.
+  const secondMessageParts = scrollProbe
+    ? [
+        ...offscreenImage,
+        {
+          type: "text",
+          text: secondMessageText,
+        },
+      ]
+    : [
+        {
+          type: "text",
+          text: secondMessageText,
+        },
+        ...bottomImages,
+      ];
+
   await mkdir(rootDir, { recursive: true });
   await writeFile(
     fixturePath,
@@ -127,24 +191,9 @@ async function createThreadImageFitFixture(scrollProbe = false): Promise<{
                   id: "message-image-fit-2",
                   role: "user",
                   text: secondMessageText,
-                  parts: [
-                    ...offscreenImage,
-                    {
-                      type: "text",
-                      text: secondMessageText,
-                    },
-                    {
-                      type: "image",
-                      url: smallImageUrl,
-                      alt: "Small intrinsic screenshot",
-                    },
-                    {
-                      type: "image",
-                      url: tinyImageUrl,
-                      alt: "Tiny intrinsic screenshot",
-                    },
-                  ],
+                  parts: secondMessageParts,
                 },
+                ...trailingMessage,
               ],
               messages: [
                 {
@@ -167,24 +216,9 @@ async function createThreadImageFitFixture(scrollProbe = false): Promise<{
                   id: "message-image-fit-2",
                   role: "user",
                   text: secondMessageText,
-                  parts: [
-                    ...offscreenImage,
-                    {
-                      type: "text",
-                      text: secondMessageText,
-                    },
-                    {
-                      type: "image",
-                      url: smallImageUrl,
-                      alt: "Small intrinsic screenshot",
-                    },
-                    {
-                      type: "image",
-                      url: tinyImageUrl,
-                      alt: "Tiny intrinsic screenshot",
-                    },
-                  ],
+                  parts: secondMessageParts,
                 },
+                ...trailingMessages,
               ],
               lastUserMessage: "Add this: when renaming a thread, the popup should have the text selected by default with focus in the text entry.",
               pagination: {
