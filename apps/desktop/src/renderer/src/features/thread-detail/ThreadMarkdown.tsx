@@ -319,7 +319,7 @@ function TranscriptCode(props: {
   const insideLink = useContext(MarkdownLinkContext);
   const isBlockCode = insideCodeBlock || (props.className?.includes("language-") ?? false);
   const inlineText = !isBlockCode && !insideLink ? extractTextContent(props.children) : "";
-  const threadLinkSource = useContext(MarkdownRenderContext)?.props.threadLinkSource;
+  const threadLinkSource = useContext(MarkdownRenderContext)?.threadLinkSource;
   const candidateUrl = inlineText ? inlineCodeLinkUrl(inlineText) : undefined;
   // A thread URL opens only when it names a thread this surface can show.
   // Otherwise the span stays copyable code rather than an inert link.
