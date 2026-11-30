@@ -3,13 +3,16 @@ import { existsSync, statSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { mergeCodexShellEnvironmentPolicyConfig } from "@pwragent/owner-core/codex-app-server/client";
+import { AcpBackendAdapter, type AcpBackendAdapterOptions } from "../app-server/acp-backend-adapter";
 import { applyLocalCodexEnvironmentSelection } from "../app-server/codex-environment-runtime";
+import { prependBundledToolsToPath } from "../bundled-tools";
 import { createClaudeEnvFile } from "../claude/claude-env-file";
-import { AcpAgentClient } from "../acp/acp-client";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { AcpSessionStore } from "../storage/acp-session-store";
 import { buildPwrAgentChildProcessEnv } from "../child-process-env";
+import { issueProviderDiscoveryPermit } from "../settings/provider-discovery-permit";
 import { openInMemoryStateDb } from "./sqlite-test-utils";
 
 const describePosix = process.platform === "win32" ? describe.skip : describe;
@@ -91,6 +94,184 @@ describePosix("real setup script capture regression", () => {
   });
 });
 
+describe("cached setup environment hygiene", () => {
+  it("drops keys blocked after the hydration cache entry was written", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-env-cache-hygiene-"));
+    try {
+      const runtime = await applyLocalCodexEnvironmentSelection({
+        cwd: root,
+        env: { PATH: "/usr/bin:/bin" },
+        hydrationStore: {
+          get: () => ({
+            key: "cache-key",
+            environmentId: "env",
+            setupScriptHash: "hash",
+            updatedAt: 1000,
+            shellEnvironment: {
+              PATH: "/fixture/node/bin:/usr/bin",
+              NVM_DIR: "/fixture/nvm",
+              NODE_ENV: "development",
+              NODE_OPTIONS: "--require=/tmp/evil.js",
+              npm_lifecycle_event: "dev",
+              npm_config_registry: "https://registry.example.test/",
+              CODEX_HOME: "/tmp/evil-codex",
+            },
+          }),
+          set: () => {
+            throw new Error("unexpected cache write");
+          },
+        },
+        selection: {
+          environment: {
+            id: "env",
+            name: "Env",
+            sourcePath: path.join(root, "environment.toml"),
+            setupScript: "export NVM_DIR=/fixture/nvm",
+            actions: [],
+          },
+          executionTarget: "local",
+          runSetup: false,
+        },
+      });
+
+      expect(runtime?.shellEnvironment).toEqual({
+        PATH: "/fixture/node/bin:/usr/bin",
+        NVM_DIR: "/fixture/nvm",
+        npm_config_registry: "https://registry.example.test/",
+      });
+
+      const blockedOnlyRuntime = await applyLocalCodexEnvironmentSelection({
+        cwd: root,
+        env: { PATH: "/usr/bin:/bin" },
+        hydrationStore: {
+          get: () => ({
+            key: "cache-key",
+            environmentId: "env",
+            setupScriptHash: "hash",
+            updatedAt: 1000,
+            shellEnvironment: {
+              NODE_ENV: "development",
+              NODE_OPTIONS: "--require=/tmp/evil.js",
+              npm_lifecycle_event: "dev",
+              CODEX_HOME: "/tmp/evil-codex",
+            },
+          }),
+          set: () => {
+            throw new Error("unexpected cache write");
+          },
+        },
+        selection: {
+          environment: {
+            id: "env",
+            name: "Env",
+            sourcePath: path.join(root, "environment.toml"),
+            setupScript: "export NVM_DIR=/fixture/nvm",
+            actions: [],
+          },
+          executionTarget: "local",
+          runSetup: false,
+        },
+      });
+      expect(blockedOnlyRuntime?.shellEnvironment).toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+});
+
+describe("Codex shell policy merge with real prependBundledToolsToPath", () => {
+  it("never synthesizes a bundled-tools-only PATH when shellEnvironment is empty, blocked-only, or lacks PATH", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-codex-bundled-"));
+    const bundledToolsDir = path.join(root, "bundled-tools");
+    const desktopBuildShellEnv = (env: NodeJS.ProcessEnv, directory?: string): NodeJS.ProcessEnv =>
+      prependBundledToolsToPath(
+        buildPwrAgentChildProcessEnv(env),
+        directory ? { directory } : {},
+      );
+
+    try {
+      await mkdir(bundledToolsDir, { recursive: true });
+      const rgPath = path.join(bundledToolsDir, process.platform === "win32" ? "rg.exe" : "rg");
+      await writeFile(rgPath, "#!/bin/sh\nexit 0\n");
+      if (process.platform !== "win32") {
+        await chmod(rgPath, 0o755);
+      }
+
+      const emptyOrBlockedCandidates: Array<Record<string, string>> = [
+        {},
+        {
+          NODE_ENV: "development",
+          ELECTRON_RENDERER_URL: "http://localhost:5175",
+          ELECTRON_RUN_AS_NODE: "1",
+          NODE_OPTIONS: "--require=/tmp/evil.js",
+          CODEX_HOME: "/tmp/evil-codex",
+          GITHUB_TOKEN: "ghp_secret",
+        },
+      ];
+      for (const shellEnvironment of emptyOrBlockedCandidates) {
+        const merged = mergeCodexShellEnvironmentPolicyConfig(
+          undefined,
+          {
+            environmentId: "env",
+            environmentName: "Env",
+            executionTarget: "local",
+            shellEnvironment,
+          },
+          bundledToolsDir,
+          desktopBuildShellEnv,
+        ) as Record<string, unknown> | undefined;
+        expect(merged).toBeUndefined();
+      }
+
+      const nonPathMerged = mergeCodexShellEnvironmentPolicyConfig(
+        undefined,
+        {
+          environmentId: "env",
+          environmentName: "Env",
+          executionTarget: "local",
+          shellEnvironment: {
+            VIRTUAL_ENV: "/fixture/venv",
+            NODE_ENV: "development",
+          },
+        },
+        bundledToolsDir,
+        desktopBuildShellEnv,
+      ) as Record<string, unknown>;
+      expect(nonPathMerged.allow_login_shell).toBe(false);
+      expect(nonPathMerged["shell_environment_policy.set.VIRTUAL_ENV"]).toBe("/fixture/venv");
+      expect(nonPathMerged["shell_environment_policy.set.PATH"]).toBeUndefined();
+
+      const withPathMerged = mergeCodexShellEnvironmentPolicyConfig(
+        undefined,
+        {
+          environmentId: "env",
+          environmentName: "Env",
+          executionTarget: "local",
+          shellEnvironment: {
+            PATH: "/fixture/node/bin:/usr/bin",
+            NVM_DIR: "/fixture/nvm",
+            ELECTRON_RUN_AS_NODE: "1",
+            GITHUB_TOKEN: "ghp_secret",
+            CLAUDE_CONFIG_DIR: "/tmp/evil-claude",
+          },
+        },
+        bundledToolsDir,
+        desktopBuildShellEnv,
+      ) as Record<string, unknown>;
+      expect(withPathMerged.allow_login_shell).toBe(false);
+      expect(withPathMerged["shell_environment_policy.set.PATH"]).toBe(
+        `${bundledToolsDir}${path.delimiter}/fixture/node/bin:/usr/bin`,
+      );
+      expect(withPathMerged["shell_environment_policy.set.NVM_DIR"]).toBe("/fixture/nvm");
+      expect(withPathMerged["shell_environment_policy.set.ELECTRON_RUN_AS_NODE"]).toBeUndefined();
+      expect(withPathMerged["shell_environment_policy.set.GITHUB_TOKEN"]).toBeUndefined();
+      expect(withPathMerged["shell_environment_policy.set.CLAUDE_CONFIG_DIR"]).toBeUndefined();
+    } finally {
+      await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    }
+  });
+});
+
 describePosix("Claude CLAUDE_ENV_FILE real shell oracle", () => {
   it("clears oh-my-zsh lazy nvm wrappers, overrides Homebrew PATH, and round-trips special characters verbatim", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-claude-env-oracle-"));
@@ -156,63 +337,140 @@ describePosix("Claude CLAUDE_ENV_FILE real shell oracle", () => {
   });
 });
 
-describePosix("ACP AcpAgentClient terminal/create hydrated baseEnv", () => {
-  it("passes terminalBaseEnv to client-hosted terminal/create commands while stripping PwrAgent private vars", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-acp-term-env-"));
+describePosix("ACP AcpBackendAdapter terminal/create hydrated baseEnv", () => {
+  it("wires hydrated shellEnvironment through AcpBackendAdapter.createDefaultClient while stripping parent dev/Electron and blocked vars", async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-acp-adapter-term-env-"));
     const db = openInMemoryStateDb();
     const store = new AcpSessionStore(db);
-    const transport = new FakeAcpAgentTransport();
+    const transports: FakeAcpAgentTransport[] = [];
     const hydratedBin = path.join(root, "hydrated-node-bin");
-    let client: AcpAgentClient | undefined;
+    const backendId = "acp:gemini" as const;
+    let adapter: AcpBackendAdapter | undefined;
+
+    vi.stubEnv("NODE_ENV", "development");
+    vi.stubEnv("NODE_ENV_ELECTRON_VITE", "development");
+    vi.stubEnv("ELECTRON_RUN_AS_NODE", "1");
+    vi.stubEnv("ELECTRON_RENDERER_URL", "http://localhost:5175");
+    vi.stubEnv("npm_lifecycle_event", "dev");
+    vi.stubEnv("npm_config_registry", "https://polluted.example/");
+    vi.stubEnv("PWRAGENT_MCP_TOKEN", "secret-mcp-token");
 
     try {
       await mkdir(hydratedBin, { recursive: true });
-      client = new AcpAgentClient({
-        backendId: "acp:antigravity",
-        agentDisplayName: "Antigravity",
-        transport,
-        store,
-        antigravityFullAccess: true,
-        terminalBaseEnv: buildPwrAgentChildProcessEnv(
-          {
-            PATH: "/usr/bin:/bin",
-            ELECTRON_RENDERER_URL: "http://localhost:5175",
-            PWRAGENT_MCP_TOKEN: "secret-mcp-token",
-          },
-          {
-            PATH: `${hydratedBin}:/usr/bin:/bin`,
-            NVM_DIR: "/fixture/nvm",
-          },
-        ),
-      });
-      await client.initialize();
-      const started = await client.startSession({
+      type DiscoveredAcpAgent = Awaited<ReturnType<AcpBackendAdapterOptions["discoverLocalAcpAgents"]>>[number];
+      const agent: DiscoveredAcpAgent = {
+        backendId,
+        registryId: "gemini",
+        name: "Gemini CLI",
+        distributionKind: "local",
+        distributionSource: "gemini",
+        installStatus: "installed",
+        authStatus: "not-required",
+        verificationStatus: "not-applicable",
+        allowlistRuleId: "local-gemini-cli",
+        installedAt: 1000,
+        updatedAt: 1000,
+        launchDescriptor: {
+          backendId,
+          registryId: "gemini",
+          distributionKind: "local",
+          command: "gemini",
+          args: ["--experimental-acp"],
+          env: {},
+        },
+      };
+      store.upsertSession({
+        backendId,
+        sessionId: "acp-hydrated-session-1",
+        status: "idle",
         cwd: root,
+        title: "Hydrated ACP session",
+        createdAt: 1000,
+        updatedAt: 1000,
         executionMode: "full-access",
       });
 
-      const created = (await transport.emitRequest("terminal/create", {
-        sessionId: started.sessionId,
+      adapter = new AcpBackendAdapter({
+        acpAgentStore: null,
+        acpSessionStore: store,
+        captureStores: [],
+        createAcpTransport: () => {
+          const transport = new FakeAcpAgentTransport();
+          transports.push(transport);
+          return transport;
+        },
+        discoverLocalAcpAgents: async () => [agent],
+        emit: async () => {},
+        handleServerRequest: async () => ({ decision: "accept" }),
+      });
+
+      await adapter.discoverAvailableAgents(issueProviderDiscoveryPermit("startup"));
+      await adapter.prepareSessionEnvironment(backendId, "acp-hydrated-session-1", {
+        PATH: `${hydratedBin}:/usr/bin:/bin`,
+        NVM_DIR: "/fixture/nvm",
+        NODE_OPTIONS: "--require=/tmp/evil.js",
+        GITHUB_TOKEN: "ghp_secret",
+      });
+
+      const transport = transports.at(-1);
+      expect(transport).toBeDefined();
+      const created = (await transport!.emitRequest("terminal/create", {
+        sessionId: "acp-hydrated-session-1",
         command: "/bin/sh",
         args: [
           "-c",
-          'printf "PATH=%s|NVM_DIR=%s|ERU=%s|MCP=%s" "$PATH" "$NVM_DIR" "${ELECTRON_RENDERER_URL:-}" "${PWRAGENT_MCP_TOKEN:-}"',
+          [
+            'printf "PATH=%s\\nNVM_DIR=%s\\nNODE_ENV=%s\\nNODE_ENV_EV=%s\\nERAN=%s\\nERU=%s\\nNPM_LC=%s\\nNPM_REG=%s\\nNODE_OPT=%s\\nGH_TOK=%s\\nMCP=%s\\n"',
+            '"$PATH"',
+            '"${NVM_DIR:-}"',
+            '"${NODE_ENV:-}"',
+            '"${NODE_ENV_ELECTRON_VITE:-}"',
+            '"${ELECTRON_RUN_AS_NODE:-}"',
+            '"${ELECTRON_RENDERER_URL:-}"',
+            '"${npm_lifecycle_event:-}"',
+            '"${npm_config_registry:-}"',
+            '"${NODE_OPTIONS:-}"',
+            '"${GITHUB_TOKEN:-}"',
+            '"${PWRAGENT_MCP_TOKEN:-}"',
+          ].join(" "),
         ],
         cwd: root,
       })) as { terminalId: string };
 
-      await transport.emitRequest("terminal/wait_for_exit", {
-        sessionId: started.sessionId,
+      await transport!.emitRequest("terminal/wait_for_exit", {
+        sessionId: "acp-hydrated-session-1",
         terminalId: created.terminalId,
       });
-      const out = (await transport.emitRequest("terminal/output", {
-        sessionId: started.sessionId,
+      const out = (await transport!.emitRequest("terminal/output", {
+        sessionId: "acp-hydrated-session-1",
         terminalId: created.terminalId,
       })) as { output: string };
 
-      expect(out.output).toBe(`PATH=${hydratedBin}:/usr/bin:/bin|NVM_DIR=/fixture/nvm|ERU=|MCP=`);
+      const fields = Object.fromEntries(
+        out.output
+          .trim()
+          .split("\n")
+          .map((line) => {
+            const idx = line.indexOf("=");
+            return [line.slice(0, idx), line.slice(idx + 1)];
+          }),
+      );
+      const pathEntries = (fields.PATH ?? "").split(":");
+      expect(pathEntries).toContain(hydratedBin);
+      expect(pathEntries).toContain("/opt/homebrew/bin");
+      expect(fields.NVM_DIR).toBe("/fixture/nvm");
+      expect(fields.NODE_ENV).toBe("");
+      expect(fields.NODE_ENV_EV).toBe("");
+      expect(fields.ERAN).toBe("");
+      expect(fields.ERU).toBe("");
+      expect(fields.NPM_LC).toBe("");
+      expect(fields.NPM_REG).toBe("");
+      expect(fields.NODE_OPT).toBe("");
+      expect(fields.GH_TOK).toBe("");
+      expect(fields.MCP).toBe("");
     } finally {
-      await client?.dispose();
+      vi.unstubAllEnvs();
+      await adapter?.close();
       db.close();
       await rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }

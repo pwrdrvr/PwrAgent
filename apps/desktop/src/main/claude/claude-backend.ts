@@ -1,3 +1,4 @@
+import { isBlockedCapturedShellEnvironmentKey } from "@pwragent/owner-core/agent-setup-variables";
 import { projectClaudeSessionThread } from "@pwragent/owner-core/claude-profile-storage";
 import { ThreadStartNotAdmittedError } from "@pwragent/owner-core/thread-creation-lifecycle";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
@@ -1571,9 +1572,10 @@ export class ClaudeBackend {
         inheritedEnvFile: providerEnv.CLAUDE_ENV_FILE,
       });
       current.envFileCleanup = claudeEnvFile?.cleanup;
+      const filteredTurnShellEnv = filterClaudeTurnShellEnvironment(config.shellEnvironment);
       const env = claudeEnvironment({
         ...providerEnv,
-        ...config.shellEnvironment,
+        ...filteredTurnShellEnv,
         ...(claudeEnvFile ? { CLAUDE_ENV_FILE: claudeEnvFile.filePath } : {}),
         PWRAGENT_BACKEND: "claude",
         PWRAGENT_THREAD_ID: threadId,
@@ -4291,6 +4293,40 @@ function claudeBackgroundLaunch(result: unknown): boolean {
   if (!result || typeof result !== "object") return false;
   const value = result as { backgroundTaskId?: unknown; status?: unknown };
   return typeof value.backgroundTaskId === "string" || value.status === "async_launched";
+}
+
+const CLAUDE_TURN_EXPLICIT_PROFILE_KEYS = new Set([
+  "CLAUDE_CONFIG_DIR",
+  "ANTHROPIC_PROFILE",
+]);
+
+/**
+ * Filter caller-supplied or persisted `shellEnvironment` before spreading into
+ * the Claude SDK process environment. Drops blocked loader/shell/dev-runner/
+ * secret/harness keys while preserving explicit non-secret profile selectors
+ * (`CLAUDE_CONFIG_DIR`, `ANTHROPIC_PROFILE`) inspected for `usesProviderAuth`.
+ */
+function filterClaudeTurnShellEnvironment(
+  shellEnvironment: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+  if (!shellEnvironment) {
+    return undefined;
+  }
+  const filtered: Record<string, string> = {};
+  for (const [key, value] of Object.entries(shellEnvironment)) {
+    if (typeof value !== "string" || value.includes("\0")) {
+      continue;
+    }
+    const upperKey = key.toUpperCase();
+    if (
+      isBlockedCapturedShellEnvironmentKey(key)
+      && !CLAUDE_TURN_EXPLICIT_PROFILE_KEYS.has(upperKey)
+    ) {
+      continue;
+    }
+    filtered[key] = value;
+  }
+  return Object.keys(filtered).length > 0 ? filtered : undefined;
 }
 
 function claudeUserMessageParts(input: AppServerTurnInputItem[]): AppServerThreadMessagePart[] {

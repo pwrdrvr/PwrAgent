@@ -32,6 +32,7 @@ import type {
 } from "@pwrdrvr/codex-app-server-protocol/v2";
 import { buildPendingTurnId } from "@pwragent/shared/turn-placeholder";
 import { normalizeAutoReviewNotification } from "./auto-review";
+import { isBlockedCapturedShellEnvironmentKey } from "../agent-setup-variables";
 import { rememberBoundedMap } from "../bounded-map";
 import { usageAccountKey } from "../usage-account-identity";
 import { nativeReviewTarget } from "@pwragent/shared/pull-request-review";
@@ -7572,42 +7573,6 @@ function buildThreadStartPayload(params: {
   return base;
 }
 
-const BLOCKED_CODEX_SHELL_ENV_EXACT_KEYS = new Set([
-  "BASH_ENV",
-  "BASHOPTS",
-  "ELECTRON_RENDERER_URL",
-  "ENV",
-  "IFS",
-  "INIT_CWD",
-  "NODE_ENV",
-  "NODE_ENV_ELECTRON_VITE",
-  "NODE_EXTRA_CA_CERTS",
-  "NODE_OPTIONS",
-  "NPM_COMMAND",
-  "NPM_CONFIG_NODE_GYP",
-  "NPM_CONFIG_USER_AGENT",
-  "NPM_EXECPATH",
-  "NPM_NODE_EXECPATH",
-  "PROMPT_COMMAND",
-  "SHELLOPTS",
-  "ZDOTDIR",
-]);
-
-const BLOCKED_CODEX_SHELL_ENV_PREFIXES = [
-  "DYLD_",
-  "LD_",
-  "NPM_LIFECYCLE_",
-  "NPM_PACKAGE_",
-] as const;
-
-function isBlockedCodexHydratedShellEnvKey(key: string): boolean {
-  const upper = key.toUpperCase();
-  return (
-    BLOCKED_CODEX_SHELL_ENV_EXACT_KEYS.has(upper)
-    || BLOCKED_CODEX_SHELL_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))
-  );
-}
-
 export function mergeCodexShellEnvironmentPolicyConfig(
   config: CodexThreadStartParams["config"] | undefined,
   runtime: CodexThreadEnvironmentRuntime | undefined,
@@ -7618,16 +7583,37 @@ export function mergeCodexShellEnvironmentPolicyConfig(
   if (runtime?.executionTarget !== "local" || !runtime.shellEnvironment) {
     return sanitizedConfig;
   }
-  const hydratedEnvironment = buildShellEnvironment
-    ? buildShellEnvironment(runtime.shellEnvironment, bundledToolsDirectory)
-    : runtime.shellEnvironment;
+  const allowedEntries = Object.entries(runtime.shellEnvironment).filter(
+    (entry): entry is [string, string] =>
+      typeof entry[0] === "string" &&
+      entry[0].length > 0 &&
+      typeof entry[1] === "string" &&
+      !entry[1].includes("\0") &&
+      isShellEnvironmentVariableName(entry[0]) &&
+      !isBlockedCapturedShellEnvironmentKey(entry[0]),
+  );
+  if (!allowedEntries.length) {
+    return sanitizedConfig;
+  }
+  const hasHydratedPath = allowedEntries.some(
+    ([key, value]) => key.toUpperCase() === "PATH" && value.trim().length > 0,
+  );
+  const filteredEnvironment = Object.fromEntries(allowedEntries);
+  // Only augment PATH via buildShellEnvironment when the hydrated environment
+  // actually supplies PATH; otherwise prependBundledToolsToPath would
+  // synthesize a bundled-tools-only PATH and shadow standard executables.
+  const hydratedEnvironment =
+    buildShellEnvironment && hasHydratedPath
+      ? buildShellEnvironment(filteredEnvironment, bundledToolsDirectory)
+      : filteredEnvironment;
   const setEntries = Object.entries(hydratedEnvironment).filter(
     (entry): entry is [string, string] =>
       typeof entry[0] === "string" &&
       entry[0].length > 0 &&
       typeof entry[1] === "string" &&
+      !entry[1].includes("\0") &&
       isShellEnvironmentVariableName(entry[0]) &&
-      !isBlockedCodexHydratedShellEnvKey(entry[0]),
+      !isBlockedCapturedShellEnvironmentKey(entry[0]),
   );
   if (!setEntries.length) {
     return sanitizedConfig;

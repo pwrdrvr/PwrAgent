@@ -1,5 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import { setupVariablesForAgent } from "@pwragent/owner-core/agent-setup-variables";
 import { mergeCodexShellEnvironmentPolicyConfig } from "@pwragent/owner-core/codex-app-server/client";
 import {
   isBlockedCapturedShellEnvironmentKey,
@@ -137,6 +138,7 @@ describe("shell environment capture hygiene and hard-denylist", () => {
         "TERM_PROGRAM",
       ),
       safeSuffixArb.map((suffix) => `npm_package_${suffix.toLowerCase()}`),
+      safeSuffixArb.map((suffix) => `npm_config_${suffix.toLowerCase()}`),
     );
 
     fc.assert(
@@ -167,12 +169,18 @@ describe("Codex hydrated-thread shell policy isolation", () => {
     const validKeyArb = fc.constantFrom("PATH", "NVM_DIR", "NVM_BIN", "JAVA_HOME", "VIRTUAL_ENV", "__MISE_DIFF");
     const blockedKeyArb = fc.constantFrom(
       "ELECTRON_RENDERER_URL",
+      "ELECTRON_RUN_AS_NODE",
       "NODE_ENV",
       "NODE_ENV_ELECTRON_VITE",
       "NODE_OPTIONS",
       "DYLD_INSERT_LIBRARIES",
       "LD_PRELOAD",
       "BASH_ENV",
+      "CODEX_HOME",
+      "CLAUDE_CONFIG_DIR",
+      "ANTHROPIC_API_KEY",
+      "GITHUB_TOKEN",
+      "AWS_SECRET_ACCESS_KEY",
       "npm_lifecycle_event",
       "npm_package_json",
     );
@@ -204,6 +212,99 @@ describe("Codex hydrated-thread shell policy isolation", () => {
       ),
       { numRuns: 50 },
     );
+  });
+
+  it("filters blocked keys in setupVariablesForAgent and returns undefined when only blocked keys remain", () => {
+    const blockedOnly = setupVariablesForAgent(
+      {
+        environmentId: "env",
+        environmentName: "Env",
+        executionTarget: "local",
+        shellEnvironment: {
+          NODE_ENV: "development",
+          NODE_OPTIONS: "--require=/evil.js",
+          CLAUDE_CODE_OAUTH_TOKEN: "secret",
+          ELECTRON_RUN_AS_NODE: "1",
+        },
+      },
+      true,
+    );
+    expect(blockedOnly).toBeUndefined();
+
+    const mixed = setupVariablesForAgent(
+      {
+        environmentId: "env",
+        environmentName: "Env",
+        executionTarget: "local",
+        shellEnvironment: {
+          PATH: "/fixture/node/bin:/usr/bin",
+          NVM_DIR: "/fixture/nvm",
+          NODE_ENV: "development",
+          GITHUB_TOKEN: "ghp_secret",
+          CLAUDE_CONFIG_DIR: "/evil",
+        },
+      },
+      true,
+    );
+    expect(mixed).toEqual({
+      PATH: "/fixture/node/bin:/usr/bin",
+      NVM_DIR: "/fixture/nvm",
+    });
+  });
+
+  it("never invokes buildShellEnvironment when shellEnvironment is empty, blocked-only, or lacks PATH", () => {
+    const buildShellEnvironment = (
+      env: NodeJS.ProcessEnv,
+      dir?: string,
+    ): NodeJS.ProcessEnv => ({
+      ...env,
+      PATH: env.PATH ? `${dir ?? "/bundled"}:${env.PATH}` : (dir ?? "/bundled"),
+    });
+
+    const emptyOrBlockedCandidates: Array<Record<string, string>> = [
+      {},
+      {
+        NODE_ENV: "development",
+        ELECTRON_RENDERER_URL: "http://localhost:5175",
+        ELECTRON_RUN_AS_NODE: "1",
+        NODE_OPTIONS: "--require=/evil.js",
+        GITHUB_TOKEN: "ghp_secret",
+        CODEX_HOME: "/evil",
+      },
+    ];
+    for (const shellEnvironment of emptyOrBlockedCandidates) {
+      const merged = mergeCodexShellEnvironmentPolicyConfig(
+        undefined,
+        {
+          environmentId: "env",
+          environmentName: "Env",
+          executionTarget: "local",
+          shellEnvironment,
+        },
+        "/bundled/rg",
+        buildShellEnvironment,
+      ) as Record<string, unknown> | undefined;
+      expect(merged).toBeUndefined();
+    }
+
+    const nonPathMerged = mergeCodexShellEnvironmentPolicyConfig(
+      undefined,
+      {
+        environmentId: "env",
+        environmentName: "Env",
+        executionTarget: "local",
+        shellEnvironment: {
+          VIRTUAL_ENV: "/fixture/venv",
+          NODE_ENV: "development",
+        },
+      },
+      "/bundled/rg",
+      buildShellEnvironment,
+    ) as Record<string, unknown>;
+    expect(nonPathMerged.allow_login_shell).toBe(false);
+    expect(nonPathMerged["shell_environment_policy.set.VIRTUAL_ENV"]).toBe("/fixture/venv");
+    expect(nonPathMerged["shell_environment_policy.set.PATH"]).toBeUndefined();
+    expect(nonPathMerged["shell_environment_policy.set.NODE_ENV"]).toBeUndefined();
   });
 
   it("leaves allow_login_shell and shell_snapshot untouched when no hydrated vars apply", () => {
@@ -250,8 +351,10 @@ describe("Codex hydrated-thread shell policy isolation", () => {
 });
 
 describe("Claude CLAUDE_ENV_FILE builder", () => {
-  it("builds deterministic scripts that clear lazy shims and never self-source CLAUDE_ENV_FILE", () => {
-    const envNameArb = fc.stringMatching(/^[A-Z][A-Z0-9_]{0,12}$/);
+  it("builds deterministic scripts that clear lazy shims, exclude blocked keys, and never self-source CLAUDE_ENV_FILE", () => {
+    const envNameArb = fc
+      .stringMatching(/^[A-Z][A-Z0-9_]{0,12}$/)
+      .filter((key) => key !== "CLAUDE_ENV_FILE" && !isBlockedCapturedShellEnvironmentKey(key));
     const arbitraryShellValueArb = fc
       .string({ maxLength: 60 })
       .filter((value) => !value.includes("\0"));
@@ -263,21 +366,57 @@ describe("Claude CLAUDE_ENV_FILE builder", () => {
           const script = buildClaudeEnvFileScript({
             ...vars,
             CLAUDE_ENV_FILE: "/should/not/self-export",
+            NODE_ENV: "development",
+            NODE_OPTIONS: "--require=/evil.js",
+            npm_lifecycle_event: "dev",
+            DYLD_INSERT_LIBRARIES: "/evil.dylib",
+            LD_PRELOAD: "/evil.so",
+            BASH_ENV: "/evil.sh",
+            ELECTRON_RENDERER_URL: "http://localhost:5175",
+            CLAUDE_CODE_OAUTH_TOKEN: "oauth-secret",
+            ANTHROPIC_API_KEY: "api-secret",
+            ANTHROPIC_AUTH_TOKEN: "auth-secret",
+            CLAUDE_CONFIG_DIR: "/evil-claude",
           });
           expect(script).toBeDefined();
-          expect(script).not.toContain("export CLAUDE_ENV_FILE=");
+          for (const blocked of [
+            "CLAUDE_ENV_FILE",
+            "NODE_ENV",
+            "NODE_OPTIONS",
+            "npm_lifecycle_event",
+            "DYLD_INSERT_LIBRARIES",
+            "LD_PRELOAD",
+            "BASH_ENV",
+            "ELECTRON_RENDERER_URL",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "CLAUDE_CONFIG_DIR",
+          ]) {
+            expect(script).not.toContain(`export ${blocked}=`);
+          }
           for (const shim of CLAUDE_LAZY_SHIM_FUNCTIONS) {
             expect(script).toContain(shim);
           }
           for (const key of Object.keys(vars)) {
-            if (key !== "CLAUDE_ENV_FILE") {
-              expect(script).toContain(`export ${key}=`);
-            }
+            expect(script).toContain(`export ${key}=`);
           }
         },
       ),
       { numRuns: 50 },
     );
+  });
+
+  it("returns undefined when shellEnvironment contains only blocked keys", () => {
+    expect(
+      buildClaudeEnvFileScript({
+        NODE_ENV: "development",
+        NODE_OPTIONS: "--require=/evil.js",
+        CLAUDE_CODE_OAUTH_TOKEN: "secret",
+        ANTHROPIC_API_KEY: "secret",
+        ELECTRON_RENDERER_URL: "http://localhost:5175",
+      }),
+    ).toBeUndefined();
   });
 
   it("returns undefined on Windows", () => {

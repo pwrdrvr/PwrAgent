@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { isBlockedCapturedShellEnvironmentKey } from "@pwragent/owner-core/agent-setup-variables";
 import { getMainLogger } from "../log";
 
 const claudeEnvFileLog = getMainLogger("pwragent:claude-env-file");
@@ -53,7 +54,8 @@ export function buildClaudeEnvFileScript(
       key !== "CLAUDE_ENV_FILE"
       && POSIX_ENV_NAME_PATTERN.test(key)
       && typeof value === "string"
-      && !value.includes("\0"),
+      && !value.includes("\0")
+      && !isBlockedCapturedShellEnvironmentKey(key),
     )
     .sort(([left], [right]) => left.localeCompare(right));
   if (entries.length === 0) {

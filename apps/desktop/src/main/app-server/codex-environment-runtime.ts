@@ -22,8 +22,12 @@ import {
   applyCodexEnvironmentActionRunUpdate,
   readCodexEnvironmentActionRuns,
 } from "@pwragent/shared/codex-environment-action-runs";
+import { isBlockedCapturedShellEnvironmentKey } from "@pwragent/owner-core/agent-setup-variables";
 import { getMainLogger } from "../log";
-import { buildPwrAgentChildProcessEnv } from "../child-process-env";
+import {
+  buildPwrAgentChildProcessEnv,
+  stripParentPwrAgentDevAndElectronEnv,
+} from "../child-process-env";
 import {
   isOwnedProcessTreeAlive,
   isProcessIdAlive,
@@ -508,13 +512,15 @@ export async function applyLocalCodexEnvironmentSelection(params: {
       : undefined,
     sourcePath: selection.environment.sourcePath,
   };
-  const cachedShellEnvironment =
+  // Entries cached before a key was blocked must not bypass the blocklist.
+  const cachedShellEnvironment = filterPersistedShellEnvironment(
     params.hydrationStore?.get({
       environmentId: selection.environment.id,
       sourcePath: selection.environment.sourcePath,
       cwd,
       setupScript: selection.environment.setupScript,
-    })?.shellEnvironment;
+    })?.shellEnvironment,
+  );
 
   if (selection.runSetup && selection.environment.setupScript) {
     const startedAt = Date.now();
@@ -1417,14 +1423,9 @@ function runShellCommand(
 export function sanitizeLocalEnvironmentCommandEnv(
   env: NodeJS.ProcessEnv,
 ): NodeJS.ProcessEnv {
-  const sanitized = buildPwrAgentChildProcessEnv(env);
+  const sanitized = stripParentPwrAgentDevAndElectronEnv(env);
   for (const key of Object.keys(sanitized)) {
-    const upperKey = key.toUpperCase();
-    if (
-      isParentElectronRuntimeEnvKey(upperKey)
-      || isParentDevRunnerEnvKey(upperKey)
-      || CAPTURED_COMMAND_TERMINAL_ENV_KEYS.has(upperKey)
-    ) {
+    if (CAPTURED_COMMAND_TERMINAL_ENV_KEYS.has(key.toUpperCase())) {
       delete sanitized[key];
     }
   }
@@ -1500,68 +1501,7 @@ function readCapturedShellEnvironment(
   return Object.keys(parsed).length ? parsed : undefined;
 }
 
-const BLOCKED_CAPTURED_SHELL_ENV_EXACT_KEYS = new Set([
-  "BASH_ENV",
-  "BASHOPTS",
-  "ENV",
-  "IFS",
-  "INIT_CWD",
-  "NODE_ENV",
-  "NODE_ENV_ELECTRON_VITE",
-  "NODE_EXTRA_CA_CERTS",
-  "NODE_OPTIONS",
-  "NPM_COMMAND",
-  "NPM_CONFIG_NODE_GYP",
-  "NPM_CONFIG_USER_AGENT",
-  "NPM_EXECPATH",
-  "NPM_NODE_EXECPATH",
-  "PROMPT_COMMAND",
-  "SHELLOPTS",
-  "ZDOTDIR",
-]);
-
-const BLOCKED_CAPTURED_SHELL_ENV_PREFIXES = [
-  "ANTHROPIC_",
-  "CLAUDE_",
-  "CODEX_",
-  "DYLD_",
-  "ELECTRON_",
-  "GEMINI_",
-  "GROK_",
-  "LD_",
-  "NPM_LIFECYCLE_",
-  "NPM_PACKAGE_",
-  "OPENAI_",
-  "PWRAGENT_",
-  "XAI_",
-] as const;
-
-/**
- * Keys that must never survive setup-script capture into agent process or tool
- * environments: secrets, dynamic-loader/shell hijack hooks, harness control
- * variables, and parent `pnpm dev` / npm lifecycle noise.
- */
-export function isBlockedCapturedShellEnvironmentKey(key: string): boolean {
-  const upperKey = key.toUpperCase();
-  if (
-    upperKey.includes("TOKEN") ||
-    upperKey.includes("SECRET") ||
-    upperKey.includes("PASSWORD") ||
-    upperKey.includes("PASSWD") ||
-    upperKey.includes("AUTH") ||
-    upperKey.includes("CREDENTIAL") ||
-    upperKey.includes("COOKIE") ||
-    upperKey.includes("KEY")
-  ) {
-    return true;
-  }
-  if (BLOCKED_CAPTURED_SHELL_ENV_EXACT_KEYS.has(upperKey)) {
-    return true;
-  }
-  return BLOCKED_CAPTURED_SHELL_ENV_PREFIXES.some((prefix) =>
-    upperKey.startsWith(prefix),
-  );
-}
+export { isBlockedCapturedShellEnvironmentKey };
 
 export function shouldPersistCapturedShellEnvironmentKey(
   key: string,
@@ -1625,29 +1565,20 @@ function containsUrlUserInfo(value: string): boolean {
   return /(?:^|[\s,;])(?:[a-z][a-z0-9+.-]*):\/\/[^/\s?#@]+@/i.test(value);
 }
 
-function isParentDevRunnerEnvKey(upperKey: string): boolean {
-  return (
-    upperKey === "NODE_ENV" ||
-    upperKey === "NODE_ENV_ELECTRON_VITE" ||
-    upperKey === "INIT_CWD" ||
-    upperKey === "NPM_EXECPATH" ||
-    upperKey === "NPM_NODE_EXECPATH" ||
-    upperKey === "NPM_COMMAND" ||
-    upperKey === "NPM_CONFIG_USER_AGENT" ||
-    upperKey === "NPM_CONFIG_NODE_GYP" ||
-    upperKey.startsWith("NPM_LIFECYCLE_") ||
-    upperKey.startsWith("NPM_PACKAGE_")
+function filterPersistedShellEnvironment(
+  shellEnvironment: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+  if (!shellEnvironment) {
+    return undefined;
+  }
+  const filtered = Object.fromEntries(
+    Object.entries(shellEnvironment).filter(
+      ([key, value]) =>
+        typeof value === "string"
+        && shouldPersistCapturedShellEnvironmentKey(key, value),
+    ),
   );
-}
-
-function isParentElectronRuntimeEnvKey(key: string): boolean {
-  return (
-    key.startsWith("ELECTRON_") ||
-    key === "VITE_DEV_SERVER_URL" ||
-    key.startsWith("MAIN_VITE_") ||
-    key.startsWith("PRELOAD_VITE_") ||
-    key.startsWith("RENDERER_VITE_")
-  );
+  return Object.keys(filtered).length ? filtered : undefined;
 }
 
 function resolvePowerShellCommand(env: NodeJS.ProcessEnv): string {
