@@ -1,0 +1,187 @@
+import { access, realpath } from "node:fs/promises";
+import path from "node:path";
+import type { AcpAgentUpdateStatus } from "@pwragent/shared/contracts/backend";
+import type { GrokExternalUpdatePlan } from "../../shared/grok-setup";
+import {
+  runCodexUpdateProcess,
+  wrapWindowsShim,
+  type CodexUpdateInvocation,
+  type CodexUpdateProcessResult,
+} from "../codex-user-update.js";
+import { checkGrokCliUpdate, isPwrAgentOwnedGrokRuntime } from "./grok-cli-update.js";
+import type { AcpInstalledAgentRecord } from "./acp-registry-types.js";
+
+/** `grok update` finishes in seconds; a stuck download must not hold the lock. */
+export const GROK_CLI_UPDATE_TIMEOUT_MS = 5 * 60_000;
+
+/** The npm package `grok update` installs through for an npm-installed CLI. */
+const GROK_NPM_PACKAGE = "@xai-official/grok";
+
+/** The vendor Grok CLI PwrAgent launches, when it is not a PwrAgent build. */
+export type ExternalGrokTarget = {
+  record: AcpInstalledAgentRecord;
+  command: string;
+};
+
+export function externalGrokTarget(
+  record: AcpInstalledAgentRecord | undefined,
+): ExternalGrokTarget | undefined {
+  if (!record || record.registryId !== "grok" || record.installStatus !== "installed") {
+    return undefined;
+  }
+  // PwrAgent's own builds update through the verified release feed.
+  if (isPwrAgentOwnedGrokRuntime(record)) return undefined;
+  const command = record.activeCommand ?? record.launchDescriptor?.command;
+  return command ? { record, command } : undefined;
+}
+
+export type GrokCliUpdateInvocationPlan = GrokExternalUpdatePlan & {
+  invocation?: CodexUpdateInvocation;
+};
+
+/**
+ * How to update the vendor Grok CLI at `command`, whose real file is
+ * `realCommand`. Grok's own `grok update` replaces the install it runs from,
+ * so it is the command for every install it owns: the x.ai install script and
+ * an npm global. A package manager that owns the file (a Homebrew cask, mise,
+ * Nix) would be left holding a stale copy beside a second one, so those stay
+ * with their manager and PwrAgent only names the command.
+ */
+export async function planGrokCliUpdate(params: {
+  command: string;
+  realCommand: string;
+  platform: NodeJS.Platform;
+  env: NodeJS.ProcessEnv;
+  pathExists: (candidate: string) => Promise<boolean>;
+}): Promise<GrokCliUpdateInvocationPlan> {
+  const paths = params.platform === "win32" ? path.win32 : path.posix;
+  const normalized = [params.command, params.realCommand]
+    .map((candidate) => candidate.replaceAll("\\", "/"));
+  if (normalized.some((candidate) => candidate.includes("/nix/store/"))) {
+    return { canRunUpdate: false, manager: "nix" };
+  }
+  if (normalized.some((candidate) => /\/mise\/installs\//u.test(candidate))) {
+    return { canRunUpdate: false, manager: "mise", upgradeCommand: "mise upgrade grok" };
+  }
+  const cask = /\/Caskroom\/([^/]+)\//u.exec(normalized[1] ?? "")?.[1];
+  if (cask) {
+    return { canRunUpdate: false, manager: "homebrew", upgradeCommand: `brew upgrade --cask ${cask}` };
+  }
+
+  // `grok update` installs under `$GROK_HOME`. A script install's
+  // `<home>/bin/grok` links into `<home>/downloads` (on Windows it is a copy
+  // beside it), and only the install script creates `downloads`; pin that
+  // home so an inherited GROK_HOME cannot send the update elsewhere.
+  const name = paths.basename(params.realCommand).toLowerCase();
+  const installDir = paths.dirname(params.realCommand);
+  const installDirName = paths.basename(installDir).toLowerCase();
+  const home = paths.dirname(installDir);
+  const scriptInstall = (installDirName === "downloads" && name.startsWith("grok-"))
+    || (installDirName === "bin"
+      && (/^grok-\d/u.test(name)
+        || ((name === "grok" || name === "grok.exe")
+          && await params.pathExists(paths.join(home, "downloads")))));
+  return {
+    canRunUpdate: true,
+    upgradeCommand: "grok update",
+    invocation: {
+      ...wrapWindowsShim(params.command, ["update"], params.env),
+      env: {
+        ...(scriptInstall ? { GROK_HOME: home } : {}),
+        // npm 12 blocks the postinstall that moves the new binary in, yet
+        // exits 0; allow it for Grok's package only.
+        npm_config_allow_scripts: GROK_NPM_PACKAGE,
+        // Inherited from an npx-launched parent, it outranks Grok's own record
+        // of how it was installed and steers a script install to npm.
+        npm_config_user_agent: undefined,
+      },
+    },
+  };
+}
+
+export type GrokCliUserUpdateResult =
+  | { ok: true; version: string; update: AcpAgentUpdateStatus }
+  | { ok: false; message: string };
+
+/**
+ * Run `grok update` for the vendor CLI, then confirm with Grok's own check
+ * that the install moved. The caller re-runs discovery and stores the status.
+ */
+export async function runGrokCliUserUpdate(params: {
+  target: ExternalGrokTarget;
+  plan: GrokCliUpdateInvocationPlan;
+  env: NodeJS.ProcessEnv;
+  run?: (
+    invocation: CodexUpdateInvocation,
+    env: NodeJS.ProcessEnv,
+  ) => Promise<CodexUpdateProcessResult>;
+  check?: typeof checkGrokCliUpdate;
+}): Promise<GrokCliUserUpdateResult> {
+  const { target, plan } = params;
+  if (!plan.canRunUpdate || !plan.invocation) {
+    return {
+      ok: false,
+      message: plan.upgradeCommand
+        ? `PwrAgent does not update this Grok install. Run ${plan.upgradeCommand} instead.`
+        : "PwrAgent does not update this Grok install. Update it with the tool that installed it.",
+    };
+  }
+  const run = params.run ?? (async (invocation, env) =>
+    await runCodexUpdateProcess(invocation, { env, timeoutMs: GROK_CLI_UPDATE_TIMEOUT_MS }));
+  const result = await run(plan.invocation, params.env);
+  if (result.timedOut || result.exitCode !== 0) {
+    const lastLine = lastOutputLine(result.outputTail);
+    const status = result.timedOut
+      ? "timed out"
+      : result.exitCode === null
+        ? `stopped (${result.signal ?? "no exit code"})`
+        : `exited with code ${result.exitCode}`;
+    return {
+      ok: false,
+      message: `grok update ${status}.${lastLine ? ` ${lastLine}` : ""}`,
+    };
+  }
+  const check = params.check ?? checkGrokCliUpdate;
+  const update = await check(target.command, {
+    installedVersion: target.record.version,
+  });
+  if (update.status === "failed") {
+    return {
+      ok: false,
+      message: `grok update finished, but Grok's version check failed: ${update.error ?? "unknown error"}`,
+    };
+  }
+  if (update.currentVersion === target.record.version && update.status === "available") {
+    return {
+      ok: false,
+      message: `grok update finished, but Grok is still ${update.currentVersion}.`,
+    };
+  }
+  return { ok: true, version: update.currentVersion, update };
+}
+
+function lastOutputLine(output: string): string | undefined {
+  const lines = output
+    // Strip terminal escapes a CLI may print even with NO_COLOR.
+    .replace(/\u001b\[[0-9;]*[A-Za-z]/gu, "")
+    .split(/\r?\n|\r/u)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  const last = lines.at(-1);
+  return last && last.length > 240 ? `${last.slice(0, 239)}…` : last;
+}
+
+/** {@link planGrokCliUpdate} against this machine's filesystem. */
+export async function planGrokCliUpdateOnDisk(
+  command: string,
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform = process.platform,
+): Promise<GrokCliUpdateInvocationPlan> {
+  return await planGrokCliUpdate({
+    command,
+    realCommand: await realpath(command).catch(() => command),
+    platform,
+    env,
+    pathExists: async (candidate) => await access(candidate).then(() => true, () => false),
+  });
+}
