@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 import type {
   AppServerThreadActivityEntry,
@@ -10,11 +10,16 @@ import { appStyleRules } from "../../../styles/__tests__/css-style-rules";
 import { TranscriptList } from "../TranscriptList";
 
 /*
- * Tab focus and Find-in-thread (`scrollIntoView`) inside an expanded
- * "Working for ..." or "Worked for ..." group must clear the sticky header
- * stack above each target, while leaving the sticky group header's own toggle
- * out of its own `--transcript-pin-group` step so focusing a stuck header does
- * not jump-scroll the transcript (matching #4743's directory-divider rule).
+ * Keyboard Tab focus (`:focus-visible`) inside an expanded "Working for ..."
+ * or "Worked for ..." group must clear the sticky header stack above each
+ * target, while:
+ * 1. Resting / pointer-clicked controls carry NO `scroll-margin-top`, so
+ *    clicking a collapsed disclosure resting directly beneath a pinned header
+ *    does not jump-scroll it away from the pointer.
+ * 2. Each pinned disclosure header (group, activity, detail row) stays out of
+ *    its own pin step and uses only the 5px focus-ring reach above its sticky
+ *    offset so keyboard-focusing a stuck header does not jump-scroll the
+ *    transcript (matching #4743).
  *
  * jsdom has no layout, so the oracle is the sticky header stack each element's
  * DOM position puts above it, checked against the real `app.css` rules.
@@ -32,6 +37,7 @@ const PIN_STEP = Number(
   )?.[1],
 );
 const BASE_CLEARANCE = 22;
+const RING_REACH = 5;
 
 type ScrollMarginRule = {
   selectors: string[];
@@ -96,7 +102,25 @@ function resolvePinVar(element: HTMLElement, varName: string): number {
   return 0;
 }
 
-function resolveScrollMarginTop(element: HTMLElement): number | undefined {
+function selectorMatchesElement(
+  element: HTMLElement,
+  selector: string,
+  focusVisible: boolean,
+): boolean {
+  if (!selector.includes(":focus-visible")) {
+    return element.matches(selector);
+  }
+  if (!focusVisible) {
+    return false;
+  }
+  const simulated = selector.replace(/:where\(:focus-visible\)/g, ":where(*)").replace(/:focus-visible/g, "*");
+  return element.matches(simulated);
+}
+
+function resolveScrollMarginTop(
+  element: HTMLElement,
+  options: { focusVisible: boolean },
+): number | undefined {
   let winner: { weight: number; order: number; expression: string } | undefined;
   for (const rule of pinRules) {
     const match = /scroll-margin-top:\s*([^;]+);/.exec(rule.body);
@@ -104,7 +128,7 @@ function resolveScrollMarginTop(element: HTMLElement): number | undefined {
       continue;
     }
     for (const selector of rule.selectors) {
-      if (!element.matches(selector)) {
+      if (!selectorMatchesElement(element, selector, options.focusVisible)) {
         continue;
       }
       const weight = specificityWeight(selector);
@@ -130,7 +154,7 @@ function resolveScrollMarginTop(element: HTMLElement): number | undefined {
   return Number(new Function(`return (${resolved});`)());
 }
 
-describe("work-phase sticky header focus and Find-in-thread scroll-margin", () => {
+describe("work-phase sticky header focus scroll-margin", () => {
   const activeTurn = {
     id: "turn-sticky",
     status: "in_progress" as const,
@@ -151,6 +175,26 @@ describe("work-phase sticky header focus and Find-in-thread scroll-margin", () =
       role: "assistant",
       phase: "commentary",
       text: "Inspecting the transcript rules and running tests.",
+      turn: activeTurn,
+    };
+    const collapsedActivity: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "activity-collapsed",
+      summary: "Ran 1 command",
+      status: "completed",
+      details: [
+        {
+          id: "detail-collapsed",
+          kind: "command",
+          label: "pnpm lint:boundaries",
+          status: "completed",
+          command: {
+            displayCommand: "pnpm lint:boundaries",
+            output: "ok",
+            source: "shell",
+          },
+        },
+      ],
       turn: activeTurn,
     };
     const activity: AppServerThreadActivityEntry = {
@@ -184,11 +228,10 @@ describe("work-phase sticky header focus and Find-in-thread scroll-margin", () =
       ],
       turn: activeTurn,
     };
-    return [user, commentary, activity];
+    return [user, commentary, collapsedActivity, activity];
   }
 
-  it("clears the sticky header stack for Tab focus and Find targets while exempting pinned headers from their own pin step", () => {
-    const now = 1_000 + 5 * 60_000;
+  it("clears the sticky stack on Tab focus, exempts pinned headers, and leaves pointer clicks unshifted", () => {
     const entries = buildActiveTranscript();
     const { container } = render(
       <TranscriptList
@@ -209,30 +252,44 @@ describe("work-phase sticky header focus and Find-in-thread scroll-margin", () =
     expect(group).toHaveAttribute("data-expanded", "true");
     expect(group).toHaveAttribute("data-active", "true");
 
-    // 1. The sticky group header's own toggle must NOT carry `--transcript-pin-group`
-    //    or the 22px fade margin, so focusing it while pinned at top: 0 (12px pad)
-    //    does not jump-scroll the transcript.
     const groupToggle = screen.getByRole("button", { name: /^Working for / });
-    expect(resolveScrollMarginTop(groupToggle)).toBe(5);
-
-    // 2. Find-in-thread text anchor (non-focusable paragraph inside commentary)
-    //    must clear `--transcript-pin-group + 22px`.
-    const commentaryText = screen.getByText(/Inspecting the transcript rules/);
-    expect(resolveScrollMarginTop(commentaryText)).toBe(PIN_STEP + BASE_CLEARANCE);
-
-    // 3. The nested expanded activity's header toggle sits under the group header,
-    //    so it clears `--transcript-pin-group` (1 step), NOT itself (2 steps).
+    const collapsedToggle = screen.getByRole("button", { name: /pnpm lint:boundaries/ });
     const activityToggle = screen.getByRole("button", { name: "Ran 2 commands" });
-    expect(resolveScrollMarginTop(activityToggle)).toBe(PIN_STEP + BASE_CLEARANCE);
-
-    // 4. Controls inside the expanded activity's details sit under BOTH group + activity
-    //    sticky headers, so they clear `2 * PIN_STEP + BASE_CLEARANCE`.
     const detailToggle = screen.getByRole("button", { name: /pnpm lint:oxlint/ });
-    expect(resolveScrollMarginTop(detailToggle)).toBe(PIN_STEP * 2 + BASE_CLEARANCE);
-    expect(now).toBeGreaterThan(activeTurn.startedAt);
+
+    // Pointer-clicked / resting controls must NOT carry scroll-margin-top so
+    // re-opening a just-collapsed row resting right under a pinned header stays in place.
+    for (const control of [groupToggle, collapsedToggle, activityToggle, detailToggle]) {
+      expect(resolveScrollMarginTop(control, { focusVisible: false })).toBeUndefined();
+    }
+
+    // 1. Pinned group header's own toggle uses only ring reach (5px <= 12px top pad).
+    expect(resolveScrollMarginTop(groupToggle, { focusVisible: true })).toBe(RING_REACH);
+
+    // 2. A collapsed disclosure inside the expanded group clears the group header + base clearance.
+    expect(resolveScrollMarginTop(collapsedToggle, { focusVisible: true })).toBe(
+      PIN_STEP + BASE_CLEARANCE,
+    );
+
+    // 3. The expanded activity's pinned header clears the group pin + 5px ring reach
+    //    (staying <= its 12 + PIN_STEP pinned top so focusing it never jump-scrolls).
+    expect(resolveScrollMarginTop(activityToggle, { focusVisible: true })).toBe(
+      PIN_STEP + RING_REACH,
+    );
+
+    // 4. A collapsed detail toggle inside the expanded activity clears BOTH group + activity pins.
+    expect(resolveScrollMarginTop(detailToggle, { focusVisible: true })).toBe(
+      PIN_STEP * 2 + BASE_CLEARANCE,
+    );
+
+    // 5. Once that detail row is expanded and pinned, its own toggle drops to 2 * PIN_STEP + 5px.
+    fireEvent.click(detailToggle);
+    expect(resolveScrollMarginTop(detailToggle, { focusVisible: true })).toBe(
+      PIN_STEP * 2 + RING_REACH,
+    );
   });
 
-  it("removes sticky pin state and content scroll-margin when the group is collapsed", () => {
+  it("removes sticky pin state and focus scroll-margin when the group is collapsed", () => {
     const entries = buildActiveTranscript();
     const { container } = render(
       <TranscriptList
@@ -251,7 +308,7 @@ describe("work-phase sticky header focus and Find-in-thread scroll-margin", () =
     expect(group).not.toHaveAttribute("data-expanded");
     const groupToggle = screen.getByRole("button", { name: /^Working for / });
     expect(groupToggle).toHaveAttribute("aria-expanded", "false");
-    expect(resolveScrollMarginTop(groupToggle)).toBeUndefined();
+    expect(resolveScrollMarginTop(groupToggle, { focusVisible: true })).toBeUndefined();
     expect(screen.queryByText(/Inspecting the transcript rules/)).not.toBeInTheDocument();
   });
 });

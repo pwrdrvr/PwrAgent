@@ -43268,12 +43268,14 @@ div.composer-error-row__toggle {
   }
 }
 
-/* Keep Tab focus and Find-in-thread targets inside expanded work groups and
-   activities clear of the sticky headers above them, while leaving each pinned
-   header itself out of its own pin step so focusing a stuck header does not
-   jump-scroll the transcript (matching #4743). */
-.transcript-list__items .transcript-work-phase-group[data-expanded="true"] > .transcript-work-phase-group__content :where(*),
-.transcript-list__items .transcript-activity[data-expanded="true"] > .transcript-activity__details :where(*) {
+/* Tab scrolls a control to the scrollport's top edge, where the pinned
+   headers are. It stops below them and the ring's reach. Scoped to
+   :focus-visible so pointer clicks on a row resting directly under a pinned
+   header (such as re-opening a just-collapsed disclosure) do not nudge the
+   list, while each pinned header itself stays out of its own pin step so
+   keyboard-focusing a stuck header does not jump-scroll (matching #4743). */
+.transcript-list__items .transcript-work-phase-group[data-expanded="true"] > .transcript-work-phase-group__content :where(:focus-visible),
+.transcript-list__items .transcript-activity[data-expanded="true"] > .transcript-activity__details :where(:focus-visible) {
   scroll-margin-top: calc(
     var(--transcript-pin-group, 0px)
     + var(--transcript-pin-activity, 0px)
@@ -43282,19 +43284,19 @@ div.composer-error-row__toggle {
   );
 }
 
-.transcript-list__items .transcript-work-phase-group[data-expanded="true"] > .transcript-work-phase-group__header :where(*) {
+.transcript-list__items .transcript-work-phase-group[data-expanded="true"] > .transcript-work-phase-group__header :where(:focus-visible) {
   scroll-margin-top: 5px;
 }
 
-.transcript-list__items .transcript-work-phase-group[data-expanded="true"] .transcript-activity[data-expanded="true"] > :is(.transcript-activity__header, .transcript-thread-tool__header) :where(*) {
-  scroll-margin-top: calc(var(--transcript-pin-group, 0px) + 22px);
+.transcript-list__items .transcript-activity[data-expanded="true"] > :is(.transcript-activity__header, .transcript-thread-tool__header) :where(:focus-visible) {
+  scroll-margin-top: calc(var(--transcript-pin-group, 0px) + 5px);
 }
 
-.transcript-list__items .transcript-activity__detail[data-expanded="true"] > .transcript-activity__detail-row :where(*) {
+.transcript-list__items .transcript-activity__detail[data-expanded="true"] > .transcript-activity__detail-row :where(:focus-visible) {
   scroll-margin-top: calc(
     var(--transcript-pin-group, 0px)
     + var(--transcript-pin-activity, 0px)
-    + 22px
+    + 5px
   );
 }
 

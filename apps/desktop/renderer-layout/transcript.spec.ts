@@ -467,7 +467,7 @@ test("anchors a long active turn at turn start with a sticky header and clear ke
         status: "completed" as const,
         command: {
           displayCommand: "pnpm test transcript-render-items.property.test.ts",
-          output: "Test Files  1 passed (1)\n     Tests  4 passed (4)",
+          output: Array.from({ length: 30 }, (_, index) => `check line ${index + 1}: ok`).join("\n"),
           source: "shell",
         },
       }],
@@ -523,7 +523,11 @@ test("anchors a long active turn at turn start with a sticky header and clear ke
       id: "commentary-4",
       role: "assistant" as const,
       phase: "commentary" as const,
-      text: "Final pass checking the sticky header unsticks naturally once scrolled past the turn and preserves collapse state across streaming.",
+      text: "Final pass checking the sticky header unsticks naturally once scrolled past the turn and preserves collapse state across streaming.\n\n"
+        + "Additional verification notes:\n"
+        + "- Active turn work stays anchored beneath the user prompt across live updates and cold thread/read replay.\n"
+        + "- Clicking a pinned disclosure header collapses it in place and immediately re-opening it keeps the toggle under the pointer.\n"
+        + "- Keyboard Tab navigation clears the sticky header stack without nudging pinned headers.",
       turn: activeTurn,
     },
     {
@@ -585,34 +589,77 @@ test("anchors a long active turn at turn start with a sticky header and clear ke
   expect(pinnedMetrics.beforeBackground).toMatch(/^rgb\(/);
   expect(pinnedMetrics.hitsHeader).toBe(true);
 
-  // Focusing the pinned group header's own toggle must NOT jump-scroll the transcript.
-  const scrollJumpOnHeaderFocus = await page.evaluate(() => {
+  // Collapsing a pinned detail toggle under the sticky group header and
+  // immediately re-opening it by pointer click must keep the toggle at the
+  // exact same viewport y (no +10px scroll-margin jump on mouse click).
+  const commandToggle = page.getByRole("button", { name: /pnpm test transcript-render-items\.property\.test\.ts/ });
+  await commandToggle.click();
+  await expect(page.locator(".transcript-command")).toHaveCount(1);
+  await page.evaluate(() => {
     const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
-    const before = scroller.scrollTop;
-    const toggle = document.querySelector<HTMLElement>(".transcript-work-phase-group__toggle")!;
-    toggle.focus();
-    return Math.abs(scroller.scrollTop - before);
+    const card = document.querySelector<HTMLElement>(".transcript-command")!;
+    const box = card.getBoundingClientRect();
+    scroller.scrollTop += box.top - scroller.getBoundingClientRect().top + box.height * 0.4;
   });
-  expect(scrollJumpOnHeaderFocus).toBeLessThanOrEqual(1);
+  const toggleTop = async () =>
+    commandToggle.evaluate((element) => {
+      const scroller = element.closest<HTMLElement>(".transcript-list__items")!;
+      return element.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+    });
+  const pinnedTop = await toggleTop();
+  await commandToggle.click();
+  await expect(page.locator(".transcript-command")).toHaveCount(0);
+  await expect.poll(async () => Math.abs((await toggleTop()) - pinnedTop)).toBeLessThanOrEqual(1);
+  const closedTop = await toggleTop();
+  await commandToggle.click();
+  await expect(page.locator(".transcript-command")).toHaveCount(1);
+  await expect.poll(async () => Math.abs((await toggleTop()) - closedTop)).toBeLessThanOrEqual(1);
+  await commandToggle.click();
+  await expect(page.locator(".transcript-command")).toHaveCount(0);
 
-  // Scrolling an inner button into view (as keyboard Tab does) clears the sticky header.
-  const innerClearance = await page.evaluate(() => {
+  // Real keyboard Tab from the pinned group toggle into an inner button scrolled
+  // above the viewport clears the sticky header, and Shift+Tab back onto the
+  // pinned group toggle does not jump-scroll the transcript.
+  await page.evaluate(() => {
     const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
     scroller.scrollTop = scroller.scrollHeight;
+    document.querySelector<HTMLElement>(".transcript-work-phase-group__toggle")!.focus();
+  });
+  await page.keyboard.press("Tab");
+  const innerClearance = await page.evaluate(() => {
     const header = document.querySelector<HTMLElement>(".transcript-work-phase-group__header")!;
-    const innerButton = document.querySelector<HTMLElement>(
-      ".transcript-work-phase-group__content .transcript-activity__toggle",
-    )!;
-    innerButton.focus();
-    innerButton.scrollIntoView({ block: "nearest" });
+    const active = document.activeElement as HTMLElement | null;
     const headerBox = header.getBoundingClientRect();
-    const buttonBox = innerButton.getBoundingClientRect();
+    const activeBox = active?.getBoundingClientRect();
     return {
-      buttonTop: buttonBox.top,
+      isFocusVisible: active?.matches(":focus-visible") ?? false,
+      inGroupContent: Boolean(active?.closest(".transcript-work-phase-group__content")),
+      buttonTop: activeBox?.top ?? 0,
       headerBottom: headerBox.bottom,
     };
   });
+  expect(innerClearance.isFocusVisible).toBe(true);
+  expect(innerClearance.inGroupContent).toBe(true);
   expect(innerClearance.buttonTop).toBeGreaterThanOrEqual(innerClearance.headerBottom - 1);
+
+  const scrollBeforeShiftTab = await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
+    scroller.scrollTop = 220;
+    return scroller.scrollTop;
+  });
+  await page.keyboard.press("Shift+Tab");
+  const shiftTabResult = await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
+    const active = document.activeElement as HTMLElement | null;
+    return {
+      isGroupToggle: active?.classList.contains("transcript-work-phase-group__toggle") ?? false,
+      isFocusVisible: active?.matches(":focus-visible") ?? false,
+      scrollTop: scroller.scrollTop,
+    };
+  });
+  expect(shiftTabResult.isGroupToggle).toBe(true);
+  expect(shiftTabResult.isFocusVisible).toBe(true);
+  expect(Math.abs(shiftTabResult.scrollTop - scrollBeforeShiftTab)).toBeLessThanOrEqual(1);
 });
 
 const modelRuns = Number(process.env.PWRAGENT_TRANSCRIPT_LAYOUT_RUNS ?? 0);
