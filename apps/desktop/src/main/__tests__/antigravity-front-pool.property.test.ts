@@ -1,5 +1,8 @@
+import { mkdir } from "node:fs/promises";
+import path from "node:path";
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
+import { ANTIGRAVITY_ACP_STRATEGY } from "../acp/acp-local-strategies";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
 import {
@@ -23,12 +26,13 @@ const backend = "acp:antigravity";
 const ENV_VAR = "FIXTURE_TOOLCHAIN";
 type Access = "default" | "full-access";
 type Environment = "none" | "node" | "python";
+type Workspace = "orchard" | "garden";
 type Group = `${Access}/${Environment}`;
-type ThreadModel = { access: Access; selected: Environment; applied: Environment };
+type ThreadModel = { access: Access; cwd: string; selected: Environment; applied: Environment };
 type Model = { threads: ThreadModel[] };
 type Front = { group: Group; closed: boolean; loaded: Set<string> };
 type Action =
-  | { type: "start"; access: Access }
+  | { type: "start"; access: Access; workspace?: Workspace }
   | { type: "environment"; thread: number; environment: Environment }
   | { type: "turn"; thread: number }
   | { type: "access"; thread: number; access: Access }
@@ -50,12 +54,17 @@ const runtimeOptions = [{
 }];
 
 async function exercise(actions: Action[]): Promise<void> {
+  const workspaces = { orchard: path.join(nonRepositoryCwd, "orchard"), garden: path.join(nonRepositoryCwd, "garden") };
+  await Promise.all(Object.values(workspaces).map((cwd) => mkdir(cwd, { recursive: true })));
   const sessions = createAcpSessionStoreMock([]);
   const agents = createAcpAgentStoreMock([]);
   const base = createKimiAgentRecord(backend);
   agents.upsertInstalledAgent({
     ...base, registryId: "antigravity", name: "Antigravity", version: "1.5.20",
-    launchDescriptor: { ...base.launchDescriptor!, registryId: "antigravity", command: "agy", args: ["acp", "--process-per-session"] },
+    launchDescriptor: {
+      ...base.launchDescriptor!, registryId: "antigravity",
+      command: ANTIGRAVITY_ACP_STRATEGY.spawn.command, args: [...ANTIGRAVITY_ACP_STRATEGY.spawn.args],
+    },
     runtimeCapabilities: {
       schemaVersion: 1 as const,
       status: "discovered" as const,
@@ -143,9 +152,10 @@ async function exercise(actions: Action[]): Promise<void> {
       switch (action.type) {
         case "start": {
           if (model.threads.length >= MAX_THREADS) continue;
-          const { threadId } = await registry.startThread({ backend, cwd: nonRepositoryCwd, executionMode: action.access });
+          const cwd = workspaces[action.workspace ?? "orchard"];
+          const { threadId } = await registry.startThread({ backend, cwd, executionMode: action.access });
           threadIds.push(threadId);
-          model.threads.push({ access: action.access, selected: "none", applied: "none" });
+          model.threads.push({ access: action.access, cwd, selected: "none", applied: "none" });
           break;
         }
         case "environment": {
@@ -158,7 +168,7 @@ async function exercise(actions: Action[]): Promise<void> {
               environmentId: action.environment,
               environmentName: action.environment,
               executionTarget: "local",
-              cwd: nonRepositoryCwd,
+              cwd: thread.cwd,
               setupStatus: "completed",
               shellEnvironment: { [ENV_VAR]: action.environment },
               actions: [],
@@ -271,7 +281,11 @@ async function exercise(actions: Action[]): Promise<void> {
 
 const threadIndex = fc.integer({ min: 0, max: MAX_THREADS - 1 });
 const actionArbitrary: fc.Arbitrary<Action> = fc.oneof(
-  fc.record({ type: fc.constant("start" as const), access: fc.constantFrom<Access>("default", "full-access") }),
+  fc.record({
+    type: fc.constant("start" as const),
+    access: fc.constantFrom<Access>("default", "full-access"),
+    workspace: fc.constantFrom<Workspace>("orchard", "garden"),
+  }),
   fc.record({
     type: fc.constant("environment" as const),
     thread: threadIndex,
@@ -288,17 +302,17 @@ describe("Antigravity process pool", () => {
     await fc.assert(fc.asyncProperty(
       fc.array(actionArbitrary, { minLength: 4, maxLength: 16, size: "max" }),
       async (actions) => await exercise([
-        { type: "start", access: "default" },
-        { type: "start", access: "default" },
+        { type: "start", access: "default", workspace: "orchard" },
+        { type: "start", access: "default", workspace: "garden" },
         ...actions,
       ]),
-    ), { numRuns: 8 });
+    ), { numRuns: Number(process.env.MBT_RUNS ?? 8) });
   });
 
-  it("runs two threads with identical setup variables in one process", async () => {
+  it("shares one worker-mode front across workspaces with identical setup variables", async () => {
     await exercise([
-      { type: "start", access: "default" },
-      { type: "start", access: "default" },
+      { type: "start", access: "default", workspace: "orchard" },
+      { type: "start", access: "default", workspace: "garden" },
       { type: "environment", thread: 0, environment: "node" },
       { type: "environment", thread: 1, environment: "node" },
       { type: "turn", thread: 0 },

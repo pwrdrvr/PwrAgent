@@ -26,8 +26,10 @@ export const ANTIGRAVITY_ACP_STRATEGY: AcpAgentStrategy = {
   },
   spawn: {
     command: "agy",
-    // Google's ACP server requires a session worker for HTTP MCP servers
-    // supplied by the client. Permissions still use ACP requestPermission.
+    // Plain ACP retains workspace customizations after close and renames
+    // same-named HTTP MCP registrations with distinct URLs or headers.
+    // Keep the worker boundary for workspace scope and MCP tool identity.
+    // See apps/desktop/docs/protocol-captures.md.
     args: ["acp", "--process-per-session"],
   },
   quirks: { surfaceThoughts: true, titleFrom: "topic-update" },

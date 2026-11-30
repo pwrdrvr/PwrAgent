@@ -11,6 +11,7 @@ import { afterAll, describe, expect, it, vi } from "vitest";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { query } from "@anthropic-ai/claude-agent-sdk";
+import { ANTIGRAVITY_ACP_STRATEGY } from "../acp/acp-local-strategies";
 import { AcpStdioJsonRpcTransport } from "../acp/acp-stdio-transport";
 import { MANAGED_ANTIGRAVITY_ENV } from "../acp/antigravity-runtime-retention";
 import type { BackendRegistryMcpConnectionService } from "../app-server/backend-registry-types";
@@ -1269,8 +1270,10 @@ async function captureModelRequests(
         verificationStatus: "not-applicable", allowlistRuleId: "local-antigravity-cli", installedAt: 1, updatedAt: 1,
         launchDescriptor: {
           backendId: antigravity, registryId: "antigravity", distributionKind: "local",
-          command: antigravityExecutable, args: ["acp", "--disable-telemetry", "--cloud_code_endpoint", endpoint.origin,
-            ...(workspaceIsolation ? ["--process-per-session"] : [])],
+          command: antigravityExecutable, args: [
+            ...(workspaceIsolation ? ANTIGRAVITY_ACP_STRATEGY.spawn.args : ["acp"]),
+            "--disable-telemetry", "--cloud_code_endpoint", endpoint.origin,
+          ],
           cwd: workspaceIsolation?.ownerCwd ?? cwd, env: {},
         },
       });
@@ -1908,16 +1911,22 @@ it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
         if (provider === geminiCli) {
           for (const name of names) await symlink("AGENTS.md", path.join(fixture, name, "GEMINI.md"));
         }
+        const workspaces = {
+          orchard: path.join(fixture, "orchard"),
+          garden: path.join(fixture, "garden"),
+          scratch: undefined,
+          ...(provider === antigravity ? { peer: path.join(fixture, "orchard") } : {}),
+        };
         const captures = await captureModelRequests(provider, codexExecutable, antigravityExecutable, {
           extraAcpExecutable,
           workspaceIsolation: {
             ownerCwd: path.join(fixture, "owner"),
-            workspaces: { orchard: path.join(fixture, "orchard"), garden: path.join(fixture, "garden"), scratch: undefined },
+            workspaces,
           },
         });
         for (const [index, capture] of captures.entries()) {
           const phases = provider === antigravity ? ["first", "reload", "post-compact"] : ["first", "follow-up"];
-          for (const workspace of ["orchard", "garden", "scratch"] as const) {
+          for (const [workspace, cwd] of Object.entries(workspaces)) {
             const phase = phases[index]!;
             const first = firstProjectRequest(capture.requests, workspacePrompt(workspace, phase));
             const wire = JSON.stringify(first);
@@ -1926,13 +1935,17 @@ it.runIf(Boolean(artifactPath || (codexExecutable && antigravityExecutable)))(
             const system = contentText(first.instructions ?? first.system ?? first.systemInstruction);
             rows.push(`| ${provider} | ${workspace} (${phase}) | ${capture.requests.find(({ body }) => body === first)!.bytes} | ${Buffer.byteLength(system)} | ${toolDefinitionBytes(first)} | ${rule("owner")} | ${skill("owner")} |`);
             for (const name of names) {
-              expect.soft(rule(name), `${provider} ${workspace} ${phase} rule scope: ${name}`).toBe(name === workspace);
-              expect.soft(skill(name), `${provider} ${workspace} ${phase} skill scope: ${name}`).toBe(name === workspace);
+              const ownsWorkspace = cwd === path.join(fixture, name);
+              expect.soft(rule(name), `${provider} ${workspace} ${phase} rule scope: ${name}`).toBe(ownsWorkspace);
+              expect.soft(skill(name), `${provider} ${workspace} ${phase} skill scope: ${name}`).toBe(ownsWorkspace);
             }
-            const personas = ["orchard", "garden", "scratch"] as const;
+            if (provider === antigravity) {
+              const hasDispatcher = modelToolDefinitions(first).includes('"name":"mcp_pwragent_call_pwragent_tool"');
+              expect.soft(hasDispatcher, `${workspace} ${phase} keeps the PwrAgent MCP namespace`).toBe(true);
+            }
             const configuredCodex = (provider === "codex" || provider === kimi) && workspace === "scratch";
             expect.soft(wire.includes(configuredInstructions), `${provider} configured developer instructions`).toBe(configuredCodex);
-            for (const name of personas) {
+            for (const name of Object.keys(workspaces)) {
               expect.soft(wire.includes(`fixture-persona-${name}`), `${provider} ${workspace} ${phase} persona: ${name}`)
                 .toBe(!configuredCodex && name === workspace);
             }
