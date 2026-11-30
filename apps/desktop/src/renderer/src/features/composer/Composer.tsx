@@ -4207,11 +4207,6 @@ function useComposerController(props: ComposerProps) {
       ),
     [props.backends, props.launchpad?.backend, props.thread?.source]
   );
-  const quotaHoldLabel = backend?.quotaHeldUntil === undefined
-    ? undefined
-    : `Held · try again at ${new Date(backend.quotaHeldUntil).toLocaleString([], {
-        month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit",
-      })}`;
   const supportsReview =
     backend?.kind.startsWith("acp:") === true
       ? backend.capabilities.startReview !== false
@@ -13644,6 +13639,11 @@ function useComposerController(props: ComposerProps) {
   // directly so their identity never remounts the editor or its menus.
   function renderComposerBand(): ReactNode {
     const queuedPermissionLabel = formatQueuedPermissionLabel(props.thread, backend);
+    const quotaHoldLabel = backend?.quotaHeldUntil === undefined
+      ? undefined
+      : `Held · try again at ${new Date(backend.quotaHeldUntil).toLocaleString([], {
+          month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit",
+        })}`;
     return (
       <div className="composer__band">
       {/* A send to another machine holds this thread; say so above all else,
