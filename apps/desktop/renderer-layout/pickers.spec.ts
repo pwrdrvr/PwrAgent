@@ -1,6 +1,10 @@
 import { randomInt } from "node:crypto";
 import { expect, test, type Page } from "@playwright/test";
 import fc from "fast-check";
+import {
+  REACTION_RECENTS_LIMIT,
+  REACTION_RECENTS_STORAGE_KEY,
+} from "../src/renderer/src/features/navigation/reaction-picker-model";
 
 /**
  * A popover with its own search field keeps one box while the operator types.
@@ -139,12 +143,13 @@ for (const picker of pickers) {
  * longest category instead, the panel opened twice as tall as its rows.
  */
 test("reaction picker's box fits its default Recent and Quick rows", async ({ page }) => {
-  await page.evaluate(() => {
-    window.localStorage.setItem(
-      "pwragent.reaction-picker.recents",
-      JSON.stringify(["👀", "🚀", "🎉", "6️⃣", "5️⃣", "4️⃣", "3️⃣", "2️⃣"]),
-    );
-  });
+  // A full Recent row: as many recents as the picker keeps.
+  const recents = ["👀", "🚀", "🎉", "6️⃣", "5️⃣", "4️⃣", "3️⃣", "2️⃣", "1️⃣"]
+    .slice(0, REACTION_RECENTS_LIMIT);
+  expect(recents).toHaveLength(REACTION_RECENTS_LIMIT);
+  await page.evaluate(([key, value]) => {
+    window.localStorage.setItem(key, value);
+  }, [REACTION_RECENTS_STORAGE_KEY, JSON.stringify(recents)] as const);
   await page.reload();
   await page.waitForFunction(() => document.body.dataset.fixtureReady === "true");
   await page.getByRole("button", { name: "Add reaction" }).click();
