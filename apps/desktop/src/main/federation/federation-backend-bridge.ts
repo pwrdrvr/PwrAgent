@@ -490,6 +490,41 @@ type FederationWireStarMapIntakeRequest =
     attachments?: FederationWireTurnInputItem[];
   };
 
+type FederationWireSubmitServerRequestRequest =
+  Omit<SubmitServerRequestRequest, "answerImages"> & {
+    answerImages?: Array<{
+      questionId: string;
+      image: FederationWireTurnInputItem;
+    }>;
+  };
+
+/**
+ * Resolve a viewer's answer screenshots into owner-local images. Only blobs
+ * the viewer uploaded resolve; a raw owner path from a peer is refused.
+ */
+async function resolveFederationAnswerImages(
+  resolver: ResolveIncomingFederationTurnInput | undefined,
+  wireImages: FederationWireSubmitServerRequestRequest["answerImages"],
+  sourceInstanceId: FederationInstanceId,
+): Promise<SubmitServerRequestRequest["answerImages"]> {
+  if (!wireImages) return undefined;
+  if (!Array.isArray(wireImages)) {
+    throw new Error("Invalid answer images.");
+  }
+  const images = await resolveFederationTurnInput(
+    resolver,
+    wireImages.map((entry) => entry.image),
+    sourceInstanceId,
+  );
+  return wireImages.map((entry, index) => {
+    const image = images[index];
+    if (typeof entry.questionId !== "string" || image?.type !== "localImage") {
+      throw new Error("Answer images must resolve to staged local images.");
+    }
+    return { questionId: entry.questionId, image };
+  });
+}
+
 type FederationWireControlActiveTurnRequest =
   Omit<ControlActiveTurnRequest, "input"> & {
     input?: FederationWireTurnInputItem[];
@@ -2207,10 +2242,21 @@ export function registerFederationBackendHandlers(params: {
   );
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.submitServerRequest,
-    async (envelope) =>
-      await params.backend.submitServerRequest(
-        envelope.params as SubmitServerRequestRequest,
-      ),
+    async (envelope) => {
+      const {
+        answerImages: wireAnswerImages,
+        ...request
+      } = envelope.params as FederationWireSubmitServerRequestRequest;
+      const answerImages = await resolveFederationAnswerImages(
+        params.resolveTurnInput,
+        wireAnswerImages,
+        envelope.sourceInstanceId,
+      );
+      return await params.backend.submitServerRequest({
+        ...request,
+        ...(answerImages ? { answerImages } : {}),
+      });
+    },
   );
   params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.approveGuardianDeniedAction,
@@ -3759,9 +3805,34 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
   async submitServerRequest(
     request: SubmitServerRequestRequest,
   ): Promise<SubmitServerRequestResponse> {
+    const { answerImages, ...rest } = request;
+    if (!answerImages?.length) {
+      return await this.rpc.request<SubmitServerRequestResponse>({
+        method: FEDERATION_BACKEND_METHODS.submitServerRequest,
+        params: rest,
+      });
+    }
+    // Owner-local paths mean nothing on the owner, so the screenshots travel
+    // as uploaded blobs, as a turn's images do.
+    if (!this.prepareTurnInput) {
+      throw new Error("Screenshots cannot be sent to this instance.");
+    }
+    const images = await this.prepareTurnInput(
+      answerImages.map((entry) => entry.image),
+    );
+    const wireAnswerImages = answerImages.flatMap((entry, index) => {
+      const image = images[index];
+      return image ? [{ questionId: entry.questionId, image }] : [];
+    });
+    if (wireAnswerImages.length !== answerImages.length) {
+      throw new Error("Screenshots could not be uploaded.");
+    }
     return await this.rpc.request<SubmitServerRequestResponse>({
       method: FEDERATION_BACKEND_METHODS.submitServerRequest,
-      params: request,
+      params: {
+        ...rest,
+        answerImages: wireAnswerImages,
+      } satisfies FederationWireSubmitServerRequestRequest,
     });
   }
 

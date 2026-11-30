@@ -108,7 +108,9 @@ import {
   agentEventMatchesThread,
   federationTargetsEqual,
   threadSummaryIdentityKey,
+  threadSupportsFederationCapability,
 } from "../../lib/federated-thread-events";
+import { QUESTIONNAIRE_ANSWER_IMAGES_UNSUPPORTED_MESSAGE } from "../../../../shared/questionnaire-answer-images";
 import { ThreadTodoStack } from "../thread-todos/ThreadTodoStack";
 import type { ThreadTodoReviewSetup } from "../thread-todos/ThreadTodoCard";
 import { useQueuedReviewTodoIds } from "../thread-todos/queued-review-todos";
@@ -3565,6 +3567,12 @@ export function ThreadView(props: ThreadViewProps) {
               pendingMcpInteraction={props.pendingMcpInteraction}
               pendingRequest={props.pendingRequest}
               pendingUserInput={props.pendingUserInput}
+              pendingUserInputImagesUnavailableReason={
+                selectedThread
+                && !threadSupportsFederationCapability(selectedThread, "questionnaire_answer_images_v1")
+                  ? QUESTIONNAIRE_ANSWER_IMAGES_UNSUPPORTED_MESSAGE
+                  : undefined
+              }
               pendingStatusText={props.pendingStatusText}
               agentCommandsStatus={props.agentCommandsStatus}
               onShowAgentCommands={showAgentCommands}

@@ -1,5 +1,24 @@
-import { useLayoutEffect, useRef } from "react";
 import {
+  type ClipboardEvent,
+  type DragEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import type { DesktopApi } from "../../lib/desktop-api";
+import { normalizeImageFile } from "../../lib/image-normalization";
+import { CloseIcon } from "../../icons";
+import {
+  formatPastedImageAlt,
+  formatPastedImageName,
+  getAnimationPreservingImageType,
+  getImageFilesFromDataTransfer,
+  hasAnyFiles,
+  readFileAsImageDataUrl,
+} from "../composer/composer-image-files";
+import { isAnswerSubmitKey } from "./freeform-answer-keys";
+import {
+  addQuestionnaireImages,
   answerQuestionnaireOption,
   answerQuestionnaireOptionAndAdvance,
   answerQuestionnaireText,
@@ -7,7 +26,12 @@ import {
   canSubmitQuestionnaire,
   goToNextQuestion,
   goToPreviousQuestion,
+  MAX_QUESTIONNAIRE_IMAGES,
+  questionnaireImageCapacity,
+  questionnaireQuestionImages,
+  removeQuestionnaireImage,
   toggleQuestionnaireOption,
+  type PendingQuestionnaireImage,
   type PendingQuestionnaireState,
 } from "./questionnaire";
 
@@ -16,7 +40,49 @@ type PendingQuestionnaireProps = {
   state: PendingQuestionnaireState;
   onChange: (state: PendingQuestionnaireState) => void;
   onSubmit: (state: PendingQuestionnaireState) => Promise<void> | void;
+  /**
+   * Why screenshots cannot ride on this answer, such as an owner on an older
+   * build. Pasting one then says so instead of attaching it.
+   */
+  imagesUnavailableReason?: string;
+  normalizeImageForUpload?: DesktopApi["normalizeImageForUpload"];
 };
+
+type PreparedImage = Omit<PendingQuestionnaireImage, "questionId">;
+
+let nextQuestionnaireImageId = 0;
+
+/** Shrink a pasted screenshot as the composer does, keeping animation. */
+async function prepareQuestionnaireImage(
+  file: File,
+  type: string,
+  index: number,
+  fallback: DesktopApi["normalizeImageForUpload"] | undefined,
+): Promise<PreparedImage> {
+  const fallbackName = formatPastedImageName(type, index);
+  const id = `questionnaire-image-${(nextQuestionnaireImageId += 1)}`;
+  const preservedType = await getAnimationPreservingImageType(file, type);
+  if (preservedType) {
+    return {
+      id,
+      name: file.name || fallbackName,
+      mimeType: preservedType,
+      dataUrl: await readFileAsImageDataUrl(file, preservedType),
+    };
+  }
+  const normalized = await normalizeImageFile(file, {
+    fallback,
+    sourceMimeType: type,
+  });
+  const baseName = (file.name || fallbackName).replace(/\.[^.]*$/u, "") || "pasted-image";
+  const extension = normalized.mimeType === "image/jpeg" ? "jpg" : normalized.mimeType.split("/")[1] || "png";
+  return {
+    id,
+    name: `${baseName}.${extension}`,
+    mimeType: normalized.mimeType,
+    dataUrl: normalized.dataUrl,
+  };
+}
 
 const FREEFORM_MAX_ROWS = 4;
 const FREEFORM_FALLBACK_LINE_HEIGHT = 19;
@@ -52,6 +118,12 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
   const question = props.state.questions[props.state.currentIndex];
   const answer = props.state.answers[props.state.currentIndex];
   const freeformRef = useRef<HTMLTextAreaElement | null>(null);
+  const [preparingImageCount, setPreparingImageCount] = useState(0);
+  const [imageError, setImageError] = useState<string>();
+  // Images finish preparing after the paste; apply them to the state the
+  // operator has by then, not the state they pasted into.
+  const latestStateRef = useRef(props.state);
+  latestStateRef.current = props.state;
   const textAnswer = answer?.kind === "text"
     ? answer.value
     : answer?.kind === "multi" ? answer.text : "";
@@ -65,8 +137,84 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
   }
 
   const isLastQuestion = props.state.currentIndex === props.state.questions.length - 1;
-  const canMoveNext = canAdvanceQuestionnaire(props.state);
-  const canSubmit = canSubmitQuestionnaire(props.state);
+  const preparingImages = preparingImageCount > 0;
+  const canMoveNext = canAdvanceQuestionnaire(props.state) && !preparingImages;
+  const canSubmit = canSubmitQuestionnaire(props.state) && !preparingImages;
+  const questionImages = questionnaireQuestionImages(props.state);
+
+  const submitOrAdvance = () => {
+    if (props.busy) return;
+    if (isLastQuestion) {
+      if (canSubmit) void props.onSubmit(props.state);
+      return;
+    }
+    if (canMoveNext) props.onChange(goToNextQuestion(props.state));
+  };
+
+  /** Returns whether the transfer carried images, so the caller keeps them out of the text. */
+  const attachTransferredImages = (dataTransfer: DataTransfer): boolean => {
+    const files = getImageFilesFromDataTransfer(dataTransfer);
+    if (files.length === 0) return false;
+    if (props.imagesUnavailableReason) {
+      setImageError(props.imagesUnavailableReason);
+      return true;
+    }
+    const capacity = questionnaireImageCapacity(props.state) - preparingImageCount;
+    const accepted = files.slice(0, Math.max(0, capacity));
+    setImageError(
+      accepted.length < files.length
+        ? `You can attach up to ${MAX_QUESTIONNAIRE_IMAGES} screenshots.`
+        : undefined,
+    );
+    if (accepted.length === 0) return true;
+
+    const questionId = question.id;
+    const startIndex = (props.state.images?.length ?? 0) + preparingImageCount;
+    setPreparingImageCount((current) => current + accepted.length);
+    void Promise.all(
+      accepted.map(async ({ file, type }, index) =>
+        await prepareQuestionnaireImage(
+          file,
+          type,
+          startIndex + index,
+          props.normalizeImageForUpload,
+        )
+      ),
+    )
+      .then((images) => {
+        const current = latestStateRef.current;
+        // The card moved on to another request; these belong to none of it.
+        if (current.requestId !== props.state.requestId) return;
+        props.onChange(addQuestionnaireImages(current, questionId, images));
+      })
+      .catch((error: unknown) => {
+        setImageError(
+          error instanceof Error ? error.message : "The screenshot could not be read.",
+        );
+      })
+      .finally(() => {
+        setPreparingImageCount((current) => Math.max(0, current - accepted.length));
+      });
+    return true;
+  };
+
+  const onPaste = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (attachTransferredImages(event.clipboardData)) {
+      event.preventDefault();
+    }
+  };
+
+  const onDragOver = (event: DragEvent<HTMLTextAreaElement>) => {
+    if (!hasAnyFiles(event.dataTransfer)) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+  };
+
+  const onDrop = (event: DragEvent<HTMLTextAreaElement>) => {
+    if (attachTransferredImages(event.dataTransfer)) {
+      event.preventDefault();
+    }
+  };
 
   return (
     <div className="transcript-questionnaire" role="group" aria-label="Pending input">
@@ -141,19 +289,72 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
       ) : null}
 
       {question.allowFreeform ? (
-        <label className="transcript-questionnaire__freeform">
-          <span>Other answer</span>
-          <textarea
-            ref={freeformRef}
-            value={textAnswer}
-            disabled={props.busy}
-            rows={1}
-            onChange={(event) => {
-              resizeFreeformTextarea(event.currentTarget);
-              props.onChange(answerQuestionnaireText(props.state, event.target.value));
-            }}
-          />
-        </label>
+        <div className="transcript-questionnaire__freeform-field">
+          <label className="transcript-questionnaire__freeform">
+            <span>Other answer</span>
+            <textarea
+              ref={freeformRef}
+              value={textAnswer}
+              disabled={props.busy}
+              rows={1}
+              onChange={(event) => {
+                resizeFreeformTextarea(event.currentTarget);
+                props.onChange(answerQuestionnaireText(props.state, event.target.value));
+              }}
+              onKeyDown={(event) => {
+                if (!isAnswerSubmitKey(event)) return;
+                // Enter sends, as it does from the composer; Shift+Enter
+                // keeps the newline.
+                event.preventDefault();
+                submitOrAdvance();
+              }}
+              onPaste={onPaste}
+              onDragOver={onDragOver}
+              onDrop={onDrop}
+            />
+          </label>
+          {questionImages.length > 0 || preparingImages ? (
+            <div
+              aria-busy={preparingImages || undefined}
+              aria-label="Screenshots"
+              className="transcript-questionnaire__images"
+              role="group"
+            >
+              {questionImages.map((image, index) => (
+                <div className="transcript-questionnaire__image" key={image.id}>
+                  <img
+                    alt={formatPastedImageAlt(image, index)}
+                    className="transcript-questionnaire__image-preview"
+                    src={image.dataUrl}
+                  />
+                  <button
+                    aria-label={`Remove ${image.name}`}
+                    className="transcript-questionnaire__image-remove"
+                    disabled={props.busy}
+                    type="button"
+                    onClick={() => {
+                      props.onChange(removeQuestionnaireImage(props.state, image.id));
+                    }}
+                  >
+                    <CloseIcon aria-hidden="true" size={10} />
+                  </button>
+                </div>
+              ))}
+              {preparingImages ? (
+                <span
+                  aria-label="Preparing screenshot"
+                  className="transcript-questionnaire__image transcript-questionnaire__image--pending"
+                  role="img"
+                />
+              ) : null}
+            </div>
+          ) : null}
+          {imageError ? (
+            <p className="transcript-questionnaire__image-error" role="alert">
+              {imageError}
+            </p>
+          ) : null}
+        </div>
       ) : null}
 
       <div className="transcript-questionnaire__actions">

@@ -20,6 +20,11 @@ import {
 import { projectThreadDisplayEvent } from "../../app-server/thread-display-events";
 import { getDesktopNavigationQueryPool } from "../../app-server/navigation-query-pool";
 import { stageQueuedFileInputs } from "../../app-server/turn-input-attachment-files";
+import { stageQuestionnaireAnswerImageUploads } from "./questionnaire-answer-image-uploads";
+import {
+  QUESTIONNAIRE_ANSWER_IMAGES_UNSUPPORTED_MESSAGE,
+  type SubmitServerRequestDispatchRequest,
+} from "../../../shared/questionnaire-answer-images";
 import { rewriteFederatedTranscriptImageUrlForRenderer } from "../transcript-image-protocol";
 import type { ReadQueuedTurnRequest, ReadQueuedTurnResponse } from "@pwragent/shared/contracts/agent";
 import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
@@ -1661,14 +1666,38 @@ export function registerAgentIpcHandlers(): void {
     AGENT_SUBMIT_SERVER_REQUEST_CHANNEL,
     async (
       _event,
-      request: SubmitServerRequestRequest
+      dispatch: SubmitServerRequestDispatchRequest
     ): Promise<SubmitServerRequestResponse> => {
+      // Paths come only from staging here; a renderer never names a file.
+      const {
+        answerImageUploads,
+        answerImages: _rendererAnswerImages,
+        ...rest
+      } = dispatch as SubmitServerRequestDispatchRequest & Pick<SubmitServerRequestRequest, "answerImages">;
+      const remoteTarget = rest.federationTarget
+        && isRemoteFederationTarget(rest.federationTarget)
+        ? rest.federationTarget
+        : undefined;
+      // The renderer offers no screenshots without the capability; this
+      // answers a stale window before staging anything.
       if (
-        request.federationTarget &&
-        isRemoteFederationTarget(request.federationTarget)
+        remoteTarget
+        && answerImageUploads?.length
+        && !getDesktopFederationRuntime().remoteTargetSupportsCapability(
+          remoteTarget,
+          "questionnaire_answer_images_v1",
+        )
       ) {
+        throw new Error(QUESTIONNAIRE_ANSWER_IMAGES_UNSUPPORTED_MESSAGE);
+      }
+      const answerImages = await stageQuestionnaireAnswerImageUploads(answerImageUploads);
+      const request: SubmitServerRequestRequest = {
+        ...rest,
+        ...(answerImages.length > 0 ? { answerImages } : {}),
+      };
+      if (remoteTarget) {
         return await getDesktopFederationRuntime()
-          .remoteBackend(request.federationTarget)
+          .remoteBackend(remoteTarget)
           .submitServerRequest(stripFederationTarget(request));
       }
       return await registry.submitServerRequest(request);

@@ -161,7 +161,7 @@ type TranscriptListProps = {
     | "readMarkdownFile"
     | "onAgentEvent"
     | "readThread"
-  > & Partial<Pick<DesktopApi, "approveGuardianDeniedAction">>;
+  > & Partial<Pick<DesktopApi, "approveGuardianDeniedAction" | "normalizeImageForUpload">>;
   directoryPaths?: string[];
   entries: AppServerThreadEntry[];
   error?: string;
@@ -182,6 +182,8 @@ type TranscriptListProps = {
   pendingPlanEntry?: AppServerThreadPlanEntry;
   pendingRequest?: AppServerPendingRequestNotification;
   pendingRequestBusy?: boolean;
+  /** Why the pending questionnaire cannot carry screenshots, if it cannot. */
+  pendingUserInputImagesUnavailableReason?: string;
   pendingMcpInteraction?: PendingMcpInteractionState;
   pendingUserInput?: PendingQuestionnaireState;
   pendingStatusText?: string;
@@ -1760,6 +1762,8 @@ export function TranscriptList(props: TranscriptListProps) {
           {props.pendingUserInput ? (
             <PendingQuestionnaire
               busy={props.pendingRequestBusy}
+              imagesUnavailableReason={props.pendingUserInputImagesUnavailableReason}
+              normalizeImageForUpload={props.desktopApi?.normalizeImageForUpload}
               state={props.pendingUserInput}
               onChange={(state) => {
                 props.onPendingUserInputChange?.(state);

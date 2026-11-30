@@ -1,5 +1,5 @@
 import "@testing-library/jest-dom/vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PendingQuestionnaireState } from "../questionnaire";
 import { PendingQuestionnaire } from "../PendingQuestionnaire";
@@ -218,5 +218,90 @@ describe("PendingQuestionnaire", () => {
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(textarea.style.overflowY).toBe("auto");
     expect(Number.parseFloat(textarea.style.height)).toBeLessThan(120);
+  });
+
+  it("sends the Other answer on Enter and keeps Shift+Enter, Alt+Enter and IME Enter for the text", () => {
+    const onSubmit = vi.fn();
+    const state: PendingQuestionnaireState = {
+      ...buildFreeformState(),
+      answers: [{ kind: "text", value: "Eggs" }],
+    };
+    render(<PendingQuestionnaire state={state} onChange={() => undefined} onSubmit={onSubmit} />);
+    const textarea = screen.getByRole("textbox", { name: "Other answer" });
+
+    expect(fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true })).toBe(true);
+    expect(fireEvent.keyDown(textarea, { key: "Enter", altKey: true })).toBe(true);
+    expect(fireEvent.keyDown(textarea, { key: "Enter", isComposing: true, keyCode: 229 })).toBe(true);
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    // A plain Enter sends, and its newline never reaches the answer.
+    expect(fireEvent.keyDown(textarea, { key: "Enter" })).toBe(false);
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith(state);
+  });
+
+  it("moves to the next question on Enter, and does nothing with no answer", () => {
+    const onChange = vi.fn();
+    const onSubmit = vi.fn();
+    const question = buildFreeformState().questions[0]!;
+    const twoQuestions: PendingQuestionnaireState = {
+      ...buildFreeformState(),
+      questions: [question, { ...question, id: "lunch", question: "And lunch?" }],
+      answers: [null, null],
+    };
+    const { rerender } = render(
+      <PendingQuestionnaire state={twoQuestions} onChange={onChange} onSubmit={onSubmit} />,
+    );
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Other answer" }), { key: "Enter" });
+    expect(onChange).not.toHaveBeenCalled();
+
+    const answered = { ...twoQuestions, answers: [{ kind: "text" as const, value: "Toast" }, null] };
+    rerender(<PendingQuestionnaire state={answered} onChange={onChange} onSubmit={onSubmit} />);
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Other answer" }), { key: "Enter" });
+    expect(onChange).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ currentIndex: 1 }));
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("attaches a pasted screenshot, which alone answers the question, and removes it", async () => {
+    let state = buildFreeformState();
+    const onSubmit = vi.fn();
+    const view = () => (
+      <PendingQuestionnaire state={state} onChange={(next) => { state = next; }} onSubmit={onSubmit} />
+    );
+    const { rerender } = render(view());
+    const screenshot = new File([new Uint8Array([71, 73, 70, 56, 57, 97])], "screen.gif", { type: "image/gif" });
+
+    fireEvent.paste(screen.getByRole("textbox", { name: "Other answer" }), {
+      clipboardData: { files: [screenshot], items: [], types: ["Files"], getData: () => "" },
+    });
+    await waitFor(() => expect(state.images).toHaveLength(1));
+    rerender(view());
+
+    expect(screen.getByRole("img", { name: "screen.gif" })).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Other answer" })).toHaveValue("");
+    fireEvent.click(screen.getByRole("button", { name: "Submit" }));
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith(state);
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove screen.gif" }));
+    rerender(view());
+    expect(screen.queryByRole("img", { name: "screen.gif" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Submit" })).toBeDisabled();
+  });
+
+  it("says why a screenshot cannot be attached instead of dropping it", () => {
+    const onChange = vi.fn();
+    render(
+      <PendingQuestionnaire
+        imagesUnavailableReason="Update the owner to send screenshots."
+        state={buildFreeformState()}
+        onChange={onChange}
+        onSubmit={() => undefined}
+      />,
+    );
+    const screenshot = new File([new Uint8Array([1])], "screen.png", { type: "image/png" });
+    fireEvent.paste(screen.getByRole("textbox", { name: "Other answer" }), {
+      clipboardData: { files: [screenshot], items: [], types: ["Files"], getData: () => "" },
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("Update the owner to send screenshots.");
+    expect(onChange).not.toHaveBeenCalled();
   });
 });

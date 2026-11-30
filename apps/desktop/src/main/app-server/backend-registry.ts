@@ -782,6 +782,10 @@ import {
   stageTurnInputAttachmentsForRetention,
 } from "./turn-input-attachment-files";
 import {
+  appendQuestionnaireAnswerImages,
+  MAX_QUESTIONNAIRE_ANSWER_IMAGES,
+} from "./questionnaire-answer-images";
+import {
   PdfAttachmentStore,
   type PendingPdfAttachment,
 } from "../pdf/pdf-attachment-store";
@@ -18135,6 +18139,7 @@ export class DesktopBackendRegistry {
     }
     const answeredLatestRequest =
       this.getPendingRequestForThread(params)?.params.requestId === params.requestId;
+    const response = await this.withQuestionnaireAnswerImages(params, pending.notification);
 
     const recordedQuestionnaire =
       pending.notification.method === "item/tool/requestUserInput"
@@ -18142,7 +18147,7 @@ export class DesktopBackendRegistry {
             backend: params.backend,
             notification:
               pending.notification as AppServerToolRequestUserInputNotification,
-            response: params.response,
+            response,
           })
         : false;
     this.pendingServerRequests.delete(key);
@@ -18152,7 +18157,7 @@ export class DesktopBackendRegistry {
     const remainingRequest = answeredLatestRequest
       ? this.getPendingRequestForThread(params)
       : undefined;
-    pending.resolve(params.response);
+    pending.resolve(response);
     await this.emit({
       backend: params.backend,
       notification: {
@@ -18189,6 +18194,45 @@ export class DesktopBackendRegistry {
       turnId: params.turnId,
       requestId: params.requestId,
     };
+  }
+
+  /**
+   * Keep an answer's screenshots as thread-owned files and name them in the
+   * answer text, before the pending request is consumed: a screenshot that
+   * cannot be kept fails the submission and leaves the card answerable.
+   */
+  private async withQuestionnaireAnswerImages(
+    params: SubmitServerRequestRequest,
+    notification: AppServerPendingRequestNotification,
+  ): Promise<SubmitServerRequestRequest["response"]> {
+    if (!params.answerImages?.length) {
+      return params.response;
+    }
+    if (notification.method !== "item/tool/requestUserInput") {
+      throw new Error("Screenshots can only be attached to a question's answer.");
+    }
+    if (params.answerImages.length > MAX_QUESTIONNAIRE_ANSWER_IMAGES) {
+      throw new Error(
+        `An answer accepts at most ${MAX_QUESTIONNAIRE_ANSWER_IMAGES} screenshots.`,
+      );
+    }
+    const owned = await ownThreadInputAttachments(
+      params.answerImages.map((entry) => entry.image),
+      params,
+      this.localFilePrivateStorageRoots,
+    );
+    const images = params.answerImages.map((entry, index) => {
+      const image = owned[index];
+      if (image?.type !== "localImage") {
+        throw new Error("Screenshots must be image files.");
+      }
+      return { questionId: entry.questionId, path: image.path };
+    });
+    return appendQuestionnaireAnswerImages(
+      notification as AppServerToolRequestUserInputNotification,
+      params.response as Record<string, unknown>,
+      images,
+    );
   }
 
   /** Compact navigation signal only; never expose pending prompts or response options. */
