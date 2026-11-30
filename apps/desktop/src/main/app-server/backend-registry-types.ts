@@ -1137,6 +1137,7 @@ export type McpGatewayConversationConsent = {
 
 export type ThreadListCacheState = {
   archived: boolean;
+  backend?: AppServerBackendKind;
   completeCodexInventory?: boolean;
   observationSequence?: number;
   lookupOnly?: boolean;

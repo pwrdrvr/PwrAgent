@@ -385,6 +385,31 @@ describe("Single-thread listTodos O(1) owner lookup scaling", () => {
 
         // 4. Codex warm-cache active and absent/archived queries: strict O(1), zero inventory scan.
         await registry.listThreads({ callerReason: "navigation-snapshot", enrichDirectories: true });
+        const scannedBackendSets: Array<Set<AppServerBackendKind>> = [];
+        const findRowSpy = vi.spyOn(
+          registry as unknown as {
+            findThreadListRow(
+              threads: AppServerThreadSummary[],
+              threadId: string,
+              backend?: AppServerBackendKind,
+            ): AppServerThreadSummary | undefined;
+          },
+          "findThreadListRow",
+        ).mockImplementation(function (
+          this: unknown,
+          threads: AppServerThreadSummary[],
+          threadId: string,
+          backend?: AppServerBackendKind,
+        ) {
+          scannedBackendSets.push(new Set(threads.map((row) => row.source)));
+          return (Object.getPrototypeOf(registry) as {
+            findThreadListRow(
+              threads: AppServerThreadSummary[],
+              threadId: string,
+              backend?: AppServerBackendKind,
+            ): AppServerThreadSummary | undefined;
+          }).findThreadListRow.call(this, threads, threadId, backend);
+        });
         resetCounters();
         const codexActive = await localThreadTodoOperations.listTodos({
           status: "open",
@@ -397,6 +422,9 @@ describe("Single-thread listTodos O(1) owner lookup scaling", () => {
           backend: "codex",
           threadId: "codex-missing",
         })).todos).toEqual([]);
+        // Must check only the Codex-specific cached list (never Claude-only or the 3T aggregate "all" list).
+        expect(scannedBackendSets).toEqual([new Set(["codex"]), new Set(["codex"])]);
+        findRowSpy.mockRestore();
         expect(fullManagedScanSpy).not.toHaveBeenCalled();
         expect(managedSqlRowsRead).toBe(0);
         expect(listThreadsSpy).not.toHaveBeenCalled();

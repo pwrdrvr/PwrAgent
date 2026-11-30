@@ -4528,6 +4528,7 @@ export class DesktopBackendRegistry {
       } else {
         this.threadListCache.set(cacheKey, {
           archived: params.archived === true,
+          ...(params.backend ? { backend: params.backend } : {}),
           threads: result,
           observationSequence: pending.observationSequence,
           expiresAt: Date.now() + THREAD_SEARCH_REUSE_WINDOW_MS,
@@ -4678,6 +4679,7 @@ export class DesktopBackendRegistry {
     const displayMetadataObservationSequence = this.reserveThreadInfoObservation();
     const pendingState: ThreadListCacheState = {
       archived: normalizedParams.archived === true,
+      ...(normalizedParams.backend ? { backend: normalizedParams.backend } : {}),
       observationSequence: displayMetadataObservationSequence,
       lookupOnly: nativeOnly,
     };
@@ -4871,7 +4873,6 @@ export class DesktopBackendRegistry {
 
     if (params.backend !== "codex") return undefined;
 
-    const observationSequence = this.reserveThreadInfoObservation();
     const overlay = await this.overlayStore.getThreadOverlayState({
       backend: "codex",
       threadId,
@@ -4886,7 +4887,7 @@ export class DesktopBackendRegistry {
     );
     if (cached) {
       return cached.archivedAt === undefined
-        ? this.withObservedThreadName(cached, observationSequence, false)
+        ? this.withObservedThreadName(cached, undefined, false)
         : undefined;
     }
 
@@ -4895,7 +4896,7 @@ export class DesktopBackendRegistry {
       if (pending.archivedAt !== undefined) return undefined;
       return this.withObservedThreadName(
         { ...pending, ...projectOverlayThreadTitle(pending, overlay) },
-        observationSequence,
+        undefined,
         false,
       );
     }
@@ -5122,6 +5123,10 @@ export class DesktopBackendRegistry {
     options?: { requireFresh?: boolean; archived?: boolean },
   ): AppServerThreadSummary | undefined {
     const now = options?.requireFresh === true ? Date.now() : undefined;
+    // Check backend-specific entries before aggregate ("all") entries so a
+    // single-backend lookup avoids scanning unrelated backends' rows.
+    const candidates: ThreadListCacheState[] = [];
+    const aggregateCandidates: ThreadListCacheState[] = [];
     for (const state of this.threadListCache.values()) {
       if (options?.archived !== undefined && state.archived !== options.archived) {
         continue;
@@ -5129,6 +5134,19 @@ export class DesktopBackendRegistry {
       if (now !== undefined && (state.expiresAt ?? 0) <= now) {
         continue;
       }
+      if (params.backend && state.backend && state.backend !== params.backend) {
+        continue;
+      }
+      if (params.backend && state.backend === params.backend) {
+        candidates.push(state);
+      } else {
+        aggregateCandidates.push(state);
+      }
+    }
+    const ordered = candidates.length > 0 && aggregateCandidates.length > 0
+      ? [...candidates, ...aggregateCandidates]
+      : candidates.length > 0 ? candidates : aggregateCandidates;
+    for (const state of ordered) {
       // A newer complete Codex observation supersedes ownership evidence
       // from older listing variants, even if they finish out of order.
       const staleCodex = (state.observationSequence ?? 0) < (this.latestCompleteCodexInventory.get(state.archived) ?? 0);
@@ -5138,6 +5156,11 @@ export class DesktopBackendRegistry {
       const cached = this.preferRetainedLookupRow(staleCodex && native?.source === "codex" ? undefined : native, retained);
       if (cached) {
         return cached;
+      }
+      // Once a fresh, complete active Codex listing has been searched without
+      // a match, other cached listings (such as aggregate "all") cannot hold it.
+      if (params.backend === "codex" && !staleCodex && state.completeCodexInventory && !state.archived) {
+        return undefined;
       }
     }
     return undefined;
@@ -19901,6 +19924,17 @@ export class DesktopBackendRegistry {
   ): ThreadListCacheHit | undefined {
     const cached = this.threadListCache.get(cacheKey);
     if (cached?.threads && (cached.expiresAt ?? 0) > now) {
+      // Once a newer complete Codex inventory has succeeded, do not keep
+      // hiding recovered Codex threads behind an older incomplete cache entry.
+      const includesCodex = cached.backend === undefined || cached.backend === "codex";
+      const latestCodex = this.latestCompleteCodexInventory.get(cached.archived) ?? 0;
+      if (
+        includesCodex
+        && this.isIncompleteThreadList(cached.threads)
+        && (cached.observationSequence ?? 0) < latestCodex
+      ) {
+        return undefined;
+      }
       return {
         cacheKey,
         expiresInMs: Math.max(0, (cached.expiresAt ?? 0) - now),
@@ -20317,7 +20351,11 @@ export class DesktopBackendRegistry {
       // workspace PwrAgent just prepared until thread/list reports that same
       // repository/worktree relationship, while still accepting fresh
       // provider title and status metadata.
-      return retainPendingStartedThreadWorkspace(thread, pendingThread);
+      const retained = retainPendingStartedThreadWorkspace(thread, pendingThread);
+      if (params.archived !== true) {
+        this.pendingStartedThreads.set(pendingThreadKey, retained);
+      }
+      return retained;
     });
     const threadIds = new Set(resolvedThreads.map((thread) => thread.id));
     if (params.archived === true) {
