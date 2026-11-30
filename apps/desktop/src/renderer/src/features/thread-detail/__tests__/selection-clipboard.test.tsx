@@ -2,6 +2,7 @@ import { fireEvent, render, waitFor } from "@testing-library/react";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { MarkdownRenderingOptionsProvider } from "../../../lib/markdown-rendering-options";
+import { inlineCodeLinkUrl } from "../markdown-url-policy";
 import { serializeTableElementToMarkdown } from "../selection-clipboard";
 import { ThreadMarkdown } from "../ThreadMarkdown";
 
@@ -95,12 +96,35 @@ describe("copying a transcript selection", () => {
     const markdown = [
       "Issue: `https://linear.app/example-org/issue/ACME-42/slug`",
       "",
+      // Uneven padding survives parsing; the link's href is trimmed.
+      "Docs: ` https://example.com/docs`",
+      "",
       "Read [`the docs`](https://example.com/docs) first.",
     ].join("\n");
     const { container } = render(<ThreadMarkdown text={markdown} />);
     select(container, "Issue:", "first.");
 
     expect(copy(container).text).toBe(markdown);
+  });
+
+  it("copies any linked code-span URL back to the code span it was written as", () => {
+    const linkedUrl = fc
+      .webUrl({ validSchemes: ["https"], withQueryParameters: true, withFragments: true })
+      .filter((url) => inlineCodeLinkUrl(url) === url);
+    fc.assert(
+      fc.property(linkedUrl, (url) => {
+        const markdown = `Start \`${url}\` end.`;
+        const { container, unmount } = render(<ThreadMarkdown text={markdown} />);
+        try {
+          expect([...container.querySelectorAll("a")].map((a) => a.getAttribute("href"))).toEqual([url]);
+          select(container, "Start", "end.");
+          expect(copy(container).text).toBe(markdown);
+        } finally {
+          unmount();
+        }
+      }),
+      { numRuns: 5 },
+    );
   });
 
   it("keeps each item's number when the selection starts mid-list", () => {

@@ -319,8 +319,15 @@ function TranscriptCode(props: {
   const insideLink = useContext(MarkdownLinkContext);
   const isBlockCode = insideCodeBlock || (props.className?.includes("language-") ?? false);
   const inlineText = !isBlockCode && !insideLink ? extractTextContent(props.children) : "";
-  const linkUrl = inlineText ? inlineCodeLinkUrl(inlineText) : undefined;
-  useTranscriptFileReference(inlineText, !isBlockCode && !insideLink && !props.skill && !linkUrl);
+  const threadLinkSource = useContext(MarkdownRenderContext)?.props.threadLinkSource;
+  const candidateUrl = inlineText ? inlineCodeLinkUrl(inlineText) : undefined;
+  // A thread URL opens only when it names a thread this surface can show.
+  // Otherwise the span stays copyable code rather than an inert link.
+  const linkUrl = candidateUrl && isThreadUrl(candidateUrl)
+    && !(threadLinks && resolveThreadHref(candidateUrl, threadLinks, threadLinkSource))
+    ? undefined
+    : candidateUrl;
+  useTranscriptFileReference(inlineText, !isBlockCode && !insideLink && !props.skill && !candidateUrl);
 
   // Only inline code on a navigation-capable surface can become a chip; skip
   // the text extraction entirely on block code and on the Activity/Changelog/

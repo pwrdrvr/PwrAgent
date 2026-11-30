@@ -1130,12 +1130,14 @@ describe("ThreadMarkdown", () => {
           "`https://api.github.com/repos/{owner}/{repo}`",
           "`https://github.com/.../pull/1`",
           "`see https://example.com/docs`",
+          // No thread navigation here, so a thread URL has nowhere to open.
+          "`pwragent://thread/0198c6f2-3b1a-7c00-8000-000000000001`",
         ].join(" ")}
       />
     );
 
     expect(screen.queryByRole("link")).not.toBeInTheDocument();
-    expect(screen.getAllByRole("button", { name: "Copy inline code" })).toHaveLength(6);
+    expect(screen.getAllByRole("button", { name: "Copy inline code" })).toHaveLength(7);
   });
 
   it("does not link URLs inside fenced code blocks", () => {

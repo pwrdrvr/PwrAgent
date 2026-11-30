@@ -5,7 +5,7 @@ import { inlineCodeLinkUrl, isSafeMarkdownUrl } from "../markdown-url-policy";
 // The promise: a code span is a link exactly when its whole text is one
 // explicit URL the transcript may open. Bare domains, other schemes,
 // placeholders and prose around the URL keep it code.
-const TEMPLATE_MARKER = /[{}<>\u2026]|\.\.\./u;
+const TEMPLATE_MARKER = /[{}<>\u2026]|\/\.{3}|\.{3}$/u;
 
 const httpsUrl = fc
   .webUrl({ validSchemes: ["https"], withQueryParameters: true, withFragments: true })
@@ -38,7 +38,7 @@ describe("inline code link URLs", () => {
   });
 
   it("keeps a URL with prose, whitespace or a placeholder as code", () => {
-    const interruption = fc.constantFrom(" ", "\t", "\n", "{", "}", "<", ">", "\u2026", "...");
+    const interruption = fc.constantFrom(" ", "\t", "\n", "{", "}", "<", ">", "\u2026", "/...");
     fc.assert(
       fc.property(httpsUrl, interruption, fc.nat(), (url, mark, at) => {
         // Inside the URL, past its scheme: padding at either end is trimmed
@@ -91,6 +91,10 @@ describe("inline code link URLs", () => {
     ["https://*.example.com/path", undefined],
     ["https://", undefined],
     ["HTTPS://Example.com/Docs", "HTTPS://Example.com/Docs"],
+    // Three dots are GitHub compare syntax between refs, an elision elsewhere.
+    ["https://github.com/org/repo/compare/v1.0...v2.0", "https://github.com/org/repo/compare/v1.0...v2.0"],
+    ["https://github.com/.../pull/1", undefined],
+    ["https://linear.app/org/issue/ACME-42/anchor-the...", undefined],
     ["pwragent://thread/0198c6f2-3b1a-7c00-8000-000000000001", "pwragent://thread/0198c6f2-3b1a-7c00-8000-000000000001"],
   ])("handles %s", (text, expected) => {
     expect(inlineCodeLinkUrl(text)).toBe(expected);

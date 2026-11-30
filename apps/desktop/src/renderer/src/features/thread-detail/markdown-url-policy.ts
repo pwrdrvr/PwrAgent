@@ -33,9 +33,11 @@ export function isSafeMarkdownUrl(url: string): boolean {
 }
 
 // Placeholders and elisions mark an example, not an address: `{owner}`,
-// `<host>`, `https://github.com/.../pull/1`. Braces and angle brackets are not
-// valid unencoded in a URL, so a real one never carries them.
-const URL_TEMPLATE_MARKER = /[{}<>\u2026]|\.\.\./u;
+// `<host>`, `https://github.com/.../pull/1`, `https://linear.app/org/...`.
+// Braces and angle brackets are not valid unencoded in a URL, so a real one
+// never carries them. Three dots elide only as a whole segment or at the end:
+// GitHub's `compare/v1.0...v2.0` uses them as syntax.
+const URL_TEMPLATE_MARKER = /[{}<>\u2026]|\/\.{3}|\.{3}$/u;
 
 /**
  * Models often wrap a URL in backticks, as in (`https://linear.app/...`).
