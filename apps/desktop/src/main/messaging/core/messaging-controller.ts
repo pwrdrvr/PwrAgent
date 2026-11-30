@@ -36,6 +36,14 @@ import { createMessagingTurnCancellation, asPlainRecord, assistantItemIdForBacke
 import { automatedWorkStartedLabel, automationRunFailureNotice, incomingWorkText } from "./messaging-thread-notifications";
 import { MessagingBrowseWorkflow } from "./messaging-browse-workflow";
 import { rememberBoundedMap } from "../../bounded-map";
+import {
+  DEFAULT_EFFECTIVE_AUTO_COMPACTION_RULES,
+  effectiveAutoCompactionRules,
+  measureContextWindowBudget,
+  sameAutoCompactionRules,
+  type DesktopAutoCompactionRule,
+  type EffectiveAutoCompactionRule,
+} from "@pwragent/shared/auto-compaction";
 import { transitionQueueNotice, type QueueNoticeState, type QueueNoticeEvent } from "@pwragent/owner-core/queue-notice-lifecycle";
 import { createHash, randomUUID } from "node:crypto";
 import { buildFederatedThreadRef, federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
@@ -140,6 +148,7 @@ type AutomationTurnMessagingContext = {
 
 export type MessagingControllerOptions = {
   appUpdateControls?: () => MessagingAppUpdateControls | undefined;
+  resolveAutoCompactionRules?: () => readonly DesktopAutoCompactionRule[];
   requestStore?: MessagingRequestStore;
   sourceInstanceId?: string;
   adapter: MessagingAdapter;
@@ -304,6 +313,9 @@ export class MessagingController {
     string,
     ThreadContextUsageCacheEntry
   >();
+  private cachedSavedAutoCompactionRules?: readonly DesktopAutoCompactionRule[];
+  private cachedEffectiveAutoCompactionRules: readonly EffectiveAutoCompactionRule[] =
+    DEFAULT_EFFECTIVE_AUTO_COMPACTION_RULES;
   private readonly typingActivityLastSignaledAt = new Map<string, number>();
   private readonly preparingTurnActivity = new Map<string, {
     attempts: Set<symbol>;
@@ -3262,22 +3274,64 @@ export class MessagingController {
     const merged: ThreadContextUsageCacheEntry = incoming.explicitSummary
       ? { explicitSummary: incoming.explicitSummary }
       : {
+          contextWindow: incoming.contextWindow ?? previous?.contextWindow,
           contextWindowLabel:
-            incoming.contextWindowLabel ?? previous?.contextWindowLabel,
+            incoming.contextWindow
+              ? undefined
+              : incoming.contextWindowLabel ?? previous?.contextWindowLabel,
           tokenUsageLabel:
             incoming.tokenUsageLabel ?? previous?.tokenUsageLabel,
           costLabel: incoming.costLabel ?? previous?.costLabel,
         };
-    this.contextUsageSummariesByThreadKey.set(threadKey, merged);
+    if (this.contextUsageSummariesByThreadKey.has(threadKey)) {
+      // Refresh recency so active bound threads are not evicted by bursts of
+      // unrelated local or federated thread updates.
+      this.contextUsageSummariesByThreadKey.delete(threadKey);
+    }
+    rememberBoundedMap(
+      this.contextUsageSummariesByThreadKey,
+      threadKey,
+      merged,
+      MAX_CONTEXT_USAGE_SUMMARY_THREADS,
+    );
+  }
+
+  private resolveEffectiveAutoCompactionRules(): readonly EffectiveAutoCompactionRule[] {
+    const saved = this.options.resolveAutoCompactionRules?.();
+    if (!saved || saved.length === 0) {
+      this.cachedSavedAutoCompactionRules = saved;
+      this.cachedEffectiveAutoCompactionRules = DEFAULT_EFFECTIVE_AUTO_COMPACTION_RULES;
+      return DEFAULT_EFFECTIVE_AUTO_COMPACTION_RULES;
+    }
+    if (
+      saved === this.cachedSavedAutoCompactionRules
+      || sameAutoCompactionRules(saved, this.cachedSavedAutoCompactionRules)
+    ) {
+      this.cachedSavedAutoCompactionRules = saved;
+      return this.cachedEffectiveAutoCompactionRules;
+    }
+    this.cachedSavedAutoCompactionRules = saved;
+    this.cachedEffectiveAutoCompactionRules = effectiveAutoCompactionRules(saved);
+    return this.cachedEffectiveAutoCompactionRules;
   }
 
   private contextUsageSummaryForBinding(
     binding: MessagingBindingRecord,
+    model?: string,
   ): string | undefined {
     const cached = this.contextUsageSummariesByThreadKey.get(
       this.threadKeyForBinding(binding),
     );
-    return cached ? formatContextUsageSummary(cached) : undefined;
+    if (!cached) {
+      return undefined;
+    }
+    const ownedElsewhere = federationTargetForBinding(binding)?.scope === "remote";
+    return formatContextUsageSummary(cached, {
+      effectiveRules: this.resolveEffectiveAutoCompactionRules(),
+      backend: binding.backend,
+      model: model ?? binding.preferences?.model,
+      ownedElsewhere,
+    });
   }
 
   private async deliverInvalidStatusSelection(
@@ -5029,12 +5083,44 @@ export class MessagingController {
 
 export { isMessagingInteractivePendingRequest };
 
+export const MAX_CONTEXT_USAGE_SUMMARY_THREADS = 512;
+
 type ThreadContextUsageCacheEntry = {
   explicitSummary?: string;
+  contextWindow?: { usedTokens: number; modelContextWindow: number };
   contextWindowLabel?: string;
   tokenUsageLabel?: string;
   costLabel?: string;
 };
+
+export function formatMessagingContextWindowLabel(params: {
+  usedTokens: number;
+  reportedContextWindow: number;
+  effectiveRules?: readonly EffectiveAutoCompactionRule[];
+  savedRules?: readonly DesktopAutoCompactionRule[];
+  backend?: string;
+  model?: string;
+  ownedElsewhere?: boolean;
+}): string | undefined {
+  if (
+    !Number.isFinite(params.usedTokens)
+    || params.usedTokens < 0
+    || !Number.isFinite(params.reportedContextWindow)
+    || params.reportedContextWindow <= 0
+  ) {
+    return undefined;
+  }
+  const measured = measureContextWindowBudget({
+    usedTokens: params.usedTokens,
+    reportedContextWindow: params.reportedContextWindow,
+    effectiveRules: params.effectiveRules,
+    savedRules: params.savedRules,
+    backend: params.backend,
+    model: params.model,
+    ownedElsewhere: params.ownedElsewhere,
+  });
+  return `Context: ${formatContextUsageNumber(measured.usedTokens)} / ${formatContextUsageNumber(measured.effectiveContextWindow)} (${Math.round(measured.usedPercent)}%)`;
+}
 
 function extractContextUsageParts(
   value: unknown,
@@ -5050,14 +5136,12 @@ function extractContextUsageParts(
   const modelContextWindow = root
     ? readNumberField(root, "modelContextWindow", "model_context_window")
     : undefined;
-  const contextWindowLabel =
+  const contextWindow =
     usedTokens !== undefined
     && usedTokens >= 0
     && modelContextWindow !== undefined
     && modelContextWindow > 0
-      ? `Context: ${formatContextUsageNumber(usedTokens)} / ${formatContextUsageNumber(modelContextWindow)} (${Math.round(
-          Math.max(0, Math.min(100, (usedTokens / modelContextWindow) * 100)),
-        )}%)`
+      ? { usedTokens, modelContextWindow }
       : undefined;
 
   const usage = findTokenUsageRecord(value);
@@ -5092,11 +5176,11 @@ function extractContextUsageParts(
     ].join(" · ");
   }
 
-  if (!contextWindowLabel && !tokenUsageLabel && !costLabel) {
+  if (!contextWindow && !tokenUsageLabel && !costLabel) {
     return undefined;
   }
   return {
-    ...(contextWindowLabel ? { contextWindowLabel } : {}),
+    ...(contextWindow ? { contextWindow } : {}),
     ...(tokenUsageLabel ? { tokenUsageLabel } : {}),
     ...(costLabel ? { costLabel } : {}),
   };
@@ -5104,19 +5188,33 @@ function extractContextUsageParts(
 
 function formatContextUsageSummary(
   entry: ThreadContextUsageCacheEntry,
+  budgetContext?: {
+    effectiveRules?: readonly EffectiveAutoCompactionRule[];
+    savedRules?: readonly DesktopAutoCompactionRule[];
+    backend?: string;
+    model?: string;
+    ownedElsewhere?: boolean;
+  },
 ): string | undefined {
   if (entry.explicitSummary) {
     return entry.explicitSummary;
   }
+  const contextWindowLabel = entry.contextWindow
+    ? formatMessagingContextWindowLabel({
+        usedTokens: entry.contextWindow.usedTokens,
+        reportedContextWindow: entry.contextWindow.modelContextWindow,
+        ...budgetContext,
+      })
+    : entry.contextWindowLabel;
   const segments = [
-    ...(entry.contextWindowLabel ? [entry.contextWindowLabel] : []),
+    ...(contextWindowLabel ? [contextWindowLabel] : []),
     ...(entry.tokenUsageLabel ? [entry.tokenUsageLabel] : []),
     ...(entry.costLabel ? [entry.costLabel] : []),
   ];
   if (segments.length === 0) {
     return undefined;
   }
-  if (!entry.contextWindowLabel && !entry.tokenUsageLabel && entry.costLabel) {
+  if (!contextWindowLabel && !entry.tokenUsageLabel && entry.costLabel) {
     return `Session cost: ${entry.costLabel}`;
   }
   return segments.join(" · ");

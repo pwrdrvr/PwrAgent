@@ -10939,12 +10939,23 @@ button.stack-display__thread,
 }
 
 .thread-info-card__context {
+  position: relative;
   margin: 4px 0 2px;
 }
 
 .thread-info-card__context-used {
   height: 100%;
   background: var(--text-secondary);
+}
+
+.thread-info-card__context-mark {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--text-primary);
+  opacity: 0.72;
 }
 
 .sidebar-thread-card__footer {

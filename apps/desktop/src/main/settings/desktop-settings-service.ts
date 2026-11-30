@@ -692,6 +692,8 @@ function forgeCliPresent(
   return discovery?.candidates.some((candidate) => candidate.executable) === true;
 }
 
+const EMPTY_AUTO_COMPACTION_RULES: readonly DesktopAutoCompactionRule[] = [];
+
 export class DesktopSettingsService {
   private readonly commandDiscoveryLifetime = new CommandDiscoveryLifetime();
 
@@ -4047,8 +4049,8 @@ export class DesktopSettingsService {
   }
 
   /** Saved `[[models.auto_compaction]]` rules, defaults excluded. */
-  resolveAutoCompactionRules(): DesktopAutoCompactionRule[] {
-    return this.readModelsConfig().autoCompaction ?? [];
+  resolveAutoCompactionRules(): readonly DesktopAutoCompactionRule[] {
+    return this.readModelsConfig().autoCompaction ?? EMPTY_AUTO_COMPACTION_RULES;
   }
 
   resolveUsageAccountGroups(): Record<string, string> {

@@ -62,7 +62,7 @@ import {
   autoCompactionStatusLine,
   type ContextWindowBudget,
 } from "./context-window-budget";
-import { useAutoCompactionRules, useContextMoonStyle } from "../../lib/context-moon-preferences";
+import { useContextMoonStyle, useEffectiveAutoCompactionRules } from "../../lib/context-moon-preferences";
 import { isAutoCompactionActive, type ThreadAutoCompactionStatus } from "../../lib/thread-session-transitions";
 import {
   getShortTermRateLimitResetAt,
@@ -16874,7 +16874,7 @@ function useComposerController(props: ComposerProps) {
           <ContextWindowMoon
             autoCompaction={props.autoCompaction}
             contextWindow={props.contextWindow}
-            model={selectedModelOption?.id ?? currentSettings?.model}
+            model={selectedModelOption?.id ?? currentSettings?.model ?? props.thread?.model}
             thread={props.thread}
             onOpenUsage={props.desktopApi?.openUsageActivity
               ? () => void props.desktopApi?.openUsageActivity?.({
@@ -18153,15 +18153,15 @@ function ContextWindowMoon({
   // The card's copy depends on availability, not the callback identity.
   const opensUsage = Boolean(onOpenUsage);
   const moonStyle = useContextMoonStyle();
-  const savedRules = useAutoCompactionRules();
+  const effectiveRules = useEffectiveAutoCompactionRules();
   const backend = thread?.source;
-  const ownedElsewhere = Boolean(thread?.federation?.ref);
+  const ownedElsewhere = Boolean(thread?.federation?.ref || readRendererFederationTarget());
   // A rule's budget, when one matches, is the window the moon measures.
   const measured = useMemo(
     () => reportedContextWindow
-      ? applyContextWindowBudget({ contextWindow: reportedContextWindow, savedRules, backend, model, ownedElsewhere })
+      ? applyContextWindowBudget({ contextWindow: reportedContextWindow, effectiveRules, backend, model, ownedElsewhere })
       : undefined,
-    [backend, model, ownedElsewhere, reportedContextWindow, savedRules],
+    [backend, effectiveRules, model, ownedElsewhere, reportedContextWindow],
   );
   const awaitingContextUsage = autoCompaction?.phase === "verifying";
   const contextWindow = awaitingContextUsage ? undefined : measured?.contextWindow;

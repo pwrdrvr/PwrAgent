@@ -1,22 +1,14 @@
 import {
-  effectiveAutoCompactionRules,
-  resolveAutoCompactionThreshold,
+  measureContextWindowBudget,
+  type ContextWindowBudgetSummary,
   type DesktopAutoCompactionRule,
+  type EffectiveAutoCompactionRule,
 } from "@pwragent/shared/auto-compaction";
 import type { ThreadAutoCompactionStatus } from "../../lib/thread-session-transitions";
 import type { ThreadContextWindowState } from "../../lib/useThreadSessionState";
 
 /** What the moon and its card add when a rule sets a context budget. */
-export type ContextWindowBudget = {
-  /** The window the provider reported. */
-  reportedContextWindow: number;
-  /** The smaller of the rule's budget and the reported window. */
-  effectiveContextWindow: number;
-  compactAtPercent: number;
-  triggerTokens: number;
-  /** Tokens left before PwrAgent compacts; 0 once past the trigger. */
-  tokensToTrigger: number;
-};
+export type ContextWindowBudget = ContextWindowBudgetSummary;
 
 /**
  * Measures the fill against the thread's auto-compaction budget. The moon,
@@ -26,7 +18,8 @@ export type ContextWindowBudget = {
  */
 export function applyContextWindowBudget(params: {
   contextWindow: ThreadContextWindowState;
-  savedRules: readonly DesktopAutoCompactionRule[] | undefined;
+  effectiveRules?: readonly EffectiveAutoCompactionRule[];
+  savedRules?: readonly DesktopAutoCompactionRule[] | undefined;
   backend?: string;
   model?: string;
   /**
@@ -36,32 +29,25 @@ export function applyContextWindowBudget(params: {
   ownedElsewhere?: boolean;
 }): { contextWindow: ThreadContextWindowState; budget?: ContextWindowBudget } {
   const { contextWindow } = params;
-  if (!params.backend || params.ownedElsewhere) return { contextWindow };
-  const threshold = resolveAutoCompactionThreshold({
-    rules: effectiveAutoCompactionRules(params.savedRules ?? []),
+  const measured = measureContextWindowBudget({
+    usedTokens: contextWindow.totalTokens,
+    reportedContextWindow: contextWindow.modelContextWindow,
+    effectiveRules: params.effectiveRules,
+    savedRules: params.savedRules,
     backend: params.backend,
     model: params.model,
-    reportedContextWindow: contextWindow.modelContextWindow,
+    ownedElsewhere: params.ownedElsewhere,
   });
-  if (!threshold) return { contextWindow };
-  const effective = threshold.effectiveContextWindow;
-  const used = contextWindow.totalTokens;
-  const remainingTokens = Math.max(0, effective - used);
+  if (!measured.budget) return { contextWindow };
   return {
     contextWindow: {
       ...contextWindow,
-      modelContextWindow: effective,
-      usedPercent: Math.max(0, Math.min(100, (used / effective) * 100)),
-      remainingTokens,
-      remainingPercent: Math.max(0, Math.min(100, (remainingTokens / effective) * 100)),
+      modelContextWindow: measured.effectiveContextWindow,
+      usedPercent: measured.usedPercent,
+      remainingTokens: measured.remainingTokens,
+      remainingPercent: measured.remainingPercent,
     },
-    budget: {
-      reportedContextWindow: threshold.reportedContextWindow,
-      effectiveContextWindow: effective,
-      compactAtPercent: threshold.compactAtPercent,
-      triggerTokens: threshold.triggerTokens,
-      tokensToTrigger: Math.max(0, threshold.triggerTokens - used),
-    },
+    budget: measured.budget,
   };
 }
 

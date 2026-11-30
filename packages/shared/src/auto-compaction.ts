@@ -109,8 +109,42 @@ export const BUILTIN_AUTO_COMPACTION_RULES: readonly DesktopAutoCompactionRule[]
   },
 ];
 
+/** Default effective rules when no saved rules are configured. */
+export const DEFAULT_EFFECTIVE_AUTO_COMPACTION_RULES: readonly EffectiveAutoCompactionRule[] =
+  BUILTIN_AUTO_COMPACTION_RULES.map((rule) => ({ ...rule, source: "builtin" as const }));
+
 export function autoCompactionRuleKey(rule: Pick<DesktopAutoCompactionRule, "provider" | "model">): string {
   return JSON.stringify([rule.provider, rule.model]);
+}
+
+/** Structural equality for saved rule lists without allocating or serializing. */
+export function sameAutoCompactionRules(
+  left: readonly DesktopAutoCompactionRule[] | undefined,
+  right: readonly DesktopAutoCompactionRule[] | undefined,
+): boolean {
+  if (left === right) return true;
+  const a = left ?? [];
+  const b = right ?? [];
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const l = a[i]!;
+    const r = b[i]!;
+    if (
+      l.provider !== r.provider
+      || l.model !== r.model
+      || l.enabled !== r.enabled
+      || l.contextWindowTokens !== r.contextWindowTokens
+      || l.compactAtPercent !== r.compactAtPercent
+      || l.duringTurn !== r.duringTurn
+      || l.idleBeforeCacheExpiry !== r.idleBeforeCacheExpiry
+      || l.idleCacheTtlMinutes !== r.idleCacheTtlMinutes
+      || l.idleLeadMinutes !== r.idleLeadMinutes
+      || l.idleMinTokens !== r.idleMinTokens
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function readTrimmedString(value: unknown): string | undefined {
@@ -205,9 +239,17 @@ export function normalizeAutoCompactionRules(
 export function effectiveAutoCompactionRules(
   saved: readonly DesktopAutoCompactionRule[] | undefined,
 ): EffectiveAutoCompactionRule[] {
-  const savedByKey = new Map(
-    normalizeAutoCompactionRules(saved).map((rule) => [autoCompactionRuleKey(rule), rule]),
-  );
+  if (!saved || saved.length === 0) {
+    return BUILTIN_AUTO_COMPACTION_RULES.map((rule) => ({ ...rule, source: "builtin" }));
+  }
+  const savedByKey = new Map<string, DesktopAutoCompactionRule>();
+  for (const value of saved) {
+    const rule = normalizeAutoCompactionRule(value);
+    if (!rule) continue;
+    const key = autoCompactionRuleKey(rule);
+    savedByKey.delete(key);
+    savedByKey.set(key, rule);
+  }
   const result: EffectiveAutoCompactionRule[] = [];
   for (const builtin of BUILTIN_AUTO_COMPACTION_RULES) {
     const key = autoCompactionRuleKey(builtin);
@@ -314,6 +356,89 @@ export function resolveAutoCompactionThreshold(params: {
     rearmTokens: Math.floor(triggerTokens * AUTO_COMPACTION_REARM_RATIO),
     duringTurn: rule.duringTurn ?? "steer",
     rule,
+  };
+}
+
+export type ContextWindowBudgetSummary = {
+  /** The window the provider reported. */
+  reportedContextWindow: number;
+  /** The smaller of the rule's budget and the reported window. */
+  effectiveContextWindow: number;
+  compactAtPercent: number;
+  triggerTokens: number;
+  /** Tokens left before PwrAgent compacts; 0 once past the trigger. */
+  tokensToTrigger: number;
+};
+
+export type MeasuredContextWindow = {
+  usedTokens: number;
+  /** Effective window: the matched rule's budget (capped at reported) or the reported window. */
+  effectiveContextWindow: number;
+  reportedContextWindow: number;
+  usedPercent: number;
+  remainingTokens: number;
+  remainingPercent: number;
+  budget?: ContextWindowBudgetSummary;
+};
+
+/**
+ * Measures a context-window reading against the thread's effective
+ * auto-compaction budget. Every live surface (composer moon, sidebar thread
+ * card, messaging status) calls this so percentages, limits, and compaction
+ * thresholds stay consistent with `resolveAutoCompactionThreshold`.
+ *
+ * Threads owned by another instance (`ownedElsewhere`) keep their reported
+ * window because the owning instance compacts by its own rules.
+ */
+export function measureContextWindowBudget(params: {
+  usedTokens: number;
+  reportedContextWindow: number;
+  /** Pre-resolved rules (avoids re-normalizing on hot event paths). */
+  effectiveRules?: readonly EffectiveAutoCompactionRule[];
+  savedRules?: readonly DesktopAutoCompactionRule[] | undefined;
+  backend?: string;
+  model?: string;
+  ownedElsewhere?: boolean;
+}): MeasuredContextWindow {
+  const used = Number.isFinite(params.usedTokens) ? Math.max(0, params.usedTokens) : 0;
+  const reported = params.reportedContextWindow;
+  const threshold = params.backend && !params.ownedElsewhere
+    ? resolveAutoCompactionThreshold({
+        rules: params.effectiveRules
+          ?? (params.savedRules && params.savedRules.length > 0
+            ? effectiveAutoCompactionRules(params.savedRules)
+            : DEFAULT_EFFECTIVE_AUTO_COMPACTION_RULES),
+        backend: params.backend,
+        model: params.model,
+        reportedContextWindow: reported,
+      })
+    : undefined;
+  const effective = threshold?.effectiveContextWindow ?? reported;
+  const remainingTokens = Number.isFinite(effective) ? Math.max(0, effective - used) : 0;
+  const usedPercent = Number.isFinite(effective) && effective > 0
+    ? Math.max(0, Math.min(100, (used / effective) * 100))
+    : 0;
+  const remainingPercent = Number.isFinite(effective) && effective > 0
+    ? Math.max(0, Math.min(100, (remainingTokens / effective) * 100))
+    : 0;
+  return {
+    usedTokens: used,
+    effectiveContextWindow: effective,
+    reportedContextWindow: reported,
+    usedPercent,
+    remainingTokens,
+    remainingPercent,
+    ...(threshold
+      ? {
+          budget: {
+            reportedContextWindow: threshold.reportedContextWindow,
+            effectiveContextWindow: effective,
+            compactAtPercent: threshold.compactAtPercent,
+            triggerTokens: threshold.triggerTokens,
+            tokensToTrigger: Math.max(0, threshold.triggerTokens - used),
+          },
+        }
+      : {}),
   };
 }
 
