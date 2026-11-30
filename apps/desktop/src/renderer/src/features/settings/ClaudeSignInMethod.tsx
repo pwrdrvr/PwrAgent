@@ -143,11 +143,9 @@ export function useClaudeSignInMethod(props: {
     );
     const gatewayControls = gatewaySignedIn ? (
       <>
-        <span className="settings-pathrow__path" title={installation?.gatewayUrl}>
-          {installation?.gatewayUrl ?? "Signed in through a gateway"}
-        </span>
+        {/* The step's own fact names the gateway; Runtime says how it bills. */}
         <p className="settings-field__help">
-          Claude Code renews the gateway token itself, and lists the models the gateway offers. Billed by your gateway; Claude plan limits do not apply.
+          Claude Code renews the gateway token itself, and lists the models the gateway offers.
         </p>
         <div className="settings-inline-actions">
           <button
