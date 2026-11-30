@@ -46,6 +46,7 @@ type DispatchContext = {
   backends: BackendSummary[];
   backendsTarget?: FederationTarget;
   ownerBackends: ReadonlyMap<string, BackendSummary[]>;
+  backendErrors: ReadonlyMap<string, string>;
   loadOwnerBackends: (target: FederationTarget, refresh?: boolean) => void;
   picks: ReadonlyMap<string, ThreadTodoModelSettings>;
   pick: (todo: ThreadTodo, settings: ThreadTodoModelSettings) => void;
@@ -53,10 +54,11 @@ type DispatchContext = {
 
 const EMPTY_PICKS: ReadonlyMap<string, ThreadTodoModelSettings> = new Map();
 const EMPTY_CATALOGS: ReadonlyMap<string, BackendSummary[]> = new Map();
+const EMPTY_ERRORS: ReadonlyMap<string, string> = new Map();
 const EMPTY_CHOICES: ReadonlyMap<string, TodoDispatchChoices> = new Map();
 const Context = createContext<DispatchContext>({
   provided: false, localCodexFastAllowed: true, choices: EMPTY_CHOICES, choose: () => {},
-  backends: [], ownerBackends: EMPTY_CATALOGS, loadOwnerBackends: () => {}, picks: EMPTY_PICKS, pick: () => {},
+  backends: [], ownerBackends: EMPTY_CATALOGS, backendErrors: EMPTY_ERRORS, loadOwnerBackends: () => {}, picks: EMPTY_PICKS, pick: () => {},
 });
 
 export function todoDispatchPickKey(todo: ThreadTodo): string {
@@ -76,18 +78,43 @@ export function TodoDispatchProvider(props: {
   const [picks, setPicks] = useState(EMPTY_PICKS);
   const [choices, setChoices] = useState(EMPTY_CHOICES);
   const [ownerBackends, setOwnerBackends] = useState(EMPTY_CATALOGS);
+  const [backendErrors, setBackendErrors] = useState(EMPTY_ERRORS);
   const catalogsRef = useRef(EMPTY_CATALOGS);
   const loadingRef = useRef(new Set<string>());
   const api = props.api;
   const loadOwnerBackends = useCallback((target: FederationTarget, refresh = false) => {
     const key = target.scope === "remote" ? target.instanceId : "local";
-    if (!api?.listBackends || loadingRef.current.has(key) || (!refresh && catalogsRef.current.has(key))) return;
+    const cached = catalogsRef.current.get(key);
+    // An empty or unusable catalog can reflect a peer still warming up, so
+    // switching away and back retries instead of caching the outage forever.
+    const hasUsableCatalog = cached !== undefined
+      && cached.some((entry) => entry.available && entry.capabilities.createThread);
+    if (!api?.listBackends || loadingRef.current.has(key) || (!refresh && hasUsableCatalog)) return;
     loadingRef.current.add(key);
+    setBackendErrors((current) => {
+      if (!current.has(key)) return current;
+      const next = new Map(current);
+      next.delete(key);
+      return next;
+    });
     void api.listBackends({ federationTarget: target }).then((response) => {
       const next = new Map(catalogsRef.current).set(key, response.backends);
       catalogsRef.current = next;
       setOwnerBackends(next);
-    }).catch(() => {}).finally(() => loadingRef.current.delete(key));
+      setBackendErrors((current) => {
+        if (!current.has(key)) return current;
+        const cleared = new Map(current);
+        cleared.delete(key);
+        return cleared;
+      });
+    }).catch((error: unknown) => {
+      // Keep an already-usable cached catalog working when a background refresh
+      // fails, instead of recording a sticky error that blocks Start.
+      const latest = catalogsRef.current.get(key);
+      if (latest?.some((entry) => entry.available && entry.capabilities.createThread)) return;
+      const message = error instanceof Error ? error.message : String(error);
+      setBackendErrors((current) => new Map(current).set(key, message));
+    }).finally(() => loadingRef.current.delete(key));
   }, [api]);
   useEffect(() => {
     const open = new Set(props.todos.map(todoDispatchPickKey));
@@ -111,10 +138,11 @@ export function TodoDispatchProvider(props: {
     backends: props.backends,
     backendsTarget: props.backendsTarget,
     ownerBackends,
+    backendErrors,
     loadOwnerBackends,
     picks,
     pick: (todo, settings) => setPicks((current) => new Map(current).set(todoDispatchPickKey(todo), settings)),
-  }), [props.api, localCodexFastAllowed, choices, choose, props.backends, props.backendsTarget, ownerBackends, loadOwnerBackends, picks]);
+  }), [props.api, localCodexFastAllowed, choices, choose, props.backends, props.backendsTarget, ownerBackends, backendErrors, loadOwnerBackends, picks]);
   return <Context.Provider value={value}>{props.children}</Context.Provider>;
 }
 
@@ -136,6 +164,14 @@ export function useTodoMachineBackends(machineKey: string, refresh = false): Bac
     else if (!suppliedLocal) load({ scope: "local" }, refresh);
   }, [remote, suppliedLocal, machineKey, load, refresh]);
   return remote || !suppliedLocal ? context.ownerBackends.get(machineKey) : context.backends;
+}
+
+/** Why a machine's provider catalog failed to load, if its last read rejected. */
+export function useTodoMachineBackendsError(machineKey: string): string | undefined {
+  const context = useTodoDispatchContext();
+  const remote = machineKey !== "local";
+  const suppliedLocal = context.backendsTarget?.scope !== "remote";
+  return remote || !suppliedLocal ? context.backendErrors.get(machineKey) : undefined;
 }
 
 /** The chip and its provenance use the same owner catalog, including on mounted peer cards. */

@@ -101,11 +101,18 @@ export function resolveThreadTodoStartAccess(input: {
   /** Undefined when the catalog does not list the provider. */
   destination: ThreadTodoAccessDestination | undefined;
   destinationBackend: AppServerBackendKind;
+  /**
+   * True (default) when the start stays on the raising thread's machine.
+   * On another machine, a same-kind provider may offer different modes, so an
+   * inherited mode still has to be offered by the peer's catalog.
+   */
+  sameMachine?: boolean;
 }): ThreadTodoStartAccess {
   const { card, destination } = input;
   const fromCard = card.executionMode !== undefined;
   const wanted = card.executionMode ?? input.sourceExecutionMode;
   const sameBackend = input.destinationBackend === input.sourceBackend;
+  const sameProviderOnSameMachine = sameBackend && input.sameMachine !== false;
   const named: ThreadTodoAccessSource = fromCard ? "card" : "inherited";
   if (!destination) {
     return { status: "ready", selected: { kind: "mode", mode: wanted }, source: named, wanted, executionMode: wanted, options: [] };
@@ -149,8 +156,8 @@ export function resolveThreadTodoStartAccess(input: {
     const ready = (mode: ThreadExecutionMode, source: ThreadTodoAccessSource): ThreadTodoStartAccess => ({
       status: "ready", selected: { kind: "mode", mode }, source, wanted, executionMode: mode, options,
     });
-    // The raising thread already runs at its mode on this provider.
-    if (offers(wanted) || (!fromCard && sameBackend)) return ready(wanted, named);
+    // The raising thread already runs at its mode on this provider on this machine.
+    if (offers(wanted) || (!fromCard && sameProviderOnSameMachine)) return ready(wanted, named);
     if (fromCard) {
       return {
         status: "refused", reason: "card_mode_unavailable", wanted, options,
@@ -200,10 +207,11 @@ export function resolveThreadTodoStartAccess(input: {
   // The agent offers no mode at or below the wanted access, or none at all.
   // It starts in its own default, recorded as Default Access unless the card
   // named a mode or the thread stays on its provider.
+  const keepWanted = fromCard || sameProviderOnSameMachine;
   return {
     status: "ready", source: options.length > 0 ? "agent" : named, wanted,
-    executionMode: fromCard || sameBackend ? wanted : "default",
-    ...(options.length > 0 ? {} : { selected: { kind: "mode", mode: fromCard || sameBackend ? wanted : "default" } }),
+    executionMode: keepWanted ? wanted : "default",
+    ...(options.length > 0 ? {} : { selected: { kind: "mode", mode: keepWanted ? wanted : "default" } }),
     options,
   };
 }

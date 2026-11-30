@@ -42,7 +42,12 @@ import { AccessPicker } from "../composer/AccessPicker";
 import { accessShieldLevel, accessStops, describeAccessOption } from "../composer/access-picker-model";
 import { providerAccessOptionTier } from "@pwragent/shared/provider-access-levels";
 import { TodoModelPicker, TodoModelProvenance } from "./TodoModelPicker";
-import { todoDispatchPickKey, useTodoDispatchContext, useTodoMachineBackends } from "./TodoDispatchProvider";
+import {
+  todoDispatchPickKey,
+  useTodoDispatchContext,
+  useTodoMachineBackends,
+  useTodoMachineBackendsError,
+} from "./TodoDispatchProvider";
 import {
   LOCAL_DISPATCH_MACHINE,
   fitTodoDispatchSettings,
@@ -76,6 +81,10 @@ export type TodoDispatchTarget = {
   onOwner: boolean;
   /** The chosen machine's catalog; undefined while it loads. */
   backends?: BackendSummary[];
+  /** Why the chosen machine's catalog could not be loaded, if its read failed. */
+  backendsError?: string;
+  /** Why Start thread is held on this machine (missing project, no provider, or loading). */
+  startBlockedReason?: string;
   /** Undefined on another machine until its catalog loads, or when nothing there can start a thread. */
   model?: ModelSelection;
   fit?: TodoDispatchFit;
@@ -149,7 +158,9 @@ export function useTodoDispatchTarget(params: {
   const chosen = machines.find((entry) => entry.key === choices.machine && entry.available);
   const machine = chosen && (chosen.key === owner.key || project) ? chosen : owner;
   const onOwner = machine.key === owner.key;
-  const machineBackends = useTodoMachineBackends(canConfigureStart ? machine.key : owner.key);
+  const machineKeyForCatalog = canConfigureStart ? machine.key : owner.key;
+  const machineBackends = useTodoMachineBackends(machineKeyForCatalog);
+  const machineBackendsError = useTodoMachineBackendsError(machineKeyForCatalog);
 
   let model: ModelSelection | undefined;
   let fit: TodoDispatchFit | undefined;
@@ -157,7 +168,10 @@ export function useTodoDispatchTarget(params: {
     model = ownerSelection;
   } else {
     const picked = choices.models?.[machine.key];
-    if (picked) {
+    const pickedStillAvailable = picked !== undefined
+      && (machineBackends === undefined
+        || machineBackends.some((entry) => entry.kind === picked.backend && entry.available && entry.capabilities.createThread));
+    if (picked && pickedStillAvailable) {
       model = { settings: picked, source: "pick" };
     } else {
       const fitted = fitTodoDispatchSettings(ownerSelection.settings, machineBackends);
@@ -200,9 +214,23 @@ export function useTodoDispatchTarget(params: {
       : environmentDefault
     : undefined;
 
+  const missingProject = !onOwner && environmentState.status === "ready" && !environmentState.response.projectFound;
+  const canLoadBackends = context.api?.listBackends !== undefined;
+  const startBlockedReason = legacy || onOwner ? undefined
+    : missingProject
+      ? `${machine.label} has no project named ${project?.label ?? "like this one"}.`
+    : !model && machineBackendsError
+      ? `Providers on ${machine.label} could not be loaded: ${machineBackendsError}`
+    : machineBackends !== undefined && !model
+      ? `No provider on ${machine.label} can start a thread.`
+    : canLoadBackends && !model
+      ? `Loading providers on ${machine.label}…`
+    : undefined;
+
   const access = useDispatchAccess({
     todo,
     owner,
+    machine,
     onOwner,
     legacy,
     canConfigureStart,
@@ -245,6 +273,8 @@ export function useTodoDispatchTarget(params: {
     machines,
     onOwner,
     ...(machineBackends ? { backends: machineBackends } : {}),
+    ...(machineBackendsError ? { backendsError: machineBackendsError } : {}),
+    ...(startBlockedReason ? { startBlockedReason } : {}),
     ...(model ? { model } : {}),
     ...(fit ? { fit } : {}),
     ...(speed ? { speed } : {}),
@@ -297,6 +327,7 @@ export function useTodoDispatchTarget(params: {
 function useDispatchAccess(params: {
   todo: ThreadTodo;
   owner: TodoDispatchMachine;
+  machine: TodoDispatchMachine;
   onOwner: boolean;
   legacy: boolean;
   canConfigureStart: boolean;
@@ -309,41 +340,63 @@ function useDispatchAccess(params: {
   // A pick being stored, until the card's next version arrives: Start stays
   // held, so the run never carries the access the card showed before it.
   const [pending, setPending] = useState<{ todoId: string; updatedAt: number }>();
-  const [error, setError] = useState<{ todoId: string; message: string }>();
+  const [error, setError] = useState<{ todoId: string; machineKey: string; message: string }>();
+  useEffect(() => {
+    setError(undefined);
+  }, [todo.id, params.machine.key]);
   const stored = todo.action?.type === "start_thread" ? todo.action : undefined;
   const card: ThreadTodoAccessCard = stored ?? {};
   const sourceMode = todo.dispatchDefaults?.threadExecutionMode;
   const wanted = card.executionMode ?? sourceMode;
   if (!params.canConfigureStart || !wanted || !destinationBackend) return undefined;
   const providerLabel = params.destination?.label ?? destinationBackend;
-  // Another machine applies only the card's mode, against its own catalog,
-  // and an owner without `thread_todo_access` predates these rules: both
-  // show the card's or the inherited mode, and never hold Start for it.
-  const ownerRules = onOwner && !params.legacy && params.owner.access;
+  // An owner with `thread_todo_access` stores operator access picks for starts
+  // on any machine. Starts on the card's owner also carry native agent modes;
+  // starts on another machine carry PwrAgent execution modes only, checked
+  // against that machine's catalog. An older owner without `thread_todo_access`
+  // shows the card's or inherited mode and never holds Start for it.
+  const ownerCanStoreAccess = !params.legacy && params.owner.access;
+  const peerListsModes = (params.destination?.executionModes?.length ?? 0) > 0;
+  const destinationForStart = !ownerCanStoreAccess || !params.catalogLoaded || !params.destination
+    ? undefined
+    : onOwner
+      ? params.destination
+      : peerListsModes
+        ? { ...params.destination, acp: undefined }
+        : undefined;
   const resolved = resolveThreadTodoStartAccess({
-    card: ownerRules ? card : { ...(card.executionMode ? { executionMode: card.executionMode } : {}) },
+    card: ownerCanStoreAccess && onOwner
+      ? card
+      : { ...(card.executionMode ? { executionMode: card.executionMode } : {}) },
     sourceBackend: todo.backend,
     sourceExecutionMode: sourceMode ?? wanted,
-    destination: ownerRules && params.catalogLoaded ? params.destination : undefined,
+    destination: destinationForStart,
     destinationBackend,
+    sameMachine: onOwner,
   });
   const setAccess = api?.setThreadTodoAccess;
+  const hasNativeModes = params.destination?.acp?.runtime !== undefined;
+  const peerUnsupportedAccess = ownerCanStoreAccess && !onOwner && params.catalogLoaded
+    && params.destination !== undefined && !peerListsModes;
   const lockedReason = !stored ? undefined
-    : !onOwner ? `Access is chosen on ${params.owner.label}, the card's machine.`
-    : !ownerRules ? `Update PwrAgent on ${params.owner.label} to choose access here.`
+    : !ownerCanStoreAccess ? `Update PwrAgent on ${params.owner.label} to choose access here.`
+    : peerUnsupportedAccess
+      ? hasNativeModes
+        ? `${providerLabel}'s own access modes can only be chosen on ${params.owner.label}, the card's machine.`
+        : `Update PwrAgent on ${params.machine.label} to choose access here.`
     : undefined;
   const editable = stored !== undefined && lockedReason === undefined && setAccess !== undefined
     && resolved.options.length > 0;
   const pendingHere = pending?.todoId === todo.id && pending.updatedAt === todo.updatedAt;
   return {
     resolved,
-    picker: todoAccessControl(resolved, ownerRules ? params.destination?.acp?.runtime : undefined),
+    picker: todoAccessControl(resolved, ownerCanStoreAccess && onOwner ? params.destination?.acp?.runtime : undefined),
     backend: destinationBackend,
     providerLabel,
     editable,
     ...(lockedReason && stored ? { lockedReason } : {}),
     pending: pendingHere,
-    ...(error?.todoId === todo.id ? { error: error.message } : {}),
+    ...(error?.todoId === todo.id && error.machineKey === params.machine.key ? { error: error.message } : {}),
     pick: (option) => {
       if (!setAccess || !editable || pendingHere) return;
       if (resolved.status === "ready" && sameThreadTodoAccessOption(resolved.selected, option) && resolved.source === "card") return;
@@ -358,7 +411,7 @@ function useDispatchAccess(params: {
         })
         .catch((cause: unknown) => {
           settle();
-          setError({ todoId: todo.id, message: cause instanceof Error ? cause.message : String(cause) });
+          setError({ todoId: todo.id, machineKey: params.machine.key, message: cause instanceof Error ? cause.message : String(cause) });
         });
     },
   };
@@ -617,7 +670,11 @@ export function TodoDispatchFacts(props: {
     />
   ) : (
     <span className="todo-dispatch__pending">
-      {target.backends ? `No provider on ${machineName} can start a thread` : "Loading…"}
+      {target.backendsError
+        ? `Could not load providers on ${machineName}`
+        : target.backends
+          ? `No provider on ${machineName} can start a thread`
+          : "Loading…"}
     </span>
   );
   const whereValue = target.workMode === "worktree" ? "New worktree" : localLabel;
@@ -692,7 +749,9 @@ export function TodoDispatchFacts(props: {
   const resolvedAccess = access?.resolved;
   const selectedAccess = resolvedAccess?.status === "ready" ? resolvedAccess.selected : undefined;
   const wantedAccess = resolvedAccess ? formatExecutionModeLabel(resolvedAccess.wanted) : undefined;
-  const accessValue = !resolvedAccess ? props.access
+  const fallbackMode = (todo.action?.type === "start_thread" ? todo.action.executionMode : undefined)
+    ?? todo.dispatchDefaults?.threadExecutionMode;
+  const accessValue = !resolvedAccess ? (props.access ?? (fallbackMode ? formatExecutionModeLabel(fallbackMode) : undefined))
     : resolvedAccess.status === "refused" ? "Choose access"
     : selectedAccess ? todoAccessOptionLabel(selectedAccess) : "Agent default";
   const threadMode = todo.dispatchDefaults?.threadExecutionMode;
@@ -705,13 +764,24 @@ export function TodoDispatchFacts(props: {
     : resolvedAccess.source === "agent"
       ? `${access.providerLabel} has no mode at or below ${wantedAccess}, so it starts in its own default. Choose one of its modes to set it.`
     : undefined;
+  const fallbackLevel = fallbackMode
+    ? { kind: "execution" as const, value: fallbackMode, executionMode: fallbackMode }
+    : undefined;
   const accessPicker = access?.picker;
+  const accessLevel = accessPicker ? accessPicker.level : fallbackLevel;
   const accessShield = accessPicker
     ? accessShieldLevel(accessStops(accessPicker.control), accessPicker.level)
-    : "low";
-  const accessPlan = accessPicker?.level
-    ? providerAccessOptionTier(accessPicker.level) === "plan"
-    : false;
+    : accessLevel
+      ? accessShieldLevel([], accessLevel)
+      : "low";
+  const accessTier = accessLevel ? providerAccessOptionTier(accessLevel) : undefined;
+  const accessPlan = accessTier === "plan";
+  const staticAccessClassName = [
+    "todo-dispatch-chips__static",
+    accessTier === "auto" ? "todo-dispatch-chips__static--auto" : "",
+    accessShield === "full" ? "todo-dispatch-chips__static--danger" : "",
+    "tooltip-target",
+  ].filter(Boolean).join(" ");
   const accessChip = !accessValue ? null : access?.editable && accessPicker ? (
     <AccessPicker
       ariaLabel="Access for the new thread"
@@ -748,7 +818,7 @@ export function TodoDispatchFacts(props: {
     />
   ) : compact ? (
     <span
-      className="todo-dispatch-chips__static tooltip-target"
+      className={staticAccessClassName}
       data-tooltip={access?.lockedReason ?? `Access: ${accessValue}`}
       aria-label={`Access for the new thread: ${accessValue}`}
       role="img"
@@ -758,8 +828,22 @@ export function TodoDispatchFacts(props: {
       <span className="todo-dispatch-chips__static-label">{accessValue}</span>
     </span>
   ) : accessValue;
+  const blockedNote = !target.onOwner && environment.status === "ready" && !environment.response.projectFound
+    ? (
+        <p className="todo-model-picker__provenance" role="status" data-testid="todo-dispatch-blocked-note">
+          {`${machineName} has no project named ${project?.label ?? "like this one"}.`}
+        </p>
+      )
+    : !target.onOwner && !target.model && target.backendsError
+      ? (
+          <p className="todo-model-picker__error" role="alert" data-testid="todo-dispatch-blocked-note">
+            {target.backendsError}
+          </p>
+        )
+      : null;
   const accessNotes = (
     <>
+      {blockedNote}
       {accessNote ? (
         <p className="todo-model-picker__provenance" role="status" data-testid="todo-dispatch-access-note">{accessNote}</p>
       ) : null}
