@@ -33,9 +33,10 @@ export function HarnessSetupChecklist(props: {
   onChange?: Partial<Record<HarnessSetupStepId, () => void>>;
   /**
    * A finished step the operator is changing in place: it shows its
-   * controls, and its Change button reads Done.
+   * controls, and its Change button reads Done. `null` means Change opens
+   * steps in place but none is open, so Change reports it is collapsed.
    */
-  openStep?: HarnessSetupStepId;
+  openStep?: HarnessSetupStepId | null;
   /** When PwrAgent last checked this provider, if it knows. */
   checkedAt?: number;
   /** The screen's one recheck. Hidden while the current step offers it. */

@@ -364,6 +364,16 @@ export function ClaudeSetupChecklist(props: {
     onChecked: props.onChecked,
     onFinished: () => setChangingAccount(false),
   });
+  // A sign-in that changes the account, or a browser sign-in that finishes,
+  // closes Change: the step shows the new answer.
+  const signingIn = props.claudeSignIn?.signingIn === true;
+  const signInIdentity = `${installation?.authStatus ?? ""}|${installation?.authMethod ?? ""}`;
+  const lastSignIn = useRef({ identity: signInIdentity, signingIn });
+  useEffect(() => {
+    const last = lastSignIn.current;
+    lastSignIn.current = { identity: signInIdentity, signingIn };
+    if (last.identity !== signInIdentity || (last.signingIn && !signingIn)) setChangingAccount(false);
+  }, [signInIdentity, signingIn]);
 
   return (
     <>
@@ -375,7 +385,7 @@ export function ClaudeSetupChecklist(props: {
         checkError={checkError}
         onCheck={desktopApi?.testSettingsCredentials ? () => void check() : undefined}
         onChange={{ account: () => setChangingAccount((open) => !open) }}
-        openStep={changingAccount ? "account" : undefined}
+        openStep={changingAccount ? "account" : null}
         controls={{
           runtime: status.action === "install" ? (
             <div className="settings-inline-actions">

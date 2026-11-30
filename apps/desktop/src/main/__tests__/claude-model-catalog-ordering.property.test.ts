@@ -50,7 +50,13 @@ function catalogFor(account: Account, contextWindow: ContextWindow): BackendMode
   return [{ id: `${account}-models-${contextWindow}`, label: `${account} ${contextWindow}` }];
 }
 
-async function replay(commands: Command[]): Promise<void> {
+/**
+ * Claude Code's `auth status` check takes a moment. When `slowInspect` is
+ * set, it answers a few event-loop turns late, so commands land mid-check.
+ */
+type Scenario = { slowInspect: boolean; commands: Command[] };
+
+async function replay(commands: Command[], options: { slowInspect?: boolean } = {}): Promise<void> {
   const root = await mkdtemp(path.join(os.tmpdir(), "pwragent-claude-catalog-"));
   const world: { account: Account; contextWindow?: ContextWindow } = { account: "account" };
   const pendingDiscoveries: Array<() => void> = [];
@@ -70,13 +76,20 @@ async function replay(commands: Command[]): Promise<void> {
     claudeSettingsPath: () => path.join(root, "claude-settings.json"),
     openExternal: async () => {},
     discoverModels,
-    inspectInstallation: async () => world.account === "signed-out"
+    inspectInstallation: async () => {
+      // Claude Code reports the sign-in as it is when the check runs.
+      const account = world.account;
+      if (options.slowInspect) {
+        for (let hop = 0; hop < 3; hop++) await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      return account === "signed-out"
       ? { executable: "/fixture/claude", version: "2.1.330", gatewaySignIn: true, authStatus: "sign-in-required" }
       : {
         executable: "/fixture/claude", version: "2.1.330", gatewaySignIn: true, authStatus: "signed-in",
-        authMethod: world.account === "gateway" ? "gateway" : "claude-account",
-        ...(world.account === "gateway" ? { gatewayUrl: "https://gateway.example.com" } : {}),
-      },
+        authMethod: account === "gateway" ? "gateway" : "claude-account",
+        ...(account === "gateway" ? { gatewayUrl: "https://gateway.example.com" } : {}),
+      };
+    },
     signInWithClaudeCode: async () => { world.account = "account"; },
     signOutOfClaudeCode: async () => { world.account = "signed-out"; },
     spawnGatewaySignIn: (() => {
@@ -169,10 +182,20 @@ describe("Claude model catalog across sign-in changes", () => {
     { kind: "contextWindow", value: "standard" },
   ]));
 
+  // Shrunk counterexample (MBT, slow installation check): the window changed
+  // while a discovery was still checking the installation. That discovery
+  // had built its launch environment first, so its catalog read ran under the
+  // old window and was published under the new epoch.
+  it("reads the catalog under the window chosen during an installation check", () => replay([
+    { kind: "signOut" },
+    { kind: "contextWindow", value: "standard" },
+    { kind: "check" },
+  ], { slowInspect: true }));
+
   it("keeps the picker on the current sign-in and window", async () => {
     await fc.assert(fc.asyncProperty(
-      fc.array(command, { minLength: 1, maxLength: 10 }),
-      replay,
+      fc.record({ slowInspect: fc.boolean(), commands: fc.array(command, { minLength: 1, maxLength: 10 }) }),
+      ({ slowInspect, commands }: Scenario) => replay(commands, { slowInspect }),
     ), { numRuns: Number(process.env.MBT_RUNS ?? 5) });
   });
 });

@@ -251,6 +251,20 @@ describe("Claude settings", () => {
     expect(screen.getByText("CLAUDE_CODE_OAUTH_TOKEN")).toBeInTheDocument();
   });
 
+  it("closes Change once a browser sign-in started there finishes", () => {
+    const backend = claudeBackend({
+      executable: "/fixture/claude", authStatus: "signed-in", authMethod: "claude-account",
+    });
+    const { rerender } = render(<ClaudePane onSignIn={() => {}} backend={backend} />);
+    expect(screen.getByRole("button", { name: "Change account" })).toHaveAttribute("aria-expanded", "false");
+    changeAccount();
+    expect(screen.getByRole("button", { name: "Done changing account" })).toHaveAttribute("aria-expanded", "true");
+    rerender(<ClaudePane onSignIn={() => {}} signingIn backend={backend} />);
+    rerender(<ClaudePane onSignIn={() => {}} backend={backend} />);
+    expect(screen.getByRole("button", { name: "Change account" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("button", { name: "Sign in again" })).not.toBeInTheDocument();
+  });
+
   it("replaces the signed-in chip as soon as a turn rejects the saved login", () => {
     const backend = (authStatus: "signed-in" | "session-expired") => claudeBackend({ executable: "/fixture/claude", authStatus });
     const { rerender } = render(<ClaudePane backend={backend("signed-in")} />);

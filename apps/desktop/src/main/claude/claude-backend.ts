@@ -864,7 +864,7 @@ export class ClaudeBackend {
         );
         if (this.closing) return;
         if (models && this.installation.executable && this.installation.authStatus !== "sign-in-required") {
-          await this.refreshModelCatalog(env);
+          await this.refreshModelCatalog();
         }
         if (claudeHasNoPlanLimits(this.installation)) {
           this.clearRateLimits();
@@ -1132,7 +1132,7 @@ export class ClaudeBackend {
       contextWindow: this.options.readContextWindow?.() ?? "1m",
     });
     this.nextModelRefreshAt = 0;
-    await this.refreshModelCatalog(await this.launchEnvironment());
+    await this.refreshModelCatalog();
   }
 
   private launchOptions(): { contextWindow?: ClaudeContextWindowPreference } {
@@ -2136,19 +2136,24 @@ export class ClaudeBackend {
     if (changed) await this.emit({ method: "backend/providerStatus/updated", params: { backend: "claude" } });
   }
 
-  private refreshModelCatalog(env: NodeJS.ProcessEnv): Promise<void> {
+  private refreshModelCatalog(): Promise<void> {
     if (this.closing) return Promise.resolve();
     const epoch = this.launchEpoch;
     const inFlight = this.modelDiscovery;
     if (inFlight?.epoch === epoch) return inFlight.promise;
-    const { executable, version } = this.installation;
-    if (!executable) return Promise.resolve();
+    if (!this.installation.executable) return Promise.resolve();
     const discovery = {
       epoch,
       promise: (async () => {
         // One Claude Code discovery at a time; an older one finishes first.
         await inFlight?.promise.catch(() => {});
         if (this.closing || epoch !== this.launchEpoch) return;
+        // Built here, not by the caller: the window can change while the
+        // caller checks the installation, and that change keeps this epoch
+        // when the installation still read as signed out.
+        const env = await this.launchEnvironment();
+        const { executable, version } = this.installation;
+        if (this.closing || epoch !== this.launchEpoch || !executable) return;
         const models = await this.ownDiscoveryOperation(
           (this.options.discoverModels ?? discoverClaudeModels)({
             executable, env, signal: this.discoveryController.signal, ...(version ? { cliVersion: version } : {}),
@@ -2180,8 +2185,7 @@ export class ClaudeBackend {
     // A new turn can recover missing/stale metadata, but never spawns more
     // than one global probe per minute or waits for it to consume the stream.
     this.nextModelRefreshAt = Date.now() + 60_000;
-    const env = await this.launchEnvironment();
-    await this.refreshModelCatalog(env);
+    await this.refreshModelCatalog();
   }
 
   private ownDiscoveryOperation<T>(operation: Promise<T>): Promise<T> {

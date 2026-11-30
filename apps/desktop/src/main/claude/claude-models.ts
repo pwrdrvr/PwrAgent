@@ -87,6 +87,7 @@ async function readText(file: string): Promise<string> {
 async function waitForClaudeBootstrap(
   debugFile: string,
   options: { limitMs: number; quietMs: number; pollMs: number },
+  signal?: AbortSignal,
 ): Promise<{ outcome: ClaudeBootstrapOutcome; log: string }> {
   const start = Date.now();
   for (;;) {
@@ -94,6 +95,8 @@ async function waitForClaudeBootstrap(
     const outcome = claudeBootstrapOutcome(log);
     const waited = Date.now() - start;
     if (outcome !== "pending" && outcome !== "none") return { outcome, log };
+    // A cancelled discovery has closed its session; there is nothing to re-read.
+    if (signal?.aborted) return { outcome, log };
     if (outcome === "none" && waited >= options.quietMs) return { outcome, log };
     if (waited >= options.limitMs) return { outcome, log };
     await new Promise((resolve) => setTimeout(resolve, options.pollMs));
@@ -119,15 +122,19 @@ export async function discoverClaudeModels(params: {
 }): Promise<BackendModelOption[]> {
   const { env, context } = params;
   const gatewayDiscovery = env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY;
+  // Claude Code reads the variable as a flag: only 1, true, yes and on turn it on.
+  const gatewayDiscoveryOn = ["1", "true", "yes", "on"].includes(gatewayDiscovery?.trim().toLowerCase() ?? "");
   claudeModelLog.info("Claude model discovery started", {
     cliVersion: params.cliVersion,
     authMethod: context?.authMethod ?? "unknown",
     ...(context?.gatewayUrl ? {
       gatewayUrl: context.gatewayUrl,
       // Claude Code, not PwrAgent, sends this request with its gateway token.
-      gatewayModelsRequest: gatewayDiscovery && gatewayDiscovery !== "0"
-        ? `GET ${context.gatewayUrl}/v1/models?limit=1000`
-        : "off (CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY is not set)",
+      gatewayModelsRequest: gatewayDiscoveryOn
+        ? `GET ${context.gatewayUrl.replace(/\/+$/, "")}/v1/models?limit=1000`
+        : gatewayDiscovery === undefined
+          ? "off (CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY is not set)"
+          : `off (CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=${gatewayDiscovery})`,
     } : {}),
     gatewayModelDiscovery: gatewayDiscovery ?? "unset",
     disable1mContext: env.CLAUDE_CODE_DISABLE_1M_CONTEXT ?? "unset",
@@ -153,8 +160,8 @@ export async function discoverClaudeModels(params: {
         // later; when it stores a new list, ask again.
         bootstrap = await waitForClaudeBootstrap(debugFile, params.bootstrapWait ?? {
           limitMs: 6_500, quietMs: 2_500, pollMs: 150,
-        });
-        if (bootstrap.outcome !== "changed") return initial;
+        }, params.signal);
+        if (bootstrap.outcome !== "changed" || params.signal?.aborted) return initial;
         const fresh = await session.reinitialize();
         return fresh.models.length > 0 ? fresh.models : initial;
       },
