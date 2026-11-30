@@ -875,6 +875,18 @@ export class AcpAgentClient {
     return this.agentSessionIdsByAppSessionId.has(sessionId);
   }
 
+  /**
+   * Whether the agent holds a session open or a request is in flight. Idle
+   * closed sessions keep their routing here but hold nothing in the agent.
+   */
+  hasOpenSessions(): boolean {
+    return this.loadedSessionCwds.size > 0
+      || this.loadingSessions.size > 0
+      || this.activeTurns.size > 0
+      || this.activeOperations > 0
+      || this.pendingPermissionRequests.size > 0;
+  }
+
   hasRetainableSessions(): boolean {
     return this.retainableSessionIds.size > 0;
   }
