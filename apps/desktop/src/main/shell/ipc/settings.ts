@@ -136,6 +136,7 @@ import {
   SETTINGS_REPLACE_SECRET_CHANNEL,
   SETTINGS_RESOLVE_MESSAGING_CONTACT_CHANNEL,
   SETTINGS_START_CODEX_AUTH_PROFILE_LOGIN_CHANNEL,
+  SETTINGS_CANCEL_CODEX_AUTH_PROFILE_LOGIN_CHANNEL,
   SETTINGS_TEST_CREDENTIALS_CHANNEL,
   SETTINGS_LINE_RICH_MENU_CHANNEL,
   SETTINGS_LIST_DECISION_MODELS_CHANNEL,
@@ -228,15 +229,63 @@ import { isBootstrapProfile } from "../../profile-service";
 
 const settingsIpcLog = getMainLogger("pwragent:settings");
 const ACP_UPDATE_SNOOZE_MS = 24 * 60 * 60_000;
-// Codex profile login now runs through @pwrdrvr/codex-discovery's
-// CodexLoginManager (extracted from this file's inline flow). PwrAgnt owns the
-// instance so the Electron seam — `shell.openExternal` — is injected and the
-// in-flight login children are killed on dispose (mirrors the old
-// `activeCodexLoginProcesses` map).
-const codexLoginManager = new CodexLoginManager({
-  openExternal: (url: string) => shell.openExternal(url),
-  logger: getMainLogger("pwragent:codex-login"),
-});
+// Codex profile login runs through @pwrdrvr/codex-discovery's
+// CodexLoginManager. Track one active generation/manager per profile so:
+// - cancelling one profile stops only that profile (even while resolving the
+//   Codex command before spawn),
+// - a stale pre-cancel start cannot spawn or clobber a newer retry, and
+// - finished or failed logins do not retain managers across profiles.
+type ActiveCodexLogin = {
+  generation: number;
+  manager?: CodexLoginManager;
+};
+const activeCodexLogins = new Map<string, ActiveCodexLogin>();
+let nextCodexLoginGeneration = 0;
+
+function beginCodexProfileLogin(profile: string): number {
+  const previous = activeCodexLogins.get(profile);
+  previous?.manager?.dispose();
+  const generation = ++nextCodexLoginGeneration;
+  activeCodexLogins.set(profile, { generation });
+  return generation;
+}
+
+function isCurrentCodexLogin(profile: string, generation: number): boolean {
+  return activeCodexLogins.get(profile)?.generation === generation;
+}
+
+function attachCodexLoginManager(profile: string, generation: number): CodexLoginManager | undefined {
+  const entry = activeCodexLogins.get(profile);
+  if (!entry || entry.generation !== generation) return undefined;
+  const manager = new CodexLoginManager({
+    openExternal: (url: string) => shell.openExternal(url),
+    logger: getMainLogger("pwragent:codex-login"),
+  });
+  entry.manager = manager;
+  return manager;
+}
+
+function finishCodexProfileLogin(profile: string, generation: number): void {
+  const entry = activeCodexLogins.get(profile);
+  if (!entry || entry.generation !== generation) return;
+  activeCodexLogins.delete(profile);
+  entry.manager?.dispose();
+}
+
+function cancelCodexProfileLogin(profile: string): { cancelled: boolean } {
+  const entry = activeCodexLogins.get(profile);
+  if (!entry) return { cancelled: false };
+  activeCodexLogins.delete(profile);
+  entry.manager?.dispose();
+  return { cancelled: true };
+}
+
+function disposeAllCodexLoginManagers(): void {
+  for (const entry of activeCodexLogins.values()) {
+    entry.manager?.dispose();
+  }
+  activeCodexLogins.clear();
+}
 
 function getService(service?: DesktopSettingsService): DesktopSettingsService {
   return service ?? getDesktopSettingsService();
@@ -2232,15 +2281,39 @@ export function registerSettingsIpcHandlers(
         );
       }
       const codexHome = resolveRequiredCodexProfileHome(profile);
-      const command = await resolveCodexCommandForProfileWorkflow(
-        getService(service),
-      );
+      const generation = beginCodexProfileLogin(profile);
       try {
-        const login = await codexLoginManager.startProfileLogin({
+        const command = await resolveCodexCommandForProfileWorkflow(
+          getService(service),
+        );
+        const manager = attachCodexLoginManager(profile, generation);
+        if (!manager) {
+          return {
+            profile,
+            codexHome,
+            authenticated: false,
+            started: false,
+            detail: "Codex sign-in was cancelled.",
+          };
+        }
+        const login = await manager.startProfileLogin({
           codexHome,
           command,
           profile,
         });
+        if (!isCurrentCodexLogin(profile, generation)) {
+          manager.dispose();
+          return {
+            profile,
+            codexHome,
+            authenticated: false,
+            started: false,
+            detail: "Codex sign-in was cancelled.",
+          };
+        }
+        if (!login.started) {
+          finishCodexProfileLogin(profile, generation);
+        }
         if (login.authenticated && (codexAuthState.isBlocked(codexHome)
           || pendingCodexProviderRecovery.has(codexHome.replace(/\\/g, "/")))) {
           const status = await checkCodexProfileAuthStatus(getService(service), { profile });
@@ -2248,6 +2321,17 @@ export function registerSettingsIpcHandlers(
         }
         return login;
       } catch (error) {
+        const wasCurrent = isCurrentCodexLogin(profile, generation);
+        finishCodexProfileLogin(profile, generation);
+        if (!wasCurrent) {
+          return {
+            profile,
+            codexHome,
+            authenticated: false,
+            started: false,
+            detail: "Codex sign-in was cancelled.",
+          };
+        }
         // The codex-discovery CodexLoginManager rejects when `codex login`
         // exits without emitting a login link (e.g. it printed "Not logged
         // in"). The renderer catches this rejection to surface the failure
@@ -2264,14 +2348,38 @@ export function registerSettingsIpcHandlers(
     },
   );
 
+  ipcMain.removeHandler(SETTINGS_CANCEL_CODEX_AUTH_PROFILE_LOGIN_CHANNEL);
+  ipcMain.handle(
+    SETTINGS_CANCEL_CODEX_AUTH_PROFILE_LOGIN_CHANNEL,
+    (
+      _event,
+      request: { profile: string },
+    ): { profile: string; cancelled: boolean } => {
+      const rawProfile = typeof request?.profile === "string" ? request.profile : "";
+      const profile = rawProfile.trim() === "" ? "" : normalizeProfileName(rawProfile);
+      if (rawProfile.trim() !== "" && !profile) {
+        throw new Error(
+          `Codex profile name "${rawProfile}" must contain at least one letter or number.`,
+        );
+      }
+      const { cancelled } = cancelCodexProfileLogin(profile);
+      return { profile, cancelled };
+    },
+  );
+
   ipcMain.removeHandler(SETTINGS_CHECK_CODEX_AUTH_PROFILE_STATUS_CHANNEL);
   ipcMain.handle(
     SETTINGS_CHECK_CODEX_AUTH_PROFILE_STATUS_CHANNEL,
     async (
       _event,
       request: CheckDesktopCodexAuthProfileStatusRequest,
-    ): Promise<CheckDesktopCodexAuthProfileStatusResponse> =>
-      await checkCodexProfileAuthStatus(getService(service), request),
+    ): Promise<CheckDesktopCodexAuthProfileStatusResponse> => {
+      const status = await checkCodexProfileAuthStatus(getService(service), request);
+      if (status.authenticated) {
+        cancelCodexProfileLogin(status.profile);
+      }
+      return status;
+    },
   );
 
   ipcMain.removeHandler(SETTINGS_DISCOVER_RECENT_PROJECTS_CHANNEL);
@@ -2758,7 +2866,7 @@ export function disposeSettingsIpcHandlers(): void {
   disposeAntigravitySetup = undefined;
   disposeGrokSetup?.();
   disposeGrokSetup = undefined;
-  codexLoginManager.dispose();
+  disposeAllCodexLoginManagers();
   pendingCodexProviderRecovery.clear();
   recentAcpRefreshes.clear();
   providerCatalogRefresh?.dispose();
@@ -2785,6 +2893,7 @@ export function disposeSettingsIpcHandlers(): void {
   ipcMain.removeHandler(SETTINGS_REFRESH_CODEX_DISCOVERY_CHANNEL);
   ipcMain.removeHandler(SETTINGS_CREATE_CODEX_AUTH_PROFILE_CHANNEL);
   ipcMain.removeHandler(SETTINGS_START_CODEX_AUTH_PROFILE_LOGIN_CHANNEL);
+  ipcMain.removeHandler(SETTINGS_CANCEL_CODEX_AUTH_PROFILE_LOGIN_CHANNEL);
   ipcMain.removeHandler(SETTINGS_CHECK_CODEX_AUTH_PROFILE_STATUS_CHANNEL);
   ipcMain.removeHandler(SETTINGS_DISCOVER_RECENT_PROJECTS_CHANNEL);
   ipcMain.removeHandler(SETTINGS_PICK_GLAB_COMMAND_CHANNEL);

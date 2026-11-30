@@ -794,6 +794,7 @@ export class ClaudeBackend {
   private authSequence = 0;
   private authObservation = { sequence: 0, expired: false };
   private signInOperation?: Promise<void>;
+  private signInController?: AbortController;
   private gatewaySignIn?: ClaudeGatewaySignInSession;
   private discovery?: { models: boolean; promise: Promise<void> };
   private modelDiscovery?: Promise<void>;
@@ -936,12 +937,34 @@ export class ClaudeBackend {
   async signIn(): Promise<void> {
     this.options.assertOwnerAdmission?.();
     if (this.closing) throw new Error("Claude backend is closing.");
-    this.signInOperation ??= this.runSignIn().finally(() => { this.signInOperation = undefined; });
+    if (!this.signInOperation) {
+      const controller = new AbortController();
+      this.signInController = controller;
+      const op = this.runSignIn(controller).finally(() => {
+        if (this.signInOperation === op) this.signInOperation = undefined;
+        if (this.signInController === controller) this.signInController = undefined;
+      });
+      this.signInOperation = op;
+    }
     await this.signInOperation;
   }
 
-  private async runSignIn(): Promise<void> {
+  cancelSignIn(): void {
+    const controller = this.signInController;
+    this.signInController = undefined;
+    this.signInOperation = undefined;
+    controller?.abort();
+  }
+
+  private async runSignIn(controller: AbortController): Promise<void> {
+    const throwIfCancelled = (): void => {
+      if (!controller.signal.aborted) return;
+      const cancelled = new Error("Claude Code sign-in was cancelled.");
+      cancelled.name = "AbortError";
+      throw cancelled;
+    };
     if (!this.installation.executable) await this.discover({ models: false });
+    throwIfCancelled();
     const executable = this.installation.executable;
     if (!executable) throw new Error(CLAUDE_SETUP_INSTRUCTIONS);
     if (this.installation.gatewayUrl) {
@@ -949,15 +972,20 @@ export class ClaudeBackend {
       throw new Error("Claude Code signs in through an LLM gateway. Sign in from Settings → AI Providers → Claude.");
     }
     const env = claudeEnvironment(await this.options.resolveEnv?.() ?? process.env);
+    throwIfCancelled();
+    const signal = AbortSignal.any([this.discoveryController.signal, controller.signal]);
     await this.ownDiscoveryOperation((this.options.signInWithClaudeCode ?? signInWithClaudeCode)(
-      executable, env, this.discoveryController.signal,
+      executable, env, signal,
     ));
+    throwIfCancelled();
     if (this.closing) return;
     // Older turns may still report results for the credentials this login replaced.
     this.authObservation = { sequence: ++this.authSequence, expired: false };
     // A probe started before login finished can still report the old account.
     await this.discovery?.promise.catch(() => {});
+    throwIfCancelled();
     await this.discover({ models: false });
+    throwIfCancelled();
     if (!this.closing) await this.reportAuthStatus();
   }
 
@@ -4196,6 +4224,7 @@ export class ClaudeBackend {
 
   private async closeResources(): Promise<void> {
     this.closing = true;
+    this.signInController?.abort();
     this.gatewaySignIn?.cancel();
     this.discoveryController.abort();
     this.unsubscribePlanLimits();

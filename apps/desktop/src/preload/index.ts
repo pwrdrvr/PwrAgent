@@ -1021,6 +1021,7 @@ import {
   AGENT_UNDO_THREAD_REWIND_CHANNEL,
   AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL,
   AGENT_SIGN_IN_CLAUDE_CHANNEL,
+  AGENT_CANCEL_CLAUDE_SIGN_IN_CHANNEL,
   AGENT_CLAUDE_GATEWAY_CHANNEL,
   AGENT_RUN_CODEX_ENVIRONMENT_ACTION_CHANNEL,
   AGENT_STOP_CODEX_ENVIRONMENT_ACTION_CHANNEL,
@@ -1455,6 +1456,7 @@ import {
   SETTINGS_REPLACE_SECRET_CHANNEL,
   SETTINGS_RESOLVE_MESSAGING_CONTACT_CHANNEL,
   SETTINGS_START_CODEX_AUTH_PROFILE_LOGIN_CHANNEL,
+  SETTINGS_CANCEL_CODEX_AUTH_PROFILE_LOGIN_CHANNEL,
   SETTINGS_TEST_CREDENTIALS_CHANNEL,
   SETTINGS_LINE_RICH_MENU_CHANNEL,
   SETTINGS_LIST_DECISION_MODELS_CHANNEL,
@@ -2511,6 +2513,13 @@ const desktopApi = Object.freeze({
       SETTINGS_START_CODEX_AUTH_PROFILE_LOGIN_CHANNEL,
       request,
     ),
+  cancelCodexAuthProfileLogin: async (
+    request: { profile: string },
+  ): Promise<{ profile: string; cancelled: boolean }> =>
+    await ipcRenderer.invoke(
+      SETTINGS_CANCEL_CODEX_AUTH_PROFILE_LOGIN_CHANNEL,
+      request,
+    ),
   checkCodexAuthProfileStatus: async (
     request: CheckDesktopCodexAuthProfileStatusRequest,
   ): Promise<CheckDesktopCodexAuthProfileStatusResponse> =>
@@ -3204,6 +3213,7 @@ const desktopApi = Object.freeze({
   ): Promise<{ threadId: string }> =>
     await ipcRenderer.invoke(AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL, request),
   signInClaude: async (): Promise<void> => await ipcRenderer.invoke(AGENT_SIGN_IN_CLAUDE_CHANNEL),
+  cancelClaudeSignIn: async (): Promise<void> => await ipcRenderer.invoke(AGENT_CANCEL_CLAUDE_SIGN_IN_CHANNEL),
   claudeGateway: async (request: ClaudeGatewayRequest): Promise<ClaudeGatewayResponse> =>
     await ipcRenderer.invoke(AGENT_CLAUDE_GATEWAY_CHANNEL, request),
   setThreadExecutionMode: async (

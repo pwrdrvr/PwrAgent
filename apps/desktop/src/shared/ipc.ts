@@ -330,6 +330,7 @@ export const AGENT_UNDO_THREAD_REWIND_CHANNEL = "agent:undo-thread-rewind";
 export const AGENT_CONTINUE_CLAUDE_THREAD_IN_NEW_SESSION_CHANNEL =
   "agent:continue-claude-thread-in-new-session";
 export const AGENT_SIGN_IN_CLAUDE_CHANNEL = "agent:sign-in-claude";
+export const AGENT_CANCEL_CLAUDE_SIGN_IN_CHANNEL = "agent:cancel-claude-sign-in";
 export const AGENT_CLAUDE_GATEWAY_CHANNEL = "agent:claude-gateway";
 export const AGENT_SET_THREAD_EXECUTION_MODE_CHANNEL = "agent:set-thread-execution-mode";
 export const AGENT_QUEUE_THREAD_EXECUTION_MODE_CHANNEL =
@@ -960,6 +961,8 @@ export const SETTINGS_CREATE_CODEX_AUTH_PROFILE_CHANNEL =
   "settings:create-codex-auth-profile";
 export const SETTINGS_START_CODEX_AUTH_PROFILE_LOGIN_CHANNEL =
   "settings:start-codex-auth-profile-login";
+export const SETTINGS_CANCEL_CODEX_AUTH_PROFILE_LOGIN_CHANNEL =
+  "settings:cancel-codex-auth-profile-login";
 export const SETTINGS_CHECK_CODEX_AUTH_PROFILE_STATUS_CHANNEL =
   "settings:check-codex-auth-profile-status";
 export const SETTINGS_DISCOVER_RECENT_PROJECTS_CHANNEL =

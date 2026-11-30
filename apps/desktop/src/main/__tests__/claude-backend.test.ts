@@ -2169,6 +2169,40 @@ describe("Claude SDK backend", () => {
     expect(backend.summary().claude?.authStatus).toBe("signed-in");
   });
 
+  it("cancels an in-flight Claude sign-in without breaking a later sign-in attempt", async () => {
+    const started = Promise.withResolvers<void>();
+    const signInWithClaudeCode = vi.fn()
+      .mockImplementationOnce(async (_executable: string, _env: NodeJS.ProcessEnv, signal: AbortSignal) => {
+        started.resolve();
+        await new Promise<void>((_resolve, reject) => {
+          signal.addEventListener("abort", () => {
+            const error = new Error("Claude Code sign-in was cancelled.");
+            error.name = "AbortError";
+            reject(error);
+          }, { once: true });
+        });
+      })
+      .mockResolvedValueOnce(undefined);
+    const f = await fixture(async function* () {
+      yield { type: "result", subtype: "success", is_error: true, result: EXPIRED_LOGIN } as SDKMessage;
+    });
+    const backend = f.openBackend({ ...f.backendOptions, signInWithClaudeCode });
+    const { threadId } = await backend.startThread({ cwd: f.root, executionMode: "default" });
+    await backend.startTurn({ threadId, input: [{ type: "text", text: "Hello" }] });
+    await f.waitForTurn();
+    expect(backend.summary().claude?.authStatus).toBe("session-expired");
+
+    const login = backend.signIn();
+    await started.promise;
+    backend.cancelSignIn();
+    await expect(login).rejects.toMatchObject({ name: "AbortError" });
+    expect(backend.summary().claude?.authStatus).toBe("session-expired");
+
+    await expect(backend.signIn()).resolves.toBeUndefined();
+    expect(backend.summary().claude?.authStatus).toBe("signed-in");
+    expect(signInWithClaudeCode).toHaveBeenCalledTimes(2);
+  });
+
   it("clears a rejected login once a retry receives a model response after terminal sign-in", async () => {
     let call = 0;
     const f = await fixture(async function* () {

@@ -524,6 +524,25 @@ export function App() {
   );
 }
 
+function useDesktopClaudeSignIn(
+  desktopApi: DesktopApi | undefined,
+  openSettingsSection: (section: SettingsSection, providerFocus?: string) => void,
+  suppressToast: boolean,
+) {
+  const openClaudeSettings = useCallback(() => {
+    openSettingsSection("models", "claude");
+  }, [openSettingsSection]);
+  const federated = Boolean(readRendererFederationTarget());
+  return useClaudeSignIn(
+    federated ? undefined : desktopApi?.signInClaude,
+    openClaudeSettings,
+    {
+      cancelSignIn: federated ? undefined : desktopApi?.cancelClaudeSignIn,
+      suppressToast,
+    },
+  );
+}
+
 function DesktopAppShell(props: {
   appearanceController: AppearanceController;
   bootstrapConfig: DesktopConfigBootstrapState;
@@ -759,12 +778,10 @@ function DesktopAppShell(props: {
       refreshFederationHealth();
     });
   }, [desktopApi, refreshFederationHealth]);
-  const openClaudeSettings = useCallback(() => {
-    openSettingsSection("models", "claude");
-  }, [openSettingsSection]);
-  const claudeSignIn = useClaudeSignIn(
-    readRendererFederationTarget() ? undefined : desktopApi?.signInClaude,
-    openClaudeSettings,
+  const claudeSignIn = useDesktopClaudeSignIn(
+    desktopApi,
+    openSettingsSection,
+    onboardingOpen !== null,
   );
   const noAgentLanding = useNoAgentLanding({
     settings: props.settings,

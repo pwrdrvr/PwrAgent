@@ -222,13 +222,13 @@ The light block is **not** uniformly AA-clean. These predate the accent retune a
 
 | Token / pair | Worst-case | Rules |
 |---|---|---|
-| `--accent` on `--accent-soft` | 3.91–4.4 | 7 (6 onboarding wizard + `.launchpad-pending__status`) — should move to `--accent-bright` |
+| `--accent` on `--accent-soft` | fixed | 0 onboarding/launchpad rules (all 7 moved to `--accent-bright`) |
 | `--status-warning` `#a66900` | 3.91:1 | 0 `color:` rules — text reads `--status-warning-text`, and `theme-contract.test.tsx` fails on a `color:` that reads `--status-warning` |
 | `--info-teal` `#089993` | 3.03:1 | 1 |
 | `--text-subtle` `rgba(26,22,18,.43)` | 2.71:1 | 3 |
 | `--status-ok` `#2c7b3b` | 4.53:1 | 2 (marginal) |
 
-`apps/desktop/e2e/a11y.spec.ts` gates both themes, but only across the surfaces it drives — the onboarding wizard is not one of them. **A green gate is not a claim about the whole app.**
+`apps/desktop/e2e/a11y.spec.ts` gates both themes across its audited surfaces (including `GetStarted`). **A green gate is not a claim about unaudited surfaces.**
 
 #### Semantic — danger / success / info
 

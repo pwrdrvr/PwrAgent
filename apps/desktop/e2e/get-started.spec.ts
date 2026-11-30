@@ -248,7 +248,10 @@ function agentRow(app: GetStartedApp, id: string) {
 }
 
 function checkAgainButton(app: GetStartedApp) {
-  return page(app).locator(".get-started__section-head").getByRole("button");
+  return page(app)
+    .getByRole("region", { name: /^Agents/ })
+    .locator(".get-started__section-head")
+    .getByRole("button");
 }
 
 /** The page checks every agent when it opens; wait for that to finish. */
@@ -334,6 +337,7 @@ test.describe("Get started", () => {
     // launch keeps it.
     const app = await launchGetStarted({ PWRAGENT_E2E_LARGER_THAN_SCREEN: undefined });
     try {
+      await waitForDiscovery(app);
       await expect(
         page(app).getByRole("heading", { name: "Set up an agent to start." }),
       ).toBeVisible();
@@ -400,18 +404,20 @@ test.describe("Get started", () => {
       await expect(page(app).getByRole("button", { name: /Quit PwrAgent/i })).toBeVisible();
 
       await confirmRequestedProfile(app, "ghost-test");
-      await expect(page(app).getByRole("heading", { name: /to start\.$|are ready\.$/ })).toBeVisible();
       // A separate login is made in the new profile after setup, so an
       // installed Codex is enough to start.
       await expect(agentRow(app, "codex")).toContainText("Sign in after setup, in the new profile", {
         timeout: 20_000,
       });
+      await expect(page(app).getByRole("heading", { name: /(?:is|are) ready\.$/ })).toBeVisible();
       await expect(page(app).getByRole("button", { name: "Start", exact: true })).toBeEnabled();
+      await expect(page(app).getByRole("button", { name: "Start without an agent" })).toHaveCount(0);
 
       // Sharing this computer's login puts its sign-in state back in charge.
       await page(app).getByRole("radio", { name: /This computer.s Codex login/ }).click();
       await expect(agentRow(app, "codex")).toContainText("Needs sign-in", { timeout: 20_000 });
       await expect(page(app).getByRole("button", { name: "Start", exact: true })).toBeDisabled();
+      await expect(page(app).getByRole("button", { name: "Start without an agent" })).toBeVisible();
     } finally {
       await app.close();
     }
@@ -420,6 +426,7 @@ test.describe("Get started", () => {
   test("closing in bootstrap mode asks before creating a profile or quitting", async () => {
     const app = await launchGetStarted();
     try {
+      await waitForDiscovery(app);
       await expect(
         page(app).getByRole("heading", { name: "Set up an agent to start." }),
       ).toBeVisible();
@@ -427,6 +434,8 @@ test.describe("Get started", () => {
       await page(app).getByRole("button", { name: "Close setup" }).click();
       const dialog = app.window.getByRole("dialog", { name: "Skip setup?" });
       await expect(dialog).toBeVisible();
+      await expect(dialog).not.toContainText("~/.codex");
+      await expect(dialog).not.toContainText("--profile");
       await expect(dialog.getByRole("button", { name: "Quit PwrAgent" })).toBeVisible();
       await expect(dialog.getByRole("button", { name: "Back to setup" })).toBeFocused();
       await expect(dialog.getByRole("button", { name: "Continue without an agent" })).toBeVisible();
@@ -453,6 +462,10 @@ test.describe("Get started", () => {
         page(app).getByRole("heading", { name: /Set up.+test2/i }),
       ).toBeVisible();
       await confirmRequestedProfile(app, "test2");
+      // Start without an agent is hidden while an agent is ready; switch to
+      // this computer's unauthenticated Codex login so no agent is ready.
+      await page(app).getByRole("radio", { name: /This computer.s Codex login/ }).click();
+      await expect(agentRow(app, "codex")).toContainText("Needs sign-in", { timeout: 20_000 });
 
       const bootstrap = await observeBootstrap(app);
       await page(app).getByRole("button", { name: "Start without an agent" }).click();
@@ -463,6 +476,7 @@ test.describe("Get started", () => {
         "utf8",
       );
       expect(profileConfig).toContain("completed = true");
+      expect(profileConfig).not.toContain('codex_profile_model = "shared"');
     } finally {
       await app.close();
     }
@@ -545,7 +559,14 @@ test.describe("Get started", () => {
     try {
       await expect(agentRow(app, "codex")).toContainText("Needs sign-in", { timeout: 20_000 });
       await showMoreAgents(app);
+      const antigravityManaged = process.platform === "darwin" && process.arch === "arm64";
       const expected: Array<[string, RegExp]> = [
+        [
+          "antigravity",
+          process.platform === "win32"
+            ? /antigravity\.google\/cli\/install\.ps1/i
+            : /antigravity\.google\/cli\/install\.sh/i,
+        ],
         ["gemini", /@google\/gemini-cli/i],
         [
           "kimi",
@@ -565,6 +586,11 @@ test.describe("Get started", () => {
         if (id === "grok") {
           await expect(
             row.getByRole("button", { name: "Install Grok Build", exact: true }),
+          ).toBeVisible();
+          await row.getByRole("button", { name: "Install it yourself instead", exact: true }).click();
+        } else if (id === "antigravity" && antigravityManaged) {
+          await expect(
+            row.getByRole("button", { name: "Install Antigravity", exact: true }),
           ).toBeVisible();
           await row.getByRole("button", { name: "Install it yourself instead", exact: true }).click();
         } else {
