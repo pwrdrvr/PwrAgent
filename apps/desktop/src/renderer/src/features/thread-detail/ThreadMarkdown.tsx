@@ -115,6 +115,7 @@ import {
 import {
   editorModifierLabel,
   FileLinkContextMenu,
+  type FileLinkMenuRequest,
 } from "./FileLinkContextMenu";
 import {
   findMarkdownAnchorTarget,
@@ -379,6 +380,16 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
       <span
         className="thread-markdown__file-link"
         dir="ltr"
+        onClickCapture={(event) => {
+          if (
+            isEditorModifierClick(event)
+            && !(event.target instanceof Element && event.target.closest(".thread-markdown__file-copy"))
+            && openLocalFileInEditor(target)
+          ) {
+            event.preventDefault();
+            event.stopPropagation();
+          }
+        }}
         onContextMenu={(event) => {
           openFileLinkContextMenu(event, viewerTarget, canPreview);
         }}
@@ -464,14 +475,6 @@ type LocalFileTarget = {
 
 type MarkdownViewerTarget = LocalFileTarget & {
   label: string;
-};
-
-type FileLinkMenuState = {
-  target: MarkdownViewerTarget;
-  canPreview: boolean;
-  x: number;
-  y: number;
-  trigger: HTMLElement | null;
 };
 
 type SkillActionTarget = AppServerSkillSummary & LocalFileTarget;
@@ -1157,7 +1160,8 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
   const [tableViewerTarget, setTableViewerTarget] =
     useState<TableDocumentTarget>();
   const [fileLinkMenu, setFileLinkMenu] =
-    useState<FileLinkMenuState>();
+    useState<FileLinkMenuRequest>();
+  const modalReturnFocusRef = useRef<HTMLElement | null>(null);
   const { files: inlineFiles, register: registerInlineFile } = useTranscriptFiles(props.desktopApi, props.fileViewerContext);
   const editorApplication = useMemo(
     () =>
@@ -1278,6 +1282,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
       }
 
       if (isFilePreviewPath(target.path) && props.desktopApi?.readMarkdownFile) {
+        modalReturnFocusRef.current = null;
         setMarkdownViewerTarget({
           ...target,
           label: label || fileNameFromPath(target.path),
@@ -1290,6 +1295,23 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
     [openLocalFileInEditor, props.desktopApi]
   );
 
+  const closeFileLinkMenu = useCallback((): void => {
+    setFileLinkMenu(undefined);
+  }, []);
+
+  const viewLocalFile = useCallback((target: MarkdownViewerTarget): void => {
+    modalReturnFocusRef.current = null;
+    setMarkdownViewerTarget(target);
+  }, []);
+
+  const previewFileFromMenu = useCallback(
+    (target: MarkdownViewerTarget, returnFocus: HTMLElement | null): void => {
+      modalReturnFocusRef.current = returnFocus;
+      setMarkdownViewerTarget(target);
+    },
+    [],
+  );
+
   const openFileLinkContextMenu = useCallback(
     (
       event: MouseEvent<HTMLElement>,
@@ -1298,11 +1320,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
     ): void => {
       event.preventDefault();
       event.stopPropagation();
-      const trigger = event.currentTarget instanceof HTMLElement
-        ? event.currentTarget
-        : document.activeElement instanceof HTMLElement
-          ? document.activeElement
-          : null;
+      const trigger = resolveFocusableContextMenuTrigger(event);
       setFileLinkMenu({
         target,
         canPreview,
@@ -1356,7 +1374,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
     skillsByToken,
     sharedSkillNames,
     inlineFiles,
-    viewLocalFile: setMarkdownViewerTarget,
+    viewLocalFile,
     viewTable: setTableViewerTarget,
     openLocalFileInEditor,
     openLocalFileLink,
@@ -1373,6 +1391,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
     skillsByToken,
     sharedSkillNames,
     inlineFiles,
+    viewLocalFile,
     openLocalFileInEditor,
     openLocalFileLink,
     openFileLinkContextMenu,
@@ -1416,6 +1435,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
           onClose={() => setMarkdownViewerTarget(undefined)}
           onOpenInEditor={openLocalFileInEditor}
           onOpenTarget={setMarkdownViewerTarget}
+          returnFocus={modalReturnFocusRef}
           skills={props.skills}
           target={markdownViewerTarget}
         />
@@ -1443,20 +1463,14 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
           target={tableViewerTarget}
         />
       ) : null}
-      {fileLinkMenu ? (
-        <FileLinkContextMenu
-          canPreview={fileLinkMenu.canPreview}
-          desktopApi={props.desktopApi}
-          editorApplication={editorApplication}
-          onClose={() => setFileLinkMenu(undefined)}
-          onOpenInEditor={openLocalFileInEditor}
-          onPreview={setMarkdownViewerTarget}
-          target={fileLinkMenu.target}
-          trigger={fileLinkMenu.trigger}
-          x={fileLinkMenu.x}
-          y={fileLinkMenu.y}
-        />
-      ) : null}
+      <FileLinkContextMenu
+        desktopApi={props.desktopApi}
+        editorApplication={editorApplication}
+        menu={fileLinkMenu}
+        onClose={closeFileLinkMenu}
+        onOpenInEditor={openLocalFileInEditor}
+        onPreview={previewFileFromMenu}
+      />
     </div>
   );
 });
@@ -1484,13 +1498,17 @@ function MarkdownDocumentModal(props: {
   onClose: () => void;
   onOpenInEditor: (target: LocalFileTarget) => boolean;
   onOpenTarget: (target: MarkdownViewerTarget) => void;
+  returnFocus?: { current: HTMLElement | null };
   skills?: AppServerSkillSummary[];
   target: MarkdownViewerTarget;
 }) {
   // The message hands this a fresh onClose each time it renders. The hook
   // reads the latest one on Escape. The effect it replaced depended on it, so
   // any re-render of the message sent focus back to the first control.
-  const contentRef = useModalDialog({ onClose: props.onClose });
+  const contentRef = useModalDialog({
+    onClose: props.onClose,
+    returnFocus: props.returnFocus,
+  });
   // The HTML preview renders its permissions into the header row.
   const [headerControls, setHeaderControls] = useState<HTMLDivElement | null>(null);
   const previewKind = filePreviewKind(props.target.path) ?? "markdown";
@@ -1910,6 +1928,30 @@ function openLocalFileWithOsDefault(
     .catch((error: unknown) => {
       console.error("Failed to open transcript file link", error);
     });
+}
+
+const CONTEXT_MENU_FOCUSABLE_SELECTOR = "a[href], button, [tabindex]";
+
+function resolveFocusableContextMenuTrigger(
+  event: MouseEvent<HTMLElement>,
+): HTMLElement | null {
+  const current = event.currentTarget instanceof HTMLElement ? event.currentTarget : null;
+  if (event.target instanceof HTMLElement) {
+    const targetMatch = event.target.closest<HTMLElement>(CONTEXT_MENU_FOCUSABLE_SELECTOR);
+    if (targetMatch && (!current || current.contains(targetMatch))) {
+      return targetMatch;
+    }
+  }
+  if (current) {
+    if (current.matches(CONTEXT_MENU_FOCUSABLE_SELECTOR)) {
+      return current;
+    }
+    const descendant = current.querySelector<HTMLElement>(CONTEXT_MENU_FOCUSABLE_SELECTOR);
+    if (descendant) {
+      return descendant;
+    }
+  }
+  return document.activeElement instanceof HTMLElement ? document.activeElement : null;
 }
 
 function isEditorModifierClick(event: MouseEvent): boolean {

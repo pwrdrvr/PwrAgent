@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import type { DesktopApplicationsSnapshot } from "@pwragent/shared/contracts/settings";
 import { AppIcon } from "../../components/AppIcon";
@@ -13,6 +13,14 @@ export type FileLinkActionTarget = {
   line?: number;
   endLine?: number;
   column?: number;
+};
+
+export type FileLinkMenuRequest = {
+  target: FileLinkActionTarget;
+  canPreview: boolean;
+  x: number;
+  y: number;
+  trigger: HTMLElement | null;
 };
 
 type EditorApplication = DesktopApplicationsSnapshot["editors"][number];
@@ -31,40 +39,44 @@ export function revealFileLabel(platform: string | undefined): string {
   return "Reveal in Files";
 }
 
-export function FileLinkContextMenu(props: {
-  canPreview: boolean;
+export const FileLinkContextMenu = memo(function FileLinkContextMenu(props: {
   desktopApi?: Pick<
     DesktopApi,
     "copyText" | "openApplication" | "openPath" | "platform" | "revealPath"
   >;
   editorApplication?: EditorApplication;
+  menu?: FileLinkMenuRequest;
   onClose: () => void;
   onOpenInEditor: (target: FileLinkActionTarget) => boolean;
-  onPreview: (target: FileLinkActionTarget) => void;
-  target: FileLinkActionTarget;
-  trigger: HTMLElement | null;
-  x: number;
-  y: number;
+  onPreview: (target: FileLinkActionTarget, returnFocus: HTMLElement | null) => void;
 }) {
-  const { onClose } = props;
+  const { menu, onClose } = props;
   const menuRef = useRef<HTMLDivElement>(null);
-  const triggerRef = useRef<HTMLElement | null>(props.trigger);
-  const [position, setPosition] = useState({ left: props.x, top: props.y });
-  const [placed, setPlaced] = useState(false);
+  const triggerRef = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  const [placement, setPlacement] = useState<{
+    menu: FileLinkMenuRequest;
+    left: number;
+    top: number;
+  }>();
 
   useLayoutEffect(() => {
-    triggerRef.current = props.trigger;
-  }, [props.trigger]);
+    onCloseRef.current = onClose;
+  });
+
+  if (menu) {
+    triggerRef.current = menu.trigger;
+  }
+
+  const placed = Boolean(menu && placement?.menu === menu);
 
   useLayoutEffect(() => {
-    const menu = menuRef.current;
-    if (!menu) return;
-    const rect = menu.getBoundingClientRect();
-    const left = Math.max(8, Math.min(props.x, window.innerWidth - rect.width - 8));
-    const top = Math.max(8, Math.min(props.y, window.innerHeight - rect.height - 8));
-    setPosition({ left, top });
-    setPlaced(true);
-  }, [props.x, props.y]);
+    if (!menu || !menuRef.current) return;
+    const rect = menuRef.current.getBoundingClientRect();
+    const left = Math.max(8, Math.min(menu.x, window.innerWidth - rect.width - 8));
+    const top = Math.max(8, Math.min(menu.y, window.innerHeight - rect.height - 8));
+    setPlacement({ menu, left, top });
+  }, [menu]);
 
   useMenuNavigation({
     open: placed,
@@ -73,14 +85,15 @@ export function FileLinkContextMenu(props: {
     onClose,
   });
 
-  useDismissOnOutsidePointer(true, menuRef, onClose);
+  useDismissOnOutsidePointer(Boolean(menu), menuRef, onClose);
 
   useEffect(() => {
+    if (!menu) return;
     const closeOnScrollOrResize = (event: Event): void => {
       if (event.target instanceof Node && menuRef.current?.contains(event.target)) {
         return;
       }
-      onClose();
+      onCloseRef.current();
     };
     window.addEventListener("resize", closeOnScrollOrResize);
     window.addEventListener("scroll", closeOnScrollOrResize, true);
@@ -88,25 +101,27 @@ export function FileLinkContextMenu(props: {
       window.removeEventListener("resize", closeOnScrollOrResize);
       window.removeEventListener("scroll", closeOnScrollOrResize, true);
     };
-  }, [onClose]);
+  }, [menu]);
 
-  if (typeof document === "undefined") {
+  if (!menu || typeof document === "undefined") {
     return null;
   }
 
   const canOpenInEditor = Boolean(props.editorApplication && props.desktopApi?.openApplication);
   const canReveal = Boolean(props.desktopApi?.revealPath);
   const platform = props.desktopApi?.platform;
+  const left = placement?.menu === menu ? placement.left : menu.x;
+  const top = placement?.menu === menu ? placement.top : menu.y;
 
   return createPortal(
     <div
       ref={menuRef}
       className="thread-context-menu file-link-context-menu"
       role="menu"
-      aria-label={`File actions for ${props.target.label}`}
+      aria-label={`File actions for ${menu.target.label}`}
       style={{
-        left: position.left,
-        top: position.top,
+        left,
+        top,
         visibility: placed ? "visible" : "hidden",
       }}
       onClick={(event) => event.stopPropagation()}
@@ -118,8 +133,8 @@ export function FileLinkContextMenu(props: {
           role="menuitem"
           className="thread-context-menu__open-in"
           onClick={() => {
-            props.onClose();
-            props.onOpenInEditor(props.target);
+            onClose();
+            props.onOpenInEditor(menu.target);
           }}
         >
           <AppIcon application={props.editorApplication} size={14} />
@@ -129,13 +144,13 @@ export function FileLinkContextMenu(props: {
           </span>
         </button>
       ) : null}
-      {props.canPreview ? (
+      {menu.canPreview ? (
         <button
           type="button"
           role="menuitem"
           onClick={() => {
-            props.onClose();
-            props.onPreview(props.target);
+            onClose();
+            props.onPreview(menu.target, menu.trigger);
           }}
         >
           Preview in PwrAgent
@@ -146,8 +161,8 @@ export function FileLinkContextMenu(props: {
           type="button"
           role="menuitem"
           onClick={() => {
-            props.onClose();
-            void props.desktopApi?.revealPath?.({ path: props.target.path })
+            onClose();
+            void props.desktopApi?.revealPath?.({ path: menu.target.path })
               .then((response) => {
                 if (!response.opened) {
                   console.error("Failed to reveal transcript file", response.error);
@@ -165,8 +180,8 @@ export function FileLinkContextMenu(props: {
         type="button"
         role="menuitem"
         onClick={() => {
-          props.onClose();
-          void copyText(props.target.path, props.desktopApi).catch(() => undefined);
+          onClose();
+          void copyText(menu.target.path, props.desktopApi).catch(() => undefined);
         }}
       >
         Copy path
@@ -174,4 +189,4 @@ export function FileLinkContextMenu(props: {
     </div>,
     document.body,
   );
-}
+});

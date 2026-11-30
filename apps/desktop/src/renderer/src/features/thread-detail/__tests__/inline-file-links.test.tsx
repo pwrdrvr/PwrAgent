@@ -221,22 +221,111 @@ describe("inline file links", () => {
     await waitFor(() => expect(copyText).toHaveBeenCalledWith(path));
   });
 
-  it("offers right-click editor action for non-previewable files without an inline editor button", async () => {
+  it("offers right-click editor action and Alt+Click for non-previewable remote inline file tokens without an inline editor button", async () => {
     const resolveTranscriptFiles = vi.fn(async () => ({ files: [{ reference: ".env.local:8:2", path: "/owner/project/.env.local", line: 8, column: 2, previewable: false }] }));
     const openApplication = vi.fn(async () => ({ opened: true as const }));
+    const copyText = vi.fn(async () => undefined);
     const readMarkdownFile = vi.fn();
     const { container } = render(<ThreadMarkdown applications={applications} fileViewerContext={context}
-      desktopApi={{ resolveTranscriptFiles, openApplication, readMarkdownFile }} text="Open `.env.local:8:2` and `missing.md`." />);
+      desktopApi={{ resolveTranscriptFiles, openApplication, copyText, readMarkdownFile }} text="Open `.env.local:8:2` and `missing.md`." />);
     await waitFor(() => expect(container.querySelector(".thread-markdown__file-link")).not.toBeNull());
     const token = screen.getByText(".env.local:8:2");
     expect(container.querySelector(".thread-markdown__editor-link")).toBeNull();
     expect(screen.queryByRole("link")).toBeNull();
+
+    // Alt/Option+Click opens the editor directly without copying inline code.
+    fireEvent.click(token, { altKey: true });
+    expect(openApplication).toHaveBeenCalledExactlyOnceWith({
+      applicationId: "code",
+      kind: "editor",
+      targetPath: "/owner/project/.env.local",
+      targetLine: 8,
+      targetColumn: 2,
+    });
+    expect(copyText).not.toHaveBeenCalled();
+
+    openApplication.mockClear();
     fireEvent.contextMenu(token);
     const menu = await screen.findByRole("menu", { name: "File actions for .env.local:8:2" });
     expect(within(menu).queryByRole("menuitem", { name: "Preview in PwrAgent" })).toBeNull();
     fireEvent.click(within(menu).getByRole("menuitem", { name: /Open in VS Code/ }));
     expect(openApplication).toHaveBeenCalledWith({ applicationId: "code", kind: "editor", targetPath: "/owner/project/.env.local", targetLine: 8, targetColumn: 2 });
     expect(readMarkdownFile).not.toHaveBeenCalled();
+  });
+
+  it("restores keyboard focus to the focusable inline file chip on Escape and non-dialog item activation", async () => {
+    const reference = "src/code.ts";
+    const path = "/owner/project/src/code.ts";
+    const resolveTranscriptFiles = vi.fn(async () => ({
+      files: [{ reference, path, previewable: true }],
+    }));
+    const copyText = vi.fn(async () => undefined);
+    const readMarkdownFile = vi.fn(async () => ({ path, content: "export const ok = true;\n" }));
+    render(
+      <ThreadMarkdown
+        applications={applications}
+        fileViewerContext={context}
+        desktopApi={{ resolveTranscriptFiles, copyText, readMarkdownFile }}
+        text={`Inspect \`${reference}\`.`}
+      />,
+    );
+
+    const chip = await screen.findByRole("link", { name: reference });
+
+    // Escape closes the menu and returns focus to the inline chip link.
+    fireEvent.contextMenu(chip, { clientX: 100, clientY: 120 });
+    const menu = await screen.findByRole("menu", { name: `File actions for ${reference}` });
+    await waitFor(() => expect(menu.contains(document.activeElement)).toBe(true));
+    fireEvent.keyDown(window, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(document.activeElement).toBe(chip);
+
+    // Activating a non-dialog item (Copy path) also returns focus to the inline chip link.
+    fireEvent.contextMenu(chip, { clientX: 100, clientY: 120 });
+    const copyMenu = await screen.findByRole("menu", { name: `File actions for ${reference}` });
+    const copyItem = within(copyMenu).getByRole("menuitem", { name: "Copy path" });
+    copyItem.focus();
+    fireEvent.click(copyItem);
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    await waitFor(() => expect(copyText).toHaveBeenCalledWith(path));
+    expect(document.activeElement).toBe(chip);
+  });
+
+  it("does not re-bind FileLinkContextMenu global listeners across streaming renders", async () => {
+    const addWindowListener = vi.spyOn(window, "addEventListener");
+    const addDocListener = vi.spyOn(document, "addEventListener");
+    try {
+      const readMarkdownFile = vi.fn(async () => ({ path: "/repo/src/main.ts", content: "export {};\n" }));
+      const view = render(
+        <ThreadMarkdown
+          applications={applications}
+          desktopApi={{ readMarkdownFile, openApplication: vi.fn(async () => ({ opened: true as const })) }}
+          text="See [main.ts](/repo/src/main.ts)."
+        />,
+      );
+
+      fireEvent.contextMenu(screen.getByRole("link", { name: "main.ts" }), { clientX: 50, clientY: 60 });
+      await screen.findByRole("menu", { name: "File actions for main.ts" });
+
+      addWindowListener.mockClear();
+      addDocListener.mockClear();
+
+      view.rerender(
+        <ThreadMarkdown
+          applications={applications}
+          desktopApi={{ readMarkdownFile, openApplication: vi.fn(async () => ({ opened: true as const })) }}
+          text="See [main.ts](/repo/src/main.ts). More streamed text."
+        />,
+      );
+
+      const windowEvents = addWindowListener.mock.calls.map(([type]) => type);
+      const docEvents = addDocListener.mock.calls.map(([type]) => type);
+      expect(windowEvents.filter((type) => type === "resize" || type === "scroll")).toEqual([]);
+      expect(docEvents.filter((type) => type === "pointerdown")).toEqual([]);
+    } finally {
+      addWindowListener.mockRestore();
+      addDocListener.mockRestore();
+    }
   });
 
   it.each([".env.local", "repaired.app", "unknown.custom"])("opens resolved non-previewable %s with the OS default and renders no inline editor badge", async (name) => {
