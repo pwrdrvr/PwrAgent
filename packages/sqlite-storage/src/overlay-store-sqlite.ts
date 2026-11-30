@@ -9263,11 +9263,16 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
     return reset();
   }
 
-  async hasDispatchedPrAutoFixFingerprint(params: { prKey: string; fingerprint: string }): Promise<boolean> {
+  async hasDispatchedOrCancelledPrAutoFixFingerprint(params: {
+    prKey: string;
+    fingerprint: string;
+    includeCancelled: boolean;
+  }): Promise<boolean> {
     return this.stateDb.raw.prepare(
       `SELECT 1 FROM pr_auto_dispatch_claims
-       WHERE pr_key = ? AND fingerprint = ? AND status = 'dispatched'`,
-    ).get(params.prKey, params.fingerprint) !== undefined;
+       WHERE pr_key = ? AND fingerprint = ?
+         AND (status = 'dispatched' OR (status = 'cancelled' AND ? = 1))`,
+    ).get(params.prKey, params.fingerprint, params.includeCancelled ? 1 : 0) !== undefined;
   }
 
   async scheduleThreadPrAutoDispatch(params: {
@@ -14902,7 +14907,7 @@ export type OverlayStoreLike = Pick<
   | "getPrAutoDispatchCandidateWinner"
   | "listPrAutoDispatchCandidates"
   | "resetThreadPrAutoDispatchForOperator"
-  | "hasDispatchedPrAutoFixFingerprint"
+  | "hasDispatchedOrCancelledPrAutoFixFingerprint"
   | "scheduleThreadPrAutoDispatch"
   | "beginThreadPrAutoDispatch"
   | "getPrAutoDispatchBudgetStatus"
