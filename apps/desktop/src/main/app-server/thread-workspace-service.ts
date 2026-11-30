@@ -526,27 +526,78 @@ export class ThreadWorkspaceService {
       // worktree, or a retargeted symlink changes which checkout it is in.
       const checkout = await this.resolveCheckoutIdentity(cwd);
       this.threadCheckouts.set(key, { ...request, checkout });
-      if (this.checkoutReservations.has(checkout)) {
-        return { ok: false, reason: "busy", message: THREAD_GIT_CHECKOUT_BUSY_MESSAGE };
+      const reservation = await this.reserveCheckouts(key, [checkout]);
+      if ("refused" in reservation) {
+        return reservation.occupant === key
+          ? busy
+          : { ok: false, reason: "busy", message: THREAD_GIT_CHECKOUT_BUSY_MESSAGE };
       }
-      // Reserve before looking for turns: a start that arrives from here on
-      // waits at admission, and every start before it is still busy below.
-      const released = Promise.withResolvers<void>();
-      this.checkoutReservations.set(checkout, { released: released.promise });
       try {
-        const occupant = await this.checkoutOccupant(checkout);
-        if (occupant === key) return busy;
-        if (occupant) return { ok: false, reason: "busy", message: THREAD_GIT_CHECKOUT_BUSY_MESSAGE };
         return await work(cwd);
       } finally {
-        this.checkoutReservations.delete(checkout);
-        released.resolve();
-        // Queued sends in the other threads sharing the checkout waited on it.
-        for (const [threadKey, entry] of this.threadCheckouts) {
-          if (threadKey !== key && entry.checkout === checkout) threadTurnQueue.scheduleThreadDrain(entry);
-        }
+        reservation.release();
       }
     });
+  }
+
+  /**
+   * Reserves the checkouts a workspace move reads and writes, as a Git
+   * action reserves its own: refuses while another Git action or move holds
+   * one, or another thread's turn runs, starts or dispatches in one, and
+   * holds other threads' starts there until the release. The moving
+   * thread's own turn is checked by the move's per-thread rules.
+   */
+  private async reserveMoveCheckouts(
+    request: { backend: AppServerBackendKind; threadId: string },
+    paths: ReadonlyArray<string | undefined>,
+  ): Promise<() => void> {
+    const key = buildThreadIdentityKey(request.backend, request.threadId);
+    const checkouts = await Promise.all(paths
+      .map((value) => value?.trim())
+      .filter((value): value is string => Boolean(value))
+      .map(async (value) => await this.resolveCheckoutIdentity(value)));
+    const reservation = await this.reserveCheckouts(key, checkouts, key);
+    if ("refused" in reservation) throw new Error(THREAD_GIT_CHECKOUT_BUSY_MESSAGE);
+    return reservation.release;
+  }
+
+  /**
+   * Holds `checkouts` for Git work by the thread `key`, or says why not:
+   * another Git action or move holds one, or a thread's turn runs, starts or
+   * dispatches in one (`occupant`, unless it is `ignore`). Reserving comes
+   * before the scan for turns, so a start that arrives from then on waits at
+   * admission and every start before it is still busy in the scan.
+   */
+  private async reserveCheckouts(
+    key: string,
+    checkouts: readonly string[],
+    ignore?: string,
+  ): Promise<{ release: () => void } | { refused: true; occupant?: string }> {
+    const held = [...new Set(checkouts)];
+    if (held.some((checkout) => this.checkoutReservations.has(checkout))) return { refused: true };
+    const released = Promise.withResolvers<void>();
+    for (const checkout of held) this.checkoutReservations.set(checkout, { released: released.promise });
+    const release = () => {
+      for (const checkout of held) this.checkoutReservations.delete(checkout);
+      released.resolve();
+      // Queued sends in the other threads sharing these checkouts waited on them.
+      for (const [threadKey, entry] of this.threadCheckouts) {
+        if (threadKey !== key && held.includes(entry.checkout)) this.host().threadTurnQueue.scheduleThreadDrain(entry);
+      }
+    };
+    try {
+      for (const checkout of held) {
+        const occupant = await this.checkoutOccupant(checkout, ignore);
+        if (occupant) {
+          release();
+          return { refused: true, occupant };
+        }
+      }
+    } catch (error) {
+      release();
+      throw error;
+    }
+    return { release };
   }
 
   /**
@@ -611,7 +662,7 @@ export class ThreadWorkspaceService {
    * the provider reports, which covers turns that never passed admission.
    * A start waiting for this checkout's release is not running.
    */
-  private async checkoutOccupant(checkout: string): Promise<string | undefined> {
+  private async checkoutOccupant(checkout: string, ignore?: string): Promise<string | undefined> {
     const host = this.host();
     const candidates = new Map(this.admittedTurnThreads);
     for (const turnKey of this.context.turnState.registeredTurnKeys()) {
@@ -622,6 +673,7 @@ export class ThreadWorkspaceService {
       candidates.set(buildThreadIdentityKey("codex", threadId), { backend: "codex", threadId });
     }
     for (const [threadKey, identity] of candidates) {
+      if (threadKey === ignore) continue;
       const busy = host.threadHasActiveTurn(identity.threadId, identity.backend)
         || host.threadStarts.hasPending(identity)
         || host.threadTurnQueue.hasDispatchInFlight(identity);
@@ -785,9 +837,18 @@ export class ThreadWorkspaceService {
       sourceBranch: request.sourceBranch ?? candidate.sourceBranch,
     });
     const paths = [sourcePath, request.targetPath].filter((value): value is string => Boolean(value));
-    const result = mayChangeSource
-      ? await this.threadArchiveCoordinator.withArchiveWorkspaceWriteKey(paths, handoff)
-      : await this.threadArchiveCoordinator.withArchiveWorkspaceWrite(paths, handoff);
+    // Git reads and writes the source checkout (carrying its changes, or
+    // removing a worktree) and the destination when it exists; other threads
+    // can share either one.
+    const releaseCheckouts = await this.reserveMoveCheckouts(request, paths);
+    let result: Awaited<ReturnType<typeof handoff>>;
+    try {
+      result = mayChangeSource
+        ? await this.threadArchiveCoordinator.withArchiveWorkspaceWriteKey(paths, handoff)
+        : await this.threadArchiveCoordinator.withArchiveWorkspaceWrite(paths, handoff);
+    } finally {
+      releaseCheckouts();
+    }
     // A fresh start leaves the previous worktree on disk, and its changes may
     // not be this thread's. Keep a worktree this thread owns tracked, so
     // archiving the thread still checkpoints and removes it.
@@ -917,7 +978,13 @@ export class ThreadWorkspaceService {
       if (!missing) {
         throw new Error("This thread's worktree folder exists again. Reopen the thread to continue.");
       }
-      return await this.recreateResolvedWorktree(request, missing);
+      // Another thread can name the same missing folder.
+      const releaseCheckouts = await this.reserveMoveCheckouts(request, [request.worktreePath]);
+      try {
+        return await this.recreateResolvedWorktree(request, missing);
+      } finally {
+        releaseCheckouts();
+      }
     }));
   }
 
@@ -1016,36 +1083,43 @@ export class ThreadWorkspaceService {
       const warnings: string[] = [];
       let archivedWorktree: MoveThreadToMainCheckoutResponse["archivedWorktree"];
       let keptWorktree: MoveThreadToMainCheckoutResponse["keptWorktree"];
-      const worktreeStatus = await checkWorktreeDirectory(worktreePath);
-      if (worktreeStatus === "available") {
-        if (directory.worktreeOwnership === "external") {
-          warnings.push("The worktree was created outside PwrAgent, so it was left on disk.");
-        } else {
-          try {
-            archivedWorktree = await this.host().worktreeArchiveService.archive({
-              backend: request.backend,
-              threadId: request.threadId,
-              repositoryPath,
-              worktreePath,
-              ...(request.approvedLockReason !== undefined ? { approvedLockReason: request.approvedLockReason } : {}),
-            });
-          } catch (error) {
-            // Someone else's lock keeps the worktree; the thread still moves.
-            // The archive refuses before it writes anything.
-            if (!(error instanceof WorktreeLockedError)) throw error;
-            keptWorktree = { reason: "worktree-locked", worktreePath, lockReason: error.lockReason };
+      // Archiving writes the worktree, which other threads can share. The
+      // main checkout's working tree is only read.
+      const releaseCheckouts = await this.reserveMoveCheckouts(request, [worktreePath]);
+      try {
+        const worktreeStatus = await checkWorktreeDirectory(worktreePath);
+        if (worktreeStatus === "available") {
+          if (directory.worktreeOwnership === "external") {
+            warnings.push("The worktree was created outside PwrAgent, so it was left on disk.");
+          } else {
+            try {
+              archivedWorktree = await this.host().worktreeArchiveService.archive({
+                backend: request.backend,
+                threadId: request.threadId,
+                repositoryPath,
+                worktreePath,
+                ...(request.approvedLockReason !== undefined ? { approvedLockReason: request.approvedLockReason } : {}),
+              });
+            } catch (error) {
+              // Someone else's lock keeps the worktree; the thread still moves.
+              // The archive refuses before it writes anything.
+              if (!(error instanceof WorktreeLockedError)) throw error;
+              keptWorktree = { reason: "worktree-locked", worktreePath, lockReason: error.lockReason };
+            }
           }
+        } else if (worktreeStatus === "missing") {
+          // Git's record of a deleted folder keeps its branch checked out.
+          await this.host().worktreeRecoveryService.releaseMissingWorktree({ repositoryPath, worktreePath })
+            .catch((error: unknown) => {
+              warnings.push(error instanceof Error ? error.message : String(error));
+            });
+        } else if (worktreeStatus === "not-directory") {
+          warnings.push("A file blocks the worktree path and was left in place.");
+        } else {
+          throw new Error(`Could not check the thread's worktree. Try again when it is accessible: ${worktreePath}`);
         }
-      } else if (worktreeStatus === "missing") {
-        // Git's record of a deleted folder keeps its branch checked out.
-        await this.host().worktreeRecoveryService.releaseMissingWorktree({ repositoryPath, worktreePath })
-          .catch((error: unknown) => {
-            warnings.push(error instanceof Error ? error.message : String(error));
-          });
-      } else if (worktreeStatus === "not-directory") {
-        warnings.push("A file blocks the worktree path and was left in place.");
-      } else {
-        throw new Error(`Could not check the thread's worktree. Try again when it is accessible: ${worktreePath}`);
+      } finally {
+        releaseCheckouts();
       }
 
       const branch = await readCurrentGitBranch(repositoryPath).catch(() => undefined);
