@@ -369,7 +369,7 @@ function TranscriptCode(props: {
 
 function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
   const {
-    props: markdownProps,
+    desktopApi,
     inlineFiles,
     editorApplication,
     openLocalFileInEditor,
@@ -378,8 +378,8 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
   } = useContext(MarkdownRenderContext)!;
   const target = inlineFiles.get(props.text);
   if (target) {
-    const canPreview = Boolean(target.previewable && markdownProps.desktopApi?.readMarkdownFile);
-    const canOpenInEditor = Boolean(editorApplication && markdownProps.desktopApi?.openApplication);
+    const canPreview = Boolean(target.previewable && desktopApi?.readMarkdownFile);
+    const canOpenInEditor = Boolean(editorApplication && desktopApi?.openApplication);
     const viewerTarget: MarkdownViewerTarget = { ...target, label: props.text };
     return (
       <span
@@ -399,7 +399,7 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
           openFileLinkContextMenu(event, viewerTarget, canPreview);
         }}
       >
-        {canPreview || markdownProps.desktopApi?.openPath ? (
+        {canPreview || desktopApi?.openPath ? (
           // A resolved file is actionable; unresolved inline code still copies.
           // The chip previews or opens, so the path copies from its own button.
           <>
@@ -410,7 +410,7 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
                 path: target.path,
                 canPreview,
                 editorName: canOpenInEditor ? editorApplication?.name : undefined,
-                platform: markdownProps.desktopApi?.platform,
+                platform: desktopApi?.platform,
               })}
               onClick={(event) => {
                 event.preventDefault();
@@ -420,7 +420,7 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
                 if (canPreview) {
                   viewLocalFile(viewerTarget);
                 } else {
-                  openLocalFileWithOsDefault(markdownProps.desktopApi, target.path);
+                  openLocalFileWithOsDefault(desktopApi, target.path);
                 }
               }}
             >
@@ -434,7 +434,7 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
             <TranscriptCopyButton
               className="thread-markdown__file-copy"
               copiedLabel="Copied path"
-              desktopApi={markdownProps.desktopApi}
+              desktopApi={desktopApi}
               label={`Copy path ${tildifyPath(target.path)}`}
               text={target.path}
             />
@@ -444,7 +444,7 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
             as="span"
             className="transcript-message__inline-code transcript-copy-button--inline"
             copiedLabel="Copied inline code"
-            desktopApi={markdownProps.desktopApi}
+            desktopApi={desktopApi}
             dir="ltr"
             label="Copy inline code"
             text={props.text}
@@ -461,7 +461,7 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
       as="span"
       className="transcript-message__inline-code transcript-copy-button--inline"
       copiedLabel="Copied inline code"
-      desktopApi={markdownProps.desktopApi}
+      desktopApi={desktopApi}
       dir="ltr"
       label="Copy inline code"
       text={props.text}
@@ -484,10 +484,20 @@ type MarkdownViewerTarget = LocalFileTarget & {
 
 type SkillActionTarget = AppServerSkillSummary & LocalFileTarget;
 
-type MarkdownRenderState = {
-  props: ThreadMarkdownProps;
+type MarkdownSource = {
   markdownText: string;
   sourceMarkdownText: string;
+};
+
+// Every field is stable while only the message text changes, so a streaming
+// chunk does not re-render the consumers inside frozen incremental blocks.
+// Read the text through `readSource`: a frozen block's source prefix and node
+// positions never change, so what it read when it rendered stays correct.
+type MarkdownRenderState = {
+  desktopApi: ThreadMarkdownProps["desktopApi"];
+  threadLinkSource: ThreadMarkdownProps["threadLinkSource"];
+  readSource: () => MarkdownSource;
+  openImage?: (image: AppServerThreadImagePart) => void;
   editorApplication?: EditorApplication;
   imagePartsByPath?: ReadonlyMap<string, AppServerThreadImagePart>;
   skillsByPath: Map<string, AppServerSkillSummary & { path: string }>;
@@ -555,8 +565,10 @@ function MarkdownFragmentAnchor(anchorProps: MarkdownAnchorProps & { href: strin
 
 function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: string }) {
   const {
-    props,
-    markdownText,
+    desktopApi,
+    threadLinkSource,
+    openImage,
+    readSource,
     editorApplication,
     imagePartsByPath,
     skillsByPath,
@@ -577,7 +589,7 @@ function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: strin
   );
   const skillPath = localTarget?.path;
   const label = extractTextContent(anchorProps.children).trim();
-  const source = sourceForNode(markdownText, anchorProps.node);
+  const source = sourceForNode(readSource().markdownText, anchorProps.node);
   const linkedImage = findMarkdownLinkedImagePart(
     imagePartsByPath,
     windowsMarkdownDestinationFromSource(source) ?? href,
@@ -601,7 +613,7 @@ function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: strin
     const threadLink = resolveThreadHref(
       href,
       threadLinks,
-      props.threadLinkSource,
+      threadLinkSource,
     );
     if (threadLink && threadLinks) {
       return (
@@ -634,14 +646,14 @@ function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: strin
     return <PullRequestLinkChip pr={pullRequest} />;
   }
 
-  if (linkedImage && props.onOpenImage) {
+  if (linkedImage && openImage) {
     return (
       <a
         className="transcript-message__link"
         href={linkedImage.url}
         onClick={(event) => {
           event.preventDefault();
-          props.onOpenImage?.(linkedImage);
+          openImage?.(linkedImage);
         }}
         title="Open image in PwrAgent"
       >
@@ -687,10 +699,10 @@ function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: strin
       <SkillChip
         editorName={editorApplication?.name}
         label={chipLabel || undefined}
-        onOpenInEditor={editorApplication && props.desktopApi?.openApplication
+        onOpenInEditor={editorApplication && desktopApi?.openApplication
           ? openSkillMarkdownInEditor
           : undefined}
-        onViewMarkdown={props.desktopApi?.readMarkdownFile
+        onViewMarkdown={desktopApi?.readMarkdownFile
           ? viewSkillMarkdown
           : undefined}
         showOrigin={isSharedSkillName(sharedSkillNames, skill.name)}
@@ -706,8 +718,8 @@ function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: strin
   }
 
   if (localTarget) {
-    const canPreview = isLocalPreviewFile && Boolean(props.desktopApi?.readMarkdownFile);
-    const canOpenInEditor = Boolean(editorApplication && props.desktopApi?.openApplication);
+    const canPreview = isLocalPreviewFile && Boolean(desktopApi?.readMarkdownFile);
+    const canOpenInEditor = Boolean(editorApplication && desktopApi?.openApplication);
     const targetLabel = label || fileNameFromPath(localTarget.path);
     return (
       <a
@@ -716,7 +728,7 @@ function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: strin
           path: localTarget.path,
           canPreview,
           editorName: canOpenInEditor ? editorApplication?.name : undefined,
-          platform: props.desktopApi?.platform,
+          platform: desktopApi?.platform,
         })}
         href={href || undefined}
         onClick={(event) => {
@@ -769,9 +781,9 @@ const markdownComponents: Components = {
     return <MarkdownExternalAnchor {...anchorProps} href={href} />;
   },
   blockquote: function MarkdownBlockquote(blockquoteProps) {
-    const { props, sourceMarkdownText } = useContext(MarkdownRenderContext)!;
+    const { desktopApi, readSource } = useContext(MarkdownRenderContext)!;
     const copyText = normalizeBlockquoteCopyText(
-      sourceForNode(sourceMarkdownText, blockquoteProps.node) ??
+      sourceForNode(readSource().sourceMarkdownText, blockquoteProps.node) ??
         extractTextContent(blockquoteProps.children)
     );
     const dir = resolveMarkdownContainerDirection(
@@ -790,7 +802,7 @@ const markdownComponents: Components = {
           <TranscriptCopyButton
             className="transcript-copy-button--section"
             copiedLabel="Copied quote"
-            desktopApi={props.desktopApi}
+            desktopApi={desktopApi}
             label="Copy quote"
             text={copyText}
           />
@@ -801,7 +813,7 @@ const markdownComponents: Components = {
   },
   code: function MarkdownCode(codeProps) {
     const {
-      props,
+      desktopApi,
       skillsByToken,
       editorApplication,
       openSkillMarkdownInEditor,
@@ -812,10 +824,10 @@ const markdownComponents: Components = {
       <TranscriptCode
         className={codeProps.className}
         editorName={editorApplication?.name}
-        onOpenSkillInEditor={editorApplication && props.desktopApi?.openApplication
+        onOpenSkillInEditor={editorApplication && desktopApi?.openApplication
           ? openSkillMarkdownInEditor
           : undefined}
-        onViewSkillMarkdown={props.desktopApi?.readMarkdownFile
+        onViewSkillMarkdown={desktopApi?.readMarkdownFile
           ? viewSkillMarkdown
           : undefined}
         skill={skill}
@@ -894,9 +906,9 @@ const markdownComponents: Components = {
     return <hr className="transcript-message__rule" />;
   },
   img: function MarkdownImage(imageProps) {
-    const { markdownText, imagePartsByPath } = useContext(MarkdownRenderContext)!;
+    const { readSource, imagePartsByPath } = useContext(MarkdownRenderContext)!;
     const altText = typeof imageProps.alt === "string" ? imageProps.alt : "";
-    const href = windowsMarkdownDestinationFromSource(sourceForNode(markdownText, imageProps.node))
+    const href = windowsMarkdownDestinationFromSource(sourceForNode(readSource().markdownText, imageProps.node))
       ?? (typeof imageProps.src === "string" ? imageProps.src : "");
 
     // The message's image strip owns previews and gallery navigation. Hide
@@ -969,7 +981,7 @@ const markdownComponents: Components = {
     // pipes, and TeX exactly as written; the rendered table is the fallback.
     const resolveTableMarkdown = useCallback(
       (tableElement: HTMLTableElement | null): string => {
-        const rawSource = sourceForNode(renderState.sourceMarkdownText, tableProps.node);
+        const rawSource = sourceForNode(renderState.readSource().sourceMarkdownText, tableProps.node);
         const fallbackMarkdown = tableElement
           ? serializeTableElementToMarkdown(tableElement)
           : "";
@@ -980,7 +992,7 @@ const markdownComponents: Components = {
         return baseMarkdown
           ? appendMarkdownReferenceDefinitions(
             baseMarkdown,
-            renderState.sourceMarkdownText,
+            renderState.readSource().sourceMarkdownText,
           )
           : "";
       },
@@ -997,7 +1009,7 @@ const markdownComponents: Components = {
           return;
         }
         const title = extractTableTitleFromMarkdown(
-          renderState.sourceMarkdownText,
+          renderState.readSource().sourceMarkdownText,
           nodeStartOffset(tableProps.node),
         );
         renderState.viewTable({
@@ -1402,10 +1414,31 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
     [props.imageParts],
   );
 
+  // Written during render so blocks rendered in this pass read this pass's
+  // text; the incremental parser keeps its lineage the same way.
+  const latestRef = useRef({
+    source: { markdownText, sourceMarkdownText },
+    onOpenImage: props.onOpenImage,
+  });
+  if (latestRef.current.source.markdownText !== markdownText
+    || latestRef.current.source.sourceMarkdownText !== sourceMarkdownText) {
+    latestRef.current.source = { markdownText, sourceMarkdownText };
+  }
+  latestRef.current.onOpenImage = props.onOpenImage;
+  const readSource = useCallback(() => latestRef.current.source, []);
+  const canOpenImage = Boolean(props.onOpenImage);
+  const openImage = useMemo(
+    () => canOpenImage
+      ? (image: AppServerThreadImagePart) => latestRef.current.onOpenImage?.(image)
+      : undefined,
+    [canOpenImage],
+  );
+
   const renderState = useMemo<MarkdownRenderState>(() => ({
-    props,
-    markdownText,
-    sourceMarkdownText,
+    desktopApi: props.desktopApi,
+    threadLinkSource: props.threadLinkSource,
+    readSource,
+    openImage,
     editorApplication,
     imagePartsByPath,
     skillsByPath,
@@ -1420,9 +1453,10 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
     openSkillMarkdownInEditor,
     viewSkillMarkdown,
   }), [
-    props,
-    markdownText,
-    sourceMarkdownText,
+    props.desktopApi,
+    props.threadLinkSource,
+    readSource,
+    openImage,
     editorApplication,
     imagePartsByPath,
     skillsByPath,
