@@ -311,10 +311,15 @@ The November 24, 2026 macOS captures of Antigravity (`agy acp --process-per-sess
 | `plan` | Sent `session/request_permission` (`kind: "execute"`, `run_command`). |
 | `auto` | Completed both commands with 0 permission requests. |
 
-Operator-requested managed reviews select native `auto` on the normal process
-and fall back through `acpSessionStartMode` if a session does not list it.
-Agent-requested reviews must confirm the caller's mode before sending a prompt.
-An Antigravity reviewer for another provider's agent starts in Default.
+Every managed review, whether the operator or an agent requested it, selects
+native `auto` on the normal process and falls back through
+`acpSessionStartMode` if a session does not list it. A review declines every
+permission request, so in `default` or `plan` it could not run Git at all.
+`auto` with every request declined matches a Codex review, which pins its
+approval policy to never inside the sandbox. A reviewer whose session falls
+back below `auto` is told that shell commands are unavailable. An
+agent-requested review gets Full Access only when the calling agent held
+confirmed Full Access when it called `start_review`.
 The hidden session's applied mode stays local to that session.
 
 Raw captures are under the ignored
