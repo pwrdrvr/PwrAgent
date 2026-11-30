@@ -279,4 +279,139 @@ describe("createOwnerFactoryAutopilot", () => {
       error: "Simulated async side-effect error",
     });
   });
+
+  it("handles semi-auto walkthrough commands: sibling thread snooze, close & settle, message/review dispatch, client auto-merge, and live spend hydration", async () => {
+    const { store } = await createTempDb();
+    let clock = 1_790_000_000_000;
+    const projectKey = "directory:/example/aster";
+    const head1 = "1".repeat(40);
+    const base1 = "9".repeat(40);
+    const pr10Url = "https://github.com/northwind-labs/Aster/pull/10";
+    const pr11Url = "https://github.com/northwind-labs/Aster/pull/11";
+    const sharedThreadRef = buildThreadUrl({ threadId: "thr-shared", backend: "codex" });
+
+    const snoozeThread = vi.fn(async () => {});
+    const closePrAndSettle = vi.fn(async () => ({ closed: true, settled: true }));
+    const dispatchThreadMessage = vi.fn(async () => ({ turnStatus: "started" as const, reviewStatus: "scheduled" as const }));
+    const onClientMergeCandidate = vi.fn(async () => {});
+    const readRunSpendUsd = vi.fn(() => 2.75);
+
+    const runtime = createOwnerFactoryAutopilot({
+      store,
+      leaseHeld: () => true,
+      resolveProjectDir: async () => "/example/aster",
+      policyReader: {
+        readDefaultBranchPolicy: async () => ({
+          policy: {
+            source: { ref: "refs/remotes/origin/main", commitOid: base1, path: ".pwragent/factory.toml", found: true },
+            autopilot: { mode: "semi_auto", dailySpendUsd: 30, maxConcurrentRuns: 3 },
+            intake: { label: "factory", redMain: true },
+            triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
+            verify: { commands: [], uiPaths: [] },
+            review: { maxRounds: 3, laterRounds: "new_diff" },
+            seats: { byBand: { low: 0, medium: 1, high: 2 }, alwaysHuman: ["AGENTS.md"], agentApprovalCounts: false },
+          },
+          warnings: [],
+        }),
+      },
+      resolveLinkedThreads: () => ({
+        "https://github.com/northwind-labs/aster/pull/10": {
+          backend: "codex",
+          threadId: "thr-shared",
+          threadRef: sharedThreadRef,
+          title: "Shared thread",
+          running: false,
+          openPrCount: 2,
+          canCloseAndSettle: false,
+        },
+        "https://github.com/northwind-labs/aster/pull/11": {
+          backend: "codex",
+          threadId: "thr-shared",
+          threadRef: sharedThreadRef,
+          title: "Shared thread",
+          running: false,
+          openPrCount: 2,
+          canCloseAndSettle: false,
+        },
+      }),
+      readRunSpendUsd,
+      snoozeThread,
+      closePrAndSettle,
+      dispatchThreadMessage,
+      onClientMergeCandidate,
+      now: () => ++clock,
+    });
+
+    await runtime.command({
+      action: "sync_inventory",
+      projectKey,
+      repository: "northwind-labs/Aster",
+      repositoryId: "repo-A",
+      pullRequests: [
+        { prNumber: 10, title: "PR 10", url: pr10Url, headOid: head1, baseOid: base1, lifecycle: "open", checksState: "passed", mergeableState: "clean" },
+        { prNumber: 11, title: "PR 11", url: pr11Url, headOid: head1, baseOid: base1, lifecycle: "open", checksState: "pending", mergeableState: "clean" },
+      ],
+    });
+
+    // Snoozing PR 10 snoozes the shared thread AND sibling PR 11 together.
+    const snoozeUntil = clock + 7_200_000;
+    const afterSnooze = await runtime.command({
+      action: "snooze_run",
+      projectKey,
+      prNumber: 10,
+      prUrl: pr10Url,
+      snoozedUntil: snoozeUntil,
+    }) as FactoryAutopilotProjectSnapshot;
+    expect(snoozeThread).toHaveBeenCalledWith({ threadRef: sharedThreadRef, snoozedUntil: snoozeUntil });
+    expect(afterSnooze.runs.find((r) => r.prNumber === 10)?.snoozedUntil).toBe(snoozeUntil);
+    expect(afterSnooze.runs.find((r) => r.prNumber === 11)?.snoozedUntil).toBe(snoozeUntil);
+    expect(afterSnooze.runs.find((r) => r.prNumber === 10)?.spendUsd).toBe(2.75);
+
+    // Queue & cancel client-side auto-merge.
+    const pr10Run = afterSnooze.runs.find((r) => r.prNumber === 10)!;
+    const queued = await runtime.command({
+      action: "queue_client_auto_merge",
+      projectKey,
+      runId: pr10Run.id,
+      prNumber: 10,
+      prUrl: pr10Url,
+      headOid: head1,
+    }) as FactoryAutopilotProjectSnapshot;
+    expect(queued.runs.find((r) => r.id === pr10Run.id)?.clientMergeQueue?.status).toBe("waiting");
+    expect(onClientMergeCandidate).toHaveBeenCalledTimes(1);
+
+    const cancelled = await runtime.command({
+      action: "cancel_client_auto_merge",
+      projectKey,
+      runId: pr10Run.id,
+    }) as FactoryAutopilotProjectSnapshot;
+    expect(cancelled.runs.find((r) => r.id === pr10Run.id)?.clientMergeQueue?.status).toBe("cancelled");
+
+    // Dispatch thread message + review timing.
+    await runtime.command({
+      action: "dispatch_thread_message",
+      projectKey,
+      prNumber: 10,
+      threadRef: sharedThreadRef,
+      message: "Rebase onto main.",
+      reviewTiming: "after_message",
+    });
+    expect(dispatchThreadMessage).toHaveBeenCalledWith({
+      threadRef: sharedThreadRef,
+      message: "Rebase onto main.",
+      reviewTiming: "after_message",
+    });
+
+    // Close PR marks run closed.
+    const closed = await runtime.command({
+      action: "close_pr_and_settle",
+      projectKey,
+      runId: pr10Run.id,
+      prNumber: 10,
+      prUrl: pr10Url,
+      settleThread: true,
+    }) as FactoryAutopilotProjectSnapshot;
+    expect(closePrAndSettle).toHaveBeenCalledTimes(1);
+    expect(closed.runs.find((r) => r.id === pr10Run.id)?.prLifecycle).toBe("closed");
+  });
 });

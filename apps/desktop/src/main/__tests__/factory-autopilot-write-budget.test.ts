@@ -514,3 +514,86 @@ it("keeps Factory Autopilot Slice 6 post-merge and revert watch writes bounded",
     writes,
   });
 });
+
+it("keeps Factory Autopilot semi-auto walkthrough actions bounded with zero writes on duplicate snooze, queue, or spend", async () => {
+  const prevEnv = process.env[SQLITE_WRITE_METRICS_ENV];
+  process.env[SQLITE_WRITE_METRICS_ENV] = "1";
+  const dir = await mkdtemp(path.join(tmpdir(), "pwragent-autopilot-semi-auto-budget-"));
+  const db = StateDb.open(path.join(dir, "state.db"));
+  cleanups.push(async () => {
+    if (prevEnv === undefined) delete process.env[SQLITE_WRITE_METRICS_ENV];
+    else process.env[SQLITE_WRITE_METRICS_ENV] = prevEnv;
+    db.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const store = new SqliteFactoryAutopilotStore(db);
+  let clock = 1_790_000_000_000;
+  const engine = new FactoryAutopilotEngine(store, { now: () => ++clock });
+  const basePolicy = defaultFactoryPolicy({
+    ref: "refs/remotes/origin/main",
+    commitOid: "a".repeat(40),
+    found: true,
+  });
+  const policy = { ...basePolicy, autopilot: { ...basePolicy.autopilot, mode: "semi_auto" as const } };
+  const projectKey = "directory:/example/aster";
+  const head1 = "1".repeat(40);
+  const baseOid = "9".repeat(40);
+
+  const attached = engine.attachOrUpdateManualPr({
+    projectKey,
+    repository: "northwind-labs/Aster",
+    repositoryId: "repo-A",
+    prNumber: 650,
+    title: "Semi-auto walkthrough budget",
+    url: "https://github.com/northwind-labs/Aster/pull/650",
+    policy,
+    headOid: head1,
+    baseOid,
+    draft: false,
+    firstParty: true,
+    lifecycle: "open",
+    mergeableState: "clean",
+    checksState: "pending",
+  });
+
+  const snoozeUntil = clock + 7_200_000;
+  const { writes } = await measureSqliteWrites(() => {
+    // 1. Snooze run -> 1 commit; duplicate same snooze timestamp -> 0 commits.
+    engine.applyEvent(projectKey, attached.run.id, { kind: "snooze_updated", snoozedUntil: snoozeUntil, at: ++clock });
+    engine.applyEvent(projectKey, attached.run.id, { kind: "snooze_updated", snoozedUntil: snoozeUntil, at: ++clock });
+
+    // 2. Arm client-side auto-merge -> 1 commit; re-arming same head -> 0 commits.
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "client_merge_queued",
+      prNumber: 650,
+      prUrl: "https://github.com/northwind-labs/Aster/pull/650",
+      headOid: head1,
+      armedBy: "operator",
+      at: ++clock,
+    });
+    engine.applyEvent(projectKey, attached.run.id, {
+      kind: "client_merge_queued",
+      prNumber: 650,
+      prUrl: "https://github.com/northwind-labs/Aster/pull/650",
+      headOid: head1,
+      armedBy: "operator",
+      at: ++clock,
+    });
+
+    // 3. Cancel client-side auto-merge -> 1 commit; duplicate cancel -> 0 commits.
+    engine.applyEvent(projectKey, attached.run.id, { kind: "client_merge_cancelled", reason: "Cancelled by operator", at: ++clock });
+    engine.applyEvent(projectKey, attached.run.id, { kind: "client_merge_cancelled", reason: "Cancelled by operator", at: ++clock });
+
+    // 4. Sync finalized thread spend -> 1 commit; unchanged spend poll -> 0 commits.
+    engine.applyEvent(projectKey, attached.run.id, { kind: "spend_recorded", totalSpendUsd: 1.85, at: ++clock });
+    engine.applyEvent(projectKey, attached.run.id, { kind: "spend_recorded", totalSpendUsd: 1.85, at: ++clock });
+  });
+
+  expect(writes.commits).toBe(4);
+  expectSqliteWriteBudget({
+    scenario: "factory-autopilot-semi-auto-walkthrough",
+    note: "One commit each for snooze, arming client auto-merge, cancelling client auto-merge, and spend increase; zero commits on repeated unchanged polls or duplicate commands.",
+    writes,
+  });
+});
