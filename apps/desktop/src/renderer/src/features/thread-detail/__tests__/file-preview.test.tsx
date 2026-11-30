@@ -2,6 +2,7 @@ import "@testing-library/jest-dom/vitest";
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { FilePreviewBody, FilePreviewCopyButton } from "../FilePreview";
+import { ensureSyntaxLanguage, getCachedSyntaxHighlight } from "../syntax-highlight";
 
 function shownText(container: HTMLElement): string {
   return [...container.querySelectorAll(".file-preview__text")]
@@ -253,6 +254,43 @@ describe("file preview", () => {
       expect(container.querySelector('.file-preview__text span[style*="color"]')).not.toBeNull();
     });
     expect(shownText(container)).toBe(content.replace(/\n$/, ""));
+  });
+
+  it("highlights and caches synchronously when switching between two files of the same language", async () => {
+    await ensureSyntaxLanguage("typescript");
+    const fileA = "export const alpha: number = 1;\n";
+    const fileB = "export const beta: string = 'hello';\n";
+    const { container, rerender } = render(
+      <FilePreviewBody
+        content={fileA}
+        filePath="/repo/src/alpha.ts"
+        kind="code"
+      />,
+    );
+    expect(getCachedSyntaxHighlight(fileA.trimEnd(), "typescript")).toBeDefined();
+
+    rerender(
+      <FilePreviewBody
+        content={fileB}
+        filePath="/repo/src/beta.ts"
+        kind="code"
+      />,
+    );
+    expect(getCachedSyntaxHighlight(fileB.trimEnd(), "typescript")).toBeDefined();
+    expect(container.querySelector('.file-preview__text span[style*="color"]')).not.toBeNull();
+  });
+
+  it("ignores non-integer target line numbers instead of selecting arbitrary lines", () => {
+    const { container } = render(
+      <FilePreviewBody
+        content={"a\nb\nc"}
+        filePath="/repo/src/example.ts"
+        kind="code"
+        targetLine={1.5}
+        targetEndLine={2.5}
+      />,
+    );
+    expect(container.querySelectorAll('[data-state="target"]')).toHaveLength(0);
   });
 
   it.each([

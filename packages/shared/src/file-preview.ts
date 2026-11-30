@@ -199,20 +199,53 @@ function ownLookup<T>(record: Readonly<Record<string, T>>, key: string): T | und
   return Object.prototype.hasOwnProperty.call(record, key) ? record[key] : undefined;
 }
 
+function normalizePreviewPathSegments(rawSegments: readonly string[]): string[] {
+  const normalized: string[] = [];
+  for (let index = 0; index < rawSegments.length; index += 1) {
+    const segment = rawSegments[index]!;
+    if (!segment || segment === ".") {
+      continue;
+    }
+    if (segment === "..") {
+      if (normalized.length > 0 && normalized[normalized.length - 1] !== "..") {
+        // Preserve Windows drive prefixes such as `C:`.
+        const previous = normalized[normalized.length - 1]!;
+        if (!(normalized.length === 1 && /^[a-z]:$/i.test(previous))) {
+          normalized.pop();
+        }
+      } else {
+        normalized.push("..");
+      }
+      continue;
+    }
+    normalized.push(segment);
+  }
+  return normalized;
+}
+
 export function filePreviewKind(filePath: string): FilePreviewKind | undefined {
   if (!filePath || filePath.includes("\0") || /[\\/]$/.test(filePath)) {
     return undefined;
   }
-  const segments = filePath.split(/[\\/]/);
-  const rawBaseName = segments[segments.length - 1] ?? "";
+  const rawSegments = filePath.split(/[\\/]/);
+  const rawBaseName = rawSegments[rawSegments.length - 1] ?? "";
   if (!rawBaseName || rawBaseName === "." || rawBaseName === "..") {
     return undefined;
   }
-  const baseName = rawBaseName.toLowerCase();
+  const normalizedSegments = normalizePreviewPathSegments(rawSegments);
+  const normalizedBaseName = normalizedSegments[normalizedSegments.length - 1] ?? "";
+  if (!normalizedBaseName || normalizedBaseName === "." || normalizedBaseName === "..") {
+    return undefined;
+  }
+  const baseName = normalizedBaseName.toLowerCase();
 
   // Security denylist runs unconditionally before any allowlist lookup so no
-  // extension, basename, or casing can make a secret or Codex session log previewable.
-  if (isCodexSessionLogPath(filePath) || isDeniedSecretPath(segments, baseName)) {
+  // extension, basename, casing, traversal segment, or Windows ADS stream can
+  // make a secret or Codex session log previewable.
+  if (
+    isCodexSessionLogPath(filePath, normalizedSegments)
+    || isDeniedSecretPath(rawSegments, normalizedSegments, baseName)
+  ) {
     return undefined;
   }
 
@@ -237,44 +270,98 @@ export function filePreviewKind(filePath: string): FilePreviewKind | undefined {
   return undefined;
 }
 
-function isDeniedSecretPath(segments: readonly string[], baseName: string): boolean {
-  for (let index = 0; index < segments.length - 1; index += 1) {
-    if (DENIED_SECRET_DIRECTORIES.has(segments[index]!.toLowerCase())) {
-      return true;
-    }
+function isDeniedSecretBaseName(candidate: string): boolean {
+  if (!candidate) {
+    return false;
   }
   if (
-    baseName.startsWith(".env")
-    || baseName.endsWith(".env")
-    || baseName.includes(".env.")
+    candidate.startsWith(".env")
+    || candidate.endsWith(".env")
+    || candidate.includes(".env.")
   ) {
     return true;
   }
-  if (DENIED_SECRET_FILE_NAMES.has(baseName)) {
+  if (DENIED_SECRET_FILE_NAMES.has(candidate)) {
     return true;
   }
-  if (/^id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?(?:\.|$)/i.test(baseName)) {
+  if (/^id_(?:rsa|dsa|ecdsa|ed25519)(?:_sk)?(?:\.|$)/i.test(candidate)) {
     return true;
   }
-  const dotIndex = baseName.lastIndexOf(".");
-  if (dotIndex > 0 && dotIndex < baseName.length - 1) {
-    const extension = baseName.slice(dotIndex + 1);
+  const dotIndex = candidate.lastIndexOf(".");
+  if (dotIndex > 0 && dotIndex < candidate.length - 1) {
+    const extension = candidate.slice(dotIndex + 1);
     if (DENIED_SECRET_EXTENSIONS.has(extension)) {
       return true;
     }
   }
-  if (/(?:^|\.)(?:pem|p12|pfx|jks|keystore|p8|ppk|kdbx)\./i.test(baseName)) {
+  if (/\.(?:pem|key|p12|pfx|jks|keystore|p8|ppk|kdbx|age|gpg|asc|ovpn|tfvars)\./i.test(candidate)) {
     return true;
   }
   return false;
 }
 
-function isCodexSessionLogPath(filePath: string): boolean {
+function isDeniedSecretPath(
+  rawSegments: readonly string[],
+  normalizedSegments: readonly string[],
+  baseName: string,
+): boolean {
+  for (let index = 0; index < rawSegments.length - 1; index += 1) {
+    if (DENIED_SECRET_DIRECTORIES.has(rawSegments[index]!.toLowerCase())) {
+      return true;
+    }
+  }
+  for (let index = 0; index < normalizedSegments.length - 1; index += 1) {
+    if (DENIED_SECRET_DIRECTORIES.has(normalizedSegments[index]!.toLowerCase())) {
+      return true;
+    }
+  }
+  if (isDeniedSecretBaseName(baseName)) {
+    return true;
+  }
+  // Guard Windows NTFS Alternate Data Streams such as `credentials.json:fake.ts`
+  // or `server.key:fake.ts` by checking the host filename before `:`.
+  const colonIndex = baseName.indexOf(":");
+  if (colonIndex > 0 && isDeniedSecretBaseName(baseName.slice(0, colonIndex))) {
+    return true;
+  }
+  return false;
+}
+
+function isCodexSessionLogPath(
+  filePath: string,
+  normalizedSegments: readonly string[],
+): boolean {
   // Codex worktrees also live under ~/.codex, so match its session folders,
   // credential folder, and the files at its root (history.jsonl,
-  // session_index.jsonl, auth.json, .credentials.json).
-  return /(?:^|[\\/])\.codex[\\/](?:(?:archived_)?sessions[\\/]|secrets[\\/]|[^\\/]+$)/i.test(filePath)
-    || /(?:^|[\\/])rollout-[^\\/]*$/i.test(filePath);
+  // session_index.jsonl, auth.json, .credentials.json). Check both raw and
+  // normalized segments so `.codex/./auth.json`, `.codex//auth.json`, and
+  // `.codex/worktrees/../auth.json` stay excluded.
+  if (
+    /(?:^|[\\/])\.codex[\\/](?:(?:archived_)?sessions[\\/]|secrets[\\/]|[^\\/]+$)/i.test(filePath)
+    || /(?:^|[\\/])rollout-[^\\/]*$/i.test(filePath)
+  ) {
+    return true;
+  }
+  const baseName = normalizedSegments[normalizedSegments.length - 1]?.toLowerCase() ?? "";
+  if (baseName.startsWith("rollout-")) {
+    return true;
+  }
+  for (let index = 0; index < normalizedSegments.length - 1; index += 1) {
+    if (normalizedSegments[index]!.toLowerCase() !== ".codex") {
+      continue;
+    }
+    const next = normalizedSegments[index + 1]?.toLowerCase();
+    const remaining = normalizedSegments.length - 1 - index;
+    if (
+      remaining === 1
+      || next === "sessions"
+      || next === "archived_sessions"
+      || next === "secrets"
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function isFilePreviewPath(filePath: string): boolean {

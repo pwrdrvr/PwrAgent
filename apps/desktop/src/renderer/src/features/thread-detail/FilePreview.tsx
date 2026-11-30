@@ -91,6 +91,7 @@ export const FilePreviewBody = memo(function FilePreviewBody(props: {
   }
   return (
     <CodeFilePreview
+      key={props.filePath}
       content={props.content}
       filePath={props.filePath}
       kind={props.kind}
@@ -135,12 +136,14 @@ function CodeFilePreview(props: {
     [lines, rawSyntaxLines],
   );
   // A formatted file no longer has the editor's line numbers.
-  const targetStartLine = !preview.formatted && lines && props.targetLine
+  const targetStartLine = !preview.formatted && lines
+    && typeof props.targetLine === "number" && Number.isInteger(props.targetLine)
     && props.targetLine >= 1 && props.targetLine <= lines.length
     ? props.targetLine
     : undefined;
   const targetEndLine = targetStartLine !== undefined && lines
-    ? (props.targetEndLine && props.targetEndLine >= targetStartLine
+    ? (typeof props.targetEndLine === "number" && Number.isInteger(props.targetEndLine)
+      && props.targetEndLine >= targetStartLine
       ? Math.min(props.targetEndLine, lines.length)
       : targetStartLine)
     : undefined;

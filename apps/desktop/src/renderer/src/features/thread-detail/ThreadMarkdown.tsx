@@ -17,7 +17,9 @@ import {
 } from "@pwragent/shared/contracts/settings";
 import {
   Children,
+  cloneElement,
   createContext,
+  Fragment,
   isValidElement,
   memo,
   useCallback,
@@ -29,6 +31,7 @@ import {
   type ClipboardEvent,
   type CSSProperties,
   type MouseEvent,
+  type ReactElement,
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
@@ -419,12 +422,12 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
                 }
               }}
             >
-              {/* The word joiner keeps the glyph on the line with the name. */}
-              <span aria-hidden="true">
-                <FileIcon className="thread-markdown__file-chip-icon" size={12} />
-                {"\u2060"}
-              </span>
-              <code className="thread-markdown__file-chip-code">{props.children}</code>
+              <code className="thread-markdown__file-chip-code">
+                {withLeadingFileIcon(
+                  <FileIcon className="thread-markdown__file-chip-icon" size={12} aria-hidden="true" />,
+                  props.children,
+                )}
+              </code>
             </a>
             <TranscriptCopyButton
               className="thread-markdown__file-copy"
@@ -724,9 +727,15 @@ function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: strin
         target="_blank"
       >
         {isLocalPreviewFile ? (
-          <FileIcon className="thread-markdown__file-link-icon" size={12} aria-hidden="true" />
-        ) : null}
-        {linkedChildren}
+          <MarkdownLinkContext.Provider value={true}>
+            {withLeadingFileIcon(
+              <FileIcon className="thread-markdown__file-link-icon" size={12} aria-hidden="true" />,
+              anchorProps.children,
+            )}
+          </MarkdownLinkContext.Provider>
+        ) : (
+          linkedChildren
+        )}
       </a>
     );
   }
@@ -1159,8 +1168,8 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
     useState<MarkdownViewerTarget>();
   const [tableViewerTarget, setTableViewerTarget] =
     useState<TableDocumentTarget>();
-  const [fileLinkMenu, setFileLinkMenu] =
-    useState<FileLinkMenuRequest>();
+  const [fileLinkMenuState, setFileLinkMenuState] =
+    useState<{ menu?: FileLinkMenuRequest; mounted: boolean }>({ mounted: false });
   const modalReturnFocusRef = useRef<HTMLElement | null>(null);
   const { files: inlineFiles, register: registerInlineFile } = useTranscriptFiles(props.desktopApi, props.fileViewerContext);
   const editorApplication = useMemo(
@@ -1296,7 +1305,12 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
   );
 
   const closeFileLinkMenu = useCallback((): void => {
-    setFileLinkMenu(undefined);
+    setFileLinkMenuState((current) => (current.menu ? { mounted: true } : current));
+  }, []);
+
+  const closeMarkdownViewer = useCallback((): void => {
+    setMarkdownViewerTarget(undefined);
+    modalReturnFocusRef.current = null;
   }, []);
 
   const viewLocalFile = useCallback((target: MarkdownViewerTarget): void => {
@@ -1321,12 +1335,15 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
       event.preventDefault();
       event.stopPropagation();
       const trigger = resolveFocusableContextMenuTrigger(event);
-      setFileLinkMenu({
-        target,
-        canPreview,
-        x: event.clientX,
-        y: event.clientY,
-        trigger,
+      setFileLinkMenuState({
+        mounted: true,
+        menu: {
+          target,
+          canPreview,
+          x: event.clientX,
+          y: event.clientY,
+          trigger,
+        },
       });
     },
     [],
@@ -1338,8 +1355,10 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
         return;
       }
 
+      modalReturnFocusRef.current = null;
       setMarkdownViewerTarget({
         column: skill.column,
+        endLine: skill.endLine,
         label: `$${skill.name}`,
         line: skill.line,
         path: skill.path,
@@ -1432,7 +1451,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
           desktopApi={props.desktopApi}
           editorApplication={editorApplication}
           fileViewerContext={props.fileViewerContext}
-          onClose={() => setMarkdownViewerTarget(undefined)}
+          onClose={closeMarkdownViewer}
           onOpenInEditor={openLocalFileInEditor}
           onOpenTarget={setMarkdownViewerTarget}
           returnFocus={modalReturnFocusRef}
@@ -1463,14 +1482,16 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
           target={tableViewerTarget}
         />
       ) : null}
-      <FileLinkContextMenu
-        desktopApi={props.desktopApi}
-        editorApplication={editorApplication}
-        menu={fileLinkMenu}
-        onClose={closeFileLinkMenu}
-        onOpenInEditor={openLocalFileInEditor}
-        onPreview={previewFileFromMenu}
-      />
+      {fileLinkMenuState.mounted ? (
+        <FileLinkContextMenu
+          desktopApi={props.desktopApi}
+          editorApplication={editorApplication}
+          menu={fileLinkMenuState.menu}
+          onClose={closeFileLinkMenu}
+          onOpenInEditor={openLocalFileInEditor}
+          onPreview={previewFileFromMenu}
+        />
+      ) : null}
     </div>
   );
 });
@@ -1971,11 +1992,111 @@ function localFileLinkTooltip(params: {
     : `${action} ${displayPath}`;
 }
 
+function splitLeadingGlyph(text: string): [string, string] | undefined {
+  const firstNonSpace = text.search(/\S/);
+  if (firstNonSpace === -1) {
+    return undefined;
+  }
+  const lead = Array.from(text.slice(firstNonSpace))[0];
+  if (!lead) {
+    return undefined;
+  }
+  const splitAt = firstNonSpace + lead.length;
+  return [text.slice(0, splitAt), text.slice(splitAt)];
+}
+
+/**
+ * Keeps a leading inline FileIcon bound to the first visible glyph inside a
+ * `white-space: nowrap` span so Blink never orphans the icon alone at the end
+ * of a wrapped line while long paths still wrap naturally afterward.
+ */
+function withLeadingFileIcon(icon: ReactNode, children: ReactNode): ReactNode {
+  if (typeof children === "string") {
+    const split = splitLeadingGlyph(children);
+    if (!split) {
+      return (
+        <>
+          {icon}
+          {children}
+        </>
+      );
+    }
+    return (
+      <>
+        <span className="thread-markdown__file-icon-lead">
+          {icon}
+          {split[0]}
+        </span>
+        {split[1]}
+      </>
+    );
+  }
+
+  if (Array.isArray(children)) {
+    let attached = false;
+    const mapped = children.map((child, index) => {
+      if (attached) {
+        return child;
+      }
+      if (typeof child === "string") {
+        const split = splitLeadingGlyph(child);
+        if (split) {
+          attached = true;
+          return (
+            <Fragment key={`file-icon-lead-${index}`}>
+              <span className="thread-markdown__file-icon-lead">
+                {icon}
+                {split[0]}
+              </span>
+              {split[1]}
+            </Fragment>
+          );
+        }
+      }
+      if (isValidElement<{ children?: ReactNode }>(child)) {
+        const nested = child.props.children;
+        if (typeof nested === "string" && splitLeadingGlyph(nested)) {
+          attached = true;
+          return cloneElement(child as ReactElement<{ children?: ReactNode }>, undefined, withLeadingFileIcon(icon, nested));
+        }
+      }
+      return child;
+    });
+    return attached ? mapped : (
+      <>
+        {icon}
+        {children}
+      </>
+    );
+  }
+
+  if (isValidElement<{ children?: ReactNode }>(children)) {
+    const nested = children.props.children;
+    if (typeof nested === "string" && splitLeadingGlyph(nested)) {
+      return cloneElement(children as ReactElement<{ children?: ReactNode }>, undefined, withLeadingFileIcon(icon, nested));
+    }
+  }
+
+  return (
+    <>
+      {icon}
+      {children}
+    </>
+  );
+}
+
 function localFileTargetFromHref(
   href: string
 ): LocalFileTarget | undefined {
   if (/^file:\/\//i.test(href)) {
-    return splitFileLineSuffix(decodeMarkdownDestination(href.replace(/^file:\/\//i, "")));
+    let localPath = decodeMarkdownDestination(href.replace(/^file:\/\//i, ""));
+    if (/^localhost(?=[\\/])/i.test(localPath)) {
+      localPath = localPath.slice("localhost".length);
+    }
+    if (/^\/[a-z]:[\\/]/i.test(localPath)) {
+      localPath = localPath.slice(1);
+    }
+    return splitFileLineSuffix(localPath);
   }
 
   if (href.startsWith("/")) {

@@ -34397,6 +34397,10 @@ ul.transcript-message__list > li::marker {
   outline-offset: 2px;
 }
 
+.thread-markdown__file-icon-lead {
+  white-space: nowrap;
+}
+
 .thread-markdown__file-chip-icon {
   display: inline-block;
   margin-inline-end: 5px;
@@ -35337,6 +35341,7 @@ ul.transcript-message__list > li::marker {
 
 .file-preview__line[data-state="target"] {
   background: var(--accent-soft);
+  --syntax-token-comment: var(--text-secondary);
 }
 
 .file-preview__line[data-state="target"]::before {

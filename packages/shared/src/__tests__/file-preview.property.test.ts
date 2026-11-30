@@ -60,9 +60,13 @@ describe("file preview security and classification properties", () => {
           ).map(([stem, ext]) => `${stem}.${ext}`),
           fc.tuple(
             safeSegment,
-            fc.constantFrom("pem", "p12", "pfx", "jks", "p8", "ppk", "kdbx"),
+            fc.constantFrom("pem", "key", "p12", "pfx", "jks", "p8", "ppk", "kdbx", "age", "gpg", "asc", "ovpn", "tfvars"),
             fc.constantFrom("txt", "json", "ts", "md"),
           ).map(([stem, secretExt, outerExt]) => `${stem}.${secretExt}.${outerExt}`),
+          fc.tuple(
+            fc.constantFrom(".env", ".env.local", "credentials.json", "id_rsa", "server.pem", "server.key"),
+            fc.constantFrom("ts", "txt", "json", "md"),
+          ).map(([secretLeaf, adsExt]) => `${secretLeaf}:fake.${adsExt}`),
           fc.constantFrom(
             ".npmrc",
             ".netrc",
@@ -106,6 +110,9 @@ describe("file preview security and classification properties", () => {
             `${prefix}${randomizeCase(".codex", mask)}${sep}${randomizeCase("archived_sessions", mask)}${sep}${stem}.${ext}`,
             `${prefix}${randomizeCase(".codex", mask)}${sep}${randomizeCase("secrets", mask)}${sep}${stem}.${ext}`,
             `${prefix}${randomizeCase(".codex", mask)}${sep}${stem}.${ext}`,
+            `${prefix}${randomizeCase(".codex", mask)}${sep}.${sep}${stem}.${ext}`,
+            `${prefix}${randomizeCase(".codex", mask)}${sep}${sep}${stem}.${ext}`,
+            `${prefix}${randomizeCase(".codex", mask)}${sep}worktrees${sep}..${sep}${stem}.${ext}`,
             `${prefix}${randomizeCase("rollout-", mask)}${stem}.${ext}`,
           ];
           for (const candidate of candidates) {

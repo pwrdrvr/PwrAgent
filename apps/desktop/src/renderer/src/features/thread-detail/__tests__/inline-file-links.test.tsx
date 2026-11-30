@@ -9,6 +9,7 @@ import {
   type ResolveTranscriptFilesResponse,
 } from "@pwragent/shared/contracts/settings";
 import type { DesktopApi } from "../../../lib/desktop-api";
+import { DataTooltipLayer } from "../../../lib/DataTooltipLayer";
 import { scopeDesktopApiToFederationTarget } from "../../../lib/federation-desktop-api";
 import { ThreadMarkdown } from "../ThreadMarkdown";
 
@@ -418,5 +419,106 @@ describe("inline file links", () => {
     render(<StrictMode><ThreadMarkdown fileViewerContext={context} desktopApi={{ resolveTranscriptFiles, readMarkdownFile: vi.fn() }} text="Read `notes.md`." /></StrictMode>);
     expect(await screen.findByRole("link", { name: "notes.md" })).toBeInTheDocument();
     expect(resolveTranscriptFiles).toHaveBeenCalledTimes(1);
+  });
+
+  it("dismisses an open DataTooltipLayer tooltip when opening the file link context menu via contextmenu", () => {
+    render(
+      <>
+        <DataTooltipLayer />
+        <ThreadMarkdown
+          applications={applications}
+          desktopApi={{
+            readMarkdownFile: vi.fn(async ({ path }) => ({ path, content: "export const ok = true;\n" })),
+            openApplication: vi.fn(async () => ({ opened: true as const })),
+            revealPath: vi.fn(async () => ({ opened: true as const })),
+            copyText: vi.fn(async () => undefined),
+            platform: "darwin",
+          }}
+          text="Inspect [app.ts](/owner/project/app.ts)."
+        />
+      </>,
+    );
+
+    const link = screen.getByRole("link", { name: "app.ts" });
+    fireEvent.pointerOver(link);
+    expect(screen.getByRole("tooltip")).toBeInTheDocument();
+
+    fireEvent.contextMenu(link, { clientX: 60, clientY: 60 });
+    expect(screen.getByRole("menu", { name: "File actions for app.ts" })).toBeInTheDocument();
+    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  });
+
+  it("normalizes file:///C:/ and file://localhost/ URLs when opening source-code links", async () => {
+    const readMarkdownFile = vi.fn(async ({ path }) => ({ path, content: "line1\nline2\n" }));
+    render(
+      <ThreadMarkdown
+        desktopApi={{ readMarkdownFile }}
+        text="See [main.ts](file:///C:/repo/main.ts#L1-L2) and [local.ts](file://localhost/repo/local.ts#L2)."
+      />,
+    );
+
+    fireEvent.click(screen.getByRole("link", { name: "main.ts" }));
+    expect(readMarkdownFile).toHaveBeenLastCalledWith({ path: "C:/repo/main.ts" });
+    await screen.findByRole("dialog", { name: "Code document: main.ts" });
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    fireEvent.click(screen.getByRole("link", { name: "local.ts" }));
+    expect(readMarkdownFile).toHaveBeenLastCalledWith({ path: "/repo/local.ts" });
+    await screen.findByRole("dialog", { name: "Code document: local.ts" });
+  });
+
+  it("clears modalReturnFocusRef after closing a menu-opened file preview so later skill modals do not jump focus back", async () => {
+    const readMarkdownFile = vi.fn(async ({ path }) => ({ path, content: "# Skill\n" }));
+    render(
+      <ThreadMarkdown
+        applications={applications}
+        desktopApi={{
+          readMarkdownFile,
+          openApplication: vi.fn(async () => ({ opened: true as const })),
+          revealPath: vi.fn(async () => ({ opened: true as const })),
+          copyText: vi.fn(async () => undefined),
+          platform: "darwin",
+        }}
+        skills={[{ name: "release", path: "/owner/project/.agents/skills/release/SKILL.md", description: "Release" }]}
+        text="Open [app.ts](/owner/project/app.ts) or `$release`."
+      />,
+    );
+
+    const fileLink = screen.getByRole("link", { name: "app.ts" });
+    fireEvent.contextMenu(fileLink, { clientX: 50, clientY: 50 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "Preview in PwrAgent" }));
+    await screen.findByRole("dialog", { name: "Code document: app.ts" });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(document.activeElement).toBe(fileLink);
+
+    // Open the skill modal from its context menu (whose menuitem unmounts on activation).
+    const skillChip = screen.getByRole("button", { name: /View skill release/i });
+    fireEvent.contextMenu(skillChip, { clientX: 80, clientY: 80 });
+    fireEvent.click(screen.getByRole("menuitem", { name: "View Skill Markdown" }));
+    await screen.findByRole("dialog", { name: "Markdown document: $release" });
+    fireEvent.keyDown(window, { key: "Escape" });
+    expect(document.activeElement).not.toBe(fileLink);
+  });
+
+  it("binds the leading FileIcon to the first glyph on wrapped chips and markdown links", async () => {
+    const reference = "src/main/applications.ts";
+    const resolveTranscriptFiles = vi.fn(async () => ({
+      files: [{ reference, path: `/owner/project/${reference}`, previewable: true }],
+    }));
+    const { container } = render(
+      <ThreadMarkdown
+        desktopApi={{ resolveTranscriptFiles, readMarkdownFile: vi.fn() }}
+        fileViewerContext={context}
+        text="Compare `src/main/applications.ts` and [MarkdownFilesWindow.tsx](/owner/project/MarkdownFilesWindow.tsx)."
+      />,
+    );
+
+    await screen.findByRole("link", { name: reference });
+    const leads = [...container.querySelectorAll(".thread-markdown__file-icon-lead")];
+    expect(leads).toHaveLength(2);
+    expect(leads[0]?.textContent).toBe("s");
+    expect(leads[0]?.querySelector("svg")).not.toBeNull();
+    expect(leads[1]?.textContent).toBe("M");
+    expect(leads[1]?.querySelector("svg")).not.toBeNull();
   });
 });
