@@ -25,6 +25,8 @@ export type TranscriptImageMetadata = {
   hasAlpha: boolean;
   /** True when synchronous canvas probe was tainted and async blob alpha probe has not yet resolved. */
   alphaPending?: boolean;
+  /** True when pixel alpha could not be read (tainted canvas without fallback or failed async probe). */
+  alphaUnverified?: boolean;
 };
 
 export type SingleImageAspectClass =
@@ -391,6 +393,7 @@ export class AsyncAlphaProbeCoordinator {
             naturalHeight: created.naturalHeight,
             hasAlpha,
             alphaPending: false,
+            alphaUnverified: false,
           };
           const cached = this.cache.peek(src);
           if (
@@ -416,6 +419,7 @@ export class AsyncAlphaProbeCoordinator {
               naturalHeight: created.naturalHeight,
               hasAlpha: false,
               alphaPending: false,
+              alphaUnverified: true,
             };
             const cached = this.cache.peek(src);
             if (

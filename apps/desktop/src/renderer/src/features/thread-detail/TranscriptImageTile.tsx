@@ -158,6 +158,7 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
           && current.metadata?.naturalHeight === next.naturalHeight
           && current.metadata?.hasAlpha === next.hasAlpha
           && current.metadata?.alphaPending === next.alphaPending
+          && current.metadata?.alphaUnverified === next.alphaUnverified
         ) {
           return current;
         }
@@ -229,9 +230,10 @@ export const TranscriptImageTile = memo(function TranscriptImageTile(props: {
     : isSquareTileImageIntrinsic(metadata, squareTileSize ?? 0)
       ? "intrinsic"
       : "cover";
-  const hasAlpha = metadata
-    ? metadata.hasAlpha
-    : Boolean(props.forceTransparentBackground);
+  const hasAlpha =
+    metadata && !metadata.alphaPending && !metadata.alphaUnverified
+      ? metadata.hasAlpha
+      : Boolean(props.forceTransparentBackground);
   const aspectClass = singleFrame?.aspectClass;
   const dimensionsLabel =
     metadata && (aspectClass === "ultra-tall" || aspectClass === "ultra-wide")

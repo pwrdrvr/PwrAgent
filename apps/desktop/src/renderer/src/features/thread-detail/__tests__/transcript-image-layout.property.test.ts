@@ -600,13 +600,20 @@ describe("coalesced async alpha probe coordinator model", () => {
 
     expect(received1).toEqual([]);
     expect(received2).toEqual([
-      { naturalWidth: 200, naturalHeight: 200, hasAlpha: true, alphaPending: false },
+      {
+        naturalWidth: 200,
+        naturalHeight: 200,
+        hasAlpha: true,
+        alphaPending: false,
+        alphaUnverified: false,
+      },
     ]);
     expect(cache.peek(src)).toEqual({
       naturalWidth: 200,
       naturalHeight: 200,
       hasAlpha: true,
       alphaPending: false,
+      alphaUnverified: false,
     });
     unsub2();
   });

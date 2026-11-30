@@ -442,4 +442,178 @@ describe("MBT and scaling regressions for transcript images", () => {
 
     scroller.remove();
   });
+
+  it("avoids offscreen IPC and self-aborting duplicate IPC when a sole lazy tile remounts with alphaPending", async () => {
+    let ioCallback: IntersectionObserverCallback | undefined;
+    vi.stubGlobal("IntersectionObserver", class {
+      constructor(callback: IntersectionObserverCallback) {
+        ioCallback = callback;
+      }
+      observe = vi.fn();
+      unobserve = vi.fn();
+      disconnect = vi.fn();
+    });
+
+    const src = "pwragent-image://file/" + encodeURIComponent("file:///tmp/sole-subscriber.png");
+    let resolveProbe!: (value: { dataBase64: string; mimeType: string }) => void;
+    const readTranscriptImage = vi.fn(
+      () => new Promise<{ dataBase64: string; mimeType: string }>((resolve) => {
+        resolveProbe = resolve;
+      }),
+    );
+    setWindowPwragent({ readTranscriptImage });
+    stubTaintedImgAndAlphaBitmapCanvas([255, 0, 0, 0, 255, 0, 0, 255]);
+
+    // Simulate returning to a thread whose cached entry was left alphaPending after an earlier unmount-abort.
+    setCachedTranscriptImageMetadata(src, {
+      naturalWidth: 180,
+      naturalHeight: 180,
+      hasAlpha: false,
+      alphaPending: true,
+    });
+
+    const view = render(
+      <TranscriptImageGrid align="start" images={[{ type: "image", url: src, alt: "Sole lazy tile" }]} />,
+    );
+    const img = view.getByAltText("Sole lazy tile") as HTMLImageElement;
+    // Offscreen lazy image must NOT start readTranscriptImage IPC before intersecting.
+    expect(readTranscriptImage).not.toHaveBeenCalled();
+
+    // Intersecting starts exactly 1 IPC probe.
+    act(() => {
+      ioCallback?.([{ isIntersecting: true, target: img } as unknown as IntersectionObserverEntry], {} as IntersectionObserver);
+    });
+    expect(readTranscriptImage).toHaveBeenCalledTimes(1);
+
+    // Firing load while IPC is still in flight must NOT self-abort or duplicate the IPC.
+    Object.defineProperty(img, "naturalWidth", { configurable: true, value: 180 });
+    Object.defineProperty(img, "naturalHeight", { configurable: true, value: 180 });
+    fireEvent.load(img);
+    expect(readTranscriptImage).toHaveBeenCalledTimes(1);
+
+    resolveProbe({ dataBase64: "AAAA", mimeType: "image/png" });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(view.getByRole("button", { name: "Expand transcript image 1" })).toHaveAttribute(
+      "data-has-alpha",
+      "true",
+    );
+  });
+
+  it("preserves forceTransparentBackground when canvas probing is tainted or pending, then yields to verified pixels", async () => {
+    const federatedSrc =
+      "pwragent-image://federation/peer-1/" + encodeURIComponent("file:///tmp/generated.png");
+    const localSrc =
+      "pwragent-image://file/" + encodeURIComponent("file:///tmp/local-generated-opaque.png");
+
+    let resolveLocalProbe!: (value: { dataBase64: string; mimeType: string }) => void;
+    const readTranscriptImage = vi.fn(
+      () => new Promise<{ dataBase64: string; mimeType: string }>((resolve) => {
+        resolveLocalProbe = resolve;
+      }),
+    );
+    setWindowPwragent({ readTranscriptImage });
+    // Opaque bitmap pixels so we also verify that a confirmed opaque probe removes the hint.
+    stubTaintedImgAndAlphaBitmapCanvas([10, 20, 30, 255, 40, 50, 60, 255]);
+
+    const view = render(
+      <>
+        <TranscriptImageGrid
+          align="start"
+          forceTransparentBackground
+          images={[{ type: "image", url: federatedSrc, alt: "Federated generated" }]}
+        />
+        <TranscriptImageGrid
+          align="start"
+          forceTransparentBackground
+          images={[{ type: "image", url: localSrc, alt: "Local generated" }]}
+        />
+        <TranscriptImageGrid
+          align="start"
+          images={[{ type: "image", url: federatedSrc, alt: "Federated unhinted" }]}
+        />
+      </>,
+    );
+
+    for (const alt of ["Federated generated", "Local generated", "Federated unhinted"]) {
+      const img = view.getByAltText(alt) as HTMLImageElement;
+      Object.defineProperty(img, "naturalWidth", { configurable: true, value: 256 });
+      Object.defineProperty(img, "naturalHeight", { configurable: true, value: 256 });
+      fireEvent.load(img);
+    }
+
+    const buttons = view.getAllByRole("button");
+    // Federated tainted without async fallback keeps forceTransparentBackground hint.
+    expect(buttons[0]).toHaveAttribute("data-has-alpha", "true");
+    // Local pending async probe keeps forceTransparentBackground hint without flashing off.
+    expect(buttons[1]).toHaveAttribute("data-has-alpha", "true");
+    // Unhinted tainted federated image stays safely false.
+    expect(buttons[2]).not.toHaveAttribute("data-has-alpha");
+
+    // Once the local async probe verifies opaque pixels, the checkerboard turns off.
+    resolveLocalProbe({ dataBase64: "AAAA", mimeType: "image/png" });
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(buttons[1]).not.toHaveAttribute("data-has-alpha");
+  });
+
+  it("invalidates cached reading-anchor rowBlocks when .transcript-user-turn article children mutate", () => {
+    const scroller = document.createElement("div");
+    const row = document.createElement("div");
+    row.id = "row-user-mutate";
+    row.className = "transcript-list__item";
+    const turn = document.createElement("div");
+    turn.className = "transcript-user-turn transcript-user-turn--has-media";
+    const media = document.createElement("div");
+    media.className = "transcript-user-turn__media";
+    const grid = document.createElement("div");
+    grid.className = "transcript-message__image-grid";
+    const tile = document.createElement("button");
+    tile.id = "tile-mutate-1";
+    const oldArticle = document.createElement("article");
+    oldArticle.className = "transcript-message transcript-message--user";
+
+    grid.appendChild(tile);
+    media.appendChild(grid);
+    turn.appendChild(media);
+    turn.appendChild(oldArticle);
+    row.appendChild(turn);
+    scroller.appendChild(row);
+    document.body.appendChild(scroller);
+
+    vi.spyOn(scroller, "getBoundingClientRect").mockReturnValue({ top: 0, bottom: 500, height: 500 } as DOMRect);
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 500 });
+    vi.spyOn(turn, "getBoundingClientRect").mockReturnValue({ top: -100, bottom: 400, height: 500 } as DOMRect);
+    vi.spyOn(tile, "getBoundingClientRect").mockReturnValue({ top: -100, bottom: 10, height: 110 } as DOMRect);
+    vi.spyOn(oldArticle, "getBoundingClientRect").mockReturnValue({ top: 14, bottom: 400, height: 386 } as DOMRect);
+
+    const anchor = createTranscriptReadingAnchor();
+    const stopWatching = anchor.watchBlocks(scroller);
+    try {
+      // Populate rowBlocks cache for this row.
+      anchor.capture(scroller, ["row-user-mutate"], true);
+
+      // Replace the <article> directly under .transcript-user-turn.
+      const newArticle = document.createElement("article");
+      newArticle.className = "transcript-message transcript-message--user";
+      vi.spyOn(newArticle, "getBoundingClientRect").mockReturnValue({ top: 14, bottom: 400, height: 386 } as DOMRect);
+      turn.replaceChild(newArticle, oldArticle);
+
+      // Re-capture must pick up the new article instead of stale cached rowBlocks.
+      anchor.capture(scroller, ["row-user-mutate"], true);
+      vi.spyOn(newArticle, "getBoundingClientRect").mockReturnValue({ top: 64, bottom: 450, height: 386 } as DOMRect);
+      anchor.restore(scroller);
+      expect(scroller.scrollTop).toBe(50);
+    } finally {
+      stopWatching();
+      scroller.remove();
+    }
+  });
 });

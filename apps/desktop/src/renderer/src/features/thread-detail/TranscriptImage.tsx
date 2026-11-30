@@ -93,7 +93,7 @@ type TranscriptImageProps = Omit<ImgHTMLAttributes<HTMLImageElement>, "src"> & {
 export const TranscriptImage = memo(function TranscriptImage(props: TranscriptImageProps) {
   const { src, onLoad, onImageMetadata, ...imageProps } = props;
   const imageRef = useRef<HTMLImageElement>(null);
-  const probeUnsubscribeRef = useRef<(() => void) | null>(null);
+  const probeSubscriptionRef = useRef<{ src: string; unsubscribe: () => void } | null>(null);
   const onImageMetadataRef = useRef(onImageMetadata);
   onImageMetadataRef.current = onImageMetadata;
   const [visibleSource, setVisibleSource] = useState<string>();
@@ -109,8 +109,8 @@ export const TranscriptImage = memo(function TranscriptImage(props: TranscriptIm
 
   useEffect(() => {
     return () => {
-      probeUnsubscribeRef.current?.();
-      probeUnsubscribeRef.current = null;
+      probeSubscriptionRef.current?.unsubscribe();
+      probeSubscriptionRef.current = null;
     };
   }, [src]);
 
@@ -122,8 +122,18 @@ export const TranscriptImage = memo(function TranscriptImage(props: TranscriptIm
       ) {
         return;
       }
-      probeUnsubscribeRef.current?.();
-      probeUnsubscribeRef.current = transcriptImageAlphaProbeCoordinator.subscribe({
+      // Keep an existing live subscription for the same src so a sole subscriber
+      // never drops coordinator subscribers.size to 0 and self-aborts its own IPC.
+      if (probeSubscriptionRef.current?.src === src) {
+        return;
+      }
+      probeSubscriptionRef.current?.unsubscribe();
+      const subscription: { src: string; unsubscribe: () => void } = {
+        src,
+        unsubscribe: () => undefined,
+      };
+      probeSubscriptionRef.current = subscription;
+      subscription.unsubscribe = transcriptImageAlphaProbeCoordinator.subscribe({
         src,
         naturalWidth,
         naturalHeight,
@@ -132,6 +142,9 @@ export const TranscriptImage = memo(function TranscriptImage(props: TranscriptIm
           return probeImageBlobAlpha(blob, probeSrc);
         },
         onResolved: (updated) => {
+          if (probeSubscriptionRef.current === subscription) {
+            probeSubscriptionRef.current = null;
+          }
           onImageMetadataRef.current?.(updated);
         },
       });
@@ -168,7 +181,11 @@ export const TranscriptImage = memo(function TranscriptImage(props: TranscriptIm
       naturalWidth,
       naturalHeight,
       hasAlpha: probe.hasAlpha,
-      ...(canFallbackAsync ? { alphaPending: true } : {}),
+      ...(canFallbackAsync
+        ? { alphaPending: true }
+        : probe.status === "tainted"
+          ? { alphaUnverified: true }
+          : {}),
     };
     setCachedTranscriptImageMetadata(src, metadata);
     onImageMetadataRef.current?.(metadata);
@@ -182,7 +199,7 @@ export const TranscriptImage = memo(function TranscriptImage(props: TranscriptIm
     const cached = getCachedTranscriptImageMetadata(src);
     if (cached) {
       onImageMetadataRef.current?.(cached);
-      if (cached.alphaPending) {
+      if (resolvedSrc && cached.alphaPending) {
         subscribeAsyncAlphaProbe(cached.naturalWidth, cached.naturalHeight);
       }
     }

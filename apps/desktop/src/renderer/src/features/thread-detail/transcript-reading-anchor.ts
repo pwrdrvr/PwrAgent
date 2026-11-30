@@ -157,7 +157,10 @@ export function createTranscriptReadingAnchor() {
       }
 
       // Text streaming inside an existing block doesn't affect the index.
-      if (target === row || target.matches(".transcript-work-phase-group__content")) {
+      if (
+        target === row
+        || target.matches(".transcript-work-phase-group__content, .transcript-user-turn")
+      ) {
         rowBlocks.delete(row);
         continue;
       }
