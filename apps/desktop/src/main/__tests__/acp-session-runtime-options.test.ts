@@ -23,7 +23,10 @@ function fixture() {
   };
   const owner = new AcpSessionRuntimeOptions({
     getSession: () => session,
-    getClientForSession: async () => ({ ensureSession: async () => {}, setRuntimeOption }),
+    acquireClientForSession: async () => ({
+      client: { ensureSession: async () => {}, setRuntimeOption },
+      [Symbol.dispose]() {},
+    }),
     getInstalledAgent: () => undefined,
     upsertSession: (next) => { session = next; trace.push("session"); },
   }, overlay, async ({ notification }) => {

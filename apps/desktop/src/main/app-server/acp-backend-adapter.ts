@@ -456,8 +456,12 @@ type AcpClientEntry = {
   launchIdentity: string;
   promise: Promise<AcpRuntimeClient>;
   supportsSessionLoad: boolean;
+  // Outstanding operations and joins on an Antigravity or Grok environment front.
+  frontLeases?: number;
   disposePromise?: Promise<void>;
 };
+
+export type AcpClientLease<Client = AcpRuntimeClient> = Disposable & { client: Client };
 
 /** A session's setup variables and the process that last served them. */
 type AcpEnvironmentClient = {
@@ -1602,8 +1606,6 @@ export class AcpBackendAdapter {
   // Antigravity and Grok sessions whose launch (access, command and setup
   // variables) matches share one process, keyed by backend and launch identity.
   private readonly environmentFronts = new Map<string, AcpClientEntry>();
-  // Sessions between choosing a pooled front and loading on it.
-  private readonly environmentFrontJoins = new Map<AcpClientEntry, number>();
   private readonly environmentClientLocks = new PerKeyAsyncLock();
   // A non-loadable ACP session belongs to the process that created it. Launch
   // selection may replace the current client, but these owners must remain
@@ -2181,10 +2183,11 @@ export class AcpBackendAdapter {
       || backendId === "acp:grok";
     if (shouldAttemptRemoteDelete && !this.closed) {
       try {
-        const client = ownerEntry
-          ? await ownerEntry.promise
-          : await this.getClientForSession(backendId, sessionId);
-        await client.deleteSession?.(sessionId);
+        using lease = ownerEntry
+          ? this.leaseClient(ownerEntry.client, ownerEntry)
+          : await this.acquireClientForSession(backendId, sessionId);
+        if (ownerEntry) await ownerEntry.promise;
+        await lease.client.deleteSession?.(sessionId);
       } catch (error) {
         acpBackendAdapterLog.warn("acp_remote_session_delete_failed", {
           backend: backendId,
@@ -2213,7 +2216,8 @@ export class AcpBackendAdapter {
       throw new Error(`ACP session not found: ${params.sourceThreadId}`);
     }
     const executionMode = params.executionMode ?? source.executionMode;
-    const client = await this.getClientForSession(params.backend, params.sourceThreadId);
+    using lease = await this.acquireClientForSession(params.backend, params.sourceThreadId);
+    const { client } = lease;
     if (!client.forkSession) {
       throw new Error("Selected ACP backend does not support session/fork.");
     }
@@ -2255,7 +2259,8 @@ export class AcpBackendAdapter {
     if (!session) {
       throw new Error(`ACP session not found: ${sessionId}`);
     }
-    const client = await this.getClientForSession(backend, sessionId);
+    using lease = await this.acquireClientForSession(backend, sessionId);
+    const { client } = lease;
     const runtimeCapabilities = this.getInstalledAgent(backend)?.runtimeCapabilities;
     const additionalDirectories = session.additionalDirectories;
     const mergedOptions = {
@@ -2332,7 +2337,8 @@ export class AcpBackendAdapter {
         antigravityModeSelection: targetNativeMode,
         antigravityModeExplicit: targetNativeMode !== "default",
       };
-      const target = await this.getMultiSlotClientForSessionLocked(session, executionMode, loadOptions);
+      using lease = await this.acquireMultiSlotClientForSessionLocked(session, executionMode, loadOptions);
+      const target = lease.client;
       if (target.supportsSessionLoad?.() !== true) {
         throw new Error("This Antigravity runtime cannot load the session in another process.");
       }
@@ -2356,7 +2362,8 @@ export class AcpBackendAdapter {
       const session = this.getSession(backend, sessionId);
       if (!session) throw new Error(`ACP session not found: ${sessionId}`);
       if (session.archivedAt) throw new Error("Restore the Grok thread before changing its access.");
-      const target = await this.getMultiSlotClientForSessionLocked(session, executionMode);
+      using lease = await this.acquireMultiSlotClientForSessionLocked(session, executionMode);
+      const target = lease.client;
       if (target.supportsSessionLoad?.() !== true) {
         throw new Error("This Grok runtime cannot load the session in another process.");
       }
@@ -2458,8 +2465,13 @@ export class AcpBackendAdapter {
       launchDescriptor: await withAcpSessionEnvironment(agent.launchDescriptor, previous?.shellEnvironment),
     };
     const client = this.createAcpClient(configuredAgent);
-    const entry: AcpClientEntry = { client, launchIdentity: acpAgentLaunchIdentity(configuredAgent),
-      promise: Promise.resolve(client), supportsSessionLoad: true };
+    const entry: AcpClientEntry = {
+      client,
+      launchIdentity: acpAgentLaunchIdentity(configuredAgent),
+      promise: Promise.resolve(client),
+      supportsSessionLoad: true,
+      frontLeases: usesMultiSlotAccess(backend) ? 0 : undefined,
+    };
     this.ownedAcpClients.set(entry, backend);
     try {
       entry.promise = (async () => {
@@ -2606,7 +2618,8 @@ export class AcpBackendAdapter {
         try {
           const owner = this.findSessionOwner(backend, sessionId);
           const clientStartedAt = performance.now();
-          const client = await this.getMultiSlotClientForSessionLocked(session);
+          using lease = await this.acquireMultiSlotClientForSessionLocked(session);
+          const { client } = lease;
           timing.clientMs = Math.round(performance.now() - clientStartedAt);
           return await this.readReplayFromClient(backend, sessionId, client, owner?.client !== client, timing);
         } catch (error) {
@@ -2767,10 +2780,11 @@ export class AcpBackendAdapter {
       params.backend,
       params.sessionId,
     );
-    const client = await this.getClientForSession(
+    using lease = await this.acquireClientForSession(
       params.backend,
       params.sessionId,
     );
+    const { client } = lease;
     if (!client.listRewindPoints || !client.rewindSession) {
       throw new Error("Installed Grok Build does not support conversation rewind");
     }
@@ -2836,9 +2850,11 @@ export class AcpBackendAdapter {
     const owner = usesMultiSlotAccess(params.backend)
       ? this.findSessionOwner(params.backend, params.sessionId)
       : undefined;
-    const client = owner
-      ? await owner.promise
-      : await this.getClientForSession(params.backend, params.sessionId);
+    using lease = owner
+      ? this.leaseClient(owner.client, owner)
+      : await this.acquireClientForSession(params.backend, params.sessionId);
+    if (owner) await owner.promise;
+    const { client } = lease;
     if (!client.steerSession || client.supportsTurnSteering?.() !== true) {
       throw new Error(
         params.backend === "acp:antigravity"
@@ -2950,7 +2966,10 @@ export class AcpBackendAdapter {
       });
       return;
     }
-    const owner = previous ? await previous.entry.promise : await this.getClientForSession(backend, sessionId);
+    using lease = previous
+      ? this.leaseClient(await previous.entry.promise)
+      : await this.acquireClientForSession(backend, sessionId);
+    const owner = lease.client;
     if (owner && !disconnected && (
       session.status === "active"
       || owner.hasActiveTurns?.() === true
@@ -3029,7 +3048,7 @@ export class AcpBackendAdapter {
     if (previous?.entry.client.disconnected) await this.disposeAcpClient(previous.entry);
     if (!params.shellEnvironment) {
       this.environmentClients.delete(key);
-      await this.getMultiSlotClientForSessionLocked(
+      using _lease = await this.acquireMultiSlotClientForSessionLocked(
         this.getSession(backend, sessionId) ?? session, params.executionMode, loadOptions,
       );
       if (previous) await this.releaseEnvironmentFront(previous.entry);
@@ -3045,7 +3064,9 @@ export class AcpBackendAdapter {
     }
     if (!entry) {
       const client = this.createAcpClient(params.configuredAgent);
-      const created: AcpClientEntry = { client, launchIdentity, promise: Promise.resolve(client), supportsSessionLoad: true };
+      const created: AcpClientEntry = {
+        client, launchIdentity, promise: Promise.resolve(client), supportsSessionLoad: true, frontLeases: 0,
+      };
       created.promise = (async () => {
         await client.initialize();
         if (this.closed) throw new Error("ACP backend adapter is closed");
@@ -3062,13 +3083,8 @@ export class AcpBackendAdapter {
       entry = created;
     }
     const front = entry;
-    this.environmentFrontJoins.set(front, (this.environmentFrontJoins.get(front) ?? 0) + 1);
-    const leave = () => {
-      const joins = (this.environmentFrontJoins.get(front) ?? 1) - 1;
-      if (joins > 0) this.environmentFrontJoins.set(front, joins);
-      else this.environmentFrontJoins.delete(front);
-    };
     try {
+      using _lease = this.leaseClient(front.client, front);
       await front.promise;
       await this.claimMultiSlotSession(backend, sessionId, front);
       // Confirm a transfer's selection on this first load, before reuse.
@@ -3080,12 +3096,10 @@ export class AcpBackendAdapter {
       }
       if (this.closed) throw new Error("ACP backend adapter is closed");
     } catch (error) {
-      leave();
       // A failed load may have opened the session; stop a front only it used.
       await this.releaseEnvironmentFront(front, (routed) => routed !== sessionId).catch(() => undefined);
       throw error;
     }
-    leave();
     this.environmentClients.set(key, {
       backend,
       environmentKey: params.environmentKey,
@@ -3096,17 +3110,17 @@ export class AcpBackendAdapter {
   }
 
   /**
-   * Stop an environment process once the agent holds no session open there
-   * and no session routed to it can need it. Idle-closed sessions keep their
-   * routing; `isRoutedSessionBusy` judges them, and without it any routed
-   * session keeps the process. Their next request starts or joins a process.
+   * Stop an environment process once it has no leases, the agent holds no
+   * session open there, and no routed session can need it. Idle-closed sessions
+   * keep their routing; `isRoutedSessionBusy` judges them, and without it any
+   * routed session keeps the process. Their next request starts or joins one.
    */
   private async releaseEnvironmentFront(
     entry: AcpClientEntry,
     isRoutedSessionBusy?: (sessionId: string) => boolean,
   ): Promise<void> {
     const backend = this.ownedAcpClients.get(entry);
-    if (this.closed || !backend || entry.disposePromise || this.environmentFrontJoins.has(entry)) return;
+    if (this.closed || !backend || entry.disposePromise || (entry.frontLeases ?? 0) > 0) return;
     for (const shared of this.acpClients.values()) if (shared === entry) return;
     for (const retained of this.retainedAcpClients.values()) if (retained.has(entry)) return;
     if (entry.client.hasOpenSessions?.() !== false) return;
@@ -3220,16 +3234,17 @@ export class AcpBackendAdapter {
     return true;
   }
 
-  async getClientForSession(
+  /** Keep a selected environment front alive until the caller disposes the lease. */
+  async acquireClientForSession(
     backend: AcpBackendId,
     sessionId: string,
-  ): Promise<AcpRuntimeClient> {
+  ): Promise<AcpClientLease> {
     const key = JSON.stringify([backend, sessionId]);
     if (usesMultiSlotAccess(backend)) {
       return await this.environmentClientLocks.run(key, async () => {
         const session = this.getSession(backend, sessionId);
         if (!session) throw new Error(`ACP session not found: ${sessionId}`);
-        return await this.getMultiSlotClientForSessionLocked(session);
+        return await this.acquireMultiSlotClientForSessionLocked(session);
       });
     }
     if (this.environmentClients.has(key)) {
@@ -3246,9 +3261,9 @@ export class AcpBackendAdapter {
           if (this.closed || previous.entry.client.disconnected || previous.entry.disposePromise) {
             throw error;
           }
-          return await previous.entry.promise;
+          return this.leaseClient(await previous.entry.promise);
         }
-        return await this.environmentClients.get(key)!.entry.promise;
+        return this.leaseClient(await this.environmentClients.get(key)!.entry.promise);
       });
     }
     let current: AcpRuntimeClient;
@@ -3259,33 +3274,53 @@ export class AcpBackendAdapter {
       // process is still alive. New sessions still observe the launch failure.
       const owner = this.findSessionOwner(backend, sessionId);
       if (owner && !owner.client.disconnected) {
-        return await owner.promise;
+        return this.leaseClient(await owner.promise);
       }
       throw error;
     }
     if (current.ownsSession?.(sessionId) === true) {
-      return current;
+      return this.leaseClient(current);
     }
     const owner = this.findSessionOwner(backend, sessionId);
-    return owner && !owner.client.disconnected ? await owner.promise : current;
+    return this.leaseClient(owner && !owner.client.disconnected ? await owner.promise : current);
   }
 
-  private async getMultiSlotClientForSessionLocked(
+  private leaseClient(client: AcpRuntimeClient, entry?: AcpClientEntry): AcpClientLease {
+    if (entry?.frontLeases === undefined) return { client, [Symbol.dispose]() {} };
+    entry.frontLeases++;
+    return {
+      client,
+      [Symbol.dispose]() {
+        entry.frontLeases!--;
+      },
+    };
+  }
+
+  private async acquireMultiSlotClientForSessionLocked(
     session: AcpSessionMetadata,
     executionMode = session.executionMode,
     loadOptions?: Parameters<AcpRuntimeClient["loadSession"]>[1],
-  ): Promise<AcpRuntimeClient> {
+  ): Promise<AcpClientLease> {
     const { backendId: backend, sessionId } = session;
     const key = JSON.stringify([backend, sessionId]);
     const label = backend === "acp:antigravity" ? "Antigravity" : "Grok";
-    const environment = this.environmentClients.get(key);
-    if (environment) {
+    for (;;) {
+      const environment = this.environmentClients.get(key);
+      if (!environment) break;
       await this.prepareSessionEnvironmentLocked(backend, sessionId, environment.shellEnvironment, executionMode, loadOptions);
       // Preparation drops the record when the session has no setup variables.
       const prepared = this.environmentClients.get(key)?.entry;
-      if (prepared) {
+      if (!prepared) break;
+      // A sweep may have started disposal while preparation returned.
+      if (prepared.disposePromise) continue;
+      const lease = this.leaseClient(prepared.client, prepared);
+      try {
         await this.claimMultiSlotSession(backend, sessionId, prepared);
-        return await prepared.promise;
+        await prepared.promise;
+        return lease;
+      } catch (error) {
+        lease[Symbol.dispose]();
+        throw error;
       }
     }
     const client = await this.getClient(backend, executionMode);
@@ -3294,7 +3329,7 @@ export class AcpBackendAdapter {
       throw new Error(`${label}'s process changed while opening the session. Try again.`);
     }
     await this.claimMultiSlotSession(backend, sessionId, entry);
-    return client;
+    return this.leaseClient(client);
   }
 
   private async claimMultiSlotSession(
@@ -4051,7 +4086,6 @@ export class AcpBackendAdapter {
     this.multiSlotSessionOwners.clear();
     this.environmentClients.clear();
     this.environmentFronts.clear();
-    this.environmentFrontJoins.clear();
     this.retainedAcpClients.clear();
     this.acpClientResolutions.clear();
     this.liveToolUpdateResolver.clear();
