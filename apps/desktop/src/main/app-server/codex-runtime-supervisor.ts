@@ -656,29 +656,33 @@ export class CodexRuntimeSupervisor {
     return await client.listHooks(request?.cwds?.length ? { cwds: request.cwds } : undefined);
   }
 
+  observeCodexOperationTerminal(
+    threadId: string,
+    turnId: string | undefined,
+  ): Readonly<CodexRetryableOperation> | undefined {
+    const candidate = this.context.turnState.retryOperation(threadId);
+    if (!candidate || candidate.terminalObserved || (turnId && candidate.turnId
+      && !candidate.turnId.startsWith("pending:") && candidate.turnId !== turnId)) return undefined;
+
+    // A start response can finalize while the terminal notification is still
+    // being delivered. Give that response the receipt before any observer runs.
+    return this.context.turnState.updateRetry(candidate, {
+      ...(turnId ? { turnId } : {}),
+      terminalObserved: true,
+    });
+  }
+
   async handleCodexTurnTerminalForInvalidIdRecovery(
     notification: Extract<
       AppServerNotification,
       { method: "turn/completed" | "turn/failed" | "turn/cancelled" }
     >,
+    candidate: Readonly<CodexRetryableOperation> | undefined,
   ): Promise<void> {
     const threadId = notification.params.threadId;
     const turnId = turnIdFromTerminalNotification(notification);
-    const candidate = this.context.turnState.retryOperation(threadId);
-    if (
-      candidate
-      && (
-        !candidate.turnId
-        || candidate.turnId.startsWith("pending:")
-        || !turnId
-        || candidate.turnId === turnId
-      )
-    ) {
-      const completedCandidate = this.context.turnState.updateRetry(candidate, {
-        ...(turnId && (!candidate.turnId || candidate.turnId.startsWith("pending:")) ? { turnId } : {}),
-        terminalObserved: true,
-      });
-      this.context.turnState.forgetRetry(threadId);
+    if (candidate) {
+      if (this.context.turnState.ownsRetry(threadId, candidate)) this.context.turnState.forgetRetry(threadId);
       if (
         notification.method === "turn/failed"
         && !(candidate.kind === "compact" && candidate.invalidIdRecoveryAttempted)
@@ -689,7 +693,7 @@ export class CodexRuntimeSupervisor {
         if (this.context.providers.codex.recoverInvalidPersistedResponseMessageIds) {
           try {
             const recovery = await this.queueCodexInvalidIdRecovery(
-              completedCandidate,
+              candidate,
               errorMessageFromTerminalNotification(notification)!,
             );
             void recovery.completion.catch(() => undefined);

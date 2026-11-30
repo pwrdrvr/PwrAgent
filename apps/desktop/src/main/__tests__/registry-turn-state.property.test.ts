@@ -2,16 +2,17 @@ import { readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import fc from "fast-check";
 import ts from "typescript";
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { buildThreadIdentityKey } from "@pwragent/shared/contracts/navigation";
 import {
   type AppServerBackendKind,
   type ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
-import { registryModules } from "../app-server/backend-registry-wiring";
+import { createDesktopBackendRegistry, registryModules } from "../app-server/backend-registry-wiring";
 import type { CodexRetryableCompaction, ReviewSubAgentRecord } from "../app-server/backend-registry-types";
 import { RegistryTurnState } from "../app-server/registry-turn-state";
 import type { StateDb } from "../state/state-db";
+import { createOverlayStoreMock, MockBackendClient } from "./helpers/backend-registry-fixture";
 import { registryWithInMemoryStore } from "./helpers/registry-in-memory-fixture";
 
 it("correlates pending notification delivery with terminals and disposes its receipt", () => {
@@ -300,6 +301,70 @@ it.each<ThreadExecutionMode>(["default", "auto", "full-access"])(
     }
   },
 );
+
+it.each([
+  { scenario: "completion reaches listeners before turn/start returns", readListing: false },
+  { scenario: "an idle provider row is listed while the completed start still owns its reservation", readListing: true },
+])("admits a follow-up when $scenario", async ({ readListing }) => {
+  const identity = { backend: "codex" as const, threadId: "thread" };
+  const submitted = Promise.withResolvers<void>();
+  const startResponse = Promise.withResolvers<{ threadId: string; turnId: string }>();
+  const completionPublished = Promise.withResolvers<void>();
+  const finishDelivery = Promise.withResolvers<void>();
+  const client = new MockBackendClient({ threads: [{
+    id: identity.threadId, source: "codex", title: "Fixture", titleSource: "explicit",
+    linkedDirectories: [], updatedAt: 1, threadStatus: "idle",
+  }] });
+  vi.spyOn(client, "startTurn").mockImplementationOnce(() => {
+    submitted.resolve();
+    return startResponse.promise;
+  });
+  const registry = createDesktopBackendRegistry({
+    codexClient: client, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+  });
+  const firstTurn = { threadId: identity.threadId, turnId: "first" };
+  registry.onEvent(async ({ backend, notification }) => {
+    if (backend === "codex" && notification.method === "turn/completed"
+      && notification.params.turnId === firstTurn.turnId) {
+      completionPublished.resolve();
+      await finishDelivery.promise;
+    }
+  });
+  const request = { ...identity, input: [{ type: "text" as const, text: "Continue" }] };
+  try {
+    const start = registry.startTurn(request);
+    await submitted.promise;
+    await client.emit({
+      method: "turn/started",
+      params: { ...firstTurn, turn: { id: firstTurn.turnId, status: "in_progress" } },
+    });
+    await client.emit({
+      method: "thread/status/changed",
+      params: { threadId: identity.threadId, status: { type: "idle" } },
+    });
+    const completed = client.emit({
+      method: "turn/completed",
+      params: { ...firstTurn, turn: { id: firstTurn.turnId, status: "completed", output: [] } },
+    });
+    await completionPublished.promise;
+    if (readListing) {
+      // A listing can show the start reservation while Codex itself is idle.
+      await expect(registry.listThreads({ backend: "codex" })).resolves.toEqual([
+        expect.objectContaining({ id: identity.threadId, threadStatus: "active" }),
+      ]);
+    }
+    startResponse.resolve(firstTurn);
+    await start;
+    // Finalizing an accepted start cannot give a completed turn ownership again.
+    await expect(registry.startTurn(request)).resolves.toMatchObject({ ...identity, turnId: "turn-1" });
+    finishDelivery.resolve();
+    await completed;
+    expect(registryModules(registry).turnState.retryOperation(identity.threadId)?.turnId).toBe("turn-1");
+  } finally {
+    finishDelivery.resolve();
+    await registry.close();
+  }
+});
 
 it.each([true, false])("settles only the accepted compactions owned by an exited process (scoped=%s)", async (scoped) => {
   const databases: StateDb[] = [];
