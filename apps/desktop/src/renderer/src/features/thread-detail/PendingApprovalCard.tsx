@@ -1,4 +1,5 @@
 import {
+  memo,
   useEffect,
   useId,
   useLayoutEffect,
@@ -76,7 +77,9 @@ export type PendingApprovalCardProps = {
   onRespond?: (action: PendingRequestAction) => Promise<void> | void;
 };
 
-export function PendingApprovalCard(props: PendingApprovalCardProps): ReactElement {
+export const PendingApprovalCard = memo(function PendingApprovalCard(
+  props: PendingApprovalCardProps,
+): ReactElement {
   const model = useMemo(
     () =>
       buildPendingApprovalViewModel({
@@ -87,7 +90,10 @@ export function PendingApprovalCard(props: PendingApprovalCardProps): ReactEleme
       }),
     [props.actions, props.context, props.directoryPaths, props.request],
   );
-  const requestKey = props.request.params.requestId;
+  // Scope local UI state (expanded command, overflow menu, diff disclosure)
+  // to thread + turn + requestId so switching between two threads whose ACP
+  // JSON-RPC request IDs both start at "0" never leaks state.
+  const requestKey = `${props.request.params.threadId}:${props.request.params.turnId ?? ""}:${props.request.params.requestId}`;
   const highRisk = model.warnings.length > 0;
 
   return (
@@ -163,7 +169,7 @@ export function PendingApprovalCard(props: PendingApprovalCardProps): ReactEleme
         </dl>
       ) : null}
 
-      <ApprovalDiffDisclosures context={props.context} />
+      <ApprovalDiffDisclosures context={props.context} requestKey={requestKey} />
 
       <div className="transcript-request__actions">
         {model.inlineActions.map((item) => (
@@ -197,7 +203,7 @@ export function PendingApprovalCard(props: PendingApprovalCardProps): ReactEleme
       </div>
     </div>
   );
-}
+});
 
 function ApprovalKindIcon(props: { kind: PendingApprovalKind }): ReactElement {
   switch (props.kind) {
@@ -219,6 +225,16 @@ function ApprovalKindIcon(props: { kind: PendingApprovalKind }): ReactElement {
   }
 }
 
+function countTextLines(text: string): number {
+  let lines = 1;
+  for (let index = 0; index < text.length; index += 1) {
+    if (text.charCodeAt(index) === 10) {
+      lines += 1;
+    }
+  }
+  return lines;
+}
+
 function PendingApprovalCodeStrip(props: {
   desktopApi?: Pick<DesktopApi, "copyText" | "copyRichText">;
   preview: PendingApprovalCodePreview;
@@ -226,7 +242,7 @@ function PendingApprovalCodeStrip(props: {
   const { preview } = props;
   const [expanded, setExpanded] = useState(false);
   const highlightedLines = useSyntaxHighlight(preview.code, preview.language);
-  const lineCount = useMemo(() => preview.code.split(/\r?\n/).length, [preview.code]);
+  const lineCount = useMemo(() => countTextLines(preview.code), [preview.code]);
   const isLong =
     lineCount > COMMAND_STRIP_COLLAPSE_MAX_LINES
     || preview.code.length > COMMAND_STRIP_COLLAPSE_MAX_CHARS;
@@ -282,6 +298,14 @@ function PendingApprovalOverflowMenu(props: {
   const [placement, setPlacement] = useState<ListboxPlacement | null>(null);
   const showMenu = open && !props.busy;
   const close = (): void => setOpen(false);
+
+  // Close the menu durably when submission starts so a failed submit clearing
+  // `busy` never resurrects an abandoned menu.
+  useEffect(() => {
+    if (props.busy) {
+      setOpen(false);
+    }
+  }, [props.busy]);
 
   useMenuNavigation({
     open: showMenu && placement !== null,
@@ -509,6 +533,7 @@ function ApprovalDiffDisclosure(props: {
 
 function ApprovalDiffDisclosures(props: {
   context: PendingRequestApprovalContext | undefined;
+  requestKey: string;
 }): ReactElement | null {
   const files = props.context?.files?.length
     ? props.context.files
@@ -530,7 +555,7 @@ function ApprovalDiffDisclosures(props: {
       {files.map((file) => (
         <ApprovalDiffDisclosure
           file={file}
-          key={`${file.path}:${file.diffRef?.key ?? file.diff ?? ""}`}
+          key={`${props.requestKey}:${file.path}:${file.diffRef?.key ?? file.diff ?? ""}`}
         />
       ))}
     </div>

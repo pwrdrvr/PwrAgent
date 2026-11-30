@@ -1,13 +1,18 @@
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { AppServerPendingRequestNotification } from "@pwragent/shared/contracts/normalized-app-server";
+import type {
+  AppServerPendingRequestNotification,
+  AppServerThreadEntry,
+} from "@pwragent/shared/contracts/normalized-app-server";
 import {
   buildPendingRequestActions,
   buildPendingRequestApprovalContext,
   type PendingRequestAction,
 } from "@pwragent/shared/pending-request-response";
+import * as pendingApprovalModel from "../pending-approval-model";
 import { PendingApprovalCard } from "../PendingApprovalCard";
+import { TranscriptList } from "../TranscriptList";
 
 afterEach(() => {
   cleanup();
@@ -261,5 +266,132 @@ describe("PendingApprovalCard", () => {
     expect(within(card).getByText("Claude wants to run a command")).toBeInTheDocument();
     expect(within(card).queryByText("Claude requests permission to use Bash.")).not.toBeInTheDocument();
     expect(within(card).getAllByText("https://api.github.com").length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("resets expanded command and More menu state when switching threads whose ACP requestIds collide", () => {
+    const longCommand = Array.from({ length: 8 }, (_, index) => `echo line-${index + 1}`).join("\n");
+    const makeProps = (threadId: string) => {
+      const request: AppServerPendingRequestNotification = {
+        method: "item/commandExecution/requestApproval",
+        params: {
+          threadId,
+          turnId: `turn-${threadId}`,
+          requestId: "0",
+          command: longCommand,
+          availableDecisions: [
+            "accept",
+            { acceptWithExecpolicyAmendment: { execpolicy_amendment: ["echo", "line-1"] } },
+            "cancel",
+          ],
+        },
+      };
+      return {
+        actions: buildPendingRequestActions(request),
+        context: undefined,
+        request,
+      };
+    };
+
+    const { rerender } = render(<PendingApprovalCard {...makeProps("thread-a")} />);
+    fireEvent.click(screen.getByRole("button", { name: "Show all 8 lines" }));
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    expect(screen.getByRole("button", { name: "Collapse" })).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("menu", { name: "More approval choices" })).toBeInTheDocument();
+
+    // Switching to thread-b with the same requestId "0" must reset both states.
+    rerender(<PendingApprovalCard {...makeProps("thread-b")} />);
+    expect(screen.getByRole("button", { name: "Show all 8 lines" })).toHaveAttribute(
+      "aria-expanded",
+      "false",
+    );
+    expect(screen.queryByRole("menu", { name: "More approval choices" })).not.toBeInTheDocument();
+  });
+
+  it("does not resurrect an open More menu after busy transitions back to idle", () => {
+    const request: AppServerPendingRequestNotification = {
+      method: "item/commandExecution/requestApproval",
+      params: {
+        threadId: "thread-1",
+        requestId: "req-busy-1",
+        command: "pnpm test",
+        availableDecisions: [
+          "accept",
+          { acceptWithExecpolicyAmendment: { execpolicy_amendment: ["pnpm", "test"] } },
+          "cancel",
+        ],
+      },
+    };
+    const actions = buildPendingRequestActions(request);
+    const { rerender } = render(
+      <PendingApprovalCard actions={actions} busy={false} context={undefined} request={request} />,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "More" }));
+    expect(screen.getByRole("menu", { name: "More approval choices" })).toBeInTheDocument();
+
+    rerender(
+      <PendingApprovalCard actions={actions} busy={true} context={undefined} request={request} />,
+    );
+    expect(screen.queryByRole("menu", { name: "More approval choices" })).not.toBeInTheDocument();
+
+    // Even if submission fails and busy clears, the menu must stay closed.
+    rerender(
+      <PendingApprovalCard actions={actions} busy={false} context={undefined} request={request} />,
+    );
+    expect(screen.queryByRole("menu", { name: "More approval choices" })).not.toBeInTheDocument();
+  });
+
+  it("keeps command approval projection O(1) across unrelated streaming activity updates", () => {
+    const spy = vi.spyOn(pendingApprovalModel, "buildPendingApprovalViewModel");
+    try {
+      const entries: AppServerThreadEntry[] = [
+        { type: "message", id: "msg-1", role: "user", text: "Run checks" },
+      ];
+      const pendingRequest: AppServerPendingRequestNotification = {
+        method: "item/commandExecution/requestApproval",
+        params: {
+          threadId: "thread-1",
+          requestId: "req-scale-1",
+          command: "pnpm test",
+          additionalPermissions: {
+            macos: { accessibility: true },
+          },
+        },
+      };
+      const { rerender } = render(
+        <TranscriptList
+          entries={entries}
+          loading={false}
+          loadingMore={false}
+          pendingRequest={pendingRequest}
+          threadId="thread-1"
+          onLoadOlder={async () => undefined}
+        />,
+      );
+
+      for (let delta = 1; delta <= 15; delta += 1) {
+        rerender(
+          <TranscriptList
+            entries={entries}
+            loading={false}
+            loadingMore={false}
+            pendingActivityEntry={{
+              type: "activity",
+              id: "act-live",
+              summary: `Step ${delta}`,
+              status: "in_progress",
+              details: [],
+            }}
+            pendingRequest={pendingRequest}
+            threadId="thread-1"
+            onLoadOlder={async () => undefined}
+          />,
+        );
+      }
+
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

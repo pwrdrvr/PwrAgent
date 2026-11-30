@@ -40975,6 +40975,7 @@ div.composer-error-row__toggle {
 
 .transcript-request__identity {
   display: inline-flex;
+  flex: 1 1 auto;
   align-items: center;
   gap: 6px;
   min-width: 0;
@@ -41003,6 +41004,7 @@ div.composer-error-row__toggle {
 
 .transcript-request__context {
   flex: 0 1 auto;
+  max-width: 45%;
   min-width: 0;
   overflow: hidden;
   color: var(--text-muted);
@@ -41409,7 +41411,8 @@ div.composer-error-row__toggle {
   padding: 0 10px;
   max-width: 100%;
   font-size: 12.5px;
-  white-space: nowrap;
+  white-space: normal;
+  text-align: center;
 }
 
 .transcript-request__action-label {

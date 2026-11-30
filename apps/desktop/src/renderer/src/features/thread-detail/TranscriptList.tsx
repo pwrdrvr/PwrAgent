@@ -767,15 +767,32 @@ export function TranscriptList(props: TranscriptListProps) {
       ),
     [props.transientMessage, props.transientMessages],
   );
+  // Only file-change approvals without embedded or request-carried file lists
+  // infer files from transcript activity; keep command and self-contained
+  // approvals O(1) across unrelated streaming deltas.
+  const pendingApprovalEntries = useMemo(() => {
+    const request = props.pendingRequest;
+    if (!request || !request.method.includes("fileChange/requestApproval")) {
+      return undefined;
+    }
+    const params = request.params;
+    const hasEmbeddedFiles =
+      Array.isArray(params.changes)
+      || Array.isArray(params.files)
+      || Array.isArray(params.fileChanges)
+      || Array.isArray(params.file_changes);
+    return hasEmbeddedFiles ? undefined : transcriptEntries;
+  }, [props.pendingRequest, transcriptEntries]);
+
   const pendingApprovalContext = useMemo(
     () =>
       props.pendingRequest
         ? buildPendingRequestApprovalContext(props.pendingRequest, {
             directoryPaths: props.directoryPaths,
-            entries: transcriptEntries,
+            entries: pendingApprovalEntries,
           })
         : undefined,
-    [props.directoryPaths, props.pendingRequest, transcriptEntries],
+    [props.directoryPaths, props.pendingRequest, pendingApprovalEntries],
   );
   // `directoryPaths` is rebuilt by the caller on every render, so passing the
   // array itself would hand every transcript row a new prop on every streamed

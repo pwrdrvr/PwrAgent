@@ -5927,19 +5927,48 @@ function permissionPrompt(
   const trimmedTitle = title.trim();
   const trimmedCommand = command?.trim();
   if (kind?.toLowerCase() === "execute") {
+    const strippedTitle = stripLeadingExecuteVerb(trimmedTitle);
+    const normalizedTitle = normalizeWhitespace(strippedTitle);
+    const normalizedUnwrappedTitle = normalizeWhitespace(stripPermissionShellLauncher(strippedTitle));
+    const normalizedCommand = trimmedCommand ? normalizeWhitespace(trimmedCommand) : "";
+    const normalizedUnwrappedCommand = trimmedCommand
+      ? normalizeWhitespace(stripPermissionShellLauncher(trimmedCommand))
+      : "";
+    const isGenericExecuteTitle =
+      !normalizedTitle
+      || normalizedTitle === "ACP tool call"
+      || /^(?:a\s+)?(?:shell\s+)?command$/i.test(normalizedTitle)
+      || isGenericShellToolTitle(normalizedTitle);
     const titleDuplicatesCommand = Boolean(
-      trimmedCommand
-      && trimmedTitle
-      && (trimmedTitle === trimmedCommand || isGenericShellToolTitle(trimmedTitle)),
+      normalizedCommand
+      && (normalizedTitle === normalizedCommand
+        || normalizedUnwrappedTitle === normalizedCommand
+        || normalizedUnwrappedTitle === normalizedUnwrappedCommand),
     );
-    if (titleDuplicatesCommand || !trimmedTitle || trimmedTitle === "ACP tool call") {
+    if (titleDuplicatesCommand || isGenericExecuteTitle) {
       return `${requesterName} wants to run a command`;
     }
-    return `${requesterName} wants to run ${trimmedTitle}`;
+    return `${requesterName} wants to run ${strippedTitle}`;
   }
   return kind
     ? `${requesterName} wants to run ${kind}: ${title}`
     : `${requesterName} wants to run ${title}`;
+}
+
+function stripLeadingExecuteVerb(value: string): string {
+  const match = /^(?:run|execute)\s+([\s\S]+)$/i.exec(value);
+  return match?.[1]?.trim() ?? value;
+}
+
+function stripPermissionShellLauncher(command: string): string {
+  const match = command.match(
+    /^(?:\/[/\w]*\/)?(?:bash|zsh|sh|dash|ksh|tcsh|fish)\s+-lc\s+(['"])([\s\S]*)\1\s*$/,
+  );
+  return match ? match[2] : command;
+}
+
+function normalizeWhitespace(value: string): string {
+  return value.trim().replace(/\s+/g, " ");
 }
 
 function readPermissionCwd(toolCall: Record<string, unknown>): string | undefined {

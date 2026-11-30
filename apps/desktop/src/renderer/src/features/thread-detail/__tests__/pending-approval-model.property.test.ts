@@ -161,6 +161,48 @@ describe("buildPendingApprovalViewModel properties", () => {
     );
   });
 
+  it("lifts requester lead-in paragraphs without leaking 'a command' or duplicated commands into trailing prose", () => {
+    const explanationArb = fc
+      .stringMatching(/^[A-Za-z][A-Za-z0-9 ,.-]{6,40}$/)
+      .map((value) => value.trim())
+      .filter((value) => value.length > 0 && !/^Security warning:/i.test(value));
+
+    fc.assert(
+      fc.property(
+        requesterArb,
+        commandArb,
+        explanationArb,
+        fc.constantFrom("generic", "execute-cmd"),
+        (requester, command, explanation, leadKind) => {
+          const lead =
+            leadKind === "generic"
+              ? `${requester} wants to run a command`
+              : `${requester} wants to run execute: ${command}`;
+          const prompt = `${lead}\n\n${explanation}`;
+          const request: AppServerPendingRequestNotification = {
+            method: "item/commandExecution/requestApproval",
+            params: {
+              threadId: "thread-1",
+              requestId: "req-1",
+              prompt,
+              reason: prompt,
+              command,
+            },
+          };
+          const model = buildPendingApprovalViewModel({
+            request,
+            context: undefined,
+            actions: buildPendingRequestActions(request),
+          });
+
+          expect(model.title).toBe(`${requester} wants to run a command`);
+          expect(model.prose).toBe(explanation);
+          expect(model.codePreview?.code).toBe(command);
+        },
+      ),
+    );
+  });
+
   it("partitions actions cleanly with primary first, bounded inline row, and no dropped or duplicated choices", () => {
     const decisionArb = fc.constantFrom<PendingRequestAction["decision"]>(
       "accept",
@@ -358,5 +400,56 @@ describe("buildPendingApprovalViewModel examples", () => {
         fullValue: "/repo/README.md",
       }),
     ]);
+  });
+
+  it("deduplicates Run wrapper around shell-launched command when commandActions supply the inner command", () => {
+    const request: AppServerPendingRequestNotification = {
+      method: "item/commandExecution/requestApproval",
+      params: {
+        threadId: "thread-1",
+        requestId: "req-1",
+        prompt: "Run /bin/zsh -lc 'git status && git diff'",
+        command: "/bin/zsh -lc 'git status && git diff'",
+        commandActions: [
+          { type: "read", command: "git status" },
+          { type: "read", command: "git diff" },
+        ],
+      },
+    };
+    const model = buildPendingApprovalViewModel({
+      request,
+      context: undefined,
+      actions: buildPendingRequestActions(request),
+    });
+
+    expect(model.codePreview?.code).toBe("git status && git diff");
+    expect(model.prose).toBeUndefined();
+  });
+
+  it("preserves top-level context.action on a single file without per-file action", () => {
+    const request: AppServerPendingRequestNotification = {
+      method: "item/fileChange/requestApproval",
+      params: {
+        threadId: "thread-1",
+        requestId: "req-1",
+        action: "update",
+        files: [{ path: "/repo/a.ts" }],
+      },
+    };
+    const context = buildPendingRequestApprovalContext(request, {
+      directoryPaths: ["/repo"],
+    });
+    const model = buildPendingApprovalViewModel({
+      request,
+      context,
+      actions: buildPendingRequestActions(request),
+      directoryPaths: ["/repo"],
+    });
+
+    expect(model.facts[0]).toMatchObject({
+      label: "File",
+      value: "a.ts",
+      badge: "update",
+    });
   });
 });

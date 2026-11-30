@@ -422,27 +422,52 @@ function analyzeCommandText(
     return {};
   }
 
+  const wholeResult = analyzeSingleCommandParagraph(text, command);
+  if (wholeResult.matched) {
+    return {
+      ...(wholeResult.headerTitle ? { headerTitle: wholeResult.headerTitle } : {}),
+      ...(wholeResult.prose ? { prose: wholeResult.prose } : {}),
+    };
+  }
+
+  // Handle multi-paragraph prompts where paragraph 1 is a requester/command
+  // lead-in and subsequent paragraphs carry distinct explanation.
+  const paragraphSplit = text.indexOf("\n\n");
+  if (paragraphSplit > 0) {
+    const firstParagraph = text.slice(0, paragraphSplit).trim();
+    const trailingProse = text.slice(paragraphSplit + 2).trim();
+    const firstResult = analyzeSingleCommandParagraph(firstParagraph, command);
+    if (firstResult.matched) {
+      const prose = [firstResult.prose, trailingProse].filter(Boolean).join("\n\n") || undefined;
+      return {
+        ...(firstResult.headerTitle ? { headerTitle: firstResult.headerTitle } : {}),
+        ...(prose ? { prose } : {}),
+      };
+    }
+  }
+
+  // Distinct explanation / reason: keep it visible below the header.
+  return { prose: text };
+}
+
+function analyzeSingleCommandParagraph(
+  text: string,
+  command: string,
+): { matched: boolean; headerTitle?: string; prose?: string } {
   const normalizedCommand = normalizeCompare(command);
   const normalizedText = normalizeCompare(text);
 
-  // Exact or trivial repetition of the command itself.
-  if (
-    normalizedText === normalizedCommand
-    || normalizedText === normalizeCompare(`Run ${command}`)
-    || normalizedText === normalizeCompare(`Execute ${command}`)
-  ) {
-    return {};
+  // Exact or trivial repetition of the command itself (with or without Run/Execute or shell wrapper).
+  if (matchesCommandText(text, normalizedText, normalizedCommand)) {
+    return { matched: true };
   }
 
   // Kimi-style "Requesting approval to Running: <cmd>".
   const kimiMatch = /^Requesting approval to Running:\s*([\s\S]+)$/i.exec(text);
   if (kimiMatch?.[1]) {
     const extracted = kimiMatch[1].trim();
-    if (
-      normalizeCompare(extracted) === normalizedCommand
-      || normalizeCompare(stripShellLauncher(extracted)) === normalizedCommand
-    ) {
-      return {};
+    if (matchesCommandText(extracted, normalizeCompare(extracted), normalizedCommand)) {
+      return { matched: true };
     }
   }
 
@@ -451,9 +476,9 @@ function analyzeCommandText(
   if (claudeMatch?.[1]) {
     const toolName = claudeMatch[1].trim();
     if (isGenericShellToolName(toolName)) {
-      return { headerTitle: "Claude wants to run a command" };
+      return { matched: true, headerTitle: "Claude wants to run a command" };
     }
-    return { headerTitle: `Claude wants to use ${toolName}` };
+    return { matched: true, headerTitle: `Claude wants to use ${toolName}` };
   }
 
   // ACP / requester lead-in: "<Requester> wants to run [execute:] <rest>".
@@ -468,24 +493,56 @@ function analyzeCommandText(
     const normalizedRest = normalizeCompare(rest);
     const restIsCommandOrGeneric =
       normalizedRest === "a command"
-      || normalizedRest === normalizedCommand
-      || normalizeCompare(stripShellLauncher(rest)) === normalizedCommand
+      || /^(?:run\s+)?(?:a\s+)?(?:shell\s+)?command$/i.test(normalizedRest)
+      || matchesCommandText(rest, normalizedRest, normalizedCommand)
       || (Boolean(rawKind) && isGenericShellToolName(rest));
 
     if (restIsCommandOrGeneric) {
-      return { headerTitle: `${requester} wants to run a command` };
+      return { matched: true, headerTitle: `${requester} wants to run a command` };
     }
     if (!rest.includes("\n") && requester.length + rest.length + 14 <= MAX_HEADER_TITLE_LENGTH) {
-      return { headerTitle: `${requester} wants to run ${rest}` };
+      return { matched: true, headerTitle: `${requester} wants to run ${rest}` };
+    }
+    // If rest spans multiple paragraphs (e.g. a lead-in + explanation), let the
+    // caller's paragraph split handle it rather than leaking lead-in text.
+    if (rest.includes("\n\n")) {
+      return { matched: false };
     }
     return {
+      matched: true,
       headerTitle: `${requester} wants to run a command`,
       prose: rest,
     };
   }
 
-  // Distinct explanation / reason: keep it visible below the header.
-  return { prose: text };
+  return { matched: false };
+}
+
+function matchesCommandText(
+  rawText: string,
+  normalizedText: string,
+  normalizedCommand: string,
+): boolean {
+  if (normalizedText === normalizedCommand) {
+    return true;
+  }
+  const strippedLauncher = stripShellLauncher(rawText);
+  if (strippedLauncher !== rawText && normalizeCompare(strippedLauncher) === normalizedCommand) {
+    return true;
+  }
+  const verbMatch = /^(?:run|execute)\s+([\s\S]+)$/i.exec(rawText);
+  if (verbMatch?.[1]) {
+    const body = verbMatch[1].trim();
+    const normalizedBody = normalizeCompare(body);
+    if (normalizedBody === normalizedCommand) {
+      return true;
+    }
+    const unwrappedBody = stripShellLauncher(body);
+    if (unwrappedBody !== body && normalizeCompare(unwrappedBody) === normalizedCommand) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function analyzeFileText(
@@ -555,11 +612,15 @@ function resolveApprovalFiles(
     return [];
   }
   if (context.files?.length) {
-    return context.files.map((file) => ({
-      ...(file.action ? { action: file.action } : {}),
-      displayPath: file.displayPath,
-      path: file.path,
-    }));
+    const fallbackAction = context.files.length === 1 ? context.action : undefined;
+    return context.files.map((file) => {
+      const action = file.action ?? fallbackAction;
+      return {
+        ...(action ? { action } : {}),
+        displayPath: file.displayPath,
+        path: file.path,
+      };
+    });
   }
   if (context.displayPath && context.path) {
     return [
@@ -589,6 +650,15 @@ function buildApprovalFacts(params: {
 }): PendingApprovalFact[] {
   const { context, files, networkTarget } = params;
   const facts: PendingApprovalFact[] = [];
+
+  if (files.length === 0 && context?.action) {
+    facts.push({
+      key: "action",
+      label: "Action",
+      value: context.action,
+      mono: true,
+    });
+  }
 
   if (files.length === 1) {
     const file = files[0]!;
