@@ -104,12 +104,8 @@ export default async function setup(project: TestProject): Promise<() => Promise
     await Promise.all([...fixtures.values()].map((fixture) => fixture.dispose()));
   };
   const prepare = async (specifications: TestSpecification[], rerun = false): Promise<void> => {
-    // Vitest applies sharding inside the pool, after global setup. Follow the
-    // configured sequencer, as the CI completeness reporter does.
-    const selected = project.vitest.config.shard
-      ? await new project.vitest.config.sequence.sequencer(project.vitest).shard(specifications)
-      : specifications;
-    const required = nativeHelperConsumers(selected.filter((spec) => spec.project === project).map((spec) => spec.moduleId));
+    // Vitest has already selected the shard before global setup and reruns.
+    const required = nativeHelperConsumers(specifications.filter((spec) => spec.project === project).map((spec) => spec.moduleId));
     await Promise.all(required.map(async (consumer) => {
       let fixture = fixtures.get(consumer);
       // These suites used to compile on every rerun. Build selected Windows

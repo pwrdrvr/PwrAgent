@@ -139,12 +139,12 @@ export async function withVitestImpact(root, callback, config = "vitest.linux-ci
     const loadGraph = async () => {
       if (graph) return graph;
       const baseline = await related([".local/ci/nonexistent-impact-graph-control"]);
-      if (baseline.length) {
-        return graph = { full: { mode: "full", reason: "Vitest graph has unrelated transform or resolution errors", tests: baseline.length } };
-      }
       const environments = [...new Set(ctx.projects.flatMap((project) => Object.values(project.vite.environments)))];
       const unresolved = await findUnresolvedStaticImport(environments);
       if (unresolved) return graph = { full: { mode: "full", reason: "unresolved static import in Vitest graph", ...unresolved } };
+      if (baseline.length) {
+        return graph = { full: { mode: "full", reason: "Vitest graph has unrelated transform or resolution errors", tests: baseline.length } };
+      }
 
       const edges = new Map();
       for (const environment of environments) {

@@ -66,12 +66,8 @@ export default async function setup(project: TestProject): Promise<() => Promise
   const consumer = (file: string) => normalizeFile(path.join(testDirectory, file));
   let preparing = Promise.resolve();
   const prepare = async (specifications: TestSpecification[], rerun = false): Promise<void> => {
-    // Global setup runs before the pool applies its configured shard.
-    const { config } = project.vitest;
-    const selected = config.shard
-      ? await new config.sequence.sequencer(project.vitest).shard([...specifications])
-      : specifications;
-    const files = new Set(selected.filter((spec) => spec.project === project).map((spec) => normalizeFile(spec.moduleId)));
+    // Vitest has already selected the shard before global setup and reruns.
+    const files = new Set(specifications.filter((spec) => spec.project === project).map((spec) => normalizeFile(spec.moduleId)));
     preparing = preparing.then(async () => {
       let builder: Promise<HeadlessBuilder> | undefined;
       const loadBuilder = () => builder ??= (async () => {

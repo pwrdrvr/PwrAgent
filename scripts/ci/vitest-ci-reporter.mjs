@@ -17,13 +17,8 @@ export default class CiRetryReporter {
   }
 
   async onTestRunStart(specifications) {
-    // Vitest announces the full workspace here, then applies the configured
-    // sequencer's shard inside the pool. Use that same selection so the
-    // completeness check covers this lane rather than every lane.
-    const selected = this.context.config.shard
-      ? await new this.context.config.sequence.sequencer(this.context).shard([...specifications])
-      : specifications;
-    this.planned = selected.map((specification) => JSON.stringify([specification.project.name, specification.moduleId]));
+    // Vitest announces the already-selected shard before starting its pool.
+    this.planned = specifications.map((specification) => JSON.stringify([specification.project.name, specification.moduleId]));
   }
 
   onTestModuleEnd(module) {

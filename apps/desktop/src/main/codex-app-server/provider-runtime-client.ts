@@ -185,7 +185,7 @@ export function createProviderRuntimeClient(
   let generation = 0;
 
   const invoke = (client: CodexAppServerClient, method: Method, args: unknown[]): unknown =>
-    (client[method] as Callback).apply(client, args);
+    Reflect.apply(client[method] as Callback, client, args);
   const providerForThread = (threadId: string): string | undefined => {
     if (owners.has(threadId)) return owners.get(threadId);
     return primary.modelProviderForThread?.(threadId)

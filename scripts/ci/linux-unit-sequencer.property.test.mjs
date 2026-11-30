@@ -113,8 +113,8 @@ it("gives the completion reporter the same selection as the test pool", async ()
     ctx.config.sequence = { sequencer: LinuxUnitSequencer };
     const reporter = new CiRetryReporter();
     reporter.onInit(ctx);
-    await reporter.onTestRunStart(specs);
     const selected = await new LinuxUnitSequencer(ctx).shard(specs);
+    await reporter.onTestRunStart(selected);
     expect(reporter.planned).toEqual(selected.map((spec) => JSON.stringify([spec.project.name, spec.moduleId])));
   }
 });
