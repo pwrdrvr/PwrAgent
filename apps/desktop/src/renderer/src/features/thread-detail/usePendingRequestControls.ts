@@ -147,6 +147,12 @@ export function usePendingRequestControls({
       onPendingUserInputChange: (state: PendingQuestionnaireState) => {
         updatePendingUserInput?.(state.requestId, () => state);
       },
+      onPendingUserInputUpdate: (
+        requestId: string,
+        updater: (state: PendingQuestionnaireState) => PendingQuestionnaireState,
+      ) => {
+        updatePendingUserInput?.(requestId, updater);
+      },
       onSubmitPendingUserInput: async (state: PendingQuestionnaireState) => {
         await submitRequest(
           state.requestId,

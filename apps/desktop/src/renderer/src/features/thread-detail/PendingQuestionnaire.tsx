@@ -41,6 +41,16 @@ type PendingQuestionnaireProps = {
   onChange: (state: PendingQuestionnaireState) => void;
   onSubmit: (state: PendingQuestionnaireState) => Promise<void> | void;
   /**
+   * Apply a change to the request's current state rather than to the state
+   * this card last rendered. A screenshot finishes preparing after the paste,
+   * and a whole-state replacement built from an older render drops whatever
+   * landed in between, such as a second screenshot.
+   */
+  onUpdate?: (
+    requestId: string,
+    updater: (state: PendingQuestionnaireState) => PendingQuestionnaireState,
+  ) => void;
+  /**
    * Why screenshots cannot ride on this answer, such as an owner on an older
    * build. Pasting one then says so instead of attaching it.
    */
@@ -124,8 +134,8 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
     () => new Map(),
   );
   const [imageError, setImageError] = useState<{ questionId: string; message: string }>();
-  // Images finish preparing after the paste; apply them to the state the
-  // operator has by then, not the state they pasted into.
+  // Without onUpdate, images finishing after the paste apply to the state
+  // the card has rendered by then, not the state they were pasted into.
   const latestStateRef = useRef(props.state);
   latestStateRef.current = props.state;
   const textAnswer = answer?.kind === "text"
@@ -151,6 +161,17 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
   const canMoveNext = canAdvanceQuestionnaire(props.state) && !preparingImages;
   const canSubmit = canSubmitQuestionnaire(props.state) && !preparingImages;
   const questionImages = questionnaireQuestionImages(props.state);
+  const sendsOnChoice = isLastQuestion && !question.multiSelect;
+
+  const change = (
+    updater: (state: PendingQuestionnaireState) => PendingQuestionnaireState,
+  ) => {
+    if (props.onUpdate) {
+      props.onUpdate(props.state.requestId, updater);
+      return;
+    }
+    props.onChange(updater(props.state));
+  };
 
   const submitOrAdvance = () => {
     if (props.busy) return;
@@ -158,7 +179,7 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
       if (canSubmit) void props.onSubmit(props.state);
       return;
     }
-    if (canMoveNext) props.onChange(goToNextQuestion(props.state));
+    if (canMoveNext) change(goToNextQuestion);
   };
 
   /** Returns whether the transfer carried images, so the caller keeps them out of the text. */
@@ -179,6 +200,7 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
     );
     if (accepted.length === 0) return true;
 
+    const requestId = props.state.requestId;
     const startIndex = (props.state.images?.length ?? 0) + preparingImageCount;
     const adjustPreparing = (delta: number) => {
       setPreparingByQuestion((current) => {
@@ -201,9 +223,14 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
       ),
     )
       .then((images) => {
+        if (props.onUpdate) {
+          // Keyed by request: once it is answered or replaced, they land nowhere.
+          props.onUpdate(requestId, (current) => addQuestionnaireImages(current, questionId, images));
+          return;
+        }
         const current = latestStateRef.current;
         // The card moved on to another request; these belong to none of it.
-        if (current.requestId !== props.state.requestId) return;
+        if (current.requestId !== requestId) return;
         props.onChange(addQuestionnaireImages(current, questionId, images));
       })
       .catch((error: unknown) => {
@@ -269,12 +296,14 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
                 }`}
                 type="button"
                 aria-pressed={selected}
-                disabled={props.busy}
+                // A choice on the last question sends the answer at once, so
+                // it waits for a screenshot still preparing, as Submit does.
+                disabled={props.busy || (sendsOnChoice && preparingImages)}
                 onClick={() => {
                   // A multi-select answer is done only when the operator
                   // says so, so a choice never moves on by itself.
                   if (question.multiSelect) {
-                    props.onChange(toggleQuestionnaireOption(props.state, option.key));
+                    change((current) => toggleQuestionnaireOption(current, option.key));
                     return;
                   }
                   if (isLastQuestion) {
@@ -283,7 +312,7 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
                     return;
                   }
 
-                  props.onChange(answerQuestionnaireOptionAndAdvance(props.state, option.key));
+                  change((current) => answerQuestionnaireOptionAndAdvance(current, option.key));
                 }}
               >
                 <span className="transcript-questionnaire__option-label">
@@ -319,7 +348,8 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
               rows={1}
               onChange={(event) => {
                 resizeFreeformTextarea(event.currentTarget);
-                props.onChange(answerQuestionnaireText(props.state, event.target.value));
+                const value = event.target.value;
+                change((current) => answerQuestionnaireText(current, value));
               }}
               onKeyDown={(event) => {
                 if (!isAnswerSubmitKey(event)) return;
@@ -355,7 +385,7 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
                     onClick={() => {
                       // A limit or read error is about the set being changed.
                       setImageError(undefined);
-                      props.onChange(removeQuestionnaireImage(props.state, image.id));
+                      change((current) => removeQuestionnaireImage(current, image.id));
                     }}
                   >
                     <CloseIcon aria-hidden="true" size={10} />
@@ -385,7 +415,7 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
           disabled={props.busy || props.state.currentIndex === 0}
           type="button"
           onClick={() => {
-            props.onChange(goToPreviousQuestion(props.state));
+            change(goToPreviousQuestion);
           }}
         >
           Back
@@ -407,7 +437,7 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
             disabled={props.busy || !canMoveNext}
             type="button"
             onClick={() => {
-              props.onChange(goToNextQuestion(props.state));
+              change(goToNextQuestion);
             }}
           >
             Next

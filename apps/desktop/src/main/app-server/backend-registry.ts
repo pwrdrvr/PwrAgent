@@ -1326,6 +1326,8 @@ export class DesktopBackendRegistry {
   >();
   private readonly unsubscribers: Array<() => void> = [];
   private readonly pendingServerRequests = new Map<string, PendingServerRequest>();
+  /** Requests an answer is being applied to; a second answer is refused. */
+  private readonly answeringServerRequests = new Set<string>();
   private readonly fileChangeApprovalContexts = new Map<
     string,
     PendingRequestApprovalContext
@@ -18137,6 +18139,25 @@ export class DesktopBackendRegistry {
     if (!pending) {
       throw new Error(`No pending server request found for ${params.requestId}`);
     }
+    // Claim the request before the first await. Keeping an answer's
+    // screenshots copies files, and a second answer from another surface
+    // would otherwise also find it pending and be accepted too.
+    if (this.answeringServerRequests.has(key)) {
+      throw new Error(`Server request ${params.requestId} is already being answered`);
+    }
+    this.answeringServerRequests.add(key);
+    try {
+      return await this.submitClaimedServerRequest(params, key, pending);
+    } finally {
+      this.answeringServerRequests.delete(key);
+    }
+  }
+
+  private async submitClaimedServerRequest(
+    params: SubmitServerRequestRequest,
+    key: string,
+    pending: PendingServerRequest,
+  ): Promise<SubmitServerRequestResponse> {
     const answeredLatestRequest =
       this.getPendingRequestForThread(params)?.params.requestId === params.requestId;
     const response = await this.withQuestionnaireAnswerImages(params, pending.notification);

@@ -240,6 +240,10 @@ type TranscriptListProps = {
     projectGrant?: boolean,
   ) => Promise<void>;
   onPendingUserInputChange?: (state: PendingQuestionnaireState) => void;
+  onPendingUserInputUpdate?: (
+    requestId: string,
+    updater: (state: PendingQuestionnaireState) => PendingQuestionnaireState,
+  ) => void;
   onSubmitPendingUserInput?: (state: PendingQuestionnaireState) => Promise<void>;
   onLoadOlder: () => Promise<void>;
   onLinkedMessageHandled?: () => void;
@@ -1771,6 +1775,7 @@ export function TranscriptList(props: TranscriptListProps) {
               onChange={(state) => {
                 props.onPendingUserInputChange?.(state);
               }}
+              onUpdate={props.onPendingUserInputUpdate}
               onSubmit={async (state) => {
                 await props.onSubmitPendingUserInput?.(state);
               }}
