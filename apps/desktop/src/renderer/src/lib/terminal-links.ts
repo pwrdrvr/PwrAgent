@@ -7,6 +7,7 @@ import type {
   Terminal,
 } from "@xterm/xterm";
 import type { WebLinksAddon } from "@xterm/addon-web-links";
+import { isFilePreviewPath } from "@pwragent/shared/file-preview";
 
 export type TerminalFileLinkTarget = {
   path: string;
@@ -76,7 +77,7 @@ export function parseFileUriTarget(rawUri: string): TerminalFileLinkTarget | und
       column = positiveInt(suffixMatch[2]);
     }
   }
-  if (!decodedPath) return undefined;
+  if (!decodedPath || !isFilePreviewPath(decodedPath)) return undefined;
   const label = pathBasename(decodedPath);
   return {
     path: decodedPath,
@@ -179,29 +180,28 @@ export function createOsc8LinkHandler(
   };
 }
 
-// Matches POSIX/Windows paths with an explicit file extension or directory
-// segment plus optional `:line`, `:line:col`, or `(line,col)` suffix.
+// Matches POSIX/Windows paths with a directory segment or a bare filename
+// (including multi-dot stems like `index.test.ts:10:5` or `Makefile:12`)
+// plus optional `:line`, `:line:col`, or `(line,col)` suffix.
 const FILE_TOKEN_PATTERN =
-  /(?:[A-Za-z]:\\[^\s"'`<>|()[\]{}]+|(?:~\/|\.\.?\/|\/)?(?:[A-Za-z0-9_.@-]+[\\/])+[A-Za-z0-9_.@-]+|(?:[A-Za-z0-9_-]+\.[A-Za-z0-9]{1,10}(?::\d+(?::\d+)?|\(\d+(?:,\d+)?\))))(?::\d+(?::\d+)?|\(\d+(?:,\d+)?\))?/g;
+  /(?:[A-Za-z]:\\[^\s"'`<>|()[\]{}]+|(?:~\/|\.\.?\/|\/)?(?:[A-Za-z0-9_.@-]+[\\/])+[A-Za-z0-9_.@-]+|(?:[A-Za-z0-9_.-]+(?::\d+(?::\d+)?|\(\d+(?:,\d+)?\))))(?::\d+(?::\d+)?|\(\d+(?:,\d+)?\))?/g;
 
 const URL_SPAN_PATTERN = /\bhttps?:\/\/[^\s"'`<>]+/gi;
 
-const KNOWN_FILENAME_WITHOUT_EXT = new Set([
-  "Dockerfile",
-  "Makefile",
-  "Procfile",
-  "LICENSE",
-  "README",
-  "CHANGELOG",
-]);
+export type TerminalPathResolveOptions = {
+  /** Remote federated terminals must never expand `~/` against the viewer's local home directory. */
+  isRemote?: boolean;
+};
 
 /**
- * Extracts clickable workspace `file:line:col` matches from a logical terminal
- * line, skipping HTTP(S) URLs, bare hostnames, and numeric version strings.
+ * Extracts clickable previewable workspace `file:line:col` matches from a
+ * logical terminal line, skipping HTTP(S) URLs, hostnames, secrets, and
+ * unpreviewable files.
  */
 export function findWorkspaceFileLinks(
   lineText: string,
   cwd?: string,
+  options?: TerminalPathResolveOptions,
 ): WorkspaceFileLinkMatch[] {
   if (!lineText) return [];
   const urlSpans: Array<{ start: number; end: number }> = [];
@@ -229,14 +229,15 @@ export function findWorkspaceFileLinks(
     if (urlCursor < urlSpans.length && endIndex > urlSpans[urlCursor]!.start) {
       continue;
     }
-    // Reject tokens immediately preceded by `://`, `@`, or identifier chars
-    // (e.g. email addresses or URL host paths).
+    // Reject tokens immediately preceded by `://`, `@`, `.`, slashes, or
+    // identifier chars so matches cannot start mid-token (e.g. after a dot in
+    // `api.example.com:8080` or an email/URL host path).
     const before = startIndex > 0 ? lineText[startIndex - 1] : undefined;
-    if (before && /[A-Za-z0-9_@:]/.test(before)) {
+    if (before && /[A-Za-z0-9_@:./\\]/.test(before)) {
       continue;
     }
 
-    const parsed = parseWorkspaceFileToken(rawText, cwd);
+    const parsed = parseWorkspaceFileToken(rawText, cwd, options);
     if (!parsed) continue;
     matches.push({
       ...parsed,
@@ -251,6 +252,7 @@ export function findWorkspaceFileLinks(
 function parseWorkspaceFileToken(
   rawText: string,
   cwd?: string,
+  options?: TerminalPathResolveOptions,
 ): TerminalFileLinkTarget | undefined {
   let pathPart = rawText;
   let line: number | undefined;
@@ -277,9 +279,6 @@ function parseWorkspaceFileToken(
   if (/^\d+(?:\.\d+)+$/.test(pathPart)) {
     return undefined;
   }
-  // Skip bare hostnames without path separator when there is no line number
-  // (e.g., `example.com`), and require either a path separator or a known
-  // file-extension + line suffix.
   const hasSeparator = pathPart.includes("/") || pathPart.includes("\\");
   const base = pathBasename(pathPart);
   if (!hasSeparator && line === undefined) {
@@ -288,18 +287,9 @@ function parseWorkspaceFileToken(
   if (!base || base === "." || base === "..") {
     return undefined;
   }
-  if (!hasSeparator && !base.includes(".") && !KNOWN_FILENAME_WITHOUT_EXT.has(base)) {
-    return undefined;
-  }
-  // Require a plausible filename (extension or known extensionless file) when
-  // matching a slash path without line numbers so ratios like `1/2` or
-  // `foo/bar` aren't treated as files unless they look like a file path.
-  if (hasSeparator && line === undefined && !base.includes(".") && !KNOWN_FILENAME_WITHOUT_EXT.has(base)) {
-    return undefined;
-  }
 
-  const resolvedPath = resolveTerminalPath(pathPart, cwd);
-  if (!resolvedPath) return undefined;
+  const resolvedPath = resolveTerminalPath(pathPart, cwd, options);
+  if (!resolvedPath || !isFilePreviewPath(resolvedPath)) return undefined;
 
   return {
     path: resolvedPath,
@@ -309,13 +299,18 @@ function parseWorkspaceFileToken(
   };
 }
 
-export function resolveTerminalPath(rawPath: string, cwd?: string): string | undefined {
+export function resolveTerminalPath(
+  rawPath: string,
+  cwd?: string,
+  options?: TerminalPathResolveOptions,
+): string | undefined {
   const trimmed = rawPath.trim();
   if (!trimmed) return undefined;
   if (trimmed.startsWith("/") || /^[A-Za-z]:[\\/]/.test(trimmed)) {
     return normalizePosixOrWindowsPath(trimmed);
   }
   if (trimmed.startsWith("~/")) {
+    if (options?.isRemote) return undefined;
     const home = typeof window !== "undefined"
       ? (window as unknown as { __pwragentHomeDir?: string }).__pwragentHomeDir
       : undefined;
@@ -394,7 +389,8 @@ function extractRowTextAndColumns(
   let rawText = "";
   const startCols: number[] = [];
   const endCols: number[] = [];
-  let lastNonEmptyLength = 0;
+  let lastWrittenLength = 0;
+  let lastNonWhitespaceLength = 0;
   const maxCol = Math.min(cols, typeof line.length === "number" ? line.length : cols);
 
   for (let col = 0; col < maxCol; col += 1) {
@@ -411,16 +407,23 @@ function extractRowTextAndColumns(
       startCols.push(cellStart);
       endCols.push(cellEnd);
     }
-    if (chars && chars !== " ") {
-      lastNonEmptyLength = rawText.length;
+    if (chars) {
+      lastWrittenLength = rawText.length;
+      if (chars !== " ") {
+        lastNonWhitespaceLength = rawText.length;
+      }
     }
   }
 
-  if (trimRight && lastNonEmptyLength < rawText.length) {
+  // Always drop trailing unwritten empty cells (e.g. wide-char wrap padding at
+  // `cols - 1`) so wrapped rows do not gain a synthetic space, while preserving
+  // literal trailing spaces on non-final wrapped rows.
+  const finalLength = trimRight ? lastNonWhitespaceLength : lastWrittenLength;
+  if (finalLength < rawText.length) {
     return {
-      text: rawText.slice(0, lastNonEmptyLength),
-      startCols: startCols.slice(0, lastNonEmptyLength),
-      endCols: endCols.slice(0, lastNonEmptyLength),
+      text: rawText.slice(0, finalLength),
+      startCols: startCols.slice(0, finalLength),
+      endCols: endCols.slice(0, finalLength),
     };
   }
   return { text: rawText, startCols, endCols };
@@ -434,6 +437,7 @@ export function createWorkspaceFileLinkProvider(
   terminal: Terminal,
   options: {
     getCwd: () => string | undefined;
+    isRemote?: () => boolean;
     onOpenFile: (target: TerminalFileLinkTarget) => void;
   },
 ): ILinkProvider {
@@ -476,7 +480,9 @@ export function createWorkspaceFileLinkProvider(
         fullText += mapped.text;
       }
 
-      const matches = findWorkspaceFileLinks(fullText, options.getCwd());
+      const matches = findWorkspaceFileLinks(fullText, options.getCwd(), {
+        isRemote: options.isRemote?.() ?? false,
+      });
       if (matches.length === 0) {
         callback(undefined);
         return;

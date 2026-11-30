@@ -144,10 +144,10 @@ theme, as it draws. It skips powerline and box-drawing glyphs, so prompt
 segments stay seamless. It is off by default because it changes how the
 published Catppuccin and Solarized ANSI colors render.
 
-The terminal's font stack is `--font-mono` plus a lazily bundled MIT-licensed
-`Symbols Nerd Font Mono` face and an explicit cross-platform Nerd Font fallback
-chain (`lib/nerd-font-fallback.ts`). Shell prompts draw their icons from Nerd
-Font private-use codepoints, which no font in `--font-mono` carries, and
+The terminal's font stack is `--font-mono` plus a lazily bundled MIT / Apache-2.0
+subset of `Symbols Nerd Font Mono` and an explicit cross-platform Nerd Font
+fallback chain (`lib/nerd-font-fallback.ts`). Shell prompts draw their icons from
+Nerd Font private-use codepoints, which no font in `--font-mono` carries, and
 Chromium does not fall back to a system font for a private-use glyph on its own.
 The symbol and Nerd Font fallbacks go just ahead of the generic `monospace`, so
 Geist Mono still draws every glyph it has and sets the cell size, while prompt

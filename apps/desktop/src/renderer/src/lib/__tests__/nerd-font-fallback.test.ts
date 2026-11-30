@@ -3,47 +3,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   BUNDLED_NERD_FONT_FAMILY,
   NERD_FONT_FALLBACK_FAMILIES,
-  pickNerdFontFamily,
   withNerdFontFallback,
 } from "../nerd-font-fallback";
 
 const MONO_STACK =
   '"Geist Mono", "SF Mono", "JetBrains Mono", Consolas, monospace';
-
-describe("pickNerdFontFamily", () => {
-  it("prefers the symbols-only font made for fallback", () => {
-    expect(pickNerdFontFamily([
-      "MesloLGS NF",
-      "MesloLGL Nerd Font Mono",
-      "Symbols Nerd Font",
-      "Symbols Nerd Font Mono",
-    ])).toBe("Symbols Nerd Font Mono");
-  });
-
-  it("takes a single-width Mono variant over the others", () => {
-    expect(pickNerdFontFamily([
-      "MesloLGM Nerd Font",
-      "MesloLGM Nerd Font Propo",
-      "MesloLGM Nerd Font Mono",
-      "MesloLGL Nerd Font Mono",
-      "MesloLGL Nerd Font Mono",
-    ])).toBe("MesloLGL Nerd Font Mono");
-  });
-
-  it("recognizes the abbreviated names powerlevel10k and v3 install", () => {
-    expect(pickNerdFontFamily(["Menlo", "MesloLGS NF"])).toBe("MesloLGS NF");
-    expect(pickNerdFontFamily(["MesloLGS NF", "Hack NFM"])).toBe("Hack NFM");
-  });
-
-  it("never picks a proportional variant or an ordinary font", () => {
-    expect(pickNerdFontFamily([
-      "Hack Nerd Font Propo",
-      "Hack NFP",
-      "Menlo",
-      "SF Mono",
-    ])).toBeUndefined();
-  });
-});
 
 describe("withNerdFontFallback", () => {
   it("always inserts Symbols Nerd Font Mono and explicit cross-platform fallbacks ahead of monospace", () => {
@@ -157,10 +121,8 @@ describe("ensureBundledNerdFontLoaded", () => {
     } as unknown as typeof FontFace;
 
     const module = await import("../nerd-font-fallback");
-    expect(module.isBundledNerdFontLoaded()).toBe(false);
     await expect(module.ensureBundledNerdFontLoaded()).resolves.toBe(true);
     await expect(module.ensureBundledNerdFontLoaded()).resolves.toBe(true);
-    expect(module.isBundledNerdFontLoaded()).toBe(true);
     expect(created).toHaveLength(1);
     expect(created[0]!.family).toBe(BUNDLED_NERD_FONT_FAMILY);
     expect(created[0]!.source).toContain('format("truetype")');
@@ -172,7 +134,6 @@ describe("ensureBundledNerdFontLoaded", () => {
     Reflect.deleteProperty(globalThis, "FontFace");
     let module = await import("../nerd-font-fallback");
     await expect(module.ensureBundledNerdFontLoaded()).resolves.toBe(false);
-    expect(module.isBundledNerdFontLoaded()).toBe(false);
 
     vi.resetModules();
     Object.defineProperty(document, "fonts", {

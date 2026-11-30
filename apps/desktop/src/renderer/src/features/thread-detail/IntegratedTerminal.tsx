@@ -2,6 +2,7 @@ import "@xterm/xterm/css/xterm.css";
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { MarkdownFileViewerContext } from "@pwragent/shared/contracts/settings";
+import { isFilePreviewPath } from "@pwragent/shared/file-preview";
 import type {
   IntegratedTerminalCreateResponse,
   IntegratedTerminalExitEvent,
@@ -184,6 +185,7 @@ export function IntegratedTerminal({
   const resumeRef = useRef(resume);
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
+  const resolvedCwdRef = useRef<string | undefined>(undefined);
   // Same rationale as cwdRef: the owning target is a create-time input and
   // must not tear down a live xterm when the pane object identity changes.
   const remoteTargetRef = useRef(remote?.target);
@@ -321,12 +323,15 @@ export function IntegratedTerminal({
       ]) => {
         if (disposed) return;
 
+        const effectiveCwd = () => resolvedCwdRef.current ?? cwdRef.current;
+
         const openTerminalFile = (target: TerminalFileLinkTarget) => {
-          if (!desktopApi.openMarkdownFileViewer) return;
+          if (!desktopApi.openMarkdownFileViewer || !isFilePreviewPath(target.path)) return;
+          const resolvedCwd = effectiveCwd();
           const context = fileViewerContextRef.current ?? {
             key: threadKey,
             title: "Files",
-            ...(cwdRef.current ? { projectPath: cwdRef.current } : {}),
+            ...(resolvedCwd ? { projectPath: resolvedCwd } : {}),
             ...(remoteTargetRef.current ? { federationTarget: remoteTargetRef.current } : {}),
           };
           void desktopApi
@@ -439,7 +444,8 @@ export function IntegratedTerminal({
         const fileLinksDisposable = typeof terminal.registerLinkProvider === "function"
           ? terminal.registerLinkProvider(
             createWorkspaceFileLinkProvider(terminal, {
-              getCwd: () => cwdRef.current,
+              getCwd: effectiveCwd,
+              isRemote: () => remoteTargetRef.current !== undefined,
               onOpenFile: openTerminalFile,
             }),
           )
@@ -828,6 +834,9 @@ export function IntegratedTerminal({
         function applyResponse(response: IntegratedTerminalCreateResponse) {
           const alreadyHadScreen = sessionIdRef.current !== undefined;
           sessionIdRef.current = response.sessionId;
+          if (response.cwd) {
+            resolvedCwdRef.current = response.cwd;
+          }
           outputRoute?.setSessionId(response.sessionId);
           // The exit event can overtake a reply that captured a running shell.
           const earlyExit = earlyExits.get(response.sessionId);
@@ -891,6 +900,7 @@ export function IntegratedTerminal({
     return () => {
       disposed = true;
       sessionIdRef.current = undefined;
+      resolvedCwdRef.current = undefined;
       pendingInputRef.current = [];
       replayingBufferedOutputRef.current = false;
       fitAndResizeRef.current = () => undefined;
@@ -1064,6 +1074,7 @@ export function IntegratedTerminal({
         ) : null}
         <TerminalFindBar
           open={findOpen}
+          platform={desktopApi?.platform}
           query={findQuery}
           caseSensitive={findCaseSensitive}
           regex={findRegex}

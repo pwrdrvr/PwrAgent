@@ -76,11 +76,12 @@ describe("TerminalFindBar", () => {
     expect(screen.getByText("No results")).toBeInTheDocument();
   });
 
-  it("handles Escape and Cmd/Ctrl+F even when focus is on a Find bar action button", () => {
+  it("handles Escape and platform Find shortcut on buttons without swallowing Cmd/Ctrl+Shift+F or macOS Ctrl+F", () => {
     const onClose = vi.fn();
     render(
       <TerminalFindBar
         open
+        platform="darwin"
         query="needle"
         caseSensitive={false}
         regex={false}
@@ -99,6 +100,28 @@ describe("TerminalFindBar", () => {
     const matchCaseButton = screen.getByRole("button", { name: "Match case" });
     const input = screen.getByRole("textbox", { name: "Find in terminal" });
     matchCaseButton.focus();
+    expect(matchCaseButton).toHaveFocus();
+
+    // Cmd+Shift+F (global Search Threads) and macOS Ctrl+F must not be swallowed.
+    const searchThreadsEvent = new KeyboardEvent("keydown", {
+      key: "f",
+      metaKey: true,
+      shiftKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    matchCaseButton.dispatchEvent(searchThreadsEvent);
+    expect(searchThreadsEvent.defaultPrevented).toBe(false);
+    expect(matchCaseButton).toHaveFocus();
+
+    const macCtrlFEvent = new KeyboardEvent("keydown", {
+      key: "f",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    matchCaseButton.dispatchEvent(macCtrlFEvent);
+    expect(macCtrlFEvent.defaultPrevented).toBe(false);
     expect(matchCaseButton).toHaveFocus();
 
     fireEvent.keyDown(matchCaseButton, { key: "f", metaKey: true });

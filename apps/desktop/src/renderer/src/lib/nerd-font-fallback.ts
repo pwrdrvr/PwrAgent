@@ -8,13 +8,13 @@
  * which silently failed in Electron (no `local-fonts` permission handler and no
  * user activation), leaving prompts rendered as tofu boxes.
  *
- * Instead, PwrAgent lazily registers the bundled MIT-licensed `Symbols Nerd
- * Font Mono` face on first terminal open (zero startup cost when no terminal is
- * opened, zero permission prompts) and always places it plus an explicit
- * cross-platform Nerd Font fallback stack after the primary `--font-mono`
- * families and ahead of the trailing generic `monospace`. Geist Mono still
- * draws every ASCII/Latin glyph and sets the terminal cell size; the symbol
- * font only supplies private-use icons and Powerline glyphs.
+ * Instead, PwrAgent lazily registers the bundled MIT / Apache-2.0 subset of
+ * `Symbols Nerd Font Mono` on first terminal open (zero startup cost when no
+ * terminal is opened, zero permission prompts) and always places it plus an
+ * explicit cross-platform Nerd Font fallback stack after the primary
+ * `--font-mono` families and ahead of the trailing generic `monospace`. Geist
+ * Mono still draws every ASCII/Latin glyph and sets the terminal cell size; the
+ * symbol font only supplies private-use icons and Powerline glyphs.
  */
 
 export const BUNDLED_NERD_FONT_FAMILY = "Symbols Nerd Font Mono";
@@ -43,22 +43,13 @@ type FontFaceSetWithAdd = FontFaceSet & {
 };
 
 let bundledFontLoad: Promise<boolean> | undefined;
-let bundledFontReady = false;
-
-/** Whether the bundled Symbols Nerd Font Mono face has finished registering. */
-export function isBundledNerdFontLoaded(): boolean {
-  return bundledFontReady;
-}
 
 /**
  * Lazily loads and registers the bundled `Symbols Nerd Font Mono` webfont into
  * `document.fonts`. Runs at most once per window and never throws.
  */
 export function ensureBundledNerdFontLoaded(): Promise<boolean> {
-  bundledFontLoad ??= loadBundledNerdFontFace().then((loaded) => {
-    bundledFontReady = loaded;
-    return loaded;
-  });
+  bundledFontLoad ??= loadBundledNerdFontFace();
   return bundledFontLoad;
 }
 
@@ -87,40 +78,6 @@ async function loadBundledNerdFontFace(): Promise<boolean> {
   } catch {
     return false;
   }
-}
-
-/**
- * Ranked so the cell grid stays even: the symbols-only font made for this
- * job first, then single-width "Mono" variants, then the rest. "Propo"
- * variants draw icons wider than a cell and are never picked. "NF" is the
- * v2 abbreviation powerlevel10k's "MesloLGS NF" still uses; "NFM" is v3's
- * for Mono.
- */
-const NERD_FONT_RANKS: readonly RegExp[] = [
-  /^Symbols Nerd Font Mono$/,
-  /^Symbols Nerd Font$/,
-  / Nerd Font Mono$/,
-  / NFM$/,
-  / Nerd Font$/,
-  / NF$/,
-];
-
-export function pickNerdFontFamily(
-  families: Iterable<string>,
-): string | undefined {
-  let best: { family: string; rank: number } | undefined;
-  for (const family of new Set(families)) {
-    const rank = NERD_FONT_RANKS.findIndex((pattern) => pattern.test(family));
-    if (rank < 0) continue;
-    if (
-      !best
-      || rank < best.rank
-      || (rank === best.rank && family < best.family)
-    ) {
-      best = { family, rank };
-    }
-  }
-  return best?.family;
 }
 
 /**

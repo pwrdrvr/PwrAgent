@@ -1,13 +1,16 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import type { IBufferLine, ILink, Terminal } from "@xterm/xterm";
+import type { WebLinksAddon } from "@xterm/addon-web-links";
 import {
   createOsc8LinkHandler,
   createWorkspaceFileLinkProvider,
   findWorkspaceFileLinks,
   guardLinkProvider,
   isAllowedTerminalExternalUrl,
+  loadGuardedWebLinksAddon,
   parseFileUriTarget,
+  resolveTerminalPath,
 } from "../terminal-links";
 
 describe("isAllowedTerminalExternalUrl", () => {
@@ -42,29 +45,55 @@ describe("parseFileUriTarget", () => {
     });
     expect(parseFileUriTarget("file://remote-host/share/secret.txt")).toBeUndefined();
     expect(parseFileUriTarget("https://example.com/file.ts")).toBeUndefined();
+    // Unpreviewable files and secrets must be rejected.
+    expect(parseFileUriTarget("file:///Users/dev/app/.env#L1")).toBeUndefined();
+    expect(parseFileUriTarget("file:///Users/dev/app/private.pem")).toBeUndefined();
+    expect(parseFileUriTarget("file:///Users/dev/app/image.png")).toBeUndefined();
+    expect(parseFileUriTarget("file:///Users/dev/app/LICENSE")).toBeUndefined();
   });
 });
 
 describe("findWorkspaceFileLinks", () => {
-  it("detects relative, absolute, and parenthesized file:line:col references", () => {
+  it("detects relative, absolute, multi-dot bare, and parenthesized file:line:col references", () => {
     const matches = findWorkspaceFileLinks(
-      "FAIL apps/desktop/src/main/index.ts:42:10 and ./README.md:5 and src/app.tsx(14,3)",
+      "FAIL apps/desktop/src/main/index.ts:42:10 and ./README.md:5 and src/app.tsx(14,3) and index.test.ts:10:5 and vite.config.ts:12 and types.d.ts:4 and Makefile:7",
       "/repo/project",
     );
-    expect(matches.map(({ path, line, column }) => ({ path, line, column }))).toEqual([
-      { path: "/repo/project/apps/desktop/src/main/index.ts", line: 42, column: 10 },
-      { path: "/repo/project/README.md", line: 5, column: undefined },
-      { path: "/repo/project/src/app.tsx", line: 14, column: 3 },
+    expect(matches.map(({ path, line, column, rawText }) => ({ path, line, column, rawText }))).toEqual([
+      { path: "/repo/project/apps/desktop/src/main/index.ts", line: 42, column: 10, rawText: "apps/desktop/src/main/index.ts:42:10" },
+      { path: "/repo/project/README.md", line: 5, column: undefined, rawText: "./README.md:5" },
+      { path: "/repo/project/src/app.tsx", line: 14, column: 3, rawText: "src/app.tsx(14,3)" },
+      { path: "/repo/project/index.test.ts", line: 10, column: 5, rawText: "index.test.ts:10:5" },
+      { path: "/repo/project/vite.config.ts", line: 12, column: undefined, rawText: "vite.config.ts:12" },
+      { path: "/repo/project/types.d.ts", line: 4, column: undefined, rawText: "types.d.ts:4" },
+      { path: "/repo/project/Makefile", line: 7, column: undefined, rawText: "Makefile:7" },
     ]);
   });
 
-  it("ignores HTTP(S) URLs, bare domains, and numeric version strings", () => {
+  it("ignores HTTP(S) URLs, hostnames with ports, secrets, unpreviewable binaries, and numeric versions", () => {
     expect(
       findWorkspaceFileLinks(
-        "See https://example.com/src/app.ts:10 or example.com or version 1.2.3",
+        "See https://example.com/src/app.ts:10 or example.com or api.example.com:8080 or .env:1 or certs/server.pem:2 or assets/logo.png or docs/LICENSE or version 1.2.3",
         "/repo/project",
       ),
     ).toEqual([]);
+  });
+
+  it("does not expand tilde paths against the local home directory for remote terminals", () => {
+    const globalWithWindow = globalThis as unknown as { window?: { __pwragentHomeDir?: string } };
+    const previousWindow = globalWithWindow.window;
+    globalWithWindow.window = { __pwragentHomeDir: "/Users/local-viewer" };
+    try {
+      expect(resolveTerminalPath("~/repo/src/app.ts", "/remote/work")).toBe("/Users/local-viewer/repo/src/app.ts");
+      expect(resolveTerminalPath("~/repo/src/app.ts", "/remote/work", { isRemote: true })).toBeUndefined();
+      expect(findWorkspaceFileLinks("at ~/repo/src/app.ts:10", "/remote/work", { isRemote: true })).toEqual([]);
+    } finally {
+      if (previousWindow === undefined) {
+        delete globalWithWindow.window;
+      } else {
+        globalWithWindow.window = previousWindow;
+      }
+    }
   });
 
   it("resolves absolute paths even without a cwd", () => {
@@ -287,5 +316,127 @@ describe("createWorkspaceFileLinkProvider", () => {
     expect(matches).toHaveLength(400);
     expect(matches[0]).toMatchObject({ path: "/workspace/src/file-0.ts", line: 1 });
     expect(matches[399]).toMatchObject({ path: "/workspace/src/file-399.ts", line: 400 });
+  });
+
+  it("omits empty wide-char wrap-padding cells without dropping literal trailing spaces on wrapped rows", () => {
+    // Row 0 ends with "src/app" followed by an empty wrap-padding cell (`chars: ""`) at col 7;
+    // Row 1 continues with "index.ts:9" -> must join as "src/appindex.ts:9" with no synthetic space.
+    const row0Cells = [
+      ...[..."src/app"].map((ch) => ({ chars: ch, width: 1 })),
+      { chars: "", width: 1 },
+    ];
+    const row1Cells = [..."index.ts:9"].map((ch) => ({ chars: ch, width: 1 }));
+    const rows = [
+      { isWrapped: false, cells: row0Cells },
+      { isWrapped: true, cells: row1Cells },
+    ];
+    const terminal = {
+      cols: 10,
+      hasSelection: () => false,
+      buffer: {
+        active: {
+          length: rows.length,
+          getLine: (index: number): IBufferLine | undefined => {
+            const row = rows[index];
+            if (!row) return undefined;
+            return {
+              isWrapped: row.isWrapped,
+              length: row.cells.length,
+              translateToString: () => row.cells.map((c) => c.chars).join(""),
+              getCell: (col: number) => {
+                const entry = row.cells[col];
+                return entry
+                  ? { getChars: () => entry.chars, getWidth: () => entry.width }
+                  : undefined;
+              },
+            } as unknown as IBufferLine;
+          },
+        },
+      },
+    } as unknown as Terminal;
+
+    const provider = createWorkspaceFileLinkProvider(terminal, {
+      getCwd: () => "/workspace",
+      onOpenFile: vi.fn(),
+    });
+    let provided: ILink[] | undefined;
+    provider.provideLinks(1, (links) => { provided = links; });
+    expect(provided).toHaveLength(1);
+    expect(provided![0]!.text).toBe("src/appindex.ts:9");
+  });
+});
+
+describe("loadGuardedWebLinksAddon", () => {
+  it("guards providers, enforces URL/click/selection checks, and restores registerLinkProvider even on throw", () => {
+    let registeredProvider: { provideLinks: (y: number, cb: (links: ILink[] | undefined) => void) => void } | undefined;
+    let addonHandler: ((event: MouseEvent, uri: string) => void) | undefined;
+    let hasSelection = false;
+    let loadThrows = false;
+
+    class FakeTerminal {
+      hasSelection() {
+        return hasSelection;
+      }
+      registerLinkProvider(provider: typeof registeredProvider) {
+        registeredProvider = provider;
+        return { dispose: vi.fn() };
+      }
+      loadAddon(addon: { activate: (terminal: FakeTerminal) => void }) {
+        addon.activate(this);
+        if (loadThrows) throw new Error("addon activation failed");
+      }
+    }
+
+    class FakeWebLinksAddon {
+      constructor(handler?: (event: MouseEvent, uri: string) => void) {
+        addonHandler = handler;
+      }
+      activate(terminal: FakeTerminal) {
+        terminal.registerLinkProvider({
+          provideLinks() {
+            throw new Error("provider failure");
+          },
+        });
+      }
+      dispose = vi.fn();
+    }
+
+    const terminal = new FakeTerminal();
+    const onOpenUrl = vi.fn();
+    loadGuardedWebLinksAddon(
+      terminal as unknown as Terminal,
+      FakeWebLinksAddon as unknown as new (handler?: (event: MouseEvent, uri: string) => void) => WebLinksAddon,
+      onOpenUrl,
+    );
+
+    // Prototype method stays clean (no own-property shadow left behind).
+    expect(Object.prototype.hasOwnProperty.call(terminal, "registerLinkProvider")).toBe(false);
+    // Registered provider is wrapped by guardLinkProvider.
+    const cb = vi.fn();
+    expect(() => registeredProvider?.provideLinks(1, cb)).not.toThrow();
+    expect(cb).toHaveBeenCalledWith(undefined);
+
+    // Allowlist, button === 0, and selection guards.
+    addonHandler?.({ button: 0 } as MouseEvent, "https://pwragent.ai/docs");
+    addonHandler?.({ button: 2 } as MouseEvent, "https://pwragent.ai/right-click");
+    addonHandler?.({ button: 0 } as MouseEvent, "javascript:alert(1)");
+    hasSelection = true;
+    addonHandler?.({ button: 0 } as MouseEvent, "https://pwragent.ai/selected");
+    expect(onOpenUrl).toHaveBeenCalledTimes(1);
+    expect(onOpenUrl).toHaveBeenCalledWith("https://pwragent.ai/docs");
+
+    // Own-property registerLinkProvider is also restored when loadAddon throws.
+    const ownRegister = vi.fn(() => ({ dispose: vi.fn() }));
+    const throwingTerminal = new FakeTerminal();
+    throwingTerminal.registerLinkProvider = ownRegister;
+    loadThrows = true;
+    expect(() =>
+      loadGuardedWebLinksAddon(
+        throwingTerminal as unknown as Terminal,
+        FakeWebLinksAddon as unknown as new (handler?: (event: MouseEvent, uri: string) => void) => WebLinksAddon,
+        onOpenUrl,
+      ),
+    ).toThrow("addon activation failed");
+    expect(throwingTerminal.registerLinkProvider).toBe(ownRegister);
   });
 });

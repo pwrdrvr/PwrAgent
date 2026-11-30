@@ -35,6 +35,7 @@ const xtermState = vi.hoisted(() => ({
   searchFindPrevious: vi.fn(() => true),
   searchClearDecorations: vi.fn(),
   searchResultsListener: undefined as ((event: { resultIndex: number; resultCount: number }) => void) | undefined,
+  webLinksHandler: undefined as ((event: MouseEvent, uri: string) => void) | undefined,
   webglAttachCount: 0,
 }));
 
@@ -147,7 +148,9 @@ vi.mock("@xterm/addon-search", () => ({
 
 vi.mock("@xterm/addon-web-links", () => ({
   WebLinksAddon: class {
-    constructor(readonly handler?: (event: MouseEvent, uri: string) => void) {}
+    constructor(readonly handler?: (event: MouseEvent, uri: string) => void) {
+      xtermState.webLinksHandler = handler;
+    }
     activate(terminal: { registerLinkProvider: (provider: unknown) => { dispose: () => void } }) {
       terminal.registerLinkProvider({ provideLinks: (_y: number, cb: (links: undefined) => void) => cb(undefined) });
     }
@@ -623,6 +626,90 @@ describe("IntegratedTerminal", () => {
     expect(screen.queryByRole("textbox", { name: "Find in terminal" })).not.toBeInTheDocument();
     expect(xtermState.searchClearDecorations).toHaveBeenCalled();
     expect(terminal.focus).toHaveBeenCalledTimes(1);
+  });
+
+  it("activates OSC-8, web, and workspace file links using response.cwd when cwd prop is omitted and blocks secrets/remote tilde", async () => {
+    const windowOpen = vi.spyOn(window, "open").mockImplementation(() => null);
+    const openMarkdownFileViewer = vi.fn(async () => ({ opened: true as const }));
+    const fileViewerContext = {
+      key: "codex:thread-a",
+      title: "Thread A",
+      projectPath: "/repo/resolved",
+    };
+
+    try {
+      render(
+        <IntegratedTerminal
+          desktopApi={{
+            platform: "darwin",
+            createIntegratedTerminal: vi.fn(async () => ({
+              sessionId: "session-links",
+              threadKey: "codex:thread-a",
+              cwd: "/repo/resolved",
+              shell: "/bin/zsh",
+            })),
+            openMarkdownFileViewer,
+          }}
+          fileViewerContext={fileViewerContext}
+          threadKey="codex:thread-a"
+          height={260}
+          onClose={() => undefined}
+          onExit={() => undefined}
+        />,
+      );
+      await waitFor(() => expect(xtermState.instances).toHaveLength(1));
+      await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("/repo/resolved"));
+      const terminal = xtermState.instances[0]!;
+      const click = { button: 0 } as MouseEvent;
+      const dummyRange = { start: { x: 1, y: 1 }, end: { x: 8, y: 1 } };
+
+      // 1. Web links addon opens allowed HTTP(S) URLs via window.open.
+      xtermState.webLinksHandler?.(click, "https://pwragent.ai/docs");
+      expect(windowOpen).toHaveBeenCalledWith("https://pwragent.ai/docs", "_blank", "noopener,noreferrer");
+
+      // 2. OSC-8 linkHandler routes https to external browser, previewable file:// to Files viewer, and blocks secrets.
+      const linkHandler = (terminal.options as {
+        linkHandler?: { activate: (event: MouseEvent, text: string, range: unknown) => void };
+      }).linkHandler;
+      expect(linkHandler).toBeDefined();
+      linkHandler!.activate(click, "https://pwragent.ai/osc8", dummyRange);
+      expect(windowOpen).toHaveBeenCalledWith("https://pwragent.ai/osc8", "_blank", "noopener,noreferrer");
+      linkHandler!.activate(click, "file:///repo/resolved/src/main.ts#L12C4", dummyRange);
+      expect(openMarkdownFileViewer).toHaveBeenCalledWith({
+        context: fileViewerContext,
+        file: {
+          path: "/repo/resolved/src/main.ts",
+          label: "main.ts",
+          line: 12,
+          column: 4,
+        },
+      });
+      linkHandler!.activate(click, "file:///repo/resolved/.env#L1", dummyRange);
+      expect(openMarkdownFileViewer).toHaveBeenCalledTimes(1);
+
+      // 3. Workspace file link provider resolves relative paths against response.cwd even with cwd prop omitted.
+      terminal.bufferLines = ["FAIL src/app.ts:42:7 and .env:1"];
+      const fileProvider = terminal.linkProviders[1] as {
+        provideLinks: (y: number, cb: (links: Array<{ text: string; activate: (e: MouseEvent, t: string) => void }> | undefined) => void) => void;
+      };
+      let provided: Array<{ text: string; activate: (e: MouseEvent, t: string) => void }> | undefined;
+      fileProvider.provideLinks(1, (links) => { provided = links; });
+      expect(provided).toHaveLength(1);
+      expect(provided![0]!.text).toBe("src/app.ts:42:7");
+      provided![0]!.activate(click, provided![0]!.text);
+      expect(openMarkdownFileViewer).toHaveBeenCalledWith({
+        context: fileViewerContext,
+        file: {
+          path: "/repo/resolved/src/app.ts",
+          label: "app.ts",
+          line: 42,
+          column: 7,
+        },
+      });
+      expect(openMarkdownFileViewer).toHaveBeenCalledTimes(2);
+    } finally {
+      windowOpen.mockRestore();
+    }
   });
 
   it("opens xterm only after the mono faces load", async () => {

@@ -84,6 +84,31 @@ describe("attachTerminalWebglRenderer", () => {
     expect(() => controller.dispose()).not.toThrow();
   });
 
+  it("disposes the WebglAddon candidate when terminal.loadAddon throws during activation", () => {
+    const rendererChanges: TerminalRendererKind[] = [];
+    const disposeSpy = vi.fn();
+    const contextLossDisposeSpy = vi.fn();
+    class FailingActivateAddon {
+      onContextLoss() {
+        return { dispose: contextLossDisposeSpy };
+      }
+      dispose = disposeSpy;
+    }
+
+    const controller = attachTerminalWebglRenderer(
+      fakeTerminal(() => {
+        throw new Error("webgl activation failed");
+      }),
+      FailingActivateAddon as unknown as WebglAddonConstructor,
+      { onRendererChange: (kind) => rendererChanges.push(kind) },
+    );
+
+    expect(controller.active).toBe(false);
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+    expect(contextLossDisposeSpy).toHaveBeenCalledTimes(1);
+    expect(rendererChanges).toEqual(["dom"]);
+  });
+
   it("trims leading whitespace on canvas font setters only when the host engine rejects it", () => {
     class StrictCanvasContext {
       private current = "10px sans-serif";

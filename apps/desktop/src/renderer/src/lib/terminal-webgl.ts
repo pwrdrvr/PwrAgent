@@ -116,11 +116,11 @@ export function attachTerminalWebglRenderer(
 
   try {
     const candidate = new WebglAddonCtor({ customGlyphs: true });
+    addon = candidate;
     contextLossDisposable = candidate.onContextLoss(() => {
       disposeAddon(true);
     });
     terminal.loadAddon(candidate);
-    addon = candidate;
     active = true;
     options?.onRendererChange?.("webgl");
   } catch {

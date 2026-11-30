@@ -3,6 +3,7 @@ import type { KeyboardEvent } from "react";
 
 export type TerminalFindBarProps = {
   open: boolean;
+  platform?: string;
   query: string;
   caseSensitive: boolean;
   regex: boolean;
@@ -29,6 +30,7 @@ const ICON_PROPS = {
 
 export function TerminalFindBar({
   open,
+  platform,
   query,
   caseSensitive,
   regex,
@@ -68,7 +70,11 @@ export function TerminalFindBar({
       onClose();
       return;
     }
-    if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
+    const isMac = platform === "darwin";
+    const findModifier = isMac
+      ? event.metaKey && !event.ctrlKey
+      : event.ctrlKey && !event.metaKey;
+    if (findModifier && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "f") {
       event.preventDefault();
       event.stopPropagation();
       inputRef.current?.focus();
