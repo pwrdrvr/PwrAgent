@@ -36,6 +36,13 @@ describe("Vitest retry name oracle", () => {
       expect(first.result.status).toBe(1);
       const plan = planUnitRetry(first.report, 20);
       expect(plan.tests).toHaveLength(3);
+      const assertion = plan.tests.find((test) => test.name === "top-level (case)");
+      expect(assertion.failure).toMatchObject({
+        message: expect.stringContaining("cut 133"),
+        diff: expect.stringContaining("<div>received</div>"),
+        stackLocation: expect.stringMatching(/vitest-retry-name-oracle\.fixture\.mjs:\d+:\d+/),
+      });
+      expect(first.result.stderr).toContain("cut 133");
       for (const [index, test] of plan.tests.entries()) {
         const pattern = unitRetryNamePattern([test]);
         const retry = run(directory, `retry-${index}`, "retry", { pattern });
