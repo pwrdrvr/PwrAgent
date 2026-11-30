@@ -775,6 +775,7 @@ export function useGetStartedAgents(params: {
   const [optimisticEnabled, setOptimisticEnabled] = useState<Partial<Record<AcpAgentId, boolean>>>({});
   const [codexSignIn, setCodexSignIn] = useState<CodexSignInState>({ kind: "unknown" });
   const signInInitiatedRef = useRef(false);
+  const codexLoginAttemptRef = useRef(0);
   const refreshingRef = useRef(false);
   const apiRef = useRef(desktopApi);
   apiRef.current = desktopApi;
@@ -796,6 +797,9 @@ export function useGetStartedAgents(params: {
     setCodexSignIn((current) => keep(current) ? current : { kind: "checking" });
     try {
       const result = await api.checkCodexAuthProfileStatus({ profile: codexAuthProfileRef.current });
+      if (result.authenticated) {
+        codexLoginAttemptRef.current += 1;
+      }
       setCodexSignIn((current) => result.authenticated
         ? { kind: "signed-in", email: result.email, planType: result.planType }
         : keep(current)
@@ -908,7 +912,6 @@ export function useGetStartedAgents(params: {
     });
   }, [desktopApi, refresh]);
 
-  const codexLoginAttemptRef = useRef(0);
   const startCodexSignIn = useCallback(async (): Promise<void> => {
     const api = apiRef.current;
     if (!api?.startCodexAuthProfileLogin) return;
@@ -922,6 +925,29 @@ export function useGetStartedAgents(params: {
       if (codexLoginAttemptRef.current !== attempt) return;
       if (result.authenticated) {
         await checkCodexSignIn();
+        return;
+      }
+      if (result.started === false) {
+        signInInitiatedRef.current = false;
+        setCodexSignIn((current) => current.kind === "signed-in"
+          ? current
+          : { kind: "signed-out", detail: result.detail });
+        if (api.checkCodexAuthProfileStatus) {
+          const status = await api.checkCodexAuthProfileStatus({
+            profile: codexAuthProfileRef.current,
+          }).catch(() => undefined);
+          if (codexLoginAttemptRef.current !== attempt) return;
+          if (status?.authenticated) {
+            codexLoginAttemptRef.current += 1;
+            setCodexSignIn({ kind: "signed-in", email: status.email, planType: status.planType });
+            await api.listBackends?.({
+              includeUnavailable: true,
+              refreshModels: "codex",
+              discoveryIntent: "setup-user-action",
+            }).catch(() => undefined);
+            window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+          }
+        }
         return;
       }
       setCodexSignIn({ kind: "waiting", url: result.loginUrl });
@@ -1617,7 +1643,7 @@ function AgentRowView(props: {
     && antigravitySetup !== undefined
     && state.kind === "needs-sign-in"
     && antigravitySetup.available
-    && (antigravitySigningIn || antigravitySetup.signInError !== undefined);
+    && (antigravitySigningIn || antigravitySetup.signInError !== undefined || antigravitySetup.signInCancelled);
   const showClaudeRecoveryPanel = definition.id === "claude"
     && state.kind === "needs-sign-in"
     && Boolean(props.claudeSignIn?.onSignIn)
@@ -2166,6 +2192,7 @@ function useGetStartedProjects(params: {
   const [historyAnswer, setHistoryAnswer] = useState<ProjectPartAnswer>();
   const [manualPaths, setManualPaths] = useState<string[]>([]);
   const [pickingFolder, setPickingFolder] = useState(false);
+  const pickingFolderRef = useRef(false);
   const [choices, setChoices] = useState<ReadonlyMap<string, boolean>>(new Map());
   const agentsRequestRef = useRef(0);
   const historyRequestRef = useRef(0);
@@ -2232,7 +2259,8 @@ function useGetStartedProjects(params: {
   }, []);
   const addFolder = useCallback(async (): Promise<void> => {
     const pick = desktopApi?.pickDirectoryFromDisk;
-    if (!pick || pickingFolder) return;
+    if (!pick || pickingFolderRef.current) return;
+    pickingFolderRef.current = true;
     setPickingFolder(true);
     try {
       const picked = await pick();
@@ -2246,9 +2274,10 @@ function useGetStartedProjects(params: {
     } catch (caught) {
       console.warn("Get started: pickDirectoryFromDisk failed", caught);
     } finally {
+      pickingFolderRef.current = false;
       setPickingFolder(false);
     }
-  }, [desktopApi, pickingFolder]);
+  }, [desktopApi]);
 
   const isChecked = useCallback(
     (candidate: ProjectCandidate): boolean => isProjectChecked(candidate, choices),

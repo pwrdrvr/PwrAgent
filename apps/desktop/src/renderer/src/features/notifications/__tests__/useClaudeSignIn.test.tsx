@@ -53,4 +53,39 @@ describe("useClaudeSignIn", () => {
     expect(result.current.controls.cancelled).toBeFalsy();
     expect(result.current.notice).toBeUndefined();
   });
+
+  it("clears a stale in-progress toast when sign-in resolves or rejects while suppressed", async () => {
+    for (const outcome of ["resolve", "reject"] as const) {
+      const signInGate = Promise.withResolvers<void>();
+      const signIn = vi.fn(() => signInGate.promise);
+      const openSettings = vi.fn();
+
+      const { result, rerender } = renderHook(
+        ({ suppressToast }) => useClaudeSignIn(signIn, openSettings, { suppressToast }),
+        { initialProps: { suppressToast: false } },
+      );
+
+      act(() => {
+        result.current.controls.onSignIn?.();
+      });
+      expect(result.current.notice?.title).toBe("Claude Code sign-in");
+
+      rerender({ suppressToast: true });
+      expect(result.current.notice).toBeUndefined();
+
+      await act(async () => {
+        if (outcome === "resolve") {
+          signInGate.resolve();
+        } else {
+          signInGate.reject(new Error("Sign-in failed."));
+        }
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+
+      // Closing onboarding (suppressToast: false) must not resurface the stale in-progress toast.
+      rerender({ suppressToast: false });
+      expect(result.current.notice).toBeUndefined();
+    }
+  });
 });

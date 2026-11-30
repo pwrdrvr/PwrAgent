@@ -67,6 +67,8 @@ export function useClaudeSignIn(
         setCancelled(false);
         if (!suppressToastRef.current) {
           setNotice({ id, title: "Signed in to Claude", message: "", tone: "success" });
+        } else {
+          setNotice(undefined);
         }
       },
       (caught: unknown) => {
@@ -82,6 +84,8 @@ export function useClaudeSignIn(
             message: "Try again or run the sign-in command from Claude settings in your terminal.",
             tone: "error", autoDismiss: false, actions,
           });
+        } else {
+          setNotice(undefined);
         }
       },
     ).finally(() => {
