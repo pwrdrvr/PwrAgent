@@ -1,7 +1,12 @@
 import { Fragment, memo, useState, type CSSProperties, type ReactNode } from "react";
 import type { DesktopApi } from "../../lib/desktop-api";
-import { WrapIcon } from "../../icons";
+import { PlayIcon, WrapIcon } from "../../icons";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
+import { useTranscriptRunInTerminal } from "./TranscriptTerminalActionContext";
+import {
+  extractRunnableShellCommand,
+  isRunnableShellLanguage,
+} from "./run-in-terminal";
 import {
   formatCodeLanguageLabel,
   normalizeSyntaxLanguage,
@@ -21,10 +26,14 @@ export const TranscriptCodeBlock = memo(function TranscriptCodeBlock(
   props: TranscriptCodeBlockProps,
 ) {
   const [wrapped, setWrapped] = useState(true);
+  const runInTerminal = useTranscriptRunInTerminal();
   const language = normalizeSyntaxLanguage(props.languageClassName);
   const languageLabel = formatCodeLanguageLabel(props.languageClassName);
   const highlightedLines = useSyntaxHighlight(props.code, language);
   const wrapLabel = wrapped ? "Disable line wrap" : "Wrap lines";
+  const runnableCommand = runInTerminal && isRunnableShellLanguage(props.languageClassName)
+    ? extractRunnableShellCommand(props.code, props.languageClassName)
+    : undefined;
 
   return (
     <div
@@ -40,6 +49,17 @@ export const TranscriptCodeBlock = memo(function TranscriptCodeBlock(
           </span>
           {props.code ? (
             <span className="transcript-codeblock__actions">
+              {runnableCommand && runInTerminal ? (
+                <button
+                  type="button"
+                  className="transcript-codeblock__action transcript-codeblock__run tooltip-target"
+                  aria-label="Run in terminal"
+                  data-tooltip="Run in terminal"
+                  onClick={() => runInTerminal(runnableCommand)}
+                >
+                  <PlayIcon size={12} />
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="transcript-codeblock__action tooltip-target"

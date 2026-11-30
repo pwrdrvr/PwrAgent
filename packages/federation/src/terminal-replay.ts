@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { TerminalControlTail } from "./terminal-control-tail";
 import headless from "@xterm/headless";
 import serialize from "@xterm/addon-serialize";
@@ -29,9 +30,32 @@ export function restoredHistoryPrelude(snapshot: { data: string }): string {
 const PLAIN_TERMINAL_MODES = "\x1b[0m\x1b[?25h\x1b[?1l\x1b[?66l\x1b[?2004l\x1b[4l\x1b[?6l\x1b[?45l"
   + "\x1b[?1004l\x1b[?7h\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l";
 
+/**
+ * Strip any residual ANSI/OSC/CSI/DCS/APC/PM/SOS escape sequences and unsafe
+ * C0/C1 control characters from rendered plain terminal text while preserving
+ * printable text, tabs, and newlines.
+ */
+export function sanitizePlainTerminalText(text: string): string {
+  return text
+    // OSC sequences (BEL or ST terminated)
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    // DCS, SOS, PM, APC sequences (ST terminated)
+    .replace(/\x1b[PX^_][\s\S]*?(?:\x1b\\|$)/g, "")
+    // CSI sequences
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    // 2-byte ESC sequences
+    .replace(/\x1b[@-Z\\-_]/g, "")
+    // Any remaining bare ESC
+    .replace(/\x1b/g, "")
+    // C0 controls except \t (0x09) and \n (0x0A), DEL (0x7F), and C1 (0x80-0x9F)
+    .replace(/[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f-\x9f]/g, "");
+}
+
 /** Authoritative screen and bounded raw output, independent of renderer lifetime.
  * Never wire headless onData to a PTY: parsing output can generate replies. */
 export class TerminalReplay {
+  /** A resumed shell can reuse its terminal id, but starts a new raw sequence. */
+  readonly generation = randomUUID();
   private readonly terminal: Terminal;
   private readonly serializer = new serialize.SerializeAddon();
   private queue: Promise<void> = Promise.resolve();
@@ -159,12 +183,22 @@ export class TerminalReplay {
     return { frames, nextSeq, truncated, hasMore: nextSeq < this.seq };
   }
 
-  async readPlain(): Promise<{ data: string; seq: number; timestamp: number }> {
-    const result = this.queue.then(() => ({
-      data: this.plainText().slice(-64 * 1024),
-      seq: this.parsedSeq,
-      timestamp: this.updatedAt,
-    }));
+  range(): { firstSeq: number; lastSeq: number; firstTimestamp: number | null; lastTimestamp: number | null } {
+    return {
+      firstSeq: this.frames[0]?.seq ?? this.seq + 1,
+      lastSeq: this.seq,
+      firstTimestamp: this.frames[0]?.timestamp ?? null,
+      lastTimestamp: this.frames.at(-1)?.timestamp ?? null,
+    };
+  }
+
+  async readPlain(): Promise<{ data: string; seq: number; timestamp: number; truncated: boolean }> {
+    const result = this.queue.then(() => {
+      const text = sanitizePlainTerminalText(this.plainText());
+      let start = Math.max(0, text.length - 64 * 1024);
+      if (/[\uDC00-\uDFFF]/.test(text[start] ?? "")) start++;
+      return { data: text.slice(start), seq: this.parsedSeq, timestamp: this.updatedAt, truncated: start > 0 };
+    });
     this.queue = result.then(() => undefined, () => undefined);
     return result;
   }

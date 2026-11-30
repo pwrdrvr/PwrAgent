@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { TerminalOutputSource } from "../../terminal/terminal-output-reader";
 import { createTerminalHistoryStore } from "../../terminal/terminal-history";
 import { app, BrowserWindow, ipcMain, Menu, type WebContents } from "electron";
 import {
@@ -43,6 +44,21 @@ let service: IntegratedTerminalService | undefined;
 let federationBridge: FederationTerminalBridge | undefined;
 let serviceDisposalPromise: Promise<void> | undefined;
 let releaseWorktreeTerminalOwner: (() => void) | undefined;
+
+/** Read-only owner adapter; it never needs a renderer or creates a terminal. */
+export function integratedTerminalOutputSource(
+  ownerInstanceId: () => string,
+): TerminalOutputSource {
+  return {
+    ownerInstanceId,
+    list: async (context) =>
+      (await service?.listForOwnerThread(`${context.backend}:${context.threadId}`)) ?? [],
+    replay: (context, terminalId) =>
+      service?.outputForThread(`${context.backend}:${context.threadId}`, terminalId),
+    snapshot: async (context, terminalId) =>
+      await service?.snapshotForThread(`${context.backend}:${context.threadId}`, terminalId),
+  };
+}
 
 declare global {
   var __PWRAGENT_E2E_GET_INTEGRATED_TERMINAL_QUIT_SNAPSHOT__:

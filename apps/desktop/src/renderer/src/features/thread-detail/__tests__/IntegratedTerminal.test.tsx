@@ -18,6 +18,10 @@ const xtermState = vi.hoisted(() => ({
     keyHandler?: (event: KeyboardEvent) => boolean;
     selection: string;
     screenData: string;
+    modes: { bracketedPasteMode: boolean };
+    selectionHandlers: Array<() => void>;
+    emitSelectionChange: (selection: string) => void;
+    bufferLines: string[];
   }>,
   deferWriteCallbacks: false,
   deferParsing: false,
@@ -36,6 +40,23 @@ vi.mock("@xterm/xterm", () => ({
     keyHandler?: (event: KeyboardEvent) => boolean;
     selection = "";
     screenData = "";
+    modes = { bracketedPasteMode: true };
+    selectionHandlers: Array<() => void> = [];
+    bufferLines: string[] = [];
+    buffer = {
+      active: {
+        get length() {
+          return this._lines().length;
+        },
+        _lines: () => this.bufferLines,
+        getLine: (index: number) => {
+          const text = this.bufferLines[index];
+          return text === undefined
+            ? undefined
+            : { translateToString: (trimRight?: boolean) => (trimRight ? text.trimEnd() : text) };
+        },
+      },
+    };
 
     constructor(public options: unknown) {
       xtermState.instances.push(this);
@@ -47,6 +68,14 @@ vi.mock("@xterm/xterm", () => ({
     }
     hasSelection = () => this.selection.length > 0;
     getSelection = () => this.selection;
+    onSelectionChange(callback: () => void) {
+      this.selectionHandlers.push(callback);
+      return { dispose: vi.fn() };
+    }
+    emitSelectionChange(selection: string) {
+      this.selection = selection;
+      for (const handler of this.selectionHandlers) handler();
+    }
     open = vi.fn();
     reset = vi.fn(() => { this.screenData = ""; });
     resize = vi.fn();
@@ -1056,6 +1085,124 @@ describe("IntegratedTerminal", () => {
       root.removeAttribute("data-color-theme");
       root.removeAttribute("data-density");
     }
+  });
+
+  it("sends an operator-initiated pendingCommand once with bracketed paste and never replays it", async () => {
+    const writeIntegratedTerminal = vi.fn(async () => undefined);
+    const onPendingCommandConsumed = vi.fn();
+    let outputListener: ((event: IntegratedTerminalOutputEvent) => void) | undefined;
+
+    const { rerender } = render(
+      <IntegratedTerminal
+        desktopApi={{
+          platform: "darwin",
+          createIntegratedTerminal: vi.fn(async () => ({
+            sessionId: "session-run",
+            threadKey: "codex:thread-a",
+            cwd: "/repo/a",
+            shell: "/bin/zsh",
+          })),
+          writeIntegratedTerminal,
+          onIntegratedTerminalOutput: (listener) => {
+            outputListener = listener;
+            return () => undefined;
+          },
+        }}
+        threadKey="codex:thread-a"
+        sessionId="session-run"
+        height={260}
+        pendingCommand={{ id: 7, command: "echo line1\necho line2" }}
+        onPendingCommandConsumed={onPendingCommandConsumed}
+        onClose={() => undefined}
+        onExit={() => undefined}
+      />,
+    );
+
+    await waitFor(() => expect(xtermState.instances).toHaveLength(1));
+    // Simulate first shell output arriving (prompt ready).
+    act(() => {
+      outputListener?.({ sessionId: "session-run", seq: 1, data: "$ " });
+    });
+
+    await waitFor(() => expect(writeIntegratedTerminal).toHaveBeenCalledTimes(1));
+    expect(writeIntegratedTerminal).toHaveBeenCalledWith({
+      sessionId: "session-run",
+      data: "\x1b[200~echo line1\necho line2\x1b[201~\r",
+    });
+    expect(onPendingCommandConsumed).toHaveBeenCalledWith(7);
+
+    // Rerendering with the same command id must not send it again.
+    rerender(
+      <IntegratedTerminal
+        desktopApi={{
+          platform: "darwin",
+          createIntegratedTerminal: vi.fn(async () => ({
+            sessionId: "session-run",
+            threadKey: "codex:thread-a",
+            cwd: "/repo/a",
+            shell: "/bin/zsh",
+          })),
+          writeIntegratedTerminal,
+          onIntegratedTerminalOutput: () => () => undefined,
+        }}
+        threadKey="codex:thread-a"
+        sessionId="session-run"
+        height={260}
+        pendingCommand={{ id: 7, command: "echo line1\necho line2" }}
+        onPendingCommandConsumed={onPendingCommandConsumed}
+        onClose={() => undefined}
+        onExit={() => undefined}
+      />,
+    );
+    expect(writeIntegratedTerminal).toHaveBeenCalledTimes(1);
+  });
+
+  it("attaches sanitized terminal output or selection to the composer only on explicit click", async () => {
+    const onAttachSnippet = vi.fn();
+    render(
+      <IntegratedTerminal
+        desktopApi={{
+          platform: "darwin",
+          createIntegratedTerminal: vi.fn(async () => ({
+            sessionId: "session-snip",
+            threadKey: "codex:thread-a",
+            cwd: "/repo/a",
+            shell: "/bin/zsh",
+          })),
+        }}
+        threadKey="codex:thread-a"
+        sessionId="session-snip"
+        label="zsh"
+        height={260}
+        onAttachSnippet={onAttachSnippet}
+        onClose={() => undefined}
+        onExit={() => undefined}
+      />,
+    );
+
+    await waitFor(() => expect(xtermState.instances).toHaveLength(1));
+    const terminal = xtermState.instances[0]!;
+    terminal.bufferLines = ["$ pnpm test", "FAIL src/app.test.ts"];
+
+    // Never implicitly dumps output into composer on mount.
+    expect(onAttachSnippet).not.toHaveBeenCalled();
+
+    const attachBtn = screen.getByRole("button", { name: "Attach terminal output to prompt" });
+    fireEvent.click(attachBtn);
+    expect(onAttachSnippet).toHaveBeenCalledTimes(1);
+    expect(onAttachSnippet.mock.calls[0]?.[0]).toContain("Terminal output (`zsh`):");
+    expect(onAttachSnippet.mock.calls[0]?.[0]).toContain("FAIL src/app.test.ts");
+
+    // When text is selected, the button switches to attaching the sanitized selection.
+    act(() => {
+      terminal.emitSelectionChange("\x1b[31mAssertionError: boom\x1b[0m");
+    });
+    const selBtn = screen.getByRole("button", { name: "Add selection to prompt" });
+    fireEvent.click(selBtn);
+    expect(onAttachSnippet).toHaveBeenCalledTimes(2);
+    expect(onAttachSnippet.mock.calls[1]?.[0]).toContain("Terminal selection (`zsh`):");
+    expect(onAttachSnippet.mock.calls[1]?.[0]).toContain("AssertionError: boom");
+    expect(onAttachSnippet.mock.calls[1]?.[0]).not.toContain("\x1b");
   });
 });
 

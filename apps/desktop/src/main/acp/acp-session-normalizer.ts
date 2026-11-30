@@ -73,7 +73,10 @@ import {
   parseAcpV2ToolCallContentChunk,
 } from "./acp-protocol-schemas.js";
 import { GROK_ACP_DIALECT, isGrokVendorTaskUpdate } from "./acp-dialects.js";
-import { AcpBoundedUtf8Buffer } from "./acp-client-terminals.js";
+import {
+  AcpBoundedUtf8Buffer,
+  type AcpRetainedTerminalSnapshot,
+} from "./acp-client-terminals.js";
 
 const MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES = 256 * 1024;
 const MAX_ACP_NORMALIZER_TOOL_OUTPUT_CHARS = 256 * 1024;
@@ -289,6 +292,137 @@ export function readAcpToolCallId(
     ?? readString(update, "itemId")
     ?? readString(update, "item_id")
   );
+}
+
+/**
+ * Extract embedded ACP `ToolCallContent::Terminal` ids (`{ type: "terminal",
+ * terminalId }`) referenced by a `tool_call`, `tool_call_update`, or `terminal`
+ * update, preserving order without duplicates.
+ */
+export function extractAcpToolCallTerminalIds(
+  update: Record<string, unknown>,
+): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: unknown): void => {
+    if (typeof value !== "string") return;
+    const trimmed = value.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    ids.push(trimmed);
+  };
+  const inspectContent = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) inspectContent(item);
+      return;
+    }
+    if (!value || typeof value !== "object") return;
+    const record = value as Record<string, unknown>;
+    if (record.type === "terminal") {
+      add(record.terminalId ?? record.terminal_id);
+      return;
+    }
+    if (record.content !== undefined) {
+      inspectContent(record.content);
+    }
+  };
+  inspectContent(update.content);
+  if (readKind(update) === "terminal") {
+    add(update.terminalId ?? update.terminal_id);
+  }
+  return ids;
+}
+
+function formatRetainedAcpTerminalOutput(
+  snapshot: AcpRetainedTerminalSnapshot,
+): string | undefined {
+  let output = snapshot.output;
+  if (output.length > MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES) {
+    let start = output.length - MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES;
+    if (/[\uDC00-\uDFFF]/.test(output[start] ?? "")) start += 1;
+    output = output.slice(start);
+  }
+  if (snapshot.truncated && !output.startsWith("[output truncated]")) {
+    output = output ? `[output truncated]\n${output}` : "[output truncated]";
+  }
+  if (snapshot.exitStatus?.signal && snapshot.exitStatus.exitCode === null) {
+    const signalNote = `[terminated by ${snapshot.exitStatus.signal}]`;
+    if (!output) {
+      output = signalNote;
+    } else if (!output.includes(signalNote)) {
+      output = appendBoundedTailText(
+        output,
+        output.endsWith("\n") ? signalNote : `\n${signalNote}`,
+        MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES,
+      );
+    }
+  }
+  return output.length > 0 ? output : undefined;
+}
+
+/**
+ * Enrich an ACP `tool_call` / `tool_call_update` referencing
+ * `ToolCallContent::Terminal` with bounded live or post-release retained
+ * terminal snapshots so inline transcript output survives `terminal/release`.
+ */
+export function enrichAcpToolUpdateWithTerminalSnapshots(
+  update: Record<string, unknown>,
+  resolveTerminal: (terminalId: string) => AcpRetainedTerminalSnapshot | undefined,
+): Record<string, unknown> {
+  const terminalIds = extractAcpToolCallTerminalIds(update);
+  if (terminalIds.length === 0) {
+    return update;
+  }
+  const snapshots = terminalIds
+    .map((terminalId) => resolveTerminal(terminalId))
+    .filter((snapshot): snapshot is AcpRetainedTerminalSnapshot => snapshot !== undefined);
+  if (snapshots.length === 0) {
+    return update;
+  }
+  const first = snapshots[0]!;
+  const last = snapshots[snapshots.length - 1]!;
+  const formattedOutputs = snapshots
+    .map((snapshot) => formatRetainedAcpTerminalOutput(snapshot))
+    .filter((value): value is string => value !== undefined);
+  const combinedOutput = formattedOutputs.length > 0
+    ? appendBoundedTailText(
+        undefined,
+        formattedOutputs.join("\n"),
+        MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES,
+      )
+    : undefined;
+  const enriched: Record<string, unknown> = { ...update };
+  if (!readAcpToolCommand(update) && first.displayCommand) {
+    enriched.command = first.displayCommand;
+  }
+  if (!readString(update, "cwd") && first.cwd) {
+    enriched.cwd = first.cwd;
+  }
+  if (combinedOutput !== undefined) {
+    enriched.output = combinedOutput;
+  }
+  if (
+    readNumber(update, "exitCode") === undefined
+    && last.exitStatus?.exitCode !== null
+    && last.exitStatus?.exitCode !== undefined
+  ) {
+    enriched.exitCode = last.exitStatus.exitCode;
+  }
+  if (
+    readToolActivityStatus(update) === undefined
+    && snapshots.every((snapshot) => snapshot.exitStatus !== null)
+  ) {
+    const failed = snapshots.some(
+      (snapshot) =>
+        snapshot.exitStatus !== null
+        && (
+          (snapshot.exitStatus.exitCode !== null && snapshot.exitStatus.exitCode !== 0)
+          || Boolean(snapshot.exitStatus.signal)
+        ),
+    );
+    enriched.status = failed ? "failed" : "completed";
+  }
+  return enriched;
 }
 
 type InferredAcpTurn = {
@@ -3726,6 +3860,7 @@ function toolActivity(
     ?? readFirstLocationPath(update.update);
   const output = readToolOutput(update.update);
   const exitCode = readNumber(update.update, "exitCode");
+  const cwd = readString(update.update, "cwd");
   const detailKind = rawCommand
     ? "command"
     : webFetchUrl || fileRead
@@ -3764,6 +3899,7 @@ function toolActivity(
                   && (invocation || fileRead || mcpToolName)
                   ? { source: "tool" as const }
                   : {}),
+                ...(cwd ? { cwd } : {}),
                 output,
                 exitCode,
               }

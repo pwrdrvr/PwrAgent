@@ -595,6 +595,7 @@ import type { PwrAgentStarMapHandler } from "../agent-tools/pwragent-star-map-ag
 import {
   type PwrAgentThreadTodoHandler,
 } from "../agent-tools/pwragent-thread-todo-agent-tools";
+import type { TerminalOutputToolHandler } from "../agent-tools/pwragent-terminal-output-tools";
 import type { PwrAgentOpenAIDecisionsHandler } from "../agent-tools/pwragent-openai-decisions-agent-tools";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
 import type { DynamicToolPermissionCheck, MessagingAgentToolService } from "../messaging/messaging-agent-tool-service";
@@ -1495,6 +1496,7 @@ export class DesktopBackendRegistry {
   private messagingWorkingUpdatesSettings?: Pick<DesktopSettingsService, "readMessagingSettings" | "setDevelopmentWorkingUpdatesDefault">;
   private starMapHandler?: PwrAgentStarMapHandler;
   private threadTodoHandler?: PwrAgentThreadTodoHandler;
+  private terminalOutputHandler?: TerminalOutputToolHandler;
   private openAIDecisionsHandler?: PwrAgentOpenAIDecisionsHandler;
   private researchHandler?: ResearchAgentHandler;
   private checkoutHandler?: CheckoutToolHandler;
@@ -2240,6 +2242,7 @@ export class DesktopBackendRegistry {
     this.starMapIntakeFederationHandlerFactory = dependencies.handlers.starMapIntakeFederationHandlerFactory;
     this.agentThreadActions = dependencies.handlers.agentThreadActions;
     this.threadTodoHandler = dependencies.handlers.threadTodoHandler;
+    this.terminalOutputHandler = dependencies.handlers.terminalOutputHandler;
     this.federatedThreadMessageHandler = dependencies.handlers.federatedThreadMessageHandler;
     this.federatedThreadInspectionHandler = dependencies.handlers.federatedThreadInspectionHandler;
     this.federatedThreadControlHandler = dependencies.handlers.federatedThreadControlHandler;
@@ -2600,6 +2603,7 @@ export class DesktopBackendRegistry {
       get threadPrAutoDispatchHandler() { return current().threadPrAutoDispatchHandler; },
       get threadStarts() { return current().threadStarts; },
       get threadTodoHandler() { return current().threadTodoHandler; },
+      get terminalOutputHandler() { return current().terminalOutputHandler; },
       get openAIDecisionsHandler() { return current().openAIDecisionsHandler; },
       get checkoutHandler() { return current().checkoutHandler; },
       resourceCheckoutToolMode: (thread: { backend: AppServerBackendKind; threadId?: string }) => this.resourceCheckoutToolMode(thread),
@@ -3201,6 +3205,10 @@ export class DesktopBackendRegistry {
     handler: PwrAgentStarMapHandler | null | undefined,
   ): void {
     this.starMapHandler = handler ?? undefined;
+  }
+
+  setTerminalOutputToolHandler(handler: TerminalOutputToolHandler | undefined): void {
+    this.terminalOutputHandler = handler;
   }
 
   // The to-do owner needs the registry before it can supply its handler.
@@ -9970,6 +9978,7 @@ export class DesktopBackendRegistry {
       boundedCommandCapture: backend === "codex" && this.boundedCommandsEnabled(tokenMiserOverride) ? this.boundedCommandCapture : undefined,
       starMapHandler: this.starMapHandler,
       threadTodoHandler: this.threadTodoHandler,
+      terminalOutputHandler: this.terminalOutputHandler,
       openAIDecisionsHandler: this.openAIDecisionsHandler,
       researchHandler: this.advertisedResearchHandler,
       researchDecisionsReady: await this.isResearchDecisionsReady(),
@@ -18982,6 +18991,7 @@ export class DesktopBackendRegistry {
         boundedCommandCapture: boundedCommandsEnabled ? this.boundedCommandCapture : undefined,
         starMapHandler: this.starMapHandler,
         threadTodoHandler: this.threadTodoHandler,
+        terminalOutputHandler: this.terminalOutputHandler,
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         researchHandler: this.advertisedResearchHandler,
         researchDecisionsReady,
@@ -22121,6 +22131,7 @@ export class DesktopBackendRegistry {
         boundedCommandCapture: this.boundedCommandCapture,
         starMapHandler: this.starMapHandler,
         threadTodoHandler: this.threadTodoHandler,
+        terminalOutputHandler: this.terminalOutputHandler,
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         researchHandler: this.advertisedResearchHandler,
         checkoutHandler: this.checkoutHandler,

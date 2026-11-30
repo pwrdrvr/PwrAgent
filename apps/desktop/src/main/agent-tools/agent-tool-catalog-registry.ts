@@ -1,6 +1,10 @@
 import { buildResourceCheckoutToolDefinitions, type CheckoutToolHandler, type CheckoutToolMode } from "./pwragent-resource-checkout-agent-tools";
 import type { ForgeReadHandler } from "./pwragent-forge-agent-tools";
 import { buildForgeToolDefinitions, type ForgePrToolHandler } from "./pwragent-forge-pr-agent-tools";
+import {
+  buildTerminalOutputToolDefinitions,
+  type TerminalOutputToolHandler,
+} from "./pwragent-terminal-output-tools";
 import type { TokenMiserFocusedSummaries } from "../token-miser/token-miser-focused";
 import type { AgentToolCatalogId, AgentToolCatalogSummary } from "@pwragent/shared/contracts/agent-tools";
 import type { ForgeAgentToolPolicy } from "@pwragent/shared/contracts/forge-agent-tools";
@@ -15,7 +19,7 @@ import {
   type PwrAgentAppManagementHandler,
 } from "./pwragent-app-agent-tools.js";
 import {
-  buildPwrAgentThreadToolRouter,
+  buildPwrAgentThreadToolDefinitions,
   type PwrAgentThreadInspectionHandler,
 } from "./pwragent-thread-agent-tools.js";
 import {
@@ -89,6 +93,7 @@ export function resolveAgentToolCatalogs(params: {
   tokenMiserFocused?: TokenMiserFocusedSummaries;
   starMapHandler?: PwrAgentStarMapHandler;
   threadTodoHandler?: PwrAgentThreadTodoHandler;
+  terminalOutputHandler?: TerminalOutputToolHandler;
   openAIDecisionsHandler?: PwrAgentOpenAIDecisionsHandler;
   researchHandler?: ResearchAgentHandler;
   researchDecisionsReady?: boolean;
@@ -109,7 +114,10 @@ export function resolveAgentToolCatalogs(params: {
     ...(params.currentTurnInputSource ? [buildCurrentTurnInputSourceTool(params.currentTurnInputSource)] : []),
   ]);
   const appDynamicTools = appRouter.buildDynamicToolSpecs();
-  const threadRouter = buildPwrAgentThreadToolRouter(params.threadInspectionHandler);
+  const threadRouter = new AgentToolRouter([
+    ...buildPwrAgentThreadToolDefinitions(params.threadInspectionHandler),
+    ...buildTerminalOutputToolDefinitions(params.terminalOutputHandler),
+  ], { unsupportedMessage: "Unsupported PwrAgent thread tool." });
   const threadDynamicTools = threadRouter.buildDynamicToolSpecs();
   const forgeRouter = new AgentToolRouter(buildForgeToolDefinitions({
     forgeReadHandler: params.forgeReadHandler,

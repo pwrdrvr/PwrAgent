@@ -22,6 +22,7 @@ import { readOperatorFocus } from "./native-voice/operator-focus-registry";
 import { createReplayClientsFromEnv } from "./testing/replay-runtime";
 import { resolveDefaultCodexHome } from "@pwrdrvr/codex-discovery";
 import { ComputerUseRuntime } from "../codex-app-server/computer-use-runtime";
+import { integratedTerminalOutputSource } from "./ipc/integrated-terminal";
 import { getMainLogger } from "../log";
 
 /** Electron implements the owner contracts; owner modules never import this file. */
@@ -33,6 +34,7 @@ export function createDesktopOwnerHostServices(): OwnerHostServices {
       executorId: () => env().BROWSER_USE_ACCESS_EXECUTOR_ID,
       warn: (message) => getMainLogger("pwragent:computer-use").warn(message),
     }),
+    localTerminalOutputSource: integratedTerminalOutputSource,
     application: {
       getVersion: () => app.getVersion(),
       get isPackaged() { return app.isPackaged; },

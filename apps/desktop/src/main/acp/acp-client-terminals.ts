@@ -16,6 +16,7 @@ export const DEFAULT_ACP_TERMINAL_OUTPUT_BYTE_LIMIT = 4 * 1024 * 1024;
 export const MAX_ACP_TERMINAL_OUTPUT_BYTE_LIMIT = 8 * 1024 * 1024;
 export const MAX_GLOBAL_RETAINED_ACP_TERMINAL_BYTES = 16 * 1024 * 1024;
 const OUTPUT_DRAIN_GRACE_MS = 1_000;
+const OUTPUT_CHANGE_THROTTLE_MS = 120;
 const KILL_GRACEFUL_TIMEOUT_MS = 5_000;
 const KILL_FORCE_TIMEOUT_MS = 5_000;
 
@@ -28,6 +29,21 @@ export type AcpTerminalOutputSnapshot = {
   output: string;
   truncated: boolean;
   exitStatus: AcpTerminalExitStatus | null;
+};
+
+export type AcpRetainedTerminalSnapshot = AcpTerminalOutputSnapshot & {
+  terminalId: string;
+  command: string;
+  args: string[];
+  displayCommand: string;
+  cwd: string;
+  released: boolean;
+};
+
+export type AcpClientTerminalChangeEvent = {
+  sessionId: string;
+  terminalId: string;
+  kind: "output" | "exit" | "release";
 };
 
 export type AcpClientTerminalChildProcess = OwnedChildProcess & {
@@ -196,6 +212,8 @@ type TerminalRecord = {
   terminalId: string;
   sessionId: string;
   command: string;
+  args: string[];
+  displayCommand: string;
   cwd: string;
   child: AcpClientTerminalChildProcess;
   buffer: AcpBoundedUtf8Buffer;
@@ -206,6 +224,7 @@ type TerminalRecord = {
     signal: string | null,
     options?: { skipDrainGrace?: boolean },
   ) => void;
+  outputNotifyTimer?: ReturnType<typeof setTimeout>;
   released: boolean;
   createdAt: number;
 };
@@ -218,6 +237,7 @@ export type AcpClientTerminalHostOptions = {
   maxGlobalRetainedBytes?: number;
   now?: () => number;
   baseEnv?: NodeJS.ProcessEnv;
+  onTerminalChange?: (event: AcpClientTerminalChangeEvent) => void;
 };
 
 export class AcpClientTerminalHost {
@@ -229,6 +249,7 @@ export class AcpClientTerminalHost {
   private readonly maxGlobalRetainedBytes: number;
   private readonly now: () => number;
   private readonly baseEnv: NodeJS.ProcessEnv;
+  private onTerminalChange?: (event: AcpClientTerminalChangeEvent) => void;
   private globalRetainedBytes = 0;
 
   constructor(options: AcpClientTerminalHostOptions = {}) {
@@ -239,6 +260,11 @@ export class AcpClientTerminalHost {
     this.maxGlobalRetainedBytes = options.maxGlobalRetainedBytes ?? MAX_GLOBAL_RETAINED_ACP_TERMINAL_BYTES;
     this.now = options.now ?? Date.now;
     this.baseEnv = options.baseEnv ?? process.env;
+    this.onTerminalChange = options.onTerminalChange;
+  }
+
+  setOnTerminalChange(listener: ((event: AcpClientTerminalChangeEvent) => void) | undefined): void {
+    this.onTerminalChange = listener;
   }
 
   async createTerminal(request: {
@@ -310,10 +336,13 @@ export class AcpClientTerminalHost {
       signal: string | null,
       options?: { skipDrainGrace?: boolean },
     ) => void = () => undefined;
+    const displayCommand = args.length > 0 ? `${request.command} ${args.join(" ")}` : request.command;
     const record: TerminalRecord = {
       terminalId,
       sessionId: request.sessionId,
       command: request.command,
+      args: [...args],
+      displayCommand,
       cwd: resolved.canonicalPath,
       child,
       buffer,
@@ -332,6 +361,7 @@ export class AcpClientTerminalHost {
       const delta = record.buffer.append(chunk);
       this.globalRetainedBytes = Math.max(0, this.globalRetainedBytes + delta);
       this.enforceGlobalOutputBudget(record.terminalId);
+      this.scheduleOutputChange(record);
     };
 
     const stdoutDone = trackStreamEnd(child.stdout, onData);
@@ -345,9 +375,15 @@ export class AcpClientTerminalHost {
       if (settled) return;
       settled = true;
       const finish = (): void => {
+        this.clearOutputNotifyTimer(record);
         const status: AcpTerminalExitStatus = { exitCode, signal };
         record.exitStatus = status;
         exitDeferred.resolve(status);
+        this.emitTerminalChange({
+          sessionId: record.sessionId,
+          terminalId: record.terminalId,
+          kind: "exit",
+        });
       };
       if (options?.skipDrainGrace) {
         finish();
@@ -406,6 +442,25 @@ export class AcpClientTerminalHost {
     };
   }
 
+  readRetainedTerminal(sessionId: string, terminalId: string): AcpRetainedTerminalSnapshot | undefined {
+    const record = this.terminals.get(terminalId);
+    if (!record || record.sessionId !== sessionId) {
+      return undefined;
+    }
+    const { output, truncated } = record.buffer.readText();
+    return {
+      terminalId: record.terminalId,
+      command: record.command,
+      args: [...record.args],
+      displayCommand: record.displayCommand,
+      cwd: record.cwd,
+      released: record.released,
+      output,
+      truncated,
+      exitStatus: record.exitStatus,
+    };
+  }
+
   async waitForExit(params: {
     sessionId: string;
     terminalId: string;
@@ -435,6 +490,7 @@ export class AcpClientTerminalHost {
       throw new Error(`Unknown ACP terminal: ${params.terminalId}`);
     }
     if (!record.released) {
+      this.clearOutputNotifyTimer(record);
       record.released = true;
       if (record.exitStatus === null) {
         await terminateOwnedProcessTree(record.child, {
@@ -448,6 +504,11 @@ export class AcpClientTerminalHost {
         }
         await record.exitPromise.catch(() => undefined);
       }
+      this.emitTerminalChange({
+        sessionId: record.sessionId,
+        terminalId: record.terminalId,
+        kind: "release",
+      });
       this.pruneReleasedTerminals();
     }
   }
@@ -457,6 +518,7 @@ export class AcpClientTerminalHost {
       (record) => record.sessionId === sessionId,
     );
     await Promise.all(matching.map(async (record) => {
+      this.clearOutputNotifyTimer(record);
       if (record.exitStatus === null) {
         await terminateOwnedProcessTree(record.child, {
           gracefulTimeoutMs: KILL_GRACEFUL_TIMEOUT_MS,
@@ -472,6 +534,7 @@ export class AcpClientTerminalHost {
   async disposeAll(): Promise<void> {
     const all = [...this.terminals.values()];
     await Promise.all(all.map(async (record) => {
+      this.clearOutputNotifyTimer(record);
       if (record.exitStatus === null) {
         await terminateOwnedProcessTree(record.child, {
           gracefulTimeoutMs: KILL_GRACEFUL_TIMEOUT_MS,
@@ -481,6 +544,39 @@ export class AcpClientTerminalHost {
     }));
     this.terminals.clear();
     this.globalRetainedBytes = 0;
+  }
+
+  private clearOutputNotifyTimer(record: TerminalRecord): void {
+    if (record.outputNotifyTimer !== undefined) {
+      clearTimeout(record.outputNotifyTimer);
+      record.outputNotifyTimer = undefined;
+    }
+  }
+
+  private scheduleOutputChange(record: TerminalRecord): void {
+    if (!this.onTerminalChange || record.outputNotifyTimer !== undefined) {
+      return;
+    }
+    record.outputNotifyTimer = setTimeout(() => {
+      record.outputNotifyTimer = undefined;
+      if (!this.terminals.has(record.terminalId) || record.released) {
+        return;
+      }
+      this.emitTerminalChange({
+        sessionId: record.sessionId,
+        terminalId: record.terminalId,
+        kind: "output",
+      });
+    }, OUTPUT_CHANGE_THROTTLE_MS);
+    record.outputNotifyTimer.unref?.();
+  }
+
+  private emitTerminalChange(event: AcpClientTerminalChangeEvent): void {
+    try {
+      this.onTerminalChange?.(event);
+    } catch {
+      // Listener errors must never disrupt terminal lifecycle or exit settlement.
+    }
   }
 
   private requireTerminal(
