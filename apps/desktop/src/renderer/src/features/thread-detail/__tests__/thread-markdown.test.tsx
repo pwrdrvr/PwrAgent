@@ -1084,6 +1084,22 @@ describe("ThreadMarkdown", () => {
     expect(screen.queryByRole("link", { name: "Bad" })).not.toBeInTheDocument();
   });
 
+  it("ends a bare link at full-width punctuation and closes the bold around it", () => {
+    const { container } = render(
+      <ThreadMarkdown
+        text={"请看https://example.com/docs，然后继续。\n\n**文档：https://example.com/guide**。"}
+      />
+    );
+
+    const docs = screen.getByRole("link", { name: "https://example.com/docs" });
+    expect(docs).toHaveAttribute("href", "https://example.com/docs");
+    expect(docs.parentElement).toHaveTextContent("请看https://example.com/docs，然后继续。");
+    const guide = screen.getByRole("link", { name: "https://example.com/guide" });
+    expect(guide).toHaveAttribute("href", "https://example.com/guide");
+    expect(guide.closest("strong")).toHaveTextContent("文档：https://example.com/guide");
+    expect(container).not.toHaveTextContent("**");
+  });
+
   it("renders skill links as chips", () => {
     render(
       <ThreadMarkdown
