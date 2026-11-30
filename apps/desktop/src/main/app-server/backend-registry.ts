@@ -17216,13 +17216,7 @@ export class DesktopBackendRegistry {
     )) {
       return true;
     }
-    const prefix = `${backend}:${threadId}:`;
-    for (const key of this.context.turnState.registeredTurnKeys()) {
-      if (key.startsWith(prefix)) {
-        return true;
-      }
-    }
-    return false;
+    return this.context.turnState.hasRegisteredTurnForThread({ backend, threadId });
   }
 
   private threadHasActiveCodexReviewTurn(threadId: string): boolean {
