@@ -2429,6 +2429,13 @@ export class AcpAgentClient {
         : {}),
       ...(storedDigest ? { agentInstructionsDigest: storedDigest } : {}),
     };
+    const inFlight = this.sessionLoadsInFlight.get(metadata.sessionId);
+    if (inFlight) {
+      // A second session/load would replay the transcript into the same
+      // normalizer again. Wait for the first, then decide against its result.
+      await inFlight.catch(() => undefined);
+      return await this.ensureSessionOperation(metadata, options, control);
+    }
     if (this.idleClosedSessions.has(metadata.sessionId)) {
       this.options.store.upsertSession(metadata);
       if (options.suppressTranscriptReplay === false) {
@@ -2460,13 +2467,6 @@ export class AcpAgentClient {
         });
       }
       return;
-    }
-    const inFlight = this.sessionLoadsInFlight.get(metadata.sessionId);
-    if (inFlight) {
-      // A second session/load would replay the transcript into the same
-      // normalizer again. Wait for the first, then decide against its result.
-      await inFlight.catch(() => undefined);
-      return await this.ensureSessionOperation(metadata, options, control);
     }
     const canReloadOrResume = this.canReloadOrResumeSession();
     if (!control.forceLoad && canReloadOrResume && this.isSessionLoaded(metadata)) {
