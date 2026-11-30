@@ -179,7 +179,10 @@ export const PendingApprovalCard = memo(function PendingApprovalCard(
             className={[
               "button",
               item.action.style === "primary" ? "button--primary" : "button--ghost",
-            ].join(" ")}
+              item.detail ? "transcript-request__action--detailed" : "",
+            ]
+              .filter(Boolean)
+              .join(" ")}
             disabled={props.busy}
             title={item.detail ? item.action.label : undefined}
             type="button"
@@ -188,6 +191,9 @@ export const PendingApprovalCard = memo(function PendingApprovalCard(
             }}
           >
             <span className="transcript-request__action-label">{item.label}</span>
+            {item.detail ? (
+              <code className="transcript-request__action-detail">{item.detail}</code>
+            ) : null}
           </button>
         ))}
         {model.overflowActions.length > 0 ? (
@@ -246,6 +252,12 @@ function PendingApprovalCodeStrip(props: {
   const isLong =
     lineCount > COMMAND_STRIP_COLLAPSE_MAX_LINES
     || preview.code.length > COMMAND_STRIP_COLLAPSE_MAX_CHARS;
+  const expandLabel =
+    lineCount > COMMAND_STRIP_COLLAPSE_MAX_LINES
+      ? `Show all ${lineCount} lines`
+      : preview.language === "bash"
+        ? "Show full command"
+        : "Show full details";
 
   return (
     <div className="transcript-request__command" dir="ltr">
@@ -278,7 +290,7 @@ function PendingApprovalCodeStrip(props: {
           aria-expanded={expanded}
           onClick={() => setExpanded((current) => !current)}
         >
-          {expanded ? "Collapse" : `Show all ${lineCount} lines`}
+          {expanded ? "Collapse" : expandLabel}
         </button>
       ) : null}
     </div>

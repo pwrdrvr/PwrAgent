@@ -341,7 +341,7 @@ describe("PendingApprovalCard", () => {
     expect(screen.queryByRole("menu", { name: "More approval choices" })).not.toBeInTheDocument();
   });
 
-  it("keeps command approval projection O(1) across unrelated streaming activity updates", () => {
+  it("keeps command approval projection O(1) across unrelated streaming activity updates and fresh directoryPaths arrays", () => {
     const spy = vi.spyOn(pendingApprovalModel, "buildPendingApprovalViewModel");
     try {
       const entries: AppServerThreadEntry[] = [
@@ -353,6 +353,7 @@ describe("PendingApprovalCard", () => {
           threadId: "thread-1",
           requestId: "req-scale-1",
           command: "pnpm test",
+          cwd: "/repo/app",
           additionalPermissions: {
             macos: { accessibility: true },
           },
@@ -360,6 +361,7 @@ describe("PendingApprovalCard", () => {
       };
       const { rerender } = render(
         <TranscriptList
+          directoryPaths={["/repo/app"]}
           entries={entries}
           loading={false}
           loadingMore={false}
@@ -372,6 +374,7 @@ describe("PendingApprovalCard", () => {
       for (let delta = 1; delta <= 15; delta += 1) {
         rerender(
           <TranscriptList
+            directoryPaths={["/repo/app"]}
             entries={entries}
             loading={false}
             loadingMore={false}
@@ -393,5 +396,194 @@ describe("PendingApprovalCard", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it("falls back to transcript activity inference when file-change request carries empty changes array", () => {
+    const entries: AppServerThreadEntry[] = [
+      {
+        type: "activity",
+        id: "act-file-1",
+        summary: "Edit file",
+        status: "in_progress",
+        turn: { id: "turn-1" },
+        details: [
+          {
+            id: "item-1",
+            kind: "write",
+            label: "Update src/index.ts",
+            path: "/repo/app/src/index.ts",
+            fileDiff: {
+              kind: "update",
+              additions: 1,
+              removals: 1,
+              diff: "@@ -1 +1 @@\n-old\n+new\n",
+            },
+          },
+        ],
+      },
+    ];
+    const pendingRequest: AppServerPendingRequestNotification = {
+      method: "item/fileChange/requestApproval",
+      params: {
+        threadId: "thread-1",
+        turnId: "turn-1",
+        itemId: "item-1",
+        requestId: "req-empty-changes",
+        changes: [],
+      },
+    };
+
+    render(
+      <TranscriptList
+        directoryPaths={["/repo/app"]}
+        entries={entries}
+        loading={false}
+        loadingMore={false}
+        pendingRequest={pendingRequest}
+        threadId="thread-1"
+        onLoadOlder={async () => undefined}
+      />,
+    );
+
+    expect(screen.getByText("src/index.ts")).toBeInTheDocument();
+  });
+
+  it("keeps embedded _pwragentApprovalContext file-change approvals O(1) across streaming deltas", () => {
+    const spy = vi.spyOn(pendingApprovalModel, "buildPendingApprovalViewModel");
+    try {
+      const entries: AppServerThreadEntry[] = [
+        { type: "message", id: "msg-1", role: "user", text: "Edit file" },
+      ];
+      const pendingRequest: AppServerPendingRequestNotification = {
+        method: "item/fileChange/requestApproval",
+        params: {
+          threadId: "thread-1",
+          requestId: "req-embedded-files",
+          _pwragentApprovalContext: {
+            files: [
+              {
+                path: "/repo/app/src/config.ts",
+                action: "update",
+                diff: "@@ -1 +1 @@\n-a\n+b\n",
+              },
+            ],
+          },
+        },
+      };
+
+      const { rerender } = render(
+        <TranscriptList
+          directoryPaths={["/repo/app"]}
+          entries={entries}
+          loading={false}
+          loadingMore={false}
+          pendingRequest={pendingRequest}
+          threadId="thread-1"
+          onLoadOlder={async () => undefined}
+        />,
+      );
+
+      for (let delta = 1; delta <= 10; delta += 1) {
+        rerender(
+          <TranscriptList
+            directoryPaths={["/repo/app"]}
+            entries={entries}
+            loading={false}
+            loadingMore={false}
+            pendingActivityEntry={{
+              type: "activity",
+              id: "act-live",
+              summary: `Streaming ${delta}`,
+              status: "in_progress",
+              details: [],
+            }}
+            pendingRequest={pendingRequest}
+            threadId="thread-1"
+            onLoadOlder={async () => undefined}
+          />,
+        );
+      }
+
+      expect(screen.getByText("src/config.ts")).toBeInTheDocument();
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it("visibly displays the command prefix when an execpolicy amendment is the inline primary action", () => {
+    const request: AppServerPendingRequestNotification = {
+      method: "item/commandExecution/requestApproval",
+      params: {
+        threadId: "thread-1",
+        requestId: "req-prefix-primary",
+        command: "pnpm --filter @pwragent/desktop test",
+        availableDecisions: [
+          {
+            acceptWithExecpolicyAmendment: {
+              execpolicy_amendment: ["pnpm", "--filter", "@pwragent/desktop"],
+            },
+          },
+          "decline",
+          "cancel",
+        ],
+      },
+    };
+
+    render(
+      <PendingApprovalCard
+        actions={buildPendingRequestActions(request)}
+        context={undefined}
+        request={request}
+      />,
+    );
+
+    const primaryButton = screen.getByRole("button", {
+      name: /Always allow prefix: pnpm --filter @pwragent\/desktop/i,
+    });
+    expect(primaryButton).toHaveTextContent("Always allow prefix");
+    expect(primaryButton).toHaveTextContent("pnpm --filter @pwragent/desktop");
+  });
+
+  it("uses 'Show full command' instead of 'Show all 1 lines' for long single-line commands", () => {
+    const longSingleLineCommand = `pnpm exec vitest run ${"apps/desktop/src/example.test.ts ".repeat(16).trim()}`;
+    const singleLineRequest: AppServerPendingRequestNotification = {
+      method: "item/commandExecution/requestApproval",
+      params: {
+        threadId: "thread-1",
+        requestId: "req-long-single-line",
+        command: longSingleLineCommand,
+      },
+    };
+
+    const { rerender } = render(
+      <PendingApprovalCard
+        actions={buildPendingRequestActions(singleLineRequest)}
+        context={undefined}
+        request={singleLineRequest}
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: "Show full command" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Show all 1 lines/i })).not.toBeInTheDocument();
+
+    const multiLineRequest: AppServerPendingRequestNotification = {
+      method: "item/commandExecution/requestApproval",
+      params: {
+        threadId: "thread-1",
+        requestId: "req-multi-line",
+        command: ["echo 1", "echo 2", "echo 3", "echo 4", "echo 5", "echo 6"].join("\n"),
+      },
+    };
+
+    rerender(
+      <PendingApprovalCard
+        actions={buildPendingRequestActions(multiLineRequest)}
+        context={undefined}
+        request={multiLineRequest}
+      />,
+    );
+
+    expect(screen.getByRole("button", { name: "Show all 6 lines" })).toBeInTheDocument();
   });
 });

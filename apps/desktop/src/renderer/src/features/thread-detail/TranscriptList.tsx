@@ -44,6 +44,7 @@ import { anchorTurnUsageEntries } from "@pwragent/shared/thread-usage-display";
 import {
   buildPendingRequestActions,
   buildPendingRequestApprovalContext,
+  pendingRequestNeedsTranscriptEntries,
 } from "@pwragent/shared/pending-request-response";
 import { parseCodexAsyncQuestionReply } from "@pwragent/shared/codex-async-questions";
 import { TranscriptPrContextProvider } from "../pr-status/transcript-pr-context";
@@ -767,42 +768,36 @@ export function TranscriptList(props: TranscriptListProps) {
       ),
     [props.transientMessage, props.transientMessages],
   );
-  // Only file-change approvals without embedded or request-carried file lists
-  // infer files from transcript activity; keep command and self-contained
-  // approvals O(1) across unrelated streaming deltas.
-  const pendingApprovalEntries = useMemo(() => {
-    const request = props.pendingRequest;
-    if (!request || !request.method.includes("fileChange/requestApproval")) {
-      return undefined;
-    }
-    const params = request.params;
-    const hasEmbeddedFiles =
-      Array.isArray(params.changes)
-      || Array.isArray(params.files)
-      || Array.isArray(params.fileChanges)
-      || Array.isArray(params.file_changes);
-    return hasEmbeddedFiles ? undefined : transcriptEntries;
-  }, [props.pendingRequest, transcriptEntries]);
-
-  const pendingApprovalContext = useMemo(
-    () =>
-      props.pendingRequest
-        ? buildPendingRequestApprovalContext(props.pendingRequest, {
-            directoryPaths: props.directoryPaths,
-            entries: pendingApprovalEntries,
-          })
-        : undefined,
-    [props.directoryPaths, props.pendingRequest, pendingApprovalEntries],
-  );
   // `directoryPaths` is rebuilt by the caller on every render, so passing the
-  // array itself would hand every transcript row a new prop on every streamed
-  // item.
+  // array itself would hand every transcript row and the pending approval card
+  // a new prop on every streamed item.
   // NUL is the one byte a path cannot contain, so the key round-trips a
   // directory name that holds a newline.
   const directoryPathsKey = (props.directoryPaths ?? []).join("\u0000");
   const stableDirectoryPaths = useMemo(
     () => (directoryPathsKey ? directoryPathsKey.split("\u0000") : undefined),
     [directoryPathsKey],
+  );
+  // Only file-change approvals without embedded or request-carried file lists
+  // infer files from transcript activity; keep command and self-contained
+  // approvals O(1) across unrelated streaming deltas.
+  const pendingApprovalEntries = useMemo(() => {
+    const request = props.pendingRequest;
+    if (!request || !pendingRequestNeedsTranscriptEntries(request)) {
+      return undefined;
+    }
+    return transcriptEntries;
+  }, [props.pendingRequest, transcriptEntries]);
+
+  const pendingApprovalContext = useMemo(
+    () =>
+      props.pendingRequest
+        ? buildPendingRequestApprovalContext(props.pendingRequest, {
+            directoryPaths: stableDirectoryPaths,
+            entries: pendingApprovalEntries,
+          })
+        : undefined,
+    [pendingApprovalEntries, props.pendingRequest, stableDirectoryPaths],
   );
   const previousWorkPhaseRows = useRef<WorkPhaseRows | undefined>(undefined);
   const projectedRows = useMemo(() => {
@@ -1793,7 +1788,7 @@ export function TranscriptList(props: TranscriptListProps) {
               busy={props.pendingRequestBusy}
               context={pendingApprovalContext}
               desktopApi={props.desktopApi}
-              directoryPaths={props.directoryPaths}
+              directoryPaths={stableDirectoryPaths}
               request={props.pendingRequest}
               threadLinkSource={props.threadLinkSource}
               onRespond={props.onRespondToPendingRequest}

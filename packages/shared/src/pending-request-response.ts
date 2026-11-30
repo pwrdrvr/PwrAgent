@@ -71,6 +71,19 @@ export type PendingRequestApprovalFileContext = {
   removals?: number;
 };
 
+export function pendingRequestNeedsTranscriptEntries(
+  request: AppServerPendingRequestNotification,
+): boolean {
+  if (!request.method.includes("fileChange/requestApproval")) {
+    return false;
+  }
+  const params = request.params;
+  return (
+    readEmbeddedApprovalFiles(params, undefined).length === 0
+    && readRequestApprovalFiles(params, undefined).length === 0
+  );
+}
+
 export function buildPendingRequestApprovalContext(
   request: AppServerPendingRequestNotification,
   options: { directoryPaths?: string[]; entries?: AppServerThreadEntry[] } = {},
