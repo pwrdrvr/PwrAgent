@@ -19056,6 +19056,27 @@ button.stack-display__thread,
   line-height: 1.45;
 }
 
+/* Direct text, status, error, and action rows inside a settings card body or
+   top-level `.settings-fields` stack inherit the card's standard 18px
+   horizontal inset. Wrapping the container in `:where()` and the child in
+   `:is()` yields `(0, 1, 0)` specificity: high enough to override earlier base
+   rules (`.settings-field__sub` `max-width`, `.settings-field__help`
+   `margin-top`), while later or higher-specificity rules (`.auto-compaction-rule__add`,
+   `.codex-provider-editor > .settings-field__help`) still win. Scoping
+   `.settings-fields` to `.settings-section__body > .settings-fields` avoids
+   indenting `.settings-fields` nested inside `.settings-field__control`. */
+:where(.settings-section__body, .settings-section__body > .settings-fields)
+  > :is(.settings-empty, .settings-field__help, .settings-field__sub, .settings-error) {
+  max-width: none;
+  margin: 0;
+  padding: 12px 18px;
+}
+
+:where(.settings-section__body, .settings-section__body > .settings-fields)
+  > :is(.settings-inline-actions) {
+  padding: 12px 18px 14px;
+}
+
 .messaging-routes {
   display: flex;
   min-width: 0;
@@ -28741,6 +28762,11 @@ button.stack-display__thread,
   flex-direction: column;
   gap: 12px;
   padding-bottom: 18px;
+}
+
+.settings-license-actions > .settings-row__error {
+  margin: 0;
+  padding: 0 18px;
 }
 
 /* Action rows sit against a section's bottom edge; the vertical padding
@@ -61837,6 +61863,10 @@ button.stepped-bar__tick:focus-visible {
    wrapper must not add its padding or shift the existing title-bar controls. */
 .federation-status-control { position: relative; padding: 0; }
 .federation-connections { margin: 10px 0; overflow-wrap: anywhere; }
+.settings-section__body > .federation-connections {
+  margin: 0;
+  padding: 14px 18px;
+}
 .federation-connections ul { margin: 6px 0; padding-left: 18px; max-height: 240px; overflow-y: auto; }
 .federation-connections li:where(:not(:first-child)) { margin-top: 10px; }
 .federation-connections p { margin: 4px 0; }
