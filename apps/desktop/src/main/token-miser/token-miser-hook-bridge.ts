@@ -89,11 +89,25 @@ type PendingReduction = {
   discardPromise?: Promise<void>;
 };
 
-export type AntigravityPreToolUseHookOutput = {
-  decision: "ask";
-  overwrite?: {
-    CommandLine: string;
-  };
+export type AntigravityPreToolUseHookOutput =
+  | {
+      decision: "ask";
+      overwrite?: {
+        CommandLine: string;
+      };
+    }
+  | {
+      decision: "deny";
+      reason: string;
+    };
+
+export type AntigravityPreInvocationHookOutput = {
+  injectSteps?: Array<{
+    systemMessage: {
+      systemMessage: string;
+    };
+  }>;
+  terminationBehavior?: "";
 };
 
 export class TokenMiserHookBridge {
@@ -117,6 +131,9 @@ export class TokenMiserHookBridge {
       handleAntigravityPreToolUse?: (
         payload: unknown,
       ) => Promise<AntigravityPreToolUseHookOutput>;
+      handleAntigravityPreInvocation?: (
+        payload: unknown,
+      ) => Promise<AntigravityPreInvocationHookOutput>;
       codeModeAcceptanceTimeoutMs?: number;
       instanceId?: string;
       activationNonce?: string;
@@ -273,6 +290,10 @@ export class TokenMiserHookBridge {
       await this.handleAntigravityPreToolUseRequest(request, response);
       return;
     }
+    if (request.url === "/v1/antigravity/pre-invocation") {
+      await this.handleAntigravityPreInvocationRequest(request, response);
+      return;
+    }
     if (request.url !== "/v1/post-tool-use") {
       sendJson(response, 404, { error: "not_found" });
       return;
@@ -425,6 +446,24 @@ export class TokenMiserHookBridge {
     } catch (error) {
       const status = error instanceof RequestTooLargeError ? 413 : 200;
       sendJson(response, status, { hookOutput: { decision: "ask" } });
+    }
+  }
+
+  private async handleAntigravityPreInvocationRequest(
+    request: IncomingMessage,
+    response: ServerResponse,
+  ): Promise<void> {
+    try {
+      const body = await readBody(request);
+      const payload: unknown = JSON.parse(body);
+      const hookOutput = this.options.handleAntigravityPreInvocation
+        ? await this.options.handleAntigravityPreInvocation(payload)
+            .catch((): AntigravityPreInvocationHookOutput => ({}))
+        : {};
+      sendJson(response, 200, { hookOutput });
+    } catch (error) {
+      const status = error instanceof RequestTooLargeError ? 413 : 200;
+      sendJson(response, status, { hookOutput: {} });
     }
   }
 
@@ -684,7 +723,11 @@ function sendJson(
   status: number,
   body: {
     accepted?: boolean;
-    hookOutput?: TokenMiserHookOutput | AntigravityPreToolUseHookOutput | null;
+    hookOutput?:
+      | TokenMiserHookOutput
+      | AntigravityPreToolUseHookOutput
+      | AntigravityPreInvocationHookOutput
+      | null;
     replacement?: TokenMiserCodeModeReductionOutput["replacement"];
     response_id?: string;
     error?: string;

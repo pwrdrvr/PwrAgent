@@ -8,6 +8,7 @@ const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 55_000;
 const ANTIGRAVITY_PRE_TOOL_USE_TIMEOUT_MS = 3_000;
 const ANTIGRAVITY_PRE_TOOL_USE_FLAG = "--antigravity-pre-tool-use";
+const ANTIGRAVITY_PRE_INVOCATION_FLAG = "--antigravity-pre-invocation";
 const TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV =
   "PWRAGENT_TOKEN_MISER_BRIDGE_DESCRIPTOR_PATH";
 
@@ -19,15 +20,22 @@ type BridgeDescriptor = {
 
 async function main(): Promise<void> {
   const isAntigravityPreToolUse = process.argv[2] === ANTIGRAVITY_PRE_TOOL_USE_FLAG;
+  const isAntigravityPreInvocation = process.argv[2] === ANTIGRAVITY_PRE_INVOCATION_FLAG;
   try {
     const rawHookPayload = await readTokenMiserHookInput(
       process.stdin,
       MAX_REQUEST_BYTES,
     );
-    const descriptor = readDescriptor(isAntigravityPreToolUse ? process.argv[3] : process.argv[2]);
+    const descriptor = readDescriptor(
+      isAntigravityPreToolUse || isAntigravityPreInvocation
+        ? process.argv[3]
+        : process.argv[2],
+    );
     if (!descriptor) {
       if (isAntigravityPreToolUse) {
         writeFileSync(1, '{"decision":"ask"}\n');
+      } else if (isAntigravityPreInvocation) {
+        writeFileSync(1, "{}\n");
       }
       return;
     }
@@ -41,6 +49,19 @@ async function main(): Promise<void> {
       writeFileSync(
         1,
         `${JSON.stringify(hookOutput ?? { decision: "ask" })}\n`,
+      );
+      return;
+    }
+    if (isAntigravityPreInvocation) {
+      const targetUrl = new URL("/v1/antigravity/pre-invocation", descriptor.url).toString();
+      const hookOutput = await postHookPayload(
+        { ...descriptor, url: targetUrl },
+        rawHookPayload,
+        ANTIGRAVITY_PRE_TOOL_USE_TIMEOUT_MS,
+      );
+      writeFileSync(
+        1,
+        `${JSON.stringify(hookOutput ?? {})}\n`,
       );
       return;
     }
@@ -60,6 +81,12 @@ async function main(): Promise<void> {
     if (isAntigravityPreToolUse) {
       try {
         writeFileSync(1, '{"decision":"ask"}\n');
+      } catch {
+        // Best-effort stdout write on fail-open.
+      }
+    } else if (isAntigravityPreInvocation) {
+      try {
+        writeFileSync(1, "{}\n");
       } catch {
         // Best-effort stdout write on fail-open.
       }

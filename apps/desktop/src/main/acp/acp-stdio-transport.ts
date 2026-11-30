@@ -103,6 +103,71 @@ function quotePosixHookArg(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
 
+export function buildAntigravityTokenMiserHooksConfig(
+  hook: Pick<AntigravityTokenMiserHookConfig, "executablePath" | "hookEntryPath">,
+) {
+  const preToolUseCommand = [
+    "ELECTRON_RUN_AS_NODE=1",
+    quotePosixHookArg(hook.executablePath),
+    quotePosixHookArg(hook.hookEntryPath),
+    "--antigravity-pre-tool-use",
+    `"$${TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV}"`,
+  ].join(" ");
+  const preInvocationRelay = [
+    "ELECTRON_RUN_AS_NODE=1",
+    quotePosixHookArg(hook.executablePath),
+    quotePosixHookArg(hook.hookEntryPath),
+    "--antigravity-pre-invocation",
+    `"$${TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV}"`,
+  ].join(" ");
+  // Zero-Node fast path: PreInvocation runs before every model call in a turn,
+  // but offload guidance is injected at most once on the first invocation.
+  // Protojson may omit zero-valued invocationNum, so skip spawning Electron/Node
+  // only when invocationNum is explicitly present and greater than 1.
+  const preInvocationCommand = [
+    '__tm_in=$(cat)',
+    'case "$__tm_in" in',
+    '  *\'"invocationNum":0\'[,}[:space:]]*|*\'"invocationNum": 0\'[,}[:space:]]*|*\'"invocationNum":1\'[,}[:space:]]*|*\'"invocationNum": 1\'[,}[:space:]]*)',
+    `    printf '%s' "$__tm_in" | ${preInvocationRelay} ;;`,
+    '  *\'"invocationNum"\'*) printf \'{}\\n\' ;;',
+    `  *) printf '%s' "$__tm_in" | ${preInvocationRelay} ;;`,
+    "esac",
+  ].join("\n");
+  return {
+    hooks: {
+      PreToolUse: [
+        {
+          matcher: "run_command",
+          hooks: [
+            {
+              type: "command" as const,
+              command: preToolUseCommand,
+              timeout: 5,
+            },
+          ],
+        },
+        {
+          matcher: "write_file",
+          hooks: [
+            {
+              type: "command" as const,
+              command: preToolUseCommand,
+              timeout: 5,
+            },
+          ],
+        },
+      ],
+      PreInvocation: [
+        {
+          type: "command" as const,
+          command: preInvocationCommand,
+          timeout: 5,
+        },
+      ],
+    },
+  };
+}
+
 async function prepareAntigravityTokenMiserHook(
   launchDir: string,
   env: NodeJS.ProcessEnv,
@@ -112,29 +177,7 @@ async function prepareAntigravityTokenMiserHook(
     await hook.ensureBridgeStarted?.();
     const agentsDir = path.join(launchDir, ".agents");
     await mkdir(agentsDir, { recursive: true, mode: 0o700 });
-    const command = [
-      "ELECTRON_RUN_AS_NODE=1",
-      quotePosixHookArg(hook.executablePath),
-      quotePosixHookArg(hook.hookEntryPath),
-      "--antigravity-pre-tool-use",
-      `"$${TOKEN_MISER_BRIDGE_DESCRIPTOR_ENV}"`,
-    ].join(" ");
-    const hooksConfig = {
-      hooks: {
-        PreToolUse: [
-          {
-            matcher: "run_command",
-            hooks: [
-              {
-                type: "command",
-                command,
-                timeout: 5,
-              },
-            ],
-          },
-        ],
-      },
-    };
+    const hooksConfig = buildAntigravityTokenMiserHooksConfig(hook);
     await writeFile(
       path.join(agentsDir, "hooks.json"),
       `${JSON.stringify(hooksConfig, null, 2)}\n`,

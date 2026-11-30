@@ -73,6 +73,7 @@ import { AgentToolRouter } from "../agent-tools/agent-tool-router";
 import { buildMcpGatewayToolDefinitions } from "../agent-tools/pwragent-mcp-gateway-tools";
 import { McpGatewayToolService } from "../mcp-connections/mcp-gateway-tool-service";
 import { READ_MCP_CONTEXT } from "../mcp-connections/mcp-gateway-context";
+import { AntigravityReproOffloadTracker } from "../token-miser/antigravity-repro-offload";
 import { AutomaticCommandTokenMiser } from "../token-miser/automatic-command-reducer";
 import { getTokenMiserBridgeDescriptorPath, TokenMiserHookBridge } from "../token-miser/token-miser-hook-bridge";
 import { TokenMiserPluginManager } from "../token-miser/token-miser-plugin-manager";
@@ -906,17 +907,22 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       },
     });
     tokenMiserServiceValue = tokenMiserService;
+    const isAutomaticTokenMiserEnabledForThread = async (
+      backend: "acp:antigravity" | "claude",
+      threadId: string,
+    ): Promise<boolean> => {
+      if (!ports.resolveTokenMiserBoundedCommands() && !ports.resolveTokenMiserEnabledFn()) {
+        return false;
+      }
+      return ports.resolveAutomaticTokenMiserEnabled(
+        backend,
+        await ports.resolveTokenMiserThreadOverride(backend, threadId),
+      );
+    };
+    const antigravityReproOffload = new AntigravityReproOffloadTracker();
     automaticCommandTokenMiser = new AutomaticCommandTokenMiser({
       store: tokenMiserStore,
-      isEnabledForThread: async (backend, threadId) => {
-        if (!ports.resolveTokenMiserBoundedCommands() && !ports.resolveTokenMiserEnabledFn()) {
-          return false;
-        }
-        return ports.resolveAutomaticTokenMiserEnabled(
-          backend,
-          await ports.resolveTokenMiserThreadOverride(backend, threadId),
-        );
-      },
+      isEnabledForThread: isAutomaticTokenMiserEnabledForThread,
       resolveParentModel: (backend, threadId) =>
         ports.resolveTokenMiserParentModel(threadId, backend),
       resolveHelper: (caller) => ports.resolveBoundedCommandHelper(caller),
@@ -926,6 +932,53 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       service: tokenMiserService,
       instanceId: runtimeInstanceId,
       activationNonce: tokenMiserActivationNonce,
+      handleAntigravityPreInvocation: async (payload) => {
+        if (!payload || typeof payload !== "object") {
+          return {};
+        }
+        const record = payload as Record<string, unknown>;
+        const conversationId = typeof record.conversationId === "string" ? record.conversationId.trim() : "";
+        if (!conversationId) {
+          return {};
+        }
+        const threadId = acpBackend.resolveSessionIdForProtocolSessionId(
+          "acp:antigravity",
+          conversationId,
+        );
+        if (!threadId) {
+          return {};
+        }
+        // Only parent threads managed by PwrAgent have an active turn here;
+        // internal Antigravity subagent conversations return undefined and
+        // never receive parent-only offload guidance.
+        const turnId = context.turnState.activeTurnIdForThread({
+          backend: "acp:antigravity",
+          threadId,
+        });
+        if (!turnId) {
+          return {};
+        }
+        if (!(await isAutomaticTokenMiserEnabledForThread("acp:antigravity", threadId))) {
+          return {};
+        }
+        const parentContext = await ports.resolveTokenMiserParentModel(
+          threadId,
+          "acp:antigravity",
+        );
+        const invocationNum = typeof record.invocationNum === "number"
+          ? record.invocationNum
+          : undefined;
+        const payloadModelName = typeof record.modelName === "string"
+          ? record.modelName
+          : undefined;
+        return antigravityReproOffload.evaluatePreInvocation({
+          conversationId,
+          invocationNum,
+          parentModel: parentContext?.model,
+          reasoningEffort: parentContext?.reasoningEffort,
+          payloadModelName,
+        });
+      },
       handleAntigravityPreToolUse: async (payload) => {
         if (!automaticCommandTokenMiser || !payload || typeof payload !== "object") {
           return { decision: "ask" };
@@ -940,8 +993,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         const args = toolCall?.args && typeof toolCall.args === "object"
           ? toolCall.args as Record<string, unknown>
           : undefined;
-        const commandLine = typeof args?.CommandLine === "string" ? args.CommandLine : "";
-        if (!conversationId || !toolCallId || !commandLine) {
+        if (!conversationId) {
           return { decision: "ask" };
         }
         const threadId = acpBackend.resolveSessionIdForProtocolSessionId(
@@ -956,6 +1008,38 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
           threadId,
         });
         if (!turnId) {
+          return { decision: "ask" };
+        }
+        if (toolName === "write_file") {
+          const targetPath = typeof args?.Path === "string" ? args.Path : "";
+          if (!targetPath) {
+            return { decision: "ask" };
+          }
+          if (!(await isAutomaticTokenMiserEnabledForThread("acp:antigravity", threadId))) {
+            return { decision: "ask" };
+          }
+          const parentContext = await ports.resolveTokenMiserParentModel(
+            threadId,
+            "acp:antigravity",
+          );
+          const artifactDirectoryPath = typeof record.artifactDirectoryPath === "string"
+            ? record.artifactDirectoryPath
+            : undefined;
+          const payloadModelName = typeof record.modelName === "string"
+            ? record.modelName
+            : undefined;
+          return antigravityReproOffload.evaluateWriteFilePreToolUse({
+            conversationId,
+            turnId,
+            targetPath,
+            artifactDirectoryPath,
+            parentModel: parentContext?.model,
+            reasoningEffort: parentContext?.reasoningEffort,
+            payloadModelName,
+          });
+        }
+        const commandLine = typeof args?.CommandLine === "string" ? args.CommandLine : "";
+        if (!toolCallId || !commandLine) {
           return { decision: "ask" };
         }
         const prepared = await automaticCommandTokenMiser.prepareCommand({
