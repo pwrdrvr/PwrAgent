@@ -166,4 +166,36 @@ describe("Run in terminal transcript UI actions", () => {
     expect(remotePane?.remote?.instanceId).toBe("inst-remote-1");
     expect(result.current.pendingCommandBySession[remotePane!.sessionId]?.command).toBe("uname -a");
   });
+
+  it("reuses a newly created pending pane on rapid double runInTerminal in one tick and ignores a closed pending pane", async () => {
+    const desktopApi = {
+      listIntegratedTerminals: vi.fn(async () => []),
+      onIntegratedTerminalSessions: vi.fn(() => () => {}),
+      closeIntegratedTerminal: vi.fn(async () => undefined),
+    } as unknown as DesktopApi;
+
+    const { result } = renderHook(() => useIntegratedTerminals(desktopApi));
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Two synchronous calls before React re-renders must spawn only 1 pane, not 2 duplicates.
+    act(() => {
+      result.current.runInTerminal({ threadKey: "codex:rapid", command: "echo first", cwd: "/w" });
+      result.current.runInTerminal({ threadKey: "codex:rapid", command: "echo second", cwd: "/w" });
+    });
+    expect(result.current.panes).toHaveLength(1);
+    const firstId = result.current.panes[0]!.sessionId;
+    expect(result.current.pendingCommandBySession[firstId]?.command).toBe("echo second");
+
+    // Closing that pending pane and immediately calling runInTerminal in the same tick creates a new pane.
+    act(() => {
+      result.current.closeTerminal({ threadKey: "codex:rapid", sessionId: firstId });
+      result.current.runInTerminal({ threadKey: "codex:rapid", command: "echo after-close", cwd: "/w" });
+    });
+    expect(result.current.panes).toHaveLength(1);
+    const secondId = result.current.panes[0]!.sessionId;
+    expect(secondId).not.toBe(firstId);
+    expect(result.current.pendingCommandBySession[secondId]?.command).toBe("echo after-close");
+  });
 });

@@ -204,3 +204,69 @@ function buildSafeCodeFence(content: string): string {
   }
   return "`".repeat(Math.max(3, longest + 1));
 }
+
+export type TerminalBufferLineLike = {
+  isWrapped?: boolean;
+  translateToString: (trimRight?: boolean) => string;
+};
+
+export type TerminalBufferLike = {
+  length: number;
+  getLine: (index: number) => TerminalBufferLineLike | undefined;
+};
+
+/**
+ * Read up to `maxLines` trailing non-empty logical lines (and bounded by
+ * `maxChars`) by walking backwards from the active buffer tail. Stays
+ * O(min(scrollback, maxLines)) instead of scanning an entire scrollback buffer.
+ */
+export function readTerminalBufferTail(
+  buffer: TerminalBufferLike | undefined,
+  maxLines: number,
+  maxChars: number = TERMINAL_COMPOSER_SNIPPET_MAX_CHARS * 2,
+): string {
+  if (!buffer || buffer.length <= 0 || maxLines <= 0) {
+    return "";
+  }
+  const charBudget = Math.max(1, Math.floor(maxChars));
+  const collected: string[] = [];
+  let totalChars = 0;
+  let index = buffer.length - 1;
+
+  // Skip trailing blank rows at the bottom of the viewport.
+  while (index >= 0) {
+    const line = buffer.getLine(index);
+    if (line && line.translateToString(true).trim().length > 0) {
+      break;
+    }
+    index -= 1;
+  }
+
+  while (index >= 0 && collected.length < maxLines && totalChars < charBudget) {
+    const wrappedParts: string[] = [];
+    let current = buffer.getLine(index);
+    let logicalChars = 0;
+    while (current) {
+      const text = current.translateToString(true);
+      wrappedParts.push(text);
+      logicalChars += text.length;
+      if (!current.isWrapped || index === 0 || logicalChars >= charBudget) {
+        index -= 1;
+        break;
+      }
+      index -= 1;
+      current = buffer.getLine(index);
+    }
+    if (wrappedParts.length === 0) {
+      index -= 1;
+      continue;
+    }
+    wrappedParts.reverse();
+    const logicalLine = wrappedParts.join("");
+    collected.push(logicalLine);
+    totalChars += logicalLine.length + 1;
+  }
+
+  collected.reverse();
+  return collected.join("\n");
+}

@@ -60,6 +60,7 @@ export class TerminalReplay {
   private readonly serializer = new serialize.SerializeAddon();
   private queue: Promise<void> = Promise.resolve();
   private frames: TerminalOutputFrame[] = [];
+  private framesHead = 0;
   private rawChars = 0;
   private parsedSeq = 0;
   private readonly controlTail = new TerminalControlTail();
@@ -95,10 +96,18 @@ export class TerminalReplay {
       this.rawChars += data.length;
     } else {
       this.frames = [];
+      this.framesHead = 0;
       this.rawChars = 0;
     }
-    while (this.rawChars > RAW_LIMIT || this.frames.length > 4096) {
-      this.rawChars -= this.frames.shift()!.data.length;
+    while (this.rawChars > RAW_LIMIT || this.frames.length - this.framesHead > 4096) {
+      this.rawChars -= this.frames[this.framesHead++]!.data.length;
+    }
+    if (this.framesHead >= this.frames.length) {
+      this.frames = [];
+      this.framesHead = 0;
+    } else if (this.framesHead >= 1024 && this.framesHead * 2 >= this.frames.length) {
+      this.frames = this.frames.slice(this.framesHead);
+      this.framesHead = 0;
     }
     this.queue = this.queue.then(() => new Promise<void>((resolve) => {
       this.terminal.write(data, () => {
@@ -157,17 +166,26 @@ export class TerminalReplay {
   }
 
   /** Raw reads are event deltas. Plain reads are screen snapshots, not deltas. */
-  read(afterSeq = 0, maxChars = 16_384): {
+  read(afterSeq = 0, maxChars = 16_384, maxFrames = Number.POSITIVE_INFINITY): {
     frames: TerminalOutputFrame[]; nextSeq: number; truncated: boolean; hasMore: boolean;
   } {
     const limit = Math.max(1, Math.min(64 * 1024, Math.floor(maxChars) || 16_384));
+    const frameLimit = Number.isFinite(maxFrames) ? Math.max(1, Math.floor(maxFrames)) : Number.POSITIVE_INFINITY;
     const frames: TerminalOutputFrame[] = [];
     let chars = 0;
     if (!Number.isSafeInteger(afterSeq) || afterSeq < 0 || afterSeq > this.seq) throw new Error("Invalid terminal cursor.");
-    let nextSeq = Math.max(afterSeq, (this.frames[0]?.seq ?? this.seq + 1) - 1);
-    let truncated = afterSeq < (this.frames[0]?.seq ?? this.seq + 1) - 1;
-    for (const frame of this.frames) {
+    const firstFrame = this.frames[this.framesHead];
+    const firstSeq = firstFrame?.seq ?? this.seq + 1;
+    let nextSeq = Math.max(afterSeq, firstSeq - 1);
+    let truncated = afterSeq < firstSeq - 1;
+    // Retained frames have strictly consecutive seq numbers, so jump directly in O(1).
+    const startIndex = firstFrame
+      ? Math.max(this.framesHead, this.framesHead + (afterSeq - firstSeq + 1))
+      : this.frames.length;
+    for (let index = startIndex; index < this.frames.length; index++) {
+      const frame = this.frames[index]!;
       if (frame.seq <= afterSeq) continue;
+      if (frames.length >= frameLimit) break;
       if (chars + frame.data.length > limit) {
         if (frames.length) break;
         // Oversize frames explicitly report loss and advance, rather than
@@ -184,11 +202,12 @@ export class TerminalReplay {
   }
 
   range(): { firstSeq: number; lastSeq: number; firstTimestamp: number | null; lastTimestamp: number | null } {
+    const first = this.frames[this.framesHead];
     return {
-      firstSeq: this.frames[0]?.seq ?? this.seq + 1,
+      firstSeq: first?.seq ?? this.seq + 1,
       lastSeq: this.seq,
-      firstTimestamp: this.frames[0]?.timestamp ?? null,
-      lastTimestamp: this.frames.at(-1)?.timestamp ?? null,
+      firstTimestamp: first?.timestamp ?? null,
+      lastTimestamp: this.frames.length > this.framesHead ? this.frames[this.frames.length - 1]!.timestamp : null,
     };
   }
 

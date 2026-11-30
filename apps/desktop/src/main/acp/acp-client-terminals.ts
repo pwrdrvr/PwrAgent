@@ -180,6 +180,57 @@ export class AcpBoundedUtf8Buffer {
       truncated: this._truncated,
     };
   }
+
+  /**
+   * Read at most the trailing `maxBytes` bytes without concatenating or
+   * decoding earlier chunks in the rolling buffer.
+   */
+  readTailText(
+    maxBytes: number,
+    options: { dropIncompleteTrailingSequence?: boolean } = {},
+  ): {
+    output: string;
+    truncated: boolean;
+  } {
+    const budget = Math.max(0, Math.floor(maxBytes));
+    if (this.totalBytes === 0 || budget === 0) {
+      return { output: "", truncated: this._truncated || this.totalBytes > 0 };
+    }
+    if (this.totalBytes <= budget) {
+      return this.readText(options);
+    }
+    const tailChunks: Buffer[] = [];
+    let remaining = budget;
+    for (let index = this.chunks.length - 1; index >= this.headIndex && remaining > 0; index -= 1) {
+      const chunk = this.chunks[index]!;
+      if (chunk.length <= remaining) {
+        tailChunks.push(chunk);
+        remaining -= chunk.length;
+      } else {
+        tailChunks.push(chunk.subarray(chunk.length - remaining));
+        remaining = 0;
+      }
+    }
+    tailChunks.reverse();
+    const combined = tailChunks.length === 1
+      ? tailChunks[0]!
+      : Buffer.concat(tailChunks, budget - remaining);
+    let startOffset = 0;
+    while (
+      startOffset < combined.length
+      && (combined[startOffset]! & 0b1100_0000) === 0b1000_0000
+    ) {
+      startOffset += 1;
+    }
+    let endOffset = combined.length;
+    if (options.dropIncompleteTrailingSequence && endOffset > startOffset) {
+      endOffset = trimIncompleteUtf8Tail(combined, startOffset, endOffset);
+    }
+    return {
+      output: combined.subarray(startOffset, endOffset).toString("utf8"),
+      truncated: true,
+    };
+  }
 }
 
 function trimIncompleteUtf8Tail(buffer: Buffer, startOffset: number, endOffset: number): number {
@@ -442,12 +493,18 @@ export class AcpClientTerminalHost {
     };
   }
 
-  readRetainedTerminal(sessionId: string, terminalId: string): AcpRetainedTerminalSnapshot | undefined {
+  readRetainedTerminal(
+    sessionId: string,
+    terminalId: string,
+    maxOutputBytes?: number,
+  ): AcpRetainedTerminalSnapshot | undefined {
     const record = this.terminals.get(terminalId);
     if (!record || record.sessionId !== sessionId) {
       return undefined;
     }
-    const { output, truncated } = record.buffer.readText();
+    const { output, truncated } = maxOutputBytes !== undefined
+      ? record.buffer.readTailText(maxOutputBytes)
+      : record.buffer.readText();
     return {
       terminalId: record.terminalId,
       command: record.command,

@@ -4,6 +4,7 @@ import {
   formatCommandForTerminalWrite,
   formatTerminalSnippetForComposer,
   isRunnableShellLanguage,
+  readTerminalBufferTail,
   sanitizeCommandForTerminalInput,
   sanitizeTerminalSnippetText,
   stripUnsafeTerminalControls,
@@ -72,5 +73,33 @@ describe("run-in-terminal helpers", () => {
 
     // Control stripping leaves tabs and newlines intact.
     expect(stripUnsafeTerminalControls("a\tb\nc\x00\x1b[32md\x1b[0m")).toBe("a\tb\ncd");
+  });
+
+  it("reads terminal scrollback tails backwards in O(min(scrollback, maxLines)) getLine calls and reassembles wrapped lines", () => {
+    const totalRows = 4_000;
+    const trailingBlanks = 5;
+    let getLineCalls = 0;
+    const buffer = {
+      length: totalRows + trailingBlanks,
+      getLine: (index: number) => {
+        getLineCalls += 1;
+        if (index >= totalRows) {
+          return { isWrapped: false, translateToString: () => "" };
+        }
+        // Row 3999 is a wrapped continuation of row 3998.
+        if (index === totalRows - 1) {
+          return { isWrapped: true, translateToString: () => "-wrapped-part" };
+        }
+        return { isWrapped: false, translateToString: () => `line-${index}` };
+      },
+    };
+
+    const tail = readTerminalBufferTail(buffer, 120);
+    const lines = tail.split("\n");
+    expect(lines).toHaveLength(120);
+    expect(lines.at(-1)).toBe("line-3998-wrapped-part");
+    expect(lines[0]).toBe("line-3879");
+    // Must not scan all 4,005 scrollback rows: only trailing blanks + 120 logical lines (+ 1 wrapped row).
+    expect(getLineCalls).toBeLessThanOrEqual(135);
   });
 });

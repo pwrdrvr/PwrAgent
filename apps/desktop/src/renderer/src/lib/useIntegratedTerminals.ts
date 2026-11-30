@@ -58,6 +58,10 @@ export function useIntegratedTerminals(desktopApi: DesktopApi | undefined): Inte
   const nextCommandIdRef = useRef(0);
   const localRef = useRef(localPanes);
   localRef.current = localPanes;
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const selectedRef = useRef(selectedByThread);
+  selectedRef.current = selectedByThread;
 
   useEffect(() => {
     let cancelled = false;
@@ -109,30 +113,40 @@ export function useIntegratedTerminals(desktopApi: DesktopApi | undefined): Inte
   [sessions, localPanes]);
 
   const selectTerminal = useCallback((threadKey: string, sessionId: string) => {
+    selectedRef.current = { ...selectedRef.current, [threadKey]: sessionId };
     setSelectedByThread((current) => ({ ...current, [threadKey]: sessionId }));
   }, []);
   const createTerminal = useCallback((threadKey: string, cwd?: string, remote?: IntegratedTerminalPaneRemote, newSession = true): string => {
     const sessionId = crypto.randomUUID();
-    setLocalPanes((current) => ({ ...current, [sessionId]: {
+    const nextPane: LocalPane = {
       threadKey, sessionId, cwd, remote, hidden: false, pending: true, newSession,
-    } }));
+    };
+    localRef.current = { ...localRef.current, [sessionId]: nextPane };
+    setLocalPanes((current) => ({ ...current, [sessionId]: nextPane }));
     selectTerminal(threadKey, sessionId);
     return sessionId;
   }, [selectTerminal]);
   const setHidden = useCallback((threadKey: string, hidden: boolean, cwd?: string, remote?: IntegratedTerminalPaneRemote) => {
-    const group = sessions.filter((session) => session.threadKey === threadKey && session.remote?.instanceId === remote?.instanceId);
-    const pending = Object.values(localPanes).filter((pane) => pane.threadKey === threadKey && pane.remote?.instanceId === remote?.instanceId);
+    const currentSessions = sessionsRef.current;
+    const currentLocal = localRef.current;
+    const group = currentSessions.filter((session) => session.threadKey === threadKey && session.remote?.instanceId === remote?.instanceId);
+    const pending = Object.values(currentLocal).filter((pane) => pane.threadKey === threadKey && pane.remote?.instanceId === remote?.instanceId);
     if (!group.length && !pending.length) {
       if (!hidden) createTerminal(threadKey, cwd, remote, false);
       return;
     }
     for (const session of group) void desktopApi?.setIntegratedTerminalPanelHidden?.({ sessionId: session.sessionId, hidden });
+    if (pending.length > 0) {
+      const updated = { ...currentLocal };
+      for (const pane of pending) updated[pane.sessionId] = { ...pane, hidden };
+      localRef.current = updated;
+    }
     setLocalPanes((current) => {
       const next = { ...current };
       for (const pane of pending) next[pane.sessionId] = { ...pane, hidden };
       return next;
     });
-  }, [sessions, localPanes, desktopApi, createTerminal]);
+  }, [desktopApi, createTerminal]);
   const runInTerminal = useCallback((request: {
     threadKey: string;
     command: string;
@@ -142,11 +156,25 @@ export function useIntegratedTerminals(desktopApi: DesktopApi | undefined): Inte
     const { threadKey, command, cwd, remote } = request;
     if (!command.trim()) return;
     const remoteInstanceId = remote?.instanceId;
-    const groupPanes = panes.filter((pane) =>
+    const currentSessions = sessionsRef.current;
+    const currentLocal = localRef.current;
+    const currentPanes: IntegratedTerminalPane[] = [
+      ...currentSessions.map((session) => ({
+        ...session,
+        remote: session.remote ? {
+          ...session.remote,
+          target: { scope: "remote" as const, instanceId: session.remote.instanceId },
+        } : undefined,
+      })),
+      ...Object.values(currentLocal).filter(
+        (pane) => !currentSessions.some((session) => session.sessionId === pane.sessionId),
+      ),
+    ];
+    const groupPanes = currentPanes.filter((pane) =>
       pane.threadKey === threadKey && pane.remote?.instanceId === remoteInstanceId);
     const runningPanes = groupPanes.filter((pane) =>
       pane.pending || !pane.status || pane.status === "running");
-    const selectedId = selectedByThread[threadKey];
+    const selectedId = selectedRef.current[threadKey];
     const targetPane = runningPanes.find((pane) => pane.sessionId === selectedId)
       ?? runningPanes.at(-1);
     const commandId = ++nextCommandIdRef.current;
@@ -167,7 +195,7 @@ export function useIntegratedTerminals(desktopApi: DesktopApi | undefined): Inte
       ...current,
       [sessionId]: { id: commandId, command },
     }));
-  }, [panes, selectedByThread, selectTerminal, setHidden, createTerminal]);
+  }, [selectTerminal, setHidden, createTerminal]);
   const consumePendingCommand = useCallback((sessionId: string, commandId: number) => {
     setPendingCommandBySession((current) => {
       if (current[sessionId]?.id !== commandId) return current;
@@ -185,6 +213,11 @@ export function useIntegratedTerminals(desktopApi: DesktopApi | undefined): Inte
   const closeTerminal = useCallback((pane: { threadKey: string; sessionId?: string }) => {
     if (!pane.sessionId) return;
     const sessionId = pane.sessionId;
+    if (sessionId in localRef.current) {
+      const updated = { ...localRef.current };
+      delete updated[sessionId];
+      localRef.current = updated;
+    }
     setLocalPanes((current) => {
       const next = { ...current };
       delete next[sessionId];

@@ -6,6 +6,7 @@ import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { AcpAgentClient } from "../acp/acp-client";
 import {
+  AcpBoundedUtf8Buffer,
   AcpClientTerminalHost,
   type AcpClientTerminalChildProcess,
 } from "../acp/acp-client-terminals";
@@ -272,6 +273,159 @@ describe("ACP embedded terminal ToolCallContent::Terminal inline transcript rete
       expect(
         toolUpdates.some((ev) => String(ev.update.output ?? "").includes("5 passed in 0.42s")),
       ).toBe(true);
+    } finally {
+      await client.dispose();
+      db.close();
+    }
+  });
+
+  it("preserves sibling outputs and non-zero failure exitCode for multi-terminal ToolCallContent::Terminal updates", async () => {
+    const db = openInMemoryStateDb();
+    const store = new AcpSessionStore(db);
+    const transport = new FakeAcpAgentTransport();
+    const children: FakeChild[] = [];
+    const terminalHost = new AcpClientTerminalHost({
+      spawn: () => {
+        const child = createFakeChild();
+        children.push(child);
+        return child;
+      },
+    });
+    const client = new AcpAgentClient({
+      backendId: "acp:embedded-multi",
+      store,
+      transport,
+      clientTerminalHost: terminalHost,
+      processExecutionMode: "full-access",
+    });
+
+    try {
+      await client.initialize();
+      const started = await client.startSession({ cwd: workspaceDir, executionMode: "full-access" });
+      const sessionId = started.sessionId;
+      const t1 = (await transport.emitRequest("terminal/create", {
+        sessionId, command: "cmd1", cwd: workspaceDir,
+      })) as { terminalId: string };
+      const t2 = (await transport.emitRequest("terminal/create", {
+        sessionId, command: "cmd2", cwd: workspaceDir,
+      })) as { terminalId: string };
+
+      transport.emitSessionUpdate(sessionId, {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-multi-1",
+        title: "Run two commands",
+        kind: "execute",
+        status: "in_progress",
+        content: [
+          { type: "terminal", terminalId: t1.terminalId },
+          { type: "terminal", terminalId: t2.terminalId },
+        ],
+      });
+
+      children[0]!.stdout.write("OUTPUT_FROM_T1\n");
+      children[0]!.finish(1, null);
+      await transport.emitRequest("terminal/wait_for_exit", { sessionId, terminalId: t1.terminalId });
+
+      children[1]!.stdout.write("OUTPUT_FROM_T2\n");
+      children[1]!.finish(0, null);
+      await transport.emitRequest("terminal/wait_for_exit", { sessionId, terminalId: t2.terminalId });
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      const read = client.readReplay(sessionId);
+      const commandDetail = read.entries
+        .filter((entry) => entry.type === "activity")
+        .flatMap((entry) => entry.details)
+        .find((detail) => detail.kind === "command");
+      expect(commandDetail?.command?.output).toContain("OUTPUT_FROM_T1");
+      expect(commandDetail?.command?.output).toContain("OUTPUT_FROM_T2");
+      expect(commandDetail?.command?.exitCode).toBe(1);
+    } finally {
+      await client.dispose();
+      db.close();
+    }
+  });
+
+  it("persists rollout updates only on exit/release boundaries (deduplicated) and reads bounded UTF-8 tails without full-buffer decode", async () => {
+    // Verify AcpBoundedUtf8Buffer.readTailText keeps trailing bytes UTF-8 safe and bounded.
+    const rolling = new AcpBoundedUtf8Buffer(2 * 1024 * 1024);
+    for (let i = 0; i < 64; i += 1) {
+      rolling.append(`chunk-${i}-🚀-${"A".repeat(4096)}\n`);
+    }
+    const tail = rolling.readTailText(1024);
+    expect(tail.truncated).toBe(true);
+    expect(Buffer.byteLength(tail.output, "utf8")).toBeLessThanOrEqual(1024);
+    expect(tail.output.startsWith("\uFFFD")).toBe(false);
+    expect(tail.output).toContain("AAAAAA");
+
+    // Verify live throttled output ticks stream to normalizer without persisting O(ticks * output) rollout updates.
+    const db = openInMemoryStateDb();
+    const store = new AcpSessionStore(db);
+    const transport = new FakeAcpAgentTransport();
+    const children: FakeChild[] = [];
+    const terminalHost = new AcpClientTerminalHost({
+      spawn: () => {
+        const child = createFakeChild();
+        children.push(child);
+        return child;
+      },
+    });
+    const rolloutUpdates: Array<Record<string, unknown>> = [];
+    const client = new AcpAgentClient({
+      backendId: "acp:embedded-rollout-bound",
+      store,
+      rolloutStore: {
+        appendUpdate: (entry: { update: Record<string, unknown> }) => {
+          rolloutUpdates.push(entry.update);
+        },
+        readSession: () => [],
+        deleteSession: () => undefined,
+      } as never,
+      transport,
+      clientTerminalHost: terminalHost,
+      processExecutionMode: "full-access",
+    });
+
+    try {
+      await client.initialize();
+      const started = await client.startSession({ cwd: workspaceDir, executionMode: "full-access" });
+      const sessionId = started.sessionId;
+      const created = (await transport.emitRequest("terminal/create", {
+        sessionId, command: "build", cwd: workspaceDir, outputByteLimit: 256 * 1024,
+      })) as { terminalId: string };
+
+      transport.emitSessionUpdate(sessionId, {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-stream-bound",
+        title: "Build",
+        kind: "execute",
+        status: "in_progress",
+        content: [{ type: "terminal", terminalId: created.terminalId }],
+      });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      const beforeTicks = rolloutUpdates.length;
+
+      const child = children[0]!;
+      for (let t = 0; t < 3; t += 1) {
+        child.stdout.write(`tick-${t}: ${"B".repeat(2048)}\n`);
+        await new Promise((resolve) => setTimeout(resolve, 140));
+      }
+
+      // Live normalizer reflects streaming output, while rollout received 0 intermediate snapshot writes.
+      const midRead = client.readReplay(sessionId);
+      const midDetail = midRead.entries
+        .filter((e) => e.type === "activity")
+        .flatMap((e) => e.details)
+        .find((d) => d.kind === "command");
+      expect(midDetail?.command?.output).toContain("tick-2:");
+      expect(rolloutUpdates.length - beforeTicks).toBe(0);
+
+      // Exit + immediate release with no extra output writes at most 1 deduplicated boundary snapshot.
+      child.finish(0, null);
+      await transport.emitRequest("terminal/wait_for_exit", { sessionId, terminalId: created.terminalId });
+      await transport.emitRequest("terminal/release", { sessionId, terminalId: created.terminalId });
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      expect(rolloutUpdates.length - beforeTicks).toBe(1);
     } finally {
       await client.dispose();
       db.close();

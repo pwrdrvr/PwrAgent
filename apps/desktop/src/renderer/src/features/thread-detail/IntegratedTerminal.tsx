@@ -25,6 +25,7 @@ import type {
 import {
   formatCommandForTerminalWrite,
   formatTerminalSnippetForComposer,
+  readTerminalBufferTail,
 } from "./run-in-terminal";
 import { InstanceChip } from "../federation/InstanceGlyph";
 import type { ITheme, Terminal } from "@xterm/xterm";
@@ -698,7 +699,9 @@ export function IntegratedTerminal({
     if (!terminal) return;
     const selectionText = terminal.hasSelection() ? terminal.getSelection() : "";
     const isSelection = selectionText.trim().length > 0;
-    const rawText = isSelection ? selectionText : readTerminalBufferTail(terminal, TERMINAL_SNIPPET_FALLBACK_LINES);
+    const rawText = isSelection
+      ? selectionText
+      : readTerminalBufferTail(terminal.buffer?.active, TERMINAL_SNIPPET_FALLBACK_LINES);
     const formatted = formatTerminalSnippetForComposer(rawText, {
       label,
       selection: isSelection,
@@ -915,26 +918,6 @@ function clampTerminalHeight(value: number): number {
     Math.min(TERMINAL_MAX_HEIGHT, viewportMax),
     Math.max(TERMINAL_MIN_HEIGHT, Math.round(value)),
   );
-}
-
-function readTerminalBufferTail(terminal: Terminal, maxLines: number): string {
-  const buffer = terminal.buffer?.active;
-  if (!buffer) return "";
-  const logicalLines: string[] = [];
-  for (let index = 0; index < buffer.length; index++) {
-    const line = buffer.getLine(index);
-    if (!line) continue;
-    const text = line.translateToString(true);
-    if (line.isWrapped && logicalLines.length > 0) {
-      logicalLines[logicalLines.length - 1] += text;
-    } else {
-      logicalLines.push(text);
-    }
-  }
-  while (logicalLines.length > 0 && logicalLines[logicalLines.length - 1]!.trim() === "") {
-    logicalLines.pop();
-  }
-  return logicalLines.slice(-maxLines).join("\n");
 }
 
 function isReplayGeneratedTerminalReply(data: string): boolean {

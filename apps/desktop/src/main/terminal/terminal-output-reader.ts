@@ -174,9 +174,10 @@ export class TerminalOutputReader {
           "Terminal raw cursor belongs to a previous replay generation; omit cursor to read the current shell.",
         );
       }
-      const result = replay.read(cursor?.seq ?? 0, maxChars);
       // Tiny/empty PTY writes must not inflate one page with thousands of
-      // frame envelopes even when its text fits the character budget.
+      // frame envelopes even when its text fits the character budget. Pass the
+      // frame cap into replay.read so pagination stays O(page) rather than O(n^2).
+      const result = replay.read(cursor?.seq ?? 0, maxChars, TERMINAL_OUTPUT_MAX_FRAMES);
       if (result.frames.length > TERMINAL_OUTPUT_MAX_FRAMES) {
         result.frames = result.frames.slice(0, TERMINAL_OUTPUT_MAX_FRAMES);
         result.nextSeq = result.frames.at(-1)!.seq;

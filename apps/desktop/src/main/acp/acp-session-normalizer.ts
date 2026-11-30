@@ -78,7 +78,7 @@ import {
   type AcpRetainedTerminalSnapshot,
 } from "./acp-client-terminals.js";
 
-const MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES = 256 * 1024;
+export const MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES = 256 * 1024;
 const MAX_ACP_NORMALIZER_TOOL_OUTPUT_CHARS = 256 * 1024;
 const MAX_ACP_NORMALIZER_COMPACTION_SUMMARY_CHARS = 64 * 1024;
 
@@ -401,12 +401,17 @@ export function enrichAcpToolUpdateWithTerminalSnapshots(
   if (combinedOutput !== undefined) {
     enriched.output = combinedOutput;
   }
-  if (
-    readNumber(update, "exitCode") === undefined
-    && last.exitStatus?.exitCode !== null
-    && last.exitStatus?.exitCode !== undefined
-  ) {
-    enriched.exitCode = last.exitStatus.exitCode;
+  if (readNumber(update, "exitCode") === undefined) {
+    const failingExitCode = snapshots.find(
+      (snapshot) =>
+        snapshot.exitStatus !== null
+        && snapshot.exitStatus.exitCode !== null
+        && snapshot.exitStatus.exitCode !== 0,
+    )?.exitStatus?.exitCode;
+    const resolvedExitCode = failingExitCode ?? last.exitStatus?.exitCode;
+    if (resolvedExitCode !== null && resolvedExitCode !== undefined) {
+      enriched.exitCode = resolvedExitCode;
+    }
   }
   if (
     readToolActivityStatus(update) === undefined
