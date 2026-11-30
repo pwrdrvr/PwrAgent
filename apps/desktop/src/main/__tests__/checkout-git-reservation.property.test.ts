@@ -1,3 +1,4 @@
+import path from "node:path";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
@@ -7,6 +8,7 @@ import type { ThreadGitActionRefusal } from "@pwragent/shared/contracts/thread-g
 import { ACTIVE_TURN_HANDOFF_ERROR, ACTIVE_TURN_WORKSPACE_RECOVERY_ERROR } from "../app-server/backend-registry-runtime-helpers";
 import { ThreadWorkspaceService } from "../app-server/thread-workspace-service";
 import { checkWorktreeDirectory } from "../app-server/worktree-directory-probe";
+import { PerKeyAsyncLock } from "../util/per-key-async-lock";
 import { registryContextStandIn } from "./helpers/registry-context-stand-in";
 
 vi.mock("../app-server/worktree-directory-probe", () => ({ checkWorktreeDirectory: vi.fn() }));
@@ -62,12 +64,13 @@ const checkoutFor = (folder: Folder, initialized: boolean): string =>
   initialized && folder === "/w/plain/sub" ? "/w/plain" : SPELLINGS[folder as Spelling] ?? folder;
 const THREADS = ["a", "b", "c"] as const;
 type ThreadName = typeof THREADS[number];
+type GitWrite = "Git action" | "handoff" | "archive worktree" | "release missing worktree" | "recreate worktree";
 
 type Command =
   | { kind: "git"; thread: ThreadName }
   | { kind: "move"; thread: ThreadName; how?: MoveKind }
   | RecoveryCommand
-  | { kind: "finishGit"; expected?: "move" }
+  | { kind: "finishGit"; expected?: GitWrite }
   | { kind: "send"; thread: ThreadName }
   | { kind: "start"; thread: ThreadName }
   | { kind: "settle"; thread: ThreadName }
@@ -78,7 +81,7 @@ type MoveKind = "carry" | "fresh" | "project";
 type RecoveryCommand = {
   kind: "moveToMain" | "recreate";
   thread: ThreadName;
-  expected?: "busy" | "completed";
+  expected?: "busy" | "completed" | "already present";
 };
 type Scenario = {
   folders: Record<ThreadName, Spelling>;
@@ -95,6 +98,7 @@ type Scenario = {
 
 const BUSY_TURN = "Wait for the current turn to finish, then try again.";
 const BUSY_CHECKOUT = "Another thread is using this checkout. Wait for it to finish, then try again.";
+const WORKTREE_EXISTS_AGAIN = "This thread's worktree folder exists again. Reopen the thread to continue.";
 const MOVING = "This thread is moving workspaces.";
 const ALREADY_MOVING = "This thread is already moving workspaces.";
 
@@ -151,7 +155,7 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
    * Git actions and moves writing Git, oldest first, with the checkouts each
    * writes. A Git action's checkout is its thread's, read when it is checked.
    */
-  const gits: Array<{ thread: string; kind: "Git action" | "move"; checkouts: () => string[]; finish: () => void }> = [];
+  const gits: Array<{ thread: string; kind: GitWrite; checkouts: () => string[]; finish: () => void }> = [];
   const heldIn = (checkout: string) => gits.find((held) => held.checkouts().includes(checkout));
   /** Threads with a Git action or move in flight; only they may read as moving workspaces. */
   const gitThreads = new Map<string, number>();
@@ -181,7 +185,7 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
     if (running.has(threadId)) throw new Error("thread has an active turn");
     const checkout = checkoutOf(threadId);
     const git = heldIn(checkout);
-    if (git) violations.push(`turn in ${threadId} ran while ${git.thread}'s ${git.kind} held ${checkout}`);
+    if (git) violations.push(`turn in ${threadId} ran while ${git.kind} for ${git.thread} held ${checkout}`);
     starts.push(threadId);
     const turnId = `turn-${starts.length}`;
     running.set(threadId, { turnId });
@@ -203,6 +207,7 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
     startTurn: async (entry) => await lifecycle.run(entry, async () => beginTurn(entry.threadId)),
   });
   closers.push(() => queue.close());
+  const checkoutRecoveryLocks = new PerKeyAsyncLock();
   const service = new ThreadWorkspaceService(
     registryContextStandIn({ overlayStore: {
       getThreadOverlayState: async () => undefined,
@@ -213,7 +218,8 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
         withThreadLifecycleMutation: async <T,>(_identity: unknown, work: (finish: () => void) => Promise<T>) => await work(() => {}),
         withArchiveWorkspaceWrite: async <T,>(_paths: string[], work: () => Promise<T>) => await work(),
         withArchiveWorkspaceWriteKey: async <T,>(_paths: string[], work: () => Promise<T>) => await work(),
-        withCheckoutRecovery: async <T,>(_path: string, work: () => Promise<T>) => await work(),
+        withCheckoutRecovery: <T,>(worktreePath: string, work: () => Promise<T>) =>
+          checkoutRecoveryLocks.run(path.resolve(worktreePath), work),
         recordArchiveWorkspaceChange: () => {},
         invalidateArchiveCleanupReads: () => {},
       } as never,
@@ -272,8 +278,12 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
       checkoutFor(request.sourcePath as Folder, initialized),
       ...toLocal ? [checkoutFor(target as Folder, initialized)] : [],
     ];
-    await holdMoveWrites(request.threadId, writes);
-    if (toLocal) linkedWorktreePresent = false;
+    await holdMoveWrites("handoff", request.threadId, writes);
+    // A detached handoff may finish even when another thread uses the source.
+    // Only an exclusive source is archived in this stand-in.
+    if (toLocal && !THREADS.some((other) => other !== request.threadId && folders[other] === request.sourcePath)) {
+      linkedWorktreePresent = false;
+    }
     const local = toLocal || toProject;
     const linkedDirectory = local
       ? { id: "local", kind: "local" as const, label: "repo", path: target }
@@ -284,15 +294,15 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
     };
   }
 
-  async function holdMoveWrites(threadId: string, writes: string[]) {
+  async function holdMoveWrites(kind: Exclude<GitWrite, "Git action">, owner: string, writes: string[]) {
     for (const checkout of writes) {
       const other = heldIn(checkout);
-      if (other) violations.push(`${threadId}'s move ran while ${other.thread}'s ${other.kind} held ${checkout}`);
+      if (other) violations.push(`${kind} for ${owner} ran while ${other.kind} for ${other.thread} held ${checkout}`);
       const turn = [...running.keys()].find((candidate) => checkoutOf(candidate) === checkout);
-      if (turn) violations.push(`${threadId}'s move ran during ${turn}'s turn in ${checkout}`);
+      if (turn) violations.push(`${kind} for ${owner} ran during ${turn}'s turn in ${checkout}`);
     }
     const held = Promise.withResolvers<void>();
-    const entry = { thread: threadId, kind: "move" as const, checkouts: () => writes, finish: () => held.resolve() };
+    const entry = { thread: owner, kind, checkouts: () => writes, finish: () => held.resolve() };
     gits.push(entry);
     await held.promise;
     gits.splice(gits.indexOf(entry), 1);
@@ -300,7 +310,7 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
 
   type WorktreeWrite = { backend: "codex"; threadId: string; repositoryPath: string; worktreePath: string };
   async function archiveWorktree(request: WorktreeWrite): Promise<WorktreeSnapshotSummary> {
-    await holdMoveWrites(request.threadId, [request.worktreePath]);
+    await holdMoveWrites("archive worktree", request.threadId, [request.worktreePath]);
     linkedWorktreePresent = false;
     return {
       ...request, id: "snapshot", snapshotRef: "refs/codex/snapshots/test", snapshotCommit: "abc",
@@ -310,12 +320,13 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
 
   async function releaseMissingWorktree({ worktreePath }: { worktreePath: string }): Promise<boolean> {
     // This service accepts a path, with no thread identity of its own.
-    await holdMoveWrites("missing record cleanup", [worktreePath]);
+    await holdMoveWrites("release missing worktree", worktreePath, [worktreePath]);
     return true;
   }
 
   async function recreateWorktree(request: WorktreeWrite): Promise<RecreateThreadWorktreeResponse> {
-    await holdMoveWrites(request.threadId, [request.worktreePath]);
+    if (linkedWorktreePresent) violations.push(`${request.threadId} tried to recreate a worktree that already exists`);
+    await holdMoveWrites("recreate worktree", request.threadId, [request.worktreePath]);
     linkedWorktreePresent = true;
     return {
       status: "recreated", backend: request.backend, threadId: request.threadId, worktreePath: request.worktreePath,
@@ -380,6 +391,8 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
   const move = (threadId: string, how: MoveKind) => {
     const source = folders[threadId as ThreadName];
     const toLocal = checkoutOf(threadId) === "/w/linked";
+    // A carry handoff needs a source checkout. A missing worktree uses recovery.
+    if (toLocal && how === "carry" && !linkedWorktreePresent) return;
     const writes = how === "carry" ? [checkoutOf(threadId), ...toLocal ? ["/w/repo"] : []] : [];
     const issuedBefore = issued + 1;
     // The thread's own checkout counts too: its own turn refuses the move.
@@ -416,23 +429,28 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
     const quiet = quietIn(writes);
     const issuedBefore = issued + 1;
     const request = { backend: "codex" as const, threadId, worktreePath };
+    const expectedRefusal = expected === "busy" ? BUSY_CHECKOUT
+      : expected === "already present" ? WORKTREE_EXISTS_AGAIN : undefined;
     return trackMove(threadId, writes, async () => {
       try {
         const outcome = kind === "moveToMain"
           ? await service.moveThreadToMainCheckout(request)
           : await service.recreateThreadWorktree(request);
-        if (expected === "busy") violations.push(`${kind} completed instead of refusing a busy checkout`);
+        if (expectedRefusal) violations.push(`${kind} completed instead of refusing with ${JSON.stringify(expectedRefusal)}`);
         if ("status" in outcome && outcome.status === "failed") {
           violations.push(`${kind} failed after admission: ${outcome.message}`);
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         const allowed = [ACTIVE_TURN_HANDOFF_ERROR, ACTIVE_TURN_WORKSPACE_RECOVERY_ERROR, ALREADY_MOVING, BUSY_CHECKOUT];
-        if (expected === "busy") {
-          if (message !== BUSY_CHECKOUT) {
-            violations.push(`${kind} refused with ${JSON.stringify(message)} instead of ${JSON.stringify(BUSY_CHECKOUT)}`);
+        // A queued recreate rechecks the directory after the previous one releases the path lock.
+        const restoredWhileWaiting = kind === "recreate" && linkedWorktreePresent && message === WORKTREE_EXISTS_AGAIN;
+        if (expectedRefusal) {
+          if (message !== expectedRefusal) {
+            violations.push(`${kind} refused with ${JSON.stringify(message)} instead of ${JSON.stringify(expectedRefusal)}`);
           }
-        } else if (expected === "completed" || (quiet && issued === issuedBefore) || !allowed.includes(message)) {
+        } else if (expected === "completed" || (quiet && issued === issuedBefore)
+          || (!allowed.includes(message) && !restoredWhileWaiting)) {
           violations.push(`${kind} unexpectedly refused: ${message}`);
         }
       }
@@ -445,7 +463,9 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
       else if (step.kind === "move") void move(step.thread, step.how ?? "carry");
       else if (step.kind === "moveToMain" || step.kind === "recreate") void recover(step);
       else if (step.kind === "finishGit") {
-        if (step.expected && gits[0]?.kind !== step.expected) violations.push("no workspace move reached its Git write");
+        if (step.expected && gits[0]?.kind !== step.expected) {
+          violations.push(`expected ${step.expected} to reach Git, observed ${gits[0]?.kind ?? "no write"}`);
+        }
         gits[0]?.finish();
       } else if (step.kind === "send") {
         void track(queue.submit({
@@ -655,10 +675,10 @@ describe("checkout-wide Git reservation", () => {
   });
 
   describe.each([
-    { action: "Move to Main Checkout (archive)", kind: "moveToMain", linkedWorktreePresent: true },
-    { action: "Move to Main Checkout (release missing record)", kind: "moveToMain", linkedWorktreePresent: false },
-    { action: "Recreate Worktree", kind: "recreate", linkedWorktreePresent: false },
-  ] as const)("$action", ({ kind, linkedWorktreePresent }) => {
+    { action: "Move to Main Checkout (archive)", kind: "moveToMain", linkedWorktreePresent: true, writer: "archive worktree" },
+    { action: "Move to Main Checkout (release missing record)", kind: "moveToMain", linkedWorktreePresent: false, writer: "release missing worktree" },
+    { action: "Recreate Worktree", kind: "recreate", linkedWorktreePresent: false, writer: "recreate worktree" },
+  ] as const)("$action", ({ kind, linkedWorktreePresent, writer }) => {
     const folders = { a: "/w/linked", b: "/w/linked", c: "/w/repo" } as const;
 
     it("refuses while another thread's turn runs in its worktree", async () => {
@@ -676,9 +696,24 @@ describe("checkout-wide Git reservation", () => {
     it("holds another thread's turn at admission until its worktree write ends", async () => {
       await replay({ folders, linkedWorktreePresent, expectedStarts: ["a"], commands: [
         { kind, thread: "b", expected: "completed" }, { kind: "tick" },
-        { kind: "start", thread: "a" }, { kind: "tick" }, { kind: "finishGit", expected: "move" },
+        { kind: "start", thread: "a" }, { kind: "tick" }, { kind: "finishGit", expected: writer },
       ] });
     });
+  });
+
+  // Without the path lock, b passed the missing-directory check before a was done.
+  it("rechecks the worktree after another thread finishes recreating it", async () => {
+    await replay({ folders: { a: "/w/linked", b: "/w/linked", c: "/w/repo" }, linkedWorktreePresent: false, commands: [
+      { kind: "recreate", thread: "a", expected: "completed" }, { kind: "tick" },
+      { kind: "recreate", thread: "b", expected: "already present" }, { kind: "finishGit", expected: "recreate worktree" },
+    ] });
+  });
+
+  it("leaves a shared worktree present after a carry handoff to the main checkout", async () => {
+    await replay({ folders: { a: "/w/linked", b: "/w/linked", c: "/w/repo" }, commands: [
+      { kind: "move", thread: "a" }, { kind: "tick" }, { kind: "finishGit", expected: "handoff" },
+      { kind: "moveToMain", thread: "b", expected: "completed" }, { kind: "tick" }, { kind: "finishGit", expected: "archive worktree" },
+    ] });
   });
 
   // The model's own settle step awaited the queue release, which started
