@@ -5326,6 +5326,187 @@ describe("Sidebar", () => {
       expect(onAttentionScopeChange).toHaveBeenCalledWith(undefined);
     });
 
+    it("shows approval, input, question, and failed filters only in the menu when non-zero", () => {
+      const onAttentionScopeChange = vi.fn();
+      const indexRequest: NavigationQueryRequest = {
+        protocol: 2,
+        consumer: "main-sidebar",
+        query: { kind: "directory-index" },
+      };
+      const baseIndexPage = navigationQueryFixture(indexRequest, { directories, threads: allThreads });
+      const withConditionalCounts = {
+        ...baseIndexPage,
+        counts: { ...baseIndexPage.counts, approval: 2, question: 1, failed: 3 },
+      };
+      const lensRequest: NavigationQueryRequest = {
+        protocol: 2,
+        consumer: "main-sidebar",
+        query: { kind: "lens", lens: "attention" },
+      };
+      const lensPage = navigationQueryFixture(lensRequest, { directories, threads: allThreads });
+      const pagedNav = (indexPage: typeof baseIndexPage) => ({
+        presentationReady: true,
+        resources: new Map([
+          ["directory-index", { id: "directory-index", loading: false, state: { ...createNavigationPageState(indexRequest), page: indexPage, stale: false } }],
+          ["lens", { id: "lens", loading: false, state: { ...createNavigationPageState(lensRequest), page: lensPage, stale: false } }],
+        ]),
+        directories: [],
+        selectedDirectoryKeys: undefined,
+        connected: true,
+        invalidate: () => undefined,
+        refresh: async () => undefined,
+        loadMore: async () => undefined,
+        rebaseline: async () => undefined,
+        restart: async () => undefined,
+        setVisibleAnchor: () => undefined,
+      });
+      const { rerender } = render(
+        <Sidebar
+          backends={backends}
+          browseMode="attention"
+          directories={directories}
+          inboxThreads={allThreads}
+          loading={false}
+          creatingThread={undefined}
+          selectedItemKey={undefined}
+          threads={allThreads}
+          onBrowseModeChange={() => undefined}
+          onAttentionScopeChange={onAttentionScopeChange}
+          onCreateThread={async () => undefined}
+          onOpenLaunchpad={async () => undefined}
+          onSelectThread={() => undefined}
+          pagedNavigation={pagedNav(baseIndexPage)}
+        />,
+      );
+
+      const tab = screen.getByRole("tab", {
+        name: "Attention, 1 active thread, 1 thread to review",
+      });
+      fireEvent.mouseEnter(tab);
+      const emptyCard = screen.getByRole("tooltip");
+      expect(within(emptyCard).queryByText("Approval needed")).toBeNull();
+      expect(within(emptyCard).queryByText("Input needed")).toBeNull();
+      expect(within(emptyCard).queryByText("Question")).toBeNull();
+      expect(within(emptyCard).queryByText("Failed")).toBeNull();
+
+      rerender(
+        <Sidebar
+          backends={backends}
+          browseMode="attention"
+          directories={directories}
+          inboxThreads={allThreads}
+          loading={false}
+          creatingThread={undefined}
+          selectedItemKey={undefined}
+          threads={allThreads}
+          onBrowseModeChange={() => undefined}
+          onAttentionScopeChange={onAttentionScopeChange}
+          onCreateThread={async () => undefined}
+          onOpenLaunchpad={async () => undefined}
+          onSelectThread={() => undefined}
+          pagedNavigation={pagedNav(withConditionalCounts)}
+        />,
+      );
+
+      // The tab itself keeps only its in-progress + to-review indicators.
+      expect(tab.textContent).toBe("11");
+      const card = screen.getByRole("tooltip");
+      expect(within(card).getByRole("button", { name: /Approval needed\s*2/ })).toBeInTheDocument();
+      expect(within(card).queryByText("Input needed")).toBeNull();
+      expect(within(card).getByRole("button", { name: /Question\s*1/ })).toBeInTheDocument();
+      expect(within(card).getByRole("button", { name: /Failed\s*3/ })).toBeInTheDocument();
+
+      fireEvent.click(within(card).getByRole("button", { name: /Approval needed\s*2/ }));
+      expect(onAttentionScopeChange).toHaveBeenCalledWith("approval");
+    });
+
+    it("keeps idle read threads with pending input or snooze breakthrough in narrowed review list", () => {
+      const now = 10_000;
+      const idlePendingInputThread: NavigationThreadSummary = {
+        ...unreadThread,
+        id: "thread-pending-input",
+        title: "Idle read thread needing input",
+        threadStatus: "idle",
+        inbox: { inInbox: false, lastSeenAt: 1_000 },
+      };
+      const snoozedQuestionThread: NavigationThreadSummary = {
+        ...unreadThread,
+        id: "thread-snoozed-question",
+        title: "Snoozed thread with open question",
+        threadStatus: "idle",
+        inbox: { inInbox: false, lastSeenAt: 1_000 },
+        snoozedAt: 5_000,
+        snoozedUntil: now + 60_000,
+        hasOpenQuestion: true,
+      };
+      const reviewThreads = [activeThread, idlePendingInputThread, snoozedQuestionThread];
+      const indexRequest: NavigationQueryRequest = {
+        protocol: 2,
+        consumer: "main-sidebar",
+        query: { kind: "directory-index" },
+      };
+      const lensRequest: NavigationQueryRequest = {
+        protocol: 2,
+        consumer: "main-sidebar",
+        query: { kind: "lens", lens: "attention", attention: "review" },
+      };
+      const baseIndexPage = navigationQueryFixture(indexRequest, { directories, threads: reviewThreads });
+      const inboxEntriesPage = navigationQueryFixture(
+        { protocol: 2, consumer: "main-sidebar", query: { kind: "lens", lens: "inbox" } },
+        { directories, threads: [idlePendingInputThread, snoozedQuestionThread] },
+      );
+      const baseLensPage = navigationQueryFixture(lensRequest, { directories, threads: reviewThreads });
+      const lensPageWithEntrySignals = {
+        ...baseLensPage,
+        counts: { ...baseLensPage.counts, review: 2 },
+        entries: inboxEntriesPage.entries.map((entry) =>
+          entry.row.ref.threadId === idlePendingInputThread.id
+            ? { ...entry, row: { ...entry.row, needsInput: true } }
+            : entry),
+      };
+
+      render(
+        <Sidebar
+          backends={backends}
+          browseMode="attention"
+          attentionScope="review"
+          snoozeClockNow={now}
+          directories={directories}
+          inboxThreads={reviewThreads}
+          loading={false}
+          creatingThread={undefined}
+          selectedItemKey={undefined}
+          threads={reviewThreads}
+          onBrowseModeChange={() => undefined}
+          onAttentionScopeChange={() => undefined}
+          onCreateThread={async () => undefined}
+          onOpenLaunchpad={async () => undefined}
+          onSelectThread={() => undefined}
+          pagedNavigation={{
+            presentationReady: true,
+            resources: new Map([
+              ["directory-index", { id: "directory-index", loading: false, state: { ...createNavigationPageState(indexRequest), page: { ...baseIndexPage, counts: { ...baseIndexPage.counts, review: 2 } }, stale: false } }],
+              ["lens", { id: "lens", loading: false, state: { ...createNavigationPageState(lensRequest), page: lensPageWithEntrySignals, stale: false } }],
+            ]),
+            directories: [],
+            selectedDirectoryKeys: undefined,
+            connected: true,
+            invalidate: () => undefined,
+            refresh: async () => undefined,
+            loadMore: async () => undefined,
+            rebaseline: async () => undefined,
+            restart: async () => undefined,
+            setVisibleAnchor: () => undefined,
+          }}
+        />,
+      );
+
+      const browseSection = screen.getByRole("region", { name: "Thread browser" });
+      expect(within(browseSection).getByText(idlePendingInputThread.title)).toBeInTheDocument();
+      expect(within(browseSection).getByText(snoozedQuestionThread.title)).toBeInTheDocument();
+      expect(within(browseSection).queryByText(activeThread.title)).toBeNull();
+    });
+
     it("re-applies the scope to a page from an owner that predates it", () => {
       // An older owner ignores `attention` and answers with the whole queue.
       const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar",

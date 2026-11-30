@@ -333,6 +333,7 @@ import {
   type NavigationLaunchpadDefaults,
   applyNavigationLaunchpadProviderSettingsPatch,
   buildThreadIdentityKey,
+  classifyPendingServerRequestAttentionKind,
   navigationLaunchpadProviderKey,
   parseThreadIdentityKey,
   resolveDefaultLaunchpadExecutionMode,
@@ -17948,6 +17949,24 @@ export class DesktopBackendRegistry {
       keys.add(buildThreadIdentityKey(pending.backend, pending.notification.params.threadId));
     }
     return keys;
+  }
+
+  /** Compact navigation signal split by Attention wait kind (approval vs structured input). */
+  getNavigationPendingRequestThreadKeysByKind(): {
+    approvalRequestThreadKeys: ReadonlySet<string>;
+    userInputRequestThreadKeys: ReadonlySet<string>;
+  } {
+    const approvalRequestThreadKeys = new Set<string>();
+    const userInputRequestThreadKeys = new Set<string>();
+    for (const pending of this.pendingServerRequests.values()) {
+      const key = buildThreadIdentityKey(pending.backend, pending.notification.params.threadId);
+      if (classifyPendingServerRequestAttentionKind(pending.notification) === "input") {
+        userInputRequestThreadKeys.add(key);
+      } else {
+        approvalRequestThreadKeys.add(key);
+      }
+    }
+    return { approvalRequestThreadKeys, userInputRequestThreadKeys };
   }
 
   /** Every pending server request, for the operator's request list. */

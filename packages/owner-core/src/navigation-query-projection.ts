@@ -109,6 +109,10 @@ export type NavigationQueryIndex = {
   worktreeRepositorySources?: Record<string, { key: string; repositoryRevision?: string }>;
   threads: NavigationThreadSummary[];
   inputRequestThreadKeys?: ReadonlySet<string>;
+  /** Local threads waiting on an approval (command, file change, review, or MCP empty-form approval). */
+  approvalRequestThreadKeys?: ReadonlySet<string>;
+  /** Local threads waiting on structured input (questionnaires or MCP form/URL elicitations). */
+  userInputRequestThreadKeys?: ReadonlySet<string>;
   /** Local threads with an open async operator question. */
   openQuestionThreadKeys?: ReadonlySet<string>;
   /** The observation clock value taken when this index's listing began. */
@@ -120,6 +124,8 @@ export type NavigationQueryIndex = {
 type ProjectionIndex = {
   threadsByIdentity: Map<string, NavigationThreadSummary>;
   threadsByLegacyKey: Map<string, NavigationThreadSummary>;
+  /** Local-only (`!thread.federation`) legacy key → position in `index.threads`, for O(1) signal-key deltas. */
+  localPositionByLegacyKey: Map<string, number>;
   parentCandidates: Map<string, NavigationThreadSummary[]>;
   repositories: ReturnType<typeof repositoryIdentitiesByPath>;
   checkoutProjects: ReadonlyMap<string, NavigationDirectorySummary>;
@@ -155,7 +161,9 @@ export type NavigationDirectoryActivity = Pick<NavigationDirectorySummary, "late
 
 type SnapshotShell = Omit<
   NavigationQueryIndex,
-  "threads" | "directories" | "stacks" | "inputRequestThreadKeys" | "openQuestionThreadKeys" | "observedAt" | "evaluatedAt"
+  "threads" | "directories" | "stacks"
+  | "inputRequestThreadKeys" | "approvalRequestThreadKeys" | "userInputRequestThreadKeys"
+  | "openQuestionThreadKeys" | "observedAt" | "evaluatedAt"
 >;
 type CertifiedSnapshot = {
   token: symbol;
@@ -235,6 +243,34 @@ function detachSnapshotRows<T extends object>(rows: T[], key: (row: T) => string
   return result;
 }
 
+function setsEqual(left: ReadonlySet<string> | undefined, right: ReadonlySet<string> | undefined): boolean {
+  if (left === right) return true;
+  if ((left?.size ?? 0) !== (right?.size ?? 0)) return false;
+  if (!left || !right) return true;
+  for (const value of left) {
+    if (!right.has(value)) return false;
+  }
+  return true;
+}
+
+function collectChangedKeys(
+  before: ReadonlySet<string> | undefined,
+  after: ReadonlySet<string> | undefined,
+  changed: Set<string>,
+): void {
+  if (before === after) return;
+  if (before) {
+    for (const key of before) {
+      if (!after?.has(key)) changed.add(key);
+    }
+  }
+  if (after) {
+    for (const key of after) {
+      if (!before?.has(key)) changed.add(key);
+    }
+  }
+}
+
 function detachSnapshotKeys(source: ReadonlySet<string>): ReadonlySet<string> {
   // Freezing a Set leaves add/delete available. Bind only the read methods
   // to the private backing and keep forEach from exposing that backing.
@@ -270,7 +306,18 @@ export function createNavigationQuerySnapshot(index: NavigationQueryIndex, onWor
   // already observed fresh inputs and still supplies the new observation.
   const prior = previous && snapshots.get(previous);
   const owned = owner && snapshots.get(owner);
-  const { observedAt, evaluatedAt, inputRequestThreadKeys, openQuestionThreadKeys, threads, directories, stacks, ...json } = index;
+  const {
+    observedAt,
+    evaluatedAt,
+    inputRequestThreadKeys,
+    approvalRequestThreadKeys,
+    userInputRequestThreadKeys,
+    openQuestionThreadKeys,
+    threads,
+    directories,
+    stacks,
+    ...json
+  } = index;
   const detachedThreads = detachSnapshotRows(threads, (row) => row.id, prior && previous?.threads);
   const detachedDirectories = detachSnapshotRows(directories, (row) => row.key, prior && previous?.directories);
   const detachedStacks = stacks && detachSnapshotRows(stacks, (row) => row.key, prior && previous?.stacks);
@@ -284,18 +331,26 @@ export function createNavigationQuerySnapshot(index: NavigationQueryIndex, onWor
     ...("evaluatedAt" in index ? { evaluatedAt } : {}),
   };
   const earlierKeys = prior ? previous?.inputRequestThreadKeys : owned ? owner?.inputRequestThreadKeys : undefined;
-  if (inputRequestThreadKeys === earlierKeys
-    || (inputRequestThreadKeys && earlierKeys && inputRequestThreadKeys.size === earlierKeys.size
-      && isDeepStrictEqual([...inputRequestThreadKeys], [...earlierKeys]))) {
-    if (earlierKeys) copy.inputRequestThreadKeys = earlierKeys;
+  if (earlierKeys && inputRequestThreadKeys && setsEqual(inputRequestThreadKeys, earlierKeys)) {
+    copy.inputRequestThreadKeys = earlierKeys;
   } else if (inputRequestThreadKeys) {
     copy.inputRequestThreadKeys = detachSnapshotKeys(inputRequestThreadKeys);
   }
+  const earlierApprovalKeys = prior ? previous?.approvalRequestThreadKeys : owned ? owner?.approvalRequestThreadKeys : undefined;
+  if (earlierApprovalKeys && approvalRequestThreadKeys && setsEqual(approvalRequestThreadKeys, earlierApprovalKeys)) {
+    copy.approvalRequestThreadKeys = earlierApprovalKeys;
+  } else if (approvalRequestThreadKeys) {
+    copy.approvalRequestThreadKeys = detachSnapshotKeys(approvalRequestThreadKeys);
+  }
+  const earlierUserInputKeys = prior ? previous?.userInputRequestThreadKeys : owned ? owner?.userInputRequestThreadKeys : undefined;
+  if (earlierUserInputKeys && userInputRequestThreadKeys && setsEqual(userInputRequestThreadKeys, earlierUserInputKeys)) {
+    copy.userInputRequestThreadKeys = earlierUserInputKeys;
+  } else if (userInputRequestThreadKeys) {
+    copy.userInputRequestThreadKeys = detachSnapshotKeys(userInputRequestThreadKeys);
+  }
   const earlierQuestionKeys = prior ? previous?.openQuestionThreadKeys : owned ? owner?.openQuestionThreadKeys : undefined;
-  if (openQuestionThreadKeys === earlierQuestionKeys
-    || (openQuestionThreadKeys && earlierQuestionKeys && openQuestionThreadKeys.size === earlierQuestionKeys.size
-      && isDeepStrictEqual([...openQuestionThreadKeys], [...earlierQuestionKeys]))) {
-    if (earlierQuestionKeys) copy.openQuestionThreadKeys = earlierQuestionKeys;
+  if (earlierQuestionKeys && openQuestionThreadKeys && setsEqual(openQuestionThreadKeys, earlierQuestionKeys)) {
+    copy.openQuestionThreadKeys = earlierQuestionKeys;
   } else if (openQuestionThreadKeys) {
     copy.openQuestionThreadKeys = detachSnapshotKeys(openQuestionThreadKeys);
   }
@@ -303,6 +358,8 @@ export function createNavigationQuerySnapshot(index: NavigationQueryIndex, onWor
   const sameInventory = prior && shell === prior.shell && copy.threads === previous?.threads
     && copy.directories === previous.directories && copy.stacks === previous.stacks
     && copy.inputRequestThreadKeys === previous.inputRequestThreadKeys
+    && copy.approvalRequestThreadKeys === previous.approvalRequestThreadKeys
+    && copy.userInputRequestThreadKeys === previous.userInputRequestThreadKeys
     && copy.openQuestionThreadKeys === previous.openQuestionThreadKeys
     && copy.evaluatedAt === previous.evaluatedAt;
   const prepared = sameInventory ? prior : undefined;
@@ -368,7 +425,11 @@ function patchDirectoryActivity(source: NavigationDirectorySummary[], changes: R
 export function replaceNavigationQueryMember(index: NavigationQueryIndex, member: NavigationThreadSummary,
   removedAt: number | undefined, directory: { position: number; row: NavigationDirectorySummary } | undefined,
   inputRequestThreadKeys: ReadonlySet<string>, observedAt: number,
-  openQuestionThreadKeys?: ReadonlySet<string>): NavigationQueryIndex {
+  openQuestionThreadKeys?: ReadonlySet<string>,
+  requestKindKeys?: {
+    approvalRequestThreadKeys?: ReadonlySet<string>;
+    userInputRequestThreadKeys?: ReadonlySet<string>;
+  }): NavigationQueryIndex {
   const previous = snapshots.get(index);
   const projection = previous?.acceleration.projection;
   const threads = index.threads.slice();
@@ -377,9 +438,13 @@ export function replaceNavigationQueryMember(index: NavigationQueryIndex, member
   else threads.splice(removedAt, 1);
   const directories = directory ? patchSnapshotCollection(index.directories, new Map([[directory.position, directory.row]])) : index.directories;
   const nextQuestionKeysInput = openQuestionThreadKeys ?? index.openQuestionThreadKeys;
+  const nextApprovalKeysInput = requestKindKeys?.approvalRequestThreadKeys ?? index.approvalRequestThreadKeys;
+  const nextUserInputKeysInput = requestKindKeys?.userInputRequestThreadKeys ?? index.userInputRequestThreadKeys;
   if (!previous || !projection || !certifiedCollections.has(index.threads) || !certifiedCollections.has(directories)) {
     return createNavigationQuerySnapshot({
       ...index, threads, directories, inputRequestThreadKeys,
+      ...(nextApprovalKeysInput !== undefined ? { approvalRequestThreadKeys: nextApprovalKeysInput } : {}),
+      ...(nextUserInputKeysInput !== undefined ? { userInputRequestThreadKeys: nextUserInputKeysInput } : {}),
       ...(nextQuestionKeysInput !== undefined ? { openQuestionThreadKeys: nextQuestionKeysInput } : {}),
       observedAt,
     }, undefined, undefined, index);
@@ -390,6 +455,8 @@ export function replaceNavigationQueryMember(index: NavigationQueryIndex, member
     if (!freezeSnapshot(row)) {
       return createNavigationQuerySnapshot({
         ...index, threads, directories, inputRequestThreadKeys,
+        ...(nextApprovalKeysInput !== undefined ? { approvalRequestThreadKeys: nextApprovalKeysInput } : {}),
+        ...(nextUserInputKeysInput !== undefined ? { userInputRequestThreadKeys: nextUserInputKeysInput } : {}),
         ...(nextQuestionKeysInput !== undefined ? { openQuestionThreadKeys: nextQuestionKeysInput } : {}),
         observedAt,
       });
@@ -399,13 +466,22 @@ export function replaceNavigationQueryMember(index: NavigationQueryIndex, member
   }
   certifiedCollections.add(Object.freeze(threads));
   const counts = { ...(previous.counts ?? countsForThreads(index.threads, { index })) };
-  const sameKeys = isDeepStrictEqual(inputRequestThreadKeys, new Set(index.inputRequestThreadKeys));
+  const sameKeys = setsEqual(inputRequestThreadKeys, index.inputRequestThreadKeys);
+  const sameApprovalKeys = requestKindKeys?.approvalRequestThreadKeys === undefined
+    || setsEqual(requestKindKeys.approvalRequestThreadKeys, index.approvalRequestThreadKeys);
+  const sameUserInputKeys = requestKindKeys?.userInputRequestThreadKeys === undefined
+    || setsEqual(requestKindKeys.userInputRequestThreadKeys, index.userInputRequestThreadKeys);
   const sameQuestionKeys = openQuestionThreadKeys === undefined
-    || isDeepStrictEqual(openQuestionThreadKeys, new Set(index.openQuestionThreadKeys));
+    || setsEqual(openQuestionThreadKeys, index.openQuestionThreadKeys);
+  const nextIndexKeys = sameKeys ? index.inputRequestThreadKeys : detachSnapshotKeys(inputRequestThreadKeys);
+  const nextApprovalKeys = sameApprovalKeys ? index.approvalRequestThreadKeys : detachSnapshotKeys(requestKindKeys!.approvalRequestThreadKeys!);
+  const nextUserInputKeys = sameUserInputKeys ? index.userInputRequestThreadKeys : detachSnapshotKeys(requestKindKeys!.userInputRequestThreadKeys!);
   const nextQuestionKeys = sameQuestionKeys ? index.openQuestionThreadKeys : detachSnapshotKeys(openQuestionThreadKeys);
   const next = Object.freeze({
     ...index, threads, directories, observedAt,
-    inputRequestThreadKeys: sameKeys ? index.inputRequestThreadKeys : detachSnapshotKeys(inputRequestThreadKeys),
+    inputRequestThreadKeys: nextIndexKeys,
+    ...(nextApprovalKeys !== undefined ? { approvalRequestThreadKeys: nextApprovalKeys } : {}),
+    ...(nextUserInputKeys !== undefined ? { userInputRequestThreadKeys: nextUserInputKeys } : {}),
     ...(nextQuestionKeys !== undefined ? { openQuestionThreadKeys: nextQuestionKeys } : {}),
   });
 
@@ -429,11 +505,38 @@ export function replaceNavigationQueryMember(index: NavigationQueryIndex, member
   if (added) {
     projection.threadsByIdentity.set(identity, row);
     projection.threadsByLegacyKey.set(legacyKey, row);
+    if (!row.federation) {
+      projection.localPositionByLegacyKey.set(legacyKey, threads.length - 1);
+      bytes += 2 * legacyKey.length;
+    }
   } else {
     projection.threadsByIdentity.delete(identity);
     projection.threadsByLegacyKey.delete(legacyKey);
+    if (!row.federation) {
+      projection.localPositionByLegacyKey.delete(legacyKey);
+      bytes -= 2 * legacyKey.length;
+    }
+    for (let position = removedAt; position < threads.length; position++) {
+      const shifted = threads[position]!;
+      if (!shifted.federation) {
+        projection.localPositionByLegacyKey.set(buildThreadIdentityKey(shifted.source, shifted.id), position);
+      }
+    }
   }
-  bytes += adjustThreadCounts(counts, projection, row, sign, next);
+  bytes += adjustThreadCounts(counts, projection, row, sign, added ? next : index);
+  const changedSignalKeys = new Set<string>();
+  collectChangedKeys(index.inputRequestThreadKeys, nextIndexKeys, changedSignalKeys);
+  collectChangedKeys(index.approvalRequestThreadKeys, nextApprovalKeys, changedSignalKeys);
+  collectChangedKeys(index.userInputRequestThreadKeys, nextUserInputKeys, changedSignalKeys);
+  collectChangedKeys(index.openQuestionThreadKeys, nextQuestionKeys, changedSignalKeys);
+  for (const key of changedSignalKeys) {
+    if (!row.federation && key === legacyKey) continue;
+    const position = projection.localPositionByLegacyKey.get(key);
+    if (position === undefined) continue;
+    const other = threads[position]!;
+    bytes += adjustThreadCounts(counts, projection, other, -1, index);
+    bytes += adjustThreadCounts(counts, projection, other, 1, next);
+  }
   const token = Symbol("navigation-index");
   snapshots.set(next, { ...previous, token, lensOrder: token, sharedThreads: threads, trays: undefined, acceleration: { projection },
     bytes: previous.bytes + bytes, counts: compactThreadCounts(counts), attentionDelta: undefined,
@@ -445,17 +548,38 @@ function indexNow(index?: Pick<NavigationQueryIndex, "evaluatedAt">): number {
   return index?.evaluatedAt ?? Date.now();
 }
 
+function threadHasApprovalRequest(
+  thread: NavigationThreadSummary,
+  index?: Pick<NavigationQueryIndex, "approvalRequestThreadKeys">,
+): boolean {
+  return !thread.federation
+    && (index?.approvalRequestThreadKeys?.has(buildThreadIdentityKey(thread.source, thread.id)) ?? false);
+}
+
+function threadHasUserInputRequest(
+  thread: NavigationThreadSummary,
+  index?: Pick<NavigationQueryIndex, "userInputRequestThreadKeys">,
+): boolean {
+  return !thread.federation
+    && (index?.userInputRequestThreadKeys?.has(buildThreadIdentityKey(thread.source, thread.id)) ?? false);
+}
+
 function threadHasOpenQuestion(thread: NavigationThreadSummary, index?: Pick<NavigationQueryIndex, "openQuestionThreadKeys">): boolean {
   return thread.hasOpenQuestion === true
     || (!thread.federation && (index?.openQuestionThreadKeys?.has(buildThreadIdentityKey(thread.source, thread.id)) ?? false));
 }
+
+type AttentionCountIndexContext = Pick<
+  NavigationQueryIndex,
+  "evaluatedAt" | "inputRequestThreadKeys" | "approvalRequestThreadKeys" | "userInputRequestThreadKeys" | "openQuestionThreadKeys"
+>;
 
 function adjustThreadCounts(
   counts: NavigationCounts,
   projection: ProjectionIndex,
   member: NavigationThreadSummary,
   sign: number,
-  index?: Pick<NavigationQueryIndex, "evaluatedAt" | "inputRequestThreadKeys" | "openQuestionThreadKeys">,
+  index?: AttentionCountIndexContext,
 ): number {
   if (!isOrdinaryThread(member)) return 0;
   let bytes = 0;
@@ -476,7 +600,9 @@ function adjustThreadCounts(
     }
   }
   const now = indexNow(index);
-  const needsInput = index ? threadNeedsInput(member, index) : false;
+  const hasApproval = index ? threadHasApprovalRequest(member, index) : false;
+  const hasInputRequest = index ? threadHasUserInputRequest(member, index) : false;
+  const needsInput = (index ? threadNeedsInput(member, index) : false) || hasApproval || hasInputRequest;
   const hasOpenQuestion = threadHasOpenQuestion(member, index);
   const inAttention = isNavigationThreadInAttention(member, { now, needsInput, hasOpenQuestion });
   const snoozed = isThreadSnoozed(member, now);
@@ -492,6 +618,21 @@ function adjustThreadCounts(
   if (inAttention && !running) {
     counts.review += sign;
   }
+  if (inAttention) {
+    const scopeOptions = { now, needsInput, hasApproval, hasInputRequest, hasOpenQuestion };
+    if (navigationThreadInAttentionScope(member, "approval", scopeOptions)) {
+      counts.approval = (counts.approval ?? 0) + sign;
+    }
+    if (navigationThreadInAttentionScope(member, "input", scopeOptions)) {
+      counts.input = (counts.input ?? 0) + sign;
+    }
+    if (navigationThreadInAttentionScope(member, "question", scopeOptions)) {
+      counts.question = (counts.question ?? 0) + sign;
+    }
+    if (navigationThreadInAttentionScope(member, "failed", scopeOptions)) {
+      counts.failed = (counts.failed ?? 0) + sign;
+    }
+  }
   if (member.pinnedRank && !snoozed) counts.pinned = (counts.pinned ?? 0) + sign;
   return bytes;
 }
@@ -501,18 +642,28 @@ function adjustThreadCounts(
 export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacements: ReadonlyMap<number, NavigationThreadSummary>,
   inputRequestThreadKeys: ReadonlySet<string>, observedAt: number,
   directoryCounts: ReadonlyMap<number, NavigationDirectoryActivity>, evaluatedAt?: number,
-  openQuestionThreadKeys?: ReadonlySet<string>): NavigationQueryIndex {
+  openQuestionThreadKeys?: ReadonlySet<string>,
+  requestKindKeys?: {
+    approvalRequestThreadKeys?: ReadonlySet<string>;
+    userInputRequestThreadKeys?: ReadonlySet<string>;
+  }): NavigationQueryIndex {
   const previous = snapshots.get(index);
   const prepared = previous?.acceleration.projection;
-  const sameKeys = isDeepStrictEqual(inputRequestThreadKeys, new Set(index.inputRequestThreadKeys));
+  const sameKeys = setsEqual(inputRequestThreadKeys, index.inputRequestThreadKeys);
+  const sameApprovalKeys = requestKindKeys?.approvalRequestThreadKeys === undefined
+    || setsEqual(requestKindKeys.approvalRequestThreadKeys, index.approvalRequestThreadKeys);
+  const sameUserInputKeys = requestKindKeys?.userInputRequestThreadKeys === undefined
+    || setsEqual(requestKindKeys.userInputRequestThreadKeys, index.userInputRequestThreadKeys);
   const sameQuestionKeys = openQuestionThreadKeys === undefined
-    || isDeepStrictEqual(openQuestionThreadKeys, new Set(index.openQuestionThreadKeys));
+    || setsEqual(openQuestionThreadKeys, index.openQuestionThreadKeys);
   const nextEvaluatedAt = evaluatedAt ?? index.evaluatedAt;
   const evaluatedAtAdvanced = nextEvaluatedAt !== undefined && nextEvaluatedAt !== index.evaluatedAt;
-  if (!replacements.size && !directoryCounts.size && sameKeys && sameQuestionKeys && !evaluatedAtAdvanced) return index;
+  if (!replacements.size && !directoryCounts.size && sameKeys && sameApprovalKeys && sameUserInputKeys && sameQuestionKeys && !evaluatedAtAdvanced) return index;
   const detached = patchSnapshotCollection(index.threads, replacements);
   const detachedDirectories = patchDirectoryActivity(index.directories, directoryCounts);
   const nextQuestionKeysInput = openQuestionThreadKeys ?? index.openQuestionThreadKeys;
+  const nextApprovalKeysInput = requestKindKeys?.approvalRequestThreadKeys ?? index.approvalRequestThreadKeys;
+  const nextUserInputKeysInput = requestKindKeys?.userInputRequestThreadKeys ?? index.userInputRequestThreadKeys;
   if (!prepared || !previous || !certifiedCollections.has(detached) || !certifiedCollections.has(detachedDirectories)) {
     return createNavigationQuerySnapshot({
       ...index,
@@ -521,6 +672,8 @@ export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacem
       observedAt,
       evaluatedAt: nextEvaluatedAt,
       inputRequestThreadKeys,
+      ...(nextApprovalKeysInput !== undefined ? { approvalRequestThreadKeys: nextApprovalKeysInput } : {}),
+      ...(nextUserInputKeysInput !== undefined ? { userInputRequestThreadKeys: nextUserInputKeysInput } : {}),
       ...(nextQuestionKeysInput !== undefined ? { openQuestionThreadKeys: nextQuestionKeysInput } : {}),
     });
   }
@@ -533,12 +686,20 @@ export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacem
   let ownersChanged = false;
   let bytes = previous.bytes;
   let sameLensOrder = !evaluatedAtAdvanced;
-  let attentionRows = sameKeys && sameQuestionKeys && !evaluatedAtAdvanced && index.observedAt !== undefined && observedAt > index.observedAt
+  let attentionRows = !evaluatedAtAdvanced && index.observedAt !== undefined && observedAt > index.observedAt
     ? new Map<string, NavigationAttentionRowEdit>() : undefined;
   const counts = { ...(previous.counts ?? countsForThreads(index.threads, { index })) };
   const nextIndexKeys = sameKeys ? index.inputRequestThreadKeys : detachSnapshotKeys(inputRequestThreadKeys);
+  const nextApprovalKeys = sameApprovalKeys ? index.approvalRequestThreadKeys : detachSnapshotKeys(requestKindKeys!.approvalRequestThreadKeys!);
+  const nextUserInputKeys = sameUserInputKeys ? index.userInputRequestThreadKeys : detachSnapshotKeys(requestKindKeys!.userInputRequestThreadKeys!);
   const nextQuestionKeys = sameQuestionKeys ? index.openQuestionThreadKeys : detachSnapshotKeys(openQuestionThreadKeys);
-  const nextCountContext = { evaluatedAt: nextEvaluatedAt, inputRequestThreadKeys: nextIndexKeys, openQuestionThreadKeys: nextQuestionKeys };
+  const nextCountContext: AttentionCountIndexContext = {
+    evaluatedAt: nextEvaluatedAt,
+    inputRequestThreadKeys: nextIndexKeys,
+    approvalRequestThreadKeys: nextApprovalKeys,
+    userInputRequestThreadKeys: nextUserInputKeys,
+    openQuestionThreadKeys: nextQuestionKeys,
+  };
   for (const position of replacements.keys()) {
     const old = index.threads[position]!;
     const row = detached[position]!;
@@ -558,14 +719,29 @@ export function replaceNavigationQueryRows(index: NavigationQueryIndex, replacem
     bytes += adjustThreadCounts(counts, projection, old, -1, index);
     bytes += adjustThreadCounts(counts, projection, row, 1, nextCountContext);
   }
+  const changedSignalKeys = new Set<string>();
+  collectChangedKeys(index.inputRequestThreadKeys, nextIndexKeys, changedSignalKeys);
+  collectChangedKeys(index.approvalRequestThreadKeys, nextApprovalKeys, changedSignalKeys);
+  collectChangedKeys(index.userInputRequestThreadKeys, nextUserInputKeys, changedSignalKeys);
+  collectChangedKeys(index.openQuestionThreadKeys, nextQuestionKeys, changedSignalKeys);
+  for (const key of changedSignalKeys) {
+    const position = projection.localPositionByLegacyKey.get(key);
+    if (position === undefined || replacements.has(position)) continue;
+    const row = detached[position]!;
+    bytes += adjustThreadCounts(counts, projection, row, -1, index);
+    bytes += adjustThreadCounts(counts, projection, row, 1, nextCountContext);
+    attentionRows?.set(navigationAttentionIdentity(row), { row, position });
+  }
   const next = Object.freeze({
     ...index, threads: detached, directories: detachedDirectories, observedAt,
     evaluatedAt: nextEvaluatedAt, inputRequestThreadKeys: nextIndexKeys,
+    ...(nextApprovalKeys !== undefined ? { approvalRequestThreadKeys: nextApprovalKeys } : {}),
+    ...(nextUserInputKeys !== undefined ? { userInputRequestThreadKeys: nextUserInputKeys } : {}),
     ...(nextQuestionKeys !== undefined ? { openQuestionThreadKeys: nextQuestionKeys } : {}),
   });
   const token = Symbol("navigation-index");
   snapshots.set(next, { ...previous, token, lensOrder: sameLensOrder ? previous.lensOrder : token, sharedThreads: detached, trays: undefined,
-    acceleration: { projection }, bytes, counts: sameKeys && sameQuestionKeys && !evaluatedAtAdvanced ? compactThreadCounts(counts) : undefined,
+    acceleration: { projection }, bytes, counts: !evaluatedAtAdvanced ? compactThreadCounts(counts) : undefined,
     rowOwners: ownersChanged ? snapshotRowOwners(next) : previous.rowOwners,
     attentionDelta: attentionRows && { from: previous.token, rows: attentionRows } });
   return next;
@@ -1022,15 +1198,26 @@ function isActive(thread: NavigationThreadSummary): boolean {
 }
 
 /** Use the same optional fields and JSON field order for fresh and patched counts. */
-function compactThreadCounts({ total, active, activeRemote, pinned, unread, review }: NavigationCounts): NavigationCounts {
-  return { total, active, ...(activeRemote ? { activeRemote } : {}), ...(pinned ? { pinned } : {}), unread, review };
+function compactThreadCounts({ total, active, activeRemote, pinned, unread, review, approval, input, question, failed }: NavigationCounts): NavigationCounts {
+  return {
+    total,
+    active,
+    ...(activeRemote ? { activeRemote } : {}),
+    ...(pinned ? { pinned } : {}),
+    unread,
+    review,
+    ...(approval ? { approval } : {}),
+    ...(input ? { input } : {}),
+    ...(question ? { question } : {}),
+    ...(failed ? { failed } : {}),
+  };
 }
 
 function countsForThreads(
   threads: readonly NavigationThreadSummary[],
   options: {
     backends?: boolean;
-    index?: Pick<NavigationQueryIndex, "evaluatedAt" | "inputRequestThreadKeys" | "openQuestionThreadKeys">;
+    index?: AttentionCountIndexContext;
   } = {},
 ): NavigationCounts {
   const distinct = new Map<string, NavigationThreadSummary>();
@@ -1046,8 +1233,14 @@ function countsForThreads(
   let pinned = 0;
   let unread = 0;
   let review = 0;
+  let approval = 0;
+  let input = 0;
+  let question = 0;
+  let failed = 0;
   for (const thread of distinct.values()) {
-    const needsInput = options.index ? threadNeedsInput(thread, options.index) : false;
+    const hasApproval = options.index ? threadHasApprovalRequest(thread, options.index) : false;
+    const hasInputRequest = options.index ? threadHasUserInputRequest(thread, options.index) : false;
+    const needsInput = (options.index ? threadNeedsInput(thread, options.index) : false) || hasApproval || hasInputRequest;
     const hasOpenQuestion = threadHasOpenQuestion(thread, options.index);
     const inAttention = isNavigationThreadInAttention(thread, { now, needsInput, hasOpenQuestion });
     const snoozed = isThreadSnoozed(thread, now);
@@ -1058,6 +1251,13 @@ function countsForThreads(
     if (thread.pinnedRank && !snoozed) pinned += 1;
     if (threadUnread) unread += 1;
     if (inAttention && !threadActive) review += 1;
+    if (inAttention) {
+      const scopeOptions = { now, needsInput, hasApproval, hasInputRequest, hasOpenQuestion };
+      if (navigationThreadInAttentionScope(thread, "approval", scopeOptions)) approval += 1;
+      if (navigationThreadInAttentionScope(thread, "input", scopeOptions)) input += 1;
+      if (navigationThreadInAttentionScope(thread, "question", scopeOptions)) question += 1;
+      if (navigationThreadInAttentionScope(thread, "failed", scopeOptions)) failed += 1;
+    }
   }
   // Provider chips need to know whether every thread shares one provider.
   // `providers` tells a Codex model provider (MathOS) apart from OpenAI;
@@ -1071,7 +1271,7 @@ function countsForThreads(
     ? [...new Set([...distinct.values()].map((thread) => threadProviderIdentity(thread.source, thread.model)))].sort()
     : undefined;
   return {
-    ...compactThreadCounts({ total: distinct.size, active, activeRemote, pinned, unread, review }),
+    ...compactThreadCounts({ total: distinct.size, active, activeRemote, pinned, unread, review, approval, input, question, failed }),
     ...(backends ? { backends } : {}),
     ...(providers ? { providers } : {}),
   };
@@ -1805,8 +2005,15 @@ function starMapProjectKey(
   return primary ? classifyDirectory(primary).key : "__no-project__";
 }
 
-function threadNeedsInput(thread: NavigationThreadSummary, index: Pick<NavigationQueryIndex, "inputRequestThreadKeys">): boolean {
-  return !thread.federation && (index.inputRequestThreadKeys?.has(buildThreadIdentityKey(thread.source, thread.id)) ?? false);
+function threadNeedsInput(
+  thread: NavigationThreadSummary,
+  index: Pick<NavigationQueryIndex, "inputRequestThreadKeys" | "approvalRequestThreadKeys" | "userInputRequestThreadKeys">,
+): boolean {
+  if (thread.federation) return false;
+  const key = buildThreadIdentityKey(thread.source, thread.id);
+  return (index.inputRequestThreadKeys?.has(key) ?? false)
+    || (index.approvalRequestThreadKeys?.has(key) ?? false)
+    || (index.userInputRequestThreadKeys?.has(key) ?? false);
 }
 
 function starMapSignals(thread: NavigationThreadSummary, index: NavigationQueryIndex): NavigationStarMapSignals {
@@ -2026,10 +2233,18 @@ function matchesAttentionScope(
   index: NavigationQueryIndex,
 ): boolean {
   const now = indexNow(index);
-  const needsInput = threadNeedsInput(thread, index);
+  const hasApproval = threadHasApprovalRequest(thread, index);
+  const hasInputRequest = threadHasUserInputRequest(thread, index);
+  const needsInput = threadNeedsInput(thread, index) || hasApproval || hasInputRequest;
   const hasOpenQuestion = threadHasOpenQuestion(thread, index);
   return isNavigationThreadInAttention(thread, { now, needsInput, hasOpenQuestion })
-    && (!query.attention || navigationThreadInAttentionScope(thread, query.attention, { now, needsInput, hasOpenQuestion }));
+    && (!query.attention || navigationThreadInAttentionScope(thread, query.attention, {
+      now,
+      needsInput,
+      hasApproval,
+      hasInputRequest,
+      hasOpenQuestion,
+    }));
 }
 
 function buildModelInventory(threads: readonly NavigationThreadSummary[]): NavigationModelInventoryRow[] {
@@ -2223,9 +2438,17 @@ function buildProjectionIndex(index: NavigationQueryIndex, onWork?: NavigationPr
       if (project) checkoutProjects.set(buildThreadIdentityKey(thread.source, thread.id), project);
     }
   }
+  const localPositionByLegacyKey = new Map<string, number>();
+  for (let position = 0; position < index.threads.length; position++) {
+    const thread = index.threads[position]!;
+    if (!thread.federation) {
+      localPositionByLegacyKey.set(buildThreadIdentityKey(thread.source, thread.id), position);
+    }
+  }
   const maps = {
     threadsByIdentity: new Map(index.threads.map((thread) => [threadKey(thread), thread])),
     threadsByLegacyKey: buildThreadsByLegacyKey(index),
+    localPositionByLegacyKey,
     parentCandidates: buildParentCandidates(index),
     repositories: repositoryIdentitiesByPath(index),
     checkoutProjects,
