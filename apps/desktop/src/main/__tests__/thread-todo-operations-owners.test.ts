@@ -14,7 +14,7 @@ const fixture = vi.hoisted(() => ({
 }));
 
 vi.mock("../app-server/backend-registry", () => ({
-  getDesktopBackendRegistry: () => ({ listThreads: fixture.listThreads }),
+  getDesktopBackendRegistry: () => ({ listThreads: fixture.listThreads, isIncompleteThreadList: () => false }),
 }));
 vi.mock("../storage/desktop-overlay-store", () => ({
   getDesktopOverlayStore: () => ({ readManagedSubAgentThreadKeys: () => fixture.managed }),

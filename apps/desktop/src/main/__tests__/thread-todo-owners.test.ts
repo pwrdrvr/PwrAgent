@@ -5,7 +5,9 @@ import { listLocalTodoOwnerThreads } from "../thread-todos/thread-todo-operation
 import { listThreadTodosForAvailableOwners } from "../thread-todos/thread-todo-owners";
 
 const listThreads = vi.hoisted(() => vi.fn());
-vi.mock("../app-server/backend-registry", () => ({ getDesktopBackendRegistry: () => ({ listThreads }) }));
+vi.mock("../app-server/backend-registry", () => ({
+  getDesktopBackendRegistry: () => ({ listThreads, isIncompleteThreadList: () => false }),
+}));
 
 function todo(id: string, overrides: Partial<ThreadTodo> = {}): ThreadTodo {
   return { id, backend: "codex", threadId: id, kind: "review", status: "open",

@@ -59,11 +59,17 @@ import { listThreadTodosForAvailableOwners } from "../thread-todos/thread-todo-o
  * provider listing without waiting for another caller's checkout scan.
  */
 export async function listLocalTodoOwnerThreads() {
-  return await getDesktopBackendRegistry().listThreads({
+  const registry = getDesktopBackendRegistry();
+  const request = {
     callerReason: "thread-todo-owners",
     enrichDirectories: false,
     skipPendingDirectoryEnrichment: true,
-  });
+  };
+  const threads = await registry.listThreads(request);
+  if (!registry.isIncompleteThreadList(threads)) return threads;
+  // Retry without replacing the sidebar's saved rows. Only a complete
+  // provider inventory can update eligibility.
+  return await registry.listThreads({ ...request, requireComplete: true });
 }
 
 /** Private managed sub-agent threads; their cards never reach the queue. */
