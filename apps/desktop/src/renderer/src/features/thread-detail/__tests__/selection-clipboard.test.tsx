@@ -91,6 +91,18 @@ describe("copying a transcript selection", () => {
     expect(html).not.toContain("class=");
   });
 
+  it("copies a code-span URL as code and a labelled code link as a link", () => {
+    const markdown = [
+      "Issue: `https://linear.app/example-org/issue/ACME-42/slug`",
+      "",
+      "Read [`the docs`](https://example.com/docs) first.",
+    ].join("\n");
+    const { container } = render(<ThreadMarkdown text={markdown} />);
+    select(container, "Issue:", "first.");
+
+    expect(copy(container).text).toBe(markdown);
+  });
+
   it("keeps each item's number when the selection starts mid-list", () => {
     const { container } = render(<ThreadMarkdown text={FEATURE_REQUEST} />);
     select(container, "Set them on", "Create from the newest");

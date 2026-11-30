@@ -679,17 +679,27 @@ function linkToMarkdown(link: Element, text: string): string {
     return text;
   }
 
+  const children = Array.from(link.childNodes).filter(
+    (child) => child.nodeType !== Node.TEXT_NODE || (child.textContent ?? "").trim(),
+  );
+  const onlyCode = children.length === 1 && tagOf(children[0]) === "code"
+    ? children[0].textContent ?? ""
+    : undefined;
+
   if (href.startsWith("file://")) {
     // A transcript file link: inline code that resolved to a file, or a
     // Markdown link to a local path. Copy the code alone, as it was written.
-    const children = Array.from(link.childNodes).filter(
-      (child) => child.nodeType !== Node.TEXT_NODE || (child.textContent ?? "").trim(),
-    );
-    if (children.length === 1 && tagOf(children[0]) === "code") {
+    if (onlyCode !== undefined) {
       return text;
     }
     const path = decodeMarkdownDestination(href.slice("file://".length));
     return `[${text}](${/[\s()]/.test(path) ? `<${path}>` : path})`;
+  }
+
+  // A code span holding one URL renders as a link to itself. Copy the code
+  // alone, as it was written; it renders the same link again.
+  if (onlyCode !== undefined && (onlyCode === href || onlyCode === decodeMarkdownDestination(href))) {
+    return text;
   }
 
   if (!text || text === href || text === decodeMarkdownDestination(href)) {
