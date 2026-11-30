@@ -4720,6 +4720,24 @@ export class DesktopBackendRegistry {
               this.latestCompleteCodexInventory.set(pendingState.archived, sequence);
               this.pendingOppositeMembership.delete(pendingState.archived);
             }
+            // A newly stored complete Codex inventory supersedes any older
+            // incomplete Codex-including cache entry already in threadListCache,
+            // except `requireComplete` probes which intentionally leave the
+            // sidebar's saved rows intact.
+            if (!params.requireComplete) {
+              for (const [existingKey, existingState] of this.threadListCache.entries()) {
+                if (
+                  existingState !== pendingState
+                  && existingState.archived === pendingState.archived
+                  && (existingState.backend === undefined || existingState.backend === "codex")
+                  && existingState.threads
+                  && this.isIncompleteThreadList(existingState.threads)
+                  && (existingState.observationSequence ?? 0) < sequence
+                ) {
+                  this.threadListCache.delete(existingKey);
+                }
+              }
+            }
           }
           logDebug("threadListCache:store", {
             archived: normalizedParams.archived === true,
@@ -19934,17 +19952,6 @@ export class DesktopBackendRegistry {
   ): ThreadListCacheHit | undefined {
     const cached = this.threadListCache.get(cacheKey);
     if (cached?.threads && (cached.expiresAt ?? 0) > now) {
-      // Once a newer complete Codex inventory has succeeded, do not keep
-      // hiding recovered Codex threads behind an older incomplete cache entry.
-      const includesCodex = cached.backend === undefined || cached.backend === "codex";
-      const latestCodex = this.latestCompleteCodexInventory.get(cached.archived) ?? 0;
-      if (
-        includesCodex
-        && this.isIncompleteThreadList(cached.threads)
-        && (cached.observationSequence ?? 0) < latestCodex
-      ) {
-        return undefined;
-      }
       return {
         cacheKey,
         expiresInMs: Math.max(0, (cached.expiresAt ?? 0) - now),
