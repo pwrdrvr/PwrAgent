@@ -110,9 +110,19 @@ export function TableCopyMenu(props: TableCopyOptions & {
     };
   }, [position]);
 
+  const settle = (next: CopyStatus): void => {
+    setStatus(next);
+    timer.current = window.setTimeout(() => {
+      setStatus({ kind: "idle" });
+      timer.current = undefined;
+    }, COPIED_MS);
+  };
+
   const copy = async (format: TableCopyFormat): Promise<void> => {
     setPosition(undefined);
     window.clearTimeout(timer.current);
+    // Empty the live regions first, so a repeat copy is a change to announce.
+    setStatus({ kind: "idle" });
     try {
       const table = props.getTable();
       if (format === "csv") {
@@ -138,15 +148,11 @@ export function TableCopyMenu(props: TableCopyOptions & {
       if (!mounted.current) {
         return;
       }
-      setStatus({ kind: "copied", format });
-      timer.current = window.setTimeout(() => {
-        setStatus({ kind: "idle" });
-        timer.current = undefined;
-      }, COPIED_MS);
+      settle({ kind: "copied", format });
     } catch (error) {
       console.error("Failed to copy table", error);
       if (mounted.current) {
-        setStatus({ kind: "failed" });
+        settle({ kind: "failed" });
       }
     }
   };
@@ -180,15 +186,14 @@ export function TableCopyMenu(props: TableCopyOptions & {
           ? <CheckIcon size={13} aria-hidden="true" />
           : <CopyIcon size={13} aria-hidden="true" />}
       </button>
-      {status.kind !== "idle" && typeof document !== "undefined" ? createPortal(
-        <span
-          className="thread-markdown__table-copy-status"
-          role={status.kind === "failed" ? "alert" : "status"}
-        >
-          {status.kind === "failed" ? "Could not copy table" : FORMAT_LABELS[status.format].done}
-        </span>,
-        document.body,
-      ) : null}
+      {/* Live regions announce a change to a region that already exists, so
+          both stay mounted and are empty while idle. */}
+      <span className="thread-markdown__table-copy-status" role="status">
+        {copied ? FORMAT_LABELS[status.format].done : ""}
+      </span>
+      <span className="thread-markdown__table-copy-status" role="alert">
+        {status.kind === "failed" ? "Could not copy table" : ""}
+      </span>
       {position && typeof document !== "undefined" ? createPortal(
         <div
           ref={menu}

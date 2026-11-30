@@ -409,5 +409,16 @@ describe("copying a transcript selection", () => {
 
     expect(copy(container).text).toBe(markdown);
   });
-});
 
+  it("keeps empty rows when serializing a rendered table back to Markdown", () => {
+    const markdown = [
+      "| A | B |",
+      "| --- | ---: |",
+      "|  |  |",
+      "| 1 | 2 |",
+    ].join("\n");
+    const { container } = render(<ThreadMarkdown text={markdown} />);
+
+    expect(serializeTableElementToMarkdown(container.querySelector("table")!)).toBe(markdown);
+  });
+});

@@ -532,12 +532,28 @@ function directTableRows(table: Element): Element[] {
 
 // Serializes a live rendered table through the same clean tree a selection
 // copy builds, so formulas read back as their TeX source and cell controls
-// (the formula Copy button, `aria-hidden` layers) are dropped.
+// (the formula Copy button, `aria-hidden` layers) are dropped. Each cell is
+// cleaned on its own: a selection prunes rows without text, but a table copy
+// keeps every row, empty or image-only.
 export function serializeTableElementToMarkdown(table: Element): string {
   const range = document.createRange();
-  range.selectNode(table);
-  const clean = cloneSelectedNode(table, range);
-  return clean instanceof Element ? tableToMarkdown(clean) : "";
+  range.selectNodeContents(table);
+  const clean = document.createElement("table");
+  for (const row of directTableRows(table)) {
+    const cleanRow = document.createElement("tr");
+    for (const cell of Array.from(row.children)) {
+      const tag = cell.tagName.toLowerCase();
+      if (tag !== "td" && tag !== "th") {
+        continue;
+      }
+      const cleanCell = cloneSelectedNode(cell, range);
+      if (cleanCell) {
+        cleanRow.append(cleanCell);
+      }
+    }
+    clean.append(cleanRow);
+  }
+  return tableToMarkdown(clean);
 }
 
 function tableToMarkdown(table: Element): string {

@@ -3091,6 +3091,52 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
     expect(html).toContain(`<td style="${cell};text-align:center">&quot;quoted&quot;, comma</td>`);
   });
 
+  it("announces each inline table copy through live regions that exist before it", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { container } = render(<ThreadMarkdown text={"| A | B |\n| --- | --- |\n| 1 | 2 |"} />);
+    const status = container.querySelector<HTMLElement>('.thread-markdown__table-copy-status[role="status"]')!;
+    const alert = container.querySelector<HTMLElement>('.thread-markdown__table-copy-status[role="alert"]')!;
+    expect(status).toHaveTextContent("");
+    expect(alert).toHaveTextContent("");
+
+    const trigger = screen.getByRole("button", { name: "Copy table" });
+    const copyAs = async (name: string) => {
+      fireEvent.click(trigger);
+      await act(async () => {
+        fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name }));
+      });
+    };
+
+    await copyAs("Copy as CSV");
+    await waitFor(() => {
+      expect(status).toHaveTextContent("Table copied as CSV");
+    });
+    // A repeat copy empties the region first, so the same text is a change.
+    let emptied = false;
+    const observer = new MutationObserver(() => {
+      if (status.textContent === "") {
+        emptied = true;
+      }
+    });
+    observer.observe(status, { characterData: true, childList: true, subtree: true });
+    await copyAs("Copy as CSV");
+    await waitFor(() => {
+      expect(copyText).toHaveBeenCalledTimes(2);
+      expect(status).toHaveTextContent("Table copied as CSV");
+    });
+    observer.disconnect();
+    expect(emptied).toBe(true);
+
+    copyText.mockRejectedValueOnce(new Error("Clipboard denied"));
+    await copyAs("Copy as Markdown");
+    await waitFor(() => {
+      expect(alert).toHaveTextContent("Could not copy table");
+    });
+    expect(status).toHaveTextContent("");
+    expect(trigger).toHaveAttribute("data-status", "failed");
+    consoleError.mockRestore();
+  });
+
   it("closes the inline table Copy menu on Escape, Tab, and an outside press", async () => {
     render(<ThreadMarkdown text={"| A | B |\n| --- | --- |\n| 1 | 2 |"} />);
     const trigger = screen.getByRole("button", { name: "Copy table" });
