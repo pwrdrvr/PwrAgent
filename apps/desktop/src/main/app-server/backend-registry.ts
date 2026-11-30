@@ -1103,6 +1103,8 @@ function logBackendLifecycleNotification(
 }
 
 const ENVIRONMENT_TIMEOUT_THREAD_LIST_REUSE_WINDOW_MS = 5_000;
+/** A thread read at least this slow is logged, so a slow open can be traced. */
+const SLOW_THREAD_READ_MS = 500;
 let threadListCacheSequence = 0;
 
 function requiresSuccessfulCodexThreadList(callerReason?: string): boolean {
@@ -8568,9 +8570,22 @@ export class DesktopBackendRegistry {
       this.threadArchiveCoordinator.cancelAutomaticArchive(request.backend ?? "codex", request.threadId);
     }
     const read = () => listingDiagnostics.trace("workflow", { query: !request.display || request.display.resource === "transcript" ? "transcript" : "thread-detail" }, () => this.readThreadDisplay(request));
-    return await (request.countsAsActivity === false
+    const startedAt = performance.now();
+    const response = await (request.countsAsActivity === false
       ? withCodexRequestActivity({ countsAsActivity: false }, read)
       : read());
+    const durationMs = Math.round(performance.now() - startedAt);
+    if (durationMs >= SLOW_THREAD_READ_MS) {
+      backendRegistryLog.info("slow thread read", {
+        backend: request.backend ?? "codex",
+        threadId: request.threadId,
+        durationMs,
+        resource: request.display?.resource ?? "data",
+        ...(request.before !== undefined ? { olderPage: true } : {}),
+        entries: response.replay.entries.length,
+      });
+    }
+    return response;
   }
 
   private async readThreadDisplay(request: AppServerReadThreadRequest): Promise<AppServerReadThreadResponse> {
