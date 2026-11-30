@@ -1529,7 +1529,7 @@ jobs:
           if [[ "$UNIT_MODE" == "selected" ]]; then
             pnpm exec node scripts/ci/run-pr-test-impact.mjs unit macos ${{ matrix.lane }}
           else
-            pnpm test --shard=${{ matrix.lane }}/4 --reporter=default --reporter=json --reporter=./scripts/ci/vitest-ci-reporter.mjs --outputFile=.local/ci/macos-unit-results.json
+            pnpm exec vitest run --config vitest.macos-ci.mts --shard=${{ matrix.lane }}/4 --reporter=default --reporter=json --reporter=./scripts/ci/vitest-ci-reporter.mjs --outputFile=.local/ci/macos-unit-results.json
           fi
 
       - name: Verify the unit slice completed
