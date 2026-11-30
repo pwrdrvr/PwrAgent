@@ -30,6 +30,12 @@ export interface ThreadTurnStartHost {
   withMutation<T>(identity: TurnStartIdentity, work: () => Promise<T>): Promise<T>;
   assertUnlocked(identity: TurnStartIdentity): Promise<void>;
   wake(identity: TurnStartIdentity): Promise<void>;
+  /**
+   * Waits while a Git action holds the thread's checkout, which another
+   * thread sharing that checkout may run. Runs last, so nothing else yields
+   * between it and the start.
+   */
+  admitCheckout?(identity: TurnStartIdentity): Promise<void>;
 }
 
 export interface CodexTurnStartPreparationHost<Context> {
@@ -153,6 +159,11 @@ export class ThreadTurnStartLifecycle {
     return this.pending.has(buildThreadIdentityKey(identity.backend, identity.threadId));
   }
 
+  /** Starts in flight for the thread, each nested or concurrent start counted. */
+  pendingCount(identity: TurnStartIdentity): number {
+    return this.pending.get(buildThreadIdentityKey(identity.backend, identity.threadId)) ?? 0;
+  }
+
   async run<T>(identity: TurnStartIdentity, start: () => Promise<T>): Promise<T> {
     this.host.assertAvailable(identity);
     const key = buildThreadIdentityKey(identity.backend, identity.threadId);
@@ -164,6 +175,7 @@ export class ThreadTurnStartLifecycle {
         // A lock can land while admission waits. Read it at the mutation site.
         await this.host.assertUnlocked(identity);
         await this.host.wake(identity);
+        await this.host.admitCheckout?.(identity);
         return await start();
       });
     } finally {

@@ -1418,6 +1418,7 @@ export class DesktopBackendRegistry {
     withMutation: (identity, work) => this.withThreadLifecycleMutation(identity, work),
     assertUnlocked: ({ backend, threadId }) => this.assertThreadNotLocked(backend, threadId),
     wake: (identity) => this.threadArchiveCoordinator.ensureCheckoutAwake(identity),
+    admitCheckout: (identity) => this.threadWorkspaceService.admitTurnCheckout(identity),
   });
   private readonly pendingClaudeCompactions = new Set<string>();
   private readonly transcriptRepairs = new Map<string, Promise<void>>();
@@ -2596,6 +2597,7 @@ export class DesktopBackendRegistry {
       threadHasActiveCodexReviewTurn: (...args: Parameters<typeof this.threadHasActiveCodexReviewTurn>) => this.threadHasActiveCodexReviewTurn(...args),
       threadHasActiveTurn: (...args: Parameters<typeof this.threadHasActiveTurn>) => this.threadHasActiveTurn(...args),
       threadHasBlockingWorkspaceMove: (...args: Parameters<ThreadWorkspaceService["threadHasBlockingWorkspaceMove"]>) => this.threadWorkspaceService.threadHasBlockingWorkspaceMove(...args),
+      threadCheckoutReserved: (...args: Parameters<ThreadWorkspaceService["threadCheckoutReserved"]>) => this.threadWorkspaceService.threadCheckoutReserved(...args),
       get threadInfoStore() { return current().threadInfoStore; },
       get threadInspectionHandler() { return current().threadInspectionHandler; },
       get threadLifecycleLocks() { return current().threadLifecycleLocks; },

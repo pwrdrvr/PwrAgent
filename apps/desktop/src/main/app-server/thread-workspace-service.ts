@@ -28,6 +28,7 @@ import {
 import { createHash, randomUUID } from "node:crypto";
 import { realpath, stat } from "node:fs/promises";
 import path from "node:path";
+import { resolveThreadCheckoutIdentity } from "./thread-checkout-identity";
 import {
   type AcpBackendId,
   type AppServerPendingRequestNotification,
@@ -151,6 +152,7 @@ import {
 import { executionModeSettings } from "./execution-mode-settings";
 import {
   buildPendingRequestKey,
+  parseActiveTurnKey,
 } from "./thread-turn-keys";
 import {
   HANDOFF_CWD_TRUST_APPROVE_LABEL,
@@ -189,7 +191,12 @@ const backendRegistryLog = getMainLogger("pwragent:backend-registry");
 export interface ThreadWorkspaceServiceDependencies {
   readonly threadArchiveCoordinator: ThreadArchiveCoordinator;
   readonly gitWorkspaceHandoffService: GitWorkspaceHandoffService;
+  /** Maps a thread's folder to its checkout's key; tests stand in for the file system. */
+  readonly resolveCheckoutIdentity?: (cwd: string) => Promise<string>;
 }
+
+const THREAD_GIT_BUSY_MESSAGE = "Wait for the current turn to finish, then try again.";
+const THREAD_GIT_CHECKOUT_BUSY_MESSAGE = "Another thread is using this checkout. Wait for it to finish, then try again.";
 
 /**
  * Registry-owned state and operations the workspace service reads. The
@@ -313,7 +320,28 @@ export class ThreadWorkspaceService {
     this.host = host;
     this.threadArchiveCoordinator = dependencies.threadArchiveCoordinator;
     this.gitWorkspaceHandoffService = dependencies.gitWorkspaceHandoffService;
+    this.resolveCheckoutIdentity = dependencies.resolveCheckoutIdentity ?? resolveThreadCheckoutIdentity;
   }
+
+  private readonly resolveCheckoutIdentity: (cwd: string) => Promise<string>;
+  /**
+   * Checkouts a Git action holds, by checkout key. Threads in local work
+   * mode share one checkout, so the hold covers every thread in it.
+   */
+  private readonly checkoutReservations = new Map<string, { released: Promise<void> }>();
+  /** The checkout each thread last resolved to, for queue admission while a Git action runs. */
+  private readonly threadCheckouts = new Map<string, {
+    backend: AppServerBackendKind;
+    threadId: string;
+    checkout: string;
+  }>();
+  /**
+   * Threads that have started a turn through admission, so a Git action can
+   * find the ones still starting or running. Pruned once idle.
+   */
+  private readonly admittedTurnThreads = new Map<string, { backend: AppServerBackendKind; threadId: string }>();
+  /** Turn starts waiting for a Git action to release their checkout, by thread key. */
+  private readonly checkoutWaiters = new Map<string, number>();
 
   turnEventObserver(): TurnEventObserver {
     return {
@@ -464,20 +492,18 @@ export class ThreadWorkspaceService {
   }
 
   /**
-   * Runs Git work in a thread's primary checkout while no turn can start in
-   * the thread: the workspace reservation blocks admission until `work`
-   * settles. Refuses while a turn runs, a start or queued dispatch is in
-   * flight, the thread is locked, or it is moving workspaces.
+   * Runs Git work in a thread's primary checkout while no turn runs or can
+   * start there, in this thread or any other thread sharing the checkout:
+   * the thread's workspace reservation and a reservation of the checkout
+   * itself block admission until `work` settles. Refuses while a turn runs,
+   * a start or queued dispatch is in flight, or another Git action runs in
+   * the checkout, and while the thread is locked or moving workspaces.
    */
   async withIdleThreadCheckout<T>(
     request: { backend: AppServerBackendKind; threadId: string },
     work: (cwd: string) => Promise<T>,
   ): Promise<T | ThreadGitActionRefusal> {
-    const busy: ThreadGitActionRefusal = {
-      ok: false,
-      reason: "busy",
-      message: "Wait for the current turn to finish, then try again.",
-    };
+    const busy: ThreadGitActionRefusal = { ok: false, reason: "busy", message: THREAD_GIT_BUSY_MESSAGE };
     const key = buildThreadIdentityKey(request.backend, request.threadId);
     if (this.workspaceMutations.has(key) || this.threadHasBlockingWorkspaceMove(request)) {
       return { ok: false, reason: "locked", message: "This thread is moving workspaces." };
@@ -496,8 +522,141 @@ export class ThreadWorkspaceService {
       if (!cwd) {
         return { ok: false, reason: "no_checkout", message: THREAD_GIT_NO_CHECKOUT_MESSAGE };
       }
-      return await work(cwd);
+      // Resolved each time, never cached: `git init` above a folder, a new
+      // worktree, or a retargeted symlink changes which checkout it is in.
+      const checkout = await this.resolveCheckoutIdentity(cwd);
+      this.threadCheckouts.set(key, { ...request, checkout });
+      if (this.checkoutReservations.has(checkout)) {
+        return { ok: false, reason: "busy", message: THREAD_GIT_CHECKOUT_BUSY_MESSAGE };
+      }
+      // Reserve before looking for turns: a start that arrives from here on
+      // waits at admission, and every start before it is still busy below.
+      const released = Promise.withResolvers<void>();
+      this.checkoutReservations.set(checkout, { released: released.promise });
+      try {
+        const occupant = await this.checkoutOccupant(checkout);
+        if (occupant === key) return busy;
+        if (occupant) return { ok: false, reason: "busy", message: THREAD_GIT_CHECKOUT_BUSY_MESSAGE };
+        return await work(cwd);
+      } finally {
+        this.checkoutReservations.delete(checkout);
+        released.resolve();
+        // Queued sends in the other threads sharing the checkout waited on it.
+        for (const [threadKey, entry] of this.threadCheckouts) {
+          if (threadKey !== key && entry.checkout === checkout) threadTurnQueue.scheduleThreadDrain(entry);
+        }
+      }
     });
+  }
+
+  /**
+   * Admits a turn start against the thread's checkout. While no Git action
+   * holds any checkout it records the thread and returns without yielding,
+   * so ordinary starts keep their ordering against queued dispatch. While
+   * one does, it resolves the thread's checkout and waits for that
+   * checkout's release. The caller starts the turn without yielding to a
+   * reservation in between.
+   *
+   * It reads only what this owner already knows of the thread: a provider
+   * listing here would observe runtime status and start queued work in the
+   * middle of a start. A thread neither started nor listed by this process
+   * starts without waiting.
+   */
+  async admitTurnCheckout(identity: { backend: AppServerBackendKind; threadId: string }): Promise<void> {
+    const key = buildThreadIdentityKey(identity.backend, identity.threadId);
+    this.admittedTurnThreads.set(key, { backend: identity.backend, threadId: identity.threadId });
+    if (this.checkoutReservations.size === 0) return;
+    const checkout = await this.knownThreadCheckout(identity);
+    if (checkout === undefined) return;
+    this.checkoutWaiters.set(key, (this.checkoutWaiters.get(key) ?? 0) + 1);
+    try {
+      for (let reservation = this.checkoutReservations.get(checkout); reservation;
+        reservation = this.checkoutReservations.get(checkout)) {
+        await reservation.released;
+      }
+    } finally {
+      const remaining = (this.checkoutWaiters.get(key) ?? 1) - 1;
+      if (remaining) this.checkoutWaiters.set(key, remaining);
+      else this.checkoutWaiters.delete(key);
+    }
+  }
+
+  /** The checkout of a thread this owner has started or listed, without asking the provider. */
+  private async knownThreadCheckout(identity: { backend: AppServerBackendKind; threadId: string }): Promise<string | undefined> {
+    const key = buildThreadIdentityKey(identity.backend, identity.threadId);
+    const host = this.host();
+    const thread = host.pendingStartedThreads.get(key) ?? host.threadInfoStore.getSummary(identity);
+    let cwd: string | undefined;
+    try {
+      const overlay = await this.context.stores.threads.getThreadOverlayState(identity);
+      cwd = resolveThreadWorkspaceCwd(thread, overlay?.extraLinkedDirectories ?? [])?.trim() || undefined;
+    } catch (error) {
+      backendRegistryLog.warn("could not resolve a turn's checkout for Git reservations", {
+        ...identity,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+    if (!cwd) {
+      this.threadCheckouts.delete(key);
+      return undefined;
+    }
+    const checkout = await this.resolveCheckoutIdentity(cwd);
+    this.threadCheckouts.set(key, { backend: identity.backend, threadId: identity.threadId, checkout });
+    return checkout;
+  }
+
+  /**
+   * The key of a thread whose turn runs, starts or dispatches in `checkout`:
+   * threads admitted here, and threads with a turn this owner registered or
+   * the provider reports, which covers turns that never passed admission.
+   * A start waiting for this checkout's release is not running.
+   */
+  private async checkoutOccupant(checkout: string): Promise<string | undefined> {
+    const host = this.host();
+    const candidates = new Map(this.admittedTurnThreads);
+    for (const turnKey of this.context.turnState.registeredTurnKeys()) {
+      const turn = parseActiveTurnKey(turnKey);
+      if (turn) candidates.set(buildThreadIdentityKey(turn.backend, turn.threadId), { backend: turn.backend, threadId: turn.threadId });
+    }
+    for (const threadId of this.context.turnState.providerActiveThreadIds()) {
+      candidates.set(buildThreadIdentityKey("codex", threadId), { backend: "codex", threadId });
+    }
+    for (const [threadKey, identity] of candidates) {
+      const busy = host.threadHasActiveTurn(identity.threadId, identity.backend)
+        || host.threadStarts.hasPending(identity)
+        || host.threadTurnQueue.hasDispatchInFlight(identity);
+      if (!busy) {
+        this.admittedTurnThreads.delete(threadKey);
+        continue;
+      }
+      // Waiters are counted per start: a thread whose turn runs, or with
+      // another start past admission, still occupies its checkout.
+      const waiting = this.checkoutWaiters.get(threadKey) ?? 0;
+      if (waiting > 0 && !host.threadHasActiveTurn(identity.threadId, identity.backend)
+        && waiting >= host.threadStarts.pendingCount(identity)) continue;
+      if (await this.busyThreadCheckout(identity) === checkout) return threadKey;
+    }
+    return undefined;
+  }
+
+  /**
+   * A busy thread's checkout for a Git action's scan. A thread the owner has
+   * not listed yet falls back to the provider lookup the action's own thread
+   * uses; unlike a turn start, a Git action can wait for a listing.
+   */
+  private async busyThreadCheckout(identity: { backend: AppServerBackendKind; threadId: string }): Promise<string | undefined> {
+    const known = await this.knownThreadCheckout(identity);
+    if (known !== undefined) return known;
+    try {
+      const cwd = await this.resolveThreadPrimaryCheckout(identity);
+      return cwd ? await this.resolveCheckoutIdentity(cwd) : undefined;
+    } catch (error) {
+      backendRegistryLog.warn("could not resolve a busy thread's checkout for a Git action", {
+        ...identity,
+        error: error instanceof Error ? error.message : String(error),
+      });
+      return undefined;
+    }
   }
 
   /** The directory a thread's turns run in, from the owner's own record. */
@@ -532,6 +691,8 @@ export class ThreadWorkspaceService {
       return await this.threadArchiveCoordinator.withThreadLifecycleMutation(request, work);
     } finally {
       this.workspaceMutations.delete(key);
+      // A move can leave the checkout; the next lookup records the new one.
+      this.threadCheckouts.delete(key);
       threadTurnQueue.scheduleThreadDrain(request);
     }
   }
@@ -2084,6 +2245,21 @@ export class ThreadWorkspaceService {
         turnId,
       });
     }
+  }
+
+  /**
+   * Whether a Git action, whichever thread runs it, holds the checkout this
+   * thread last resolved to. The turn queue holds the thread's sends while
+   * it does and drains them at release; it is not a refusal, so wakes that
+   * read a refusal as busy are not stranded waiting for this thread's own
+   * idle event.
+   */
+  threadCheckoutReserved(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): boolean {
+    const checkout = this.threadCheckouts.get(buildThreadIdentityKey(params.backend, params.threadId))?.checkout;
+    return checkout !== undefined && this.checkoutReservations.has(checkout);
   }
 
   threadHasBlockingWorkspaceMove(params: {
