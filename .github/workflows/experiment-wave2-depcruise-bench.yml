@@ -1,0 +1,62 @@
+name: Experiment - Wave 2 Depcruise & Lint Paired A/B
+
+on:
+  push:
+    branches:
+      - experiment/ci-wave2-depcruise-bench
+
+permissions:
+  contents: read
+
+jobs:
+  paired-ab:
+    name: Paired A/B (${{ matrix.order }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [baseline-first, candidate-first]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        timeout-minutes: 10
+
+      - name: Install Node.js and dependencies
+        id: toolchain
+        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        timeout-minutes: 10
+        with:
+          node-version: "^24.22.1"
+          cache-electron: "true"
+
+      - name: Resolve model request benchmark runtime directory
+        id: model-runtime-path
+        shell: bash
+        run: |
+          runtime="$(node -p 'require("node:os").tmpdir()')/pwragent-model-bench-v1"
+          mkdir -p "$runtime"
+          printf 'directory=%s\n' "$runtime" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached model request benchmark runtimes
+        id: model-runtimes-cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ steps.model-runtime-path.outputs.directory }}
+          key: model-bench-v1-linux-x64-codex0.169.0-qwen0.26.1-gemini0.70.0-kimi2.1.0-grok1.0.92-agy1.5.16
+
+      - name: Run paired same-runner A/B benchmark
+        env:
+          ORDER: ${{ matrix.order }}
+          OUT_ROOT: .local/ci/bench-out
+          MODEL_RUNTIME_DIR: ${{ steps.model-runtime-path.outputs.directory }}
+          RUN_MODEL_REQUEST: ${{ steps.model-runtimes-cache.outputs.cache-hit == 'true' && 'true' || 'false' }}
+        run: node .github/experiments/wave2-depcruise/run-bench.mjs
+
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: wave2-depcruise-bench-${{ matrix.order }}
+          path: .local/ci/bench-out/
+          retention-days: 7
