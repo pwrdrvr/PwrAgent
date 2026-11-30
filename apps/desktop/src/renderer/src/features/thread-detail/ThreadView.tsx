@@ -3215,7 +3215,6 @@ export function ThreadView(props: ThreadViewProps) {
           onComposerInsertRequestHandled: props.onComposerInsertRequestHandled,
           onReviewStarted: handleReviewStarted,
           workspaceActionsBlocked: props.workspaceActionsBlocked,
-          onEditEnvironments: props.onEditEnvironments,
           autoCompaction: props.autoCompaction,
           contextWindow: props.contextWindow,
           onActiveTurnIdChange: props.onActiveTurnIdChange,
@@ -3384,6 +3383,7 @@ export function ThreadView(props: ThreadViewProps) {
         providerCommands={props.providerCommands ?? []}
         skills={props.skills}
         threads={props.threads}
+        onEditEnvironments={props.onEditEnvironments}
         {...composerModeProps}
       />}
     </div>
