@@ -616,8 +616,9 @@ export class AcpAgentClient {
    */
   private readonly idleClosedSessions = new Map<string, AcpIdleClosedSession>();
   /**
-   * The session/load or resume each session is waiting on. Overlapping
-   * callers wait for it instead of replaying the transcript a second time.
+   * The session/load or resume each session is waiting on, including an
+   * idle-closed session's reopen with transcript replay. Overlapping callers
+   * wait for it instead of replaying the transcript a second time.
    */
   private readonly sessionLoadsInFlight = new Map<string, Promise<unknown>>();
   /**
@@ -2412,12 +2413,17 @@ export class AcpAgentClient {
     if (this.idleClosedSessions.has(metadata.sessionId)) {
       this.options.store.upsertSession(metadata);
       if (options.suppressTranscriptReplay === false) {
-        await this.loadWithReplayOverlay(metadata, async (hydratedMetadata) => {
-          await this.reopenIdleClosedSession(metadata.sessionId, {
-            ...options,
-            metadata: hydratedMetadata,
-          });
-        });
+        // This reopen replays into a fresh normalizer, so readers wait for it
+        // like any other load.
+        await this.trackSessionLoad(
+          metadata.sessionId,
+          this.loadWithReplayOverlay(metadata, async (hydratedMetadata) => {
+            await this.reopenIdleClosedSession(metadata.sessionId, {
+              ...options,
+              metadata: hydratedMetadata,
+            });
+          }),
+        );
       } else {
         await this.reopenIdleClosedSession(metadata.sessionId, {
           ...options,
@@ -2441,17 +2447,23 @@ export class AcpAgentClient {
     if (!canReloadOrResume) {
       return undefined;
     }
-    const load = options.suppressTranscriptReplay === true
-      ? this.loadSessionFromAgent(metadata, options)
-      : this.loadWithReplayOverlay(metadata, async (hydratedMetadata) => {
-          return await this.loadSessionFromAgent(hydratedMetadata, options);
-        });
-    this.sessionLoadsInFlight.set(metadata.sessionId, load);
+    return await this.trackSessionLoad(
+      metadata.sessionId,
+      options.suppressTranscriptReplay === true
+        ? this.loadSessionFromAgent(metadata, options)
+        : this.loadWithReplayOverlay(metadata, async (hydratedMetadata) => {
+            return await this.loadSessionFromAgent(hydratedMetadata, options);
+          }),
+    );
+  }
+
+  private async trackSessionLoad<T>(sessionId: string, load: Promise<T>): Promise<T> {
+    this.sessionLoadsInFlight.set(sessionId, load);
     try {
       return await load;
     } finally {
-      if (this.sessionLoadsInFlight.get(metadata.sessionId) === load) {
-        this.sessionLoadsInFlight.delete(metadata.sessionId);
+      if (this.sessionLoadsInFlight.get(sessionId) === load) {
+        this.sessionLoadsInFlight.delete(sessionId);
       }
     }
   }

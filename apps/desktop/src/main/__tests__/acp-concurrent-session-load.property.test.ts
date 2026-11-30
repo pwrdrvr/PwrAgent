@@ -20,8 +20,17 @@ import { createAcpAgentStoreMock, createAcpSessionStoreMock } from "./helpers/ba
 
 type Turn = { user: string; assistant: string[] };
 type Operation =
-  | { kind: "reads"; count: number }
-  | { kind: "readAndEnsure" };
+  /**
+   * Overlapping reads. Each read after the first starts `stagger` more
+   * event-loop yields later, so it can arrive while the first one's load is
+   * replaying the transcript.
+   */
+  | { kind: "reads"; count: number; stagger?: number }
+  | { kind: "readAndEnsure" }
+  /** The owner's idle sweep releases the session (`closeIdleSessions`). */
+  | { kind: "idleClose" }
+  /** A turn start resumes the session; session/resume replays nothing. */
+  | { kind: "resume" };
 type Scenario = {
   backendId: "acp:gemini" | "acp:antigravity";
   transcript: Turn[];
@@ -40,10 +49,16 @@ const scenario: fc.Arbitrary<Scenario> = fc.record({
   yieldsPerUpdate: fc.integer({ min: 0, max: 2 }),
   operations: fc.array(
     fc.oneof(
-      fc.record({ kind: fc.constant("reads" as const), count: fc.integer({ min: 1, max: 3 }) }),
+      fc.record({
+        kind: fc.constant("reads" as const),
+        count: fc.integer({ min: 1, max: 3 }),
+        stagger: fc.integer({ min: 0, max: 8 }),
+      }),
       fc.constant({ kind: "readAndEnsure" as const }),
+      fc.constant({ kind: "idleClose" as const }),
+      fc.constant({ kind: "resume" as const }),
     ),
-    { minLength: 1, maxLength: 3 },
+    { minLength: 1, maxLength: 6 },
   ),
 });
 
@@ -94,11 +109,15 @@ async function replay({ backendId, transcript, yieldsPerUpdate, operations }: Sc
     updatedAt: 1000,
   };
   const transport = new FakeAcpAgentTransport({
-    initialize: { protocolVersion: 1, agentCapabilities: { loadSession: true } },
+    initialize: {
+      protocolVersion: 1,
+      agentCapabilities: { loadSession: true, sessionCapabilities: { close: {}, resume: {} } },
+    },
   });
   let sessionLoads = 0;
   const baseRequest = transport.request.bind(transport);
   transport.request = async (method, params, timeoutMs) => {
+    if (method === "session/close" || method === "session/resume") return {};
     if (method !== "session/load") return await baseRequest(method, params, timeoutMs);
     sessionLoads += 1;
     let timestamp = 1_800_000_000_000;
@@ -136,27 +155,74 @@ async function replay({ backendId, transcript, yieldsPerUpdate, operations }: Sc
   const shape = (messages: Array<{ role: string; text: string }>) =>
     messages.map((message) => `${message.role}:${message.text}`);
 
+  // What the client holds for the session: nothing yet, an empty transcript
+  // (a resume replays nothing, and this fixture has no local history), or the
+  // provider's full transcript.
+  let memory: "cold" | "empty" | "full" = "cold";
+  // Whether the agent has the session open; an idle close releases it.
+  let open = false;
+
   try {
     for (const [step, operation] of operations.entries()) {
+      const client = await adapter.getClientForSession(backendId, sessionId);
+      if (operation.kind === "idleClose") {
+        const released = await client.closeIdleSessions!({ idleMs: 0 });
+        if (released.includes(sessionId)) open = false;
+        continue;
+      }
+      if (operation.kind === "resume") {
+        await client.resumeSession!(adapter.getSession(backendId, sessionId)!);
+        if (memory === "cold") memory = "empty";
+        open = true;
+        continue;
+      }
+      const loadsBefore = sessionLoads;
       const reads = operation.kind === "reads" ? operation.count : 1;
+      const stagger = operation.kind === "reads" ? operation.stagger ?? 0 : 0;
       const pending: Array<Promise<string[] | undefined>> = Array.from(
         { length: reads },
-        async () => shape((await adapter.readReplay(backendId, sessionId)).messages),
+        async (_, index) => {
+          await yieldTimes(index * stagger);
+          return shape((await adapter.readReplay(backendId, sessionId)).messages);
+        },
       );
       if (operation.kind === "readAndEnsure") {
         pending.push((async () => {
-          const client = await adapter.getClientForSession(backendId, sessionId);
           await client.ensureSession(adapter.getSession(backendId, sessionId)!);
           return undefined;
         })());
       }
       const results = (await Promise.all(pending)).filter((result) => result !== undefined);
-      expect({ step, operation, results, sessionLoads }).toEqual({
+      const loads = sessionLoads - loadsBefore;
+      const ensures = operation.kind === "readAndEnsure";
+      // Out of scope here: a session open with nothing in memory reads as
+      // empty, because the read's load sees the session loaded and skips the
+      // replay. A resume before anything read it (with no local history)
+      // leaves that state, and so does an ensure's suppressed reload of an
+      // idle-closed session when it finishes before the read's load starts.
+      const emptyAllowed = memory === "empty" && (open || ensures);
+      // Permitted provider loads for this step, from the model's state.
+      const permittedLoads = memory === "cold" ? [1]
+        : open ? [0]
+        : memory === "full" ? [ensures ? 1 : 0]
+        // An idle-closed session with nothing in memory reloads with replay.
+        // An ensure that wins the race reloads suppressed first, and the read
+        // then reloads unsuppressed (see `reopenIdleClosedSession`).
+        : ensures ? [1, 2] : [1];
+      expect({
         step,
         operation,
-        results: results.map(() => expected),
-        sessionLoads: 1,
+        results,
+        loadsPermitted: permittedLoads.includes(loads),
+      }).toEqual({
+        step,
+        operation,
+        results: results.map((result) => emptyAllowed && result.length === 0 ? [] : expected),
+        loadsPermitted: true,
       });
+      // A read served from memory leaves an idle-closed session closed.
+      if (memory !== "full" || ensures) open = true;
+      if (results.some((result) => result.length > 0)) memory = "full";
     }
   } finally {
     await adapter.close();
@@ -199,6 +265,24 @@ describe("ACP session load under overlapping reads", () => {
       ],
       yieldsPerUpdate: 0,
       operations: [{ kind: "readAndEnsure" }],
+    });
+  });
+
+  // Shrunk counterexample: a resumed session held nothing in memory when the
+  // idle sweep closed it, so the first read reopened it with transcript
+  // replay into a fresh normalizer. That reopen was not a tracked load, so a
+  // second read one yield later skipped the wait and returned the user
+  // message without the assistant's reply.
+  it("waits for an idle-closed session's replaying reopen before reading", async () => {
+    await replay({
+      backendId: "acp:gemini",
+      transcript: [{ user: "a", assistant: ["a"] }],
+      yieldsPerUpdate: 1,
+      operations: [
+        { kind: "resume" },
+        { kind: "idleClose" },
+        { kind: "reads", count: 2, stagger: 1 },
+      ],
     });
   });
 
