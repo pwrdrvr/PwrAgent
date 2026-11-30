@@ -35,6 +35,7 @@ export function registerAntigravitySetupIpc(options: {
    * API-billing probes and re-enable the automated-invocation restriction.
    */
   onSignInCompleted?: (verifiedCommand: string) => void | Promise<void>;
+  onVerifiedSignIn?: () => void;
   /**
    * Skip the release check. Unpackaged E2E runs set this so a capture never
    * depends on what Google happens to publish, the same rule as the Grok
@@ -114,6 +115,7 @@ export function registerAntigravitySetupIpc(options: {
     try {
       current.expiresAt = Date.now() + ANTIGRAVITY_SIGN_IN_TIMEOUT_MS;
       current.attempt = signIn.start(launch);
+      void current.attempt.completed.then(() => options.onVerifiedSignIn?.()).catch(() => undefined);
       await current.attempt.ready;
       return { ok: true, expiresAt: current.expiresAt };
     } catch (error) {

@@ -160,6 +160,49 @@ selected native mode atomically.
 Raw captures are under the ignored
 `apps/desktop/.local/protocol-captures/antigravity-full-access/`.
 
+### Antigravity sessions in one plain process
+
+The November 30, 2026 macOS probes used Antigravity 1.5.19 as plain
+`agy acp`, without `--process-per-session`, with a disposable
+`--app_data_dir` (agy resolves it under `~/.gemini` and rejects an absolute
+path) and a loopback HTTP MCP server with one URL per session. The
+`initialize` reply omitted `agentCapabilities.mcpCapabilities.http`.
+
+| Check | Result |
+| --- | --- |
+| `session/new` naming an HTTP MCP server | agy sent `initialize`, `notifications/initialized` and `tools/list` to it. No worker process started. |
+| Model calls the tool | Each session called its own server's tool and replied with that server's marker. |
+| Two sessions prompted at once | Both turns completed. The held 6 s tool calls overlapped by 5.4 s, and no update carried the other session's marker. |
+| `session/close`, then `session/load` with a new URL in the same process | Load answered in 5 ms. The next tool call used the new URL. |
+| `session/close`, then `session/load` in a second, Full Access process | The tool call used that process's URL with no permission request. The first process sent no further updates for the session. |
+| Ending stdin | Both processes exited within 10 ms and left no children. |
+
+Earlier probes of Antigravity 1.5.20 loaded a second, different session into
+a running process. It took 906–925 ms with `--process-per-session`, because
+each new worker first fetched account and model data, and 231–269 ms in plain
+mode.
+
+agy keeps one MCP client per distinct server URL and headers for the life
+of the process. A reload with the same URL and headers reused the client's
+MCP session. `session/close` does not drop the session's MCP client. Each
+prompt on any session sent two `notifications/roots/list_changed` to every
+retained client, including those of closed sessions. After one 404 reply
+agy dropped that client and sent it nothing more.
+
+Plain mode does not isolate workspace context. In the CI model request
+benchmark (`model-request-size.test.ts`, workspace isolation case), three
+sessions with different `cwd`s ran in one plain process. Each first request
+carried the other workspaces' `AGENTS.md` rule markers and skill markers. With
+`--process-per-session` each worker sees only its own workspace (#4689).
+PwrAgent therefore keeps `--process-per-session`. It shares the front process
+instead: sessions with the same access mode and setup variables use one front,
+and each session keeps its own worker. A front with setup variables stops once
+no session is open there and no session routed there has work, including
+after an idle close.
+
+The probe and raw captures are under the ignored
+`apps/desktop/.local/protocol-captures/antigravity-plain-process/`.
+
 ### Antigravity primary workspace on reload
 
 The November 24, 2026 macOS probe used Antigravity 1.5.16 with
@@ -311,10 +354,15 @@ The November 24, 2026 macOS captures of Antigravity (`agy acp --process-per-sess
 | `plan` | Sent `session/request_permission` (`kind: "execute"`, `run_command`). |
 | `auto` | Completed both commands with 0 permission requests. |
 
-Operator-requested managed reviews select native `auto` on the normal process
-and fall back through `acpSessionStartMode` if a session does not list it.
-Agent-requested reviews must confirm the caller's mode before sending a prompt.
-An Antigravity reviewer for another provider's agent starts in Default.
+Every managed review, whether the operator or an agent requested it, selects
+native `auto` on the normal process and falls back through
+`acpSessionStartMode` if a session does not list it. A review declines every
+permission request, so in `default` or `plan` it could not run Git at all.
+`auto` with every request declined matches a Codex review, which pins its
+approval policy to never inside the sandbox. A reviewer whose session falls
+back below `auto` is told that shell commands are unavailable. An
+agent-requested review gets Full Access only when the calling agent held
+confirmed Full Access when it called `start_review`.
 The hidden session's applied mode stays local to that session.
 
 Raw captures are under the ignored

@@ -398,18 +398,54 @@ export function bootstrapProvisionProfileName(
 }
 
 /**
- * Opens the new profile's window, then quits this bootstrap instance once
- * that window reports it is alive. Leaving the bootstrap open on a timeout
- * keeps a window on screen if the new one never comes up.
+ * Transitions the bootstrap instance into the newly created profile.
  *
- * Resolves `true` once this instance has asked to quit, so the caller
- * leaves the page up for the moment before the window closes.
+ * Prefers in-process graduation (`activateGraduatedBootstrapProfile`), which
+ * swaps `.bootstrap/` out for `targetProfile` inside the same Electron process
+ * and reloads the window directly into the active profile — eliminating the
+ * cross-process relaunch tax, the blind post-heartbeat sleep, and the dev-mode
+ * quit. If another live instance already owns `targetProfile`, main focuses it
+ * and this bootstrap instance quits immediately.
+ *
+ * Falls back to cross-process launch + renderer-ready heartbeat handoff when
+ * `activateGraduatedBootstrapProfile` is unavailable. Leaving the bootstrap
+ * open on a timeout keeps a window on screen if the new one never comes up.
+ *
+ * Resolves `true` once this instance is reloading or quitting, so the caller
+ * leaves the page up for the moment before reload/close.
  */
 async function openProfileAndQuitBootstrap(
   api: DesktopApi,
   targetProfile: string,
   inBootstrapMode: boolean,
 ): Promise<boolean> {
+  if (inBootstrapMode && api.activateGraduatedBootstrapProfile) {
+    try {
+      const result = await api.activateGraduatedBootstrapProfile({
+        profile: targetProfile,
+      });
+      if (result.status === "activated") {
+        return true;
+      }
+      if (result.status === "focused-existing") {
+        if (!api.quitApp) return false;
+        try {
+          await api.quitApp();
+          return true;
+        } catch (caught) {
+          console.warn("Get started: quitApp after focusing existing profile failed", caught);
+          return false;
+        }
+      }
+      return false;
+    } catch (caught) {
+      console.warn(
+        `Get started: in-process graduation for "${targetProfile}" failed; falling back`,
+        caught,
+      );
+    }
+  }
+
   if (!api.openPwrAgentProfile) return false;
   // Messaging adapters hold exclusive upstream connections; release them
   // before another process opens the same profile.
@@ -421,8 +457,7 @@ async function openProfileAndQuitBootstrap(
     }
   }
   // Dev mode cannot open a second Electron instance against electron-vite's
-  // single dev server. The profile is set up and is now the default, so
-  // exit and let the next `pnpm dev` open it.
+  // single dev server when in-process graduation isn't available.
   if (import.meta.env.DEV && inBootstrapMode) {
     console.info(
       `Get started: profile "${targetProfile}" is ready. Dev mode can't open a second app `
@@ -446,7 +481,11 @@ async function openProfileAndQuitBootstrap(
   if (!inBootstrapMode) return false;
   if (api.waitForProfileAlive) {
     try {
-      const result = await api.waitForProfileAlive({ profile: targetProfile, timeoutMs: 10_000 });
+      const result = await api.waitForProfileAlive({
+        profile: targetProfile,
+        timeoutMs: 10_000,
+        waitForRendererReady: true,
+      });
       if (!result.alive) {
         console.warn(`Get started: "${targetProfile}" didn't report alive in time; keeping this window open`);
         return false;
@@ -456,9 +495,6 @@ async function openProfileAndQuitBootstrap(
       return false;
     }
   }
-  // The new window still has to fetch and paint its renderer after its
-  // heartbeat appears. In dev that comes from Vite, which quits with us.
-  await new Promise((resolve) => setTimeout(resolve, 2_000));
   if (!api.quitApp) return false;
   try {
     await api.quitApp();
@@ -2309,9 +2345,14 @@ function useGetStartedProjects(params: {
 /** Start in an existing profile registers the checked folders here. */
 async function registerCheckedProjects(api: DesktopApi | undefined, paths: readonly string[]): Promise<void> {
   if (!api?.registerDirectoryFromDisk) return;
-  for (const folder of paths) {
+  const baseRegisteredAt = Date.now();
+  for (let index = 0; index < paths.length; index += 1) {
+    const folder = paths[index]!;
     try {
-      const result = await api.registerDirectoryFromDisk({ path: folder });
+      const result = await api.registerDirectoryFromDisk({
+        path: folder,
+        registeredAt: Math.max(1, baseRegisteredAt - index),
+      });
       if (!result.ok) console.warn(`Get started: couldn't add ${folder}: ${result.message}`);
     } catch (caught) {
       console.warn(`Get started: couldn't add ${folder}`, caught);

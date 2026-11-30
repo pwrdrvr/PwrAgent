@@ -76,6 +76,10 @@ export function getExistingRuntimeLeaseManager(): RuntimeLeaseManager | null {
   return manager;
 }
 
+export function disposeRuntimeLeaseManager(): void {
+  manager = null;
+}
+
 export function setRuntimeLeaseManagerForTests(
   next: RuntimeLeaseManager | null,
 ): void {

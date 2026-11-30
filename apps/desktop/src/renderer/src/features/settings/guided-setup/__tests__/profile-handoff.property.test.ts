@@ -1,19 +1,35 @@
 import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import {
-  POST_ALIVE_GRACE_MS,
   openCreatedProfile,
   type ProfileHandoffApi,
 } from "../profile-handoff";
 
 type AliveBehavior = "alive" | "not-alive" | "throws" | "missing";
+type ActivationBehavior =
+  | "activated"
+  | "focused-existing"
+  | "not-bootstrap-mode"
+  | "throws"
+  | "missing";
 
 function makeApi(params: {
+  activation?: ActivationBehavior;
   alive: AliveBehavior;
   openThrows: boolean;
 }) {
   const calls: string[] = [];
+  const activation = params.activation ?? "missing";
   const api: ProfileHandoffApi = {
+    ...(activation === "missing"
+      ? {}
+      : {
+          activateGraduatedBootstrapProfile: vi.fn(async () => {
+            calls.push("activate");
+            if (activation === "throws") throw new Error("graduation failed");
+            return { profile: "work", status: activation };
+          }),
+        }),
     openPwrAgentProfile: vi.fn(async () => {
       calls.push("open");
       if (params.openThrows) throw new Error("spawn failed");
@@ -31,7 +47,12 @@ function makeApi(params: {
           waitForProfileAlive: vi.fn(async () => {
             calls.push("wait");
             if (params.alive === "throws") throw new Error("no marker");
-            return { alive: params.alive === "alive" } as never;
+            return {
+              profile: "work",
+              alive: params.alive === "alive",
+              rendererReady: params.alive === "alive",
+              waitedMs: 12,
+            };
           }),
         }),
   };
@@ -39,20 +60,70 @@ function makeApi(params: {
 }
 
 describe("opening a created profile", () => {
-  it("quits the bootstrap window only after the new one reports ready", async () => {
+  it("graduates in-process without quitting or spawning in both dev and packaged builds", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.constantFrom<ActivationBehavior>(
+          "activated",
+          "focused-existing",
+          "not-bootstrap-mode",
+          "throws",
+        ),
+        fc.boolean(),
+        fc.boolean(),
+        async (activation, isDev, openThrows) => {
+          const { api, calls } = makeApi({
+            activation,
+            alive: "not-alive",
+            openThrows,
+          });
+          const outcome = await openCreatedProfile({
+            api,
+            profile: "work",
+            bootMode: "bootstrap",
+            isDev,
+            warn: () => undefined,
+          });
+          expect(calls[0]).toBe("activate");
+          expect(calls).not.toContain("wait");
+          expect(calls).not.toContain("shutdown-messaging");
+          if (activation === "activated") {
+            expect(outcome.kind).toBe("handed-off");
+            expect(calls).not.toContain("open");
+            expect(calls).not.toContain("quit");
+          } else if (activation === "focused-existing") {
+            expect(outcome.kind).toBe("handed-off");
+            expect(calls).not.toContain("open");
+            expect(calls).toContain("quit");
+          } else if (activation === "not-bootstrap-mode") {
+            // Main authoritatively reported this instance is already active:
+            // open the new profile in its own window without stopping
+            // messaging or quitting the active profile (even in dev).
+            expect(calls).toContain("open");
+            expect(calls).not.toContain("quit");
+            expect(outcome.kind).toBe(openThrows ? "open-failed" : "opened");
+          } else {
+            expect(outcome.kind).toBe("open-failed");
+            expect(calls).not.toContain("open");
+            expect(calls).not.toContain("quit");
+          }
+        },
+      ),
+    );
+  });
+
+  it("quits the bootstrap window only after the fallback replacement reports renderer-ready", async () => {
     await fc.assert(
       fc.asyncProperty(
         fc.constantFrom<AliveBehavior>("alive", "not-alive", "throws", "missing"),
         fc.boolean(),
         async (alive, openThrows) => {
           const { api, calls } = makeApi({ alive, openThrows });
-          const sleep = vi.fn(async () => undefined);
           const outcome = await openCreatedProfile({
             api,
             profile: "work",
             bootMode: "bootstrap",
             isDev: false,
-            sleep,
             warn: () => undefined,
           });
           // The bootstrap window is the fallback: it stays unless the new
@@ -61,8 +132,14 @@ describe("opening a created profile", () => {
           expect(calls.includes("quit")).toBe(shouldQuit);
           if (shouldQuit) {
             expect(outcome.kind).toBe("handed-off");
-            expect(sleep).toHaveBeenCalledWith(POST_ALIVE_GRACE_MS);
             expect(calls.indexOf("open")).toBeLessThan(calls.indexOf("quit"));
+            if (alive === "alive") {
+              expect(api.waitForProfileAlive).toHaveBeenCalledWith({
+                profile: "work",
+                timeoutMs: 10_000,
+                waitForRendererReady: true,
+              });
+            }
           } else if (openThrows) {
             expect(outcome.kind).toBe("open-failed");
           } else {
@@ -75,22 +152,23 @@ describe("opening a created profile", () => {
     );
   });
 
-  it("never quits or stops messaging in an active profile", async () => {
+  it("never quits, graduates in-process, or stops messaging in an active profile", async () => {
     await fc.assert(
       fc.asyncProperty(
+        fc.constantFrom<ActivationBehavior>("activated", "not-bootstrap-mode", "missing"),
         fc.constantFrom<AliveBehavior>("alive", "not-alive", "throws", "missing"),
         fc.boolean(),
         fc.boolean(),
-        async (alive, openThrows, isDev) => {
-          const { api, calls } = makeApi({ alive, openThrows });
+        async (activation, alive, openThrows, isDev) => {
+          const { api, calls } = makeApi({ activation, alive, openThrows });
           const outcome = await openCreatedProfile({
             api,
             profile: "work",
             bootMode: "active-profile",
             isDev,
-            sleep: async () => undefined,
             warn: () => undefined,
           });
+          expect(calls).not.toContain("activate");
           expect(calls).not.toContain("quit");
           expect(calls).not.toContain("shutdown-messaging");
           expect(calls).toContain("open");

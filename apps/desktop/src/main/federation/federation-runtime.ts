@@ -847,6 +847,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "agent_notifications",
   "thread_settle_snooze",
   "thread_git_actions_v1",
+  "questionnaire_answer_images_v1",
 ];
 
 const REMOTE_THREAD_SUMMARY_EVENT_CONSUMER_ID =

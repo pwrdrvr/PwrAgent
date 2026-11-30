@@ -1,9 +1,11 @@
+import fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
 import { createTranscriptReadingAnchor } from "../transcript-reading-anchor";
 
 type Box = { top: number; height: number };
 
-function fixture() {
+// Chromium snaps scrollTop to whole device pixels; `snap` models that.
+function fixture(snap: (top: number) => number = (top) => top) {
   const scroller = document.createElement("div");
   document.body.append(scroller);
   const viewportHeight = 200;
@@ -15,7 +17,7 @@ function fixture() {
     scrollTop: {
       get: () => scrollTop,
       set: (top: number) => {
-        scrollTop = Math.max(0, Math.min(top, contentHeight - viewportHeight));
+        scrollTop = Math.max(0, Math.min(snap(top), contentHeight - viewportHeight));
       },
     },
   });
@@ -28,6 +30,11 @@ function fixture() {
     anchor,
     capture(top: number) {
       scroller.scrollTop = top;
+      anchor.capture(scroller, rowIds, true);
+    },
+    // The scroll event that the anchor's own correction fires makes the list
+    // capture again where it now is.
+    recapture() {
       anchor.capture(scroller, rowIds, true);
     },
     resize(height: number) {
@@ -109,5 +116,59 @@ describe("transcript reading anchor", () => {
     expect(view.scroller.scrollTop).toBe(600);
     view.anchor.restore(view.scroller);
     expect(view.scroller.scrollTop).toBe(450);
+  });
+
+  // Images now follow the column width, so dragging the pane resizes the
+  // content above the reader by a fractional amount on every frame. Each
+  // correction lands on a whole pixel; the remainder must not build up.
+  function replaySnappedLayout(snap: "floor" | "round", deltas: number[], echo = false) {
+    document.body.replaceChildren();
+    const view = fixture(snap === "floor" ? Math.floor : Math.round);
+    const above = { top: 100, height: 300.4 };
+    const reading = { top: 400.4, height: 300 };
+    view.row(view.box("article", above));
+    view.row(view.box("article", reading));
+    view.capture(380);
+    const start = reading.top - view.scroller.scrollTop;
+    let contentHeight = 1_100;
+    for (const [step, delta] of deltas.entries()) {
+      if (above.height + delta < 20) continue;
+      above.height += delta;
+      reading.top += delta;
+      contentHeight += delta;
+      view.resize(contentHeight);
+      view.anchor.restore(view.scroller);
+      if (echo) view.recapture();
+      const drift = reading.top - view.scroller.scrollTop - start;
+      expect({ step, drift: Math.abs(drift) < 1 ? "held" : drift }).toEqual({ step, drift: "held" });
+    }
+  }
+
+  // A one-way pane drag: each 8px width step grows the content above by
+  // 1.4px. The old restore kept 0.4px per step, 5px after a dozen steps.
+  it("holds the reading line through a one-way drag whose corrections snap down", () => {
+    replaySnappedLayout("floor", Array.from({ length: 12 }, () => 1.4));
+  });
+
+  // Outside a sidebar drag the list handles the correction's scroll event
+  // and captures the same block again, which used to drop the remainder.
+  it("holds the reading line when each correction's scroll event captures the same block again", () => {
+    replaySnappedLayout("floor", Array.from({ length: 12 }, () => 1.4), true);
+  });
+
+  it("holds the reading line through a drag that shrinks the content above by a fraction", () => {
+    replaySnappedLayout("round", Array.from({ length: 12 }, () => -2.4));
+  });
+
+  it("holds the reading line through fractional layout changes with snapped scrolling", () => {
+    fc.assert(fc.property(
+      fc.constantFrom<"floor" | "round">("floor", "round"),
+      fc.array(fc.integer({ min: -1_600, max: 1_600 }).map((value) => value / 100), {
+        minLength: 1,
+        maxLength: 40,
+      }),
+      fc.boolean(),
+      (snap, deltas, echo) => replaySnappedLayout(snap, deltas, echo),
+    ));
   });
 });

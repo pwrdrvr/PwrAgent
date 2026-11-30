@@ -581,7 +581,6 @@ function readThreadLockNoteRequest(request: ThreadLockNoteRequest | undefined): 
   return typeof request?.note === "string" ? request.note : "";
 }
 
-const navigationQueryPool = getDesktopNavigationQueryPool();
 let nextTransientNavigationConsumer = 0;
 
 const isDevelopment = process.env.NODE_ENV !== "production";
@@ -1488,7 +1487,7 @@ class DesktopAppServerService {
   >();
   private readonly directoryGitStatus = new DesktopDirectoryGitStatus({
     getNavigationQueryPage: (request, consumerId) => this.getNavigationQueryPage(request, consumerId),
-    releaseNavigationPage: (consumerId) => navigationQueryPool.release(consumerId),
+    releaseNavigationPage: (consumerId) => getDesktopNavigationQueryPool().release(consumerId),
     findDirectory: (key) => this.lastDirectoriesByKey.get(key),
     getOverlayStore: () => this.getOverlayStore(),
     readDirectoryStatusEntries: (...args) => getDesktopBackendRegistry().readDirectoryStatusEntries(...args),
@@ -2046,11 +2045,14 @@ class DesktopAppServerService {
   async getNavigationSnapshot(
     request: GetNavigationSnapshotRequest = {},
   ): Promise<NavigationSnapshot> {
-    const requestKey = request.federationTarget
-      && isRemoteFederationTarget(request.federationTarget)
+    const remoteTarget =
+      request.federationTarget && isRemoteFederationTarget(request.federationTarget)
+        ? request.federationTarget
+        : undefined;
+    const requestKey = remoteTarget
       ? getRemoteNavigationSnapshotCacheKey({
           ...request,
-          federationTarget: request.federationTarget,
+          federationTarget: remoteTarget,
         })
       : getNavigationSnapshotRequestKey(request);
     const pending = this.pendingNavigationSnapshots.get(requestKey);
@@ -2058,7 +2060,12 @@ class DesktopAppServerService {
       return await pending;
     }
 
-    const promise = this.readNavigationSnapshot(request).finally(() => {
+    const promise = (async () => {
+      if (!remoteTarget && this.onboardingProjectSeedPromise) {
+        await this.awaitOnboardingProjectSeed();
+      }
+      return await this.readNavigationSnapshot(request);
+    })().finally(() => {
       if (this.pendingNavigationSnapshots.get(requestKey) === promise) {
         this.pendingNavigationSnapshots.delete(requestKey);
       }
@@ -2086,7 +2093,7 @@ class DesktopAppServerService {
     consumerId?: string,
   ): Promise<NavigationQueryPage> {
     if (consumerId) {
-      return navigationQueryPool.read({
+      return getDesktopNavigationQueryPool().read({
         consumerId,
         request,
         load: async ({ signal, deadlineAt }) => {
@@ -2099,12 +2106,62 @@ class DesktopAppServerService {
   }
 
   private readonly remoteNavigationPageBaselines = new RemoteNavigationPageBaselines();
+  private onboardingProjectSeedPromise?: Promise<void>;
+
+  /**
+   * Register the startup onboarding-project seed promise so the first local
+   * navigation query sees projects checked in Get started before landing.
+   */
+  setOnboardingProjectSeedPromise(promise: Promise<unknown>): void {
+    const wrapped = promise.then(
+      () => undefined,
+      () => undefined,
+    ).finally(() => {
+      if (this.onboardingProjectSeedPromise === wrapped) {
+        this.onboardingProjectSeedPromise = undefined;
+      }
+    });
+    this.onboardingProjectSeedPromise = wrapped;
+  }
+
+  private async awaitOnboardingProjectSeed(signal?: AbortSignal): Promise<void> {
+    const pending = this.onboardingProjectSeedPromise;
+    if (!pending) {
+      return;
+    }
+    if (!signal) {
+      await pending;
+      return;
+    }
+    if (signal.aborted) {
+      throw signal.reason ?? new Error("Navigation query aborted.");
+    }
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        reject(signal.reason ?? new Error("Navigation query aborted."));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      void pending.then(
+        () => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        },
+        () => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        },
+      );
+    });
+  }
 
   private async readNavigationQueryPage(
     request: NavigationQueryRequest,
     rpcOptions?: { deadlineAt: number; signal: AbortSignal },
   ): Promise<NavigationQueryPage> {
     if (!request.federationTarget || !isRemoteFederationTarget(request.federationTarget)) {
+      if (this.onboardingProjectSeedPromise) {
+        await this.awaitOnboardingProjectSeed(rpcOptions?.signal);
+      }
       return this.readNavigationQueryPageOnce(request, rpcOptions);
     }
     // The viewer's additions ride in `remoteOwner` and do not count against
@@ -2277,8 +2334,9 @@ class DesktopAppServerService {
   ): Promise<NavigationLaunchpadConfigResponse> {
     if (request.protocol !== 2) throw new Error("Navigation query protocol 2 is required. Upgrade this instance.");
     const token = consumerId ?? `service-exact:${++nextTransientNavigationConsumer}`;
+    const pool = getDesktopNavigationQueryPool();
     try {
-      return await navigationQueryPool.readExact({ kind: "launchpad", consumerId: token,
+      return await pool.readExact({ kind: "launchpad", consumerId: token,
         owner: request.federationTarget,
         identity: JSON.stringify([request.directoryKey ?? null]),
         operation: JSON.stringify([request.knownRevision ?? null]),
@@ -2289,7 +2347,7 @@ class DesktopAppServerService {
           return getDesktopNavigationDetailService().readLaunchpadConfig(request, { includeLocalAgentDraft: true });
         },
       });
-    } finally { if (!consumerId) navigationQueryPool.release(token); }
+    } finally { if (!consumerId) pool.release(token); }
   }
 
   async getNavigationSelectedDetail(
@@ -2298,8 +2356,9 @@ class DesktopAppServerService {
   ): Promise<NavigationSelectedDetailResponse> {
     if (request.protocol !== 2) throw new Error("Navigation query protocol 2 is required. Upgrade this instance.");
     const token = consumerId ?? `service-exact:${++nextTransientNavigationConsumer}`;
+    const pool = getDesktopNavigationQueryPool();
     try {
-      return await navigationQueryPool.readExact({ kind: "detail", consumerId: token,
+      return await pool.readExact({ kind: "detail", consumerId: token,
         detailResource: request.collection?.name === "stackLayers" ? "stackLayers" : undefined,
         owner: request.federationTarget, ref: request.ref,
         identity: JSON.stringify([request.ref.backend, request.ref.threadId]),
@@ -2312,7 +2371,7 @@ class DesktopAppServerService {
           return getDesktopNavigationDetailService().readSelectedDetail(request, { signal: options.signal });
         },
       });
-    } finally { if (!consumerId) navigationQueryPool.release(token); }
+    } finally { if (!consumerId) pool.release(token); }
   }
 
   async getNavigationQueueProjection(
@@ -2321,8 +2380,9 @@ class DesktopAppServerService {
   ): Promise<NavigationQueueProjection> {
     if (request.protocol !== 2) throw new Error("Navigation query protocol 2 is required. Upgrade this instance.");
     const token = consumerId ?? `service-exact:${++nextTransientNavigationConsumer}`;
+    const pool = getDesktopNavigationQueryPool();
     try {
-      return await navigationQueryPool.readExact({ kind: "queue", consumerId: token,
+      return await pool.readExact({ kind: "queue", consumerId: token,
         owner: request.federationTarget, ref: request.ref,
         identity: JSON.stringify([request.ref.backend, request.ref.threadId]),
         operation: JSON.stringify([request.knownRevision ?? null, request.cursor ?? null]),
@@ -2334,7 +2394,7 @@ class DesktopAppServerService {
           return getDesktopNavigationDetailService().readQueueProjection(request);
         },
       });
-    } finally { if (!consumerId) navigationQueryPool.release(token); }
+    } finally { if (!consumerId) pool.release(token); }
   }
 
   setNavigationResumeState(state: NavigationResumeState): void {
@@ -8616,7 +8676,7 @@ class DesktopAppServerService {
           pageSize: 1,
         }, consumer);
       } finally {
-        navigationQueryPool.release(consumer);
+        getDesktopNavigationQueryPool().release(consumer);
       }
       if (page.protocol !== 2 || page.coverage.state !== "complete" || !page.complete || page.nextCursor || page.unchanged) {
         return undefined;
@@ -8817,7 +8877,7 @@ class DesktopAppServerService {
       readPage: async (query) => {
         const consumer = `jump-search:${randomUUID()}`;
         try { return await this.getNavigationQueryPage(query, consumer); }
-        finally { navigationQueryPool.release(consumer); }
+        finally { getDesktopNavigationQueryPool().release(consumer); }
       },
     });
   }
@@ -9593,6 +9653,153 @@ class DesktopAppServerService {
       return;
     }
     recordModelSettingsRecent(request.scope, request.recent);
+  }
+
+  async withDirectoryRegistrationBatch<T>(
+    run: (
+      register: (
+        request: RegisterDirectoryFromDiskRequest,
+      ) => Promise<RegisterDirectoryFromDiskResponse>,
+    ) => Promise<T>,
+  ): Promise<T> {
+    let cachedLaunchpads:
+      | Array<{ directoryKey: string; directoryKind: string; registeredAt?: number }>
+      | undefined;
+    let cachedLaunchpadsPromise:
+      | Promise<Array<{ directoryKey: string; directoryKind: string; registeredAt?: number }>>
+      | undefined;
+    const knownKeys = new Set<string>();
+    const macRegisteredPaths = new Set<string>();
+    const macPathsByInode = new Map<string, string[]>();
+    let macIndexPromise: Promise<void> | undefined;
+    let macIndexReady = false;
+    let registeredAny = false;
+
+    const loadCachedLaunchpads = async () => {
+      if (cachedLaunchpads) {
+        return cachedLaunchpads;
+      }
+      if (!cachedLaunchpadsPromise) {
+        cachedLaunchpadsPromise = this.getOverlayStore()
+          .listDirectoryLaunchpads()
+          .then((rows) => {
+            const loaded = rows.map(({ directoryKey, directoryKind, registeredAt }) => ({
+              directoryKey,
+              directoryKind,
+              registeredAt,
+            }));
+            for (const row of loaded) {
+              knownKeys.add(row.directoryKey);
+            }
+            cachedLaunchpads = loaded;
+            return loaded;
+          })
+          .catch((error) => {
+            cachedLaunchpadsPromise = undefined;
+            throw error;
+          });
+      }
+      return await cachedLaunchpadsPromise;
+    };
+
+    const ensureMacIndex = async () => {
+      if (!macIndexPromise) {
+        macIndexPromise = (async () => {
+          const launchpads = await loadCachedLaunchpads();
+          for (const { directoryKey, directoryKind, registeredAt } of launchpads) {
+            if (
+              directoryKind !== "directory"
+              || registeredAt === undefined
+              || !directoryKey.startsWith("directory:/")
+            ) {
+              continue;
+            }
+            const registeredPath = directoryKey.slice("directory:".length);
+            macRegisteredPaths.add(registeredPath);
+            const stat = await fs.promises.stat(registeredPath, { bigint: true }).catch(() => undefined);
+            if (stat) {
+              const inodeKey = `${stat.dev}:${stat.ino}`;
+              const bucket = macPathsByInode.get(inodeKey);
+              if (bucket) bucket.push(registeredPath);
+              else macPathsByInode.set(inodeKey, [registeredPath]);
+            }
+          }
+          macIndexReady = true;
+        })().catch((error) => {
+          macIndexPromise = undefined;
+          throw error;
+        });
+      }
+      await macIndexPromise;
+    };
+
+    const macRegisteredProjectLookup =
+      process.platform === "darwin"
+        ? {
+            hasPath: async (candidate: string) => {
+              await ensureMacIndex();
+              return macRegisteredPaths.has(candidate);
+            },
+            findByInode: async (dev: bigint, ino: bigint) => {
+              await ensureMacIndex();
+              return macPathsByInode.get(`${dev}:${ino}`) ?? [];
+            },
+            rememberPath: (registeredPath: string, stat?: { dev: bigint; ino: bigint }) => {
+              if (!macIndexReady) return;
+              if (!macRegisteredPaths.has(registeredPath)) {
+                macRegisteredPaths.add(registeredPath);
+                if (stat) {
+                  const inodeKey = `${stat.dev}:${stat.ino}`;
+                  const bucket = macPathsByInode.get(inodeKey);
+                  if (bucket) bucket.push(registeredPath);
+                  else macPathsByInode.set(inodeKey, [registeredPath]);
+                }
+              }
+            },
+          }
+        : undefined;
+
+    const registerInBatch = async (
+      request: RegisterDirectoryFromDiskRequest,
+    ): Promise<RegisterDirectoryFromDiskResponse> => {
+      const response = await registerDirectoryFromDisk(request, {
+        ensureDirectoryLaunchpad: (req) => this.ensureDirectoryLaunchpad(req),
+        listDirectoryLaunchpads: loadCachedLaunchpads,
+        macRegisteredProjectLookup,
+      });
+      if (response.ok) {
+        registeredAny = true;
+        if (cachedLaunchpads && !knownKeys.has(response.directoryKey)) {
+          knownKeys.add(response.directoryKey);
+          cachedLaunchpads.push({
+            directoryKey: response.directoryKey,
+            directoryKind: "directory",
+            registeredAt: response.launchpad.registeredAt,
+          });
+        }
+        this.lastDirectoriesByKey.set(response.directoryKey, {
+          key: response.directoryKey,
+          kind: "directory",
+          label: response.directoryLabel,
+          path: response.directoryPath,
+          threadKeys: [],
+          needsAttentionCount: 0,
+        });
+      }
+      return response;
+    };
+
+    try {
+      return await run(registerInBatch);
+    } finally {
+      if (registeredAny) {
+        for (const webContents of subscribersForChannel(
+          NAVIGATION_MENTION_SOURCES_CHANGED_EVENT_CHANNEL,
+        )) {
+          webContents.send(NAVIGATION_MENTION_SOURCES_CHANGED_EVENT_CHANNEL);
+        }
+      }
+    }
   }
 
   async registerDirectoryFromDisk(
@@ -10940,6 +11147,10 @@ export function initializeDesktopAppServerService(): DesktopAppServerService {
 export function getDesktopAppServerService(): DesktopAppServerService {
   if (!appServerService) throw new Error("getDesktopAppServerService is unavailable before startOwnerServices().");
   return appServerService;
+}
+
+export function disposeDesktopAppServerService(): void {
+  appServerService = undefined as unknown as DesktopAppServerService;
 }
 
 /**

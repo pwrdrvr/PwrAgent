@@ -1,6 +1,6 @@
-import { registerFederationServicesIpc } from "./federation-services";
+import { disposeFederationServicesIpc, registerFederationServicesIpc } from "./federation-services";
 import { BrowserWindow, ipcMain } from "electron";
-import { registerCloudflareSetupIpc } from "./federation-cloudflare";
+import { disposeCloudflareSetupIpc, registerCloudflareSetupIpc } from "./federation-cloudflare";
 import {
   disposeComposerFilePushIpc,
   registerComposerFilePushIpc,
@@ -167,6 +167,7 @@ export function registerFederationIpcHandlers(): void {
   ipcMain.removeHandler(FEDERATION_GENERATE_INVITE_CHANNEL);
   ipcMain.removeHandler(FEDERATION_IMPORT_INVITE_CHANNEL);
   ipcMain.removeHandler(FEDERATION_REVOKE_PEER_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_SET_PEER_ROLE_CHANNEL);
   ipcMain.removeHandler(FEDERATION_RESET_ENROLLMENT_CHANNEL);
   ipcMain.removeHandler(FEDERATION_TAILSCALE_STATUS_CHANNEL);
   ipcMain.removeHandler(FEDERATION_TAILSCALE_CONFIGURE_CHANNEL);
@@ -506,8 +507,12 @@ function readPinDisposition(value: unknown): FederationPinDisposition {
 }
 
 export function disposeFederationIpcHandlers(): void {
+  ipcMain.removeHandler(FEDERATION_READ_ACTIVITY_CHANNEL);
   ipcMain.removeHandler(FEDERATION_RESET_ACTIVITY_CHANNEL);
   ipcMain.removeHandler(FEDERATION_SET_TRAFFIC_CAPTURE_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_SET_ENABLED_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_OPEN_ACTIVITY_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_ACTIVITY_TOPMOST_CHANNEL);
   ipcMain.removeHandler(FEDERATION_OPEN_WINDOW_CHANNEL);
   ipcMain.removeHandler(FEDERATION_GET_HEALTH_CHANNEL);
   ipcMain.removeHandler(FEDERATION_READ_INSTANCE_LOAD_CHANNEL);
@@ -515,6 +520,7 @@ export function disposeFederationIpcHandlers(): void {
   ipcMain.removeHandler(FEDERATION_GENERATE_INVITE_CHANNEL);
   ipcMain.removeHandler(FEDERATION_IMPORT_INVITE_CHANNEL);
   ipcMain.removeHandler(FEDERATION_REVOKE_PEER_CHANNEL);
+  ipcMain.removeHandler(FEDERATION_SET_PEER_ROLE_CHANNEL);
   ipcMain.removeHandler(FEDERATION_RESET_ENROLLMENT_CHANNEL);
   ipcMain.removeHandler(FEDERATION_TAILSCALE_STATUS_CHANNEL);
   ipcMain.removeHandler(FEDERATION_TAILSCALE_CONFIGURE_CHANNEL);
@@ -523,6 +529,8 @@ export function disposeFederationIpcHandlers(): void {
   ipcMain.removeHandler(FEDERATION_SET_EVENT_SUBSCRIPTIONS_CHANNEL);
   ipcMain.removeHandler(FEDERATION_WATCH_DIRECTORY_SET_CHANNEL);
   ipcMain.removeHandler(FEDERATION_PIN_IMPACT_CHANNEL);
+  disposeCloudflareSetupIpc();
+  disposeFederationServicesIpc();
   disposeComposerFilePushIpc();
   disposeThreadHandoffIpc();
   rendererSubscriptionCleanupIds.clear();

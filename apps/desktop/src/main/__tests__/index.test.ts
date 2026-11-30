@@ -60,6 +60,7 @@ const disposeAppIconDragIpcHandlersMock = vi.fn();
 const registerAppUpdateIpcHandlersMock = vi.fn();
 const disposeAppUpdateIpcHandlersMock = vi.fn();
 const initAutoUpdaterMock = vi.fn();
+const rebindAutoUpdaterConfigStoreSubscriptionMock = vi.fn();
 const checkForAppUpdatesNowMock = vi.fn();
 const showAppLogWindowMock = vi.fn();
 const showChangelogWindowMock = vi.fn();
@@ -374,6 +375,7 @@ vi.mock("../shell/window", () => ({
   isFederationWindowWebContents: vi.fn(() => false),
   listRearmableHotCpuProfiles: listRearmableHotCpuProfilesMock,
   rearmHotCpuProfile: rearmHotCpuProfileMock,
+  rebindWindowConfigStoreSubscriptions: vi.fn(),
   stopWindowDiagnostics: stopWindowDiagnosticsMock,
   syncHotCpuProfilersFromSettings: vi.fn(),
 }));
@@ -519,6 +521,7 @@ vi.mock("../shell/auto-updater", () => ({
   registerAppUpdateIpcHandlers: registerAppUpdateIpcHandlersMock,
   disposeAppUpdateIpcHandlers: disposeAppUpdateIpcHandlersMock,
   initAutoUpdater: initAutoUpdaterMock,
+  rebindAutoUpdaterConfigStoreSubscription: rebindAutoUpdaterConfigStoreSubscriptionMock,
   subscribeAppUpdateNotices: () => () => {},
   readMessagingInstallTarget: () => undefined,
 }));
@@ -653,6 +656,7 @@ vi.mock("../log", () => ({
   getMainLogFilePath: vi.fn(() => "/tmp/profile-dev.main.log"),
   initializeMainLogger: initializeMainLoggerMock,
   resolveMainLogProfileName: resolveMainLogProfileNameMock,
+  switchMainLogProfile: vi.fn(),
   getMainLogger: vi.fn(() => ({
     info: mainLogInfoMock,
     warn: mainLogWarnMock,
@@ -692,22 +696,27 @@ vi.mock("../federation/federation-runtime", () => { const mocked = {
 }; return { ...mocked, initializeDesktopFederationRuntime: mocked.getDesktopFederationRuntime, getExistingDesktopFederationRuntime: mocked.getDesktopFederationRuntime }; });
 
 vi.mock("../runtime-messaging-lease", () => { const mocked = {
+  disposeRuntimeMessagingLeaseCoordinator: vi.fn(),
   getRuntimeMessagingLeaseCoordinator: getRuntimeMessagingLeaseCoordinatorMock,
   getExistingRuntimeMessagingLeaseCoordinator:
     getExistingRuntimeMessagingLeaseCoordinatorMock,
 }; return { ...mocked, initializeRuntimeMessagingLeaseCoordinator: mocked.getRuntimeMessagingLeaseCoordinator }; });
 
 vi.mock("../runtime-federation-lease", () => { const mocked = {
+  disposeRuntimeFederationLeaseCoordinator: vi.fn(),
   getRuntimeFederationLeaseCoordinator: getRuntimeFederationLeaseCoordinatorMock,
   getExistingRuntimeFederationLeaseCoordinator:
     getExistingRuntimeFederationLeaseCoordinatorMock,
 }; return { ...mocked, initializeRuntimeFederationLeaseCoordinator: mocked.getRuntimeFederationLeaseCoordinator }; });
 
+const getAppStateModeMock = vi.fn<() => "active-profile" | "bootstrap" | null>(() => "active-profile");
 vi.mock("../state/app-state", () => ({
   initializeAppState: initializeAppStateMock,
   hadExistingAppStateDatabase: vi.fn(() => true),
   getAppStateDb: vi.fn(() => ({ raw: { prepare: () => ({ all: () => [] }) }, getMeta: () => undefined })),
+  getAppStateMode: () => getAppStateModeMock(),
   disposeAppState: disposeAppStateMock,
+  markProfileRendererReady: vi.fn(),
   stopProfileRuntimeHeartbeatRefresh: stopProfileRuntimeHeartbeatRefreshMock,
   isAppStateInitialized: isAppStateInitializedMock,
   getAppOverlayStore: vi.fn(() => ({
@@ -757,7 +766,12 @@ vi.mock("../profile", () => ({
   resolvePwragentRoot: vi.fn(() => resolve(process.env.PWRAGENT_HOME ?? "test-pwragent-root")),
   PWRAGENT_PROFILE_AUTO_CREATE_ENV: "PWRAGENT_PROFILE_AUTO_CREATE",
   buildDockProfileSnapshot: buildDockProfileSnapshotMock,
+  findLiveProfileRuntimeMarkers: vi.fn(() => []),
+  requestProfileInstanceFocus: vi.fn(() => false),
+  resolveActiveProfileDir: vi.fn(() => resolve(process.env.PWRAGENT_HOME ?? "test-pwragent-root", "profiles", "default")),
   resolveActiveProfileName: resolveActiveProfileNameMock,
+  resolveProfileDir: vi.fn((name: string) => resolve(process.env.PWRAGENT_HOME ?? "test-pwragent-root", "profiles", name)),
+  setActiveProfileNameForBootstrapGraduation: vi.fn((name: string) => name),
   getProcessRuntimeIdentity: () => ({ instanceId: "runtime-v2-startup-fixture", startedAt: 1 }),
   isProfileRuntimeIdentityLive: vi.fn(() => false),
   startProfileFocusRequestWatcher: startProfileFocusRequestWatcherMock,
@@ -859,6 +873,7 @@ vi.mock("../mcp-connections/mcp-connection-gateway-service", () => { const mocke
     start: startMcpConnectionGatewayServiceMock,
     close: closeMcpConnectionGatewayServiceMock,
   })),
+  disposeMcpConnectionGatewayService: vi.fn(async () => undefined),
 }; return { ...mocked, initializeMcpConnectionGatewayService: mocked.getMcpConnectionGatewayService, getExistingMcpConnectionGatewayService: mocked.getMcpConnectionGatewayService }; });
 
 vi.mock("../shell/ipc/messaging-rbac", () => ({
@@ -1116,6 +1131,9 @@ describe("bootstrapApp", async () => {
     registerAppUpdateIpcHandlersMock.mockReset();
     disposeAppUpdateIpcHandlersMock.mockReset();
     initAutoUpdaterMock.mockReset();
+    rebindAutoUpdaterConfigStoreSubscriptionMock.mockReset();
+    getAppStateModeMock.mockReset();
+    getAppStateModeMock.mockReturnValue("active-profile");
     checkForAppUpdatesNowMock.mockReset();
     showAppLogWindowMock.mockReset();
     registerAutomationIpcHandlersMock.mockReset();
@@ -2304,6 +2322,7 @@ describe("bootstrapApp", async () => {
     expect(refreshProvidersAtStartupMock).toHaveBeenCalledTimes(admitted);
     expect(startThreadArchiveSweeperMock).not.toHaveBeenCalled();
     for (const mock of Object.values(startupBackgroundMocks)) expect(mock).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(disposeAppServerIpcHandlersMock).toHaveBeenCalledOnce());
   });
 
   it.each([
@@ -3657,6 +3676,99 @@ describe("bootstrapApp", async () => {
       startupCpuProfiler: startupProfilerInstance,
     });
   });
+
+  it("deduplicates concurrent bootstrap graduation calls even while app-state mode is cleared during teardown and rebinds auto-updater config store", async () => {
+    resolveProfileBootDecisionMock.mockReturnValue({ kind: "no-profile-configured" });
+    startupProfilerInstance.start.mockResolvedValue();
+    let currentMode: "bootstrap" | "active-profile" | null = null;
+    getAppStateModeMock.mockImplementation(() => currentMode);
+    initializeAppStateMock.mockImplementation((mode?: "bootstrap" | "active-profile") => {
+      currentMode = mode ?? "active-profile";
+      return { autoVacuum: null };
+    });
+    disposeAppStateMock.mockImplementation(() => {
+      currentMode = null;
+    });
+
+    let releaseTeardown!: () => void;
+    const teardownGate = new Promise<void>((resolve) => {
+      releaseTeardown = resolve;
+    });
+    disposeDesktopFederationRuntimeMock.mockImplementationOnce(async () => {
+      // Simulate the window where disposeAppState() cleared mode to null
+      // before startOwnerServices("active-profile") runs.
+      currentMode = null;
+      await teardownGate;
+    });
+
+    await import("../shell/index");
+    await flushMicrotasks();
+
+    const activate = registerProfilesIpcHandlersMock.mock.calls[0]?.[0]?.activateGraduatedBootstrapProfile as
+      | ((request: { profile: string }) => Promise<{ profile: string; status: string }>)
+      | undefined;
+    expect(activate).toBeTypeOf("function");
+
+    const first = activate!({ profile: "default" });
+    await vi.waitFor(() => expect(currentMode).toBeNull());
+    // Second concurrent call arrives while bootstrap teardown is still in flight
+    // and isBootstrapProfile() returns false.
+    const second = activate!({ profile: "default" });
+
+    releaseTeardown();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+    expect(firstResult).toEqual({ profile: "default", status: "activated" });
+    expect(secondResult).toEqual({ profile: "default", status: "activated" });
+    expect(rebindAutoUpdaterConfigStoreSubscriptionMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("aborts in-process bootstrap graduation and serializes shutdown when quit begins mid-teardown", async () => {
+    resolveProfileBootDecisionMock.mockReturnValue({ kind: "no-profile-configured" });
+    startupProfilerInstance.start.mockResolvedValue();
+    let currentMode: "bootstrap" | "active-profile" | null = null;
+    getAppStateModeMock.mockImplementation(() => currentMode);
+    initializeAppStateMock.mockImplementation((mode?: "bootstrap" | "active-profile") => {
+      currentMode = mode ?? "active-profile";
+      return { autoVacuum: null };
+    });
+    disposeAppStateMock.mockImplementation(() => {
+      currentMode = null;
+    });
+
+    let releaseTeardown!: () => void;
+    const teardownGate = new Promise<void>((resolve) => {
+      releaseTeardown = resolve;
+    });
+    disposeDesktopFederationRuntimeMock.mockImplementationOnce(async () => {
+      await teardownGate;
+    });
+
+    await import("../shell/index");
+    await flushMicrotasks();
+
+    const activate = registerProfilesIpcHandlersMock.mock.calls[0]?.[0]?.activateGraduatedBootstrapProfile as
+      | ((request: { profile: string }) => Promise<{ profile: string; status: string }>)
+      | undefined;
+    expect(activate).toBeTypeOf("function");
+
+    const graduation = activate!({ profile: "default" });
+    await flushMicrotasks();
+
+    // Application quit starts while bootstrap teardown is in flight.
+    appEventHandlers.get("before-quit")?.({ preventDefault: vi.fn() });
+    await flushMicrotasks();
+    // Shutdown must not finish before the in-flight graduation settles.
+    expect(quitMock).not.toHaveBeenCalled();
+
+    releaseTeardown();
+    await expect(graduation).rejects.toThrow(/shutting down/i);
+    await vi.waitFor(() => expect(quitMock).toHaveBeenCalledTimes(1));
+
+    // Active-profile state must never have been initialized after quit began.
+    expect(initializeAppStateMock).toHaveBeenCalledTimes(1);
+    expect(initializeAppStateMock).toHaveBeenCalledWith("bootstrap");
+    expect(rebindAutoUpdaterConfigStoreSubscriptionMock).not.toHaveBeenCalled();
+  });
 });
 
 vi.mock("../settings/config-store/desktop-config-store-singleton", async () => {
@@ -3672,6 +3784,7 @@ vi.mock("../runtime-lease-manager", () => {
   const manager = { markExited: vi.fn(), acquire: vi.fn(() => ({ acquired: true })), release: vi.fn() };
   return {
     initializeRuntimeLeaseManager: () => { leaseManagerState.constructed = true; return manager; },
+    disposeRuntimeLeaseManager: () => { leaseManagerState.constructed = false; },
     getRuntimeLeaseManager: () => {
       if (!leaseManagerState.constructed) throw new Error("Owner lease manager accessed before startOwnerServices().");
       return manager;
@@ -3684,12 +3797,19 @@ vi.mock("../app-server/desktop-app-server-service", () => {
   const service = {
     archiveThread: appServerArchiveThreadMock,
     onPrStatusTransition: vi.fn(() => () => undefined),
+    setOnboardingProjectSeedPromise: vi.fn(),
     setThreadPin: appServerSetThreadPinMock,
     markThreadSeen: appServerMarkThreadSeenMock,
     setThreadParent: vi.fn(),
     close: vi.fn(async () => {}),
   };
-  return { appServerService: service, initializeDesktopAppServerService: () => service, startAppServerOwnerNavigation: startAppServerOwnerNavigationMock };
+  return {
+    appServerService: service,
+    disposeDesktopAppServerService: vi.fn(),
+    getDesktopAppServerService: () => service,
+    initializeDesktopAppServerService: () => service,
+    startAppServerOwnerNavigation: startAppServerOwnerNavigationMock,
+  };
 });
 
 vi.mock("../automations/desktop-automation-service", () => ({

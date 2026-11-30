@@ -174,6 +174,13 @@ export async function stopWindowDiagnostics(reason: string): Promise<void> {
 }
 
 const hotCpuProfilerSyncHandlers = new Map<number, (reason: string) => void>();
+const windowConfigStoreRebindHandlers = new Map<number, () => void>();
+
+export function rebindWindowConfigStoreSubscriptions(): void {
+  for (const rebind of windowConfigStoreRebindHandlers.values()) {
+    rebind();
+  }
+}
 
 function serializeError(error: unknown): string {
   if (error instanceof Error) {
@@ -861,10 +868,18 @@ export function createMainWindow(options?: {
     void hotCpuProfilerSyncQueue;
   };
   hotCpuProfilerSyncHandlers.set(window.id, syncHotCpuProfiler);
-  const unsubscribeHotCpuSettings = getDesktopConfigStore().subscribe(
+  let unsubscribeHotCpuSettings = getDesktopConfigStore().subscribe(
     ["general"],
     () => syncHotCpuProfiler("settings-changed"),
   );
+  windowConfigStoreRebindHandlers.set(window.id, () => {
+    unsubscribeHotCpuSettings();
+    unsubscribeHotCpuSettings = getDesktopConfigStore().subscribe(
+      ["general"],
+      () => syncHotCpuProfiler("settings-changed"),
+    );
+    syncHotCpuProfiler("profile-graduated");
+  });
 
   const heapMonitorPromise = (async () => {
     const heapConfig = resolveHeapMonitorConfig({
@@ -1020,6 +1035,7 @@ export function createMainWindow(options?: {
 
   window.on("closed", () => {
     hotCpuProfilerSyncHandlers.delete(window.id);
+    windowConfigStoreRebindHandlers.delete(window.id);
     unsubscribeHotCpuSettings();
     void stopDiagnostics("window-closed");
   });

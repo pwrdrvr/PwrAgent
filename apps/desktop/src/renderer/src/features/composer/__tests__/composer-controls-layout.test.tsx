@@ -200,11 +200,11 @@ describe("composer controls layout", () => {
     expect(onToggle).toHaveBeenCalledOnce();
   });
 
-  it("merges project, checkout and machine into one Where pill on a new thread", () => {
+  it("shows the visible workspace bar above the input on a new thread", () => {
     const launchpad: NavigationLaunchpadDraft = {
       directoryKey: "workspace:new-thread",
       directoryKind: "workspace",
-      directoryLabel: "No selected project",
+      directoryLabel: "Scratch",
       backend: "codex",
       executionMode: "default",
       prompt: "Inspect example.com",
@@ -226,14 +226,10 @@ describe("composer controls layout", () => {
       />,
     );
 
+    const workspaceBar = screen.getByRole("group", { name: "New thread workspace" });
+    expect(within(workspaceBar).getByRole("button", { name: "Choose a project" })).toHaveTextContent("Scratch");
     const setup = container.querySelector(".composer__setup") as HTMLElement;
-    const where = within(setup).getByRole("button", { name: /^Where: No selected project/ });
-    expect(within(setup).queryByRole("button", { name: "Choose a project" })).toBeNull();
-    expect(within(setup).queryByRole("button", { name: /^Workspace mode/ })).toBeNull();
-    fireEvent.click(where);
-    const panel = screen.getByRole("dialog", { name: "Where this thread runs" });
-    expect(within(panel).getByRole("button", { name: "Choose a project" })).toBeInTheDocument();
-    expect(within(panel).getByLabelText(/^Workspace mode/)).toBeInTheDocument();
+    expect(within(setup).queryByRole("button", { name: /^Where:/ })).toBeNull();
     expect(within(setup).getByRole("button", { name: "Cancel" })).toBeInTheDocument();
     expect(within(setup).getByRole("button", { name: "Start thread" })).toBeInTheDocument();
   });

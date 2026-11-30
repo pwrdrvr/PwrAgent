@@ -297,8 +297,8 @@ retained for the protected npm job; failure prevents desktop packaging.
 4. `Prepare macOS signing input` runs independent x64 and arm64 jobs alongside
    lint/typecheck and the unit tests. Each job builds and archives only its
    target stage with the toolchain. Each archive has its own artifact and SHA-256
-   job output. Signing, Linux packaging, and Windows preparation wait for the
-   prepare matrix, lint/typecheck, and all four test lanes.
+   job output. macOS and Windows signing wait for the prepare matrix, Outpost
+   validation, lint/typecheck, and all four test lanes.
 5. `Sign, notarize, package macOS` uses one job per architecture behind the
    protected `apple-signing` environment. Each runner verifies and expands only
    its architecture's archive and invokes
@@ -309,22 +309,25 @@ retained for the protected npm job; failure prevents desktop packaging.
    Each signed target is retained for 90 days so failed assembly can be
    rerun with the original signed bytes.
 6. `Package Linux`, running on native Ubuntu x64 and arm64 GitHub-hosted
-   runners. Each job runs `apps/desktop/scripts/release.mjs --linux
+   runners, starts after Outpost validation alongside macOS checks. Each job
+   runs `apps/desktop/scripts/release.mjs --linux
    --no-publish`, verifies the packaged ASAR, writes a stable download alias,
    and uploads DEB, RPM, pacman, and tar.gz files as short-retention
    workflow artifacts. The publication job requires both architectures and
    every format (including its stable alias) before hashing or publishing.
 7. `Prepare Windows signing input`, running on Windows without an environment
-   or signing credentials. It builds a self-contained, hoisted Windows release
-   stage that includes the electron-builder toolchain, archives that stage and
-   the small signing scripts without workspace `node_modules` links, records
-   the archive SHA-256 as a job output, and uploads the archive. This avoids
+   or signing credentials, also starts after Outpost validation. It builds a
+   self-contained, hoisted Windows release stage with the electron-builder
+   toolchain. It archives the stage and signing scripts without workspace
+   `node_modules` links, records the archive SHA-256 as a job output, and
+   uploads the archive. This avoids
    Windows tar recursively following pnpm workspace junctions.
-8. `Sign and package Windows installer`, gated by the protected
-   `windows-signing` environment. It does not check out source or install
-   project dependencies/lifecycle scripts. It verifies and expands the exact
-   prepared archive, installs `TrustedSigning`, and runs `release.mjs --win
-   --sign-stage-only --no-publish --require-signing`. The post-package ASAR
+8. `Sign and package Windows installer` requests `windows-signing` approval after
+   Windows input preparation, both macOS preparation jobs, and full validation
+   pass. The job verifies and expands the exact prepared archive, installs
+   `TrustedSigning`, and runs `release.mjs --win
+   --sign-stage-only --no-publish --require-signing` using the scripts and project
+   dependencies from the archive. The post-package ASAR
    verifier resolves from the staged toolchain, not the workspace. The Azure
    service-principal secrets are injected only into this signing-aware packaging
    step. After packaging it runs
@@ -333,10 +336,11 @@ retained for the protected npm job; failure prevents desktop packaging.
    `PwrAgent.Setup.exe`, and records that copy in the Windows `SHA256SUMS`
    manifest. Cutting the alias here and nowhere earlier is what makes it a copy
    of a signed installer rather than of an unsigned intermediate.
-9. `Publish release assets`, which waits for successful macOS assembly, both
-   Linux packages, and the signed Windows installer. Only then does it create
-   the GitHub Release — always as a `Pre-release`, whatever the tag suffix —
-   upload every platform's assets, and generate Linux `SHA256SUMS`. The step
+9. `Publish release assets` waits for successful macOS assembly, both
+   Linux packages, the signed Windows installer, Outpost validation,
+   lint/typecheck, and all four test lanes. It verifies artifacts from the
+   same workflow run and generates Linux `SHA256SUMS` before creating the GitHub
+   Release as a `Pre-release` and uploading every platform's assets. The step
    then reads the release back and fails the job if GitHub did not record
    `isPrerelease: true`. The Windows package checksum manifest is uploaded as
    `PwrAgent-windows-SHA256SUMS` so GitHub Release assets have unique names.

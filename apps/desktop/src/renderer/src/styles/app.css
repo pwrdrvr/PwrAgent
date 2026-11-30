@@ -33530,8 +33530,11 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   margin-top: 6px;
 }
 
-/* Option A: detached right-aligned user media stacked cleanly above the user
-   text bubble with tightened touching seam corners and zero double borders. */
+/* A user turn with images: one gallery above the text bubble, on the
+   bubble's edge, never inside it. Media and bubble are separate shapes with
+   their own corners, a 4px step apart. An injected (handoff, messaging,
+   agent) turn keeps its full-width provenance bubble, so the gallery aligns
+   to that bubble's right edge. */
 .transcript-user-turn {
   display: flex;
   flex-direction: column;
@@ -33542,6 +33545,11 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   min-width: 0;
 }
 
+.transcript-user-turn--injected {
+  width: min(100%, 760px);
+  max-width: 84%;
+}
+
 .transcript-user-turn__media {
   display: flex;
   justify-content: flex-end;
@@ -33549,14 +33557,13 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   min-width: 0;
 }
 
-.transcript-user-turn > .transcript-message--user {
+.transcript-user-turn > .transcript-message {
   max-width: 100%;
   margin-top: 0;
 }
 
-.transcript-message--user-attached-below {
-  border-top-left-radius: 4px;
-  border-top-right-radius: 4px;
+.transcript-user-turn--injected > .transcript-message {
+  width: 100%;
 }
 
 .transcript-message--user-media-only {
@@ -33841,7 +33848,7 @@ button.thread-todos-panel__row-main:is(:hover, :focus-visible)
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
-  gap: 6px;
+  gap: 4px;
   max-width: min(100%, 760px);
 }
 
@@ -34021,7 +34028,8 @@ a.transcript-message__messaging-origin:focus-visible {
   font-variant-numeric: tabular-nums;
 }
 
-.transcript-message--user > .transcript-message__header .transcript-message__role {
+.transcript-message--user > .transcript-message__header .transcript-message__role,
+.transcript-message--user-media-only:not(.transcript-message--user-media-only-injected) > .transcript-message__header .transcript-message__role {
   font-weight: 500;
   text-transform: none;
   color: var(--text-muted);
@@ -34144,32 +34152,40 @@ a.transcript-message__messaging-origin:focus-visible {
   margin: 0;
 }
 
-.transcript-message__image-grid {
+/* Transcript image galleries (see transcript-image-layout.ts). A single
+   image is one frame that hugs the picture: a fixed 280px row whose width
+   follows the image's aspect ratio, so there are no letterbox bars. Two or
+   more images form a mosaic of equal rows on a 6-track grid; a short last
+   row stretches its tiles to the full width, so the gallery is always a
+   clean rectangle. Width, aspect ratio and row count are set inline from the
+   model, so a narrow column scales the whole mosaic down. */
+.transcript-message__image-grid,
+.transcript-activity__images {
   display: flex;
-  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: flex-start;
-  gap: 6px;
   max-width: 100%;
   min-width: 0;
 }
 
-.transcript-message__image-grid[data-grid-align="end"] {
+.transcript-message__image-grid[data-grid-align="end"],
+.transcript-activity__images[data-grid-align="end"] {
   justify-content: flex-end;
 }
 
-.transcript-message__image-grid[data-grid-mode="single"] {
-  max-width: min(100%, 380px);
+.transcript-message__image-grid:is([data-grid-mode="grid-2"], [data-grid-mode="grid-3"]),
+.transcript-activity__images:is([data-grid-mode="grid-2"], [data-grid-mode="grid-3"]) {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  align-items: stretch;
+  gap: 4px;
+  /* The inline aspect ratio sets the height; without this, the automatic
+     minimum lets a tile's picture push its row taller than the ratio. */
+  min-height: 0;
 }
 
-.transcript-message__image-grid[data-grid-mode="grid-2"] {
-  /* 2 × 128px tiles + 6px gap */
-  max-width: min(100%, 262px);
-}
-
-.transcript-message__image-grid[data-grid-mode="grid-3"] {
-  /* 3 × 112px tiles + 2 × 6px gaps */
-  max-width: min(100%, 348px);
+.transcript-message__image-grid[data-grid-align="end"]:is([data-grid-mode="grid-2"], [data-grid-mode="grid-3"]) {
+  margin-left: auto;
 }
 
 .transcript-message__file-list {
@@ -34865,6 +34881,15 @@ ul.transcript-message__list > li::marker {
 .transcript-message__link:hover {
   color: var(--accent-bright);
   text-decoration-color: currentColor;
+}
+
+/* Code inside a link: [`url`](url), or a code span holding one URL.
+   Inline, not inline-block: a long URL wraps with the sentence instead of
+   becoming its own full-width box, and the link's underline reaches it. */
+.transcript-message__link > .transcript-message__code {
+  display: inline;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
 }
 
 .thread-markdown__file-link {
@@ -38233,11 +38258,12 @@ ul.transcript-message__list > li::marker {
   font-size: 12px;
 }
 
-.transcript-message__image-button {
+.transcript-message__image-button,
+.transcript-activity__image-button {
   position: relative;
   box-sizing: border-box;
   display: flex;
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   align-items: center;
   justify-content: center;
   max-width: 100%;
@@ -38246,11 +38272,15 @@ ul.transcript-message__list > li::marker {
   padding: 0;
   border: 0;
   border-radius: 8px;
-  background: var(--bg-panel-elevated);
+  /* Shows only while the image is pending: a loaded frame has the image's
+     own aspect ratio, so the picture covers it edge to edge. */
+  background: color-mix(in srgb, var(--text-primary) 6%, transparent);
   overflow: hidden;
   cursor: zoom-in;
 }
 
+/* A hairline drawn over the image's edge, so a white capture on the light
+   theme and a black one on the dark theme still read as a shape. */
 .transcript-message__image-button::after,
 .transcript-activity__image-button::after {
   content: "";
@@ -38268,29 +38298,23 @@ ul.transcript-message__list > li::marker {
   box-shadow: inset 0 0 0 1px var(--border-strong);
 }
 
-.transcript-message__image-button[data-seam-bottom="true"] {
-  border-bottom-left-radius: 4px;
-  border-bottom-right-radius: 4px;
-}
-
-.transcript-message__image-button[data-tile-layout="grid-2"],
-.transcript-activity__image-button[data-tile-layout="grid-2"] {
-  flex: 0 0 128px;
-  width: 128px;
-  height: 128px;
-}
-
-.transcript-message__image-button[data-tile-layout="grid-3"],
-.transcript-activity__image-button[data-tile-layout="grid-3"] {
-  flex: 0 0 112px;
-  width: 112px;
-  height: 112px;
+.transcript-message__image-button:is([data-tile-layout="grid-2"], [data-tile-layout="grid-3"]),
+.transcript-activity__image-button:is([data-tile-layout="grid-2"], [data-tile-layout="grid-3"]) {
+  min-width: 0;
+  border-radius: 6px;
 }
 
 .transcript-message__image-button[data-tile-layout="strip"] {
   flex: 0 0 120px;
   width: 120px;
   height: 120px;
+  border-radius: 6px;
+}
+
+/* A small image shows at its own size inside a 44px-minimum target. */
+.transcript-message__image-button[data-image-fit="intrinsic"][data-image-state="loaded"],
+.transcript-activity__image-button[data-image-fit="intrinsic"][data-image-state="loaded"] {
+  background: transparent;
 }
 
 .transcript-message__image-button:focus,
@@ -38302,6 +38326,12 @@ ul.transcript-message__list > li::marker {
 .transcript-activity__image-button:focus-visible:not([data-focus-origin="pointer"]) {
   outline: 2px solid var(--focus-ring);
   outline-offset: 2px;
+}
+
+/* Mosaic tiles sit 4px apart, so their ring goes inside the tile. */
+.transcript-message__image-button:is([data-tile-layout="grid-2"], [data-tile-layout="grid-3"]):focus-visible:not([data-focus-origin="pointer"]),
+.transcript-activity__image-button:is([data-tile-layout="grid-2"], [data-tile-layout="grid-3"]):focus-visible:not([data-focus-origin="pointer"]) {
+  outline-offset: -2px;
 }
 
 /* PwrSnap-style 45deg alpha transparency checkerboard — strictly gated on
@@ -38328,13 +38358,13 @@ ul.transcript-message__list > li::marker {
   background-position: 0 0, 6px 6px;
 }
 
-.transcript-message__image-preview {
+.transcript-message__image-preview,
+.transcript-activity__image {
   display: block;
-  width: auto;
-  max-width: 100%;
-  height: auto;
-  max-height: 100%;
-  object-fit: contain;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: center;
 }
 
 .transcript-message__image-preview[data-deferred="true"],
@@ -38342,71 +38372,58 @@ ul.transcript-message__list > li::marker {
   opacity: 0;
 }
 
-.transcript-message__image-button[data-image-fit="cover"] > .transcript-message__image-preview,
-.transcript-activity__image-button[data-image-fit="cover"] > .transcript-activity__image {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  object-position: center;
+[data-crop-anchor="top"] > :is(.transcript-message__image-preview, .transcript-activity__image) {
+  object-position: center top;
 }
 
-/* Extreme-aspect single-image edge fades and directional continuation cues. */
+[data-crop-anchor="left"] > :is(.transcript-message__image-preview, .transcript-activity__image) {
+  object-position: left center;
+}
+
+[data-image-fit="intrinsic"] > :is(.transcript-message__image-preview, .transcript-activity__image) {
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+/* A cropped strip fades out on the edge where it continues, with the full
+   size in a corner chip; the lightbox shows the whole image. */
 .transcript-image__fade {
   position: absolute;
   z-index: 1;
   pointer-events: none;
 }
 
-.transcript-image__fade--top {
-  top: 0;
-  right: 0;
-  left: 0;
-  height: 36px;
-  background: linear-gradient(
-    to bottom,
-    color-mix(in srgb, var(--bg-app) 72%, transparent),
-    transparent
-  );
-}
-
-.transcript-image__fade--bottom {
+.transcript-image__fade[data-fade-edge="bottom"] {
   right: 0;
   bottom: 0;
   left: 0;
-  height: 44px;
+  height: 56px;
   background: linear-gradient(
     to top,
-    color-mix(in srgb, var(--bg-app) 76%, transparent),
+    color-mix(in srgb, var(--bg-app) 82%, transparent),
     transparent
   );
 }
 
-.transcript-image__fade--left {
-  top: 0;
-  bottom: 0;
-  left: 0;
-  width: 40px;
-  background: linear-gradient(
-    to right,
-    color-mix(in srgb, var(--bg-app) 72%, transparent),
-    transparent
-  );
-}
-
-.transcript-image__fade--right {
+.transcript-image__fade[data-fade-edge="right"] {
   top: 0;
   right: 0;
   bottom: 0;
-  width: 40px;
+  width: 88px;
   background: linear-gradient(
     to left,
-    color-mix(in srgb, var(--bg-app) 72%, transparent),
+    color-mix(in srgb, var(--bg-app) 82%, transparent),
     transparent
   );
 }
 
 .transcript-image__cue {
   position: absolute;
+  right: 6px;
+  bottom: 6px;
   z-index: 2;
   display: inline-flex;
   align-items: center;
@@ -38414,44 +38431,16 @@ ul.transcript-message__list > li::marker {
   padding: 2px 6px;
   border: 1px solid var(--border-subtle);
   border-radius: 4px;
-  background: color-mix(in srgb, var(--bg-panel-elevated) 88%, transparent);
+  background: color-mix(in srgb, var(--bg-panel-elevated) 92%, transparent);
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: 10px;
   font-weight: 600;
   line-height: 1.2;
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   pointer-events: none;
   user-select: none;
-}
-
-.transcript-image__cue--top {
-  top: 6px;
-  left: 50%;
-  transform: translateX(-50%);
-}
-
-.transcript-image__cue--bottom {
-  bottom: 6px;
-  left: 50%;
-  transform: translateX(-50%);
-}
-
-.transcript-image__cue--left {
-  top: 50%;
-  left: 6px;
-  transform: translateY(-50%);
-}
-
-.transcript-image__cue--right {
-  top: 50%;
-  right: 6px;
-  transform: translateY(-50%);
-}
-
-.transcript-image__cue--dims-corner {
-  right: 6px;
-  bottom: 6px;
 }
 
 .transcript-message__image-fallback {
@@ -38465,6 +38454,15 @@ ul.transcript-message__list > li::marker {
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
   background: var(--bg-panel-elevated);
+}
+
+/* In a mosaic the card takes its image's whole tile and clips a long path,
+   so the gallery keeps its rectangle. */
+.transcript-message__image-fallback:is([data-tile-layout="grid-2"], [data-tile-layout="grid-3"]) {
+  justify-self: stretch;
+  min-width: 0;
+  max-width: none;
+  overflow: hidden;
 }
 
 .transcript-message__image-fallback-main {
@@ -42458,6 +42456,76 @@ div.composer-error-row__toggle {
   outline-offset: 1px;
 }
 
+.transcript-questionnaire__freeform-field {
+  display: grid;
+  gap: 8px;
+}
+
+.transcript-questionnaire__images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.transcript-questionnaire__image {
+  position: relative;
+  flex: 0 0 56px;
+  width: 56px;
+  height: 56px;
+  overflow: hidden;
+  border: 1px solid var(--border-subtle);
+  border-radius: 6px;
+  background: var(--bg-input);
+}
+
+.transcript-questionnaire__image--pending {
+  display: block;
+  border-style: dashed;
+}
+
+.transcript-questionnaire__image-preview {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+/* 24px, not the compact composer's 18px: WCAG 2.2 target size, since the
+   thumbnails sit 8px apart. */
+.transcript-questionnaire__image-remove {
+  display: inline-flex;
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  background: var(--bg-panel-elevated);
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.transcript-questionnaire__image-remove:hover:not([disabled]),
+.transcript-questionnaire__image-remove:focus-visible {
+  border-color: var(--accent-border);
+  color: var(--accent-bright);
+}
+
+.transcript-questionnaire__image-remove:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.transcript-questionnaire__image-error {
+  margin: 0;
+  color: var(--danger-text);
+  font-size: 13px;
+}
+
 .thinking-scanner {
   position: relative;
   /* Colour, in one place, so a variant can retune the tint without restating
@@ -42689,53 +42757,7 @@ div.composer-error-row__toggle {
 }
 
 .transcript-activity__images {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  justify-content: flex-start;
-  gap: 6px;
-  max-width: 100%;
-  min-width: 0;
   margin: 10px 12px 0;
-}
-
-.transcript-activity__images[data-grid-mode="single"] {
-  max-width: min(100%, 380px);
-}
-
-.transcript-activity__images[data-grid-mode="grid-2"] {
-  max-width: min(100%, 262px);
-}
-
-.transcript-activity__images[data-grid-mode="grid-3"] {
-  max-width: min(100%, 348px);
-}
-
-.transcript-activity__image-button {
-  position: relative;
-  box-sizing: border-box;
-  display: flex;
-  flex: 0 0 auto;
-  align-items: center;
-  justify-content: center;
-  max-width: 100%;
-  min-width: 44px;
-  min-height: 44px;
-  padding: 0;
-  border: 0;
-  border-radius: 8px;
-  background: var(--bg-panel-elevated);
-  overflow: hidden;
-  cursor: zoom-in;
-}
-
-.transcript-activity__image {
-  display: block;
-  width: auto;
-  max-width: 100%;
-  height: auto;
-  max-height: 100%;
-  object-fit: contain;
 }
 
 .transcript-activity__toggle[aria-expanded="true"] .transcript-activity__chevron {
@@ -53354,6 +53376,273 @@ button.composer__subthread-source-parent:hover {
 .composer-where__action > svg {
   flex: none;
   color: var(--text-secondary);
+}
+
+/* Visible Project + [ Local | New worktree ] bar at the top of a new-thread
+   launchpad composer. Keeps checkout placement one click away while existing
+   threads retain the compact icon-only ComposerWhere control. */
+.composer__launchpad-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.composer__checkout-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  background: var(--bg-panel);
+}
+
+.composer__checkout-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 22px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.composer__checkout-option:hover:not(:disabled):not([aria-pressed="true"]):not(.is-active) {
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.composer__checkout-option[aria-pressed="true"],
+.composer__checkout-option.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.composer__checkout-option:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.composer__checkout-option:disabled {
+  color: var(--text-muted);
+  cursor: default;
+}
+
+/* Day-1 empty launchpad hero shown above the composer when no projects are
+   registered yet. Intentional, compact, Tangerine Terminal tone. */
+.launchpad-empty-hero {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px 16px;
+}
+
+.launchpad-empty-hero__inner {
+  display: flex;
+  width: 100%;
+  max-width: 520px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.launchpad-empty-hero__eyebrow {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.launchpad-empty-hero__title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 24px;
+  font-weight: 650;
+  line-height: 1.2;
+}
+
+.launchpad-empty-hero__description {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.launchpad-empty-hero__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.launchpad-empty-hero__button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.launchpad-empty-hero__button--primary {
+  background: var(--accent-fill);
+  color: var(--button-text);
+}
+
+.launchpad-empty-hero__button--primary:hover:not(:disabled) {
+  background: var(--accent-fill-strong);
+}
+
+.launchpad-empty-hero__button--secondary {
+  border-color: var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+}
+
+.launchpad-empty-hero__button--secondary:hover:not(:disabled) {
+  background: var(--bg-panel-hover);
+}
+
+.launchpad-empty-hero__button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.launchpad-empty-hero__button:disabled {
+  border-color: var(--border-subtle);
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.launchpad-empty-hero__error {
+  margin: 2px 0 0;
+  color: var(--danger-text);
+  font-size: 12px;
+}
+
+/* Post-Thread-1 contextual CTA to start Thread 2 in an isolated Git worktree. */
+.second-thread-worktree-cta {
+  display: flex;
+  width: calc(100% - 32px);
+  max-width: var(--chat-column-max);
+  box-sizing: border-box;
+  margin: 0 auto 8px;
+  padding: 8px 12px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+
+.second-thread-worktree-cta__body {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+}
+
+.second-thread-worktree-cta__icon {
+  flex: none;
+  color: var(--accent-bright);
+}
+
+.second-thread-worktree-cta__copy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.second-thread-worktree-cta__title {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.second-thread-worktree-cta__detail {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.second-thread-worktree-cta__actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.second-thread-worktree-cta__button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--accent-border);
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.second-thread-worktree-cta__button:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  background: var(--bg-panel-hover);
+}
+
+.second-thread-worktree-cta__button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.second-thread-worktree-cta__dismiss {
+  display: inline-flex;
+  width: 26px;
+  height: 26px;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.second-thread-worktree-cta__dismiss:hover {
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.second-thread-worktree-cta__dismiss:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
 }
 
 /* The environment, its command and ▶ as one split pill: the left half runs

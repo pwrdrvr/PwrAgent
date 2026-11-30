@@ -1084,6 +1084,68 @@ describe("ThreadMarkdown", () => {
     expect(screen.queryByRole("link", { name: "Bad" })).not.toBeInTheDocument();
   });
 
+  it("ends a bare link at full-width punctuation and closes the bold around it", () => {
+    const { container } = render(
+      <ThreadMarkdown
+        text={"请看https://example.com/docs，然后继续。\n\n**文档：https://example.com/guide**。"}
+      />
+    );
+
+    const docs = screen.getByRole("link", { name: "https://example.com/docs" });
+    expect(docs).toHaveAttribute("href", "https://example.com/docs");
+    expect(docs.parentElement).toHaveTextContent("请看https://example.com/docs，然后继续。");
+    const guide = screen.getByRole("link", { name: "https://example.com/guide" });
+    expect(guide).toHaveAttribute("href", "https://example.com/guide");
+    expect(guide.closest("strong")).toHaveTextContent("文档：https://example.com/guide");
+    expect(container).not.toHaveTextContent("**");
+  });
+
+  it("opens a URL the model wrapped in a code span", () => {
+    const issueUrl = "https://linear.app/pwrdrvr/issue/PWR-275/anchor-active-working-for-group";
+    const { container } = render(
+      <ThreadMarkdown
+        text={`- Linear issue: **PWR-275** (\`${issueUrl}\`)\n- Dev server: \`http://localhost:5173/status\``}
+      />
+    );
+
+    const issueLink = screen.getByRole("link", { name: issueUrl });
+    expect(issueLink).toHaveAttribute("href", issueUrl);
+    expect(issueLink).toHaveAttribute("target", "_blank");
+    expect(issueLink).toHaveClass("transcript-message__link");
+    // The span keeps its code face inside the link, as [`url`](url) does.
+    expect(issueLink.querySelector("code.transcript-message__code")).toHaveTextContent(issueUrl);
+    expect(screen.getByRole("link", { name: "http://localhost:5173/status" }))
+      .toHaveAttribute("href", "http://localhost:5173/status");
+    expect(container.querySelectorAll("a")).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: "Copy inline code" })).not.toBeInTheDocument();
+  });
+
+  it("keeps code spans that only look like URLs as copyable code", () => {
+    render(
+      <ThreadMarkdown
+        text={[
+          "`linear.app/pwrdrvr/issue/PWR-275`",
+          "`http://example.com/plain-http`",
+          "`javascript:alert(1)`",
+          "`https://api.github.com/repos/{owner}/{repo}`",
+          "`https://github.com/.../pull/1`",
+          "`see https://example.com/docs`",
+          // No thread navigation here, so a thread URL has nowhere to open.
+          "`pwragent://thread/0198c6f2-3b1a-7c00-8000-000000000001`",
+        ].join(" ")}
+      />
+    );
+
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "Copy inline code" })).toHaveLength(7);
+  });
+
+  it("does not link URLs inside fenced code blocks", () => {
+    render(<ThreadMarkdown text={"```sh\ncurl https://example.com/api\n```"} />);
+
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+  });
+
   it("renders skill links as chips", () => {
     render(
       <ThreadMarkdown

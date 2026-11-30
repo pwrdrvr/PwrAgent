@@ -1090,6 +1090,8 @@ export const PROFILES_REORDER_CHANNEL = "profiles:reorder";
 export const PROFILES_SET_MENU_VISIBILITY_CHANNEL = "profiles:set-menu-visibility";
 export const PROFILES_GRADUATE_BOOTSTRAP_CONFIG_CHANNEL =
   "profiles:graduate-bootstrap-config";
+export const PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL =
+  "profiles:activate-graduated-bootstrap";
 export const APP_GET_BOOT_INFO_CHANNEL = "app:get-boot-info";
 export const APP_QUIT_CHANNEL = "app:quit";
 export const QUIT_BLOCKERS_READ_CHANNEL = "quit-blockers:read";

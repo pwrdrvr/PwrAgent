@@ -11,7 +11,7 @@ import {
   sandboxedGitConfigTodoKey,
 } from "../acp/antigravity-sandbox-git-config";
 import { managedReviewEscalationDecline } from "../app-server/managed-review-approvals";
-import { buildManagedReviewPrompt } from "../app-server/managed-review";
+import { antigravityReviewCommands, buildManagedReviewPrompt } from "../app-server/managed-review";
 
 // Captured from Antigravity 1.5.20's Auto-mode sandbox on macOS: Git stops on
 // a global config include the sandbox will not let it read.
@@ -98,9 +98,36 @@ describe("Antigravity review prompt", () => {
   const target = { type: "baseBranch" as const, branch: "main" };
 
   it("tells an Antigravity reviewer how to run git in its sandbox", () => {
-    const prompt = buildManagedReviewPrompt(target, { antigravitySandbox: true });
+    const prompt = buildManagedReviewPrompt(target, { antigravityCommands: "sandboxed" });
     expect(prompt).toContain("Never request a sandbox bypass");
     expect(prompt).toContain("GIT_CONFIG_GLOBAL=/dev/null git");
+  });
+
+  // Rule: the prompt describes the commands the reviewer can actually run.
+  // Default and Plan ask for every command, and a review declines them all.
+  it("tells an Antigravity reviewer without Auto that shell commands are unavailable", () => {
+    const prompt = buildManagedReviewPrompt(target, { antigravityCommands: "unavailable" });
+    expect(prompt).toMatch(/shell commands are unavailable/i);
+    expect(prompt).toMatch(/file-reading/);
+    expect(prompt).not.toContain("sandbox");
+    expect(prompt).not.toContain("GIT_CONFIG_GLOBAL");
+  });
+
+  // Rule: the start seeds `auto` before the session replies, so the reviewer
+  // is told it has the sandbox only when every mode field present says so.
+  it("reports sandboxed commands only when every applied mode field is Auto", () => {
+    const modeArbitrary = fc.option(fc.constantFrom("auto", "default", "plan", "accept-edits"), { nil: undefined });
+    fc.assert(fc.property(modeArbitrary, modeArbitrary, (currentModeId, configured) => {
+      const present = [currentModeId, configured].filter((mode) => mode !== undefined);
+      expect(antigravityReviewCommands({
+        ...(currentModeId ? { currentModeId } : {}),
+        ...(configured ? { configValues: { mode: configured } } : {}),
+        updatedAt: 1,
+      })).toBe(present.length > 0 && present.every((mode) => mode === "auto") ? "sandboxed" : "unavailable");
+    }));
+    expect(antigravityReviewCommands({
+      currentModeId: "auto", configValues: { mode: "default" }, updatedAt: 1,
+    })).toBe("unavailable");
   });
 
   it("leaves other reviewers without the sandbox guidance", () => {
@@ -113,7 +140,7 @@ describe("Antigravity review prompt", () => {
       url: "https://github.com/o/r/pull/1",
       snapshot: { mergeBaseCommit: "a".repeat(40), headCommit: "b".repeat(40) },
     } as Parameters<typeof buildManagedReviewPrompt>[0], {
-      antigravitySandbox: true,
+      antigravityCommands: "sandboxed",
       pinnedPatchFile: "review.patch",
     });
     expect(prompt).toContain("do not run git");

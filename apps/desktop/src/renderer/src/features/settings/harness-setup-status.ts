@@ -257,7 +257,9 @@ export function claudeSetupStatus(
           id: "account",
           state: "next",
           label: "Not signed in",
-          detail: "Sign in to your Claude account. Claude Code keeps this sign-in, so your terminal uses it too. It is separate from PwrAgent.",
+          detail: installation.gatewayUrl
+            ? "Sign in through your LLM gateway, or switch to a Claude account. Claude Code keeps this sign-in, so your terminal uses it too. It is separate from PwrAgent."
+            : "Sign in to your Claude account, or through your organization's LLM gateway. Claude Code keeps this sign-in, so your terminal uses it too. It is separate from PwrAgent.",
           action: "sign-in",
         },
         readyWaiting(2),

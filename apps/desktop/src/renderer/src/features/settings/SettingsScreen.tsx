@@ -1863,6 +1863,11 @@ function SettingsSectionBody(props: {
           models: { audioTranscriptionEnabled },
         });
       }}
+      onClaudeContextWindowChange={async (claudeContextWindow) => {
+        return await props.settings.writeConfig({
+          models: { claudeContextWindow },
+        });
+      }}
       onSaveCodexFastAllowed={async (allowFast) => {
         return await props.settings.writeConfig({
           models: {

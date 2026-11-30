@@ -171,7 +171,7 @@ export function getThreadTodoFeed(): ThreadTodoFeed {
   return feed;
 }
 
-export function resetThreadTodoServiceForTests(): void {
+export function disposeThreadTodoService(): void {
   feed = null;
   unsubscribeArchive?.();
   unsubscribeArchive = undefined;
@@ -179,6 +179,10 @@ export function resetThreadTodoServiceForTests(): void {
   listProjectCandidates = undefined;
   service = null;
   resetThreadReviewServiceForTests();
+}
+
+export function resetThreadTodoServiceForTests(): void {
+  disposeThreadTodoService();
 }
 
 /**

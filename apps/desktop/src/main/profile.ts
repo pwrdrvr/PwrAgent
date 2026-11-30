@@ -314,6 +314,20 @@ export function resolveActiveProfileName(options?: {
   return resolveActiveProfileNameUncached(options);
 }
 
+export function setActiveProfileNameForBootstrapGraduation(
+  profileName: string,
+): string {
+  const normalized = normalizeProfileName(profileName);
+  if (!normalized) {
+    throw new Error(
+      `Profile name "${profileName}" must contain at least one letter or number.`,
+    );
+  }
+  cachedProcessActiveProfileName = normalized;
+  process.env[PWRAGENT_PROFILE_ENV] = normalized;
+  return normalized;
+}
+
 export function resetCachedActiveProfileNameForTests(): void {
   cachedProcessActiveProfileName = undefined;
 }

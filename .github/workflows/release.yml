@@ -376,6 +376,7 @@ jobs:
     # Both architectures wait for all validation lanes before requesting approval.
     needs:
       - prepare
+      - outpost-validate
       - lint
       - test
     timeout-minutes: 60
@@ -490,9 +491,7 @@ jobs:
     name: Package Linux (${{ matrix.builder_arch }})
     runs-on: ${{ matrix.runner }}
     needs:
-      - prepare
-      - lint
-      - test
+      - outpost-validate
     timeout-minutes: 45
     permissions:
       contents: read
@@ -565,9 +564,7 @@ jobs:
     name: Prepare Windows signing input
     runs-on: windows-latest
     needs:
-      - prepare
-      - lint
-      - test
+      - outpost-validate
     timeout-minutes: 45
     outputs:
       signing-input-sha256: ${{ steps.archive.outputs.sha256 }}
@@ -632,7 +629,12 @@ jobs:
     # not check out source or install project dependencies/lifecycle scripts.
     environment: windows-signing
     runs-on: windows-2022
-    needs: windows-prepare
+    needs:
+      - windows-prepare
+      - prepare
+      - outpost-validate
+      - lint
+      - test
     timeout-minutes: 45
     permissions:
       contents: read
@@ -739,6 +741,9 @@ jobs:
       - linux-package
       - assemble-macos
       - windows-sign
+      - outpost-validate
+      - lint
+      - test
     timeout-minutes: 45
     permissions:
       contents: write

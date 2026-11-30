@@ -17,6 +17,11 @@ the CLI owns sign-in, and opts in to CLI behavior that PwrAgent renders:
 | `CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS=1` | `session_state_changed` `idle` ends a turn's work. |
 | `CLAUDE_CODE_ARTIFACT=1` | Turns on artifacts (see below). |
 | `CLAUDE_CODE_ARTIFACT_AUTO_OPEN=0` | A publish does not open the browser. |
+| `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` | A gateway's `GET /v1/models` reaches the model picker (see below). |
+| `CLAUDE_CODE_DISABLE_1M_CONTEXT=1` | Only when Settings → Claude → Context window is Standard. |
+
+Each is set only when the operator's environment has not set it, so an
+operator's `0` wins.
 
 ## LLM gateway sign-in
 
@@ -47,10 +52,44 @@ the gateway token.
   `/oauth/token`. After sign-in, every session sends `Authorization: Bearer`
   to the gateway, and `claude auth status` reports `apiProvider: "gateway"`
   (`authMethod: "gateway"` here). The launch environment does not change.
+- A finished sign-in, an account sign-in and a sign-out each re-read the
+  model catalog at once; the old sign-in's catalog is dropped first.
 - `claude auth logout` removes every Claude Code login. Stopping the gateway
   runs it only while the gateway is the active sign-in.
 - Other providers (API key, Bedrock, Vertex AI, Foundry, OIDC, helper
   scripts) are recognised as `external` and are not configured here.
+
+## Gateway models and the 1M context window
+
+Claude Code 2.1.330 asks a gateway for its models (`GET <gateway>/v1/models
+?limit=1000`, with its own gateway token) only when
+`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY` is set; a gateway can also push
+it through `/managed/settings`. Without it Claude Code logs `[Bootstrap]
+Skipped gateway /v1/models` and offers a short built-in list for third-party
+providers (its `gateway` alias targets: Opus 4.7, Sonnet 4.6). PwrAgent
+never calls the gateway itself.
+
+- `supportedModels()` answers from the list Claude Code stored last time.
+  Its start-up fetch lands a moment after initialize, so model discovery
+  ([claude-models.ts](../src/main/claude/claude-models.ts)) passes
+  `debugFile` (a private temporary folder, removed afterwards), waits for
+  the `[Bootstrap]` line that settles the fetch (`Cache updated`,
+  `Cache unchanged`, `… failed`, `Skipped …`), and calls `reinitialize()`
+  when the stored list changed. A CLI that logs no bootstrap line within
+  2.5 s is not waited on.
+- The main log records the request Claude Code makes, its `[Bootstrap]` and
+  `[gatewayDiscovery]` lines, and the model ids it served. Display names stay
+  out: a gateway can name models anything.
+- Claude Code lists the 1M variant of Opus 4.6 and Sonnet 4.6 as a second
+  row (`X[1m]`). The picker shows one row named after `X` that runs `X[1m]`,
+  Claude Code's own default. Other current models run their 1M window
+  natively. The Context window setting's Standard choice sets
+  `CLAUDE_CODE_DISABLE_1M_CONTEXT=1`, which drops the `[1m]` rows and runs
+  every model at its standard window.
+- A model discovery serves the sign-in and window it started under. A
+  sign-in or Context window change starts a new one and never reuses or
+  publishes an older answer
+  ([model test](../src/main/__tests__/claude-model-catalog-ordering.property.test.ts)).
 
 ## Session reads
 

@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { canRetryAfterShutdown, groupUnitRetries, isUnitRunComplete, planE2eRetry, planUnitRetry, verifyE2eRetry, verifyInitialE2eRun, verifyInitialUnitRun, verifyUnitRetry } from "./retry-failures.mjs";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { canRetryAfterShutdown, describeUnfinishedUnitRun, groupUnitRetries, isUnitRunComplete, planE2eRetry, planUnitRetry, verifyE2eRetry, verifyInitialE2eRun, verifyInitialUnitRun, verifyUnitRetry } from "./retry-failures.mjs";
 
 const test = (id, name, state = "failed") => ({ id, name, state });
 const report = (tests, overrides = {}) => ({
@@ -70,6 +75,54 @@ describe("unit retry selection", () => {
     expect(groupUnitRetries(plan, first).map((group) => group.tests.length)).toEqual([2]);
     first.suites[1].tests[1].name = "one";
     expect(groupUnitRetries(plan, first).map((group) => group.tests.length)).toEqual([1, 1]);
+  });
+
+  it("explains a first run that was killed before it finished", () => {
+    const running = {
+      complete: false,
+      shutdownComplete: false,
+      reason: "running",
+      unhandledErrors: 0,
+      completion: { plannedModules: 14, finishedModules: 2, elapsedMs: 591_400, unfinishedModules: Array.from({ length: 12 }, (_, i) => ["desktop-main", `/u${i}`]) },
+      suites: [
+        { project: "desktop-main", file: "/a", errors: 0, tests: [test("a", "flaky"), test("b", "fine", "passed")] },
+        { project: "desktop-main", file: "/b", errors: 1, tests: [] },
+      ],
+    };
+    const lines = describeUnfinishedUnitRun(running);
+    expect(lines[0]).toContain("after 591s shows 2 of 14 modules finished");
+    expect(lines).toContain("- desktop-main: /a — flaky");
+    expect(lines).toContain("- desktop-main: /b");
+    expect(lines.filter((line) => line.startsWith("- desktop-main: /u"))).toHaveLength(10);
+    expect(lines).toContain("- … and 2 more");
+    expect(() => planUnitRetry(running, 20)).toThrow();
+    for (const finished of [report([test("a", "a")]), { ...running, reason: "failed" }, { ...running, completion: undefined }]) {
+      expect(describeUnfinishedUnitRun(finished)).toBeUndefined();
+    }
+  });
+
+  it("reports the unfinished run from the retry step and fails the lane", () => {
+    const cwd = mkdtempSync(path.join(os.tmpdir(), "pwragent-retry-step-"));
+    try {
+      const script = fileURLToPath(new URL("./run-retry-failures.mjs", import.meta.url));
+      const run = () => spawnSync(process.execPath, [script, "unit"], { cwd, encoding: "utf8", env: { ...process.env, GITHUB_STEP_SUMMARY: "" } });
+      const missing = run();
+      expect(missing.status).toBe(1);
+      expect(missing.stdout).toContain("wrote no report");
+      mkdirSync(path.join(cwd, ".local", "ci", "retry"), { recursive: true });
+      writeFileSync(path.join(cwd, ".local", "ci", "retry", "unit-first.json"), JSON.stringify({
+        complete: false, shutdownComplete: false, reason: "running", unhandledErrors: 0,
+        completion: { plannedModules: 2, finishedModules: 1, elapsedMs: 600_000, unfinishedModules: [["desktop-main", "/slow"]] },
+        suites: [{ project: "desktop-main", file: "/a", errors: 0, tests: [test("a", "flaky")] }],
+      }));
+      const killed = run();
+      expect(killed.status).toBe(1);
+      expect(killed.stdout).toContain("the first run did not finish");
+      expect(killed.stdout).toContain("- desktop-main: /a — flaky");
+      expect(killed.stdout).toContain("- desktop-main: /slow");
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
   });
 });
 

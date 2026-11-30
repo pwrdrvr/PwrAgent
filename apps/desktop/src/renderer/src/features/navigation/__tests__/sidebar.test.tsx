@@ -1182,7 +1182,7 @@ describe("Sidebar", () => {
     it("offers Start Chat and Add Project Folder under the empty state", () => {
       const { onCreateThreadWithoutDirectory, onAddProjectDirectory } = renderStartActions();
 
-      const startChat = screen.getByRole("button", { name: "Start Chat" });
+      const startChat = screen.getByRole("button", { name: "New scratch thread" });
       const addFolder = screen.getByRole("button", { name: "Add Project Folder" });
       expect(
         screen.getByText("No threads yet.").compareDocumentPosition(startChat)
@@ -1207,7 +1207,7 @@ describe("Sidebar", () => {
       });
 
       const row = screen.getByRole("button", { name: /^Cross-project cleanup/ });
-      const startChat = screen.getByRole("button", { name: "Start Chat" });
+      const startChat = screen.getByRole("button", { name: "New scratch thread" });
       expect(row.compareDocumentPosition(startChat) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
       expect(startChat.closest(".sidebar-start-actions")).not.toHaveClass("sidebar-start-actions--lead");
       // In the scrolling lane, so it scrolls with the rows, but not in the
@@ -1222,14 +1222,14 @@ describe("Sidebar", () => {
     it("stays out of the way until a provider can start a chat", () => {
       renderStartActions({ backends: backends.map((backend) => ({ ...backend, available: false })) });
 
-      expect(screen.queryByRole("button", { name: "Start Chat" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "New scratch thread" })).not.toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Add Project Folder" })).not.toBeInTheDocument();
     });
 
     it("waits for the list to load", () => {
       renderStartActions({ loading: true });
 
-      expect(screen.queryByRole("button", { name: "Start Chat" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "New scratch thread" })).not.toBeInTheDocument();
     });
 
     it("holds each action while it is already in flight", () => {
@@ -1238,7 +1238,7 @@ describe("Sidebar", () => {
         creatingThread: { backend: "codex", executionMode: "default" },
       });
 
-      const startChat = screen.getByRole("button", { name: "Start Chat" });
+      const startChat = screen.getByRole("button", { name: "New scratch thread" });
       const addFolder = screen.getByRole("button", { name: "Adding Project Folder…" });
       for (const button of [startChat, addFolder]) {
         expect(button).toHaveAttribute("aria-disabled", "true");
@@ -1284,7 +1284,7 @@ describe("Sidebar", () => {
     await screen.findByRole("menuitem", { name: "New chat in PwrAgnt" });
 
     fireEvent.click(
-      screen.getByRole("menuitem", { name: "New chat without a directory" })
+      screen.getByRole("menuitem", { name: "New scratch thread" })
     );
     expect(onCreateThreadWithoutDirectory).toHaveBeenCalledTimes(1);
     expect(onCreateThread).not.toHaveBeenCalled();
@@ -7735,7 +7735,7 @@ describe("Sidebar", () => {
     const rows = lane!.querySelector('[role="list"]');
     expect(rows).not.toBeNull();
     expect(rows!.nextElementSibling).toBe(loadMore);
-    const startChat = screen.getByRole("button", { name: "Start Chat" });
+    const startChat = screen.getByRole("button", { name: "New scratch thread" });
     expect(lane!.contains(startChat)).toBe(true);
     expect(
       loadMore.compareDocumentPosition(startChat) & Node.DOCUMENT_POSITION_FOLLOWING,
@@ -7756,7 +7756,7 @@ describe("Sidebar", () => {
         rebaseline: async () => undefined, restart: async () => undefined, setVisibleAnchor: () => undefined }} />);
     const loadMore = screen.getByRole("button", { name: "Load more directories" });
     expect(loadMore.closest(".sidebar-list--dense")).not.toBeNull();
-    const startChat = screen.getByRole("button", { name: "Start Chat" });
+    const startChat = screen.getByRole("button", { name: "New scratch thread" });
     expect(
       loadMore.compareDocumentPosition(startChat) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();

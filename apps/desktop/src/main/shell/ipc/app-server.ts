@@ -323,7 +323,6 @@ function withLaunchpadWindowOwner<
 
 const threadSearchControllers = new Map<number, AbortController>();
 
-const navigationQueryPool = getDesktopNavigationQueryPool();
 const navigationQueryConsumersBySender = new Map<number, Set<string>>();
 let nextTransientNavigationConsumer = 0;
 async function withNavigationConsumer<T>(event: IpcMainInvokeEvent, consumerId: string | undefined,
@@ -338,7 +337,8 @@ async function withNavigationConsumer<T>(event: IpcMainInvokeEvent, consumerId: 
     consumers = new Set();
     navigationQueryConsumersBySender.set(senderId, consumers);
     event.sender.once("destroyed", () => {
-      for (const token of navigationQueryConsumersBySender.get(senderId) ?? []) navigationQueryPool.release(token);
+      const pool = getDesktopNavigationQueryPool();
+      for (const token of navigationQueryConsumersBySender.get(senderId) ?? []) pool.release(token);
       navigationQueryConsumersBySender.delete(senderId);
       void navigationAttentionViewLeases.releaseSender(senderId);
     });
@@ -355,7 +355,7 @@ async function withNavigationConsumer<T>(event: IpcMainInvokeEvent, consumerId: 
   finally {
     if (consumerId === undefined) {
       consumers.delete(token);
-      navigationQueryPool.release(token);
+      getDesktopNavigationQueryPool().release(token);
     }
   }
 }
@@ -878,7 +878,7 @@ export function registerAppServerIpcHandlers(
   ipcMain.handle(NAVIGATION_QUERY_RELEASE_CHANNEL, async (event, consumerId: string) => {
     const token = JSON.stringify([event.sender.id, consumerId]);
     navigationQueryConsumersBySender.get(event.sender.id)?.delete(token);
-    navigationQueryPool.release(token);
+    getDesktopNavigationQueryPool().release(token);
   });
   ipcMain.removeHandler(NAVIGATION_PROJECT_PROOF_CHANNEL);
   ipcMain.handle(NAVIGATION_PROJECT_PROOF_CHANNEL, (event, view: unknown, token: unknown) =>
@@ -1805,8 +1805,9 @@ export async function disposeAppServerIpcHandlers(): Promise<void> {
   await navigationAttentionViewLeases.dispose();
   ipcMain.removeHandler(NAVIGATION_QUERY_RELEASE_CHANNEL);
   ipcMain.removeHandler(NAVIGATION_PROJECT_PROOF_CHANNEL);
+  const pool = getDesktopNavigationQueryPool();
   for (const consumers of navigationQueryConsumersBySender.values()) {
-    for (const token of consumers) navigationQueryPool.release(token);
+    for (const token of consumers) pool.release(token);
   }
   navigationQueryConsumersBySender.clear();
   ipcMain.removeHandler(GITHUB_PR_AUTHENTICATION_FAILURE_ACK_CHANNEL);

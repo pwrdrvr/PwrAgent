@@ -5,7 +5,11 @@ import { ThreadTurnQueue } from "@pwragent/owner-core/thread-turn-queue";
 import { ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
 import type { RecreateThreadWorktreeResponse, WorktreeSnapshotSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import type { ThreadGitActionRefusal } from "@pwragent/shared/contracts/thread-git-actions";
-import { ACTIVE_TURN_HANDOFF_ERROR, ACTIVE_TURN_WORKSPACE_RECOVERY_ERROR } from "../app-server/backend-registry-runtime-helpers";
+import {
+  ACTIVE_TURN_HANDOFF_ERROR,
+  ACTIVE_TURN_WORKSPACE_RECOVERY_ERROR,
+  withDirectTurnStart,
+} from "../app-server/backend-registry-runtime-helpers";
 import { ThreadWorkspaceService } from "../app-server/thread-workspace-service";
 import { checkWorktreeDirectory } from "../app-server/worktree-directory-probe";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
@@ -168,6 +172,8 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
     else gitThreads.delete(threadId);
   };
   const violations: string[] = [];
+  let sends = 0;
+  let delivered = 0;
   /** Operations still in flight, with the thread each one is for. */
   const unsettled = new Map<Promise<unknown>, string>();
   const starts: string[] = [];
@@ -204,7 +210,11 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
     isThreadActive: (identity) => running.has(identity.threadId)
       || service.threadHasBlockingWorkspaceMove(identity)
       || service.threadCheckoutReserved(identity),
-    startTurn: async (entry) => await lifecycle.run(entry, async () => beginTurn(entry.threadId)),
+    startTurn: async (entry) => await lifecycle.run(entry, async () => {
+      const turn = beginTurn(entry.threadId);
+      delivered += 1;
+      return turn;
+    }),
   });
   closers.push(() => queue.close());
   const checkoutRecoveryLocks = new PerKeyAsyncLock();
@@ -468,6 +478,7 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
         }
         gits[0]?.finish();
       } else if (step.kind === "send") {
+        sends += 1;
         void track(queue.submit({
           backend: "codex", threadId: step.thread, origin: "manual", input: [{ type: "text", text: "go" }],
         }), step.thread);
@@ -475,13 +486,12 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
         // The owner refuses a thread's own Resume or Retry while it moves
         // workspaces, outside this model; the oracle is about other threads.
         if (moving.has(step.thread)) continue;
-        // A direct start racing the thread's own queued send is a same-thread
-        // race outside this oracle: both wait at admission, the provider
-        // refuses the second, and when that is the queued send the queue holds
-        // it as a failed send. It happens on main with a Git action too.
         const identity = { backend: "codex" as const, threadId: step.thread };
-        if (queue.hasDispatchInFlight(identity) || queue.getQueuedEntries(identity).length > 0) continue;
-        void track(lifecycle.run({ backend: "codex", threadId: step.thread }, async () => beginTurn(step.thread)), step.thread);
+        const queueHasClaimedDispatch = queue.hasDispatchInFlight(identity);
+        void track(withDirectTurnStart(queue, identity, () => lifecycle.run(identity, async () => {
+          if (queueHasClaimedDispatch) violations.push(`${step.thread}'s direct start reached the provider during queued dispatch`);
+          return beginTurn(step.thread);
+        })), step.thread);
       } else if (step.kind === "gitInit") {
         // A Git action keys its reservation when it starts; the model does
         // not move a checkout under one that is in flight.
@@ -521,8 +531,10 @@ async function replay({ folders: generated, commands, linkedWorktreePresent = tr
       }
       await flush();
     }
-    expect({ violations, stuck: unsettled.size, queued: queued() })
-      .toEqual({ violations: [], stuck: 0, queued: [0, 0, 0] });
+    // With the modeled successful turns, each send reaches the provider once,
+    // even when a direct start races it through checkout admission.
+    expect({ violations, stuck: unsettled.size, queued: queued(), delivered })
+      .toEqual({ violations: [], stuck: 0, queued: [0, 0, 0], delivered: sends });
     if (expectedStarts) expect(starts).toEqual(expectedStarts);
   } finally {
     queue.close();
@@ -598,6 +610,15 @@ describe("checkout-wide Git reservation", () => {
     await replay({ folders: { a: "/w/repo", b: "/w/repo", c: "/w/linked" }, commands: [
       { kind: "git", thread: "a" }, { kind: "start", thread: "c" }, { kind: "settle", thread: "c" },
       { kind: "tick" }, { kind: "git", thread: "c" },
+    ] });
+  });
+
+  // C's queued send is released while A still holds a different checkout.
+  // Both starts used to resolve C's checkout, and the direct start could win.
+  it("delivers a queued send when a direct start races its release during another checkout's reservation", async () => {
+    await replay({ folders: { a: "/w/repo", b: "/w/repo", c: "/w/linked" }, commands: [
+      { kind: "git", thread: "c" }, { kind: "send", thread: "c" }, { kind: "git", thread: "a" },
+      { kind: "finishGit" }, { kind: "start", thread: "c" }, { kind: "tick" },
     ] });
   });
 

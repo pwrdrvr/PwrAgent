@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -66,6 +66,53 @@ describe("CI completion reporters", () => {
       expect(report.complete).toBe(complete);
       expect(report.tests[0].durationMs).toBe(results[0]?.duration ?? 0);
     }
+  });
+
+  it("logs failed Vitest assertions before run end and bounds their report fields", () => {
+    const destination = reportFile();
+    const logError = vi.fn();
+    const reporter = new VitestReporter();
+    reporter.onInit({ config: {}, logger: { error: logError } });
+    const error = {
+      message: `cut 133: ${"x".repeat(5_000)}`,
+      diff: `\x1b[31m- <div>received</div>\x1b[39m\n${"🧪".repeat(2_000)}`,
+      stack: "AssertionError: cut 133\n    at /test.mjs:32:5\n    at /runner.mjs:9:3",
+    };
+    const project = { name: "desktop-renderer" };
+    const tests = ["failed", "passed", "skipped"].map((state) => ({
+      id: state,
+      project,
+      fullName: state,
+      result: () => ({ state, errors: [error] }),
+      options: { mode: "run" },
+    }));
+    for (const test of tests) {
+      reporter.onTestCaseReady(test);
+      reporter.onTestCaseResult(test);
+    }
+    expect(logError).toHaveBeenCalledTimes(1);
+    expect(logError.mock.calls[0][0]).toContain("cut 133:");
+    expect(logError.mock.calls[0][0]).toContain("- <div>received</div>");
+    expect(logError.mock.calls[0][0]).toContain("/test.mjs:32:5");
+
+    reporter.onTestRunEnd([{
+      project,
+      moduleId: "/test.mjs",
+      errors: () => [],
+      children: { allSuites: () => [], allTests: () => tests },
+    }], [], "failed");
+    const [failed, passed, skipped] = JSON.parse(readFileSync(destination, "utf8")).suites[0].tests;
+    expect(failed).toMatchObject({ state: "failed", started: true, completed: true });
+    const { message, diff, stackLocation } = failed.failure;
+    expect(message).toMatch(/^cut 133: x/);
+    expect(Buffer.byteLength(message)).toBeLessThanOrEqual(1024);
+    expect(diff).toMatch(/^- <div>received<\/div>\n🧪/u);
+    expect(diff).toMatch(/…$/u);
+    expect(diff).not.toMatch(/[\u001b\ufffd]/u);
+    expect(Buffer.byteLength(diff)).toBeLessThanOrEqual(4096);
+    expect(stackLocation).toBe("/test.mjs:32:5");
+    expect(passed).not.toHaveProperty("failure");
+    expect(skipped).not.toHaveProperty("failure");
   });
 
   it("compares each collected Vitest test ID with the module's final results", async () => {

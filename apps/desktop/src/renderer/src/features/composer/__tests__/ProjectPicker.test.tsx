@@ -54,7 +54,7 @@ const unlinked: NavigationDirectorySummary = {
 };
 
 describe("ProjectPicker", () => {
-  it("reads 'No selected project' with a dashed trigger when no value is set", () => {
+  it("reads 'Scratch' with a dashed trigger when no value is set", () => {
     render(
       <ProjectPicker
         directories={[dirA]}
@@ -64,7 +64,7 @@ describe("ProjectPicker", () => {
     );
 
     const trigger = screen.getByRole("button", { name: /choose a project/i });
-    expect(trigger).toHaveTextContent("No selected project");
+    expect(trigger).toHaveTextContent("Scratch");
     expect(trigger.className).toContain("is-empty");
   });
 
@@ -275,7 +275,7 @@ describe("ProjectPicker", () => {
     expect(screen.getByText(/no tracked directories yet/i)).toBeInTheDocument();
   });
 
-  it("renders 'Chat without a directory' only when onSelectNoDirectory is provided", () => {
+  it("renders 'Scratch thread' only when onSelectNoDirectory is provided", () => {
     const { rerender } = render(
       <ProjectPicker
         directories={[dirA]}
@@ -285,7 +285,7 @@ describe("ProjectPicker", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: /choose a project/i }));
     expect(
-      screen.queryByRole("button", { name: /chat without a directory/i }),
+      screen.queryByRole("button", { name: /scratch thread/i }),
     ).not.toBeInTheDocument();
 
     rerender(
@@ -297,11 +297,11 @@ describe("ProjectPicker", () => {
       />,
     );
     expect(
-      screen.getByRole("button", { name: /chat without a directory/i }),
+      screen.getByRole("button", { name: /scratch thread/i }),
     ).toBeInTheDocument();
   });
 
-  it("marks 'Chat without a directory' active and invokes onSelectNoDirectory", () => {
+  it("marks 'Scratch thread' active and invokes onSelectNoDirectory", () => {
     const onSelectNoDirectory = vi.fn();
     render(
       <ProjectPicker
@@ -314,7 +314,7 @@ describe("ProjectPicker", () => {
 
     // No value set → the launchpad is directory-less, so the row is active.
     fireEvent.click(screen.getByRole("button", { name: /choose a project/i }));
-    const row = screen.getByRole("button", { name: /chat without a directory/i });
+    const row = screen.getByRole("button", { name: /scratch thread/i });
     expect(row).toHaveAttribute("aria-pressed", "true");
     expect(row.className).toContain("is-active");
 
@@ -322,7 +322,7 @@ describe("ProjectPicker", () => {
     expect(onSelectNoDirectory).toHaveBeenCalledOnce();
   });
 
-  it("does not mark 'Chat without a directory' active when a directory is selected", () => {
+  it("does not mark 'Scratch thread' active when a directory is selected", () => {
     render(
       <ProjectPicker
         value={dirA}
@@ -335,7 +335,7 @@ describe("ProjectPicker", () => {
 
     fireEvent.click(screen.getByRole("button", { name: /project: pwragent/i }));
     expect(
-      screen.getByRole("button", { name: /chat without a directory/i }),
+      screen.getByRole("button", { name: /scratch thread/i }),
     ).toHaveAttribute("aria-pressed", "false");
   });
 

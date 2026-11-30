@@ -16,6 +16,7 @@ import {
 import type { BackendModelOption, BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { CodexModelProviderSettings } from "@pwragent/shared/codex-model-providers";
 import type {
+  ClaudeContextWindowSetting,
   DesktopCodexAuthProfileCandidate,
   DesktopCodexDiscoveryCandidate,
   DesktopOpenAIDecisionsSettings,
@@ -246,6 +247,8 @@ export function ModelsSettings(props: {
   /** Persist AI Providers → OpenAI Decisions account ids. */
   onSaveOpenAIDecisions?: (settings: DesktopOpenAIDecisionsSettings) => Promise<unknown>;
   onAudioTranscriptionEnabledChange?: (enabled: boolean) => Promise<unknown>;
+  /** Saves `[models.claude] context_window`; main re-reads Claude's models. */
+  onClaudeContextWindowChange?: (contextWindow: ClaudeContextWindowSetting) => Promise<unknown>;
   /** Persist whether PwrAgent downloads and prefers its own Codex build. */
   onManagedCodexBuildsChange?: (enabled: boolean) => Promise<boolean>;
   /** Persist which pwrdrvr/codex track the managed runtime follows. */
@@ -932,9 +935,8 @@ export function ModelsSettings(props: {
         ) : null}
         <ClaudeSettings
           backend={claude}
-          desktopApi={props.desktopApi}
-          {...props.claudeSignIn}
-          onChecked={readClaudeSummary}
+          contextWindow={props.snapshot.models.claudeContextWindow?.value}
+          onContextWindowChange={props.onClaudeContextWindowChange}
         />
       </SettingsSectionStack>
     );

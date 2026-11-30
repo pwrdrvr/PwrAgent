@@ -746,6 +746,8 @@ import {
 import {
   isSteerableAgentTraffic,
   ThreadTurnQueue,
+  ThreadTurnQueueDispatchDeferred,
+  QUOTA_HOLD_REASON,
   ThreadTurnQueueDispatchRefused,
   type ThreadTurnQueueEntry,
   type ThreadTurnQueueLifecycleEvent,
@@ -781,6 +783,10 @@ import {
   ownThreadInputAttachments,
   stageTurnInputAttachmentsForRetention,
 } from "./turn-input-attachment-files";
+import {
+  appendQuestionnaireAnswerImages,
+  MAX_QUESTIONNAIRE_ANSWER_IMAGES,
+} from "./questionnaire-answer-images";
 import {
   PdfAttachmentStore,
   type PendingPdfAttachment,
@@ -892,6 +898,7 @@ import {
   shouldBackfillCodexDirectoryRelationships,
   shouldEnrichThreadDirectories,
   threadOrchestrationFailure,
+  withDirectTurnStart,
 } from "./backend-registry-runtime-helpers";
 import { executionModeSettings } from "./execution-mode-settings";
 import {
@@ -1324,6 +1331,8 @@ export class DesktopBackendRegistry {
   >();
   private readonly unsubscribers: Array<() => void> = [];
   private readonly pendingServerRequests = new Map<string, PendingServerRequest>();
+  /** Requests an answer is being applied to; a second answer is refused. */
+  private readonly answeringServerRequests = new Set<string>();
   private readonly fileChangeApprovalContexts = new Map<
     string,
     PendingRequestApprovalContext
@@ -4375,6 +4384,10 @@ export class DesktopBackendRegistry {
     await this.acpBackend.refreshManagedAntigravityCatalog(command);
   }
 
+  confirmAntigravitySignIn(): void {
+    this.acpBackend.confirmAntigravitySignIn();
+  }
+
   async invalidateProviderRuntimeSelections(params: {
     acp: boolean;
     acpRegistryIds?: readonly string[];
@@ -7186,7 +7199,6 @@ export class DesktopBackendRegistry {
     hidden?: boolean;
     managedReview?: boolean;
     taskMonitor?: true;
-    requiredAntigravityMode?: string;
   }): Promise<{
     threadId: string;
     executionMode: ThreadExecutionMode;
@@ -7202,7 +7214,7 @@ export class DesktopBackendRegistry {
       ? "default"
       : params.executionMode;
     const effectiveAcpRuntime =
-      params.backend === "acp:antigravity" && params.executionMode === "full-access" && !params.requiredAntigravityMode
+      params.backend === "acp:antigravity" && params.executionMode === "full-access"
         ? this.normalizeAntigravityFullAccessRuntime(params.acpRuntime)
         : params.acpRuntime;
     const session = await this.withArchiveWorkspaceWrite(params.cwd ? [params.cwd] : [], async () => await client.startSession({
@@ -7216,7 +7228,6 @@ export class DesktopBackendRegistry {
       ...(params.hidden ? { hidden: true } : {}),
       ...(params.managedReview ? { managedReview: true } : {}),
       ...(params.taskMonitor ? { taskMonitor: true } : {}),
-      requiredAntigravityMode: params.requiredAntigravityMode,
     }));
     if (
       this.usesSlashControlledAcpExecutionModes(params.backend) &&
@@ -7322,6 +7333,7 @@ export class DesktopBackendRegistry {
   private async startAcpTurnLocked(
     params: Parameters<RegistryHostPorts["startAcpTurn"]>[0],
   ): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }> {
+    this.acpBackend.assertQuotaAvailable(params.backend);
     const promptPayload = await inputToAcpPrompt(params.input, {
       owner: { backend: params.backend, threadId: params.threadId },
       privateStorageRoots: this.localFilePrivateStorageRoots,
@@ -7428,16 +7440,10 @@ export class DesktopBackendRegistry {
         reasoningEffort: params.reasoningEffort,
       });
     }
-    if (params.requiredAntigravityMode) {
-      const runtime = this.acpBackend.getSession(params.backend, params.threadId)?.acpRuntime;
-      if ((runtime?.configValues?.mode ?? runtime?.currentModeId) !== params.requiredAntigravityMode
-        || (runtime?.currentModeId && runtime.currentModeId !== params.requiredAntigravityMode)) {
-        throw new Error("The Antigravity reviewer could not preserve the caller's session mode.");
-      }
-    }
     const worktreeRoot = params.managedReviewLedger
       ? await resolveLocalReviewWorktreeRoot(sessionForTurn.cwd)
       : undefined;
+    this.acpBackend.assertQuotaAvailable(params.backend);
     const syntheticStartedTurnId = `pending:${params.threadId}:${Date.now()}`;
     if (params.managedReviewLedger) {
       this.managedReviewService.candidateLedger.armToolTurn(params, syntheticStartedTurnId, {
@@ -7490,6 +7496,7 @@ export class DesktopBackendRegistry {
               completedAt: Date.now(),
               error: {
                 message: error instanceof Error ? error.message : String(error),
+                ...(error instanceof ThreadTurnQueueDispatchDeferred ? { quotaHeldUntil: error.until } : {}),
               },
             },
           },
@@ -12145,11 +12152,12 @@ export class DesktopBackendRegistry {
 
   /** The queued messages a quiet restart carries, in the order they wait. */
   private restartQueuedSnapshot(): StoredRestartContinuation[] {
-    // The scheduler recovers lock holds unless the operator separately
-    // paused the entry. The checkpoint owns that explicit pause.
+    // The scheduler owns held actions and can rebuild them on Retry. An
+    // explicitly paused row belongs to this checkpoint instead.
     return this.threadTurnQueue.getAllQueuedEntries()
       .filter((entry) => !isGoalActivationEntry(entry.id) && !entry.restartContinuation && !entry.projectHold
-        && !(!entry.paused && entry.holdReason && isThreadLockRefusal(entry.holdReason)
+        && !(!entry.paused && entry.holdReason
+          && (isThreadLockRefusal(entry.holdReason) || entry.holdReason === QUOTA_HOLD_REASON)
           && scheduledActionIdFromTurnQueueEntry(entry.id)))
       .map((entry, position) => {
         const verification = this.durableRestartContinuations.get(entry.id)?.upgradeVerification;
@@ -13359,7 +13367,7 @@ export class DesktopBackendRegistry {
     this.assertThreadOwnership();
     await this.assertThreadCodexInferenceAvailable(params);
     await this.threadModelSettings.assertRequestedThreadModelAvailable(params);
-    const result = await this.startTurnNow({ ...params, turnInputSource });
+    const result = await this.startDirectTurn({ ...params, turnInputSource });
     await this.publishIncomingWork({ ...params, threadId: result.threadId }, result.turnId);
     return result;
   }
@@ -13385,6 +13393,10 @@ export class DesktopBackendRegistry {
     }).catch((error) => {
       backendRegistryLog.warn("Could not publish incoming thread work", { error: String(error) });
     });
+  }
+
+  private async startDirectTurn(params: Parameters<DesktopBackendRegistry["startTurnNow"]>[0]): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }> {
+    return await withDirectTurnStart(this.threadTurnQueue, params, () => this.startTurnNow(params));
   }
 
   private async startTurnNow(params: {
@@ -13888,10 +13900,7 @@ export class DesktopBackendRegistry {
           }
         : undefined;
     if (retryableCodexTurnStart) {
-      this.context.turnState.assignRetry(
-        params.threadId,
-        retryableCodexTurnStart,
-      );
+      this.codexRuntimeSupervisor.beginCodexTurnResponse(retryableCodexTurnStart, this.codexMessageContextTurnSequence);
     }
     const startingOrigin = this.beginStartingTurnOrigin({
       backend: params.backend,
@@ -13998,15 +14007,22 @@ export class DesktopBackendRegistry {
         },
         params.executionMode,
       ),
-      activeTurns: () => [...this.context.turnState.registeredTurnKeys()].flatMap((key) => {
-        const active = parseActiveTurnKey(key);
-        return active ? [active] : [];
-      }),
+      activeTurns: () => {
+        if (retryableCodexTurnStart) {
+          const turnId = this.codexRuntimeSupervisor.codexTurnIdObservedDuringStart(retryableCodexTurnStart);
+          return turnId ? [{ backend: "codex", threadId: params.threadId, turnId }] : [];
+        }
+        return [...this.context.turnState.registeredTurnKeys()].flatMap((key) => {
+          const active = parseActiveTurnKey(key);
+          return active ? [active] : [];
+        });
+      },
       fail: async (error) => {
         this.dropStartingTurnOrigin(startingOrigin);
         await this.emit(buildTurnStartFailureEvent(params, syntheticStartedTurnId, error), codexStartObservation?.sequence);
       },
       retireFailed: () => {
+        if (retryableCodexTurnStart) this.codexRuntimeSupervisor.discardCodexTurnResponse(retryableCodexTurnStart);
         this.retireCodexTurnStart(params, syntheticStartedTurnId, startReservation, codexStartObservation);
         this.forgetPendingThreadMessageContext(pendingMessageContextId);
       },
@@ -14031,13 +14047,15 @@ export class DesktopBackendRegistry {
     });
     if (submitted.kind === "recovered") return submitted.response;
     const result = submitted.turn;
-    const retryTerminalObserved = () => retryableCodexTurnStart
-      ? this.context.turnState.retryReceipt(retryableCodexTurnStart).terminalObserved ?? false : false;
+    const retryTerminalObserved = () => Boolean(retryableCodexTurnStart
+      && this.codexRuntimeSupervisor.hasObservedCodexTurnTerminal(retryableCodexTurnStart, result.turnId));
     if (!retryTerminalObserved()) this.bindDeferredJobMonitorCreation(result.threadId, result.turnId);
     return await this.threadStarts.finalizeCodex({
       identity: params, turn: result, settings: turnParams, executionMode: factoryBuilder ? undefined : params.executionMode,
       bindOrigin: () => this.bindStartingTurnOrigin(startingOrigin, result, retryTerminalObserved()),
-      bindRetry: () => { if (retryableCodexTurnStart) this.context.turnState.updateRetry(retryableCodexTurnStart, { turnId: result.turnId }); },
+      bindRetry: () => {
+        if (retryableCodexTurnStart) this.codexRuntimeSupervisor.bindCodexTurnResponse(retryableCodexTurnStart, result.turnId);
+      },
       bindPdf: () => this.pdfAttachmentStore.bindTurn(
         { backend: params.backend, threadId: result.threadId, turnId: result.turnId }, pdfAttachments,
       ),
@@ -15170,7 +15188,7 @@ export class DesktopBackendRegistry {
       wakeArchivedCheckout: true,
     });
     try {
-      return await this.startTurnNow({
+      return await this.startDirectTurn({
         backend: params.backend,
         threadId: params.threadId,
         input: prepared.input,
@@ -15374,7 +15392,7 @@ export class DesktopBackendRegistry {
       if (isBusy()) {
         throw new Error("Cannot compact a thread while another operation is running");
       }
-      const started = await this.startTurnNow({
+      const started = await this.startDirectTurn({
         backend: "claude",
         threadId: params.threadId,
         input: [{ type: "text", text: "/compact" }],
@@ -15833,6 +15851,9 @@ export class DesktopBackendRegistry {
       await this.assertThreadNotLocked(request.backend, request.threadId);
     },
     isRestartGateClosed: () => this.isRestartGateClosed(),
+    canDeferForQuota: (request) => !this.threadTurnQueue.isAdmittedEntry(request.requestId),
+    isQuotaHeld: (request) => isAcpBackendId(request.backend)
+      && this.acpBackend.quotaHeldUntil(request.backend) !== undefined,
     isReviewAutoFixActive: (request) => this.threadTurnQueue.hasActiveReviewAutoFix(request)
       && this.getActiveTurnForThread(request)?.turnId === request.expectedTurnId,
     queue: async (params, messageOrigin, origin) => {
@@ -17166,11 +17187,12 @@ export class DesktopBackendRegistry {
     // Codex review flows can emit an idle boundary for one turn while another
     // tracked turn remains active. In-memory turn ownership wins in that case;
     // retain the observation so the next genuine terminal event can settle it.
+    // Keep this projection in the listing. Seeding it as provider activity
+    // would keep the thread occupied after the local owner releases it.
     const reconciledStatus =
       observedStatus !== "active" && this.threadHasActiveTurn(thread.id)
         ? "active"
         : observedStatus;
-    this.seedBackendCodexThreadStatus(thread.id, reconciledStatus);
     if (thread.threadStatus === reconciledStatus) {
       if (
         reconciledStatus === observedStatus
@@ -17211,13 +17233,7 @@ export class DesktopBackendRegistry {
     )) {
       return true;
     }
-    const prefix = `${backend}:${threadId}:`;
-    for (const key of this.context.turnState.registeredTurnKeys()) {
-      if (key.startsWith(prefix)) {
-        return true;
-      }
-    }
-    return false;
+    return this.context.turnState.hasRegisteredTurnForThread({ backend, threadId });
   }
 
   private threadHasActiveCodexReviewTurn(threadId: string): boolean {
@@ -18152,8 +18168,28 @@ export class DesktopBackendRegistry {
     if (!pending) {
       throw new Error(`No pending server request found for ${params.requestId}`);
     }
+    // Claim the request before the first await. Keeping an answer's
+    // screenshots copies files, and a second answer from another surface
+    // would otherwise also find it pending and be accepted too.
+    if (this.answeringServerRequests.has(key)) {
+      throw new Error(`Server request ${params.requestId} is already being answered`);
+    }
+    this.answeringServerRequests.add(key);
+    try {
+      return await this.submitClaimedServerRequest(params, key, pending);
+    } finally {
+      this.answeringServerRequests.delete(key);
+    }
+  }
+
+  private async submitClaimedServerRequest(
+    params: SubmitServerRequestRequest,
+    key: string,
+    pending: PendingServerRequest,
+  ): Promise<SubmitServerRequestResponse> {
     const answeredLatestRequest =
       this.getPendingRequestForThread(params)?.params.requestId === params.requestId;
+    const response = await this.withQuestionnaireAnswerImages(params, pending.notification);
 
     const recordedQuestionnaire =
       pending.notification.method === "item/tool/requestUserInput"
@@ -18161,7 +18197,7 @@ export class DesktopBackendRegistry {
             backend: params.backend,
             notification:
               pending.notification as AppServerToolRequestUserInputNotification,
-            response: params.response,
+            response,
           })
         : false;
     this.pendingServerRequests.delete(key);
@@ -18171,7 +18207,7 @@ export class DesktopBackendRegistry {
     const remainingRequest = answeredLatestRequest
       ? this.getPendingRequestForThread(params)
       : undefined;
-    pending.resolve(params.response);
+    pending.resolve(response);
     await this.emit({
       backend: params.backend,
       notification: {
@@ -18208,6 +18244,52 @@ export class DesktopBackendRegistry {
       turnId: params.turnId,
       requestId: params.requestId,
     };
+  }
+
+  /**
+   * Keep an answer's screenshots as thread-owned files and name them in the
+   * answer text, before the pending request is consumed: a screenshot that
+   * cannot be kept fails the submission and leaves the card answerable.
+   */
+  private async withQuestionnaireAnswerImages(
+    params: SubmitServerRequestRequest,
+    notification: AppServerPendingRequestNotification,
+  ): Promise<SubmitServerRequestRequest["response"]> {
+    if (!params.answerImages?.length) {
+      return params.response;
+    }
+    if (notification.method !== "item/tool/requestUserInput") {
+      throw new Error("Screenshots can only be attached to a question's answer.");
+    }
+    if (params.answerImages.length > MAX_QUESTIONNAIRE_ANSWER_IMAGES) {
+      throw new Error(
+        `An answer accepts at most ${MAX_QUESTIONNAIRE_ANSWER_IMAGES} screenshots.`,
+      );
+    }
+    // Refuse a screenshot on a question with no Other answer before any file
+    // is copied: a refused submission must leave no thread asset behind.
+    appendQuestionnaireAnswerImages(
+      notification as AppServerToolRequestUserInputNotification,
+      params.response as Record<string, unknown>,
+      params.answerImages.map((entry) => ({ questionId: entry.questionId, path: entry.image.path })),
+    );
+    const owned = await ownThreadInputAttachments(
+      params.answerImages.map((entry) => entry.image),
+      params,
+      this.localFilePrivateStorageRoots,
+    );
+    const images = params.answerImages.map((entry, index) => {
+      const image = owned[index];
+      if (image?.type !== "localImage") {
+        throw new Error("Screenshots must be image files.");
+      }
+      return { questionId: entry.questionId, path: image.path };
+    });
+    return appendQuestionnaireAnswerImages(
+      notification as AppServerToolRequestUserInputNotification,
+      params.response as Record<string, unknown>,
+      images,
+    );
   }
 
   /** Compact navigation signal only; never expose pending prompts or response options. */
@@ -19737,15 +19819,25 @@ export class DesktopBackendRegistry {
           ? this.context.turnState.beginStartDelivery(notification.params.threadId, turnIdFromStartedNotification(notification as Extract<AppServerNotification, { method: "turn/started" }>))
           : undefined;
         if (codexStartDelivery && !isPendingTurnId(codexStartDelivery.threadId, codexStartDelivery.turnId)) {
+          const { threadId, turnId } = codexStartDelivery;
+          this.codexRuntimeSupervisor.observeCodexTurnStarted(
+            threadId, turnId, this.codexMessageContextTurnObservations.get(threadId)?.get(turnId),
+          );
           this.managedReviewService.candidateLedger.confirmToolTurn({ backend, ...codexStartDelivery });
         }
-        if (backend === "codex" && (notification.method === "turn/completed"
-          || notification.method === "turn/failed" || notification.method === "turn/cancelled")) {
-          const turnId = turnIdFromTerminalNotification(notification);
+        const codexTerminal = backend === "codex" && (notification.method === "turn/completed"
+          || notification.method === "turn/failed" || notification.method === "turn/cancelled")
+          ? notification as Extract<AppServerNotification, { method: "turn/completed" | "turn/failed" | "turn/cancelled" }>
+          : undefined;
+        let observedCodexTerminal: ReturnType<CodexRuntimeSupervisor["observeCodexOperationTerminal"]>;
+        if (codexTerminal) {
+          const { threadId } = codexTerminal.params;
+          const turnId = turnIdFromTerminalNotification(codexTerminal);
+          observedCodexTerminal = this.codexRuntimeSupervisor.observeCodexOperationTerminal(threadId, turnId);
           if (turnId) {
-            this.managedReviewService.candidateLedger.retireToolTurn({ backend, threadId: notification.params.threadId, turnId });
+            this.managedReviewService.candidateLedger.retireToolTurn({ backend, threadId, turnId });
           }
-          this.context.turnState.observeTurnTerminal(notification.params.threadId, turnId);
+          this.context.turnState.observeTurnTerminal(threadId, turnId);
         }
         try {
           if (backend === "codex" && notification.method === "thread/started") {
@@ -19876,12 +19968,9 @@ export class DesktopBackendRegistry {
               this.tokenMiserDiagnostics?.endTurn(notification.params.threadId);
             }
             await this.tokenMiserStore?.flushThread(notification.params.threadId);
-            if (backend === "codex") {
+            if (codexTerminal) {
               await this.codexRuntimeSupervisor.handleCodexTurnTerminalForInvalidIdRecovery(
-                notification as Extract<
-                  AppServerNotification,
-                  { method: "turn/completed" | "turn/failed" | "turn/cancelled" }
-                >,
+                codexTerminal, observedCodexTerminal,
               );
             }
           }
@@ -25320,6 +25409,11 @@ export class DesktopBackendRegistry {
     // Register before observers can unregister the turn, and before any
     // await so a shutdown starting mid-delivery can still drain it.
     if (terminalDelivery) this.pendingTerminalEmits.add(terminalDelivery.promise);
+    // Activity can retire before terminal observers apply the failure hold.
+    // Keep already scheduled drains and idle notifications behind that hold.
+    const resumeDispatchAfterFailure = notification.method === "turn/failed" && event.federationTarget?.scope !== "remote"
+      ? this.threadTurnQueue.suspendDispatch({ backend: event.backend, threadId: notification.params.threadId })
+      : undefined;
     const ownedStartDelivery = !codexStartDelivery && event.backend === "codex" && notification.method === "turn/started"
       ? this.context.turnState.beginStartDelivery(notification.params.threadId, turnIdFromStartedNotification(notification as Extract<AppServerNotification, { method: "turn/started" }>))
       : undefined;
@@ -25371,6 +25465,7 @@ export class DesktopBackendRegistry {
         : this.emitWithOrderedReviewResult(event, codexStatusSequence, codexStartDelivery);
       return await emitted;
     } finally {
+      resumeDispatchAfterFailure?.();
       if (terminalDelivery) {
         this.pendingTerminalEmits.delete(terminalDelivery.promise);
         terminalDelivery.resolve();
@@ -25899,8 +25994,9 @@ export class DesktopBackendRegistry {
       threadId: notification.params.threadId,
       turnId: lifecycleTurnId,
       status: event.notification.method,
-      ...(event.notification.method === "turn/failed"
+      ...(notification.method === "turn/failed"
         ? {
+            timedQuotaHold: isAcpBackendId(event.backend) && notification.params.turn.error.quotaHeldUntil !== undefined,
             errorMessage:
               errorMessageFromTerminalNotification(event.notification)
               ?? "The previous turn failed.",

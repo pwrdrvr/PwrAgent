@@ -180,6 +180,7 @@ export function createTranscriptReadingAnchor() {
   return {
     capture(scroller: HTMLElement, rowIds: readonly string[], positionChanged: boolean) {
       if (anchor && !positionChanged) return;
+      const previous = anchor;
       anchor = undefined;
       if (rowIds.length === 0) return;
       const { top } = scroller.getBoundingClientRect();
@@ -203,7 +204,14 @@ export function createTranscriptReadingAnchor() {
       const rect = element.getBoundingClientRect();
       if (rect.height > 0) {
         const scrollTop = scroller.scrollTop;
-        anchor = { element, offset: rect.top - top + scrollTop, scrollTop };
+        const offset = rect.top - top + scrollTop;
+        // The scroll event of our own correction captures the same block
+        // again. Its offset is in content coordinates, so scrolling never
+        // changes it: keep the baseline that carries the correction's
+        // sub-pixel remainder.
+        anchor = previous?.element === element && Math.abs(offset - previous.offset) < 1
+          ? { element, offset: previous.offset, scrollTop }
+          : { element, offset, scrollTop };
       }
     },
 
@@ -236,8 +244,15 @@ export function createTranscriptReadingAnchor() {
             origin = anchor.scrollTop;
           }
         }
-        scroller.scrollTop = origin + shift;
-        anchor.offset = offset;
+        const requested = origin + shift;
+        scroller.scrollTop = requested;
+        // The browser snaps scrollTop to whole device pixels. Carry that
+        // sub-pixel remainder into the baseline so the next correction
+        // includes it; otherwise a pane drag that resizes the content above
+        // on every frame drifts the reading line by the sum. A larger
+        // difference is a clamp at the end of the range, which stays as is.
+        const snapped = scroller.scrollTop - requested;
+        anchor.offset = Math.abs(snapped) < 1 ? offset + snapped : offset;
         anchor.scrollTop = scroller.scrollTop;
       } else {
         anchor.scrollTop = scrollTop;

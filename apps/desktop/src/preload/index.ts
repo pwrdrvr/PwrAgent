@@ -367,7 +367,6 @@ import type {
   ApproveGuardianDeniedActionResponse,
   ListCodexHooksRequest,
   ListCodexHooksResponse,
-  SubmitServerRequestRequest,
   SubmitServerRequestResponse,
   TrustCodexProjectRequest,
   TrustCodexProjectResponse,
@@ -582,6 +581,8 @@ import type {
   OpenSlackAppSettingsResponse,
   SlackCreateAppRequest,
   SlackCreateAppResponse,
+  ActivateGraduatedBootstrapProfileRequest,
+  ActivateGraduatedBootstrapProfileResponse,
   DesktopBootInfo,
   GraduateDesktopBootstrapConfigToProfileRequest,
   GraduateDesktopBootstrapConfigToProfileResponse,
@@ -896,6 +897,7 @@ import type {
   CodexModelProviderImportScan,
 } from "@pwragent/shared/codex-model-providers";
 import type { WindowControlAction, WindowOpenMainViewRequest } from "../shared/ipc";
+import type { SubmitServerRequestDispatchRequest } from "../shared/questionnaire-answer-images";
 import type { StarMapIntakeDispatchRequest } from "../shared/star-map-intake";
 import type { RendererErrorReport } from "../shared/renderer-error";
 import type { RendererDiagnosticLogRequest } from "../shared/renderer-diagnostic";
@@ -1409,6 +1411,7 @@ import {
   APP_WAIT_FOR_PROFILE_ALIVE_CHANNEL,
   QUIT_BLOCKERS_READ_CHANNEL,
   QUIT_BLOCKER_REVEAL_CHANNEL,
+  PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL,
   PROFILES_DELETE_CHANNEL,
   PROFILES_GRADUATE_BOOTSTRAP_CONFIG_CHANNEL,
   PROFILES_LIST_CHANNEL,
@@ -2045,6 +2048,10 @@ const desktopApi = Object.freeze({
     request: GraduateDesktopBootstrapConfigToProfileRequest,
   ): Promise<GraduateDesktopBootstrapConfigToProfileResponse> =>
     await ipcRenderer.invoke(PROFILES_GRADUATE_BOOTSTRAP_CONFIG_CHANNEL, request),
+  activateGraduatedBootstrapProfile: async (
+    request: ActivateGraduatedBootstrapProfileRequest,
+  ): Promise<ActivateGraduatedBootstrapProfileResponse> =>
+    await ipcRenderer.invoke(PROFILES_ACTIVATE_GRADUATED_BOOTSTRAP_CHANNEL, request),
   writeSecretsToProfile: async (
     request: WriteDesktopSecretsToProfileRequest,
   ): Promise<WriteDesktopSecretsToProfileResponse> =>
@@ -3344,7 +3351,7 @@ const desktopApi = Object.freeze({
   ): Promise<SaveCodexEnvironmentDocumentResponse> =>
     await ipcRenderer.invoke(CODEX_ENVIRONMENT_EDITOR_SAVE_CHANNEL, request),
   submitServerRequest: async (
-    request: SubmitServerRequestRequest
+    request: SubmitServerRequestDispatchRequest
   ): Promise<SubmitServerRequestResponse> =>
     await ipcRenderer.invoke(AGENT_SUBMIT_SERVER_REQUEST_CHANNEL, request),
   trustCodexProject: async (

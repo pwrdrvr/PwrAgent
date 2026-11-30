@@ -31,6 +31,12 @@ export function HarnessSetupChecklist(props: {
   controls?: Partial<Record<HarnessSetupStepId, ReactNode>>;
   /** Change, offered on a finished step. */
   onChange?: Partial<Record<HarnessSetupStepId, () => void>>;
+  /**
+   * A finished step the operator is changing in place: it shows its
+   * controls, and its Change button reads Done. `null` means Change opens
+   * steps in place but none is open, so Change reports it is collapsed.
+   */
+  openStep?: HarnessSetupStepId | null;
   /** When PwrAgent last checked this provider, if it knows. */
   checkedAt?: number;
   /** The screen's one recheck. Hidden while the current step offers it. */
@@ -66,7 +72,8 @@ export function HarnessSetupChecklist(props: {
       >
         {status.steps.map((step, index) => {
           const isCurrent = step === current;
-          const controls = isCurrent ? props.controls?.[step.id] : undefined;
+          const isOpen = !isCurrent && step.state === "done" && props.openStep === step.id;
+          const controls = isCurrent || isOpen ? props.controls?.[step.id] : undefined;
           const onChange = step.state === "done" ? props.onChange?.[step.id] : undefined;
           const title = HARNESS_SETUP_STEP_TITLES[step.id];
           return (
@@ -100,10 +107,11 @@ export function HarnessSetupChecklist(props: {
                 <button
                   type="button"
                   className="button button--ghost harness-setup__change"
-                  aria-label={`Change ${title.toLowerCase()}`}
+                  aria-label={isOpen ? `Done changing ${title.toLowerCase()}` : `Change ${title.toLowerCase()}`}
+                  aria-expanded={props.openStep === undefined ? undefined : isOpen}
                   onClick={onChange}
                 >
-                  Change
+                  {isOpen ? "Done" : "Change"}
                 </button>
               ) : <span />}
             </li>

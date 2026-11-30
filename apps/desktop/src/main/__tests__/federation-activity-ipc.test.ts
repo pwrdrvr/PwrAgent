@@ -14,7 +14,12 @@ const mocks = vi.hoisted(() => ({
 vi.mock("electron", () => ({
   BrowserWindow: { fromWebContents: mocks.fromWebContents },
   ipcMain: {
-    handle: (name: string, handler: (...args: unknown[]) => unknown) => mocks.handlers.set(name, handler),
+    handle: (name: string, handler: (...args: unknown[]) => unknown) => {
+      if (mocks.handlers.has(name)) {
+        throw new Error(`Attempted to register a second handler for '${name}'`);
+      }
+      mocks.handlers.set(name, handler);
+    },
     removeHandler: (name: string) => mocks.handlers.delete(name),
   },
 }));
@@ -91,5 +96,13 @@ describe("Federation Activity IPC", () => {
     expect(mocks.show).toHaveBeenCalledWith({ sourceWindow: { id: 7 } });
     invoke(FEDERATION_ACTIVITY_TOPMOST_CHANNEL, true);
     expect(mocks.topmost).toHaveBeenCalledWith(42, true);
+  });
+
+  it("re-registers cleanly without duplicate ipcMain.handle errors and disposes every handler", async () => {
+    const { registerFederationIpcHandlers, disposeFederationIpcHandlers } = await import("../shell/ipc/federation");
+    expect(() => registerFederationIpcHandlers()).not.toThrow();
+    disposeFederationIpcHandlers();
+    expect(mocks.handlers.size).toBe(0);
+    expect(() => registerFederationIpcHandlers()).not.toThrow();
   });
 });

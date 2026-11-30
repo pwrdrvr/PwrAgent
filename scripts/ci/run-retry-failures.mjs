@@ -1,7 +1,7 @@
 import { appendFileSync, cpSync, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { canRetryAfterShutdown, collectedE2eFilesMatch, groupUnitRetries, planE2eRetry, planUnitRetry, unitRetryNamePattern, verifyE2eRetry, verifyInitialE2eRun, verifyInitialUnitRun, verifyUnitRetry } from "./retry-failures.mjs";
+import { canRetryAfterShutdown, collectedE2eFilesMatch, describeUnfinishedUnitRun, groupUnitRetries, planE2eRetry, planUnitRetry, unitRetryNamePattern, verifyE2eRetry, verifyInitialE2eRun, verifyInitialUnitRun, verifyUnitRetry } from "./retry-failures.mjs";
 
 const directory = path.resolve(".local/ci/retry");
 const read = (name) => JSON.parse(readFileSync(path.join(directory, name), "utf8"));
@@ -16,7 +16,17 @@ const plannedE2eFiles = () => {
 };
 
 function retryUnits() {
+  if (!existsSync(path.join(directory, "unit-first.json"))) {
+    throw new Error("The first unit run wrote no report; it failed or stopped before Vitest started running tests (see the Test step log)");
+  }
   const first = read("unit-first.json");
+  const unfinished = describeUnfinishedUnitRun(first);
+  if (unfinished) {
+    summary("### Unit retry unavailable: the first run did not finish");
+    for (const line of unfinished) summary(line);
+    process.exitCode = 1;
+    return;
+  }
   const plan = planUnitRetry(first, budget);
   summary(`### Unit retry: ${plan.tests.length} initially failed test(s), budget ${budget}`);
   for (const test of plan.tests) {

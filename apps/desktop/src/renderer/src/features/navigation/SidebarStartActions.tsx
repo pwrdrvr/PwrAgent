@@ -1,5 +1,6 @@
 import type { ReactElement, ReactNode } from "react";
 import { FolderPlusIcon, NewThreadIcon } from "../../icons";
+import { NEW_SCRATCH_THREAD_LABEL } from "../../lib/scratch-workspace-labels";
 
 /**
  * Start Chat and Add Project Folder, as the thread list's last item.
@@ -33,7 +34,7 @@ export function SidebarStartActions(props: {
           busy={props.creatingThread}
           className="sidebar-start-actions__button sidebar-start-actions__button--chat"
           icon={<NewThreadIcon size={14} />}
-          label="Start Chat"
+          label={NEW_SCRATCH_THREAD_LABEL}
           onClick={props.onStartChat}
         />
       ) : null}

@@ -423,6 +423,8 @@ export type BackendSummary = {
   rateLimitsObservedAt?: number;
   /** Opaque account group captured by the request that observed these limits. */
   rateLimitsAccountKey?: string;
+  /** Epoch milliseconds when the owning provider account can dispatch again. */
+  quotaHeldUntil?: number;
   serverName?: string;
   serverVersion?: string;
   methods: string[];

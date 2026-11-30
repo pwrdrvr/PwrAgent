@@ -915,7 +915,6 @@ export type ReviewTerminal = {
 };
 
 export type AgentAntigravityReviewAccess = {
-  mode: string;
   fullAccess: boolean;
   /** Owner-provided patch for a pinned PR, relative to the review workspace. */
   pinnedPatchFile?: string;

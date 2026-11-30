@@ -6,6 +6,7 @@ export {
   disposeAppState,
   hadExistingAppStateDatabase,
   isAppStateInitialized,
+  markProfileRendererReady,
   recordBootDecision,
   stopProfileRuntimeHeartbeatRefresh,
 } from "../state/app-state";
