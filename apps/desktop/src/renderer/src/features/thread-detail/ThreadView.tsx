@@ -195,6 +195,7 @@ import { DayOneLaunchpadHero } from "./DayOneLaunchpadHero";
 import { SecondThreadWorktreePrompt } from "./SecondThreadWorktreePrompt";
 import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
 import {
+  hasCompletedAssistantResponse,
   hasRegisteredProjectDirectory,
   shouldShowDayOneEmptyHero,
   shouldShowSecondThreadWorktreePrompt,
@@ -976,8 +977,11 @@ export type ThreadViewProps = {
   onLaunchpadConnectionsDockChange?: (dock: LaunchpadConnectionsDock) => void;
   /** Total threads reported by the owner index once loaded. */
   totalThreadCount?: number;
+  /** Number of new threads currently materializing from a launchpad. */
+  pendingThreadStartCount?: number;
   /** Opens a new-thread launchpad in `directory` pre-configured for a new worktree. */
   onStartNewWorktreeThread?: (directory: NavigationDirectorySummary) => void | Promise<void>;
+  startingNewWorktreeThread?: boolean;
   secondThreadWorktreePromptDismissed?: boolean;
   onDismissSecondThreadWorktreePrompt?: () => void;
   sidebarHidden?: boolean;
@@ -3369,6 +3373,31 @@ export function ThreadView(props: ThreadViewProps) {
       onOpen: openLastPromptRewind,
     } : undefined,
   });
+  const hasRegisteredProjects = useMemo(
+    () => hasRegisteredProjectDirectory(props.directories ?? []),
+    [props.directories],
+  );
+  const hasCompletedAssistantReply = useMemo(
+    () => hasCompletedAssistantResponse(visibleTranscriptEntries),
+    [visibleTranscriptEntries],
+  );
+  const showDayOneEmptyHero = shouldShowDayOneEmptyHero({
+    launchpad: composerLaunchpad,
+    launchpadMaterializing,
+    isRemote: Boolean(props.activeFederationTarget),
+    hasRegisteredProjects,
+    scratchModeChosen,
+  });
+  const showSecondThreadWorktreePrompt = shouldShowSecondThreadWorktreePrompt({
+    selectedThread,
+    selectedDirectory: props.selectedDirectory,
+    hasCompletedAssistantReply,
+    activeTurnId: props.activeTurnId,
+    totalThreadCount: props.totalThreadCount,
+    pendingThreadStartCount: props.pendingThreadStartCount,
+    isRemote: Boolean(props.activeFederationTarget),
+    dismissed: props.secondThreadWorktreePromptDismissed,
+  });
   const launchpadConnectionTiles = composerLaunchpad && !launchpadMaterializing ? (
     <LaunchpadConnectionTiles
       view={props}
@@ -3410,13 +3439,7 @@ export function ThreadView(props: ThreadViewProps) {
         </div>
       ) : composerLaunchpad ? (
         <Fragment key="launchpad">
-          {shouldShowDayOneEmptyHero({
-            launchpad: composerLaunchpad,
-            launchpadMaterializing,
-            isRemote: Boolean(props.activeFederationTarget),
-            hasRegisteredProjects: hasRegisteredProjectDirectory(props.directories ?? []),
-            scratchModeChosen,
-          }) ? (
+          {showDayOneEmptyHero ? (
             <DayOneLaunchpadHero
               pickingDirectory={props.pickingDirectory}
               pickDirectoryError={props.pickDirectoryError}
@@ -3672,17 +3695,10 @@ export function ThreadView(props: ThreadViewProps) {
             }
           />
 
-          {shouldShowSecondThreadWorktreePrompt({
-            selectedThread,
-            selectedDirectory: props.selectedDirectory,
-            transcriptEntries: visibleTranscriptEntries,
-            activeTurnId: props.activeTurnId,
-            totalThreadCount: props.totalThreadCount,
-            isRemote: Boolean(props.activeFederationTarget),
-            dismissed: props.secondThreadWorktreePromptDismissed,
-          }) && props.selectedDirectory && props.onStartNewWorktreeThread ? (
+          {showSecondThreadWorktreePrompt && props.selectedDirectory && props.onStartNewWorktreeThread ? (
             <SecondThreadWorktreePrompt
               projectLabel={props.selectedDirectory.label}
+              busy={props.startingNewWorktreeThread}
               onStartNewWorktree={() => {
                 void props.onStartNewWorktreeThread?.(props.selectedDirectory!);
               }}

@@ -13,19 +13,35 @@ export type StartupLandingDirectoryCandidate = Pick<
   launchpad?: Pick<NavigationLaunchpadDraft, "registeredAt" | "updatedAt">;
 };
 
+function finitePositiveTimestamp(value: number | undefined): number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
+}
+
 function directoryRecency(directory: StartupLandingDirectoryCandidate): number {
   return Math.max(
-    directory.latestUpdatedAt ?? 0,
-    directory.launchpad?.registeredAt ?? 0,
-    directory.launchpad?.updatedAt ?? 0,
+    finitePositiveTimestamp(directory.latestUpdatedAt),
+    finitePositiveTimestamp(directory.launchpad?.registeredAt),
+    finitePositiveTimestamp(directory.launchpad?.updatedAt),
   );
+}
+
+function compareCodeUnits(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+function compareStringsDeterministically(left: string, right: string): number {
+  const localeDelta = left.localeCompare(right);
+  if (localeDelta !== 0) {
+    return localeDelta;
+  }
+  return compareCodeUnits(left, right);
 }
 
 /**
  * Pick the project directory to land on after onboarding or on a thread-less
  * startup. Chooses the newest real project directory (ignoring synthetic
- * scratch/unlinked buckets), with a deterministic label/key tiebreaker so the
- * choice never depends on input array order.
+ * scratch/unlinked buckets), with a strict total-order label/key tiebreaker so
+ * the choice never depends on input array order.
  */
 export function selectStartupLandingDirectory<T extends StartupLandingDirectoryCandidate>(
   directories: readonly T[],
@@ -41,8 +57,9 @@ export function selectStartupLandingDirectory<T extends StartupLandingDirectoryC
       !best
       || recency > bestRecency
       || (recency === bestRecency
-        && (directory.label.localeCompare(best.label) < 0
-          || (directory.label === best.label && directory.key.localeCompare(best.key) < 0)))
+        && (compareStringsDeterministically(directory.label, best.label) < 0
+          || (directory.label === best.label
+            && compareStringsDeterministically(directory.key, best.key) < 0)))
     ) {
       best = directory;
       bestRecency = recency;
@@ -133,11 +150,13 @@ export function hasCompletedAssistantResponse(
 }
 
 export function shouldShowSecondThreadWorktreePrompt(params: {
-  selectedThread?: Pick<NavigationThreadSummary, "federation" | "parentThreadId">;
+  selectedThread?: Pick<NavigationThreadSummary, "federation" | "parentThreadId" | "threadStatus">;
   selectedDirectory?: Pick<NavigationDirectorySummary, "kind" | "path" | "gitStatus">;
-  transcriptEntries: readonly AppServerThreadEntry[];
+  transcriptEntries?: readonly AppServerThreadEntry[];
+  hasCompletedAssistantReply?: boolean;
   activeTurnId?: string;
   totalThreadCount?: number;
+  pendingThreadStartCount?: number;
   isRemote?: boolean;
   dismissed?: boolean;
 }): boolean {
@@ -147,15 +166,19 @@ export function shouldShowSecondThreadWorktreePrompt(params: {
     || params.selectedThread.federation
     || params.selectedThread.parentThreadId
     || params.activeTurnId
+    || params.selectedThread.threadStatus === "active"
     || params.dismissed
   ) {
     return false;
   }
-  if (params.totalThreadCount !== 1) {
+  if (params.totalThreadCount !== 1 || (params.pendingThreadStartCount ?? 0) > 0) {
     return false;
   }
   if (!directorySupportsNewWorktree(params.selectedDirectory)) {
     return false;
   }
-  return hasCompletedAssistantResponse(params.transcriptEntries);
+  if (params.hasCompletedAssistantReply !== undefined) {
+    return params.hasCompletedAssistantReply;
+  }
+  return hasCompletedAssistantResponse(params.transcriptEntries ?? []);
 }

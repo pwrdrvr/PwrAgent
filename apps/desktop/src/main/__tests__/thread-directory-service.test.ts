@@ -343,4 +343,31 @@ describe("registry facades and ports", () => {
     expect(cancel).toHaveBeenCalledTimes(1);
     expect(flush).toHaveBeenCalledTimes(1);
   });
+
+  // Pinned counterexample: when two seeded subpaths resolve to the same repo
+  // root with decreasing registeredAt (1000 then 999), re-ensuring the empty
+  // launchpad must keep updatedAt monotonic rather than moving it backwards.
+  it("keeps existing empty launchpad updatedAt monotonic when re-registered with an older registeredAt", async () => {
+    const registry = registryFixture();
+    try {
+      const first = await registry.ensureDirectoryLaunchpad({
+        directoryKey: "directory:/repos/demo",
+        directoryKind: "directory",
+        directoryLabel: "demo",
+        directoryPath: "/repos/demo",
+        registeredAt: 10_000,
+      });
+      const second = await registry.ensureDirectoryLaunchpad({
+        directoryKey: "directory:/repos/demo",
+        directoryKind: "directory",
+        directoryLabel: "demo",
+        directoryPath: "/repos/demo",
+        registeredAt: 9_999,
+      });
+      expect(second.launchpad.registeredAt).toBe(10_000);
+      expect(second.launchpad.updatedAt).toBeGreaterThanOrEqual(first.launchpad.updatedAt);
+    } finally {
+      await registry.close();
+    }
+  });
 });

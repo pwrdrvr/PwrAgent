@@ -537,7 +537,10 @@ export class ThreadDirectoryService {
           parentThreadTitle: requestParentThreadTitle,
           registeredAt,
           ...mcpSeed,
-          updatedAt: request.registeredAt ?? Date.now(),
+          updatedAt:
+            request.registeredAt !== undefined
+              ? Math.max(existing.updatedAt ?? 0, request.registeredAt)
+              : Date.now(),
         };
         return {
           launchpad: withEnvironmentOptions(

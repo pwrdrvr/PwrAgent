@@ -1,4 +1,4 @@
-import { useCallback, type ReactElement, type ReactNode } from "react";
+import { useCallback, useRef, type ReactElement, type ReactNode } from "react";
 import type {
   CodexEnvironmentOption,
   NavigationLaunchpadDraft,
@@ -46,9 +46,33 @@ export type LaunchpadWorkspaceBarProps = {
  * glance (with Base branch and Environment inline when relevant) instead of
  * nesting them behind an icon-only Where popover.
  */
+const WORKTREE_HOVER_REFRESH_COOLDOWN_MS = 5_000;
+
 export function LaunchpadWorkspaceBar(
   props: LaunchpadWorkspaceBarProps,
 ): ReactElement | null {
+  const lastWorktreeHoverRefreshRef = useRef<{ directoryKey: string; at: number } | undefined>(
+    undefined,
+  );
+  const handleWorktreeHoverRefresh = useCallback(() => {
+    if (!props.onRefreshWorktreeAvailability) {
+      return;
+    }
+    const now = Date.now();
+    const last = lastWorktreeHoverRefreshRef.current;
+    if (
+      last
+      && last.directoryKey === props.launchpad.directoryKey
+      && now - last.at < WORKTREE_HOVER_REFRESH_COOLDOWN_MS
+    ) {
+      return;
+    }
+    lastWorktreeHoverRefreshRef.current = {
+      directoryKey: props.launchpad.directoryKey,
+      at: now,
+    };
+    props.onRefreshWorktreeAvailability();
+  }, [props.launchpad.directoryKey, props.onRefreshWorktreeAvailability]);
   const getTooltipHorizontalBounds = useCallback((target: HTMLElement) => {
     const bar = target.closest<HTMLElement>(
       ".composer__launchpad-bar, .composer__setup",
@@ -118,7 +142,7 @@ export function LaunchpadWorkspaceBar(
             }
           }}
           onMouseLeave={hide}
-          onPointerEnter={props.onRefreshWorktreeAvailability}
+          onPointerEnter={props.onRefreshWorktreeAvailability ? handleWorktreeHoverRefresh : undefined}
         >
           {props.isSameWorktreeSubthread ? (
             <button

@@ -1430,13 +1430,17 @@ export function bootstrapApp(): void {
       // this optional import must never stop the first window. Local
       // navigation queries await this promise so startup lands directly in
       // the newest checked project instead of racing the background import.
-      const onboardingProjectSeedPromise = Promise.resolve().then(async () => await importOnboardingProjectSeed(
-        resolveActiveProfileDir(),
-        async (folder, options) => await ownerServices.service.registerDirectoryFromDisk({
-          path: folder,
-          ...(options?.registeredAt !== undefined ? { registeredAt: options.registeredAt } : {}),
-        }),
-      )).then((result) => {
+      const onboardingProjectSeedPromise = Promise.resolve().then(async () =>
+        await ownerServices.service.withDirectoryRegistrationBatch(async (register) =>
+          await importOnboardingProjectSeed(
+            resolveActiveProfileDir(),
+            async (folder, options) => await register({
+              path: folder,
+              ...(options?.registeredAt !== undefined ? { registeredAt: options.registeredAt } : {}),
+            }),
+          ),
+        ),
+      ).then((result) => {
         if (!result) return;
         mainLog.info("Registered Get started projects", {
           registered: result.registered.length,

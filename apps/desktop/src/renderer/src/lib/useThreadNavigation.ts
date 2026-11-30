@@ -3455,7 +3455,7 @@ export function useThreadNavigation(
   openDirectoryLaunchpad: (
     directory: NavigationDirectorySummary,
     preferredBackend?: AppServerBackendKind
-  ) => Promise<void>;
+  ) => Promise<boolean>;
   /** Open a project launchpad addressed to a remote federation instance. */
   openFederatedDirectoryLaunchpad: (
     target: FederationRemoteTarget,
@@ -8128,10 +8128,10 @@ export function useThreadNavigation(
     async (
       directory: NavigationDirectorySummary,
       preferredBackend?: AppServerBackendKind
-    ): Promise<void> => {
+    ): Promise<boolean> => {
       if (!desktopApi?.ensureDirectoryLaunchpad) {
         setLaunchpadError("Desktop bridge is missing ensureDirectoryLaunchpad().");
-        return;
+        return false;
       }
 
       const selectionAtStart = displaySelectionKeyRef.current;
@@ -8173,10 +8173,12 @@ export function useThreadNavigation(
           ),
         }));
         setSelectedItemKey(buildLaunchpadSelectionKey(directory.key));
+        return true;
       } catch (error) {
         if (displaySelectionKeyRef.current === selectionAtStart) {
           setLaunchpadError(error instanceof Error ? error.message : String(error));
         }
+        return false;
       }
     },
     [desktopApi, rendererFederationTarget, setLaunchpadError, setLocalLaunchpads, setSelectedItemKey, setSetThreadExecutionModeError, setSetThreadModelSettingsError]
@@ -8236,7 +8238,9 @@ export function useThreadNavigation(
         }
         return {
           directoryKey: directory.key,
-          open: () => openDirectoryLaunchpad(directory),
+          open: async () => {
+            await openDirectoryLaunchpad(directory);
+          },
         };
       }
       if (!desktopApi?.getNavigationQueryPage) {

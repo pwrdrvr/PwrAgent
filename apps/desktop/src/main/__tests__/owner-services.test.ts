@@ -1,4 +1,7 @@
 import { getRuntimeFederationLeaseCoordinator } from "../runtime-federation-lease";
+import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { getRuntimeMessagingLeaseCoordinator } from "../runtime-messaging-lease";
 import { getDesktopConfigStore } from "../settings/config-store/desktop-config-store-singleton";
 import { getDesktopAutomationService, getDesktopAutomationStore } from "../automations/desktop-automation-service";
@@ -307,6 +310,125 @@ it("waits for pending onboarding project seeding before serving local navigation
     readPageSpy.mockRestore();
     readSnapshotSpy.mockRestore();
   }
+});
+
+it("honors rpcOptions.signal abort while waiting for pending onboarding project seeding", async () => {
+  const service = getDesktopAppServerService() as unknown as {
+    setOnboardingProjectSeedPromise(promise: Promise<unknown>): void;
+    readNavigationQueryPage(
+      request: { lens: "projects"; limit: number },
+      rpcOptions?: { deadlineAt: number; signal: AbortSignal },
+    ): Promise<unknown>;
+    readNavigationQueryPageOnce(request: { lens: "projects"; limit: number }): Promise<unknown>;
+  };
+  const seed = Promise.withResolvers<void>();
+  const readPageSpy = vi.spyOn(service, "readNavigationQueryPageOnce").mockResolvedValue({
+    lens: "projects",
+    rows: [],
+    counts: { total: 0, unread: 0, review: 0, pinned: 0, active: 0, activeRemote: 0 },
+    hasMore: false,
+    launchpadDefaults: { backend: "codex", executionMode: "default" },
+    fetchedAt: Date.now(),
+  });
+  const controller = new AbortController();
+  try {
+    service.setOnboardingProjectSeedPromise(seed.promise);
+    const pending = service.readNavigationQueryPage(
+      { lens: "projects", limit: 20 },
+      { deadlineAt: Date.now() + 5_000, signal: controller.signal },
+    );
+    controller.abort(new Error("navigation query cancelled"));
+    const outcome = await Promise.race([
+      pending.then(() => "resolved", (error) => `rejected:${String(error)}`),
+      new Promise<string>((resolve) => setTimeout(() => resolve("hung"), 50)),
+    ]);
+    expect(outcome).toContain("rejected:");
+    expect(readPageSpy).not.toHaveBeenCalled();
+  } finally {
+    seed.resolve();
+    readPageSpy.mockRestore();
+  }
+});
+
+it("keeps onboarding batch directory registration O(1) in launchpad list reads and mention-source broadcasts", async () => {
+  const service = getDesktopAppServerService() as unknown as {
+    getOverlayStore(): { listDirectoryLaunchpads(): Promise<Array<{ directoryKey: string; directoryKind: string; registeredAt?: number }>> };
+    ensureDirectoryLaunchpad(req: { directoryKey: string; directoryLabel: string; directoryPath?: string; registeredAt?: number }): Promise<{
+      launchpad: { directoryKey: string; directoryKind: "directory"; directoryLabel: string; directoryPath?: string; registeredAt?: number };
+      defaults: { backend: "codex"; executionMode: "default" };
+    }>;
+    registerDirectoryFromDisk(req: { path: string; registeredAt?: number }): Promise<{ ok: boolean }>;
+    withDirectoryRegistrationBatch?: <T>(
+      run: (register: (req: { path: string; registeredAt?: number }) => Promise<{ ok: boolean }>) => Promise<T>,
+    ) => Promise<T>;
+  };
+
+  async function measure(count: number) {
+    const root = await mkdtemp(path.join(os.tmpdir(), `pwragent-seed-scale-${count}-`));
+    const folders: string[] = [];
+    for (let index = 0; index < count; index += 1) {
+      const folder = path.join(root, `repo-${index}`);
+      await mkdir(folder, { recursive: true });
+      folders.push(folder);
+    }
+    const stored: Array<{ directoryKey: string; directoryKind: "directory"; registeredAt?: number }> = [];
+    let listCalls = 0;
+    let totalRowsScanned = 0;
+    const listSpy = vi.spyOn(service.getOverlayStore(), "listDirectoryLaunchpads").mockImplementation(async () => {
+      listCalls += 1;
+      totalRowsScanned += stored.length;
+      return stored.map((row) => ({ ...row })) as never;
+    });
+    const ensureSpy = vi.spyOn(service, "ensureDirectoryLaunchpad").mockImplementation(async (req) => {
+      stored.push({
+        directoryKey: req.directoryKey,
+        directoryKind: "directory",
+        registeredAt: req.registeredAt,
+      });
+      return {
+        launchpad: {
+          directoryKey: req.directoryKey,
+          directoryKind: "directory",
+          directoryLabel: req.directoryLabel,
+          directoryPath: req.directoryPath,
+          registeredAt: req.registeredAt,
+        },
+        defaults: { backend: "codex", executionMode: "default" },
+      };
+    });
+    try {
+      const runBatch = service.withDirectoryRegistrationBatch
+        ? (fn: (reg: (req: { path: string; registeredAt?: number }) => Promise<{ ok: boolean }>) => Promise<void>) =>
+            service.withDirectoryRegistrationBatch!(fn)
+        : (fn: (reg: (req: { path: string; registeredAt?: number }) => Promise<{ ok: boolean }>) => Promise<void>) =>
+            fn((req) => service.registerDirectoryFromDisk(req));
+      await runBatch(async (register) => {
+        for (let index = 0; index < folders.length; index += 1) {
+          const outcome = await register({ path: folders[index]!, registeredAt: 100_000 - index });
+          expect(outcome.ok).toBe(true);
+        }
+      });
+      return { count, listCalls, totalRowsScanned };
+    } finally {
+      listSpy.mockRestore();
+      ensureSpy.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  }
+
+  const small = await measure(10);
+  const medium = await measure(20);
+  const large = await measure(40);
+  // Deterministic scaling bound: at most 1 full launchpad listing per batch
+  // regardless of how many projects onboarding registers.
+  expect({ small, medium, large }).toEqual({
+    small: { count: 10, listCalls: expect.any(Number), totalRowsScanned: 0 },
+    medium: { count: 20, listCalls: expect.any(Number), totalRowsScanned: 0 },
+    large: { count: 40, listCalls: expect.any(Number), totalRowsScanned: 0 },
+  });
+  expect(small.listCalls).toBeLessThanOrEqual(1);
+  expect(medium.listCalls).toBeLessThanOrEqual(1);
+  expect(large.listCalls).toBeLessThanOrEqual(1);
 });
 
 it("persists live automation prices published during the clean shutdown drain", async () => {

@@ -13,6 +13,7 @@ import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { Composer as ProductionComposer } from "../../composer/Composer";
 import { DayOneLaunchpadHero } from "../../thread-detail/DayOneLaunchpadHero";
 import { SecondThreadWorktreePrompt } from "../../thread-detail/SecondThreadWorktreePrompt";
+import { usePostOnboardingLaunchpad } from "../usePostOnboardingLaunchpad";
 
 function Composer(props: ComponentProps<typeof ProductionComposer>) {
   const desktopApi = useMemo<DesktopApi>(() => ({
@@ -247,5 +248,232 @@ describe("first-two-threads launchpad UX", () => {
       undefined,
       [],
     );
+  });
+
+  // Scaling regression: moving the pointer repeatedly across the always-visible
+  // LaunchpadWorkspaceBar on a non-git / unborn repo must not spawn O(hovers)
+  // forced Git status refreshes.
+  it("deduplicates repeated pointer crossings over disabled worktree controls into one Git refresh per cooldown", () => {
+    const refreshDirectoryGitStatuses = vi.fn(async () => ({ scheduledCount: 1 }));
+    const unbornDirectory: NavigationDirectorySummary = {
+      ...repoDirectory,
+      key: "directory:/repo/unborn",
+      label: "Unborn",
+      path: "/repo/unborn",
+      gitStatus: {
+        defaultBranch: "main",
+        branches: ["main"],
+        worktreeCreationAvailable: false,
+        worktreeCreationUnavailableReason: "Publish an initial commit first.",
+      },
+    };
+    const unbornLaunchpad: NavigationLaunchpadDraft = {
+      ...repoLaunchpad,
+      directoryKey: unbornDirectory.key,
+      directoryLabel: unbornDirectory.label,
+      directoryPath: unbornDirectory.path,
+    };
+
+    render(
+      <Composer
+        backends={[backendSummary()]}
+        desktopApi={{ refreshDirectoryGitStatuses } as DesktopApi}
+        directory={unbornDirectory}
+        directories={[unbornDirectory]}
+        disabled={false}
+        launchpad={unbornLaunchpad}
+        onMaterializeLaunchpad={async () => undefined}
+        onSelectDirectoryFromPicker={() => undefined}
+        onUpdateLaunchpad={async () => undefined}
+        skills={[]}
+      />,
+    );
+
+    const workspaceMode = screen.getByRole("group", { name: "Workspace mode" });
+    for (let hover = 0; hover < 40; hover += 1) {
+      fireEvent.pointerEnter(workspaceMode);
+      fireEvent.pointerLeave(workspaceMode);
+    }
+    expect(refreshDirectoryGitStatuses).toHaveBeenCalledTimes(1);
+  });
+
+  // MBT regression: if opening the directory launchpad fails, startNewWorktreeThread
+  // must not blindly patch workMode (which would wipe launchpadError and mutate sticky settings).
+  it("does not patch workMode when opening the directory launchpad fails in startNewWorktreeThread", async () => {
+    const openDirectoryLaunchpad = vi.fn(async () => false);
+    const updateDirectoryLaunchpad = vi.fn(async () => undefined);
+    let capturedHook: ReturnType<typeof usePostOnboardingLaunchpad> | undefined;
+
+    function Harness() {
+      capturedHook = usePostOnboardingLaunchpad({
+        desktopApi: { listBackends: vi.fn() } as unknown as DesktopApi,
+        navigation: {
+          directories: [repoDirectory],
+          loaded: true,
+          selectedThreadKey: "thread:codex:t1",
+          totalThreadCount: 1,
+          threadLensesEmpty: false,
+          threads: [{ id: "t1" }],
+          inboxThreads: [],
+          recentThreads: [],
+          pendingLaunchpadCreations: [],
+          selectedThread: { source: "codex" },
+          openDirectoryLaunchpad: openDirectoryLaunchpad as never,
+          openWorkspaceLaunchpad: vi.fn(async () => undefined),
+          updateDirectoryLaunchpad,
+        },
+        backendSummaries: { backends: [backendSummary()], loaded: true },
+        startupBackend: backendSummary(),
+        onboardingCompleted: true,
+        onboardingOpen: null,
+        mainView: "thread",
+        remoteReadsSuspended: false,
+        launchpadConnectionsDock: "launchpad",
+        launchpadConnectionsDockExplicit: false,
+        settingsFailed: false,
+        onShowThreadView: vi.fn(),
+        setNoAgentLanding: vi.fn(),
+        showAppNotice: vi.fn(),
+        dismissAppNotice: vi.fn(),
+        openSettingsSection: vi.fn(),
+        onRunSetup: vi.fn(),
+      });
+      return null;
+    }
+
+    render(<Harness />);
+    await act(async () => {
+      await capturedHook!.threadViewProps.onStartNewWorktreeThread(repoDirectory);
+    });
+
+    expect(openDirectoryLaunchpad).toHaveBeenCalledTimes(1);
+    expect(updateDirectoryLaunchpad).not.toHaveBeenCalled();
+  });
+
+  // MBT concurrency regression: when a second startNewWorktreeThread call
+  // supersedes an in-flight first call, the stale first completion must not
+  // patch workMode on the superseded directory.
+  it("ignores a stale startNewWorktreeThread completion superseded by a newer request", async () => {
+    const firstOpen = Promise.withResolvers<boolean>();
+    const secondOpen = Promise.withResolvers<boolean>();
+    const openDirectoryLaunchpad = vi
+      .fn()
+      .mockImplementationOnce(() => firstOpen.promise)
+      .mockImplementationOnce(() => secondOpen.promise);
+    const updateDirectoryLaunchpad = vi.fn(async () => undefined);
+    const secondDirectory: NavigationDirectorySummary = {
+      ...repoDirectory,
+      key: "directory:/repo/second",
+      label: "Second",
+      path: "/repo/second",
+    };
+    let capturedHook: ReturnType<typeof usePostOnboardingLaunchpad> | undefined;
+
+    function Harness() {
+      capturedHook = usePostOnboardingLaunchpad({
+        desktopApi: { listBackends: vi.fn() } as unknown as DesktopApi,
+        navigation: {
+          directories: [repoDirectory, secondDirectory],
+          loaded: true,
+          selectedThreadKey: "thread:codex:t1",
+          totalThreadCount: 1,
+          threadLensesEmpty: false,
+          threads: [{ id: "t1" }],
+          inboxThreads: [],
+          recentThreads: [],
+          pendingLaunchpadCreations: [],
+          selectedThread: { source: "codex" },
+          openDirectoryLaunchpad,
+          openWorkspaceLaunchpad: vi.fn(async () => undefined),
+          updateDirectoryLaunchpad,
+        },
+        backendSummaries: { backends: [backendSummary()], loaded: true },
+        startupBackend: backendSummary(),
+        onboardingCompleted: true,
+        onboardingOpen: null,
+        mainView: "thread",
+        remoteReadsSuspended: false,
+        launchpadConnectionsDock: "launchpad",
+        launchpadConnectionsDockExplicit: false,
+        settingsFailed: false,
+        onShowThreadView: vi.fn(),
+        setNoAgentLanding: vi.fn(),
+        showAppNotice: vi.fn(),
+        dismissAppNotice: vi.fn(),
+        openSettingsSection: vi.fn(),
+        onRunSetup: vi.fn(),
+      });
+      return null;
+    }
+
+    render(<Harness />);
+    let firstPromise!: Promise<void>;
+    let secondPromise!: Promise<void>;
+    act(() => {
+      firstPromise = capturedHook!.threadViewProps.onStartNewWorktreeThread(repoDirectory);
+      secondPromise = capturedHook!.threadViewProps.onStartNewWorktreeThread(secondDirectory);
+    });
+    await act(async () => {
+      firstOpen.resolve(true);
+      await firstPromise;
+    });
+    expect(updateDirectoryLaunchpad).not.toHaveBeenCalled();
+
+    await act(async () => {
+      secondOpen.resolve(true);
+      await secondPromise;
+    });
+    expect(updateDirectoryLaunchpad).toHaveBeenCalledExactlyOnceWith(
+      secondDirectory.key,
+      { workMode: "worktree" },
+      { stickySettingsChanged: true },
+    );
+  });
+
+  // MBT regression: while an optimistic first thread is in navigation.threads before
+  // ownerIndexPage.counts.total catches up from 0, hasAnyThreads must stay true so
+  // the connections dock does not flap back to auto-deferred sidebar mode.
+  it("treats optimistic threads as existing threads even before ownerIndexPage counts.total updates", () => {
+    let capturedHook: ReturnType<typeof usePostOnboardingLaunchpad> | undefined;
+
+    function Harness() {
+      capturedHook = usePostOnboardingLaunchpad({
+        desktopApi: { listBackends: vi.fn() } as unknown as DesktopApi,
+        navigation: {
+          directories: [repoDirectory],
+          loaded: true,
+          selectedThreadKey: "thread:codex:t1",
+          totalThreadCount: 0,
+          threadLensesEmpty: false,
+          threads: [{ id: "t1" }],
+          inboxThreads: [],
+          recentThreads: [],
+          pendingLaunchpadCreations: [],
+          selectedThread: { source: "codex" },
+          openDirectoryLaunchpad: vi.fn(async () => true) as never,
+          openWorkspaceLaunchpad: vi.fn(async () => undefined),
+          updateDirectoryLaunchpad: vi.fn(async () => undefined),
+        },
+        backendSummaries: { backends: [backendSummary()], loaded: true },
+        startupBackend: backendSummary(),
+        onboardingCompleted: true,
+        onboardingOpen: null,
+        mainView: "thread",
+        remoteReadsSuspended: false,
+        launchpadConnectionsDock: "launchpad",
+        launchpadConnectionsDockExplicit: false,
+        settingsFailed: false,
+        onShowThreadView: vi.fn(),
+        setNoAgentLanding: vi.fn(),
+        showAppNotice: vi.fn(),
+        dismissAppNotice: vi.fn(),
+        openSettingsSection: vi.fn(),
+        onRunSetup: vi.fn(),
+      });
+      return null;
+    }
+
+    render(<Harness />);
+    expect(capturedHook!.threadViewProps.launchpadConnectionsDock).toBe("launchpad");
   });
 });

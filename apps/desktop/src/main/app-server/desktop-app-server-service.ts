@@ -2063,7 +2063,7 @@ class DesktopAppServerService {
 
     const promise = (async () => {
       if (!remoteTarget && this.onboardingProjectSeedPromise) {
-        await this.onboardingProjectSeedPromise;
+        await this.awaitOnboardingProjectSeed();
       }
       return await this.readNavigationSnapshot(request);
     })().finally(() => {
@@ -2125,13 +2125,43 @@ class DesktopAppServerService {
     this.onboardingProjectSeedPromise = wrapped;
   }
 
+  private async awaitOnboardingProjectSeed(signal?: AbortSignal): Promise<void> {
+    const pending = this.onboardingProjectSeedPromise;
+    if (!pending) {
+      return;
+    }
+    if (!signal) {
+      await pending;
+      return;
+    }
+    if (signal.aborted) {
+      throw signal.reason ?? new Error("Navigation query aborted.");
+    }
+    await new Promise<void>((resolve, reject) => {
+      const onAbort = () => {
+        reject(signal.reason ?? new Error("Navigation query aborted."));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      void pending.then(
+        () => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        },
+        () => {
+          signal.removeEventListener("abort", onAbort);
+          resolve();
+        },
+      );
+    });
+  }
+
   private async readNavigationQueryPage(
     request: NavigationQueryRequest,
     rpcOptions?: { deadlineAt: number; signal: AbortSignal },
   ): Promise<NavigationQueryPage> {
     if (!request.federationTarget || !isRemoteFederationTarget(request.federationTarget)) {
       if (this.onboardingProjectSeedPromise) {
-        await this.onboardingProjectSeedPromise;
+        await this.awaitOnboardingProjectSeed(rpcOptions?.signal);
       }
       return this.readNavigationQueryPageOnce(request, rpcOptions);
     }
@@ -9621,6 +9651,130 @@ class DesktopAppServerService {
       return;
     }
     recordModelSettingsRecent(request.scope, request.recent);
+  }
+
+  async withDirectoryRegistrationBatch<T>(
+    run: (
+      register: (
+        request: RegisterDirectoryFromDiskRequest,
+      ) => Promise<RegisterDirectoryFromDiskResponse>,
+    ) => Promise<T>,
+  ): Promise<T> {
+    let cachedLaunchpads:
+      | Array<{ directoryKey: string; directoryKind: string; registeredAt?: number }>
+      | undefined;
+    const knownKeys = new Set<string>();
+    const macRegisteredPaths = new Set<string>();
+    const macPathsByInode = new Map<string, string[]>();
+    let macIndexInitialized = false;
+    let registeredAny = false;
+
+    const loadCachedLaunchpads = async () => {
+      if (!cachedLaunchpads) {
+        const rows = await this.getOverlayStore().listDirectoryLaunchpads();
+        cachedLaunchpads = rows.map(({ directoryKey, directoryKind, registeredAt }) => ({
+          directoryKey,
+          directoryKind,
+          registeredAt,
+        }));
+        for (const row of cachedLaunchpads) {
+          knownKeys.add(row.directoryKey);
+        }
+      }
+      return cachedLaunchpads;
+    };
+
+    const ensureMacIndex = async () => {
+      if (macIndexInitialized) return;
+      macIndexInitialized = true;
+      const launchpads = await loadCachedLaunchpads();
+      for (const { directoryKey, directoryKind, registeredAt } of launchpads) {
+        if (
+          directoryKind !== "directory"
+          || registeredAt === undefined
+          || !directoryKey.startsWith("directory:/")
+        ) {
+          continue;
+        }
+        const registeredPath = directoryKey.slice("directory:".length);
+        macRegisteredPaths.add(registeredPath);
+        const stat = await fs.promises.stat(registeredPath, { bigint: true }).catch(() => undefined);
+        if (stat) {
+          const inodeKey = `${stat.dev}:${stat.ino}`;
+          const bucket = macPathsByInode.get(inodeKey);
+          if (bucket) bucket.push(registeredPath);
+          else macPathsByInode.set(inodeKey, [registeredPath]);
+        }
+      }
+    };
+
+    const macRegisteredProjectLookup =
+      process.platform === "darwin"
+        ? {
+            hasPath: async (candidate: string) => {
+              await ensureMacIndex();
+              return macRegisteredPaths.has(candidate);
+            },
+            findByInode: async (dev: bigint, ino: bigint) => {
+              await ensureMacIndex();
+              return macPathsByInode.get(`${dev}:${ino}`) ?? [];
+            },
+            rememberPath: (registeredPath: string, stat?: { dev: bigint; ino: bigint }) => {
+              if (!macIndexInitialized) return;
+              if (!macRegisteredPaths.has(registeredPath)) {
+                macRegisteredPaths.add(registeredPath);
+                if (stat) {
+                  const inodeKey = `${stat.dev}:${stat.ino}`;
+                  const bucket = macPathsByInode.get(inodeKey);
+                  if (bucket) bucket.push(registeredPath);
+                  else macPathsByInode.set(inodeKey, [registeredPath]);
+                }
+              }
+            },
+          }
+        : undefined;
+
+    const registerInBatch = async (
+      request: RegisterDirectoryFromDiskRequest,
+    ): Promise<RegisterDirectoryFromDiskResponse> => {
+      const response = await registerDirectoryFromDisk(request, {
+        ensureDirectoryLaunchpad: (req) => this.ensureDirectoryLaunchpad(req),
+        listDirectoryLaunchpads: loadCachedLaunchpads,
+        macRegisteredProjectLookup,
+      });
+      if (response.ok) {
+        registeredAny = true;
+        if (cachedLaunchpads && !knownKeys.has(response.directoryKey)) {
+          knownKeys.add(response.directoryKey);
+          cachedLaunchpads.push({
+            directoryKey: response.directoryKey,
+            directoryKind: "directory",
+            registeredAt: response.launchpad.registeredAt,
+          });
+        }
+        this.lastDirectoriesByKey.set(response.directoryKey, {
+          key: response.directoryKey,
+          kind: "directory",
+          label: response.directoryLabel,
+          path: response.directoryPath,
+          threadKeys: [],
+          needsAttentionCount: 0,
+        });
+      }
+      return response;
+    };
+
+    try {
+      return await run(registerInBatch);
+    } finally {
+      if (registeredAny) {
+        for (const webContents of subscribersForChannel(
+          NAVIGATION_MENTION_SOURCES_CHANGED_EVENT_CHANNEL,
+        )) {
+          webContents.send(NAVIGATION_MENTION_SOURCES_CHANGED_EVENT_CHANNEL);
+        }
+      }
+    }
   }
 
   async registerDirectoryFromDisk(

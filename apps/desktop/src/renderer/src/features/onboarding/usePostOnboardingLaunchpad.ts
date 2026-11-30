@@ -31,7 +31,7 @@ export type PostOnboardingLaunchpadNavigation = {
   openDirectoryLaunchpad: (
     directory: NavigationDirectoryView,
     preferredBackend?: AppServerBackendKind,
-  ) => Promise<void>;
+  ) => Promise<boolean | void>;
   openWorkspaceLaunchpad: (preferredBackend?: AppServerBackendKind) => Promise<void>;
   updateDirectoryLaunchpad: (
     directoryKey: string,
@@ -85,6 +85,8 @@ export function usePostOnboardingLaunchpad(params: {
 
   const [secondThreadWorktreePromptDismissed, setSecondThreadWorktreePromptDismissed] =
     useState(false);
+  const [startingNewWorktreeThread, setStartingNewWorktreeThread] = useState(false);
+  const startNewWorktreeRequestRef = useRef(0);
   const startupLandingStateRef = useRef<StartupLandingState>("pending");
 
   const dismissSecondThreadWorktreePrompt = useCallback(() => {
@@ -103,27 +105,39 @@ export function usePostOnboardingLaunchpad(params: {
 
   const startNewWorktreeThread = useCallback(
     async (directory: NavigationDirectoryView): Promise<void> => {
-      onShowThreadViewRef.current();
-      await openDirectoryLaunchpad(
-        directory,
-        selectedThreadSource ?? directory.launchpad?.backend,
-      );
-      await updateDirectoryLaunchpad(
-        directory.key,
-        { workMode: "worktree" },
-        { stickySettingsChanged: true },
-      );
+      const requestId = ++startNewWorktreeRequestRef.current;
+      setStartingNewWorktreeThread(true);
+      try {
+        onShowThreadViewRef.current();
+        const opened = await openDirectoryLaunchpad(
+          directory,
+          selectedThreadSource ?? directory.launchpad?.backend,
+        );
+        if (opened === false || startNewWorktreeRequestRef.current !== requestId) {
+          return;
+        }
+        await updateDirectoryLaunchpad(
+          directory.key,
+          { workMode: "worktree" },
+          { stickySettingsChanged: true },
+        );
+      } finally {
+        if (startNewWorktreeRequestRef.current === requestId) {
+          setStartingNewWorktreeThread(false);
+        }
+      }
     },
     [openDirectoryLaunchpad, selectedThreadSource, updateDirectoryLaunchpad],
   );
 
+  const loadedThreadCount = Math.max(
+    navigation.threads.length,
+    navigation.inboxThreads.length,
+    navigation.recentThreads.length,
+  );
   const hasAnyThreads =
-    (navigation.totalThreadCount !== undefined
-      ? navigation.totalThreadCount > 0
-      : !navigation.threadLensesEmpty
-        && (navigation.threads.length > 0
-          || navigation.inboxThreads.length > 0
-          || navigation.recentThreads.length > 0))
+    (navigation.totalThreadCount ?? 0) > 0
+    || loadedThreadCount > 0
     || navigation.pendingLaunchpadCreations.length > 0;
 
   useEffect(() => {
@@ -266,7 +280,9 @@ export function usePostOnboardingLaunchpad(params: {
           ? ("providers" as const)
           : undefined,
       totalThreadCount: navigation.totalThreadCount,
+      pendingThreadStartCount: navigation.pendingLaunchpadCreations.length,
       onStartNewWorktreeThread: startNewWorktreeThread,
+      startingNewWorktreeThread,
       secondThreadWorktreePromptDismissed,
       onDismissSecondThreadWorktreePrompt: dismissSecondThreadWorktreePrompt,
     },
