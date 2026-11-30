@@ -5742,6 +5742,16 @@ function useComposerController(props: ComposerProps) {
     turnFailureAcknowledgements.reportQueueFailure(failureScope, message);
     setSendError(message);
   };
+  const reportedQueueRepliesRef = useRef(new Set<string>());
+  const reportAcceptedReply = useCallback((thread: NavigationThreadSummary, queueEntryId?: string): void => {
+    if (queueEntryId) {
+      const reported = reportedQueueRepliesRef.current;
+      if (reported.has(queueEntryId)) return;
+      reported.add(queueEntryId);
+      if (reported.size > 128) reported.delete(reported.values().next().value!);
+    }
+    props.onUserRepliedToThread?.(thread);
+  }, [props.onUserRepliedToThread]);
   const releaseHeldQueuedTurn = async (
     queued: QueuedTurnDraft,
     scopeKey = composerScopeKey,
@@ -5773,7 +5783,7 @@ function useComposerController(props: ComposerProps) {
           }
         }
         if (props.thread) {
-          props.onUserRepliedToThread?.(props.thread);
+          reportAcceptedReply(props.thread, queued.queueEntryId);
         }
         if (!response.turnId || !terminalTurnKeysRef.current.has(`${composerScopeKey}:${response.turnId}`)) {
           props.onPendingStatusChange?.("Thinking");
@@ -7144,6 +7154,7 @@ function useComposerController(props: ComposerProps) {
               displayText?: unknown;
               inputUpdated?: unknown;
               title?: unknown;
+              origin?: unknown;
               errorMessage?: unknown;
               manualReleaseRequired?: unknown;
               paused?: unknown;
@@ -7296,6 +7307,9 @@ function useComposerController(props: ComposerProps) {
                 candidate.queueEntryId === turnQueueRecord.queueEntryId,
             );
           if (queued) {
+            if (turnQueueRecord.status === "started" && turnQueueRecord.origin === "manual") {
+              reportAcceptedReply(thread, turnQueueRecord.queueEntryId);
+            }
             removeQueuedTurnInScope(queueScopeKey, queued);
           }
         }
@@ -7496,6 +7510,7 @@ function useComposerController(props: ComposerProps) {
     props.thread,
     pendingSteer,
     queuedTurn,
+    reportAcceptedReply,
   ]);
 
   useEffect(() => {
@@ -8715,7 +8730,7 @@ function useComposerController(props: ComposerProps) {
       // the await would clear the thread out of the Attention work queue even
       // when the send threw — a message that never left, on a lens whose whole
       // purpose is to not lose work silently.
-      props.onUserRepliedToThread?.(props.thread);
+      if (response.queueStatus !== "queued") reportAcceptedReply(props.thread, response.queueEntryId);
       if (response.queueStatus === "queued") {
         if (optimisticMessageId) {
           props.removeOptimisticMessage?.(optimisticMessageId);
@@ -8739,9 +8754,6 @@ function useComposerController(props: ComposerProps) {
                 : {}),
             }),
           );
-          if (submittedScopeIsVisible()) {
-            updateSending(false);
-          }
         } else {
           enqueueQueuedTurn({
             ...(queued ?? {
@@ -8754,6 +8766,7 @@ function useComposerController(props: ComposerProps) {
             queueEntryId,
           });
         }
+        if (submittedScopeIsVisible()) updateSending(false);
       } else {
         if (backendQueueSubmission) {
           removeQueuedTurnInScope(
@@ -9617,7 +9630,8 @@ function useComposerController(props: ComposerProps) {
       // Steering is a reply too, and like the send path this only counts once
       // the backend has taken it — a throw below must leave the thread in the
       // Attention queue.
-      if (response.disposition !== "held") {
+      if (response.disposition === "steered" || response.disposition === "started"
+        || (response.disposition === "queued" && !response.queueEntryId)) {
         props.onUserRepliedToThread?.(props.thread);
       }
       if (response.disposition === "queued") {

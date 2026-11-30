@@ -1,5 +1,6 @@
 import type { ThreadModelSettings } from "./thread-model-settings";
 import type { AcpSessionRuntimeOptions } from "./acp-session-runtime-options";
+import type { AcpQuotaHoldStorage } from "../acp/acp-quota-holds";
 import type { HeadlessAutomationTurns } from "./headless-automation-turns";
 import type { TurnEventObservers } from "./turn-event-observer";
 import type { CodexRuntimeSupervisor } from "./codex-runtime-supervisor";
@@ -112,6 +113,7 @@ export type DesktopBackendRegistryOptions = {
   acpAgentStore?: AcpBackendAdapterOptions["acpAgentStore"];
   acpRolloutStore?: AcpBackendAdapterOptions["acpRolloutStore"];
   acpSessionStore?: AcpSessionStoreLike | null;
+  acpQuotaHoldStorage?: AcpQuotaHoldStorage;
   acpAvailableCommandsStore?: AcpAvailableCommandsStorage | null;
   providerThreadSnapshotStore?: ProviderThreadSnapshotStorage | null;
   retainedOwnerThreadStorage?: RetainedOwnerThreadStorage | null;

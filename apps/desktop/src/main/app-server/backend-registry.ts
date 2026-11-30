@@ -747,6 +747,7 @@ import {
   isSteerableAgentTraffic,
   ThreadTurnQueue,
   ThreadTurnQueueDispatchDeferred,
+  QUOTA_HOLD_REASON,
   ThreadTurnQueueDispatchRefused,
   type ThreadTurnQueueEntry,
   type ThreadTurnQueueLifecycleEvent,
@@ -4374,6 +4375,10 @@ export class DesktopBackendRegistry {
 
   async refreshManagedAntigravityCatalog(command: string): Promise<void> {
     await this.acpBackend.refreshManagedAntigravityCatalog(command);
+  }
+
+  confirmAntigravitySignIn(): void {
+    this.acpBackend.confirmAntigravitySignIn();
   }
 
   async invalidateProviderRuntimeSelections(params: {
@@ -12140,11 +12145,12 @@ export class DesktopBackendRegistry {
 
   /** The queued messages a quiet restart carries, in the order they wait. */
   private restartQueuedSnapshot(): StoredRestartContinuation[] {
-    // The scheduler recovers lock holds unless the operator separately
-    // paused the entry. The checkpoint owns that explicit pause.
+    // The scheduler owns held actions and can rebuild them on Retry. An
+    // explicitly paused row belongs to this checkpoint instead.
     return this.threadTurnQueue.getAllQueuedEntries()
       .filter((entry) => !isGoalActivationEntry(entry.id) && !entry.restartContinuation && !entry.projectHold
-        && !(!entry.paused && entry.holdReason && isThreadLockRefusal(entry.holdReason)
+        && !(!entry.paused && entry.holdReason
+          && (isThreadLockRefusal(entry.holdReason) || entry.holdReason === QUOTA_HOLD_REASON)
           && scheduledActionIdFromTurnQueueEntry(entry.id)))
       .map((entry, position) => {
         const verification = this.durableRestartContinuations.get(entry.id)?.upgradeVerification;

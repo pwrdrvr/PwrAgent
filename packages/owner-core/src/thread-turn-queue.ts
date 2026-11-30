@@ -257,7 +257,7 @@ export class ThreadTurnQueueDispatchRefused extends Error {}
 /** The owning feature withdrew this delivery before it reached the provider. */
 export class ThreadTurnQueueDispatchCancelled extends Error {}
 
-const QUOTA_HOLD_REASON = "The provider reported a quota limit. Retry this message after the hold expires.";
+export const QUOTA_HOLD_REASON = "The provider reported a quota limit. Retry this message after the hold expires.";
 
 function quotaHeldEntry(entry: ThreadTurnQueueEntry): ThreadTurnQueueEntry {
   return { ...entry, manualReleaseRequired: true, holdReason: QUOTA_HOLD_REASON };

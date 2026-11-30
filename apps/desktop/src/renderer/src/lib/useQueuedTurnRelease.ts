@@ -394,7 +394,7 @@ export function useQueuedTurnRelease(params: {
           : false;
 
       try {
-        await startTurn({
+        const response = await startTurn({
           backend: releaseThread.source,
           // Route to the owning instance — an unstamped submit lands in
           // the viewer's own registry, which has no such thread, and the
@@ -419,7 +419,7 @@ export function useQueuedTurnRelease(params: {
               ? Boolean(releaseThread.fastMode)
               : undefined,
         });
-        releaseState.onUserRepliedToThread?.(releaseThread);
+        if (response.queueStatus !== "queued") releaseState.onUserRepliedToThread?.(releaseThread);
       } catch (error) {
         restoreQueuedTurn(
           releaseState.composerDraftStore,

@@ -48,6 +48,7 @@ import {
 } from "../profile";
 import {
   createAcpAvailableCommandsStorage,
+  createAcpQuotaHoldStorage,
   createArchiveCleanupCheckpointStorage,
   createProjectHeldWakeupStorage,
   createProviderThreadSnapshotStorage,
@@ -147,6 +148,7 @@ const backendRegistryLog = getMainLogger("pwragent:backend-registry");
 
 /** The domain modules the composition root built for one registry. */
 export interface RegistryModules {
+  readonly planLimits: PlanLimitStore;
   readonly turnState: RegistryTurnState;
   readonly turnEventObservers: TurnEventObservers;
   readonly forgeToolBridge: ForgeToolBridge;
@@ -1270,6 +1272,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
   const acpBackend = new AcpBackendAdapter({
     assertOwnerAdmission: () => ports.assertThreadOwnership(),
     planLimits: planLimits,
+    quotaHoldStorage: options?.acpQuotaHoldStorage ?? (isAppStateInitialized() ? createAcpQuotaHoldStorage() : undefined),
     resolveQuotaAccountKey: (backend) => {
       try {
         return usageAccountKey(undefined, resolveUsageAccountGroupsFn()[backend]);
@@ -2061,6 +2064,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     for (const run of initialize) run();
   });
   registryModulesByRegistry.set(registry, {
+    planLimits,
     turnEventObservers,
     turnState: context.turnState,
     forgeToolBridge,

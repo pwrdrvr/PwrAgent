@@ -65,7 +65,7 @@ import { withAntigravityUsageCooldown } from "../acp/antigravity-usage-cooldown.
 import { pwragentToolSkipsAgentApproval } from "./acp-host-tool-approval";
 import { CALL_PWRAGENT_TOOL, readPwrAgentCallTarget } from "../agent-tools/antigravity-mcp-catalog";
 import { PlanLimitStore } from "./plan-limit-store";
-import { AcpQuotaHolds, acpQuotaDelayMs, type AcpPromptQuotaObserver } from "../acp/acp-quota-holds";
+import { AcpQuotaHolds, acpQuotaDelayMs, type AcpPromptQuotaObserver, type AcpQuotaHoldStorage } from "../acp/acp-quota-holds";
 import { ThreadTurnQueueDispatchDeferred } from "@pwragent/owner-core/thread-turn-queue";
 import {
   MAX_TURN_INPUT_ATTACHMENT_BYTES,
@@ -500,6 +500,7 @@ export type AcpBackendAdapterOptions = {
   antigravityUsageRoot?: string;
   resolveAntigravityUsageAccountKey?: () => string | undefined;
   resolveQuotaAccountKey?: (backend: AcpBackendId) => string | undefined;
+  quotaHoldStorage?: AcpQuotaHoldStorage;
   onQuotaHoldEntered?: (backend: AcpBackendId) => void;
   antigravityTokenMiserHook?: AntigravityTokenMiserHookConfig;
   /**
@@ -1614,11 +1615,7 @@ export class AcpBackendAdapter {
   /** Each agent's account; its limits live in `planLimits`, keyed by backend. */
   private readonly providerStatuses = new Map<AcpBackendId, Pick<AcpProviderStatus, "account">>();
   private readonly planLimits: PlanLimitStore;
-  private readonly quotaHolds = new AcpQuotaHolds(({ backend, account, entered }) => {
-    if (account !== this.options.resolveQuotaAccountKey?.(backend)) return;
-    if (entered) this.options.onQuotaHoldEntered?.(backend);
-    this.publishQuotaHoldStatus(backend);
-  });
+  private readonly quotaHolds: AcpQuotaHolds;
   private readonly ownsPlanLimits: boolean;
   private readonly unsubscribePlanLimits: () => void;
   private readonly providerStatusRefreshAttempts = new Map<AcpBackendId, number>();
@@ -1671,6 +1668,13 @@ export class AcpBackendAdapter {
   private readonly invalidatedProviderRegistryIds = new Set<string>();
 
   constructor(private readonly options: AcpBackendAdapterOptions) {
+    this.quotaHolds = new AcpQuotaHolds(({ backend, account, entered }) => {
+      if (account !== options.resolveQuotaAccountKey?.(backend)) return;
+      if (entered) options.onQuotaHoldEntered?.(backend);
+      this.publishQuotaHoldStatus(backend);
+    }, options.quotaHoldStorage, (error) => {
+      acpBackendAdapterLog.warn("Could not access ACP quota deadlines", { error: String(error) });
+    });
     this.ownsPlanLimits = !options.planLimits;
     this.planLimits = options.planLimits ?? new PlanLimitStore();
     // A summary hides a window once it resets; tell listeners when it does.
@@ -1741,6 +1745,7 @@ export class AcpBackendAdapter {
       options.assertOwnerAdmission?.();
       return options.createAcpClient?.(agent) ?? this.createDefaultClient(agent);
     };
+    this.quotaHolds.restore();
   }
 
   async describeInstalledBackends(refreshAntigravityQuota = false): Promise<BackendSummary[]> {
@@ -4166,6 +4171,13 @@ export class AcpBackendAdapter {
     return this.quotaHolds.until(backend, this.options.resolveQuotaAccountKey?.(backend));
   }
 
+  confirmAntigravitySignIn(): void {
+    this.invalidateAntigravityQuota();
+    this.planLimits.forget("acp:antigravity");
+    this.quotaHolds.confirmAntigravitySignIn();
+    this.publishQuotaHoldStatus("acp:antigravity");
+  }
+
   refreshQuotaAccount(backend: AcpBackendId, previousAccount: string | undefined): void {
     const until = this.quotaHeldUntil(backend);
     if (this.quotaHolds.until(backend, previousAccount) === until) return;
@@ -4189,10 +4201,25 @@ export class AcpBackendAdapter {
 
   private captureQuotaObserver(backend: AcpBackendId): AcpPromptQuotaObserver {
     const account = this.options.resolveQuotaAccountKey?.(backend);
+    const signIn = this.quotaHolds.signIn(backend);
     return (signal) => {
       if (this.closed) return undefined;
       const delay = acpQuotaDelayMs(backend, signal);
-      return delay === undefined ? undefined : this.quotaHolds.record(backend, account, delay);
+      if (delay === undefined) return undefined;
+      if ("text" in signal) {
+        // Antigravity also streams ordinary model output here. Match an
+        // already-observed depleted window in the current account, without
+        // starting a usage probe from the prompt response.
+        const reading = this.planLimits.snapshot(backend);
+        const now = Date.now();
+        if (!reading || reading.account !== account || reading.observedAt === undefined
+          || now - reading.observedAt > 15 * 60_000) return undefined;
+        const reset = reading.limits.find((limit) => limit.usedPercent === 100
+          && limit.resetAt !== undefined && Math.abs(limit.resetAt - (now + delay)) <= 5_000)?.resetAt;
+        if (reset === undefined) return undefined;
+        return this.quotaHolds.record(backend, account, Math.max(delay, reset - now), signIn);
+      }
+      return this.quotaHolds.record(backend, account, delay, signIn);
     };
   }
 

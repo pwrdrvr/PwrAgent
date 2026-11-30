@@ -15904,10 +15904,11 @@ describe("Composer", () => {
         fireEvent.change(reply, { target: { value: text } });
         fireEvent.keyDown(reply, { key: "Enter", metaKey: true });
       };
-      const queue = (status: "queued" | "cancelled") => act(async () => publish({
+      const queue = (status: "queued" | "cancelled" | "started") => act(async () => publish({
         backend: "codex", notification: { method: "thread/turnQueue/updated", params: {
           threadId: "thread-1", queueEntryId: receipt.queueEntryId, origin: "manual", status,
           ...(status === "queued" ? { displayText: "Add a test", position: 1 } : {}),
+          ...(status === "started" ? { turnId: "next-owner-turn" } : {}),
         } },
       }));
       sendSteer("Add a test");
@@ -15915,13 +15916,14 @@ describe("Composer", () => {
       if (timing !== "after receipt") await queue("queued");
       if (timing === "cancelled before receipt") await queue("cancelled");
       await act(async () => acknowledgement.resolve(receipt));
-      expect(onUserRepliedToThread).toHaveBeenCalledTimes(1);
+      expect(onUserRepliedToThread).not.toHaveBeenCalled();
       if (timing === "after receipt") await queue("queued");
       // The owner queue has the only visible row for this accepted steer.
       expect(screen.queryByText("Queued by Grok")).toBeNull();
       if (timing !== "cancelled before receipt") {
         expect(screen.getAllByText("Add a test")).toHaveLength(1);
-        await queue("cancelled");
+        await queue("started");
+        expect(onUserRepliedToThread).toHaveBeenCalledTimes(1);
       }
       expect(draftStore.getQueuedTurns(scope)).toEqual([]);
       expect(screen.queryByText("Add a test")).toBeNull();
@@ -28218,6 +28220,42 @@ describe("Composer", () => {
         input: [{ type: "text", text: "Ship it" }],
       });
     });
+  });
+
+  it("keeps a quota-held reply in Attention until the operator's retry reaches the provider", async () => {
+    const onUserRepliedToThread = vi.fn();
+    const backend = "acp:gemini" as const;
+    const startTurn = vi.fn(async () => ({
+      backend, threadId: "quota-attention", turnId: "quota-queue", queueStatus: "queued" as const, queueEntryId: "quota-queue",
+    }));
+    const thread = {
+      id: "quota-attention", title: "Quota held", titleSource: "explicit" as const, source: backend,
+      linkedDirectories: [], inbox: { inInbox: true, reason: "updated-since-seen" as const },
+    };
+    let publish!: (event: AgentEvent) => void;
+    const props = {
+      desktopApi: {
+        startTurn,
+        releaseQueuedTurn: vi.fn(async () => ({ disposition: "started" as const, turnId: "turn-retry", queueEntryId: "quota-queue" })),
+        onAgentEvent: (listener: (event: AgentEvent) => void) => { publish = listener; return () => undefined; },
+      },
+      onUserRepliedToThread, thread, disabled: false, skills: [],
+    };
+    const view = render(<Composer {...props} backends={[{ ...backendSummary(backend), quotaHeldUntil: Date.now() + 60_000 }]} />);
+    fireEvent.change(screen.getByLabelText("Reply"), { target: { value: "Ship it" } });
+    fireEvent.keyDown(screen.getByLabelText("Reply"), { key: "Enter" });
+    expect(await screen.findByText("Ship it")).toBeInTheDocument();
+    expect(startTurn).toHaveBeenCalled();
+    expect(onUserRepliedToThread).not.toHaveBeenCalled();
+    await act(async () => publish({ backend, notification: { method: "thread/turnQueue/updated", params: {
+      threadId: thread.id, queueEntryId: "quota-queue", status: "held", origin: "manual", position: 1,
+    } } }));
+    expect(screen.getByRole("button", { name: "Retry" })).toBeDisabled();
+    view.rerender(<Composer {...props} backends={[backendSummary(backend)]} />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled());
+    await clickButton("Retry");
+    expect(props.desktopApi.releaseQueuedTurn).toHaveBeenCalledExactlyOnceWith({ queueEntryId: "quota-queue" });
+    expect(onUserRepliedToThread).toHaveBeenCalledExactlyOnceWith(thread);
   });
 
   it("reports the reply so the Attention lens can clear unread", async () => {
