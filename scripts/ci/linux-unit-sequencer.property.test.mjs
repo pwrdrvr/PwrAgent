@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import fc from "fast-check";
 import { expect, it } from "vitest";
@@ -110,14 +111,25 @@ it("preserves Vitest ownership of every other project, including a shared module
 it("gives the completion reporter the same selection as the test pool", async () => {
   const specs = [...Object.keys(costs.files).map((file) => specification(file)),
     ...Object.keys(rendererCosts.files).map((file) => specification(file, "desktop-renderer"))];
-  for (const index of [1, 2]) {
-    const ctx = context(index, 2);
-    ctx.config.sequence = { sequencer: LinuxUnitSequencer };
-    const reporter = new CiRetryReporter();
-    reporter.onInit(ctx);
-    const selected = await new LinuxUnitSequencer(ctx).shard(specs);
-    await reporter.onTestRunStart(selected);
-    expect(reporter.planned).toEqual(selected.map((spec) => JSON.stringify([spec.project.name, spec.moduleId])));
+  // The reporter writes a progress report at run start. Keep it away from the
+  // CI lane's own report, which this variable names inside a CI worker.
+  const inherited = process.env.PWRAGENT_CI_TEST_REPORT;
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pwragent-sequencer-report-"));
+  process.env.PWRAGENT_CI_TEST_REPORT = path.join(directory, "report.json");
+  try {
+    for (const index of [1, 2]) {
+      const ctx = context(index, 2);
+      ctx.config.sequence = { sequencer: LinuxUnitSequencer };
+      const reporter = new CiRetryReporter();
+      reporter.onInit(ctx);
+      const selected = await new LinuxUnitSequencer(ctx).shard(specs);
+      await reporter.onTestRunStart(selected);
+      expect(reporter.planned).toEqual(selected.map((spec) => JSON.stringify([spec.project.name, spec.moduleId])));
+    }
+  } finally {
+    if (inherited === undefined) delete process.env.PWRAGENT_CI_TEST_REPORT;
+    else process.env.PWRAGENT_CI_TEST_REPORT = inherited;
+    fs.rmSync(directory, { recursive: true, force: true });
   }
 });
 

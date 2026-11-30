@@ -31,7 +31,7 @@ export function isUnitRunComplete({ reason, planned, finished, modules, collecte
 }
 
 // A `running` report is the reporter's last progress write before the step
-// was killed, most often by its timeout. It can name failures in finished
+// was killed, usually by its timeout. It can name failures in finished
 // modules, but a retry cannot clear modules that never ran, so this only
 // explains the failure.
 export function describeUnfinishedUnitRun(report, limit = 10) {
@@ -44,7 +44,7 @@ export function describeUnfinishedUnitRun(report, limit = 10) {
   const seconds = Number.isFinite(elapsedMs) ? ` after ${Math.round(elapsedMs / 1000)}s` : "";
   const more = (count) => count > limit ? [`- … and ${count - limit} more`] : [];
   return [
-    `The first unit run stopped before Vitest finished, most likely at the step timeout. Its last progress record${seconds} shows ${finishedModules} of ${plannedModules} modules finished.`,
+    `The first unit run stopped before Vitest finished: the step timed out or the process was killed. Its last progress record${seconds} shows ${finishedModules} of ${plannedModules} modules finished.`,
     `A retry cannot cover the ${unfinishedModules.length} module(s) that never ran, so this lane fails.`,
     ...(failed.length ? [`Failed tests in finished modules (${failed.length}):`, ...failed.slice(0, limit).map((line) => `- ${line}`), ...more(failed.length)] : []),
     ...(suiteErrors.length ? [`Modules with suite-level errors (${suiteErrors.length}):`, ...suiteErrors.slice(0, limit).map((line) => `- ${line}`), ...more(suiteErrors.length)] : []),

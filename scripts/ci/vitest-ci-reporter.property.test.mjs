@@ -1,6 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import fc from "fast-check";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import VitestReporter, { progressIntervalMs } from "./vitest-ci-reporter.mjs";
@@ -105,4 +105,37 @@ it("replaces the running report with the final report", () => {
   reporter.onTestRunEnd([module], [], "passed");
   expect(JSON.parse(readFileSync(destination, "utf8"))).toMatchObject({ complete: true, reason: "passed" });
   expect(existsSync(`${destination}.${process.pid}.tmp`)).toBe(false);
+});
+
+it("never fails the run over a progress write", () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "pwragent-ci-progress-"));
+  directories.push(directory);
+  const module = moduleOf(0, false);
+  const reporter = new VitestReporter({ now: () => 0 });
+  reporter.onInit({ config: { watch: true } });
+  // A test that builds a reporter has no report to write.
+  expect(() => reporter.onTestRunStart([module])).not.toThrow();
+  // The destination is unwritable, as when another process holds it.
+  process.env.PWRAGENT_CI_TEST_REPORT = path.join(directory, "taken");
+  mkdirSync(process.env.PWRAGENT_CI_TEST_REPORT);
+  expect(() => reporter.onTestRunStart([module])).not.toThrow();
+});
+
+it("writes the final report in place when the atomic rename is refused", () => {
+  const directory = mkdtempSync(path.join(os.tmpdir(), "pwragent-ci-progress-"));
+  directories.push(directory);
+  const destination = path.join(directory, "unit-first.json");
+  process.env.PWRAGENT_CI_TEST_REPORT = destination;
+  const reporter = new VitestReporter({ now: () => 0 });
+  reporter.onInit({ config: { watch: true } });
+  const module = moduleOf(0, false);
+  reporter.onTestRunStart([module]);
+  reporter.onTestModuleCollected(module);
+  reporter.onTestCaseReady(module.test);
+  reporter.onTestCaseResult(module.test);
+  reporter.onTestModuleEnd(module);
+  mkdirSync(`${destination}.${process.pid}.tmp`);
+  reporter.onTestRunEnd([module], [], "passed");
+  expect(JSON.parse(readFileSync(destination, "utf8"))).toMatchObject({ complete: true, reason: "passed" });
+  expect(readdirSync(directory)).toEqual(["unit-first.json"]);
 });
