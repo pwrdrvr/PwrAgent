@@ -24,6 +24,12 @@ export const BACKEND_SUMMARIES_REFRESH_EVENT =
 export type BackendSummariesRefreshDetail = {
   /** Present when only one provider's summary changed so unrelated catalogs can skip re-reading. */
   provider?: "codex";
+  /**
+   * `"active"` refreshes only the active window/thread summaries (e.g. when
+   * opening the AI providers panel) without fanning out `O(P)` remote RPCs
+   * across every unrelated peer in `useSidebarOwnerBackends`.
+   */
+  scope?: "active";
 };
 
 export function createBackendSummariesRefreshEvent(

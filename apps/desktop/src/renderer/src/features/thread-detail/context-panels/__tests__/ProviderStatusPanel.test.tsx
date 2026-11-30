@@ -736,12 +736,104 @@ describe("ProviderStatusPanel", () => {
     render(
       <ProviderStatusPanel
         backends={[codexBackend]}
-        host={{ remoteLabel: "M4 Mini" }}
+        host={{ remoteId: "peer-m4", remoteLabel: "M4 Mini" }}
       />,
     );
 
     expect(screen.getByText("Remote")).toBeInTheDocument();
     expect(screen.getByText("M4 Mini")).toBeInTheDocument();
     expect(screen.queryByRole("group", { name: "Provider machine" })).not.toBeInTheDocument();
+  });
+
+  it("keeps Local selected when the peer label resolves and resets when switching to another peer with the same label", () => {
+    const remoteBackends = [grokBackend];
+    const localBackends = [codexBackend];
+    const { rerender } = render(
+      <ProviderStatusPanel
+        backends={remoteBackends}
+        host={{
+          remoteId: "peer-a",
+          remoteLabel: "peer-a",
+          local: { label: "M5 Max", backends: localBackends },
+        }}
+      />,
+    );
+
+    const hostSwitch = screen.getByRole("group", { name: "Provider machine" });
+    fireEvent.click(within(hostSwitch).getByRole("button", { name: "M5 Max" }));
+    expect(screen.getByText("Local")).toBeInTheDocument();
+
+    // Display label resolves for the same peer: stays on Local.
+    rerender(
+      <ProviderStatusPanel
+        backends={remoteBackends}
+        host={{
+          remoteId: "peer-a",
+          remoteLabel: "Mac mini",
+          local: { label: "M5 Max", backends: localBackends },
+        }}
+      />,
+    );
+    expect(screen.getByText("Local")).toBeInTheDocument();
+
+    // Distinct peer with the same display label: resets to Remote.
+    rerender(
+      <ProviderStatusPanel
+        backends={remoteBackends}
+        host={{
+          remoteId: "peer-b",
+          remoteLabel: "Mac mini",
+          local: { label: "M5 Max", backends: localBackends },
+        }}
+      />,
+    );
+    expect(screen.getByText("Remote")).toBeInTheDocument();
+  });
+
+  it("reads local usage pace and keeps Usage Activity available when toggled to Local on an offline remote peer", async () => {
+    const localReadUsageActivity = vi.fn().mockResolvedValue({ rows: [], limitObservations: [] });
+    const localOpenUsageActivity = vi.fn().mockResolvedValue(undefined);
+    const remoteReadUsageActivity = vi.fn().mockResolvedValue({ rows: [], limitObservations: [] });
+
+    const { rerender } = render(
+      <ProviderStatusPanel
+        backends={[codexBackend]}
+        desktopApi={{ readUsageActivity: remoteReadUsageActivity, openUsageActivity: vi.fn() }}
+        host={{
+          remoteId: "peer-m4",
+          remoteLabel: "M4 Mini",
+          local: {
+            label: "M5 Max",
+            backends: [codexBackend],
+            readUsageActivity: localReadUsageActivity,
+            openUsageActivity: localOpenUsageActivity,
+          },
+        }}
+      />,
+    );
+
+    const hostSwitch = screen.getByRole("group", { name: "Provider machine" });
+    fireEvent.click(within(hostSwitch).getByRole("button", { name: "M5 Max" }));
+    await waitFor(() => expect(localReadUsageActivity).toHaveBeenCalled());
+
+    // Remote peer goes offline (`desktopApi` omitted): Usage Activity button still works via local host.
+    rerender(
+      <ProviderStatusPanel
+        backends={[codexBackend]}
+        desktopApi={undefined}
+        host={{
+          remoteId: "peer-m4",
+          remoteLabel: "M4 Mini",
+          local: {
+            label: "M5 Max",
+            backends: [codexBackend],
+            readUsageActivity: localReadUsageActivity,
+            openUsageActivity: localOpenUsageActivity,
+          },
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Usage Activity" }));
+    expect(localOpenUsageActivity).toHaveBeenCalledOnce();
   });
 });

@@ -16,7 +16,7 @@ import {
   UNSCOPED_RATE_LIMIT_LABEL,
   type RateLimitScopeGroup,
 } from "../../../lib/rate-limit-scopes";
-import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../../lib/useBackendSummaries";
+import { createBackendSummariesRefreshEvent } from "../../../lib/useBackendSummaries";
 import { claudeProviderStatus } from "../../settings/claude-provider-status";
 import {
   useLocalUsagePace,
@@ -25,17 +25,16 @@ import {
 } from "../../federation-activity/useLocalUsagePace";
 import type { LimitAccount } from "../../federation-activity/usage-limits";
 import { ProviderLimitRow, ProviderLimitScopes } from "./ProviderLimitRow";
+import {
+  INITIAL_PROVIDER_HOST_VIEW,
+  providerHostRemoteKey,
+  reconcileProviderHostView,
+  resolveProviderStatusView,
+  type ProviderHostViewState,
+  type ProviderStatusHostContext,
+} from "./provider-status-host";
 
-export type ProviderStatusHostContext = {
-  /** Remote peer's display name when the active view belongs to another machine. */
-  remoteLabel?: string;
-  /** Local machine's provider status, allowing a toggle between the remote peer and this machine. */
-  local?: {
-    label: string;
-    backends: BackendSummary[];
-    backendError?: string;
-  };
-};
+export type { ProviderStatusHostContext };
 
 type ProviderStatusPanelProps = {
   backends: BackendSummary[];
@@ -57,32 +56,50 @@ type ProviderStatusPanelProps = {
  */
 export const ProviderStatusPanel = memo(function ProviderStatusPanel(props: ProviderStatusPanelProps) {
   useEffect(() => {
-    window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
+    window.dispatchEvent(createBackendSummariesRefreshEvent({ scope: "active" }));
   }, []);
-  const remoteLabel = props.host?.remoteLabel;
-  const localHost = props.host?.local;
-  const hasRemoteHost = Boolean(remoteLabel);
-  const canToggleLocal = Boolean(hasRemoteHost && localHost);
-  const [hostView, setHostView] = useState<"remote" | "local">("remote");
+  const [hostViewState, setHostViewState] = useState<ProviderHostViewState>(() =>
+    reconcileProviderHostView(INITIAL_PROVIDER_HOST_VIEW, props.host),
+  );
+  const remoteKey = providerHostRemoteKey(props.host);
+  const hasLocalHost = Boolean(props.host?.local);
   useEffect(() => {
-    setHostView("remote");
-  }, [remoteLabel]);
-  const viewingLocalOverride = canToggleLocal && hostView === "local";
-  const viewingRemote = hasRemoteHost && !viewingLocalOverride;
-  const displayedBackends = viewingLocalOverride ? localHost!.backends : props.backends;
-  const displayedError = viewingLocalOverride ? localHost!.backendError : props.backendError;
+    setHostViewState((current) => reconcileProviderHostView(current, props.host));
+    // Reconcile only when host identity or local toggle availability changes,
+    // never when a peer's display label resolves or renames.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [remoteKey, hasLocalHost]);
+
+  const resolved = resolveProviderStatusView({
+    backends: props.backends,
+    backendError: props.backendError,
+    desktopApi: props.desktopApi,
+    host: props.host,
+    viewState: hostViewState,
+  });
+  const {
+    hasRemoteHost,
+    canToggleLocal,
+    viewingRemote,
+    remoteLabel,
+    localLabel,
+    displayedBackends,
+    displayedError,
+    readUsageActivity,
+    openUsageActivity,
+    allowSettingsJump,
+  } = resolved;
 
   const chartableBackends = displayedBackends.filter((backend) => backend.available
     && usageLimitProviderForBackend(backend.kind) && backend.rateLimits?.some((limit) => limit.usedPercent !== undefined));
   const pace = useLocalUsagePace(
-    chartableBackends.length ? props.desktopApi?.readUsageActivity : undefined,
+    chartableBackends.length ? readUsageActivity : undefined,
     usagePaceRefreshKey(chartableBackends),
     usagePaceAccountKey(chartableBackends),
   );
   // Reset times are relative to the backends' latest refresh, not each render.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const now = useMemo(() => Date.now(), [displayedBackends]);
-  const openUsageActivity = props.desktopApi?.openUsageActivity;
 
   return (
     <section className="context-panel__section">
@@ -114,7 +131,7 @@ export const ProviderStatusPanel = memo(function ProviderStatusPanel(props: Prov
                 type="button"
                 className={`automation-segmented__button${viewingRemote ? " is-active" : ""}`}
                 aria-pressed={viewingRemote}
-                onClick={() => setHostView("remote")}
+                onClick={() => setHostViewState({ remoteKey, mode: "remote" })}
               >
                 {remoteLabel}
               </button>
@@ -122,9 +139,9 @@ export const ProviderStatusPanel = memo(function ProviderStatusPanel(props: Prov
                 type="button"
                 className={`automation-segmented__button${!viewingRemote ? " is-active" : ""}`}
                 aria-pressed={!viewingRemote}
-                onClick={() => setHostView("local")}
+                onClick={() => setHostViewState({ remoteKey, mode: "local" })}
               >
-                {localHost!.label}
+                {localLabel}
               </button>
             </div>
           ) : (
@@ -158,7 +175,7 @@ export const ProviderStatusPanel = memo(function ProviderStatusPanel(props: Prov
                 <UnavailableDetail
                   backend={backend}
                   remoteLabel={viewingRemote ? remoteLabel : undefined}
-                  onOpenProviderSettings={viewingRemote ? undefined : props.onOpenProviderSettings}
+                  onOpenProviderSettings={allowSettingsJump ? props.onOpenProviderSettings : undefined}
                 />
               )}
               {backend.available && hasProviderMetadata(backend) ? (

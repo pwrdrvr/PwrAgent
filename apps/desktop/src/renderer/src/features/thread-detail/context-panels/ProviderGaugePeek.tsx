@@ -83,6 +83,7 @@ function chartableBackends(backends: readonly BackendSummary[]): BackendSummary[
 function providerPeekScopes(
   backend: BackendSummary,
   now: number,
+  hostId?: string,
 ): { scopes: ProviderPeekScope[]; caps: ProviderPeekCap[]; credits?: BackendRateLimitSummary } {
   const visible = selectVisibleRateLimits(backend);
   const credits = visible.find(isCreditsRateLimit);
@@ -104,7 +105,7 @@ function providerPeekScopes(
         ...(usedPercent === undefined ? {} : { usedPercent }),
         ...(fiveHour ? { fiveHour: fiveHour.limit } : {}),
       };
-    }), caps: providerPeekCaps(backend, visible, now), ...withCredits };
+    }), caps: providerPeekCaps(backend, visible, now, hostId), ...withCredits };
   }
   let fullest: ProviderPeekScope | undefined;
   for (const limit of visible) {
@@ -124,12 +125,16 @@ function providerPeekCaps(
   backend: BackendSummary,
   visible: readonly BackendRateLimitSummary[],
   now: number,
+  hostId?: string,
 ): ProviderPeekCap[] {
   return visible.flatMap((limit) => {
     if (!isIndividualRateLimit(limit)) return [];
     const usedPercent = describeRateLimitRow(limit, now).usedPercent;
     if (usedPercent === undefined) return [];
-    const shown = fiveHourLatches.observe(fiveHourLatchKey(backend.kind, limit), capLatchSample(usedPercent, limit.resetAt));
+    const shown = fiveHourLatches.observe(
+      fiveHourLatchKey(backend.kind, limit, hostId),
+      capLatchSample(usedPercent, limit.resetAt),
+    );
     return shown ? [{ window: "Individual", limit, usedPercent }] : [];
   });
 }
@@ -144,11 +149,12 @@ function providerPeekCaps(
 export function providerPeekEntries(
   backends: readonly BackendSummary[],
   now: number,
+  hostId?: string,
 ): ProviderPeekEntry[] {
   const entries = backends
     .filter((backend) => backend.available)
     .map((backend, order) => {
-      const { scopes, caps, credits } = providerPeekScopes(backend, now);
+      const { scopes, caps, credits } = providerPeekScopes(backend, now, hostId);
       const percents = [
         ...caps.map((cap) => cap.usedPercent),
         ...scopes.flatMap((scope) => scope.usedPercent === undefined ? [] : [scope.usedPercent]),
@@ -179,6 +185,7 @@ export function providerPeekEntries(
  */
 export function useProviderGaugePeek(options: {
   backends: BackendSummary[];
+  remoteId?: string;
   remoteLabel?: string;
   desktopApi?: PeekDesktopApi;
   onOpenPanel: () => void;
@@ -207,9 +214,11 @@ export function useProviderGaugePeek(options: {
   cardRef.current.hide = hide;
   const optionsRef = useRef(options);
   optionsRef.current = options;
+  const hostId = options.remoteId ?? options.remoteLabel ?? "local";
   const content = (): ReactNode => (
     <ProviderGaugePeekCard
       backends={optionsRef.current.backends}
+      remoteId={optionsRef.current.remoteId}
       remoteLabel={optionsRef.current.remoteLabel}
       desktopApi={optionsRef.current.desktopApi}
       // Only content passed through `update` re-places the card, so one
@@ -228,13 +237,13 @@ export function useProviderGaugePeek(options: {
   // Every snapshot steps the 5h latches, open peek or not: a window that
   // crossed 80% between glances shows on the next one.
   useEffect(() => {
-    observeFiveHourWindows(options.backends, Date.now());
-  }, [options.backends]);
+    observeFiveHourWindows(options.backends, Date.now(), hostId);
+  }, [options.backends, hostId]);
   // Fresh limits arrive with each turn; keep an open peek current.
   useEffect(() => {
     if (visible) update(content());
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [options.backends, options.remoteLabel, visible, update]);
+  }, [options.backends, options.remoteId, options.remoteLabel, visible, update]);
 
   return {
     enter: (target) => {
@@ -259,12 +268,14 @@ export function useProviderGaugePeek(options: {
 
 export function ProviderGaugePeekCard(props: {
   backends: BackendSummary[];
+  remoteId?: string;
   remoteLabel?: string;
   desktopApi?: PeekDesktopApi;
   /** The pace lines changed the card's height: place it again. */
   onPaceChange?: () => void;
   onOpenPanel: () => void;
 }) {
+  const hostId = props.remoteId ?? props.remoteLabel ?? "local";
   // The card reads the pace itself, so a read still running when the peek
   // closes lands in the shared cache for the next glance.
   const chartable = chartableBackends(props.backends);
@@ -282,7 +293,7 @@ export function ProviderGaugePeekCard(props: {
   // Reset times are relative to the backends' latest refresh, as in the panel.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   const now = useMemo(() => Date.now(), [props.backends]);
-  const entries = providerPeekEntries(props.backends, now);
+  const entries = providerPeekEntries(props.backends, now, hostId);
   const openUsageActivity = props.desktopApi?.openUsageActivity;
 
   return (
@@ -338,7 +349,7 @@ export function ProviderGaugePeekCard(props: {
               {scopes.length ? scopes.map((entry) => {
                 const account = pace?.accounts.get(usageLimitProviderForBackend(backend.kind) ?? "");
                 const fiveHour = entry.fiveHour
-                  ? observeFiveHour(backend, entry.fiveHour, account, now)
+                  ? observeFiveHour(backend, entry.fiveHour, account, now, hostId)
                   : undefined;
                 return (
                   <div key={entry.scope ?? ""} className="provider-peek__scope">
@@ -502,20 +513,28 @@ function observeFiveHour(
   limit: BackendRateLimitSummary,
   account: LimitAccount | undefined,
   now: number,
+  hostId?: string,
 ): { shown: boolean; warning: boolean } {
   const projected = projectedPercentAtReset(limit, account, now);
   const sample = fiveHourSample(limit, projected, now);
-  const shown = fiveHourLatches.observe(fiveHourLatchKey(backend.kind, limit), sample);
+  const shown = fiveHourLatches.observe(fiveHourLatchKey(backend.kind, limit, hostId), sample);
   // Out already, or on pace to be before the reset.
   return { shown, warning: (sample.usedPercent ?? 0) >= 100 || (projected ?? 0) >= 100 };
 }
 
 /** A snapshot's readings, without a pace: they can show a row or start a window. */
-function observeFiveHourWindows(backends: readonly BackendSummary[], now: number): void {
-  for (const { backend, scopes } of providerPeekEntries(backends, now)) {
+function observeFiveHourWindows(
+  backends: readonly BackendSummary[],
+  now: number,
+  hostId?: string,
+): void {
+  for (const { backend, scopes } of providerPeekEntries(backends, now, hostId)) {
     for (const entry of scopes) {
       if (!entry.fiveHour) continue;
-      fiveHourLatches.observe(fiveHourLatchKey(backend.kind, entry.fiveHour), fiveHourSample(entry.fiveHour, undefined, now));
+      fiveHourLatches.observe(
+        fiveHourLatchKey(backend.kind, entry.fiveHour, hostId),
+        fiveHourSample(entry.fiveHour, undefined, now),
+      );
     }
   }
 }

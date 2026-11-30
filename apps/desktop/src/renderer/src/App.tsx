@@ -3954,17 +3954,22 @@ function DesktopAppShell(props: {
     (focus?: string) => openSettingsSection("models", focus),
     [openSettingsSection],
   );
-  const providerHostRemoteLabel = activeFederationTarget
-    ? (federationMachines.find((candidate) => candidate.instanceId === activeFederationTarget.instanceId)?.shortLabel
-      ?? federationMachines.find((candidate) => candidate.instanceId === activeFederationTarget.instanceId)?.label
+  const providerHostRemoteId = activeFederationTarget?.instanceId;
+  const activeFederationMachine = providerHostRemoteId
+    ? federationMachines.find((candidate) => candidate.instanceId === providerHostRemoteId)
+    : undefined;
+  const providerHostRemoteLabel = providerHostRemoteId
+    ? (activeFederationMachine?.shortLabel
+      ?? activeFederationMachine?.label
       ?? navigation.selectedThread?.federation?.instanceLabel
       ?? readRendererFederationLabel()
-      ?? activeFederationTarget.instanceId)
+      ?? providerHostRemoteId)
     : undefined;
   const providerHostLocalLabel = localMachine.shortLabel ?? localMachine.label;
   const providerHost = useMemo<ProviderStatusHostContext | undefined>(() => {
     if (!providerHostRemoteLabel) return undefined;
     return {
+      remoteId: providerHostRemoteId,
       remoteLabel: providerHostRemoteLabel,
       ...(!windowFederationTarget
         ? {
@@ -3972,16 +3977,21 @@ function DesktopAppShell(props: {
               label: providerHostLocalLabel,
               backends: windowBackendSummaries.backends,
               backendError: windowBackendSummaries.error,
+              readUsageActivity: desktopApi?.readUsageActivity,
+              openUsageActivity: desktopApi?.openUsageActivity,
             },
           }
         : {}),
     };
   }, [
+    providerHostRemoteId,
     providerHostRemoteLabel,
     windowFederationTarget,
     providerHostLocalLabel,
     windowBackendSummaries.backends,
     windowBackendSummaries.error,
+    desktopApi?.readUsageActivity,
+    desktopApi?.openUsageActivity,
   ]);
   const mastheadActions = {
     voiceControl: directorVoiceControl,

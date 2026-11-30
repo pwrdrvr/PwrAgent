@@ -728,6 +728,7 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
   // Hovering the provider gauge peeks at usage without opening the rail.
   const providerPeek = useProviderGaugePeek({
     backends: props.backends,
+    remoteId: props.providerHost?.remoteId,
     remoteLabel: props.providerHost?.remoteLabel,
     desktopApi: props.desktopApi,
     onOpenPanel: () => selectTab("providers"),
