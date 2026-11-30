@@ -1,5 +1,6 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
+import { renderMarkdownToClipboardHtml } from "../markdown-clipboard-html";
 import { computeHorizontalScrollEdges } from "../TableScrollContainer";
 import {
   computePinnedFirstColumnState,
@@ -793,5 +794,70 @@ describe("table viewer filter, CSV, and title extraction properties", () => {
     expect(
       normalizeExtractedTableMarkdown("not a table\njust prose", fallback),
     ).toBe(fallback);
+  });
+});
+
+describe("copied table HTML properties", () => {
+  // Written out, not imported: the paste targets read these exact strings.
+  const TABLE_TAG = /^<table style="border-collapse:collapse"(?: dir="ltr")?>$/;
+  const CELL = "border:1px solid #d0d7de;padding:6px 12px;vertical-align:top";
+  const HEADER = "background-color:#f6f8fa;color:#1f2328;font-weight:600";
+
+  type Alignment = "" | "left" | "center" | "right";
+  const alignmentArb = fc.constantFrom<Alignment>("", "left", "center", "right");
+  const wordArb = fc.stringMatching(/^[A-Za-z0-9]{1,8}$/);
+  const delimiter = (align: Alignment): string =>
+    align === "left" ? ":---" : align === "center" ? ":---:" : align === "right" ? "---:" : "---";
+  const markdownRow = (cells: string[]): string => `| ${cells.join(" | ")} |`;
+
+  it("borders and pads every copied cell, shades only header cells, and keeps each column's alignment", () => {
+    const tableArb = fc.integer({ min: 1, max: 5 }).chain((columns) =>
+      fc.record({
+        alignments: fc.array(alignmentArb, { minLength: columns, maxLength: columns }),
+        body: fc.array(
+          fc.array(wordArb, { minLength: columns, maxLength: columns }),
+          { minLength: 1, maxLength: 4 },
+        ),
+        header: fc.array(wordArb, { minLength: columns, maxLength: columns }),
+      }),
+    );
+
+    fc.assert(
+      fc.property(tableArb, ({ alignments, body, header }) => {
+        const html = renderMarkdownToClipboardHtml(
+          [
+            markdownRow(header),
+            markdownRow(alignments.map(delimiter)),
+            ...body.map(markdownRow),
+          ].join("\n"),
+        );
+
+        const tables = html.match(/<table[^>]*>/g) ?? [];
+        expect(tables).toHaveLength(1);
+        expect(tables[0]).toMatch(TABLE_TAG);
+
+        const cells = Array.from(
+          html.matchAll(/<(th|td) style="([^"]*)"((?: [a-z]+="[^"]*")*)>([^<]*)<\/\1>/g),
+          (match) => ({ attributes: match[3], kind: match[1], style: match[2], text: match[4] }),
+        );
+        const columns = alignments.length;
+        const expectedText = [...header, ...body.flat()];
+        expect(cells).toHaveLength(expectedText.length);
+        cells.forEach((cell, index) => {
+          const align = alignments[index % columns];
+          const kind = index < columns ? "th" : "td";
+          expect(cell.kind).toBe(kind);
+          expect(cell.style).toBe(
+            [CELL, kind === "th" ? HEADER : "", align ? `text-align:${align}` : ""]
+              .filter(Boolean)
+              .join(";"),
+          );
+          // Left-to-right and neutral cells inherit the table's direction.
+          expect(cell.attributes).toBe("");
+          expect(cell.text).toBe(expectedText[index]);
+        });
+      }),
+      { numRuns: 50 },
+    );
   });
 });

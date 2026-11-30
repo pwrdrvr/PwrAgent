@@ -3031,6 +3031,158 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
     expect(firstRichCall[1]).toContain("<table");
   });
 
+  it("copies a narrow table from its inline toolbar as Markdown, CSV, or styled HTML without opening the viewer", async () => {
+    const copyTextApi = vi.fn(async () => undefined);
+    const markdown = [
+      "| Item | Qty | Note |",
+      "| :--- | ---: | :---: |",
+      "| a \\| b | 2 | \"quoted\", comma |",
+    ].join("\n");
+    render(<ThreadMarkdown desktopApi={{ copyText: copyTextApi }} text={markdown} />);
+
+    const trigger = screen.getByRole("button", { name: "Copy table" });
+    expect(trigger).toHaveAttribute("aria-haspopup", "menu");
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    trigger.focus();
+    fireEvent.click(trigger);
+    const menu = screen.getByRole("menu", { name: "Copy table" });
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(within(menu).getAllByRole("menuitem").map((item) => item.textContent)).toEqual([
+      "Copy as Markdown",
+      "Copy as CSV",
+      "Copy as HTML",
+    ]);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(within(menu).getByRole("menuitem", { name: "Copy as Markdown" }));
+    });
+
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Copy as Markdown" }));
+    await waitFor(() => {
+      expect(copyText).toHaveBeenCalledWith(markdown, expect.anything());
+    });
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(await screen.findByText("Table copied as Markdown")).toHaveAttribute("role", "status");
+    expect(trigger).toHaveAttribute("data-status", "copied");
+    expect(document.activeElement).toBe(trigger);
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    fireEvent.click(trigger);
+    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Copy as CSV" }));
+    await waitFor(() => {
+      expect(copyText).toHaveBeenLastCalledWith(
+        "Item,Qty,Note\r\na | b,2,\"\"\"quoted\"\", comma\"",
+        expect.anything(),
+      );
+    });
+
+    fireEvent.click(trigger);
+    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Copy as HTML" }));
+    await waitFor(() => {
+      expect(copyTextWithHtml).toHaveBeenCalledTimes(1);
+    });
+    const [plain, html] = copyTextWithHtml.mock.calls[0] as unknown as [string, string];
+    expect(plain).toBe(markdown);
+    const cell = "border:1px solid #d0d7de;padding:6px 12px;vertical-align:top";
+    const header = "background-color:#f6f8fa;color:#1f2328;font-weight:600";
+    expect(html).toContain("<table style=\"border-collapse:collapse\" dir=\"ltr\">");
+    expect(html).toContain(`<th style="${cell};${header};text-align:left">Item</th>`);
+    expect(html).toContain(`<td style="${cell};text-align:left">a | b</td>`);
+    expect(html).toContain(`<td style="${cell};text-align:right">2</td>`);
+    expect(html).toContain(`<td style="${cell};text-align:center">&quot;quoted&quot;, comma</td>`);
+  });
+
+  it("closes the inline table Copy menu on Escape, Tab, and an outside press", async () => {
+    render(<ThreadMarkdown text={"| A | B |\n| --- | --- |\n| 1 | 2 |"} />);
+    const trigger = screen.getByRole("button", { name: "Copy table" });
+    trigger.focus();
+
+    fireEvent.click(trigger);
+    const menu = screen.getByRole("menu", { name: "Copy table" });
+    await waitFor(() => {
+      expect(document.activeElement).toBe(within(menu).getByRole("menuitem", { name: "Copy as Markdown" }));
+    });
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(within(menu).getByRole("menuitem", { name: "Copy as CSV" }));
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
+    expect(document.activeElement).toBe(within(menu).getByRole("menuitem", { name: "Copy as HTML" }));
+    pressEscape();
+    await waitFor(() => {
+      expect(screen.queryByRole("menu")).toBeNull();
+    });
+    expect(document.activeElement).toBe(trigger);
+
+    fireEvent.click(trigger);
+    expect(screen.getByRole("menu")).toBeInTheDocument();
+    fireEvent.pointerDown(document.body);
+    await waitFor(() => {
+      expect(screen.queryByRole("menu")).toBeNull();
+    });
+    expect(copyText).not.toHaveBeenCalled();
+    expect(copyTextWithHtml).not.toHaveBeenCalled();
+  });
+
+  it("copies formula cells as their TeX source in the table viewer's CSV", async () => {
+    const copyTextApi = vi.fn(async () => undefined);
+    const markdown = [
+      "| Formula | Note |",
+      "| --- | --- |",
+      String.raw`| $x^2$ | Area $\pi r^2$, approx |`,
+    ].join("\n");
+    render(
+      <MarkdownRenderingOptionsProvider mathEnabled>
+        <ThreadMarkdown desktopApi={{ copyText: copyTextApi }} text={markdown} />
+      </MarkdownRenderingOptionsProvider>,
+    );
+    await waitFor(() => {
+      expect(document.querySelectorAll("td .katex")).toHaveLength(2);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Open table viewer" }));
+    const dialog = screen.getByRole("dialog");
+    await waitFor(() => {
+      expect(dialog.querySelectorAll("td .katex")).toHaveLength(2);
+    });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Copy CSV" }));
+    await waitFor(() => {
+      expect(copyTextApi).toHaveBeenCalledWith(
+        String.raw`Formula,Note` + "\r\n" + String.raw`$x^2$,"Area $\pi r^2$, approx"`,
+      );
+    });
+  });
+
+  it("copies formula cells as their TeX source from the inline Copy menu", async () => {
+    const markdown = [
+      "| Formula | Note |",
+      "| :---: | --- |",
+      String.raw`| $\frac{a}{b}$ | Area $\pi r^2$, approx |`,
+    ].join("\n");
+    render(
+      <MarkdownRenderingOptionsProvider mathEnabled>
+        <ThreadMarkdown text={markdown} />
+      </MarkdownRenderingOptionsProvider>,
+    );
+    await waitFor(() => {
+      expect(document.querySelectorAll("td .katex")).toHaveLength(2);
+    });
+
+    const trigger = screen.getByRole("button", { name: "Copy table" });
+    fireEvent.click(trigger);
+    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Copy as CSV" }));
+    await waitFor(() => {
+      expect(copyText).toHaveBeenCalledWith(
+        "Formula,Note\r\n" + String.raw`$\frac{a}{b}$,"Area $\pi r^2$, approx"`,
+        undefined,
+      );
+    });
+
+    fireEvent.click(trigger);
+    fireEvent.click(within(screen.getByRole("menu")).getByRole("menuitem", { name: "Copy as Markdown" }));
+    await waitFor(() => {
+      expect(copyText).toHaveBeenLastCalledWith(markdown, undefined);
+    });
+  });
+
   it("withholds data-can-pin-col when the narrow-viewport guard blocks column 0 pinning", () => {
     const { container } = render(<ThreadMarkdown text={comparisonMatrixMarkdown} />);
     const wrap = container.querySelector<HTMLDivElement>(".thread-markdown__table-wrap")!;

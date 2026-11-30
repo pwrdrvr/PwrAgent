@@ -17,6 +17,7 @@ import {
   type PinnedColumnState,
   type StickyHeaderState,
 } from "./table-sticky-model";
+import { TableCopyMenu, type TableCopyOptions } from "./TableCopyMenu";
 
 export { computeHorizontalScrollEdges, type HorizontalScrollEdges };
 
@@ -459,6 +460,7 @@ export function TableScrollContainer(props: {
   ariaLabel?: string;
   children: ReactNode;
   className?: string;
+  copy?: TableCopyOptions;
   dir?: "ltr" | "rtl" | "auto";
   onExpand?: (context: TableExpandContext) => void;
   onPinnedFirstColumnChange?: (pinned: boolean) => void;
@@ -555,21 +557,24 @@ export function TableScrollContainer(props: {
     props.onPinnedFirstColumnChange?.(nextPinned);
   }, [desiredPinned, props.onPinnedFirstColumnChange, props.pinnedFirstColumn]);
 
+  const getTableElement = useCallback((): HTMLTableElement | null => {
+    const table = scrollRef.current?.firstElementChild;
+    return table instanceof HTMLTableElement ? table : null;
+  }, []);
+
   const handleExpand = useCallback(() => {
     if (!props.onExpand) {
       return;
     }
-    const tableElement = scrollRef.current?.firstElementChild instanceof HTMLTableElement
-      ? scrollRef.current.firstElementChild
-      : null;
     props.onExpand({
       pinnedFirstColumn: desiredPinned,
-      tableElement,
+      tableElement: getTableElement(),
     });
-  }, [desiredPinned, props.onExpand]);
+  }, [desiredPinned, getTableElement, props.onExpand]);
 
   const showToolbar =
-    props.showToolbar !== false && (canPin || Boolean(props.onExpand));
+    props.showToolbar !== false
+    && (canPin || Boolean(props.onExpand) || Boolean(props.copy));
 
   return (
     <div
@@ -607,6 +612,13 @@ export function TableScrollContainer(props: {
             >
               <PinIcon size={13} aria-hidden="true" />
             </button>
+          ) : null}
+          {props.copy ? (
+            <TableCopyMenu
+              desktopApi={props.copy.desktopApi}
+              getTable={getTableElement}
+              resolveMarkdown={props.copy.resolveMarkdown}
+            />
           ) : null}
           {props.onExpand ? (
             <button

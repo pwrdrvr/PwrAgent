@@ -34982,7 +34982,9 @@ ul.transcript-message__list > li::marker {
 }
 
 .thread-markdown__table-wrap:hover .thread-markdown__table-actions,
-.thread-markdown__table-wrap:focus-within .thread-markdown__table-actions {
+.thread-markdown__table-wrap:focus-within .thread-markdown__table-actions,
+.thread-markdown__table-actions:has(.thread-markdown__table-action--copy[aria-expanded="true"]),
+.thread-markdown__table-actions:has(.thread-markdown__table-action--copy[data-status="copied"]) {
   opacity: 1;
 }
 
@@ -35018,12 +35020,31 @@ ul.transcript-message__list > li::marker {
   display: inline-flex;
 }
 
-/* Hide the floating toolbar pill when it has no expand button and the pin
-   button is hidden (for example a non-overflowing or narrow-pane CSV/TSV
-   preview table). */
+/* Hide the floating toolbar pill when it has no copy or expand button and
+   the pin button is hidden (for example a non-overflowing or narrow-pane
+   CSV/TSV preview table). */
 .thread-markdown__table-wrap:not([data-can-pin-col="true"])
-  .thread-markdown__table-actions:not(:has(.thread-markdown__table-action--expand)) {
+  .thread-markdown__table-actions:not(:has(.thread-markdown__table-action--expand, .thread-markdown__table-action--copy)) {
   display: none;
+}
+
+.thread-markdown__table-action--copy[aria-expanded="true"] {
+  background: var(--bg-panel-hover);
+  color: var(--text-primary);
+}
+
+.thread-markdown__table-copy-menu {
+  max-width: calc(100vw - 16px);
+}
+
+.thread-markdown__table-copy-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .thread-markdown__table-action--pin[aria-pressed="true"] {
