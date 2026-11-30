@@ -247,12 +247,23 @@ export const PricingPanel = memo(function PricingPanel(props: PricingPanelProps)
                   roundedCostMicros: roundedSummary?.costMicros,
                 })}
               </span>
+              {(summary.omittedSubAgentCount ?? 0) > 0 ? (
+                <RailStatusChip tone="warning">Partial</RailStatusChip>
+              ) : null}
             </div>
             <div className="rail-summary-card__caption">
               {summary.pricedUsageLineCount.toLocaleString()} priced ·{" "}
               {summary.unpricedUsageLineCount.toLocaleString()} unpriced ·{" "}
               {formatTimestamp(summary.updatedAt)}
             </div>
+            {summary.omittedSubAgentCount && summary.omittedSubAgentCount > 0 ? (
+              <p className="context-empty context-empty--warning">
+                Parent thread only — excludes{" "}
+                {summary.omittedSubAgentCount.toLocaleString()} Antigravity{" "}
+                sub-agent{summary.omittedSubAgentCount === 1 ? "" : "s"}.
+                {" "}Antigravity ACP does not report sub-agent token usage.
+              </p>
+            ) : null}
             {pricingTotals.hasAssumedPricing ? (
               <p className="context-empty context-empty--warning">
                 Includes assumed OpenRouter prices for models without direct provider rates. Actual provider charges may differ.
@@ -1077,9 +1088,10 @@ function formatSummaryEstimates(params: {
 }): string {
   const estimates: string[] = [];
   if (params.displayOptions.usd) {
-    estimates.push(params.roundedCostMicros === undefined
+    const usd = params.roundedCostMicros === undefined
       ? formatMoney(params.summary.totalCostMicros, params.summary.currency)
-      : formatRoundedSummaryMoney(params.roundedCostMicros));
+      : formatRoundedSummaryMoney(params.roundedCostMicros);
+    estimates.push((params.summary.omittedSubAgentCount ?? 0) > 0 ? `${usd}+` : usd);
   }
   if (
     params.displayOptions.codexCredits &&

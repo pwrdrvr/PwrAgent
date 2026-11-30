@@ -106,8 +106,9 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
   const unpriced = members.filter((member) => member.unpricedUsageLineCount > 0);
   const unpricedRows = unpriced.reduce((sum, member) => sum + member.unpricedUsageLineCount, 0);
   const unreachable = members.filter((member) => member.unavailable);
-  // Either gap makes the total a floor, not the whole bill.
-  const partial = unpricedRows > 0 || unreachable.length > 0;
+  const omittedSubAgents = members.reduce((sum, member) => sum + (member.omittedSubAgentCount ?? 0), 0);
+  // Any gap makes the total a floor, not the whole bill.
+  const partial = unpricedRows > 0 || unreachable.length > 0 || omittedSubAgents > 0;
   const machineName = (member: ThreadFamilyPricingMember): string | undefined => member.ownerInstanceId
     ? instanceNames(member.ownerInstanceId, member.instanceLabel ?? "Another machine").label
     : "This machine";
@@ -171,6 +172,11 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
           thread{unpriced.length === 1 ? "" : "s"} could not be priced
         </div>
       ) : null}
+      {omittedSubAgents > 0 ? (
+        <div className="thread-family-pricing__warning">
+          Excludes {omittedSubAgents.toLocaleString()} Antigravity sub-agent{omittedSubAgents === 1 ? "" : "s"} (not reported over ACP)
+        </div>
+      ) : null}
       {members.some((member) => member.hasAssumedPricing) ? (
         <div className="thread-family-pricing__warning">Includes assumed OpenRouter prices. Actual provider charges may differ.</div>
       ) : null}
@@ -210,7 +216,9 @@ export const ThreadFamilyPricingCard = memo(function ThreadFamilyPricingCard(pro
         <span>
           {running > 0
             ? `${running.toLocaleString()} thread${running === 1 ? "" : "s"} running`
-            : "Includes sub-agents"}
+            : omittedSubAgents > 0
+              ? "Excludes Antigravity sub-agents"
+              : "Includes sub-agents"}
         </span>
         <button className="thread-family-pricing__refresh" type="button" onClick={() => setRefreshes((count) => count + 1)}>
           Refresh
@@ -238,7 +246,9 @@ function FamilyMemberRow(props: {
       </span>
       {props.member.active ? <span className="thread-family-pricing__live" role="img" aria-label="Running" /> : null}
       <span className="thread-family-pricing__cost">
-        {unavailable ? "not included" : formatTokenUsageMicrosAsUsd(props.member.totalCostMicros)}
+        {unavailable
+          ? "not included"
+          : `${formatTokenUsageMicrosAsUsd(props.member.totalCostMicros)}${(props.member.omittedSubAgentCount ?? 0) > 0 ? "+" : ""}`}
       </span>
     </>
   );

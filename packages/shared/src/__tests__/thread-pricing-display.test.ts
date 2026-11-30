@@ -1,10 +1,12 @@
+import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type { ThreadSubAgentSummary } from "../contracts/navigation";
 import type { ThreadTokenMiserInterceptionAccounting } from "../contracts/normalized-app-server";
 import { buildTokenMiserSavingsSummary, emptyTokenMiserGateAccountingTotals,
   isTokenMiserAuxiliaryHelper } from "../token-miser-savings-summary";
-import type { ThreadUsageLineRecord } from "../token-usage-pricing";
-import { buildPricingRunningTotals, buildThreadPricingDisplay, buildThreadPricingSnapshotEstimate } from "../thread-pricing-display";
+import type { ThreadPricingSummary, ThreadUsageLineRecord } from "../token-usage-pricing";
+import { summarizeThreadFamilyPricing } from "../thread-family-pricing";
+import { aggregateSummaries, buildPricingRunningTotals, buildThreadPricingDisplay, buildThreadPricingSnapshotEstimate } from "../thread-pricing-display";
 
 function line(
   usageLineId: string,
@@ -205,4 +207,77 @@ it("classifies billed capture Decisions and summarizers as auxiliary Token Miser
     expect(isTokenMiserAuxiliaryHelper(id), id).toBe(true);
   }
   expect(isTokenMiserAuxiliaryHelper("ordinary-decision:1:attempt")).toBe(false);
+});
+
+describe("Antigravity omitted sub-agent provenance", () => {
+  it("never double-counts omittedSubAgentCount across multiple provider summaries of one thread", () => {
+    fc.assert(fc.property(
+      fc.integer({ min: 0, max: 12 }),
+      fc.integer({ min: 1, max: 5 }),
+      (omitted, providerCount) => {
+        const summaries: ThreadPricingSummary[] = Array.from({ length: providerCount }, (_, index) => ({
+          backend: "acp:antigravity",
+          cachedInputTokens: 100,
+          currency: "USD",
+          inputTokens: 200,
+          ...(omitted > 0 ? { omittedSubAgentCount: omitted } : {}),
+          outputTokens: 50,
+          pricedUsageLineCount: 1,
+          provider: index === 0 ? "google" : `provider-${index}`,
+          reasoningOutputTokens: 0,
+          threadId: "ag-thread",
+          totalCostMicros: 10_000,
+          totalTokens: 250,
+          uncachedInputTokens: 100,
+          unpricedUsageLineCount: 0,
+          updatedAt: 1_000 + index,
+          usageLineCount: 1,
+        }));
+        const combined = aggregateSummaries(summaries);
+        expect(combined?.omittedSubAgentCount).toBe(omitted > 0 ? omitted : undefined);
+
+        const family = summarizeThreadFamilyPricing({
+          root: { backend: "acp:antigravity", threadId: "ag-thread" },
+          members: [{ backend: "acp:antigravity", threadId: "ag-thread", title: "Antigravity" }],
+          summaries,
+          readAt: 2_000,
+        });
+        expect(family.members[0]?.omittedSubAgentCount).toBe(omitted > 0 ? omitted : undefined);
+      },
+    ));
+  });
+
+  it("derives omittedSubAgentCount from unmeasured Antigravity native sub-agents when summaries omit it", () => {
+    const parentLine: ThreadUsageLineRecord = {
+      ...line("turn-1", 1_000, { totalCostMicros: 1_367_000 }),
+      backend: "acp:antigravity",
+      provider: "google",
+      threadId: "ag-thread",
+    };
+    const coveredLine: ThreadUsageLineRecord = {
+      ...line("sub-covered", 1_100, { totalCostMicros: 50_000 }),
+      backend: "acp:antigravity",
+      provider: "google",
+      scope: "monitor",
+      source: "monitor",
+      sourceItemId: "acp-native:covered",
+      threadId: "ag-thread",
+    };
+    const subAgents: ThreadSubAgentSummary[] = [
+      { monitorId: "acp-native:omitted-1", backend: "acp:antigravity", task: "Worker 1", status: "success", createdAt: 1, updatedAt: 2 },
+      { monitorId: "acp-native:covered", backend: "acp:antigravity", task: "Worker 2", status: "success", createdAt: 1, updatedAt: 2 },
+      { monitorId: "system:token-miser:gate-1", backend: "codex", task: "Gate", status: "success", createdAt: 1, updatedAt: 2 },
+    ];
+    const display = buildThreadPricingDisplay({
+      pricing: { lines: [parentLine, coveredLine], summaries: [] },
+      subAgents,
+    });
+    expect(display.summary?.omittedSubAgentCount).toBe(1);
+
+    const nonAntigravity = buildThreadPricingDisplay({
+      pricing: { lines: [{ ...parentLine, backend: "acp:grok" }], summaries: [] },
+      subAgents: [{ monitorId: "acp-native:grok-1", backend: "acp:grok", task: "Grok worker", status: "success", createdAt: 1, updatedAt: 2 }],
+    });
+    expect(nonAntigravity.summary?.omittedSubAgentCount).toBeUndefined();
+  });
 });

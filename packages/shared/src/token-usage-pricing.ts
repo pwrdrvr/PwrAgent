@@ -194,6 +194,12 @@ export type ThreadUsageLineRecord = {
 export type ThreadPricingSummary = {
   /** Read-time provenance; not a new persisted counter. */
   hasAssumedPricing?: true;
+  /**
+   * Read-time provenance; not a new persisted counter. Number of native
+   * sub-agents recorded on this thread whose provider (Antigravity ACP)
+   * omits sub-agent token usage upstream, leaving totals parent-only.
+   */
+  omittedSubAgentCount?: number;
   backend: string;
   cachedInputTokens: number;
   currency: string;
@@ -440,6 +446,7 @@ const QWEN37_PLUS_PRICING_EFFECTIVE_FROM = Date.UTC(2026, 4, 26);
 // Gemini 4 models share a unified 1M-token context window with 95%-off implicit
 // caching and output rates that include thinking tokens.
 const GOOGLE_PRICING_CATALOG_ID = "google-gemini-api";
+const GOOGLE_GEMINI35_FLASH_LITE_EFFECTIVE_FROM = Date.UTC(2026, 2, 3);
 const GOOGLE_GEMINI38_FLASH_EFFECTIVE_FROM = Date.UTC(2026, 8, 2);
 const GOOGLE_GEMINI38_FLASH_STANDARD_EFFECTIVE_FROM = Date.UTC(2027, 0, 1);
 const GOOGLE_GEMINI4_ARGON_EFFECTIVE_FROM = Date.UTC(2026, 8, 30);
@@ -1265,6 +1272,11 @@ const GOOGLE_PRICING_CATALOG: readonly PricingCatalogEntry[] = ([
       "gemini-4-hydrogen-medium",
       "gemini-4-hydrogen-high",
       "gemini-4-hydrogen-xhigh",
+      "gemini-4-hydrogen-tiered",
+      "gemini-4-hydrogen-tiered-low",
+      "gemini-4-hydrogen-tiered-medium",
+      "gemini-4-hydrogen-tiered-high",
+      "gemini-4-hydrogen-tiered-xhigh",
     ],
     catalogId: GOOGLE_PRICING_CATALOG_ID,
     catalogVersion: "2026-11-12",
@@ -1277,6 +1289,26 @@ const GOOGLE_PRICING_CATALOG: readonly PricingCatalogEntry[] = ([
     inputUsdPerMillion: 1.5,
     cachedInputUsdPerMillion: 0.075,
     outputUsdPerMillion: 7.5,
+    outputTokensIncludeReasoning: true,
+  },
+  {
+    aliases: [
+      "gemini-3.5-flash-lite-minimal",
+      "gemini-3.5-flash-lite-low",
+      "gemini-3.5-flash-lite-medium",
+      "gemini-3.5-flash-lite-high",
+    ],
+    catalogId: GOOGLE_PRICING_CATALOG_ID,
+    catalogVersion: "2026-03-03",
+    model: "gemini-3.5-flash-lite",
+    displayModel: "Gemini 3.5 Flash-Lite",
+    displayTier: "Standard",
+    effectiveFrom: GOOGLE_GEMINI35_FLASH_LITE_EFFECTIVE_FROM,
+    provider: "google",
+    serviceTier: "standard",
+    inputUsdPerMillion: 0.3,
+    cachedInputUsdPerMillion: 0.03,
+    outputUsdPerMillion: 2.5,
     outputTokensIncludeReasoning: true,
   },
   {

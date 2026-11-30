@@ -267,4 +267,30 @@ describe("ThreadFamilyPricingCard", () => {
       delete (window as typeof window & { __pwragentFederationTarget?: unknown }).__pwragentFederationTarget;
     }
   });
+
+  it("marks family and member totals as partial when Antigravity sub-agents are omitted upstream", async () => {
+    const antigravityFamily: ReadThreadFamilyPricingResponse = {
+      readAt: family.readAt,
+      members: [
+        member("parent", 1_367_000, { backend: "acp:antigravity", self: true, omittedSubAgentCount: 1 }),
+        member("child", 500_000, { backend: "acp:antigravity", title: "Follow-up", omittedSubAgentCount: 2 }),
+      ],
+    };
+    render(
+      <ThreadLinkProvider onShowThread={vi.fn()} threads={[]}>
+        <ThreadFamilyPricingCard
+          desktopApi={{ readThreadFamilyPricing: async () => antigravityFamily }}
+          backend="acp:antigravity"
+          threadId="parent"
+          subThreadCount={1}
+        />
+      </ThreadLinkProvider>,
+    );
+
+    expect(await screen.findByText("$1.87+")).toBeInTheDocument();
+    expect(screen.getByText("Excludes 3 Antigravity sub-agents (not reported over ACP)")).toBeInTheDocument();
+    expect(screen.getByText("Excludes Antigravity sub-agents")).toBeInTheDocument();
+    expect(screen.getByText("This thread").closest(".thread-family-pricing__row")).toHaveTextContent("$1.37+");
+    expect(screen.getByRole("button", { name: /Follow-up/ })).toHaveTextContent("$0.50+");
+  });
 });

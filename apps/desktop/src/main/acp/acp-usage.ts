@@ -28,7 +28,9 @@ export type AcpUsageEnvelope = {
  * which folds to per turn: Grok on `response_completed` and `turn_completed`,
  * Qwen on `agent_message_chunk._meta.usage`, and Antigravity 1.5.14 on the
  * `session/prompt` result (`result.usage`). Antigravity's `result.usage` is a
- * per-turn total across all model calls in the turn with exclusive
+ * per-turn total across parent-session model calls only (Antigravity 1.5.19
+ * omits `invoke_subagent` worker token usage upstream across `session/prompt`,
+ * `session/update`, and `session/load`) with exclusive
  * `inputTokens` (uncached input), `cachedReadTokens`, `cachedWriteTokens`,
  * `outputTokens` (already including `thoughtTokens`), and `totalTokens` equal
  * to `inputTokens + cachedReadTokens + cachedWriteTokens + outputTokens`, with

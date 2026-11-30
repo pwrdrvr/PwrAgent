@@ -1419,6 +1419,10 @@ export function toThreadReadEvaluation(response: AppServerReadThreadResponse): N
 function toThreadReadEvaluationPricing(
   pricing: ThreadPricingLedger,
 ): ThreadReadEvaluationPricing {
+  const omittedSubAgentCount = pricing.summaries.reduce(
+    (max, summary) => Math.max(max, summary.omittedSubAgentCount ?? 0),
+    0,
+  );
   return {
     summaries: pricing.summaries.slice(
       0,
@@ -1427,6 +1431,7 @@ function toThreadReadEvaluationPricing(
     summaryCount: pricing.summaries.length,
     usageLineCount: pricing.lines.length,
     compactionCount: pricing.compactions?.length ?? 0,
+    ...(omittedSubAgentCount > 0 ? { omittedSubAgentCount } : {}),
     truncated:
       pricing.summaries.length
       > MAX_THREAD_READ_EVALUATION_PRICING_SUMMARIES,
@@ -1559,11 +1564,16 @@ export function mergeThreadPricingLines(
     right.createdAt - left.createdAt
     || right.usageLineId.localeCompare(left.usageLineId)
   );
+  const omittedSubAgentCount = pricing.summaries.reduce(
+    (max, summary) => Math.max(max, summary.omittedSubAgentCount ?? 0),
+    0,
+  );
   const summariesByKey = new Map<string, ThreadPricingSummary>();
   for (const line of lines) {
     const threadId = line.parentThreadId ?? line.threadId;
     const key = [line.backend, threadId, line.provider, line.currency].join(":");
     const summary = summariesByKey.get(key) ?? {
+      ...(omittedSubAgentCount > 0 ? { omittedSubAgentCount } : {}),
       backend: line.backend,
       cachedInputTokens: 0,
       currency: line.currency,

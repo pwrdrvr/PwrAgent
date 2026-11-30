@@ -393,12 +393,15 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
   // The PR whose activity the PRs segment shows, chosen per thread.
   const [activityPr, setActivityPr] = useState<{ thread: string; key: string }>();
   const pricingSummaries = props.pricing?.summaries ?? [];
+  const threadCostPartial = pricingSummaries.some(
+    (summary) => (summary.omittedSubAgentCount ?? 0) > 0,
+  );
   const threadCost = threadPricingSummaryEnabled
     && props.pricingDisplayOptions?.usd !== false
     && pricingSummaries.some((summary) => summary.currency === "USD")
-    ? formatTokenUsageMicrosAsUsd(pricingSummaries
+    ? `${formatTokenUsageMicrosAsUsd(pricingSummaries
       .filter((summary) => summary.currency === "USD")
-      .reduce((total, summary) => total + summary.totalCostMicros, 0))
+      .reduce((total, summary) => total + summary.totalCostMicros, 0))}${threadCostPartial ? "+" : ""}`
     : undefined;
   const detailsOpen = open && activeRailTab === "details";
   const terminalCount = props.backgroundTerminals?.terminals?.length ?? 0;

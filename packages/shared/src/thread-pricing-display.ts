@@ -6,9 +6,42 @@ import { estimateHistoricalThreadUsageGapLines } from "./thread-pricing-projecti
 import { addUsageLineToSummary, buildPricingSpendByModel, emptyPricingSummary } from "./pricing-spend-by-model";
 import { buildTokenMiserSavingsSummary, type TokenMiserGateAccountingTotals, type TokenMiserSavingsSummary } from "./token-miser-savings-summary";
 import { OPENROUTER_ASSUMED_PRICING_CATALOG_ID } from "./openrouter-assumed-pricing";
+import { isAcpNativeSubAgent } from "./subagent-kind";
 
 function isTerminalSubAgent(subAgent: ThreadSubAgentSummary): boolean {
   return ["success", "failure", "cancelled"].includes(subAgent.status) || subAgent.completedAt !== undefined || subAgent.outcome !== undefined || subAgent.completionSource !== undefined;
+}
+
+function withFallbackOmittedAntigravitySubAgentCount(
+  summary: ThreadPricingSummary | undefined,
+  subAgents: readonly ThreadSubAgentSummary[] | undefined,
+  lines: readonly PricingUsageLine[],
+): ThreadPricingSummary | undefined {
+  if (
+    !summary
+    || summary.omittedSubAgentCount !== undefined
+    || summary.backend !== "acp:antigravity"
+    || !subAgents?.length
+  ) {
+    return summary;
+  }
+  const reportedIds = new Set<string>();
+  for (const line of lines) {
+    if (line.scope === "monitor" && line.sourceItemId) {
+      reportedIds.add(line.sourceItemId);
+    }
+  }
+  let omitted = 0;
+  for (const agent of subAgents) {
+    if (
+      isAcpNativeSubAgent(agent)
+      && (!agent.backend || agent.backend === "acp:antigravity")
+      && !reportedIds.has(agent.monitorId)
+    ) {
+      omitted += 1;
+    }
+  }
+  return omitted > 0 ? { ...summary, omittedSubAgentCount: omitted } : summary;
 }
 
 export type PricingUsageLine = ThreadUsageLineRecord & {
@@ -401,25 +434,35 @@ export function aggregateSummaries(
     return first;
   }
   return rest.reduce<ThreadPricingSummary>(
-    (acc, summary) => ({
-      ...acc,
-      cachedInputTokens: acc.cachedInputTokens + summary.cachedInputTokens,
-      inputTokens: acc.inputTokens + summary.inputTokens,
-      outputTokens: acc.outputTokens + summary.outputTokens,
-      pricedUsageLineCount:
-        acc.pricedUsageLineCount + summary.pricedUsageLineCount,
-      provider: summaries.length === 1 ? acc.provider : "multiple",
-      reasoningOutputTokens:
-        acc.reasoningOutputTokens + summary.reasoningOutputTokens,
-      totalCostMicros: acc.totalCostMicros + summary.totalCostMicros,
-      totalTokens: acc.totalTokens + summary.totalTokens,
-      uncachedInputTokens:
-        acc.uncachedInputTokens + summary.uncachedInputTokens,
-      unpricedUsageLineCount:
-        acc.unpricedUsageLineCount + summary.unpricedUsageLineCount,
-      updatedAt: Math.max(acc.updatedAt, summary.updatedAt),
-      usageLineCount: acc.usageLineCount + summary.usageLineCount,
-    }),
+    (acc, summary) => {
+      const omittedSubAgentCount = Math.max(
+        acc.omittedSubAgentCount ?? 0,
+        summary.omittedSubAgentCount ?? 0,
+      );
+      return {
+        ...acc,
+        ...(acc.hasAssumedPricing || summary.hasAssumedPricing
+          ? { hasAssumedPricing: true as const }
+          : {}),
+        ...(omittedSubAgentCount > 0 ? { omittedSubAgentCount } : {}),
+        cachedInputTokens: acc.cachedInputTokens + summary.cachedInputTokens,
+        inputTokens: acc.inputTokens + summary.inputTokens,
+        outputTokens: acc.outputTokens + summary.outputTokens,
+        pricedUsageLineCount:
+          acc.pricedUsageLineCount + summary.pricedUsageLineCount,
+        provider: summaries.length === 1 ? acc.provider : "multiple",
+        reasoningOutputTokens:
+          acc.reasoningOutputTokens + summary.reasoningOutputTokens,
+        totalCostMicros: acc.totalCostMicros + summary.totalCostMicros,
+        totalTokens: acc.totalTokens + summary.totalTokens,
+        uncachedInputTokens:
+          acc.uncachedInputTokens + summary.uncachedInputTokens,
+        unpricedUsageLineCount:
+          acc.unpricedUsageLineCount + summary.unpricedUsageLineCount,
+        updatedAt: Math.max(acc.updatedAt, summary.updatedAt),
+        usageLineCount: acc.usageLineCount + summary.usageLineCount,
+      };
+    },
     { ...first },
   );
 }
@@ -545,7 +588,8 @@ export function buildThreadPricingDisplay(params: {
   const subAgentsById = new Map((page?.cards ?? params.subAgents ?? []).map((agent) => [agent.monitorId, agent]));
   const partition = page ? undefined : partitionTokenMiserGateLines(allDisplayLines, subAgentsById);
   const displayLines = partition?.displayLines ?? allDisplayLines;
-  const summary = page ? page.summary : buildPricingDisplaySummary(summaries, allDisplayLines);
+  const baseSummary = page ? page.summary : buildPricingDisplaySummary(summaries, allDisplayLines);
+  const summary = withFallbackOmittedAntigravitySubAgentCount(baseSummary, params.subAgents, allDisplayLines);
   const totals = page ? { ...page.totals, byLineId: page.lineTotals } : buildPricingRunningTotals(allDisplayLines);
   const compactionsByRow = groupCompactionsByRow(page?.compactions ?? params.pricing?.compactions ?? []);
   const claimedCompactionTurns = new Set<string>();
