@@ -5345,5 +5345,18 @@ describe("ThreadContextPanel Details navigation", () => {
     );
     expect(screen.getByText("$1.37")).toBeInTheDocument();
     expect(screen.queryByText("$1.37+")).toBeNull();
+
+    // Also honors top-level pricing.omittedSubAgentCount even when individual summaries omit it.
+    rerender(
+      <ThreadContextPanel
+        activeTab="info"
+        backends={[baseBackend]}
+        pinned
+        pricing={{ lines: [], omittedSubAgentCount: 1, summaries: [completeSummary] }}
+        thread={{ ...baseThread, source: "acp:antigravity" }}
+        onActiveTabChange={() => undefined}
+      />,
+    );
+    expect(screen.getByText("$1.37+")).toBeInTheDocument();
   });
 });

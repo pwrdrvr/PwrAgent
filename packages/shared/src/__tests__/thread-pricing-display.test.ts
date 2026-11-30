@@ -342,4 +342,102 @@ describe("Antigravity omitted sub-agent provenance", () => {
     });
     expect(paginatedDisplay.summary?.omittedSubAgentCount).toBeUndefined();
   });
+
+  it("preserves omittedSubAgentCount across non-USD summaries, summary-less ledgers, and empty pre-usage displays", () => {
+    // MBT counterexample (7 runs): non-USD summary still carries partial sub-agent provenance into USD family totals.
+    const creditsSummary: ThreadPricingSummary = {
+      backend: "acp:antigravity",
+      cachedInputTokens: 0,
+      currency: "CREDITS",
+      inputTokens: 0,
+      omittedSubAgentCount: 1,
+      outputTokens: 0,
+      pricedUsageLineCount: 0,
+      provider: "google",
+      reasoningOutputTokens: 0,
+      threadId: "ag-credits",
+      totalCostMicros: 0,
+      totalTokens: 0,
+      uncachedInputTokens: 0,
+      unpricedUsageLineCount: 1,
+      updatedAt: 1,
+      usageLineCount: 1,
+    };
+    const family = summarizeThreadFamilyPricing({
+      root: { backend: "acp:antigravity", threadId: "ag-credits" },
+      members: [{ backend: "acp:antigravity", threadId: "ag-credits", title: "Root" }],
+      summaries: [creditsSummary],
+      readAt: 10,
+    });
+    expect(family.members[0]?.omittedSubAgentCount).toBe(1);
+
+    // MBT counterexample (2 runs): aggregateSummaries preserves omittedSubAgentCount across mixed currencies.
+    const mixedAgg = aggregateSummaries([
+      { ...creditsSummary, omittedSubAgentCount: undefined },
+      { ...creditsSummary, currency: "USD", omittedSubAgentCount: 2 },
+    ]);
+    expect(mixedAgg?.omittedSubAgentCount).toBe(2);
+
+    // Pure property: aggregateSummaries always preserves the maximum omittedSubAgentCount across any currency/order mix.
+    fc.assert(
+      fc.property(
+        fc.array(
+          fc.record({
+            currency: fc.constantFrom("USD", "CREDITS"),
+            provider: fc.constantFrom("google", "openai"),
+            omittedSubAgentCount: fc.option(fc.integer({ min: 1, max: 5 }), { nil: undefined }),
+          }),
+          { minLength: 1, maxLength: 4, size: "max" },
+        ),
+        (specs) => {
+          const summaries = specs.map((spec) => ({
+            ...creditsSummary,
+            currency: spec.currency,
+            provider: spec.provider,
+            ...(spec.omittedSubAgentCount !== undefined ? { omittedSubAgentCount: spec.omittedSubAgentCount } : { omittedSubAgentCount: undefined }),
+          }));
+          const maxOmitted = specs.reduce((max, spec) => Math.max(max, spec.omittedSubAgentCount ?? 0), 0);
+          expect(aggregateSummaries(summaries)?.omittedSubAgentCount ?? 0).toBe(maxOmitted);
+        },
+      ),
+      { numRuns: 50 },
+    );
+
+    // MBT counterexample: summary-less ledger carrying pricing.omittedSubAgentCount keeps it even when subAgents is empty.
+    const parentLine: ThreadUsageLineRecord = {
+      ...line("turn-1", 1_000, { totalCostMicros: 1_367_000 }),
+      backend: "acp:antigravity",
+      provider: "google",
+      threadId: "ag-summaryless",
+    };
+    const summarylessDisplay = buildThreadPricingDisplay({
+      pricing: { lines: [parentLine], summaries: [], omittedSubAgentCount: 2 },
+      subAgents: [],
+    });
+    expect(summarylessDisplay.summary?.omittedSubAgentCount).toBe(2);
+    expect(summarylessDisplay.omittedSubAgentCount).toBe(2);
+
+    // MBT counterexample: empty pre-usage display still surfaces omittedSubAgentCount from pricing or historyPage.
+    const emptyLedgerDisplay = buildThreadPricingDisplay({
+      pricing: { lines: [], summaries: [], omittedSubAgentCount: 1 },
+      subAgents: [],
+    });
+    expect(emptyLedgerDisplay.summary).toBeUndefined();
+    expect(emptyLedgerDisplay.omittedSubAgentCount).toBe(1);
+
+    const emptyPageDisplay = buildThreadPricingDisplay({
+      historyPage: {
+        revision: "rev-empty",
+        lines: [],
+        compactions: [],
+        lineTotals: new Map(),
+        totals: { hasEstimatedRows: false, totalCreditMicros: 0 },
+        spendByModel: [],
+        omittedSubAgentCount: 1,
+        totalRows: 0,
+      },
+    });
+    expect(emptyPageDisplay.summary).toBeUndefined();
+    expect(emptyPageDisplay.omittedSubAgentCount).toBe(1);
+  });
 });

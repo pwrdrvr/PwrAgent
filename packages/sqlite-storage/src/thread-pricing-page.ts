@@ -276,6 +276,7 @@ export class ThreadPricingPageIndex {
       totalRows, groups, cards: [...cards.values()],
       lines,
       summary,
+      ...(omittedSubAgentCount > 0 ? { omittedSubAgentCount } : {}),
       compactions: params.markers(lines.map((line) => line.usageLineId), pendingTurns),
       totals, spendByModel: this.models.groups(this.corrections && ((key, summary) => this.corrections!.adjust(summary, key))),
       lineTotals,

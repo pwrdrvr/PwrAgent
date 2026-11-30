@@ -24,6 +24,7 @@ import {
   type ThreadTokenMiserAccounting,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { type ThreadSubAgentSummary } from "@pwragent/shared/contracts/navigation";
+import { ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX } from "@pwragent/shared/subagent-kind";
 import {
   type ThreadReadEvaluationPricing,
   type ThreadReadEvaluationTokenMiser,
@@ -1560,20 +1561,48 @@ export function mergeThreadPricingLines(
   const linesById = new Map(
     pricing.lines.map((line) => [line.usageLineId, line]),
   );
+  const touchedNativeIds = new Set<string>();
   for (const line of extraLines) {
+    if (line.backend === "acp:antigravity" && line.sourceItemId?.startsWith(ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX)) {
+      touchedNativeIds.add(line.sourceItemId);
+    }
+    const previous = linesById.get(line.usageLineId);
+    if (previous?.backend === "acp:antigravity" && previous.sourceItemId?.startsWith(ACP_NATIVE_SUBAGENT_MONITOR_ID_PREFIX)) {
+      touchedNativeIds.add(previous.sourceItemId);
+    }
     linesById.set(line.usageLineId, line);
   }
   const lines = [...linesById.values()].sort((left, right) =>
     right.createdAt - left.createdAt
     || right.usageLineId.localeCompare(left.usageLineId)
   );
-  const omittedSubAgentCount = Math.max(
+  const baseOmittedSubAgentCount = Math.max(
     pricing.omittedSubAgentCount ?? 0,
     pricing.summaries.reduce(
       (max, summary) => Math.max(max, summary.omittedSubAgentCount ?? 0),
       0,
     ),
   );
+  let omittedSubAgentCount = baseOmittedSubAgentCount;
+  if (touchedNativeIds.size > 0) {
+    const wasCovered = new Set<string>();
+    for (const line of pricing.lines) {
+      if (line.status !== "superseded" && line.sourceItemId && touchedNativeIds.has(line.sourceItemId)) {
+        wasCovered.add(line.sourceItemId);
+      }
+    }
+    const isCovered = new Set<string>();
+    for (const line of lines) {
+      if (line.status !== "superseded" && line.sourceItemId && touchedNativeIds.has(line.sourceItemId)) {
+        isCovered.add(line.sourceItemId);
+      }
+    }
+    let delta = 0;
+    for (const id of touchedNativeIds) {
+      delta += (wasCovered.has(id) ? 1 : 0) - (isCovered.has(id) ? 1 : 0);
+    }
+    omittedSubAgentCount = Math.max(0, baseOmittedSubAgentCount + delta);
+  }
   const summariesByKey = new Map<string, ThreadPricingSummary>();
   for (const line of lines) {
     const threadId = line.parentThreadId ?? line.threadId;
@@ -1612,11 +1641,13 @@ export function mergeThreadPricingLines(
     summary.usageLineCount += 1;
     summariesByKey.set(key, summary);
   }
+  const { omittedSubAgentCount: _previousOmittedSubAgentCount, ...restPricing } = pricing;
   return {
     // Spread the source ledger: rebuilding it field-by-field silently dropped
     // `compactions` for every thread with a live gate line, which is exactly
     // the thread that has compaction markers worth showing.
-    ...pricing,
+    ...restPricing,
+    ...(omittedSubAgentCount > 0 ? { omittedSubAgentCount } : {}),
     lines,
     summaries: [...summariesByKey.values()].sort((left, right) =>
       left.provider.localeCompare(right.provider)

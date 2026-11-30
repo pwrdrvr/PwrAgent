@@ -12,22 +12,16 @@ function isTerminalSubAgent(subAgent: ThreadSubAgentSummary): boolean {
   return ["success", "failure", "cancelled"].includes(subAgent.status) || subAgent.completedAt !== undefined || subAgent.outcome !== undefined || subAgent.completionSource !== undefined;
 }
 
-function withFallbackOmittedAntigravitySubAgentCount(
-  summary: ThreadPricingSummary | undefined,
+function countFallbackOmittedAntigravitySubAgents(
   subAgents: readonly ThreadSubAgentSummary[] | undefined,
   lines: readonly PricingUsageLine[],
-): ThreadPricingSummary | undefined {
-  if (
-    !summary
-    || summary.omittedSubAgentCount !== undefined
-    || summary.backend !== "acp:antigravity"
-    || !subAgents?.length
-  ) {
-    return summary;
+): number {
+  if (!subAgents?.length) {
+    return 0;
   }
   const reportedIds = new Set<string>();
   for (const line of lines) {
-    if (line.status !== "superseded" && line.scope === "monitor" && line.sourceItemId) {
+    if (line.status !== "superseded" && line.sourceItemId) {
       reportedIds.add(line.sourceItemId);
     }
   }
@@ -41,7 +35,34 @@ function withFallbackOmittedAntigravitySubAgentCount(
       omitted += 1;
     }
   }
-  return omitted > 0 ? { ...summary, omittedSubAgentCount: omitted } : summary;
+  return omitted;
+}
+
+function withOmittedAntigravitySubAgentCount(
+  summary: ThreadPricingSummary | undefined,
+  omittedSubAgentCount: number,
+  subAgents: readonly ThreadSubAgentSummary[] | undefined,
+  lines: readonly PricingUsageLine[],
+): { summary: ThreadPricingSummary | undefined; omittedSubAgentCount: number } {
+  const fromSummary = summary?.omittedSubAgentCount ?? 0;
+  const known = Math.max(fromSummary, omittedSubAgentCount);
+  if (known > 0) {
+    return {
+      summary: summary ? { ...summary, omittedSubAgentCount: known } : undefined,
+      omittedSubAgentCount: known,
+    };
+  }
+  if (summary && summary.backend !== "acp:antigravity") {
+    return { summary, omittedSubAgentCount: 0 };
+  }
+  if (!summary && !subAgents?.some((agent) => isAcpNativeSubAgent(agent) && agent.backend === "acp:antigravity")) {
+    return { summary, omittedSubAgentCount: 0 };
+  }
+  const fallback = countFallbackOmittedAntigravitySubAgents(subAgents, lines);
+  return {
+    summary: summary && fallback > 0 ? { ...summary, omittedSubAgentCount: fallback } : summary,
+    omittedSubAgentCount: fallback,
+  };
 }
 
 export type PricingUsageLine = ThreadUsageLineRecord & {
@@ -431,7 +452,13 @@ export function aggregateSummaries(
     return undefined;
   }
   if (rest.some((summary) => summary.currency !== first.currency)) {
-    return first;
+    const omittedSubAgentCount = summaries.reduce(
+      (max, summary) => Math.max(max, summary.omittedSubAgentCount ?? 0),
+      0,
+    );
+    return omittedSubAgentCount > (first.omittedSubAgentCount ?? 0)
+      ? { ...first, omittedSubAgentCount }
+      : first;
   }
   return rest.reduce<ThreadPricingSummary>(
     (acc, summary) => {
@@ -557,6 +584,7 @@ export type PricingHistoryPage = {
   totals: ReturnType<PricingRunningTotals["summary"]>;
   spendByModel: ReturnType<typeof buildPricingSpendByModel>;
   summary?: ThreadPricingSummary;
+  omittedSubAgentCount?: number;
   totalRows: number;
 };
 
@@ -570,7 +598,7 @@ export type PricingHistoryPage = {
  */
 export function buildThreadPricingDisplay(params: {
   historyPage?: PricingHistoryPage;
-  pricing?: { compactions?: ThreadCompactionRecord[]; lines: ThreadUsageLineRecord[]; summaries: ThreadPricingSummary[]; snapshot?: ThreadPricingSnapshot };
+  pricing?: { compactions?: ThreadCompactionRecord[]; lines: ThreadUsageLineRecord[]; omittedSubAgentCount?: number; summaries: ThreadPricingSummary[]; snapshot?: ThreadPricingSnapshot };
   subAgents?: ThreadSubAgentSummary[];
   tokenMiserGateTotals?: TokenMiserGateAccountingTotals;
   tokenMiserAccounting?: ThreadTokenMiserAccounting;
@@ -588,13 +616,18 @@ export function buildThreadPricingDisplay(params: {
   const subAgentsById = new Map((page?.cards ?? params.subAgents ?? []).map((agent) => [agent.monitorId, agent]));
   const partition = page ? undefined : partitionTokenMiserGateLines(allDisplayLines, subAgentsById);
   const displayLines = partition?.displayLines ?? allDisplayLines;
-  const summary = page
-    ? page.summary
-    : withFallbackOmittedAntigravitySubAgentCount(
+  const resolvedSummary = page
+    ? {
+        summary: page.summary,
+        omittedSubAgentCount: Math.max(page.omittedSubAgentCount ?? 0, page.summary?.omittedSubAgentCount ?? 0),
+      }
+    : withOmittedAntigravitySubAgentCount(
         buildPricingDisplaySummary(summaries, allDisplayLines),
+        params.pricing?.omittedSubAgentCount ?? 0,
         params.subAgents,
         allDisplayLines,
       );
+  const { summary, omittedSubAgentCount } = resolvedSummary;
   const totals = page ? { ...page.totals, byLineId: page.lineTotals } : buildPricingRunningTotals(allDisplayLines);
   const compactionsByRow = groupCompactionsByRow(page?.compactions ?? params.pricing?.compactions ?? []);
   const claimedCompactionTurns = new Set<string>();
@@ -661,6 +694,7 @@ export function buildThreadPricingDisplay(params: {
   for (const line of pageLines.slice(0, offset)) selectRowCompactions(compactionsByRow, line, claimedCompactionTurns);
   return {
     summary,
+    ...(omittedSubAgentCount > 0 ? { omittedSubAgentCount } : {}),
     fallbackEstimate: !summary && allDisplayLines.length === 0 && params.pricing?.snapshot
       ? buildThreadPricingSnapshotEstimate(params.pricing.snapshot)
       : undefined,

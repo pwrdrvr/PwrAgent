@@ -203,6 +203,7 @@ type ThreadContextPanelProps = {
   platform?: string;
   pricing?: {
     compactions?: ThreadCompactionRecord[];
+    omittedSubAgentCount?: number;
     lines: ThreadUsageLineRecord[];
     summaries: ThreadPricingSummary[];
   };
@@ -393,9 +394,8 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
   // The PR whose activity the PRs segment shows, chosen per thread.
   const [activityPr, setActivityPr] = useState<{ thread: string; key: string }>();
   const pricingSummaries = props.pricing?.summaries ?? [];
-  const threadCostPartial = pricingSummaries.some(
-    (summary) => (summary.omittedSubAgentCount ?? 0) > 0,
-  );
+  const threadCostPartial = (props.pricing?.omittedSubAgentCount ?? 0) > 0
+    || pricingSummaries.some((summary) => (summary.omittedSubAgentCount ?? 0) > 0);
   const threadCost = threadPricingSummaryEnabled
     && props.pricingDisplayOptions?.usd !== false
     && pricingSummaries.some((summary) => summary.currency === "USD")
