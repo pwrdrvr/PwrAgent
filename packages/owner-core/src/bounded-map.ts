@@ -22,7 +22,8 @@ export function rememberBoundedMap<Value>(
   maxSize: number,
 ): void {
   map.set(key, value);
-  while (map.size > maxSize) {
+  const limit = maxSize;
+  while (map.size > limit) {
     const oldest = map.keys().next();
     if (oldest.done) {
       break;
