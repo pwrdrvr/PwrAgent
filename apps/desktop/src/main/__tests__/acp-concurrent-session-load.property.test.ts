@@ -155,10 +155,9 @@ async function replay({ backendId, transcript, yieldsPerUpdate, operations }: Sc
   const shape = (messages: Array<{ role: string; text: string }>) =>
     messages.map((message) => `${message.role}:${message.text}`);
 
-  // What the client holds for the session: nothing yet, an empty transcript
-  // (a resume replays nothing, and this fixture has no local history), or the
-  // provider's full transcript.
-  let memory: "cold" | "empty" | "full" = "cold";
+  // What the client holds for the session: nothing yet, or the provider's
+  // full transcript. This fixture has no local history.
+  let memory: "cold" | "full" = "cold";
   // Whether the agent has the session open; an idle close releases it.
   let open = false;
 
@@ -171,8 +170,14 @@ async function replay({ backendId, transcript, yieldsPerUpdate, operations }: Sc
         continue;
       }
       if (operation.kind === "resume") {
+        const loadsBefore = sessionLoads;
         await client.resumeSession!(adapter.getSession(backendId, sessionId)!);
-        if (memory === "cold") memory = "empty";
+        // session/resume replays nothing. With no transcript in memory or
+        // local history, the resume loads with replay instead; otherwise it
+        // stays a resume.
+        expect({ step, operation, loads: sessionLoads - loadsBefore })
+          .toEqual({ step, operation, loads: memory === "cold" ? 1 : 0 });
+        memory = "full";
         open = true;
         continue;
       }
@@ -195,20 +200,12 @@ async function replay({ backendId, transcript, yieldsPerUpdate, operations }: Sc
       const results = (await Promise.all(pending)).filter((result) => result !== undefined);
       const loads = sessionLoads - loadsBefore;
       const ensures = operation.kind === "readAndEnsure";
-      // Out of scope here: a session open with nothing in memory reads as
-      // empty, because the read's load sees the session loaded and skips the
-      // replay. A resume before anything read it (with no local history)
-      // leaves that state, and so does an ensure's suppressed reload of an
-      // idle-closed session when it finishes before the read's load starts.
-      const emptyAllowed = memory === "empty" && (open || ensures);
-      // Permitted provider loads for this step, from the model's state.
+      // Permitted provider loads for this step, from the model's state. A
+      // read of an idle-closed session is served from memory; an ensure
+      // reloads it with the replay suppressed.
       const permittedLoads = memory === "cold" ? [1]
         : open ? [0]
-        : memory === "full" ? [ensures ? 1 : 0]
-        // An idle-closed session with nothing in memory reloads with replay.
-        // An ensure that wins the race reloads suppressed first, and the read
-        // then reloads unsuppressed (see `reopenIdleClosedSession`).
-        : ensures ? [1, 2] : [1];
+        : [ensures ? 1 : 0];
       expect({
         step,
         operation,
@@ -217,12 +214,12 @@ async function replay({ backendId, transcript, yieldsPerUpdate, operations }: Sc
       }).toEqual({
         step,
         operation,
-        results: results.map((result) => emptyAllowed && result.length === 0 ? [] : expected),
+        results: results.map(() => expected),
         loadsPermitted: true,
       });
       // A read served from memory leaves an idle-closed session closed.
-      if (memory !== "full" || ensures) open = true;
-      if (results.some((result) => result.length > 0)) memory = "full";
+      if (memory === "cold" || ensures) open = true;
+      memory = "full";
     }
   } finally {
     await adapter.close();
@@ -268,11 +265,25 @@ describe("ACP session load under overlapping reads", () => {
     });
   });
 
-  // Shrunk counterexample: a resumed session held nothing in memory when the
-  // idle sweep closed it, so the first read reopened it with transcript
-  // replay into a fresh normalizer. That reopen was not a tracked load, so a
-  // second read one yield later skipped the wait and returned the user
-  // message without the assistant's reply.
+  // Shrunk counterexample: a resume replayed nothing, so the session held
+  // nothing in memory and every read returned an empty transcript. The
+  // read's load found the session loaded and skipped the replay.
+  it("replays a resumed session's transcript when nothing local holds it", async () => {
+    await replay({
+      backendId: "acp:gemini",
+      transcript: [{ user: "a", assistant: ["a"] }],
+      yieldsPerUpdate: 0,
+      operations: [{ kind: "resume" }, { kind: "reads", count: 1 }],
+    });
+  });
+
+  // Shrunk counterexample, found before resumes replayed: the idle sweep
+  // closed a resumed session with nothing in memory, so the first read
+  // reopened it with transcript replay into a fresh normalizer. That reopen
+  // was not a tracked load, so a second read one yield later skipped the
+  // wait and returned the user message without the assistant's reply. Now
+  // that the resume replays, the reads are served from memory and the race
+  // is unreachable here; the case guards the pair of fixes together.
   it("waits for an idle-closed session's replaying reopen before reading", async () => {
     await replay({
       backendId: "acp:gemini",

@@ -120,6 +120,7 @@ import {
   type AcpSessionMetadata,
   type AcpSessionStorage,
 } from "@pwragent/owner-core/acp-storage";
+import { acpSessionHasConversationHistory } from "@pwragent/owner-core/acp-thread-projection";
 import {
   isPwrAgentSyntheticAcpUpdate,
   type AcpRolloutRecord,
@@ -2451,8 +2452,16 @@ export class AcpAgentClient {
       metadata.sessionId,
       options.suppressTranscriptReplay === true
         ? this.loadSessionFromAgent(metadata, options)
-        : this.loadWithReplayOverlay(metadata, async (hydratedMetadata) => {
-            return await this.loadSessionFromAgent(hydratedMetadata, options);
+        : this.loadWithReplayOverlay(metadata, async (hydratedMetadata, { transcriptReplayRequired }) => {
+            // session/resume replays nothing. When nothing local holds the
+            // transcript, a resume would leave the session open but empty,
+            // and a later read finds it loaded and skips the replay.
+            return await this.loadSessionFromAgent(
+              hydratedMetadata,
+              transcriptReplayRequired && options.preferResume
+                ? { ...options, preferResume: false }
+                : options,
+            );
           }),
     );
   }
@@ -2470,7 +2479,10 @@ export class AcpAgentClient {
 
   private async loadWithReplayOverlay<T>(
     metadata: AcpSessionMetadata,
-    runLoad: (hydratedMetadata: AcpSessionMetadata) => Promise<T>,
+    runLoad: (
+      hydratedMetadata: AcpSessionMetadata,
+      replay: { transcriptReplayRequired: boolean },
+    ) => Promise<T>,
   ): Promise<T> {
     const historyStartedAt = performance.now();
     const localHistory = this.hydrateSessionFromHistory(metadata);
@@ -2487,6 +2499,13 @@ export class AcpAgentClient {
     const hydratedMetadata =
       this.options.store.getSession(this.options.backendId, metadata.sessionId) ??
       metadata;
+    const fallbackReplay = fallbackNormalizer?.replay();
+    // Neither local history nor memory holds the transcript of a session
+    // that has one, so only a provider replay can supply it.
+    const transcriptReplayRequired =
+      acpSessionHasConversationHistory(hydratedMetadata)
+      && !fallbackReplay?.entries.length
+      && !fallbackReplay?.messages.length;
     const protocolSessionId = this.protocolSessionIdFor(metadata.sessionId);
     this.sessionLoadReplays.delete(protocolSessionId);
     const replayPrompts = localHistory.antigravityReplayPrompts;
@@ -2510,7 +2529,7 @@ export class AcpAgentClient {
     let loadSucceeded = false;
     let loadResult!: T;
     try {
-      loadResult = await runLoad(hydratedMetadata);
+      loadResult = await runLoad(hydratedMetadata, { transcriptReplayRequired });
       loadSucceeded = true;
     } catch (error) {
       if (useFreshProviderNormalizer && fallbackNormalizer) {
