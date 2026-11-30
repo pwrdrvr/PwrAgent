@@ -449,7 +449,11 @@ test.describe("Post-onboarding first two threads launchpad (PWR-237)", () => {
       await window.getByRole("button", { name: "Start thread", exact: true }).click();
 
       await expect(window.getByText(/Temporary launch timeout/)).toBeVisible({ timeout: 15_000 });
-      const closeError = window.getByRole("button", { name: "Close" });
+      // Scope Close to the launch-failure panel so Linux's painted titlebar
+      // WindowControls button (aria-label="Close") is never matched.
+      const closeError = window
+        .getByRole("region", { name: "Thread launch failed" })
+        .getByRole("button", { name: "Close" });
       if (await closeError.isVisible().catch(() => false)) {
         await closeError.click();
       }
