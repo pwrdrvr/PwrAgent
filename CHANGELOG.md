@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.0-prerelease.2 - 2026-11-30
+
+- macOS Downloads - Ship separate native builds for Intel and Apple Silicon. Prepare, sign, and notarize them in parallel, with a shared update feed that selects the matching download. The legacy `PwrAgent.dmg` link now serves Intel. The Apple Silicon download keeps its existing link.
+- Folders & Git - Reserve the checkout while Git actions run so another thread using the same checkout observes the reservation.
+- Markdown Tables - Move the toolbar above the table and copy Markdown and styled HTML in one click.
+- Runtime - Update Electron and editor dependencies.
+
 ## v1.6.0-prerelease.1 - 2026-11-30
 
 - Factory - Track work and PRs in a live Kanban or List view. Use semi-auto walkthroughs to step through queued decisions, or configure Autopilot for a repository. Autopilot defaults to Observe, which records proposed actions for review. Live actions follow repository policy and approval gates.
