@@ -21,7 +21,7 @@ function discovery(
       strategyId: "antigravity",
       backendId: "acp:antigravity",
       name: "Antigravity",
-      args: ["acp", "--process-per-session"],
+      args: ["acp"],
       env: {},
       instances,
       rejectedInstances,

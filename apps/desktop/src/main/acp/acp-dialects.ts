@@ -66,6 +66,11 @@ export interface AcpDialect {
   readonly id: string;
   readonly vendorRequestMethods?: readonly string[];
   readonly vendorNotificationMethods?: readonly string[];
+  /**
+   * The agent connects to client-supplied HTTP MCP servers although its
+   * initialize reply omits `mcpCapabilities.http`.
+   */
+  readonly acceptsHttpMcpWithoutAdvertisement?: boolean;
   supportsSystemPromptAppend?(rawCapabilities: Record<string, unknown> | undefined): boolean;
   parseUserQuestionRequest?(
     method: string,
@@ -225,6 +230,9 @@ export const GROK_ACP_DIALECT: AcpDialect = {
 
 export const ANTIGRAVITY_ACP_DIALECT: AcpDialect = {
   id: "antigravity",
+  // Plain `agy acp` (1.5.19) omits the advertisement but initializes, lists and
+  // calls client HTTP MCP servers. See protocol-captures.md.
+  acceptsHttpMcpWithoutAdvertisement: true,
   supportsSystemPromptAppend(rawCapabilities) {
     const antigravity = asRecord(asRecord(rawCapabilities?._meta)?.antigravity);
     return asRecord(antigravity?.systemPrompt)?.append === true;

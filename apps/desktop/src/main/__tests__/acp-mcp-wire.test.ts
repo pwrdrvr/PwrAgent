@@ -5,6 +5,7 @@ import Ajv2020 from "ajv/dist/2020.js";
 import { FakeAcpAgentTransport } from "../acp/testing/fake-acp-agent";
 import { afterEach, describe, expect, it } from "vitest";
 import { AcpAgentClient, acpSafeMcpServerName, type AcpJsonRpcTransport } from "../acp/acp-client";
+import { acpRuntimeSupportsHttpMcp } from "../acp/acp-runtime-capabilities";
 import { AcpSessionStore } from "../storage/acp-session-store";
 import { McpConnectionGatewayService } from "../mcp-connections/mcp-connection-gateway-service";
 import type { McpCredentialVault } from "../mcp-connections/mcp-credential-vault";
@@ -168,6 +169,33 @@ describe("ACP MCP request serialization", () => {
     const request = requests.find((request) => request.method === "session/new")!;
     const servers = request.params?.mcpServers as Array<Record<string, unknown>>;
     expect(servers.map((server) => server.name)).toEqual(["_a_b", "_a_b_2", "_a_b_3"]);
+  });
+});
+
+describe("ACP HTTP MCP opt-in", () => {
+  // Plain `agy acp` omits mcpCapabilities.http but calls client HTTP MCP
+  // servers (protocol-captures.md). Without the opt-in, PwrAgent would send
+  // its tools through a stdio bridge process for every session.
+  it.each([
+    ["acp:antigravity", true],
+    ["acp:kimi", false],
+  ] as const)("treats %s as accepting HTTP MCP without the advertisement: %s", async (backendId, expected) => {
+    const db = openInMemoryStateDb();
+    cleanup.push(() => db.close());
+    const store = new AcpSessionStore(db);
+    const { transport } = validatingTransport();
+    cleanup.push(() => transport.close?.());
+    const offered: boolean[] = [];
+    const client = new AcpAgentClient({
+      backendId, store, transport,
+      mcpServers: ({ runtimeCapabilities }) => {
+        offered.push(acpRuntimeSupportsHttpMcp(runtimeCapabilities));
+        return { servers: [] };
+      },
+    });
+    await client.initialize();
+    await client.startSession({ sessionId: "local-session", cwd: "/repo", executionMode: "default" });
+    expect(offered).toEqual([expected]);
   });
 });
 

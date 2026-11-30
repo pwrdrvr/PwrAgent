@@ -108,7 +108,7 @@ describe("managed Antigravity discovery", () => {
       expected === managed.command ? "true" : undefined,
     );
     if (instances.length === 0) {
-      expect(record?.launchDescriptor?.args).toEqual(["acp", "--process-per-session"]);
+      expect(record?.launchDescriptor?.args).toEqual(["acp"]);
     }
   });
 
@@ -347,7 +347,7 @@ describe("discoverLocalAcpAgentRecords", () => {
       backendId: "acp:antigravity",
       installStatus: "installed",
       activeCommand: current,
-      launchDescriptor: { command: current, args: ["acp", "--process-per-session"] },
+      launchDescriptor: { command: current, args: ["acp"] },
       rejectedInstances: [{ command: older, reason: "acp-help-mismatch" }],
     });
   });

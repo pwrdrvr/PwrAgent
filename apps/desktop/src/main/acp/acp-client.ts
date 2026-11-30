@@ -814,9 +814,9 @@ export class AcpAgentClient {
     this.authMethods = parsedInit?.authMethods ?? [];
     // Destructive archive eligibility must use this process's advertisement,
     // rather than inheriting a cached capability from an older executable.
-    const advertised = normalizeAcpRuntimeCapabilities({
+    const advertised = this.withDialectMcpCapabilities(normalizeAcpRuntimeCapabilities({
       value: result, now: this.now(), source: "initialize",
-    })?.agentCapabilities;
+    }))?.agentCapabilities;
     const rawCapabilities = asRecord(advertised?.raw);
     this.supportsAntigravitySystemPromptAppend =
       this.dialect.supportsSystemPromptAppend?.(rawCapabilities) === true;
@@ -869,6 +869,18 @@ export class AcpAgentClient {
 
   ownsSession(sessionId: string): boolean {
     return this.agentSessionIdsByAppSessionId.has(sessionId);
+  }
+
+  /**
+   * Whether the agent holds a session open or a request is in flight. Idle
+   * closed sessions keep their routing here but hold nothing in the agent.
+   */
+  hasOpenSessions(): boolean {
+    return this.loadedSessionCwds.size > 0
+      || this.loadingSessions.size > 0
+      || this.activeTurns.size > 0
+      || this.activeOperations > 0
+      || this.pendingPermissionRequests.size > 0;
   }
 
   hasRetainableSessions(): boolean {
@@ -4672,12 +4684,12 @@ export class AcpAgentClient {
     result: unknown;
     privateMode?: boolean;
   }): BackendAcpRuntimeCapabilities | undefined {
-    const runtimeCapabilities = normalizeAcpRuntimeCapabilities({
+    const runtimeCapabilities = this.withDialectMcpCapabilities(normalizeAcpRuntimeCapabilities({
       value: params.result,
       now: this.now(),
       source: params.source,
       initialize: this.runtimeCapabilities,
-    });
+    }));
     if (runtimeCapabilities) {
       const previous = this.runtimeCapabilities;
       // Keep the menu for model and option writes, but never carry a private
@@ -4694,6 +4706,25 @@ export class AcpAgentClient {
       } : runtimeCapabilities;
     }
     return this.runtimeCapabilities;
+  }
+
+  /** Every consumer of the capabilities sees an HTTP MCP opt-in the dialect declares. */
+  private withDialectMcpCapabilities(
+    capabilities: BackendAcpRuntimeCapabilities | undefined,
+  ): BackendAcpRuntimeCapabilities | undefined {
+    const agentCapabilities = capabilities?.agentCapabilities;
+    if (
+      !capabilities
+      || !agentCapabilities
+      || this.dialect.acceptsHttpMcpWithoutAdvertisement !== true
+      || agentCapabilities.mcp?.http === true
+    ) {
+      return capabilities;
+    }
+    return {
+      ...capabilities,
+      agentCapabilities: { ...agentCapabilities, mcp: { ...agentCapabilities.mcp, http: true } },
+    };
   }
 
   private isHiddenAntigravitySession(sessionId: string): boolean {

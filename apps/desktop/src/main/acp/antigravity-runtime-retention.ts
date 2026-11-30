@@ -282,7 +282,7 @@ export async function spawnWithAntigravityRuntimeHold<T extends OwnedChildProces
       }
     }
     child.once("close", () => {
-      // The ACP parent may exit while a process-per-session child is alive.
+      // The ACP parent may exit while one of its child processes is alive.
       if (!child.pid || !processGroupAlive(child.pid)) removeUseMarker(marker);
     });
     return child;

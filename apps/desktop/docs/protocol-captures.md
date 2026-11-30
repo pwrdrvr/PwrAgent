@@ -160,6 +160,44 @@ selected native mode atomically.
 Raw captures are under the ignored
 `apps/desktop/.local/protocol-captures/antigravity-full-access/`.
 
+### Antigravity sessions in one plain process
+
+The November 30, 2026 macOS probes used Antigravity 1.5.19 as plain
+`agy acp`, without `--process-per-session`, with a disposable
+`--app_data_dir` (agy resolves it under `~/.gemini` and rejects an absolute
+path) and a loopback HTTP MCP server with one URL per session. The
+`initialize` reply omitted `agentCapabilities.mcpCapabilities.http`.
+
+| Check | Result |
+| --- | --- |
+| `session/new` naming an HTTP MCP server | agy sent `initialize`, `notifications/initialized` and `tools/list` to it. No worker process started. |
+| Model calls the tool | Each session called its own server's tool and replied with that server's marker. |
+| Two sessions prompted at once | Both turns completed. The held 6 s tool calls overlapped by 5.4 s, and no update carried the other session's marker. |
+| `session/close`, then `session/load` with a new URL in the same process | Load answered in 5 ms. The next tool call used the new URL. |
+| `session/close`, then `session/load` in a second, Full Access process | The tool call used that process's URL with no permission request. The first process sent no further updates for the session. |
+| Ending stdin | Both processes exited within 10 ms and left no children. |
+
+Earlier probes of Antigravity 1.5.20 loaded a second, different session into
+a running process. It took 906–925 ms with `--process-per-session`, because
+each new worker first fetched account and model data, and 231–269 ms in plain
+mode.
+
+agy keeps one MCP client per distinct server URL and headers for the life
+of the process. A reload with the same URL and headers reused the client's
+MCP session. `session/close` does not drop the session's MCP client. Each
+prompt on any session sent two `notifications/roots/list_changed` to every
+retained client, including those of closed sessions. After one 404 reply
+agy dropped that client and sent it nothing more.
+
+PwrAgent therefore runs Antigravity as plain `agy acp`, and the Antigravity
+dialect opts into HTTP MCP without the advertisement. Sessions with the same
+access mode and setup variables share one process. A process with setup
+variables stops once no session is open there and no session routed there
+has work, including after an idle close.
+
+The probe and raw captures are under the ignored
+`apps/desktop/.local/protocol-captures/antigravity-plain-process/`.
+
 ### Antigravity primary workspace on reload
 
 The November 24, 2026 macOS probe used Antigravity 1.5.16 with

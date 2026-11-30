@@ -26,9 +26,12 @@ export const ANTIGRAVITY_ACP_STRATEGY: AcpAgentStrategy = {
   },
   spawn: {
     command: "agy",
-    // Google's ACP server requires a session worker for HTTP MCP servers
-    // supplied by the client. Permissions still use ACP requestPermission.
-    args: ["acp", "--process-per-session"],
+    // One plain ACP process serves every session in its access mode. It
+    // calls client HTTP MCP servers without advertising them, so the
+    // Antigravity dialect opts in. `--process-per-session` started a worker
+    // per loaded session, each spending ~0.7 s on account and model fetches.
+    // See protocol-captures.md.
+    args: ["acp"],
   },
   quirks: { surfaceThoughts: true, titleFrom: "topic-update" },
 };
