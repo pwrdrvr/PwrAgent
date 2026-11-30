@@ -11,7 +11,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 if (process.platform !== "darwin") {
-  console.log("[build-dock-tile-plugin] non-macOS platform — skipping");
+  console.log("[build-dock-tile-plugin] non-macOS platform — skipping build");
   process.exit(0);
 }
 
