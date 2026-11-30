@@ -8038,6 +8038,7 @@ export function useThreadNavigation(
         return;
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       setLaunchpadError(undefined);
       setCreateThreadError(undefined);
       setArchiveThreadError(undefined);
@@ -8077,10 +8078,12 @@ export function useThreadNavigation(
         }));
         setSelectedItemKey(buildLaunchpadSelectionKey(directory.key));
       } catch (error) {
-        setLaunchpadError(error instanceof Error ? error.message : String(error));
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setLaunchpadError(error instanceof Error ? error.message : String(error));
+        }
       }
     },
-    [desktopApi, rendererFederationTarget, setLocalLaunchpads, setSelectedItemKey]
+    [desktopApi, rendererFederationTarget, setLaunchpadError, setLocalLaunchpads, setSelectedItemKey, setSetThreadExecutionModeError, setSetThreadModelSettingsError]
   );
 
   // Switch the composer to the directory-less "workspace" launchpad. Backs the
@@ -8489,6 +8492,7 @@ export function useThreadNavigation(
         return;
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       setLaunchpadError(undefined);
       const draftOwner = localLaunchpadsRef.current[directoryKey]?.federationTarget;
       const owner = options?.owner ?? (isSubthreadLaunchpadKey(directoryKey) ? draftOwner : undefined);
@@ -8518,7 +8522,7 @@ export function useThreadNavigation(
             explicitModelSelection: options?.explicitModelSelection,
           });
         } catch (error) {
-          setLaunchpadError(error instanceof Error ? error.message : String(error));
+          console.warn("Failed to save off-screen peer launchpad draft:", error);
         }
         return;
       }
@@ -8588,7 +8592,9 @@ export function useThreadNavigation(
           if (launchpadUpdateRevisionRef.current.get(launchpadUpdateKey) !== revision) {
             return;
           }
-          setLaunchpadError(error instanceof Error ? error.message : String(error));
+          if (displaySelectionKeyRef.current === selectionAtStart) {
+            setLaunchpadError(error instanceof Error ? error.message : String(error));
+          }
         }
         return;
       }
@@ -8700,10 +8706,12 @@ export function useThreadNavigation(
         if (launchpadUpdateRevisionRef.current.get(launchpadUpdateKey) !== revision) {
           return;
         }
-        setLaunchpadError(error instanceof Error ? error.message : String(error));
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setLaunchpadError(error instanceof Error ? error.message : String(error));
+        }
       }
     },
-    [activeFederatedLaunchpad, desktopApi, rendererFederationTarget, setFederatedLaunchpad, setLocalLaunchpads]
+    [activeFederatedLaunchpad, desktopApi, rendererFederationTarget, setFederatedLaunchpad, setLaunchpadError, setLocalLaunchpads]
   );
 
   const resetDirectoryLaunchpad = useCallback(
@@ -8713,6 +8721,7 @@ export function useThreadNavigation(
         return;
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       setLaunchpadError(undefined);
 
       try {
@@ -8769,7 +8778,9 @@ export function useThreadNavigation(
             : current
         );
       } catch (error) {
-        setLaunchpadError(error instanceof Error ? error.message : String(error));
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setLaunchpadError(error instanceof Error ? error.message : String(error));
+        }
       }
     },
     [
@@ -8780,6 +8791,7 @@ export function useThreadNavigation(
       state.rows,
       threads,
       setFederatedLaunchpad,
+      setLaunchpadError,
       setLocalLaunchpads,
       setSelectedItemKey,
     ]
@@ -8854,6 +8866,7 @@ export function useThreadNavigation(
         return;
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       setLaunchpadError(undefined);
       try {
         await desktopApi.removeNavigationDirectory({
@@ -8888,11 +8901,13 @@ export function useThreadNavigation(
           current === buildLaunchpadSelectionKey(directoryKey) ? undefined : current,
         );
       } catch (error) {
-        setLaunchpadError(error instanceof Error ? error.message : String(error));
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setLaunchpadError(error instanceof Error ? error.message : String(error));
+        }
         await refresh();
       }
     },
-    [desktopApi, directories, refresh, invalidateNavigation, setLocalLaunchpads, setSelectedItemKey, updateRemovedDirectoryKey],
+    [desktopApi, directories, refresh, invalidateNavigation, setLaunchpadError, setLocalLaunchpads, setSelectedItemKey, updateRemovedDirectoryKey],
   );
 
   const materializeDirectoryLaunchpad = useCallback(
@@ -8914,6 +8929,7 @@ export function useThreadNavigation(
         return;
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       let selectionKeyAtMaterializationStart = selectedItemKeyRef.current;
       const federatedSelection =
         activeFederatedLaunchpad
@@ -8939,7 +8955,9 @@ export function useThreadNavigation(
           if (initialConfiguration.launchpad) launchpad = { ...initialConfiguration.launchpad,
             prompt: saved?.draft ?? "", imageAttachments: saved?.imageAttachments, fileAttachments: saved?.fileAttachments };
         } catch (error) {
-          setLaunchpadError(error instanceof Error ? error.message : String(error));
+          if (displaySelectionKeyRef.current === selectionAtStart) {
+            setLaunchpadError(error instanceof Error ? error.message : String(error));
+          }
           throw error;
         }
       }
@@ -9343,18 +9361,26 @@ export function useThreadNavigation(
           );
         }
         const skillProfileFailure = response.codexSkillProfilePersistenceFailure;
+        const postMaterializationError =
+          skillProfileFailure
+            ? undefined
+            : response.turnStartFailure
+              ? response.turnStartFailure.message
+              : response.autoPinFailure
+                ? response.autoPinFailure.message
+                : remotePinFailure
+                  ? `Thread started, but its remote pin could not be saved: ${remotePinFailure}`
+                  : localDraftResetFailure
+                    ? `Thread started, but the saved launchpad draft could not be cleared: ${localDraftResetFailure}`
+                    : undefined;
         if (skillProfileFailure) {
           publishThreadActionError("save-skill-profile", skillProfileFailure.message);
-        } else if (response.turnStartFailure) {
-          setLaunchpadError(response.turnStartFailure.message);
-        } else if (response.autoPinFailure) {
-          setLaunchpadError(response.autoPinFailure.message);
-        } else if (remotePinFailure) {
-          setLaunchpadError(`Thread started, but its remote pin could not be saved: ${remotePinFailure}`);
-        } else if (localDraftResetFailure) {
-          setLaunchpadError(
-            `Thread started, but the saved launchpad draft could not be cleared: ${localDraftResetFailure}`,
-          );
+        } else if (
+          postMaterializationError !== undefined
+          && shouldSelectMaterializedThread
+          && displaySelectionKeyRef.current === nextThreadKey
+        ) {
+          setLaunchpadError(postMaterializationError, nextThreadKey);
         }
         // Link composer `@`-referenced directories to the just-created
         // thread before the refresh below so the snapshot comes back with
@@ -9405,7 +9431,9 @@ export function useThreadNavigation(
             { invalidatedOnly: true, includeDirectoryIndex: true, diagnosticTrigger: "action/materialize-launchpad" },
           );
         } catch (error) {
-          setLaunchpadError(error instanceof Error ? error.message : String(error));
+          if (shouldSelectMaterializedThread && displaySelectionKeyRef.current === nextThreadKey) {
+            setLaunchpadError(error instanceof Error ? error.message : String(error), nextThreadKey);
+          }
         }
         if (skillProfileFailure) {
           // The thread exists, but the composer still owns its unsent draft.

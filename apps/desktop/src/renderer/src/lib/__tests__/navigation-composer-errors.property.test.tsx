@@ -92,6 +92,26 @@ describe("navigation and skills composer-rail errors", () => {
     const setThreadExecutionMode = vi.fn(() => new Promise<never>((_, reject) => { rejectExecMode = reject; }));
     let rejectModelSettings!: (error: Error) => void;
     const setThreadModelSettings = vi.fn(() => new Promise<never>((_, reject) => { rejectModelSettings = reject; }));
+    let rejectLaunchpadUpdate!: (error: Error) => void;
+    const updateDirectoryLaunchpad = vi.fn(() => new Promise<never>((_, reject) => { rejectLaunchpadUpdate = reject; }));
+    let resolveMaterialize!: (value: {
+      backend: "acp:antigravity";
+      threadId: string;
+      executionMode: "default";
+      workMode: "local";
+      turnStartFailure?: { message: string; phase: "review" | "turn" };
+    }) => void;
+    let rejectMaterialize!: (error: Error) => void;
+    const materializeDirectoryLaunchpad = vi.fn(() => new Promise<{
+      backend: "acp:antigravity";
+      threadId: string;
+      executionMode: "default";
+      workMode: "local";
+      turnStartFailure?: { message: string; phase: "review" | "turn" };
+    }>((resolve, reject) => {
+      resolveMaterialize = resolve;
+      rejectMaterialize = reject;
+    }));
     const pickDirectoryFromDisk = vi.fn(async () => ({ canceled: false as const, path: "/not-a-repo" }));
     const registerDirectoryFromDisk = vi.fn(async () => ({
       ok: false as const,
@@ -103,6 +123,8 @@ describe("navigation and skills composer-rail errors", () => {
       readPopulation,
       setThreadExecutionMode,
       setThreadModelSettings,
+      updateDirectoryLaunchpad,
+      materializeDirectoryLaunchpad,
       pickDirectoryFromDisk,
       registerDirectoryFromDisk,
       onAgentEvent: () => () => undefined,
@@ -112,7 +134,8 @@ describe("navigation and skills composer-rail errors", () => {
     const { result } = renderHook(() => useThreadNavigation(desktopApi));
     await waitFor(() => expect(result.current.threads).toHaveLength(2));
 
-    // Trigger pickDirectoryError on Launchpad A, then switch to Launchpad B: must clear!
+    // Trigger pickDirectoryError on Launchpad A, then clear it explicitly,
+    // then trigger again and verify switching to Launchpad B clears it.
     await act(async () => {
       result.current.selectDirectoryLaunchpad(DIRECTORY_A.key);
     });
@@ -120,7 +143,15 @@ describe("navigation and skills composer-rail errors", () => {
       await result.current.pickAndRegisterDirectory();
     });
     expect(result.current.pickDirectoryError).toBe("Folder is not a git repo");
+    await act(async () => {
+      result.current.clearPickDirectoryError();
+    });
+    expect(result.current.pickDirectoryError).toBeUndefined();
 
+    await act(async () => {
+      await result.current.pickAndRegisterDirectory();
+    });
+    expect(result.current.pickDirectoryError).toBe("Folder is not a git repo");
     await act(async () => {
       result.current.selectDirectoryLaunchpad(DIRECTORY_B.key);
     });
@@ -132,7 +163,90 @@ describe("navigation and skills composer-rail errors", () => {
     });
     expect(result.current.pickDirectoryError).toBeUndefined();
 
-    // Late async rejections started on Thread A must not leak onto Thread B.
+    // Trigger launchpadError on Launchpad A, clear via clearLaunchpadError,
+    // then trigger again and verify switching to Launchpad B clears it.
+    updateDirectoryLaunchpad.mockRejectedValueOnce(new Error("Draft save failed on A"));
+    await act(async () => {
+      await result.current.updateDirectoryLaunchpad(DIRECTORY_A.key, { prompt: "hello" });
+    });
+    expect(result.current.launchpadError).toBe("Draft save failed on A");
+    await act(async () => {
+      result.current.clearLaunchpadError();
+    });
+    expect(result.current.launchpadError).toBeUndefined();
+
+    updateDirectoryLaunchpad.mockRejectedValueOnce(new Error("Draft save failed again on A"));
+    await act(async () => {
+      await result.current.updateDirectoryLaunchpad(DIRECTORY_A.key, { prompt: "hello 2" });
+    });
+    expect(result.current.launchpadError).toBe("Draft save failed again on A");
+    await act(async () => {
+      result.current.selectDirectoryLaunchpad(DIRECTORY_B.key);
+    });
+    expect(result.current.launchpadError).toBeUndefined();
+    await act(async () => {
+      result.current.selectDirectoryLaunchpad(DIRECTORY_A.key);
+    });
+    expect(result.current.launchpadError).toBeUndefined();
+
+    // Late async updateDirectoryLaunchpad rejection after switching away must not leak onto Thread B.
+    let lateUpdatePromise!: Promise<void>;
+    await act(async () => {
+      lateUpdatePromise = result.current.updateDirectoryLaunchpad(DIRECTORY_A.key, { prompt: "in flight" });
+    });
+    await waitFor(() => expect(updateDirectoryLaunchpad).toHaveBeenCalledTimes(3));
+    await act(async () => {
+      result.current.selectThread(THREAD_B);
+    });
+    await act(async () => {
+      rejectLaunchpadUpdate(new Error("Late draft save failure on A"));
+      await lateUpdatePromise;
+    });
+    expect(result.current.launchpadError).toBeUndefined();
+
+    // Late async pre-materialization rejection after switching away must not leak onto Thread B.
+    await act(async () => {
+      result.current.selectDirectoryLaunchpad(DIRECTORY_A.key);
+    });
+    let latePreMatPromise!: Promise<void>;
+    await act(async () => {
+      latePreMatPromise = result.current.materializeDirectoryLaunchpad(DIRECTORY_A.key).catch(() => undefined);
+    });
+    await waitFor(() => expect(materializeDirectoryLaunchpad).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      result.current.selectThread(THREAD_B);
+    });
+    await act(async () => {
+      rejectMaterialize(new Error("Late pre-materialization failure on A"));
+      await latePreMatPromise;
+    });
+    expect(result.current.launchpadError).toBeUndefined();
+
+    // Late post-materialization turnStartFailure when user switched away must not leak onto Thread B.
+    await act(async () => {
+      result.current.selectDirectoryLaunchpad(DIRECTORY_A.key);
+    });
+    let latePostMatPromise!: Promise<void>;
+    await act(async () => {
+      latePostMatPromise = result.current.materializeDirectoryLaunchpad(DIRECTORY_A.key);
+    });
+    await waitFor(() => expect(materializeDirectoryLaunchpad).toHaveBeenCalledTimes(2));
+    await act(async () => {
+      result.current.selectThread(THREAD_B);
+    });
+    await act(async () => {
+      resolveMaterialize({
+        backend: "acp:antigravity",
+        threadId: "thread-new-a",
+        executionMode: "default",
+        workMode: "local",
+        turnStartFailure: { message: "Turn start failed after switching away", phase: "turn" },
+      });
+      await latePostMatPromise;
+    });
+    expect(result.current.launchpadError).toBeUndefined();
+
+    // Late async execution-mode & model-settings rejections started on Thread A must not leak onto Thread B.
     await act(async () => {
       result.current.selectThread(THREAD_A);
     });
@@ -157,7 +271,7 @@ describe("navigation and skills composer-rail errors", () => {
     expect(result.current.setThreadExecutionModeError).toBeUndefined();
     expect(result.current.setThreadModelSettingsError).toBeUndefined();
 
-    // Explicit clear callbacks immediately dismiss errors on the active thread.
+    // Explicit clear callbacks immediately dismiss execution-mode & model-settings errors on the active thread.
     setThreadExecutionMode.mockRejectedValueOnce(new Error("Access rejected on B"));
     await act(async () => {
       await result.current.setThreadExecutionMode(THREAD_B, "full-access");
@@ -167,6 +281,16 @@ describe("navigation and skills composer-rail errors", () => {
       result.current.clearSetThreadExecutionModeError();
     });
     expect(result.current.setThreadExecutionModeError).toBeUndefined();
+
+    setThreadModelSettings.mockRejectedValueOnce(new Error("Model rejected on B"));
+    await act(async () => {
+      await result.current.setThreadModelSettings(THREAD_B, { model: "gemini" });
+    });
+    expect(result.current.setThreadModelSettingsError).toBe("Model rejected on B");
+    await act(async () => {
+      result.current.clearSetThreadModelSettingsError();
+    });
+    expect(result.current.setThreadModelSettingsError).toBeUndefined();
   });
 
   it("clears useThreadSkills.error on clearError so switching away and back never resurrects it", async () => {
