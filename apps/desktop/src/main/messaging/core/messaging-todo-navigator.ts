@@ -1046,9 +1046,12 @@ export function buildTodoWorkModePickerIntent(params: {
   capabilityProfile?: MessagingCapabilityProfile;
   createdAt: number;
 }): MessagingSingleSelectIntent {
-  const choices: ThreadTodoWorkMode[] = ["worktree", "local"];
+  const choices: ReadonlyArray<{ workMode: ThreadTodoWorkMode }> = [
+    { workMode: "worktree" },
+    { workMode: "local" },
+  ];
   const actions: MessagingSurfaceAction[] = [
-    ...choices.map((workMode, index) => ({
+    ...choices.map(({ workMode }, index) => ({
       id: "todo:config:set-work-mode",
       label: `${formatWorkModeLabel(workMode)}${workMode === params.currentWorkMode ? " (current)" : ""}`,
       fallbackText: String(index + 1),
