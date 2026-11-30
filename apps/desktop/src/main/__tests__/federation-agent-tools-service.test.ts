@@ -673,6 +673,64 @@ describe("federation agent tools service", () => {
     ]);
   });
 
+  it("forwards non-empty executionModes from listBackends in list_instance_projects and omits empty lists", async () => {
+    const codexModes = [
+      { mode: "default" as const, label: "Default Access", available: true },
+      { mode: "auto" as const, label: "Auto", available: true },
+      { mode: "full-access" as const, label: "Full Access", available: false },
+    ];
+    const listBackends = vi.fn(async () => ({
+      fetchedAt: 1,
+      backends: [
+        {
+          kind: "codex",
+          label: "OpenAI",
+          available: true,
+          executionModes: codexModes,
+          launchpadOptions: { models: [{ id: "sample-codex-a", current: true }] },
+        },
+        {
+          kind: "acp:kimi",
+          label: "Kimi",
+          available: true,
+          executionModes: [],
+          launchpadOptions: { models: [{ id: "kimi-k2" }] },
+        },
+      ],
+    }));
+    const studio = buildHealth({
+      peers: [{ id: "pwr_studio", label: "Studio Mac", role: "client", status: "connected", capabilities: ["thread_navigation"] }],
+    });
+    const handler = createFederationAgentToolsHandler({
+      collectHostInfo: async () => localHostInfo,
+      runtime: buildRuntime({
+        health: async () => studio,
+        remoteBackend: (() => ({ readPopulation: async () => buildSnapshot({ directories: [] }), listBackends })) as never,
+      }),
+    });
+
+    const response = await handler({ operation: "list_instance_projects", context, args: { instanceId: "pwr_studio" } });
+    const backends = (response as { ok: true; data: ListInstanceProjectsResult }).data.backends;
+
+    expect(backends).toEqual([
+      {
+        backend: "codex",
+        label: "OpenAI",
+        models: ["sample-codex-a"],
+        modelOptions: [{ id: "sample-codex-a", current: true }],
+        defaultModel: "sample-codex-a",
+        executionModes: codexModes,
+      },
+      {
+        backend: "acp:kimi",
+        label: "Kimi",
+        models: ["kimi-k2"],
+        modelOptions: [{ id: "kimi-k2" }],
+      },
+    ]);
+    expect(backends?.[1]).not.toHaveProperty("executionModes");
+  });
+
   it.each(["local", "remote"])("preserves Claude picker labels and launch aliases in %s project discovery", async (location) => {
     // Initialize metadata names the latest model through `opus`, while the
     // explicit claude-opus-5 entry is an older, separately selectable version.

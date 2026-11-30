@@ -321,6 +321,7 @@ async function replay(scenario: Scenario) {
           sourceExecutionMode: scenario.threadMode,
           destination: onOwner ? activeDestination : { ...activeDestination, acp: undefined },
           destinationBackend: activeDestination.kind,
+          sameMachine: onOwner,
         })
       : undefined;
 
@@ -638,6 +639,183 @@ describe("to-do dispatch target cross-machine model", () => {
     const legacyChip = screen.getByTestId("todo-dispatch-access");
     expect(legacyChip.tagName).toBe("SPAN");
     expect(legacyChip.className).toMatch(/todo-dispatch-chips__static--danger\b/);
+  });
+
+  it("checks same-provider inherited access against the peer catalog instead of bypassing it", async () => {
+    const todo = makeRemoteCard({ cardMode: undefined, threadMode: "full-access", updatedAt: 1 });
+    const api = {
+      listBackends: vi.fn(async (request?: ListBackendsRequest) => ({
+        fetchedAt: 0,
+        backends: request?.federationTarget?.scope === "remote" && request.federationTarget.instanceId === "m2"
+          ? [makeCodex(["default", "auto"])]
+          : [makeCodex(["default", "auto", "full-access"])],
+      })),
+      listModelSettingsRecents: vi.fn(async () => ({ recents: [] })),
+      listThreadTodoDispatchEnvironments: vi.fn(async () => ({
+        projectFound: true,
+        projectLabel: PROJECT.label,
+        environments: [],
+        defaultSource: "none" as const,
+      })),
+      setThreadTodoAccess: vi.fn(async () => ({ todo })),
+    };
+
+    render(
+      <TodoDispatchProvider api={api} backends={[makeCodex()]} backendsTarget={{ scope: "local" }} todos={[todo]}>
+        <ThreadTodoCard
+          todo={todo}
+          running={false}
+          now={0}
+          onRun={vi.fn()}
+          onResolve={vi.fn()}
+          onStartReview={vi.fn()}
+          onSetItemChecked={vi.fn()}
+          instances={[M4_OWNER, M2_PEER]}
+          localMachine={M5_LOCAL}
+        />
+      </TodoDispatchProvider>,
+    );
+    await settle();
+
+    // Switch to M2 Max where Codex lacks Full Access: inherited Full Access lowers to Default Access.
+    await act(async () => { fireEvent.click(screen.getByTestId("todo-dispatch-machine")); });
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole("menu", { name: "Machine for the new thread" }))
+        .getByRole("menuitemradio", { name: /^M2 Max/ }));
+    });
+    await settle();
+    expect(screen.getByTestId("todo-dispatch-access").getAttribute("aria-label"))
+      .toBe("Access for the new thread: Default Access");
+    expect(screen.getByTestId("todo-dispatch-access-note").textContent)
+      .toBe("OpenAI has no Full Access, so the thread starts at Default Access.");
+  });
+
+  it("does not stick backendErrors or block Start when a refresh fails on an already-cached peer", async () => {
+    const todo = makeRemoteCard({ cardMode: "default", threadMode: "default", updatedAt: 1 });
+    let m2Calls = 0;
+    const api = {
+      listBackends: vi.fn(async (request?: ListBackendsRequest) => {
+        if (request?.federationTarget?.scope === "remote" && request.federationTarget.instanceId === "m2") {
+          m2Calls += 1;
+          if (m2Calls === 2) throw new Error("Transient refresh timeout");
+          return { fetchedAt: 0, backends: [makeClaude()] };
+        }
+        return { fetchedAt: 0, backends: [makeCodex()] };
+      }),
+      listModelSettingsRecents: vi.fn(async () => ({ recents: [] })),
+      listThreadTodoDispatchEnvironments: vi.fn(async () => ({
+        projectFound: true,
+        projectLabel: PROJECT.label,
+        environments: [],
+        defaultSource: "none" as const,
+      })),
+      setThreadTodoAccess: vi.fn(async () => ({ todo })),
+    };
+
+    const m2Todo: ThreadTodo = {
+      ...todo,
+      id: "remote-todo:m2:card-refresh",
+      federationTarget: { scope: "remote", instanceId: "m2" },
+    };
+    render(
+      <TodoDispatchProvider api={api} backends={[makeClaude()]} backendsTarget={{ scope: "local" }} todos={[todo, m2Todo]}>
+        <ThreadTodoCard
+          todo={todo}
+          running={false}
+          now={0}
+          onRun={vi.fn()}
+          onResolve={vi.fn()}
+          onStartReview={vi.fn()}
+          onSetItemChecked={vi.fn()}
+          instances={[M4_OWNER, M2_PEER]}
+          localMachine={M5_LOCAL}
+        />
+        <ThreadTodoCard
+          todo={m2Todo}
+          running={false}
+          now={0}
+          onRun={vi.fn()}
+          onResolve={vi.fn()}
+          onStartReview={vi.fn()}
+          onSetItemChecked={vi.fn()}
+          instances={[M4_OWNER, M2_PEER]}
+          localMachine={M5_LOCAL}
+        />
+      </TodoDispatchProvider>,
+    );
+    await settle();
+
+    // Open the second card's model picker so TodoModelPicker triggers refresh=true for m2 (call #2 -> rejects).
+    const modelButtons = screen.getAllByTestId("todo-dispatch-model");
+    await act(async () => { fireEvent.click(modelButtons[1]!); });
+    await settle();
+    expect(m2Calls).toBe(2);
+    await act(async () => { fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" }); });
+
+    // Now switch the first card to M2 Max: the cached catalog stays usable and Start stays enabled.
+    const machineButtons = screen.getAllByTestId("todo-dispatch-machine");
+    await act(async () => { fireEvent.click(machineButtons[0]!); });
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole("menu", { name: "Machine for the new thread" }))
+        .getByRole("menuitemradio", { name: /^M2 Max/ }));
+    });
+    await settle();
+    const startButtons = screen.getAllByRole("button", { name: "Start thread" }) as HTMLButtonElement[];
+    expect(startButtons[0]!.disabled).toBe(false);
+    expect(screen.queryByTestId("todo-dispatch-blocked-note")).toBeNull();
+  });
+
+  it("avoids outdated-PwrAgent tooltip and auto styling when a peer provider lists all modes unavailable", async () => {
+    const todo = makeRemoteCard({ cardMode: undefined, threadMode: "auto", updatedAt: 1 });
+    const api = {
+      listBackends: vi.fn(async (request?: ListBackendsRequest) => ({
+        fetchedAt: 0,
+        backends: request?.federationTarget?.scope === "remote" && request.federationTarget.instanceId === "m2"
+          ? [makeClaude([])]
+          : [makeCodex()],
+      })),
+      listModelSettingsRecents: vi.fn(async () => ({ recents: [] })),
+      listThreadTodoDispatchEnvironments: vi.fn(async () => ({
+        projectFound: true,
+        projectLabel: PROJECT.label,
+        environments: [],
+        defaultSource: "none" as const,
+      })),
+      setThreadTodoAccess: vi.fn(async () => ({ todo })),
+    };
+
+    render(
+      <TodoDispatchProvider api={api} backends={[makeClaude()]} backendsTarget={{ scope: "local" }} todos={[todo]}>
+        <ThreadTodoCard
+          todo={todo}
+          running={false}
+          now={0}
+          onRun={vi.fn()}
+          onResolve={vi.fn()}
+          onStartReview={vi.fn()}
+          onSetItemChecked={vi.fn()}
+          instances={[M4_OWNER, M2_PEER]}
+          localMachine={M5_LOCAL}
+        />
+      </TodoDispatchProvider>,
+    );
+    await settle();
+
+    await act(async () => { fireEvent.click(screen.getByTestId("todo-dispatch-machine")); });
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole("menu", { name: "Machine for the new thread" }))
+        .getByRole("menuitemradio", { name: /^M2 Max/ }));
+    });
+    await settle();
+
+    const chip = screen.getByTestId("todo-dispatch-access");
+    expect(chip.tagName).toBe("SPAN");
+    expect(chip.getAttribute("aria-label")).toBe("Access for the new thread: Choose access");
+    expect(chip.getAttribute("data-tooltip")).not.toContain("Update PwrAgent on");
+    expect(chip.className).not.toMatch(/todo-dispatch-chips__static--auto\b/);
+    expect(screen.getByTestId("todo-dispatch-access-note").textContent)
+      .toBe("Claude has no access mode it can start with now, not even Default Access. Choose another provider.");
+    expect((screen.getByRole("button", { name: "Start thread" }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it("keeps cross-machine access, danger styling, and startability in step across machine switches", async () => {

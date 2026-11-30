@@ -101,7 +101,17 @@ export function TodoDispatchProvider(props: {
       const next = new Map(catalogsRef.current).set(key, response.backends);
       catalogsRef.current = next;
       setOwnerBackends(next);
+      setBackendErrors((current) => {
+        if (!current.has(key)) return current;
+        const cleared = new Map(current);
+        cleared.delete(key);
+        return cleared;
+      });
     }).catch((error: unknown) => {
+      // Keep an already-usable cached catalog working when a background refresh
+      // fails, instead of recording a sticky error that blocks Start.
+      const latest = catalogsRef.current.get(key);
+      if (latest?.some((entry) => entry.available && entry.capabilities.createThread)) return;
       const message = error instanceof Error ? error.message : String(error);
       setBackendErrors((current) => new Map(current).set(key, message));
     }).finally(() => loadingRef.current.delete(key));

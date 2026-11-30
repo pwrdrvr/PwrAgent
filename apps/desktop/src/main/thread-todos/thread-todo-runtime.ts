@@ -1176,6 +1176,7 @@ export function createThreadTodoRunners(params: {
                     executionModes: peerBackend.executionModes,
                   },
                   destinationBackend: peerDestinationBackend,
+                  sameMachine: false,
                 })
               : undefined;
             if (peerAccess?.status === "refused") {

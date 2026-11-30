@@ -219,7 +219,7 @@ export function useTodoDispatchTarget(params: {
   const startBlockedReason = legacy || onOwner ? undefined
     : missingProject
       ? `${machine.label} has no project named ${project?.label ?? "like this one"}.`
-    : machineBackendsError
+    : !model && machineBackendsError
       ? `Providers on ${machine.label} could not be loaded: ${machineBackendsError}`
     : machineBackends !== undefined && !model
       ? `No provider on ${machine.label} can start a thread.`
@@ -372,11 +372,12 @@ function useDispatchAccess(params: {
     sourceExecutionMode: sourceMode ?? wanted,
     destination: destinationForStart,
     destinationBackend,
+    sameMachine: onOwner,
   });
   const setAccess = api?.setThreadTodoAccess;
   const hasNativeModes = params.destination?.acp?.runtime !== undefined;
   const peerUnsupportedAccess = ownerCanStoreAccess && !onOwner && params.catalogLoaded
-    && params.destination !== undefined && resolved.options.length === 0;
+    && params.destination !== undefined && !peerListsModes;
   const lockedReason = !stored ? undefined
     : !ownerCanStoreAccess ? `Update PwrAgent on ${params.owner.label} to choose access here.`
     : peerUnsupportedAccess
@@ -767,7 +768,7 @@ export function TodoDispatchFacts(props: {
     ? { kind: "execution" as const, value: fallbackMode, executionMode: fallbackMode }
     : undefined;
   const accessPicker = access?.picker;
-  const accessLevel = accessPicker?.level ?? fallbackLevel;
+  const accessLevel = accessPicker ? accessPicker.level : fallbackLevel;
   const accessShield = accessPicker
     ? accessShieldLevel(accessStops(accessPicker.control), accessPicker.level)
     : accessLevel
@@ -833,7 +834,7 @@ export function TodoDispatchFacts(props: {
           {`${machineName} has no project named ${project?.label ?? "like this one"}.`}
         </p>
       )
-    : !target.onOwner && target.backendsError
+    : !target.onOwner && !target.model && target.backendsError
       ? (
           <p className="todo-model-picker__error" role="alert" data-testid="todo-dispatch-blocked-note">
             {target.backendsError}

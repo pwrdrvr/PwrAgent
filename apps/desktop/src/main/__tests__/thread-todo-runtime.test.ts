@@ -1239,8 +1239,11 @@ describe("thread to-do peer start access resolution", () => {
   function setupPeerAccess(params: {
     sourceMode: "default" | "auto" | "full-access";
     cardMode?: "default" | "auto" | "full-access";
+    peerBackend?: "codex" | "claude";
     peerModes?: Array<"default" | "auto" | "full-access">;
   }) {
+    const peerBackend = params.peerBackend ?? "claude";
+    const peerLabel = peerBackend === "codex" ? "OpenAI" : "Claude";
     const { registry } = fakeRegistry({
       model: "gpt-6.1-sol",
       reasoningEffort: "high",
@@ -1255,13 +1258,13 @@ describe("thread to-do peer start access resolution", () => {
               instanceLabel: "M5 Max",
               isLocal: false,
               complete: true,
-              projects: [{ key: "peer-repo", label: "repo", path: "/peer/repo", kind: "directory", hasLaunchpad: true, backend: "claude" }],
+              projects: [{ key: "peer-repo", label: "repo", path: "/peer/repo", kind: "directory", hasLaunchpad: true, backend: peerBackend }],
               ...(params.peerModes
                 ? {
                     backends: [{
-                      backend: "claude",
-                      label: "Claude",
-                      models: ["opus"],
+                      backend: peerBackend,
+                      label: peerLabel,
+                      models: [peerBackend === "codex" ? "gpt-6.1-sol" : "opus"],
                       executionModes: modeEntries(...params.peerModes),
                     }],
                   }
@@ -1271,7 +1274,7 @@ describe("thread to-do peer start access resolution", () => {
         : {
             ok: true,
             data: {
-              backend: "claude",
+              backend: peerBackend,
               threadId: "peer-thread",
               isLocal: false,
               instanceId: "peer",
@@ -1289,7 +1292,7 @@ describe("thread to-do peer start access resolution", () => {
       project: { key: "local-repo", label: "repo", path: "/local/repo" },
       crossProject: false,
       todo: CARD,
-      modelSettings: { backend: "claude", model: "opus" },
+      modelSettings: { backend: peerBackend, model: peerBackend === "codex" ? "gpt-6.1-sol" : "opus" },
       action: {
         type: "start_thread",
         prompt: "Go",
@@ -1306,6 +1309,16 @@ describe("thread to-do peer start access resolution", () => {
     const { run, createdArgs } = setupPeerAccess({ sourceMode: "auto", peerModes: ["default", "full-access"] });
     await expect(run()).resolves.toMatchObject({ threadId: "peer-thread" });
     expect(createdArgs()).toMatchObject({ executionMode: "default" });
+  });
+
+  it("checks the peer catalog for same-provider inherited access instead of bypassing it", async () => {
+    const lowered = setupPeerAccess({ sourceMode: "full-access", peerBackend: "codex", peerModes: ["default", "auto"] });
+    await expect(lowered.run()).resolves.toMatchObject({ threadId: "peer-thread" });
+    expect(lowered.createdArgs()).toMatchObject({ executionMode: "default" });
+
+    const refused = setupPeerAccess({ sourceMode: "full-access", peerBackend: "codex", peerModes: [] });
+    await expect(refused.run()).rejects.toThrow("OpenAI has no access mode it can start with now, not even Default Access.");
+    expect(refused.createdArgs()).toBeUndefined();
   });
 
   it("refuses a card mode that the peer provider does not offer", async () => {
