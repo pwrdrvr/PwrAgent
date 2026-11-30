@@ -1,0 +1,185 @@
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import path from "node:path";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { expect, it } from "vitest";
+import {
+  classifyNativeImpact,
+  isMacosNativeUnitFile,
+  isMacosRelevantE2eSpec,
+  isWindowsSensitiveUnitFile,
+  MACOS_FEDERATION_E2E_SPEC,
+  MACOS_NATIVE_E2E_SPECS,
+  MACOS_VISUAL_E2E_SPECS,
+  selectMacosNativeE2eSpecs,
+  selectWindowsNativeE2eSpecs,
+  WINDOWS_NATIVE_E2E_SPECS,
+} from "./platform-test-scope.mjs";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
+
+function walkFiles(dir, predicate) {
+  const results = [];
+  const stack = [dir];
+  while (stack.length) {
+    const current = stack.pop();
+    if (!existsSync(current)) continue;
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      if (entry.name === "node_modules" || entry.name === "dist" || entry.name === "out") continue;
+      const full = path.join(current, entry.name);
+      if (entry.isDirectory()) {
+        stack.push(full);
+      } else if (predicate(full)) {
+        results.push(path.relative(root, full).split(path.sep).join("/"));
+      }
+    }
+  }
+  return results.sort();
+}
+
+function stripComments(source) {
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/(^|[^:])\/\/.*$/gm, "$1");
+}
+
+it("references only existing E2E specs in the macOS and Windows native inventories", () => {
+  for (const spec of [
+    ...MACOS_NATIVE_E2E_SPECS,
+    MACOS_FEDERATION_E2E_SPEC,
+    ...MACOS_VISUAL_E2E_SPECS,
+    ...WINDOWS_NATIVE_E2E_SPECS,
+  ]) {
+    expect(existsSync(resolve(root, spec)), spec).toBe(true);
+  }
+});
+
+// Oracle: `windows-renderer-packages` is skipped outside `full_platforms`
+// because `desktop-renderer`, `desktop-renderer-node`, `shared`, and
+// `messaging` contain no runtime `process.platform` or `os.platform()` checks.
+// Fail immediately if a future change introduces OS-specific branching there.
+it("proves skipped portable projects contain no runtime process.platform or os.platform branches", () => {
+  const portableDirs = [
+    "apps/desktop/src/renderer/src",
+    "packages/shared/src",
+    "packages/messaging",
+  ];
+  const platformCall = /\b(?:process\.platform|os\.platform\s*\()/;
+  const offenders = [];
+  for (const dir of portableDirs) {
+    const files = walkFiles(resolve(root, dir), (full) => /\.[cm]?[jt]sx?$/.test(full));
+    for (const file of files) {
+      const code = stripComments(readFileSync(resolve(root, file), "utf8"));
+      if (platformCall.test(code)) {
+        offenders.push(file);
+      }
+    }
+  }
+  expect(offenders).toEqual([]);
+});
+
+// Oracle: every desktop-main or owner-core test that branches on Darwin or
+// Windows at runtime must be selected by the corresponding native unit filter.
+it("captures every Darwin-branching and Windows-branching unit test in desktop-main and owner-core", () => {
+  const desktopMainTests = walkFiles(resolve(root, "apps/desktop/src/main"), (full) => /\.test\.[cm]?[jt]sx?$/.test(full))
+    .concat(walkFiles(resolve(root, "apps/desktop/scripts"), (full) => /\.test\.mjs$/.test(full)))
+    .concat(walkFiles(resolve(root, "scripts"), (full) => /\.test\.mjs$/.test(full)));
+  const ownerCoreTests = walkFiles(resolve(root, "packages/owner-core/src"), (full) => /\.test\.ts$/.test(full));
+
+  const darwinCheck = /process\.platform\s*[!=]==?\s*["']darwin["']|["']darwin["']\s*[!=]==?\s*process\.platform/;
+  const win32Check = /process\.platform\s*[!=]==?\s*["']win32["']|["']win32["']\s*[!=]==?\s*process\.platform/;
+  const cache = new Map();
+
+  const missedDarwin = [];
+  const missedWindows = [];
+  for (const file of desktopMainTests) {
+    const code = stripComments(readFileSync(resolve(root, file), "utf8"));
+    if (darwinCheck.test(code) && !isMacosNativeUnitFile(file, "desktop-main", root, cache)) {
+      missedDarwin.push(file);
+    }
+    if (win32Check.test(code) && !isWindowsSensitiveUnitFile(file, "desktop-main", root, cache)) {
+      missedWindows.push(file);
+    }
+  }
+  for (const file of ownerCoreTests) {
+    const code = stripComments(readFileSync(resolve(root, file), "utf8"));
+    if (win32Check.test(code) && !isWindowsSensitiveUnitFile(file, "owner-core", root, cache)) {
+      missedWindows.push(file);
+    }
+  }
+  expect(missedDarwin).toEqual([]);
+  expect(missedWindows).toEqual([]);
+});
+
+// Oracle: every Desktop E2E spec with a Darwin-only or Windows-only guard must
+// be covered by the corresponding native E2E inventory, and any other
+// `process.platform === "darwin"` branch in a portable spec may only be a
+// keyboard-modifier switch, a Darwin skip, or a macOS focus-steal helper.
+it("captures every Darwin-only and Windows-only Desktop E2E spec and proves remaining specs portable", () => {
+  const e2eSpecs = walkFiles(resolve(root, "apps/desktop/e2e"), (full) =>
+    /(?<!\.inspect)\.spec\.ts$/.test(full));
+  const darwinOnlySkip = /test\.skip\([^)]*process\.platform\s*!==?\s*["']darwin["']/;
+  const win32OnlySkip = /test\.skip\([^)]*process\.platform\s*!==?\s*["']win32["']/;
+  const anyDarwinLine = /^.*process\.platform\s*[!=]==?\s*["']darwin["'].*$/gm;
+  const portableDarwinLine =
+    /\?\s*["'](?:Meta|meta)[^"']*["']\s*:\s*["'](?:Control|control)[^"']*["']|test\.skip\(\s*process\.platform\s*===\s*["']darwin["']|electron\.focus\(\{\s*steal:\s*true\s*\}\)/;
+  const missedMacos = [];
+  const missedWindows = [];
+  const unexpectedDarwinBranches = [];
+  for (const spec of e2eSpecs) {
+    const code = stripComments(readFileSync(resolve(root, spec), "utf8"));
+    if (darwinOnlySkip.test(code) && !isMacosRelevantE2eSpec(spec)) {
+      missedMacos.push(spec);
+    }
+    if (win32OnlySkip.test(code) && !WINDOWS_NATIVE_E2E_SPECS.includes(spec)) {
+      missedWindows.push(spec);
+    }
+    if (!isMacosRelevantE2eSpec(spec)) {
+      for (const match of code.matchAll(anyDarwinLine)) {
+        if (!portableDarwinLine.test(match[0])) {
+          unexpectedDarwinBranches.push(`${spec}: ${match[0].trim()}`);
+        }
+      }
+    }
+  }
+  expect(missedMacos).toEqual([]);
+  expect(missedWindows).toEqual([]);
+  expect(unexpectedDarwinBranches).toEqual([]);
+});
+
+it("classifies portable, renderer UI, Darwin-native, federation, and Windows-native changes accurately", () => {
+  const portable = classifyNativeImpact(["packages/owner-core/src/threads/service.ts"]);
+  expect(portable).toEqual({
+    productCount: 1,
+    darwinNative: false,
+    windowsNative: false,
+    rendererUi: false,
+    federation: false,
+    a11y: false,
+  });
+  expect(selectMacosNativeE2eSpecs(portable)).toEqual([]);
+  expect(selectWindowsNativeE2eSpecs(portable)).toEqual([]);
+
+  const rendererOnly = classifyNativeImpact(["apps/desktop/src/renderer/src/components/ThreadView.tsx"]);
+  expect(rendererOnly).toMatchObject({ darwinNative: false, windowsNative: false, rendererUi: true, a11y: true });
+  expect(selectMacosNativeE2eSpecs(rendererOnly)).toEqual(MACOS_VISUAL_E2E_SPECS);
+  expect(selectWindowsNativeE2eSpecs(rendererOnly)).toEqual([]);
+
+  const darwin = classifyNativeImpact(["apps/desktop/build/icon.icon/icon.json"]);
+  expect(darwin).toMatchObject({ darwinNative: true, windowsNative: false, federation: false });
+  expect(selectMacosNativeE2eSpecs(darwin)).toEqual(MACOS_NATIVE_E2E_SPECS);
+
+  const darwinFed = classifyNativeImpact([
+    "apps/desktop/src/main/federation/federation-local-network.ts",
+  ]);
+  expect(darwinFed).toMatchObject({ darwinNative: true, federation: true });
+  expect(selectMacosNativeE2eSpecs(darwinFed)).toEqual([...MACOS_NATIVE_E2E_SPECS, MACOS_FEDERATION_E2E_SPEC]);
+
+  const winOnly = classifyNativeImpact(["apps/desktop/native/windows-job-launcher/main.c"]);
+  expect(winOnly).toMatchObject({ darwinNative: false, windowsNative: true });
+  expect(selectMacosNativeE2eSpecs(winOnly)).toEqual([]);
+  expect(selectWindowsNativeE2eSpecs(winOnly)).toEqual(WINDOWS_NATIVE_E2E_SPECS);
+
+  const docsOnly = classifyNativeImpact(["docs/pr-test-impact.md", ".agents/skills/foo/SKILL.md"]);
+  expect(docsOnly.productCount).toBe(0);
+});
