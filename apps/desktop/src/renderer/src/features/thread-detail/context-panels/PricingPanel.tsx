@@ -99,6 +99,7 @@ type PricingPanelProps = {
   pricing?: {
     snapshot?: ThreadPricingSnapshot;
     compactions?: ThreadCompactionRecord[];
+    omittedSubAgentCount?: number;
     lines: ThreadUsageLineRecord[];
     summaries: ThreadPricingSummary[];
   };
@@ -144,6 +145,7 @@ export const PricingPanel = memo(function PricingPanel(props: PricingPanelProps)
     activeTurnId: props.activeTurnId, threadReasoningEffort: props.threadReasoningEffort, turnFailures: props.turnFailures,
   }), [props.display, props.pricing, props.subAgents, props.tokenMiserAccounting, props.activeTurnId, props.threadReasoningEffort, props.turnFailures]);
   const { summary, spendByModel, tokenMiserSummary, observedCostMicros, totals: pricingTotals } = model;
+  const omittedSubAgentCount = summary?.omittedSubAgentCount ?? model.omittedSubAgentCount ?? 0;
   const fallbackEstimate = !summary && model.totalRows === 0 ? model.fallbackEstimate : undefined;
   const roundedSummary = useMemo(() => summary?.currency === "USD"
     && tokenMiserSummary?.terms && tokenMiserSummary.decisionCount > 0
@@ -331,7 +333,17 @@ export const PricingPanel = memo(function PricingPanel(props: PricingPanelProps)
           ) : null}
         </>
       ) : model.totalRows === 0 && !fallbackEstimate ? (
-        <p className="context-empty">No usage pricing recorded yet.</p>
+        <>
+          <p className="context-empty">No usage pricing recorded yet.</p>
+          {omittedSubAgentCount > 0 ? (
+            <p className="context-empty context-empty--warning">
+              Parent thread only — excludes{" "}
+              {omittedSubAgentCount.toLocaleString()} Antigravity{" "}
+              sub-agent{omittedSubAgentCount === 1 ? "" : "s"}.
+              {" "}Antigravity ACP does not report sub-agent token usage.
+            </p>
+          ) : null}
+        </>
       ) : null}
 
       {/* The owner supplies family membership and stored totals. Include the

@@ -84,8 +84,17 @@ export function summarizeThreadFamilyPricing(params: {
   const key = (backend: string, threadId: string) => JSON.stringify([backend, threadId]);
   const totals = new Map<string, Pick<ThreadFamilyPricingMember, "totalCostMicros" | "usageLineCount" | "unpricedUsageLineCount" | "hasAssumedPricing" | "omittedSubAgentCount">>();
   for (const summary of params.summaries) {
-    if (summary.currency !== "USD") continue;
     const memberKey = key(summary.backend, summary.threadId);
+    if (summary.currency !== "USD") {
+      if (summary.omittedSubAgentCount) {
+        const total = totals.get(memberKey) ?? { totalCostMicros: 0, usageLineCount: 0, unpricedUsageLineCount: 0 };
+        if (summary.omittedSubAgentCount > (total.omittedSubAgentCount ?? 0)) {
+          total.omittedSubAgentCount = summary.omittedSubAgentCount;
+        }
+        totals.set(memberKey, total);
+      }
+      continue;
+    }
     const total = totals.get(memberKey) ?? { totalCostMicros: 0, usageLineCount: 0, unpricedUsageLineCount: 0 };
     total.totalCostMicros += summary.totalCostMicros;
     total.usageLineCount += summary.usageLineCount;

@@ -841,3 +841,14 @@ it("marks Antigravity totals as partial when native sub-agents are omitted upstr
   expect(card.querySelector(".rail-chip")).toHaveTextContent("Partial");
   expect(card).toHaveTextContent("Parent thread only — excludes 2 Antigravity sub-agents. Antigravity ACP does not report sub-agent token usage.");
 });
+
+it("shows the Antigravity partial exclusion note before any parent usage line commits", () => {
+  const view = render(
+    <PricingPanel
+      pricing={{ lines: [], summaries: [], omittedSubAgentCount: 1 }}
+      thread={{ id: "ag-turn-1", source: "acp:antigravity", updatedAt: 1 }}
+    />,
+  );
+  expect(view.container).toHaveTextContent("No usage pricing recorded yet.");
+  expect(view.container).toHaveTextContent("Parent thread only — excludes 1 Antigravity sub-agent. Antigravity ACP does not report sub-agent token usage.");
+});
