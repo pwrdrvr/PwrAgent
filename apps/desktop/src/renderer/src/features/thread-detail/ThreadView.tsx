@@ -153,6 +153,7 @@ import {
 import type { ComposerDraftStore } from "../composer/useComposerDraftStore";
 import type { AppNoticeToastNotice } from "../notifications/AppNoticeToast";
 import { ThreadContextPanel } from "./ThreadContextPanel";
+import type { ProviderStatusHostContext } from "./context-panels/ProviderStatusPanel";
 import type {
   WorkspaceHandoffAvailability,
   WorkspaceHandoffRequest,
@@ -757,6 +758,8 @@ export type ThreadViewProps = {
   bindOptimisticUserMessageToTurn?: (id: string, turnId: string) => void;
   backendError?: string;
   backends: BackendSummary[];
+  providerHost?: ProviderStatusHostContext;
+  onOpenProviderSettings?: (focus?: string) => void;
   onRequestAntigravityQuota?: () => void;
   applications?: DesktopApplicationsSnapshot;
   codexFastAllowed?: boolean;
@@ -3844,6 +3847,8 @@ export function ThreadView(props: ThreadViewProps) {
               activeTab={activeContextTab}
               backendError={props.backendError}
               backends={props.backends}
+              providerHost={props.providerHost}
+              onOpenProviderSettings={props.onOpenProviderSettings}
               onRequestAntigravityQuota={props.onRequestAntigravityQuota}
               ownerBackends={peerOwnerTarget ? peerOwnerSummaries.backends : undefined}
               desktopApi={props.desktopApi}

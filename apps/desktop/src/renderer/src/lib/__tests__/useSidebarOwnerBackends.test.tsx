@@ -1,8 +1,9 @@
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, render, renderHook, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { ProviderStatusPanel } from "../../features/thread-detail/context-panels/ProviderStatusPanel";
 import type { DesktopApi } from "../desktop-api";
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../useBackendSummaries";
 import { useSidebarOwnerBackends } from "../useSidebarOwnerBackends";
@@ -116,5 +117,26 @@ describe("useSidebarOwnerBackends", () => {
     expect(result.current.get("owner")).toEqual([]);
     await act(async () => { stale.resolve({ fetchedAt: 1, backends: [backend] }); });
     expect(result.current.get("owner")).toEqual([]);
+  });
+
+  it("does not fan out O(P) remote listBackends RPCs when the AI providers panel mounts", async () => {
+    for (const peerCount of [2, 4, 8]) {
+      const listBackends = vi.fn<NonNullable<DesktopApi["listBackends"]>>()
+        .mockResolvedValue({ fetchedAt: 1, backends: [backend] });
+      const api = { listBackends };
+      const rows = Array.from({ length: peerCount }, (_, index) => row(`peer-${index}`));
+      const { unmount } = renderHook(() => useSidebarOwnerBackends(api, rows, { enabled: true }));
+      await waitFor(() => expect(listBackends).toHaveBeenCalledTimes(peerCount));
+      listBackends.mockClear();
+
+      // Opening ProviderStatusPanel dispatches its refresh event; unrelated
+      // sidebar peers must not all be polled again.
+      const { unmount: unmountPanel } = render(<ProviderStatusPanel backends={[]} />);
+      await act(async () => { await Promise.resolve(); });
+      expect(listBackends, `peerCount=${peerCount}`).toHaveBeenCalledTimes(0);
+
+      unmountPanel();
+      unmount();
+    }
   });
 });

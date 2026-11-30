@@ -65,7 +65,7 @@ import type {
   ThreadTodosView,
 } from "../thread-todos/thread-todos-view";
 import { PrActivityPanel } from "./context-panels/PrActivityPanel";
-import { ProviderStatusPanel } from "./context-panels/ProviderStatusPanel";
+import { ProviderStatusPanel, type ProviderStatusHostContext } from "./context-panels/ProviderStatusPanel";
 import { useProviderGaugePeek } from "./context-panels/ProviderGaugePeek";
 import { SubAgentsPanel } from "./context-panels/SubAgentsPanel";
 import { PullRequestsPanel } from "./context-panels/PullRequestsPanel";
@@ -168,6 +168,9 @@ type ThreadContextPanelProps = {
   activeTurnId?: string;
   backendError?: string;
   backends: BackendSummary[];
+  /** Remote peer context and optional local fallback for the AI providers tab and hover peek. */
+  providerHost?: ProviderStatusHostContext;
+  onOpenProviderSettings?: (focus?: string) => void;
   onRequestAntigravityQuota?: () => void;
   /** The owning peer's providers, for a thread that runs on another instance. */
   ownerBackends?: BackendSummary[];
@@ -725,6 +728,8 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
   // Hovering the provider gauge peeks at usage without opening the rail.
   const providerPeek = useProviderGaugePeek({
     backends: props.backends,
+    remoteId: props.providerHost?.remoteId,
+    remoteLabel: props.providerHost?.remoteLabel,
     desktopApi: props.desktopApi,
     onOpenPanel: () => selectTab("providers"),
   });
@@ -1145,6 +1150,8 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
             backends={props.backends}
             backendError={props.backendError}
             desktopApi={props.desktopApi}
+            host={props.providerHost}
+            onOpenProviderSettings={props.onOpenProviderSettings}
           />
         );
     }
