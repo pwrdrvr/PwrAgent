@@ -88,6 +88,8 @@ async function exercise(actions: Action[]): Promise<void> {
       const access: Access = agent.launchDescriptor?.args.includes("--dangerously-skip-permissions")
         ? "full-access" : "default";
       const environment = (agent.launchDescriptor?.env[ENV_VAR] ?? "none") as Environment;
+      expect(agent.launchDescriptor?.args, `worker mode for ${access} front with environment ${environment}`)
+        .toContain("--process-per-session");
       const front: Front = { group: `${access}/${environment}`, closed: false, loaded: new Set() };
       fronts.push(front);
       return new class extends FakeAcpAgentTransport {
