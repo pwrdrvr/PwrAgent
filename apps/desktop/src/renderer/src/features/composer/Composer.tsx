@@ -13417,24 +13417,31 @@ function useComposerController(props: ComposerProps) {
       {
         id: "environment",
         label: "Environment error",
+        message: environmentError?.message,
+        occurrence: environmentError?.occurrence,
+        onDismiss: clearEnvironmentError,
+      },
+      {
+        // The thread's failed environment choice, from this composer or
+        // Details › Thread › Environment. Its own entry, so a Run command's
+        // failure neither hides it nor dismisses it.
+        id: "environment-selection",
+        label: "Environment error",
         // A failed setup command rejects `setCodexThreadEnvironment`, and the
         // setup row already shows that failure with its full output: one
         // surface per error. Only a failure for the same environment is
         // claimed, so a different selection's error still reports here. The
         // row clears this error when it is dismissed, so it cannot reappear.
         // With no row (no progress stream reached this window), the error row
-        // is the only report and stays. A Run command's own failure is newer
-        // than any failed choice: running moves on from it.
-        message: environmentError
-          ? environmentError.message
-          : environmentSetup?.status === "failed"
-              && threadEnvFailure?.environmentId !== undefined
-              && threadEnvFailure.environmentId === environmentSetup.environmentId
+        // is the only report and stays.
+        message:
+          environmentSetup?.status === "failed"
+          && threadEnvFailure?.environmentId !== undefined
+          && threadEnvFailure.environmentId === environmentSetup.environmentId
             ? undefined
             : threadEnvFailure?.message,
-        occurrence: environmentError?.occurrence ?? threadEnvFailure?.occurrence,
+        occurrence: threadEnvFailure?.occurrence,
         onDismiss: () => {
-          clearEnvironmentError();
           if (props.thread && threadEnvFailure) {
             threadEnvSelections.dismiss(props.thread, threadEnvFailure);
           }

@@ -46,11 +46,11 @@ export function DetailsEnvironmentSection(props: DetailsEnvironmentSectionProps)
   const { selection, failure, store: selections } = useEnvironmentSelection(thread);
   const [startingState, setStarting] = useState<ThreadScoped<string>>();
   // A command's failure is this section's own; a failed choice is the
-  // thread's, shared with the composer, which may have made it.
+  // thread's, shared with the composer, which may have made it. Each has
+  // its own alert, so neither hides the other.
   const [errorState, setError] = useState<ThreadScoped<string>>();
   const starting = startingState?.threadKey === threadKey ? startingState.value : undefined;
-  const error = (errorState?.threadKey === threadKey ? errorState.value : undefined)
-    ?? failure?.message;
+  const error = errorState?.threadKey === threadKey ? errorState.value : undefined;
   const model = deriveThreadEnvironmentModel(thread);
   const choice = deriveEnvironmentChoice({
     thread,
@@ -198,6 +198,7 @@ export function DetailsEnvironmentSection(props: DetailsEnvironmentSectionProps)
           })}
         </ul>
       ) : null}
+      {failure ? <p className="context-empty context-empty--error" role="alert">{failure.message}</p> : null}
       {error ? <p className="context-empty context-empty--error" role="alert">{error}</p> : null}
     </DetailsSection>
   );

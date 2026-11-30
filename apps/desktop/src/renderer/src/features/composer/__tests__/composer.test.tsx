@@ -4693,6 +4693,85 @@ describe("Composer", () => {
       },
     );
 
+    // A Run command's failure and a failed choice are separate reports: an
+    // older Run failure must not hide a newer failed choice, and dismissing
+    // one must not dismiss the other. Running moves on from a failed choice.
+    it("keeps a failed choice beside an older Run failure on both surfaces", async () => {
+      const choiceFailure = "Selected environment is not available for this thread.";
+      const runFailure = "Command could not start.";
+      const setCodexThreadEnvironment = vi.fn(async () => {
+        throw new Error(choiceFailure);
+      });
+      const runCodexEnvironmentAction = vi.fn(async () => {
+        throw new Error(runFailure);
+      });
+      const desktopApi = { setCodexThreadEnvironment, runCodexEnvironmentAction };
+      const thread: NavigationThreadSummary = {
+        ...buildEnvironmentThread({
+          environmentId: "environment",
+          environmentName: "PwrAgnt",
+          executionTarget: "local",
+          actions: [],
+        }),
+        codexEnvironmentOptions: [{
+          id: "environment",
+          name: "PwrAgnt",
+          sourcePath: "/repo/.codex/environments/environment.toml",
+          actions: [{ id: "test", name: "Test", command: "pnpm test" }],
+        }],
+      };
+      render(
+        <>
+          <Composer
+            backends={[backendSummary("codex")]}
+            desktopApi={desktopApi}
+            disabled={false}
+            skills={[]}
+            thread={thread}
+          />
+          <section aria-label="Details">
+            <EnvironmentSelectionStoreContext.Provider value={environmentSelections}>
+              <DetailsEnvironmentSection
+                actionRuns={[]}
+                desktopApi={desktopApi as unknown as DesktopApi}
+                thread={thread}
+              />
+            </EnvironmentSelectionStoreContext.Provider>
+          </section>
+        </>,
+      );
+      const details = (): HTMLElement => screen.getByRole("region", { name: "Details" });
+      const detailsAlerts = (): string[] =>
+        within(details()).queryAllByRole("alert").map((alert) => alert.textContent ?? "");
+      const composerRows = (): string[] =>
+        screen.queryAllByLabelText("Environment error").map((row) => row.textContent ?? "");
+
+      // Details' Run fails first: its own report.
+      fireEvent.click(within(details()).getByRole("button", { name: "Run Test" }));
+      await waitFor(() => expect(detailsAlerts()).toEqual([runFailure]));
+
+      // Then a choice made in the composer fails: both surfaces report it,
+      // and Details keeps its older Run failure beside it.
+      chooseDropdownOption("Environment", "No environment");
+      await waitFor(() => expect(composerRows()).toEqual([expect.stringContaining(choiceFailure)]));
+      expect(detailsAlerts()).toEqual([choiceFailure, runFailure]);
+
+      // Dismissing the choice failure in the composer leaves Details' Run failure.
+      fireEvent.click(
+        within(screen.getByLabelText("Environment error")).getByRole("button", { name: "Dismiss" }),
+      );
+      expect(composerRows()).toEqual([]);
+      expect(detailsAlerts()).toEqual([runFailure]);
+
+      // A new failed choice, then a Run from Details moves on from it on both.
+      chooseDropdownOption("Environment", "No environment");
+      await waitFor(() => expect(detailsAlerts()).toEqual([choiceFailure, runFailure]));
+      expect(composerRows()).toEqual([expect.stringContaining(choiceFailure)]);
+      fireEvent.click(within(details()).getByRole("button", { name: "Run Test" }));
+      await waitFor(() => expect(detailsAlerts()).toEqual([runFailure]));
+      expect(composerRows()).toEqual([]);
+    });
+
     it("keeps a thread's applied choice across a switch to another thread and back", async () => {
       const setCodexThreadEnvironment = vi.fn(async () => ({
         backend: "codex" as const,
