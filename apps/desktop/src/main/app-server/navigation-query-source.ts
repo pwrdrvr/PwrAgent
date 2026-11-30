@@ -1281,7 +1281,7 @@ async function buildLocalNavigationQueryIndex(params: {
     ...projects,
     threads: registry.withNavigationSubAgentActivity(threads),
     inputRequestThreadKeys: registry.getNavigationInputRequestThreadKeys(),
-    ...registry.getNavigationPendingRequestThreadKeysByKind(),
+    ...registry.getNavigationPendingRequestThreadKeysByKind?.(),
     openQuestionThreadKeys: getLocalOpenQuestionThreadKeys(),
     evaluatedAt: Date.now(),
     coverage,
@@ -1567,7 +1567,7 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
       return { ...directories, threads: applySidebarStackRows(registry, backend, threads), coverage,
         evaluatedAt: Date.now(),
         inputRequestThreadKeys: registry.getNavigationInputRequestThreadKeys(),
-        ...registry.getNavigationPendingRequestThreadKeysByKind(),
+        ...registry.getNavigationPendingRequestThreadKeysByKind?.(),
         openQuestionThreadKeys: getLocalOpenQuestionThreadKeys() };
     }),
     releaseSeedJoin: () => { seedJoin = undefined; },
@@ -1605,7 +1605,9 @@ function liveOwnerIndex(registry: DesktopBackendRegistry, backend: AppServerBack
       (bytes) => { directoryBytes = bytes; }),
       threads, overlay, true),
     inputKeys: () => registry.getNavigationInputRequestThreadKeys(),
-    requestKindKeys: () => registry.getNavigationPendingRequestThreadKeysByKind(),
+    ...(registry.getNavigationPendingRequestThreadKeysByKind
+      ? { requestKindKeys: () => registry.getNavigationPendingRequestThreadKeysByKind() }
+      : {}),
     openQuestionKeys: () => getLocalOpenQuestionThreadKeys(),
     notify: () => {
       void registry.publishLocalEvent?.({ backend: backend === "all" ? "codex" : backend, notification: {

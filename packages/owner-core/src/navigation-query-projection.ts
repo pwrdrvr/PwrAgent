@@ -331,26 +331,26 @@ export function createNavigationQuerySnapshot(index: NavigationQueryIndex, onWor
     ...("evaluatedAt" in index ? { evaluatedAt } : {}),
   };
   const earlierKeys = prior ? previous?.inputRequestThreadKeys : owned ? owner?.inputRequestThreadKeys : undefined;
-  if (setsEqual(inputRequestThreadKeys, earlierKeys)) {
-    if (earlierKeys) copy.inputRequestThreadKeys = earlierKeys;
+  if (earlierKeys && inputRequestThreadKeys && setsEqual(inputRequestThreadKeys, earlierKeys)) {
+    copy.inputRequestThreadKeys = earlierKeys;
   } else if (inputRequestThreadKeys) {
     copy.inputRequestThreadKeys = detachSnapshotKeys(inputRequestThreadKeys);
   }
   const earlierApprovalKeys = prior ? previous?.approvalRequestThreadKeys : owned ? owner?.approvalRequestThreadKeys : undefined;
-  if (setsEqual(approvalRequestThreadKeys, earlierApprovalKeys)) {
-    if (earlierApprovalKeys) copy.approvalRequestThreadKeys = earlierApprovalKeys;
+  if (earlierApprovalKeys && approvalRequestThreadKeys && setsEqual(approvalRequestThreadKeys, earlierApprovalKeys)) {
+    copy.approvalRequestThreadKeys = earlierApprovalKeys;
   } else if (approvalRequestThreadKeys) {
     copy.approvalRequestThreadKeys = detachSnapshotKeys(approvalRequestThreadKeys);
   }
   const earlierUserInputKeys = prior ? previous?.userInputRequestThreadKeys : owned ? owner?.userInputRequestThreadKeys : undefined;
-  if (setsEqual(userInputRequestThreadKeys, earlierUserInputKeys)) {
-    if (earlierUserInputKeys) copy.userInputRequestThreadKeys = earlierUserInputKeys;
+  if (earlierUserInputKeys && userInputRequestThreadKeys && setsEqual(userInputRequestThreadKeys, earlierUserInputKeys)) {
+    copy.userInputRequestThreadKeys = earlierUserInputKeys;
   } else if (userInputRequestThreadKeys) {
     copy.userInputRequestThreadKeys = detachSnapshotKeys(userInputRequestThreadKeys);
   }
   const earlierQuestionKeys = prior ? previous?.openQuestionThreadKeys : owned ? owner?.openQuestionThreadKeys : undefined;
-  if (setsEqual(openQuestionThreadKeys, earlierQuestionKeys)) {
-    if (earlierQuestionKeys) copy.openQuestionThreadKeys = earlierQuestionKeys;
+  if (earlierQuestionKeys && openQuestionThreadKeys && setsEqual(openQuestionThreadKeys, earlierQuestionKeys)) {
+    copy.openQuestionThreadKeys = earlierQuestionKeys;
   } else if (openQuestionThreadKeys) {
     copy.openQuestionThreadKeys = detachSnapshotKeys(openQuestionThreadKeys);
   }
