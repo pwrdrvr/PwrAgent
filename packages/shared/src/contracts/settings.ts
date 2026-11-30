@@ -1532,6 +1532,9 @@ export type ManagedCodexTrackLookup = ManagedCodexTrackTags & {
   observedAt: number;
 };
 
+/** Which context window PwrAgent launches Claude models with. */
+export type ClaudeContextWindowSetting = "1m" | "standard";
+
 export type DesktopSettingsSnapshot = {
   fetchedAt: number;
   configPath: string;
@@ -1834,6 +1837,12 @@ export type DesktopSettingsSnapshot = {
      */
     openaiDecisions?: DesktopOpenAIDecisionsSettingsSnapshot;
     audioTranscriptionEnabled?: DesktopSettingsValue<boolean>;
+    /**
+     * `[models.claude] context_window`: `1m` keeps Claude Code's default
+     * (each model's 1M window when it has one); `standard` launches Claude
+     * Code with `CLAUDE_CODE_DISABLE_1M_CONTEXT`. Absent on older owners.
+     */
+    claudeContextWindow?: DesktopSettingsValue<ClaudeContextWindowSetting>;
     /** Credential presence only. The API key stays in the owner process. */
     audioTranscriptionApiKey?: DesktopSettingsSecretState;
     codex: {
@@ -2245,6 +2254,7 @@ export type DesktopSettingsConfigPatch = {
     /** Replaces the OpenAI Decisions account ids. Omit a field to clear it. */
     openaiDecisions?: DesktopOpenAIDecisionsSettings;
     audioTranscriptionEnabled?: boolean;
+    claudeContextWindow?: ClaudeContextWindowSetting;
     codex?: {
       path?: string;
       profile?: string;

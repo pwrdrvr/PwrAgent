@@ -1179,6 +1179,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
       ? inspectClaudeInstallation
       : async () => ({ authStatus: "unknown" }),
     resolveEnv: async () => await settingsService?.resolveTerminalSpawnEnvAsync() ?? process.env,
+    readContextWindow: () => options?.configStore?.read("models")?.claude?.contextWindow,
     openExternal: async (url) => { await getOwnerHostServices().links.openExternal(url); },
     // A chunk's __dirname is its own folder; this module is bundled into
     // the main entry, beside the worker.
@@ -1370,6 +1371,23 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         notification: { method: "backend/providerStatus/updated", params: { backend: "codex" } },
       }).catch((error) => {
         backendRegistryLog.warn("Codex rate-limit expiry broadcast failed", {
+          error: error instanceof Error ? error.message : String(error),
+        });
+      });
+    }));
+  });
+  initialize.push(() => {
+    const store = options?.configStore;
+    if (!store) return;
+    // Claude Code lists other model variants under the other window, so a
+    // change re-reads its catalog. Running threads keep the window they have.
+    let contextWindow = store.read("models")?.claude?.contextWindow;
+    ports.unsubscribers.push(store.subscribe(["models"], () => {
+      const next = store.read("models")?.claude?.contextWindow;
+      if (next === contextWindow) return;
+      contextWindow = next;
+      void claudeBackend.contextWindowChanged().catch((error: unknown) => {
+        backendRegistryLog.warn("Claude model catalog refresh after a context window change failed", {
           error: error instanceof Error ? error.message : String(error),
         });
       });

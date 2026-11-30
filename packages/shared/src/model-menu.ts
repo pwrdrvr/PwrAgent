@@ -70,6 +70,25 @@ export function splitModelMenuOptions<T extends ModelMenuEntry>(
   return { primary, other };
 }
 
+const CONTEXT_SUFFIX = /\[1m\]$/i;
+
+/**
+ * The option a saved model id selects: the same id, else the same model
+ * across a `[1m]` context suffix. Claude's picker shows each model once,
+ * running `X[1m]` or `X` by the Context window setting, so a thread saved on
+ * the other variant still finds its row, its name and its effort levels.
+ */
+export function findModelOption<T extends { id: string }>(
+  options: readonly T[],
+  id: string | undefined,
+): T | undefined {
+  if (!id) return undefined;
+  const exact = options.find((option) => option.id === id);
+  if (exact) return exact;
+  const model = id.replace(CONTEXT_SUFFIX, "").toLowerCase();
+  return options.find((option) => option.id.replace(CONTEXT_SUFFIX, "").toLowerCase() === model);
+}
+
 /** What a picker calls its Other entry. Claude's own menu says "Other Models". */
 export function modelMenuOtherLabel(kind: string | undefined): string {
   return kind === "claude" ? "Other Models" : "Other";

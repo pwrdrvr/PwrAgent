@@ -1,4 +1,8 @@
 import { spawn, type ChildProcess } from "node:child_process";
+import { mkdtempSync } from "node:fs";
+import { readFile, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import type { query, McpServerStatus, ModelInfo, Options, Query, SDKUserMessage, SlashCommand } from "@anthropic-ai/claude-agent-sdk";
 import type { ClaudeSkillEvidence } from "./claude-skills";
 import { loadClaudeAgentSdk } from "./claude-sdk";
@@ -32,6 +36,79 @@ export function claudeHarnessOptions(
   };
 }
 
+/**
+ * What Claude Code's start-up model fetch (its "bootstrap") did, read from
+ * its debug log. For a gateway sign-in that fetch is the gateway's
+ * `GET /v1/models`; for a claude.ai sign-in it is Anthropic's bootstrap.
+ * `changed` means Claude Code stored a new model list, which only a fresh
+ * initialize reports. `none` means it wrote no bootstrap line at all.
+ */
+export type ClaudeBootstrapOutcome = "changed" | "unchanged" | "failed" | "skipped" | "pending" | "none";
+
+const BOOTSTRAP_LINE = /\[(?:Bootstrap|gatewayDiscovery)\]/;
+
+/**
+ * Classify Claude Code's debug log. The strings are Claude Code 2.1.330's;
+ * a later version that words them differently reads as `pending` or `none`,
+ * and discovery then keeps the list it already has.
+ */
+export function claudeBootstrapOutcome(log: string): ClaudeBootstrapOutcome {
+  const lines = log.split(/\r?\n/).filter((line) => line.includes("[Bootstrap]"));
+  // A base-URL gateway's discovery writes its own cache beside the bootstrap's.
+  if (/\[Bootstrap\] Cache updated|\[gatewayDiscovery\] cached /.test(log)) return "changed";
+  if (lines.length === 0) return "none";
+  if (lines.some((line) => /Cache unchanged/.test(line))) return "unchanged";
+  if (lines.some((line) => /fetch failed|Fetch failed|failed validation/.test(line))) return "failed";
+  if (lines.some((line) => /\[Bootstrap\] (?:Skipped|No auth available|Discarding)/.test(line))) return "skipped";
+  return "pending";
+}
+
+/** Claude Code's bootstrap and gateway-discovery lines, without their timestamps. */
+export function claudeBootstrapLogLines(log: string): string[] {
+  return log.split(/\r?\n/)
+    .filter((line) => BOOTSTRAP_LINE.test(line))
+    .map((line) => line.replace(/^\S+\s+\[[A-Z]+\]\s+/, "").slice(0, 300))
+    .slice(0, 40);
+}
+
+async function readText(file: string): Promise<string> {
+  try {
+    return await readFile(file, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Wait for Claude Code's start-up model fetch to settle. It runs a moment
+ * after initialize and gives up on the gateway after 5 seconds; a CLI that
+ * logs no bootstrap line soon is not waited on.
+ */
+async function waitForClaudeBootstrap(
+  debugFile: string,
+  options: { limitMs: number; quietMs: number; pollMs: number },
+  signal?: AbortSignal,
+): Promise<{ outcome: ClaudeBootstrapOutcome; log: string }> {
+  const start = Date.now();
+  for (;;) {
+    const log = await readText(debugFile);
+    const outcome = claudeBootstrapOutcome(log);
+    const waited = Date.now() - start;
+    if (outcome !== "pending" && outcome !== "none") return { outcome, log };
+    // A cancelled discovery has closed its session; there is nothing to re-read.
+    if (signal?.aborted) return { outcome, log };
+    if (outcome === "none" && waited >= options.quietMs) return { outcome, log };
+    if (waited >= options.limitMs) return { outcome, log };
+    await new Promise((resolve) => setTimeout(resolve, options.pollMs));
+  }
+}
+
+/** What PwrAgent knows about the sign-in a discovery runs under, for its log. */
+export type ClaudeDiscoveryContext = {
+  authMethod?: string;
+  gatewayUrl?: string;
+};
+
 /** Read initialization metadata without submitting a prompt or persisting a session. */
 export async function discoverClaudeModels(params: {
   executable: string;
@@ -39,17 +116,79 @@ export async function discoverClaudeModels(params: {
   cliVersion?: string;
   signal?: AbortSignal;
   query?: typeof query;
+  context?: ClaudeDiscoveryContext;
+  /** How long to wait for Claude Code's start-up model fetch. */
+  bootstrapWait?: { limitMs: number; quietMs: number; pollMs: number };
 }): Promise<BackendModelOption[]> {
-  const models = await readClaudeMetadata({
-    ...params,
-    // This catalog feeds every project. Project/local availableModels settings
-    // belong to actual turns and must not restrict the global model picker.
-    settingSources: ["user"],
-    read: (session) => session.supportedModels(),
-    timeoutMessage: "Claude model discovery timed out. Check the CLI and try again.",
+  const { env, context } = params;
+  const gatewayDiscovery = env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY;
+  // Claude Code reads the variable as a flag: only 1, true, yes and on turn it on.
+  const gatewayDiscoveryOn = ["1", "true", "yes", "on"].includes(gatewayDiscovery?.trim().toLowerCase() ?? "");
+  claudeModelLog.info("Claude model discovery started", {
+    cliVersion: params.cliVersion,
+    authMethod: context?.authMethod ?? "unknown",
+    ...(context?.gatewayUrl ? {
+      gatewayUrl: context.gatewayUrl,
+      // Claude Code, not PwrAgent, sends this request with its gateway token.
+      gatewayModelsRequest: gatewayDiscoveryOn
+        ? `GET ${context.gatewayUrl.replace(/\/+$/, "")}/v1/models?limit=1000`
+        : gatewayDiscovery === undefined
+          ? "off (CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY is not set)"
+          : `off (CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=${gatewayDiscovery})`,
+    } : {}),
+    gatewayModelDiscovery: gatewayDiscovery ?? "unset",
+    disable1mContext: env.CLAUDE_CODE_DISABLE_1M_CONTEXT ?? "unset",
   });
-  if (models.length === 0) throw new Error("Claude returned no available models.");
-  return claudeModelOptions(models, { source: "discovery", cliVersion: params.cliVersion });
+  // A private folder (0700) for Claude Code's debug log, removed below. It
+  // is made before the query starts, so a cancel cannot fall between them.
+  const debugDirectory = mkdtempSync(path.join(os.tmpdir(), "pwragent-claude-models-"));
+  const debugFile = path.join(debugDirectory, "claude-debug.log");
+  let bootstrap: { outcome: ClaudeBootstrapOutcome; log: string } = { outcome: "none", log: "" };
+  try {
+    const models = await readClaudeMetadata({
+      ...params,
+      // This catalog feeds every project. Project/local availableModels settings
+      // belong to actual turns and must not restrict the global model picker.
+      settingSources: ["user"],
+      debugFile,
+      read: async (session) => {
+        const initial = await session.supportedModels();
+        // A session that cannot initialize again has no newer list to give.
+        if (typeof session.reinitialize !== "function") return initial;
+        // supportedModels() answers from the list Claude Code stored last
+        // time. Its start-up fetch (the gateway's /v1/models) lands a moment
+        // later; when it stores a new list, ask again.
+        bootstrap = await waitForClaudeBootstrap(debugFile, params.bootstrapWait ?? {
+          limitMs: 6_500, quietMs: 2_500, pollMs: 150,
+        }, params.signal);
+        if (bootstrap.outcome !== "changed" || params.signal?.aborted) return initial;
+        const fresh = await session.reinitialize();
+        return fresh.models.length > 0 ? fresh.models : initial;
+      },
+      timeoutMessage: "Claude model discovery timed out. Check the CLI and try again.",
+      timeoutMs: 25_000,
+    });
+    if (models.length === 0) throw new Error("Claude returned no available models.");
+    return claudeModelOptions(models, { source: "discovery", cliVersion: params.cliVersion, bootstrap: bootstrap.outcome });
+  } catch (error) {
+    if (params.signal?.aborted) {
+      claudeModelLog.info("Claude model discovery cancelled", { bootstrap: bootstrap.outcome });
+      throw error;
+    }
+    claudeModelLog.warn("Claude model discovery failed", {
+      error: error instanceof Error ? error.message : String(error),
+      bootstrap: bootstrap.outcome,
+    });
+    throw error;
+  } finally {
+    const log = bootstrap.log || await readText(debugFile);
+    const lines = claudeBootstrapLogLines(log);
+    claudeModelLog.info("Claude Code start-up model fetch", {
+      outcome: bootstrap.outcome,
+      lines: lines.length > 0 ? lines : ["Claude Code logged no bootstrap lines."],
+    });
+    await rm(debugDirectory, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 /**
@@ -128,6 +267,8 @@ export async function readClaudeMetadata<T>(params: {
   timeoutMessage: string;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Claude Code writes its debug log here. */
+  debugFile?: string;
 }): Promise<T> {
   params.signal?.throwIfAborted();
   const startQuery = params.query ?? (await loadClaudeAgentSdk()).query;
@@ -165,6 +306,7 @@ export async function readClaudeMetadata<T>(params: {
         }),
         ...(params.cwd ? { cwd: params.cwd } : {}),
         ...(params.settingSources ? { settingSources: params.settingSources } : {}),
+        ...(params.debugFile ? { debugFile: params.debugFile } : {}),
         abortController: controller,
         persistSession: false,
         // Metadata reads need no tools, and MCP connections only when the
@@ -200,38 +342,82 @@ function familyVersion(model: ModelInfo): { family: string; version: number[] } 
   return match ? { family: match[1].toLowerCase(), version: match[2].split(".").map(Number) } : undefined;
 }
 
+const MODEL_ID = /^claude-([a-z]+)-(\d{1,3})(?:-(\d{1,3}))?(?:-\d{8})?(\[\d+[mk]\])?$/i;
+
+function contextSuffix(model: ModelInfo): string {
+  const context = /\[(\d+[mk])\]$/i.exec(model.value) ?? /\[(\d+[mk])\]$/i.exec(model.resolvedModel ?? "");
+  return context ? ` (${context[1].toUpperCase()} context)` : "";
+}
+
 function withResolvedVersion(model: ModelInfo): ModelInfo {
+  // A gateway's /v1/models may give no display name, so Claude Code shows
+  // the raw id ("claude-opus-4-7"). Name it the way Claude names its models.
+  const raw = MODEL_ID.exec(model.displayName.trim());
+  if (raw) {
+    const family = raw[1][0].toUpperCase() + raw[1].slice(1).toLowerCase();
+    const version = raw[3] ? `${raw[2]}.${raw[3]}` : raw[2];
+    return { ...model, displayName: `${family} ${version}${contextSuffix(model)}` };
+  }
   // Some initialize handshakes return only generic display names even though
   // they resolve each alias to a versioned model. Keep the selectable alias and
   // any explicit/custom label; enrich only a bare family name we can identify.
-  const match = /^claude-([a-z]+)-(\d{1,3})(?:-(\d{1,3}))?(?:-\d{8})?(?:\[\d+[mk]\])?$/i
-    .exec(model.resolvedModel ?? model.value);
+  const match = MODEL_ID.exec(model.resolvedModel ?? model.value);
   if (!match || model.displayName.replace(/^Claude\s+/i, "").toLowerCase() !== match[1].toLowerCase()) return model;
   const version = match[3] ? `${match[2]}.${match[3]}` : match[2];
-  const context = /\[(\d+[mk])\]$/i.exec(model.value) ?? /\[(\d+[mk])\]$/i.exec(model.resolvedModel ?? "");
-  return { ...model, displayName: `${model.displayName} ${version}${context ? ` (${context[1].toUpperCase()} context)` : ""}` };
+  return { ...model, displayName: `${model.displayName} ${version}${contextSuffix(model)}` };
+}
+
+const ONE_MILLION = /\[1m\]$/i;
+
+/**
+ * Claude Code lists a model and its `[1m]` variant as two rows ("Sonnet 4.6"
+ * and "Sonnet 4.6 (1M context)", values `X` and `X[1m]`). PwrAgent shows the
+ * model once, where its standard row was, running the 1M variant: the window
+ * Claude Code itself defaults to for every model that has one. Operators who
+ * want the standard window choose it in Claude settings, which makes Claude
+ * Code drop the `[1m]` rows itself. Only that value pair merges; a row with
+ * its own name or id stays as it is.
+ */
+export function mergeClaudeContextVariants(catalog: ModelInfo[]): ModelInfo[] {
+  const byValue = new Map(catalog.map((model) => [model.value.toLowerCase(), model] as const));
+  const replacement = new Map<ModelInfo, ModelInfo>();
+  const dropped = new Set<ModelInfo>();
+  for (const variant of catalog) {
+    if (!ONE_MILLION.test(variant.value)) continue;
+    const standard = byValue.get(variant.value.replace(ONE_MILLION, "").toLowerCase());
+    if (!standard || standard === variant || replacement.has(standard)) continue;
+    replacement.set(standard, { ...variant, displayName: standard.displayName });
+    dropped.add(variant);
+  }
+  return catalog.filter((model) => !dropped.has(model)).map((model) => replacement.get(model) ?? model);
 }
 
 /** Preserve the CLI's order and aliases; only older versions move to the submenu. */
 export function claudeModelOptions(catalog: ModelInfo[], diagnostics?: {
   source: "discovery" | "session";
   cliVersion?: string;
+  bootstrap?: ClaudeBootstrapOutcome;
 }): BackendModelOption[] {
   if (diagnostics) {
-    // Aggregate metadata only: no model IDs, custom labels, paths, or account data.
+    // Model ids say which catalog Claude Code served (its built-in list or a
+    // gateway's). Display names can be a gateway's own text, so they stay out.
     claudeModelLog.info("Claude model catalog received", {
       source: diagnostics.source,
       cliVersion: diagnostics.cliVersion,
+      ...(diagnostics.bootstrap ? { bootstrap: diagnostics.bootstrap } : {}),
       modelCount: catalog.length,
+      modelIds: catalog.slice(0, 60).map((model) => model.value.slice(0, 120)),
       versionedNameCount: catalog.filter((model) => familyVersion(model)).length,
       resolvedGenericNameCount: catalog.filter((model) => withResolvedVersion(model) !== model).length,
     });
   }
   const defaultModel = catalog.find((model) => model.value === "default");
-  const models = catalog.filter((model) => model !== defaultModel
+  // Names resolve first, so a merged row takes its standard row's name
+  // without the variant's "(1M context)".
+  const models = mergeClaudeContextVariants(catalog.filter((model) => model !== defaultModel
     || !defaultModel.resolvedModel
     || !catalog.some((other) => other !== defaultModel && other.resolvedModel === defaultModel.resolvedModel))
-    .map(withResolvedVersion);
+    .map(withResolvedVersion));
   const newest = new Map<string, { model: ModelInfo; version: number[] }>();
   for (const model of models) {
     const parsed = familyVersion(model);

@@ -423,6 +423,11 @@ export type DesktopSettingsConfig = {
     decisionModels?: DesktopDecisionModelSettings;
     openaiDecisions?: DesktopOpenAIDecisionsSettings;
     audioTranscriptionEnabled?: boolean;
+    /** `[models.claude]`: how PwrAgent launches Claude Code. */
+    claude?: {
+      /** `context_window`: `1m` (Claude Code's default) or `standard`. */
+      contextWindow?: "1m" | "standard";
+    };
     codex?: {
       path?: string;
       profile?: string;
@@ -2219,6 +2224,10 @@ export function desktopSettingsPatchToEdits(
   if (patch.models?.audioTranscriptionEnabled !== undefined) {
     set(["models", "audio_transcription_enabled"], patch.models.audioTranscriptionEnabled);
   }
+  if (patch.models?.claudeContextWindow !== undefined) {
+    // `[models.claude] context_window`: a new key with no legacy shape.
+    set(["models", "claude", "context_window"], patch.models.claudeContextWindow);
+  }
   appendCodexSettingsEdits(patch.models?.codex, set, edits);
   if (patch.models?.providerDefaults !== undefined) {
     const providerDefaults = normalizeProviderModelDefaults(
@@ -2650,6 +2659,7 @@ function normalizeDesktopConfig(
   const line = tables["messaging.line"];
   const models = tables["models"];
   const codex = tables["models.codex"];
+  const claudeModels = tables["models.claude"];
   const codexAppServerRecycle = tables["models.codex.app_server_recycle"];
   const decision = tables["models.decision"];
   const openaiDecisions = tables["models.openai_decisions"];
@@ -3172,6 +3182,7 @@ function normalizeDesktopConfig(
         projectId: readString(openaiDecisions?.project_id),
       }),
       audioTranscriptionEnabled: readBoolean(models?.audio_transcription_enabled),
+      claude: readClaudeModelSettings(claudeModels),
       codex: {
         path: readString(codex?.path),
         profile: readString(codex?.profile),
@@ -3707,6 +3718,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
   const decisionModels = config.models?.decisionModels;
   const openaiDecisions = config.models?.openaiDecisions;
   const audioTranscriptionEnabled = config.models?.audioTranscriptionEnabled;
+  const claudeModelSettings = config.models?.claude;
   const hasHelperModels = Boolean(
     helperModels
     && (
@@ -3731,6 +3743,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
     || decisionModels
     || openaiDecisions
     || audioTranscriptionEnabled !== undefined
+    || (claudeModelSettings && hasDefinedValue(claudeModelSettings))
   ) {
     pruned.models = {
       ...(usageAccountGroups && Object.keys(usageAccountGroups).length > 0 ? { usageAccountGroups } : {}),
@@ -3752,6 +3765,7 @@ function pruneEmptyConfig(config: DesktopSettingsConfig): DesktopSettingsConfig 
           : {}
       ),
       ...(codex && hasDefinedValue(codex) ? { codex } : {}),
+      ...(claudeModelSettings && hasDefinedValue(claudeModelSettings) ? { claude: claudeModelSettings } : {}),
     };
   }
 
@@ -4668,6 +4682,13 @@ function readLogsViewerConfig(
     logs.levels = levels.filter(isDesktopLogsStoredLevel);
   }
   return hasDefinedValue(logs) ? logs : undefined;
+}
+
+function readClaudeModelSettings(
+  table: Record<string, TomlScalar> | undefined,
+): NonNullable<DesktopSettingsConfig["models"]>["claude"] {
+  const contextWindow = readString(table?.context_window);
+  return contextWindow === "1m" || contextWindow === "standard" ? { contextWindow } : {};
 }
 
 function readBoolean(value: TomlScalar | undefined): boolean | undefined {
