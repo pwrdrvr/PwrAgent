@@ -11,7 +11,6 @@ import type { TurnInputSource } from "@pwragent/owner-core/turn-input-source";
 import { LaunchpadCreationOperations, type LaunchpadCreationOperation } from "./launchpad-creation-operations";
 import type { LaunchpadCreationRequest, LaunchpadCreationResponse } from "@pwragent/shared/contracts/agent";
 import { listingDiagnostics } from "../diagnostics/listing-diagnostics";
-import { joinConcurrent } from "../../shared/concurrent-work";
 import { getOwnerHostServices } from "../owner-host";
 import { beginUpdateBlockingWork } from "../app-update-admission";
 import { assertOwnerCodexModelSelection } from "../owner-runtime-policy";
@@ -1511,13 +1510,13 @@ export class ThreadDirectoryService {
         request = { ...request, launchpad: draft };
       }
     }
-    const prepare = async (operation?: LaunchpadCreationOperation) => {
+    const prepare = (operation?: LaunchpadCreationOperation) => listingDiagnostics.trace("workflow", { query: "first-send" }, async () => {
       const proxyLaunchpad = proxyDraft && await this.admitProxyLaunchpad(proxyDraft, request.collaborationMode?.settings?.model);
       operation?.check();
       const input = await options?.resolveInput?.();
       operation?.check();
       return await this.runMaterializeDirectoryLaunchpad(input ? { ...request, input } : request, options, operation, proxyLaunchpad);
-    };
+    });
     if (!request.operationId) return await prepare();
     return await this.launchpadCreationOperations.run(request, options?.sourceInstanceId, async (operation) => {
       try {
@@ -1560,7 +1559,7 @@ export class ThreadDirectoryService {
   ): Promise<MaterializeDirectoryLaunchpadResponse> {
     operation?.check();
     const materialize = (request: MaterializeDirectoryLaunchpadRequest) =>
-      listingDiagnostics.trace("workflow", { query: "first-send" }, () => this.materializeLaunchpadDraftPrepared(request, options, operation, proxyLaunchpad));
+      this.materializeLaunchpadDraftPrepared(request, options, operation, proxyLaunchpad);
     if (!request.releaseLaunchpadOnSubmit || options?.sourceInstanceId) {
       return await materialize(request);
     }
@@ -1576,10 +1575,7 @@ export class ThreadDirectoryService {
     // Release the draft before the slow part (worktree, environment setup,
     // thread start) so the operator can compose the next thread in this
     // directory while this one starts.
-    await this.resetLaunchpadDraft(launchpad);
-    const released = await this.context.stores.launchpads.getDirectoryLaunchpad({
-      directoryKey: launchpad.directoryKey,
-    });
+    const released = await listingDiagnostics.trace("workflow", { query: "release-draft" }, () => this.resetLaunchpadDraft(launchpad));
     try {
       return await materialize({ ...request, launchpad });
     } catch (error) {
@@ -1588,7 +1584,8 @@ export class ThreadDirectoryService {
       const current = await this.context.stores.launchpads.getDirectoryLaunchpad({
         directoryKey: launchpad.directoryKey,
       });
-      if (JSON.stringify(current) === JSON.stringify(released)) {
+      if (JSON.stringify(current && projectNavigationLaunchpadProviderSettings(current))
+        === JSON.stringify(released && projectNavigationLaunchpadProviderSettings(released))) {
         await this.context.stores.launchpads.upsertDirectoryLaunchpad(launchpad);
       }
       throw error;
@@ -1597,10 +1594,10 @@ export class ThreadDirectoryService {
 
   private async resetLaunchpadDraft(
     launchpad: NavigationLaunchpadDraft,
-  ): Promise<void> {
-    await resetLaunchpadAfterMaterialize({
+  ): Promise<NavigationLaunchpadDraft | undefined> {
+    return await resetLaunchpadAfterMaterialize({
       defaultPrAutoDispatchEnabled: this.host().resolveDefaultPrAutoDispatchEnabledFn(),
-      defaults: await this.resolveLaunchpadDefaults(
+      resolveDefaults: async () => this.resolveLaunchpadDefaults(
         await this.context.stores.launchpads.getLaunchpadDefaults(),
         launchpad.backend,
       ),
@@ -1647,7 +1644,13 @@ export class ThreadDirectoryService {
     }
     const draft = sourceInstanceId && !request.launchpad ? projectFederatedLaunchpad(stored) : stored;
     const projectedDraft = await this.resolveLaunchpadProviderModel(projectNavigationLaunchpadProviderSettings(draft));
-    await this.host().admitNewThreadModelSettings(projectedDraft.backend, projectedDraft);
+    // A plain checkout reaches startThread without creating a workspace or
+    // running setup. That boundary admits the model; side-effecting starts
+    // also check before preparation, and peers check before owner defaults.
+    if (sourceInstanceId || projectedDraft.workMode === "worktree" || !projectedDraft.directoryPath
+      || projectedDraft.directoryKind === "workspace" || projectedDraft.codexEnvironmentId || request.codexEnvironmentSelector) {
+      await this.host().admitNewThreadModelSettings(projectedDraft.backend, projectedDraft);
+    }
     return sourceInstanceId ? await this.resolveRemoteLaunchpadModelSettings(draft) : projectedDraft;
   }
 
@@ -1673,13 +1676,9 @@ export class ThreadDirectoryService {
       throw new Error("Scheduled time must be a finite Unix timestamp.");
     }
     const selector = request.codexEnvironmentSelector?.trim();
-    const environmentOptionsRead = launchpad.codexEnvironmentId || selector
-      ? listCodexEnvironmentOptions(launchpad.directoryPath)
-      : Promise.resolve([]);
-    const [codexEnvironmentOptions] = await joinConcurrent([
-      environmentOptionsRead,
-      this.host().getBackendLaunchpadOptions(launchpad.backend, "thread-start-defaults"),
-    ]);
+    const codexEnvironmentOptions = launchpad.codexEnvironmentId || selector
+      ? await listCodexEnvironmentOptions(launchpad.directoryPath)
+      : [];
     if (selector) {
       // An agent names an environment by id or name; only this machine has
       // the project's config to resolve it. Refuse before any workspace work.

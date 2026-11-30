@@ -254,7 +254,7 @@ import { formatBackendLabel } from "../../lib/backend-label";
 import type { ComposerConfigurationPreview } from "../../lib/useComposerConfigurationPreview";
 import type { DesktopApi } from "../../lib/desktop-api";
 import type { ThreadProviderCommand } from "../../lib/useThreadSkills";
-import { LaunchpadSkillProfilePersistenceError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
+import { LaunchpadFirstTurnError, LaunchpadStartupCancelledError } from "../../lib/launchpad-creation-client";
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
 import { prefersClaudeCodeReview, resolveReviewRunMode } from "../../lib/review-run-mode";
 import { ReviewAutoFixSwitch } from "./ReviewAutoFixSwitch";
@@ -7657,7 +7657,7 @@ function useComposerController(props: ComposerProps) {
         props.onPendingStatusChange?.(undefined);
         restoreQueuedTurnIfClaimed(options?.queued, options?.queueClaimed);
         releaseQueuedTurnScopeLockIfClaimed(options?.queued, options?.queueClaimed);
-        if (!(error instanceof LaunchpadSkillProfilePersistenceError)) {
+        if (!(error instanceof LaunchpadFirstTurnError)) {
           setSendError(error instanceof Error ? error.message : String(error));
         }
       } finally {
@@ -9418,7 +9418,7 @@ function useComposerController(props: ComposerProps) {
       } else {
         draftStore.pushDraft(submittedScopeKey, submittedSnapshot);
       }
-      if (!(error instanceof LaunchpadSkillProfilePersistenceError)) {
+      if (!(error instanceof LaunchpadFirstTurnError)) {
         setSendError(error instanceof Error ? error.message : String(error));
       }
     } finally {
@@ -10515,7 +10515,7 @@ function useComposerController(props: ComposerProps) {
         props.onPendingStatusChange?.(undefined);
         if (!launchpadMaterializingRef.current
           && !(error instanceof LaunchpadStartupCancelledError)
-          && !(error instanceof LaunchpadSkillProfilePersistenceError)) {
+          && !(error instanceof LaunchpadFirstTurnError)) {
           setSendError(error instanceof Error ? error.message : String(error));
         }
       } finally {

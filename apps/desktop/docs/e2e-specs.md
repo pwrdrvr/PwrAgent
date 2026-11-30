@@ -9,8 +9,9 @@ Import `test` from `e2e/fixtures/electron-test` in desktop specs. Its automatic
 fixture attaches the main process's existing listing and Git timing snapshots
 only for failed attempts, including timeouts. `launchElectronApp` captures them
 before explicit close calls, while the app is still reachable. Passing attempts
-discard those in-memory copies. The bridge requires `PWRAGENT_E2E=1`, a replay
-fixture, and an unpackaged app.
+discard those in-memory copies. Replay controls require `PWRAGENT_E2E=1`, a replay
+fixture, and an unpackaged app. The clean-install benchmark can enable just the
+read-only timing bridge on an unpackaged app with `PWRAGENT_E2E_MAIN_PROCESS_TIMING=1`.
 
 ## E2E Locator Hygiene Around Global Chrome
 

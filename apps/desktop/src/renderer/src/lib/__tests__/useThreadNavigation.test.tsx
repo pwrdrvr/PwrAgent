@@ -7268,7 +7268,9 @@ describe("useThreadNavigation", () => {
       },
     }));
 
+    const markThreadSeen = vi.fn().mockResolvedValue(undefined);
     const desktopApi: DesktopApi = {
+      markThreadSeen,
       readPopulation,
       materializeDirectoryLaunchpad,
       onAgentEvent: () => () => undefined,
@@ -7285,10 +7287,10 @@ describe("useThreadNavigation", () => {
 
     await act(async () => {
       const launch = result.current.materializeDirectoryLaunchpad(directoryKey, input);
-      if (profileWriteFailed) await expect(launch).rejects.toThrow(message);
-      else await launch;
+      await expect(launch).rejects.toThrow(message);
     });
 
+    expect(markThreadSeen).not.toHaveBeenCalledWith(expect.objectContaining({ threadId }));
     expect(result.current.selectedThread?.id).toBe(threadId);
     expect(result.current.selectedThread?.optimisticUserMessage).toBeUndefined();
     if (profileWriteFailed) {

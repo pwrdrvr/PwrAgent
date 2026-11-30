@@ -36,6 +36,42 @@ describe("launchpad creation operations", () => {
     expect(operations.manage({ operationId: request.operationId, action: "cancel" }, "viewer").cancellationAccepted).toBe(false);
   });
 
+  it.each(["accept", "refuse", "cancel"] as const)(
+    "exposes one terminal result for duplicate submits when the backend will %s",
+    async (outcome) => {
+      const operations = new LaunchpadCreationOperations();
+      const ready = Promise.withResolvers<void>();
+      const backend = Promise.withResolvers<void>();
+      const dispatch = vi.fn(() => backend.promise);
+      const work = vi.fn(async (operation: LaunchpadCreationOperation) => {
+        await ready.promise;
+        operation.commit();
+        await dispatch();
+        return { ...result, turnId: "accepted" };
+      });
+      const first = operations.run(request, undefined, work);
+      const duplicate = operations.run(request, undefined, work);
+      const settled = Promise.allSettled([first, duplicate]);
+      const status = () => operations.manage({ operationId: request.operationId, action: "read" }).operation;
+      expect(status()?.result).toBeUndefined();
+      if (outcome === "cancel") operations.manage({ operationId: request.operationId, action: "cancel" });
+      ready.resolve();
+      await Promise.resolve();
+      if (outcome !== "cancel") {
+        expect(status()).toMatchObject({ phase: "dispatching", cancellable: false });
+        expect(status()?.result).toBeUndefined();
+      }
+      if (outcome === "refuse") backend.reject(new Error("provider refused"));
+      else backend.resolve();
+      const results = await settled;
+      expect(work).toHaveBeenCalledOnce();
+      expect(dispatch).toHaveBeenCalledTimes(outcome === "cancel" ? 0 : 1);
+      expect(results[0]).toEqual(results[1]);
+      expect(status()?.phase).toBe({ accept: "completed", refuse: "failed", cancel: "cancelled" }[outcome]);
+      expect(status()?.result?.turnId).toBe(outcome === "accept" ? "accepted" : undefined);
+    },
+  );
+
   it("cancels before the dispatch gate but refuses cancellation after it", async () => {
     const operations = new LaunchpadCreationOperations();
     let release!: () => void;
