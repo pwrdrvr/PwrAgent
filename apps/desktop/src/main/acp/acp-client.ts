@@ -627,6 +627,8 @@ export class AcpAgentClient {
    * wait for it instead of replaying the transcript a second time.
    */
   private readonly sessionLoadsInFlight = new Map<string, Promise<unknown>>();
+  /** Counts closes and deletes per session, so a waiter can tell one happened. */
+  private readonly sessionCloseGenerations = new Map<string, number>();
   /**
    * Helper sessions that session/load cannot rebuild as they were created:
    * session/new carried an agent profile in `_meta`, or no MCP servers, and
@@ -1496,6 +1498,7 @@ export class AcpAgentClient {
   }
 
   private forgetSessionActivity(sessionId: string, retainMcpGrants: boolean): void {
+    this.sessionCloseGenerations.set(sessionId, (this.sessionCloseGenerations.get(sessionId) ?? 0) + 1);
     this.sessionLastActivityAt.delete(sessionId);
     this.sessionContextFill.delete(sessionId);
     this.idleClosedSessions.delete(sessionId);
@@ -2271,7 +2274,13 @@ export class AcpAgentClient {
     this.rememberSessionIds(storedMetadata);
     // A forced reload keeps the session marked loaded while its replay fills
     // a fresh normalizer, so the fast path below must not read it mid-load.
+    const closeGeneration = this.sessionCloseGenerations.get(metadata.sessionId);
     await this.waitForSessionLoad(metadata.sessionId);
+    // Closed or deleted while this waited: show what is held, without
+    // loading the session again.
+    if (this.sessionCloseGenerations.get(metadata.sessionId) !== closeGeneration) {
+      return this.replayForSessionMetadata(storedMetadata);
+    }
     // Showing an idle-closed session needs no reload; the next request
     // reloads it.
     if (
@@ -2430,10 +2439,18 @@ export class AcpAgentClient {
       ...(storedDigest ? { agentInstructionsDigest: storedDigest } : {}),
     };
     const inFlight = this.sessionLoadsInFlight.get(metadata.sessionId);
-    if (inFlight) {
+    // A suppressed reload of an idle-closed session joins its reopen below,
+    // which also notices a delete made meanwhile.
+    if (
+      inFlight
+      && (options.suppressTranscriptReplay === false || !this.idleClosedSessions.has(metadata.sessionId))
+    ) {
       // A second session/load would replay the transcript into the same
       // normalizer again. Wait for the first, then decide against its result.
+      const closeGeneration = this.sessionCloseGenerations.get(metadata.sessionId);
       await inFlight.catch(() => undefined);
+      // Closed or deleted while this waited: loading it again would revive it.
+      if (this.sessionCloseGenerations.get(metadata.sessionId) !== closeGeneration) return undefined;
       return await this.ensureSessionOperation(metadata, options, control);
     }
     if (this.idleClosedSessions.has(metadata.sessionId)) {
@@ -2447,11 +2464,9 @@ export class AcpAgentClient {
             if (!this.idleClosedSessions.has(metadata.sessionId)) {
               // Another reopen finished while local history was read, and the
               // overlay has set its normalizer aside. Replay into this one, as
-              // a reopen does after waiting on a suppressed one. A session
-              // closed or deleted meanwhile is no longer loaded: leave it so.
-              if (this.isSessionLoaded(hydratedMetadata)) {
-                await this.loadSessionFromAgent(hydratedMetadata, options);
-              }
+              // a reopen does after waiting on a suppressed one. (A close or
+              // delete meanwhile already ended the overlay.)
+              await this.loadSessionFromAgent(hydratedMetadata, options);
               return;
             }
             await this.reopenIdleClosedSession(metadata.sessionId, {
@@ -2511,8 +2526,9 @@ export class AcpAgentClient {
       hydratedMetadata: AcpSessionMetadata,
       replay: { transcriptReplayRequired: boolean },
     ) => Promise<T>,
-  ): Promise<T> {
+  ): Promise<T | undefined> {
     const historyStartedAt = performance.now();
+    const closeGeneration = this.sessionCloseGenerations.get(metadata.sessionId);
     const localHistory = await this.hydrateSessionFromHistory(metadata);
     const historyMs = Math.round(performance.now() - historyStartedAt);
     if (historyMs >= SLOW_LOCAL_HISTORY_MS) {
@@ -2524,6 +2540,11 @@ export class AcpAgentClient {
         sessionId: metadata.sessionId,
         elapsedMs: historyMs,
       });
+    }
+    // Closed or deleted while local history was read: keep showing it, but
+    // do not load the session into the agent again.
+    if (this.sessionCloseGenerations.get(metadata.sessionId) !== closeGeneration) {
+      return undefined;
     }
     const fallbackNormalizer = this.normalizers.get(metadata.sessionId);
     const hydratedMetadata =

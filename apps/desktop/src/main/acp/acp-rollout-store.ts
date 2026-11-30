@@ -164,14 +164,11 @@ export class AcpRolloutStore {
     if (cached) {
       return [...cached];
     }
-    // Read only the bytes the stat saw: an append made meanwhile is a later
-    // version, which the next read picks up because the stat no longer
-    // matches the cache.
+    // Read only the bytes the stat saw, and cache them under that stat: an
+    // append made meanwhile changes the file's stat, so the next read or
+    // write finds the cache stale.
     const records = await readRolloutRecordsAsync(rolloutPath, stat.size, params.backendId);
-    const after = statRolloutFile(rolloutPath);
-    if (after && sameRolloutStat(after, stat)) {
-      this.setCachedRecords(rolloutPath, { ...stat, records });
-    }
+    this.setCachedRecords(rolloutPath, { ...stat, records });
     return [...records];
   }
 
