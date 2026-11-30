@@ -898,6 +898,7 @@ import {
   shouldBackfillCodexDirectoryRelationships,
   shouldEnrichThreadDirectories,
   threadOrchestrationFailure,
+  withDirectTurnStart,
 } from "./backend-registry-runtime-helpers";
 import { executionModeSettings } from "./execution-mode-settings";
 import {
@@ -13366,7 +13367,7 @@ export class DesktopBackendRegistry {
     this.assertThreadOwnership();
     await this.assertThreadCodexInferenceAvailable(params);
     await this.threadModelSettings.assertRequestedThreadModelAvailable(params);
-    const result = await this.startTurnNow({ ...params, turnInputSource });
+    const result = await this.startDirectTurn({ ...params, turnInputSource });
     await this.publishIncomingWork({ ...params, threadId: result.threadId }, result.turnId);
     return result;
   }
@@ -13392,6 +13393,10 @@ export class DesktopBackendRegistry {
     }).catch((error) => {
       backendRegistryLog.warn("Could not publish incoming thread work", { error: String(error) });
     });
+  }
+
+  private async startDirectTurn(params: Parameters<DesktopBackendRegistry["startTurnNow"]>[0]): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }> {
+    return await withDirectTurnStart(this.threadTurnQueue, params, () => this.startTurnNow(params));
   }
 
   private async startTurnNow(params: {
@@ -15183,7 +15188,7 @@ export class DesktopBackendRegistry {
       wakeArchivedCheckout: true,
     });
     try {
-      return await this.startTurnNow({
+      return await this.startDirectTurn({
         backend: params.backend,
         threadId: params.threadId,
         input: prepared.input,
@@ -15387,7 +15392,7 @@ export class DesktopBackendRegistry {
       if (isBusy()) {
         throw new Error("Cannot compact a thread while another operation is running");
       }
-      const started = await this.startTurnNow({
+      const started = await this.startDirectTurn({
         backend: "claude",
         threadId: params.threadId,
         input: [{ type: "text", text: "/compact" }],
@@ -17228,13 +17233,7 @@ export class DesktopBackendRegistry {
     )) {
       return true;
     }
-    const prefix = `${backend}:${threadId}:`;
-    for (const key of this.context.turnState.registeredTurnKeys()) {
-      if (key.startsWith(prefix)) {
-        return true;
-      }
-    }
-    return false;
+    return this.context.turnState.hasRegisteredTurnForThread({ backend, threadId });
   }
 
   private threadHasActiveCodexReviewTurn(threadId: string): boolean {
@@ -25410,6 +25409,11 @@ export class DesktopBackendRegistry {
     // Register before observers can unregister the turn, and before any
     // await so a shutdown starting mid-delivery can still drain it.
     if (terminalDelivery) this.pendingTerminalEmits.add(terminalDelivery.promise);
+    // Activity can retire before terminal observers apply the failure hold.
+    // Keep already scheduled drains and idle notifications behind that hold.
+    const resumeDispatchAfterFailure = notification.method === "turn/failed" && event.federationTarget?.scope !== "remote"
+      ? this.threadTurnQueue.suspendDispatch({ backend: event.backend, threadId: notification.params.threadId })
+      : undefined;
     const ownedStartDelivery = !codexStartDelivery && event.backend === "codex" && notification.method === "turn/started"
       ? this.context.turnState.beginStartDelivery(notification.params.threadId, turnIdFromStartedNotification(notification as Extract<AppServerNotification, { method: "turn/started" }>))
       : undefined;
@@ -25461,6 +25465,7 @@ export class DesktopBackendRegistry {
         : this.emitWithOrderedReviewResult(event, codexStatusSequence, codexStartDelivery);
       return await emitted;
     } finally {
+      resumeDispatchAfterFailure?.();
       if (terminalDelivery) {
         this.pendingTerminalEmits.delete(terminalDelivery.promise);
         terminalDelivery.resolve();
