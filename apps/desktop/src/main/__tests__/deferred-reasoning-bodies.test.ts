@@ -11,6 +11,7 @@ import {
 import {
   materializeFederationThreadRead,
   projectFederationThreadRead,
+  type FederationThreadReadResponse,
 } from "../federation/federation-thread-read";
 import {
   resetDesktopOverlayStoreForTests,
@@ -85,7 +86,30 @@ function buildStubCodexClient(overrides: Record<string, unknown> = {}) {
   };
 }
 
+function stableWireSize(wireFrame: FederationThreadReadResponse): number {
+  return Buffer.byteLength(JSON.stringify({
+    ...wireFrame,
+    fetchedAt: undefined,
+    readDurationMs: undefined,
+  }), "utf8");
+}
+
 describe("deferred reasoning body loading over local IPC and Federation", () => {
+  it.each([
+    { field: "readDurationMs", timing: { readDurationMs: 12 } },
+    { field: "fetchedAt", timing: { fetchedAt: 1_000 } },
+  ])("keeps the wire size stable when $field gains a digit", ({ timing }) => {
+    const wireFrame = projectFederationThreadRead({
+      backend: "codex",
+      threadId: "thread-codex-1",
+      replay: buildReplay([]),
+      fetchedAt: 999,
+      readDurationMs: 3,
+    });
+
+    expect(stableWireSize({ ...wireFrame, ...timing })).toBe(stableWireSize(wireFrame));
+  });
+
   it("defers Codex reasoning on Federation transcript reads and hydrates via single-turn readThreadTurn without full-thread reads", async () => {
     const store = new SqliteOverlayStore(db);
     setDesktopOverlayStoreForTests(store);
@@ -136,7 +160,7 @@ describe("deferred reasoning body loading over local IPC and Federation", () => 
       messagingStore: null,
     });
 
-    // Scaling probe over Federation wire framing: 4KB vs 64KB reasoning body produces identical transcript page bytes.
+    // Changing the deferred body size should leave the transcript page size stable.
     const wireSizes: number[] = [];
     for (const repeatCount of [150, 600, 2_400]) {
       current = makeReplay(repeatCount);
@@ -147,7 +171,7 @@ describe("deferred reasoning body loading over local IPC and Federation", () => 
         viewOnly: true,
       });
       const wireFrame = projectFederationThreadRead(ownerResponse);
-      wireSizes.push(Buffer.byteLength(JSON.stringify(wireFrame), "utf8"));
+      wireSizes.push(stableWireSize(wireFrame));
       const viewerResponse = materializeFederationThreadRead(wireFrame);
       const deferredEntry = viewerResponse.replay.entries.find((e) => e.type === "reasoning");
       expect(deferredEntry).toMatchObject({
