@@ -59,6 +59,7 @@ import {
 import { handoffPreloadedCodesignIdentity } from "./release-signing-environment.mjs";
 import { packageMacDryrun } from "./macos-dryrun-signing.mjs";
 import { createDesktopDebugArtifact } from "./desktop-debug-artifacts.mjs";
+import { pruneReleaseStage } from "./prune-release-stage.mjs";
 // The checksum manifest is written here and parsed by the signing job when it
 // cuts the stable aliases; one module owns both halves of that format.
 import { writeWindowsChecksums } from "./windows-release-artifacts.mjs";
@@ -376,8 +377,36 @@ function patchStageDependencyManifests() {
   // Version-agnostic on purpose: this used to hardcode
   // `@larksuiteoapi+node-sdk@<version>`, which silently skipped the patch
   // every time the SDK bumped (the dir no longer existed), reintroducing the
-  // "Production dependency axios not found" packaging failure. Glob the SDK
-  // dir and align its axios range to whatever pnpm actually deployed.
+  // "Production dependency axios not found" packaging failure. Patch both the
+  // hoisted manifest and any .pnpm store copy if present.
+  const patchManifest = (manifestPath, label, desiredAxiosRange) => {
+    if (!existsSync(manifestPath)) {
+      return;
+    }
+    const packageJson = JSON.parse(readFileSync(manifestPath, "utf8"));
+    const currentRange = packageJson.dependencies?.axios;
+    if (!currentRange || currentRange === desiredAxiosRange) {
+      return;
+    }
+    packageJson.dependencies.axios = desiredAxiosRange;
+    writeFileSync(manifestPath, `${JSON.stringify(packageJson, null, 2)}\n`);
+    console.log(
+      `  patched ${label} axios range ${currentRange} -> ${desiredAxiosRange} for release-stage dependency collection`,
+    );
+  };
+
+  const hoistedAxiosManifest = join(stageDir, "node_modules", "axios", "package.json");
+  if (existsSync(hoistedAxiosManifest)) {
+    const deployedAxios = JSON.parse(readFileSync(hoistedAxiosManifest, "utf8")).version;
+    if (deployedAxios) {
+      patchManifest(
+        join(stageDir, "node_modules", "@larksuiteoapi", "node-sdk", "package.json"),
+        "@larksuiteoapi/node-sdk",
+        `^${deployedAxios}`,
+      );
+    }
+  }
+
   const pnpmDir = join(stageDir, "node_modules", ".pnpm");
   if (!existsSync(pnpmDir)) {
     return;
@@ -390,26 +419,10 @@ function patchStageDependencyManifests() {
   }
   const desiredAxiosRange = `^${deployedAxios}`;
   for (const sdkDir of entries.filter((name) => /^@larksuiteoapi\+node-sdk@/.test(name))) {
-    const manifestPath = join(
-      pnpmDir,
+    patchManifest(
+      join(pnpmDir, sdkDir, "node_modules", "@larksuiteoapi", "node-sdk", "package.json"),
       sdkDir,
-      "node_modules",
-      "@larksuiteoapi",
-      "node-sdk",
-      "package.json",
-    );
-    if (!existsSync(manifestPath)) {
-      continue;
-    }
-    const packageJson = JSON.parse(readFileSync(manifestPath, "utf8"));
-    const currentRange = packageJson.dependencies?.axios;
-    if (!currentRange || currentRange === desiredAxiosRange) {
-      continue;
-    }
-    packageJson.dependencies.axios = desiredAxiosRange;
-    writeFileSync(manifestPath, `${JSON.stringify(packageJson, null, 2)}\n`);
-    console.log(
-      `  patched ${sdkDir} axios range ${currentRange} -> ${desiredAxiosRange} for release-stage dependency collection`,
+      desiredAxiosRange,
     );
   }
 }
@@ -776,14 +789,13 @@ if (!signStageOnly) {
     // Desktop deploys omit root-only patched tools such as dependency-cruiser.
     // Scope unused-patch tolerance to this deploy; workspace installs stay strict.
     "--config.allowUnusedPatches=true",
+    "--config.node-linker=hoisted",
   ];
-  if (win) {
-    deployArgs.push("--config.node-linker=hoisted");
-  } else {
+  if (!win) {
     deployArgs.push("--prod");
   }
   deployArgs.push(stageDir);
-  step(`pnpm ${win ? "deploy (hoisted)" : "deploy --prod"} -> release-stage`);
+  step(`pnpm ${win ? "deploy (hoisted)" : "deploy --prod (hoisted)"} -> release-stage`);
   if (existsSync(stageDir)) {
     rmSync(stageDir, { recursive: true, force: true });
   }
@@ -809,7 +821,12 @@ if (!signStageOnly) {
     }
     // Cross-platform copy (works on the Windows packaging runner too); target
     // is removed first so cpSync mirrors the source dir without nesting.
-    cpSync(join(desktopRoot, dir), target, { recursive: true });
+    // Sourcemaps are already retained in the debug artifact and excluded by
+    // electron-builder.yml (`!**/*.map`), so omit them from the stage.
+    cpSync(join(desktopRoot, dir), target, {
+      recursive: true,
+      filter: dir === "out" ? (src) => !src.endsWith(".map") : undefined,
+    });
   }
   copyFileSync(
     join(desktopRoot, "electron-builder.yml"),
@@ -820,6 +837,7 @@ if (!signStageOnly) {
   for (const file of ["LICENSE", "THIRD_PARTY_LICENSES", "CHANGELOG.md"]) {
     copyFileSync(join(repoRoot, file), join(stageDir, file));
   }
+  pruneReleaseStage({ stageDir, desktopRoot, removeDugiteGit: true });
   assertRequiredRipgrepBundle();
 
   if (prepareOnly) {
