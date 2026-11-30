@@ -114,6 +114,8 @@ export function acpElicitationUserInput(params: Record<string, unknown>): AcpEli
         ? null
         : question.options.map((option) => ({ label: option.label, description: option.description })),
       ...(question.kind === "multi" ? { multiSelect: true } : {}),
+      ...(question.kind === "choice" && question.otherIsValue && !question.otherKey
+        ? { otherAnswerExclusive: true } : {}),
     };
   });
 
@@ -138,6 +140,9 @@ export function acpElicitationUserInput(params: Record<string, unknown>): AcpEli
         if (question.kind === "multi") {
           if (chosen.length > 0) content.push([question.key, chosen]);
         } else if (chosen[0] !== undefined) {
+          if (other && question.otherIsValue && !question.otherKey) {
+            throw new Error("Choose an option or submit an Other answer. This question accepts only one.");
+          }
           content.push([question.key, chosen[0]]);
         } else if (other && question.otherIsValue && !question.otherKey) {
           content.push([question.key, other]);

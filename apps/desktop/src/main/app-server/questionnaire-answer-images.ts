@@ -1,5 +1,6 @@
 import type {
   AppServerToolRequestUserInputNotification,
+  AppServerToolRequestUserInputQuestion,
   AppServerToolRequestUserInputResponse,
 } from "@pwragent/shared/contracts/normalized-app-server";
 
@@ -36,8 +37,13 @@ export function appendQuestionnaireAnswerImages(
     );
   }
 
-  const paths = new Map<string, string[]>();
+  const byQuestion = new Map<string, { question: AppServerToolRequestUserInputQuestion; paths: string[] }>();
   for (const image of images) {
+    const group = byQuestion.get(image.questionId);
+    if (group) {
+      group.paths.push(image.path);
+      continue;
+    }
     const question = notification.params.questions.find(
       (candidate) => candidate.id === image.questionId,
     );
@@ -46,21 +52,27 @@ export function appendQuestionnaireAnswerImages(
     if (!question || question.isOther !== true) {
       throw new Error("Screenshots can only be attached to an Other answer.");
     }
-    const list = paths.get(image.questionId) ?? [];
-    list.push(image.path);
-    paths.set(image.questionId, list);
+    byQuestion.set(image.questionId, { question, paths: [image.path] });
   }
 
-  for (const [questionId, questionPaths] of paths) {
+  for (const [questionId, { question, paths }] of byQuestion) {
     const existing = Object.prototype.hasOwnProperty.call(answers, questionId)
       ? answers[questionId]?.answers ?? []
       : [];
-    const entry = [
-      questionPaths.length === 1
-        ? "Attached screenshot (open the file to view it):"
-        : "Attached screenshots (open each file to view it):",
-      ...questionPaths,
-    ].join("\n");
+    const labels = new Set(question.options?.map((option) => option.label.trim()));
+    if (question.otherAnswerExclusive && existing.some((value) => typeof value === "string" && labels.has(value.trim()))) {
+      throw new Error("Submit the screenshots as an Other answer, or remove them before choosing an option.");
+    }
+    const heading = paths.length === 1
+      ? "Attached screenshot (open the file to view it)"
+      : "Attached screenshots (open each file to view it)";
+    const fileList = paths.join("\n");
+    let entry = `${heading}:\n${fileList}`;
+    // A provider can supply arbitrary option labels. Keep this entry free text
+    // even if one of those labels is identical to the generated entry.
+    for (let number = 2; labels.has(entry.trim()); number += 1) {
+      entry = `${heading} (${number}):\n${fileList}`;
+    }
     // defineProperty, not assignment: a `__proto__` question id must stay an
     // own key of the answers.
     Object.defineProperty(answers, questionId, {

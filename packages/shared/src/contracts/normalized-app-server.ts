@@ -2347,6 +2347,8 @@ export type AppServerToolRequestUserInputQuestion = {
   isOther: boolean;
   isSecret: boolean;
   options: AppServerToolRequestUserInputOption[] | null;
+  /** The form uses the same field for a choice and an Other answer. */
+  otherAnswerExclusive?: true;
   /**
    * The operator may pick any number of `options`. Codex never sets it; ACP
    * forms, Grok's ask_user_question, and Claude's AskUserQuestion can. A
