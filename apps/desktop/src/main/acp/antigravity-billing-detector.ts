@@ -10,6 +10,7 @@ import {
   readAntigravityHeadlessUsageJson,
   type AntigravityHeadlessUsageProcessOptions,
 } from "./antigravity-usage.js";
+import { withAntigravityUsageCooldown } from "./antigravity-usage-cooldown.js";
 
 const ALTERNATE_ENV_SET = new Set<string>(ANTIGRAVITY_ALTERNATE_CREDENTIAL_ENV_VARS);
 
@@ -161,10 +162,19 @@ export type AntigravityBillingProbeFn = (
   options?: AntigravityHeadlessUsageProcessOptions,
 ) => Promise<unknown | undefined>;
 
+export type AntigravityBillingCooldownFn = <T>(
+  read: (markStarted: () => void) => Promise<T>,
+  root?: string,
+  now?: () => number,
+  admit?: () => boolean,
+) => Promise<T | undefined>;
+
 export type AntigravityBillingDetectorOptions = {
   now?: () => number;
   probeCli?: AntigravityBillingProbeFn;
   readEnv?: () => NodeJS.ProcessEnv;
+  usageCooldownRoot?: string;
+  runWithCooldown?: AntigravityBillingCooldownFn;
 };
 
 type CachedBillingEntry = {
@@ -180,7 +190,9 @@ type CachedBillingEntry = {
  * - Never reads OAuth tokens, OS keyring secrets, or credential files.
  * - Never calls internal Google endpoints.
  * - Never runs background polling: CLI probes execute ONLY on explicit operator
- *   refresh (Settings) or passive observation of a user-initiated `/usage` read.
+ *   refresh (Settings) or passive observation of a user-initiated `/usage` read,
+ *   and always enforce the PwrAgent root's 15-minute cooldown and single-flight
+ *   reservation (`withAntigravityUsageCooldown`).
  * - Fails closed (`unknown`) whenever API-rate billing is not conclusively
  *   confirmed by `agy`.
  */
@@ -188,7 +200,10 @@ export class AntigravityBillingDetector {
   private readonly now: () => number;
   private readonly probeCli: AntigravityBillingProbeFn;
   private readonly readEnv: () => NodeJS.ProcessEnv;
+  private readonly usageCooldownRoot: string | undefined;
+  private readonly runWithCooldown: AntigravityBillingCooldownFn;
   private sessionRevision = 0;
+  private signInSessionRevision: number | undefined;
   private latestProbeGeneration = 0;
   private committedGeneration = 0;
   private cached: CachedBillingEntry | undefined;
@@ -207,6 +222,8 @@ export class AntigravityBillingDetector {
     this.now = options.now ?? Date.now;
     this.probeCli = options.probeCli ?? readAntigravityHeadlessUsageJson;
     this.readEnv = options.readEnv ?? (() => process.env);
+    this.usageCooldownRoot = options.usageCooldownRoot;
+    this.runWithCooldown = options.runWithCooldown ?? withAntigravityUsageCooldown;
   }
 
   getSessionRevision(): number {
@@ -288,6 +305,7 @@ export class AntigravityBillingDetector {
     env?: NodeJS.ProcessEnv;
   }): AntigravityBillingDetectionStatus {
     this.sessionRevision += 1;
+    this.signInSessionRevision = this.sessionRevision;
     this.latestProbeGeneration += 1;
     this.committedGeneration = this.latestProbeGeneration;
     this.inFlight = undefined;
@@ -331,11 +349,16 @@ export class AntigravityBillingDetector {
     }
     const classified = classifyAntigravityCliUsagePayload(payload);
     if (!classified) return undefined;
-    if (
-      this.cached?.status.source === "sign_in"
-      && classified.billingMode === "api_billing"
-    ) {
-      return undefined;
+    if (this.signInSessionRevision === this.sessionRevision) {
+      if (classified.billingMode === "api_billing") {
+        return undefined;
+      }
+      if (
+        this.cached?.status.source === "sign_in"
+        && this.cached.status.billingMode === "consumer_oauth"
+      ) {
+        return this.cached.status;
+      }
     }
     const env = context?.env ?? this.readEnv();
     const detectedEnvVars = detectAntigravityAlternateCredentialEnvVars(env);
@@ -380,11 +403,16 @@ export class AntigravityBillingDetector {
     }
     const classified = classifyAntigravityAcpMetadata(capabilities);
     if (!classified) return undefined;
-    if (
-      this.cached?.status.source === "sign_in"
-      && classified.billingMode === "api_billing"
-    ) {
-      return undefined;
+    if (this.signInSessionRevision === this.sessionRevision) {
+      if (classified.billingMode === "api_billing") {
+        return undefined;
+      }
+      if (
+        this.cached?.status.source === "sign_in"
+        && this.cached.status.billingMode === "consumer_oauth"
+      ) {
+        return this.cached.status;
+      }
     }
     const env = context?.env ?? this.readEnv();
     const detectedEnvVars = detectAntigravityAlternateCredentialEnvVars(env);
@@ -416,6 +444,7 @@ export class AntigravityBillingDetector {
   invalidate(): void {
     const hadCache = this.cached !== undefined || this.inFlight !== undefined;
     this.sessionRevision += 1;
+    this.signInSessionRevision = undefined;
     this.latestProbeGeneration += 1;
     this.committedGeneration = this.latestProbeGeneration;
     this.cached = undefined;
@@ -427,10 +456,12 @@ export class AntigravityBillingDetector {
 
   /**
    * Explicitly probe Antigravity billing mode via ACP metadata and/or a
-   * one-time, browser-suppressed `agy --print /usage` CLI command.
+   * cooldown-gated, browser-suppressed `agy --print /usage` CLI command.
    *
    * Cached for the current login session unless `force: true` is passed (for
-   * example from the Settings "Refresh billing mode" button).
+   * example from the Settings "Refresh billing mode" button). Forced CLI
+   * probes still respect the PwrAgent root's 15-minute cooldown and single-
+   * flight lock (`withAntigravityUsageCooldown`).
    */
   async refresh(params: {
     launch?: AcpLaunchDescriptor;
@@ -443,10 +474,13 @@ export class AntigravityBillingDetector {
     const mergedEnv = params.env
       ? { ...params.env, ...(params.launch?.env ?? {}) }
       : { ...this.readEnv(), ...(params.launch?.env ?? {}) };
+    const probeLaunch: AcpLaunchDescriptor | undefined = params.launch
+      ? { ...params.launch, env: toStringRecord(mergedEnv) }
+      : undefined;
     const detectedEnvVars = detectAntigravityAlternateCredentialEnvVars(mergedEnv);
     const envSignature = detectedEnvVars.join(",");
     const commandIdentity = params.commandIdentity ?? params.launch?.command;
-    const canRefresh = Boolean(params.launch);
+    const canRefresh = Boolean(probeLaunch);
 
     if (
       !params.force
@@ -457,8 +491,7 @@ export class AntigravityBillingDetector {
     }
 
     if (
-      !params.force
-      && this.inFlight
+      this.inFlight
       && this.inFlight.sessionRevision === this.sessionRevision
       && this.inFlight.commandIdentity === commandIdentity
       && this.inFlight.envSignature === envSignature
@@ -469,7 +502,10 @@ export class AntigravityBillingDetector {
     const startRevision = this.sessionRevision;
     const generation = ++this.latestProbeGeneration;
     const run = (async (): Promise<AntigravityBillingDetectionStatus> => {
-      const fromAcp = classifyAntigravityAcpMetadata(params.capabilities);
+      const fromAcp =
+        params.force && probeLaunch
+          ? undefined
+          : classifyAntigravityAcpMetadata(params.capabilities);
       if (fromAcp) {
         return this.commitProbeResult(startRevision, generation, commandIdentity, envSignature, {
           billingMode: fromAcp.billingMode,
@@ -481,28 +517,47 @@ export class AntigravityBillingDetector {
         });
       }
 
-      if (params.launch) {
+      if (probeLaunch) {
         const controller = new AbortController();
         const onAbort = () => controller.abort(params.signal?.reason);
         params.signal?.addEventListener("abort", onAbort, { once: true });
         if (params.signal?.aborted) controller.abort(params.signal.reason);
+        let attempted = false;
+        let payload: unknown;
         try {
-          const payload = await this.probeCli(params.launch, controller.signal);
-          const fromCli = classifyAntigravityCliUsagePayload(payload);
-          if (fromCli) {
-            return this.commitProbeResult(startRevision, generation, commandIdentity, envSignature, {
-              billingMode: fromCli.billingMode,
-              source: "cli_probe",
-              detectedAt: this.now(),
-              detail: fromCli.detail,
-              ...(detectedEnvVars.length > 0 ? { detectedEnvVars } : {}),
-              canRefresh,
-            });
-          }
+          payload = await this.runWithCooldown(
+            async (markStarted) => {
+              attempted = true;
+              return await this.probeCli(probeLaunch, controller.signal, {
+                onStarted: markStarted,
+              });
+            },
+            this.usageCooldownRoot,
+            this.now,
+            () => !controller.signal.aborted,
+          );
         } catch {
           // Fail closed below.
         } finally {
           params.signal?.removeEventListener("abort", onAbort);
+        }
+        if (!attempted) {
+          return this.getStatus({
+            commandIdentity,
+            env: mergedEnv,
+            canRefresh,
+          });
+        }
+        const fromCli = classifyAntigravityCliUsagePayload(payload);
+        if (fromCli) {
+          return this.commitProbeResult(startRevision, generation, commandIdentity, envSignature, {
+            billingMode: fromCli.billingMode,
+            source: "cli_probe",
+            detectedAt: this.now(),
+            detail: fromCli.detail,
+            ...(detectedEnvVars.length > 0 ? { detectedEnvVars } : {}),
+            canRefresh,
+          });
         }
       }
 
@@ -518,9 +573,9 @@ export class AntigravityBillingDetector {
             }
           : {
               billingMode: "unknown",
-              source: params.launch ? "cli_probe" : "none",
+              source: probeLaunch ? "cli_probe" : "none",
               detectedAt: this.now(),
-              detail: params.launch
+              detail: probeLaunch
                 ? "Antigravity did not report an API-rate billing plan. Automated invocations stay restricted by default."
                 : "Antigravity is not installed or active. Automated invocations stay restricted by default.",
               canRefresh,
@@ -567,6 +622,7 @@ export class AntigravityBillingDetector {
       return this.getStatus({ commandIdentity, canRefresh: status.canRefresh });
     }
     this.committedGeneration = generation;
+    this.signInSessionRevision = undefined;
     const changed = !sameSemanticBillingStatus(this.cached?.status, status);
     this.cached = {
       sessionRevision: startRevision,
@@ -595,7 +651,12 @@ export class AntigravityBillingDetector {
     }
     // In-app Google OAuth sign-in stays authoritative for the login session
     // regardless of alternate env vars present in the terminal shell.
-    if (entry.status.source === "sign_in") return true;
+    if (
+      entry.status.source === "sign_in"
+      || entry.sessionRevision === this.signInSessionRevision
+    ) {
+      return true;
+    }
     // Callers that omit `env` (such as the policy hook and settings snapshot)
     // read the session-cached result directly rather than evicting a shell-env
     // probe when GUI `process.env` differs from the login shell.
@@ -603,6 +664,16 @@ export class AntigravityBillingDetector {
     const envSignature = detectAntigravityAlternateCredentialEnvVars(explicitEnv).join(",");
     return entry.envSignature === envSignature;
   }
+}
+
+function toStringRecord(env: NodeJS.ProcessEnv): Record<string, string> {
+  const record: Record<string, string> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (typeof value === "string") {
+      record[key] = value;
+    }
+  }
+  return record;
 }
 
 function sameSemanticBillingStatus(

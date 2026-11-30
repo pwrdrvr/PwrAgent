@@ -1834,7 +1834,6 @@ export function registerSettingsIpcHandlers(
       const env = await settingsService.resolveTerminalSpawnEnvAsync().catch(() => process.env);
       return await getAntigravityBillingDetector().refresh({
         launch,
-        capabilities: record?.runtimeCapabilities,
         env,
         commandIdentity: launch?.command ?? record?.activeCommand,
         signal,

@@ -32,6 +32,7 @@ import {
   classifyAntigravityAcpMetadata,
   classifyAntigravityCliUsagePayload,
   detectAntigravityAlternateCredentialEnvVars,
+  type AntigravityBillingCooldownFn,
 } from "../acp/antigravity-billing-detector";
 import {
   applyDesktopSettingsPatch,
@@ -53,6 +54,16 @@ const VALID_ATTESTATION: AntigravityApiBillingAttestation = {
   acknowledgedAt: "2026-11-30T10:00:00.000Z",
   confirmedAt: "2026-11-30T10:30:00.000Z",
   policyVersion: ANTIGRAVITY_API_BILLING_ATTESTATION_POLICY_VERSION,
+};
+
+const UNRESTRICTED_TEST_COOLDOWN: AntigravityBillingCooldownFn = async (
+  read,
+  _root,
+  _now,
+  admit,
+) => {
+  if (admit && !admit()) return undefined;
+  return await read(() => {});
 };
 
 function makeCliPayload(outcome: "api_billing" | "consumer_oauth" | "unknown"): unknown {
@@ -412,6 +423,7 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
         real.detector = new AntigravityBillingDetector({
           now: () => real.nowMs,
           readEnv: () => ({}),
+          runWithCooldown: UNRESTRICTED_TEST_COOLDOWN,
           probeCli: async () => {
             real.probeCalls += 1;
             if (real.nextOutcome === "error") {
@@ -436,6 +448,7 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
     const pendingProbe = Promise.withResolvers<unknown>();
     const detector = new AntigravityBillingDetector({
       readEnv: () => ({}),
+      runWithCooldown: UNRESTRICTED_TEST_COOLDOWN,
       probeCli: () => pendingProbe.promise,
     });
 
@@ -459,7 +472,7 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
     );
   });
 
-  it("model: concurrent overlapping force refreshes, sign-ins, passive observations, and invalidations preserve monotonic generation order", async () => {
+  it("model: single-flight refreshes, sign-ins, passive observations, and invalidations preserve monotonic revision order and sign-in authority", async () => {
     await fc.assert(
       fc.asyncProperty(
         fc.array(
@@ -470,6 +483,7 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
             "resolve_newest",
             "observe_stale_usage",
             "observe_current_usage",
+            "observe_current_api_usage",
             "oauth_sign_in",
             "invalidate",
           ),
@@ -477,6 +491,7 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
         ),
         async (ops) => {
           const pending: Array<{
+            sessionRevision: number;
             generation: number;
             outcome: "api" | "consumer";
             resolver: PromiseWithResolvers<unknown>;
@@ -484,15 +499,22 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
           let nextGen = 0;
           let latestAcceptedGen = 0;
           let expectedMode: AntigravityBillingMode = "unknown";
+          let hasSignInAuthority = false;
           let nextOutcome: "api" | "consumer" = "api";
           let initialRevision = 0;
 
           const detector = new AntigravityBillingDetector({
             readEnv: () => ({}),
+            runWithCooldown: UNRESTRICTED_TEST_COOLDOWN,
             probeCli: () => {
               const resolver = Promise.withResolvers<unknown>();
               const gen = ++nextGen;
-              pending.push({ generation: gen, outcome: nextOutcome, resolver });
+              pending.push({
+                sessionRevision: detector.getSessionRevision(),
+                generation: gen,
+                outcome: nextOutcome,
+                resolver,
+              });
               return resolver.promise;
             },
           });
@@ -512,9 +534,14 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
               item.resolver.resolve(makeCliPayload(item.outcome === "api" ? "api_billing" : "consumer_oauth"));
               await Promise.resolve();
               await Promise.resolve();
-              if (item.generation > latestAcceptedGen) {
+              await Promise.resolve();
+              if (
+                item.sessionRevision === detector.getSessionRevision()
+                && item.generation > latestAcceptedGen
+              ) {
                 latestAcceptedGen = item.generation;
                 expectedMode = item.outcome === "api" ? "api_billing" : "consumer_oauth";
+                hasSignInAuthority = false;
               }
             } else if (op === "observe_stale_usage") {
               // Stale usage payload captured at an earlier session revision must be ignored after any revision bump.
@@ -524,7 +551,7 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
                 env: {},
                 expectedSessionRevision: rev,
               });
-              if (rev === detector.getSessionRevision()) {
+              if (rev === detector.getSessionRevision() && !hasSignInAuthority) {
                 expectedMode = "api_billing";
               }
             } else if (op === "observe_current_usage") {
@@ -534,19 +561,33 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
                 expectedSessionRevision: detector.getSessionRevision(),
               });
               expectedMode = "consumer_oauth";
+            } else if (op === "observe_current_api_usage") {
+              detector.observeUsagePayload(makeCliPayload("api_billing"), {
+                commandIdentity: TEST_LAUNCH.command,
+                env: {},
+                expectedSessionRevision: detector.getSessionRevision(),
+              });
+              if (!hasSignInAuthority) {
+                expectedMode = "api_billing";
+              }
             } else if (op === "oauth_sign_in") {
               latestAcceptedGen = ++nextGen;
               expectedMode = "consumer_oauth";
+              hasSignInAuthority = true;
               detector.recordOAuthSignIn({ commandIdentity: TEST_LAUNCH.command, env: {} });
             } else if (op === "invalidate") {
               latestAcceptedGen = ++nextGen;
               expectedMode = "unknown";
+              hasSignInAuthority = false;
               detector.invalidate();
             }
 
             // Default getStatus() (used by policy hook and snapshot) must match model.
             const status = detector.getStatus({ commandIdentity: TEST_LAUNCH.command });
             expect(status.billingMode).toBe(expectedMode);
+            if (hasSignInAuthority) {
+              expect(status.source).toBe("sign_in");
+            }
             const decision = evaluateProviderAutomationPolicy({
               provider: "acp:antigravity",
               callerOrigin: "agent",
@@ -570,33 +611,180 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
     );
   });
 
-  it("pinned regressions: overlapping force probes, shell-vs-GUI env cache visibility, O(1) env lookups, and broadcast deduplication", async () => {
-    // 1. Overlapping force refreshes: older slower api_billing probe cannot overwrite newer consumer_oauth probe.
-    const first = Promise.withResolvers<unknown>();
-    const second = Promise.withResolvers<unknown>();
-    let probeIndex = 0;
-    const overlapping = new AntigravityBillingDetector({
+  it("enforces the mandatory 15-minute root cooldown and single-flight lock on agy --print /usage", async () => {
+    const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwr-271-cooldown-root-"));
+    try {
+      let nowMs = Date.UTC(2026, 10, 30, 12, 0, 0);
+      let probeCalls = 0;
+      const firstProbe = Promise.withResolvers<unknown>();
+      const detectorA = new AntigravityBillingDetector({
+        now: () => nowMs,
+        readEnv: () => ({}),
+        usageCooldownRoot: rootDir,
+        probeCli: async (_launch, _signal, options) => {
+          probeCalls += 1;
+          options?.onStarted?.();
+          if (probeCalls === 1) {
+            return await firstProbe.promise;
+          }
+          return makeCliPayload("consumer_oauth");
+        },
+      });
+      const detectorB = new AntigravityBillingDetector({
+        now: () => nowMs,
+        readEnv: () => ({}),
+        usageCooldownRoot: rootDir,
+        probeCli: async (_launch, _signal, options) => {
+          probeCalls += 1;
+          options?.onStarted?.();
+          return makeCliPayload("consumer_oauth");
+        },
+      });
+
+      // Cancelled before launch does not consume cooldown.
+      const aborted = new AbortController();
+      aborted.abort();
+      const cancelledStatus = await detectorA.refresh({
+        launch: TEST_LAUNCH,
+        env: {},
+        signal: aborted.signal,
+        force: true,
+      });
+      expect(cancelledStatus.billingMode).toBe("unknown");
+      expect(probeCalls).toBe(0);
+
+      // Concurrent force refreshes in-process join single-flight; cross-profile instance is blocked by exclusive root lock.
+      const p1 = detectorA.refresh({ launch: TEST_LAUNCH, env: {}, force: true });
+      const p2 = detectorA.refresh({ launch: TEST_LAUNCH, env: {}, force: true });
+      await Promise.resolve();
+      const crossProfileWhileLocked = await detectorB.refresh({
+        launch: TEST_LAUNCH,
+        env: {},
+        force: true,
+      });
+      expect(crossProfileWhileLocked.billingMode).toBe("unknown");
+      expect(probeCalls).toBe(1);
+
+      firstProbe.resolve(makeCliPayload("api_billing"));
+      const [r1, r2] = await Promise.all([p1, p2]);
+      expect(r1.billingMode).toBe("api_billing");
+      expect(r2.billingMode).toBe("api_billing");
+      const firstDetectedAt = r1.detectedAt;
+      expect(firstDetectedAt).toBe(nowMs);
+
+      // Subsequent forced click within 15 minutes does not spawn CLI and preserves cached reading + observation time.
+      nowMs += 5 * 60_000;
+      const duringCooldown = await detectorA.refresh({ launch: TEST_LAUNCH, env: {}, force: true });
+      expect(probeCalls).toBe(1);
+      expect(duringCooldown.billingMode).toBe("api_billing");
+      expect(duringCooldown.detectedAt).toBe(firstDetectedAt);
+
+      // Restart / separate profile within 15 minutes is still rate-limited and fails closed.
+      const restartedDuringCooldown = await detectorB.refresh({
+        launch: TEST_LAUNCH,
+        env: {},
+        force: true,
+      });
+      expect(probeCalls).toBe(1);
+      expect(restartedDuringCooldown.billingMode).toBe("unknown");
+
+      // After 15 minutes elapse, a forced refresh is admitted again.
+      nowMs += 10 * 60_000 + 1;
+      const afterCooldown = await detectorA.refresh({ launch: TEST_LAUNCH, env: {}, force: true });
+      expect(probeCalls).toBe(2);
+      expect(afterCooldown.billingMode).toBe("consumer_oauth");
+
+      // Failed CLI attempts also start a 15-minute cooldown surviving restarts.
+      nowMs += 15 * 60_000 + 1;
+      let failingCalls = 0;
+      const failingDetector = new AntigravityBillingDetector({
+        now: () => nowMs,
+        readEnv: () => ({}),
+        usageCooldownRoot: rootDir,
+        probeCli: async (_launch, _signal, options) => {
+          failingCalls += 1;
+          options?.onStarted?.();
+          return undefined;
+        },
+      });
+      const failedResult = await failingDetector.refresh({
+        launch: TEST_LAUNCH,
+        env: {},
+        force: true,
+      });
+      expect(failedResult.billingMode).toBe("unknown");
+      expect(failingCalls).toBe(1);
+
+      const postFailureRestart = new AntigravityBillingDetector({
+        now: () => nowMs + 60_000,
+        readEnv: () => ({}),
+        usageCooldownRoot: rootDir,
+        probeCli: async (_launch, _signal, options) => {
+          failingCalls += 1;
+          options?.onStarted?.();
+          return makeCliPayload("api_billing");
+        },
+      });
+      const blockedAfterFailure = await postFailureRestart.refresh({
+        launch: TEST_LAUNCH,
+        env: {},
+        force: true,
+      });
+      expect(blockedAfterFailure.billingMode).toBe("unknown");
+      expect(failingCalls).toBe(1);
+    } finally {
+      fs.rmSync(rootDir, { recursive: true, force: true });
+    }
+  });
+
+  it("pinned regressions: forced refresh ignores stale ACP capabilities, forwards shell env to probeCli, preserves sign-in authority across passive consumer observations, O(1) env lookups, and broadcast deduplication", async () => {
+    // 1. Forced refresh ignores stale cached ACP capabilities and forwards resolved login-shell env to probeCli.
+    let seenLaunchEnv: Record<string, string> | undefined;
+    let forcedProbeCalls = 0;
+    const staleApiCapabilities = {
+      schemaVersion: 1 as const,
+      status: "discovered" as const,
+      source: "initialize" as const,
+      authMethods: [
+        {
+          id: "vertex-api-key",
+          name: "Vertex AI API Key",
+          description: "Pay-as-you-go API billing",
+        },
+      ],
+    };
+    const forcedDetector = new AntigravityBillingDetector({
       readEnv: () => ({}),
-      probeCli: () => {
-        probeIndex += 1;
-        return probeIndex === 1 ? first.promise : second.promise;
+      runWithCooldown: UNRESTRICTED_TEST_COOLDOWN,
+      probeCli: async (launch) => {
+        forcedProbeCalls += 1;
+        seenLaunchEnv = launch.env;
+        return makeCliPayload("consumer_oauth");
       },
     });
-    const p1 = overlapping.refresh({ launch: TEST_LAUNCH, env: {}, force: true });
-    const p2 = overlapping.refresh({ launch: TEST_LAUNCH, env: {}, force: true });
-    second.resolve(makeCliPayload("consumer_oauth"));
-    expect((await p2).billingMode).toBe("consumer_oauth");
-    first.resolve(makeCliPayload("api_billing"));
-    await p1;
-    expect(overlapping.getStatus({ commandIdentity: TEST_LAUNCH.command }).billingMode).toBe(
-      "consumer_oauth",
-    );
+    forcedDetector.recordOAuthSignIn({ commandIdentity: TEST_LAUNCH.command, env: {} });
+    const forcedResult = await forcedDetector.refresh({
+      launch: { ...TEST_LAUNCH, env: { LAUNCH_ONLY: "yes" } },
+      capabilities: staleApiCapabilities,
+      env: { GEMINI_API_KEY: "shell-api-key", LOGIN_SHELL_PATH: "/custom/bin" },
+      commandIdentity: TEST_LAUNCH.command,
+      force: true,
+    });
+    expect(forcedProbeCalls).toBe(1);
+    expect(forcedResult.billingMode).toBe("consumer_oauth");
+    expect(forcedResult.source).toBe("cli_probe");
+    expect(seenLaunchEnv).toMatchObject({
+      GEMINI_API_KEY: "shell-api-key",
+      LOGIN_SHELL_PATH: "/custom/bin",
+      LAUNCH_ONLY: "yes",
+    });
 
-    // 2. Login-shell env refresh stays visible to GUI-env default getStatus(), and OAuth sign-in overrides terminal env.
+    // 2. Login-shell env refresh stays visible to GUI-env default getStatus(), and OAuth sign-in authority survives passive consumer_oauth observations.
     const guiEnv: NodeJS.ProcessEnv = {};
     const terminalEnv: NodeJS.ProcessEnv = { GEMINI_API_KEY: "shell-key" };
     const envMismatch = new AntigravityBillingDetector({
       readEnv: () => guiEnv,
+      runWithCooldown: UNRESTRICTED_TEST_COOLDOWN,
       probeCli: async () => makeCliPayload("api_billing"),
     });
     await envMismatch.refresh({
@@ -609,14 +797,54 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
     envMismatch.recordOAuthSignIn({ commandIdentity: TEST_LAUNCH.command, env: guiEnv });
     expect(envMismatch.getStatus({ env: terminalEnv }).billingMode).toBe("consumer_oauth");
 
-    // 3. Repeated identical passive observations emit exactly once (no listener broadcast storm).
-    let notifications = 0;
+    // Passive consumer_oauth observations must NOT erase "sign_in" authority.
+    let signInNotifications = 0;
     envMismatch.subscribe(() => {
+      signInNotifications += 1;
+    });
+    const signedInRev = envMismatch.getSessionRevision();
+    envMismatch.observeUsagePayload(makeCliPayload("consumer_oauth"), {
+      commandIdentity: TEST_LAUNCH.command,
+      env: guiEnv,
+      expectedSessionRevision: signedInRev,
+    });
+    envMismatch.observeAcpCapabilities(
+      {
+        schemaVersion: 1,
+        status: "discovered",
+        source: "initialize",
+        authMethods: [{ id: "google-oauth", name: "Sign in with Google", description: "Consumer OAuth" }],
+      },
+      {
+        commandIdentity: TEST_LAUNCH.command,
+        env: guiEnv,
+        expectedSessionRevision: signedInRev,
+      },
+    );
+    expect(envMismatch.getStatus({ env: terminalEnv }).source).toBe("sign_in");
+    expect(envMismatch.getStatus({ env: terminalEnv }).billingMode).toBe("consumer_oauth");
+    // A subsequent passive api_billing observation is still blocked by preserved sign_in authority.
+    envMismatch.observeUsagePayload(makeCliPayload("api_billing"), {
+      commandIdentity: TEST_LAUNCH.command,
+      env: terminalEnv,
+      expectedSessionRevision: signedInRev,
+    });
+    expect(envMismatch.getStatus({ env: terminalEnv }).billingMode).toBe("consumer_oauth");
+    expect(envMismatch.getStatus({ env: terminalEnv }).source).toBe("sign_in");
+    expect(signInNotifications).toBe(0);
+
+    // 3. Repeated identical passive observations on a fresh detector emit exactly once (no listener broadcast storm).
+    const passiveDetector = new AntigravityBillingDetector({
+      readEnv: () => ({}),
+      runWithCooldown: UNRESTRICTED_TEST_COOLDOWN,
+    });
+    let notifications = 0;
+    passiveDetector.subscribe(() => {
       notifications += 1;
     });
-    const rev = envMismatch.getSessionRevision();
+    const rev = passiveDetector.getSessionRevision();
     for (let i = 0; i < 20; i += 1) {
-      envMismatch.observeUsagePayload(makeCliPayload("consumer_oauth"), {
+      passiveDetector.observeUsagePayload(makeCliPayload("consumer_oauth"), {
         commandIdentity: TEST_LAUNCH.command,
         env: {},
         expectedSessionRevision: rev,
@@ -862,6 +1090,7 @@ describe("Antigravity attestation config persistence, validation, and auto-reloc
     try {
       const detector = new AntigravityBillingDetector({
         readEnv: () => ({}),
+        runWithCooldown: UNRESTRICTED_TEST_COOLDOWN,
         probeCli: vi.fn(async () => makeCliPayload("api_billing")),
       });
       await detector.refresh({ launch: TEST_LAUNCH, env: {}, force: true });
@@ -990,6 +1219,73 @@ describe("Antigravity attestation config persistence, validation, and auto-reloc
       const parsedConflict = parseDesktopSettingsToml(conflictingFalse, configPath);
       expect(parsedConflict.models?.providerAutomationPolicies?.["acp:antigravity"]).toBeUndefined();
       expect(parsedConflict.acpAgents?.antigravity?.apiBillingAttestation).toBeUndefined();
+
+      // 4. Switching Automated invocations mode away from "allow" strips stale attestation on disk and forces re-attestation.
+      applyDesktopSettingsPatch(configPath, {
+        models: {
+          providerAutomationPolicies: {
+            "acp:antigravity": {
+              provider: "acp:antigravity",
+              mode: "allow",
+              attestation: VALID_ATTESTATION,
+            },
+          },
+        },
+      });
+      // Even if a caller passes the old attestation on a non-allow row, main-process config write must strip it.
+      applyDesktopSettingsPatch(configPath, {
+        models: {
+          providerAutomationPolicies: {
+            "acp:antigravity": {
+              provider: "acp:antigravity",
+              mode: "require_human_dispatch",
+              attestation: VALID_ATTESTATION,
+            },
+          },
+        },
+      });
+      const afterSwitchToRequire = parseDesktopSettingsToml(
+        fs.readFileSync(configPath, "utf8"),
+        configPath,
+      );
+      expect(
+        afterSwitchToRequire.models?.providerAutomationPolicies?.["acp:antigravity"],
+      ).toEqual({
+        provider: "acp:antigravity",
+        mode: "require_human_dispatch",
+      });
+      expect(afterSwitchToRequire.acpAgents?.antigravity?.apiBillingAttestation).toBeUndefined();
+      expect(() =>
+        applyDesktopSettingsPatch(configPath, {
+          models: {
+            providerAutomationPolicies: {
+              "acp:antigravity": {
+                provider: "acp:antigravity",
+                mode: "allow",
+              },
+            },
+          },
+        }),
+      ).toThrow(/Confirm API-rate billing/i);
+
+      // 5. Manually edited non-allow policy row with stale attestation_* is stripped on parse.
+      const staleNonAllowToml = [
+        "[[models.provider_automation_policies]]",
+        'provider = "acp:antigravity"',
+        'mode = "require_human_dispatch"',
+        `attestation_acknowledged_at = "${VALID_ATTESTATION.acknowledgedAt}"`,
+        `attestation_confirmed_at = "${VALID_ATTESTATION.confirmedAt}"`,
+        "attestation_policy_version = 1",
+        "",
+      ].join("\n");
+      const parsedStaleNonAllow = parseDesktopSettingsToml(staleNonAllowToml, configPath);
+      expect(
+        parsedStaleNonAllow.models?.providerAutomationPolicies?.["acp:antigravity"],
+      ).toEqual({
+        provider: "acp:antigravity",
+        mode: "require_human_dispatch",
+      });
+      expect(parsedStaleNonAllow.acpAgents?.antigravity?.apiBillingAttestation).toBeUndefined();
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }

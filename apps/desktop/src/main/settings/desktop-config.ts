@@ -728,7 +728,11 @@ export function applyDesktopSettingsPatch(
       readAntigravityApiBillingAttestation(
         savedTables["acp_agents.antigravity.api_billing_attestation"],
       )
-      ?? normalizeAntigravityApiBillingAttestation(savedPolicy?.attestation, 1);
+      ?? (
+        savedPolicy?.mode === "allow"
+          ? normalizeAntigravityApiBillingAttestation(savedPolicy.attestation, 1)
+          : undefined
+      );
     if (savedDisabled === true || savedPolicy?.mode === "allow") {
       requireAntigravityApiBillingAttestation(savedAttestation);
     }
@@ -2685,29 +2689,44 @@ function normalizeDesktopConfig(
   const antigravityAutomationRestrictionDisabled =
     readBoolean(acpAgentsAntigravity?.automation_restriction_disabled);
   const rawAntigravityPolicy = rawProviderAutomationPolicies?.["acp:antigravity"];
-  const validPolicyAttestation = normalizeAntigravityApiBillingAttestation(
-    rawAntigravityPolicy?.attestation,
-    1,
-  );
-  const resolvedAntigravityAttestation =
+  const antigravityAllowed =
     antigravityAutomationRestrictionDisabled === false
-      ? undefined
-      : acpAgentsAntigravityAttestation ?? validPolicyAttestation;
+      ? false
+      : antigravityAutomationRestrictionDisabled === true
+        || rawAntigravityPolicy?.mode === "allow";
+  const validPolicyAttestation =
+    rawAntigravityPolicy?.mode === "allow"
+      ? normalizeAntigravityApiBillingAttestation(rawAntigravityPolicy.attestation, 1)
+      : undefined;
+  const resolvedAntigravityAttestation = antigravityAllowed
+    ? (acpAgentsAntigravityAttestation ?? validPolicyAttestation)
+    : undefined;
   const resolvedProviderAutomationPolicies = (() => {
     if (
-      antigravityAutomationRestrictionDisabled === false
-      && rawAntigravityPolicy?.mode === "allow"
+      !antigravityAllowed
+      && (
+        rawAntigravityPolicy?.mode === "allow"
+        || rawAntigravityPolicy?.attestation !== undefined
+      )
     ) {
-      // Fail closed: explicit `automation_restriction_disabled = false`
-      // overrides any stale `mode = "allow"` row in the policy table.
+      // Fail closed: explicit `automation_restriction_disabled = false` or any
+      // non-allow mode strips stale Antigravity attestations and overrides any
+      // stale `mode = "allow"` row in the policy table.
       const next: ProviderAutomationPolicyTable = {
         ...(rawProviderAutomationPolicies ?? {}),
       };
-      delete next["acp:antigravity"];
+      if (rawAntigravityPolicy?.mode === "require_human_dispatch") {
+        next["acp:antigravity"] = {
+          provider: "acp:antigravity",
+          mode: "require_human_dispatch",
+        };
+      } else {
+        delete next["acp:antigravity"];
+      }
       const normalized = normalizeProviderAutomationPolicies(next);
       return Object.keys(normalized).length > 0 ? normalized : undefined;
     }
-    if (antigravityAutomationRestrictionDisabled === true && !rawAntigravityPolicy) {
+    if (antigravityAllowed && !rawAntigravityPolicy) {
       return normalizeProviderAutomationPolicies({
         ...(rawProviderAutomationPolicies ?? {}),
         "acp:antigravity": {
@@ -2719,7 +2738,7 @@ function normalizeDesktopConfig(
         },
       });
     }
-    if (rawAntigravityPolicy?.mode === "allow") {
+    if (antigravityAllowed && rawAntigravityPolicy?.mode === "allow") {
       return normalizeProviderAutomationPolicies({
         ...(rawProviderAutomationPolicies ?? {}),
         "acp:antigravity": {
@@ -4332,7 +4351,25 @@ function appendProviderAutomationPolicyEdits(
   antigravityPatch: NonNullable<DesktopSettingsConfigPatch["acpAgents"]>["antigravity"],
   currentTables: TomlTables,
 ): void {
-  const normalized = pushProviderAutomationPolicyTableEdits(edits, policies);
+  const sanitized: ProviderAutomationPolicyTable = { ...policies };
+  const rawAntigravity = sanitized["acp:antigravity"];
+  if (
+    rawAntigravity
+    && (
+      rawAntigravity.mode !== "allow"
+      || antigravityPatch?.automationRestrictionDisabled === false
+    )
+  ) {
+    if (rawAntigravity.mode === "require_human_dispatch") {
+      sanitized["acp:antigravity"] = {
+        provider: "acp:antigravity",
+        mode: "require_human_dispatch",
+      };
+    } else {
+      delete sanitized["acp:antigravity"];
+    }
+  }
+  const normalized = pushProviderAutomationPolicyTableEdits(edits, sanitized);
   if (
     antigravityPatch?.automationRestrictionDisabled !== undefined
     || antigravityPatch?.apiBillingAttestation !== undefined

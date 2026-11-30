@@ -49,16 +49,19 @@ function buildNextPolicyTable(params: {
 }): ProviderAutomationPolicyTable {
   const current = params.policies[params.backendId];
   const next: ProviderAutomationPolicyTable = { ...params.policies };
+  // Switching away from "allow" revokes any prior allow-mode attestation so
+  // re-enabling "allow" later always goes through the attestation gate again.
+  const nextAttestation = params.mode === "allow" ? current?.attestation : undefined;
   if (
     params.mode === PROVIDER_AUTOMATION_POLICY_MODE_DEFAULT
-    && !current?.attestation
+    && !nextAttestation
   ) {
     delete next[params.backendId];
   } else {
     next[params.backendId] = {
       provider: params.backendId,
       mode: params.mode,
-      ...(current?.attestation ? { attestation: current.attestation } : {}),
+      ...(nextAttestation ? { attestation: nextAttestation } : {}),
     };
   }
   return normalizeProviderAutomationPolicies(next);
