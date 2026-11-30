@@ -373,3 +373,7 @@ export function registerCloudflareSetupIpc(): void {
     } finally { busy = false; }
   });
 }
+
+export function disposeCloudflareSetupIpc(): void {
+  ipcMain.removeHandler(FEDERATION_CLOUDFLARE_SETUP_CHANNEL);
+}

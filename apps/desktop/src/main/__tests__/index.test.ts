@@ -2314,6 +2314,7 @@ describe("bootstrapApp", async () => {
     expect(refreshProvidersAtStartupMock).toHaveBeenCalledTimes(admitted);
     expect(startThreadArchiveSweeperMock).not.toHaveBeenCalled();
     for (const mock of Object.values(startupBackgroundMocks)) expect(mock).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(disposeAppServerIpcHandlersMock).toHaveBeenCalledOnce());
   });
 
   it.each([

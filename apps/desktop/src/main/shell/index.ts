@@ -1364,6 +1364,7 @@ function wireOwnerBoundIpcHandlers(ownerServices: OwnerServices): void {
     },
   });
   registerMessagingStatusIpcHandlers();
+  registerAgentNotificationIpcHandlers();
 }
 
 function reloadLocalWindowsForGraduatedProfile(
@@ -1648,7 +1649,6 @@ export function bootstrapApp(): void {
     registerNativeVoiceIpcHandlers();
     registerAudioTranscriptionIpc(nativeVoiceBusy);
     registerScheduledActionIpcHandlers();
-    registerAgentNotificationIpcHandlers();
     registerThreadPullRequestMergeIpcHandlers();
     registerCodexEnvironmentEditorIpcHandlers();
     registerApplicationIpcHandlers();
