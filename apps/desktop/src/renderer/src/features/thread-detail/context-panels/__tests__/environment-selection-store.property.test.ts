@@ -41,9 +41,10 @@ const environmentIdArb = fc.constantFrom<EnvironmentId>("env-a", "env-b", undefi
 const commandArb: fc.Arbitrary<Command> = fc.oneof(
   threadIdArb.map((threadId) => ({ kind: "show" as const, threadId })),
   environmentIdArb.map((environmentId) => ({ kind: "choose" as const, environmentId })),
-  fc.nat(5).map((index) => ({ kind: "return" as const, index })),
-  fc.nat(5).map((index) => ({ kind: "fail" as const, index })),
-  fc.nat(5).map((index) => ({ kind: "deliver" as const, index })),
+  // An index into the calls made so far, wrapped: every call stays reachable.
+  fc.nat().map((index) => ({ kind: "return" as const, index })),
+  fc.nat().map((index) => ({ kind: "fail" as const, index })),
+  fc.nat().map((index) => ({ kind: "deliver" as const, index })),
   fc.record({ threadId: threadIdArb, environmentId: environmentIdArb })
     .map((command) => ({ kind: "otherWindow" as const, ...command })),
 );
@@ -89,7 +90,7 @@ function run(commands: readonly Command[]): void {
       case "return":
       case "fail":
       case "deliver": {
-        const call = calls[command.index];
+        const call = calls.length > 0 ? calls[command.index % calls.length] : undefined;
         if (!call) break;
         const threadId = call.selection.threadId as ThreadId;
         if (command.kind === "deliver") {
@@ -147,7 +148,7 @@ function run(commands: readonly Command[]): void {
 
 describe("the window's in-flight environment choices", () => {
   it("hold each thread's choice until its runtime catches up, across thread switches", () => {
-    fc.assert(fc.property(fc.array(commandArb, { minLength: 4, maxLength: 24 }), (commands) => {
+    fc.assert(fc.property(fc.array(commandArb, { minLength: 4, maxLength: 24, size: "max" }), (commands) => {
       run(commands);
     }));
   });
