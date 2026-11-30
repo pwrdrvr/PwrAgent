@@ -189,19 +189,26 @@ const DISPLAY_LABELS: Record<string, string> = {
 
 const FILE_NAME_LANGUAGES: Record<string, SupportedSyntaxLanguage> = {
   dockerfile: "docker",
+  containerfile: "docker",
   makefile: "make",
   gnumakefile: "make",
+  gemfile: "ruby",
+  rakefile: "ruby",
   ".bashrc": "bash",
   ".zshrc": "bash",
   ".profile": "bash",
   ".env": "ini",
   ".gitignore": "ini",
+  ".gitattributes": "ini",
+  ".editorconfig": "ini",
+  ".dockerignore": "ini",
 };
 
 const EXTENSION_LANGUAGES: Record<string, SupportedSyntaxLanguage> = {
   bash: "bash",
   c: "c",
   cc: "cpp",
+  cfg: "ini",
   cjs: "javascript",
   conf: "ini",
   cpp: "cpp",
@@ -213,6 +220,7 @@ const EXTENSION_LANGUAGES: Record<string, SupportedSyntaxLanguage> = {
   dockerfile: "docker",
   ex: "elixir",
   exs: "elixir",
+  fish: "bash",
   go: "go",
   gql: "graphql",
   graphql: "graphql",
@@ -242,11 +250,14 @@ const EXTENSION_LANGUAGES: Record<string, SupportedSyntaxLanguage> = {
   patch: "diff",
   php: "php",
   prisma: "prisma",
+  properties: "ini",
   proto: "proto",
   ps1: "powershell",
   py: "python",
+  pyi: "python",
   rb: "ruby",
   rs: "rust",
+  sass: "scss",
   scala: "scala",
   scss: "scss",
   sh: "bash",
@@ -308,6 +319,12 @@ export function inferSyntaxLanguageFromPath(
   const byName = ownLookup(FILE_NAME_LANGUAGES, baseName);
   if (byName) {
     return byName;
+  }
+  if (baseName.startsWith("dockerfile.")) {
+    return "docker";
+  }
+  if (baseName.startsWith("makefile.")) {
+    return "make";
   }
   const dotIndex = baseName.lastIndexOf(".");
   if (dotIndex <= 0 || dotIndex === baseName.length - 1) {

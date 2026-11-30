@@ -165,16 +165,18 @@ describe("application IPC", () => {
       const content = '{"title":"Widget","id":9007199254740993}';
       await writeFile(filePath, content);
       expect(await read(filePath)).toEqual({ path: filePath, content });
-      for (const name of ["config.yml", "pyproject.toml", "events.ndjson", "rows.tsv", "build.log"]) {
+      for (const name of ["config.yml", "pyproject.toml", "events.ndjson", "rows.tsv", "build.log", "script.js", "main.ts"]) {
         await writeFile(path.join(root, name), "x");
         expect(await read(path.join(root, name))).toEqual({ path: path.join(root, name), content: "x" });
       }
-      for (const name of ["script.js", ".env", "secrets.env"]) {
+      for (const name of [".env", ".env.local", "secrets.env", "server.key", "cert.pem", "archive.zip"]) {
         expect(await read(path.join(root, name))).toMatchObject({ error: "This file type cannot be previewed." });
       }
       await writeFile(path.join(root, ".env"), "SECRET=1");
       await symlink(path.join(root, ".env"), path.join(root, "notes.txt"));
+      await symlink(path.join(root, ".env"), path.join(root, "sneaky.ts"));
       expect(await read(path.join(root, "notes.txt"))).toMatchObject({ error: "This file type cannot be previewed." });
+      expect(await read(path.join(root, "sneaky.ts"))).toMatchObject({ error: "This file type cannot be previewed." });
       expect(await read(path.join(root, "missing.json"))).toMatchObject({ error: expect.stringContaining("does not exist") });
       const directory = path.join(root, "directory.json");
       await mkdir(directory);

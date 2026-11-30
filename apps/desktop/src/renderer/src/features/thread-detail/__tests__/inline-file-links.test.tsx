@@ -118,30 +118,138 @@ describe("inline file links", () => {
     }
   });
 
-  it("offers an editor action for existing unsupported files and preserves location suffixes", async () => {
-    const resolveTranscriptFiles = vi.fn(async () => ({ files: [{ reference: "src/code.ts:8:2", path: "/owner/project/src/code.ts", line: 8, column: 2, previewable: false }] }));
+  it("opens previewable source code chips in-app with #L line ranges and renders no inline editor badge", async () => {
+    const reference = "src/code.ts#L2-L3";
+    const path = "/owner/project/src/code.ts";
+    const resolveTranscriptFiles = vi.fn(async () => ({
+      files: [{ reference, path, line: 2, endLine: 3, previewable: true }],
+    }));
+    const readMarkdownFile = vi.fn(async () => ({
+      path,
+      content: "const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n",
+    }));
+    const openApplication = vi.fn(async () => ({ opened: true as const }));
+    const { container } = render(
+      <ThreadMarkdown
+        applications={applications}
+        fileViewerContext={context}
+        desktopApi={{ resolveTranscriptFiles, openApplication, readMarkdownFile, platform: "darwin" }}
+        text={`Inspect \`${reference}\` and \`missing.md\`.`}
+      />,
+    );
+    const chip = await screen.findByRole("link", { name: reference });
+    expect(container.querySelector(".thread-markdown__editor-link")).toBeNull();
+    expect(chip).toHaveAttribute(
+      "data-tooltip",
+      `Preview ${path} (Option+Click to open in VS Code)`,
+    );
+
+    // Plain click opens in-app viewer scrolled to lines 2-3.
+    fireEvent.click(chip);
+    const dialog = await screen.findByRole("dialog", { name: `Code document: ${reference}` });
+    expect(readMarkdownFile).toHaveBeenCalledWith({ path, thread: context.thread });
+    expect(
+      [...dialog.querySelectorAll('[data-state="target"]')].map((line) => line.getAttribute("data-line")),
+    ).toEqual(["2", "3"]);
+    expect(openApplication).not.toHaveBeenCalled();
+
+    // Header one-click Open in Editor still works.
+    fireEvent.click(within(dialog).getByRole("button", { name: `Open file in VS Code: ${reference}` }));
+    expect(openApplication).toHaveBeenCalledWith({
+      applicationId: "code",
+      kind: "editor",
+      targetPath: path,
+      targetLine: 2,
+      targetColumn: undefined,
+    });
+  });
+
+  it("offers Open in Editor, Reveal, and Copy path in a right-click context menu and Alt+Click for editor launch", async () => {
+    const reference = "src/code.ts:8:2";
+    const path = "/owner/project/src/code.ts";
+    const resolveTranscriptFiles = vi.fn(async () => ({
+      files: [{ reference, path, line: 8, column: 2, previewable: true }],
+    }));
+    const openApplication = vi.fn(async () => ({ opened: true as const }));
+    const revealPath = vi.fn(async () => ({ opened: true as const }));
+    const copyText = vi.fn(async () => undefined);
+    const readMarkdownFile = vi.fn(async () => ({ path, content: "export const x = 1;\n" }));
+    const { container } = render(
+      <ThreadMarkdown
+        applications={applications}
+        fileViewerContext={context}
+        desktopApi={{ resolveTranscriptFiles, openApplication, revealPath, copyText, readMarkdownFile, platform: "darwin" }}
+        text={`Open \`${reference}\`.`}
+      />,
+    );
+    const chip = await screen.findByRole("link", { name: reference });
+    expect(container.querySelector(".thread-markdown__editor-link")).toBeNull();
+
+    // Alt/Option+Click jumps directly to the configured editor without opening the modal.
+    fireEvent.click(chip, { altKey: true });
+    expect(openApplication).toHaveBeenCalledWith({
+      applicationId: "code",
+      kind: "editor",
+      targetPath: path,
+      targetLine: 8,
+      targetColumn: 2,
+    });
+    expect(readMarkdownFile).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog")).toBeNull();
+
+    // Right-click opens context menu with Open in VS Code, Preview, Reveal in Finder, Copy path.
+    openApplication.mockClear();
+    fireEvent.contextMenu(chip, { clientX: 120, clientY: 140 });
+    const menu = await screen.findByRole("menu", { name: `File actions for ${reference}` });
+    fireEvent.click(within(menu).getByRole("menuitem", { name: /Open in VS Code/ }));
+    expect(openApplication).toHaveBeenCalledWith({
+      applicationId: "code",
+      kind: "editor",
+      targetPath: path,
+      targetLine: 8,
+      targetColumn: 2,
+    });
+
+    fireEvent.contextMenu(chip, { clientX: 120, clientY: 140 });
+    const menu2 = await screen.findByRole("menu", { name: `File actions for ${reference}` });
+    fireEvent.click(within(menu2).getByRole("menuitem", { name: "Reveal in Finder" }));
+    expect(revealPath).toHaveBeenCalledWith({ path });
+
+    fireEvent.contextMenu(chip, { clientX: 120, clientY: 140 });
+    const menu3 = await screen.findByRole("menu", { name: `File actions for ${reference}` });
+    fireEvent.click(within(menu3).getByRole("menuitem", { name: "Copy path" }));
+    await waitFor(() => expect(copyText).toHaveBeenCalledWith(path));
+  });
+
+  it("offers right-click editor action for non-previewable files without an inline editor button", async () => {
+    const resolveTranscriptFiles = vi.fn(async () => ({ files: [{ reference: ".env.local:8:2", path: "/owner/project/.env.local", line: 8, column: 2, previewable: false }] }));
     const openApplication = vi.fn(async () => ({ opened: true as const }));
     const readMarkdownFile = vi.fn();
-    render(<ThreadMarkdown applications={applications} fileViewerContext={context}
-      desktopApi={{ resolveTranscriptFiles, openApplication, readMarkdownFile }} text="Open `src/code.ts:8:2` and `missing.md`." />);
-    fireEvent.click(await screen.findByRole("button", { name: "Open file in VS Code: src/code.ts:8:2" }));
-    expect(openApplication).toHaveBeenCalledWith({ applicationId: "code", kind: "editor", targetPath: "/owner/project/src/code.ts", targetLine: 8, targetColumn: 2 });
+    const { container } = render(<ThreadMarkdown applications={applications} fileViewerContext={context}
+      desktopApi={{ resolveTranscriptFiles, openApplication, readMarkdownFile }} text="Open `.env.local:8:2` and `missing.md`." />);
+    await waitFor(() => expect(container.querySelector(".thread-markdown__file-link")).not.toBeNull());
+    const token = screen.getByText(".env.local:8:2");
+    expect(container.querySelector(".thread-markdown__editor-link")).toBeNull();
     expect(screen.queryByRole("link")).toBeNull();
+    fireEvent.contextMenu(token);
+    const menu = await screen.findByRole("menu", { name: "File actions for .env.local:8:2" });
+    expect(within(menu).queryByRole("menuitem", { name: "Preview in PwrAgent" })).toBeNull();
+    fireEvent.click(within(menu).getByRole("menuitem", { name: /Open in VS Code/ }));
+    expect(openApplication).toHaveBeenCalledWith({ applicationId: "code", kind: "editor", targetPath: "/owner/project/.env.local", targetLine: 8, targetColumn: 2 });
     expect(readMarkdownFile).not.toHaveBeenCalled();
   });
 
-  it.each(["main.ts", "repaired.app", "unknown.custom"])("opens resolved %s with the OS default", async (name) => {
+  it.each([".env.local", "repaired.app", "unknown.custom"])("opens resolved non-previewable %s with the OS default and renders no inline editor badge", async (name) => {
     const path = `/owner/project/${name}`;
     const resolveTranscriptFiles = vi.fn(async () => ({ files: [{ reference: name, path, previewable: false }] }));
     const openPath = vi.fn(async () => ({ opened: true as const }));
     const openApplication = vi.fn(async () => ({ opened: true as const }));
-    render(<ThreadMarkdown applications={applications} fileViewerContext={context}
+    const { container } = render(<ThreadMarkdown applications={applications} fileViewerContext={context}
       desktopApi={{ resolveTranscriptFiles, openPath, openApplication }} text={`Open \`${name}\`.`} />);
     fireEvent.click(await screen.findByRole("link", { name }));
     expect(openPath).toHaveBeenCalledExactlyOnceWith({ path });
     expect(openApplication).not.toHaveBeenCalled();
-    expect(Boolean(screen.queryByRole("button", { name: `Open file in VS Code: ${name}` })))
-      .toBe(name === "main.ts");
+    expect(container.querySelector(".thread-markdown__editor-link")).toBeNull();
   });
 
   it("opens report.json through the OS when its symlink target cannot be previewed", async () => {
@@ -171,7 +279,9 @@ describe("inline file links", () => {
     expect(resolveTranscriptFiles).toHaveBeenCalledWith(expect.objectContaining({ federationTarget, thread: context.thread }));
     expect(readMarkdownFile).toHaveBeenCalledWith({ path: "/remote/notes.md", thread: context.thread, federationTarget });
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
-    fireEvent.click(screen.getByRole("button", { name: "Open file in VS Code: notes.md" }));
+    fireEvent.contextMenu(screen.getByRole("link", { name: "notes.md" }));
+    const menu = await screen.findByRole("menu", { name: "File actions for notes.md" });
+    fireEvent.click(within(menu).getByRole("menuitem", { name: /Open in VS Code/ }));
     expect(openApplication).toHaveBeenCalledWith(expect.objectContaining({ federationTarget, targetPath: "/remote/notes.md" }));
   });
 

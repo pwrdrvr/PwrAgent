@@ -1,0 +1,167 @@
+import fc from "fast-check";
+import { describe, expect, it } from "vitest";
+import { filePreviewKind, isFilePreviewPath } from "../file-preview";
+import { splitFileLineSuffix, transcriptFileReference } from "../transcript-file-reference";
+
+const safeSegment = fc.stringMatching(/^[a-zA-Z0-9_-]{1,12}$/).filter(
+  (segment) => !/^(?:\.codex|\.ssh|\.aws|\.gnupg|\.kube|rollout-)/i.test(segment),
+);
+
+const pathPrefix = fc.tuple(
+  fc.constantFrom("/", "C:\\"),
+  fc.array(safeSegment, { minLength: 1, maxLength: 3 }),
+).map(([root, segments]) => {
+  const sep = root === "/" ? "/" : "\\";
+  return { prefix: `${root}${segments.join(sep)}${sep}`, sep };
+});
+
+function randomizeCase(value: string, mask: number): string {
+  return [...value]
+    .map((char, index) => ((mask >> (index % 16)) & 1 ? char.toUpperCase() : char.toLowerCase()))
+    .join("");
+}
+
+describe("file preview security and classification properties", () => {
+  it("never marks .env* or *.env* files as previewable across separators, suffixes, and casing", () => {
+    fc.assert(
+      fc.property(
+        pathPrefix,
+        fc.constantFrom(
+          ".env",
+          ".env.local",
+          ".env.production",
+          ".env.development.ts",
+          ".env.json",
+          ".env.yaml",
+          ".envrc",
+          "production.env",
+          "app.env.local",
+          "config.env.ts",
+          "service.env.yaml",
+        ),
+        fc.integer({ min: 0, max: 65535 }),
+        ({ prefix }, name, mask) => {
+          const fullPath = `${prefix}${randomizeCase(name, mask)}`;
+          expect(filePreviewKind(fullPath)).toBeUndefined();
+          expect(isFilePreviewPath(fullPath)).toBe(false);
+        },
+      ),
+    );
+  });
+
+  it("never marks private key, credential, or secret-directory files as previewable", () => {
+    fc.assert(
+      fc.property(
+        pathPrefix,
+        fc.oneof(
+          fc.tuple(
+            safeSegment,
+            fc.constantFrom("pem", "key", "p12", "pfx", "jks", "keystore", "p8", "ppk", "kdbx", "tfvars"),
+          ).map(([stem, ext]) => `${stem}.${ext}`),
+          fc.tuple(
+            safeSegment,
+            fc.constantFrom("pem", "p12", "pfx", "jks", "p8", "ppk", "kdbx"),
+            fc.constantFrom("txt", "json", "ts", "md"),
+          ).map(([stem, secretExt, outerExt]) => `${stem}.${secretExt}.${outerExt}`),
+          fc.constantFrom(
+            ".npmrc",
+            ".netrc",
+            ".pypirc",
+            ".git-credentials",
+            "id_rsa",
+            "id_ed25519",
+            "id_ed25519.txt",
+            "credentials.json",
+            ".credentials.json",
+            "secrets.yaml",
+            "secrets.json",
+            "master.key",
+          ),
+          fc.tuple(
+            fc.constantFrom(".ssh", ".aws", ".gnupg", ".kube"),
+            safeSegment,
+            fc.constantFrom("ts", "json", "yaml", "txt", "conf", "md"),
+          ).map(([dir, stem, ext]) => `${dir}/${stem}.${ext}`),
+        ),
+        fc.integer({ min: 0, max: 65535 }),
+        ({ prefix, sep }, leaf, mask) => {
+          const fullPath = `${prefix}${randomizeCase(leaf.replace(/\//g, sep), mask)}`;
+          expect(filePreviewKind(fullPath)).toBeUndefined();
+          expect(isFilePreviewPath(fullPath)).toBe(false);
+        },
+      ),
+    );
+  });
+
+  it("never marks Codex session logs, root files, or rollout-* paths as previewable", () => {
+    fc.assert(
+      fc.property(
+        pathPrefix,
+        fc.constantFrom("jsonl", "json", "ts", "md", "txt", "yaml"),
+        safeSegment,
+        fc.integer({ min: 0, max: 65535 }),
+        ({ prefix, sep }, ext, stem, mask) => {
+          const candidates = [
+            `${prefix}${randomizeCase(".codex", mask)}${sep}${randomizeCase("sessions", mask)}${sep}2026${sep}${stem}.${ext}`,
+            `${prefix}${randomizeCase(".codex", mask)}${sep}${randomizeCase("archived_sessions", mask)}${sep}${stem}.${ext}`,
+            `${prefix}${randomizeCase(".codex", mask)}${sep}${randomizeCase("secrets", mask)}${sep}${stem}.${ext}`,
+            `${prefix}${randomizeCase(".codex", mask)}${sep}${stem}.${ext}`,
+            `${prefix}${randomizeCase("rollout-", mask)}${stem}.${ext}`,
+          ];
+          for (const candidate of candidates) {
+            expect(filePreviewKind(candidate)).toBeUndefined();
+            expect(isFilePreviewPath(candidate)).toBe(false);
+          }
+        },
+      ),
+    );
+  });
+
+  it("classifies safe source-code paths consistently across separators and casing", () => {
+    fc.assert(
+      fc.property(
+        pathPrefix,
+        safeSegment.filter((stem) => !/^(?:id_(?:rsa|dsa|ecdsa|ed25519)|credentials|secrets|service[-_]account|settings-secrets|master)$/i.test(stem)),
+        fc.constantFrom(
+          "ts", "tsx", "js", "jsx", "mjs", "cjs", "mts", "cts", "py", "rs", "go",
+          "java", "c", "cpp", "h", "hpp", "cs", "rb", "sh", "zsh", "css", "scss",
+          "less", "sql", "xml", "svg", "swift", "kt", "php", "lua", "zig",
+        ),
+        fc.integer({ min: 0, max: 65535 }),
+        ({ prefix }, stem, ext, mask) => {
+          const lowerPath = `${prefix}${stem}.${ext}`;
+          const mixedPath = `${prefix}${stem}.${randomizeCase(ext, mask)}`;
+          expect(filePreviewKind(lowerPath)).toBe("code");
+          expect(filePreviewKind(mixedPath)).toBe("code");
+          expect(isFilePreviewPath(mixedPath)).toBe(true);
+        },
+      ),
+    );
+  });
+
+  it("preserves file paths and normalizes #L line and range suffixes", () => {
+    fc.assert(
+      fc.property(
+        pathPrefix,
+        safeSegment,
+        fc.constantFrom("ts", "tsx", "py", "rs", "md"),
+        fc.integer({ min: 1, max: 10000 }),
+        fc.integer({ min: 1, max: 10000 }),
+        ({ prefix }, stem, ext, lineA, lineB) => {
+          const basePath = `${prefix}${stem}.${ext}`;
+          expect(splitFileLineSuffix(`${basePath}#L${lineA}`)).toEqual({
+            path: basePath,
+            line: lineA,
+          });
+          const expectedMin = Math.min(lineA, lineB);
+          const expectedMax = Math.max(lineA, lineB);
+          const expected = expectedMin === expectedMax
+            ? { path: basePath, line: expectedMin }
+            : { path: basePath, line: expectedMin, endLine: expectedMax };
+          expect(splitFileLineSuffix(`${basePath}#L${lineA}-L${lineB}`)).toEqual(expected);
+          expect(transcriptFileReference(`${basePath}#L${lineA}-L${lineB}`)).toEqual(expected);
+        },
+      ),
+    );
+  });
+});

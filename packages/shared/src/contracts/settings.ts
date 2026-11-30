@@ -2988,6 +2988,7 @@ export type ResolvedTranscriptFile = {
   reference: string;
   path: string;
   line?: number;
+  endLine?: number;
   column?: number;
   previewable: boolean;
 };
@@ -3000,6 +3001,7 @@ export type MarkdownFileViewerFile = {
   path: string;
   label: string;
   line?: number;
+  endLine?: number;
   column?: number;
 };
 

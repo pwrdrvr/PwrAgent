@@ -130,8 +130,8 @@ describe("ThreadMarkdown", () => {
       "file:///Users/fixture-user/PwrAgent/AGENTS.md"
     );
     expect(screen.getByRole("link", { name: "AGENTS.md" })).toHaveAttribute(
-      "title",
-      "/Users/fixture-user/PwrAgent/AGENTS.md"
+      "data-tooltip",
+      "Open /Users/fixture-user/PwrAgent/AGENTS.md"
     );
     expect(
       screen.getByRole("link", { name: "AGENTS.md" }).querySelector('[role="button"]')
@@ -164,8 +164,8 @@ describe("ThreadMarkdown", () => {
       );
 
       expect(screen.getByRole("link", { name: "AGENTS.md" })).toHaveAttribute(
-        "title",
-        "~/PwrAgent/AGENTS.md"
+        "data-tooltip",
+        "Open ~/PwrAgent/AGENTS.md"
       );
     } finally {
       windowWithHomeDir.__pwragentHomeDir = previousHomeDir;
@@ -516,7 +516,7 @@ describe("ThreadMarkdown", () => {
       />
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Open file in Zed: AGENTS.md" }));
+    fireEvent.click(screen.getByRole("link", { name: "AGENTS.md" }), { altKey: true });
 
     await waitFor(() => {
       expect(openApplication).toHaveBeenCalledWith({
@@ -779,13 +779,12 @@ describe("ThreadMarkdown", () => {
     );
 
     expect(screen.getByRole("link", { name: fileName })).toHaveAttribute(
-      "title",
-      `/repo/PwrAgent/${fileName}`
+      "data-tooltip",
+      `Preview /repo/PwrAgent/${fileName} (Alt+Click to open in Zed)`
     );
+    expect(document.querySelector(".thread-markdown__editor-link")).toBeNull();
 
-    fireEvent.click(
-      screen.getByRole("button", { name: `Open file in Zed: ${fileName}` })
-    );
+    fireEvent.click(screen.getByRole("link", { name: fileName }), { altKey: true });
 
     await waitFor(() => {
       expect(openApplication).toHaveBeenCalledWith({
@@ -903,23 +902,32 @@ describe("ThreadMarkdown", () => {
       />
     );
 
+    expect(document.querySelector(".thread-markdown__editor-link")).toBeNull();
     fireEvent.click(screen.getByRole("link", { name: ".env" }));
-    fireEvent.click(screen.getByRole("link", { name: "main.py" }));
-
     expect(openPath).toHaveBeenCalledWith({ path: "/repo/PwrAgent/.env" });
-    expect(openPath).toHaveBeenCalledWith({ path: "/repo/PwrAgent/main.py" });
     expect(openApplication).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Open file in Zed: .env" }));
-    fireEvent.click(screen.getByRole("button", { name: "Open file in Zed: main.py" }));
-    await waitFor(() => expect(openApplication).toHaveBeenCalledTimes(2));
     expect(readMarkdownFile).not.toHaveBeenCalled();
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+
+    // Source code opens in the in-app viewer on plain click.
+    fireEvent.click(screen.getByRole("link", { name: "main.py" }));
+    expect(await screen.findByRole("dialog", { name: "Code document: main.py" }))
+      .toBeInTheDocument();
+    expect(readMarkdownFile).toHaveBeenCalledWith({ path: "/repo/PwrAgent/main.py" });
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+
+    // Alt+Click opens either file directly in the configured editor.
+    fireEvent.click(screen.getByRole("link", { name: ".env" }), { altKey: true });
+    fireEvent.click(screen.getByRole("link", { name: "main.py" }), { altKey: true });
+    await waitFor(() => expect(openApplication).toHaveBeenCalledTimes(2));
   });
 
-  it("passes local file link line and column metadata to the configured editor", async () => {
+  it("passes local file link line and column metadata to the configured editor via Alt+Click and context menu", async () => {
     const openApplication = vi.fn(async () => ({ opened: true as const }));
+    const revealPath = vi.fn(async () => ({ opened: true as const }));
+    const copyText = vi.fn(async () => undefined);
 
-    render(
+    const { container } = render(
       <ThreadMarkdown
         applications={{
           editors: [
@@ -945,12 +953,14 @@ describe("ThreadMarkdown", () => {
             discovery: { candidates: [] },
           },
         }}
-        desktopApi={{ openApplication }}
+        desktopApi={{ openApplication, revealPath, copyText, platform: "darwin" }}
         text={"Open [source](/repo/PwrAgent/src/main.ts:12:4)."}
       />
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "Open file in VS Code: source" }));
+    expect(container.querySelector(".thread-markdown__editor-link")).toBeNull();
+    const link = screen.getByRole("link", { name: "source" });
+    fireEvent.click(link, { altKey: true });
 
     await waitFor(() => {
       expect(openApplication).toHaveBeenCalledWith({
@@ -961,6 +971,78 @@ describe("ThreadMarkdown", () => {
         targetColumn: 4,
       });
     });
+
+    openApplication.mockClear();
+    fireEvent.contextMenu(link, { clientX: 80, clientY: 90 });
+    const menu = await screen.findByRole("menu", { name: "File actions for source" });
+    fireEvent.click(within(menu).getByRole("menuitem", { name: /Open in VS Code/ }));
+    expect(openApplication).toHaveBeenCalledWith({
+      applicationId: "vscode",
+      kind: "editor",
+      targetPath: "/repo/PwrAgent/src/main.ts",
+      targetLine: 12,
+      targetColumn: 4,
+    });
+
+    fireEvent.contextMenu(link, { clientX: 80, clientY: 90 });
+    const revealMenu = await screen.findByRole("menu", { name: "File actions for source" });
+    fireEvent.click(within(revealMenu).getByRole("menuitem", { name: "Reveal in Finder" }));
+    expect(revealPath).toHaveBeenCalledWith({ path: "/repo/PwrAgent/src/main.ts" });
+
+    fireEvent.contextMenu(link, { clientX: 80, clientY: 90 });
+    const copyMenu = await screen.findByRole("menu", { name: "File actions for source" });
+    fireEvent.click(within(copyMenu).getByRole("menuitem", { name: "Copy path" }));
+    await waitFor(() => expect(copyText).toHaveBeenCalledWith("/repo/PwrAgent/src/main.ts"));
+  });
+
+  it("renders a summary with many source-code links without per-link inline editor badges", async () => {
+    const readMarkdownFile = vi.fn(async ({ path }: { path: string }) => ({
+      path,
+      content: "line 1\nline 2\nline 3\nline 4\nline 5\n",
+    }));
+    const files = Array.from({ length: 16 }, (_, index) =>
+      `[module-${index}.tsx](/repo/src/module-${index}.tsx#L2-L4)`
+    ).join(", ");
+    const { container } = render(
+      <ThreadMarkdown
+        applications={{
+          editors: [
+            {
+              id: "vscode",
+              kind: "editor",
+              name: "VS Code",
+              source: "application",
+              appPath: "/Applications/Visual Studio Code.app",
+              canOpenWorkspace: true,
+            },
+          ],
+          terminals: [],
+          preferredEditorId: { value: "vscode", source: "config" },
+          preferredTerminalId: { value: "", source: "default" },
+          gh: {
+            enabled: { value: false, source: "default" },
+            path: { value: "", source: "default" },
+            discovery: { candidates: [] },
+          },
+          git: {
+            path: { value: "", source: "default" },
+            discovery: { candidates: [] },
+          },
+        }}
+        desktopApi={{ readMarkdownFile, openApplication: vi.fn(async () => ({ opened: true as const })) }}
+        text={`Updated ${files}.`}
+      />,
+    );
+
+    expect(container.querySelectorAll(".thread-markdown__editor-link")).toHaveLength(0);
+    expect(container.querySelectorAll(".app-icon")).toHaveLength(0);
+    expect(screen.getAllByRole("link")).toHaveLength(16);
+
+    fireEvent.click(screen.getByRole("link", { name: "module-3.tsx" }));
+    const dialog = await screen.findByRole("dialog", { name: "Code document: module-3.tsx" });
+    expect(
+      [...dialog.querySelectorAll('[data-state="target"]')].map((line) => line.getAttribute("data-line")),
+    ).toEqual(["2", "3", "4"]);
   });
 
   it("keeps bare repo paths and domain-like markdown filenames as plain text", () => {

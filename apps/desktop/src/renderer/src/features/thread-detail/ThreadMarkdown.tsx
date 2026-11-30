@@ -1,4 +1,5 @@
 import { filePreviewKind, isFilePreviewPath } from "@pwragent/shared/file-preview";
+import { splitFileLineSuffix } from "@pwragent/shared/transcript-file-reference";
 import { findSharedSkillNames, isSharedSkillName } from "@pwragent/shared/skill-origin";
 import { isThreadUrl, PWRAGENT_URL_SCHEME } from "@pwragent/shared/contracts/thread-link";
 import {
@@ -112,6 +113,10 @@ import {
   filePreviewDocumentName,
 } from "./FilePreview";
 import {
+  editorModifierLabel,
+  FileLinkContextMenu,
+} from "./FileLinkContextMenu";
+import {
   findMarkdownAnchorTarget,
   isSafeMarkdownFragmentUrl,
   orderedListGutter,
@@ -133,10 +138,12 @@ type ThreadMarkdownProps = {
     | "openMarkdownFileViewer"
     | "openPath"
     | "onHtmlPreviewNavigation"
+    | "platform"
     | "readConfigBootstrap"
     | "readHtmlPreviewAssets"
     | "readMarkdownFile"
     | "resolveTranscriptFiles"
+    | "revealPath"
   >;
   fileViewerContext?: MarkdownFileViewerContext;
   imageParts?: AppServerThreadImagePart[];
@@ -360,13 +367,22 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
     inlineFiles,
     editorApplication,
     openLocalFileInEditor,
+    openFileLinkContextMenu,
     viewLocalFile,
   } = useContext(MarkdownRenderContext)!;
   const target = inlineFiles.get(props.text);
   if (target) {
-    const canPreview = target.previewable && markdownProps.desktopApi?.readMarkdownFile;
+    const canPreview = Boolean(target.previewable && markdownProps.desktopApi?.readMarkdownFile);
+    const canOpenInEditor = Boolean(editorApplication && markdownProps.desktopApi?.openApplication);
+    const viewerTarget: MarkdownViewerTarget = { ...target, label: props.text };
     return (
-      <span className="thread-markdown__file-link" dir="ltr">
+      <span
+        className="thread-markdown__file-link"
+        dir="ltr"
+        onContextMenu={(event) => {
+          openFileLinkContextMenu(event, viewerTarget, canPreview);
+        }}
+      >
         {canPreview || markdownProps.desktopApi?.openPath ? (
           // A resolved file is actionable; unresolved inline code still copies.
           // The chip previews or opens, so the path copies from its own button.
@@ -374,11 +390,19 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
             <a
               className="thread-markdown__file-chip tooltip-target"
               href={`file://${encodeURI(target.path)}`}
-              data-tooltip={`${canPreview ? "Preview" : "Open"} ${tildifyPath(target.path)}`}
+              data-tooltip={localFileLinkTooltip({
+                path: target.path,
+                canPreview,
+                editorName: canOpenInEditor ? editorApplication?.name : undefined,
+                platform: markdownProps.desktopApi?.platform,
+              })}
               onClick={(event) => {
                 event.preventDefault();
+                if (isEditorModifierClick(event) && openLocalFileInEditor(target)) {
+                  return;
+                }
                 if (canPreview) {
-                  viewLocalFile({ ...target, label: props.text });
+                  viewLocalFile(viewerTarget);
                 } else {
                   openLocalFileWithOsDefault(markdownProps.desktopApi, target.path);
                 }
@@ -412,17 +436,6 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
             <code className="transcript-message__code" dir="ltr">{props.children}</code>
           </TranscriptCopyButton>
         )}
-        {isKnownTextFile(target.path) && editorApplication && markdownProps.desktopApi?.openApplication ? (
-          <button
-            type="button"
-            className="thread-markdown__editor-link"
-            aria-label={openFileInEditorLabel(props.text, editorApplication.name)}
-            title={openFileInEditorTitle(editorApplication.name)}
-            onClick={() => openLocalFileInEditor(target)}
-          >
-            <AppIcon application={editorApplication} className="thread-markdown__editor-link-icon" size={13} />
-          </button>
-        ) : null}
       </span>
     );
   }
@@ -445,11 +458,20 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
 type LocalFileTarget = {
   path: string;
   line?: number;
+  endLine?: number;
   column?: number;
 };
 
 type MarkdownViewerTarget = LocalFileTarget & {
   label: string;
+};
+
+type FileLinkMenuState = {
+  target: MarkdownViewerTarget;
+  canPreview: boolean;
+  x: number;
+  y: number;
+  trigger: HTMLElement | null;
 };
 
 type SkillActionTarget = AppServerSkillSummary & LocalFileTarget;
@@ -468,6 +490,11 @@ type MarkdownRenderState = {
   viewTable: (target: TableDocumentTarget) => void;
   openLocalFileInEditor: (target: LocalFileTarget) => boolean;
   openLocalFileLink: (event: MouseEvent<HTMLAnchorElement>, href: string, label: string) => void;
+  openFileLinkContextMenu: (
+    event: MouseEvent<HTMLElement>,
+    target: MarkdownViewerTarget,
+    canPreview: boolean,
+  ) => void;
   openSkillMarkdownInEditor: (skill: SkillActionTarget) => void;
   viewSkillMarkdown: (skill: SkillActionTarget) => void;
 };
@@ -529,7 +556,7 @@ function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: strin
     openSkillMarkdownInEditor,
     viewSkillMarkdown,
     openLocalFileLink,
-    openLocalFileInEditor,
+    openFileLinkContextMenu,
   } = useContext(MarkdownRenderContext)!;
   // Navigation membership affects these links, not the parsed document.
   // Subscribe in the leaf so unchanged Markdown is not parsed again.
@@ -670,7 +697,38 @@ function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: strin
     return <>{anchorProps.children}</>;
   }
 
-  const link = (
+  if (localTarget) {
+    const canPreview = isLocalPreviewFile && Boolean(props.desktopApi?.readMarkdownFile);
+    const canOpenInEditor = Boolean(editorApplication && props.desktopApi?.openApplication);
+    const targetLabel = label || fileNameFromPath(localTarget.path);
+    return (
+      <a
+        className="transcript-message__link tooltip-target"
+        data-tooltip={localFileLinkTooltip({
+          path: localTarget.path,
+          canPreview,
+          editorName: canOpenInEditor ? editorApplication?.name : undefined,
+          platform: props.desktopApi?.platform,
+        })}
+        href={href || undefined}
+        onClick={(event) => {
+          openLocalFileLink(event, href, label);
+        }}
+        onContextMenu={(event) => {
+          openFileLinkContextMenu(event, { ...localTarget, label: targetLabel }, canPreview);
+        }}
+        rel="noopener noreferrer"
+        target="_blank"
+      >
+        {isLocalPreviewFile ? (
+          <FileIcon className="thread-markdown__file-link-icon" size={12} aria-hidden="true" />
+        ) : null}
+        {linkedChildren}
+      </a>
+    );
+  }
+
+  return (
     <a
       className="transcript-message__link"
       href={href || undefined}
@@ -679,47 +737,11 @@ function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: strin
       }}
       rel="noopener noreferrer"
       target="_blank"
-      title={isLocalPreviewFile && localTarget
-        ? tildifyPath(localTarget.path)
-        : href || undefined}
+      title={href || undefined}
     >
-      {isLocalPreviewFile && localTarget ? (
-        <FileIcon className="thread-markdown__file-link-icon" size={12} aria-hidden="true" />
-      ) : null}
       {linkedChildren}
     </a>
   );
-
-  if (localTarget && isKnownTextFile(localTarget.path)) {
-    return (
-      <span className="thread-markdown__file-link">
-        {link}
-        {editorApplication && props.desktopApi?.openApplication ? (
-          <button
-            type="button"
-            className="thread-markdown__editor-link"
-            aria-label={openFileInEditorLabel(
-              label || fileNameFromPath(localTarget.path),
-              editorApplication.name,
-            )}
-            title={openFileInEditorTitle(editorApplication.name)}
-            onClick={(event) => {
-              event.stopPropagation();
-              openLocalFileInEditor(localTarget);
-            }}
-          >
-            <AppIcon
-              application={editorApplication}
-              className="thread-markdown__editor-link-icon"
-              size={13}
-            />
-          </button>
-        ) : null}
-      </span>
-    );
-  }
-
-  return link;
 }
 
 // Component types must outlive snapshot updates. Recreating them replaces the
@@ -1134,6 +1156,8 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
     useState<MarkdownViewerTarget>();
   const [tableViewerTarget, setTableViewerTarget] =
     useState<TableDocumentTarget>();
+  const [fileLinkMenu, setFileLinkMenu] =
+    useState<FileLinkMenuState>();
   const { files: inlineFiles, register: registerInlineFile } = useTranscriptFiles(props.desktopApi, props.fileViewerContext);
   const editorApplication = useMemo(
     () =>
@@ -1248,8 +1272,12 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
         return;
       }
 
+      event.preventDefault();
+      if (isEditorModifierClick(event) && openLocalFileInEditor(target)) {
+        return;
+      }
+
       if (isFilePreviewPath(target.path) && props.desktopApi?.readMarkdownFile) {
-        event.preventDefault();
         setMarkdownViewerTarget({
           ...target,
           label: label || fileNameFromPath(target.path),
@@ -1257,10 +1285,33 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
         return;
       }
 
-      event.preventDefault();
       openLocalFileWithOsDefault(props.desktopApi, target.path);
     },
-    [props.desktopApi]
+    [openLocalFileInEditor, props.desktopApi]
+  );
+
+  const openFileLinkContextMenu = useCallback(
+    (
+      event: MouseEvent<HTMLElement>,
+      target: MarkdownViewerTarget,
+      canPreview: boolean,
+    ): void => {
+      event.preventDefault();
+      event.stopPropagation();
+      const trigger = event.currentTarget instanceof HTMLElement
+        ? event.currentTarget
+        : document.activeElement instanceof HTMLElement
+          ? document.activeElement
+          : null;
+      setFileLinkMenu({
+        target,
+        canPreview,
+        x: event.clientX,
+        y: event.clientY,
+        trigger,
+      });
+    },
+    [],
   );
 
   const viewSkillMarkdown = useCallback(
@@ -1309,6 +1360,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
     viewTable: setTableViewerTarget,
     openLocalFileInEditor,
     openLocalFileLink,
+    openFileLinkContextMenu,
     openSkillMarkdownInEditor,
     viewSkillMarkdown,
   }), [
@@ -1323,6 +1375,7 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
     inlineFiles,
     openLocalFileInEditor,
     openLocalFileLink,
+    openFileLinkContextMenu,
     openSkillMarkdownInEditor,
     viewSkillMarkdown,
   ]);
@@ -1390,6 +1443,20 @@ export const ThreadMarkdown = memo(function ThreadMarkdown(props: ThreadMarkdown
           target={tableViewerTarget}
         />
       ) : null}
+      {fileLinkMenu ? (
+        <FileLinkContextMenu
+          canPreview={fileLinkMenu.canPreview}
+          desktopApi={props.desktopApi}
+          editorApplication={editorApplication}
+          onClose={() => setFileLinkMenu(undefined)}
+          onOpenInEditor={openLocalFileInEditor}
+          onPreview={setMarkdownViewerTarget}
+          target={fileLinkMenu.target}
+          trigger={fileLinkMenu.trigger}
+          x={fileLinkMenu.x}
+          y={fileLinkMenu.y}
+        />
+      ) : null}
     </div>
   );
 });
@@ -1406,9 +1473,11 @@ function MarkdownDocumentModal(props: {
     | "openMarkdownFileViewer"
     | "openPath"
     | "onHtmlPreviewNavigation"
+    | "platform"
     | "readConfigBootstrap"
     | "readHtmlPreviewAssets"
     | "readMarkdownFile"
+    | "revealPath"
   >;
   editorApplication?: EditorApplication;
   fileViewerContext?: MarkdownFileViewerContext;
@@ -1500,6 +1569,7 @@ function MarkdownDocumentModal(props: {
                           path: props.target.path,
                           label: props.target.label,
                           line: props.target.line,
+                          endLine: props.target.endLine,
                           column: props.target.column,
                         },
                       })
@@ -1560,7 +1630,9 @@ function MarkdownDocumentModal(props: {
           ) : previewKind !== "markdown" ? (
             <FilePreviewBody
               content={loadState.content}
+              filePath={props.target.path}
               kind={previewKind}
+              targetEndLine={props.target.endLine}
               targetLine={props.target.line}
             />
           ) : (
@@ -1840,26 +1912,21 @@ function openLocalFileWithOsDefault(
     });
 }
 
-// This only controls the optional editor button. File opens always use the
-// OS default unless an in-app preview is available.
-const TEXT_FILE_EXTENSIONS = new Set([
-  "c", "cc", "cpp", "cs", "css", "csv", "cxx", "fish", "go", "graphql", "h", "hpp",
-  "htm", "html", "ini", "java", "js", "json", "jsonc", "jsonl", "jsx", "kt", "kts", "less",
-  "log", "lua", "m", "markdown", "md", "mdx", "mm", "ndjson", "php", "pl", "ps1", "py", "r",
-  "rb", "rs", "rst", "sass", "scala", "scss", "sh", "sql", "svelte", "swift", "tex",
-  "toml", "ts", "tsv", "tsx", "txt", "vue", "xml", "yaml", "yml", "zsh",
-]);
-const TEXT_FILE_NAMES = new Set([
-  ".bashrc", ".bash_profile", ".editorconfig", ".env", ".gitattributes", ".gitignore",
-  ".npmrc", ".zprofile", ".zshrc", "dockerfile", "gemfile", "license", "makefile", "readme",
-]);
+function isEditorModifierClick(event: MouseEvent): boolean {
+  return event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey;
+}
 
-function isKnownTextFile(filePath: string): boolean {
-  const name = filePath.split(/[/\\]/).at(-1)?.toLowerCase() ?? "";
-  const extension = /\.([^.]+)$/.exec(name)?.[1];
-  return TEXT_FILE_NAMES.has(name)
-    || name.startsWith(".env.")
-    || (extension !== undefined && TEXT_FILE_EXTENSIONS.has(extension));
+function localFileLinkTooltip(params: {
+  path: string;
+  canPreview: boolean;
+  editorName?: string;
+  platform?: string;
+}): string {
+  const displayPath = tildifyPath(params.path);
+  const action = params.canPreview ? "Preview" : "Open";
+  return params.editorName
+    ? `${action} ${displayPath} (${editorModifierLabel(params.platform)}+Click to open in ${params.editorName})`
+    : `${action} ${displayPath}`;
 }
 
 function localFileTargetFromHref(
@@ -1986,25 +2053,6 @@ function denormalizeMarkdownUrl(url: string): string {
   }
 
   return url;
-}
-
-function splitFileLineSuffix(filePath: string): {
-  path: string;
-  line?: number;
-  column?: number;
-} {
-  const match = /:(\d+)(?::(\d+))?$/.exec(filePath);
-  if (!match) {
-    return { path: filePath };
-  }
-
-  const line = Number.parseInt(match[1] ?? "", 10);
-  const column = match[2] ? Number.parseInt(match[2], 10) : undefined;
-  return {
-    path: filePath.slice(0, match.index),
-    ...(Number.isInteger(line) ? { line } : {}),
-    ...(Number.isInteger(column) ? { column } : {}),
-  };
 }
 
 function normalizeBlockquoteCopyText(text: string): string {
