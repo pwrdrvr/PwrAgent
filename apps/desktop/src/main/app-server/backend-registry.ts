@@ -746,6 +746,8 @@ import {
 import {
   isSteerableAgentTraffic,
   ThreadTurnQueue,
+  ThreadTurnQueueDispatchDeferred,
+  QUOTA_HOLD_REASON,
   ThreadTurnQueueDispatchRefused,
   type ThreadTurnQueueEntry,
   type ThreadTurnQueueLifecycleEvent,
@@ -4375,6 +4377,10 @@ export class DesktopBackendRegistry {
     await this.acpBackend.refreshManagedAntigravityCatalog(command);
   }
 
+  confirmAntigravitySignIn(): void {
+    this.acpBackend.confirmAntigravitySignIn();
+  }
+
   async invalidateProviderRuntimeSelections(params: {
     acp: boolean;
     acpRegistryIds?: readonly string[];
@@ -7320,6 +7326,7 @@ export class DesktopBackendRegistry {
   private async startAcpTurnLocked(
     params: Parameters<RegistryHostPorts["startAcpTurn"]>[0],
   ): Promise<{ backend: AppServerBackendKind; threadId: string; turnId: string }> {
+    this.acpBackend.assertQuotaAvailable(params.backend);
     const promptPayload = await inputToAcpPrompt(params.input, {
       owner: { backend: params.backend, threadId: params.threadId },
       privateStorageRoots: this.localFilePrivateStorageRoots,
@@ -7429,6 +7436,7 @@ export class DesktopBackendRegistry {
     const worktreeRoot = params.managedReviewLedger
       ? await resolveLocalReviewWorktreeRoot(sessionForTurn.cwd)
       : undefined;
+    this.acpBackend.assertQuotaAvailable(params.backend);
     const syntheticStartedTurnId = `pending:${params.threadId}:${Date.now()}`;
     if (params.managedReviewLedger) {
       this.managedReviewService.candidateLedger.armToolTurn(params, syntheticStartedTurnId, {
@@ -7481,6 +7489,7 @@ export class DesktopBackendRegistry {
               completedAt: Date.now(),
               error: {
                 message: error instanceof Error ? error.message : String(error),
+                ...(error instanceof ThreadTurnQueueDispatchDeferred ? { quotaHeldUntil: error.until } : {}),
               },
             },
           },
@@ -12136,11 +12145,12 @@ export class DesktopBackendRegistry {
 
   /** The queued messages a quiet restart carries, in the order they wait. */
   private restartQueuedSnapshot(): StoredRestartContinuation[] {
-    // The scheduler recovers lock holds unless the operator separately
-    // paused the entry. The checkpoint owns that explicit pause.
+    // The scheduler owns held actions and can rebuild them on Retry. An
+    // explicitly paused row belongs to this checkpoint instead.
     return this.threadTurnQueue.getAllQueuedEntries()
       .filter((entry) => !isGoalActivationEntry(entry.id) && !entry.restartContinuation && !entry.projectHold
-        && !(!entry.paused && entry.holdReason && isThreadLockRefusal(entry.holdReason)
+        && !(!entry.paused && entry.holdReason
+          && (isThreadLockRefusal(entry.holdReason) || entry.holdReason === QUOTA_HOLD_REASON)
           && scheduledActionIdFromTurnQueueEntry(entry.id)))
       .map((entry, position) => {
         const verification = this.durableRestartContinuations.get(entry.id)?.upgradeVerification;
@@ -15824,6 +15834,9 @@ export class DesktopBackendRegistry {
       await this.assertThreadNotLocked(request.backend, request.threadId);
     },
     isRestartGateClosed: () => this.isRestartGateClosed(),
+    canDeferForQuota: (request) => !this.threadTurnQueue.isAdmittedEntry(request.requestId),
+    isQuotaHeld: (request) => isAcpBackendId(request.backend)
+      && this.acpBackend.quotaHeldUntil(request.backend) !== undefined,
     isReviewAutoFixActive: (request) => this.threadTurnQueue.hasActiveReviewAutoFix(request)
       && this.getActiveTurnForThread(request)?.turnId === request.expectedTurnId,
     queue: async (params, messageOrigin, origin) => {
@@ -25890,8 +25903,9 @@ export class DesktopBackendRegistry {
       threadId: notification.params.threadId,
       turnId: lifecycleTurnId,
       status: event.notification.method,
-      ...(event.notification.method === "turn/failed"
+      ...(notification.method === "turn/failed"
         ? {
+            timedQuotaHold: isAcpBackendId(event.backend) && notification.params.turn.error.quotaHeldUntil !== undefined,
             errorMessage:
               errorMessageFromTerminalNotification(event.notification)
               ?? "The previous turn failed.",

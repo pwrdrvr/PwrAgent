@@ -13,6 +13,7 @@ import type { ProviderThreadSnapshotStorage } from "@pwragent/owner-core/provide
 import type { RetainedOwnerThreadStorage } from "@pwragent/owner-core/retained-owner-thread-storage";
 import { RetainedOwnerThreadStore } from "./retained-owner-thread-store";
 import { resolveActiveProfilePath } from "../profile";
+import type { AcpQuotaHoldStorage } from "../acp/acp-quota-holds";
 import type { ThreadSearchStorage } from "@pwragent/owner-core/thread-search-storage";
 import type { ScheduledThreadActionStorage } from "@pwragent/owner-core/scheduled-thread-action-storage";
 import { getAppStateDb, getAppRuntimeInstanceStore, getAppStateMode, getBootDecision, isAppStateInitialized, getAppScheduledThreadActionStore as getScheduledThreadActionStore } from "../state/app-state";
@@ -56,6 +57,17 @@ export function createProjectHeldWakeupStorage(): ProjectHeldWakeupStorage {
 }
 export function createRestartContinuationStorage(): RestartContinuationStorage {
   return new RestartContinuationStore(getAppStateDb().raw);
+}
+
+export function createAcpQuotaHoldStorage(db = getAppStateDb()): AcpQuotaHoldStorage {
+  const key = "acp_quota_holds_v1";
+  return {
+    read: () => db.getMeta(key),
+    update: (update) => db.raw.transaction(() => {
+      const next = update(db.getMeta(key));
+      if (next !== undefined) db.setMeta(key, next);
+    }).immediate(),
+  };
 }
 export function createThreadDependencyStorage(): ThreadDependencyStorage {
   return new ThreadDependencyStore(getAppStateDb().raw);

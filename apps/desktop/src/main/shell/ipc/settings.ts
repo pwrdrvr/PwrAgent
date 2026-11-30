@@ -1896,6 +1896,7 @@ export function registerSettingsIpcHandlers(
       });
       await getService(service).reLockAntigravityAutomationRestriction();
     },
+    onVerifiedSignIn: () => getDesktopBackendRegistry().confirmAntigravitySignIn(),
     // The same predicate that keeps the Grok vendor check out of E2E captures.
     updateChecksDisabled: grokUpdateChecksDisabled({ isPackaged: app?.isPackaged === true }),
   });
