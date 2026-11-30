@@ -12,10 +12,14 @@ import type {
   FactoryAutopilotCommand,
   FactoryAutopilotProjectSnapshot,
   FactoryAutopilotSyncPrInput,
+  FactoryLinkedThreadInfo,
   FactoryPolicy,
+  FactoryPrMergeableState,
   FactoryReviewComment,
   FactoryRun,
+  FactoryWalkthroughReviewTiming,
 } from "@pwragent/shared/factory-autopilot";
+import { normalizeFactoryPrUrl } from "@pwragent/shared/factory-walkthrough";
 import { isGitObjectId } from "@pwragent/shared/git-object-id";
 import { runGitCommand } from "../app-server/git-executable";
 import type { PrStatusTransition } from "../pr-status/pr-transitions";
@@ -124,6 +128,47 @@ export interface FactoryAutopilotRuntimeOptions {
     lookup: FactoryAutopilotGuardLookup,
   ) => Promise<Partial<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>>
     | Partial<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>;
+  resolveLinkedThreads?: () => Promise<Record<string, FactoryLinkedThreadInfo>> | Record<string, FactoryLinkedThreadInfo>;
+  readRunSpendUsd?: (run: FactoryRun) => Promise<number | undefined> | number | undefined;
+  snoozeThread?: (params: { threadRef: string; snoozedUntil: number | null }) => Promise<void>;
+  closePrAndSettle?: (params: {
+    projectKey: string;
+    repository: string;
+    prNumber: number;
+    prUrl: string;
+    settleThread: boolean;
+    linkedThread?: FactoryLinkedThreadInfo;
+  }) => Promise<{ closed: boolean; settled: boolean; settleRefusal?: string }>;
+  dispatchThreadMessage?: (params: {
+    threadRef: string;
+    message?: string;
+    reviewTiming: FactoryWalkthroughReviewTiming;
+  }) => Promise<{ messageStatus?: string; reviewStatus?: string }>;
+  squashMergePr?: (params: {
+    run?: FactoryRun;
+    projectKey: string;
+    repository: string;
+    prNumber: number;
+    prUrl: string;
+    headOid?: string;
+  }) => Promise<{ merged: boolean; summary: string }>;
+  onClientMergeCandidate?: (
+    run: FactoryRun,
+    prState: {
+      lifecycle?: "open" | "closed" | "merged";
+      draft?: boolean;
+      headOid?: string;
+      checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
+      mergeableState?: FactoryPrMergeableState;
+    },
+  ) => Promise<void>;
+  refreshPrDetails?: (params: {
+    projectKey: string;
+    run?: FactoryRun;
+    repository: string;
+    prNumber: number;
+    prUrl: string;
+  }) => Promise<void>;
   onTransition?: (result: FactoryAutopilotTransitionResult) => void | Promise<void>;
   onError?: (message: string, details?: Record<string, unknown>) => void;
   now?: () => number;
@@ -172,6 +217,10 @@ function parseSyncPrInput(raw: unknown): FactoryAutopilotSyncPrInput {
   const url = requireText(item.url, "url", 1024);
   const lifecycle = item.lifecycle === "open" || item.lifecycle === "closed" || item.lifecycle === "merged"
     ? item.lifecycle : undefined;
+  const mergeableState = item.mergeableState === "mergeable" || item.mergeableState === "conflicting"
+    || item.mergeableState === "dirty" || item.mergeableState === "blocked"
+    || item.mergeableState === "clean" || item.mergeableState === "unknown"
+    ? item.mergeableState : undefined;
   const checksState = item.checksState === "passed" || item.checksState === "failed"
     || item.checksState === "pending" || item.checksState === "absent" || item.checksState === "conflict"
     ? item.checksState : undefined;
@@ -190,6 +239,7 @@ function parseSyncPrInput(raw: unknown): FactoryAutopilotSyncPrInput {
     draft: typeof item.draft === "boolean" ? item.draft : undefined,
     firstParty: typeof item.firstParty === "boolean" ? item.firstParty : undefined,
     lifecycle,
+    mergeableState,
     changedFiles,
     checksState,
     reviewDecision,
@@ -530,6 +580,99 @@ function parseCommand(rawRequest: unknown): FactoryAutopilotCommand {
         evalCohortPath: optionalText(input.evalCohortPath, 1024),
       };
     }
+    case "snooze_run": {
+      const snoozedUntil = input.snoozedUntil === null
+        ? null
+        : (typeof input.snoozedUntil === "number" && Number.isFinite(input.snoozedUntil) && input.snoozedUntil > 0
+          ? input.snoozedUntil
+          : (() => { throw new Error("snoozedUntil must be a positive timestamp or null."); })());
+      return {
+        action: "snooze_run",
+        projectKey,
+        runId: optionalText(input.runId, 128),
+        prNumber: typeof input.prNumber === "number" && Number.isInteger(input.prNumber) && input.prNumber > 0
+          ? input.prNumber
+          : undefined,
+        prUrl: optionalText(input.prUrl, 1024),
+        threadRef: optionalText(input.threadRef, 1024),
+        snoozedUntil,
+      };
+    }
+    case "close_pr_and_settle": {
+      if (typeof input.prNumber !== "number" || !Number.isInteger(input.prNumber) || input.prNumber <= 0) {
+        throw new Error("prNumber must be a positive integer.");
+      }
+      return {
+        action: "close_pr_and_settle",
+        projectKey,
+        runId: optionalText(input.runId, 128),
+        prNumber: input.prNumber,
+        prUrl: requireText(input.prUrl, "prUrl", 1024),
+        settleThread: input.settleThread === true,
+      };
+    }
+    case "dispatch_thread_message": {
+      const timing = input.reviewTiming === "before_message" || input.reviewTiming === "after_message"
+        ? input.reviewTiming
+        : "none";
+      return {
+        action: "dispatch_thread_message",
+        projectKey,
+        runId: optionalText(input.runId, 128),
+        prNumber: typeof input.prNumber === "number" && Number.isInteger(input.prNumber) && input.prNumber > 0
+          ? input.prNumber
+          : undefined,
+        threadRef: requireText(input.threadRef, "threadRef", 1024),
+        message: optionalText(input.message, 8192),
+        reviewTiming: timing,
+      };
+    }
+    case "squash_merge_pr": {
+      if (typeof input.prNumber !== "number" || !Number.isInteger(input.prNumber) || input.prNumber <= 0) {
+        throw new Error("prNumber must be a positive integer.");
+      }
+      return {
+        action: "squash_merge_pr",
+        projectKey,
+        runId: optionalText(input.runId, 128),
+        prNumber: input.prNumber,
+        prUrl: requireText(input.prUrl, "prUrl", 1024),
+        headOid: optionalOid(input.headOid),
+      };
+    }
+    case "queue_client_auto_merge": {
+      if (typeof input.prNumber !== "number" || !Number.isInteger(input.prNumber) || input.prNumber <= 0) {
+        throw new Error("prNumber must be a positive integer.");
+      }
+      const headOid = optionalOid(input.headOid);
+      if (!headOid) throw new Error("Client auto-merge requires a valid head commit SHA.");
+      return {
+        action: "queue_client_auto_merge",
+        projectKey,
+        runId: optionalText(input.runId, 128),
+        prNumber: input.prNumber,
+        prUrl: requireText(input.prUrl, "prUrl", 1024),
+        headOid,
+      };
+    }
+    case "cancel_client_auto_merge":
+      return {
+        action: "cancel_client_auto_merge",
+        projectKey,
+        runId: requireText(input.runId, "runId", 128),
+      };
+    case "refresh_pr_details": {
+      if (typeof input.prNumber !== "number" || !Number.isInteger(input.prNumber) || input.prNumber <= 0) {
+        throw new Error("prNumber must be a positive integer.");
+      }
+      return {
+        action: "refresh_pr_details",
+        projectKey,
+        runId: optionalText(input.runId, 128),
+        prNumber: input.prNumber,
+        prUrl: requireText(input.prUrl, "prUrl", 1024),
+      };
+    }
     default:
       throw new Error(`Unsupported Factory Autopilot action: ${action}`);
   }
@@ -564,6 +707,25 @@ function mapReviewDecision(decision: string | undefined): "approved" | "changes_
   }
 }
 
+function mapMergeState(state: string | undefined): FactoryPrMergeableState | undefined {
+  switch (state) {
+    case "clean":
+      return "clean";
+    case "mergeable":
+      return "mergeable";
+    case "conflicting":
+      return "conflicting";
+    case "dirty":
+      return "dirty";
+    case "blocked":
+      return "blocked";
+    case "unknown":
+      return "unknown";
+    default:
+      return undefined;
+  }
+}
+
 export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOptions): FactoryAutopilotRuntime {
   const store = options.store ?? createFactoryAutopilotStorage();
   const now = options.now ?? Date.now;
@@ -589,12 +751,74 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
   async function buildSnapshot(projectKey: string, repository?: string): Promise<FactoryAutopilotProjectSnapshot> {
     const { policy, warnings } = await readPolicy(projectKey);
     knownProjects.set(projectKey, { repository: repository ?? knownProjects.get(projectKey)?.repository });
-    return engine.readProjectSnapshot({
+    const snapshot = engine.readProjectSnapshot({
       projectKey,
       repository: repository ?? knownProjects.get(projectKey)?.repository,
       policy,
       policyWarnings: warnings,
     });
+    if (options.readRunSpendUsd) {
+      for (const run of snapshot.runs) {
+        try {
+          const observedSpend = await options.readRunSpendUsd(run);
+          if (typeof observedSpend === "number" && Number.isFinite(observedSpend) && observedSpend > run.spendUsd) {
+            const updated = engine.applyEvent(projectKey, run.id, {
+              kind: "spend_recorded",
+              totalSpendUsd: observedSpend,
+              at: now(),
+            });
+            run.spendUsd = updated.run.spendUsd;
+          }
+        } catch {
+          // Non-fatal spend sync failure.
+        }
+      }
+      snapshot.todaySpendUsd = engine.readProjectSnapshot({
+        projectKey,
+        repository: snapshot.repository,
+        policy,
+        policyWarnings: warnings,
+      }).todaySpendUsd;
+    }
+    const linkedThreadsByPrUrl = options.resolveLinkedThreads
+      ? await options.resolveLinkedThreads()
+      : undefined;
+    if (linkedThreadsByPrUrl) {
+      snapshot.linkedThreadsByPrUrl = linkedThreadsByPrUrl;
+      snapshot.runs = snapshot.runs.map((run) => {
+        const key = normalizeFactoryPrUrl(run.prUrl);
+        const linkedThread = key ? linkedThreadsByPrUrl[key] : undefined;
+        return linkedThread ? { ...run, linkedThread } : run;
+      });
+    }
+    return snapshot;
+  }
+
+  function inferRepositoryFromPrUrl(prUrl: string | undefined, projectKey: string): string {
+    if (prUrl) {
+      try {
+        const parts = new URL(prUrl).pathname.split("/").filter(Boolean);
+        if (parts.length >= 2) return `${parts[0]}/${parts[1]}`;
+      } catch {
+        // Fall through to known project repository.
+      }
+    }
+    return knownProjects.get(projectKey)?.repository ?? "";
+  }
+
+  function findOrResolveRun(projectKey: string, runId?: string, prNumber?: number, prUrl?: string): FactoryRun | undefined {
+    if (runId) {
+      const byId = engine.readRun(projectKey, runId);
+      if (byId) return byId;
+    }
+    if (prNumber !== undefined) {
+      const normalized = normalizeFactoryPrUrl(prUrl);
+      const runs = store.listRuns(projectKey, 200);
+      return runs.find((run) =>
+        run.prNumber === prNumber
+        && (!normalized || !run.prUrl || normalizeFactoryPrUrl(run.prUrl) === normalized));
+    }
+    return undefined;
   }
 
   async function readGuardsForContext(lookup: FactoryAutopilotGuardLookup) {
@@ -626,7 +850,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
 
       case "sync_inventory": {
         requireLease();
-        const { policy, warnings } = await readPolicy(parsed.projectKey);
+        const { policy } = await readPolicy(parsed.projectKey);
         knownProjects.set(parsed.projectKey, { repository: parsed.repository });
         for (const pr of parsed.pullRequests) {
           if (pr.firstParty === false) continue;
@@ -647,12 +871,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
           });
           if (transition.changed) await options.onTransition?.(transition);
         }
-        return engine.readProjectSnapshot({
-          projectKey: parsed.projectKey,
-          repository: parsed.repository,
-          policy,
-          policyWarnings: warnings,
-        });
+        return await buildSnapshot(parsed.projectKey, parsed.repository);
       }
 
       case "attach_pr": {
@@ -672,6 +891,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
           draft: parsed.draft,
           firstParty: parsed.firstParty,
           lifecycle: parsed.lifecycle,
+          mergeableState: parsed.mergeableState,
           changedFiles: parsed.changedFiles,
           checksState: parsed.checksState,
           reviewDecision: parsed.reviewDecision,
@@ -919,6 +1139,202 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
         if (transition.changed) await options.onTransition?.(transition);
         return transition.run;
       }
+
+      case "snooze_run": {
+        requireLease();
+        const linkedMap = options.resolveLinkedThreads ? await options.resolveLinkedThreads() : undefined;
+        let run = findOrResolveRun(parsed.projectKey, parsed.runId, parsed.prNumber, parsed.prUrl);
+        const prUrl = parsed.prUrl ?? run?.prUrl;
+        const normalizedUrl = normalizeFactoryPrUrl(prUrl);
+        const linkedThread = normalizedUrl && linkedMap ? linkedMap[normalizedUrl] : undefined;
+        const threadRef = parsed.threadRef ?? linkedThread?.threadRef;
+        if (threadRef && options.snoozeThread) {
+          await options.snoozeThread({ threadRef, snoozedUntil: parsed.snoozedUntil });
+        }
+        // Snooze the target run AND any sibling runs in this project attached to the same thread.
+        const projectRuns = store.listRuns(parsed.projectKey, 200);
+        const targetRuns = new Map<string, FactoryRun>();
+        if (run) targetRuns.set(run.id, run);
+        if (threadRef && linkedMap) {
+          for (const candidate of projectRuns) {
+            const cKey = normalizeFactoryPrUrl(candidate.prUrl);
+            if (cKey && linkedMap[cKey]?.threadRef === threadRef) {
+              targetRuns.set(candidate.id, candidate);
+            }
+          }
+        }
+        if (targetRuns.size === 0 && parsed.prNumber && prUrl) {
+          const { policy } = await readPolicy(parsed.projectKey);
+          const repo = inferRepositoryFromPrUrl(prUrl, parsed.projectKey);
+          const created = engine.attachOrUpdateManualPr({
+            projectKey: parsed.projectKey,
+            repository: repo,
+            repositoryId: repo || parsed.projectKey,
+            prNumber: parsed.prNumber,
+            title: `Pull request #${parsed.prNumber}`,
+            url: prUrl,
+            policy,
+            guards,
+          });
+          targetRuns.set(created.run.id, created.run);
+        }
+        for (const target of targetRuns.values()) {
+          const transition = engine.applyEvent(parsed.projectKey, target.id, {
+            kind: "snooze_updated",
+            snoozedUntil: parsed.snoozedUntil,
+            reason: threadRef
+              ? (parsed.snoozedUntil ? "Snoozed thread and attached pull requests" : "Unsnoozed thread and attached pull requests")
+              : undefined,
+            at: now(),
+          }, guards);
+          if (transition.changed) await options.onTransition?.(transition);
+        }
+        return await buildSnapshot(parsed.projectKey);
+      }
+
+      case "close_pr_and_settle": {
+        requireLease();
+        if (!options.closePrAndSettle) {
+          throw new Error("Closing pull requests is unavailable in this host.");
+        }
+        const run = findOrResolveRun(parsed.projectKey, parsed.runId, parsed.prNumber, parsed.prUrl);
+        const repository = run?.repository || inferRepositoryFromPrUrl(parsed.prUrl, parsed.projectKey);
+        const linkedMap = options.resolveLinkedThreads ? await options.resolveLinkedThreads() : undefined;
+        const normalizedUrl = normalizeFactoryPrUrl(parsed.prUrl);
+        const linkedThread = normalizedUrl && linkedMap ? linkedMap[normalizedUrl] : undefined;
+        const result = await options.closePrAndSettle({
+          projectKey: parsed.projectKey,
+          repository,
+          prNumber: parsed.prNumber,
+          prUrl: parsed.prUrl,
+          settleThread: parsed.settleThread,
+          linkedThread,
+        });
+        if (run && result.closed) {
+          const transition = engine.applyEvent(parsed.projectKey, run.id, {
+            kind: "pr_observed",
+            prNumber: parsed.prNumber,
+            prUrl: parsed.prUrl,
+            lifecycle: "closed",
+            at: now(),
+          }, guards);
+          if (transition.changed) await options.onTransition?.(transition);
+        }
+        const snapshot = await buildSnapshot(parsed.projectKey, repository || undefined);
+        return { ...snapshot, actionResult: result };
+      }
+
+      case "dispatch_thread_message": {
+        requireLease();
+        if (!options.dispatchThreadMessage) {
+          throw new Error("Dispatching messages to threads is unavailable in this host.");
+        }
+        const result = await options.dispatchThreadMessage({
+          threadRef: parsed.threadRef,
+          message: parsed.message,
+          reviewTiming: parsed.reviewTiming,
+        });
+        const snapshot = await buildSnapshot(parsed.projectKey);
+        return { ...snapshot, actionResult: result };
+      }
+
+      case "squash_merge_pr": {
+        requireLease();
+        if (!options.squashMergePr) {
+          throw new Error("Squash merge is unavailable in this host.");
+        }
+        const run = findOrResolveRun(parsed.projectKey, parsed.runId, parsed.prNumber, parsed.prUrl);
+        const repository = run?.repository || inferRepositoryFromPrUrl(parsed.prUrl, parsed.projectKey);
+        const result = await options.squashMergePr({
+          run,
+          projectKey: parsed.projectKey,
+          repository,
+          prNumber: parsed.prNumber,
+          prUrl: parsed.prUrl,
+          headOid: parsed.headOid ?? run?.headOid,
+        });
+        if (run && result.merged) {
+          const transition = engine.applyEvent(parsed.projectKey, run.id, {
+            kind: "pr_observed",
+            prNumber: parsed.prNumber,
+            prUrl: parsed.prUrl,
+            lifecycle: "merged",
+            at: now(),
+          }, guards);
+          if (transition.changed) await options.onTransition?.(transition);
+        }
+        const snapshot = await buildSnapshot(parsed.projectKey, repository || undefined);
+        return { ...snapshot, actionResult: result };
+      }
+
+      case "queue_client_auto_merge": {
+        requireLease();
+        let run = findOrResolveRun(parsed.projectKey, parsed.runId, parsed.prNumber, parsed.prUrl);
+        const repository = run?.repository || inferRepositoryFromPrUrl(parsed.prUrl, parsed.projectKey);
+        if (!run) {
+          const { policy } = await readPolicy(parsed.projectKey);
+          const created = engine.attachOrUpdateManualPr({
+            projectKey: parsed.projectKey,
+            repository,
+            repositoryId: repository || parsed.projectKey,
+            prNumber: parsed.prNumber,
+            title: `Pull request #${parsed.prNumber}`,
+            url: parsed.prUrl,
+            headOid: parsed.headOid,
+            policy,
+            guards,
+          });
+          run = created.run;
+        }
+        const transition = engine.applyEvent(parsed.projectKey, run.id, {
+          kind: "client_merge_queued",
+          prNumber: parsed.prNumber,
+          prUrl: parsed.prUrl,
+          headOid: parsed.headOid,
+          armedBy: "operator",
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        if (options.onClientMergeCandidate) {
+          await options.onClientMergeCandidate(transition.run, {
+            lifecycle: transition.run.prLifecycle,
+            draft: transition.run.prDraft,
+            headOid: transition.run.headOid,
+            checksState: transition.run.verification?.headOid === transition.run.headOid
+              ? transition.run.verification?.checksState
+              : undefined,
+            mergeableState: transition.run.mergeableState,
+          });
+        }
+        return await buildSnapshot(parsed.projectKey, repository || undefined);
+      }
+
+      case "cancel_client_auto_merge": {
+        requireLease();
+        const transition = engine.applyEvent(parsed.projectKey, parsed.runId, {
+          kind: "client_merge_cancelled",
+          reason: "Cancelled by operator",
+          at: now(),
+        }, guards);
+        if (transition.changed) await options.onTransition?.(transition);
+        return await buildSnapshot(parsed.projectKey);
+      }
+
+      case "refresh_pr_details": {
+        requireLease();
+        const run = findOrResolveRun(parsed.projectKey, parsed.runId, parsed.prNumber, parsed.prUrl);
+        const repository = run?.repository || inferRepositoryFromPrUrl(parsed.prUrl, parsed.projectKey);
+        if (options.refreshPrDetails) {
+          await options.refreshPrDetails({
+            projectKey: parsed.projectKey,
+            run,
+            repository,
+            prNumber: parsed.prNumber,
+            prUrl: parsed.prUrl,
+          });
+        }
+        return await buildSnapshot(parsed.projectKey, repository || undefined);
+      }
     }
   }
 
@@ -930,6 +1346,7 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
     const lifecycle = pr.lifecycleState === "merged" ? "merged" : pr.lifecycleState === "closed" ? "closed" : "open";
     const checksState = mapCheckState(pr.checkState);
     const reviewDecision = mapReviewDecision(pr.reviewState);
+    const mergeableState = mapMergeState(pr.mergeState);
     const queuedInMergeQueue = event.changed.mergeQueueState?.to === "queued" || pr.mergeQueue?.state === "queued";
 
     // Discover matching runs directly from SQLite so live PR events work immediately
@@ -953,14 +1370,17 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
             prUrl: event.url || run.prUrl,
             threadId: extractRunThreadId(run),
           });
+          const observedHead = event.headSha || pr.headSha || run.headOid;
           const transition = engine.applyEvent(run.projectKey, run.id, {
             kind: "pr_observed",
             prNumber,
             prUrl: event.url || run.prUrl || "",
             title: event.title || pr.title || run.title,
-            headOid: event.headSha || pr.headSha || run.headOid,
+            headOid: observedHead,
             baseOid: pr.baseSha || run.baseOid,
+            draft: pr.reviewState === "draft" ? true : pr.reviewState ? false : run.prDraft,
             lifecycle,
+            mergeableState,
             checksState,
             reviewDecision,
             queuedInMergeQueue,
@@ -968,6 +1388,15 @@ export function createOwnerFactoryAutopilot(options: FactoryAutopilotRuntimeOpti
           }, runGuards);
           if (transition.changed) {
             await options.onTransition?.(transition);
+          }
+          if (options.onClientMergeCandidate && transition.run.clientMergeQueue?.status === "waiting") {
+            await options.onClientMergeCandidate(transition.run, {
+              lifecycle,
+              draft: transition.run.prDraft,
+              headOid: observedHead,
+              checksState,
+              mergeableState,
+            });
           }
         } catch (error) {
           options.onError?.("Factory Autopilot failed to observe PR status transition", {

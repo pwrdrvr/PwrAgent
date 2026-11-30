@@ -3,9 +3,14 @@ import type {
   FactoryAutopilotStageLabel,
   FactoryAutopilotStageState,
   FactoryAutopilotTrack,
+  FactoryLinkedThreadInfo,
   FactoryRun,
   FactoryRunRole,
 } from "@pwragent/shared/factory-autopilot";
+import {
+  normalizeFactoryPrUrl,
+  type FactoryWalkthroughCandidate,
+} from "@pwragent/shared/factory-walkthrough";
 import type {
   FactoryBranchProjection, FactoryEvidenceSnapshot, FactoryProjectProjection,
   FactoryProjectPullRequest, FactoryPullRequestActivity, FactoryReceiptProjection, FactoryReceiptStatus,
@@ -172,6 +177,8 @@ export type FactoryRow = FactoryStatus & {
   evidence?: FactoryEvidenceSnapshot;
   /** Attached Autopilot run, if any. */
   run?: FactoryRun;
+  /** Linked local PwrAgent thread, hydrated from overlay PR attachments. */
+  linkedThread?: FactoryLinkedThreadInfo;
   title: string;
   context: string;
 };
@@ -181,7 +188,12 @@ export function factoryRows(
   local: FactoryBranchRow | undefined,
   evidence: ReadonlyMap<number, FactoryEvidenceSnapshot>,
   runs: readonly FactoryRun[] = [],
+  linkedThreadsByPrUrl: Readonly<Record<string, FactoryLinkedThreadInfo>> = {},
 ): FactoryRow[] {
+  const resolveLinkedThread = (prUrl?: string, run?: FactoryRun): FactoryLinkedThreadInfo | undefined => {
+    const key = normalizeFactoryPrUrl(prUrl ?? run?.prUrl);
+    return (key ? linkedThreadsByPrUrl[key] : undefined) ?? run?.linkedThread;
+  };
   const runsByPr = new Map<number, FactoryRun>();
   const attachedRunIds = new Set<string>();
   for (const run of runs) {
@@ -201,6 +213,7 @@ export function factoryRows(
     const observed = evidence.get(pr.number);
     const attachedRun = runsByPr.get(pr.number);
     if (attachedRun) attachedRunIds.add(attachedRun.id);
+    const linkedThread = resolveLinkedThread(pr.url, attachedRun);
     const status = mergePrAndRunStatus(prStatus(pr, observed), pr, attachedRun);
     return [{
       key: `github:${project?.repository.id}:${pr.number}`,
@@ -209,6 +222,7 @@ export function factoryRows(
       pr,
       ...(observed ? { evidence: observed } : {}),
       ...(attachedRun ? { run: attachedRun } : {}),
+      ...(linkedThread ? { linkedThread } : {}),
       ...status,
     }];
   });
@@ -223,6 +237,7 @@ export function factoryRows(
     const isOrphanedPrRun = run.prNumber !== undefined;
     const mustSurfaceOrphan = run.status === "needs_you"
       || run.status === "active"
+      || run.clientMergeQueue?.status === "waiting"
       || Boolean(run.postMerge?.revertCommitOid);
     if (isOrphanedPrRun && !mustSurfaceOrphan) continue;
     const status = runStatus(run);
@@ -233,11 +248,13 @@ export function factoryRows(
         : run.source.kind === "issue"
           ? trackingLabel(run.source.workItem)
           : "Run";
+    const linkedThread = resolveLinkedThread(run.prUrl, run);
     rows.push({
       key: `run:${run.id}`,
       title: run.title,
       context: `${run.referenceLabel} · ${sourceKind}`,
       run,
+      ...(linkedThread ? { linkedThread } : {}),
       ...status,
     });
   }
@@ -249,6 +266,7 @@ export function factoryRows(
   if (publishedActive && localStatus.lane === "Needs you" && status.lane !== "Needs you") {
     status = localStatus;
   }
+  const localLinkedThread = resolveLinkedThread(published?.url, attachedLocalRun);
   return [{
     key: local.key,
     title: published?.title || local.branch.branch,
@@ -258,8 +276,42 @@ export function factoryRows(
     pr: published,
     ...(linked ? { evidence: linked } : {}),
     ...(attachedLocalRun ? { run: attachedLocalRun } : {}),
+    ...(localLinkedThread ? { linkedThread: localLinkedThread } : {}),
     ...status,
   }, ...rows];
+}
+
+export function rowToWalkthroughCandidate(row: FactoryRow): FactoryWalkthroughCandidate & { row: FactoryRow } {
+  const checksPassed = row.evidence?.ci === "passed"
+    || row.pr?.activity?.checks === "passed"
+    || (row.run?.verification?.headOid !== undefined
+      && row.run.verification.headOid === row.run.headOid
+      && row.run.verification.checksState === "passed");
+  const checksPending = row.evidence?.ci === "pending"
+    || row.pr?.activity?.checks === "pending"
+    || (row.run?.verification?.headOid !== undefined
+      && row.run.verification.headOid === row.run.headOid
+      && row.run.verification.checksState === "pending");
+  const reviewApproved = row.pr?.activity?.review === "approved"
+    || (row.run?.review.settled === true && row.run.review.openBlockers === 0)
+    || Boolean(row.run?.seats?.satisfied);
+  return {
+    row,
+    key: row.key,
+    lane: row.lane,
+    prNumber: row.pr?.number ?? row.run?.prNumber,
+    prUrl: row.pr?.url ?? row.run?.prUrl,
+    prLifecycle: row.pr?.lifecycle ?? row.run?.prLifecycle,
+    prDraft: row.pr?.draft ?? row.run?.prDraft,
+    checksPassed,
+    checksPending,
+    reviewApproved,
+    mergeableState: row.run?.mergeableState,
+    queuedInMergeQueue: row.run?.queuedInMergeQueue,
+    clientMergeQueue: row.run?.clientMergeQueue,
+    runSnoozedUntil: row.run?.snoozedUntil,
+    linkedThread: row.linkedThread,
+  };
 }
 
 export const RECEIPT_STATUS: Record<FactoryReceiptStatus, string> = {

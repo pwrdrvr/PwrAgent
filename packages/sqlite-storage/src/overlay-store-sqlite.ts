@@ -5576,6 +5576,101 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   }
 
   /**
+   * Lists non-archived, non-tombstoned local threads that carry at least one
+   * pull-request attachment, along with their snooze/settle state. Read-only.
+   */
+  listLocalThreadPullRequestAttachments(): Array<{
+    backend: AppServerBackendKind;
+    threadId: string;
+    title?: string;
+    snoozedUntil?: number;
+    settledAt?: number;
+    prs: PrSummary[];
+  }> {
+    const rows = this.stateDb.raw.prepare(`
+      SELECT
+        thread_id,
+        snoozed_until,
+        json_extract(payload, '$.backend') AS backend,
+        json_extract(payload, '$.threadId') AS inner_thread_id,
+        json_extract(payload, '$.customTitle') AS custom_title,
+        json_extract(payload, '$.settledAt') AS settled_at,
+        json_extract(payload, '$.prs') AS prs
+      FROM threads
+      WHERE json_valid(payload)
+        AND json_extract(payload, '$.prs') IS NOT NULL
+        AND json_extract(payload, '$.prs') != '[]'
+        AND json_extract(payload, '$.archivedAt') IS NULL
+        AND json_extract(payload, '$.tombstonedAt') IS NULL
+    `).all() as Array<{
+      thread_id: string;
+      snoozed_until: number | null;
+      backend: string | null;
+      inner_thread_id: string | null;
+      custom_title: string | null;
+      settled_at: number | null;
+      prs: string | null;
+    }>;
+    const results: Array<{
+      backend: AppServerBackendKind;
+      threadId: string;
+      title?: string;
+      snoozedUntil?: number;
+      settledAt?: number;
+      prs: PrSummary[];
+    }> = [];
+    for (const row of rows) {
+      let parsedPrs: unknown;
+      try {
+        parsedPrs = row.prs ? JSON.parse(row.prs) : undefined;
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(parsedPrs) || parsedPrs.length === 0) continue;
+      const parsedId = (!row.backend || !row.inner_thread_id)
+        ? parseThreadIdentityKey(row.thread_id)
+        : undefined;
+      const backend = (row.backend ?? parsedId?.backend) as AppServerBackendKind | undefined;
+      const threadId = row.inner_thread_id ?? parsedId?.threadId;
+      if (!backend || !threadId) continue;
+      results.push({
+        backend,
+        threadId,
+        ...(typeof row.custom_title === "string" && row.custom_title.trim() ? { title: row.custom_title.trim() } : {}),
+        ...(typeof row.snoozed_until === "number" && Number.isFinite(row.snoozed_until) ? { snoozedUntil: row.snoozed_until } : {}),
+        ...(typeof row.settled_at === "number" && Number.isFinite(row.settled_at) ? { settledAt: row.settled_at } : {}),
+        prs: parsedPrs as PrSummary[],
+      });
+    }
+    return results;
+  }
+
+  /**
+   * Sums finalized USD pricing micros across one or more local threads from the
+   * indexed `thread_pricing_summaries` table. Read-only.
+   */
+  readThreadsSpendUsd(threads: readonly { backend: AppServerBackendKind; threadId: string }[]): number {
+    if (threads.length === 0) return 0;
+    const stmt = this.stateDb.raw.prepare(`
+      SELECT COALESCE(SUM(total_cost_micros), 0) AS micros
+      FROM thread_pricing_summaries
+      WHERE backend = ? AND thread_id = ? AND currency = 'USD'
+    `);
+    let totalMicros = 0;
+    const seen = new Set<string>();
+    for (const thread of threads) {
+      const key = `${thread.backend}:${thread.threadId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const row = stmt.get(thread.backend, thread.threadId) as { micros: number | null } | undefined;
+      if (row && typeof row.micros === "number" && Number.isFinite(row.micros)) {
+        totalMicros += row.micros;
+      }
+    }
+    return Math.round((totalMicros / 1_000_000) * 10_000) / 10_000;
+  }
+
+  /**
    * Records the operator's disposition of this thread's tool-output incident.
    * `firstWarningAt` is written once and never moved forward, so the cost
    * window the notice reports stays anchored to the first warning even after
@@ -14557,6 +14652,8 @@ export type OverlayStoreLike = Pick<
   listRecentThreadLockNotes?: SqliteOverlayStore["listRecentThreadLockNotes"];
   rememberRecentThreadLockNote?: SqliteOverlayStore["rememberRecentThreadLockNote"];
   forgetRecentThreadLockNote?: SqliteOverlayStore["forgetRecentThreadLockNote"];
+  listLocalThreadPullRequestAttachments?: SqliteOverlayStore["listLocalThreadPullRequestAttachments"];
+  readThreadsSpendUsd?: SqliteOverlayStore["readThreadsSpendUsd"];
 };
 
 function reliableSubAgentCompletionBoundary(

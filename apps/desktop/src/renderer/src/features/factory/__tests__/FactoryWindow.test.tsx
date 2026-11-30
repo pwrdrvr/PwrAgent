@@ -853,3 +853,206 @@ it("displays Autopilot mode pill, spend readout, Policy & Observe Ledger panel, 
   expect(screen.getByText("Managed review")).toBeVisible();
   expect(screen.getByText("100%")).toBeVisible();
 });
+
+it("walks through curated semi-auto queues with Pass, Snooze, gated Close & Settle, message + review timing, Squash merge, and client auto-merge", async () => {
+  const model: FactoryProjectProjection = {
+    projectKey,
+    repository: repo,
+    authority: { source: "local_owner_github", observedAt },
+    inventory: "observed",
+    truncated: false,
+    pullRequests: [
+      {
+        number: 1,
+        title: "Fix retry backoff",
+        url: "https://github.com/northwind-labs/Aster/pull/1",
+        lifecycle: "open",
+        draft: false,
+        firstParty: true,
+        revision: { headOid, baseOid },
+        activity: { author: "alice", checks: "failed", review: "changes_requested", size: { additions: 12, deletions: 4, files: 2 } },
+      },
+      {
+        number: 2,
+        title: "Tighten SQLite cache",
+        url: "https://github.com/northwind-labs/Aster/pull/2",
+        lifecycle: "open",
+        draft: false,
+        firstParty: true,
+        revision: { headOid, baseOid },
+        activity: { author: "bob", checks: "passed", review: "approved", size: { additions: 30, deletions: 8, files: 3 } },
+      },
+    ],
+  };
+
+  const semiAutoPolicy = {
+    source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml", found: true },
+    autopilot: { mode: "semi_auto" as const, dailySpendUsd: 30, maxConcurrentRuns: 3 },
+    intake: { label: "factory", redMain: true },
+    triage: { specNeededThreshold: 0.65, sensitiveForcesHuman: true },
+    verify: { commands: [], uiPaths: [] },
+    review: { maxRounds: 3, laterRounds: "new_diff" as const },
+    seats: { byBand: { low: 0 as const, medium: 1 as const, high: 2 as const }, alwaysHuman: ["AGENTS.md"], agentApprovalCounts: false },
+  };
+
+  let armedAutoMerge = false;
+  const buildSnap = () => ({
+    projectKey,
+    repository: "northwind-labs/Aster",
+    policy: semiAutoPolicy,
+    policyWarnings: [],
+    todaySpendUsd: 1.5,
+    dailySpendCapUsd: 30,
+    activeRunCount: 0,
+    maxConcurrentRuns: 3,
+    linkedThreadsByPrUrl: {
+      "https://github.com/northwind-labs/aster/pull/1": {
+        backend: "codex",
+        threadId: "thr-1",
+        threadRef: "pwragent://thread/thr-1?backend=codex",
+        title: "Fix retry thread",
+        running: false,
+        openPrCount: 1,
+        canCloseAndSettle: true,
+      },
+      "https://github.com/northwind-labs/aster/pull/2": {
+        backend: "codex",
+        threadId: "thr-2",
+        threadRef: "pwragent://thread/thr-2?backend=codex",
+        title: "Multi-PR thread",
+        running: false,
+        openPrCount: 2,
+        canCloseAndSettle: false,
+      },
+    },
+    runs: [
+      {
+        id: "run-1",
+        projectKey,
+        repository: "northwind-labs/Aster",
+        sourceKey: "pr:repo-A:1",
+        source: { kind: "manual_pr" as const, repository: "northwind-labs/Aster", repositoryId: "repo-A", prNumber: 1, url: "https://github.com/northwind-labs/Aster/pull/1" },
+        title: "Fix retry backoff",
+        referenceLabel: "#1",
+        policy: semiAutoPolicy,
+        stage: "verify" as const,
+        status: "needs_you" as const,
+        prNumber: 1,
+        prUrl: "https://github.com/northwind-labs/Aster/pull/1",
+        prLifecycle: "open" as const,
+        headOid,
+        baseOid,
+        changedFiles: ["src/retry.ts"],
+        spec: { required: false, approved: true },
+        review: { round: 0, maxRounds: 3, postedFindingKeys: [], settled: false, openBlockers: 0, roundCapHit: false, stewardPushes: 0 },
+        threads: {},
+        steps: [],
+        spendUsd: 0.75,
+        revision: 1,
+        createdAt: observedAt,
+        updatedAt: observedAt,
+      },
+      {
+        id: "run-2",
+        projectKey,
+        repository: "northwind-labs/Aster",
+        sourceKey: "pr:repo-A:2",
+        source: { kind: "manual_pr" as const, repository: "northwind-labs/Aster", repositoryId: "repo-A", prNumber: 2, url: "https://github.com/northwind-labs/Aster/pull/2" },
+        title: "Tighten SQLite cache",
+        referenceLabel: "#2",
+        policy: semiAutoPolicy,
+        stage: "land" as const,
+        status: "waiting" as const,
+        prNumber: 2,
+        prUrl: "https://github.com/northwind-labs/Aster/pull/2",
+        prLifecycle: "open" as const,
+        mergeableState: "clean" as const,
+        headOid,
+        baseOid,
+        changedFiles: ["src/cache.ts"],
+        spec: { required: false, approved: true },
+        review: { round: 1, maxRounds: 3, postedFindingKeys: [], settled: true, openBlockers: 0, roundCapHit: false, stewardPushes: 0 },
+        threads: {},
+        steps: [],
+        spendUsd: 0.75,
+        clientMergeQueue: armedAutoMerge
+          ? { prNumber: 2, prUrl: "https://github.com/northwind-labs/Aster/pull/2", headOid, method: "squash" as const, armedAt: observedAt, armedBy: "operator", status: "waiting" as const, updatedAt: observedAt }
+          : undefined,
+        revision: 1,
+        createdAt: observedAt,
+        updatedAt: observedAt,
+      },
+    ],
+    observeSummary: { windowDays: 9, rows: [], mergedCount: 0, revertedCount: 0, spendUsd: 1.5, capUsd: 270 },
+    observeEntries: [],
+    observedAt,
+  });
+
+  const autopilot = vi.fn(async (cmd: { action: string }) => {
+    if (cmd.action === "queue_client_auto_merge") armedAutoMerge = true;
+    if (cmd.action === "cancel_client_auto_merge") armedAutoMerge = false;
+    return buildSnap();
+  });
+
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    readFactoryProject: vi.fn(async () => model),
+    factoryAutopilot: autopilot,
+    openFactoryThread: vi.fn(),
+  });
+
+  render(<FactoryWindow />);
+  await load();
+
+  expect(await screen.findByRole("button", { name: /Autopilot · Semi-auto/ })).toBeVisible();
+
+  // Launch "Review needs you" walkthrough queue (scoped to launcher bar so it does not collide with row track text).
+  const walkthroughBar = screen.getByRole("group", { name: "Semi-auto walkthrough" });
+  await click(within(walkthroughBar).getByRole("button", { name: /Review needs you/ }));
+  expect(screen.getByRole("heading", { name: "Fix retry backoff" })).toBeVisible();
+  // Sole remaining open PR on thr-1 -> offers "Close PR & settle thread".
+  expect(screen.getByRole("button", { name: "Close PR & settle thread" })).toBeVisible();
+
+  // Dispatch message + schedule review after message.
+  fireEvent.change(screen.getByLabelText("Message for linked thread"), { target: { value: "Fix the failing retry assertion" } });
+  await click(screen.getByRole("button", { name: "Review after message" }));
+  await click(screen.getByRole("button", { name: "Send message, then schedule review" }));
+  expect(autopilot).toHaveBeenCalledWith(expect.objectContaining({
+    action: "dispatch_thread_message",
+    threadRef: "pwragent://thread/thr-1?backend=codex",
+    message: "Fix the failing retry assertion",
+    reviewTiming: "after_message",
+  }));
+
+  // Pass for now moves past PR #1 and shows Reset passed.
+  await click(screen.getByRole("button", { name: "Pass for now" }));
+  expect(screen.getByRole("button", { name: /Reset passed/ })).toBeVisible();
+
+  // Switch to "Ready to merge" queue -> PR #2.
+  const queueSwitcher = screen.getByRole("group", { name: "Walkthrough queues" });
+  await click(within(queueSwitcher).getByRole("button", { name: /Ready to merge/ }));
+  expect(screen.getByRole("heading", { name: "Tighten SQLite cache" })).toBeVisible();
+  // Thread has 2 open PRs -> MUST NOT offer "Close PR & settle thread", only "Close PR".
+  expect(screen.queryByRole("button", { name: "Close PR & settle thread" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Close PR" })).toBeVisible();
+
+  // Queue client-side auto-merge, then cancel it.
+  await click(screen.getByRole("button", { name: "Queue client auto-merge" }));
+  expect(autopilot).toHaveBeenCalledWith(expect.objectContaining({
+    action: "queue_client_auto_merge",
+    prNumber: 2,
+    headOid,
+  }));
+  await click(await screen.findByRole("button", { name: "Cancel client auto-merge" }));
+  expect(autopilot).toHaveBeenCalledWith(expect.objectContaining({
+    action: "cancel_client_auto_merge",
+    runId: "run-2",
+  }));
+
+  // Snooze PR #2 for 2 hours.
+  await click(screen.getByRole("button", { name: "Snooze 2h" }));
+  expect(autopilot).toHaveBeenCalledWith(expect.objectContaining({
+    action: "snooze_run",
+    prNumber: 2,
+  }));
+});

@@ -140,6 +140,15 @@ export function FactoryDecisionDrawer(props: {
           {row.pr && props.unavailable !== "missing" ? (
             <a className="button button--secondary" href={row.pr.url} target="_blank" rel="noreferrer">Open on GitHub</a>
           ) : null}
+          {row.linkedThread ? (
+            <button
+              className="button button--secondary"
+              type="button"
+              onClick={() => void open(row.linkedThread!.threadRef)}
+            >
+              Open thread
+            </button>
+          ) : null}
           <button className="button button--secondary" type="button" onClick={() => props.onRefresh()}
             disabled={props.busy || ((!!row.pr || props.trackedNumber !== undefined) && !props.online)}>
             {row.pr && !evidence ? "Read evidence" : "Refresh evidence"}
@@ -150,6 +159,13 @@ export function FactoryDecisionDrawer(props: {
             </button>
           ) : null}
         </div>
+        {run?.clientMergeQueue ? (
+          <p>
+            Client auto-merge ({run.clientMergeQueue.status}) pinned to{" "}
+            <code>{run.clientMergeQueue.headOid.slice(0, 7)}</code>
+            {run.clientMergeQueue.lastReason ? ` — ${run.clientMergeQueue.lastReason}` : ""}.
+          </p>
+        ) : null}
         {row.pr ? (
           <p>
             {run?.postMerge?.revertCommitOid

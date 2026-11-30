@@ -7,6 +7,7 @@ import {
   type FactoryObserveSummary,
   type FactoryObserveSummaryRow,
   type FactoryPolicy,
+  type FactoryPrMergeableState,
   type FactoryReviewComment,
   type FactoryRiskBand,
   type FactoryRun,
@@ -116,6 +117,7 @@ export type FactoryRunEvent =
     draft?: boolean;
     firstParty?: boolean;
     lifecycle?: "open" | "closed" | "merged";
+    mergeableState?: FactoryPrMergeableState;
     changedFiles?: string[];
     checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
     reviewDecision?: "approved" | "changes_requested" | "review_required";
@@ -221,6 +223,36 @@ export type FactoryRunEvent =
     evalCaseId?: string;
     evalCohortPath?: string;
     at: number;
+  }
+  | {
+    kind: "snooze_updated";
+    snoozedUntil: number | null;
+    reason?: string;
+    at: number;
+  }
+  | {
+    kind: "client_merge_queued";
+    prNumber: number;
+    prUrl: string;
+    headOid: string;
+    armedBy: string;
+    at: number;
+  }
+  | {
+    kind: "client_merge_cancelled";
+    reason?: string;
+    at: number;
+  }
+  | {
+    kind: "client_merge_status_updated";
+    status: "waiting" | "merging" | "merged" | "cancelled" | "blocked";
+    reason?: string;
+    at: number;
+  }
+  | {
+    kind: "spend_recorded";
+    totalSpendUsd: number;
+    at: number;
   };
 
 const MAX_TIMELINE_STEPS = 64;
@@ -250,6 +282,7 @@ export function createManualPrRun(input: {
   draft?: boolean;
   firstParty?: boolean;
   lifecycle?: "open" | "closed" | "merged";
+  mergeableState?: FactoryPrMergeableState;
   changedFiles?: string[];
   checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
   reviewDecision?: "approved" | "changes_requested" | "review_required";
@@ -278,6 +311,7 @@ export function createManualPrRun(input: {
     prDraft: input.draft ?? false,
     prFirstParty: input.firstParty ?? true,
     prLifecycle: input.lifecycle ?? "open",
+    ...(input.mergeableState !== undefined ? { mergeableState: input.mergeableState } : {}),
     headOid: input.headOid,
     baseOid: input.baseOid,
     changedFiles: [...(input.changedFiles ?? [])],
@@ -817,6 +851,7 @@ export function reduceFactoryRun(
       else if (next.prFirstParty === undefined) next.prFirstParty = true;
       if (event.lifecycle !== undefined) next.prLifecycle = event.lifecycle;
       else if (next.prLifecycle === undefined) next.prLifecycle = "open";
+      if (event.mergeableState !== undefined) next.mergeableState = event.mergeableState;
       if (event.baseOid !== undefined) next.baseOid = event.baseOid;
       if (event.changedFiles !== undefined) next.changedFiles = [...event.changedFiles];
       if (event.queuedInMergeQueue !== undefined) next.queuedInMergeQueue = event.queuedInMergeQueue;
@@ -829,6 +864,29 @@ export function reduceFactoryRun(
         // An approval never outlives its commit, and prior head risk assessment, checks, review,
         // and merge-queue state no longer apply: force strict unassessed seat policy until re-assessed.
         next.queuedInMergeQueue = event.queuedInMergeQueue === true;
+        if (
+          event.lifecycle !== "merged"
+          && next.clientMergeQueue
+          && (next.clientMergeQueue.status === "waiting" || next.clientMergeQueue.status === "blocked")
+        ) {
+          next.clientMergeQueue = {
+            ...next.clientMergeQueue,
+            status: "cancelled",
+            lastReason: `PR head moved to ${event.headOid.slice(0, 7)}; re-arm client auto-merge after reviewing new commits.`,
+            updatedAt: event.at,
+          };
+          pushStep({
+            id: `client-merge-cancelled:${event.headOid}`,
+            stage: "land",
+            kind: "client_merge_cancelled",
+            status: "gate",
+            title: "Client auto-merge cancelled (head moved)",
+            detail: next.clientMergeQueue.lastReason ?? "PR head changed.",
+            evidenceRef: event.headOid,
+            startedAt: event.at,
+            completedAt: event.at,
+          });
+        }
         if (next.seats) {
           next.seats = evaluateSeats({
             policy: next.policy,
@@ -860,6 +918,14 @@ export function reduceFactoryRun(
         const alreadyReverted = Boolean(next.postMerge?.revertCommitOid);
         const operatorStopped = next.status === "paused" || next.status === "taken_over";
         next.stage = "land";
+        if (next.clientMergeQueue && (next.clientMergeQueue.status === "waiting" || next.clientMergeQueue.status === "merging")) {
+          next.clientMergeQueue = {
+            ...next.clientMergeQueue,
+            status: "merged",
+            lastReason: "Merged on GitHub",
+            updatedAt: event.at,
+          };
+        }
         if (!alreadyReverted) {
           next.status = "completed";
           next.activeRole = undefined;
@@ -909,6 +975,14 @@ export function reduceFactoryRun(
       if (event.lifecycle === "closed") {
         next.status = "cancelled";
         next.queuedInMergeQueue = false;
+        if (next.clientMergeQueue && next.clientMergeQueue.status === "waiting") {
+          next.clientMergeQueue = {
+            ...next.clientMergeQueue,
+            status: "cancelled",
+            lastReason: "PR closed",
+            updatedAt: event.at,
+          };
+        }
         next.activeRole = undefined;
         next.blockerKind = undefined;
         next.blockerReason = undefined;
@@ -1271,6 +1345,14 @@ export function reduceFactoryRun(
       }
       next.headOid = event.headOid;
       next.queuedInMergeQueue = false;
+      if (next.clientMergeQueue && (next.clientMergeQueue.status === "waiting" || next.clientMergeQueue.status === "blocked")) {
+        next.clientMergeQueue = {
+          ...next.clientMergeQueue,
+          status: "cancelled",
+          lastReason: `Steward pushed ${event.headOid.slice(0, 7)}; re-arm client auto-merge after review.`,
+          updatedAt: event.at,
+        };
+      }
       next.blockerKind = undefined;
       next.blockerReason = undefined;
       next.review = {
@@ -1484,7 +1566,211 @@ export function reduceFactoryRun(
       }
       return finalize(current, next, effects, observeEntries, event.at);
     }
+
+    case "snooze_updated": {
+      const nextUntil = event.snoozedUntil === null ? undefined : event.snoozedUntil;
+      if (next.snoozedUntil === nextUntil) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      next.snoozedUntil = nextUntil;
+      pushStep({
+        id: `snooze:${nextUntil ?? "clear"}:${event.at}`,
+        stage: next.stage,
+        kind: "snoozed",
+        status: "done",
+        title: nextUntil ? "Snoozed by operator" : "Unsnoozed by operator",
+        detail: event.reason ?? (nextUntil ? `Hidden from walkthrough until ${new Date(nextUntil).toISOString()}` : "Returned to active walkthrough"),
+        startedAt: event.at,
+        completedAt: event.at,
+      });
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
+    case "client_merge_queued": {
+      if (next.prLifecycle === "merged" || next.prLifecycle === "closed") {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      if (
+        next.clientMergeQueue?.status === "waiting"
+        && next.clientMergeQueue.headOid === event.headOid
+        && next.clientMergeQueue.prNumber === event.prNumber
+      ) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      next.clientMergeQueue = {
+        prNumber: event.prNumber,
+        prUrl: event.prUrl,
+        headOid: event.headOid,
+        method: "squash",
+        armedAt: event.at,
+        armedBy: event.armedBy,
+        status: "waiting",
+        lastReason: `Waiting for green checks and clean merge state on ${event.headOid.slice(0, 7)}`,
+        updatedAt: event.at,
+      };
+      pushStep({
+        id: `client-merge-queued:${event.headOid}:${event.at}`,
+        stage: "land",
+        kind: "client_merge_queued",
+        status: "waiting",
+        title: `Queued client auto-merge for #${event.prNumber}`,
+        detail: `Armed squash merge on commit ${event.headOid.slice(0, 7)} once checks pass with no merge conflicts.`,
+        undoNote: "Cancel client auto-merge anytime from the Factory card before checks turn green.",
+        evidenceRef: event.headOid,
+        startedAt: event.at,
+      });
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
+    case "client_merge_cancelled": {
+      if (!next.clientMergeQueue || next.clientMergeQueue.status === "cancelled" || next.clientMergeQueue.status === "merged") {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      next.clientMergeQueue = {
+        ...next.clientMergeQueue,
+        status: "cancelled",
+        lastReason: event.reason ?? "Cancelled by operator",
+        updatedAt: event.at,
+      };
+      pushStep({
+        id: `client-merge-cancelled:${event.at}`,
+        stage: "land",
+        kind: "client_merge_cancelled",
+        status: "done",
+        title: "Cancelled client auto-merge",
+        detail: next.clientMergeQueue.lastReason ?? "Cancelled by operator",
+        startedAt: event.at,
+        completedAt: event.at,
+      });
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
+    case "client_merge_status_updated": {
+      if (!next.clientMergeQueue) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      if (
+        next.clientMergeQueue.status === event.status
+        && next.clientMergeQueue.lastReason === event.reason
+      ) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      next.clientMergeQueue = {
+        ...next.clientMergeQueue,
+        status: event.status,
+        ...(event.reason !== undefined ? { lastReason: event.reason } : {}),
+        updatedAt: event.at,
+      };
+      if (event.status === "merged") {
+        next.prLifecycle = "merged";
+        next.stage = "land";
+        next.status = "completed";
+        next.activeRole = undefined;
+        next.blockerKind = undefined;
+        next.blockerReason = undefined;
+        pushStep({
+          id: `client-merged:${next.clientMergeQueue.headOid}`,
+          stage: "land",
+          kind: "client_merged",
+          status: "done",
+          title: `Squash-merged #${next.clientMergeQueue.prNumber}`,
+          detail: event.reason ?? `Merged commit ${next.clientMergeQueue.headOid.slice(0, 7)} via client auto-merge queue.`,
+          evidenceRef: next.clientMergeQueue.headOid,
+          startedAt: event.at,
+          completedAt: event.at,
+        });
+      } else if (event.status === "blocked") {
+        next.status = "needs_you";
+        next.blockerKind = "enqueue_failed";
+        next.blockerReason = event.reason ?? "Client auto-merge was blocked";
+      }
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
+
+    case "spend_recorded": {
+      const normalized = roundUsd(Math.max(0, event.totalSpendUsd));
+      if (normalized <= next.spendUsd) {
+        return { run: current, changed: false, effects: [], observeEntries: [] };
+      }
+      next.spendUsd = normalized;
+      return finalize(current, next, effects, observeEntries, event.at);
+    }
   }
+}
+
+export type ClientAutoMergeReadinessResult =
+  | { ready: true; headOid: string; prNumber: number; prUrl: string }
+  | { ready: false; cancel: boolean; reason: string };
+
+/**
+ * Pure safety gate for the operator-armed client-side squash auto-merge queue.
+ * Enforces exact head commit pinning (any new commit cancels auto-merge),
+ * passing checks, clean mergeability, non-draft open status, and project guards.
+ */
+export function evaluateClientAutoMergeReadiness(
+  run: FactoryRun,
+  prState: {
+    lifecycle?: "open" | "closed" | "merged";
+    draft?: boolean;
+    headOid?: string;
+    checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
+    mergeableState?: FactoryPrMergeableState;
+  },
+  guards: Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">,
+): ClientAutoMergeReadinessResult {
+  const entry = run.clientMergeQueue;
+  if (!entry || entry.status !== "waiting") {
+    return { ready: false, cancel: false, reason: "Client auto-merge is not armed." };
+  }
+  if (run.status === "paused" || run.status === "taken_over") {
+    return { ready: false, cancel: false, reason: `Run is ${run.status}.` };
+  }
+  if (prState.lifecycle === "merged" || prState.lifecycle === "closed") {
+    return { ready: false, cancel: true, reason: `PR is already ${prState.lifecycle}.` };
+  }
+  if (prState.draft) {
+    return { ready: false, cancel: false, reason: "PR is still a draft." };
+  }
+  if (!prState.headOid) {
+    return { ready: false, cancel: false, reason: "PR head commit has not been observed yet." };
+  }
+  if (prState.headOid.toLowerCase() !== entry.headOid.toLowerCase()) {
+    return {
+      ready: false,
+      cancel: true,
+      reason: `PR head moved from ${entry.headOid.slice(0, 7)} to ${prState.headOid.slice(0, 7)}; re-arm after reviewing new commits.`,
+    };
+  }
+  if (guards.handsOff) {
+    return { ready: false, cancel: false, reason: "Blocked by repository hands-off rule." };
+  }
+  if (guards.mergeHeld) {
+    return { ready: false, cancel: false, reason: "Blocked by active Continue After merge hold." };
+  }
+  if (guards.forgeAutomationPaused) {
+    return { ready: false, cancel: false, reason: "Forge Automation is paused for this project." };
+  }
+  if (prState.checksState !== "passed") {
+    return {
+      ready: false,
+      cancel: false,
+      reason: prState.checksState === "failed"
+        ? "Checks are failing."
+        : "Waiting for checks to pass.",
+    };
+  }
+  if (prState.mergeableState === "conflicting" || prState.mergeableState === "dirty") {
+    return { ready: false, cancel: false, reason: "PR has a merge conflict." };
+  }
+  if (prState.mergeableState !== "clean" && prState.mergeableState !== "mergeable") {
+    return { ready: false, cancel: false, reason: "Waiting for GitHub to confirm mergeability with no conflicts." };
+  }
+  return {
+    ready: true,
+    headOid: entry.headOid,
+    prNumber: entry.prNumber,
+    prUrl: entry.prUrl,
+  };
 }
 
 function evaluateReadyTransitions(
@@ -1933,6 +2219,7 @@ export class FactoryAutopilotEngine {
     draft?: boolean;
     firstParty?: boolean;
     lifecycle?: "open" | "closed" | "merged";
+    mergeableState?: FactoryPrMergeableState;
     changedFiles?: string[];
     checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
     reviewDecision?: "approved" | "changes_requested" | "review_required";
@@ -1959,6 +2246,7 @@ export class FactoryAutopilotEngine {
         draft: input.draft,
         firstParty: input.firstParty,
         lifecycle: input.lifecycle,
+        mergeableState: input.mergeableState,
         changedFiles: input.changedFiles,
         checksState: input.checksState,
         reviewDecision: input.reviewDecision,
@@ -1975,6 +2263,7 @@ export class FactoryAutopilotEngine {
         draft: input.draft,
         firstParty: input.firstParty,
         lifecycle: input.lifecycle,
+        mergeableState: input.mergeableState,
         changedFiles: input.changedFiles,
         checksState: input.checksState,
         reviewDecision: input.reviewDecision,

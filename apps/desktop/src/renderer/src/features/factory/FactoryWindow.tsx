@@ -4,7 +4,14 @@ import type {
   FactoryAutopilotMode,
   FactoryAutopilotProjectSnapshot,
   FactoryAutopilotSyncPrInput,
+  FactoryWalkthroughQueueId,
+  FactoryWalkthroughReviewTiming,
 } from "@pwragent/shared/factory-autopilot";
+import {
+  FACTORY_WALKTHROUGH_QUEUES,
+  FACTORY_WALKTHROUGH_QUEUE_META,
+  partitionWalkthroughQueues,
+} from "@pwragent/shared/factory-walkthrough";
 import type {
   FactoryProjectOption, FactoryProjectProjection, FactoryProjectReadRequest,
   FactoryEvidenceSnapshot,
@@ -17,16 +24,25 @@ import { FactoryDecisionDrawer } from "./FactoryDecisionDrawer";
 import { formatFullTimestamp, formatRelativeTime } from "../navigation/thread-time";
 import { FactoryObservationTime } from "./FactoryObservationTime";
 import { FactoryPolicyPanel } from "./FactoryPolicyPanel";
+import { FactoryWalkthroughPanel } from "./FactoryWalkthroughPanel";
 import { FactoryBranchForm, FactoryProjectBar, type AddProjectState } from "./FactoryProjectForm";
 import { FactoryTrackView } from "./FactoryTrackView";
 import { readFactoryRecents, recordFactoryRecent } from "./factory-recents";
-import { FACTORY_LANES, factoryRows, factoryTrack, type FactoryLane, type FactoryRow } from "./factory-board";
+import {
+  FACTORY_LANES,
+  factoryRows,
+  factoryTrack,
+  rowToWalkthroughCandidate,
+  type FactoryLane,
+  type FactoryRow,
+} from "./factory-board";
 import { useFactoryReads } from "./useFactoryReads";
 import "./factory.css";
 
 const MODE_LABELS: Record<FactoryAutopilotMode, string> = {
   off: "Off",
   observe: "Observe",
+  semi_auto: "Semi-auto",
   enforce: "Enforce",
 };
 
@@ -221,7 +237,10 @@ function FactoryBoard(props: {
   const [autopilotSnapshot, setAutopilotSnapshot] = useState<FactoryAutopilotProjectSnapshot>();
   const [autopilotBusy, setAutopilotBusy] = useState(false);
   const [autopilotError, setAutopilotError] = useState<string>();
+  const [autopilotNotice, setAutopilotNotice] = useState<string>();
   const [autopilotRefreshNonce, setAutopilotRefreshNonce] = useState(0);
+  const [walkthroughQueue, setWalkthroughQueue] = useState<FactoryWalkthroughQueueId>();
+  const [passedKeys, setPassedKeys] = useState<Set<string>>(() => new Set());
   const activeProjectKeyRef = useRef(projectKey);
   activeProjectKeyRef.current = projectKey;
   const project = props.projects.find((candidate) => candidate.key === projectKey);
@@ -352,11 +371,18 @@ function FactoryBoard(props: {
   const runsForProject = autopilotSnapshot && projectKey && autopilotSnapshot.projectKey === projectKey
     ? autopilotSnapshot.runs
     : [];
+  const linkedThreadsByPrUrl = autopilotSnapshot && projectKey && autopilotSnapshot.projectKey === projectKey
+    ? (autopilotSnapshot.linkedThreadsByPrUrl ?? {})
+    : {};
   const evidence = new Map<number, FactoryEvidenceSnapshot>();
   for (const [number, info] of board?.details ?? []) {
     if (info.evidence) evidence.set(number, info.evidence);
   }
-  const rows = factoryRows(board?.inventory, board?.branch, evidence, runsForProject);
+  const rows = factoryRows(board?.inventory, board?.branch, evidence, runsForProject, linkedThreadsByPrUrl);
+  const walkthroughPartition = useMemo(
+    () => partitionWalkthroughQueues(rows.map(rowToWalkthroughCandidate), { now: Date.now(), passedKeys }),
+    [rows, passedKeys],
+  );
   const repositoryId = board?.inventory?.repository.id;
   const requestedNumber = selection?.repositoryId === repositoryId ? selection?.number : undefined;
   const selected = selection && rows.find((row) => row.key === selection.key
@@ -392,13 +418,14 @@ function FactoryBoard(props: {
     (target ?? queueRef.current)?.focus();
   }, [open, selection]);
 
-  const runAutopilotAction = useCallback(async (cmd: FactoryAutopilotCommand) => {
+  const runAutopilotAction = useCallback(async (cmd: FactoryAutopilotCommand, notice?: string) => {
     if (!autopilot || !projectKey) return;
     const requestedKey = projectKey;
     setAutopilotBusy(true);
     setAutopilotError(undefined);
+    setAutopilotNotice(undefined);
     try {
-      await autopilot(cmd);
+      const response = await autopilot(cmd) as { actionResult?: Record<string, unknown> } | undefined;
       const next = await autopilot({
         action: "snapshot",
         projectKey: requestedKey,
@@ -406,6 +433,18 @@ function FactoryBoard(props: {
       });
       if (activeProjectKeyRef.current === requestedKey) {
         setAutopilotSnapshot(next as FactoryAutopilotProjectSnapshot);
+        if (notice) {
+          const actionResult = response?.actionResult;
+          const refusal = typeof actionResult?.settleRefusal === "string" ? actionResult.settleRefusal : undefined;
+          const summary = typeof actionResult?.summary === "string" ? actionResult.summary : undefined;
+          setAutopilotNotice(
+            refusal
+              ? `${notice} (thread not settled: ${refusal})`
+              : summary
+                ? `${notice}: ${summary}`
+                : notice,
+          );
+        }
       }
     } catch (err) {
       if (activeProjectKeyRef.current === requestedKey) {
@@ -454,6 +493,7 @@ function FactoryBoard(props: {
       {!online ? <p className="factory-banner">Network offline. Local branch evidence is still available.</p> : null}
       {error ? <p className="factory-banner" role="alert">{error}{board ? " Showing last confirmed evidence." : ""}</p> : null}
       {autopilotError ? <p className="factory-banner" role="alert">{autopilotError}</p> : null}
+      {autopilotNotice ? <p className="factory-banner" role="status">{autopilotNotice}</p> : null}
       {pending ? <p className="factory-banner" role="status">Reading Factory evidence…</p> : null}
 
       {props.showPolicy ? (
@@ -472,6 +512,151 @@ function FactoryBoard(props: {
             </div>
           </section>
         )
+      ) : walkthroughQueue && props.autopilot && projectKey ? (
+        <div className="factory-workspace">
+          <FactoryWalkthroughPanel
+            queueId={walkthroughQueue}
+            partition={walkthroughPartition}
+            busy={autopilotBusy}
+            actionMessage={autopilotNotice}
+            actionError={autopilotError}
+            onSelectQueue={setWalkthroughQueue}
+            onBack={() => {
+              setWalkthroughQueue(undefined);
+              setAutopilotNotice(undefined);
+            }}
+            onPass={(key) => {
+              setPassedKeys((prev) => {
+                const next = new Set(prev);
+                next.add(key);
+                return next;
+              });
+            }}
+            onResetPassed={() => setPassedKeys(new Set())}
+            onOpenThread={(threadRef) => void props.openThread(threadRef)}
+            onOpenDrawer={(row) => select(row)}
+            onRefreshDetails={(row) => {
+              const num = row.pr?.number ?? row.run?.prNumber;
+              const url = row.pr?.url ?? row.run?.prUrl;
+              if (!num || !url) return;
+              void runAutopilotAction({
+                action: "refresh_pr_details",
+                projectKey,
+                runId: row.run?.id,
+                prNumber: num,
+                prUrl: url,
+              }, `Refreshed PR #${num} details & seats`);
+            }}
+            onSnooze={(row, snoozedUntil) => {
+              void runAutopilotAction({
+                action: "snooze_run",
+                projectKey,
+                runId: row.run?.id,
+                prNumber: row.pr?.number ?? row.run?.prNumber,
+                prUrl: row.pr?.url ?? row.run?.prUrl,
+                threadRef: row.linkedThread?.threadRef,
+                snoozedUntil,
+              }, snoozedUntil ? "Snoozed item" : "Unsnoozed item");
+            }}
+            onClosePr={(row, settleThread) => {
+              const num = row.pr?.number ?? row.run?.prNumber;
+              const url = row.pr?.url ?? row.run?.prUrl;
+              if (!num || !url) return;
+              void runAutopilotAction({
+                action: "close_pr_and_settle",
+                projectKey,
+                runId: row.run?.id,
+                prNumber: num,
+                prUrl: url,
+                settleThread,
+              }, settleThread ? `Closed PR #${num} & settled thread` : `Closed PR #${num}`);
+            }}
+            onDispatchMessage={(row, message, reviewTiming: FactoryWalkthroughReviewTiming) => {
+              const threadRef = row.linkedThread?.threadRef;
+              if (!threadRef) return;
+              void runAutopilotAction({
+                action: "dispatch_thread_message",
+                projectKey,
+                runId: row.run?.id,
+                prNumber: row.pr?.number ?? row.run?.prNumber,
+                threadRef,
+                message: message || undefined,
+                reviewTiming,
+              }, reviewTiming === "none" ? "Dispatched message to thread" : "Dispatched message & review");
+            }}
+            onSquashMerge={(row) => {
+              const num = row.pr?.number ?? row.run?.prNumber;
+              const url = row.pr?.url ?? row.run?.prUrl;
+              if (!num || !url) return;
+              void runAutopilotAction({
+                action: "squash_merge_pr",
+                projectKey,
+                runId: row.run?.id,
+                prNumber: num,
+                prUrl: url,
+                headOid: row.pr?.revision?.headOid ?? row.run?.headOid,
+              }, `Squash-merged PR #${num}`);
+            }}
+            onQueueClientAutoMerge={(row) => {
+              const num = row.pr?.number ?? row.run?.prNumber;
+              const url = row.pr?.url ?? row.run?.prUrl;
+              const headOid = row.pr?.revision?.headOid ?? row.run?.headOid;
+              if (!num || !url || !headOid) return;
+              void runAutopilotAction({
+                action: "queue_client_auto_merge",
+                projectKey,
+                runId: row.run?.id,
+                prNumber: num,
+                prUrl: url,
+                headOid,
+              }, `Queued client auto-merge for PR #${num}`);
+            }}
+            onCancelClientAutoMerge={(row) => {
+              if (!row.run?.id) return;
+              void runAutopilotAction({
+                action: "cancel_client_auto_merge",
+                projectKey,
+                runId: row.run.id,
+              }, "Cancelled client auto-merge");
+            }}
+          />
+          {selected ? (
+            <FactoryDecisionDrawer key={selection?.key} row={selected}
+              evidence={detail?.evidence ?? (selected.branch ? board?.branch?.linked : undefined)} expected={detail?.expected}
+              change={detail?.change}
+              checks={detail?.checks} unavailable={detail?.unavailable ?? trackedDetail?.unavailable}
+              observedAt={detail?.observedAt}
+              trackedNumber={trackedPr?.number}
+              busy={pending} autopilotBusy={autopilotBusy} online={online} canCompare={!!board?.branch && !!selected.pr && !selected.branch}
+              drawerRef={drawerRef} titleRef={titleRef} onClose={close}
+              openThread={props.openThread}
+              onPauseRun={(runId) => void runAutopilotAction({ action: "pause", projectKey, runId })}
+              onResumeRun={(runId) => void runAutopilotAction({ action: "resume", projectKey, runId })}
+              onTakeOverRun={(runId) => void runAutopilotAction({ action: "take_over", projectKey, runId })}
+              onApproveCommit={(runId, commitOid) => void runAutopilotAction({
+                action: "record_human_approval",
+                projectKey,
+                runId,
+                actor: "operator",
+                commitOid,
+              })}
+              onApproveSpec={(runId) => void runAutopilotAction({
+                action: "spec_approved",
+                projectKey,
+                runId,
+                actor: "operator",
+              })}
+              onCompare={() => {
+                if (trackedPr) void readPr(trackedPr.number, true, { repositoryId: trackedPr.repositoryId });
+                else if (prNumber !== undefined) void readPr(prNumber, true);
+              }}
+              onRefresh={(checks) => {
+                if (prNumber !== undefined) void readPr(prNumber, false, { checks, refresh: checks === undefined });
+                else if (trackedPr) void readPr(trackedPr.number, true, { repositoryId: trackedPr.repositoryId, refresh: true });
+                else if (board?.branch) void readScope(board.scope, board.branch.request);
+              }} />
+          ) : null}
+        </div>
       ) : (
         <div className="factory-workspace">
           <section className="factory-queue" aria-label="Outcomes" tabIndex={-1} ref={queueRef} onKeyDown={moveRowFocus}>
@@ -490,6 +675,34 @@ function FactoryBoard(props: {
               </div>
             ) : rows.length ? (
               <>
+                {props.autopilot && projectKey ? (
+                  <div className="factory-walkthrough-bar" role="group" aria-label="Semi-auto walkthrough">
+                    <span className="factory-walkthrough-bar-label">Walkthrough</span>
+                    {FACTORY_WALKTHROUGH_QUEUES.map((id) => {
+                      const count = walkthroughPartition.queues[id].length;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          className="factory-walkthrough-launch"
+                          data-hot={id === "needs_you" && count > 0}
+                          onClick={() => {
+                            setSelection(undefined);
+                            setWalkthroughQueue(id);
+                          }}
+                        >
+                          {FACTORY_WALKTHROUGH_QUEUE_META[id].label}{" "}
+                          <span className="factory-filter-count">{count}</span>
+                        </button>
+                      );
+                    })}
+                    {walkthroughPartition.snoozed.length > 0 ? (
+                      <span className="factory-context">
+                        {walkthroughPartition.snoozed.length} snoozed
+                      </span>
+                    ) : null}
+                  </div>
+                ) : null}
                 <div className="factory-filters" role="group" aria-label="Show lanes">
                   {FILTERS.map((name) => {
                     const count = name === "All" ? rows.length : rows.filter((row) => row.lane === name).length;
@@ -557,6 +770,9 @@ function FactoryBoard(props: {
     setProjectKey(next.key);
     setAutopilotSnapshot(undefined);
     setAutopilotError(undefined);
+    setAutopilotNotice(undefined);
+    setWalkthroughQueue(undefined);
+    setPassedKeys(new Set());
     syncedInventoryAt.current = undefined;
     setRecents(recordFactoryRecent(next.key));
     setSelection(undefined);
