@@ -1,0 +1,445 @@
+import fc from "fast-check";
+import { describe, expect, it, vi } from "vitest";
+import type { NavigationQueryRequest, NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
+import {
+  ARCHIVE_SETTLED_AGE_OPTIONS,
+  ARCHIVE_SETTLED_MAX_ROOTS,
+  discoverArchiveSettledPlan,
+  selectArchiveSettledCandidates,
+  type ArchiveSettledAgeOption,
+} from "../archive-settled";
+
+const DAY_MS = 86_400_000;
+const NOW = new Date(2026, 4, 30, 12, 0, 0, 0).getTime();
+
+function makeThread(id: string, overrides: Partial<NavigationThreadSummary> = {}): NavigationThreadSummary {
+  return {
+    id,
+    title: `Thread ${id}`,
+    titleSource: "explicit",
+    source: "codex",
+    executionMode: "default",
+    createdAt: NOW - 40 * DAY_MS,
+    updatedAt: NOW - 20 * DAY_MS,
+    threadStatus: "idle",
+    inbox: { inInbox: false, reason: "new-thread" },
+    linkedDirectories: [],
+    ...overrides,
+  };
+}
+
+function optionById(id: ArchiveSettledAgeOption["id"]): ArchiveSettledAgeOption {
+  return ARCHIVE_SETTLED_AGE_OPTIONS.find((option) => option.id === id)!;
+}
+
+describe("selectArchiveSettledCandidates", () => {
+  it("filters settled roots by age cutoff, excludes non-settled/pinned/snoozed, and orders descendants before parents", () => {
+    const oldSettled = makeThread("old", { settledAt: NOW - 20 * DAY_MS });
+    const oldChild = makeThread("old-child", { parentThreadId: "old", parentThreadBackend: "codex" });
+    const oldGrandchild = makeThread("old-grandchild", { parentThreadId: "old-child", parentThreadBackend: "codex" });
+    const recentSettled = makeThread("recent", { settledAt: NOW - 2 * DAY_MS });
+    const unpinned = makeThread("unpinned");
+    const pinned = makeThread("pinned", { pinnedRank: "1024", settledAt: NOW - 30 * DAY_MS });
+    const snoozed = makeThread("snoozed", { snoozedUntil: NOW + DAY_MS, snoozedAt: NOW - DAY_MS });
+    const busySettled = makeThread("busy", { settledAt: NOW - 25 * DAY_MS, threadStatus: "active" });
+    const unarchivable = makeThread("unarchivable", { settledAt: NOW - 25 * DAY_MS });
+
+    const allRoots = [oldSettled, recentSettled, unpinned, pinned, snoozed, busySettled, unarchivable];
+    const descendantsOf = (root: NavigationThreadSummary) =>
+      root.id === "old" ? [oldGrandchild, oldChild] : [];
+
+    const olderThan7 = selectArchiveSettledCandidates({
+      roots: allRoots,
+      now: NOW,
+      option: optionById("7d"),
+      canArchive: (thread) => thread.id !== "unarchivable",
+      descendantsOf,
+    });
+    expect(olderThan7.matchedRoots.map((entry) => entry.root.id)).toEqual(["old"]);
+    expect(olderThan7.archiveOrder.map((thread) => thread.id)).toEqual([
+      "old-grandchild",
+      "old-child",
+      "old",
+    ]);
+    expect(olderThan7.totalCount).toBe(3);
+    expect(olderThan7.descendantCount).toBe(2);
+    expect(olderThan7.skippedCount).toBe(2); // busySettled + unarchivable
+
+    const allSettled = selectArchiveSettledCandidates({
+      roots: allRoots,
+      now: NOW,
+      option: optionById("all"),
+      canArchive: (thread) => thread.id !== "unarchivable",
+      descendantsOf,
+    });
+    expect(allSettled.matchedRoots.map((entry) => entry.root.id)).toEqual(["old", "recent"]);
+    expect(allSettled.archiveOrder.map((thread) => thread.id)).toEqual([
+      "old-grandchild",
+      "old-child",
+      "old",
+      "recent",
+    ]);
+    expect(allSettled.skippedCount).toBe(2);
+  });
+
+  it("skips a settled root when any descendant in its tray is busy or unarchivable", () => {
+    const parent = makeThread("p", { settledAt: NOW - 15 * DAY_MS });
+    const workingChild = makeThread("c", { parentThreadId: "p", threadStatus: "active" });
+
+    const result = selectArchiveSettledCandidates({
+      roots: [parent],
+      now: NOW,
+      option: optionById("all"),
+      canArchive: () => true,
+      descendantsOf: () => [workingChild],
+    });
+    expect(result.archiveOrder).toEqual([]);
+    expect(result.matchedRoots).toEqual([]);
+    expect(result.skippedCount).toBe(1);
+  });
+
+  it("satisfies candidate-set invariants across arbitrary projects and age options", () => {
+    const rowArb = fc.record({
+      settledDaysAgo: fc.option(fc.integer({ min: 0, max: 60 }), { nil: undefined }),
+      pinned: fc.boolean(),
+      snoozed: fc.boolean(),
+      archived: fc.boolean(),
+      nativeSubAgent: fc.boolean(),
+      working: fc.boolean(),
+      canArchive: fc.boolean(),
+      childCount: fc.integer({ min: 0, max: 2 }),
+      childBlocked: fc.boolean(),
+    });
+
+    fc.assert(
+      fc.property(
+        fc.array(rowArb, { minLength: 0, maxLength: 10 }),
+        fc.constantFrom(...ARCHIVE_SETTLED_AGE_OPTIONS),
+        (rows, option) => {
+          const roots: NavigationThreadSummary[] = [];
+          const childrenByRootId = new Map<string, NavigationThreadSummary[]>();
+          const canArchiveIds = new Set<string>();
+
+          rows.forEach((row, index) => {
+            const id = `r${index}`;
+            const settledAt = row.settledDaysAgo !== undefined ? NOW - row.settledDaysAgo * DAY_MS : undefined;
+            const thread = makeThread(id, {
+              ...(settledAt !== undefined ? { settledAt } : {}),
+              ...(row.pinned ? { pinnedRank: String((index + 1) * 1024) } : {}),
+              ...(row.snoozed ? { snoozedAt: NOW - 1000, snoozedUntil: NOW + DAY_MS } : {}),
+              ...(row.archived ? { archivedAt: NOW - 1000 } : {}),
+              ...(row.nativeSubAgent ? { codexNativeSubAgent: { parentThreadId: "other" } } : {}),
+              threadStatus: row.working ? "active" : "idle",
+            });
+            roots.push(thread);
+            if (row.canArchive) canArchiveIds.add(id);
+
+            const children: NavigationThreadSummary[] = [];
+            for (let c = 0; c < row.childCount; c += 1) {
+              const cid = `${id}-c${c}`;
+              const blocked = row.childBlocked && c === 0;
+              children.push(makeThread(cid, {
+                parentThreadId: id,
+                parentThreadBackend: "codex",
+                threadStatus: blocked ? "active" : "idle",
+              }));
+              canArchiveIds.add(cid);
+            }
+            childrenByRootId.set(id, children);
+          });
+
+          const selection = selectArchiveSettledCandidates({
+            roots,
+            now: NOW,
+            option,
+            canArchive: (thread) => canArchiveIds.has(thread.id),
+            descendantsOf: (root) => childrenByRootId.get(root.id) ?? [],
+          });
+
+          // Reference oracle
+          const expectedRootIds: string[] = [];
+          let expectedSkipped = 0;
+          rows.forEach((row, index) => {
+            const id = `r${index}`;
+            if (row.nativeSubAgent || row.archived || row.pinned || row.settledDaysAgo === undefined) return;
+            const settledAt = NOW - row.settledDaysAgo * DAY_MS;
+            if (option.minAgeMs !== undefined && NOW - settledAt < option.minAgeMs) return;
+            const blocked = row.working || !row.canArchive || (row.childCount > 0 && row.childBlocked);
+            if (blocked) {
+              expectedSkipped += 1;
+              return;
+            }
+            expectedRootIds.push(id);
+          });
+
+          const gotRootIds = selection.matchedRoots.map((entry) => entry.root.id);
+          expect([...gotRootIds].sort()).toEqual([...expectedRootIds].sort());
+          expect(selection.skippedCount).toBe(expectedSkipped);
+
+          // Oldest settled first among matched roots.
+          for (let i = 1; i < selection.matchedRoots.length; i += 1) {
+            const prev = selection.matchedRoots[i - 1]!.root;
+            const next = selection.matchedRoots[i]!.root;
+            expect(prev.settledAt!).toBeLessThanOrEqual(next.settledAt!);
+          }
+
+          // Every child appears strictly before its parent in archiveOrder, and no duplicates.
+          const positions = new Map(selection.archiveOrder.map((thread, idx) => [thread.id, idx]));
+          expect(positions.size).toBe(selection.archiveOrder.length);
+          expect(selection.totalCount).toBe(selection.archiveOrder.length);
+          for (const { root } of selection.matchedRoots) {
+            const parentPos = positions.get(root.id)!;
+            for (const child of childrenByRootId.get(root.id) ?? []) {
+              const childPos = positions.get(child.id)!;
+              expect(childPos).toBeLessThan(parentPos);
+            }
+          }
+        },
+      ),
+      { numRuns: 100 },
+    );
+  });
+});
+
+describe("discoverArchiveSettledPlan (paged discovery)", () => {
+  const PROJECT_PATH = "/projects/alpha";
+  const PROJECT_KEY = `directory:${PROJECT_PATH}`;
+  const LINKED = [{ id: "dir-alpha", label: "alpha", path: PROJECT_PATH, kind: "local" as const }];
+  const PROJECT_DIR = {
+    key: PROJECT_KEY,
+    kind: "directory" as const,
+    label: "alpha",
+    path: PROJECT_PATH,
+    threadKeys: [] as string[],
+    needsAttentionCount: 0,
+    latestUpdatedAt: NOW,
+  };
+
+  const remoteCapable = (thread: NavigationThreadSummary): boolean =>
+    !thread.federation
+    || (thread.federation.peerStatus === "connected"
+      && thread.federation.capabilities?.includes("turn_control") === true);
+
+  it("preserves unloaded tray descendant running/queued status and remote federation capabilities", async () => {
+    const idleParent = makeThread("idle-parent", {
+      settledAt: NOW - 20 * DAY_MS,
+      linkedDirectories: LINKED,
+    });
+    const unloadedRemoteChild = makeThread("remote-child", {
+      parentThreadId: "idle-parent",
+      parentThreadBackend: "codex",
+      parentThreadInstanceId: "local-id",
+      linkedDirectories: LINKED,
+      federation: {
+        instanceLabel: "Peer A",
+        peerStatus: "connected",
+        capabilities: ["turn_control"],
+        ref: {
+          backend: "codex",
+          threadId: "remote-child",
+          target: { scope: "remote", instanceId: "peer-a" },
+        },
+      },
+    });
+    const busyTrayParent = makeThread("busy-tray-parent", {
+      settledAt: NOW - 25 * DAY_MS,
+      linkedDirectories: LINKED,
+    });
+    const unloadedActiveChild = makeThread("active-child", {
+      parentThreadId: "busy-tray-parent",
+      parentThreadBackend: "codex",
+      threadStatus: "active",
+      linkedDirectories: LINKED,
+    });
+    const queuedTrayParent = makeThread("queued-tray-parent", {
+      settledAt: NOW - 30 * DAY_MS,
+      linkedDirectories: LINKED,
+    });
+    const unloadedQueuedChild = makeThread("queued-child", {
+      parentThreadId: "queued-tray-parent",
+      parentThreadBackend: "codex",
+      queuedTurns: [{
+        queueEntryId: "q1",
+        origin: "manual",
+        displayText: "do not leak prompt text",
+        createdAt: NOW,
+        position: 0,
+      }],
+      linkedDirectories: LINKED,
+    });
+
+    const viewerThreads = [
+      idleParent,
+      unloadedRemoteChild,
+      busyTrayParent,
+      unloadedActiveChild,
+      queuedTrayParent,
+      unloadedQueuedChild,
+    ];
+    const localOwnerThreads = [
+      idleParent,
+      busyTrayParent,
+      unloadedActiveChild,
+      queuedTrayParent,
+      unloadedQueuedChild,
+    ];
+    const remoteOwnerThreads = [unloadedRemoteChild];
+
+    const getNavigationQueryPage = vi.fn(async (request: NavigationQueryRequest) => {
+      if (request.query.kind === "directory") {
+        expect(request.inventory).toBe("viewer");
+        expect(request.query.roots).toBe("unpinned");
+        expect(request.query.settled).toBe("only");
+        const page = navigationQueryFixture(request, { directories: [PROJECT_DIR], threads: viewerThreads }, { now: NOW });
+        // Simulate viewer-mounted remote child count when local owner has no ordinary children.
+        return {
+          ...page,
+          entries: page.entries.map((entry) =>
+            entry.row.id === "idle-parent"
+              ? { ...entry, row: { ...entry.row, ordinaryChildCount: 0, viewerChildCount: 1 } }
+              : entry,
+          ),
+        };
+      }
+      const threads = request.inventory === "viewer"
+        ? viewerThreads
+        : request.federationTarget?.scope === "remote"
+          ? remoteOwnerThreads
+          : localOwnerThreads;
+      const page = navigationQueryFixture(request, { directories: [PROJECT_DIR], threads }, { now: NOW });
+      // Production `projectNavigationQuery` projects `queueCount` (omitting `queuedTurns`).
+      return {
+        ...page,
+        entries: page.entries.map((entry) =>
+          entry.row.id === "queued-child"
+            ? { ...entry, row: { ...entry.row, queueCount: 1, queueState: "ready" as const } }
+            : entry,
+        ),
+      };
+    });
+    const releaseNavigationQuery = vi.fn(async () => undefined);
+
+    const plan = await discoverArchiveSettledPlan({
+      api: {
+        getNavigationQueryPage,
+        releaseNavigationQuery,
+        readFederationHealth: async () => ({
+          health: { instanceId: "local-id", enabled: true, role: "gateway", status: "connected", peers: [] },
+        }),
+      },
+      directoryKey: PROJECT_KEY,
+      option: optionById("7d"),
+      now: NOW,
+      // Simulate collapsed Settled / collapsed trays: none of the descendants are loaded.
+      loadedThreads: [],
+      canArchive: remoteCapable,
+    });
+
+    expect(plan.matchedRoots.map((entry) => entry.root.id)).toEqual(["idle-parent"]);
+    expect(plan.archiveOrder.map((thread) => thread.id)).toEqual(["remote-child", "idle-parent"]);
+    expect(plan.prerequisiteKeysByThreadKey.get("codex:idle-parent")).toEqual([
+      "remote:peer-a:codex:remote-child",
+    ]);
+    // Both busy-tray-parent (unloaded active child) and queued-tray-parent (unloaded queued child) are skipped.
+    expect(plan.skippedCount).toBe(2);
+    expect(releaseNavigationQuery).toHaveBeenCalled();
+  });
+
+  it("uses owner inventory in remote windows and viewer inventory in local windows", async () => {
+    const remoteSettled = makeThread("remote-settled", {
+      settledAt: NOW - 15 * DAY_MS,
+      linkedDirectories: LINKED,
+      federation: {
+        instanceLabel: "Peer A",
+        peerStatus: "connected",
+        capabilities: ["turn_control"],
+        ref: {
+          backend: "codex",
+          threadId: "remote-settled",
+          target: { scope: "remote", instanceId: "peer-a" },
+        },
+      },
+    });
+    const requests: NavigationQueryRequest[] = [];
+    const getNavigationQueryPage = vi.fn(async (request: NavigationQueryRequest) => {
+      requests.push(request);
+      return navigationQueryFixture(request, { directories: [PROJECT_DIR], threads: [remoteSettled] }, { now: NOW });
+    });
+
+    // Local window -> viewer inventory
+    const localPlan = await discoverArchiveSettledPlan({
+      api: { getNavigationQueryPage, releaseNavigationQuery: async () => undefined },
+      directoryKey: PROJECT_KEY,
+      option: optionById("all"),
+      now: NOW,
+      loadedThreads: [],
+      canArchive: remoteCapable,
+    });
+    expect(requests[0]?.inventory).toBe("viewer");
+    expect(localPlan.matchedRoots.map((entry) => entry.root.id)).toEqual(["remote-settled"]);
+
+    // Remote window -> owner inventory
+    requests.length = 0;
+    const remoteTarget = { scope: "remote" as const, instanceId: "peer-a" };
+    await discoverArchiveSettledPlan({
+      api: { getNavigationQueryPage, releaseNavigationQuery: async () => undefined },
+      directoryKey: PROJECT_KEY,
+      option: optionById("all"),
+      now: NOW,
+      windowTarget: remoteTarget,
+      loadedThreads: [],
+      canArchive: remoteCapable,
+    });
+    expect(requests[0]?.inventory).toBe("owner");
+    expect(requests[0]?.federationTarget).toEqual(remoteTarget);
+  });
+
+  it("rejects incomplete scans and >1000-root truncated scans instead of silently dropping older roots", async () => {
+    const releaseIncomplete = vi.fn(async () => undefined);
+    const root = makeThread("r1", { settledAt: NOW - 20 * DAY_MS, linkedDirectories: LINKED });
+    await expect(
+      discoverArchiveSettledPlan({
+        api: {
+          getNavigationQueryPage: async (request) => ({
+            ...navigationQueryFixture(request, { directories: [PROJECT_DIR], threads: [root] }, { now: NOW }),
+            complete: false,
+            nextCursor: undefined,
+          }),
+          releaseNavigationQuery: releaseIncomplete,
+        },
+        directoryKey: PROJECT_KEY,
+        option: optionById("all"),
+        now: NOW,
+        loadedThreads: [],
+        canArchive: () => true,
+      }),
+    ).rejects.toThrow("Settled thread list is incomplete. No threads were archived.");
+    expect(releaseIncomplete).toHaveBeenCalledTimes(1);
+
+    // 1,001 settled roots across 11 pages -> must reject rather than silently drop the oldest root.
+    const releaseOverflow = vi.fn(async () => undefined);
+    const manyThreads = Array.from({ length: ARCHIVE_SETTLED_MAX_ROOTS + 1 }, (_, index) =>
+      makeThread(`r-${index}`, {
+        settledAt: NOW - (index + 1) * DAY_MS,
+        updatedAt: NOW - (index + 1) * DAY_MS,
+        linkedDirectories: LINKED,
+      }),
+    );
+    await expect(
+      discoverArchiveSettledPlan({
+        api: {
+          getNavigationQueryPage: async (request) =>
+            navigationQueryFixture(request, { directories: [PROJECT_DIR], threads: manyThreads }, { now: NOW }),
+          releaseNavigationQuery: releaseOverflow,
+        },
+        directoryKey: PROJECT_KEY,
+        option: optionById("30d"),
+        now: NOW,
+        loadedThreads: [],
+        canArchive: () => true,
+      }),
+    ).rejects.toThrow(/more than 1,000 settled threads/i);
+    expect(releaseOverflow).toHaveBeenCalledTimes(1);
+  });
+});

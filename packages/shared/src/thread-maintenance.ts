@@ -110,6 +110,8 @@ export type ThreadMaintenanceIdleThread = {
   /** The checkout archive would remove, when the thread has one. */
   worktreePath?: string;
   lastActivityAt: number;
+  /** Epoch ms when the thread (or its containing tray) was settled, when settled. */
+  settledAt?: number;
   /** Native sub-agent threads archived with this root. */
   subThreads: number;
   workspace: ThreadMaintenanceWorkspace;

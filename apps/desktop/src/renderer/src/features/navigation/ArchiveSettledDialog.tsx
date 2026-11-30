@@ -1,0 +1,431 @@
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type RefObject,
+} from "react";
+import { createPortal } from "react-dom";
+import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import { getDesktopApi } from "../../lib/desktop-api";
+import { readRendererFederationTarget } from "../../lib/federation-window";
+import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
+import { useMenuNavigation } from "../../lib/useMenuNavigation";
+import { useModalDialog } from "../../lib/useModalDialog";
+import {
+  placeAnchoredMenu,
+  type AnchoredMenuRequest,
+} from "../chrome/anchored-menu-placement";
+import {
+  ARCHIVE_SETTLED_AGE_OPTIONS,
+  discoverArchiveSettledPlan,
+  type ArchiveSettledAgeOption,
+  type ArchiveSettledSelection,
+} from "./archive-settled";
+import { formatRelativeTime } from "./thread-time";
+
+export type ArchiveSettledDirectory = {
+  key: string;
+  label: string;
+};
+
+type ArchiveSettledMenuProps = {
+  directory: ArchiveSettledDirectory;
+  requestedPosition: AnchoredMenuRequest;
+  triggerRef: RefObject<HTMLElement | null>;
+  onSelect: (option: ArchiveSettledAgeOption) => void;
+  onClose: () => void;
+};
+
+/**
+ * Floating "Archive Settled ▸" menu anchored to the Settled section header.
+ * Portals onto `document.body` so the sidebar's scroll container and container
+ * query never clip it, and uses `useMenuNavigation` for ARIA menu keyboard
+ * semantics once measured and positioned.
+ */
+export function ArchiveSettledMenu(props: ArchiveSettledMenuProps) {
+  const { directory, requestedPosition, triggerRef, onSelect, onClose } = props;
+  const menuRef = useRef<HTMLDivElement>(null);
+  const [position, setPosition] = useState<{ x: number; y: number }>();
+
+  useLayoutEffect(() => {
+    const element = menuRef.current;
+    if (!element) return;
+    const menuWidth = element.offsetWidth || 196;
+    const alignedRequest: AnchoredMenuRequest = requestedPosition.anchorRight !== undefined
+      ? { ...requestedPosition, x: requestedPosition.anchorRight - menuWidth }
+      : requestedPosition;
+    const placed = placeAnchoredMenu(
+      alignedRequest,
+      { width: element.offsetWidth, height: element.offsetHeight },
+      { width: window.innerWidth, height: window.innerHeight },
+      196,
+    );
+    setPosition((current) =>
+      current && current.x === placed.x && current.y === placed.y ? current : placed,
+    );
+  }, [requestedPosition]);
+
+  useEffect(() => {
+    const close = (): void => onClose();
+    window.addEventListener("click", close);
+    window.addEventListener("contextmenu", close, true);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("contextmenu", close, true);
+    };
+  }, [onClose]);
+
+  useMenuNavigation({
+    open: position !== undefined,
+    menuRef,
+    triggerRef,
+    onClose,
+  });
+
+  const ageOptions = ARCHIVE_SETTLED_AGE_OPTIONS.filter((option) => option.id !== "all");
+  const allOption = ARCHIVE_SETTLED_AGE_OPTIONS.find((option) => option.id === "all")!;
+
+  return createPortal(
+    <div
+      ref={menuRef}
+      aria-label={`Archive settled threads in ${directory.label}`}
+      className="thread-context-menu archive-settled-menu"
+      role="menu"
+      style={{
+        left: position?.x ?? requestedPosition.x,
+        top: position?.y ?? requestedPosition.y,
+        visibility: position ? undefined : "hidden",
+      }}
+      onClick={(event) => event.stopPropagation()}
+    >
+      <div className="thread-context-menu__section">
+        <div className="new-thread-menu__section-label">Archive Settled</div>
+        {ageOptions.map((option) => (
+          <button
+            key={option.id}
+            role="menuitem"
+            type="button"
+            onClick={() => onSelect(option)}
+          >
+            {option.menuLabel}
+          </button>
+        ))}
+      </div>
+      <div className="thread-context-menu__separator" role="separator" />
+      <div className="thread-context-menu__section">
+        <button
+          role="menuitem"
+          type="button"
+          onClick={() => onSelect(allOption)}
+        >
+          {allOption.menuLabel}
+        </button>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+type ArchiveSettledDialogProps = {
+  directory: ArchiveSettledDirectory;
+  option: ArchiveSettledAgeOption;
+  loadedThreads: readonly NavigationThreadSummary[];
+  canArchive: (thread: NavigationThreadSummary) => boolean;
+  /** Runs the existing PwrAgent archive on the confirmed descendant-first list. */
+  archive: (
+    threads: NavigationThreadSummary[],
+    prerequisiteKeysByThreadKey: ReadonlyMap<string, readonly string[]>,
+  ) => Promise<number>;
+  onClose: () => void;
+  returnFocus?: RefObject<HTMLElement | null>;
+  now?: number;
+};
+
+type DialogState =
+  | { kind: "loading" }
+  | { kind: "ready"; plan: ArchiveSettledSelection }
+  | { kind: "archiving"; plan: ArchiveSettledSelection }
+  | { kind: "failed"; message: string; plan?: ArchiveSettledSelection }
+  | { kind: "partial"; archived: number; total: number };
+
+function formatThreads(count: number): string {
+  return count === 1 ? "1 thread" : `${count} threads`;
+}
+
+function formatSubthreads(count: number): string {
+  return count === 1 ? "1 sub-thread" : `${count} sub-threads`;
+}
+
+/**
+ * Confirmation dialog for Archive Settled: discovers the complete set of
+ * settled threads in the project matching the chosen age filter, displays
+ * their exact count and titles, and runs the existing PwrAgent archive on
+ * that exact confirmed identity snapshot.
+ */
+export function ArchiveSettledDialog(props: ArchiveSettledDialogProps) {
+  const { directory, option, loadedThreads, canArchive, archive, onClose } = props;
+  const [state, setState] = useState<DialogState>({ kind: "loading" });
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const busy = state.kind === "archiving";
+  const safeClose = (): void => {
+    if (busy) return;
+    onClose();
+  };
+  const dialogRef = useModalDialog({
+    onClose: safeClose,
+    initialFocus: cancelRef,
+    ...(props.returnFocus === undefined ? {} : { returnFocus: props.returnFocus }),
+  });
+
+  // Freeze inputs for this dialog instance: confirmation always acts on the
+  // exact discovered snapshot rather than re-querying behind the operator.
+  const loadedThreadsRef = useRef(loadedThreads);
+  const canArchiveRef = useRef(canArchive);
+  const discoveryNowRef = useRef(props.now ?? Date.now());
+
+  useEffect(() => {
+    let current = true;
+    discoverArchiveSettledPlan({
+      api: getDesktopApi(),
+      directoryKey: directory.key,
+      option,
+      now: discoveryNowRef.current,
+      windowTarget: readRendererFederationTarget(),
+      loadedThreads: loadedThreadsRef.current,
+      canArchive: canArchiveRef.current,
+    }).then(
+      (plan) => {
+        if (current) setState({ kind: "ready", plan });
+      },
+      (error: unknown) => {
+        if (current) {
+          setState({
+            kind: "failed",
+            message: error instanceof Error ? error.message : String(error),
+          });
+        }
+      },
+    );
+    return () => { current = false; };
+  }, [directory.key, option]);
+
+  const plan = state.kind === "loading" || state.kind === "partial" ? undefined : state.plan;
+  const totalCount = plan?.totalCount ?? 0;
+
+  const confirm = (): void => {
+    if (!plan || plan.archiveOrder.length === 0 || busy) return;
+    setState({ kind: "archiving", plan });
+    archive(plan.archiveOrder, plan.prerequisiteKeysByThreadKey).then(
+      (archived) => {
+        if (archived >= plan.archiveOrder.length) {
+          onClose();
+        } else {
+          setState({ kind: "partial", archived, total: plan.archiveOrder.length });
+        }
+      },
+      (error: unknown) => {
+        setState({
+          kind: "failed",
+          plan,
+          message: error instanceof Error ? error.message : String(error),
+        });
+      },
+    );
+  };
+
+  const ageDescription = option.minAgeMs !== undefined
+    ? `Settled ${option.label}. `
+    : "";
+
+  return createPortal(
+    <div
+      className="pr-detach-warning-modal"
+      role="presentation"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) safeClose();
+      }}
+    >
+      <div
+        ref={dialogRef}
+        aria-describedby="archive-settled-summary"
+        aria-labelledby="archive-settled-title"
+        aria-modal="true"
+        className="pr-detach-warning-dialog settle-unpinned-dialog archive-settled-dialog"
+        role="dialog"
+      >
+        <h2 id="archive-settled-title">
+          {state.kind === "partial"
+            ? `Archived ${formatThreads(state.archived)} in ${directory.label}`
+            : totalCount > 0
+              ? `Archive ${formatThreads(totalCount)} in ${directory.label}?`
+              : `Archive settled threads in ${directory.label}`}
+        </h2>
+        <p id="archive-settled-summary">
+          {state.kind === "partial"
+            ? `${formatThreads(state.total - state.archived)} could not be archived and ${
+                state.total - state.archived === 1 ? "remains" : "remain"
+              } in Settled.`
+            : state.kind === "loading"
+              ? option.minAgeMs !== undefined
+                ? `Finding settled threads ${option.label}…`
+                : "Finding settled threads…"
+              : state.kind === "failed" && !plan
+                ? "Could not read settled threads. No threads were archived."
+                : totalCount > 0
+                  ? `${ageDescription}Archiving moves these threads out of the sidebar and archives them with their provider.`
+                  : option.minAgeMs !== undefined
+                    ? `No settled threads in ${directory.label} are ${option.label}.`
+                    : `No settled threads to archive in ${directory.label}.`}
+          {plan && plan.descendantCount > 0
+            ? ` Includes ${formatSubthreads(plan.descendantCount)} inside settled trays.`
+            : ""}
+          {plan && plan.skippedCount > 0
+            ? ` ${formatThreads(plan.skippedCount)} cannot be archived right now and ${
+                plan.skippedCount === 1 ? "stays" : "stay"
+              } in Settled.`
+            : ""}
+        </p>
+        {plan && plan.matchedRoots.length > 0 ? (
+          <ul
+            aria-label="Settled threads to archive"
+            className="pr-detach-warning-dialog__list settle-unpinned-dialog__list archive-settled-dialog__list"
+          >
+            {plan.matchedRoots.map(({ root, descendantCount }) => {
+              const settledAgo = root.settledAt !== undefined
+                ? formatRelativeTime(root.settledAt)
+                : undefined;
+              return (
+                <li key={threadSummaryIdentityKey(root)} className="archive-settled-dialog__item">
+                  <span className="archive-settled-dialog__item-title">{root.title}</span>
+                  <span className="archive-settled-dialog__item-meta">
+                    {descendantCount > 0 ? `+${descendantCount}` : ""}
+                    {descendantCount > 0 && settledAgo ? " · " : ""}
+                    {settledAgo ? `settled ${settledAgo}` : ""}
+                  </span>
+                </li>
+              );
+            })}
+          </ul>
+        ) : null}
+        {state.kind === "failed" ? (
+          <p className="settle-unpinned-dialog__error" role="alert">{state.message}</p>
+        ) : null}
+        <div className="pr-detach-warning-dialog__actions">
+          <button
+            ref={cancelRef}
+            disabled={busy}
+            type="button"
+            onClick={safeClose}
+          >
+            {state.kind === "partial" ? "Close" : "Cancel"}
+          </button>
+          {totalCount > 0 ? (
+            <button
+              className="settle-unpinned-dialog__confirm"
+              disabled={busy}
+              type="button"
+              onClick={confirm}
+            >
+              {busy ? "Archiving…" : `Archive ${formatThreads(totalCount)}`}
+            </button>
+          ) : null}
+        </div>
+      </div>
+    </div>,
+    document.body,
+  );
+}
+
+export type SidebarArchiveSettledState = {
+  menu: {
+    directory: ArchiveSettledDirectory;
+    requestedPosition: AnchoredMenuRequest;
+  } | undefined;
+  dialog: {
+    directory: ArchiveSettledDirectory;
+    option: ArchiveSettledAgeOption;
+  } | undefined;
+  openerRef: RefObject<HTMLElement | null>;
+  openMenu: (
+    directory: ArchiveSettledDirectory,
+    requestedPosition: AnchoredMenuRequest,
+    options?: { toggle?: boolean },
+  ) => void;
+  closeMenu: () => void;
+  selectOption: (option: ArchiveSettledAgeOption) => void;
+  closeDialog: () => void;
+};
+
+export function useSidebarArchiveSettled(onBeforeOpen: () => void): SidebarArchiveSettledState {
+  const openerRef = useRef<HTMLElement | null>(null);
+  const [menu, setMenu] = useState<SidebarArchiveSettledState["menu"]>();
+  const [dialog, setDialog] = useState<SidebarArchiveSettledState["dialog"]>();
+
+  const openMenu = (
+    directory: ArchiveSettledDirectory,
+    requestedPosition: AnchoredMenuRequest,
+    options?: { toggle?: boolean },
+  ): void => {
+    if (options?.toggle && menu?.directory.key === directory.key) {
+      setMenu(undefined);
+      return;
+    }
+    onBeforeOpen();
+    openerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setMenu({ directory: { key: directory.key, label: directory.label }, requestedPosition });
+  };
+
+  const selectOption = (option: ArchiveSettledAgeOption): void => {
+    if (!menu) return;
+    const { directory } = menu;
+    setMenu(undefined);
+    setDialog({ directory, option });
+  };
+
+  return {
+    menu,
+    dialog,
+    openerRef,
+    openMenu,
+    closeMenu: () => setMenu(undefined),
+    selectOption,
+    closeDialog: () => setDialog(undefined),
+  };
+}
+
+export function SidebarArchiveSettledOverlays(props: {
+  controller: SidebarArchiveSettledState;
+  loadedThreads: readonly NavigationThreadSummary[];
+  canArchive: (thread: NavigationThreadSummary) => boolean;
+  archive: (
+    threads: NavigationThreadSummary[],
+    prerequisiteKeysByThreadKey: ReadonlyMap<string, readonly string[]>,
+  ) => Promise<number>;
+}) {
+  const { controller, loadedThreads, canArchive, archive } = props;
+  return (
+    <>
+      {controller.menu ? (
+        <ArchiveSettledMenu
+          directory={controller.menu.directory}
+          requestedPosition={controller.menu.requestedPosition}
+          triggerRef={controller.openerRef}
+          onSelect={controller.selectOption}
+          onClose={controller.closeMenu}
+        />
+      ) : null}
+      {controller.dialog ? (
+        <ArchiveSettledDialog
+          directory={controller.dialog.directory}
+          option={controller.dialog.option}
+          loadedThreads={loadedThreads}
+          canArchive={canArchive}
+          archive={archive}
+          returnFocus={controller.openerRef}
+          onClose={controller.closeDialog}
+        />
+      ) : null}
+    </>
+  );
+}

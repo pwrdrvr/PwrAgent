@@ -219,6 +219,23 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     Unpinned divider) lists the idle Unpinned roots by title as the owner
     counts them, says how many busy ones stay, and settles exactly the
     confirmed list in one commit. The owner skips any that changed since.
+  - **Hover card Settle split button**: the sidebar thread hover card offers
+    a Settle split button whenever the thread's owner supports
+    `thread_settle_snooze` + `thread_navigation` (absent on older peers,
+    disconnected peers, and native sub-agents). The main half says **Settle**
+    on an idle thread, **Settle** (disabled with the refusal reason) on an
+    active/working thread, **Unsettle** on a settled thread, and **Wake** on a
+    snoozed thread; the caret opens the Snooze choices inline inside the card.
+  - **Archive Settled ▸**: the Settled section header offers an **Archive
+    Settled ▸** menu (`Older than 7 days…`, `Older than 14 days…`,
+    `Older than 30 days…`, and `All settled…`). Choosing an option discovers
+    the project's complete matching settled roots (and their settled trays in
+    descendant-first order) and confirms the exact list before invoking the
+    existing PwrAgent archive (harness archive). Settle itself never archives,
+    and there is no auto-settle or auto-archive.
+  - **Thread maintenance**: Thread maintenance offers settled threads first as
+    archive candidates (kept last under `keepPerProject` and listed first per
+    project, oldest settled first).
   - A menu for several selected threads offers Settle and Unsettle beside
     Archive. A selected sub-thread whose selected parent is also settled goes
     with that parent's tray instead of being settled on its own, unless the

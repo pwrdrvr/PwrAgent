@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -12,9 +13,11 @@ import {
 } from "react";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApplicationDiscoveryCandidate } from "@pwragent/shared/contracts/settings";
+import { buildThreadSnoozePresets, isThreadSnoozed } from "@pwragent/shared/contracts/thread-snooze";
 import {
   ArchiveIcon,
   CheckIcon,
+  ChevronDownIcon,
   FolderIcon,
   MoreVerticalIcon,
   PinIcon,
@@ -41,7 +44,7 @@ import {
   sidebarPrCardBridge,
 } from "../../lib/hover-card-bridge";
 import type { ResolvedThreadLink } from "../../lib/thread-links";
-import { useViewportTooltip } from "../../lib/useViewportTooltip";
+import { useViewportTooltip, type TooltipKeep } from "../../lib/useViewportTooltip";
 import { ThreadInfoCard, type ThreadInfo } from "../thread-detail/ThreadInfoCard";
 import {
   readThreadInfoCost,
@@ -51,6 +54,15 @@ import {
 } from "../thread-detail/thread-info";
 import { PROJECT_CARD_HOVER_DELAY_MS } from "./ProjectHeaderCard";
 import type { ThreadCardOpenTarget } from "./thread-card-open-targets";
+import type { ThreadCardSettleButtonState } from "./thread-card-settle";
+
+/** Settle / Unsettle / Wake split button and inline Snooze choices on the card. */
+export type SidebarThreadCardSettleAction = {
+  state: ThreadCardSettleButtonState;
+  runPrimary: () => void;
+  snooze: (until: number) => void;
+  snoozeCustom: () => void;
+};
 
 /**
  * What the card can do for one thread. Each entry is one of the sidebar's
@@ -79,6 +91,8 @@ export type SidebarThreadCardActions = {
   stop?: () => void;
   /** Archives the thread, or opens the menu's two archives for a parent. */
   archive?: () => void;
+  /** Settle / Unsettle / Wake split button with inline Snooze choices. */
+  settle?: SidebarThreadCardSettleAction;
   /** The row's own context menu, beside the row's ⋮ as the card closes. */
   openMenu: () => void;
 };
@@ -86,6 +100,7 @@ export type SidebarThreadCardActions = {
 /** Everything the card reads about a row when it opens. */
 export type SidebarThreadCardOptions = {
   contextWindows?: Pick<NavigationContextWindows, "read" | "subscribe">;
+  snoozeClockNow?: number;
   readThread: (threadKey: string) => NavigationThreadSummary | undefined;
   rowFacts: (thread: NavigationThreadSummary) => ThreadInfoRowFacts;
   actionsFor: (thread: NavigationThreadSummary, row: HTMLElement) => SidebarThreadCardActions;
@@ -181,24 +196,26 @@ export const SidebarThreadCardHost = forwardRef<
         key={threadKey}
         threadKey={threadKey}
         contextWindows={optionsRef.current.contextWindows}
+        snoozeClockNow={optionsRef.current.snoozeClockNow}
         thread={thread}
         facts={optionsRef.current.rowFacts(thread)}
         actions={optionsRef.current.actionsFor(thread, row)}
         onDone={hide}
+        onLayoutChange={redraw}
         onPeerApplicationsReady={redraw}
       />
     );
   };
 
-  // A live row update or a newly available terminal may
-  // change the size. Keep the mounted card and re-measure its placement.
-  const redraw = useEventCallback(() => {
+  // A live row update, an expanded Snooze list, or a newly available terminal
+  // may change the size. Keep the mounted card and re-measure its placement.
+  const redraw = useEventCallback((keep?: TooltipKeep) => {
     if (!visible || !shown) return;
     const next = content(shown.threadKey, shown.row);
-    if (next) update(next);
+    if (next) update(next, keep ? { keep } : undefined);
     else hide();
   });
-  useEffect(redraw, [props.options, shown, visible, redraw]);
+  useEffect(() => { redraw(); }, [props.options, shown, visible, redraw]);
 
   // The row's card is its description while it is up.
   useEffect(() => {
@@ -469,8 +486,10 @@ export function useSidebarThreadCardTriggers(
 function SidebarThreadCardContent(props: {
   threadKey: string;
   contextWindows?: SidebarThreadCardOptions["contextWindows"];
+  snoozeClockNow?: number;
   thread: NavigationThreadSummary;
   facts: ThreadInfoRowFacts;
+  onLayoutChange: (keep?: TooltipKeep) => void;
   onPeerApplicationsReady: () => void;
   actions: SidebarThreadCardActions;
   onDone: () => void;
@@ -518,12 +537,20 @@ function SidebarThreadCardContent(props: {
   }, [api, peerId, folderPath, onPeerApplicationsReady]);
   const cost = useThreadCardCost(thread);
   const info: ThreadInfo = { facts: threadInfoFacts(thread), factsState: "ready", cost };
+  const now = props.snoozeClockNow ?? Date.now();
+  const settled = thread.settledAt !== undefined;
+  const snoozed = !settled && isThreadSnoozed(thread, now);
   return (
     <ThreadInfoCard
       link={link}
       label={thread.title}
       info={info}
-      row={{ ...props.facts, context }}
+      row={{
+        ...props.facts,
+        context,
+        ...(settled ? { settled: true } : {}),
+        ...(snoozed ? { snoozed: true } : {}),
+      }}
       onCopyBranch={actions.copyBranch}
       onOpenPullRequest={actions.showPullRequest
         ? () => {
@@ -538,6 +565,8 @@ function SidebarThreadCardContent(props: {
           actions={actions}
           terminal={verified && verified.peerId === peerId && verified.folderPath === folderPath ? verified.terminal : undefined}
           running={info.facts?.running === true}
+          snoozeClockNow={props.snoozeClockNow}
+          onLayoutChange={props.onLayoutChange}
           onDone={onDone}
         />
       )}
@@ -569,93 +598,230 @@ function ThreadCardActions(props: {
   actions: SidebarThreadCardActions;
   terminal?: DesktopApplicationDiscoveryCandidate;
   running: boolean;
+  snoozeClockNow?: number;
+  onLayoutChange: (keep?: TooltipKeep) => void;
   onDone: () => void;
 }): ReactElement {
   const { actions, onDone } = props;
-  const { open, peerTerminal } = actions;
+  const { open, peerTerminal, settle } = actions;
   const { terminal } = props;
   return (
     // Pointer shortcuts, out of the Tab order like the project card's: the
     // keyboard reaches each one from the row's own menu.
-    <div className="sidebar-thread-card__actions" aria-hidden="true">
-      {peerTerminal && terminal ? (
+    <div
+      className={settle ? "sidebar-thread-card__footer sidebar-thread-card__footer--settle" : "sidebar-thread-card__footer"}
+      aria-hidden="true"
+    >
+      {settle ? (
+        <ThreadCardSettleSplit
+          settle={settle}
+          snoozeClockNow={props.snoozeClockNow}
+          onLayoutChange={props.onLayoutChange}
+          onDone={onDone}
+        />
+      ) : null}
+      <div className="sidebar-thread-card__actions" aria-hidden="true">
+        {peerTerminal && terminal ? (
+          <CardIconButton
+            label={peerTerminal.label}
+            onClick={() => {
+              onDone();
+              peerTerminal.run(terminal.id);
+            }}
+          >
+            <AppIcon application={terminal} className="sidebar-thread-card__app-icon" size={16} />
+          </CardIconButton>
+        ) : null}
+        {open?.targets.map((target) => (
+          <CardIconButton
+            key={target.id}
+            label={target.label}
+            onClick={() => {
+              onDone();
+              open.run(target);
+            }}
+          >
+            <OpenTargetIcon target={target} />
+          </CardIconButton>
+        ))}
+        <span className="sidebar-thread-card__actions-spacer" />
+        {actions.pin ? (
+          <CardIconButton
+            label={actions.pin.pinned ? "Unpin thread" : "Pin thread"}
+            pressed={actions.pin.pinned}
+            onClick={actions.pin.toggle}
+          >
+            <PinIcon size={14} aria-hidden="true" />
+          </CardIconButton>
+        ) : null}
+        {props.running && actions.stop ? (
+          <CardIconButton
+            label="Stop"
+            onClick={() => {
+              onDone();
+              actions.stop?.();
+            }}
+          >
+            <svg width="14" height="14" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+              <rect x="2" y="2" width="8" height="8" rx="1" />
+            </svg>
+          </CardIconButton>
+        ) : null}
+        {!props.running && actions.markRead ? (
+          <CardIconButton
+            label="Mark read"
+            onClick={() => {
+              onDone();
+              actions.markRead?.();
+            }}
+          >
+            <CheckIcon size={14} aria-hidden="true" />
+          </CardIconButton>
+        ) : null}
+        {!props.running && actions.archive ? (
+          <CardIconButton
+            label="Archive thread"
+            onClick={() => {
+              actions.archive?.();
+              onDone();
+            }}
+          >
+            <ArchiveIcon size={14} aria-hidden="true" />
+          </CardIconButton>
+        ) : null}
         <CardIconButton
-          label={peerTerminal.label}
+          label="More thread actions"
           onClick={() => {
+            actions.openMenu();
             onDone();
-            peerTerminal.run(terminal.id);
           }}
         >
-          <AppIcon application={terminal} className="sidebar-thread-card__app-icon" size={16} />
+          <MoreVerticalIcon size={14} aria-hidden="true" />
         </CardIconButton>
-      ) : null}
-      {open?.targets.map((target) => (
-        <CardIconButton
-          key={target.id}
-          label={target.label}
-          onClick={() => {
-            onDone();
-            open.run(target);
-          }}
-        >
-          <OpenTargetIcon target={target} />
-        </CardIconButton>
-      ))}
-      <span className="sidebar-thread-card__actions-spacer" />
-      {actions.pin ? (
-        <CardIconButton
-          label={actions.pin.pinned ? "Unpin thread" : "Pin thread"}
-          pressed={actions.pin.pinned}
-          onClick={actions.pin.toggle}
-        >
-          <PinIcon size={14} aria-hidden="true" />
-        </CardIconButton>
-      ) : null}
-      {props.running && actions.stop ? (
-        <CardIconButton
-          label="Stop"
-          onClick={() => {
-            onDone();
-            actions.stop?.();
-          }}
-        >
-          <svg width="14" height="14" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
-            <rect x="2" y="2" width="8" height="8" rx="1" />
-          </svg>
-        </CardIconButton>
-      ) : null}
-      {!props.running && actions.markRead ? (
-        <CardIconButton
-          label="Mark read"
-          onClick={() => {
-            onDone();
-            actions.markRead?.();
-          }}
-        >
-          <CheckIcon size={14} aria-hidden="true" />
-        </CardIconButton>
-      ) : null}
-      {!props.running && actions.archive ? (
-        <CardIconButton
-          label="Archive thread"
-          onClick={() => {
-            actions.archive?.();
-            onDone();
-          }}
-        >
-          <ArchiveIcon size={14} aria-hidden="true" />
-        </CardIconButton>
-      ) : null}
-      <CardIconButton
-        label="More thread actions"
-        onClick={() => {
-          actions.openMenu();
-          onDone();
-        }}
-      >
-        <MoreVerticalIcon size={14} aria-hidden="true" />
-      </CardIconButton>
+      </div>
     </div>
+  );
+}
+
+/**
+ * The hover card's Settle / Unsettle / Wake split button with inline Snooze
+ * choices. Like `PrCardMergeControl`, the choices expand inside the card so
+ * the pointer never leaves the hover card and closes it.
+ */
+function ThreadCardSettleSplit(props: {
+  settle: SidebarThreadCardSettleAction;
+  snoozeClockNow?: number;
+  onLayoutChange: (keep?: TooltipKeep) => void;
+  onDone: () => void;
+}): ReactElement {
+  const { settle, onLayoutChange, onDone } = props;
+  const { state } = settle;
+  const [snoozeOpen, setSnoozeOpen] = useState(false);
+  const rowRef = useRef<HTMLDivElement>(null);
+  const heldRowTop = useRef<number | undefined>(undefined);
+  const firstLayout = useRef(true);
+
+  useLayoutEffect(() => {
+    if (firstLayout.current) {
+      firstLayout.current = false;
+      return;
+    }
+    const row = rowRef.current;
+    const top = heldRowTop.current;
+    heldRowTop.current = undefined;
+    onLayoutChange(row && top !== undefined ? { element: row, top } : undefined);
+  }, [snoozeOpen, onLayoutChange]);
+
+  const toggleSnooze = (): void => {
+    if (!state.snoozeEnabled) return;
+    heldRowTop.current = rowRef.current?.getBoundingClientRect().top;
+    setSnoozeOpen((open) => !open);
+  };
+
+  const presets = snoozeOpen ? buildThreadSnoozePresets(props.snoozeClockNow ?? Date.now()) : [];
+
+  return (
+    <>
+      <div ref={rowRef} className="sidebar-thread-card__settle-row">
+        {state.statusNote ? (
+          <span
+            className={`sidebar-thread-card__settle-note sidebar-thread-card__settle-note--${state.kind}`}
+          >
+            {state.statusNote}
+          </span>
+        ) : null}
+        <div
+          className={`sidebar-thread-card__settle-split sidebar-thread-card__settle-split--${state.kind}${
+            snoozeOpen ? " is-open" : ""
+          }`}
+          data-settle-state={state.kind}
+        >
+          <button
+            aria-disabled={state.primaryDisabled || undefined}
+            className={`sidebar-thread-card__settle-primary tooltip-target${
+              state.primaryDisabled ? " is-disabled" : ""
+            }`}
+            data-tooltip={state.primaryTooltip}
+            tabIndex={-1}
+            type="button"
+            onClick={(event) => {
+              if (state.primaryDisabled) {
+                event.preventDefault();
+                return;
+              }
+              settle.runPrimary();
+              onDone();
+            }}
+          >
+            {state.primaryLabel}
+          </button>
+          {state.snoozeEnabled ? (
+            <button
+              aria-expanded={snoozeOpen}
+              aria-label={state.snoozeTooltip}
+              className="sidebar-thread-card__settle-caret tooltip-target"
+              data-tooltip={state.snoozeTooltip}
+              tabIndex={-1}
+              type="button"
+              onClick={toggleSnooze}
+            >
+              <ChevronDownIcon size={12} aria-hidden="true" />
+            </button>
+          ) : null}
+        </div>
+      </div>
+      {snoozeOpen && state.snoozeEnabled ? (
+        <div className="sidebar-thread-card__snooze-list" data-testid="thread-card-snooze-choices">
+          <span className="pr-status-card__section-title">Snooze until</span>
+          {presets.map((preset) => (
+            <button
+              key={preset.id}
+              className="sidebar-thread-card__snooze-choice"
+              tabIndex={-1}
+              type="button"
+              onClick={() => {
+                settle.snooze(preset.until);
+                onDone();
+              }}
+            >
+              <span className="sidebar-thread-card__snooze-label">{preset.label}</span>
+              <span className="sidebar-thread-card__snooze-detail">{preset.detail}</span>
+            </button>
+          ))}
+          <button
+            className="sidebar-thread-card__snooze-choice sidebar-thread-card__snooze-choice--custom"
+            tabIndex={-1}
+            type="button"
+            onClick={() => {
+              onDone();
+              settle.snoozeCustom();
+            }}
+          >
+            <span className="sidebar-thread-card__snooze-label">Custom time…</span>
+          </button>
+        </div>
+      ) : null}
+    </>
   );
 }
 
