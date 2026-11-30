@@ -317,6 +317,30 @@ describe("AcpAgentClient", () => {
     }
   });
 
+  it("keeps Grok shell commands in the native runner across ACP negotiation and fallback", async () => {
+    const transport = new class extends FakeAcpAgentTransport {
+      override async request(method: string, params?: Record<string, unknown>): Promise<unknown> {
+        const result = await super.request(method, params);
+        if (method === "initialize" && params?.protocolVersion === 2) {
+          throw new Error("Unsupported protocol version 2");
+        }
+        return result;
+      }
+    }();
+    const client = new AcpAgentClient({ backendId: "acp:grok", store, transport });
+    try {
+      await client.initialize();
+      const requests = transport.requests.filter(({ method }) => method === "initialize");
+      expect(requests.map(({ params }) => params?.protocolVersion)).toEqual([2, 1]);
+      for (const { params } of requests) {
+        expect(params?.clientCapabilities).toMatchObject({ terminal: false });
+        expect(params?.capabilities ?? {}).not.toHaveProperty("terminal");
+      }
+    } finally {
+      await client.dispose();
+    }
+  });
+
   it("sends Grok _x.ai/interject steering payloads and initialize clientType metadata", async () => {
     const transport = new FakeAcpAgentTransport({
       "session/new": { sessionId: "grok-session" },
