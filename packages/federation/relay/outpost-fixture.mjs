@@ -1,7 +1,11 @@
-// Test-only control channel for the actual, built Node owner. There is no
-// network listener on the owner and no provider credential or model involved.
+// Test-only control channel for the built Node owner. The native gateway
+// fixture can listen on loopback and uses an isolated App Server fixture.
 import { prepareOutpostProfile, startHeadlessHost, shutdownHeadlessHost, handleOutpostCommand }
   from "../../pwragent/dist/index.js";
+import { setTimeout as wait } from "node:timers/promises";
+import { mkdir } from "node:fs/promises";
+import path from "node:path";
+
 await prepareOutpostProfile(process.env.PWRAGENT_PROFILE);
 const services = await startHeadlessHost();
 const runtime = services.federationRuntime;
@@ -10,6 +14,44 @@ let events = [];
 const removeListener = runtime.onRemoteBackendEvent(event => events.push(event));
 const commands = {
   join: invite => runtime.importInvite(invite),
+  gatewayInvite: async port => {
+    const filePushDirectory = path.join(process.cwd(), "received");
+    await mkdir(filePushDirectory, { recursive: true });
+    const patch = { federation: { allowFilePush: true, filePushDirectory } };
+    await services.settings.writeConfigPatchTargeted(patch);
+    await services.onConfigPatchWritten(patch);
+    return handleOutpostCommand(services, "federation-invite", { port });
+  },
+  revoke: peer => runtime.revokePeer(peer),
+  remoteStart: ({ owner, cwd }) => runtime.remoteBackend(target(owner)).startThread({
+    backend: "codex", executionMode: "auto", cwd,
+  }),
+  remoteTurn: ({ owner, threadId }) => runtime.remoteBackend(target(owner)).startTurn({
+    backend: "codex", threadId, executionMode: "auto", input: [{ type: "text", text: "returned" }],
+  }),
+  pushFile: ({ owner, file }) => runtime.pushFile(target(owner), file),
+  terminalProof: async ({ owner, threadId }) => {
+    const terminal = runtime.remotePty(target(owner));
+    const { sessionId } = await terminal.open({ backend: "codex", threadId, cols: 80, rows: 24 });
+    let output = "";
+    const unsubscribe = runtime.onRemotePtyEvent(event => {
+      if (event.kind === "output" && event.peerId === owner && event.params.sessionId === sessionId) {
+        output += Buffer.from(event.params.dataBase64, "base64").toString();
+      }
+    });
+    try {
+      const dataBase64 = Buffer.from("printf 'relay-%s-ok\\n' terminal\r").toString("base64");
+      await terminal.input({ sessionId, dataBase64 });
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if (output.includes("relay-terminal-ok")) return output;
+        await wait(40);
+      }
+      throw new Error("No terminal output marker received");
+    } finally {
+      unsubscribe();
+      await terminal.close({ sessionId });
+    }
+  },
   status: () => runtime.health(),
   start: () => handleOutpostCommand(services, "start-thread", { backend: "codex", cwd: process.cwd(), executionMode: "auto" }),
   subscribe: owner => runtime.setEventSubscriptions("relay-test", [

@@ -2,11 +2,12 @@ import assert from "node:assert/strict";
 import { execFileSync, fork, spawn } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { test } from "node:test";
+import WebSocket, { WebSocketServer } from "ws";
 import { getCACertificates, setDefaultCACertificates } from "node:tls";
 import { setTimeout as wait } from "node:timers/promises";
 import type { FederationCapability, FederationProtocolEnvelope } from "@pwragent/shared/contracts/federation";
@@ -95,6 +96,13 @@ test("native clients authenticate, route scoped reads and events, hibernate and 
   const directory = await mkdtemp(path.join(tmpdir(), "pwragent-relay-"));
   const outposts: Array<() => Promise<void>> = [];
   const port = await freePort();
+  const gatewayPort = await freePort();
+  const echo = new WebSocketServer({ host: "127.0.0.1", port: 0 });
+  await once(echo, "listening");
+  t.after(() => { for (const socket of echo.clients) socket.terminate(); echo.close(); });
+  echo.on("connection", socket => socket.on("message", (data, binary) => socket.send(data, { binary })));
+  const echoAddress = echo.address();
+  assert.ok(echoAddress && typeof echoAddress !== "string");
   const origin = `https://127.0.0.1:${port}`;
   const cert = path.join(directory, "localhost.pem");
   const key = path.join(directory, "localhost.key");
@@ -114,7 +122,9 @@ test("native clients authenticate, route scoped reads and events, hibernate and 
   const checkedInConfig = JSON.parse(await readFile("packages/federation/relay/wrangler.jsonc", "utf8"));
   await writeFile(relayConfig, JSON.stringify({
     ...checkedInConfig, main: path.resolve("packages/federation/relay/worker.ts"),
-    vars: { RELAY_TENANTS: "oauth-test" },
+    vars: { RELAY_TENANTS: "oauth-test", RELAY_NATIVE_ORIGINS: JSON.stringify({
+      gateway: `http://127.0.0.1:${gatewayPort}`, echo: `http://127.0.0.1:${echoAddress.port}`,
+    }) },
     services: [{ binding: "RELAY_OAUTH", service: "relay-oauth-test" }],
   }));
   await writeFile(oauthConfig, JSON.stringify({ name: "relay-oauth-test", main: oauthFixture,
@@ -153,6 +163,39 @@ test("native clients authenticate, route scoped reads and events, hibernate and 
     try { await Promise.all(outposts.map(close => close())); }
     finally { await stop(worker); await rm(directory, { recursive: true, force: true }); }
   });
+  const forwardUrl = origin.replace("https:", "wss:") + "/native";
+  assert.equal((await fetch(origin + "/native/gateway")).status, 404);
+  const unknown = new WebSocket(forwardUrl + "/unknown");
+  await assert.rejects(once(unknown, "open", { signal: AbortSignal.timeout(5000) }), /404/);
+
+  const directAddress = `ws://127.0.0.1:${echoAddress.port}`;
+  for (const bytes of [1024, 512 * 1024, 4 * 1024 * 1024]) {
+    const payload = randomBytes(bytes);
+    const measurements = [];
+    for (const url of [directAddress, forwardUrl + "/echo"]) {
+      const socket = new WebSocket(url);
+      try {
+        await once(socket, "open", { signal: AbortSignal.timeout(5000) });
+        const samples = [];
+        // Transfer more than the scoped relay's lifetime cap on each large run.
+        for (let count = 0; count < 20; count++) {
+          const at = performance.now();
+          const echoed = once(socket, "message", { signal: AbortSignal.timeout(5000) });
+          socket.send(payload);
+          const [response, binary] = await echoed;
+          assert.equal(binary, true);
+          assert.ok(payload.equals(response));
+          samples.push(performance.now() - at);
+        }
+        samples.sort((a, b) => a - b);
+        measurements.push({ p50: samples[9], p95: samples[18] });
+      } finally {
+        socket.terminate();
+      }
+    }
+    t.diagnostic(JSON.stringify({ scenario: "binary echo RTT (ms)", bytes, direct: measurements[0], forwarded: measurements[1] }));
+  }
+
   let http = 0;
   const request = (action: string, token = admin, tenant = "alpha") => {
     http++;
@@ -365,6 +408,54 @@ test("native clients authenticate, route scoped reads and events, hibernate and 
     const recovered = await viewer.call<Replay>("read", { ...thread, owner: ownerId, before });
     assert.deepEqual(recovered.replay.messages, second.replay.messages);
     t.diagnostic("Two actual Outpost owners verified over workerd with an isolated App Server fixture and recovered after restart");
+    const nativeGateway = await startOutpost(directory, "native-gateway", cert);
+    outposts.push(nativeGateway.stop);
+    const nativeViewer = await startOutpost(directory, "native-viewer", cert);
+    outposts.push(nativeViewer.stop);
+    const nativeInvite = await nativeGateway.call<{ invite: string }>("gatewayInvite", gatewayPort);
+    const pin = decodeFederationInvite(nativeInvite.invite);
+    await nativeViewer.call("join", encodeFederationInvite({
+      ...pin, gatewayUrl: forwardUrl + "/gateway", gatewayEndpoints: [forwardUrl + "/gateway"],
+    }));
+    await poll(async () => (await nativeViewer.call<OutpostHealth>("status")).peers
+      .some(row => row.id === pin.gatewayInstanceId && row.status === "connected"), "native Noise session through Worker");
+    const started = await nativeViewer.call<{ threadId: string }>("remoteStart", { owner: pin.gatewayInstanceId, cwd: nativeGateway.workspace });
+    assert.ok(started.threadId);
+    await poll(async () => JSON.stringify(await nativeViewer.call("discover", pin.gatewayInstanceId)).includes(started.threadId));
+    await nativeViewer.call("remoteTurn", { owner: pin.gatewayInstanceId, ...started });
+    await poll(async () => JSON.stringify(await nativeViewer.call("read", {
+      owner: pin.gatewayInstanceId, ...started,
+    })).includes("Returned result"), "native remote turn");
+    const payload = randomBytes(9 * 1024 * 1024);
+    const file = path.join(nativeViewer.workspace, "relay-fixture.bin");
+    const receivingDirectory = path.join(nativeGateway.workspace, "received");
+    await writeFile(file, payload);
+    const receipt = await nativeViewer.call<{ path: string; sizeBytes: number; sha256: string }>("pushFile", {
+      owner: pin.gatewayInstanceId, file,
+    });
+    assert.equal(receipt.sizeBytes, payload.length);
+    assert.equal(receipt.sha256, createHash("sha256").update(payload).digest("hex"));
+    assert.equal(path.dirname(receipt.path), receivingDirectory);
+    assert.ok(payload.equals(await readFile(receipt.path)));
+    const readBefore = await nativeViewer.call<Replay>("read", { owner: pin.gatewayInstanceId, ...started });
+    await stop(worker);
+    await poll(async () => !(await nativeViewer.call<OutpostHealth>("status")).peers
+      .some(row => row.id === pin.gatewayInstanceId && row.status === "connected"), "native Worker disconnect");
+    processLog = "";
+    worker = await start();
+    await poll(async () => (await nativeViewer.call<OutpostHealth>("status")).peers
+      .some(row => row.id === pin.gatewayInstanceId && row.status === "connected"), "native pinned reconnect");
+    assert.deepEqual((await nativeViewer.call<Replay>("read", {
+      owner: pin.gatewayInstanceId, ...started,
+    })).replay.messages, readBefore.replay.messages);
+    assert.match(await nativeViewer.call<string>("terminalProof", {
+      owner: pin.gatewayInstanceId, ...started,
+    }), /relay-terminal-ok/);
+    await nativeGateway.call("revoke", (await nativeViewer.call<OutpostHealth>("status")).instanceId);
+    await poll(async () => !(await nativeViewer.call<OutpostHealth>("status")).peers
+      .some(row => row.id === pin.gatewayInstanceId && row.status === "connected"), "native revocation through Worker");
+    t.diagnostic("Native Noise enrollment, remote thread creation, turns, discovery, file transfer, reconnect, PTY output and revocation through the forwarding route passed");
+
   }
 });
 
@@ -387,7 +478,7 @@ async function startOutpost(root: string, name: string, cert: string) {
     cwd, silent: true,
     env: { PATH: process.env.PATH, HOME: process.env.HOME, TMPDIR: process.env.TMPDIR,
       PWRAGENT_HOME: path.join(base, "pwragent"), PWRAGENT_PROFILE: "relay",
-      PWRAGENT_OUTPOST_FEDERATION_ROLE: name === "viewer" ? "full" : "contained",
+      PWRAGENT_OUTPOST_FEDERATION_ROLE: name === "owner" ? "contained" : "full",
       NODE_EXTRA_CA_CERTS: cert, CODEX_HOME: home, PWRAGENT_CODEX_HOME: home,
       PWRAGENT_CODEX_COMMAND: path.resolve("packages/pwragent/test/fixtures/codex.js"),
       PWRAGENT_TEST_DATA: store, PWRAGENT_TEST_RELAY_PAGINATION: "1" },
@@ -422,7 +513,7 @@ async function startOutpost(root: string, name: string, cert: string) {
     if (response.error) throw new Error(`${name} ${command}: ${response.error}`);
     return response.value as T;
   };
-  return { call, stop: async () => {
+  return { call, workspace: await realpath(cwd), stop: async () => {
     if (!child.connected) return;
     try { await call("stop"); } finally { child.kill(); await exit; }
   } };

@@ -1,10 +1,65 @@
 # Hosted Federation relay
 
-The hosted relay is an HTTPS Worker and one SQLite-backed Durable Object per
-configured federation. Owners and viewers dial the same
-`wss://<relay-host>/federation/<federation>` endpoint. They require no inbound
-ports, tunnels, or per-owner hostnames. This is a read-only first slice for
-desktop, Outpost, and eventually mobile.
+The HTTPS Worker can forward the native protocol to an existing gateway
+or serve scoped, read-only federation through a per-federation Durable Object.
+The read-only endpoint is `wss://<relay-host>/federation/<federation>` and
+accepts outbound connections from owners and viewers.
+
+## Preserve native Federation operations
+
+Use `wss://<relay-host>/native/<name>` when an existing federation needs to
+keep its native gateway, peer roster, authorization rules, and full RPC
+protocol. Set `RELAY_NATIVE_ORIGINS` to a JSON map from route names to the
+existing gateways' HTTPS upgrade URLs, such as
+`{"team":"https://gateway.example.com/"}`. An existing Cloudflare Tunnel can
+provide that HTTPS ingress without opening a port on the gateway machine.
+Validate the upstream directly before changing clients. On an existing client,
+set the forwarding URL as a gateway endpoint and keep its current key pins.
+For new peers, advertise that URL from the native gateway and issue the usual
+native invite. The direct URL can remain a fallback for the same pinned
+gateway.
+
+The Worker returns the upstream upgrade to Cloudflare without accepting the
+WebSocket in application code. Noise runs between the client and its real
+gateway. The Worker does not create peer records, negotiate capabilities,
+inspect frames, or impose the read-only relay's frame and lifetime limits.
+The native gateway still controls thread mutation, approvals, terminals,
+transfers, and any other RPC it grants. Transport verification covers binary
+frames up to 4 MiB, 80 MiB per connection, and real native Noise enrollment,
+thread creation and turn submission, discovery, a verified 9 MiB file push,
+PTY input and output, reconnect, and revocation. That evidence supports the native
+protocol path, with individual workflows and production network behavior
+still to be verified on the intended deployment.
+
+The public route only takes WebSocket upgrades. It uses the operator-configured
+destination and does not follow redirects. Explicit Cloudflare Access service
+token headers can cross to that destination. Browser Access cookies and
+bearer tokens are not forwarded. If your current setup depends on browser
+Access sign-in, client mTLS, or source-IP admission, keep the direct endpoint
+until the equivalent admission policy is configured and verified on the
+public hostname. Native forwarding uses the existing gateway's invites. The
+OAuth-enrolled read-only route below uses its own issuer and membership.
+
+### Native route measurements
+
+The hosted comparison used the same disposable Outpost gateway and Cloudflare
+Tunnel for both routes. One viewer dialed the tunnel directly and the other
+dialed through the Worker. After eight warm-up reads per route, 40 alternating
+reads per route returned identical transcript messages. Remote thread creation
+and revocation also passed. The temporary Worker and tunnel were removed.
+
+| Workload | Direct p50 / p95 | Worker p50 / p95 |
+| --- | ---: | ---: |
+| Hosted transcript page | 15.9 / 17.9 ms | 16.3 / 26.8 ms |
+| Local binary echo, 1 KiB | 0.12 / 0.30 ms | 0.25 / 0.28 ms |
+| Local binary echo, 512 KiB | 1.77 / 2.18 ms | 7.08 / 7.24 ms |
+| Local binary echo, 4 MiB | 12.88 / 14.21 ms | 24.74 / 34.36 ms |
+
+The local comparison used a plain loopback origin for the direct connection
+and WSS with workerd for forwarding. Its tail includes the TLS and proxy hop.
+The hosted figures represent a small warm read workload on one gateway.
+Multi-region latency and sustained concurrent terminal and transfer load still
+need production-representative evidence.
 
 ## Identity and transport
 

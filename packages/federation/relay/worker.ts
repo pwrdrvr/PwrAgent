@@ -18,10 +18,12 @@ import {
 } from "./policy";
 import { digest, RelayStorage, type RelayIdentity } from "./storage";
 import { authorizeOAuth } from "./oauth";
+import { forwardNativeFederation } from "./native-forward";
 
 type Env = {
   FEDERATIONS: DurableObjectNamespace;
   RELAY_ORIGIN: string;
+  RELAY_NATIVE_ORIGINS?: string;
   RELAY_ADMINS?: string;
   RELAY_TENANTS?: string;
   RELAY_OAUTH?: Fetcher;
@@ -63,14 +65,13 @@ function result(body: unknown, status = 200): Response {
   return Response.json(body, { status, headers: { "Cache-Control": "no-store" } });
 }
 
-function relayEndpoint(request: Request, env: Env): { url: URL; tenant: string; admin?: string } | undefined {
-  const url = new URL(request.url);
+function relayEndpoint(url: URL, env: Env): { tenant: string; admin?: string } | undefined {
   const tenant = /^\/federation\/([a-z0-9][a-z0-9-]{0,47})$/.exec(url.pathname)?.[1];
   if (!tenant || url.origin !== env.RELAY_ORIGIN || url.protocol !== "https:") return;
   const admins = record(JSON.parse(env.RELAY_ADMINS ?? "{}"));
   const admin = admins && Object.hasOwn(admins, tenant) ? admins[tenant] : undefined;
-  if (typeof admin === "string" && /^[0-9a-f]{64}$/.test(admin)) return { url, tenant, admin };
-  if (env.RELAY_OAUTH && env.RELAY_TENANTS?.split(",").includes(tenant)) return { url, tenant };
+  if (typeof admin === "string" && /^[0-9a-f]{64}$/.test(admin)) return { tenant, admin };
+  if (env.RELAY_OAUTH && env.RELAY_TENANTS?.split(",").includes(tenant)) return { tenant };
 }
 
 function adminAuthorized(request: Request, expected: string): boolean {
@@ -80,14 +81,16 @@ function adminAuthorized(request: Request, expected: string): boolean {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const endpoint = relayEndpoint(request, env);
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/native/")) return forwardNativeFederation(request, url, env);
+    const endpoint = relayEndpoint(url, env);
     if (!endpoint) return result({ error: "not_found" }, 404);
     if (request.method === "GET" && request.headers.get("Upgrade")?.toLowerCase() === "websocket"
-      && !endpoint.url.search) {
+      && !url.search) {
       return env.FEDERATIONS.get(env.FEDERATIONS.idFromName(endpoint.tenant)).fetch(request);
     }
     if (request.method !== "POST") return result({ error: "not_found" }, 404);
-    const { url, tenant, admin } = endpoint;
+    const { tenant, admin } = endpoint;
     const scope = url.searchParams.get("scope") ?? "read";
     if (scope !== "read" && scope !== "browse" && scope !== "owner") return result({ error: "invalid_scope" }, 400);
     if (!(admin && adminAuthorized(request, admin))) {
@@ -97,7 +100,7 @@ export default {
     }
     // The object namespace is private. Forward no bearer, cookies, or request body.
     return env.FEDERATIONS.get(env.FEDERATIONS.idFromName(tenant))
-      .fetch(new Request(endpoint.url, { method: "POST" }));
+      .fetch(new Request(url, { method: "POST" }));
   },
 };
 
