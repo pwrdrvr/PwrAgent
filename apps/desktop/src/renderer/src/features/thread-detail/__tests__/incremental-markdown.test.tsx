@@ -5,6 +5,9 @@ import { cleanup, render, waitFor } from "@testing-library/react";
 import { afterEach, beforeAll, expect, it, vi } from "vitest";
 import { ThreadMarkdown as ProductionThreadMarkdown } from "../ThreadMarkdown";
 import * as markdownAnchors from "../markdown-anchors";
+import * as markdownDirection from "../markdown-direction";
+import * as tableModel from "../table-sticky-model";
+import * as threadLinks from "../../../lib/thread-links";
 import { MarkdownRenderingOptionsProvider, useIncrementalMarkdownRenderer } from "../../../lib/markdown-rendering-options";
 import { advanceIncrementalParse, type AdvanceOptions, type IncrementalParseState } from "@ai-markdown/engine";
 import remarkBreaks from "remark-breaks";
@@ -229,6 +232,37 @@ it("does not re-render frozen fragment links or ordered lists while subsequent p
   } finally {
     fragmentSpy.mockRestore();
     gutterSpy.mockRestore();
+  }
+});
+
+it("does not re-render frozen code, external links, blockquotes or tables while subsequent paragraphs stream", () => {
+  // Pre-fix, every MarkdownRenderContext consumer re-rendered on every chunk:
+  // 2 x prefix paragraphs x chunks renders of frozen code spans and links.
+  const spies = {
+    codeAndLinks: vi.spyOn(threadLinks, "useThreadLinks"),
+    blockquotesAndLists: vi.spyOn(markdownDirection, "resolveMarkdownContainerDirection"),
+    tables: vi.spyOn(tableModel, "parsePinFirstColumnRecommendation"),
+  };
+  try {
+    const prefix =
+      "> Quoted with `code`.\n\n"
+      + "| A | B |\n| --- | --- |\n| `x` | [ext](https://example.com/t) |\n\n"
+      + "- item with `code`\n\n"
+      + Array.from({ length: 16 }, (_, i) => `Paragraph ${i} with \`code ${i}\` and [ext ${i}](https://example.com/${i}).\n\n`).join("");
+    const view = render(<ThreadMarkdown text={prefix} />);
+    const afterPrefix = Object.fromEntries(Object.entries(spies).map(([name, spy]) => [name, spy.mock.calls.length]));
+    // The counters must observe the prefix, or a zero below proves nothing.
+    for (const count of Object.values(afterPrefix)) expect(count).toBeGreaterThan(0);
+
+    let content = prefix;
+    for (let chunk = 0; chunk < 16; chunk += 1) {
+      content += `Streaming ordinary paragraph ${chunk}.\n\n`;
+      view.rerender(<ThreadMarkdown text={content} />);
+    }
+    expect(Object.fromEntries(Object.entries(spies).map(([name, spy]) => [name, spy.mock.calls.length - afterPrefix[name]!])))
+      .toEqual({ codeAndLinks: 0, blockquotesAndLists: 0, tables: 0 });
+  } finally {
+    for (const spy of Object.values(spies)) spy.mockRestore();
   }
 });
 
