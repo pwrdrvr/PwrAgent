@@ -175,6 +175,35 @@ it("retains status and path identity from Git and plans from the tested merge wh
     expect(getPrDiff(root, { base, head, changedFiles: 1 }, api).fallback).toMatch(/not the merge/);
     git("reset", "--hard", "HEAD~1");
 
+    // When main advances on an unrelated line of the SAME file edited by the
+    // PR, patch(fork..head) differs from patch(base..merge) due to shifted
+    // hunk line numbers and blob hashes, even though git merge-tree confirms
+    // the merge is a clean auto-merge. Keep selection in that case while still
+    // failing closed if the merge was amended.
+    git("checkout", "-b", "shared-base", fork);
+    write("shared.ts", ["line 1", "line 2", "line 3", "line 4", "line 5", "line 6", "line 7", "line 8"].join("\n") + "\n");
+    const sharedFork = commit("shared base");
+    git("checkout", "-b", "shared-pr", sharedFork);
+    write("shared.ts", ["line 1", "line 2", "line 3", "line 4", "line 5", "line 6", "line 7", "line 8 pr"].join("\n") + "\n");
+    const sharedHead = commit("pr edits bottom");
+    git("checkout", "-b", "shared-main", sharedFork);
+    write("shared.ts", ["line 0 main", "line 1", "line 2", "line 3", "line 4", "line 5", "line 6", "line 7", "line 8"].join("\n") + "\n");
+    const sharedAdvanced = commit("main inserts top line");
+    git("merge", "--no-ff", "shared-pr");
+    const sharedApi = [{ filename: "shared.ts", status: "modified" }];
+    const cleanAuto = getPrDiff(root, { base: sharedFork, head: sharedHead, changedFiles: 1 }, sharedApi);
+    expect(cleanAuto.fallback).toBeUndefined();
+    expect(cleanAuto.movedBase).toBe(true);
+    expect(cleanAuto.testedBase).toBe(sharedAdvanced);
+    expect(cleanAuto.mergeFiles).toEqual([{ status: "M", file: "shared.ts" }]);
+    write("shared.ts", ["line 0 main", "line 1", "line 2", "line 3", "line 4", "line 5", "line 6", "line 7", "line 8 amended"].join("\n") + "\n");
+    git("add", "shared.ts");
+    git("commit", "--amend", "--no-edit");
+    expect(getPrDiff(root, { base: sharedFork, head: sharedHead, changedFiles: 1 }, sharedApi).fallback)
+      .toBe("advanced base changed the tested PR patch");
+    git("checkout", "advanced");
+    git("reset", "--hard", merge);
+
     // GitHub can merge the declared parent into trunk before testing the
     // child. Only the incremental child patch should feed its selection.
     git("checkout", "-b", "stack-parent", fork);
@@ -217,7 +246,7 @@ it("keeps the full suite for configuration, dependency and platform inputs, and 
     { file: ".pnpmfile.cjs", status: "M" },
     { file: ".nvmrc", status: "M" },
     { file: "apps/desktop/native/osx/example.swift", status: "M" },
-    { file: "apps/desktop/e2e/windows-example.spec.ts", status: "M" },
+    { file: "apps/desktop/build/icon.icon/icon.json", status: "M" },
     { file: ".github/workflows/ci.yml", status: "M" },
     { file: "scripts/ci/runner.mjs", status: "M" },
     { file: `${source}dependency.mjs`, status: "T" },
@@ -225,6 +254,12 @@ it("keeps the full suite for configuration, dependency and platform inputs, and 
   for (const change of everything) {
     expect(await modes([...changes(spec), change]), JSON.stringify(change)).toEqual(["full", "full"]);
   }
+  // Platform-named E2E specs narrow cleanly instead of triggering whole-suite fallback.
+  const winSpec = "apps/desktop/e2e/windows-example.spec.ts";
+  expect(await modes(changes(winSpec), {
+    unit,
+    e2e: { inventory: () => [spec, winSpec], affected: () => [winSpec], testOnly: () => true },
+  })).toEqual(["selected", "selected"]);
   // No recorded map says which specs execute a product module, and
   // Playwright cannot name the readers of a deleted or non-module input.
   const playwrightOnly = [

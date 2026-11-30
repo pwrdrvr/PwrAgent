@@ -10,42 +10,65 @@ Every test runs when:
 
 - the event is the daily scheduled run or a push to `releases/**`;
 - the pull request has the `ci:full` label;
-- the pull request changes a platform-specific path, which also starts the
-  macOS and Windows Desktop E2E lanes;
-- the plan says `full` for a suite, or the planner fails. Each job falls
-  back to the full suite its platform would normally run for that event.
+- the classifier or planner cannot verify the diff, in which case each job
+  falls back to the full suite its platform runs for that event.
+
+Platform-specific paths are split into `macos_native` and `windows_native` so
+Windows-only PRs do not launch macOS runners and macOS-only PRs do not launch
+Windows E2E. Outside `ci:full`, `schedule`, `releases/**`, and fallbacks:
+
+- `Windows renderer + packages` is skipped because `desktop-renderer`,
+  `desktop-renderer-node`, `shared`, and `messaging` have zero runtime
+  `process.platform` or `os.platform()` reads (enforced by
+  `scripts/ci/platform-test-scope.test.mjs`). Real-FS and Git tests in
+  `owner-core` and Windows-sensitive `desktop-main` tests run in
+  `Windows desktop-main`.
+- macOS unit tests run only Darwin-native unit tests (`isMacosNativeUnitFile`,
+  always with `PWRAGENT_REQUIRE_ACTOOL=1` and Xcode `actool 26` verification).
+- macOS Desktop E2E runs Darwin-native specs (`macos-window-activation`,
+  `visual-regression`, `get-started`, `smoke`, plus `federation-remote-window`
+  when federation changes) for Darwin-native changes, `visual-regression` alone
+  for renderer UI changes on `main`, and skips portable non-UI `main` pushes.
+- Windows Desktop E2E runs the nine audited Windows-native specs in one lane
+  when Windows-impacting paths change.
 
 Documentation-only pull requests still skip the test jobs.
 
 ## Jobs
 
-- `Test plan` runs as soon as dependencies are installed, and the lanes wait
-  for it. It writes `plan.json` to the `pr-test-impact-plan` artifact,
-  exact Playwright test lists, a summary, and one lane inventory shared by
-  the workflow matrices and the consolidated retry report.
+- `Install Dependencies`, `Setup Windows Dependencies`, and `Setup macOS
+  Dependencies` run only when dependency manifests (`pnpm-lock.yaml`,
+  `package.json`, `pnpm-workspace.yaml`, `.pnpmfile.cjs`, `patches/**`) change
+  or `full_platforms` is active. Otherwise downstream jobs start immediately
+  and restore the shared cache directly.
+- `Test plan` runs for pull requests and pushes to `main`. It writes
+  `plan.json` to the `pr-test-impact-plan` artifact, per-platform Playwright
+  test lists (`linux-e2e.txt`, `macos-e2e.txt`, `windows-e2e.txt`), a summary,
+  and one lane inventory shared by the workflow matrices and the consolidated
+  retry report.
+- `Linux Desktop E2E (lane N of 6)` starts immediately on product PRs across
+  six balanced lanes (`52:54:59:39:57:72`) without waiting on `Test plan`.
+  Test-only PRs and `main` pushes use `Linux Desktop E2E (planned lane N)` so
+  they can narrow to one lane or skip when no spec is affected.
 - `Test (lane N of 4)` runs the selected Vitest files on Linux. A lane holds
   about 150 selected files, so a typical plan runs one lane and a wide one
   runs four. When the plan selects no unit test, no lane starts and the
   required `Test` check accepts the skip. The lane uses the same reporter,
   completion check and retry step as a full lane.
-- `Windows desktop-main` and `Windows renderer + packages` run the selected
-  files of their projects, in at most four and two lanes respectively. A job
-  with no selected file does not start.
-- macOS unit tests use the same selection on `main` through the shared
-  Vitest workspace. A full macOS shard still emits the timing report.
-- A narrowed Desktop E2E list runs in one lane on Linux and Windows, and on
-  macOS when planning a push to `main`. Each platform's Playwright run
-  evaluates its own skips. The verifier requires every listed file to be
-  collected, including when all its tests intentionally skip. A required
-  Linux or macOS lane can skip only when the plan selected no files there.
-  Windows uses the four-lane matrix when the selected files exceed eight
-  minutes of recorded test time in total or a file has no timing. The
-  remaining seven minutes of the job budget cover setup, reporting, and
-  runner variance.
-- Windows Desktop E2E remains advisory. Full Windows E2E on PRs runs with
-  `ci:windows-e2e`, `ci:full`, `ci:windows-shutdown-diagnostics`, or a
-  platform-specific path. A test-only E2E diff whose E2E plan is unavailable
-  or full also runs full Windows E2E.
+- `Windows desktop-main` runs the affected Windows-sensitive unit tests in at
+  most four lanes (and falls back to all `desktop-main` shards when a plan is
+  unavailable). `Windows renderer + packages` runs only under `full_platforms`.
+- `macOS unit tests` runs Darwin-native unit tests on `macos_native` PRs and
+  `main` pushes affecting Darwin-native code, and runs the full 4-lane matrix
+  under `full_platforms`.
+- A narrowed Desktop E2E list runs in one lane on Linux, macOS, and Windows.
+  Each platform's Playwright run evaluates its own skips. The verifier requires
+  every listed file to be collected, including when all its tests intentionally
+  skip. A required Linux or macOS lane can skip only when the classifier or the
+  verified test plan selected no files there. Windows uses the four-lane matrix
+  when `ci:windows-e2e`, `ci:full`, `ci:windows-shutdown-diagnostics`, or an
+  over-budget/untimed spec list requires it.
+- Windows Desktop E2E remains advisory.
 
 A lane outside the plan does not appear as a missing slice in the retry
 report.
@@ -56,8 +79,9 @@ For a PR, the planner verifies the GitHub file list against the event
 commit SHAs and plans from the tested merge’s first-parent diff. The second
 parent must be the event head. When GitHub advances the first parent past
 the event base, or constructs a synthetic parent for a stack, the tested
-patch must match the declared PR patch exactly. An ambiguous merge falls
-back to full testing.
+patch must match the declared PR patch or match a clean three-way auto-merge
+confirmed by `git merge-tree --write-tree --no-messages` against the tested
+merge tree. An amended or ambiguous merge falls back to full testing.
 
 For `main`, the planner verifies that the runner checked out the event’s
 `after` SHA and that the push was a fast-forward from `before`. It uses the

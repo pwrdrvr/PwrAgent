@@ -13,7 +13,7 @@ export function expectedSlices(samples = 1) {
   add("unit", "macos", 4);
   add("unit", "windows-main", 4);
   add("unit", "windows-renderer", 2);
-  add("e2e", "linux", 4);
+  add("e2e", "linux", 6);
   add("e2e", "linux-a11y", 2);
   add("e2e", "macos", 5);
   add("e2e", "windows", 4, samples);
@@ -88,7 +88,7 @@ export function parseNotRun(value) {
 export function aggregateSlices({ slices, samples = 1, notRun = [], lanes = {}, runId, attempt, sha, headSha, warnings = [] }) {
   const inventory = expectedSlices(samples);
   const skipped = new Set(notRun);
-  for (const pair of ["unit-macos", "e2e-macos", "e2e-windows"]) {
+  for (const pair of ["unit-macos", "unit-windows-main", "unit-windows-renderer", "e2e-macos", "e2e-windows"]) {
     if (lanes[pair]?.length === 0) skipped.add(pair);
   }
   const byKey = new Map();

@@ -45,22 +45,31 @@ jobs:
       code_impacting: ${{ steps.classify.outputs.code_impacting }}
       plan_tests: ${{ steps.classify.outputs.plan_tests }}
       docs_only: ${{ steps.classify.outputs.docs_only }}
-      # `true` runs the macOS unit tests, macOS Desktop E2E and Windows
-      # Desktop E2E. Pull requests leave them to `main` unless the `ci:full`
-      # label is present or a platform-specific path changed, because on PRs
-      # they rarely catch what the Linux and Windows lanes miss (see the
-      # README in this directory for the measurements). Every push, and every
-      # case this script cannot decide, runs them.
+      # `true` runs the full un-narrowed matrices across Linux, Windows, and
+      # macOS (ci:full, daily schedule, release branches, or untrusted lookups).
       full_platforms: ${{ steps.classify.outputs.full_platforms }}
+      # `true` schedules macOS-native unit/E2E coverage (native macOS paths or
+      # main pushes, scoped by Test plan unless full_platforms is true).
+      macos_native: ${{ steps.classify.outputs.macos_native }}
+      # `true` schedules Windows-native E2E coverage (Windows native paths,
+      # ci:windows-e2e, or main pushes, scoped by Test plan unless full).
+      windows_native: ${{ steps.classify.outputs.windows_native }}
+      # `true` primes the dependency cache before fanout jobs start (lockfile or
+      # manifest changes, or full_platforms). Otherwise warm-cache jobs start
+      # without waiting on a lookup-only runner.
+      deps_changed: ${{ steps.classify.outputs.deps_changed }}
+      # `true` when Test plan can narrow or skip Linux Desktop E2E (test-only
+      # diffs or main pushes). Product PRs run full Linux E2E immediately
+      # without waiting on Test plan.
+      e2e_needs_plan: ${{ steps.classify.outputs.e2e_needs_plan }}
+      main_push: ${{ steps.classify.outputs.main_push }}
       # `true` runs the accessibility audit (the `desktop-a11y` job). A pull
       # request runs it only with `ci:full` or `ci:a11y`, when it changes
       # `a11y.spec.ts`, or wherever `full_platforms` is `true`; a narrowed
-      # test plan that selects the spec also runs it. Every push runs it.
+      # test plan that selects the spec also runs it.
       a11y: ${{ steps.classify.outputs.a11y }}
       # `true` runs all four Windows Desktop E2E lanes on a pull request when
       # `ci:windows-e2e` is present (or wherever `full_platforms` is `true`).
-      # A narrowed test plan with affected specs runs one narrowed
-      # Windows E2E lane without needing this label.
       windows_e2e: ${{ steps.classify.outputs.windows_e2e }}
       e2e_only: ${{ steps.classify.outputs.e2e_only }}
     steps:
@@ -90,6 +99,11 @@ jobs:
               core.setOutput("code_impacting", "true");
               core.setOutput("docs_only", "false");
               core.setOutput("full_platforms", "true");
+              core.setOutput("macos_native", "true");
+              core.setOutput("windows_native", "true");
+              core.setOutput("deps_changed", "true");
+              core.setOutput("e2e_needs_plan", String(planTests));
+              core.setOutput("main_push", "false");
               core.setOutput("plan_tests", String(planTests));
               core.setOutput("a11y", "true");
               core.setOutput("windows_e2e", String(!planTests));
@@ -97,9 +111,51 @@ jobs:
               core.notice(reason);
             };
 
+            const isDepsPath = (path) =>
+              path === "pnpm-lock.yaml"
+              || path === "pnpm-workspace.yaml"
+              || path === ".pnpmfile.cjs"
+              || path.startsWith("patches/")
+              || /(?:^|\/)package\.json$/.test(path);
+
             if (context.eventName !== "pull_request") {
               const main = context.eventName === "push" && context.ref === "refs/heads/main";
-              fullCi(main ? "Plan tests across all platforms for this main push" : `Running full CI for ${context.eventName}`, main);
+              if (main) {
+                let depsChanged = true;
+                const before = context.payload.before;
+                const after = context.payload.after;
+                if (before && after && !/^0+$/.test(before)) {
+                  try {
+                    const comparison = await github.rest.repos.compareCommitsWithBasehead({
+                      owner: context.repo.owner,
+                      repo: context.repo.repo,
+                      basehead: `${before}...${after}`,
+                    });
+                    const comparedFiles = comparison.data.files ?? [];
+                    if (comparedFiles.length > 0 && comparedFiles.length < 300) {
+                      depsChanged = comparedFiles.some((file) =>
+                        [file.filename, file.previous_filename].filter(Boolean).some(isDepsPath));
+                    }
+                  } catch {
+                    depsChanged = true;
+                  }
+                }
+                core.setOutput("code_impacting", "true");
+                core.setOutput("docs_only", "false");
+                core.setOutput("full_platforms", "false");
+                core.setOutput("macos_native", "true");
+                core.setOutput("windows_native", "true");
+                core.setOutput("deps_changed", String(depsChanged));
+                core.setOutput("e2e_needs_plan", "true");
+                core.setOutput("main_push", "true");
+                core.setOutput("plan_tests", "true");
+                core.setOutput("a11y", "true");
+                core.setOutput("windows_e2e", "false");
+                core.setOutput("e2e_only", "false");
+                core.notice("Plan tests with native platform scoping for this main push");
+                return;
+              }
+              fullCi(`Running full CI for ${context.eventName}`, false);
               return;
             }
 
@@ -149,20 +205,17 @@ jobs:
               (path.startsWith("docs/") && path !== "docs/desktop-e2e-shard-durations.json")
               || path.toLowerCase().endsWith(".md")
               || path.startsWith(".agents/skills/");
-            // Changes that require native platform coverage: the lockfile
-            // (Electron and native modules), platform-specific specs and
-            // baselines, detached onboarding handoffs, the macOS native
-            // plug-ins, app icon and the scripts that build them (their
-            // tests self-skip off darwin or need actool), and the macOS lane
-            // scripts.
-            const isPlatformPath = (path) =>
+            // Split macOS-only and Windows-only native paths so Windows-only
+            // changes do not trigger macOS runners and vice versa. Shared
+            // native paths (lockfile, mcp-ipc-relay, onboarding) trigger both.
+            const isMacosPlatformPath = (path) =>
               path === "pnpm-lock.yaml"
               || path === "apps/desktop/e2e/get-started.spec.ts"
               || path === "apps/desktop/e2e/fixtures/detached-profile-instances.ts"
               || path.startsWith("apps/desktop/e2e/visual-regression.spec.ts")
               || path.startsWith("apps/desktop/e2e/macos-")
-              || path.startsWith("apps/desktop/e2e/windows-")
-              || path.startsWith("apps/desktop/native/")
+              || path.startsWith("apps/desktop/native/dock-tile-plugin/")
+              || path.startsWith("apps/desktop/native/mcp-ipc-relay/")
               || path.startsWith("apps/desktop/build/")
               || path.startsWith("apps/desktop/scripts/macos-")
               || path.startsWith("apps/desktop/scripts/assemble-mac-")
@@ -170,27 +223,50 @@ jobs:
               || (path.startsWith("apps/desktop/scripts/") && path.endsWith(".swift"))
               || (path.startsWith("apps/desktop/scripts/") && path.includes("dock-tile"))
               || path.startsWith("scripts/ci/macos-");
+            const isWindowsPlatformPath = (path) =>
+              path === "pnpm-lock.yaml"
+              || path === "apps/desktop/e2e/get-started.spec.ts"
+              || path === "apps/desktop/e2e/fixtures/detached-profile-instances.ts"
+              || path.startsWith("apps/desktop/e2e/windows-")
+              || path === "apps/desktop/e2e/electron-launcher-ownership.spec.ts"
+              || path === "apps/desktop/e2e/electron-native-session-shutdown.spec.ts"
+              || path.startsWith("apps/desktop/native/mcp-ipc-relay/")
+              || path.startsWith("apps/desktop/native/windows-")
+              || path.startsWith("apps/desktop/scripts/windows-")
+              || path.startsWith("apps/desktop/scripts/build-windows-job-launcher")
+              || path.startsWith("scripts/ci/windows-");
+            const testSidePath = /(?:^|\/)(?:__tests__|test-setup)\/|\.test\.[cm]?[jt]sx?$/;
             const pathsOf = (file) => [file.filename, file.previous_filename].filter(Boolean);
-            const platformFile = files.find((file) =>
-              pathsOf(file).some((path) => !isNonProductPath(path) && isPlatformPath(path)));
-            if (platformFile) {
-              fullCi(`\`${platformFile.filename}\` requires macOS and Windows coverage`);
-              return;
-            }
+            const codeImpactingFile = files.find((file) =>
+              pathsOf(file).some((path) => !isNonProductPath(path)));
+            const skipFullCi = codeImpactingFile === undefined;
+
+            const macosPlatformFile = files.find((file) =>
+              pathsOf(file).some((path) => !isNonProductPath(path) && isMacosPlatformPath(path)));
+            const windowsPlatformFile = files.find((file) =>
+              pathsOf(file).some((path) => !isNonProductPath(path) && isWindowsPlatformPath(path)));
+            const depsChanged = files.some((file) =>
+              pathsOf(file).some((path) => !isNonProductPath(path) && isDepsPath(path)));
+
             core.setOutput("full_platforms", "false");
+            core.setOutput("macos_native", String(macosPlatformFile !== undefined));
+            core.setOutput("main_push", "false");
+            core.setOutput("deps_changed", String(depsChanged));
+
             const a11yFile = files.find((file) =>
               pathsOf(file).includes("apps/desktop/e2e/a11y.spec.ts"));
             const a11y = labels.some((label) => label.name === "ci:a11y") || a11yFile !== undefined;
             core.setOutput("a11y", String(a11y));
             const windowsE2e = labels.some((label) => label.name === "ci:windows-e2e");
             core.setOutput("windows_e2e", String(windowsE2e));
+            core.setOutput("windows_native", String(windowsPlatformFile !== undefined || windowsE2e));
 
-            const codeImpactingFile = files.find((file) =>
-              pathsOf(file).some((path) => !isNonProductPath(path)));
-            const skipFullCi = codeImpactingFile === undefined;
             const e2eOnly = !skipFullCi && files.every((file) => pathsOf(file).every((path) =>
               isNonProductPath(path) || path.startsWith("apps/desktop/e2e/")));
             core.setOutput("e2e_only", String(e2eOnly));
+            const e2eNeedsPlan = !skipFullCi && files.every((file) => pathsOf(file).every((path) =>
+              isNonProductPath(path) || path.startsWith("apps/desktop/e2e/") || testSidePath.test(path)));
+            core.setOutput("e2e_needs_plan", String(e2eNeedsPlan));
 
             core.setOutput("plan_tests", String(!skipFullCi));
             core.setOutput("code_impacting", String(!skipFullCi));
@@ -205,18 +281,19 @@ jobs:
                 skipFullCi
                   ? "Only `docs/**`, Markdown, or `.agents/skills/**` changed; expensive CI jobs are skipped."
                   : `Product CI runs because \`${codeImpactingFile.filename}\` requires it. `
+                    + (macosPlatformFile
+                      ? `Native macOS checks run because \`${macosPlatformFile.filename}\` requires macOS coverage. `
+                      : "")
                     + (windowsE2e
-                      ? "No platform-specific path changed, so the macOS unit tests and macOS Desktop E2E run on `main`; "
-                        + "to run them here, add the `ci:full` label, then push or use **Re-run all jobs** "
-                        + "(\"Re-run failed jobs\" does not rerun this classifier). "
-                        + "Windows Desktop E2E runs in full here because the `ci:windows-e2e` label is present. "
-                      : "No platform-specific path changed, so the macOS unit tests, macOS Desktop E2E "
-                        + "and full Windows Desktop E2E run on `main` (narrowed E2E plans still run affected Windows specs here); "
-                        + "to run them here, add the `ci:full` (or `ci:windows-e2e` for Windows E2E only) label, then push or use **Re-run all jobs** "
-                        + "(\"Re-run failed jobs\" does not rerun this classifier). ")
+                      ? "Windows Desktop E2E runs in full here because the `ci:windows-e2e` label is present. "
+                      : windowsPlatformFile
+                        ? `Native Windows E2E checks run because \`${windowsPlatformFile.filename}\` requires Windows coverage. `
+                        : "No platform-specific path changed, so macOS-native and Windows-native E2E run on `main` (narrowed E2E plans still run affected Windows specs here); "
+                          + "to run the full cross-platform matrix here, add the `ci:full` (or `ci:windows-e2e` for full Windows E2E) label, then push or use **Re-run all jobs** "
+                          + "(\"Re-run failed jobs\" does not rerun this classifier). ")
                     + (a11y
                       ? "The accessibility audit runs here."
-                      : "The accessibility audit (`a11y.spec.ts`) also runs on `main`; "
+                      : "The accessibility audit (`a11y.spec.ts`) runs on `main` for UI changes; "
                         + "to run it here, add the `ci:a11y` label, then push or use **Re-run all jobs**."),
               )
               .write();
@@ -226,7 +303,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     needs: changes
-    if: needs.changes.outputs.code_impacting == 'true'
+    if: needs.changes.outputs.code_impacting == 'true' && needs.changes.outputs.deps_changed == 'true'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -263,7 +340,8 @@ jobs:
     if: >-
       !cancelled() &&
       (needs.changes.result != 'success'
-        || needs.changes.outputs.code_impacting == 'true')
+        || (needs.changes.outputs.code_impacting == 'true'
+          && (needs.install-deps.result == 'success' || needs.install-deps.result == 'skipped')))
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -277,45 +355,55 @@ jobs:
           node-version: "^24.22.1"
           cache-electron: "true"
 
-      - name: AGENTS.md sizes
-        timeout-minutes: 1
-        run: pnpm lint:agent-instructions
+      - name: Resolve model request benchmark runtime directory
+        id: model-runtime-path
+        if: >-
+          !cancelled() && steps.lint-toolchain.outcome == 'success'
+          && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
+        shell: bash
+        run: |
+          # The desktop spawn guard uses Node's OS temp root, which can differ from RUNNER_TEMP.
+          runtime="$(node -p 'require("node:os").tmpdir()')/pwragent-model-bench-v1"
+          mkdir -p "$runtime"
+          printf 'directory=%s\n' "$runtime" >> "$GITHUB_OUTPUT"
 
-      - name: License metadata
-        timeout-minutes: 10
-        run: pnpm licenses:check
+      - name: Restore cached model request benchmark runtimes
+        id: model-runtimes-cache
+        if: steps.model-runtime-path.outcome == 'success'
+        uses: actions/cache@v5
+        with:
+          path: ${{ steps.model-runtime-path.outputs.directory }}
+          key: model-bench-v1-linux-x64-codex0.169.0-qwen0.26.1-gemini0.70.0-kimi2.1.0-grok1.0.92-agy1.5.16
 
-      - name: SQL template safety
-        timeout-minutes: 10
-        run: pnpm lint:sql
+      # Measure independently of the PR test plan. Only the benchmark uses
+      # these pinned runtimes and isolated model endpoints.
+      - name: Install model request benchmark runtimes
+        id: model-runtimes
+        if: >-
+          !cancelled() && steps.model-runtime-path.outcome == 'success'
+          && steps.model-runtimes-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          runtime="${{ steps.model-runtime-path.outputs.directory }}"
+          npm install --prefix "$runtime" --no-audit --no-fund \
+            @openai/codex@0.169.0 @qwen-code/qwen-code@0.26.1 @google/gemini-cli@0.70.0 \
+            @moonshot-ai/kimi-code@2.1.0 @xai-official/grok@1.0.92
+          curl --fail --silent --show-error --retry 2 \
+            --output "$runtime/antigravity.tar.gz" \
+            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.16-5250855658717184/linux-x64/cli_linux_x64.tar.gz"
+          echo "3dee9f26e298156db673f6ce2a0f5dfed5b30006e04ceb9809c68070e7b717587b33a3da0f8bc2eda45af81a50bc8b14c82b28ae5832bcfe3e7fd49397117b31  $runtime/antigravity.tar.gz" | sha512sum --check
+          tar -xOzf "$runtime/antigravity.tar.gz" antigravity > "$runtime/agy"
+          chmod +x "$runtime/agy"
+          rm -f "$runtime/antigravity.tar.gz"
 
-      - name: Codex storage boundary
-        timeout-minutes: 10
-        run: pnpm lint:codex-storage
-
-      - name: Renderer color literals
-        timeout-minutes: 10
-        run: pnpm lint:colors
-
-      - name: Electron version policy
-        timeout-minutes: 10
-        run: pnpm lint:electron-version
-
-      - name: Property test CI budget
-        timeout-minutes: 5
-        run: pnpm lint:property-budget
-
-      - name: Release publication time budget and isolation
-        timeout-minutes: 1
-        run: node scripts/check-release-publication-workflow.mjs
-
-      - name: Renderer function bytecode budget
-        timeout-minutes: 10
-        run: pnpm check:renderer-bytecode
-
-      - name: Main function bytecode budget
-        timeout-minutes: 10
-        run: pnpm check:main-bytecode --report main-bytecode.json
+      - name: Run lint, bytecode, boundary, typecheck, and model request budgets in parallel
+        id: lint-parallel
+        timeout-minutes: 12
+        env:
+          MODEL_RUNTIME_DIR: ${{ steps.model-runtime-path.outputs.directory }}
+          RUN_MODEL_REQUEST: ${{ steps.model-runtime-path.outcome == 'success' && (steps.model-runtimes-cache.outputs.cache-hit == 'true' || steps.model-runtimes.outcome == 'success') && 'true' || 'false' }}
+        run: node scripts/ci/run-lint-parallel.mjs
 
       - name: Upload main bytecode measurements
         if: always()
@@ -326,109 +414,31 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Oxlint
-        timeout-minutes: 10
-        run: pnpm lint:oxlint
-
-      - name: Typed lint
-        timeout-minutes: 10
-        run: pnpm lint:oxlint:typed
-
-      - name: Type check
-        timeout-minutes: 10
-        run: pnpm typecheck
-
-      - name: Dependency boundaries
-        timeout-minutes: 10
-        run: |
-          pnpm exec depcruise --config .dependency-cruiser.cjs \
-            --output-type json --output-to cruise-result.json \
-            packages/ apps/desktop/src/
-          pnpm exec depcruise-fmt --exit-code cruise-result.json
-
-      - name: Boundary violation summary
-        if: failure()
-        timeout-minutes: 10
-        run: |
-          pnpm exec depcruise-fmt -T markdown cruise-result.json >> "$GITHUB_STEP_SUMMARY"
-
-      # Measure independently of the PR test plan. Only the benchmark uses
-      # these pinned runtimes and isolated model endpoints.
-      - name: Install model request benchmark runtimes
-        id: model-runtimes
-        if: >-
-          !cancelled() && steps.lint-toolchain.outcome == 'success'
-          && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main')
-        timeout-minutes: 4
-        shell: bash
-        run: |
-          # The desktop spawn guard uses Node's OS temp root, which can differ from RUNNER_TEMP.
-          runtime="$(mktemp -d "$(node -p 'require("node:os").tmpdir()')/pwragent-model-bench.XXXXXX")"
-          npm install --prefix "$runtime" --no-audit --no-fund \
-            @openai/codex@0.169.0 @qwen-code/qwen-code@0.26.1 @google/gemini-cli@0.70.0 \
-            @moonshot-ai/kimi-code@2.1.0 @xai-official/grok@1.0.92
-          curl --fail --silent --show-error --retry 2 \
-            --output "$runtime/antigravity.tar.gz" \
-            "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.16-5250855658717184/linux-x64/cli_linux_x64.tar.gz"
-          echo "3dee9f26e298156db673f6ce2a0f5dfed5b30006e04ceb9809c68070e7b717587b33a3da0f8bc2eda45af81a50bc8b14c82b28ae5832bcfe3e7fd49397117b31  $runtime/antigravity.tar.gz" | sha512sum --check
-          tar -xOzf "$runtime/antigravity.tar.gz" antigravity > "$runtime/agy"
-          chmod +x "$runtime/agy"
-          printf 'directory=%s\n' "$runtime" >> "$GITHUB_OUTPUT"
-
-      - name: Check outbound model request budgets
-        id: model-request
-        if: ${{ !cancelled() && steps.model-runtimes.outcome == 'success' }}
-        timeout-minutes: 3
-        env:
-          PWRAGENT_MODEL_BENCH_CODEX: ${{ steps.model-runtimes.outputs.directory }}/node_modules/.bin/codex
-          PWRAGENT_MODEL_BENCH_AGY: ${{ steps.model-runtimes.outputs.directory }}/agy
-          PWRAGENT_MODEL_BENCH_GEMINI: ${{ steps.model-runtimes.outputs.directory }}/node_modules/.bin/gemini
-          PWRAGENT_MODEL_BENCH_KIMI: ${{ steps.model-runtimes.outputs.directory }}/node_modules/.bin/kimi
-          PWRAGENT_MODEL_BENCH_RESULT: ${{ runner.temp }}/model-request-result.json
-          PWRAGENT_MODEL_BENCH_MCP_RESULT: ${{ runner.temp }}/model-request-mcp-result.json
-          PWRAGENT_MODEL_BENCH_WIRE_RESULT: ${{ runner.temp }}/model-request-five-turn.jsonl
-        shell: bash
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
-            PWRAGENT_MODEL_BENCH_BASE_SHA="$(node -e 'process.stdout.write(require("./scripts/ci/model-request-report.cjs").testedMergeBase())')"
-            export PWRAGENT_MODEL_BENCH_BASE_SHA
-          fi
-          status=0
-          pnpm test apps/desktop/src/main/__tests__/model-request-size.test.ts \
-            apps/desktop/src/main/__tests__/acp-supported-agents.test.ts \
-            apps/desktop/src/main/__tests__/agent-instruction-delivery.property.test.ts \
-            apps/desktop/src/main/__tests__/antigravity-mcp-catalog.property.test.ts \
-            scripts/ci/model-request-report.property.test.mjs scripts/ci/model-request-report.test.mjs --maxWorkers=2 || status=$?
-          node scripts/ci/native-acp-model-request-benchmark.mjs "${{ steps.model-runtimes.outputs.directory }}/node_modules/.bin/qwen" || status=$?
-          node scripts/ci/native-acp-model-request-benchmark.mjs "${{ steps.model-runtimes.outputs.directory }}/node_modules/.bin/grok" grok || status=$?
-          printf '\n### ACP protocol contracts\n\nThe owner tests cover all supported ACP routes. Qwen Code and Grok use direct ACP for their model captures.\n' >> "$GITHUB_STEP_SUMMARY"
-          exit "$status"
-
       - name: Upload model request measurements
-        if: ${{ !cancelled() && (steps.model-request.outcome == 'success' || steps.model-request.outcome == 'failure') }}
+        if: ${{ !cancelled() && (steps.lint-parallel.outputs.model_request_outcome == 'success' || steps.lint-parallel.outputs.model_request_outcome == 'failure') }}
         uses: actions/upload-artifact@v7
         with:
           name: model-request-results-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/model-request-result.json
-          if-no-files-found: ${{ steps.model-request.outcome == 'success' && 'error' || 'ignore' }}
+          if-no-files-found: ${{ steps.lint-parallel.outputs.model_request_outcome == 'success' && 'error' || 'ignore' }}
           retention-days: 30
 
       - name: Upload large MCP catalog measurements
-        if: ${{ !cancelled() && (steps.model-request.outcome == 'success' || steps.model-request.outcome == 'failure') }}
+        if: ${{ !cancelled() && (steps.lint-parallel.outputs.model_request_outcome == 'success' || steps.lint-parallel.outputs.model_request_outcome == 'failure') }}
         uses: actions/upload-artifact@v7
         with:
           name: model-request-mcp-results-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/model-request-mcp-result.json
-          if-no-files-found: ${{ steps.model-request.outcome == 'success' && 'error' || 'ignore' }}
+          if-no-files-found: ${{ steps.lint-parallel.outputs.model_request_outcome == 'success' && 'error' || 'ignore' }}
           retention-days: 30
 
       - name: Upload five-turn model request measurements
-        if: ${{ !cancelled() && (steps.model-request.outcome == 'success' || steps.model-request.outcome == 'failure') }}
+        if: ${{ !cancelled() && (steps.lint-parallel.outputs.model_request_outcome == 'success' || steps.lint-parallel.outputs.model_request_outcome == 'failure') }}
         uses: actions/upload-artifact@v7
         with:
           name: model-request-five-turn-results-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/model-request-five-turn.jsonl
-          if-no-files-found: ${{ steps.model-request.outcome == 'success' && 'error' || 'ignore' }}
+          if-no-files-found: ${{ steps.lint-parallel.outputs.model_request_outcome == 'success' && 'error' || 'ignore' }}
           retention-days: 30
 
   build:
@@ -436,7 +446,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     needs: [changes, install-deps]
-    if: needs.changes.outputs.code_impacting == 'true'
+    if: >-
+      !cancelled() && needs.changes.outputs.code_impacting == 'true'
+      && (needs.install-deps.result == 'success' || needs.install-deps.result == 'skipped')
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -457,7 +469,9 @@ jobs:
     name: Renderer layout (Chromium)
     runs-on: ubuntu-latest
     needs: [changes, install-deps]
-    if: needs.changes.outputs.code_impacting == 'true'
+    if: >-
+      !cancelled() && needs.changes.outputs.code_impacting == 'true'
+      && (needs.install-deps.result == 'success' || needs.install-deps.result == 'skipped')
     timeout-minutes: 10
     steps:
       - name: Checkout repository
@@ -492,7 +506,7 @@ jobs:
     # job is skipped or fails, and they then run the full suite.
     if: >-
       ${{ !cancelled() && needs.changes.outputs.code_impacting == 'true'
-      && needs.install-deps.result == 'success'
+      && (needs.install-deps.result == 'success' || needs.install-deps.result == 'skipped')
       && (needs.pr-test-impact-plan.result != 'success' || needs.pr-test-impact-plan.outputs.unit_linux_lanes != '[]') }}
     strategy:
       # Keep the other lane running after a failure so it still reports.
@@ -662,7 +676,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 15
     needs: changes
-    if: needs.changes.outputs.code_impacting == 'true'
+    if: needs.changes.outputs.code_impacting == 'true' && needs.changes.outputs.deps_changed == 'true'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -692,7 +706,9 @@ jobs:
     name: Windows verify
     runs-on: windows-latest
     needs: [changes, windows-install-deps]
-    if: needs.changes.outputs.code_impacting == 'true'
+    if: >-
+      !cancelled() && needs.changes.outputs.code_impacting == 'true'
+      && (needs.windows-install-deps.result == 'success' || needs.windows-install-deps.result == 'skipped')
     timeout-minutes: 30
     steps:
       - name: Checkout repository
@@ -707,10 +723,6 @@ jobs:
           working-directory: .
           cache-electron: "true"
 
-      - name: Type check
-        timeout-minutes: 10
-        run: pnpm typecheck
-
       - name: Build
         timeout-minutes: 15
         run: pnpm run build
@@ -719,11 +731,11 @@ jobs:
     name: Windows desktop-main (lane ${{ matrix.lane }} of 4)
     runs-on: windows-latest
     needs: [changes, windows-install-deps, pr-test-impact-plan]
-    # As on Linux, a pull request's test plan can narrow these lanes. A plan
-    # that selects no desktop-main file leaves the lane list empty.
+    # As on Linux, a pull request's test plan can narrow these lanes to
+    # Windows-sensitive files. A plan that selects none leaves the list empty.
     if: >-
       ${{ !cancelled() && needs.changes.outputs.code_impacting == 'true'
-      && needs.windows-install-deps.result == 'success'
+      && (needs.windows-install-deps.result == 'success' || needs.windows-install-deps.result == 'skipped')
       && (needs.pr-test-impact-plan.result != 'success' || needs.pr-test-impact-plan.outputs.unit_windows_main_lanes != '[]') }}
     strategy:
       fail-fast: false
@@ -744,7 +756,7 @@ jobs:
           cache-electron: "true"
 
       - name: Download the test plan
-        if: needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_mode == 'selected'
+        if: needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_windows_main_mode == 'selected'
         uses: actions/download-artifact@v8
         with:
           name: pr-test-impact-plan
@@ -769,7 +781,7 @@ jobs:
         # The deploy-isolation test launches pnpm's native executable directly
         # to avoid Windows .cmd handoffs; pnpm supplies it in npm_execpath.
         run: >-
-          ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_mode == 'selected'
+          ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_windows_main_mode == 'selected'
           && format('pnpm exec node scripts/ci/run-pr-test-impact.mjs unit windows-main {0}', matrix.lane)
           || format('pnpm test --project desktop-main --shard={0}/4 --reporter=default --reporter=./scripts/ci/vitest-ci-reporter.mjs', matrix.lane) }}
 
@@ -817,7 +829,8 @@ jobs:
     needs: [changes, windows-install-deps, pr-test-impact-plan]
     if: >-
       ${{ !cancelled() && needs.changes.outputs.code_impacting == 'true'
-      && needs.windows-install-deps.result == 'success'
+      && needs.changes.outputs.full_platforms == 'true'
+      && (needs.windows-install-deps.result == 'success' || needs.windows-install-deps.result == 'skipped')
       && (needs.pr-test-impact-plan.result != 'success' || needs.pr-test-impact-plan.outputs.unit_windows_renderer_lanes != '[]') }}
     strategy:
       fail-fast: false
@@ -959,41 +972,129 @@ jobs:
           retention-days: 7
 
   desktop-e2e:
-    name: Linux Desktop E2E (lane ${{ matrix.lane }} of 4)
+    name: Linux Desktop E2E (lane ${{ matrix.lane }} of 6)
     runs-on: ubuntu-latest
-    needs: [changes, install-deps, pr-test-impact-plan]
-    # A pull request's test plan can narrow these lanes to one that runs the
-    # selected specs, or to none when no spec is affected. `!cancelled()`
-    # lets them start when the plan job is skipped or fails, and they then
-    # run the full suite.
+    needs: [changes, install-deps]
+    # Product-code PRs and full runs never narrow Linux Desktop E2E, so start
+    # all six balanced lanes immediately without waiting on Test plan.
     if: >-
       ${{ !cancelled() && needs.changes.outputs.code_impacting == 'true'
-      && needs.install-deps.result == 'success'
+      && needs.changes.outputs.e2e_needs_plan != 'true'
+      && (needs.install-deps.result == 'success' || needs.install-deps.result == 'skipped') }}
+    strategy:
+      # Fit 52:54:59:39:57:72 to the 333 non-a11y tests on Linux from
+      # docs/desktop-e2e-shard-durations.json. Longest modeled lane is 154.5s
+      # (216.3s at 1.4x slow-runner factor, well inside the 8-minute budget).
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        lane: [1, 2, 3, 4, 5, 6]
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        timeout-minutes: 10
+
+      - name: Install Node.js and dependencies
+        uses: pwrdrvr/configure-nodejs@9bb6e786801cf822d57b2298e02ccefd05e8ef0f # v1.7.0
+        timeout-minutes: 10
+        with:
+          node-version: "^24.22.1"
+          cache-electron: "true"
+
+      - name: Install Linux window manager
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y openbox x11-utils
+
+      - name: Run desktop replay-backed Electron tests
+        id: e2e-tests
+        continue-on-error: true
+        timeout-minutes: 10
+        env:
+          PWRAGENT_CI_TEST_REPORT: ${{ github.workspace }}/.local/ci/retry/e2e-first.json
+          PLAYWRIGHT_LAST_RUN_OUTPUT_FILE: ${{ github.workspace }}/.local/ci/retry/e2e-last.json
+        run: |
+          set -euo pipefail
+          export PWRAGENT_E2E_SKIP_A11Y=1
+          export PWTEST_SHARD_WEIGHTS="52:54:59:39:57:72"
+          xvfb-run --auto-servernum \
+            --server-args="-screen 0 1920x1080x24 -noreset" \
+            bash .github/scripts/run-linux-desktop-e2e.sh \
+            --shard=${{ matrix.lane }}/6 \
+            --retries=0
+
+      - name: Verify the E2E slice completed
+        if: steps.e2e-tests.outcome == 'success'
+        run: node scripts/ci/run-retry-failures.mjs e2e-first-verify
+
+      - name: Select failed E2E tests
+        id: e2e-selection
+        if: steps.e2e-tests.outcome == 'failure'
+        run: node scripts/ci/run-retry-failures.mjs e2e-prepare
+
+      - name: Retry failed E2E tests
+        id: e2e-retry
+        if: steps.e2e-tests.outcome == 'failure'
+        continue-on-error: true
+        env:
+          PWRAGENT_E2E_PREBUILT: "1"
+          PWRAGENT_CI_TEST_REPORT: ${{ github.workspace }}/.local/ci/retry/e2e-retry.json
+          PLAYWRIGHT_LAST_RUN_OUTPUT_FILE: ${{ github.workspace }}/.local/ci/retry/e2e-last.json
+        run: >-
+          xvfb-run --auto-servernum
+          --server-args="-screen 0 1920x1080x24 -noreset"
+          bash .github/scripts/run-linux-desktop-e2e.sh
+          --last-failed --retries=0 --trace=retain-on-failure
+
+      - name: Check E2E retry results
+        if: steps.e2e-tests.outcome == 'failure' && steps.e2e-selection.outcome == 'success'
+        env:
+          PWRAGENT_RETRY_OUTCOME: ${{ steps.e2e-retry.outcome }}
+        run: node scripts/ci/run-retry-failures.mjs e2e-verify
+
+      - name: Record retry slice
+        if: ${{ !cancelled() && always() }}
+        continue-on-error: true
+        uses: ./.github/actions/flake-slice
+        with:
+          kind: e2e
+          platform: linux
+          lane: ${{ matrix.lane }}
+          sample: 1
+          job-status: ${{ job.status }}
+          first-outcome: ${{ steps.e2e-tests.outcome }}
+          retry-outcome: ${{ steps.e2e-retry.outcome }}
+
+      - name: Upload desktop Playwright artifacts
+        uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        with:
+          name: desktop-e2e-linux-lane-${{ matrix.lane }}-artifacts
+          path: |
+            apps/desktop/playwright-report/
+            apps/desktop/test-results/
+            .local/ci/retry/
+          include-hidden-files: true
+          retention-days: 30
+
+  desktop-e2e-selected:
+    name: Linux Desktop E2E (planned lane ${{ matrix.lane }})
+    runs-on: ubuntu-latest
+    needs: [changes, install-deps, pr-test-impact-plan]
+    # Test-only PRs and main pushes wait on Test plan so E2E can narrow to one
+    # lane or skip when no spec is affected.
+    if: >-
+      ${{ !cancelled() && needs.changes.outputs.code_impacting == 'true'
+      && needs.changes.outputs.e2e_needs_plan == 'true'
+      && (needs.install-deps.result == 'success' || needs.install-deps.result == 'skipped')
       && (needs.pr-test-impact-plan.result != 'success' || needs.pr-test-impact-plan.outputs.e2e_lanes != '[]') }}
     strategy:
-      # Playwright weights test counts, then assigns each indivisible group
-      # by its first test's position. Files stay together; workers remain at
-      # 1. Include platform-skipped tests in the allocation even though their
-      # execution cost is negligible.
-      #
-      # These lanes never run `a11y.spec.ts`: the `desktop-a11y` job does,
-      # when it runs at all. Fit 86:75:65:107 to the other 333 collected
-      # tests on Linux, from three main runs; the input includes every
-      # platform skip. It minimizes the longest modeled lane (233s, against
-      # 590s of test time inside this step's 10-minute limit). See
-      # docs/desktop-e2e-shard-timings.md for measurements and the
-      # reproducible fit.
-      #
-      # Windows keeps the audit in its own four lanes and has its own fit.
-      # macOS uses a separate five-lane allocation to reduce job wall time.
-      #
-      # GitHub-hosted Linux capacity can run every lane concurrently. Keep
-      # the other shards running after a failure so their artifacts still
-      # show whether the failure is isolated or suite-wide.
       fail-fast: false
-      max-parallel: 4
+      max-parallel: 6
       matrix:
-        lane: ${{ fromJSON(needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.e2e_lanes || '[1, 2, 3, 4]') }}
+        lane: ${{ fromJSON(needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.e2e_lanes || '[1, 2, 3, 4, 5, 6]') }}
     timeout-minutes: 20
     steps:
       - name: Checkout repository
@@ -1027,20 +1128,14 @@ jobs:
           E2E_MODE: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.e2e_mode || '' }}
           PWRAGENT_CI_TEST_REPORT: ${{ github.workspace }}/.local/ci/retry/e2e-first.json
           PLAYWRIGHT_LAST_RUN_OUTPUT_FILE: ${{ github.workspace }}/.local/ci/retry/e2e-last.json
-        # Wide-layout specs request 1440px windows. Keep the virtual desktop
-        # larger so Openbox does not constrain them to Xvfb's default width.
-        # Keep Xvfb from resetting while short-lived readiness probes disconnect
-        # and Openbox is still establishing its persistent display connection.
         run: |
           set -euo pipefail
           if [[ "$E2E_MODE" == "selected" ]]; then
             tests=(--test-list "$GITHUB_WORKSPACE/.local/ci/pr-test-impact/linux-e2e.txt")
           else
-            # `desktop-a11y` runs the accessibility audit. Lane sizes by test
-            # count; see the strategy comment above.
             export PWRAGENT_E2E_SKIP_A11Y=1
-            export PWTEST_SHARD_WEIGHTS="86:75:65:107"
-            tests=(--shard=${{ matrix.lane }}/4)
+            export PWTEST_SHARD_WEIGHTS="52:54:59:39:57:72"
+            tests=(--shard=${{ matrix.lane }}/6)
           fi
           xvfb-run --auto-servernum \
             --server-args="-screen 0 1920x1080x24 -noreset" \
@@ -1113,13 +1208,11 @@ jobs:
     needs: [changes, install-deps, pr-test-impact-plan]
     # The accessibility audit (`a11y.spec.ts`) audits every surface in all
     # shipped appearances: about 376s of Linux test time, more than any
-    # Desktop E2E lane. It runs here instead of in those lanes, on every
-    # push, and on a pull request only when the classifier's `a11y` output
-    # is `true` or a narrowed test plan selected the spec. See
-    # .github/workflows/README.md#accessibility-audit-on-prs.
+    # Desktop E2E lane. It runs here instead of in those lanes, on main pushes
+    # touching UI/a11y, full runs, and PRs where requested or selected.
     if: >-
       ${{ !cancelled() && needs.changes.outputs.code_impacting == 'true'
-      && needs.install-deps.result == 'success'
+      && (needs.install-deps.result == 'success' || needs.install-deps.result == 'skipped')
       && ((needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.e2e_a11y == 'true') || (needs.pr-test-impact-plan.result != 'success' && needs.changes.outputs.a11y == 'true')) }}
     strategy:
       # The spec runs in `parallel` mode, so each test is its own shard group
@@ -1238,7 +1331,7 @@ jobs:
     # keep this job's shape identical to theirs so the three cannot drift.
     name: Desktop E2E
     runs-on: ubuntu-latest
-    needs: [changes, pr-test-impact-plan, desktop-e2e, desktop-a11y, desktop-e2e-macos]
+    needs: [changes, pr-test-impact-plan, desktop-e2e, desktop-e2e-selected, desktop-a11y, desktop-e2e-macos]
     if: >-
       always() &&
       needs.changes.outputs.code_impacting == 'true'
@@ -1246,14 +1339,17 @@ jobs:
     steps:
       - name: Require the Linux, accessibility and macOS Desktop E2E lanes
         env:
+          E2E_NEEDS_PLAN: ${{ needs.changes.outputs.e2e_needs_plan }}
           E2E_LANES: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.e2e_lanes || '' }}
           LINUX_E2E_RESULT: ${{ needs.desktop-e2e.result }}
+          LINUX_E2E_SELECTED_RESULT: ${{ needs.desktop-e2e-selected.result }}
           A11Y_RESULT: ${{ needs.desktop-a11y.result }}
           # Mirrors the `if:` of desktop-a11y.
           A11Y_REQUESTED: ${{ ((needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.e2e_a11y == 'true') || (needs.pr-test-impact-plan.result != 'success' && needs.changes.outputs.a11y == 'true')) && 'true' || 'false' }}
           MACOS_E2E_LANES: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.e2e_macos_lanes || '' }}
           MACOS_E2E_RESULT: ${{ needs.desktop-e2e-macos.result }}
           FULL_PLATFORMS: ${{ needs.changes.outputs.full_platforms }}
+          MACOS_NATIVE: ${{ needs.changes.outputs.macos_native }}
         run: |
           set -euo pipefail
 
@@ -1279,27 +1375,32 @@ jobs:
           }
 
           say "### Desktop E2E platform results"
-          # The test plan leaves the lane list empty when the pull request
-          # affects no spec. Accept that skip only when the plan said so.
-          if [[ "${E2E_LANES:-}" == "[]" && "$LINUX_E2E_RESULT" == "skipped" ]]; then
-            say "- SKIP \`Linux\` (the test plan found no spec that this change affects)"
+          # Product PRs run `desktop-e2e` immediately; test-only PRs and main
+          # pushes run `desktop-e2e-selected` after the test plan. Accept a
+          # skip only when the plan found no affected spec.
+          if [[ "$E2E_NEEDS_PLAN" == "true" ]]; then
+            if [[ "${E2E_LANES:-}" == "[]" && "$LINUX_E2E_SELECTED_RESULT" == "skipped" ]]; then
+              say "- SKIP \`Linux\` (the test plan found no spec that this change affects)"
+            else
+              require "Linux" "$LINUX_E2E_SELECTED_RESULT"
+            fi
           else
             require "Linux" "$LINUX_E2E_RESULT"
           fi
           # Pull requests leave the accessibility audit to `main` unless the
           # classifier or the test plan asked for it.
           if [[ "$A11Y_REQUESTED" == "false" && "$A11Y_RESULT" == "skipped" ]]; then
-            say "- SKIP \`Linux a11y\` (runs on \`main\`; add the \`ci:a11y\` label and use **Re-run all jobs** to run it here)"
+            say "- SKIP \`Linux a11y\` (runs on \`main\` for UI changes; add the \`ci:a11y\` label and use **Re-run all jobs** to run it here)"
           else
             require "Linux a11y" "$A11Y_RESULT"
           fi
-          # The classifier leaves macOS to `main` on pull requests. Accept a
-          # skip only when it said so; any other skip, and every other
-          # result, still fails the gate.
-          if [[ "${MACOS_E2E_LANES:-}" == "[]" && "$MACOS_E2E_RESULT" == "skipped" && "$FULL_PLATFORMS" == "true" ]]; then
-            say "- SKIP \`macOS\` (the test plan found no spec that this change affects)"
-          elif [[ "$FULL_PLATFORMS" == "false" && "$MACOS_E2E_RESULT" == "skipped" ]]; then
-            say "- SKIP \`macOS\` (runs on \`main\`; add the \`ci:full\` label and use **Re-run all jobs** to run it here)"
+          # Accept a macOS skip only when neither `full_platforms` nor
+          # `macos_native` requested macOS, or when the verified test plan
+          # determined no macOS-native or visual-golden spec was affected.
+          if [[ "${MACOS_E2E_LANES:-}" == "[]" && "$MACOS_E2E_RESULT" == "skipped" && ("$FULL_PLATFORMS" == "true" || "$MACOS_NATIVE" == "true") ]]; then
+            say "- SKIP \`macOS\` (the test plan found no macOS-native or visual-golden spec that this change affects)"
+          elif [[ "$FULL_PLATFORMS" == "false" && "$MACOS_NATIVE" == "false" && "$MACOS_E2E_RESULT" == "skipped" ]]; then
+            say "- SKIP \`macOS\` (no macOS-native path changed; add the \`ci:full\` label and use **Re-run all jobs** to run the full matrix here)"
           else
             require "macOS" "$MACOS_E2E_RESULT"
           fi
@@ -1310,9 +1411,12 @@ jobs:
     # Free GitHub-hosted Apple Silicon (standard size). Every Mac job uses
     # macos-26: actool 26 compiles build/icon.icon and needs a macOS 26 host.
     # configure-nodejs keys the store on runner.os + runner.arch, so this
-    # primes the cache the unit and E2E lanes restore. Do not use
-    # macos-26-intel or a paid larger size.
-    if: needs.changes.outputs.code_impacting == 'true' && needs.changes.outputs.full_platforms == 'true'
+    # primes the cache the unit and E2E lanes restore when dependencies change.
+    # Do not use macos-26-intel or a paid larger size.
+    if: >-
+      needs.changes.outputs.code_impacting == 'true'
+      && needs.changes.outputs.deps_changed == 'true'
+      && (needs.changes.outputs.full_platforms == 'true' || needs.changes.outputs.macos_native == 'true')
     runs-on: macos-26
     needs: changes
     timeout-minutes: 15
@@ -1347,10 +1451,12 @@ jobs:
     runs-on: macos-26
     needs: [changes, macos-install-deps, pr-test-impact-plan]
     # Exercise the release unit-test platform before a tag is cut. Pull
-    # requests run it only when `changes` sets `full_platforms`.
+    # requests and main pushes scope to Darwin-native unit tests unless
+    # `changes` sets `full_platforms`.
     if: >-
       ${{ !cancelled() && needs.changes.outputs.code_impacting == 'true'
-      && needs.changes.outputs.full_platforms == 'true' && needs.macos-install-deps.result == 'success'
+      && (needs.changes.outputs.full_platforms == 'true' || needs.changes.outputs.macos_native == 'true')
+      && (needs.macos-install-deps.result == 'success' || needs.macos-install-deps.result == 'skipped')
       && (needs.pr-test-impact-plan.result != 'success' || needs.pr-test-impact-plan.outputs.unit_macos_lanes != '[]') }}
     # Two lanes exhausted this deadline while still running tests. Four keep
     # native-module process isolation and the deadline with less work per VM.
@@ -1392,7 +1498,7 @@ jobs:
         uses: ./.github/actions/select-xcode-for-actool
 
       - name: Download the test plan
-        if: needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_mode == 'selected'
+        if: needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_macos_mode == 'selected'
         uses: actions/download-artifact@v8
         with:
           name: pr-test-impact-plan
@@ -1405,7 +1511,7 @@ jobs:
           # Require the icon compile check wherever Vitest assigns its suite.
           DEVELOPER_DIR: ${{ steps.xcode.outputs.developer-dir }}
           PWRAGENT_REQUIRE_ACTOOL: "1"
-          UNIT_MODE: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_mode || '' }}
+          UNIT_MODE: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.unit_macos_mode || '' }}
           PWRAGENT_CI_TEST_REPORT: ${{ github.workspace }}/.local/ci/retry/unit-first.json
           # Test-only phase evidence for the v1.4.12 native relay timeout.
           PWRAGENT_NATIVE_ORACLE_PROFILE: ${{ github.workspace }}/.local/ci/native-relay-profile.jsonl
@@ -1468,10 +1574,12 @@ jobs:
     name: macOS Desktop E2E (lane ${{ matrix.lane }} of 5)
     # GitHub-hosted, fresh VM per job, so fork PRs run here too. Never move
     # this lane back to self-hosted machines: this is a public repository.
-    # Pull requests run it only when `changes` sets `full_platforms`.
+    # Pull requests and main pushes run native-scoped specs unless `changes`
+    # sets `full_platforms`.
     if: >-
       ${{ !cancelled() && needs.changes.outputs.code_impacting == 'true'
-      && needs.changes.outputs.full_platforms == 'true' && needs.macos-install-deps.result == 'success'
+      && (needs.changes.outputs.full_platforms == 'true' || needs.changes.outputs.macos_native == 'true')
+      && (needs.macos-install-deps.result == 'success' || needs.macos-install-deps.result == 'skipped')
       && (needs.pr-test-impact-plan.result != 'success' || needs.pr-test-impact-plan.outputs.e2e_macos_lanes != '[]') }}
     runs-on: macos-26
     needs: [changes, macos-install-deps, pr-test-impact-plan]
@@ -1513,7 +1621,7 @@ jobs:
           cache-electron: "true"
 
       - name: Download the test plan
-        if: needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.e2e_mode == 'selected'
+        if: needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.e2e_macos_mode == 'selected'
         uses: actions/download-artifact@v8
         with:
           name: pr-test-impact-plan
@@ -1531,7 +1639,7 @@ jobs:
         env:
           PWRAGENT_E2E_DISABLE_GPU: "1"
           PWRAGENT_E2E_SHUTDOWN_CIRCUIT_BREAKER: "1"
-          E2E_MODE: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.e2e_mode || '' }}
+          E2E_MODE: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.e2e_macos_mode || '' }}
           PWRAGENT_CI_TEST_REPORT: ${{ github.workspace }}/.local/ci/retry/e2e-first.json
           PLAYWRIGHT_LAST_RUN_OUTPUT_FILE: ${{ github.workspace }}/.local/ci/retry/e2e-last.json
         # The wrapper keeps a cancelled step alive until Playwright has closed
@@ -1541,7 +1649,7 @@ jobs:
         # `exec` makes the wrapper the step process, so it gets the signals.
         run: |
           if [[ "$E2E_MODE" == "selected" ]]; then
-            tests=(--test-list "$GITHUB_WORKSPACE/.local/ci/pr-test-impact/native-e2e.txt")
+            tests=(--test-list "$GITHUB_WORKSPACE/.local/ci/pr-test-impact/macos-e2e.txt")
           else
             export PWTEST_SHARD_WEIGHTS="69:87:78:87:112"
             tests=(--shard=${{ matrix.lane }}/5)
@@ -1552,7 +1660,7 @@ jobs:
       - name: Verify the E2E slice completed
         if: steps.e2e-tests.outcome == 'success'
         env:
-          E2E_TEST_LIST: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.e2e_mode == 'selected' && '.local/ci/pr-test-impact/native-e2e.txt' || '' }}
+          E2E_TEST_LIST: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.e2e_macos_mode == 'selected' && '.local/ci/pr-test-impact/macos-e2e.txt' || '' }}
         run: node scripts/ci/run-retry-failures.mjs e2e-first-verify
 
       - name: Select failed E2E tests
@@ -1560,7 +1668,7 @@ jobs:
         if: steps.e2e-tests.outcome == 'failure'
         env:
           PWRAGENT_E2E_SHUTDOWN_CIRCUIT_BREAKER: "1"
-          E2E_TEST_LIST: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.e2e_mode == 'selected' && '.local/ci/pr-test-impact/native-e2e.txt' || '' }}
+          E2E_TEST_LIST: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.e2e_macos_mode == 'selected' && '.local/ci/pr-test-impact/macos-e2e.txt' || '' }}
         run: node scripts/ci/run-retry-failures.mjs e2e-prepare
 
       - name: Retry failed E2E tests
@@ -1631,9 +1739,10 @@ jobs:
     needs: [changes, windows-install-deps, pr-test-impact-plan]
     if: >-
       ${{ !cancelled() && needs.changes.outputs.code_impacting == 'true'
-      && needs.windows-install-deps.result == 'success'
+      && (needs.windows-install-deps.result == 'success' || needs.windows-install-deps.result == 'skipped')
       && (needs.pr-test-impact-plan.result != 'success' || needs.pr-test-impact-plan.outputs.e2e_windows_lanes != '[]')
       && (needs.pr-test-impact-plan.result == 'success' || needs.changes.outputs.full_platforms == 'true'
+        || needs.changes.outputs.windows_native == 'true'
         || needs.changes.outputs.windows_e2e == 'true'
         || needs.changes.outputs.e2e_only == 'true'
         || contains(github.event.pull_request.labels.*.name, 'ci:windows-shutdown-diagnostics')) }}
@@ -1729,7 +1838,7 @@ jobs:
         run: |
           if ($env:E2E_MODE -eq "selected") {
             Remove-Item Env:PWTEST_SHARD_WEIGHTS -ErrorAction SilentlyContinue
-            $tests = Join-Path $env:GITHUB_WORKSPACE ".local/ci/pr-test-impact/native-e2e.txt"
+            $tests = Join-Path $env:GITHUB_WORKSPACE ".local/ci/pr-test-impact/windows-e2e.txt"
             pnpm test:desktop-e2e --test-list $tests --retries=0
           } else {
             pnpm ${{ contains(github.event.pull_request.labels.*.name, 'ci:windows-shutdown-diagnostics') && 'test:desktop-e2e:windows-diagnostics' || 'test:desktop-e2e' }} --shard=${{ matrix.lane }}/4 --retries=0
@@ -1738,14 +1847,14 @@ jobs:
       - name: Verify the E2E slice completed
         if: steps.e2e-tests.outcome == 'success'
         env:
-          E2E_TEST_LIST: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.e2e_windows_mode == 'selected' && '.local/ci/pr-test-impact/native-e2e.txt' || '' }}
+          E2E_TEST_LIST: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.e2e_windows_mode == 'selected' && '.local/ci/pr-test-impact/windows-e2e.txt' || '' }}
         run: node scripts/ci/run-retry-failures.mjs e2e-first-verify
 
       - name: Select failed E2E tests
         id: e2e-selection
         if: steps.e2e-tests.outcome == 'failure'
         env:
-          E2E_TEST_LIST: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.e2e_windows_mode == 'selected' && '.local/ci/pr-test-impact/native-e2e.txt' || '' }}
+          E2E_TEST_LIST: ${{ needs.pr-test-impact-plan.result == 'success' && needs.pr-test-impact-plan.outputs.e2e_windows_mode == 'selected' && '.local/ci/pr-test-impact/windows-e2e.txt' || '' }}
         run: node scripts/ci/run-retry-failures.mjs e2e-prepare
 
       - name: Retry failed E2E tests
@@ -1796,7 +1905,7 @@ jobs:
   flake-report:
     name: Consolidate test retries
     runs-on: ubuntu-latest
-    needs: [changes, pr-test-impact-plan, test, test-macos, windows-desktop-main, windows-renderer-packages, desktop-e2e, desktop-a11y, desktop-e2e-macos, windows-e2e]
+    needs: [changes, pr-test-impact-plan, test, test-macos, windows-desktop-main, windows-renderer-packages, desktop-e2e, desktop-e2e-selected, desktop-a11y, desktop-e2e-macos, windows-e2e]
     if: ${{ always() && !cancelled() && needs.changes.outputs.code_impacting == 'true' }}
     steps:
       - name: Checkout repository
@@ -1811,6 +1920,8 @@ jobs:
           FLAKE_SAMPLES: ${{ contains(github.event.pull_request.labels.*.name, 'ci:windows-shutdown-diagnostics') && '3' || '1' }}
           FLAKE_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           FULL_PLATFORMS: ${{ needs.changes.outputs.full_platforms }}
+          MACOS_NATIVE: ${{ needs.changes.outputs.macos_native }}
+          WINDOWS_NATIVE: ${{ needs.changes.outputs.windows_native }}
           E2E_ONLY: ${{ needs.changes.outputs.e2e_only }}
           WINDOWS_E2E_REQUESTED: ${{ needs.changes.outputs.windows_e2e }}
           WINDOWS_DIAGNOSTICS: ${{ contains(github.event.pull_request.labels.*.name, 'ci:windows-shutdown-diagnostics') }}
@@ -1821,8 +1932,11 @@ jobs:
           set -euo pipefail
           not_run=""
           if [[ -z "$FLAKE_LANES" && "$FULL_PLATFORMS" != "true" ]]; then
-            not_run="unit-macos,e2e-macos"
-            if [[ "$WINDOWS_E2E_REQUESTED" != "true" && "$WINDOWS_DIAGNOSTICS" != "true" && "$E2E_ONLY" != "true" ]]; then
+            not_run="unit-windows-renderer"
+            if [[ "$MACOS_NATIVE" != "true" ]]; then
+              not_run+=",unit-macos,e2e-macos"
+            fi
+            if [[ "$WINDOWS_NATIVE" != "true" && "$WINDOWS_E2E_REQUESTED" != "true" && "$WINDOWS_DIAGNOSTICS" != "true" && "$E2E_ONLY" != "true" ]]; then
               not_run+=",e2e-windows"
             fi
           fi
@@ -1865,14 +1979,14 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Download macOS unit timing artifacts
-        if: ${{ !cancelled() && needs.changes.outputs.full_platforms == 'true' }}
+        if: ${{ !cancelled() && (needs.changes.outputs.full_platforms == 'true' || needs.changes.outputs.macos_native == 'true') }}
         continue-on-error: true
         uses: actions/download-artifact@v8
         with:
           pattern: macos-unit-timings-lane-*
           path: .local/ci/macos-unit-timings
       - name: Report property test timings
-        if: ${{ !cancelled() && needs.changes.outputs.full_platforms == 'true' }}
+        if: ${{ !cancelled() && (needs.changes.outputs.full_platforms == 'true' || needs.changes.outputs.macos_native == 'true') }}
         continue-on-error: true
         run: node scripts/ci/report-property-timings.mjs .local/ci/macos-unit-timings
 
@@ -1880,7 +1994,9 @@ jobs:
     name: Test plan
     # Plan ordinary PRs and verified pushes to main. A missing plan keeps
     # the classifier's full-suite defaults.
-    if: needs.changes.outputs.plan_tests == 'true'
+    if: >-
+      !cancelled() && needs.changes.outputs.plan_tests == 'true'
+      && (needs.install-deps.result == 'success' || needs.install-deps.result == 'skipped')
     needs: [changes, install-deps]
     runs-on: ubuntu-latest
     permissions:
@@ -1889,7 +2005,10 @@ jobs:
     timeout-minutes: 10
     outputs:
       unit_mode: ${{ steps.lanes.outputs.unit_mode }}
+      unit_macos_mode: ${{ steps.lanes.outputs.unit_macos_mode }}
+      unit_windows_main_mode: ${{ steps.lanes.outputs.unit_windows_main_mode }}
       e2e_mode: ${{ steps.lanes.outputs.e2e_mode }}
+      e2e_macos_mode: ${{ steps.lanes.outputs.e2e_macos_mode }}
       unit_linux_lanes: ${{ steps.lanes.outputs.unit_linux_lanes }}
       unit_macos_lanes: ${{ steps.lanes.outputs.unit_macos_lanes }}
       unit_windows_main_lanes: ${{ steps.lanes.outputs.unit_windows_main_lanes }}
@@ -1946,6 +2065,9 @@ jobs:
             && needs.changes.outputs.windows_e2e == 'false'
             && !contains(github.event.pull_request.labels.*.name, 'ci:windows-shutdown-diagnostics') }}
           FULL_PLATFORMS: ${{ needs.changes.outputs.full_platforms }}
+          MACOS_NATIVE: ${{ needs.changes.outputs.macos_native }}
+          WINDOWS_NATIVE: ${{ needs.changes.outputs.windows_native }}
+          MAIN_PUSH: ${{ needs.changes.outputs.main_push }}
           A11Y_REQUESTED: ${{ needs.changes.outputs.a11y == 'true' && needs.changes.outputs.full_platforms != 'true' }}
           E2E_ONLY: ${{ needs.changes.outputs.e2e_only }}
           WINDOWS_E2E_REQUESTED: ${{ needs.changes.outputs.windows_e2e }}
