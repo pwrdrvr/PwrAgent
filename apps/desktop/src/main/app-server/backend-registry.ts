@@ -784,6 +784,10 @@ import {
   stageTurnInputAttachmentsForRetention,
 } from "./turn-input-attachment-files";
 import {
+  appendQuestionnaireAnswerImages,
+  MAX_QUESTIONNAIRE_ANSWER_IMAGES,
+} from "./questionnaire-answer-images";
+import {
   PdfAttachmentStore,
   type PendingPdfAttachment,
 } from "../pdf/pdf-attachment-store";
@@ -1326,6 +1330,8 @@ export class DesktopBackendRegistry {
   >();
   private readonly unsubscribers: Array<() => void> = [];
   private readonly pendingServerRequests = new Map<string, PendingServerRequest>();
+  /** Requests an answer is being applied to; a second answer is refused. */
+  private readonly answeringServerRequests = new Set<string>();
   private readonly fileChangeApprovalContexts = new Map<
     string,
     PendingRequestApprovalContext
@@ -18156,8 +18162,28 @@ export class DesktopBackendRegistry {
     if (!pending) {
       throw new Error(`No pending server request found for ${params.requestId}`);
     }
+    // Claim the request before the first await. Keeping an answer's
+    // screenshots copies files, and a second answer from another surface
+    // would otherwise also find it pending and be accepted too.
+    if (this.answeringServerRequests.has(key)) {
+      throw new Error(`Server request ${params.requestId} is already being answered`);
+    }
+    this.answeringServerRequests.add(key);
+    try {
+      return await this.submitClaimedServerRequest(params, key, pending);
+    } finally {
+      this.answeringServerRequests.delete(key);
+    }
+  }
+
+  private async submitClaimedServerRequest(
+    params: SubmitServerRequestRequest,
+    key: string,
+    pending: PendingServerRequest,
+  ): Promise<SubmitServerRequestResponse> {
     const answeredLatestRequest =
       this.getPendingRequestForThread(params)?.params.requestId === params.requestId;
+    const response = await this.withQuestionnaireAnswerImages(params, pending.notification);
 
     const recordedQuestionnaire =
       pending.notification.method === "item/tool/requestUserInput"
@@ -18165,7 +18191,7 @@ export class DesktopBackendRegistry {
             backend: params.backend,
             notification:
               pending.notification as AppServerToolRequestUserInputNotification,
-            response: params.response,
+            response,
           })
         : false;
     this.pendingServerRequests.delete(key);
@@ -18175,7 +18201,7 @@ export class DesktopBackendRegistry {
     const remainingRequest = answeredLatestRequest
       ? this.getPendingRequestForThread(params)
       : undefined;
-    pending.resolve(params.response);
+    pending.resolve(response);
     await this.emit({
       backend: params.backend,
       notification: {
@@ -18212,6 +18238,52 @@ export class DesktopBackendRegistry {
       turnId: params.turnId,
       requestId: params.requestId,
     };
+  }
+
+  /**
+   * Keep an answer's screenshots as thread-owned files and name them in the
+   * answer text, before the pending request is consumed: a screenshot that
+   * cannot be kept fails the submission and leaves the card answerable.
+   */
+  private async withQuestionnaireAnswerImages(
+    params: SubmitServerRequestRequest,
+    notification: AppServerPendingRequestNotification,
+  ): Promise<SubmitServerRequestRequest["response"]> {
+    if (!params.answerImages?.length) {
+      return params.response;
+    }
+    if (notification.method !== "item/tool/requestUserInput") {
+      throw new Error("Screenshots can only be attached to a question's answer.");
+    }
+    if (params.answerImages.length > MAX_QUESTIONNAIRE_ANSWER_IMAGES) {
+      throw new Error(
+        `An answer accepts at most ${MAX_QUESTIONNAIRE_ANSWER_IMAGES} screenshots.`,
+      );
+    }
+    // Refuse a screenshot on a question with no Other answer before any file
+    // is copied: a refused submission must leave no thread asset behind.
+    appendQuestionnaireAnswerImages(
+      notification as AppServerToolRequestUserInputNotification,
+      params.response as Record<string, unknown>,
+      params.answerImages.map((entry) => ({ questionId: entry.questionId, path: entry.image.path })),
+    );
+    const owned = await ownThreadInputAttachments(
+      params.answerImages.map((entry) => entry.image),
+      params,
+      this.localFilePrivateStorageRoots,
+    );
+    const images = params.answerImages.map((entry, index) => {
+      const image = owned[index];
+      if (image?.type !== "localImage") {
+        throw new Error("Screenshots must be image files.");
+      }
+      return { questionId: entry.questionId, path: image.path };
+    });
+    return appendQuestionnaireAnswerImages(
+      notification as AppServerToolRequestUserInputNotification,
+      params.response as Record<string, unknown>,
+      images,
+    );
   }
 
   /** Compact navigation signal only; never expose pending prompts or response options. */

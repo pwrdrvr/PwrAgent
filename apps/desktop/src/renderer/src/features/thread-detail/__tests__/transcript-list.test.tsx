@@ -3071,6 +3071,24 @@ Implementation notes remain in a readable bubble.`;
       expect(within(card).queryByLabelText("Your answer")).not.toBeInTheDocument();
     });
 
+    it("answers on Enter, as the composer sends, and keeps Shift+Enter for a newline", async () => {
+      const onAnswerAsyncQuestions = vi.fn(async () => false);
+      renderList([freeTextQuestion], { onAnswerAsyncQuestions });
+      const card = screen.getByRole("group", { name: "Question from Codex" });
+      const field = within(card).getByLabelText("Your answer");
+
+      // Nothing typed yet, so Enter has nothing to send.
+      fireEvent.keyDown(field, { key: "Enter" });
+      fireEvent.change(field, { target: { value: "First line" } });
+      expect(fireEvent.keyDown(field, { key: "Enter", shiftKey: true })).toBe(true);
+      expect(onAnswerAsyncQuestions).not.toHaveBeenCalled();
+
+      expect(fireEvent.keyDown(field, { key: "Enter" })).toBe(false);
+      await waitFor(() => expect(onAnswerAsyncQuestions).toHaveBeenCalledExactlyOnceWith(
+        replyText("call-question", "Which endpoints does the failing profile list?", "First line"),
+      ));
+    });
+
     it("preselects the recommended option and lets typed text replace it", async () => {
       const onAnswerAsyncQuestions = vi.fn(async () => false);
       renderList([choiceQuestion], { onAnswerAsyncQuestions });

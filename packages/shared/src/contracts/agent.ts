@@ -13,6 +13,7 @@ import type {
   AppServerReviewDelivery,
   AppServerReviewTarget,
   AppServerTurnInputItem,
+  AppServerLocalImageInputItem,
   CodexThreadEnvironmentRuntime,
   ThreadIdentifier,
 } from "./normalized-app-server";
@@ -1065,6 +1066,18 @@ export type SubmitServerRequestRequest = {
   turnId?: string;
   requestId: string;
   response: Record<string, unknown> | AppServerMcpElicitationResponse;
+  /**
+   * Screenshots the operator attached to a questionnaire answer. The answer
+   * protocol carries only text, so the owner keeps each image as a
+   * thread-owned file and appends its path to that question's answers.
+   * Only staged, path-only items cross IPC and federation.
+   */
+  answerImages?: QuestionnaireAnswerImage[];
+};
+
+export type QuestionnaireAnswerImage = {
+  questionId: string;
+  image: AppServerLocalImageInputItem;
 };
 
 export type SubmitServerRequestResponse = {

@@ -2117,6 +2117,8 @@ const FEDERATION_CAPABILITY_LABELS: Record<FederationCapability, string> = {
   // Reading and dismissing notices is authorized by thread_detail and
   // turn_control.
   agent_notifications: "",
+  // Screenshots on an answer ride on pending_request_control.
+  questionnaire_answer_images_v1: "",
 };
 
 function formatFederationCapabilities(

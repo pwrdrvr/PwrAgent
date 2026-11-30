@@ -7,6 +7,7 @@ import {
   type AsyncQuestionDraft,
 } from "./async-question-drafts";
 import { resizeFreeformTextarea } from "./PendingQuestionnaire";
+import { isAnswerSubmitKey } from "./freeform-answer-keys";
 
 type AsyncQuestionCardProps = {
   messageId: string;
@@ -112,6 +113,9 @@ export function AsyncQuestionCard(props: AsyncQuestionCardProps) {
           question={question}
           renderTitle={props.renderTitle}
           onDraftChange={(update) => updateDraft(index, update)}
+          onSubmit={() => {
+            if (readyIndexes.length > 0) void submit();
+          }}
         />
       ))}
       {answering ? (
@@ -161,6 +165,7 @@ function AsyncQuestionItem(props: {
   question: CodexAsyncQuestion;
   renderTitle: (title: string) => ReactNode;
   onDraftChange: (update: Partial<AsyncQuestionDraft>) => void;
+  onSubmit: () => void;
 }) {
   const titleId = useId();
   const freeformRef = useRef<HTMLTextAreaElement | null>(null);
@@ -232,6 +237,13 @@ function AsyncQuestionItem(props: {
               onChange={(event) => {
                 resizeFreeformTextarea(event.currentTarget);
                 props.onDraftChange({ text: event.target.value });
+              }}
+              onKeyDown={(event) => {
+                if (!isAnswerSubmitKey(event)) return;
+                // Enter answers, as it sends from the composer; Shift+Enter
+                // keeps the newline.
+                event.preventDefault();
+                props.onSubmit();
               }}
             />
           </label>
