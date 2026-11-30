@@ -15,6 +15,7 @@ import {
   projectAllowsForgePolling,
   projectMergesPullRequest,
 } from "@pwragent/shared/project-forge-automation";
+import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";
 import { getProjectForgeAutomationIndex } from "../app-server/project-forge-automation-index";
 import { assertMergeNotHeld } from "../app-server/thread-dependency-merge-hold";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
@@ -181,6 +182,9 @@ export interface FactoryAutopilotLandingPorts {
   readGuards?: (run: FactoryRun) => Promise<Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">>
     | Pick<FactoryAutopilotGuardState, "handsOff" | "mergeHeld" | "forgeAutomationPaused">;
 
+  /** Optional provider automation restriction check (defaults to the main evaluator for codex). */
+  providerAutomationBlockedReason?: (run: FactoryRun) => string | undefined;
+
   onError?: (message: string, details?: Record<string, unknown>) => void;
   now?: () => number;
 }
@@ -220,6 +224,32 @@ export function createFactoryAutopilotLanding(
       if (effect.kind !== "enqueue") continue;
       // Double-check seats at this exact commit before calling the forge.
       if (!run.seats || run.seats.commitOid !== effect.headOid || !run.seats.satisfied) continue;
+
+      const providerBlocked = ports.providerAutomationBlockedReason
+        ? ports.providerAutomationBlockedReason(run)
+        : (() => {
+            const policy = evaluateDesktopProviderAutomationPolicy({
+              provider: "codex",
+              callerOrigin: "factory",
+            });
+            return policy.decision === "require_human_dispatch"
+              ? (policy.reason ?? "Codex requires direct operator dispatch.")
+              : undefined;
+          })();
+      if (providerBlocked) {
+        engine.applyEvent(run.projectKey, run.id, {
+          kind: "enqueue_failed",
+          headOid: effect.headOid,
+          reason: providerBlocked,
+          at: now(),
+        });
+        ports.onError?.("Factory Autopilot blocked by provider automation policy", {
+          runId: run.id,
+          prNumber: effect.prNumber,
+          reason: providerBlocked,
+        });
+        continue;
+      }
 
       if (ports.readGuards) {
         const guards = await ports.readGuards(run);

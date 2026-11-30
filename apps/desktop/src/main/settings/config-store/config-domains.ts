@@ -35,6 +35,11 @@ import {
   MIN_PR_AUTO_DISPATCH_BUDGET_REFILL_PER_MINUTE,
   MIN_SPEND_ALERT_THRESHOLD_USD,
 } from "@pwragent/shared/contracts/settings";
+import {
+  normalizeProviderAutomationPolicies,
+  type ProviderAutomationPolicyMode,
+  type ProviderAutomationPolicyTable,
+} from "@pwragent/shared/provider-automation-policy";
 import type { DesktopSettingsConfig } from "../desktop-config";
 
 export const CONFIG_STORE_DURABLE_SCHEMA_VERSION = 1;
@@ -81,6 +86,7 @@ export type ProviderProjection = Readonly<{
   configured: Readonly<{
     enabled: boolean;
     commandOverride?: string;
+    automationPolicyMode?: ProviderAutomationPolicyMode;
   }>;
   lastKnownGood?: Readonly<{
     /** Configuration dependency fingerprint this observation verified. Older
@@ -184,6 +190,9 @@ export function normalizeConfigDomains(params: {
       const enabled = provider === "codex"
         ? true
         : config.acpAgents?.[provider]?.enabled !== false;
+      const backendId = provider === "codex" ? "codex" : `acp:${provider}`;
+      const automationPolicyMode =
+        config.models?.providerAutomationPolicies?.[backendId]?.mode;
       const dependencyFingerprint = providerDependencyFingerprint({
         commandOverride,
         enabled,
@@ -228,6 +237,7 @@ export function normalizeConfigDomains(params: {
         configured: {
           enabled,
           ...(commandOverride ? { commandOverride } : {}),
+          ...(automationPolicyMode ? { automationPolicyMode } : {}),
         },
         ...(lastKnownGood
           ? { lastKnownGood }
@@ -282,7 +292,16 @@ export function normalizeConfigDomains(params: {
     experimental: config.experimental ?? {},
     messaging: config.messaging ?? {},
     federation: config.federation ?? {},
-    models: config.models ?? {},
+    models: {
+      ...(config.models ?? {}),
+      ...(config.models?.providerAutomationPolicies
+        ? {
+            providerAutomationPolicies: normalizeProviderAutomationPolicies(
+              config.models.providerAutomationPolicies,
+            ),
+          }
+        : {}),
+    },
     research: config.research ?? {},
     providers,
     applications: config.applications ?? {},
@@ -324,6 +343,12 @@ export function providerDependencyFingerprint(params: {
       schemaVersion: CONFIG_STORE_DURABLE_SCHEMA_VERSION,
     }))
     .digest("hex");
+}
+
+export function resolveProviderAutomationPolicies(
+  models: ConfigDomainMap["models"],
+): ProviderAutomationPolicyTable {
+  return normalizeProviderAutomationPolicies(models.providerAutomationPolicies);
 }
 
 export function resolveToolOutputAlertPolicy(

@@ -31,6 +31,7 @@ import { mergeThreadPullRequest } from "./pr-status/thread-pull-request-merge";
 import { localFactoryOwner } from "./factory/factory-local-authority";
 import { createOwnerFactoryBranchReview } from "./factory/factory-branch-review-runtime";
 import { createOwnerFactoryAdmission } from "./factory/factory-admission-runtime";
+import { assertDesktopProviderAutomationAllowed } from "./settings/provider-automation-policy-service";
 import path from "node:path";
 import type { ApprovedLabCheckout } from "./resource-checkouts/pwrsuitelab-checkout-adapter";
 import { createResourceCheckoutToolHandler } from "./agent-tools/pwragent-resource-checkout-agent-tools";
@@ -1045,6 +1046,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           ? run.projectKey.slice("directory:".length)
           : "";
         if (!projectDir) return undefined;
+        assertDesktopProviderAutomationAllowed({
+          provider: "codex",
+          callerOrigin: "factory",
+        });
         const started = await registry.startThread({
           backend: "codex",
           cwd: projectDir,
@@ -1065,6 +1070,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           ? run.projectKey.slice("directory:".length)
           : "";
         if (!projectDir) return undefined;
+        assertDesktopProviderAutomationAllowed({
+          provider: "codex",
+          callerOrigin: "factory",
+        });
         const started = await registry.startThread({
           backend: "codex",
           cwd: projectDir,
@@ -1116,6 +1125,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
           ? run.projectKey.slice("directory:".length)
           : "";
         if (!projectDir) return undefined;
+        assertDesktopProviderAutomationAllowed({
+          provider: "codex",
+          callerOrigin: "factory",
+        });
         const started = await registry.startThread({
           backend: "codex",
           cwd: projectDir,
@@ -1156,6 +1169,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
     factoryAutopilotStewardRef = createFactoryAutopilotSteward(factoryAutopilot.engine, {
       startPinnedReview: async ({ run, scope }) => {
         if (!scope.baseCommitOid) return undefined;
+        assertDesktopProviderAutomationAllowed({
+          provider: "codex",
+          callerOrigin: "factory",
+        });
         const projectDir = run.projectKey.startsWith("directory:")
           ? run.projectKey.slice("directory:".length)
           : "";
@@ -1245,6 +1262,10 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
         return { reviewId: response.turnId || reviewId, threadRef: hostThreadRef };
       },
       dispatchStewardFix: async ({ run, prompt }) => {
+        assertDesktopProviderAutomationAllowed({
+          provider: "codex",
+          callerOrigin: "factory",
+        });
         const projectDir = run.projectKey.startsWith("directory:")
           ? run.projectKey.slice("directory:".length)
           : "";

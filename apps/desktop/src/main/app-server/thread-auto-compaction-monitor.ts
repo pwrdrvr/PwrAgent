@@ -18,6 +18,7 @@ import type {
   AppServerThreadAutoCompactionStatus,
   AppServerThreadMessageOrigin,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import {
   INITIAL_AUTO_COMPACTION_STATE,
   evaluateIdleCompactionWindow,
@@ -782,6 +783,7 @@ export type AutoCompactionRegistry = {
     backend: AppServerBackendKind;
     threadId: string;
     input: { type: "text"; text: string }[];
+    origin?: "automation";
     messageOrigin?: AppServerThreadMessageOrigin;
   }): Promise<{ status: string }>;
   publishLocalEvent(event: AgentEvent): Promise<void>;
@@ -806,17 +808,32 @@ export function createRegistryAutoCompactionMonitor(params: {
     activeTurnId: (identity) => registry.getActiveTurnForThread(identity)?.turnId,
     support: (identity) => registry.autoCompactionSupport(identity),
     steerCompact: async ({ turnId, requestId, ...identity }) => {
+      assertDesktopProviderAutomationAllowed({
+        provider: identity.backend,
+        callerOrigin: "automation",
+      });
       const request = { ...identity, expectedTurnId: turnId, requestId };
       const result = registry.steerAutoCompaction
         ? await registry.steerAutoCompaction({ ...request, messageOrigin: AUTO_COMPACTION_ORIGIN })
         : await registry.steerTurn({ ...request, input: [{ type: "text", text: "/compact" }] }, AUTO_COMPACTION_ORIGIN);
       return result.disposition === "steered" ? "steered" : "deferred";
     },
-    startCompact: (identity) => registry.startAutoCompaction({ ...identity, messageOrigin: AUTO_COMPACTION_ORIGIN }),
+    startCompact: (identity) => {
+      assertDesktopProviderAutomationAllowed({
+        provider: identity.backend,
+        callerOrigin: "automation",
+      });
+      return registry.startAutoCompaction({ ...identity, messageOrigin: AUTO_COMPACTION_ORIGIN });
+    },
     startContinuation: async (identity) => {
+      assertDesktopProviderAutomationAllowed({
+        provider: identity.backend,
+        callerOrigin: "automation",
+      });
       const result = await registry.submitTurnIfIdle({
         ...identity,
         input: [{ type: "text", text: AUTO_COMPACTION_CONTINUATION_TEXT }],
+        origin: "automation",
         messageOrigin: AUTO_COMPACTION_ORIGIN,
       });
       if (result.status !== "started") throw new Error("The thread was busy; its next turn carries the work on.");

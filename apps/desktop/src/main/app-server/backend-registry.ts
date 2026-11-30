@@ -696,6 +696,18 @@ import {
 
 import { getMainLogger } from "../log";
 import {
+  PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+  formatProviderAutomationRestrictionReason,
+  providerAutomationDisplayName,
+  resolveFederatedCallerOrigin,
+  type ProviderInvocationCallerOrigin,
+} from "@pwragent/shared/provider-automation-policy";
+import {
+  assertDesktopProviderAutomationAllowed,
+  evaluateDesktopProviderAutomationPolicy,
+} from "../settings/provider-automation-policy-service";
+import { buildSendMessageRedirectTodoInput } from "./provider-automation-todo-redirect";
+import {
   getDesktopSettingsService,
 } from "../settings/desktop-settings-singleton";
 import {
@@ -3337,11 +3349,23 @@ export class DesktopBackendRegistry {
     request: LocalThreadOrchestrationRequest<"handoff_task">,
     onCreated: (worker: { backend: AppServerBackendKind; threadId: string }) => void,
   ): Promise<PwrAgentThreadOrchestrationResponse> {
-    return await this.handleThreadOrchestrationRequest(request, onCreated);
+    if (this.researchWorkerCheck?.(request.context)) {
+      return threadOrchestrationFailure(
+        "forbidden",
+        "Research workers must ask their coordinator for another assignment; they cannot delegate additional managed workers.",
+      );
+    }
+    return await this.threadWorkspaceService.handoffTaskToThread(
+      request,
+      onCreated,
+      { callerOrigin: "research_worker" },
+    );
   }
 
-  async deliverResearchMessage(request: PwrAgentThreadOrchestrationRequest<"send_message_to_thread">): Promise<PwrAgentThreadOrchestrationResponse> {
-    return await this.handleThreadOrchestrationRequest(request);
+  async deliverResearchMessage(
+    request: PwrAgentThreadOrchestrationRequest<"send_message_to_thread">,
+  ): Promise<PwrAgentThreadOrchestrationResponse> {
+    return await this.sendMessageToThread(request, undefined, "research_worker");
   }
 
   /**
@@ -11110,6 +11134,20 @@ export class DesktopBackendRegistry {
     queueIndex?: number,
   ): Promise<ThreadTurnQueueSubmissionResult> {
     assertOwnerExecutionPolicy(getOwnerHostServices().runtimePolicy, params);
+    if (
+      (params.origin === "automation" && !params.messageOrigin?.operatorApproved)
+      || params.boundedStart !== undefined
+      || params.factoryBuilderIsolation !== undefined
+    ) {
+      const callerOrigin =
+        params.boundedStart !== undefined || params.factoryBuilderIsolation !== undefined
+          ? "factory"
+          : "automation";
+      assertDesktopProviderAutomationAllowed({
+        provider: params.backend,
+        callerOrigin,
+      });
+    }
     await this.assertThreadCodexInferenceAvailable(params);
     await this.assertAgentMessageWithinThreadAccess(params);
     await this.threadModelSettings.assertRequestedThreadModelAvailable(params);
@@ -12233,6 +12271,12 @@ export class DesktopBackendRegistry {
     reviewAutoFixHandoff?: boolean;
   }): Promise<JoinedSubmissionResult> {
     this.assertThreadNotHandingOff(params.backend, params.threadId);
+    if (params.origin === "automation" && !params.messageOrigin?.operatorApproved) {
+      assertDesktopProviderAutomationAllowed({
+        provider: params.backend,
+        callerOrigin: "automation",
+      });
+    }
     const { origin = "manual", joinRunningTurn = false, reviewAutoFixHandoff = false, canAdmit, ...entry } = params;
     const join = joinRunningTurn && isSteerableAgentTraffic(entry.messageOrigin);
     const handoff = reviewAutoFixHandoff && Boolean(entry.messageOrigin?.reviewAutoFix);
@@ -14484,6 +14528,30 @@ export class DesktopBackendRegistry {
         error: { code: PROJECT_PAUSED_ERROR_CODE, message: projectRefusal },
       };
     }
+    if (request.operation === "steer" && request.messageOrigin) {
+      const callerOrigin = resolveFederatedCallerOrigin(request.messageOrigin);
+      const evaluation = evaluateDesktopProviderAutomationPolicy({
+        provider: request.backend,
+        callerOrigin,
+      });
+      if (evaluation.decision === "require_human_dispatch") {
+        const message =
+          evaluation.reason
+          ?? formatProviderAutomationRestrictionReason({
+            provider: request.backend,
+          });
+        return {
+          ok: false,
+          backend: request.backend,
+          threadId: request.threadId,
+          requestId: request.requestId,
+          error: {
+            code: PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+            message,
+          },
+        };
+      }
+    }
     const requestKey = [
       request.backend,
       request.threadId,
@@ -15163,6 +15231,10 @@ export class DesktopBackendRegistry {
     requestId: string;
     messageOrigin: AppServerThreadMessageOrigin;
   }): Promise<SteerTurnResponse> {
+    assertDesktopProviderAutomationAllowed({
+      provider: params.backend,
+      callerOrigin: "automation",
+    });
     let promptText = "/compact";
     if (isAcpBackendId(params.backend)) {
       const commands = await this.resolveAcpThreadAvailableCommands({
@@ -15198,6 +15270,10 @@ export class DesktopBackendRegistry {
     threadId: string;
     messageOrigin: AppServerThreadMessageOrigin;
   }): Promise<{ status: "started"; turnId?: string } | { status: "busy"; ready?: Promise<void> }> {
+    assertDesktopProviderAutomationAllowed({
+      provider: params.backend,
+      callerOrigin: "automation",
+    });
     if (params.backend === "codex") {
       // The holds `submitTurnIfIdle` answers busy for, plus a pending retry:
       // `compactThread` would wake an archived checkout or throw, and a throw
@@ -22950,7 +23026,12 @@ export class DesktopBackendRegistry {
     if (request.operation === "handoff_task") {
       if (this.researchWorkerCheck?.(request.context)) return threadOrchestrationFailure("forbidden", "Research workers must ask their coordinator for another assignment; they cannot delegate additional managed workers.");
       const response = await this.threadWorkspaceService.handoffTaskToThread(request, onCreated);
-      if (response.ok && this.agentCreatedThreadObserver) {
+      if (
+        response.ok
+        && "threadId" in response.data
+        && typeof response.data.threadId === "string"
+        && this.agentCreatedThreadObserver
+      ) {
         const created = response.data as HandoffTaskResult;
         try {
           this.agentCreatedThreadObserver(request.context, {
@@ -23176,6 +23257,7 @@ export class DesktopBackendRegistry {
   private async sendMessageToThread(
     named: PwrAgentThreadOrchestrationRequest<"send_message_to_thread">,
     beforeDelivery?: () => Promise<void>,
+    callerOrigin: ProviderInvocationCallerOrigin = "agent",
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     // Before the paused-project gate, which leaves a peer's thread to its peer.
     const request = this.ownerRelativeRequest(named);
@@ -23214,7 +23296,10 @@ export class DesktopBackendRegistry {
         return threadOrchestrationFailure(accessRefusal.code, accessRefusal.message);
       }
     }
-    return await this.deliverMessageToThread(request, beforeDelivery ? { beforeDelivery } : undefined);
+    return await this.deliverMessageToThread(request, {
+      ...(beforeDelivery ? { beforeDelivery } : {}),
+      callerOrigin,
+    });
   }
 
   /**
@@ -23237,7 +23322,12 @@ export class DesktopBackendRegistry {
   private async deliverMessageToThread(
     named: PwrAgentThreadOrchestrationRequest<"send_message_to_thread">,
     /** Set only by the operator's to-do dispatch, never from tool arguments. */
-    options?: { threadTodo?: { id: string; title?: string }; operatorApproved?: boolean; beforeDelivery?: () => Promise<void> },
+    options?: {
+      threadTodo?: { id: string; title?: string };
+      operatorApproved?: boolean;
+      beforeDelivery?: () => Promise<void>;
+      callerOrigin?: ProviderInvocationCallerOrigin;
+    },
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     const request = this.ownerRelativeRequest(named);
     const backend = request.args.backend;
@@ -23275,6 +23365,7 @@ export class DesktopBackendRegistry {
     }
 
     const correspondenceId = `correspondence:${randomUUID()}`;
+    let correspondenceRecorded = false;
     const source: { backend: AppServerBackendKind; threadId: string; title?: string } = {
       backend: request.context.backend,
       threadId: request.context.threadId,
@@ -23315,16 +23406,42 @@ export class DesktopBackendRegistry {
       }
       // A peer's paused project lets a to-do card's send through.
       if (options?.operatorApproved) messageOrigin.operatorApproved = true;
-      this.correspondenceStore.record({
-        id: correspondenceId,
-        source,
-        destination: { backend, threadId, ...(instanceId ? { instanceId } : {}) },
-        input,
-        createdAt: Date.now(),
-        state: "sending",
-        sourceTurnId: request.context.turnId ?? this.getActiveTurnForThread(source)?.turnId,
-        sourceItemId: request.context.callId,
-      });
+      const recordCorrespondence = (
+        destinationTitle?: string,
+        destinationInstanceId?: string,
+      ): void => {
+        const effectiveInstanceId = destinationInstanceId ?? instanceId;
+        if (correspondenceRecorded) {
+          if (destinationTitle !== undefined || effectiveInstanceId !== undefined) {
+            this.correspondenceStore.update(source, correspondenceId, {
+              state: "sending",
+              destination: {
+                backend,
+                threadId,
+                ...(effectiveInstanceId ? { instanceId: effectiveInstanceId } : {}),
+                ...(destinationTitle !== undefined ? { title: destinationTitle } : {}),
+              },
+            });
+          }
+          return;
+        }
+        correspondenceRecorded = true;
+        this.correspondenceStore.record({
+          id: correspondenceId,
+          source,
+          destination: {
+            backend,
+            threadId,
+            ...(effectiveInstanceId ? { instanceId: effectiveInstanceId } : {}),
+            ...(destinationTitle ? { title: destinationTitle } : {}),
+          },
+          input,
+          createdAt: Date.now(),
+          state: "sending",
+          sourceTurnId: request.context.turnId ?? this.getActiveTurnForThread(source)?.turnId,
+          sourceItemId: request.context.callId,
+        });
+      };
       let targetTitle: string | undefined;
       let targetInstanceId: string | undefined;
       let turn: {
@@ -23376,6 +23493,44 @@ export class DesktopBackendRegistry {
           localResolutionError = error;
         }
       }
+      if (localThread && !options?.operatorApproved) {
+        const effectiveCallerOrigin = options?.callerOrigin ?? "agent";
+        const policy = evaluateDesktopProviderAutomationPolicy({
+          provider: backend,
+          callerOrigin: effectiveCallerOrigin,
+        });
+        if (policy.decision === "require_human_dispatch") {
+          const reason =
+            policy.reason
+            ?? formatProviderAutomationRestrictionReason({ provider: backend });
+          if (effectiveCallerOrigin !== "agent") {
+            backendRegistryLog.warn("blocked automated cross-thread message targeting restricted provider", {
+              backend,
+              callerOrigin: effectiveCallerOrigin,
+              sourceBackend: source.backend,
+              sourceThreadId: source.threadId,
+              targetThreadId: threadId,
+              reason,
+            });
+            return threadOrchestrationFailure(
+              PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+              reason,
+              { backend, threadId },
+            );
+          }
+          return await this.redirectThreadMessageToTodo({
+            operation: "send_message_to_thread",
+            source,
+            target: {
+              backend,
+              threadId,
+              ...(localThread.title ? { title: localThread.title } : {}),
+            },
+            prompt,
+            reason,
+          });
+        }
+      }
       if (options?.beforeDelivery && localThread) {
         await options.beforeDelivery();
       }
@@ -23393,14 +23548,13 @@ export class DesktopBackendRegistry {
         turn = rememberedRemoteTurn;
         targetTitle = rememberedRemoteTurn.title;
         targetInstanceId = rememberedRemoteTurn.instanceId;
+        recordCorrespondence(targetTitle, targetInstanceId);
       } else if (instanceId) {
         throw new Error(`Thread not found: ${threadId}`);
       } else {
         if (localThread) {
           // Publish lifecycle receipts with the resolved title from the outset.
-          this.correspondenceStore.update(source, correspondenceId, {
-            state: "sending", destination: { backend, threadId, title: localThread.title },
-          });
+          recordCorrespondence(localThread.title);
           if (request.args.replaceQueueEntryId) {
             turn = await this.replaceQueuedAgentMessage({
               backend,
@@ -23455,6 +23609,7 @@ export class DesktopBackendRegistry {
           turn = discoveredRemoteTurn;
           targetTitle = discoveredRemoteTurn.title;
           targetInstanceId = discoveredRemoteTurn.instanceId;
+          recordCorrespondence(targetTitle, targetInstanceId);
         } else {
           if (localResolutionError) {
             throw localResolutionError;
@@ -23529,6 +23684,38 @@ export class DesktopBackendRegistry {
       };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      if (
+        error instanceof PwrAgentFederatedThreadMessageError
+        && error.code === PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE
+        && !options?.operatorApproved
+      ) {
+        const effectiveCallerOrigin = options?.callerOrigin ?? "agent";
+        if (effectiveCallerOrigin === "agent") {
+          return await this.redirectThreadMessageToTodo({
+            operation: "send_message_to_thread",
+            source,
+            target: {
+              backend,
+              threadId,
+              ...(error.targetMeta?.instanceId ?? instanceId
+                ? { instanceId: error.targetMeta?.instanceId ?? instanceId }
+                : {}),
+              ...(error.targetMeta?.instanceLabel
+                ? { instanceLabel: error.targetMeta.instanceLabel }
+                : {}),
+              ...(error.targetMeta?.title
+                ? { title: error.targetMeta.title }
+                : {}),
+            },
+            prompt,
+            reason: message,
+          });
+        }
+      } else if (correspondenceRecorded) {
+        this.correspondenceStore.update(source, correspondenceId, {
+          state: "failed",
+        });
+      }
       return threadOrchestrationFailure(
         // A peer's paused project refuses through its startTurn error text.
         isProjectPausedThreadMessageRefusal(message)
@@ -23649,6 +23836,25 @@ export class DesktopBackendRegistry {
     });
     if (!delivered.ok) {
       return delivered;
+    }
+    if ("redirectedToTodo" in delivered.data && delivered.data.redirectedToTodo) {
+      const resolvedInstanceId =
+        ("instanceId" in delivered.data ? delivered.data.instanceId : undefined)
+        ?? request.args.instanceId;
+      return {
+        ok: true,
+        data: {
+          redirectedToTodo: true,
+          disposition: "redirected_to_todo",
+          backend: delivered.data.backend,
+          threadId: request.args.threadId,
+          ...(resolvedInstanceId ? { instanceId: resolvedInstanceId } : {}),
+          requestId: request.args.requestId,
+          reason: delivered.data.reason,
+          message: delivered.data.message,
+          todo: delivered.data.todo,
+        },
+      };
     }
     if (!("threadUrl" in delivered.data) || !("settings" in delivered.data)) {
       return threadOrchestrationFailure(
@@ -23792,6 +23998,32 @@ export class DesktopBackendRegistry {
         );
       } else {
         if (localThread) {
+          if (request.operation === "steer_thread") {
+            const policy = evaluateDesktopProviderAutomationPolicy({
+              provider: backend,
+              callerOrigin: "agent",
+            });
+            if (policy.decision === "require_human_dispatch") {
+              const reason =
+                policy.reason
+                ?? formatProviderAutomationRestrictionReason({ provider: backend });
+              return await this.redirectThreadMessageToTodo({
+                operation: "steer_thread",
+                source: {
+                  backend: request.context.backend,
+                  threadId: request.context.threadId,
+                },
+                target: {
+                  backend,
+                  threadId,
+                  ...(localThread.title ? { title: localThread.title } : {}),
+                },
+                prompt: request.args.prompt,
+                reason,
+                requestId: request.args.requestId,
+              });
+            }
+          }
           const backendSummary = (
             await this.listBackends({ includeUnavailable: true })
           ).backends.find((candidate) => candidate.kind === backend);
@@ -23896,6 +24128,35 @@ export class DesktopBackendRegistry {
           };
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      if (
+        request.operation === "steer_thread"
+        && error instanceof PwrAgentFederatedThreadMessageError
+        && error.code === PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE
+      ) {
+        return await this.redirectThreadMessageToTodo({
+          operation: "steer_thread",
+          source: {
+            backend: request.context.backend,
+            threadId: request.context.threadId,
+          },
+          target: {
+            backend,
+            threadId,
+            ...(error.targetMeta?.instanceId ?? instanceId
+              ? { instanceId: error.targetMeta?.instanceId ?? instanceId }
+              : {}),
+            ...(error.targetMeta?.instanceLabel
+              ? { instanceLabel: error.targetMeta.instanceLabel }
+              : {}),
+            ...(error.targetMeta?.title
+              ? { title: error.targetMeta.title }
+              : {}),
+          },
+          prompt: request.args.prompt,
+          reason: message,
+          requestId: request.args.requestId,
+        });
+      }
       return threadOrchestrationFailure(
         error instanceof PwrAgentFederatedThreadMessageError
           ? error.code
@@ -23914,6 +24175,103 @@ export class DesktopBackendRegistry {
         },
       );
     }
+  }
+
+  private async redirectThreadMessageToTodo(params: {
+    operation: "send_message_to_thread" | "steer_thread";
+    source: { backend: AppServerBackendKind; threadId: string };
+    target: {
+      backend: AppServerBackendKind;
+      threadId: string;
+      instanceId?: string;
+      instanceLabel?: string;
+      title?: string;
+    };
+    prompt: string;
+    reason: string;
+    requestId?: string;
+  }): Promise<PwrAgentThreadOrchestrationResponse> {
+    if (!this.threadTodoHandler) {
+      return threadOrchestrationFailure(
+        PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+        `${params.reason} Direct operator confirmation is required; create a send_message to-do card or choose an unrestricted provider.`,
+        {
+          backend: params.target.backend,
+          threadId: params.target.threadId,
+          ...(params.target.instanceId ? { instanceId: params.target.instanceId } : {}),
+        },
+      );
+    }
+    const input = buildSendMessageRedirectTodoInput({
+      operation: params.operation,
+      target: params.target,
+      prompt: params.prompt,
+      reason: params.reason,
+    });
+    let created: Awaited<ReturnType<typeof this.threadTodoHandler.add>>;
+    try {
+      created = await this.threadTodoHandler.add(params.source, input);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return threadOrchestrationFailure(
+        PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+        `${params.reason} Could not create a send_message to-do card automatically (${detail}).`,
+        {
+          backend: params.target.backend,
+          threadId: params.target.threadId,
+          ...(params.target.instanceId ? { instanceId: params.target.instanceId } : {}),
+        },
+      );
+    }
+    const providerLabel = providerAutomationDisplayName(params.target.backend);
+    backendRegistryLog.info("redirected cross-thread agent message to send_message to-do card", {
+      operation: params.operation,
+      backend: params.target.backend,
+      targetThreadId: params.target.threadId,
+      ...(params.target.instanceId ? { targetInstanceId: params.target.instanceId } : {}),
+      sourceBackend: params.source.backend,
+      sourceThreadId: params.source.threadId,
+      todoId: created.todo.id,
+      todoTitle: created.todo.title,
+    });
+    const message = `${providerLabel} (${params.target.backend}) requires direct operator dispatch, so PwrAgent did not deliver this message automatically. Created send_message to-do card "${created.todo.title}" (id: ${created.todo.id}) on this thread for the operator to send in Desktop or Messaging.`;
+    if (params.operation === "steer_thread") {
+      return {
+        ok: true,
+        data: {
+          redirectedToTodo: true,
+          disposition: "redirected_to_todo",
+          backend: params.target.backend,
+          threadId: params.target.threadId,
+          ...(params.target.instanceId ? { instanceId: params.target.instanceId } : {}),
+          requestId: params.requestId ?? "",
+          reason: params.reason,
+          message,
+          todo: {
+            id: created.todo.id,
+            title: created.todo.title,
+            actionType: "send_message",
+          },
+        },
+      };
+    }
+    return {
+      ok: true,
+      data: {
+        redirectedToTodo: true,
+        disposition: "redirected_to_todo",
+        backend: params.target.backend,
+        threadId: params.target.threadId,
+        ...(params.target.instanceId ? { instanceId: params.target.instanceId } : {}),
+        reason: params.reason,
+        message,
+        todo: {
+          id: created.todo.id,
+          title: created.todo.title,
+          actionType: "send_message",
+        },
+      },
+    };
   }
 
   readonly ownerContentSearch = new OwnerContentSearch(async (request, signal) => {

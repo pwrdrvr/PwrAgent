@@ -31,6 +31,7 @@ export type ImportInstanceThreadRequest = {
   handoffId: string;
   file: FilePushResult;
   targetRepositoryPath?: string;
+  automatedInitiator?: boolean;
 };
 
 type HandoffBackend = {
@@ -126,6 +127,7 @@ export class ThreadInstanceHandoffService {
         }
         const prepared = await this.options.prepareTarget(request.targetInstanceId, {
           ...(git ? { git, repository: request.targetRepositoryPath } : {}),
+          ...(request.automatedInitiator ? { automatedInitiator: true } : {}),
         });
         signal?.throwIfAborted();
         if (prepared?.version !== 2 || typeof prepared.platform !== "string"
@@ -152,7 +154,10 @@ export class ThreadInstanceHandoffService {
         signal?.throwIfAborted();
         progress("import");
         const destination = await this.options.remoteImport(request.targetInstanceId, {
-          handoffId, file, ...(request.targetRepositoryPath ? { targetRepositoryPath: request.targetRepositoryPath } : {}),
+          handoffId,
+          file,
+          ...(request.targetRepositoryPath ? { targetRepositoryPath: request.targetRepositoryPath } : {}),
+          ...(request.automatedInitiator ? { automatedInitiator: true } : {}),
         });
         if (destination.handoffId !== handoffId || destination.sourceThreadId !== request.sourceThreadId
           || destination.instanceId !== request.targetInstanceId || !destination.threadId) {

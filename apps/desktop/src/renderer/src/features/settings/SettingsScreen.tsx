@@ -1821,6 +1821,11 @@ function SettingsSectionBody(props: {
       onSaveAutoCompaction={async (autoCompaction) => {
         return await props.settings.writeConfig({ models: { autoCompaction } });
       }}
+      onSaveProviderAutomationPolicies={async (providerAutomationPolicies) => {
+        return await props.settings.writeConfig({
+          models: { providerAutomationPolicies },
+        });
+      }}
       onSaveUsageAccountGroups={async (usageAccountGroups) => {
         return await props.settings.writeConfig({ models: { usageAccountGroups } });
       }}

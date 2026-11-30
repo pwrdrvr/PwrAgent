@@ -4,6 +4,14 @@ import type { RegistryHostPorts } from "./registry-host-ports";
 import type { RegistryContext, RegistryHost } from "./registry-context";
 import type { ThreadArchiveCoordinator } from "./thread-archive-coordinator";
 import { ThreadTurnStartLifecycle } from "@pwragent/owner-core/thread-turn-start-lifecycle";
+import {
+  PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+  formatProviderAutomationRestrictionReason,
+  providerAutomationDisplayName,
+  type ProviderInvocationCallerOrigin,
+} from "@pwragent/shared/provider-automation-policy";
+import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";
+import { buildHandoffTaskRedirectTodoInput } from "./provider-automation-todo-redirect";
 import { checkAgentAccessRequest } from "../agent-tools/agent-access-ceiling";
 import { resolveModelOptionReference } from "@pwragent/shared/codex-model-providers";
 import {
@@ -206,6 +214,7 @@ export interface ThreadWorkspaceServiceHost extends Pick<RegistryHostPorts,
   readonly pendingStartedThreads: ReadonlyMap<string, AppServerThreadSummary>;
   readonly threadInfoStore: ThreadInfoStore;
   readonly threadDependencyToolHandler?: RegistryHandlers["threadDependencyToolHandler"];
+  readonly threadTodoHandler?: RegistryHandlers["threadTodoHandler"];
   readonly threadStarts: ThreadTurnStartLifecycle;
   readonly threadTurnQueue: ThreadTurnQueue;
   readonly worktreeArchiveService: WorktreeArchiveService;
@@ -2253,10 +2262,11 @@ export class ThreadWorkspaceService {
   async handoffTaskToThread(
     request: LocalThreadOrchestrationRequest<"handoff_task">,
     onCreated?: (worker: { backend: AppServerBackendKind; threadId: string }) => void,
+    options?: { callerOrigin?: ProviderInvocationCallerOrigin },
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     const callId = request.context.callId?.trim();
     if (!callId || !this.host().isLiveDynamicToolCall(request.context.backend, request.context)) {
-      return await this.performHandoffTaskToThread(request, onCreated);
+      return await this.performHandoffTaskToThread(request, onCreated, options);
     }
     const handoffId = [
       "handoff",
@@ -2282,7 +2292,7 @@ export class ThreadWorkspaceService {
     // Admit the call before the first await in the handoff path. The backend
     // can deliver the same dynamic tool call twice while workspace setup is
     // still running; both deliveries must await one child creation.
-    const promise = this.performHandoffTaskToThread(request, onCreated);
+    const promise = this.performHandoffTaskToThread(request, onCreated, options);
     this.host().acceptedHandoffTaskRequests.set(handoffId, { promise, signature });
     return await promise;
   }
@@ -2308,9 +2318,94 @@ export class ThreadWorkspaceService {
     return buildProjectPausedThreadMessageRefusal({ projectLabel: target.label });
   }
 
+  private async redirectHandoffTaskToTodo(params: {
+    request: LocalThreadOrchestrationRequest<"handoff_task">;
+    targetBackend: AppServerBackendKind;
+    resolvedTitle: string;
+    model?: string;
+    reasoningEffort?: string;
+    executionMode?: ThreadExecutionMode;
+    continueAfter?: InitialThreadContinueAfter;
+    reason: string;
+  }): Promise<PwrAgentThreadOrchestrationResponse> {
+    const todoHandler = this.host().threadTodoHandler;
+    if (!todoHandler) {
+      return threadOrchestrationFailure(
+        PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+        `${params.reason} Direct operator dispatch is required; create a start_thread to-do card or choose an unrestricted provider.`,
+        { backend: params.targetBackend },
+      );
+    }
+    const sourceContext = {
+      backend: params.request.context.backend,
+      threadId: params.request.context.threadId,
+    };
+    const buildInput = (overrides?: { crossProject?: boolean; includeProject?: boolean }) =>
+      buildHandoffTaskRedirectTodoInput({
+        args: params.request.args,
+        targetBackend: params.targetBackend,
+        resolvedTitle: params.resolvedTitle,
+        model: params.model,
+        reasoningEffort: params.reasoningEffort,
+        executionMode: params.executionMode,
+        continueAfter: params.continueAfter,
+        reason: params.reason,
+        ...overrides,
+      });
+    let created: Awaited<ReturnType<typeof todoHandler.add>>;
+    try {
+      created = await todoHandler.add(sourceContext, buildInput());
+    } catch {
+      try {
+        created = await todoHandler.add(
+          sourceContext,
+          buildInput({ crossProject: true }),
+        );
+      } catch {
+        try {
+          created = await todoHandler.add(
+            sourceContext,
+            buildInput({ crossProject: true, includeProject: false }),
+          );
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error);
+          return threadOrchestrationFailure(
+            PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+            `${params.reason} Could not create a redirect to-do card automatically (${detail}).`,
+            { backend: params.targetBackend },
+          );
+        }
+      }
+    }
+    const providerLabel = providerAutomationDisplayName(params.targetBackend);
+    backendRegistryLog.info("redirected agent handoff_task to start_thread to-do card", {
+      backend: params.targetBackend,
+      sourceBackend: sourceContext.backend,
+      sourceThreadId: sourceContext.threadId,
+      todoId: created.todo.id,
+      todoTitle: created.todo.title,
+    });
+    return {
+      ok: true,
+      data: {
+        redirectedToTodo: true,
+        disposition: "redirected_to_todo",
+        backend: params.targetBackend,
+        reason: params.reason,
+        message: `${providerLabel} (${params.targetBackend}) requires direct operator dispatch, so PwrAgent did not launch a child thread automatically. Created start_thread to-do card "${created.todo.title}" (id: ${created.todo.id}) on this thread for the operator to dispatch in Desktop or Messaging.`,
+        todo: {
+          id: created.todo.id,
+          title: created.todo.title,
+          actionType: "start_thread",
+        },
+      },
+    };
+  }
+
   private async performHandoffTaskToThread(
     request: LocalThreadOrchestrationRequest<"handoff_task">,
     onCreated?: (worker: { backend: AppServerBackendKind; threadId: string }) => void,
+    options?: { callerOrigin?: ProviderInvocationCallerOrigin },
   ): Promise<PwrAgentThreadOrchestrationResponse> {
     const sourceBackend = request.context.backend;
     const sourceThreadId = request.context.threadId;
@@ -2460,6 +2555,40 @@ export class ThreadWorkspaceService {
       request.args.title?.trim() ||
       shortenDerivedThreadTitle(task) ||
       "Delegated task";
+    const callerOrigin = options?.callerOrigin ?? "agent";
+    const automationPolicy = evaluateDesktopProviderAutomationPolicy({
+      provider: backend,
+      callerOrigin,
+    });
+    if (automationPolicy.decision === "require_human_dispatch") {
+      const reason =
+        automationPolicy.reason
+        ?? formatProviderAutomationRestrictionReason({ provider: backend });
+      if (callerOrigin !== "agent") {
+        backendRegistryLog.warn("blocked automated handoff targeting restricted provider", {
+          backend,
+          callerOrigin,
+          sourceBackend,
+          sourceThreadId,
+          reason,
+        });
+        return threadOrchestrationFailure(
+          PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+          reason,
+          { backend, callerOrigin },
+        );
+      }
+      return await this.redirectHandoffTaskToTodo({
+        request,
+        targetBackend: backend,
+        resolvedTitle: title,
+        model: handoffModelSettings.model,
+        reasoningEffort: handoffModelSettings.reasoningEffort,
+        executionMode: request.args.executionMode,
+        continueAfter: parsedContinueAfter,
+        reason,
+      });
+    }
     const handoffStartedAt = request.context.now ?? Date.now();
     const handoffId = [
       "handoff",

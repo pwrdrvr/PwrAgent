@@ -75,6 +75,11 @@ import {
   type DesktopHelperModelSettings,
   type DesktopTaskMonitorModelChoice,
 } from "@pwragent/shared/helper-models";
+import { formatProviderAutomationRestrictionReason } from "@pwragent/shared/provider-automation-policy";
+import {
+  assertDesktopProviderAutomationAllowed,
+  evaluateDesktopProviderAutomationPolicy,
+} from "../settings/provider-automation-policy-service";
 import { threadLockRefusalMessage } from "@pwragent/shared/thread-lock";
 import { type ProjectHeldWakeupSource } from "@pwragent/shared/project-forge-automation";
 import {
@@ -3209,6 +3214,26 @@ export class SubAgentMonitorService {
         `Task monitor delegation could not select a runtime model: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
+    const monitorPolicy = evaluateDesktopProviderAutomationPolicy({
+      provider: monitorBackend,
+      callerOrigin: "subagent",
+    });
+    if (monitorPolicy.decision === "require_human_dispatch") {
+      const reason =
+        monitorPolicy.reason
+        ?? formatProviderAutomationRestrictionReason({ provider: monitorBackend });
+      backendRegistryLog.warn("blocked task monitor delegation targeting restricted provider", {
+        monitorBackend,
+        parentBackend: context.backend,
+        parentThreadId,
+        reason,
+      });
+      return taskMonitorFailure(
+        "create_monitor_delegation",
+        "forbidden",
+        `${reason} Choose an unrestricted provider in Settings → Task monitors or raise a to-do card for the operator instead.`,
+      );
+    }
     const startupTimeoutSeconds = DEFAULT_TASK_MONITOR_STARTUP_TIMEOUT_SECONDS;
     const parentAgentGuidance = buildMonitorParentAgentGuidance({
       pollIntervalSeconds,
@@ -3812,6 +3837,10 @@ export class SubAgentMonitorService {
     threadId: string;
     turnId: string;
   }> {
+    assertDesktopProviderAutomationAllowed({
+      provider: params.monitorBackend,
+      callerOrigin: "subagent",
+    });
     const sourceOverlay = await this.context.stores.threads.getThreadOverlayState({
       backend: params.context.backend,
       threadId: params.context.threadId,
@@ -4572,6 +4601,24 @@ export class SubAgentMonitorService {
     terminalStatus: "completed" | "failed" | "cancelled";
   }): Promise<void> {
     const { record } = params;
+    const recoveryPolicy = evaluateDesktopProviderAutomationPolicy({
+      provider: record.backend,
+      callerOrigin: "subagent",
+    });
+    if (recoveryPolicy.decision === "require_human_dispatch") {
+      backendRegistryLog.warn("blocked task monitor recovery turn targeting restricted provider", {
+        monitorBackend: record.backend,
+        monitorId: record.monitorId,
+        parentThreadId: record.parentThreadId,
+        reason: recoveryPolicy.reason,
+      });
+      await this.synthesizeTaskMonitorFallbackCompletion({
+        record,
+        reason: "provider_automation_restricted",
+        terminalStatus: params.terminalStatus,
+      });
+      return;
+    }
     if (!record.monitorThreadId) {
       await this.synthesizeTaskMonitorFallbackCompletion({
         record,

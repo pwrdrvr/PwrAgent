@@ -4,8 +4,16 @@ import type {
   DesktopSettingsSnapshot,
   DesktopSettingsValue,
 } from "@pwragent/shared/contracts/settings";
+import type {
+  DesktopProviderAutomationStatus,
+  ProviderAutomationPolicyTable,
+} from "@pwragent/shared/provider-automation-policy";
 import type { DesktopApi } from "../../lib/desktop-api";
 import { BACKEND_SUMMARIES_REFRESH_EVENT } from "../../lib/useBackendSummaries";
+import {
+  ProviderAutomationPolicySettings,
+  type ProviderAutomationPolicyExtensionRenderer,
+} from "./ProviderAutomationPolicySettings";
 import {
   SettingsField,
   SettingsSection,
@@ -72,6 +80,12 @@ export function AcpAgentsSettings(props: {
   onCliPathChange?: (registryId: string, cliPath: string) => Promise<boolean>;
   /** Persist a per-agent enabled flag (off = hidden from the model picker). */
   onEnabledChange?: (registryId: string, enabled: boolean) => Promise<void>;
+  /** Persist the per-provider automated invocation policy table. */
+  onSaveProviderAutomationPolicies?: (
+    policies: ProviderAutomationPolicyTable,
+  ) => Promise<boolean>;
+  /** Optional provider-specific automation policy extension slot (used by PWR-271). */
+  renderAutomationPolicyExtension?: ProviderAutomationPolicyExtensionRenderer;
   /** The focused screen's other sections, shown between the Setup
    *  checklist and the agent's runtime details. Only with `only`. */
   children?: ReactNode;
@@ -221,6 +235,14 @@ export function AcpAgentsSettings(props: {
                 : undefined
             }
             onEnabledChange={props.onEnabledChange}
+            providerAutomationPolicies={
+              props.snapshot?.models?.providerAutomationPolicies ?? {}
+            }
+            providerAutomationStatus={
+              props.snapshot?.models?.providerAutomationStatus?.[entry.backendId]
+            }
+            onSaveProviderAutomationPolicies={props.onSaveProviderAutomationPolicies}
+            renderAutomationPolicyExtension={props.renderAutomationPolicyExtension}
             onSetupChanged={() => {
               void refresh(false);
               window.dispatchEvent(new Event(BACKEND_SUMMARIES_REFRESH_EVENT));
@@ -350,6 +372,12 @@ function AcpAgentSection(props: {
     cliPath: string,
   ) => Promise<AcpCliPathUpdateResult>;
   onEnabledChange?: (registryId: string, enabled: boolean) => Promise<void>;
+  providerAutomationPolicies?: ProviderAutomationPolicyTable;
+  providerAutomationStatus?: DesktopProviderAutomationStatus;
+  onSaveProviderAutomationPolicies?: (
+    policies: ProviderAutomationPolicyTable,
+  ) => Promise<boolean>;
+  renderAutomationPolicyExtension?: ProviderAutomationPolicyExtensionRenderer;
   onSetupChanged: () => void;
 }) {
   const { entry, enabled } = props;
@@ -469,6 +497,19 @@ function AcpAgentSection(props: {
               return props.onEnabledChange?.(entry.registryId, next)
                 ?? Promise.resolve();
             }}
+          />
+        ) : null}
+
+        {props.onSaveProviderAutomationPolicies ? (
+          <ProviderAutomationPolicySettings
+            variant="field"
+            backendId={entry.backendId}
+            providerLabel={entry.name}
+            policies={props.providerAutomationPolicies ?? {}}
+            status={props.providerAutomationStatus}
+            saving={props.saving}
+            onSave={props.onSaveProviderAutomationPolicies}
+            renderProviderExtension={props.renderAutomationPolicyExtension}
           />
         ) : null}
 

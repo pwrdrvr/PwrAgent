@@ -1,4 +1,5 @@
 import { getResourceCheckoutService } from "../resource-checkouts/checkout-runtime";
+import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";
 import { navigationPathIdentity } from "@pwragent/shared/directory-navigation";
 import type { AgentMemoryRequest, AgentMemoryResult } from "@pwragent/shared/contracts/agent-memory";
 import { DesktopDirectoryGitStatus } from "./desktop-directory-git-status";
@@ -9827,6 +9828,15 @@ class DesktopAppServerService {
         handsOff: (identity, pr) => {
           const match = this.prHandsOff(identity, pr);
           return match ? describeHandsOffMatch(match) : undefined;
+        },
+        providerAutomationBlockedReason: (backend) => {
+          const policy = evaluateDesktopProviderAutomationPolicy({
+            provider: backend,
+            callerOrigin: "pr_auto_dispatch",
+          });
+          return policy.decision === "require_human_dispatch"
+            ? (policy.reason ?? `${backend} requires direct operator dispatch.`)
+            : undefined;
         },
         refreshPendingPrs: async (pending) =>
           await this.refreshPendingPrAutoDispatches(pending),

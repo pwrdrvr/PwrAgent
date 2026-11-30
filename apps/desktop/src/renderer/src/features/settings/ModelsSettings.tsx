@@ -86,6 +86,11 @@ import { HelperModelSettings } from "./HelperModelSettings";
 import { TaskMonitorModelSettings } from "./TaskMonitorModelSettings";
 import { AutoCompactionSettings } from "./AutoCompactionSettings";
 import type { DesktopAutoCompactionRule } from "@pwragent/shared/auto-compaction";
+import type { ProviderAutomationPolicyTable } from "@pwragent/shared/provider-automation-policy";
+import {
+  ProviderAutomationPolicySettings,
+  type ProviderAutomationPolicyExtensionRenderer,
+} from "./ProviderAutomationPolicySettings";
 import { UsageAccountSettings } from "./UsageAccountSettings";
 import { CodexModelProvidersSettings } from "./CodexModelProvidersSettings";
 import {
@@ -222,6 +227,12 @@ export function ModelsSettings(props: {
   onSaveUsageAccountGroups?: (groups: Record<string, string>) => Promise<unknown>;
   /** Persist a provider screen's Auto-compaction rules (every saved rule). */
   onSaveAutoCompaction?: (rules: DesktopAutoCompactionRule[]) => Promise<boolean>;
+  /** Persist the per-provider automated invocation policy table. */
+  onSaveProviderAutomationPolicies?: (
+    policies: ProviderAutomationPolicyTable,
+  ) => Promise<boolean>;
+  /** Optional provider-specific automation policy extension slot (used by PWR-271). */
+  renderAutomationPolicyExtension?: ProviderAutomationPolicyExtensionRenderer;
   onSaveCodexFastAllowed: (allowed: boolean) => Promise<boolean>;
   /** Persist Settings → Codex → Model providers. */
   onSaveCodexModelProviders?: (providers: CodexModelProviderSettings[]) => Promise<boolean>;
@@ -903,6 +914,17 @@ export function ModelsSettings(props: {
             onSave={props.onSaveAutoCompaction}
           />
         ) : null}
+        {props.onSaveProviderAutomationPolicies ? (
+          <ProviderAutomationPolicySettings
+            backendId="claude"
+            providerLabel="Claude"
+            policies={props.snapshot.models.providerAutomationPolicies ?? {}}
+            status={props.snapshot.models.providerAutomationStatus?.claude}
+            saving={props.saving}
+            onSave={props.onSaveProviderAutomationPolicies}
+            renderProviderExtension={props.renderAutomationPolicyExtension}
+          />
+        ) : null}
         <ClaudeSettings
           backend={claude}
           desktopApi={props.desktopApi}
@@ -961,6 +983,17 @@ export function ModelsSettings(props: {
             saved={props.snapshot.models.autoCompaction ?? []}
             saving={props.saving}
             onSave={props.onSaveAutoCompaction}
+          />
+        ) : null}
+        {props.onSaveProviderAutomationPolicies ? (
+          <ProviderAutomationPolicySettings
+            backendId="codex"
+            providerLabel="Codex"
+            policies={props.snapshot.models.providerAutomationPolicies ?? {}}
+            status={props.snapshot.models.providerAutomationStatus?.codex}
+            saving={props.saving}
+            onSave={props.onSaveProviderAutomationPolicies}
+            renderProviderExtension={props.renderAutomationPolicyExtension}
           />
         ) : null}
         {props.onSaveCodexModelProviders ? (
@@ -1025,6 +1058,8 @@ export function ModelsSettings(props: {
           only={props.focus}
           saving={props.saving}
           snapshot={props.snapshot}
+          onSaveProviderAutomationPolicies={props.onSaveProviderAutomationPolicies}
+          renderAutomationPolicyExtension={props.renderAutomationPolicyExtension}
           onCliPathChange={props.onAcpCliPathChange}
           onEnabledChange={props.onAcpEnabledChange}
         >

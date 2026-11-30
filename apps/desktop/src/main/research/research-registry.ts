@@ -29,7 +29,14 @@ export function createResearchRegistryPorts(registry: DesktopBackendRegistry): P
       });
       if (refused) throw refused;
       if (!response.ok) {
-        if (["invalid_arguments", "forbidden", "unsupported_backend", "unsupported_workspace", "unsupported_capability", "requires_confirmation", "ambiguous_workspace", "project_paused"].includes(response.error.code)) throw new ResearchAdmissionRefused(response.error.message);
+        if (response.error.code === "provider_automation_restricted") {
+          mainLog.warn("blocked research worker launch targeting restricted provider", {
+            backend: context.backend,
+            threadId: context.threadId,
+            reason: response.error.message,
+          });
+        }
+        if (["invalid_arguments", "forbidden", "unsupported_backend", "unsupported_workspace", "unsupported_capability", "requires_confirmation", "ambiguous_workspace", "project_paused", "provider_automation_restricted"].includes(response.error.code)) throw new ResearchAdmissionRefused(response.error.message);
         throw new Error(response.error.message);
       }
       const result = response.data as HandoffTaskResult;
