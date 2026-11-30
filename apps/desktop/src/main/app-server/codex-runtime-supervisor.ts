@@ -144,6 +144,12 @@ export interface CodexRuntimeSupervisorHost extends Pick<RegistryHostPorts,
 }
 
 type PendingCodexTurnResponse = {
+  readonly admittedTurnSequence: number;
+  startedTurnId?: string | null;
+  earlyTerminals?: CodexEarlyTerminals;
+};
+
+type CodexEarlyTerminals = {
   readonly terminalIds: Set<string>;
   readonly acceptedTurnId: PromiseWithResolvers<string | undefined>;
 };
@@ -155,8 +161,7 @@ type CodexOperationTerminal = {
 
 /** Codex process restarts, invalid-ID recovery and background process lifecycle. */
 export class CodexRuntimeSupervisor {
-  // A null entry awaits a response and has yet to observe a terminal.
-  private readonly pendingCodexTurnResponses = new WeakMap<object, PendingCodexTurnResponse | null>();
+  private readonly pendingCodexTurnResponses = new WeakMap<object, PendingCodexTurnResponse>();
   private readonly context: RegistryContext;
   private readonly host: RegistryHost<CodexRuntimeSupervisorHost>;
   private readonly threadArchiveCoordinator: ThreadArchiveCoordinator;
@@ -669,9 +674,24 @@ export class CodexRuntimeSupervisor {
     return await client.listHooks(request?.cwds?.length ? { cwds: request.cwds } : undefined);
   }
 
-  beginCodexTurnResponse(candidate: CodexRetryableTurnStart): void {
+  beginCodexTurnResponse(candidate: CodexRetryableTurnStart, admittedTurnSequence: number): void {
     this.context.turnState.assignRetry(candidate.params.threadId, candidate);
-    this.pendingCodexTurnResponses.set(candidate, null);
+    this.pendingCodexTurnResponses.set(candidate, { admittedTurnSequence });
+  }
+
+  observeCodexTurnStarted(threadId: string, turnId: string, firstObservedSequence: number | undefined): void {
+    const candidate = this.context.turnState.retryOperation(threadId);
+    const response = candidate && this.pendingCodexTurnResponses.get(candidate.owner);
+    if (!response || (firstObservedSequence !== undefined && firstObservedSequence <= response.admittedTurnSequence)) return;
+    // Keep the provider's identity until the RPC responds, even if terminal
+    // delivery retires its active registration first. Ambiguous starts cannot
+    // supply an identity for a placeholder response.
+    if (response.startedTurnId === undefined) response.startedTurnId = turnId;
+    else if (response.startedTurnId !== turnId) response.startedTurnId = null;
+  }
+
+  codexTurnIdObservedDuringStart(candidate: CodexRetryableTurnStart): string | undefined {
+    return this.pendingCodexTurnResponses.get(candidate)?.startedTurnId ?? undefined;
   }
 
   observeCodexOperationTerminal(
@@ -680,18 +700,15 @@ export class CodexRuntimeSupervisor {
   ): CodexOperationTerminal | undefined {
     const candidate = this.context.turnState.retryOperation(threadId);
     if (!candidate || candidate.terminalObserved) return undefined;
-    let response = this.pendingCodexTurnResponses.get(candidate.owner);
-    if (response !== undefined) {
+    const response = this.pendingCodexTurnResponses.get(candidate.owner);
+    if (response) {
       if (!turnId) return undefined;
       // A previous turn can repeat its terminal while a new start is pending.
-      // Only the accepted response can identify which terminal belongs to it.
-      if (!response) {
-        response = { terminalIds: new Set(), acceptedTurnId: Promise.withResolvers() };
-        this.pendingCodexTurnResponses.set(candidate.owner, response);
-      }
-      if (response.terminalIds.has(turnId)) return undefined;
-      response.terminalIds.add(turnId);
-      return { candidate, acceptedTurnId: response.acceptedTurnId.promise };
+      // Settlement must wait until the accepted turn is identified.
+      const earlyTerminals = response.earlyTerminals ??= { terminalIds: new Set(), acceptedTurnId: Promise.withResolvers() };
+      if (earlyTerminals.terminalIds.has(turnId)) return undefined;
+      earlyTerminals.terminalIds.add(turnId);
+      return { candidate, acceptedTurnId: earlyTerminals.acceptedTurnId.promise };
     }
     if (turnId && candidate.turnId && !candidate.turnId.startsWith("pending:") && candidate.turnId !== turnId) return undefined;
 
@@ -703,23 +720,23 @@ export class CodexRuntimeSupervisor {
   hasObservedCodexTurnTerminal(candidate: CodexRetryableTurnStart, turnId: string): boolean {
     const receipt = this.context.turnState.retryReceipt(candidate);
     return (receipt.turnId === turnId && receipt.terminalObserved === true)
-      || this.pendingCodexTurnResponses.get(candidate)?.terminalIds.has(turnId) === true;
+      || this.pendingCodexTurnResponses.get(candidate)?.earlyTerminals?.terminalIds.has(turnId) === true;
   }
 
   bindCodexTurnResponse(candidate: CodexRetryableTurnStart, turnId: string): void {
-    const response = this.pendingCodexTurnResponses.get(candidate);
+    const earlyTerminals = this.pendingCodexTurnResponses.get(candidate)?.earlyTerminals;
     this.context.turnState.updateRetry(candidate, {
       turnId,
-      ...(response?.terminalIds.has(turnId) ? { terminalObserved: true } : {}),
+      ...(earlyTerminals?.terminalIds.has(turnId) ? { terminalObserved: true } : {}),
     });
     this.pendingCodexTurnResponses.delete(candidate);
-    response?.acceptedTurnId.resolve(turnId);
+    earlyTerminals?.acceptedTurnId.resolve(turnId);
   }
 
   discardCodexTurnResponse(candidate: CodexRetryableTurnStart): void {
-    const response = this.pendingCodexTurnResponses.get(candidate);
+    const earlyTerminals = this.pendingCodexTurnResponses.get(candidate)?.earlyTerminals;
     this.pendingCodexTurnResponses.delete(candidate);
-    response?.acceptedTurnId.resolve(undefined);
+    earlyTerminals?.acceptedTurnId.resolve(undefined);
   }
 
   async handleCodexTurnTerminalForInvalidIdRecovery(

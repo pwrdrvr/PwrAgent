@@ -638,22 +638,36 @@ describe("backend forge tool dispatch", () => {
     expect(registryModules(registry).turnState.collaborationKeys().length).toBe(0);
   });
 
-  it.each([false, true])("does not resurrect Codex plan mode when the turn completes before its start response (pending response: %s)", async (pendingResponse) => {
+  it.each([
+    { pendingResponse: false, replayPreviousTurn: false },
+    { pendingResponse: true, replayPreviousTurn: false },
+    { pendingResponse: true, replayPreviousTurn: true },
+  ])("does not resurrect Codex plan mode when the turn completes before its start response (pending response: $pendingResponse, replay: $replayPreviousTurn)", async ({ pendingResponse, replayPreviousTurn }) => {
     registryModules(registry).turnState.unregisterTurn("codex:thread-1:turn-1");
     registryModules(registry).turnState.forgetExecution("thread-1:turn-1");
-    startCodexTurn.mockImplementationOnce(async ({ threadId }) => {
+    const threadId = "thread-1";
+    const deliverTurn = async (turnId: string) => {
       await codexNotification({
-        method: "turn/started", params: { threadId, turnId: "turn-2", turn: { id: "turn-2" } },
+        method: "turn/started", params: { threadId, turnId, turn: { id: turnId } },
       });
       await codexNotification({
-        method: "turn/completed", params: { threadId, turnId: "turn-2", turn: { id: "turn-2", status: "completed", output: [] } },
+        method: "turn/completed", params: { threadId, turnId, turn: { id: turnId, status: "completed", output: [] } },
       });
+    };
+    if (replayPreviousTurn) await deliverTurn("turn-1");
+    startCodexTurn.mockImplementationOnce(async () => {
+      if (replayPreviousTurn) await deliverTurn("turn-1");
+      await deliverTurn("turn-2");
       return { threadId, turnId: pendingResponse ? `pending:${threadId}` : "turn-2" };
     });
-    await registry.startTurn({
-      backend: "codex", threadId: "thread-1", collaborationMode: { mode: "plan" }, input: [{ type: "text", text: "Plan the fix" }],
-    });
-    expect(registryModules(registry).turnState.collaborationKeys().length).toBe(0);
+    const identity = { backend: "codex" as const, threadId };
+    await expect(registry.startTurn({
+      ...identity, collaborationMode: { mode: "plan" }, input: [{ type: "text", text: "Plan the fix" }],
+    })).resolves.toEqual({ ...identity, turnId: "turn-2" });
+    const { turnState } = registryModules(registry);
+    expect(turnState.collaborationKeys()).toEqual([]);
+    expect(turnState.retryOperation(threadId)).toBeUndefined();
+    expect(registry.isThreadTurnOccupied(identity)).toBe(false);
   });
 
   describe("in a Claude thread", () => {

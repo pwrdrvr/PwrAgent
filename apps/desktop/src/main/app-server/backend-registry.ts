@@ -13879,7 +13879,7 @@ export class DesktopBackendRegistry {
           }
         : undefined;
     if (retryableCodexTurnStart) {
-      this.codexRuntimeSupervisor.beginCodexTurnResponse(retryableCodexTurnStart);
+      this.codexRuntimeSupervisor.beginCodexTurnResponse(retryableCodexTurnStart, this.codexMessageContextTurnSequence);
     }
     const startingOrigin = this.beginStartingTurnOrigin({
       backend: params.backend,
@@ -13986,10 +13986,16 @@ export class DesktopBackendRegistry {
         },
         params.executionMode,
       ),
-      activeTurns: () => [...this.context.turnState.registeredTurnKeys()].flatMap((key) => {
-        const active = parseActiveTurnKey(key);
-        return active ? [active] : [];
-      }),
+      activeTurns: () => {
+        if (retryableCodexTurnStart) {
+          const turnId = this.codexRuntimeSupervisor.codexTurnIdObservedDuringStart(retryableCodexTurnStart);
+          return turnId ? [{ backend: "codex", threadId: params.threadId, turnId }] : [];
+        }
+        return [...this.context.turnState.registeredTurnKeys()].flatMap((key) => {
+          const active = parseActiveTurnKey(key);
+          return active ? [active] : [];
+        });
+      },
       fail: async (error) => {
         this.dropStartingTurnOrigin(startingOrigin);
         await this.emit(buildTurnStartFailureEvent(params, syntheticStartedTurnId, error), codexStartObservation?.sequence);
@@ -19729,6 +19735,10 @@ export class DesktopBackendRegistry {
           ? this.context.turnState.beginStartDelivery(notification.params.threadId, turnIdFromStartedNotification(notification as Extract<AppServerNotification, { method: "turn/started" }>))
           : undefined;
         if (codexStartDelivery && !isPendingTurnId(codexStartDelivery.threadId, codexStartDelivery.turnId)) {
+          const { threadId, turnId } = codexStartDelivery;
+          this.codexRuntimeSupervisor.observeCodexTurnStarted(
+            threadId, turnId, this.codexMessageContextTurnObservations.get(threadId)?.get(turnId),
+          );
           this.managedReviewService.candidateLedger.confirmToolTurn({ backend, ...codexStartDelivery });
         }
         const codexTerminal = backend === "codex" && (notification.method === "turn/completed"
