@@ -163,6 +163,117 @@ it("defers completed provider activity bodies only for a viewer that can resolve
   expect(projectedEdits).toMatchObject({ detailsRef: { entryId: activity.id }, details: [{ command: { output: undefined } }, { fileDiff }] });
 });
 
+it("defers settled reasoning bodies across Codex, Claude, and ACP while keeping transcript page size O(1) in body length", () => {
+  for (const backend of ["codex", "claude", "acp:grok"] as const) {
+    const sizes: number[] = [];
+    for (const repeatCount of [200, 800, 3_200]) {
+      const data = snapshot(0);
+      data.backend = backend;
+      const hugeReasoning = `Step 1: Inspecting deferred reasoning payload.\n${"Reasoning trace line with details.\n".repeat(repeatCount)}`;
+      const entries = Array.from({ length: 6 }, (_, index) => ({
+        type: "reasoning" as const,
+        id: `reason-${index}`,
+        createdAt: 1_000 + index * 10,
+        completedAt: 3_500 + index * 10,
+        durationMs: 2_500,
+        status: "completed" as const,
+        summary: [],
+        content: [hugeReasoning],
+        turn: { id: `turn-${index}`, status: "completed" as const },
+      }));
+      data.replay.entries = entries;
+      data.replay.messages = [];
+
+      const deferred = projectThreadDisplay(data, {
+        backend,
+        threadId: "fixture",
+        display: { resource: "transcript", deferReasoningBodies: true },
+      });
+      const serializedBytes = Buffer.byteLength(JSON.stringify(deferred), "utf8");
+      sizes.push(serializedBytes);
+
+      const first = deferred.replay.entries[0];
+      expect(first).toMatchObject({
+        type: "reasoning",
+        id: "reason-0",
+        status: "completed",
+        createdAt: 1_000,
+        completedAt: 3_500,
+        durationMs: 2_500,
+        summary: [],
+        content: [],
+        bodyDeferred: true,
+        preview: "Step 1: Inspecting deferred reasoning payload. Reasoning trace line with details. Reasoning tra…",
+        bodyRef: {
+          backend,
+          threadId: "fixture",
+          turnId: "turn-0",
+          entryId: "reason-0",
+        },
+      });
+      // Original entry in memory must not be mutated.
+      expect(entries[0]!.content).toEqual([hugeReasoning]);
+
+      // Legacy viewers that omit deferReasoningBodies keep receiving full bodies.
+      if (repeatCount === 200) {
+        const legacy = projectThreadDisplay(data, {
+          backend,
+          threadId: "fixture",
+          display: { resource: "transcript" },
+        });
+        expect(legacy.replay.entries[0]).toMatchObject({
+          type: "reasoning",
+          content: [hugeReasoning],
+        });
+        expect(legacy.replay.entries[0]).not.toHaveProperty("bodyDeferred");
+      }
+    }
+    // Scaling invariant: growing reasoning bodies 16x keeps projected page size constant.
+    expect(sizes[0]).toBeLessThan(4_000);
+    expect(sizes[1]).toBe(sizes[0]);
+    expect(sizes[2]).toBe(sizes[0]);
+  }
+
+  // Active/in-progress and empty reasoning entries stay inline.
+  const data = snapshot(0);
+  const inProgressEntry = {
+    type: "reasoning" as const,
+    id: "reason-live",
+    status: "in_progress" as const,
+    summary: [],
+    content: ["Streaming live thought"],
+    turn: { id: "turn-live", status: "in_progress" as const },
+  };
+  const activeTurnEntry = {
+    type: "reasoning" as const,
+    id: "reason-active-turn",
+    status: "completed" as const,
+    summary: [],
+    content: ["Completed inside active turn"],
+    turn: { id: "turn-active", status: "completed" as const },
+  };
+  const emptyEntry = {
+    type: "reasoning" as const,
+    id: "reason-empty",
+    status: "completed" as const,
+    summary: [],
+    content: [],
+    turn: { id: "turn-empty", status: "completed" as const },
+  };
+  data.replay.entries = [inProgressEntry, activeTurnEntry, emptyEntry];
+  data.replay.messages = [];
+  const projected = projectThreadDisplay(
+    data,
+    { threadId: "fixture", display: { resource: "transcript", deferReasoningBodies: true } },
+    { activeTurnId: "turn-active" },
+  );
+  expect(projected.replay.entries[0]).toMatchObject({ content: ["Streaming live thought"] });
+  expect(projected.replay.entries[0]).not.toHaveProperty("bodyDeferred");
+  expect(projected.replay.entries[1]).toMatchObject({ content: ["Completed inside active turn"] });
+  expect(projected.replay.entries[1]).not.toHaveProperty("bodyDeferred");
+  expect(projected.replay.entries[2]).not.toHaveProperty("bodyDeferred");
+});
+
 it("returns a late usage correction only for the requested loaded turn", () => {
   const data = snapshot(1000);
   data.pricing!.lines[0]!.totalCostMicros = 9_000;

@@ -255,6 +255,7 @@ import {
   type AppServerThreadAutoCompactionStatus,
   type AppServerThreadImagePart,
   type AppServerThreadMessageOrigin,
+  type AppServerThreadReasoningEntry,
   type AppServerThreadReviewEntry,
   type AppServerThreadReplay,
   type AppServerRenamedTitleSource,
@@ -6928,6 +6929,19 @@ export class DesktopBackendRegistry {
         source, transcript, undefined, following ? [following, ...timings] : timings, request,
       );
     }
+    const latestRewindAt = overlay?.rewindLog?.reduce(
+      (max, rewind) => (rewind.undoneAt === undefined && rewind.occurredAt > max ? rewind.occurredAt : max),
+      -Infinity,
+    );
+    const contextWindow = request.includeTurns !== false && request.before === undefined && !transcript.contextWindow
+      ? await this.threadUsageLedger.readLatestThreadContextWindow({
+          backend,
+          threadId: request.threadId,
+          ...(latestRewindAt !== undefined && Number.isFinite(latestRewindAt)
+            ? { afterObservedAt: latestRewindAt }
+            : {}),
+        })
+      : undefined;
     return {
       backend,
       fetchedAt: Date.now(),
@@ -6942,7 +6956,7 @@ export class DesktopBackendRegistry {
       ...(replayWithReviewMetadata.threadStatus
         ? { threadStatus: replayWithReviewMetadata.threadStatus }
         : {}),
-      replay: transcript,
+      replay: contextWindow ? { ...transcript, contextWindow } : transcript,
     };
   }
 
@@ -7145,8 +7159,16 @@ export class DesktopBackendRegistry {
       await this.threadWorkspaceService.assertAcpSessionCanRebindForWorkspace(params.backend, sessionForTurn);
       sessionForTurn = await this.threadWorkspaceService.rebindAcpSessionForWorkspace(client, sessionForTurn);
     } else {
+      if (overlay?.extraLinkedDirectories?.length) {
+        await this.syncThreadAdditionalDirectories({
+          backend: params.backend,
+          threadId: sessionForTurn.sessionId,
+          directories: overlay.extraLinkedDirectories,
+        });
+        sessionForTurn = this.acpBackend.getSession(params.backend, sessionForTurn.sessionId) ?? sessionForTurn;
+      }
       try {
-        await client.ensureSession(sessionForTurn);
+        await this.acpBackend.resumeSession(params.backend, sessionForTurn.sessionId);
       } catch (error) {
         if (!isAcpSessionMissingForProjectError(error)) {
           throw error;
@@ -8371,6 +8393,56 @@ export class DesktopBackendRegistry {
         replay: { entries: [{ ...entry, usageLine: undefined }], messages: [], pagination: { supportsPagination: true, hasPreviousPage: false } },
       };
     }
+    if (request.display.resource === "reasoning") {
+      this.assertNotBootstrap("readThread");
+      const reasoning = request.display.reasoning;
+      const entryId = reasoning?.entryId?.trim();
+      if (!entryId) throw new Error("Invalid reasoning detail request.");
+      const matchesReasoningTarget = (
+        entry: AppServerThreadReplay["entries"][number],
+      ): entry is AppServerThreadReasoningEntry =>
+        entry.type === "reasoning"
+        && entry.id === entryId
+        && (!reasoning?.turnId || entry.turn?.id === reasoning.turnId);
+      let found: AppServerThreadReasoningEntry | undefined;
+      if (backend === "codex" && reasoning?.turnId) {
+        const turnReplay = await this.readThreadTurnReplay({
+          backend,
+          threadId: request.threadId,
+          turnId: reasoning.turnId,
+        }).catch(() => undefined);
+        found = turnReplay?.entries.find(matchesReasoningTarget);
+      }
+      if (!found) {
+        const fullThread = await this.readThreadData({
+          ...request,
+          backend,
+          before: undefined,
+          display: undefined,
+          includeAccounting: false,
+          includeTurns: true,
+          limit: undefined,
+          viewOnly: true,
+        });
+        found = fullThread.replay.entries.find(matchesReasoningTarget);
+      }
+      if (!found) {
+        throw new Error("Reasoning details are no longer available. Reload the thread.");
+      }
+      const hydrated: AppServerThreadReasoningEntry = { ...found };
+      delete hydrated.bodyDeferred;
+      delete hydrated.bodyRef;
+      return {
+        backend,
+        threadId: request.threadId,
+        fetchedAt: Date.now(),
+        replay: {
+          entries: [hydrated],
+          messages: [],
+          pagination: { supportsPagination: true, hasPreviousPage: false },
+        },
+      };
+    }
     if (request.display.resource === "accounting") {
       this.assertNotBootstrap("readThread");
       const thread = { backend, threadId: request.threadId };
@@ -8787,6 +8859,32 @@ export class DesktopBackendRegistry {
       tokenMiserOverride,
     );
 
+    const finalReplay = request.includeTurns === false
+      ? replayWithReviewMetadata
+      : anchorReplayTurnUsage(this.correspondenceStore.appendToReplay(
+          { backend, threadId: request.threadId },
+          replayWithReviewMetadata,
+          undefined,
+          // Without the ledger, the replay's own turns and the store's
+          // remembered timings still place correspondence.
+          pricing?.lines.flatMap((line) => line.scope === "turn" && line.turnId
+            ? [{ id: line.turnId, startedAt: line.startedAt, completedAt: line.completedAt }] : []),
+          { before: request.before, limit: request.limit },
+        ));
+    const latestRewindAt = overlay?.rewindLog?.reduce(
+      (max, rewind) => (rewind.undoneAt === undefined && rewind.occurredAt > max ? rewind.occurredAt : max),
+      -Infinity,
+    );
+    const contextWindow = request.includeTurns !== false && request.before === undefined && !finalReplay.contextWindow
+      ? await this.threadUsageLedger.readLatestThreadContextWindow({
+          backend,
+          threadId: request.threadId,
+          ...(latestRewindAt !== undefined && Number.isFinite(latestRewindAt)
+            ? { afterObservedAt: latestRewindAt }
+            : {}),
+        })
+      : undefined;
+
     return {
       backend,
       fetchedAt: Date.now(),
@@ -8802,18 +8900,7 @@ export class DesktopBackendRegistry {
       ...(replayWithReviewMetadata.threadStatus
         ? { threadStatus: replayWithReviewMetadata.threadStatus }
         : {}),
-      replay: request.includeTurns === false
-        ? replayWithReviewMetadata
-        : anchorReplayTurnUsage(this.correspondenceStore.appendToReplay(
-            { backend, threadId: request.threadId },
-            replayWithReviewMetadata,
-            undefined,
-            // Without the ledger, the replay's own turns and the store's
-            // remembered timings still place correspondence.
-            pricing?.lines.flatMap((line) => line.scope === "turn" && line.turnId
-              ? [{ id: line.turnId, startedAt: line.startedAt, completedAt: line.completedAt }] : []),
-            { before: request.before, limit: request.limit },
-          )),
+      replay: contextWindow ? { ...finalReplay, contextWindow } : finalReplay,
     };
   }
 
@@ -10278,14 +10365,32 @@ export class DesktopBackendRegistry {
     return this.threadWorkspaceService.exportThreadForHandoff(threadId);
   }
 
+  async syncThreadAdditionalDirectories(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+    directories: readonly LinkedDirectorySummary[];
+  }): Promise<void> {
+    if (!isAcpBackendId(params.backend)) {
+      return;
+    }
+    const paths = params.directories
+      .map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)
+      .filter((dir): dir is string => typeof dir === "string" && dir.trim().length > 0);
+    await this.acpBackend.syncSessionAdditionalDirectories(
+      params.backend,
+      params.threadId,
+      paths,
+    );
+  }
+
   async forkThread(
     request: BackendRegistryForkThreadRequest,
   ): Promise<ForkThreadResponse> {
     this.assertNotBootstrap("forkThread");
     this.assertThreadOwnership();
     const backend = request.backend ?? "codex";
-    if (backend !== "codex" && backend !== "claude") {
-      throw new Error("Thread forking is supported by the Codex and Claude backends.");
+    if (backend !== "codex" && backend !== "claude" && !isAcpBackendId(backend)) {
+      throw new Error("Thread forking is supported by the Codex, Claude, and ACP backends.");
     }
 
     return await this.withPendingThreadStart(
@@ -10297,7 +10402,7 @@ export class DesktopBackendRegistry {
 
   private async forkThreadPrepared(
     request: BackendRegistryForkThreadRequest,
-    backend: "codex" | "claude",
+    backend: AppServerBackendKind,
     pending?: PendingThreadStartReporter,
   ): Promise<ForkThreadResponse> {
     const executionMode = request.executionMode ?? "default";
@@ -10358,6 +10463,20 @@ export class DesktopBackendRegistry {
     let agentToolsMcpRegistration: AgentToolMcpRegistration | undefined;
     let forkedCodexEnvironmentRuntime: CodexThreadEnvironmentRuntime | undefined;
     let codexEnvironmentStartupFailure: CodexEnvironmentStartupFailure | undefined;
+    const normalizedForkPrimaryCwd = cwd?.trim()
+      ? (process.platform === "win32" ? path.resolve(cwd.trim()).toLowerCase() : path.resolve(cwd.trim()))
+      : undefined;
+    const inheritedAcpExtraLinkedDirectories = isAcpBackendId(backend)
+      ? (sourceOverlay?.extraLinkedDirectories ?? []).filter((directory) => {
+          const candidatePath = (linkedDirectoryWorktreePath(directory) ?? directory.path)?.trim();
+          if (!candidatePath) {
+            return false;
+          }
+          const resolved = path.resolve(candidatePath);
+          const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+          return key !== normalizedForkPrimaryCwd;
+        })
+      : [];
     if (backend === "claude") {
       // Claude copies the history and forks its session at the first message.
       try {
@@ -10370,6 +10489,27 @@ export class DesktopBackendRegistry {
             linkedDirectories.map(normalizeLinkedDirectoryKind),
           ),
         }));
+      } catch (error) {
+        await preparedWorkspace.rollback?.();
+        request.onPreparedWorkspaceRollback?.(undefined);
+        throw error;
+      }
+    } else if (isAcpBackendId(backend)) {
+      try {
+        const sourceExtraDirs = inheritedAcpExtraLinkedDirectories
+          .map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)
+          .filter((dir): dir is string => typeof dir === "string" && dir.trim().length > 0);
+        const forked = await this.withArchiveWorkspaceWrite(
+          [cwd ?? "", ...linkedDirectories.map((directory) => linkedDirectoryWorktreePath(directory) ?? directory.path)],
+          async () => await this.acpBackend.forkSession({
+            backend,
+            sourceThreadId: request.sourceThreadId,
+            ...(cwd ? { cwd } : {}),
+            ...(sourceExtraDirs.length > 0 ? { additionalDirectories: sourceExtraDirs } : {}),
+            executionMode,
+          }),
+        );
+        result = { threadId: forked.sessionId };
       } catch (error) {
         await preparedWorkspace.rollback?.();
         request.onPreparedWorkspaceRollback?.(undefined);
@@ -10478,7 +10618,7 @@ export class DesktopBackendRegistry {
         throw error;
       }
     }
-    if (backend === "claude") await pending?.land(result.threadId, codexEnvironmentStartupFailure);
+    if (backend === "claude" || isAcpBackendId(backend)) await pending?.land(result.threadId, codexEnvironmentStartupFailure);
     let gitBranch: string | undefined;
     try {
       const forkedAt = Date.now();
@@ -10497,7 +10637,7 @@ export class DesktopBackendRegistry {
           ? { codexEnvironmentRuntime: forkedCodexEnvironmentRuntime }
           : {}),
         linkedDirectories: dedupeLinkedDirectoriesByNormalizedIdentity(
-          linkedDirectories.map(normalizeLinkedDirectoryKind),
+          [...linkedDirectories, ...inheritedAcpExtraLinkedDirectories].map(normalizeLinkedDirectoryKind),
         ),
         gitBranch,
       });
@@ -10521,6 +10661,13 @@ export class DesktopBackendRegistry {
           threadId: result.threadId,
           directory: linkedDirectory,
           gitBranch,
+        });
+      }
+      for (const extraDirectory of inheritedAcpExtraLinkedDirectories) {
+        await this.overlayStore.addLinkedDirectory({
+          backend,
+          threadId: result.threadId,
+          directory: normalizeLinkedDirectoryKind(extraDirectory),
         });
       }
 
@@ -14810,6 +14957,14 @@ export class DesktopBackendRegistry {
   }): Promise<string | undefined> {
     const overlay = await this.overlayStore.getThreadOverlayState(params);
     return overlay?.model ?? this.getCachedThreadSummary(params)?.model;
+  }
+
+  /** Prompt-cache TTL tier for idle pre-expiry compaction, when known. */
+  resolveAutoCompactionPromptCacheTier(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): "subscription" | "api" | undefined {
+    return params.backend === "claude" ? this.claudeBackend.promptCacheTier?.() : undefined;
   }
 
   /**
@@ -21697,11 +21852,15 @@ export class DesktopBackendRegistry {
         runtimeCapabilities,
       });
       if (
-        runtimeControlsExecutionMode
-          ? runtimeRequiresFullAccess
-          : session?.executionMode === "full-access"
+        session?.approvalPolicy !== "deny-all"
+        && (
+          runtimeControlsExecutionMode
+            ? runtimeRequiresFullAccess
+            : session?.executionMode === "full-access"
+        )
       ) {
         backendRegistryLog.info("auto-approving ACP permission request", {
+          acpMethod: request.params.acpMethod,
           backend,
           executionMode: session?.executionMode ?? "default",
           requestId: request.params.requestId,
@@ -25132,8 +25291,60 @@ export class DesktopBackendRegistry {
     });
   }
 
-  private observeTurnRequestResolution(delivery: TurnEventDelivery): void | false {
+  private async observeTurnRequestResolution(delivery: TurnEventDelivery): Promise<void | false> {
     const { event } = delivery;
+    if (event.notification.method === "mcpServer/elicitation/complete") {
+      const { threadId, elicitationId, requestId } = event.notification.params;
+      const resolvedPending: Array<{ requestId: string; turnId?: string }> = [];
+      for (const [key, pending] of this.pendingServerRequests) {
+        if (
+          pending.backend !== event.backend
+          || pending.notification.method !== "mcpServer/elicitation/request"
+          || pending.notification.params.threadId !== threadId
+          || pending.notification.params.mode !== "url"
+        ) {
+          continue;
+        }
+        const matchesElicitation =
+          pending.notification.params.elicitationId === elicitationId
+          || (requestId !== undefined && pending.notification.params.requestId === requestId);
+        if (!matchesElicitation) {
+          continue;
+        }
+        this.pendingServerRequests.delete(key);
+        try {
+          getDesktopNotificationService().clearAttentionKey(key);
+        } catch (error) {
+          backendRegistryLog.warn("native notification cleanup failed", {
+            backend: event.backend,
+            error: error instanceof Error ? error.message : String(error),
+            requestId: pending.notification.params.requestId,
+            threadId,
+          });
+        }
+        pending.resolve({ action: "accept" });
+        resolvedPending.push({
+          requestId: pending.notification.params.requestId,
+          ...(typeof pending.notification.params.turnId === "string"
+            ? { turnId: pending.notification.params.turnId }
+            : {}),
+        });
+      }
+      for (const resolved of resolvedPending) {
+        await this.emit({
+          backend: event.backend,
+          notification: {
+            method: "serverRequest/resolved",
+            params: {
+              threadId,
+              ...(resolved.turnId ? { turnId: resolved.turnId } : {}),
+              requestId: resolved.requestId,
+            },
+          },
+        });
+      }
+      return;
+    }
     if (event.notification.method === "serverRequest/resolved") {
       const key = buildPendingRequestKey({
         backend: event.backend,

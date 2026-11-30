@@ -116,6 +116,10 @@ import {
   isSafeMarkdownFragmentUrl,
   orderedListGutter,
 } from "./markdown-anchors";
+import {
+  hasBlockDirectionChild,
+  resolveMarkdownContainerDirection,
+} from "./markdown-direction";
 import { detachTranscriptBottomGlue } from "./transcript-scroll-fit";
 
 type ThreadMarkdownProps = {
@@ -326,7 +330,7 @@ function TranscriptCode(props: {
   }
 
   if (insideLink) {
-    return <code className="transcript-message__code">{props.children}</code>;
+    return <code className="transcript-message__code" dir="ltr">{props.children}</code>;
   }
 
   if (props.skill?.path) {
@@ -344,7 +348,7 @@ function TranscriptCode(props: {
   const copyText = inlineText;
 
   if (!copyText) {
-    return <code className="transcript-message__code">{props.children}</code>;
+    return <code className="transcript-message__code" dir="ltr">{props.children}</code>;
   }
 
   return <InlineTranscriptCode text={copyText}>{props.children}</InlineTranscriptCode>;
@@ -362,7 +366,7 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
   if (target) {
     const canPreview = target.previewable && markdownProps.desktopApi?.readMarkdownFile;
     return (
-      <span className="thread-markdown__file-link">
+      <span className="thread-markdown__file-link" dir="ltr">
         {canPreview || markdownProps.desktopApi?.openPath ? (
           // A resolved file is actionable; unresolved inline code still copies.
           // The chip previews or opens, so the path copies from its own button.
@@ -401,10 +405,11 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
             className="transcript-message__inline-code transcript-copy-button--inline"
             copiedLabel="Copied inline code"
             desktopApi={markdownProps.desktopApi}
+            dir="ltr"
             label="Copy inline code"
             text={props.text}
           >
-            <code className="transcript-message__code">{props.children}</code>
+            <code className="transcript-message__code" dir="ltr">{props.children}</code>
           </TranscriptCopyButton>
         )}
         {isKnownTextFile(target.path) && editorApplication && markdownProps.desktopApi?.openApplication ? (
@@ -428,10 +433,11 @@ function InlineTranscriptCode(props: { children: ReactNode; text: string }) {
       className="transcript-message__inline-code transcript-copy-button--inline"
       copiedLabel="Copied inline code"
       desktopApi={markdownProps.desktopApi}
+      dir="ltr"
       label="Copy inline code"
       text={props.text}
     >
-      <code className="transcript-message__code">{props.children}</code>
+      <code className="transcript-message__code" dir="ltr">{props.children}</code>
     </TranscriptCopyButton>
   );
 }
@@ -617,6 +623,7 @@ function MarkdownExternalAnchor(anchorProps: MarkdownAnchorProps & { href: strin
       <span
         className="chip directory-chip tooltip-target"
         data-tooltip={tildifyPath(localTarget.path)}
+        dir="ltr"
         tabIndex={0}
       >
         <FolderIcon size={13} aria-hidden="true" />
@@ -731,11 +738,16 @@ const markdownComponents: Components = {
       sourceForNode(sourceMarkdownText, blockquoteProps.node) ??
         extractTextContent(blockquoteProps.children)
     );
+    const dir = resolveMarkdownContainerDirection(
+      blockquoteProps.node,
+      blockquoteProps.children,
+    );
 
     return (
       <blockquote
         className="transcript-message__blockquote"
         aria-label="Quoted text"
+        dir={dir}
         tabIndex={0}
       >
         {copyText ? (
@@ -780,6 +792,7 @@ const markdownComponents: Components = {
     return (
       <h1
         className={["transcript-message__heading", headingProps.className].filter(Boolean).join(" ")}
+        dir="auto"
         id={headingProps.id}
       >
         {headingProps.children}
@@ -790,6 +803,7 @@ const markdownComponents: Components = {
     return (
       <h2
         className={["transcript-message__heading", headingProps.className].filter(Boolean).join(" ")}
+        dir="auto"
         id={headingProps.id}
       >
         {headingProps.children}
@@ -800,6 +814,7 @@ const markdownComponents: Components = {
     return (
       <h3
         className={["transcript-message__heading", headingProps.className].filter(Boolean).join(" ")}
+        dir="auto"
         id={headingProps.id}
       >
         {headingProps.children}
@@ -810,6 +825,7 @@ const markdownComponents: Components = {
     return (
       <h4
         className={["transcript-message__heading", headingProps.className].filter(Boolean).join(" ")}
+        dir="auto"
         id={headingProps.id}
       >
         {headingProps.children}
@@ -820,6 +836,7 @@ const markdownComponents: Components = {
     return (
       <h5
         className={["transcript-message__heading", headingProps.className].filter(Boolean).join(" ")}
+        dir="auto"
         id={headingProps.id}
       >
         {headingProps.children}
@@ -830,6 +847,7 @@ const markdownComponents: Components = {
     return (
       <h6
         className={["transcript-message__heading", headingProps.className].filter(Boolean).join(" ")}
+        dir="auto"
         id={headingProps.id}
       >
         {headingProps.children}
@@ -860,6 +878,12 @@ const markdownComponents: Components = {
       </span>
     );
   },
+  li({ node, ...listItemProps }) {
+    const dir = hasBlockDirectionChild(node)
+      ? resolveMarkdownContainerDirection(node, listItemProps.children)
+      : "auto";
+    return <li dir={dir} {...listItemProps} />;
+  },
   ol(listProps) {
     const gutter = orderedListGutter(
       listProps.start,
@@ -868,12 +892,14 @@ const markdownComponents: Components = {
     const style = gutter
       ? ({ "--list-gutter": gutter } as CSSProperties)
       : undefined;
+    const dir = resolveMarkdownContainerDirection(listProps.node, listProps.children);
     return (
       <ol
         className={[
           "transcript-message__list",
           listProps.className,
         ].filter(Boolean).join(" ")}
+        dir={dir}
         start={listProps.start}
         style={style}
       >
@@ -883,7 +909,7 @@ const markdownComponents: Components = {
   },
   p(paragraphProps) {
     return (
-      <p className="transcript-message__paragraph">
+      <p className="transcript-message__paragraph" dir="auto">
         {paragraphProps.children}
       </p>
     );
@@ -941,8 +967,14 @@ const markdownComponents: Components = {
       ],
     );
 
+    const tableDir = resolveMarkdownContainerDirection(
+      tableProps.node,
+      tableProps.children,
+    );
+
     return (
       <TableScrollContainer
+        dir={tableDir}
         onExpand={allowPopout ? handleExpand : undefined}
         pinRecommendation={pinRecommendation}
         pinnedFirstColumn={viewerConfig?.pinnedFirstColumn}
@@ -969,6 +1001,7 @@ const markdownComponents: Components = {
     return (
       <td
         className="thread-markdown__td"
+        dir="auto"
         style={tableCellAlignStyle(tableCellProps.style)}
         data-col-kind={dataColKind(tableCellProps.node)}
         data-cell-math={dataCellMath(tableCellProps.node)}
@@ -981,6 +1014,7 @@ const markdownComponents: Components = {
     return (
       <th
         className="thread-markdown__th"
+        dir="auto"
         style={tableCellAlignStyle(tableHeaderCellProps.style)}
         data-col-kind={dataColKind(tableHeaderCellProps.node)}
         data-cell-math={dataCellMath(tableHeaderCellProps.node)}
@@ -1005,12 +1039,14 @@ const markdownComponents: Components = {
     );
   },
   ul(listProps) {
+    const dir = resolveMarkdownContainerDirection(listProps.node, listProps.children);
     return (
       <ul
         className={[
           "transcript-message__list",
           listProps.className,
         ].filter(Boolean).join(" ")}
+        dir={dir}
       >
         {listProps.children}
       </ul>

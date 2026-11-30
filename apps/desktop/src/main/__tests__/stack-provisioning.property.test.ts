@@ -1,11 +1,12 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { chmod, link, lstat, mkdir, mkdtemp, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join } from "node:path";
 import { expect, inject, it, onTestFinished, vi } from "vitest";
 import { StackGit } from "@pwragent/owner-core/stacks/engine/git";
 import { ThreadStartNotAdmittedError } from "@pwragent/owner-core/thread-creation-lifecycle";
 import type { DesktopBackendRegistry } from "../app-server/backend-registry";
+import { gitSubprocessDiagnostics } from "../diagnostics/git-subprocess-diagnostics";
 import { GitDirectoryService } from "../app-server/git-directory-service";
 import { GhStackCatalogStore, stackGitRunner, type RuntimeJournal } from "../stacks/stack-engine-ports";
 import { StackOperationsService } from "../stacks/stack-operations-service";
@@ -63,7 +64,8 @@ it("keeps each case's overlay when an earlier case finishes late", async () => {
   }
 });
 
-async function withProvisioning(fault: Fault, check: (fixture: Awaited<ReturnType<typeof setupProvisioning>>) => Promise<void>) {
+async function withProvisioning(fault: Fault, check: (fixture: Awaited<ReturnType<typeof setupProvisioning>>) => Promise<void>,
+  observeCheckout = false) {
   const service = new StackOperationsService();
   let root: string | undefined;
   let db: ReturnType<typeof openInMemoryStateDb> | undefined;
@@ -86,13 +88,13 @@ async function withProvisioning(fault: Fault, check: (fixture: Awaited<ReturnTyp
     const storage = new SqliteOverlayStore(db);
     const activeTrace = traceStackProvisioning(canonicalRoot, join(canonicalRoot, "repo", ".git"), fault);
     trace = activeTrace;
-    await caseOverlay.run(storage, () => setupProvisioning(fault, canonicalRoot, storage, service, activeTrace).then(check));
+    await caseOverlay.run(storage, () => setupProvisioning(fault, canonicalRoot, storage, service, activeTrace, observeCheckout).then(check));
   })();
   await work;
 }
 
 async function setupProvisioning(fault: Fault, root: string, storage: SqliteOverlayStore, service: StackOperationsService,
-  trace: ReturnType<typeof traceStackProvisioning>) {
+  trace: ReturnType<typeof traceStackProvisioning>, observeCheckout: boolean) {
   const holdCheckout = fault === "lost acceptance" ? {
     reached: Promise.withResolvers<void>(), release: Promise.withResolvers<void>(),
   } : undefined;
@@ -131,7 +133,27 @@ async function setupProvisioning(fault: Fault, root: string, storage: SqliteOver
   await writeFile(join(commonDir, "gh-stack"), JSON.stringify({
     schemaVersion: 1, repository, stacks: [{ trunk: { branch: "main", head: tip }, branches: [{ branch: "parent", head: tip, base: tip }] }],
   }));
-  const directoryService = new GitDirectoryService({ resolveWorktreeStorage: () => "in-repo" });
+  const hookOutput = join(root, "hook-output");
+  const other = join(root, "other");
+  let gitEnv: NodeJS.ProcessEnv | undefined;
+  if (observeCheckout) {
+    await repo.output(["init", "-b", "main", other]);
+    const helperDir = join(root, "login-shell-bin");
+    await mkdir(helperDir);
+    await writeFile(join(helperDir, "pwragent-test-hook-helper"), "#!/bin/sh\nprintf 'helper found\\n'\n", { mode: 0o700 });
+    const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
+    const hooks = join(root, "hooks");
+    await mkdir(hooks);
+    await writeFile(join(hooks, "post-checkout"), [
+      "#!/bin/sh",
+      `git -C ${quote(other)} rev-parse --path-format=absolute --git-common-dir > ${quote(hookOutput)}`,
+      `(pwragent-test-hook-helper || printf 'helper missing\\n') >> ${quote(hookOutput)}`,
+      "",
+    ].join("\n"), { mode: 0o700 });
+    await repo.output(["config", "core.hooksPath", hooks]);
+    gitEnv = { ...process.env, PATH: helperDir + delimiter + process.env.PATH };
+  }
+  const directoryService = new GitDirectoryService({ resolveWorktreeStorage: () => "in-repo", gitEnv });
   const workspaces = new Map<string, string>();
   const notices = new Map<string, string>();
   let shouldCrash = true;
@@ -239,6 +261,7 @@ async function setupProvisioning(fault: Fault, root: string, storage: SqliteOver
   return {
     accept, checkoutPath, commonDir, cwd, notices, opId, register, registry, repo, scope, tip, unrelated,
     workspaceWrites: () => workspaceWrites,
+    hookOutput, other,
     restart: async () => {
       shouldCrash = false;
       if (fault === "vanished empty session") workspaces.delete(child.threadId);
@@ -311,6 +334,19 @@ it.each(["vanished empty session", "definite refusal"] as const)("reuses the che
   expect(await readFile(join(checkoutPath, "carry.txt"), "utf8")).toContain("untracked");
   expect(await new GhStackCatalogStore().hasJournal(commonDir)).toBe(false);
 }));
+
+it.skipIf(process.platform === "win32")("provisions with the caller's environment and no extra checkout discovery per read", () =>
+  withProvisioning("before checkout", async ({ restart, checkoutPath, hookOutput, other }) => {
+    const starts = vi.spyOn(gitSubprocessDiagnostics, "startGit");
+    onTestFinished(() => starts.mockRestore());
+    expect(await restart()).toEqual([]);
+    const calls = starts.mock.calls.filter(([cwd, args]) => cwd === checkoutPath || args.includes(checkoutPath));
+    expect({
+      hook: await readFile(hookOutput, "utf8"),
+      addedDiscovery: calls.filter(([, args]) => args.includes("--show-toplevel") && args.includes("--absolute-git-dir")).length,
+    }).toEqual({ hook: join(other, ".git") + "\nhelper found\n", addedDiscovery: 0 });
+  }, true),
+);
 
 it("keeps a registered checkout held after its post-checkout hook fails", () => withProvisioning("failed hook", async (fixture) => {
   const { accept, checkoutPath, commonDir, restart, repo } = fixture;

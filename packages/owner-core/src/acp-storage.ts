@@ -28,6 +28,8 @@ export type AcpSessionMetadata = {
   /** The current derived title is the first prompt's stopgap until a generated or provider title replaces it. */
   promptPlaceholderTitle?: true;
   cwd?: string;
+  /** Additional workspace directories attached to this session, persisted across ACP client restarts. */
+  additionalDirectories?: string[];
   createdAt: number;
   updatedAt: number;
   executionMode: ThreadExecutionMode;

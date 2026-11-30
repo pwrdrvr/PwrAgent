@@ -92,12 +92,13 @@ import {
 } from "./launchpad-composer-scope";
 import {
   QueuedMessageInspector,
-  QueuedThreadReferencePreview,
+  QueuedMessagePreview,
   QueuedRowGrip,
   QueuedRowIconButton,
   QueuedRowPausedLabel,
   QueuedRowPositionLabel,
 } from "./QueuedMessageInspector";
+import { formatQueuedMessagePreviewPlainText } from "./queued-message-preview";
 import {
   planQueuedTurnMove,
   queuedMoveAnchor,
@@ -631,6 +632,13 @@ export type ComposerProps = {
   launchpad?: NavigationLaunchpadDraft;
   /** Which machine the launchpad starts its thread on, and how to move it. */
   launchpadMachine?: LaunchpadMachineControl;
+  /**
+   * Title-rail slot for the launchpad machine chip. When provided as an
+   * element, the chip portals beside the backend chip where ThreadHeader
+   * names the machine afterwards; `null` waits for that slot to attach;
+   * `undefined` falls back to the Where panel.
+   */
+  launchpadMachineChipHost?: HTMLSpanElement | null;
   launchpadError?: string;
   launchpadConfigurationError?: string;
   onReloadLaunchpadConfiguration?: () => Promise<void>;
@@ -4948,11 +4956,11 @@ function useComposerController(props: ComposerProps) {
   const queuedReorderRows = useMemo(
     () => queuedTurns.map((queued): QueuedReorderRow => ({
       id: queued.id,
-      title: queued.title ?? formatDraftPreview(queued),
+      title: queued.title ?? formatQueuedMessagePreviewPlainText(formatDraftPreview(queued), threadLinks),
       group: queuedReorderGroup(queued, scheduleNow, ownerCanMoveQueuedTurns),
       ...(queued.paused ? { paused: true } : {}),
     })),
-    [queuedTurns, scheduleNow, ownerCanMoveQueuedTurns],
+    [queuedTurns, scheduleNow, ownerCanMoveQueuedTurns, threadLinks],
   );
   const queuedReorder = useQueuedRowReorder({
     rows: queuedReorderRows,
@@ -14027,6 +14035,7 @@ function useComposerController(props: ComposerProps) {
       {pendingSteer ? (
         <div
           className="composer__queued composer__queued--steer"
+          role="group"
           aria-label="Pending steer message"
         >
           <div className="composer__queued-copy">
@@ -14040,7 +14049,7 @@ function useComposerController(props: ComposerProps) {
                     : "Pending steer"}
             </span>
             <span className="composer__queued-text">
-              <QueuedThreadReferencePreview text={formatDraftPreview(pendingSteer)} />
+              <QueuedMessagePreview text={formatDraftPreview(pendingSteer)} />
             </span>
           </div>
           <QueuedImageAttachments
@@ -14086,6 +14095,7 @@ function useComposerController(props: ComposerProps) {
       {queuedPermissionLabel ? (
         <div
           className="composer__queued composer__queued--permissions"
+          role="group"
           aria-label="Queued permissions change"
         >
           <div className="composer__queued-copy">
@@ -14123,6 +14133,7 @@ function useComposerController(props: ComposerProps) {
       {prAutoDispatchPending ? (
         <div
           className="composer__queued composer__queued--scheduled"
+          role="group"
           aria-label="Scheduled PR auto-fix"
         >
           <div className="composer__queued-copy">
@@ -14213,7 +14224,11 @@ function useComposerController(props: ComposerProps) {
           : undefined;
         const failed = Boolean(queued.errorMessage || queued.manualReleaseRequired);
         const movable = queuedReorder.canMove(queued.id);
-        const queuedTitle = queued.title ?? formatDraftPreview(queued);
+        const queuedRawPreview = formatDraftPreview(queued);
+        const queuedTitle =
+          queuedReorderRows[index]?.title
+          ?? queued.title
+          ?? formatQueuedMessagePreviewPlainText(queuedRawPreview, threadLinks);
 
         return (
           <div
@@ -14236,6 +14251,7 @@ function useComposerController(props: ComposerProps) {
             data-queued-reorder-id={queued.id}
             onKeyDown={(event) => queuedReorder.onKeyDown(event, queued.id)}
             onPointerDown={(event) => queuedReorder.onPointerDown(event, queued.id)}
+            role="group"
             aria-label={
               queued.paused && queued.holdReason
                 ? index === 0
@@ -14502,7 +14518,7 @@ function useComposerController(props: ComposerProps) {
                   queued.title ? "" : "composer__queued-text--raw",
                 ].filter(Boolean).join(" ")}
               >
-                {queued.title ?? <QueuedThreadReferencePreview text={queuedTitle} />}
+                {queued.title ?? <QueuedMessagePreview text={queuedRawPreview} />}
               </span>
             </QueuedMessageInspector>
           </div>
@@ -14542,6 +14558,7 @@ function useComposerController(props: ComposerProps) {
       hasVisibleAttachments ? (
         <div
           className="composer__attachments"
+          role="group"
           aria-label={
             visibleFileAttachments.length > 0 || pdfPreviewReferences.length > 0
               ? "Attachments"
@@ -16408,6 +16425,34 @@ function useComposerController(props: ComposerProps) {
     return branch ? `local checkout on ${branch}` : "local checkout";
   }
 
+  function renderLaunchpadMachineChip(): ReactNode {
+    if (!props.launchpad || !launchpadMachine) return null;
+    return (
+      <LaunchpadMachineChip
+        control={launchpadMachine}
+        disabled={launchpadSubmitting}
+        menuPlacement="below"
+        onRetarget={(instanceId) => {
+          void (async () => {
+            const sourceScopeKey = latestDraftSnapshotRef.current.scopeKey;
+            const plan = await launchpadMachine.planRetarget?.(instanceId);
+            // The peer read can take a while. A draft only follows the
+            // operator if they are still on the launchpad it came from.
+            if (!plan || latestDraftSnapshotRef.current.scopeKey !== sourceScopeKey) {
+              return;
+            }
+            // The draft moves to the picked machine's launchpad.
+            prepareDraftRetarget(
+              plan.directoryKey,
+              instanceId ? { scope: "remote", instanceId } : undefined,
+            );
+            await plan.open();
+          })();
+        }}
+      />
+    );
+  }
+
   function renderLaunchpadWhere(): ReactNode {
     if (!props.launchpad) return null;
     const hasProjectPicker = Boolean(props.onSelectDirectoryFromPicker || props.onPickAndRegisterDirectory);
@@ -16520,30 +16565,9 @@ function useComposerController(props: ComposerProps) {
             </div>
           ) : null}
         </ComposerWhereSection>
-        {launchpadMachine ? (
+        {launchpadMachine && props.launchpadMachineChipHost === undefined ? (
           <ComposerWhereSection label="Machine">
-            <LaunchpadMachineChip
-              control={launchpadMachine}
-              disabled={launchpadSubmitting}
-              menuPlacement="below"
-              onRetarget={(instanceId) => {
-                void (async () => {
-                  const sourceScopeKey = latestDraftSnapshotRef.current.scopeKey;
-                  const plan = await launchpadMachine.planRetarget?.(instanceId);
-                  // The peer read can take a while. A draft only follows the
-                  // operator if they are still on the launchpad it came from.
-                  if (!plan || latestDraftSnapshotRef.current.scopeKey !== sourceScopeKey) {
-                    return;
-                  }
-                  // The draft moves to the picked machine's launchpad.
-                  prepareDraftRetarget(
-                    plan.directoryKey,
-                    instanceId ? { scope: "remote", instanceId } : undefined,
-                  );
-                  await plan.open();
-                })();
-              }}
-            />
+            {renderLaunchpadMachineChip()}
           </ComposerWhereSection>
         ) : null}
         {launchpadCodexEnvironmentOptions.length > 0 ? (
@@ -16734,7 +16758,7 @@ function useComposerController(props: ComposerProps) {
             // A thread's pill never names its provider, and without a model
             // list the pill (if any) holds only effort, so the provider
             // stays as a plain fact.
-            <span className="composer__fixed-value" aria-label="Provider">
+            <span className="composer__fixed-value">
               {formatOwnerProviderLabel(props.thread.source, props.thread.model, props.backends)}
             </span>
           ) : null}
@@ -16801,6 +16825,9 @@ function useComposerController(props: ComposerProps) {
           ) : null}
 
           {renderLaunchpadWhere()}
+          {props.launchpadMachineChipHost
+            ? createPortal(renderLaunchpadMachineChip(), props.launchpadMachineChipHost)
+            : null}
 
           {(props.launchpad || props.thread) && backend?.launchpadOptions?.serviceTiers?.length
             ? renderFoldSlot("details", (
@@ -17070,7 +17097,7 @@ function useComposerController(props: ComposerProps) {
    */
   function renderComposerDirectoryReferences(): ReactNode {
     return referencedDirectories.length > 0 ? (
-      <div className="composer__directory-references" aria-label="Referenced folders">
+      <div className="composer__directory-references" role="group" aria-label="Referenced folders">
         {referencedDirectories.map((directory) => (
           <span
             key={directory.key}
@@ -17116,6 +17143,7 @@ function useComposerController(props: ComposerProps) {
         data-folded-tiers={hasSetup ? composerRowFold.foldedTierCount : undefined}
         data-overflowing={hasSetup && composerRowFold.overflows ? "" : undefined}
         ref={hasSetup ? composerRowFold.rowRef : undefined}
+        role={hasSetup ? "group" : undefined}
         aria-label={
           props.launchpad
             ? "New thread settings"
@@ -17126,7 +17154,7 @@ function useComposerController(props: ComposerProps) {
       >
         {renderComposerToolbar()}
         {hasApplicationActions ? (
-          <div className="composer__application-actions" aria-label="Composer tools" data-composer-row-group="">
+          <div className="composer__application-actions" role="group" aria-label="Composer tools" data-composer-row-group="">
             <fieldset
               className="composer__pending-controls composer__pending-controls--dim"
               disabled={preparingSend}
@@ -18152,6 +18180,7 @@ function ComposerUnavailableRow({
         "composer__queued--unavailable",
         unavailableReason ? "composer__queued--failed" : "",
       ].filter(Boolean).join(" ")}
+      role="group"
       aria-label={label}
     >
       <div className="composer__queued-copy">
@@ -18196,6 +18225,7 @@ function ComposerQueuedAgentRow({
   return (
     <div
       className="composer__queued composer__queued--permissions"
+      role="group"
       aria-label="Queued Agent change"
     >
       <div className="composer__queued-copy">
@@ -18733,13 +18763,15 @@ function ContextWindowUsageCard({
           ) : null}
         </div>
       ) : null}
-      {typeof contextWindow.cumulativeTotalTokens === "number" ? (
+      {typeof contextWindow.cumulativeTotalTokens === "number" || contextWindow.cost ? (
         <div className="context-usage-card__section">
           <span className="context-usage-card__section-title">Session total</span>
-          <ContextUsageRow
-            label="Tokens"
-            value={formatCompactNumber(contextWindow.cumulativeTotalTokens)}
-          />
+          {typeof contextWindow.cumulativeTotalTokens === "number" ? (
+            <ContextUsageRow
+              label="Tokens"
+              value={formatCompactNumber(contextWindow.cumulativeTotalTokens)}
+            />
+          ) : null}
           {typeof contextWindow.cumulativeCachedInputTokens === "number" ? (
             <ContextUsageCacheMeter
               cachedTokens={contextWindow.cumulativeCachedInputTokens}
@@ -18758,6 +18790,12 @@ function ContextWindowUsageCard({
               value={formatCompactNumber(contextWindow.cumulativeReasoningOutputTokens)}
             />
           ) : null}
+          {contextWindow.cost ? (
+            <ContextUsageRow
+              label="Cost"
+              value={formatContextUsageCost(contextWindow.cost)}
+            />
+          ) : null}
         </div>
       ) : null}
       {opensUsage ? (
@@ -18767,6 +18805,19 @@ function ContextWindowUsageCard({
       ) : null}
     </>
   );
+}
+
+function formatContextUsageCost(cost: { amount: number; currency: string }): string {
+  const formattedAmount =
+    cost.amount >= 0.1
+      ? cost.amount.toFixed(2)
+      : (() => {
+          const precise = cost.amount.toFixed(3);
+          return precise.endsWith("0") ? cost.amount.toFixed(2) : precise;
+        })();
+  return cost.currency.toUpperCase() === "USD"
+    ? `$${formattedAmount}`
+    : `${formattedAmount} ${cost.currency}`;
 }
 
 function ContextUsageRow({ label, value }: { label: string; value: string }) {

@@ -24,6 +24,7 @@ import { hydrateComposerDraft } from "../composer-draft-hydration";
 import * as rateLimitSchedule from "../rate-limit-schedule";
 import { buildDirectoryReferenceMarkdown } from "../../../lib/directory-references";
 import "@testing-library/jest-dom/vitest";
+import axe from "axe-core";
 import { act, cleanup, createEvent, fireEvent, render, renderHook, screen, waitFor, within } from "../../../test/phase-probes";
 import userEvent from "@testing-library/user-event";
 import fc from "fast-check";
@@ -3226,6 +3227,217 @@ describe("Composer", () => {
       ]);
       // The terminal toggle lives in the thread header now.
       expect(screen.queryByRole("button", { name: /integrated terminal/ })).toBeNull();
+    });
+
+    it("exposes Composer tools with a valid ARIA group role when application launchers are icon-only", async () => {
+      const iconDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+      const iconOnlyApplications: ComponentProps<typeof Composer>["applications"] = {
+        ...applications,
+        editors: applications.editors.map((entry) => ({ ...entry, iconDataUrl })),
+        terminals: applications.terminals.map((entry) => ({ ...entry, iconDataUrl })),
+      };
+      const { container } = render(
+        <Composer
+          skills={[]}
+          applications={iconOnlyApplications}
+          thread={{
+            ...thread,
+            linkedDirectories: [{ id: "project", kind: "local", label: "Demo", path: "/repo/demo" }],
+          }}
+        />,
+      );
+      const toolsContainer = container.querySelector(".composer__application-actions");
+      expect(toolsContainer).not.toBeNull();
+      const results = await axe.run(toolsContainer!, {
+        runOnly: ["aria-prohibited-attr"],
+      });
+      expect(results.violations).toEqual([]);
+      expect(results.incomplete).toEqual([]);
+      expect(screen.getByRole("group", { name: "Composer tools" })).toBe(toolsContainer);
+    });
+
+    it("gives all labelled composer band, attachment, reference, and settings containers valid ARIA group roles", async () => {
+      const assertValidAriaGroup = async (element: Element | null, expectedName: string) => {
+        expect(element).not.toBeNull();
+        const results = await axe.run(element!, {
+          runOnly: ["aria-prohibited-attr"],
+        });
+        expect(results.violations).toEqual([]);
+        expect(results.incomplete).toEqual([]);
+        expect(element).toHaveAttribute("role", "group");
+        expect(element).toHaveAttribute("aria-label", expectedName);
+      };
+
+      // 1. Thread composer with queued permissions, queued Agent change,
+      //    scheduled PR auto-fix, unavailable notice, queued message,
+      //    pending steer, pasted image attachment, referenced folder, and
+      //    thread settings row.
+      let resolveSteer: (() => void) | undefined;
+      const steerTurn = vi.fn(
+        () =>
+          new Promise<{ backend: "codex"; threadId: string; turnId: string }>((resolve) => {
+            resolveSteer = () =>
+              resolve({ backend: "codex", threadId: "a11y-thread", turnId: "turn-1" });
+          }),
+      );
+      const { result: draftStoreHook } = renderHook(useComposerDraftStore);
+      const draftStore = draftStoreHook.current;
+      draftStore.setQueuedTurns(buildThreadComposerScopeKey("codex", "a11y-thread"), [
+        {
+          id: "queued-1",
+          text: "Follow up after this turn",
+          input: [{ type: "text", text: "Follow up after this turn" }],
+          imageAttachments: [],
+          fileAttachments: [],
+        },
+      ]);
+      const { container, unmount } = render(
+        <Composer
+          activeTurnId="turn-1"
+          backends={[
+            {
+              ...backendSummary("codex"),
+              capabilities: {
+                ...backendSummary("codex").capabilities,
+                steerTurn: true,
+              },
+            },
+          ]}
+          desktopApi={{
+            startTurn: vi.fn(),
+            steerTurn,
+            setThreadAgent: vi.fn(),
+          }}
+          directories={[
+            {
+              key: "directory:/repo/demo",
+              kind: "directory",
+              label: "Demo",
+              path: "/repo/demo",
+            },
+          ]}
+          disabled={false}
+          draftStore={draftStore}
+          skills={[]}
+          thread={{
+            id: "a11y-thread",
+            title: "Audit thread",
+            titleSource: "explicit",
+            source: "codex",
+            executionMode: "default",
+            queuedExecutionMode: "full-access",
+            agentChange: { enabled: true },
+            linkedDirectories: [],
+            inbox: { inInbox: false },
+            prAutoDispatchEnabled: true,
+            prAutoDispatchPending: {
+              fingerprint: "fp-a11y",
+              prKey: "github.com/pwrdrvr/PwrAgent#42",
+              prNumber: 42,
+              prTitle: "Audit PR",
+              prUrl: "https://github.com/pwrdrvr/PwrAgent/pull/42",
+              headSha: "b".repeat(40),
+              eventKinds: ["ci-failure"],
+              createdAt: Date.now(),
+              scheduledAt: Date.now() + 30_000,
+            },
+          }}
+          unavailableReason="Codex profile not logged in."
+        />,
+      );
+
+      const textarea = screen.getByLabelText("Reply");
+      // Trigger pending steer row.
+      fireEvent.change(textarea, { target: { value: "Steer now" } });
+      fireEvent.keyDown(textarea, { key: "Enter", metaKey: true });
+      await waitFor(() => expect(steerTurn).toHaveBeenCalledTimes(1));
+      await act(async () => {
+        resolveSteer?.();
+      });
+
+      // Trigger referenced folders + pasted image attachments.
+      fireEvent.change(textarea, {
+        target: { value: buildDirectoryReferenceMarkdown({ label: "Demo", path: "/repo/demo" }) },
+      });
+      const file = new File([new Uint8Array([1, 2, 3])], "shot.png", { type: "image/png" });
+      fireEvent.paste(textarea, {
+        clipboardData: {
+          files: [],
+          items: [{ kind: "file", type: file.type, getAsFile: () => file }],
+        },
+      });
+      expect(await screen.findByText("3 B")).toBeInTheDocument();
+
+      await assertValidAriaGroup(
+        container.querySelector(".composer__queued--steer"),
+        "Pending steer message",
+      );
+      await assertValidAriaGroup(
+        container.querySelector(".composer__queued--permissions[aria-label='Queued permissions change']"),
+        "Queued permissions change",
+      );
+      await assertValidAriaGroup(
+        container.querySelector(".composer__queued--permissions[aria-label='Queued Agent change']"),
+        "Queued Agent change",
+      );
+      await assertValidAriaGroup(
+        container.querySelector(".composer__queued--scheduled"),
+        "Scheduled PR auto-fix",
+      );
+      await assertValidAriaGroup(
+        container.querySelector(".composer__queued--message"),
+        "Queued message",
+      );
+      await assertValidAriaGroup(
+        container.querySelector(".composer__queued--unavailable"),
+        "Unavailable",
+      );
+      await assertValidAriaGroup(
+        container.querySelector(".composer__attachments"),
+        "Pasted images",
+      );
+      await assertValidAriaGroup(
+        container.querySelector(".composer__directory-references"),
+        "Referenced folders",
+      );
+      await assertValidAriaGroup(
+        container.querySelector(".composer__setup"),
+        "Thread settings",
+      );
+
+      unmount();
+
+      // 2. Launchpad setup row ("New thread settings").
+      const launchpadRender = render(
+        <Composer
+          backends={[backendSummary("codex")]}
+          launchpad={{
+            directoryKey: "directory:/repo/demo",
+            directoryKind: "directory",
+            directoryLabel: "Demo",
+            directoryPath: "/repo/demo",
+            backend: "codex",
+            executionMode: "default",
+            prompt: "",
+            workMode: "local",
+            createdAt: 1,
+            updatedAt: 1,
+          }}
+          skills={[]}
+        />,
+      );
+      await assertValidAriaGroup(
+        launchpadRender.container.querySelector(".composer__setup"),
+        "New thread settings",
+      );
+      launchpadRender.unmount();
+
+      // 3. Plain footer with neither launchpad nor thread keeps no role or aria-label.
+      const bareRender = render(<Composer skills={[]} />);
+      const footer = bareRender.container.querySelector(".composer__footer");
+      expect(footer).not.toBeNull();
+      expect(footer).not.toHaveAttribute("role");
+      expect(footer).not.toHaveAttribute("aria-label");
     });
 
     it("disables the application launchers while a send is being prepared", async () => {
@@ -6950,6 +7162,43 @@ describe("Composer", () => {
 
     fireEvent.mouseLeave(moon);
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  });
+
+  it("renders reported session cost in the context usage card when present", () => {
+    const thread: NavigationThreadSummary = {
+      id: "thread-acp-cost",
+      title: "ACP cost usage",
+      titleSource: "explicit",
+      source: "acp:kimi",
+      executionMode: "default",
+      linkedDirectories: [],
+      inbox: { inInbox: false },
+    };
+
+    render(
+      <Composer
+        backends={[backendSummary("codex")]}
+        contextWindow={{
+          totalTokens: 40_000,
+          modelContextWindow: 200_000,
+          remainingTokens: 160_000,
+          usedPercent: 20,
+          remainingPercent: 80,
+          cost: { amount: 0.045, currency: "USD" },
+        }}
+        disabled={false}
+        skills={[]}
+        thread={thread}
+      />,
+    );
+
+    const moon = screen.getByRole("img", { name: /Context window/ });
+    fireEvent.mouseEnter(moon);
+
+    const card = screen.getByRole("tooltip");
+    expect(within(card).getByText("Session total")).toBeInTheDocument();
+    expect(within(card).getByText("Cost")).toBeInTheDocument();
+    expect(within(card).getByText("$0.045")).toBeInTheDocument();
   });
 
   it("live-updates the open context usage card as token usage changes", () => {
@@ -16147,7 +16396,7 @@ describe("Composer", () => {
       if (status === "failed") {
         await waitFor(() => expect(screen.getByText("Could not queue follow-up")).toBeInTheDocument());
         expect(onShowNotice).not.toHaveBeenCalled();
-        expect(screen.getByLabelText("Pending steer message")).toHaveTextContent("Was `/etc` protected on Linux, I hope?");
+        expect(screen.getByLabelText("Pending steer message")).toHaveTextContent("Was /etc protected on Linux, I hope?");
         expect(startTurn).not.toHaveBeenCalled();
         return;
       }
@@ -16159,7 +16408,7 @@ describe("Composer", () => {
       }));
       expect(steerTurn).toHaveBeenCalledOnce();
       expect(startTurn).not.toHaveBeenCalled();
-      expect(screen.getByLabelText("Queued message")).toHaveTextContent("Was `/etc` protected on Linux, I hope?");
+      expect(screen.getByLabelText("Queued message")).toHaveTextContent("Was /etc protected on Linux, I hope?");
       expect(screen.queryByLabelText("Pending steer message")).not.toBeInTheDocument();
       expect(screen.queryByText("Action failed")).not.toBeInTheDocument();
       expect(screen.getByLabelText("Reply")).toHaveValue("");

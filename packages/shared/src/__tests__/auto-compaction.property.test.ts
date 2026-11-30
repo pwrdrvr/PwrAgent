@@ -1,11 +1,17 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import {
+  CLAUDE_API_CACHE_TTL_MS,
+  CLAUDE_IDLE_COMPACTION_LEAD_MS,
+  CLAUDE_SUBSCRIPTION_CACHE_TTL_MS,
+  DEFAULT_IDLE_COMPACTION_MIN_TOKENS,
   describeAutoCompactionModelPattern,
   effectiveAutoCompactionRules,
   matchAutoCompactionRule,
   normalizeAutoCompactionRule,
   resolveAutoCompactionThreshold,
+  resolveIdleAutoCompactionPolicy,
+  type ClaudePromptCacheTier,
   type DesktopAutoCompactionRule,
 } from "../auto-compaction";
 
@@ -35,24 +41,36 @@ describe("auto-compaction rules", () => {
     })).toBeUndefined();
   });
 
+  it("does not apply the Antigravity built-in default to other providers", () => {
+    for (const backend of ["codex", "claude", "acp:gemini"]) {
+      expect(resolveAutoCompactionThreshold({
+        rules: effectiveAutoCompactionRules(undefined),
+        backend,
+        model: "gemini-4-neon-high",
+        reportedContextWindow: 1_048_576,
+      })).toBeUndefined();
+    }
+  });
+
   it("lets a saved rule with the default's key turn the default off", () => {
-    const rules = effectiveAutoCompactionRules([{ provider: "*", model: "gemini-*", enabled: false }]);
+    const rules = effectiveAutoCompactionRules([{ provider: "acp:antigravity", model: "gemini-*", enabled: false }]);
     expect(rules).toHaveLength(1);
     expect(rules[0]).toMatchObject({ source: "settings", overridesBuiltin: true, enabled: false });
     expect(resolveAutoCompactionThreshold({
-      rules, backend: "acp:gemini", model: "gemini-3-pro", reportedContextWindow: 1_000_000,
+      rules, backend: "acp:antigravity", model: "gemini-3-pro", reportedContextWindow: 1_000_000,
     })).toBeUndefined();
   });
 
   it("prefers a rule for this provider over one for every provider", () => {
     const rules = effectiveAutoCompactionRules([
-      { provider: "acp:antigravity", model: "gemini-*", enabled: true, contextWindowTokens: 300_000 },
+      { provider: "*", model: "gpt-*", enabled: true, contextWindowTokens: 512_000 },
+      { provider: "codex", model: "gpt-*", enabled: true, contextWindowTokens: 300_000 },
     ]);
     expect(resolveAutoCompactionThreshold({
-      rules, backend: "acp:antigravity", model: "gemini-4-neon", reportedContextWindow: 1_048_576,
+      rules, backend: "codex", model: "gpt-5.4", reportedContextWindow: 1_048_576,
     })?.effectiveContextWindow).toBe(300_000);
     expect(resolveAutoCompactionThreshold({
-      rules, backend: "acp:gemini", model: "gemini-4-neon", reportedContextWindow: 1_048_576,
+      rules, backend: "acp:opencode", model: "gpt-5.4", reportedContextWindow: 1_048_576,
     })?.effectiveContextWindow).toBe(512_000);
   });
 
@@ -107,6 +125,82 @@ describe("auto-compaction rules", () => {
         const backward = matchAutoCompactionRule(effectiveAutoCompactionRules([...saved].reverse()), { backend, model });
         expect(backward && { provider: backward.provider, model: backward.model })
           .toEqual(forward && { provider: forward.provider, model: forward.model });
+      },
+    ));
+  });
+
+  it("never leaks built-in defaults onto providers other than Antigravity regardless of saved rules", () => {
+    fc.assert(fc.property(
+      fc.array(ruleArb, { maxLength: 8 }),
+      fc.constantFrom("codex", "claude", "acp:gemini", "acp:opencode"),
+      fc.constantFrom("gemini-4-neon", "gemini-3-pro", "gpt-5", "claude-sonnet-5-5"),
+      (saved, backend, model) => {
+        const matched = matchAutoCompactionRule(effectiveAutoCompactionRules(saved), { backend, model });
+        if (!matched) return;
+        expect(matched.source).not.toBe("builtin");
+        expect(matched.overridesBuiltin).not.toBe(true);
+      },
+    ));
+  });
+
+  it("resolves opt-in Claude prompt-cache idle compaction to 1h for subscription and 5m for API, with 2m lead", () => {
+    const rules = effectiveAutoCompactionRules([
+      { provider: "claude", model: "*", enabled: true, idleBeforeCacheExpiry: true },
+    ]);
+    expect(resolveIdleAutoCompactionPolicy({
+      rules,
+      backend: "claude",
+      model: "claude-sonnet-5-5",
+      promptCacheTier: "subscription",
+    })).toEqual({
+      cacheTtlMs: CLAUDE_SUBSCRIPTION_CACHE_TTL_MS,
+      leadMs: CLAUDE_IDLE_COMPACTION_LEAD_MS,
+      minTokens: DEFAULT_IDLE_COMPACTION_MIN_TOKENS,
+    });
+    expect(resolveIdleAutoCompactionPolicy({
+      rules,
+      backend: "claude",
+      model: "claude-sonnet-5-5",
+      promptCacheTier: "api",
+    })).toEqual({
+      cacheTtlMs: CLAUDE_API_CACHE_TTL_MS,
+      leadMs: CLAUDE_IDLE_COMPACTION_LEAD_MS,
+      minTokens: DEFAULT_IDLE_COMPACTION_MIN_TOKENS,
+    });
+    // Without knowing the auth tier and with no explicit TTL override, do not guess.
+    expect(resolveIdleAutoCompactionPolicy({
+      rules,
+      backend: "claude",
+      model: "claude-sonnet-5-5",
+    })).toBeUndefined();
+  });
+
+  it("keeps idle compaction opt-in and guarantees resolved leadMs is strictly inside cacheTtlMs", () => {
+    const idleRuleArb: fc.Arbitrary<DesktopAutoCompactionRule> = fc.record({
+      provider: fc.constantFrom("*", "claude", "codex"),
+      model: fc.constantFrom("*", "claude-*", "claude-sonnet-5-5"),
+      enabled: fc.boolean(),
+      idleBeforeCacheExpiry: fc.boolean(),
+      idleCacheTtlMinutes: fc.option(fc.integer({ min: 1, max: 180 }), { nil: undefined }),
+      idleLeadMinutes: fc.option(fc.integer({ min: 1, max: 40 }), { nil: undefined }),
+      idleMinTokens: fc.option(fc.integer({ min: 0, max: 200_000 }), { nil: undefined }),
+    }).map((rule) => normalizeAutoCompactionRule(rule)!);
+
+    fc.assert(fc.property(
+      fc.array(idleRuleArb, { maxLength: 6 }),
+      fc.constantFrom("claude", "codex"),
+      fc.constantFrom("claude-sonnet-5-5", "gpt-5"),
+      fc.option(fc.constantFrom<ClaudePromptCacheTier>("subscription", "api"), { nil: undefined }),
+      (saved, backend, model, promptCacheTier) => {
+        const rules = effectiveAutoCompactionRules(saved);
+        const policy = resolveIdleAutoCompactionPolicy({ rules, backend, model, promptCacheTier });
+        if (!policy) return;
+        expect(policy.leadMs).toBeGreaterThan(0);
+        expect(policy.leadMs).toBeLessThan(policy.cacheTtlMs);
+        expect(policy.minTokens).toBeGreaterThanOrEqual(1_000);
+        const matched = matchAutoCompactionRule(rules, { backend, model });
+        expect(matched?.enabled).toBe(true);
+        expect(matched?.idleBeforeCacheExpiry).toBe(true);
       },
     ));
   });

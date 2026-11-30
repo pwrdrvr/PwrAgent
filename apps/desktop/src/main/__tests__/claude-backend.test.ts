@@ -18,7 +18,8 @@ import { ClaudeSessionReaderError } from "../claude/claude-session-reader";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
 import { CLAUDE_SELF_STARTED_TURN_HELD_REASON } from "../claude/claude-self-started-turns";
 import {
-  CLAUDE_FORGE_TOOLS, CLAUDE_MCP_GATEWAY_TOOL, CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS, claudeAllowedTools, createClaudePermissionHandler, claudePermissionMode,
+  CLAUDE_FORGE_TOOLS, CLAUDE_MCP_GATEWAY_TOOL, CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
+  CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS, claudeAllowedTools, createClaudePermissionHandler, claudePermissionMode,
   threadExecutionModeForClaudePermission,
 } from "../claude/claude-permissions";
 import { createClaudeElicitationHandler } from "../claude/claude-elicitation";
@@ -194,7 +195,12 @@ describe("Claude SDK backend", () => {
     const without = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
     await f.backend.startTurn({ threadId: without.threadId, input: [{ type: "text", text: "Hi" }], mcpServers: { crm: pwragent } });
     await f.waitForTurn();
-    expect(f.queries[0].allowedTools).toEqual([CLAUDE_MCP_GATEWAY_TOOL, ...CLAUDE_FORGE_TOOLS, ...CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS]);
+    expect(f.queries[0].allowedTools).toEqual([
+      CLAUDE_MCP_GATEWAY_TOOL,
+      ...CLAUDE_FORGE_TOOLS,
+      ...CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
+      ...CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS,
+    ]);
     expect(CLAUDE_MCP_GATEWAY_TOOL).toBe("mcp__pwragent__call_mcp_tool");
     expect(f.queries[1]).not.toHaveProperty("allowedTools");
     await f.backend.close();
@@ -229,7 +235,12 @@ describe("Claude SDK backend", () => {
         expect(controls.setMcpServers).toHaveBeenCalledWith({ pwragent });
       } else {
         expect(f.run).toHaveBeenCalledTimes(2);
-        expect(f.queries[1].allowedTools).toEqual([CLAUDE_MCP_GATEWAY_TOOL, ...CLAUDE_FORGE_TOOLS, ...CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS]);
+        expect(f.queries[1].allowedTools).toEqual([
+          CLAUDE_MCP_GATEWAY_TOOL,
+          ...CLAUDE_FORGE_TOOLS,
+          ...CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
+          ...CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS,
+        ]);
       }
       await f.backend.close();
     }
@@ -3356,7 +3367,14 @@ describe("Claude SDK backend", () => {
       name: "tool rules",
       base: { mcpServers: {} },
       change: () => ({ mcpServers: { pwragent } }),
-      applied: () => ({ allowedTools: [CLAUDE_MCP_GATEWAY_TOOL, ...CLAUDE_FORGE_TOOLS, ...CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS] }),
+      applied: () => ({
+        allowedTools: [
+          CLAUDE_MCP_GATEWAY_TOOL,
+          ...CLAUDE_FORGE_TOOLS,
+          ...CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
+          ...CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS,
+        ],
+      }),
     }];
 
     it.each(settings)("defers $name and keeps the process for the wake, then relaunches with it", async (setting) => {
@@ -4033,7 +4051,12 @@ describe("Claude permission bridge", () => {
   it("pre-allows only the gateway's invocation tool and the forge tools, and only on PwrAgent's own server", () => {
     const server = { type: "http" as const, url: "http://127.0.0.1:9/mcp" };
     const allowed = claudeAllowedTools({ pwragent: server, crm: server });
-    expect(allowed).toEqual(["mcp__pwragent__call_mcp_tool", ...CLAUDE_FORGE_TOOLS, ...CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS]);
+    expect(allowed).toEqual([
+      "mcp__pwragent__call_mcp_tool",
+      ...CLAUDE_FORGE_TOOLS,
+      ...CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
+      ...CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS,
+    ]);
     expect(allowed).toEqual(expect.arrayContaining([
       "mcp__pwragent__get_forge_status",
       "mcp__pwragent__get_pull_request",
@@ -5603,5 +5626,45 @@ describe("Claude history turn ends", () => {
     for (const entry of forked) expect(entry.turn).toMatchObject({ id: turnId, status: "completed" });
     // The fork's copy is self-contained: each entry carries the stamp.
     expect((await historyLines(f.root, threadId)).every((line) => line.type !== "pwragent_turn_end")).toBe(true);
+  });
+
+  it("prioritizes explicit API authMethod over stale planLimits and rejects expired/unauthenticated sessions in promptCacheTier", async () => {
+    const f = await fixture();
+    const internals = f.backend as unknown as {
+      installation: { authStatus: string; authMethod?: string };
+      authObservation: { expired: boolean };
+      planLimits: { snapshot: (provider: string) => { plan?: string } | undefined };
+    };
+    const snapshotSpy = vi.spyOn(internals.planLimits, "snapshot");
+
+    // Explicit API/gateway/external authMethod must return "api" even when stale planLimits exist.
+    snapshotSpy.mockReturnValue({ plan: "pro" });
+    internals.authObservation.expired = false;
+    for (const authMethod of ["api-key", "gateway", "external"] as const) {
+      internals.installation = { authStatus: "signed-in", authMethod };
+      expect(f.backend.promptCacheTier()).toBe("api");
+    }
+
+    // Explicit claude-account returns "subscription".
+    snapshotSpy.mockReturnValue(undefined);
+    internals.installation = { authStatus: "signed-in", authMethod: "claude-account" };
+    expect(f.backend.promptCacheTier()).toBe("subscription");
+
+    // Sign-in-required or expired session must return undefined even with planLimits/authMethod present.
+    snapshotSpy.mockReturnValue({ plan: "pro" });
+    internals.installation = { authStatus: "sign-in-required", authMethod: "claude-account" };
+    expect(f.backend.promptCacheTier()).toBeUndefined();
+
+    internals.installation = { authStatus: "signed-in", authMethod: "claude-account" };
+    internals.authObservation.expired = true;
+    expect(f.backend.promptCacheTier()).toBeUndefined();
+
+    // Absent authMethod falls back to planLimits only while signed in and not expired.
+    internals.authObservation.expired = false;
+    internals.installation = { authStatus: "signed-in" };
+    expect(f.backend.promptCacheTier()).toBe("subscription");
+
+    snapshotSpy.mockReturnValue(undefined);
+    expect(f.backend.promptCacheTier()).toBeUndefined();
   });
 });

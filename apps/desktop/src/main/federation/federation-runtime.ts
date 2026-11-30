@@ -991,6 +991,7 @@ export function federationEventClassForMethod(
   if (
     method === "item/tool/requestUserInput"
     || method === "mcpServer/elicitation/request"
+    || method === "mcpServer/elicitation/complete"
     || method === "applyPatchApproval"
     || method === "execCommandApproval"
     || method === "serverRequest/resolved"
@@ -8061,12 +8062,24 @@ async function mountRemoteParentForLocalChild(
       instanceLabel,
     }]);
   } else {
+    const updatedParentOrders: Array<{ backend: AppServerBackendKind; parentThreadId: string }> = [];
     await overlayStore.addRemoteThreadPin({
       ref,
       summary,
       instanceLabel,
       pinnedVia: "companion",
+      localInstanceId,
+      onLocalParentSubthreadOrderUpdated: (parent) => updatedParentOrders.push(parent),
     });
+    for (const parent of updatedParentOrders) {
+      await getDesktopBackendRegistry().publishLocalEvent({
+        backend: parent.backend,
+        notification: {
+          method: "thread/subthreadOrder/updated",
+          params: { parentThreadId: parent.parentThreadId },
+        },
+      });
+    }
   }
 
   const launchpadDirectoryKey =
@@ -8194,7 +8207,7 @@ function localBackendOperations(
       return markLocalNavigationDirectorySeen(request);
     },
     async removeNavigationDirectory(request) {
-      return removeLocalNavigationDirectory(request);
+      return removeLocalNavigationDirectory(request, (member) => this.archiveThread(member));
     },
     async getNavigationLaunchpadConfig(request, rpcOptions) {
       return withFederationNavigationConsumer(rpcOptions, (consumerId, scopeKey) =>
@@ -8599,12 +8612,30 @@ function localBackendOperations(
       if (!isRemoteFederationTarget(target)) {
         throw new Error("A federated child mount must target a remote instance.");
       }
+      let localInstanceId: string | undefined;
+      try {
+        localInstanceId = getDesktopFederationRuntime().localFederationInstanceId();
+      } catch {
+        // Without a federation identity no remote child can match a local parent.
+      }
+      const updatedParentOrders: Array<{ backend: AppServerBackendKind; parentThreadId: string }> = [];
       await getDesktopOverlayStore().addRemoteThreadPin({
         ref: request.ref,
         summary: request.summary,
         instanceLabel: request.instanceLabel,
         pinnedVia: "child",
+        localInstanceId,
+        onLocalParentSubthreadOrderUpdated: (parent) => updatedParentOrders.push(parent),
       });
+      for (const parent of updatedParentOrders) {
+        await getDesktopBackendRegistry().publishLocalEvent({
+          backend: parent.backend,
+          notification: {
+            method: "thread/subthreadOrder/updated",
+            params: { parentThreadId: parent.parentThreadId },
+          },
+        });
+      }
       await getDesktopBackendRegistry().publishLocalEvent({
         backend: request.ref.backend,
         notification: {
@@ -9136,11 +9167,16 @@ function localBackendOperations(
           };
         }
         const directory = linkedDirectoryForRegistration(registered);
-        await getDesktopBackendRegistry().withArchiveWorkspaceWrite([directory.worktreePath ?? directory.path], async () => await getDesktopOverlayStore().addLinkedDirectory({
+        const updatedOverlay = await getDesktopBackendRegistry().withArchiveWorkspaceWrite([directory.worktreePath ?? directory.path], async () => await getDesktopOverlayStore().addLinkedDirectory({
           backend,
           threadId: request.threadId,
           directory,
         }));
+        await getDesktopBackendRegistry().syncThreadAdditionalDirectories?.({
+          backend,
+          threadId: request.threadId,
+          directories: updatedOverlay?.extraLinkedDirectories ?? [directory],
+        });
         await getDesktopBackendRegistry().publishLocalEvent({
           backend,
           notification: {

@@ -65,7 +65,7 @@ export function CodexSkillProfileControl(props: CodexSkillProfileControlProps) {
   if (props.snapshot) {
     const { label, tooltip } = describeCodexSkillProfileSnapshot(props.snapshot, props.profiles);
     return (
-      <span className="composer__fixed-value tooltip-target" aria-label="Skill profile" data-tooltip={tooltip} tabIndex={0}>
+      <span className="composer__fixed-value tooltip-target" role="group" aria-label="Skill profile" data-tooltip={tooltip} tabIndex={0}>
         <SkillIcon size={13} aria-hidden="true" />
         {label}
       </span>

@@ -4721,6 +4721,52 @@ describe("sqlite write metrics", () => {
     });
   });
 
+  it("holds a federated child mount with local parent subthreadOrder prepend to one commit", async () => {
+    await store.setThreadParent({
+      backend: "codex",
+      threadId: "local-sibling",
+      parentThreadId: "thread-parent",
+      parentThreadBackend: "codex",
+    });
+    const pinArgs = {
+      ref: buildFederatedThreadRef({
+        backend: "claude",
+        instanceId: "pwr_child",
+        threadId: "thread-remote-child",
+      }),
+      instanceLabel: "Child Mac",
+      pinnedVia: "child" as const,
+      localInstanceId: "pwr_parent",
+      summary: {
+        source: "claude" as const,
+        id: "thread-remote-child",
+        title: "Remote child",
+        titleSource: "fallback" as const,
+        linkedDirectories: [],
+        inbox: { inInbox: false },
+        parentThreadId: "thread-parent",
+        parentThreadBackend: "codex" as const,
+        parentThreadInstanceId: "pwr_parent",
+      },
+    };
+    const { writes } = await measureSqliteWrites(async () => {
+      await store.addRemoteThreadPin(pinArgs);
+    });
+    expect((await store.getThreadOverlayState({ backend: "codex", threadId: "thread-parent" }))?.subthreadOrder)
+      .toEqual(["thread-remote-child", "local-sibling"]);
+    expectSqliteWriteBudget({
+      note: "one atomic commit for remote pin, routing target, and local parent subthreadOrder prepend; at 20 mounts/day and ~37 KiB/commit, ~0.74 MB/day; no idle writes",
+      scenario: "federated-child-mount-local-parent-order",
+      writes,
+    });
+    const remount = await measureSqliteWrites(async () => {
+      await store.addRemoteThreadPin(pinArgs);
+    });
+    expect(remount.writes.commits).toBe(1);
+    expect(remount.writes.statements).toBe(2);
+    expect(remount.writes.rowsChanged).toBe(2);
+  });
+
   it("holds federated child archive-ungrouping to its write budget", async () => {
     const ref = buildFederatedThreadRef({
       backend: "codex",

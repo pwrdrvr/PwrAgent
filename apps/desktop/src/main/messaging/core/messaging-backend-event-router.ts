@@ -350,11 +350,17 @@ export class MessagingBackendEventRouter {
         revokedAt: this.context.now(),
       });
     }
-    if (event.notification.method === "thread/tokenUsage/updated") {
+    if (
+      event.notification.method === "thread/tokenUsage/updated"
+      || event.notification.method === "thread/contextWindow/updated"
+    ) {
       this.context.host().rememberContextUsageSummary(event);
       return;
     }
-    if (event.notification.method === "serverRequest/resolved") {
+    if (
+      event.notification.method === "serverRequest/resolved"
+      || event.notification.method === "mcpServer/elicitation/complete"
+    ) {
       await this.context.host().handleBackendRequestResolved(event);
       return;
     }
@@ -912,6 +918,32 @@ export class MessagingBackendEventRouter {
         && !automationTurnEvent
       ) {
         await this.context.host().deliverResponseBlockedNotice(responseBlock, event, binding);
+      }
+
+      if (
+        event.notification.method === "warning"
+        && event.notification.params.presentation !== "activity-only"
+        && !suppressSourceResponse
+        && !automationTurnEvent
+        && !privateReplyCompletion
+      ) {
+        const rawWarningMessage = event.notification.params.message;
+        const warningMessage =
+          typeof rawWarningMessage === "string" ? rawWarningMessage.trim() : "";
+        if (warningMessage) {
+          const warningKey = `${binding.id}\0warning\0${activeTurn?.turnId ?? "idle"}\0${warningMessage}`;
+          if (!this.context.host().deliveredThreadNoticeKeys.has(warningKey)) {
+            rememberBoundedKey(this.context.host().deliveredThreadNoticeKeys, warningKey);
+            await this.context.host().deliver({
+              id: this.context.host().newIntentId("thread-warning"),
+              kind: "message",
+              bindingId: binding.id,
+              createdAt: this.context.now(),
+              role: "system",
+              parts: [{ type: "text", text: `Warning: ${warningMessage}`, markdown: "plain" }],
+            }, binding);
+          }
+        }
       }
 
       if (completedPlan && !automationTurnEvent && !suppressSourceResponse) {

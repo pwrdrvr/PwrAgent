@@ -20,6 +20,7 @@ import type {
   AppServerMcpElicitationSchema,
   AppServerPendingRequestNotification,
   AppServerThreadMessageEntry,
+  AppServerThreadReasoningEntry,
   AppServerThreadReplay,
   AppServerThreadMessagePart,
   ThreadExecutionMode,
@@ -44,6 +45,7 @@ import {
   readAcpUpdateTimestamp,
   loadAcpReplayKit,
   type AcpReplayKit,
+  type AcpSessionReasoningDelta,
   type AcpSessionReplayNormalizerOptions,
   type AcpSessionUpdate,
   type AcpReplayPromptIdentity,
@@ -404,6 +406,7 @@ type AcpCompactPromptUsage = {
 
 type AcpActiveTurn = {
   assistantText: string;
+  lastAssistantMessageItemId?: string;
   hasAssistantImage?: boolean;
   /** The agent compacted its history while this prompt ran. */
   compacted?: boolean;
@@ -454,6 +457,8 @@ type AcpHydratedSessionHistory = {
 type AcpSessionUpdateEvent = {
   assistantMessageItemId?: string;
   completedAssistantMessage?: AppServerThreadMessageEntry;
+  completedReasoning?: AppServerThreadReasoningEntry;
+  reasoningDelta?: AcpSessionReasoningDelta;
   fromSessionLoad?: boolean;
   contextUsageSource?: "compaction" | "session";
   completedAcpCompactionRequest?: true;
@@ -488,6 +493,7 @@ export type AcpAgentClientOptions = {
   onSessionUpdate?: (event: AcpSessionUpdateEvent) => Promise<void> | void;
   onPromptError?: (event: {
     completedAssistantMessage?: AppServerThreadMessageEntry;
+    completedReasoning?: AppServerThreadReasoningEntry;
     sessionId: string;
     turnId: string;
     error: unknown;
@@ -534,7 +540,11 @@ export type AcpAgentClientOptions = {
   /** Optional MCP-over-ACP bridge for `mcp/{connect,message,disconnect}`. */
   mcpBridge?: AcpMcpBridge;
   /** Invoked when an agent sends `elicitation/complete` (or a dialect equivalent). */
-  onElicitationComplete?: (event: { elicitationId: string; sessionId?: string }) => void;
+  onElicitationComplete?: (event: {
+    elicitationId: string;
+    sessionId?: string;
+    requestId?: string;
+  }) => void;
   /** Invoked when an agent sends `$/cancel_request`. */
   onRequestCancelled?: (event: { requestId: JsonRpcId }) => void;
 };
@@ -624,7 +634,7 @@ export class AcpAgentClient {
   private readonly sessionAdditionalDirectories = new Map<string, string[]>();
   private readonly openUrlElicitations = new Map<
     string,
-    { sessionId?: string; completedAt?: number }
+    { sessionId?: string; requestId?: string; completedAt?: number }
   >();
   private readonly v2PromptWaiters = new Map<
     string,
@@ -897,10 +907,14 @@ export class AcpAgentClient {
     options: Omit<AcpSessionLoadOptions, "preferResume"> = {},
   ): Promise<unknown> {
     return await this.withOperation(async () => {
-      return await this.loadSessionFromAgent(metadata, {
-        ...options,
-        preferResume: true,
-      });
+      return await this.ensureSessionOperation(
+        metadata,
+        {
+          ...options,
+          preferResume: true,
+        },
+        { forceLoad: true },
+      );
     });
   }
 
@@ -926,7 +940,9 @@ export class AcpAgentClient {
       const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
       const cwd = params.cwd ?? sourceMetadata?.cwd ?? process.cwd();
       const additionalDirectories =
-        params.additionalDirectories ?? this.sessionAdditionalDirectories.get(params.sessionId);
+        params.additionalDirectories
+        ?? this.sessionAdditionalDirectories.get(params.sessionId)
+        ?? sourceMetadata?.additionalDirectories;
       const mcpRegistration = await this.buildMcpServers({
         cwd,
       });
@@ -963,6 +979,9 @@ export class AcpAgentClient {
         title: params.title ?? sourceMetadata?.title ?? "Untitled thread",
         titleSource: params.title ? "explicit" : sourceMetadata?.titleSource ?? "fallback",
         cwd,
+        ...(additionalDirectories?.length
+          ? { additionalDirectories: [...additionalDirectories] }
+          : {}),
         createdAt: now,
         updatedAt: now,
         executionMode: params.executionMode ?? sourceMetadata?.executionMode ?? "default",
@@ -1373,6 +1392,10 @@ export class AcpAgentClient {
           antigravityModeSelection: options.antigravityModeSelection,
           antigravityModeExplicit: options.antigravityModeExplicit,
           suppressTranscriptReplay,
+          ...(options.preferResume ? { preferResume: true } : {}),
+          ...(options.additionalDirectories
+            ? { additionalDirectories: options.additionalDirectories }
+            : {}),
         });
         if (this.idleClosedSessions.get(sessionId) === idleClosed) {
           this.idleClosedSessions.delete(sessionId);
@@ -1677,6 +1700,7 @@ export class AcpAgentClient {
         const messageId = `user:${activeTurn.turnId}:steer:${params.interjectionId}`;
         const normalizer = this.normalizerFor(params.sessionId);
         const previousActiveAssistantId = normalizer.readActiveAssistantMessageId();
+        const previousActiveReasoningId = normalizer.readActiveReasoningId();
         const replay = normalizer.recordSteeredUserPrompt({
           sessionId: params.sessionId,
           messageId,
@@ -1687,6 +1711,9 @@ export class AcpAgentClient {
         });
         const completedAssistantMessage = previousActiveAssistantId
           ? normalizer.readMessageEntry(previousActiveAssistantId)
+          : undefined;
+        const completedReasoning = previousActiveReasoningId
+          ? normalizer.readReasoningEntry(previousActiveReasoningId)
           : undefined;
         const update: Record<string, unknown> = {
           kind: "pwragent_steered_user_prompt",
@@ -1711,6 +1738,7 @@ export class AcpAgentClient {
           replay,
           turnId: activeTurn.turnId,
           ...(completedAssistantMessage ? { completedAssistantMessage } : {}),
+          ...(completedReasoning ? { completedReasoning } : {}),
         });
       } else {
         const lightweightAttachments = persistableAttachmentParts(params.parts);
@@ -1793,6 +1821,7 @@ export class AcpAgentClient {
       const receivedAt = this.now();
       const normalizer = this.normalizerFor(params.sessionId);
       const previousActiveAssistantId = normalizer.readActiveAssistantMessageId();
+      const previousActiveReasoningId = normalizer.readActiveReasoningId();
       const replay = normalizer.recordSteeredUserPrompt({
         sessionId: params.sessionId,
         messageId,
@@ -1803,6 +1832,9 @@ export class AcpAgentClient {
       });
       const completedAssistantMessage = previousActiveAssistantId
         ? normalizer.readMessageEntry(previousActiveAssistantId)
+        : undefined;
+      const completedReasoning = previousActiveReasoningId
+        ? normalizer.readReasoningEntry(previousActiveReasoningId)
         : undefined;
       const update: Record<string, unknown> = {
         kind: "pwragent_steered_user_prompt",
@@ -1824,6 +1856,7 @@ export class AcpAgentClient {
       }
       void this.notifySessionUpdate({
         ...(completedAssistantMessage ? { completedAssistantMessage } : {}),
+        ...(completedReasoning ? { completedReasoning } : {}),
         sessionId: params.sessionId,
         replay,
         turnId: activeTurn.turnId,
@@ -2045,6 +2078,9 @@ export class AcpAgentClient {
         ? { promptPlaceholderTitle: true as const }
         : {}),
       cwd,
+      ...(params.additionalDirectories?.length
+        ? { additionalDirectories: [...params.additionalDirectories] }
+        : {}),
       createdAt: params.createdAt ?? now,
       updatedAt: now,
       executionMode: params.executionMode,
@@ -2286,10 +2322,19 @@ export class AcpAgentClient {
     );
   }
 
+  private canReloadOrResumeSession(): boolean {
+    return (
+      this.supportsSessionLoad()
+      || this.supportsSessionResume()
+      || this.protocolGeneration === ACP_PROTOCOL_VERSION_V2
+    );
+  }
+
   private async ensureSessionOperation(
     metadata: AcpSessionMetadata,
     options: AcpSessionLoadOptions,
-  ): Promise<void> {
+    control: { forceLoad?: boolean } = {},
+  ): Promise<unknown> {
     this.rememberSessionIds(metadata);
     // A turn usually follows; keep an idle close from racing it.
     this.touchSession(metadata.sessionId);
@@ -2314,6 +2359,9 @@ export class AcpAgentClient {
       ...(stored?.antigravityWorkspaceContextDelivered && protocolSessionIdForMetadata(stored) === protocolSessionIdForMetadata(metadata)
         ? { antigravityWorkspaceContextDelivered: true }
         : {}),
+      ...(metadata.additionalDirectories === undefined && stored?.additionalDirectories?.length
+        ? { additionalDirectories: [...stored.additionalDirectories] }
+        : {}),
       ...(storedDigest ? { agentInstructionsDigest: storedDigest } : {}),
     };
     if (this.idleClosedSessions.has(metadata.sessionId)) {
@@ -2333,26 +2381,26 @@ export class AcpAgentClient {
       }
       return;
     }
-    if (this.supportsSessionLoad() && this.isSessionLoaded(metadata)) {
-      return;
+    const canReloadOrResume = this.canReloadOrResumeSession();
+    if (!control.forceLoad && canReloadOrResume && this.isSessionLoaded(metadata)) {
+      return undefined;
     }
     this.options.store.upsertSession(metadata);
-    if (!this.supportsSessionLoad()) {
-      return;
+    if (!canReloadOrResume) {
+      return undefined;
     }
     if (options.suppressTranscriptReplay === true) {
-      await this.loadSessionFromAgent(metadata, options);
-      return;
+      return await this.loadSessionFromAgent(metadata, options);
     }
-    await this.loadWithReplayOverlay(metadata, async (hydratedMetadata) => {
-      await this.loadSessionFromAgent(hydratedMetadata, options);
+    return await this.loadWithReplayOverlay(metadata, async (hydratedMetadata) => {
+      return await this.loadSessionFromAgent(hydratedMetadata, options);
     });
   }
 
-  private async loadWithReplayOverlay(
+  private async loadWithReplayOverlay<T>(
     metadata: AcpSessionMetadata,
-    runLoad: (hydratedMetadata: AcpSessionMetadata) => Promise<void>,
-  ): Promise<void> {
+    runLoad: (hydratedMetadata: AcpSessionMetadata) => Promise<T>,
+  ): Promise<T> {
     const localHistory = this.hydrateSessionFromHistory(metadata);
     const fallbackNormalizer = this.normalizers.get(metadata.sessionId);
     const hydratedMetadata =
@@ -2379,8 +2427,9 @@ export class AcpAgentClient {
       providerNormalizer.beginProviderPromptReplay(replayPrompts);
     }
     let loadSucceeded = false;
+    let loadResult!: T;
     try {
-      await runLoad(hydratedMetadata);
+      loadResult = await runLoad(hydratedMetadata);
       loadSucceeded = true;
     } catch (error) {
       if (useFreshProviderNormalizer && fallbackNormalizer) {
@@ -2408,6 +2457,7 @@ export class AcpAgentClient {
     if (!providerReplayedUsableHistory && fallbackNormalizer) {
       this.normalizers.set(metadata.sessionId, fallbackNormalizer);
     }
+    return loadResult;
   }
 
   /** Acknowledge dispatch after preflight. Completion still arrives through turn events. */
@@ -2598,6 +2648,9 @@ export class AcpAgentClient {
           ...(finished.completedAssistantMessage
             ? { completedAssistantMessage: finished.completedAssistantMessage }
             : {}),
+          ...(finished.completedReasoning
+            ? { completedReasoning: finished.completedReasoning }
+            : {}),
           sessionId,
           ...(clearAgentInstructionsDigest && compactUsage ? { completedAcpCompactionRequest: true } : {}),
           replay: finished.replay,
@@ -2653,6 +2706,9 @@ export class AcpAgentClient {
           this.options.onPromptError?.({
             ...(finished.completedAssistantMessage
               ? { completedAssistantMessage: finished.completedAssistantMessage }
+              : {}),
+            ...(finished.completedReasoning
+              ? { completedReasoning: finished.completedReasoning }
               : {}),
             sessionId,
             turnId: activeTurn.turnId,
@@ -3348,6 +3404,9 @@ export class AcpAgentClient {
     const previousActiveAssistantId = activeTurn
       ? normalizer.readActiveAssistantMessageId()
       : undefined;
+    const previousActiveReasoningId = activeTurn
+      ? normalizer.readActiveReasoningId()
+      : undefined;
     const loadReplayTimestamp =
       fromSessionLoad && readAcpUpdateTimestamp(update) === undefined
         ? loadState?.lastTimestampedTranscriptAt
@@ -3363,17 +3422,25 @@ export class AcpAgentClient {
           || v2State?.state === "idle")
         && activeTurn !== undefined,
     } satisfies AcpSessionUpdate);
-    const shouldTrackAssistantTextUpdate =
-      updateKind === "agent_message_chunk" ||
-      (updateKind === "agent_thought_chunk"
-        && this.normalizerOptions.surfaceThoughtsAsMessages === true);
+    const reasoningDelta =
+      activeTurn && !fromSessionLoad
+        ? normalizer.consumeLastReasoningDelta()
+        : undefined;
+    const shouldTrackAssistantTextUpdate = updateKind === "agent_message_chunk";
     const text = readUpdateText(update);
     const currentActiveAssistantId = activeTurn
       ? normalizer.readActiveAssistantMessageId()
       : undefined;
+    const currentActiveReasoningId = activeTurn
+      ? normalizer.readActiveReasoningId()
+      : undefined;
     const completedAssistantMessage =
       previousActiveAssistantId && previousActiveAssistantId !== currentActiveAssistantId
         ? normalizer.readMessageEntry(previousActiveAssistantId)
+        : undefined;
+    const completedReasoning =
+      previousActiveReasoningId && previousActiveReasoningId !== currentActiveReasoningId
+        ? normalizer.readReasoningEntry(previousActiveReasoningId)
         : undefined;
     // Replay owns message boundaries, including metadata, late tool progress,
     // explicit IDs, and phase changes. A second live-only tracker can split a
@@ -3384,7 +3451,17 @@ export class AcpAgentClient {
         : undefined;
     if (activeTurn && updateKind === "agent_message_chunk") {
       if (assistantMessageItemId && text) {
+        if (
+          activeTurn.lastAssistantMessageItemId
+          && activeTurn.lastAssistantMessageItemId !== assistantMessageItemId
+          && activeTurn.assistantText.trim().length > 0
+          && !/\s$/.test(activeTurn.assistantText)
+          && !/^\s/.test(text)
+        ) {
+          activeTurn.assistantText += "\n\n";
+        }
         activeTurn.assistantText += text;
+        activeTurn.lastAssistantMessageItemId = assistantMessageItemId;
       }
       if (!activeTurn.hasAssistantImage && extractAcpContentImageParts(update.content).length > 0) {
         activeTurn.hasAssistantImage = true;
@@ -3403,6 +3480,8 @@ export class AcpAgentClient {
     const event: AcpSessionUpdateEvent = {
       assistantMessageItemId,
       ...(completedAssistantMessage ? { completedAssistantMessage } : {}),
+      ...(completedReasoning ? { completedReasoning } : {}),
+      ...(reasoningDelta ? { reasoningDelta } : {}),
       ...(fromSessionLoad ? { fromSessionLoad: true } : {}),
       sessionId,
       replay,
@@ -3547,6 +3626,42 @@ export class AcpAgentClient {
     return permissionOutcomeFromResponse(response, permissionOptions);
   }
 
+  /**
+   * Synchronize attached additional workspace directories for a live session
+   * so in-memory FS/terminal containment and subsequent reload/fork calls see
+   * the updated directory list immediately.
+   */
+  setSessionAdditionalDirectories(
+    sessionId: string,
+    additionalDirectories: readonly string[],
+  ): void {
+    const normalized = [...new Set(
+      additionalDirectories
+        .map((dir) => dir.trim())
+        .filter((dir) => dir.length > 0),
+    )];
+    if (normalized.length > 0) {
+      this.sessionAdditionalDirectories.set(sessionId, normalized);
+    } else {
+      this.sessionAdditionalDirectories.delete(sessionId);
+    }
+    const existingHandler = this.sessionFsHandlers.get(sessionId);
+    if (existingHandler) {
+      const metadata = this.options.store.getSession(this.options.backendId, sessionId);
+      const executionMode = metadata ? acpSessionExecutionMode(metadata) : "default";
+      const protocolSessionId = this.protocolSessionIdFor(sessionId);
+      const cwd = metadata?.cwd ?? this.loadedSessionCwds.get(protocolSessionId);
+      const workspaceRoots = [cwd, ...normalized].filter(
+        (dir): dir is string => typeof dir === "string" && dir.trim().length > 0,
+      );
+      existingHandler.configure({
+        executionMode,
+        approvalPolicy: metadata?.approvalPolicy,
+        workspaceRoots,
+      });
+    }
+  }
+
   private resolveSessionWorkspaceContext(protocolSessionId: string | undefined): {
     sessionId: string;
     executionMode: ThreadExecutionMode;
@@ -3569,7 +3684,10 @@ export class AcpAgentClient {
     const cwd =
       metadata?.cwd
       ?? (protocolSessionId ? this.loadedSessionCwds.get(protocolSessionId) : undefined);
-    const extraDirs = this.sessionAdditionalDirectories.get(appSessionId) ?? [];
+    const extraDirs =
+      this.sessionAdditionalDirectories.get(appSessionId)
+      ?? metadata?.additionalDirectories
+      ?? [];
     const workspaceRoots = [cwd, ...extraDirs].filter(
       (dir): dir is string => typeof dir === "string" && dir.trim().length > 0,
     );
@@ -3892,6 +4010,7 @@ export class AcpAgentClient {
       this.options.onElicitationComplete?.({
         elicitationId,
         ...(existing.sessionId ? { sessionId: existing.sessionId } : {}),
+        ...(existing.requestId ? { requestId: existing.requestId } : {}),
       });
       return;
     }
@@ -3901,7 +4020,7 @@ export class AcpAgentClient {
 
   private trackUrlElicitation(
     elicitationId: string,
-    entry: { sessionId?: string; completedAt?: number },
+    entry: { sessionId?: string; requestId?: string; completedAt?: number },
   ): void {
     if (this.openUrlElicitations.size >= ACP_MAX_OPEN_URL_ELICITATIONS) {
       const oldest = this.openUrlElicitations.keys().next().value;
@@ -4001,9 +4120,10 @@ export class AcpAgentClient {
       return { action: "cancel" };
     }
     const { elicitationId } = parsed.data;
+    const requestId = String(id);
     const earlyComplete = this.openUrlElicitations.get(elicitationId)?.completedAt !== undefined;
     if (!earlyComplete) {
-      this.trackUrlElicitation(elicitationId, { sessionId });
+      this.trackUrlElicitation(elicitationId, { sessionId, requestId });
     }
     const turnId = this.activeTurns.get(sessionId)?.turnId;
     const rawResponse = acpElicitationResponse(await this.askOperator(sessionId, {
@@ -4011,7 +4131,7 @@ export class AcpAgentClient {
       params: {
         threadId: sessionId,
         turnId: turnId ?? null,
-        requestId: String(id),
+        requestId,
         serverName: this.approvalRequesterName,
         mode: "url",
         message: parsed.data.message.trim(),
@@ -4029,7 +4149,7 @@ export class AcpAgentClient {
       this.openUrlElicitations.delete(elicitationId);
     } else if (earlyComplete) {
       this.openUrlElicitations.delete(elicitationId);
-      this.options.onElicitationComplete?.({ elicitationId, sessionId });
+      this.options.onElicitationComplete?.({ elicitationId, sessionId, requestId });
     }
     return response;
   }
@@ -4415,7 +4535,7 @@ export class AcpAgentClient {
     metadata: AcpSessionMetadata,
     options: AcpSessionLoadOptions = {},
   ): Promise<unknown> {
-    if (!this.supportsSessionLoad()) {
+    if (!this.canReloadOrResumeSession()) {
       return undefined;
     }
     const cwd = metadata.cwd ?? process.cwd();
@@ -4443,9 +4563,13 @@ export class AcpAgentClient {
     };
     const mcpServerWireConfigs = toAcpMcpServerWireConfigs(mcpRegistration.servers);
     const additionalDirectories =
-      options.additionalDirectories ?? this.sessionAdditionalDirectories.get(metadata.sessionId);
+      options.additionalDirectories
+      ?? this.sessionAdditionalDirectories.get(metadata.sessionId)
+      ?? metadata.additionalDirectories;
     if (additionalDirectories?.length) {
       this.sessionAdditionalDirectories.set(metadata.sessionId, [...additionalDirectories]);
+    } else {
+      this.sessionAdditionalDirectories.delete(metadata.sessionId);
     }
     const baseSessionParams: Record<string, unknown> = {
       cwd,
@@ -4463,11 +4587,14 @@ export class AcpAgentClient {
           ...baseSessionParams,
           ...(options.preferResume ? {} : { replayFrom: { type: "start" } }),
         });
-      } else if (options.preferResume && this.supportsSessionResume()) {
+      } else if (
+        this.supportsSessionResume()
+        && (options.preferResume || !this.supportsSessionLoad())
+      ) {
         try {
           result = await this.options.transport.request("session/resume", baseSessionParams);
         } catch (resumeError) {
-          if (isAcpAuthError(resumeError)) {
+          if (isAcpAuthError(resumeError) || !this.supportsSessionLoad()) {
             throw resumeError;
           }
           acpClientLog.info("ACP session/resume failed; falling back to session/load", {
@@ -4477,8 +4604,10 @@ export class AcpAgentClient {
           });
           result = await this.options.transport.request("session/load", baseSessionParams);
         }
-      } else {
+      } else if (this.supportsSessionLoad()) {
         result = await this.options.transport.request("session/load", baseSessionParams);
+      } else {
+        return undefined;
       }
       if (mode) {
         try {
@@ -4969,6 +5098,7 @@ export class AcpAgentClient {
   ): {
     assistantText: string;
     completedAssistantMessage?: AppServerThreadMessageEntry;
+    completedReasoning?: AppServerThreadReasoningEntry;
     replay: AppServerThreadReplay;
     turnId?: string;
   } {
@@ -4980,6 +5110,7 @@ export class AcpAgentClient {
     this.touchSession(sessionId);
     const normalizer = this.normalizerFor(sessionId);
     const previousActiveAssistantId = normalizer.readActiveAssistantMessageId();
+    const previousActiveReasoningId = normalizer.readActiveReasoningId();
     const replay = normalizer.recordTurnFinished(
       activeTurn?.turnId,
       completedAt,
@@ -4987,6 +5118,9 @@ export class AcpAgentClient {
     );
     const completedAssistantMessage = previousActiveAssistantId
       ? normalizer.readMessageEntry(previousActiveAssistantId)
+      : undefined;
+    const completedReasoning = previousActiveReasoningId
+      ? normalizer.readReasoningEntry(previousActiveReasoningId)
       : undefined;
     // Use the existing idle write so remembering one accepted context block
     // or clearing delivered instructions after `/compact` does not introduce
@@ -5000,6 +5134,7 @@ export class AcpAgentClient {
     return {
       assistantText: activeTurn?.assistantText ?? "",
       ...(completedAssistantMessage ? { completedAssistantMessage } : {}),
+      ...(completedReasoning ? { completedReasoning } : {}),
       replay,
       turnId: activeTurn?.turnId,
     };

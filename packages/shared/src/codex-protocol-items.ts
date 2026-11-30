@@ -218,12 +218,142 @@ export function buildCodexSleepDetail(
   };
 }
 
-export function hasReasoningEntryText(
+const REASONING_PREVIEW_MAX_LENGTH = 96;
+const REASONING_PREVIEW_SCAN_LIMIT = 256;
+const REASONING_MAX_TRAILING_LINE_SCAN = 1_024;
+
+function isReasoningWhitespaceCode(code: number): boolean {
+  return (
+    code === 32
+    || code === 9
+    || code === 10
+    || code === 13
+    || code === 11
+    || code === 12
+    || code === 160
+  );
+}
+
+function extractLeadingReasoningPreviewSlice(part: string): string | undefined {
+  let start = 0;
+  while (start < part.length && isReasoningWhitespaceCode(part.charCodeAt(start))) {
+    start += 1;
+  }
+  if (start >= part.length) {
+    return undefined;
+  }
+  return part.slice(start, start + REASONING_PREVIEW_SCAN_LIMIT);
+}
+
+function extractTrailingReasoningLineSlice(part: string): string | undefined {
+  // Scan backward from the end with a strict character bound so streaming
+  // preview extraction stays O(1) per chunk even on huge newline-free blocks.
+  let end = part.length;
+  while (end > 0 && isReasoningWhitespaceCode(part.charCodeAt(end - 1))) {
+    end -= 1;
+  }
+  if (end === 0) {
+    return undefined;
+  }
+  const scanFloor = Math.max(0, end - REASONING_MAX_TRAILING_LINE_SCAN);
+  let lineStart = end;
+  let hitLineBreak = false;
+  while (lineStart > scanFloor) {
+    const code = part.charCodeAt(lineStart - 1);
+    if (code === 10 || code === 13) {
+      hitLineBreak = true;
+      break;
+    }
+    lineStart -= 1;
+  }
+  if (!hitLineBreak && scanFloor > 0) {
+    const tailFloor = Math.max(scanFloor, end - REASONING_PREVIEW_SCAN_LIMIT);
+    let tailStart = tailFloor;
+    while (tailStart < end && !isReasoningWhitespaceCode(part.charCodeAt(tailStart))) {
+      tailStart += 1;
+    }
+    while (tailStart < end && isReasoningWhitespaceCode(part.charCodeAt(tailStart))) {
+      tailStart += 1;
+    }
+    return part.slice(tailStart < end ? tailStart : tailFloor, end);
+  }
+  while (lineStart < end && isReasoningWhitespaceCode(part.charCodeAt(lineStart))) {
+    lineStart += 1;
+  }
+  if (lineStart >= end) {
+    return undefined;
+  }
+  const boundedEnd = Math.min(end, lineStart + REASONING_PREVIEW_SCAN_LIMIT);
+  return part.slice(lineStart, boundedEnd);
+}
+
+function extractReasoningPreviewSource(
+  parts: readonly string[],
+  preferLatest: boolean,
+): string | undefined {
+  if (!preferLatest) {
+    for (let index = 0; index < parts.length; index += 1) {
+      const slice = extractLeadingReasoningPreviewSlice(parts[index]!);
+      if (slice !== undefined) {
+        return slice;
+      }
+    }
+    return undefined;
+  }
+  for (let index = parts.length - 1; index >= 0; index -= 1) {
+    const slice = extractTrailingReasoningLineSlice(parts[index]!);
+    if (slice !== undefined) {
+      return slice;
+    }
+  }
+  return undefined;
+}
+
+function formatBoundedReasoningPreview(source: string): string | undefined {
+  const singleLine = source.replace(/\s+/g, " ").replace(/^\*\*(.+?)\*\*/, "$1").trim();
+  if (!singleLine) {
+    return undefined;
+  }
+  return singleLine.length > REASONING_PREVIEW_MAX_LENGTH
+    ? `${singleLine.slice(0, REASONING_PREVIEW_MAX_LENGTH - 1).trimEnd()}…`
+    : singleLine;
+}
+
+/**
+ * Compute a bounded 1-line preview (<= 96 chars) for a reasoning block.
+ * In-progress entries preview their latest trailing line; settled entries
+ * preview their opening line, or reuse the owner-supplied `preview` when the
+ * full body is deferred.
+ */
+export function summarizeReasoningPreview(
+  entry: Pick<AppServerThreadReasoningEntry, "status" | "summary" | "content" | "preview">,
+): string | undefined {
+  const preferLatest = entry.status === "in_progress";
+  const summarySource = extractReasoningPreviewSource(entry.summary, preferLatest);
+  const source = summarySource ?? extractReasoningPreviewSource(entry.content, preferLatest);
+  if (source) {
+    return formatBoundedReasoningPreview(source);
+  }
+  return entry.preview ? formatBoundedReasoningPreview(entry.preview) : undefined;
+}
+
+/** True when inline `summary` or `content` arrays carry non-whitespace text. */
+export function hasInlineReasoningBodyText(
   entry: Pick<AppServerThreadReasoningEntry, "summary" | "content">,
 ): boolean {
   return (
-    entry.summary.some((part) => part.trim().length > 0)
-    || entry.content.some((part) => part.trim().length > 0)
+    entry.summary.some((part) => /\S/.test(part))
+    || entry.content.some((part) => /\S/.test(part))
+  );
+}
+
+export function hasReasoningEntryText(
+  entry: Pick<AppServerThreadReasoningEntry, "summary" | "content" | "bodyDeferred" | "preview">,
+): boolean {
+  return (
+    hasInlineReasoningBodyText(entry)
+    || entry.bodyDeferred === true
+    || (typeof entry.preview === "string" && /\S/.test(entry.preview))
   );
 }
 
@@ -247,12 +377,27 @@ export function buildCodexReasoningEntry(
   }
   const incomingSummary = readStringArray(item.summary);
   const incomingContent = readStringArray(item.content);
-  const summary = incomingSummary.length > 0
-    ? incomingSummary
-    : (options.existing?.summary ?? []);
-  const content = incomingContent.length > 0
-    ? incomingContent
-    : (options.existing?.content ?? []);
+  const hasIncomingSummary = incomingSummary.some((part) => /\S/.test(part));
+  const hasIncomingContent = incomingContent.some((part) => /\S/.test(part));
+  const hasIncomingBody = hasInlineReasoningBodyText({
+    summary: incomingSummary,
+    content: incomingContent,
+  });
+  const preserveDeferred = Boolean(options.existing?.bodyDeferred && !hasIncomingBody);
+  const summary = preserveDeferred
+    ? (options.existing?.summary ?? [])
+    : hasIncomingSummary
+      ? incomingSummary
+      : (options.existing?.summary.some((part) => /\S/.test(part))
+        ? options.existing.summary
+        : (incomingSummary.length > 0 ? incomingSummary : (options.existing?.summary ?? [])));
+  const content = preserveDeferred
+    ? (options.existing?.content ?? [])
+    : hasIncomingContent
+      ? incomingContent
+      : (options.existing?.content.some((part) => /\S/.test(part))
+        ? options.existing.content
+        : (incomingContent.length > 0 ? incomingContent : (options.existing?.content ?? [])));
   const createdAt = options.existing?.createdAt ?? options.createdAt;
   const completedAt = options.completedAt ?? options.existing?.completedAt;
   const durationMs =
@@ -270,6 +415,13 @@ export function buildCodexReasoningEntry(
     ...(options.status ? { status: options.status } : {}),
     summary,
     content,
+    ...(preserveDeferred && options.existing?.preview !== undefined
+      ? { preview: options.existing.preview }
+      : {}),
+    ...(preserveDeferred ? { bodyDeferred: true } : {}),
+    ...(preserveDeferred && options.existing?.bodyRef
+      ? { bodyRef: options.existing.bodyRef }
+      : {}),
     ...(options.turn ?? options.existing?.turn
       ? { turn: options.turn ?? options.existing?.turn }
       : {}),
@@ -329,8 +481,8 @@ export function applyCodexReasoningDelta(
     turn?: AppServerThreadTurnMetadata;
   },
 ): AppServerThreadReasoningEntry {
-  // Finalized reasoning entries must not be mutated by late or replayed deltas.
-  if (existing?.status === "completed") {
+  // Finalized or deferred reasoning entries must not be mutated by late or replayed deltas.
+  if (existing?.status === "completed" || existing?.bodyDeferred) {
     return existing;
   }
 

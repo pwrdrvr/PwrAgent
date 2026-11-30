@@ -69,6 +69,7 @@ const fixtures = {
   multiDigitList: "Intro.\n\n1. One\n2. Two\n3. Three\n4. Four\n5. Five\n6. Six\n7. Seven\n8. Eight\n9. Nine\n10. Ten\n\n99. Ninety-nine\n100. Hundred\n\nEnd.\n\n",
   inline: "Intro.\n\nA **strong _nested_** span and ~~strike~~, ~literal~, \\*escaped*.\n\nA [link](https://example.com/a?q=1&b=2) and ![image](https://example.com/a.png).\n\nEnd.\n\n",
   headings: "Intro.\n\nSetext\n---\n\n# ATX\n\n---\n\n    indented code\n\n    continued\n\nEnd.\n\n",
+  rtl: "# عنوان رئيسي\n\nاستخدم `pnpm test` للتحقق.[^ar]\n\n> اقتباس عربي\n>\n> فقرة ثانية\n\n- [x] مهمة أولى\n\n- [ ] مهمة ثانية\n\n- ```ts\n  const x = 1;\n  ```\n  شرح عربي بعد الكود\n\n| المعرّف | الحالة |\n| --- | --- |\n| 1 | جاهز |\n\n[^ar]: نص الحاشية.\n\n",
 };
 
 it.each(Object.entries(fixtures))("matches the original production renderer at streaming cuts: %s", (_name, text) => {

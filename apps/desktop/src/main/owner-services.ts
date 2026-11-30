@@ -975,11 +975,25 @@ async function constructOwnerServices(host: OwnerHostServices, options: OwnerSta
       backend,
       instanceId,
       threadId,
+      updatedParentOrders,
     }: {
       backend: CreateInstanceThreadResult["backend"];
       instanceId: string;
       threadId: string;
+      updatedParentOrders?: Array<{
+        backend: PwrAgentFederationContext["backend"];
+        parentThreadId: string;
+      }>;
     }) => {
+      for (const parent of updatedParentOrders ?? []) {
+        await getDesktopBackendRegistry().publishLocalEvent({
+          backend: parent.backend,
+          notification: {
+            method: "thread/subthreadOrder/updated",
+            params: { parentThreadId: parent.parentThreadId },
+          },
+        });
+      }
       await getDesktopBackendRegistry().publishLocalEvent({
         backend,
         notification: {

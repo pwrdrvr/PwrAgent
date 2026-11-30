@@ -31,6 +31,7 @@ export const TranscriptCodeBlock = memo(function TranscriptCodeBlock(
       className="transcript-message__pre-wrap transcript-codeblock"
       data-language={languageLabel}
       data-wrap={wrapped ? "true" : "false"}
+      dir="ltr"
     >
       {props.code || languageLabel ? (
         <div className="transcript-codeblock__header">

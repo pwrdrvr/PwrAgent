@@ -8451,12 +8451,30 @@ class DesktopAppServerService {
       request.instanceLabel
       ?? request.summary?.federation?.instanceLabel
       ?? instanceId;
+    let localInstanceId: string | undefined;
+    try {
+      localInstanceId = getDesktopFederationRuntime().localFederationInstanceId();
+    } catch {
+      // Without a federation identity no remote child can match a local parent.
+    }
+    const updatedParentOrders: Array<{ backend: AppServerBackendKind; parentThreadId: string }> = [];
     const pin = await this.getOverlayStore().addRemoteThreadPin({
       ref: request.ref,
       summary: request.summary,
       instanceLabel,
       pinnedVia: "explicit",
+      localInstanceId,
+      onLocalParentSubthreadOrderUpdated: (parent) => updatedParentOrders.push(parent),
     });
+    for (const parent of updatedParentOrders) {
+      await getDesktopBackendRegistry().publishLocalEvent({
+        backend: parent.backend,
+        notification: {
+          method: "thread/subthreadOrder/updated",
+          params: { parentThreadId: parent.parentThreadId },
+        },
+      });
+    }
     const companionParentRef = await this.pinCompanionParent(
       request,
       instanceId,
@@ -8527,10 +8545,8 @@ class DesktopAppServerService {
       return undefined;
     }
     try {
-      if (
-        parentInstanceId
-        === (await getDesktopFederationRuntime().health()).instanceId
-      ) {
+      const localInstanceId = (await getDesktopFederationRuntime().health()).instanceId;
+      if (parentInstanceId === localInstanceId) {
         return undefined;
       }
       const parentRef = buildFederatedThreadRef({
@@ -8569,13 +8585,25 @@ class DesktopAppServerService {
       if (!parentSummary || parentSummary.archivedAt !== undefined) {
         return undefined;
       }
+      const updatedParentOrders: Array<{ backend: AppServerBackendKind; parentThreadId: string }> = [];
       await overlayStore.addRemoteThreadPin({
         ref: parentRef,
         summary: parentSummary,
         instanceLabel:
           parentSummary.federation?.instanceLabel ?? instanceLabel,
         pinnedVia: "companion",
+        localInstanceId,
+        onLocalParentSubthreadOrderUpdated: (parent) => updatedParentOrders.push(parent),
       });
+      for (const parent of updatedParentOrders) {
+        await getDesktopBackendRegistry().publishLocalEvent({
+          backend: parent.backend,
+          notification: {
+            method: "thread/subthreadOrder/updated",
+            params: { parentThreadId: parent.parentThreadId },
+          },
+        });
+      }
       logDebug("addRemoteThreadPin:companion-parent", {
         backend: parentBackend,
         instanceId: parentInstanceId,
@@ -9587,11 +9615,16 @@ class DesktopAppServerService {
       }
 
       const directory = linkedDirectoryForRegistration(registered);
-      await getDesktopBackendRegistry().withArchiveWorkspaceWrite([directory.worktreePath ?? directory.path], async () => await this.getOverlayStore().addLinkedDirectory({
+      const updatedOverlay = await getDesktopBackendRegistry().withArchiveWorkspaceWrite([directory.worktreePath ?? directory.path], async () => await this.getOverlayStore().addLinkedDirectory({
         backend,
         threadId: request.threadId,
         directory,
       }));
+      await getDesktopBackendRegistry().syncThreadAdditionalDirectories?.({
+        backend,
+        threadId: request.threadId,
+        directories: updatedOverlay?.extraLinkedDirectories ?? [directory],
+      });
 
       await getDesktopBackendRegistry().publishLocalEvent({
         backend,

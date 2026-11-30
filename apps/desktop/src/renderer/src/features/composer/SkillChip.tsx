@@ -116,6 +116,7 @@ export function SkillChip(props: SkillChipProps) {
           .join(" ")}
         data-skill-chip={isTranscriptSkill ? "" : undefined}
         data-tooltip={!isTranscriptSkill ? tooltip || undefined : undefined}
+        dir="ltr"
         draggable={isTranscriptSkill ? false : undefined}
         role={props.onViewMarkdown ? "button" : undefined}
         tabIndex={tooltip && !props.onRemove ? 0 : -1}

@@ -59,7 +59,7 @@ const ROW_CHANGE_METHODS = new Set([
   "navigation/directory/seen", "navigation/directory/removed", "navigation/directoryGitStatus/updated",
   "navigation/threadGitWorkingState/updated", "navigation/threadDirectories/updated",
   "turn/started", "turn/completed", "turn/failed", "turn/cancelled",
-  "serverRequest/resolved", "item/tool/requestUserInput",
+  "serverRequest/resolved", "mcpServer/elicitation/complete", "item/tool/requestUserInput",
 ]);
 
 /** Streamed text, token accounting and tool deltas do not refresh collection queries. */

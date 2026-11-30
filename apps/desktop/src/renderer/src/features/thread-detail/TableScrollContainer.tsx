@@ -78,8 +78,19 @@ function flushTableEdgeUpdates(tables: Iterable<ObservedTable>): void {
     const clientWidth = table.scroller.clientWidth;
     const scrollLeft = table.scroller.scrollLeft;
     const scrollWidth = table.scroller.scrollWidth;
+    // Avoid `getComputedStyle` on every scroll/resize frame when the wrapper
+    // already carries an explicit resolved direction (`"ltr"` or `"rtl"`).
+    const explicitDir = table.wrap.dir;
+    const direction = explicitDir === "rtl"
+      ? "rtl"
+      : explicitDir === "ltr"
+        ? "ltr"
+        : window.getComputedStyle(table.scroller).direction === "rtl"
+          ? "rtl"
+          : "ltr";
     const edges = computeHorizontalScrollEdges({
       clientWidth,
+      direction,
       scrollLeft,
       scrollWidth,
     });
@@ -92,6 +103,7 @@ function flushTableEdgeUpdates(tables: Iterable<ObservedTable>): void {
     const eligiblePinState = computePinnedFirstColumnState({
       clientWidth,
       desiredPinned: true,
+      direction,
       eligible: table.canPin,
       firstColumnWidth,
       scrollLeft,
@@ -447,6 +459,7 @@ export function TableScrollContainer(props: {
   ariaLabel?: string;
   children: ReactNode;
   className?: string;
+  dir?: "ltr" | "rtl" | "auto";
   onExpand?: (context: TableExpandContext) => void;
   onPinnedFirstColumnChange?: (pinned: boolean) => void;
   pinRecommendation?: PinFirstColumnRecommendation;
@@ -520,7 +533,7 @@ export function TableScrollContainer(props: {
     observed.canPin = canPin;
     observed.desiredPinned = desiredPinned;
     flushTableEdgeUpdates([observed]);
-  }, [canPin, desiredPinned]);
+  }, [canPin, desiredPinned, props.dir]);
 
   useEffect(() => {
     const wrap = wrapRef.current;
@@ -569,6 +582,7 @@ export function TableScrollContainer(props: {
         .filter(Boolean)
         .join(" ")}
       data-sticky-mode={stickyMode}
+      dir={props.dir}
     >
       <div
         ref={scrollRef}

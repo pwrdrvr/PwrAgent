@@ -2543,6 +2543,12 @@ export class DesktopSettingsService {
         ? { maxChildProcesses: configured.maxChildProcesses }
         : {}),
       ...(configured?.maxOpenFds !== undefined ? { maxOpenFds: configured.maxOpenFds } : {}),
+      ...(configured?.maxOwnRssMb !== undefined
+        ? { maxOwnRssBytes: Math.round(configured.maxOwnRssMb * 1024 * 1024) }
+        : {}),
+      ...(configured?.turnSilentTimeoutSeconds !== undefined
+        ? { turnSilentWatchdogMs: Math.round(configured.turnSilentTimeoutSeconds * 1_000) }
+        : {}),
     };
   }
 

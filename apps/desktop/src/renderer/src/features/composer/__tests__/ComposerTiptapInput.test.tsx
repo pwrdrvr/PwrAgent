@@ -2662,3 +2662,114 @@ it("does not re-serialize an unchanged draft when the token array is rebuilt", a
   }
   expect(props.onChange).not.toHaveBeenCalled();
 });
+
+it("applies dir=\"auto\" to prose paragraphs and headings while keeping code LTR in both composer modes", async () => {
+  const markdownView = render(
+    <ComposerTiptapInput
+      id="reply-md"
+      label="Reply"
+      markdownConversion={true}
+      onChange={vi.fn()}
+      placeholder="Ask anything"
+      skillTokens={[]}
+      value={"# عنوان\n\nاستخدم `pnpm test` للتحقق.\n\n```ts\nconst x = 1;\n```"}
+    />,
+  );
+  const mdEditor = await screen.findByRole("textbox", { name: "Reply" });
+  expect(mdEditor.querySelector("h1")).toHaveAttribute("dir", "auto");
+  expect(mdEditor.querySelector("p")).toHaveAttribute("dir", "auto");
+  expect(mdEditor.querySelector("p code")).toHaveAttribute("dir", "ltr");
+  expect(mdEditor.querySelector("pre")).toHaveAttribute("dir", "ltr");
+  markdownView.unmount();
+
+  render(
+    <ComposerTiptapInput
+      id="reply-plain"
+      label="Reply"
+      markdownConversion={false}
+      onChange={vi.fn()}
+      placeholder="Ask anything"
+      skillTokens={[]}
+      value={"שלום עולם"}
+    />,
+  );
+  const plainEditor = await screen.findByRole("textbox", { name: "Reply" });
+  expect(plainEditor.querySelector("p")).toHaveAttribute("dir", "auto");
+});
+
+it("emits HTML dir=\"ltr\" on every composer mention chip kind so leading mentions do not hijack RTL paragraphs", async () => {
+  const lines = [
+    "$release نفّذ الإطلاق",
+    "@PwrAgnt راجع المجلد",
+    "@app.css حدّث الأنماط",
+    "@dev-box شغّل الاختبار",
+    "#rtl-thread تابع المحادثة",
+    "#4780 راجع طلب الدمج",
+  ];
+  const value = lines.join("\n\n");
+  const tokenStart = (needle: string) => value.indexOf(needle);
+  const skillTokens: ComposerSkillToken[] = [
+    {
+      id: "tok-skill",
+      index: tokenStart("$release"),
+      name: "release",
+      path: "/Users/example/.agents/skills/release/SKILL.md",
+      description: "Release skill",
+    },
+    {
+      id: "tok-dir",
+      index: tokenStart("@PwrAgnt"),
+      kind: "directory",
+      name: "PwrAgnt",
+      path: "/Users/example/pwrdrvr/PwrAgnt",
+    },
+    {
+      id: "tok-file",
+      index: tokenStart("@app.css"),
+      kind: "file",
+      name: "app.css",
+      path: "/Users/example/pwrdrvr/PwrAgnt/apps/desktop/src/renderer/src/styles/app.css",
+    },
+    {
+      id: "tok-instance",
+      index: tokenStart("@dev-box"),
+      kind: "instance",
+      name: "dev-box",
+      path: "instance:dev-box",
+    },
+    {
+      id: "tok-thread",
+      index: tokenStart("#rtl-thread"),
+      kind: "thread",
+      name: "rtl-thread",
+      path: "pwragent:thread/rtl-thread",
+    },
+    {
+      id: "tok-pr",
+      index: tokenStart("#4780"),
+      kind: "pull-request",
+      name: "#4780",
+      path: "https://github.com/pwrdrvr/PwrAgent/pull/4780",
+    },
+  ];
+
+  render(
+    <ComposerTiptapInput
+      id="reply-mentions-rtl"
+      label="Reply"
+      markdownConversion={true}
+      onChange={vi.fn()}
+      placeholder="Ask anything"
+      skillTokens={skillTokens}
+      value={value}
+    />,
+  );
+  const editor = await screen.findByRole("textbox", { name: "Reply" });
+  const mentions = Array.from(
+    editor.querySelectorAll<HTMLElement>(".composer-tiptap-input__mention"),
+  );
+  expect(mentions).toHaveLength(6);
+  for (const mention of mentions) {
+    expect(mention).toHaveAttribute("dir", "ltr");
+  }
+});

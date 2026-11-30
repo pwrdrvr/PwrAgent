@@ -715,6 +715,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
     createCodexAppServerGenerationPool(() => createCodexClient(provider), {
       isThreadBusy: (threadId) => ports.codexThreadNeedsLiveEvents(threadId),
       isThreadPinned: (threadId) => ports.codexThreadBoundToAppServer(threadId),
+      resolveRecycleSettings: () => resolveCodexAppServerRecycleSettingsFn(),
       onGenerationPromoted: (event) => {
         if (provider) return;
         ports.handleCodexAppServerGenerationPromoted(event);
@@ -1668,6 +1669,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
         get readThreadSpendMicros() { return overlayStore.readThreadSpendMicros?.bind(overlayStore); },
         get listThreadCompactions() { return overlayStore.listThreadCompactions?.bind(overlayStore); },
         get readLatestThreadCompactionAt() { return overlayStore.readLatestThreadCompactionAt?.bind(overlayStore); },
+        get readThreadContextWindow() { return overlayStore.readThreadContextWindow?.bind(overlayStore); },
         get recordThreadCompaction() { return overlayStore.recordThreadCompaction?.bind(overlayStore); },
         get readLatestThreadUsageModel() { return overlayStore.readLatestThreadUsageModel?.bind(overlayStore); },
         readThreadTokenMiserGateTotals: (...args) => overlayStore.readThreadTokenMiserGateTotals(...args),

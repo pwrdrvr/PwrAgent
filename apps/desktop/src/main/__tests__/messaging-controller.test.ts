@@ -23213,6 +23213,129 @@ describe("MessagingController", () => {
     },
   );
 
+  it("retires open URL elicitations on mcpServer/elicitation/complete, delivers ACP warnings, and remembers contextWindow cost", async () => {
+    const harness = await createHarness({ channel: "telegram" });
+    await harness.store.upsertBinding({
+      id: "binding:telegram:acp-thread-1",
+      authorizedActorIds: ["user-1"],
+      backend: "acp:kimi",
+      channel: { channel: "telegram", conversation: { id: "chat-1", kind: "dm" } },
+      createdAt: 1000,
+      targetKind: "agent_thread",
+      threadId: "acp-thread-1",
+      updatedAt: 1000,
+    });
+
+    const login: AppServerPendingRequestNotification = {
+      method: "mcpServer/elicitation/request",
+      params: {
+        threadId: "acp-thread-1",
+        requestId: "acp-login-1",
+        serverName: "kimi",
+        mode: "url",
+        _meta: null,
+        message: "Sign in to continue.",
+        url: "https://example.test/oauth",
+        elicitationId: "acp-elicit-1",
+      },
+    };
+    await harness.controller.handleBackendPendingRequest("acp:kimi", login);
+    expect(
+      await harness.store.findActivePendingIntentsForRequest({
+        backend: "acp:kimi",
+        threadId: "acp-thread-1",
+        elicitationId: "acp-elicit-1",
+        now: 1000,
+      }),
+    ).toHaveLength(1);
+
+    await harness.controller.handleBackendEvent({
+      backend: "acp:kimi",
+      notification: {
+        method: "mcpServer/elicitation/complete",
+        params: { threadId: "acp-thread-1", elicitationId: "acp-elicit-1" },
+      },
+    });
+    expect(
+      await harness.store.findActivePendingIntentsForRequest({
+        backend: "acp:kimi",
+        threadId: "acp-thread-1",
+        elicitationId: "acp-elicit-1",
+        now: 1000,
+      }),
+    ).toHaveLength(0);
+
+    await harness.controller.handleBackendEvent({
+      backend: "acp:kimi",
+      notification: {
+        method: "warning",
+        params: { threadId: "acp-thread-1", message: "Quota low" },
+      },
+    });
+    const warningMessages = harness.delivered.filter(
+      (intent) =>
+        intent.kind === "message"
+        && intent.parts.some((part) => part.type === "text" && part.text.includes("Warning: Quota low")),
+    );
+    expect(warningMessages).toHaveLength(1);
+
+    await harness.controller.handleBackendEvent({
+      backend: "acp:kimi",
+      notification: {
+        method: "thread/contextWindow/updated",
+        params: {
+          threadId: "acp-thread-1",
+          usedTokens: 40_000,
+          modelContextWindow: 200_000,
+          cost: { amount: 0.045, currency: "USD" },
+        },
+      },
+    });
+    await harness.controller.handleInboundEvent(buildCommandEvent("/status"));
+    const statusText = readDeliveredStatusText(harness.delivered.at(-1));
+    expect(statusText).toContain("Context: 40,000 / 200,000 (20%) · $0.045");
+
+    // Subsequent tokenUsage-only update must not erase ACP context fill or reported cost.
+    await harness.controller.handleBackendEvent({
+      backend: "acp:kimi",
+      notification: {
+        method: "thread/tokenUsage/updated",
+        params: {
+          threadId: "acp-thread-1",
+          tokenUsage: {
+            last: {
+              inputTokens: 5_000,
+              cachedInputTokens: 1_000,
+              outputTokens: 500,
+            },
+          },
+        },
+      },
+    });
+    await harness.controller.handleInboundEvent(buildCommandEvent("/status"));
+    const statusAfterTokenUsage = readDeliveredStatusText(harness.delivered.at(-1));
+    expect(statusAfterTokenUsage).toContain("Context: 40,000 / 200,000 (20%)");
+    expect(statusAfterTokenUsage).toContain("Latest request usage: 4,000 uncached in · 1,000 cached · 500 out");
+    expect(statusAfterTokenUsage).toContain("$0.045");
+
+    // Subsequent costless contextWindow update updates context fill while preserving cost.
+    await harness.controller.handleBackendEvent({
+      backend: "acp:kimi",
+      notification: {
+        method: "thread/contextWindow/updated",
+        params: {
+          threadId: "acp-thread-1",
+          usedTokens: 60_000,
+          modelContextWindow: 200_000,
+        },
+      },
+    });
+    await harness.controller.handleInboundEvent(buildCommandEvent("/status"));
+    const statusAfterCostlessFill = readDeliveredStatusText(harness.delivered.at(-1));
+    expect(statusAfterCostlessFill).toContain("Context: 60,000 / 200,000 (30%)");
+    expect(statusAfterCostlessFill).toContain("$0.045");
+  });
+
   it.skipIf(!process.env.PWRDISK_APPROVAL_TEST_BINARY)("round trips PwrDisk deletion through fake messaging", async () => {
     // Opt-in cross-project smoke: real PwrDisk stdio + IPC, real MCP SDK and
     // messaging controller. Only the native window and the human are fakes.

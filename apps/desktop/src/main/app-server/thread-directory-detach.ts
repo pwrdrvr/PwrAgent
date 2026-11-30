@@ -48,7 +48,8 @@ export async function detachOwnedThreadDirectory(
   request: DetachDirectoryFromThreadRequest,
   deps: {
     overlayStore: Pick<DesktopOwnerStorage, "getThreadOverlayState" | "removeLinkedDirectory">;
-    registry: Pick<DesktopBackendRegistry, "listThreads" | "publishLocalEvent">;
+    registry: Pick<DesktopBackendRegistry, "listThreads" | "publishLocalEvent">
+      & Partial<Pick<DesktopBackendRegistry, "syncThreadAdditionalDirectories">>;
   },
 ): Promise<DetachDirectoryFromThreadResponse> {
   const backend = request.backend ?? "codex";
@@ -111,6 +112,12 @@ export async function detachOwnedThreadDirectory(
     backend,
     threadId: request.threadId,
     directory: matched,
+  });
+
+  await deps.registry.syncThreadAdditionalDirectories?.({
+    backend,
+    threadId: request.threadId,
+    directories: next?.extraLinkedDirectories ?? [],
   });
 
   await deps.registry.publishLocalEvent({

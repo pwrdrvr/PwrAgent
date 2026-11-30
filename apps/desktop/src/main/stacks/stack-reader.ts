@@ -1603,7 +1603,9 @@ export class StackReader {
     const unavailablePaths = new Set<string>();
     const backgroundNavigation = !directories
       && (demand.priority?.() ?? PR_METADATA_PRIORITY.background) === PR_METADATA_PRIORITY.background;
-    const packagedHintVersion = !retried ? hints.packagedDiscoveryHintVersion() : undefined;
+    const sidebarHints = backgroundNavigation && observation.source === "sidebar";
+    const readHintVersion = sidebarHints ? hints.sidebarDiscoveryHintVersion : hints.packagedDiscoveryHintVersion;
+    const hintVersion = !retried ? readHintVersion() : undefined;
     if (backgroundNavigation && this.deferredTtlRevalidations.size) {
       const currentPaths = new Set(paths);
       // Reserve slots before the concurrent probes so faster checkouts cannot
@@ -1616,10 +1618,10 @@ export class StackReader {
     }
     const scan = new IterableMapper(paths, async (cwd) => {
       const found = anchorPaths.has(cwd) ? undefined : await hints.possibleCommonDirs(cwd);
-      // An explicit path to this package's Git can rule out unrelated
-      // checkouts too. Inference needs the resolved clone before admission:
-      // enclosing repositories in the hints may have unrelated attachments.
-      if (found && (!hints.requiresGitDiscovery || (packagedHintVersion && found.length && !inferredPaths.has(cwd)))) {
+      // The background sidebar can rule out absent or unrelated checkouts
+      // from disk even with configured Git. Inference still needs the clone
+      // identified by Git before admitting possible stack participants.
+      if (found && (!hints.requiresGitDiscovery || (hintVersion && (sidebarHints || found.length) && !inferredPaths.has(cwd)))) {
         if (found.length) hinted.add(cwd);
         return [cwd, found] as const;
       }
@@ -1650,7 +1652,7 @@ export class StackReader {
     for (const cwd of inferredPaths) {
       // The candidate list survives a failed lookup for catalog discovery.
       // Only the Git-backed result can seed inference in this fast path.
-      if (packagedHintVersion && !located.has(cwd)) continue;
+      if (hintVersion && !located.has(cwd)) continue;
       for (const commonDir of possible.get(cwd) ?? []) {
         if (!directories || scopedClones.has(commonDir)) wanted.add(commonDir);
       }
@@ -1881,7 +1883,7 @@ export class StackReader {
         || attachmentWitnesses.has(checkout) || observation.rosterMember(checkout));
     if (!await observation.checkoutsStillMatch(witnessedCheckouts) || !await observation.rostersStillMatch(checkouts.values())
       || (validatedAny && !await attachments!.unchanged())
-      || (packagedHintVersion && packagedHintVersion !== hints.packagedDiscoveryHintVersion())) {
+      || (hintVersion && hintVersion !== readHintVersion())) {
       return await retryProjection();
     }
     return { stacks: stacks.map(({ stack, observed }) => {

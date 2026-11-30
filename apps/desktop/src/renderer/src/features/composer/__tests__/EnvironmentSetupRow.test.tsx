@@ -1,4 +1,5 @@
 import "@testing-library/jest-dom/vitest";
+import axe from "axe-core";
 import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EnvironmentSetupRow, type EnvironmentSetupRowModel } from "../EnvironmentSetupRow";
@@ -76,5 +77,20 @@ describe("EnvironmentSetupRow", () => {
 
     fireEvent.click(within(row).getByRole("button", { expanded: false }));
     expect(screen.getByLabelText("Env setup output")).toHaveTextContent("ERR_PNPM");
+  });
+
+  it("gives the running setup row and expanded output block valid ARIA roles", async () => {
+    render(<EnvironmentSetupRow model={model({})} />);
+    const row = screen.getByLabelText("Env setup running");
+    fireEvent.click(within(row).getByRole("button", { expanded: false }));
+    const output = screen.getByLabelText("Env setup output");
+
+    const results = await axe.run(row, {
+      runOnly: ["aria-prohibited-attr", "aria-allowed-role"],
+    });
+    expect(results.violations).toEqual([]);
+    expect(results.incomplete).toEqual([]);
+    expect(screen.getByRole("group", { name: "Env setup running" })).toBe(row);
+    expect(screen.getByRole("group", { name: "Env setup output" })).toBe(output);
   });
 });

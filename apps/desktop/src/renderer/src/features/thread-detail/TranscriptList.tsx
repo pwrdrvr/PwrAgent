@@ -73,6 +73,13 @@ import {
 } from "./rewind-marker-entries";
 import { TranscriptRewindMarker } from "./TranscriptRewindMarker";
 import { injectTurnFailures } from "./turn-failure-entries";
+import {
+  buildWorkPhaseGroupToggleDescriptors,
+  isWorkPhaseGroupExpanded,
+  toggleWorkPhaseGroupKey,
+  workPhaseGroupToggleKey,
+  type WorkPhaseGroupToggleDescriptor,
+} from "./work-phase-group-expansion";
 import { capAtTurnAnswer } from "./turn-answer-placement";
 import type { DesktopApi } from "../../lib/desktop-api";
 import {
@@ -264,16 +271,6 @@ const LOAD_OLDER_THRESHOLD_PX = 160;
 // Callers that do not need skill links should not invalidate every memoized
 // transcript message on an unrelated live-turn render.
 const EMPTY_SKILLS: AppServerSkillSummary[] = [];
-
-// The key a click toggles in the expanded-group set. A group that starts open
-// records a fold under its own key, so the set keeps meaning "open" for every
-// other group.
-function workPhaseGroupToggleKey(group: {
-  defaultExpanded?: boolean;
-  id: string;
-}): string {
-  return group.defaultExpanded ? `${group.id}:collapsed` : group.id;
-}
 
 function isAssistantFinalMessage(entry: AppServerThreadEntry): boolean {
   return (
@@ -1231,11 +1228,25 @@ export function TranscriptList(props: TranscriptListProps) {
   controlledExpandedCommentaryGroupIdsRef.current = controlledExpandedCommentaryGroupIds;
   const onExpandedWorkPhaseGroupIdsChangeRef = useRef(onExpandedWorkPhaseGroupIdsChange);
   onExpandedWorkPhaseGroupIdsChangeRef.current = onExpandedWorkPhaseGroupIdsChange;
+  const workPhaseGroupDescriptors = useMemo(
+    () => buildWorkPhaseGroupToggleDescriptors(transcriptRenderItems),
+    [transcriptRenderItems],
+  );
+  const workPhaseGroupByToggleKeyRef = useRef<Map<string, WorkPhaseGroupToggleDescriptor>>(new Map());
+  const workPhaseGroupByToggleKey = new Map<string, WorkPhaseGroupToggleDescriptor>();
+  for (const descriptor of workPhaseGroupDescriptors.values()) {
+    workPhaseGroupByToggleKey.set(workPhaseGroupToggleKey(descriptor), descriptor);
+  }
+  workPhaseGroupByToggleKeyRef.current = workPhaseGroupByToggleKey;
   const toggleCommentaryGroup = useCallback((groupId?: string) => {
     if (!groupId) {
       return;
     }
+    const descriptor = workPhaseGroupByToggleKeyRef.current.get(groupId);
     const toggle = (current: Set<string>): Set<string> => {
+      if (descriptor) {
+        return toggleWorkPhaseGroupKey(current, descriptor);
+      }
       const next = new Set(current);
       if (next.has(groupId)) {
         next.delete(groupId);
@@ -1305,6 +1316,10 @@ export function TranscriptList(props: TranscriptListProps) {
           : item.entry.turn;
       const turnId = itemTurn?.id;
       const turnTime = itemTurn?.completedAt ?? itemTurn?.startedAt;
+      const toggleDescriptor =
+        item.type === "workPhaseGroup"
+          ? workPhaseGroupDescriptors.get(item.id) ?? item
+          : undefined;
       const body =
         item.type === "workPhaseGroup" ? (
           <TranscriptWorkPhaseGroup
@@ -1315,10 +1330,7 @@ export function TranscriptList(props: TranscriptListProps) {
             directoryPaths={stableDirectoryPaths}
             desktopApi={props.desktopApi}
             entries={item.entries}
-            expanded={
-              expandedCommentaryGroupIds.has(workPhaseGroupToggleKey(item))
-              !== Boolean(item.defaultExpanded)
-            }
+            expanded={isWorkPhaseGroupExpanded(toggleDescriptor!, expandedCommentaryGroupIds)}
             expandedActivityIds={controlledExpandedActivityIds}
             fileViewerContext={props.fileViewerContext}
             label={item.label}
@@ -1327,7 +1339,7 @@ export function TranscriptList(props: TranscriptListProps) {
             skills={skills}
             subAgents={props.subAgents}
             threadLinkSource={props.threadLinkSource}
-            toggleKey={workPhaseGroupToggleKey(item)}
+            toggleKey={workPhaseGroupToggleKey(toggleDescriptor!)}
             onActivityExpandedChange={setActivityExpanded}
             onOpenImage={props.onOpenImage}
             onToggle={toggleCommentaryGroup}
@@ -1377,7 +1389,11 @@ export function TranscriptList(props: TranscriptListProps) {
             threadLinkSource={transcriptEntryLinkSource(item.entry.id, props.threadLinkSource, pendingLinkSource)}
           />
         ) : item.entry.type === "reasoning" ? (
-          <TranscriptReasoning entry={item.entry} />
+          <TranscriptReasoning
+            desktopApi={props.desktopApi}
+            entry={item.entry}
+            instanceId={props.threadLinkSource?.instanceId}
+          />
         ) : item.entry.type === "review" ? (
           <TranscriptReview
             applications={props.applications}

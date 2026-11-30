@@ -30,7 +30,7 @@ export interface SqliteMessagingStorageRecords<Records extends MessagingStorageR
   topicCleanupProposal: TimedRecord & { channel: string; supergroupId: string; status: string; appliedAt?: number; expiresAt?: number };
   pendingIntent: {
     id: string; bindingId?: string; channel?: Records["channel"]; createdAt: number; expiresAt: number; allowedActorIds: string[];
-    intent: { requestContext?: { backend: string; threadId: string; requestId: string } };
+    intent: { requestContext?: { backend: string; threadId: string; requestId: string; elicitationId?: string } };
   };
   browseSession: TimedRecord & { bindingId?: string; channel: Records["channel"]; expiresAt: number; allowedActorIds: string[] };
   callbackHandle: TimedRecord & {
@@ -870,7 +870,8 @@ export class SqliteMessagingStore<Records extends SqliteMessagingStorageRecords<
   async findActivePendingIntentsForRequest(params: {
     backend: Records["binding"]["backend"];
     threadId: Records["binding"]["threadId"];
-    requestId: string;
+    requestId?: string;
+    elicitationId?: string;
     now?: number;
   }): Promise<Records["pendingIntent"][]> {
     const now = params.now ?? Date.now();
@@ -881,11 +882,16 @@ export class SqliteMessagingStore<Records extends SqliteMessagingStorageRecords<
       .map((r) => JSON.parse(r.payload) as Records["pendingIntent"])
       .filter((intent) => {
         const ctx = intent.intent.requestContext;
-        return (
-          ctx?.backend === params.backend &&
-          ctx.threadId === params.threadId &&
-          ctx.requestId === params.requestId
-        );
+        if (ctx?.backend !== params.backend || ctx.threadId !== params.threadId) {
+          return false;
+        }
+        if (params.requestId && ctx.requestId === params.requestId) {
+          return true;
+        }
+        if (params.elicitationId && ctx.elicitationId === params.elicitationId) {
+          return true;
+        }
+        return false;
       })
       .sort((a, b) => b.createdAt - a.createdAt);
   }
