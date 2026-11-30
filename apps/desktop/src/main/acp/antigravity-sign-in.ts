@@ -142,10 +142,14 @@ export class AntigravitySignIn {
           managedAntigravityFallback: false,
         };
         await this.runLogin(exact, signal, input, onReady);
+        // Once Google OAuth login exits 0, consumer OAuth credentials are
+        // active on this machine. Invalidate cached API-billing state and
+        // re-enable the automation restriction immediately (even if the
+        // follow-up ACP session probe fails or is cancelled).
+        await this.options.onSignInCompleted?.(hold.command);
         signal.throwIfAborted();
         await this.probe(exact, signal);
         signal.throwIfAborted();
-        await this.options.onSignInCompleted?.(hold.command);
         return hold.command;
       } finally {
         hold.release();

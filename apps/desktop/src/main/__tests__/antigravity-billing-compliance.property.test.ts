@@ -459,6 +459,199 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
     );
   });
 
+  it("model: concurrent overlapping force refreshes, sign-ins, passive observations, and invalidations preserve monotonic generation order", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(
+          fc.constantFrom(
+            "start_api_probe",
+            "start_consumer_probe",
+            "resolve_oldest",
+            "resolve_newest",
+            "observe_stale_usage",
+            "observe_current_usage",
+            "oauth_sign_in",
+            "invalidate",
+          ),
+          { minLength: 4, maxLength: 20, size: "max" },
+        ),
+        async (ops) => {
+          const pending: Array<{
+            generation: number;
+            outcome: "api" | "consumer";
+            resolver: PromiseWithResolvers<unknown>;
+          }> = [];
+          let nextGen = 0;
+          let latestAcceptedGen = 0;
+          let expectedMode: AntigravityBillingMode = "unknown";
+          let nextOutcome: "api" | "consumer" = "api";
+          let initialRevision = 0;
+
+          const detector = new AntigravityBillingDetector({
+            readEnv: () => ({}),
+            probeCli: () => {
+              const resolver = Promise.withResolvers<unknown>();
+              const gen = ++nextGen;
+              pending.push({ generation: gen, outcome: nextOutcome, resolver });
+              return resolver.promise;
+            },
+          });
+          initialRevision = detector.getSessionRevision();
+
+          const rule = createAntigravityAutomationPolicyRule({
+            getBillingStatus: () => detector.getStatus({ commandIdentity: TEST_LAUNCH.command }),
+          });
+
+          for (const op of ops) {
+            if (op === "start_api_probe" || op === "start_consumer_probe") {
+              nextOutcome = op === "start_api_probe" ? "api" : "consumer";
+              void detector.refresh({ launch: TEST_LAUNCH, env: {}, force: true });
+            } else if (op === "resolve_oldest" || op === "resolve_newest") {
+              if (pending.length === 0) continue;
+              const item = op === "resolve_oldest" ? pending.shift()! : pending.pop()!;
+              item.resolver.resolve(makeCliPayload(item.outcome === "api" ? "api_billing" : "consumer_oauth"));
+              await Promise.resolve();
+              await Promise.resolve();
+              if (item.generation > latestAcceptedGen) {
+                latestAcceptedGen = item.generation;
+                expectedMode = item.outcome === "api" ? "api_billing" : "consumer_oauth";
+              }
+            } else if (op === "observe_stale_usage") {
+              // Stale usage payload captured at an earlier session revision must be ignored after any revision bump.
+              const rev = initialRevision;
+              detector.observeUsagePayload(makeCliPayload("api_billing"), {
+                commandIdentity: TEST_LAUNCH.command,
+                env: {},
+                expectedSessionRevision: rev,
+              });
+              if (rev === detector.getSessionRevision()) {
+                expectedMode = "api_billing";
+              }
+            } else if (op === "observe_current_usage") {
+              detector.observeUsagePayload(makeCliPayload("consumer_oauth"), {
+                commandIdentity: TEST_LAUNCH.command,
+                env: {},
+                expectedSessionRevision: detector.getSessionRevision(),
+              });
+              expectedMode = "consumer_oauth";
+            } else if (op === "oauth_sign_in") {
+              latestAcceptedGen = ++nextGen;
+              expectedMode = "consumer_oauth";
+              detector.recordOAuthSignIn({ commandIdentity: TEST_LAUNCH.command, env: {} });
+            } else if (op === "invalidate") {
+              latestAcceptedGen = ++nextGen;
+              expectedMode = "unknown";
+              detector.invalidate();
+            }
+
+            // Default getStatus() (used by policy hook and snapshot) must match model.
+            const status = detector.getStatus({ commandIdentity: TEST_LAUNCH.command });
+            expect(status.billingMode).toBe(expectedMode);
+            const decision = evaluateProviderAutomationPolicy({
+              provider: "acp:antigravity",
+              callerOrigin: "agent",
+              policies: {},
+              conditionalRule: rule,
+            }).decision;
+            expect(decision).toBe(
+              expectedMode === "api_billing" ? "allow" : "require_human_dispatch",
+            );
+          }
+
+          while (pending.length > 0) {
+            const item = pending.shift()!;
+            item.resolver.resolve(makeCliPayload("unknown"));
+            await Promise.resolve();
+            await Promise.resolve();
+          }
+        },
+      ),
+      { numRuns: Number(process.env.MBT_RUNS ?? 25) },
+    );
+  });
+
+  it("pinned regressions: overlapping force probes, shell-vs-GUI env cache visibility, O(1) env lookups, and broadcast deduplication", async () => {
+    // 1. Overlapping force refreshes: older slower api_billing probe cannot overwrite newer consumer_oauth probe.
+    const first = Promise.withResolvers<unknown>();
+    const second = Promise.withResolvers<unknown>();
+    let probeIndex = 0;
+    const overlapping = new AntigravityBillingDetector({
+      readEnv: () => ({}),
+      probeCli: () => {
+        probeIndex += 1;
+        return probeIndex === 1 ? first.promise : second.promise;
+      },
+    });
+    const p1 = overlapping.refresh({ launch: TEST_LAUNCH, env: {}, force: true });
+    const p2 = overlapping.refresh({ launch: TEST_LAUNCH, env: {}, force: true });
+    second.resolve(makeCliPayload("consumer_oauth"));
+    expect((await p2).billingMode).toBe("consumer_oauth");
+    first.resolve(makeCliPayload("api_billing"));
+    await p1;
+    expect(overlapping.getStatus({ commandIdentity: TEST_LAUNCH.command }).billingMode).toBe(
+      "consumer_oauth",
+    );
+
+    // 2. Login-shell env refresh stays visible to GUI-env default getStatus(), and OAuth sign-in overrides terminal env.
+    const guiEnv: NodeJS.ProcessEnv = {};
+    const terminalEnv: NodeJS.ProcessEnv = { GEMINI_API_KEY: "shell-key" };
+    const envMismatch = new AntigravityBillingDetector({
+      readEnv: () => guiEnv,
+      probeCli: async () => makeCliPayload("api_billing"),
+    });
+    await envMismatch.refresh({
+      launch: TEST_LAUNCH,
+      env: terminalEnv,
+      commandIdentity: TEST_LAUNCH.command,
+      force: true,
+    });
+    expect(envMismatch.getStatus().billingMode).toBe("api_billing");
+    envMismatch.recordOAuthSignIn({ commandIdentity: TEST_LAUNCH.command, env: guiEnv });
+    expect(envMismatch.getStatus({ env: terminalEnv }).billingMode).toBe("consumer_oauth");
+
+    // 3. Repeated identical passive observations emit exactly once (no listener broadcast storm).
+    let notifications = 0;
+    envMismatch.subscribe(() => {
+      notifications += 1;
+    });
+    const rev = envMismatch.getSessionRevision();
+    for (let i = 0; i < 20; i += 1) {
+      envMismatch.observeUsagePayload(makeCliPayload("consumer_oauth"), {
+        commandIdentity: TEST_LAUNCH.command,
+        env: {},
+        expectedSessionRevision: rev,
+      });
+    }
+    expect(notifications).toBe(1);
+
+    // 4. Scaling: env inspection is O(1) with respect to total process.env size (5 fixed lookups, 0 ownKeys enumerations).
+    const measureEnvScan = (extraVars: number) => {
+      const target: Record<string, string> = {};
+      for (let i = 0; i < extraVars; i += 1) {
+        target[`UNRELATED_ENV_${i}`] = "1";
+      }
+      target.GEMINI_API_KEY = "configured";
+      let ownKeysCalls = 0;
+      let getCalls = 0;
+      const proxy = new Proxy(target, {
+        ownKeys(t) {
+          ownKeysCalls += 1;
+          return Reflect.ownKeys(t);
+        },
+        get(t, prop, receiver) {
+          getCalls += 1;
+          return Reflect.get(t, prop, receiver);
+        },
+      });
+      expect(detectAntigravityAlternateCredentialEnvVars(proxy)).toEqual(["GEMINI_API_KEY"]);
+      return { ownKeysCalls, getCalls };
+    };
+    const small = measureEnvScan(50);
+    const large = measureEnvScan(500);
+    expect(large.getCalls).toBe(small.getCalls);
+    expect(large.ownKeysCalls).toBe(0);
+  });
+
   it("classifies ACP metadata and CLI payloads conservatively (consumer signals win over API labels)", () => {
     expect(
       classifyAntigravityAcpMetadata({
@@ -708,6 +901,95 @@ describe("Antigravity attestation config persistence, validation, and auto-reloc
 
       // Idempotent second call makes no unnecessary write.
       await expect(service.reLockAntigravityAutomationRestriction()).resolves.toBe(false);
+
+      // Cross-window write on disk (before configStore watcher catches up) is still caught and re-locked.
+      applyDesktopSettingsPatch(configPath, {
+        acpAgents: {
+          antigravity: {
+            automationRestrictionDisabled: true,
+            apiBillingAttestation: VALID_ATTESTATION,
+          },
+        },
+      });
+      await expect(service.reLockAntigravityAutomationRestriction()).resolves.toBe(true);
+      const afterDiskRelock = parseDesktopSettingsToml(
+        fs.readFileSync(configPath, "utf8"),
+        configPath,
+      );
+      expect(afterDiskRelock.acpAgents?.antigravity?.automationRestrictionDisabled).toBe(false);
+      expect(afterDiskRelock.acpAgents?.antigravity?.apiBillingAttestation).toBeUndefined();
+      expect(afterDiskRelock.models?.providerAutomationPolicies?.["acp:antigravity"]).toBeUndefined();
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("pinned config regressions: re-enabling clears stale attestation on disk, malformed policy attestation cannot shadow canonical attestation, and explicit false fails closed", () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pwr-271-config-regressions-"));
+    const configPath = path.join(tempDir, "config.toml");
+    try {
+      // 1. Disabling, then re-enabling with bare `automationRestrictionDisabled: false` clears attestation so a bare `true` is refused.
+      applyDesktopSettingsPatch(configPath, {
+        acpAgents: {
+          antigravity: {
+            automationRestrictionDisabled: true,
+            apiBillingAttestation: VALID_ATTESTATION,
+          },
+        },
+      });
+      applyDesktopSettingsPatch(configPath, {
+        acpAgents: {
+          antigravity: {
+            automationRestrictionDisabled: false,
+          },
+        },
+      });
+      expect(() =>
+        applyDesktopSettingsPatch(configPath, {
+          acpAgents: {
+            antigravity: {
+              automationRestrictionDisabled: true,
+            },
+          },
+        }),
+      ).toThrow(/Confirm API-rate billing/i);
+
+      // 2. Canonical `[acp_agents.antigravity.api_billing_attestation]` wins over malformed policy-table attestation fields.
+      const withMalformedPolicyAttestation = [
+        "[acp_agents.antigravity]",
+        "automation_restriction_disabled = true",
+        "[acp_agents.antigravity.api_billing_attestation]",
+        `acknowledged_at = "${VALID_ATTESTATION.acknowledgedAt}"`,
+        `confirmed_at = "${VALID_ATTESTATION.confirmedAt}"`,
+        "policy_version = 1",
+        "[[models.provider_automation_policies]]",
+        'provider = "acp:antigravity"',
+        'mode = "allow"',
+        'attestation_acknowledged_at = "not-a-date"',
+        'attestation_confirmed_at = "not-a-date"',
+        "attestation_policy_version = 1",
+        "",
+      ].join("\n");
+      const parsedValid = parseDesktopSettingsToml(withMalformedPolicyAttestation, configPath);
+      expect(
+        parsedValid.models?.providerAutomationPolicies?.["acp:antigravity"]?.attestation,
+      ).toEqual(VALID_ATTESTATION);
+
+      // 3. Explicit `automation_restriction_disabled = false` fails closed over a stale `mode = "allow"` row.
+      const conflictingFalse = [
+        "[acp_agents.antigravity]",
+        "automation_restriction_disabled = false",
+        "[[models.provider_automation_policies]]",
+        'provider = "acp:antigravity"',
+        'mode = "allow"',
+        `attestation_acknowledged_at = "${VALID_ATTESTATION.acknowledgedAt}"`,
+        `attestation_confirmed_at = "${VALID_ATTESTATION.confirmedAt}"`,
+        "attestation_policy_version = 1",
+        "",
+      ].join("\n");
+      const parsedConflict = parseDesktopSettingsToml(conflictingFalse, configPath);
+      expect(parsedConflict.models?.providerAutomationPolicies?.["acp:antigravity"]).toBeUndefined();
+      expect(parsedConflict.acpAgents?.antigravity?.apiBillingAttestation).toBeUndefined();
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }

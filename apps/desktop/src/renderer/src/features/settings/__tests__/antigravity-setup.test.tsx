@@ -244,4 +244,61 @@ describe("Antigravity billing & API-rate attestation UI (PWR-271)", () => {
     expect(reEnabledUpdate.apiBillingAttestation).toBeNull();
     expect(reEnabledUpdate.policies?.["acp:antigravity"]).toBeUndefined();
   });
+
+  it("clears stale local refresh state when the Settings snapshot invalidates billing mode back to unknown", async () => {
+    const desktopApi = setupApi("1.5.15");
+    desktopApi.antigravitySetup.mockImplementation(async (request: AntigravitySetupRequest) => {
+      const runtime = { status: "installed" as const, runtime: { command, version: "1.5.15" } };
+      if (request.action === "read") return { ok: true, runtime };
+      if (request.action === "check-update") {
+        return { ok: true, runtime, release: { latestVersion: "1.5.15", checkedAt: Date.now() } };
+      }
+      if (request.action === "refresh-billing-mode") {
+        return {
+          ok: true,
+          billing: {
+            billingMode: "api_billing",
+            source: "cli_probe",
+            detectedAt: Date.now(),
+            canRefresh: true,
+          },
+        };
+      }
+      return { ok: true };
+    });
+
+    const initialSnapshotStatus = {
+      billingMode: "unknown" as const,
+      source: "none" as const,
+      canRefresh: true,
+    };
+    const { rerender } = render(
+      <AntigravitySetup
+        desktopApi={desktopApi}
+        entry={entry()}
+        onChanged={vi.fn()}
+        billingStatus={initialSnapshotStatus}
+        onSaveAntigravityCompliance={vi.fn(async () => true)}
+      >
+        {null}
+      </AntigravitySetup>,
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: "Refresh billing mode" }));
+    expect(await screen.findByText(/API-rate billing confirmed/)).toBeInTheDocument();
+
+    // Snapshot updates after CLI path invalidation with `detectedAt: undefined`.
+    rerender(
+      <AntigravitySetup
+        desktopApi={desktopApi}
+        entry={entry()}
+        onChanged={vi.fn()}
+        billingStatus={{ billingMode: "unknown", source: "none", canRefresh: true }}
+        onSaveAntigravityCompliance={vi.fn(async () => true)}
+      >
+        {null}
+      </AntigravitySetup>,
+    );
+    expect(screen.getByText(/Billing mode unknown · restricted by default/)).toBeInTheDocument();
+  });
 });

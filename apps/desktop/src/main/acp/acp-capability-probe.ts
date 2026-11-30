@@ -118,6 +118,9 @@ export async function probeAcpRuntimeCapabilities(
       ...(options?.signal ? { signal: options.signal } : {}),
       ...(options?.onStage ? { onStage: options.onStage } : {}),
     };
+    const antigravityBillingRevision = record.registryId === "antigravity"
+      ? getAntigravityBillingDetector().getSessionRevision()
+      : undefined;
     const discover = record.registryId === "antigravity" && record.launchDescriptor?.managedAntigravityFallback === true
       ? discoverManagedAntigravityCapabilities : discoverAcpRuntimeCapabilities;
     const result = await discover(record, discoveryOptions);
@@ -126,6 +129,7 @@ export async function probeAcpRuntimeCapabilities(
     if (capabilities && record.registryId === "antigravity") {
       getAntigravityBillingDetector().observeAcpCapabilities(capabilities, {
         commandIdentity: record.launchDescriptor?.command ?? record.activeCommand,
+        expectedSessionRevision: antigravityBillingRevision,
       });
     }
     if (capabilities && record.registryId === "antigravity" && record.runtimeCapabilities?.status === "stale") {

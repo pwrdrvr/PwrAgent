@@ -687,13 +687,19 @@ export function applyDesktopSettingsPatch(
     && tables[`messaging.${edit.path[1]}`]?.enabled !== true,
   );
   let next = applyTomlEdits(source, edits);
+  let savedTablesCache: TomlTables | undefined;
+  const readSavedTables = (): TomlTables => {
+    savedTablesCache ??= parseTomlTables(next, configPath);
+    return savedTablesCache;
+  };
   if (newProviderEnables.length > 0) {
     // Duplicate-key repair can remove the timestamp that the source reader
     // found. Use the rendered file, which also includes any new record.
-    const savedTables = parseTomlTables(next, configPath);
+    const savedTables = readSavedTables();
     const acknowledgment = readMessagingAcknowledgment(savedTables["general.messaging_acknowledgment"]);
     if (!acknowledgment && options?.omitUnacknowledgedProviderEnables) {
       next = applyTomlEdits(source, edits.filter((edit) => !newProviderEnables.includes(edit)));
+      savedTablesCache = undefined;
     } else {
       requireMessagingSafetyAcknowledgment(acknowledgment?.acknowledgedAt);
     }
@@ -711,7 +717,7 @@ export function applyDesktopSettingsPatch(
         patch.acpAgents.antigravity.apiBillingAttestation,
       );
     }
-    const savedTables = parseTomlTables(next, configPath);
+    const savedTables = readSavedTables();
     const savedDisabled = readBoolean(
       savedTables["acp_agents.antigravity"]?.automation_restriction_disabled,
     );
@@ -722,7 +728,7 @@ export function applyDesktopSettingsPatch(
       readAntigravityApiBillingAttestation(
         savedTables["acp_agents.antigravity.api_billing_attestation"],
       )
-      ?? savedPolicy?.attestation;
+      ?? normalizeAntigravityApiBillingAttestation(savedPolicy?.attestation, 1);
     if (savedDisabled === true || savedPolicy?.mode === "allow") {
       requireAntigravityApiBillingAttestation(savedAttestation);
     }
@@ -2678,14 +2684,42 @@ function normalizeDesktopConfig(
   );
   const antigravityAutomationRestrictionDisabled =
     readBoolean(acpAgentsAntigravity?.automation_restriction_disabled);
+  const rawAntigravityPolicy = rawProviderAutomationPolicies?.["acp:antigravity"];
+  const validPolicyAttestation = normalizeAntigravityApiBillingAttestation(
+    rawAntigravityPolicy?.attestation,
+    1,
+  );
   const resolvedAntigravityAttestation =
-    acpAgentsAntigravityAttestation
-    ?? rawProviderAutomationPolicies?.["acp:antigravity"]?.attestation;
+    antigravityAutomationRestrictionDisabled === false
+      ? undefined
+      : acpAgentsAntigravityAttestation ?? validPolicyAttestation;
   const resolvedProviderAutomationPolicies = (() => {
     if (
-      antigravityAutomationRestrictionDisabled === true
-      && !rawProviderAutomationPolicies?.["acp:antigravity"]
+      antigravityAutomationRestrictionDisabled === false
+      && rawAntigravityPolicy?.mode === "allow"
     ) {
+      // Fail closed: explicit `automation_restriction_disabled = false`
+      // overrides any stale `mode = "allow"` row in the policy table.
+      const next: ProviderAutomationPolicyTable = {
+        ...(rawProviderAutomationPolicies ?? {}),
+      };
+      delete next["acp:antigravity"];
+      const normalized = normalizeProviderAutomationPolicies(next);
+      return Object.keys(normalized).length > 0 ? normalized : undefined;
+    }
+    if (antigravityAutomationRestrictionDisabled === true && !rawAntigravityPolicy) {
+      return normalizeProviderAutomationPolicies({
+        ...(rawProviderAutomationPolicies ?? {}),
+        "acp:antigravity": {
+          provider: "acp:antigravity",
+          mode: "allow",
+          ...(resolvedAntigravityAttestation
+            ? { attestation: resolvedAntigravityAttestation }
+            : {}),
+        },
+      });
+    }
+    if (rawAntigravityPolicy?.mode === "allow") {
       return normalizeProviderAutomationPolicies({
         ...(rawProviderAutomationPolicies ?? {}),
         "acp:antigravity": {
@@ -2701,9 +2735,7 @@ function normalizeDesktopConfig(
   })();
   const resolvedAntigravityRestrictionDisabled =
     antigravityAutomationRestrictionDisabled
-    ?? (rawProviderAutomationPolicies?.["acp:antigravity"]?.mode === "allow"
-      ? true
-      : undefined);
+    ?? (rawAntigravityPolicy?.mode === "allow" ? true : undefined);
   const acpAgentsGemini = tables["acp_agents.gemini"];
   const acpAgentsGrok = tables["acp_agents.grok"];
   const acpAgentsKimi = tables["acp_agents.kimi"];
@@ -4359,6 +4391,11 @@ function appendAcpAgentsPatchEdits(
   }
   if (antigravity.apiBillingAttestation !== undefined) {
     pushAntigravityAttestationEdits(edits, antigravity.apiBillingAttestation);
+  } else if (antigravity.automationRestrictionDisabled === false) {
+    // Re-enabling restriction always clears any stale attestation on disk so a
+    // subsequent bare `automationRestrictionDisabled = true` cannot bypass the
+    // attestation gate.
+    pushAntigravityAttestationEdits(edits, null);
   }
   if (
     hasExplicitPolicyPatch

@@ -4109,6 +4109,9 @@ export class DesktopSettingsService {
    * clear any prior API-rate attestation after a fresh Google OAuth sign-in.
    */
   async reLockAntigravityAutomationRestriction(): Promise<boolean> {
+    // Reload from disk through configStore first so a recent cross-window write
+    // cannot slip past a file watcher that is still catching up.
+    this.configStore.reloadFromDisk("watch");
     const current = this.readConfig().config;
     const policies = normalizeProviderAutomationPolicies(
       current.models?.providerAutomationPolicies,

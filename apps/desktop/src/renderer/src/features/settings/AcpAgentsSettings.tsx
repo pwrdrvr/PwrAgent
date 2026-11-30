@@ -528,9 +528,12 @@ function AcpAgentSection(props: {
                       props.antigravitySnapshot?.apiBillingAttestation
                       ?? props.providerAutomationPolicies?.["acp:antigravity"]?.attestation
                       ?? props.providerAutomationStatus?.attestation;
-                    const confirmedApiBilling =
-                      props.antigravitySnapshot?.billingStatus?.billingMode === "api_billing";
-                    if (confirmedApiBilling || isValidAntigravityApiBillingAttestation(attestation)) {
+                    // Persisting `mode: "allow"` in config.toml always requires
+                    // a valid API-rate attestation, even if the current session
+                    // detected API billing (because `inherit_policy` already
+                    // permits API billing for the current session without
+                    // persisting an unattested override across restarts).
+                    if (isValidAntigravityApiBillingAttestation(attestation)) {
                       return true;
                     }
                     setAntigravityGateOpen(true);

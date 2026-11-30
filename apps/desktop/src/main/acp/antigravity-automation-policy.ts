@@ -34,7 +34,10 @@ export function createAntigravityAutomationPolicyRule(options: {
   return ({ entry }) => {
     const billing = options.getBillingStatus();
     const configuredMode = entry?.mode ?? "inherit_policy";
-    const attestation = entry?.attestation ?? options.getAttestation?.();
+    const entryAttestation = isValidAntigravityApiBillingAttestation(entry?.attestation)
+      ? entry?.attestation
+      : undefined;
+    const attestation = entryAttestation ?? options.getAttestation?.();
     const hasValidAttestation = isValidAntigravityApiBillingAttestation(attestation);
 
     if (configuredMode === "allow") {

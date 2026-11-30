@@ -1915,6 +1915,7 @@ export class AcpBackendAdapter {
     launch: AcpLaunchDescriptor,
     signal: AbortSignal,
   ): Promise<AcpProviderStatus | undefined> {
+    const billingRevision = getAntigravityBillingDetector().getSessionRevision();
     const probe = withAntigravityUsageCooldown((onStarted) => (
       (this.options.readAntigravityUsage ?? readAntigravityUsage)(launch, signal, {
         onStarted,
@@ -1922,6 +1923,7 @@ export class AcpBackendAdapter {
           getAntigravityBillingDetector().observeUsagePayload(payload, {
             commandIdentity: launch.command,
             env: { ...process.env, ...launch.env },
+            expectedSessionRevision: billingRevision,
           });
         },
       })

@@ -59,6 +59,14 @@ export function AntigravitySetup(props: {
   const [runtime, setRuntime] = useState<AntigravityRuntimeStatus>();
   const [release, setRelease] = useState<AntigravityReleaseStatus>();
   const [billingFromSetup, setBillingFromSetup] = useState<AntigravityBillingDetectionStatus>();
+  // When the authoritative Settings snapshot delivers a fresh billing status
+  // (including an invalidation back to `unknown` with `detectedAt: undefined`),
+  // drop any local setup cache so stale pre-invalidation readings never stick.
+  useEffect(() => {
+    if (props.billingStatus !== undefined) {
+      setBillingFromSetup(undefined);
+    }
+  }, [props.billingStatus]);
   const [refreshingBilling, setRefreshingBilling] = useState(false);
   const [billingError, setBillingError] = useState<string>();
   const [localGateOpen, setLocalGateOpen] = useState(false);
@@ -321,7 +329,7 @@ export function AntigravitySetup(props: {
       {props.onSaveAntigravityCompliance || billingFromSetup || props.billingStatus ? (
         <AntigravityBillingComplianceField
           entryInstalled={entry.installed}
-          billingStatus={selectLatestBillingStatus(props.billingStatus, billingFromSetup)}
+          billingStatus={billingFromSetup ?? props.billingStatus}
           automationRestrictionDisabled={props.automationRestrictionDisabled}
           apiBillingAttestation={
             props.apiBillingAttestation
@@ -341,17 +349,6 @@ export function AntigravitySetup(props: {
       ) : null}
     </>
   );
-}
-
-function selectLatestBillingStatus(
-  fromSnapshot: AntigravityBillingDetectionStatus | undefined,
-  fromSetup: AntigravityBillingDetectionStatus | undefined,
-): AntigravityBillingDetectionStatus | undefined {
-  if (!fromSnapshot) return fromSetup;
-  if (!fromSetup) return fromSnapshot;
-  const snapshotTime = fromSnapshot.detectedAt ?? 0;
-  const setupTime = fromSetup.detectedAt ?? 0;
-  return setupTime >= snapshotTime ? fromSetup : fromSnapshot;
 }
 
 function formatAttestationDateTime(iso: string): string {
