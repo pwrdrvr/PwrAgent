@@ -25319,6 +25319,11 @@ export class DesktopBackendRegistry {
     // Register before observers can unregister the turn, and before any
     // await so a shutdown starting mid-delivery can still drain it.
     if (terminalDelivery) this.pendingTerminalEmits.add(terminalDelivery.promise);
+    // Activity can retire before terminal observers apply the failure hold.
+    // Keep already scheduled drains and idle notifications behind that hold.
+    const resumeDispatchAfterFailure = notification.method === "turn/failed" && event.federationTarget?.scope !== "remote"
+      ? this.threadTurnQueue.suspendDispatch({ backend: event.backend, threadId: notification.params.threadId })
+      : undefined;
     const ownedStartDelivery = !codexStartDelivery && event.backend === "codex" && notification.method === "turn/started"
       ? this.context.turnState.beginStartDelivery(notification.params.threadId, turnIdFromStartedNotification(notification as Extract<AppServerNotification, { method: "turn/started" }>))
       : undefined;
@@ -25370,6 +25375,7 @@ export class DesktopBackendRegistry {
         : this.emitWithOrderedReviewResult(event, codexStatusSequence, codexStartDelivery);
       return await emitted;
     } finally {
+      resumeDispatchAfterFailure?.();
       if (terminalDelivery) {
         this.pendingTerminalEmits.delete(terminalDelivery.promise);
         terminalDelivery.resolve();
