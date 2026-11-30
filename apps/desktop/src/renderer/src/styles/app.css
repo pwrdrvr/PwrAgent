@@ -42421,6 +42421,49 @@ div.composer-error-row__toggle {
   margin-left: auto;
 }
 
+.transcript-command__run {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  opacity: 0.72;
+  transition:
+    opacity 120ms ease,
+    background 120ms ease,
+    border-color 120ms ease,
+    color 120ms ease;
+}
+
+.transcript-command:hover .transcript-command__run,
+.transcript-command:focus-within .transcript-command__run {
+  opacity: 1;
+}
+
+.transcript-command__run:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.transcript-command__run:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  opacity: 1;
+}
+
+.transcript-codeblock__run:hover {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 .transcript-command__toggle {
   min-height: 24px;
   padding: 0 8px;
@@ -49237,11 +49280,64 @@ button.details-row {
 }
 
 .integrated-terminal__body {
+  position: relative;
   flex: 1;
   min-height: 0;
   padding: 10px 10px 8px;
   background: var(--terminal-bg);
   overflow: hidden;
+}
+
+.integrated-terminal__attach-snippet {
+  position: absolute;
+  top: 6px;
+  right: 12px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  background: color-mix(in srgb, var(--bg-panel-elevated) 88%, transparent);
+  color: var(--text-secondary);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0;
+  transition:
+    opacity 120ms ease,
+    border-color 120ms ease,
+    background 120ms ease,
+    color 120ms ease;
+}
+
+.integrated-terminal:hover .integrated-terminal__attach-snippet,
+.integrated-terminal:focus-within .integrated-terminal__attach-snippet,
+.integrated-terminal__attach-snippet.is-selection {
+  opacity: 0.92;
+}
+
+.integrated-terminal__attach-snippet.is-selection {
+  border-color: var(--accent-border);
+  background: color-mix(in srgb, var(--bg-panel-elevated) 92%, var(--accent-soft));
+  color: var(--text-primary);
+}
+
+.integrated-terminal__attach-snippet:hover {
+  opacity: 1;
+  border-color: var(--accent-border);
+  background: var(--bg-panel-elevated);
+  color: var(--accent);
+}
+
+.integrated-terminal__attach-snippet:focus-visible {
+  opacity: 1;
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .integrated-terminal__viewport {

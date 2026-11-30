@@ -73,9 +73,12 @@ import {
   parseAcpV2ToolCallContentChunk,
 } from "./acp-protocol-schemas.js";
 import { GROK_ACP_DIALECT, isGrokVendorTaskUpdate } from "./acp-dialects.js";
-import { AcpBoundedUtf8Buffer } from "./acp-client-terminals.js";
+import {
+  AcpBoundedUtf8Buffer,
+  type AcpRetainedTerminalSnapshot,
+} from "./acp-client-terminals.js";
 
-const MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES = 256 * 1024;
+export const MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES = 256 * 1024;
 const MAX_ACP_NORMALIZER_TOOL_OUTPUT_CHARS = 256 * 1024;
 const MAX_ACP_NORMALIZER_COMPACTION_SUMMARY_CHARS = 64 * 1024;
 
@@ -289,6 +292,205 @@ export function readAcpToolCallId(
     ?? readString(update, "itemId")
     ?? readString(update, "item_id")
   );
+}
+
+/**
+ * Extract embedded ACP `ToolCallContent::Terminal` ids (`{ type: "terminal",
+ * terminalId }`) referenced by a `tool_call`, `tool_call_update`, or `terminal`
+ * update, preserving order without duplicates.
+ */
+export function extractAcpToolCallTerminalIds(
+  update: Record<string, unknown>,
+): string[] {
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: unknown): void => {
+    if (typeof value !== "string") return;
+    const trimmed = value.trim();
+    if (!trimmed || seen.has(trimmed)) return;
+    seen.add(trimmed);
+    ids.push(trimmed);
+  };
+  const inspectContent = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) inspectContent(item);
+      return;
+    }
+    if (!value || typeof value !== "object") return;
+    const record = value as Record<string, unknown>;
+    if (record.type === "terminal") {
+      add(record.terminalId ?? record.terminal_id);
+      return;
+    }
+    if (record.content !== undefined) {
+      inspectContent(record.content);
+    }
+  };
+  inspectContent(update.content);
+  if (readKind(update) === "terminal") {
+    add(update.terminalId ?? update.terminal_id);
+  }
+  return ids;
+}
+
+const ACP_TERMINAL_TRUNCATED_MARKER = "[output truncated]";
+const ACP_TERMINAL_TRUNCATED_PREFIX = `${ACP_TERMINAL_TRUNCATED_MARKER}\n`;
+
+function sliceBoundedTailText(
+  text: string,
+  maxChars: number,
+): { text: string; truncated: boolean } {
+  if (maxChars <= 0) {
+    return { text: "", truncated: text.length > 0 };
+  }
+  if (text.length <= maxChars) {
+    return { text, truncated: false };
+  }
+  let start = text.length - maxChars;
+  if (
+    start > 0
+    && /[\uDC00-\uDFFF]/.test(text[start] ?? "")
+    && /[\uD800-\uDBFF]/.test(text[start - 1] ?? "")
+  ) {
+    start += 1;
+  }
+  return { text: text.slice(start), truncated: true };
+}
+
+function formatRetainedAcpTerminalOutput(
+  snapshot: AcpRetainedTerminalSnapshot,
+  maxChars: number = MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES,
+): string | undefined {
+  let body = snapshot.output;
+  let truncated = snapshot.truncated;
+  if (body.startsWith(ACP_TERMINAL_TRUNCATED_PREFIX)) {
+    body = body.slice(ACP_TERMINAL_TRUNCATED_PREFIX.length);
+    truncated = true;
+  } else if (body === ACP_TERMINAL_TRUNCATED_MARKER) {
+    body = "";
+    truncated = true;
+  }
+  const signalNote = snapshot.exitStatus?.signal && snapshot.exitStatus.exitCode === null
+    ? `[terminated by ${snapshot.exitStatus.signal}]`
+    : undefined;
+  const includeSignalNote = Boolean(signalNote && !body.includes(signalNote));
+  const suffixFor = (content: string): string => {
+    if (!includeSignalNote || !signalNote) return "";
+    if (!content) return signalNote;
+    return content.endsWith("\n") ? signalNote : `\n${signalNote}`;
+  };
+
+  if (!truncated) {
+    const suffix = suffixFor(body);
+    if (body.length + suffix.length <= maxChars) {
+      const result = `${body}${suffix}`;
+      return result.length > 0 ? result : undefined;
+    }
+    truncated = true;
+  }
+
+  if (body.length === 0) {
+    const combined = includeSignalNote && signalNote
+      ? `${ACP_TERMINAL_TRUNCATED_MARKER}\n${signalNote}`
+      : ACP_TERMINAL_TRUNCATED_MARKER;
+    return combined.length <= maxChars ? combined : combined.slice(0, maxChars);
+  }
+
+  const suffix = suffixFor(body);
+  const bodyBudget = Math.max(0, maxChars - ACP_TERMINAL_TRUNCATED_PREFIX.length - suffix.length);
+  if (bodyBudget === 0) {
+    const fallback = includeSignalNote && signalNote
+      ? `${ACP_TERMINAL_TRUNCATED_MARKER}\n${signalNote}`
+      : ACP_TERMINAL_TRUNCATED_MARKER;
+    return fallback.length <= maxChars ? fallback : fallback.slice(0, maxChars);
+  }
+  const slicedBody = sliceBoundedTailText(body, bodyBudget).text;
+  const finalSuffix = suffixFor(slicedBody);
+  return `${ACP_TERMINAL_TRUNCATED_PREFIX}${slicedBody}${finalSuffix}`;
+}
+
+/**
+ * Enrich an ACP `tool_call` / `tool_call_update` referencing
+ * `ToolCallContent::Terminal` with bounded live or post-release retained
+ * terminal snapshots so inline transcript output survives `terminal/release`.
+ */
+export function enrichAcpToolUpdateWithTerminalSnapshots(
+  update: Record<string, unknown>,
+  resolveTerminal: (terminalId: string) => AcpRetainedTerminalSnapshot | undefined,
+  boundTerminalIds?: readonly string[],
+): Record<string, unknown> {
+  const terminalIds = boundTerminalIds && boundTerminalIds.length > 0
+    ? boundTerminalIds
+    : extractAcpToolCallTerminalIds(update);
+  if (terminalIds.length === 0) {
+    return update;
+  }
+  const snapshots = terminalIds
+    .map((terminalId) => resolveTerminal(terminalId))
+    .filter((snapshot): snapshot is AcpRetainedTerminalSnapshot => snapshot !== undefined);
+  if (snapshots.length === 0) {
+    return update;
+  }
+  const first = snapshots[0]!;
+  const last = snapshots[snapshots.length - 1]!;
+  const formattedOutputs = snapshots
+    .map((snapshot) => formatRetainedAcpTerminalOutput(snapshot))
+    .filter((value): value is string => value !== undefined);
+  let combinedOutput: string | undefined;
+  if (formattedOutputs.length === 1) {
+    combinedOutput = formattedOutputs[0];
+  } else if (formattedOutputs.length > 1) {
+    const joined = formattedOutputs.join("\n");
+    if (joined.length <= MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES) {
+      combinedOutput = joined;
+    } else {
+      const tailBudget = Math.max(
+        0,
+        MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES - ACP_TERMINAL_TRUNCATED_PREFIX.length,
+      );
+      const tail = sliceBoundedTailText(joined, tailBudget).text;
+      combinedOutput = tail.startsWith(ACP_TERMINAL_TRUNCATED_MARKER)
+        ? tail
+        : `${ACP_TERMINAL_TRUNCATED_PREFIX}${tail}`;
+    }
+  }
+  const enriched: Record<string, unknown> = { ...update };
+  if (!readAcpToolCommand(update) && first.displayCommand) {
+    enriched.command = first.displayCommand;
+  }
+  if (!readString(update, "cwd") && first.cwd) {
+    enriched.cwd = first.cwd;
+  }
+  if (combinedOutput !== undefined) {
+    enriched.output = combinedOutput;
+  }
+  if (readNumber(update, "exitCode") === undefined) {
+    const failingExitCode = snapshots.find(
+      (snapshot) =>
+        snapshot.exitStatus !== null
+        && snapshot.exitStatus.exitCode !== null
+        && snapshot.exitStatus.exitCode !== 0,
+    )?.exitStatus?.exitCode;
+    const resolvedExitCode = failingExitCode ?? last.exitStatus?.exitCode;
+    if (resolvedExitCode !== null && resolvedExitCode !== undefined) {
+      enriched.exitCode = resolvedExitCode;
+    }
+  }
+  if (
+    readToolActivityStatus(update) === undefined
+    && snapshots.every((snapshot) => snapshot.exitStatus !== null)
+  ) {
+    const failed = snapshots.some(
+      (snapshot) =>
+        snapshot.exitStatus !== null
+        && (
+          (snapshot.exitStatus.exitCode !== null && snapshot.exitStatus.exitCode !== 0)
+          || Boolean(snapshot.exitStatus.signal)
+        ),
+    );
+    enriched.status = failed ? "failed" : "completed";
+  }
+  return enriched;
 }
 
 type InferredAcpTurn = {
@@ -3726,6 +3928,7 @@ function toolActivity(
     ?? readFirstLocationPath(update.update);
   const output = readToolOutput(update.update);
   const exitCode = readNumber(update.update, "exitCode");
+  const cwd = readString(update.update, "cwd");
   const detailKind = rawCommand
     ? "command"
     : webFetchUrl || fileRead
@@ -3764,6 +3967,7 @@ function toolActivity(
                   && (invocation || fileRead || mcpToolName)
                   ? { source: "tool" as const }
                   : {}),
+                ...(cwd ? { cwd } : {}),
                 output,
                 exitCode,
               }

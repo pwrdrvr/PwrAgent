@@ -176,6 +176,7 @@ import { useEditCommitStates } from "./useEditCommitStates";
 import type { HistoryNavControls } from "../chrome/HistoryNavButtons";
 import type { MastheadActionsProps } from "../chrome/MastheadActions";
 import { ThreadFindBar } from "./ThreadFindBar";
+import { TranscriptTerminalActionContext } from "./TranscriptTerminalActionContext";
 import {
   ThreadHeader,
   type StarMapToggleControls,
@@ -1945,6 +1946,22 @@ export function ThreadView(props: ThreadViewProps) {
       selectedThreadTerminalRemote,
     );
   });
+  const canRunInSelectedThreadTerminal = Boolean(
+    selectedThreadKey && !selectedThreadTerminalDisabledReason,
+  );
+  const runCommandInSelectedThreadTerminal = useEventCallback(
+    (command: string, options?: { cwd?: string }) => {
+      if (!selectedThreadKey || selectedThreadTerminalDisabledReason) return;
+      terminals.runInTerminal({
+        threadKey: selectedThreadKey,
+        command,
+        cwd:
+          selectedThreadTerminalCwd
+          ?? (selectedThreadTerminalRemote ? undefined : options?.cwd),
+        remote: selectedThreadTerminalRemote,
+      });
+    },
+  );
   const acceptedBranchDriftRef = useRef<string | undefined>(undefined);
   const suppressBranchDriftDialogRef = useRef(
     props.suppressBranchDriftDialog ?? false
@@ -3460,6 +3477,13 @@ export function ThreadView(props: ThreadViewProps) {
             ref={transcriptPanelRef}
             tabIndex={-1}
           >
+            <TranscriptTerminalActionContext.Provider
+              value={
+                canRunInSelectedThreadTerminal
+                  ? runCommandInSelectedThreadTerminal
+                  : undefined
+              }
+            >
             <TranscriptList
               entries={visibleTranscriptEntries}
               prContextThread={selectedThread}
@@ -3564,6 +3588,7 @@ export function ThreadView(props: ThreadViewProps) {
               {...transcriptControls}
               onViewportChange={props.onTranscriptViewportChange}
             />
+            </TranscriptTerminalActionContext.Provider>
             {pendingRequestError ? (
               <TranscriptError desktopApi={props.desktopApi} text={pendingRequestError} />
             ) : null}

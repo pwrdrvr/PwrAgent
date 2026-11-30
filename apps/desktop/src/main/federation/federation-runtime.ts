@@ -9,6 +9,7 @@ import { containedFederationNotificationAllowed } from "@pwragent/federation/fed
 import { FEDERATION_MEMBER_ROLE_DECLARE_METHOD, FEDERATION_PEER_ROLE_METHOD, FEDERATION_PEER_ROLE_CHANGED_METHOD } from "@pwragent/federation/federation-backend-methods";
 import type { FederationPeerRole } from "@pwragent/shared/contracts/federation";
 import { applicationHost as app, getOwnerHostServices } from "../owner-host";
+import type { TerminalOutputSource } from "../terminal/terminal-output-reader";
 import { installOwnerEgressPolicy } from "./owner-egress-policy";
 import {
   clearGatewayAssignedMemberRole,
@@ -6533,6 +6534,17 @@ export class DesktopFederationRuntime {
   /** This instance's durable federation identity (creates one if absent). */
   localFederationInstanceId(): FederationInstanceId {
     return this.ensureLocalInstanceId();
+  }
+
+  /** Local owner reads only; no peer routing or viewer control capability. */
+  ownerTerminalOutputSource(): TerminalOutputSource {
+    return {
+      ownerInstanceId: () => this.localFederationInstanceId(),
+      list: async (context) => (await this.ptyService?.listForOwnerThread(context)) ?? [],
+      replay: (context, terminalId) => this.ptyService?.outputForOwnerThread(context, terminalId),
+      snapshot: async (context, terminalId) =>
+        await this.ptyService?.snapshotForOwnerThread(context, terminalId),
+    };
   }
 
   /**

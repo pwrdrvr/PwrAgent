@@ -37,7 +37,10 @@ import {
   AcpSessionReplayNormalizer,
   acpReplayPromptTextDigest,
   acpSessionReplayNormalizerOptions,
+  enrichAcpToolUpdateWithTerminalSnapshots,
+  extractAcpToolCallTerminalIds,
   isAcpUserBoilerplateMessage,
+  MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES,
   readAcpContentText,
   readAcpMessageParts,
   readAcpToolCallId,
@@ -629,6 +632,30 @@ export class AcpAgentClient {
   private readonly approvalRequesterName: string;
   private readonly dialect: AcpDialect;
   private readonly clientTerminals: AcpClientTerminalHost;
+  /** Maps `${sessionId}\0${terminalId}` to the bound tool call referencing it via ToolCallContent::Terminal. */
+  private readonly embeddedTerminalToolCalls = new Map<
+    string,
+    {
+      sessionId: string;
+      toolCallId: string;
+      terminalIds: string[];
+      title?: string;
+      kind?: string;
+      lastPersistedFingerprint?: string;
+    }
+  >();
+  /** Maps `${sessionId}\0${toolCallId}` to the shared embedded-terminal binding for incremental updates. */
+  private readonly embeddedToolCallBindings = new Map<
+    string,
+    {
+      sessionId: string;
+      toolCallId: string;
+      terminalIds: string[];
+      title?: string;
+      kind?: string;
+      lastPersistedFingerprint?: string;
+    }
+  >();
   private readonly mcpBridge?: AcpMcpBridge;
   private readonly sessionFsHandlers = new Map<string, AcpClientRequestHandler>();
   private readonly sessionAdditionalDirectories = new Map<string, string[]>();
@@ -669,6 +696,9 @@ export class AcpAgentClient {
     this.approvalRequesterName = approvalRequesterNameForOptions(options);
     this.dialect = resolveAcpDialect(options.backendId);
     this.clientTerminals = options.clientTerminalHost ?? new AcpClientTerminalHost({ now: this.now });
+    this.clientTerminals.setOnTerminalChange((event) => {
+      this.publishEmbeddedTerminalUpdate(event.sessionId, event.terminalId, event.kind);
+    });
     this.mcpBridge = options.mcpBridge;
     this.normalizerOptions = acpSessionReplayNormalizerOptions(options.backendId);
   }
@@ -1529,6 +1559,8 @@ export class AcpAgentClient {
     this.sessionAdditionalDirectories.clear();
     this.openUrlElicitations.clear();
     this.rejectPendingV2PromptWaiters(new Error("ACP client disposed before prompt settled"));
+    this.embeddedTerminalToolCalls.clear();
+    this.embeddedToolCallBindings.clear();
     await this.clientTerminals.disposeAll().catch(() => undefined);
     await this.mcpBridge?.disposeAll().catch(() => undefined);
     this.grokBackgroundSessions.clear();
@@ -3395,10 +3427,14 @@ export class AcpAgentClient {
         touchActivity: !fromSessionLoad,
       });
     }
+    const resolvedUpdate =
+      updateKind === "tool_call" || updateKind === "tool_call_update" || updateKind === "terminal"
+        ? this.bindAndEnrichEmbeddedTerminals(sessionId, update)
+        : update;
     // PwrAgent already saved the original prompt before sending it. The
     // provider echo can contain the index and belongs only in the live filter.
     if (!fromSessionLoad && !(activeTurn?.sentAgentMemory && updateKind === "user_message_chunk")) {
-      this.appendHistoryUpdate(sessionId, receivedAt, update);
+      this.appendHistoryUpdate(sessionId, receivedAt, resolvedUpdate);
     }
     const normalizer = this.normalizerFor(sessionId);
     const previousActiveAssistantId = activeTurn
@@ -3408,13 +3444,13 @@ export class AcpAgentClient {
       ? normalizer.readActiveReasoningId()
       : undefined;
     const loadReplayTimestamp =
-      fromSessionLoad && readAcpUpdateTimestamp(update) === undefined
+      fromSessionLoad && readAcpUpdateTimestamp(resolvedUpdate) === undefined
         ? loadState?.lastTimestampedTranscriptAt
           ?? this.sessionLoadReplays.get(protocolSessionId)?.lastTimestampedTranscriptAt
         : undefined;
     const replay = normalizer.apply({
       sessionId,
-      update,
+      update: resolvedUpdate,
       receivedAt: loadReplayTimestamp ?? receivedAt,
       deferTurnCompletion:
         (updateKind === "turn_finished"
@@ -3487,7 +3523,7 @@ export class AcpAgentClient {
       replay,
       title,
       turnId: activeTurn?.turnId,
-      update,
+      update: resolvedUpdate,
     };
     if (this.options.backendId === "acp:antigravity" && updateKind === "usage_update") {
       if (fromSessionLoad || !activeTurn?.promptDispatched) {
@@ -3909,6 +3945,169 @@ export class AcpAgentClient {
     return {};
   }
 
+  private bindAndEnrichEmbeddedTerminals(
+    sessionId: string,
+    update: Record<string, unknown>,
+  ): Record<string, unknown> {
+    const terminalIds = extractAcpToolCallTerminalIds(update);
+    if (terminalIds.length === 0) {
+      return update;
+    }
+    const toolCallId = readAcpToolCallId(update);
+    const title = typeof update.title === "string" && update.title.trim()
+      ? update.title.trim()
+      : undefined;
+    const kind = typeof update.kind === "string" && update.kind.trim()
+      ? update.kind.trim()
+      : undefined;
+    let sharedBinding:
+      | {
+          sessionId: string;
+          toolCallId: string;
+          terminalIds: string[];
+          title?: string;
+          kind?: string;
+          lastPersistedFingerprint?: string;
+        }
+      | undefined;
+    if (toolCallId) {
+      // Share one mutable binding object across all terminalIds belonging to
+      // the same tool call so multi-terminal tool calls keep every sibling
+      // terminal's output intact across incremental tool_call_update events
+      // and later live/exit/release updates.
+      const toolCallKey = `${sessionId}\0${toolCallId}`;
+      sharedBinding = this.embeddedToolCallBindings.get(toolCallKey);
+      if (!sharedBinding) {
+        for (const terminalId of terminalIds) {
+          const candidate = this.embeddedTerminalToolCalls.get(`${sessionId}\0${terminalId}`);
+          if (candidate && candidate.toolCallId === toolCallId) {
+            sharedBinding = candidate;
+            break;
+          }
+        }
+      }
+      if (!sharedBinding) {
+        sharedBinding = {
+          sessionId,
+          toolCallId,
+          terminalIds: [],
+          title,
+          kind,
+        };
+      } else {
+        if (title) sharedBinding.title = title;
+        if (kind) sharedBinding.kind = kind;
+      }
+      for (const terminalId of terminalIds) {
+        if (!sharedBinding.terminalIds.includes(terminalId)) {
+          sharedBinding.terminalIds.push(terminalId);
+        }
+      }
+      this.embeddedToolCallBindings.delete(toolCallKey);
+      this.embeddedToolCallBindings.set(toolCallKey, sharedBinding);
+      while (this.embeddedToolCallBindings.size > 128) {
+        const oldestToolCallKey = this.embeddedToolCallBindings.keys().next().value;
+        if (typeof oldestToolCallKey !== "string") break;
+        const evicted = this.embeddedToolCallBindings.get(oldestToolCallKey);
+        this.embeddedToolCallBindings.delete(oldestToolCallKey);
+        if (evicted) {
+          for (const evictedTerminalId of evicted.terminalIds) {
+            const termKey = `${evicted.sessionId}\0${evictedTerminalId}`;
+            if (this.embeddedTerminalToolCalls.get(termKey) === evicted) {
+              this.embeddedTerminalToolCalls.delete(termKey);
+            }
+          }
+        }
+      }
+      for (const terminalId of sharedBinding.terminalIds) {
+        const key = `${sessionId}\0${terminalId}`;
+        this.embeddedTerminalToolCalls.delete(key);
+        this.embeddedTerminalToolCalls.set(key, sharedBinding);
+        while (this.embeddedTerminalToolCalls.size > 128) {
+          const oldest = this.embeddedTerminalToolCalls.keys().next().value;
+          if (typeof oldest !== "string") break;
+          this.embeddedTerminalToolCalls.delete(oldest);
+        }
+      }
+    }
+    return enrichAcpToolUpdateWithTerminalSnapshots(
+      update,
+      (terminalId) =>
+        this.clientTerminals.readRetainedTerminal(
+          sessionId,
+          terminalId,
+          MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES,
+        ),
+      sharedBinding?.terminalIds,
+    );
+  }
+
+  private publishEmbeddedTerminalUpdate(
+    sessionId: string,
+    terminalId: string,
+    changeKind: "output" | "exit" | "release",
+  ): void {
+    const binding = this.embeddedTerminalToolCalls.get(`${sessionId}\0${terminalId}`);
+    if (!binding) {
+      return;
+    }
+    const snapshot = this.clientTerminals.readRetainedTerminal(
+      sessionId,
+      terminalId,
+      MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES,
+    );
+    if (!snapshot) {
+      return;
+    }
+    const receivedAt = this.now();
+    const baseUpdate: Record<string, unknown> = {
+      sessionUpdate: "tool_call_update",
+      toolCallId: binding.toolCallId,
+      ...(binding.title ? { title: binding.title } : {}),
+      kind: binding.kind ?? "execute",
+      content: binding.terminalIds.map((id) => ({ type: "terminal", terminalId: id })),
+    };
+    const enriched = enrichAcpToolUpdateWithTerminalSnapshots(
+      baseUpdate,
+      (id) =>
+        id === terminalId
+          ? snapshot
+          : this.clientTerminals.readRetainedTerminal(
+              sessionId,
+              id,
+              MAX_ACP_NORMALIZER_TERMINAL_OUTPUT_BYTES,
+            ),
+    );
+    // Stream live output updates only to the in-memory normalizer & UI. Persist
+    // to rollout history only at terminal exit/release boundaries (deduplicated
+    // so an immediate exit+release does not double-write the same snapshot).
+    if (changeKind === "exit" || changeKind === "release") {
+      const fingerprint = JSON.stringify([
+        enriched.command ?? null,
+        enriched.cwd ?? null,
+        enriched.exitCode ?? null,
+        enriched.status ?? null,
+        enriched.output ?? null,
+      ]);
+      if (binding.lastPersistedFingerprint !== fingerprint) {
+        binding.lastPersistedFingerprint = fingerprint;
+        this.appendHistoryUpdate(sessionId, receivedAt, enriched);
+      }
+    }
+    const replay = this.normalizerFor(sessionId).apply({
+      sessionId,
+      update: enriched,
+      receivedAt,
+    } satisfies AcpSessionUpdate);
+    const activeTurn = this.activeTurns.get(sessionId);
+    void this.notifySessionUpdate({
+      sessionId,
+      replay,
+      turnId: activeTurn?.turnId,
+      update: enriched,
+    });
+  }
+
   private async handleMcpBridgeRequest(
     method: "mcp/connect" | "mcp/message" | "mcp/disconnect",
     params: Record<string, unknown>,
@@ -4035,6 +4234,16 @@ export class AcpAgentClient {
     this.sessionFsHandlers.delete(sessionId);
     this.sessionFsWriteGrants.delete(sessionId);
     this.sessionTerminalGrants.delete(sessionId);
+    for (const key of this.embeddedTerminalToolCalls.keys()) {
+      if (key.startsWith(`${sessionId}\0`)) {
+        this.embeddedTerminalToolCalls.delete(key);
+      }
+    }
+    for (const key of this.embeddedToolCallBindings.keys()) {
+      if (key.startsWith(`${sessionId}\0`)) {
+        this.embeddedToolCallBindings.delete(key);
+      }
+    }
     this.mcpBridge?.stopSessionCalls(sessionId);
     await Promise.all([
       this.clientTerminals.disposeSession(sessionId).catch(() => undefined),

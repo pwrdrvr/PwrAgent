@@ -53,10 +53,13 @@ describe("PwrAgent task monitor agent tools", () => {
     // OpenAI Decisions tools, 102 with original attachment listing and export,
     // 104 with decisions_batch_results and decisions_batch_cancel,
     // 105 with schedule_follow_up, 106 with agent_memory, 107 with list_stacks, 110 with local stack operations.
-    // 111 with publish_stack_layer, 112 with notify_operator, 113 with create_pull_request_stack.
-    expect(dynamicTools).toHaveLength(113);
+    // 111 with publish_stack_layer, 112 with notify_operator, 113 with create_pull_request_stack,
+    // 115 with list_thread_terminals and read_terminal_output.
+    expect(dynamicTools).toHaveLength(115);
     for (const name of [
       "agent_memory",
+      "list_thread_terminals",
+      "read_terminal_output",
       "scan_thread_maintenance",
       "apply_thread_maintenance",
       "open_thread_maintenance",

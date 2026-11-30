@@ -120,6 +120,8 @@ import { type ForgeReadArgs, type ForgeReadOperation } from "./pr-status/forge-t
 import { installGithubMergeStackTransport } from "./pr-status/github-pr-fetcher";
 import type { AgentToolCallContext } from "./agent-tools/agent-tool-definition";
 import { createOwnerRoutedForgeReadHandler } from "./federation/federated-forge-read-service";
+import { TerminalOutputReader } from "./terminal/terminal-output-reader";
+import { combineTerminalOutputSources } from "./terminal/terminal-output-source";
 import { navigationDiagnosticCause, navigationDiagnosticTrigger } from "../shared/navigation-diagnostic-cause";
 import { setBundledGitLfsAdvisory } from "./bundled-git-lfs-advisory";
 import { NAVIGATION_SIDEBAR_ENRICHMENT_UPDATED_METHOD, navigationQueryEventRequiresRefresh } from "@pwragent/shared/navigation-query-events";
@@ -1908,6 +1910,7 @@ export async function disposeAppServerOwnerServices(): Promise<void> {
   registry?.setThreadDependencyToolHandler(undefined);
   registry?.setThreadDependenciesPeerHandler(undefined);
   registry?.setThreadMaintenanceToolHandler(undefined);
+  registry?.setTerminalOutputToolHandler?.(undefined);
   registry?.setThreadPullRequestStatusToolHandler(undefined);
   registry?.setThreadPullRequestCanonicalizer(undefined);
   registry?.setStackThreadActivityReader(undefined);
@@ -2047,6 +2050,21 @@ export function wireAppServerOwnerServices(): void {
   getDesktopBackendRegistry().setForgeProjectLabelResolver(
     async (repository) => forgeRuleProjectLabel(await readLocalNavigationDirectoryIndex(), repository),
   );
+  const federationRuntime = getDesktopFederationRuntime();
+  if (
+    typeof federationRuntime.localFederationInstanceId === "function"
+    && typeof federationRuntime.ownerTerminalOutputSource === "function"
+  ) {
+    const terminalOwnerInstanceId = federationRuntime.localFederationInstanceId();
+    const terminalOwnerId = () => terminalOwnerInstanceId;
+    const localTerminalSource = getOwnerHostServices().localTerminalOutputSource?.(terminalOwnerId);
+    getDesktopBackendRegistry().setTerminalOutputToolHandler?.(new TerminalOutputReader(
+      combineTerminalOutputSources(terminalOwnerId, [
+        ...(localTerminalSource ? [localTerminalSource] : []),
+        federationRuntime.ownerTerminalOutputSource(),
+      ]),
+    ));
+  }
   getDesktopBackendRegistry().setThreadPullRequestStatusToolHandler(
     async (args, context) =>
       await appServerService.checkThreadPullRequestStatusForTool(args, context),

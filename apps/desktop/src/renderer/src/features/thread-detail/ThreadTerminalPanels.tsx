@@ -37,12 +37,13 @@ export function useThreadTerminalHost() {
   return { host, attached, attach };
 }
 
-export function ThreadTerminalPanels({ desktopApi, terminals, host, activeThread, peers }: {
+export function ThreadTerminalPanels({ desktopApi, terminals, host, activeThread, peers, onAttachSnippet }: {
   desktopApi?: DesktopApi;
   terminals: IntegratedTerminalsController;
   host: HTMLElement;
   activeThread?: Pick<NavigationThreadSummary, "source" | "id" | "federation">;
   peers?: readonly FederationPeerSummary[];
+  onAttachSnippet?: (snippet: string) => void;
 }) {
   const groups = useMemo(() => {
     const byPanel = new Map<string, IntegratedTerminalPane[]>();
@@ -72,6 +73,7 @@ export function ThreadTerminalPanels({ desktopApi, terminals, host, activeThread
             key={key}
             desktopApi={desktopApi}
             disconnected={remote !== undefined && disconnectedPeers.has(remote.instanceId)}
+            onAttachSnippet={key === activeKey ? onAttachSnippet : undefined}
             terminals={terminals}
             threadKey={threadKey}
             panes={panes}
