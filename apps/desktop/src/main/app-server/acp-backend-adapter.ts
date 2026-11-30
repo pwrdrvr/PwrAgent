@@ -247,11 +247,8 @@ function backendForClientSlot(slot: AcpClientSlot): AcpBackendId {
 function withAntigravityAccess(agent: AcpInstalledAgentRecord, mode: ThreadExecutionMode): AcpInstalledAgentRecord {
   const descriptor = agent.launchDescriptor;
   if (agent.backendId !== "acp:antigravity" || !descriptor) return agent;
-  // Records discovered before the shared-process launch still carry
-  // --process-per-session, which starts a worker for every loaded session.
   const args = descriptor.args.filter((arg) => arg !== ANTIGRAVITY_FULL_ACCESS_FLAG
-    && !arg.startsWith(`${ANTIGRAVITY_FULL_ACCESS_FLAG}=`)
-    && arg !== "--process-per-session");
+    && !arg.startsWith(`${ANTIGRAVITY_FULL_ACCESS_FLAG}=`));
   if (mode === "full-access") args.push(ANTIGRAVITY_FULL_ACCESS_FLAG);
   return { ...agent, launchDescriptor: { ...descriptor, args } };
 }

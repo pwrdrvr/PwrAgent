@@ -189,11 +189,16 @@ prompt on any session sent two `notifications/roots/list_changed` to every
 retained client, including those of closed sessions. After one 404 reply
 agy dropped that client and sent it nothing more.
 
-PwrAgent therefore runs Antigravity as plain `agy acp`, and the Antigravity
-dialect opts into HTTP MCP without the advertisement. Sessions with the same
-access mode and setup variables share one process. A process with setup
-variables stops once no session is open there and no session routed there
-has work, including after an idle close.
+Plain mode does not isolate workspace context. In the CI model request
+benchmark (`model-request-size.test.ts`, workspace isolation case), three
+sessions with different `cwd`s ran in one plain process. Each first request
+carried the other workspaces' `AGENTS.md` rule markers and skill markers. With
+`--process-per-session` each worker sees only its own workspace (#4689).
+PwrAgent therefore keeps `--process-per-session`. It shares the front process
+instead: sessions with the same access mode and setup variables use one front,
+and each session keeps its own worker. A front with setup variables stops once
+no session is open there and no session routed there has work, including
+after an idle close.
 
 The probe and raw captures are under the ignored
 `apps/desktop/.local/protocol-captures/antigravity-plain-process/`.

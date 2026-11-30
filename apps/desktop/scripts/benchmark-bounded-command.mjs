@@ -299,7 +299,7 @@ async function runRpc() {
     await writeFile(catalogPath, JSON.stringify({ models: [model] }));
     directArgs.push("-c", `model_catalog_json=${JSON.stringify(catalogPath)}`, "-c", "features.code_mode=false", "-c", "features.code_mode_only=false");
   }
-  const child = spawn(executable || (acp ? "agy" : "codex"), acp ? ["acp"]
+  const child = spawn(executable || (acp ? "agy" : "codex"), acp ? ["acp", "--process-per-session"]
     : ["app-server", ...directArgs, "-c", 'model_reasoning_effort="low"'], { cwd,
       ...(managedHandles ? { env: { ...process.env, PWRAGENT_TOKEN_MISER_BRIDGE_DESCRIPTOR_PATH: bridge.bridgeDescriptorPath } } : {}),
       stdio: ["pipe", "pipe", "pipe"] });

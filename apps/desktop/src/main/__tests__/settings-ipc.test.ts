@@ -2591,7 +2591,7 @@ describe("settings ipc", () => {
         registryId: "antigravity",
         distributionKind: "local" as const,
         command: path.join(tempRoot, "versions", version, "agy"),
-        args: ["acp"],
+        args: ["acp", "--process-per-session"],
         env: { AGY_CLI_DISABLE_AUTO_UPDATE: "true" },
         managedAntigravityFallback: true,
       },

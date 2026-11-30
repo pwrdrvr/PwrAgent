@@ -11,11 +11,13 @@ import {
   nonRepositoryCwd,
 } from "./helpers/backend-registry-fixture";
 
-// Rule: one plain `agy acp` process serves every Antigravity session with the
-// same access mode and setup variables. A process with setup variables stops
-// once no thread uses those variables in that mode, and an idle close of its
-// last sessions stops it. Before pooling, every thread with setup variables
-// started its own process and nothing stopped it after an idle close.
+// Rule: one ACP front process serves every Antigravity session with the same
+// access mode and setup variables; each session still gets its own worker
+// (`--process-per-session`), which keeps workspace rules and skills apart. A
+// front with setup variables stops once no thread uses those variables in
+// that mode, and an idle close of its last sessions stops it. Before pooling,
+// every thread with setup variables started its own front and nothing stopped
+// it after an idle close.
 
 const backend = "acp:antigravity";
 const ENV_VAR = "FIXTURE_TOOLCHAIN";
@@ -46,8 +48,8 @@ async function exercise(actions: Action[]): Promise<void> {
   const agents = createAcpAgentStoreMock([]);
   const base = createKimiAgentRecord(backend);
   agents.upsertInstalledAgent({
-    ...base, registryId: "antigravity", name: "Antigravity", version: "1.5.19",
-    launchDescriptor: { ...base.launchDescriptor!, registryId: "antigravity", command: "agy", args: ["acp"] },
+    ...base, registryId: "antigravity", name: "Antigravity", version: "1.5.20",
+    launchDescriptor: { ...base.launchDescriptor!, registryId: "antigravity", command: "agy", args: ["acp", "--process-per-session"] },
     runtimeCapabilities: {
       schemaVersion: 1 as const,
       status: "discovered" as const,
@@ -74,7 +76,6 @@ async function exercise(actions: Action[]): Promise<void> {
     createAcpTransport: (agent) => {
       const access: Access = agent.launchDescriptor?.args.includes("--dangerously-skip-permissions")
         ? "full-access" : "default";
-      expect(agent.launchDescriptor?.args).not.toContain("--process-per-session");
       const environment = (agent.launchDescriptor?.env[ENV_VAR] ?? "none") as Environment;
       const front: Front = { group: `${access}/${environment}`, closed: false, loaded: new Set() };
       fronts.push(front);
