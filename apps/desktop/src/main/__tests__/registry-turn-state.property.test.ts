@@ -366,6 +366,91 @@ it.each([
   }
 });
 
+it.each([
+  { scenario: "a previous completion is still being delivered", deliveryBeforeResponse: false, nextCompletes: false },
+  { scenario: "a previous completion was delivered", deliveryBeforeResponse: true, nextCompletes: false },
+  { scenario: "the matching completion follows a previous completion", deliveryBeforeResponse: true, nextCompletes: true },
+])("matches a terminal during turn/start when $scenario", async ({ deliveryBeforeResponse, nextCompletes }) => {
+  const identity = { backend: "codex" as const, threadId: "thread" };
+  const first = { threadId: identity.threadId, turnId: "first" };
+  const next = { threadId: identity.threadId, turnId: "next" };
+  const submitted = Promise.withResolvers<void>();
+  const startResponse = Promise.withResolvers<typeof next>();
+  const repeatedCompletionPublished = Promise.withResolvers<void>();
+  const finishDelivery = Promise.withResolvers<void>();
+  const client = new MockBackendClient({ startTurnResults: [first] });
+  const registry = createDesktopBackendRegistry({
+    codexClient: client, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+  });
+  const request = { ...identity, input: [{ type: "text" as const, text: "Continue" }] };
+  const complete = (turn: typeof first) => client.emit({
+    method: "turn/completed",
+    params: { ...turn, turn: { id: turn.turnId, status: "completed", output: [] } },
+  });
+  try {
+    await registry.startTurn(request);
+    await complete(first);
+    registry.onEvent(async ({ notification }) => {
+      if (notification.method === "turn/completed" && notification.params.turnId === first.turnId) {
+        repeatedCompletionPublished.resolve();
+        await finishDelivery.promise;
+      }
+    });
+    vi.spyOn(client, "startTurn").mockImplementationOnce(() => {
+      submitted.resolve();
+      return startResponse.promise;
+    });
+    const start = registry.startTurn(request);
+    await submitted.promise;
+    const repeated = complete(first);
+    await repeatedCompletionPublished.promise;
+    if (deliveryBeforeResponse) {
+      finishDelivery.resolve();
+      await repeated;
+    }
+    if (nextCompletes) await complete(next);
+    startResponse.resolve(next);
+    await expect(start).resolves.toEqual({ ...identity, turnId: next.turnId });
+    finishDelivery.resolve();
+    await repeated;
+
+    // The response's own terminal is the only one that can retire its ownership.
+    const { turnState } = registryModules(registry);
+    expect({
+      occupied: registry.isThreadTurnOccupied(identity),
+      retryTurnId: turnState.retryOperation(identity.threadId)?.turnId,
+    }).toEqual({ occupied: !nextCompletes, retryTurnId: nextCompletes ? undefined : next.turnId });
+  } finally {
+    finishDelivery.resolve();
+    await registry.close();
+  }
+});
+
+it("settles a terminal after an accepted start returns a placeholder", async () => {
+  const identity = { backend: "codex" as const, threadId: "thread" };
+  const placeholder = `pending:${identity.threadId}`;
+  const client = new MockBackendClient({ startTurnResults: [{ threadId: identity.threadId, turnId: placeholder }] });
+  const registry = createDesktopBackendRegistry({
+    codexClient: client, overlayStore: createOverlayStoreMock(), threadTitleGenerationService: null,
+  });
+  try {
+    await expect(registry.startTurn({ ...identity, input: [{ type: "text", text: "Continue" }] }))
+      .resolves.toEqual({ ...identity, turnId: placeholder });
+    const turnId = "provider-turn";
+    await client.emit({
+      method: "turn/started",
+      params: { threadId: identity.threadId, turnId, turn: { id: turnId, status: "in_progress" } },
+    });
+    await client.emit({
+      method: "turn/completed",
+      params: { threadId: identity.threadId, turnId, turn: { id: turnId, status: "completed", output: [] } },
+    });
+    expect(registryModules(registry).turnState.retryOperation(identity.threadId)).toBeUndefined();
+  } finally {
+    await registry.close();
+  }
+});
+
 it.each([true, false])("settles only the accepted compactions owned by an exited process (scoped=%s)", async (scoped) => {
   const databases: StateDb[] = [];
   const registry = registryWithInMemoryStore(databases);

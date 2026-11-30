@@ -830,7 +830,6 @@ import {
   type BackendRegistryOverlayStoreLike,
   type CodexDiscoveryObserver,
   type CodexRetryableCompaction,
-  type CodexRetryableOperation,
   type CodexRetryableTurnStart,
   type CreatedThreadDirectoryVisibility,
   type CreatedThreadVisibilityRow,
@@ -13880,10 +13879,7 @@ export class DesktopBackendRegistry {
           }
         : undefined;
     if (retryableCodexTurnStart) {
-      this.context.turnState.assignRetry(
-        params.threadId,
-        retryableCodexTurnStart,
-      );
+      this.codexRuntimeSupervisor.beginCodexTurnResponse(retryableCodexTurnStart);
     }
     const startingOrigin = this.beginStartingTurnOrigin({
       backend: params.backend,
@@ -13999,6 +13995,7 @@ export class DesktopBackendRegistry {
         await this.emit(buildTurnStartFailureEvent(params, syntheticStartedTurnId, error), codexStartObservation?.sequence);
       },
       retireFailed: () => {
+        if (retryableCodexTurnStart) this.codexRuntimeSupervisor.discardCodexTurnResponse(retryableCodexTurnStart);
         this.retireCodexTurnStart(params, syntheticStartedTurnId, startReservation, codexStartObservation);
         this.forgetPendingThreadMessageContext(pendingMessageContextId);
       },
@@ -14023,13 +14020,15 @@ export class DesktopBackendRegistry {
     });
     if (submitted.kind === "recovered") return submitted.response;
     const result = submitted.turn;
-    const retryTerminalObserved = () => retryableCodexTurnStart
-      ? this.context.turnState.retryReceipt(retryableCodexTurnStart).terminalObserved ?? false : false;
+    const retryTerminalObserved = () => Boolean(retryableCodexTurnStart
+      && this.codexRuntimeSupervisor.hasObservedCodexTurnTerminal(retryableCodexTurnStart, result.turnId));
     if (!retryTerminalObserved()) this.bindDeferredJobMonitorCreation(result.threadId, result.turnId);
     return await this.threadStarts.finalizeCodex({
       identity: params, turn: result, settings: turnParams, executionMode: factoryBuilder ? undefined : params.executionMode,
       bindOrigin: () => this.bindStartingTurnOrigin(startingOrigin, result, retryTerminalObserved()),
-      bindRetry: () => { if (retryableCodexTurnStart) this.context.turnState.updateRetry(retryableCodexTurnStart, { turnId: result.turnId }); },
+      bindRetry: () => {
+        if (retryableCodexTurnStart) this.codexRuntimeSupervisor.bindCodexTurnResponse(retryableCodexTurnStart, result.turnId);
+      },
       bindPdf: () => this.pdfAttachmentStore.bindTurn(
         { backend: params.backend, threadId: result.threadId, turnId: result.turnId }, pdfAttachments,
       ),
@@ -19736,11 +19735,11 @@ export class DesktopBackendRegistry {
           || notification.method === "turn/failed" || notification.method === "turn/cancelled")
           ? notification as Extract<AppServerNotification, { method: "turn/completed" | "turn/failed" | "turn/cancelled" }>
           : undefined;
-        let completedCodexOperation: Readonly<CodexRetryableOperation> | undefined;
+        let observedCodexTerminal: ReturnType<CodexRuntimeSupervisor["observeCodexOperationTerminal"]>;
         if (codexTerminal) {
           const { threadId } = codexTerminal.params;
           const turnId = turnIdFromTerminalNotification(codexTerminal);
-          completedCodexOperation = this.codexRuntimeSupervisor.observeCodexOperationTerminal(threadId, turnId);
+          observedCodexTerminal = this.codexRuntimeSupervisor.observeCodexOperationTerminal(threadId, turnId);
           if (turnId) {
             this.managedReviewService.candidateLedger.retireToolTurn({ backend, threadId, turnId });
           }
@@ -19877,7 +19876,7 @@ export class DesktopBackendRegistry {
             await this.tokenMiserStore?.flushThread(notification.params.threadId);
             if (codexTerminal) {
               await this.codexRuntimeSupervisor.handleCodexTurnTerminalForInvalidIdRecovery(
-                codexTerminal, completedCodexOperation,
+                codexTerminal, observedCodexTerminal,
               );
             }
           }

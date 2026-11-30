@@ -63,6 +63,7 @@ import {
   type BackendClient,
   type CodexRetryableCompaction,
   type CodexRetryableOperation,
+  type CodexRetryableTurnStart,
   type LiveCodexToolItem,
   type PendingCodexInvalidIdRecovery,
 } from "./backend-registry-types";
@@ -142,8 +143,20 @@ export interface CodexRuntimeSupervisorHost extends Pick<RegistryHostPorts,
   readonly tokenMiserServerCapabilities: WeakMap<BackendClient, Promise<CodexServerCapabilities | undefined>>;
 }
 
+type PendingCodexTurnResponse = {
+  readonly terminalIds: Set<string>;
+  readonly acceptedTurnId: PromiseWithResolvers<string | undefined>;
+};
+
+type CodexOperationTerminal = {
+  readonly candidate: Readonly<CodexRetryableOperation>;
+  readonly acceptedTurnId?: Promise<string | undefined>;
+};
+
 /** Codex process restarts, invalid-ID recovery and background process lifecycle. */
 export class CodexRuntimeSupervisor {
+  // A null entry awaits a response and has yet to observe a terminal.
+  private readonly pendingCodexTurnResponses = new WeakMap<object, PendingCodexTurnResponse | null>();
   private readonly context: RegistryContext;
   private readonly host: RegistryHost<CodexRuntimeSupervisorHost>;
   private readonly threadArchiveCoordinator: ThreadArchiveCoordinator;
@@ -656,20 +669,57 @@ export class CodexRuntimeSupervisor {
     return await client.listHooks(request?.cwds?.length ? { cwds: request.cwds } : undefined);
   }
 
+  beginCodexTurnResponse(candidate: CodexRetryableTurnStart): void {
+    this.context.turnState.assignRetry(candidate.params.threadId, candidate);
+    this.pendingCodexTurnResponses.set(candidate, null);
+  }
+
   observeCodexOperationTerminal(
     threadId: string,
     turnId: string | undefined,
-  ): Readonly<CodexRetryableOperation> | undefined {
+  ): CodexOperationTerminal | undefined {
     const candidate = this.context.turnState.retryOperation(threadId);
-    if (!candidate || candidate.terminalObserved || (turnId && candidate.turnId
-      && !candidate.turnId.startsWith("pending:") && candidate.turnId !== turnId)) return undefined;
+    if (!candidate || candidate.terminalObserved) return undefined;
+    let response = this.pendingCodexTurnResponses.get(candidate.owner);
+    if (response !== undefined) {
+      if (!turnId) return undefined;
+      // A previous turn can repeat its terminal while a new start is pending.
+      // Only the accepted response can identify which terminal belongs to it.
+      if (!response) {
+        response = { terminalIds: new Set(), acceptedTurnId: Promise.withResolvers() };
+        this.pendingCodexTurnResponses.set(candidate.owner, response);
+      }
+      if (response.terminalIds.has(turnId)) return undefined;
+      response.terminalIds.add(turnId);
+      return { candidate, acceptedTurnId: response.acceptedTurnId.promise };
+    }
+    if (turnId && candidate.turnId && !candidate.turnId.startsWith("pending:") && candidate.turnId !== turnId) return undefined;
 
-    // A start response can finalize while the terminal notification is still
-    // being delivered. Give that response the receipt before any observer runs.
-    return this.context.turnState.updateRetry(candidate, {
-      ...(turnId ? { turnId } : {}),
-      terminalObserved: true,
+    return { candidate: this.context.turnState.updateRetry(candidate, {
+      ...(turnId ? { turnId } : {}), terminalObserved: true,
+    }) };
+  }
+
+  hasObservedCodexTurnTerminal(candidate: CodexRetryableTurnStart, turnId: string): boolean {
+    const receipt = this.context.turnState.retryReceipt(candidate);
+    return (receipt.turnId === turnId && receipt.terminalObserved === true)
+      || this.pendingCodexTurnResponses.get(candidate)?.terminalIds.has(turnId) === true;
+  }
+
+  bindCodexTurnResponse(candidate: CodexRetryableTurnStart, turnId: string): void {
+    const response = this.pendingCodexTurnResponses.get(candidate);
+    this.context.turnState.updateRetry(candidate, {
+      turnId,
+      ...(response?.terminalIds.has(turnId) ? { terminalObserved: true } : {}),
     });
+    this.pendingCodexTurnResponses.delete(candidate);
+    response?.acceptedTurnId.resolve(turnId);
+  }
+
+  discardCodexTurnResponse(candidate: CodexRetryableTurnStart): void {
+    const response = this.pendingCodexTurnResponses.get(candidate);
+    this.pendingCodexTurnResponses.delete(candidate);
+    response?.acceptedTurnId.resolve(undefined);
   }
 
   async handleCodexTurnTerminalForInvalidIdRecovery(
@@ -677,57 +727,72 @@ export class CodexRuntimeSupervisor {
       AppServerNotification,
       { method: "turn/completed" | "turn/failed" | "turn/cancelled" }
     >,
-    candidate: Readonly<CodexRetryableOperation> | undefined,
+    terminal: CodexOperationTerminal | undefined,
   ): Promise<void> {
     const threadId = notification.params.threadId;
     const turnId = turnIdFromTerminalNotification(notification);
-    if (candidate) {
-      if (this.context.turnState.ownsRetry(threadId, candidate)) this.context.turnState.forgetRetry(threadId);
-      if (
-        notification.method === "turn/failed"
-        && !(candidate.kind === "compact" && candidate.invalidIdRecoveryAttempted)
-        && isCodexInvalidResponseMessageIdError(
-          errorMessageFromTerminalNotification(notification),
-        )
-      ) {
-        if (this.context.providers.codex.recoverInvalidPersistedResponseMessageIds) {
-          try {
-            const recovery = await this.queueCodexInvalidIdRecovery(
-              candidate,
-              errorMessageFromTerminalNotification(notification)!,
-            );
-            void recovery.completion.catch(() => undefined);
-          } catch (error) {
-            await this.emitCodexInvalidIdRecoveryUpdate({
-              failureMessage: errorMessageFromTerminalNotification(notification)!,
-              recoveryError: error instanceof Error ? error.message : String(error),
-              status: "failed",
-              threadId,
-              ...(turnId ? { turnId } : {}),
-            });
-            backendRegistryLog.warn(
-              "Codex invalid-message-ID recovery was not started",
-              {
-                error: error instanceof Error ? error.message : String(error),
-                threadId,
-                turnId: turnId ?? null,
-              },
-            );
-          }
-        } else {
-          backendRegistryLog.warn(
-            "Codex invalid-message-ID recovery is unavailable on this client",
-            { threadId, turnId },
-          );
+    const failureMessage = notification.method === "turn/failed" ? errorMessageFromTerminalNotification(notification) : undefined;
+    if (terminal?.acceptedTurnId) {
+      // Delivery can finish before the RPC responds. The provider's event path
+      // must be free to return while settlement awaits the specific response.
+      const { candidate, acceptedTurnId } = terminal;
+      void acceptedTurnId.then(async (accepted) => {
+        if (accepted !== undefined && accepted === turnId) {
+          await this.settleCodexOperationTerminal({ ...candidate, turnId, terminalObserved: true }, failureMessage);
+          this.maybeDrainCodexInvalidIdRecoveries();
         }
-      }
-      if (candidate.kind === "compact") {
-        // emit() already attempted terminal queue dispatch while this
-        // candidate still owned the thread. Wake it after releasing ownership.
-        this.host().threadTurnQueue.scheduleThreadDrain({ backend: "codex", threadId });
-      }
+      }).catch((error) => {
+        backendRegistryLog.warn("Could not settle an early Codex terminal", { threadId, turnId, error: String(error) });
+      });
+    } else if (terminal) {
+      await this.settleCodexOperationTerminal(terminal.candidate, failureMessage);
     }
     this.maybeDrainCodexInvalidIdRecoveries();
+  }
+
+  private async settleCodexOperationTerminal(
+    candidate: Readonly<CodexRetryableOperation>,
+    failureMessage: string | undefined,
+  ): Promise<void> {
+    const { turnId, params: { threadId } } = candidate;
+    if (this.context.turnState.ownsRetry(threadId, candidate)) this.context.turnState.forgetRetry(threadId);
+    if (
+      failureMessage && isCodexInvalidResponseMessageIdError(failureMessage)
+      && !(candidate.kind === "compact" && candidate.invalidIdRecoveryAttempted)
+    ) {
+      if (this.context.providers.codex.recoverInvalidPersistedResponseMessageIds) {
+        try {
+          const recovery = await this.queueCodexInvalidIdRecovery(candidate, failureMessage);
+          void recovery.completion.catch(() => undefined);
+        } catch (error) {
+          await this.emitCodexInvalidIdRecoveryUpdate({
+            failureMessage,
+            recoveryError: error instanceof Error ? error.message : String(error),
+            status: "failed",
+            threadId,
+            ...(turnId ? { turnId } : {}),
+          });
+          backendRegistryLog.warn(
+            "Codex invalid-message-ID recovery was not started",
+            {
+              error: error instanceof Error ? error.message : String(error),
+              threadId,
+              turnId: turnId ?? null,
+            },
+          );
+        }
+      } else {
+        backendRegistryLog.warn(
+          "Codex invalid-message-ID recovery is unavailable on this client",
+          { threadId, turnId },
+        );
+      }
+    }
+    if (candidate.kind === "compact") {
+      // emit() already attempted terminal queue dispatch while this candidate
+      // still owned the thread. Wake it after releasing ownership.
+      this.host().threadTurnQueue.scheduleThreadDrain({ backend: "codex", threadId });
+    }
   }
 
   async queueCodexInvalidIdRecovery(
