@@ -1,12 +1,16 @@
 import "@testing-library/jest-dom/vitest";
 import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApi } from "../../../../lib/desktop-api";
 import {
   DetailsEnvironmentSection,
   type DetailsEnvironmentSectionProps,
 } from "../DetailsEnvironmentSection";
+import {
+  EnvironmentSelectionStoreContext,
+  createEnvironmentSelectionStore,
+} from "../environment-selection-store";
 
 /**
  * Details › Thread › Environment and the composer's Run split choose a
@@ -44,8 +48,18 @@ const runtime = (patch: Partial<NonNullable<Runtime>> = {}): NonNullable<Runtime
   ...patch,
 });
 
+// A fresh window's in-flight choices per test: they outlive an unmount.
+let selections = createEnvironmentSelectionStore();
+beforeEach(() => {
+  selections = createEnvironmentSelectionStore();
+});
+
 function section(props: Partial<DetailsEnvironmentSectionProps> & { thread: NavigationThreadSummary }) {
-  return <DetailsEnvironmentSection actionRuns={[]} {...props} />;
+  return (
+    <EnvironmentSelectionStoreContext.Provider value={selections}>
+      <DetailsEnvironmentSection actionRuns={[]} {...props} />
+    </EnvironmentSelectionStoreContext.Provider>
+  );
 }
 
 function picker(): HTMLElement {

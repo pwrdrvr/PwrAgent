@@ -66,7 +66,7 @@ import {
   HANDOFF_TO_NEW_WORKTREE_UNSUPPORTED_MESSAGE,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { Editor, JSONContent } from "@tiptap/react";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import {
   AGENT_THREAD_CAPABILITIES,
@@ -79,6 +79,11 @@ import { PullRequestLinkProvider } from "../../../lib/pull-request-links";
 import { ThreadLinkProvider } from "../../../lib/thread-links";
 import { Composer as ProductionComposer } from "../Composer";
 import { ImageGalleryLayer } from "../../thread-detail/ImageGalleryLayer";
+import { DetailsEnvironmentSection } from "../../thread-detail/context-panels/DetailsEnvironmentSection";
+import {
+  EnvironmentSelectionStoreContext,
+  createEnvironmentSelectionStore,
+} from "../../thread-detail/context-panels/environment-selection-store";
 import { navigationQueryFixture } from "../../../test/navigation-query-fixture";
 import { pressEscape, tabEscapes } from "../../../test/tab-walk";
 import {
@@ -99,13 +104,24 @@ import { startDictationCapture } from "../dictation-capture";
 
 vi.mock("../dictation-capture", () => ({ startDictationCapture: vi.fn() }));
 
+// One test's in-flight environment choices, shared by every surface it
+// mounts, as one window's are; a fresh store keeps them out of the next test.
+let environmentSelections = createEnvironmentSelectionStore();
+beforeEach(() => {
+  environmentSelections = createEnvironmentSelectionStore();
+});
+
 function Composer(props: ComponentProps<typeof ProductionComposer>) {
   const desktopApi = useMemo<DesktopApi>(() => ({
     ...props.desktopApi,
     getNavigationQueryPage: props.desktopApi?.getNavigationQueryPage
       ?? (async (request) => navigationQueryFixture(request, props)),
   }), [props.desktopApi, props.directories, props.threads]);
-  return <ProductionComposer {...props} desktopApi={desktopApi} />;
+  return (
+    <EnvironmentSelectionStoreContext.Provider value={environmentSelections}>
+      <ProductionComposer {...props} desktopApi={desktopApi} />
+    </EnvironmentSelectionStoreContext.Provider>
+  );
 }
 import type {
   ComposerDraftSnapshot,
@@ -4517,6 +4533,124 @@ describe("Composer", () => {
       expect(environmentChip()).toHaveAccessibleName("Environment: No environment");
       expect(environmentChip()).toBeEnabled();
       expect(environmentChip()).not.toHaveAttribute("aria-busy");
+    });
+
+    // Details › Thread › Environment makes the same choice. On a federated
+    // thread the peer's runtime event trails the call, and until it lands
+    // neither surface may name the old environment or offer a second choice.
+    it.each(["Details", "the composer"] as const)(
+      "holds both surfaces on a choice made in %s until the runtime reports it",
+      async (chooser) => {
+        let finishSelection: () => void = () => undefined;
+        const setCodexThreadEnvironment = vi.fn(
+          () =>
+            new Promise<{ backend: "codex"; threadId: string }>((resolve) => {
+              finishSelection = () =>
+                resolve({ backend: "codex", threadId: "thread-1" });
+            }),
+        );
+        const desktopApi = { setCodexThreadEnvironment };
+        const surfaces = (thread: NavigationThreadSummary) => (
+          <>
+            <Composer
+              backends={[backendSummary("codex")]}
+              desktopApi={desktopApi}
+              disabled={false}
+              skills={[]}
+              thread={thread}
+            />
+            <EnvironmentSelectionStoreContext.Provider value={environmentSelections}>
+              <DetailsEnvironmentSection
+                actionRuns={[]}
+                desktopApi={desktopApi as unknown as DesktopApi}
+                thread={thread}
+              />
+            </EnvironmentSelectionStoreContext.Provider>
+          </>
+        );
+        const detailsPicker = (): HTMLElement =>
+          screen.getByRole("combobox", { name: "Environment" });
+        const expectBoth = (name: string, held: boolean): void => {
+          expect(environmentChip()).toHaveAccessibleName(`Environment: ${name}`);
+          expect(detailsPicker()).toHaveTextContent(name);
+          if (held) {
+            expect(environmentChip()).toBeDisabled();
+            expect(detailsPicker()).toBeDisabled();
+          } else {
+            expect(environmentChip()).toBeEnabled();
+            expect(detailsPicker()).toBeEnabled();
+          }
+        };
+        const { rerender } = render(surfaces(buildEnvironmentThread()));
+        expectBoth("No environment", false);
+
+        if (chooser === "Details") {
+          fireEvent.click(detailsPicker());
+          fireEvent.click(screen.getByRole("option", { name: /^PwrAgnt/ }));
+        } else {
+          chooseDropdownOption("Environment", "PwrAgnt");
+        }
+        expect(setCodexThreadEnvironment).toHaveBeenCalledTimes(1);
+        expectBoth("PwrAgnt", true);
+
+        // The call returns before the peer's runtime event.
+        await act(async () => {
+          finishSelection();
+          await Promise.resolve();
+        });
+        expectBoth("PwrAgnt", false);
+
+        rerender(surfaces(buildEnvironmentThread({
+          environmentId: "environment",
+          environmentName: "PwrAgnt",
+          executionTarget: "local",
+          actions: [],
+        })));
+        expectBoth("PwrAgnt", false);
+
+        // Settled: a later change elsewhere back to no environment shows on both.
+        rerender(surfaces(buildEnvironmentThread()));
+        expectBoth("No environment", false);
+      },
+    );
+
+    it("keeps a thread's applied choice across a switch to another thread and back", async () => {
+      const setCodexThreadEnvironment = vi.fn(async () => ({
+        backend: "codex" as const,
+        threadId: "thread-1",
+      }));
+      const withEnvironment = buildEnvironmentThread({
+        environmentId: "environment",
+        environmentName: "PwrAgnt",
+        executionTarget: "local",
+        actions: [],
+      });
+      const composer = (thread: NavigationThreadSummary) => (
+        <Composer
+          backends={[backendSummary("codex")]}
+          desktopApi={{ setCodexThreadEnvironment }}
+          disabled={false}
+          skills={[]}
+          thread={thread}
+        />
+      );
+      const { rerender } = render(composer(withEnvironment));
+
+      chooseDropdownOption("Environment", "No environment");
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(environmentChip()).toHaveAccessibleName("Environment: No environment");
+
+      // Another thread has no runtime environment, which is not the one the
+      // choice replaced: that must not settle thread-1's choice.
+      rerender(composer({ ...buildEnvironmentThread(), id: "thread-2" }));
+      expect(environmentChip()).toHaveAccessibleName("Environment: No environment");
+
+      // Back on thread-1 before the peer's runtime event.
+      rerender(composer(withEnvironment));
+      expect(environmentChip()).toHaveAccessibleName("Environment: No environment");
+      expect(environmentChip()).toBeEnabled();
     });
 
     it("stays busy on the running setup's environment for a run it did not start", () => {

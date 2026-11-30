@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { CodexEnvironmentActionRun } from "@pwragent/shared/contracts/normalized-app-server";
 import { Select } from "../../../components/Select";
@@ -15,6 +15,7 @@ import {
   resolveEnvironmentActionId,
   type EnvironmentSelection,
 } from "./details-model";
+import { useEnvironmentSelection } from "./environment-selection-store";
 
 export type DetailsEnvironmentSectionProps = {
   thread: NavigationThreadSummary;
@@ -36,12 +37,13 @@ type ThreadScoped<T> = { threadKey: string; value: T };
 /**
  * Details › Thread › Environment: the thread's environment picker, then each
  * command with its own ▶ and the state of its latest run. The composer's Run
- * split reads the same model and in-flight rule (`details-model`).
+ * split reads the same model and in-flight rule (`details-model`), and the
+ * same in-flight choice (`environment-selection-store`).
  */
 export function DetailsEnvironmentSection(props: DetailsEnvironmentSectionProps) {
   const { thread } = props;
   const threadKey = `${thread.source}:${thread.id}`;
-  const [selection, setSelection] = useState<EnvironmentSelection>();
+  const { selection, store: selections } = useEnvironmentSelection(thread);
   const [startingState, setStarting] = useState<ThreadScoped<string>>();
   const [errorState, setError] = useState<ThreadScoped<string>>();
   const starting = startingState?.threadKey === threadKey ? startingState.value : undefined;
@@ -53,17 +55,6 @@ export function DetailsEnvironmentSection(props: DetailsEnvironmentSectionProps)
     runtimeEnvironmentId: thread.codexEnvironmentRuntime?.environmentId,
     runningSetup: props.environmentSetup,
   });
-  // A settled choice is dropped, so a later runtime change (another window
-  // returning the thread to its old environment) is not read as this choice
-  // still catching up. Another thread's choice is kept: it may still be in
-  // flight when its thread is shown again.
-  const pending = choice.pending;
-  const selectionOnScreen = selection?.backend === thread.source && selection.threadId === thread.id;
-  useEffect(() => {
-    if (selection && selectionOnScreen && !pending) {
-      setSelection((current) => current === selection ? undefined : current);
-    }
-  }, [pending, selection, selectionOnScreen]);
   const runs = latestRunByAction(props.actionRuns);
   const setEnvironment = props.desktopApi?.setCodexThreadEnvironment;
   const runAction = props.desktopApi?.runCodexEnvironmentAction;
@@ -87,7 +78,7 @@ export function DetailsEnvironmentSection(props: DetailsEnvironmentSectionProps)
       environmentId,
       previousEnvironmentId: thread.codexEnvironmentRuntime?.environmentId,
     };
-    setSelection(next);
+    selections.choose(next);
     setError(undefined);
     try {
       await setEnvironment({
@@ -102,10 +93,10 @@ export function DetailsEnvironmentSection(props: DetailsEnvironmentSectionProps)
         ),
       });
       // Only this call's own choice: a later one owns the picker now.
-      setSelection((current) => current === next ? { ...next, applied: true } : current);
+      selections.apply(next);
       await props.onRefreshNavigation?.();
     } catch (reason) {
-      setSelection((current) => current === next ? undefined : current);
+      selections.fail(next);
       setError({ threadKey, value: ipcErrorMessage(reason) });
     }
   };
