@@ -239,6 +239,8 @@ export type ThreadTurnQueueOptions = {
    * starts on a later drain; `drainAll` follows the gate opening.
    */
   isDispatchHeld?: (entry: ThreadTurnQueueDispatchCandidate) => boolean;
+  /** Provider quota requires an explicit retry of work held during the cooldown. */
+  isQuotaHeld?: (backend: AppServerBackendKind) => boolean;
   /** Prepare a delivery, or return a permanent refusal, before start/steer or batching. */
   prepareDispatch?: (entry: ThreadTurnQueueEntry) => ThreadTurnQueueEntry | string;
   /** A restored delivery may need a fresh budget slot. Recheck it before batching. */
@@ -254,6 +256,19 @@ type ThreadTurnQueueSteer = (entry: ThreadTurnQueueEntry) => Promise<ThreadTurnQ
 export class ThreadTurnQueueDispatchRefused extends Error {}
 /** The owning feature withdrew this delivery before it reached the provider. */
 export class ThreadTurnQueueDispatchCancelled extends Error {}
+
+const QUOTA_HOLD_REASON = "The provider reported a quota limit. Retry this message after the hold expires.";
+
+function quotaHeldEntry(entry: ThreadTurnQueueEntry): ThreadTurnQueueEntry {
+  return { ...entry, manualReleaseRequired: true, holdReason: QUOTA_HOLD_REASON };
+}
+
+/** The provider was never sent this delivery. Keep it queued for operator retry. */
+export class ThreadTurnQueueDispatchDeferred extends Error {
+  constructor(readonly until: number) {
+    super(`Provider dispatch held until ${new Date(until).toISOString()} because of a quota limit.`);
+  }
+}
 
 /** An entry about to start, or a thread a new entry would start on. */
 export type ThreadTurnQueueDispatchCandidate = {
@@ -277,6 +292,7 @@ type ThreadTurnQueueReleaseParams = {
   turnId?: string;
   status?: string;
   errorMessage?: string;
+  timedQuotaHold?: boolean;
 };
 
 type AdmittedEntry = {
@@ -686,15 +702,26 @@ export class ThreadTurnQueue {
       ) {
         const starting = this.startEntry(entry);
         options?.onAdmission?.();
-        const started = await starting;
-        return { status: "started", entry, turnId: started.turnId };
+        try {
+          const started = await starting;
+          return { status: "started", entry, turnId: started.turnId };
+        } catch (error) {
+          if (!(error instanceof ThreadTurnQueueDispatchDeferred)) throw error;
+          this.options.onDispatchNotSent?.([entry]);
+          const queuedEntry = this.holdForQuota(key, entry, true);
+          // Cancellation can remove the last paused row while dispatch awaits.
+          this.fifoFor(key).insert(queuedEntry, 0);
+          await this.emitAdmission(queuedEntry, 1);
+          return { status: "queued", entry: queuedEntry, position: 1 };
+        }
       }
       // The drain that ends this suspension steers it when it is the head.
-      fifo.insert(entry);
+      const queuedEntry = this.holdForQuota(key, entry);
+      fifo.insert(queuedEntry);
       options?.onAdmission?.();
       const position = queue.length;
-      await this.emit({ type: "queued", entry, position });
-      return { status: "queued", entry, position };
+      await this.emitAdmission(queuedEntry, position);
+      return { status: "queued", entry: queuedEntry, position };
     });
   }
 
@@ -735,33 +762,30 @@ export class ThreadTurnQueue {
     this.assertAdmission();
     const key = this.keyFor(entry);
 
-    if (!this.canStartImmediately({ backend: entry.backend, threadId: entry.threadId })) {
-      const fifo = this.fifoFor(key);
-      const queue = fifo.entries;
-      const holdReason = this.holdReasonFor(key);
-      const queuedEntry = holdReason && !entry.manualReleaseRequired
-        ? {
-            ...entry,
-            manualReleaseRequired: true,
-            holdReason,
-          }
-        : entry;
-      const index = Math.min(options?.queueIndex ?? queue.length, queue.length);
-      fifo.insert(queuedEntry, index);
+    let positionAfterDeferral: number | undefined;
+    if (this.canStartImmediately({ backend: entry.backend, threadId: entry.threadId })) {
+      const starting = this.startEntry(entry);
       options?.onAdmission?.();
-      const position = index + 1;
-      await this.emit({ type: "queued", entry: queuedEntry, position });
-      return { status: "queued", entry: queuedEntry, position };
+      try {
+        const started = await starting;
+        return { status: "started", entry, turnId: started.turnId };
+      } catch (error) {
+        if (!(error instanceof ThreadTurnQueueDispatchDeferred)) throw error;
+        this.options.onDispatchNotSent?.([entry]);
+        positionAfterDeferral = 0;
+      }
     }
-
-    const starting = this.startEntry(entry);
-    options?.onAdmission?.();
-    const started = await starting;
-    return {
-      status: "started",
-      entry,
-      turnId: started.turnId,
-    };
+    const fifo = this.fifoFor(key);
+    const holdReason = this.holdReasonFor(key);
+    const queuedEntry = this.holdForQuota(key, holdReason && !entry.manualReleaseRequired
+      ? { ...entry, manualReleaseRequired: true, holdReason }
+      : entry, positionAfterDeferral !== undefined);
+    const index = Math.min(positionAfterDeferral ?? options?.queueIndex ?? fifo.entries.length, fifo.entries.length);
+    fifo.insert(queuedEntry, index);
+    if (positionAfterDeferral === undefined) options?.onAdmission?.();
+    const position = index + 1;
+    await this.emitAdmission(queuedEntry, position);
+    return { status: "queued", entry: queuedEntry, position };
   }
 
   async submitHeld(
@@ -924,12 +948,14 @@ export class ThreadTurnQueue {
     }
     const starting = this.startEntry(entry);
     options?.onAdmission?.();
-    const started = await starting;
-    return {
-      status: "started",
-      entry,
-      turnId: started.turnId,
-    };
+    try {
+      const started = await starting;
+      return { status: "started", entry, turnId: started.turnId };
+    } catch (error) {
+      if (!(error instanceof ThreadTurnQueueDispatchDeferred)) throw error;
+      this.options.onDispatchNotSent?.([entry]);
+      return { status: "busy" };
+    }
   }
 
   canStartImmediately(params: {
@@ -954,6 +980,10 @@ export class ThreadTurnQueue {
   /** A delivery has been claimed and is still awaiting the backend. */
   hasDispatchInFlight(params: { backend: AppServerBackendKind; threadId: ThreadIdentifier }): boolean {
     return this.admissions.has(this.keyFor(params));
+  }
+
+  isAdmittedEntry(entryId: string): boolean {
+    return this.recentlyAdmittedEntries.has(entryId);
   }
 
   /** A review fix owns its turn from dispatch through terminal, including against steers. */
@@ -1015,6 +1045,16 @@ export class ThreadTurnQueue {
   /** Recheck every FIFO, after a gate outside the queue opens. */
   drainAll(): void {
     for (const key of this.queuedEntries.keys()) this.scheduleDrain(key);
+  }
+
+  /** Latch waiting work before a quota deadline can release the provider gate. */
+  async holdBackendForQuota(backend: AppServerBackendKind): Promise<void> {
+    const publications: Promise<void>[] = [];
+    for (const [key, fifo] of this.queuedEntries) {
+      if (fifo.entries[0]?.backend !== backend) continue;
+      publications.push(this.holdQueue(key, QUOTA_HOLD_REASON, { keepHeld: true, skipPaused: true }));
+    }
+    await Promise.all(publications);
   }
 
   getQueuedEntries(params: {
@@ -1164,8 +1204,9 @@ export class ThreadTurnQueue {
         : entry.projectHold
           ? this.heldByQueue(found.key, { ...released, pauseRevision })
           : { ...rest, pauseRevision };
-      queue[index] = updated;
-      return { disposition: "updated", entryId, entry: updated };
+      const next = this.holdForQuota(found.key, updated);
+      queue[index] = next;
+      return { disposition: "updated", entryId, entry: next };
     });
   }
 
@@ -1302,6 +1343,7 @@ export class ThreadTurnQueue {
       const queue = this.queuedEntries.get(key)?.entries ?? [];
       const kept = new Set<string>();
       const updatedEntries: ThreadTurnQueueEntry[] = [];
+      const quotaHeld = this.options.isQuotaHeld?.(params.backend);
       let ahead: string | undefined;
       for (let index = 0; index < queue.length; index += 1) {
         const current = queue[index];
@@ -1314,13 +1356,16 @@ export class ThreadTurnQueue {
         const updated: ThreadTurnQueueEntry = ahead
           ? { ...current, holdReason: ahead }
           : { ...current, manualReleaseRequired: undefined, holdReason: undefined };
-        queue[index] = updated;
-        updatedEntries.push(updated);
+        const next = quotaHeld && !updated.paused ? quotaHeldEntry(updated) : updated;
+        if (next.holdReason === QUOTA_HOLD_REASON) kept.add(QUOTA_HOLD_REASON);
+        queue[index] = next;
+        updatedEntries.push(next);
       }
       // Commit this release before publication can admit another independent
       // hold. Its new reasons and entries must not be replaced by this snapshot.
       // A reason no held entry carries any more has nothing left to hold.
       const reasons = hold.reasons.filter((reason) => kept.has(reason));
+      if (kept.has(QUOTA_HOLD_REASON) && !reasons.includes(QUOTA_HOLD_REASON)) reasons.push(QUOTA_HOLD_REASON);
       if (reasons.length > 0) this.heldQueues.set(key, { ...hold, reasons });
       else this.heldQueues.delete(key);
       for (const released of updatedEntries) {
@@ -1386,7 +1431,7 @@ export class ThreadTurnQueue {
       return { disposition: "busy", entryId };
     }
 
-    await this.withDispatchSuspended(found.entry, async () => await this.clearQueueHold(found.key));
+    await this.withDispatchSuspended(found.entry, async () => await this.clearQueueHold(found.key, found.entry));
     const result = await this.startNext(found.key);
     if (result === "started") {
       const admitted = this.recentlyAdmittedEntries.get(entryId);
@@ -1430,7 +1475,7 @@ export class ThreadTurnQueue {
     if (params.turnId !== undefined && admission && admission.phase !== "idle" && admission.kind !== "steer") {
       this.applyAdmission(key, {
         type: "terminal",
-        terminal: { turnId: params.turnId, status: params.status, errorMessage: params.errorMessage },
+        terminal: { turnId: params.turnId, status: params.status, errorMessage: params.errorMessage, timedQuotaHold: params.timedQuotaHold },
       });
       return;
     }
@@ -1493,7 +1538,7 @@ export class ThreadTurnQueue {
       if (released) this.runningEntries.delete(key);
       // Install the failure hold synchronously after retiring ownership,
       // including when terminal publication rejects, before any drain runs.
-      if (params.status === "turn/failed") {
+      if (params.status === "turn/failed" && !params.timedQuotaHold) {
         await this.holdAfterTurnFailure(key, params.errorMessage);
       }
     }
@@ -1514,6 +1559,10 @@ export class ThreadTurnQueue {
     // A held head waits for its release. Entries ahead of every hold, which
     // an unlock released, still start.
     if (!head || head.manualReleaseRequired) return "none";
+    if (this.options.isQuotaHeld?.(head.backend)) {
+      await this.holdQueue(key, QUOTA_HOLD_REASON, { keepHeld: true, skipPaused: true });
+      return "none";
+    }
     if (this.hasActiveReviewAutoFix(head)) return "none";
     if (this.isDispatchHeld(head)) return "none";
     const steer = head.delivery === "queued-steer" && this.options.canSteerThread?.(head);
@@ -1630,6 +1679,11 @@ export class ThreadTurnQueue {
       // accept a different queued request. Keep these entries at the FIFO
       // head and require an explicit retry instead of looping on idle signals.
       this.restoreMembers(key, members, previousId);
+      if (error instanceof ThreadTurnQueueDispatchDeferred) {
+        this.options.onDispatchNotSent?.(members);
+        await this.holdQueue(key, QUOTA_HOLD_REASON, { keepHeld: true, skipPaused: true });
+        return "none";
+      }
       const normalized = error instanceof Error ? error : new Error(String(error));
       // It holds the entry it could not start and anything not yet held.
       // Entries behind it keep their own reasons: a lock's refusal must not
@@ -1648,7 +1702,23 @@ export class ThreadTurnQueue {
   }
 
   private isDispatchHeld(entry: ThreadTurnQueueDispatchCandidate): boolean {
-    return this.options.isDispatchHeld?.(entry) ?? false;
+    return Boolean(this.options.isQuotaHeld?.(entry.backend) || this.options.isDispatchHeld?.(entry));
+  }
+
+  private emitAdmission(entry: ThreadTurnQueueEntry, position: number): Promise<void> {
+    return this.emit(entry.holdReason === QUOTA_HOLD_REASON
+      ? { type: "held", entry, position, reason: QUOTA_HOLD_REASON }
+      : { type: "queued", entry, position });
+  }
+
+  private holdForQuota(
+    key: string,
+    entry: ThreadTurnQueueEntry,
+    forced = false,
+  ): ThreadTurnQueueEntry {
+    if (entry.paused || (!forced && !this.options.isQuotaHeld?.(entry.backend))) return entry;
+    if (this.holdReasonFor(key) !== QUOTA_HOLD_REASON) this.addHoldReason(key, QUOTA_HOLD_REASON);
+    return quotaHeldEntry(entry);
   }
 
   private prepareDispatch(entry: ThreadTurnQueueEntry): ThreadTurnQueueEntry | string {
@@ -1763,7 +1833,7 @@ export class ThreadTurnQueue {
               await this.emitForMembers(members, (member) =>
                 ({ type: "terminal", entry: member, turnId: terminal.turnId, status: terminal.status }));
             } finally {
-              if (terminal.status === "turn/failed") {
+              if (terminal.status === "turn/failed" && !terminal.timedQuotaHold) {
                 await this.holdAfterTurnFailure(key, terminal.errorMessage);
               }
             }
@@ -1779,6 +1849,7 @@ export class ThreadTurnQueue {
       // caller or queued drain cannot restore/resend its immutable input.
       if (accepted) return accepted;
       for (const member of members) this.recentlyAdmittedEntries.delete(member.id);
+      if (error instanceof ThreadTurnQueueDispatchDeferred) throw error;
       const normalized = error instanceof Error ? error : new Error(String(error));
       if (!options?.deferFailureEvent) {
         // A rejected direct admission has no acknowledgement to match. Keep
@@ -1786,7 +1857,7 @@ export class ThreadTurnQueue {
         const admission = this.admissions.get(key);
         if (admission && admission.phase !== "idle" && admission.attempt === attempt) {
           for (const terminal of admission.terminals.values()) {
-            if (terminal.status === "turn/failed") {
+            if (terminal.status === "turn/failed" && !terminal.timedQuotaHold) {
               this.rememberTerminal(key, terminal.turnId);
               await this.holdAfterTurnFailure(key, terminal.errorMessage);
             }
@@ -1860,28 +1931,30 @@ export class ThreadTurnQueue {
   private async holdQueue(
     key: string,
     reason: string,
-    options: { keepHeld?: boolean } = {},
+    options: { keepHeld?: boolean; skipPaused?: boolean } = {},
   ): Promise<void> {
     const queue = this.queuedEntries.get(key)?.entries;
     if (!queue?.length) return;
-    this.addHoldReason(key, reason);
-    const heldEntries: ThreadTurnQueueEntry[] = [];
+    const heldEntries: Array<{ entry: ThreadTurnQueueEntry; index: number }> = [];
     for (let index = 0; index < queue.length; index += 1) {
       const current = queue[index];
       if (!current) continue;
-      if (options.keepHeld && current.manualReleaseRequired) continue;
+      if ((options.keepHeld && current.manualReleaseRequired) || (options.skipPaused && current.paused)
+        || current.holdReason === QUOTA_HOLD_REASON) continue;
       const held = {
         ...current,
         manualReleaseRequired: true,
         holdReason: reason,
       };
       queue[index] = held;
-      heldEntries.push(held);
+      heldEntries.push({ entry: held, index });
     }
+    if (reason !== QUOTA_HOLD_REASON || heldEntries.length > 0) this.addHoldReason(key, reason);
     // Hold the entire FIFO before publication can cancel or release a row.
     // Later controls own any entries they replace while these events await.
-    for (const held of heldEntries) {
-      const index = this.queuedEntries.get(key)?.entries.indexOf(held) ?? -1;
+    for (const { entry: held, index: position } of heldEntries) {
+      const entries = this.queuedEntries.get(key)?.entries;
+      const index = entries?.[position] === held ? position : entries?.indexOf(held) ?? -1;
       if (index < 0) continue;
       await this.emit({
         type: "held",
@@ -1892,21 +1965,30 @@ export class ThreadTurnQueue {
     }
   }
 
-  private async clearQueueHold(key: string): Promise<void> {
-    this.heldQueues.delete(key);
+  private async clearQueueHold(key: string, retried: ThreadTurnQueueEntry): Promise<void> {
     const queue = this.queuedEntries.get(key)?.entries ?? [];
     // Finish this release before publication yields to another hold. That
     // hold must cover the whole waiting FIFO without retaining old causes.
-    const released = queue.map((current) => ({
-      ...current,
-      manualReleaseRequired: undefined,
-      holdReason: undefined,
-    }));
-    for (let index = 0; index < released.length; index += 1) queue[index] = released[index]!;
-    for (const [index, entry] of released.entries()) {
+    const released: Array<{ entry: ThreadTurnQueueEntry; index: number }> = [];
+    const retained = new Set<string>();
+    for (const [index, current] of queue.entries()) {
+      if (current.id !== retried.id && (retried.holdReason === QUOTA_HOLD_REASON || current.holdReason === QUOTA_HOLD_REASON)) {
+        if (current.holdReason) retained.add(current.holdReason);
+        continue;
+      }
+      const entry = { ...current, manualReleaseRequired: undefined, holdReason: undefined };
+      queue[index] = entry;
+      released.push({ entry, index });
+    }
+    const hold = this.heldQueues.get(key);
+    const reasons = hold?.reasons.filter((reason) => retained.has(reason)) ?? [];
+    if (hold && reasons.length) this.heldQueues.set(key, { ...hold, reasons });
+    else this.heldQueues.delete(key);
+    const remaining = this.heldQueues.get(key);
+    for (const { entry, index } of released) {
       // Retry answered only the old review. Never publish its release over
       // a newer hold, or resurrect an entry cancelled during publication.
-      if (this.heldQueues.has(key)) return;
+      if (this.heldQueues.get(key) !== remaining) return;
       const currentIndex = queue[index]?.id === entry.id ? index : queue.findIndex(current => current.id === entry.id);
       const current = queue[currentIndex];
       if (!current || current.manualReleaseRequired) continue;

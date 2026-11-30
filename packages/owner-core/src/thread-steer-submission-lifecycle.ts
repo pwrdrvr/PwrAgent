@@ -6,6 +6,7 @@ import {
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { type SteerTurnRequest } from "@pwragent/shared/contracts/agent";
 import type { ThreadSteeringSubmission } from "./thread-steering-lifecycle";
+import { ThreadTurnQueueDispatchDeferred } from "./thread-turn-queue";
 
 type ProviderSteerResult = { threadId: string; turnId: string };
 
@@ -28,6 +29,8 @@ export interface ThreadSteerSubmissionHost {
   assertUnlocked(request: SteerTurnRequest): Promise<void>;
   isRestartGateClosed(): boolean;
   isReviewAutoFixActive?(request: SteerTurnRequest): boolean;
+  canDeferForQuota?(request: SteerTurnRequest): boolean;
+  isQuotaHeld?(request: SteerTurnRequest): boolean;
   queue(request: SteerTurnRequest, origin: AppServerThreadMessageOrigin | undefined, queueOrigin: "messaging" | "manual"):
     Promise<{ id: string; createdAt: number }>;
   reviewMode(request: SteerTurnRequest): "native" | "managed" | undefined;
@@ -56,18 +59,13 @@ export class ThreadSteerSubmissionLifecycle {
       throw new Error("This backend cannot interrupt a running response. Steer or queue the message instead.");
     }
     await this.host.assertUnlocked(request);
+    if (this.host.canDeferForQuota?.(request) && this.host.isQuotaHeld?.(request)) {
+      return await this.defer(request, origin);
+    }
     // The restart notice itself must still be able to reach the running turn.
     const restarting = this.host.isRestartGateClosed?.() && origin;
     if (origin?.systemReason !== "app-restart" && (restarting || this.host.isReviewAutoFixActive?.(request))) {
-      if (origin?.systemReason === "auto-compaction") {
-        // The compaction monitor owns the retry after the active turn ends.
-        return { response: { backend: request.backend, threadId: request.threadId, turnId: request.expectedTurnId,
-          disposition: "held" } };
-      }
-      if (!this.host.queue) throw new Error("This host cannot defer steering");
-      const entry = await this.host.queue(request, origin, origin?.kind === "messaging" ? "messaging" : "manual");
-      return { response: { backend: request.backend, threadId: request.threadId, turnId: request.expectedTurnId,
-        disposition: "queued", queueEntryId: entry.id, queueEntryCreatedAt: entry.createdAt } };
+      return await this.defer(request, origin);
     }
     if (this.host.reviewMode?.(request) === "native") {
       throw new Error("Native review steering is unsupported; queue a follow-up instead.");
@@ -89,6 +87,9 @@ export class ThreadSteerSubmissionLifecycle {
         result = await prepared.submit();
       } catch (error) {
         prepared.forget();
+        if (error instanceof ThreadTurnQueueDispatchDeferred && this.host.canDeferForQuota?.(request)) {
+          return await this.defer(request, origin);
+        }
         throw error;
       }
       // A next-turn steer has no turn id yet. Its unbound context is claimed
@@ -110,5 +111,17 @@ export class ThreadSteerSubmissionLifecycle {
     }
     return { response: { backend: request.backend, ...result, disposition: "steered" },
       ...(prepared.retain ? { complete: () => prepared.retain!(result) } : {}) };
+  }
+
+  private async defer(request: SteerTurnRequest, origin?: AppServerThreadMessageOrigin): Promise<ThreadSteeringSubmission> {
+    if (origin?.systemReason === "auto-compaction") {
+      // The compaction monitor owns the retry after the active turn ends.
+      return { response: { backend: request.backend, threadId: request.threadId, turnId: request.expectedTurnId,
+        disposition: "held" } };
+    }
+    if (!this.host.queue) throw new Error("This host cannot defer steering");
+    const entry = await this.host.queue(request, origin, origin?.kind === "messaging" ? "messaging" : "manual");
+    return { response: { backend: request.backend, threadId: request.threadId, turnId: request.expectedTurnId,
+      disposition: "queued", queueEntryId: entry.id, queueEntryCreatedAt: entry.createdAt } };
   }
 }

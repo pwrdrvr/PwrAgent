@@ -4207,6 +4207,11 @@ function useComposerController(props: ComposerProps) {
       ),
     [props.backends, props.launchpad?.backend, props.thread?.source]
   );
+  const quotaHoldLabel = backend?.quotaHeldUntil === undefined
+    ? undefined
+    : `Held · try again at ${new Date(backend.quotaHeldUntil).toLocaleString([], {
+        month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit",
+      })}`;
   const supportsReview =
     backend?.kind.startsWith("acp:") === true
       ? backend.capabilities.startReview !== false
@@ -13874,6 +13879,8 @@ function useComposerController(props: ComposerProps) {
           || queued.queueEntryId
           || queued.scheduledActionId,
         );
+        const heldForQuota = Boolean(quotaHoldLabel && backendOwned && !queued.paused
+          && (!queued.scheduledActionId || queued.manualReleaseRequired));
         const scheduledSendAt = getFutureScheduledSendAt(
           queued.scheduledSendAt,
           scheduleNow,
@@ -13886,6 +13893,8 @@ function useComposerController(props: ComposerProps) {
           ? "Waiting for scheduled first message"
           : queued.steerWhenReady
           ? "Steer when ready"
+          : heldForQuota
+          ? quotaHoldLabel
           : queued.manualReleaseRequired
           ? "Held for retry"
           : queued.paused && queued.holdReason
@@ -13936,7 +13945,7 @@ function useComposerController(props: ComposerProps) {
                 ? index === 0
                   ? "Paused queued message"
                   : `Paused queued message ${index + 1}`
-                : queued.manualReleaseRequired
+                : queued.manualReleaseRequired || heldForQuota
                 ? index === 0
                   ? "Held queued message"
                   : `Held queued message ${index + 1}`
@@ -14013,6 +14022,7 @@ function useComposerController(props: ComposerProps) {
                   disabled={
                     props.disabled
                     || sending
+                    || heldForQuota
                     || (Boolean(activeTurnId) && Boolean(queued.scheduledActionId))
                     || (!queued.queueEntryId && !queued.scheduledActionId)
                   }

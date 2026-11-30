@@ -1,5 +1,6 @@
 {
   "antigravity-sandboxed-git-config-card": {"commits": 1, "note": "First sandboxed Git config failure for one thread and file: one to-do card (~24 KB WAL). At most once per thread and file per app run: ~0.25 MB/day at 10 affected threads/day; repeats write nothing.", "observedWalBytes": 24720, "rowsChanged": 1, "statements": 1},
+  "acp-quota-hold-scheduled-queue": {"commits": 1, "note": "One queued scheduled action becomes held for quota. At 10 holds/day the measured WAL is about 0.21 MB/day. Setup excluded.", "observedWalBytes": 20600, "rowsChanged": 1, "statements": 1},
   "factory-autopilot-semi-auto-walkthrough": {"commits": 4, "note": "One commit each for snooze, arming client auto-merge, cancelling client auto-merge, and spend increase; zero commits on repeated unchanged polls or duplicate commands.", "observedWalBytes": 49440, "rowsChanged": 4, "statements": 4},
   "token-miser-auto-command-confirm": {"commits": 1, "note": "One confirmed automatic non-Codex command reduction (warm handle block; ~1.65 MB/day at 100 reduced commands/day; zero writes on skipped, small, or rejected commands).", "observedWalBytes": 16480, "rowsChanged": 1, "statements": 1},
   "token-miser-direct-retrieval": {"commits": 1, "note": "One confirmed non-Codex MCP retrieval (~0.82 MB/day at 100 retrievals/day).", "observedWalBytes": 8240, "rowsChanged": 1, "statements": 1},

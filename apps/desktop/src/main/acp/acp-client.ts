@@ -103,6 +103,7 @@ import { AcpClientRequestHandler } from "./acp-client-request-handler.js";
 import { AcpClientTerminalHost } from "./acp-client-terminals.js";
 import type { AcpMcpBridge } from "./acp-mcp-bridge.js";
 import { isAntigravitySteerableVersion } from "./acp-agent-capabilities.js";
+import type { AcpPromptQuotaObserver } from "./acp-quota-holds.js";
 import {
   normalizeGrokBillingStatus,
   type AcpProviderStatus,
@@ -498,6 +499,8 @@ export type AcpAgentClientOptions = {
   now?: () => number;
   onSessionStartError?: (error: unknown) => Promise<void>;
   onTurnStarted?: (event: { sessionId: string; turnId: string }) => void;
+  assertQuotaAvailable?: () => void;
+  observePromptQuota?: () => AcpPromptQuotaObserver;
   onSessionUpdate?: (event: AcpSessionUpdateEvent) => Promise<void> | void;
   onPromptError?: (event: {
     completedAssistantMessage?: AppServerThreadMessageEntry;
@@ -505,6 +508,7 @@ export type AcpAgentClientOptions = {
     sessionId: string;
     turnId: string;
     error: unknown;
+    quotaHeldUntil?: number;
     usage?: AcpUsageEnvelope;
   }) => Promise<void> | void;
   onRuntimeCapabilities?: (event: {
@@ -1929,8 +1933,10 @@ export class AcpAgentClient {
     };
 
     let nextPrompt: Promise<unknown>;
+    let observeQuota: AcpPromptQuotaObserver | undefined;
     try {
       this.assertPromptAccess(params.sessionId);
+      observeQuota = this.options.observePromptQuota?.();
       const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
       nextPrompt = this.options.transport.request(
         "session/prompt",
@@ -1956,6 +1962,7 @@ export class AcpAgentClient {
         nextPromptSettled = true;
         replacementReady.resolve(false);
         if (activeTurn.pendingSteerHandoff?.nextGeneration === nextGeneration) {
+          observeQuota?.({ error });
           activeTurn.pendingSteerHandoff = undefined;
           handoff.reject(error);
         }
@@ -1969,6 +1976,7 @@ export class AcpAgentClient {
         activeTurn,
         generation: nextGeneration,
         promptPromise: nextPrompt,
+        observeQuota,
       });
     }, () => undefined);
 
@@ -2175,6 +2183,7 @@ export class AcpAgentClient {
     promptContent?: AcpPromptContentBlock[];
     parts?: AppServerThreadMessagePart[];
   }): Promise<{ sessionId: string; turnId: string }> {
+    this.options.assertQuotaAvailable?.();
     const turnId = `pending:${params.sessionId}:${this.now()}`;
     const receivedAt = this.now();
     this.startTrackedTurn(params.sessionId, turnId);
@@ -2196,6 +2205,7 @@ export class AcpAgentClient {
     });
     this.markSessionHasConversationHistory(params.sessionId, receivedAt);
     let result: unknown;
+    let observeQuota: AcpPromptQuotaObserver | undefined;
     const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
     try {
       const promptRequest = this.requestPromptWithTerminalGuard({
@@ -2203,6 +2213,7 @@ export class AcpAgentClient {
         prompt: params.promptContent ?? textPrompt(params.prompt),
         sessionId: params.sessionId,
         turnId,
+        onDispatch: () => { observeQuota = this.options.observePromptQuota?.(); },
       });
       result = await promptRequest;
       const responseError = this.missingPromptResponseError(params.sessionId, result);
@@ -2210,13 +2221,15 @@ export class AcpAgentClient {
         throw responseError;
       }
     } catch (error) {
+      observeQuota?.({ error });
       this.finishTrackedTurn(params.sessionId, this.now());
       this.recordPromptFailure(params.sessionId, turnId, error);
       throw error;
     }
     const finishedAt = this.now();
     const cancelled = promptWasCancelled(result);
-    this.finishTrackedTurn(params.sessionId, finishedAt, { acceptAgentInstructions: !cancelled });
+    const finished = this.finishTrackedTurn(params.sessionId, finishedAt, { acceptAgentInstructions: !cancelled });
+    if (!cancelled) observeQuota?.({ text: finished.assistantText });
     this.appendHistoryUpdate(params.sessionId, finishedAt, {
       kind: "turn_finished",
       turnId,
@@ -2572,6 +2585,7 @@ export class AcpAgentClient {
     activeTurn.sentWorkspaceContext = needsWorkspaceContext;
     const acceptance = Promise.withResolvers<{ sessionId: string; turnId: string }>();
     let dispatched = false;
+    let observeQuota: AcpPromptQuotaObserver | undefined;
     const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
     const promptRequest = this.requestPromptWithTerminalGuard({
       protocolSessionId,
@@ -2582,6 +2596,7 @@ export class AcpAgentClient {
       readAgentMemory: params.readAgentMemory,
       isCompactCommand,
       onDispatch: () => {
+        observeQuota = this.options.observePromptQuota?.();
         const receivedAt = this.now();
         this.normalizerFor(params.sessionId).recordUserPrompt({
           sessionId: params.sessionId,
@@ -2611,6 +2626,7 @@ export class AcpAgentClient {
       activeTurn,
       generation: activeTurn.promptGeneration,
       promptPromise: promptRequest,
+      observeQuota: (signal) => observeQuota?.(signal),
       isDispatched: () => dispatched,
       rejectPreDispatch: (error) => {
         acceptance.reject(error);
@@ -2624,10 +2640,11 @@ export class AcpAgentClient {
     activeTurn: AcpActiveTurn;
     generation: number;
     promptPromise: Promise<unknown>;
+    observeQuota?: AcpPromptQuotaObserver;
     isDispatched?: () => boolean;
     rejectPreDispatch?: (error: unknown) => void;
   }): void {
-    const { sessionId, activeTurn, generation, promptPromise } = params;
+    const { sessionId, activeTurn, generation, promptPromise, observeQuota } = params;
     let failedPromptUsage: AcpUsageEnvelope | undefined;
     void promptPromise
       .then(async (result) => {
@@ -2705,6 +2722,9 @@ export class AcpAgentClient {
             acceptAgentInstructions: !cancelled,
           },
         );
+        if (!cancelled) {
+          observeQuota?.({ text: finished.assistantText });
+        }
         this.appendHistoryUpdate(sessionId, receivedAt, {
           kind: "turn_finished",
           ...(finished.turnId ? { turnId: finished.turnId } : {}),
@@ -2760,6 +2780,7 @@ export class AcpAgentClient {
             () => undefined,
           );
         }
+        const quotaHeldUntil = observeQuota?.({ error });
         const finished = this.finishTrackedTurn(sessionId, this.now());
         this.recordPromptFailure(sessionId, activeTurn.turnId, error);
         const errorUsage = failedPromptUsage ?? (
@@ -2781,6 +2802,7 @@ export class AcpAgentClient {
             sessionId,
             turnId: activeTurn.turnId,
             error,
+            quotaHeldUntil,
             ...(errorUsage ? { usage: errorUsage } : {}),
           }),
         );
@@ -2831,6 +2853,7 @@ export class AcpAgentClient {
     const reload = this.reloadBeforeRequest(params.sessionId);
     if (reload) await reload;
     this.assertPromptAccess(params.sessionId);
+    const observeQuota = this.options.observePromptQuota?.();
     const protocolSessionId = this.protocolSessionIdFor(params.sessionId);
     const selectedModel = readAcpSelectedModel(
       this.options.store.getSession(this.options.backendId, params.sessionId)
@@ -2861,16 +2884,18 @@ export class AcpAgentClient {
         );
         suppression.model = promptUsage.model ?? suppression.model;
       }
+      const text = suppression.finalTextChunks.join("").trim() || suppression.fallbackOutputText?.trim() || "";
+      if (!promptWasCancelled(result)) observeQuota?.({ text });
       return {
-        text:
-          suppression.finalTextChunks.join("").trim() ||
-          suppression.fallbackOutputText?.trim() ||
-          "",
+        text,
         ...(suppression.model ? { model: suppression.model } : {}),
         ...(suppression.tokenUsage
           ? { tokenUsage: suppression.tokenUsage }
           : {}),
       };
+    } catch (error) {
+      observeQuota?.({ error });
+      throw error;
     } finally {
       this.suppressedControlPromptSessions.delete(protocolSessionId);
     }
@@ -5696,6 +5721,7 @@ export class AcpAgentClient {
   }
 
   private assertPromptAccess(sessionId: string): void {
+    this.options.assertQuotaAvailable?.();
     const fullAccess = this.options.antigravityFullAccess;
     if (fullAccess !== undefined) {
       this.options.assertSessionOwner?.(sessionId);

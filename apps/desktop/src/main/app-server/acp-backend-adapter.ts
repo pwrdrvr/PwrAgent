@@ -65,6 +65,8 @@ import { withAntigravityUsageCooldown } from "../acp/antigravity-usage-cooldown.
 import { pwragentToolSkipsAgentApproval } from "./acp-host-tool-approval";
 import { CALL_PWRAGENT_TOOL, readPwrAgentCallTarget } from "../agent-tools/antigravity-mcp-catalog";
 import { PlanLimitStore } from "./plan-limit-store";
+import { AcpQuotaHolds, acpQuotaDelayMs, type AcpPromptQuotaObserver } from "../acp/acp-quota-holds";
+import { ThreadTurnQueueDispatchDeferred } from "@pwragent/owner-core/thread-turn-queue";
 import {
   MAX_TURN_INPUT_ATTACHMENT_BYTES,
   stageLocalTurnInputAttachment,
@@ -497,6 +499,8 @@ export type AcpBackendAdapterOptions = {
   readAntigravityUsage?: typeof readAntigravityUsage;
   antigravityUsageRoot?: string;
   resolveAntigravityUsageAccountKey?: () => string | undefined;
+  resolveQuotaAccountKey?: (backend: AcpBackendId) => string | undefined;
+  onQuotaHoldEntered?: (backend: AcpBackendId) => void;
   antigravityTokenMiserHook?: AntigravityTokenMiserHookConfig;
   /**
    * Required so no caller can silently inherit machine-wide discovery.
@@ -1610,6 +1614,11 @@ export class AcpBackendAdapter {
   /** Each agent's account; its limits live in `planLimits`, keyed by backend. */
   private readonly providerStatuses = new Map<AcpBackendId, Pick<AcpProviderStatus, "account">>();
   private readonly planLimits: PlanLimitStore;
+  private readonly quotaHolds = new AcpQuotaHolds(({ backend, account, entered }) => {
+    if (account !== this.options.resolveQuotaAccountKey?.(backend)) return;
+    if (entered) this.options.onQuotaHoldEntered?.(backend);
+    this.publishQuotaHoldStatus(backend);
+  });
   private readonly ownsPlanLimits: boolean;
   private readonly unsubscribePlanLimits: () => void;
   private readonly providerStatusRefreshAttempts = new Map<AcpBackendId, number>();
@@ -1758,13 +1767,12 @@ export class AcpBackendAdapter {
         }
       } else if (agent.registryId === "grok" && summary.available) {
         this.refreshGrokProviderStatusInBackground(agent.backendId);
-      } else {
-        summaries.push(summary);
-        continue;
       }
-      const providerStatus = this.providerStatuses.get(agent.backendId);
+      const providerStatus = agent.registryId === "antigravity" || (agent.registryId === "grok" && summary.available)
+        ? this.providerStatuses.get(agent.backendId)
+        : undefined;
       const reading = providerStatus && this.planLimits.snapshot(agent.backendId);
-      summaries.push(providerStatus
+      const withStatus = providerStatus
         ? {
             ...summary,
             account: providerStatus.account,
@@ -1772,7 +1780,9 @@ export class AcpBackendAdapter {
             rateLimitsObservedAt: reading?.observedAt,
             rateLimitsAccountKey: reading?.account,
           }
-        : summary);
+        : summary;
+      const quotaHeldUntil = this.quotaHeldUntil(agent.backendId);
+      summaries.push(quotaHeldUntil === undefined ? withStatus : { ...withStatus, quotaHeldUntil });
     }
     return summaries;
   }
@@ -2820,6 +2830,7 @@ export class AcpBackendAdapter {
           : "Installed Grok Build does not support turn steering over ACP",
       );
     }
+    this.assertQuotaAvailable(params.backend);
     return await client.steerSession({
       sessionId: params.sessionId,
       text: params.text,
@@ -3495,8 +3506,10 @@ export class AcpBackendAdapter {
       throw new Error("ACP backend adapter is closed");
     }
     this.options.assertOwnerAdmission?.();
+    this.assertQuotaAvailable(backend);
     const drained = Promise.withResolvers<{ error?: unknown }>();
     const run: AcpEphemeralRun = { drained: drained.promise };
+    let observeQuota: AcpPromptQuotaObserver | undefined;
     this.ephemeralRuns.add(run);
     try {
       const agent = await this.resolveInstalledAgent(backend);
@@ -3511,7 +3524,21 @@ export class AcpBackendAdapter {
           observer: createProtocolLogObserverFromEnv({ backend }),
         });
       if (this.closed) throw new Error("ACP backend adapter is closed");
-      return await runAcpEphemeralPrompt(run.transport, request);
+      const result = await runAcpEphemeralPrompt(run.transport, {
+        ...request,
+        allowPrompt: () => {
+          this.assertQuotaAvailable(backend);
+          if (request.allowPrompt?.() === false) return false;
+          observeQuota = this.captureQuotaObserver(backend);
+          return true;
+        },
+      });
+      const until = observeQuota?.({ text: result.text });
+      if (until !== undefined) throw new Error(`Provider quota exhausted. Try again at ${new Date(until).toISOString()}.`);
+      return result;
+    } catch (error) {
+      observeQuota?.({ error });
+      throw error;
     } finally {
       await this.drainEphemeralRun(run, drained.resolve);
     }
@@ -3874,6 +3901,7 @@ export class AcpBackendAdapter {
       return await this.closePromise;
     }
     this.closed = true;
+    this.quotaHolds.close();
     const quotaProbes = [...this.antigravityUsageProbes];
     this.invalidateAntigravityQuota();
     const acpClients = [...this.ownedAcpClients].map(
@@ -4134,6 +4162,40 @@ export class AcpBackendAdapter {
     });
   }
 
+  quotaHeldUntil(backend: AcpBackendId): number | undefined {
+    return this.quotaHolds.until(backend, this.options.resolveQuotaAccountKey?.(backend));
+  }
+
+  refreshQuotaAccount(backend: AcpBackendId, previousAccount: string | undefined): void {
+    const until = this.quotaHeldUntil(backend);
+    if (this.quotaHolds.until(backend, previousAccount) === until) return;
+    if (until !== undefined) this.options.onQuotaHoldEntered?.(backend);
+    this.publishQuotaHoldStatus(backend);
+  }
+
+  private publishQuotaHoldStatus(backend: AcpBackendId): void {
+    void this.emit({
+      backend,
+      notification: { method: "backend/providerStatus/updated", params: { backend } },
+    }).catch((error) => {
+      acpBackendAdapterLog.warn("ACP quota hold status broadcast failed", { backend, error: String(error) });
+    });
+  }
+
+  assertQuotaAvailable(backend: AcpBackendId): void {
+    const until = this.quotaHeldUntil(backend);
+    if (until !== undefined) throw new ThreadTurnQueueDispatchDeferred(until);
+  }
+
+  private captureQuotaObserver(backend: AcpBackendId): AcpPromptQuotaObserver {
+    const account = this.options.resolveQuotaAccountKey?.(backend);
+    return (signal) => {
+      if (this.closed) return undefined;
+      const delay = acpQuotaDelayMs(backend, signal);
+      return delay === undefined ? undefined : this.quotaHolds.record(backend, account, delay);
+    };
+  }
+
   private createDefaultClient(agent: AcpInstalledAgentRecord): AcpRuntimeClient {
     if (!agent.launchDescriptor) {
       throw new Error(`ACP backend ${agent.backendId} has no launch descriptor`);
@@ -4206,6 +4268,8 @@ export class AcpBackendAdapter {
         });
       },
       supportsTurnSteering: effectiveAcpAgentCapabilities(agent).steerTurn,
+      assertQuotaAvailable: () => this.assertQuotaAvailable(agent.backendId),
+      observePromptQuota: () => this.captureQuotaObserver(agent.backendId),
       rolloutStore: this.acpRolloutStore,
       store: this.acpSessionStore as AcpSessionStorage,
       transport:
@@ -4682,7 +4746,7 @@ export class AcpBackendAdapter {
         // that running turn. Live lifecycle is owned by turn/started and the
         // prompt-settled terminal events, not transcript replay snapshots.
       },
-      onPromptError: async ({ completedAssistantMessage, completedReasoning, sessionId, turnId, error, usage }) => {
+      onPromptError: async ({ completedAssistantMessage, completedReasoning, sessionId, turnId, error, quotaHeldUntil, usage }) => {
         if (completedReasoning) {
           await this.emit({
             backend: agent.backendId,
@@ -4783,6 +4847,7 @@ export class AcpBackendAdapter {
                 completedAt: Date.now(),
                 error: {
                   message: error instanceof Error ? error.message : String(error),
+                  ...(quotaHeldUntil !== undefined ? { quotaHeldUntil } : {}),
                 },
               },
             },

@@ -13656,6 +13656,30 @@ describe("Composer", () => {
     });
   });
 
+  it("enables Retry at the quota deadline while keeping the message held", () => {
+    const draftStore = createComposerDraftStore();
+    const backend = "acp:gemini";
+    draftStore.setQueuedTurns(buildThreadComposerScopeKey(backend, "thread-1"), [{
+      id: "backend-queued:quota", queueEntryId: "quota", text: "Queued Gemini request",
+      imageAttachments: [], fileAttachments: [], manualReleaseRequired: true,
+    }]);
+    const props = {
+      draftStore, disabled: false, skills: [],
+      desktopApi: { onAgentEvent: () => () => undefined },
+      thread: {
+        id: "thread-1", title: "Recipient", titleSource: "explicit", source: backend,
+        linkedDirectories: [], inbox: { inInbox: false },
+      },
+    } satisfies ComponentProps<typeof Composer>;
+    const provider = backendSummary(backend);
+    const { rerender } = render(<Composer {...props} backends={[{ ...provider, quotaHeldUntil: Date.now() + 60_000 }]} />);
+    expect(screen.getByRole("group", { name: "Held queued message" })).toHaveTextContent("Held · try again at");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeDisabled();
+    rerender(<Composer {...props} backends={[provider]} />);
+    expect(screen.getByRole("group", { name: "Held queued message" })).toHaveTextContent("Held for retry");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeEnabled();
+  });
+
   it("refreshes an existing queued preview only when the owner replaces input", async () => {
     const { result } = renderHook(() => useComposerDraftStore());
     const draftStore = result.current;

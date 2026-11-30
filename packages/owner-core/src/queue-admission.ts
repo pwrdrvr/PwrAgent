@@ -1,4 +1,4 @@
-export type QueueTerminal = { turnId: string; status?: string; errorMessage?: string };
+export type QueueTerminal = { turnId: string; status?: string; errorMessage?: string; timedQuotaHold?: boolean };
 
 type QueueAdmissionKind = "start" | "steer" | "review-auto-fix";
 
