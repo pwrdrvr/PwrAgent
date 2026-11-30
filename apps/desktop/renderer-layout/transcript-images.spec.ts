@@ -112,6 +112,49 @@ test("a mosaic in a narrow transcript shrinks as a whole and keeps its tiles' sh
   expect(report.problems).toEqual([]);
 });
 
+test("dragging the pane narrower keeps the reading line on its image while galleries above rescale", async ({ page }) => {
+  // Decode the whole gallery first, so only the drag changes layout.
+  await openGallery(page, "dark");
+  await page.setViewportSize({ width: 1000, height: 900 });
+  await page.evaluate(() => window.transcriptImages.render({ width: 860, height: 700 }));
+  const worst = await page.evaluate(async () => {
+    const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => {
+        channel.port1.close();
+        channel.port2.close();
+        resolve();
+      };
+      channel.port2.postMessage(null);
+    }));
+    // Let the list finish its own resize pass before the reader scrolls.
+    await frame();
+    await frame();
+    const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
+    const image = scroller.querySelector<HTMLElement>('img[alt="Handoff iPhone portrait"]')!.closest("button")!;
+    const top = () => image.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+    scroller.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -1 }));
+    // Put the reading line (32px down) inside the handoff capture, below
+    // the single images that rescale with the column.
+    scroller.scrollTop += top() - 12;
+    scroller.dispatchEvent(new Event("scroll"));
+    await frame();
+    await frame();
+    const start = top();
+    let drift = 0;
+    // One width step per frame, as a drag does. Every step rescales the
+    // images above by a fractional amount, and every correction lands on a
+    // whole pixel.
+    for (let width = 852; width >= 380; width -= 8) {
+      window.transcriptImages.render({ width, height: 700 });
+      await frame();
+      drift = Math.max(drift, Math.abs(top() - start));
+    }
+    return drift;
+  });
+  expect(worst).toBeLessThan(1);
+});
+
 test("a failed or unavailable image keeps its mosaic tile and stays inside the gallery", async ({ page }) => {
   await page.setViewportSize({ width: 900, height: 2000 });
   await page.goto("/transcript-images.html");
