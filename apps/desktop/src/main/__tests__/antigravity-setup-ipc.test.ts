@@ -8,12 +8,14 @@ type Handler = (event: Sender, request: AntigravitySetupRequest) => Promise<Anti
 
 const mock = vi.hoisted(() => ({
   handle: vi.fn<(channel: string, handler: Handler) => void>(),
+  fromWebContents: vi.fn(),
   start: vi.fn(),
   install: vi.fn(),
   read: vi.fn(),
   check: vi.fn(),
 }));
 vi.mock("electron", () => ({
+  BrowserWindow: { fromWebContents: mock.fromWebContents },
   ipcMain: { handle: mock.handle, removeHandler: vi.fn() },
   shell: { openExternal: vi.fn() },
   clipboard: { writeText: vi.fn() },
@@ -143,7 +145,33 @@ it("refreshes billing mode on demand and invokes onSignInCompleted after Google 
     const call = mock.handle.mock.calls[0]![1];
     mock.read.mockResolvedValue({ status: "not-installed" });
 
-    // On-demand billing mode refresh calls refreshBillingStatus.
+    // Hidden or unfocused windows must not launch the CLI probe; they receive cached billing status.
+    mock.fromWebContents.mockReturnValueOnce({ isFocused: () => false, isVisible: () => true });
+    await expect(call(owner(), { action: "refresh-billing-mode" })).resolves.toEqual({
+      ok: true,
+      billing: {
+        billingMode: "consumer_oauth",
+        source: "sign_in",
+        detectedAt: 100,
+        canRefresh: true,
+      },
+    });
+    expect(refreshBillingStatus).not.toHaveBeenCalled();
+
+    mock.fromWebContents.mockReturnValueOnce({ isFocused: () => true, isVisible: () => false });
+    await expect(call(owner(), { action: "refresh-billing-mode" })).resolves.toEqual({
+      ok: true,
+      billing: {
+        billingMode: "consumer_oauth",
+        source: "sign_in",
+        detectedAt: 100,
+        canRefresh: true,
+      },
+    });
+    expect(refreshBillingStatus).not.toHaveBeenCalled();
+
+    // On-demand billing mode refresh from a visible, focused window calls refreshBillingStatus.
+    mock.fromWebContents.mockReturnValueOnce({ isFocused: () => true, isVisible: () => true });
     await expect(call(owner(), { action: "refresh-billing-mode" })).resolves.toEqual({
       ok: true,
       billing: {

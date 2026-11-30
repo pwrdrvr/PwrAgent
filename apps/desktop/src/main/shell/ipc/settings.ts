@@ -1838,6 +1838,7 @@ export function registerSettingsIpcHandlers(
         commandIdentity: launch?.command ?? record?.activeCommand,
         signal,
         force: true,
+        assertOwnerAdmission: () => getDesktopBackendRegistry().assertOwnerAdmission(),
       });
     },
     onSignInCompleted: async (verifiedCommand) => {

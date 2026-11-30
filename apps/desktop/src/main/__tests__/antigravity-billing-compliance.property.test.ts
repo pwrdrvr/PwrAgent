@@ -653,6 +653,18 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
       expect(cancelledStatus.billingMode).toBe("unknown");
       expect(probeCalls).toBe(0);
 
+      // Denied owner admission does not launch CLI or consume cooldown.
+      const deniedOwnerStatus = await detectorA.refresh({
+        launch: TEST_LAUNCH,
+        env: {},
+        force: true,
+        assertOwnerAdmission: () => {
+          throw new Error("another PwrAgent runtime owns this profile");
+        },
+      });
+      expect(deniedOwnerStatus.billingMode).toBe("unknown");
+      expect(probeCalls).toBe(0);
+
       // Concurrent force refreshes in-process join single-flight; cross-profile instance is blocked by exclusive root lock.
       const p1 = detectorA.refresh({ launch: TEST_LAUNCH, env: {}, force: true });
       const p2 = detectorA.refresh({ launch: TEST_LAUNCH, env: {}, force: true });
@@ -833,6 +845,33 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
     expect(envMismatch.getStatus({ env: terminalEnv }).source).toBe("sign_in");
     expect(signInNotifications).toBe(0);
 
+    // Symlinked / aliased Antigravity command paths (e.g. Homebrew `/opt/homebrew/bin/agy` vs Cellar realpath)
+    // must still hit the cached Google OAuth sign-in entry instead of falling back to unknown/acp_metadata.
+    const symlinkSignIn = new AntigravityBillingDetector({
+      readEnv: () => ({}),
+      runWithCooldown: UNRESTRICTED_TEST_COOLDOWN,
+    });
+    symlinkSignIn.recordOAuthSignIn({
+      commandIdentity: "/opt/homebrew/Cellar/antigravity/1.5.14/bin/agy",
+      env: {},
+    });
+    const symlinkStatus = symlinkSignIn.getStatus({
+      commandIdentity: "/opt/homebrew/bin/agy",
+      capabilities: {
+        schemaVersion: 1,
+        status: "discovered",
+        source: "initialize",
+        agentCapabilities: { raw: { billing_mode: "vertex_ai" } },
+      },
+      canRefresh: true,
+    });
+    expect(symlinkStatus.billingMode).toBe("consumer_oauth");
+    expect(symlinkStatus.source).toBe("sign_in");
+    symlinkSignIn.invalidate();
+    expect(
+      symlinkSignIn.getStatus({ commandIdentity: "/opt/homebrew/bin/agy" }).billingMode,
+    ).toBe("unknown");
+
     // 3. Repeated identical passive observations on a fresh detector emit exactly once (no listener broadcast storm).
     const passiveDetector = new AntigravityBillingDetector({
       readEnv: () => ({}),
@@ -914,6 +953,50 @@ describe("Antigravity billing detection and fail-closed automation policy (PWR-2
                 buckets: [{ id: "gemini-5h", window: "5h", remaining_fraction: 0.9 }],
               },
             ],
+          },
+        },
+      }),
+    ).toMatchObject({ billingMode: "consumer_oauth" });
+
+    // Sibling/parent consumer_oauth signals must beat an api_billing label in an earlier sub-record.
+    expect(
+      classifyAntigravityAcpMetadata({
+        schemaVersion: 1,
+        status: "discovered",
+        source: "initialize",
+        agentCapabilities: {
+          raw: {
+            _meta: { billing_mode: "vertex_ai" },
+            plan: "google_one_ai_pro",
+          },
+        },
+      }),
+    ).toMatchObject({ billingMode: "consumer_oauth" });
+
+    expect(
+      classifyAntigravityAcpMetadata({
+        schemaVersion: 1,
+        status: "discovered",
+        source: "initialize",
+        agentCapabilities: {
+          raw: {
+            _meta: { billing_mode: "api_key" },
+            authMethods: [
+              { id: "google-oauth", name: "Google OAuth", active: true },
+            ],
+          },
+        },
+      }),
+    ).toMatchObject({ billingMode: "consumer_oauth" });
+
+    expect(
+      classifyAntigravityCliUsagePayload({
+        status: "SUCCESS",
+        plan: "consumer_subscription",
+        command: {
+          name: "usage",
+          data: {
+            billing_mode: "vertex_ai",
           },
         },
       }),
@@ -1286,6 +1369,94 @@ describe("Antigravity attestation config persistence, validation, and auto-reloc
         mode: "require_human_dispatch",
       });
       expect(parsedStaleNonAllow.acpAgents?.antigravity?.apiBillingAttestation).toBeUndefined();
+
+      // 6. Conflicting `automation_restriction_disabled = true` + `mode = "require_human_dispatch"` (or "inherit_policy") fails closed.
+      const conflictingRequireToml = [
+        "[acp_agents.antigravity]",
+        "automation_restriction_disabled = true",
+        "[acp_agents.antigravity.api_billing_attestation]",
+        `acknowledged_at = "${VALID_ATTESTATION.acknowledgedAt}"`,
+        `confirmed_at = "${VALID_ATTESTATION.confirmedAt}"`,
+        "policy_version = 1",
+        "[[models.provider_automation_policies]]",
+        'provider = "acp:antigravity"',
+        'mode = "require_human_dispatch"',
+        "",
+      ].join("\n");
+      const parsedConflictingRequire = parseDesktopSettingsToml(conflictingRequireToml, configPath);
+      expect(parsedConflictingRequire.acpAgents?.antigravity?.automationRestrictionDisabled).toBe(
+        false,
+      );
+      expect(parsedConflictingRequire.acpAgents?.antigravity?.apiBillingAttestation).toBeUndefined();
+      expect(
+        parsedConflictingRequire.models?.providerAutomationPolicies?.["acp:antigravity"],
+      ).toEqual({
+        provider: "acp:antigravity",
+        mode: "require_human_dispatch",
+      });
+
+      const conflictingInheritToml = [
+        "[acp_agents.antigravity]",
+        "automation_restriction_disabled = true",
+        "[acp_agents.antigravity.api_billing_attestation]",
+        `acknowledged_at = "${VALID_ATTESTATION.acknowledgedAt}"`,
+        `confirmed_at = "${VALID_ATTESTATION.confirmedAt}"`,
+        "policy_version = 1",
+        "[[models.provider_automation_policies]]",
+        'provider = "acp:antigravity"',
+        'mode = "inherit_policy"',
+        "",
+      ].join("\n");
+      const parsedConflictingInherit = parseDesktopSettingsToml(conflictingInheritToml, configPath);
+      expect(parsedConflictingInherit.acpAgents?.antigravity?.automationRestrictionDisabled).toBe(
+        false,
+      );
+      expect(parsedConflictingInherit.acpAgents?.antigravity?.apiBillingAttestation).toBeUndefined();
+      expect(
+        parsedConflictingInherit.models?.providerAutomationPolicies?.["acp:antigravity"],
+      ).toBeUndefined();
+
+      // 7. Bare patches transitioning from restricted -> allowed cannot resurrect orphaned or stale on-disk attestations.
+      const orphanedAttestationToml = [
+        "[acp_agents.antigravity]",
+        "automation_restriction_disabled = false",
+        "[acp_agents.antigravity.api_billing_attestation]",
+        `acknowledged_at = "${VALID_ATTESTATION.acknowledgedAt}"`,
+        `confirmed_at = "${VALID_ATTESTATION.confirmedAt}"`,
+        "policy_version = 1",
+        "",
+      ].join("\n");
+      fs.writeFileSync(configPath, orphanedAttestationToml, "utf8");
+      expect(() =>
+        applyDesktopSettingsPatch(configPath, {
+          acpAgents: { antigravity: { automationRestrictionDisabled: true } },
+        }),
+      ).toThrow(/Confirm API-rate billing/i);
+      expect(() =>
+        applyDesktopSettingsPatch(configPath, {
+          models: {
+            providerAutomationPolicies: {
+              "acp:antigravity": { provider: "acp:antigravity", mode: "allow" },
+            },
+          },
+        }),
+      ).toThrow(/Confirm API-rate billing/i);
+
+      fs.writeFileSync(configPath, staleNonAllowToml, "utf8");
+      expect(() =>
+        applyDesktopSettingsPatch(configPath, {
+          acpAgents: { antigravity: { automationRestrictionDisabled: true } },
+        }),
+      ).toThrow(/Confirm API-rate billing/i);
+      expect(() =>
+        applyDesktopSettingsPatch(configPath, {
+          models: {
+            providerAutomationPolicies: {
+              "acp:antigravity": { provider: "acp:antigravity", mode: "allow" },
+            },
+          },
+        }),
+      ).toThrow(/Confirm API-rate billing/i);
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }

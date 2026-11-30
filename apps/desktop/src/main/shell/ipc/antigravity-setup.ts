@@ -1,5 +1,5 @@
 import type { AntigravityBillingDetectionStatus } from "@pwragent/shared/antigravity-billing";
-import { clipboard, ipcMain, shell, type WebContents } from "electron";
+import { BrowserWindow, clipboard, ipcMain, shell, type WebContents } from "electron";
 import { ANTIGRAVITY_SETUP_CHANNEL } from "../../../shared/ipc";
 import type { AntigravitySetupRequest, AntigravitySetupResult } from "../../../shared/antigravity-setup";
 import type { AcpLaunchDescriptor } from "../../acp/acp-launch-descriptor";
@@ -147,6 +147,15 @@ export function registerAntigravitySetupIpc(options: {
     if (request?.action === "refresh-billing-mode") {
       if (!options.refreshBillingStatus) {
         return failed("Antigravity billing mode detection is unavailable.");
+      }
+      // Per docs/harness-and-provider-usage.md, only a gesture from a visible,
+      // focused window may launch headless `agy --print /usage`.
+      const window = BrowserWindow.fromWebContents(owner);
+      if (!window?.isFocused() || !window.isVisible()) {
+        if (options.readBillingStatus) {
+          return { ok: true, billing: options.readBillingStatus() };
+        }
+        return failed("Focus the PwrAgent window to check Antigravity billing mode.");
       }
       try {
         const billing = await options.refreshBillingStatus(lifecycle.signal);

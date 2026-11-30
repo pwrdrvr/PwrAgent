@@ -18498,6 +18498,10 @@ export class DesktopBackendRegistry {
     }
   }
 
+  assertOwnerAdmission(): void {
+    this.assertThreadOwnership();
+  }
+
   private assertThreadOwnership(): void {
     if (this.closed || this.shutdownRequested) throw new Error("Desktop backend registry is closed");
     this.ownerAdmission?.assertOwnership();

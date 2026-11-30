@@ -15,27 +15,27 @@ import { withAntigravityUsageCooldown } from "./antigravity-usage-cooldown.js";
 const ALTERNATE_ENV_SET = new Set<string>(ANTIGRAVITY_ALTERNATE_CREDENTIAL_ENV_VARS);
 
 const CONSUMER_SIGNAL_PATTERNS: readonly RegExp[] = [
-  /\bconsumer\b/i,
-  /\boauth\b/i,
-  /\bgoogle[_ -]?oauth\b/i,
-  /\bsubscription\b/i,
-  /\bgoogle[_ -]?one\b/i,
-  /\bai[_ -]?pro\b/i,
-  /\bai[_ -]?ultra\b/i,
-  /\bpersonal\b/i,
-  /\bindividual\b/i,
-  /\bfree(?:[_ -]?tier)?\b/i,
+  /(?<![a-z0-9])consumer(?![a-z0-9])/i,
+  /(?<![a-z0-9])oauth(?![a-z0-9])/i,
+  /(?<![a-z0-9])google[_ -]?oauth(?![a-z0-9])/i,
+  /(?<![a-z0-9])subscription(?![a-z0-9])/i,
+  /(?<![a-z0-9])google[_ -]?one(?![a-z0-9])/i,
+  /(?<![a-z0-9])ai[_ -]?pro(?![a-z0-9])/i,
+  /(?<![a-z0-9])ai[_ -]?ultra(?![a-z0-9])/i,
+  /(?<![a-z0-9])personal(?![a-z0-9])/i,
+  /(?<![a-z0-9])individual(?![a-z0-9])/i,
+  /(?<![a-z0-9])free(?:[_ -]?tier)?(?![a-z0-9])/i,
 ];
 
 const API_BILLING_SIGNAL_PATTERNS: readonly RegExp[] = [
-  /\bapi[_ -]?key\b/i,
-  /\bapi[_ -]?billing\b/i,
-  /\bapi[_ -]?rates?\b/i,
-  /\bpay[_ -]?as[_ -]?you[_ -]?go\b/i,
-  /\bvertex(?:[_ -]?ai)?\b/i,
-  /\bgemini[_ -]?api\b/i,
-  /\bservice[_ -]?account\b/i,
-  /\badc\b/i,
+  /(?<![a-z0-9])api[_ -]?key(?![a-z0-9])/i,
+  /(?<![a-z0-9])api[_ -]?billing(?![a-z0-9])/i,
+  /(?<![a-z0-9])api[_ -]?rates?(?![a-z0-9])/i,
+  /(?<![a-z0-9])pay[_ -]?as[_ -]?you[_ -]?go(?![a-z0-9])/i,
+  /(?<![a-z0-9])vertex(?:[_ -]?ai)?(?![a-z0-9])/i,
+  /(?<![a-z0-9])gemini[_ -]?api(?![a-z0-9])/i,
+  /(?<![a-z0-9])service[_ -]?account(?![a-z0-9])/i,
+  /(?<![a-z0-9])adc(?![a-z0-9])/i,
 ];
 
 export type AntigravityBillingClassification = {
@@ -94,10 +94,10 @@ export function classifyAntigravityAcpMetadata(
     raw,
     agentInfo,
   ];
-  for (const candidate of metaCandidates) {
-    const classified = classifyBillingRecord(candidate, "Antigravity ACP metadata");
-    if (classified) return classified;
-  }
+  const classifications: Array<AntigravityBillingClassification | undefined> =
+    metaCandidates.map((candidate) =>
+      classifyBillingRecord(candidate, "Antigravity ACP metadata"),
+    );
 
   // Only inspect `authMethods` if an official field marks one active.
   const rawAuthMethods = Array.isArray(raw?.authMethods)
@@ -111,16 +111,17 @@ export function classifyAntigravityAcpMetadata(
       if (record?.active !== true && record?.selected !== true && record?.current !== true) {
         continue;
       }
-      const classified = classifyBillingText(
-        [readString(record, "id"), readString(record, "name"), readString(record, "type")]
-          .filter(Boolean)
-          .join(" "),
-        "Antigravity ACP active auth method",
+      classifications.push(
+        classifyBillingText(
+          [readString(record, "id"), readString(record, "name"), readString(record, "type")]
+            .filter(Boolean)
+            .join(" "),
+          "Antigravity ACP active auth method",
+        ),
       );
-      if (classified) return classified;
     }
   }
-  return undefined;
+  return mergeFailClosedClassifications(classifications);
 }
 
 /**
@@ -130,7 +131,8 @@ export function classifyAntigravityAcpMetadata(
  * - Consumer quota buckets (`5h` / `weekly` groups recognized by
  *   `normalizeAntigravityUsageStatus`) indicate a consumer plan (`consumer_oauth`).
  * - Explicit API-billing / Vertex AI / pay-as-you-go fields classify as
- *   `api_billing` ONLY when no consumer quota buckets are present.
+ *   `api_billing` ONLY when no consumer quota buckets or consumer signals are
+ *   present anywhere across the payload.
  * - Anything unrecognized or ambiguous returns `undefined` (`unknown`).
  */
 export function classifyAntigravityCliUsagePayload(
@@ -149,11 +151,25 @@ export function classifyAntigravityCliUsagePayload(
     };
   }
 
-  const fromData = classifyBillingRecord(data, "Antigravity CLI");
-  if (fromData) return fromData;
-  const fromCommand = classifyBillingRecord(command, "Antigravity CLI");
-  if (fromCommand) return fromCommand;
-  return classifyBillingRecord(root, "Antigravity CLI");
+  return mergeFailClosedClassifications([
+    classifyBillingRecord(data, "Antigravity CLI"),
+    classifyBillingRecord(command, "Antigravity CLI"),
+    classifyBillingRecord(root, "Antigravity CLI"),
+  ]);
+}
+
+function mergeFailClosedClassifications(
+  classifications: readonly (AntigravityBillingClassification | undefined)[],
+): AntigravityBillingClassification | undefined {
+  let apiMatch: AntigravityBillingClassification | undefined;
+  for (const classified of classifications) {
+    if (!classified) continue;
+    if (classified.billingMode === "consumer_oauth") {
+      return classified;
+    }
+    apiMatch ??= classified;
+  }
+  return apiMatch;
 }
 
 export type AntigravityBillingProbeFn = (
@@ -175,6 +191,7 @@ export type AntigravityBillingDetectorOptions = {
   readEnv?: () => NodeJS.ProcessEnv;
   usageCooldownRoot?: string;
   runWithCooldown?: AntigravityBillingCooldownFn;
+  assertOwnerAdmission?: () => void;
 };
 
 type CachedBillingEntry = {
@@ -202,6 +219,7 @@ export class AntigravityBillingDetector {
   private readonly readEnv: () => NodeJS.ProcessEnv;
   private readonly usageCooldownRoot: string | undefined;
   private readonly runWithCooldown: AntigravityBillingCooldownFn;
+  private readonly assertOwnerAdmission: (() => void) | undefined;
   private sessionRevision = 0;
   private signInSessionRevision: number | undefined;
   private latestProbeGeneration = 0;
@@ -224,6 +242,7 @@ export class AntigravityBillingDetector {
     this.readEnv = options.readEnv ?? (() => process.env);
     this.usageCooldownRoot = options.usageCooldownRoot;
     this.runWithCooldown = options.runWithCooldown ?? withAntigravityUsageCooldown;
+    this.assertOwnerAdmission = options.assertOwnerAdmission;
   }
 
   getSessionRevision(): number {
@@ -470,6 +489,7 @@ export class AntigravityBillingDetector {
     commandIdentity?: string;
     signal?: AbortSignal;
     force?: boolean;
+    assertOwnerAdmission?: () => void;
   }): Promise<AntigravityBillingDetectionStatus> {
     const mergedEnv = params.env
       ? { ...params.env, ...(params.launch?.env ?? {}) }
@@ -534,7 +554,16 @@ export class AntigravityBillingDetector {
             },
             this.usageCooldownRoot,
             this.now,
-            () => !controller.signal.aborted,
+            () => {
+              if (controller.signal.aborted) return false;
+              try {
+                params.assertOwnerAdmission?.();
+                this.assertOwnerAdmission?.();
+              } catch {
+                return false;
+              }
+              return !controller.signal.aborted;
+            },
           );
         } catch {
           // Fail closed below.
@@ -642,20 +671,22 @@ export class AntigravityBillingDetector {
     explicitEnv: NodeJS.ProcessEnv | undefined,
   ): boolean {
     if (entry.sessionRevision !== this.sessionRevision) return false;
+    // In-app Google OAuth sign-in stays authoritative for the login session
+    // regardless of symlink/realpath command aliases (e.g. Homebrew or managed
+    // active symlinks) or alternate env vars in the terminal shell. Switching
+    // the configured Antigravity CLI path already calls `invalidate()`.
+    if (
+      entry.status.source === "sign_in"
+      || entry.sessionRevision === this.signInSessionRevision
+    ) {
+      return true;
+    }
     if (
       commandIdentity !== undefined
       && entry.commandIdentity !== undefined
       && entry.commandIdentity !== commandIdentity
     ) {
       return false;
-    }
-    // In-app Google OAuth sign-in stays authoritative for the login session
-    // regardless of alternate env vars present in the terminal shell.
-    if (
-      entry.status.source === "sign_in"
-      || entry.sessionRevision === this.signInSessionRevision
-    ) {
-      return true;
     }
     // Callers that omit `env` (such as the policy hook and settings snapshot)
     // read the session-cached result directly rather than evicting a shell-env
