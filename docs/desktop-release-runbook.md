@@ -279,8 +279,15 @@ retained for the protected npm job; failure prevents desktop packaging.
    authoritative Homebrew/Winget channels, and runs `pnpm lint`, including
    native typecheck, licensing, syntax and typed Oxlint, and the repository's
    correctness gates. There is no formatting pass.
-3. `macOS unit tests (lane N of 4)` runs the complete workspace suite split
-   with `pnpm test --shard=<lane>/4`. All lanes select Xcode with actool 26 and
+3. `macOS unit tests (lane N of 4)` runs the complete workspace suite using
+   `vitest.macos-ci.mts` and `--shard=<lane>/4`. Full macOS CI uses the same
+   config. It assigns files to the lightest lane in descending order of
+   estimated work, using timings from the first-attempt JSON artifacts in
+   [release #165](https://github.com/pwrdrvr/PwrAgent/actions/runs/45769459670)
+   and [release #166](https://github.com/pwrdrvr/PwrAgent/actions/runs/45895559438).
+   The cost table records median passing file times of at least five seconds.
+   Other files use fixed estimates by project, so additions and renames are
+   included automatically. All lanes select Xcode with actool 26 and
    set `PWRAGENT_REQUIRE_ACTOOL=1`, so the icon compile test cannot silently skip.
    Each lane uses the same completion check and targeted retry as macOS CI.
    A run that shuts down cleanly with up to 20 failed tests can retry those
