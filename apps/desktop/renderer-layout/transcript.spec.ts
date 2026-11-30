@@ -606,16 +606,29 @@ test("anchors a long active turn at turn start with a sticky header and clear ke
       const scroller = element.closest<HTMLElement>(".transcript-list__items")!;
       return element.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
     });
+  const settleDisclosureAnchor = () =>
+    page.evaluate(() =>
+      new Promise<void>((resolve) => {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => resolve());
+        });
+      }),
+    );
   const pinnedTop = await toggleTop();
   await commandToggle.click();
   await expect(page.locator(".transcript-command")).toHaveCount(0);
-  await expect.poll(async () => Math.abs((await toggleTop()) - pinnedTop)).toBeLessThanOrEqual(1);
+  await settleDisclosureAnchor();
+  expect(Math.abs((await toggleTop()) - pinnedTop)).toBeLessThanOrEqual(1);
   const closedTop = await toggleTop();
   await commandToggle.click();
   await expect(page.locator(".transcript-command")).toHaveCount(1);
-  await expect.poll(async () => Math.abs((await toggleTop()) - closedTop)).toBeLessThanOrEqual(1);
+  await settleDisclosureAnchor();
+  expect(Math.abs((await toggleTop()) - closedTop)).toBeLessThanOrEqual(1);
   await commandToggle.click();
   await expect(page.locator(".transcript-command")).toHaveCount(0);
+  // Wait for installDisclosureAnchor's rAF to finish for this cleanup collapse
+  // before scrolling for the keyboard Tab assertions below.
+  await settleDisclosureAnchor();
 
   // Real keyboard Tab from the pinned group toggle into an inner button scrolled
   // above the viewport clears the sticky header, and Shift+Tab back onto the
