@@ -376,8 +376,22 @@ it("accepts a skipped lane in the Desktop E2E gate only when the classifier or t
     env: { PATH: process.env.PATH, GITHUB_STEP_SUMMARY: "/dev/null" },
     encoding: "utf8",
   });
-  const run = runShell(cases.map((testCase, index) => `${runCase(testCase, " > /dev/null 2>&1")}\necho "${index} $code"`)
-    .join("\n"));
+  // Feed the matrix to one loop instead of parsing thousands of expanded shell
+  // programs. The real gate still runs once for every combination.
+  const rows = cases.map(({ e2eNeedsPlan, linux, a11y, requested, macos, full, macosNative, lanes, macosLanes }, index) =>
+    [index, e2eNeedsPlan, linux, a11y, requested, macos, full, macosNative, lanes ?? "UNSET", macosLanes ?? "UNSET"].join("|"));
+  const run = runShell([
+    "while IFS='|' read -r index E2E_NEEDS_PLAN linux A11Y_RESULT A11Y_REQUESTED MACOS_E2E_RESULT FULL_PLATFORMS MACOS_NATIVE lanes macosLanes; do",
+    '  LINUX_E2E_RESULT=skipped; LINUX_E2E_SELECTED_RESULT=skipped',
+    '  if [[ "$E2E_NEEDS_PLAN" == "false" ]]; then LINUX_E2E_RESULT="$linux"; else LINUX_E2E_SELECTED_RESULT="$linux"; fi',
+    '  if [[ "$lanes" == UNSET ]]; then unset E2E_LANES; else E2E_LANES="$lanes"; fi',
+    '  if [[ "$macosLanes" == UNSET ]]; then unset MACOS_E2E_LANES; else MACOS_E2E_LANES="$macosLanes"; fi',
+    '  code=0; gate < /dev/null > /dev/null 2>&1 || code=$?',
+    '  echo "$index $code"',
+    "done <<'PWRAGENT_CASES'",
+    ...rows,
+    "PWRAGENT_CASES",
+  ].join("\n"));
   expect(run.status, `${run.error ?? ""}${run.stderr}`).toBe(0);
   const statuses = new Map(run.stdout.trim().split("\n").map((line) => line.split(" ").map(Number)));
   expect(statuses.size, run.stdout.slice(-500)).toBe(cases.length);
