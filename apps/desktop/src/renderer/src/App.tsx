@@ -3847,6 +3847,7 @@ function DesktopAppShell(props: {
         if (skipped) return { message: ARCHIVE_UNDO_SUPERSEDED_MESSAGE, undone: responses.length > 0 };
         if (single) return { threadLink: {
           backend: single.backend, threadId: single.threadId, title: details.title ?? "Open thread",
+          ...(single.viewerMount ? { inThreadList: true } : {}),
           ...(single.federationTarget?.scope === "remote" ? { instanceId: single.federationTarget.instanceId } : {}),
         } };
       },

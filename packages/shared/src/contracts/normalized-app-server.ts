@@ -24,6 +24,7 @@ import type {
 } from "./federation";
 import type {
   PrSummary,
+  RemoteThreadPin,
   NavigationIdentity,
   NavigationDirectoryGitRevisions,
   NavigationDirectoryGitStatusUpdatedNotification,
@@ -1426,6 +1427,8 @@ export type ArchiveThreadRequest = {
   backend: AppServerBackendKind;
   threadId: ThreadIdentifier;
   federationTarget?: FederationTarget;
+  /** Viewer-local mount recovery for sidebar archives. Never sent to the owner. */
+  captureViewerMount?: true;
   /** Return after archival; cleanup completion arrives as thread/archiveCleanup/completed. */
   backgroundCleanup?: boolean;
   /** Group archive admission revalidates the exact persisted parent before mutation. */
@@ -1438,6 +1441,8 @@ export type ArchiveThreadResponse = {
   archivedAt: number;
   cleanup: ArchiveThreadCleanupResult[];
   cleanupPending?: boolean;
+  /** The viewer mount removed for this archive, if capture was requested. */
+  viewerMount?: RemoteThreadPin | null;
   /** The archived thread's title, as cleanup read it. A viewer cannot look
    * an archived thread up among its loaded rows. */
   threadTitle?: string;

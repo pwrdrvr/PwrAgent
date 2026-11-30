@@ -26,7 +26,7 @@ import type { AppNoticeToastNotice } from "../features/notifications/AppNoticeTo
 export type { ArchiveThreadNotice } from "./archive-cleanup-notice";
 import type { NavigationDiagnosticCause, NavigationRefreshCaller } from "../../../shared/navigation-diagnostic-cause";
 import type { CodexEnvironmentStartupFailure, LaunchpadCreationStatus } from "@pwragent/shared/contracts/agent";
-import type { NavigationAttentionScope, RemoteThreadPinPublication } from "@pwragent/shared/contracts/navigation";
+import type { NavigationAttentionScope, RemoteThreadPin, RemoteThreadPinPublication } from "@pwragent/shared/contracts/navigation";
 import { materializeObservableLaunchpad, LaunchpadSkillProfilePersistenceError, LaunchpadStartupCancelledError } from "./launchpad-creation-client";
 import { readNavigationQueryRange } from "./read-navigation-query-range";
 import { NavigationContextWindows } from "./navigation-context-windows";
@@ -286,6 +286,9 @@ export type ArchivedThreadRef = {
   remote: boolean;
   federationTarget?: FederationTarget;
   archivedAt?: number;
+  viewerMount?: RemoteThreadPin;
+  /** Retry the viewer mount alone once the owning instance has restored. */
+  ownerRestore?: RestoreThreadResponse;
 };
 
 export type PendingForkEnvironmentSetup = {
@@ -9851,6 +9854,7 @@ export function useThreadNavigation(
               // The operator selected identities, not parent relationships.
               // Group changes after confirmation cannot invalidate that list.
               ...(federationTarget ? { federationTarget } : {}),
+              ...(target.federation?.ref && federationTarget?.scope === "remote" ? { captureViewerMount: true } : {}),
             });
           } catch (error) {
             // No archive started, so no completion will ever claim the context.
@@ -9868,8 +9872,9 @@ export function useThreadNavigation(
             remote: federationTarget?.scope === "remote" || Boolean(target.federation),
             ...(federationTarget?.scope === "remote" ? { federationTarget } : {}),
             ...(response.archivedAt !== undefined ? { archivedAt: response.archivedAt } : {}),
+            ...(response.viewerMount ? { viewerMount: response.viewerMount } : {}),
           });
-          if (target.federation?.ref && removeRemoteThreadPinRequest) {
+          if (response.viewerMount === undefined && target.federation?.ref && removeRemoteThreadPinRequest) {
             // Archiving succeeds on the owner, but viewer-owned remote pins
             // are deliberately local state. Remove that cached mount too or
             // the next refresh resurrects the archived row from its snapshot.
@@ -9995,11 +10000,17 @@ export function useThreadNavigation(
         const key = federationTarget?.scope === "remote"
           ? federatedThreadIdentityKey({ backend, threadId, target: federationTarget })
           : buildThreadIdentityKey(backend, threadId);
+        let ownerRestore = thread.ownerRestore;
         try {
-          responses.push(await restoreThreadRequest({
+          ownerRestore ??= await restoreThreadRequest({
             backend, threadId, ...(federationTarget ? { federationTarget } : {}),
             ...(thread.archivedAt !== undefined ? { expectedArchivedAt: thread.archivedAt } : {}),
-          }));
+          });
+          if (thread.viewerMount) {
+            if (!desktopApi?.addRemoteThreadPin) throw new Error("The desktop bridge cannot restore the archived viewer mount.");
+            await desktopApi.addRemoteThreadPin({ ref: thread.viewerMount.ref, restoreArchivedMount: thread.viewerMount });
+          }
+          responses.push(ownerRestore);
           updateArchivedThreadKey(key, false);
           // The `thread/unarchived` event lifts this too; a backend that
           // does not send one would otherwise keep the row hidden.
@@ -10008,7 +10019,7 @@ export function useThreadNavigation(
           if (key === reopenKey) restoredSelection = key;
         } catch (error) {
           failures.push(error);
-          options?.onFailure?.(thread, error);
+          options?.onFailure?.(ownerRestore ? { ...thread, ownerRestore } : thread, error);
         }
       }
       try {

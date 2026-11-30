@@ -639,6 +639,9 @@ type AppServerOverlayStoreLike = OverlayStoreLike &
     | "readThreadGitWorkingStateCache"
     | "writeThreadGitWorkingStateCacheEntry"
     | "addRemoteThreadPin"
+    | "readRemoteThreadPin"
+    | "takeRemoteThreadPin"
+    | "restoreRemoteThreadPin"
     | "hasRemoteThreadPin"
     | "listPinnedThreadOverlayRanks"
     | "removeRemoteThreadPin"
@@ -1811,10 +1814,22 @@ class DesktopAppServerService {
       request.federationTarget
       && isRemoteFederationTarget(request.federationTarget)
     ) {
-      const { federationTarget, ...remoteRequest } = request;
-      return await getDesktopFederationRuntime()
+      const { federationTarget, captureViewerMount, ...remoteRequest } = request;
+      const ref = { backend: request.backend, threadId: request.threadId, target: federationTarget };
+      const store = captureViewerMount ? this.getOverlayStore() : undefined;
+      const original = await store?.readRemoteThreadPin(ref);
+      const response = await getDesktopFederationRuntime()
         .remoteBackend(federationTarget)
         .archiveThread(remoteRequest);
+      if (!store) return response;
+      if (!original?.mountToken) return { ...response, viewerMount: null };
+      const { mountToken, ...originalMount } = original;
+      const removed = await store.takeRemoteThreadPin(ref, mountToken);
+      if (removed) await this.publishRemovedRemoteThreadPin(ref, federationTarget.instanceId);
+      // The navigation projection can arrive at the same archive first and
+      // retire the original mount. A live replacement belongs to the viewer.
+      const viewerMount = removed ?? (await store.hasRemoteThreadPin({ ref }) ? null : originalMount);
+      return { ...response, viewerMount };
     }
     const backend = request.backend ?? "codex";
     await getDesktopFederationRuntime().ungroupRemoteChildrenOfArchivedThread({
@@ -8507,6 +8522,22 @@ class DesktopAppServerService {
     request: AddRemoteThreadPinRequest,
   ): Promise<AddRemoteThreadPinResponse> {
     const instanceId = validateRemoteThreadPinRef(request.ref);
+    if (request.restoreArchivedMount) {
+      const mount = request.restoreArchivedMount;
+      if (federatedThreadIdentityKey(mount.ref) !== federatedThreadIdentityKey(request.ref)) {
+        throw new Error("Archived viewer mount does not match the restored thread.");
+      }
+      const store = this.getOverlayStore();
+      if (await store.restoreRemoteThreadPin(mount)) {
+        await getDesktopBackendRegistry().publishLocalEvent({
+          backend: mount.ref.backend,
+          notification: { method: "navigation/remoteThreadPins/changed", params: {
+            instanceId, threadId: mount.ref.threadId, pinned: Boolean(mount.localPinnedRank), membershipChanged: true,
+          } },
+        });
+      }
+      return { pin: await store.readRemoteThreadPin(request.ref) ?? mount };
+    }
     const instanceLabel =
       request.instanceLabel
       ?? request.summary?.federation?.instanceLabel
@@ -8779,21 +8810,18 @@ class DesktopAppServerService {
       removed,
     });
 
-    if (removed) {
-      await getDesktopBackendRegistry().publishLocalEvent({
-        backend: request.ref.backend,
-        notification: {
-          method: "navigation/remoteThreadPins/changed",
-          params: {
-            instanceId,
-            threadId: request.ref.threadId,
-            pinned: false,
-          },
-        },
-      });
-    }
-
+    if (removed) await this.publishRemovedRemoteThreadPin(request.ref, instanceId);
     return { removed };
+  }
+
+  private async publishRemovedRemoteThreadPin(ref: FederatedThreadRef, instanceId: string): Promise<void> {
+    await getDesktopBackendRegistry().publishLocalEvent({
+      backend: ref.backend,
+      notification: {
+        method: "navigation/remoteThreadPins/changed",
+        params: { instanceId, threadId: ref.threadId, pinned: false },
+      },
+    });
   }
 
   /**

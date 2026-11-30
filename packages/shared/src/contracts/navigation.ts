@@ -3500,6 +3500,8 @@ export type AddRemoteThreadPinRequest = {
    *  can render before the next peer fetch. */
   summary?: NavigationThreadSummary;
   instanceLabel?: string;
+  /** Restore this archived viewer mount only when the row is still absent. */
+  restoreArchivedMount?: RemoteThreadPin;
 };
 
 export type AddRemoteThreadPinResponse = {
@@ -4266,6 +4268,8 @@ export type ThreadOverlayState = {
   threadSpendAlertPending?: ThreadSpendAlert;
   /** User-curated position in the pinned section. Undefined means unpinned. */
   pinnedRank?: string;
+  /** Owner-local revision of the last pin, settle, or snooze change. */
+  placementRevision?: string;
   /** Settled by the operator; cleared by Unsettle, a pin, archive, or any turn start. */
   settledAt?: number;
   /**

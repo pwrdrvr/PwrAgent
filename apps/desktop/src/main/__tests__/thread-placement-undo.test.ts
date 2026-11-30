@@ -95,3 +95,55 @@ it("keeps a newer viewer pin through delayed Settle and Undo cleanup", async () 
     writes,
   });
 });
+
+it("rejects an old Wake after another Snooze and Wake return to the same placement", async () => {
+  // Two owner processes can write the same profile. The receipt must notice their
+  // placement changes even when the pin, settle, and snooze fields are again empty.
+  const other = StateDb.open(db.raw.name);
+  try {
+    const intervening = new SqliteOverlayStore(other);
+    store.setThreadsSnoozed({ threads: [ref], snoozedUntil: 1_000, at: 10 });
+    const [firstWake] = store.setThreadsSnoozed({ threads: [ref], at: 20, captureUndo: true });
+    intervening.setThreadsSnoozed({ threads: [ref], snoozedUntil: 2_000, at: 30 });
+    intervening.setThreadsSnoozed({ threads: [ref], at: 40 });
+    expect(store.restoreThreadPlacements([firstWake!.undo!], 50)).toEqual([]);
+    expect((await store.getThreadOverlayState(ref))?.snoozedUntil).toBeUndefined();
+  } finally {
+    other.close();
+  }
+});
+
+it("restores only a missing archived viewer mount and mints a new mount identity", async () => {
+  const peer = { ...ref, target: { scope: "remote" as const, instanceId: "peer-a" } };
+  await store.addRemoteThreadPin({ ref: peer, instanceLabel: "Peer A" });
+  await store.setRemoteThreadLocalPin({ ref: peer, pinnedRank: "100" });
+  const original = (await store.readRemoteThreadPin(peer))!;
+  const removed = await store.takeRemoteThreadPin(peer, original.mountToken!);
+  expect(removed?.localPinnedRank).toBe("100");
+
+  const { writes } = await measureSqliteWrites(async () => {
+    expect(await store.restoreRemoteThreadPin(removed!)).toBe(true);
+    expect(await store.restoreRemoteThreadPin(removed!)).toBe(false);
+  });
+  expectSqliteWriteBudget({
+    scenario: "archive-undo-restore-viewer-mount",
+    note: "Restore one missing viewer mount in one commit, with zero writes if the viewer already mounted it again.",
+    writes,
+  });
+  expect(await store.readRemoteThreadPin(peer)).toMatchObject({ localPinnedRank: "100" });
+  expect((await store.readRemoteThreadPin(peer))?.mountToken).not.toBe(original.mountToken);
+  expect(await store.takeRemoteThreadPin(peer, original.mountToken!)).toBeUndefined();
+
+  await store.setRemoteThreadLocalPin({ ref: peer, pinnedRank: "200" });
+  expect(await store.restoreRemoteThreadPin(removed!)).toBe(false);
+  expect((await store.readRemoteThreadPin(peer))?.localPinnedRank).toBe("200");
+});
+
+it("allows an earlier receipt after Undo actually reverses the later placement", async () => {
+  store.setThreadsSnoozed({ threads: [ref], snoozedUntil: 1_000, at: 10 });
+  const [wake] = store.setThreadsSnoozed({ threads: [ref], at: 20, captureUndo: true });
+  const [settle] = store.setThreadsSettled({ threads: [ref], settled: true, at: 30, captureUndo: true });
+  expect(store.restoreThreadPlacements([settle!.undo!], 40)).toHaveLength(1);
+  expect(store.restoreThreadPlacements([wake!.undo!], 50)).toHaveLength(1);
+  expect((await store.getThreadOverlayState(ref))?.snoozedUntil).toBe(1_000);
+});

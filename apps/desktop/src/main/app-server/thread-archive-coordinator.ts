@@ -461,6 +461,7 @@ export class ThreadArchiveCoordinator {
   /** Counts cleanup intents queued, so a boundary persists new queued work. */
   private archiveCleanupIntentAdditions = 0;
 
+  private readonly archiveRestoreAdmissions = new PerKeyAsyncLock();
   private readonly threadArchiveOperations = new Map<string, Promise<ArchiveThreadResponse>>();
 
   private readonly archiveCleanupCompletions = new Map<string, { promise: Promise<ArchiveThreadResponse>; archivedAt: number }>();
@@ -1725,6 +1726,23 @@ export class ThreadArchiveCoordinator {
   async archiveThread(
     request: ArchiveThreadRequest & { preserveWorktrees?: boolean },
   ): Promise<ArchiveThreadResponse> {
+    const key = buildThreadIdentityKey(request.backend ?? "codex", request.threadId);
+    const { result } = await this.archiveRestoreAdmissions.run(key, async () => {
+      let accepted!: () => void;
+      const admission = new Promise<void>((resolve) => { accepted = resolve; });
+      const result = this.archiveThreadWithAdmission(request, accepted);
+      await Promise.race([admission, result]);
+      // Release the archive admission after the owner records the mutation.
+      // The result may still be waiting on cancellable workspace cleanup.
+      return { result };
+    });
+    return await result;
+  }
+
+  private async archiveThreadWithAdmission(
+    request: ArchiveThreadRequest & { preserveWorktrees?: boolean },
+    accepted: () => void,
+  ): Promise<ArchiveThreadResponse> {
     const requestedAt = Date.now();
     const logFields = { backend: request.backend ?? "codex", threadId: request.threadId, runtimeInstanceId: this.host().runtimeInstanceId, requestedAt };
     backendRegistryLog.info("thread archive requested", { ...logFields, backgroundCleanup: request.backgroundCleanup === true });
@@ -1738,12 +1756,19 @@ export class ThreadArchiveCoordinator {
     }
     const queued = this.archiveCleanupCompletions.get(key);
     if (queued && request.backgroundCleanup) {
+      accepted();
       return { backend: request.backend ?? "codex", threadId: request.threadId, archivedAt: queued.archivedAt, cleanup: [], cleanupPending: true };
     }
     const pending = this.threadArchiveOperations.get(key) ?? queued?.promise;
-    if (pending) return await pending;
+    if (pending) {
+      accepted();
+      return await pending;
+    }
     const operation = this.withThreadLifecycleMutation(request, async (finishMutation) =>
-      await this.archiveThreadWithoutLifecycleLock(request, undefined, finishMutation),
+      await this.archiveThreadWithoutLifecycleLock(request, undefined, (archived) => {
+        finishMutation(archived);
+        if (archived) accepted();
+      }),
       true,
     );
     this.threadArchiveOperations.set(key, operation);
@@ -2354,23 +2379,28 @@ export class ThreadArchiveCoordinator {
     }
   }
 
-  async restoreThread(
-    request: RestoreThreadRequest,
-  ): Promise<RestoreThreadResponse> {
-    return await this.withThreadLifecycleMutation(request, async () => await this.restoreThreadWithoutLifecycleLock(request));
+  async restoreThread(request: RestoreThreadRequest): Promise<RestoreThreadResponse> {
+    const backend = request.backend ?? "codex";
+    const key = buildThreadIdentityKey(backend, request.threadId);
+    return await this.archiveRestoreAdmissions.run(key, async () => {
+      // A stale Undo has no lifecycle side effects. Archive admission stays
+      // fenced from this read through the restore, including cleanup cancellation.
+      const expected = request.expectedArchivedAt;
+      if (expected !== undefined) {
+        const overlay = await this.context.stores.threads.getThreadOverlayState({ backend, threadId: request.threadId });
+        const archivedAt = overlay?.archiveTombstonedAt ?? overlay?.archiveRetentionStartedAt;
+        if ((archivedAt ?? -Infinity) > expected
+          || (overlay?.archiveRestoredAt ?? -Infinity) > expected
+          || (archivedAt === undefined && overlay?.archiveRestoredAt === expected)) {
+          throw new Error(ARCHIVE_UNDO_SUPERSEDED_MESSAGE);
+        }
+      }
+      return await this.withThreadLifecycleMutation(request, async () => await this.restoreThreadWithoutLifecycleLock(request));
+    });
   }
 
   private async restoreThreadWithoutLifecycleLock(request: RestoreThreadRequest): Promise<RestoreThreadResponse> {
     const backend = request.backend ?? "codex";
-    if (request.expectedArchivedAt !== undefined) {
-      const overlay = await this.context.stores.threads.getThreadOverlayState({ backend, threadId: request.threadId });
-      const archivedAt = overlay?.archiveTombstonedAt ?? overlay?.archiveRetentionStartedAt;
-      if ((archivedAt ?? -Infinity) > request.expectedArchivedAt
-        || (overlay?.archiveRestoredAt ?? -Infinity) > request.expectedArchivedAt
-        || (archivedAt === undefined && overlay?.archiveRestoredAt === request.expectedArchivedAt)) {
-        throw new Error(ARCHIVE_UNDO_SUPERSEDED_MESSAGE);
-      }
-    }
     if (backend === "claude") {
       const archivedThread = (await this.context.providers.claude.listThreads({ archived: true })).find((thread) => thread.id === request.threadId);
       if (!archivedThread) throw new Error("Archived Claude thread metadata was not found.");

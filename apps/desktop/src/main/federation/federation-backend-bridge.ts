@@ -1763,6 +1763,14 @@ export function registerFederationBackendHandlers(params: {
       ),
   );
   params.router.registerHandler(
+    FEDERATION_BACKEND_METHODS.undoArchiveThreadV1,
+    async (envelope) => {
+      const request = envelope.params as RestoreThreadRequest;
+      if (!Number.isFinite(request?.expectedArchivedAt)) throw new Error("Invalid archive Undo request.");
+      return await params.backend.restoreThread(request);
+    },
+  );
+  params.router.registerHandler(
     FEDERATION_BACKEND_METHODS.restoreThread,
     async (envelope) =>
       await params.backend.restoreThread(
@@ -2883,7 +2891,11 @@ export class FederationRemoteBackendClient implements FederationBackendOperation
     request: RestoreThreadRequest,
   ): Promise<RestoreThreadResponse> {
     return await this.rpc.request<RestoreThreadResponse>({
-      method: FEDERATION_BACKEND_METHODS.restoreThread,
+      // An older owner accepts ordinary restore but does not enforce the
+      // archive generation. Guarded Undo must never use that route.
+      method: request.expectedArchivedAt === undefined
+        ? FEDERATION_BACKEND_METHODS.restoreThread
+        : FEDERATION_BACKEND_METHODS.undoArchiveThreadV1,
       params: request,
     });
   }

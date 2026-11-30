@@ -41,6 +41,31 @@ import { FEDERATION_MAX_FRAME_BYTES } from "../federation/federation-transport";
 import { pageNormalizedReplay } from "../app-server/thread-replay-pagination";
 
 describe("federation backend bridge", () => {
+  it("never sends guarded Archive Undo through a peer's legacy restore", async () => {
+    const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
+    const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
+      sendEnvelope: (envelope) => { void router.routeEnvelope({ envelope, sourcePeerId: "viewer" }); } });
+    router.registerConnection({ peerId: "viewer", capabilities: ["turn_control"],
+      sendEnvelope: (envelope) => { rpc.receiveEnvelope(envelope); } });
+    const restoreThread = vi.fn(async () => ({ backend: "codex", threadId: "a", restoredAt: 20 }));
+    router.registerHandler(FEDERATION_BACKEND_METHODS.restoreThread, restoreThread);
+    const client = new FederationRemoteBackendClient(rpc);
+    const ref = { backend: "codex" as const, threadId: "a" };
+    await expect(client.restoreThread({ ...ref, expectedArchivedAt: 10 })).rejects.toThrow();
+    expect(restoreThread).not.toHaveBeenCalled();
+
+    const guarded = vi.fn(restoreThread);
+    const upgradedRouter = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
+    const upgradedRpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",
+      sendEnvelope: (envelope) => { void upgradedRouter.routeEnvelope({ envelope, sourcePeerId: "viewer" }); } });
+    upgradedRouter.registerConnection({ peerId: "viewer", capabilities: ["turn_control"],
+      sendEnvelope: (envelope) => { upgradedRpc.receiveEnvelope(envelope); } });
+    registerFederationBackendHandlers({ router: upgradedRouter, backend: { restoreThread: guarded } as unknown as FederationBackendOperations });
+    await expect(new FederationRemoteBackendClient(upgradedRpc).restoreThread({ ...ref, expectedArchivedAt: 10 }))
+      .resolves.toMatchObject({ restoredAt: 20 });
+    expect(guarded).toHaveBeenCalledExactlyOnceWith({ ...ref, expectedArchivedAt: 10 });
+  });
+
   it("validates and forwards one batch of placement Undo tokens to its owner", async () => {
     const router = new FederationRouter({ localInstanceId: "owner", methodCapabilities: FEDERATION_BACKEND_METHOD_CAPABILITIES });
     const rpc = new FederationRpcEndpoint({ localInstanceId: "viewer", remoteInstanceId: "owner",

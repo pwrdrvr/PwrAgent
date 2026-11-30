@@ -47,7 +47,7 @@ export function useThreadPlacementActions(
       const thread = entry?.thread;
       if (!thread) return undefined;
       return {
-        backend: thread.source, threadId: thread.id, title: thread.title,
+        backend: thread.source, threadId: thread.id, title: thread.title, inThreadList: true,
         ...(entry.federationTarget?.scope === "remote" ? { instanceId: entry.federationTarget.instanceId } : {}),
       };
     }
