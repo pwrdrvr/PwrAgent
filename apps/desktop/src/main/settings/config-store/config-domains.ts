@@ -292,7 +292,16 @@ export function normalizeConfigDomains(params: {
     experimental: config.experimental ?? {},
     messaging: config.messaging ?? {},
     federation: config.federation ?? {},
-    models: config.models ?? {},
+    models: {
+      ...(config.models ?? {}),
+      ...(config.models?.providerAutomationPolicies
+        ? {
+            providerAutomationPolicies: normalizeProviderAutomationPolicies(
+              config.models.providerAutomationPolicies,
+            ),
+          }
+        : {}),
+    },
     research: config.research ?? {},
     providers,
     applications: config.applications ?? {},

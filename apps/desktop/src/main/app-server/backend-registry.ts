@@ -11134,6 +11134,20 @@ export class DesktopBackendRegistry {
     queueIndex?: number,
   ): Promise<ThreadTurnQueueSubmissionResult> {
     assertOwnerExecutionPolicy(getOwnerHostServices().runtimePolicy, params);
+    if (
+      (params.origin === "automation" && !params.messageOrigin?.operatorApproved)
+      || params.boundedStart !== undefined
+      || params.factoryBuilderIsolation !== undefined
+    ) {
+      const callerOrigin =
+        params.boundedStart !== undefined || params.factoryBuilderIsolation !== undefined
+          ? "factory"
+          : "automation";
+      assertDesktopProviderAutomationAllowed({
+        provider: params.backend,
+        callerOrigin,
+      });
+    }
     await this.assertThreadCodexInferenceAvailable(params);
     await this.assertAgentMessageWithinThreadAccess(params);
     await this.threadModelSettings.assertRequestedThreadModelAvailable(params);
@@ -12273,6 +12287,12 @@ export class DesktopBackendRegistry {
     reviewAutoFixHandoff?: boolean;
   }): Promise<JoinedSubmissionResult> {
     this.assertThreadNotHandingOff(params.backend, params.threadId);
+    if (params.origin === "automation" && !params.messageOrigin?.operatorApproved) {
+      assertDesktopProviderAutomationAllowed({
+        provider: params.backend,
+        callerOrigin: "automation",
+      });
+    }
     const { origin = "manual", joinRunningTurn = false, reviewAutoFixHandoff = false, canAdmit, ...entry } = params;
     const join = joinRunningTurn && isSteerableAgentTraffic(entry.messageOrigin);
     const handoff = reviewAutoFixHandoff && Boolean(entry.messageOrigin?.reviewAutoFix);
@@ -23393,16 +23413,39 @@ export class DesktopBackendRegistry {
       }
       // A peer's paused project lets a to-do card's send through.
       if (options?.operatorApproved) messageOrigin.operatorApproved = true;
-      this.correspondenceStore.record({
-        id: correspondenceId,
-        source,
-        destination: { backend, threadId, ...(instanceId ? { instanceId } : {}) },
-        input,
-        createdAt: Date.now(),
-        state: "sending",
-        sourceTurnId: request.context.turnId ?? this.getActiveTurnForThread(source)?.turnId,
-        sourceItemId: request.context.callId,
-      });
+      let correspondenceRecorded = false;
+      const recordCorrespondence = (destinationTitle?: string): void => {
+        if (correspondenceRecorded) {
+          if (destinationTitle !== undefined) {
+            this.correspondenceStore.update(source, correspondenceId, {
+              state: "sending",
+              destination: {
+                backend,
+                threadId,
+                ...(instanceId ? { instanceId } : {}),
+                title: destinationTitle,
+              },
+            });
+          }
+          return;
+        }
+        correspondenceRecorded = true;
+        this.correspondenceStore.record({
+          id: correspondenceId,
+          source,
+          destination: {
+            backend,
+            threadId,
+            ...(instanceId ? { instanceId } : {}),
+            ...(destinationTitle ? { title: destinationTitle } : {}),
+          },
+          input,
+          createdAt: Date.now(),
+          state: "sending",
+          sourceTurnId: request.context.turnId ?? this.getActiveTurnForThread(source)?.turnId,
+          sourceItemId: request.context.callId,
+        });
+      };
       let targetTitle: string | undefined;
       let targetInstanceId: string | undefined;
       let turn: {
@@ -23454,18 +23497,59 @@ export class DesktopBackendRegistry {
           localResolutionError = error;
         }
       }
+      if (localThread && !options?.operatorApproved) {
+        const effectiveCallerOrigin = options?.callerOrigin ?? "agent";
+        const policy = evaluateDesktopProviderAutomationPolicy({
+          provider: backend,
+          callerOrigin: effectiveCallerOrigin,
+        });
+        if (policy.decision === "require_human_dispatch") {
+          const reason =
+            policy.reason
+            ?? formatProviderAutomationRestrictionReason({ provider: backend });
+          if (effectiveCallerOrigin !== "agent") {
+            backendRegistryLog.warn("blocked automated cross-thread message targeting restricted provider", {
+              backend,
+              callerOrigin: effectiveCallerOrigin,
+              sourceBackend: source.backend,
+              sourceThreadId: source.threadId,
+              targetThreadId: threadId,
+              reason,
+            });
+            return threadOrchestrationFailure(
+              PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+              reason,
+              { backend, threadId },
+            );
+          }
+          return await this.redirectThreadMessageToTodo({
+            operation: "send_message_to_thread",
+            source,
+            target: {
+              backend,
+              threadId,
+              ...(localThread.title ? { title: localThread.title } : {}),
+            },
+            prompt,
+            reason,
+          });
+        }
+      }
       if (options?.beforeDelivery && localThread) {
         await options.beforeDelivery();
       }
       const rememberedRemoteTurn =
         !localThread && includeRemote && this.federatedThreadMessageHandler
-        ? await this.federatedThreadMessageHandler({
-            ...remoteRequest,
-            ...(options?.beforeDelivery ? { beforeDelivery: options.beforeDelivery } : {}),
-            ...(instanceId
-              ? { instanceId }
-              : { resolutionMode: "remembered_only" as const }),
-          })
+        ? await (() => {
+            recordCorrespondence();
+            return this.federatedThreadMessageHandler!({
+              ...remoteRequest,
+              ...(options?.beforeDelivery ? { beforeDelivery: options.beforeDelivery } : {}),
+              ...(instanceId
+                ? { instanceId }
+                : { resolutionMode: "remembered_only" as const }),
+            });
+          })()
         : undefined;
       if (rememberedRemoteTurn) {
         turn = rememberedRemoteTurn;
@@ -23475,48 +23559,8 @@ export class DesktopBackendRegistry {
         throw new Error(`Thread not found: ${threadId}`);
       } else {
         if (localThread) {
-          if (!options?.operatorApproved) {
-            const effectiveCallerOrigin = options?.callerOrigin ?? "agent";
-            const policy = evaluateDesktopProviderAutomationPolicy({
-              provider: backend,
-              callerOrigin: effectiveCallerOrigin,
-            });
-            if (policy.decision === "require_human_dispatch") {
-              const reason =
-                policy.reason
-                ?? formatProviderAutomationRestrictionReason({ provider: backend });
-              if (effectiveCallerOrigin !== "agent") {
-                backendRegistryLog.warn("blocked automated cross-thread message targeting restricted provider", {
-                  backend,
-                  callerOrigin: effectiveCallerOrigin,
-                  sourceBackend: source.backend,
-                  sourceThreadId: source.threadId,
-                  targetThreadId: threadId,
-                  reason,
-                });
-                return threadOrchestrationFailure(
-                  PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
-                  reason,
-                  { backend, threadId },
-                );
-              }
-              return await this.redirectThreadMessageToTodo({
-                operation: "send_message_to_thread",
-                source,
-                target: {
-                  backend,
-                  threadId,
-                  ...(localThread.title ? { title: localThread.title } : {}),
-                },
-                prompt,
-                reason,
-              });
-            }
-          }
           // Publish lifecycle receipts with the resolved title from the outset.
-          this.correspondenceStore.update(source, correspondenceId, {
-            state: "sending", destination: { backend, threadId, title: localThread.title },
-          });
+          recordCorrespondence(localThread.title);
           if (request.args.replaceQueueEntryId) {
             turn = await this.replaceQueuedAgentMessage({
               backend,
@@ -23558,6 +23602,7 @@ export class DesktopBackendRegistry {
           }
           targetTitle = localThread.title;
         } else if (includeRemote && this.federatedThreadMessageHandler) {
+          recordCorrespondence();
           const discoveredRemoteTurn = await this.federatedThreadMessageHandler({
             ...remoteRequest,
             resolutionMode: "discover_only",
@@ -23650,6 +23695,9 @@ export class DesktopBackendRegistry {
         && error.code === PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE
         && !options?.operatorApproved
       ) {
+        this.correspondenceStore.update(source, correspondenceId, {
+          state: "cancelled",
+        });
         const effectiveCallerOrigin = options?.callerOrigin ?? "agent";
         if (effectiveCallerOrigin === "agent") {
           return await this.redirectThreadMessageToTodo({
@@ -23672,6 +23720,10 @@ export class DesktopBackendRegistry {
             reason: message,
           });
         }
+      } else {
+        this.correspondenceStore.update(source, correspondenceId, {
+          state: "failed",
+        });
       }
       return threadOrchestrationFailure(
         // A peer's paused project refuses through its startTurn error text.

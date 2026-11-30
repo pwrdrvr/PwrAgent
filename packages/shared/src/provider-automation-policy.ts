@@ -55,6 +55,9 @@ export type ProviderAutomationPolicyTable = Record<
   DesktopProviderAutomationPolicyEntry
 >;
 
+export const EMPTY_PROVIDER_AUTOMATION_POLICIES: Readonly<ProviderAutomationPolicyTable> =
+  Object.freeze({});
+
 export const PROVIDER_INVOCATION_CALLER_ORIGINS = [
   "operator",
   "federated_operator",
@@ -133,6 +136,25 @@ export function resolveFederatedCallerOrigin(
   if (messageOrigin.kind === "agent") return "federated_agent";
   if (messageOrigin.kind === "sub-agent") return "subagent";
   return "automation";
+}
+
+/**
+ * Classifies durable turn/steer requests arriving through Federation or local
+ * durable submission. When `messageOrigin` is omitted, automated scopes such as
+ * `"factory"` remain classified as automated so they cannot bypass local
+ * provider restrictions by leaving `messageOrigin` unset.
+ */
+export function resolveDurableFederationCallerOrigin(params: {
+  callerScope?: string;
+  messageOrigin?: AppServerThreadMessageOrigin;
+}): ProviderInvocationCallerOrigin {
+  if (params.messageOrigin) {
+    return resolveFederatedCallerOrigin(params.messageOrigin);
+  }
+  if (params.callerScope === "factory") {
+    return "factory";
+  }
+  return "federated_operator";
 }
 
 export function normalizeProviderAutomationAttestation(

@@ -2337,7 +2337,6 @@ export function desktopSettingsPatchToEdits(
             op: "setTableArray",
             path: ["models", "provider_automation_policies"],
             value: entries,
-            identityKey: "provider",
           }
         : {
             op: "deleteTableArray",

@@ -7,6 +7,8 @@ import { FederationRoleDeniedError } from "@pwragent/federation/federation-route
 import { appendFederationRefusalAudit } from "@pwragent/federation/federation-refusal-audit";
 import { containedFederationNotificationAllowed } from "@pwragent/federation/federation-backend-methods";
 import { FEDERATION_MEMBER_ROLE_DECLARE_METHOD, FEDERATION_PEER_ROLE_METHOD, FEDERATION_PEER_ROLE_CHANGED_METHOD } from "@pwragent/federation/federation-backend-methods";
+import { resolveDurableFederationCallerOrigin } from "@pwragent/shared/provider-automation-policy";
+import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import type { FederationPeerRole } from "@pwragent/shared/contracts/federation";
 import { applicationHost as app, getOwnerHostServices } from "../owner-host";
 import type { TerminalOutputSource } from "../terminal/terminal-output-reader";
@@ -1624,11 +1626,20 @@ export class DesktopFederationRuntime {
           if (!thread) throw new DurableTurnRequestError("request_destination_unavailable");
         },
         dispatch: async (request, scope) => {
-          const sourceInstanceId = (JSON.parse(scope) as string[])[1]!;
+          const parsedScope = JSON.parse(scope) as string[];
+          const sourceInstanceId = parsedScope[1]!;
+          const callerScope = parsedScope[2];
           const messageOrigin = authenticateMessageOrigin({
             messageOrigin: request.messageOrigin,
             sourceInstanceId,
             resolveSourceInstance: (instanceId) => this.resolveThreadMessageOriginInstance(instanceId),
+          });
+          assertDesktopProviderAutomationAllowed({
+            provider: request.backend,
+            callerOrigin: resolveDurableFederationCallerOrigin({
+              callerScope,
+              messageOrigin,
+            }),
           });
           const response = await backend.startTurn({
             ...request,
@@ -1641,8 +1652,18 @@ export class DesktopFederationRuntime {
         },
         isQueued: async (receipt) => getDesktopBackendRegistry().hasQueuedTurn(receipt),
         steer: async (request, scope) => {
-          const response = await backend.controlActiveTurn!({ ...request, operation: "steer" });
-          this.turnViewers.accepted((JSON.parse(scope) as string[])[1]!,
+          const parsedScope = JSON.parse(scope) as string[];
+          const sourceInstanceId = parsedScope[1]!;
+          const callerScope = parsedScope[2];
+          assertDesktopProviderAutomationAllowed({
+            provider: request.backend,
+            callerOrigin: resolveDurableFederationCallerOrigin({ callerScope }),
+          });
+          const response = await backend.controlActiveTurn!({
+            ...request,
+            operation: "steer",
+          });
+          this.turnViewers.accepted(sourceInstanceId,
             { backend: response.backend, threadId: response.threadId }, steerInputOutcome(response));
           return response;
         },
@@ -4848,13 +4869,28 @@ export class DesktopFederationRuntime {
     });
     router.registerHandler(THREAD_HANDOFF_METHODS.send, (envelope) =>
       this.threadHandoffService!.send(envelope.params as HandoffInstanceThreadRequest));
-    router.registerHandler(THREAD_HANDOFF_METHODS.import, (envelope) =>
-      this.threadHandoffService!.receive(envelope.sourceInstanceId, envelope.params as ImportInstanceThreadRequest));
+    router.registerHandler(THREAD_HANDOFF_METHODS.import, (envelope) => {
+      const params = envelope.params as ImportInstanceThreadRequest;
+      if (params?.automatedInitiator === true) {
+        assertDesktopProviderAutomationAllowed({
+          provider: "codex",
+          callerOrigin: "federated_agent",
+        });
+      }
+      return this.threadHandoffService!.receive(envelope.sourceInstanceId, params);
+    });
     router.registerHandler(THREAD_HANDOFF_METHODS.prepare, async (envelope) => {
+      const params = envelope.params as Parameters<ThreadInstanceHandoffService["prepare"]>[0];
+      if (params?.automatedInitiator === true) {
+        assertDesktopProviderAutomationAllowed({
+          provider: "codex",
+          callerOrigin: "federated_agent",
+        });
+      }
       if (!this.receiverPermissions().filePush) {
         throw new Error("Enable incoming files on the receiving machine before handing off a thread.");
       }
-      return await this.threadHandoffService!.prepare(envelope.params as Parameters<ThreadInstanceHandoffService["prepare"]>[0]);
+      return await this.threadHandoffService!.prepare(params);
     });
     const filePullReader = new FederationFilePullReader({
       permissions: () => this.receiverPermissions(),

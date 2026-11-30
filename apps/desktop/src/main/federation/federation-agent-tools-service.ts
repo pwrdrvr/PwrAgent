@@ -1,13 +1,7 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import {
-  PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
-  formatProviderAutomationRestrictionReason,
-} from "@pwragent/shared/provider-automation-policy";
-import {
-  evaluateDesktopProviderAutomationPolicy,
-  isProviderAutomationRestrictedError,
-} from "../settings/provider-automation-policy-service";
+import { PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE } from "@pwragent/shared/provider-automation-policy";
+import { isProviderAutomationRestrictedError } from "../settings/provider-automation-policy-service";
 import { hasFederationErrorCode } from "./federation-rpc";
 import type {
   AppServerThreadMessageOrigin,
@@ -218,19 +212,13 @@ export function createFederationAgentToolsHandler(
         return ok({ removed: true });
       }
       if (request.operation === "handoff_instance_thread") {
-        if (!options.operatorApproved) {
-          const policy = evaluateDesktopProviderAutomationPolicy({
-            provider: "codex",
-            callerOrigin: "federated_agent",
-          });
-          if (policy.decision === "require_human_dispatch") {
-            const reason =
-              policy.reason
-              ?? formatProviderAutomationRestrictionReason({ provider: "codex" });
-            return failure("forbidden", reason);
-          }
-        }
-        const result = await runtime().handoffInstanceThread(request.args, request.args.sourceInstanceId);
+        const result = await runtime().handoffInstanceThread(
+          {
+            ...request.args,
+            ...(!options.operatorApproved ? { automatedInitiator: true } : {}),
+          },
+          request.args.sourceInstanceId,
+        );
         const ref = {
           backend: "codex", threadId: result.threadId,
           ...(result.instanceId !== runtime().localFederationInstanceId() ? { instanceId: result.instanceId } : {}),

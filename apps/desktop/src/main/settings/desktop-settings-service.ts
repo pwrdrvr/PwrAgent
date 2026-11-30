@@ -1,6 +1,7 @@
 import { evaluateProviderAutomationPolicy } from "@pwragent/owner-core/provider-automation-policy";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import {
+  EMPTY_PROVIDER_AUTOMATION_POLICIES,
   normalizeProviderAutomationPolicies,
   type DesktopProviderAutomationStatus,
   type ProviderAutomationPolicyTable,
@@ -4069,8 +4070,9 @@ export class DesktopSettingsService {
 
   /** Saved `[[models.provider_automation_policies]]` entries, keyed by backend id. */
   resolveProviderAutomationPolicies(): ProviderAutomationPolicyTable {
-    return normalizeProviderAutomationPolicies(
-      this.readModelsConfig().providerAutomationPolicies,
+    return (
+      this.readModelsConfig().providerAutomationPolicies
+      ?? EMPTY_PROVIDER_AUTOMATION_POLICIES
     );
   }
 
