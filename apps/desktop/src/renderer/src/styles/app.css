@@ -65612,8 +65612,19 @@ button.usage-timeline__legend-item[aria-pressed="true"] { background: var(--bg-r
   margin-top: 6px;
 }
 
+.auto-compaction-rule__note {
+  margin: 0;
+  padding: 10px 18px 12px;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
 .auto-compaction-rule__add {
   padding: 12px 18px 14px;
+}
+
+.auto-compaction-rule__add:not(:first-child) {
   border-top: 1px solid var(--border-subtle);
 }
 

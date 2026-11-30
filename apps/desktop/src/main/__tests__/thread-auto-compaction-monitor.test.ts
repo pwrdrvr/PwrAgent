@@ -241,7 +241,7 @@ describe("ThreadAutoCompactionMonitor", () => {
     first.dispose();
 
     const off = fakeRegistry();
-    const second = start(off, [{ provider: "*", model: "gemini-*", enabled: false }]);
+    const second = start(off, [{ provider: "acp:antigravity", model: "gemini-*", enabled: false }]);
     off.fill(900_000);
     await second.idle();
     expect(off.registry.startAutoCompaction).not.toHaveBeenCalled();

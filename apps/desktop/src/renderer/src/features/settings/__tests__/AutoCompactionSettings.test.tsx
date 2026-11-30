@@ -1,5 +1,6 @@
 import "@testing-library/jest-dom/vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import fc from "fast-check";
 import { describe, expect, it, vi } from "vitest";
 import type { DesktopAutoCompactionRule } from "@pwragent/shared/auto-compaction";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
@@ -12,13 +13,31 @@ const antigravity = {
   launchpadOptions: { models: [{ id: "gemini-4-neon", label: "Gemini 4 Neon" }] },
 } as unknown as BackendSummary;
 
-function renderSection(saved: DesktopAutoCompactionRule[], backendId = "acp:antigravity") {
+const codex = {
+  kind: "codex",
+  label: "Codex",
+  available: true,
+  launchpadOptions: { models: [{ id: "gpt-5.4", label: "GPT-5.4" }] },
+} as unknown as BackendSummary;
+
+const claude = {
+  kind: "claude",
+  label: "Claude",
+  available: true,
+  launchpadOptions: { models: [{ id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6" }] },
+} as unknown as BackendSummary;
+
+function renderSection(
+  saved: DesktopAutoCompactionRule[],
+  backendId = "acp:antigravity",
+  backends: readonly BackendSummary[] = [antigravity, codex, claude],
+) {
   const onSave = vi.fn(async (_rules: DesktopAutoCompactionRule[]) => true);
   render(
     <AutoCompactionSettings
       backendId={backendId}
-      providerLabel={backendId === "codex" ? "Codex" : "Antigravity"}
-      backends={[antigravity]}
+      providerLabel={backendId === "codex" ? "Codex" : backendId === "claude" ? "Claude" : "Antigravity"}
+      backends={backends}
       saved={saved}
       saving={false}
       onSave={onSave}
@@ -28,11 +47,14 @@ function renderSection(saved: DesktopAutoCompactionRule[], backendId = "acp:anti
 }
 
 describe("AutoCompactionSettings", () => {
-  it("lists the Gemini default with its 512k budget and 410k trigger", () => {
+  it("lists the Gemini default on Antigravity with its 512k budget and 410k trigger", () => {
     renderSection([]);
     expect(screen.getByText("Gemini models")).toBeInTheDocument();
-    expect(screen.getByText("gemini-* · all providers · Default")).toBeInTheDocument();
+    expect(screen.getByText("gemini-* · this provider · Default")).toBeInTheDocument();
     expect(screen.getByText("512k budget · 80% · 410k")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Edit Gemini models auto-compaction" }));
+    expect(screen.queryByRole("button", { name: "Reset to default" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Remove rule" })).not.toBeInTheDocument();
   });
 
   it("saves an edit of the default as an override for this provider alone", async () => {
@@ -102,10 +124,16 @@ describe("AutoCompactionSettings", () => {
     expect(screen.queryByRole("button", { name: "Reset to default" })).not.toBeInTheDocument();
   });
 
-  it("explains that Codex waits for the turn to end and offers no steering choice", () => {
+  it("hides the Antigravity built-in default on other providers, such as Codex and Claude", () => {
     renderSection([], "codex");
+    expect(screen.queryByText("Gemini models")).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Add a rule" })).toBeInTheDocument();
+  });
+
+  it("explains that Codex waits for the turn to end and offers no steering choice", () => {
+    renderSection([{ provider: "codex", model: "gpt-5.4", enabled: true }], "codex");
     expect(screen.getByText(/PwrAgent compacts Codex threads between turns/u)).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: "Edit Gemini models auto-compaction" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit GPT-5.4 auto-compaction" }));
     expect(screen.queryByText("During a turn")).not.toBeInTheDocument();
   });
 
@@ -123,11 +151,46 @@ describe("AutoCompactionSettings", () => {
     expect(screen.getByRole("button", { name: "Add a rule" })).toBeInTheDocument();
   });
 
-  it("hides the every-provider rule a provider rule replaces", () => {
+  it("hides an every-provider rule a provider rule replaces and scopes built-in defaults to Antigravity", () => {
     const rules = autoCompactionRulesForProvider([
-      { provider: "acp:antigravity", model: "gemini-*", enabled: true, contextWindowTokens: 300_000 },
-    ], "acp:antigravity");
-    expect(rules.map((rule) => rule.provider)).toEqual(["acp:antigravity"]);
-    expect(autoCompactionRulesForProvider([], "acp:gemini").map((rule) => rule.model)).toEqual(["gemini-*"]);
+      { provider: "*", model: "gpt-*", enabled: true, contextWindowTokens: 512_000 },
+      { provider: "codex", model: "gpt-*", enabled: true, contextWindowTokens: 300_000 },
+    ], "codex");
+    expect(rules.map((rule) => rule.provider)).toEqual(["codex"]);
+    expect(autoCompactionRulesForProvider([], "acp:antigravity").map((rule) => rule.model)).toEqual(["gemini-*"]);
+    expect(autoCompactionRulesForProvider([], "codex")).toEqual([]);
+    expect(autoCompactionRulesForProvider([], "claude")).toEqual([]);
+    expect(autoCompactionRulesForProvider([], "acp:gemini")).toEqual([]);
+  });
+
+  it("shows only rules targeting the provider or all providers, without leaking another provider's default", () => {
+    const ruleArb: fc.Arbitrary<DesktopAutoCompactionRule> = fc.record({
+      provider: fc.constantFrom("*", "codex", "claude", "acp:antigravity", "acp:gemini"),
+      model: fc.constantFrom("*", "gemini-*", "gpt-*", "claude-*", "gpt-5.4", "gemini-4-neon"),
+      enabled: fc.boolean(),
+    });
+    const backends = ["codex", "claude", "acp:antigravity", "acp:gemini", "acp:opencode"] as const;
+    fc.assert(fc.property(
+      fc.array(ruleArb, { maxLength: 6 }),
+      (saved) => {
+        for (const backendId of backends) {
+          const visible = autoCompactionRulesForProvider(saved, backendId);
+          const ownModels = new Set(saved.filter((rule) => rule.provider === backendId).map((rule) => rule.model));
+          for (const model of ownModels) {
+            expect(visible.some((rule) => rule.provider === backendId && rule.model === model)).toBe(true);
+          }
+          for (const rule of visible) {
+            expect(rule.provider === backendId || rule.provider === "*").toBe(true);
+            if (rule.provider === "*") {
+              expect(ownModels.has(rule.model)).toBe(false);
+            }
+            if (rule.source === "builtin" || rule.overridesBuiltin) {
+              expect(rule.provider).toBe(backendId);
+              expect(backendId).toBe("acp:antigravity");
+            }
+          }
+        }
+      },
+    ), { numRuns: 5 });
   });
 });

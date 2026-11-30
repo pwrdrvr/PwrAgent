@@ -95,13 +95,13 @@ export const MAX_IDLE_COMPACTION_LEAD_MINUTES = 30;
 export const MIN_IDLE_COMPACTION_MIN_TOKENS = 1_000;
 
 /**
- * Gemini models: a 512k budget, compacting at 80% (409,600 tokens).
- * Antigravity reports a 1,048,576-token window for Gemini 4 Neon and has no
- * setting for when it compacts; answers degrade well before that.
+ * Gemini models on Antigravity: a 512k budget, compacting at 80% (409,600
+ * tokens). Antigravity reports a 1,048,576-token window for Gemini 4 Neon and
+ * has no setting for when it compacts; answers degrade well before that.
  */
 export const BUILTIN_AUTO_COMPACTION_RULES: readonly DesktopAutoCompactionRule[] = [
   {
-    provider: AUTO_COMPACTION_ALL,
+    provider: "acp:antigravity",
     model: "gemini-*",
     enabled: true,
     contextWindowTokens: 512_000,
