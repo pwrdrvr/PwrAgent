@@ -3,6 +3,8 @@ import { factoryWorkItemKey } from "@pwragent/shared/factory-work-item";
 import {
   buildProjectNeverMergeError, findHandsOffMatch, projectAllowsForgePolling, projectMergesPullRequest, type ProjectForgeAutomation,
 } from "@pwragent/shared/project-forge-automation";
+import { getMainLogger } from "../log";
+import { evaluateDesktopProviderAutomationPolicy } from "../settings/provider-automation-policy-service";
 import { getProjectForgeAutomationIndex } from "../app-server/project-forge-automation-index";
 import { assertMergeNotHeld } from "../app-server/thread-dependency-merge-hold";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
@@ -149,6 +151,21 @@ export function createOwnerFactoryLanding(options: Parameters<typeof createFacto
     const thread = { backend: "codex" as const, threadId: approval.target.threadId };
     const assertPolicy = (labels: string[]) => {
       if (!options.githubEnabled()) throw new Error("GitHub is disabled in this profile.");
+      if (standing) {
+        const providerPolicy = evaluateDesktopProviderAutomationPolicy({
+          provider: thread.backend,
+          callerOrigin: "factory",
+        });
+        if (providerPolicy.decision === "require_human_dispatch") {
+          getMainLogger("pwragent:factory-landing").warn("blocked automated factory landing targeting restricted provider", {
+            approvalId,
+            backend: thread.backend,
+            threadId: thread.threadId,
+            reason: providerPolicy.reason,
+          });
+          throw new Error(providerPolicy.reason ?? `${thread.backend} requires direct operator dispatch.`);
+        }
+      }
       standing?.checkForgePolicy();
       assertFactoryProjectAllowsQueue(selection.projectKey, thread.threadId, identity, labels, url);
     };

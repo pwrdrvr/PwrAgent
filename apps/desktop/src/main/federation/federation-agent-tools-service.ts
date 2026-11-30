@@ -1,5 +1,14 @@
 import { randomUUID } from "node:crypto";
 import path from "node:path";
+import {
+  PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+  formatProviderAutomationRestrictionReason,
+} from "@pwragent/shared/provider-automation-policy";
+import {
+  evaluateDesktopProviderAutomationPolicy,
+  isProviderAutomationRestrictedError,
+} from "../settings/provider-automation-policy-service";
+import { hasFederationErrorCode } from "./federation-rpc";
 import type {
   AppServerThreadMessageOrigin,
   AppServerTurnInputItem,
@@ -209,6 +218,18 @@ export function createFederationAgentToolsHandler(
         return ok({ removed: true });
       }
       if (request.operation === "handoff_instance_thread") {
+        if (!options.operatorApproved) {
+          const policy = evaluateDesktopProviderAutomationPolicy({
+            provider: "codex",
+            callerOrigin: "federated_agent",
+          });
+          if (policy.decision === "require_human_dispatch") {
+            const reason =
+              policy.reason
+              ?? formatProviderAutomationRestrictionReason({ provider: "codex" });
+            return failure("forbidden", reason);
+          }
+        }
         const result = await runtime().handoffInstanceThread(request.args, request.args.sourceInstanceId);
         const ref = {
           backend: "codex", threadId: result.threadId,
@@ -262,6 +283,17 @@ export function createFederationAgentToolsHandler(
         collectHostInfo,
       );
     } catch (error) {
+      if (
+        isProviderAutomationRestrictedError(error)
+        || hasFederationErrorCode(error, PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE)
+      ) {
+        const message = (error instanceof Error ? error.message : String(error))
+          .replace(/^provider_automation_restricted:\s*/, "");
+        return failure(
+          "forbidden",
+          `${message} Raise a start_thread to-do card so the operator can dispatch it directly, or select an unrestricted provider.`,
+        );
+      }
       return failure(
         classifyFederationToolError(error),
         error instanceof Error ? error.message : String(error),

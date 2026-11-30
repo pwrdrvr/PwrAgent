@@ -5,6 +5,7 @@ import type {
 import type { FederationCapability, FederationRemoteTarget } from "@pwragent/shared/contracts/federation";
 import { formatFederationPeerDisplayLabel } from "@pwragent/shared/contracts/federation";
 import { isThreadLockRefusal } from "@pwragent/shared/thread-lock";
+import { PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE } from "@pwragent/shared/provider-automation-policy";
 import {
   PwrAgentFederatedThreadMessageError,
 } from "../agent-tools/pwragent-thread-orchestration-agent-tools";
@@ -72,7 +73,13 @@ export function createFederatedThreadMessageHandler(
           `${error.message.replace(/\.$/, "")}; the message was not sent.`,
         );
       }
-      if (error instanceof PwrAgentFederatedThreadMessageError && error.code === "forbidden") {
+      if (
+        error instanceof PwrAgentFederatedThreadMessageError
+        && (
+          error.code === "forbidden"
+          || error.code === PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE
+        )
+      ) {
         throw error;
       }
       if (error instanceof PwrAgentFederatedThreadMessageError) {
@@ -267,28 +274,45 @@ async function sendToRemoteThread(
     throw new Error("Queued message replacement is unavailable on this instance.");
   }
   await request.beforeDelivery?.();
-  const turn = request.replaceQueueEntryId
-    ? await match.backend.replaceQueuedMessage!({
-        backend: request.backend,
-        threadId: request.threadId,
-        queueEntryId: request.replaceQueueEntryId,
-        input: request.input,
-        messageOrigin: request.messageOrigin,
-      })
-    : await match.backend.startTurn({
-        delivery: request.delivery,
-        backend: request.backend,
-        threadId: request.threadId,
-        input: request.input,
-        messageOrigin: request.messageOrigin,
-        executionMode: request.executionMode,
-        model: request.model,
-        reasoningEffort: request.reasoningEffort,
-        serviceTier: request.serviceTier,
-        fastMode: request.fastMode,
-        approvalPolicy: request.approvalPolicy,
-        sandbox: request.sandbox,
-      });
+  let turn: Awaited<ReturnType<FederationBackendOperations["startTurn"]>>;
+  try {
+    turn = request.replaceQueueEntryId
+      ? await match.backend.replaceQueuedMessage!({
+          backend: request.backend,
+          threadId: request.threadId,
+          queueEntryId: request.replaceQueueEntryId,
+          input: request.input,
+          messageOrigin: request.messageOrigin,
+        })
+      : await match.backend.startTurn({
+          delivery: request.delivery,
+          backend: request.backend,
+          threadId: request.threadId,
+          input: request.input,
+          messageOrigin: request.messageOrigin,
+          executionMode: request.executionMode,
+          model: request.model,
+          reasoningEffort: request.reasoningEffort,
+          serviceTier: request.serviceTier,
+          fastMode: request.fastMode,
+          approvalPolicy: request.approvalPolicy,
+          sandbox: request.sandbox,
+        });
+  } catch (error) {
+    if (hasFederationErrorCode(error, PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE)) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new PwrAgentFederatedThreadMessageError(
+        PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+        message.replace(/^provider_automation_restricted:\s*/, ""),
+        {
+          instanceId: match.peer.target.instanceId,
+          instanceLabel: match.peer.label,
+          title: match.thread.title,
+        },
+      );
+    }
+    throw error;
+  }
 
   return {
     backend: turn.backend,
@@ -349,6 +373,11 @@ async function controlRemoteThread(
       throw new PwrAgentFederatedThreadMessageError(
         controlled.error.code,
         controlled.error.message,
+        {
+          instanceId: match.peer.target.instanceId,
+          instanceLabel: match.peer.label,
+          title: match.thread.title,
+        },
       );
     }
     return {
@@ -372,6 +401,17 @@ async function controlRemoteThread(
       throw new PwrAgentFederatedThreadMessageError(
         "peer_unavailable",
         `Federation instance ${match.peer.label} became unavailable while attempting remote ${request.operation}: ${message}`,
+      );
+    }
+    if (hasFederationErrorCode(error, PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE)) {
+      throw new PwrAgentFederatedThreadMessageError(
+        PROVIDER_AUTOMATION_RESTRICTED_ERROR_CODE,
+        message.replace(/^provider_automation_restricted:\s*/, ""),
+        {
+          instanceId: match.peer.target.instanceId,
+          instanceLabel: match.peer.label,
+          title: match.thread.title,
+        },
       );
     }
     throw new PwrAgentFederatedThreadMessageError(

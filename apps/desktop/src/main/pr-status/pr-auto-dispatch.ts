@@ -139,6 +139,14 @@ export class PrAutoDispatchCoordinator {
         identity: { backend: AppServerBackendKind; threadId: string },
         pr: PrSummary,
       ) => string | undefined;
+      /**
+       * Optional per-provider automated invocation restriction check. Returns
+       * the human-readable refusal reason when PR auto-dispatch is blocked for
+       * `backend`, or undefined when allowed.
+       */
+      providerAutomationBlockedReason?: (
+        backend: AppServerBackendKind,
+      ) => string | undefined;
       refreshPendingPrs?: (
         pending: ThreadPrAutoDispatchPending[],
       ) => Promise<ReadonlySet<string>>;
@@ -188,6 +196,17 @@ export class PrAutoDispatchCoordinator {
         resolvedKinds,
         now: params.observedAt,
       });
+
+      const providerBlocked = this.options.providerAutomationBlockedReason?.(identity.backend);
+      if (providerBlocked) {
+        const record = await this.options.store
+          .getThreadPrAutoDispatchPending(identity);
+        if (record?.pending.prKey === prKey) {
+          await this.cancelForProject(identity, record.pending, params.observedAt, `Cancelled: ${providerBlocked}`);
+        }
+        outcomes.push({ threadKey, status: "disabled", error: providerBlocked });
+        continue;
+      }
 
       const handsOff = this.options.handsOff?.(identity, params.pr);
       if (handsOff) {
@@ -439,6 +458,11 @@ export class PrAutoDispatchCoordinator {
     if (!record || record.pending.fingerprint !== fingerprint) return;
     if (this.projectDisallows(identity, record.pending.eventKinds)) {
       await this.cancelForProject(identity, record.pending, this.now());
+      return;
+    }
+    const providerBlocked = this.options.providerAutomationBlockedReason?.(identity.backend);
+    if (providerBlocked) {
+      await this.cancelForProject(identity, record.pending, this.now(), `Cancelled: ${providerBlocked}`);
       return;
     }
 

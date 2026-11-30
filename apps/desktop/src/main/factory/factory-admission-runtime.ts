@@ -5,6 +5,7 @@ import { FACTORY_BUILDER_ISOLATION } from "@pwragent/shared/contracts/durable-tu
 import type { DesktopFederationRuntime } from "../federation/federation-runtime";
 import { matchesFactoryOrigin } from "./factory-repository";
 import type { DesktopResourceCheckoutService } from "../resource-checkouts/resource-checkout-service";
+import { assertDesktopProviderAutomationAllowed } from "../settings/provider-automation-policy-service";
 import { createFactoryAdmissionStorage } from "../storage/factory-admission-storage";
 import { createFactoryCheckout } from "./factory-checkout";
 import { localFactoryOwner, registeredFactoryProject } from "./factory-local-authority";
@@ -64,7 +65,13 @@ export function createOwnerFactoryAdmission(options: {
     },
     resource: (machineId) => checkouts.factoryCpuResource(machineId),
     ...checkout,
-    submit: (target, request) => federation.submitDurableTurnRequest(CALLER, request, currentTarget(target)),
+    submit: (target, request) => {
+      assertDesktopProviderAutomationAllowed({
+        provider: request.request.backend,
+        callerOrigin: "factory",
+      });
+      return federation.submitDurableTurnRequest(CALLER, request, currentTarget(target));
+    },
     receipt: (target, request) => federation.getDurableTurnRequest(CALLER, request, currentTarget(target)),
     stop: async (target, receipt) => {
       const backend = backendFor(currentTarget(target));

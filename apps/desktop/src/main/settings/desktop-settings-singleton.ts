@@ -179,6 +179,10 @@ export function getDesktopSettingsService(): DesktopSettingsService {
   return desktopSettingsService;
 }
 
+export function getExistingDesktopSettingsService(): DesktopSettingsService | undefined {
+  return desktopSettingsService;
+}
+
 export function resetDesktopSettingsServiceForTests(): void {
   disposeDesktopSettingsService();
 }

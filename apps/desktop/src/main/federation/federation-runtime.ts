@@ -8820,6 +8820,10 @@ function localBackendOperations(
       // A peer agent's message into a paused project here is refused, as a
       // local agent's is; a remote operator's composer is not.
       getDesktopBackendRegistry().assertProjectAcceptsThreadMessage(request);
+      getDesktopBackendRegistry().assertProviderAcceptsFederatedInvocation({
+        backend: request.backend,
+        messageOrigin: request.messageOrigin,
+      });
       const submitted = await getDesktopBackendRegistry().submitTurn({
         ...request,
         origin: "manual",
@@ -8842,6 +8846,10 @@ function localBackendOperations(
     },
     async replaceQueuedMessage(request) {
       getDesktopBackendRegistry().assertProjectAcceptsThreadMessage(request);
+      getDesktopBackendRegistry().assertProviderAcceptsFederatedInvocation({
+        backend: request.backend,
+        messageOrigin: request.messageOrigin,
+      });
       return getDesktopBackendRegistry().replaceQueuedAgentMessage(request);
     },
     async startReview(
@@ -9259,6 +9267,12 @@ function localBackendOperations(
         turnInputSource?: TurnInputSource;
       },
     ): Promise<MaterializeDirectoryLaunchpadResponse> {
+      if (request.launchpad?.backend) {
+        getDesktopBackendRegistry().assertProviderAcceptsFederatedInvocation({
+          backend: request.launchpad.backend,
+          messageOrigin: options?.messageOrigin,
+        });
+      }
       const response = await getDesktopBackendRegistry()
         .materializeDirectoryLaunchpad(request, options);
       try {

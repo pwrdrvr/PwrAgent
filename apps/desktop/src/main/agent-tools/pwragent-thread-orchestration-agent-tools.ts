@@ -135,8 +135,14 @@ export class PwrAgentFederatedThreadMessageError extends Error {
       | "stale_target"
       | "unsupported_backend"
       | "unsupported_capability"
-      | "project_paused",
+      | "project_paused"
+      | "provider_automation_restricted",
     message: string,
+    readonly targetMeta?: {
+      instanceId?: string;
+      instanceLabel?: string;
+      title?: string;
+    },
   ) {
     super(message);
     this.name = "PwrAgentFederatedThreadMessageError";
