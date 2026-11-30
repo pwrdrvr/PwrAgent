@@ -32,9 +32,7 @@ it("the original-export endpoint requires authenticated origin and all three neg
   const store = new FederationStore(db);
   store.upsertPeer({ peer: { id: "execution", label: "Synthetic", role: "client", status: "connected",
     capabilities: [...FEDERATION_CAPABILITIES], pinnedPublicKeyPem: "fixture" }, updatedAt: 1 });
-  const stop = new Error("Router ready");
   vi.mocked(getDesktopSettingsService).mockReturnValue({ readFederationConfig: () => ({}),
-    getOrCreateFederationNoiseStaticKeyPair: async () => { throw stop; },
   } as unknown as ReturnType<typeof getDesktopSettingsService>);
   const runtime = Object.assign(new DesktopFederationRuntime(), { localInstanceId: "provider", store: () => store,
     durableTurnRequestService: () => ({}), subscribeLocalBackendEvents: () => {} }) as unknown as {
@@ -47,7 +45,7 @@ it("the original-export endpoint requires authenticated origin and all three neg
     return { ok: true, data: { attachments: [] } };
   });
   try {
-    await expect(runtime.startAfterLeaseAcquired("disabled", {})).rejects.toBe(stop);
+    await runtime.startAfterLeaseAcquired("disabled", {});
     await fc.assert(fc.asyncProperty(fc.constantFrom("messaging_original_attachments_v1", "messaging_route", "thread_navigation", "none"),
       fc.boolean(), fc.constantFrom("full" as const, "contained" as const), async (missing, spoof, role) => {
         store.setPeerRole("execution", role, 2);
@@ -75,9 +73,7 @@ it("the actual desktop receiver denies every generated owner request from a cont
   store.upsertPeer({ peer: { id: "outpost", label: "Fixture", role: "client", status: "connected",
     capabilities: [...FEDERATION_CAPABILITIES], pinnedPublicKeyPem: "fixture" }, updatedAt: 1 });
   store.setPeerRole("outpost", "contained", 2);
-  const stop = new Error("Router constructed; no listener needed");
   vi.mocked(getDesktopSettingsService).mockReturnValue({ readFederationConfig: () => ({}),
-    getOrCreateFederationNoiseStaticKeyPair: async () => { throw stop; },
   } as unknown as ReturnType<typeof getDesktopSettingsService>);
   const runtime = Object.assign(new DesktopFederationRuntime(), { localInstanceId: "desktop", store: () => store,
     durableTurnRequestService: () => ({}), subscribeLocalBackendEvents: () => {} }) as unknown as {
@@ -85,7 +81,7 @@ it("the actual desktop receiver denies every generated owner request from a cont
       startAfterLeaseAcquired(mode: string, config: object): Promise<void>;
     };
   try {
-    await expect(runtime.startAfterLeaseAcquired("disabled", {})).rejects.toBe(stop);
+    await runtime.startAfterLeaseAcquired("disabled", {});
     const router = runtime.router!;
     expect(router).toBeDefined();
     router.registerConnection({ peerId: "outpost", capabilities: [...FEDERATION_CAPABILITIES], sendEnvelope: () => {} });
@@ -138,10 +134,8 @@ it.each([
   store.upsertPeer({ peer: { id: "outpost", label: "Fixture", role: "client", status: "connected",
     capabilities: [...FEDERATION_CAPABILITIES], pinnedPublicKeyPem: "fixture" }, updatedAt: 1 });
   store.setPeerRole("outpost", initialRole, 2);
-  const stop = new Error("Router ready");
   vi.mocked(getDesktopSettingsService).mockReturnValue({
     readFederationConfig: () => ({ allowFilePush: true, filePushDirectory: tempDir }),
-    getOrCreateFederationNoiseStaticKeyPair: async () => { throw stop; },
   } as unknown as ReturnType<typeof getDesktopSettingsService>);
   const instance = Object.assign(new DesktopFederationRuntime(), { localInstanceId: "desktop", store: () => store,
     durableTurnRequestService: () => ({}), subscribeLocalBackendEvents: () => {} }) as unknown as DesktopFederationRuntime;
@@ -153,7 +147,7 @@ it.each([
     return { allowed: operation.kind === "authorize" && operation.context.threadId === "own-thread" };
   });
   try {
-    await expect(runtime.startAfterLeaseAcquired("disabled", {})).rejects.toBe(stop);
+    await runtime.startAfterLeaseAcquired("disabled", {});
     const router = runtime.router!;
     router.registerConnection({ peerId: "outpost", capabilities: [...FEDERATION_CAPABILITIES], sendEnvelope: () => {} });
     const call = async <T,>(method: string, params: unknown): Promise<T> => {

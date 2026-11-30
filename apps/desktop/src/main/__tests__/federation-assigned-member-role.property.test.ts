@@ -78,9 +78,7 @@ function configure(memberRole: FederationPeerRole): void {
 async function member() {
   const store = new FederationStore(getAppStateDb());
   desktopFederationState.write("gatewayInstanceId", GATEWAY);
-  const stop = new Error("Router constructed; no listener needed");
   vi.mocked(getDesktopSettingsService).mockReturnValue({ readFederationConfig: () => ({}),
-    getOrCreateFederationNoiseStaticKeyPair: async () => { throw stop; },
   } as unknown as ReturnType<typeof getDesktopSettingsService>);
   const declared: unknown[] = [];
   let nextReply: FederationPeerRole = "full";
@@ -97,7 +95,7 @@ async function member() {
     assignedRoles: Map<string, FederationPeerRole>;
     startAfterLeaseAcquired(mode: string, config: object): Promise<void>;
     declareMemberRole(peerId: string, capabilities: readonly string[]): void };
-  await expect(runtime.startAfterLeaseAcquired("disabled", {})).rejects.toBe(stop);
+  await runtime.startAfterLeaseAcquired("disabled", {});
   // Startup ran without a gateway connection; the member is a client of GATEWAY.
   Object.assign(instance, { gatewayInstanceId: GATEWAY });
   const router = runtime.router!;

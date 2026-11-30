@@ -55,14 +55,12 @@ type RuntimeInternals = {
 
 /** A runtime with its real router and handlers, and no listener or lease. */
 async function runtime(localInstanceId: string, store: FederationStore): Promise<RuntimeInternals> {
-  const stop = new Error("Router constructed; the test owns the transport");
   vi.mocked(getDesktopSettingsService).mockReturnValue({ readFederationConfig: () => ({}),
-    getOrCreateFederationNoiseStaticKeyPair: async () => { throw stop; },
   } as unknown as ReturnType<typeof getDesktopSettingsService>);
   const instance = Object.assign(new DesktopFederationRuntime(), { localInstanceId, store: () => store,
     durableTurnRequestService: () => ({}), subscribeLocalBackendEvents: () => {},
     broadcastPeerDirectory: () => {}, publishPeerStatus: () => {} }) as unknown as RuntimeInternals;
-  await expect(instance.startAfterLeaseAcquired("disabled", {})).rejects.toBe(stop);
+  await instance.startAfterLeaseAcquired("disabled", {});
   return instance;
 }
 
