@@ -79,7 +79,9 @@ export function usePendingRequestControls({
     setPendingRequestBusy(true);
     setError(undefined);
     try {
-      const answerImageUploads = await buildImageUploads?.();
+      // Await only a real builder: an approval keeps calling the bridge in
+      // the same tick, so a fast rejection still lands on its own request.
+      const answerImageUploads = buildImageUploads ? await buildImageUploads() : undefined;
       await desktopApi.submitServerRequest({
         backend: thread.source,
         federationTarget: thread.federation?.ref.target ?? readRendererFederationTarget(),

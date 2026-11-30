@@ -14200,9 +14200,10 @@ command = "pnpm dev"
       expect(resolved.answers.choice).toEqual({ answers: ["Yes"] });
       expect(resolved.answers.scope?.answers).toEqual([
         "Look at this",
-        expect.stringMatching(/^Attached screenshot \(open the file to view it\):\n\/.+\.png$/u),
+        expect.stringMatching(/^Attached screenshot \(open the file to view it\):\n.+\.png$/u),
       ]);
       const ownedPath = resolved.answers.scope!.answers[1]!.split("\n")[1]!;
+      expect(path.isAbsolute(ownedPath)).toBe(true);
       expect(ownedPath).not.toBe(sourcePath);
       expect(ownedPath).toContain(path.join("state", "thread-assets"));
       await expect(readFile(ownedPath)).resolves.toEqual(await readFile(sourcePath));
