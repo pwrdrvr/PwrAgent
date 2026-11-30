@@ -4614,6 +4614,85 @@ describe("Composer", () => {
       },
     );
 
+    // A failed choice is the thread's, not the surface's that made it: both
+    // pickers return to the recorded environment, so both must say why, and
+    // only on that thread.
+    it.each(["Details", "the composer"] as const)(
+      "reports a choice that failed in %s on both surfaces, for its thread only",
+      async (chooser) => {
+        const message = "Selected environment is not available for this thread.";
+        let failSelection: () => void = () => undefined;
+        const setCodexThreadEnvironment = vi.fn(
+          () =>
+            new Promise<{ backend: "codex"; threadId: string }>((_resolve, reject) => {
+              failSelection = () => reject(new Error(message));
+            }),
+        );
+        const desktopApi = { setCodexThreadEnvironment };
+        const surfaces = (thread: NavigationThreadSummary) => (
+          <>
+            <Composer
+              backends={[backendSummary("codex")]}
+              desktopApi={desktopApi}
+              disabled={false}
+              skills={[]}
+              thread={thread}
+            />
+            <section aria-label="Details">
+              <EnvironmentSelectionStoreContext.Provider value={environmentSelections}>
+                <DetailsEnvironmentSection
+                  actionRuns={[]}
+                  desktopApi={desktopApi as unknown as DesktopApi}
+                  thread={thread}
+                />
+              </EnvironmentSelectionStoreContext.Provider>
+            </section>
+          </>
+        );
+        const details = (): HTMLElement => screen.getByRole("region", { name: "Details" });
+        const expectReported = (reported: boolean): void => {
+          if (reported) {
+            expect(screen.getByLabelText("Environment error")).toHaveTextContent(message);
+            expect(within(details()).getByRole("alert")).toHaveTextContent(message);
+          } else {
+            expect(screen.queryByLabelText("Environment error")).not.toBeInTheDocument();
+            expect(within(details()).queryByRole("alert")).not.toBeInTheDocument();
+          }
+        };
+        const thread1 = buildEnvironmentThread();
+        const { rerender } = render(surfaces(thread1));
+
+        if (chooser === "Details") {
+          fireEvent.click(within(details()).getByRole("combobox", { name: "Environment" }));
+          fireEvent.click(screen.getByRole("option", { name: /^PwrAgnt/ }));
+        } else {
+          chooseDropdownOption("Environment", "PwrAgnt");
+        }
+        expect(setCodexThreadEnvironment).toHaveBeenCalledTimes(1);
+        expectReported(false);
+
+        await act(async () => {
+          failSelection();
+          await Promise.resolve();
+          await Promise.resolve();
+        });
+        expect(environmentChip()).toHaveAccessibleName("Environment: No environment");
+        expectReported(true);
+
+        // Another thread shows neither; back on the failed one, both do.
+        rerender(surfaces({ ...buildEnvironmentThread(), id: "thread-2" }));
+        expectReported(false);
+        rerender(surfaces(thread1));
+        expectReported(true);
+
+        // Dismissing it in the composer acknowledges it for the thread.
+        fireEvent.click(
+          within(screen.getByLabelText("Environment error")).getByRole("button", { name: "Dismiss" }),
+        );
+        expectReported(false);
+      },
+    );
+
     it("keeps a thread's applied choice across a switch to another thread and back", async () => {
       const setCodexThreadEnvironment = vi.fn(async () => ({
         backend: "codex" as const,

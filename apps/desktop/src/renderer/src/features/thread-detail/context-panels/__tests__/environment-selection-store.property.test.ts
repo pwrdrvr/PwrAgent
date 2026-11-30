@@ -8,8 +8,10 @@ import { createEnvironmentSelectionStore } from "../environment-selection-store"
  * and Details › Thread › Environment both read and write. Commands are what
  * the window sees: the operator choosing on the shown thread, the call
  * returning or failing, the thread's runtime changing (its own choice's
- * event, late or early, or another window's), and the operator switching
- * threads. Every surface showing a thread settles its choice on render.
+ * event, late or early, or another window's), the operator switching
+ * threads, and the operator dismissing a failure (or running a command,
+ * which moves on from it). Every surface showing a thread settles its
+ * choice on render, and reports its latest choice's failure until then.
  */
 
 type ThreadId = "thread-1" | "thread-2";
@@ -34,7 +36,8 @@ type Command =
   | { kind: "return"; index: number }
   | { kind: "fail"; index: number }
   | { kind: "deliver"; index: number }
-  | { kind: "otherWindow"; threadId: ThreadId; environmentId: EnvironmentId };
+  | { kind: "otherWindow"; threadId: ThreadId; environmentId: EnvironmentId }
+  | { kind: "dismiss" };
 
 const threadIdArb = fc.constantFrom<ThreadId>("thread-1", "thread-2");
 const environmentIdArb = fc.constantFrom<EnvironmentId>("env-a", "env-b", undefined);
@@ -47,6 +50,7 @@ const commandArb: fc.Arbitrary<Command> = fc.oneof(
   fc.nat().map((index) => ({ kind: "deliver" as const, index })),
   fc.record({ threadId: threadIdArb, environmentId: environmentIdArb })
     .map((command) => ({ kind: "otherWindow" as const, ...command })),
+  fc.constant({ kind: "dismiss" as const }),
 );
 
 function run(commands: readonly Command[]): void {
@@ -55,6 +59,11 @@ function run(commands: readonly Command[]): void {
   const promised: Record<ThreadId, Promised> = {
     "thread-1": { status: "done" },
     "thread-2": { status: "done" },
+  };
+  /** The message each thread's surfaces report for its failed choice. */
+  const reported: Record<ThreadId, string | undefined> = {
+    "thread-1": undefined,
+    "thread-2": undefined,
   };
   const calls: Call[] = [];
   let shown: ThreadId = "thread-1";
@@ -84,6 +93,7 @@ function run(commands: readonly Command[]): void {
         };
         store.choose(selection);
         calls.push({ selection, eventDelivered: false });
+        reported[shown] = undefined;
         promised[shown] = { status: "calling", environmentId: command.environmentId };
         break;
       }
@@ -104,8 +114,12 @@ function run(commands: readonly Command[]): void {
         if (command.kind === "fail") {
           if (call.eventDelivered) break;
           call.outcome = "failed";
-          store.fail(call.selection);
-          if (latest(call)) promised[threadId] = { status: "done" };
+          const message = `call ${calls.indexOf(call)} failed`;
+          store.fail(call.selection, message);
+          if (latest(call)) {
+            promised[threadId] = { status: "done" };
+            reported[threadId] = message;
+          }
           break;
         }
         call.outcome = "returned";
@@ -121,6 +135,10 @@ function run(commands: readonly Command[]): void {
       }
       case "otherWindow":
         runtime[command.threadId] = command.environmentId;
+        break;
+      case "dismiss":
+        store.dismiss(thread(shown));
+        reported[shown] = undefined;
         break;
     }
 
@@ -143,6 +161,7 @@ function run(commands: readonly Command[]): void {
     } else {
       expect(choice).toMatchObject({ environmentId: runtime[shown], busy: false, pending: undefined });
     }
+    expect(store.failure(thread(shown))?.message).toBe(reported[shown]);
   }
 }
 
@@ -161,6 +180,18 @@ describe("the window's in-flight environment choices", () => {
       { kind: "return", index: 0 },
       { kind: "show", threadId: "thread-2" },
       { kind: "show", threadId: "thread-1" },
+    ]);
+  });
+
+  // Both surfaces read the failure from the thread, so it must outlive a
+  // switch away and back, and stay off the other thread.
+  it("reports a failed choice on its own thread only, across a switch", () => {
+    run([
+      { kind: "choose", environmentId: "env-b" },
+      { kind: "fail", index: 0 },
+      { kind: "show", threadId: "thread-2" },
+      { kind: "show", threadId: "thread-1" },
+      { kind: "dismiss" },
     ]);
   });
 
