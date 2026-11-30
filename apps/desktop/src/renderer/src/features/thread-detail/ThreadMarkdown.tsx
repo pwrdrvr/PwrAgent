@@ -79,6 +79,7 @@ import {
   parsePullRequestNumberHref,
   remarkPullRequestReferences,
 } from "./remark-pull-request-references";
+import { remarkBareAutolinkProseBoundary } from "./remark-bare-autolink-prose-boundary";
 import { remarkEmojiShortcodes, type RemarkEmojiShortcodesOptions } from "./remark-emoji-shortcodes";
 import { remarkTableProfile } from "./remark-table-profile";
 import { useDeferredEmojiShortcodeCatalog } from "../../lib/useEmojiShortcodeCatalog";
@@ -1139,6 +1140,8 @@ const MarkdownDocumentContent = memo(function MarkdownDocumentContent(props: {
     useDeferredEmojiShortcodeCatalog();
   const remarkPlugins = useMemo<Options["remarkPlugins"]>(() => [
     ...(props.mathRuntime?.remarkPlugins ?? []),
+    // First transformer: it may replace the parsed tree with a re-parse.
+    remarkBareAutolinkProseBoundary,
     remarkBreaks,
     [remarkGfm, { singleTilde: false }],
     remarkPullRequestReferences,

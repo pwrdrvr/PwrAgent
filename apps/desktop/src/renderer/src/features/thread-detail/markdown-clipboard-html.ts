@@ -14,6 +14,7 @@ import {
   repairNestedLanguageFences,
 } from "../../lib/markdown-fences";
 import { resolveMarkdownContainerDirection } from "./markdown-direction";
+import { remarkBareAutolinkProseBoundary } from "./remark-bare-autolink-prose-boundary";
 import {
   CLIPBOARD_TABLE_STYLE,
   clipboardTableCellStyle,
@@ -37,7 +38,11 @@ export function renderMarkdownToClipboardHtml(markdown: string): string {
       {
         components: CLIPBOARD_TABLE_COMPONENTS,
         // Match ThreadMarkdown: only double tildes mark strikethrough.
-        remarkPlugins: [remarkBreaks, [remarkGfm, { singleTilde: false }]],
+        remarkPlugins: [
+          remarkBareAutolinkProseBoundary,
+          remarkBreaks,
+          [remarkGfm, { singleTilde: false }],
+        ],
       },
       protectComposerHyphenListItems(repairNestedLanguageFences(markdown)),
     ),
