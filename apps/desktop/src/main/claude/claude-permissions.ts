@@ -5,6 +5,7 @@ import {
   type AppServerPendingRequestNotification,
   type ThreadExecutionMode,
 } from "@pwragent/shared/contracts/normalized-app-server";
+import { PWRAGENT_AUTO_APPROVED_SELF_GOVERNED_TOOLS } from "../agent-tools/pwragent-host-approved-tools";
 import { FORGE_PR_TOOL_OPERATIONS, FORGE_PR_WRITE_OPERATIONS } from "../pr-status/forge-pr-tool-contract";
 import { FORGE_READ_OPERATIONS } from "../pr-status/forge-tool-contract";
 import { formatConversationGrantLabel } from "../acp/acp-mcp-permission";
@@ -23,6 +24,14 @@ export const CLAUDE_MCP_GATEWAY_TOOL = `mcp__${PWRAGENT_TOOL_NAMESPACE}__call_mc
  * request and issue reads, and every write, merging included.
  */
 export const CLAUDE_FORGE_TOOLS: readonly string[] = [...FORGE_READ_OPERATIONS, ...FORGE_PR_TOOL_OPERATIONS]
+  .map(claudePwragentToolName);
+
+/**
+ * PwrAgent's routine self-governed current-thread and advisory tools, as
+ * Claude names them (to-dos, reviews, local resource checkouts, current-thread
+ * rename, and Agent memory). Matches ACP's `HOST_APPROVED_TOOLS`.
+ */
+export const CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS: readonly string[] = PWRAGENT_AUTO_APPROVED_SELF_GOVERNED_TOOLS
   .map(claudePwragentToolName);
 
 /** The forge tools that change the forge, as Claude names them, to their operations. */
@@ -60,7 +69,11 @@ function claudePwragentToolName(operation: string): string {
  */
 export function claudeAllowedTools(mcpServers: Options["mcpServers"]): string[] {
   return mcpServers && Object.hasOwn(mcpServers, PWRAGENT_TOOL_NAMESPACE)
-    ? [CLAUDE_MCP_GATEWAY_TOOL, ...CLAUDE_FORGE_TOOLS]
+    ? [
+        CLAUDE_MCP_GATEWAY_TOOL,
+        ...CLAUDE_FORGE_TOOLS,
+        ...CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
+      ]
     : [];
 }
 
