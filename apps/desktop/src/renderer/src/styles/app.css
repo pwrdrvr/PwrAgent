@@ -53324,6 +53324,273 @@ button.composer__subthread-source-parent:hover {
   color: var(--text-secondary);
 }
 
+/* Visible Project + [ Local | New worktree ] bar at the top of a new-thread
+   launchpad composer. Keeps checkout placement one click away while existing
+   threads retain the compact icon-only ComposerWhere control. */
+.composer__launchpad-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.composer__checkout-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 7px;
+  background: var(--bg-panel);
+}
+
+.composer__checkout-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 22px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.composer__checkout-option:hover:not(:disabled):not([aria-pressed="true"]):not(.is-active) {
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.composer__checkout-option[aria-pressed="true"],
+.composer__checkout-option.is-active {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+}
+
+.composer__checkout-option:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+.composer__checkout-option:disabled {
+  color: var(--text-muted);
+  cursor: default;
+}
+
+/* Day-1 empty launchpad hero shown above the composer when no projects are
+   registered yet. Intentional, compact, Tangerine Terminal tone. */
+.launchpad-empty-hero {
+  display: flex;
+  flex: 1 1 auto;
+  min-height: 0;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px 16px;
+}
+
+.launchpad-empty-hero__inner {
+  display: flex;
+  width: 100%;
+  max-width: 520px;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.launchpad-empty-hero__eyebrow {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.launchpad-empty-hero__title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: 24px;
+  font-weight: 650;
+  line-height: 1.2;
+}
+
+.launchpad-empty-hero__description {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 14px;
+  line-height: 1.45;
+}
+
+.launchpad-empty-hero__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.launchpad-empty-hero__button {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.launchpad-empty-hero__button--primary {
+  background: var(--accent-fill);
+  color: var(--button-text);
+}
+
+.launchpad-empty-hero__button--primary:hover:not(:disabled) {
+  background: var(--accent-fill-strong);
+}
+
+.launchpad-empty-hero__button--secondary {
+  border-color: var(--border-strong);
+  background: var(--bg-panel);
+  color: var(--text-primary);
+}
+
+.launchpad-empty-hero__button--secondary:hover:not(:disabled) {
+  background: var(--bg-panel-hover);
+}
+
+.launchpad-empty-hero__button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.launchpad-empty-hero__button:disabled {
+  border-color: var(--border-subtle);
+  background: var(--bg-panel);
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.launchpad-empty-hero__error {
+  margin: 2px 0 0;
+  color: var(--danger-text);
+  font-size: 12px;
+}
+
+/* Post-Thread-1 contextual CTA to start Thread 2 in an isolated Git worktree. */
+.second-thread-worktree-cta {
+  display: flex;
+  width: calc(100% - 32px);
+  max-width: var(--chat-column-max);
+  box-sizing: border-box;
+  margin: 0 auto 8px;
+  padding: 8px 12px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-panel);
+}
+
+.second-thread-worktree-cta__body {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 10px;
+}
+
+.second-thread-worktree-cta__icon {
+  flex: none;
+  color: var(--accent-bright);
+}
+
+.second-thread-worktree-cta__copy {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.second-thread-worktree-cta__title {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.second-thread-worktree-cta__detail {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.second-thread-worktree-cta__actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+}
+
+.second-thread-worktree-cta__button {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--accent-border);
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent-bright);
+  cursor: pointer;
+  font: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.second-thread-worktree-cta__button:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  background: var(--bg-panel-hover);
+}
+
+.second-thread-worktree-cta__button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+.second-thread-worktree-cta__dismiss {
+  display: inline-flex;
+  width: 26px;
+  height: 26px;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.second-thread-worktree-cta__dismiss:hover {
+  background: var(--surface-overlay-hover);
+  color: var(--text-primary);
+}
+
+.second-thread-worktree-cta__dismiss:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
 /* The environment, its command and ▶ as one split pill: the left half runs
    the selected command and carries its name, the chevron opens the menu of
    commands, environments and Edit environments. Without an environment only

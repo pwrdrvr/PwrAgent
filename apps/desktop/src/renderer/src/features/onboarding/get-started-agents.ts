@@ -55,7 +55,7 @@ export type CodexSignInState =
   | { kind: "error"; detail: string; url?: string };
 
 export function selectedCodexCandidate(snapshot: DesktopSettingsSnapshot | undefined) {
-  return snapshot?.models.codex.discovery.candidates.find(
+  return snapshot?.models?.codex?.discovery?.candidates?.find(
     (candidate) =>
       candidate.selected
       && candidate.executable

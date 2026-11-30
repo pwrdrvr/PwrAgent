@@ -6,6 +6,7 @@ import {
   type ReactElement,
 } from "react";
 import { NewThreadIcon } from "../../icons";
+import { NEW_SCRATCH_THREAD_LABEL } from "../../lib/scratch-workspace-labels";
 import { useHoverTransitionGrace } from "../../lib/useHoverTransitionGrace";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { FederationTargetMenuSection } from "./FederationTargetMenuSection";
@@ -181,7 +182,7 @@ export function NewThreadButton(props: NewThreadButtonProps): ReactElement {
                     void props.onCreateThreadWithoutDirectory?.();
                   }}
                 >
-                  New chat without a directory
+                  {NEW_SCRATCH_THREAD_LABEL}
                 </button>
               </>
             ) : (
@@ -194,7 +195,7 @@ export function NewThreadButton(props: NewThreadButtonProps): ReactElement {
                   void props.onCreateThread();
                 }}
               >
-                New chat without a directory
+                {NEW_SCRATCH_THREAD_LABEL}
               </button>
             )}
             {/* Order is load-bearing: every fixed action comes first, and

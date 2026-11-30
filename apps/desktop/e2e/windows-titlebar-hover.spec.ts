@@ -34,7 +34,7 @@ test("keeps a Windows title-bar flyout open while the pointer crosses into it", 
 
     const menu = app.window.getByRole("menu", { name: "New thread options" });
     const item = menu.getByRole("menuitem", {
-      name: "New chat without a directory",
+      name: "New scratch thread",
     });
     await expect(item).toBeVisible();
 

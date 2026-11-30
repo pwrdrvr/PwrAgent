@@ -312,12 +312,14 @@ function openRunSplitMenu(): HTMLElement {
 }
 
 /**
- * Opens the Where panel: on a new thread, project, checkout, machine and
- * environment; on a thread, its directories and handoffs.
+ * Opens the Where panel on an existing thread, or returns the visible launchpad
+ * workspace bar on a new-thread launchpad.
  */
 function openWherePanel(): HTMLElement {
   const existing = screen.queryByRole("dialog", { name: "Where this thread runs" });
   if (existing) return existing;
+  const launchpadBar = screen.queryByRole("group", { name: "New thread workspace" });
+  if (launchpadBar) return launchpadBar;
   fireEvent.click(screen.getByRole("button", { name: /^Where:/ }));
   return screen.getByRole("dialog", { name: "Where this thread runs" });
 }
@@ -8910,7 +8912,10 @@ describe("Composer", () => {
     expect(screen.getByLabelText(/^Service tier(?::|$)/)).toHaveValue("priority");
     expectLaunchpadEnvironment("Codex Environment");
     openWherePanel();
-    expect(screen.getByLabelText(/^Workspace mode(?::|$)/)).toHaveValue("worktree");
+    expect(screen.getByRole("group", { name: "Workspace mode" })).toHaveAttribute(
+      "data-value",
+      "worktree",
+    );
     expect(screen.getByLabelText(/^Base branch(?::|$)/)).toHaveValue(
       "feature/provider-memory",
     );
@@ -8932,7 +8937,10 @@ describe("Composer", () => {
     expect(modelSettingsPill()).toHaveAttribute("data-speed", "fast");
     expectLaunchpadEnvironment("Codex Environment");
     openWherePanel();
-    expect(screen.getByLabelText(/^Workspace mode(?::|$)/)).toHaveValue("worktree");
+    expect(screen.getByRole("group", { name: "Workspace mode" })).toHaveAttribute(
+      "data-value",
+      "worktree",
+    );
     expect(screen.getByLabelText(/^Base branch(?::|$)/)).toHaveValue(
       "feature/provider-memory",
     );
@@ -22917,14 +22925,16 @@ describe("Composer", () => {
     );
 
     openWherePanel();
-    const workspaceMode = screen.getByLabelText(/^Workspace mode(?::|$)/);
-    expect(workspaceMode).toBeEnabled();
-    expect(workspaceMode).toHaveValue("local");
-    fireEvent.click(workspaceMode);
-    expect(screen.getByRole("option", { name: "Local (main)" })).toBeInTheDocument();
-    expect(screen.getByRole("option", { name: "New worktree" })).toBeInTheDocument();
+    const workspaceMode = screen.getByRole("group", { name: "Workspace mode" });
+    expect(workspaceMode).toHaveAttribute("data-value", "local");
+    const localButton = within(workspaceMode).getByRole("button", { name: "Local (main)" });
+    const worktreeButton = within(workspaceMode).getByRole("button", { name: "New worktree" });
+    expect(localButton).toBeEnabled();
+    expect(localButton).toHaveAttribute("aria-pressed", "true");
+    expect(worktreeButton).toBeEnabled();
+    expect(worktreeButton).toHaveAttribute("aria-pressed", "false");
 
-    fireEvent.click(screen.getByRole("option", { name: "New worktree" }));
+    fireEvent.click(worktreeButton);
 
     await waitFor(() => {
       expect(onUpdateLaunchpad).toHaveBeenCalledWith(
@@ -22968,9 +22978,11 @@ describe("Composer", () => {
     );
 
     openWherePanel();
-    const workspaceMode = screen.getByLabelText(/^Workspace mode(?::|$)/);
-    expect(workspaceMode).toHaveValue("worktree");
-    expect(workspaceMode).toHaveTextContent("New worktree");
+    const workspaceMode = screen.getByRole("group", { name: "Workspace mode" });
+    expect(workspaceMode).toHaveAttribute("data-value", "worktree");
+    expect(
+      within(workspaceMode).getByRole("button", { name: "New worktree" }),
+    ).toHaveAttribute("aria-pressed", "true");
     expect(screen.getByLabelText(/^Base branch(?::|$)/)).toHaveValue("main");
   });
 
@@ -23011,7 +23023,10 @@ describe("Composer", () => {
     fireEvent.change(input, { target: { value: "/review" } });
     await clickButton("Start sub-thread");
     openWherePanel();
-    expect(screen.getByLabelText(/^Workspace mode(?::|$)/)).toHaveValue("worktree");
+    expect(screen.getByRole("group", { name: "Workspace mode" })).toHaveAttribute(
+      "data-value",
+      "worktree",
+    );
     expect(screen.getByRole("group", { name: "Review target" })).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
@@ -23030,8 +23045,11 @@ describe("Composer", () => {
       />
     );
 
-    expect(screen.getByLabelText(/^Workspace mode(?::|$)/)).toHaveValue("worktree");
-    expect(screen.getByLabelText(/^Workspace mode(?::|$)/)).toHaveTextContent("New worktree");
+    const workspaceMode = screen.getByRole("group", { name: "Workspace mode" });
+    expect(workspaceMode).toHaveAttribute("data-value", "worktree");
+    expect(
+      within(workspaceMode).getByRole("button", { name: "New worktree" }),
+    ).toHaveAttribute("aria-pressed", "true");
   });
 
   it("locks same-worktree sub-thread launchpads to the shared worktree", () => {
@@ -23065,11 +23083,15 @@ describe("Composer", () => {
     );
 
     openWherePanel();
-    const workspaceMode = screen.getByLabelText(/^Workspace mode(?::|$)/);
-    expect(workspaceMode).toBeDisabled();
-    expect(workspaceMode).toHaveValue("local");
-    expect(workspaceMode).toHaveTextContent("Same worktree");
-    expect(screen.queryByRole("option", { name: "New worktree" })).not.toBeInTheDocument();
+    const workspaceMode = screen.getByRole("group", { name: "Workspace mode" });
+    expect(workspaceMode).toHaveAttribute("data-value", "local");
+    const sameWorktreeButton = within(workspaceMode).getByRole("button", {
+      name: "Same worktree",
+    });
+    expect(sameWorktreeButton).toBeDisabled();
+    expect(
+      within(workspaceMode).queryByRole("button", { name: "New worktree" }),
+    ).not.toBeInTheDocument();
   });
 
   it("does not offer worktree launchpad mode for non-git directories", () => {
@@ -23103,12 +23125,14 @@ describe("Composer", () => {
     );
 
     openWherePanel();
-    const workspaceMode = screen.getByLabelText(/^Workspace mode(?::|$)/);
-    expect(workspaceMode).toBeDisabled();
-    expect(workspaceMode).toHaveValue("local");
-    expect(workspaceMode).toHaveTextContent("Local");
-    fireEvent.click(workspaceMode);
-    expect(screen.queryByRole("option", { name: "New worktree" })).not.toBeInTheDocument();
+    const workspaceMode = screen.getByRole("group", { name: "Workspace mode" });
+    expect(workspaceMode).toHaveAttribute("data-value", "local");
+    expect(
+      within(workspaceMode).getByRole("button", { name: "Local" }),
+    ).toHaveAttribute("aria-pressed", "true");
+    expect(
+      within(workspaceMode).getByRole("button", { name: "New worktree" }),
+    ).toBeDisabled();
   });
 
   it("keeps unpublished unborn repositories local and refreshes Git status on hover", async () => {
@@ -23153,19 +23177,20 @@ describe("Composer", () => {
     );
 
     openWherePanel();
-    const workspaceMode = screen.getByLabelText(/^Workspace mode(?::|$)/);
-    expect(workspaceMode).toBeDisabled();
-    expect(workspaceMode).toHaveValue("local");
-    expect(workspaceMode).toHaveTextContent("Local");
-    expect(workspaceMode).toHaveAttribute("aria-description", unavailableReason);
-    fireEvent.mouseEnter(workspaceMode.closest(".composer-dropdown")!);
+    const workspaceMode = screen.getByRole("group", { name: "Workspace mode" });
+    expect(workspaceMode).toHaveAttribute("data-value", "local");
+    const worktreeButton = within(workspaceMode).getByRole("button", {
+      name: "New worktree",
+    });
+    expect(worktreeButton).toBeDisabled();
+    expect(worktreeButton).toHaveAttribute("aria-description", unavailableReason);
+    fireEvent.mouseEnter(workspaceMode);
     expect(await screen.findByRole("tooltip")).toHaveTextContent(unavailableReason);
-    fireEvent.pointerEnter(workspaceMode.closest(".composer-dropdown")!);
+    fireEvent.pointerEnter(workspaceMode);
     expect(refreshDirectoryGitStatuses).toHaveBeenCalledExactlyOnceWith({
       directoryKeys: ["directory:/Users/fixture-user/pwrdrvr/UnbornRepo"],
       force: true,
     });
-    expect(screen.queryByRole("option", { name: "New worktree" })).not.toBeInTheDocument();
   });
 
   it("renders the worktree base branch menu as a branch chooser", () => {
@@ -23231,7 +23256,7 @@ describe("Composer", () => {
     const bounds = vi
       .spyOn(HTMLElement.prototype, "getBoundingClientRect")
       .mockImplementation(function getBoundingClientRect(this: HTMLElement) {
-        if (this.classList.contains("composer__setup")) {
+        if (this.classList.contains("composer__launchpad-bar")) {
           return rect(408, 996);
         }
         if (this.classList.contains("branch-picker__menu")) {
@@ -23240,44 +23265,47 @@ describe("Composer", () => {
         return rect(0, 0);
       });
 
-    render(
-      <Composer
-        backends={[backendSummary("codex")]}
-        directory={{
-          key: "directory:/Users/fixture-user/pwrdrvr/PwrAgent",
-          kind: "directory",
-          label: "PwrAgent",
-          path: "/Users/fixture-user/pwrdrvr/PwrAgent",
-          gitStatus: {
-            currentBranch: "main",
-            branches: ["main", "releases/1.0"],
-            syncState: "untracked",
-          },
-        }}
-        launchpad={{
-          directoryKey: "directory:/Users/fixture-user/pwrdrvr/PwrAgent",
-          directoryKind: "directory",
-          directoryLabel: "PwrAgent",
-          directoryPath: "/Users/fixture-user/pwrdrvr/PwrAgent",
-          backend: "codex",
-          executionMode: "default",
-          prompt: "",
-          workMode: "worktree",
-          branchName: "main",
-          createdAt: 1,
-          updatedAt: 1,
-        }}
-        skills={[]}
-      />
-    );
+    try {
+      render(
+        <Composer
+          backends={[backendSummary("codex")]}
+          directory={{
+            key: "directory:/Users/fixture-user/pwrdrvr/PwrAgent",
+            kind: "directory",
+            label: "PwrAgent",
+            path: "/Users/fixture-user/pwrdrvr/PwrAgent",
+            gitStatus: {
+              currentBranch: "main",
+              branches: ["main", "releases/1.0"],
+              syncState: "untracked",
+            },
+          }}
+          launchpad={{
+            directoryKey: "directory:/Users/fixture-user/pwrdrvr/PwrAgent",
+            directoryKind: "directory",
+            directoryLabel: "PwrAgent",
+            directoryPath: "/Users/fixture-user/pwrdrvr/PwrAgent",
+            backend: "codex",
+            executionMode: "default",
+            prompt: "",
+            workMode: "worktree",
+            branchName: "main",
+            createdAt: 1,
+            updatedAt: 1,
+          }}
+          skills={[]}
+        />
+      );
 
-    openWherePanel();
-    fireEvent.click(screen.getByLabelText(/^Base branch(?::|$)/));
+      openWherePanel();
+      fireEvent.click(screen.getByLabelText(/^Base branch(?::|$)/));
 
-    expect(screen.getByRole("listbox").parentElement).toHaveStyle({
-      transform: "translateX(220px)",
-    });
-    bounds.mockRestore();
+      expect(screen.getByRole("listbox").parentElement).toHaveStyle({
+        transform: "translateX(220px)",
+      });
+    } finally {
+      bounds.mockRestore();
+    }
   });
 
   it("shrinks the launchpad branch menu to fit a narrow settings row", () => {
@@ -23295,7 +23323,7 @@ describe("Composer", () => {
     const bounds = vi
       .spyOn(HTMLElement.prototype, "getBoundingClientRect")
       .mockImplementation(function getBoundingClientRect(this: HTMLElement) {
-        if (this.classList.contains("composer__setup")) {
+        if (this.classList.contains("composer__launchpad-bar")) {
           return rect(408, 708);
         }
         if (this.classList.contains("branch-picker__menu")) {
@@ -23304,46 +23332,49 @@ describe("Composer", () => {
         return rect(0, 0);
       });
 
-    render(
-      <Composer
-        backends={[backendSummary("codex")]}
-        directory={{
-          key: "directory:/Users/fixture-user/pwrdrvr/PwrAgent",
-          kind: "directory",
-          label: "PwrAgent",
-          path: "/Users/fixture-user/pwrdrvr/PwrAgent",
-          gitStatus: {
-            currentBranch: "main",
-            branches: ["main", "releases/1.0"],
-            syncState: "untracked",
-          },
-        }}
-        launchpad={{
-          directoryKey: "directory:/Users/fixture-user/pwrdrvr/PwrAgent",
-          directoryKind: "directory",
-          directoryLabel: "PwrAgent",
-          directoryPath: "/Users/fixture-user/pwrdrvr/PwrAgent",
-          backend: "codex",
-          executionMode: "default",
-          prompt: "",
-          workMode: "worktree",
-          branchName: "main",
-          createdAt: 1,
-          updatedAt: 1,
-        }}
-        skills={[]}
-      />
-    );
+    try {
+      render(
+        <Composer
+          backends={[backendSummary("codex")]}
+          directory={{
+            key: "directory:/Users/fixture-user/pwrdrvr/PwrAgent",
+            kind: "directory",
+            label: "PwrAgent",
+            path: "/Users/fixture-user/pwrdrvr/PwrAgent",
+            gitStatus: {
+              currentBranch: "main",
+              branches: ["main", "releases/1.0"],
+              syncState: "untracked",
+            },
+          }}
+          launchpad={{
+            directoryKey: "directory:/Users/fixture-user/pwrdrvr/PwrAgent",
+            directoryKind: "directory",
+            directoryLabel: "PwrAgent",
+            directoryPath: "/Users/fixture-user/pwrdrvr/PwrAgent",
+            backend: "codex",
+            executionMode: "default",
+            prompt: "",
+            workMode: "worktree",
+            branchName: "main",
+            createdAt: 1,
+            updatedAt: 1,
+          }}
+          skills={[]}
+        />
+      );
 
-    openWherePanel();
-    fireEvent.click(screen.getByLabelText(/^Base branch(?::|$)/));
+      openWherePanel();
+      fireEvent.click(screen.getByLabelText(/^Base branch(?::|$)/));
 
-    expect(screen.getByRole("listbox").parentElement).toHaveStyle({
-      maxWidth: "300px",
-      minWidth: "300px",
-      transform: "translateX(80px)",
-    });
-    bounds.mockRestore();
+      expect(screen.getByRole("listbox").parentElement).toHaveStyle({
+        maxWidth: "300px",
+        minWidth: "300px",
+        transform: "translateX(80px)",
+      });
+    } finally {
+      bounds.mockRestore();
+    }
   });
 
   it("shows a sticky toast when worktree branch status is unavailable", async () => {
@@ -23425,10 +23456,11 @@ describe("Composer", () => {
     );
 
     openWherePanel();
-    expect(screen.getByLabelText(/^Workspace mode(?::|$)/)).toHaveValue("local");
+    const workspaceMode = screen.getByRole("group", { name: "Workspace mode" });
+    expect(workspaceMode).toHaveAttribute("data-value", "local");
     expect(
-      screen.queryByRole("option", { name: "New worktree" }),
-    ).not.toBeInTheDocument();
+      within(workspaceMode).getByRole("button", { name: "New worktree" }),
+    ).toBeDisabled();
     await waitFor(() => {
       expect(onShowNotice).toHaveBeenCalledWith({
         autoDismiss: false,

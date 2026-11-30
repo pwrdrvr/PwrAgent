@@ -537,7 +537,7 @@ export class ThreadDirectoryService {
           parentThreadTitle: requestParentThreadTitle,
           registeredAt,
           ...mcpSeed,
-          updatedAt: Date.now(),
+          updatedAt: request.registeredAt ?? Date.now(),
         };
         return {
           launchpad: withEnvironmentOptions(
@@ -609,8 +609,8 @@ export class ThreadDirectoryService {
       parentThreadInstanceId: request.parentThreadInstanceId,
       parentThreadTitle: request.parentThreadTitle,
       ...mcpSeed,
-      createdAt: Date.now(),
-      updatedAt: Date.now(),
+      createdAt: request.registeredAt ?? Date.now(),
+      updatedAt: request.registeredAt ?? Date.now(),
     };
     return {
       launchpad: withEnvironmentOptions(

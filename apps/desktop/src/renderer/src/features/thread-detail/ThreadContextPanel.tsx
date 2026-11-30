@@ -144,6 +144,8 @@ type ThreadContextPanelProps = {
   launchpadConnections?: {
     content: ReactNode;
     landing: number;
+    /** Tab shown first when the launchpad rail opens before the operator switches. */
+    defaultTab?: "connections" | "providers";
     /** `keyboard` is true when the button was activated from the keyboard. */
     onShowOnLaunchpad: (keyboard: boolean) => void;
   };
@@ -355,7 +357,7 @@ export function ThreadContextPanel(props: ThreadContextPanelProps) {
   // The launchpad picks its own tab and never persists it: the stored tab
   // belongs to threads, and a launchpad visit should not reset it.
   const [launchpadTab, setLaunchpadTab] = useState<"connections" | "providers">(
-    "connections",
+    () => props.launchpadConnections?.defaultTab ?? "connections",
   );
   const connectionsLanding = props.launchpadConnections?.landing ?? 0;
   // The last move whose ring has played. Without it the tab would replay

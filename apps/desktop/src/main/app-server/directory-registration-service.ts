@@ -198,7 +198,7 @@ export async function resolveDirectoryRegistrationRoot(
 }
 
 export async function registerDirectoryFromDisk(
-  request: { path: string; preferredBackend?: AppServerBackendKind },
+  request: { path: string; preferredBackend?: AppServerBackendKind; registeredAt?: number },
   deps: DirectoryRegistrationDeps,
 ): Promise<RegisterDirectoryFromDiskResponse> {
   const resolved = await resolveDirectoryRegistrationRoot(request.path, deps);
@@ -235,7 +235,7 @@ export async function registerDirectoryFromDisk(
     directoryPath,
     currentBranch,
     preferredBackend: request.preferredBackend,
-    registeredAt: Date.now(),
+    registeredAt: request.registeredAt ?? Date.now(),
   });
 
   return {

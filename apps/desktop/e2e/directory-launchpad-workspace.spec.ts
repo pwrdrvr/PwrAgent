@@ -2,13 +2,13 @@ import { execFileSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { expect, test, type Locator, type Page } from "./fixtures/electron-test";
+import { expect, test } from "./fixtures/electron-test";
 import Database from "better-sqlite3";
 import { canonicalizeNavigationPath } from "@pwragent/shared/directory-navigation";
 import { launchElectronApp } from "./fixtures/electron-app";
 import { accessTrigger, chooseAccessStop } from "./fixtures/access-picker";
 import { mastheadAction } from "./fixtures/window-chrome";
-import { openLaunchpadWherePanel } from "./fixtures/launchpad-where";
+import { launchpadWorkspaceBar, openLaunchpadWherePanel } from "./fixtures/launchpad-where";
 import { chooseComposerWorkspaceAction } from "./fixtures/composer-row";
 
 // Navigation keys and stored directory paths are forward-slash canonical on
@@ -21,15 +21,6 @@ function navigationPath(value: string): string {
 }
 function directoryKeyFor(value: string): string {
   return `directory:${navigationPath(value)}`;
-}
-
-async function selectComposerOption(params: {
-  option: string | RegExp;
-  select: Locator;
-  window: Page;
-}) {
-  await params.select.click();
-  await params.window.getByRole("option", { name: params.option }).click();
 }
 
 async function createDirectoryLaunchpadFixture(): Promise<{
@@ -697,19 +688,17 @@ test("directory launchpad can switch from local checkout to a new worktree", asy
 
     await expectDirectoryLaunchpadHeader(app, "FixtureRepo");
 
-    const settings = app.window.getByLabel("New thread settings");
+    const workspaceBar = launchpadWorkspaceBar(app.window);
     await openLaunchpadWherePanel(app.window);
-    const workspaceMode = settings.getByLabel(/^Workspace mode(?::|$)/);
+    const workspaceMode = workspaceBar.getByLabel(/^Workspace mode(?::|$)/);
 
-    await expect(workspaceMode).toBeEnabled();
     await expect(workspaceMode).toHaveAttribute("data-value", "local");
-    await workspaceMode.click();
-    await expect(app.window.getByRole("option", { name: "New worktree" })).toHaveCount(1);
-
-    await app.window.getByRole("option", { name: "New worktree" }).click();
+    const newWorktreeButton = workspaceMode.getByRole("button", { name: "New worktree" });
+    await expect(newWorktreeButton).toBeEnabled();
+    await newWorktreeButton.click();
 
     await expect(workspaceMode).toHaveAttribute("data-value", "worktree");
-    await expect(settings.getByLabel(/^Base branch(?::|$)/)).toHaveAttribute("data-value", "main");
+    await expect(workspaceBar.getByLabel(/^Base branch(?::|$)/)).toHaveAttribute("data-value", "main");
   } finally {
     await app.close();
     await fixture.cleanup();
@@ -821,16 +810,15 @@ test("new-thread picker hydrates git status for a newly added directory", async 
 
     await expectDirectoryLaunchpadHeader(app, "PickedRepo");
 
-    const settings = app.window.getByLabel("New thread settings");
+    const workspaceBar = launchpadWorkspaceBar(app.window);
     await openLaunchpadWherePanel(app.window);
-    const workspaceMode = settings.getByLabel(/^Workspace mode(?::|$)/);
+    const workspaceMode = workspaceBar.getByLabel(/^Workspace mode(?::|$)/);
 
-    await expect(workspaceMode).toBeEnabled();
     await expect(workspaceMode).toContainText("Local (main)");
-    await workspaceMode.click();
-    await expect(app.window.getByRole("option", { name: "New worktree" })).toHaveCount(1);
-    await app.window.getByRole("option", { name: "New worktree" }).click();
-    await expect(settings.getByLabel(/^Base branch(?::|$)/)).toHaveAttribute("data-value", "main");
+    const newWorktreeButton = workspaceMode.getByRole("button", { name: "New worktree" });
+    await expect(newWorktreeButton).toBeEnabled();
+    await newWorktreeButton.click();
+    await expect(workspaceBar.getByLabel(/^Base branch(?::|$)/)).toHaveAttribute("data-value", "main");
   } finally {
     await app.close();
     await fixture.cleanup();
@@ -858,10 +846,9 @@ test("new-thread picker starts a newly added directory in local checkout by defa
 
     await expectDirectoryLaunchpadHeader(app, "PickedRepo");
 
-    const settings = app.window.getByLabel("New thread settings");
+    const workspaceBar = launchpadWorkspaceBar(app.window);
     await openLaunchpadWherePanel(app.window);
-    const workspaceMode = settings.getByLabel(/^Workspace mode(?::|$)/);
-    await expect(workspaceMode).toBeEnabled();
+    const workspaceMode = workspaceBar.getByLabel(/^Workspace mode(?::|$)/);
     await expect(workspaceMode).toHaveAttribute("data-value", "local");
     await expect(workspaceMode).toContainText("Local (main)");
 
@@ -1096,15 +1083,11 @@ test("directory launchpad keeps new worktree as the sticky default after startin
       .getByRole("button", { name: "Open new thread launchpad for FixtureRepo" })
       .click();
 
-    const settings = app.window.getByLabel("New thread settings");
+    const workspaceBar = launchpadWorkspaceBar(app.window);
     await openLaunchpadWherePanel(app.window);
-    const workspaceMode = settings.getByLabel(/^Workspace mode(?::|$)/);
+    const workspaceMode = workspaceBar.getByLabel(/^Workspace mode(?::|$)/);
 
-    await selectComposerOption({
-      select: workspaceMode,
-      window: app.window,
-      option: "New worktree",
-    });
+    await workspaceMode.getByRole("button", { name: "New worktree" }).click();
     await expect(workspaceMode).toHaveAttribute("data-value", "worktree");
 
     await app.window
@@ -1171,8 +1154,8 @@ test("directory launchpad keeps new worktree as the sticky default after startin
     await expectDirectoryLaunchpadHeader(app, "FixtureRepo");
 
     await openLaunchpadWherePanel(app.window);
-    await expect(settings.getByLabel(/^Workspace mode(?::|$)/)).toHaveAttribute("data-value", "worktree");
-    await expect(settings.getByLabel(/^Base branch(?::|$)/)).toHaveAttribute("data-value", "main");
+    await expect(workspaceBar.getByLabel(/^Workspace mode(?::|$)/)).toHaveAttribute("data-value", "worktree");
+    await expect(workspaceBar.getByLabel(/^Base branch(?::|$)/)).toHaveAttribute("data-value", "main");
   } finally {
     await app.close();
     await fixture.cleanup();
@@ -1267,13 +1250,9 @@ test("directory launchpad does not duplicate a materialized worktree thread unde
       .getByRole("button", { name: "Open new thread launchpad for FixtureRepo" })
       .click();
 
-    const settings = app.window.getByLabel("New thread settings");
+    const workspaceBar = launchpadWorkspaceBar(app.window);
     await openLaunchpadWherePanel(app.window);
-    await selectComposerOption({
-      select: settings.getByLabel(/^Workspace mode(?::|$)/),
-      window: app.window,
-      option: "New worktree",
-    });
+    await workspaceBar.getByRole("button", { name: "New worktree" }).click();
 
     await app.window
       .getByRole("textbox", { name: "New thread" })
@@ -1321,13 +1300,9 @@ test("directory launchpad keeps Tiptap Markdown focus and fenced-code formatting
     const composer = app.window.getByTestId("composer-tiptap-input");
     await expect(composer.locator("pre")).toBeVisible();
 
-    const settings = app.window.getByLabel("New thread settings");
+    const workspaceBar = launchpadWorkspaceBar(app.window);
     await openLaunchpadWherePanel(app.window);
-    await selectComposerOption({
-      select: settings.getByLabel(/^Workspace mode(?::|$)/),
-      window: app.window,
-      option: "New worktree",
-    });
+    await workspaceBar.getByRole("button", { name: "New worktree" }).click();
 
     await expect(composer.locator("pre")).toBeVisible();
     await expect(textbox).toBeFocused();
@@ -1360,19 +1335,17 @@ test("directory launchpad applies new worktree sticky defaults to stale empty dr
     await app.window
       .getByRole("button", { name: "Open new thread launchpad for FixtureRepo" })
       .click();
-    const settings = app.window.getByLabel("New thread settings");
+    const workspaceBar = launchpadWorkspaceBar(app.window);
     await openLaunchpadWherePanel(app.window);
-    await expect(settings.getByLabel(/^Workspace mode(?::|$)/)).toHaveAttribute("data-value", "local");
+    await expect(workspaceBar.getByLabel(/^Workspace mode(?::|$)/)).toHaveAttribute("data-value", "local");
 
     await app.window
       .getByRole("button", { name: "Open new thread launchpad for OtherRepo" })
       .click();
     await expectDirectoryLaunchpadHeader(app, "OtherRepo");
     await openLaunchpadWherePanel(app.window);
-    const otherWorkspaceMode = settings.getByLabel(/^Workspace mode(?::|$)/);
-    await otherWorkspaceMode.click();
-    await expect(app.window.getByRole("option", { name: "New worktree" })).toHaveCount(1);
-    await app.window.getByRole("option", { name: "New worktree" }).click();
+    const otherWorkspaceMode = workspaceBar.getByLabel(/^Workspace mode(?::|$)/);
+    await otherWorkspaceMode.getByRole("button", { name: "New worktree" }).click();
     await expect(otherWorkspaceMode).toHaveAttribute("data-value", "worktree");
 
     await app.window
@@ -1381,8 +1354,8 @@ test("directory launchpad applies new worktree sticky defaults to stale empty dr
     await expectDirectoryLaunchpadHeader(app, "FixtureRepo");
 
     await openLaunchpadWherePanel(app.window);
-    await expect(settings.getByLabel(/^Workspace mode(?::|$)/)).toHaveAttribute("data-value", "worktree");
-    await expect(settings.getByLabel(/^Base branch(?::|$)/)).toHaveAttribute("data-value", "main");
+    await expect(workspaceBar.getByLabel(/^Workspace mode(?::|$)/)).toHaveAttribute("data-value", "worktree");
+    await expect(workspaceBar.getByLabel(/^Base branch(?::|$)/)).toHaveAttribute("data-value", "main");
   } finally {
     await app.close();
     await fixture.cleanup();

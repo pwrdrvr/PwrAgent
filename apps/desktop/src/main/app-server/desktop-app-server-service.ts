@@ -2046,11 +2046,14 @@ class DesktopAppServerService {
   async getNavigationSnapshot(
     request: GetNavigationSnapshotRequest = {},
   ): Promise<NavigationSnapshot> {
-    const requestKey = request.federationTarget
-      && isRemoteFederationTarget(request.federationTarget)
+    const remoteTarget =
+      request.federationTarget && isRemoteFederationTarget(request.federationTarget)
+        ? request.federationTarget
+        : undefined;
+    const requestKey = remoteTarget
       ? getRemoteNavigationSnapshotCacheKey({
           ...request,
-          federationTarget: request.federationTarget,
+          federationTarget: remoteTarget,
         })
       : getNavigationSnapshotRequestKey(request);
     const pending = this.pendingNavigationSnapshots.get(requestKey);
@@ -2058,7 +2061,12 @@ class DesktopAppServerService {
       return await pending;
     }
 
-    const promise = this.readNavigationSnapshot(request).finally(() => {
+    const promise = (async () => {
+      if (!remoteTarget && this.onboardingProjectSeedPromise) {
+        await this.onboardingProjectSeedPromise;
+      }
+      return await this.readNavigationSnapshot(request);
+    })().finally(() => {
       if (this.pendingNavigationSnapshots.get(requestKey) === promise) {
         this.pendingNavigationSnapshots.delete(requestKey);
       }
@@ -2099,12 +2107,32 @@ class DesktopAppServerService {
   }
 
   private readonly remoteNavigationPageBaselines = new RemoteNavigationPageBaselines();
+  private onboardingProjectSeedPromise?: Promise<void>;
+
+  /**
+   * Register the startup onboarding-project seed promise so the first local
+   * navigation query sees projects checked in Get started before landing.
+   */
+  setOnboardingProjectSeedPromise(promise: Promise<unknown>): void {
+    const wrapped = promise.then(
+      () => undefined,
+      () => undefined,
+    ).finally(() => {
+      if (this.onboardingProjectSeedPromise === wrapped) {
+        this.onboardingProjectSeedPromise = undefined;
+      }
+    });
+    this.onboardingProjectSeedPromise = wrapped;
+  }
 
   private async readNavigationQueryPage(
     request: NavigationQueryRequest,
     rpcOptions?: { deadlineAt: number; signal: AbortSignal },
   ): Promise<NavigationQueryPage> {
     if (!request.federationTarget || !isRemoteFederationTarget(request.federationTarget)) {
+      if (this.onboardingProjectSeedPromise) {
+        await this.onboardingProjectSeedPromise;
+      }
       return this.readNavigationQueryPageOnce(request, rpcOptions);
     }
     // The viewer's additions ride in `remoteOwner` and do not count against

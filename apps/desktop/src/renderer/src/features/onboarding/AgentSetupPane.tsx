@@ -91,7 +91,7 @@ export function AgentSetupPane(props: {
 
 /** The Codex login this profile runs Codex with, as Settings → Codex picks it. */
 export function profileCodexLogin(snapshot: DesktopSettingsSnapshot | undefined): string {
-  const profiles = snapshot?.models.codex.profiles?.profiles ?? [];
+  const profiles = snapshot?.models?.codex?.profiles?.profiles ?? [];
   return (
     profiles.find((candidate) => candidate.selected)
     ?? profiles.find((candidate) => candidate.name === "")

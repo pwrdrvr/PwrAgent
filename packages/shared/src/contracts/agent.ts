@@ -1590,6 +1590,11 @@ export type RegisterDirectoryFromDiskRequest = {
    * defaults are otherwise loaded from the overlay store.
    */
   preferredBackend?: AppServerBackendKind;
+  /**
+   * Explicit registration timestamp (epoch ms). Used by onboarding project
+   * seeding to preserve newest-checked order when registering a batch.
+   */
+  registeredAt?: number;
 };
 
 /** Why a registration attempt failed — drives the inline error copy. */

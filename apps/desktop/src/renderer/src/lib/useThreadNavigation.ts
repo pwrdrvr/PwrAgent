@@ -28,6 +28,10 @@ import type { NavigationDiagnosticCause, NavigationRefreshCaller } from "../../.
 import type { CodexEnvironmentStartupFailure, LaunchpadCreationStatus } from "@pwragent/shared/contracts/agent";
 import type { NavigationAttentionScope, RemoteThreadPinPublication } from "@pwragent/shared/contracts/navigation";
 import { materializeObservableLaunchpad, LaunchpadSkillProfilePersistenceError, LaunchpadStartupCancelledError } from "./launchpad-creation-client";
+import {
+  formatDirectoryDisplayLabel,
+  SCRATCH_WORKSPACE_LABEL,
+} from "./scratch-workspace-labels";
 import { readNavigationQueryRange } from "./read-navigation-query-range";
 import { NavigationContextWindows } from "./navigation-context-windows";
 import { applyCheckoutHibernationUpdate } from "./navigation-thread-event";
@@ -304,7 +308,7 @@ export type CreatingThreadState = {
 };
 
 const ROOT_NEW_THREAD_WORKSPACE_LAUNCHPAD_KEY = "workspace:new-thread";
-const ROOT_NEW_THREAD_WORKSPACE_LABEL = "Workspaces";
+const ROOT_NEW_THREAD_WORKSPACE_LABEL = SCRATCH_WORKSPACE_LABEL;
 
 /** An owner's directory-less launchpad row, synthesized when it lists none. */
 function pickOwnerWorkspaceDirectory(
@@ -3369,6 +3373,8 @@ export function useThreadNavigation(
   setPinnedGroupCollapsed: (collapsed: boolean) => void;
   /** The owner index has settled on zero threads, so every thread lens would be empty. */
   threadLensesEmpty: boolean;
+  /** Total threads reported by the owner index once loaded. */
+  totalThreadCount?: number;
   directoryDisclosure: NavigationDirectoryDisclosure;
   /** Identity key of the card to highlight as the open composer's source. */
   composerSourceThreadKey?: string;
@@ -8187,11 +8193,16 @@ export function useThreadNavigation(
         (directory) => directory.kind === "workspace"
       );
       await openDirectoryLaunchpad(
-        workspaceDirectory ?? {
-          key: ROOT_NEW_THREAD_WORKSPACE_LAUNCHPAD_KEY,
-          kind: "workspace",
-          label: ROOT_NEW_THREAD_WORKSPACE_LABEL,
-        },
+        workspaceDirectory
+          ? {
+              ...workspaceDirectory,
+              label: formatDirectoryDisplayLabel(workspaceDirectory) ?? ROOT_NEW_THREAD_WORKSPACE_LABEL,
+            }
+          : {
+              key: ROOT_NEW_THREAD_WORKSPACE_LAUNCHPAD_KEY,
+              kind: "workspace",
+              label: ROOT_NEW_THREAD_WORKSPACE_LABEL,
+            },
         preferredBackend
       );
     },
@@ -9015,8 +9026,9 @@ export function useThreadNavigation(
       ) => void,
     ): Promise<void> => {
       if (!desktopApi?.materializeDirectoryLaunchpad) {
-        setLaunchpadError("Desktop bridge is missing materializeDirectoryLaunchpad().");
-        return;
+        const message = "Desktop bridge is missing materializeDirectoryLaunchpad().";
+        setLaunchpadError(message);
+        throw new Error(message);
       }
 
       const selectionAtStart = displaySelectionKeyRef.current;
@@ -9052,8 +9064,9 @@ export function useThreadNavigation(
         }
       }
       if (!launchpad) {
-        setLaunchpadError(`No launchpad found for ${directoryKey}.`);
-        return;
+        const message = `No launchpad found for ${directoryKey}.`;
+        setLaunchpadError(message);
+        throw new Error(message);
       }
 
       setLaunchpadError(undefined);
@@ -11526,6 +11539,7 @@ export function useThreadNavigation(
     pinnedGroupCollapsed,
     setPinnedGroupCollapsed,
     threadLensesEmpty,
+    totalThreadCount: ownerIndexPage?.counts.total,
     directoryDisclosure,
     composerSourceThreadKey,
     createThread,

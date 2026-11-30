@@ -3684,6 +3684,7 @@ vi.mock("../app-server/desktop-app-server-service", () => {
   const service = {
     archiveThread: appServerArchiveThreadMock,
     onPrStatusTransition: vi.fn(() => () => undefined),
+    setOnboardingProjectSeedPromise: vi.fn(),
     setThreadPin: appServerSetThreadPinMock,
     markThreadSeen: appServerMarkThreadSeenMock,
     setThreadParent: vi.fn(),

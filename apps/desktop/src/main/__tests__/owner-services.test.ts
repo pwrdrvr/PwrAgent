@@ -254,6 +254,61 @@ it("a live Experimental settings transition disables admissions and stops owned 
   } finally { stop.mockRestore(); }
 });
 
+it("waits for pending onboarding project seeding before serving local navigation reads", async () => {
+  const service = getDesktopAppServerService() as unknown as {
+    setOnboardingProjectSeedPromise(promise: Promise<unknown>): void;
+    getNavigationQueryPage(request: { lens: "projects"; limit: number }): Promise<unknown>;
+    readNavigationQueryPageOnce(request: { lens: "projects"; limit: number }): Promise<unknown>;
+    getNavigationSnapshot(): Promise<unknown>;
+    readNavigationSnapshot(): Promise<unknown>;
+  };
+  const order: string[] = [];
+  const seed = Promise.withResolvers<void>();
+  const readPageSpy = vi.spyOn(service, "readNavigationQueryPageOnce").mockImplementation(async () => {
+    order.push("read-page");
+    return {
+      lens: "projects",
+      rows: [],
+      counts: { total: 0, unread: 0, review: 0, pinned: 0, active: 0, activeRemote: 0 },
+      hasMore: false,
+      launchpadDefaults: { backend: "codex", executionMode: "default" },
+      fetchedAt: Date.now(),
+    };
+  });
+  const readSnapshotSpy = vi.spyOn(service, "readNavigationSnapshot").mockImplementation(async () => {
+    order.push("read-snapshot");
+    return {
+      backend: "all",
+      fetchedAt: Date.now(),
+      unchanged: false,
+      inboxThreadKeys: [],
+      threads: [],
+      directories: [],
+      launchpadDefaults: { backend: "codex", executionMode: "default" },
+    };
+  });
+
+  try {
+    service.setOnboardingProjectSeedPromise(seed.promise.then(() => {
+      order.push("seed-complete");
+    }));
+    const pagePromise = service.getNavigationQueryPage({ lens: "projects", limit: 20 });
+    const snapshotPromise = service.getNavigationSnapshot();
+    await Promise.resolve();
+    expect(order).toEqual([]);
+
+    seed.resolve();
+    await Promise.all([pagePromise, snapshotPromise]);
+    expect(order[0]).toBe("seed-complete");
+    expect(order).toContain("read-page");
+    expect(order).toContain("read-snapshot");
+  } finally {
+    seed.resolve();
+    readPageSpy.mockRestore();
+    readSnapshotSpy.mockRestore();
+  }
+});
+
 it("persists live automation prices published during the clean shutdown drain", async () => {
   const registry = getExistingDesktopBackendRegistry()
     ?? (await startOwnerServices(getOwnerHostServices(), { bootMode: "bootstrap", startedAt: 0 })).registry;

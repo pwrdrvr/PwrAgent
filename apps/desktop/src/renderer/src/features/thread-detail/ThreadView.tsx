@@ -191,6 +191,14 @@ import type {
   FederationProjectDirectory,
 } from "../chrome/useFederationProjectStates";
 import { ThreadWarnings } from "./ThreadWarnings";
+import { DayOneLaunchpadHero } from "./DayOneLaunchpadHero";
+import { SecondThreadWorktreePrompt } from "./SecondThreadWorktreePrompt";
+import { formatDirectoryDisplayLabel } from "../../lib/scratch-workspace-labels";
+import {
+  hasRegisteredProjectDirectory,
+  shouldShowDayOneEmptyHero,
+  shouldShowSecondThreadWorktreePrompt,
+} from "../onboarding/startup-landing";
 import { ThreadPlaceholderHeader } from "./ThreadPlaceholderHeader";
 import { ImageLightbox } from "./ImageLightbox";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
@@ -964,7 +972,14 @@ export type ThreadViewProps = {
    * stored choice, so a docked card set never flashes on the launchpad.
    */
   launchpadConnectionsDock?: LaunchpadConnectionsDock | "pending";
+  launchpadConnectionsDefaultTab?: "connections" | "providers";
   onLaunchpadConnectionsDockChange?: (dock: LaunchpadConnectionsDock) => void;
+  /** Total threads reported by the owner index once loaded. */
+  totalThreadCount?: number;
+  /** Opens a new-thread launchpad in `directory` pre-configured for a new worktree. */
+  onStartNewWorktreeThread?: (directory: NavigationDirectorySummary) => void | Promise<void>;
+  secondThreadWorktreePromptDismissed?: boolean;
+  onDismissSecondThreadWorktreePrompt?: () => void;
   sidebarHidden?: boolean;
   onToggleSidebar?: () => void;
   /**
@@ -1379,6 +1394,9 @@ export function ThreadView(props: ThreadViewProps) {
   const onToggleSidebar = props.onToggleSidebar ?? noop;
   // Transcript element the in-thread find bar (⌘F) searches + highlights.
   const transcriptPanelRef = useRef<HTMLElement>(null);
+  // Remember when the operator clicks "Try in a scratch thread" on the Day-1
+  // empty hero so the hero yields to the live composer.
+  const [scratchModeChosen, setScratchModeChosen] = useState(false);
 
   // Keep the selection reset in its original effect position. Setters from
   // the feature hooks are stable; the event callback reads them after commit.
@@ -3392,6 +3410,33 @@ export function ThreadView(props: ThreadViewProps) {
         </div>
       ) : composerLaunchpad ? (
         <Fragment key="launchpad">
+          {shouldShowDayOneEmptyHero({
+            launchpad: composerLaunchpad,
+            launchpadMaterializing,
+            isRemote: Boolean(props.activeFederationTarget),
+            hasRegisteredProjects: hasRegisteredProjectDirectory(props.directories ?? []),
+            scratchModeChosen,
+          }) ? (
+            <DayOneLaunchpadHero
+              pickingDirectory={props.pickingDirectory}
+              pickDirectoryError={props.pickDirectoryError}
+              onOpenProjectFolder={
+                props.onPickAndRegisterDirectory
+                  ? () => {
+                      props.onClearPickDirectoryError?.();
+                      props.onPickAndRegisterDirectory?.();
+                    }
+                  : undefined
+              }
+              onTryScratchThread={() => {
+                setScratchModeChosen(true);
+                window.requestAnimationFrame(() => {
+                  const composerEl = document.getElementById("thread-composer");
+                  composerEl?.focus();
+                });
+              }}
+            />
+          ) : null}
           {launchpadConnectionsDock === "launchpad" ? (
             <div
               ref={launchpadConnectionsRef}
@@ -3626,6 +3671,26 @@ export function ThreadView(props: ThreadViewProps) {
               editedFilesDock === "above" ? moveEditedFilesToSidebar : undefined
             }
           />
+
+          {shouldShowSecondThreadWorktreePrompt({
+            selectedThread,
+            selectedDirectory: props.selectedDirectory,
+            transcriptEntries: visibleTranscriptEntries,
+            activeTurnId: props.activeTurnId,
+            totalThreadCount: props.totalThreadCount,
+            isRemote: Boolean(props.activeFederationTarget),
+            dismissed: props.secondThreadWorktreePromptDismissed,
+          }) && props.selectedDirectory && props.onStartNewWorktreeThread ? (
+            <SecondThreadWorktreePrompt
+              projectLabel={props.selectedDirectory.label}
+              onStartNewWorktree={() => {
+                void props.onStartNewWorktreeThread?.(props.selectedDirectory!);
+              }}
+              onDismiss={() => {
+                props.onDismissSecondThreadWorktreePrompt?.();
+              }}
+            />
+          ) : null}
 
           {mcpInventoryRequest
             && (selectedThread?.source === "codex"
@@ -3867,6 +3932,7 @@ export function ThreadView(props: ThreadViewProps) {
                   ? {
                       content: launchpadConnectionTiles,
                       landing: connectionsLanding,
+                      defaultTab: props.launchpadConnectionsDefaultTab,
                       onShowOnLaunchpad: showConnectionsOnLaunchpad,
                     }
                   : undefined
@@ -4163,7 +4229,10 @@ function renderThreadViewHeader({
     <ThreadPlaceholderHeader
       {...headerChrome}
       backend={props.pendingThreadStart.launchpad.backend}
-      projectLabel={props.pendingThreadStart.directoryLabel}
+      projectLabel={formatDirectoryDisplayLabel({
+        kind: props.pendingThreadStart.launchpad.directoryKind,
+        label: props.pendingThreadStart.directoryLabel,
+      })}
       title={props.pendingThreadStart.title}
     />
   ) : pendingForkEnvironmentSetup ? (
@@ -4189,7 +4258,10 @@ function renderThreadViewHeader({
         launchpadHeaderModel,
         props.backends,
       )}
-      projectLabel={composerLaunchpad.directoryLabel}
+      projectLabel={formatDirectoryDisplayLabel({
+        kind: composerLaunchpad.directoryKind,
+        label: composerLaunchpad.directoryLabel,
+      })}
       // The composer's source row names the parent; the breadcrumb only says
       // what is being made.
       title={composerLaunchpad.parentThreadId ? "New sub-thread" : "New thread"}
@@ -4201,7 +4273,7 @@ function renderThreadViewHeader({
       hasApprovalRequest={Boolean(props.pendingRequest)}
       machine={props.threadMachine}
       projectLabel={
-        headerDirectory?.label
+        formatDirectoryDisplayLabel(headerDirectory)
         // Navigation rows already carry the primary project name. Keep it
         // visible while selected detail or its directory summary is loading,
         // including remote projects with no local directory counterpart.

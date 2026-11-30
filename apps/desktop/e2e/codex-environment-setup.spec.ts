@@ -13,7 +13,7 @@ import {
   expectNoComposerEnvironment,
   runComposerCommand,
 } from "./fixtures/composer-row";
-import { openLaunchpadWherePanel } from "./fixtures/launchpad-where";
+import { launchpadWorkspaceBar, openLaunchpadWherePanel } from "./fixtures/launchpad-where";
 
 const POSIX_SETUP_COMMAND = "printf setup-output && sleep 2";
 const WINDOWS_SETUP_COMMAND = "Write-Output setup-output; Start-Sleep -Seconds 2";
@@ -707,12 +707,12 @@ test("directory launchpad keeps selected environment controls after restart", as
       .getByRole("button", { name: "Open new thread launchpad for FixtureRepo" })
       .click();
 
-    const settings = secondApp.window.getByLabel("New thread settings");
+    const workspaceBar = launchpadWorkspaceBar(secondApp.window);
     await expect(
       secondApp.window.getByRole("textbox", { name: "New thread" }),
     ).toBeVisible();
     await openLaunchpadWherePanel(secondApp.window);
-    await expect(settings.getByLabel(/^Workspace mode(?::|$)/)).toHaveAttribute(
+    await expect(workspaceBar.getByLabel(/^Workspace mode(?::|$)/)).toHaveAttribute(
       "data-value",
       "worktree",
     );
