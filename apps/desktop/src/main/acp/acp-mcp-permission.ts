@@ -457,7 +457,7 @@ function inspectFlattenedMcpPermission(params: {
   };
 }
 
-function readReportedMcpToolName(toolCall: Record<string, unknown>): string | undefined {
+export function readReportedMcpToolName(toolCall: Record<string, unknown>): string | undefined {
   const direct = readString(toolCall, "name");
   if (direct !== undefined) {
     return /^mcp_[A-Za-z0-9_.-]+$/u.test(direct) ? direct : undefined;

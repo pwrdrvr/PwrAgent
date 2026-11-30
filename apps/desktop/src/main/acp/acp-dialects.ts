@@ -64,6 +64,7 @@ export type AcpDialectTaskUpdate = {
 
 export interface AcpDialect {
   readonly id: string;
+  readonly plainHttpMcp?: boolean;
   readonly vendorRequestMethods?: readonly string[];
   readonly vendorNotificationMethods?: readonly string[];
   supportsSystemPromptAppend?(rawCapabilities: Record<string, unknown> | undefined): boolean;
@@ -225,6 +226,7 @@ export const GROK_ACP_DIALECT: AcpDialect = {
 
 export const ANTIGRAVITY_ACP_DIALECT: AcpDialect = {
   id: "antigravity",
+  plainHttpMcp: true,
   supportsSystemPromptAppend(rawCapabilities) {
     const antigravity = asRecord(asRecord(rawCapabilities?._meta)?.antigravity);
     return asRecord(antigravity?.systemPrompt)?.append === true;

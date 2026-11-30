@@ -456,12 +456,23 @@ type AcpClientEntry = {
   launchIdentity: string;
   promise: Promise<AcpRuntimeClient>;
   supportsSessionLoad: boolean;
+  workspaceCwd?: string;
   // Outstanding operations and joins on an Antigravity or Grok environment front.
   frontLeases?: number;
   disposePromise?: Promise<void>;
 };
 
 export type AcpClientLease<Client = AcpRuntimeClient> = Disposable & { client: Client };
+
+type AcpNewSessionLease = AcpClientLease & { bindSession(sessionId: string): void };
+
+// These builds passed the plain ACP workspace and HTTP MCP wire probes.
+function antigravityWorkspaceFrontCwd(agent: AcpInstalledAgentRecord, cwd?: string): string | undefined {
+  return agent.backendId === "acp:antigravity"
+    && (agent.version === "1.5.19" || agent.version === "1.5.20") && cwd && path.isAbsolute(cwd)
+    ? path.resolve(cwd)
+    : undefined;
+}
 
 /** A session's setup variables and the process that last served them. */
 type AcpEnvironmentClient = {
@@ -1580,7 +1591,7 @@ export class AcpBackendAdapter {
   private readonly captureStores: ProtocolCaptureStore[];
   private readonly agentToolMcpServer?: AgentToolMcpServerLike;
   private readonly readJobMonitorCreationPreference?: AcpBackendAdapterOptions["readJobMonitorCreationPreference"];
-  private readonly createAcpClient: AcpClientFactory;
+  private readonly createAcpClient: (agent: AcpInstalledAgentRecord, workspaceCwd?: string) => AcpRuntimeClient;
   private readonly createAcpTransport?: AcpTransportFactory;
   private readonly discoverLocalAcpAgents: LocalAcpDiscovery;
   private readonly isAcpAgentEnabled?: (registryId: string) => boolean;
@@ -1742,10 +1753,10 @@ export class AcpBackendAdapter {
     this.resolveProviderDependencyFingerprint =
       options.resolveProviderDependencyFingerprint;
     this.createAcpTransport = options.createAcpTransport;
-    this.createAcpClient = (agent) => {
+    this.createAcpClient = (agent, workspaceCwd) => {
       if (this.closed) throw new Error("ACP backend adapter is closed");
       options.assertOwnerAdmission?.();
-      return options.createAcpClient?.(agent) ?? this.createDefaultClient(agent);
+      return options.createAcpClient?.(agent) ?? this.createDefaultClient(agent, workspaceCwd);
     };
   }
 
@@ -2216,7 +2227,7 @@ export class AcpBackendAdapter {
       throw new Error(`ACP session not found: ${params.sourceThreadId}`);
     }
     const executionMode = params.executionMode ?? source.executionMode;
-    using lease = await this.acquireClientForSession(params.backend, params.sourceThreadId);
+    using lease = await this.acquireClientForSession(params.backend, params.sourceThreadId, params.backend === "acp:antigravity");
     const { client } = lease;
     if (!client.forkSession) {
       throw new Error("Selected ACP backend does not support session/fork.");
@@ -2254,13 +2265,14 @@ export class AcpBackendAdapter {
     backend: AcpBackendId,
     sessionId: string,
     options?: Parameters<NonNullable<AcpRuntimeClient["resumeSession"]>>[1],
+    selectedClient?: AcpRuntimeClient,
   ): Promise<void> {
     const session = this.getSession(backend, sessionId);
     if (!session) {
       throw new Error(`ACP session not found: ${sessionId}`);
     }
-    using lease = await this.acquireClientForSession(backend, sessionId);
-    const { client } = lease;
+    using lease = selectedClient ? undefined : await this.acquireClientForSession(backend, sessionId, Boolean(options?.additionalDirectories?.length));
+    const client = selectedClient ?? lease!.client;
     const runtimeCapabilities = this.getInstalledAgent(backend)?.runtimeCapabilities;
     const additionalDirectories = session.additionalDirectories;
     const mergedOptions = {
@@ -2910,6 +2922,26 @@ export class AcpBackendAdapter {
     }
   }
 
+  async acquireClientForNewSession(
+    backend: AcpBackendId,
+    executionMode: ThreadExecutionMode,
+    cwd: string | undefined,
+  ): Promise<AcpNewSessionLease> {
+    if (backend === "acp:antigravity" && cwd && this.canShareAntigravityWorkspace()) {
+      const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), executionMode);
+      const workspaceCwd = antigravityWorkspaceFrontCwd(agent, cwd);
+      if (workspaceCwd) {
+        const { entry, lease } = await this.acquireEnvironmentFront(agent, workspaceCwd);
+        return {
+          ...lease,
+          bindSession: (sessionId) => { this.multiSlotSessionOwners.set(multiSlotOwnerKey(backend, sessionId), entry); },
+        };
+      }
+    }
+    const client = await this.getClient(backend, executionMode);
+    return { ...this.leaseClient(client), bindSession() {} };
+  }
+
   /** Called under the registry's session prompt lock, before starting a turn. */
   async prepareSessionEnvironment(
     backend: AcpBackendId,
@@ -2928,6 +2960,7 @@ export class AcpBackendAdapter {
     shellEnvironment?: Record<string, string>,
     executionMode?: ThreadExecutionMode,
     loadOptions?: Parameters<AcpRuntimeClient["loadSession"]>[1],
+    forceWorker = false,
   ): Promise<void> {
     if (this.closed) {
       throw new Error("ACP backend adapter is closed");
@@ -2953,15 +2986,17 @@ export class AcpBackendAdapter {
       launchDescriptor: await withAcpSessionEnvironment(agent.launchDescriptor, shellEnvironment),
     };
     const launchIdentity = acpAgentLaunchIdentity(configuredAgent);
+    const workspaceCwd = this.scopedWorkspaceCwd(configuredAgent, session, forceWorker);
     const environmentUnchanged = previous?.environmentKey === environmentKey;
     const disconnected = previous?.entry.client.disconnected === true;
-    if (environmentUnchanged && previous.entry.launchIdentity === launchIdentity && !disconnected
+    if (environmentUnchanged && previous.entry.launchIdentity === launchIdentity
+      && previous.entry.workspaceCwd === workspaceCwd && !disconnected
       && !previous.entry.disposePromise) {
       return;
     }
     if (usesMultiSlotAccess(backend)) {
       await this.joinEnvironmentFrontLocked({
-        session, previous, environmentKey, shellEnvironment, configuredAgent, launchIdentity,
+        session, previous, environmentKey, shellEnvironment, configuredAgent, workspaceCwd, forceWorker,
         executionMode: executionMode ?? session.executionMode, loadOptions,
       });
       return;
@@ -3026,35 +3061,11 @@ export class AcpBackendAdapter {
     }
   }
 
-  /**
-   * Move an Antigravity or Grok session onto the shared process for its
-   * launch, starting that process if none runs. Sessions without setup
-   * variables go back to their access mode's shared process. The previous
-   * process stops once no session is open or routed there.
-   */
-  private async joinEnvironmentFrontLocked(params: {
-    session: AcpSessionMetadata;
-    previous: AcpEnvironmentClient | undefined;
-    environmentKey: string;
-    shellEnvironment: Record<string, string> | undefined;
-    configuredAgent: AcpInstalledAgentRecord;
-    launchIdentity: string;
-    executionMode: ThreadExecutionMode;
-    loadOptions: Parameters<AcpRuntimeClient["loadSession"]>[1] | undefined;
-  }): Promise<void> {
-    const { session, previous, launchIdentity, loadOptions } = params;
-    const { backendId: backend, sessionId } = session;
-    const key = JSON.stringify([backend, sessionId]);
-    if (previous?.entry.client.disconnected) await this.disposeAcpClient(previous.entry);
-    if (!params.shellEnvironment) {
-      this.environmentClients.delete(key);
-      using _lease = await this.acquireMultiSlotClientForSessionLocked(
-        this.getSession(backend, sessionId) ?? session, params.executionMode, loadOptions,
-      );
-      if (previous) await this.releaseEnvironmentFront(previous.entry);
-      return;
-    }
-    const poolKey = JSON.stringify([backend, launchIdentity]);
+  private async getEnvironmentFront(agent: AcpInstalledAgentRecord, workspaceCwd?: string): Promise<AcpClientEntry> {
+    if (this.closed) throw new Error("ACP backend adapter is closed");
+    const backend = agent.backendId;
+    const launchIdentity = acpAgentLaunchIdentity(agent);
+    const poolKey = JSON.stringify([backend, launchIdentity, workspaceCwd]);
     let entry = this.environmentFronts.get(poolKey);
     while (entry && (entry.disposePromise || entry.client.disconnected)) {
       this.environmentFronts.delete(poolKey);
@@ -3063,9 +3074,9 @@ export class AcpBackendAdapter {
       entry = this.environmentFronts.get(poolKey);
     }
     if (!entry) {
-      const client = this.createAcpClient(params.configuredAgent);
+      const client = this.createAcpClient(agent, workspaceCwd);
       const created: AcpClientEntry = {
-        client, launchIdentity, promise: Promise.resolve(client), supportsSessionLoad: true, frontLeases: 0,
+        client, launchIdentity, workspaceCwd, promise: Promise.resolve(client), supportsSessionLoad: true, frontLeases: 0,
       };
       created.promise = (async () => {
         await client.initialize();
@@ -3082,10 +3093,55 @@ export class AcpBackendAdapter {
       });
       entry = created;
     }
-    const front = entry;
+    return entry;
+  }
+
+  private async acquireEnvironmentFront(
+    agent: AcpInstalledAgentRecord,
+    workspaceCwd?: string,
+  ): Promise<{ entry: AcpClientEntry; lease: AcpClientLease }> {
+    for (;;) {
+      const entry = await this.getEnvironmentFront(agent, workspaceCwd);
+      if (entry.disposePromise) continue;
+      const lease = this.leaseClient(entry.client, entry);
+      try {
+        await entry.promise;
+        return { entry, lease };
+      } catch (error) {
+        lease[Symbol.dispose]();
+        await this.disposeAcpClient(entry).catch(() => undefined);
+        throw error;
+      }
+    }
+  }
+
+  /** Transfer to the pool entry matching the launch environment and workspace scope. */
+  private async joinEnvironmentFrontLocked(params: {
+    session: AcpSessionMetadata;
+    previous: AcpEnvironmentClient | undefined;
+    environmentKey: string;
+    shellEnvironment: Record<string, string> | undefined;
+    configuredAgent: AcpInstalledAgentRecord;
+    workspaceCwd: string | undefined;
+    forceWorker: boolean;
+    executionMode: ThreadExecutionMode;
+    loadOptions: Parameters<AcpRuntimeClient["loadSession"]>[1] | undefined;
+  }): Promise<void> {
+    const { session, previous, loadOptions } = params;
+    const { backendId: backend, sessionId } = session;
+    const key = JSON.stringify([backend, sessionId]);
+    if (previous?.entry.client.disconnected) await this.disposeAcpClient(previous.entry);
+    if (!params.shellEnvironment) {
+      this.environmentClients.delete(key);
+      using _lease = await this.acquireMultiSlotClientForSessionLocked(
+        this.getSession(backend, sessionId) ?? session, params.executionMode, loadOptions, params.forceWorker,
+      );
+      if (previous) await this.releaseEnvironmentFront(previous.entry);
+      return;
+    }
+    const { entry: front, lease } = await this.acquireEnvironmentFront(params.configuredAgent, params.workspaceCwd);
     try {
-      using _lease = this.leaseClient(front.client, front);
-      await front.promise;
+      using _lease = lease;
       await this.claimMultiSlotSession(backend, sessionId, front);
       // Confirm a transfer's selection on this first load, before reuse.
       const metadata = this.getSession(backend, sessionId) ?? session;
@@ -3238,13 +3294,14 @@ export class AcpBackendAdapter {
   async acquireClientForSession(
     backend: AcpBackendId,
     sessionId: string,
+    forceWorker = false,
   ): Promise<AcpClientLease> {
     const key = JSON.stringify([backend, sessionId]);
     if (usesMultiSlotAccess(backend)) {
       return await this.environmentClientLocks.run(key, async () => {
         const session = this.getSession(backend, sessionId);
         if (!session) throw new Error(`ACP session not found: ${sessionId}`);
-        return await this.acquireMultiSlotClientForSessionLocked(session);
+        return await this.acquireMultiSlotClientForSessionLocked(session, undefined, undefined, forceWorker);
       });
     }
     if (this.environmentClients.has(key)) {
@@ -3300,6 +3357,7 @@ export class AcpBackendAdapter {
     session: AcpSessionMetadata,
     executionMode = session.executionMode,
     loadOptions?: Parameters<AcpRuntimeClient["loadSession"]>[1],
+    forceWorker = false,
   ): Promise<AcpClientLease> {
     const { backendId: backend, sessionId } = session;
     const key = JSON.stringify([backend, sessionId]);
@@ -3307,7 +3365,7 @@ export class AcpBackendAdapter {
     for (;;) {
       const environment = this.environmentClients.get(key);
       if (!environment) break;
-      await this.prepareSessionEnvironmentLocked(backend, sessionId, environment.shellEnvironment, executionMode, loadOptions);
+      await this.prepareSessionEnvironmentLocked(backend, sessionId, environment.shellEnvironment, executionMode, loadOptions, forceWorker);
       // Preparation drops the record when the session has no setup variables.
       const prepared = this.environmentClients.get(key)?.entry;
       if (!prepared) break;
@@ -3323,6 +3381,20 @@ export class AcpBackendAdapter {
         throw error;
       }
     }
+    if (backend === "acp:antigravity" && !forceWorker) {
+      const agent = withAcpProcessAccess(await this.resolveInstalledAgent(backend), executionMode);
+      const workspaceCwd = this.scopedWorkspaceCwd(agent, session, false);
+      if (workspaceCwd) {
+        const { entry, lease } = await this.acquireEnvironmentFront(agent, workspaceCwd);
+        try {
+          await this.claimMultiSlotSession(backend, sessionId, entry);
+          return lease;
+        } catch (error) {
+          lease[Symbol.dispose]();
+          throw error;
+        }
+      }
+    }
     const client = await this.getClient(backend, executionMode);
     const entry = this.acpClients.get(acpClientSlot(backend, executionMode));
     if (!entry || entry.client !== client || entry.disposePromise) {
@@ -3330,6 +3402,18 @@ export class AcpBackendAdapter {
     }
     await this.claimMultiSlotSession(backend, sessionId, entry);
     return this.leaseClient(client);
+  }
+
+  private scopedWorkspaceCwd(agent: AcpInstalledAgentRecord, session: AcpSessionMetadata, forceWorker: boolean): string | undefined {
+    if (forceWorker || !this.canShareAntigravityWorkspace()
+      || session.requiresAgentSessionRebind || session.additionalDirectories?.length
+      || session.cwd !== session.antigravityPrimaryCwd) return undefined;
+    return antigravityWorkspaceFrontCwd(agent, session.cwd);
+  }
+
+  private canShareAntigravityWorkspace(): boolean {
+    return this.agentToolMcpServer !== undefined && this.managedMcpGatewayAvailable
+      && isAgentToolAdvertisedLocally("search_mcp_tools") && isAgentToolAdvertisedLocally("call_mcp_tool");
   }
 
   private async claimMultiSlotSession(
@@ -4340,7 +4424,7 @@ export class AcpBackendAdapter {
     });
   }
 
-  private createDefaultClient(agent: AcpInstalledAgentRecord): AcpRuntimeClient {
+  private createDefaultClient(agent: AcpInstalledAgentRecord, workspaceCwd?: string): AcpRuntimeClient {
     if (!agent.launchDescriptor) {
       throw new Error(`ACP backend ${agent.backendId} has no launch descriptor`);
     }
@@ -4348,6 +4432,11 @@ export class AcpBackendAdapter {
       throw new Error("ACP session store is unavailable");
     }
     const antigravity = agent.backendId === "acp:antigravity";
+    const launchDescriptor = workspaceCwd ? {
+      ...agent.launchDescriptor,
+      args: agent.launchDescriptor.args.filter((arg) => arg !== "--process-per-session"
+        && !arg.startsWith("--process-per-session=")),
+    } : agent.launchDescriptor;
     const grok = agent.backendId === "acp:grok";
     const fullAccess = antigravity && agent.launchDescriptor.args.includes(ANTIGRAVITY_FULL_ACCESS_FLAG);
     const grokProcessMode = grok ? grokExecutionModeFromArgs(agent.launchDescriptor.args) : undefined;
@@ -4368,6 +4457,7 @@ export class AcpBackendAdapter {
       ),
       ...(antigravity ? {
         antigravityFullAccess: fullAccess,
+        antigravityWorkspaceCwd: workspaceCwd,
         assertSessionOwner: (sessionId: string) => {
           const ownerKey = multiSlotOwnerKey("acp:antigravity", sessionId);
           const owner = this.multiSlotSessionOwners.get(ownerKey);
@@ -4419,9 +4509,9 @@ export class AcpBackendAdapter {
       rolloutStore: this.acpRolloutStore,
       store: this.acpSessionStore as AcpSessionStorage,
       transport:
-        this.createAcpTransport?.(agent) ??
+        this.createAcpTransport?.({ ...agent, launchDescriptor }) ??
         new AcpStdioJsonRpcTransport({
-          launchDescriptor: agent.launchDescriptor,
+          launchDescriptor,
           ...(antigravity && this.options.antigravityTokenMiserHook
             ? { antigravityTokenMiserHook: this.options.antigravityTokenMiserHook }
             : {}),
@@ -5005,6 +5095,10 @@ export class AcpBackendAdapter {
         runtimeState,
         sessionId,
       }) => {
+        // Workspace fronts repeat the same executable handshake. Publish
+        // capability changes from sessions and discovery without writing the
+        // installed-agent row for every physical front.
+        if (workspaceCwd && !sessionId && runtimeCapabilities?.source === "initialize") return;
         const now = Date.now();
         const current = this.getInstalledAgent(agent.backendId) ?? agent;
         // A turn still running on an old managed binary must not publish its
@@ -5122,11 +5216,13 @@ export class AcpBackendAdapter {
               backend: backendId,
               threadId: sessionId,
               managedReview: true,
+              ...(workspaceCwd ? { sessionRegistration: true } : {}),
             });
             const readTool = registration.readTool;
             return {
               servers: [registration.server],
               bindThread: registration.bindThread,
+              releaseSessionRegistration: registration.releaseSessionRegistration,
               managedReviewLedgerAvailable: true,
               ...(readTool ? {
                 hostApprovesToolCall: async (serverName: string, toolName: string) =>
@@ -5151,6 +5247,7 @@ export class AcpBackendAdapter {
             const registration = await this.agentToolMcpServer.registerClient({
               backend: backendId,
               threadId: sessionId,
+              ...(workspaceCwd ? { sessionRegistration: true } : {}),
               ...(taskMonitor ? { taskMonitor: true } : {}),
               ...(!http ? { stdioFallback: useManagedGateway ? "managed-connections" as const : true } : {}),
               ...(http && observeJobMonitorCatalog ? { observeJobMonitorCatalog: true } : {}),
@@ -5159,6 +5256,7 @@ export class AcpBackendAdapter {
             baseRegistration = {
               servers: [http ? registration.server : buildAgentToolStdioServer(registration.server)],
               bindThread: registration.bindThread,
+              releaseSessionRegistration: registration.releaseSessionRegistration,
               readCapabilityOrientation: registration.readCapabilityOrientation,
               ...(readTool ? {
                 hostApprovesToolCall: async (serverName: string, toolName: string, args?: unknown) => {
@@ -5188,6 +5286,10 @@ export class AcpBackendAdapter {
         // for the specific tool and schema revision.
         if (baseRegistration && useManagedGateway) {
           return { ...baseRegistration, managedConnectionsViaGateway: true };
+        }
+        if (workspaceCwd) {
+          baseRegistration?.releaseSessionRegistration?.();
+          throw new Error("The Antigravity workspace process could not register its managed HTTP tools.");
         }
         const connectionRegistration =
           await this.resolveMcpConnectionServers?.({ backendId, sessionId });

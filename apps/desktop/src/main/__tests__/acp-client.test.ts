@@ -2371,6 +2371,46 @@ describe("AcpAgentClient", () => {
     await expect(transport.emitRequest("x.ai/ask_user_question", request, 1)).resolves.toEqual({ outcome: "cancelled" });
   });
 
+  it("resolves Antigravity MCP approvals only through the session's HTTP registration", async () => {
+    const transport = new FakeAcpAgentTransport();
+    const cwd = path.resolve("/repo");
+    const onRequest = vi.fn(() => ({ decision: "decline" }));
+    const approves = vi.fn(async () => true);
+    const release = vi.fn();
+    const client = new AcpAgentClient({
+      backendId: "acp:antigravity", antigravityWorkspaceCwd: cwd, store, transport, onRequest,
+      mcpServers: () => ({
+        servers: [{ name: "pwragent", type: "http", url: "http://127.0.0.1:1/mcp/session", headers: [] }],
+        hostApprovesToolCall: approves,
+        releaseSessionRegistration: release,
+      }),
+    });
+    try {
+      await client.initialize();
+      const session = await client.startSession({ cwd, executionMode: "default" });
+      const configs = transport.requests.find(({ method }) => method === "session/new")?.params?.mcpServers as Array<{ name: string }>;
+      const own = `mcp_${configs[0]!.name}_list_ci_runs`;
+      const approve = async (name: string, title = `Run ${name}`) => await transport.emitRequest("session/request_permission", {
+        sessionId: session.sessionId,
+        toolCall: { toolCallId: "tool", kind: "other", name, title, status: "pending" },
+        options: [
+          { optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" },
+        ],
+      }, 1);
+      await expect(approve(own)).resolves.toEqual({ outcome: { outcome: "selected", optionId: "allow" } });
+      await expect(approve("mcp_pwragent-s-0000000000000000_list_ci_runs")).resolves.toEqual({ outcome: { outcome: "cancelled" } });
+      expect((await approve("mcp_pwragent_list_ci_runs", `Run ${own}`))).not.toEqual({
+        outcome: { outcome: "selected", optionId: "allow" },
+      });
+      expect(approves).toHaveBeenCalledExactlyOnceWith("pwragent", "list_ci_runs", undefined);
+      expect(onRequest).toHaveBeenCalledTimes(1);
+    } finally {
+      await client.dispose();
+    }
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
   it("declines an ACP elicitation it cannot show without asking the operator", async () => {
     const transport = new FakeAcpAgentTransport();
     const onRequest = vi.fn((_request: AppServerPendingRequestNotification): unknown => ({ action: "accept" }));

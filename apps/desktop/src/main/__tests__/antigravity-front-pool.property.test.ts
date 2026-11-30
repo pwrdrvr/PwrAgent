@@ -27,14 +27,15 @@ const ENV_VAR = "FIXTURE_TOOLCHAIN";
 type Access = "default" | "full-access";
 type Environment = "none" | "node" | "python";
 type Workspace = "orchard" | "garden";
-type Group = `${Access}/${Environment}`;
-type ThreadModel = { access: Access; cwd: string; selected: Environment; applied: Environment };
+type Group = `${Access}/${Environment}` | `${Access}/${Environment}/${Workspace}`;
+type ThreadModel = { access: Access; cwd: string; additional?: boolean; selected: Environment; applied: Environment };
 type Model = { threads: ThreadModel[] };
 type Front = { group: Group; closed: boolean; loaded: Set<string> };
 type Action =
   | { type: "start"; access: Access; workspace?: Workspace }
   | { type: "environment"; thread: number; environment: Environment }
   | { type: "turn"; thread: number }
+  | { type: "additional"; thread: number; attached: boolean }
   | { type: "access"; thread: number; access: Access }
   | { type: "settle"; thread: number }
   | { type: "runtime-option"; thread: number; sweepFirst: boolean }
@@ -53,14 +54,14 @@ const runtimeOptions = [{
   options: [{ value: "normal", name: "Normal" }, { value: "fast", name: "Fast" }],
 }];
 
-async function exercise(actions: Action[]): Promise<void> {
+async function exercise(actions: Action[], plain = false): Promise<void> {
   const workspaces = { orchard: path.join(nonRepositoryCwd, "orchard"), garden: path.join(nonRepositoryCwd, "garden") };
   await Promise.all(Object.values(workspaces).map((cwd) => mkdir(cwd, { recursive: true })));
   const sessions = createAcpSessionStoreMock([]);
   const agents = createAcpAgentStoreMock([]);
   const base = createKimiAgentRecord(backend);
   agents.upsertInstalledAgent({
-    ...base, registryId: "antigravity", name: "Antigravity", version: "1.5.20",
+    ...base, registryId: "antigravity", name: "Antigravity", version: plain ? "1.5.20" : "1.5.16",
     launchDescriptor: {
       ...base.launchDescriptor!, registryId: "antigravity",
       command: ANTIGRAVITY_ACP_STRATEGY.spawn.command, args: [...ANTIGRAVITY_ACP_STRATEGY.spawn.args],
@@ -88,16 +89,27 @@ async function exercise(actions: Action[]): Promise<void> {
     acpAgentStore: agents,
     acpSessionStore: sessions,
     resolvePassSetupVariablesToAgents: () => true,
+    ...(plain ? { mcpConnectionService: { registerBridge: vi.fn(), requestGatewayToolOperation: vi.fn() } } : {}),
     createAcpTransport: (agent) => {
       const access: Access = agent.launchDescriptor?.args.includes("--dangerously-skip-permissions")
         ? "full-access" : "default";
       const environment = (agent.launchDescriptor?.env[ENV_VAR] ?? "none") as Environment;
       const front: Front = { group: `${access}/${environment}`, closed: false, loaded: new Set() };
+      const sharedWorkspace = !agent.launchDescriptor?.args.includes("--process-per-session");
+      let workspace: Workspace | undefined;
       fronts.push(front);
       return new class extends FakeAcpAgentTransport {
         override async request(method: string, params?: Record<string, unknown>): Promise<unknown> {
           if (front.closed) throw new Error("ACP transport is closed");
           const sessionId = String(params?.sessionId ?? "");
+          if (sharedWorkspace && (method === "session/new" || method === "session/load")) {
+            const cwd = path.basename(String(params?.cwd)) as Workspace;
+            expect(cwd === "orchard" || cwd === "garden").toBe(true);
+            expect(params?.additionalDirectories ?? []).toEqual([]);
+            workspace ??= cwd;
+            expect(cwd).toBe(workspace);
+            front.group = `${access}/${environment}/${workspace}`;
+          }
           switch (method) {
             case "initialize":
               return { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { close: {} } } };
@@ -146,7 +158,9 @@ async function exercise(actions: Action[]): Promise<void> {
   const threadIds: string[] = [];
   const model: Model = { threads: [] };
   const acpBackend = registry.constructionPorts().acpBackend;
-  const groupOf = (thread: ThreadModel, environment = thread.applied): Group => `${thread.access}/${environment}`;
+  const groupOf = (thread: ThreadModel, environment = thread.applied): Group => plain && !thread.additional
+    ? `${thread.access}/${environment}/${path.basename(thread.cwd) as Workspace}`
+    : `${thread.access}/${environment}`;
   try {
     for (const action of actions) {
       switch (action.type) {
@@ -189,6 +203,14 @@ async function exercise(actions: Action[]): Promise<void> {
           // The turn ran on the one process for its access and variables.
           const owners = liveFronts().filter((front) => front.loaded.has(threadId));
           expect(owners.map((front) => front.group)).toEqual([groupOf(thread)]);
+          break;
+        }
+        case "additional": {
+          const thread = model.threads[action.thread];
+          if (!thread) continue;
+          await acpBackend.syncSessionAdditionalDirectories(backend, threadIds[action.thread]!,
+            action.attached ? [workspaces.garden] : []);
+          thread.additional = action.attached;
           break;
         }
         case "access": {
@@ -266,7 +288,7 @@ async function exercise(actions: Action[]): Promise<void> {
       // A process with setup variables runs only while a thread uses them.
       const used = new Set(model.threads.map((thread) => groupOf(thread)));
       for (const group of groups) {
-        if (!group.endsWith("/none")) expect(used).toContain(group);
+        if (!plain && !group.endsWith("/none")) expect(used).toContain(group);
       }
       // No session is open in two processes.
       for (const threadId of threadIds) {
@@ -307,6 +329,31 @@ describe("Antigravity process pool", () => {
         ...actions,
       ]),
     ), { numRuns: Number(process.env.MBT_RUNS ?? 8) });
+  });
+
+  it("reuses a plain front only for the same workspace, access and environment", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.array(actionArbitrary, { minLength: 4, maxLength: 16, size: "max" }),
+      async (actions) => await exercise([
+        { type: "start", access: "default", workspace: "orchard" },
+        { type: "start", access: "default", workspace: "garden" },
+        { type: "start", access: "default", workspace: "orchard" },
+        ...actions,
+      ], true),
+    ), { numRuns: Number(process.env.MBT_RUNS ?? 8) });
+  });
+
+  it("transfers a multi-root session to a worker and leaves its workspace peer in plain mode", async () => {
+    await exercise([
+      { type: "start", access: "default", workspace: "orchard" },
+      { type: "start", access: "default", workspace: "orchard" },
+      { type: "additional", thread: 0, attached: true },
+      { type: "turn", thread: 0 },
+      { type: "turn", thread: 1 },
+      { type: "additional", thread: 0, attached: false },
+      { type: "turn", thread: 0 },
+      { type: "idle" },
+    ], true);
   });
 
   it("shares one worker-mode front across workspaces with identical setup variables", async () => {

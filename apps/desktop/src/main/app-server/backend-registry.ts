@@ -6498,7 +6498,8 @@ export class DesktopBackendRegistry {
   }): Promise<AppServerAvailableCommandSummary[]> {
     const probeKey = `${params.backend}:${params.repositoryPath}`;
     try {
-      const client = await this.acpBackend.getClient(params.backend);
+      using lease = await this.acpBackend.acquireClientForNewSession(params.backend, "default", params.repositoryPath);
+      const { client } = lease;
       const session = await this.withArchiveWorkspaceWrite([params.repositoryPath], async () => await client.startSession({
         cwd: params.repositoryPath,
         executionMode: "default",
@@ -6510,6 +6511,7 @@ export class DesktopBackendRegistry {
         mcpServers: "none",
         title: "Command discovery",
       }));
+      lease.bindSession(session.sessionId);
       const commands = await this.awaitAcpAvailableCommands({
         backend: params.backend,
         deadlineAt: params.deadlineAt,
@@ -7194,7 +7196,12 @@ export class DesktopBackendRegistry {
     if (params.executionMode === "auto" && params.backend !== "acp:grok") {
       throw new Error("Auto access is supported only by Codex and Grok Build.");
     }
-    const client = await this.acpBackend.getClient(params.backend, params.executionMode);
+    using lease = await this.acpBackend.acquireClientForNewSession(
+      params.backend,
+      params.executionMode,
+      params.cwd,
+    );
+    const { client } = lease;
     const initialExecutionMode = this.usesSlashControlledAcpExecutionModes(
       params.backend,
     )
@@ -7216,6 +7223,7 @@ export class DesktopBackendRegistry {
       ...(params.managedReview ? { managedReview: true } : {}),
       ...(params.taskMonitor ? { taskMonitor: true } : {}),
     }));
+    lease.bindSession(session.sessionId);
     if (
       this.usesSlashControlledAcpExecutionModes(params.backend) &&
       params.executionMode !== "default"
@@ -7340,16 +7348,26 @@ export class DesktopBackendRegistry {
         this.resolvePassSetupVariablesToAgentsFn(),
       ),
     );
-    using lease = await this.acpBackend.acquireClientForSession(
-      params.backend,
-      params.threadId,
-    );
-    const { client } = lease;
     const session = this.acpBackend.getSession(params.backend, params.threadId);
     if (!session) {
       throw new Error(`ACP session not found: ${params.threadId}`);
     }
     let sessionForTurn = await this.resolveAcpSessionForTurn(params.backend, session);
+    if (!sessionForTurn.requiresAgentSessionRebind && overlay?.extraLinkedDirectories?.length) {
+      await this.syncThreadAdditionalDirectories({
+        backend: params.backend,
+        threadId: sessionForTurn.sessionId,
+        directories: overlay.extraLinkedDirectories,
+      });
+      sessionForTurn = this.acpBackend.getSession(params.backend, sessionForTurn.sessionId) ?? sessionForTurn;
+    }
+    using lease = await this.acpBackend.acquireClientForSession(
+      params.backend,
+      params.threadId,
+      params.backend === "acp:antigravity" && sessionForTurn.requiresAgentSessionRebind === true,
+    );
+    let client = lease.client;
+    using workspaceRecovery = new DisposableStack();
     // The provider keeps its primary workspace until PwrAgent replaces its
     // session. A round trip back to that workspace cancels the pending rebind.
     if (params.backend === "acp:antigravity"
@@ -7371,19 +7389,14 @@ export class DesktopBackendRegistry {
       await this.threadWorkspaceService.assertAcpSessionCanRebindForWorkspace(params.backend, sessionForTurn);
       sessionForTurn = await this.threadWorkspaceService.rebindAcpSessionForWorkspace(client, sessionForTurn);
     } else {
-      if (overlay?.extraLinkedDirectories?.length) {
-        await this.syncThreadAdditionalDirectories({
-          backend: params.backend,
-          threadId: sessionForTurn.sessionId,
-          directories: overlay.extraLinkedDirectories,
-        });
-        sessionForTurn = this.acpBackend.getSession(params.backend, sessionForTurn.sessionId) ?? sessionForTurn;
-      }
       try {
-        await this.acpBackend.resumeSession(params.backend, sessionForTurn.sessionId);
+        await this.acpBackend.resumeSession(params.backend, sessionForTurn.sessionId, undefined, client);
       } catch (error) {
         if (!isAcpSessionMissingForProjectError(error)) {
           throw error;
+        }
+        if (params.backend === "acp:antigravity") {
+          client = workspaceRecovery.use(await this.acpBackend.acquireClientForSession(params.backend, params.threadId, true)).client;
         }
         await this.threadWorkspaceService.assertAcpSessionCanRebindForWorkspace(params.backend, sessionForTurn);
         sessionForTurn = await this.threadWorkspaceService.rebindAcpSessionForWorkspace(client, sessionForTurn);
