@@ -3166,9 +3166,16 @@ export class AcpBackendAdapter {
           idleMs: params.idleMs,
           isSessionBusy: (sessionId) => params.isSessionBusy(backend, sessionId),
         });
-        await this.releaseEnvironmentFront(entry, (sessionId) => params.isSessionBusy(backend, sessionId));
       } catch (error) {
         acpBackendAdapterLog.warn("acp_idle_session_close_failed", {
+          backend,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+      try {
+        await this.releaseEnvironmentFront(entry, (sessionId) => params.isSessionBusy(backend, sessionId));
+      } catch (error) {
+        acpBackendAdapterLog.warn("acp_environment_process_release_failed", {
           backend,
           error: error instanceof Error ? error.message : String(error),
         });
@@ -3285,6 +3292,7 @@ export class AcpBackendAdapter {
     const label = backend === "acp:antigravity" ? "Antigravity" : "Grok";
     const ownerKey = multiSlotOwnerKey(backend, sessionId);
     this.multiSlotTransfers.add(ownerKey);
+    let released: AcpClientEntry | undefined;
     try {
       if (source && this.ownedAcpClients.has(source)) {
         if (target.client.supportsSessionLoad?.() !== true) {
@@ -3297,6 +3305,7 @@ export class AcpBackendAdapter {
             throw new Error(`This ${label} runtime cannot release the session for transfer.`);
           }
           await source.client.closeSessionForTransfer(sessionId);
+          released = source;
         }
       }
       if (this.closed) throw new Error("ACP backend adapter is closed");
@@ -3304,6 +3313,9 @@ export class AcpBackendAdapter {
     } finally {
       this.multiSlotTransfers.delete(ownerKey);
     }
+    // Stop an environment process this session leaves once nothing routes
+    // there. A caller that still records the session there releases it later.
+    if (released) await this.releaseEnvironmentFront(released);
   }
 
   private async resolveClient(backend: AcpBackendId, mode: ThreadExecutionMode, slot: AcpClientSlot): Promise<AcpRuntimeClient> {

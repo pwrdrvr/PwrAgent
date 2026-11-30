@@ -32,6 +32,8 @@ type Action =
   | { type: "environment"; thread: number; environment: Environment }
   | { type: "turn"; thread: number }
   | { type: "access"; thread: number; access: Access }
+  | { type: "settle"; thread: number }
+  | { type: "expect-front"; group: Group; live: boolean }
   | { type: "idle" };
 
 const MAX_THREADS = 3;
@@ -181,6 +183,25 @@ async function exercise(actions: Action[]): Promise<void> {
           thread.access = action.access;
           break;
         }
+        case "settle": {
+          const thread = model.threads[action.thread];
+          if (!thread) continue;
+          const threadId = threadIds[action.thread]!;
+          // The first close starts the clock for a session it has not seen.
+          for (let pass = 0; pass < 2; pass++) {
+            await acpBackend.closeSettledSession(backend, threadId, () => false, async () => true);
+          }
+          const group = groupOf(thread);
+          const shared = model.threads.some((other) => other !== thread && groupOf(other) === group);
+          // Settling the last thread with these variables stops their process.
+          if (!group.endsWith("/none") && !shared) {
+            expect(liveFronts().map((front) => front.group)).not.toContain(group);
+          }
+          break;
+        }
+        case "expect-front":
+          expect(liveFronts().some((front) => front.group === action.group)).toBe(action.live);
+          break;
         case "idle": {
           // The first sweep starts the clock for sessions it has not seen.
           for (let pass = 0; pass < 2; pass++) {
@@ -221,6 +242,7 @@ const actionArbitrary: fc.Arbitrary<Action> = fc.oneof(
   }),
   fc.record({ type: fc.constant("turn" as const), thread: threadIndex }),
   fc.record({ type: fc.constant("access" as const), thread: threadIndex, access: fc.constantFrom<Access>("default", "full-access") }),
+  fc.record({ type: fc.constant("settle" as const), thread: threadIndex }),
   fc.constant({ type: "idle" as const }),
 );
 
@@ -253,6 +275,25 @@ describe("Antigravity process pool", () => {
       { type: "environment", thread: 0, environment: "node" },
       { type: "turn", thread: 0 },
       { type: "idle" },
+      { type: "turn", thread: 0 },
+    ]);
+  });
+
+  it("keeps a shared process while another thread with the same variables still routes there", async () => {
+    await exercise([
+      { type: "start", access: "default" },
+      { type: "start", access: "default" },
+      { type: "environment", thread: 0, environment: "node" },
+      { type: "environment", thread: 1, environment: "node" },
+      { type: "turn", thread: 0 },
+      { type: "turn", thread: 1 },
+      // Thread 1 is closed but still routed there, so settling thread 0
+      // cannot judge it and keeps the process.
+      { type: "settle", thread: 1 },
+      { type: "settle", thread: 0 },
+      { type: "expect-front", group: "default/node", live: true },
+      { type: "idle" },
+      { type: "expect-front", group: "default/node", live: false },
       { type: "turn", thread: 0 },
     ]);
   });
