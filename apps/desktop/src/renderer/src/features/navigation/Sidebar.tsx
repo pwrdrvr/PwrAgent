@@ -910,6 +910,10 @@ const attentionScopeEmptyMessages: Record<NavigationAttentionScope, string> = {
   "active-local": "Nothing in progress here.",
   "active-remote": "Nothing in progress elsewhere.",
   review: "Nothing to review.",
+  approval: "No approvals needed.",
+  input: "No input needed.",
+  question: "No open questions.",
+  failed: "No failed turns.",
 };
 
 /**
@@ -1396,7 +1400,12 @@ function SidebarContent(props: SidebarProps) {
     // scope passes through unchanged.
     const inScope = (key: string) => {
       const row = rowsByKey.get(key);
-      return Boolean(row) && (!attentionScope || navigationThreadInAttentionScope(row!, attentionScope));
+      if (!row) return false;
+      if (!attentionScope) return true;
+      // Approval and structured-input scopes are only offered when the owner
+      // itself counted them, so its page already filtered them.
+      if (attentionScope === "approval" || attentionScope === "input") return true;
+      return navigationThreadInAttentionScope(row, attentionScope);
     };
     const result = {
       visibleKeys: [...keys].filter(inScope),
@@ -1758,7 +1767,15 @@ function SidebarContent(props: SidebarProps) {
   // known counts while checking would make accepted running turns look idle.
   const ownerCounts = ownerCountPage?.counts;
   const activeRemote = federationTarget ? 0 : ownerCounts?.activeRemote ?? 0;
-  const attentionCounts = { activeLocal: (ownerCounts?.active ?? 0) - activeRemote, activeRemote, review: ownerCounts?.review ?? 0 };
+  const attentionCounts = {
+    activeLocal: (ownerCounts?.active ?? 0) - activeRemote,
+    activeRemote,
+    review: ownerCounts?.review ?? 0,
+    approval: ownerCounts?.approval ?? 0,
+    input: ownerCounts?.input ?? 0,
+    question: ownerCounts?.question ?? 0,
+    failed: ownerCounts?.failed ?? 0,
+  };
   const remoteSignalVisible = useLingeringRemoteActiveSignal(
     attentionCounts.activeRemote,
   );
@@ -4388,6 +4405,10 @@ function SidebarContent(props: SidebarProps) {
                       remoteSignalVisible ? attentionCounts.activeRemote : undefined
                     }
                     reviewThreadCount={attentionCounts.review}
+                    approvalThreadCount={attentionCounts.approval}
+                    inputThreadCount={attentionCounts.input}
+                    questionThreadCount={attentionCounts.question}
+                    failedThreadCount={attentionCounts.failed}
                     disabled={props.threadLensesEmpty}
                     onSelect={() => props.onBrowseModeChange(mode)}
                     scope={attentionScope}
@@ -6108,7 +6129,15 @@ function useLingeringRemoteActiveSignal(count: number): boolean {
 /** The card's number for `scope`: what the narrowed list holds. */
 function attentionScopeCount(
   scope: NavigationAttentionScope,
-  counts: { activeLocal: number; activeRemote: number; review: number },
+  counts: {
+    activeLocal: number;
+    activeRemote: number;
+    review: number;
+    approval: number;
+    input: number;
+    question: number;
+    failed: number;
+  },
 ): number {
   switch (scope) {
     case "active":
@@ -6119,6 +6148,14 @@ function attentionScopeCount(
       return counts.activeRemote;
     case "review":
       return counts.review;
+    case "approval":
+      return counts.approval;
+    case "input":
+      return counts.input;
+    case "question":
+      return counts.question;
+    case "failed":
+      return counts.failed;
   }
 }
 
@@ -6181,6 +6218,10 @@ function AttentionLensTab(props: {
    */
   remoteActiveThreadCount?: number;
   reviewThreadCount: number;
+  approvalThreadCount?: number;
+  inputThreadCount?: number;
+  questionThreadCount?: number;
+  failedThreadCount?: number;
   /** No threads exist, so the lens would be empty. See `LensTab`'s `disabled`. */
   disabled?: boolean;
   onSelect: () => void;
@@ -6199,6 +6240,10 @@ function AttentionLensTab(props: {
     activeLocal: props.activeThreadCount,
     activeRemote: props.remoteActiveThreadCount,
     review: props.reviewThreadCount,
+    approval: props.approvalThreadCount,
+    input: props.inputThreadCount,
+    question: props.questionThreadCount,
+    failed: props.failedThreadCount,
   };
   const pickable = Boolean(props.onSelectScope) && !props.disabled;
   const onSelectScope = props.onSelectScope;

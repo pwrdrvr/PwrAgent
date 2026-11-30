@@ -5326,6 +5326,100 @@ describe("Sidebar", () => {
       expect(onAttentionScopeChange).toHaveBeenCalledWith(undefined);
     });
 
+    it("shows approval, input, question, and failed filters only in the menu when non-zero", () => {
+      const onAttentionScopeChange = vi.fn();
+      const indexRequest: NavigationQueryRequest = {
+        protocol: 2,
+        consumer: "main-sidebar",
+        query: { kind: "directory-index" },
+      };
+      const baseIndexPage = navigationQueryFixture(indexRequest, { directories, threads: allThreads });
+      const withConditionalCounts = {
+        ...baseIndexPage,
+        counts: { ...baseIndexPage.counts, approval: 2, question: 1, failed: 3 },
+      };
+      const lensRequest: NavigationQueryRequest = {
+        protocol: 2,
+        consumer: "main-sidebar",
+        query: { kind: "lens", lens: "attention" },
+      };
+      const lensPage = navigationQueryFixture(lensRequest, { directories, threads: allThreads });
+      const pagedNav = (indexPage: typeof baseIndexPage) => ({
+        presentationReady: true,
+        resources: new Map([
+          ["directory-index", { id: "directory-index", loading: false, state: { ...createNavigationPageState(indexRequest), page: indexPage, stale: false } }],
+          ["lens", { id: "lens", loading: false, state: { ...createNavigationPageState(lensRequest), page: lensPage, stale: false } }],
+        ]),
+        directories: [],
+        selectedDirectoryKeys: undefined,
+        connected: true,
+        invalidate: () => undefined,
+        refresh: async () => undefined,
+        loadMore: async () => undefined,
+        rebaseline: async () => undefined,
+        restart: async () => undefined,
+        setVisibleAnchor: () => undefined,
+      });
+      const { rerender } = render(
+        <Sidebar
+          backends={backends}
+          browseMode="attention"
+          directories={directories}
+          inboxThreads={allThreads}
+          loading={false}
+          creatingThread={undefined}
+          selectedItemKey={undefined}
+          threads={allThreads}
+          onBrowseModeChange={() => undefined}
+          onAttentionScopeChange={onAttentionScopeChange}
+          onCreateThread={async () => undefined}
+          onOpenLaunchpad={async () => undefined}
+          onSelectThread={() => undefined}
+          pagedNavigation={pagedNav(baseIndexPage)}
+        />,
+      );
+
+      const tab = screen.getByRole("tab", {
+        name: "Attention, 1 active thread, 1 thread to review",
+      });
+      fireEvent.mouseEnter(tab);
+      const emptyCard = screen.getByRole("tooltip");
+      expect(within(emptyCard).queryByText("Approval needed")).toBeNull();
+      expect(within(emptyCard).queryByText("Input needed")).toBeNull();
+      expect(within(emptyCard).queryByText("Question")).toBeNull();
+      expect(within(emptyCard).queryByText("Failed")).toBeNull();
+
+      rerender(
+        <Sidebar
+          backends={backends}
+          browseMode="attention"
+          directories={directories}
+          inboxThreads={allThreads}
+          loading={false}
+          creatingThread={undefined}
+          selectedItemKey={undefined}
+          threads={allThreads}
+          onBrowseModeChange={() => undefined}
+          onAttentionScopeChange={onAttentionScopeChange}
+          onCreateThread={async () => undefined}
+          onOpenLaunchpad={async () => undefined}
+          onSelectThread={() => undefined}
+          pagedNavigation={pagedNav(withConditionalCounts)}
+        />,
+      );
+
+      // The tab itself keeps only its in-progress + to-review indicators.
+      expect(tab.textContent).toBe("11");
+      const card = screen.getByRole("tooltip");
+      expect(within(card).getByRole("button", { name: /Approval needed\s*2/ })).toBeInTheDocument();
+      expect(within(card).queryByText("Input needed")).toBeNull();
+      expect(within(card).getByRole("button", { name: /Question\s*1/ })).toBeInTheDocument();
+      expect(within(card).getByRole("button", { name: /Failed\s*3/ })).toBeInTheDocument();
+
+      fireEvent.click(within(card).getByRole("button", { name: /Approval needed\s*2/ }));
+      expect(onAttentionScopeChange).toHaveBeenCalledWith("approval");
+    });
+
     it("re-applies the scope to a page from an owner that predates it", () => {
       // An older owner ignores `attention` and answers with the whole queue.
       const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar",

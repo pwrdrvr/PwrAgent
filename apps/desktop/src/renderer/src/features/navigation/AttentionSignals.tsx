@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, type ReactNode } from "react";
 import type { NavigationAttentionScope } from "@pwragent/shared/contracts/navigation";
 import { SignalCount } from "../../components/SignalCount";
+import { BanIcon, HelpCircleIcon, PlanIcon, ShieldIcon } from "../../icons";
 import { useViewportTooltip } from "../../lib/useViewportTooltip";
 import { ThinkingScanner } from "../thread-detail/ThinkingScanner";
 import {
@@ -118,13 +119,58 @@ export const ATTENTION_SCOPE_LABELS: Record<NavigationAttentionScope, string> = 
   "active-local": "In progress here",
   "active-remote": "In progress elsewhere",
   review: "To review",
+  approval: "Approval needed",
+  input: "Input needed",
+  question: "Question",
+  failed: "Failed",
 };
 
-export type AttentionIndicatorKind = "turn" | "remote-turn" | "review";
+export type AttentionIndicatorKind =
+  | "turn"
+  | "remote-turn"
+  | "review"
+  | "approval"
+  | "input"
+  | "question"
+  | "failed";
 
-/** The mark a scope's readout wears: accent scanner, neutral scanner, cookie. */
+/** The mark a scope's readout wears: scanner, cookie, or conditional wait/failure icon. */
 export function attentionScopeIndicator(scope: NavigationAttentionScope): AttentionIndicatorKind {
-  return scope === "review" ? "review" : scope === "active-remote" ? "remote-turn" : "turn";
+  switch (scope) {
+    case "review":
+      return "review";
+    case "active-remote":
+      return "remote-turn";
+    case "approval":
+      return "approval";
+    case "input":
+      return "input";
+    case "question":
+      return "question";
+    case "failed":
+      return "failed";
+    default:
+      return "turn";
+  }
+}
+
+function attentionIndicatorTone(kind: AttentionIndicatorKind): string {
+  switch (kind) {
+    case "review":
+      return "idle";
+    case "remote-turn":
+      return "remote-active";
+    case "approval":
+      return "approval";
+    case "input":
+      return "input";
+    case "question":
+      return "question";
+    case "failed":
+      return "failed";
+    default:
+      return "active";
+  }
 }
 
 /**
@@ -134,19 +180,34 @@ export function attentionScopeIndicator(scope: NavigationAttentionScope): Attent
  */
 export function AttentionIndicator(props: { kind: AttentionIndicatorKind; count: number; unknown?: boolean }) {
   const zero = props.unknown || props.count === 0;
+  let glyph: ReactNode;
+  switch (props.kind) {
+    case "review":
+      glyph = <span className="thread-row__status-cookie" />;
+      break;
+    case "approval":
+      glyph = <ShieldIcon size={12} />;
+      break;
+    case "input":
+      glyph = <PlanIcon size={12} />;
+      break;
+    case "question":
+      glyph = <HelpCircleIcon size={12} />;
+      break;
+    case "failed":
+      glyph = <BanIcon size={12} />;
+      break;
+    default:
+      glyph = <AttentionTurnScanner count={zero ? 0 : props.count} />;
+      break;
+  }
   return (
     <span
       aria-hidden="true"
-      className={`signal-count signal-count--${
-        props.kind === "review" ? "idle" : props.kind === "remote-turn" ? "remote-active" : "active"
-      }`}
+      className={`signal-count signal-count--${attentionIndicatorTone(props.kind)}`}
       data-zero={zero ? "true" : undefined}
     >
-      {props.kind === "review" ? (
-        <span className="thread-row__status-cookie" />
-      ) : (
-        <AttentionTurnScanner count={zero ? 0 : props.count} />
-      )}
+      {glyph}
     </span>
   );
 }
@@ -226,6 +287,14 @@ export type AttentionCardCounts = {
   activeRemote?: number;
   /** Threads waiting to be looked at — "to review" or "unread", per surface. */
   review: number;
+  /** Attention threads waiting on an approval (including MCP approval). Menu-only when > 0. */
+  approval?: number;
+  /** Attention threads waiting on structured input (questionnaires or MCP input). Menu-only when > 0. */
+  input?: number;
+  /** Attention threads with an open async operator question. Menu-only when > 0. */
+  question?: number;
+  /** Attention threads with an unread turn failure. Menu-only when > 0. */
+  failed?: number;
 };
 
 export type AttentionCardOptions = {
@@ -287,6 +356,11 @@ function AttentionCard(props: AttentionCardCounts & AttentionCardOptions) {
   // lens narrowed to either marks the one turn row the card still has.
   const isSelected = (scope: NavigationAttentionScope) => scopes?.selected === scope
     || (scope === "active" && scopes?.selected === "active-local");
+  const conditionalRows: Array<{ scope: "approval" | "input" | "question" | "failed"; count: number }> = [];
+  if (props.approval && props.approval > 0) conditionalRows.push({ scope: "approval", count: props.approval });
+  if (props.input && props.input > 0) conditionalRows.push({ scope: "input", count: props.input });
+  if (props.question && props.question > 0) conditionalRows.push({ scope: "question", count: props.question });
+  if (props.failed && props.failed > 0) conditionalRows.push({ scope: "failed", count: props.failed });
   return (
     <>
       <div className="attention-card__eyebrow">{props.title}</div>
@@ -325,6 +399,20 @@ function AttentionCard(props: AttentionCardCounts & AttentionCardOptions) {
           label={props.reviewLabel}
         />
       </div>
+      {conditionalRows.length > 0 ? (
+        <div className={`attention-card__section${scopes ? " attention-card__section--pick" : ""}`}>
+          {conditionalRows.map(({ scope, count }) => (
+            <AttentionCardRow
+              key={scope}
+              count={count}
+              onPick={pick(scope)}
+              selected={isSelected(scope)}
+              indicator={attentionScopeIndicator(scope)}
+              label={ATTENTION_SCOPE_LABELS[scope]}
+            />
+          ))}
+        </div>
+      ) : null}
       {props.footer && scopes ? (
         <div className="attention-card__footer attention-card__footer--pick">
           <button
@@ -407,8 +495,22 @@ export function useAttentionHoverCard(
     className: props.className ?? "attention-card",
     interactive: props.interactive,
   });
-  const { activeLocal, activeRemote, review, unknownLocal, unknownRemote, unknownReview, title, caption, reviewLabel, footer } =
-    props;
+  const {
+    activeLocal,
+    activeRemote,
+    review,
+    approval,
+    input,
+    question,
+    failed,
+    unknownLocal,
+    unknownRemote,
+    unknownReview,
+    title,
+    caption,
+    reviewLabel,
+    footer,
+  } = props;
   const selectedScope = props.scopes?.selected;
   // Held by ref so a host that passes a fresh callback each render does not
   // rebuild the card (and push it into an open portal) on every render.
@@ -425,6 +527,10 @@ export function useAttentionHoverCard(
         activeLocal={activeLocal}
         activeRemote={activeRemote}
         review={review}
+        approval={approval}
+        input={input}
+        question={question}
+        failed={failed}
         unknownLocal={unknownLocal}
         unknownRemote={unknownRemote}
         unknownReview={unknownReview}
@@ -438,8 +544,24 @@ export function useAttentionHoverCard(
         } : undefined}
       />
     ),
-    [activeLocal, activeRemote, review, unknownLocal, unknownRemote, unknownReview, title, caption, reviewLabel, footer,
-      pickable, selectedScope],
+    [
+      activeLocal,
+      activeRemote,
+      review,
+      approval,
+      input,
+      question,
+      failed,
+      unknownLocal,
+      unknownRemote,
+      unknownReview,
+      title,
+      caption,
+      reviewLabel,
+      footer,
+      pickable,
+      selectedScope,
+    ],
   );
   const pushedCardRef = useRef<ReactNode>(undefined);
   const tooltipVisible = tooltip.visible;

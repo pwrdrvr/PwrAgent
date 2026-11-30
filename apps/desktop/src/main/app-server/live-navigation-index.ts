@@ -48,6 +48,8 @@ type RowPatch = {
   observation?: {
     observedAt: number;
     inputRequestThreadKeys: ReadonlySet<string>;
+    approvalRequestThreadKeys?: ReadonlySet<string>;
+    userInputRequestThreadKeys?: ReadonlySet<string>;
     openQuestionThreadKeys?: ReadonlySet<string>;
     evaluatedAt?: number;
   };
@@ -82,6 +84,10 @@ type Source = {
   projectRows(rows: ProviderRow[], hasProvider: (key: string) => boolean): Promise<NavigationThreadSummary[]>;
   directories(rows: NavigationThreadSummary[]): Promise<Pick<NavigationQueryIndex, "directories" | "directoryCaseAliases" | "worktreeProjectAliases" | "worktreeRepositorySources">>;
   inputKeys(): ReadonlySet<string>;
+  requestKindKeys?(): {
+    approvalRequestThreadKeys: ReadonlySet<string>;
+    userInputRequestThreadKeys: ReadonlySet<string>;
+  };
   openQuestionKeys?(): ReadonlySet<string>;
   notify(): void;
   retentionChanged?(bytes: number): void;
@@ -160,6 +166,12 @@ export class LiveNavigationIndex {
         for (const i of changes.directories) bytes += directoryActivityBytes(index.directories[i]!) - directoryActivityBytes(previous.directories[i]!);
         if (index.inputRequestThreadKeys !== previous.inputRequestThreadKeys) {
           bytes += jsonBytes([...(index.inputRequestThreadKeys ?? [])]) - jsonBytes([...(previous.inputRequestThreadKeys ?? [])]);
+        }
+        if (index.approvalRequestThreadKeys !== previous.approvalRequestThreadKeys) {
+          bytes += jsonBytes([...(index.approvalRequestThreadKeys ?? [])]) - jsonBytes([...(previous.approvalRequestThreadKeys ?? [])]);
+        }
+        if (index.userInputRequestThreadKeys !== previous.userInputRequestThreadKeys) {
+          bytes += jsonBytes([...(index.userInputRequestThreadKeys ?? [])]) - jsonBytes([...(previous.userInputRequestThreadKeys ?? [])]);
         }
         if (index.openQuestionThreadKeys !== previous.openQuestionThreadKeys) {
           bytes += jsonBytes([...(index.openQuestionThreadKeys ?? [])]) - jsonBytes([...(previous.openQuestionThreadKeys ?? [])]);
@@ -435,6 +447,10 @@ export class LiveNavigationIndex {
         new Map(),
         now,
         priorViewer.openQuestionThreadKeys,
+        {
+          approvalRequestThreadKeys: priorViewer.approvalRequestThreadKeys,
+          userInputRequestThreadKeys: priorViewer.userInputRequestThreadKeys,
+        },
       );
       state.page = { owner, index: wokenViewer };
       if (priorViewer !== wokenViewer && priorViewer !== this.snapshot) setNavigationQuerySnapshotTrayBudget(priorViewer, 0);
@@ -467,6 +483,10 @@ export class LiveNavigationIndex {
         counts,
         nextEvaluatedAt,
         owner.openQuestionThreadKeys,
+        {
+          approvalRequestThreadKeys: owner.approvalRequestThreadKeys,
+          userInputRequestThreadKeys: owner.userInputRequestThreadKeys,
+        },
       );
     } else {
       const applied = state.apply!(owner);
@@ -656,7 +676,14 @@ export class LiveNavigationIndex {
 
   private publishRowPatch(index: NavigationQueryIndex, patch: RowPatch): NavigationQueryIndex {
     if (!patch.observation) return index;
-    const { observedAt, inputRequestThreadKeys, openQuestionThreadKeys, evaluatedAt } = patch.observation;
+    const {
+      observedAt,
+      inputRequestThreadKeys,
+      approvalRequestThreadKeys,
+      userInputRequestThreadKeys,
+      openQuestionThreadKeys,
+      evaluatedAt,
+    } = patch.observation;
     const next = replaceNavigationQueryRows(
       index,
       patch.rows,
@@ -665,6 +692,7 @@ export class LiveNavigationIndex {
       patch.directories,
       evaluatedAt,
       openQuestionThreadKeys,
+      { approvalRequestThreadKeys, userInputRequestThreadKeys },
     );
     if (index !== next) {
       this.lastPatch = { from: new WeakRef(index), to: next, rows: [...patch.rows.keys()], directories: [...patch.directories.keys()] };
@@ -864,6 +892,9 @@ export class LiveNavigationIndex {
       patch.directories.get(position)!.latestUpdatedAt = latest;
     }
     const inputRequestThreadKeys = this.source.inputKeys();
+    const requestKindKeys = this.source.requestKindKeys?.();
+    const approvalRequestThreadKeys = requestKindKeys?.approvalRequestThreadKeys;
+    const userInputRequestThreadKeys = requestKindKeys?.userInputRequestThreadKeys;
     const openQuestionThreadKeys = this.source.openQuestionKeys?.();
     const expiredAt = this.snoozeExpiredAt;
     this.snoozeExpiredAt = undefined;
@@ -871,13 +902,29 @@ export class LiveNavigationIndex {
     if (!geometry && structural.length === 0) {
       const previousKeys = patch.observation?.inputRequestThreadKeys ?? index.inputRequestThreadKeys;
       const inputKeysChanged = !isDeepStrictEqual(inputRequestThreadKeys, new Set(previousKeys));
+      const previousApprovalKeys = patch.observation?.approvalRequestThreadKeys ?? index.approvalRequestThreadKeys;
+      const approvalKeysChanged = approvalRequestThreadKeys !== undefined
+        && !isDeepStrictEqual(approvalRequestThreadKeys, new Set(previousApprovalKeys));
+      const previousUserInputKeys = patch.observation?.userInputRequestThreadKeys ?? index.userInputRequestThreadKeys;
+      const userInputKeysChanged = userInputRequestThreadKeys !== undefined
+        && !isDeepStrictEqual(userInputRequestThreadKeys, new Set(previousUserInputKeys));
       const previousQuestionKeys = patch.observation?.openQuestionThreadKeys ?? index.openQuestionThreadKeys;
       const questionKeysChanged = openQuestionThreadKeys !== undefined
         && !isDeepStrictEqual(openQuestionThreadKeys, new Set(previousQuestionKeys));
-      if (changed || inputKeysChanged || questionKeysChanged || evaluatedAt !== undefined) {
+      if (changed || inputKeysChanged || approvalKeysChanged || userInputKeysChanged || questionKeysChanged || evaluatedAt !== undefined) {
         patch.observation = {
           observedAt,
           inputRequestThreadKeys,
+          ...(approvalRequestThreadKeys !== undefined
+            ? { approvalRequestThreadKeys }
+            : patch.observation?.approvalRequestThreadKeys !== undefined
+              ? { approvalRequestThreadKeys: patch.observation.approvalRequestThreadKeys }
+              : {}),
+          ...(userInputRequestThreadKeys !== undefined
+            ? { userInputRequestThreadKeys }
+            : patch.observation?.userInputRequestThreadKeys !== undefined
+              ? { userInputRequestThreadKeys: patch.observation.userInputRequestThreadKeys }
+              : {}),
           ...(openQuestionThreadKeys !== undefined
             ? { openQuestionThreadKeys }
             : patch.observation?.openQuestionThreadKeys !== undefined
@@ -893,7 +940,9 @@ export class LiveNavigationIndex {
       // Input requests and open operator questions have their own membership
       // and observation boundaries. A later wave can restore the prior set
       // while advancing its watermark.
-      return inputKeysChanged || questionKeysChanged ? this.publishRowPatch(index, patch) : index;
+      return inputKeysChanged || approvalKeysChanged || userInputKeysChanged || questionKeysChanged
+        ? this.publishRowPatch(index, patch)
+        : index;
     }
     const edit = structural[0];
     if (!geometry && structural.length === 1 && edit) {
@@ -904,7 +953,8 @@ export class LiveNavigationIndex {
         if (isolated) {
           next = replaceNavigationQueryMember(index, edit.member, edit.added ? undefined : this.positions.get(edit.id)!,
             membership.position === undefined ? undefined : { position: membership.position, row: membership.directory },
-            inputRequestThreadKeys, observedAt, openQuestionThreadKeys);
+            inputRequestThreadKeys, observedAt, openQuestionThreadKeys,
+            { approvalRequestThreadKeys, userInputRequestThreadKeys });
           const previousBytes = this.snapshotBytes.get(index);
           if (previousBytes !== undefined) {
             const memberBytes = jsonBytes(edit.member) + Number(index.threads.length > Number(!edit.added));
@@ -912,10 +962,18 @@ export class LiveNavigationIndex {
               : jsonBytes(next.directories[membership.position]) - jsonBytes(index.directories[membership.position]);
             const keysBytes = next.inputRequestThreadKeys === index.inputRequestThreadKeys ? 0
               : jsonBytes([...(next.inputRequestThreadKeys ?? [])]) - jsonBytes([...(index.inputRequestThreadKeys ?? [])]);
+            const approvalKeysBytes = next.approvalRequestThreadKeys === index.approvalRequestThreadKeys ? 0
+              : jsonBytes([...(next.approvalRequestThreadKeys ?? [])]) - jsonBytes([...(index.approvalRequestThreadKeys ?? [])]);
+            const userInputKeysBytes = next.userInputRequestThreadKeys === index.userInputRequestThreadKeys ? 0
+              : jsonBytes([...(next.userInputRequestThreadKeys ?? [])]) - jsonBytes([...(index.userInputRequestThreadKeys ?? [])]);
             const questionKeysBytes = next.openQuestionThreadKeys === index.openQuestionThreadKeys ? 0
               : jsonBytes([...(next.openQuestionThreadKeys ?? [])]) - jsonBytes([...(index.openQuestionThreadKeys ?? [])]);
             const observationBytes = jsonBytes(next.observedAt) - jsonBytes(index.observedAt);
-            this.snapshotBytes.set(next, previousBytes + (edit.added ? memberBytes : -memberBytes) + directoryBytes + keysBytes + questionKeysBytes + observationBytes);
+            this.snapshotBytes.set(
+              next,
+              previousBytes + (edit.added ? memberBytes : -memberBytes) + directoryBytes
+                + keysBytes + approvalKeysBytes + userInputKeysBytes + questionKeysBytes + observationBytes,
+            );
           }
         } else {
           const nextDirectories = patch.directories.size || membership.directory ? index.directories.slice() : index.directories;
@@ -923,6 +981,8 @@ export class LiveNavigationIndex {
           if (membership.position !== undefined) nextDirectories[membership.position] = membership.directory;
           next = createNavigationQuerySnapshot({
             ...index, threads: [...this.rows.values()], directories: nextDirectories, inputRequestThreadKeys,
+            ...(approvalRequestThreadKeys !== undefined ? { approvalRequestThreadKeys } : {}),
+            ...(userInputRequestThreadKeys !== undefined ? { userInputRequestThreadKeys } : {}),
             ...(openQuestionThreadKeys !== undefined ? { openQuestionThreadKeys } : {}),
             observedAt, evaluatedAt: evaluatedAt ?? index.evaluatedAt ?? Date.now(),
           }, undefined, undefined, index);
@@ -944,6 +1004,8 @@ export class LiveNavigationIndex {
     const projects = await this.source.directories(threads);
     const next = createNavigationQuerySnapshot({
       ...projects, coverage: index.coverage, threads, inputRequestThreadKeys,
+      ...(approvalRequestThreadKeys !== undefined ? { approvalRequestThreadKeys } : {}),
+      ...(userInputRequestThreadKeys !== undefined ? { userInputRequestThreadKeys } : {}),
       ...(openQuestionThreadKeys !== undefined ? { openQuestionThreadKeys } : {}),
       observedAt, evaluatedAt: evaluatedAt ?? Date.now(),
     }, undefined, undefined, index);

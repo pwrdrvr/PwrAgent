@@ -7200,6 +7200,16 @@ button.attention-card__row--pick:hover .attention-card__row-label,
   color: var(--text-secondary);
 }
 
+.signal-count--approval,
+.signal-count--input,
+.signal-count--question {
+  color: var(--accent-bright);
+}
+
+.signal-count--failed {
+  color: var(--status-error);
+}
+
 /* Zero is still shown — an idle tab has to read as "nothing running, nothing
    unread", which a vanishing count cannot do. It just stops claiming the
    accent: in this theme the accent is a signal, and nothing is happening.
