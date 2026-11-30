@@ -203,12 +203,17 @@ test("renders a wide assistant markdown findings table without crushing the colu
     await expect(harnessTableMessage.locator(".transcript-message__rule")).toBeVisible();
     await expect(harnessTableMessage.locator("table")).toContainText("Grok Build");
 
+    // The split-off table's toolbar Copy copies the table; the heading above
+    // it stays with the message's Copy.
+    await expect(
+      harnessTableMessage.getByRole("button", { name: "Copy table block" }),
+    ).toHaveCount(0);
     await harnessTableMessage
-      .getByRole("button", { name: "Copy table block" })
+      .getByRole("button", { name: "Copy table", exact: true })
       .click();
     await expect
       .poll(async () => await app.getClipboardSnapshot())
-      .toMatchObject({ text: harnessTableBlock });
+      .toMatchObject({ text: harnessTableBlock.slice(harnessTableBlock.indexOf("| Harness")) });
 
     await harnessProseMessage
       .getByRole("button", { name: "Copy message" })

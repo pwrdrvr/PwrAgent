@@ -2909,19 +2909,22 @@ describe("Tangerine Terminal theme contract", () => {
     expect(cellLogicalRule).toContain("text-align: start;");
     expect(cellLogicalRule).not.toContain("text-align: left;");
 
+    // The toolbar is a row above the table at its inline end, never a layer
+    // over the header row.
     const tableActionsRule = extractRuleBody(css, ".thread-markdown__table-actions");
-    expect(tableActionsRule).toContain("inset-inline-end: 6px;");
-    expect(tableActionsRule).not.toContain("right: 6px;");
+    expect(tableActionsRule).toContain("justify-content: flex-end;");
+    expect(tableActionsRule).not.toContain("position: absolute;");
+    expect(tableActionsRule).not.toContain("right:");
 
     const pinActionVisibleRule = extractRuleBody(
       css,
-      ".thread-markdown__table-wrap[data-can-pin-col=\"true\"] .thread-markdown__table-action--pin",
+      ".thread-markdown__table-frame:has(> .thread-markdown__table-wrap[data-can-pin-col=\"true\"])\n  .thread-markdown__table-action--pin",
     );
     expect(pinActionVisibleRule).toContain("display: inline-flex;");
 
     const emptyActionBarRule = extractRuleBody(
       css,
-      ".thread-markdown__table-wrap:not([data-can-pin-col=\"true\"])\n  .thread-markdown__table-actions:not(:has(.thread-markdown__table-action--expand, .thread-markdown__table-action--copy))",
+      ".thread-markdown__table-frame:not(:has(> .thread-markdown__table-wrap[data-can-pin-col=\"true\"]))\n  > .thread-markdown__table-actions:not(:has(.thread-markdown__table-action--expand, .thread-markdown__table-action--copy))",
     );
     expect(emptyActionBarRule).toContain("display: none;");
 

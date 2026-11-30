@@ -2032,10 +2032,13 @@ Implementation notes remain in a readable bubble.`;
     expect(tableArticle?.querySelector("table.thread-markdown__table")).toBeInTheDocument();
     expect(articles[2]).toHaveTextContent("Implementation notes remain");
 
-    fireEvent.click(screen.getByRole("button", { name: "Copy table block" }));
+    // The split-off table has no header Copy of its own: its toolbar Copy
+    // copies the table, and the message's Copy copies everything.
+    expect(screen.queryByRole("button", { name: "Copy table block" })).toBeNull();
+    fireEvent.click(within(tableArticle!).getByRole("button", { name: "Copy table" }));
 
     await waitFor(() => {
-      expect(copyText).toHaveBeenCalledWith(tableBlock);
+      expect(copyText).toHaveBeenCalledWith(wideMarkdownTable);
     });
     expect(copyText).not.toHaveBeenCalledWith(messageText);
   });
