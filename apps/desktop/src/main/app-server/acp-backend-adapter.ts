@@ -9,6 +9,7 @@ import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
+import { buildPwrAgentChildProcessEnv } from "../child-process-env";
 import {
   acpRuntimeModeSelector,
   findAcpPermissionModeConfigOption,
@@ -4086,6 +4087,10 @@ export class AcpBackendAdapter {
     const observeJobMonitorCatalog = !!readPreference && verifiedJobMonitorCatalogBuild(agent);
     const client = new AcpAgentClient({
       backendId: agent.backendId,
+      terminalBaseEnv: buildPwrAgentChildProcessEnv(
+        process.env,
+        agent.launchDescriptor.env,
+      ),
       ...(antigravity ? {
         antigravityFullAccess: fullAccess,
         assertSessionOwner: (sessionId: string) => {

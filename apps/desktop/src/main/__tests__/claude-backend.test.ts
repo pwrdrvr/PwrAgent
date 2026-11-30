@@ -3269,6 +3269,37 @@ describe("Claude SDK backend", () => {
     expect(f.events.at(-1)?.notification.method).toBe("turn/completed");
   });
 
+  it.skipIf(process.platform === "win32")(
+    "stages a host-managed CLAUDE_ENV_FILE for hydrated turns and cleans it up when the session closes",
+    async () => {
+      let observedEnvFilePath: string | undefined;
+      let observedEnvFileContents: string | undefined;
+      const f = await fixture(async function* (options) {
+        observedEnvFilePath = options.env?.CLAUDE_ENV_FILE;
+        if (observedEnvFilePath) {
+          observedEnvFileContents = await readFile(observedEnvFilePath, "utf8");
+        }
+        yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "ok", content: [{ type: "text", text: "Done." }] } } as SDKMessage;
+        yield { type: "result", subtype: "success", is_error: false, result: "Done." } as SDKMessage;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({
+        threadId,
+        input: [{ type: "text", text: "Run tests" }],
+        shellEnvironment: { PATH: "/fixture/node/bin:/usr/bin", NVM_DIR: "/fixture/nvm" },
+      });
+      await f.waitForTurn();
+      expect(observedEnvFilePath).toBeTruthy();
+      expect(observedEnvFileContents).toContain("unfunction");
+      expect(observedEnvFileContents).toContain("export PATH='/fixture/node/bin:/usr/bin'");
+      expect(observedEnvFileContents).toContain("export NVM_DIR='/fixture/nvm'");
+
+      await f.backend.close();
+      await expect(readFile(observedEnvFilePath!, "utf8")).rejects.toThrow();
+    },
+  );
+
   it("runs a Plan turn in Claude's plan mode and shows its proposal as a plan card", async () => {
     const f = await fixture(async function* (options) {
       yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;

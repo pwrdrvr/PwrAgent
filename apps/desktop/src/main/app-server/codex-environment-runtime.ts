@@ -1414,7 +1414,7 @@ function runShellCommand(
   });
 }
 
-function sanitizeLocalEnvironmentCommandEnv(
+export function sanitizeLocalEnvironmentCommandEnv(
   env: NodeJS.ProcessEnv,
 ): NodeJS.ProcessEnv {
   const sanitized = buildPwrAgentChildProcessEnv(env);
@@ -1422,6 +1422,7 @@ function sanitizeLocalEnvironmentCommandEnv(
     const upperKey = key.toUpperCase();
     if (
       isParentElectronRuntimeEnvKey(upperKey)
+      || isParentDevRunnerEnvKey(upperKey)
       || CAPTURED_COMMAND_TERMINAL_ENV_KEYS.has(upperKey)
     ) {
       delete sanitized[key];
@@ -1499,16 +1500,48 @@ function readCapturedShellEnvironment(
   return Object.keys(parsed).length ? parsed : undefined;
 }
 
-function shouldPersistCapturedShellEnvironmentKey(
-  key: string,
-  value: string,
-): boolean {
-  if (!key || value.includes("\0") || key.includes("=")) {
-    return false;
-  }
-  if (containsUrlUserInfo(value)) {
-    return false;
-  }
+const BLOCKED_CAPTURED_SHELL_ENV_EXACT_KEYS = new Set([
+  "BASH_ENV",
+  "BASHOPTS",
+  "ENV",
+  "IFS",
+  "INIT_CWD",
+  "NODE_ENV",
+  "NODE_ENV_ELECTRON_VITE",
+  "NODE_EXTRA_CA_CERTS",
+  "NODE_OPTIONS",
+  "NPM_COMMAND",
+  "NPM_CONFIG_NODE_GYP",
+  "NPM_CONFIG_USER_AGENT",
+  "NPM_EXECPATH",
+  "NPM_NODE_EXECPATH",
+  "PROMPT_COMMAND",
+  "SHELLOPTS",
+  "ZDOTDIR",
+]);
+
+const BLOCKED_CAPTURED_SHELL_ENV_PREFIXES = [
+  "ANTHROPIC_",
+  "CLAUDE_",
+  "CODEX_",
+  "DYLD_",
+  "ELECTRON_",
+  "GEMINI_",
+  "GROK_",
+  "LD_",
+  "NPM_LIFECYCLE_",
+  "NPM_PACKAGE_",
+  "OPENAI_",
+  "PWRAGENT_",
+  "XAI_",
+] as const;
+
+/**
+ * Keys that must never survive setup-script capture into agent process or tool
+ * environments: secrets, dynamic-loader/shell hijack hooks, harness control
+ * variables, and parent `pnpm dev` / npm lifecycle noise.
+ */
+export function isBlockedCapturedShellEnvironmentKey(key: string): boolean {
   const upperKey = key.toUpperCase();
   if (
     upperKey.includes("TOKEN") ||
@@ -1520,12 +1553,35 @@ function shouldPersistCapturedShellEnvironmentKey(
     upperKey.includes("COOKIE") ||
     upperKey.includes("KEY")
   ) {
+    return true;
+  }
+  if (BLOCKED_CAPTURED_SHELL_ENV_EXACT_KEYS.has(upperKey)) {
+    return true;
+  }
+  return BLOCKED_CAPTURED_SHELL_ENV_PREFIXES.some((prefix) =>
+    upperKey.startsWith(prefix),
+  );
+}
+
+export function shouldPersistCapturedShellEnvironmentKey(
+  key: string,
+  value: string,
+): boolean {
+  if (!key || value.includes("\0") || key.includes("=")) {
     return false;
   }
+  if (containsUrlUserInfo(value)) {
+    return false;
+  }
+  if (isBlockedCapturedShellEnvironmentKey(key)) {
+    return false;
+  }
+  const upperKey = key.toUpperCase();
   if (
     upperKey === "PATH" ||
     upperKey === "MANPATH" ||
     upperKey === "INFOPATH" ||
+    upperKey === "__MISE_DIFF" ||
     upperKey === "JAVA_HOME" ||
     upperKey === "MAVEN_HOME" ||
     upperKey === "GRADLE_HOME" ||
@@ -1543,6 +1599,7 @@ function shouldPersistCapturedShellEnvironmentKey(
   }
   return [
     "NVM_",
+    "FNM_",
     "NODE_",
     "npm_",
     "NPM_",
@@ -1566,6 +1623,21 @@ function shouldPersistCapturedShellEnvironmentKey(
 
 function containsUrlUserInfo(value: string): boolean {
   return /(?:^|[\s,;])(?:[a-z][a-z0-9+.-]*):\/\/[^/\s?#@]+@/i.test(value);
+}
+
+function isParentDevRunnerEnvKey(upperKey: string): boolean {
+  return (
+    upperKey === "NODE_ENV" ||
+    upperKey === "NODE_ENV_ELECTRON_VITE" ||
+    upperKey === "INIT_CWD" ||
+    upperKey === "NPM_EXECPATH" ||
+    upperKey === "NPM_NODE_EXECPATH" ||
+    upperKey === "NPM_COMMAND" ||
+    upperKey === "NPM_CONFIG_USER_AGENT" ||
+    upperKey === "NPM_CONFIG_NODE_GYP" ||
+    upperKey.startsWith("NPM_LIFECYCLE_") ||
+    upperKey.startsWith("NPM_PACKAGE_")
+  );
 }
 
 function isParentElectronRuntimeEnvKey(key: string): boolean {

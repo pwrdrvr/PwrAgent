@@ -541,6 +541,8 @@ export type AcpAgentClientOptions = {
   clientCapabilities?: AcpInitializeClientOptions;
   /** Optional injected terminal host (defaults to an isolated per-client host). */
   clientTerminalHost?: AcpClientTerminalHost;
+  /** Base environment for default client-hosted `terminal/create` processes. */
+  terminalBaseEnv?: NodeJS.ProcessEnv;
   /** Optional MCP-over-ACP bridge for `mcp/{connect,message,disconnect}`. */
   mcpBridge?: AcpMcpBridge;
   /** Invoked when an agent sends `elicitation/complete` (or a dialect equivalent). */
@@ -696,7 +698,10 @@ export class AcpAgentClient {
     this.runtimeCapabilities = options.initialRuntimeCapabilities;
     this.approvalRequesterName = approvalRequesterNameForOptions(options);
     this.dialect = resolveAcpDialect(options.backendId);
-    this.clientTerminals = options.clientTerminalHost ?? new AcpClientTerminalHost({ now: this.now });
+    this.clientTerminals = options.clientTerminalHost ?? new AcpClientTerminalHost({
+      now: this.now,
+      ...(options.terminalBaseEnv ? { baseEnv: options.terminalBaseEnv } : {}),
+    });
     this.clientTerminals.setOnTerminalChange((event) => {
       this.publishEmbeddedTerminalUpdate(event.sessionId, event.terminalId, event.kind);
     });

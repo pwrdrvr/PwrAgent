@@ -7572,7 +7572,43 @@ function buildThreadStartPayload(params: {
   return base;
 }
 
-function mergeCodexShellEnvironmentPolicyConfig(
+const BLOCKED_CODEX_SHELL_ENV_EXACT_KEYS = new Set([
+  "BASH_ENV",
+  "BASHOPTS",
+  "ELECTRON_RENDERER_URL",
+  "ENV",
+  "IFS",
+  "INIT_CWD",
+  "NODE_ENV",
+  "NODE_ENV_ELECTRON_VITE",
+  "NODE_EXTRA_CA_CERTS",
+  "NODE_OPTIONS",
+  "NPM_COMMAND",
+  "NPM_CONFIG_NODE_GYP",
+  "NPM_CONFIG_USER_AGENT",
+  "NPM_EXECPATH",
+  "NPM_NODE_EXECPATH",
+  "PROMPT_COMMAND",
+  "SHELLOPTS",
+  "ZDOTDIR",
+]);
+
+const BLOCKED_CODEX_SHELL_ENV_PREFIXES = [
+  "DYLD_",
+  "LD_",
+  "NPM_LIFECYCLE_",
+  "NPM_PACKAGE_",
+] as const;
+
+function isBlockedCodexHydratedShellEnvKey(key: string): boolean {
+  const upper = key.toUpperCase();
+  return (
+    BLOCKED_CODEX_SHELL_ENV_EXACT_KEYS.has(upper)
+    || BLOCKED_CODEX_SHELL_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix))
+  );
+}
+
+export function mergeCodexShellEnvironmentPolicyConfig(
   config: CodexThreadStartParams["config"] | undefined,
   runtime: CodexThreadEnvironmentRuntime | undefined,
   bundledToolsDirectory?: string,
@@ -7585,27 +7621,39 @@ function mergeCodexShellEnvironmentPolicyConfig(
   const hydratedEnvironment = buildShellEnvironment
     ? buildShellEnvironment(runtime.shellEnvironment, bundledToolsDirectory)
     : runtime.shellEnvironment;
-  const shellEnvironment = Object.fromEntries(
-    Object.entries(hydratedEnvironment).filter(
-      (entry): entry is [string, string] =>
-        typeof entry[0] === "string" &&
-        entry[0].length > 0 &&
-        typeof entry[1] === "string",
-    ),
+  const setEntries = Object.entries(hydratedEnvironment).filter(
+    (entry): entry is [string, string] =>
+      typeof entry[0] === "string" &&
+      entry[0].length > 0 &&
+      typeof entry[1] === "string" &&
+      isShellEnvironmentVariableName(entry[0]) &&
+      !isBlockedCodexHydratedShellEnvKey(entry[0]),
   );
-  if (!Object.keys(shellEnvironment).length) {
+  if (!setEntries.length) {
     return sanitizedConfig;
   }
   const baseConfig = isPlainRecord(sanitizedConfig) ? sanitizedConfig : {};
-  return Object.entries(shellEnvironment).reduce<Record<string, unknown>>(
-    (nextConfig, [key, value]) => {
-      if (isShellEnvironmentVariableName(key)) {
-        nextConfig[`shell_environment_policy.set.${key}`] = value;
-      }
-      return nextConfig;
-    },
-    { ...baseConfig },
-  ) as CodexThreadStartParams["config"];
+  const nextConfig: Record<string, unknown> = {
+    ...baseConfig,
+    // Hydrated threads supply an explicit toolchain PATH and env. Disable
+    // login-shell profile reloading (macOS path_helper / brew shellenv) and
+    // shell snapshots (captured lazy nvm wrapper functions) for this thread so
+    // the hydrated environment survives into tool subprocesses.
+    allow_login_shell: false,
+  };
+  if (isPlainRecord(baseConfig.features)) {
+    nextConfig.features = {
+      ...baseConfig.features,
+      shell_snapshot: false,
+    };
+    delete nextConfig["features.shell_snapshot"];
+  } else {
+    nextConfig["features.shell_snapshot"] = false;
+  }
+  for (const [key, value] of setEntries) {
+    nextConfig[`shell_environment_policy.set.${key}`] = value;
+  }
+  return nextConfig as CodexThreadStartParams["config"];
 }
 
 function sanitizeCodexShellEnvironmentPolicyConfig(
