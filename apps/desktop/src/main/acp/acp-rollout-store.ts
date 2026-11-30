@@ -1,5 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
+import { acpDiffContentIsWholeFile, compactAcpWholeFileDiffContent } from "./acp-file-edit.js";
 import {
   ACP_WORKSPACE_HANDOFF_RECORD, acpWorkspaceHistory, mergeAcpSyntheticHistory, prependAcpWorkspaceHistory,
 } from "./acp-workspace-history.js";
@@ -60,15 +62,24 @@ export function isPwrAgentSyntheticAcpUpdate(
   );
 }
 
-type CachedRolloutRecords = {
+type RolloutStat = {
   ino: bigint;
   size: bigint;
   mtimeNs: bigint;
   ctimeNs: bigint;
+};
+
+type CachedRolloutRecords = RolloutStat & {
   records: AcpRolloutRecord[];
 };
 
 const MAX_CACHED_ROLLOUT_SESSIONS = 32;
+
+/**
+ * Bytes `readUpdatesAsync` reads per step. The event loop runs between steps,
+ * so a large rollout no longer holds the main process for its whole parse.
+ */
+export const ACP_ROLLOUT_READ_CHUNK_BYTES = 256 * 1024;
 
 export class AcpRolloutStore {
   private readonly chunkBuffersBySession = new Map<string, Map<string, ChunkBuffer>>();
@@ -123,25 +134,53 @@ export class AcpRolloutStore {
       this.knownRolloutPaths.delete(rolloutPath);
       return [];
     }
-    const cached = this.recordCache.get(rolloutPath);
-    if (
-      cached
-      && cached.ino === stat.ino
-      && cached.size === stat.size
-      && cached.mtimeNs === stat.mtimeNs
-      && cached.ctimeNs === stat.ctimeNs
-    ) {
-      return [...cached.records];
+    const cached = this.cachedRecordsFor(rolloutPath, stat);
+    if (cached) {
+      return [...cached];
     }
-    const records = readRolloutRecords(rolloutPath);
-    this.setCachedRecords(rolloutPath, {
-      ino: stat.ino,
-      size: stat.size,
-      mtimeNs: stat.mtimeNs,
-      ctimeNs: stat.ctimeNs,
-      records,
-    });
+    const records = readRolloutRecords(rolloutPath, params.backendId);
+    this.setCachedRecords(rolloutPath, { ...stat, records });
     return [...records];
+  }
+
+  /**
+   * `readUpdates` without blocking: the file is read and parsed a chunk at a
+   * time, yielding to the event loop between chunks. A cold open of a large
+   * session reads its rollout before the provider's load is sent.
+   */
+  async readUpdatesAsync(params: {
+    backendId: AcpBackendId;
+    sessionId: string;
+  }): Promise<AcpRolloutRecord[]> {
+    this.flushSession(params.backendId, params.sessionId);
+    const rolloutPath = this.rolloutPath(params.backendId, params.sessionId);
+    const stat = statRolloutFile(rolloutPath);
+    if (!stat) {
+      this.recordCache.delete(rolloutPath);
+      this.knownRolloutPaths.delete(rolloutPath);
+      return [];
+    }
+    const cached = this.cachedRecordsFor(rolloutPath, stat);
+    if (cached) {
+      return [...cached];
+    }
+    // Read only the bytes the stat saw: an append made meanwhile is a later
+    // version, which the next read picks up because the stat no longer
+    // matches the cache.
+    const records = await readRolloutRecordsAsync(rolloutPath, stat.size, params.backendId);
+    const after = statRolloutFile(rolloutPath);
+    if (after && sameRolloutStat(after, stat)) {
+      this.setCachedRecords(rolloutPath, { ...stat, records });
+    }
+    return [...records];
+  }
+
+  private cachedRecordsFor(
+    rolloutPath: string,
+    stat: RolloutStat,
+  ): AcpRolloutRecord[] | undefined {
+    const cached = this.recordCache.get(rolloutPath);
+    return cached && sameRolloutStat(cached, stat) ? cached.records : undefined;
   }
 
   readReplay(params: {
@@ -273,7 +312,7 @@ export class AcpRolloutStore {
     const record: AcpRolloutRecord = {
       type: "update",
       receivedAt: params.receivedAt,
-      update: sanitizePersistedUpdate(params.update),
+      update: compactPersistedUpdate(params.backendId, sanitizePersistedUpdate(params.update)),
     };
     const line = `${JSON.stringify(record)}\n`;
     const lineBytes = BigInt(Buffer.byteLength(line, "utf8"));
@@ -281,13 +320,7 @@ export class AcpRolloutStore {
     let cachedMatchesPreAppend = false;
     if (cached) {
       const preStat = statRolloutFile(rolloutPath);
-      if (
-        preStat
-        && preStat.ino === cached.ino
-        && preStat.size === cached.size
-        && preStat.mtimeNs === cached.mtimeNs
-        && preStat.ctimeNs === cached.ctimeNs
-      ) {
+      if (preStat && sameRolloutStat(preStat, cached)) {
         cachedMatchesPreAppend = true;
       } else {
         this.recordCache.delete(rolloutPath);
@@ -471,6 +504,22 @@ function sanitizePersistedUpdate(
   return rest;
 }
 
+/**
+ * An agent that sends whole files in edit diffs stores only the changed lines
+ * and their context. Rollouts written before this keep whole files and are
+ * cut the same way when read; the file itself is never rewritten.
+ */
+function compactPersistedUpdate(
+  backendId: AcpBackendId,
+  update: Record<string, unknown>,
+): Record<string, unknown> {
+  if (!acpDiffContentIsWholeFile(backendId)) {
+    return update;
+  }
+  const content = compactAcpWholeFileDiffContent(update.content);
+  return content ? { ...update, content } : update;
+}
+
 function streamingChunkKey(
   params: AcpRolloutStoreAppendParams,
 ): string | undefined {
@@ -596,12 +645,14 @@ function rolloutSessionKey(backendId: AcpBackendId, sessionId: string): string {
   return `${backendId}:${sessionId}`;
 }
 
-function statRolloutFile(rolloutPath: string): {
-  ino: bigint;
-  size: bigint;
-  mtimeNs: bigint;
-  ctimeNs: bigint;
-} | undefined {
+function sameRolloutStat(left: RolloutStat, right: RolloutStat): boolean {
+  return left.ino === right.ino
+    && left.size === right.size
+    && left.mtimeNs === right.mtimeNs
+    && left.ctimeNs === right.ctimeNs;
+}
+
+function statRolloutFile(rolloutPath: string): RolloutStat | undefined {
   try {
     const stat = fs.statSync(rolloutPath, { bigint: true });
     return {
@@ -615,20 +666,90 @@ function statRolloutFile(rolloutPath: string): {
   }
 }
 
-function readRolloutRecords(rolloutPath: string): AcpRolloutRecord[] {
+function readRolloutRecords(
+  rolloutPath: string,
+  backendId: AcpBackendId,
+): AcpRolloutRecord[] {
   if (!fs.existsSync(rolloutPath)) {
     return [];
   }
-  return fs
-    .readFileSync(rolloutPath, "utf8")
-    .split(/\r?\n/)
-    .flatMap((line) => {
-      if (!line.trim()) {
-        return [];
+  const records: AcpRolloutRecord[] = [];
+  for (const line of fs.readFileSync(rolloutPath, "utf8").split("\n")) {
+    pushRolloutLine(records, line, backendId);
+  }
+  return records;
+}
+
+async function readRolloutRecordsAsync(
+  rolloutPath: string,
+  byteLength: bigint,
+  backendId: AcpBackendId,
+): Promise<AcpRolloutRecord[]> {
+  let handle: fs.promises.FileHandle;
+  try {
+    handle = await fs.promises.open(rolloutPath, "r");
+  } catch (error) {
+    if (isErrnoException(error) && error.code === "ENOENT") {
+      return [];
+    }
+    throw error;
+  }
+  const records: AcpRolloutRecord[] = [];
+  try {
+    const decoder = new StringDecoder("utf8");
+    const buffer = Buffer.allocUnsafe(ACP_ROLLOUT_READ_CHUNK_BYTES);
+    const length = Number(byteLength);
+    let position = 0;
+    // The start of a line the chunks so far have not finished.
+    let partial = "";
+    while (position < length) {
+      const { bytesRead } = await handle.read(
+        buffer,
+        0,
+        Math.min(buffer.length, length - position),
+        position,
+      );
+      if (bytesRead === 0) {
+        break;
       }
-      const parsed = parseJson(line);
-      return isRolloutRecord(parsed) ? [parsed] : [];
-    });
+      position += bytesRead;
+      const text = decoder.write(buffer.subarray(0, bytesRead));
+      // Search only the new text, so a line spanning many chunks is scanned once.
+      let newline = text.indexOf("\n");
+      if (newline === -1) {
+        partial += text;
+        continue;
+      }
+      pushRolloutLine(records, partial + text.slice(0, newline), backendId);
+      let start = newline + 1;
+      while ((newline = text.indexOf("\n", start)) !== -1) {
+        pushRolloutLine(records, text.slice(start, newline), backendId);
+        start = newline + 1;
+      }
+      partial = text.slice(start);
+    }
+    pushRolloutLine(records, partial + decoder.end(), backendId);
+  } finally {
+    await handle.close();
+  }
+  return records;
+}
+
+function pushRolloutLine(
+  records: AcpRolloutRecord[],
+  line: string,
+  backendId: AcpBackendId,
+): void {
+  // JSON allows the `\r` a CRLF line ending leaves behind.
+  if (!line.trim()) {
+    return;
+  }
+  const parsed = parseJson(line);
+  if (!isRolloutRecord(parsed)) {
+    return;
+  }
+  const update = compactPersistedUpdate(backendId, parsed.update);
+  records.push(update === parsed.update ? parsed : { ...parsed, update });
 }
 
 function parseJson(value: string): unknown {
