@@ -304,4 +304,45 @@ describe("PendingQuestionnaire", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("Update the owner to send screenshots.");
     expect(onChange).not.toHaveBeenCalled();
   });
+
+  it("keeps a screenshot error with its question and clears it when an image is removed", () => {
+    const question = buildFreeformState().questions[0]!;
+    const image = (id: string) => ({
+      id, questionId: "breakfast", name: `${id}.png`, mimeType: "image/png", dataUrl: "data:image/png;base64,AA==",
+    });
+    let state: PendingQuestionnaireState = {
+      ...buildFreeformState(),
+      questions: [question, { ...question, id: "lunch", question: "And lunch?" }],
+      answers: [{ kind: "text", value: "Toast" }, null],
+      images: Array.from({ length: 10 }, (_, index) => image(`full-${index}`)),
+    };
+    const view = () => (
+      <PendingQuestionnaire state={state} onChange={(next) => { state = next; }} onSubmit={() => undefined} />
+    );
+    const { rerender } = render(view());
+    const paste = () => fireEvent.paste(screen.getByRole("textbox", { name: "Other answer" }), {
+      clipboardData: {
+        files: [new File([new Uint8Array([1])], "one-more.png", { type: "image/png" })],
+        items: [],
+        types: ["Files"],
+        getData: () => "",
+      },
+    });
+
+    paste();
+    expect(screen.getByRole("alert")).toHaveTextContent("up to 10 screenshots");
+
+    // The limit is about question 1's paste, not the question showing next.
+    state = { ...state, currentIndex: 1 };
+    rerender(view());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    state = { ...state, currentIndex: 0 };
+    rerender(view());
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Remove full-0.png" }));
+    rerender(view());
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(state.images).toHaveLength(9);
+  });
 });

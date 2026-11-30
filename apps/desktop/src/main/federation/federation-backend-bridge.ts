@@ -118,6 +118,7 @@ import type {
   RemoveNavigationDirectoryResponse,
 } from "@pwragent/shared/contracts/navigation";
 import { conditionalThreadRead } from "../app-server/conditional-thread-read";
+import { MAX_QUESTIONNAIRE_ANSWER_IMAGES } from "../app-server/questionnaire-answer-images";
 import {
   validateArchivedThreadLookup,
   type FederationArchivedThreadLookupRequest,
@@ -510,6 +511,12 @@ async function resolveFederationAnswerImages(
   if (!wireImages) return undefined;
   if (!Array.isArray(wireImages)) {
     throw new Error("Invalid answer images.");
+  }
+  // Refuse before fetching: every blob named here would be downloaded.
+  if (wireImages.length > MAX_QUESTIONNAIRE_ANSWER_IMAGES) {
+    throw new Error(
+      `An answer accepts at most ${MAX_QUESTIONNAIRE_ANSWER_IMAGES} screenshots.`,
+    );
   }
   const images = await resolveFederationTurnInput(
     resolver,

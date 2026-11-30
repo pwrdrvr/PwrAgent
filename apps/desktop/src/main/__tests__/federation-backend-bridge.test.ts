@@ -1160,6 +1160,7 @@ describe("federation backend bridge", () => {
     expect(prepare).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(request.mock.calls)).not.toContain(image.path);
 
+    const resolved: number[] = [];
     const submitServerRequest = vi.fn(async (params: { requestId: string }) => ({
       backend: "claude",
       threadId: "thread-1",
@@ -1179,6 +1180,7 @@ describe("federation backend bridge", () => {
       router,
       backend: { submitServerRequest } as unknown as FederationBackendOperations,
       resolveTurnInput: async (input) => {
+        resolved.push(input.length);
         if (input.some((item) => item.type !== "federationBlob")) {
           throw new Error("Peer paths are forbidden.");
         }
@@ -1227,6 +1229,28 @@ describe("federation backend bridge", () => {
       kind: "error",
       requestId: "answer-with-path",
     }));
+
+    // More screenshots than an answer takes are refused before any blob is
+    // fetched.
+    const submitCalls = submitServerRequest.mock.calls.length;
+    const resolveCalls = resolved.length;
+    await router.routeEnvelope({
+      sourcePeerId: "viewer_one",
+      envelope: envelope("answer-over-limit", {
+        ...answer,
+        requestId: "input-3",
+        answerImages: Array.from({ length: 11 }, (_, index) => ({
+          questionId: "scope",
+          image: { type: "federationBlob", transferId: `blob-${index}` },
+        })),
+      }),
+    });
+    expect(replies).toContainEqual(expect.objectContaining({
+      kind: "error",
+      requestId: "answer-over-limit",
+    }));
+    expect(resolved).toHaveLength(resolveCalls);
+    expect(submitServerRequest.mock.calls).toHaveLength(submitCalls);
   });
 
   it("negotiates launchpad metadata separately from environment actions", () => {

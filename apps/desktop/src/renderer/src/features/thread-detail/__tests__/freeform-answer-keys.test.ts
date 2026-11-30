@@ -9,6 +9,7 @@ type KeyCase = {
   metaKey: boolean;
   ctrlKey: boolean;
   composing: boolean;
+  repeat: boolean;
 };
 
 const booleans = [false, true];
@@ -18,7 +19,9 @@ const cases: KeyCase[] = ["Enter", "a", "Tab"].flatMap((key) =>
     booleans.flatMap((altKey) =>
       booleans.flatMap((metaKey) =>
         booleans.flatMap((ctrlKey) =>
-          booleans.map((composing) => ({ key, shiftKey, altKey, metaKey, ctrlKey, composing }))
+          booleans.flatMap((composing) =>
+            booleans.map((repeat) => ({ key, shiftKey, altKey, metaKey, ctrlKey, composing, repeat }))
+          )
         )
       )
     )
@@ -32,6 +35,7 @@ function keyEvent(keyCase: KeyCase): KeyboardEvent<HTMLElement> {
     altKey: keyCase.altKey,
     metaKey: keyCase.metaKey,
     ctrlKey: keyCase.ctrlKey,
+    repeat: keyCase.repeat,
     keyCode: keyCase.composing ? 229 : keyCase.key === "Enter" ? 13 : 0,
     nativeEvent: { isComposing: keyCase.composing },
   } as unknown as KeyboardEvent<HTMLElement>;
@@ -39,14 +43,16 @@ function keyEvent(keyCase: KeyCase): KeyboardEvent<HTMLElement> {
 
 describe("isAnswerSubmitKey", () => {
   // The composer's rule: only an unmodified Enter outside an IME
-  // composition sends. Shift+Enter and Alt+Enter insert a newline.
+  // composition sends. Shift+Enter and Alt+Enter insert a newline, and a held
+  // Enter's auto-repeat never answers the question the card moved to.
   it.each(cases)("%o", (keyCase) => {
     const expected = keyCase.key === "Enter"
       && !keyCase.shiftKey
       && !keyCase.altKey
       && !keyCase.metaKey
       && !keyCase.ctrlKey
-      && !keyCase.composing;
+      && !keyCase.composing
+      && !keyCase.repeat;
     expect(isAnswerSubmitKey(keyEvent(keyCase))).toBe(expected);
   });
 });

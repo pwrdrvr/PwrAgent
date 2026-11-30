@@ -18216,6 +18216,13 @@ export class DesktopBackendRegistry {
         `An answer accepts at most ${MAX_QUESTIONNAIRE_ANSWER_IMAGES} screenshots.`,
       );
     }
+    // Refuse a screenshot on a question with no Other answer before any file
+    // is copied: a refused submission must leave no thread asset behind.
+    appendQuestionnaireAnswerImages(
+      notification as AppServerToolRequestUserInputNotification,
+      params.response as Record<string, unknown>,
+      params.answerImages.map((entry) => ({ questionId: entry.questionId, path: entry.image.path })),
+    );
     const owned = await ownThreadInputAttachments(
       params.answerImages.map((entry) => entry.image),
       params,

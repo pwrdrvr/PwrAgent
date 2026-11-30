@@ -1761,6 +1761,9 @@ export function TranscriptList(props: TranscriptListProps) {
           ) : null}
           {props.pendingUserInput ? (
             <PendingQuestionnaire
+              // A new request gets a fresh card: screenshot errors and
+              // preparing images belong to the request they came from.
+              key={props.pendingUserInput.requestId}
               busy={props.pendingRequestBusy}
               imagesUnavailableReason={props.pendingUserInputImagesUnavailableReason}
               normalizeImageForUpload={props.desktopApi?.normalizeImageForUpload}

@@ -118,8 +118,12 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
   const question = props.state.questions[props.state.currentIndex];
   const answer = props.state.answers[props.state.currentIndex];
   const freeformRef = useRef<HTMLTextAreaElement | null>(null);
-  const [preparingImageCount, setPreparingImageCount] = useState(0);
-  const [imageError, setImageError] = useState<string>();
+  // Both belong to the question the images were pasted into, which need not
+  // be the one showing by the time they are ready.
+  const [preparingByQuestion, setPreparingByQuestion] = useState<ReadonlyMap<string, number>>(
+    () => new Map(),
+  );
+  const [imageError, setImageError] = useState<{ questionId: string; message: string }>();
   // Images finish preparing after the paste; apply them to the state the
   // operator has by then, not the state they pasted into.
   const latestStateRef = useRef(props.state);
@@ -137,7 +141,13 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
   }
 
   const isLastQuestion = props.state.currentIndex === props.state.questions.length - 1;
+  let preparingImageCount = 0;
+  for (const count of preparingByQuestion.values()) preparingImageCount += count;
+  // Moving on or sending waits for every image; the placeholder shows only
+  // under the question an image is joining.
   const preparingImages = preparingImageCount > 0;
+  const preparingHere = (preparingByQuestion.get(question.id) ?? 0) > 0;
+  const currentImageError = imageError?.questionId === question.id ? imageError.message : undefined;
   const canMoveNext = canAdvanceQuestionnaire(props.state) && !preparingImages;
   const canSubmit = canSubmitQuestionnaire(props.state) && !preparingImages;
   const questionImages = questionnaireQuestionImages(props.state);
@@ -155,22 +165,31 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
   const attachTransferredImages = (dataTransfer: DataTransfer): boolean => {
     const files = getImageFilesFromDataTransfer(dataTransfer);
     if (files.length === 0) return false;
+    const questionId = question.id;
     if (props.imagesUnavailableReason) {
-      setImageError(props.imagesUnavailableReason);
+      setImageError({ questionId, message: props.imagesUnavailableReason });
       return true;
     }
     const capacity = questionnaireImageCapacity(props.state) - preparingImageCount;
     const accepted = files.slice(0, Math.max(0, capacity));
     setImageError(
       accepted.length < files.length
-        ? `You can attach up to ${MAX_QUESTIONNAIRE_IMAGES} screenshots.`
+        ? { questionId, message: `You can attach up to ${MAX_QUESTIONNAIRE_IMAGES} screenshots.` }
         : undefined,
     );
     if (accepted.length === 0) return true;
 
-    const questionId = question.id;
     const startIndex = (props.state.images?.length ?? 0) + preparingImageCount;
-    setPreparingImageCount((current) => current + accepted.length);
+    const adjustPreparing = (delta: number) => {
+      setPreparingByQuestion((current) => {
+        const next = new Map(current);
+        const count = Math.max(0, (next.get(questionId) ?? 0) + delta);
+        if (count === 0) next.delete(questionId);
+        else next.set(questionId, count);
+        return next;
+      });
+    };
+    adjustPreparing(accepted.length);
     void Promise.all(
       accepted.map(async ({ file, type }, index) =>
         await prepareQuestionnaireImage(
@@ -188,12 +207,13 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
         props.onChange(addQuestionnaireImages(current, questionId, images));
       })
       .catch((error: unknown) => {
-        setImageError(
-          error instanceof Error ? error.message : "The screenshot could not be read.",
-        );
+        setImageError({
+          questionId,
+          message: error instanceof Error ? error.message : "The screenshot could not be read.",
+        });
       })
       .finally(() => {
-        setPreparingImageCount((current) => Math.max(0, current - accepted.length));
+        adjustPreparing(-accepted.length);
       });
     return true;
   };
@@ -313,9 +333,9 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
               onDrop={onDrop}
             />
           </label>
-          {questionImages.length > 0 || preparingImages ? (
+          {questionImages.length > 0 || preparingHere ? (
             <div
-              aria-busy={preparingImages || undefined}
+              aria-busy={preparingHere || undefined}
               aria-label="Screenshots"
               className="transcript-questionnaire__images"
               role="group"
@@ -333,6 +353,8 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
                     disabled={props.busy}
                     type="button"
                     onClick={() => {
+                      // A limit or read error is about the set being changed.
+                      setImageError(undefined);
                       props.onChange(removeQuestionnaireImage(props.state, image.id));
                     }}
                   >
@@ -340,7 +362,7 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
                   </button>
                 </div>
               ))}
-              {preparingImages ? (
+              {preparingHere ? (
                 <span
                   aria-label="Preparing screenshot"
                   className="transcript-questionnaire__image transcript-questionnaire__image--pending"
@@ -349,9 +371,9 @@ export function PendingQuestionnaire(props: PendingQuestionnaireProps) {
               ) : null}
             </div>
           ) : null}
-          {imageError ? (
+          {currentImageError ? (
             <p className="transcript-questionnaire__image-error" role="alert">
-              {imageError}
+              {currentImageError}
             </p>
           ) : null}
         </div>

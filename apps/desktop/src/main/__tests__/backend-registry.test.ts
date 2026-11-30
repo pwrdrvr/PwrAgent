@@ -51,6 +51,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  readdir,
   rm,
   stat,
   writeFile,
@@ -14183,11 +14184,14 @@ command = "pnpm dev"
         response: { answers: { scope: { answers: ["Look at this"] }, choice: { answers: ["Yes"] } } },
       };
 
-      // A screenshot on a choice-only question fails, and the card stays
-      // answerable.
+      // A screenshot on a choice-only question fails, keeps no copy, and the
+      // card stays answerable. Different bytes, so a kept copy would sit in
+      // its own content-addressed folder.
+      const refusedPath = path.join(root, "refused.png");
+      await writeFile(refusedPath, Buffer.concat([await readFile(sourcePath), Buffer.from([0])]));
       await expect(registry.submitServerRequest({
         ...answer,
-        answerImages: [{ questionId: "choice", image: { type: "localImage", name: "screen.png", path: sourcePath } }],
+        answerImages: [{ questionId: "choice", image: { type: "localImage", name: "refused.png", path: refusedPath } }],
       })).rejects.toThrow(/Other answer/);
       expect(registry.getPendingRequestForThread({ backend: "codex", threadId: "thread-1" })?.params.requestId)
         .toBe("input-1");
@@ -14207,6 +14211,10 @@ command = "pnpm dev"
       expect(ownedPath).not.toBe(sourcePath);
       expect(ownedPath).toContain(path.join("state", "thread-assets"));
       await expect(readFile(ownedPath)).resolves.toEqual(await readFile(sourcePath));
+      // Only the accepted screenshot's folder exists under the thread's assets.
+      expect(await readdir(path.dirname(path.dirname(ownedPath)))).toEqual([
+        path.basename(path.dirname(ownedPath)),
+      ]);
     } finally {
       await registry.close();
       await rm(root, { force: true, recursive: true });
