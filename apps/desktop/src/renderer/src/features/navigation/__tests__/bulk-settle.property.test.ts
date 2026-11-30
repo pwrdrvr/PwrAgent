@@ -155,6 +155,69 @@ it("counts selected sub-threads inside a selected settled parent's tray for Unse
   });
 });
 
+it("resolves parent-child settle and working state even when selected rows are absent from threadsByKey", () => {
+  const settledParent: NavigationThreadSummary = {
+    id: "sp", title: "Settled Parent", titleSource: "explicit", source: "codex", updatedAt: 1,
+    inbox: { inInbox: false }, linkedDirectories: [], threadStatus: "idle", settledAt: 1_000,
+  };
+  const childOfSettled: NavigationThreadSummary = {
+    id: "sc", title: "Settled Child", titleSource: "explicit", source: "codex", updatedAt: 2,
+    inbox: { inInbox: false }, linkedDirectories: [], threadStatus: "idle",
+    parentThreadId: "sp", parentThreadBackend: "codex",
+  };
+  const settledResult = bulkSettleTargets([settledParent, childOfSettled], new Map(), () => true);
+  expect({
+    settle: settledResult.settle.map((t) => t.id),
+    settleCount: settledResult.settleCount,
+    unsettle: settledResult.unsettle.map((t) => t.id),
+    unsettleCount: settledResult.unsettleCount,
+  }).toEqual({ settle: [], settleCount: 0, unsettle: ["sp"], unsettleCount: 2 });
+
+  const idleParent: NavigationThreadSummary = {
+    id: "ip", title: "Idle Parent", titleSource: "explicit", source: "codex", updatedAt: 3,
+    inbox: { inInbox: false }, linkedDirectories: [], threadStatus: "idle",
+  };
+  const workingChild: NavigationThreadSummary = {
+    id: "wc", title: "Working Child", titleSource: "explicit", source: "codex", updatedAt: 4,
+    inbox: { inInbox: false }, linkedDirectories: [], threadStatus: "active",
+    parentThreadId: "ip", parentThreadBackend: "codex",
+  };
+  const workingResult = bulkSettleTargets([idleParent, workingChild], new Map(), () => true);
+  expect({
+    settle: workingResult.settle.map((t) => t.id),
+    settleCount: workingResult.settleCount,
+    working: workingResult.working,
+  }).toEqual({ settle: [], settleCount: 0, working: 2 });
+});
+
+it("stays linear in threadsByKey when threads have unloaded legacy parent links", () => {
+  class CountingMap<K, V> extends Map<K, V> {
+    iterSteps = 0;
+    override *[Symbol.iterator](): MapIterator<[K, V]> {
+      for (const entry of super[Symbol.iterator]()) {
+        this.iterSteps += 1;
+        yield entry;
+      }
+    }
+  }
+  const n = 200;
+  const byKey = new CountingMap<string, NavigationThreadSummary>();
+  const threads: NavigationThreadSummary[] = [];
+  for (let i = 0; i < n; i += 1) {
+    const thread: NavigationThreadSummary = {
+      id: `t${i}`, title: `Thread ${i}`, titleSource: "explicit", source: "codex", updatedAt: i,
+      inbox: { inInbox: false }, linkedDirectories: [], threadStatus: "idle",
+      ...(i >= 2 ? { parentThreadId: `unloaded-parent-${i}` } : {}),
+    };
+    threads.push(thread);
+    byKey.set(threadSummaryIdentityKey(thread), thread);
+  }
+  const result = bulkSettleTargets(threads.slice(0, 2), byKey, () => true);
+  expect(result.settleCount).toBe(2);
+  // Pre-fix O(n^2) fallback scanned 39,800 entries here; linear indexing visits at most 2n.
+  expect(byKey.iterSteps).toBeLessThanOrEqual(2 * n);
+});
+
 it("keeps Settle's promises for any selection", () => {
-  fc.assert(fc.property(scenario, check), { numRuns: 100 });
+  fc.assert(fc.property(scenario, check), { numRuns: Number(process.env.MBT_RUNS ?? 100) });
 });

@@ -3878,6 +3878,30 @@ function SidebarContent(props: SidebarProps) {
   );
   const bulkArchivableThreads = contextMenuThreads.filter((thread) =>
     canArchiveThread(thread) && threadCanRouteRemoteCapability(thread, "turn_control"));
+  // A selection settles as the single menu does, tray by tray. Memoize so
+  // unrelated Sidebar renders while the menu is open do not re-index all threads.
+  const bulkSettle = useMemo(
+    () =>
+      contextMenuIsBulk && props.onSetThreadSettled
+        ? bulkSettleTargets(
+            contextMenuThreads,
+            navigationThreadByKey,
+            (thread) =>
+              threadSettleOffered(
+                thread,
+                federationTarget ? props.federationOwnerSettle === true : undefined,
+              ),
+          )
+        : undefined,
+    [
+      contextMenuIsBulk,
+      contextMenuThreads,
+      federationTarget,
+      navigationThreadByKey,
+      props.federationOwnerSettle,
+      props.onSetThreadSettled,
+    ],
+  );
   const bulkMarkReadableThreads = contextMenuThreads.filter(threadCanMarkRead);
   const bulkCanMarkRead = bulkMarkReadableThreads.length > 0;
   const bulkHasPinActions =
@@ -4687,10 +4711,6 @@ function SidebarContent(props: SidebarProps) {
           const contextMenuThreadIsSnoozed = Boolean(
             contextMenuPinThread && isThreadSnoozed(contextMenuPinThread, menuSnoozeNow),
           );
-          // A selection settles as the single menu does, tray by tray.
-          const bulkSettle = contextMenuIsBulk && props.onSetThreadSettled
-            ? bulkSettleTargets(contextMenuThreads, navigationThreadByKey, threadCanSettle)
-            : undefined;
           const settleThreads = (threads: NavigationThreadSummary[], settled: boolean): void => {
             setContextMenu(undefined);
             // Only the first request clears the last settle notice, so an

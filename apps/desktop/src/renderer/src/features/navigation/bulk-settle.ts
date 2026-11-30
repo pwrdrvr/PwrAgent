@@ -1,6 +1,9 @@
-import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
+import {
+  buildThreadIdentityKey,
+  type NavigationThreadSummary,
+} from "@pwragent/shared/contracts/navigation";
+import { federatedThreadIdentityKey } from "@pwragent/shared/contracts/federation";
 import { threadSettleRefusal } from "@pwragent/shared/contracts/thread-settle";
-import { resolveThreadParentKey } from "@pwragent/shared/subthreads";
 import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 
 export type BulkSettleTargets = {
@@ -51,15 +54,50 @@ export function bulkSettleTargets(
     const key = threadSummaryIdentityKey(thread);
     if (!live.has(key)) live.set(key, threadsByKey.get(key) ?? thread);
   }
-  const parentOf = (thread: NavigationThreadSummary): string | undefined =>
-    thread.parentThreadId ? resolveThreadParentKey(thread, threadsByKey) : undefined;
+  const getThread = (key: string): NavigationThreadSummary | undefined =>
+    threadsByKey.get(key) ?? live.get(key);
+  let uniqueKeyById: Map<string, string | null> | undefined;
+  const resolveLegacyUniqueParentKey = (parentThreadId: string): string | undefined => {
+    if (!uniqueKeyById) {
+      uniqueKeyById = new Map<string, string | null>();
+      const record = (key: string, candidate: NavigationThreadSummary): void => {
+        const existing = uniqueKeyById!.get(candidate.id);
+        if (existing === undefined) uniqueKeyById!.set(candidate.id, key);
+        else if (existing !== key) uniqueKeyById!.set(candidate.id, null);
+      };
+      for (const [key, candidate] of threadsByKey) record(key, candidate);
+      for (const [key, candidate] of live) {
+        if (!threadsByKey.has(key)) record(key, candidate);
+      }
+    }
+    return uniqueKeyById.get(parentThreadId) ?? undefined;
+  };
+  const parentOf = (thread: NavigationThreadSummary): string | undefined => {
+    const parentThreadId = thread.parentThreadId?.trim();
+    if (!parentThreadId) return undefined;
+    const parentBackend = thread.parentThreadBackend ?? thread.source;
+    const parentTarget = thread.parentThreadInstanceId
+      ? { scope: "remote" as const, instanceId: thread.parentThreadInstanceId }
+      : thread.federation?.ref.target;
+    if (parentTarget) {
+      const federatedKey = federatedThreadIdentityKey({
+        backend: parentBackend,
+        target: parentTarget,
+        threadId: parentThreadId,
+      });
+      if (getThread(federatedKey) !== undefined) return federatedKey;
+    }
+    const explicitKey = buildThreadIdentityKey(parentBackend, parentThreadId);
+    if (getThread(explicitKey) !== undefined || thread.parentThreadBackend) return explicitKey;
+    return resolveLegacyUniqueParentKey(parentThreadId);
+  };
   const ancestors = (key: string, thread: NavigationThreadSummary): string[] => {
     const chain: string[] = [];
     const seen = new Set([key]);
     for (let parentKey = parentOf(thread); parentKey && !seen.has(parentKey) && chain.length < MAX_DEPTH;) {
       chain.push(parentKey);
       seen.add(parentKey);
-      const parent = threadsByKey.get(parentKey);
+      const parent = getThread(parentKey);
       parentKey = parent ? parentOf(parent) : undefined;
     }
     return chain;
@@ -77,7 +115,7 @@ export function bulkSettleTargets(
     }
     const chain = ancestors(key, thread);
     const settledAncestors = chain.filter((ancestor) => {
-      const parent = threadsByKey.get(ancestor);
+      const parent = getThread(ancestor);
       return parent !== undefined && isSettled(parent);
     });
     if (settledAncestors.length > 0) {
@@ -93,34 +131,66 @@ export function bulkSettleTargets(
     return { settle: [], settleCount: 0, unsettle, unsettleCount, working: 0, held: new Map() };
   }
 
-  const children = new Map<string, NavigationThreadSummary[]>();
-  for (const [key, thread] of threadsByKey) {
-    const parentKey = parentOf(thread);
-    if (!parentKey || parentKey === key) continue;
-    const siblings = children.get(parentKey) ?? [];
-    siblings.push(thread);
-    children.set(parentKey, siblings);
-  }
-  const tray = (key: string): NavigationThreadSummary[] => {
-    const result: NavigationThreadSummary[] = [];
-    const seen = new Set([key]);
-    let level = [key];
-    for (let depth = 0; depth < MAX_DEPTH && level.length; depth += 1) {
-      level = level.flatMap((parentKey) => (children.get(parentKey) ?? []).flatMap((child) => {
-        const childKey = threadSummaryIdentityKey(child);
-        if (seen.has(childKey)) return [];
-        seen.add(childKey);
-        result.push(child);
-        return [childKey];
-      }));
-    }
-    return result;
-  };
   let working = 0;
+  const ownIdleCandidates: Array<[string, NavigationThreadSummary, string[]]> = [];
+  for (const candidate of candidates) {
+    if (threadSettleRefusal(candidate[1]) !== undefined) {
+      working += 1;
+      continue;
+    }
+    ownIdleCandidates.push(candidate);
+  }
+  if (ownIdleCandidates.length === 0) {
+    return { settle: [], settleCount: 0, unsettle, unsettleCount, working, held: new Map() };
+  }
+
+  const children = new Map<string, Array<[string, NavigationThreadSummary]>>();
+  const addChild = (key: string, thread: NavigationThreadSummary): void => {
+    if (!thread.parentThreadId) return;
+    const parentKey = parentOf(thread);
+    if (!parentKey || parentKey === key) return;
+    const siblings = children.get(parentKey);
+    if (siblings) siblings.push([key, thread]);
+    else children.set(parentKey, [[key, thread]]);
+  };
+  for (const [key, thread] of threadsByKey) addChild(key, thread);
+  for (const [key, thread] of live) {
+    if (!threadsByKey.has(key)) addChild(key, thread);
+  }
+
+  const busyDepth = new Map<string, number>();
+  const visiting = new Set<string>();
+  const minBusyDepth = (key: string, thread: NavigationThreadSummary): number => {
+    const cached = busyDepth.get(key);
+    if (cached !== undefined) return cached;
+    if (threadSettleRefusal(thread) !== undefined) {
+      busyDepth.set(key, 0);
+      return 0;
+    }
+    const list = children.get(key);
+    if (!list || list.length === 0) {
+      busyDepth.set(key, Infinity);
+      return Infinity;
+    }
+    visiting.add(key);
+    let nearest = Infinity;
+    for (const [childKey, child] of list) {
+      if (visiting.has(childKey)) continue;
+      const childDepth = minBusyDepth(childKey, child);
+      if (childDepth + 1 < nearest) {
+        nearest = childDepth + 1;
+        if (nearest === 1) break;
+      }
+    }
+    visiting.delete(key);
+    busyDepth.set(key, nearest);
+    return nearest;
+  };
+
   const idle = new Set<string>();
   const settleable: Array<[NavigationThreadSummary, string[]]> = [];
-  for (const [key, thread, chain] of candidates) {
-    if (threadSettleRefusal(thread, tray(key)) !== undefined) {
+  for (const [key, thread, chain] of ownIdleCandidates) {
+    if (minBusyDepth(key, thread) <= MAX_DEPTH) {
       working += 1;
       continue;
     }
@@ -132,8 +202,13 @@ export function bulkSettleTargets(
   for (const [thread, chain] of settleable) {
     // The chain runs from the parent up, so the first idle one is nearest.
     const holder = chain.find((ancestor) => idle.has(ancestor));
-    if (holder === undefined) settle.push(thread);
-    else held.set(holder, [...held.get(holder) ?? [], thread]);
+    if (holder === undefined) {
+      settle.push(thread);
+    } else {
+      const list = held.get(holder);
+      if (list) list.push(thread);
+      else held.set(holder, [thread]);
+    }
   }
   return { settle, settleCount: settleable.length, unsettle, unsettleCount, working, held };
 }
