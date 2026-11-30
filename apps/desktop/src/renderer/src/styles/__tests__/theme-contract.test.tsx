@@ -800,6 +800,10 @@ describe("Tangerine Terminal theme contract", () => {
       // Toast stack inset — defined on `.app-toast-stack`, not `:root`. Both
       // of its edges and `useToastStackPlacement` read it. Layout, not theme.
       "app-toast-stack-edge",
+      // A fixed-shape notice's fact row count — set inline on its facts list
+      // from `fixedShape.factRows`, so the card keeps room for every row its
+      // kind can show. Layout, not theme.
+      "app-notice-fact-rows",
       // Automations table sticky stack — defined on `.automations-table`, not
       // `:root`. Column-header height, and the measured row height its run
       // lines offset themselves by; both are layout, not theme.

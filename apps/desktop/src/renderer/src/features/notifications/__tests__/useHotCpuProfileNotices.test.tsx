@@ -107,7 +107,7 @@ it.each([
   };
   await mount([nextBatch]);
   expect(screen.getByRole("button", { name: "Rearm" })).toBeTruthy();
-  expect(screen.getByText(/Saved main-hot-0010\.cpuprofile/)).toBeTruthy();
+  expect(screen.getByText("main-hot-0010.cpuprofile")).toBeTruthy();
 });
 
 it("restores an undismissed post-cap warning after the capture toast was dismissed", async () => {
@@ -134,7 +134,7 @@ it("restores an undismissed post-cap warning after the capture toast was dismiss
   fireEvent.click(screen.getByRole("button", { name: "Dismiss notice" }));
   offer = { ...savedCapture, postCapWarning: warning };
   act(() => onPostCap?.(warning));
-  const warningTitle = "Main process high CPU detected after capture limit";
+  const warningTitle = "Main CPU high after capture limit";
   expect(screen.getByText(warningTitle)).toBeTruthy();
   first.unmount();
 
@@ -224,7 +224,7 @@ it("offers the same Rearm on a post-cap notice when the capture notice is gone",
   const action = dispatch.mock.lastCall?.[0];
   if (action?.type !== "show") throw new Error("Expected a post-cap notice");
   expect(action.notice).toMatchObject({
-    title: "Main process high CPU detected after capture limit",
+    title: "Main CPU high after capture limit",
     actions: [expect.objectContaining({ label: "Rearm" })],
   });
   await act(async () => { await action.notice.actions?.[0].onClick(); });
