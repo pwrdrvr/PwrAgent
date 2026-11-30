@@ -108,7 +108,10 @@ if (!allPlatforms && verifiedFiles && allSpecs?.length) {
   const baseUnitPool = plan.unit.mode === "selected" ? plan.unit.selected : allSpecs;
   plan.unit.windowsMainSelected = docsOnlyMainPush
     ? []
-    : baseUnitPool.filter(({ project, file }) => isWindowsSensitiveUnitFile(file, project, root, sourceCache));
+    : (plan.unit.mode === "selected"
+      ? plan.unit.selected.filter((entry) =>
+        isDirectSelection(entry) && isWindowsSensitiveUnitFile(entry.file, entry.project, root, sourceCache))
+      : baseUnitPool.filter(({ project, file }) => isWindowsSensitiveUnitFile(file, project, root, sourceCache)));
   if (macosNative) {
     plan.unit.macosSelected = docsOnlyMainPush
       ? []

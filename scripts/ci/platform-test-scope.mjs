@@ -52,15 +52,20 @@ const DIRECT_MAIN_SHELL_IMPORT = /from\s+["'][^"']*\/shell\/|from\s+["']\.\.\/sh
 
 // Windows-sensitive unit test rules.
 // `desktop-renderer`, `desktop-renderer-node`, `shared`, `messaging`, and
-// `evals` have zero runtime `process.platform` reads; real-FS/Git `owner-core`
-// and OS-touching `desktop-main` tests remain covered on Windows.
+// `evals` have zero runtime `process.platform` reads; Windows unit runs focus
+// on tests exercising `win32` branches, native helpers, child processes/Git,
+// symlinks/locks, Windows scripts/release checks, and host boot oracles.
+const WIN_UNIT_PATH =
+  /^(?:apps\/desktop\/scripts\/windows-|apps\/desktop\/scripts\/build-windows-|scripts\/release\/|scripts\/ci\/windows-|scripts\/windows-|scripts\/check-desktop-release-metadata\.test\.mjs$)/;
+
+const WIN_UNIT_NAME =
+  /(?:windows|win32|deploy-isolation|production-entry-host\.oracle|headless-host\.boot\.oracle|bundled-git|managed-git|worktree-archive-git|stack-reader-installed-git)/i;
+
 const WIN_UNIT_CODE =
-  /process\.platform\s*[!=]==?\s*["']win32["']|["']win32["']|windows-job-launcher|pwragent-windows-job|powershell|cmd\.exe|git\.exe|bash\.exe|path\.win32|mcp-ipc-relay|node-pty|@napi-rs\/canvas|dugite|StateDb/;
+  /process\.platform\s*[!=]==?\s*["']win32["']|["']win32["']|windows-job-launcher|pwragent-windows-job|powershell|cmd\.exe|git\.exe|bash\.exe|path\.win32|mcp-ipc-relay|node-pty|@napi-rs\/canvas|dugite|symlink|readlink|\bEPERM\b|\bEBUSY\b/;
 
 const UNMOCKED_CHILD_PROCESS = /from\s+["'](?:node:)?child_process["']|require\(\s*["'](?:node:)?child_process["']\s*\)/;
 const MOCKED_CHILD_PROCESS = /vi\.mock\(\s*["'](?:node:)?child_process["']/;
-const UNMOCKED_FS = /from\s+["'](?:node:)?fs(?:\/promises)?["']|require\(\s*["'](?:node:)?fs(?:\/promises)?["']\s*\)/;
-const MOCKED_FS = /vi\.mock\(\s*["'](?:node:)?fs(?:\/promises)?["']/;
 
 const NON_PRODUCT_PATH =
   /^(?:docs\/(?!desktop-e2e-shard-durations\.json$)|\.agents\/skills\/)|\.md$/i;
@@ -107,17 +112,14 @@ export function isWindowsSensitiveUnitFile(file, project, root = process.cwd(), 
   if (project === "owner-core") {
     if (file.includes("/stacks/engine/")) return true;
     const code = readSource(root, file, cache);
-    return (UNMOCKED_FS.test(code) && !MOCKED_FS.test(code))
-      || (UNMOCKED_CHILD_PROCESS.test(code) && !MOCKED_CHILD_PROCESS.test(code))
+    return (UNMOCKED_CHILD_PROCESS.test(code) && !MOCKED_CHILD_PROCESS.test(code))
       || WIN_UNIT_CODE.test(code);
   }
   if (project !== "desktop-main") return false;
-  if (file.startsWith("apps/desktop/scripts/") || file.startsWith("scripts/release/")) return true;
+  if (WIN_UNIT_PATH.test(file) || WIN_UNIT_NAME.test(file)) return true;
   const code = readSource(root, file, cache);
   if (WIN_UNIT_CODE.test(code)) return true;
-  const usesRealProc = UNMOCKED_CHILD_PROCESS.test(code) && !MOCKED_CHILD_PROCESS.test(code);
-  const usesRealFs = UNMOCKED_FS.test(code) && !MOCKED_FS.test(code);
-  return usesRealProc || usesRealFs;
+  return UNMOCKED_CHILD_PROCESS.test(code) && !MOCKED_CHILD_PROCESS.test(code);
 }
 
 export function isMacosRelevantE2eSpec(file) {
