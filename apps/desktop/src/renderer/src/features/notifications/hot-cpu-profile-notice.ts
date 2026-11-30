@@ -140,7 +140,9 @@ export function buildHotCpuPostCapNotice(
     dismissGroup: CPU_PROFILE_DISMISS_GROUP,
     facts: [
       { label: "Detected", value: formatObservationTime(event.capturedAt) },
-      { label: "Captures", value: `${event.captureCount}, limit reached` },
+      // The count alone: Rearm keeps these facts, and a rearmed batch is no
+      // longer at its limit. The title says when this was detected.
+      { label: "Captures", value: String(event.captureCount) },
       ...event.rearm ? [
         { label: "Last", value: event.rearm.profileFilename },
         { label: "Session", value: event.rearm.sessionDirectoryName },

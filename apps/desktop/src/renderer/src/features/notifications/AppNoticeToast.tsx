@@ -27,11 +27,15 @@ const AUTO_DISMISS_MS = 9_000;
 /**
  * A fixed-shape line shows its full text in a tooltip only when the ellipsis
  * cut it. This runs before the document-level tooltip layer sees the same
- * `pointerover`, so the layer reads the attribute this sets.
+ * `pointerover`, so the layer reads the attribute this sets. The widths are
+ * unrounded: `scrollWidth` and `clientWidth` round to whole pixels, and a
+ * line cut by less than one still draws its ellipsis.
  */
 function nameCutText(event: PointerEvent<HTMLElement>): void {
   const line = event.currentTarget;
-  if (line.scrollWidth > line.clientWidth) {
+  const text = line.ownerDocument.createRange();
+  text.selectNodeContents(line);
+  if (text.getBoundingClientRect().width > line.getBoundingClientRect().width) {
     line.setAttribute("data-tooltip", line.textContent ?? "");
   } else {
     line.removeAttribute("data-tooltip");

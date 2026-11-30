@@ -151,6 +151,22 @@ describe("CPU profile notices", () => {
     ));
   });
 
+  // Rearm keeps a notice's facts and replaces only its text line, so no line
+  // below the title may claim the limit once the batch has been rearmed.
+  it("never shows a rearmed batch as at its limit", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.array(event, { minLength: 1, maxLength: 6 }),
+      async (events) => {
+        const versions = await noticeVersions(events, ["rearmed"]);
+        for (const notice of versions.filter((version) => version.status?.state === "success")) {
+          for (const line of visibleLines(notice).slice(1)) {
+            expect(line).not.toMatch(/limit/i);
+          }
+        }
+      },
+    ));
+  });
+
   // The screenshots that reported the wiggle: two captures of one batch, the
   // final one with its limit, 4 of 6 and 5 of 6 in the stack.
   it("draws the final capture and the one before it with the same rows", () => {
