@@ -11,6 +11,7 @@ import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import { remarkPullRequestReferences } from "../remark-pull-request-references";
 import { remarkTableProfile } from "../remark-table-profile";
+import { ensureSyntaxLanguage } from "../syntax-highlight";
 import { toJsxRuntime } from "hast-util-to-jsx-runtime";
 import remarkMath from "remark-math";
 import rehypeKatex from "rehype-katex";
@@ -47,6 +48,12 @@ beforeAll(async () => {
   </MarkdownRenderingOptionsProvider>);
   await waitFor(() => expect(view.container.textContent).toBe("ready"));
   cleanup();
+  // Grammar loading is module-global and asynchronous. Load it before any
+  // fixture so no case depends on whether an earlier case's load has landed.
+  // A warm grammar is also the stricter case: a freshly mounted block then
+  // highlights synchronously, while a block that grew while mounted waits
+  // for the streaming debounce.
+  await expect(ensureSyntaxLanguage("typescript")).resolves.toBe(true);
   vi.clearAllMocks();
 });
 
@@ -72,27 +79,43 @@ const fixtures = {
   rtl: "# عنوان رئيسي\n\nاستخدم `pnpm test` للتحقق.[^ar]\n\n> اقتباس عربي\n>\n> فقرة ثانية\n\n- [x] مهمة أولى\n\n- [ ] مهمة ثانية\n\n- ```ts\n  const x = 1;\n  ```\n  شرح عربي بعد الكود\n\n| المعرّف | الحالة |\n| --- | --- |\n| 1 | جاهز |\n\n[^ar]: نص الحاشية.\n\n",
 };
 
-it.each(Object.entries(fixtures))("matches the original production renderer at streaming cuts: %s", (_name, text) => {
+// The oracle streams the same cuts through the original renderer, so both trees
+// share one mount history and differ only in the renderer. A fresh baseline
+// mount is not an oracle: a code block that grew while mounted defers
+// highlighting to the streaming debounce, while a fresh mount of the same text
+// highlights at once when its grammar is warm.
+function streamAgainstOriginalRenderer() {
+  baseline.enabled = false;
   const actual = render(<StrictMode><ThreadMarkdown text="" /></StrictMode>);
+  baseline.enabled = true;
+  const expected = render(<StrictMode><ThreadMarkdown text="" /></StrictMode>);
+  const stream = (content: string, label: string) => {
+    baseline.enabled = false;
+    actual.rerender(<StrictMode><ThreadMarkdown text={content} /></StrictMode>);
+    baseline.enabled = true;
+    expected.rerender(<StrictMode><ThreadMarkdown text={content} /></StrictMode>);
+    expect(actual.container.innerHTML, label).toBe(expected.container.innerHTML);
+  };
+  return { actual, stream };
+}
+
+it.each(Object.entries(fixtures))("matches the original production renderer at streaming cuts: %s", (_name, text) => {
+  const { stream } = streamAgainstOriginalRenderer();
   const cuts = [...new Set([1, ...Array.from({ length: Math.ceil(text.length / 7) }, (_, i) => Math.min((i + 1) * 7, text.length))])];
-  for (const end of cuts) {
-    const content = text.slice(0, end);
-    baseline.enabled = false;
-    actual.rerender(<StrictMode><ThreadMarkdown text={content} /></StrictMode>);
-    baseline.enabled = true;
-    const expected = render(<ThreadMarkdown text={content} />);
-    expect(actual.container.innerHTML, `cut ${end}`).toBe(expected.container.innerHTML);
-    expected.unmount();
-  }
+  for (const end of cuts) stream(text.slice(0, end), `cut ${end}`);
   // A replacement or truncation must discard the old append lineage.
-  for (const content of ["Replacement\n\n", "Short", text]) {
-    baseline.enabled = false;
-    actual.rerender(<StrictMode><ThreadMarkdown text={content} /></StrictMode>);
-    baseline.enabled = true;
-    const expected = render(<ThreadMarkdown text={content} />);
-    expect(actual.container.innerHTML).toBe(expected.container.innerHTML);
-    expected.unmount();
-  }
+  for (const content of ["Replacement\n\n", "Short", text]) stream(content, `replace with ${JSON.stringify(content.slice(0, 16))}`);
+});
+
+it("compares a fenced block that grew while mounted with its grammar warm", () => {
+  // CI counterexample: rtl at cut 133, after the fences case had warmed the
+  // TypeScript grammar. The fence opens at cut 119 and grows through 133.
+  const { actual, stream } = streamAgainstOriginalRenderer();
+  for (const end of [112, 119, 126, 133]) stream(fixtures.rtl.slice(0, end), `cut ${end}`);
+  const highlightedToken = "code.language-ts span[style]";
+  expect(actual.container.querySelector(highlightedToken)).toBeNull();
+  const fresh = render(<ThreadMarkdown text={fixtures.rtl.slice(0, 133)} />);
+  expect(fresh.container.querySelector(highlightedToken)).not.toBeNull();
 });
 
 it("keeps completed production block nodes mounted without rebuilding their JSX", () => {
