@@ -518,16 +518,16 @@ const OWNER_CHECKS = {
   passing: "passed", failing: "failed", pending: "pending", unknown: undefined,
 } as const;
 
-const MERGE_QUEUE_STATES = new Set<NonNullable<FactoryPullRequestActivity["mergeQueueState"]>>([
+const MERGE_QUEUE_STATES = new Set<NonNullable<FactoryLocalPullRequestState["mergeQueueState"]>>([
   "queued", "group_checks_running", "merging", "unmergeable", "removed",
 ]);
 
 function cachedMergeQueueState(
   status: CachedStatus | undefined,
-): FactoryPullRequestActivity["mergeQueueState"] | undefined {
+): FactoryLocalPullRequestState["mergeQueueState"] | undefined {
   const state = status?.pr.mergeQueue?.state;
-  return state && MERGE_QUEUE_STATES.has(state as NonNullable<FactoryPullRequestActivity["mergeQueueState"]>)
-    ? state as NonNullable<FactoryPullRequestActivity["mergeQueueState"]>
+  return state && MERGE_QUEUE_STATES.has(state as NonNullable<FactoryLocalPullRequestState["mergeQueueState"]>)
+    ? state as NonNullable<FactoryLocalPullRequestState["mergeQueueState"]>
     : undefined;
 }
 
@@ -553,25 +553,22 @@ function canonicalizeRow({ pr, head }: InventoryRow, status: CachedStatus | unde
   };
 }
 
-function enrichInventoryMergeability(
+function cachedMergeabilityForPr(
   pr: FactoryProjectPullRequest,
   fallbackHead: string | undefined,
   enrichment: CachedStatus | undefined,
-): FactoryProjectPullRequest {
-  if (!enrichment || pr.lifecycle !== "open") return pr;
+): Pick<FactoryLocalPullRequestState, "mergeable" | "mergeQueueState"> | undefined {
+  if (!enrichment || pr.lifecycle !== "open") return undefined;
+  if (enrichment.pr.lifecycleState && enrichment.pr.lifecycleState !== "open") return undefined;
   const effectiveHead = pr.revision?.headOid ?? fallbackHead;
   const enrichmentHead = oid(enrichment.pr.headSha);
-  if (!effectiveHead || !enrichmentHead || enrichmentHead !== effectiveHead) return pr;
+  if (!effectiveHead || !enrichmentHead || enrichmentHead !== effectiveHead) return undefined;
   const mergeable = enrichment.pr.mergeState;
   const mergeQueueState = cachedMergeQueueState(enrichment);
-  if (!mergeable && !mergeQueueState) return pr;
+  if (!mergeable && !mergeQueueState) return undefined;
   return {
-    ...pr,
-    activity: {
-      ...pr.activity,
-      ...(mergeable ? { mergeable } : {}),
-      ...(mergeQueueState ? { mergeQueueState } : {}),
-    },
+    ...(mergeable ? { mergeable } : {}),
+    ...(mergeQueueState ? { mergeQueueState } : {}),
   };
 }
 
@@ -655,31 +652,40 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
   const statusFor = (number: number) => canonical.get(statusKey(repository, number));
   const terminalPullRequestNumbers: number[] = [];
   const page = rows.slice(0, limit);
-  const openPullRequests = page.map((row) => {
+  const openEntries = page.map((row) => {
     const number = row.pr.number;
     const scoped = scopedStatus(inventory, row, statusFor(number));
     const status = currentStatus(scoped, inventory.sampledAt);
-    const pr = enrichInventoryMergeability(canonicalizeRow(row, status), row.head, status ?? scoped);
+    const pr = canonicalizeRow(row, status);
     const cached = entry.details.get(number);
     if (cached && status && status.fetchedAt > cached.sampledAt) {
       invalidateChecks(cached, oid(status.pr.headSha), pr.activity?.checks);
     }
     if (pr.lifecycle !== "open") terminalPullRequestNumbers.push(number);
-    return pr;
-  }).filter((pr) => pr.lifecycle === "open");
+    return { pr, fallbackHead: row.head, enrichment: status ?? scoped };
+  }).filter(({ pr }) => pr.lifecycle === "open");
   const localStates = ports.readLocalPrStates
     ? await ports.readLocalPrStates(
       repository,
-      openPullRequests.map((pr) => ({ number: pr.number, headOid: pr.revision?.headOid })),
+      openEntries.map(({ pr }) => ({ number: pr.number, headOid: pr.revision?.headOid })),
       now(),
     )
     : undefined;
-  const pullRequests = localStates?.size
-    ? openPullRequests.map((pr) => {
-      const localState = localStates.get(pr.number);
-      return localState ? { ...pr, localState } : pr;
-    })
-    : openPullRequests;
+  const pullRequests = openEntries.map(({ pr, fallbackHead, enrichment }) => {
+    const threadState = localStates?.get(pr.number);
+    const cachedMerge = cachedMergeabilityForPr(pr, fallbackHead, enrichment);
+    if (!threadState && !cachedMerge) return pr;
+    const localState: FactoryLocalPullRequestState = threadState
+      ? { ...threadState, ...cachedMerge }
+      : {
+        threads: [],
+        agentRunning: false,
+        snoozed: false,
+        settled: false,
+        ...cachedMerge,
+      };
+    return { ...pr, localState };
+  });
   const listedNumbers = new Set(page.map(({ pr }) => pr.number));
   for (const [number, cached] of entry.details) {
     const row = cached.value?.row;

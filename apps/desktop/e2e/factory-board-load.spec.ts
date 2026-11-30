@@ -160,7 +160,11 @@ for (const theme of themes) {
           activity: {
             author: "devon", updatedAt: now - 35 * 60_000,
             size: { additions: 112, deletions: 49, files: 6 },
-            checks: "passed", mergeable: "conflicting",
+            checks: "passed",
+          },
+          localState: {
+            threads: [],
+            agentRunning: false, snoozed: false, settled: false, mergeable: "conflicting",
           },
         },
         {
@@ -218,11 +222,11 @@ for (const theme of themes) {
           activity: {
             author: "casey", updatedAt: now - 15 * 60_000,
             size: { additions: 318, deletions: 24, files: 9 },
-            checks: "passed", review: "approved", mergeable: "mergeable",
+            checks: "passed", review: "approved",
           },
           localState: {
             threads: [{ threadRef: "pwragent://thread/kanban-407?backend=codex", running: false, snoozed: false, settled: false }],
-            agentRunning: false, snoozed: false, settled: false, managedReview: "settled",
+            agentRunning: false, snoozed: false, settled: false, managedReview: "settled", mergeable: "mergeable",
           },
         },
         {
@@ -233,7 +237,11 @@ for (const theme of themes) {
           activity: {
             author: "quinn", updatedAt: now - 22 * 60_000,
             size: { additions: 28, deletions: 19, files: 2 },
-            checks: "passed", mergeQueueState: "queued",
+            checks: "passed",
+          },
+          localState: {
+            threads: [],
+            agentRunning: false, snoozed: false, settled: false, mergeQueueState: "queued",
           },
         },
         {

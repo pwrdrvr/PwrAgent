@@ -1073,7 +1073,14 @@ it("walks through curated semi-auto queues with Pass, Snooze, gated Close & Sett
 it("renders live Kanban columns, collapsible Snoozed/Intake shelf, linked thread drawer actions, and 2D keyboard navigation", async () => {
   const model = list(5);
   // PR #1: Needs you (merge conflicts)
-  model.pullRequests[0]!.activity = { checks: "passed", mergeable: "conflicting", author: "alice" };
+  model.pullRequests[0]!.activity = { checks: "passed", author: "alice" };
+  model.pullRequests[0]!.localState = {
+    threads: [],
+    agentRunning: false,
+    snoozed: false,
+    settled: false,
+    mergeable: "conflicting",
+  };
   // PR #2: Draft / Building (draft + active local agent thread)
   model.pullRequests[1]!.draft = true;
   model.pullRequests[1]!.localState = {
@@ -1085,13 +1092,14 @@ it("renders live Kanban columns, collapsible Snoozed/Intake shelf, linked thread
   // PR #3: Checks & Review (checks running)
   model.pullRequests[2]!.activity = { checks: "pending", author: "bob" };
   // PR #4: Ready to land (checks passed + managed review settled + mergeable)
-  model.pullRequests[3]!.activity = { checks: "passed", mergeable: "mergeable", author: "carol" };
+  model.pullRequests[3]!.activity = { checks: "passed", author: "carol" };
   model.pullRequests[3]!.localState = {
     threads: [{ threadRef: "pwragent://thread/t-ready?backend=codex", running: false, snoozed: false, settled: false }],
     agentRunning: false,
     snoozed: false,
     settled: false,
     managedReview: "settled",
+    mergeable: "mergeable",
   };
   // PR #5: Snoozed / Intake (snoozed local thread)
   model.pullRequests[4]!.activity = { checks: "passed", author: "dave" };
@@ -1169,4 +1177,102 @@ it("persists Kanban / List view selection across remounts", async () => {
   render(<FactoryWindow />);
   expect(await screen.findByRole("group", { name: "Show lanes" })).toBeVisible();
   expect(within(screen.getByRole("group", { name: "Board view" })).getByRole("button", { name: "List" })).toHaveAttribute("aria-pressed", "true");
+});
+
+it("resets the Snoozed/Intake shelf on project switch and keeps a conflicting PR in Needs you after opening its drawer", async () => {
+  const birch = {
+    key: "directory:/example/birch",
+    label: "Birch",
+    path: "/example/birch",
+    origin: { owner: "northwind-labs", repository: "Birch" },
+  };
+  const asterModel = list(2);
+  asterModel.pullRequests[0]!.revision = { headOid, baseOid };
+  asterModel.pullRequests[0]!.activity = { checks: "passed", author: "alice" };
+  asterModel.pullRequests[0]!.localState = {
+    threads: [],
+    agentRunning: false,
+    snoozed: false,
+    settled: false,
+    mergeable: "conflicting",
+  };
+  asterModel.pullRequests[1]!.localState = {
+    threads: [{ threadRef: "pwragent://thread/a-snoozed?backend=codex", running: false, snoozed: true, snoozedUntil: Date.now() + 60_000, settled: false }],
+    agentRunning: false,
+    snoozed: true,
+    snoozedUntil: Date.now() + 60_000,
+    settled: false,
+  };
+
+  const birchModel: FactoryProjectProjection = {
+    projectKey: birch.key,
+    repository: { host: "github.com", owner: "northwind-labs", name: "Birch", id: "repo-B" },
+    authority: { source: "local_owner_github", observedAt },
+    inventory: "observed",
+    truncated: false,
+    pullRequests: [{
+      number: 9,
+      title: "Birch snoozed PR",
+      url: "https://github.com/northwind-labs/Birch/pull/9",
+      lifecycle: "open",
+      draft: false,
+      firstParty: true,
+      localState: {
+        threads: [{ threadRef: "pwragent://thread/b-snoozed?backend=codex", running: false, snoozed: true, snoozedUntil: Date.now() + 60_000, settled: false }],
+        agentRunning: false,
+        snoozed: true,
+        snoozedUntil: Date.now() + 60_000,
+        settled: false,
+      },
+    }],
+  };
+
+  const read = vi.fn(async (request: FactoryProjectReadRequest): Promise<FactoryProjectProjection> => {
+    if (request.projectKey === birch.key) return birchModel;
+    if (!request.selection) return asterModel;
+    return {
+      ...asterModel,
+      selected: {
+        kind: "observed",
+        evidence: {
+          pullRequest: { ...asterModel.pullRequests[0]!, activity: undefined, localState: undefined },
+          revision: { headOid, baseOid },
+          revisionState: "current",
+          ci: "passed",
+          review: "inconclusive",
+          reviewCoverage: "complete",
+          candidate: { kind: "none" },
+          receipts: [],
+          digest: "conflicting-fixture",
+        },
+      },
+    };
+  });
+
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster, birch],
+    readFactoryProject: read,
+    openFactoryThread: vi.fn(async () => {}),
+  });
+
+  render(<FactoryWindow />);
+  await load();
+
+  // Clicking the conflicting PR loads evidence and MUST keep it in Needs you.
+  await click(prRow(1));
+  expect(screen.getByRole("complementary")).toBeVisible();
+  expect(within(screen.getByRole("region", { name: "Needs you" })).getByRole("button", { name: /^Improve cache 1\b/ })).toHaveTextContent("Conflicts");
+
+  // Explicitly expand and then collapse Snoozed / Intake on Aster (sets user override = false).
+  const asterToggle = screen.getByRole("button", { name: /Snoozed \/ Intake/ });
+  await click(asterToggle);
+  expect(asterToggle).toHaveAttribute("aria-expanded", "true");
+  await click(asterToggle);
+  expect(asterToggle).toHaveAttribute("aria-expanded", "false");
+
+  // Switching to Birch (whose ONLY PR is snoozed) must reset the shelf override so Birch auto-expands.
+  await click(screen.getByRole("button", { name: /Aster/ }));
+  await click(await screen.findByRole("option", { name: /^Birch\b/ }));
+  const birchCard = await screen.findByRole("button", { name: /^Birch snoozed PR\b/ });
+  expect(birchCard).toBeVisible();
 });

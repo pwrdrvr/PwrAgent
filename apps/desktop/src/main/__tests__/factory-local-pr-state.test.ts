@@ -300,15 +300,15 @@ describe("collectFactoryProject cached mergeability and local state enrichment",
     expect(github).toHaveBeenCalledTimes(1);
 
     const pr1 = projection.pullRequests.find((pr) => pr.number === 1)!;
-    expect(pr1.activity?.mergeable).toBe("mergeable");
-    expect(pr1.activity?.mergeQueueState).toBe("queued");
+    expect(pr1.localState?.mergeable).toBe("mergeable");
+    expect(pr1.localState?.mergeQueueState).toBe("queued");
     expect(pr1.localState?.managedReview).toBe("settled");
 
     const pr2 = projection.pullRequests.find((pr) => pr.number === 2)!;
-    expect(pr2.activity?.mergeable).toBe("conflicting");
+    expect(pr2.localState?.mergeable).toBe("conflicting");
 
     // Stale cache for OLD_HEAD must NOT pollute PR #3 at HEAD.
     const pr3 = projection.pullRequests.find((pr) => pr.number === 3)!;
-    expect(pr3.activity?.mergeable).toBeUndefined();
+    expect(pr3.localState?.mergeable).toBeUndefined();
   });
 });

@@ -62,8 +62,8 @@ export interface FactoryLinkedThreadSummary {
 }
 
 /**
- * Local PwrAgent thread and managed-review state bridged from owner memory
- * and SQLite without issuing any GitHub GraphQL queries.
+ * Local PwrAgent thread, managed-review, and cached PR status state bridged
+ * from owner memory and SQLite without issuing any GitHub GraphQL queries.
  */
 export interface FactoryLocalPullRequestState {
   /** Local PwrAgent threads attached to this PR (bounded, deduplicated). */
@@ -80,6 +80,10 @@ export interface FactoryLocalPullRequestState {
   managedReview?: "running" | "settled" | "open_findings";
   /** Open finding count when managedReview is "open_findings". */
   openReviewFindings?: number;
+  /** Cached mergeability from the owner's PR status registry (zero extra GraphQL). */
+  mergeable?: "mergeable" | "conflicting" | "unknown";
+  /** Cached merge queue status from the owner's PR status registry. */
+  mergeQueueState?: "queued" | "group_checks_running" | "merging" | "unmergeable" | "removed";
 }
 
 export interface FactoryProjectPullRequest {
@@ -93,7 +97,7 @@ export interface FactoryProjectPullRequest {
   revision?: { headOid: string; baseOid: string } | null;
   /** Present on inventory rows only, never on a selected PR's evidence. */
   activity?: FactoryPullRequestActivity;
-  /** Present on inventory rows only, bridged from local PwrAgent thread & review state. */
+  /** Present on inventory rows only, bridged from local PwrAgent thread, review & cached PR status state. */
   localState?: FactoryLocalPullRequestState;
 }
 
@@ -108,10 +112,6 @@ export interface FactoryPullRequestActivity {
   /** The check rollup of the head commit. Absent when GitHub reported it for another commit. */
   checks?: "passed" | "failed" | "pending" | "absent";
   review?: "approved" | "changes_requested" | "review_required";
-  /** Cached mergeability from the owner's PR status registry (zero extra GraphQL). */
-  mergeable?: "mergeable" | "conflicting" | "unknown";
-  /** Cached merge queue status from the owner's PR status registry. */
-  mergeQueueState?: "queued" | "group_checks_running" | "merging" | "unmergeable" | "removed";
 }
 
 /** The changed files and visual proof of a selected PR, the inputs to its landing risk. */

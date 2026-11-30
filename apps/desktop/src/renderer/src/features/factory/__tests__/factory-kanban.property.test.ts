@@ -76,22 +76,35 @@ const prArb = (number: number): fc.Arbitrary<FactoryProjectPullRequest> => fc.re
     "removed" as const,
   ),
   localState: localStateArb,
-}).map((spec): FactoryProjectPullRequest => ({
-  number,
-  title: `PR ${number}`,
-  url: `https://github.com/northwind-labs/Aster/pull/${number}`,
-  firstParty: spec.firstParty,
-  lifecycle: spec.lifecycle,
-  draft: spec.draft,
-  revision: { headOid: HEAD, baseOid: BASE },
-  activity: {
-    ...(spec.checks ? { checks: spec.checks } : {}),
-    ...(spec.review ? { review: spec.review } : {}),
-    ...(spec.mergeable ? { mergeable: spec.mergeable } : {}),
-    ...(spec.mergeQueueState ? { mergeQueueState: spec.mergeQueueState } : {}),
-  },
-  ...(spec.localState ? { localState: spec.localState } : {}),
-}));
+}).map((spec): FactoryProjectPullRequest => {
+  const localState = spec.localState || spec.mergeable || spec.mergeQueueState
+    ? {
+      threads: spec.localState?.threads ?? [],
+      agentRunning: spec.localState?.agentRunning ?? false,
+      snoozed: spec.localState?.snoozed ?? false,
+      ...(spec.localState?.snoozedUntil !== undefined ? { snoozedUntil: spec.localState.snoozedUntil } : {}),
+      settled: spec.localState?.settled ?? false,
+      ...(spec.localState?.managedReview ? { managedReview: spec.localState.managedReview } : {}),
+      ...(spec.localState?.openReviewFindings !== undefined ? { openReviewFindings: spec.localState.openReviewFindings } : {}),
+      ...(spec.mergeable ? { mergeable: spec.mergeable } : {}),
+      ...(spec.mergeQueueState ? { mergeQueueState: spec.mergeQueueState } : {}),
+    }
+    : undefined;
+  return {
+    number,
+    title: `PR ${number}`,
+    url: `https://github.com/northwind-labs/Aster/pull/${number}`,
+    firstParty: spec.firstParty,
+    lifecycle: spec.lifecycle,
+    draft: spec.draft,
+    revision: { headOid: HEAD, baseOid: BASE },
+    activity: {
+      ...(spec.checks ? { checks: spec.checks } : {}),
+      ...(spec.review ? { review: spec.review } : {}),
+    },
+    ...(localState ? { localState } : {}),
+  };
+});
 
 const intakeRunArb: fc.Arbitrary<FactoryRun> = fc.record({
   id: fc.constantFrom("intake-1", "intake-2"),
@@ -195,15 +208,16 @@ describe("Factory Kanban column classification", () => {
           lifecycle: "open",
           draft: true,
           revision: { headOid: HEAD, baseOid: BASE },
-          activity: { checks: "passed", review: "approved", mergeable: "mergeable" },
-          ...(draftAgentRunning ? {
-            localState: {
-              threads: [{ threadRef: "pwragent://thread/d1?backend=codex", running: true, snoozed: false, settled: false }],
-              agentRunning: true,
-              snoozed: false,
-              settled: false,
-            },
-          } : {}),
+          activity: { checks: "passed", review: "approved" },
+          localState: {
+            threads: draftAgentRunning
+              ? [{ threadRef: "pwragent://thread/d1?backend=codex", running: true, snoozed: false, settled: false }]
+              : [],
+            agentRunning: draftAgentRunning,
+            snoozed: false,
+            settled: false,
+            mergeable: "mergeable",
+          },
         };
 
         const greenPr: FactoryProjectPullRequest = {
@@ -217,16 +231,18 @@ describe("Factory Kanban column classification", () => {
           activity: {
             checks: "passed",
             ...(readySignal === "approved" ? { review: "approved" as const } : {}),
-            ...(readySignal === "mergeable" ? { mergeable: "mergeable" as const } : {}),
-            ...(readySignal === "queued" ? { mergeQueueState: "queued" as const } : {}),
           },
-          ...(readySignal === "settled" ? {
+          ...(readySignal !== "approved" ? {
             localState: {
-              threads: [{ threadRef: "pwragent://thread/r1?backend=codex", running: false, snoozed: false, settled: false }],
+              threads: readySignal === "settled"
+                ? [{ threadRef: "pwragent://thread/r1?backend=codex", running: false, snoozed: false, settled: false }]
+                : [],
               agentRunning: false,
               snoozed: false,
               settled: false,
-              managedReview: "settled",
+              ...(readySignal === "settled" ? { managedReview: "settled" as const } : {}),
+              ...(readySignal === "mergeable" ? { mergeable: "mergeable" as const } : {}),
+              ...(readySignal === "queued" ? { mergeQueueState: "queued" as const } : {}),
             },
           } : {}),
         };

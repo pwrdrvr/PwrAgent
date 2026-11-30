@@ -765,7 +765,7 @@ function FactoryBoard(props: {
                   </div>
                 ) : null}
                 {viewMode === "kanban" ? (
-                  <FactoryKanbanView rows={rows} selectedKey={selected?.key} onSelect={select} />
+                  <FactoryKanbanView key={projectKey ?? "none"} rows={rows} selectedKey={selected?.key} onSelect={select} />
                 ) : (
                   <>
                     <div className="factory-filters" role="group" aria-label="Show lanes">

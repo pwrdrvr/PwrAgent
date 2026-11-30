@@ -14,6 +14,7 @@ import type {
 import { openFindingCount } from "../pr-status/pr-review-offer-coordinator";
 
 const MAX_THREADS_PER_PR = 8;
+const MAX_SCANNED_THREADS_PER_PR = 64;
 const MAX_REVIEWS_PER_THREAD = 20;
 
 export interface FactoryLiveReviewRef {
@@ -57,6 +58,11 @@ function compareThreadSummaries(left: FactoryLinkedThreadSummary, right: Factory
     entry.running ? 0 : (!entry.snoozed && !entry.settled) ? 1 : entry.snoozed ? 2 : 3;
   const diff = rank(left) - rank(right);
   if (diff !== 0) return diff;
+  if (left.snoozed && right.snoozed) {
+    const leftUntil = left.snoozedUntil ?? Number.POSITIVE_INFINITY;
+    const rightUntil = right.snoozedUntil ?? Number.POSITIVE_INFINITY;
+    if (leftUntil !== rightUntil) return leftUntil - rightUntil;
+  }
   return left.threadRef < right.threadRef ? -1 : left.threadRef > right.threadRef ? 1 : 0;
 }
 
@@ -95,18 +101,18 @@ export function summarizeFactoryLocalPrState(input: {
   managedReview?: "running" | "settled" | "open_findings";
   openReviewFindings?: number;
 }): FactoryLocalPullRequestState | undefined {
-  const sorted = [...input.threads].sort(compareThreadSummaries).slice(0, MAX_THREADS_PER_PR);
+  const sortedAll = [...input.threads].sort(compareThreadSummaries);
   const managedReview = input.liveReviewRunning ? "running" : input.managedReview;
-  if (sorted.length === 0 && !managedReview) return undefined;
+  if (sortedAll.length === 0 && !managedReview) return undefined;
 
-  const agentRunning = sorted.some((thread) => thread.running) || managedReview === "running";
-  const settled = sorted.length > 0 && !agentRunning && sorted.every((thread) => thread.settled);
-  const snoozedThreads = sorted.filter((thread) => thread.snoozed);
-  const snoozed = sorted.length > 0
+  const agentRunning = sortedAll.some((thread) => thread.running) || managedReview === "running";
+  const settled = sortedAll.length > 0 && !agentRunning && sortedAll.every((thread) => thread.settled);
+  const snoozedThreads = sortedAll.filter((thread) => thread.snoozed);
+  const snoozed = sortedAll.length > 0
     && !agentRunning
     && !settled
     && snoozedThreads.length > 0
-    && sorted.every((thread) => thread.snoozed || thread.settled);
+    && sortedAll.every((thread) => thread.snoozed || thread.settled);
   const snoozedUntil = snoozed
     ? snoozedThreads.reduce<number | undefined>((earliest, thread) => {
       if (thread.snoozedUntil === undefined) return earliest;
@@ -115,7 +121,7 @@ export function summarizeFactoryLocalPrState(input: {
     : undefined;
 
   return {
-    threads: sorted,
+    threads: sortedAll.slice(0, MAX_THREADS_PER_PR),
     agentRunning,
     snoozed,
     ...(snoozedUntil !== undefined ? { snoozedUntil } : {}),
@@ -141,14 +147,20 @@ export async function collectFactoryLocalPrStates(
   const result = new Map<number, FactoryLocalPullRequestState>();
   if (pullRequests.length === 0) return result;
 
-  // Map live reviews once: exact PR matches when named, or parent-thread fallback when unnamed.
+  // Map live reviews once: exact PR matches when named, or head-scoped parent-thread fallback when unnamed.
   const liveReviewPrNumbers = new Set<number>();
-  const liveReviewParentThreadKeys = new Set<string>();
+  const liveUnnamedReviewsByParent = new Map<string, Array<{ headCommit?: string }>>();
   const prNumbersInPage = new Set(pullRequests.map((pr) => pr.number));
   for (const live of ports.liveReviews()) {
     const namedPrs = live.pullRequests ?? [];
     if (namedPrs.length === 0) {
-      liveReviewParentThreadKeys.add(buildThreadIdentityKey(live.parentBackend, live.parentThreadId));
+      const parentKey = buildThreadIdentityKey(live.parentBackend, live.parentThreadId);
+      let entries = liveUnnamedReviewsByParent.get(parentKey);
+      if (!entries) {
+        entries = [];
+        liveUnnamedReviewsByParent.set(parentKey, entries);
+      }
+      entries.push({ headCommit: live.headCommit?.toLowerCase() });
       continue;
     }
     for (const candidate of namedPrs) {
@@ -163,8 +175,9 @@ export async function collectFactoryLocalPrStates(
     }
   }
 
-  // Gather linked non-archived thread identities per PR, bounded per PR.
-  const threadsByPr = new Map<number, Array<{ key: string; backend: AppServerBackendKind; threadId: string }>>();
+  // Gather linked non-archived thread identities per PR, prioritizing running threads before capping.
+  type ScannedIdentity = { key: string; backend: AppServerBackendKind; threadId: string; running: boolean };
+  const threadsByPr = new Map<number, ScannedIdentity[]>();
   const idsByBackend = new Map<AppServerBackendKind, Set<string>>();
   for (const pr of pullRequests) {
     const prKey = buildPullRequestStatusKey({
@@ -175,20 +188,30 @@ export async function collectFactoryLocalPrStates(
     });
     const rawKeys = ports.linkedThreadKeys(prKey);
     if (!rawKeys || rawKeys.size === 0) continue;
-    const identities: Array<{ key: string; backend: AppServerBackendKind; threadId: string }> = [];
+    const runningIdentities: ScannedIdentity[] = [];
+    const idleIdentities: ScannedIdentity[] = [];
     for (const key of [...rawKeys].sort()) {
       const identity = parseThreadIdentityKey(key);
       if (!identity || ports.isArchived(identity)) continue;
-      identities.push({ key, backend: identity.backend, threadId: identity.threadId });
-      let set = idsByBackend.get(identity.backend);
+      const running = ports.hasActiveTurn(identity);
+      const entry: ScannedIdentity = { key, backend: identity.backend, threadId: identity.threadId, running };
+      if (running || liveUnnamedReviewsByParent.has(key)) {
+        runningIdentities.push(entry);
+      } else {
+        idleIdentities.push(entry);
+      }
+    }
+    const scanned = [...runningIdentities, ...idleIdentities].slice(0, MAX_SCANNED_THREADS_PER_PR);
+    if (scanned.length === 0) continue;
+    for (const entry of scanned) {
+      let set = idsByBackend.get(entry.backend);
       if (!set) {
         set = new Set();
-        idsByBackend.set(identity.backend, set);
+        idsByBackend.set(entry.backend, set);
       }
-      set.add(identity.threadId);
-      if (identities.length >= MAX_THREADS_PER_PR) break;
+      set.add(entry.threadId);
     }
-    if (identities.length > 0) threadsByPr.set(pr.number, identities);
+    threadsByPr.set(pr.number, scanned);
   }
 
   // One batched SQLite overlay read per backend across the entire page.
@@ -216,11 +239,14 @@ export async function collectFactoryLocalPrStates(
 
   for (const pr of pullRequests) {
     const identities = threadsByPr.get(pr.number) ?? [];
+    const prHeadLower = pr.headOid?.toLowerCase();
     let liveReviewRunning = liveReviewPrNumbers.has(pr.number);
     const summaries: FactoryLinkedThreadSummary[] = identities.map((identity) => {
       const overlay = overlaysByKey.get(identity.key);
-      const running = ports.hasActiveTurn(identity);
-      if (liveReviewParentThreadKeys.has(identity.key)) liveReviewRunning = true;
+      const unnamed = liveUnnamedReviewsByParent.get(identity.key);
+      if (unnamed?.some((live) => !live.headCommit || !prHeadLower || live.headCommit === prHeadLower)) {
+        liveReviewRunning = true;
+      }
       const settled = overlay?.settledAt !== undefined;
       const snoozedUntil = overlay?.snoozedUntil;
       const snoozed = !settled
@@ -229,7 +255,7 @@ export async function collectFactoryLocalPrStates(
         && now < snoozedUntil;
       return {
         threadRef: buildThreadUrl({ backend: identity.backend, threadId: identity.threadId }),
-        running,
+        running: identity.running,
         snoozed,
         ...(snoozed ? { snoozedUntil } : {}),
         settled,
@@ -241,7 +267,7 @@ export async function collectFactoryLocalPrStates(
     if (!liveReviewRunning && pr.headOid && identities.length > 0) {
       const seenReviewIds = new Set<string>();
       const covering: ThreadReview[] = [];
-      for (const identity of identities) {
+      for (const identity of identities.slice(0, MAX_THREADS_PER_PR)) {
         for (const review of getThreadReviews(identity)) {
           if (seenReviewIds.has(review.id)) continue;
           if (!reviewMatchesRepoPr(review, repository, pr.number)) continue;
