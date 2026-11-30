@@ -6084,11 +6084,11 @@ describe("Sidebar", () => {
     const menu = screen.getByRole("menu", { name: "Actions for 4 threads selected" });
     const shape = [...menu.children].map((node) => node.getAttribute("role") === "separator"
       ? "|" : [...node.querySelectorAll("[role^='menuitem']")].map((item) => item.querySelector("span")?.textContent ?? item.textContent));
-    // The child goes with its parent's tray; the working thread stays.
-    expect(shape).toContainEqual(["Settle 2 Threads", "Archive 4 Threads"]);
+    // The child goes with its parent's tray and counts toward the label; the working thread stays.
+    expect(shape).toContainEqual(["Settle 3 Threads", "Archive 4 Threads"]);
     expect(shape.filter((part) => part === "|")).toHaveLength(shape.length >> 1);
-    expect(within(menu).getByRole("menuitem", { name: "Settle 2 Threads. Skips 1 thread working" })).toBeInTheDocument();
-    await act(async () => { fireEvent.click(within(menu).getByRole("menuitem", { name: /^Settle 2 Threads/ })); });
+    expect(within(menu).getByRole("menuitem", { name: "Settle 3 Threads. Skips 1 thread working" })).toBeInTheDocument();
+    await act(async () => { fireEvent.click(within(menu).getByRole("menuitem", { name: /^Settle 3 Threads/ })); });
     // Only the first request clears the last settle notice, so a refusal of
     // the parent stays shown while the rest settle.
     expect(onSetThreadSettled.mock.calls.map(([thread, settled, options]) => [thread.id, settled, options]))
@@ -6099,8 +6099,51 @@ describe("Sidebar", () => {
     onSetThreadSettled.mockClear();
     refused.add(parent.id);
     fireEvent.contextMenu(row("Root"));
-    await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: /^Settle 2 Threads/ })); });
+    await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: /^Settle 3 Threads/ })); });
     expect(onSetThreadSettled.mock.calls.map(([thread]) => thread.id)).toEqual([parent.id, child.id, root.id]);
+  });
+
+  it("counts selected sub-threads in the bulk Unsettle label while unsettling only the settled parent", async () => {
+    const parent: NavigationThreadSummary = {
+      ...sharedThread,
+      id: "thread-settled-parent",
+      title: "Settled Parent",
+      updatedAt: sharedThread.updatedAt,
+      settledAt: 1_000,
+      inbox: { inInbox: false },
+    };
+    const child: NavigationThreadSummary = {
+      ...sharedThread,
+      id: "thread-settled-child",
+      title: "Tray Child",
+      updatedAt: sharedThread.updatedAt - 1,
+      parentThreadId: parent.id,
+      inbox: { inInbox: false },
+    };
+    const threads = [parent, child];
+    const onSetThreadSettled = vi.fn(async (
+      thread: NavigationThreadSummary,
+      _settled: boolean,
+    ) => ({
+      backend: thread.source,
+      threadId: thread.id,
+    }));
+    render(<Sidebar backends={backends} browseMode="recents" directories={directories}
+      inboxThreads={threads} threads={threads} loading={false}
+      onArchiveThread={async () => undefined} onSetThreadSettled={onSetThreadSettled}
+      onSetThreadParent={async () => undefined}
+      onSelectThread={() => undefined} onBrowseModeChange={() => undefined}
+      onCreateThread={async () => undefined} onOpenLaunchpad={async () => undefined} />);
+
+    const row = (title: string) => screen.getByRole("button", { name: title });
+    fireEvent.click(row("Settled Parent"), { metaKey: true });
+    fireEvent.click(row("Tray Child"), { metaKey: true });
+    fireEvent.contextMenu(row("Tray Child"));
+    const menu = screen.getByRole("menu", { name: "Actions for 2 threads selected" });
+    expect(within(menu).getByRole("menuitem", { name: "Unsettle 2 Threads" })).toBeInTheDocument();
+    await act(async () => { fireEvent.click(within(menu).getByRole("menuitem", { name: "Unsettle 2 Threads" })); });
+    expect(onSetThreadSettled.mock.calls.map(([thread, settled]) => [thread.id, settled]))
+      .toEqual([[parent.id, false]]);
   });
 
   it("limits each batch action to its compatible thread subset", async () => {

@@ -6,8 +6,12 @@ import { threadSummaryIdentityKey } from "../../lib/federated-thread-events";
 export type BulkSettleTargets = {
   /** Threads to settle, each once: a tray goes with its settled parent. */
   settle: NavigationThreadSummary[];
+  /** Selected threads the Settle action will move into Settled, including held descendants. */
+  settleCount: number;
   /** Selected threads settled now. */
   unsettle: NavigationThreadSummary[];
+  /** Selected threads the Unsettle action will bring out of Settled, including selected tray descendants. */
+  unsettleCount: number;
   /** Selected threads left alone because they or their loaded tray work. */
   working: number;
   /**
@@ -61,21 +65,33 @@ export function bulkSettleTargets(
     return chain;
   };
   const unsettle: NavigationThreadSummary[] = [];
+  const unsettleKeys = new Set<string>();
+  const settledTrayAncestors: string[][] = [];
   const candidates: Array<[string, NavigationThreadSummary, string[]]> = [];
   for (const [key, thread] of live) {
     if (!offered(thread)) continue;
     if (isSettled(thread)) {
       unsettle.push(thread);
+      unsettleKeys.add(key);
       continue;
     }
     const chain = ancestors(key, thread);
-    if (chain.some((ancestor) => {
+    const settledAncestors = chain.filter((ancestor) => {
       const parent = threadsByKey.get(ancestor);
       return parent !== undefined && isSettled(parent);
-    })) continue;
+    });
+    if (settledAncestors.length > 0) {
+      settledTrayAncestors.push(settledAncestors);
+      continue;
+    }
     candidates.push([key, thread, chain]);
   }
-  if (candidates.length === 0) return { settle: [], unsettle, working: 0, held: new Map() };
+  const unsettleCount = unsettle.length + settledTrayAncestors.filter((settledAncestors) =>
+    settledAncestors.every((ancestor) => unsettleKeys.has(ancestor)),
+  ).length;
+  if (candidates.length === 0) {
+    return { settle: [], settleCount: 0, unsettle, unsettleCount, working: 0, held: new Map() };
+  }
 
   const children = new Map<string, NavigationThreadSummary[]>();
   for (const [key, thread] of threadsByKey) {
@@ -119,5 +135,5 @@ export function bulkSettleTargets(
     if (holder === undefined) settle.push(thread);
     else held.set(holder, [...held.get(holder) ?? [], thread]);
   }
-  return { settle, unsettle, working, held };
+  return { settle, settleCount: settleable.length, unsettle, unsettleCount, working, held };
 }

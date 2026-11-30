@@ -4793,14 +4793,14 @@ function SidebarContent(props: SidebarProps) {
                         {bulkSettle?.settle.length ? (
                           <button
                             aria-label={bulkSettle.working
-                              ? `Settle ${formatThreadCount(bulkSettle.settle.length)}. Skips ${formatThreadCount(bulkSettle.working).toLowerCase()} working`
+                              ? `Settle ${formatThreadCount(bulkSettle.settleCount)}. Skips ${formatThreadCount(bulkSettle.working).toLowerCase()} working`
                               : undefined}
                             className={bulkSettle.working ? "thread-context-menu__button--stacked" : undefined}
                             role="menuitem"
                             type="button"
                             onClick={() => settleThreads(bulkSettle.settle, true)}
                           >
-                            <span>Settle {formatThreadCount(bulkSettle.settle.length)}</span>
+                            <span>Settle {formatThreadCount(bulkSettle.settleCount)}</span>
                             {bulkSettle.working ? (
                               <span className="thread-context-menu__item-detail">
                                 Skips {formatThreadCount(bulkSettle.working).toLowerCase()} working
@@ -4827,7 +4827,7 @@ function SidebarContent(props: SidebarProps) {
                             type="button"
                             onClick={() => settleThreads(bulkSettle.unsettle, false)}
                           >
-                            Unsettle {formatThreadCount(bulkSettle.unsettle.length)}
+                            Unsettle {formatThreadCount(bulkSettle.unsettleCount)}
                           </button>
                         ) : null}
                         {bulkArchivableThreads.length > 0 ? (

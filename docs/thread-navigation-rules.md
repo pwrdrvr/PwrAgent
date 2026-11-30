@@ -223,7 +223,9 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     Archive. A selected sub-thread whose selected parent is also settled goes
     with that parent's tray instead of being settled on its own, unless the
     owner refuses the parent, and a thread whose tray works is left alone;
-    the item says how many. Only the selection's first request clears the
+    the menu labels count every selected thread settled or unsettled (including
+    selected sub-threads carried by a selected ancestor's tray) alongside how
+    many busy threads stay. Only the selection's first request clears the
     last settle notice, so a refusal stays shown while the rest settle.
   - Federation: `thread_settle_snooze` plus a `thread_navigation` grant.
     Without both, a peer's rows offer no Settle and its projects draw no

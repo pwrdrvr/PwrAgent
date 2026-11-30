@@ -62,11 +62,15 @@ function check(input: Scenario) {
   const tray = (i: number): number[] => input.parents.flatMap((_, j) => ancestors(j).includes(i) ? [j] : []);
   const works = (i: number) => [i, ...tray(i)].some((j) => input.working[j]);
   const settle = new Set(result.settle.map(index));
+  const unsettle = new Set(result.unsettle.map(index));
   const after = (i: number) => settledNow(i) || settle.has(i);
+  const inSettledBefore = (i: number) => settledNow(i) || ancestors(i).some(settledNow);
   const inSettledAfter = (i: number) => after(i) || ancestors(i).some(after);
+  const stillSettledAfterUnsettle = (i: number) => settledNow(i) && !unsettle.has(i);
+  const inSettledAfterUnsettle = (i: number) =>
+    stillSettledAfterUnsettle(i) || ancestors(i).some(stillSettledAfterUnsettle);
   // Could be settled on its own: offered, not settled, not inside a settled tray, nothing in its tray working.
-  const eligible = (i: number) => input.selected[i]! && input.offered[i]! && !settledNow(i)
-    && !ancestors(i).some(settledNow);
+  const eligible = (i: number) => input.selected[i]! && input.offered[i]! && !inSettledBefore(i);
 
   const label = JSON.stringify({ settle: [...settle], unsettle: result.unsettle.map(index), working: result.working });
   for (let i = 0; i < COUNT; i += 1) {
@@ -80,6 +84,23 @@ function check(input: Scenario) {
     .toEqual({ label, unsettle: [...Array(COUNT).keys()].filter((i) => input.selected[i] && input.offered[i] && settledNow(i)) });
   expect({ label, working: result.working })
     .toEqual({ label, working: [...Array(COUNT).keys()].filter((i) => eligible(i) && works(i)).length });
+  // Label counts reflect every selected thread affected (including selected
+  // sub-threads carried by a selected ancestor's tray), matching Archive.
+  expect({ label, settleCount: result.settleCount })
+    .toEqual({
+      label,
+      settleCount: [...Array(COUNT).keys()].filter(
+        (i) => input.selected[i] && input.offered[i] && !inSettledBefore(i) && inSettledAfter(i),
+      ).length,
+    });
+  expect({ label, unsettleCount: result.unsettleCount })
+    .toEqual({
+      label,
+      unsettleCount: [...Array(COUNT).keys()].filter(
+        (i) => input.selected[i] && input.offered[i]
+          && (unsettle.has(i) || (inSettledBefore(i) && !inSettledAfterUnsettle(i))),
+      ).length,
+    });
 
   // When the owner refuses every tray (it checks sub-threads this window has
   // not loaded), the threads each refusal releases are tried on their own:
@@ -110,6 +131,28 @@ it("settles an idle sub-thread whose parent works, and leaves the parent", () =>
   check({ parents: [-1, 0, -1, -1, -1, -1, -1], settled: Array(COUNT).fill(false), pinned: Array(COUNT).fill(false),
     working: [true, false, false, false, false, false, false], offered: Array(COUNT).fill(true),
     selected: [true, true, false, false, false, false, false] });
+});
+
+it("counts all 7 selected threads when 2 selected parents carry 5 selected sub-threads", () => {
+  check({
+    parents: [-1, 0, 0, -1, 3, 3, 3],
+    settled: Array(COUNT).fill(false),
+    pinned: Array(COUNT).fill(false),
+    working: Array(COUNT).fill(false),
+    offered: Array(COUNT).fill(true),
+    selected: Array(COUNT).fill(true),
+  });
+});
+
+it("counts selected sub-threads inside a selected settled parent's tray for Unsettle", () => {
+  check({
+    parents: [-1, 0, 0, -1, 3, 3, 3],
+    settled: [true, false, false, true, false, false, false],
+    pinned: Array(COUNT).fill(false),
+    working: Array(COUNT).fill(false),
+    offered: Array(COUNT).fill(true),
+    selected: Array(COUNT).fill(true),
+  });
 });
 
 it("keeps Settle's promises for any selection", () => {
