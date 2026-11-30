@@ -528,6 +528,8 @@ import {
   createFederationEnrollmentInvite,
   decodeFederationInvite,
   encodeFederationInvite,
+  HOSTED_FEDERATION_PIN_PREFIX,
+  isHostedFederationEndpoint,
 } from "./federation-enrollment";
 import { searchFederatedContent } from "./federated-content-search-service";
 import type { ThreadSearchRequest, ThreadSearchResponse } from "@pwragent/shared/contracts/thread-search";
@@ -3073,7 +3075,8 @@ export class DesktopFederationRuntime {
     state.write("gatewayPublicKey", payload.gatewayPublicKeyPem);
     state.write(
       "gatewayNoisePublicKey",
-      payload.gatewayNoisePublicKey,
+      payload.transport === "hosted-wss"
+        ? HOSTED_FEDERATION_PIN_PREFIX + payload.gatewayUrl : payload.gatewayNoisePublicKey,
     );
     // A new gateway identity invalidates any endpoint memory from before.
     state.write("gatewayLastEndpoint", "");
@@ -4987,14 +4990,10 @@ export class DesktopFederationRuntime {
     this.router = router;
     this.subscribeLocalBackendEvents();
 
-    const noise =
-      await getDesktopSettingsService().getOrCreateFederationNoiseStaticKeyPair();
-    if (startupAborted()) return;
-    const noiseStatic = noiseKeyPairFromRawPrivate(
-      Buffer.from(noise.privateKeyBase64, "base64"),
-    );
-
     if (mode === "gateway" || mode === "dual") {
+      const noise = await getDesktopSettingsService().getOrCreateFederationNoiseStaticKeyPair();
+      if (startupAborted()) return;
+      const noiseStatic = noiseKeyPairFromRawPrivate(Buffer.from(noise.privateKeyBase64, "base64"));
       const gatewayIdentity = await getDesktopSettingsService()
         .getOrCreateFederationIdentityKeyPair();
       if (startupAborted()) return;
@@ -5189,6 +5188,11 @@ export class DesktopFederationRuntime {
     const gatewayNoisePublicKeyBase64 = desktopFederationState.read(
       "gatewayNoisePublicKey",
     );
+    const hostedEndpoint = gatewayNoisePublicKeyBase64?.startsWith(HOSTED_FEDERATION_PIN_PREFIX)
+      ? gatewayNoisePublicKeyBase64.slice(HOSTED_FEDERATION_PIN_PREFIX.length) : undefined;
+    if (hostedEndpoint !== undefined && (gatewayUrl !== hostedEndpoint || !isHostedFederationEndpoint(gatewayUrl))) {
+      throw new Error("Hosted federation requires the exact pinned WSS endpoint. Re-import the federation invite.");
+    }
     if (!gatewayNoisePublicKeyBase64) {
       throw new Error(
         "Federation client mode is missing its pinned gateway encryption key. Re-import the federation invite.",
@@ -5205,8 +5209,6 @@ export class DesktopFederationRuntime {
       .getOrCreateFederationIdentityKeyPair();
     const settingsService = getDesktopSettingsService();
     const config = this.readRuntimeConfig();
-    const cloudflareCredentials =
-      await settingsService.resolveFederationCloudflareCredentials();
     const sshEndpoint = isFederationSshEndpointUrl(gatewayUrl)
       ? parseFederationSshEndpoint(gatewayUrl)
       : undefined;
@@ -5216,11 +5218,13 @@ export class DesktopFederationRuntime {
     // wss:// URL", which would hand the Access bearer token and the mTLS client
     // key to every TLS endpoint in the fallback list.
     const acceptsCloudflareCredentials =
-      federationEndpointAcceptsCloudflareCredentials({
+      hostedEndpoint === undefined && federationEndpointAcceptsCloudflareCredentials({
         endpoint: gatewayUrl,
         cloudflareEndpoint: config.cloudflareEndpoint,
         configuredEndpointCount: this.configuredEndpoints.length,
       });
+    const cloudflareCredentials = acceptsCloudflareCredentials
+      ? await settingsService.resolveFederationCloudflareCredentials() : {};
     const cloudflareMtlsEnabled =
       acceptsCloudflareCredentials
       && config.cloudflareMtlsEnabled;
@@ -5267,8 +5271,8 @@ export class DesktopFederationRuntime {
     const cloudflareAccessToken = cloudflareSignIn
       ? await cloudflareSignIn.accessToken(gatewayUrl)
       : undefined;
-    const noise =
-      await settingsService.getOrCreateFederationNoiseStaticKeyPair();
+    const noise = hostedEndpoint === undefined
+      ? await settingsService.getOrCreateFederationNoiseStaticKeyPair() : undefined;
     this.gatewayUrl = gatewayUrl;
     const connectionGeneration = ++this.connectionGeneration;
     this.store().appendAudit({
@@ -5348,13 +5352,10 @@ export class DesktopFederationRuntime {
       clientPrivateKey: cloudflareMtlsEnabled
         ? cloudflareCredentials.clientPrivateKey
         : undefined,
-      noiseStatic: noiseKeyPairFromRawPrivate(
-        Buffer.from(noise.privateKeyBase64, "base64"),
-      ),
-      gatewayNoisePublicKey: Buffer.from(
-        gatewayNoisePublicKeyBase64,
-        "base64",
-      ),
+      ...(noise ? {
+        noiseStatic: noiseKeyPairFromRawPrivate(Buffer.from(noise.privateKeyBase64, "base64")),
+        gatewayNoisePublicKey: Buffer.from(gatewayNoisePublicKeyBase64, "base64"),
+      } : {}),
       onClose: (info) => {
         if (
           this.stopping ||

@@ -9,6 +9,10 @@ loopback gateway listener published through Cloudflare Tunnel. Direct
 localhost/LAN WebSocket URLs use the same PwrAgent enrollment and peer
 authentication.
 
+The experimental [hosted relay](../packages/federation/relay/README.md) lets
+owners and viewers connect over one WSS endpoint and limits relay traffic to
+thread discovery, navigation events, and paged reads.
+
 ## Security Boundaries
 
 Federation uses two independent admission layers:
