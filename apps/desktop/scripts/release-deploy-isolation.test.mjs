@@ -134,17 +134,25 @@ describe("deployment pnpm executable guard", () => {
   });
 });
 
-it("keeps both release stages out of repeated paired pnpm deployments", () => {
+it("isolates release stages and applies patches for deployed dependencies", () => {
   const root = mkdtempSync(join(tmpdir(), "pwragent-deploy-isolation-"));
   try {
     const pnpmCli = requirePinnedNativePnpm(process.env.npm_execpath, root);
     const desktop = join(root, "desktop");
     mkdirSync(desktop);
-    writeFileSync(join(root, "package.json"), JSON.stringify({ private: true }));
+    writeFileSync(join(root, "package.json"), JSON.stringify({
+      private: true,
+      // Model a root-only patch with a package that has no transitive dependencies.
+      devDependencies: { khroma: "2.1.0" },
+    }));
     cpSync(fileURLToPath(new URL("../../../patches/playwright@1.63.0.patch", import.meta.url)), join(root, "development.patch"));
+    cpSync(fileURLToPath(new URL("../../../patches/khroma@2.1.0.patch", import.meta.url)), join(root, "workspace.patch"));
     writeFileSync(join(root, "pnpm-workspace.yaml"), [
       "packages:", "  - desktop", "globalPnpmfile: null",
-      "patchedDependencies:", "  playwright@1.63.0: development.patch", "",
+      "patchedDependencies:",
+      "  playwright@1.63.0: development.patch",
+      "  khroma@2.1.0: workspace.patch",
+      "",
     ].join("\n"));
     writeFileSync(join(desktop, "package.json"), JSON.stringify({
       name: "deploy-isolation-fixture",
@@ -152,8 +160,8 @@ it("keeps both release stages out of repeated paired pnpm deployments", () => {
       private: true,
       devDependencies: { playwright: "1.63.0" },
     }));
-    // The patch is valid in a full workspace install; --prod excludes its
-    // package from the deployed graph, which pnpm 12 otherwise rejects.
+    // The strict workspace install uses both patches. A filtered deploy omits
+    // the root-only tool, and a production deploy also omits Playwright.
     const install = spawnSync(pnpmCli, ["install", "--offline", "--ignore-scripts"], {
       cwd: root, encoding: "utf8", timeout: 30_000,
     });
@@ -174,12 +182,14 @@ it("keeps both release stages out of repeated paired pnpm deployments", () => {
 
     // Both preparation orders matter: the universal stage exists before the
     // arm64 stage in CI, and the arm64 stage survives into the next build.
-    for (const stage of [...stages, ...stages]) {
+    const deployments = [...stages, ...stages].map((stage) => ({ stage, win: false }));
+    deployments.push({ stage: "release-stage", win: true });
+    for (const { stage, win } of deployments) {
       const target = join(desktop, stage);
       rmSync(target, { recursive: true, force: true });
       // Run the pinned native executable directly; no Windows .cmd handoff.
       const args = runInNewContext(`${deploySource}\ndeployArgs`, {
-        win: false, linux: true, macArch: "universal", stageDir: target,
+        win, linux: !win, macArch: "universal", stageDir: target,
       }).map((arg) => arg === "@pwragent/desktop" ? "deploy-isolation-fixture" : arg);
       const result = spawnSync(pnpmCli, [...args, "--offline", "--ignore-scripts"], {
         cwd: root,
@@ -190,7 +200,14 @@ it("keeps both release stages out of repeated paired pnpm deployments", () => {
       expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
       expect(readFileSync(join(target, "runtime.js"), "utf8")).toContain("ready = true");
       expect(existsSync(join(target, ".local"))).toBe(false);
-      expect(existsSync(join(target, "node_modules/playwright"))).toBe(false);
+      expect(existsSync(join(target, "node_modules/khroma"))).toBe(false);
+      const playwright = join(target, "node_modules/playwright");
+      if (win) {
+        expect(readFileSync(join(playwright, "lib/worker/workerProcessEntry.js"), "utf8"))
+          .toContain("pwragent.playwrightShutdownDiagnostics");
+      } else {
+        expect(existsSync(playwright)).toBe(false);
+      }
       for (const sibling of stages) {
         expect(existsSync(join(target, sibling))).toBe(false);
       }

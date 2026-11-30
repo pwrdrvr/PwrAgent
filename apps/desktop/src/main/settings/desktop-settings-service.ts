@@ -806,6 +806,7 @@ export class DesktopSettingsService {
       resolveDesktopConfigPath();
     this.configStore = options.configStore ?? new DesktopConfigStore({
       configPath: this.configPath,
+      appVersion: this.currentAppVersion() || undefined,
     });
     this.now = options.now ?? Date.now;
     this.startupCodexHome = options.codexHome ?? resolveCodexHomeForProfile(
