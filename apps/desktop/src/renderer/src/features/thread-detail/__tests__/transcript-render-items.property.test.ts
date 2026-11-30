@@ -1,14 +1,21 @@
 import fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import type {
+  AppServerBackendKind,
   AppServerThreadActivityEntry,
   AppServerThreadEntry,
   AppServerThreadMessageEntry,
+  AppServerThreadPlanEntry,
+  AppServerThreadReasoningEntry,
+  AppServerThreadTurnMetadata,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import {
+  ACTIVE_WORK_GROUP_THRESHOLD_MS,
   buildTranscriptRenderItems,
   isConcreteWorkEntry,
+  type TranscriptRenderItem,
 } from "../transcript-render-items";
+import { applyProtocolActivityNotice } from "../protocol-activity-entries";
 
 type ActiveStep = "read" | "command" | "reply" | "steer";
 
@@ -77,7 +84,7 @@ function buildActiveEntries(steps: ActiveStep[]): AppServerThreadEntry[] {
 }
 
 describe("buildTranscriptRenderItems active-turn grouping properties", () => {
-  it("preserves entry order, folds earlier runs of 2+ concrete work entries, and keeps active groups collapsible", () => {
+  it("preserves entry order, anchors one expanded group per steer-delimited segment, and keeps active groups collapsible", () => {
     fc.assert(
       fc.property(
         fc.array(activeStepArb, { minLength: 1, maxLength: 18 }),
@@ -109,27 +116,28 @@ describe("buildTranscriptRenderItems active-turn grouping properties", () => {
             expect(bothTopLevelWork).toBe(false);
           }
 
-          // Every active-turn work group is collapsible; earlier interim groups
-          // start collapsed, while the trailing active group starts expanded.
+          // Every active-turn work group is collapsible and starts expanded; at
+          // most one (the first) carries the live "Working for" elapsed clock.
+          let activeClockCount = 0;
           for (const item of items) {
             if (item.type !== "workPhaseGroup") {
               continue;
             }
             expect(item.collapsible).toBe(true);
-            if (item.id === "work:turn-active:active") {
-              expect(item.defaultExpanded).toBe(true);
-            } else {
-              expect(item.defaultExpanded).toBeUndefined();
-              expect(item.entries.length).toBeGreaterThanOrEqual(2);
+            expect(item.defaultExpanded).toBe(true);
+            if (item.activeStartedAt !== undefined) {
+              activeClockCount += 1;
+              expect(item.id).toBe("work:turn-active:active");
             }
           }
+          expect(activeClockCount).toBeLessThanOrEqual(1);
         },
       ),
       { numRuns: 100 },
     );
   });
 
-  it("preserves unchanged interim group entries array identity across streaming deltas", () => {
+  it("preserves unchanged active work group entries array identity across streaming deltas", () => {
     const turn = {
       id: "turn-stream",
       status: "in_progress" as const,
@@ -157,7 +165,7 @@ describe("buildTranscriptRenderItems active-turn grouping properties", () => {
         type: "message",
         id: `interim-${group}`,
         role: "assistant",
-        phase: "final",
+        phase: "commentary",
         text: `Interim ${group}`,
         turn,
       });
@@ -179,7 +187,7 @@ describe("buildTranscriptRenderItems active-turn grouping properties", () => {
     const initialRefs = initial
       .filter((item) => item.type === "workPhaseGroup")
       .map((item) => item.entries);
-    expect(initialRefs).toHaveLength(4);
+    expect(initialRefs).toHaveLength(1);
 
     for (let delta = 1; delta <= 20; delta += 1) {
       const next = buildTranscriptRenderItems({
@@ -190,10 +198,461 @@ describe("buildTranscriptRenderItems active-turn grouping properties", () => {
       const nextRefs = next
         .filter((item) => item.type === "workPhaseGroup")
         .map((item) => item.entries);
-      expect(nextRefs).toHaveLength(4);
-      for (let index = 0; index < initialRefs.length; index += 1) {
-        expect(nextRefs[index]).toBe(initialRefs[index]);
-      }
+      expect(nextRefs).toHaveLength(1);
+      expect(nextRefs[0]).toBe(initialRefs[0]);
     }
+  });
+});
+
+type WholeTurnStep =
+  | "read"
+  | "command"
+  | "fileEdit"
+  | "reasoning"
+  | "commentary"
+  | "interimReply"
+  | "plan";
+
+const wholeTurnStepArb = fc.constantFrom<WholeTurnStep>(
+  "read",
+  "command",
+  "fileEdit",
+  "reasoning",
+  "commentary",
+  "interimReply",
+  "plan",
+);
+
+const backendArb = fc.constantFrom<AppServerBackendKind>(
+  "codex",
+  "claude",
+  "acp:antigravity",
+);
+
+type OverlayKind = "autoReview" | "hook" | "deniedGuardian" | "launchedTodo";
+const overlayKindArb = fc.constantFrom<OverlayKind>(
+  "autoReview",
+  "hook",
+  "deniedGuardian",
+  "launchedTodo",
+);
+
+function buildWholeTurnEntries(params: {
+  steps: readonly WholeTurnStep[];
+  turn: AppServerThreadTurnMetadata;
+  mode: "live" | "replay";
+  backend: AppServerBackendKind;
+  overlay?: { kind: OverlayKind; position: number };
+}): { entries: AppServerThreadEntry[]; overlayId?: string } {
+  const { steps, turn, mode, backend, overlay } = params;
+  const entries: AppServerThreadEntry[] = [
+    {
+      type: "message",
+      id: `user-${turn.id}`,
+      role: "user",
+      text: "Implement PWR-275.",
+      turn,
+    },
+  ];
+  const toolId = (prefix: string, index: number) =>
+    mode === "live" ? `live-tools-${turn.id}-${index}` : `${prefix}-${index}`;
+
+  for (const [index, step] of steps.entries()) {
+    switch (step) {
+      case "read":
+        entries.push({
+          type: "activity",
+          id: toolId("read", index),
+          summary: `Read file-${index}.ts`,
+          status: "completed",
+          details: [
+            {
+              id: `d-${index}`,
+              kind: "read",
+              label: `Read file-${index}.ts`,
+              path: `/repo/src/file-${index}.ts`,
+            },
+          ],
+          turn,
+        } satisfies AppServerThreadActivityEntry);
+        break;
+      case "command":
+        entries.push({
+          type: "activity",
+          id: toolId("cmd", index),
+          summary: `Ran pnpm test ${index}`,
+          status: "completed",
+          details: [
+            {
+              id: `d-${index}`,
+              kind: "command",
+              label: `pnpm test ${index}`,
+              command: {
+                displayCommand: `pnpm test ${index}`,
+                source: "shell",
+              },
+            },
+          ],
+          turn,
+        } satisfies AppServerThreadActivityEntry);
+        break;
+      case "fileEdit":
+        entries.push({
+          type: "activity",
+          id: toolId("edit", index),
+          summary: `Edited file-${index}.ts`,
+          status: "completed",
+          details: [
+            {
+              id: `d-${index}`,
+              kind: "write",
+              label: `Update file-${index}.ts`,
+              path: `/repo/src/file-${index}.ts`,
+              fileDiff: {
+                kind: "update",
+                additions: 2,
+                removals: 1,
+                diff: `@@ -1 +1 @@\n-old${index}\n+new${index}\n`,
+              },
+            },
+          ],
+          turn,
+        } satisfies AppServerThreadActivityEntry);
+        break;
+      case "reasoning":
+        entries.push({
+          type: "reasoning",
+          id: `reason-${index}`,
+          status: "completed",
+          durationMs: 1_200,
+          summary: [`Reasoning step ${index}`],
+          content: [],
+          turn,
+        } satisfies AppServerThreadReasoningEntry);
+        break;
+      case "commentary":
+        entries.push({
+          type: "message",
+          id: `commentary-${index}`,
+          role: "assistant",
+          phase: "commentary",
+          text: `Progress update ${index}.`,
+          turn,
+        } satisfies AppServerThreadMessageEntry);
+        break;
+      case "interimReply":
+        entries.push({
+          type: "message",
+          id: `interim-reply-${index}`,
+          role: "assistant",
+          ...(backend === "acp:antigravity" ? { phase: "final" as const } : {}),
+          text: `Interim assistant note ${index}.`,
+          turn,
+        } satisfies AppServerThreadMessageEntry);
+        break;
+      case "plan":
+        entries.push({
+          type: "plan",
+          id: `plan-${index}`,
+          explanation: `Plan ${index}`,
+          steps: [{ step: `Step ${index}`, status: "completed" }],
+          turn,
+        } satisfies AppServerThreadPlanEntry);
+        break;
+    }
+  }
+
+  let overlayId: string | undefined;
+  if (overlay) {
+    const overlayEntry = buildOverlayEntry(overlay.kind, turn);
+    overlayId = overlayEntry.id;
+    const insertAt = 1 + (overlay.position % entries.length);
+    entries.splice(insertAt, 0, overlayEntry);
+  }
+  return { entries, overlayId };
+}
+
+function buildOverlayEntry(
+  kind: OverlayKind,
+  turn: AppServerThreadTurnMetadata,
+): AppServerThreadActivityEntry {
+  switch (kind) {
+    case "autoReview":
+      return applyProtocolActivityNotice(
+        [],
+        {
+          method: "warning",
+          params: { message: "Automatic approval review approved (risk: low): Runs the tests." },
+        },
+        { threadId: "thread-1", now: 1_500 },
+      )[0]!;
+    case "hook":
+      return {
+        type: "activity",
+        id: "live-hook-1",
+        summary: "Hook blocked tool call",
+        tone: "warning",
+        status: "failed",
+        details: [
+          {
+            id: "hook-1",
+            kind: "command",
+            label: "PreToolUse hook failed",
+            status: "failed",
+          },
+        ],
+        turn,
+      };
+    case "deniedGuardian":
+      return {
+        type: "activity",
+        id: "guardian-denied-1",
+        summary: "Auto review: Denied",
+        tone: "warning",
+        status: "failed",
+        details: [
+          {
+            id: "rev-denied-1",
+            kind: "command",
+            label: "Auto review: Denied",
+            status: "failed",
+            guardianReview: {
+              reviewId: "rev-denied-1",
+              threadId: "thread-1",
+              status: "denied",
+              actionSummary: "rm -rf /tmp/demo",
+            },
+          },
+        ],
+        turn,
+      };
+    case "launchedTodo":
+      return {
+        type: "activity",
+        id: "launched-todo:todo-1",
+        summary: "Launched to-do thread",
+        status: "completed",
+        details: [],
+      };
+  }
+}
+
+function hasAnyConcreteStep(steps: readonly WholeTurnStep[]): boolean {
+  return steps.some((step) =>
+    step === "read" || step === "command" || step === "fileEdit" || step === "plan",
+  );
+}
+
+function normalizeRenderItemShape(
+  items: readonly TranscriptRenderItem[],
+  idMap: ReadonlyMap<string, string>,
+) {
+  const norm = (id: string) => idMap.get(id) ?? id;
+  return items.map((item) =>
+    item.type === "workPhaseGroup"
+      ? {
+          type: "workPhaseGroup" as const,
+          id: item.id,
+          collapsible: item.collapsible,
+          defaultExpanded: item.defaultExpanded,
+          activeStartedAt: item.activeStartedAt,
+          label: item.label,
+          entryIds: item.entries.map((entry) => norm(entry.id)),
+        }
+      : {
+          type: "entry" as const,
+          entryId: norm(item.entry.id),
+        },
+  );
+}
+
+describe("PWR-275 whole-turn active work group properties", () => {
+  it("produces identical single top-anchored Working-for groups for live vs replayed active turns", () => {
+    fc.assert(
+      fc.property(
+        fc.array(wholeTurnStepArb, { minLength: 2, maxLength: 14 }),
+        backendArb,
+        fc.integer({ min: ACTIVE_WORK_GROUP_THRESHOLD_MS + 2_000, max: 30 * 60_000 }),
+        fc.option(fc.record({ kind: overlayKindArb, position: fc.nat() })),
+        (rawSteps, backend, elapsedMs, overlay) => {
+          // Ensure concrete work exists and ends with concrete work or commentary
+          // (not a trailing unphased reply that represents a streaming answer).
+          const steps: WholeTurnStep[] = hasAnyConcreteStep(rawSteps)
+            ? [...rawSteps, "read"]
+            : ["read", ...rawSteps, "command"];
+          const startedAt = 1_000;
+          const turn: AppServerThreadTurnMetadata = {
+            id: "turn-active",
+            status: "in_progress",
+            startedAt,
+          };
+          const live = buildWholeTurnEntries({
+            steps,
+            turn,
+            mode: "live",
+            backend,
+            overlay: overlay ?? undefined,
+          });
+          const replay = buildWholeTurnEntries({
+            steps,
+            turn,
+            mode: "replay",
+            backend,
+            overlay: overlay ?? undefined,
+          });
+
+          const liveItems = buildTranscriptRenderItems({
+            entries: live.entries,
+            backend,
+            activeTurnId: turn.id,
+            activeTurnStartedAt: startedAt,
+            now: startedAt + elapsedMs,
+          });
+          const replayItems = buildTranscriptRenderItems({
+            entries: replay.entries,
+            backend,
+            activeTurnId: turn.id,
+            activeTurnStartedAt: startedAt,
+            now: startedAt + elapsedMs,
+          });
+
+          // Map live entry IDs to their corresponding replay entry IDs by position
+          // (accounting for antigravity's consecutive edit folding which folds
+          // identically on both live and replay).
+          const liveToReplayId = new Map<string, string>();
+          live.entries.forEach((entry, index) => {
+            liveToReplayId.set(entry.id, replay.entries[index]!.id);
+          });
+
+          // 1. Zero live-vs-replay drift.
+          expect(normalizeRenderItemShape(liveItems, liveToReplayId)).toEqual(
+            normalizeRenderItemShape(replayItems, new Map()),
+          );
+
+          // 2. Exactly one top-anchored Working-for group immediately beneath the user prompt
+          // (or immediately after an overlay that arrived before the first work item).
+          const overlayBeforeFirstWork = Boolean(
+            live.overlayId && live.entries[1]?.id === live.overlayId,
+          );
+          for (const items of [liveItems, replayItems]) {
+            const groups = items.filter((item) => item.type === "workPhaseGroup");
+            expect(groups).toHaveLength(1);
+            expect(items[0]).toMatchObject({ type: "entry", entry: { id: `user-${turn.id}` } });
+            const groupIndex = overlayBeforeFirstWork ? 2 : 1;
+            expect(items[groupIndex]).toBe(groups[0]);
+            const group = groups[0]!;
+            expect(group.id).toBe(`work:${turn.id}:active`);
+            expect(group.collapsible).toBe(true);
+            expect(group.defaultExpanded).toBe(true);
+            expect(group.activeStartedAt).toBe(startedAt);
+            expect(group.label.startsWith("Working for ")).toBe(true);
+
+            // Standalone overlays stay visible at top level without splitting the group.
+            if (live.overlayId) {
+              expect(items).toHaveLength(3);
+              const overlayIndex = overlayBeforeFirstWork ? 1 : 2;
+              expect(items[overlayIndex]).toMatchObject({
+                type: "entry",
+                entry: { id: live.overlayId },
+              });
+            } else {
+              expect(items).toHaveLength(2);
+            }
+          }
+        },
+      ),
+      { numRuns: 100 },
+    );
+  });
+
+  it("preserves group anchor and membership seamlessly when an active turn settles", () => {
+    fc.assert(
+      fc.property(
+        fc.array(wholeTurnStepArb, { minLength: 1, maxLength: 12 }),
+        backendArb,
+        fc.integer({ min: ACTIVE_WORK_GROUP_THRESHOLD_MS + 2_000, max: 30 * 60_000 }),
+        (rawSteps, backend, elapsedMs) => {
+          const steps: WholeTurnStep[] = hasAnyConcreteStep(rawSteps)
+            ? [...rawSteps, "command"]
+            : ["fileEdit", ...rawSteps, "command"];
+          const startedAt = 1_000;
+          const completedAt = startedAt + elapsedMs;
+          const activeTurn: AppServerThreadTurnMetadata = {
+            id: "turn-settle",
+            status: "in_progress",
+            startedAt,
+          };
+          const settledTurn: AppServerThreadTurnMetadata = {
+            id: "turn-settle",
+            status: "completed",
+            startedAt,
+            completedAt,
+            durationMs: elapsedMs,
+          };
+
+          const activeBuilt = buildWholeTurnEntries({
+            steps,
+            turn: activeTurn,
+            mode: "replay",
+            backend,
+          });
+          const settledBuilt = buildWholeTurnEntries({
+            steps,
+            turn: settledTurn,
+            mode: "replay",
+            backend,
+          });
+          const finalAnswer: AppServerThreadMessageEntry = {
+            type: "message",
+            id: "final-answer",
+            role: "assistant",
+            phase: "final",
+            text: "All done.",
+            turn: settledTurn,
+          };
+
+          const activeItems = buildTranscriptRenderItems({
+            entries: activeBuilt.entries,
+            backend,
+            activeTurnId: activeTurn.id,
+            activeTurnStartedAt: startedAt,
+            now: completedAt,
+          });
+          const settledItems = buildTranscriptRenderItems({
+            entries: [...settledBuilt.entries, finalAnswer],
+            backend,
+            now: completedAt,
+          });
+
+          // Active: [user, Working-for group (expanded)]
+          expect(activeItems).toHaveLength(2);
+          const activeGroup = activeItems[1];
+          expect(activeGroup?.type).toBe("workPhaseGroup");
+          if (activeGroup?.type !== "workPhaseGroup") {
+            return;
+          }
+
+          // Settled: [user, Worked-for group (folded), final answer]
+          expect(settledItems).toHaveLength(3);
+          const settledGroup = settledItems[1];
+          expect(settledGroup?.type).toBe("workPhaseGroup");
+          if (settledGroup?.type !== "workPhaseGroup") {
+            return;
+          }
+
+          // Same anchor position (index 1), same first entry, exact same membership.
+          expect(settledGroup.entries.map((entry) => entry.id)).toEqual(
+            activeGroup.entries.map((entry) => entry.id),
+          );
+          expect(activeGroup.defaultExpanded).toBe(true);
+          expect(settledGroup.defaultExpanded).toBeUndefined();
+          expect(activeGroup.label.replace(/^Working for /, "Worked for ")).toBe(
+            settledGroup.label,
+          );
+          expect(settledItems[2]).toEqual({ type: "entry", entry: finalAnswer });
+        },
+      ),
+      { numRuns: 100 },
+    );
   });
 });

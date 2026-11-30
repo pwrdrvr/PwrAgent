@@ -1,5 +1,6 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import fc from "fast-check";
+import type { AppServerThreadEntry } from "@pwragent/shared/contracts/normalized-app-server";
 import type { TranscriptUpdate } from "./transcript-fixture";
 
 async function open(page: Page) {
@@ -367,6 +368,311 @@ test("reserves exact height across image grids, extreme aspects, and real canvas
   expect(result.grid5TileWidth).toBeCloseTo(112, 0);
   expect(result.grid5TileHeight).toBeCloseTo(112, 0);
   expect(result.grid5TrailingRightAligned).toBe(true);
+});
+
+test("anchors a long active turn at turn start with a sticky header and clear keyboard focus", async ({ page }) => {
+  await page.goto("/transcript.html");
+  await page.waitForFunction(() => "transcriptLayout" in window);
+
+  const startedAt = Date.now() - (20 * 60 + 12) * 1_000;
+  const activeTurn = { id: "turn-revisit-275", status: "in_progress" as const, startedAt };
+  const entries: AppServerThreadEntry[] = [
+    {
+      type: "message" as const,
+      id: "user-revisit",
+      role: "user" as const,
+      text: "Audit transcript grouping on thread revisit and verify sticky header focus clearance.",
+      turn: activeTurn,
+    },
+    {
+      type: "message" as const,
+      id: "commentary-1",
+      role: "assistant" as const,
+      phase: "commentary" as const,
+      text: "Inspecting `transcript-render-items.ts` to trace why replayed file edits break active-turn grouping after navigating away and returning.",
+      turn: activeTurn,
+    },
+    {
+      type: "activity" as const,
+      id: "call_persisted_read_1",
+      summary: "Read transcript-render-items.ts",
+      status: "completed" as const,
+      details: [{
+        id: "d-read-1",
+        kind: "read" as const,
+        label: "Read transcript-render-items.ts",
+        path: "/repo/apps/desktop/src/renderer/src/features/thread-detail/transcript-render-items.ts",
+      }],
+      turn: activeTurn,
+    },
+    {
+      type: "activity" as const,
+      id: "call_persisted_edit_1",
+      summary: "Edited 2 files, +34, -18",
+      status: "completed" as const,
+      details: [
+        {
+          id: "d-edit-1",
+          kind: "write" as const,
+          label: "Update transcript-render-items.ts",
+          path: "/repo/apps/desktop/src/renderer/src/features/thread-detail/transcript-render-items.ts",
+          fileDiff: {
+            kind: "update" as const,
+            additions: 28,
+            removals: 14,
+            diff: "@@ -270,5 +270,6 @@\n-  isConcreteWorkEntry(entry)\n+  isWorkPhaseEntry(entry, trailingFileDiffs)\n",
+          },
+        },
+        {
+          id: "d-edit-2",
+          kind: "write" as const,
+          label: "Update TranscriptWorkPhaseGroup.tsx",
+          path: "/repo/apps/desktop/src/renderer/src/features/thread-detail/TranscriptWorkPhaseGroup.tsx",
+          fileDiff: {
+            kind: "update" as const,
+            additions: 6,
+            removals: 4,
+            diff: "@@ -65,2 +65,3 @@\n+  data-active={typeof props.activeStartedAt === \"number\" ? \"true\" : undefined}\n",
+          },
+        },
+      ],
+      turn: activeTurn,
+    },
+    {
+      type: "reasoning" as const,
+      id: "reason-1",
+      status: "completed" as const,
+      durationMs: 3_400,
+      summary: ["Checking live vs thread/read replay parity across file diffs and interim commentary."],
+      content: [],
+      turn: activeTurn,
+    },
+    {
+      type: "message" as const,
+      id: "commentary-2",
+      role: "assistant" as const,
+      phase: "commentary" as const,
+      text: "Running the property and layout suites to confirm live streaming and cold replay produce one top-anchored group.",
+      turn: activeTurn,
+    },
+    {
+      type: "activity" as const,
+      id: "call_persisted_cmd_1",
+      summary: "Ran pnpm test transcript-render-items.property.test.ts",
+      status: "completed" as const,
+      details: [{
+        id: "d-cmd-1",
+        kind: "command" as const,
+        label: "pnpm test transcript-render-items.property.test.ts",
+        status: "completed" as const,
+        command: {
+          displayCommand: "pnpm test transcript-render-items.property.test.ts",
+          output: Array.from({ length: 30 }, (_, index) => `check line ${index + 1}: ok`).join("\n"),
+          source: "shell",
+        },
+      }],
+      turn: activeTurn,
+    },
+    {
+      type: "message" as const,
+      id: "commentary-3",
+      role: "assistant" as const,
+      phase: "commentary" as const,
+      text: "Verifying focus scroll-margin clearance inside expanded work groups so Tab navigation and Find-in-thread matches never land under the sticky header.",
+      turn: activeTurn,
+    },
+    {
+      type: "activity" as const,
+      id: "call_persisted_edit_2",
+      summary: "Edited 1 file, +18, -6",
+      status: "completed" as const,
+      details: [{
+        id: "d-edit-3",
+        kind: "write" as const,
+        label: "Update app.css",
+        path: "/repo/apps/desktop/src/renderer/src/styles/app.css",
+        fileDiff: {
+          kind: "update" as const,
+          additions: 18,
+          removals: 6,
+          diff: "@@ -43271,4 +43271,8 @@\n+  scroll-margin-top: calc(var(--transcript-pin-group, 0px) + 22px);\n",
+        },
+      }],
+      turn: activeTurn,
+    },
+    {
+      type: "activity" as const,
+      id: "call_persisted_cmd_2",
+      summary: "Ran pnpm lint:oxlint && pnpm typecheck",
+      status: "completed" as const,
+      details: [{
+        id: "d-cmd-2",
+        kind: "command" as const,
+        label: "pnpm lint:oxlint && pnpm typecheck",
+        status: "completed" as const,
+        command: {
+          displayCommand: "pnpm lint:oxlint && pnpm typecheck",
+          output: "Found 0 errors.",
+          source: "shell",
+        },
+      }],
+      turn: activeTurn,
+    },
+    {
+      type: "message" as const,
+      id: "commentary-4",
+      role: "assistant" as const,
+      phase: "commentary" as const,
+      text: "Final pass checking the sticky header unsticks naturally once scrolled past the turn and preserves collapse state across streaming.\n\n"
+        + "Additional verification notes:\n"
+        + "- Active turn work stays anchored beneath the user prompt across live updates and cold thread/read replay.\n"
+        + "- Clicking a pinned disclosure header collapses it in place and immediately re-opening it keeps the toggle under the pointer.\n"
+        + "- Keyboard Tab navigation clears the sticky header stack without nudging pinned headers.",
+      turn: activeTurn,
+    },
+    {
+      type: "activity" as const,
+      id: "call_persisted_cmd_3",
+      summary: "Ran pnpm test:renderer-layout",
+      status: "in_progress" as const,
+      details: [{
+        id: "d-cmd-3",
+        kind: "command" as const,
+        label: "pnpm test:renderer-layout",
+        status: "in_progress" as const,
+        command: {
+          displayCommand: "pnpm test:renderer-layout",
+          source: "shell",
+        },
+      }],
+      turn: activeTurn,
+    },
+  ];
+
+  await page.evaluate(({ entries: list, started }) => {
+    window.transcriptLayout.renderEntries(list, {
+      height: 460,
+      activeTurnId: "turn-revisit-275",
+      activeTurnStartedAt: started,
+      pendingStatusText: "Thinking",
+      theme: "dark",
+    });
+  }, { entries, started: startedAt });
+
+  // Single top-anchored Working-for group immediately beneath the user prompt.
+  const activeButtons = page.getByRole("button", { name: /^Working for 20m \d\ds · 6 tool updates$/ });
+  await expect(activeButtons).toHaveCount(1);
+  await expect(activeButtons.first()).toHaveAttribute("aria-expanded", "true");
+
+  // Scroll partway down into the active turn so the header pins at top: 0.
+  const pinnedMetrics = await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
+    scroller.scrollTop = 220;
+    const port = scroller.getBoundingClientRect();
+    const header = document.querySelector<HTMLElement>(".transcript-work-phase-group__header")!;
+    const headerBox = header.getBoundingClientRect();
+    const beforeStyle = getComputedStyle(header, "::before");
+    const probe = document.elementFromPoint(
+      headerBox.left + headerBox.width / 2,
+      headerBox.top + headerBox.height / 2,
+    );
+    return {
+      scrollTop: scroller.scrollTop,
+      headerTop: headerBox.top - port.top,
+      headerBottom: headerBox.bottom - port.top,
+      beforeBackground: beforeStyle.backgroundColor,
+      hitsHeader: probe !== null && header.contains(probe),
+    };
+  });
+  expect(pinnedMetrics.headerTop).toBeGreaterThanOrEqual(0);
+  expect(pinnedMetrics.headerTop).toBeLessThanOrEqual(16);
+  expect(pinnedMetrics.beforeBackground).toMatch(/^rgb\(/);
+  expect(pinnedMetrics.hitsHeader).toBe(true);
+
+  // Collapsing a pinned detail toggle under the sticky group header and
+  // immediately re-opening it by pointer click must keep the toggle at the
+  // exact same viewport y (no +10px scroll-margin jump on mouse click).
+  const commandToggle = page.getByRole("button", { name: /pnpm test transcript-render-items\.property\.test\.ts/ });
+  await commandToggle.click();
+  await expect(page.locator(".transcript-command")).toHaveCount(1);
+  await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
+    const card = document.querySelector<HTMLElement>(".transcript-command")!;
+    const box = card.getBoundingClientRect();
+    scroller.scrollTop += box.top - scroller.getBoundingClientRect().top + box.height * 0.4;
+  });
+  const toggleTop = async () =>
+    commandToggle.evaluate((element) => {
+      const scroller = element.closest<HTMLElement>(".transcript-list__items")!;
+      return element.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+    });
+  const settleDisclosureAnchor = () =>
+    page.evaluate(() =>
+      new Promise<void>((resolve) => {
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => resolve());
+        });
+      }),
+    );
+  const pinnedTop = await toggleTop();
+  await commandToggle.click();
+  await expect(page.locator(".transcript-command")).toHaveCount(0);
+  await settleDisclosureAnchor();
+  expect(Math.abs((await toggleTop()) - pinnedTop)).toBeLessThanOrEqual(1);
+  const closedTop = await toggleTop();
+  await commandToggle.click();
+  await expect(page.locator(".transcript-command")).toHaveCount(1);
+  await settleDisclosureAnchor();
+  expect(Math.abs((await toggleTop()) - closedTop)).toBeLessThanOrEqual(1);
+  await commandToggle.click();
+  await expect(page.locator(".transcript-command")).toHaveCount(0);
+  // Wait for installDisclosureAnchor's rAF to finish for this cleanup collapse
+  // before scrolling for the keyboard Tab assertions below.
+  await settleDisclosureAnchor();
+
+  // Real keyboard Tab from the pinned group toggle into an inner button scrolled
+  // above the viewport clears the sticky header, and Shift+Tab back onto the
+  // pinned group toggle does not jump-scroll the transcript.
+  await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
+    scroller.scrollTop = scroller.scrollHeight;
+    document.querySelector<HTMLElement>(".transcript-work-phase-group__toggle")!.focus();
+  });
+  await page.keyboard.press("Tab");
+  const innerClearance = await page.evaluate(() => {
+    const header = document.querySelector<HTMLElement>(".transcript-work-phase-group__header")!;
+    const active = document.activeElement as HTMLElement | null;
+    const headerBox = header.getBoundingClientRect();
+    const activeBox = active?.getBoundingClientRect();
+    return {
+      isFocusVisible: active?.matches(":focus-visible") ?? false,
+      inGroupContent: Boolean(active?.closest(".transcript-work-phase-group__content")),
+      buttonTop: activeBox?.top ?? 0,
+      headerBottom: headerBox.bottom,
+    };
+  });
+  expect(innerClearance.isFocusVisible).toBe(true);
+  expect(innerClearance.inGroupContent).toBe(true);
+  expect(innerClearance.buttonTop).toBeGreaterThanOrEqual(innerClearance.headerBottom - 1);
+
+  const scrollBeforeShiftTab = await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
+    scroller.scrollTop = 220;
+    return scroller.scrollTop;
+  });
+  await page.keyboard.press("Shift+Tab");
+  const shiftTabResult = await page.evaluate(() => {
+    const scroller = document.querySelector<HTMLElement>(".transcript-list__items")!;
+    const active = document.activeElement as HTMLElement | null;
+    return {
+      isGroupToggle: active?.classList.contains("transcript-work-phase-group__toggle") ?? false,
+      isFocusVisible: active?.matches(":focus-visible") ?? false,
+      scrollTop: scroller.scrollTop,
+    };
+  });
+  expect(shiftTabResult.isGroupToggle).toBe(true);
+  expect(shiftTabResult.isFocusVisible).toBe(true);
+  expect(Math.abs(shiftTabResult.scrollTop - scrollBeforeShiftTab)).toBeLessThanOrEqual(1);
 });
 
 const modelRuns = Number(process.env.PWRAGENT_TRANSCRIPT_LAYOUT_RUNS ?? 0);

@@ -39,7 +39,6 @@ test("keeps active work activity before later live commentary", async () => {
 
     await expect(transcript.getByText("The focused composer tests")).toBeVisible();
     await expect(transcript.getByText("Electron showed the plain contenteditable route")).toBeVisible();
-    await transcript.getByRole("button", { name: "Edited 1 file · Ran 2 commands" }).click();
     await expect(transcript.getByText("Changed 1 file")).toBeVisible();
 
     const transcriptText = await transcript.innerText();
