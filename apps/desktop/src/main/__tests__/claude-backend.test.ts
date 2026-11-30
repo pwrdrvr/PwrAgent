@@ -15,6 +15,7 @@ import {
   type ClaudeBackendOptions,
 } from "../claude/claude-backend";
 import { ClaudeSessionReaderError } from "../claude/claude-session-reader";
+import { CLAUDE_REDACTED_THINKING_SUMMARY } from "../claude/claude-reasoning";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
 import { CLAUDE_SELF_STARTED_TURN_HELD_REASON } from "../claude/claude-self-started-turns";
 import {
@@ -5643,5 +5644,255 @@ describe("Claude history turn ends", () => {
 
     snapshotSpy.mockReturnValue(undefined);
     expect(f.backend.promptCacheTier()).toBeUndefined();
+  });
+
+  it("streams and replays Claude thinking and redacted_thinking blocks without duplicating persisted rows", async () => {
+    const midTurnGate = Promise.withResolvers<void>();
+    const thinkingStarted = Promise.withResolvers<void>();
+    const f = await fixture(async function* () {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "message_start", message: { id: "msg_reason_1" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "", signature: "" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Step 1: " },
+      } } as SDKMessage;
+      thinkingStarted.resolve();
+      await midTurnGate.promise;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "check files." },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_delta", index: 0, delta: { type: "signature_delta", signature: "opaque-sig" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_stop", index: 0,
+      } } as SDKMessage;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "msg_reason_1", content: [{ type: "thinking", thinking: "Step 1: check files.", signature: "opaque-sig" }],
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_start", index: 1, content_block: { type: "redacted_thinking", data: "EoMBCkYsecret==" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_stop", index: 1,
+      } } as SDKMessage;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "msg_reason_1", content: [{ type: "redacted_thinking", data: "EoMBCkYsecret==" }],
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_start", index: 2, content_block: { type: "text", text: "" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_delta", index: 2, delta: { type: "text_delta", text: "Final answer." },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_stop", index: 2,
+      } } as SDKMessage;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "msg_reason_1", content: [{ type: "text", text: "Final answer." }],
+      } } as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: false, result: "Final answer." } as SDKMessage;
+    });
+    releaseBeforeBackendClose.push(() => midTurnGate.resolve());
+
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const { turnId } = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Think first" }] });
+
+    await thinkingStarted.promise;
+    const midTurnReplay = await f.backend.readThread(threadId);
+    expect(midTurnReplay.entries.find((entry) => entry.type === "reasoning")).toMatchObject({
+      type: "reasoning",
+      id: "reasoning:msg_reason_1:0",
+      status: "in_progress",
+      summary: [],
+      content: ["Step 1: "],
+      turn: { id: turnId, status: "in_progress" },
+    });
+
+    midTurnGate.resolve();
+    await f.waitForTurn();
+
+    const reasoningEvents = f.events
+      .map((event) => event.notification)
+      .filter((notification) =>
+        notification.method === "item/reasoning/textDelta"
+        || ((notification.method === "item/started" || notification.method === "item/completed")
+          && (notification.params.item as { type?: unknown } | undefined)?.type === "reasoning"),
+      );
+    expect(reasoningEvents).toEqual([
+      {
+        method: "item/started",
+        params: {
+          threadId,
+          turnId,
+          item: { id: "reasoning:msg_reason_1:0", type: "reasoning", summary: [], content: [] },
+        },
+      },
+      {
+        method: "item/reasoning/textDelta",
+        params: { threadId, turnId, itemId: "reasoning:msg_reason_1:0", contentIndex: 0, delta: "Step 1: " },
+      },
+      {
+        method: "item/reasoning/textDelta",
+        params: { threadId, turnId, itemId: "reasoning:msg_reason_1:0", contentIndex: 0, delta: "check files." },
+      },
+      expect.objectContaining({
+        method: "item/completed",
+        params: expect.objectContaining({
+          threadId,
+          turnId,
+          item: expect.objectContaining({
+            id: "reasoning:msg_reason_1:0",
+            type: "reasoning",
+            summary: [],
+            content: ["Step 1: check files."],
+          }),
+        }),
+      }),
+      {
+        method: "item/started",
+        params: {
+          threadId,
+          turnId,
+          item: {
+            id: "reasoning:msg_reason_1:1",
+            type: "reasoning",
+            summary: [CLAUDE_REDACTED_THINKING_SUMMARY],
+            content: [],
+          },
+        },
+      },
+      expect.objectContaining({
+        method: "item/completed",
+        params: expect.objectContaining({
+          threadId,
+          turnId,
+          item: expect.objectContaining({
+            id: "reasoning:msg_reason_1:1",
+            type: "reasoning",
+            summary: [CLAUDE_REDACTED_THINKING_SUMMARY],
+            content: [],
+          }),
+        }),
+      }),
+    ]);
+
+    const replay = await f.backend.readThread(threadId);
+    expect(replay.entries.map((entry) => [entry.type, entry.id])).toEqual([
+      ["message", `user:${turnId}`],
+      ["reasoning", "reasoning:msg_reason_1:0"],
+      ["reasoning", "reasoning:msg_reason_1:1"],
+      ["message", "msg_reason_1"],
+    ]);
+    expect(replay.entries[1]).toMatchObject({
+      type: "reasoning",
+      id: "reasoning:msg_reason_1:0",
+      status: "completed",
+      summary: [],
+      content: ["Step 1: check files."],
+      turn: { id: turnId, status: "completed" },
+    });
+    expect(replay.entries[2]).toMatchObject({
+      type: "reasoning",
+      id: "reasoning:msg_reason_1:1",
+      status: "completed",
+      summary: [CLAUDE_REDACTED_THINKING_SUMMARY],
+      content: [],
+      turn: { id: turnId, status: "completed" },
+    });
+    expect(JSON.stringify(f.events)).not.toContain("EoMBCkYsecret==");
+    expect(JSON.stringify(replay)).not.toContain("EoMBCkYsecret==");
+
+    // Assistant confirmation after content_block_stop must not write duplicate history lines.
+    const lines = await historyLines(f.root, threadId);
+    expect(lines.filter((line) => line.type === "reasoning").map((line) => line.id)).toEqual([
+      "reasoning:msg_reason_1:0",
+      "reasoning:msg_reason_1:1",
+    ]);
+  });
+
+  it("settles active streaming thinking on turn cancellation and drops empty thinking blocks", async () => {
+    const started = Promise.withResolvers<void>();
+    const f = await fixture(async function* (options) {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "message_start", message: { id: "msg_cancel" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Partial reasoning" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_start", index: 1, content_block: { type: "thinking", thinking: "" },
+      } } as SDKMessage;
+      started.resolve();
+      await new Promise<void>((resolve) => {
+        options.abortController?.signal.addEventListener("abort", () => resolve(), { once: true });
+      });
+    });
+
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const turn = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Cancel me" }] });
+    const { turnId } = turn;
+    await started.promise;
+    await f.backend.interruptTurn(turn);
+    await f.waitForTurn();
+
+    const replay = await f.backend.readThread(threadId);
+    const reasonings = replay.entries.filter((entry) => entry.type === "reasoning");
+    expect(reasonings).toHaveLength(1);
+    expect(reasonings[0]).toMatchObject({
+      type: "reasoning",
+      id: "reasoning:msg_cancel:0",
+      status: "completed",
+      summary: [],
+      content: ["Partial reasoning"],
+      turn: { id: turnId, status: "cancelled" },
+    });
+
+    const completedIndices = f.events
+      .map((event, index) => ({ method: event.notification.method, item: (event.notification.params as { item?: { type?: string; id?: string } }).item, index }))
+      .filter((entry) => entry.method === "item/completed" && entry.item?.type === "reasoning");
+    const cancelIndex = f.events.findIndex((event) => event.notification.method === "turn/cancelled");
+    expect(completedIndices.map((entry) => entry.item?.id)).toEqual([
+      "reasoning:msg_cancel:0",
+      "reasoning:msg_cancel:1",
+    ]);
+    expect(completedIndices.every((entry) => entry.index < cancelIndex)).toBe(true);
+  });
+
+  it("does not count a lone thinking block as an answered response when result text is empty", async () => {
+    const f = await fixture(async function* () {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "msg_only_thinking", content: [{ type: "thinking", thinking: "Thinking without replying.", signature: "sig" }],
+      } } as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: false, result: "" } as SDKMessage;
+    });
+
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Answer me" }] });
+    await f.waitForTurn();
+
+    expect(f.events.at(-1)?.notification).toMatchObject({
+      method: "turn/failed",
+      params: {
+        turn: { error: { message: "Claude completed without a response or any tool activity. Try sending the message again." } },
+      },
+    });
+    const replay = await f.backend.readThread(threadId);
+    expect(replay.entries.filter((entry) => entry.type === "reasoning")).toEqual([
+      expect.objectContaining({
+        id: "reasoning:msg_only_thinking:0",
+        status: "completed",
+        content: ["Thinking without replying."],
+      }),
+    ]);
   });
 });
