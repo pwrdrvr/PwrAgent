@@ -3879,10 +3879,11 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
       );
 
       const ancestor = container.querySelector<HTMLDivElement>(".file-preview__body")!;
+      const frame = container.querySelector<HTMLDivElement>(".thread-markdown__table-frame")!;
       const wrap = container.querySelector<HTMLDivElement>(".thread-markdown__table-wrap")!;
       const table = wrap.querySelector<HTMLTableElement>("table")!;
       const thead = table.querySelector("thead")!;
-      expect(ancestor.firstElementChild).toBe(wrap);
+      expect(ancestor.firstElementChild).toBe(frame);
 
       Object.defineProperties(ancestor, {
         clientHeight: { configurable: true, get: () => 300 },
@@ -3907,11 +3908,14 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
       });
       expect(wrap.style.getPropertyValue("--table-sticky-max-y")).toBe("360px");
 
-      // Resizing the aliased wrap/firstElementChild must still refresh --table-sticky-max-y.
+      // Resizing the table wrap alongside observedContentRoot must refresh --table-sticky-max-y.
       tableHeight = 640;
       act(() => {
         stickyRo.callback(
-          [{ target: wrap } as unknown as ResizeObserverEntry],
+          [
+            { target: frame } as unknown as ResizeObserverEntry,
+            { target: wrap } as unknown as ResizeObserverEntry,
+          ],
           {} as ResizeObserver,
         );
       });

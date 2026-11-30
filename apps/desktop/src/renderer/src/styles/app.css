@@ -35149,8 +35149,8 @@ ul.transcript-message__list > li::marker {
   }
 }
 
-/* Drive scroll-ancestor sticky headers and floating actions from a block
-   view-timeline on `.thread-markdown__table-wrap` (outside the horizontal
+/* Drive scroll-ancestor sticky headers from a block view-timeline on
+   `.thread-markdown__table-wrap` (outside the horizontal
    `.thread-markdown__table-scroll` container) so Chromium evaluates the
    vertical translation synchronously on the compositor thread with zero
    per-scroll JS transform lag. */
@@ -35163,9 +35163,7 @@ ul.transcript-message__list > li::marker {
 
   .thread-markdown__table-wrap[data-sticky-mode="scroll-ancestor"][data-sticky-timeline="true"]
     .thread-markdown__thead
-    .thread-markdown__th,
-  .thread-markdown__table-wrap[data-sticky-mode="scroll-ancestor"][data-sticky-timeline="true"]
-    .thread-markdown__table-actions {
+    .thread-markdown__th {
     will-change: transform;
     animation-name: thread-markdown-table-sticky-y;
     animation-timing-function: linear;
