@@ -64,19 +64,23 @@ test("compares actual full-run outcomes and discounts incomplete lanes and skips
       [first([caseResult(omittedSpec, "still fails", "unexpected"), caseResult(omittedSpec, "recovered", "expected")])]),
     slice(3, [caseResult(omittedSpec, "not expected to run", "skipped", 0)]),
     slice(4, [caseResult(omittedSpec, "would omit passing case", "expected")]),
+    slice(5, [caseResult(omittedSpec, "lane 5 passing case", "expected")]),
+    slice(6, [caseResult(omittedSpec, "lane 6 passing case", "expected")]),
   ];
   const report = { sha: "merge", headSha: "head", runId: "1", attempt: 1, slices };
   const plan = {
     diff, plan: { e2e: { mode: "full" } },
+    lanes: { "e2e-linux": [1, 2, 3, 4, 5, 6] },
     linuxE2eShadow: { version: 1, pullNumber: 8, specs: [animationSpec] },
   };
   const result = evaluateLinuxE2eShadow(plan, report);
   assert.equal(result.measured, true);
   assert.equal(result.observedFailures, 3);
-  assert.equal(result.omittedCases, 3);
-  assert.equal(result.omittedTestMs, 3000);
+  assert.equal(result.omittedCases, 5);
+  assert.equal(result.omittedTestMs, 5000);
   assert.deepEqual(result.omittedFailures.map(({ id, retry }) => [id, retry]), [["still fails", "failed"], ["recovered", "recovered"]]);
-  for (const incomplete of [slices.slice(1), slices.slice(0, -1), slices.map((s) => ({ ...s, files: undefined }))]) {
+  // Missing lanes or mismatched lane count must fail closed as inconclusive.
+  for (const incomplete of [slices.slice(1), slices.slice(0, 4), slices.map((s) => ({ ...s, files: undefined }))]) {
     const result = evaluateLinuxE2eShadow(plan, { ...report, slices: incomplete });
     assert.equal(result.measured, false);
     assert.equal(result.omittedTestMs, null);

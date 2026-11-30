@@ -15,7 +15,11 @@ export function evaluateLinuxE2eShadow(plan, report) {
   const files = lanes.flatMap((lane) => lane.files ?? []);
   const seen = new Set(files.map(({ file }) => file));
   const failures = lanes.flatMap((lane) => lane.failures);
-  const measured = lanes.length === 4 && [1, 2, 3, 4].every((lane) => lanes.some((slice) => slice.lane === lane))
+  const expectedLanes = Array.isArray(plan.lanes?.["e2e-linux"]) && plan.lanes["e2e-linux"].length > 0
+    ? plan.lanes["e2e-linux"]
+    : [1, 2, 3, 4, 5, 6];
+  const measured = lanes.length === expectedLanes.length
+    && expectedLanes.every((lane) => lanes.some((slice) => slice.lane === lane))
     && lanes.every(({ first, files: laneFiles }) => first.complete && first.errors === 0
       && laneFiles?.length > 0 && laneFiles.reduce((sum, file) => sum + file.tests, 0) === first.tests)
     && shadow.specs.every((spec) => seen.has(spec))
