@@ -3,8 +3,15 @@ import { describe, expect, it } from "vitest";
 import type { AcpSessionMetadata } from "@pwragent/owner-core/acp-storage";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
 import type { AppServerPendingRequestNotification } from "@pwragent/shared/contracts/normalized-app-server";
-import { PWRAGENT_THREAD_TODO_OPERATION_NAMES } from "@pwragent/shared/contracts/thread-todos";
 import { AcpAgentClient, type AcpJsonRpcTransport } from "../acp/acp-client";
+import {
+  PWRAGENT_ADVISORY_RESOURCE_CHECKOUT_TOOLS,
+  PWRAGENT_AUTO_APPROVED_SELF_GOVERNED_TOOLS,
+  PWRAGENT_CURRENT_THREAD_METADATA_TOOLS,
+} from "../agent-tools/pwragent-host-approved-tools";
+import { buildResourceCheckoutToolDefinitions } from "../agent-tools/pwragent-resource-checkout-agent-tools";
+import { buildPwrAgentThreadToolDefinitions } from "../agent-tools/pwragent-thread-agent-tools";
+import { buildPwrAgentThreadReviewToolDefinitions } from "../agent-tools/pwragent-thread-review-agent-tools";
 import { buildPwrAgentThreadTodoToolDefinitions } from "../agent-tools/pwragent-thread-todo-agent-tools";
 import { pwragentToolSkipsAgentApproval } from "../app-server/acp-host-tool-approval";
 import { claudeAllowedTools } from "../claude/claude-permissions";
@@ -80,20 +87,31 @@ function makeMemoryStore() {
   };
 }
 
-const THREAD_TODO_TOOL_DEFINITIONS = buildPwrAgentThreadTodoToolDefinitions(undefined);
+const SELF_GOVERNED_TOOL_DEFINITIONS = [
+  ...buildPwrAgentThreadTodoToolDefinitions(undefined),
+  ...buildPwrAgentThreadReviewToolDefinitions(undefined),
+  ...buildResourceCheckoutToolDefinitions(async () => ({}), "enabled").filter((def) =>
+    (PWRAGENT_ADVISORY_RESOURCE_CHECKOUT_TOOLS as readonly string[]).includes(def.name),
+  ),
+  ...buildPwrAgentThreadToolDefinitions(undefined).filter((def) =>
+    (PWRAGENT_CURRENT_THREAD_METADATA_TOOLS as readonly string[]).includes(def.name),
+  ),
+];
 
 const OPERATOR_GATED_MUTATIONS = [
   "mutate_thread",
   "send_message_to_thread",
   "start_thread",
   "handoff_task",
+  "resource_checkout_execute",
+  "resource_checkout_handoff",
 ] as const;
 
-describe("current-thread to-do tool auto-approval", () => {
-  it("auto-approves every registered current-thread to-do tool on ACP (direct and wrapped) while still asking for unlisted or external servers", async () => {
+describe("self-governed current-thread and advisory PwrAgent tool auto-approval", () => {
+  it("auto-approves every registered self-governed PwrAgent tool on ACP (direct and wrapped) while still asking for unlisted or external servers", async () => {
     await fc.assert(
       fc.asyncProperty(
-        fc.constantFrom(...PWRAGENT_THREAD_TODO_OPERATION_NAMES),
+        fc.constantFrom(...PWRAGENT_AUTO_APPROVED_SELF_GOVERNED_TOOLS),
         fc.constantFrom("direct" as const, "wrapped" as const),
         fc.constantFrom("pwragent" as const, "external" as const, "unlisted" as const),
         async (toolName, invocation, source) => {
@@ -102,7 +120,7 @@ describe("current-thread to-do tool auto-approval", () => {
           const asked: AppServerPendingRequestNotification[] = [];
           const registeredTools = source === "unlisted"
             ? []
-            : THREAD_TODO_TOOL_DEFINITIONS.map((def) => ({
+            : SELF_GOVERNED_TOOL_DEFINITIONS.map((def) => ({
                 name: def.name,
                 annotations: def.annotations,
               }));
@@ -176,11 +194,11 @@ describe("current-thread to-do tool auto-approval", () => {
           }
         },
       ),
-      { numRuns: 36 },
+      { numRuns: 48 },
     );
   });
 
-  it("never auto-approves cross-thread or orchestration mutations", () => {
+  it("never auto-approves cross-thread, handoff, or provider-execution mutations", () => {
     fc.assert(
       fc.property(
         fc.constantFrom(...OPERATOR_GATED_MUTATIONS),
@@ -195,13 +213,14 @@ describe("current-thread to-do tool auto-approval", () => {
     );
   });
 
-  it("pre-allows every current-thread to-do tool in Claude only when PwrAgent's server is attached", () => {
+  it("pre-allows every self-governed current-thread and advisory tool in Claude only when PwrAgent's server is attached", () => {
     const server = { type: "http" as const, url: "http://127.0.0.1/mcp" };
     const allowed = claudeAllowedTools({ [PWRAGENT_TOOL_NAMESPACE]: server, external: server });
-    const expectedTodoTools = THREAD_TODO_TOOL_DEFINITIONS.map(
+    const expectedTools = SELF_GOVERNED_TOOL_DEFINITIONS.map(
       (def) => `mcp__${def.namespace}__${def.name}`,
     );
-    expect(allowed).toEqual(expect.arrayContaining(expectedTodoTools));
+    expect(expectedTools.length).toBe(PWRAGENT_AUTO_APPROVED_SELF_GOVERNED_TOOLS.length);
+    expect(allowed).toEqual(expect.arrayContaining(expectedTools));
     expect(claudeAllowedTools({ [`${PWRAGENT_TOOL_NAMESPACE}_external`]: server })).toEqual([]);
   });
 });

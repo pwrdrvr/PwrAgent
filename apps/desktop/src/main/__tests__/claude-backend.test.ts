@@ -18,7 +18,7 @@ import { ClaudeSessionReaderError } from "../claude/claude-session-reader";
 import { ClaudeSessionStore } from "../claude/claude-session-store";
 import { CLAUDE_SELF_STARTED_TURN_HELD_REASON } from "../claude/claude-self-started-turns";
 import {
-  CLAUDE_FORGE_TOOLS, CLAUDE_MCP_GATEWAY_TOOL, CLAUDE_THREAD_TODO_TOOLS,
+  CLAUDE_FORGE_TOOLS, CLAUDE_MCP_GATEWAY_TOOL, CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
   claudeAllowedTools, createClaudePermissionHandler, claudePermissionMode,
   threadExecutionModeForClaudePermission,
 } from "../claude/claude-permissions";
@@ -198,7 +198,7 @@ describe("Claude SDK backend", () => {
     expect(f.queries[0].allowedTools).toEqual([
       CLAUDE_MCP_GATEWAY_TOOL,
       ...CLAUDE_FORGE_TOOLS,
-      ...CLAUDE_THREAD_TODO_TOOLS,
+      ...CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
     ]);
     expect(CLAUDE_MCP_GATEWAY_TOOL).toBe("mcp__pwragent__call_mcp_tool");
     expect(f.queries[1]).not.toHaveProperty("allowedTools");
@@ -237,7 +237,7 @@ describe("Claude SDK backend", () => {
         expect(f.queries[1].allowedTools).toEqual([
           CLAUDE_MCP_GATEWAY_TOOL,
           ...CLAUDE_FORGE_TOOLS,
-          ...CLAUDE_THREAD_TODO_TOOLS,
+          ...CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
         ]);
       }
       await f.backend.close();
@@ -3369,7 +3369,7 @@ describe("Claude SDK backend", () => {
         allowedTools: [
           CLAUDE_MCP_GATEWAY_TOOL,
           ...CLAUDE_FORGE_TOOLS,
-          ...CLAUDE_THREAD_TODO_TOOLS,
+          ...CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
         ],
       }),
     }];
@@ -4051,7 +4051,7 @@ describe("Claude permission bridge", () => {
     expect(allowed).toEqual([
       "mcp__pwragent__call_mcp_tool",
       ...CLAUDE_FORGE_TOOLS,
-      ...CLAUDE_THREAD_TODO_TOOLS,
+      ...CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
     ]);
     expect(allowed).toEqual(expect.arrayContaining([
       "mcp__pwragent__get_forge_status",
