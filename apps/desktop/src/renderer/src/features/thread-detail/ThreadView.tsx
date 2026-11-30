@@ -3765,8 +3765,10 @@ export function ThreadView(props: ThreadViewProps) {
             ),
             workspaceActionsBlocked: props.workspaceActionsBlocked,
             onEditEnvironments: props.onEditEnvironments,
-            environmentSetupRunning: selectedThreadEnvironmentSetup?.phase === "setup"
-              && selectedThreadEnvironmentSetup.status === "running",
+            environmentSetup: selectedThreadEnvironmentSetup?.phase === "setup"
+              && selectedThreadEnvironmentSetup.status === "running"
+              ? selectedThreadEnvironmentSetup
+              : undefined,
             directories: props.directories,
             autoFix: {
               backgroundPrPollingEnabled: props.backgroundPrPollingEnabled,

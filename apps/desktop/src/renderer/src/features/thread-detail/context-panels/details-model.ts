@@ -102,12 +102,18 @@ export type ThreadEnvironmentModel = {
   selectedEnvironmentName?: string;
   actions: CodexEnvironmentAction[];
   selectedActionId?: string;
+  /**
+   * What the composer's ▶ runs: the chosen command, or the first when the
+   * choice is not among `actions` (the runtime's list can differ from the
+   * environment's).
+   */
+  selectedAction?: CodexEnvironmentAction;
 };
 
 /**
- * The thread's environments and commands, as the composer's Environment
- * picker and Run split read them: the workspace's environments, plus the one
- * the runtime holds when the workspace no longer lists it.
+ * The thread's environments and commands: the workspace's environments, plus
+ * the one the runtime holds when the workspace no longer lists it. The Details
+ * rail's Environment section and the composer's ▶ both read this.
  */
 export function deriveThreadEnvironmentModel(
   thread: Pick<NavigationThreadSummary, "codexEnvironmentOptions" | "codexEnvironmentRuntime">,
@@ -126,19 +132,91 @@ export function deriveThreadEnvironmentModel(
       }
     : undefined);
   const missing = selected && !selectedOption ? selected : undefined;
+  const selectedActionId = resolveEnvironmentActionId(
+    selected,
+    runtime?.environmentId
+      ? runtime.selectedActionIdByEnvironmentId?.[runtime.environmentId]
+      : undefined,
+    runtime?.selectedActionIdByEnvironmentId,
+  );
   return {
     options: missing ? [...listed, missing] : listed,
     missingIds: new Set(missing ? [missing.id] : []),
     selectedEnvironmentId: selected?.id,
     selectedEnvironmentName: selected?.name,
     actions,
-    selectedActionId: resolveEnvironmentActionId(
-      selected,
-      runtime?.environmentId
-        ? runtime.selectedActionIdByEnvironmentId?.[runtime.environmentId]
-        : undefined,
-      runtime?.selectedActionIdByEnvironmentId,
-    ),
+    selectedActionId,
+    selectedAction: actions.find((action) => action.id === selectedActionId) ?? actions[0],
+  };
+}
+
+/**
+ * A thread environment (or command) choice on its way to main. Main records
+ * the runtime only after setup exits, and a federated thread's runtime event
+ * rides the peer's notification stream, unordered against the call's
+ * response, so the choice stands until the runtime catches up.
+ */
+export type EnvironmentSelection = {
+  backend: NavigationThreadSummary["source"];
+  threadId: string;
+  environmentId?: string;
+  /** The runtime's environment when the choice was made. */
+  previousEnvironmentId?: string;
+  /** The call returned; the runtime event may still be on its way. */
+  applied?: boolean;
+};
+
+/**
+ * The runtime has caught up with an applied choice: it reports the chosen
+ * environment, or anything but the one the choice replaced (another window
+ * moved the thread on). A settled choice is dropped, so a later change back
+ * is not read as this one still catching up.
+ */
+export function isEnvironmentSelectionSettled(
+  selection: EnvironmentSelection,
+  runtimeEnvironmentId: string | undefined,
+): boolean {
+  return selection.applied === true
+    && (
+      runtimeEnvironmentId === selection.environmentId
+      || runtimeEnvironmentId !== selection.previousEnvironmentId
+    );
+}
+
+export type EnvironmentChoice = {
+  /** The choice still in flight for this thread, if any. */
+  pending?: EnvironmentSelection;
+  /** What the picker and ▶ name: the pending choice, a running setup's, or the runtime's. */
+  environmentId?: string;
+  /** A choice is on its way to main, or setup is running: hold the controls. */
+  busy: boolean;
+};
+
+export function deriveEnvironmentChoice(input: {
+  thread: Pick<NavigationThreadSummary, "source" | "id">;
+  selection?: EnvironmentSelection;
+  /** The thread's runtime environment, which settles a choice. */
+  runtimeEnvironmentId?: string;
+  /** What to name with nothing pending or setting up; defaults to the runtime's. */
+  currentEnvironmentId?: string;
+  /** A setup streaming for this thread, which may be one this window did not start. */
+  runningSetup?: { environmentId?: string };
+}): EnvironmentChoice {
+  const { selection } = input;
+  const pending = selection
+    && selection.backend === input.thread.source
+    && selection.threadId === input.thread.id
+    && !isEnvironmentSelectionSettled(selection, input.runtimeEnvironmentId)
+    ? selection
+    : undefined;
+  return {
+    pending,
+    environmentId: pending
+      ? pending.environmentId
+      : input.runningSetup?.environmentId
+        ?? input.currentEnvironmentId
+        ?? input.runtimeEnvironmentId,
+    busy: Boolean((pending && !pending.applied) || input.runningSetup),
   };
 }
 

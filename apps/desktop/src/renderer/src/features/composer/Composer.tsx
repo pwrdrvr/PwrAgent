@@ -73,10 +73,6 @@ import {
 import { useLaunchpadComposerFocusHandoff } from "./useLaunchpadComposerFocusHandoff";
 import type { NavigationDirectoryView as NavigationDirectorySummary } from "../../lib/navigation-loaded-rows";
 import {
-  describeProjectAutoFixOverride,
-  findThreadProjectDirectory,
-} from "../forge-automation/forge-automation-view";
-import {
   beginLaunchpadComposition,
   getLaunchpadComposerDestination,
   notifyLaunchpadAttachmentHandoff,
@@ -164,7 +160,6 @@ import type {
 } from "@pwragent/shared/contracts/agent";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type {
-  CodexEnvironmentOption,
   NavigationGitCommitSummary,
   NavigationLaunchpadDraft,
   NavigationLaunchpadFileAttachment,
@@ -178,9 +173,7 @@ import type {
   DesktopChatReplyComposer,
   DesktopProviderModelDefaults,
 } from "@pwragent/shared/contracts/settings";
-import { DEFAULT_WATCH_MERGE_BUILDS } from "@pwragent/shared/contracts/settings";
-import { projectWatchesMergeBuilds } from "@pwragent/shared/project-forge-automation";
-import { describeAutoFixCoverage } from "./auto-fix-coverage";
+import { deriveThreadAutoFix } from "./thread-auto-fix";
 import type { FederationTarget } from "@pwragent/shared/contracts/federation";
 import { ComposerPrMenu } from "./ComposerPrMenu";
 import { ComposerRunSplit } from "./ComposerRunSplit";
@@ -196,12 +189,10 @@ import {
   findPrimaryReviewWorkspaceCwd,
 } from "@pwragent/shared/review-branches";
 import {
-  describeEndedPullRequestAutoFix,
   formatThreadWorkspaceLabel,
   formatWorkspaceHandoffDirection,
   getPrimaryWorkspaceRepository,
   getThreadWorkspace,
-  hasPrimaryWorkspacePullRequest,
   isThreadWorkspaceHandoffEligible,
   primaryWorkspacePullRequests,
   type ThreadWorkspace,
@@ -447,6 +438,13 @@ import {
   formatDurationMs,
   formatRunningDurationMs,
 } from "../thread-detail/EnvActionRunsView";
+import {
+  deriveEnvironmentChoice,
+  deriveThreadEnvironmentModel,
+  isEnvironmentSelectionSettled,
+  resolveEnvironmentActionId,
+  type EnvironmentSelection,
+} from "../thread-detail/context-panels/details-model";
 import { ActiveSubAgentsStrip } from "../thread-detail/ActiveSubAgentsStrip";
 import { ActiveDecisionBatchesStrip } from "../thread-detail/ActiveDecisionBatchesStrip";
 import { ActiveAutomationRunsStrip } from "../automations/ActiveAutomationRunsStrip";
@@ -984,25 +982,6 @@ const MAX_COMPOSER_IMAGE_ATTACHMENTS = 5;
  */
 const MAX_COMPOSER_FILE_ATTACHMENTS = 20;
 
-
-function resolveSelectedCodexEnvironmentActionId(params: {
-  environment?: CodexEnvironmentOption;
-  actionId?: string;
-  actionIdByEnvironmentId?: Record<string, string>;
-}): string | undefined {
-  const { environment } = params;
-  if (!environment) {
-    return undefined;
-  }
-  if (environment.actions.some((action) => action.id === params.actionId)) {
-    return params.actionId;
-  }
-  const mappedActionId = params.actionIdByEnvironmentId?.[environment.id];
-  if (environment.actions.some((action) => action.id === mappedActionId)) {
-    return mappedActionId;
-  }
-  return environment.actions[0]?.id;
-}
 
 type QueuedTurnDraft = {
   id: string;
@@ -1944,23 +1923,6 @@ const ENV_ACTION_RUN_CONFIRMATION_MS = 5_000;
 type ThreadEnvActionStartingKey = {
   actionId: string;
   backend: NavigationThreadSummary["source"];
-  threadId: string;
-};
-
-/**
- * An environment selection in flight on one thread. `environmentId` is the
- * target (undefined clears the environment), which the chip shows until the
- * recorded runtime catches up: setup runs before main records the selection.
- * `applied` marks a call that resolved. A federated thread's runtime event
- * rides the peer's notification stream, which is not ordered against the RPC
- * response, so the target stays on the chip, no longer busy, until the
- * runtime moves off `previousEnvironmentId`.
- */
-type ThreadEnvSelecting = {
-  applied?: boolean;
-  backend: NavigationThreadSummary["source"];
-  environmentId?: string;
-  previousEnvironmentId?: string;
   threadId: string;
 };
 
@@ -4017,7 +3979,7 @@ function useComposerController(props: ComposerProps) {
     }>();
     const [environmentSetupRetrying, setEnvironmentSetupRetrying] = useState(false);
     const [threadEnvSelecting, setThreadEnvSelecting] =
-      useState<ThreadEnvSelecting>();
+      useState<EnvironmentSelection>();
     const [agentThreadSaving, setAgentThreadSaving] = useState(false);
     const [applicationOpenError, setApplicationOpenError] = useState<string>();
     const [threadEnvActionStarting, setThreadEnvActionStartingState] =
@@ -4161,10 +4123,7 @@ function useComposerController(props: ComposerProps) {
         && props.thread.id === threadEnvSelecting.threadId
           ? props.thread.codexEnvironmentRuntime?.environmentId
           : undefined;
-      if (
-        runtimeEnvironmentId === threadEnvSelecting.environmentId
-        || runtimeEnvironmentId !== threadEnvSelecting.previousEnvironmentId
-      ) {
+      if (isEnvironmentSelectionSettled(threadEnvSelecting, runtimeEnvironmentId)) {
         setThreadEnvSelecting((current) =>
           current === threadEnvSelecting ? undefined : current,
         );
@@ -11991,7 +11950,7 @@ function useComposerController(props: ComposerProps) {
       return;
     }
 
-    const selecting: ThreadEnvSelecting = {
+    const selecting: EnvironmentSelection = {
       backend: props.thread.source,
       environmentId,
       previousEnvironmentId: props.thread.codexEnvironmentRuntime?.environmentId,
@@ -12177,7 +12136,7 @@ function useComposerController(props: ComposerProps) {
     launchpadBranchPickerOptions,
     launchpadCodexEnvironmentOptions,
     selectedCodexEnvironment,
-    threadCodexEnvironmentOptions,
+    threadEnvironment,
     threadCodexEnvironmentActions,
     threadCodexEnvironmentPickerOptions,
     selectedThreadCodexAction,
@@ -12185,13 +12144,7 @@ function useComposerController(props: ComposerProps) {
     threadEnvironmentValue,
     threadWorkspace,
     showPrAutoDispatchToggle,
-    prAutoDispatchProjectOverride,
-    prAutoDispatchIdleTooltip,
-    prAutoDispatchTooltip,
-    prAutoDispatchProjectMuted,
-    prAutoDispatchProjectAutomation,
-    prMergeBuildWatchDefault,
-    prAutoDispatchIdle,
+    threadAutoFix,
     environmentMenuAction,
     workspaceOpenPath,
     editorApplication,
@@ -12236,6 +12189,19 @@ function useComposerController(props: ComposerProps) {
     environmentSetupRetryId,
     composerErrorEntries,
   } = useComposerPresentation();
+  // Choosing an environment keeps the command chosen for it before, as
+  // Details › Thread › Environment does.
+  const selectThreadEnvironment = (value: string): Promise<void> => {
+    const environment = threadEnvironment.options.find((candidate) => candidate.id === value);
+    return setThreadCodexEnvironment(
+      value || undefined,
+      resolveEnvironmentActionId(
+        environment,
+        undefined,
+        props.thread?.codexEnvironmentRuntime?.selectedActionIdByEnvironmentId,
+      ),
+    );
+  };
 
   const reviewStartDisabled = !buildConfiguredReviewCommand(reviewConfig)
     || (reviewWorkspaceSelectionRequired && !reviewConfig?.workspaceCwd)
@@ -12803,135 +12769,54 @@ function useComposerController(props: ComposerProps) {
     const selectedCodexEnvironment = launchpadCodexEnvironmentOptions.find(
       (environment) => environment.id === props.launchpad?.codexEnvironmentId,
     );
-    const threadCodexEnvironmentOptions =
-      props.thread?.codexEnvironmentOptions ?? preview?.codexEnvironmentOptions ?? [];
-    const selectedThreadCodexEnvironmentOption = threadCodexEnvironmentOptions.find(
-      (environment) =>
-        environment.id === controlRuntime?.environmentId,
-    );
-    const runtimeThreadCodexEnvironmentActions =
-      controlRuntime?.actions ?? [];
-    const threadCodexEnvironmentActions =
-      runtimeThreadCodexEnvironmentActions.length > 0
-        ? runtimeThreadCodexEnvironmentActions
-        : selectedThreadCodexEnvironmentOption?.actions ?? [];
-    const selectedThreadCodexEnvironmentForAction =
-      selectedThreadCodexEnvironmentOption ??
-      (controlRuntime?.environmentId
-        ? {
-            id: controlRuntime.environmentId,
-            name: controlRuntime.environmentName
-              ?? controlRuntime.environmentId,
-            sourcePath: controlRuntime.sourcePath ?? "",
-            actions: threadCodexEnvironmentActions,
-          }
-        : undefined);
     // The picker lists the environments discovered in the thread's workspace,
-    // plus the one its runtime has selected when that one is not among them.
-    // A deleted worktree, or a checkout without `.codex/environments/`, reports
-    // no options while the runtime keeps its environment and commands; without
-    // this the Run chip stayed and nothing said which environment it ran.
-    const threadCodexEnvironmentPickerOptions =
-      selectedThreadCodexEnvironmentForAction && !selectedThreadCodexEnvironmentOption
-        ? [...threadCodexEnvironmentOptions, selectedThreadCodexEnvironmentForAction]
-        : threadCodexEnvironmentOptions;
-    const selectedThreadCodexActionId = resolveSelectedCodexEnvironmentActionId({
-      environment: selectedThreadCodexEnvironmentForAction,
-      actionId:
-        controlRuntime?.environmentId
-          ? controlRuntime.selectedActionIdByEnvironmentId?.[
-              controlRuntime.environmentId
-            ]
-          : undefined,
-      actionIdByEnvironmentId:
-        controlRuntime?.selectedActionIdByEnvironmentId,
+    // plus the one its runtime has selected when that one is not among them:
+    // a deleted worktree, or a checkout without `.codex/environments/`,
+    // reports no options while the runtime keeps its environment and
+    // commands. Details › Thread › Environment reads this same model.
+    const threadEnvironment = deriveThreadEnvironmentModel({
+      codexEnvironmentOptions:
+        props.thread?.codexEnvironmentOptions ?? preview?.codexEnvironmentOptions,
+      codexEnvironmentRuntime: controlRuntime,
     });
-    const selectedThreadCodexAction =
-      threadCodexEnvironmentActions.find(
-        (action) => action.id === selectedThreadCodexActionId,
-      ) ?? threadCodexEnvironmentActions[0];
+    const threadCodexEnvironmentPickerOptions = threadEnvironment.options;
+    const threadCodexEnvironmentActions = threadEnvironment.actions;
+    const selectedThreadCodexAction = threadEnvironment.selectedAction;
     // The Environment chip is busy while a selection is in flight here, and
     // while any setup run streams for this thread. Main records the runtime
     // only after setup exits, so without this the chip keeps reading the old
     // value (often "No environment") and stays clickable beside a running
     // setup row. The stream also covers a run this composer did not start,
     // such as setup still finishing for a thread whose launch just created it.
-    const threadRuntimeEnvironmentId =
-      props.thread?.codexEnvironmentRuntime?.environmentId;
-    const threadEnvSelectingSettled =
-      threadEnvSelecting?.applied === true
-      && (
-        threadRuntimeEnvironmentId === threadEnvSelecting.environmentId
-        || threadRuntimeEnvironmentId !== threadEnvSelecting.previousEnvironmentId
-      );
-    const currentThreadEnvSelecting =
-      props.thread
-      && threadEnvSelecting?.backend === props.thread.source
-      && threadEnvSelecting.threadId === props.thread.id
-      && !threadEnvSelectingSettled
-        ? threadEnvSelecting
-        : undefined;
-    const runningThreadEnvSetup =
-      props.thread
-      && props.environmentSetup?.phase === "setup"
-      && props.environmentSetup.status === "running"
-        ? props.environmentSetup
-        : undefined;
-    const threadEnvironmentBusy = Boolean(
-      (currentThreadEnvSelecting && !currentThreadEnvSelecting.applied)
-      || runningThreadEnvSetup,
-    );
-    const threadEnvironmentValue = currentThreadEnvSelecting
-      ? currentThreadEnvSelecting.environmentId ?? ""
-      : runningThreadEnvSetup?.environmentId
-        ?? controlRuntime?.environmentId
-        ?? "";
+    const threadEnvironmentChoice = props.thread
+      ? deriveEnvironmentChoice({
+          thread: props.thread,
+          selection: threadEnvSelecting,
+          runtimeEnvironmentId: props.thread.codexEnvironmentRuntime?.environmentId,
+          currentEnvironmentId: controlRuntime?.environmentId,
+          runningSetup:
+            props.environmentSetup?.phase === "setup"
+            && props.environmentSetup.status === "running"
+              ? props.environmentSetup
+              : undefined,
+        })
+      : undefined;
+    const threadEnvironmentBusy = threadEnvironmentChoice?.busy ?? false;
+    const threadEnvironmentValue = threadEnvironmentChoice?.environmentId ?? "";
     const threadWorkspace = props.thread ? getThreadWorkspace(props.thread) : undefined;
     const showPrAutoDispatchToggle = Boolean(
       props.thread && (getPrimaryWorkspaceRepository(props.thread) || preview?.primaryGitRepository),
     );
-    const hasAttachedPullRequest = props.thread
-      ? hasPrimaryWorkspacePullRequest(props.thread)
-      : false;
-    // A project's Forge Automation can only narrow Auto-fix. It mutes the
-    // control and explains itself; the thread's own value is left alone. A
-    // peer's thread is governed by its owner's projects, which this window
-    // does not hold, so a local project of the same path must not claim it.
-    const prAutoDispatchProject = props.thread && showPrAutoDispatchToggle && !props.thread.federation
-      ? findThreadProjectDirectory(props.thread, props.directories)
+    // The same Auto-fix control as the PR row in Details › Thread.
+    const threadAutoFix = props.thread && showPrAutoDispatchToggle
+      ? deriveThreadAutoFix(props.thread, {
+          backgroundPrPollingEnabled,
+          prAutoDispatchAllowed,
+          watchMergeBuildsDefault: props.watchMergeBuildsDefault,
+          directories: props.directories,
+          onSetThreadPrAutoDispatch: props.onSetThreadPrAutoDispatch,
+        })
       : undefined;
-    const prAutoDispatchProjectOverride = prAutoDispatchProject
-      ? describeProjectAutoFixOverride(prAutoDispatchProject.forgeAutomation, prAutoDispatchProject.label)
-      : undefined;
-    // On, but every PR it could repair has merged or closed.
-    const prAutoDispatchIdleTooltip = props.thread?.prAutoDispatchEnabled
-      ? describeEndedPullRequestAutoFix(props.thread)
-      : undefined;
-    const prAutoDispatchTooltip = !backgroundPrPollingEnabled
-      ? "Auto-fix PR paused — turn on background PR polling in Settings"
-      : !prAutoDispatchAllowed
-        ? "Auto-fix PR disabled globally — allow it in Git settings"
-        : prAutoDispatchProjectOverride?.muted
-          ? prAutoDispatchProjectOverride.tooltip
-          : prAutoDispatchIdleTooltip
-            ? prAutoDispatchIdleTooltip
-            : prAutoDispatchProjectOverride
-              ? prAutoDispatchProjectOverride.tooltip
-              : hasAttachedPullRequest
-            ? "Auto-fix PR — starts a repair turn when a new push fails CI or hits a merge conflict. To hear about a pass or a re-run, ask the agent to watch CI."
-            : "Auto-fix PR — starts when a PR for this workspace is linked";
-    // Watch Merge Build's default: the project's Forge Automation beats the
-    // Git setting either way.
-    const prMergeBuildWatchDefault = projectWatchesMergeBuilds(
-      prAutoDispatchProject?.forgeAutomation,
-      props.watchMergeBuildsDefault ?? DEFAULT_WATCH_MERGE_BUILDS,
-    );
-    const prAutoDispatchProjectMuted = Boolean(
-      prAutoDispatchAvailable && prAutoDispatchProjectOverride?.muted,
-    );
-    const prAutoDispatchIdle = Boolean(
-      prAutoDispatchAvailable && !prAutoDispatchProjectMuted && prAutoDispatchIdleTooltip,
-    );
     // Environments are edited on the machine that runs them, so a peer's
     // thread or a remote execution workspace gets no editor here.
     const environmentEditPath =
@@ -13846,7 +13731,7 @@ function useComposerController(props: ComposerProps) {
       launchpadBranchPickerOptions,
       launchpadCodexEnvironmentOptions,
       selectedCodexEnvironment,
-      threadCodexEnvironmentOptions,
+      threadEnvironment,
       threadCodexEnvironmentActions,
       threadCodexEnvironmentPickerOptions,
       selectedThreadCodexAction,
@@ -13854,13 +13739,7 @@ function useComposerController(props: ComposerProps) {
       threadEnvironmentValue,
       threadWorkspace,
       showPrAutoDispatchToggle,
-      prAutoDispatchProjectOverride,
-      prAutoDispatchIdleTooltip,
-      prAutoDispatchTooltip,
-      prAutoDispatchProjectMuted,
-      prAutoDispatchProjectAutomation: prAutoDispatchProject?.forgeAutomation,
-      prMergeBuildWatchDefault,
-      prAutoDispatchIdle,
+      threadAutoFix,
       environmentMenuAction,
       workspaceOpenPath,
       editorApplication,
@@ -16228,21 +16107,14 @@ function useComposerController(props: ComposerProps) {
           "Environment",
           [
             { label: "No environment", value: "" },
-            ...threadCodexEnvironmentPickerOptions.map((environment, index) => ({
+            ...threadCodexEnvironmentPickerOptions.map((environment) => ({
               label: environment.name,
               value: environment.id,
-              disabled: index >= threadCodexEnvironmentOptions.length,
+              disabled: threadEnvironment.missingIds.has(environment.id),
             })),
           ],
           threadEnvironmentValue,
-          (value) => {
-            const environment = threadCodexEnvironmentPickerOptions.find((candidate) => candidate.id === value);
-            const actionId = resolveSelectedCodexEnvironmentActionId({
-              environment,
-              actionIdByEnvironmentId: props.thread?.codexEnvironmentRuntime?.selectedActionIdByEnvironmentId,
-            });
-            void setThreadCodexEnvironment(value || undefined, actionId);
-          },
+          (value) => { void selectThreadEnvironment(value); },
           !props.desktopApi?.setCodexThreadEnvironment,
         );
         if (environmentMenuAction) {
@@ -16802,41 +16674,18 @@ function useComposerController(props: ComposerProps) {
             </button>
           )) : null}
 
-          {props.thread && showPrAutoDispatchToggle ? renderFoldSlot("details", (
+          {props.thread && threadAutoFix ? renderFoldSlot("details", (
             <ComposerPrMenu
               thread={props.thread}
               desktopApi={props.desktopApi}
-              watchMergeBuildsDefault={prMergeBuildWatchDefault}
+              watchMergeBuildsDefault={threadAutoFix.watchMergeBuildsDefault}
               primaryPrs={primaryWorkspacePullRequests(props.thread)}
               anchorRef={threadOptionsTriggerRef}
               openRequest={prMenuOpenRequest}
-              className={`composer__toggle${
-                props.thread.prAutoDispatchEnabled ? " is-active" : ""
-              }${prAutoDispatchProjectMuted ? " is-project-overridden" : ""}${
-                prAutoDispatchIdle ? " is-idle" : ""
-              }`}
-              // The lit button keeps the thread's own Auto-fix value; this
-              // says what the project, or an ended PR, does to it, which the
-              // tooltip only shows on hover.
-              ariaDescription={!prAutoDispatchAvailable
-                ? undefined
-                : prAutoDispatchIdle
-                  ? prAutoDispatchIdleTooltip
-                  : prAutoDispatchProjectOverride?.tooltip}
-              tooltip={prAutoDispatchTooltip}
-              autoFix={{
-                checked: Boolean(props.thread.prAutoDispatchEnabled),
-                available: prAutoDispatchAvailable,
-                unavailableDetail: !backgroundPrPollingEnabled ? "PR polling is off" : "Not allowed in Git settings",
-                onToggle: (enabled) => { void props.onSetThreadPrAutoDispatch?.(enabled); },
-                coverage: describeAutoFixCoverage(props.thread, prAutoDispatchProjectAutomation),
-                // A peer that predates one PR's switch would toggle the thread.
-                onTogglePr: props.onSetThreadPrAutoDispatch
-                  && (!props.thread.federation
-                    || props.thread.federation.capabilities?.includes("thread_pull_request_auto_fix_v1") === true)
-                  ? (prKey, enabled) => { void props.onSetThreadPrAutoDispatch?.(enabled, prKey); }
-                  : undefined,
-              }}
+              className={`composer__toggle${threadAutoFix.stateClassName}`}
+              ariaDescription={threadAutoFix.ariaDescription}
+              tooltip={threadAutoFix.tooltip}
+              autoFix={threadAutoFix.toggle}
             />
           )) : null}
 
@@ -17116,17 +16965,14 @@ function useComposerController(props: ComposerProps) {
                   editAction={environmentMenuAction}
                   environmentDisabled={!props.desktopApi?.setCodexThreadEnvironment}
                   environmentId={threadEnvironmentValue}
-                  environments={threadCodexEnvironmentPickerOptions.map((environment, index) => ({
+                  environments={threadCodexEnvironmentPickerOptions.map((environment) => ({
                     id: environment.id,
                     name: environment.name,
                     // Main re-reads the workspace to select one, so an
                     // environment it cannot find is listed but not chosen.
-                    // The picker is the discovered options plus, at the end,
-                    // the runtime's own when they lack it, so the index says
-                    // which without an O(E) lookup per row on every render.
-                    unavailableReason: index < threadCodexEnvironmentOptions.length
-                      ? undefined
-                      : "Not found in this workspace",
+                    unavailableReason: threadEnvironment.missingIds.has(environment.id)
+                      ? "Not found in this workspace"
+                      : undefined,
                   }))}
                   runDisabled={!props.desktopApi?.runCodexEnvironmentAction}
                   selectedCommandId={selectedThreadCodexAction?.id}
@@ -17141,18 +16987,7 @@ function useComposerController(props: ComposerProps) {
                       commandId,
                     );
                   }}
-                  onSelectEnvironment={(value) => {
-                    const environment = threadCodexEnvironmentPickerOptions.find(
-                      (candidate) => candidate.id === value,
-                    );
-                    const actionId = resolveSelectedCodexEnvironmentActionId({
-                      environment,
-                      actionIdByEnvironmentId:
-                        props.thread?.codexEnvironmentRuntime
-                          ?.selectedActionIdByEnvironmentId,
-                    });
-                    void setThreadCodexEnvironment(value || undefined, actionId);
-                  }}
+                  onSelectEnvironment={(value) => { void selectThreadEnvironment(value); }}
                 />
               ))
               : null}
