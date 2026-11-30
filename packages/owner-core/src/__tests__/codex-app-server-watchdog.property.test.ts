@@ -95,7 +95,8 @@ type WatchdogOp =
   | { kind: "advance"; ms: number }
   | { kind: "reset" };
 
-const threadArb = fc.constantFrom("t1", "t2", "t3");
+const prototypeThreadIds = ["constructor", "__proto__", "toString"];
+const threadArb = fc.constantFrom("t1", "t2", "t3", ...prototypeThreadIds);
 
 const opArb: fc.Arbitrary<WatchdogOp> = fc.oneof(
   { weight: 4, arbitrary: threadArb.map((thread) => ({ kind: "accept" as const, thread })) },
@@ -224,6 +225,7 @@ describe("Codex accepted-turn silent-hang watchdog model", () => {
         }
 
         const decision = evaluateCodexSilentWatchdog({ state, now, timeoutMs: TIMEOUT_MS });
+        expect(Object.keys(state.turns).sort()).toEqual([...oracleTurns.keys()].sort());
         const turns = [...oracleTurns.values()];
         const anyProgress = turns.some((turn) => turn.sawProgress);
         const anyBuffering = turns.some((turn) => turn.safetyBuffering);
@@ -282,36 +284,61 @@ describe("Codex accepted-turn silent-hang watchdog model", () => {
       .toEqual({ kind: "blocked", reason: "active-progress" });
   });
 
-  it("does not falsely flag when turn-progress or turn-ended arrives before turn-accepted", () => {
+  it.each(["thread-1", ...prototypeThreadIds])("retains early progress for thread %s", (threadId) => {
     let progressFirst = stepCodexSilentWatchdog(INITIAL_CODEX_SILENT_WATCHDOG_STATE, {
       kind: "turn-progress",
-      threadId: "thread-1",
+      threadId,
       turnId: "turn-1",
       now: 100,
     });
+    expect(Object.entries(progressFirst.earlyProgress)).toEqual([[threadId, "turn-1"]]);
     progressFirst = stepCodexSilentWatchdog(progressFirst, {
       kind: "turn-accepted",
-      threadId: "thread-1",
+      threadId,
       turnId: "turn-1",
       now: 110,
     });
+    expect(Object.keys(progressFirst.earlyProgress)).toEqual([]);
     expect(evaluateCodexSilentWatchdog({ state: progressFirst, now: 10 * MINUTE, timeoutMs: TIMEOUT_MS }))
       .toEqual({ kind: "blocked", reason: "active-progress" });
+  });
 
+  it.each(["thread-1", ...prototypeThreadIds])("retains an early terminal event for thread %s", (threadId) => {
     let endedFirst = stepCodexSilentWatchdog(INITIAL_CODEX_SILENT_WATCHDOG_STATE, {
       kind: "turn-ended",
-      threadId: "thread-1",
+      threadId,
       turnId: "turn-2",
       now: 200,
     });
+    expect(Object.entries(endedFirst.earlyEnded)).toEqual([[threadId, "turn-2"]]);
     endedFirst = stepCodexSilentWatchdog(endedFirst, {
       kind: "turn-accepted",
-      threadId: "thread-1",
+      threadId,
       turnId: "turn-2",
       now: 210,
     });
+    expect(Object.keys(endedFirst.earlyEnded)).toEqual([]);
     expect(evaluateCodexSilentWatchdog({ state: endedFirst, now: 10 * MINUTE, timeoutMs: TIMEOUT_MS }))
       .toEqual({ kind: "healthy" });
+  });
+
+  it.each(prototypeThreadIds)("keeps buffering and approval events from adding an untracked turn for %s", (threadId) => {
+    const buffering = stepCodexSilentWatchdog(INITIAL_CODEX_SILENT_WATCHDOG_STATE, {
+      kind: "turn-safety-buffering",
+      threadId,
+      buffering: true,
+      now: 100,
+    });
+    const approval = stepCodexSilentWatchdog(INITIAL_CODEX_SILENT_WATCHDOG_STATE, {
+      kind: "server-request-opened",
+      threadId,
+      now: 100,
+    });
+    expect({
+      bufferingTurns: Object.keys(buffering.turns),
+      approvalTurns: Object.keys(approval.turns),
+      pendingServerRequests: approval.pendingServerRequests,
+    }).toEqual({ bufferingTurns: [], approvalTurns: [], pendingServerRequests: 1 });
   });
 
   it("blocks while waiting for a server request and resets the silence clock on resolution", () => {
@@ -416,13 +443,20 @@ describe("Codex accepted-turn silent-hang watchdog model", () => {
       }
       state = stepCodexSilentWatchdog(state, {
         kind: "turn-ended",
-        threadId,
+        threadId: `ended-${threadId}`,
         turnId,
         now: ts,
       });
     }
-    expect(Object.keys(state.earlyProgress).length).toBeLessThanOrEqual(MAX_CODEX_WATCHDOG_EARLY_ENTRIES);
-    expect(Object.keys(state.earlyEnded).length).toBeLessThanOrEqual(MAX_CODEX_WATCHDOG_EARLY_ENTRIES);
+    for (const threadId of prototypeThreadIds) {
+      state = stepCodexSilentWatchdog(state, { kind: "turn-progress", threadId, turnId: "turn-1", now: 11_000 });
+      // Use a different snapshot to test the terminal cache without clearing the early progress entry.
+      const ended = stepCodexSilentWatchdog(state, { kind: "turn-ended", threadId, turnId: "turn-1", now: 11_000 });
+      expect(Object.keys(state.earlyProgress)).toHaveLength(MAX_CODEX_WATCHDOG_EARLY_ENTRIES);
+      expect(Object.keys(ended.earlyEnded)).toHaveLength(MAX_CODEX_WATCHDOG_EARLY_ENTRIES);
+      expect(Object.entries(state.earlyProgress)).toContainEqual([threadId, "turn-1"]);
+      expect(Object.entries(ended.earlyEnded)).toContainEqual([threadId, "turn-1"]);
+    }
     // Repeated deltas for the same untracked (threadId, turnId, ts) reuse state without copying.
     expect(sameRefSkips).toBe(200 * 9);
   });

@@ -18984,6 +18984,30 @@ describe("CodexAppServerClient", () => {
       await client.close();
     });
 
+    it.each(["constructor", "__proto__", "toString"])(
+      "delivers model verification notifications for untracked thread %s",
+      async (threadId) => {
+        const { client, seen, emit } = await startClient();
+        const notifications = [threadId, "-"].map((id) => ({
+          threadId: id,
+          turnId: "-",
+          verifications: ["trustedAccessForCyber"],
+        }));
+        try {
+          for (const params of notifications) {
+            emit("model/verification", params);
+          }
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(seen).toEqual(notifications.map((params) => ({
+            method: "turn/verificationRequested",
+            params,
+          })));
+        } finally {
+          await client.close();
+        }
+      },
+    );
+
     it("gives each routing notification its own meaning, whatever the payload", async () => {
       const { client, seen, emit, transport } = await startClient();
       const id = fc.stringMatching(/^[a-z0-9-]{1,12}$/);

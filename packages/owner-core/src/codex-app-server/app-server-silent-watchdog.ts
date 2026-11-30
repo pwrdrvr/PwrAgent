@@ -88,8 +88,12 @@ function bumpActivity(current: number | undefined, now: number): number | undefi
   return current === undefined ? now : Math.max(current, now);
 }
 
+function getOwnEntry<T>(record: Record<string, T>, key: string): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
 function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
-  if (!(key in record)) return record;
+  if (!Object.hasOwn(record, key)) return record;
   const copy = { ...record };
   delete copy[key];
   return copy;
@@ -100,15 +104,15 @@ function setBoundedEntry(
   key: string,
   value: string,
 ): Record<string, string> {
-  if (record[key] === value) return record;
-  const copy = { ...record };
-  if (!(key in copy)) {
-    const keys = Object.keys(copy);
+  const hasKey = Object.hasOwn(record, key);
+  if (hasKey && record[key] === value) return record;
+  const copy = { ...record, [key]: value };
+  if (!hasKey) {
+    const keys = Object.keys(record);
     if (keys.length >= MAX_CODEX_WATCHDOG_EARLY_ENTRIES) {
       delete copy[keys[0]!];
     }
   }
-  copy[key] = value;
   return copy;
 }
 
@@ -140,7 +144,7 @@ export function stepCodexSilentWatchdog(
     case "turn-accepted": {
       const lastInboundActivityAt = bumpActivity(state.lastInboundActivityAt, input.now);
       // Terminal notification already arrived before the RPC response returned.
-      if (state.earlyEnded[input.threadId] === input.turnId) {
+      if (getOwnEntry(state.earlyEnded, input.threadId) === input.turnId) {
         return {
           ...state,
           earlyEnded: omitKey(state.earlyEnded, input.threadId),
@@ -148,7 +152,7 @@ export function stepCodexSilentWatchdog(
           lastInboundActivityAt,
         };
       }
-      const earlyProgressId = state.earlyProgress[input.threadId];
+      const earlyProgressId = getOwnEntry(state.earlyProgress, input.threadId);
       const sawProgress = earlyProgressId !== undefined && earlyProgressId === input.turnId;
       return {
         ...state,
@@ -170,7 +174,7 @@ export function stepCodexSilentWatchdog(
 
     case "turn-progress": {
       const lastInboundActivityAt = bumpActivity(state.lastInboundActivityAt, input.now);
-      const existing = state.turns[input.threadId];
+      const existing = getOwnEntry(state.turns, input.threadId);
       if (!existing) {
         // Only record concrete turnIds so a trailing turnId-less event from an
         // earlier turn (e.g. thread/tokenUsage/updated) can never poison the next turn.
@@ -210,7 +214,7 @@ export function stepCodexSilentWatchdog(
 
     case "turn-safety-buffering": {
       const lastInboundActivityAt = bumpActivity(state.lastInboundActivityAt, input.now);
-      const existing = state.turns[input.threadId];
+      const existing = getOwnEntry(state.turns, input.threadId);
       if (!existing) {
         return lastInboundActivityAt === state.lastInboundActivityAt
           ? state
@@ -234,7 +238,7 @@ export function stepCodexSilentWatchdog(
 
     case "turn-ended": {
       const lastInboundActivityAt = bumpActivity(state.lastInboundActivityAt, input.now);
-      const existing = state.turns[input.threadId];
+      const existing = getOwnEntry(state.turns, input.threadId);
       if (!existing) {
         const earlyEnded = input.turnId
           ? setBoundedEntry(state.earlyEnded, input.threadId, input.turnId)
@@ -265,7 +269,7 @@ export function stepCodexSilentWatchdog(
 
     case "server-request-opened": {
       const lastInboundActivityAt = bumpActivity(state.lastInboundActivityAt, input.now);
-      const existing = input.threadId ? state.turns[input.threadId] : undefined;
+      const existing = input.threadId ? getOwnEntry(state.turns, input.threadId) : undefined;
       return {
         ...state,
         pendingServerRequests: state.pendingServerRequests + 1,
