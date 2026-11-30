@@ -83,6 +83,8 @@ export type CommitPushState = {
   remotes: ReadonlyArray<{ name: string; unpushedCommits: number }>;
   /** Tracked changes plus untracked files. */
   changedFiles: number;
+  /** Files with unresolved merge conflicts. */
+  conflictedFiles: number;
 };
 
 export type CommitPushDecision =
@@ -104,6 +106,8 @@ export type CommitPushDecision =
  * (a worktree cut from `origin/main` tracks `main`) must not push onto it.
  * Its upstream is then pointed at its own name. A branch with no upstream
  * gets one; an upstream on another remote under the same name is left alone.
+ * Staging everything would record unresolved conflict markers as resolved,
+ * so a checkout with conflicts is refused before anything is staged.
  */
 export function decideCommitAndPush(
   request: { message: string; remote: string },
@@ -118,6 +122,12 @@ export function decideCommitAndPush(
   const remote = state.remotes.find((entry) => entry.name === request.remote);
   if (!remote) {
     return refuse("unknown_remote", `There is no remote named ${request.remote}.`);
+  }
+  if (state.conflictedFiles > 0) {
+    return refuse(
+      "conflicted",
+      `${state.conflictedFiles === 1 ? "1 file has" : `${state.conflictedFiles} files have`} unresolved merge conflicts. Resolve them, then commit.`,
+    );
   }
   const commit = state.changedFiles > 0;
   if (commit && !request.message.trim()) {

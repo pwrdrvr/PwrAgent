@@ -32,6 +32,8 @@ export type ThreadGitActionRefusalReason =
   | "no_remote"
   /** The chosen remote is not one of the repository's remotes. */
   | "unknown_remote"
+  /** Files have unresolved merge conflicts, which a commit would record as they are. */
+  | "conflicted"
   /** There are changes to commit and the message is blank. */
   | "message_required"
   /** No changes to commit and every commit is already on the remote. */
@@ -81,6 +83,8 @@ export type ThreadCommitPushPlan = {
   defaultRemote?: string;
   /** Tracked files with changes plus untracked files. */
   changedFiles: number;
+  /** Files with unresolved merge conflicts. */
+  conflictedFiles: number;
 };
 
 export type ReadThreadCommitPushPlanRequest = ThreadGitActionTarget;

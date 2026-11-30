@@ -99,7 +99,7 @@ export function CommitPushDialog(props: {
       const { ok: _ok, ...plan } = result;
       setPlanState({ kind: "ready", plan });
       setRemote(plan.defaultRemote);
-      if (plan.changedFiles > 0) requestDraft();
+      if (plan.changedFiles > 0 && plan.conflictedFiles === 0) requestDraft();
     }, (reason: unknown) => {
       if (current) setPlanState({ kind: "error", message: reason instanceof Error ? reason.message : String(reason) });
     });
@@ -109,8 +109,9 @@ export function CommitPushDialog(props: {
   const plan = planState.kind === "ready" ? planState.plan : undefined;
   const chosen = plan?.remotes.find((entry) => entry.name === remote);
   const commitsChanges = (plan?.changedFiles ?? 0) > 0;
+  const conflicted = (plan?.conflictedFiles ?? 0) > 0;
   const hasWork = commitsChanges || (chosen?.unpushedCommits ?? 0) > 0;
-  const runnable = Boolean(plan?.branch && chosen && hasWork);
+  const runnable = Boolean(plan?.branch && chosen && hasWork && !conflicted);
   const blocked = props.turnActive || (commitsChanges && !message.trim());
   const onDefaultBranch = Boolean(plan?.branch && plan.branch === plan.defaultBranch);
 
@@ -136,6 +137,8 @@ export function CommitPushDialog(props: {
 
   const summary = !plan ? undefined
     : !plan.branch ? "This checkout is not on a branch. Switch to a branch first."
+      : conflicted
+        ? `${plan.conflictedFiles === 1 ? "1 file on" : `${plan.conflictedFiles} files on`} ${plan.branch} ${plan.conflictedFiles === 1 ? "has" : "have"} unresolved merge conflicts. Resolve them, then commit.`
       : commitsChanges ? `${files(plan.changedFiles)} on ${plan.branch}.`
         : chosen && chosen.unpushedCommits > 0
           ? `Nothing to commit. ${commits(chosen.unpushedCommits)} on ${plan.branch} to push.`
@@ -195,7 +198,7 @@ export function CommitPushDialog(props: {
             {plan!.branch} is the default branch. This pushes straight to {chosen!.name}/{plan!.branch}, with no pull request.
           </p>
         ) : null}
-        {plan?.branch && commitsChanges && plan.remotes.length > 0 ? (
+        {plan?.branch && commitsChanges && !conflicted && plan.remotes.length > 0 ? (
           <div className="pr-merge-dialog__field">
             <span className="commit-push-dialog__label-row">
               <label htmlFor={messageId} className="pr-merge-dialog__label">Commit message</label>

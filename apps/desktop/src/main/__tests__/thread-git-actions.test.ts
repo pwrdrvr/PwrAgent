@@ -1,4 +1,4 @@
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
@@ -133,6 +133,37 @@ describe("commitAndPushCheckout", () => {
     expect(await git(checkout, "status", "--porcelain")).toBe(before);
   });
 
+  // Found by a local model of these writes over real Git: `add --all` marked
+  // the conflict resolved, and the commit recorded the markers and pushed.
+  // The rail's "N changed" counts each file in a new directory; the dialog
+  // counted the directory once, so the two disagreed.
+  it("counts each file in a new directory, as the rail does", async () => {
+    const { checkout } = await makeRepository("count");
+    await mkdir(path.join(checkout, "notes"));
+    await writeFile(path.join(checkout, "notes", "a.md"), "a\n");
+    await writeFile(path.join(checkout, "notes", "b.md"), "b\n");
+    await writeFile(path.join(checkout, "README.md"), "edited\n");
+    await expect(readCommitPushPlan(defaultThreadGitRunner, checkout)).resolves.toMatchObject({ changedFiles: 3 });
+  });
+
+  it("refuses to commit over a conflicted merge and stages nothing", async () => {
+    const { checkout, remote } = await makeRepository("conflict");
+    await git(checkout, "switch", "-c", "other");
+    await writeFile(path.join(checkout, "README.md"), "theirs\n");
+    await git(checkout, "commit", "-am", "theirs");
+    await git(checkout, "switch", "-c", "topic/conflict", "main");
+    await writeFile(path.join(checkout, "README.md"), "ours\n");
+    await git(checkout, "commit", "-am", "ours");
+    await expect(git(checkout, "merge", "other")).rejects.toThrow();
+    const before = await git(checkout, "ls-files", "--stage");
+
+    await expect(readCommitPushPlan(defaultThreadGitRunner, checkout)).resolves.toMatchObject({ conflictedFiles: 1 });
+    const result = await commitAndPushCheckout(defaultThreadGitRunner, checkout, { message: "fix: merge", remote: "origin" });
+    expect(result).toMatchObject({ ok: false, reason: "conflicted" });
+    expect(await git(checkout, "ls-files", "--stage")).toBe(before);
+    expect(await git(remote, "branch", "--list", "topic/conflict")).toBe("");
+  });
+
   it("does not push when the commit fails, and never forces", async () => {
     const calls: string[][] = [];
     const fake: ThreadGitRunner = async (_cwd, args) => {
@@ -143,6 +174,7 @@ describe("commitAndPushCheckout", () => {
       if (joined.startsWith("rev-parse --verify --quiet HEAD")) return "abc\n";
       if (joined.startsWith("rev-list --count")) return "0\n";
       if (joined.startsWith("status --porcelain")) return " M a.txt\n";
+      if (args[0] === "ls-files") return "";
       if (args[0] === "add") return "";
       if (args[0] === "commit") throw Object.assign(new Error("hook failed"), { stderr: "pre-commit hook rejected\n" });
       if (args[0] === "push") throw new Error("must not push");

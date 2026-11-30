@@ -74,6 +74,7 @@ const commitPushState: fc.Arbitrary<CommitPushState> = fc.record({
     { selector: (remote) => remote.name, maxLength: 3 },
   ),
   changedFiles: fc.nat({ max: 3 }),
+  conflictedFiles: fc.oneof({ arbitrary: fc.constant(0), weight: 3 }, { arbitrary: fc.integer({ min: 1, max: 2 }), weight: 1 }),
 });
 const message = fc.oneof(fc.constantFrom("", "  ", "\n"), fc.constant("fix: thing"));
 
@@ -93,7 +94,7 @@ describe("decideCommitAndPush", () => {
     fc.assert(fc.property(commitPushState, message, remoteName, (state, text, remote) => {
       const decision = decideCommitAndPush({ message: text, remote }, state);
       const chosen = state.remotes.find((entry) => entry.name === remote);
-      const runs = Boolean(state.branch) && Boolean(chosen)
+      const runs = Boolean(state.branch) && Boolean(chosen) && state.conflictedFiles === 0
         && (state.changedFiles > 0 ? text.trim().length > 0 : (chosen?.unpushedCommits ?? 0) > 0);
       expect(decision.kind === "run").toBe(runs);
       if (decision.kind === "run") expect(decision.commit).toBe(state.changedFiles > 0);
@@ -105,6 +106,18 @@ describe("decideCommitAndPush", () => {
       const decision = decideCommitAndPush({ message: "fix: thing", remote }, state);
       if (decision.kind !== "run") return;
       expect(decision.setUpstream).toBe(!state.upstream || state.upstream.branch !== state.branch);
+    }));
+  });
+
+  it("never stages over unresolved conflicts", () => {
+    fc.assert(fc.property(commitPushState, message, remoteName, (state, text, remote) => {
+      fc.pre(Boolean(state.branch));
+      const conflicted = {
+        ...state,
+        conflictedFiles: Math.max(1, state.conflictedFiles),
+        remotes: [{ name: remote, unpushedCommits: 1 }],
+      };
+      expect(decideCommitAndPush({ message: text, remote }, conflicted)).toMatchObject({ kind: "refuse", reason: "conflicted" });
     }));
   });
 
@@ -124,6 +137,7 @@ describe("decideCommitAndPush", () => {
         upstream: { remote: "origin", branch: "main" },
         remotes: [{ name: "origin", unpushedCommits: 2 }],
         changedFiles: 0,
+        conflictedFiles: 0,
       },
     );
     expect(decision).toEqual({

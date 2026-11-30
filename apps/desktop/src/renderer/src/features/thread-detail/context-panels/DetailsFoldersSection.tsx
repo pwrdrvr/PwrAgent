@@ -401,7 +401,8 @@ export const DetailsFoldersSection = memo(function DetailsFoldersSection(props: 
     () => buildLocalBranchPickerOptions(branch, branchDirectory),
     [branch, branchDirectory],
   );
-  const changedFiles = workingState ? workingState.dirtyFiles + workingState.untrackedFiles : 0;
+  // The owner's dirtyFiles already counts untracked files.
+  const changedFiles = workingState?.dirtyFiles ?? 0;
   const unpushedCommits = workingState?.unpushedCommits ?? 0;
   const showCommitPush = onPrimary && Boolean(commitPushApi) && (changedFiles > 0 || unpushedCommits > 0);
   const branchEyebrow = turnRunning

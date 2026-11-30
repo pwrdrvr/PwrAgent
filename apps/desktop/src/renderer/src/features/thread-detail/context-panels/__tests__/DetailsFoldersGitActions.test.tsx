@@ -108,6 +108,7 @@ const plan = (overrides: Partial<Extract<ReadThreadCommitPushPlanResponse, { ok:
   ],
   defaultRemote: "origin",
   changedFiles: 2,
+  conflictedFiles: 0,
   ...overrides,
 });
 
@@ -132,7 +133,8 @@ describe("Details › Folders & git Commit & push", () => {
     render(section({
       desktopApi: api,
       onRefreshNavigation,
-      thread: { ...thread, gitWorkingState: { ...clean, dirtyFiles: 1, untrackedFiles: 1, unpushedCommits: 2 } },
+      // The owner's dirtyFiles counts the untracked file too: two files in all.
+      thread: { ...thread, gitWorkingState: { ...clean, dirtyFiles: 2, untrackedFiles: 1, unpushedCommits: 2 } },
     }));
     const row = screen.getByRole("button", { name: /Commit & push/ });
     expect(row).toHaveTextContent("2 changed");
@@ -188,6 +190,17 @@ describe("Details › Folders & git Commit & push", () => {
     resolveDraft({ ok: true, message: "feat: late draft" });
     await waitFor(() => expect(within(dialog).queryByText("Drafting…")).toBeNull());
     expect(message).toHaveValue("fix: mine");
+  });
+
+  it("offers no commit over unresolved conflicts, and drafts nothing", async () => {
+    const api = commitApi(plan({ conflictedFiles: 1 }));
+    render(section({ desktopApi: api, thread: { ...thread, gitWorkingState: { ...clean, dirtyFiles: 1 } } }));
+    fireEvent.click(screen.getByRole("button", { name: /Commit & push/ }));
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByText(/1 file on topic\/x has unresolved merge conflicts/)).toBeVisible();
+    expect(within(dialog).queryByRole("button", { name: "Commit & push" })).toBeNull();
+    expect(within(dialog).queryByLabelText("Commit message")).toBeNull();
+    expect(api.draftThreadCommitMessage).not.toHaveBeenCalled();
   });
 
   it("offers no push without a remote", async () => {

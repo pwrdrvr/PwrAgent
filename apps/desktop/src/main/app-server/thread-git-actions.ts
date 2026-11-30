@@ -63,9 +63,24 @@ async function readCurrentBranch(git: ThreadGitRunner, cwd: string): Promise<str
   return await readOptional(git, cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
 }
 
-async function countChangedFiles(git: ThreadGitRunner, cwd: string): Promise<number> {
-  const status = await git(cwd, ["status", "--porcelain", "--untracked-files=normal"]);
+/**
+ * Changed and untracked files. "all" lists each file in a new directory, as
+ * the rail's working-state count does; "normal" lists the directory once,
+ * enough to tell whether there is anything.
+ */
+async function countChangedFiles(
+  git: ThreadGitRunner,
+  cwd: string,
+  untracked: "normal" | "all" = "normal",
+): Promise<number> {
+  const status = await git(cwd, ["status", "--porcelain", `--untracked-files=${untracked}`]);
   return status.split("\n").filter((line) => line.trim()).length;
+}
+
+async function countConflictedFiles(git: ThreadGitRunner, cwd: string): Promise<number> {
+  // One line per stage of each conflicted path: count the paths.
+  const unmerged = await git(cwd, ["ls-files", "--unmerged", "-z"]);
+  return new Set(unmerged.split("\0").filter(Boolean).map((entry) => entry.slice(entry.indexOf("\t") + 1))).size;
 }
 
 function normalizePath(value: string): string {
@@ -186,7 +201,8 @@ export async function readCommitPushPlan(
     ...(upstream ? { upstream } : {}),
     remotes,
     ...(defaultRemote ? { defaultRemote } : {}),
-    changedFiles: await countChangedFiles(git, cwd),
+    changedFiles: await countChangedFiles(git, cwd, "all"),
+    conflictedFiles: await countConflictedFiles(git, cwd),
   };
 }
 
@@ -206,6 +222,7 @@ export async function commitAndPushCheckout(
     upstream: plan.upstream,
     remotes: plan.remotes,
     changedFiles: plan.changedFiles,
+    conflictedFiles: plan.conflictedFiles,
   };
   const decision = decideCommitAndPush(request, state);
   if (decision.kind === "refuse") return { ok: false, reason: decision.reason, message: decision.message };
