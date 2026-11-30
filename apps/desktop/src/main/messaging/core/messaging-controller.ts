@@ -1072,6 +1072,7 @@ export class MessagingController {
     return this.todoHostPorts ??= {
       filterBindingsForChannel: (...args) => this.filterBindingsForChannel(...args),
       deliver: (...args) => this.deliver(...args),
+      storePendingIntent: (...args) => this.storePendingIntent(...args),
       newIntentId: (...args) => this.newIntentId(...args),
       getBackendSummary: (...args) => this.getBackendSummary(...args),
       requirePermission: (...args) => this.accessControl.requirePermission(...args),
@@ -1094,12 +1095,24 @@ export class MessagingController {
     event: MessagingInboundEvent;
     startedThread: ThreadTodoStartedThread;
     title: string;
+    localInstanceId?: string;
   }): Promise<MessagingTodoChildAttachmentResult> {
     const turnId = `todo-dispatch:${this.now()}`;
     const liveOrigin: ActiveAgentMessagingOrigin = {
       binding: params.binding,
       event: params.event,
     };
+    const ownerRemoteInstanceId =
+      params.binding.federatedThread?.target.scope === "remote"
+        ? params.binding.federatedThread.target.instanceId
+        : undefined;
+    const resolvedInstanceId = params.startedThread.instanceId ?? ownerRemoteInstanceId;
+    const attachInstanceId =
+      resolvedInstanceId
+      && params.localInstanceId
+      && resolvedInstanceId === params.localInstanceId
+        ? undefined
+        : resolvedInstanceId;
     const response = await this.agentToolWorkflow.attachThreadHereFromAgentMessagingOrigin(
       {
         operation: "attach_thread_here",
@@ -1111,8 +1124,8 @@ export class MessagingController {
         args: {
           backend: params.startedThread.backend,
           threadId: params.startedThread.threadId,
-          ...(params.startedThread.instanceId
-            ? { instanceId: params.startedThread.instanceId }
+          ...(attachInstanceId
+            ? { instanceId: attachInstanceId }
             : {}),
           placement: "new_child",
           targetKind: "thread",

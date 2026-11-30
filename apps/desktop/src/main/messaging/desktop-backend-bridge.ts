@@ -147,6 +147,7 @@ export type DesktopMessagingFederationBridge = {
     shortLabel?: string;
     capabilities: FederationCapability[];
   }>;
+  knownLocalInstanceId?(): string | undefined;
   health(): Promise<FederationHealthStatus>;
   onRemoteBackendEvent(
     listener: (event: AgentEvent) => void | Promise<void>,
@@ -1395,9 +1396,14 @@ export class DesktopMessagingBackendBridge implements MessagingBackendBridge {
     label: string;
     isLocal: boolean;
   }>> {
+    const localInstanceId = this.federation?.knownLocalInstanceId?.();
     const peers = this.federation?.connectedPeerTargets() ?? [];
     return [
-      { label: "This machine", isLocal: true },
+      {
+        ...(localInstanceId ? { instanceId: localInstanceId } : {}),
+        label: "This machine",
+        isLocal: true,
+      },
       ...peers
         .filter((peer) => peer.capabilities.includes("thread_navigation"))
         .map((peer) => ({

@@ -22,7 +22,7 @@ import { buildActivityIntent, buildConfirmationIntent, buildErrorIntent } from "
 import { PerKeyAsyncLock } from "../../util/per-key-async-lock.js";
 import { buildBindingStatusIntent } from "./messaging-status-card.js";
 import { resolveMessagingThreadState, type MessagingNavigationContext, type MessagingThreadContext } from "./messaging-thread-state.js";
-import { threadContextForAdmissionState, normalizeConversationTitle, conversationKindLabel, isDefaultAgentRouteBinding, handoffContextForBinding, describeConversation, mergeRetiredBindingStatus } from "./messaging-binding-helpers";
+import { threadContextForAdmissionState, normalizeConversationTitle, conversationKindLabel, isDefaultAgentRouteBinding, handoffContextForBinding, describeConversation, mergeRetiredBindingStatus, mergeUpdatedBindingStatusSurface } from "./messaging-binding-helpers";
 import type { MessagingBindingContext } from "./messaging-binding-context";
 
 export class MessagingBindingService {
@@ -747,15 +747,21 @@ export class MessagingBindingService {
     }
 
     const currentBinding = latestBinding ?? binding;
-    return await this.context.store.upsertBinding({
-      ...currentBinding,
-      pinnedStatusSurface:
-        result.outcome === "pinned"
-          ? result.surface
-          : currentBinding.pinnedStatusSurface,
-      statusSurface: result.surface,
-      updatedAt: this.context.now(),
-    });
+    return await this.context.store.upsertBinding(
+      {
+        ...currentBinding,
+        pinnedStatusSurface:
+          result.outcome === "pinned"
+            ? result.surface
+            : currentBinding.pinnedStatusSurface,
+        statusSurface: result.surface,
+        updatedAt: this.context.now(),
+      },
+      {
+        expectedActiveBinding: currentBinding,
+        mergeActiveBinding: mergeUpdatedBindingStatusSurface,
+      },
+    );
   }
 
   async renderAutomaticBindingStatus(
@@ -906,6 +912,7 @@ export class MessagingBindingService {
           binding.federatedThread,
         ))
     ) {
+      await this.context.host().retireBindingTodo?.(previousBinding, event);
       await this.context.store.revokeBinding({
         bindingId: previousBinding.id,
         revokedAt: now,

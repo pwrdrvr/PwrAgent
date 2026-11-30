@@ -34,6 +34,7 @@ export class MessagingReviewWorkflow {
   async presentReviewPicker(
     binding: MessagingBindingRecord,
     event: MessagingInboundEvent,
+    options?: { pullRequest?: string },
   ): Promise<void> {
     // findPreferredReviewWorkspaceCwd and buildReviewBranchOptions below read
     // thread.gitWorkingState to choose a workspace and infer a base branch, so
@@ -68,12 +69,20 @@ export class MessagingReviewWorkflow {
       thread,
       selectedWorkspace?.cwd,
     );
-    const target: AppServerReviewTarget = {
+    let target: AppServerReviewTarget = {
       type: "baseBranch",
       branch:
         buildReviewBranchOptions({ directory, thread: workspaceThread })[0]
         ?? "main",
     };
+    const requestedPullRequest = options?.pullRequest?.trim();
+    if (requestedPullRequest) {
+      try {
+        target = parseReviewPullRequestArguments(requestedPullRequest, thread?.prs ?? []);
+      } catch {
+        // Keep the workspace default base branch when the PR reference cannot be resolved.
+      }
+    }
     const intent = this.buildReviewIntent({
       binding,
       navigation,

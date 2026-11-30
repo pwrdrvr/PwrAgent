@@ -4,7 +4,10 @@ import path from "node:path";
 import fc from "fast-check";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
-import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import {
+  threadTodoStartAccessChanged,
+  type ThreadTodo,
+} from "@pwragent/shared/contracts/thread-todos";
 import type {
   MessagingBindingRecord,
   MessagingCapabilityProfile,
@@ -407,6 +410,12 @@ async function createPlatformHarness(options: {
       }
       const found = todos.find((todo) => todo.id === req.id);
       if (!found) throw new Error("Not found");
+      if (
+        found.action?.type === "start_thread"
+        && threadTodoStartAccessChanged(found.action, req.seenExecutionMode, req.seenNativeAccessMode)
+      ) {
+        throw new Error("This card's access changed after you saw it. Review it and start it again.");
+      }
       if (dispatchFailRemaining > 0) {
         dispatchFailRemaining -= 1;
         return { todo: { ...found, error: "Transient launch failure" } };

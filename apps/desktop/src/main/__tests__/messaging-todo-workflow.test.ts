@@ -8,9 +8,10 @@ import {
   resolveEffectivePermissions,
   type RbacPolicy,
 } from "@pwragent/shared/contracts/rbac";
-import type {
-  ThreadTodo,
-  ThreadTodoStartedThread,
+import {
+  threadTodoStartAccessChanged,
+  type ThreadTodo,
+  type ThreadTodoStartedThread,
 } from "@pwragent/shared/contracts/thread-todos";
 import type {
   MessagingBindingRecord,
@@ -23,6 +24,7 @@ import type {
 } from "@pwragent/messaging-interface";
 import { PERMISSIVE_CAPABILITY_PROFILE } from "@pwragent/messaging-interface/testing";
 import { MessagingController } from "../messaging/core/messaging-controller";
+import { messagingModules } from "./fixtures/messaging-controller-modules";
 import type { MessagingAdapter, MessagingBackendBridge } from "../messaging/core/messaging-adapter";
 import { MessagingStore } from "../messaging/core/messaging-store";
 import type { MessagingRbacPolicyProvider } from "../messaging/rbac-policy-service";
@@ -130,6 +132,9 @@ async function createTodoHarness(options: {
   allowFullAccessEscalation?: boolean;
   warningPolicy?: "always" | "dismissable" | "never";
   channel?: MessagingChannelRef;
+  federatedThread?: MessagingBindingRecord["federatedThread"];
+  codexExecutionModes?: BackendSummary["executionModes"];
+  localInstanceId?: string;
 } = {}) {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pwragent-todo-wf-"));
   tempDirs.push(tempDir);
@@ -172,7 +177,7 @@ async function createTodoHarness(options: {
       codexFastAllowed: true,
       methods: [],
       capabilities: defaultCapabilities,
-      executionModes: defaultExecutionModes,
+      executionModes: options.codexExecutionModes ?? defaultExecutionModes,
       launchpadOptions: {
         models: [
           {
@@ -180,13 +185,14 @@ async function createTodoHarness(options: {
             label: "GPT-5.4",
             supportsReasoning: true,
             supportsFast: true,
+            serviceTiers: ["ultrafast"],
             reasoningEfforts: ["low", "medium", "high"],
           },
           {
             id: "gpt-5.4-mini",
             label: "GPT-5.4 Mini",
             supportsReasoning: true,
-            supportsFast: true,
+            supportsFast: false,
             reasoningEfforts: ["low", "medium"],
           },
         ],
@@ -322,6 +328,23 @@ async function createTodoHarness(options: {
         req.threadId,
       ),
     })),
+    resolveThreadTarget: vi.fn(async (req) => {
+      const thread = makeThreadSummary(
+        req.backend === "claude" ? "claude" : "codex",
+        req.threadId,
+      );
+      if (req.instanceId) {
+        return {
+          thread,
+          federatedThread: {
+            backend: req.backend,
+            threadId: req.threadId,
+            target: { scope: "remote" as const, instanceId: req.instanceId },
+          },
+        };
+      }
+      return { thread };
+    }),
     startTurn: vi.fn(async (req) => ({ backend: req.backend, threadId: req.threadId, turnId: "turn-1" })),
     listBackends: vi.fn(async () => ({ backends, fetchedAt: clock })),
     listThreadTodos: vi.fn(async (req) => ({
@@ -352,6 +375,12 @@ async function createTodoHarness(options: {
       runActionCalls.push(req);
       const found = todos.find((todo) => todo.id === req.id);
       if (!found) throw new Error("Not found");
+      if (
+        found.action?.type === "start_thread"
+        && threadTodoStartAccessChanged(found.action, req.seenExecutionMode, req.seenNativeAccessMode)
+      ) {
+        throw new Error("This card's access changed after you saw it. Review it and start it again.");
+      }
       found.status = "done";
       if (found.action?.type === "start_thread") {
         const startedThread: ThreadTodoStartedThread = {
@@ -371,7 +400,11 @@ async function createTodoHarness(options: {
       return { todo: { ...found } };
     }),
     listTodoMachineTargets: vi.fn(async () => [
-      { label: "This machine", isLocal: true },
+      {
+        ...(options.localInstanceId ? { instanceId: options.localInstanceId } : {}),
+        label: "This machine",
+        isLocal: true,
+      },
       { instanceId: "peer-mac", label: "Peer Mac", isLocal: false },
     ]),
   };
@@ -380,7 +413,8 @@ async function createTodoHarness(options: {
     id: "binding-1",
     backend: "codex",
     threadId: "thread-1",
-    authorizedActorIds: ["user-1", "chat-only-user", "power-user"],
+    ...(options.federatedThread ? { federatedThread: options.federatedThread } : {}),
+    authorizedActorIds: ["user-1", "chat-only-user", "power-user", "fa-no-new-user"],
     channel,
     createdAt: 1_000,
     updatedAt: 1_000,
@@ -388,7 +422,7 @@ async function createTodoHarness(options: {
 
   const controller = new MessagingController({
     adapter,
-    authorizedActorIds: ["user-1", "chat-only-user", "power-user"],
+    authorizedActorIds: ["user-1", "chat-only-user", "power-user", "fa-no-new-user"],
     backend,
     channel: channel.channel,
     now: () => ++clock,
@@ -794,8 +828,255 @@ describe("messaging todo navigator workflow", () => {
     );
     expect(harness.runActionCalls).toHaveLength(1);
     expect(harness.runActionCalls[0]?.startOnInstanceId).toBe("peer-mac");
+    expect(harness.runActionCalls[0]?.seenExecutionMode).toBe("inherit");
     // Current DM binding remains intact (not replaced)
     const afterBinding = await harness.store.findActiveBindingForChannel(dmChannel);
     expect(afterBinding?.threadId).toBe("thread-1");
+  });
+
+  it("enforces thread.new on Full Access confirmation acceptance", async () => {
+    const startTodo = makeTodo({
+      id: "t-fa-no-new",
+      title: "Protected host task",
+      action: { type: "start_thread", prompt: "Run", executionMode: "full-access" },
+    });
+    const policy: RbacPolicy = {
+      policyVersion: 1,
+      enforced: true,
+      roles: [
+        {
+          id: "fa_without_new",
+          name: "FA without new",
+          description: "Has full_access but not thread.new",
+          builtIn: false,
+          danger: true,
+          permissions: ["thread.status.view", "thread.execution.full_access"],
+        },
+      ],
+      attachments: [
+        {
+          subject: { platform: "telegram", kind: "actor", actorId: "fa-no-new-user" },
+          roleIds: ["fa_without_new"],
+        },
+      ],
+    };
+    const harness = await createTodoHarness({
+      initialTodos: [startTodo],
+      rbacPolicy: policy,
+      allowFullAccessEscalation: true,
+      warningPolicy: "always",
+    });
+
+    await harness.controller.handleInboundEvent(
+      makeCallbackEvent({
+        actionId: "todo:full-access:accept",
+        actorId: "fa-no-new-user",
+        value: { todoId: "t-fa-no-new" },
+      }),
+    );
+    expect(harness.runActionCalls).toHaveLength(0);
+  });
+
+  it("persists pendingIntent for submode pickers so text replies answer the picker instead of sending a turn", async () => {
+    const startTodo = makeTodo({
+      id: "t-text-reply",
+      title: "Text reply picker test",
+      action: { type: "start_thread", prompt: "Run work" },
+    });
+    const harness = await createTodoHarness({ initialTodos: [startTodo] });
+
+    await harness.controller.handleInboundEvent(makeCommandEvent({ command: "todos" }));
+    await harness.controller.handleInboundEvent(
+      makeCallbackEvent({ actionId: "todo:config:work-mode", value: { todoId: "t-text-reply" } }),
+    );
+    expect(harness.delivered.at(-1)?.kind).toBe("single_select");
+
+    // Reply "1" (Worktree) via plain text -> must answer picker, NOT call startTurn!
+    await harness.controller.handleInboundEvent({
+      id: "txt-1",
+      kind: "text",
+      channel: harness.channel,
+      actor: { platformUserId: "user-1", displayName: "Alice" },
+      text: "1",
+      receivedAt: 9_000,
+    });
+    expect(harness.backend.startTurn).not.toHaveBeenCalled();
+    const afterPick = harness.delivered.at(-1);
+    expect(afterPick?.kind).toBe("status");
+    if (afterPick?.kind === "status") {
+      expect(afterPick.text).toContain("Workspace: Worktree");
+    }
+    const remainingPending = await harness.store.findActivePendingIntentForChannel({
+      actorId: "user-1",
+      channel: harness.channel,
+      now: 10_000,
+    });
+    expect(remainingPending).toBeUndefined();
+  });
+
+  it("retires previous binding's pinned to-do navigator when switching threads and preserves concurrent surfaces", async () => {
+    const startTodo = makeTodo({
+      id: "t-switch-thread",
+      title: "Old thread card",
+      action: { type: "start_thread", prompt: "Run" },
+    });
+    const harness = await createTodoHarness({ initialTodos: [startTodo] });
+
+    // Concurrent status render + todo navigator sync must keep BOTH surfaces persisted.
+    await Promise.all([
+      harness.controller.handleInboundEvent(makeCommandEvent({ command: "status" })),
+      harness.controller.handleThreadTodosChanged({
+        backend: "codex",
+        threadId: "thread-1",
+        at: 6_500,
+      }),
+    ]);
+    const both = await harness.store.getBinding("binding-1");
+    expect(both?.statusSurface).toBeDefined();
+    expect(both?.todoSurface).toBeDefined();
+    expect(both?.pinnedTodoSurface).toBeDefined();
+
+    // Switching the conversation to another thread must retire & unpin the old binding's todo surface.
+    const deliveredBeforeSwitch = harness.delivered.length;
+    await messagingModules(harness.controller).bindings.bindChannelToThread(
+      makeCommandEvent({ command: "resume" }),
+      {
+        backend: "codex",
+        threadId: "thread-child-1",
+      },
+    );
+    const switchIntents = harness.delivered.slice(deliveredBeforeSwitch);
+    expect(
+      switchIntents.some(
+        (intent) => intent.kind === "dismiss" && intent.delivery?.unpin === true,
+      ),
+    ).toBe(true);
+  });
+
+  it("filters Permissions picker by destination executionModes and prevents resurrecting inherited Codex speed", async () => {
+    const startTodo = makeTodo({
+      id: "t-modes-speed",
+      title: "Provider mode and speed guard",
+      dispatchDefaults: {
+        thread: { backend: "codex", model: "gpt-5.4" },
+        threadSpeed: { serviceTier: "ultrafast" },
+      },
+      action: { type: "start_thread", prompt: "Run fast" },
+    });
+    const harness = await createTodoHarness({
+      initialTodos: [startTodo],
+      codexExecutionModes: [
+        { mode: "default", label: "Default", available: true, isDefault: true },
+        { mode: "auto", label: "Auto", available: false },
+        { mode: "full-access", label: "Full Access", available: true },
+      ],
+    });
+
+    await harness.controller.handleInboundEvent(makeCommandEvent({ command: "todos" }));
+    await harness.controller.handleInboundEvent(
+      makeCallbackEvent({ actionId: "todo:config:access", value: { todoId: "t-modes-speed" } }),
+    );
+    const accessPicker = harness.delivered.at(-1);
+    expect(accessPicker?.kind).toBe("single_select");
+    if (accessPicker?.kind === "single_select") {
+      const offeredModes = accessPicker.choices
+        .map((choice) => (choice.value && typeof choice.value === "object" && !Array.isArray(choice.value)
+          ? choice.value.executionMode
+          : undefined))
+        .filter(Boolean);
+      expect(offeredModes).toEqual(["default", "full-access"]);
+    }
+
+    // Switch to gpt-5.4-mini (supportsFast: false, no ultrafast) -> inherited ultrafast must NOT be resurrected!
+    await harness.controller.handleInboundEvent(
+      makeCallbackEvent({
+        actionId: "todo:config:set-model",
+        value: { todoId: "t-modes-speed", model: "gpt-5.4-mini" },
+      }),
+    );
+    await harness.controller.handleInboundEvent(
+      makeCallbackEvent({
+        actionId: "todo:dispatch:start_thread",
+        value: { todoId: "t-modes-speed" },
+      }),
+    );
+    expect(harness.runActionCalls).toHaveLength(1);
+    expect(harness.runActionCalls[0]?.speed).toBe("standard");
+  });
+
+  it("handles remote-bound threads (owner machine default, placement, remote child auto-attach) and start_review pullRequest", async () => {
+    const startTodo = makeTodo({
+      id: "t-remote-owner",
+      title: "Peer sub-thread task",
+      action: { type: "start_thread", prompt: "Run on peer owner", placement: "sub_thread" },
+    });
+    const reviewTodo = makeTodo({
+      id: "t-review-pr",
+      title: "Review PR #42",
+      action: { type: "start_review", pullRequest: "https://github.com/org/repo/pull/42" },
+    });
+    const harness = await createTodoHarness({
+      initialTodos: [startTodo, reviewTodo],
+      supportsChildTopics: true,
+      localInstanceId: "local-gw",
+      federatedThread: {
+        backend: "codex",
+        threadId: "thread-1",
+        target: { scope: "remote", instanceId: "peer-mac" },
+      },
+    });
+
+    await harness.controller.handleInboundEvent(makeCommandEvent({ command: "todos" }));
+    const navIntent = harness.delivered.at(-1);
+    expect(navIntent?.kind).toBe("status");
+    if (navIntent?.kind === "status") {
+      expect(navIntent.text).toContain("Machine: Peer Mac");
+      expect(navIntent.text).toContain("Placement: Sub-thread");
+      expect(navIntent.text).not.toContain("(fixed)");
+    }
+
+    // Dispatch on the card's own remote owner: omit startOnInstanceId, preserve sub_thread,
+    // and auto-attach child topic targeting the remote peer (peer-mac)!
+    await harness.controller.handleInboundEvent(
+      makeCallbackEvent({
+        actionId: "todo:dispatch:start_thread",
+        value: { todoId: "t-remote-owner" },
+      }),
+    );
+    expect(harness.runActionCalls).toHaveLength(1);
+    expect(harness.runActionCalls[0]?.startOnInstanceId).toBeUndefined();
+    expect(harness.runActionCalls[0]?.placement).toBe("sub_thread");
+    expect(harness.runActionCalls[0]?.seenExecutionMode).toBe("inherit");
+    expect(harness.createdTopics).toHaveLength(1);
+    const childBinding = await harness.store.findActiveBindingForChannel({
+      channel: "telegram",
+      conversation: {
+        id: "topic-child-1",
+        kind: "topic",
+        parentId: "-10012345",
+        parentTitle: "Engineering",
+        title: "Peer sub-thread task",
+      },
+    });
+    expect(childBinding?.federatedThread?.target).toEqual({
+      scope: "remote",
+      instanceId: "peer-mac",
+    });
+
+    // Dispatch start_review card -> forwards action.pullRequest to review picker!
+    await harness.controller.handleInboundEvent(
+      makeCallbackEvent({
+        actionId: "todo:dispatch:start_review",
+        value: { todoId: "t-review-pr" },
+      }),
+    );
+    const reviewIntent = harness.delivered.find((intent) => intent.kind === "review");
+    expect(reviewIntent?.kind).toBe("review");
+    if (reviewIntent?.kind === "review") {
+      expect(reviewIntent.review.target).toEqual({
+        type: "pullRequest",
+        url: "https://github.com/org/repo/pull/42",
+      });
+    }
   });
 });

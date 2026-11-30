@@ -5,6 +5,7 @@ import {
   type CodexSpeed,
 } from "@pwragent/shared/codex-speed";
 import { displayedReasoningEffort, reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
+import { resolveThreadTodoStartAccess } from "@pwragent/shared/thread-todo-access";
 import {
   resolveThreadTodoMergeMethod,
   resolveThreadTodoModelSettings,
@@ -61,6 +62,13 @@ export type MessagingTodoDraftConfig = {
   model?: string;
   reasoningEffort?: string;
   speed?: CodexSpeed;
+  /** Explicit machine pick. Absent defaults to the binding's owning machine. */
+  machineSelection?: {
+    isLocal: boolean;
+    instanceId?: string;
+    instanceLabel: string;
+  };
+  /** Legacy draft field kept for direct callers/tests when machineSelection is absent. */
   instanceId?: string;
   instanceLabel?: string;
   executionMode?: ThreadExecutionMode;
@@ -74,6 +82,7 @@ export type MessagingTodoNavigatorState = {
   selectedTodoId?: string;
   selectedIndex: number;
   activeSubmode?: MessagingTodoSubmode;
+  activePendingIntentId?: string;
   lastRenderedFingerprint?: string;
   draftsByTodoId: Record<string, MessagingTodoDraftConfig>;
 };
@@ -89,9 +98,20 @@ export type MessagingResolvedTodoStartConfig = {
   model?: string;
   reasoningEffort?: string;
   speed?: CodexSpeed;
+  /** Target instance id for display/catalog lookups (undefined for local without known id). */
   instanceId?: string;
+  /** Whether the selected target machine is the local messaging gateway machine. */
+  targetIsLocal: boolean;
+  /** Whether the selected target machine is the card's owning instance (local or remote). */
+  targetIsOwner: boolean;
+  /** Whether the selected target machine differs from the card's owning instance. */
+  otherMachine: boolean;
+  /** Instance id to pass as `startOnInstanceId` to `runAction` (only set when `!targetIsOwner`). */
+  startOnInstanceId?: string;
   instanceLabel: string;
   executionMode: ThreadExecutionMode;
+  availableExecutionModes: ThreadExecutionMode[];
+  accessRefusedMessage?: string;
   workMode: ThreadTodoWorkMode;
   placement: ThreadTodoPlacement;
   placementLocked: boolean;
@@ -137,6 +157,9 @@ export function reconcileTodoNavigatorSelection(
         selectedTodoId: state.selectedTodoId,
         selectedIndex: existingIndex,
         activeSubmode: state.activeSubmode,
+        ...(state.activePendingIntentId
+          ? { activePendingIntentId: state.activePendingIntentId }
+          : {}),
         ...(state.lastRenderedFingerprint
           ? { lastRenderedFingerprint: state.lastRenderedFingerprint }
           : {}),
@@ -234,8 +257,11 @@ export function resolveEffectiveTodoStartConfig(params: {
   todo: ThreadTodo;
   draft?: MessagingTodoDraftConfig;
   bindingBackend: AppServerBackendKind;
+  ownerInstanceId?: string;
+  ownerInstanceLabel?: string;
+  destinationBackendSummary?: BackendSummary;
 }): MessagingResolvedTodoStartConfig {
-  const { todo, draft, bindingBackend } = params;
+  const { todo, draft, bindingBackend, ownerInstanceId, ownerInstanceLabel, destinationBackendSummary } = params;
   const action = todo.action?.type === "start_thread" ? todo.action : undefined;
   const threadSettings = todo.dispatchDefaults?.thread ?? {
     backend: bindingBackend,
@@ -259,26 +285,101 @@ export function resolveEffectiveTodoStartConfig(params: {
     : backendChanged
       ? undefined
       : resolvedBase.reasoningEffort;
+
+  // Derive target machine relative to the card's owning instance (local or
+  // remote federated peer). Only pass `startOnInstanceId` and lock placement
+  // to `top_level` when targeting a machine different from the card's owner.
+  let targetIsLocal: boolean;
+  let targetIsOwner: boolean;
+  let instanceId: string | undefined;
+  let instanceLabel: string;
+  if (draft?.machineSelection) {
+    targetIsLocal = draft.machineSelection.isLocal;
+    instanceId = draft.machineSelection.instanceId;
+    instanceLabel = draft.machineSelection.instanceLabel;
+    targetIsOwner = ownerInstanceId
+      ? !targetIsLocal && instanceId === ownerInstanceId
+      : targetIsLocal;
+  } else if (draft?.instanceId) {
+    targetIsLocal = false;
+    instanceId = draft.instanceId;
+    instanceLabel = draft.instanceLabel ?? draft.instanceId;
+    targetIsOwner = Boolean(ownerInstanceId && instanceId === ownerInstanceId);
+  } else if (ownerInstanceId) {
+    targetIsLocal = false;
+    targetIsOwner = true;
+    instanceId = ownerInstanceId;
+    instanceLabel = ownerInstanceLabel ?? ownerInstanceId;
+  } else {
+    targetIsLocal = true;
+    targetIsOwner = true;
+    instanceId = undefined;
+    instanceLabel = draft?.instanceLabel ?? "This machine";
+  }
+  const otherMachine = !targetIsOwner;
+  const startOnInstanceId = otherMachine ? instanceId : undefined;
+
   const sameBackendAsSource = backend === todo.backend;
   const inheritedSpeed = sameBackendAsSource && todo.dispatchDefaults?.threadSpeed
     ? selectedCodexSpeed(todo.dispatchDefaults.threadSpeed)
     : undefined;
-  const speed = draft?.speed ?? (backend === "codex" ? inheritedSpeed : undefined);
-  const instanceId = draft?.instanceId;
-  const instanceLabel = draft?.instanceLabel
-    ?? (instanceId ? instanceId : "This machine");
-  const executionMode =
-    draft?.executionMode
-    ?? action?.executionMode
-    ?? todo.dispatchDefaults?.threadExecutionMode
-    ?? "default";
+  const rawSpeed = draft?.speed ?? (backend === "codex" ? inheritedSpeed : undefined);
+  const modelOption = destinationBackendSummary?.launchpadOptions?.models?.find(
+    (candidate) => candidate.id === model,
+  );
+  const allowedSpeeds: CodexSpeed[] = backend === "codex"
+    ? codexSpeedOptions(
+        modelOption,
+        destinationBackendSummary?.codexFastAllowed !== false,
+      ).filter((candidate) => !(otherMachine && candidate === "ultrafast"))
+    : [];
+  let speed: CodexSpeed | undefined;
+  if (backend === "codex" && rawSpeed) {
+    const speedAllowed = destinationBackendSummary
+      ? allowedSpeeds.includes(rawSpeed)
+      : !(otherMachine && rawSpeed === "ultrafast");
+    if (speedAllowed) {
+      speed = rawSpeed;
+    } else if (inheritedSpeed && inheritedSpeed !== "standard") {
+      // Explicitly reset to standard so an owner never falls back to the
+      // raising thread's incompatible fast/ultrafast speed.
+      speed = "standard";
+    }
+  }
+
+  const resolvedAccess = resolveThreadTodoStartAccess({
+    card: {
+      executionMode: draft?.executionMode ?? action?.executionMode,
+      ...(draft?.executionMode !== undefined
+        ? {}
+        : action?.nativeAccessMode
+          ? { nativeAccessMode: action.nativeAccessMode }
+          : {}),
+    },
+    sourceBackend: todo.backend,
+    sourceExecutionMode: todo.dispatchDefaults?.threadExecutionMode ?? "default",
+    destination: destinationBackendSummary,
+    destinationBackend: backend,
+  });
+  const availableExecutionModes: ThreadExecutionMode[] = destinationBackendSummary
+    ? resolvedAccess.options
+        .filter((option): option is Extract<typeof option, { kind: "mode" }> => option.kind === "mode")
+        .map((option) => option.mode)
+    : ["default", "auto", "full-access"];
+  const executionMode = resolvedAccess.status === "ready"
+    ? resolvedAccess.executionMode
+    : resolvedAccess.wanted;
+  const accessRefusedMessage = resolvedAccess.status === "refused"
+    ? resolvedAccess.message
+    : undefined;
+
   const workMode: ThreadTodoWorkMode =
     draft?.workMode ?? action?.workMode ?? "local";
   const placementResult = resolveThreadTodoPlacement({
     ...(draft?.placement ? { requested: draft.placement } : {}),
     ...(action?.placement ? { proposed: action.placement } : {}),
     crossProject: todo.targetProject !== undefined,
-    otherMachine: Boolean(instanceId),
+    otherMachine,
   });
 
   return {
@@ -287,8 +388,14 @@ export function resolveEffectiveTodoStartConfig(params: {
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(speed ? { speed } : {}),
     ...(instanceId ? { instanceId } : {}),
+    targetIsLocal,
+    targetIsOwner,
+    otherMachine,
+    ...(startOnInstanceId ? { startOnInstanceId } : {}),
     instanceLabel,
     executionMode,
+    availableExecutionModes,
+    ...(accessRefusedMessage ? { accessRefusedMessage } : {}),
     workMode,
     placement: placementResult.placement,
     placementLocked: placementResult.lock !== undefined,
@@ -314,11 +421,21 @@ export function buildTodoNavigatorIntent(params: {
 }): MessagingStatusIntent {
   const { todo, index, total, binding } = params;
   const blocking = threadTodoBlockingItems(todo);
+  const ownerInstanceId = binding.federatedThread?.target.scope === "remote"
+    ? binding.federatedThread.target.instanceId
+    : undefined;
+  const ownerInstanceLabel = ownerInstanceId
+    ? (params.machineTargets?.find((target) => !target.isLocal && target.instanceId === ownerInstanceId)?.label
+        ?? ownerInstanceId)
+    : undefined;
   const startConfig = todo.action?.type === "start_thread"
     ? resolveEffectiveTodoStartConfig({
         todo,
         draft: params.draft,
         bindingBackend: binding.backend,
+        ownerInstanceId,
+        ownerInstanceLabel,
+        destinationBackendSummary: params.destinationBackendSummary,
       })
     : undefined;
   const modelOption = startConfig
@@ -351,7 +468,7 @@ export function buildTodoNavigatorIntent(params: {
     ? codexSpeedOptions(
         modelOption,
         params.destinationBackendSummary?.codexFastAllowed !== false,
-      ).filter((speed) => !(startConfig.instanceId && speed === "ultrafast"))
+      ).filter((speed) => !(startConfig.otherMachine && speed === "ultrafast"))
     : [];
   const supportsSpeed = Boolean(
     startConfig?.backend === "codex" && speedChoices.length > 1,
@@ -368,7 +485,8 @@ export function buildTodoNavigatorIntent(params: {
     : undefined;
   const hasMultipleProviders = (params.availableBackends?.length ?? 0) > 1;
   const hasRemoteMachines = (params.machineTargets?.some((target) => !target.isLocal) ?? false)
-    || Boolean(startConfig?.instanceId);
+    || Boolean(ownerInstanceId)
+    || Boolean(startConfig?.otherMachine);
 
   const lines: string[] = [
     `To-do ${index + 1} of ${total} · ${todoActionKindLabel(todo.action)}`,
@@ -394,6 +512,9 @@ export function buildTodoNavigatorIntent(params: {
     lines.push(
       `Permissions: ${formatPermissionsLineDisplayLabel({ current: startConfig.executionMode })}`,
     );
+    if (startConfig.accessRefusedMessage) {
+      lines.push(`Note: ${startConfig.accessRefusedMessage}`);
+    }
     lines.push(`Workspace: ${formatWorkModeLabel(startConfig.workMode)}`);
     lines.push(
       `Placement: ${formatPlacementLabel(startConfig.placement)}${
@@ -832,6 +953,7 @@ export function buildTodoMachinePickerIntent(params: {
   id: string;
   binding: MessagingBindingRecord;
   todo: ThreadTodo;
+  currentTargetIsLocal: boolean;
   currentInstanceId?: string;
   machines: readonly MessagingTodoMachineTarget[];
   capabilityProfile?: MessagingCapabilityProfile;
@@ -840,8 +962,8 @@ export function buildTodoMachinePickerIntent(params: {
   const actions: MessagingSurfaceAction[] = [
     ...params.machines.map((machine, index) => {
       const selected = machine.isLocal
-        ? !params.currentInstanceId
-        : machine.instanceId === params.currentInstanceId;
+        ? params.currentTargetIsLocal
+        : !params.currentTargetIsLocal && machine.instanceId === params.currentInstanceId;
       return {
         id: "todo:config:set-machine",
         label: `${machine.label}${selected ? " (current)" : ""}`,
@@ -851,6 +973,7 @@ export function buildTodoMachinePickerIntent(params: {
         value: {
           todoId: params.todo.id,
           index,
+          isLocal: machine.isLocal,
           ...(machine.instanceId ? { instanceId: machine.instanceId } : {}),
           instanceLabel: machine.label,
         },
@@ -877,13 +1000,19 @@ export function buildTodoAccessPickerIntent(params: {
   binding: MessagingBindingRecord;
   todo: ThreadTodo;
   currentMode: ThreadExecutionMode;
+  availableModes?: readonly ThreadExecutionMode[];
   allowFullAccess: boolean;
   capabilityProfile?: MessagingCapabilityProfile;
   createdAt: number;
 }): MessagingSingleSelectIntent {
-  const modes: ThreadExecutionMode[] = params.allowFullAccess
-    ? ["default", "auto", "full-access"]
-    : ["default", "auto"];
+  const baseModes: readonly ThreadExecutionMode[] = params.availableModes ?? [
+    "default",
+    "auto",
+    "full-access",
+  ];
+  const modes = baseModes.filter(
+    (mode) => mode !== "full-access" || params.allowFullAccess,
+  );
   const actions: MessagingSurfaceAction[] = [
     ...modes.map((mode, index) => ({
       id: "todo:config:set-access",
