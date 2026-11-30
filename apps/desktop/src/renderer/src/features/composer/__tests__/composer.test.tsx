@@ -6780,6 +6780,62 @@ describe("Composer", () => {
     );
   });
 
+  it("offers Edit environments… in a new thread's Environment menu, on its own machine only", async () => {
+    const onEditEnvironments = vi.fn();
+    const launchpad = {
+      directoryKey: "directory:/repo/PwrAgent",
+      directoryKind: "directory" as const,
+      directoryLabel: "PwrAgent",
+      directoryPath: "/repo/PwrAgent",
+      backend: "codex" as const,
+      executionMode: "default" as const,
+      prompt: "",
+      workMode: "local" as const,
+      codexEnvironmentOptions: [
+        {
+          id: "environment",
+          name: "PwrAgnt",
+          sourcePath: "/repo/PwrAgent/.codex/environments/environment.toml",
+          actions: [],
+        },
+      ],
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const { rerender } = render(
+      <Composer
+        backends={[backendSummary("codex")]}
+        disabled={false}
+        launchpad={launchpad}
+        onUpdateLaunchpad={vi.fn(async () => undefined)}
+        onEditEnvironments={onEditEnvironments}
+        skills={[]}
+      />,
+    );
+
+    openWherePanel();
+    openDropdown("Environment");
+    fireEvent.click(screen.getByRole("button", { name: "Edit environments…" }));
+    await flushReactUpdates();
+    expect(onEditEnvironments).toHaveBeenCalledWith("/repo/PwrAgent");
+
+    // A peer's workspace has its environments edited on that machine.
+    rerender(
+      <Composer
+        backends={[backendSummary("codex")]}
+        disabled={false}
+        launchpad={{ ...launchpad, federationTarget: { scope: "remote", instanceId: "owner" } }}
+        onUpdateLaunchpad={vi.fn(async () => undefined)}
+        onEditEnvironments={onEditEnvironments}
+        skills={[]}
+      />,
+    );
+    openWherePanel();
+    openDropdown("Environment");
+    await flushReactUpdates();
+    expect(screen.queryByRole("button", { name: "Edit environments…" })).not.toBeInTheDocument();
+  });
+
   it("does not show launchpad environment commands", () => {
     const updateLaunchpad = vi.fn(async () => undefined);
     render(

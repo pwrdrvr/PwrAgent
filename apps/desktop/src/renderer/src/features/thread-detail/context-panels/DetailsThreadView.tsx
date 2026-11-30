@@ -1,4 +1,4 @@
-import { useId, useState, type ReactNode } from "react";
+import { useState } from "react";
 import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { CodexEnvironmentActionRun } from "@pwragent/shared/contracts/normalized-app-server";
@@ -6,8 +6,7 @@ import type {
   DesktopApplicationDiscoveryCandidate,
   DesktopApplicationsSnapshot,
 } from "@pwragent/shared/contracts/settings";
-import { Select } from "../../../components/Select";
-import { EditorIcon, PlayIcon, ServerIcon, SettingsIcon, TerminalIcon } from "../../../icons";
+import { EditorIcon, ServerIcon, TerminalIcon } from "../../../icons";
 import type { DesktopApi } from "../../../lib/desktop-api";
 import type { NavigationDirectoryView } from "../../../lib/navigation-loaded-rows";
 import { readRendererFederationTarget } from "../../../lib/federation-window";
@@ -25,11 +24,8 @@ import { DetailsAgentSection } from "./DetailsAgentSection";
 import { DetailsAutoFixButton, type DetailsAutoFixSettings } from "./DetailsAutoFixButton";
 import { DetailsFoldersSection } from "./DetailsFoldersSection";
 import { DetailsRowMenu, type DetailsRowMenuEntry } from "./DetailsRowMenu";
-import {
-  deriveThreadEnvironmentModel,
-  latestRunByAction,
-  resolveEnvironmentActionId,
-} from "./details-model";
+import { DetailsEnvironmentSection } from "./DetailsEnvironmentSection";
+import { DetailsSection } from "./DetailsSection";
 
 /**
  * What the Thread view needs from the thread's window that the rail does not
@@ -56,8 +52,10 @@ export type DetailsThreadControls = {
   workspaceHandoffBlocked?: boolean;
   workspaceActionsBlocked?: boolean;
   onEditEnvironments?: (workspacePath: string) => void;
-  /** An environment setup is streaming for this thread. */
-  environmentSetupRunning?: boolean;
+  /** An environment setup streaming for this thread, and what it sets up. */
+  environmentSetup?: { environmentId?: string };
+  /** The thread's configuration has not loaded, as the composer's read-only state. */
+  configurationReadOnly?: boolean;
   autoFix?: DetailsAutoFixSettings;
   /** Tracked projects, offered by Attach folder before the disk picker. */
   directories?: readonly NavigationDirectoryView[];
@@ -137,7 +135,17 @@ export function DetailsThreadView(props: DetailsThreadViewProps) {
           />
         ) : undefined}
       />
-      <DetailsEnvironmentSection {...props} />
+      <DetailsEnvironmentSection
+        thread={thread}
+        desktopApi={props.desktopApi}
+        actionRuns={props.actionRuns}
+        onStopEnvActionRun={props.onStopEnvActionRun}
+        onRefreshNavigation={props.onRefreshNavigation}
+        workspaceActionsBlocked={controls?.workspaceActionsBlocked}
+        onEditEnvironments={controls?.onEditEnvironments}
+        environmentSetup={controls?.environmentSetup}
+        configurationReadOnly={controls?.configurationReadOnly}
+      />
       <DetailsAgentSection
         thread={thread}
         backends={props.backends}
@@ -150,19 +158,6 @@ export function DetailsThreadView(props: DetailsThreadViewProps) {
         onPortaledInteractionChange={props.onPortaledInteractionChange}
       />
     </>
-  );
-}
-
-function DetailsSection(props: { title: string; action?: ReactNode; children: ReactNode }) {
-  const headingId = useId();
-  return (
-    <section className="context-panel__section details-section" aria-labelledby={headingId}>
-      <div className="details-section__header">
-        <h3 id={headingId} className="details-section__heading">{props.title}</h3>
-        {props.action}
-      </div>
-      {props.children}
-    </section>
   );
 }
 
@@ -264,151 +259,4 @@ function DetailsLocationSection(props: DetailsThreadViewProps) {
       {openError ? <p className="context-empty context-empty--error" role="alert">{openError}</p> : null}
     </DetailsSection>
   );
-}
-
-function DetailsEnvironmentSection(props: DetailsThreadViewProps) {
-  const { thread, controls } = props;
-  const [selecting, setSelecting] = useState<string>();
-  const [starting, setStarting] = useState<string>();
-  const [error, setError] = useState<string>();
-  const model = deriveThreadEnvironmentModel(thread);
-  const runs = latestRunByAction(props.actionRuns);
-  const setEnvironment = props.desktopApi?.setCodexThreadEnvironment;
-  const runAction = props.desktopApi?.runCodexEnvironmentAction;
-  if (model.options.length === 0 && !thread.codexEnvironmentRuntime) return null;
-  const federationTarget = thread.federation?.ref.target ?? readRendererFederationTarget();
-  const busy = selecting !== undefined || controls?.environmentSetupRunning === true;
-  const workspacePath = controls?.workspaceActionsBlocked ? undefined : getThreadWorkspace(thread)?.sourcePath;
-  // Environments are edited on the machine that runs them.
-  const editPath = controls?.onEditEnvironments
-    && federationTarget?.scope !== "remote"
-    && thread.codexEnvironmentRuntime?.executionTarget !== "remote"
-    ? thread.codexEnvironmentRuntime?.cwd ?? workspacePath
-    : undefined;
-  const select = async (environmentId: string): Promise<void> => {
-    if (!setEnvironment) return;
-    const environment = model.options.find((option) => option.id === environmentId);
-    setSelecting(environmentId);
-    setError(undefined);
-    try {
-      await setEnvironment({
-        backend: thread.source,
-        federationTarget,
-        threadId: thread.id,
-        environmentId: environmentId || undefined,
-        actionId: resolveEnvironmentActionId(
-          environment,
-          undefined,
-          thread.codexEnvironmentRuntime?.selectedActionIdByEnvironmentId,
-        ),
-      });
-      await props.onRefreshNavigation?.();
-    } catch (reason) {
-      setError(ipcErrorMessage(reason));
-    } finally {
-      setSelecting(undefined);
-    }
-  };
-  const run = async (actionId: string): Promise<void> => {
-    if (!runAction) return;
-    setStarting(actionId);
-    setError(undefined);
-    try {
-      await runAction({
-        backend: thread.source,
-        federationTarget,
-        threadId: thread.id,
-        actionId,
-        ...(workspacePath ? { cwd: workspacePath } : {}),
-      });
-      await props.onRefreshNavigation?.();
-    } catch (reason) {
-      setError(ipcErrorMessage(reason));
-    } finally {
-      setStarting(undefined);
-    }
-  };
-  const onEdit = controls?.onEditEnvironments;
-  return (
-    <DetailsSection
-      title="Environment"
-      action={editPath && onEdit ? (
-        <button
-          type="button"
-          className="details-row__more"
-          aria-label="Edit environments"
-          onClick={() => onEdit(editPath)}
-        >
-          <SettingsIcon size={13} aria-hidden="true" />
-        </button>
-      ) : undefined}
-    >
-      <Select
-        aria-label="Environment"
-        className="settings-select details-select"
-        disabled={busy || !setEnvironment}
-        value={selecting ?? model.selectedEnvironmentId ?? ""}
-        options={[
-          { value: "", label: "No environment" },
-          ...model.options.map((environment) => ({
-            value: environment.id,
-            label: environment.name,
-            ...(model.missingIds.has(environment.id)
-              ? { description: "Not found in this workspace", disabled: true }
-              : {}),
-          })),
-        ]}
-        onChange={(value) => { void select(value); }}
-      />
-      {model.actions.length > 0 ? (
-        <ul className="details-rows" aria-label="Environment commands">
-          {model.actions.map((action) => {
-            const latest = runs.get(action.id);
-            const running = latest?.status === "started";
-            const isStarting = starting === action.id;
-            return (
-              <li key={action.id} className="details-row">
-                <button
-                  type="button"
-                  className={`details-row__run${running ? " is-running" : ""}`}
-                  aria-label={`Run ${action.name}`}
-                  aria-busy={isStarting || undefined}
-                  disabled={isStarting || busy || !runAction || running}
-                  onClick={() => { void run(action.id); }}
-                >
-                  <PlayIcon size={11} aria-hidden="true" />
-                </button>
-                <span className="details-row__text">
-                  <span className="details-row__title">{action.name}</span>
-                  <small className="details-row__subtitle">{action.command}</small>
-                </span>
-                <span className={`details-row__meta${running ? " details-row__meta--running" : latest?.status === "failed" ? " details-row__meta--failed" : ""}`}>
-                  {isStarting ? "starting" : describeRun(latest)}
-                </span>
-                {latest && running && props.onStopEnvActionRun ? (
-                  <button
-                    type="button"
-                    className="context-list__action"
-                    aria-label={`Stop ${action.name}`}
-                    disabled={latest.terminationMode !== undefined}
-                    onClick={() => props.onStopEnvActionRun?.(latest, "stop")}
-                  >
-                    Stop
-                  </button>
-                ) : null}
-              </li>
-            );
-          })}
-        </ul>
-      ) : null}
-      {error ? <p className="context-empty context-empty--error" role="alert">{error}</p> : null}
-    </DetailsSection>
-  );
-}
-
-function describeRun(run: CodexEnvironmentActionRun | undefined): string {
-  if (!run) return "";
-  if (run.status === "started") return run.terminationMode ? "stopping" : "running";
-  if (run.status === "failed") return run.exitCode !== undefined ? `failed · exit ${run.exitCode}` : "failed";
-  return run.exitCode !== undefined && run.exitCode !== 0 ? `exit ${run.exitCode}` : "done";
 }
