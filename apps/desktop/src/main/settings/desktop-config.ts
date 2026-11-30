@@ -661,13 +661,13 @@ export function acpAgentEnabledFor(
 export function applyDesktopSettingsPatch(
   configPath: string,
   patch: DesktopSettingsConfigPatch,
-  options?: { omitUnacknowledgedProviderEnables?: boolean },
+  options?: { omitUnacknowledgedProviderEnables?: boolean; appVersion?: string },
 ): DesktopSettingsPatchWriteResult {
   const source = fs.existsSync(configPath)
     ? fs.readFileSync(configPath, "utf8")
     : "";
   const tables = parseTomlTables(source, configPath, { retainUnsupportedValuePaths: RETAIN_UNSUPPORTED_CONFIG_VALUES });
-  const edits = desktopSettingsPatchToEdits(patch, tables);
+  const edits = desktopSettingsPatchToEdits(patch, tables, options?.appVersion);
   if (edits.length === 0) {
     return { changed: false, text: source };
   }
@@ -883,6 +883,7 @@ function appendRetiredExperimentalSettingComments(
 export function desktopSettingsPatchToEdits(
   patch: DesktopSettingsConfigPatch,
   currentTables: TomlTables = {},
+  appVersion = desktopPackage.version,
 ): TomlEdit[] {
   const edits: TomlEdit[] = [];
 
@@ -981,7 +982,7 @@ export function desktopSettingsPatchToEdits(
     assertHotCpuCaptureRules(rules);
     edits.push(...hotCpuCaptureRulesEdits(rules));
     if (readHotCpuProfileTriggerMode(currentTables.general?.[LEGACY_HOT_CPU_TRIGGER[1]])
-      && !isPastReleaseSeries(desktopPackage.version, LEGACY_HOT_CPU_TRIGGER_KEPT_THROUGH)) {
+      && !isPastReleaseSeries(appVersion, LEGACY_HOT_CPU_TRIGGER_KEPT_THROUGH)) {
       set(LEGACY_HOT_CPU_TRIGGER, primaryHotCpuRule(rules));
       edits.push({
         op: "ensureCommentBefore",
