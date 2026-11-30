@@ -57,6 +57,11 @@ Documentation-only pull requests still skip the test jobs.
   Vitest fallback. When the plan selects no unit test, no lane starts and the
   required `Test` check accepts the skip. The lane uses the same reporter,
   completion check and retry step as a full lane.
+  `run-pr-test-impact.mjs` passes explicit specs to Vitest, which does not
+  shard them, so it asks the configured sequencer for the lane's share. It
+  fails a multi-lane plan whose lane received every selected file, and a lane
+  where Vitest ran a different number of files than it was given. See
+  [Narrowed lane timeouts](#narrowed-lane-timeouts).
 - `Windows desktop-main` runs the affected Windows-sensitive unit tests in at
   most four Windows-duration-balanced lanes (`vitest.windows-ci.mts`) and falls
   back to all `desktop-main` shards when a plan is unavailable. `Windows renderer +
@@ -261,3 +266,46 @@ The graph is that day's, not each run's, so a dependency that has since
 changed can hide or invent a miss.
 [OpenClaw's reported figures](https://vincent.build/openclaw-ci-cost-reduction/)
 come from a different workload and are not a controlled test of a selector.
+
+## Narrowed lane timeouts
+
+Vitest 5.1.1 (#4840, merged 2026-11-30 19:44 UTC) stopped applying `--shard`
+to the explicit specs that `run-pr-test-impact.mjs` passes to
+`runTestSpecifications`. Every lane of a multi-lane narrowed plan then ran
+the whole selection until #4861 (21:09 UTC) asked the sequencer for the
+lane's share. One-lane plans and full `--shard` lanes were unaffected.
+
+PR #4858 shows the effect. Its plan selected 705 of 3,011 files in four lanes
+([run 46504523844](https://github.com/pwrdrvr/PwrAgent/actions/runs/46504523844)),
+and each lane's Vitest summary counted all 705. Lanes 1 and 4 hit the
+ten-minute step timeout while still passing tests, and lanes 2 and 3
+took 563s and 585s. The rerun
+([46507489600](https://github.com/pwrdrvr/PwrAgent/actions/runs/46507489600),
+707 files) timed out on lanes 2, 3 and 4. After #4861 the same PR
+([46514143056](https://github.com/pwrdrvr/PwrAgent/actions/runs/46514143056),
+708 files in five lanes) ran 144, 147, 151, 137 and 129 files per lane in
+125s to 170s, and lane 4's flaky failure passed on retry.
+
+Linux unit `Test` steps from runs created between 2026-11-29 and 2026-11-30
+23:00 UTC:
+
+| Period | Lane steps | Median | Max | Timed out (600s) |
+| --- | ---: | ---: | ---: | ---: |
+| Before #4840, PR, 4 lanes | 916 | 286s | 494s | 0 |
+| Before #4840, `main` push, 4 lanes | 354 | 228s | 612s | 1 |
+| Between #4840 and #4861, PR, 4 lanes | 82 | 410s | 613s | 24 |
+| Between #4840 and #4861, PR, 6 lanes | 37 | 284s | 597s | 0 |
+| After #4861, PR and push, 6 lanes | 90 | 163s / 138s | 319s | 0 |
+
+The one earlier timeout is `main` run 46316729004 lane 1, a full `--shard`
+lane: the runner-speed case in
+[Linux unit allocation](linux-unit-sharding.md#runner-speed-evidence-and-lane-count).
+These are cross-runner wall times without CPU model telemetry. The
+attribution rests on the per-lane file counts, which do not depend on the
+runner, and the step timeout itself was not changed.
+
+The lane now fails before running any test when a multi-lane plan gives it
+every selected file, and fails after the run when Vitest ran a different
+number of files than the lane was given. A timed-out step leaves the
+reporter's `running` report, so the retry step lists the failed tests and
+unfinished modules instead of `ENOENT`.

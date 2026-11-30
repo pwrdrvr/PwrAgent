@@ -30,6 +30,28 @@ export function isUnitRunComplete({ reason, planned, finished, modules, collecte
   return true;
 }
 
+// A `running` report is the reporter's last progress write before the step
+// was killed, most often by its timeout. It can name failures in finished
+// modules, but a retry cannot clear modules that never ran, so this only
+// explains the failure.
+export function describeUnfinishedUnitRun(report, limit = 10) {
+  if (report?.reason !== "running" || !Array.isArray(report.suites) || !report.completion) return undefined;
+  const { plannedModules, finishedModules, elapsedMs, unfinishedModules = [] } = report.completion;
+  const failed = report.suites.flatMap((suite) => (suite.tests ?? [])
+    .filter((test) => test.state === "failed")
+    .map((test) => `${suite.project}: ${suite.file} — ${test.name}`));
+  const suiteErrors = report.suites.filter((suite) => suite.errors).map((suite) => `${suite.project}: ${suite.file}`);
+  const seconds = Number.isFinite(elapsedMs) ? ` after ${Math.round(elapsedMs / 1000)}s` : "";
+  const more = (count) => count > limit ? [`- … and ${count - limit} more`] : [];
+  return [
+    `The first unit run stopped before Vitest finished, most likely at the step timeout. Its last progress record${seconds} shows ${finishedModules} of ${plannedModules} modules finished.`,
+    `A retry cannot cover the ${unfinishedModules.length} module(s) that never ran, so this lane fails.`,
+    ...(failed.length ? [`Failed tests in finished modules (${failed.length}):`, ...failed.slice(0, limit).map((line) => `- ${line}`), ...more(failed.length)] : []),
+    ...(suiteErrors.length ? [`Modules with suite-level errors (${suiteErrors.length}):`, ...suiteErrors.slice(0, limit).map((line) => `- ${line}`), ...more(suiteErrors.length)] : []),
+    ...(unfinishedModules.length ? [`Unfinished modules (${unfinishedModules.length}):`, ...unfinishedModules.slice(0, limit).map(([project, file]) => `- ${project}: ${file}`), ...more(unfinishedModules.length)] : []),
+  ];
+}
+
 export function unitRetryNamePattern(tests) {
   return `^(?:${tests.map((test) => test.name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|")})$`;
 }

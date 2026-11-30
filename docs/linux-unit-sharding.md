@@ -29,6 +29,11 @@ at `c56bff20ea68e785592b0c70e89e79cab8243ffa` and
 both reached the Linux lane-1 deadline while still completing test files.
 There was no final Vitest summary. The report is written by `onTestRunEnd`,
 so the subsequent missing `unit-first.json` was a consequence of interruption.
+A step timeout kills Vitest without a signal it can handle, so the reporter
+now also writes a `reason: "running"` report at the start of the run and at
+most every ten seconds as modules finish. On a timed-out lane the retry step
+reads it and lists the finished modules' failed tests and the modules that
+never ran. It still fails the lane: a retry cannot clear tests that never ran.
 
 Vitest's default sequencer hashes paths and divides the sorted files by count.
 The first hash shard owned all three longest desktop-main files:
