@@ -3303,6 +3303,106 @@ describe("Claude SDK backend", () => {
     expect(f.events.at(-1)?.notification.method).toBe("turn/completed");
   });
 
+  it.skipIf(process.platform === "win32")(
+    "stages a host-managed CLAUDE_ENV_FILE for hydrated turns and cleans it up when the session closes",
+    async () => {
+      let observedEnvFilePath: string | undefined;
+      let observedEnvFileContents: string | undefined;
+      const f = await fixture(async function* (options) {
+        observedEnvFilePath = options.env?.CLAUDE_ENV_FILE;
+        if (observedEnvFilePath) {
+          observedEnvFileContents = await readFile(observedEnvFilePath, "utf8");
+        }
+        yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "ok", content: [{ type: "text", text: "Done." }] } } as SDKMessage;
+        yield { type: "result", subtype: "success", is_error: false, result: "Done." } as SDKMessage;
+      });
+      const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({
+        threadId,
+        input: [{ type: "text", text: "Run tests" }],
+        shellEnvironment: { PATH: "/fixture/node/bin:/usr/bin", NVM_DIR: "/fixture/nvm" },
+      });
+      await f.waitForTurn();
+      expect(observedEnvFilePath).toBeTruthy();
+      expect(observedEnvFileContents).toContain("unfunction");
+      expect(observedEnvFileContents).toContain("export PATH='/fixture/node/bin:/usr/bin'");
+      expect(observedEnvFileContents).toContain("export NVM_DIR='/fixture/nvm'");
+
+      await f.backend.close();
+      await expect(readFile(observedEnvFilePath!, "utf8")).rejects.toThrow();
+    },
+  );
+
+  it.skipIf(process.platform === "win32")(
+    "filters blocked keys from both Claude SDK env and CLAUDE_ENV_FILE, and omits CLAUDE_ENV_FILE when only blocked keys exist",
+    async () => {
+      const observedEnvs: Array<Record<string, string | undefined>> = [];
+      const observedEnvFiles: Array<string | undefined> = [];
+      const f = await fixture(async function* (options) {
+        observedEnvs.push({ ...options.env });
+        observedEnvFiles.push(
+          options.env?.CLAUDE_ENV_FILE
+            ? await readFile(options.env.CLAUDE_ENV_FILE, "utf8")
+            : undefined,
+        );
+        yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+        yield { type: "assistant", parent_tool_use_id: null, message: { id: "ok", content: [{ type: "text", text: "Done." }] } } as SDKMessage;
+        yield { type: "result", subtype: "success", is_error: false, result: "Done." } as SDKMessage;
+      });
+      const first = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({
+        threadId: first.threadId,
+        input: [{ type: "text", text: "Run tests" }],
+        shellEnvironment: {
+          PATH: "/fixture/node/bin:/usr/bin",
+          NVM_DIR: "/fixture/nvm",
+          NODE_ENV: "development",
+          NODE_OPTIONS: "--require=/tmp/evil.js",
+          npm_lifecycle_event: "dev",
+          DYLD_INSERT_LIBRARIES: "/tmp/evil.dylib",
+          CLAUDE_CODE_OAUTH_TOKEN: "oauth-secret",
+          ANTHROPIC_API_KEY: "api-secret",
+          ANTHROPIC_AUTH_TOKEN: "auth-secret",
+          ELECTRON_RENDERER_URL: "http://localhost:5175",
+        },
+      });
+      await f.waitForTurn();
+      expect(observedEnvs[0]?.PATH).toBe("/fixture/node/bin:/usr/bin");
+      expect(observedEnvs[0]?.NVM_DIR).toBe("/fixture/nvm");
+      expect(observedEnvFiles[0]).toContain("export PATH='/fixture/node/bin:/usr/bin'");
+      expect(observedEnvFiles[0]).toContain("export NVM_DIR='/fixture/nvm'");
+      for (const blocked of [
+        "NODE_ENV",
+        "NODE_OPTIONS",
+        "npm_lifecycle_event",
+        "DYLD_INSERT_LIBRARIES",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ELECTRON_RENDERER_URL",
+      ]) {
+        expect(observedEnvs[0]?.[blocked]).toBeUndefined();
+        expect(observedEnvFiles[0]).not.toContain(`export ${blocked}=`);
+      }
+
+      const second = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+      await f.backend.startTurn({
+        threadId: second.threadId,
+        input: [{ type: "text", text: "Blocked only" }],
+        shellEnvironment: {
+          NODE_ENV: "development",
+          NODE_OPTIONS: "--require=/tmp/evil.js",
+          CLAUDE_CODE_OAUTH_TOKEN: "oauth-secret",
+        },
+      });
+      await f.waitForTurn();
+      expect(observedEnvs[1]?.CLAUDE_ENV_FILE).toBeUndefined();
+      expect(observedEnvFiles[1]).toBeUndefined();
+      expect(observedEnvs[1]?.NODE_OPTIONS).toBeUndefined();
+    },
+  );
+
   it("runs a Plan turn in Claude's plan mode and shows its proposal as a plan card", async () => {
     const f = await fixture(async function* (options) {
       yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;

@@ -1,3 +1,4 @@
+import { isBlockedCapturedShellEnvironmentKey } from "@pwragent/owner-core/agent-setup-variables";
 import { projectClaudeSessionThread } from "@pwragent/owner-core/claude-profile-storage";
 import { ThreadStartNotAdmittedError } from "@pwragent/owner-core/thread-creation-lifecycle";
 import { PWRAGENT_TOOL_NAMESPACE } from "@pwragent/shared/contracts/agent-tools";
@@ -115,6 +116,7 @@ import {
 import {
   claudeMonitorSuggestionHooks, mergeClaudeHooks, type ClaudeMonitorSuggestionRequest,
 } from "./claude-monitor-suggestion";
+import { createClaudeEnvFile } from "./claude-env-file";
 import type { NamedReviewPullRequest } from "../../shared/review-command";
 import { formatReviewOutputText, reviewEntryFindings } from "../../shared/review-output";
 
@@ -576,6 +578,8 @@ type LiveSession = {
   lastTurnId: string;
   /** Released when the session closes, such as the turns' MCP grants. */
   onClosed: (() => void)[];
+  /** Process-local temp `CLAUDE_ENV_FILE` cleanup; never carried across relaunches. */
+  envFileCleanup?: () => void;
   closing?: boolean;
   closed?: boolean;
   /** Its owner released the thread: the process ends with the turn, tasks and all. */
@@ -1588,11 +1592,19 @@ export class ClaudeBackend {
       await this.beginTurn(current, turn, session, params.input, params.messageOrigin);
       const { config } = current;
       // The environment's toolchain (PATH, NVM_DIR, …) reaches every command
-      // Claude runs, as it does for Codex and ACP threads.
+      // Claude runs, as it does for Codex and ACP threads. A host-managed
+      // CLAUDE_ENV_FILE runs after Claude's shell snapshot so lazy version-manager
+      // shell functions and login-shell PATH reordering cannot override it.
       const providerEnv = await this.options.resolveEnv?.() ?? process.env;
+      const claudeEnvFile = createClaudeEnvFile(config.shellEnvironment, {
+        inheritedEnvFile: providerEnv.CLAUDE_ENV_FILE,
+      });
+      current.envFileCleanup = claudeEnvFile?.cleanup;
+      const filteredTurnShellEnv = filterClaudeTurnShellEnvironment(config.shellEnvironment);
       const env = claudeEnvironment({
         ...providerEnv,
-        ...config.shellEnvironment,
+        ...filteredTurnShellEnv,
+        ...(claudeEnvFile ? { CLAUDE_ENV_FILE: claudeEnvFile.filePath } : {}),
         PWRAGENT_BACKEND: "claude",
         PWRAGENT_THREAD_ID: threadId,
       });
@@ -2518,6 +2530,12 @@ export class ClaudeBackend {
   private runSessionClosed(live: LiveSession): void {
     live.closed = true;
     live.accountChecked.resolve();
+    const cleanupEnvFile = live.envFileCleanup;
+    live.envFileCleanup = undefined;
+    if (cleanupEnvFile) {
+      try { cleanupEnvFile(); }
+      catch (error) { claudeBackendLog.warn("Could not clean up Claude env file", error); }
+    }
     for (const release of live.onClosed.splice(0)) {
       try { release(); }
       catch (error) { claudeBackendLog.warn("Could not release a Claude session resource", error); }
@@ -4304,6 +4322,40 @@ function claudeBackgroundLaunch(result: unknown): boolean {
   if (!result || typeof result !== "object") return false;
   const value = result as { backgroundTaskId?: unknown; status?: unknown };
   return typeof value.backgroundTaskId === "string" || value.status === "async_launched";
+}
+
+const CLAUDE_TURN_EXPLICIT_PROFILE_KEYS = new Set([
+  "CLAUDE_CONFIG_DIR",
+  "ANTHROPIC_PROFILE",
+]);
+
+/**
+ * Filter caller-supplied or persisted `shellEnvironment` before spreading into
+ * the Claude SDK process environment. Drops blocked loader/shell/dev-runner/
+ * secret/harness keys while preserving explicit non-secret profile selectors
+ * (`CLAUDE_CONFIG_DIR`, `ANTHROPIC_PROFILE`) inspected for `usesProviderAuth`.
+ */
+function filterClaudeTurnShellEnvironment(
+  shellEnvironment: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+  if (!shellEnvironment) {
+    return undefined;
+  }
+  const filtered: Record<string, string> = {};
+  for (const [key, value] of Object.entries(shellEnvironment)) {
+    if (typeof value !== "string" || value.includes("\0")) {
+      continue;
+    }
+    const upperKey = key.toUpperCase();
+    if (
+      isBlockedCapturedShellEnvironmentKey(key)
+      && !CLAUDE_TURN_EXPLICIT_PROFILE_KEYS.has(upperKey)
+    ) {
+      continue;
+    }
+    filtered[key] = value;
+  }
+  return Object.keys(filtered).length > 0 ? filtered : undefined;
 }
 
 function claudeUserMessageParts(input: AppServerTurnInputItem[]): AppServerThreadMessagePart[] {

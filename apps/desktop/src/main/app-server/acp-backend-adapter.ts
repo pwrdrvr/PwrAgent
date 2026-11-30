@@ -8,7 +8,9 @@ import {
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
+import { filterAllowedCapturedShellEnvironment } from "@pwragent/owner-core/agent-setup-variables";
 import { PerKeyAsyncLock } from "../util/per-key-async-lock";
+import { stripParentPwrAgentDevAndElectronEnv } from "../child-process-env";
 import {
   acpRuntimeModeSelector,
   findAcpPermissionModeConfigOption,
@@ -144,6 +146,7 @@ import {
 } from "../acp/acp-session-normalizer";
 import {
   AcpStdioJsonRpcTransport,
+  buildAcpChildProcessEnv,
   type AntigravityTokenMiserHookConfig,
 } from "../acp/acp-stdio-transport";
 import {
@@ -877,7 +880,8 @@ async function withAcpSessionEnvironment(
   descriptor: AcpLaunchDescriptor,
   shellEnvironment?: Record<string, string>,
 ): Promise<AcpLaunchDescriptor> {
-  const env = { ...descriptor.env, ...shellEnvironment };
+  const allowedShellEnvironment = filterAllowedCapturedShellEnvironment(shellEnvironment);
+  const env = { ...descriptor.env, ...allowedShellEnvironment };
   // The shell can configure a standalone CLI. PwrAgent owns updates to its
   // verified binaries even when a session supplies a different environment.
   if (descriptor.backendId === "acp:antigravity"
@@ -4324,6 +4328,10 @@ export class AcpBackendAdapter {
     const observeJobMonitorCatalog = !!readPreference && verifiedJobMonitorCatalogBuild(agent);
     const client = new AcpAgentClient({
       backendId: agent.backendId,
+      terminalBaseEnv: buildAcpChildProcessEnv(
+        stripParentPwrAgentDevAndElectronEnv(process.env),
+        agent.launchDescriptor.env,
+      ),
       ...(antigravity ? {
         antigravityFullAccess: fullAccess,
         assertSessionOwner: (sessionId: string) => {

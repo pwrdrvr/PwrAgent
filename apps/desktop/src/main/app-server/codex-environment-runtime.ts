@@ -22,8 +22,12 @@ import {
   applyCodexEnvironmentActionRunUpdate,
   readCodexEnvironmentActionRuns,
 } from "@pwragent/shared/codex-environment-action-runs";
+import { isBlockedCapturedShellEnvironmentKey } from "@pwragent/owner-core/agent-setup-variables";
 import { getMainLogger } from "../log";
-import { buildPwrAgentChildProcessEnv } from "../child-process-env";
+import {
+  buildPwrAgentChildProcessEnv,
+  stripParentPwrAgentDevAndElectronEnv,
+} from "../child-process-env";
 import {
   isOwnedProcessTreeAlive,
   isProcessIdAlive,
@@ -508,13 +512,15 @@ export async function applyLocalCodexEnvironmentSelection(params: {
       : undefined,
     sourcePath: selection.environment.sourcePath,
   };
-  const cachedShellEnvironment =
+  // Entries cached before a key was blocked must not bypass the blocklist.
+  const cachedShellEnvironment = filterPersistedShellEnvironment(
     params.hydrationStore?.get({
       environmentId: selection.environment.id,
       sourcePath: selection.environment.sourcePath,
       cwd,
       setupScript: selection.environment.setupScript,
-    })?.shellEnvironment;
+    })?.shellEnvironment,
+  );
 
   if (selection.runSetup && selection.environment.setupScript) {
     const startedAt = Date.now();
@@ -1414,16 +1420,12 @@ function runShellCommand(
   });
 }
 
-function sanitizeLocalEnvironmentCommandEnv(
+export function sanitizeLocalEnvironmentCommandEnv(
   env: NodeJS.ProcessEnv,
 ): NodeJS.ProcessEnv {
-  const sanitized = buildPwrAgentChildProcessEnv(env);
+  const sanitized = stripParentPwrAgentDevAndElectronEnv(env);
   for (const key of Object.keys(sanitized)) {
-    const upperKey = key.toUpperCase();
-    if (
-      isParentElectronRuntimeEnvKey(upperKey)
-      || CAPTURED_COMMAND_TERMINAL_ENV_KEYS.has(upperKey)
-    ) {
+    if (CAPTURED_COMMAND_TERMINAL_ENV_KEYS.has(key.toUpperCase())) {
       delete sanitized[key];
     }
   }
@@ -1499,7 +1501,9 @@ function readCapturedShellEnvironment(
   return Object.keys(parsed).length ? parsed : undefined;
 }
 
-function shouldPersistCapturedShellEnvironmentKey(
+export { isBlockedCapturedShellEnvironmentKey };
+
+export function shouldPersistCapturedShellEnvironmentKey(
   key: string,
   value: string,
 ): boolean {
@@ -1509,23 +1513,15 @@ function shouldPersistCapturedShellEnvironmentKey(
   if (containsUrlUserInfo(value)) {
     return false;
   }
-  const upperKey = key.toUpperCase();
-  if (
-    upperKey.includes("TOKEN") ||
-    upperKey.includes("SECRET") ||
-    upperKey.includes("PASSWORD") ||
-    upperKey.includes("PASSWD") ||
-    upperKey.includes("AUTH") ||
-    upperKey.includes("CREDENTIAL") ||
-    upperKey.includes("COOKIE") ||
-    upperKey.includes("KEY")
-  ) {
+  if (isBlockedCapturedShellEnvironmentKey(key)) {
     return false;
   }
+  const upperKey = key.toUpperCase();
   if (
     upperKey === "PATH" ||
     upperKey === "MANPATH" ||
     upperKey === "INFOPATH" ||
+    upperKey === "__MISE_DIFF" ||
     upperKey === "JAVA_HOME" ||
     upperKey === "MAVEN_HOME" ||
     upperKey === "GRADLE_HOME" ||
@@ -1543,6 +1539,7 @@ function shouldPersistCapturedShellEnvironmentKey(
   }
   return [
     "NVM_",
+    "FNM_",
     "NODE_",
     "npm_",
     "NPM_",
@@ -1568,14 +1565,20 @@ function containsUrlUserInfo(value: string): boolean {
   return /(?:^|[\s,;])(?:[a-z][a-z0-9+.-]*):\/\/[^/\s?#@]+@/i.test(value);
 }
 
-function isParentElectronRuntimeEnvKey(key: string): boolean {
-  return (
-    key.startsWith("ELECTRON_") ||
-    key === "VITE_DEV_SERVER_URL" ||
-    key.startsWith("MAIN_VITE_") ||
-    key.startsWith("PRELOAD_VITE_") ||
-    key.startsWith("RENDERER_VITE_")
+function filterPersistedShellEnvironment(
+  shellEnvironment: Record<string, string> | undefined,
+): Record<string, string> | undefined {
+  if (!shellEnvironment) {
+    return undefined;
+  }
+  const filtered = Object.fromEntries(
+    Object.entries(shellEnvironment).filter(
+      ([key, value]) =>
+        typeof value === "string"
+        && shouldPersistCapturedShellEnvironmentKey(key, value),
+    ),
   );
+  return Object.keys(filtered).length ? filtered : undefined;
 }
 
 function resolvePowerShellCommand(env: NodeJS.ProcessEnv): string {

@@ -99,6 +99,30 @@ function appendExecutableSearchPaths(env: NodeJS.ProcessEnv, home: string | unde
   };
 }
 
+export function buildAcpChildProcessEnv(
+  baseEnv: NodeJS.ProcessEnv,
+  descriptorEnv?: Record<string, string>,
+  options: {
+    bundledToolsDirectory?: string;
+    platform?: NodeJS.Platform;
+  } = {},
+): NodeJS.ProcessEnv {
+  return prependBundledToolsToPath(
+    buildPwrAgentChildProcessEnv(
+      appendExecutableSearchPaths(
+        buildPwrAgentChildProcessEnv(baseEnv, descriptorEnv),
+        baseEnv.HOME,
+      ),
+    ),
+    {
+      ...(options.bundledToolsDirectory
+        ? { directory: options.bundledToolsDirectory }
+        : {}),
+      ...(options.platform ? { platform: options.platform } : {}),
+    },
+  );
+}
+
 function quotePosixHookArg(value: string): string {
   return `'${value.replaceAll("'", `'"'"'`)}'`;
 }
@@ -424,20 +448,10 @@ class AcpLineStdioTransport implements JsonRpcTransport {
   private async launchChild(): Promise<void> {
     const descriptor = normalizeAcpLaunchDescriptor(this.options.launchDescriptor);
     const baseEnv = this.options.baseEnv ?? process.env;
-    const env = prependBundledToolsToPath(
-      buildPwrAgentChildProcessEnv(
-        appendExecutableSearchPaths(
-          buildPwrAgentChildProcessEnv(baseEnv, descriptor.env),
-          baseEnv.HOME,
-        ),
-      ),
-      {
-        ...(this.options.bundledToolsDirectory
-          ? { directory: this.options.bundledToolsDirectory }
-          : {}),
-        ...(this.options.platform ? { platform: this.options.platform } : {}),
-      },
-    );
+    const env = buildAcpChildProcessEnv(baseEnv, descriptor.env, {
+      bundledToolsDirectory: this.options.bundledToolsDirectory,
+      platform: this.options.platform,
+    });
     if (descriptor.backendId !== "acp:antigravity") {
       this.spawnChild(descriptor, descriptor.command, env, descriptor.cwd);
       return;
