@@ -151,10 +151,25 @@ export class SqliteTokenMiserStorage<
   readOpenReplayPage(threadId: string, afterId: string | undefined, limit: number): TokenMiserObjectRecord[] {
     // Replay membership and compaction follow the current payload. The stable
     // object ID still advances the page cursor after a peer reassigns a gate.
-    return prepareSqliteRead(this.db, `SELECT object_id AS objectId, json_extract(payload, '$.threadId') AS threadId,
-        json_extract(payload, '$.createdAt') AS createdAt
+    const rows = prepareSqliteRead(this.db, `SELECT object_id AS objectId, json_extract(payload, '$.threadId') AS threadId,
+        json_extract(payload, '$.createdAt') AS createdAt,
+        json_extract(payload, '$.backend') AS backend,
+        json_extract(payload, '$.captureBackend') AS captureBackend
       FROM token_miser_objects INDEXED BY idx_token_miser_open_replay
-      WHERE json_extract(payload, '$.threadId') = ? AND object_id > ? AND ` + OPEN_REPLAY_GATE + " ORDER BY object_id LIMIT ?").all(threadId, afterId ?? "", limit) as TokenMiserObjectRecord[];
+      WHERE json_extract(payload, '$.threadId') = ? AND object_id > ? AND ` + OPEN_REPLAY_GATE + " ORDER BY object_id LIMIT ?").all(threadId, afterId ?? "", limit) as Array<{
+      objectId: string;
+      threadId: string;
+      createdAt: number;
+      backend: string | null;
+      captureBackend: string | null;
+    }>;
+    return rows.map((row) => ({
+      objectId: row.objectId,
+      threadId: row.threadId,
+      createdAt: row.createdAt,
+      ...(typeof row.backend === "string" ? { backend: row.backend } : {}),
+      ...(typeof row.captureBackend === "string" ? { captureBackend: row.captureBackend } : {}),
+    }));
   }
 
   writeMetadata(metadata: Metadata): void {

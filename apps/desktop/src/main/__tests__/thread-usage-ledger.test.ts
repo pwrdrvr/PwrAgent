@@ -33,7 +33,9 @@ type LedgerInternals = {
     current: ThreadToolInvocationRecord;
     previousOutputChars: number;
   };
-  persistTokenMiserLedgerEntries(entries: readonly TokenMiserObjectMetadata[]): Promise<string[]>;
+  persistTokenMiserLedgerEntries(
+    entries: readonly TokenMiserObjectMetadata[],
+  ): Promise<Array<{ backend: AppServerBackendKind; threadId: string }>>;
   publishLiveTokenMiserLedgerEntry(entry: TokenMiserObjectMetadata): Promise<void>;
   stopTokenMiserReplayTrackingAtCompaction(event: AgentEvent, observedAt: number): Promise<void>;
 };
@@ -521,7 +523,10 @@ describe("ThreadUsageLedger", () => {
     const { ledger, internals } = createLedger({ host: { tokenMiserStore: tokenMiserStore as never } });
     const persist = vi.spyOn(internals, "persistTokenMiserLedgerEntries")
       .mockRejectedValueOnce(new Error("fixture ledger write failure"))
-      .mockImplementation(async ([entry]) => [entry!.threadId]);
+      .mockImplementation(async ([entry]) => [{
+        backend: entry!.backend ?? "codex",
+        threadId: entry!.threadId,
+      }]);
     const publish = vi.spyOn(ledger, "emitThreadPricingUpdated").mockResolvedValue();
 
     await ledger.repairTokenMiserHistory();

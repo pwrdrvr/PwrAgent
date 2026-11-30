@@ -19,7 +19,7 @@ import { ClaudeSessionStore } from "../claude/claude-session-store";
 import { CLAUDE_SELF_STARTED_TURN_HELD_REASON } from "../claude/claude-self-started-turns";
 import {
   CLAUDE_FORGE_TOOLS, CLAUDE_MCP_GATEWAY_TOOL, CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
-  claudeAllowedTools, createClaudePermissionHandler, claudePermissionMode,
+  CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS, claudeAllowedTools, createClaudePermissionHandler, claudePermissionMode,
   threadExecutionModeForClaudePermission,
 } from "../claude/claude-permissions";
 import { createClaudeElicitationHandler } from "../claude/claude-elicitation";
@@ -199,6 +199,7 @@ describe("Claude SDK backend", () => {
       CLAUDE_MCP_GATEWAY_TOOL,
       ...CLAUDE_FORGE_TOOLS,
       ...CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
+      ...CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS,
     ]);
     expect(CLAUDE_MCP_GATEWAY_TOOL).toBe("mcp__pwragent__call_mcp_tool");
     expect(f.queries[1]).not.toHaveProperty("allowedTools");
@@ -238,6 +239,7 @@ describe("Claude SDK backend", () => {
           CLAUDE_MCP_GATEWAY_TOOL,
           ...CLAUDE_FORGE_TOOLS,
           ...CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
+          ...CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS,
         ]);
       }
       await f.backend.close();
@@ -3370,6 +3372,7 @@ describe("Claude SDK backend", () => {
           CLAUDE_MCP_GATEWAY_TOOL,
           ...CLAUDE_FORGE_TOOLS,
           ...CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
+          ...CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS,
         ],
       }),
     }];
@@ -4052,6 +4055,7 @@ describe("Claude permission bridge", () => {
       "mcp__pwragent__call_mcp_tool",
       ...CLAUDE_FORGE_TOOLS,
       ...CLAUDE_SELF_GOVERNED_PWRAGENT_TOOLS,
+      ...CLAUDE_TOKEN_MISER_RETRIEVAL_TOOLS,
     ]);
     expect(allowed).toEqual(expect.arrayContaining([
       "mcp__pwragent__get_forge_status",

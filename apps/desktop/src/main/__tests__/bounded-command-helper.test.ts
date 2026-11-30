@@ -19,8 +19,11 @@ function fixture(gate: TokenMiserGateProvider, summarize: boolean) {
     resolveOpenAIDecisionsSettings: () => ({ enabled: true }),
     resolveHelperModelSettings: () => ({ helpers: { token_miser_capture_codex: { backend: "claude", model: "haiku" } } }),
   };
-  const claude = { generateStructuredObject: vi.fn(async (_request: Parameters<NonNullable<BackendClient["generateStructuredObject"]>>[0]) =>
-    ({ status: "ok" as const, object: { summary: "Footer offset changed." } })) };
+  const claude = {
+    generateStructuredObject: vi.fn<NonNullable<BackendClient["generateStructuredObject"]>>(
+      async () => ({ status: "ok", object: { summary: "Footer offset changed." } }),
+    ),
+  };
   const route = { origin: "codex" as const, threadId: "parent", claude, decisions: { profileId: "test", recordUsageLines: vi.fn() } };
   const run = (bytes: number) => boundedCommandHelper(settings, {}, undefined, route)?.enrich({ ...evidence, bytes }, new AbortController().signal);
   return { run, settings, claude, route };
@@ -180,5 +183,154 @@ it("binds consent to the selected gate and model through both stages", async () 
     expect(await f.run(16000)).toBeUndefined();
     expect(fetch).toHaveBeenCalledOnce();
     expect(f.claude.generateStructuredObject).not.toHaveBeenCalled();
+  } finally { fetch.mockRestore(); }
+});
+
+it("evaluateAutomatic supports Stage 1 and Stage 2 pass_through, summarize with helperUsage, and 5 KB helper-only review", async () => {
+  const f = fixture("openai", true);
+  const onUsage = vi.fn(async () => undefined);
+  const helper = boundedCommandHelper(f.settings, {}, onUsage, f.route)!;
+  const fetch = vi.spyOn(globalThis, "fetch");
+  try {
+    // 1. Stage 1 decision model: low noise & no summary needed under cap -> pass_through, summarizer skipped.
+    fetch.mockResolvedValueOnce(Response.json({
+      answers: [
+        { type: "predicate", name: "miss", probability: 0.05 },
+        { type: "predicate", name: "summary", probability: 0.2 },
+        { type: "score", name: "noise", score: 0.25 },
+      ],
+    }));
+    const passDecision = await helper.evaluateAutomatic!(
+      { ...evidence, bytes: 6_000, providerCapBytes: 10_240 },
+      new AbortController().signal,
+    );
+    expect(passDecision).toMatchObject({ action: "pass_through" });
+    expect(f.claude.generateStructuredObject).not.toHaveBeenCalled();
+
+    // 2. Stage 2 helper LLM can itself choose pass_through (retaining v1 judgment) and return helperUsage.
+    fetch.mockResolvedValueOnce(Response.json({
+      answers: [
+        { type: "predicate", name: "miss", probability: 0.0 },
+        { type: "predicate", name: "summary", probability: 0.85 },
+        { type: "score", name: "noise", score: 0.6 },
+      ],
+    }));
+    f.claude.generateStructuredObject.mockResolvedValueOnce({
+      status: "ok",
+      model: "claude-haiku-4-5",
+      object: { disposition: "pass_through", summary: "Coherent diff lines needed verbatim." },
+      tokenUsage: { inputTokens: 600, outputTokens: 25, totalTokens: 625 },
+    });
+    const helperPassDecision = await helper.evaluateAutomatic!(
+      { ...evidence, bytes: 15_000, providerCapBytes: 30_000 },
+      new AbortController().signal,
+    );
+    expect(helperPassDecision).toMatchObject({
+      action: "pass_through",
+      summary: "Coherent diff lines needed verbatim.",
+      helperUsage: {
+        model: "claude-haiku-4-5",
+        tokenUsage: { inputTokens: 600, outputTokens: 25, totalTokens: 625 },
+      },
+    });
+    expect(onUsage).not.toHaveBeenCalled();
+
+    // 3. Stage 2 helper LLM chooses summarize -> returns Summary + helperUsage, defers onUsage to caller fallback.
+    fetch.mockResolvedValueOnce(Response.json({
+      answers: [
+        { type: "predicate", name: "miss", probability: 0.0 },
+        { type: "predicate", name: "summary", probability: 0.9 },
+        { type: "score", name: "noise", score: 0.85 },
+      ],
+    }));
+    f.claude.generateStructuredObject.mockResolvedValueOnce({
+      status: "ok",
+      model: "claude-haiku-4-5",
+      object: { disposition: "summarize", summary: "3 tests failed in parser.test.ts." },
+      tokenUsage: { inputTokens: 800, outputTokens: 40, totalTokens: 840 },
+    });
+    const sumDecision = await helper.evaluateAutomatic!(
+      { ...evidence, bytes: 20_000, providerCapBytes: 10_240 },
+      new AbortController().signal,
+    );
+    expect(sumDecision).toMatchObject({
+      action: "summarize",
+      summary: "Summary: 3 tests failed in parser.test.ts.",
+      helperUsage: {
+        model: "claude-haiku-4-5",
+        tokenUsage: { inputTokens: 800, outputTokens: 40, totalTokens: 840 },
+      },
+    });
+    expect(onUsage).not.toHaveBeenCalled();
+    await sumDecision?.recordStandaloneUsage?.();
+    expect(onUsage).toHaveBeenCalledOnce();
+
+    // 4. With no decision model (gate="none"), helper reviews 5.5 KB outputs directly without waiting for 8 KB.
+    const noGate = fixture("none", true);
+    const noGateHelper = boundedCommandHelper(noGate.settings, {}, undefined, noGate.route)!;
+    noGate.claude.generateStructuredObject.mockResolvedValueOnce({
+      status: "ok",
+      model: "claude-haiku-4-5",
+      object: { disposition: "pass_through", summary: "Short diagnostic output." },
+      tokenUsage: { inputTokens: 500, outputTokens: 20, totalTokens: 520 },
+    });
+    const directHelper = await noGateHelper.evaluateAutomatic!(
+      { ...evidence, bytes: 5_500, providerCapBytes: 30_000 },
+      new AbortController().signal,
+    );
+    expect(directHelper).toMatchObject({ action: "pass_through", summary: "Short diagnostic output." });
+
+    // 5. Over providerCapBytes: even when Stage 1 returns summary < 0.7, route to the
+    // configured summarizer with up to 48 KB helperInput and block raw pass_through.
+    fetch.mockResolvedValueOnce(Response.json({
+      answers: [
+        { type: "predicate", name: "miss", probability: 0.1 },
+        { type: "predicate", name: "summary", probability: 0.35 },
+        { type: "score", name: "noise", score: 0.4 },
+      ],
+    }));
+    const fullOverCapOutput = `${"a".repeat(15_000)}\nMARKER_AT_15KB\n${"b".repeat(15_000)}\nMARKER_AT_30KB`;
+    const richSummary = "Over-cap summary: " + "detail ".repeat(140);
+    f.claude.generateStructuredObject.mockResolvedValueOnce({
+      status: "ok",
+      model: "claude-haiku-4-5",
+      object: { disposition: "summarize", summary: richSummary },
+      tokenUsage: { inputTokens: 8_000, outputTokens: 180, totalTokens: 8_180 },
+    });
+    const overCapDecision = await helper.evaluateAutomatic!(
+      {
+        ...evidence,
+        bytes: Buffer.byteLength(fullOverCapOutput),
+        providerCapBytes: 10_240,
+        helperInput: fullOverCapOutput,
+      },
+      new AbortController().signal,
+    );
+    expect(overCapDecision?.action).toBe("summarize");
+    expect(Buffer.byteLength(overCapDecision?.summary ?? "")).toBeGreaterThan(700);
+    const lastHelperRequest = f.claude.generateStructuredObject.mock.calls.at(-1)![0];
+    expect(lastHelperRequest.prompt).toContain("MARKER_AT_15KB");
+    expect(lastHelperRequest.prompt).toContain("MARKER_AT_30KB");
+
+    // 6. Over providerCapBytes: if helper still answers pass_through, fall back to digest
+    // instead of letting the harness blindly chop the raw output.
+    fetch.mockResolvedValueOnce(Response.json({
+      answers: [
+        { type: "predicate", name: "miss", probability: 0.05 },
+        { type: "predicate", name: "summary", probability: 0.4 },
+        { type: "score", name: "noise", score: 0.3 },
+      ],
+    }));
+    f.claude.generateStructuredObject.mockResolvedValueOnce({
+      status: "ok",
+      model: "claude-haiku-4-5",
+      object: { disposition: "pass_through", summary: "Keep raw." },
+      tokenUsage: { inputTokens: 4_000, outputTokens: 20, totalTokens: 4_020 },
+    });
+    const blockedPass = await helper.evaluateAutomatic!(
+      { ...evidence, bytes: 18_000, providerCapBytes: 10_240, helperInput: "x".repeat(18_000) },
+      new AbortController().signal,
+    );
+    expect(blockedPass?.action).toBe("digest");
   } finally { fetch.mockRestore(); }
 });

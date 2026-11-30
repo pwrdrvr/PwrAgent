@@ -73,7 +73,10 @@ import {
 import { type TokenMiserDiagnosticContext } from "../token-miser/token-miser-diagnostics";
 import { type TokenMiserServiceOptions } from "../token-miser/token-miser-service";
 import type { TokenMiserStore } from "../token-miser/token-miser-store";
-import { type TokenMiserObjectMetadata } from "../token-miser/token-miser-types";
+import {
+  tokenMiserMetadataBackend,
+  type TokenMiserObjectMetadata,
+} from "../token-miser/token-miser-types";
 import {
   type ResolvedAgentToolMcpCallContext,
 } from "../agent-tools/agent-tool-mcp-server";
@@ -171,7 +174,12 @@ const backendRegistryLog = getMainLogger("pwragent:backend-registry");
 const TOKEN_MISER_LEDGER_BATCH_SIZE = 64;
 const TOKEN_MISER_LEGACY_CLEANUP_DELAY_MS = 30_000;
 
+function supportsTokenMiserLedgerBackend(backend: AppServerBackendKind): boolean {
+  return backend === "codex" || backend === "claude" || backend === "acp:antigravity";
+}
+
 type ReplayGate = Pick<TokenMiserObjectMetadata, "objectId" | "threadId" | "createdAt"
+  | "backend" | "captureBackend"
   | "cachedReplayCount" | "lastParentCumulativeInputTokens" | "parentRequestsObservedAfterGate">;
 
 type TokenMiserLedgerWriteOptions = {
@@ -318,8 +326,9 @@ export class ThreadUsageLedger {
         });
         terminalPricingChanged ||= completed;
       }
-      if (event.backend === "codex") {
+      if (supportsTokenMiserLedgerBackend(event.backend)) {
         const gatesChangedPricing = await this.flushPendingTokenMiserLedger({
+          backend: event.backend,
           publishPricing: false,
           threadId: notification.params.threadId,
         });
@@ -366,6 +375,21 @@ export class ThreadUsageLedger {
     );
     await this.handleThreadCompactionReplayBoundary(event);
     await this.recordToolInvocationAccounting(event);
+    if (
+      event.federationTarget?.scope !== "remote"
+      && supportsTokenMiserLedgerBackend(event.backend)
+      && event.backend !== "codex"
+      && (
+        event.notification.method === "turn/completed"
+        || event.notification.method === "turn/failed"
+        || event.notification.method === "turn/cancelled"
+      )
+    ) {
+      const terminalThreadId = event.notification.params.threadId;
+      await this.runTokenMiserSideEffect("flushThreadReplayUpdates", async () => {
+        await this.host().tokenMiserStore?.flushThread(terminalThreadId);
+      });
+    }
     this.forgetCompletedTurnReplayObservations(event);
   }
 
@@ -431,6 +455,13 @@ export class ThreadUsageLedger {
       peakContextTokens: Math.max(previous?.peakContextTokens ?? 0, usedTokens),
       modelContextWindow,
     });
+    if (usedTokens > 0) {
+      this.host().tokenMiserStore?.recordParentContextTokens({
+        backend,
+        threadId,
+        usedTokens,
+      });
+    }
     if (this.acpTurnContexts.size > 1_000) {
       this.acpTurnContexts.delete(this.acpTurnContexts.keys().next().value!);
     }
@@ -644,6 +675,13 @@ export class ThreadUsageLedger {
   private readonly tokenMiserRequestEpoch = randomUUID();
 
   private readonly tokenMiserRequestEpochByCursor = new Map<string, string>();
+
+  private liveTokenMiserScopeKey(
+    threadId: string,
+    backend: AppServerBackendKind = "codex",
+  ): string {
+    return backend === "codex" ? threadId : `${backend}:${threadId}`;
+  }
 
   private readonly liveTokenMiserSubAgents = new Map<
     string,
@@ -907,12 +945,15 @@ export class ThreadUsageLedger {
     }
     const stored = await this.context.stores.subAgents.getThreadSubAgents({ backend, threadId, monitorIds: [...named] });
     const storedTotals = await this.context.stores.usage.readThreadTokenMiserGateTotals({ backend, threadId });
-    if (backend !== "codex") return { pricingSubAgents: stored, tokenMiserGateTotals: storedTotals };
-    const liveGates = this.listLiveTokenMiserSubAgents(threadId).filter(isTokenMiserSubAgent);
+    if (!supportsTokenMiserLedgerBackend(backend)) return { pricingSubAgents: stored, tokenMiserGateTotals: storedTotals };
+    const liveGates = this.listLiveTokenMiserSubAgents(threadId, backend)
+      .filter((card) => isTokenMiserSubAgent(card));
     const liveGateIds = new Set(liveGates.map((card) => card.monitorId));
     const replaced = stored.filter((card) => liveGateIds.has(card.monitorId) && isTokenMiserSubAgent(card));
     return {
-      pricingSubAgents: this.mergeLiveTokenMiserSubAgents(threadId, stored),
+      pricingSubAgents: liveGates.length
+        ? this.mergeLiveTokenMiserSubAgents(threadId, stored, backend)
+        : stored,
       tokenMiserGateTotals: addTokenMiserGateAccountingTotals(
         addTokenMiserGateAccountingTotals(
           storedTotals,
@@ -953,10 +994,12 @@ export class ThreadUsageLedger {
     }
     let changed = false;
     const threads = snapshot.threads.map((thread) => {
-      if (thread.source !== "codex" || thread.federation) {
+      if (!supportsTokenMiserLedgerBackend(thread.source) || thread.federation) {
         return thread;
       }
-      const live = this.liveTokenMiserSubAgents.get(thread.id);
+      const live = this.liveTokenMiserSubAgents.get(
+        this.liveTokenMiserScopeKey(thread.id, thread.source),
+      );
       if (!live || live.size === 0) {
         return thread;
       }
@@ -966,6 +1009,7 @@ export class ThreadUsageLedger {
         subAgents: this.mergeLiveTokenMiserSubAgents(
           thread.id,
           thread.subAgents,
+          thread.source,
         ),
       };
     });
@@ -973,38 +1017,53 @@ export class ThreadUsageLedger {
   }
 
   /** Gate cards not yet persisted; at most one turn's worth. */
-  listLiveTokenMiserSubAgents(threadId: string): ThreadSubAgentSummary[] {
-    return [...this.liveTokenMiserSubAgents.get(threadId)?.values() ?? []];
+  listLiveTokenMiserSubAgents(
+    threadId: string,
+    backend: AppServerBackendKind = "codex",
+  ): ThreadSubAgentSummary[] {
+    return [
+      ...this.liveTokenMiserSubAgents.get(this.liveTokenMiserScopeKey(threadId, backend))?.values()
+      ?? [],
+    ];
   }
 
   /**
    * Everything `mergeLiveTokenMiserSubAgents` overlays on stored cards, for a
    * revision that changes with live state without hashing stored cards.
    */
-  readLiveSubAgentRevisionSource(threadId: string): unknown {
+  readLiveSubAgentRevisionSource(
+    threadId: string,
+    backend: AppServerBackendKind = "codex",
+  ): unknown {
     return [
-      this.listLiveTokenMiserSubAgents(threadId),
-      [...this.subAgentMonitorService.liveCodexNativeSubAgentUsageRecords.get(threadId) ?? []],
+      this.listLiveTokenMiserSubAgents(threadId, backend),
+      backend === "codex"
+        ? [...this.subAgentMonitorService.liveCodexNativeSubAgentUsageRecords.get(threadId) ?? []]
+        : [],
     ];
   }
 
   mergeLiveTokenMiserSubAgents(
     threadId: string,
     persisted: readonly ThreadSubAgentSummary[] | undefined,
+    backend: AppServerBackendKind = "codex",
   ): ThreadSubAgentSummary[] {
     const byId = new Map(
       (persisted ?? []).map((subAgent) => [subAgent.monitorId, subAgent]),
     );
-    for (const subAgent of this.liveTokenMiserSubAgents.get(threadId)?.values()
-      ?? []) {
+    for (const subAgent of this.liveTokenMiserSubAgents.get(
+      this.liveTokenMiserScopeKey(threadId, backend),
+    )?.values() ?? []) {
       byId.set(subAgent.monitorId, subAgent);
     }
-    // Only the usage is live; status, name and task stay the stored card's.
-    for (const [monitorId, live] of this.subAgentMonitorService.liveCodexNativeSubAgentUsageRecords.get(threadId)
-      ?? []) {
-      const card = byId.get(monitorId);
-      if (card) {
-        byId.set(monitorId, withLiveCodexNativeSubAgentUsage(card, live));
+    if (backend === "codex") {
+      // Only the usage is live; status, name and task stay the stored card's.
+      for (const [monitorId, live] of this.subAgentMonitorService.liveCodexNativeSubAgentUsageRecords.get(threadId)
+        ?? []) {
+        const card = byId.get(monitorId);
+        if (card) {
+          byId.set(monitorId, withLiveCodexNativeSubAgentUsage(card, live));
+        }
       }
     }
     return [...byId.values()].sort((left, right) =>
@@ -1036,11 +1095,11 @@ export class ThreadUsageLedger {
   }): Promise<ThreadPricingLedger> {
     if (params.turnIds.length === 0) return { lines: [], summaries: [] };
     const lines = await this.context.stores.usage.readThreadTurnUsageLines?.(params) ?? [];
-    if (params.backend !== "codex") return { lines, summaries: [] };
+    if (!supportsTokenMiserLedgerBackend(params.backend)) return { lines, summaries: [] };
     const turns = new Set(params.turnIds);
     const selected = new Map(lines.map((line) => [line.usageLineId, line]));
     let hasLive = false;
-    for (const live of this.livePricingCollections(params.threadId)) {
+    for (const live of this.livePricingCollections(params.threadId, params.backend)) {
       hasLive ||= live.size > 0;
       live.appendForTurns(turns, selected);
     }
@@ -1054,10 +1113,10 @@ export class ThreadUsageLedger {
     params: { backend: AppServerBackendKind; threadId: string },
     pricing: ThreadPricingLedger,
   ): ThreadPricingLedger {
-    if (params.backend !== "codex") {
+    if (!supportsTokenMiserLedgerBackend(params.backend)) {
       return pricing;
     }
-    return this.decorateThreadPricing(params.backend, mergeThreadPricingLines(pricing, this.livePricingLines(params.threadId)));
+    return this.decorateThreadPricing(params.backend, mergeThreadPricingLines(pricing, this.livePricingLines(params.threadId, params.backend)));
   }
 
   private decorateThreadPricing(backend: AppServerBackendKind, merged: ThreadPricingLedger): ThreadPricingLedger {
@@ -1089,15 +1148,27 @@ export class ThreadUsageLedger {
         threadId, error: error instanceof Error ? error.message : String(error),
       }),
     };
+    const scopeKey = this.liveTokenMiserScopeKey(threadId, backend);
     if (backend !== "codex") {
-      if (!store || (backend !== "claude" && backend !== "acp:antigravity")) return undefined;
-      return { ...accounting, decorationKey: "", decorate: (line: ThreadUsageLineRecord) => line, isLocal: () => false };
+      if (!store || !supportsTokenMiserLedgerBackend(backend)) return undefined;
+      const lines = this.liveTokenMiserUsageLines.get(scopeKey);
+      const cards = this.liveTokenMiserSubAgents.get(scopeKey);
+      if ((lines && !lines.watchChanges) || (cards && !cards.watchChanges)) return undefined;
+      return {
+        ...accounting,
+        liveGate: (id: string) => lines?.forSource(id),
+        lines,
+        cards,
+        decorationKey: "",
+        decorate: (line: ThreadUsageLineRecord) => line,
+        isLocal: () => false,
+      };
     }
     // Worker usage can replace arbitrary turns and is reconciled by the full reader.
     if (!this.workerPricingCollections(threadId).next().done
       || this.subAgentMonitorService.liveCodexNativeSubAgentUsageRecords.get(threadId)?.size) return undefined;
-    const lines = this.liveTokenMiserUsageLines.get(threadId);
-    const cards = this.liveTokenMiserSubAgents.get(threadId);
+    const lines = this.liveTokenMiserUsageLines.get(scopeKey);
+    const cards = this.liveTokenMiserSubAgents.get(scopeKey);
     if ((lines && !lines.watchChanges) || (cards && !cards.watchChanges)) return undefined;
     const local = new Set(this.host().resolveCodexLocalModelIdsFn());
     const labels = new Map(this.host().codexBackendSummary?.launchpadOptions?.models?.map((model) => [model.id, model.label]));
@@ -1115,10 +1186,12 @@ export class ThreadUsageLedger {
     };
   }
 
-  private *livePricingCollections(threadId: string): Iterable<LivePricingLines> {
-    const gates = this.liveTokenMiserUsageLines.get(threadId);
+  private *livePricingCollections(threadId: string, backend: AppServerBackendKind = "codex"): Iterable<LivePricingLines> {
+    const gates = this.liveTokenMiserUsageLines.get(this.liveTokenMiserScopeKey(threadId, backend));
     if (gates) yield gates;
-    yield* this.workerPricingCollections(threadId);
+    if (backend === "codex") {
+      yield* this.workerPricingCollections(threadId);
+    }
   }
 
   private *workerPricingCollections(threadId: string): IterableIterator<LivePricingLines> {
@@ -1128,8 +1201,8 @@ export class ThreadUsageLedger {
     yield* this.subAgentMonitorService.heldWorkerPricingLines(threadId);
   }
 
-  private livePricingLines(threadId: string): ThreadUsageLineRecord[] {
-    return [...this.livePricingCollections(threadId)].flatMap((live) => [...live.values()]);
+  private livePricingLines(threadId: string, backend: AppServerBackendKind = "codex"): ThreadUsageLineRecord[] {
+    return [...this.livePricingCollections(threadId, backend)].flatMap((live) => [...live.values()]);
   }
 
   async emitThreadPricingUpdated(params: {
@@ -1187,7 +1260,9 @@ export class ThreadUsageLedger {
       ? await usage.readThreadSpendMicros?.({
           ...readParams,
           thresholdMicros: spendThresholdMicros(this.host().spendAlertPolicy.threadSpendThresholdUsd),
-          liveGates: params.backend === "codex" ? this.liveTokenMiserUsageLines.get(params.threadId) : undefined,
+          liveGates: supportsTokenMiserLedgerBackend(params.backend)
+            ? this.liveTokenMiserUsageLines.get(this.liveTokenMiserScopeKey(params.threadId, params.backend))
+            : undefined,
           liveLines: params.backend === "codex" ? [...this.workerPricingCollections(params.threadId)].flatMap((group) => [...group.values()]) : [],
           localModelIds,
         })
@@ -1312,7 +1387,7 @@ export class ThreadUsageLedger {
     try {
       await this.prepareTokenMiserStorage();
       const metadata = (await host.tokenMiserStore.listMetadata(params.threadId))
-        .filter((entry) => (entry.captureBackend ?? "codex") === params.backend);
+        .filter((entry) => tokenMiserMetadataBackend(entry) === params.backend);
       if (params.backend !== "codex" && !metadata.length) return params.accounting;
       const tokenMiser = await host.tokenMiserStore.summarizeThreadUsage(
         params.threadId,
@@ -3185,7 +3260,7 @@ export class ThreadUsageLedger {
 
   private async repairTokenMiserLedgerPages(store: TokenMiserStore, threadId: string | undefined, chargesOnly: boolean): Promise<boolean> {
     await this.prepareTokenMiserStorage();
-    const pricingChanged = new Set<string>();
+    const pricingChanged = new Map<string, { backend: AppServerBackendKind; threadId: string }>();
     let complete = true;
     await yieldToEventLoop();
     for (const page of store.listMetadataPages(TOKEN_MISER_LEDGER_BATCH_SIZE, threadId, true)) {
@@ -3194,11 +3269,13 @@ export class ThreadUsageLedger {
         const staleGateCards = new Set<string>();
         const options = { historical: true, publishPricing: false, chargesOnly, staleGateCards };
         const changed = await this.persistTokenMiserLedgerEntries(page, options);
-        for (const id of changed) pricingChanged.add(id);
+        for (const item of changed) pricingChanged.set(JSON.stringify([item.backend, item.threadId]), item);
         if (staleGateCards.size > 0) {
           const fresh = [...staleGateCards].flatMap((id) => store.readPersistedMetadata(id) ?? []);
           staleGateCards.clear();
-          for (const id of await this.persistTokenMiserLedgerEntries(fresh, options)) pricingChanged.add(id);
+          for (const item of await this.persistTokenMiserLedgerEntries(fresh, options)) {
+            pricingChanged.set(JSON.stringify([item.backend, item.threadId]), item);
+          }
           // A gate that keeps changing remains eligible on the next read.
           if (staleGateCards.size > 0) complete = false;
         }
@@ -3210,15 +3287,18 @@ export class ThreadUsageLedger {
       }
       await yieldToEventLoop();
     }
-    for (const id of pricingChanged) {
+    for (const { backend, threadId: changedThreadId } of pricingChanged.values()) {
       if (this.context.lifecycle.closed) return false;
-      await this.emitThreadPricingUpdated({ backend: "codex", threadId: id });
+      await this.emitThreadPricingUpdated({ backend, threadId: changedThreadId });
       await yieldToEventLoop();
     }
     return complete;
   }
 
-  restoreTokenMiserReplayForThread(threadId: string): Promise<void> {
+  restoreTokenMiserReplayForThread(
+    threadId: string,
+    backend: AppServerBackendKind = "codex",
+  ): Promise<void> {
     const store = this.host().tokenMiserStore;
     if (!store || this.context.lifecycle.closed) return Promise.resolve();
     // Settings or another owner can complete the import. In the degraded
@@ -3226,43 +3306,60 @@ export class ThreadUsageLedger {
     if (!this.tokenMiserStoragePrepared && this.tokenMiserReplayStoragePreparation && store.hasCompletedLegacyImport()) {
       this.markTokenMiserStoragePrepared();
     }
-    if (this.restoredTokenMiserReplayThreads.has(threadId)) return Promise.resolve();
-    const pending = this.tokenMiserReplayRestorations.get(threadId);
+    const scopeKey = backend === "codex" ? threadId : `${backend}:${threadId}`;
+    if (this.restoredTokenMiserReplayThreads.has(scopeKey)) return Promise.resolve();
+    const pending = this.tokenMiserReplayRestorations.get(scopeKey);
     if (pending) return pending;
-    const restore = this.restoreTokenMiserReplayPages(store, threadId).then((complete) => {
+    const restore = this.restoreTokenMiserReplayPages(store, threadId, backend).then((complete) => {
       if (complete) {
-        this.restoredTokenMiserReplayThreads.add(threadId);
-        if (this.tokenMiserStoragePrepared) this.tokenMiserLiveCompactionBoundaries.delete(threadId);
+        this.restoredTokenMiserReplayThreads.add(scopeKey);
+        if (this.tokenMiserStoragePrepared) this.tokenMiserLiveCompactionBoundaries.delete(scopeKey);
       }
-    }).finally(() => { this.tokenMiserReplayRestorations.delete(threadId); });
-    this.tokenMiserReplayRestorations.set(threadId, restore);
+    }).finally(() => { this.tokenMiserReplayRestorations.delete(scopeKey); });
+    this.tokenMiserReplayRestorations.set(scopeKey, restore);
     return restore;
   }
 
-  private async restoreTokenMiserReplayPages(store: TokenMiserStore, threadId: string): Promise<boolean> {
+  private async restoreTokenMiserReplayPages(
+    store: TokenMiserStore,
+    threadId: string,
+    backend: AppServerBackendKind = "codex",
+  ): Promise<boolean> {
     // Live usage can continue from SQLite if legacy files cannot be imported.
     // A stream attempts the import once. Explicit accounting reads can retry.
     await (this.tokenMiserReplayStoragePreparation ??= this.runTokenMiserSideEffect(
       "prepareReplayStorage", () => this.prepareTokenMiserStorage(),
     ));
     const preparedAtStart = this.tokenMiserStoragePrepared;
-    // The request cursor belongs to this Codex session. Only the gate
+    // The request cursor belongs to this session. Only the gate
     // records survive a restart.
+    const scopeKey = backend === "codex" ? threadId : `${backend}:${threadId}`;
     let persistedBoundary: Promise<number> | undefined;
     for (const open of store.listOpenReplayPages(TOKEN_MISER_LEDGER_BATCH_SIZE, threadId)) {
       if (this.context.lifecycle.closed) return false;
       if (open.length > 0) {
         const usage = this.context.stores.usage;
-        const thread = { backend: "codex" as const, threadId };
+        const thread = { backend, threadId };
         persistedBoundary ??= (usage.readLatestThreadCompactionAt
           ? Promise.resolve(usage.readLatestThreadCompactionAt(thread))
           : Promise.resolve(usage.listThreadCompactions?.(thread)).then((compactions) => compactions?.at(-1)?.observedAt))
           .then((observedAt) => observedAt ?? -Infinity);
-        const compactedAt = Math.max(await persistedBoundary, this.tokenMiserLiveCompactionBoundaries.get(threadId) ?? -Infinity);
+        const compactedAt = Math.max(await persistedBoundary, this.tokenMiserLiveCompactionBoundaries.get(scopeKey) ?? -Infinity);
         const objectIds: string[] = [];
         for (const entry of open) {
+          const entryBackend = (entry.backend ?? entry.captureBackend ?? "codex") as AppServerBackendKind;
+          if (entryBackend !== backend) continue;
           if (compactedAt > entry.createdAt) objectIds.push(entry.objectId);
-          else this.rememberActiveTokenMiserReplayEntry({ ...entry, replayTrackingVersion: 2 });
+          else this.rememberActiveTokenMiserReplayEntry({
+            objectId: entry.objectId,
+            threadId: entry.threadId,
+            createdAt: entry.createdAt,
+            backend: entryBackend,
+            ...(entry.captureBackend
+              ? { captureBackend: entry.captureBackend as AppServerBackendKind }
+              : {}),
+            replayTrackingVersion: 2,
+          });
         }
         if (objectIds.length > 0) {
           const restored = await store.restoreReplayTracking({
@@ -3323,36 +3420,71 @@ export class ThreadUsageLedger {
    */
   async resolveTokenMiserParentModel(
     threadId: string,
+    backend: AppServerBackendKind = "codex",
   ): Promise<TokenMiserDiagnosticContext | undefined> {
-    for (const record of this.managedReviewService.activeReviewSubAgentRecords.values()) {
-      if (
-        record.mode === "native"
-        && record.reviewThreadId === threadId
-        && record.model
-      ) {
-        return {
-          model: record.model,
-          reasoningEffort: record.reasoningEffort,
-          ...(record.serviceTier ? { serviceTier: record.serviceTier } : {}),
-        };
+    if (backend === "codex") {
+      for (const record of this.managedReviewService.activeReviewSubAgentRecords.values()) {
+        if (
+          record.mode === "native"
+          && record.reviewThreadId === threadId
+          && record.model
+        ) {
+          return {
+            model: record.model,
+            reasoningEffort: record.reasoningEffort,
+            ...(record.serviceTier ? { serviceTier: record.serviceTier } : {}),
+          };
+        }
       }
     }
     if (typeof this.context.stores.usage.readLatestThreadUsageModel !== "function") {
+      if (isAcpBackendId(backend)) {
+        const runtime = this.context.providers.acp.getSession(backend, threadId)?.acpRuntime;
+        const sessionModel = runtime?.currentModelId?.trim();
+        if (sessionModel) {
+          return {
+            model: sessionModel,
+            ...(runtime?.reasoningEffort ? { reasoningEffort: runtime.reasoningEffort } : {}),
+          };
+        }
+      }
       return undefined;
     }
-    return this.context.stores.usage.readLatestThreadUsageModel({
-      backend: "codex",
+    if (!isAcpBackendId(backend)) {
+      return this.context.stores.usage.readLatestThreadUsageModel({
+        backend,
+        threadId,
+      });
+    }
+    const latest = await this.context.stores.usage.readLatestThreadUsageModel({
+      backend,
       threadId,
     });
+    if (latest?.model) {
+      return latest;
+    }
+    const runtime = this.context.providers.acp.getSession(backend, threadId)?.acpRuntime;
+    const sessionModel = runtime?.currentModelId?.trim();
+    if (sessionModel) {
+      return {
+        model: sessionModel,
+        ...(runtime?.reasoningEffort ? { reasoningEffort: runtime.reasoningEffort } : {}),
+      };
+    }
+    return latest;
   }
 
   async recordTokenMiserParentModelRequest(
     event: AgentEvent,
   ): Promise<void> {
-    if (
-      event.backend !== "codex"
-      || event.notification.method !== "thread/tokenUsage/updated"
-    ) {
+    if (!supportsTokenMiserLedgerBackend(event.backend)) {
+      return;
+    }
+    if (isAcpBackendId(event.backend)) {
+      await this.recordAcpContextWindowParentModelRequest(event);
+      return;
+    }
+    if (event.notification.method !== "thread/tokenUsage/updated") {
       return;
     }
     const threadId = event.notification.params.threadId;
@@ -3372,7 +3504,7 @@ export class ThreadUsageLedger {
       this.logTokenMiserReplaySkip("no-cumulative-input", threadId);
       return;
     }
-    await this.restoreTokenMiserReplayForThread(threadId);
+    await this.restoreTokenMiserReplayForThread(threadId, event.backend);
     // One request boundary per thread, decided here.
     //
     // Each gate used to compare this cumulative high-water mark against its own
@@ -3381,6 +3513,10 @@ export class ThreadUsageLedger {
     // and below a newer one's, so the same event advanced some gates and not
     // others and their replay counts drifted apart. The thread has exactly one
     // request sequence, so it gets exactly one cursor.
+    const latest = requestUsage?.latestUsage;
+    const latestUncachedInputTokens = latest?.inputTokens !== undefined
+      ? Math.max(0, latest.inputTokens - (latest.cachedInputTokens ?? 0))
+      : undefined;
     const cursorKey = [event.backend, threadId].join(":");
     const priorCursor = this.liveTokenMiserRequestCursor.get(cursorKey);
     if (priorCursor !== undefined && cumulativeInputTokens <= priorCursor) {
@@ -3395,9 +3531,12 @@ export class ThreadUsageLedger {
         // their own monotonic request histories.
         this.tokenMiserRequestEpochByCursor.set(cursorKey, randomUUID());
         host.tokenMiserStore.recordParentRequestUsage({
+          backend: event.backend,
           threadId,
           cumulativeInputTokens,
-          cachedInputTokens: requestUsage?.latestUsage?.cachedInputTokens,
+          cachedInputTokens: latest?.cachedInputTokens,
+          uncachedInputTokens: latestUncachedInputTokens,
+          outputTokens: latest?.outputTokens,
           requestEpoch: this.tokenMiserRequestEpochByCursor.get(cursorKey)!,
         });
         this.logTokenMiserReplaySkip("session-reset", threadId);
@@ -3410,18 +3549,24 @@ export class ThreadUsageLedger {
     // Compaction stops replay tracking, but the originals stay retrievable
     // until the next turn. Their requesting rounds still need fresh usage.
     host.tokenMiserStore.recordParentRequestUsage({
+      backend: event.backend,
       threadId,
       cumulativeInputTokens,
-      cachedInputTokens: requestUsage?.latestUsage?.cachedInputTokens,
+      cachedInputTokens: latest?.cachedInputTokens,
+      uncachedInputTokens: latestUncachedInputTokens,
+      outputTokens: latest?.outputTokens,
       requestEpoch: this.tokenMiserRequestEpochByCursor.get(cursorKey)
         ?? this.tokenMiserRequestEpoch,
     });
     const entries = this.activeTokenMiserReplayEntries.get(threadId);
-    if (!entries || entries.size === 0) {
+    const matching = entries
+      ? [...entries.entries()].filter(([, entry]) => (entry.backend ?? entry.captureBackend ?? "codex") === event.backend)
+      : [];
+    if (matching.length === 0) {
       this.logTokenMiserReplaySkip("no-active-gates", threadId);
       return;
     }
-    const observed = [...entries.entries()];
+    const observed = matching;
     const request = {
       cumulativeInputTokens,
       requestEpoch: this.tokenMiserRequestEpochByCursor.get(cursorKey) ?? this.tokenMiserRequestEpoch,
@@ -3450,7 +3595,94 @@ export class ThreadUsageLedger {
       ),
     );
     await this.emitThreadToolAccountingUpdated({
-      backend: "codex",
+      backend: event.backend,
+      threadId,
+    });
+  }
+
+  /**
+   * ACP backends (such as Antigravity) report per-turn token totals only at
+   * turn end, but emit live mid-turn `thread/contextWindow/updated` (`usedTokens`)
+   * as each model step grows the active context window. Use monotonic increases
+   * in `usedTokens` as the thread's parent model request boundary for cached
+   * payload replay accounting, and treat sharp (>50%) drops as compaction /
+   * context resets that freeze older gates and rotate the epoch for new ones.
+   */
+  private async recordAcpContextWindowParentModelRequest(
+    event: AgentEvent,
+  ): Promise<void> {
+    if (
+      event.notification.method !== "thread/contextWindow/updated"
+      || event.federationTarget?.scope === "remote"
+    ) {
+      return;
+    }
+    const { source, threadId, usedTokens } = event.notification.params;
+    if (
+      source
+      || typeof threadId !== "string"
+      || !threadId
+      || typeof usedTokens !== "number"
+      || !Number.isFinite(usedTokens)
+      || usedTokens <= 0
+    ) {
+      return;
+    }
+    const host = this.host();
+    if (!host.tokenMiserStore) {
+      this.logTokenMiserReplaySkip("no-store", threadId);
+      return;
+    }
+    await this.restoreTokenMiserReplayForThread(threadId, event.backend);
+    const roundedTokens = Math.round(usedTokens);
+    const cursorKey = [event.backend, threadId].join(":");
+    const priorCursor = this.liveTokenMiserRequestCursor.get(cursorKey);
+    if (priorCursor !== undefined && roundedTokens <= priorCursor) {
+      if (roundedTokens * 2 < priorCursor) {
+        await this.stopTokenMiserReplayTrackingAtBoundary({
+          backend: event.backend,
+          observedAt: Date.now(),
+          threadId,
+        });
+        this.liveTokenMiserRequestCursor.set(cursorKey, roundedTokens);
+        this.tokenMiserRequestEpochByCursor.set(cursorKey, randomUUID());
+        this.logTokenMiserReplaySkip("acp-context-reset", threadId);
+        return;
+      }
+      this.logTokenMiserReplaySkip("no-advance", threadId);
+      return;
+    }
+    this.liveTokenMiserRequestCursor.set(cursorKey, roundedTokens);
+    const entries = this.activeTokenMiserReplayEntries.get(threadId);
+    const observed = entries
+      ? [...entries.entries()].filter(([, entry]) => (entry.backend ?? entry.captureBackend ?? "codex") === event.backend)
+      : [];
+    if (observed.length === 0) {
+      this.logTokenMiserReplaySkip("no-active-gates", threadId);
+      return;
+    }
+    const request = {
+      cumulativeInputTokens: roundedTokens,
+      requestEpoch: this.tokenMiserRequestEpochByCursor.get(cursorKey) ?? this.tokenMiserRequestEpoch,
+    };
+    const pages = [];
+    for (let start = 0; start < observed.length; start += TOKEN_MISER_LEDGER_BATCH_SIZE) {
+      const ids = observed.slice(start, start + TOKEN_MISER_LEDGER_BATCH_SIZE).map(([id]) => id);
+      pages.push(host.tokenMiserStore.recordParentModelRequests(request, ids, isDevelopment
+        ? (index, before) => { observed[start + index] = [ids[index]!, before]; }
+        : undefined));
+    }
+    const updated = (await Promise.all(pages)).flat();
+    if (!updated.some(Boolean)) {
+      return;
+    }
+    await this.publishLiveTokenMiserReplayEntries(
+      updated.filter(
+        (entry): entry is TokenMiserObjectMetadata => entry !== undefined,
+      ),
+    );
+    await this.emitThreadToolAccountingUpdated({
+      backend: event.backend,
       threadId,
     });
   }
@@ -3739,30 +3971,38 @@ export class ThreadUsageLedger {
     observedAt: number;
     threadId: string;
   }): Promise<void> {
-    if (params.backend !== "codex" || !this.host().tokenMiserStore) {
+    if (!supportsTokenMiserLedgerBackend(params.backend) || !this.host().tokenMiserStore) {
       return;
     }
-    const needsRestore = !this.restoredTokenMiserReplayThreads.has(params.threadId);
+    const scopeKey = params.backend === "codex"
+      ? params.threadId
+      : `${params.backend}:${params.threadId}`;
+    const needsRestore = !this.restoredTokenMiserReplayThreads.has(scopeKey);
     // Retain the observed boundary while legacy gates may still be imported.
     // The marker write can fail even after the SQLite gates were restored.
     if (needsRestore || !this.tokenMiserStoragePrepared) {
-      const previous = this.tokenMiserLiveCompactionBoundaries.get(params.threadId) ?? -Infinity;
-      this.tokenMiserLiveCompactionBoundaries.set(params.threadId, Math.max(previous, params.observedAt));
+      const previous = this.tokenMiserLiveCompactionBoundaries.get(scopeKey) ?? -Infinity;
+      this.tokenMiserLiveCompactionBoundaries.set(scopeKey, Math.max(previous, params.observedAt));
     }
     const entries = this.activeTokenMiserReplayEntries.get(params.threadId) ?? [];
     const stopped = await Promise.all(
-      [...entries].filter(([, entry]) => entry.createdAt <= params.observedAt).map(([objectId]) =>
-        this.host().tokenMiserStore!.stopReplayTracking({ objectId, stoppedAt: params.observedAt })
-      ),
+      [...entries]
+        .filter(([, entry]) => (
+          (entry.backend ?? entry.captureBackend ?? "codex") === params.backend
+          && entry.createdAt <= params.observedAt
+        ))
+        .map(([objectId]) =>
+          this.host().tokenMiserStore!.stopReplayTracking({ objectId, stoppedAt: params.observedAt })
+        ),
     );
     // A restore already in flight will see this boundary on its next
     // continuation. A cold thread can apply it without pricing its history.
-    if (needsRestore && !this.tokenMiserReplayRestorations.has(params.threadId)) {
+    if (needsRestore && !this.tokenMiserReplayRestorations.has(scopeKey)) {
       await this.runTokenMiserSideEffect("restoreReplayAtCompaction", () =>
-        this.restoreTokenMiserReplayForThread(params.threadId));
+        this.restoreTokenMiserReplayForThread(params.threadId, params.backend));
     }
     if (stopped.some(Boolean)) {
-      await this.emitThreadToolAccountingUpdated({ backend: "codex", threadId: params.threadId });
+      await this.emitThreadToolAccountingUpdated({ backend: params.backend, threadId: params.threadId });
     }
   }
 
@@ -3811,7 +4051,9 @@ export class ThreadUsageLedger {
     const indexes: TokenMiserLedgerIndexes = {
       pricing: indexTokenMiserPricingLines([
         ...pricing.lines,
-        ...(this.liveTokenMiserUsageLines.get(params.threadId)?.values() ?? []),
+        ...(this.liveTokenMiserUsageLines.get(
+          this.liveTokenMiserScopeKey(params.threadId, params.backend),
+        )?.values() ?? []),
       ]),
       replays: params.replays,
     };
@@ -3832,7 +4074,8 @@ export class ThreadUsageLedger {
 
     for (const entry of entries) {
       if (entry.captureBackend) {
-        const cost = priceBoundedCommandDelivery(entry, indexes.pricing.parentUsageLine(entry.threadId, entry.turnId));
+        const parentLine = indexes.pricing.parentUsageLine(entry.threadId, entry.turnId);
+        const cost = priceBoundedCommandDelivery(entry, parentLine);
         if (!cost) return null;
         withoutGateCostMicros += cost.baseline;
         revealedCostMicros += cost.delivered;
@@ -3965,7 +4208,7 @@ export class ThreadUsageLedger {
         updatedAt: entry.createdAt,
         ownerRuntimeInstanceId: this.host().runtimeInstanceId,
         ownerRegistrySessionId: this.host().registrySessionId,
-        backend: "codex",
+        backend: tokenMiserMetadataBackend(entry),
         agentName: "Token Miser",
         ...(entry.helperUsage?.model
           ? { preferredModel: entry.helperUsage.model }
@@ -4025,27 +4268,29 @@ export class ThreadUsageLedger {
     if (this.context.lifecycle.closed) {
       return;
     }
+    const entryBackend = tokenMiserMetadataBackend(entry);
     const usageStore = this.context.stores.usage;
     const monitorId = tokenMiserMonitorId(entry);
     const storedLines = usageStore.readTokenMiserGatePricingLines
-      ? await usageStore.readTokenMiserGatePricingLines({ backend: "codex", threadId: entry.threadId, sourceItemIds: [monitorId], turnIds: [entry.turnId] })
-      : (await usageStore.readThreadPricing?.({ backend: "codex", threadId: entry.threadId }))?.lines ?? [];
+      ? await usageStore.readTokenMiserGatePricingLines({ backend: entryBackend, threadId: entry.threadId, sourceItemIds: [monitorId], turnIds: [entry.turnId] })
+      : (await usageStore.readThreadPricing?.({ backend: entryBackend, threadId: entry.threadId }))?.lines ?? [];
     // Invocations only reconstruct replays for gates that predate observed
     // replay tracking. A v2 gate never reads them, so skip the full read.
     const toolAccounting =
       entry.replayTrackingVersion !== 2
       && typeof this.context.stores.toolAccounting.readThreadToolAccounting === "function"
         ? await this.context.stores.toolAccounting.readThreadToolAccounting({
-            backend: "codex",
+            backend: entryBackend,
             includeAllInvocations: true,
             threadId: entry.threadId,
           })
         : undefined;
     const linesById = new Map(storedLines.map((line) => [line.usageLineId, line]));
     for (const { backend, line } of this.pendingLiveThreadUsageLines.values()) {
-      if (backend === "codex" && (line.parentThreadId ?? line.threadId) === entry.threadId) linesById.set(line.usageLineId, line);
+      if (backend === entryBackend && (line.parentThreadId ?? line.threadId) === entry.threadId) linesById.set(line.usageLineId, line);
     }
-    const live = this.liveTokenMiserUsageLines.get(entry.threadId);
+    const scopeKey = this.liveTokenMiserScopeKey(entry.threadId, entryBackend);
+    const live = this.liveTokenMiserUsageLines.get(scopeKey);
     for (const id of linesById.keys()) {
       const replacement = live?.get(id);
       if (replacement) linesById.set(id, replacement);
@@ -4071,7 +4316,7 @@ export class ThreadUsageLedger {
       logUnpricedThreadUsageLine(artifact.gateUsageLine);
       if (typeof this.context.stores.usage.upsertThreadUsageLines === "function") {
         this.bufferLiveThreadUsageLine({
-          backend: "codex",
+          backend: entryBackend,
           line: artifact.gateUsageLine,
           observationSequence: ++this.liveThreadUsageObservationSequence,
         });
@@ -4081,25 +4326,25 @@ export class ThreadUsageLedger {
         });
       }
     }
-    const liveSubAgents = this.liveTokenMiserSubAgents.get(entry.threadId)
+    const liveSubAgents = this.liveTokenMiserSubAgents.get(scopeKey)
       ?? new LivePricingMap<ThreadSubAgentSummary>();
     liveSubAgents.set(artifact.subAgent.monitorId, artifact.subAgent);
-    this.liveTokenMiserSubAgents.set(entry.threadId, liveSubAgents);
+    this.liveTokenMiserSubAgents.set(scopeKey, liveSubAgents);
     if (artifact.gateUsageLine) {
-      const liveUsageLines = this.liveTokenMiserUsageLines.get(entry.threadId)
+      const liveUsageLines = this.liveTokenMiserUsageLines.get(scopeKey)
         ?? new LiveGatePricingLines();
       liveUsageLines.set(
         artifact.gateUsageLine.usageLineId,
         artifact.gateUsageLine,
       );
-      this.liveTokenMiserUsageLines.set(entry.threadId, liveUsageLines);
+      this.liveTokenMiserUsageLines.set(scopeKey, liveUsageLines);
     }
     // An invalidation, like every other card change: each listener refetches
     // the page it shows, and the event is stripped to its thread id before
     // the renderer or a peer sees it, so a card array here would be read in
     // full and then dropped.
     await this.context.emit({
-      backend: "codex",
+      backend: entryBackend,
       notification: {
         method: "thread/subAgents/updated",
         params: {
@@ -4109,7 +4354,7 @@ export class ThreadUsageLedger {
       },
     });
     await this.emitThreadPricingUpdated({
-      backend: "codex",
+      backend: entryBackend,
       threadId: entry.threadId,
     });
   }
@@ -4130,9 +4375,11 @@ export class ThreadUsageLedger {
       return;
     }
     const threadId = first.threadId;
-    const liveSubAgents = this.liveTokenMiserSubAgents.get(threadId)
+    const entryBackend = tokenMiserMetadataBackend(first);
+    const scopeKey = this.liveTokenMiserScopeKey(threadId, entryBackend);
+    const liveSubAgents = this.liveTokenMiserSubAgents.get(scopeKey)
       ?? new LivePricingMap<ThreadSubAgentSummary>();
-    const liveUsageLines = this.liveTokenMiserUsageLines.get(threadId)
+    const liveUsageLines = this.liveTokenMiserUsageLines.get(scopeKey)
       ?? new LiveGatePricingLines();
     const indexes: TokenMiserLedgerIndexes = {
       pricing: liveUsageLines instanceof LivePricingLines ? {
@@ -4143,7 +4390,7 @@ export class ThreadUsageLedger {
       replays: indexTokenMiserCachedReplays([]),
     };
     for (const entry of entries) {
-      if (entry.threadId !== threadId) {
+      if (entry.threadId !== threadId || tokenMiserMetadataBackend(entry) !== entryBackend) {
         continue;
       }
       const artifact = this.buildTokenMiserLedgerArtifact({ entry, indexes });
@@ -4156,10 +4403,10 @@ export class ThreadUsageLedger {
         indexes.pricing.appendGateUsageLine(artifact.gateUsageLine);
       }
     }
-    this.liveTokenMiserSubAgents.set(threadId, liveSubAgents);
-    this.liveTokenMiserUsageLines.set(threadId, liveUsageLines);
+    this.liveTokenMiserSubAgents.set(scopeKey, liveSubAgents);
+    this.liveTokenMiserUsageLines.set(scopeKey, liveUsageLines);
     await this.context.emit({
-      backend: "codex",
+      backend: entryBackend,
       notification: {
         method: "thread/subAgents/updated",
         params: {
@@ -4173,10 +4420,12 @@ export class ThreadUsageLedger {
   private clearLiveTokenMiserLedgerEntries(
     threadId: string,
     entries: readonly TokenMiserObjectMetadata[],
+    backend: AppServerBackendKind = "codex",
   ): boolean {
     if (entries.length === 0) return false;
-    const liveSubAgents = this.liveTokenMiserSubAgents.get(threadId);
-    const liveUsageLines = this.liveTokenMiserUsageLines.get(threadId);
+    const scopeKey = this.liveTokenMiserScopeKey(threadId, backend);
+    const liveSubAgents = this.liveTokenMiserSubAgents.get(scopeKey);
+    const liveUsageLines = this.liveTokenMiserUsageLines.get(scopeKey);
     const monitorIds = new Set(entries.map(tokenMiserMonitorId));
     let changed = false;
     for (const monitorId of monitorIds) {
@@ -4190,26 +4439,31 @@ export class ThreadUsageLedger {
       }
     }
     if (liveSubAgents?.size === 0) {
-      this.liveTokenMiserSubAgents.delete(threadId);
+      this.liveTokenMiserSubAgents.delete(scopeKey);
     }
     if (liveUsageLines?.size === 0) {
-      this.liveTokenMiserUsageLines.delete(threadId);
+      this.liveTokenMiserUsageLines.delete(scopeKey);
     }
     return changed;
   }
 
   async flushPendingTokenMiserLedger(params: {
+    backend?: AppServerBackendKind;
     publishPricing?: boolean;
     threadId: string;
   }): Promise<boolean> {
     const metadata = Array.from(this.pendingTokenMiserInterceptions.values())
       .filter((entry) =>
-        entry.threadId === params.threadId,
+        entry.threadId === params.threadId
+        && (params.backend === undefined || tokenMiserMetadataBackend(entry) === params.backend),
       );
     const changed = await this.persistTokenMiserLedgerEntries(metadata, {
       publishPricing: params.publishPricing,
     });
-    return changed.includes(params.threadId);
+    return changed.some((item) =>
+      item.threadId === params.threadId
+      && (params.backend === undefined || item.backend === params.backend),
+    );
   }
 
   /**
@@ -4220,7 +4474,7 @@ export class ThreadUsageLedger {
   private persistTokenMiserLedgerEntries(
     metadata: readonly TokenMiserObjectMetadata[],
     options: TokenMiserLedgerWriteOptions = {},
-  ): Promise<string[]> {
+  ): Promise<Array<{ backend: AppServerBackendKind; threadId: string }>> {
     // Pacing lets later flushes arrive before an earlier batch writes. Keep
     // their database writes in call order, independently of the live publish
     // chain. A failed batch rejects its caller without blocking the next one.
@@ -4234,34 +4488,36 @@ export class ThreadUsageLedger {
   private async writeTokenMiserLedgerEntries(
     metadata: readonly TokenMiserObjectMetadata[],
     options: TokenMiserLedgerWriteOptions,
-  ): Promise<string[]> {
+  ): Promise<Array<{ backend: AppServerBackendKind; threadId: string }>> {
     // Finalized helper usage joins the same one-second bulk-write window as
     // parent usage. Drain that window before terminal reconciliation so the
     // stable helper line is found instead of inserted a second time.
     // A historical read can arrive mid-turn. Leave that window alone and
     // let the live owner settle its own gates at the terminal boundary.
     if (!options.historical) await this.flushLiveThreadUsageLines();
-    const byThread = new Map<string, TokenMiserObjectMetadata[]>();
+    const byThread = new Map<string, { backend: AppServerBackendKind; threadId: string; entries: TokenMiserObjectMetadata[] }>();
     for (const entry of metadata) {
       if (entry.captureBackend) continue;
       if (options.historical && this.pendingTokenMiserInterceptions.has(entry.objectId)) continue;
       if (options.chargesOnly && !entry.helperUsage?.tokenUsage) continue;
-      const entries = byThread.get(entry.threadId) ?? [];
-      entries.push(entry);
-      byThread.set(entry.threadId, entries);
+      const backend = tokenMiserMetadataBackend(entry);
+      const key = JSON.stringify([backend, entry.threadId]);
+      const group = byThread.get(key) ?? { backend, threadId: entry.threadId, entries: [] };
+      group.entries.push(entry);
+      byThread.set(key, group);
     }
 
-    const pricingChanged: string[] = [];
-    for (const [threadId, entries] of byThread) {
+    const pricingChanged: Array<{ backend: AppServerBackendKind; threadId: string }> = [];
+    for (const { backend, threadId, entries } of byThread.values()) {
       const usage = this.context.stores.usage;
       const fallbackPricing = !usage.readTokenMiserGatePricingLines
-        ? (await usage.readThreadPricing?.({ backend: "codex", threadId }))?.lines
+        ? (await usage.readThreadPricing?.({ backend, threadId }))?.lines
         : undefined;
       const toolAccounting = this.context.stores.toolAccounting;
       const fallbackReplays = !options.chargesOnly && !toolAccounting.readTokenMiserLegacyReplayCounts
         && entries.some((entry) => entry.replayTrackingVersion !== 2)
         ? indexTokenMiserCachedReplays((await toolAccounting.readThreadToolAccounting?.({
-            backend: "codex", includeAllInvocations: true, threadId,
+            backend, includeAllInvocations: true, threadId,
           }))?.invocations ?? [])
         : undefined;
       const subAgents: ThreadSubAgentSummary[] = [];
@@ -4275,12 +4531,12 @@ export class ThreadUsageLedger {
         const batch = entries.slice(offset, offset + TOKEN_MISER_LEDGER_BATCH_SIZE);
         const monitorIds = batch.map(tokenMiserMonitorId);
         const pricingLines = fallbackPricing ?? await usage.readTokenMiserGatePricingLines?.({
-          backend: "codex", threadId, sourceItemIds: monitorIds,
+          backend, threadId, sourceItemIds: monitorIds,
           turnIds: options.chargesOnly ? [] : [...new Set(batch.map((entry) => entry.turnId))],
         }) ?? [];
         const legacyGates = options.chargesOnly ? [] : batch.filter((entry) => entry.replayTrackingVersion !== 2);
         const counts = legacyGates.length > 0
-          ? await toolAccounting.readTokenMiserLegacyReplayCounts?.({ backend: "codex", threadId, gates: legacyGates })
+          ? await toolAccounting.readTokenMiserLegacyReplayCounts?.({ backend, threadId, gates: legacyGates })
           : undefined;
         const indexes: TokenMiserLedgerIndexes = {
           pricing: indexTokenMiserPricingLines(pricingLines),
@@ -4296,7 +4552,7 @@ export class ThreadUsageLedger {
         // after a peer write, deletion, or rolled-back transaction.
         const existingSubAgents = new Map((
           (options.chargesOnly ? [] : await this.context.stores.subAgents.getThreadSubAgents({
-            backend: "codex", threadId, monitorIds,
+            backend, threadId, monitorIds,
           }))
         ).map((card) => [card.monitorId, card]));
         for (const entry of batch) {
@@ -4339,7 +4595,7 @@ export class ThreadUsageLedger {
       if (subAgents.length > 0) {
         if (typeof this.context.stores.subAgents.upsertThreadSubAgents === "function") {
           const changedGates = await this.context.stores.subAgents.upsertThreadSubAgents({
-            backend: "codex",
+            backend,
             threadId,
             subAgents,
             ...(expectedGateMetadata ? { expectedGateMetadata } : {}),
@@ -4348,7 +4604,7 @@ export class ThreadUsageLedger {
         } else {
           for (const subAgent of subAgents) {
             await this.context.stores.subAgents.upsertThreadSubAgent({
-              backend: "codex",
+              backend,
               threadId,
               subAgent,
             });
@@ -4374,13 +4630,14 @@ export class ThreadUsageLedger {
       const clearedLive = this.clearLiveTokenMiserLedgerEntries(
         threadId,
         settledEntries,
+        backend,
       );
       for (const entry of settledEntries) {
         this.pendingTokenMiserInterceptions.delete(entry.objectId);
       }
       if (subAgents.length > 0 || clearedLive) {
         await this.context.emit({
-          backend: "codex",
+          backend,
           notification: {
             method: "thread/subAgents/updated",
             params: {
@@ -4391,10 +4648,10 @@ export class ThreadUsageLedger {
         });
       }
       if (usageLines.length > 0 || clearedLive) {
-        pricingChanged.push(threadId);
+        pricingChanged.push({ backend, threadId });
         if (options.publishPricing !== false) {
           await this.emitThreadPricingUpdated({
-            backend: "codex",
+            backend,
             threadId,
           });
         }

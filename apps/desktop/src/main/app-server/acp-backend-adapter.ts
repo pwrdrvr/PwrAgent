@@ -141,7 +141,10 @@ import {
   readAcpContentText,
   type AcpReplayKit,
 } from "../acp/acp-session-normalizer";
-import { AcpStdioJsonRpcTransport } from "../acp/acp-stdio-transport";
+import {
+  AcpStdioJsonRpcTransport,
+  type AntigravityTokenMiserHookConfig,
+} from "../acp/acp-stdio-transport";
 import {
   runAcpEphemeralPrompt,
   type AcpEphemeralPromptRequest,
@@ -479,6 +482,7 @@ export type AcpBackendAdapterOptions = {
   readAntigravityUsage?: typeof readAntigravityUsage;
   antigravityUsageRoot?: string;
   resolveAntigravityUsageAccountKey?: () => string | undefined;
+  antigravityTokenMiserHook?: AntigravityTokenMiserHookConfig;
   /**
    * Required so no caller can silently inherit machine-wide discovery.
    * Production passes `createLocalAcpAgentDiscovery(...)`; tests pass a stub.
@@ -2090,6 +2094,18 @@ export class AcpBackendAdapter {
     if (!session) return undefined;
     const executionMode = acpSessionExecutionMode(session);
     return executionMode === session.executionMode ? session : { ...session, executionMode };
+  }
+
+  resolveSessionIdForProtocolSessionId(
+    backendId: AcpBackendId,
+    protocolSessionId: string,
+  ): string {
+    if (this.acpSessionStore?.getSession(backendId, protocolSessionId)) {
+      return protocolSessionId;
+    }
+    const sessions = this.acpSessionStore?.listSessions?.(backendId) ?? [];
+    const match = sessions.find((session) => session.agentSessionId === protocolSessionId);
+    return match?.sessionId ?? protocolSessionId;
   }
 
   deleteStoredSession(backendId: AcpBackendId, sessionId: string): void {
@@ -4126,6 +4142,9 @@ export class AcpBackendAdapter {
         this.createAcpTransport?.(agent) ??
         new AcpStdioJsonRpcTransport({
           launchDescriptor: agent.launchDescriptor,
+          ...(antigravity && this.options.antigravityTokenMiserHook
+            ? { antigravityTokenMiserHook: this.options.antigravityTokenMiserHook }
+            : {}),
           observer: createCompositeJsonRpcObserver([
             acpCapture?.observer,
             createProtocolLogObserverFromEnv({

@@ -2,6 +2,8 @@ export type TokenMiserObjectRecord = {
   objectId: string;
   threadId: string;
   createdAt: number;
+  backend?: string;
+  captureBackend?: string;
 };
 
 export type TokenMiserObservationRecord = {
