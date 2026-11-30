@@ -5841,9 +5841,13 @@ export function initializeMcpConnectionGatewayService(): McpConnectionGatewaySer
   return mcpConnectionGatewayService;
 }
 
-export async function resetMcpConnectionGatewayServiceForTests(): Promise<void> {
+export async function disposeMcpConnectionGatewayService(): Promise<void> {
   await mcpConnectionGatewayService?.close();
   mcpConnectionGatewayService = undefined;
+}
+
+export async function resetMcpConnectionGatewayServiceForTests(): Promise<void> {
+  await disposeMcpConnectionGatewayService();
 }
 
 export function getMcpConnectionGatewayService(): McpConnectionGatewayService {

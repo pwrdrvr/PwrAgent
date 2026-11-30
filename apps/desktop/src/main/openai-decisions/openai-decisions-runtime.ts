@@ -60,6 +60,11 @@ export async function flushOpenAIDecisionsUsage(): Promise<void> {
   await flushPendingUsage?.();
 }
 
+export function disposeOpenAIDecisionsRuntime(): void {
+  flushPendingUsage = undefined;
+  rail = undefined;
+}
+
 /**
  * Builds the decisions tool handler for this owner. The key is read from the
  * settings secret store on each invoke, inside the service, after local

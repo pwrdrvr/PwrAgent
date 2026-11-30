@@ -2,6 +2,7 @@ import type { DesktopApi } from "../../../lib/desktop-api";
 
 export type ProfileHandoffApi = Pick<
   DesktopApi,
+  | "activateGraduatedBootstrapProfile"
   | "openPwrAgentProfile"
   | "waitForProfileAlive"
   | "quitApp"
@@ -16,26 +17,28 @@ export type ProfileHandoffOutcome =
   /** Bootstrap only: the new window never reported ready, so the bootstrap
    *  window stays as the operator's fallback. */
   | { kind: "kept-bootstrap"; reason: "not-alive" | "alive-check-failed" }
-  /** Bootstrap only: the new window is up and the bootstrap one quit. */
+  /** Bootstrap only: graduated in-process, or handed off to a ready replacement. */
   | { kind: "handed-off" }
-  /** Bootstrap in dev: a second instance can't attach to the Vite server,
-   *  so the profile is ready for the next launch and this one quits. */
+  /** Bootstrap in dev without in-process graduation: a second instance can't
+   *  attach to the Vite server, so the profile is ready for the next launch
+   *  and this one quits. */
   | { kind: "dev-quit" };
 
-/** How long the new instance has to write its runtime heartbeat marker. */
+/** How long a cross-process replacement has to publish its renderer-ready marker. */
 export const PROFILE_ALIVE_TIMEOUT_MS = 10_000;
-/** Time for the new renderer to paint after its heartbeat appears. */
-export const POST_ALIVE_GRACE_MS = 2_000;
 
 /**
- * Open a just-created profile, with the relaunch handoff first-run setup
- * uses.
+ * Open a just-created profile, with the bootstrap graduation handoff first-run
+ * setup uses.
  *
- * In bootstrap mode the current instance is a throwaway: it releases its
- * messaging adapters (a Telegram long poll or Discord gateway can't be held
- * by two processes), opens the new profile, waits for its heartbeat, and
- * only then quits. If the new instance never reports ready, the bootstrap
- * window stays, so the operator is never left with no window at all.
+ * In bootstrap mode the current instance prefers in-process graduation: it
+ * tears down `.bootstrap/`, starts the newly created profile in the same
+ * Electron process, and reloads the window directly into it (zero process
+ * relaunch, works in `pnpm dev` without killing Vite). If another live
+ * instance already owns the profile, it focuses that instance and quits
+ * bootstrap immediately. When in-process graduation is unavailable, it falls
+ * back to spawning the target profile and waiting on its renderer-ready
+ * heartbeat marker before quitting bootstrap.
  *
  * In an active profile, which is where Settings runs, the operator's own
  * window stays open and keeps its messaging adapters. A new profile has
@@ -46,16 +49,42 @@ export async function openCreatedProfile(params: {
   profile: string;
   bootMode: "bootstrap" | "active-profile" | undefined;
   isDev: boolean;
-  sleep?: (ms: number) => Promise<void>;
   warn?: (message: string, detail?: unknown) => void;
 }): Promise<ProfileHandoffOutcome> {
   const { api, profile } = params;
-  const sleep = params.sleep
-    ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const warn = params.warn
     ?? ((message: string, detail?: unknown) => console.warn(message, detail));
+  let bootstrap = params.bootMode === "bootstrap";
+
+  if (bootstrap && api?.activateGraduatedBootstrapProfile) {
+    try {
+      const activated = await api.activateGraduatedBootstrapProfile({ profile });
+      if (activated.status === "activated") {
+        return { kind: "handed-off" };
+      }
+      if (activated.status === "focused-existing") {
+        if (api.quitApp) {
+          try {
+            await api.quitApp();
+          } catch (caught) {
+            warn("Guided setup: quitApp after focusing existing profile failed", caught);
+          }
+        }
+        return { kind: "handed-off" };
+      }
+      if (activated.status === "not-bootstrap-mode") {
+        // Main authoritatively reported this instance is already running an
+        // active profile. Open the newly created profile in its own window
+        // without shutting down messaging or quitting the active profile.
+        bootstrap = false;
+      }
+    } catch (caught) {
+      warn(`Guided setup: in-process graduation for "${profile}" failed`, caught);
+      return { kind: "open-failed", error: caught };
+    }
+  }
+
   if (!api?.openPwrAgentProfile) return { kind: "unavailable" };
-  const bootstrap = params.bootMode === "bootstrap";
 
   if (bootstrap && api.shutdownMessagingRuntime) {
     try {
@@ -95,6 +124,7 @@ export async function openCreatedProfile(params: {
       const result = await api.waitForProfileAlive({
         profile,
         timeoutMs: PROFILE_ALIVE_TIMEOUT_MS,
+        waitForRendererReady: true,
       });
       if (!result.alive) {
         warn(
@@ -108,7 +138,6 @@ export async function openCreatedProfile(params: {
     }
   }
 
-  await sleep(POST_ALIVE_GRACE_MS);
   if (api.quitApp) {
     try {
       await api.quitApp();

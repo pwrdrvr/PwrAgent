@@ -26,7 +26,10 @@ import { openInMemoryStateDb } from "./sqlite-test-utils";
 import { measureSqliteWrites, SQLITE_WRITE_METRICS_ENV } from "../state/sqlite-write-metrics";
 import { NavigationWindowQueries } from "../../renderer/src/lib/navigation-window-queries";
 import { expectSqliteWriteBudget } from "./fixtures/sqlite-write-budget";
-import { getDesktopNavigationQueryPool } from "../app-server/navigation-query-pool";
+import {
+  getDesktopNavigationQueryPool,
+  resetDesktopNavigationQueryPool,
+} from "../app-server/navigation-query-pool";
 import { NavigationIndexReadPool } from "../app-server/navigation-index-read-pool";
 import type { ForgeCiClient } from "../pr-status/forge-ci-client";
 import * as projection from "@pwragent/owner-core/navigation-query-projection";
@@ -1010,4 +1013,46 @@ it("saves a proposed hands-off rule to the thread's project once, and reports th
   } finally {
     db.close();
   }
+});
+
+it("resolves the active NavigationQueryPool dynamically after resetDesktopNavigationQueryPool()", async () => {
+  const {
+    disposeDesktopAppServerService,
+    initializeDesktopAppServerService,
+  } = await import("../app-server/desktop-app-server-service");
+  const preResetPool = getDesktopNavigationQueryPool();
+  resetDesktopNavigationQueryPool();
+  const postResetPool = getDesktopNavigationQueryPool();
+  expect(postResetPool).not.toBe(preResetPool);
+
+  disposeDesktopAppServerService();
+  const service = initializeDesktopAppServerService();
+  const readSpy = vi.spyOn(postResetPool, "read");
+  const loadPage = vi.fn(async () => ({
+    protocol: 2 as const,
+    queryKey: "lens:inbox",
+    generation: "1",
+    ownerEpoch: "epoch-1",
+    countsRevision: "rev-1",
+    coverage: { state: "complete" as const },
+    counts: { total: 0, active: 0, unread: 0, review: 0 },
+    entries: [],
+  }));
+  vi.spyOn(
+    service as unknown as { readNavigationQueryPage: () => Promise<unknown> },
+    "readNavigationQueryPage",
+  ).mockImplementation(loadPage);
+
+  const req: NavigationQueryRequest = {
+    protocol: 2,
+    consumer: "main-sidebar",
+    query: { kind: "lens", lens: "inbox" },
+  };
+  await service.getNavigationQueryWirePage(req, "consumer-after-graduation");
+  expect(readSpy).toHaveBeenCalledTimes(1);
+
+  postResetPool.invalidateQueryOwner(undefined);
+  await service.getNavigationQueryWirePage(req, "consumer-after-graduation");
+  expect(loadPage).toHaveBeenCalledTimes(2);
+  postResetPool.release("consumer-after-graduation");
 });

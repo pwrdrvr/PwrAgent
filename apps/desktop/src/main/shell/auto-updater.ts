@@ -87,6 +87,7 @@ type HeldDownloadedUpdate = { selection: UpdateSelectionKey; version: string; re
 let heldDownloadedUpdate: HeldDownloadedUpdate | undefined;
 let stagedMacDownload: HeldDownloadedUpdate | undefined;
 let disposeFirstSquirrelNotice: (() => void) | undefined;
+let unsubscribeUpdateSelectionSettings: (() => void) | undefined;
 /**
  * The downloaded update a newer release is downloading over.
  *
@@ -2000,6 +2001,39 @@ export async function readAppUpdateReleaseVersions(): Promise<AppUpdateReleaseVe
   }
 }
 
+function subscribeAutoUpdaterConfigStore(): void {
+  unsubscribeUpdateSelectionSettings?.();
+  unsubscribeUpdateSelectionSettings = undefined;
+  try {
+    let previousSelection = currentUpdateSelectionKey();
+    unsubscribeUpdateSelectionSettings = getDesktopConfigStore().subscribe(["updates"], () => {
+      const selection = currentUpdateSelectionKey();
+      reconcileDownloadedUpdateEligibility(selection);
+      if (selection !== previousSelection) {
+        previousSelection = selection;
+        void checkChangedUpdateSelection();
+      }
+    });
+  } catch (err) {
+    log.warn("failed to subscribe to update-selection setting changes", {
+      message: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+/**
+ * Re-subscribe the updater's `updates` settings listener to the current
+ * `DesktopConfigStore` after in-process bootstrap graduation replaces the
+ * throwaway `.bootstrap/` config store with the graduated profile's store.
+ */
+export function rebindAutoUpdaterConfigStoreSubscription(): void {
+  if (!initialized || !productionUpdatesEnabled() || linuxManualUpdatesRequired()) {
+    return;
+  }
+  configureAutoUpdaterChannel();
+  subscribeAutoUpdaterConfigStore();
+}
+
 export function initAutoUpdater(): void {
   if (initialized) {
     return;
@@ -2032,21 +2066,7 @@ export function initAutoUpdater(): void {
   // explicit Restart action may prompt for authorization, never ordinary quit.
   autoUpdater.autoInstallOnAppQuit = process.platform !== "linux";
   configureAutoUpdaterChannel();
-  try {
-    let previousSelection = currentUpdateSelectionKey();
-    getDesktopConfigStore().subscribe(["updates"], () => {
-      const selection = currentUpdateSelectionKey();
-      reconcileDownloadedUpdateEligibility(selection);
-      if (selection !== previousSelection) {
-        previousSelection = selection;
-        void checkChangedUpdateSelection();
-      }
-    });
-  } catch (err) {
-    log.warn("failed to subscribe to update-selection setting changes", {
-      message: err instanceof Error ? err.message : String(err),
-    });
-  }
+  subscribeAutoUpdaterConfigStore();
 
   autoUpdater.on("checking-for-update", () => {
     log.info("checking-for-update");

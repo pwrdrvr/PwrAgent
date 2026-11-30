@@ -668,6 +668,8 @@ import type {
   OpenSlackAppSettingsResponse,
   SlackCreateAppRequest,
   SlackCreateAppResponse,
+  ActivateGraduatedBootstrapProfileRequest,
+  ActivateGraduatedBootstrapProfileResponse,
   DesktopBootInfo,
   GraduateDesktopBootstrapConfigToProfileRequest,
   GraduateDesktopBootstrapConfigToProfileResponse,
@@ -1126,6 +1128,13 @@ export type DesktopApi = Partial<NativeVoiceApi> & {
   graduateBootstrapConfigToProfile?: (
     request: GraduateDesktopBootstrapConfigToProfileRequest,
   ) => Promise<GraduateDesktopBootstrapConfigToProfileResponse>;
+  /** Transition the running bootstrap process in-place into the graduated
+   *  real profile (tearing down `.bootstrap/`, opening the profile's state and
+   *  services, and reloading the main window), avoiding a second Electron
+   *  process and keeping `pnpm dev` alive. */
+  activateGraduatedBootstrapProfile?: (
+    request: ActivateGraduatedBootstrapProfileRequest,
+  ) => Promise<ActivateGraduatedBootstrapProfileResponse>;
   /** Write secrets directly to a specific profile's keychain. The
    *  wizard uses this on Finish to graduate in-memory secret values
    *  (messaging tokens and related credentials) to the operator's chosen

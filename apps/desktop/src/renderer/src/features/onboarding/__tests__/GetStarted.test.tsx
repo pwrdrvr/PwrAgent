@@ -470,24 +470,65 @@ describe("Get started", () => {
     expect(desktopApi.quitApp).not.toHaveBeenCalled();
   });
 
-  it("leaves the page up while a bootstrap window that handed off quits", async () => {
+  it("graduates in-process on Start without spawning or quitting, including in dev mode", async () => {
+    vi.stubEnv("DEV", true);
+    const activateGraduatedBootstrapProfile = vi.fn(async () => ({
+      profile: "default",
+      status: "activated" as const,
+    }));
+    const desktopApi = api({
+      activateGraduatedBootstrapProfile,
+    } as Partial<DesktopApi>);
+    const { settings, onComplete } = renderGetStarted({ desktopApi });
+    fireEvent.click(await screen.findByRole("button", { name: "Start" }, { timeout: 2000 }));
+    await waitFor(() =>
+      expect(activateGraduatedBootstrapProfile).toHaveBeenCalledWith({ profile: "default" }),
+    );
+    expect(settings.writeConfig).toHaveBeenCalledWith({ general: { codexProfileModel: "shared" } });
+    expect(desktopApi.createPwrAgentProfile).toHaveBeenCalledWith({ profile: "default", seedOnboardingCompleted: true });
+    expect(desktopApi.graduateBootstrapConfigToProfile).toHaveBeenCalledWith({ targetProfile: "default" });
+    expect(desktopApi.openPwrAgentProfile).not.toHaveBeenCalled();
+    expect(desktopApi.quitApp).not.toHaveBeenCalled();
+    expect(onComplete).not.toHaveBeenCalled();
+  });
+
+  it("quits immediately when in-process graduation focuses an already-open profile instance", async () => {
+    const activateGraduatedBootstrapProfile = vi.fn(async () => ({
+      profile: "default",
+      status: "focused-existing" as const,
+    }));
+    const desktopApi = api({
+      activateGraduatedBootstrapProfile,
+    } as Partial<DesktopApi>);
+    const { onComplete } = renderGetStarted({ desktopApi });
+    fireEvent.click(await screen.findByRole("button", { name: "Start" }, { timeout: 2000 }));
+    await waitFor(() => expect(desktopApi.quitApp).toHaveBeenCalledOnce());
+    expect(desktopApi.openPwrAgentProfile).not.toHaveBeenCalled();
+    expect(onComplete).not.toHaveBeenCalled();
+  });
+
+  it("leaves the page up and quits immediately once a fallback replacement reports renderer-ready", async () => {
     vi.stubEnv("DEV", false);
-    vi.useFakeTimers({ shouldAdvanceTime: true });
-    try {
-      const desktopApi = api({
-        waitForProfileAlive: vi.fn(async () => ({ profile: "default", alive: true, waitedMs: 5 })),
-      } as Partial<DesktopApi>);
-      const { onComplete } = renderGetStarted({ desktopApi });
-      await screen.findByRole("button", { name: "Check again" });
-      fireEvent.click(screen.getByRole("button", { name: "Start" }));
-      await waitFor(() => expect(desktopApi.waitForProfileAlive).toHaveBeenCalled());
-      // The grace period for the new window to paint.
-      await act(async () => { await vi.advanceTimersByTimeAsync(2_000); });
-      await waitFor(() => expect(desktopApi.quitApp).toHaveBeenCalledOnce());
-      expect(onComplete).not.toHaveBeenCalled();
-    } finally {
-      vi.useRealTimers();
-    }
+    const desktopApi = api({
+      waitForProfileAlive: vi.fn(async () => ({
+        profile: "default",
+        alive: true,
+        rendererReady: true,
+        waitedMs: 5,
+      })),
+    } as Partial<DesktopApi>);
+    const { onComplete } = renderGetStarted({ desktopApi });
+    await screen.findByRole("button", { name: "Check again" });
+    fireEvent.click(screen.getByRole("button", { name: "Start" }));
+    await waitFor(() =>
+      expect(desktopApi.waitForProfileAlive).toHaveBeenCalledWith({
+        profile: "default",
+        timeoutMs: 10_000,
+        waitForRendererReady: true,
+      }),
+    );
+    await waitFor(() => expect(desktopApi.quitApp).toHaveBeenCalledOnce());
+    expect(onComplete).not.toHaveBeenCalled();
   });
 
   it("confirms a profile the launch named, then gives it its own Codex login by default", async () => {

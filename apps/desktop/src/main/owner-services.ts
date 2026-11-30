@@ -46,21 +46,22 @@ import { initializeDesktopAutomationService, prepareDesktopAutomationShutdown, d
 import { initializeScheduledThreadActionService } from "./scheduled-actions/scheduled-thread-action-service";
 import { createRegistryAutoCompactionMonitor } from "./app-server/thread-auto-compaction-monitor";
 import type { ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
-import { getThreadTodoService, setThreadTodoHandsOffRuleWriter } from "./thread-todos/thread-todo-runtime";
+import { disposeThreadTodoService, getThreadTodoService, setThreadTodoHandsOffRuleWriter } from "./thread-todos/thread-todo-runtime";
 import { subscribeManagedRuntimeProgress } from "./managed-runtime-progress";
 import { setInboundPreviewSink } from "./messaging/inbound-preview-bus";
 import { setFederationMessagingPlatformStatusReader } from "./federation/federation-runtime";
 import type { DesktopMessagingRuntime } from "./messaging/messaging-runtime";
 import { createShutdownBarrier } from "./shutdown-barrier";
 import { disposeDesktopSettingsService, closeDesktopSettingsCommandDiscovery } from "./settings/desktop-settings-singleton";
+import { resetSharedCommandDiscovery } from "./settings/command-discovery";
 import { disposeDesktopMessagingRuntime } from "./messaging/messaging-runtime";
 import { disposeDesktopFederationRuntime, getExistingDesktopFederationRuntime } from "./federation/federation-runtime";
-import { getExistingRuntimeMessagingLeaseCoordinator } from "./runtime-messaging-lease";
-import { getExistingRuntimeFederationLeaseCoordinator } from "./runtime-federation-lease";
-import { getExistingRuntimeLeaseManager } from "./runtime-lease-manager";
+import { disposeRuntimeMessagingLeaseCoordinator, getExistingRuntimeMessagingLeaseCoordinator } from "./runtime-messaging-lease";
+import { disposeRuntimeFederationLeaseCoordinator, getExistingRuntimeFederationLeaseCoordinator } from "./runtime-federation-lease";
+import { disposeRuntimeLeaseManager, getExistingRuntimeLeaseManager } from "./runtime-lease-manager";
 import { stopAllCodexEnvironmentDetachedCommands } from "./app-server/codex-environment-runtime";
 import { disposeScheduledThreadActionService } from "./scheduled-actions/scheduled-thread-action-service";
-import { stopProfileRuntimeHeartbeatRefresh } from "./storage/desktop-state-lifecycle";
+import { disposeAppState, stopProfileRuntimeHeartbeatRefresh } from "./storage/desktop-state-lifecycle";
 import type { AppServerThreadMessageOrigin } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   DesktopProviderModelDefaults,
@@ -70,7 +71,7 @@ import { type OwnerHostServices, getOwnerHostServices, rendererSubscribers } fro
 import { initializeDesktopConfigStore } from "./settings/config-store/desktop-config-store-singleton";
 import { initializeDesktopSettingsService } from "./settings/desktop-settings-singleton";
 import { initializeDesktopBackendRegistry } from "./app-server/backend-registry";
-import { getDesktopAppServerService, initializeDesktopAppServerService, startAppServerOwnerNavigation } from "./app-server/desktop-app-server-service";
+import { disposeDesktopAppServerService, getDesktopAppServerService, initializeDesktopAppServerService, startAppServerOwnerNavigation } from "./app-server/desktop-app-server-service";
 import { GithubPrFetcher, setGithubThreadMergeObserver } from "./pr-status/github-pr-fetcher";
 import { createGitHubRepositoryParentLookup } from "./pr-status/github-repository-parent";
 import { initializeDesktopFederationRuntime } from "./federation/federation-runtime";
@@ -91,7 +92,7 @@ import { removeRetiredCiArtifactStore } from "./pr-status/forge-artifact-downloa
 import { hadExistingAppStateDatabase, initializeDesktopState } from "./storage/desktop-state-lifecycle";
 import { getDesktopStorageMaintenanceStorage } from "./storage/desktop-storage-maintenance";
 import { getDesktopOverlayStore } from "./storage/desktop-overlay-store";
-import { createOpenAIDecisionsAgentToolsHandler, flushOpenAIDecisionsUsage, getOpenAIDecisionsRail } from "./openai-decisions/openai-decisions-runtime";
+import { createOpenAIDecisionsAgentToolsHandler, disposeOpenAIDecisionsRuntime, flushOpenAIDecisionsUsage, getOpenAIDecisionsRail } from "./openai-decisions/openai-decisions-runtime";
 import { readDecisionProvidersReadiness } from "./openai-decisions/decision-provider-targets";
 import { readyDecisionProviders } from "@pwragent/shared/decision-models";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
@@ -108,7 +109,7 @@ import { createFederatedThreadMutationHandler } from "./federation/federated-thr
 import { createFederatedThreadControlHandler, createFederatedThreadMessageHandler } from "./federation/federated-thread-message-service";
 import { getDesktopFederationRuntime } from "./federation/federation-runtime";
 import { applyFederationConfigPatch, subscribeFederationConfig } from "./federation/federation-config-subscription";
-import { getMcpConnectionGatewayService, initializeMcpConnectionGatewayService, getExistingMcpConnectionGatewayService } from "./mcp-connections/mcp-connection-gateway-service";
+import { disposeMcpConnectionGatewayService, getMcpConnectionGatewayService, initializeMcpConnectionGatewayService, getExistingMcpConnectionGatewayService } from "./mcp-connections/mcp-connection-gateway-service";
 import { setPwrSnapMediaReader } from "./transcript-images";
 import { getMainLogger } from "./log";
 import { recordStartupProfileEvent } from "./diagnostics/startup-profile-events";
@@ -131,8 +132,10 @@ import { forgeRuleProjectLabel } from "@pwragent/shared/contracts/forge-agent-to
 import { AUTOMATIONS_SCHEDULING_STATUS_EVENT_CHANNEL, CODEX_RESTART_STATUS_CHANGED_EVENT_CHANNEL, THREAD_ARCHIVE_SWEEP_STATUS_CHANGED_EVENT_CHANNEL, RESEARCH_CHANGED_EVENT_CHANNEL } from "../shared/ipc";
 import { disposeThreadMaintenanceService, getThreadMaintenanceService } from "./thread-maintenance-runtime";
 import { readFederationThreadPrWatchesRequest } from "./pr-status/thread-pr-watches-federation";
-import { getDesktopNavigationQueryStore } from "./app-server/navigation-query-store";
-import { getDesktopNavigationQueryPool } from "./app-server/navigation-query-pool";
+import { getDesktopNavigationQueryStore, resetDesktopNavigationQueryStore } from "./app-server/navigation-query-store";
+import { getDesktopNavigationQueryPool, resetDesktopNavigationQueryPool } from "./app-server/navigation-query-pool";
+import { disposeProjectForgeAutomationIndex } from "./app-server/project-forge-automation-index";
+import { disposeRbacPolicyService } from "./messaging/rbac-policy-service";
 import { readLocalNavigationDirectoryIndex } from "./app-server/navigation-directory-index";
 import { setNavigationDetailPendingWakesProjector } from "./app-server/navigation-detail-service";
 import { appServerService } from "./app-server/desktop-app-server-service";
@@ -178,9 +181,8 @@ async function closeResearchOwner(): Promise<void> {
   try { await closeResearchRuntime(); }
   catch (error) { mainLog.warn("research shutdown failed", { error: String(error) }); }
 }
-const navigationQueryPool = getDesktopNavigationQueryPool();
-
 function invalidateNavigationEvent(event: AgentEvent): void {
+  const navigationQueryPool = getDesktopNavigationQueryPool();
   if (event.notification.method === "thread/subAgentFailures/dismissed") {
     navigationQueryPool.invalidateExactOwner(event.federationTarget, {
       backend: event.backend, threadId: event.notification.params.threadId,
@@ -2035,6 +2037,42 @@ export async function disposeOwnerServices(source: string, remainingTimeoutMs?: 
     stopProfileRuntimeHeartbeatRefresh();
   })();
   await mainProcessShutdownPromise;
+}
+
+/**
+ * Tear down the throwaway bootstrap owner and reset process-level owner
+ * singletons so the same Electron process can immediately start the graduated
+ * active profile without spawning a replacement process.
+ */
+export async function disposeOwnerServicesForBootstrapGraduation(): Promise<void> {
+  prepareOwnerShutdown();
+  try {
+    await disposeOwnerServices("bootstrap-graduation", 5_000);
+  } finally {
+    await disposeMcpConnectionGatewayService().catch((error: unknown) => {
+      mainLog.warn("bootstrap graduation MCP gateway disposal failed", {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    });
+    disposeDesktopAppServerService();
+    disposeRuntimeFederationLeaseCoordinator();
+    disposeRuntimeMessagingLeaseCoordinator();
+    disposeRuntimeLeaseManager();
+    disposeThreadTodoService();
+    disposeOpenAIDecisionsRuntime();
+    disposeProjectForgeAutomationIndex();
+    disposeRbacPolicyService();
+    resetDesktopNavigationQueryPool();
+    resetDesktopNavigationQueryStore();
+    await resetSharedCommandDiscovery().catch(() => undefined);
+    disposeAppState();
+    ownerStartup = undefined;
+    mainProcessShutdownPromise = undefined;
+    ownerShutdownStarted = false;
+    federationLeaseReleasedSync = false;
+    shutdownOwner = undefined;
+    ownerSubscriptions.clear();
+  }
 }
 
 /** Owner bindings shared by the composition root and service contract tests. */

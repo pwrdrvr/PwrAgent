@@ -528,3 +528,9 @@ let desktopNavigationQueryPool: NavigationQueryPool | undefined;
 export function getDesktopNavigationQueryPool(): NavigationQueryPool {
   return desktopNavigationQueryPool ??= new NavigationQueryPool();
 }
+
+export function resetDesktopNavigationQueryPool(): void {
+  desktopNavigationQueryPool?.invalidateQueryOwner();
+  desktopNavigationQueryPool?.invalidateExactOwner();
+  desktopNavigationQueryPool = undefined;
+}
