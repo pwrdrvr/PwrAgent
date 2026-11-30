@@ -35,19 +35,28 @@ export type BuildManagedReviewPromptOptions = {
    */
   candidateLedger?: boolean;
   pinnedPatchFile?: string;
+  /**
+   * The reviewer runs commands in Antigravity's terminal sandbox, which can
+   * stop Git on a global config include it cannot read.
+   */
+  antigravitySandbox?: boolean;
 };
+
+const ANTIGRAVITY_SANDBOX_GIT_GUIDANCE = "Shell commands run inside Antigravity's terminal sandbox. Never request a sandbox bypass; it is declined and the command does not run. If git stops with `fatal: unable to access '<file>': Operation not permitted` for a Git config file, rerun the same read-only git command as `GIT_CONFIG_GLOBAL=/dev/null git ...`.";
 
 export function buildManagedReviewPrompt(
   target: AppServerReviewTarget,
   options?: BuildManagedReviewPromptOptions,
 ): string {
   const useLedgerTools = options?.candidateLedger === true;
-  const instructions = options?.pinnedPatchFile && target.type === "pullRequest" && target.snapshot
+  const pinnedPatch = options?.pinnedPatchFile && target.type === "pullRequest" && target.snapshot
     ? `Review the pinned change from ${target.snapshot.mergeBaseCommit} to ${target.snapshot.headCommit}. Open ${JSON.stringify(options.pinnedPatchFile)} in the review workspace with a file-reading tool and use it as the complete diff. Terminal and shell commands are unavailable in this read-only review mode and will abort the review if requested; do not run git or any other shell commands. Inspect the staged patch and repository files using file-reading and file-search tools only.`
-    : reviewTargetInstructions(target);
+    : undefined;
+  const instructions = pinnedPatch ?? reviewTargetInstructions(target);
   return [
-    "Perform a code review. Do not modify files or mutate git state. Do not run commands that require elevated permissions.",
+    "Perform a code review. Do not modify files or mutate git state. Do not run commands that require elevated permissions; approval requests during a review are declined.",
     instructions,
+    ...(options?.antigravitySandbox && !pinnedPatch ? [ANTIGRAVITY_SANDBOX_GIT_GUIDANCE] : []),
     useLedgerTools
       ? MANAGED_REVIEW_LEDGER_GUIDANCE
       : MANAGED_REVIEW_STATIC_GUIDANCE,
