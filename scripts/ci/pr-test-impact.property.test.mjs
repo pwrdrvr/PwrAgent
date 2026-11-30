@@ -371,6 +371,40 @@ const value = (await import("./barrel.mjs")).default; assert.equal(new AsyncLoca
   });
 }, 30_000);
 
+it("selects direct and shared-helper disk readers when app.css also has a Vitest import owner", async () => {
+  await temporaryTree(async (root, write) => {
+    const styles = "apps/desktop/src/renderer/src/styles/";
+    const stylesheet = `${styles}app.css`;
+    const imported = `${styles}__tests__/imported.test.mjs`;
+    const themeContract = `${styles}__tests__/theme-contract.test.mjs`;
+    const helperContract = `${styles}__tests__/helper-contract.test.mjs`;
+    const unrelated = `${styles}__tests__/unrelated.test.mjs`;
+    const original = ".contract { color: red; }";
+    const readStylesheet = 'import { readFileSync } from "node:fs"; const css = readFileSync(new URL("../app.css", import.meta.url), "utf8");';
+    const assertion = `import assert from "node:assert/strict"; assert.equal(css, ${JSON.stringify(original)});`;
+    write("fixture.config.mjs", 'export default { test: { include: ["**/*.test.mjs"] } };');
+    write(stylesheet, original);
+    write(imported, 'import "../app.css";');
+    write(themeContract, `${readStylesheet} ${assertion}`);
+    write(`${styles}__tests__/read-stylesheet.mjs`, `${readStylesheet} export { css };`);
+    write(helperContract, `import { css } from "./read-stylesheet.mjs"; ${assertion}`);
+    write(unrelated, 'export const activity = "Reading app.css";');
+
+    const runContract = () => spawnSync(process.execPath, [themeContract], { cwd: root, encoding: "utf8" });
+    expect(runContract().status).toBe(0);
+    write(stylesheet, ".contract { color: blue; }");
+    const broken = runContract();
+    expect(broken.status).toBe(1);
+    expect(broken.stderr).toContain("AssertionError");
+
+    await withVitestImpact(root, async (unit) => {
+      const plan = await planImpact(changes(stylesheet), { unit });
+      expect(plan.unit.mode).toBe("selected");
+      expect(plan.unit.selected.map(({ file }) => file)).toEqual([helperContract, imported, themeContract]);
+    }, "fixture.config.mjs");
+  });
+});
+
 it("widens when native execution fails to resolve a static import despite another test owning the changed file", async () => {
   await temporaryTree(async (root, write) => {
     const changed = `${source}dependency.mjs`;

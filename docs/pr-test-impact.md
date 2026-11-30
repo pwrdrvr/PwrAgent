@@ -100,7 +100,10 @@ or environment reaches the change. The plan adds four rules.
   that reach a module naming it: by basename, such as a budget JSON or a
   script that a test spawns, and for code also by module path. A changed
   module also selects the tests behind any file that names it and contains a
-  computed `import()` or `require()`.
+  computed `import()` or `require()`. For stylesheets directly under
+  `apps/desktop/src/renderer/src/styles/`, the plan also selects tests that
+  reach a file which names the stylesheet and uses `readFile` or
+  `readFileSync`, even when Vitest finds import edges.
 - **Type-only modules.** A module that emits no JavaScript has no runtime
   edge and selects nothing. Typecheck still covers it in `Lint`.
 - **Always-run tests.** A test, or test helper, that lists directories can

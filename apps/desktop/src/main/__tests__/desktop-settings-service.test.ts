@@ -1392,7 +1392,12 @@ describe("DesktopSettingsService", () => {
       "",
     ].join("\n");
     fs.writeFileSync(configPath, legacy);
-    const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+    const service = new DesktopSettingsService({
+      appVersion: "1.5.9",
+      configPath,
+      env: {},
+      secretStore: new MemoryDesktopSecretStore(),
+    });
     const initial = (await service.readSettingsProjection()).general.hotCpuProfilingCaptureRules;
     expect(initial).toMatchObject({
       source: "config", value: migrateHotCpuCaptureRules("slowburn", 26),
@@ -1411,8 +1416,8 @@ describe("DesktopSettingsService", () => {
     await service.writeConfigPatchTargeted({ general: { hotCpuProfilingCaptureRules: rules } });
     await service.writeConfigPatchTargeted({ general: { hotCpuProfilingCaptureRules: rules } });
     const saved = fs.readFileSync(configPath, "utf8");
-    expect(saved.match(/pwragent-legacy-settings key=hot_cpu_profiling_trigger_mode/g)).toHaveLength(1);
-    expect(saved).toContain('hot_cpu_profiling_trigger_mode = "spike"');
+    expect(saved.match(/pwragent-legacy-settings key=hot_cpu_profiling_trigger_mode/g) ?? []).toHaveLength(1);
+    expect(saved).toContain('kept_for_older_clients\nhot_cpu_profiling_trigger_mode = "spike"');
     expect(saved).toContain("# Representative operator comment");
     expect(readDesktopSettingsConfig(configPath).general?.hotCpuProfilingCaptureRules).toEqual(rules);
 
@@ -1460,7 +1465,12 @@ describe("DesktopSettingsService", () => {
     async (legacy) => {
       const configPath = path.join(createTempRoot(), "config.toml");
       if (legacy) fs.writeFileSync(configPath, "[general]\n" + legacy);
-      const service = new DesktopSettingsService({ configPath, env: {}, secretStore: new MemoryDesktopSecretStore() });
+      const service = new DesktopSettingsService({
+        appVersion: "1.5.9",
+        configPath,
+        env: {},
+        secretStore: new MemoryDesktopSecretStore(),
+      });
       const rules = migrateHotCpuCaptureRules();
       await service.writeConfigPatchTargeted({ general: { hotCpuProfilingCaptureRules: rules } });
       const saved = fs.readFileSync(configPath, "utf8");
@@ -1494,6 +1504,8 @@ describe("DesktopSettingsService", () => {
     const configPath = path.join(createTempRoot(), "config.toml");
     fs.writeFileSync(configPath, [
       "[general]",
+      "# Representative operator comment",
+      "# pwragent-legacy-settings key=hot_cpu_profiling_trigger_mode shape=mode-string used_through=1.4.16 kept_for_older_clients",
       'hot_cpu_profiling_trigger_mode = "slowburn"',
       "hot_cpu_profiling_slowburn_threshold_percent = 27",
       'hot_cpu_profiling_high_mode = "typo"',
@@ -1501,6 +1513,9 @@ describe("DesktopSettingsService", () => {
     expect(retireLegacyDesktopSettings(configPath, "1.5.9").changed).toBe(false);
     expect(retireLegacyDesktopSettings(configPath, "1.6.0-alpha.1").retired)
       .toContain("general.hot_cpu_profiling_trigger_mode");
+    const saved = fs.readFileSync(configPath, "utf8");
+    expect(saved).not.toContain("hot_cpu_profiling_trigger_mode");
+    expect(saved).toContain("# Representative operator comment");
     const migrated = migrateHotCpuCaptureRules("slowburn", 27);
     expect(readDesktopSettingsConfig(configPath).general?.hotCpuProfilingCaptureRules)
       .toEqual({ ...migrated, slowburn: { ...migrated.slowburn, legacyIntervalTiming: true } });
