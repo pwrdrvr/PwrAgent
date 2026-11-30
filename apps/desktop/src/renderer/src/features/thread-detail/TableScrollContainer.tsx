@@ -578,9 +578,15 @@ export function TableScrollContainer(props: {
 
   // The toolbar is a row above the table, not a layer over it, so it never
   // covers the last column's header. The frame holds both; the wrap keeps
-  // the scroll-edge fades and pinned-column state to the table itself.
+  // the scroll-edge fades and pinned-column state to the table itself. A
+  // caller's class goes on the frame, so its margins inset the toolbar too.
   return (
-    <div className="thread-markdown__table-frame" dir={props.dir}>
+    <div
+      className={["thread-markdown__table-frame", props.className]
+        .filter(Boolean)
+        .join(" ")}
+      dir={props.dir}
+    >
       {showToolbar ? (
         <div className="thread-markdown__table-actions">
           {canPin ? (
@@ -620,7 +626,6 @@ export function TableScrollContainer(props: {
         className={[
           "thread-markdown__table-wrap",
           stickyMode === "native" ? "thread-markdown__table-wrap--native-sticky" : undefined,
-          props.className,
         ]
           .filter(Boolean)
           .join(" ")}

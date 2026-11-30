@@ -3104,6 +3104,53 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
     consoleError.mockRestore();
   });
 
+  it("keeps a later table copy's confirmation for its full time when an earlier copy settles first", async () => {
+    render(<ThreadMarkdown text={"| A | B |\n| --- | --- |\n| 1 | 2 |"} />);
+    const trigger = screen.getByRole("button", { name: "Copy table" });
+    const writes: Array<() => void> = [];
+    const pendingWrite = () => new Promise<undefined>((resolve) => {
+      writes.push(() => resolve(undefined));
+    });
+    copyTextWithHtml
+      .mockImplementationOnce(pendingWrite)
+      .mockImplementationOnce(pendingWrite);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      await act(async () => {
+        fireEvent.click(trigger);
+      });
+      await act(async () => {
+        fireEvent.click(trigger);
+      });
+      expect(writes).toHaveLength(2);
+
+      // The first write lands, then the second 1000ms later.
+      await act(async () => {
+        writes[0]!();
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(1000);
+      });
+      await act(async () => {
+        writes[1]!();
+      });
+      expect(trigger).toHaveAttribute("data-status", "copied");
+
+      // Past the first copy's reset time, but inside the second's.
+      await act(async () => {
+        vi.advanceTimersByTime(500);
+      });
+      expect(trigger).toHaveAttribute("data-status", "copied");
+
+      await act(async () => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(trigger).toHaveAttribute("data-status", "idle");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
 
   it("copies formula cells as their TeX source in the table viewer's CSV", async () => {
     const copyTextApi = vi.fn(async () => undefined);

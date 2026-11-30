@@ -35668,6 +35668,9 @@ ul.transcript-message__list > li::marker {
   max-width: none;
 }
 
+/* The frame holds the toolbar row and the wrap, so it carries the flex fill
+   from the markdown column down to the wrap's scroll box. */
+.table-viewer-modal__markdown > .thread-markdown__table-frame,
 .table-viewer-modal__markdown .thread-markdown__table-wrap--native-sticky {
   display: flex;
   flex: 1 1 auto;

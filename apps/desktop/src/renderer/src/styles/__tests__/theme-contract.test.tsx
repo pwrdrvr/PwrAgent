@@ -2931,6 +2931,19 @@ describe("Tangerine Terminal theme contract", () => {
     const tableViewerRule = extractRuleBody(css, ".table-viewer-modal__content");
     expect(tableViewerRule).toContain("width:");
     expect(tableViewerRule).toContain("height:");
+
+    // The viewer's table scrolls inside the dialog only while every box from
+    // the markdown column down to the scroll box is a shrinkable flex item.
+    // The frame sits between the column and the wrap, so it must fill too;
+    // otherwise it grows to the table's height and the body clips the rows.
+    const viewerFillRule = extractRuleBody(
+      css,
+      ".table-viewer-modal__markdown > .thread-markdown__table-frame,\n.table-viewer-modal__markdown .thread-markdown__table-wrap--native-sticky",
+    );
+    expect(viewerFillRule).toContain("display: flex;");
+    expect(viewerFillRule).toContain("flex: 1 1 auto;");
+    expect(viewerFillRule).toContain("flex-direction: column;");
+    expect(viewerFillRule).toContain("min-height: 0;");
   });
 
   it("bounds long transcript code and quote blocks with their own vertical scroll", () => {

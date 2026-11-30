@@ -36,6 +36,9 @@ export function TableCopyButton(props: TableCopyOptions & {
   }, []);
 
   const settle = (next: CopyStatus): void => {
+    // An earlier copy can settle after a later one started; only the latest
+    // reset timer may return the button to idle.
+    window.clearTimeout(timer.current);
     setStatus(next);
     timer.current = window.setTimeout(() => {
       setStatus("idle");
