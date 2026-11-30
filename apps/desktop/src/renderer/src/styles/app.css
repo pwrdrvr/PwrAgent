@@ -18999,6 +18999,22 @@ button.stack-display__thread,
   line-height: 1.45;
 }
 
+/* Direct text, status, error, and action rows inside a settings card body or
+   `.settings-fields` stack inherit the card's standard 18px horizontal inset.
+   `:where()` keeps specificity at zero so specialized classes (such as
+   `.auto-compaction-rule__add` or `.codex-provider-editor > .settings-field__help`)
+   keep their own padding. */
+:where(.settings-section__body, .settings-fields)
+  > :where(.settings-empty, .settings-field__help, .settings-field__sub, .settings-error) {
+  max-width: none;
+  margin: 0;
+  padding: 12px 18px;
+}
+
+:where(.settings-section__body, .settings-fields) > :where(.settings-inline-actions) {
+  padding: 12px 18px 14px;
+}
+
 .messaging-routes {
   display: flex;
   min-width: 0;
@@ -28676,7 +28692,7 @@ button.stack-display__thread,
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding-bottom: 18px;
+  padding: 14px 18px 18px;
 }
 
 /* Action rows sit against a section's bottom edge; the vertical padding
@@ -61738,6 +61754,7 @@ button.stepped-bar__tick:focus-visible {
    wrapper must not add its padding or shift the existing title-bar controls. */
 .federation-status-control { position: relative; padding: 0; }
 .federation-connections { margin: 10px 0; overflow-wrap: anywhere; }
+.settings-section__body > .federation-connections { margin: 0; padding: 14px 18px; }
 .federation-connections ul { margin: 6px 0; padding-left: 18px; max-height: 240px; overflow-y: auto; }
 .federation-connections li:where(:not(:first-child)) { margin-top: 10px; }
 .federation-connections p { margin: 4px 0; }
