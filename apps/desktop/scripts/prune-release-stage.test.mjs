@@ -1,8 +1,19 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, win32 } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { pruneReleaseStage, REQUIRED_STAGE_SRC_ASSETS } from "./prune-release-stage.mjs";
+import { isPathWithin, pruneReleaseStage, REQUIRED_STAGE_SRC_ASSETS } from "./prune-release-stage.mjs";
+
+const dirLinkType = process.platform === "win32" ? "junction" : "dir";
 
 const tempDirs = [];
 
@@ -60,16 +71,61 @@ describe("pruneReleaseStage", () => {
     }
   });
 
+  it("refuses to remove node_modules/.pnpm if any symlink or Windows junction outside .pnpm points into it", () => {
+    const { desktopRoot, stageDir } = createFixture();
+    const target = join(stageDir, "node_modules/.pnpm/bar@1.0.0/node_modules/bar");
+    mkdirSync(target, { recursive: true });
+    writeFileSync(join(target, "index.js"), "module.exports = 1;\n");
+    symlinkSync(
+      process.platform === "win32" ? target : ".pnpm/bar@1.0.0/node_modules/bar",
+      join(stageDir, "node_modules/bar"),
+      dirLinkType,
+    );
+
+    expect(() => pruneReleaseStage({ stageDir, desktopRoot })).toThrow(/symlinks into \.pnpm/);
+    expect(existsSync(join(stageDir, "node_modules/.pnpm"))).toBe(true);
+  });
+
+  it("detects canonicalized absolute targets through a symlinked stage ancestor and chained links", () => {
+    const { desktopRoot, stageDir } = createFixture();
+    const parentRoot = dirname(stageDir);
+    const aliasParent = join(parentRoot, "stage-alias");
+    symlinkSync(stageDir, aliasParent, dirLinkType);
+
+    const target = join(stageDir, "node_modules/.pnpm/baz@1.0.0/node_modules/baz");
+    mkdirSync(target, { recursive: true });
+    writeFileSync(join(target, "index.js"), "module.exports = 1;\n");
+
+    // Link through a symlink outside node_modules and via canonical absolute path
+    const intermediate = join(parentRoot, "intermediate-link");
+    symlinkSync(realpathSync(target), intermediate, dirLinkType);
+    symlinkSync(intermediate, join(stageDir, "node_modules/baz"), dirLinkType);
+
+    expect(() => pruneReleaseStage({ stageDir: aliasParent, desktopRoot })).toThrow(/symlinks into \.pnpm/);
+    expect(existsSync(join(stageDir, "node_modules/.pnpm"))).toBe(true);
+  });
+
   it.skipIf(process.platform === "win32")(
-    "refuses to remove node_modules/.pnpm if any symlink outside .pnpm points into it",
+    "handles dangling symlinks and ..-prefixed entries inside .pnpm without bypassing the guard",
     () => {
       const { desktopRoot, stageDir } = createFixture();
-      mkdirSync(join(stageDir, "node_modules/.pnpm/bar@1.0.0/node_modules/bar"), { recursive: true });
-      writeFileSync(join(stageDir, "node_modules/.pnpm/bar@1.0.0/node_modules/bar/index.js"), "module.exports = 1;\n");
-      symlinkSync(".pnpm/bar@1.0.0/node_modules/bar", join(stageDir, "node_modules/bar"));
+      mkdirSync(join(stageDir, "node_modules/.pnpm/..prefixed"), { recursive: true });
+      symlinkSync(".pnpm/..prefixed", join(stageDir, "node_modules/dotdot-link"));
+      expect(() => pruneReleaseStage({ stageDir, desktopRoot })).toThrow(/symlinks into \.pnpm/);
+      expect(existsSync(join(stageDir, "node_modules/.pnpm"))).toBe(true);
 
+      rmSync(join(stageDir, "node_modules/dotdot-link"));
+      symlinkSync(".pnpm/missing@1.0.0/node_modules/missing", join(stageDir, "node_modules/dangling-into-pnpm"));
       expect(() => pruneReleaseStage({ stageDir, desktopRoot })).toThrow(/symlinks into \.pnpm/);
       expect(existsSync(join(stageDir, "node_modules/.pnpm"))).toBe(true);
     },
   );
+
+  it("matches Windows extended-length junction targets inside .pnpm and rejects siblings", () => {
+    const pnpm = "C:\\repo\\apps\\desktop\\release-stage\\node_modules\\.pnpm";
+    expect(isPathWithin(pnpm, "\\\\?\\C:\\repo\\apps\\desktop\\release-stage\\node_modules\\.pnpm\\pkg", win32)).toBe(true);
+    expect(isPathWithin(pnpm, "\\\\?\\C:\\repo\\apps\\desktop\\release-stage\\node_modules\\.pnpm\\..prefixed", win32)).toBe(true);
+    expect(isPathWithin(pnpm, "\\\\?\\C:\\repo\\apps\\desktop\\release-stage\\node_modules\\pkg", win32)).toBe(false);
+    expect(isPathWithin("\\\\server\\share\\stage\\node_modules\\.pnpm", "\\\\?\\UNC\\server\\share\\stage\\node_modules\\.pnpm\\pkg", win32)).toBe(true);
+  });
 });

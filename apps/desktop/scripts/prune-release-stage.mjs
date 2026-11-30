@@ -5,9 +5,10 @@ import {
   mkdirSync,
   readdirSync,
   readlinkSync,
+  realpathSync,
   rmSync,
 } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 // Relative paths under apps/desktop/src/ that electron-builder.yml references
 // via extraResources. Everything else in src/ is TypeScript/test/asset source
@@ -28,7 +29,46 @@ const UNUSED_STAGE_DIRS = [
   "src",
 ];
 
+export function stripWindowsExtendedPrefix(filePath) {
+  if (filePath.startsWith("\\\\?\\UNC\\")) {
+    return `\\\\${filePath.slice("\\\\?\\UNC\\".length)}`;
+  }
+  if (filePath.startsWith("\\\\?\\")) {
+    return filePath.slice("\\\\?\\".length);
+  }
+  return filePath;
+}
+
+export function isPathWithin(parentDir, candidatePath, pathImpl = { relative, isAbsolute, sep }) {
+  const normalizedParent = stripWindowsExtendedPrefix(parentDir);
+  const normalizedCandidate = stripWindowsExtendedPrefix(candidatePath);
+  const rel = pathImpl.relative(normalizedParent, normalizedCandidate);
+  return rel === ""
+    || (rel !== ".." && !rel.startsWith(`..${pathImpl.sep}`) && !pathImpl.isAbsolute(rel));
+}
+
+function resolveLinkTarget(fullPath, linkTarget) {
+  try {
+    return realpathSync(fullPath);
+  } catch (error) {
+    if (error?.code !== "ENOENT") {
+      throw error;
+    }
+    // Dangling link: canonicalize the link's parent directory when possible so
+    // relative targets still compare against the canonical .pnpm path.
+    let linkDir = dirname(fullPath);
+    try {
+      linkDir = realpathSync(linkDir);
+    } catch {
+      // Keep lexical parent directory when canonicalization is unavailable.
+    }
+    return resolve(stripWindowsExtendedPrefix(linkDir), stripWindowsExtendedPrefix(linkTarget));
+  }
+}
+
 function findSymlinkPointingInto(dir, forbiddenTarget) {
+  const lexicalForbidden = stripWindowsExtendedPrefix(resolve(forbiddenTarget));
+  const canonicalForbidden = stripWindowsExtendedPrefix(realpathSync(forbiddenTarget));
   const stack = [dir];
   while (stack.length > 0) {
     const current = stack.pop();
@@ -38,9 +78,8 @@ function findSymlinkPointingInto(dir, forbiddenTarget) {
       const stat = lstatSync(fullPath);
       if (stat.isSymbolicLink()) {
         const linkTarget = readlinkSync(fullPath);
-        const resolved = resolve(dirname(fullPath), linkTarget);
-        const rel = relative(forbiddenTarget, resolved);
-        if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) {
+        const resolved = resolveLinkTarget(fullPath, linkTarget);
+        if (isPathWithin(canonicalForbidden, resolved) || isPathWithin(lexicalForbidden, resolved)) {
           return { link: fullPath, target: linkTarget };
         }
       } else if (stat.isDirectory()) {
