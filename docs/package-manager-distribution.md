@@ -17,8 +17,9 @@ Without it, synchronization waits for the tap schedule for up to 35 minutes.
 The tap uses its own `GITHUB_TOKEN` for publication. Homebrew does not need
 `DISTRIBUTION_TOKEN`, a Winget fork, CLA acceptance, or Microsoft review.
 
-The cask selects arm64 on Apple Silicon and universal on Intel, derives minimum
-macOS from the tagged release configuration, and preserves `~/.pwragent` on
+The cask selects arm64 on Apple Silicon. The Intel download is x64 for the
+native release pair and Universal for older releases. The tap derives minimum
+macOS from the tagged release configuration and preserves `~/.pwragent` on
 uninstall. Tap validation uses isolated Intel/Apple Silicon runners for fresh
 installation, upgrade from the published version, app identity/version/minimum
 OS, architectures, Developer ID, Gatekeeper, stapled notarization, and uninstall.

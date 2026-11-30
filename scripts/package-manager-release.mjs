@@ -168,11 +168,15 @@ export function compareVersions(left, right) {
   return 0;
 }
 
+function intelMacArchitecture(release, version) {
+  return release.assets.some(({ name }) => name === `PwrAgent-${version}-x64.dmg`) ? "x64" : "universal";
+}
+
 export function releaseAssets(release) {
   const version = stableVersion(release);
   const names = [
     `PwrAgent-${version}-arm64.dmg`,
-    `PwrAgent-${version}-universal.dmg`,
+    `PwrAgent-${version}-${intelMacArchitecture(release, version)}.dmg`,
     `PwrAgent-${version}-windows-x64-setup.exe`,
     "PwrAgent-macos-SHA256SUMS",
     "PwrAgent-windows-SHA256SUMS",
@@ -212,7 +216,8 @@ export function renderPackages(release, hashes) {
   const version = stableVersion(release);
   const base = `https://github.com/${SOURCE_REPO}/releases/download/v${version}`;
   const arm = hashes[`PwrAgent-${version}-arm64.dmg`];
-  const intel = hashes[`PwrAgent-${version}-universal.dmg`];
+  const intelArch = intelMacArchitecture(release, version);
+  const intel = hashes[`PwrAgent-${version}-${intelArch}.dmg`];
   const windows = hashes[`PwrAgent-${version}-windows-x64-setup.exe`];
   if (![arm, intel, windows].every((sha) => /^[a-f0-9]{64}$/.test(sha))) {
     throw new Error("All architecture checksums must be verified before rendering");
@@ -220,7 +225,7 @@ export function renderPackages(release, hashes) {
   const cask = `# frozen_string_literal: true
 
 cask "pwragent" do
-  arch arm: "arm64", intel: "universal"
+  arch arm: "arm64", intel: "${intelArch}"
 
   version "${version}"
   sha256 arm:   "${arm}",
@@ -237,7 +242,7 @@ cask "pwragent" do
   end
 
   auto_updates true
-  depends_on macos: :monterey
+  depends_on macos: :${intelArch === "x64" ? "ventura" : "monterey"}
 
   app "PwrAgent.app"
 
