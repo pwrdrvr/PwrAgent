@@ -85,6 +85,12 @@ missing in that attempt. Compact per-slice artifacts are retained for seven
 days, and the consolidated artifact for 30 days. Existing detailed retry and
 Playwright artifacts remain available for diagnosis.
 
+The detailed unit retry JSON includes the first error for each failed test,
+with a message capped at 1 KiB, a diff excerpt capped at 4 KiB, and the first
+stack location when available. The unit step logs those details for the first
+20 failures as Vitest reports them, so they are visible if the step times out
+before Vitest can print its final summary or write the report.
+
 ## Model request impact
 
 The Linux Lint job measures outbound model request bodies for Codex, Claude,
