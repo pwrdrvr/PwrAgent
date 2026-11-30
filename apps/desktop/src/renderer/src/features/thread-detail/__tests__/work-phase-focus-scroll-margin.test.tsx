@@ -81,11 +81,47 @@ const pinRules: ScrollMarginRule[] = appStyleRules
     ),
   );
 
+function findMatchingParen(text: string, openIndex: number): number {
+  let depth = 0;
+  for (let index = openIndex; index < text.length; index += 1) {
+    const ch = text[index];
+    if (ch === "(") {
+      depth += 1;
+    } else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        return index;
+      }
+    }
+  }
+  return text.length - 1;
+}
+
 function specificityWeight(selector: string): number {
-  const withoutWhere = selector.replace(/:where\([^)]*\)/g, "");
-  const classes = (withoutWhere.match(/\.[\w-]+|\[[^\]]+\]|:(?!is\b|not\b|where\b)[\w-]+/g) ?? []).length;
-  const elements = (withoutWhere.match(/(?:^|[\s>+~])[a-z][\w-]*/gi) ?? []).length;
-  return classes * 10 + elements;
+  let stripped = "";
+  let extraWeight = 0;
+  for (let index = 0; index < selector.length; index += 1) {
+    if (selector[index] === ":") {
+      const fnMatch = /^:(where|is|not)\(/.exec(selector.slice(index));
+      if (fnMatch) {
+        const fnName = fnMatch[1]!;
+        const openIndex = index + fnMatch[0].length - 1;
+        const closeIndex = findMatchingParen(selector, openIndex);
+        const inner = selector.slice(openIndex + 1, closeIndex);
+        if (fnName === "is" || fnName === "not") {
+          const branchWeights = splitTopLevelSelectors(inner).map(specificityWeight);
+          extraWeight += branchWeights.length > 0 ? Math.max(...branchWeights) : 0;
+        }
+        index = closeIndex;
+        continue;
+      }
+    }
+    stripped += selector[index];
+  }
+  const ids = (stripped.match(/#[\w-]+/g) ?? []).length;
+  const classes = (stripped.match(/\.[\w-]+|\[[^\]]+\]|:(?!:)[\w-]+/g) ?? []).length;
+  const elements = (stripped.match(/::[\w-]+|(?:^|[\s>+~])[a-z][\w-]*/gi) ?? []).length;
+  return ids * 100 + classes * 10 + elements + extraWeight;
 }
 
 function resolvePinVar(element: HTMLElement, varName: string): number {
@@ -113,7 +149,9 @@ function selectorMatchesElement(
   if (!focusVisible) {
     return false;
   }
-  const simulated = selector.replace(/:where\(:focus-visible\)/g, ":where(*)").replace(/:focus-visible/g, "*");
+  const simulated = selector
+    .replace(/:where\(:focus-visible\)/g, ":where(*)")
+    .replace(/:focus-visible/g, "");
   return element.matches(simulated);
 }
 
@@ -310,5 +348,246 @@ describe("work-phase sticky header focus scroll-margin", () => {
     expect(groupToggle).toHaveAttribute("aria-expanded", "false");
     expect(resolveScrollMarginTop(groupToggle, { focusVisible: true })).toBeUndefined();
     expect(screen.queryByText(/Inspecting the transcript rules/)).not.toBeInTheDocument();
+  });
+
+  it("computes :is() and :not() specificity as the max branch and :where() as zero", () => {
+    expect(
+      specificityWeight(
+        ".transcript-list__items .transcript-activity[data-expanded=\"true\"] > :is(.transcript-activity__header, .transcript-thread-tool__header) :where(:focus-visible)",
+      ),
+    ).toBe(40);
+    expect(
+      specificityWeight(
+        ".transcript-list__items .transcript-activity[data-expanded=\"true\"]:not(.transcript-activity--warning) > :where(:not(.transcript-activity__header, .transcript-thread-tool__header)) :where(:focus-visible)",
+      ),
+    ).toBe(40);
+    expect(
+      specificityWeight(
+        ".transcript-list__items .transcript-activity[data-expanded=\"true\"]:not(.transcript-activity--warning) > :is(.transcript-activity__header, .transcript-thread-tool__header) :where(:focus-visible)",
+      ),
+    ).toBe(50);
+  });
+
+  it("clears the sticky header for top-level expanded single-detail and thread-tool activity bodies", () => {
+    const singleCommand: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "activity-top-single",
+      summary: "pnpm test",
+      status: "completed",
+      details: [
+        {
+          id: "top-cmd-detail",
+          kind: "command",
+          label: "pnpm test",
+          status: "completed",
+          command: {
+            displayCommand: "pnpm test",
+            output: Array.from({ length: 24 }, (_, index) => `line ${index + 1}`).join("\n"),
+            source: "shell",
+          },
+        },
+      ],
+    };
+    const threadTool: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "activity-top-thread-tool",
+      summary: "send_message_to_thread",
+      status: "completed",
+      details: [
+        {
+          id: "top-thread-tool-detail",
+          kind: "command",
+          label: "send_message_to_thread",
+          status: "completed",
+          command: {
+            displayCommand: `send_message_to_thread\n${JSON.stringify({
+              threadId: "thread-child-1",
+              prompt: "See [details](https://example.com/report)",
+            })}`,
+            rawCommand: "pwragent/send_message_to_thread",
+            output: JSON.stringify({ ok: true, threadId: "thread-child-1" }),
+            source: "tool",
+          },
+        },
+      ],
+    };
+
+    const { container } = render(
+      <TranscriptList
+        entries={[singleCommand, threadTool]}
+        expandedActivityIds={["activity-top-single", "activity-top-thread-tool"]}
+        loading={false}
+        loadingMore={false}
+        threadId="thread-top-activities"
+        onLoadOlder={async () => undefined}
+      />,
+    );
+
+    const singleToggle = screen.getByRole("button", { name: /^pnpm test/ });
+    const showMoreButton = screen.getByRole("button", { name: /Show \d+ more lines/ });
+    expect(resolveScrollMarginTop(singleToggle, { focusVisible: false })).toBeUndefined();
+    expect(resolveScrollMarginTop(showMoreButton, { focusVisible: false })).toBeUndefined();
+    expect(resolveScrollMarginTop(singleToggle, { focusVisible: true })).toBe(RING_REACH);
+    expect(resolveScrollMarginTop(showMoreButton, { focusVisible: true })).toBe(
+      PIN_STEP + BASE_CLEARANCE,
+    );
+
+    expect(container.querySelector(".transcript-thread-tool__header")).not.toBeNull();
+    expect(container.querySelector(".transcript-thread-tool__body")).not.toBeNull();
+    const threadToolToggle = screen.getByRole("button", { name: "Message sent to" });
+    const threadToolLink = screen.getByRole("link", { name: "details" });
+    expect(resolveScrollMarginTop(threadToolToggle, { focusVisible: false })).toBeUndefined();
+    expect(resolveScrollMarginTop(threadToolLink, { focusVisible: false })).toBeUndefined();
+    expect(resolveScrollMarginTop(threadToolToggle, { focusVisible: true })).toBe(RING_REACH);
+    expect(resolveScrollMarginTop(threadToolLink, { focusVisible: true })).toBe(
+      PIN_STEP + BASE_CLEARANCE,
+    );
+  });
+
+  it("keeps non-sticky warning headers clear of a parent work-phase header and unpadded at top level", () => {
+    const user: AppServerThreadMessageEntry = {
+      type: "message",
+      id: "user-warn",
+      role: "user",
+      text: "Check warning activity focus clearance.",
+      turn: activeTurn,
+    };
+    const commentary: AppServerThreadMessageEntry = {
+      type: "message",
+      id: "commentary-warn",
+      role: "assistant",
+      phase: "commentary",
+      text: "Running checks.",
+      turn: activeTurn,
+    };
+    const warningInGroup: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "activity-warning-group",
+      summary: "2 checks had warnings",
+      status: "completed",
+      tone: "warning",
+      details: [
+        {
+          id: "warn-detail-1",
+          kind: "command",
+          label: "pnpm lint:check",
+          status: "failed",
+          command: {
+            displayCommand: "pnpm lint:check",
+            output: "warning output",
+            source: "shell",
+          },
+        },
+        {
+          id: "warn-detail-2",
+          kind: "command",
+          label: "pnpm verify:check",
+          status: "completed",
+          command: {
+            displayCommand: "pnpm verify:check",
+            output: "ok",
+            source: "shell",
+          },
+        },
+      ],
+      turn: activeTurn,
+    };
+    const topLevelWarning: AppServerThreadActivityEntry = {
+      type: "activity",
+      id: "activity-warning-top",
+      summary: "Top-level warning",
+      status: "failed",
+      tone: "warning",
+      details: [
+        {
+          id: "top-warn-detail",
+          kind: "command",
+          label: "Top-level warning",
+          status: "failed",
+          command: {
+            displayCommand: "exit 1",
+            output: Array.from({ length: 24 }, (_, index) => `err ${index + 1}`).join("\n"),
+            source: "shell",
+          },
+        },
+      ],
+    };
+
+    render(
+      <TranscriptList
+        activeTurnId={activeTurn.id}
+        activeTurnStartedAt={activeTurn.startedAt}
+        entries={[topLevelWarning, user, commentary, warningInGroup]}
+        expandedActivityIds={["activity-warning-top", "activity-warning-group"]}
+        loading={false}
+        loadingMore={false}
+        threadId="thread-warnings"
+        onLoadOlder={async () => undefined}
+      />,
+    );
+
+    // Warning inside an expanded work group is non-sticky (position: static),
+    // so its header and expanded detail row must stay clear of the sticky group header.
+    const groupWarningToggle = screen.getByRole("button", { name: "2 checks had warnings" });
+    expect(resolveScrollMarginTop(groupWarningToggle, { focusVisible: true })).toBe(
+      PIN_STEP + BASE_CLEARANCE,
+    );
+    const groupWarningDetailToggle = screen.getByRole("button", { name: /pnpm lint:check/ });
+    fireEvent.click(groupWarningDetailToggle);
+    expect(resolveScrollMarginTop(groupWarningDetailToggle, { focusVisible: true })).toBeGreaterThanOrEqual(
+      PIN_STEP + BASE_CLEARANCE,
+    );
+
+    // Top-level warning activity is non-sticky and has no sticky ancestor above it.
+    const topWarningToggle = screen.getByRole("button", { name: "Top-level warning" });
+    expect(resolveScrollMarginTop(topWarningToggle, { focusVisible: true })).toBeUndefined();
+  });
+
+  it("marks under-threshold active work groups with data-active so toggle ink matches elapsed-clock groups", () => {
+    const freshTurn = {
+      id: "turn-fresh",
+      status: "in_progress" as const,
+      startedAt: Date.now(),
+    };
+    const entries: AppServerThreadEntry[] = [
+      {
+        type: "message",
+        id: "u-fresh",
+        role: "user",
+        text: "Run two quick steps.",
+        turn: freshTurn,
+      },
+      {
+        type: "activity",
+        id: "a-fresh-1",
+        summary: "Read file A",
+        status: "completed",
+        details: [{ id: "d-f-1", kind: "read", label: "Read a.ts" }],
+        turn: freshTurn,
+      },
+      {
+        type: "activity",
+        id: "a-fresh-2",
+        summary: "Read file B",
+        status: "completed",
+        details: [{ id: "d-f-2", kind: "read", label: "Read b.ts" }],
+        turn: freshTurn,
+      },
+    ];
+    const { container } = render(
+      <TranscriptList
+        activeTurnId={freshTurn.id}
+        activeTurnStartedAt={freshTurn.startedAt}
+        entries={entries}
+        loading={false}
+        loadingMore={false}
+        threadId="thread-fresh-active"
+        onLoadOlder={async () => undefined}
+      />,
+    );
+    const group = container.querySelector<HTMLElement>(".transcript-work-phase-group");
+    expect(group).toHaveAttribute("data-expanded", "true");
+    expect(group).toHaveAttribute("data-active", "true");
+    expect(screen.getByRole("button", { name: "Working · 2 tool updates" })).toBeInTheDocument();
   });
 });

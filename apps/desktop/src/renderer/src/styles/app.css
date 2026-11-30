@@ -43275,7 +43275,8 @@ div.composer-error-row__toggle {
    list, while each pinned header itself stays out of its own pin step so
    keyboard-focusing a stuck header does not jump-scroll (matching #4743). */
 .transcript-list__items .transcript-work-phase-group[data-expanded="true"] > .transcript-work-phase-group__content :where(:focus-visible),
-.transcript-list__items .transcript-activity[data-expanded="true"] > .transcript-activity__details :where(:focus-visible) {
+.transcript-list__items .transcript-activity[data-expanded="true"]:not(.transcript-activity--warning) > :where(:not(.transcript-activity__header, .transcript-thread-tool__header)) :where(:focus-visible),
+.transcript-list__items .transcript-activity[data-expanded="true"]:not(.transcript-activity--warning) > :where(:not(.transcript-activity__header, .transcript-thread-tool__header):focus-visible) {
   scroll-margin-top: calc(
     var(--transcript-pin-group, 0px)
     + var(--transcript-pin-activity, 0px)
@@ -43288,11 +43289,11 @@ div.composer-error-row__toggle {
   scroll-margin-top: 5px;
 }
 
-.transcript-list__items .transcript-activity[data-expanded="true"] > :is(.transcript-activity__header, .transcript-thread-tool__header) :where(:focus-visible) {
+.transcript-list__items .transcript-activity[data-expanded="true"]:not(.transcript-activity--warning) > :is(.transcript-activity__header, .transcript-thread-tool__header) :where(:focus-visible) {
   scroll-margin-top: calc(var(--transcript-pin-group, 0px) + 5px);
 }
 
-.transcript-list__items .transcript-activity__detail[data-expanded="true"] > .transcript-activity__detail-row :where(:focus-visible) {
+.transcript-list__items .transcript-activity:not(.transcript-activity--warning) .transcript-activity__detail[data-expanded="true"] > .transcript-activity__detail-row :where(:focus-visible) {
   scroll-margin-top: calc(
     var(--transcript-pin-group, 0px)
     + var(--transcript-pin-activity, 0px)

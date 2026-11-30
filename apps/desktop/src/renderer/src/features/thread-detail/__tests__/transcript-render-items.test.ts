@@ -263,6 +263,7 @@ describe("buildTranscriptRenderItems", () => {
     expect(items).toEqual([
       {
         type: "workPhaseGroup",
+        active: true,
         activeStartedAt: 1_000,
         id: "work:turn-1:active",
         collapsible: true,
@@ -296,6 +297,7 @@ describe("buildTranscriptRenderItems", () => {
     expect(items).toEqual([
       {
         type: "workPhaseGroup",
+        active: true,
         activeStartedAt: 1_000,
         id: "work:turn-1:active",
         collapsible: true,
@@ -347,6 +349,7 @@ describe("buildTranscriptRenderItems", () => {
       { type: "entry", entry: oldFinal },
       {
         type: "workPhaseGroup",
+        active: true,
         activeStartedAt: 1_000,
         id: "work:turn-2:active",
         collapsible: true,
@@ -658,6 +661,7 @@ describe("buildTranscriptRenderItems", () => {
     })).toEqual([
       {
         type: "workPhaseGroup",
+        active: true,
         id: "work:turn-1:active",
         collapsible: true,
         defaultExpanded: true,
@@ -753,6 +757,7 @@ describe("buildTranscriptRenderItems", () => {
     expect(items).toEqual([
       {
         type: "workPhaseGroup",
+        active: true,
         activeLabelSuffix: " · 2 tool updates",
         activeStartedAt: 1_000,
         id: "work:turn-1:active",
@@ -810,6 +815,7 @@ describe("buildTranscriptRenderItems", () => {
     expect(items).toEqual([
       {
         type: "workPhaseGroup",
+        active: true,
         activeLabelSuffix: " · 4 tool updates",
         activeStartedAt: 1_000,
         id: "work:turn-1:active",
@@ -856,6 +862,7 @@ describe("buildTranscriptRenderItems", () => {
     expect(items).toEqual([
       {
         type: "workPhaseGroup",
+        active: true,
         activeStartedAt: 1_000,
         id: "work:turn-1:active",
         collapsible: true,
@@ -890,6 +897,7 @@ describe("buildTranscriptRenderItems", () => {
     })).toEqual([
       {
         type: "workPhaseGroup",
+        active: true,
         activeStartedAt: 1_000,
         id: "work:turn-1:active",
         collapsible: true,
@@ -906,6 +914,7 @@ describe("buildTranscriptRenderItems", () => {
     })).toEqual([
       {
         type: "workPhaseGroup",
+        active: true,
         activeStartedAt: 1_000,
         id: "work:turn-1:active",
         collapsible: true,
@@ -1117,6 +1126,7 @@ describe("buildTranscriptRenderItems", () => {
       { type: "entry", entry: startedReview },
       {
         type: "workPhaseGroup",
+        active: true,
         activeStartedAt: 1_000,
         activeVerb: "Reviewing",
         id: "work:turn-review:c1:complete",

@@ -975,6 +975,7 @@ export function TranscriptList(props: TranscriptListProps) {
       const body =
         item.type === "workPhaseGroup" ? (
           <TranscriptWorkPhaseGroup
+            active={item.active}
             activeLabelSuffix={item.activeLabelSuffix}
             activeStartedAt={item.activeStartedAt}
             activeVerb={item.activeVerb}

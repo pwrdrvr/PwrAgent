@@ -21,6 +21,8 @@ export type TranscriptRenderItem =
     }
   | {
       type: "workPhaseGroup";
+      /** True while the group represents live in-progress turn or review work. */
+      active?: boolean;
       /** Suffix appended after the live elapsed duration, e.g. " · 4 tool updates". */
       activeLabelSuffix?: string;
       activeStartedAt?: number;
@@ -205,6 +207,7 @@ function groupAntigravityEdits(
 }
 
 type RenderGroup = {
+  active?: boolean;
   activeLabelSuffix?: string;
   activeStartedAt?: number;
   activeVerb?: string;
@@ -232,6 +235,7 @@ function reuseStableRenderGroup(candidate: RenderGroup): RenderGroup {
   if (
     cached
     && cached.id === candidate.id
+    && cached.active === candidate.active
     && cached.collapsible === candidate.collapsible
     && cached.defaultExpanded === candidate.defaultExpanded
     && cached.activeStartedAt === candidate.activeStartedAt
@@ -336,6 +340,7 @@ function buildActiveWorkGroups(
       if (pastThreshold) {
         const activeLabelSuffix = toolUpdateCountSuffix(segmentEntries);
         groups.push(reuseStableRenderGroup({
+          active: true,
           activeStartedAt: startedAt,
           ...(activeLabelSuffix ? { activeLabelSuffix } : {}),
           collapsible: true,
@@ -346,6 +351,7 @@ function buildActiveWorkGroups(
         }));
       } else if (segmentEntries.length >= 2) {
         groups.push(reuseStableRenderGroup({
+          active: true,
           collapsible: true,
           defaultExpanded: true,
           entries: segmentEntries,
@@ -359,6 +365,7 @@ function buildActiveWorkGroups(
       // collapsible under "More work" without creating a second detached
       // "Working for" wrapper.
       groups.push(reuseStableRenderGroup({
+        active: true,
         collapsible: true,
         defaultExpanded: true,
         entries: segmentEntries,
@@ -433,6 +440,7 @@ function buildCompletedGroups(
       // stays open when the review completes.
       ...(liveReview
         ? {
+            active: true,
             activeStartedAt: liveReview.startedAt,
             activeVerb: "Reviewing",
           }

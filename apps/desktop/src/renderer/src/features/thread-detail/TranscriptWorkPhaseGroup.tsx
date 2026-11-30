@@ -22,6 +22,7 @@ import { collectThreadImageGallery } from "./thread-image-gallery";
 import { buildWorkPhaseDisplayItems } from "./work-phase-display-items";
 
 type TranscriptWorkPhaseGroupProps = {
+  active?: boolean;
   activeLabelSuffix?: string;
   activeStartedAt?: number;
   activeVerb?: string;
@@ -65,7 +66,7 @@ export const TranscriptWorkPhaseGroup = memo(function TranscriptWorkPhaseGroup(
   return (
     <div
       className="transcript-work-phase-group"
-      data-active={typeof props.activeStartedAt === "number" ? "true" : undefined}
+      data-active={props.active || typeof props.activeStartedAt === "number" ? "true" : undefined}
       data-expanded={props.collapsible && props.expanded ? "true" : undefined}
     >
       {props.collapsible ? (
