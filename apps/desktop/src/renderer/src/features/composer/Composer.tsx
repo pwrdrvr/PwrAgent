@@ -450,10 +450,10 @@ import {
 import {
   deriveEnvironmentChoice,
   deriveThreadEnvironmentModel,
-  isEnvironmentSelectionSettled,
   resolveEnvironmentActionId,
   type EnvironmentSelection,
 } from "../thread-detail/context-panels/details-model";
+import { useEnvironmentSelection } from "../thread-detail/context-panels/environment-selection-store";
 import { ActiveSubAgentsStrip } from "../thread-detail/ActiveSubAgentsStrip";
 import { ActiveDecisionBatchesStrip } from "../thread-detail/ActiveDecisionBatchesStrip";
 import { ActiveAutomationRunsStrip } from "../automations/ActiveAutomationRunsStrip";
@@ -3375,7 +3375,7 @@ function useComposerController(props: ComposerProps) {
     environmentSetupRetrying,
     setEnvironmentSetupRetrying,
     threadEnvSelecting,
-    setThreadEnvSelecting,
+    threadEnvSelections,
     agentThreadSaving,
     setAgentThreadSaving,
     applicationOpenErrorState,
@@ -3758,8 +3758,12 @@ function useComposerController(props: ComposerProps) {
       [setEnvironmentErrorSlot],
     );
     const [environmentSetupRetrying, setEnvironmentSetupRetrying] = useState(false);
-    const [threadEnvSelecting, setThreadEnvSelecting] =
-      useState<EnvironmentSelection>();
+    // Shared with Details › Thread › Environment, which can make the same
+    // choice; the hook drops it once the thread's runtime catches up.
+    const {
+      selection: threadEnvSelecting,
+      store: threadEnvSelections,
+    } = useEnvironmentSelection(props.thread);
     const [agentThreadSaving, setAgentThreadSaving] = useState(false);
     const {
       active: applicationOpenErrorState,
@@ -3894,25 +3898,6 @@ function useComposerController(props: ComposerProps) {
     const [activeSlashIndex, setActiveSlashIndex] = useState(0);
     const [activeDirectoryRefIndex, setActiveDirectoryRefIndex] = useState(0);
     const [dismissedAutocompleteKey, setDismissedAutocompleteKey] = useState<string>();
-
-    // A settled marker is dropped, so a later runtime change (another window
-    // returning the thread to its old environment) is not read as this
-    // selection still catching up.
-    useEffect(() => {
-      if (!threadEnvSelecting?.applied) {
-        return;
-      }
-      const runtimeEnvironmentId =
-        props.thread?.source === threadEnvSelecting.backend
-        && props.thread.id === threadEnvSelecting.threadId
-          ? props.thread.codexEnvironmentRuntime?.environmentId
-          : undefined;
-      if (isEnvironmentSelectionSettled(threadEnvSelecting, runtimeEnvironmentId)) {
-        setThreadEnvSelecting((current) =>
-          current === threadEnvSelecting ? undefined : current,
-        );
-      }
-    }, [props.thread, threadEnvSelecting]);
 
     useEffect(() => {
       setEnvironmentSetupRetrying(false);
@@ -4151,7 +4136,7 @@ function useComposerController(props: ComposerProps) {
       environmentSetupRetrying,
       setEnvironmentSetupRetrying,
       threadEnvSelecting,
-      setThreadEnvSelecting,
+      threadEnvSelections,
       agentThreadSaving,
       setAgentThreadSaving,
       applicationOpenErrorState,
@@ -11746,7 +11731,7 @@ function useComposerController(props: ComposerProps) {
       threadId: props.thread.id,
     };
     setEnvironmentError(undefined);
-    setThreadEnvSelecting(selecting);
+    threadEnvSelections.choose(selecting);
     props.onPendingStatusChange?.(
       environmentId ? "Selecting environment" : "Clearing environment",
     );
@@ -11760,13 +11745,9 @@ function useComposerController(props: ComposerProps) {
         actionId,
       });
       // Only this call's own marker: a later selection owns the chip now.
-      setThreadEnvSelecting((current) =>
-        current === selecting ? { ...selecting, applied: true } : current,
-      );
+      threadEnvSelections.apply(selecting);
     } catch (error) {
-      setThreadEnvSelecting((current) =>
-        current === selecting ? undefined : current,
-      );
+      threadEnvSelections.fail(selecting);
       setEnvironmentError({
         message: error instanceof Error ? error.message : String(error),
         selectedEnvironmentId: environmentId,
