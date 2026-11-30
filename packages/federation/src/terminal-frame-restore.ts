@@ -4,14 +4,24 @@ import type { Terminal } from "@xterm/headless";
 // xterm's isUnderline() also returns true whenever HAS_EXTENDED is set on bg
 // (including OSC-8 hyperlinks with no SGR underline), so check the real bit.
 const FG_UNDERLINE_BIT = 1 << 28;
+// BgFlags.HAS_EXTENDED in @xterm/headless AttributeData (1 << 28).
+// xterm resets `bg` on DECRC / SGR 0 without zeroing `extended.urlId` or
+// `extended.underlineStyle`, so extended fields are only valid when set.
+const BG_HAS_EXTENDED_BIT = 1 << 28;
 
 type ExtendedAttrLike = {
   urlId?: number;
   underlineStyle?: number;
   underlineColor?: number;
+  _ext?: number;
   isUnderlineColorPalette?: () => boolean;
   isUnderlineColorRGB?: () => boolean;
 };
+
+function activeUrlIdFromAttr(attr: AttrLike | undefined): number {
+  if (!attr || (attr.bg & BG_HAS_EXTENDED_BIT) === 0) return 0;
+  return attr.extended?.urlId ?? 0;
+}
 
 type AttrLike = {
   fg: number;
@@ -101,12 +111,20 @@ function formatSgrFromAttr(attr: AttrLike): string {
   if (attr.isDim()) params.push("2");
   if (attr.isItalic()) params.push("3");
   if ((attr.fg & FG_UNDERLINE_BIT) !== 0) {
-    const style = attr.extended?.underlineStyle ?? 0;
-    params.push(style >= 1 && style <= 5 ? `4:${style}` : "4");
-    if (attr.extended?.isUnderlineColorPalette?.()) {
-      params.push(`58:5:${attr.extended.underlineColor ?? 0}`);
-    } else if (attr.extended?.isUnderlineColorRGB?.()) {
-      const rgb = attr.extended.underlineColor ?? 0;
+    const hasExtended = (attr.bg & BG_HAS_EXTENDED_BIT) !== 0;
+    const ext = hasExtended ? attr.extended : undefined;
+    // xterm's `extended.underlineStyle` getter returns 5 whenever `urlId > 0`;
+    // read the underlying SGR style bits from `_ext` if present.
+    const rawStyle = !ext
+      ? 0
+      : (ext.urlId ?? 0) > 0
+        ? (typeof ext._ext === "number" ? (ext._ext >> 26) & 7 : 0)
+        : (ext.underlineStyle ?? 0);
+    params.push(rawStyle >= 1 && rawStyle <= 5 ? `4:${rawStyle}` : "4");
+    if (ext?.isUnderlineColorPalette?.()) {
+      params.push(`58:5:${ext.underlineColor ?? 0}`);
+    } else if (ext?.isUnderlineColorRGB?.()) {
+      const rgb = ext.underlineColor ?? 0;
       params.push(`58:2::${(rgb >> 16) & 255}:${(rgb >> 8) & 255}:${rgb & 255}`);
     }
   }
@@ -152,10 +170,10 @@ function collectViewportOsc8Sequences(terminal: Terminal, core: InternalTerminal
     let col = 0;
     while (col < terminal.cols) {
       line.getCell(col, cell as never);
-      const urlId = cell.extended?.urlId ?? 0;
-      const width = Math.max(1, cell.getWidth());
-      if (urlId === 0) {
-        col += width;
+      const urlId = activeUrlIdFromAttr(cell);
+      const width = cell.getWidth();
+      if (urlId === 0 || width === 0 || !cell.getChars()) {
+        col += Math.max(1, width);
         continue;
       }
 
@@ -166,7 +184,8 @@ function collectViewportOsc8Sequences(terminal: Terminal, core: InternalTerminal
 
       while (col < terminal.cols) {
         line.getCell(col, cell as never);
-        if ((cell.extended?.urlId ?? 0) !== urlId) break;
+        const chars = cell.getChars();
+        if (activeUrlIdFromAttr(cell) !== urlId || (cell.getWidth() > 0 && !chars)) break;
         const cellWidth = cell.getWidth();
         if (cellWidth > 0 && openSeq) {
           const sgr = formatSgrFromAttr(cell);
@@ -174,7 +193,7 @@ function collectViewportOsc8Sequences(terminal: Terminal, core: InternalTerminal
             runPayload += sgr;
             lastSgr = sgr;
           }
-          runPayload += cell.getChars() || " ";
+          runPayload += chars;
         }
         col += Math.max(1, cellWidth);
       }
@@ -186,6 +205,44 @@ function collectViewportOsc8Sequences(terminal: Terminal, core: InternalTerminal
   }
 
   return chunks.join("");
+}
+
+const CSI_RELATIVE_LEFT_TAIL = new RegExp("\\x1b\\[\\d*D(?:\\x1b\\[[\\d;?:]*[a-zA-Z])*$");
+const CSI_CURSOR_TAIL = new RegExp("\\x1b\\[\\d*(?:;\\d+)?[ABCDHf](?:\\x1b\\[[\\d;?:]*[a-zA-Z])*$");
+
+function endsWithRelativeLeftCursor(serialized: string): boolean {
+  return CSI_RELATIVE_LEFT_TAIL.test(serialized);
+}
+
+function endsWithCursorControl(serialized: string): boolean {
+  return CSI_CURSOR_TAIL.test(serialized);
+}
+
+function buildPendingWrapRestore(
+  terminal: Terminal,
+  core: InternalTerminalCore,
+  cursorRow: number,
+  insertMode: boolean,
+): string | undefined {
+  const buffer = terminal.buffer.active;
+  const line = buffer.getLine(buffer.baseY + buffer.cursorY);
+  if (!line || terminal.cols <= 0) return undefined;
+  const cell = buffer.getNullCell() as unknown as CellLike;
+  let targetCol = terminal.cols - 1;
+  line.getCell(targetCol, cell as never);
+  if (cell.getWidth() === 0 && targetCol > 0) {
+    targetCol -= 1;
+    line.getCell(targetCol, cell as never);
+  }
+  const chars = cell.getChars();
+  if (!chars) return undefined;
+  const urlId = activeUrlIdFromAttr(cell);
+  const openOsc8 = urlId > 0
+    ? formatOsc8Open(core._oscLinkService?.getLinkData?.(urlId))
+    : undefined;
+  return `${insertMode ? "\x1b[4l" : ""}\x1b[${cursorRow};${targetCol + 1}H`
+    + `${formatSgrFromAttr(cell)}${openOsc8 ?? "\x1b]8;;\x07"}${chars}`
+    + `${openOsc8 ? "\x1b]8;;\x07" : ""}${insertMode ? "\x1b[4h" : ""}`;
 }
 
 /**
@@ -207,27 +264,60 @@ export function appendTerminalFrameRestoreSequences(
   const hasScrollRegion = scrollTop !== 0 || scrollBottom !== terminal.rows - 1;
   const origin = Boolean(core.coreService?.decPrivateModes?.origin);
   const curAttr = core._inputHandler?._curAttrData;
-  const activeUrlId = curAttr?.extended?.urlId ?? 0;
+  const activeUrlId = activeUrlIdFromAttr(curAttr);
   const activeOsc8Open = activeUrlId > 0
     ? formatOsc8Open(core._oscLinkService?.getLinkData?.(activeUrlId))
     : undefined;
   const viewportOsc8 = collectViewportOsc8Sequences(terminal, core);
 
-  if (!hasScrollRegion && !origin && !viewportOsc8 && !activeOsc8Open) {
-    return serialized;
+  let baseSerialized = serialized;
+  const altScreenIdx = terminal.buffer.active.type === "alternate"
+    ? baseSerialized.lastIndexOf("\x1b[?1049h")
+    : -1;
+  if (altScreenIdx >= 0) {
+    const afterAlt = altScreenIdx + "\x1b[?1049h".length;
+    if (!baseSerialized.startsWith("\x1b[0m", afterAlt)) {
+      const candidate = `${baseSerialized.slice(0, afterAlt)}\x1b[0m${baseSerialized.slice(afterAlt)}`;
+      if (Buffer.byteLength(candidate) <= byteLimit) {
+        baseSerialized = candidate;
+      }
+    }
   }
 
   const buffer = terminal.buffer.active;
+  const hasRelativeLeftCursorRestore = endsWithRelativeLeftCursor(baseSerialized);
+  const hasPendingWrapCursorRestore = buffer.cursorX >= terminal.cols && endsWithCursorControl(baseSerialized);
+
+  if (
+    !hasScrollRegion
+    && !origin
+    && !viewportOsc8
+    && activeUrlId === 0
+    && !hasRelativeLeftCursorRestore
+    && !hasPendingWrapCursorRestore
+  ) {
+    return baseSerialized;
+  }
+
   const wraparound = Boolean(terminal.modes?.wraparoundMode);
   const insertMode = Boolean(terminal.modes?.insertMode);
   const cursorRow = origin
     ? Math.max(1, Math.min(Math.max(1, scrollBottom - scrollTop + 1), buffer.cursorY - scrollTop + 1))
     : Math.max(1, Math.min(terminal.rows, buffer.cursorY + 1));
   const cursorCol = Math.max(1, Math.min(terminal.cols, buffer.cursorX + 1));
-  const cursorRestore = (hasScrollRegion || origin || Boolean(viewportOsc8))
-    ? `\x1b[${cursorRow};${cursorCol}H`
-    : "";
-  const penRestore = (viewportOsc8 || activeOsc8Open) && curAttr
+  const needsCursorRestore =
+    hasScrollRegion
+    || origin
+    || Boolean(viewportOsc8)
+    || hasRelativeLeftCursorRestore
+    || hasPendingWrapCursorRestore;
+  const pendingWrapRestore = needsCursorRestore && buffer.cursorX >= terminal.cols
+    ? buildPendingWrapRestore(terminal, core, cursorRow, insertMode)
+    : undefined;
+  const cursorRestore = !needsCursorRestore
+    ? ""
+    : pendingWrapRestore ?? `\x1b[${cursorRow};${cursorCol}H`;
+  const penRestore = (viewportOsc8 || activeUrlId > 0 || Boolean(pendingWrapRestore)) && curAttr
     ? `${formatSgrFromAttr(curAttr)}${activeOsc8Open ?? ""}`
     : "";
 
@@ -237,16 +327,19 @@ export function appendTerminalFrameRestoreSequences(
       + `${insertMode ? "\x1b[4h" : ""}${wraparound ? "\x1b[?7h" : ""}${origin ? "\x1b[?6h" : ""}`
     : "";
 
-  const serializedBytes = Buffer.byteLength(serialized);
+  const serializedBytes = Buffer.byteLength(baseSerialized);
   const fullSuffix = `${viewportPatch}${cursorRestore}${penRestore}`;
   if (serializedBytes + Buffer.byteLength(fullSuffix) <= byteLimit) {
-    return serialized + fullSuffix;
+    return baseSerialized + fullSuffix;
   }
 
-  const minimalSuffix = `${cursorRestore}${activeOsc8Open && curAttr ? `${formatSgrFromAttr(curAttr)}${activeOsc8Open}` : ""}`;
+  const minimalPenRestore = (activeUrlId > 0 || Boolean(pendingWrapRestore)) && curAttr
+    ? `${formatSgrFromAttr(curAttr)}${activeOsc8Open ?? ""}`
+    : "";
+  const minimalSuffix = `${cursorRestore}${minimalPenRestore}`;
   if (minimalSuffix && serializedBytes + Buffer.byteLength(minimalSuffix) <= byteLimit) {
-    return serialized + minimalSuffix;
+    return baseSerialized + minimalSuffix;
   }
 
-  return serialized;
+  return baseSerialized;
 }

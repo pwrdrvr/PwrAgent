@@ -78,7 +78,9 @@ function viewportOsc8Links(terminal: Terminal): Array<{ row: number; col: number
 
 function activePenLink(terminal: Terminal): { uri: string; id?: string } | undefined {
   const core = terminalCore(terminal);
-  const urlId = core._inputHandler._curAttrData.extended.urlId;
+  const curAttr = core._inputHandler._curAttrData;
+  if ((curAttr.bg & (1 << 28)) === 0) return undefined;
+  const urlId = curAttr.extended.urlId;
   if (!urlId) return undefined;
   return core._oscLinkService.getLinkData(urlId);
 }
@@ -288,6 +290,101 @@ describe("TerminalReplay", () => {
     } finally {
       restored.dispose();
       await replay.dispose();
+    }
+  });
+
+  // Pinned MBT counterexamples from 500-run VT100/OSC-8/DECSTBM differential search.
+  it("preserves pending-wrap cursor state and relative CUB cursor accuracy after a full-width row", async () => {
+    const cases = [
+      // DECSTBM + full-width row leaves cursorX === cols (pending wrap)
+      "\x1b[1;4r12345678901234567890\x1b]8;;\x07",
+      // Non-default SGR + full-width row causes SerializeAddon to emit CUF clamping to cols - 1
+      "\x1b[38;2;10;20;30;48;5;200m12345678901234567890",
+      // Full-width row + CUP + colon-subparameter SGR causes SerializeAddon CUB to land 1 column early
+      "12345678901234567890\x1b[1;2H\x1b[4:3;58:5:196m",
+    ];
+    for (const payload of cases) {
+      const replay = new TerminalReplay(20, 6);
+      const oracle = createUnicodeTerminal(20, 6);
+      const restored = createUnicodeTerminal(20, 6);
+      try {
+        replay.append(payload, 1);
+        const snapshot = await replay.snapshot();
+        await new Promise<void>((resolve) => oracle.write(payload, resolve));
+        await new Promise<void>((resolve) => restored.write(snapshot.data, resolve));
+        expect({
+          payload,
+          cursorX: restored.buffer.active.cursorX,
+          cursorY: restored.buffer.active.cursorY,
+        }).toEqual({
+          payload,
+          cursorX: oracle.buffer.active.cursorX,
+          cursorY: oracle.buffer.active.cursorY,
+        });
+        await new Promise<void>((resolve) => oracle.write("Z", resolve));
+        await new Promise<void>((resolve) => restored.write("Z", resolve));
+        expect(text(restored)).toBe(text(oracle));
+      } finally {
+        oracle.dispose();
+        restored.dispose();
+        await replay.dispose();
+      }
+    }
+  });
+
+  it("does not resurrect stale OSC-8 links after DECRC or leak underline across alt-screen or wide wrap padding", async () => {
+    const replay = new TerminalReplay(20, 6);
+    const oracle = createUnicodeTerminal(20, 6);
+    const restored = createUnicodeTerminal(20, 6);
+    try {
+      // Alt-screen with open OSC-8 link must not leak SGR underline onto alt-screen text.
+      const altPayload = "\x1b[?1049habc\x1b]8;;https://example.com/a\x07\x1b[1;1H";
+      replay.append(altPayload, 1);
+      const altSnap = await replay.snapshot();
+      await new Promise<void>((resolve) => oracle.write(altPayload, resolve));
+      await new Promise<void>((resolve) => restored.write(altSnap.data, resolve));
+      const restoredCell = restored.buffer.active.getNullCell() as unknown as InternalCell;
+      restored.buffer.active.getLine(0)?.getCell(0, restoredCell as never);
+      expect((restoredCell.fg & (1 << 28)) !== 0).toBe(false);
+
+      // Wide glyph wrapping at right margin inside OSC-8 must not invent a trailing space.
+      const wideReplay = new TerminalReplay(20, 6);
+      const wideRestored = createUnicodeTerminal(20, 6);
+      try {
+        wideReplay.append("\x1b]8;;https://example.com/a\x07\x1b[1;16H✅ok✅ok", 1);
+        const wideSnap = await wideReplay.snapshot();
+        await new Promise<void>((resolve) => wideRestored.write(wideSnap.data, resolve));
+        expect(wideRestored.buffer.active.getLine(0)?.translateToString(true)).toBe("               ✅ok");
+      } finally {
+        wideRestored.dispose();
+        await wideReplay.dispose();
+      }
+    } finally {
+      oracle.dispose();
+      restored.dispose();
+      await replay.dispose();
+    }
+  });
+
+  it("preserves prior lines when restoredHistoryPrelude resets a scroll region that homed the cursor", async () => {
+    const saved = new TerminalReplay(40, 8);
+    saved.append("line-1\r\nline-2\x1b[2;5r", 1);
+    const snapshot = await saved.snapshot();
+    await saved.dispose();
+
+    const resumed = createUnicodeTerminal(40, 8);
+    try {
+      await new Promise<void>((resolve) => resumed.write(`${restoredHistoryPrelude(snapshot)}PROMPT>`, resolve));
+      const allLines = Array.from(
+        { length: resumed.buffer.active.length },
+        (_, idx) => resumed.buffer.active.getLine(idx)?.translateToString(true) ?? "",
+      ).join("\n");
+      expect(allLines).toContain("line-1");
+      expect(allLines).toContain("line-2");
+      expect(allLines).toContain("restored history");
+      expect(allLines).toContain("PROMPT>");
+    } finally {
+      resumed.dispose();
     }
   });
 });

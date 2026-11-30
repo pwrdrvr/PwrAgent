@@ -132,13 +132,18 @@ export function loadGuardedWebLinksAddon(
   const patchedTerminal = terminal as Terminal & {
     registerLinkProvider: (provider: ILinkProvider) => IDisposable;
   };
+  const hadOwnRegister = Object.prototype.hasOwnProperty.call(patchedTerminal, "registerLinkProvider");
   const previousRegister = patchedTerminal.registerLinkProvider;
   patchedTerminal.registerLinkProvider = (provider: ILinkProvider) =>
     originalRegister(guardLinkProvider(provider));
   try {
     terminal.loadAddon(addon);
   } finally {
-    patchedTerminal.registerLinkProvider = previousRegister;
+    if (hadOwnRegister) {
+      patchedTerminal.registerLinkProvider = previousRegister;
+    } else {
+      delete (patchedTerminal as { registerLinkProvider?: unknown }).registerLinkProvider;
+    }
   }
   return addon;
 }
@@ -207,6 +212,7 @@ export function findWorkspaceFileLinks(
   }
 
   const matches: WorkspaceFileLinkMatch[] = [];
+  let urlCursor = 0;
   FILE_TOKEN_PATTERN.lastIndex = 0;
   let tokenMatch: RegExpExecArray | null;
   while ((tokenMatch = FILE_TOKEN_PATTERN.exec(lineText)) !== null) {
@@ -217,7 +223,10 @@ export function findWorkspaceFileLinks(
     if (!rawText) continue;
     const endIndex = startIndex + rawText.length;
 
-    if (urlSpans.some((span) => startIndex < span.end && endIndex > span.start)) {
+    while (urlCursor < urlSpans.length && urlSpans[urlCursor]!.end <= startIndex) {
+      urlCursor += 1;
+    }
+    if (urlCursor < urlSpans.length && endIndex > urlSpans[urlCursor]!.start) {
       continue;
     }
     // Reject tokens immediately preceded by `://`, `@`, or identifier chars
@@ -352,9 +361,74 @@ function positiveInt(value: string | undefined): number | undefined {
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
+type RowTextMapping = {
+  rowIndex: number;
+  text: string;
+  startOffset: number;
+  /** 1-based starting terminal column for each UTF-16 code unit in `text`. */
+  startCols: number[];
+  /** 1-based ending terminal column for each UTF-16 code unit in `text`. */
+  endCols: number[];
+};
+
+const MAX_WRAP_LOOKBACK_ROWS = 8;
+const MAX_WRAP_LOOKAHEAD_ROWS = 8;
+
+function extractRowTextAndColumns(
+  line: IBufferLine,
+  cols: number,
+  trimRight: boolean,
+  reusableCell: ReturnType<Terminal["buffer"]["active"]["getNullCell"]> | undefined,
+): { text: string; startCols: number[]; endCols: number[] } {
+  if (typeof line.getCell !== "function" || cols <= 0) {
+    const text = line.translateToString(trimRight);
+    const startCols: number[] = new Array(text.length);
+    const endCols: number[] = new Array(text.length);
+    for (let i = 0; i < text.length; i += 1) {
+      startCols[i] = i + 1;
+      endCols[i] = i + 1;
+    }
+    return { text, startCols, endCols };
+  }
+
+  let rawText = "";
+  const startCols: number[] = [];
+  const endCols: number[] = [];
+  let lastNonEmptyLength = 0;
+  const maxCol = Math.min(cols, typeof line.length === "number" ? line.length : cols);
+
+  for (let col = 0; col < maxCol; col += 1) {
+    const cell = line.getCell(col, reusableCell);
+    if (!cell) continue;
+    const width = cell.getWidth();
+    if (width === 0) continue;
+    const chars = cell.getChars();
+    const emitted = chars || " ";
+    const cellStart = col + 1;
+    const cellEnd = col + Math.max(1, width);
+    rawText += emitted;
+    for (let i = 0; i < emitted.length; i += 1) {
+      startCols.push(cellStart);
+      endCols.push(cellEnd);
+    }
+    if (chars && chars !== " ") {
+      lastNonEmptyLength = rawText.length;
+    }
+  }
+
+  if (trimRight && lastNonEmptyLength < rawText.length) {
+    return {
+      text: rawText.slice(0, lastNonEmptyLength),
+      startCols: startCols.slice(0, lastNonEmptyLength),
+      endCols: endCols.slice(0, lastNonEmptyLength),
+    };
+  }
+  return { text: rawText, startCols, endCols };
+}
+
 /**
  * Registers a guarded xterm link provider for workspace `file:line:col` paths,
- * supporting wrapped logical lines across terminal rows.
+ * supporting wrapped logical lines across terminal rows and wide/emoji glyphs.
  */
 export function createWorkspaceFileLinkProvider(
   terminal: Terminal,
@@ -372,27 +446,34 @@ export function createWorkspaceFileLinkProvider(
         return;
       }
 
-      // Walk back to the start of the wrapped logical line.
+      // Walk back to the start of the wrapped logical line within a bounded window
+      // so hovering a deeply wrapped line stays O(1) and always includes `zeroBasedLine`.
       let startRow = zeroBasedLine;
-      while (startRow > 0) {
+      while (startRow > 0 && zeroBasedLine - startRow < MAX_WRAP_LOOKBACK_ROWS) {
         const line = buffer.getLine(startRow);
         if (!line?.isWrapped) break;
         startRow -= 1;
       }
 
-      // Collect all physical rows belonging to this logical line (bounded).
-      const rows: Array<{ rowIndex: number; text: string; startOffset: number }> = [];
+      const endRowLimit = Math.min(buffer.length - 1, zeroBasedLine + MAX_WRAP_LOOKAHEAD_ROWS);
+      const reusableCell = typeof buffer.getNullCell === "function" ? buffer.getNullCell() : undefined;
+      const rows: RowTextMapping[] = [];
       let fullText = "";
-      const maxRows = 16;
-      for (let rowIndex = startRow; rowIndex < buffer.length && rows.length < maxRows; rowIndex += 1) {
+      for (let rowIndex = startRow; rowIndex <= endRowLimit; rowIndex += 1) {
         const line: IBufferLine | undefined = buffer.getLine(rowIndex);
         if (!line) break;
         if (rowIndex > startRow && !line.isWrapped) break;
-        const nextLine = buffer.getLine(rowIndex + 1);
+        const nextLine = rowIndex < endRowLimit ? buffer.getLine(rowIndex + 1) : undefined;
         const trimRight = !nextLine?.isWrapped;
-        const text = line.translateToString(trimRight);
-        rows.push({ rowIndex, text, startOffset: fullText.length });
-        fullText += text;
+        const mapped = extractRowTextAndColumns(line, terminal.cols, trimRight, reusableCell);
+        rows.push({
+          rowIndex,
+          text: mapped.text,
+          startOffset: fullText.length,
+          startCols: mapped.startCols,
+          endCols: mapped.endCols,
+        });
+        fullText += mapped.text;
       }
 
       const matches = findWorkspaceFileLinks(fullText, options.getCwd());
@@ -403,8 +484,8 @@ export function createWorkspaceFileLinkProvider(
 
       const links: ILink[] = [];
       for (const match of matches) {
-        const startPos = offsetToBufferPosition(rows, match.startIndex);
-        const endPos = offsetToBufferPosition(rows, match.endIndex - 1);
+        const startPos = offsetToBufferPosition(rows, match.startIndex, "start");
+        const endPos = offsetToBufferPosition(rows, match.endIndex - 1, "end");
         if (!startPos || !endPos) continue;
         // Only emit links that intersect the requested physical line.
         if (bufferLineNumber < startPos.y || bufferLineNumber > endPos.y) continue;
@@ -436,14 +517,18 @@ export function createWorkspaceFileLinkProvider(
 }
 
 function offsetToBufferPosition(
-  rows: readonly { rowIndex: number; text: string; startOffset: number }[],
+  rows: readonly RowTextMapping[],
   offset: number,
+  edge: "start" | "end",
 ): { x: number; y: number } | undefined {
   for (const row of rows) {
     const rowEnd = row.startOffset + row.text.length;
     if (offset >= row.startOffset && offset < rowEnd) {
+      const localOffset = offset - row.startOffset;
+      const col = edge === "start" ? row.startCols[localOffset] : row.endCols[localOffset];
+      if (col === undefined) return undefined;
       return {
-        x: offset - row.startOffset + 1,
+        x: col,
         y: row.rowIndex + 1,
       };
     }

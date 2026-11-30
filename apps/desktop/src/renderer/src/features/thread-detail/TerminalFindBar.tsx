@@ -61,24 +61,27 @@ export function TerminalFindBar({
       ? `${resultIndex >= 0 ? resultIndex + 1 : 1} of ${resultCount}`
       : "No results";
 
-  const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
+  const handleContainerKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
       onClose();
       return;
     }
+    if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
+      event.preventDefault();
+      event.stopPropagation();
+      inputRef.current?.focus();
+      inputRef.current?.select();
+    }
+  };
+
+  const handleInputKeyDown = (event: KeyboardEvent<HTMLInputElement>) => {
     if (event.key === "Enter") {
       event.preventDefault();
       event.stopPropagation();
       if (event.shiftKey) onFindPrevious();
       else onFindNext();
-      return;
-    }
-    if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === "f") {
-      event.preventDefault();
-      event.stopPropagation();
-      inputRef.current?.select();
     }
   };
 
@@ -87,6 +90,7 @@ export function TerminalFindBar({
       className="terminal-find-bar"
       role="search"
       aria-label="Find in terminal"
+      onKeyDown={handleContainerKeyDown}
       onPointerDown={(event) => event.stopPropagation()}
     >
       <input
@@ -97,7 +101,7 @@ export function TerminalFindBar({
         placeholder="Find in terminal…"
         value={query}
         onChange={(event) => onQueryChange(event.target.value)}
-        onKeyDown={handleKeyDown}
+        onKeyDown={handleInputKeyDown}
       />
       <span
         className={`terminal-find-bar__count${hasQuery && resultCount === 0 ? " is-empty" : ""}`}

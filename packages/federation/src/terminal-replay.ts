@@ -18,13 +18,17 @@ export type TerminalOutputFrame = { seq: number; timestamp: number; data: string
  * divider, so the new shell's first prompt lands under the old history and
  * nobody mistakes the old output for the new shell's.
  */
+const CSI_SCROLL_REGION_PATTERN = new RegExp("\\x1b\\[\\d+;\\d+r");
+
 export function restoredHistoryPrelude(snapshot: { data: string }): string {
   // The serializer replays the saved program's state: an alternate screen
   // (vim, less), scroll regions, origin mode, open OSC-8 links, and terminal
   // modes such as mouse reporting. The new shell starts in a plain terminal,
   // so leave all of that without homing the cursor over restored lines.
   const leaveAltScreen = snapshot.data.includes("\x1b[?1049h") ? "\x1b[?1049l" : "";
-  const resetRegionAndOrigin = snapshot.data.includes("\x1b[?6h")
+  const hasOriginOrScrollRegion = snapshot.data.includes("\x1b[?6h")
+    || CSI_SCROLL_REGION_PATTERN.test(snapshot.data);
+  const resetRegionAndOrigin = hasOriginOrScrollRegion
     ? "\x1b[?6l\x1b[r\x1b[999;1H"
     : "\x1b7\x1b[r\x1b8";
   return `${snapshot.data}${leaveAltScreen}${resetRegionAndOrigin}${PLAIN_TERMINAL_MODES}\r\n`

@@ -75,4 +75,37 @@ describe("TerminalFindBar", () => {
 
     expect(screen.getByText("No results")).toBeInTheDocument();
   });
+
+  it("handles Escape and Cmd/Ctrl+F even when focus is on a Find bar action button", () => {
+    const onClose = vi.fn();
+    render(
+      <TerminalFindBar
+        open
+        query="needle"
+        caseSensitive={false}
+        regex={false}
+        resultIndex={0}
+        resultCount={1}
+        focusSequence={1}
+        onQueryChange={vi.fn()}
+        onToggleCaseSensitive={vi.fn()}
+        onToggleRegex={vi.fn()}
+        onFindNext={vi.fn()}
+        onFindPrevious={vi.fn()}
+        onClose={onClose}
+      />,
+    );
+
+    const matchCaseButton = screen.getByRole("button", { name: "Match case" });
+    const input = screen.getByRole("textbox", { name: "Find in terminal" });
+    matchCaseButton.focus();
+    expect(matchCaseButton).toHaveFocus();
+
+    fireEvent.keyDown(matchCaseButton, { key: "f", metaKey: true });
+    expect(input).toHaveFocus();
+
+    matchCaseButton.focus();
+    fireEvent.keyDown(matchCaseButton, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });

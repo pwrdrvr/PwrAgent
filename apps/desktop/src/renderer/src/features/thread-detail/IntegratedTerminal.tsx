@@ -258,6 +258,7 @@ export function IntegratedTerminal({
         }
       } catch {
         // Invalid regex while the user is still typing must never crash the pane.
+        searchAddon.clearDecorations();
         setFindResult({ index: -1, count: 0 });
       }
     },
