@@ -1,10 +1,28 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import { isUnitRunComplete } from "./retry-failures.mjs";
 
 const testFailureBeforeShutdown = 2;
 const maxLoggedFailures = 20;
+// A step timeout kills the process without a signal Vitest can act on, so
+// onTestRunEnd never writes. Keep a `running` report on disk for the retry
+// step to explain; one write per interval bounds the cost of large reports.
+export const progressIntervalMs = 10_000;
+
+function writeReport(destination, report) {
+  // Rename so a kill mid-write cannot leave a truncated report. Windows can
+  // refuse to replace a file that a scanner holds open; write in place then.
+  const content = JSON.stringify(report);
+  const partial = `${destination}.${process.pid}.tmp`;
+  try {
+    writeFileSync(partial, content);
+    renameSync(partial, destination);
+  } catch {
+    rmSync(partial, { force: true, recursive: true });
+    writeFileSync(destination, content);
+  }
+}
 
 function excerpt(text, maxBytes) {
   if (typeof text !== "string" || !text) return undefined;
@@ -26,6 +44,28 @@ function describeFailure(error) {
   };
 }
 
+function describeModule(module, startedTests, finishedTests) {
+  return {
+    project: module.project.name,
+    file: module.moduleId,
+    key: JSON.stringify([module.project.name, module.moduleId]),
+    errors: module.errors().length
+      + [...module.children.allSuites()].reduce((sum, suite) => sum + suite.errors().length, 0),
+    tests: [...module.children.allTests()].map((test) => {
+      const { state, errors } = test.result();
+      return {
+        id: test.id,
+        name: test.fullName,
+        state,
+        mode: test.options.mode,
+        started: startedTests.has(test.id),
+        completed: finishedTests.has(test.id),
+        ...(state === "failed" ? { failure: describeFailure(errors?.[0]) } : {}),
+      };
+    }),
+  };
+}
+
 // Keep this report separate from the JSON timings report.
 export default class CiRetryReporter {
   planned = [];
@@ -34,6 +74,12 @@ export default class CiRetryReporter {
   startedTests = new Set();
   finishedTests = new Set();
   loggedFailures = 0;
+  finishedSuites = [];
+  lastProgressAt = 0;
+
+  constructor({ now = Date.now } = {}) {
+    this.now = now;
+  }
 
   onInit(context) {
     this.context = context;
@@ -43,10 +89,41 @@ export default class CiRetryReporter {
     // Vitest announces the already-selected shard before starting its pool.
     this.planned = specifications.map((specification) => JSON.stringify([specification.project.name, specification.moduleId]));
     this.loggedFailures = 0;
+    this.startedAt = this.now();
+    this.writeProgress();
   }
 
   onTestModuleEnd(module) {
     this.finished.push(JSON.stringify([module.project.name, module.moduleId]));
+    this.finishedSuites.push(describeModule(module, this.startedTests, this.finishedTests));
+    if (this.now() - this.lastProgressAt >= progressIntervalMs) this.writeProgress();
+  }
+
+  // Progress is diagnostic only: a failed write must not fail the run, and
+  // onTestRunEnd still requires the destination.
+  writeProgress() {
+    const destination = process.env.PWRAGENT_CI_TEST_REPORT;
+    this.lastProgressAt = this.now();
+    if (!destination) return;
+    const finished = new Set(this.finished);
+    try {
+      mkdirSync(path.dirname(destination), { recursive: true });
+      writeReport(destination, {
+        complete: false,
+        shutdownComplete: false,
+        reason: "running",
+        completion: {
+          plannedModules: this.planned.length,
+          finishedModules: this.finished.length,
+          elapsedMs: this.lastProgressAt - this.startedAt,
+          unfinishedModules: this.planned.filter((key) => !finished.has(key)).map((key) => JSON.parse(key)),
+        },
+        unhandledErrors: 0,
+        suites: this.finishedSuites,
+      });
+    } catch (error) {
+      console.warn(`CI reporter could not write progress: ${error.message}`);
+    }
   }
 
   onTestModuleCollected(module) {
@@ -77,25 +154,7 @@ export default class CiRetryReporter {
   onTestRunEnd(modules, unhandledErrors, reason) {
     const destination = process.env.PWRAGENT_CI_TEST_REPORT;
     if (!destination) throw new Error("PWRAGENT_CI_TEST_REPORT is required");
-    const suites = modules.map((module) => ({
-      project: module.project.name,
-      file: module.moduleId,
-      key: JSON.stringify([module.project.name, module.moduleId]),
-      errors: module.errors().length
-        + [...module.children.allSuites()].reduce((sum, suite) => sum + suite.errors().length, 0),
-      tests: [...module.children.allTests()].map((test) => {
-        const { state, errors } = test.result();
-        return {
-          id: test.id,
-          name: test.fullName,
-          state,
-          mode: test.options.mode,
-          started: this.startedTests.has(test.id),
-          completed: this.finishedTests.has(test.id),
-          ...(state === "failed" ? { failure: describeFailure(errors?.[0]) } : {}),
-        };
-      }),
-    }));
+    const suites = modules.map((module) => describeModule(module, this.startedTests, this.finishedTests));
     mkdirSync(path.dirname(destination), { recursive: true });
     const completedModules = new Set(this.finished);
     const report = {
@@ -112,7 +171,7 @@ export default class CiRetryReporter {
       unhandledErrors: unhandledErrors.length,
       suites,
     };
-    writeFileSync(destination, JSON.stringify(report));
+    writeReport(destination, report);
 
     // Vitest sets exitCode to 1 for both a failing test and a later close
     // error. Give the test failure a distinct code until shutdown finishes.
@@ -129,7 +188,7 @@ export default class CiRetryReporter {
     process.once("exit", (code) => {
       if (!drained || code !== codeBeforeShutdown) return;
       if (expectedExitCode === 1) process.exitCode = expectedExitCode;
-      writeFileSync(destination, JSON.stringify({ ...report, shutdownComplete: true }));
+      writeReport(destination, { ...report, shutdownComplete: true });
     });
   }
 }
