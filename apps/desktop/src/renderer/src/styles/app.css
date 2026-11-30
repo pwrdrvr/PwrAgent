@@ -34867,6 +34867,15 @@ ul.transcript-message__list > li::marker {
   text-decoration-color: currentColor;
 }
 
+/* Code inside a link: [`url`](url), or a code span holding one URL.
+   Inline, not inline-block: a long URL wraps with the sentence instead of
+   becoming its own full-width box, and the link's underline reaches it. */
+.transcript-message__link > .transcript-message__code {
+  display: inline;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
 .thread-markdown__file-link {
   display: inline;
 }
