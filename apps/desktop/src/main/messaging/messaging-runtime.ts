@@ -1684,8 +1684,8 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
   }
 
   async handleThreadTodosChanged(event: ThreadTodosChangedEvent): Promise<void> {
-    for (const runtime of [this, ...this.namedConnections.values()]) {
-      for (const controller of runtime.controllers) {
+    await Promise.allSettled(
+      this.allControllers().map(async (controller) => {
         try {
           await controller.handleThreadTodosChanged(event);
         } catch (error) {
@@ -1693,8 +1693,8 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
             error: error instanceof Error ? error.message : String(error),
           });
         }
-      }
-    }
+      }),
+    );
   }
 
   async listNamedBindings(thread?: { backend: AppServerBackendKind; threadId: string }, includeOffline = false): Promise<MessagingBindingRecord[]> {

@@ -1,4 +1,9 @@
-import { codexSpeedOptions, selectedCodexSpeed, type CodexSpeed } from "@pwragent/shared/codex-speed";
+import {
+  CODEX_SPEED_LABELS,
+  codexSpeedOptions,
+  selectedCodexSpeed,
+  type CodexSpeed,
+} from "@pwragent/shared/codex-speed";
 import { displayedReasoningEffort, reasoningEffortsForModel } from "@pwragent/shared/model-defaults";
 import {
   resolveThreadTodoMergeMethod,
@@ -30,7 +35,11 @@ import {
   type MessagingSurfaceAction,
 } from "@pwragent/messaging-interface";
 import { buildMessagingModelMenuActions } from "./messaging-model-menu";
-import { formatExecutionModeLabel } from "./messaging-status-card";
+import {
+  formatExecutionModeLabel,
+  formatPermissionsActionDisplayLabel,
+  formatPermissionsLineDisplayLabel,
+} from "./messaging-status-card";
 
 const TODO_DETAIL_MAX_LENGTH = 360;
 const TODO_ITEM_DISPLAY_LIMIT = 6;
@@ -58,12 +67,14 @@ export type MessagingTodoDraftConfig = {
   workMode?: ThreadTodoWorkMode;
   placement?: ThreadTodoPlacement;
   fullAccessConfirmedAt?: number;
+  fullAccessConfirmedByActorId?: string;
 };
 
 export type MessagingTodoNavigatorState = {
   selectedTodoId?: string;
   selectedIndex: number;
   activeSubmode?: MessagingTodoSubmode;
+  lastRenderedFingerprint?: string;
   draftsByTodoId: Record<string, MessagingTodoDraftConfig>;
 };
 
@@ -126,6 +137,9 @@ export function reconcileTodoNavigatorSelection(
         selectedTodoId: state.selectedTodoId,
         selectedIndex: existingIndex,
         activeSubmode: state.activeSubmode,
+        ...(state.lastRenderedFingerprint
+          ? { lastRenderedFingerprint: state.lastRenderedFingerprint }
+          : {}),
         draftsByTodoId,
       };
     }
@@ -337,11 +351,21 @@ export function buildTodoNavigatorIntent(params: {
     ? codexSpeedOptions(
         modelOption,
         params.destinationBackendSummary?.codexFastAllowed !== false,
-      )
+      ).filter((speed) => !(startConfig.instanceId && speed === "ultrafast"))
     : [];
   const supportsSpeed = Boolean(
     startConfig?.backend === "codex" && speedChoices.length > 1,
   );
+  const effectiveSpeed: CodexSpeed | undefined = startConfig && supportsSpeed
+    ? (startConfig.speed && speedChoices.includes(startConfig.speed)
+        ? startConfig.speed
+        : "standard")
+    : undefined;
+  const providerDisplayLabel = startConfig
+    ? (params.destinationBackendSummary?.label
+        ?? params.availableBackends?.find((candidate) => candidate.kind === startConfig.backend)?.label
+        ?? startConfig.backend)
+    : undefined;
   const hasMultipleProviders = (params.availableBackends?.length ?? 0) > 1;
   const hasRemoteMachines = (params.machineTargets?.some((target) => !target.isLocal) ?? false)
     || Boolean(startConfig?.instanceId);
@@ -358,19 +382,19 @@ export function buildTodoNavigatorIntent(params: {
   }
   appendTodoItemsLines(lines, todo);
   if (startConfig) {
-    const providerLabel =
-      params.destinationBackendSummary?.label ?? startConfig.backend;
-    lines.push(`Provider: ${providerLabel}`);
+    lines.push(`Provider: ${providerDisplayLabel ?? startConfig.backend}`);
     lines.push(`Model: ${startConfig.model ?? "Default"}`);
     if (supportsReasoning) {
       lines.push(`Reasoning: ${displayedReasoning ?? "default"}`);
     }
-    if (supportsSpeed) {
-      lines.push(`Speed: ${formatCodexSpeedLabel(startConfig.speed ?? "standard")}`);
+    if (supportsSpeed && effectiveSpeed) {
+      lines.push(`Speed: ${CODEX_SPEED_LABELS[effectiveSpeed]}`);
     }
     lines.push(`Machine: ${startConfig.instanceLabel}`);
-    lines.push(`Access: ${formatExecutionModeLabel(startConfig.executionMode)}`);
-    lines.push(`Work mode: ${formatWorkModeLabel(startConfig.workMode)}`);
+    lines.push(
+      `Permissions: ${formatPermissionsLineDisplayLabel({ current: startConfig.executionMode })}`,
+    );
+    lines.push(`Workspace: ${formatWorkModeLabel(startConfig.workMode)}`);
     lines.push(
       `Placement: ${formatPlacementLabel(startConfig.placement)}${
         startConfig.placementLocked ? " (fixed)" : ""
@@ -418,6 +442,8 @@ export function buildTodoNavigatorIntent(params: {
     total,
     blockingCount: blocking.length,
     startConfig,
+    providerDisplayLabel,
+    effectiveSpeed,
     displayedReasoning,
     supportsReasoning,
     supportsSpeed,
@@ -427,17 +453,23 @@ export function buildTodoNavigatorIntent(params: {
     capabilityProfile: params.capabilityProfile,
   });
 
+  const canEditInPlace = params.capabilityProfile?.text.supportsMessageEdit !== false;
   return {
     id: params.id,
     kind: "status",
     bindingId: binding.id,
     createdAt: params.createdAt,
-    delivery: {
-      mode: binding.todoSurface ? "update" : "present",
-      fallback: "present_new",
-      pin: binding.pinnedTodoSurface ? undefined : true,
-    },
-    targetSurface: binding.todoSurface,
+    delivery: canEditInPlace
+      ? {
+          mode: binding.todoSurface ? "update" : "present",
+          fallback: "present_new",
+          pin: binding.pinnedTodoSurface ? undefined : true,
+        }
+      : {
+          mode: "present",
+          fallback: "present_new",
+        },
+    targetSurface: canEditInPlace ? binding.todoSurface : undefined,
     status: "idle",
     text: lines.join("\n"),
     actions,
@@ -450,6 +482,8 @@ function buildTodoNavigatorActions(params: {
   total: number;
   blockingCount: number;
   startConfig?: MessagingResolvedTodoStartConfig;
+  providerDisplayLabel?: string;
+  effectiveSpeed?: CodexSpeed;
   displayedReasoning?: string;
   supportsReasoning: boolean;
   supportsSpeed: boolean;
@@ -462,17 +496,17 @@ function buildTodoNavigatorActions(params: {
   const baseValue = { todoId: todo.id };
   const actions: MessagingSurfaceAction[] = [];
 
-  // Primary dispatch / completion action (highest priority).
-  if (todo.action) {
+  // Primary dispatch / completion action (highest priority). Omit while blocked
+  // so no provider silently filters out a disabled action after it consumes a slot.
+  if (todo.action && params.blockingCount === 0) {
     const primary = primaryDispatchAction(todo, params.mergeMethods);
     actions.push({
       ...primary,
       style: "primary",
       priority: 1,
       value: baseValue,
-      ...(params.blockingCount > 0 ? { disabled: true } : {}),
     });
-  } else if (params.blockingCount === 0) {
+  } else if (!todo.action && params.blockingCount === 0) {
     actions.push({
       id: "todo:done",
       label: "Mark done",
@@ -529,9 +563,9 @@ function buildTodoNavigatorActions(params: {
     });
     actions.push({
       id: "todo:config:access",
-      label: `Access: ${formatExecutionModeLabel(startConfig.executionMode)}`,
+      label: `Permissions: ${formatPermissionsActionDisplayLabel({ current: startConfig.executionMode })}`,
       style: "secondary",
-      fallbackText: "access",
+      fallbackText: "permissions",
       priority: 5,
       value: baseValue,
     });
@@ -558,7 +592,7 @@ function buildTodoNavigatorActions(params: {
     if (params.hasMultipleProviders) {
       actions.push({
         id: "todo:config:provider",
-        label: `Provider: ${startConfig.backend}`,
+        label: `Provider: ${params.providerDisplayLabel ?? startConfig.backend}`,
         style: "secondary",
         fallbackText: "provider",
         priority: 8,
@@ -567,9 +601,9 @@ function buildTodoNavigatorActions(params: {
     }
     actions.push({
       id: "todo:config:work-mode",
-      label: `Work mode: ${formatWorkModeLabel(startConfig.workMode)}`,
+      label: `Workspace: ${formatWorkModeLabel(startConfig.workMode)}`,
       style: "secondary",
-      fallbackText: "work mode",
+      fallbackText: "workspace",
       priority: 9,
       value: baseValue,
     });
@@ -583,10 +617,10 @@ function buildTodoNavigatorActions(params: {
         value: baseValue,
       });
     }
-    if (params.supportsSpeed) {
+    if (params.supportsSpeed && params.effectiveSpeed) {
       actions.push({
         id: "todo:config:speed",
-        label: `Speed: ${formatCodexSpeedLabel(startConfig.speed ?? "standard")}`,
+        label: `Speed: ${CODEX_SPEED_LABELS[params.effectiveSpeed]}`,
         style: "secondary",
         fallbackText: "speed",
         priority: 11,
@@ -672,13 +706,14 @@ export function buildTodoProviderPickerIntent(params: {
     todoConfigBackAction(params.todo.id),
   ];
 
+  const submode = todoSubmodeDelivery(params.binding, params.capabilityProfile);
   return {
     id: params.id,
     kind: "single_select",
     bindingId: params.binding.id,
     createdAt: params.createdAt,
-    delivery: todoSubmodeDelivery(params.binding),
-    targetSurface: params.binding.todoSurface,
+    delivery: submode.delivery,
+    targetSurface: submode.targetSurface,
     prompt: `Select provider for "${truncateTodoText(params.todo.title, 80)}"`,
     fallbackText: "Choose a provider or tap Back.",
     choices: applyActionCapabilityLimits(actions, params.capabilityProfile),
@@ -690,6 +725,7 @@ export function buildTodoModelPickerIntent(params: {
   binding: MessagingBindingRecord;
   todo: ThreadTodo;
   destinationBackend: AppServerBackendKind;
+  destinationBackendLabel?: string;
   currentModelId?: string;
   models: readonly BackendModelOption[];
   menuValue?: MessagingJsonValue;
@@ -710,14 +746,15 @@ export function buildTodoModelPickerIntent(params: {
     ...action,
     value: attachTodoIdToValue(action.value, params.todo.id),
   }));
+  const submode = todoSubmodeDelivery(params.binding, params.capabilityProfile);
   return {
     id: params.id,
     kind: "single_select",
     bindingId: params.binding.id,
     createdAt: params.createdAt,
-    delivery: todoSubmodeDelivery(params.binding),
-    targetSurface: params.binding.todoSurface,
-    prompt: `Select model (${params.destinationBackend}) for "${truncateTodoText(params.todo.title, 80)}"`,
+    delivery: submode.delivery,
+    targetSurface: submode.targetSurface,
+    prompt: `Select model (${params.destinationBackendLabel ?? params.destinationBackend}) for "${truncateTodoText(params.todo.title, 80)}"`,
     fallbackText: "Choose a model or tap Back.",
     choices: actions,
   };
@@ -743,13 +780,14 @@ export function buildTodoReasoningPickerIntent(params: {
     })),
     todoConfigBackAction(params.todo.id),
   ];
+  const submode = todoSubmodeDelivery(params.binding, params.capabilityProfile);
   return {
     id: params.id,
     kind: "single_select",
     bindingId: params.binding.id,
     createdAt: params.createdAt,
-    delivery: todoSubmodeDelivery(params.binding),
-    targetSurface: params.binding.todoSurface,
+    delivery: submode.delivery,
+    targetSurface: submode.targetSurface,
     prompt: `Select reasoning effort for "${truncateTodoText(params.todo.title, 80)}"`,
     fallbackText: "Choose a reasoning effort or tap Back.",
     choices: applyActionCapabilityLimits(actions, params.capabilityProfile),
@@ -768,7 +806,7 @@ export function buildTodoSpeedPickerIntent(params: {
   const actions: MessagingSurfaceAction[] = [
     ...params.speeds.map((speed, index) => ({
       id: "todo:config:set-speed",
-      label: `${formatCodexSpeedLabel(speed)}${speed === params.currentSpeed ? " (current)" : ""}`,
+      label: `${CODEX_SPEED_LABELS[speed]}${speed === params.currentSpeed ? " (current)" : ""}`,
       fallbackText: String(index + 1),
       style: "secondary" as const,
       priority: 10 + index,
@@ -776,13 +814,14 @@ export function buildTodoSpeedPickerIntent(params: {
     })),
     todoConfigBackAction(params.todo.id),
   ];
+  const submode = todoSubmodeDelivery(params.binding, params.capabilityProfile);
   return {
     id: params.id,
     kind: "single_select",
     bindingId: params.binding.id,
     createdAt: params.createdAt,
-    delivery: todoSubmodeDelivery(params.binding),
-    targetSurface: params.binding.todoSurface,
+    delivery: submode.delivery,
+    targetSurface: submode.targetSurface,
     prompt: `Select Codex speed for "${truncateTodoText(params.todo.title, 80)}"`,
     fallbackText: "Choose a speed or tap Back.",
     choices: applyActionCapabilityLimits(actions, params.capabilityProfile),
@@ -811,6 +850,7 @@ export function buildTodoMachinePickerIntent(params: {
         priority: 10 + index,
         value: {
           todoId: params.todo.id,
+          index,
           ...(machine.instanceId ? { instanceId: machine.instanceId } : {}),
           instanceLabel: machine.label,
         },
@@ -818,13 +858,14 @@ export function buildTodoMachinePickerIntent(params: {
     }),
     todoConfigBackAction(params.todo.id),
   ];
+  const submode = todoSubmodeDelivery(params.binding, params.capabilityProfile);
   return {
     id: params.id,
     kind: "single_select",
     bindingId: params.binding.id,
     createdAt: params.createdAt,
-    delivery: todoSubmodeDelivery(params.binding),
-    targetSurface: params.binding.todoSurface,
+    delivery: submode.delivery,
+    targetSurface: submode.targetSurface,
     prompt: `Select machine for "${truncateTodoText(params.todo.title, 80)}"`,
     fallbackText: "Choose a machine or tap Back.",
     choices: applyActionCapabilityLimits(actions, params.capabilityProfile),
@@ -854,15 +895,16 @@ export function buildTodoAccessPickerIntent(params: {
     })),
     todoConfigBackAction(params.todo.id),
   ];
+  const submode = todoSubmodeDelivery(params.binding, params.capabilityProfile);
   return {
     id: params.id,
     kind: "single_select",
     bindingId: params.binding.id,
     createdAt: params.createdAt,
-    delivery: todoSubmodeDelivery(params.binding),
-    targetSurface: params.binding.todoSurface,
-    prompt: `Select access level for "${truncateTodoText(params.todo.title, 80)}"`,
-    fallbackText: "Choose an access level or tap Back.",
+    delivery: submode.delivery,
+    targetSurface: submode.targetSurface,
+    prompt: `Select Permissions for "${truncateTodoText(params.todo.title, 80)}"`,
+    fallbackText: "Choose a permissions level or tap Back.",
     choices: applyActionCapabilityLimits(actions, params.capabilityProfile),
   };
 }
@@ -887,14 +929,15 @@ export function buildTodoWorkModePickerIntent(params: {
     })),
     todoConfigBackAction(params.todo.id),
   ];
+  const submode = todoSubmodeDelivery(params.binding, params.capabilityProfile);
   return {
     id: params.id,
     kind: "single_select",
     bindingId: params.binding.id,
     createdAt: params.createdAt,
-    delivery: todoSubmodeDelivery(params.binding),
-    targetSurface: params.binding.todoSurface,
-    prompt: `Select work mode for "${truncateTodoText(params.todo.title, 80)}"`,
+    delivery: submode.delivery,
+    targetSurface: submode.targetSurface,
+    prompt: `Select workspace for "${truncateTodoText(params.todo.title, 80)}"`,
     fallbackText: "Choose Worktree or Local, or tap Back.",
     choices: applyActionCapabilityLimits(actions, params.capabilityProfile),
   };
@@ -920,13 +963,14 @@ export function buildTodoPlacementPickerIntent(params: {
     })),
     todoConfigBackAction(params.todo.id),
   ];
+  const submode = todoSubmodeDelivery(params.binding, params.capabilityProfile);
   return {
     id: params.id,
     kind: "single_select",
     bindingId: params.binding.id,
     createdAt: params.createdAt,
-    delivery: todoSubmodeDelivery(params.binding),
-    targetSurface: params.binding.todoSurface,
+    delivery: submode.delivery,
+    targetSurface: submode.targetSurface,
     prompt: `Select thread placement for "${truncateTodoText(params.todo.title, 80)}"`,
     fallbackText: "Choose Sibling, Sub-thread, or Top-level, or tap Back.",
     choices: applyActionCapabilityLimits(actions, params.capabilityProfile),
@@ -945,8 +989,8 @@ export function buildTodoFullAccessConfirmIntent(params: {
   const actions: MessagingSurfaceAction[] = [
     {
       id: "todo:full-access:accept",
-      label: "Yes, start with Full Access",
-      style: "danger",
+      label: "Yes",
+      style: "primary",
       fallbackText: "yes",
       priority: 1,
       value,
@@ -956,7 +1000,7 @@ export function buildTodoFullAccessConfirmIntent(params: {
           {
             id: "todo:full-access:dismiss",
             label: "Yes - and stop warning me",
-            style: "danger" as const,
+            style: "primary" as const,
             fallbackText: "yes and stop warning me",
             priority: 2,
             value,
@@ -973,22 +1017,23 @@ export function buildTodoFullAccessConfirmIntent(params: {
     },
   ];
 
+  const submode = todoSubmodeDelivery(params.binding, params.capabilityProfile);
   return {
     id: params.id,
     kind: "confirmation",
     bindingId: params.binding.id,
     createdAt: params.createdAt,
-    delivery: todoSubmodeDelivery(params.binding),
-    targetSurface: params.binding.todoSurface,
-    title: "Start thread with Full Access?",
+    delivery: submode.delivery,
+    targetSurface: submode.targetSurface,
+    title: "Enable Full Access?",
     body: [
       `To-do: ${params.todo.title}`,
-      "",
-      "Full Access allows network access and read/write access to almost all files on the host machine.",
-    ].join("\n"),
+      "Full Access allows network access and read/write access to almost all files on this machine.",
+      "That means data can be exfiltrated unintentionally, or by malicious code the agent downloads and executes through a supply chain attack on npm, PyPI, Rust crates, Go modules, or a similar dependency source.",
+    ].join("\n\n"),
     fallbackText: params.canDismiss
-      ? "Choose Yes, Yes - and stop warning me, or Cancel."
-      : "Choose Yes or Cancel.",
+      ? "Reply Yes, Yes - and stop warning me, or Cancel."
+      : "Reply Yes or Cancel.",
     actions: applyActionCapabilityLimits(actions, params.capabilityProfile),
   };
 }
@@ -1018,10 +1063,22 @@ export function buildTodoRetiredIntent(params: {
 
 function todoSubmodeDelivery(
   binding: MessagingBindingRecord,
-): MessagingSingleSelectIntent["delivery"] {
-  return binding.todoSurface
-    ? { mode: "update", replaceMarkup: true, fallback: "present_new" }
-    : { mode: "present", fallback: "present_new" };
+  capabilityProfile: MessagingCapabilityProfile | undefined,
+): {
+  delivery: MessagingSingleSelectIntent["delivery"];
+  targetSurface: MessagingBindingRecord["todoSurface"];
+} {
+  const canEditInPlace = capabilityProfile?.text.supportsMessageEdit !== false;
+  if (canEditInPlace && binding.todoSurface) {
+    return {
+      delivery: { mode: "update", replaceMarkup: true, fallback: "present_new" },
+      targetSurface: binding.todoSurface,
+    };
+  }
+  return {
+    delivery: { mode: "present", fallback: "present_new" },
+    targetSurface: undefined,
+  };
 }
 
 function todoConfigBackAction(todoId: string): MessagingSurfaceAction {
@@ -1101,17 +1158,6 @@ function formatPlacementLabel(placement: ThreadTodoPlacement): string {
       return "Sub-thread";
     case "top_level":
       return "Top-level";
-  }
-}
-
-function formatCodexSpeedLabel(speed: CodexSpeed): string {
-  switch (speed) {
-    case "standard":
-      return "Standard";
-    case "fast":
-      return "Fast";
-    case "ultrafast":
-      return "Ultrafast";
   }
 }
 
