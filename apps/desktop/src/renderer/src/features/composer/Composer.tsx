@@ -380,6 +380,14 @@ import { useComposerAutocomplete } from "./useComposerAutocomplete";
 import { SkillPickerHeader } from "./SkillPickerHeader";
 import { ComposerErrorRail, type ComposerErrorEntry } from "./ComposerErrorRail";
 import {
+  clearScopedErrorSlot,
+  createEmptyScopedErrorSlot,
+  pruneScopedErrorSlot,
+  readScopedErrorSlot,
+  setScopedErrorSlot,
+  type ScopedErrorSlot,
+} from "./composer-error-state";
+import {
   ComposerGoalConfirmation,
   ComposerGoalStrip,
   GOAL_ARGUMENT_HINT,
@@ -642,6 +650,7 @@ export type ComposerProps = {
    */
   launchpadMachineChipHost?: HTMLSpanElement | null;
   launchpadError?: string;
+  onClearLaunchpadError?: () => void;
   launchpadConfigurationError?: string;
   onReloadLaunchpadConfiguration?: () => Promise<void>;
   launchpadMaterializing?: boolean;
@@ -800,6 +809,9 @@ export type ComposerProps = {
     { label: string; path: string } | undefined
   >;
   onClearPickDirectoryError?: () => void;
+  onClearExecutionModeError?: () => void;
+  onClearThreadModelSettingsError?: () => void;
+  onClearSkillError?: () => void;
   onShowMcpInventory?: (detail: CodexMcpInventoryDetail) => void;
   /** `/lock [note]`: locks this thread. Rejects with the error to show. */
   onLockThread?: (note: string) => Promise<void>;
@@ -3173,13 +3185,40 @@ export const Composer = memo(function Composer(props: ComposerProps) {
   return <ComposerView render={view} />;
 });
 
+function useScopedComposerError<Meta = undefined>(scopeKey: string) {
+  const [slot, setSlot] = useState<ScopedErrorSlot<Meta>>(createEmptyScopedErrorSlot);
+  const liveScopeKeyRef = useRef(scopeKey);
+  liveScopeKeyRef.current = scopeKey;
+
+  useEffect(() => {
+    setSlot((current) => pruneScopedErrorSlot(current, scopeKey));
+  }, [scopeKey]);
+
+  const setError = useCallback(
+    (message?: string, meta?: Meta) => {
+      if (liveScopeKeyRef.current !== scopeKey) return;
+      setSlot((current) => setScopedErrorSlot(current, scopeKey, message, meta));
+    },
+    [scopeKey],
+  );
+
+  const clearError = useCallback(() => {
+    setSlot((current) => clearScopedErrorSlot(current, scopeKey));
+  }, [scopeKey]);
+
+  return {
+    active: readScopedErrorSlot(slot, scopeKey),
+    setError,
+    clearError,
+  };
+}
+
 function useComposerController(props: ComposerProps) {
   const configurationReadOnly = Boolean(props.thread) && props.threadConfigurationReady === false;
   const preview = configurationReadOnly ? props.threadConfigurationPreview : undefined;
   const controlRuntime = props.thread?.codexEnvironmentRuntime ?? preview?.codexEnvironmentRuntime;
   const controlSkillProfile = props.thread?.codexSkillProfile ?? preview?.codexSkillProfile;
   const [agentPresetScope, setAgentPresetScope] = useState<string>();
-  const [jobMonitorCreationError, setJobMonitorCreationError] = useState<{ scopeKey?: string; message: string }>();
   // These unconditional local hooks keep the original controller lifetime
   // and hook order. Their snapshots belong to this render; JSX runs after
   // the controller returns.
@@ -3320,21 +3359,28 @@ function useComposerController(props: ComposerProps) {
     sendErrorState,
     sendError,
     setSendError,
+    clearSendError,
     setForkingScopeKey,
     forking,
     forkSubmissionInFlightRef,
-    agentThreadError,
+    agentThreadErrorState,
     setAgentThreadError,
+    clearAgentThreadError,
+    jobMonitorCreationErrorState,
+    setJobMonitorCreationError,
+    clearJobMonitorCreationError,
     environmentError,
     setEnvironmentError,
+    clearEnvironmentError,
     environmentSetupRetrying,
     setEnvironmentSetupRetrying,
     threadEnvSelecting,
     setThreadEnvSelecting,
     agentThreadSaving,
     setAgentThreadSaving,
-    applicationOpenError,
+    applicationOpenErrorState,
     setApplicationOpenError,
+    clearApplicationOpenError,
     threadEnvActionStarting,
     imageAttachments,
     setImageAttachments,
@@ -3668,33 +3714,58 @@ function useComposerController(props: ComposerProps) {
     const [activeTurnId, setActiveTurnId] = useState<string | undefined>(
       props.activeTurnId
     );
-    // Each report is a new occurrence even when the text repeats, so a rail row
-    // the operator dismissed shows again when a synchronous validation failure
-    // ("Choose a project to review.") fires twice: React would otherwise bail
-    // out of `undefined` -> same string inside one handler and never re-render.
-    const [sendErrorState, setSendErrorState] = useState<{
-      message?: string;
-      occurrence: number;
-    }>({ occurrence: 0 });
-    const sendError = sendErrorState.message;
-    const setSendError = useCallback((message?: string) => {
-      setSendErrorState((current) => ({ message, occurrence: current.occurrence + 1 }));
-    }, []);
+    // Each composer-local error is bound to the scope key where its action
+    // started, increments its occurrence on every report (so repeated sync
+    // failures reappear after dismissal), ignores late async rejections after
+    // switching scopes, and clears immediately when dismissed or pruned.
+    const {
+      active: sendErrorState,
+      setError: setSendError,
+      clearError: clearSendError,
+    } = useScopedComposerError(composerScopeKey);
+    const sendError = sendErrorState?.message;
     const [forkingScopeKey, setForkingScopeKey] = useState<string>();
     const forking = forkingScopeKey === composerScopeKey;
     const forkSubmissionInFlightRef = useRef(false);
-    const [agentThreadError, setAgentThreadError] = useState<string>();
+    const {
+      active: agentThreadErrorState,
+      setError: setAgentThreadError,
+      clearError: clearAgentThreadError,
+    } = useScopedComposerError(composerScopeKey);
+    const {
+      active: jobMonitorCreationErrorState,
+      setError: setJobMonitorCreationError,
+      clearError: clearJobMonitorCreationError,
+    } = useScopedComposerError(composerScopeKey);
     // `selectedEnvironmentId` marks a failed environment selection, so the
     // setup row can claim the one failure it already reports.
-    const [environmentError, setEnvironmentError] = useState<{
-      message: string;
-      selectedEnvironmentId?: string;
-    }>();
+    const {
+      active: environmentErrorActive,
+      setError: setEnvironmentErrorSlot,
+      clearError: clearEnvironmentError,
+    } = useScopedComposerError<string | undefined>(composerScopeKey);
+    const environmentError = environmentErrorActive
+      ? {
+          message: environmentErrorActive.message,
+          occurrence: environmentErrorActive.occurrence,
+          selectedEnvironmentId: environmentErrorActive.meta,
+        }
+      : undefined;
+    const setEnvironmentError = useCallback(
+      (next?: { message: string; selectedEnvironmentId?: string }) => {
+        setEnvironmentErrorSlot(next?.message, next?.selectedEnvironmentId);
+      },
+      [setEnvironmentErrorSlot],
+    );
     const [environmentSetupRetrying, setEnvironmentSetupRetrying] = useState(false);
     const [threadEnvSelecting, setThreadEnvSelecting] =
       useState<EnvironmentSelection>();
     const [agentThreadSaving, setAgentThreadSaving] = useState(false);
-    const [applicationOpenError, setApplicationOpenError] = useState<string>();
+    const {
+      active: applicationOpenErrorState,
+      setError: setApplicationOpenError,
+      clearError: clearApplicationOpenError,
+    } = useScopedComposerError(composerScopeKey);
     const [threadEnvActionStarting, setThreadEnvActionStartingState] =
       useState<ThreadEnvActionStartingKey>();
     const threadEnvActionStartingRef =
@@ -3844,8 +3915,6 @@ function useComposerController(props: ComposerProps) {
     }, [props.thread, threadEnvSelecting]);
 
     useEffect(() => {
-      setAgentThreadError(undefined);
-      setEnvironmentError(undefined);
       setEnvironmentSetupRetrying(false);
       setAgentThreadSaving(false);
     }, [composerScopeKey]);
@@ -4066,21 +4135,28 @@ function useComposerController(props: ComposerProps) {
       sendErrorState,
       sendError,
       setSendError,
+      clearSendError,
       setForkingScopeKey,
       forking,
       forkSubmissionInFlightRef,
-      agentThreadError,
+      agentThreadErrorState,
       setAgentThreadError,
+      clearAgentThreadError,
+      jobMonitorCreationErrorState,
+      setJobMonitorCreationError,
+      clearJobMonitorCreationError,
       environmentError,
       setEnvironmentError,
+      clearEnvironmentError,
       environmentSetupRetrying,
       setEnvironmentSetupRetrying,
       threadEnvSelecting,
       setThreadEnvSelecting,
       agentThreadSaving,
       setAgentThreadSaving,
-      applicationOpenError,
+      applicationOpenErrorState,
       setApplicationOpenError,
+      clearApplicationOpenError,
       threadEnvActionStarting,
       imageAttachments,
       setImageAttachments,
@@ -11452,7 +11528,7 @@ function useComposerController(props: ComposerProps) {
       await setJobMonitorCreation(enabled);
       await props.onRefreshNavigation?.().catch(() => undefined);
     } catch (error) {
-      setJobMonitorCreationError({ scopeKey: composerScopeKey, message: error instanceof Error ? error.message : String(error) });
+      setJobMonitorCreationError(error instanceof Error ? error.message : String(error));
       throw error;
     } finally {
       setAgentThreadSaving(false);
@@ -13322,8 +13398,18 @@ function useComposerController(props: ComposerProps) {
 
     const composerErrorEntries: readonly ComposerErrorEntry[] = [
       ...(goalControls.error ? [goalControls.error] : []),
-      { id: "skills", label: "Couldn't load skills", message: props.skillError },
-      { id: "launchpad", label: "Couldn't start thread", message: props.launchpadError },
+      {
+        id: "skills",
+        label: "Couldn't load skills",
+        message: props.skillError,
+        onDismiss: props.onClearSkillError,
+      },
+      {
+        id: "launchpad",
+        label: "Couldn't start thread",
+        message: props.launchpadError,
+        onDismiss: props.onClearLaunchpadError,
+      },
       {
         id: "launchpad-configuration",
         label: "Couldn't load thread settings",
@@ -13338,7 +13424,8 @@ function useComposerController(props: ComposerProps) {
         id: "action",
         label: "Action failed",
         message: sendError,
-        occurrence: sendErrorState.occurrence,
+        occurrence: sendErrorState?.occurrence,
+        onDismiss: clearSendError,
       },
       {
         id: "environment",
@@ -13356,11 +13443,22 @@ function useComposerController(props: ComposerProps) {
           && environmentError.selectedEnvironmentId === environmentSetup.environmentId
             ? undefined
             : environmentError?.message,
+        occurrence: environmentError?.occurrence,
+        onDismiss: clearEnvironmentError,
       },
-      { id: "agent-thread", label: "Couldn't change agent", message: agentThreadError },
       {
-        id: "job-monitor-creation", label: "Couldn't change Job Monitors",
-        message: jobMonitorCreationError?.scopeKey === composerScopeKey ? jobMonitorCreationError?.message : undefined,
+        id: "agent-thread",
+        label: "Couldn't change agent",
+        message: agentThreadErrorState?.message,
+        occurrence: agentThreadErrorState?.occurrence,
+        onDismiss: clearAgentThreadError,
+      },
+      {
+        id: "job-monitor-creation",
+        label: "Couldn't change Job Monitors",
+        message: jobMonitorCreationErrorState?.message,
+        occurrence: jobMonitorCreationErrorState?.occurrence,
+        onDismiss: clearJobMonitorCreationError,
       },
       {
         id: "agent-change",
@@ -13369,10 +13467,31 @@ function useComposerController(props: ComposerProps) {
           ? formatAgentChangeStatus(props.thread.agentChange)
           : undefined,
       },
-      { id: "open-application", label: "Couldn't open application", message: applicationOpenError },
-      { id: "execution-mode", label: "Couldn't change access", message: props.setExecutionModeError },
-      { id: "model-settings", label: "Couldn't change model settings", message: props.threadModelSettingsError },
-      { id: "add-directory", label: "Couldn't add directory", message: props.pickDirectoryError },
+      {
+        id: "open-application",
+        label: "Couldn't open application",
+        message: applicationOpenErrorState?.message,
+        occurrence: applicationOpenErrorState?.occurrence,
+        onDismiss: clearApplicationOpenError,
+      },
+      {
+        id: "execution-mode",
+        label: "Couldn't change access",
+        message: props.setExecutionModeError,
+        onDismiss: props.onClearExecutionModeError,
+      },
+      {
+        id: "model-settings",
+        label: "Couldn't change model settings",
+        message: props.threadModelSettingsError,
+        onDismiss: props.onClearThreadModelSettingsError,
+      },
+      {
+        id: "add-directory",
+        label: "Couldn't add directory",
+        message: props.pickDirectoryError,
+        onDismiss: props.onClearPickDirectoryError,
+      },
     ];
     return {
       tokenMiserEnabled,
@@ -13555,7 +13674,9 @@ function useComposerController(props: ComposerProps) {
       )}
 
       <ComposerErrorRail
+        scopeKey={composerScopeKey}
         failureScope={failureScope}
+        dismissalRegistry={draftStore.errorDismissals}
         desktopApi={props.desktopApi}
         entries={composerErrorEntries}
       />

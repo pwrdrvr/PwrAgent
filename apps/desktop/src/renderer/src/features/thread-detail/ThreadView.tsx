@@ -783,6 +783,7 @@ export type ThreadViewProps = {
   desktopApi?: DesktopApi;
   initialLoadDurationMs?: number;
   launchpadError?: string;
+  onClearLaunchpadError?: () => void;
   onShowNotice?: (notice: AppNoticeToastNotice) => void;
   onForkThread?: ComposerProps["onForkThread"];
   onCreateSubthread?: ComposerProps["onCreateSubthread"];
@@ -873,9 +874,12 @@ export type ThreadViewProps = {
   ) => void;
   onClearPickDirectoryError?: () => void;
   setExecutionModeError?: string;
+  onClearExecutionModeError?: () => void;
   setThreadModelSettingsError?: string;
+  onClearThreadModelSettingsError?: () => void;
   worktreeArchiveError?: string;
   skillError?: string;
+  onClearSkillError?: () => void;
   skillLoading?: boolean;
   providerCommands?: ThreadProviderCommand[];
   skills: AppServerSkillSummary[];
@@ -3076,6 +3080,7 @@ export function ThreadView(props: ThreadViewProps) {
           launchpadComposerScopeKey: props.pendingLaunchpadCreation?.composerScopeKey,
           launchpadMaterializing,
           launchpadError: props.launchpadError,
+          onClearLaunchpadError: props.onClearLaunchpadError,
           launchpadConfigurationError: props.launchpadConfigurationError,
           onReloadLaunchpadConfiguration: props.onReloadLaunchpadConfiguration,
           onMaterializeLaunchpad: handleMaterializeLaunchpad,
@@ -3162,7 +3167,9 @@ export function ThreadView(props: ThreadViewProps) {
           ),
           removeOptimisticMessage: props.removeOptimisticMessage,
           setExecutionModeError: props.setExecutionModeError,
+          onClearExecutionModeError: props.onClearExecutionModeError,
           threadModelSettingsError: props.setThreadModelSettingsError,
+          onClearThreadModelSettingsError: props.onClearThreadModelSettingsError,
           thread: selectedThread,
           threadBusy: props.threadBusy,
           updatingExecutionMode: props.updatingExecutionMode,
@@ -3286,6 +3293,7 @@ export function ThreadView(props: ThreadViewProps) {
         tokenMiserDefaultEnabled={props.tokenMiserDefaultEnabled}
         monitorJobSuggestionsDefaultEnabled={props.monitorJobSuggestionsDefaultEnabled}
         skillError={props.skillError}
+        onClearSkillError={props.onClearSkillError}
         skillLoading={props.skillLoading}
         providerCommands={props.providerCommands ?? []}
         skills={props.skills}

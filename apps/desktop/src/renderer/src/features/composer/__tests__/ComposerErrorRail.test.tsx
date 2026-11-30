@@ -127,6 +127,55 @@ describe("ComposerErrorRail", () => {
     expect(screen.getByRole("alert")).toBeInTheDocument();
   });
 
+  it("isolates launchpad dismissals by scopeKey even when failureScope is undefined", () => {
+    const { rerender } = render(
+      <ComposerErrorRail scopeKey="launchpad:dir-one" entries={[entry({ id: "launchpad", label: "Couldn't start thread" })]} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    rerender(
+      <ComposerErrorRail scopeKey="launchpad:dir-two" entries={[entry({ id: "launchpad", label: "Couldn't start thread" })]} />,
+    );
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+  });
+
+  it("keeps a dismissed persisted error hidden after switching away and back, until it clears", () => {
+    const persisted = entry({ id: "agent-change", label: "Agent change failed", message: "Agent change failed: offline" });
+    const { rerender } = render(
+      <ComposerErrorRail scopeKey="codex:thread-one" failureScope="codex:thread-one" entries={[persisted]} />,
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    rerender(
+      <ComposerErrorRail scopeKey="codex:thread-two" failureScope="codex:thread-two" entries={[{ ...persisted, message: undefined }]} />,
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    rerender(
+      <ComposerErrorRail scopeKey="codex:thread-one" failureScope="codex:thread-one" entries={[persisted]} />,
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // Clearing the persisted error on thread-one allows a future failure with the same message to show.
+    rerender(
+      <ComposerErrorRail scopeKey="codex:thread-one" failureScope="codex:thread-one" entries={[{ ...persisted, message: undefined }]} />,
+    );
+    rerender(
+      <ComposerErrorRail scopeKey="codex:thread-one" failureScope="codex:thread-one" entries={[persisted]} />,
+    );
+    expect(screen.getByRole("alert")).toBeInTheDocument();
+  });
+
+  it("invokes entry.onDismiss when the operator dismisses the row", () => {
+    const onDismiss = vi.fn();
+    render(<ComposerErrorRail scopeKey="codex:thread-one" entries={[entry({ onDismiss })]} />);
+    fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+    expect(onDismiss).toHaveBeenCalledOnce();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("keeps a dismissal when unchanged entries are recreated by background updates", () => {
     const onRender = vi.fn();
     const rail = () => (

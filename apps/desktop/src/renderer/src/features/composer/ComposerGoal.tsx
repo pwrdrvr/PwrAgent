@@ -72,6 +72,7 @@ export function useComposerGoal(api: DesktopApi | undefined, threadId: string | 
   const busy = threadId ? requests.get(threadId)?.action : undefined;
 
   useEffect(() => {
+    setError((current) => current?.threadId === threadId ? current : undefined);
     if (!threadId) return;
     const current = scope.current;
     let alive = true;
@@ -171,6 +172,7 @@ export function useComposerGoal(api: DesktopApi | undefined, threadId: string | 
         message: failure instanceof Error ? failure.message : String(failure),
         occurrence: ++current.occurrence,
         retry: { label: "Retry", onClick: () => void run(command, notice, onAccepted, confirmedObjective) },
+        onDismiss: () => setError((existing) => existing?.threadId === threadId ? undefined : existing),
       } });
     } finally {
       current.busy = false;

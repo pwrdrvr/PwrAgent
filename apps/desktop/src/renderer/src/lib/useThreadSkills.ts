@@ -73,6 +73,7 @@ export function useThreadSkills(params: {
   thread?: NavigationThreadSummary;
   now?: () => number;
 }): {
+  clearError: () => void;
   ensureLoaded: (options?: EnsureSkillsOptions) => Promise<void>;
   error?: string;
   loading: boolean;
@@ -452,7 +453,21 @@ export function useThreadSkills(params: {
     );
   }, [antigravityCatalog, originDirectories, skillTarget?.backend, commandState?.response?.data]);
 
+  const clearError = useCallback((): void => {
+    if (!skillTarget) return;
+    const key = skillTarget.key;
+    commitState((current) => {
+      const existing = current[key];
+      if (!existing?.error) return current;
+      return {
+        ...current,
+        [key]: { ...existing, error: undefined },
+      };
+    });
+  }, [commitState, skillTarget]);
+
   return {
+    clearError,
     ensureLoaded,
     error: state?.error,
     loading: state?.loading ?? false,
