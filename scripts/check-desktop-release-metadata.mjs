@@ -669,6 +669,13 @@ for (const [job, earlier, later] of [
 ]) {
   assertWorkflowJobOrdersText(releaseWorkflow, ".github/workflows/release.yml", job, earlier, later);
 }
+assertWorkflowStepContainsText(
+  releaseWorkflow,
+  ".github/workflows/release.yml",
+  "sign",
+  "Upload signed macOS target",
+  "retention-days: 90",
+);
 for (const unexpected of [
   "gh release upload",
   "continue-on-error: true",

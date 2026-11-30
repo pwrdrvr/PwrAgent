@@ -299,6 +299,8 @@ retained for the protected npm job; failure prevents desktop packaging.
    `Assemble macOS release assets` downloads both signed outputs, verifies
    their updater metadata and ZIPs, and retains `desktop-release-artifacts`
    for publication and Homebrew acquisition. Assembly has no signing secrets.
+   Each signed target is retained for 90 days so failed assembly can be
+   rerun with the original signed bytes.
 6. `Package Linux`, running on native Ubuntu x64 and arm64 GitHub-hosted
    runners. Each job runs `apps/desktop/scripts/release.mjs --linux
    --no-publish`, verifies the packaged ASAR, writes a stable download alias,
