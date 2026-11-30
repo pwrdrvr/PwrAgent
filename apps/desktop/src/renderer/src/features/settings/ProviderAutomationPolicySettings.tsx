@@ -158,6 +158,7 @@ export function ProviderAutomationPolicySettings(props: {
         control={
           <Select<ProviderAutomationPolicyMode>
             aria-label={`${props.providerLabel} automated invocations policy`}
+            className="settings-select settings-select--chip"
             disabled={props.saving || updating || !props.onSave}
             options={POLICY_MODE_OPTIONS}
             value={configuredMode}
