@@ -103,11 +103,15 @@ describe.each([
   });
 });
 
-test.each(
-  ["sign", "linux-package", "windows-prepare"].flatMap((job) =>
-    ["lint", "test"].map((dependency) => ({ job, dependency })),
+test.each([
+  ...["sign", "windows-sign", "publish-release-assets"].flatMap((job) =>
+    ["outpost-validate", "lint", "test"].map((dependency) => ({ job, dependency })),
   ),
-)("rejects $job bypassing the $dependency release gate", ({ job, dependency }) => {
+  ...["sign", "windows-sign"].map((job) => ({ job, dependency: "prepare" })),
+  { job: "windows-sign", dependency: "windows-prepare" },
+  ...["linux-package", "assemble-macos", "windows-sign"].map((dependency) => ({ job: "publish-release-assets", dependency })),
+  { job: "outpost-validate", dependency: "release-preflight" },
+])("rejects $job bypassing the $dependency release gate", ({ job, dependency }) => {
   const root = fixture();
   const path = ".github/workflows/release.yml";
   const workflow = readFileSync(join(root, path), "utf8");
@@ -118,6 +122,35 @@ test.each(
   const result = check(root);
   expect(result.status).toBe(1);
   expect(result.stderr).toContain(`${job} must depend on ${dependency}`);
+});
+
+test.each(["linux-package", "windows-prepare"].flatMap((job) => [
+  { job, change: "      - release-preflight" },
+  { job, change: "      - outpost-validate\n      - lint" },
+]))("rejects $job with unsigned work gated by $change", ({ job, change }) => {
+  const root = fixture();
+  const path = ".github/workflows/release.yml";
+  const workflow = readFileSync(join(root, path), "utf8");
+  const jobBody = workflow.split(`\n  ${job}:\n`)[1].split(/\n  [A-Za-z0-9_-]+:\n/)[0];
+  const gate = "      - outpost-validate";
+  expect(jobBody).toContain(gate);
+  replace(root, path, jobBody, jobBody.replace(gate, change));
+  const result = check(root);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain(`${job} must depend only on outpost-validate`);
+});
+
+test.each([
+  ...["linux-package", "windows-prepare", "sign", "windows-sign", "publish-release-assets"]
+    .map((job) => ({ job, setting: "if: always()" })),
+  { job: "test", setting: "continue-on-error: true" },
+])("rejects $job with $setting bypassing release failures", ({ job, setting }) => {
+  const root = fixture();
+  const path = ".github/workflows/release.yml";
+  replace(root, path, `\n  ${job}:\n`, `\n  ${job}:\n    ${setting}\n`);
+  const result = check(root);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain(`${job} must use the default job success condition and failure handling`);
 });
 
 test.each([

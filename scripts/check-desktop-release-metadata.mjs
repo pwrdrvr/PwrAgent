@@ -121,10 +121,14 @@ function assertWorkflowJobContainsText(workflow, workflowPath, jobName, expected
   }
 }
 
-function assertWorkflowJobNeeds(workflow, workflowPath, jobName, dependency) {
+function workflowJobDependencies(workflow, workflowPath, jobName) {
   const jobBody = workflowJobBody(workflow, workflowPath, jobName);
   const needs = jobBody.match(/^    needs:\n((?:      - [A-Za-z0-9_-]+\n)+)/m);
-  if (!needs?.[1].split("\n").includes(`      - ${dependency}`)) {
+  return needs ? needs[1].trimEnd().split("\n").map((line) => line.trim().slice(2)) : [];
+}
+
+function assertWorkflowJobNeeds(workflow, workflowPath, jobName, dependency) {
+  if (!workflowJobDependencies(workflow, workflowPath, jobName).includes(dependency)) {
     fail(`${workflowPath} ${jobName} must depend on ${dependency}`);
   }
 }
@@ -523,11 +527,35 @@ for (const expected of ["github.run_attempt > 1", "name: outpost-publication-att
   assertWorkflowJobContainsText(releaseWorkflow, ".github/workflows/release.yml", "outpost-publish", expected);
 }
 
-// Preparing the unsigned macOS stage may overlap validation, but no platform
-// may proceed past the old prepare gate without every validation lane passing.
-for (const jobName of ["sign", "linux-package", "windows-prepare"]) {
-  for (const dependency of ["prepare", "lint", "test"]) {
+// Start unsigned Linux and Windows work as soon as Outpost validation passes.
+for (const jobName of ["linux-package", "windows-prepare"]) {
+  const dependencies = workflowJobDependencies(releaseWorkflow, ".github/workflows/release.yml", jobName);
+  if (!sameValues(dependencies, ["outpost-validate"])) {
+    fail(`.github/workflows/release.yml ${jobName} must depend only on outpost-validate`);
+  }
+}
+
+// Both signers and the asset publisher require every validation lane directly.
+for (const jobName of ["sign", "windows-sign", "publish-release-assets"]) {
+  for (const dependency of ["outpost-validate", "lint", "test"]) {
     assertWorkflowJobNeeds(releaseWorkflow, ".github/workflows/release.yml", jobName, dependency);
+  }
+}
+for (const [jobName, dependency] of [
+  ["sign", "prepare"],
+  ["windows-sign", "prepare"],
+  ["windows-sign", "windows-prepare"],
+]) {
+  assertWorkflowJobNeeds(releaseWorkflow, ".github/workflows/release.yml", jobName, dependency);
+}
+for (const jobName of [
+  "release-preflight", "outpost-validate", "install-deps", "lint", "test", "prepare",
+  "linux-package", "windows-prepare", "sign", "assemble-macos", "windows-sign",
+  "publish-release-assets", "publish-release-notes",
+]) {
+  const jobBody = workflowJobBody(releaseWorkflow, ".github/workflows/release.yml", jobName);
+  if (/^    (?:if|continue-on-error):/m.test(jobBody)) {
+    fail(`.github/workflows/release.yml ${jobName} must use the default job success condition and failure handling`);
   }
 }
 assertWorkflowStepContainsText(
