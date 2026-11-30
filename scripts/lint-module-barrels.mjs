@@ -105,7 +105,7 @@ export function checkImportBoundaries(root) {
     cwd: root,
     exclude: [
       "**/node_modules", "**/dist", "**/out", "**/coverage", "**/.local",
-      "apps/desktop/release-stage", "apps/desktop/release-stage-arm64",
+      "apps/desktop/release-stage", "apps/desktop/release-stage-arm64", "apps/desktop/release-stage-x64",
       "packages/pwragent/runtime",
     ],
   });

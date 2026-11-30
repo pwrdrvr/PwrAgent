@@ -19,7 +19,7 @@ import { verifyBundledGit } from "./verify-bundled-git.mjs";
  *                       package/sign an already prepared release-stage without
  *                       reinstalling dependencies or rerunning tests. Defaults
  *                       to macOS; combine with --win for Windows NSIS.
- *       --mac-arch=arm64: use an isolated Apple Silicon stage (default: universal)
+ *       --mac-arch=x64|arm64: use an isolated native macOS stage (default: universal)
  *       --linux       : build/package Linux DEB, RPM, pacman and
  *                       tar.gz artifacts for the current native
  *                       architecture (or PWRAGENT_LINUX_ARCH=x64|arm64)
@@ -76,11 +76,13 @@ const repoRoot = resolve(desktopRoot, "..", "..");
 let codesignKeychainCleanup = null;
 const MAC_CANVAS_BINDINGS = [
   {
+    arch: "arm64",
     binding: "skia.darwin-arm64.node",
     lipoArch: "arm64",
     packageName: "canvas-darwin-arm64",
   },
   {
+    arch: "x64",
     binding: "skia.darwin-x64.node",
     lipoArch: "x86_64",
     packageName: "canvas-darwin-x64",
@@ -95,14 +97,15 @@ const signStageOnly = args.includes("--sign-stage-only");
 const linux = args.includes("--linux");
 const win = args.includes("--win");
 const macArch = args.find((arg) => arg.startsWith("--mac-arch="))?.split("=")[1] ?? "universal";
-if (!["universal", "arm64"].includes(macArch) || ((linux || win) && macArch !== "universal")) {
-  throw new Error("--mac-arch must be universal or arm64 and is only valid for macOS");
+if (!["universal", "x64", "arm64"].includes(macArch) || ((linux || win) && macArch !== "universal")) {
+  throw new Error("--mac-arch must be universal, x64 or arm64 and is only valid for macOS");
 }
-const stageDir = join(desktopRoot, macArch === "arm64" ? "release-stage-arm64" : "release-stage");
+const stageDir = join(desktopRoot, macArch === "universal" ? "release-stage" : `release-stage-${macArch}`);
+const macTargetArchitectures = macArch === "universal" ? ["x64", "arm64"] : [macArch];
 const macCanvasBindings = MAC_CANVAS_BINDINGS.filter(
-  ({ lipoArch }) => macArch === "universal" || lipoArch === "arm64",
+  ({ arch }) => macTargetArchitectures.includes(arch),
 );
-const macSlices = macArch === "universal" ? ["x86_64", "arm64"] : ["arm64"];
+const macSlices = macCanvasBindings.map(({ lipoArch }) => lipoArch);
 
 function verifyMacSlices(file, allowUniversal = false) {
   const actual = runQuiet("lipo", ["-archs", file]).trim().split(/\s+/).sort();
@@ -438,19 +441,19 @@ function verifyMacCanvasBindingsInStage() {
       binding,
     );
     if (!existsSync(bindingPath)) {
-      throw new Error(
-        `pnpm deploy omitted @napi-rs/${packageName} from the universal macOS release stage. `
-          + "Keep both Darwin bindings as explicit optional dependencies and deploy for both CPU architectures.",
-      );
+      throw new Error(`pnpm deploy omitted @napi-rs/${packageName} from the ${macArch} macOS release stage`);
     }
   }
-  if (macArch === "arm64") {
-    const unwanted = join(stageDir, "node_modules", "@napi-rs", "canvas-darwin-x64");
-    if (existsSync(unwanted)) {
-      throw new Error("arm64 release stage unexpectedly contains Intel canvas");
-    }
-  }
+  verifyMacCanvasExclusions(join(stageDir, "node_modules"));
   console.log(`  verified ${macArch} canvas native bindings in release-stage`);
+}
+
+function verifyMacCanvasExclusions(nodeModules) {
+  for (const { arch, packageName } of MAC_CANVAS_BINDINGS) {
+    if (!macTargetArchitectures.includes(arch) && existsSync(join(nodeModules, "@napi-rs", packageName))) {
+      throw new Error(`${macArch} release unexpectedly contains @napi-rs/${packageName}`);
+    }
+  }
 }
 
 function stageDesktopVersion() {
@@ -491,7 +494,7 @@ function ripgrepBundlePlatform() {
       ? "linux-aarch64"
       : "linux-x86_64";
   }
-  return macArch === "arm64" ? "macos-arm64" : "macos-universal";
+  return macArch === "x64" ? "macos-x86_64" : `macos-${macArch}`;
 }
 
 function assertRequiredRipgrepBundle() {
@@ -543,9 +546,11 @@ function verifyPackagedRipgrep(resourcesDirectory) {
   if (!existsSync(bundledExecutable)) {
     throw new Error(`Packaged ripgrep is missing at ${bundledExecutable}`);
   }
-  runChecked(bundledExecutable, ["--version"], {
-    cwd: dirname(bundledExecutable),
-  });
+  if (process.platform !== "darwin" || macTargetArchitectures.includes(process.arch)) {
+    runChecked(bundledExecutable, ["--version"], {
+      cwd: dirname(bundledExecutable),
+    });
+  }
   if (process.platform === "darwin") {
     const codesignArgs = [
       "--verify",
@@ -762,7 +767,7 @@ if (!signStageOnly) {
   // boundary.
   const deployArgs = [
     ...(!linux && !win
-      ? [...(macArch === "universal" ? ["--cpu=x64"] : []), "--cpu=arm64", "--os=darwin"]
+      ? [...macTargetArchitectures.map((arch) => `--cpu=${arch}`), "--os=darwin"]
       : []),
     "deploy",
     "--filter",
@@ -871,6 +876,10 @@ if (win) {
     }
   }
   builderArgs.push("--mac", "dmg", "zip", `--${macArch}`);
+  if (macArch === "x64") {
+    // The builder omits the default architecture from macOS output paths.
+    builderArgs.push("--config.mac.defaultArch=arm64");
+  }
   if (dryrun) {
     // Use ad-hoc signing (identity=-) instead of no signing (identity=null).
     // electron-builder modifies the Electron binary to set fuses, which
@@ -1045,15 +1054,16 @@ const bundledRipgrepExecutable = verifyPackagedRipgrep(
   join(builtApp, "Contents", "Resources"),
 );
 verifyMacSlices(bundledRipgrepExecutable);
-if (macArch === "arm64" && existsSync(join(
+verifyMacCanvasExclusions(join(
   builtApp, "Contents", "Resources", "app.asar.unpacked", "node_modules",
-  "@napi-rs", "canvas-darwin-x64",
-))) {
-  throw new Error("Apple Silicon app contains Intel canvas");
-}
+));
 
 step("verify packaged asar contents");
-runChecked("node", [join(desktopRoot, "scripts", "verify-asar-contents.mjs"), builtApp]);
+runChecked("node", [
+  join(desktopRoot, "scripts", "verify-asar-contents.mjs"),
+  builtApp,
+  macArch === "universal" ? process.arch : macArch,
+]);
 
 step("verify macOS update channel file");
 console.log(`  channel file: ${requireUpdateChannelFile(dist, MAC_UPDATE_CHANNEL_FILE)}`);

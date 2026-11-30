@@ -153,6 +153,12 @@ function stagedExecutable() {
   return join(outputRoot, process.platform === "win32" ? "rg.exe" : "rg");
 }
 
+function crossMacSlice(platform) {
+  if (process.platform !== "darwin" || !["macos-x86_64", "macos-arm64"].includes(platform)
+    || platform === resolveCurrentRipgrepPlatform("darwin", process.arch)) return undefined;
+  return platform === "macos-x86_64" ? "x86_64" : "arm64";
+}
+
 function cachedBundleMatches(manifest, requestedPlatform, assetPlatforms) {
   const metadataPath = join(outputRoot, "PWRAGENT-BUNDLE.json");
   if (!existsSync(metadataPath)) return false;
@@ -173,10 +179,15 @@ function cachedBundleMatches(manifest, requestedPlatform, assetPlatforms) {
     ) {
       return false;
     }
-    const probe = spawnSync(stagedExecutable(), ["--version"], {
+    const slice = crossMacSlice(requestedPlatform);
+    const probe = spawnSync(slice ? "lipo" : stagedExecutable(), slice
+      ? ["-archs", stagedExecutable()]
+      : ["--version"], {
       encoding: "utf8",
     });
-    return probe.status === 0 && probe.stdout.startsWith(`ripgrep ${manifest.tag}`);
+    return probe.status === 0 && (slice
+      ? probe.stdout.trim() === slice
+      : probe.stdout.startsWith(`ripgrep ${manifest.tag}`));
   } catch {
     return false;
   }
@@ -293,7 +304,14 @@ export async function main(argv = process.argv.slice(2)) {
         2,
       )}\n`,
     );
-    runChecked(stagedExecutable(), ["--version"]);
+    const slice = crossMacSlice(requestedPlatform);
+    if (slice) {
+      // The archive checksum identifies the input. Verify its Mach-O slice
+      // without requiring the target architecture to run on the build host.
+      runChecked("lipo", [stagedExecutable(), "-verify_arch", slice]);
+    } else {
+      runChecked(stagedExecutable(), ["--version"]);
+    }
     console.log(`Staged ripgrep ${manifest.tag} at ${outputRoot}`);
   } finally {
     rmSync(tempRoot, { recursive: true, force: true });

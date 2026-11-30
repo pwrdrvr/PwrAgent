@@ -2,4 +2,5 @@
 # a previously prepared sibling may become input to another release stage.
 /release-stage/
 /release-stage-arm64/
+/release-stage-x64/
 /.local/

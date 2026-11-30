@@ -172,7 +172,7 @@ it("isolates release stages and applies patches for deployed dependencies", () =
     const deploySource = release.slice(release.indexOf("  const deployArgs = ["), release.indexOf("  step(`pnpm ${win"));
     cpSync(fileURLToPath(new URL("../.npmignore", import.meta.url)), join(desktop, ".npmignore"));
     writeFileSync(join(desktop, "runtime.js"), "export const ready = true;\n");
-    const stages = ["release-stage", "release-stage-arm64"];
+    const stages = ["release-stage", "release-stage-arm64", "release-stage-x64"];
     mkdirSync(join(desktop, ".local", "debug-artifacts"), { recursive: true });
     writeFileSync(join(desktop, ".local", "debug-artifacts", "private-debug.tar.gz"), "outside the app");
     for (const stage of stages) {
@@ -180,8 +180,7 @@ it("isolates release stages and applies patches for deployed dependencies", () =
       writeFileSync(join(desktop, stage, "previous-build.txt"), "must not be deployed");
     }
 
-    // Both preparation orders matter: the universal stage exists before the
-    // arm64 stage in CI, and the arm64 stage survives into the next build.
+    // Local packaging can leave a stage from any architecture in the checkout.
     const deployments = [...stages, ...stages].map((stage) => ({ stage, win: false }));
     deployments.push({ stage: "release-stage", win: true });
     for (const { stage, win } of deployments) {
@@ -189,7 +188,7 @@ it("isolates release stages and applies patches for deployed dependencies", () =
       rmSync(target, { recursive: true, force: true });
       // Run the pinned native executable directly; no Windows .cmd handoff.
       const args = runInNewContext(`${deploySource}\ndeployArgs`, {
-        win, linux: !win, macArch: "universal", stageDir: target,
+        win, linux: !win, stageDir: target,
       }).map((arg) => arg === "@pwragent/desktop" ? "deploy-isolation-fixture" : arg);
       const result = spawnSync(pnpmCli, [...args, "--offline", "--ignore-scripts"], {
         cwd: root,

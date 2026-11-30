@@ -14,7 +14,7 @@ const roots = [];
 function fixture() {
   const root = mkdtempSync(join(tmpdir(), "pwragent-mac-release-"));
   roots.push(root);
-  const directories = ["universal", "arm64"].map((arch) => {
+  const directories = ["x64", "arm64"].map((arch) => {
     const directory = join(root, arch);
     mkdirSync(directory);
     const url = `PwrAgent-1.2.0-${arch}-mac.zip`;
@@ -36,16 +36,16 @@ afterEach(() => {
 });
 
 describe("paired macOS release assembly", () => {
-  it("preserves legacy universal routing and selects arm64 only on Apple Silicon", () => {
+  it("routes Intel and Apple Silicon to native ZIPs from the same feed", () => {
     const dirs = fixture();
     const info = assembleMacRelease(...dirs);
-    expect(info.path).toBe("PwrAgent-1.2.0-universal-mac.zip");
+    expect(info.path).toBe("PwrAgent-1.2.0-x64-mac.zip");
     expect(info.sha512).toBe(info.files[0].sha512);
     const resolved = info.files.map((file) => ({ info: file, url: new URL(file.url, "https://example.test/") }));
     expect(MacUpdater.filterFilesForArch(resolved, true)).toEqual([resolved[1]]);
     expect(MacUpdater.filterFilesForArch(resolved, false)).toEqual([resolved[0]]);
     expect(MacUpdater.filterFilesForArch([resolved[0]], true)).toEqual([resolved[0]]);
-    expect(readFileSync(join(dirs[0], "PwrAgent.dmg"), "utf8")).toBe("DMG universal");
+    expect(readFileSync(join(dirs[0], "PwrAgent.dmg"), "utf8")).toBe("DMG x64");
     expect(readFileSync(join(dirs[0], "PwrAgent-arm64.dmg"), "utf8")).toBe("DMG arm64");
     expect(readFileSync(join(dirs[0], "PwrAgent-macos-SHA256SUMS"), "utf8").trim().split("\n")).toHaveLength(9);
   });

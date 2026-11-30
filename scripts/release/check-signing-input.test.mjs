@@ -107,7 +107,7 @@ await verifySigningInputArchive("windows", ${JSON.stringify(archive)}, signingIn
   ], { encoding: "utf8" });
 }
 
-for (const platform of ["windows", "macos"]) {
+for (const platform of ["windows", "macos-x64", "macos-arm64"]) {
   it(`${platform} archive includes the ASAR helper and all static local imports`, () => {
     const result = spawnSync(process.execPath, ["--experimental-vm-modules", checker, platform], { encoding: "utf8" });
     expect(result.status, result.stderr).toBe(0);
@@ -115,24 +115,23 @@ for (const platform of ["windows", "macos"]) {
   });
 
   it(`${platform} rejects the beta.2 missing-helper regression`, () => {
-    const result = check(`checkPlatformSigningInput("${platform}", signingInputPaths.${platform}.filter(path => !path.endsWith("/packaged-html-rules.mjs")));`);
+    const result = check(`checkPlatformSigningInput("${platform}", signingInputPaths[${JSON.stringify(platform)}].filter(path => !path.endsWith("/packaged-html-rules.mjs")));`);
     expect(result.status).toBe(1);
     expect(result.stderr).toContain("verify-asar-contents.mjs imports ./packaged-html-rules.mjs");
   });
 }
 
-// These replaced the old release.yml tar-list assertions. Neither is a
-// static import, so dropping either must still fail the platform contract.
-for (const path of [
-  "apps/desktop/release-stage-arm64",
-  "apps/desktop/scripts/assemble-mac-release.mjs",
-]) {
-  it(`rejects the macOS archive without ${path}`, () => {
-    const result = check(`checkPlatformSigningInput("macos", signingInputPaths.macos.filter(path => path !== ${JSON.stringify(path)}));`);
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain(`Signing input omits required entry point ${path}`);
-  });
-}
+it.each(["x64", "arm64"])("requires exactly the signing stage for macOS %s", (arch) => {
+  const platform = JSON.stringify("macos-" + arch);
+  const stage = "apps/desktop/release-stage-" + arch;
+  const otherStage = "apps/desktop/release-stage-" + (arch === "x64" ? "arm64" : "x64");
+  const missing = check(`const paths = signingInputPaths[${platform}]; checkPlatformSigningInput(${platform}, paths.filter(path => path !== ${JSON.stringify(stage)}));`);
+  expect(missing.status).toBe(1);
+  expect(missing.stderr).toContain(`Signing input omits required entry point ${stage}`);
+  const mixed = check(`checkPlatformSigningInput(${platform}, [...signingInputPaths[${platform}], ${JSON.stringify(otherStage)}]);`);
+  expect(mixed.status).toBe(1);
+  expect(mixed.stderr).toContain(`includes unrelated stage ${otherStage}`);
+});
 
 it("checks transitive re-exports without executing staged scripts or reading import-like comments", () => {
   const sources = {

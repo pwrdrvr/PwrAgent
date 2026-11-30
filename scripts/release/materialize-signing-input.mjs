@@ -36,7 +36,7 @@ export function materializeSigningInput(
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [platform, destination] = process.argv.slice(2);
   if (!platform || !destination) {
-    console.error("Usage: materialize-signing-input.mjs <macos|windows> <destination>");
+    console.error("Usage: materialize-signing-input.mjs <macos-x64|macos-arm64|windows> <destination>");
     process.exitCode = 1;
   } else {
     try {

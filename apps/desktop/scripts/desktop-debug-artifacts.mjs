@@ -10,7 +10,7 @@ import { basename, dirname, join, resolve, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const RELEASE_DEBUG_TARGETS = [
-  "darwin-universal", "darwin-arm64", "win32-x64", "linux-x64", "linux-arm64",
+  "darwin-x64", "darwin-arm64", "win32-x64", "linux-x64", "linux-arm64",
 ];
 const scriptPath = fileURLToPath(import.meta.url);
 const defaultDesktopRoot = resolve(dirname(scriptPath), "..");
