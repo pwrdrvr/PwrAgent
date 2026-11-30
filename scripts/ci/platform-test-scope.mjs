@@ -86,7 +86,10 @@ export const DARWIN_SHELL_MODULES = new Set([
   "window-open-settings",
 ]);
 
-const MAIN_SHELL_IMPORT = /from\s+["'][^"']*\/shell\/([^"']+)["']/g;
+const MAIN_SHELL_IMPORT = /(?:\bfrom\s+|\b(?:import|require)\s*\(\s*)["'][^"']*\/shell\/([^"']+)["']/g;
+
+const DARWIN_ONLY_RUNTIME_GUARD =
+  /\b(?:skipIf|runIf)\s*\([^)]*["']darwin["']|\bif\s*\(\s*(?:process\.platform|(?:os\.)?platform\s*\(\s*\))\s*[!=]==?\s*["']darwin["']\s*\)\s*(?:return|continue)\b/;
 
 function importsDarwinShellModule(code) {
   for (const match of code.matchAll(MAIN_SHELL_IMPORT)) {
@@ -119,7 +122,7 @@ const NON_PRODUCT_PATH =
 // Product paths that execute Darwin-specific behavior, native helpers, or packaging.
 // Enforced by repo-wide source oracle in `platform-test-scope.test.mjs`.
 export const DARWIN_IMPACTING_PATH =
-  /^(?:pnpm-lock\.yaml$|package\.json$|vitest\.workspace\.mts$|\.github\/workflows\/ci\.yml$|apps\/desktop\/package\.json$|apps\/desktop\/playwright\.config\.ts$|apps\/desktop\/native\/(?:dock-tile-plugin|mcp-ipc-relay)\/|apps\/desktop\/build\/|apps\/desktop\/scripts\/|scripts\/release\/|scripts\/ci\/macos-|apps\/desktop\/e2e\/(?:macos-|visual-regression\.spec\.ts|get-started\.spec\.ts|fixtures\/detached-profile-instances\.ts|fixtures\/electron-app\.ts|global-setup\.ts)|apps\/desktop\/src\/main\/shell\/|apps\/desktop\/src\/main\/(?:bundled-git|managed-git-verify|managed-runtime-signature|codex-managed-runtime|codex-openai-runtime)\.ts$|apps\/desktop\/src\/main\/acp\/(?:acp-platform-distribution|antigravity-managed-runtime|antigravity-sign-in|antigravity-usage|grok-managed-runtime)\.ts$|apps\/desktop\/src\/main\/app-server\/(?:backend-registry-wiring|desktop-app-server-service)\.ts$|apps\/desktop\/src\/main\/claude\/claude-bundled-executable\.ts$|apps\/desktop\/src\/main\/codex-app-server\/computer-use-runtime\.ts$|apps\/desktop\/src\/main\/factory\/factory-branch-evidence\.ts$|apps\/desktop\/src\/main\/federation\/(?:cloudflare-connector|federation-available-memory|federation-instance-label|federation-local-network|federation-runtime|federation-virtual-machine)\.ts$|apps\/desktop\/src\/main\/mcp-connections\/(?:mcp-ipc-http|pwrsuite-installer-service|pwrsuite-relay)\.ts$|apps\/desktop\/src\/main\/onboarding\/recent-project-discovery\.ts$|apps\/desktop\/src\/main\/resource-checkouts\/checkout-machine-evidence\.ts$|apps\/desktop\/src\/main\/settings\/(?:application-discovery|code-signature|desktop-secret-store|profile-secret-service|secret-encryption-envelope)\.ts$|apps\/desktop\/src\/main\/state\/secret-store-sqlite\.ts$|apps\/desktop\/src\/main\/terminal\/integrated-terminal-service\.ts$|packages\/federation\/src\/(?:receiving-folder-error|thread-workspace-archive)\.ts$)/;
+  /^(?:pnpm-lock\.yaml$|package\.json$|vitest\.workspace\.mts$|\.github\/workflows\/ci\.yml$|apps\/desktop\/package\.json$|apps\/desktop\/playwright\.config\.ts$|apps\/desktop\/native\/(?:dock-tile-plugin|mcp-ipc-relay)\/|apps\/desktop\/build\/|apps\/desktop\/scripts\/|scripts\/release\/|scripts\/ci\/macos-|scripts\/ci\/benchmark-dev-checks\.mjs$|scripts\/benchmark-outpost-native-preparation\.mjs$|scripts\/check-desktop-release-metadata\.mjs$|apps\/desktop\/e2e\/(?:macos-|visual-regression\.spec\.ts|get-started\.spec\.ts|fixtures\/detached-profile-instances\.ts|fixtures\/electron-app\.ts|global-setup\.ts)|apps\/desktop\/src\/main\/shell\/|apps\/desktop\/src\/main\/(?:bundled-git|managed-git-verify|managed-runtime-signature|codex-managed-runtime|codex-openai-runtime)\.ts$|apps\/desktop\/src\/main\/acp\/(?:acp-platform-distribution|antigravity-managed-runtime|antigravity-sign-in|antigravity-usage|grok-managed-runtime)\.ts$|apps\/desktop\/src\/main\/app-server\/(?:backend-registry-wiring|desktop-app-server-service)\.ts$|apps\/desktop\/src\/main\/claude\/claude-bundled-executable\.ts$|apps\/desktop\/src\/main\/codex-app-server\/computer-use-runtime\.ts$|apps\/desktop\/src\/main\/factory\/factory-branch-evidence\.ts$|apps\/desktop\/src\/main\/federation\/(?:cloudflare-connector|federation-available-memory|federation-instance-label|federation-local-network|federation-runtime|federation-virtual-machine)\.ts$|apps\/desktop\/src\/main\/mcp-connections\/(?:mcp-ipc-http|pwrsuite-installer-service|pwrsuite-relay)\.ts$|apps\/desktop\/src\/main\/onboarding\/recent-project-discovery\.ts$|apps\/desktop\/src\/main\/resource-checkouts\/checkout-machine-evidence\.ts$|apps\/desktop\/src\/main\/settings\/(?:application-discovery|code-signature|desktop-secret-store|profile-secret-service|secret-encryption-envelope)\.ts$|apps\/desktop\/src\/main\/state\/secret-store-sqlite\.ts$|apps\/desktop\/src\/main\/terminal\/integrated-terminal-service\.ts$|packages\/federation\/src\/(?:receiving-folder-error|thread-workspace-archive)\.ts$|packages\/pwragent\/(?:scripts\/|src\/daemon\.js$))/;
 
 // Product paths that execute Windows-specific desktop runtime/E2E behavior.
 export const WINDOWS_E2E_IMPACTING_PATH =
@@ -155,6 +158,17 @@ export function isMacosNativeUnitFile(file, project, root = process.cwd(), cache
   if (DARWIN_UNIT_NAME.test(file)) return true;
   const code = readSource(root, file, cache);
   return DARWIN_UNIT_CODE.test(code) || importsDarwinShellModule(code);
+}
+
+/**
+ * Matches unit tests whose Darwin-only assertions skip on Linux (`skipIf`/`runIf`
+ * or early `process.platform` guards) so Vitest-impacted changes to their
+ * dependencies still execute those assertions on macOS.
+ */
+export function isDarwinOnlyRuntimeUnitFile(file, project, root = process.cwd(), cache = undefined) {
+  if (project !== "desktop-main") return false;
+  const code = readSource(root, file, cache);
+  return DARWIN_ONLY_RUNTIME_GUARD.test(code);
 }
 
 export function isWindowsSensitiveUnitFile(file, project, root = process.cwd(), cache = undefined) {

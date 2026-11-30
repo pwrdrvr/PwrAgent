@@ -4,6 +4,7 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { performance } from "node:perf_hooks";
 import {
   classifyNativeImpact,
+  isDarwinOnlyRuntimeUnitFile,
   isMacosNativeUnitFile,
   isWindowsSensitiveUnitFile,
 } from "./platform-test-scope.mjs";
@@ -118,10 +119,15 @@ if (!allPlatforms && verifiedFiles && allSpecs?.length) {
     } else if (mainPush && !nativeImpact.darwinNative) {
       // Every Darwin-branching product source file is oracle-enforced in
       // `DARWIN_IMPACTING_PATH`. When a `main` push touches no Darwin source
-      // file, only run macOS unit tests directly edited in the push.
+      // file, still run directly edited Darwin-native tests and any
+      // Vitest-impacted tests whose Darwin-only assertions skip on Linux.
       const changedFiles = new Set(verifiedFiles.map(({ file }) => file));
-      plan.unit.macosSelected = baseUnitPool.filter(({ project, file }) =>
-        changedFiles.has(file) && isMacosNativeUnitFile(file, project, root, sourceCache));
+      plan.unit.macosSelected = plan.unit.mode === "selected"
+        ? plan.unit.selected.filter((entry) =>
+          (changedFiles.has(entry.file) && isMacosNativeUnitFile(entry.file, entry.project, root, sourceCache))
+          || (isDirectSelection(entry) && isDarwinOnlyRuntimeUnitFile(entry.file, entry.project, root, sourceCache)))
+        : baseUnitPool.filter(({ project, file }) =>
+          changedFiles.has(file) && isMacosNativeUnitFile(file, project, root, sourceCache));
     } else {
       plan.unit.macosSelected = baseUnitPool.filter(({ project, file }) =>
         isMacosNativeUnitFile(file, project, root, sourceCache));

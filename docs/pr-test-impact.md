@@ -62,8 +62,10 @@ Documentation-only pull requests still skip the test jobs.
   back to all `desktop-main` shards when a plan is unavailable. `Windows renderer +
   packages` runs only under `full_platforms`.
 - `macOS unit tests` runs Darwin-native unit tests on `macos_native` PRs and
-  `main` pushes affecting Darwin-native code (or directly edited Darwin-native
-  tests), and runs the full 4-lane matrix under `full_platforms`.
+  `main` pushes affecting Darwin-native code (and on non-Darwin `main` pushes
+  runs directly edited Darwin-native tests plus Vitest-impacted tests whose
+  Darwin-only assertions skip on Linux), and runs the full 4-lane matrix under
+  `full_platforms`.
 - A narrowed Desktop E2E list runs in one lane on Linux, macOS, and Windows.
   Each platform's Playwright run evaluates its own skips. The verifier requires
   every listed file to be collected, including when all its tests intentionally
