@@ -757,6 +757,9 @@ export function factoryCardStatus(row: FactoryRow): FactoryCardStatus {
   if (run?.queuedInMergeQueue || isQueuedInMergeQueue(pr?.localState)) {
     return { label: "In merge queue", tone: "success" };
   }
+  if (run?.status === "paused") return { label: "Paused", tone: "neutral" };
+  if (run?.status === "taken_over") return { label: "Taken over", tone: "neutral" };
+  if (run?.seats && !run.seats.satisfied) return { label: "Needs approval", tone: "warning" };
   if (prChecksPassed(row)) {
     if (prReviewReadyToLand(row)) {
       if (pr?.localState?.mergeable === "mergeable") return { label: "Mergeable", tone: "success" };
@@ -769,7 +772,5 @@ export function factoryCardStatus(row: FactoryRow): FactoryCardStatus {
     return { label: "Checks running", tone: "info" };
   }
   if (branch && !pr) return { label: "Local branch", tone: "neutral" };
-  if (run?.status === "paused") return { label: "Paused", tone: "neutral" };
-  if (run?.status === "taken_over") return { label: "Taken over", tone: "neutral" };
   return { label: "Awaiting checks", tone: "neutral" };
 }

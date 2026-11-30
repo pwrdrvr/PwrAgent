@@ -241,7 +241,7 @@ export async function collectFactoryLocalPrStates(
     const identities = threadsByPr.get(pr.number) ?? [];
     const prHeadLower = pr.headOid?.toLowerCase();
     let liveReviewRunning = liveReviewPrNumbers.has(pr.number);
-    const summaries: FactoryLinkedThreadSummary[] = identities.map((identity) => {
+    const pairedSummaries = identities.map((identity) => {
       const overlay = overlaysByKey.get(identity.key);
       const unnamed = liveUnnamedReviewsByParent.get(identity.key);
       if (unnamed?.some((live) => !live.headCommit || !prHeadLower || live.headCommit === prHeadLower)) {
@@ -253,21 +253,24 @@ export async function collectFactoryLocalPrStates(
         && snoozedUntil !== undefined
         && Number.isFinite(snoozedUntil)
         && now < snoozedUntil;
-      return {
+      const summary: FactoryLinkedThreadSummary = {
         threadRef: buildThreadUrl({ backend: identity.backend, threadId: identity.threadId }),
         running: identity.running,
         snoozed,
         ...(snoozed ? { snoozedUntil } : {}),
         settled,
       };
+      return { identity, summary };
     });
+    pairedSummaries.sort((left, right) => compareThreadSummaries(left.summary, right.summary));
+    const summaries = pairedSummaries.map((entry) => entry.summary);
 
     let managedReview: "running" | "settled" | "open_findings" | undefined;
     let openReviewFindings: number | undefined;
-    if (!liveReviewRunning && pr.headOid && identities.length > 0) {
+    if (!liveReviewRunning && pr.headOid && pairedSummaries.length > 0) {
       const seenReviewIds = new Set<string>();
       const covering: ThreadReview[] = [];
-      for (const identity of identities.slice(0, MAX_THREADS_PER_PR)) {
+      for (const { identity } of pairedSummaries.slice(0, MAX_THREADS_PER_PR)) {
         for (const review of getThreadReviews(identity)) {
           if (seenReviewIds.has(review.id)) continue;
           if (!reviewMatchesRepoPr(review, repository, pr.number)) continue;

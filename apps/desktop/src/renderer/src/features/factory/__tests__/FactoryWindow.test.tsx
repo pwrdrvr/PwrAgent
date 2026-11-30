@@ -1276,3 +1276,86 @@ it("resets the Snoozed/Intake shelf on project switch and keeps a conflicting PR
   const birchCard = await screen.findByRole("button", { name: /^Birch snoozed PR\b/ });
   expect(birchCard).toBeVisible();
 });
+
+it("omits snoozed indicator on active Autopilot runs and does not mislabel external PRs as intake", async () => {
+  const model = list(2);
+  // PR #1: snoozed linked thread, but an active Autopilot run is working on it.
+  model.pullRequests[0]!.revision = { headOid, baseOid };
+  model.pullRequests[0]!.localState = {
+    threads: [{ threadRef: "pwragent://thread/t-snoozed?backend=codex", running: false, snoozed: true, snoozedUntil: Date.now() + 60_000, settled: false }],
+    agentRunning: false,
+    snoozed: true,
+    snoozedUntil: Date.now() + 60_000,
+    settled: false,
+  };
+  // PR #2: external fork PR (lands in Snoozed / Intake shelf, but is NOT lane === "Intake").
+  model.pullRequests[1]!.firstParty = false;
+
+  const activeRun = {
+    id: "run-active-1",
+    projectKey,
+    repository: `${repo.owner}/${repo.name}`,
+    sourceKey: `manual_pr:${repo.id}:1`,
+    source: {
+      kind: "manual_pr" as const,
+      repository: `${repo.owner}/${repo.name}`,
+      repositoryId: repo.id,
+      prNumber: 1,
+      url: model.pullRequests[0]!.url,
+    },
+    title: "Improve cache 1",
+    referenceLabel: "#1",
+    prNumber: 1,
+    policy: {
+      source: { ref: "refs/remotes/origin/main", commitOid: headOid, path: ".pwragent/factory.toml", found: true },
+      autopilot: { mode: "enforce" as const, dailySpendUsd: 60, maxConcurrentRuns: 3 },
+      intake: { label: "factory", redMain: true },
+      triage: { specNeededThreshold: 0.6, sensitiveForcesHuman: true },
+      verify: { commands: [], uiPaths: [] },
+      review: { maxRounds: 3, laterRounds: "new_diff" as const },
+      seats: { byBand: { low: 0, medium: 1, high: 2 }, alwaysHuman: ["AGENTS.md"], agentApprovalCounts: false },
+    },
+    stage: "build" as const,
+    status: "active" as const,
+    activeRole: "Builder" as const,
+    activeSummary: "Builder working",
+    changedFiles: [],
+    spec: { required: false, approved: false },
+    review: { round: 0, maxRounds: 3, postedFindingKeys: [], settled: false, openBlockers: 0, roundCapHit: false, stewardPushes: 0 },
+    threads: {},
+    steps: [],
+    spendUsd: 0,
+    revision: 1,
+    createdAt: observedAt,
+    updatedAt: observedAt,
+  };
+
+  const snapshot = {
+    projectKey,
+    repository: `${repo.owner}/${repo.name}`,
+    policy: activeRun.policy,
+    todaySpendUsd: 0,
+    dailySpendCapUsd: 60,
+    runs: [activeRun],
+    observeLedger: [],
+  };
+
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    readFactoryProject: vi.fn(async () => model),
+    factoryAutopilot: vi.fn(async () => snapshot),
+    openFactoryThread: vi.fn(async () => {}),
+  });
+
+  render(<FactoryWindow />);
+  await load();
+
+  const card1 = await within(screen.getByRole("region", { name: "Draft / Building" }))
+    .findByRole("button", { name: /^Improve cache 1\b/ });
+  expect(card1).toHaveTextContent("Builder running");
+  expect(card1).not.toHaveTextContent("Snoozed");
+
+  const snoozedToggle = screen.getByRole("button", { name: /Snoozed \/ Intake/ });
+  expect(snoozedToggle).not.toHaveTextContent(/intake$/i);
+  expect(snoozedToggle).not.toHaveTextContent(/\b1 intake\b/i);
+});

@@ -7,6 +7,7 @@ import {
   type ThreadOverlayState,
 } from "@pwragent/shared/contracts/navigation";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
+import { buildThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import type { FactoryPolicy, FactoryRun } from "@pwragent/shared/factory-autopilot";
 import type { FactoryEvidenceSnapshot } from "@pwragent/shared/factory-projection";
@@ -419,7 +420,7 @@ const actionArb: fc.Arbitrary<WorldAction> = fc.oneof(
   fc.constant({ kind: "clear_live_reviews" as const }),
   fc.record({
     kind: fc.constant("add_completed_review" as const),
-    threadIndex: fc.integer({ min: 0, max: 5 }),
+    threadIndex: fc.integer({ min: 0, max: 13 }),
     prNumber: fc.constantFrom(1, 2, 3),
     headIndex: fc.constantFrom(0, 1, 2),
     openFinding: fc.boolean(),
@@ -542,8 +543,42 @@ async function verifyBoardAgainstOracle(
       .toBe(expectedSettled);
     if (expectedLiveReview) {
       expect(projectedPr.localState?.managedReview).toBe("running");
+      expect(projectedPr.localState?.openReviewFindings).toBeUndefined();
     } else {
-      expect(projectedPr.localState?.managedReview).not.toBe("running");
+      // Top 8 prioritized threads (running -> active -> snoozed by earliest wake -> settled -> threadRef).
+      const prioritizedTop8 = [...activeThreads].sort((left, right) => {
+        const rank = (t: WorldThread) =>
+          t.running ? 0 : (!isSnoozed(t) && !isSettled(t)) ? 1 : isSnoozed(t) ? 2 : 3;
+        const diff = rank(left) - rank(right);
+        if (diff !== 0) return diff;
+        if (isSnoozed(left) && isSnoozed(right)) {
+          const lUntil = left.snoozedUntil ?? Number.POSITIVE_INFINITY;
+          const rUntil = right.snoozedUntil ?? Number.POSITIVE_INFINITY;
+          if (lUntil !== rUntil) return lUntil - rUntil;
+        }
+        const lRef = buildThreadUrl({ backend: left.backend, threadId: left.threadId });
+        const rRef = buildThreadUrl({ backend: right.backend, threadId: right.threadId });
+        return lRef < rRef ? -1 : lRef > rRef ? 1 : 0;
+      }).slice(0, 8);
+      const top8Keys = new Set(prioritizedTop8.map((t) => buildThreadIdentityKey(t.backend, t.threadId)));
+      const covering = world.completedReviews.filter((review) =>
+        top8Keys.has(buildThreadIdentityKey(review.backend, review.threadId))
+        && review.context?.pullRequest?.number === worldPr.number
+        && review.context?.headCommit?.toLowerCase() === effectiveHead.toLowerCase(),
+      );
+      const expectedOpenCount = covering.reduce(
+        (sum, review) => sum + review.items.filter((item) => item.status === "open").length,
+        0,
+      );
+      const expectedCompletedReview = expectedOpenCount > 0
+        ? "open_findings"
+        : covering.some((review) => review.status === "handled")
+          ? "settled"
+          : undefined;
+      expect(projectedPr.localState?.managedReview, `managedReview for PR #${worldPr.number}`)
+        .toBe(expectedCompletedReview);
+      expect(projectedPr.localState?.openReviewFindings, `openReviewFindings for PR #${worldPr.number}`)
+        .toBe(expectedCompletedReview === "open_findings" ? expectedOpenCount : undefined);
     }
 
     // Oracle 4: Closed cached PR status never pollutes reopened open PR's mergeability or mergeQueueState.
@@ -834,6 +869,197 @@ describe("Factory Kanban cross-layer MBT", () => {
       fetchedAt: world.now - 1_000,
     });
     await verifyBoardAgainstOracle(world, forgeCache);
+  });
+
+  it("prioritizes active unsettled threads over alphabetically earlier settled threads when scanning managed reviews", async () => {
+    const world = createInitialWorld();
+    const forgeCache = new FactoryForgeCache();
+    // Threads 0..7 sort alphabetically ahead of thread 10 ("z-10"), but are settled.
+    for (let i = 0; i < 8; i += 1) {
+      const settled = ensureThread(world, i);
+      settled.linkedPrs.add(1);
+      settled.settledAt = world.now - 5_000;
+    }
+    const active = ensureThread(world, 10);
+    active.linkedPrs.add(1);
+    world.completedReviews.push({
+      backend: active.backend,
+      threadId: active.threadId,
+      id: "rev-z-10-open",
+      sourceKey: "review:rev-z-10-open",
+      title: "Managed review",
+      status: "open",
+      items: [{ id: "finding-1", title: "Fix race", status: "open", createdAt: world.now, updatedAt: world.now }],
+      createdAt: world.now,
+      updatedAt: world.now,
+      context: {
+        workspacePath: "/synthetic/aster",
+        headCommit: HEADS[0],
+        pullRequest: {
+          provider: REPO.host,
+          org: REPO.owner,
+          repo: REPO.name,
+          number: 1,
+          url: "https://github.com/northwind-labs/Aster/pull/1",
+        },
+      },
+    });
+    await verifyBoardAgainstOracle(world, forgeCache);
+  });
+
+  it("passes resolved head SHA to readLocalPrStates and cachedMergeabilityForPr when pr.revision is absent", async () => {
+    const forgeCache = new FactoryForgeCache();
+    const observedHeadArgs: Array<{ number: number; headOid?: string }> = [];
+    const projection = await collectFactoryProject(
+      { projectKey: PROJECT_KEY, repository: REPO.name, refresh: true },
+      {
+        resolveProject: async () => ({
+          path: "/synthetic/aster",
+          origin: { host: REPO.host, owner: REPO.owner, repo: REPO.name },
+        }),
+        forgeCache,
+        github: async () => ({
+          data: {
+            repository: {
+              id: REPO_ID,
+              nameWithOwner: `${REPO.owner}/${REPO.name}`,
+              createdAt: new Date(REPO_CREATED_AT).toISOString(),
+              pullRequests: {
+                nodes: [
+                  // PR #1: external fork PR (firstParty === false => pr.revision is undefined)
+                  {
+                    number: 1,
+                    createdAt: new Date(PR_CREATED_AT).toISOString(),
+                    title: "Fork PR",
+                    state: "OPEN",
+                    isDraft: false,
+                    headRepository: { id: "R_external_fork" },
+                    headRefOid: HEADS[0],
+                    baseRefOid: BASE_OID,
+                    baseRef: { target: { oid: BASE_OID } },
+                  },
+                  // PR #2: first-party PR missing baseRef target (pr.revision is null), with newer cached headSha HEADS[1]
+                  {
+                    number: 2,
+                    createdAt: new Date(PR_CREATED_AT).toISOString(),
+                    title: "Missing base target PR",
+                    state: "OPEN",
+                    isDraft: false,
+                    headRepository: { id: REPO_ID },
+                    headRefOid: HEADS[0],
+                    baseRefOid: null,
+                    baseRef: null,
+                  },
+                ],
+                pageInfo: { hasNextPage: false },
+              },
+            },
+          },
+        }),
+        cachedStatuses: (keys) => {
+          const out = new Map<string, { pr: PrSummary; fetchedAt: number } | undefined>();
+          for (const key of keys) {
+            if (key.endsWith("#2")) {
+              out.set(key, {
+                fetchedAt: 60_000, // newer than sampledAt (50_000)
+                pr: {
+                  provider: "github.com",
+                  org: REPO.owner,
+                  repo: REPO.name,
+                  number: 2,
+                  url: "https://github.com/northwind-labs/Aster/pull/2",
+                  state: "passing",
+                  createdAt: PR_CREATED_AT,
+                  headSha: HEADS[1],
+                  lifecycleState: "open",
+                  mergeState: "conflicting",
+                },
+              });
+            } else {
+              out.set(key, undefined);
+            }
+          }
+          return out;
+        },
+        readLocalPrStates: async (repository, prs, now) => {
+          observedHeadArgs.push(...prs);
+          return collectFactoryLocalPrStates(repository, prs, now, {
+            linkedThreadKeys: (prKey) => prKey.endsWith("#1") ? new Set(["codex:shared"]) : undefined,
+            readOverlays: async () => ({}),
+            isArchived: () => false,
+            hasActiveTurn: () => false,
+            // Unnamed live review on HEADS[2] must NOT bleed onto fork PR #1 at HEADS[0].
+            liveReviews: () => [{ parentBackend: "codex", parentThreadId: "shared", headCommit: HEADS[2] }],
+            iterateThreadReviews: () => [],
+          });
+        },
+        readReview: () => undefined,
+        now: () => 50_000,
+      },
+    );
+
+    expect(observedHeadArgs).toEqual([
+      { number: 1, headOid: HEADS[0] },
+      { number: 2, headOid: HEADS[1] },
+    ]);
+    const pr1 = projection.pullRequests.find((pr) => pr.number === 1)!;
+    expect(pr1.localState?.agentRunning).toBe(false);
+    expect(pr1.localState?.managedReview).toBeUndefined();
+    const pr2 = projection.pullRequests.find((pr) => pr.number === 2)!;
+    expect(pr2.localState?.mergeable).toBe("conflicting");
+  });
+
+  it("shows Paused, Taken over, and Needs approval pills instead of green ready pills when checks passed", () => {
+    const basePr = {
+      number: 1,
+      title: "Green PR",
+      url: "https://github.com/northwind-labs/Aster/pull/1",
+      lifecycle: "open" as const,
+      draft: false,
+      firstParty: true,
+      revision: { headOid: HEADS[0], baseOid: BASE_OID },
+      activity: { checks: "passed" as const, review: "approved" as const },
+      localState: {
+        threads: [],
+        agentRunning: false,
+        snoozed: false,
+        settled: false,
+        mergeable: "mergeable" as const,
+      },
+    };
+    const projection = {
+      projectKey: PROJECT_KEY,
+      repository: { host: "github.com" as const, id: REPO_ID, owner: REPO.owner, name: REPO.name },
+      authority: { source: "local_owner_github" as const, observedAt: 50_000 },
+      inventory: "observed" as const,
+      pullRequests: [basePr],
+      truncated: false,
+    };
+
+    const pausedRow = factoryRows(projection, undefined, new Map(), [makeWorldRun(1, "paused")])[0]!;
+    expect(factoryKanbanColumn(pausedRow)).toBe("Checks & Review");
+    expect(factoryCardStatus(pausedRow)).toEqual({ label: "Paused", tone: "neutral" });
+
+    const takenOverRow = factoryRows(projection, undefined, new Map(), [makeWorldRun(1, "taken_over")])[0]!;
+    expect(factoryKanbanColumn(takenOverRow)).toBe("Checks & Review");
+    expect(factoryCardStatus(takenOverRow)).toEqual({ label: "Taken over", tone: "neutral" });
+
+    const seatGatedRun: FactoryRun = {
+      ...makeWorldRun(1, "waiting"),
+      seats: {
+        commitOid: HEADS[0],
+        requiredSeats: 1,
+        filledSeats: 0,
+        satisfied: false,
+        reasons: ["1 human approval required"],
+        alwaysHumanMatches: [],
+        sensitiveMatches: [],
+        approvals: [],
+      },
+    };
+    const seatRow = factoryRows(projection, undefined, new Map(), [seatGatedRun])[0]!;
+    expect(factoryKanbanColumn(seatRow)).toBe("Checks & Review");
+    expect(factoryCardStatus(seatRow)).toEqual({ label: "Needs approval", tone: "warning" });
   });
 
   it("builds canonical PR keys deterministically", () => {

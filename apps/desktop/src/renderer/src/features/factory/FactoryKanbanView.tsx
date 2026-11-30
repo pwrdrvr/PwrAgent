@@ -25,12 +25,16 @@ export function FactoryKanbanView(props: {
   const snoozedRows = columns["Snoozed / Intake"];
   const [snoozedOverride, setSnoozedOverride] = useState<boolean | null>(null);
   const snoozedExpanded = snoozedOverride ?? (primaryCount === 0 && snoozedRows.length > 0);
-  const snoozedPrCount = snoozedRows.filter((row) => Boolean(row.pr?.localState?.snoozed && !row.pr.localState.agentRunning)).length;
-  const intakeCount = snoozedRows.length - snoozedPrCount;
+  const snoozedPrCount = snoozedRows.filter((row) =>
+    Boolean(row.pr?.localState?.snoozed && !row.pr.localState.agentRunning && row.run?.status !== "active"),
+  ).length;
+  const intakeCount = snoozedRows.filter((row) => row.lane === "Intake").length;
+  const otherCount = Math.max(0, snoozedRows.length - snoozedPrCount - intakeCount);
 
   const snoozedHint = [
     snoozedPrCount > 0 ? `${snoozedPrCount} snoozed` : "",
     intakeCount > 0 ? `${intakeCount} intake` : "",
+    otherCount > 0 ? `${otherCount} other` : "",
   ].filter(Boolean).join(" · ");
 
   return (
@@ -172,7 +176,7 @@ function FactoryKanbanCard(props: {
   const localState = row.pr?.localState;
   const threads = linkedThreadCount(row);
   const agentActive = Boolean(localState?.agentRunning || row.run?.status === "active");
-  const isSnoozed = Boolean(localState?.snoozed && !localState.agentRunning);
+  const isSnoozed = Boolean(localState?.snoozed && !localState.agentRunning && row.run?.status !== "active");
   const size = activity?.size;
   const hasFooterMeta = Boolean(activity?.author || activity?.updatedAt !== undefined || size || threads > 0 || isSnoozed);
 
