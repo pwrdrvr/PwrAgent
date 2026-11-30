@@ -942,7 +942,9 @@ export class AcpAgentClient {
   /**
    * Resume an existing ACP session without full transcript replay when the
    * agent advertises `sessionCapabilities.resume`, falling back to
-   * `session/load` when resume is unsupported.
+   * `session/load` when resume is unsupported. A session with conversation
+   * history that neither memory nor local history holds loads with replay
+   * instead, since a resume would leave its transcript empty.
    */
   async resumeSession(
     metadata: AcpSessionMetadata,
