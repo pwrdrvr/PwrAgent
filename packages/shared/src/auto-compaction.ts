@@ -317,6 +317,84 @@ export function resolveAutoCompactionThreshold(params: {
   };
 }
 
+export type ContextWindowBudgetSummary = {
+  /** The window the provider reported. */
+  reportedContextWindow: number;
+  /** The smaller of the rule's budget and the reported window. */
+  effectiveContextWindow: number;
+  compactAtPercent: number;
+  triggerTokens: number;
+  /** Tokens left before PwrAgent compacts; 0 once past the trigger. */
+  tokensToTrigger: number;
+};
+
+export type MeasuredContextWindow = {
+  usedTokens: number;
+  /** Effective window: the matched rule's budget (capped at reported) or the reported window. */
+  effectiveContextWindow: number;
+  reportedContextWindow: number;
+  usedPercent: number;
+  remainingTokens: number;
+  remainingPercent: number;
+  budget?: ContextWindowBudgetSummary;
+};
+
+/**
+ * Measures a context-window reading against the thread's effective
+ * auto-compaction budget. Every live surface (composer moon, sidebar thread
+ * card, messaging status) calls this so percentages, limits, and compaction
+ * thresholds stay consistent with `resolveAutoCompactionThreshold`.
+ *
+ * Threads owned by another instance (`ownedElsewhere`) keep their reported
+ * window because the owning instance compacts by its own rules.
+ */
+export function measureContextWindowBudget(params: {
+  usedTokens: number;
+  reportedContextWindow: number;
+  savedRules: readonly DesktopAutoCompactionRule[] | undefined;
+  backend?: string;
+  model?: string;
+  ownedElsewhere?: boolean;
+}): MeasuredContextWindow {
+  const used = Number.isFinite(params.usedTokens) ? Math.max(0, params.usedTokens) : 0;
+  const reported = params.reportedContextWindow;
+  const threshold = params.backend && !params.ownedElsewhere
+    ? resolveAutoCompactionThreshold({
+        rules: effectiveAutoCompactionRules(params.savedRules),
+        backend: params.backend,
+        model: params.model,
+        reportedContextWindow: reported,
+      })
+    : undefined;
+  const effective = threshold?.effectiveContextWindow ?? reported;
+  const remainingTokens = Number.isFinite(effective) ? Math.max(0, effective - used) : 0;
+  const usedPercent = Number.isFinite(effective) && effective > 0
+    ? Math.max(0, Math.min(100, (used / effective) * 100))
+    : 0;
+  const remainingPercent = Number.isFinite(effective) && effective > 0
+    ? Math.max(0, Math.min(100, (remainingTokens / effective) * 100))
+    : 0;
+  return {
+    usedTokens: used,
+    effectiveContextWindow: effective,
+    reportedContextWindow: reported,
+    usedPercent,
+    remainingTokens,
+    remainingPercent,
+    ...(threshold
+      ? {
+          budget: {
+            reportedContextWindow: threshold.reportedContextWindow,
+            effectiveContextWindow: effective,
+            compactAtPercent: threshold.compactAtPercent,
+            triggerTokens: threshold.triggerTokens,
+            tokensToTrigger: Math.max(0, threshold.triggerTokens - used),
+          },
+        }
+      : {}),
+  };
+}
+
 export function resolveClaudePromptCacheTtlMs(tier: ClaudePromptCacheTier): number {
   return tier === "subscription" ? CLAUDE_SUBSCRIPTION_CACHE_TTL_MS : CLAUDE_API_CACHE_TTL_MS;
 }

@@ -432,6 +432,12 @@ function ThreadInfoRowLayout(props: {
                   className="thread-info-card__context-used"
                   style={{ width: `${contextPercent}%` }}
                 />
+                {row.context.compactAtPercent !== undefined ? (
+                  <span
+                    className="thread-info-card__context-mark"
+                    style={{ left: `${row.context.compactAtPercent}%` }}
+                  />
+                ) : null}
               </span>
             </span>
             <span className="thread-info-card__fact-meta">{Math.round(contextPercent)}%</span>

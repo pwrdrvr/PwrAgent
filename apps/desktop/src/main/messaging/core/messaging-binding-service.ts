@@ -585,22 +585,26 @@ export class MessagingBindingService {
     }
 
     try {
+      const threadState = resolveMessagingThreadState({
+        activeTurn: this.context.host().getActiveTurn(binding),
+        binding,
+        navigation,
+      });
       await this.context.host().deliver(
         {
           ...buildBindingStatusIntent({
             id: this.context.host().newIntentId("status-retire"),
             binding,
             capabilityProfile: this.context.capabilityProfile,
-            contextUsageSummary: this.context.host().contextUsageSummaryForBinding(binding),
+            contextUsageSummary: this.context.host().contextUsageSummaryForBinding(
+              binding,
+              threadState.model,
+            ),
             createdAt: this.context.now(),
             responseModeDefault: await this.context.host().responseModeForConversation(
               binding.channel,
             ),
-            threadState: resolveMessagingThreadState({
-              activeTurn: this.context.host().getActiveTurn(binding),
-              binding,
-              navigation,
-            }),
+            threadState,
             toolUpdateMode: await this.resolveToolUpdateDefaultMode(
               binding.targetKind ?? "thread",
             ),
@@ -702,6 +706,11 @@ export class MessagingBindingService {
       binding.backend,
       federationTarget,
     );
+    const threadState = resolveMessagingThreadState({
+      activeTurn,
+      binding,
+      navigation: snapshot,
+    });
     const intent = buildBindingStatusIntent({
       id: this.context.host().newIntentId("status"),
       allowFullAccessEscalation: (await this.context.host().resolveFullAccessControls())
@@ -711,7 +720,10 @@ export class MessagingBindingService {
       canSyncName: Boolean(this.context.adapter.setConversationTitle)
         && this.context.adapter.supportsConversationTitle?.(this.conversationTitleTarget(binding, event)) !== false,
       capabilityProfile: this.context.capabilityProfile,
-      contextUsageSummary: this.context.host().contextUsageSummaryForBinding(binding),
+      contextUsageSummary: this.context.host().contextUsageSummaryForBinding(
+        binding,
+        threadState.model,
+      ),
       createdAt: this.context.now(),
       handoff: this.context.backend.handoffThreadWorkspace
         ? handoffContextForBinding(binding, snapshot)
@@ -721,11 +733,7 @@ export class MessagingBindingService {
       ),
       streamingResponsesDefault: this.context.host().streamingResponsesDefault,
       showStreamingOption: await this.resolveShowStreamingOption(),
-      threadState: resolveMessagingThreadState({
-        activeTurn,
-        binding,
-        navigation: snapshot,
-      }),
+      threadState,
       toolUpdateMode: await this.resolveToolUpdateDefaultMode(
         binding.targetKind ?? "thread",
       ),

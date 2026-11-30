@@ -15,6 +15,7 @@ import type {
 import { isMessagingInteractivePendingRequest } from "./core/messaging-pending-request";
 import { getRbacPolicyService } from "./rbac-policy-service";
 import { getDesktopAutomationService } from "../automations/desktop-automation-service";
+import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import type { MessagingStoreLike } from "./core/messaging-storage";
 import { noteMessagingBindingsChange, setNamedMessagingBindingReader } from "./named-messaging-bindings";
 import type {
@@ -1920,6 +1921,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
       adapter,
       appUpdateControls: () => this.started && !this.pendingAdapterStopReason
         && this.runningAdapters.get(adapter.channel)?.adapter === adapter ? this.appUpdateControls : undefined,
+      resolveAutoCompactionRules: () => getDesktopSettingsService().resolveAutoCompactionRules(),
       requestStore: connection?.storage.requests ?? createMessagingRequestStorage(),
       sourceInstanceId: getDesktopFederationRuntime().messagingSourceInstanceId(),
       attachmentPolicy: config.attachmentPolicy,

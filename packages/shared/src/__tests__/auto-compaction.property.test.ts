@@ -8,6 +8,7 @@ import {
   describeAutoCompactionModelPattern,
   effectiveAutoCompactionRules,
   matchAutoCompactionRule,
+  measureContextWindowBudget,
   normalizeAutoCompactionRule,
   resolveAutoCompactionThreshold,
   resolveIdleAutoCompactionPolicy,
@@ -201,6 +202,57 @@ describe("auto-compaction rules", () => {
         const matched = matchAutoCompactionRule(rules, { backend, model });
         expect(matched?.enabled).toBe(true);
         expect(matched?.idleBeforeCacheExpiry).toBe(true);
+      },
+    ));
+  });
+
+  it("measures effective window, percent, and budget consistently with resolveAutoCompactionThreshold", () => {
+    fc.assert(fc.property(
+      fc.array(ruleArb, { maxLength: 8, size: "max" }),
+      fc.constantFrom("codex", "claude", "acp:antigravity", "acp:gemini"),
+      fc.option(fc.constantFrom("gemini-4-neon", "gemini-4-neon-high", "gemini-3-pro", "gpt-5", "claude-sonnet-5-5"), { nil: undefined }),
+      fc.integer({ min: 0, max: 2_000_000 }),
+      fc.integer({ min: 1, max: 4_000_000 }),
+      fc.boolean(),
+      (saved, backend, model, usedTokens, reportedContextWindow, ownedElsewhere) => {
+        const measured = measureContextWindowBudget({
+          usedTokens,
+          reportedContextWindow,
+          savedRules: saved,
+          backend,
+          model,
+          ownedElsewhere,
+        });
+        const expectedThreshold = ownedElsewhere
+          ? undefined
+          : resolveAutoCompactionThreshold({
+              rules: effectiveAutoCompactionRules(saved),
+              backend,
+              model,
+              reportedContextWindow,
+            });
+        expect(measured.reportedContextWindow).toBe(reportedContextWindow);
+        expect(measured.effectiveContextWindow).toBe(
+          expectedThreshold?.effectiveContextWindow ?? reportedContextWindow,
+        );
+        expect(measured.usedPercent).toBeGreaterThanOrEqual(0);
+        expect(measured.usedPercent).toBeLessThanOrEqual(100);
+        expect(measured.remainingPercent).toBeGreaterThanOrEqual(0);
+        expect(measured.remainingPercent).toBeLessThanOrEqual(100);
+        expect(measured.remainingTokens).toBe(
+          Math.max(0, measured.effectiveContextWindow - usedTokens),
+        );
+        if (expectedThreshold) {
+          expect(measured.budget).toEqual({
+            reportedContextWindow,
+            effectiveContextWindow: expectedThreshold.effectiveContextWindow,
+            compactAtPercent: expectedThreshold.compactAtPercent,
+            triggerTokens: expectedThreshold.triggerTokens,
+            tokensToTrigger: Math.max(0, expectedThreshold.triggerTokens - usedTokens),
+          });
+        } else {
+          expect(measured.budget).toBeUndefined();
+        }
       },
     ));
   });

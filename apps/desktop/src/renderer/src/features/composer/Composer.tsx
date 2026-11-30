@@ -16918,7 +16918,7 @@ function useComposerController(props: ComposerProps) {
           <ContextWindowMoon
             autoCompaction={props.autoCompaction}
             contextWindow={props.contextWindow}
-            model={selectedModelOption?.id ?? currentSettings?.model}
+            model={selectedModelOption?.id ?? currentSettings?.model ?? props.thread?.model}
             thread={props.thread}
             onOpenUsage={props.desktopApi?.openUsageActivity
               ? () => void props.desktopApi?.openUsageActivity?.({
@@ -18199,7 +18199,7 @@ function ContextWindowMoon({
   const moonStyle = useContextMoonStyle();
   const savedRules = useAutoCompactionRules();
   const backend = thread?.source;
-  const ownedElsewhere = Boolean(thread?.federation?.ref);
+  const ownedElsewhere = Boolean(thread?.federation?.ref || readRendererFederationTarget());
   // A rule's budget, when one matches, is the window the moon measures.
   const measured = useMemo(
     () => reportedContextWindow

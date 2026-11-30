@@ -41,7 +41,7 @@ export interface MessagingBindingHost {
   readonly stopMonitoringForBinding: (binding: MessagingBindingRecord, event?: MessagingInboundEvent, options?: { deliverStatus?: boolean; }) => Promise<MessagingBindingRecord>;
   readonly isChannelInScope: (channel: MessagingBindingRecord["channel"] | undefined) => boolean;
   readonly showStreamingOptionConfig: boolean | (() => boolean | Promise<boolean>);
-  readonly contextUsageSummaryForBinding: (binding: MessagingBindingRecord) => string | undefined;
+  readonly contextUsageSummaryForBinding: (binding: MessagingBindingRecord, model?: string) => string | undefined;
   readonly responseModeForConversation: (channel: MessagingChannelRef) => Promise<MessagingResponseMode>;
   readonly reconcileActiveTurnFromBackendStatus: (binding: MessagingBindingRecord, reason: string) => Promise<MessagingActiveTurnSummary | undefined>;
   readonly getBackendSummary: (backend: AppServerBackendKind, federationTarget?: FederationTarget) => Promise<BackendSummary | undefined>;

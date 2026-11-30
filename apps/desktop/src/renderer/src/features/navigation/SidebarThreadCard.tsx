@@ -10,6 +10,7 @@ import {
   type ReactElement,
   type RefObject,
 } from "react";
+import { measureContextWindowBudget } from "@pwragent/shared/auto-compaction";
 import type { NavigationThreadSummary } from "@pwragent/shared/contracts/navigation";
 import type { DesktopApplicationDiscoveryCandidate } from "@pwragent/shared/contracts/settings";
 import {
@@ -24,6 +25,7 @@ import { AppIcon } from "../../components/AppIcon";
 import { checkPeerApplicationWorkspace, readPeerApplications } from "../../lib/useDesktopApplications";
 import { useEventCallback } from "../../lib/useEventCallback";
 import type { NavigationContextWindows } from "../../lib/navigation-context-windows";
+import { useAutoCompactionRules } from "../../lib/context-moon-preferences";
 import { getDesktopApi } from "../../lib/desktop-api";
 import {
   POINTER_AIM_SETTLE_MS,
@@ -46,6 +48,7 @@ import { ThreadInfoCard, type ThreadInfo } from "../thread-detail/ThreadInfoCard
 import {
   readThreadInfoCost,
   threadInfoFacts,
+  type ThreadInfoContext,
   type ThreadInfoCost,
   type ThreadInfoRowFacts,
 } from "../thread-detail/thread-info";
@@ -476,9 +479,32 @@ function SidebarThreadCardContent(props: {
   onDone: () => void;
 }): ReactElement {
   const { thread, threadKey, contextWindows, actions, onDone } = props;
+  const savedRules = useAutoCompactionRules();
   const subscribe = useCallback((notify: () => void) =>
     contextWindows?.subscribe(threadKey, notify) ?? (() => {}), [contextWindows, threadKey]);
-  const context = useSyncExternalStore(subscribe, () => contextWindows?.read(threadKey, thread.contextWindow) ?? props.facts.context);
+  const rawContext = useSyncExternalStore(
+    subscribe,
+    () => contextWindows?.read(threadKey, thread.contextWindow) ?? props.facts.context,
+  );
+  const ownedElsewhere = !props.facts.machine.local
+    || Boolean(thread.federation?.ref)
+    || Boolean(readRendererFederationTarget());
+  const context = useMemo((): ThreadInfoContext | undefined => {
+    if (!rawContext || rawContext.modelContextWindow <= 0) return rawContext;
+    const measured = measureContextWindowBudget({
+      usedTokens: rawContext.totalTokens,
+      reportedContextWindow: rawContext.modelContextWindow,
+      savedRules,
+      backend: thread.source,
+      model: thread.model,
+      ownedElsewhere,
+    });
+    return {
+      totalTokens: measured.usedTokens,
+      modelContextWindow: measured.effectiveContextWindow,
+      ...(measured.budget ? { compactAtPercent: measured.budget.compactAtPercent } : {}),
+    };
+  }, [ownedElsewhere, rawContext, savedRules, thread.model, thread.source]);
 
   const target = thread.federation?.ref.target;
   const instanceId = target?.scope === "remote" ? target.instanceId : undefined;

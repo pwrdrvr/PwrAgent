@@ -10,6 +10,7 @@ import {
   beginNativeDragInteraction,
   endNativeDragInteraction,
 } from "../../../lib/native-drag-interaction";
+import { ContextMoonPreferencesProvider } from "../../../lib/context-moon-preferences";
 import { HOVER_CARD_SWAP_REST_MS } from "../../../lib/hover-card-bridge";
 import { NavigationContextWindows } from "../../../lib/navigation-context-windows";
 import { POINTER_AIM_SETTLE_MS } from "../../../lib/pointer-aim";
@@ -256,6 +257,68 @@ describe("sidebar thread card", () => {
     expect(shown).toHaveTextContent("25%");
     observe("a", 60);
     expect(shown.querySelector(".thread-info-card__context-used")).toHaveStyle({ width: "60%" });
+  });
+
+  it("measures a local Antigravity Gemini thread against its auto-compaction budget instead of the raw 1M window", () => {
+    renderSidebar({
+      threads: [thread("gemini", {
+        source: "acp:antigravity",
+        model: "gemini-4-neon",
+        contextWindow: { totalTokens: 217_300, modelContextWindow: 1_048_576 },
+      })],
+    });
+    const shell = document.querySelector<HTMLElement>(`.thread-row-shell[data-thread-key="acp:antigravity:gemini"]`)!;
+    move(document.querySelector(".sidebar")!, shell.querySelector<HTMLElement>(".thread-row__title")!);
+    act(() => vi.advanceTimersByTime(PROJECT_CARD_HOVER_DELAY_MS));
+    const shown = card()!;
+    expect(shown).toHaveTextContent("Context 217k of 512k");
+    expect(shown).toHaveTextContent("42%");
+    expect(shown.querySelector(".thread-info-card__context-mark")).toHaveStyle({ left: "80%" });
+  });
+
+  it("respects saved auto-compaction overrides and leaves remote peer threads on their reported window", () => {
+    const geminiThread = thread("gemini", {
+      source: "acp:antigravity",
+      model: "gemini-4-neon",
+      contextWindow: { totalTokens: 217_300, modelContextWindow: 1_048_576 },
+    });
+    const { unmount } = render(
+      <ContextMoonPreferencesProvider
+        style="wax"
+        autoCompactionRules={[{ provider: "acp:antigravity", model: "gemini-*", enabled: false }]}
+      >
+        {sidebarElement({ threads: [geminiThread] })}
+      </ContextMoonPreferencesProvider>,
+    );
+    const disabledShell = document.querySelector<HTMLElement>(`.thread-row-shell[data-thread-key="acp:antigravity:gemini"]`)!;
+    move(document.querySelector(".sidebar")!, disabledShell.querySelector<HTMLElement>(".thread-row__title")!);
+    act(() => vi.advanceTimersByTime(PROJECT_CARD_HOVER_DELAY_MS));
+    expect(card()!).toHaveTextContent("Context 217k of 1M");
+    expect(card()!).toHaveTextContent("21%");
+    expect(card()!.querySelector(".thread-info-card__context-mark")).toBeNull();
+    unmount();
+
+    renderSidebar({
+      threads: [thread("remote-gemini", {
+        source: "acp:antigravity",
+        model: "gemini-4-neon",
+        contextWindow: { totalTokens: 217_300, modelContextWindow: 1_048_576 },
+        federation: {
+          ref: {
+            target: { scope: "remote", instanceId: "peer-1" },
+            backend: "acp:antigravity",
+            threadId: "remote-gemini",
+          },
+          instanceLabel: "Remote-Mac",
+        },
+      })],
+    });
+    const remoteShell = document.querySelector<HTMLElement>(`.thread-row-shell[data-thread-key="remote:peer-1:acp:antigravity:remote-gemini"]`)!;
+    move(document.querySelector(".sidebar")!, remoteShell.querySelector<HTMLElement>(".thread-row__title")!);
+    act(() => vi.advanceTimersByTime(PROJECT_CARD_HOVER_DELAY_MS));
+    expect(card()!).toHaveTextContent("Context 217k of 1M");
+    expect(card()!).toHaveTextContent("21%");
+    expect(card()!.querySelector(".thread-info-card__context-mark")).toBeNull();
   });
 
   it("opens at once on keyboard focus, and not on a click's or a script's focus", () => {

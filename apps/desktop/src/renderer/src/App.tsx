@@ -4685,6 +4685,13 @@ function DesktopAppShell(props: {
           starMap={starMapControls}
           actions={mastheadActions}
         />
+        <ContextMoonPreferencesProvider
+          style={
+            settings.snapshot?.general.appearance.contextMoon?.value
+              ?? DESKTOP_CONTEXT_MOON_STYLE_DEFAULT
+          }
+          autoCompactionRules={settings.snapshot?.models?.autoCompaction}
+        >
         <div
           ref={appShellRef}
           className="app-shell"
@@ -5139,15 +5146,7 @@ function DesktopAppShell(props: {
                       settings.snapshot?.general.htmlPreviewRunScripts?.value ?? false
                     }
                   >
-                    <ContextMoonPreferencesProvider
-                      style={
-                        settings.snapshot?.general.appearance.contextMoon?.value
-                          ?? DESKTOP_CONTEXT_MOON_STYLE_DEFAULT
-                      }
-                      autoCompactionRules={settings.snapshot?.models?.autoCompaction}
-                    >
-                      <ThreadViewComponent {...threadViewProps} />
-                    </ContextMoonPreferencesProvider>
+                    <ThreadViewComponent {...threadViewProps} />
                   </HtmlPreviewPreferencesProvider>
                 </InteractiveSvgPreferencesProvider>
               </MarkdownRenderingOptionsProvider>
@@ -5373,6 +5372,7 @@ function DesktopAppShell(props: {
             />
           ) : null}
         </div>
+        </ContextMoonPreferencesProvider>
 
         {todoFullAccessRiskDialog}
       </TranscriptLinkProvider>
