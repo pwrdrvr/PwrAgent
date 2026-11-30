@@ -149,6 +149,14 @@ export class ClaudeTranscriptHistory {
     return this.rows.map((row) => this.settle(row));
   }
 
+  /** O(1) lookup of one settled entry by id (used by targeted reasoning hydration). */
+  entryById(id: string): AppServerThreadEntry | undefined {
+    const index = this.positionById.get(id);
+    if (index === undefined) return undefined;
+    const row = this.rows[index];
+    return row ? this.settle(row) : undefined;
+  }
+
   lastReview(excludeId: string): AppServerThreadReviewEntry | undefined {
     const latest = this.latestReview?.id === excludeId ? this.findLastReview(excludeId) : this.latestReview;
     return latest && this.settle(latest);

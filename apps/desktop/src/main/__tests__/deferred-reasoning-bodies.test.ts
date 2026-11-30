@@ -420,13 +420,20 @@ describe("deferred reasoning body loading over local IPC and Federation", () => 
       expect(Buffer.byteLength(JSON.stringify(coldMaterialized), "utf8")).toBeLessThan(4_000);
       expect(JSON.stringify(coldMaterialized)).not.toContain("opaque-encrypted-blob");
 
-      // Hydrate thinking block over Federation.
+      // Hydrate thinking block over Federation: must use O(1) readReasoningEntry,
+      // not a full-thread readThread or SQLite readThreadMessageOrigins query.
+      const readThreadSpy = vi.spyOn(claudeBackend, "readThread");
+      const originSqlSpy = vi.spyOn(store, "readThreadMessageOrigins");
+      readThreadSpy.mockClear();
+      originSqlSpy.mockClear();
       const hydratedThinking = materializeFederationThreadRead(projectFederationThreadRead(await readThreadForPeer(registry, {
         backend: "claude",
         threadId,
         display: { resource: "reasoning", reasoning: { turnId, entryId: "reasoning:msg_real_1:0" } },
         viewOnly: true,
       })));
+      expect(readThreadSpy).not.toHaveBeenCalled();
+      expect(originSqlSpy).not.toHaveBeenCalled();
       expect(hydratedThinking.replay.entries).toEqual([
         expect.objectContaining({
           type: "reasoning",
@@ -437,13 +444,15 @@ describe("deferred reasoning body loading over local IPC and Federation", () => 
       ]);
       expect(hydratedThinking.replay.entries[0]).not.toHaveProperty("bodyDeferred");
 
-      // Hydrate redacted_thinking block over local IPC.
+      // Hydrate redacted_thinking block over local IPC (also O(1) without full-thread read).
       const hydratedRedacted = await registry.readThread({
         backend: "claude",
         threadId,
         display: { resource: "reasoning", reasoning: { turnId, entryId: "reasoning:msg_real_1:1" } },
         viewOnly: true,
       });
+      expect(readThreadSpy).not.toHaveBeenCalled();
+      expect(originSqlSpy).not.toHaveBeenCalled();
       expect(hydratedRedacted.replay.entries).toEqual([
         expect.objectContaining({
           type: "reasoning",

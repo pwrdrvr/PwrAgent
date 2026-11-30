@@ -5895,4 +5895,62 @@ describe("Claude history turn ends", () => {
       }),
     ]);
   });
+
+  it("preserves live/replay order when streamed text precedes or follows truncated thinking blocks", async () => {
+    // Shrunk MBT counterexamples #2, #3, and #4:
+    // - msg_0: text_delta precedes a thinking block completed before combined assistant frame
+    // - msg_1: truncated thinking precedes streamed text_delta, settled when msg_2 starts
+    // - msg_2: truncated text_delta followed by empty thinking and final assistant text
+    const f = await fixture(async function* () {
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      // msg_0: streamed text before thinking (combined assistant frame arrives after both)
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: "msg_0" } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Preface." } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_stop", index: 0 } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 1, content_block: { type: "thinking", thinking: "" } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", index: 1, delta: { type: "thinking_delta", thinking: "Mid-message thought." } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_stop", index: 1 } } as SDKMessage;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "msg_0",
+        content: [
+          { type: "text", text: "Preface." },
+          { type: "thinking", thinking: "Mid-message thought.", signature: "sig" },
+        ],
+      } } as SDKMessage;
+
+      // msg_1: truncated thinking followed by streamed text, no stops or assistant frame
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: "msg_1" } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Truncated thought." } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 1, content_block: { type: "text", text: "" } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", index: 1, delta: { type: "text_delta", text: "Truncated text." } } } as SDKMessage;
+
+      // msg_2: empty thinking followed by final assistant message
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: "msg_2" } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_stop", index: 0 } } as SDKMessage;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "msg_final", content: [{ type: "text", text: "Done." }],
+      } } as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: false, result: "Done." } as SDKMessage;
+    });
+
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const { turnId } = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Order test" }] });
+    await f.waitForTurn();
+
+    const expectedOrder = [
+      ["message", `user:${turnId}`],
+      ["message", "msg_0"],
+      ["reasoning", "reasoning:msg_0:0"],
+      ["reasoning", "reasoning:msg_1:0"],
+      ["message", "msg_1"],
+      ["message", "msg_final"],
+    ];
+    const warmReplay = await f.backend.readThread(threadId);
+    const coldEntries = await new ClaudeSessionStore(f.root).entries(threadId);
+    expect(warmReplay.entries.map((entry) => [entry.type, entry.id])).toEqual(expectedOrder);
+    expect(coldEntries.map((entry) => [entry.type, entry.id])).toEqual(expectedOrder);
+  });
 });

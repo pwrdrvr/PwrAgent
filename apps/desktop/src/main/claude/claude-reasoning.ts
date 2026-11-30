@@ -33,6 +33,7 @@ type ReasoningSlot = {
 
 type MessageReasoningState = {
   slots: ReasoningSlot[];
+  startedIndexes: Map<number, ReasoningSlot>;
   assistantCursor: number;
 };
 
@@ -111,7 +112,14 @@ export class ClaudeTurnReasoningTracker {
     private readonly turnId: string,
     private readonly entries: Map<string, AppServerThreadEntry>,
     private readonly now: () => number = () => Date.now(),
+    private readonly onEntryAdded?: (id: string) => void,
   ) {}
+
+  private setEntry(id: string, entry: AppServerThreadReasoningEntry): void {
+    const isNew = !this.entries.has(id);
+    this.entries.set(id, entry);
+    if (isNew) this.onEntryAdded?.(id);
+  }
 
   onMessageStart(messageId: string): ClaudeReasoningMutation {
     const settled = this.activeByIndex.size > 0 && this.currentMessageId !== messageId
@@ -123,6 +131,8 @@ export class ClaudeTurnReasoningTracker {
 
   onContentBlockStart(messageId: string, index: number, block: unknown): ClaudeReasoningMutation {
     if (!messageId || !isClaudeReasoningBlock(block)) return EMPTY_MUTATION;
+    // Ignore duplicate content_block_start for an index already started in this message.
+    if (this.messageStates.get(messageId)?.startedIndexes.has(index)) return EMPTY_MUTATION;
     let prelude = EMPTY_MUTATION;
     if (this.currentMessageId !== messageId) {
       if (this.activeByIndex.size > 0) prelude = this.settleActive(this.now());
@@ -161,8 +171,9 @@ export class ClaudeTurnReasoningTracker {
       entry,
     };
     state.slots.push(slot);
+    state.startedIndexes.set(index, slot);
     this.activeByIndex.set(index, slot);
-    this.entries.set(id, entry);
+    this.setEntry(id, entry);
 
     return mergeMutations(prelude, {
       persisted: [],
@@ -173,6 +184,13 @@ export class ClaudeTurnReasoningTracker {
   onThinkingDelta(messageId: string, index: number, delta: unknown): ClaudeReasoningMutation {
     if (!messageId) return EMPTY_MUTATION;
     const text = typeof delta === "string" ? delta : "";
+    const existingForIndex = this.messageStates.get(messageId)?.startedIndexes.get(index);
+    if (existingForIndex) {
+      // Ignore late deltas after block stop or stray thinking_deltas on a redacted block.
+      if (existingForIndex.completed || existingForIndex.kind !== "thinking") {
+        return EMPTY_MUTATION;
+      }
+    }
     let prelude = EMPTY_MUTATION;
     let slot = this.activeByIndex.get(index);
     if (!slot || slot.kind !== "thinking" || this.currentMessageId !== messageId) {
@@ -187,7 +205,7 @@ export class ClaudeTurnReasoningTracker {
       content: [previous + text],
     };
     slot.entry = updated;
-    this.entries.set(slot.id, updated);
+    this.setEntry(slot.id, updated);
 
     return mergeMutations(prelude, {
       persisted: [],
@@ -256,7 +274,7 @@ export class ClaudeTurnReasoningTracker {
         dropped: false,
         entry,
       });
-      this.entries.set(id, entry);
+      this.setEntry(id, entry);
       return mergeMutations(prelude, {
         persisted: [entry],
         notifications: [this.completedNotification(entry)],
@@ -305,7 +323,7 @@ export class ClaudeTurnReasoningTracker {
       dropped: false,
       entry,
     });
-    this.entries.set(id, entry);
+    this.setEntry(id, entry);
     return mergeMutations(prelude, {
       persisted: [entry],
       notifications: [this.completedNotification(entry)],
@@ -373,7 +391,7 @@ export class ClaudeTurnReasoningTracker {
       slot.kind = "redacted_thinking";
       slot.dropped = false;
       slot.entry = updated;
-      this.entries.set(slot.id, updated);
+      this.setEntry(slot.id, updated);
       return {
         persisted: [updated],
         notifications: [this.completedNotification(updated)],
@@ -403,7 +421,7 @@ export class ClaudeTurnReasoningTracker {
     slot.kind = "thinking";
     slot.dropped = false;
     slot.entry = updated;
-    this.entries.set(slot.id, updated);
+    this.setEntry(slot.id, updated);
     return {
       persisted: [updated],
       notifications: [this.completedNotification(updated)],
@@ -428,7 +446,7 @@ export class ClaudeTurnReasoningTracker {
       };
       slot.entry = completed;
       slot.dropped = false;
-      this.entries.set(slot.id, completed);
+      this.setEntry(slot.id, completed);
       return {
         persisted: [completed],
         notifications: [this.completedNotification(completed)],
@@ -459,7 +477,7 @@ export class ClaudeTurnReasoningTracker {
   private getOrCreateMessageState(messageId: string): MessageReasoningState {
     let state = this.messageStates.get(messageId);
     if (!state) {
-      state = { slots: [], assistantCursor: 0 };
+      state = { slots: [], startedIndexes: new Map(), assistantCursor: 0 };
       this.messageStates.set(messageId, state);
     }
     return state;

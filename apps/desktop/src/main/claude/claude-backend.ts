@@ -38,6 +38,7 @@ import type {
   AppServerThreadMessagePart,
   AppServerThreadPlanEntry,
   AppServerThreadPlanStep,
+  AppServerThreadReasoningEntry,
   AppServerThreadReplay,
   AppServerThreadReviewEntry,
   AppServerThreadSummary,
@@ -454,6 +455,13 @@ type RunningTurn = {
   pendingSteers: Set<string>;
   /** The SDK emits one assistant message per content block, sharing an id. */
   completedMessageText: Map<string, string>;
+  /** Streamed assistant message ids whose text deltas have not yet been persisted. */
+  unsavedStreamedMessageIds: Set<string>;
+  /** Monotonic first-observed sequence for streamed messages and reasoning entries. */
+  entryOrder: Map<string, number>;
+  entryOrderSeq: number;
+  /** Current SSE message id for this turn's stream_events; never leaks across turns. */
+  streamMessageId: string;
   /** Tracks live and reconciled thinking/redacted_thinking blocks for this turn. */
   reasoning: ClaudeTurnReasoningTracker;
   /** ReportFindings calls the CLI has not yet accepted, by tool-use id. */
@@ -677,15 +685,25 @@ function claudeSavedEntryHash(entry: AppServerThreadEntry): string {
 function claudeTurn(threadId: string, authSequence: number, session?: ClaudeSession, followUp = false): RunningTurn {
   const turnId = randomUUID();
   const entries = new Map<string, AppServerThreadEntry>();
-  return {
+  const entryOrder = new Map<string, number>();
+  let entryOrderSeq = 0;
+  const turn: RunningTurn = {
     ended: claudeDeferred(),
     turnId, authSequence, startedAt: Date.now(), entries, savedEntries: new Map(), pendingSteers: new Set(),
-    completedMessageText: new Map(), reasoning: new ClaudeTurnReasoningTracker(threadId, turnId, entries),
+    completedMessageText: new Map(), unsavedStreamedMessageIds: new Set(), entryOrder, entryOrderSeq: 0, streamMessageId: "",
+    reasoning: new ClaudeTurnReasoningTracker(threadId, turnId, entries, undefined, (id) => {
+      if (!entryOrder.has(id)) {
+        entryOrderSeq = Math.max(entryOrderSeq, turn.entryOrderSeq) + 1;
+        turn.entryOrderSeq = entryOrderSeq;
+        entryOrder.set(id, entryOrderSeq);
+      }
+    }),
     pendingReports: new Map(), hasCompletedToolActivity: false, fileDiffs: [],
     artifactCalls: new Map(), codeToolUseIds: new Set(), lastResultSeq: 0,
     usageBaseline: session?.modelUsage, needsUsageBaseline: Boolean(session?.sdkSessionId) && !session?.modelUsage,
     ...(followUp ? { followUp, started: true } : {}),
   };
+  return turn;
 }
 
 /** One input pump owns the SDK's stdin until the live session closes. */
@@ -1255,6 +1273,23 @@ export class ClaudeBackend {
     return replayWithEntries(replay, entries, mintEntryCursorPagination(
       entries, page.hasOlderEntries, (entry) => !isOverlayOwnedTranscriptEntry(entry),
     ));
+  }
+
+  /**
+   * O(1) lookup of one reasoning entry for targeted deferred-body hydration
+   * (`display.resource === "reasoning"`), avoiding full-thread replay assembly,
+   * activity grouping, and SQLite origin queries when expanding a thought.
+   */
+  async readReasoningEntry(
+    threadId: string,
+    entryId: string,
+    turnId?: string,
+  ): Promise<AppServerThreadReasoningEntry | undefined> {
+    const liveEntry = this.sessions.get(threadId)?.turn?.entries.get(entryId);
+    const candidate = liveEntry ?? (await this.store.transcript(threadId)).entryById(entryId);
+    if (candidate?.type !== "reasoning") return undefined;
+    if (turnId && candidate.turn?.id !== turnId) return undefined;
+    return candidate;
   }
 
   /**
@@ -1887,10 +1922,33 @@ export class ClaudeBackend {
 
   /** Save entries of the open turn, and remember what was saved. */
   private async appendTurnEntries(threadId: string, turn: RunningTurn, entries: AppServerThreadEntry[]): Promise<void> {
+    let batch = entries;
+    if (entries.length > 0 && turn.unsavedStreamedMessageIds.size > 0) {
+      // Flush any earlier unsaved streamed text messages ahead of later entries
+      // so disk history matches live first-observed order in every interleaving.
+      const incomingIds = new Set(entries.map((entry) => entry.id));
+      const maxOrder = Math.max(...entries.map((entry) => turn.entryOrder.get(entry.id) ?? Infinity));
+      const preceding: AppServerThreadEntry[] = [];
+      for (const id of turn.unsavedStreamedMessageIds) {
+        if (incomingIds.has(id)) continue;
+        if ((turn.entryOrder.get(id) ?? Infinity) < maxOrder) {
+          const entry = turn.entries.get(id);
+          if (entry) preceding.push(entry);
+        }
+      }
+      if (preceding.length > 0) {
+        batch = [...preceding, ...entries].sort(
+          (left, right) => (turn.entryOrder.get(left.id) ?? Infinity) - (turn.entryOrder.get(right.id) ?? Infinity),
+        );
+      }
+    }
     // Hash before the write: a change made while it runs is saved again at the turn's end.
-    const hashes = entries.map((entry) => [entry.id, claudeSavedEntryHash(entry)] as const);
-    await this.store.append(threadId, entries);
-    for (const [id, hash] of hashes) turn.savedEntries.set(id, hash);
+    const hashes = batch.map((entry) => [entry.id, claudeSavedEntryHash(entry)] as const);
+    await this.store.append(threadId, batch);
+    for (const [id, hash] of hashes) {
+      turn.savedEntries.set(id, hash);
+      turn.unsavedStreamedMessageIds.delete(id);
+    }
   }
 
   /** Persist completed reasoning entries and forward their live notifications. */
@@ -1957,7 +2015,6 @@ export class ClaudeBackend {
   private async consume(live: LiveSession): Promise<void> {
     const session = live.session;
     const threadId = session.thread.id;
-    let messageId = "";
     let failure: string | undefined;
     const iterator = live.query![Symbol.asyncIterator]();
     try {
@@ -2055,11 +2112,12 @@ export class ClaudeBackend {
         if (turn && message.type === "stream_event" && !message.parent_tool_use_id) {
           const event = message.event;
           if (event.type === "message_start") {
-            messageId = event.message.id;
-            await this.applyReasoningMutation(threadId, turn, turn.reasoning.onMessageStart(messageId));
-          } else if (event.type === "content_block_start" && messageId) {
-            await this.applyReasoningMutation(threadId, turn, turn.reasoning.onContentBlockStart(messageId, event.index, event.content_block));
-          } else if (event.type === "content_block_delta" && event.delta.type === "text_delta" && messageId) {
+            turn.streamMessageId = event.message.id;
+            await this.applyReasoningMutation(threadId, turn, turn.reasoning.onMessageStart(turn.streamMessageId));
+          } else if (event.type === "content_block_start" && turn.streamMessageId) {
+            await this.applyReasoningMutation(threadId, turn, turn.reasoning.onContentBlockStart(turn.streamMessageId, event.index, event.content_block));
+          } else if (event.type === "content_block_delta" && event.delta.type === "text_delta" && turn.streamMessageId) {
+            const messageId = turn.streamMessageId;
             const previous = turn.entries.get(messageId);
             const entry: AppServerThreadMessageEntry = {
               type: "message", id: messageId, role: "assistant",
@@ -2067,11 +2125,16 @@ export class ClaudeBackend {
               turn: { id: turn.turnId, status: "in_progress" },
             };
             turn.entries.set(messageId, entry);
+            if (!turn.entryOrder.has(messageId)) {
+              turn.entryOrderSeq += 1;
+              turn.entryOrder.set(messageId, turn.entryOrderSeq);
+            }
+            turn.unsavedStreamedMessageIds.add(messageId);
             await this.emit({ method: "item/agentMessage/delta", params: {
               threadId, turnId: turn.turnId, itemId: messageId, delta: event.delta.text,
             } });
-          } else if (event.type === "content_block_delta" && event.delta.type === "thinking_delta" && messageId) {
-            await this.applyReasoningMutation(threadId, turn, turn.reasoning.onThinkingDelta(messageId, event.index, event.delta.thinking));
+          } else if (event.type === "content_block_delta" && event.delta.type === "thinking_delta" && turn.streamMessageId) {
+            await this.applyReasoningMutation(threadId, turn, turn.reasoning.onThinkingDelta(turn.streamMessageId, event.index, event.delta.thinking));
           } else if (event.type === "content_block_stop") {
             await this.applyReasoningMutation(threadId, turn, turn.reasoning.onContentBlockStop(event.index));
           } else if (event.type === "message_stop") {
@@ -2089,7 +2152,7 @@ export class ClaudeBackend {
         // turn's account must not wait past its own end.
         if (message.type === "result") live.accountChecked.resolve();
         if (turn) await this.consumeCompleteMessage(message, live, turn);
-        await this.consumeNotice(message, live, turn, messageId);
+        await this.consumeNotice(message, live, turn, turn?.streamMessageId ?? "");
         // This banner can stop execution without a result on an open input
         // stream. Do not wait for another message to end the desktop turn.
         if (turn && message.type === "system" && message.subtype === "informational" && message.prevent_continuation) {

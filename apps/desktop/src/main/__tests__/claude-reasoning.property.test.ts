@@ -465,4 +465,105 @@ describe("Claude Code reasoning projection properties", () => {
     expect(liveIds).toEqual(["reasoning:msg_0:0", "reasoning:msg_1:0"]);
     expect(replayIds).toEqual(["reasoning:msg_0:0", "reasoning:msg_1:0"]);
   });
+
+  it("ignores late thinking_delta after content_block_stop, duplicate starts, and stray deltas on redacted blocks", () => {
+    // Shrunk MBT counterexample #1: a late thinking_delta on an already-stopped
+    // block index previously auto-started a ghost reasoning entry and shifted
+    // subsequent ordinals out of alignment with assistantCursor reconciliation.
+    const entries = new Map<string, AppServerThreadEntry>();
+    let now = 1_000;
+    const tracker = new ClaudeTurnReasoningTracker("thread-1", "turn-1", entries, () => {
+      now += 50;
+      return now;
+    });
+    const notifications: AppServerNotification[] = [];
+    const apply = (mutation: ClaudeReasoningMutation) => {
+      notifications.push(...mutation.notifications);
+    };
+
+    apply(tracker.onMessageStart("msg_0"));
+    apply(tracker.onContentBlockStart("msg_0", 0, { type: "thinking", thinking: "" }));
+    // Duplicate content_block_start on the same index must be ignored.
+    expect(tracker.onContentBlockStart("msg_0", 0, { type: "thinking", thinking: "dup" })).toEqual({
+      persisted: [],
+      notifications: [],
+    });
+    apply(tracker.onThinkingDelta("msg_0", 0, "Step A. "));
+    apply(tracker.onContentBlockStop(0));
+    // Late thinking_delta after stop must not spawn a ghost reasoning block.
+    expect(tracker.onThinkingDelta("msg_0", 0, "LATE_GHOST")).toEqual({
+      persisted: [],
+      notifications: [],
+    });
+    apply(tracker.onAssistantBlock("msg_0", { type: "thinking", thinking: "Step A. ", signature: "sig" }));
+
+    // Stray thinking_delta on a redacted_thinking index must be ignored.
+    apply(tracker.onContentBlockStart("msg_0", 1, { type: "redacted_thinking", data: "opaque" }));
+    expect(tracker.onThinkingDelta("msg_0", 1, "STRAY_ON_REDACTED")).toEqual({
+      persisted: [],
+      notifications: [],
+    });
+    apply(tracker.onContentBlockStop(1));
+    apply(tracker.onAssistantBlock("msg_0", { type: "redacted_thinking", data: "opaque" }));
+
+    // Following thinking block must keep ordinal 2 and reconcile cleanly.
+    apply(tracker.onContentBlockStart("msg_0", 2, { type: "thinking", thinking: "" }));
+    apply(tracker.onThinkingDelta("msg_0", 2, "Step B."));
+    apply(tracker.onContentBlockStop(2));
+    apply(tracker.onAssistantBlock("msg_0", { type: "thinking", thinking: "Step B.", signature: "sig" }));
+
+    const live = reduceLiveReasoningNotifications(notifications, "turn-1");
+    const persisted = [...entries.values()].filter(
+      (entry): entry is AppServerThreadReasoningEntry => entry.type === "reasoning",
+    );
+    expect(live.map((entry) => [entry.id, entry.summary, entry.content])).toEqual([
+      ["reasoning:msg_0:0", [], ["Step A. "]],
+      ["reasoning:msg_0:1", [CLAUDE_REDACTED_THINKING_SUMMARY], []],
+      ["reasoning:msg_0:2", [], ["Step B."]],
+    ]);
+    expect(persisted.map((entry) => [entry.id, entry.summary, entry.content])).toEqual(
+      live.map((entry) => [entry.id, entry.summary, entry.content]),
+    );
+    expect(JSON.stringify(notifications)).not.toContain("LATE_GHOST");
+    expect(JSON.stringify(notifications)).not.toContain("STRAY_ON_REDACTED");
+  });
+
+  it("streams thinking_delta chunks with O(1) persistence and strictly linear notification bytes", () => {
+    const measurements: Array<{ chunks: number; persistedCount: number; completedCount: number; deltaBytes: number }> = [];
+    for (const chunks of [200, 400, 800]) {
+      const entries = new Map<string, AppServerThreadEntry>();
+      const tracker = new ClaudeTurnReasoningTracker("thread-scale", "turn-scale", entries, () => 1_000);
+      let persistedCount = 0;
+      let completedCount = 0;
+      let deltaBytes = 0;
+
+      tracker.onMessageStart("msg_stream");
+      tracker.onContentBlockStart("msg_stream", 0, { type: "thinking", thinking: "" });
+      for (let i = 0; i < chunks; i += 1) {
+        const delta = tracker.onThinkingDelta("msg_stream", 0, "abcd");
+        persistedCount += delta.persisted.length;
+        for (const notification of delta.notifications) {
+          deltaBytes += Buffer.byteLength(JSON.stringify(notification), "utf8");
+        }
+      }
+      const stop = tracker.onContentBlockStop(0);
+      persistedCount += stop.persisted.length;
+      completedCount += stop.notifications.length;
+      const confirm = tracker.onAssistantBlock("msg_stream", {
+        type: "thinking",
+        thinking: "abcd".repeat(chunks),
+        signature: "sig",
+      });
+      persistedCount += confirm.persisted.length;
+      completedCount += confirm.notifications.length;
+      measurements.push({ chunks, persistedCount, completedCount, deltaBytes });
+    }
+
+    for (const m of measurements) {
+      expect(m.persistedCount).toBe(1);
+      expect(m.completedCount).toBe(1);
+    }
+    expect(measurements[1]!.deltaBytes / measurements[0]!.deltaBytes).toBeCloseTo(2, 2);
+    expect(measurements[2]!.deltaBytes / measurements[1]!.deltaBytes).toBeCloseTo(2, 2);
+  });
 });
