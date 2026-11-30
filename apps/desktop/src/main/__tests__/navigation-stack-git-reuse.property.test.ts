@@ -458,6 +458,7 @@ describe("desktop sidebar background stack Git reuse", () => {
     const reconciled = Promise.withResolvers<void>();
     const enriched = Promise.withResolvers<void>();
     let onEnrichment: () => void = enriched.resolve;
+    let replacement: Promise<PromiseSettledResult<NavigationQueryIndex>[]> | undefined;
     fixture.registry.publishLocalEvent = async ({ notification }) => {
       if (notification.method === "navigation/invalidated"
         && notification.params.sourceMethod === NAVIGATION_LIVE_INDEX_RECONCILED_METHOD) reconciled.resolve();
@@ -487,8 +488,7 @@ describe("desktop sidebar background stack Git reuse", () => {
       vi.spyOn(Date, "now").mockReturnValue(Date.now() + 30_001);
       vi.spyOn(performance, "now").mockReturnValue(performance.now() + 30_001);
 
-      let replacement: Promise<NavigationQueryIndex[]> | undefined;
-      onEnrichment = () => { replacement ??= Promise.all([readSidebar(), readSidebar()]); };
+      onEnrichment = () => { replacement ??= Promise.allSettled([readSidebar(), readSidebar()]); };
       // Both pages returned from the same lease before deferred Git admission.
       await Promise.all([readSidebar(), readSidebar()]);
       if (invalidation === "owner event") {
@@ -503,13 +503,15 @@ describe("desktop sidebar background stack Git reuse", () => {
 
       // Waiting pages discover the replacement through the retry notification.
       await dispatch();
-      expect(replacement).toBeDefined();
-      await replacement;
+      expect((await replacement)?.map(({ status }) => status)).toEqual(["fulfilled", "fulfilled"]);
       await dispatch();
       expect(passes).toHaveLength(2);
       expect((await passes[1]!).stacks).toHaveLength(1);
       expect(fixture.launches.some(({ stackCheckoutSource }) => stackCheckoutSource === "sidebar")).toBe(true);
     } finally {
+      onEnrichment = () => {};
+      await replacement;
+      await dispatch();
       await Promise.allSettled(passes);
       await dispatch();
       await fixture.cleanup();
