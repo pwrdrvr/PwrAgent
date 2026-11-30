@@ -298,21 +298,27 @@ index 79e95a128312e3a542be8106dea05109ef538349..22d2478c50b7e4496c5adbf45fa73dd7
  		return lResultGraph;
  	}
 diff --git a/src/cache/cache.mjs b/src/cache/cache.mjs
-index 502d18a797c96874e9c6e53926c0b6b634226a5e..f6a8e739867e4a425702042a4a3c5d36e6b7eb2f 100644
+index 502d18a797c96874e9c6e53926c0b6b634226a5e..053372f480d1152f99a7de1ea7f732022bb19cb8 100644
 --- a/src/cache/cache.mjs
 +++ b/src/cache/cache.mjs
-@@ -1,4 +1,5 @@
+@@ -1,6 +1,8 @@
  // @ts-check
 +import { createHash } from "node:crypto";
  import { readFile, mkdir, writeFile } from "node:fs/promises";
- import { join } from "node:path";
+-import { join } from "node:path";
++import { join, resolve } from "node:path";
++import { isDeepStrictEqual } from "node:util";
  import {
-@@ -8,7 +9,12 @@ import {
+ 	brotliCompressSync,
+ 	brotliDecompressSync,
+@@ -8,7 +10,14 @@ import {
  } from "node:zlib";
  import { optionsAreCompatible } from "./options-compatible.mjs";
  import MetadataStrategy from "./metadata-strategy.mjs";
 -import ContentStrategy from "./content-strategy.mjs";
-+import ContentStrategy, { computeResolutionDigest } from "./content-strategy.mjs";
++import ContentStrategy, {
++	computeResolutionState,
++} from "./content-strategy.mjs";
 +import {
 +	clearHashesCache,
 +	getFileHashSync,
@@ -321,10 +327,17 @@ index 502d18a797c96874e9c6e53926c0b6b634226a5e..f6a8e739867e4a425702042a4a3c5d36
  import { scannableExtensions } from "#extract/transpile/meta.mjs";
  import { bus } from "#utl/bus.mjs";
  
-@@ -35,6 +41,24 @@ const EMPTY_CACHE = {
+@@ -35,6 +44,61 @@ const EMPTY_CACHE = {
  // see ./cache-rationales.md#cache-format-versioning for rationale & bump instructions
  const CACHE_FORMAT_VERSION = 18.5;
  
++function stableJsonReplacer(_pKey, pValue) {
++	if (pValue instanceof RegExp) {
++		return pValue.toString();
++	}
++	return pValue;
++}
++
 +function computeRuleSetDigest(pCruiseOptions) {
 +	const lHash = createHash("sha1");
 +	if (pCruiseOptions?.rulesFile) {
@@ -332,21 +345,51 @@ index 502d18a797c96874e9c6e53926c0b6b634226a5e..f6a8e739867e4a425702042a4a3c5d36
 +		lHash.update("\0");
 +		lHash.update(
 +			getFileHashSync(
-+				join(pCruiseOptions.baseDir || ".", pCruiseOptions.rulesFile),
++				resolve(pCruiseOptions.baseDir || ".", pCruiseOptions.rulesFile),
 +			),
 +		);
 +	}
 +	if (pCruiseOptions?.ruleSet) {
 +		lHash.update("\n");
-+		lHash.update(JSON.stringify(pCruiseOptions.ruleSet));
++		lHash.update(JSON.stringify(pCruiseOptions.ruleSet, stableJsonReplacer));
 +	}
 +	return lHash.digest("base64");
++}
++
++function optionsAreIncrementalCompatible(pOldOptions, pNewOptions) {
++	if (pOldOptions?.focus || pNewOptions?.focus) {
++		return false;
++	}
++	return (
++		optionsAreCompatible(pOldOptions, pNewOptions) &&
++		isDeepStrictEqual(pOldOptions.exclude ?? {}, pNewOptions.exclude ?? {}) &&
++		isDeepStrictEqual(
++			pOldOptions.doNotFollow ?? {},
++			pNewOptions.doNotFollow ?? {},
++		) &&
++		isDeepStrictEqual(
++			pOldOptions.includeOnly ?? null,
++			pNewOptions.includeOnly?.path ?? null,
++		) &&
++		isDeepStrictEqual(
++			pOldOptions.moduleSystems ?? null,
++			pNewOptions.moduleSystems ?? null,
++		) &&
++		isDeepStrictEqual(
++			pOldOptions.parser ?? null,
++			pNewOptions.parser ?? null,
++		) &&
++		isDeepStrictEqual(
++			pOldOptions.externalModuleResolutionStrategy ?? null,
++			pNewOptions.externalModuleResolutionStrategy ?? null,
++		)
++	);
 +}
 +
  export default class Cache {
  	/** @type {(IRevisionData | null)=} */
  	#revisionData;
-@@ -70,7 +94,14 @@ export default class Cache {
+@@ -70,7 +134,14 @@ export default class Cache {
  	 * @param {IRevisionData=} pRevisionData
  	 * @returns {Promise<boolean>}
  	 */
@@ -362,24 +405,38 @@ index 502d18a797c96874e9c6e53926c0b6b634226a5e..f6a8e739867e4a425702042a4a3c5d36
  		this.#revisionData =
  			pRevisionData ??
  			(await this.#cacheStrategy.getRevisionData(
-@@ -84,9 +115,27 @@ export default class Cache {
+@@ -78,15 +149,41 @@ export default class Cache {
+ 				pCachedCruiseResult,
+ 				pCruiseOptions,
+ 				{
++					...(pCruiseOptions.baseDir ? { baseDir: pCruiseOptions.baseDir } : {}),
+ 					extensions: new Set(
+ 						scannableExtensions.concat(pCruiseOptions.extraExtensionsToScan),
+ 					),
  				},
  			));
  		this.#revisionData.cacheFormatVersion = CACHE_FORMAT_VERSION;
 +		this.#revisionData.ruleSetDigest = computeRuleSetDigest(pCruiseOptions);
 +		if (pCruiseOptions?.cache?.strategy === "content") {
-+			this.#revisionData.resolutionDigest = computeResolutionDigest(
++			const lResolutionState = computeResolutionState(
 +				pCruiseOptions.baseDir || ".",
 +				pTranspileOptions,
 +				pResolveOptions,
++				pCruiseOptions,
 +			);
++			this.#revisionData.resolutionDigest = lResolutionState.resolutionDigest;
++			this.#revisionData.workspaceFiles = lResolutionState.workspaceFiles;
 +		}
  		bus.debug("cache: compare");
 +		const lResolutionCompatible =
 +			pCruiseOptions?.cache?.strategy !== "content" ||
 +			(this.#revisionData.resolutionDigest !== null &&
 +				pCachedCruiseResult?.revisionData?.resolutionDigest ===
-+					this.#revisionData.resolutionDigest);
++					this.#revisionData.resolutionDigest &&
++				isDeepStrictEqual(
++					pCachedCruiseResult?.revisionData?.workspaceFiles ?? null,
++					this.#revisionData.workspaceFiles,
++				));
 +		const lRuleSetCompatible =
 +			pCachedCruiseResult?.revisionData?.ruleSetDigest ===
 +			this.#revisionData.ruleSetDigest;
@@ -390,7 +447,7 @@ index 502d18a797c96874e9c6e53926c0b6b634226a5e..f6a8e739867e4a425702042a4a3c5d36
  			this.#cacheStrategy.revisionDataEqual(
  				pCachedCruiseResult.revisionData,
  				this.#revisionData,
-@@ -98,6 +147,55 @@ export default class Cache {
+@@ -98,6 +195,70 @@ export default class Cache {
  		);
  	}
  
@@ -405,22 +462,35 @@ index 502d18a797c96874e9c6e53926c0b6b634226a5e..f6a8e739867e4a425702042a4a3c5d36
 +			pCruiseOptions.experimentalStats ||
 +			pCruiseOptions.maxDepth > 0 ||
 +			!this.cacheFormatVersionCompatible(pCachedCruiseResult) ||
-+			!optionsAreCompatible(
++			!optionsAreIncrementalCompatible(
 +				pCachedCruiseResult?.summary?.optionsUsed ?? {},
 +				pCruiseOptions,
 +			) ||
 +			!Array.isArray(pCachedCruiseResult?.modules) ||
-+			pCachedCruiseResult.modules.length === 0
++			pCachedCruiseResult.modules.length === 0 ||
++			!Array.isArray(pCachedCruiseResult?.revisionData?.workspaceFiles)
 +		) {
 +			return null;
 +		}
 +		const lBaseDir = pCruiseOptions.baseDir || ".";
-+		const lResolutionDigest =
-+			this.#revisionData?.resolutionDigest ??
-+			computeResolutionDigest(lBaseDir, pTranspileOptions, pResolveOptions);
++		const lResolutionState =
++			this.#revisionData &&
++			Object.hasOwn(this.#revisionData, "resolutionDigest") &&
++			Array.isArray(this.#revisionData.workspaceFiles)
++				? {
++						resolutionDigest: this.#revisionData.resolutionDigest,
++						workspaceFiles: this.#revisionData.workspaceFiles,
++					}
++				: computeResolutionState(
++						lBaseDir,
++						pTranspileOptions,
++						pResolveOptions,
++						pCruiseOptions,
++					);
 +		if (
-+			!lResolutionDigest ||
-+			pCachedCruiseResult?.revisionData?.resolutionDigest !== lResolutionDigest
++			!lResolutionState.resolutionDigest ||
++			pCachedCruiseResult?.revisionData?.resolutionDigest !==
++				lResolutionState.resolutionDigest
 +		) {
 +			return null;
 +		}
@@ -439,6 +509,8 @@ index 502d18a797c96874e9c6e53926c0b6b634226a5e..f6a8e739867e4a425702042a4a3c5d36
 +		return {
 +			baseDir: lBaseDir,
 +			cachedModulesBySource: lCachedModulesBySource,
++			cachedWorkspaceFiles: pCachedCruiseResult.revisionData.workspaceFiles,
++			currentWorkspaceFiles: lResolutionState.workspaceFiles,
 +			getChecksum: (pFileName) => getFileHashSync(join(lBaseDir, pFileName)),
 +		};
 +	}
@@ -447,21 +519,28 @@ index 502d18a797c96874e9c6e53926c0b6b634226a5e..f6a8e739867e4a425702042a4a3c5d36
  	 * @param {string} pCacheFolder
  	 * @returns {Promise<ICruiseResult>}
 diff --git a/src/cache/content-strategy.mjs b/src/cache/content-strategy.mjs
-index 6253f1b75854d5e94d79ee508216c1d1e96816ac..be3497d625778e7d3b2c817d10a2271aa9b7a084 100644
+index 6253f1b75854d5e94d79ee508216c1d1e96816ac..444eb5872bf5929b0b0985c32e26e7bb406ce5c6 100644
 --- a/src/cache/content-strategy.mjs
 +++ b/src/cache/content-strategy.mjs
-@@ -1,5 +1,7 @@
+@@ -1,5 +1,8 @@
  /* eslint-disable no-inline-comments */
  // @ts-check
 +import { createHash } from "node:crypto";
 +import { readdirSync } from "node:fs";
++import { extname, relative, resolve } from "node:path";
  import { isDeepStrictEqual } from "node:util";
  import { join } from "node:path/posix";
  import findContentChanges from "./find-content-changes.mjs";
-@@ -9,6 +11,91 @@ import {
+@@ -8,6 +11,231 @@ import {
+ 	isInterestingChangeType,
  	moduleIsInterestingForDiff,
  } from "./helpers.mjs";
- 
++import { scannableExtensions } from "#extract/transpile/meta.mjs";
++import {
++	ruleSetHasDeprecationRule,
++	ruleSetHasLicenseRule,
++} from "#graph-utl/rule-set.mjs";
++
 +const IGNORED_CONFIG_DIRS = new Set([
 +	".git",
 +	".local",
@@ -476,60 +555,174 @@ index 6253f1b75854d5e94d79ee508216c1d1e96816ac..be3497d625778e7d3b2c817d10a2271a
 +	"playwright-report",
 +]);
 +const RESOLUTION_CONFIG_FILE =
-+	/^(?:package\.json|tsconfig(?:\.[^/]+)?\.json|pnpm-lock\.yaml)$/;
++	/^(?:package\.json|tsconfig(?:\.[^/]+)?\.json|pnpm-lock\.yaml|package-lock\.json|yarn\.lock)$/;
 +
-+function collectResolutionFiles(pBaseDirectory, pRelDir = "", pAcc = []) {
++function stableJsonReplacer(_pKey, pValue) {
++	if (pValue instanceof RegExp) {
++		return pValue.toString();
++	}
++	return pValue;
++}
++
++function getCacheFolderRelPath(pBaseDirectory, pCruiseOptions) {
++	const lCacheFolder = pCruiseOptions?.cache?.folder;
++	if (!lCacheFolder) {
++		return null;
++	}
++	const lAbsBase = resolve(pBaseDirectory);
++	const lAbsCache = resolve(lCacheFolder);
++	const lRel = relative(lAbsBase, lAbsCache).replaceAll("\\", "/");
++	if (!lRel || lRel.startsWith("..") || lRel.startsWith("/")) {
++		return null;
++	}
++	return lRel.replace(/\/+$/, "");
++}
++
++function walkWorkspace(
++	pBaseDirectory,
++	pRelDir,
++	pCacheRelPrefix,
++	pResolvableExts,
++	pResolutionFiles,
++	pWorkspaceFiles,
++) {
++	if (
++		pCacheRelPrefix &&
++		(pRelDir === pCacheRelPrefix ||
++			pRelDir.startsWith(`${pCacheRelPrefix}/`))
++	) {
++		return;
++	}
 +	const lFullDir = pRelDir ? join(pBaseDirectory, pRelDir) : pBaseDirectory;
 +	let lEntries = [];
 +	try {
 +		lEntries = readdirSync(lFullDir, { withFileTypes: true });
 +	} catch {
-+		return pAcc;
++		return;
 +	}
 +	for (const lEntry of lEntries) {
++		const lRelPath = pRelDir ? `${pRelDir}/${lEntry.name}` : lEntry.name;
 +		if (lEntry.isDirectory()) {
-+			if (!IGNORED_CONFIG_DIRS.has(lEntry.name)) {
-+				collectResolutionFiles(
++			if (
++				!IGNORED_CONFIG_DIRS.has(lEntry.name) &&
++				!(
++					pCacheRelPrefix &&
++					(lRelPath === pCacheRelPrefix ||
++						lRelPath.startsWith(`${pCacheRelPrefix}/`))
++				)
++			) {
++				walkWorkspace(
 +					pBaseDirectory,
-+					pRelDir ? `${pRelDir}/${lEntry.name}` : lEntry.name,
-+					pAcc,
++					lRelPath,
++					pCacheRelPrefix,
++					pResolvableExts,
++					pResolutionFiles,
++					pWorkspaceFiles,
 +				);
 +			}
-+		} else if (lEntry.isFile() && RESOLUTION_CONFIG_FILE.test(lEntry.name)) {
-+			pAcc.push(pRelDir ? `${pRelDir}/${lEntry.name}` : lEntry.name);
++		} else if (lEntry.isFile()) {
++			if (RESOLUTION_CONFIG_FILE.test(lEntry.name)) {
++				pResolutionFiles.push(lRelPath);
++			}
++			if (pWorkspaceFiles && pResolvableExts.has(extname(lEntry.name))) {
++				pWorkspaceFiles.push(lRelPath);
++			}
 +		}
 +	}
-+	return pAcc;
 +}
 +
-+export function computeResolutionDigest(
++export function computeResolutionState(
 +	pBaseDirectory,
 +	pTranspileOptions,
 +	pResolveOptions,
++	pCruiseOptions,
 +) {
++	const lResolvableExts = new Set(
++		scannableExtensions
++			.concat(pCruiseOptions?.extraExtensionsToScan ?? [])
++			.concat([".json"]),
++	);
++	const lFiles = [];
++	const lWorkspaceFiles = [];
++	walkWorkspace(
++		pBaseDirectory,
++		"",
++		getCacheFolderRelPath(pBaseDirectory, pCruiseOptions),
++		lResolvableExts,
++		lFiles,
++		lWorkspaceFiles,
++	);
++	lWorkspaceFiles.sort();
 +	if (
-+		Array.isArray(pResolveOptions?.plugins) &&
-+		pResolveOptions.plugins.length > 0
++		(Array.isArray(pResolveOptions?.plugins) &&
++			pResolveOptions.plugins.length > 0) ||
++		(Array.isArray(pCruiseOptions?.enhancedResolveOptions?.plugins) &&
++			pCruiseOptions.enhancedResolveOptions.plugins.length > 0)
 +	) {
-+		return null;
++		return { resolutionDigest: null, workspaceFiles: lWorkspaceFiles };
 +	}
 +	const lHash = createHash("sha1");
-+	const lFiles = collectResolutionFiles(pBaseDirectory).sort();
++	lFiles.sort();
 +	for (const lFile of lFiles) {
 +		lHash.update(lFile);
 +		lHash.update("\0");
 +		lHash.update(getFileHashSync(join(pBaseDirectory, lFile)));
 +		lHash.update("\n");
 +	}
-+	const lSafeResolveOptions = pResolveOptions
++	const lRuleSet = pCruiseOptions?.ruleSet ?? {};
++	const lSafeResolveOptions = {
++		alias: pResolveOptions?.alias ?? null,
++		extensions: pResolveOptions?.extensions ?? null,
++		mainFields: pResolveOptions?.mainFields ?? null,
++		exportsFields: pResolveOptions?.exportsFields ?? null,
++		importsFields: pResolveOptions?.importsFields ?? null,
++		conditionNames: pResolveOptions?.conditionNames ?? null,
++		modules: pResolveOptions?.modules ?? null,
++		symlinks:
++			pResolveOptions?.symlinks ??
++			(pCruiseOptions ? !pCruiseOptions.preserveSymlinks : null),
++		tsConfig:
++			pResolveOptions?.tsConfig ??
++			pCruiseOptions?.tsConfig?.fileName ??
++			pCruiseOptions?.ruleSet?.options?.tsConfig?.fileName ??
++			null,
++		combinedDependencies: Boolean(
++			pResolveOptions?.combinedDependencies ??
++				pCruiseOptions?.combinedDependencies ??
++				false,
++		),
++		builtInModules:
++			pResolveOptions?.builtInModules ??
++			(pCruiseOptions?.builtInModules?.override ||
++			pCruiseOptions?.builtInModules?.add
++				? pCruiseOptions.builtInModules
++				: null),
++		resolveLicenses: Boolean(
++			pResolveOptions?.resolveLicenses ?? ruleSetHasLicenseRule(lRuleSet),
++		),
++		resolveDeprecations: Boolean(
++			pResolveOptions?.resolveDeprecations ??
++				ruleSetHasDeprecationRule(lRuleSet),
++		),
++		enhancedResolveOptions: pCruiseOptions?.enhancedResolveOptions ?? null,
++	};
++	const lSafeExtractionOptions = pCruiseOptions
 +		? {
-+				alias: pResolveOptions.alias ?? null,
-+				extensions: pResolveOptions.extensions ?? null,
-+				mainFields: pResolveOptions.mainFields ?? null,
-+				exportsFields: pResolveOptions.exportsFields ?? null,
-+				conditionNames: pResolveOptions.conditionNames ?? null,
-+				modules: pResolveOptions.modules ?? null,
-+				symlinks: pResolveOptions.symlinks ?? null,
++				exclude: pCruiseOptions.exclude ?? null,
++				doNotFollow: pCruiseOptions.doNotFollow ?? null,
++				includeOnly: pCruiseOptions.includeOnly ?? null,
++				moduleSystems: pCruiseOptions.moduleSystems ?? null,
++				extraExtensionsToScan: pCruiseOptions.extraExtensionsToScan ?? null,
++				parser: pCruiseOptions.parser ?? null,
++				externalModuleResolutionStrategy:
++					pCruiseOptions.externalModuleResolutionStrategy ?? null,
++				tsPreCompilationDeps: pCruiseOptions.tsPreCompilationDeps ?? null,
++				detectImportsInAmbientModules:
++					pCruiseOptions.detectImportsInAmbientModules ?? null,
++				detectJSDocImports: pCruiseOptions.detectJSDocImports ?? null,
++				detectProcessBuiltinModuleCalls:
++					pCruiseOptions.detectProcessBuiltinModuleCalls ?? null,
++				exoticRequireStrings: pCruiseOptions.exoticRequireStrings ?? null,
 +			}
 +		: null;
 +	const lSafeTranspileOptions = pTranspileOptions
@@ -539,17 +732,37 @@ index 6253f1b75854d5e94d79ee508216c1d1e96816ac..be3497d625778e7d3b2c817d10a2271a
 +			}
 +		: null;
 +	lHash.update(
-+		JSON.stringify({
-+			transpileOptions: lSafeTranspileOptions,
-+			resolveOptions: lSafeResolveOptions,
-+		}),
++		JSON.stringify(
++			{
++				transpileOptions: lSafeTranspileOptions,
++				resolveOptions: lSafeResolveOptions,
++				extractionOptions: lSafeExtractionOptions,
++			},
++			stableJsonReplacer,
++		),
 +	);
-+	return lHash.digest("base64");
++	return {
++		resolutionDigest: lHash.digest("base64"),
++		workspaceFiles: lWorkspaceFiles,
++	};
 +}
 +
++export function computeResolutionDigest(
++	pBaseDirectory,
++	pTranspileOptions,
++	pResolveOptions,
++	pCruiseOptions,
++) {
++	return computeResolutionState(
++		pBaseDirectory,
++		pTranspileOptions,
++		pResolveOptions,
++		pCruiseOptions,
++	).resolutionDigest;
++}
+ 
  /**
   * @import { IModule, IRevisionChange, IRevisionData, ICruiseResult } from "../../types/dependency-cruiser.mjs"
-  * @import { IStrictCruiseOptions } from "../../types/strict-options.mjs"
 diff --git a/src/cache/helpers.mjs b/src/cache/helpers.mjs
 index 4061bba0c90af2b3cfb2f32b96caae84b31079b3..1c61294dcc710aac71c3bdf2a1c2f804b148d97c 100644
 --- a/src/cache/helpers.mjs
@@ -578,7 +791,7 @@ index 861df131b1172bc3f5c274719039d45339158dc9..5f9d88d3e1e924bfd3b175c2af79b6ed
  	return lAST;
  }
 diff --git a/src/extract/index.mjs b/src/extract/index.mjs
-index 0aac391c25f3743e8ff961a9f9507822272dc41d..747b0650988e5f0f501ba18a29ee0b908abf9066 100644
+index 0aac391c25f3743e8ff961a9f9507822272dc41d..dfe859ade1e78bdf7e4a7185eef393f4e35a11a3 100644
 --- a/src/extract/index.mjs
 +++ b/src/extract/index.mjs
 @@ -1,3 +1,6 @@
@@ -588,10 +801,21 @@ index 0aac391c25f3743e8ff961a9f9507822272dc41d..747b0650988e5f0f501ba18a29ee0b90
  import extractDependencies from "./extract-dependencies.mjs";
  import extractStats from "./extract-stats.mjs";
  import gatherInitialSources from "./gather-initial-sources.mjs";
-@@ -9,6 +12,127 @@ import { bus } from "#utl/bus.mjs";
+@@ -9,6 +12,145 @@ import { bus } from "#utl/bus.mjs";
   * @import { IModule, IResolveOptions, ITranspileOptions } from "../../types/dependency-cruiser.mjs";
   */
  
++let gLastIncrementalStats = {
++	usedIncremental: false,
++	reusedCount: 0,
++	extractedCount: 0,
++	dirtyCount: 0,
++};
++
++export function getLastIncrementalStats() {
++	return { ...gLastIncrementalStats };
++}
++
 +function stripAnalysisFields(pDependency) {
 +	const {
 +		valid: _valid,
@@ -605,7 +829,7 @@ index 0aac391c25f3743e8ff961a9f9507822272dc41d..747b0650988e5f0f501ba18a29ee0b90
 +}
 +
 +function stemKeysForPath(pFilePath) {
-+	const lNormalized = pFilePath.replaceAll("\\", "/");
++	const lNormalized = pFilePath.replaceAll("\\", "/").replace(/\/+$/, "");
 +	const lStem = lNormalized.replace(
 +		/(?:\.d\.[cm]?ts|\.[cm]?[jt]sx?|\.json)$/,
 +		"",
@@ -625,21 +849,6 @@ index 0aac391c25f3743e8ff961a9f9507822272dc41d..747b0650988e5f0f501ba18a29ee0b90
 +	}
 +}
 +
-+function unresolvedMayMatchAdded(pSource, pDep, pAddedStems, pAddedStemList) {
-+	if (pAddedStems.size === 0 || !pDep.module) {
-+		return false;
-+	}
-+	if (pDep.module.startsWith(".")) {
-+		const lCandidate = posixJoin(posixDirname(pSource), pDep.module);
-+		return stemKeysForPath(lCandidate).some((pKey) => pAddedStems.has(pKey));
-+	}
-+	const lBareStem = stemKeysForPath(pDep.module)[0];
-+	const lTail = `/${lBareStem}`;
-+	return pAddedStemList.some(
-+		(pAddedStem) => pAddedStem === lBareStem || pAddedStem.endsWith(lTail),
-+	);
-+}
-+
 +function computeDirtySources(pInitialSources, pIncrementalCache) {
 +	const lBaseDir = pIncrementalCache.baseDir;
 +	const lCached = pIncrementalCache.cachedModulesBySource;
@@ -652,14 +861,35 @@ index 0aac391c25f3743e8ff961a9f9507822272dc41d..747b0650988e5f0f501ba18a29ee0b90
 +	};
 +
 +	const lDirty = new Set();
-+	const lAddedStems = new Set();
++	const lAddedFiles = new Set();
 +	const lAffectedStems = new Set();
 +	const lDeletedFiles = new Set();
 +
 +	for (const lFile of pInitialSources) {
 +		if (!lCached.has(lFile)) {
 +			lDirty.add(lFile);
-+			addAffectedStems(lAddedStems, lFile);
++			lAddedFiles.add(lFile);
++			addAffectedStems(lAffectedStems, lFile);
++		}
++	}
++
++	const lCachedWorkspaceSet = new Set(
++		pIncrementalCache.cachedWorkspaceFiles ?? [],
++	);
++	const lCurrentWorkspaceSet = new Set(
++		pIncrementalCache.currentWorkspaceFiles ?? [],
++	);
++
++	for (const lFile of lCurrentWorkspaceSet) {
++		if (!lCachedWorkspaceSet.has(lFile)) {
++			lAddedFiles.add(lFile);
++			addAffectedStems(lAffectedStems, lFile);
++		}
++	}
++
++	for (const lFile of lCachedWorkspaceSet) {
++		if (!lCurrentWorkspaceSet.has(lFile)) {
++			lDeletedFiles.add(lFile);
 +			addAffectedStems(lAffectedStems, lFile);
 +		}
 +	}
@@ -671,22 +901,13 @@ index 0aac391c25f3743e8ff961a9f9507822272dc41d..747b0650988e5f0f501ba18a29ee0b90
 +		}
 +	}
 +
-+	const lAddedStemList = Array.from(lAddedStems);
-+
 +	for (const [lSource, lModule] of lCached) {
 +		if (lDeletedFiles.has(lSource)) {
 +			continue;
 +		}
 +		for (const lDep of lModule.dependencies ?? []) {
 +			if (lDep.couldNotResolve) {
-+				if (
-+					unresolvedMayMatchAdded(
-+						lSource,
-+						lDep,
-+						lAddedStems,
-+						lAddedStemList,
-+					)
-+				) {
++				if (lAddedFiles.size > 0) {
 +					lDirty.add(lSource);
 +					break;
 +				}
@@ -697,14 +918,24 @@ index 0aac391c25f3743e8ff961a9f9507822272dc41d..747b0650988e5f0f501ba18a29ee0b90
 +					lDirty.add(lSource);
 +					break;
 +				}
-+				if (
-+					lAffectedStems.size > 0 &&
-+					stemKeysForPath(lDep.resolved).some((pKey) =>
-+						lAffectedStems.has(pKey),
-+					)
-+				) {
-+					lDirty.add(lSource);
-+					break;
++				if (lAffectedStems.size > 0) {
++					if (
++						stemKeysForPath(lDep.resolved).some((pKey) =>
++							lAffectedStems.has(pKey),
++						)
++					) {
++						lDirty.add(lSource);
++						break;
++					}
++					if (
++						lDep.module?.startsWith(".") &&
++						stemKeysForPath(
++							posixJoin(posixDirname(lSource), lDep.module),
++						).some((pKey) => lAffectedStems.has(pKey))
++					) {
++						lDirty.add(lSource);
++						break;
++					}
 +				}
 +			}
 +		}
@@ -716,12 +947,13 @@ index 0aac391c25f3743e8ff961a9f9507822272dc41d..747b0650988e5f0f501ba18a29ee0b90
  /* eslint max-params:0 , max-lines-per-function:0*/
  function extractRecursive(
  	pFileName,
-@@ -17,17 +141,33 @@ function extractRecursive(
+@@ -17,17 +159,36 @@ function extractRecursive(
  	pDepth,
  	pResolveOptions,
  	pTranspileOptions,
 +	pIncrementalCache,
 +	pDirtySources,
++	pStats,
  ) {
  	pVisited.add(pFileName);
 -	const lDependencies =
@@ -747,6 +979,7 @@ index 0aac391c25f3743e8ff961a9f9507822272dc41d..747b0650988e5f0f501ba18a29ee0b90
 +			lDependencies = (lCachedModule.dependencies ?? []).map(
 +				stripAnalysisFields,
 +			);
++			pStats.reusedCount += 1;
 +		} else {
 +			lDependencies = extractDependencies(
 +				pFileName,
@@ -754,21 +987,23 @@ index 0aac391c25f3743e8ff961a9f9507822272dc41d..747b0650988e5f0f501ba18a29ee0b90
 +				pResolveOptions,
 +				pTranspileOptions,
 +			);
++			pStats.extractedCount += 1;
 +		}
 +	}
  	const lReturnValue = [
  		{
  			source: pFileName,
-@@ -55,6 +195,8 @@ function extractRecursive(
+@@ -55,6 +216,9 @@ function extractRecursive(
  					pDepth + 1,
  					pResolveOptions,
  					pTranspileOptions,
 +					pIncrementalCache,
 +					pDirtySources,
++					pStats,
  				),
  			);
  		}
-@@ -67,6 +209,7 @@ function extractFileDirectoryArray(
+@@ -67,6 +231,7 @@ function extractFileDirectoryArray(
  	pCruiseOptions,
  	pResolveOptions,
  	pTranspileOptions,
@@ -776,26 +1011,38 @@ index 0aac391c25f3743e8ff961a9f9507822272dc41d..747b0650988e5f0f501ba18a29ee0b90
  ) {
  	const lVisited = new Set();
  
-@@ -75,6 +218,9 @@ function extractFileDirectoryArray(
+@@ -75,6 +240,15 @@ function extractFileDirectoryArray(
  		pFileDirectoryArray,
  		pCruiseOptions,
  	);
 +	const lDirtySources = pIncrementalCache
 +		? computeDirtySources(lInitialSources, pIncrementalCache)
 +		: null;
++	const lStats = {
++		usedIncremental: Boolean(pIncrementalCache),
++		reusedCount: 0,
++		extractedCount: 0,
++		dirtyCount: lDirtySources ? lDirtySources.size : 0,
++	};
  
  	bus.debug("extract: visit dependencies");
  	const lResult = [];
-@@ -88,6 +234,8 @@ function extractFileDirectoryArray(
+@@ -88,10 +262,14 @@ function extractFileDirectoryArray(
  					0,
  					pResolveOptions,
  					pTranspileOptions,
 +					pIncrementalCache,
 +					lDirtySources,
++					lStats,
  				),
  			);
  		}
-@@ -107,17 +255,21 @@ function toDependencyAsModule(pToListItem) {
+ 	}
++	gLastIncrementalStats = lStats;
+ 	return lResult;
+ }
+ 
+@@ -107,17 +285,21 @@ function toDependencyAsModule(pToListItem) {
  	};
  }
  
@@ -828,7 +1075,7 @@ index 0aac391c25f3743e8ff961a9f9507822272dc41d..747b0650988e5f0f501ba18a29ee0b90
  }
  
  function removeExcludedDynamicDependencies(pModule, pExclude) {
-@@ -139,6 +291,7 @@ function removeExcludedDynamicDependencies(pModule, pExclude) {
+@@ -139,6 +321,7 @@ function removeExcludedDynamicDependencies(pModule, pExclude) {
   * @param {IStrictCruiseOptions} pCruiseOptions
   * @param {IResolveOptions} pResolveOptions
   * @param {ITranspileOptions} pTranspileOptions
@@ -836,7 +1083,7 @@ index 0aac391c25f3743e8ff961a9f9507822272dc41d..747b0650988e5f0f501ba18a29ee0b90
   * @returns {Partial<IModule[]>}
   */
  export default function extract(
-@@ -146,19 +299,20 @@ export default function extract(
+@@ -146,19 +329,20 @@ export default function extract(
  	pCruiseOptions,
  	pResolveOptions,
  	pTranspileOptions,
