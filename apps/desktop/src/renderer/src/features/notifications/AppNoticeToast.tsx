@@ -1,4 +1,12 @@
-import { useEffect, useRef, useState, type ReactNode, type Ref } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type PointerEvent,
+  type ReactNode,
+  type Ref,
+} from "react";
 import {
   ChevronDownIcon,
   ChevronLeftIcon,
@@ -15,6 +23,20 @@ import { ThreadChip } from "../thread-detail/ThreadChip";
 import { TodoSplitButton, type TodoSplitMenuEntry } from "../thread-todos/TodoSplitButton";
 
 const AUTO_DISMISS_MS = 9_000;
+
+/**
+ * A fixed-shape line shows its full text in a tooltip only when the ellipsis
+ * cut it. This runs before the document-level tooltip layer sees the same
+ * `pointerover`, so the layer reads the attribute this sets.
+ */
+function nameCutText(event: PointerEvent<HTMLElement>): void {
+  const line = event.currentTarget;
+  if (line.scrollWidth > line.clientWidth) {
+    line.setAttribute("data-tooltip", line.textContent ?? "");
+  } else {
+    line.removeAttribute("data-tooltip");
+  }
+}
 
 export type AppNoticeToastNotice = {
   actions?: readonly {
@@ -75,6 +97,14 @@ export type AppNoticeToastNotice = {
    * mono. `detail` stays prose: the card cannot tell a path from a sentence.
    */
   facts?: readonly { label: string; value: string }[];
+  /**
+   * Holds the card at one size while the stack pages through notices of one
+   * kind. The card takes the stack's full width, the text is one line (the
+   * status when there is one, else the message), and the facts keep room for
+   * `factRows` rows. Every line is single and ellipsized, so the card is the
+   * same height for each notice and each state it passes through.
+   */
+  fixedShape?: { factRows: number };
   threadLink?: ResolvedThreadLink;
   copyText?: string;
   tone?: "neutral" | "warning" | "success" | "error";
@@ -216,6 +246,7 @@ export function AppNoticeToast(props: {
               ? "error"
               : "neutral";
   const facts = props.notice.facts ?? [];
+  const fixedShape = props.notice.fixedShape;
   const minimized = props.notice.minimize?.minimized === true;
   const dismissAllText = props.navigation?.dismissAll?.actionLabel ?? "Dismiss all";
   const dismissNotice = props.notice.onDismiss ?? props.onDismiss;
@@ -251,6 +282,7 @@ export function AppNoticeToast(props: {
       ref={props.noticeRef}
       className="app-notice-toast"
       data-navigable={props.navigation ? "true" : undefined}
+      data-fixed-shape={fixedShape ? "true" : undefined}
       // The stack holds several notices at once — a durable backend warning
       // sits here for the whole run on a machine with no agent installed — so
       // a spec that wants one of them needs to say which. See "E2E Locator
@@ -315,15 +347,29 @@ export function AppNoticeToast(props: {
         </div>
       </div>
       {minimized ? null : <div className="app-notice-toast__content">
-        {props.notice.status ? (
+        {fixedShape ? (
+          // One line, whichever the notice is reporting: a status replaces
+          // the message rather than adding a row above it.
           <p
-            className="app-notice-toast__status"
-            data-state={props.notice.status.state}
+            className="app-notice-toast__message tooltip-target"
+            data-state={props.notice.status?.state}
+            onPointerOver={nameCutText}
           >
-            {props.notice.status.label}
+            {props.notice.status?.label ?? props.notice.messageContent ?? props.notice.message}
           </p>
-        ) : null}
-        <p className="app-notice-toast__message">{props.notice.messageContent ?? props.notice.message}</p>
+        ) : (
+          <>
+            {props.notice.status ? (
+              <p
+                className="app-notice-toast__status"
+                data-state={props.notice.status.state}
+              >
+                {props.notice.status.label}
+              </p>
+            ) : null}
+            <p className="app-notice-toast__message">{props.notice.messageContent ?? props.notice.message}</p>
+          </>
+        )}
         {props.notice.threadLink && props.onOpenThread ? (
           <div className="app-notice-toast__thread-link">
             <ThreadChip
@@ -336,12 +382,19 @@ export function AppNoticeToast(props: {
         ) : props.notice.detail ? (
           <p className="app-notice-toast__detail">{props.notice.detail}</p>
         ) : null}
-        {facts.length > 0 ? (
-          <dl className="app-notice-toast__facts">
+        {facts.length > 0 || fixedShape ? (
+          <dl
+            className="app-notice-toast__facts"
+            style={fixedShape
+              ? { "--app-notice-fact-rows": fixedShape.factRows } as CSSProperties
+              : undefined}
+          >
             {facts.map((fact) => (
               <div key={fact.label} className="app-notice-toast__fact">
                 <dt>{fact.label}</dt>
-                <dd>{fact.value}</dd>
+                {fixedShape
+                  ? <dd className="tooltip-target" onPointerOver={nameCutText}>{fact.value}</dd>
+                  : <dd>{fact.value}</dd>}
               </div>
             ))}
           </dl>

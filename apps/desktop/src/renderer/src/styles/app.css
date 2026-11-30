@@ -15340,6 +15340,32 @@ button.stack-display__thread,
   overflow-wrap: anywhere;
 }
 
+/* A fixed-shape notice pages through the stack beside others of its kind, as
+   the CPU profile notices do. Its size cannot follow its text: the card
+   takes the stack's full width, so no line's length can widen it; the title,
+   the one text line and every fact are a single ellipsized line; and the
+   facts keep room for the kind's full row count, so a notice with fewer
+   facts leaves the space below them empty. Paging, Rearm and its progress
+   do not move the top edge of the bottom-anchored stack. */
+.app-notice-toast[data-fixed-shape="true"] {
+  width: 100%;
+}
+
+.app-notice-toast[data-fixed-shape="true"] .app-notice-toast__title,
+.app-notice-toast[data-fixed-shape="true"] .app-notice-toast__message,
+.app-notice-toast[data-fixed-shape="true"] .app-notice-toast__fact dt,
+.app-notice-toast[data-fixed-shape="true"] .app-notice-toast__fact dd {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.app-notice-toast[data-fixed-shape="true"] .app-notice-toast__facts {
+  min-height: calc(var(--app-notice-fact-rows) * 16px);
+  grid-auto-rows: 16px;
+  align-content: start;
+}
+
 .app-notice-toast__thread-link {
   display: flex;
   min-width: 0;
