@@ -1,8 +1,8 @@
 import { useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
+import type { BackendSummary } from "@pwragent/shared/contracts/backend";
 import type { NavigationLaunchpadDraft } from "@pwragent/shared/contracts/navigation";
-import type { BackendSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import "../src/renderer/src/styles/app.css";
 import {
   BranchPicker,
