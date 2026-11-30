@@ -155,6 +155,8 @@ import {
 } from "./acp-user-input.js";
 
 const acpClientLog = getMainLogger("pwragent:acp-client");
+/** Reading a session's local history before a load is logged from here. */
+const SLOW_LOCAL_HISTORY_MS = 100;
 
 export type AcpJsonRpcTransport = {
   readonly disconnected?: boolean;
@@ -432,6 +434,8 @@ type AcpActiveTurn = {
 
 type AcpSessionLoadState = {
   lastTimestampedTranscriptAt?: number;
+  /** Updates the agent sent while the load was in flight, for its timing log. */
+  replayedUpdates: number;
   replayedTranscript: boolean;
   suppressTranscriptReplay: boolean;
   restoringAntigravityMode?: boolean;
@@ -611,6 +615,11 @@ export class AcpAgentClient {
    * can still be open here if mode confirmation and cleanup both failed.
    */
   private readonly idleClosedSessions = new Map<string, AcpIdleClosedSession>();
+  /**
+   * The session/load or resume each session is waiting on. Overlapping
+   * callers wait for it instead of replaying the transcript a second time.
+   */
+  private readonly sessionLoadsInFlight = new Map<string, Promise<unknown>>();
   /**
    * Helper sessions that session/load cannot rebuild as they were created:
    * session/new carried an agent profile in `_meta`, or no MCP servers, and
@@ -2414,6 +2423,13 @@ export class AcpAgentClient {
       }
       return;
     }
+    const inFlight = this.sessionLoadsInFlight.get(metadata.sessionId);
+    if (inFlight) {
+      // A second session/load would replay the transcript into the same
+      // normalizer again. Wait for the first, then decide against its result.
+      await inFlight.catch(() => undefined);
+      return await this.ensureSessionOperation(metadata, options, control);
+    }
     const canReloadOrResume = this.canReloadOrResumeSession();
     if (!control.forceLoad && canReloadOrResume && this.isSessionLoaded(metadata)) {
       return undefined;
@@ -2422,19 +2438,36 @@ export class AcpAgentClient {
     if (!canReloadOrResume) {
       return undefined;
     }
-    if (options.suppressTranscriptReplay === true) {
-      return await this.loadSessionFromAgent(metadata, options);
+    const load = options.suppressTranscriptReplay === true
+      ? this.loadSessionFromAgent(metadata, options)
+      : this.loadWithReplayOverlay(metadata, async (hydratedMetadata) => {
+          return await this.loadSessionFromAgent(hydratedMetadata, options);
+        });
+    this.sessionLoadsInFlight.set(metadata.sessionId, load);
+    try {
+      return await load;
+    } finally {
+      if (this.sessionLoadsInFlight.get(metadata.sessionId) === load) {
+        this.sessionLoadsInFlight.delete(metadata.sessionId);
+      }
     }
-    return await this.loadWithReplayOverlay(metadata, async (hydratedMetadata) => {
-      return await this.loadSessionFromAgent(hydratedMetadata, options);
-    });
   }
 
   private async loadWithReplayOverlay<T>(
     metadata: AcpSessionMetadata,
     runLoad: (hydratedMetadata: AcpSessionMetadata) => Promise<T>,
   ): Promise<T> {
+    const historyStartedAt = performance.now();
     const localHistory = this.hydrateSessionFromHistory(metadata);
+    const historyMs = Math.round(performance.now() - historyStartedAt);
+    if (historyMs >= SLOW_LOCAL_HISTORY_MS) {
+      // A synchronous rollout read on the main process, before the load is sent.
+      acpClientLog.info("acp_session_local_history_slow", {
+        backendId: this.options.backendId,
+        sessionId: metadata.sessionId,
+        elapsedMs: historyMs,
+      });
+    }
     const fallbackNormalizer = this.normalizers.get(metadata.sessionId);
     const hydratedMetadata =
       this.options.store.getSession(this.options.backendId, metadata.sessionId) ??
@@ -3234,6 +3267,19 @@ export class AcpAgentClient {
     return this.normalizerFor(sessionId).replay();
   }
 
+  /**
+   * Settles once no session/load or resume of this session is in flight.
+   * Mid-load, the normalizer holds only the part of the transcript replayed
+   * so far.
+   */
+  async waitForSessionLoad(sessionId: string): Promise<void> {
+    let inFlight = this.sessionLoadsInFlight.get(sessionId);
+    while (inFlight) {
+      await inFlight.catch(() => undefined);
+      inFlight = this.sessionLoadsInFlight.get(sessionId);
+    }
+  }
+
   didSessionLoadReplayHistory(sessionId: string): boolean {
     return this.sessionLoadReplays.has(this.protocolSessionIdFor(sessionId));
   }
@@ -3291,6 +3337,7 @@ export class AcpAgentClient {
     if (this.sessionLastActivityAt.has(sessionId)) this.touchSession(sessionId);
     const activityAt = readAcpUpdateTimestamp(update) ?? receivedAt;
     const loadState = this.loadingSessions.get(protocolSessionId);
+    if (loadState) loadState.replayedUpdates += 1;
     const isExplicitSessionReplay = isAcpSessionReplayUpdate(update);
     const fromSessionLoad = loadState !== undefined || isExplicitSessionReplay;
     const activeTurn = this.activeTurns.get(sessionId);
@@ -4750,6 +4797,7 @@ export class AcpAgentClient {
     if (!this.canReloadOrResumeSession()) {
       return undefined;
     }
+    const loadStartedAt = performance.now();
     const cwd = metadata.cwd ?? process.cwd();
     const protocolSessionId = protocolSessionIdForMetadata(metadata);
     const agentToolCatalogKey = this.options.agentToolCatalogKey?.();
@@ -4769,6 +4817,7 @@ export class AcpAgentClient {
       ? (fullAccessWorker ? "default" : requestedMode ?? savedMode)
       : undefined;
     const loadState: AcpSessionLoadState = {
+      replayedUpdates: 0,
       replayedTranscript: false,
       suppressTranscriptReplay: options.suppressTranscriptReplay === true,
       restoringAntigravityMode: Boolean(mode),
@@ -4793,6 +4842,13 @@ export class AcpAgentClient {
     };
     this.loadingSessions.set(protocolSessionId, loadState);
     let result: unknown;
+    // One line per load splits a slow thread open between PwrAgent's setup,
+    // the agent's reply, and Antigravity's mode confirmation.
+    const requestStartedAt = performance.now();
+    let requestMs: number | undefined;
+    let modeConfirmMs: number | undefined;
+    let loaded = false;
+    let requestSent = true;
     try {
       if (this.protocolGeneration === ACP_PROTOCOL_VERSION_V2) {
         result = await this.options.transport.request("session/resume", {
@@ -4819,8 +4875,10 @@ export class AcpAgentClient {
       } else if (this.supportsSessionLoad()) {
         result = await this.options.transport.request("session/load", baseSessionParams);
       } else {
+        requestSent = false;
         return undefined;
       }
+      requestMs = performance.now() - requestStartedAt;
       if (mode) {
         try {
           result = await this.confirmAntigravityMode(
@@ -4834,9 +4892,23 @@ export class AcpAgentClient {
           await this.closeUnconfirmedAntigravityWorker(metadata.sessionId, protocolSessionId, cwd);
           throw error;
         }
+        modeConfirmMs = performance.now() - requestStartedAt - requestMs;
       }
+      loaded = true;
     } finally {
       this.loadingSessions.delete(protocolSessionId);
+      if (requestSent) {
+        acpClientLog.info("acp_session_load_timing", {
+          backendId: this.options.backendId,
+          sessionId: metadata.sessionId,
+          ok: loaded,
+          elapsedMs: Math.round(performance.now() - loadStartedAt),
+          setupMs: Math.round(requestStartedAt - loadStartedAt),
+          ...(requestMs !== undefined ? { requestMs: Math.round(requestMs) } : {}),
+          ...(modeConfirmMs !== undefined ? { modeConfirmMs: Math.round(modeConfirmMs) } : {}),
+          replayedUpdates: loadState.replayedUpdates,
+        });
+      }
     }
     if (loadState.replayedTranscript && !loadState.suppressTranscriptReplay) {
       this.sessionLoadReplays.set(protocolSessionId, {
