@@ -334,10 +334,14 @@ it.each([false, true])("uses updated draft metadata for cached PR evidence with 
   read.mockResolvedValueOnce(inventory);
   await load();
 
-  expect(within(screen.getByRole("region", { name: "Waiting" })).getByRole("button", {
+  expect(within(screen.getByRole("region", { name: "Draft / Building" })).getByRole("button", {
     name: /Improve cache 1.*Draft pull request/,
   })).toBeVisible();
   expect(prRow(1)).toHaveAttribute("data-row-key", linked ? branch.outcomeId : "github:repo-A:1");
+  await click(within(screen.getByRole("group", { name: "Board view" })).getByRole("button", { name: "List" }));
+  expect(within(screen.getByRole("region", { name: "Waiting" })).getByRole("button", {
+    name: /Improve cache 1.*Draft pull request/,
+  })).toBeVisible();
 });
 
 it("shows local head divergence even if the published head and target have not moved", async () => {
@@ -642,14 +646,23 @@ it("sorts unopened rows by what GitHub reported with the list and filters the la
   render(<FactoryWindow />);
   await load();
 
+  // Kanban is the default view: failing PR in Needs you, running/unopened PRs in Checks & Review.
   const failing = prRow(1);
   expect(within(screen.getByRole("region", { name: "Needs you" })).getByRole("button", { name: /^Improve cache 1\b/ })).toBe(failing);
   expect(failing).toHaveTextContent("Checks failed on GitHub");
   expect(failing).toHaveTextContent("octo");
   expect(failing).toHaveTextContent("+12 −3");
   expect(failing).toHaveAccessibleName(/Verify needs you/);
-  expect(within(screen.getByRole("region", { name: "Agents working" })).getByRole("button", { name: /^Improve cache 2\b/ })).toHaveTextContent("Checks in progress");
+  expect(within(screen.getByRole("region", { name: "Checks & Review" })).getByRole("button", { name: /^Improve cache 2\b/ })).toHaveTextContent("Checks in progress");
   expect(prRow(3)).toHaveTextContent("Open to read evidence");
+
+  // Switch to List view to use the lane filters.
+  const viewSwitch = within(screen.getByRole("group", { name: "Board view" }));
+  expect(viewSwitch.getByRole("button", { name: "Kanban" })).toHaveAttribute("aria-pressed", "true");
+  await click(viewSwitch.getByRole("button", { name: "List" }));
+  expect(viewSwitch.getByRole("button", { name: "List" })).toHaveAttribute("aria-pressed", "true");
+
+  expect(within(screen.getByRole("region", { name: "Agents working" })).getByRole("button", { name: /^Improve cache 2\b/ })).toHaveTextContent("Checks in progress");
 
   const filters = within(screen.getByRole("group", { name: "Show lanes" }));
   expect(filters.getByRole("button", { name: "All 3" })).toHaveAttribute("aria-pressed", "true");
@@ -1055,4 +1068,105 @@ it("walks through curated semi-auto queues with Pass, Snooze, gated Close & Sett
     action: "snooze_run",
     prNumber: 2,
   }));
+});
+
+it("renders live Kanban columns, collapsible Snoozed/Intake shelf, linked thread drawer actions, and 2D keyboard navigation", async () => {
+  const model = list(5);
+  // PR #1: Needs you (merge conflicts)
+  model.pullRequests[0]!.activity = { checks: "passed", mergeable: "conflicting", author: "alice" };
+  // PR #2: Draft / Building (draft + active local agent thread)
+  model.pullRequests[1]!.draft = true;
+  model.pullRequests[1]!.localState = {
+    threads: [{ threadRef: "pwragent://thread/t-build?backend=codex", running: true, snoozed: false, settled: false }],
+    agentRunning: true,
+    snoozed: false,
+    settled: false,
+  };
+  // PR #3: Checks & Review (checks running)
+  model.pullRequests[2]!.activity = { checks: "pending", author: "bob" };
+  // PR #4: Ready to land (checks passed + managed review settled + mergeable)
+  model.pullRequests[3]!.activity = { checks: "passed", mergeable: "mergeable", author: "carol" };
+  model.pullRequests[3]!.localState = {
+    threads: [{ threadRef: "pwragent://thread/t-ready?backend=codex", running: false, snoozed: false, settled: false }],
+    agentRunning: false,
+    snoozed: false,
+    settled: false,
+    managedReview: "settled",
+  };
+  // PR #5: Snoozed / Intake (snoozed local thread)
+  model.pullRequests[4]!.activity = { checks: "passed", author: "dave" };
+  model.pullRequests[4]!.localState = {
+    threads: [{ threadRef: "pwragent://thread/t-snoozed?backend=codex", running: false, snoozed: true, snoozedUntil: Date.now() + 3_600_000, settled: false }],
+    agentRunning: false,
+    snoozed: true,
+    snoozedUntil: Date.now() + 3_600_000,
+    settled: false,
+  };
+
+  const openThread = vi.fn(async () => {});
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    readFactoryProject: vi.fn(async () => model),
+    openFactoryThread: openThread,
+  });
+
+  render(<FactoryWindow />);
+  await load();
+
+  expect(within(screen.getByRole("region", { name: "Needs you" })).getByRole("button", { name: /^Improve cache 1\b/ })).toHaveTextContent("Conflicts");
+  expect(within(screen.getByRole("region", { name: "Draft / Building" })).getByRole("button", { name: /^Improve cache 2\b/ })).toHaveTextContent("Draft · Agent running");
+  expect(within(screen.getByRole("region", { name: "Checks & Review" })).getByRole("button", { name: /^Improve cache 3\b/ })).toHaveTextContent("Checks running");
+  expect(within(screen.getByRole("region", { name: "Ready to land" })).getByRole("button", { name: /^Improve cache 4\b/ })).toHaveTextContent("Mergeable");
+
+  // Snoozed / Intake shelf starts collapsed to stay out of the main visual path.
+  const snoozedToggle = screen.getByRole("button", { name: /Snoozed \/ Intake/ });
+  expect(snoozedToggle).toHaveAttribute("aria-expanded", "false");
+  expect(screen.queryByRole("button", { name: /^Improve cache 5\b/ })).toBeNull();
+
+  // Expand Snoozed / Intake shelf to reveal PR #5.
+  await click(snoozedToggle);
+  expect(snoozedToggle).toHaveAttribute("aria-expanded", "true");
+  expect(within(screen.getByRole("region", { name: "Snoozed / Intake" })).getByRole("button", { name: /^Improve cache 5\b/ })).toHaveTextContent("Snoozed");
+
+  // 2D keyboard navigation across columns with ArrowRight / ArrowLeft.
+  const card1 = prRow(1);
+  card1.focus();
+  fireEvent.keyDown(card1, { key: "ArrowRight" });
+  expect(document.activeElement).toBe(prRow(2));
+  fireEvent.keyDown(prRow(2), { key: "ArrowRight" });
+  expect(document.activeElement).toBe(prRow(3));
+  fireEvent.keyDown(prRow(3), { key: "ArrowRight" });
+  expect(document.activeElement).toBe(prRow(4));
+  fireEvent.keyDown(prRow(4), { key: "ArrowLeft" });
+  expect(document.activeElement).toBe(prRow(3));
+
+  // Clicking a Kanban card opens Decision Drawer with linked thread action, and Escape restores focus.
+  await click(prRow(4));
+  const drawer = within(screen.getByRole("complementary"));
+  expect(drawer.getByRole("region", { name: "Linked PwrAgent threads" })).toBeVisible();
+  expect(drawer.getByText("Managed review settled at current head")).toBeVisible();
+  await click(drawer.getByRole("button", { name: "Open thread" }));
+  expect(openThread).toHaveBeenCalledWith("pwragent://thread/t-ready?backend=codex");
+
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(screen.queryByRole("complementary")).toBeNull();
+  expect(document.activeElement).toBe(prRow(4));
+});
+
+it("persists Kanban / List view selection across remounts", async () => {
+  const model = list(1);
+  vi.stubGlobal("pwragent", {
+    listFactoryProjects: async () => [aster],
+    readFactoryProject: vi.fn(async () => model),
+    openFactoryThread: vi.fn(),
+  });
+
+  const first = render(<FactoryWindow />);
+  await load();
+  await click(within(screen.getByRole("group", { name: "Board view" })).getByRole("button", { name: "List" }));
+  first.unmount();
+
+  render(<FactoryWindow />);
+  expect(await screen.findByRole("group", { name: "Show lanes" })).toBeVisible();
+  expect(within(screen.getByRole("group", { name: "Board view" })).getByRole("button", { name: "List" })).toHaveAttribute("aria-pressed", "true");
 });

@@ -48,6 +48,40 @@ export interface FactoryBranchSelection {
   assessment?: { outcome: string; change: string };
 }
 
+export interface FactoryLinkedThreadSummary {
+  /** Navigation-only pwragent://thread/<id>?backend=<kind> link. */
+  threadRef: string;
+  /** True when the thread currently has an active turn running. */
+  running: boolean;
+  /** True when the thread is actively snoozed (now < snoozedUntil and not settled). */
+  snoozed: boolean;
+  /** Epoch ms when the snooze expires, if actively snoozed. */
+  snoozedUntil?: number;
+  /** True when the operator settled this thread. */
+  settled: boolean;
+}
+
+/**
+ * Local PwrAgent thread and managed-review state bridged from owner memory
+ * and SQLite without issuing any GitHub GraphQL queries.
+ */
+export interface FactoryLocalPullRequestState {
+  /** Local PwrAgent threads attached to this PR (bounded, deduplicated). */
+  threads: FactoryLinkedThreadSummary[];
+  /** True when any linked thread has an active turn or a live managed review is running. */
+  agentRunning: boolean;
+  /** True when linked threads exist, none are running, not all are settled, and all active ones are snoozed. */
+  snoozed: boolean;
+  /** Earliest wake time (epoch ms) among actively snoozed linked threads, when snoozed is true. */
+  snoozedUntil?: number;
+  /** True when linked threads exist, none are running, and every linked thread is settled. */
+  settled: boolean;
+  /** Latest owner-managed review verdict covering the PR's current head commit. */
+  managedReview?: "running" | "settled" | "open_findings";
+  /** Open finding count when managedReview is "open_findings". */
+  openReviewFindings?: number;
+}
+
 export interface FactoryProjectPullRequest {
   number: number;
   title: string;
@@ -59,6 +93,8 @@ export interface FactoryProjectPullRequest {
   revision?: { headOid: string; baseOid: string } | null;
   /** Present on inventory rows only, never on a selected PR's evidence. */
   activity?: FactoryPullRequestActivity;
+  /** Present on inventory rows only, bridged from local PwrAgent thread & review state. */
+  localState?: FactoryLocalPullRequestState;
 }
 
 /**
@@ -72,6 +108,10 @@ export interface FactoryPullRequestActivity {
   /** The check rollup of the head commit. Absent when GitHub reported it for another commit. */
   checks?: "passed" | "failed" | "pending" | "absent";
   review?: "approved" | "changes_requested" | "review_required";
+  /** Cached mergeability from the owner's PR status registry (zero extra GraphQL). */
+  mergeable?: "mergeable" | "conflicting" | "unknown";
+  /** Cached merge queue status from the owner's PR status registry. */
+  mergeQueueState?: "queued" | "group_checks_running" | "merging" | "unmergeable" | "removed";
 }
 
 /** The changed files and visual proof of a selected PR, the inputs to its landing risk. */

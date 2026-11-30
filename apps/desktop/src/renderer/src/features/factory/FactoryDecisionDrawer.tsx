@@ -1,7 +1,12 @@
 import { useState, type RefObject } from "react";
 import { parseThreadUrl } from "@pwragent/shared/contracts/thread-link";
 import type { FactoryRun, FactoryRunStep } from "@pwragent/shared/factory-autopilot";
-import type { FactoryChangeSummary, FactoryEvidenceSnapshot, FactoryReceiptProjection } from "@pwragent/shared/factory-projection";
+import type {
+  FactoryChangeSummary,
+  FactoryEvidenceSnapshot,
+  FactoryLocalPullRequestState,
+  FactoryReceiptProjection,
+} from "@pwragent/shared/factory-projection";
 import type { FactoryWorkItem } from "@pwragent/shared/factory-work-item";
 import { formatRelativeTime } from "../navigation/thread-time";
 import { FactoryObservationTime } from "./FactoryObservationTime";
@@ -65,6 +70,10 @@ export function FactoryDecisionDrawer(props: {
           ? "The selected PR does not match the local branch and target."
           : props.unavailable === "revision_changed" ? "Evidence for the current revision is unavailable."
             : "GitHub did not confirm this selection."}</p>
+      ) : null}
+
+      {row.pr?.localState ? (
+        <LocalThreadsSection localState={row.pr.localState} onOpenThread={open} />
       ) : null}
 
       {run?.triage ? <TriageSummarySection run={run} /> : null}
@@ -211,6 +220,66 @@ export function FactoryDecisionDrawer(props: {
     setNavigationError("");
     void props.openThread(reference).catch(() => setNavigationError("Could not open the evidence thread."));
   }
+}
+
+function LocalThreadsSection(props: {
+  localState: FactoryLocalPullRequestState;
+  onOpenThread: (reference: string) => void;
+}) {
+  const { localState } = props;
+  if (localState.threads.length === 0 && !localState.managedReview) return null;
+  const reviewLabel = localState.managedReview === "running"
+    ? "Managed review running"
+    : localState.managedReview === "settled"
+      ? "Managed review settled at current head"
+      : localState.managedReview === "open_findings"
+        ? `${localState.openReviewFindings ?? 1} open managed review ${(localState.openReviewFindings ?? 1) === 1 ? "finding" : "findings"}`
+        : undefined;
+
+  return (
+    <section className="factory-drawer-section" aria-label="Linked PwrAgent threads">
+      <div className="factory-timeline-header">
+        <h3>PwrAgent activity</h3>
+        {reviewLabel ? <span className="factory-context">{reviewLabel}</span> : null}
+      </div>
+      {localState.threads.length > 0 ? (
+        <ul className="factory-linked-threads">
+          {localState.threads.map((thread) => {
+            const target = parseThreadUrl(thread.threadRef);
+            const canOpen = Boolean(target?.backend && !target.instanceId && !target.profile);
+            const stateLabel = thread.running
+              ? "Agent running"
+              : thread.settled
+                ? "Settled"
+                : thread.snoozed
+                  ? "Snoozed"
+                  : "Active";
+            const stateTone = thread.running ? "accent" : "neutral";
+            return (
+              <li key={thread.threadRef} className="factory-linked-thread">
+                <div className="factory-linked-thread__info">
+                  <span className="factory-card-pill" data-tone={stateTone}>
+                    {thread.running ? <span className="factory-card-live-dot" aria-hidden="true" /> : null}
+                    {stateLabel}
+                  </span>
+                  <code className="factory-linked-thread__id">{target?.threadId ?? thread.threadRef}</code>
+                </div>
+                {canOpen ? (
+                  <button
+                    className="button button--secondary"
+                    type="button"
+                    onClick={() => props.onOpenThread(thread.threadRef)}
+                  >
+                    Open thread
+                  </button>
+                ) : null}
+              </li>
+            );
+          })}
+        </ul>
+      ) : null}
+    </section>
+  );
 }
 
 function TriageSummarySection({ run }: { run: FactoryRun }) {
