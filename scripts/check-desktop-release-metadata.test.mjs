@@ -141,9 +141,26 @@ test.each(["linux-package", "windows-prepare"].flatMap((job) => [
 });
 
 test.each([
+  { job: "linux-package", separator: "      # Keep these checks together.\n" },
+  { job: "windows-prepare", separator: "\n" },
+])("rejects an extra $job dependency after a YAML comment or blank line", ({ job, separator }) => {
+  const root = fixture();
+  const path = ".github/workflows/release.yml";
+  const workflow = readFileSync(join(root, path), "utf8");
+  const jobBody = workflow.split(`\n  ${job}:\n`)[1].split(/\n  [A-Za-z0-9_-]+:\n/)[0];
+  const gate = "      - outpost-validate\n";
+  replace(root, path, jobBody, jobBody.replace(gate, `${gate}${separator}      - lint\n`));
+  const result = check(root);
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain(`${job} must depend only on outpost-validate`);
+});
+
+test.each([
   ...["linux-package", "windows-prepare", "sign", "windows-sign", "publish-release-assets"]
     .map((job) => ({ job, setting: "if: always()" })),
   { job: "test", setting: "continue-on-error: true" },
+  { job: "windows-sign", setting: '"if": always()' },
+  { job: "test", setting: "'continue-on-error': true" },
 ])("rejects $job with $setting bypassing release failures", ({ job, setting }) => {
   const root = fixture();
   const path = ".github/workflows/release.yml";

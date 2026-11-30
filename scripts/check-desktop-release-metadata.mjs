@@ -4,6 +4,7 @@ import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parse } from "yaml";
 import { releaseMetadata } from "../packages/pwragent/scripts/release.mjs";
 import {
   LINUX_ARCHITECTURES,
@@ -121,15 +122,17 @@ function assertWorkflowJobContainsText(workflow, workflowPath, jobName, expected
   }
 }
 
-function workflowJobDependencies(workflow, workflowPath, jobName) {
-  const jobBody = workflowJobBody(workflow, workflowPath, jobName);
-  const needs = jobBody.match(/^    needs:\n((?:      - [A-Za-z0-9_-]+\n)+)/m);
-  return needs ? needs[1].trimEnd().split("\n").map((line) => line.trim().slice(2)) : [];
+function releaseJobDependencies(jobName) {
+  const needs = releaseJobs[jobName]?.needs;
+  if (typeof needs === "string") {
+    return [needs];
+  }
+  return Array.isArray(needs) ? needs : [];
 }
 
-function assertWorkflowJobNeeds(workflow, workflowPath, jobName, dependency) {
-  if (!workflowJobDependencies(workflow, workflowPath, jobName).includes(dependency)) {
-    fail(`${workflowPath} ${jobName} must depend on ${dependency}`);
+function assertReleaseJobNeeds(jobName, dependency) {
+  if (!releaseJobDependencies(jobName).includes(dependency)) {
+    fail(`.github/workflows/release.yml ${jobName} must depend on ${dependency}`);
   }
 }
 
@@ -245,6 +248,16 @@ const ciWorkflow = readFileSync(ciWorkflowPath, "utf8");
 const releaseScript = readFileSync(releaseScriptPath, "utf8");
 const verifyAsarContents = readFileSync(verifyAsarContentsPath, "utf8");
 const releaseWorkflow = readFileSync(releaseWorkflowPath, "utf8");
+let releaseJobs;
+try {
+  releaseJobs = parse(releaseWorkflow)?.jobs;
+  if (!releaseJobs || typeof releaseJobs !== "object" || Array.isArray(releaseJobs)) {
+    throw new Error("expected a jobs mapping");
+  }
+} catch (error) {
+  fail(`.github/workflows/release.yml ${error.message}`);
+  process.exit();
+}
 const previewBuildWorkflow = readFileSync(previewBuildWorkflowPath, "utf8");
 const selectXcodeForActool = readFileSync(selectXcodeForActoolPath, "utf8");
 const trustedSigningSetup = readFileSync(trustedSigningSetupPath, "utf8");
@@ -499,7 +512,7 @@ for (const [jobName, firstNodeStep] of [
   );
 }
 for (const jobName of ["lint", "test", "prepare"]) {
-  assertWorkflowJobNeeds(releaseWorkflow, ".github/workflows/release.yml", jobName, "install-deps");
+  assertReleaseJobNeeds(jobName, "install-deps");
 }
 for (const [jobName, dependency] of [
   ["install-deps", "outpost-validate"],
@@ -511,7 +524,7 @@ for (const [jobName, dependency] of [
   ["release-complete", "release-preflight"],
   ["release-complete", "publish-release-notes"],
 ]) {
-  assertWorkflowJobNeeds(releaseWorkflow, ".github/workflows/release.yml", jobName, dependency);
+  assertReleaseJobNeeds(jobName, dependency);
 }
 for (const expected of ["environment: npm-pwragent", "id-token: write", "packages/pwragent/scripts/publish.mjs"]) {
   assertWorkflowJobContainsText(releaseWorkflow, ".github/workflows/release.yml", "outpost-publish", expected);
@@ -529,7 +542,7 @@ for (const expected of ["github.run_attempt > 1", "name: outpost-publication-att
 
 // Start unsigned Linux and Windows work as soon as Outpost validation passes.
 for (const jobName of ["linux-package", "windows-prepare"]) {
-  const dependencies = workflowJobDependencies(releaseWorkflow, ".github/workflows/release.yml", jobName);
+  const dependencies = releaseJobDependencies(jobName);
   if (!sameValues(dependencies, ["outpost-validate"])) {
     fail(`.github/workflows/release.yml ${jobName} must depend only on outpost-validate`);
   }
@@ -538,7 +551,7 @@ for (const jobName of ["linux-package", "windows-prepare"]) {
 // Both signers and the asset publisher require every validation lane directly.
 for (const jobName of ["sign", "windows-sign", "publish-release-assets"]) {
   for (const dependency of ["outpost-validate", "lint", "test"]) {
-    assertWorkflowJobNeeds(releaseWorkflow, ".github/workflows/release.yml", jobName, dependency);
+    assertReleaseJobNeeds(jobName, dependency);
   }
 }
 for (const [jobName, dependency] of [
@@ -546,15 +559,17 @@ for (const [jobName, dependency] of [
   ["windows-sign", "prepare"],
   ["windows-sign", "windows-prepare"],
 ]) {
-  assertWorkflowJobNeeds(releaseWorkflow, ".github/workflows/release.yml", jobName, dependency);
+  assertReleaseJobNeeds(jobName, dependency);
 }
 for (const jobName of [
   "release-preflight", "outpost-validate", "install-deps", "lint", "test", "prepare",
   "linux-package", "windows-prepare", "sign", "assemble-macos", "windows-sign",
   "publish-release-assets", "publish-release-notes",
 ]) {
-  const jobBody = workflowJobBody(releaseWorkflow, ".github/workflows/release.yml", jobName);
-  if (/^    (?:if|continue-on-error):/m.test(jobBody)) {
+  const job = releaseJobs[jobName];
+  if (!job || typeof job !== "object" || Array.isArray(job)) {
+    fail(`.github/workflows/release.yml must contain a ${jobName} job mapping`);
+  } else if (Object.hasOwn(job, "if") || Object.hasOwn(job, "continue-on-error")) {
     fail(`.github/workflows/release.yml ${jobName} must use the default job success condition and failure handling`);
   }
 }
@@ -767,7 +782,7 @@ for (const expected of [
   );
 }
 for (const dependency of ["linux-package", "assemble-macos", "windows-sign"]) {
-  assertWorkflowJobNeeds(releaseWorkflow, ".github/workflows/release.yml", "publish-release-assets", dependency);
+  assertReleaseJobNeeds("publish-release-assets", dependency);
 }
 for (const [first, second] of [
   ["Download Linux package artifacts", "node apps/desktop/scripts/linux-release-artifacts.mjs"],
