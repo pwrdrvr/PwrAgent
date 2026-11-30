@@ -358,7 +358,7 @@ export class ClaudeTurnReasoningTracker {
           content: [],
         };
       } else {
-        const thinking = typeof block.thinking === "string"
+        const thinking = typeof block.thinking === "string" && /\S/.test(block.thinking)
           ? block.thinking
           : (slot.entry.content[0] ?? "");
         slot.kind = "thinking";

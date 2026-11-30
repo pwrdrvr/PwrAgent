@@ -566,4 +566,40 @@ describe("Claude Code reasoning projection properties", () => {
     expect(measurements[1]!.deltaBytes / measurements[0]!.deltaBytes).toBeCloseTo(2, 2);
     expect(measurements[2]!.deltaBytes / measurements[1]!.deltaBytes).toBeCloseTo(2, 2);
   });
+
+  it("preserves streamed thinking text when an empty assistant thinking block arrives before content_block_stop", () => {
+    const entries = new Map<string, AppServerThreadEntry>();
+    let now = 1_000;
+    const tracker = new ClaudeTurnReasoningTracker("thread-1", "turn-1", entries, () => {
+      now += 50;
+      return now;
+    });
+    const notifications: AppServerNotification[] = [];
+    const persisted: AppServerThreadReasoningEntry[] = [];
+    const apply = (mutation: ClaudeReasoningMutation) => {
+      notifications.push(...mutation.notifications);
+      persisted.push(...mutation.persisted);
+    };
+
+    apply(tracker.onMessageStart("msg_early"));
+    apply(tracker.onContentBlockStart("msg_early", 0, { type: "thinking", thinking: "" }));
+    apply(tracker.onThinkingDelta("msg_early", 0, "Streamed thought before early assistant frame."));
+    // Early assistant frame with empty/whitespace thinking arrives before content_block_stop.
+    apply(tracker.onAssistantBlock("msg_early", { type: "thinking", thinking: "   ", signature: "sig" }));
+    apply(tracker.onContentBlockStop(0));
+
+    // Also verify truly empty stream + early empty assistant block still drops cleanly in both live and replay.
+    apply(tracker.onContentBlockStart("msg_early", 1, { type: "thinking", thinking: "" }));
+    apply(tracker.onAssistantBlock("msg_early", { type: "thinking", thinking: "", signature: "sig2" }));
+    apply(tracker.onContentBlockStop(1));
+
+    const live = reduceLiveReasoningNotifications(notifications, "turn-1");
+    expect(live.map((entry) => [entry.id, entry.content])).toEqual([
+      ["reasoning:msg_early:0", ["Streamed thought before early assistant frame."]],
+    ]);
+    expect(persisted.map((entry) => [entry.id, entry.content])).toEqual([
+      ["reasoning:msg_early:0", ["Streamed thought before early assistant frame."]],
+    ]);
+    expect([...entries.values()].map((entry) => entry.id)).toEqual(["reasoning:msg_early:0"]);
+  });
 });

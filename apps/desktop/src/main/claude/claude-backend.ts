@@ -12,6 +12,7 @@ import type {
   SDKResultMessage, SDKUserMessage, SlashCommand, UserPromptSubmitHookInput,
 } from "@anthropic-ai/claude-agent-sdk";
 import { loadClaudeAgentSdk } from "./claude-sdk";
+import { hasInlineReasoningBodyText } from "@pwragent/shared/codex-protocol-items";
 import { isClaudeAuthenticationFailure } from "@pwragent/shared/claude-authentication";
 import { subAgentActivityChanges } from "@pwragent/shared/sub-agent-activity-lines";
 import type {
@@ -455,8 +456,8 @@ type RunningTurn = {
   pendingSteers: Set<string>;
   /** The SDK emits one assistant message per content block, sharing an id. */
   completedMessageText: Map<string, string>;
-  /** Streamed assistant message ids whose text deltas have not yet been persisted. */
-  unsavedStreamedMessageIds: Set<string>;
+  /** Streamed text/reasoning entry ids not yet persisted to disk. */
+  unsavedStreamedIds: Set<string>;
   /** Monotonic first-observed sequence for streamed messages and reasoning entries. */
   entryOrder: Map<string, number>;
   entryOrderSeq: number;
@@ -687,16 +688,18 @@ function claudeTurn(threadId: string, authSequence: number, session?: ClaudeSess
   const entries = new Map<string, AppServerThreadEntry>();
   const entryOrder = new Map<string, number>();
   let entryOrderSeq = 0;
+  const unsavedStreamedIds = new Set<string>();
   const turn: RunningTurn = {
     ended: claudeDeferred(),
     turnId, authSequence, startedAt: Date.now(), entries, savedEntries: new Map(), pendingSteers: new Set(),
-    completedMessageText: new Map(), unsavedStreamedMessageIds: new Set(), entryOrder, entryOrderSeq: 0, streamMessageId: "",
+    completedMessageText: new Map(), unsavedStreamedIds, entryOrder, entryOrderSeq: 0, streamMessageId: "",
     reasoning: new ClaudeTurnReasoningTracker(threadId, turnId, entries, undefined, (id) => {
       if (!entryOrder.has(id)) {
         entryOrderSeq = Math.max(entryOrderSeq, turn.entryOrderSeq) + 1;
         turn.entryOrderSeq = entryOrderSeq;
         entryOrder.set(id, entryOrderSeq);
       }
+      if (!turn.savedEntries.has(id)) unsavedStreamedIds.add(id);
     }),
     pendingReports: new Map(), hasCompletedToolActivity: false, fileDiffs: [],
     artifactCalls: new Map(), codeToolUseIds: new Set(), lastResultSeq: 0,
@@ -1923,17 +1926,25 @@ export class ClaudeBackend {
   /** Save entries of the open turn, and remember what was saved. */
   private async appendTurnEntries(threadId: string, turn: RunningTurn, entries: AppServerThreadEntry[]): Promise<void> {
     let batch = entries;
-    if (entries.length > 0 && turn.unsavedStreamedMessageIds.size > 0) {
-      // Flush any earlier unsaved streamed text messages ahead of later entries
-      // so disk history matches live first-observed order in every interleaving.
+    if (entries.length > 0 && turn.unsavedStreamedIds.size > 0) {
+      // Flush any earlier unsaved streamed text or non-empty reasoning entries
+      // ahead of later entries (e.g. steer user messages or notices) so disk
+      // history matches live first-observed order in every interleaving.
       const incomingIds = new Set(entries.map((entry) => entry.id));
       const maxOrder = Math.max(...entries.map((entry) => turn.entryOrder.get(entry.id) ?? Infinity));
       const preceding: AppServerThreadEntry[] = [];
-      for (const id of turn.unsavedStreamedMessageIds) {
+      for (const id of [...turn.unsavedStreamedIds]) {
         if (incomingIds.has(id)) continue;
+        const entry = turn.entries.get(id);
+        if (!entry) {
+          turn.unsavedStreamedIds.delete(id);
+          continue;
+        }
         if ((turn.entryOrder.get(id) ?? Infinity) < maxOrder) {
-          const entry = turn.entries.get(id);
-          if (entry) preceding.push(entry);
+          // Leave empty/whitespace-only thinking blocks unpersisted so omitted
+          // reasoning never creates a ghost row on disk.
+          if (entry.type === "reasoning" && !hasInlineReasoningBodyText(entry)) continue;
+          preceding.push(entry);
         }
       }
       if (preceding.length > 0) {
@@ -1947,7 +1958,7 @@ export class ClaudeBackend {
     await this.store.append(threadId, batch);
     for (const [id, hash] of hashes) {
       turn.savedEntries.set(id, hash);
-      turn.unsavedStreamedMessageIds.delete(id);
+      turn.unsavedStreamedIds.delete(id);
     }
   }
 
@@ -2129,7 +2140,7 @@ export class ClaudeBackend {
               turn.entryOrderSeq += 1;
               turn.entryOrder.set(messageId, turn.entryOrderSeq);
             }
-            turn.unsavedStreamedMessageIds.add(messageId);
+            if (!turn.savedEntries.has(messageId)) turn.unsavedStreamedIds.add(messageId);
             await this.emit({ method: "item/agentMessage/delta", params: {
               threadId, turnId: turn.turnId, itemId: messageId, delta: event.delta.text,
             } });

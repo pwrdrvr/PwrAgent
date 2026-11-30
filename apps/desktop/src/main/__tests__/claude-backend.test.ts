@@ -5953,4 +5953,97 @@ describe("Claude history turn ends", () => {
     expect(warmReplay.entries.map((entry) => [entry.type, entry.id])).toEqual(expectedOrder);
     expect(coldEntries.map((entry) => [entry.type, entry.id])).toEqual(expectedOrder);
   });
+
+  it("keeps active non-empty thinking ahead of a mid-thinking steerTurn in live, warm, and cold replay while leaving empty thinking unpersisted", async () => {
+    const thinkingActive = Promise.withResolvers<void>();
+    const afterSteer = Promise.withResolvers<void>();
+    const f = await fixture(async function* (_options, prompt) {
+      const input = prompt[Symbol.asyncIterator]();
+      await input.next();
+      yield { type: "system", subtype: "init", session_id: "5a85c1ad-85c1-4930-ae19-50f721ad13dd" } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "message_start", message: { id: "msg_steer" },
+      } } as SDKMessage;
+      // Block 0: non-empty thinking streaming when the steer arrives.
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Pre-steer thought. " },
+      } } as SDKMessage;
+      // Block 1: empty omitted thinking active at the same time must NOT be flushed to disk.
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_start", index: 1, content_block: { type: "thinking", thinking: "" },
+      } } as SDKMessage;
+      thinkingActive.resolve();
+      await afterSteer.promise;
+      const steered = await input.next();
+      const steerUuid = !steered.done ? steered.value.uuid : undefined;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: "Finished." },
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_stop", index: 0,
+      } } as SDKMessage;
+      yield { type: "stream_event", parent_tool_use_id: null, event: {
+        type: "content_block_stop", index: 1,
+      } } as SDKMessage;
+      yield { type: "assistant", parent_tool_use_id: null, message: {
+        id: "msg_steer",
+        content: [
+          { type: "thinking", thinking: "Pre-steer thought. Finished.", signature: "sig" },
+          { type: "thinking", thinking: "", signature: "sig2" },
+          { type: "text", text: "Handled steer." },
+        ],
+      } } as SDKMessage;
+      yield {
+        type: "result", subtype: "success", is_error: false, result: "Handled steer.",
+        ...(steerUuid ? { user_message_uuids: [steerUuid] } : {}),
+      } as SDKMessage;
+    });
+    releaseBeforeBackendClose.push(() => afterSteer.resolve());
+
+    const { threadId } = await f.backend.startThread({ cwd: f.root, executionMode: "default" });
+    const turn = await f.backend.startTurn({ threadId, input: [{ type: "text", text: "Start work" }] });
+    await thinkingActive.promise;
+
+    await f.backend.steerTurn({
+      threadId,
+      expectedTurnId: turn.turnId,
+      input: [{ type: "text", text: "Pivot now" }],
+    });
+    const midTurn = await f.backend.readThread(threadId);
+    const steerEntry = midTurn.entries.find(
+      (entry) => entry.type === "message" && entry.role === "user" && entry.text === "Pivot now",
+    );
+    expect(steerEntry).toBeDefined();
+    // Even mid-turn, the pre-steer reasoning stays ahead of the steer user message.
+    expect(midTurn.entries.map((entry) => entry.id)).toEqual([
+      `user:${turn.turnId}`,
+      "reasoning:msg_steer:0",
+      steerEntry!.id,
+      "reasoning:msg_steer:1",
+    ]);
+
+    afterSteer.resolve();
+    await f.waitForTurn();
+
+    const expectedOrder = [
+      ["message", `user:${turn.turnId}`],
+      ["reasoning", "reasoning:msg_steer:0"],
+      ["message", steerEntry!.id],
+      ["message", "msg_steer"],
+    ];
+    const warmReplay = await f.backend.readThread(threadId);
+    const coldEntries = await new ClaudeSessionStore(f.root).entries(threadId);
+    expect(warmReplay.entries.map((entry) => [entry.type, entry.id])).toEqual(expectedOrder);
+    expect(coldEntries.map((entry) => [entry.type, entry.id])).toEqual(expectedOrder);
+    expect(coldEntries[1]).toMatchObject({
+      type: "reasoning",
+      id: "reasoning:msg_steer:0",
+      status: "completed",
+      content: ["Pre-steer thought. Finished."],
+      turn: { id: turn.turnId, status: "completed" },
+    });
+  });
 });
