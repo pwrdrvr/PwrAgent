@@ -12,7 +12,7 @@ import {
   type FactoryWalkthroughCandidate,
 } from "@pwragent/shared/factory-walkthrough";
 import type {
-  FactoryBranchProjection, FactoryEvidenceSnapshot, FactoryProjectProjection,
+  FactoryBranchProjection, FactoryEvidenceSnapshot, FactoryLocalPullRequestState, FactoryProjectProjection,
   FactoryProjectPullRequest, FactoryPullRequestActivity, FactoryReceiptProjection, FactoryReceiptStatus,
 } from "@pwragent/shared/factory-projection";
 import type { FactoryWorkItem } from "@pwragent/shared/factory-work-item";
@@ -29,6 +29,22 @@ export const FACTORY_LANES: readonly FactoryAutopilotLane[] = ["Needs you", "Age
 export type FactoryLane = FactoryAutopilotLane;
 export type FactoryRevision = NonNullable<FactoryEvidenceSnapshot["revision"]>;
 
+export const FACTORY_PRIMARY_KANBAN_COLUMNS = [
+  "Needs you",
+  "Draft / Building",
+  "Checks & Review",
+  "Ready to land",
+] as const;
+
+export const FACTORY_KANBAN_COLUMNS = [
+  ...FACTORY_PRIMARY_KANBAN_COLUMNS,
+  "Snoozed / Intake",
+] as const;
+
+export type FactoryKanbanColumn = (typeof FACTORY_KANBAN_COLUMNS)[number];
+export type FactoryCardTone = "danger" | "warning" | "accent" | "success" | "info" | "neutral";
+export type FactoryCardStatus = { label: string; tone: FactoryCardTone };
+
 type FactoryStatus = { lane: FactoryLane; reason: string; role?: FactoryRunRole };
 
 export function revisionNotice(state: FactoryEvidenceSnapshot["revisionState"]): string {
@@ -42,30 +58,90 @@ export function revisionNotice(state: FactoryEvidenceSnapshot["revisionState"]):
   }
 }
 
+function openFindingsReason(count?: number): string {
+  if (count && count > 0) {
+    return `${count} open review ${count === 1 ? "finding" : "findings"}`;
+  }
+  return "Open managed review findings";
+}
+
+function isQueuedInMergeQueue(localState?: FactoryLocalPullRequestState): boolean {
+  return localState?.mergeQueueState === "queued"
+    || localState?.mergeQueueState === "group_checks_running"
+    || localState?.mergeQueueState === "merging";
+}
+
+function isMergeQueueBlocked(localState?: FactoryLocalPullRequestState): boolean {
+  return localState?.mergeQueueState === "unmergeable" || localState?.mergeQueueState === "removed";
+}
+
 export function prStatus(pr: FactoryProjectPullRequest, evidence?: FactoryEvidenceSnapshot): FactoryStatus {
   if (!pr.firstParty) return { lane: "Waiting", reason: "Head is outside the selected repository" };
   if (pr.lifecycle !== "open") return { lane: "Waiting", reason: pr.lifecycle === "merged" ? "Merged on GitHub" : "Closed on GitHub" };
-  if (pr.draft) return { lane: "Waiting", reason: "Draft pull request" };
-  if (!evidence) return activityStatus(pr.activity);
+  if (pr.draft) {
+    if (pr.localState?.agentRunning) {
+      return {
+        lane: "Agents working",
+        reason: pr.localState.managedReview === "running" ? "Managed review running on draft" : "Agent thread running on draft",
+      };
+    }
+    return { lane: "Waiting", reason: "Draft pull request" };
+  }
+  if (!evidence) return activityStatus(pr.activity, pr.localState);
   if (evidence.ci === "conflict" || evidence.review === "conflict") return { lane: "Needs you", reason: "Evidence conflicts" };
   if (evidence.ci === "failed") return { lane: "Needs you", reason: "Checks failed" };
   if (evidence.review === "blocked") return { lane: "Needs you", reason: "Review reported blockers" };
   if (evidence.revisionState !== "current") return { lane: "Needs you", reason: revisionNotice(evidence.revisionState) };
   if (evidence.review === "stale_head") return { lane: "Needs you", reason: "Review refers to an earlier head" };
+  if (pr.localState?.mergeable === "conflicting") return { lane: "Needs you", reason: "Merge conflicts with base branch" };
+  if (isMergeQueueBlocked(pr.localState)) return { lane: "Needs you", reason: "Removed from merge queue" };
+  if (pr.localState?.managedReview === "open_findings") {
+    return { lane: "Needs you", reason: openFindingsReason(pr.localState.openReviewFindings) };
+  }
+  if (pr.localState?.agentRunning) {
+    return {
+      lane: "Agents working",
+      reason: pr.localState.managedReview === "running" ? "Managed review running" : "Agent thread running",
+    };
+  }
   if (evidence.ci === "pending") return { lane: "Agents working", reason: "Checks in progress" };
+  if (isQueuedInMergeQueue(pr.localState)) return { lane: "Waiting", reason: "Queued in GitHub merge queue" };
   return { lane: "Waiting", reason: "Landing evidence incomplete" };
 }
 
 /**
- * An unopened row's lane, from what GitHub reported with the list. A failure
- * or a change request needs the operator. Nothing here is clearance, so a row
- * never reaches clearance on these signals.
+ * An unopened row's lane, from what GitHub reported with the list plus local
+ * PwrAgent thread and cached PR status state. A failure, conflict, or change
+ * request needs the operator. Nothing here is clearance, so a row never reaches
+ * clearance on these signals.
  */
-function activityStatus(activity?: FactoryPullRequestActivity): FactoryStatus {
+function activityStatus(
+  activity?: FactoryPullRequestActivity,
+  localState?: FactoryLocalPullRequestState,
+): FactoryStatus {
   if (activity?.checks === "failed") return { lane: "Needs you", reason: "Checks failed on GitHub" };
+  if (localState?.mergeable === "conflicting") return { lane: "Needs you", reason: "Merge conflicts with base branch" };
+  if (isMergeQueueBlocked(localState)) return { lane: "Needs you", reason: "Removed from merge queue" };
   if (activity?.review === "changes_requested") return { lane: "Needs you", reason: "Changes requested on GitHub" };
+  if (localState?.managedReview === "open_findings") {
+    return { lane: "Needs you", reason: openFindingsReason(localState.openReviewFindings) };
+  }
+  if (localState?.agentRunning) {
+    return {
+      lane: "Agents working",
+      reason: localState.managedReview === "running" ? "Managed review running" : "Agent thread running",
+    };
+  }
   if (activity?.checks === "pending") return { lane: "Agents working", reason: "Checks in progress" };
-  if (activity?.checks === "passed") return { lane: "Waiting", reason: "Checks passed on GitHub. Open to read clearance" };
+  if (isQueuedInMergeQueue(localState)) return { lane: "Waiting", reason: "Queued in GitHub merge queue" };
+  if (activity?.checks === "passed") {
+    if (localState?.managedReview === "settled") return { lane: "Waiting", reason: "Checks passed · Managed review settled" };
+    if (activity.review === "approved") return { lane: "Waiting", reason: "Checks passed · Approved on GitHub" };
+    if (localState?.mergeable === "mergeable" && activity.review === undefined) {
+      return { lane: "Waiting", reason: "Checks passed · Mergeable" };
+    }
+    return { lane: "Waiting", reason: "Checks passed on GitHub. Open to read clearance" };
+  }
   return { lane: "Waiting", reason: "Open to read evidence" };
 }
 
@@ -396,7 +472,17 @@ export function factoryTrack(row: FactoryRow): FactoryTrack {
         ? "blocked"
         : "waiting";
 
-  let land: FactoryStageState = "waiting";
+  if (review === "waiting") {
+    if (pr.localState?.managedReview === "open_findings") review = "blocked";
+    else if (pr.localState?.managedReview === "settled") review = "done";
+    else if (pr.localState?.managedReview === "running") review = "active";
+  }
+
+  let land: FactoryStageState = pr.localState?.mergeable === "conflicting" || isMergeQueueBlocked(pr.localState)
+    ? "blocked"
+    : isQueuedInMergeQueue(pr.localState)
+      ? "active"
+      : "waiting";
 
   if (run) {
     if (review === "waiting" && run.review.settled && run.review.lastReviewedHeadOid === pr.revision?.headOid) {
@@ -501,3 +587,190 @@ function activityChecks(activity?: FactoryPullRequestActivity): FactoryStageStat
 export const STAGE_STATE: Record<FactoryStageState, string> = {
   done: "done", active: "in progress", blocked: "needs you", waiting: "not started",
 };
+
+function prChecksPassed(row: FactoryRow): boolean {
+  if (row.evidence) {
+    return row.evidence.revisionState === "current"
+      && (row.evidence.ci === "passed"
+        || (row.evidence.ci === "inconclusive" && rollupPassedAtHead(row.pr, row.evidence)));
+  }
+  return row.pr?.activity?.checks === "passed";
+}
+
+function prReviewReadyToLand(row: FactoryRow): boolean {
+  const { pr, run, evidence } = row;
+  if (!pr) return false;
+  if (pr.localState?.mergeable === "conflicting" || isMergeQueueBlocked(pr.localState)) return false;
+  if (pr.activity?.review === "changes_requested") return false;
+  if (pr.localState?.managedReview === "open_findings") return false;
+  const reviewDismissedInEvidence = Boolean(
+    evidence && evidence.review === "absent" && evidence.reviewCoverage === "complete",
+  );
+  if (!reviewDismissedInEvidence && pr.activity?.review === "approved") return true;
+  if (pr.localState?.managedReview === "settled") return true;
+  if (run?.review.settled && (!pr.revision?.headOid || run.review.lastReviewedHeadOid === pr.revision.headOid)) {
+    return true;
+  }
+  return pr.activity?.review === undefined && pr.localState?.mergeable === "mergeable";
+}
+
+/**
+ * Deterministic Kanban column assignment for every Factory row.
+ * Progression left to right:
+ *   Needs you -> Draft / Building -> Checks & Review -> Ready to land
+ * with Snoozed / Intake tucked into a collapsible muted shelf.
+ *
+ * Guarantees:
+ * - Every row lands in exactly one column in FACTORY_KANBAN_COLUMNS.
+ * - Reverted PRs always surface in Needs you.
+ * - Green ready-to-land PRs never collapse with drafts.
+ * - Snoozed PRs (without an active turn or active Autopilot run) and untriaged Intake stay out of the main path.
+ */
+export function factoryKanbanColumn(row: FactoryRow): FactoryKanbanColumn {
+  const { pr, branch, run } = row;
+  if (run?.blockerKind === "reverted" || Boolean(run?.postMerge?.revertCommitOid)) {
+    return "Needs you";
+  }
+  if (pr?.localState?.snoozed && !pr.localState.agentRunning && run?.status !== "active") {
+    return "Snoozed / Intake";
+  }
+  if (row.lane === "Intake") {
+    return "Snoozed / Intake";
+  }
+  if (row.lane === "Needs you") {
+    return "Needs you";
+  }
+  if (pr && (!pr.firstParty || pr.lifecycle === "closed")) {
+    return "Snoozed / Intake";
+  }
+  if (pr?.lifecycle === "merged") {
+    return "Ready to land";
+  }
+  if (pr?.draft) {
+    return "Draft / Building";
+  }
+  if (branch && !pr) {
+    return "Draft / Building";
+  }
+  if (!pr && run) {
+    if (run.status === "cancelled") return "Snoozed / Intake";
+    if (run.stage === "spec" || run.stage === "build") return "Draft / Building";
+    if (run.stage === "land" || run.status === "completed") return "Ready to land";
+    return "Checks & Review";
+  }
+  if (run?.status === "active") {
+    if (run.activeRole === "Builder" || run.activeRole === "Steward" || run.activeRole === "Spec") {
+      return "Draft / Building";
+    }
+    if (run.activeRole === "Land") {
+      return "Ready to land";
+    }
+    return "Checks & Review";
+  }
+  if (pr?.localState?.agentRunning) {
+    return pr.localState.threads.some((thread) => thread.running)
+      ? "Draft / Building"
+      : "Checks & Review";
+  }
+  if (run?.queuedInMergeQueue || isQueuedInMergeQueue(pr?.localState)) {
+    return "Ready to land";
+  }
+  const pausedOrTakenOver = run?.status === "paused" || run?.status === "taken_over";
+  const seatsPending = Boolean(run?.seats && !run.seats.satisfied);
+  if (!pausedOrTakenOver && !seatsPending && prChecksPassed(row) && prReviewReadyToLand(row)) {
+    return "Ready to land";
+  }
+  return "Checks & Review";
+}
+
+export function partitionKanbanRows(rows: readonly FactoryRow[]): Record<FactoryKanbanColumn, FactoryRow[]> {
+  const columns: Record<FactoryKanbanColumn, FactoryRow[]> = {
+    "Needs you": [],
+    "Draft / Building": [],
+    "Checks & Review": [],
+    "Ready to land": [],
+    "Snoozed / Intake": [],
+  };
+  for (const row of rows) {
+    columns[factoryKanbanColumn(row)].push(row);
+  }
+  return columns;
+}
+
+/** Compact live status pill for Kanban cards. */
+export function factoryCardStatus(row: FactoryRow): FactoryCardStatus {
+  const { pr, evidence, run, branch } = row;
+  if (run?.blockerKind === "reverted" || Boolean(run?.postMerge?.revertCommitOid)) {
+    return { label: "Reverted", tone: "danger" };
+  }
+  if (pr?.localState?.snoozed && !pr.localState.agentRunning && run?.status !== "active") {
+    return { label: "Snoozed", tone: "neutral" };
+  }
+  if (row.lane === "Intake") {
+    return { label: "Intake", tone: "neutral" };
+  }
+  if (row.lane === "Needs you") {
+    if (
+      evidence?.ci === "failed"
+      || evidence?.ci === "conflict"
+      || (!evidence && pr?.activity?.checks === "failed")
+      || run?.blockerKind === "checks_failed"
+      || run?.blockerKind === "verifier_failed"
+    ) {
+      return { label: "CI failed", tone: "danger" };
+    }
+    if (evidence?.review === "blocked") {
+      return { label: "Changes requested", tone: "warning" };
+    }
+    if (pr?.localState?.mergeable === "conflicting") {
+      return { label: "Conflicts", tone: "danger" };
+    }
+    if (isMergeQueueBlocked(pr?.localState)) {
+      return { label: "Queue failed", tone: "danger" };
+    }
+    if (!evidence && pr?.activity?.review === "changes_requested") {
+      return { label: "Changes requested", tone: "warning" };
+    }
+    if (pr?.localState?.managedReview === "open_findings") {
+      const count = pr.localState.openReviewFindings;
+      return { label: count ? `${count} review ${count === 1 ? "finding" : "findings"}` : "Review findings", tone: "warning" };
+    }
+    if (run?.blockerKind === "spec_approval") return { label: "Spec approval", tone: "warning" };
+    if (run?.blockerKind === "seats_needed") return { label: "Needs approval", tone: "warning" };
+    return { label: "Needs you", tone: "warning" };
+  }
+  if (pr?.draft) {
+    if (pr.localState?.agentRunning) return { label: "Draft · Agent running", tone: "accent" };
+    return { label: "Draft", tone: "neutral" };
+  }
+  if (pr?.lifecycle === "merged") return { label: "Merged", tone: "success" };
+  if (pr?.lifecycle === "closed") return { label: "Closed", tone: "neutral" };
+  if (pr && !pr.firstParty) return { label: "External PR", tone: "neutral" };
+  if (pr?.localState?.agentRunning) {
+    return pr.localState.threads.some((thread) => thread.running)
+      ? { label: "Agent running", tone: "accent" }
+      : { label: "Review running", tone: "accent" };
+  }
+  if (run?.status === "active") {
+    return { label: run.activeRole ? `${run.activeRole} running` : "Agent running", tone: "accent" };
+  }
+  if (run?.queuedInMergeQueue || isQueuedInMergeQueue(pr?.localState)) {
+    return { label: "In merge queue", tone: "success" };
+  }
+  if (run?.status === "paused") return { label: "Paused", tone: "neutral" };
+  if (run?.status === "taken_over") return { label: "Taken over", tone: "neutral" };
+  if (run?.seats && !run.seats.satisfied) return { label: "Needs approval", tone: "warning" };
+  if (prChecksPassed(row)) {
+    if (prReviewReadyToLand(row)) {
+      if (pr?.localState?.mergeable === "mergeable") return { label: "Mergeable", tone: "success" };
+      if (pr?.localState?.managedReview === "settled") return { label: "Review settled", tone: "success" };
+      if (pr?.activity?.review === "approved") return { label: "Approved", tone: "success" };
+    }
+    return { label: "Checks passed", tone: "success" };
+  }
+  if (evidence?.ci === "pending" || (!evidence && pr?.activity?.checks === "pending")) {
+    return { label: "Checks running", tone: "info" };
+  }
+  if (branch && !pr) return { label: "Local branch", tone: "neutral" };
+  return { label: "Awaiting checks", tone: "neutral" };
+}

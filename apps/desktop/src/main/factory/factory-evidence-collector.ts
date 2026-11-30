@@ -4,8 +4,8 @@ import { buildPullRequestStatusKey, type PrSummary } from "@pwragent/shared/cont
 import type { ThreadReview } from "@pwragent/shared/contracts/thread-reviews";
 import {
   FACTORY_PROJECT_PAGE_LIMIT,
-  type FactoryBranchSelection, type FactoryChangeSummary, type FactoryEvidenceSnapshot, type FactoryProjectProjection,
-  type FactoryProjectPullRequest, type FactoryProjectReadRequest, type FactoryPullRequestActivity,
+  type FactoryBranchSelection, type FactoryChangeSummary, type FactoryEvidenceSnapshot, type FactoryLocalPullRequestState,
+  type FactoryProjectProjection, type FactoryProjectPullRequest, type FactoryProjectReadRequest, type FactoryPullRequestActivity,
   type FactoryReceiptProjection, type FactoryReceiptStatus,
 } from "@pwragent/shared/factory-projection";
 import { parseFactoryWorkItem, type FactoryWorkItem } from "@pwragent/shared/factory-work-item";
@@ -65,7 +65,14 @@ const SELECTION_QUERY = PROJECT_QUERY.replace(
 
 type RecordValue = Record<string, unknown>;
 type ProjectResolver = (key: string) => Promise<{ path: string; origin?: GitHubRepoRef } | undefined>;
-type CachedStatus = { pr: Pick<PrSummary, "headSha" | "baseSha" | "checkState" | "lifecycleState" | "reviewState" | "title" | "checksAllSkipped" | "createdAt">; fetchedAt: number };
+type CachedStatus = {
+  pr: Pick<
+    PrSummary,
+    "headSha" | "baseSha" | "checkState" | "lifecycleState" | "reviewState" | "title" | "checksAllSkipped" | "createdAt"
+    | "mergeState" | "mergeQueue" | "checksStillRunning"
+  >;
+  fetchedAt: number;
+};
 
 interface FactoryEvidencePorts {
   resolveProject: ProjectResolver;
@@ -73,6 +80,11 @@ interface FactoryEvidencePorts {
   github: ForgeCiClient["requestGithub"];
   cachedStatuses: (keys: readonly string[]) => ReadonlyMap<string, CachedStatus | undefined>
     | Promise<ReadonlyMap<string, CachedStatus | undefined>>;
+  readLocalPrStates?: (
+    repository: { host: "github.com"; owner: string; name: string },
+    pullRequests: readonly { number: number; headOid?: string }[],
+    now: number,
+  ) => ReadonlyMap<number, FactoryLocalPullRequestState> | Promise<ReadonlyMap<number, FactoryLocalPullRequestState>>;
   readReview: (id: string) => ThreadReview | undefined;
   now?: () => number;
 }
@@ -506,6 +518,19 @@ const OWNER_CHECKS = {
   passing: "passed", failing: "failed", pending: "pending", unknown: undefined,
 } as const;
 
+const MERGE_QUEUE_STATES = new Set<NonNullable<FactoryLocalPullRequestState["mergeQueueState"]>>([
+  "queued", "group_checks_running", "merging", "unmergeable", "removed",
+]);
+
+function cachedMergeQueueState(
+  status: CachedStatus | undefined,
+): FactoryLocalPullRequestState["mergeQueueState"] | undefined {
+  const state = status?.pr.mergeQueue?.state;
+  return state && MERGE_QUEUE_STATES.has(state as NonNullable<FactoryLocalPullRequestState["mergeQueueState"]>)
+    ? state as NonNullable<FactoryLocalPullRequestState["mergeQueueState"]>
+    : undefined;
+}
+
 function canonicalizeRow({ pr, head }: InventoryRow, status: CachedStatus | undefined): FactoryProjectPullRequest {
   if (!status) return pr;
   const observed = status.pr;
@@ -525,6 +550,24 @@ function canonicalizeRow({ pr, head }: InventoryRow, status: CachedStatus | unde
     lifecycle: observed.lifecycleState ?? pr.lifecycle,
     draft: observed.reviewState ? observed.reviewState === "draft" : pr.draft,
     activity: { ...activity, checks, ...(headMoved ? { size: undefined, review: undefined } : {}) },
+  };
+}
+
+function cachedMergeabilityForPr(
+  pr: FactoryProjectPullRequest,
+  effectiveHead: string | undefined,
+  enrichment: CachedStatus | undefined,
+): Pick<FactoryLocalPullRequestState, "mergeable" | "mergeQueueState"> | undefined {
+  if (!enrichment || pr.lifecycle !== "open") return undefined;
+  if (enrichment.pr.lifecycleState && enrichment.pr.lifecycleState !== "open") return undefined;
+  const enrichmentHead = oid(enrichment.pr.headSha);
+  if (!effectiveHead || !enrichmentHead || enrichmentHead !== effectiveHead) return undefined;
+  const mergeable = enrichment.pr.mergeState;
+  const mergeQueueState = cachedMergeQueueState(enrichment);
+  if (!mergeable && !mergeQueueState) return undefined;
+  return {
+    ...(mergeable ? { mergeable } : {}),
+    ...(mergeQueueState ? { mergeQueueState } : {}),
   };
 }
 
@@ -608,17 +651,41 @@ export async function collectFactoryProject(value: unknown, ports: FactoryEviden
   const statusFor = (number: number) => canonical.get(statusKey(repository, number));
   const terminalPullRequestNumbers: number[] = [];
   const page = rows.slice(0, limit);
-  const pullRequests = page.map((row) => {
+  const openEntries = page.map((row) => {
     const number = row.pr.number;
-    const status = registryStatus(inventory, row, inventory.sampledAt, statusFor(number));
+    const scoped = scopedStatus(inventory, row, statusFor(number));
+    const status = currentStatus(scoped, inventory.sampledAt);
     const pr = canonicalizeRow(row, status);
+    const effectiveHead = pr.revision?.headOid ?? oid(status?.pr.headSha) ?? row.head;
     const cached = entry.details.get(number);
     if (cached && status && status.fetchedAt > cached.sampledAt) {
       invalidateChecks(cached, oid(status.pr.headSha), pr.activity?.checks);
     }
     if (pr.lifecycle !== "open") terminalPullRequestNumbers.push(number);
-    return pr;
-  }).filter((pr) => pr.lifecycle === "open");
+    return { pr, effectiveHead, enrichment: status ?? scoped };
+  }).filter(({ pr }) => pr.lifecycle === "open");
+  const localStates = ports.readLocalPrStates
+    ? await ports.readLocalPrStates(
+      repository,
+      openEntries.map(({ pr, effectiveHead }) => ({ number: pr.number, headOid: effectiveHead })),
+      now(),
+    )
+    : undefined;
+  const pullRequests = openEntries.map(({ pr, effectiveHead, enrichment }) => {
+    const threadState = localStates?.get(pr.number);
+    const cachedMerge = cachedMergeabilityForPr(pr, effectiveHead, enrichment);
+    if (!threadState && !cachedMerge) return pr;
+    const localState: FactoryLocalPullRequestState = threadState
+      ? { ...threadState, ...cachedMerge }
+      : {
+        threads: [],
+        agentRunning: false,
+        snoozed: false,
+        settled: false,
+        ...cachedMerge,
+      };
+    return { ...pr, localState };
+  });
   const listedNumbers = new Set(page.map(({ pr }) => pr.number));
   for (const [number, cached] of entry.details) {
     const row = cached.value?.row;

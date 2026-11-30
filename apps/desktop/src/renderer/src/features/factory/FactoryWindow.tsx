@@ -26,6 +26,7 @@ import { FactoryObservationTime } from "./FactoryObservationTime";
 import { FactoryPolicyPanel } from "./FactoryPolicyPanel";
 import { FactoryWalkthroughPanel } from "./FactoryWalkthroughPanel";
 import { FactoryBranchForm, FactoryProjectBar, type AddProjectState } from "./FactoryProjectForm";
+import { FactoryKanbanView } from "./FactoryKanbanView";
 import { FactoryTrackView } from "./FactoryTrackView";
 import { readFactoryRecents, recordFactoryRecent } from "./factory-recents";
 import {
@@ -36,6 +37,11 @@ import {
   type FactoryLane,
   type FactoryRow,
 } from "./factory-board";
+import {
+  readFactoryViewPreferences,
+  writeFactoryViewPreferences,
+  type FactoryViewMode,
+} from "./factory-view-preferences";
 import { useFactoryReads } from "./useFactoryReads";
 import "./factory.css";
 
@@ -234,6 +240,7 @@ function FactoryBoard(props: {
       .map(([key]) => props.projects.find((project) => project.key === key && project.origin))
       .find(Boolean)?.key);
   const [filter, setFilter] = useState<Filter>("All");
+  const [viewMode, setViewMode] = useState<FactoryViewMode>(() => readFactoryViewPreferences().viewMode);
   const [autopilotSnapshot, setAutopilotSnapshot] = useState<FactoryAutopilotProjectSnapshot>();
   const [autopilotBusy, setAutopilotBusy] = useState(false);
   const [autopilotError, setAutopilotError] = useState<string>();
@@ -475,8 +482,30 @@ function FactoryBoard(props: {
   return (
     <div className="factory-screen" data-drawer={open}>
       <header className="factory-heading">
-        <div>
-          <h1>Factory board</h1>
+        <div className="factory-heading-main">
+          <div className="factory-heading-row">
+            <h1>Factory board</h1>
+            {!props.showPolicy ? (
+              <div className="factory-view-switch" role="group" aria-label="Board view">
+                <button
+                  type="button"
+                  className="factory-view-switch__button"
+                  aria-pressed={viewMode === "kanban"}
+                  onClick={() => updateViewMode("kanban")}
+                >
+                  Kanban
+                </button>
+                <button
+                  type="button"
+                  className="factory-view-switch__button"
+                  aria-pressed={viewMode === "list"}
+                  onClick={() => updateViewMode("list")}
+                >
+                  List
+                </button>
+              </div>
+            ) : null}
+          </div>
           <FactoryProjectBar projects={props.projects} selected={project} recents={recents} busy={pending}
             confirmed={board?.scope.projectKey === projectKey ? board?.repository : undefined}
             online={online}
@@ -674,19 +703,36 @@ function FactoryBoard(props: {
         </div>
       ) : (
         <div className="factory-workspace">
-          <section className="factory-queue" aria-label="Outcomes" tabIndex={-1} ref={queueRef} onKeyDown={moveRowFocus}>
+          <section
+            className="factory-queue"
+            data-view={viewMode}
+            aria-label="Outcomes"
+            tabIndex={-1}
+            ref={queueRef}
+            onKeyDown={(event) => moveRowFocus(event, viewMode)}
+          >
             {board?.inventory?.truncated ? <p className="factory-queue-note">Showing the newest {board.inventory.pullRequests.length} open pull requests.</p> : null}
             {board?.branch && !board.inventory ? <p className="factory-queue-note">Local evidence · pull requests have yet to be read.</p> : null}
             {board && !rows.length ? (
               <div className="factory-empty">
                 <h2>No open pull requests</h2>
                 <p>Open a pull request on {board.repository.owner}/{board.repository.name} and refresh, or read a local branch.</p>
-                <dl className="factory-teach">
-                  <div><dt>Needs you</dt><dd>Decisions, failed checks, requested changes and approval gates</dd></div>
-                  <div><dt>Agents working</dt><dd>Active builders, verifiers, reviewers and running checks</dd></div>
-                  <div><dt>Waiting</dt><dd>Queued for clearance, paused runs, drafts and merge queue</dd></div>
-                  <div><dt>Intake</dt><dd>Issues and alerts waiting for triage</dd></div>
-                </dl>
+                {viewMode === "kanban" ? (
+                  <dl className="factory-teach">
+                    <div><dt>Needs you</dt><dd>Failed checks, merge conflicts, requested changes, and approval gates</dd></div>
+                    <div><dt>Draft / Building</dt><dd>Draft PRs, local branches, and active agent threads working</dd></div>
+                    <div><dt>Checks &amp; Review</dt><dd>Non-draft PRs with checks running or awaiting review clearance</dd></div>
+                    <div><dt>Ready to land</dt><dd>Green checks with settled or approved review, mergeable or queued</dd></div>
+                    <div><dt>Snoozed / Intake</dt><dd>Snoozed threads and untriaged intake items kept out of the main path</dd></div>
+                  </dl>
+                ) : (
+                  <dl className="factory-teach">
+                    <div><dt>Needs you</dt><dd>Decisions, failed checks, requested changes and approval gates</dd></div>
+                    <div><dt>Agents working</dt><dd>Active builders, verifiers, reviewers and running checks</dd></div>
+                    <div><dt>Waiting</dt><dd>Queued for clearance, paused runs, drafts and merge queue</dd></div>
+                    <div><dt>Intake</dt><dd>Issues and alerts waiting for triage</dd></div>
+                  </dl>
+                )}
               </div>
             ) : rows.length ? (
               <>
@@ -718,21 +764,27 @@ function FactoryBoard(props: {
                     ) : null}
                   </div>
                 ) : null}
-                <div className="factory-filters" role="group" aria-label="Show lanes">
-                  {FILTERS.map((name) => {
-                    const count = name === "All" ? rows.length : rows.filter((row) => row.lane === name).length;
-                    return (
-                      <button key={name} type="button" className="factory-filter" aria-pressed={filter === name}
-                        data-hot={name === "Needs you" && count > 0} onClick={() => setFilter(name)}>
-                        {name} <span className="factory-filter-count">{count}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-                {FACTORY_LANES.filter((lane) => filter === "All" || lane === filter).map((lane) => (
-                  <FactoryLaneView key={lane} lane={lane} rows={rows.filter((row) => row.lane === lane)}
-                    selectedKey={selected?.key} onSelect={select} />
-                ))}
+                {viewMode === "kanban" ? (
+                  <FactoryKanbanView key={projectKey ?? "none"} rows={rows} selectedKey={selected?.key} onSelect={select} />
+                ) : (
+                  <>
+                    <div className="factory-filters" role="group" aria-label="Show lanes">
+                      {FILTERS.map((name) => {
+                        const count = name === "All" ? rows.length : rows.filter((row) => row.lane === name).length;
+                        return (
+                          <button key={name} type="button" className="factory-filter" aria-pressed={filter === name}
+                            data-hot={name === "Needs you" && count > 0} onClick={() => setFilter(name)}>
+                            {name} <span className="factory-filter-count">{count}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                    {FACTORY_LANES.filter((lane) => filter === "All" || lane === filter).map((lane) => (
+                      <FactoryLaneView key={lane} lane={lane} rows={rows.filter((row) => row.lane === lane)}
+                        selectedKey={selected?.key} onSelect={select} />
+                    ))}
+                  </>
+                )}
               </>
             ) : null}
           </section>
@@ -797,6 +849,11 @@ function FactoryBoard(props: {
       opened.current = true;
       void readScope({ projectKey: next.key, repository: next.origin.repository });
     }
+  }
+
+  function updateViewMode(next: FactoryViewMode) {
+    setViewMode(next);
+    writeFactoryViewPreferences({ viewMode: next });
   }
 
   function select(row: FactoryRow) {
@@ -870,13 +927,44 @@ function RowActivity({ row }: { row: FactoryRow }) {
   );
 }
 
-function moveRowFocus(event: KeyboardEvent<HTMLElement>) {
-  if (event.key !== "ArrowUp" && event.key !== "ArrowDown" && event.key !== "Home" && event.key !== "End") return;
+function moveRowFocus(event: KeyboardEvent<HTMLElement>, viewMode: FactoryViewMode) {
+  const isHorizontal = event.key === "ArrowLeft" || event.key === "ArrowRight";
+  const isVertical = event.key === "ArrowUp" || event.key === "ArrowDown";
+  const isEdge = event.key === "Home" || event.key === "End";
+  if (!isVertical && !isEdge && !(viewMode === "kanban" && isHorizontal)) return;
+
   const targets = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("[data-row-key]"));
   const current = targets.findIndex((target) => target === event.target);
   if (current === -1) return;
-  const next = event.key === "Home" ? 0 : event.key === "End" ? targets.length - 1
-    : Math.max(0, Math.min(targets.length - 1, current + (event.key === "ArrowUp" ? -1 : 1)));
+
+  if (isEdge || viewMode === "list") {
+    const next = event.key === "Home" ? 0 : event.key === "End" ? targets.length - 1
+      : Math.max(0, Math.min(targets.length - 1, current + (event.key === "ArrowUp" ? -1 : 1)));
+    event.preventDefault();
+    targets[next]?.focus();
+    return;
+  }
+
+  const currentButton = targets[current]!;
+  const columns = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("[data-kanban-column]"))
+    .map((column) => Array.from(column.querySelectorAll<HTMLButtonElement>("[data-row-key]")))
+    .filter((buttons) => buttons.length > 0);
+  const colIndex = columns.findIndex((buttons) => buttons.includes(currentButton));
+  if (colIndex === -1) return;
+  const colButtons = columns[colIndex]!;
+  const rowIndex = colButtons.indexOf(currentButton);
+
+  if (isVertical) {
+    const nextRow = Math.max(0, Math.min(colButtons.length - 1, rowIndex + (event.key === "ArrowUp" ? -1 : 1)));
+    event.preventDefault();
+    colButtons[nextRow]?.focus();
+    return;
+  }
+
+  const nextColIndex = Math.max(0, Math.min(columns.length - 1, colIndex + (event.key === "ArrowLeft" ? -1 : 1)));
+  if (nextColIndex === colIndex) return;
+  const targetCol = columns[nextColIndex]!;
+  const targetButton = targetCol[Math.min(rowIndex, targetCol.length - 1)];
   event.preventDefault();
-  targets[next]?.focus();
+  targetButton?.focus();
 }

@@ -124,4 +124,230 @@ for (const theme of themes) {
       await app.close();
     }
   });
+
+  test(`Factory Kanban separates live status columns, supports List toggle, and fits narrow windows (${theme})`, async () => {
+    const app = await launchElectronApp({
+      fixturePath, appearance: { theme }, contextRailPinned: false,
+      env: { PWRAGENT_GH_ENABLED: "false", PWRAGENT_GLAB_ENABLED: "false" },
+      preLaunchHook: async (homeRoot) => { await seedFactoryBoard(homeRoot); },
+    });
+    try {
+      const factory = await openFactoryBoard(app);
+      const revision = { headOid: "a".repeat(40), baseOid: "b".repeat(40) };
+      const repository = { host: "github.com", owner: factoryRepositoryOwner, name: factoryRepositoryName, id: "R_kanban" } as const;
+      const now = 1_790_000_000_000;
+      const kanbanPrs: FactoryProjectProjection["pullRequests"] = [
+        {
+          number: 401,
+          title: "Fix queue retry backoff under rate limits",
+          url: `https://github.com/${repository.owner}/${repository.name}/pull/401`,
+          lifecycle: "open", draft: false, firstParty: true, revision,
+          activity: {
+            author: "mira", updatedAt: now - 12 * 60_000,
+            size: { additions: 64, deletions: 18, files: 4 },
+            checks: "failed", review: "review_required",
+          },
+          localState: {
+            threads: [{ threadRef: "pwragent://thread/kanban-401?backend=codex", running: false, snoozed: false, settled: false }],
+            agentRunning: false, snoozed: false, settled: false,
+          },
+        },
+        {
+          number: 402,
+          title: "Resolve schema merge conflict in profile store",
+          url: `https://github.com/${repository.owner}/${repository.name}/pull/402`,
+          lifecycle: "open", draft: false, firstParty: true, revision,
+          activity: {
+            author: "devon", updatedAt: now - 35 * 60_000,
+            size: { additions: 112, deletions: 49, files: 6 },
+            checks: "passed",
+          },
+          localState: {
+            threads: [],
+            agentRunning: false, snoozed: false, settled: false, mergeable: "conflicting",
+          },
+        },
+        {
+          number: 403,
+          title: "Stream sub-agent terminal output to inspector",
+          url: `https://github.com/${repository.owner}/${repository.name}/pull/403`,
+          lifecycle: "open", draft: false, firstParty: true, revision,
+          activity: {
+            author: "alex", updatedAt: now - 4 * 60_000,
+            size: { additions: 215, deletions: 32, files: 8 },
+            checks: "pending",
+          },
+          localState: {
+            threads: [{ threadRef: "pwragent://thread/kanban-403?backend=codex", running: true, snoozed: false, settled: false }],
+            agentRunning: true, snoozed: false, settled: false,
+          },
+        },
+        {
+          number: 404,
+          title: "Draft: keyboard shortcuts for split panes",
+          url: `https://github.com/${repository.owner}/${repository.name}/pull/404`,
+          lifecycle: "open", draft: true, firstParty: true, revision,
+          activity: {
+            author: "sasha", updatedAt: now - 2 * 3_600_000,
+            size: { additions: 91, deletions: 11, files: 3 },
+          },
+        },
+        {
+          number: 405,
+          title: "Cache repository remotes across worktrees",
+          url: `https://github.com/${repository.owner}/${repository.name}/pull/405`,
+          lifecycle: "open", draft: false, firstParty: true, revision,
+          activity: {
+            author: "jordan", updatedAt: now - 8 * 60_000,
+            size: { additions: 48, deletions: 15, files: 3 },
+            checks: "pending", review: "review_required",
+          },
+        },
+        {
+          number: 406,
+          title: "Normalize diff hunk line endings on Windows",
+          url: `https://github.com/${repository.owner}/${repository.name}/pull/406`,
+          lifecycle: "open", draft: false, firstParty: true, revision,
+          activity: {
+            author: "riley", updatedAt: now - 42 * 60_000,
+            size: { additions: 37, deletions: 12, files: 2 },
+            checks: "passed", review: "review_required",
+          },
+        },
+        {
+          number: 407,
+          title: "Add live Kanban column view to Factory window",
+          url: `https://github.com/${repository.owner}/${repository.name}/pull/407`,
+          lifecycle: "open", draft: false, firstParty: true, revision,
+          activity: {
+            author: "casey", updatedAt: now - 15 * 60_000,
+            size: { additions: 318, deletions: 24, files: 9 },
+            checks: "passed", review: "approved",
+          },
+          localState: {
+            threads: [{ threadRef: "pwragent://thread/kanban-407?backend=codex", running: false, snoozed: false, settled: false }],
+            agentRunning: false, snoozed: false, settled: false, managedReview: "settled", mergeable: "mergeable",
+          },
+        },
+        {
+          number: 408,
+          title: "Tighten sidebar badge contrast in light themes",
+          url: `https://github.com/${repository.owner}/${repository.name}/pull/408`,
+          lifecycle: "open", draft: false, firstParty: true, revision,
+          activity: {
+            author: "quinn", updatedAt: now - 22 * 60_000,
+            size: { additions: 28, deletions: 19, files: 2 },
+            checks: "passed",
+          },
+          localState: {
+            threads: [],
+            agentRunning: false, snoozed: false, settled: false, mergeQueueState: "queued",
+          },
+        },
+        {
+          number: 409,
+          title: "Defer legacy telemetry schema migration",
+          url: `https://github.com/${repository.owner}/${repository.name}/pull/409`,
+          lifecycle: "open", draft: false, firstParty: true, revision,
+          activity: {
+            author: "morgan", updatedAt: now - 24 * 3_600_000,
+            size: { additions: 145, deletions: 88, files: 5 },
+            checks: "passed",
+          },
+          localState: {
+            threads: [{ threadRef: "pwragent://thread/kanban-409?backend=codex", running: false, snoozed: true, snoozedUntil: now + 86_400_000, settled: false }],
+            agentRunning: false, snoozed: true, snoozedUntil: now + 86_400_000, settled: false,
+          },
+        },
+      ];
+
+      await retryTransientRpcCall(() => app.electronApp.evaluate(({ ipcMain }, input) => {
+        ipcMain.removeHandler(input.channel);
+        ipcMain.handle(input.channel, (_event, request: FactoryProjectReadRequest): FactoryProjectProjection => {
+          const observed: FactoryProjectProjection = {
+            projectKey: request.projectKey,
+            repository: input.repository,
+            inventory: "observed",
+            truncated: false,
+            authority: { source: "local_owner_github", observedAt: input.now },
+            pullRequests: input.pullRequests,
+          };
+          const selectedNumber = request.selection?.number;
+          if (selectedNumber !== undefined) {
+            const match = input.pullRequests.find((pr) => pr.number === selectedNumber);
+            if (match) {
+              observed.selected = {
+                kind: "observed",
+                evidence: {
+                  pullRequest: { ...match, activity: undefined, localState: undefined },
+                  revision: input.revision,
+                  revisionState: "current",
+                  ci: match.activity?.checks === "failed" ? "failed" : match.activity?.checks === "pending" ? "pending" : "passed",
+                  review: "inconclusive",
+                  reviewCoverage: "complete",
+                  candidate: { kind: "none" },
+                  digest: `kanban-fixture-${selectedNumber}`,
+                  receipts: [{ kind: "test", name: "ci / test", headOid: input.revision.headOid, source: "github", status: match.activity?.checks === "failed" ? "failed" : "current" }],
+                },
+              };
+            }
+          }
+          return observed;
+        });
+      }, { channel: FACTORY_PROJECT_READ_CHANNEL, repository, revision, pullRequests: kanbanPrs, now }));
+
+      await app.electronApp.evaluate(({ BrowserWindow }) => {
+        BrowserWindow.getAllWindows().find((window) => window.webContents.getURL().endsWith("#factory"))?.setSize(1240, 820);
+      });
+      await factory.getByRole("button", { name: "Refresh pull requests", exact: true }).click();
+
+      const queue = factory.getByRole("region", { name: "Outcomes", exact: true });
+      await expect(queue.getByRole("region", { name: "Needs you", exact: true }).locator("[data-pr-number]")).toHaveCount(2);
+      await expect(queue.getByRole("region", { name: "Draft / Building", exact: true }).locator("[data-pr-number]")).toHaveCount(2);
+      await expect(queue.getByRole("region", { name: "Checks & Review", exact: true }).locator("[data-pr-number]")).toHaveCount(2);
+      await expect(queue.getByRole("region", { name: "Ready to land", exact: true }).locator("[data-pr-number]")).toHaveCount(2);
+
+      // Snoozed / Intake shelf starts collapsed.
+      const snoozedToggle = queue.getByRole("button", { name: /Snoozed \/ Intake/ });
+      await expect(snoozedToggle).toHaveAttribute("aria-expanded", "false");
+
+      if (captureDir) {
+        await mkdir(captureDir, { recursive: true });
+        await factory.locator(".factory-window").screenshot({ path: path.join(captureDir, `factory-kanban-${theme}-after.png`) });
+      }
+
+      // Expand Snoozed / Intake and verify PR #409 appears.
+      await snoozedToggle.click();
+      await expect(snoozedToggle).toHaveAttribute("aria-expanded", "true");
+      await expect(queue.getByRole("region", { name: "Snoozed / Intake", exact: true }).locator('[data-pr-number="409"]')).toBeVisible();
+
+      // Open PR #407 in the Decision Drawer, verify linked thread section, then close with Escape.
+      const readyCard = queue.locator('[data-pr-number="407"]');
+      await readyCard.click();
+      const drawer = factory.getByRole("complementary");
+      await expect(drawer.getByRole("heading", { name: "Add live Kanban column view to Factory window", exact: true })).toBeFocused();
+      await expect(drawer.getByRole("region", { name: "Linked PwrAgent threads", exact: true })).toBeVisible();
+      await factory.keyboard.press("Escape");
+      await expect(readyCard).toBeFocused();
+
+      // Switch to List view (for before/after parity) and back to Kanban.
+      const viewSwitch = factory.getByRole("group", { name: "Board view", exact: true });
+      await viewSwitch.getByRole("button", { name: "List", exact: true }).click();
+      await expect(queue.getByRole("group", { name: "Show lanes", exact: true })).toBeVisible();
+      if (captureDir) {
+        await factory.locator(".factory-window").screenshot({ path: path.join(captureDir, `factory-list-${theme}-before.png`) });
+      }
+      await viewSwitch.getByRole("button", { name: "Kanban", exact: true }).click();
+
+      // Narrow window check: 440px width must have zero horizontal overflow in Kanban view.
+      await app.electronApp.evaluate(({ BrowserWindow }) => {
+        BrowserWindow.getAllWindows().find((window) => window.webContents.getURL().endsWith("#factory"))?.setSize(440, 660);
+      });
+      await expect.poll(() => factory.evaluate(() => window.innerWidth)).toBe(440);
+      expect(await factory.locator(".factory-window").evaluate((element) => element.scrollWidth)).toBeLessThanOrEqual(440);
+      expect(await queue.evaluate((element) => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+    } finally {
+      await app.close();
+    }
+  });
 }
