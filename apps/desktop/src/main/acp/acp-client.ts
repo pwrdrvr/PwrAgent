@@ -120,6 +120,7 @@ import {
   type AcpSessionMetadata,
   type AcpSessionStorage,
 } from "@pwragent/owner-core/acp-storage";
+import { acpSessionHasConversationHistory } from "@pwragent/owner-core/acp-thread-projection";
 import {
   isPwrAgentSyntheticAcpUpdate,
   type AcpRolloutRecord,
@@ -616,8 +617,9 @@ export class AcpAgentClient {
    */
   private readonly idleClosedSessions = new Map<string, AcpIdleClosedSession>();
   /**
-   * The session/load or resume each session is waiting on. Overlapping
-   * callers wait for it instead of replaying the transcript a second time.
+   * The session/load or resume each session is waiting on, including an
+   * idle-closed session's reopen with transcript replay. Overlapping callers
+   * wait for it instead of replaying the transcript a second time.
    */
   private readonly sessionLoadsInFlight = new Map<string, Promise<unknown>>();
   /**
@@ -942,7 +944,9 @@ export class AcpAgentClient {
   /**
    * Resume an existing ACP session without full transcript replay when the
    * agent advertises `sessionCapabilities.resume`, falling back to
-   * `session/load` when resume is unsupported.
+   * `session/load` when resume is unsupported. A session with conversation
+   * history that neither memory nor local history holds loads with replay
+   * instead, since a resume would leave its transcript empty.
    */
   async resumeSession(
     metadata: AcpSessionMetadata,
@@ -2411,12 +2415,17 @@ export class AcpAgentClient {
     if (this.idleClosedSessions.has(metadata.sessionId)) {
       this.options.store.upsertSession(metadata);
       if (options.suppressTranscriptReplay === false) {
-        await this.loadWithReplayOverlay(metadata, async (hydratedMetadata) => {
-          await this.reopenIdleClosedSession(metadata.sessionId, {
-            ...options,
-            metadata: hydratedMetadata,
-          });
-        });
+        // This reopen replays into a fresh normalizer, so readers wait for it
+        // like any other load.
+        await this.trackSessionLoad(
+          metadata.sessionId,
+          this.loadWithReplayOverlay(metadata, async (hydratedMetadata) => {
+            await this.reopenIdleClosedSession(metadata.sessionId, {
+              ...options,
+              metadata: hydratedMetadata,
+            });
+          }),
+        );
       } else {
         await this.reopenIdleClosedSession(metadata.sessionId, {
           ...options,
@@ -2440,24 +2449,41 @@ export class AcpAgentClient {
     if (!canReloadOrResume) {
       return undefined;
     }
-    const load = options.suppressTranscriptReplay === true
-      ? this.loadSessionFromAgent(metadata, options)
-      : this.loadWithReplayOverlay(metadata, async (hydratedMetadata) => {
-          return await this.loadSessionFromAgent(hydratedMetadata, options);
-        });
-    this.sessionLoadsInFlight.set(metadata.sessionId, load);
+    return await this.trackSessionLoad(
+      metadata.sessionId,
+      options.suppressTranscriptReplay === true
+        ? this.loadSessionFromAgent(metadata, options)
+        : this.loadWithReplayOverlay(metadata, async (hydratedMetadata, { transcriptReplayRequired }) => {
+            // session/resume replays nothing. When nothing local holds the
+            // transcript, a resume would leave the session open but empty,
+            // and a later read finds it loaded and skips the replay.
+            return await this.loadSessionFromAgent(
+              hydratedMetadata,
+              transcriptReplayRequired && options.preferResume
+                ? { ...options, preferResume: false }
+                : options,
+            );
+          }),
+    );
+  }
+
+  private async trackSessionLoad<T>(sessionId: string, load: Promise<T>): Promise<T> {
+    this.sessionLoadsInFlight.set(sessionId, load);
     try {
       return await load;
     } finally {
-      if (this.sessionLoadsInFlight.get(metadata.sessionId) === load) {
-        this.sessionLoadsInFlight.delete(metadata.sessionId);
+      if (this.sessionLoadsInFlight.get(sessionId) === load) {
+        this.sessionLoadsInFlight.delete(sessionId);
       }
     }
   }
 
   private async loadWithReplayOverlay<T>(
     metadata: AcpSessionMetadata,
-    runLoad: (hydratedMetadata: AcpSessionMetadata) => Promise<T>,
+    runLoad: (
+      hydratedMetadata: AcpSessionMetadata,
+      replay: { transcriptReplayRequired: boolean },
+    ) => Promise<T>,
   ): Promise<T> {
     const historyStartedAt = performance.now();
     const localHistory = this.hydrateSessionFromHistory(metadata);
@@ -2474,6 +2500,13 @@ export class AcpAgentClient {
     const hydratedMetadata =
       this.options.store.getSession(this.options.backendId, metadata.sessionId) ??
       metadata;
+    const fallbackReplay = fallbackNormalizer?.replay();
+    // Neither local history nor memory holds the transcript of a session
+    // that has one, so only a provider replay can supply it.
+    const transcriptReplayRequired =
+      acpSessionHasConversationHistory(hydratedMetadata)
+      && !fallbackReplay?.entries.length
+      && !fallbackReplay?.messages.length;
     const protocolSessionId = this.protocolSessionIdFor(metadata.sessionId);
     this.sessionLoadReplays.delete(protocolSessionId);
     const replayPrompts = localHistory.antigravityReplayPrompts;
@@ -2497,7 +2530,7 @@ export class AcpAgentClient {
     let loadSucceeded = false;
     let loadResult!: T;
     try {
-      loadResult = await runLoad(hydratedMetadata);
+      loadResult = await runLoad(hydratedMetadata, { transcriptReplayRequired });
       loadSucceeded = true;
     } catch (error) {
       if (useFreshProviderNormalizer && fallbackNormalizer) {

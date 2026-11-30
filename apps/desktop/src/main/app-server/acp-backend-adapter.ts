@@ -2230,7 +2230,8 @@ export class AcpBackendAdapter {
   /**
    * Resume an existing ACP session on its client, preferring `session/resume`
    * when advertised (to avoid full transcript replay) and falling back to
-   * `ensureSession` / `session/load`.
+   * `ensureSession` / `session/load`. The client still replays when nothing
+   * local holds the session's transcript.
    */
   async resumeSession(
     backend: AcpBackendId,
