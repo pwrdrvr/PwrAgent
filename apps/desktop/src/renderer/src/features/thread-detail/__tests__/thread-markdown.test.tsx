@@ -2800,55 +2800,62 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
     expect(wrap).toHaveAttribute("data-pinned-col-scrolled", "true");
   });
 
-  it("sticks the table header to its vertical scroll ancestor and clears once scrolled past", () => {
-    let tableTop = 80;
-    const tableHeight = 520;
-    const headerHeight = 40;
+  it("sticks the table header to its vertical scroll ancestor and clears once scrolled past in JS fallback mode", () => {
+    vi.stubGlobal("CSS", {
+      supports: () => false,
+    });
+    try {
+      let tableTop = 80;
+      const tableHeight = 520;
+      const headerHeight = 40;
 
-    const { container } = render(
-      <div
-        className="transcript-list__items"
-        style={{ overflowY: "auto", height: "400px" }}
-      >
-        <ThreadMarkdown text={comparisonMatrixMarkdown} />
-      </div>,
-    );
+      const { container } = render(
+        <div
+          className="transcript-list__items"
+          style={{ overflowY: "auto", height: "400px" }}
+        >
+          <ThreadMarkdown text={comparisonMatrixMarkdown} />
+        </div>,
+      );
 
-    const ancestor = container.querySelector<HTMLDivElement>(".transcript-list__items")!;
-    const wrap = container.querySelector<HTMLDivElement>(".thread-markdown__table-wrap")!;
-    const table = container.querySelector<HTMLTableElement>(".thread-markdown__table")!;
-    const thead = table.querySelector("thead")!;
+      const ancestor = container.querySelector<HTMLDivElement>(".transcript-list__items")!;
+      const wrap = container.querySelector<HTMLDivElement>(".thread-markdown__table-wrap")!;
+      const table = container.querySelector<HTMLTableElement>(".thread-markdown__table")!;
+      const thead = table.querySelector("thead")!;
 
-    ancestor.getBoundingClientRect = () =>
-      ({ top: 100, bottom: 500, left: 0, right: 800, width: 800, height: 400, x: 0, y: 100, toJSON: () => ({}) }) as DOMRect;
-    table.getBoundingClientRect = () =>
-      ({ top: tableTop, bottom: tableTop + tableHeight, left: 0, right: 800, width: 800, height: tableHeight, x: 0, y: tableTop, toJSON: () => ({}) }) as DOMRect;
-    thead.getBoundingClientRect = () =>
-      ({ top: tableTop, bottom: tableTop + headerHeight, left: 0, right: 800, width: 800, height: headerHeight, x: 0, y: tableTop, toJSON: () => ({}) }) as DOMRect;
+      ancestor.getBoundingClientRect = () =>
+        ({ top: 100, bottom: 500, left: 0, right: 800, width: 800, height: 400, x: 0, y: 100, toJSON: () => ({}) }) as DOMRect;
+      table.getBoundingClientRect = () =>
+        ({ top: tableTop, bottom: tableTop + tableHeight, left: 0, right: 800, width: 800, height: tableHeight, x: 0, y: tableTop, toJSON: () => ({}) }) as DOMRect;
+      thead.getBoundingClientRect = () =>
+        ({ top: tableTop, bottom: tableTop + headerHeight, left: 0, right: 800, width: 800, height: headerHeight, x: 0, y: tableTop, toJSON: () => ({}) }) as DOMRect;
 
-    // Header scrolled 20px above viewport top -> sticks at +20px.
-    fireEvent.scroll(ancestor);
-    expect(wrap).toHaveAttribute("data-sticky-mode", "scroll-ancestor");
-    expect(wrap).toHaveAttribute("data-sticky-header", "true");
-    expect(wrap.style.getPropertyValue("--table-sticky-y")).toBe("20px");
+      // Header scrolled 20px above viewport top -> sticks at +20px.
+      fireEvent.scroll(ancestor);
+      expect(wrap).toHaveAttribute("data-sticky-mode", "scroll-ancestor");
+      expect(wrap).toHaveAttribute("data-sticky-header", "true");
+      expect(wrap.style.getPropertyValue("--table-sticky-y")).toBe("20px");
 
-    // Table scrolled near bottom: clamps to tableHeight - headerHeight = 480px.
-    tableTop = -395;
-    fireEvent.scroll(ancestor);
-    expect(wrap).toHaveAttribute("data-sticky-header", "true");
-    expect(wrap.style.getPropertyValue("--table-sticky-y")).toBe("480px");
+      // Table scrolled near bottom: clamps to tableHeight - headerHeight = 480px.
+      tableTop = -395;
+      fireEvent.scroll(ancestor);
+      expect(wrap).toHaveAttribute("data-sticky-header", "true");
+      expect(wrap.style.getPropertyValue("--table-sticky-y")).toBe("480px");
 
-    // Table scrolled completely above viewport -> clears sticky state.
-    tableTop = -600;
-    fireEvent.scroll(ancestor);
-    expect(wrap).not.toHaveAttribute("data-sticky-header");
-    expect(wrap.style.getPropertyValue("--table-sticky-y")).toBe("");
+      // Table scrolled completely above viewport -> clears sticky state.
+      tableTop = -600;
+      fireEvent.scroll(ancestor);
+      expect(wrap).not.toHaveAttribute("data-sticky-header");
+      expect(wrap.style.getPropertyValue("--table-sticky-y")).toBe("");
 
-    // Scrolled back down so table header is back below viewport top -> clears.
-    tableTop = 140;
-    fireEvent.scroll(ancestor);
-    expect(wrap).not.toHaveAttribute("data-sticky-header");
-    expect(wrap.style.getPropertyValue("--table-sticky-y")).toBe("");
+      // Scrolled back down so table header is back below viewport top -> clears.
+      tableTop = 140;
+      fireEvent.scroll(ancestor);
+      expect(wrap).not.toHaveAttribute("data-sticky-header");
+      expect(wrap.style.getPropertyValue("--table-sticky-y")).toBe("");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("opens the popout table viewer modal with title, row filtering, CSV/Markdown copy, and keyboard focus trap", async () => {
@@ -3238,6 +3245,9 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
 
   it("re-syncs sticky header offset when content layout shifts without a scroll event", () => {
     const callbacks: Array<{ callback: ResizeObserverCallback; targets: Set<Element> }> = [];
+    vi.stubGlobal("CSS", {
+      supports: () => false,
+    });
     vi.stubGlobal(
       "ResizeObserver",
       class {
@@ -3309,6 +3319,123 @@ describe("ThreadMarkdown sticky headers, pinned first column, and table viewer m
         );
       });
       expect(wrap).not.toHaveAttribute("data-sticky-header");
+      expect(wrap.style.getPropertyValue("--table-sticky-y")).toBe("");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("arms CSS view-timeline sticky geometry without writing --table-sticky-y during scroll when supported", () => {
+    const callbacks: Array<{ callback: ResizeObserverCallback; targets: Set<Element> }> = [];
+    vi.stubGlobal("CSS", {
+      supports: (property: string, value?: string) =>
+        (property === "animation-timeline" && value === "view()")
+        || (property === "view-timeline-name" && value === "--table-sticky-y")
+        || (property === "animation-range" && value === "exit-crossing 0px exit-crossing 1px"),
+    });
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        private readonly record: { callback: ResizeObserverCallback; targets: Set<Element> };
+        constructor(callback: ResizeObserverCallback) {
+          this.record = { callback, targets: new Set<Element>() };
+          callbacks.push(this.record);
+        }
+        observe(target: Element) {
+          this.record.targets.add(target);
+        }
+        unobserve(target: Element) {
+          this.record.targets.delete(target);
+        }
+        disconnect() {
+          this.record.targets.clear();
+        }
+      },
+    );
+
+    try {
+      let tableTop = 60;
+      let tableHeight = 520;
+      const headerHeight = 40;
+      let renderCount = 0;
+
+      const { container } = render(
+        <Profiler
+          id="table-view-timeline-test"
+          onRender={() => {
+            renderCount += 1;
+          }}
+        >
+          <div
+            className="transcript-list__items"
+            style={{ overflowY: "auto", height: "400px" }}
+          >
+            <div className="transcript-list__content">
+              <div className="transcript-work-phase-group" data-expanded="true">
+                <ThreadMarkdown text={comparisonMatrixMarkdown} />
+              </div>
+            </div>
+          </div>
+        </Profiler>,
+      );
+
+      const ancestor = container.querySelector<HTMLDivElement>(".transcript-list__items")!;
+      const wrap = container.querySelector<HTMLDivElement>(".thread-markdown__table-wrap")!;
+      const table = container.querySelector<HTMLTableElement>(".thread-markdown__table")!;
+      const thead = table.querySelector("thead")!;
+
+      ancestor.getBoundingClientRect = () =>
+        ({ top: 100, bottom: 500, left: 0, right: 800, width: 800, height: 400, x: 0, y: 100, toJSON: () => ({}) }) as DOMRect;
+      wrap.getBoundingClientRect = () =>
+        ({ top: tableTop - 1, bottom: tableTop + tableHeight + 1, left: 0, right: 800, width: 800, height: tableHeight + 2, x: 0, y: tableTop - 1, toJSON: () => ({}) }) as DOMRect;
+      table.getBoundingClientRect = () =>
+        ({ top: tableTop, bottom: tableTop + tableHeight, left: 0, right: 800, width: 800, height: tableHeight, x: 0, y: tableTop, toJSON: () => ({}) }) as DOMRect;
+      thead.getBoundingClientRect = () =>
+        ({ top: tableTop, bottom: tableTop + headerHeight, left: 0, right: 800, width: 800, height: headerHeight, x: 0, y: tableTop, toJSON: () => ({}) }) as DOMRect;
+
+      const stickyObserver = callbacks.find((entry) => entry.targets.has(wrap));
+      expect(stickyObserver).toBeDefined();
+
+      // ResizeObserver arms the compositor timeline variables (with 28px expanded
+      // work-phase top inset) and sets data-sticky-header without --table-sticky-y.
+      act(() => {
+        stickyObserver!.callback(
+          [{ target: wrap } as unknown as ResizeObserverEntry],
+          {} as ResizeObserver,
+        );
+      });
+      expect(wrap).toHaveAttribute("data-sticky-timeline", "true");
+      expect(wrap).toHaveAttribute("data-sticky-header", "true");
+      expect(wrap.style.getPropertyValue("--table-sticky-start-offset")).toBe("1px");
+      expect(wrap.style.getPropertyValue("--table-sticky-max-y")).toBe("480px");
+      expect(wrap.style.getPropertyValue("--table-sticky-top-inset")).toBe("28px");
+      expect(wrap.style.getPropertyValue("--table-sticky-y")).toBe("");
+
+      // Scrolling across the table never writes --table-sticky-y and causes zero
+      // React re-renders, while still clearing data-sticky-header once scrolled past.
+      const rendersAfterArm = renderCount;
+      for (const nextTop of [40, -100, -280, -350]) {
+        tableTop = nextTop;
+        fireEvent.scroll(ancestor);
+        expect(wrap).toHaveAttribute("data-sticky-header", "true");
+        expect(wrap.style.getPropertyValue("--table-sticky-y")).toBe("");
+      }
+      tableTop = -600;
+      fireEvent.scroll(ancestor);
+      expect(wrap).not.toHaveAttribute("data-sticky-header");
+      expect(wrap.style.getPropertyValue("--table-sticky-y")).toBe("");
+      expect(renderCount).toBe(rendersAfterArm);
+
+      // Streaming row growth updates --table-sticky-max-y on ResizeObserver.
+      tableTop = 40;
+      tableHeight = 680;
+      act(() => {
+        stickyObserver!.callback(
+          [{ target: wrap } as unknown as ResizeObserverEntry],
+          {} as ResizeObserver,
+        );
+      });
+      expect(wrap.style.getPropertyValue("--table-sticky-max-y")).toBe("640px");
       expect(wrap.style.getPropertyValue("--table-sticky-y")).toBe("");
     } finally {
       vi.unstubAllGlobals();

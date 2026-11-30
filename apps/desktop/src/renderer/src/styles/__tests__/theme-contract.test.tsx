@@ -2894,6 +2894,12 @@ describe("Tangerine Terminal theme contract", () => {
     );
     expect(ancestorStickyThRule).toContain("transform: translateY(var(--table-sticky-y, 0px));");
 
+    expect(css).toContain("@keyframes thread-markdown-table-sticky-y");
+    expect(css).toContain("@supports (animation-timeline: view())");
+    expect(css).toContain("view-timeline-name: --table-sticky-y;");
+    expect(css).toContain("animation-timeline: --table-sticky-y;");
+    expect(css).toContain("exit-crossing var(--table-sticky-start-offset, 0px)");
+
     const nativeStickyThRule = extractRuleBody(
       css,
       ".thread-markdown__table-wrap--native-sticky\n  .thread-markdown__thead\n  .thread-markdown__th",
