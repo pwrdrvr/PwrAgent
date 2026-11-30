@@ -125,28 +125,57 @@ export function AccessPicker(props: AccessPickerProps) {
     ...(portalled ? { getPortaledSurface } : {}),
   });
 
-  // Above the composer, the panel hangs from the shield's left edge, shifted
-  // left only as far as it takes to stay inside the window. A card's
-  // portalled panel is placed by `place` below.
-  const [panelOffset, setPanelOffset] = useState(0);
-  const placePanel = useCallback(() => {
-    const trigger = triggerRef.current?.getBoundingClientRect();
-    const panel = panelRef.current;
-    if (!trigger || !panel) return;
-    const next = heldPanelOffset({
-      anchor: trigger.left,
-      triggerLeft: trigger.left,
-      width: panel.offsetWidth,
-      viewportWidth: window.innerWidth,
-    });
-    setPanelOffset((offset) => (offset === next ? offset : next));
-  }, []);
+  // Keep the shield's horizontal alignment, but on launchpads clear the
+  // entire workspace bar so an outside click can reach its controls.
+  const [panelPosition, setPanelPosition] = useState<{
+    left: number;
+    bottom?: number;
+    maxHeight?: number;
+  }>({ left: 0 });
   useLayoutEffect(() => {
     if (!open || portalled) return undefined;
+    const wrapper = wrapperRef.current;
+    const box = wrapper?.closest(".composer__box");
+    const workspace = box?.querySelector(":scope > .composer__launchpad-bar");
+    const launchpad = workspace?.closest(".thread-view--launchpad");
+    const panelGap = 8;
+
+    const placePanel = () => {
+      const trigger = triggerRef.current?.getBoundingClientRect();
+      const panel = panelRef.current;
+      if (!trigger || !wrapper || !panel) return;
+      const left = heldPanelOffset({
+        anchor: trigger.left,
+        triggerLeft: trigger.left,
+        width: panel.offsetWidth,
+        viewportWidth: window.innerWidth,
+      });
+      const workspaceTop = workspace?.getBoundingClientRect().top;
+      const bottom = workspaceTop === undefined
+        ? undefined
+        : wrapper.getBoundingClientRect().bottom - workspaceTop + panelGap;
+      const clipTop = launchpad?.getBoundingClientRect().top ?? 0;
+      const maxHeight = workspaceTop === undefined
+        ? undefined
+        : Math.max(0, workspaceTop - clipTop - 2 * panelGap);
+      setPanelPosition((current) => current.left === left
+        && current.bottom === bottom && current.maxHeight === maxHeight
+        ? current
+        : { left, bottom, maxHeight });
+    };
+
     placePanel();
+    const observer = box && workspace && typeof ResizeObserver !== "undefined" ? new ResizeObserver(placePanel) : undefined;
+    if (observer && box && workspace) {
+      observer.observe(box);
+      observer.observe(workspace);
+    }
     window.addEventListener("resize", placePanel);
-    return () => window.removeEventListener("resize", placePanel);
-  }, [open, placePanel, portalled]);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener("resize", placePanel);
+    };
+  }, [open, portalled]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -232,7 +261,7 @@ export function AccessPicker(props: AccessPickerProps) {
     ? props.describe ? props.describe(shown.option) : describeAccessOption(shown.option, props.backend)
     : undefined;
   const panelStyle = !portalled
-    ? { left: panelOffset }
+    ? panelPosition
     : placement
       ? { left: placement.left, top: placement.top, maxHeight: placement.maxHeight }
       : { left: 0, top: 0, visibility: "hidden" as const };
@@ -243,6 +272,7 @@ export function AccessPicker(props: AccessPickerProps) {
       aria-label="Access"
       className={[
         "access-picker__panel",
+        !portalled && panelPosition.bottom !== undefined ? "access-picker__panel--above-workspace" : "",
         portalled ? "access-picker__panel--below" : "",
       ].filter(Boolean).join(" ")}
       id={panelId}

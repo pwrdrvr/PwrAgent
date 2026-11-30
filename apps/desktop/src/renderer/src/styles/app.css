@@ -57218,13 +57218,17 @@ button.stepped-bar__tick:focus-visible {
   white-space: normal;
 }
 
+.access-picker__panel--above-workspace,
+.access-picker__panel--below {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
 /* Portalled under a card; placed from the trigger. */
 .access-picker__panel--below {
   position: fixed;
   z-index: 150;
   bottom: auto;
-  overflow-y: auto;
-  overscroll-behavior: contain;
 }
 
 .access-picker__head {

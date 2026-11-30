@@ -1,12 +1,14 @@
 import { useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
+import type { NavigationLaunchpadDraft } from "@pwragent/shared/contracts/navigation";
+import type { BackendSummary } from "@pwragent/shared/contracts/normalized-app-server";
 import "../src/renderer/src/styles/app.css";
 import {
   BranchPicker,
   type LaunchpadBranchOption,
 } from "../src/renderer/src/features/composer/BranchPicker";
-import { ReviewBranchPicker } from "../src/renderer/src/features/composer/Composer";
+import { Composer, ReviewBranchPicker } from "../src/renderer/src/features/composer/Composer";
 import { ReactionPicker } from "../src/renderer/src/features/navigation/ReactionPicker";
 
 // Real branch names in the shapes that resized the panel: one long enough to
@@ -39,6 +41,63 @@ const options: LaunchpadBranchOption[] = names.map((name, index) => ({
 const reactionCurrent: string[] = JSON.parse(
   new URLSearchParams(window.location.search).get("current") ?? "[]",
 );
+
+const codex: BackendSummary = {
+  kind: "codex",
+  label: "OpenAI",
+  available: true,
+  methods: [],
+  capabilities: {
+    listThreads: true,
+    createThread: true,
+    resumeThread: true,
+    renameThread: false,
+    readThread: true,
+    startTurn: true,
+    interruptTurn: true,
+    steerTurn: false,
+    transcriptPagination: true,
+    toolUse: false,
+    approvalRequests: true,
+    multiDirectoryThreads: true,
+  },
+  executionModes: [
+    { mode: "default", label: "Default Access", available: true, isDefault: true },
+    { mode: "full-access", label: "Full Access", available: true },
+  ],
+};
+
+function LaunchpadFixture() {
+  const [launchpad, setLaunchpad] = useState<NavigationLaunchpadDraft>({
+    directoryKey: "directory:/example/project",
+    directoryKind: "directory",
+    directoryLabel: "Example project",
+    directoryPath: "/example/project",
+    backend: "codex",
+    executionMode: "default",
+    workMode: "local",
+    prompt: "",
+    createdAt: 1,
+    updatedAt: 1,
+    codexEnvironmentOptions: [{
+      id: "example",
+      name: "Example environment",
+      sourcePath: "/example/project/.codex/environments/environment.toml",
+      actions: [],
+    }],
+  });
+  return (
+    <main className="thread-view__launchpad-composer" style={{ margin: "auto auto 0", width: "min(680px, 100%)" }}>
+      <Composer
+        backends={[codex]}
+        launchpad={launchpad}
+        fullAccessRiskWarningDismissed={false}
+        onUpdateLaunchpad={async (_key, patch) => setLaunchpad((current) => ({ ...current, ...patch }))}
+        skills={[]}
+      />
+    </main>
+  );
+}
 
 function Fixture() {
   const [branch, setBranch] = useState("main");
@@ -106,8 +165,15 @@ function Fixture() {
   );
 }
 
+const params = new URLSearchParams(window.location.search);
 document.documentElement.dataset.theme = "dark";
 // Committed synchronously, so the ready flag never precedes the pickers.
 const root = createRoot(document.getElementById("root")!);
-flushSync(() => root.render(<Fixture />));
+flushSync(() => root.render(
+  params.get("fixture") === "launchpad" ? (
+    <div className="thread-view--launchpad" style={{ display: "flex", minHeight: "100vh", background: "var(--bg-app)" }}>
+      <LaunchpadFixture />
+    </div>
+  ) : <Fixture />,
+));
 document.body.dataset.fixtureReady = "true";
