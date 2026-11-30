@@ -452,6 +452,35 @@ describe("DesktopBackendRegistry", () => {
     expect(startTurn).toHaveBeenCalledTimes(1);
   });
 
+  it("refuses a direct start while a queued send waits at checkout admission", async () => {
+    const client = new MockBackendClient({});
+    const registry = createDesktopBackendRegistry({ codexClient: client, overlayStore: createOverlayStoreMock() });
+    const identity = { backend: "codex" as const, threadId: "queued-checkout-race" };
+    const queuedInput = [{ type: "text" as const, text: "Send from the queue" }];
+    const starts = vi.spyOn(client, "startTurn");
+    const entered = Promise.withResolvers<void>();
+    const admit = Promise.withResolvers<void>();
+    vi.spyOn(registryModules(registry).threadWorkspaceService, "admitTurnCheckout").mockImplementationOnce(async () => {
+      entered.resolve();
+      await admit.promise;
+    });
+    const queued = registry.submitTurn({ ...identity, input: queuedInput });
+    try {
+      await entered.promise;
+      await expect(registry.startTurn({ ...identity, input: [{ type: "text", text: "Resume directly" }] }))
+        .rejects.toThrow("A queued turn is already dispatching for this thread.");
+      expect(starts).not.toHaveBeenCalled();
+      admit.resolve();
+      await expect(queued).resolves.toMatchObject({ status: "started" });
+      expect(starts).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ input: queuedInput }));
+      expect(registry.getQueuedTurnsForThread(identity)).toEqual([]);
+    } finally {
+      admit.resolve();
+      await queued.catch(() => {});
+      await registry.close();
+    }
+  });
+
   it("keeps a provider-confirmed busy resume pending for immediate admission", async () => {
     const { CodexThreadBusyBeforeStartError } = await import("../codex-app-server/desktop-client");
     const codexClient = new MockBackendClient({});

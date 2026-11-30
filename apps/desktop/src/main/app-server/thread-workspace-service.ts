@@ -602,11 +602,10 @@ export class ThreadWorkspaceService {
 
   /**
    * Admits a turn start against the thread's checkout. While no Git action
-   * holds any checkout it records the thread and returns without yielding,
-   * so ordinary starts keep their ordering against queued dispatch. While
-   * one does, it resolves the thread's checkout and waits for that
-   * checkout's release. The caller starts the turn without yielding to a
-   * reservation in between.
+   * holds any checkout it records the thread without resolving its checkout.
+   * While a reservation exists, it resolves the thread's checkout and waits
+   * for that checkout's release. Queue and direct-start priority is decided
+   * before this lookup.
    *
    * It reads only what this owner already knows of the thread: a provider
    * listing here would observe runtime status and start queued work in the

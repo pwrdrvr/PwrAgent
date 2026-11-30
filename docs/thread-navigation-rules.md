@@ -360,5 +360,7 @@ Read this before changing thread lenses, Attention membership/order, unread stat
 - Do not report a reply when the operator only attempts it.
 - Call `onUserRepliedToThread` only after `startTurn` or `steerTurn` resolves.
 - Apply the same rule when `useQueuedTurnRelease` sends a queued turn.
+- When a queued dispatch is in flight, refuse a direct start on the same thread.
+- While a direct start is in progress, hold newly dispatchable sends in the queue.
 - If the send fails, keep the thread in Attention.
 - Early reporting would remove a thread for a message that never left the machine.
