@@ -20,6 +20,7 @@ export function recordOwnerCalls(getter: unknown, prefix: string, names: RegExp)
           label = source.includes("interruptStartupStorageMaintenance") ? "maintenance.subscribe"
             : source.includes("handleAgentEventForWorkingState") ? "working.subscribe"
             : source.includes("research.observeStart") ? "research.subscribe"
+            : source.includes("pendingQueuedReviewTriggers") ? "factoryAutopilot.subscribe"
             : source.includes("liveFeed.handleBackendEvent") ? "threadTodos.subscribe"
             : source.includes("this.handleEvent(event)") ? "operatorRequests.subscribe"
             : source.includes("changesOperatorQueueMounts") ? "operatorRequestMounts.subscribe"

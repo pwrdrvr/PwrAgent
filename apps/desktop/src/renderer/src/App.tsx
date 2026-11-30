@@ -4297,6 +4297,7 @@ function DesktopAppShell(props: {
         composerDraftStore,
         desktopApi: remoteReadsSuspended ? undefined : threadDesktopApi,
         launchpadError: navigation.launchpadError,
+        onClearLaunchpadError: navigation.clearLaunchpadError,
         onProviderSelected: refreshSelectedAcpProvider,
         onShowNotice: showAppNotice,
         onReloadThread: async () => {
@@ -4359,6 +4360,7 @@ function DesktopAppShell(props: {
             }
           : {}),
         selectedDirectory: navigation.selectedDirectory,
+        selectedWorkspaceDirectories: navigation.selectedWorkspaceDirectories,
         selectedLaunchpad: navigation.selectedLaunchpad,
         launchpadMachine,
         threadMachine,
@@ -4390,8 +4392,11 @@ function DesktopAppShell(props: {
         onAttachDirectoryReferences: handleAttachDirectoryReferences,
         onClearPickDirectoryError: navigation.clearPickDirectoryError,
         setExecutionModeError: navigation.setThreadExecutionModeError,
+        onClearExecutionModeError: navigation.clearSetThreadExecutionModeError,
         setThreadModelSettingsError: navigation.setThreadModelSettingsError,
+        onClearThreadModelSettingsError: navigation.clearSetThreadModelSettingsError,
         skillError: skills.error,
+        onClearSkillError: skills.clearError,
         skillCatalogTargetKey: skills.skillCatalogTargetKey,
         skillLoading: skills.loading,
         codexSkillProfiles: remoteSkillProfileOwner
@@ -4685,6 +4690,13 @@ function DesktopAppShell(props: {
           starMap={starMapControls}
           actions={mastheadActions}
         />
+        <ContextMoonPreferencesProvider
+          style={
+            settings.snapshot?.general.appearance.contextMoon?.value
+              ?? DESKTOP_CONTEXT_MOON_STYLE_DEFAULT
+          }
+          autoCompactionRules={settings.snapshot?.models?.autoCompaction}
+        >
         <div
           ref={appShellRef}
           className="app-shell"
@@ -5139,37 +5151,27 @@ function DesktopAppShell(props: {
                       settings.snapshot?.general.htmlPreviewRunScripts?.value ?? false
                     }
                   >
-                    <ContextMoonPreferencesProvider
-                      style={
-                        settings.snapshot?.general.appearance.contextMoon?.value
-                          ?? DESKTOP_CONTEXT_MOON_STYLE_DEFAULT
-                      }
-                      autoCompactionRules={settings.snapshot?.models?.autoCompaction}
-                    >
-                      <ThreadViewComponent {...threadViewProps} />
-                    </ContextMoonPreferencesProvider>
+                    <ThreadViewComponent {...threadViewProps} />
                   </HtmlPreviewPreferencesProvider>
                 </InteractiveSvgPreferencesProvider>
               </MarkdownRenderingOptionsProvider>
             ) : null}
-            {terminals.panes.length > 0 ? (
-              <TerminalPreferencesProvider
-                minimumContrast={
-                  settings.snapshot?.general.appearance.terminalMinimumContrast?.value ?? false
-                }
-              >
-                <ThreadTerminalPanels
-                  desktopApi={desktopApi}
-                  terminals={terminals}
-                  host={terminalHost.host}
-                  activeThread={
-                    terminalHost.attached && mainView !== "search" && !threadDetailPending
-                      ? threadViewProps.selectedThread : undefined
-                  }
-                  peers={liveFederationHealth?.peers}
-                />
-              </TerminalPreferencesProvider>
-            ) : null}
+            <DesktopThreadTerminalDock
+              desktopApi={desktopApi}
+              terminals={terminals}
+              minimumContrast={
+                settings.snapshot?.general.appearance.terminalMinimumContrast?.value ?? false
+              }
+              host={terminalHost.host}
+              activeThread={
+                terminalHost.attached && mainView !== "search" && !threadDetailPending
+                  ? threadViewProps.selectedThread : undefined
+              }
+              selectedThread={threadViewProps.selectedThread}
+              composerDisabled={threadViewProps.composerDisabled}
+              peers={liveFederationHealth?.peers}
+              issueComposerInsertRequest={issueComposerInsertRequest}
+            />
           </main>
 
           {mainView === "settings" ? (
@@ -5373,6 +5375,7 @@ function DesktopAppShell(props: {
             />
           ) : null}
         </div>
+        </ContextMoonPreferencesProvider>
 
         {todoFullAccessRiskDialog}
       </TranscriptLinkProvider>
@@ -6082,4 +6085,36 @@ function useAppNoticeProducers(props: {
     openCodexReauthentication,
     handleThreadActionError,
   };
+}
+
+function DesktopThreadTerminalDock(props: {
+  desktopApi?: DesktopApi;
+  terminals: ReturnType<typeof useIntegratedTerminals>;
+  minimumContrast: boolean;
+  host: HTMLElement;
+  activeThread?: NavigationThreadSummary;
+  selectedThread?: NavigationThreadSummary;
+  composerDisabled?: boolean;
+  peers?: Parameters<typeof ThreadTerminalPanels>[0]["peers"];
+  issueComposerInsertRequest: (threadKey: string, text: string) => void;
+}) {
+  const onAttachSnippet = useEventCallback((snippet: string) => {
+    if (!props.selectedThread) return;
+    props.issueComposerInsertRequest(threadSummaryIdentityKey(props.selectedThread), snippet);
+  });
+  if (props.terminals.panes.length === 0) return null;
+  return (
+    <TerminalPreferencesProvider minimumContrast={props.minimumContrast}>
+      <ThreadTerminalPanels
+        desktopApi={props.desktopApi}
+        terminals={props.terminals}
+        host={props.host}
+        activeThread={props.activeThread}
+        peers={props.peers}
+        onAttachSnippet={
+          props.selectedThread && !props.composerDisabled ? onAttachSnippet : undefined
+        }
+      />
+    </TerminalPreferencesProvider>
+  );
 }

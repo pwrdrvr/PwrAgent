@@ -86,9 +86,10 @@ const ICON_PROPS = {
 const RAIL_OPEN_DELAY_MS = 120;
 const RAIL_CLOSE_DELAY_MS = 180;
 
-export function ThreadTerminalPanel({ desktopApi, disconnected = false, terminals, threadKey, panes, visible }: {
+export function ThreadTerminalPanel({ desktopApi, disconnected = false, onAttachSnippet, terminals, threadKey, panes, visible }: {
   desktopApi?: DesktopApi;
   disconnected?: boolean;
+  onAttachSnippet?: (snippet: string) => void;
   terminals: IntegratedTerminalsController;
   threadKey: string;
   panes: IntegratedTerminalPane[];
@@ -305,7 +306,11 @@ export function ThreadTerminalPanel({ desktopApi, disconnected = false, terminal
                   resume={restartCount > 0} disconnected={disconnected}
                   visible={visible && pane === selected} onClose={() => terminals.closeTerminal(pane)}
                   onExit={() => terminals.handleExit(threadKey)} onHiddenOutput={() => markUnseen(pane.sessionId)}
-                  focusRequest={focusRequest?.sessionId === pane.sessionId ? focusRequest.count : undefined} />
+                  focusRequest={focusRequest?.sessionId === pane.sessionId ? focusRequest.count : undefined}
+                  pendingCommand={terminals.pendingCommandBySession[pane.sessionId]}
+                  onPendingCommandConsumed={(commandId) => terminals.consumePendingCommand(pane.sessionId, commandId)}
+                  label={labels[index]}
+                  onAttachSnippet={onAttachSnippet} />
                 {ended ? (
                   <div className="thread-terminal-panel__ended">
                     <span className={`thread-terminal-panel__dot is-${state}`} aria-hidden="true" />

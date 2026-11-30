@@ -111,12 +111,17 @@ export function navigationAttentionIdentity(thread: NavigationThreadSummary): st
 type AttentionEligibilityContext = {
   now?: number;
   inputRequestThreadKeys?: ReadonlySet<string>;
+  approvalRequestThreadKeys?: ReadonlySet<string>;
+  userInputRequestThreadKeys?: ReadonlySet<string>;
   openQuestionThreadKeys?: ReadonlySet<string>;
 };
 
 function eligibleForRank(thread: NavigationThreadSummary, context?: AttentionEligibilityContext): boolean {
   const localKey = !thread.federation ? buildThreadIdentityKey(thread.source, thread.id) : undefined;
-  const needsInput = localKey !== undefined && (context?.inputRequestThreadKeys?.has(localKey) ?? false);
+  const needsInput = localKey !== undefined
+    && ((context?.inputRequestThreadKeys?.has(localKey) ?? false)
+      || (context?.approvalRequestThreadKeys?.has(localKey) ?? false)
+      || (context?.userInputRequestThreadKeys?.has(localKey) ?? false));
   const hasOpenQuestion = thread.hasOpenQuestion === true
     || (localKey !== undefined && (context?.openQuestionThreadKeys?.has(localKey) ?? false));
   return isNavigationThreadInAttention(thread, {
@@ -161,6 +166,8 @@ export function reconcileNavigationAttentionDelta(params: {
   observedAt: number;
   now?: number;
   inputRequestThreadKeys?: ReadonlySet<string>;
+  approvalRequestThreadKeys?: ReadonlySet<string>;
+  userInputRequestThreadKeys?: ReadonlySet<string>;
   openQuestionThreadKeys?: ReadonlySet<string>;
 }): { members: Map<string, Member | undefined>; nextRank: number } {
   let nextRank = params.order.nextRank;
@@ -168,6 +175,8 @@ export function reconcileNavigationAttentionDelta(params: {
   const context: AttentionEligibilityContext = {
     now: params.now,
     inputRequestThreadKeys: params.inputRequestThreadKeys,
+    approvalRequestThreadKeys: params.approvalRequestThreadKeys,
+    userInputRequestThreadKeys: params.userInputRequestThreadKeys,
     openQuestionThreadKeys: params.openQuestionThreadKeys,
   };
   for (const [key, { row: thread }] of [...params.rows].sort(([, left], [, right]) =>
@@ -207,6 +216,8 @@ export function reconcileNavigationAttentionOrder(params: {
   observedAt?: number;
   now?: number;
   inputRequestThreadKeys?: ReadonlySet<string>;
+  approvalRequestThreadKeys?: ReadonlySet<string>;
+  userInputRequestThreadKeys?: ReadonlySet<string>;
   openQuestionThreadKeys?: ReadonlySet<string>;
   onListed?: (key: string) => void;
 }): NavigationAttentionOrder {
@@ -214,6 +225,8 @@ export function reconcileNavigationAttentionOrder(params: {
   const context: AttentionEligibilityContext = {
     now: params.now,
     inputRequestThreadKeys: params.inputRequestThreadKeys,
+    approvalRequestThreadKeys: params.approvalRequestThreadKeys,
+    userInputRequestThreadKeys: params.userInputRequestThreadKeys,
     openQuestionThreadKeys: params.openQuestionThreadKeys,
   };
   const follows = (at: number | undefined): boolean => observedAt !== undefined && at !== undefined && at > observedAt;

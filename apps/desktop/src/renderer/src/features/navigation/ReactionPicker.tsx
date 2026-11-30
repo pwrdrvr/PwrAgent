@@ -46,7 +46,7 @@ import {
 } from "./reaction-picker-model";
 
 const DEFAULT_PICKER_WIDTH = 316;
-const DEFAULT_PICKER_HEIGHT = 378;
+const DEFAULT_PICKER_HEIGHT = 264;
 
 const BASE_BY_KEY = new Map<string, ReactionEmojiEntry>(
   BASE_REACTION_ENTRIES.map((entry) => [normalizeEmojiKey(entry.emoji), entry]),
@@ -439,6 +439,14 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
         );
       }
 
+      result.push({
+        id: "quick",
+        label: "Quick",
+        entries: QUICK_REACTIONS,
+      });
+
+      // Below Quick: the box is sized for Recent + Quick, so a row here would
+      // push the fixed Quick palette out of view on open.
       if (extraActive.length > 0) {
         result.push({
           id: "active",
@@ -446,12 +454,6 @@ function OpenReactionPicker(props: OpenReactionPickerProps) {
           entries: extraActive,
         });
       }
-
-      result.push({
-        id: "quick",
-        label: "Quick",
-        entries: QUICK_REACTIONS,
-      });
       return result;
     }
 

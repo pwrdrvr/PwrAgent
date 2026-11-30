@@ -285,8 +285,8 @@ export function evaluateSeats(input: EvaluateSeatsInput): FactorySeatEvaluation 
 
 function parseMode(value: TomlValue | undefined, warnings: string[]): FactoryAutopilotMode | undefined {
   if (value === undefined) return undefined;
-  if (value === "off" || value === "observe" || value === "enforce") return value;
-  warnings.push('autopilot.mode must be "off", "observe", or "enforce"; using default.');
+  if (value === "off" || value === "observe" || value === "semi_auto" || value === "enforce") return value;
+  warnings.push('autopilot.mode must be "off", "observe", "semi_auto", or "enforce"; using default.');
   return undefined;
 }
 

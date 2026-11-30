@@ -12,7 +12,50 @@ export type FactoryAutopilotStage = (typeof FACTORY_AUTOPILOT_STAGES)[number];
 export type FactoryAutopilotStageState = "done" | "active" | "blocked" | "waiting";
 export type FactoryAutopilotTrack = Record<FactoryAutopilotStageLabel, FactoryAutopilotStageState>;
 
-export type FactoryAutopilotMode = "off" | "observe" | "enforce";
+export type FactoryAutopilotMode = "off" | "observe" | "semi_auto" | "enforce";
+
+export const FACTORY_WALKTHROUGH_QUEUES = [
+  "needs_you",
+  "ready_to_merge",
+  "backlog",
+] as const;
+export type FactoryWalkthroughQueueId = (typeof FACTORY_WALKTHROUGH_QUEUES)[number];
+
+export type FactoryWalkthroughReviewTiming = "none" | "before_message" | "after_message";
+
+export type FactoryPrMergeableState =
+  | "clean"
+  | "mergeable"
+  | "conflicting"
+  | "dirty"
+  | "blocked"
+  | "unknown";
+
+export interface FactoryLinkedThreadInfo {
+  backend: string;
+  threadId: string;
+  threadRef: string;
+  title?: string;
+  running: boolean;
+  snoozedUntil?: number;
+  settledAt?: number;
+  /** Number of non-terminal (open) PRs attached to this thread. */
+  openPrCount: number;
+  /** True only when this PR is the sole remaining non-terminal PR on the thread and the thread is not settled. */
+  canCloseAndSettle: boolean;
+}
+
+export interface FactoryClientMergeQueueEntry {
+  prNumber: number;
+  prUrl: string;
+  headOid: string;
+  method: "squash";
+  armedAt: number;
+  armedBy: string;
+  status: "waiting" | "merging" | "merged" | "cancelled" | "blocked";
+  lastReason?: string;
+  updatedAt: number;
+}
 
 export type FactoryRiskBand = "low" | "medium" | "high";
 
@@ -134,7 +177,12 @@ export type FactoryRunStepKind =
   | "resumed"
   | "taken_over"
   | "cap_hit"
-  | "observe_would";
+  | "observe_would"
+  | "snoozed"
+  | "client_merge_queued"
+  | "client_merge_cancelled"
+  | "client_merged"
+  | "closed_pr";
 
 export type FactoryRunStepStatus = "done" | "running" | "waiting" | "gate";
 
@@ -310,10 +358,14 @@ export interface FactoryRun {
   prDraft?: boolean;
   prFirstParty?: boolean;
   prLifecycle?: "open" | "closed" | "merged";
+  mergeableState?: FactoryPrMergeableState;
   headOid?: string;
   baseOid?: string;
   changedFiles: string[];
   queuedInMergeQueue?: boolean;
+  clientMergeQueue?: FactoryClientMergeQueueEntry;
+  snoozedUntil?: number;
+  linkedThread?: FactoryLinkedThreadInfo;
   triage?: FactoryTriageResult;
   spec: FactorySpecState;
   verification?: FactoryVerificationEvidence;
@@ -384,6 +436,8 @@ export interface FactoryAutopilotProjectSnapshot {
   activeRunCount: number;
   maxConcurrentRuns: number;
   runs: FactoryRun[];
+  /** Live linked-thread metadata keyed by normalized PR URL (lower-cased host/owner/repo/pull/number). */
+  linkedThreadsByPrUrl?: Record<string, FactoryLinkedThreadInfo>;
   observeSummary: FactoryObserveSummary;
   observeEntries: FactoryObserveEntry[];
   observedAt: number;
@@ -398,6 +452,7 @@ export interface FactoryAutopilotSyncPrInput {
   draft?: boolean;
   firstParty?: boolean;
   lifecycle?: "open" | "closed" | "merged";
+  mergeableState?: FactoryPrMergeableState;
   changedFiles?: string[];
   checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
   reviewDecision?: "approved" | "changes_requested" | "review_required";
@@ -425,6 +480,7 @@ export type FactoryAutopilotCommand =
     draft?: boolean;
     firstParty?: boolean;
     lifecycle?: "open" | "closed" | "merged";
+    mergeableState?: FactoryPrMergeableState;
     changedFiles?: string[];
     checksState?: "passed" | "failed" | "pending" | "absent" | "conflict";
     reviewDecision?: "approved" | "changes_requested" | "review_required";
@@ -568,6 +624,60 @@ export type FactoryAutopilotCommand =
     revertBody?: string;
     evalCaseId?: string;
     evalCohortPath?: string;
+  }
+  | {
+    action: "snooze_run";
+    projectKey: string;
+    runId?: string;
+    prNumber?: number;
+    prUrl?: string;
+    threadRef?: string;
+    snoozedUntil: number | null;
+  }
+  | {
+    action: "close_pr_and_settle";
+    projectKey: string;
+    runId?: string;
+    prNumber: number;
+    prUrl: string;
+    settleThread: boolean;
+  }
+  | {
+    action: "dispatch_thread_message";
+    projectKey: string;
+    runId?: string;
+    prNumber?: number;
+    threadRef: string;
+    message?: string;
+    reviewTiming: FactoryWalkthroughReviewTiming;
+  }
+  | {
+    action: "squash_merge_pr";
+    projectKey: string;
+    runId?: string;
+    prNumber: number;
+    prUrl: string;
+    headOid?: string;
+  }
+  | {
+    action: "queue_client_auto_merge";
+    projectKey: string;
+    runId?: string;
+    prNumber: number;
+    prUrl: string;
+    headOid: string;
+  }
+  | {
+    action: "cancel_client_auto_merge";
+    projectKey: string;
+    runId: string;
+  }
+  | {
+    action: "refresh_pr_details";
+    projectKey: string;
+    runId?: string;
+    prNumber: number;
+    prUrl: string;
   };
 
 /**

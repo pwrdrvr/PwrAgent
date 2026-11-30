@@ -5326,6 +5326,187 @@ describe("Sidebar", () => {
       expect(onAttentionScopeChange).toHaveBeenCalledWith(undefined);
     });
 
+    it("shows approval, input, question, and failed filters only in the menu when non-zero", () => {
+      const onAttentionScopeChange = vi.fn();
+      const indexRequest: NavigationQueryRequest = {
+        protocol: 2,
+        consumer: "main-sidebar",
+        query: { kind: "directory-index" },
+      };
+      const baseIndexPage = navigationQueryFixture(indexRequest, { directories, threads: allThreads });
+      const withConditionalCounts = {
+        ...baseIndexPage,
+        counts: { ...baseIndexPage.counts, approval: 2, question: 1, failed: 3 },
+      };
+      const lensRequest: NavigationQueryRequest = {
+        protocol: 2,
+        consumer: "main-sidebar",
+        query: { kind: "lens", lens: "attention" },
+      };
+      const lensPage = navigationQueryFixture(lensRequest, { directories, threads: allThreads });
+      const pagedNav = (indexPage: typeof baseIndexPage) => ({
+        presentationReady: true,
+        resources: new Map([
+          ["directory-index", { id: "directory-index", loading: false, state: { ...createNavigationPageState(indexRequest), page: indexPage, stale: false } }],
+          ["lens", { id: "lens", loading: false, state: { ...createNavigationPageState(lensRequest), page: lensPage, stale: false } }],
+        ]),
+        directories: [],
+        selectedDirectoryKeys: undefined,
+        connected: true,
+        invalidate: () => undefined,
+        refresh: async () => undefined,
+        loadMore: async () => undefined,
+        rebaseline: async () => undefined,
+        restart: async () => undefined,
+        setVisibleAnchor: () => undefined,
+      });
+      const { rerender } = render(
+        <Sidebar
+          backends={backends}
+          browseMode="attention"
+          directories={directories}
+          inboxThreads={allThreads}
+          loading={false}
+          creatingThread={undefined}
+          selectedItemKey={undefined}
+          threads={allThreads}
+          onBrowseModeChange={() => undefined}
+          onAttentionScopeChange={onAttentionScopeChange}
+          onCreateThread={async () => undefined}
+          onOpenLaunchpad={async () => undefined}
+          onSelectThread={() => undefined}
+          pagedNavigation={pagedNav(baseIndexPage)}
+        />,
+      );
+
+      const tab = screen.getByRole("tab", {
+        name: "Attention, 1 active thread, 1 thread to review",
+      });
+      fireEvent.mouseEnter(tab);
+      const emptyCard = screen.getByRole("tooltip");
+      expect(within(emptyCard).queryByText("Approval needed")).toBeNull();
+      expect(within(emptyCard).queryByText("Input needed")).toBeNull();
+      expect(within(emptyCard).queryByText("Question")).toBeNull();
+      expect(within(emptyCard).queryByText("Failed")).toBeNull();
+
+      rerender(
+        <Sidebar
+          backends={backends}
+          browseMode="attention"
+          directories={directories}
+          inboxThreads={allThreads}
+          loading={false}
+          creatingThread={undefined}
+          selectedItemKey={undefined}
+          threads={allThreads}
+          onBrowseModeChange={() => undefined}
+          onAttentionScopeChange={onAttentionScopeChange}
+          onCreateThread={async () => undefined}
+          onOpenLaunchpad={async () => undefined}
+          onSelectThread={() => undefined}
+          pagedNavigation={pagedNav(withConditionalCounts)}
+        />,
+      );
+
+      // The tab itself keeps only its in-progress + to-review indicators.
+      expect(tab.textContent).toBe("11");
+      const card = screen.getByRole("tooltip");
+      expect(within(card).getByRole("button", { name: /Approval needed\s*2/ })).toBeInTheDocument();
+      expect(within(card).queryByText("Input needed")).toBeNull();
+      expect(within(card).getByRole("button", { name: /Question\s*1/ })).toBeInTheDocument();
+      expect(within(card).getByRole("button", { name: /Failed\s*3/ })).toBeInTheDocument();
+
+      fireEvent.click(within(card).getByRole("button", { name: /Approval needed\s*2/ }));
+      expect(onAttentionScopeChange).toHaveBeenCalledWith("approval");
+    });
+
+    it("keeps idle read threads with pending input or snooze breakthrough in narrowed review list", () => {
+      const now = 10_000;
+      const idlePendingInputThread: NavigationThreadSummary = {
+        ...unreadThread,
+        id: "thread-pending-input",
+        title: "Idle read thread needing input",
+        threadStatus: "idle",
+        inbox: { inInbox: false, lastSeenAt: 1_000 },
+      };
+      const snoozedQuestionThread: NavigationThreadSummary = {
+        ...unreadThread,
+        id: "thread-snoozed-question",
+        title: "Snoozed thread with open question",
+        threadStatus: "idle",
+        inbox: { inInbox: false, lastSeenAt: 1_000 },
+        snoozedAt: 5_000,
+        snoozedUntil: now + 60_000,
+        hasOpenQuestion: true,
+      };
+      const reviewThreads = [activeThread, idlePendingInputThread, snoozedQuestionThread];
+      const indexRequest: NavigationQueryRequest = {
+        protocol: 2,
+        consumer: "main-sidebar",
+        query: { kind: "directory-index" },
+      };
+      const lensRequest: NavigationQueryRequest = {
+        protocol: 2,
+        consumer: "main-sidebar",
+        query: { kind: "lens", lens: "attention", attention: "review" },
+      };
+      const baseIndexPage = navigationQueryFixture(indexRequest, { directories, threads: reviewThreads });
+      const inboxEntriesPage = navigationQueryFixture(
+        { protocol: 2, consumer: "main-sidebar", query: { kind: "lens", lens: "inbox" } },
+        { directories, threads: [idlePendingInputThread, snoozedQuestionThread] },
+      );
+      const baseLensPage = navigationQueryFixture(lensRequest, { directories, threads: reviewThreads });
+      const lensPageWithEntrySignals = {
+        ...baseLensPage,
+        counts: { ...baseLensPage.counts, review: 2 },
+        entries: inboxEntriesPage.entries.map((entry) =>
+          entry.row.ref.threadId === idlePendingInputThread.id
+            ? { ...entry, row: { ...entry.row, needsInput: true } }
+            : entry),
+      };
+
+      render(
+        <Sidebar
+          backends={backends}
+          browseMode="attention"
+          attentionScope="review"
+          snoozeClockNow={now}
+          directories={directories}
+          inboxThreads={reviewThreads}
+          loading={false}
+          creatingThread={undefined}
+          selectedItemKey={undefined}
+          threads={reviewThreads}
+          onBrowseModeChange={() => undefined}
+          onAttentionScopeChange={() => undefined}
+          onCreateThread={async () => undefined}
+          onOpenLaunchpad={async () => undefined}
+          onSelectThread={() => undefined}
+          pagedNavigation={{
+            presentationReady: true,
+            resources: new Map([
+              ["directory-index", { id: "directory-index", loading: false, state: { ...createNavigationPageState(indexRequest), page: { ...baseIndexPage, counts: { ...baseIndexPage.counts, review: 2 } }, stale: false } }],
+              ["lens", { id: "lens", loading: false, state: { ...createNavigationPageState(lensRequest), page: lensPageWithEntrySignals, stale: false } }],
+            ]),
+            directories: [],
+            selectedDirectoryKeys: undefined,
+            connected: true,
+            invalidate: () => undefined,
+            refresh: async () => undefined,
+            loadMore: async () => undefined,
+            rebaseline: async () => undefined,
+            restart: async () => undefined,
+            setVisibleAnchor: () => undefined,
+          }}
+        />,
+      );
+
+      const browseSection = screen.getByRole("region", { name: "Thread browser" });
+      expect(within(browseSection).getByText(idlePendingInputThread.title)).toBeInTheDocument();
+      expect(within(browseSection).getByText(snoozedQuestionThread.title)).toBeInTheDocument();
+      expect(within(browseSection).queryByText(activeThread.title)).toBeNull();
+    });
+
     it("re-applies the scope to a page from an owner that predates it", () => {
       // An older owner ignores `attention` and answers with the whole queue.
       const request: NavigationQueryRequest = { protocol: 2, consumer: "main-sidebar",
@@ -6084,11 +6265,11 @@ describe("Sidebar", () => {
     const menu = screen.getByRole("menu", { name: "Actions for 4 threads selected" });
     const shape = [...menu.children].map((node) => node.getAttribute("role") === "separator"
       ? "|" : [...node.querySelectorAll("[role^='menuitem']")].map((item) => item.querySelector("span")?.textContent ?? item.textContent));
-    // The child goes with its parent's tray; the working thread stays.
-    expect(shape).toContainEqual(["Settle 2 Threads", "Archive 4 Threads"]);
+    // The child goes with its parent's tray and counts toward the label; the working thread stays.
+    expect(shape).toContainEqual(["Settle 3 Threads", "Archive 4 Threads"]);
     expect(shape.filter((part) => part === "|")).toHaveLength(shape.length >> 1);
-    expect(within(menu).getByRole("menuitem", { name: "Settle 2 Threads. Skips 1 thread working" })).toBeInTheDocument();
-    await act(async () => { fireEvent.click(within(menu).getByRole("menuitem", { name: /^Settle 2 Threads/ })); });
+    expect(within(menu).getByRole("menuitem", { name: "Settle 3 Threads. Skips 1 thread working" })).toBeInTheDocument();
+    await act(async () => { fireEvent.click(within(menu).getByRole("menuitem", { name: /^Settle 3 Threads/ })); });
     // Only the first request clears the last settle notice, so a refusal of
     // the parent stays shown while the rest settle.
     expect(onSetThreadSettled.mock.calls.map(([thread, settled, options]) => [thread.id, settled, options]))
@@ -6099,8 +6280,51 @@ describe("Sidebar", () => {
     onSetThreadSettled.mockClear();
     refused.add(parent.id);
     fireEvent.contextMenu(row("Root"));
-    await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: /^Settle 2 Threads/ })); });
+    await act(async () => { fireEvent.click(screen.getByRole("menuitem", { name: /^Settle 3 Threads/ })); });
     expect(onSetThreadSettled.mock.calls.map(([thread]) => thread.id)).toEqual([parent.id, child.id, root.id]);
+  });
+
+  it("counts selected sub-threads in the bulk Unsettle label while unsettling only the settled parent", async () => {
+    const parent: NavigationThreadSummary = {
+      ...sharedThread,
+      id: "thread-settled-parent",
+      title: "Settled Parent",
+      updatedAt: sharedThread.updatedAt,
+      settledAt: 1_000,
+      inbox: { inInbox: false },
+    };
+    const child: NavigationThreadSummary = {
+      ...sharedThread,
+      id: "thread-settled-child",
+      title: "Tray Child",
+      updatedAt: sharedThread.updatedAt - 1,
+      parentThreadId: parent.id,
+      inbox: { inInbox: false },
+    };
+    const threads = [parent, child];
+    const onSetThreadSettled = vi.fn(async (
+      thread: NavigationThreadSummary,
+      _settled: boolean,
+    ) => ({
+      backend: thread.source,
+      threadId: thread.id,
+    }));
+    render(<Sidebar backends={backends} browseMode="recents" directories={directories}
+      inboxThreads={threads} threads={threads} loading={false}
+      onArchiveThread={async () => undefined} onSetThreadSettled={onSetThreadSettled}
+      onSetThreadParent={async () => undefined}
+      onSelectThread={() => undefined} onBrowseModeChange={() => undefined}
+      onCreateThread={async () => undefined} onOpenLaunchpad={async () => undefined} />);
+
+    const row = (title: string) => screen.getByRole("button", { name: title });
+    fireEvent.click(row("Settled Parent"), { metaKey: true });
+    fireEvent.click(row("Tray Child"), { metaKey: true });
+    fireEvent.contextMenu(row("Tray Child"));
+    const menu = screen.getByRole("menu", { name: "Actions for 2 threads selected" });
+    expect(within(menu).getByRole("menuitem", { name: "Unsettle 2 Threads" })).toBeInTheDocument();
+    await act(async () => { fireEvent.click(within(menu).getByRole("menuitem", { name: "Unsettle 2 Threads" })); });
+    expect(onSetThreadSettled.mock.calls.map(([thread, settled]) => [thread.id, settled]))
+      .toEqual([[parent.id, false]]);
   });
 
   it("limits each batch action to its compatible thread subset", async () => {

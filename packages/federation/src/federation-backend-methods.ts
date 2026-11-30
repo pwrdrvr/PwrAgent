@@ -133,6 +133,11 @@ export const FEDERATION_BACKEND_METHODS = {
   checkThreadBranchDrift: "backend.checkThreadBranchDrift",
   updateThreadExpectedBranch: "backend.updateThreadExpectedBranch",
   retainThreadBranchDrift: "backend.retainThreadBranchDrift",
+  // Owners advertising `thread_git_actions_v1`: Details › Folders & git.
+  switchThreadBranch: "backend.switchThreadBranch",
+  readThreadCommitPushPlan: "backend.readThreadCommitPushPlan",
+  draftThreadCommitMessage: "backend.draftThreadCommitMessage",
+  commitAndPushThread: "backend.commitAndPushThread",
   submitServerRequest: "backend.submitServerRequest",
   approveGuardianDeniedAction: "backend.approveGuardianDeniedAction",
   runCodexEnvironmentAction: "backend.runCodexEnvironmentAction",
@@ -318,6 +323,17 @@ export const FEDERATION_BACKEND_METHOD_CAPABILITIES: Record<
   [FEDERATION_BACKEND_METHODS.checkThreadBranchDrift]: "thread_navigation",
   [FEDERATION_BACKEND_METHODS.updateThreadExpectedBranch]: "turn_control",
   [FEDERATION_BACKEND_METHODS.retainThreadBranchDrift]: "turn_control",
+  // A branch switch rewrites the thread's expected branch, as
+  // updateThreadExpectedBranch does. Commit & push writes and pushes the
+  // owner's checkout: no stricter grant exists to give it, because
+  // turn_control already lets a peer run an agent turn there that commits
+  // and pushes, and it is the grant mergeThreadPullRequestV1 rides. The plan
+  // and the drafted message exist only to feed that push, and the draft
+  // spends the owner's helper model.
+  [FEDERATION_BACKEND_METHODS.switchThreadBranch]: "turn_control",
+  [FEDERATION_BACKEND_METHODS.readThreadCommitPushPlan]: "turn_control",
+  [FEDERATION_BACKEND_METHODS.draftThreadCommitMessage]: "turn_control",
+  [FEDERATION_BACKEND_METHODS.commitAndPushThread]: "turn_control",
   [FEDERATION_BACKEND_METHODS.submitServerRequest]: "pending_request_control",
   [FEDERATION_BACKEND_METHODS.approveGuardianDeniedAction]: "pending_request_control",
   [FEDERATION_BACKEND_METHODS.runCodexEnvironmentAction]: "environment_actions",
@@ -499,6 +515,10 @@ export const FEDERATION_BACKEND_CONTAINED_DECISIONS = {
   [FEDERATION_BACKEND_METHODS.checkThreadBranchDrift]: "deny",
   [FEDERATION_BACKEND_METHODS.updateThreadExpectedBranch]: "deny",
   [FEDERATION_BACKEND_METHODS.retainThreadBranchDrift]: "deny",
+  [FEDERATION_BACKEND_METHODS.switchThreadBranch]: "deny",
+  [FEDERATION_BACKEND_METHODS.readThreadCommitPushPlan]: "deny",
+  [FEDERATION_BACKEND_METHODS.draftThreadCommitMessage]: "deny",
+  [FEDERATION_BACKEND_METHODS.commitAndPushThread]: "deny",
   [FEDERATION_BACKEND_METHODS.submitServerRequest]: "deny",
   [FEDERATION_BACKEND_METHODS.approveGuardianDeniedAction]: "deny",
   [FEDERATION_BACKEND_METHODS.runCodexEnvironmentAction]: "deny",

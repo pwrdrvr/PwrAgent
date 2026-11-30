@@ -978,6 +978,19 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
   // The copy is kept with the `prepare` that built it: write metrics wrap
   // `prepare`, and a statement compiled before they attach is never counted.
   private putThreadStatement?: { prepare: unknown; statement: BetterSqlite3.Statement };
+  private threadSpendStatement?: { prepare: unknown; statement: BetterSqlite3.Statement };
+  private localThreadPrAttachmentsCache?: {
+    dataVersion: number;
+    threadChanges: number;
+    rows: Array<{
+      backend: AppServerBackendKind;
+      threadId: string;
+      title?: string;
+      snoozedUntil?: number;
+      settledAt?: number;
+      prs: PrSummary[];
+    }>;
+  };
   private readonly subAgentTable: ThreadSubAgentTable;
   private readonly usageActivityTable: ThreadUsageActivityTable;
   /**
@@ -5573,6 +5586,124 @@ export class SqliteOverlayStore implements RemoteThreadTargetStore, OwnerThreadR
       const prs = row?.prs ? JSON.parse(row.prs) as unknown : undefined;
       return Array.isArray(prs) ? prs as PrSummary[] : [];
     });
+  }
+
+  /**
+   * Lists non-archived, non-tombstoned local threads that carry at least one
+   * pull-request attachment, along with their snooze/settle state. Read-only.
+   */
+  listLocalThreadPullRequestAttachments(): Array<{
+    backend: AppServerBackendKind;
+    threadId: string;
+    title?: string;
+    snoozedUntil?: number;
+    settledAt?: number;
+    prs: PrSummary[];
+  }> {
+    const inTransaction = this.stateDb.raw.inTransaction;
+    const dataVersion = this.stateDb.raw.pragma("data_version", { simple: true }) as number;
+    const threadChanges = sqliteThreadChangeVersion(this.stateDb.raw);
+    if (
+      !inTransaction
+      && this.localThreadPrAttachmentsCache
+      && this.localThreadPrAttachmentsCache.dataVersion === dataVersion
+      && this.localThreadPrAttachmentsCache.threadChanges === threadChanges
+    ) {
+      return this.localThreadPrAttachmentsCache.rows;
+    }
+    const rows = this.stateDb.raw.prepare(`
+      SELECT
+        thread_id,
+        snoozed_until,
+        json_extract(payload, '$.backend') AS backend,
+        json_extract(payload, '$.threadId') AS inner_thread_id,
+        json_extract(payload, '$.customTitle') AS custom_title,
+        json_extract(payload, '$.settledAt') AS settled_at,
+        json_extract(payload, '$.prs') AS prs
+      FROM threads
+      WHERE json_valid(payload)
+        AND json_extract(payload, '$.prs') IS NOT NULL
+        AND json_extract(payload, '$.prs') != '[]'
+        AND json_extract(payload, '$.archivedAt') IS NULL
+        AND json_extract(payload, '$.tombstonedAt') IS NULL
+    `).all() as Array<{
+      thread_id: string;
+      snoozed_until: number | null;
+      backend: string | null;
+      inner_thread_id: string | null;
+      custom_title: string | null;
+      settled_at: number | null;
+      prs: string | null;
+    }>;
+    const results: Array<{
+      backend: AppServerBackendKind;
+      threadId: string;
+      title?: string;
+      snoozedUntil?: number;
+      settledAt?: number;
+      prs: PrSummary[];
+    }> = [];
+    for (const row of rows) {
+      let parsedPrs: unknown;
+      try {
+        parsedPrs = row.prs ? JSON.parse(row.prs) : undefined;
+      } catch {
+        continue;
+      }
+      if (!Array.isArray(parsedPrs) || parsedPrs.length === 0) continue;
+      const parsedId = (!row.backend || !row.inner_thread_id)
+        ? parseThreadIdentityKey(row.thread_id)
+        : undefined;
+      const backend = (row.backend ?? parsedId?.backend) as AppServerBackendKind | undefined;
+      const threadId = row.inner_thread_id ?? parsedId?.threadId;
+      if (!backend || !threadId) continue;
+      results.push({
+        backend,
+        threadId,
+        ...(typeof row.custom_title === "string" && row.custom_title.trim() ? { title: row.custom_title.trim() } : {}),
+        ...(typeof row.snoozed_until === "number" && Number.isFinite(row.snoozed_until) ? { snoozedUntil: row.snoozed_until } : {}),
+        ...(typeof row.settled_at === "number" && Number.isFinite(row.settled_at) ? { settledAt: row.settled_at } : {}),
+        prs: parsedPrs as PrSummary[],
+      });
+    }
+    if (!inTransaction) {
+      this.localThreadPrAttachmentsCache = { dataVersion, threadChanges, rows: results };
+    }
+    return results;
+  }
+
+  /**
+   * Sums finalized USD pricing micros across one or more local threads from the
+   * indexed `thread_pricing_summaries` table. Read-only.
+   */
+  readThreadsSpendUsd(threads: readonly { backend: AppServerBackendKind; threadId: string }[]): number {
+    if (threads.length === 0) return 0;
+    const db = this.stateDb.raw;
+    const currentPrepare = Reflect.get(db, "prepare");
+    if (this.threadSpendStatement?.prepare !== currentPrepare) {
+      this.threadSpendStatement = {
+        // Only its identity is kept, never called unbound.
+        prepare: currentPrepare,
+        statement: db.prepare(`
+          SELECT COALESCE(SUM(total_cost_micros), 0) AS micros
+          FROM thread_pricing_summaries
+          WHERE backend = ? AND thread_id = ? AND currency = 'USD'
+        `),
+      };
+    }
+    const stmt = this.threadSpendStatement.statement;
+    let totalMicros = 0;
+    const seen = new Set<string>();
+    for (const thread of threads) {
+      const key = `${thread.backend}:${thread.threadId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const row = stmt.get(thread.backend, thread.threadId) as { micros: number | null } | undefined;
+      if (row && typeof row.micros === "number" && Number.isFinite(row.micros)) {
+        totalMicros += row.micros;
+      }
+    }
+    return Math.round((totalMicros / 1_000_000) * 10_000) / 10_000;
   }
 
   /**
@@ -14557,6 +14688,8 @@ export type OverlayStoreLike = Pick<
   listRecentThreadLockNotes?: SqliteOverlayStore["listRecentThreadLockNotes"];
   rememberRecentThreadLockNote?: SqliteOverlayStore["rememberRecentThreadLockNote"];
   forgetRecentThreadLockNote?: SqliteOverlayStore["forgetRecentThreadLockNote"];
+  listLocalThreadPullRequestAttachments?: SqliteOverlayStore["listLocalThreadPullRequestAttachments"];
+  readThreadsSpendUsd?: SqliteOverlayStore["readThreadsSpendUsd"];
 };
 
 function reliableSubAgentCompletionBoundary(

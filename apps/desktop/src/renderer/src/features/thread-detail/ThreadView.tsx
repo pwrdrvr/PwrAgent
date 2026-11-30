@@ -21,6 +21,7 @@ import type { AgentCommandsStatus } from "../../lib/useThreadSessionState";
 import { useEventCallback } from "../../lib/useEventCallback";
 import { useIncrementalMarkdownRenderer } from "../../lib/markdown-rendering-options";
 import { useDismissedOperatorQuestions } from "../operator-requests/useDismissedOperatorQuestions";
+import type { NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
 import type { NavigationDirectoryView as NavigationDirectorySummary } from "../../lib/navigation-loaded-rows";
 import { applyLaunchpadEnvironmentSetupProgress, type LaunchpadEnvironmentSetupProgress } from "../../lib/launchpad-setup-progress";
 import {
@@ -176,6 +177,7 @@ import { useEditCommitStates } from "./useEditCommitStates";
 import type { HistoryNavControls } from "../chrome/HistoryNavButtons";
 import type { MastheadActionsProps } from "../chrome/MastheadActions";
 import { ThreadFindBar } from "./ThreadFindBar";
+import { TranscriptTerminalActionContext } from "./TranscriptTerminalActionContext";
 import {
   ThreadHeader,
   type StarMapToggleControls,
@@ -783,6 +785,7 @@ export type ThreadViewProps = {
   desktopApi?: DesktopApi;
   initialLoadDurationMs?: number;
   launchpadError?: string;
+  onClearLaunchpadError?: () => void;
   onShowNotice?: (notice: AppNoticeToastNotice) => void;
   onForkThread?: ComposerProps["onForkThread"];
   onCreateSubthread?: ComposerProps["onCreateSubthread"];
@@ -830,6 +833,8 @@ export type ThreadViewProps = {
   monitorJobSuggestionsDefaultEnabled?: boolean;
   platform?: string;
   selectedDirectory?: NavigationDirectorySummary;
+  /** The owner's read of each of the selected thread's folders. */
+  selectedWorkspaceDirectories?: NavigationSelectedDetailResponse["workspaceDirectories"];
   selectedLaunchpad?: NavigationLaunchpadDraft;
   launchpadMachine?: LaunchpadMachineControl;
   /** The selected thread's machine, for the header; see `ThreadHeader`. */
@@ -873,9 +878,12 @@ export type ThreadViewProps = {
   ) => void;
   onClearPickDirectoryError?: () => void;
   setExecutionModeError?: string;
+  onClearExecutionModeError?: () => void;
   setThreadModelSettingsError?: string;
+  onClearThreadModelSettingsError?: () => void;
   worktreeArchiveError?: string;
   skillError?: string;
+  onClearSkillError?: () => void;
   skillLoading?: boolean;
   providerCommands?: ThreadProviderCommand[];
   skills: AppServerSkillSummary[];
@@ -1941,6 +1949,22 @@ export function ThreadView(props: ThreadViewProps) {
       selectedThreadTerminalRemote,
     );
   });
+  const canRunInSelectedThreadTerminal = Boolean(
+    selectedThreadKey && !selectedThreadTerminalDisabledReason,
+  );
+  const runCommandInSelectedThreadTerminal = useEventCallback(
+    (command: string, options?: { cwd?: string }) => {
+      if (!selectedThreadKey || selectedThreadTerminalDisabledReason) return;
+      terminals.runInTerminal({
+        threadKey: selectedThreadKey,
+        command,
+        cwd:
+          selectedThreadTerminalCwd
+          ?? (selectedThreadTerminalRemote ? undefined : options?.cwd),
+        remote: selectedThreadTerminalRemote,
+      });
+    },
+  );
   const acceptedBranchDriftRef = useRef<string | undefined>(undefined);
   const suppressBranchDriftDialogRef = useRef(
     props.suppressBranchDriftDialog ?? false
@@ -3076,6 +3100,7 @@ export function ThreadView(props: ThreadViewProps) {
           launchpadComposerScopeKey: props.pendingLaunchpadCreation?.composerScopeKey,
           launchpadMaterializing,
           launchpadError: props.launchpadError,
+          onClearLaunchpadError: props.onClearLaunchpadError,
           launchpadConfigurationError: props.launchpadConfigurationError,
           onReloadLaunchpadConfiguration: props.onReloadLaunchpadConfiguration,
           onMaterializeLaunchpad: handleMaterializeLaunchpad,
@@ -3122,7 +3147,6 @@ export function ThreadView(props: ThreadViewProps) {
           onComposerInsertRequestHandled: props.onComposerInsertRequestHandled,
           onReviewStarted: handleReviewStarted,
           workspaceActionsBlocked: props.workspaceActionsBlocked,
-          onEditEnvironments: props.onEditEnvironments,
           autoCompaction: props.autoCompaction,
           contextWindow: props.contextWindow,
           onActiveTurnIdChange: props.onActiveTurnIdChange,
@@ -3163,7 +3187,9 @@ export function ThreadView(props: ThreadViewProps) {
           ),
           removeOptimisticMessage: props.removeOptimisticMessage,
           setExecutionModeError: props.setExecutionModeError,
+          onClearExecutionModeError: props.onClearExecutionModeError,
           threadModelSettingsError: props.setThreadModelSettingsError,
+          onClearThreadModelSettingsError: props.onClearThreadModelSettingsError,
           thread: selectedThread,
           threadBusy: props.threadBusy,
           updatingExecutionMode: props.updatingExecutionMode,
@@ -3287,10 +3313,12 @@ export function ThreadView(props: ThreadViewProps) {
         tokenMiserDefaultEnabled={props.tokenMiserDefaultEnabled}
         monitorJobSuggestionsDefaultEnabled={props.monitorJobSuggestionsDefaultEnabled}
         skillError={props.skillError}
+        onClearSkillError={props.onClearSkillError}
         skillLoading={props.skillLoading}
         providerCommands={props.providerCommands ?? []}
         skills={props.skills}
         threads={props.threads}
+        onEditEnvironments={props.onEditEnvironments}
         {...composerModeProps}
       />}
     </div>
@@ -3452,6 +3480,13 @@ export function ThreadView(props: ThreadViewProps) {
             ref={transcriptPanelRef}
             tabIndex={-1}
           >
+            <TranscriptTerminalActionContext.Provider
+              value={
+                canRunInSelectedThreadTerminal
+                  ? runCommandInSelectedThreadTerminal
+                  : undefined
+              }
+            >
             <TranscriptList
               entries={visibleTranscriptEntries}
               prContextThread={selectedThread}
@@ -3556,6 +3591,7 @@ export function ThreadView(props: ThreadViewProps) {
               {...transcriptControls}
               onViewportChange={props.onTranscriptViewportChange}
             />
+            </TranscriptTerminalActionContext.Provider>
             {pendingRequestError ? (
               <TranscriptError desktopApi={props.desktopApi} text={pendingRequestError} />
             ) : null}
@@ -3672,9 +3708,13 @@ export function ThreadView(props: ThreadViewProps) {
             ),
             workspaceActionsBlocked: props.workspaceActionsBlocked,
             onEditEnvironments: props.onEditEnvironments,
-            environmentSetupRunning: selectedThreadEnvironmentSetup?.phase === "setup"
-              && selectedThreadEnvironmentSetup.status === "running",
+            environmentSetup: selectedThreadEnvironmentSetup?.phase === "setup"
+              && selectedThreadEnvironmentSetup.status === "running"
+              ? selectedThreadEnvironmentSetup
+              : undefined,
+            configurationReadOnly: props.threadConfigurationReady === false,
             directories: props.directories,
+            workspaceDirectories: props.selectedWorkspaceDirectories,
             autoFix: {
               backgroundPrPollingEnabled: props.backgroundPrPollingEnabled,
               prAutoDispatchAllowed: props.prAutoDispatchAllowed,

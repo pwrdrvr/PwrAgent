@@ -15,6 +15,7 @@ import type {
 import { isMessagingInteractivePendingRequest } from "./core/messaging-pending-request";
 import { getRbacPolicyService } from "./rbac-policy-service";
 import { getDesktopAutomationService } from "../automations/desktop-automation-service";
+import { getDesktopSettingsService } from "../settings/desktop-settings-singleton";
 import type { MessagingStoreLike } from "./core/messaging-storage";
 import { noteMessagingBindingsChange, setNamedMessagingBindingReader } from "./named-messaging-bindings";
 import type {
@@ -25,6 +26,7 @@ import type {
   MessagingConversationTitleUpdateResult,
 } from "./core/messaging-adapter";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type { ThreadTodosChangedEvent } from "@pwragent/shared/contracts/thread-todos";
 import type { AppServerBackendKind } from "@pwragent/shared/contracts/normalized-app-server";
 import type {
   GenerateMessagingPairingTokenRequest,
@@ -1682,6 +1684,20 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
     return { revokedCount, notifiedCount };
   }
 
+  async handleThreadTodosChanged(event: ThreadTodosChangedEvent): Promise<void> {
+    await Promise.allSettled(
+      this.allControllers().map(async (controller) => {
+        try {
+          await controller.handleThreadTodosChanged(event);
+        } catch (error) {
+          messagingLog.debug?.("messaging controller threadTodosChanged failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }),
+    );
+  }
+
   async listNamedBindings(thread?: { backend: AppServerBackendKind; threadId: string }, includeOffline = false): Promise<MessagingBindingRecord[]> {
     const bindings: MessagingBindingRecord[] = [];
     const read = async (id: string, store: MessagingStoreLike) => {
@@ -1920,6 +1936,7 @@ export class DesktopMessagingRuntime implements MessagingAgentToolService {
       adapter,
       appUpdateControls: () => this.started && !this.pendingAdapterStopReason
         && this.runningAdapters.get(adapter.channel)?.adapter === adapter ? this.appUpdateControls : undefined,
+      resolveAutoCompactionRules: () => getDesktopSettingsService().resolveAutoCompactionRules(),
       requestStore: connection?.storage.requests ?? createMessagingRequestStorage(),
       sourceInstanceId: getDesktopFederationRuntime().messagingSourceInstanceId(),
       attachmentPolicy: config.attachmentPolicy,

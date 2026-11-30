@@ -39,6 +39,86 @@ export function mergeRetiredBindingStatus(
   };
 }
 
+export function mergeRetiredBindingTodo(
+  current: MessagingBindingRecord,
+  expected: MessagingBindingRecord,
+  replacement: MessagingBindingRecord,
+): MessagingBindingRecord | undefined {
+  if (
+    current.revokedAt !== undefined
+    || current.id !== expected.id
+    || current.createdAt !== expected.createdAt
+    || current.backend !== expected.backend
+    || current.threadId !== expected.threadId
+    || current.channel.channel !== expected.channel.channel
+    || current.channel.conversation.id !== expected.channel.conversation.id
+    || current.channel.conversation.kind !== expected.channel.conversation.kind
+    || !isDeepStrictEqual(current.federatedThread, expected.federatedThread)
+    || !isDeepStrictEqual(current.todoSurface, expected.todoSurface)
+    || !isDeepStrictEqual(current.pinnedTodoSurface, expected.pinnedTodoSurface)
+  ) {
+    return undefined;
+  }
+  return {
+    ...current,
+    pinnedTodoSurface: undefined,
+    todoSurface: undefined,
+    updatedAt: Math.max(current.updatedAt, replacement.updatedAt),
+  };
+}
+
+export function mergeUpdatedBindingTodoSurface(
+  current: MessagingBindingRecord,
+  expected: MessagingBindingRecord,
+  replacement: MessagingBindingRecord,
+): MessagingBindingRecord | undefined {
+  if (
+    current.revokedAt !== undefined
+    || current.id !== expected.id
+    || current.createdAt !== expected.createdAt
+    || current.backend !== expected.backend
+    || current.threadId !== expected.threadId
+    || current.channel.channel !== expected.channel.channel
+    || current.channel.conversation.id !== expected.channel.conversation.id
+    || current.channel.conversation.kind !== expected.channel.conversation.kind
+    || !isDeepStrictEqual(current.federatedThread, expected.federatedThread)
+  ) {
+    return undefined;
+  }
+  return {
+    ...current,
+    todoSurface: replacement.todoSurface,
+    pinnedTodoSurface: replacement.pinnedTodoSurface,
+    updatedAt: Math.max(current.updatedAt, replacement.updatedAt),
+  };
+}
+
+export function mergeUpdatedBindingStatusSurface(
+  current: MessagingBindingRecord,
+  expected: MessagingBindingRecord,
+  replacement: MessagingBindingRecord,
+): MessagingBindingRecord | undefined {
+  if (
+    current.revokedAt !== undefined
+    || current.id !== expected.id
+    || current.createdAt !== expected.createdAt
+    || current.backend !== expected.backend
+    || current.threadId !== expected.threadId
+    || current.channel.channel !== expected.channel.channel
+    || current.channel.conversation.id !== expected.channel.conversation.id
+    || current.channel.conversation.kind !== expected.channel.conversation.kind
+    || !isDeepStrictEqual(current.federatedThread, expected.federatedThread)
+  ) {
+    return undefined;
+  }
+  return {
+    ...current,
+    statusSurface: replacement.statusSurface,
+    pinnedStatusSurface: replacement.pinnedStatusSurface,
+    updatedAt: Math.max(current.updatedAt, replacement.updatedAt),
+  };
+}
+
 export function threadContextForAdmissionState(
   _binding: MessagingBindingRecord,
   state: MessagingThreadAdmissionState,

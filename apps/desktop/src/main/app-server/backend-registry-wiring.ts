@@ -1126,6 +1126,7 @@ export function createDesktopBackendRegistry(options?: DesktopBackendRegistryOpt
                 ? ports.boundedCommandCapture : undefined,
               starMapHandler: ports.starMapHandler,
               threadTodoHandler: ports.threadTodoHandler,
+              terminalOutputHandler: ports.terminalOutputHandler,
               openAIDecisionsHandler: ports.openAIDecisionsHandler,
               researchHandler: context.backend === "codex" ? ports.advertisedResearchHandler : ports.mcpResearchHandler,
               researchDecisionsReady: await ports.isResearchDecisionsReady(),

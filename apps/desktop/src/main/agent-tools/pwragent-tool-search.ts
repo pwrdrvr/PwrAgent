@@ -30,6 +30,7 @@ Search when the user wants to:
 - Manage PwrAgent MCP connections and app access; inspect what connections a thread received.
 - Discover or invoke live tools from this thread's selected MCP connections, including tools added after registration. Use search_mcp_tools and call_mcp_tool.
 - Read or navigate the Star Map, locate thread cards or project clouds, highlight threads, change the map lens or filters.
+- List or read output from the current thread's integrated terminals.
 - Retrieve exact output preserved by Token Miser, including searching, reading lines, or reading grouped results.
 Use a short action query, or exact tool names. Each exact tool name is always returned. Search separately for unrelated tasks. Otherwise returns up to 3 matching tools (maximum 5), within an 8,000-character budget; a single larger definition stays complete. No match means the catalog lacks a matching capability. Follow returned instructions and permissions. Search performs no action.
 In Code Mode: text(await tools.pwragent__tool_search({query: "read thread"})). Emit the returned string directly so schemas stay intact. Then call the returned codeModeName on tools with arguments matching inputSchema. Deferred tools remain callable. Prefer a bulk tool when available; otherwise batch repeated calls in one cell and print compact aggregate results. Respect noMatchReason; do not invent tool names.`;
@@ -65,6 +66,8 @@ const SEARCH_ALIASES: Record<string, string> = {
   create_issue: "github gitlab issue open create new file bug",
   update_issue: "github gitlab issue edit update close reopen labels",
   merge_pull_request: "github gitlab mr merge request pr pull request merge squash rebase land",
+  list_thread_terminals: "terminal shell console sessions tabs discover current output",
+  read_terminal_output: "terminal shell console output logs ansi raw plain screen snapshot cursor",
   list_stacks: "stack restack gh stack rebase stack stacked PR stacked pull requests layer order catalog",
   plan_stack_operation: "stack restack gh stack rebase stack stacked PR adopt remove layer forecast",
   apply_stack_operation: "stack restack sync add branch adopt remove layer",

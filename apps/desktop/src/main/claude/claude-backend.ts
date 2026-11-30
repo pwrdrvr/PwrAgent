@@ -14,6 +14,7 @@ import type {
 } from "@anthropic-ai/claude-agent-sdk";
 import { loadClaudeAgentSdk } from "./claude-sdk";
 import type { OwnedAgentToolMcpRegistration } from "../agent-tools/agent-tool-mcp-server";
+import { hasInlineReasoningBodyText } from "@pwragent/shared/codex-protocol-items";
 import { isClaudeAuthenticationFailure } from "@pwragent/shared/claude-authentication";
 import { subAgentActivityChanges } from "@pwragent/shared/sub-agent-activity-lines";
 import type {
@@ -40,6 +41,7 @@ import type {
   AppServerThreadMessagePart,
   AppServerThreadPlanEntry,
   AppServerThreadPlanStep,
+  AppServerThreadReasoningEntry,
   AppServerThreadReplay,
   AppServerThreadReviewEntry,
   AppServerThreadSummary,
@@ -91,6 +93,7 @@ import {
 } from "./claude-usage";
 import { PlanLimitStore } from "../app-server/plan-limit-store";
 import { claudeCommandActivity, groupClaudeActivities } from "./claude-activity";
+import { ClaudeTurnReasoningTracker, type ClaudeReasoningMutation } from "./claude-reasoning";
 import { claudeSubAgentTranscriptEntries } from "./claude-subagent-transcript";
 import { backUpRewindFiles, recordRewoundFiles, restoreRewindFiles } from "./claude-rewind-backup";
 import { ClaudeSessionStore, type ClaudeSession } from "./claude-session-store";
@@ -482,6 +485,15 @@ type RunningTurn = {
   pendingSteers: Set<string>;
   /** The SDK emits one assistant message per content block, sharing an id. */
   completedMessageText: Map<string, string>;
+  /** Streamed text/reasoning entry ids not yet persisted to disk. */
+  unsavedStreamedIds: Set<string>;
+  /** Monotonic first-observed sequence for streamed messages and reasoning entries. */
+  entryOrder: Map<string, number>;
+  entryOrderSeq: number;
+  /** Current SSE message id for this turn's stream_events; never leaks across turns. */
+  streamMessageId: string;
+  /** Tracks live and reconciled thinking/redacted_thinking blocks for this turn. */
+  reasoning: ClaudeTurnReasoningTracker;
   /** ReportFindings calls the CLI has not yet accepted, by tool-use id. */
   pendingReports: Map<string, { report: ClaudeFindingsReport; model?: string; input: unknown }>;
   /** Some successful tools update existing state without adding transcript entries. */
@@ -702,15 +714,30 @@ function claudeSavedEntryHash(entry: AppServerThreadEntry): string {
 }
 
 /** A session read before the turn has no baseline yet; the caller sets it. */
-function claudeTurn(authSequence: number, session?: ClaudeSession, followUp = false): RunningTurn {
-  return {
+function claudeTurn(threadId: string, authSequence: number, session?: ClaudeSession, followUp = false): RunningTurn {
+  const turnId = randomUUID();
+  const entries = new Map<string, AppServerThreadEntry>();
+  const entryOrder = new Map<string, number>();
+  let entryOrderSeq = 0;
+  const unsavedStreamedIds = new Set<string>();
+  const turn: RunningTurn = {
     ended: claudeDeferred(),
-    turnId: randomUUID(), authSequence, startedAt: Date.now(), entries: new Map(), savedEntries: new Map(), pendingSteers: new Set(),
-    completedMessageText: new Map(), pendingReports: new Map(), hasCompletedToolActivity: false, fileDiffs: [],
+    turnId, authSequence, startedAt: Date.now(), entries, savedEntries: new Map(), pendingSteers: new Set(),
+    completedMessageText: new Map(), unsavedStreamedIds, entryOrder, entryOrderSeq: 0, streamMessageId: "",
+    reasoning: new ClaudeTurnReasoningTracker(threadId, turnId, entries, undefined, (id) => {
+      if (!entryOrder.has(id)) {
+        entryOrderSeq = Math.max(entryOrderSeq, turn.entryOrderSeq) + 1;
+        turn.entryOrderSeq = entryOrderSeq;
+        entryOrder.set(id, entryOrderSeq);
+      }
+      if (!turn.savedEntries.has(id)) unsavedStreamedIds.add(id);
+    }),
+    pendingReports: new Map(), hasCompletedToolActivity: false, fileDiffs: [],
     artifactCalls: new Map(), codeToolUseIds: new Set(), lastResultSeq: 0,
     usageBaseline: session?.modelUsage, needsUsageBaseline: Boolean(session?.sdkSessionId) && !session?.modelUsage,
     ...(followUp ? { followUp, started: true } : {}),
   };
+  return turn;
 }
 
 /** One input pump owns the SDK's stdin until the live session closes. */
@@ -1186,6 +1213,12 @@ export class ClaudeBackend {
     }
   }
 
+  /** One listed durable thread, matching `listThreads()` membership without scanning every file. */
+  async readListedThreadSummary(threadId: string): Promise<AppServerThreadSummary | undefined> {
+    const session = await this.store.readListedSession(threadId);
+    return session ? this.threadSummary(session) : undefined;
+  }
+
   private threadDeletionBusy(threadId: string): boolean {
     return this.sessions.has(threadId) || this.starting.has(threadId)
       || this.rewinding.has(threadId) || this.rewindQueries.has(threadId);
@@ -1280,6 +1313,23 @@ export class ClaudeBackend {
     return replayWithEntries(replay, entries, mintEntryCursorPagination(
       entries, page.hasOlderEntries, (entry) => !isOverlayOwnedTranscriptEntry(entry),
     ));
+  }
+
+  /**
+   * O(1) lookup of one reasoning entry for targeted deferred-body hydration
+   * (`display.resource === "reasoning"`), avoiding full-thread replay assembly,
+   * activity grouping, and SQLite origin queries when expanding a thought.
+   */
+  async readReasoningEntry(
+    threadId: string,
+    entryId: string,
+    turnId?: string,
+  ): Promise<AppServerThreadReasoningEntry | undefined> {
+    const liveEntry = this.sessions.get(threadId)?.turn?.entries.get(entryId);
+    const candidate = liveEntry ?? (await this.store.transcript(threadId)).entryById(entryId);
+    if (candidate?.type !== "reasoning") return undefined;
+    if (turnId && candidate.turn?.id !== turnId) return undefined;
+    return candidate;
   }
 
   /**
@@ -1484,7 +1534,7 @@ export class ClaudeBackend {
     const { threadId } = params;
     const controller = new AbortController();
     this.starting.set(threadId, controller);
-    const turn = claudeTurn(++this.authSequence);
+    const turn = claudeTurn(threadId, ++this.authSequence);
     let live: LiveSession | undefined;
     try {
       const { executable, version } = await this.requireInstallation();
@@ -1773,7 +1823,7 @@ export class ClaudeBackend {
     }
     if (live.turn) throw new ClaudeTurnActiveError("A Claude turn is already active for this thread.");
     if (live.closing || this.sessions.get(threadId) !== live) return undefined;
-    const turn = claudeTurn(++this.authSequence, live.session);
+    const turn = claudeTurn(threadId, ++this.authSequence, live.session);
     live.turn = turn;
     live.lastTurnId = turn.turnId;
     // Claude runs prompts in order, so a dropped prompt's result comes before
@@ -1986,10 +2036,49 @@ export class ClaudeBackend {
 
   /** Save entries of the open turn, and remember what was saved. */
   private async appendTurnEntries(threadId: string, turn: RunningTurn, entries: AppServerThreadEntry[]): Promise<void> {
+    let batch = entries;
+    if (entries.length > 0 && turn.unsavedStreamedIds.size > 0) {
+      // Flush any earlier unsaved streamed text or non-empty reasoning entries
+      // ahead of later entries (e.g. steer user messages or notices) so disk
+      // history matches live first-observed order in every interleaving.
+      const incomingIds = new Set(entries.map((entry) => entry.id));
+      const maxOrder = Math.max(...entries.map((entry) => turn.entryOrder.get(entry.id) ?? Infinity));
+      const preceding: AppServerThreadEntry[] = [];
+      for (const id of [...turn.unsavedStreamedIds]) {
+        if (incomingIds.has(id)) continue;
+        const entry = turn.entries.get(id);
+        if (!entry) {
+          turn.unsavedStreamedIds.delete(id);
+          continue;
+        }
+        if ((turn.entryOrder.get(id) ?? Infinity) < maxOrder) {
+          // Leave empty/whitespace-only thinking blocks unpersisted so omitted
+          // reasoning never creates a ghost row on disk.
+          if (entry.type === "reasoning" && !hasInlineReasoningBodyText(entry)) continue;
+          preceding.push(entry);
+        }
+      }
+      if (preceding.length > 0) {
+        batch = [...preceding, ...entries].sort(
+          (left, right) => (turn.entryOrder.get(left.id) ?? Infinity) - (turn.entryOrder.get(right.id) ?? Infinity),
+        );
+      }
+    }
     // Hash before the write: a change made while it runs is saved again at the turn's end.
-    const hashes = entries.map((entry) => [entry.id, claudeSavedEntryHash(entry)] as const);
-    await this.store.append(threadId, entries);
-    for (const [id, hash] of hashes) turn.savedEntries.set(id, hash);
+    const hashes = batch.map((entry) => [entry.id, claudeSavedEntryHash(entry)] as const);
+    await this.store.append(threadId, batch);
+    for (const [id, hash] of hashes) {
+      turn.savedEntries.set(id, hash);
+      turn.unsavedStreamedIds.delete(id);
+    }
+  }
+
+  /** Persist completed reasoning entries and forward their live notifications. */
+  private async applyReasoningMutation(
+    threadId: string, turn: RunningTurn, mutation: ClaudeReasoningMutation,
+  ): Promise<void> {
+    if (mutation.persisted.length > 0) await this.appendTurnEntries(threadId, turn, mutation.persisted);
+    for (const notification of mutation.notifications) await this.emit(notification);
   }
 
   /**
@@ -2048,7 +2137,6 @@ export class ClaudeBackend {
   private async consume(live: LiveSession): Promise<void> {
     const session = live.session;
     const threadId = session.thread.id;
-    let messageId = "";
     let failure: string | undefined;
     const iterator = live.query![Symbol.asyncIterator]();
     try {
@@ -2145,8 +2233,13 @@ export class ClaudeBackend {
         if (topLevel) live.lastActivitySeq = live.messageSeq;
         if (turn && message.type === "stream_event" && !message.parent_tool_use_id) {
           const event = message.event;
-          if (event.type === "message_start") messageId = event.message.id;
-          if (event.type === "content_block_delta" && event.delta.type === "text_delta" && messageId) {
+          if (event.type === "message_start") {
+            turn.streamMessageId = event.message.id;
+            await this.applyReasoningMutation(threadId, turn, turn.reasoning.onMessageStart(turn.streamMessageId));
+          } else if (event.type === "content_block_start" && turn.streamMessageId) {
+            await this.applyReasoningMutation(threadId, turn, turn.reasoning.onContentBlockStart(turn.streamMessageId, event.index, event.content_block));
+          } else if (event.type === "content_block_delta" && event.delta.type === "text_delta" && turn.streamMessageId) {
+            const messageId = turn.streamMessageId;
             const previous = turn.entries.get(messageId);
             const entry: AppServerThreadMessageEntry = {
               type: "message", id: messageId, role: "assistant",
@@ -2154,9 +2247,20 @@ export class ClaudeBackend {
               turn: { id: turn.turnId, status: "in_progress" },
             };
             turn.entries.set(messageId, entry);
+            if (!turn.entryOrder.has(messageId)) {
+              turn.entryOrderSeq += 1;
+              turn.entryOrder.set(messageId, turn.entryOrderSeq);
+            }
+            if (!turn.savedEntries.has(messageId)) turn.unsavedStreamedIds.add(messageId);
             await this.emit({ method: "item/agentMessage/delta", params: {
               threadId, turnId: turn.turnId, itemId: messageId, delta: event.delta.text,
             } });
+          } else if (event.type === "content_block_delta" && event.delta.type === "thinking_delta" && turn.streamMessageId) {
+            await this.applyReasoningMutation(threadId, turn, turn.reasoning.onThinkingDelta(turn.streamMessageId, event.index, event.delta.thinking));
+          } else if (event.type === "content_block_stop") {
+            await this.applyReasoningMutation(threadId, turn, turn.reasoning.onContentBlockStop(event.index));
+          } else if (event.type === "message_stop") {
+            await this.applyReasoningMutation(threadId, turn, turn.reasoning.onMessageStop());
           }
         }
         if (message.type === "rate_limit_event") {
@@ -2170,7 +2274,7 @@ export class ClaudeBackend {
         // turn's account must not wait past its own end.
         if (message.type === "result") live.accountChecked.resolve();
         if (turn) await this.consumeCompleteMessage(message, live, turn);
-        await this.consumeNotice(message, live, turn, messageId);
+        await this.consumeNotice(message, live, turn, turn?.streamMessageId ?? "");
         // This banner can stop execution without a result on an open input
         // stream. Do not wait for another message to end the desktop turn.
         if (turn && message.type === "system" && message.subtype === "informational" && message.prevent_continuation) {
@@ -2287,7 +2391,7 @@ export class ClaudeBackend {
 
   /** Claude answers a settled task on its own; the desktop shows that as a turn. */
   private async startFollowUpTurn(live: LiveSession): Promise<void> {
-    const turn = claudeTurn(++this.authSequence, live.session, true);
+    const turn = claudeTurn(live.session.thread.id, ++this.authSequence, live.session, true);
     live.turn = turn;
     live.lastTurnId = turn.turnId;
     if (live.followUpTimer) clearTimeout(live.followUpTimer);
@@ -2469,6 +2573,9 @@ export class ClaudeBackend {
     let { failure } = outcome;
     const status = cancelled ? "cancelled" : failure ? "failed" : "completed";
     const end = { turnId, status, startedAt: turn.startedAt, completedAt: Date.now() } as const;
+    // Settle any still-streaming thinking blocks before persisting the turn end
+    // so cold replays never retain an in_progress or empty reasoning row.
+    const settledReasoning = turn.reasoning.settleActive(end.completedAt);
     // A live read and a task row that outlives the turn use these stamps.
     for (const entry of turn.entries.values()) {
       entry.turn = { id: turnId, status, startedAt: end.startedAt, completedAt: end.completedAt };
@@ -2486,6 +2593,7 @@ export class ClaudeBackend {
     for (const id of live.toolRows.keys()) if (!running.has(id)) live.toolRows.delete(id);
     try {
       await release?.();
+      for (const notification of settledReasoning.notifications) await this.emit(notification);
       const diagnostics = {
         threadId, turnId, status: cancelled ? "cancelled" : failure ? "failed" : "completed",
         receivedResult: Boolean(turn.lastResult), ...turn.resultSummary, pendingSteerCount: turn.pendingSteers.size,
@@ -2560,7 +2668,7 @@ export class ClaudeBackend {
     const hasResponse = turn.hasCompletedToolActivity || [...turn.entries.values()].some((entry) =>
       entry.type === "message"
         ? entry.role === "assistant" && entry.text.trim()
-        : !entry.id.startsWith("notice:"));
+        : entry.type !== "reasoning" && !entry.id.startsWith("notice:"));
     if (!failure && !turn.followUp && message.subtype === "success" && message.result?.trim() === ""
       && !hasResponse && !turn.titlePrompt?.trimStart().startsWith("/")) {
       failure = "Claude completed without a response or any tool activity. Try sending the message again.";
@@ -3275,19 +3383,30 @@ export class ClaudeBackend {
       } });
     }
     if (message.type === "assistant" && (!message.parent_tool_use_id || turn.codeToolUseIds.has(message.parent_tool_use_id))) {
-      const text = message.parent_tool_use_id ? "" : message.message.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n");
-      if (text) {
-        // A later text block of the same message must extend, not replace,
-        // the text an earlier block completed.
-        // Streamed deltas already include the current block. Only completed
-        // blocks may contribute to the prefix when its final frame arrives.
-        const completed = turn.completedMessageText.get(message.message.id);
-        const prior = completed ? `${completed}\n` : "";
-        turn.completedMessageText.set(message.message.id, prior + text);
-        const entry: AppServerThreadMessageEntry = { type: "message", id: message.message.id, role: "assistant", text: prior + text, turn: { id: turnId } };
-        turn.entries.set(entry.id, entry);
-        await this.appendTurnEntries(threadId, turn, [entry]);
-        await this.emit({ method: "item/completed", params: { threadId, turnId, item: { id: entry.id, type: "agentMessage", text: entry.text } } });
+      if (!message.parent_tool_use_id) {
+        await this.applyReasoningMutation(threadId, turn, turn.reasoning.onMessageStart(message.message.id));
+        const text = message.message.content.flatMap((block) => block.type === "text" ? [block.text] : []).join("\n");
+        let emittedText = false;
+        for (const block of message.message.content) {
+          if (block.type === "thinking" || block.type === "redacted_thinking") {
+            await this.applyReasoningMutation(threadId, turn, turn.reasoning.onAssistantBlock(message.message.id, block));
+            continue;
+          }
+          if (block.type === "text" && text && !emittedText) {
+            emittedText = true;
+            // A later text block of the same message must extend, not replace,
+            // the text an earlier block completed.
+            // Streamed deltas already include the current block. Only completed
+            // blocks may contribute to the prefix when its final frame arrives.
+            const completed = turn.completedMessageText.get(message.message.id);
+            const prior = completed ? `${completed}\n` : "";
+            turn.completedMessageText.set(message.message.id, prior + text);
+            const entry: AppServerThreadMessageEntry = { type: "message", id: message.message.id, role: "assistant", text: prior + text, turn: { id: turnId } };
+            turn.entries.set(entry.id, entry);
+            await this.appendTurnEntries(threadId, turn, [entry]);
+            await this.emit({ method: "item/completed", params: { threadId, turnId, item: { id: entry.id, type: "agentMessage", text: entry.text } } });
+          }
+        }
       }
       for (const block of message.message.content) {
         if (block.type !== "tool_use") continue;

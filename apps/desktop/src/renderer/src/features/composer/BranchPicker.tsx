@@ -513,7 +513,7 @@ export function formatBranchRelativeTime(
  */
 export function buildLocalBranchPickerOptions(
   threadBranch: string | undefined,
-  directory?: NavigationDirectorySummary,
+  directory?: Pick<NavigationDirectorySummary, "gitStatus">,
 ): LaunchpadBranchOption[] {
   const current = normalizeSelectableLaunchpadBranch(threadBranch);
   const checkedOutInProject = normalizeSelectableLaunchpadBranch(directory?.gitStatus?.currentBranch);

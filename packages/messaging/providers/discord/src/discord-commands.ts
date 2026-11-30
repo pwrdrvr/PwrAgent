@@ -117,6 +117,13 @@ const DISCORD_COMMAND_DEFINITIONS: Array<
   },
   {
     contexts: COMMAND_CONTEXTS,
+    description: "Show open to-do cards for the bound PwrAgent thread.",
+    integration_types: COMMAND_INTEGRATION_TYPES,
+    name: "todos",
+    type: ApplicationCommandType.ChatInput,
+  },
+  {
+    contexts: COMMAND_CONTEXTS,
     description: "Continue a Claude thread after its session was deleted.",
     integration_types: COMMAND_INTEGRATION_TYPES,
     name: "continue",

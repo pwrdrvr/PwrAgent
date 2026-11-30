@@ -1,16 +1,33 @@
+import type { FederationCapability, FederationTarget } from "./federation";
 import type { AppServerBackendKind } from "./normalized-app-server";
 
 /**
  * Git writes the Details rail runs in a thread's primary checkout: switching
  * its branch, and committing and pushing its changes. The owner resolves the
  * checkout from its own record of the thread; the renderer never names a
- * path. A federated thread's checkout is on another machine, so these run
- * only for threads this instance owns.
+ * path. A peer's thread names its owner, which runs the action in its own
+ * checkout as `THREAD_GIT_ACTIONS_CAPABILITY`.
  */
 export type ThreadGitActionTarget = {
   backend: AppServerBackendKind;
   threadId: string;
+  /** Set for a peer's thread; its owner runs the action. */
+  federationTarget?: FederationTarget;
 };
+
+/**
+ * The owner answers `backend.switchThreadBranch`,
+ * `backend.readThreadCommitPushPlan`, `backend.draftThreadCommitMessage` and
+ * `backend.commitAndPushThread` for its own threads. A viewer offers neither
+ * the branch switch nor Commit & push on an older owner's threads.
+ */
+export const THREAD_GIT_ACTIONS_CAPABILITY = "thread_git_actions_v1" satisfies FederationCapability;
+
+/**
+ * The owner's `no_checkout` refusal. A viewer on another machine shows it as
+ * the owner wrote it, so it names the machine by its role, not as "this".
+ */
+export const THREAD_GIT_NO_CHECKOUT_MESSAGE = "This thread has no checkout on the machine that owns it.";
 
 /** Why a thread Git action did not run. */
 export type ThreadGitActionRefusalReason =
@@ -18,7 +35,7 @@ export type ThreadGitActionRefusalReason =
   | "busy"
   /** The thread is locked, or is moving workspaces. */
   | "locked"
-  /** The thread has no checkout on this machine. */
+  /** The thread has no checkout on the instance that owns it. */
   | "no_checkout"
   /** Uncommitted or untracked changes would be carried onto the new branch. */
   | "dirty"
@@ -41,7 +58,11 @@ export type ThreadGitActionRefusalReason =
   /** The request itself is malformed (a blank or option-like branch name). */
   | "invalid"
   /** Git ran and failed. */
-  | "failed";
+  | "failed"
+  /** The owning instance predates these actions. */
+  | "unsupported"
+  /** The owning instance does not grant this one turn control. */
+  | "forbidden";
 
 export type ThreadGitActionRefusal = {
   ok: false;

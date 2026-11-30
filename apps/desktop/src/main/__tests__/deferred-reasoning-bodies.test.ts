@@ -1,3 +1,7 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type { Query, SDKMessage, SessionMessage } from "@anthropic-ai/claude-agent-sdk";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type {
   AppServerBackendKind,
@@ -5,6 +9,9 @@ import type {
   AppServerThreadReplay,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import { ClaudeBackend } from "../claude/claude-backend";
+import { CLAUDE_REDACTED_THINKING_SUMMARY } from "../claude/claude-reasoning";
+import { ClaudeSessionStore } from "../claude/claude-session-store";
 import {
   readThreadForPeer,
 } from "../federation/federation-owner-thread-reads";
@@ -319,5 +326,213 @@ describe("deferred reasoning body loading over local IPC and Federation", () => 
         display: { resource: "reasoning", reasoning: { entryId: "missing-entry" } },
       }),
     ).rejects.toThrow("Reasoning details are no longer available. Reload the thread.");
+  });
+
+  it("defers and hydrates real ClaudeBackend thinking, redacted_thinking, and sub-agent reasoning over IPC and Federation", async () => {
+    const store = new SqliteOverlayStore(db);
+    setDesktopOverlayStoreForTests(store);
+    const claudeRoot = await mkdtemp(path.join(os.tmpdir(), "pwragent-claude-deferred-"));
+    const claudeStore = new ClaudeSessionStore(claudeRoot);
+    const fullThinking = `Investigating Claude reasoning cache.\n${"Detailed internal step for deferral.\n".repeat(160)}`;
+    const subAgentThinking = `Auditing sub-agent worktree.\n${"Sub-agent reasoning detail.\n".repeat(120)}`;
+    const sdkSessionId = "5a85c1ad-85c1-4930-ae19-50f721ad13dd";
+    const turnDone = Promise.withResolvers<void>();
+
+    const claudeBackend = new ClaudeBackend({
+      store: claudeStore,
+      inspectInstallation: async () => ({
+        available: true,
+        executable: "/usr/local/bin/claude",
+        version: "2.1.330",
+        authStatus: "signed-in",
+        authMethod: "claude-account",
+      }),
+      discoverModels: async () => [],
+      readCatalog: async () => ({ commands: [], skills: [] }),
+      readMcpServers: async () => [],
+      query: () => {
+        async function* stream(): AsyncGenerator<SDKMessage> {
+          yield { type: "system", subtype: "init", session_id: sdkSessionId } as SDKMessage;
+          yield { type: "stream_event", parent_tool_use_id: null, event: { type: "message_start", message: { id: "msg_real_1" } } } as SDKMessage;
+          yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 0, content_block: { type: "thinking", thinking: "" } } } as SDKMessage;
+          yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_delta", index: 0, delta: { type: "thinking_delta", thinking: fullThinking } } } as SDKMessage;
+          yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_stop", index: 0 } } as SDKMessage;
+          yield { type: "assistant", parent_tool_use_id: null, message: { id: "msg_real_1", content: [{ type: "thinking", thinking: fullThinking, signature: "sig" }] } } as SDKMessage;
+          yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_start", index: 1, content_block: { type: "redacted_thinking", data: "opaque-encrypted-blob" } } } as SDKMessage;
+          yield { type: "stream_event", parent_tool_use_id: null, event: { type: "content_block_stop", index: 1 } } as SDKMessage;
+          yield { type: "assistant", parent_tool_use_id: null, message: { id: "msg_real_1", content: [{ type: "redacted_thinking", data: "opaque-encrypted-blob" }] } } as SDKMessage;
+          yield { type: "assistant", parent_tool_use_id: null, message: { id: "msg_real_1", content: [{ type: "text", text: "All checked." }] } } as SDKMessage;
+          yield { type: "result", subtype: "success", is_error: false, result: "All checked." } as SDKMessage;
+        }
+        return Object.assign(stream(), {
+          close: vi.fn(),
+          initializationResult: vi.fn().mockResolvedValue({ mcp_servers_applied: true }),
+          supportedModels: vi.fn().mockResolvedValue([]),
+          supportedCommands: vi.fn().mockResolvedValue([]),
+          accountInfo: vi.fn().mockResolvedValue({}),
+          setPermissionMode: vi.fn().mockResolvedValue(undefined),
+          interrupt: vi.fn().mockResolvedValue(undefined),
+        }) as unknown as Query;
+      },
+      getSubagentMessages: async (sessionId: string, agentId: string) =>
+        sessionId === sdkSessionId && agentId === "agent1"
+          ? [
+            {
+              type: "user", uuid: "u1", session_id: sessionId, parent_tool_use_id: "toolu_parent", parent_agent_id: null,
+              message: { role: "user", content: "Inspect sub-agent" },
+            },
+            {
+              type: "assistant", uuid: "a1", session_id: sessionId, parent_tool_use_id: "toolu_parent", parent_agent_id: null,
+              message: { id: "sub_msg_1", role: "assistant", content: [{ type: "thinking", thinking: subAgentThinking, signature: "sig" }] },
+            },
+            {
+              type: "assistant", uuid: "a2", session_id: sessionId, parent_tool_use_id: "toolu_parent", parent_agent_id: null,
+              message: { id: "sub_msg_1", role: "assistant", content: [{ type: "text", text: "Sub-agent done." }] },
+            },
+          ] as SessionMessage[]
+          : [],
+      emit: async (event) => {
+        if (event.notification.method === "turn/completed") turnDone.resolve();
+      },
+      request: async () => undefined,
+      cancelRequest: async () => undefined,
+    });
+
+    try {
+      const { threadId } = await claudeBackend.startThread({ cwd: claudeRoot, executionMode: "default" });
+      const { turnId } = await claudeBackend.startTurn({ threadId, input: [{ type: "text", text: "Check reasoning" }] });
+      await turnDone.promise;
+
+      const registry = createDesktopBackendRegistry({
+        codexClient: buildStubCodexClient() as never,
+        overlayStore: store,
+        messagingStore: null,
+      });
+      (registry as unknown as { claudeBackend: ClaudeBackend }).claudeBackend = claudeBackend;
+
+      // Cold transcript read defers both thinking and redacted_thinking over Federation.
+      const coldOwner = await readThreadForPeer(registry, {
+        backend: "claude",
+        threadId,
+        display: { resource: "transcript", deferReasoningBodies: true },
+        viewOnly: true,
+      });
+      const coldMaterialized = materializeFederationThreadRead(projectFederationThreadRead(coldOwner));
+      const deferredReasonings = coldMaterialized.replay.entries.filter(
+        (entry): entry is AppServerThreadReasoningEntry => entry.type === "reasoning",
+      );
+      expect(deferredReasonings).toHaveLength(2);
+      expect(deferredReasonings[0]).toMatchObject({
+        id: "reasoning:msg_real_1:0",
+        status: "completed",
+        summary: [],
+        content: [],
+        bodyDeferred: true,
+        bodyRef: { backend: "claude", threadId, turnId, entryId: "reasoning:msg_real_1:0" },
+      });
+      expect(deferredReasonings[0]?.preview).toContain("Investigating Claude reasoning cache.");
+      expect((deferredReasonings[0]?.preview?.length ?? 0)).toBeLessThanOrEqual(96);
+      expect(deferredReasonings[1]).toMatchObject({
+        id: "reasoning:msg_real_1:1",
+        status: "completed",
+        summary: [],
+        content: [],
+        preview: CLAUDE_REDACTED_THINKING_SUMMARY,
+        bodyDeferred: true,
+        bodyRef: { backend: "claude", threadId, turnId, entryId: "reasoning:msg_real_1:1" },
+      });
+      expect(Buffer.byteLength(JSON.stringify(coldMaterialized), "utf8")).toBeLessThan(4_000);
+      expect(JSON.stringify(coldMaterialized)).not.toContain("opaque-encrypted-blob");
+
+      // Hydrate thinking block over Federation: must use O(1) readReasoningEntry,
+      // not a full-thread readThread or SQLite readThreadMessageOrigins query.
+      const readThreadSpy = vi.spyOn(claudeBackend, "readThread");
+      const originSqlSpy = vi.spyOn(store, "readThreadMessageOrigins");
+      readThreadSpy.mockClear();
+      originSqlSpy.mockClear();
+      const hydratedThinking = materializeFederationThreadRead(projectFederationThreadRead(await readThreadForPeer(registry, {
+        backend: "claude",
+        threadId,
+        display: { resource: "reasoning", reasoning: { turnId, entryId: "reasoning:msg_real_1:0" } },
+        viewOnly: true,
+      })));
+      expect(readThreadSpy).not.toHaveBeenCalled();
+      expect(originSqlSpy).not.toHaveBeenCalled();
+      expect(hydratedThinking.replay.entries).toEqual([
+        expect.objectContaining({
+          type: "reasoning",
+          id: "reasoning:msg_real_1:0",
+          summary: [],
+          content: [fullThinking],
+        }),
+      ]);
+      expect(hydratedThinking.replay.entries[0]).not.toHaveProperty("bodyDeferred");
+
+      // Hydrate redacted_thinking block over local IPC (also O(1) without full-thread read).
+      const hydratedRedacted = await registry.readThread({
+        backend: "claude",
+        threadId,
+        display: { resource: "reasoning", reasoning: { turnId, entryId: "reasoning:msg_real_1:1" } },
+        viewOnly: true,
+      });
+      expect(readThreadSpy).not.toHaveBeenCalled();
+      expect(originSqlSpy).not.toHaveBeenCalled();
+      expect(hydratedRedacted.replay.entries).toEqual([
+        expect.objectContaining({
+          type: "reasoning",
+          id: "reasoning:msg_real_1:1",
+          summary: [CLAUDE_REDACTED_THINKING_SUMMARY],
+          content: [],
+        }),
+      ]);
+
+      // Cold sub-agent transcript read defers reasoning and hydrates by deterministic ID.
+      const subAgentThreadId = `claude-subagent:${threadId}:agent1`;
+      const coldSubAgent = materializeFederationThreadRead(projectFederationThreadRead(await readThreadForPeer(registry, {
+        backend: "claude",
+        threadId: subAgentThreadId,
+        display: { resource: "transcript", deferReasoningBodies: true },
+        viewOnly: true,
+      })));
+      const deferredSubAgentReasoning = coldSubAgent.replay.entries.find(
+        (entry): entry is AppServerThreadReasoningEntry => entry.type === "reasoning",
+      );
+      expect(deferredSubAgentReasoning).toMatchObject({
+        id: "reasoning:sub_msg_1:0",
+        status: "completed",
+        summary: [],
+        content: [],
+        bodyDeferred: true,
+        bodyRef: {
+          backend: "claude",
+          threadId: subAgentThreadId,
+          turnId: "claude-subagent",
+          entryId: "reasoning:sub_msg_1:0",
+        },
+      });
+      expect(deferredSubAgentReasoning?.preview).toContain("Auditing sub-agent worktree.");
+      expect((deferredSubAgentReasoning?.preview?.length ?? 0)).toBeLessThanOrEqual(96);
+
+      const hydratedSubAgent = materializeFederationThreadRead(projectFederationThreadRead(await readThreadForPeer(registry, {
+        backend: "claude",
+        threadId: subAgentThreadId,
+        display: {
+          resource: "reasoning",
+          reasoning: { turnId: "claude-subagent", entryId: "reasoning:sub_msg_1:0" },
+        },
+        viewOnly: true,
+      })));
+      expect(hydratedSubAgent.replay.entries).toEqual([
+        expect.objectContaining({
+          type: "reasoning",
+          id: "reasoning:sub_msg_1:0",
+          summary: [],
+          content: [subAgentThinking],
+        }),
+      ]);
+    } finally {
+      await claudeBackend.close();
+      await rm(claudeRoot, { recursive: true, force: true });
+    }
   });
 });

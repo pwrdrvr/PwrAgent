@@ -24,6 +24,7 @@ import type {
 import type { PwrAgentFederationHandler } from "../agent-tools/pwragent-federation-agent-tools";
 import type { PwrAgentStarMapHandler } from "../agent-tools/pwragent-star-map-agent-tools";
 import type { PwrAgentThreadTodoHandler } from "../agent-tools/pwragent-thread-todo-agent-tools";
+import type { TerminalOutputToolHandler } from "../agent-tools/pwragent-terminal-output-tools";
 import type { MessagingAgentToolService } from "../messaging/messaging-agent-tool-service";
 import type {
   AgentThreadActions,
@@ -66,6 +67,7 @@ export interface RegistryHandlers {
   agentThreadActions?: AgentThreadActions;
   starMapHandler?: PwrAgentStarMapHandler;
   threadTodoHandler?: PwrAgentThreadTodoHandler;
+  terminalOutputHandler?: TerminalOutputToolHandler;
   federatedThreadMessageHandler?: PwrAgentFederatedThreadMessageHandler;
   federatedThreadInspectionHandler?: PwrAgentFederatedThreadInspectionHandler;
   federatedThreadMutationHandler?: PwrAgentFederatedThreadMutationHandler;

@@ -12,6 +12,7 @@ import {
   discoverCodexBackendForTest,
 } from "./helpers/backend-registry-fixture";
 import { createDesktopBackendRegistry } from "../app-server/backend-registry-wiring";
+import * as backendRegistry from "../app-server/backend-registry";
 import { AcpBackendAdapter } from "../app-server/acp-backend-adapter";
 import fc from "fast-check";
 import {
@@ -39,6 +40,9 @@ import type {
   LinkedDirectorySummary,
 } from "@pwragent/shared/contracts/normalized-app-server";
 import type { AgentEvent } from "@pwragent/shared/contracts/agent";
+import type { ThreadTodo } from "@pwragent/shared/contracts/thread-todos";
+import { ThreadTodoFeed } from "../thread-todos/thread-todo-feed";
+import { listLocalTodoOwnerThreads } from "../thread-todos/thread-todo-operations";
 import type {
   BackendAccountSummary,
   BackendAcpSessionRuntimeState,
@@ -2974,6 +2978,71 @@ describe("DesktopBackendRegistry", () => {
     });
     expect(replace).not.toHaveBeenCalled();
     await registry.close();
+  });
+
+  it.each(["recovers", "stays unavailable"] as const)("preserves To-do ownership when startup fails and Codex %s", async (outcome) => {
+    const thread = (id: string): AppServerThreadSummary => ({
+      id, source: "codex", title: id, titleSource: "explicit", linkedDirectories: [],
+    });
+    const previous = thread("previous-live");
+    const saved = thread("saved-but-archived");
+    const live = thread("current-live");
+    let startup = false;
+    const client = new MockBackendClient({});
+    const providerLists = vi.spyOn(client, "listThreads").mockImplementation(async (params, diagnostics) => {
+      if (params?.archived) return [];
+      if (diagnostics?.callerReason === "startup-provider-refresh" || (startup && outcome === "stays unavailable")) {
+        throw new Error("Codex unavailable");
+      }
+      return startup ? [live] : [previous];
+    });
+    const registry = createDesktopBackendRegistry({
+      codexClient: client,
+      overlayStore: createOverlayStoreMock(),
+      discoverLocalAcpAgents: async () => [],
+      resolveCodexRuntimeCommand: async () => ({ command: "/fixture/codex" }),
+      providerThreadSnapshotStore: {
+        list: () => [{ backend: "codex", observedAt: 1, threads: [saved] }],
+        replace: vi.fn(),
+      },
+    });
+    const getRegistry = vi.spyOn(backendRegistry, "getDesktopBackendRegistry").mockReturnValue(registry);
+    const cards = [previous, saved, live].map(({ id }): ThreadTodo => ({
+      id, backend: "codex", threadId: id, kind: "reminder", status: "open", title: id, createdAt: 1, updatedAt: 1,
+    }));
+    const feed = new ThreadTodoFeed({
+      readOpenCards: () => cards,
+      loadOwners: listLocalTodoOwnerThreads,
+      managedThreadKeys: () => new Set(),
+      withDispatchDefaults: async (todos) => todos,
+      mergeMethods: () => ({ defaultMethod: "squash", byProject: {} }),
+    }, () => {});
+    const unsubscribe = registry.onEvent((event) => feed.handleBackendEvent(event));
+    onTestFinished(async () => {
+      unsubscribe();
+      getRegistry.mockRestore();
+      await registry.close();
+    });
+
+    expect((await feed.snapshot()).todos.map(({ threadId }) => threadId)).toEqual([previous.id]);
+    providerLists.mockClear();
+    expect((await listLocalTodoOwnerThreads()).map(({ id }) => id)).toEqual([previous.id]);
+    expect(providerLists).not.toHaveBeenCalled();
+
+    // A navigation snapshot may be useful during a failed refresh. Eligible
+    // cards must come from a complete provider inventory or the last good feed.
+    startup = true;
+    await registry.refreshProvidersAtStartup(issueProviderDiscoveryPermit("startup"));
+    expect(registry.getStartupProviderRefreshStatus()?.state).toBe("degraded");
+    await feed.idle();
+    expect((await feed.snapshot()).todos.map(({ threadId }) => threadId))
+      .toEqual([outcome === "recovers" ? live.id : previous.id]);
+    expect((await registry.listThreads({ enrichDirectories: false })).map(({ id }) => id)).toEqual([saved.id]);
+    if (outcome === "recovers") {
+      expect((await listLocalTodoOwnerThreads()).map(({ id }) => id)).toEqual([live.id]);
+    }
+    const ownerReads = providerLists.mock.calls.filter(([, diagnostics]) => diagnostics?.callerReason === "thread-todo-owners");
+    expect(ownerReads.map(([params]) => params?.enrichDirectories)).toEqual([false]);
   });
 
   async function createSelectedCodexRegistry(codexClient: MockBackendClient) {

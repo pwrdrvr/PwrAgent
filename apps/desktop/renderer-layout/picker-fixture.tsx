@@ -35,6 +35,11 @@ const options: LaunchpadBranchOption[] = names.map((name, index) => ({
   inUse: index % 2 === 1,
 }));
 
+// Reactions already on the thread, from `?current=<JSON array>`; none by default.
+const reactionCurrent: string[] = JSON.parse(
+  new URLSearchParams(window.location.search).get("current") ?? "[]",
+);
+
 function Fixture() {
   const [branch, setBranch] = useState("main");
   const [reviewBase, setReviewBase] = useState("main");
@@ -91,7 +96,7 @@ function Fixture() {
         </button>
         <ReactionPicker
           anchorRef={reactionAnchor}
-          current={[]}
+          current={reactionCurrent}
           open={reactionsOpen}
           onDismiss={() => setReactionsOpen(false)}
           onSelect={() => undefined}

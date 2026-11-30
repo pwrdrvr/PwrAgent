@@ -658,6 +658,7 @@ const COMMAND_VERB_PERMISSIONS: Record<string, MessagingPermissionId> = {
   schedule: "thread.control.schedule",
   scheduled: "thread.control.schedule",
   status: "thread.status.view",
+  todos: "thread.status.view",
   continue: "message.reply",
   review: "message.reply",
   detach: "thread.detach",
@@ -685,6 +686,7 @@ export function permissionForCommandVerb(
  */
 export const STATUS_ACTION_PERMISSIONS: Record<string, MessagingPermissionId> = {
   "status:refresh": "thread.status.view",
+  "status:todos": "thread.status.view",
   "status:model": "thread.settings.model",
   "status:set-model": "thread.settings.model",
   "status:reasoning": "thread.settings.reasoning",
@@ -745,7 +747,68 @@ export function permissionForActionId(
   if (actionId.startsWith("skills:")) {
     return "thread.settings.skills";
   }
+  // Pinned to-do navigator actions: read/paging stays on status view; closing
+  // cards requires organize; pre-dispatch config and dispatch map to the
+  // matching thread/tool permissions.
+  if (actionId.startsWith("todo:")) {
+    return permissionForTodoActionId(actionId);
+  }
   return STATUS_ACTION_PERMISSIONS[actionId];
+}
+
+function permissionForTodoActionId(
+  actionId: string,
+): MessagingPermissionId | undefined {
+  switch (actionId) {
+    case "todo:prev":
+    case "todo:next":
+    case "todo:refresh":
+    case "todo:back":
+    case "todo:config:back":
+    case "todo:full-access:cancel":
+      return "thread.status.view";
+    case "todo:dismiss":
+    case "todo:done":
+      return "thread.control.organize";
+    case "todo:config:provider":
+    case "todo:config:set-provider":
+    case "todo:config:model":
+    case "todo:config:set-model":
+      return "thread.settings.model";
+    case "todo:config:reasoning":
+    case "todo:config:set-reasoning":
+      return "thread.settings.reasoning";
+    case "todo:config:speed":
+    case "todo:config:set-speed":
+      return "thread.settings.fast_mode";
+    case "todo:config:machine":
+    case "todo:config:set-machine":
+      return "federation.remote_control";
+    case "todo:config:access":
+    case "todo:config:set-access":
+      return "thread.settings.execution_mode";
+    case "todo:config:work-mode":
+    case "todo:config:set-work-mode":
+    case "todo:config:placement":
+    case "todo:config:set-placement":
+    case "todo:dispatch:start_thread":
+      return "thread.new";
+    case "todo:dispatch:send_message":
+      return "tools.thread_orchestration";
+    case "todo:dispatch:merge_pull_request":
+    case "todo:dispatch:add_forge_hands_off_rule":
+      return "tools.forge_write";
+    case "todo:dispatch:start_review":
+      return "message.reply";
+    case "todo:full-access:accept":
+    case "todo:full-access:dismiss":
+      return "thread.execution.full_access";
+    default:
+      if (actionId.startsWith("todo:config:model:")) {
+        return "thread.settings.model";
+      }
+      return "thread.status.view";
+  }
 }
 
 /**

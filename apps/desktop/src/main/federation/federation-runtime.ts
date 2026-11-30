@@ -9,6 +9,7 @@ import { containedFederationNotificationAllowed } from "@pwragent/federation/fed
 import { FEDERATION_MEMBER_ROLE_DECLARE_METHOD, FEDERATION_PEER_ROLE_METHOD, FEDERATION_PEER_ROLE_CHANGED_METHOD } from "@pwragent/federation/federation-backend-methods";
 import type { FederationPeerRole } from "@pwragent/shared/contracts/federation";
 import { applicationHost as app, getOwnerHostServices } from "../owner-host";
+import type { TerminalOutputSource } from "../terminal/terminal-output-reader";
 import { installOwnerEgressPolicy } from "./owner-egress-policy";
 import {
   clearGatewayAssignedMemberRole,
@@ -43,6 +44,7 @@ import {
   readThreadPullRequestMergeThread,
 } from "../pr-status/thread-pull-request-merge";
 import { mergeThreadPullRequestForPeer } from "../pr-status/thread-pull-request-merge-federation";
+import { serveThreadGitActionsForPeer } from "../app-server/thread-git-actions-federation";
 import { FEDERATION_THREAD_TODO_CAPABILITIES, FEDERATION_THREAD_TODO_METHODS, registerFederationThreadTodoHandlers,
   type ThreadTodoOperation, type ThreadTodoOperationRequest, type ThreadTodoOperationResponse } from "./federation-thread-todos";
 import {
@@ -839,6 +841,7 @@ export const DEFAULT_CAPABILITIES: FederationCapability[] = [
   "thread_research",
   "agent_notifications",
   "thread_settle_snooze",
+  "thread_git_actions_v1",
 ];
 
 const REMOTE_THREAD_SUMMARY_EVENT_CONSUMER_ID =
@@ -6535,6 +6538,17 @@ export class DesktopFederationRuntime {
     return this.ensureLocalInstanceId();
   }
 
+  /** Local owner reads only; no peer routing or viewer control capability. */
+  ownerTerminalOutputSource(): TerminalOutputSource {
+    return {
+      ownerInstanceId: () => this.localFederationInstanceId(),
+      list: async (context) => (await this.ptyService?.listForOwnerThread(context)) ?? [],
+      replay: (context, terminalId) => this.ptyService?.outputForOwnerThread(context, terminalId),
+      snapshot: async (context, terminalId) =>
+        await this.ptyService?.snapshotForOwnerThread(context, terminalId),
+    };
+  }
+
   /**
    * All known assignments, self-assigning the local instance on first read.
    * Includes tombstones — this is the protocol/persistence view; renderer
@@ -8574,6 +8588,11 @@ function localBackendOperations(
       return await mergeThreadPullRequestForPeer(request, async (owned) =>
         await mergeThreadPullRequest(peerThreadPullRequestMergeDeps(), owned, rpcOptions));
     },
+    // A peer's Details › Folders & git branch switch and Commit & push. The
+    // router already required turn_control; each reads only its allowlisted
+    // fields, runs as this instance's own window's request, and sends the
+    // push URLs back without credentials.
+    ...serveThreadGitActionsForPeer(() => getDesktopBackendRegistry()),
     // A peer's requests for this instance's projects. The router already
     // required turn_control; the service validates and applies them exactly
     // as it does this instance's own window's.

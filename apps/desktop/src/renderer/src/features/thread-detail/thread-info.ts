@@ -143,9 +143,14 @@ export type ThreadInfoRowFacts = {
   pr?: { pr: PrSummary; more: number };
   model?: string;
   context?: ThreadInfoContext;
+  settled?: boolean;
+  snoozed?: boolean;
 };
 
-export type ThreadInfoContext = NonNullable<NavigationThreadSummary["contextWindow"]>;
+export type ThreadInfoContext = NonNullable<NavigationThreadSummary["contextWindow"]> & {
+  /** Compaction threshold as a percent of the effective window, when an auto-compaction rule applies. */
+  compactAtPercent?: number;
+};
 
 export function threadInfoRowFacts(
   thread: NavigationThreadSummary,

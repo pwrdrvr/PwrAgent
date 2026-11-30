@@ -1,5 +1,6 @@
 import { PWRAGENT_THREAD_REVIEW_OPERATION_NAMES } from "@pwragent/shared/contracts/thread-reviews";
 import { PWRAGENT_THREAD_TODO_OPERATION_NAMES } from "@pwragent/shared/contracts/thread-todos";
+import { PWRAGENT_TERMINAL_OUTPUT_TOOL_NAMES } from "./pwragent-terminal-output-tools";
 
 /**
  * Advisory and local resource-checkout coordination tools. Excludes
@@ -41,4 +42,5 @@ export const PWRAGENT_AUTO_APPROVED_SELF_GOVERNED_TOOLS: readonly string[] = [
   ...PWRAGENT_THREAD_REVIEW_OPERATION_NAMES,
   ...PWRAGENT_ADVISORY_RESOURCE_CHECKOUT_TOOLS,
   ...PWRAGENT_CURRENT_THREAD_METADATA_TOOLS,
+  ...PWRAGENT_TERMINAL_OUTPUT_TOOL_NAMES,
 ];

@@ -154,12 +154,19 @@ export function ThreadInfoCard(props: {
   const cost = info.cost;
 
   if (props.row) {
+    const rowPhase = phase === "idle"
+      ? props.row.settled
+        ? "settled"
+        : props.row.snoozed
+          ? "snoozed"
+          : phase
+      : phase;
     return (
       <ThreadInfoRowLayout
         row={props.row}
         title={title}
         dot={dot}
-        phase={phase}
+        phase={rowPhase}
         since={facts?.updatedAt
           ? facts.running && !facts.ownerOffline ? "now" : sinceLabel(facts.updatedAt, now)
           : undefined}
@@ -432,6 +439,12 @@ function ThreadInfoRowLayout(props: {
                   className="thread-info-card__context-used"
                   style={{ width: `${contextPercent}%` }}
                 />
+                {row.context.compactAtPercent !== undefined ? (
+                  <span
+                    className="thread-info-card__context-mark"
+                    style={{ left: `${row.context.compactAtPercent}%` }}
+                  />
+                ) : null}
               </span>
             </span>
             <span className="thread-info-card__fact-meta">{Math.round(contextPercent)}%</span>

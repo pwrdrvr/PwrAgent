@@ -21,7 +21,14 @@ function rowBytes(rows: readonly unknown[], start = 0, remaining = NAVIGATION_RE
 
 export function retainedIndexBytes(index: NavigationQueryIndex, sharedRows: number, budget: number,
   sizeRows: (rows: readonly unknown[], start: number, remaining: number) => number = rowBytes): number {
-  let bytes = Buffer.byteLength(JSON.stringify({ ...index, threads: [], directories: [], inputRequestThreadKeys: [],
+  let bytes = Buffer.byteLength(JSON.stringify({
+    ...index,
+    threads: [],
+    directories: [],
+    inputRequestThreadKeys: [],
+    ...(index.approvalRequestThreadKeys ? { approvalRequestThreadKeys: [] } : {}),
+    ...(index.userInputRequestThreadKeys ? { userInputRequestThreadKeys: [] } : {}),
+    ...(index.openQuestionThreadKeys ? { openQuestionThreadKeys: [] } : {}),
     ...(index.stacks ? { stacks: [] } : {}),
   }));
   for (const [offset, stack] of (index.stacks ?? []).entries()) {
@@ -33,6 +40,9 @@ export function retainedIndexBytes(index: NavigationQueryIndex, sharedRows: numb
   if (bytes <= budget) bytes += sizeRows(index.threads, sharedRows, budget - bytes);
   if (bytes <= budget) bytes += sizeRows(index.directories, 0, budget - bytes);
   if (bytes <= budget && index.inputRequestThreadKeys) bytes += rowBytes([...index.inputRequestThreadKeys], 0, budget - bytes);
+  if (bytes <= budget && index.approvalRequestThreadKeys) bytes += rowBytes([...index.approvalRequestThreadKeys], 0, budget - bytes);
+  if (bytes <= budget && index.userInputRequestThreadKeys) bytes += rowBytes([...index.userInputRequestThreadKeys], 0, budget - bytes);
+  if (bytes <= budget && index.openQuestionThreadKeys) bytes += rowBytes([...index.openQuestionThreadKeys], 0, budget - bytes);
   return bytes;
 }
 

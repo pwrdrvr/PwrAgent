@@ -1109,6 +1109,20 @@ export type ThreadListCallerReason =
   | "workspace-handoff"
   | (string & {});
 
+export type RegistryThreadListParams = {
+  archived?: boolean;
+  backend?: AppServerBackendKind;
+  callerReason?: ThreadListCallerReason;
+  enrichDirectories?: boolean;
+  skipPendingDirectoryEnrichment?: boolean;
+  requireComplete?: boolean;
+  filter?: string;
+  forceRefresh?: boolean;
+  limit?: number;
+  maxPages?: number;
+  skipArchivedMetadataRefresh?: boolean;
+};
+
 export type StartupProviderThreadRefresh = Readonly<{
   backends: readonly AppServerBackendKind[];
   threads: readonly AppServerThreadSummary[];
@@ -1123,6 +1137,8 @@ export type McpGatewayConversationConsent = {
 
 export type ThreadListCacheState = {
   archived: boolean;
+  backend?: AppServerBackendKind;
+  completeCodexInventory?: boolean;
   observationSequence?: number;
   lookupOnly?: boolean;
   retainedById?: Map<string, AppServerThreadSummary>;

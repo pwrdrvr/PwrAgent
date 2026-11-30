@@ -6,6 +6,7 @@ import type {
   FactoryRun,
 } from "@pwragent/shared/factory-autopilot";
 import {
+  evaluateClientAutoMergeReadiness,
   FactoryAutopilotEngine,
   type FactoryAutopilotStore,
   type FactoryRunEvent,
@@ -187,13 +188,13 @@ const opArb: fc.Arbitrary<Op> = fc.oneof(
 );
 
 type Scenario = {
-  mode: "off" | "observe" | "enforce";
+  mode: "off" | "observe" | "semi_auto" | "enforce";
   requireVerifyCmd: boolean;
   ops: Op[];
 };
 
 const scenarioArb: fc.Arbitrary<Scenario> = fc.record({
-  mode: fc.constantFrom("off" as const, "observe" as const, "enforce" as const),
+  mode: fc.constantFrom("off" as const, "observe" as const, "semi_auto" as const, "enforce" as const),
   requireVerifyCmd: fc.boolean(),
   ops: fc.array(opArb, { minLength: 3, maxLength: 24, size: "max" }),
 });
@@ -846,5 +847,91 @@ describe("FactoryAutopilotEngine wide model-based bug hunt", () => {
       expect(merged.run.status).toBe("completed");
       expect(merged.effects.some((e) => e.kind === "run_post_merge")).toBe(false);
     }
+  });
+
+  it("semi_auto never emits autonomous agent dispatches and client auto-merge cancels on any head change or non-clean state", () => {
+    fc.assert(
+      fc.property(
+        fc.constantFrom<"open" | "closed" | "merged">("open", "closed", "merged"),
+        fc.boolean(),
+        fc.constantFrom<0 | 1>(0, 1),
+        fc.constantFrom<"passed" | "failed" | "pending" | "absent" | "conflict">("passed", "failed", "pending", "absent", "conflict"),
+        fc.constantFrom<"clean" | "mergeable" | "conflicting" | "dirty" | "blocked" | "unknown">("clean", "mergeable", "conflicting", "dirty", "blocked", "unknown"),
+        fc.boolean(),
+        fc.boolean(),
+        fc.boolean(),
+        (lifecycle, draft, headIdx, checksState, mergeableState, handsOff, mergeHeld, forgeAutomationPaused) => {
+          const store = new InMemoryFactoryAutopilotStore();
+          let clock = Date.UTC(2026, 10, 29, 12, 0, 0);
+          const engine = new FactoryAutopilotEngine(store, { now: () => ++clock });
+          const policy = makePolicy("semi_auto", false);
+          const attached = engine.attachOrUpdateManualPr({
+            projectKey: PROJECT_KEY,
+            repository: REPOSITORY,
+            repositoryId: REPO_ID,
+            prNumber: 940,
+            title: "Semi-auto client merge invariant",
+            url: "https://github.com/org/repo/pull/940",
+            policy,
+            headOid: HEADS[0],
+            baseOid: BASE_OID,
+            draft: false,
+            checksState: "pending",
+            mergeableState: "clean",
+          });
+          expect(attached.effects).toEqual([]);
+
+          const armed = engine.applyEvent(PROJECT_KEY, attached.run.id, {
+            kind: "client_merge_queued",
+            prNumber: 940,
+            prUrl: "https://github.com/org/repo/pull/940",
+            headOid: HEADS[0],
+            armedBy: "operator",
+            at: ++clock,
+          });
+          expect(armed.effects).toEqual([]);
+          expect(armed.run.clientMergeQueue?.status).toBe("waiting");
+
+          const observedHead = HEADS[headIdx];
+          const readiness = evaluateClientAutoMergeReadiness(
+            armed.run,
+            { lifecycle, draft, headOid: observedHead, checksState, mergeableState },
+            { handsOff, mergeHeld, forgeAutomationPaused },
+          );
+          const shouldBeReady = lifecycle === "open"
+            && !draft
+            && observedHead === HEADS[0]
+            && checksState === "passed"
+            && (mergeableState === "clean" || mergeableState === "mergeable")
+            && !handsOff
+            && !mergeHeld
+            && !forgeAutomationPaused;
+          expect(readiness.ready).toBe(shouldBeReady);
+
+          // Applying pr_observed with a moved head or terminal lifecycle MUST clear waiting status.
+          const afterObserve = engine.applyEvent(PROJECT_KEY, attached.run.id, {
+            kind: "pr_observed",
+            prNumber: 940,
+            prUrl: "https://github.com/org/repo/pull/940",
+            headOid: observedHead,
+            baseOid: BASE_OID,
+            draft,
+            lifecycle,
+            checksState,
+            mergeableState,
+            at: ++clock,
+          });
+          expect(afterObserve.effects).toEqual([]);
+          if (lifecycle === "merged") {
+            expect(afterObserve.run.clientMergeQueue?.status).toBe("merged");
+          } else if (lifecycle === "closed" || observedHead !== HEADS[0]) {
+            expect(afterObserve.run.clientMergeQueue?.status).toBe("cancelled");
+          } else {
+            expect(afterObserve.run.clientMergeQueue?.status).toBe("waiting");
+          }
+        },
+      ),
+      { numRuns: 60 },
+    );
   });
 });

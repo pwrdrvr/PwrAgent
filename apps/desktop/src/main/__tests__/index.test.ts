@@ -1019,11 +1019,12 @@ describe("bootstrapApp", async () => {
     expect(events.filter((name) => name.startsWith("registry.on"))).toEqual([
       "registry.onCodexAppServerRestartStatusChanged", "registry.onThreadArchiveSweepStatusChanged",
     ]);
-    assertOwnerHooksBeforeWork(events, [...coreHandlers, "research.subscribe"], ["maintenance.start"]);
-    // Both owners observe mount membership before navigation and intake start.
+    assertOwnerHooksBeforeWork(events, [...coreHandlers, "research.subscribe", "factoryAutopilot.subscribe"], ["maintenance.start"]);
+    // Both owners observe Factory Autopilot turn/queue lifecycle and mount membership before navigation and intake start.
+    expect(events.filter((name) => name === "factoryAutopilot.subscribe")).toHaveLength(1);
     expect(events.filter((name) => name === "operatorRequestMounts.subscribe")).toHaveLength(1);
     assertOwnerHooksBeforeWork(events, [
-      ...handlers, "research.subscribe", "threadTodos.subscribe", "operatorRequests.subscribe", "operatorRequests.prune",
+      ...handlers, "research.subscribe", "factoryAutopilot.subscribe", "threadTodos.subscribe", "operatorRequests.subscribe", "operatorRequests.prune",
       "operatorRequestMounts.subscribe",
     ], ["navigation.start", "scheduled.start", "automations.start", "gateway.start", "federation.start", "messaging.start"]);
     // Auto-compaction dispatches through the registry, so it observes only once every handler is bound.

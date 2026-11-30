@@ -3569,6 +3569,83 @@ describe("ThreadView", () => {
     expect(screen.getByRole("button", { name: "Start thread" })).toBeInTheDocument();
   });
 
+  it("lets a new thread's Where panel edit its workspace's environments", async () => {
+    const selectedDirectory = {
+      key: "directory:/Users/fixture-user/github/PwrAgnt",
+      kind: "directory",
+      label: "PwrAgnt",
+      path: "/Users/fixture-user/github/PwrAgnt",
+      threadKeys: [],
+      needsAttentionCount: 0,
+    } satisfies NavigationDirectorySummary;
+    const onEditEnvironments = vi.fn();
+
+    render(
+      <ThreadView
+        addOptimisticUserMessage={(_text) => "optimistic-1"}
+        backends={[
+          {
+            kind: "codex",
+            label: "Codex app server",
+            available: true,
+            methods: ["thread/start", "turn/start"],
+            capabilities: {
+              listThreads: true,
+              createThread: true,
+              resumeThread: true,
+              renameThread: false,
+              readThread: true,
+              startTurn: true,
+              interruptTurn: false,
+              steerTurn: false,
+              transcriptPagination: true,
+              toolUse: false,
+              approvalRequests: false,
+              multiDirectoryThreads: true,
+            },
+            executionModes: [{ mode: "default", label: "Default Access", available: true, isDefault: true }],
+          },
+        ]}
+        clearPendingRequest={() => undefined}
+        composerDisabled={false}
+        loading={false}
+        loadingMore={false}
+        messageCount={0}
+        selectedDirectory={selectedDirectory}
+        selectedLaunchpad={{
+          backend: "codex",
+          createdAt: 1000,
+          directoryKey: selectedDirectory.key,
+          directoryKind: selectedDirectory.kind,
+          directoryLabel: selectedDirectory.label,
+          directoryPath: selectedDirectory.path,
+          executionMode: "default",
+          prompt: "",
+          updatedAt: 1000,
+          workMode: "local",
+          codexEnvironmentOptions: [{
+            id: "environment",
+            name: "PwrAgnt",
+            sourcePath: "/Users/fixture-user/github/PwrAgnt/.codex/environments/environment.toml",
+            actions: [],
+          }],
+        }}
+        skills={[]}
+        transcriptEntries={[]}
+        onEditEnvironments={onEditEnvironments}
+        onLoadOlder={async () => undefined}
+        removeOptimisticMessage={(_id) => undefined}
+      />
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /^Where:/ }));
+    const where = screen.getByRole("dialog", { name: "Where this thread runs" });
+    fireEvent.click(within(where).getByRole("button", { name: /^Environment(?::|$)/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit environments…" }));
+
+    expect(onEditEnvironments).toHaveBeenCalledWith("/Users/fixture-user/github/PwrAgnt");
+  });
+
   it("names a sub-thread launchpad's parent beside the input, until it is detached", async () => {
     const selectedDirectory = {
       key: "subthread:codex:thread-parent:new-worktree",

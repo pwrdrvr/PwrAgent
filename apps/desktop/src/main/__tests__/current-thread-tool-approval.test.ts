@@ -13,6 +13,7 @@ import { buildResourceCheckoutToolDefinitions } from "../agent-tools/pwragent-re
 import { buildPwrAgentThreadToolDefinitions } from "../agent-tools/pwragent-thread-agent-tools";
 import { buildPwrAgentThreadReviewToolDefinitions } from "../agent-tools/pwragent-thread-review-agent-tools";
 import { buildPwrAgentThreadTodoToolDefinitions } from "../agent-tools/pwragent-thread-todo-agent-tools";
+import { buildTerminalOutputToolDefinitions } from "../agent-tools/pwragent-terminal-output-tools";
 import { pwragentToolSkipsAgentApproval } from "../app-server/acp-host-tool-approval";
 import { claudeAllowedTools } from "../claude/claude-permissions";
 
@@ -96,6 +97,7 @@ const SELF_GOVERNED_TOOL_DEFINITIONS = [
   ...buildPwrAgentThreadToolDefinitions(undefined).filter((def) =>
     (PWRAGENT_CURRENT_THREAD_METADATA_TOOLS as readonly string[]).includes(def.name),
   ),
+  ...buildTerminalOutputToolDefinitions(undefined),
 ];
 
 const OPERATOR_GATED_MUTATIONS = [

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   CommitAndPushThreadResponse,
   ThreadCommitPushPlan,
@@ -46,6 +46,13 @@ export function CommitPushDialog(props: {
 }) {
   const { api, target } = props;
   const { backend, threadId } = target;
+  // A peer's thread names its owner, which reads, drafts and pushes there.
+  const ownerInstanceId = target.federationTarget?.scope === "remote" ? target.federationTarget.instanceId : undefined;
+  const requestTarget = useMemo<ThreadGitActionTarget>(() => ({
+    backend,
+    threadId,
+    ...(ownerInstanceId ? { federationTarget: { scope: "remote", instanceId: ownerInstanceId } } : {}),
+  }), [backend, ownerInstanceId, threadId]);
   const titleId = useId();
   const remoteId = useId();
   const messageId = useId();
@@ -74,7 +81,7 @@ export function CommitPushDialog(props: {
 
   const requestDraft = useCallback((): void => {
     setDraft("drafting");
-    void apiRef.current.draftThreadCommitMessage({ backend, threadId }).then((result) => {
+    void apiRef.current.draftThreadCommitMessage(requestTarget).then((result) => {
       if (!mountedRef.current) return;
       if (!result.ok) {
         setDraft("failed");
@@ -85,12 +92,12 @@ export function CommitPushDialog(props: {
     }, () => {
       if (mountedRef.current) setDraft("failed");
     });
-  }, [backend, threadId]);
+  }, [requestTarget]);
 
   // One read per opening; a draft only when there is something to describe.
   useEffect(() => {
     let current = true;
-    void apiRef.current.readThreadCommitPushPlan({ backend, threadId }).then((result) => {
+    void apiRef.current.readThreadCommitPushPlan(requestTarget).then((result) => {
       if (!current) return;
       if (!result.ok) {
         setPlanState({ kind: "error", message: result.message });
@@ -104,7 +111,7 @@ export function CommitPushDialog(props: {
       if (current) setPlanState({ kind: "error", message: reason instanceof Error ? reason.message : String(reason) });
     });
     return () => { current = false; };
-  }, [backend, requestDraft, threadId]);
+  }, [requestDraft, requestTarget]);
 
   const plan = planState.kind === "ready" ? planState.plan : undefined;
   const chosen = plan?.remotes.find((entry) => entry.name === remote);
@@ -119,7 +126,7 @@ export function CommitPushDialog(props: {
     if (running || blocked || !runnable || !chosen) return;
     setRunning(true);
     setError(undefined);
-    void apiRef.current.commitAndPushThread({ backend, threadId, message, remote: chosen.name }).then((result) => {
+    void apiRef.current.commitAndPushThread({ ...requestTarget, message, remote: chosen.name }).then((result) => {
       if (!mountedRef.current) return;
       setRunning(false);
       if (result.ok) {

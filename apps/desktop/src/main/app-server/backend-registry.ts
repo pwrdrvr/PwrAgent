@@ -333,6 +333,7 @@ import {
   type NavigationLaunchpadDefaults,
   applyNavigationLaunchpadProviderSettingsPatch,
   buildThreadIdentityKey,
+  classifyPendingServerRequestAttentionKind,
   navigationLaunchpadProviderKey,
   parseThreadIdentityKey,
   resolveDefaultLaunchpadExecutionMode,
@@ -595,6 +596,7 @@ import type { PwrAgentStarMapHandler } from "../agent-tools/pwragent-star-map-ag
 import {
   type PwrAgentThreadTodoHandler,
 } from "../agent-tools/pwragent-thread-todo-agent-tools";
+import type { TerminalOutputToolHandler } from "../agent-tools/pwragent-terminal-output-tools";
 import type { PwrAgentOpenAIDecisionsHandler } from "../agent-tools/pwragent-openai-decisions-agent-tools";
 import { ThreadTodoError } from "../thread-todos/thread-todo-service";
 import type { DynamicToolPermissionCheck, MessagingAgentToolService } from "../messaging/messaging-agent-tool-service";
@@ -831,6 +833,7 @@ import {
   type PullRequestReferenceResolver,
   type QuietRestartTarget,
   type QuitThreadSource,
+  type RegistryThreadListParams,
   type RestartContinuationStoreLike,
   type AgentCreatedThreadObserver,
   type StartingTurnOrigin,
@@ -1026,6 +1029,7 @@ import type {
   SwitchThreadBranchRequest,
   SwitchThreadBranchResponse,
 } from "@pwragent/shared/contracts/thread-git-actions";
+import { THREAD_GIT_NO_CHECKOUT_MESSAGE } from "@pwragent/shared/contracts/thread-git-actions";
 import {
   buildCommitDraftPrompt,
   COMMIT_MESSAGE_SCHEMA,
@@ -1084,19 +1088,6 @@ function logBackendLifecycleNotification(
 
 const ENVIRONMENT_TIMEOUT_THREAD_LIST_REUSE_WINDOW_MS = 5_000;
 let threadListCacheSequence = 0;
-
-type RegistryThreadListParams = {
-  archived?: boolean;
-  backend?: AppServerBackendKind;
-  callerReason?: ThreadListCallerReason;
-  enrichDirectories?: boolean;
-  skipPendingDirectoryEnrichment?: boolean;
-  filter?: string;
-  forceRefresh?: boolean;
-  limit?: number;
-  maxPages?: number;
-  skipArchivedMetadataRefresh?: boolean;
-};
 
 function requiresSuccessfulCodexThreadList(callerReason?: string): boolean {
   return callerReason === "archive-cleanup"
@@ -1496,6 +1487,7 @@ export class DesktopBackendRegistry {
   private messagingWorkingUpdatesSettings?: Pick<DesktopSettingsService, "readMessagingSettings" | "setDevelopmentWorkingUpdatesDefault">;
   private starMapHandler?: PwrAgentStarMapHandler;
   private threadTodoHandler?: PwrAgentThreadTodoHandler;
+  private terminalOutputHandler?: TerminalOutputToolHandler;
   private openAIDecisionsHandler?: PwrAgentOpenAIDecisionsHandler;
   private researchHandler?: ResearchAgentHandler;
   private checkoutHandler?: CheckoutToolHandler;
@@ -2241,6 +2233,7 @@ export class DesktopBackendRegistry {
     this.starMapIntakeFederationHandlerFactory = dependencies.handlers.starMapIntakeFederationHandlerFactory;
     this.agentThreadActions = dependencies.handlers.agentThreadActions;
     this.threadTodoHandler = dependencies.handlers.threadTodoHandler;
+    this.terminalOutputHandler = dependencies.handlers.terminalOutputHandler;
     this.federatedThreadMessageHandler = dependencies.handlers.federatedThreadMessageHandler;
     this.federatedThreadInspectionHandler = dependencies.handlers.federatedThreadInspectionHandler;
     this.federatedThreadControlHandler = dependencies.handlers.federatedThreadControlHandler;
@@ -2601,6 +2594,7 @@ export class DesktopBackendRegistry {
       get threadPrAutoDispatchHandler() { return current().threadPrAutoDispatchHandler; },
       get threadStarts() { return current().threadStarts; },
       get threadTodoHandler() { return current().threadTodoHandler; },
+      get terminalOutputHandler() { return current().terminalOutputHandler; },
       get openAIDecisionsHandler() { return current().openAIDecisionsHandler; },
       get checkoutHandler() { return current().checkoutHandler; },
       resourceCheckoutToolMode: (thread: { backend: AppServerBackendKind; threadId?: string }) => this.resourceCheckoutToolMode(thread),
@@ -3202,6 +3196,10 @@ export class DesktopBackendRegistry {
     handler: PwrAgentStarMapHandler | null | undefined,
   ): void {
     this.starMapHandler = handler ?? undefined;
+  }
+
+  setTerminalOutputToolHandler(handler: TerminalOutputToolHandler | undefined): void {
+    this.terminalOutputHandler = handler;
   }
 
   // The to-do owner needs the registry before it can supply its handler.
@@ -4540,6 +4538,7 @@ export class DesktopBackendRegistry {
       } else {
         this.threadListCache.set(cacheKey, {
           archived: params.archived === true,
+          ...(params.backend ? { backend: params.backend } : {}),
           threads: result,
           observationSequence: pending.observationSequence,
           expiresAt: Date.now() + THREAD_SEARCH_REUSE_WINDOW_MS,
@@ -4690,6 +4689,7 @@ export class DesktopBackendRegistry {
     const displayMetadataObservationSequence = this.reserveThreadInfoObservation();
     const pendingState: ThreadListCacheState = {
       archived: normalizedParams.archived === true,
+      ...(normalizedParams.backend ? { backend: normalizedParams.backend } : {}),
       observationSequence: displayMetadataObservationSequence,
       lookupOnly: nativeOnly,
     };
@@ -4700,6 +4700,9 @@ export class DesktopBackendRegistry {
     }, () => this.readThreadList(normalizedParams, displayMetadataObservationSequence, { cacheKey, pendingState, nativeOnly }));
     const promise = execution
       .then((threads) => {
+        if (params.requireComplete && this.isIncompleteThreadList(threads)) {
+          throw new Error("Provider thread inventory is incomplete");
+        }
         if (this.threadListCache.get(cacheKey) === pendingState) {
           listingDiagnostics.remember(threads, execution);
           const reuseWindowMs = this.threadListReuseWindowMs(threads);
@@ -4707,6 +4710,18 @@ export class DesktopBackendRegistry {
           pendingState.expiresAt = Date.now() + reuseWindowMs;
           delete pendingState.promise;
           delete pendingState.providerRead;
+          if (
+            !normalizedParams.archived
+            && !nativeOnly
+            && (normalizedParams.backend === undefined || normalizedParams.backend === "codex")
+            && !normalizedParams.filter?.trim()
+            && normalizedParams.limit === undefined
+            && normalizedParams.maxPages === undefined
+            && !this.isIncompleteThreadList(threads)
+            && this.codexInventorySequences.has(threads)
+          ) {
+            pendingState.completeCodexInventory = true;
+          }
           if (params.backend === "codex" && !params.skipArchivedMetadataRefresh && !params.filter?.trim() && params.limit === undefined
             && params.maxPages === undefined && !this.isIncompleteThreadList(threads)) {
             const sequence = pendingState.observationSequence!;
@@ -4714,6 +4729,24 @@ export class DesktopBackendRegistry {
             if (sequence > previous) {
               this.latestCompleteCodexInventory.set(pendingState.archived, sequence);
               this.pendingOppositeMembership.delete(pendingState.archived);
+            }
+            // A newly stored complete Codex inventory supersedes any older
+            // incomplete Codex-including cache entry already in threadListCache,
+            // except `requireComplete` probes which intentionally leave the
+            // sidebar's saved rows intact.
+            if (!params.requireComplete) {
+              for (const [existingKey, existingState] of this.threadListCache.entries()) {
+                if (
+                  existingState !== pendingState
+                  && existingState.archived === pendingState.archived
+                  && (existingState.backend === undefined || existingState.backend === "codex")
+                  && existingState.threads
+                  && this.isIncompleteThreadList(existingState.threads)
+                  && (existingState.observationSequence ?? 0) < sequence
+                ) {
+                  this.threadListCache.delete(existingKey);
+                }
+              }
             }
           }
           logDebug("threadListCache:store", {
@@ -4832,6 +4865,97 @@ export class DesktopBackendRegistry {
     // through the same read policy rather than treating its metadata as active.
     const archived = await this.listThreadsForResolution({ ...lookup, backend: "codex", archived: true }, lookupThreadId);
     return this.findThreadListRow(archived, threadId);
+  }
+
+  /**
+   * Resolve one active local thread for owner-scoped To-do filtering without
+   * scanning every backend or enriching directories. Matches the active local
+   * membership and title projection of `listThreads({ callerReason: "thread-todo-owners" })`.
+   */
+  async resolveLocalTodoOwner(params: {
+    backend: AppServerBackendKind;
+    threadId: string;
+  }): Promise<AppServerThreadSummary | undefined> {
+    const threadId = params.threadId.trim();
+    if (!threadId) return undefined;
+    await this.subAgentStartupReconciliation;
+    if (this.isBootstrapModeFn()) return undefined;
+    if (params.backend === "codex" && this.isCodexBootstrapDeferredFn()) return undefined;
+
+    if (isAcpBackendId(params.backend)) {
+      const session = this.acpBackend.getSession(params.backend, threadId);
+      if (!session || session.hidden || session.archivedAt !== undefined) {
+        return undefined;
+      }
+      return this.acpBackend.sessionToThreadSummary(session);
+    }
+
+    if (params.backend === "claude") {
+      const observationSequence = this.reserveThreadInfoObservation();
+      const summary = await this.claudeBackend.readListedThreadSummary(threadId);
+      if (!summary || summary.archivedAt !== undefined) {
+        return undefined;
+      }
+      return this.withObservedThreadName(summary, observationSequence, false);
+    }
+
+    if (params.backend !== "codex") return undefined;
+
+    const overlay = await this.overlayStore.getThreadOverlayState({
+      backend: "codex",
+      threadId,
+    });
+    if (overlay?.archiveTombstonedAt !== undefined) {
+      return undefined;
+    }
+
+    const cached = this.findThreadListCachedSummary(
+      { backend: "codex", threadId },
+      { requireFresh: true, archived: false },
+    );
+    if (cached) {
+      return cached.archivedAt === undefined
+        ? this.withObservedThreadName(cached, undefined, false)
+        : undefined;
+    }
+
+    const pending = this.pendingStartedThreads.get(buildThreadIdentityKey("codex", threadId));
+    if (pending) {
+      if (pending.archivedAt !== undefined) return undefined;
+      return this.withObservedThreadName(
+        { ...pending, ...projectOverlayThreadTitle(pending, overlay) },
+        undefined,
+        false,
+      );
+    }
+
+    if (this.hasFreshCompleteCodexActiveListCache(Date.now())) {
+      return undefined;
+    }
+
+    const threads = await this.listThreads({
+      backend: "codex",
+      callerReason: "thread-todo-owners",
+      enrichDirectories: false,
+    });
+    const found = this.findThreadListRow(threads, threadId, "codex");
+    return found && found.archivedAt === undefined ? found : undefined;
+  }
+
+  private hasFreshCompleteCodexActiveListCache(now: number): boolean {
+    const latestCodex = this.latestCompleteCodexInventory.get(false) ?? 0;
+    for (const state of this.threadListCache.values()) {
+      if (
+        !state.archived
+        && state.completeCodexInventory
+        && state.threads
+        && (state.expiresAt ?? 0) > now
+        && (state.observationSequence ?? 0) >= latestCodex
+      ) {
+        return true;
+      }
+    }
+    return false;
   }
 
   /**
@@ -5027,6 +5151,10 @@ export class DesktopBackendRegistry {
     options?: { requireFresh?: boolean; archived?: boolean },
   ): AppServerThreadSummary | undefined {
     const now = options?.requireFresh === true ? Date.now() : undefined;
+    // Check backend-specific entries before aggregate ("all") entries so a
+    // single-backend lookup avoids scanning unrelated backends' rows.
+    const candidates: ThreadListCacheState[] = [];
+    const aggregateCandidates: ThreadListCacheState[] = [];
     for (const state of this.threadListCache.values()) {
       if (options?.archived !== undefined && state.archived !== options.archived) {
         continue;
@@ -5034,6 +5162,19 @@ export class DesktopBackendRegistry {
       if (now !== undefined && (state.expiresAt ?? 0) <= now) {
         continue;
       }
+      if (params.backend && state.backend && state.backend !== params.backend) {
+        continue;
+      }
+      if (params.backend && state.backend === params.backend) {
+        candidates.push(state);
+      } else {
+        aggregateCandidates.push(state);
+      }
+    }
+    const ordered = candidates.length > 0 && aggregateCandidates.length > 0
+      ? [...candidates, ...aggregateCandidates]
+      : candidates.length > 0 ? candidates : aggregateCandidates;
+    for (const state of ordered) {
       // A newer complete Codex observation supersedes ownership evidence
       // from older listing variants, even if they finish out of order.
       const staleCodex = (state.observationSequence ?? 0) < (this.latestCompleteCodexInventory.get(state.archived) ?? 0);
@@ -5043,6 +5184,21 @@ export class DesktopBackendRegistry {
       const cached = this.preferRetainedLookupRow(staleCodex && native?.source === "codex" ? undefined : native, retained);
       if (cached) {
         return cached;
+      }
+      // Once a fresh, complete active Codex listing has been searched without
+      // a match, other cached active listings (such as aggregate "all") cannot
+      // hold it. Only short-circuit when the caller specifically asked for a
+      // fresh active entry; unrestricted lookups (e.g. getCachedThreadSummary)
+      // must continue checking archived and newer partial/search entries.
+      if (
+        options?.archived === false
+        && now !== undefined
+        && params.backend === "codex"
+        && !staleCodex
+        && state.completeCodexInventory
+        && !state.archived
+      ) {
+        return undefined;
       }
     }
     return undefined;
@@ -5579,6 +5735,7 @@ export class DesktopBackendRegistry {
       forceRefresh?: boolean;
       limit?: number;
       maxPages?: number;
+      requireComplete?: boolean;
     },
     displayMetadataObservationSequence: number,
   ): Promise<AppServerThreadSummary[] | undefined> {
@@ -5590,6 +5747,7 @@ export class DesktopBackendRegistry {
       || params.archived === true
       || Boolean(params.filter?.trim())
       || params.forceRefresh === true
+      || params.requireComplete === true
       || (params.callerReason !== "startup-prewarm"
         && params.callerReason !== "navigation-snapshot")
     ) {
@@ -8433,6 +8591,12 @@ export class DesktopBackendRegistry {
           turnId: reasoning.turnId,
         }).catch(() => undefined);
         found = turnReplay?.entries.find(matchesReasoningTarget);
+      } else if (backend === "claude" && !parseClaudeSubAgentTranscriptThreadId(request.threadId)) {
+        found = await this.claudeBackend.readReasoningEntry?.(
+          request.threadId,
+          entryId,
+          reasoning?.turnId,
+        ).catch(() => undefined);
       }
       if (!found) {
         const fullThread = await this.readThreadData({
@@ -9971,6 +10135,7 @@ export class DesktopBackendRegistry {
       boundedCommandCapture: backend === "codex" && this.boundedCommandsEnabled(tokenMiserOverride) ? this.boundedCommandCapture : undefined,
       starMapHandler: this.starMapHandler,
       threadTodoHandler: this.threadTodoHandler,
+      terminalOutputHandler: this.terminalOutputHandler,
       openAIDecisionsHandler: this.openAIDecisionsHandler,
       researchHandler: this.advertisedResearchHandler,
       researchDecisionsReady: await this.isResearchDecisionsReady(),
@@ -17795,7 +17960,7 @@ export class DesktopBackendRegistry {
     request: ReadThreadCommitPushPlanRequest,
   ): Promise<ReadThreadCommitPushPlanResponse> {
     const cwd = await this.threadWorkspaceService.resolveThreadPrimaryCheckout(request);
-    if (!cwd) return { ok: false, reason: "no_checkout", message: "This thread has no checkout on this machine." };
+    if (!cwd) return { ok: false, reason: "no_checkout", message: THREAD_GIT_NO_CHECKOUT_MESSAGE };
     try {
       return { ok: true, ...await readCommitPushPlan(defaultThreadGitRunner, cwd) };
     } catch (error) {
@@ -17808,7 +17973,7 @@ export class DesktopBackendRegistry {
     request: DraftThreadCommitMessageRequest,
   ): Promise<DraftThreadCommitMessageResponse> {
     const cwd = await this.threadWorkspaceService.resolveThreadPrimaryCheckout(request);
-    if (!cwd) return { ok: false, reason: "no_checkout", message: "This thread has no checkout on this machine." };
+    if (!cwd) return { ok: false, reason: "no_checkout", message: THREAD_GIT_NO_CHECKOUT_MESSAGE };
     const material = await readCommitDraftMaterial(defaultThreadGitRunner, cwd);
     if (!material.stat && material.untracked.length === 0) {
       return { ok: false, reason: "nothing_to_push", message: "There are no changes to describe." };
@@ -17954,6 +18119,24 @@ export class DesktopBackendRegistry {
       keys.add(buildThreadIdentityKey(pending.backend, pending.notification.params.threadId));
     }
     return keys;
+  }
+
+  /** Compact navigation signal split by Attention wait kind (approval vs structured input). */
+  getNavigationPendingRequestThreadKeysByKind(): {
+    approvalRequestThreadKeys: ReadonlySet<string>;
+    userInputRequestThreadKeys: ReadonlySet<string>;
+  } {
+    const approvalRequestThreadKeys = new Set<string>();
+    const userInputRequestThreadKeys = new Set<string>();
+    for (const pending of this.pendingServerRequests.values()) {
+      const key = buildThreadIdentityKey(pending.backend, pending.notification.params.threadId);
+      if (classifyPendingServerRequestAttentionKind(pending.notification) === "input") {
+        userInputRequestThreadKeys.add(key);
+      } else {
+        approvalRequestThreadKeys.add(key);
+      }
+    }
+    return { approvalRequestThreadKeys, userInputRequestThreadKeys };
   }
 
   /** Every pending server request, for the operator's request list. */
@@ -18988,6 +19171,7 @@ export class DesktopBackendRegistry {
         boundedCommandCapture: boundedCommandsEnabled ? this.boundedCommandCapture : undefined,
         starMapHandler: this.starMapHandler,
         threadTodoHandler: this.threadTodoHandler,
+        terminalOutputHandler: this.terminalOutputHandler,
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         researchHandler: this.advertisedResearchHandler,
         researchDecisionsReady,
@@ -19711,6 +19895,7 @@ export class DesktopBackendRegistry {
     limit?: number;
     maxPages?: number;
     skipArchivedMetadataRefresh?: boolean;
+    requireComplete?: boolean;
   }): string {
     const includesCodex = params.backend === undefined || params.backend === "codex";
     const codexDirectoryBackfill =
@@ -19732,6 +19917,8 @@ export class DesktopBackendRegistry {
       limit: params.limit,
       maxPages: params.maxPages,
       skipArchivedMetadataRefresh: params.skipArchivedMetadataRefresh === true,
+      // A failed authoritative read must not evict the sidebar's saved rows.
+      requireComplete: params.requireComplete === true,
     });
   }
 
@@ -20204,7 +20391,37 @@ export class DesktopBackendRegistry {
       // workspace PwrAgent just prepared until thread/list reports that same
       // repository/worktree relationship, while still accepting fresh
       // provider title and status metadata.
-      return retainPendingStartedThreadWorkspace(thread, pendingThread);
+      const retained = retainPendingStartedThreadWorkspace(thread, pendingThread);
+      if (params.archived !== true) {
+        // `thread` is a raw pre-overlay provider row: preserve the pending
+        // entry's locally configured metadata and any explicit/observed rename
+        // while refreshing non-explicit placeholder titles and provider status.
+        const preservePendingTitle =
+          pendingThread.titleSource === "explicit"
+          || this.observedThreadNames.has(pendingThreadKey);
+        this.pendingStartedThreads.set(pendingThreadKey, {
+          ...pendingThread,
+          ...retained,
+          ...(preservePendingTitle
+            ? { title: pendingThread.title, titleSource: pendingThread.titleSource }
+            : {}),
+          ...(pendingThread.executionMode !== undefined
+            ? { executionMode: pendingThread.executionMode }
+            : {}),
+          ...(pendingThread.model !== undefined ? { model: pendingThread.model } : {}),
+          ...(pendingThread.reasoningEffort !== undefined
+            ? { reasoningEffort: pendingThread.reasoningEffort }
+            : {}),
+          ...(pendingThread.serviceTier !== undefined
+            ? { serviceTier: pendingThread.serviceTier }
+            : {}),
+          ...(pendingThread.fastMode !== undefined ? { fastMode: pendingThread.fastMode } : {}),
+          ...(pendingThread.acpRuntime !== undefined
+            ? { acpRuntime: pendingThread.acpRuntime }
+            : {}),
+        });
+      }
+      return retained;
     });
     const threadIds = new Set(resolvedThreads.map((thread) => thread.id));
     if (params.archived === true) {
@@ -22127,6 +22344,7 @@ export class DesktopBackendRegistry {
         boundedCommandCapture: this.boundedCommandCapture,
         starMapHandler: this.starMapHandler,
         threadTodoHandler: this.threadTodoHandler,
+        terminalOutputHandler: this.terminalOutputHandler,
         openAIDecisionsHandler: this.openAIDecisionsHandler,
         researchHandler: this.advertisedResearchHandler,
         checkoutHandler: this.checkoutHandler,

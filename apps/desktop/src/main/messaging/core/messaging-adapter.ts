@@ -78,6 +78,14 @@ import type {
 } from "@pwragent/shared/contracts/federation";
 import type { ListBackendsRequest, ListBackendsResponse } from "@pwragent/shared/contracts/backend";
 import type {
+  ListThreadTodosRequest,
+  ListThreadTodosResponse,
+  ResolveThreadTodoRequest,
+  RunThreadTodoActionRequest,
+  SetThreadTodoAccessRequest,
+  ThreadTodoMutationResponse,
+} from "@pwragent/shared/contracts/thread-todos";
+import type {
   MessagingDeliveryControl,
   MessagingDeliveryResult,
   MessagingDeliveryScope,
@@ -366,6 +374,23 @@ export type MessagingBackendBridge = {
   approveGuardianDeniedAction?(
     request: ApproveGuardianDeniedActionRequest,
   ): Promise<ApproveGuardianDeniedActionResponse>;
+  listThreadTodos?(
+    request: ListThreadTodosRequest,
+  ): Promise<ListThreadTodosResponse>;
+  resolveThreadTodo?(
+    request: ResolveThreadTodoRequest,
+  ): Promise<ThreadTodoMutationResponse>;
+  runThreadTodoAction?(
+    request: RunThreadTodoActionRequest,
+  ): Promise<ThreadTodoMutationResponse>;
+  setThreadTodoAccess?(
+    request: SetThreadTodoAccessRequest,
+  ): Promise<ThreadTodoMutationResponse>;
+  listTodoMachineTargets?(): Promise<Array<{
+    instanceId?: string;
+    label: string;
+    isLocal: boolean;
+  }>>;
 };
 
 export class MessagingFederatedThreadTargetError extends Error {

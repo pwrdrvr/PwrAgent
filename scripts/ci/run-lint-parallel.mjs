@@ -102,69 +102,69 @@ console.log("Runner", JSON.stringify({
   node: process.version,
 }));
 
-const trackDepcruise = runSequence("dependency-boundaries", [
-  {
-    label: "Dependency boundaries (depcruise)",
-    command: "pnpm",
-    args: [
-      "exec", "depcruise",
-      "--config", ".dependency-cruiser.cjs",
-      "--cache", ".local/ci/depcruise-cache",
-      "--cache-strategy", "content",
-      "--output-type", "json",
-      "--output-to", "cruise-result.json",
-      "packages/", "apps/desktop/src/",
-    ],
-  },
-  {
-    label: "Dependency boundaries (format)",
-    command: "pnpm",
-    args: ["exec", "depcruise-fmt", "--exit-code", "cruise-result.json"],
-    onFailure: async () => {
-      if (summaryPath && existsSync("cruise-result.json")) {
-        const md = await runCommand("depcruise markdown", "pnpm", ["exec", "depcruise-fmt", "-T", "markdown", "cruise-result.json"]);
-        if (md.output) appendFileSync(summaryPath, md.output);
-      }
+const trackDepcruise = (async () => {
+  const boundarySeq = await runSequence("dependency-boundaries", [
+    {
+      label: "Dependency boundaries (depcruise)",
+      command: "pnpm",
+      args: [
+        "exec", "depcruise",
+        "--config", ".dependency-cruiser.cjs",
+        "--cache", ".local/ci/depcruise-cache",
+        "--cache-strategy", "content",
+        "--output-type", "json",
+        "--output-to", "cruise-result.json",
+        "packages/", "apps/desktop/src/",
+      ],
     },
-  },
-]);
+    {
+      label: "Dependency boundaries (format)",
+      command: "pnpm",
+      args: ["exec", "depcruise-fmt", "--exit-code", "cruise-result.json"],
+      onFailure: async () => {
+        if (summaryPath && existsSync("cruise-result.json")) {
+          const md = await runCommand("depcruise markdown", "pnpm", ["exec", "depcruise-fmt", "-T", "markdown", "cruise-result.json"]);
+          if (md.output) appendFileSync(summaryPath, md.output);
+        }
+      },
+    },
+  ]);
+  if (!runModelRequest || boundarySeq.status !== 0) {
+    return { ...boundarySeq, modelRequestOutcome: "skipped" };
+  }
+  const bench = await runModelBenchmark();
+  return {
+    name: boundarySeq.name,
+    status: boundarySeq.status || bench.status,
+    results: [...boundarySeq.results, ...bench.results],
+    modelRequestOutcome: bench.status === 0 ? "success" : "failure",
+  };
+})();
 
 const trackBytecode = runSequence("bytecode-budgets", [
   { label: "Renderer function bytecode budget", command: "pnpm", args: ["check:renderer-bytecode"] },
   { label: "Main function bytecode budget", command: "pnpm", args: ["check:main-bytecode", "--report", "main-bytecode.json"] },
 ]);
 
-const trackQuality = (async () => {
-  const staticSeq = await runSequence("static-and-types", [
-    { label: "AGENTS.md sizes", command: "pnpm", args: ["lint:agent-instructions"] },
-    { label: "License metadata", command: "pnpm", args: ["licenses:check"] },
-    { label: "SQL template safety", command: "pnpm", args: ["lint:sql"] },
-    { label: "Codex storage boundary", command: "pnpm", args: ["lint:codex-storage"] },
-    { label: "Renderer color literals", command: "pnpm", args: ["lint:colors"] },
-    { label: "Electron version policy", command: "pnpm", args: ["lint:electron-version"] },
-    { label: "Property test CI budget", command: "pnpm", args: ["lint:property-budget"] },
-    { label: "Release publication time budget and isolation", command: "node", args: ["scripts/check-release-publication-workflow.mjs"] },
-    { label: "Oxlint", command: "pnpm", args: ["lint:oxlint"], env: { OXLINT_THREADS: "2" } },
-    { label: "Typed lint", command: "pnpm", args: ["lint:oxlint:typed"], env: { OXLINT_THREADS: "2", GOMAXPROCS: "2" } },
-    { label: "Type check", command: "pnpm", args: ["typecheck", "--checkers", "2"], env: { GOMAXPROCS: "2" } },
-  ]);
-  if (!runModelRequest || staticSeq.status !== 0) {
-    return { ...staticSeq, modelRequestOutcome: "skipped" };
-  }
-  const bench = await runModelBenchmark();
-  return {
-    name: staticSeq.name,
-    status: staticSeq.status || bench.status,
-    results: [...staticSeq.results, ...bench.results],
-    modelRequestOutcome: bench.status === 0 ? "success" : "failure",
-  };
-})();
+const trackQuality = runSequence("static-and-types", [
+  { label: "AGENTS.md sizes", command: "pnpm", args: ["lint:agent-instructions"] },
+  { label: "License metadata", command: "pnpm", args: ["licenses:check"] },
+  { label: "SQL template safety", command: "pnpm", args: ["lint:sql"] },
+  { label: "Codex storage boundary", command: "pnpm", args: ["lint:codex-storage"] },
+  { label: "Renderer color literals", command: "pnpm", args: ["lint:colors"] },
+  { label: "Electron version policy", command: "pnpm", args: ["lint:electron-version"] },
+  { label: "Property test CI budget", command: "pnpm", args: ["lint:property-budget"] },
+  { label: "Release publication time budget and isolation", command: "node", args: ["scripts/check-release-publication-workflow.mjs"] },
+  { label: "Oxlint", command: "pnpm", args: ["lint:oxlint"], env: { OXLINT_THREADS: "2" } },
+  { label: "Typed lint", command: "pnpm", args: ["lint:oxlint:typed"], env: { OXLINT_THREADS: "2", GOMAXPROCS: "2" } },
+  { label: "Type check", command: "pnpm", args: ["typecheck", "--checkers", "2"], env: { GOMAXPROCS: "2" } },
+]);
 
 const tracks = await Promise.all([trackDepcruise, trackBytecode, trackQuality]);
-const qualityTrack = tracks[2];
+const depcruiseTrack = tracks[0];
 
 if (outputPath) {
-  appendFileSync(outputPath, `model_request_outcome=${qualityTrack.modelRequestOutcome}\n`);
+  appendFileSync(outputPath, `model_request_outcome=${depcruiseTrack.modelRequestOutcome}\n`);
 }
 
 let exitCode = 0;

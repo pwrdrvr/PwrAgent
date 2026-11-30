@@ -929,15 +929,97 @@ export const DEFAULT_NAVIGATION_BROWSE_MODE: NavigationBrowseMode = "inbox";
  *   offers the split only while peer work is running.
  * - `review`: unread and idle. An unread thread that is still running
  *   counts as in progress, not as to review, here as in the counts.
+ * - `approval`: waiting on an approval (command, file change, review, or
+ *   empty-form MCP confirmation). Shown in the card only when non-zero.
+ * - `input`: waiting on structured input (questionnaires or MCP form/URL
+ *   elicitations). Shown in the card only when non-zero.
+ * - `question`: has an open async operator question. Shown in the card only
+ *   when non-zero.
+ * - `failed`: has an unread turn failure. Shown in the card only when
+ *   non-zero.
  */
-export type NavigationAttentionScope = "active" | "active-local" | "active-remote" | "review";
+export type NavigationAttentionScope =
+  | "active"
+  | "active-local"
+  | "active-remote"
+  | "review"
+  | "approval"
+  | "input"
+  | "question"
+  | "failed";
 
 export const NAVIGATION_ATTENTION_SCOPES = [
   "active",
   "active-local",
   "active-remote",
   "review",
+  "approval",
+  "input",
+  "question",
+  "failed",
 ] as const satisfies readonly NavigationAttentionScope[];
+
+/**
+ * Classifies a pending server request into the two grouped Attention wait
+ * buckets: `"approval"` (command/file/review/MCP empty-form approvals) or
+ * `"input"` (questionnaires and MCP form/URL elicitations). Matches
+ * `operator-waits.ts` so counts and sidebar chips agree.
+ */
+export function classifyPendingServerRequestAttentionKind(
+  request: AppServerPendingRequestNotification,
+): "approval" | "input" {
+  if (request.method === "item/tool/requestUserInput") {
+    return "input";
+  }
+  if (request.method === "mcpServer/elicitation/request") {
+    const mode = typeof request.params.mode === "string"
+      ? request.params.mode.trim().toLowerCase()
+      : "";
+    if (mode === "url") {
+      return "input";
+    }
+    const serverName = typeof request.params.serverName === "string"
+      ? request.params.serverName.trim()
+      : "";
+    const meta = request.params._meta && typeof request.params._meta === "object"
+      && !Array.isArray(request.params._meta)
+      ? (request.params._meta as Record<string, unknown>)
+      : undefined;
+    const isComputerUsePrompt =
+      serverName === "cua_repl" && meta?.connector_id === "computer-use";
+    if (request.params.requestedSchema === undefined && isComputerUsePrompt) {
+      return "approval";
+    }
+    const schema = request.params.requestedSchema
+      && typeof request.params.requestedSchema === "object"
+      && !Array.isArray(request.params.requestedSchema)
+      ? (request.params.requestedSchema as Record<string, unknown>)
+      : undefined;
+    if (schema?.type === "object") {
+      const properties = schema.properties
+        && typeof schema.properties === "object"
+        && !Array.isArray(schema.properties)
+        ? (schema.properties as Record<string, unknown>)
+        : {};
+      if (Object.keys(properties).length === 0) {
+        return "approval";
+      }
+    }
+    return "input";
+  }
+  return "approval";
+}
+
+/** Whether a thread has a recorded turn failure newer than its last-seen mark. */
+export function navigationThreadHasUnreadTurnFailure(
+  thread: Pick<NavigationThreadSummary, "lastTurnFailedAt" | "turnFailureLog" | "inbox">,
+): boolean {
+  const latestFailureAt = thread.lastTurnFailedAt
+    ?? thread.turnFailureLog?.reduce((max, entry) => Math.max(max, entry.occurredAt), 0);
+  return latestFailureAt !== undefined
+    && latestFailureAt > 0
+    && latestFailureAt > (thread.inbox.lastSeenAt ?? 0);
+}
 
 /** A live turn, a running sub-agent, or background tasks that outlived the turn. */
 export function isNavigationThreadRunning(
@@ -962,9 +1044,18 @@ export function navigationThreadInAttentionScope(
     | "snoozedUntil" | "snoozedAt" | "settledAt" | "lastTurnFailedAt" | "turnFailureLog" | "hasOpenQuestion"
   >,
   scope: NavigationAttentionScope,
-  options?: { now?: number; needsInput?: boolean; hasOpenQuestion?: boolean },
+  options?: {
+    now?: number;
+    needsInput?: boolean;
+    hasApproval?: boolean;
+    hasInputRequest?: boolean;
+    hasOpenQuestion?: boolean;
+  },
 ): boolean {
   const running = isNavigationThreadRunning(thread);
+  const hasApproval = options?.hasApproval === true;
+  const hasInputRequest = options?.hasInputRequest === true;
+  const hasOpenQuestion = options?.hasOpenQuestion === true || thread.hasOpenQuestion === true;
   const snoozed = options?.now !== undefined
     && thread.snoozedUntil !== undefined
     && Number.isFinite(thread.snoozedUntil)
@@ -976,8 +1067,9 @@ export function navigationThreadInAttentionScope(
     const failedBreakthrough = latestFailureAt !== undefined && latestFailureAt > 0
       && latestFailureAt >= (thread.snoozedAt ?? 0) && latestFailureAt > (thread.inbox.lastSeenAt ?? 0);
     const breaksThrough = options?.needsInput === true
-      || options?.hasOpenQuestion === true
-      || thread.hasOpenQuestion === true
+      || hasApproval
+      || hasInputRequest
+      || hasOpenQuestion
       || failedBreakthrough;
     if (!breaksThrough) return false;
     switch (scope) {
@@ -989,6 +1081,14 @@ export function navigationThreadInAttentionScope(
         return running && thread.federation?.ref.target.scope === "remote";
       case "review":
         return !running;
+      case "approval":
+        return hasApproval;
+      case "input":
+        return hasInputRequest;
+      case "question":
+        return hasOpenQuestion;
+      case "failed":
+        return failedBreakthrough;
     }
   }
   switch (scope) {
@@ -999,7 +1099,15 @@ export function navigationThreadInAttentionScope(
     case "active-remote":
       return running && thread.federation?.ref.target.scope === "remote";
     case "review":
-      return thread.inbox.inInbox && !running;
+      return !running && (thread.inbox.inInbox || options?.needsInput === true || hasApproval || hasInputRequest);
+    case "approval":
+      return hasApproval;
+    case "input":
+      return hasInputRequest;
+    case "question":
+      return hasOpenQuestion;
+    case "failed":
+      return navigationThreadHasUnreadTurnFailure(thread);
   }
 }
 
@@ -2471,6 +2579,14 @@ export type NavigationCounts = {
   unread: number;
   /** Unread and idle. Active and review are exclusive in sidebar counts. */
   review: number;
+  /** Attention threads waiting on an approval (including MCP approval). Omitted when zero. */
+  approval?: number;
+  /** Attention threads waiting on structured input (questionnaires or MCP input). Omitted when zero. */
+  input?: number;
+  /** Attention threads with an open async operator question. Omitted when zero. */
+  question?: number;
+  /** Attention threads with an unread turn failure. Omitted when zero. */
+  failed?: number;
   /**
    * Distinct providers among the counted threads, sorted. Set only on the
    * directory index and the whole-map Star Map page, which count every

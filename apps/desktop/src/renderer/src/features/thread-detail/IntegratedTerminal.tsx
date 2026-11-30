@@ -18,7 +18,15 @@ import {
   TERMINAL_MINIMUM_CONTRAST_RATIO,
   useTerminalMinimumContrast,
 } from "../../lib/terminal-preferences";
-import type { IntegratedTerminalPaneRemote } from "../../lib/useIntegratedTerminals";
+import type {
+  IntegratedTerminalPaneRemote,
+  PendingTerminalCommand,
+} from "../../lib/useIntegratedTerminals";
+import {
+  formatCommandForTerminalWrite,
+  formatTerminalSnippetForComposer,
+  readTerminalBufferTail,
+} from "./run-in-terminal";
 import { InstanceChip } from "../federation/InstanceGlyph";
 import type { ITheme, Terminal } from "@xterm/xterm";
 import type {
@@ -66,7 +74,17 @@ type IntegratedTerminalProps = {
   focusRequest?: number;
   /** Saved history: start a new shell under this id, below the history. */
   resume?: boolean;
+  /** Explicit operator-initiated one-shot command to send once this shell is ready. */
+  pendingCommand?: PendingTerminalCommand;
+  onPendingCommandConsumed?: (commandId: number) => void;
+  /** Display label for this terminal, used when attaching snippets to the composer. */
+  label?: string;
+  /** Explicit opt-in callback to attach a sanitized terminal snippet to the composer. */
+  onAttachSnippet?: (snippet: string) => void;
 };
+
+const FRESH_SHELL_COMMAND_READY_FALLBACK_MS = 1_500;
+const TERMINAL_SNIPPET_FALLBACK_LINES = 80;
 
 export function IntegratedTerminal({
   desktopApi,
@@ -86,6 +104,10 @@ export function IntegratedTerminal({
   onHiddenOutput,
   focusRequest,
   resume,
+  pendingCommand,
+  onPendingCommandConsumed,
+  label,
+  onAttachSnippet,
 }: IntegratedTerminalProps) {
   const hosted = chrome === "hosted";
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -98,11 +120,22 @@ export function IntegratedTerminal({
   const updateConnectionRef = useRef<((disconnected: boolean) => void) | undefined>(undefined);
   const fitAndResizeRef = useRef<() => void>(() => undefined);
   const openTerminalRef = useRef<() => void>(() => undefined);
+  const dispatchPendingCommandRef = useRef<() => void>(() => undefined);
+  const pendingCommandRef = useRef<PendingTerminalCommand | undefined>(pendingCommand);
+  pendingCommandRef.current = pendingCommand;
+  const onPendingCommandConsumedRef = useRef(onPendingCommandConsumed);
+  onPendingCommandConsumedRef.current = onPendingCommandConsumed;
+  const lastDispatchedCommandIdRef = useRef<number | undefined>(undefined);
   const visibleRef = useRef(visible);
   const onHiddenOutputRef = useRef(onHiddenOutput);
   onHiddenOutputRef.current = onHiddenOutput;
   const onExitRef = useRef(onExit);
   onExitRef.current = onExit;
+  const onAttachSnippetRef = useRef(onAttachSnippet);
+  onAttachSnippetRef.current = onAttachSnippet;
+  const attachSnippetEnabled = Boolean(onAttachSnippet);
+  const [hasSelection, setHasSelection] = useState(false);
+  const hasSelectionRef = useRef(false);
   // `cwd` is a create-time hint only — main resolves it (falling back to the
   // home directory) and the running PTY's directory can't be changed after the
   // fact. Keeping it OUT of the mount effect's deps matters: the pane's `cwd`
@@ -141,6 +174,14 @@ export function IntegratedTerminal({
     if (!terminal) return;
     terminal.options.minimumContrastRatio = minimumContrastRatio(minimumContrast);
   }, [minimumContrast]);
+
+  useEffect(() => {
+    if (!attachSnippetEnabled) return;
+    const next = terminalRef.current?.hasSelection() ?? false;
+    if (next === hasSelectionRef.current) return;
+    hasSelectionRef.current = next;
+    setHasSelection(next);
+  }, [attachSnippetEnabled]);
 
   useLayoutEffect(() => {
     const container = containerRef.current;
@@ -253,6 +294,13 @@ export function IntegratedTerminal({
         fitAndResizeRef.current = scheduleFitAndResize;
 
         let suppressReplayReplies = false;
+        const selectionDisposable = terminal.onSelectionChange(() => {
+          if (!onAttachSnippetRef.current) return;
+          const next = terminal.hasSelection();
+          if (next === hasSelectionRef.current) return;
+          hasSelectionRef.current = next;
+          setHasSelection(next);
+        });
         const dataDisposable = terminal.onData((data) => {
           if (disconnectedRef.current || !writableRef.current) return;
           if (replayingBufferedOutputRef.current) {
@@ -321,6 +369,55 @@ export function IntegratedTerminal({
         let nextOutput = 0;
         let queued: ({ event: IntegratedTerminalOutputEvent; chars: number } | undefined)[] = [];
         let exited = false;
+        let receivedLiveOutput = false;
+        let pendingCommandFallbackTimer: ReturnType<typeof setTimeout> | undefined;
+        const clearPendingCommandTimer = () => {
+          if (pendingCommandFallbackTimer !== undefined) {
+            clearTimeout(pendingCommandFallbackTimer);
+            pendingCommandFallbackTimer = undefined;
+          }
+        };
+        const maybeDispatchPendingCommand = (force = false) => {
+          const next = pendingCommandRef.current;
+          if (!next || lastDispatchedCommandIdRef.current === next.id) {
+            clearPendingCommandTimer();
+            return;
+          }
+          const sessionId = sessionIdRef.current;
+          if (
+            disposed
+            || !attached
+            || replayingBufferedOutputRef.current
+            || !writableRef.current
+            || disconnectedRef.current
+            || !sessionId
+            || !desktopApi.writeIntegratedTerminal
+          ) {
+            return;
+          }
+          // Wait briefly for a brand-new shell to emit its first output (so
+          // shells like zsh/bash/fish enable bracketed-paste mode first).
+          const waitingForFreshShell = !force && lastSeq === 0 && !receivedLiveOutput;
+          if (waitingForFreshShell) {
+            if (pendingCommandFallbackTimer === undefined) {
+              pendingCommandFallbackTimer = setTimeout(() => {
+                pendingCommandFallbackTimer = undefined;
+                maybeDispatchPendingCommand(true);
+              }, FRESH_SHELL_COMMAND_READY_FALLBACK_MS);
+            }
+            return;
+          }
+          clearPendingCommandTimer();
+          lastDispatchedCommandIdRef.current = next.id;
+          onPendingCommandConsumedRef.current?.(next.id);
+          const payload = formatCommandForTerminalWrite(next.command, {
+            bracketedPaste: Boolean(terminal.modes?.bracketedPasteMode),
+          });
+          if (!payload) return;
+          void desktopApi.writeIntegratedTerminal({ sessionId, data: payload });
+          if (visibleRef.current) terminal.focus();
+        };
+        dispatchPendingCommandRef.current = () => maybeDispatchPendingCommand(false);
         const earlyExits = new Map<string, IntegratedTerminalExitEvent>();
         const dimensions = fitAddon.proposeDimensions();
         // Subscribe before attach. Main may emit while its snapshot parses or
@@ -398,7 +495,14 @@ export function IntegratedTerminal({
           }
           if (event.seq !== undefined && event.seq <= lastSeq) return;
           lastSeq = event.seq ?? lastSeq;
-          terminal.write(event.data);
+          receivedLiveOutput = true;
+          if (pendingCommandRef.current) {
+            terminal.write(event.data, () => {
+              if (!disposed) maybeDispatchPendingCommand(false);
+            });
+          } else {
+            terminal.write(event.data);
+          }
           markHiddenOutput();
         }
 
@@ -461,6 +565,7 @@ export function IntegratedTerminal({
             scheduleFitAndResize();
             if (focusAfterReplay && visibleRef.current) terminal.focus();
             focusAfterReplay = false;
+            maybeDispatchPendingCommand(false);
           });
         }
 
@@ -539,11 +644,14 @@ export function IntegratedTerminal({
         attach();
 
         cleanupTerminal = () => {
+          clearPendingCommandTimer();
+          dispatchPendingCommandRef.current = () => undefined;
           outputRoute?.unsubscribe();
           unsubscribeExit?.();
           resizeObserver.disconnect();
           themeObserver.disconnect();
           if (resizeFrame !== undefined) window.cancelAnimationFrame(resizeFrame);
+          selectionDisposable.dispose();
           dataDisposable.dispose();
           terminal.dispose();
           terminalRef.current = null;
@@ -587,6 +695,30 @@ export function IntegratedTerminal({
     // A pane that has not opened yet focuses itself on open when visible.
     if (visible && focusRequest) terminalRef.current?.focus();
   }, [focusRequest, visible]);
+
+  useEffect(() => {
+    if (pendingCommand) {
+      dispatchPendingCommandRef.current();
+    }
+  }, [pendingCommand]);
+
+  const handleAttachSnippet = () => {
+    if (!onAttachSnippet) return;
+    const terminal = terminalRef.current;
+    if (!terminal) return;
+    const selectionText = terminal.hasSelection() ? terminal.getSelection() : "";
+    const isSelection = selectionText.trim().length > 0;
+    const rawText = isSelection
+      ? selectionText
+      : readTerminalBufferTail(terminal.buffer?.active, TERMINAL_SNIPPET_FALLBACK_LINES);
+    const formatted = formatTerminalSnippetForComposer(rawText, {
+      label,
+      selection: isSelection,
+    });
+    if (formatted) {
+      onAttachSnippet(formatted);
+    }
+  };
 
   const resizeBy = (delta: number) => {
     onHeightChange?.(clampTerminalHeight(height + delta));
@@ -689,6 +821,21 @@ export function IntegratedTerminal({
         {disconnected ? "Remote terminal disconnected" : status}
       </span>
       <div className="integrated-terminal__body">
+        {onAttachSnippet ? (
+          <button
+            type="button"
+            className={`integrated-terminal__attach-snippet tooltip-target${hasSelection ? " is-selection" : ""}`}
+            aria-label={hasSelection ? "Add selection to prompt" : "Attach terminal output to prompt"}
+            data-tooltip={hasSelection ? "Add selected terminal text to prompt" : "Attach recent terminal output to prompt"}
+            onMouseDown={(event) => {
+              // Keep xterm's current selection intact while clicking the button.
+              event.preventDefault();
+            }}
+            onClick={handleAttachSnippet}
+          >
+            {hasSelection ? "Add selection to prompt" : "Attach output"}
+          </button>
+        ) : null}
         <div
           ref={containerRef}
           className="integrated-terminal__viewport"

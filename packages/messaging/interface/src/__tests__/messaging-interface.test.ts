@@ -33,6 +33,7 @@ describe("messaging interface package", () => {
       "agent",
       "new",
       "status",
+      "todos",
       "continue",
       "detach",
       "monitor",

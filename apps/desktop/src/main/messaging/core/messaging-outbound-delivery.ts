@@ -1007,7 +1007,11 @@ export function messagingDeliveryPriority(
       }
       return "user_command";
     case "status":
-      if (context?.userInitiated || intent.id.startsWith("status-retire:")) {
+      if (
+        context?.userInitiated
+        || intent.id.startsWith("status-retire:")
+        || intent.id.startsWith("todo-retire:")
+      ) {
         return "user_command";
       }
       if (intent.delivery?.mode === "present" && intent.delivery.pin === true) {

@@ -45,6 +45,7 @@ import {
   buildLaunchpadComposerScopeKey,
   buildStartingLaunchpadComposerScopeKey,
 } from "../features/composer/launchpad-composer-scope";
+import type { NavigationSelectedDetailResponse } from "@pwragent/shared/contracts/navigation";
 import { loadedThreadRows, loadedDirectoryRows, indexLoadedThreadRows, indexLoadedDirectoryRows, type NavigationLoadedRows, type NavigationPresentedThread, type NavigationDirectoryView as NavigationDirectorySummary } from "./navigation-loaded-rows";
 import { readNavigationUnlinkPlan } from "./navigation-unlink-plan";
 import { readNavigationActionDetail, readNavigationActionThread } from "./navigation-action-authority";
@@ -184,12 +185,99 @@ export type { ThreadWorkspaceMode } from "./subthread-launchpads";
 export type ArchiveThreadOptions = {
   includeSubthreads?: boolean;
   /**
+   * Archive targets one by one in array order (used for pre-expanded
+   * descendant-first Archive Settled batches so children finish archiving
+   * before their settled parent while still coalescing into one refresh).
+   */
+  sequential?: boolean;
+  /**
+   * Prerequisite thread identity keys per dependent thread identity key.
+   * In `sequential` mode, if a prerequisite fails to archive (or is itself
+   * skipped), the dependent thread is skipped so a settled parent is never
+   * archived while a surviving descendant would be ungrouped back to Unpinned.
+   */
+  prerequisiteKeysByThreadKey?: ReadonlyMap<string, readonly string[]>;
+  /**
    * The thread to open when the open thread is archived: the sidebar passes
    * the row after it as the operator sees the list. Without it, selection
    * falls back to the first loaded thread.
    */
   nextSelectionKey?: string;
 };
+
+function buildSequentialArchivePrerequisites(
+  threads: readonly NavigationThreadSummary[],
+  explicit?: ReadonlyMap<string, readonly string[]>,
+): Map<string, Set<string>> {
+  const byKey = new Map(threads.map((thread) => [threadSummaryIdentityKey(thread), thread]));
+  const prerequisites = new Map<string, Set<string>>();
+  const add = (dependentKey: string, prerequisiteKey: string): void => {
+    if (dependentKey === prerequisiteKey) return;
+    let set = prerequisites.get(dependentKey);
+    if (!set) {
+      set = new Set();
+      prerequisites.set(dependentKey, set);
+    }
+    set.add(prerequisiteKey);
+  };
+  for (const thread of threads) {
+    const key = threadSummaryIdentityKey(thread);
+    const parentKey = resolveThreadParentKey(thread, byKey);
+    if (parentKey) add(parentKey, key);
+  }
+  if (explicit) {
+    for (const [dependentKey, prereqKeys] of explicit) {
+      for (const prereqKey of prereqKeys) add(dependentKey, prereqKey);
+    }
+  }
+  return prerequisites;
+}
+
+/**
+ * Archives `threads` sequentially in array order, skipping any thread whose
+ * prerequisite descendant failed to archive or was skipped.
+ */
+export async function runSequentialArchiveBatch(
+  threads: readonly NavigationThreadSummary[],
+  explicitPrerequisites: ReadonlyMap<string, readonly string[]> | undefined,
+  archiveOne: (thread: NavigationThreadSummary) => Promise<ArchivedThreadRef[] | void>,
+): Promise<{ archived: ArchivedThreadRef[]; archivedCount: number }> {
+  const prerequisites = buildSequentialArchivePrerequisites(threads, explicitPrerequisites);
+  const failedOrSkipped = new Set<string>();
+  const archived: ArchivedThreadRef[] = [];
+  let archivedCount = 0;
+
+  for (const thread of threads) {
+    const key = threadSummaryIdentityKey(thread);
+    const required = prerequisites.get(key);
+    let blocked = false;
+    if (required) {
+      for (const prerequisiteKey of required) {
+        if (failedOrSkipped.has(prerequisiteKey)) {
+          blocked = true;
+          break;
+        }
+      }
+    }
+    if (blocked) {
+      failedOrSkipped.add(key);
+      continue;
+    }
+    const result = await archiveOne(thread);
+    if (result) {
+      if (result.length > 0) {
+        archived.push(...result);
+        archivedCount += result.length;
+      } else {
+        failedOrSkipped.add(key);
+      }
+    } else {
+      archivedCount += 1;
+    }
+  }
+
+  return { archived, archivedCount };
+}
 
 /** A thread `archiveThread` archived, for an Undo that restores it. */
 export type ArchivedThreadRef = {
@@ -3309,6 +3397,7 @@ export function useThreadNavigation(
   inboxThreads: NavigationThreadSummary[];
   recentThreads: NavigationThreadSummary[];
   launchpadError?: string;
+  clearLaunchpadError: () => void;
   pendingLaunchpadCreations: PendingLaunchpadCreation[];
   /** Launchpad rows waiting on setup or on a collection to publish their threads. */
   sidebarLaunchpadCreations: PendingLaunchpadCreation[];
@@ -3464,6 +3553,8 @@ export function useThreadNavigation(
   /** Select an existing launchpad without creating or resetting its draft. */
   selectDirectoryLaunchpad: (directoryKey: string) => void;
   selectedDirectory?: NavigationDirectorySummary;
+  /** The owner's read of each of the selected thread's folders. */
+  selectedWorkspaceDirectories?: NavigationSelectedDetailResponse["workspaceDirectories"];
   selectedItemKey?: string;
   selectedLaunchpad?: NavigationLaunchpadDraft;
   selectedThread?: NavigationThreadSummary;
@@ -3487,6 +3578,7 @@ export function useThreadNavigation(
     },
   ) => Promise<void>;
   setThreadExecutionModeError?: string;
+  clearSetThreadExecutionModeError: () => void;
   cancelThreadExecutionModeQueue: (
     thread: NavigationThreadSummary
   ) => Promise<void>;
@@ -3522,6 +3614,7 @@ export function useThreadNavigation(
     fingerprint: string,
   ) => Promise<void>;
   setThreadModelSettingsError?: string;
+  clearSetThreadModelSettingsError: () => void;
   updatingThreadExecutionMode?: ThreadExecutionMode;
   updateDirectoryLaunchpad: (
     directoryKey: string,
@@ -3840,7 +3933,18 @@ export function useThreadNavigation(
   // is now published to the notice stack instead of rendered inline. See
   // `onThreadActionError`.
   const [createThreadError, setCreateThreadError] = useState<string>();
-  const [launchpadError, setLaunchpadError] = useState<string>();
+  const displaySelectionKeyRef = useRef<string | undefined>(undefined);
+  const [launchpadErrorState, setLaunchpadErrorState] = useState<{
+    selectionKey: string | undefined;
+    message: string;
+  }>();
+  const setLaunchpadError = useCallback((message?: string, selectionKey?: string): void => {
+    setLaunchpadErrorState(
+      message === undefined
+        ? undefined
+        : { selectionKey: selectionKey ?? displaySelectionKeyRef.current, message },
+    );
+  }, []);
   const pendingLaunchpadCreationsRef = useRef(new Map<string, PendingLaunchpadCreation>());
   const [pendingLaunchpadCreations, setPendingLaunchpadCreations] =
     useState<PendingLaunchpadCreation[]>([]);
@@ -3974,16 +4078,38 @@ export function useThreadNavigation(
   }, []);
   const [updatingThreadExecutionMode, setUpdatingThreadExecutionMode] =
     useState<ThreadExecutionMode>();
-  const [setThreadExecutionModeError, setSetThreadExecutionModeError] =
-    useState<string>();
-  const [setThreadModelSettingsError, setSetThreadModelSettingsError] =
-    useState<string>();
+  const [setThreadExecutionModeErrorState, setSetThreadExecutionModeErrorState] =
+    useState<{ selectionKey: string | undefined; message: string }>();
+  const setSetThreadExecutionModeError = useCallback((message?: string): void => {
+    setSetThreadExecutionModeErrorState(
+      message === undefined
+        ? undefined
+        : { selectionKey: displaySelectionKeyRef.current, message },
+    );
+  }, []);
+  const [setThreadModelSettingsErrorState, setSetThreadModelSettingsErrorState] =
+    useState<{ selectionKey: string | undefined; message: string }>();
+  const setSetThreadModelSettingsError = useCallback((message?: string): void => {
+    setSetThreadModelSettingsErrorState(
+      message === undefined
+        ? undefined
+        : { selectionKey: displaySelectionKeyRef.current, message },
+    );
+  }, []);
   // Project-directory picker (issue #223). `pickAndRegisterDirectory`
   // bridges the OS dialog → register flow; while it's in flight we
   // disable the picker's "Add directory…" row, and any validation
   // failure surfaces inline via `pickDirectoryError`. Both reset on the
   // next attempt rather than persisting between renders.
-  const [pickDirectoryError, setPickDirectoryError] = useState<string>();
+  const [pickDirectoryErrorState, setPickDirectoryErrorState] =
+    useState<{ selectionKey: string | undefined; message: string }>();
+  const setPickDirectoryError = useCallback((message?: string): void => {
+    setPickDirectoryErrorState(
+      message === undefined
+        ? undefined
+        : { selectionKey: displaySelectionKeyRef.current, message },
+    );
+  }, []);
   const [pickingDirectory, setPickingDirectory] = useState(false);
   const [state, setState] = useState<NavigationState>({
     loading: enabled,
@@ -6198,6 +6324,40 @@ export function useThreadNavigation(
     initialSelectionEstablishedRef,
   ]);
   const displaySelectionKey = selectedItemKey ?? initialFallbackSelectionKey;
+  displaySelectionKeyRef.current = displaySelectionKey;
+  const launchpadError =
+    launchpadErrorState && launchpadErrorState.selectionKey === displaySelectionKey
+      ? launchpadErrorState.message
+      : undefined;
+  const setThreadExecutionModeError =
+    setThreadExecutionModeErrorState
+    && setThreadExecutionModeErrorState.selectionKey === displaySelectionKey
+      ? setThreadExecutionModeErrorState.message
+      : undefined;
+  const setThreadModelSettingsError =
+    setThreadModelSettingsErrorState
+    && setThreadModelSettingsErrorState.selectionKey === displaySelectionKey
+      ? setThreadModelSettingsErrorState.message
+      : undefined;
+  const pickDirectoryError =
+    pickDirectoryErrorState
+    && pickDirectoryErrorState.selectionKey === displaySelectionKey
+      ? pickDirectoryErrorState.message
+      : undefined;
+  useEffect(() => {
+    setLaunchpadErrorState((current) =>
+      current && current.selectionKey !== displaySelectionKey ? undefined : current,
+    );
+    setSetThreadExecutionModeErrorState((current) =>
+      current && current.selectionKey !== displaySelectionKey ? undefined : current,
+    );
+    setSetThreadModelSettingsErrorState((current) =>
+      current && current.selectionKey !== displaySelectionKey ? undefined : current,
+    );
+    setPickDirectoryErrorState((current) =>
+      current && current.selectionKey !== displaySelectionKey ? undefined : current,
+    );
+  }, [displaySelectionKey]);
   useEffect(() => {
     if (selectedItemKey) {
       initialSelectionEstablishedRef.current = true;
@@ -7968,6 +8128,7 @@ export function useThreadNavigation(
         return;
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       setLaunchpadError(undefined);
       setCreateThreadError(undefined);
       setArchiveThreadError(undefined);
@@ -8007,10 +8168,12 @@ export function useThreadNavigation(
         }));
         setSelectedItemKey(buildLaunchpadSelectionKey(directory.key));
       } catch (error) {
-        setLaunchpadError(error instanceof Error ? error.message : String(error));
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setLaunchpadError(error instanceof Error ? error.message : String(error));
+        }
       }
     },
-    [desktopApi, rendererFederationTarget, setLocalLaunchpads, setSelectedItemKey]
+    [desktopApi, rendererFederationTarget, setLaunchpadError, setLocalLaunchpads, setSelectedItemKey, setSetThreadExecutionModeError, setSetThreadModelSettingsError]
   );
 
   // Switch the composer to the directory-less "workspace" launchpad. Backs the
@@ -8304,6 +8467,7 @@ export function useThreadNavigation(
       return;
     }
 
+    const selectionAtStart = displaySelectionKeyRef.current;
     setPickDirectoryError(undefined);
     setPickingDirectory(true);
     try {
@@ -8318,14 +8482,18 @@ export function useThreadNavigation(
         preferredBackend: selectedThread.source,
       });
       if (!result.ok) {
-        setPickDirectoryError(result.message);
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setPickDirectoryError(result.message);
+        }
         return;
       }
       await refresh(buildThreadIdentityKey(selectedThread.source, selectedThread.id));
     } catch (error) {
-      setPickDirectoryError(
-        error instanceof Error ? error.message : String(error),
-      );
+      if (displaySelectionKeyRef.current === selectionAtStart) {
+        setPickDirectoryError(
+          error instanceof Error ? error.message : String(error),
+        );
+      }
     } finally {
       setPickingDirectory(false);
     }
@@ -8414,6 +8582,7 @@ export function useThreadNavigation(
         return;
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       setLaunchpadError(undefined);
       const draftOwner = localLaunchpadsRef.current[directoryKey]?.federationTarget;
       const owner = options?.owner ?? (isSubthreadLaunchpadKey(directoryKey) ? draftOwner : undefined);
@@ -8443,7 +8612,7 @@ export function useThreadNavigation(
             explicitModelSelection: options?.explicitModelSelection,
           });
         } catch (error) {
-          setLaunchpadError(error instanceof Error ? error.message : String(error));
+          console.warn("Failed to save off-screen peer launchpad draft:", error);
         }
         return;
       }
@@ -8513,7 +8682,9 @@ export function useThreadNavigation(
           if (launchpadUpdateRevisionRef.current.get(launchpadUpdateKey) !== revision) {
             return;
           }
-          setLaunchpadError(error instanceof Error ? error.message : String(error));
+          if (displaySelectionKeyRef.current === selectionAtStart) {
+            setLaunchpadError(error instanceof Error ? error.message : String(error));
+          }
         }
         return;
       }
@@ -8625,10 +8796,12 @@ export function useThreadNavigation(
         if (launchpadUpdateRevisionRef.current.get(launchpadUpdateKey) !== revision) {
           return;
         }
-        setLaunchpadError(error instanceof Error ? error.message : String(error));
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setLaunchpadError(error instanceof Error ? error.message : String(error));
+        }
       }
     },
-    [activeFederatedLaunchpad, desktopApi, rendererFederationTarget, setFederatedLaunchpad, setLocalLaunchpads]
+    [activeFederatedLaunchpad, desktopApi, rendererFederationTarget, setFederatedLaunchpad, setLaunchpadError, setLocalLaunchpads]
   );
 
   const resetDirectoryLaunchpad = useCallback(
@@ -8638,6 +8811,7 @@ export function useThreadNavigation(
         return;
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       setLaunchpadError(undefined);
 
       try {
@@ -8694,7 +8868,9 @@ export function useThreadNavigation(
             : current
         );
       } catch (error) {
-        setLaunchpadError(error instanceof Error ? error.message : String(error));
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setLaunchpadError(error instanceof Error ? error.message : String(error));
+        }
       }
     },
     [
@@ -8705,6 +8881,7 @@ export function useThreadNavigation(
       state.rows,
       threads,
       setFederatedLaunchpad,
+      setLaunchpadError,
       setLocalLaunchpads,
       setSelectedItemKey,
     ]
@@ -8779,6 +8956,7 @@ export function useThreadNavigation(
         return;
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       setLaunchpadError(undefined);
       try {
         await desktopApi.removeNavigationDirectory({
@@ -8813,11 +8991,13 @@ export function useThreadNavigation(
           current === buildLaunchpadSelectionKey(directoryKey) ? undefined : current,
         );
       } catch (error) {
-        setLaunchpadError(error instanceof Error ? error.message : String(error));
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setLaunchpadError(error instanceof Error ? error.message : String(error));
+        }
         await refresh();
       }
     },
-    [desktopApi, directories, refresh, invalidateNavigation, setLocalLaunchpads, setSelectedItemKey, updateRemovedDirectoryKey],
+    [desktopApi, directories, refresh, invalidateNavigation, setLaunchpadError, setLocalLaunchpads, setSelectedItemKey, updateRemovedDirectoryKey],
   );
 
   const materializeDirectoryLaunchpad = useCallback(
@@ -8839,6 +9019,7 @@ export function useThreadNavigation(
         return;
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       let selectionKeyAtMaterializationStart = selectedItemKeyRef.current;
       const federatedSelection =
         activeFederatedLaunchpad
@@ -8864,7 +9045,9 @@ export function useThreadNavigation(
           if (initialConfiguration.launchpad) launchpad = { ...initialConfiguration.launchpad,
             prompt: saved?.draft ?? "", imageAttachments: saved?.imageAttachments, fileAttachments: saved?.fileAttachments };
         } catch (error) {
-          setLaunchpadError(error instanceof Error ? error.message : String(error));
+          if (displaySelectionKeyRef.current === selectionAtStart) {
+            setLaunchpadError(error instanceof Error ? error.message : String(error));
+          }
           throw error;
         }
       }
@@ -9046,7 +9229,20 @@ export function useThreadNavigation(
           } });
         } catch (error) {
           if (!(error instanceof LaunchpadStartupCancelledError)) {
-            setLaunchpadError(error instanceof Error ? error.message : String(error));
+            const targetSelectionKey =
+              releasesLaunchpad && selectedItemKeyRef.current === launchpadSelectionKey
+                ? editableSelectionKey
+                : displaySelectionKeyRef.current;
+            if (
+              selectedItemKeyRef.current === launchpadSelectionKey
+              || selectedItemKeyRef.current === editableSelectionKey
+              || selectedItemKeyRef.current === undefined
+            ) {
+              setLaunchpadError(
+                error instanceof Error ? error.message : String(error),
+                targetSelectionKey,
+              );
+            }
           }
           throw error;
         }
@@ -9186,6 +9382,7 @@ export function useThreadNavigation(
         );
         if (shouldSelectMaterializedThread) {
           selectedItemKeyRef.current = nextThreadKey;
+          displaySelectionKeyRef.current = nextThreadKey;
           setSelectedItemKey(nextThreadKey);
           setPendingSeenThreadKey(nextThreadKey);
         }
@@ -9254,18 +9451,26 @@ export function useThreadNavigation(
           );
         }
         const skillProfileFailure = response.codexSkillProfilePersistenceFailure;
+        const postMaterializationError =
+          skillProfileFailure
+            ? undefined
+            : response.turnStartFailure
+              ? response.turnStartFailure.message
+              : response.autoPinFailure
+                ? response.autoPinFailure.message
+                : remotePinFailure
+                  ? `Thread started, but its remote pin could not be saved: ${remotePinFailure}`
+                  : localDraftResetFailure
+                    ? `Thread started, but the saved launchpad draft could not be cleared: ${localDraftResetFailure}`
+                    : undefined;
         if (skillProfileFailure) {
           publishThreadActionError("save-skill-profile", skillProfileFailure.message);
-        } else if (response.turnStartFailure) {
-          setLaunchpadError(response.turnStartFailure.message);
-        } else if (response.autoPinFailure) {
-          setLaunchpadError(response.autoPinFailure.message);
-        } else if (remotePinFailure) {
-          setLaunchpadError(`Thread started, but its remote pin could not be saved: ${remotePinFailure}`);
-        } else if (localDraftResetFailure) {
-          setLaunchpadError(
-            `Thread started, but the saved launchpad draft could not be cleared: ${localDraftResetFailure}`,
-          );
+        } else if (
+          postMaterializationError !== undefined
+          && shouldSelectMaterializedThread
+          && displaySelectionKeyRef.current === nextThreadKey
+        ) {
+          setLaunchpadError(postMaterializationError, nextThreadKey);
         }
         // Link composer `@`-referenced directories to the just-created
         // thread before the refresh below so the snapshot comes back with
@@ -9316,7 +9521,9 @@ export function useThreadNavigation(
             { invalidatedOnly: true, includeDirectoryIndex: true, diagnosticTrigger: "action/materialize-launchpad" },
           );
         } catch (error) {
-          setLaunchpadError(error instanceof Error ? error.message : String(error));
+          if (shouldSelectMaterializedThread && displaySelectionKeyRef.current === nextThreadKey) {
+            setLaunchpadError(error instanceof Error ? error.message : String(error), nextThreadKey);
+          }
         }
         if (skillProfileFailure) {
           // The thread exists, but the composer still owns its unsent draft.
@@ -9729,7 +9936,16 @@ export function useThreadNavigation(
     archiveRefreshBatchesRef.current++;
     let results: ArchivedThreadRef[][];
     try {
-      results = await Promise.all(threads.map((thread) => archiveThread(thread, options, collectRefresh)));
+      if (options?.sequential) {
+        const batch = await runSequentialArchiveBatch(
+          threads,
+          options.prerequisiteKeysByThreadKey,
+          (thread) => archiveThread(thread, options, collectRefresh),
+        );
+        results = [batch.archived];
+      } else {
+        results = await Promise.all(threads.map((thread) => archiveThread(thread, options, collectRefresh)));
+      }
     } finally {
       archiveRefreshBatchesRef.current--;
       const eventOwners = [...archiveEventRefreshOwnersRef.current.values()];
@@ -10930,6 +11146,7 @@ export function useThreadNavigation(
         return;
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       setUpdatingThreadExecutionMode(executionMode);
       setSetThreadExecutionModeError(undefined);
       // No optimistic flip of `executionMode` here. Two cases:
@@ -10964,13 +11181,15 @@ export function useThreadNavigation(
         });
         await refresh(threadSummaryIdentityKey(thread));
       } catch (error) {
-        setSetThreadExecutionModeError(error instanceof Error ? error.message : String(error));
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setSetThreadExecutionModeError(error instanceof Error ? error.message : String(error));
+        }
         await refresh(threadSummaryIdentityKey(thread));
       } finally {
         setUpdatingThreadExecutionMode(undefined);
       }
     },
-    [desktopApi, refresh, setThreadExecutionMode]
+    [desktopApi, refresh, setSetThreadExecutionModeError, setThreadExecutionMode]
   );
 
   const cancelThreadExecutionModeQueue = useCallback(
@@ -10981,6 +11200,7 @@ export function useThreadNavigation(
         );
         return;
       }
+      const selectionAtStart = displaySelectionKeyRef.current;
       setSetThreadExecutionModeError(undefined);
       try {
         await cancelThreadExecutionModeQueueRequest({
@@ -10991,13 +11211,15 @@ export function useThreadNavigation(
         });
         await refresh(threadSummaryIdentityKey(thread));
       } catch (error) {
-        setSetThreadExecutionModeError(
-          error instanceof Error ? error.message : String(error)
-        );
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setSetThreadExecutionModeError(
+            error instanceof Error ? error.message : String(error)
+          );
+        }
         await refresh(threadSummaryIdentityKey(thread));
       }
     },
-    [cancelThreadExecutionModeQueueRequest, refresh]
+    [cancelThreadExecutionModeQueueRequest, refresh, setSetThreadExecutionModeError]
   );
 
   const updateThreadModelSettings = useCallback(
@@ -11017,10 +11239,13 @@ export function useThreadNavigation(
         return;
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       try {
         thread = await readNavigationActionThread({ api: desktopApi, thread: thread, target: readRendererFederationTarget() });
       } catch (error) {
-        setSetThreadModelSettingsError(error instanceof Error ? error.message : String(error));
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setSetThreadModelSettingsError(error instanceof Error ? error.message : String(error));
+        }
         return;
       }
 
@@ -11064,14 +11289,16 @@ export function useThreadNavigation(
           ...nextSettings,
         });
       } catch (error) {
-        setSetThreadModelSettingsError(
-          error instanceof Error ? error.message : String(error)
-        );
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setSetThreadModelSettingsError(
+            error instanceof Error ? error.message : String(error)
+          );
+        }
         await refresh(threadSummaryIdentityKey(thread));
       }
     },
     [
-      desktopApi,refresh, setThreadModelSettings]
+      desktopApi, refresh, setSetThreadModelSettingsError, setThreadModelSettings]
   );
 
   const updateThreadPrAutoDispatch = useCallback(
@@ -11086,6 +11313,7 @@ export function useThreadNavigation(
         );
         return;
       }
+      const selectionAtStart = displaySelectionKeyRef.current;
       setSetThreadModelSettingsError(undefined);
       if (prKey !== undefined) {
         // One PR's switch rewrites the thread's attachment list; the owner's
@@ -11100,9 +11328,11 @@ export function useThreadNavigation(
             prKey,
           });
         } catch (error) {
-          setSetThreadModelSettingsError(
-            error instanceof Error ? error.message : String(error),
-          );
+          if (displaySelectionKeyRef.current === selectionAtStart) {
+            setSetThreadModelSettingsError(
+              error instanceof Error ? error.message : String(error),
+            );
+          }
         }
         return;
       }
@@ -11133,13 +11363,15 @@ export function useThreadNavigation(
           enabled,
         });
       } catch (error) {
-        setSetThreadModelSettingsError(
-          error instanceof Error ? error.message : String(error),
-        );
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setSetThreadModelSettingsError(
+            error instanceof Error ? error.message : String(error),
+          );
+        }
         await refresh(threadSummaryIdentityKey(thread));
       }
     },
-    [refresh, setThreadPrAutoDispatchRequest],
+    [refresh, setSetThreadModelSettingsError, setThreadPrAutoDispatchRequest],
   );
 
   const cancelPendingThreadPrAutoDispatch = useCallback(
@@ -11196,11 +11428,14 @@ export function useThreadNavigation(
         return;
       }
 
+      const selectionAtStart = displaySelectionKeyRef.current;
       setSetThreadExecutionModeError(undefined);
       try {
         thread = await readNavigationActionThread({ api: desktopApi, thread, target: readRendererFederationTarget(), signal: actionAbortControllerRef.current.signal });
       } catch (error) {
-        setSetThreadExecutionModeError(error instanceof Error ? error.message : String(error));
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setSetThreadExecutionModeError(error instanceof Error ? error.message : String(error));
+        }
         return;
       }
       const nextAcpRuntime: NavigationThreadSummary["acpRuntime"] = {
@@ -11243,14 +11478,28 @@ export function useThreadNavigation(
         });
         await refresh(threadSummaryIdentityKey(thread));
       } catch (error) {
-        setSetThreadExecutionModeError(
-          error instanceof Error ? error.message : String(error)
-        );
+        if (displaySelectionKeyRef.current === selectionAtStart) {
+          setSetThreadExecutionModeError(
+            error instanceof Error ? error.message : String(error)
+          );
+        }
         await refresh(threadSummaryIdentityKey(thread));
       }
     },
-    [desktopApi, refresh, setAcpSessionRuntimeOption]
+    [desktopApi, refresh, setAcpSessionRuntimeOption, setSetThreadExecutionModeError]
   );
+
+  const clearLaunchpadError = useCallback((): void => {
+    setLaunchpadError(undefined);
+  }, [setLaunchpadError]);
+
+  const clearSetThreadExecutionModeError = useCallback((): void => {
+    setSetThreadExecutionModeError(undefined);
+  }, [setSetThreadExecutionModeError]);
+
+  const clearSetThreadModelSettingsError = useCallback((): void => {
+    setSetThreadModelSettingsError(undefined);
+  }, [setSetThreadModelSettingsError]);
 
   const dismissArchiveThreadNotice = useCallback((): void => {
     resetLockedArchiveWorktrees();
@@ -11292,6 +11541,7 @@ export function useThreadNavigation(
     inboxThreads,
     recentThreads,
     launchpadError,
+    clearLaunchpadError,
     pendingLaunchpadCreations,
     sidebarLaunchpadCreations,
     pendingThreadStartRows: pendingThreadStartRowList,
@@ -11344,6 +11594,7 @@ export function useThreadNavigation(
     selectDirectoryLaunchpad,
     selectPendingLaunchpad,
     selectedDirectory,
+    selectedWorkspaceDirectories: selectedDetail.state?.detail?.workspaceDirectories,
     selectedItemKey: displaySelectionKey,
     selectedLaunchpad,
     selectedThread,
@@ -11364,12 +11615,14 @@ export function useThreadNavigation(
     setThreadExecutionMode: updateThreadExecutionMode,
     setAcpSessionRuntimeOption: updateAcpSessionRuntimeOption,
     setThreadExecutionModeError,
+    clearSetThreadExecutionModeError,
     cancelThreadExecutionModeQueue,
     setThreadModelSettings: updateThreadModelSettings,
     setThreadPrAutoDispatch: updateThreadPrAutoDispatch,
     cancelThreadPrAutoDispatch: cancelPendingThreadPrAutoDispatch,
     sendThreadPrAutoDispatchNow: sendPendingThreadPrAutoDispatchNow,
     setThreadModelSettingsError,
+    clearSetThreadModelSettingsError,
     updatingThreadExecutionMode,
     updateDirectoryLaunchpad,
     setBrowseMode: updateBrowseMode,

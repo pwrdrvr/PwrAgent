@@ -1061,6 +1061,7 @@ function IdleRow(props: {
         </p>
         <p className="thread-maintenance__row-meta">
           <span className={`thread-maintenance__lead-text is-${lead.tone}`}>{lead.text}</span>
+          {row.settledAt !== undefined ? ` · settled ${formatAge(row.settledAt, props.scanAt)}` : ""}
           {` · touched ${formatAge(row.lastActivityAt, props.scanAt)}`}
           {row.subThreads ? ` · ${row.subThreads} ${row.subThreads === 1 ? "sub-thread" : "sub-threads"}` : ""}
           {rebuildable?.length ? ` · removes ${rebuildable.join(", ")}` : ""}

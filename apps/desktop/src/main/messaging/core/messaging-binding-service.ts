@@ -22,7 +22,7 @@ import { buildActivityIntent, buildConfirmationIntent, buildErrorIntent } from "
 import { PerKeyAsyncLock } from "../../util/per-key-async-lock.js";
 import { buildBindingStatusIntent } from "./messaging-status-card.js";
 import { resolveMessagingThreadState, type MessagingNavigationContext, type MessagingThreadContext } from "./messaging-thread-state.js";
-import { threadContextForAdmissionState, normalizeConversationTitle, conversationKindLabel, isDefaultAgentRouteBinding, handoffContextForBinding, describeConversation, mergeRetiredBindingStatus } from "./messaging-binding-helpers";
+import { threadContextForAdmissionState, normalizeConversationTitle, conversationKindLabel, isDefaultAgentRouteBinding, handoffContextForBinding, describeConversation, mergeRetiredBindingStatus, mergeUpdatedBindingStatusSurface } from "./messaging-binding-helpers";
 import type { MessagingBindingContext } from "./messaging-binding-context";
 
 export class MessagingBindingService {
@@ -481,8 +481,11 @@ export class MessagingBindingService {
     const stoppedBinding = await this.context.host().stopMonitoringForBinding(binding, event, {
       deliverStatus: options.deliverMonitorStatus,
     });
+    const retiredTodoBinding = this.context.host().retireBindingTodo
+      ? await this.context.host().retireBindingTodo!(stoppedBinding, event)
+      : stoppedBinding;
     await this.retireBindingStatus(
-      stoppedBinding,
+      retiredTodoBinding,
       event,
       { kind: "thread", thread: await this.context.host().readBoundNavigationThread(binding) },
     );
@@ -585,22 +588,26 @@ export class MessagingBindingService {
     }
 
     try {
+      const threadState = resolveMessagingThreadState({
+        activeTurn: this.context.host().getActiveTurn(binding),
+        binding,
+        navigation,
+      });
       await this.context.host().deliver(
         {
           ...buildBindingStatusIntent({
             id: this.context.host().newIntentId("status-retire"),
             binding,
             capabilityProfile: this.context.capabilityProfile,
-            contextUsageSummary: this.context.host().contextUsageSummaryForBinding(binding),
+            contextUsageSummary: this.context.host().contextUsageSummaryForBinding(
+              binding,
+              threadState.model,
+            ),
             createdAt: this.context.now(),
             responseModeDefault: await this.context.host().responseModeForConversation(
               binding.channel,
             ),
-            threadState: resolveMessagingThreadState({
-              activeTurn: this.context.host().getActiveTurn(binding),
-              binding,
-              navigation,
-            }),
+            threadState,
             toolUpdateMode: await this.resolveToolUpdateDefaultMode(
               binding.targetKind ?? "thread",
             ),
@@ -702,6 +709,14 @@ export class MessagingBindingService {
       binding.backend,
       federationTarget,
     );
+    const threadState = resolveMessagingThreadState({
+      activeTurn,
+      binding,
+      navigation: snapshot,
+    });
+    const openTodoCount = this.context.host().readOpenTodoCount
+      ? await this.context.host().readOpenTodoCount!(binding)
+      : 0;
     const intent = buildBindingStatusIntent({
       id: this.context.host().newIntentId("status"),
       allowFullAccessEscalation: (await this.context.host().resolveFullAccessControls())
@@ -711,21 +726,21 @@ export class MessagingBindingService {
       canSyncName: Boolean(this.context.adapter.setConversationTitle)
         && this.context.adapter.supportsConversationTitle?.(this.conversationTitleTarget(binding, event)) !== false,
       capabilityProfile: this.context.capabilityProfile,
-      contextUsageSummary: this.context.host().contextUsageSummaryForBinding(binding),
+      contextUsageSummary: this.context.host().contextUsageSummaryForBinding(
+        binding,
+        threadState.model,
+      ),
       createdAt: this.context.now(),
       handoff: this.context.backend.handoffThreadWorkspace
         ? handoffContextForBinding(binding, snapshot)
         : undefined,
+      openTodoCount,
       responseModeDefault: await this.context.host().responseModeForConversation(
         binding.channel,
       ),
       streamingResponsesDefault: this.context.host().streamingResponsesDefault,
       showStreamingOption: await this.resolveShowStreamingOption(),
-      threadState: resolveMessagingThreadState({
-        activeTurn,
-        binding,
-        navigation: snapshot,
-      }),
+      threadState,
       toolUpdateMode: await this.resolveToolUpdateDefaultMode(
         binding.targetKind ?? "thread",
       ),
@@ -740,15 +755,21 @@ export class MessagingBindingService {
     }
 
     const currentBinding = latestBinding ?? binding;
-    return await this.context.store.upsertBinding({
-      ...currentBinding,
-      pinnedStatusSurface:
-        result.outcome === "pinned"
-          ? result.surface
-          : currentBinding.pinnedStatusSurface,
-      statusSurface: result.surface,
-      updatedAt: this.context.now(),
-    });
+    return await this.context.store.upsertBinding(
+      {
+        ...currentBinding,
+        pinnedStatusSurface:
+          result.outcome === "pinned"
+            ? result.surface
+            : currentBinding.pinnedStatusSurface,
+        statusSurface: result.surface,
+        updatedAt: this.context.now(),
+      },
+      {
+        expectedActiveBinding: currentBinding,
+        mergeActiveBinding: mergeUpdatedBindingStatusSurface,
+      },
+    );
   }
 
   async renderAutomaticBindingStatus(
@@ -899,6 +920,7 @@ export class MessagingBindingService {
           binding.federatedThread,
         ))
     ) {
+      await this.context.host().retireBindingTodo?.(previousBinding, event);
       await this.context.store.revokeBinding({
         bindingId: previousBinding.id,
         revokedAt: now,

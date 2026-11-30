@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { TerminalControlTail } from "./terminal-control-tail";
 import headless from "@xterm/headless";
 import serialize from "@xterm/addon-serialize";
@@ -29,13 +30,37 @@ export function restoredHistoryPrelude(snapshot: { data: string }): string {
 const PLAIN_TERMINAL_MODES = "\x1b[0m\x1b[?25h\x1b[?1l\x1b[?66l\x1b[?2004l\x1b[4l\x1b[?6l\x1b[?45l"
   + "\x1b[?1004l\x1b[?7h\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l";
 
+/**
+ * Strip any residual ANSI/OSC/CSI/DCS/APC/PM/SOS escape sequences and unsafe
+ * C0/C1 control characters from rendered plain terminal text while preserving
+ * printable text, tabs, and newlines.
+ */
+export function sanitizePlainTerminalText(text: string): string {
+  return text
+    // OSC sequences (BEL or ST terminated)
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "")
+    // DCS, SOS, PM, APC sequences (ST terminated)
+    .replace(/\x1b[PX^_][\s\S]*?(?:\x1b\\|$)/g, "")
+    // CSI sequences
+    .replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
+    // 2-byte ESC sequences
+    .replace(/\x1b[@-Z\\-_]/g, "")
+    // Any remaining bare ESC
+    .replace(/\x1b/g, "")
+    // C0 controls except \t (0x09) and \n (0x0A), DEL (0x7F), and C1 (0x80-0x9F)
+    .replace(/[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f-\x9f]/g, "");
+}
+
 /** Authoritative screen and bounded raw output, independent of renderer lifetime.
  * Never wire headless onData to a PTY: parsing output can generate replies. */
 export class TerminalReplay {
+  /** A resumed shell can reuse its terminal id, but starts a new raw sequence. */
+  readonly generation = randomUUID();
   private readonly terminal: Terminal;
   private readonly serializer = new serialize.SerializeAddon();
   private queue: Promise<void> = Promise.resolve();
   private frames: TerminalOutputFrame[] = [];
+  private framesHead = 0;
   private rawChars = 0;
   private parsedSeq = 0;
   private readonly controlTail = new TerminalControlTail();
@@ -71,10 +96,18 @@ export class TerminalReplay {
       this.rawChars += data.length;
     } else {
       this.frames = [];
+      this.framesHead = 0;
       this.rawChars = 0;
     }
-    while (this.rawChars > RAW_LIMIT || this.frames.length > 4096) {
-      this.rawChars -= this.frames.shift()!.data.length;
+    while (this.rawChars > RAW_LIMIT || this.frames.length - this.framesHead > 4096) {
+      this.rawChars -= this.frames[this.framesHead++]!.data.length;
+    }
+    if (this.framesHead >= this.frames.length) {
+      this.frames = [];
+      this.framesHead = 0;
+    } else if (this.framesHead >= 1024 && this.framesHead * 2 >= this.frames.length) {
+      this.frames = this.frames.slice(this.framesHead);
+      this.framesHead = 0;
     }
     this.queue = this.queue.then(() => new Promise<void>((resolve) => {
       this.terminal.write(data, () => {
@@ -133,17 +166,26 @@ export class TerminalReplay {
   }
 
   /** Raw reads are event deltas. Plain reads are screen snapshots, not deltas. */
-  read(afterSeq = 0, maxChars = 16_384): {
+  read(afterSeq = 0, maxChars = 16_384, maxFrames = Number.POSITIVE_INFINITY): {
     frames: TerminalOutputFrame[]; nextSeq: number; truncated: boolean; hasMore: boolean;
   } {
     const limit = Math.max(1, Math.min(64 * 1024, Math.floor(maxChars) || 16_384));
+    const frameLimit = Number.isFinite(maxFrames) ? Math.max(1, Math.floor(maxFrames)) : Number.POSITIVE_INFINITY;
     const frames: TerminalOutputFrame[] = [];
     let chars = 0;
     if (!Number.isSafeInteger(afterSeq) || afterSeq < 0 || afterSeq > this.seq) throw new Error("Invalid terminal cursor.");
-    let nextSeq = Math.max(afterSeq, (this.frames[0]?.seq ?? this.seq + 1) - 1);
-    let truncated = afterSeq < (this.frames[0]?.seq ?? this.seq + 1) - 1;
-    for (const frame of this.frames) {
+    const firstFrame = this.frames[this.framesHead];
+    const firstSeq = firstFrame?.seq ?? this.seq + 1;
+    let nextSeq = Math.max(afterSeq, firstSeq - 1);
+    let truncated = afterSeq < firstSeq - 1;
+    // Retained frames have strictly consecutive seq numbers, so jump directly in O(1).
+    const startIndex = firstFrame
+      ? Math.max(this.framesHead, this.framesHead + (afterSeq - firstSeq + 1))
+      : this.frames.length;
+    for (let index = startIndex; index < this.frames.length; index++) {
+      const frame = this.frames[index]!;
       if (frame.seq <= afterSeq) continue;
+      if (frames.length >= frameLimit) break;
       if (chars + frame.data.length > limit) {
         if (frames.length) break;
         // Oversize frames explicitly report loss and advance, rather than
@@ -159,12 +201,29 @@ export class TerminalReplay {
     return { frames, nextSeq, truncated, hasMore: nextSeq < this.seq };
   }
 
-  async readPlain(): Promise<{ data: string; seq: number; timestamp: number }> {
-    const result = this.queue.then(() => ({
-      data: this.plainText().slice(-64 * 1024),
-      seq: this.parsedSeq,
-      timestamp: this.updatedAt,
-    }));
+  range(): { firstSeq: number; lastSeq: number; firstTimestamp: number | null; lastTimestamp: number | null } {
+    const first = this.frames[this.framesHead];
+    return {
+      firstSeq: first?.seq ?? this.seq + 1,
+      lastSeq: this.seq,
+      firstTimestamp: first?.timestamp ?? null,
+      lastTimestamp: this.frames.length > this.framesHead ? this.frames[this.frames.length - 1]!.timestamp : null,
+    };
+  }
+
+  async readPlain(): Promise<{ data: string; seq: number; timestamp: number; truncated: boolean }> {
+    const result = this.queue.then(() => {
+      const text = sanitizePlainTerminalText(this.plainText());
+      let start = Math.max(0, text.length - 64 * 1024);
+      if (
+        start > 0
+        && /[\uDC00-\uDFFF]/.test(text[start] ?? "")
+        && /[\uD800-\uDBFF]/.test(text[start - 1] ?? "")
+      ) {
+        start++;
+      }
+      return { data: text.slice(start), seq: this.parsedSeq, timestamp: this.updatedAt, truncated: start > 0 };
+    });
     this.queue = result.then(() => undefined, () => undefined);
     return result;
   }

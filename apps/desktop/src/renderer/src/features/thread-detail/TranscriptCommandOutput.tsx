@@ -28,9 +28,11 @@ import {
   stripAnsiAndSanitizeOutput,
   type AnsiLine,
 } from "./ansi-output";
+import { PlayIcon } from "../../icons";
 import { ThreadChip } from "./ThreadChip";
 import { ThreadMarkdown } from "./ThreadMarkdown";
 import { TranscriptCopyButton } from "./TranscriptCopyButton";
+import { useTranscriptRunInTerminal } from "./TranscriptTerminalActionContext";
 import { TranscriptSubAgentCall } from "./TranscriptSubAgentCall";
 import { useTranscriptScrollportHeight } from "./transcript-scroll-fit";
 
@@ -521,6 +523,7 @@ function formatThreadToolMessageRole(role: string | undefined): string {
 
 function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
   const [isExpanded, setIsExpanded] = useState(false);
+  const runInTerminal = useTranscriptRunInTerminal();
   const cardRef = useRef<HTMLDivElement>(null);
   useTranscriptScrollportHeight(cardRef);
   const command = props.detail.command;
@@ -681,6 +684,17 @@ function GenericTranscriptCommandOutput(props: TranscriptCommandOutputProps) {
           </span>
         ) : null}
         <span className="transcript-command__actions">
+          {source === "shell" && runInTerminal && fullCommand.trim() ? (
+            <button
+              type="button"
+              className="transcript-command__run tooltip-target"
+              aria-label="Run in terminal"
+              data-tooltip="Run in terminal"
+              onClick={() => runInTerminal(fullCommand, { cwd: command.cwd })}
+            >
+              <PlayIcon size={11} />
+            </button>
+          ) : null}
           <TranscriptCopyButton
             className="transcript-copy-button--command"
             copiedLabel={source === "tool" ? "Copied invocation" : "Copied command"}

@@ -32,7 +32,7 @@ Read this before changing thread lenses, Attention membership/order, unread stat
 - Show zero for each empty count.
 - Make an indicator grey when its count is zero.
 - Do not hide a zero indicator. A missing indicator makes an idle tab appear broken.
-- The tab's hover card is enterable. Each row with a count narrows the lens to that kind of member: in progress (here or elsewhere once peer work runs), or to review.
+- The tab's hover card is enterable. Each row with a count narrows the lens to that kind of member: in progress (here or elsewhere once peer work runs), to review, or — shown in the card only when non-zero, never on the tab itself — approval needed (including MCP approvals), input needed (questionnaires and MCP input), open questions, and unread turn failures.
 - A narrowed lens lists exactly the threads its card row counted. The owner filters with the count's own predicate (`navigationThreadInAttentionScope` in the shared navigation contract), so paging is unchanged. The viewer applies the same predicate to a page from an older owner that ignores the scope. Ranks still come from the whole queue, so narrowing never moves a thread.
 - A narrowed lens is window-local and never persisted. Choosing any lens tab, or pressing its hotkey, shows the whole lens again, as does the strip's Show All.
 
@@ -219,11 +219,30 @@ Read this before changing thread lenses, Attention membership/order, unread stat
     Unpinned divider) lists the idle Unpinned roots by title as the owner
     counts them, says how many busy ones stay, and settles exactly the
     confirmed list in one commit. The owner skips any that changed since.
+  - **Hover card Settle split button**: the sidebar thread hover card offers
+    a Settle split button whenever the thread's owner supports
+    `thread_settle_snooze` + `thread_navigation` (absent on older peers,
+    disconnected peers, and native sub-agents). The main half says **Settle**
+    on an idle thread, **Settle** (disabled with the refusal reason) on an
+    active/working thread, **Unsettle** on a settled thread, and **Wake** on a
+    snoozed thread; the caret opens the Snooze choices inline inside the card.
+  - **Archive Settled ▸**: the Settled section header offers an **Archive
+    Settled ▸** menu (`Older than 7 days…`, `Older than 14 days…`,
+    `Older than 30 days…`, and `All settled…`). Choosing an option discovers
+    the project's complete matching settled roots (and their settled trays in
+    descendant-first order) and confirms the exact list before invoking the
+    existing PwrAgent archive (harness archive). Settle itself never archives,
+    and there is no auto-settle or auto-archive.
+  - **Thread maintenance**: Thread maintenance offers settled threads first as
+    archive candidates (kept last under `keepPerProject` and listed first per
+    project, oldest settled first).
   - A menu for several selected threads offers Settle and Unsettle beside
     Archive. A selected sub-thread whose selected parent is also settled goes
     with that parent's tray instead of being settled on its own, unless the
     owner refuses the parent, and a thread whose tray works is left alone;
-    the item says how many. Only the selection's first request clears the
+    the menu labels count every selected thread settled or unsettled (including
+    selected sub-threads carried by a selected ancestor's tray) alongside how
+    many busy threads stay. Only the selection's first request clears the
     last settle notice, so a refusal stays shown while the rest settle.
   - Federation: `thread_settle_snooze` plus a `thread_navigation` grant.
     Without both, a peer's rows offer no Settle and its projects draw no
