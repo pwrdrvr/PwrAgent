@@ -9,7 +9,7 @@ const specDir = path.dirname(fileURLToPath(import.meta.url));
 test("keeps a Windows title-bar flyout open while the pointer crosses into it", async () => {
   test.skip(
     process.platform !== "win32",
-    "The custom app title bar is rendered only on Windows.",
+    "The custom app title bar is rendered only on Windows (win32).",
   );
   // The lab controller accepts Playwright arguments but deliberately exposes no
   // arbitrary environment-variable or command escape hatch. An explicit
